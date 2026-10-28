@@ -1,0 +1,27 @@
+# Spec backlog
+
+All `not-started` unless noted. "Sources" = where to study first. Order = suggested exploration order (dependencies first).
+Status of this table is the source of truth for Gate 1.
+
+| ID | Area | Primary sources | Status |
+| --- | --- | --- | --- |
+| S01 | GGUF container + quant block layouts (every type used by target packs, incl. custom Q2_0=42) | `include/strata/artifact/gguf_reader.hpp`, `third_party/llama.cpp/ggml/src/ggml-quants.*`, ggml.h | surveyed (tensor type inventory only) |
+| S02 | Tokenizer: gpt2 BPE with `qwen35` pre-tokenizer, special tokens, detokenization (incl. partial-UTF8 streaming) | llama.cpp `llama-vocab.cpp`, `serve/test_detok.py`, pack `tokenizer/` | not-started |
+| S03 | Chat template (Jinja subset used), tool-call/reasoning formatting | `serve/chat_template.jinja`, `serve/chat_golden.json` | not-started |
+| S04 | `qwen4exp` forward pass: embeddings, hyper-connections, full attention + indexer + mrope, DeltaNet/SSM layers, MoE router/experts/shared expert, PLE, norms, output head | `src/core/layer.cpp`, `graph.cpp`, `src/kernels/*`, `include/strata/kernels/{mrope,gr,native_ple_postops}.hpp`, paper PDF | surveyed (see research/qwen4exp-findings.md) |
+| S05 | Sampling: temperature/top-k/top-p/min-p/penalties/seed, logprobs | `src/kernels/sampler*`, `serve/server.py` | not-started |
+| S06 | Speculative decoding: MTP draft layer, prompt-lookup n-gram, verification/acceptance | `src/core/mtp.cpp`, `verify.cpp`, `src/ngram`, `src/spec` | not-started |
+| S07 | KV cache + recurrent state: int8 KV, resident window, long-context behavior | `docs/KV_PREFETCH.md`, `src/core/session.cpp` | not-started |
+| S08 | Expert placement/cache/offload: VRAM cache, pinned RAM, CPU co-compute, profile file, elastic VRAM | `docs/{VRAM_ELASTIC,DISJOINT_EXPERT_CACHE,BATCHED_DMA}.md`, `src/core/expert_*.cpp` | not-started |
+| S09 | Prefill pipeline (chunked, layer streaming, CPU share) | `src/prefill`, `docs/DETAILS.md` | not-started |
+| S10 | Conversation/prompt cache, snapshots, message-boundary cache, save/restore | `src/core/conversation_*`, `docs/{MESSAGE_BOUNDARY_CACHE,PROMPT_CACHE_TAIL}.md` | not-started |
+| S11 | Backend abstraction + kernel catalogue + numerics policy; HIP kernel-language spike | `src/kernels`, `docs/AMD_HIP*.md` | not-started |
+| S12 | Server API: OpenAI chat/completions/models, Anthropic messages, Responses, SSE, tools, MCP client, structured output, reasoning handling, slots/parallel, cancel, errors | `serve/*.py` + tests | not-started |
+| S13 | Config/run-config/presets, lazy load + idle unload, VRAM reserve | `serve/runconfig.py`, `strata-*.json` | not-started |
+| S14 | CLI: launch/plan/status/stop/show-key/connect/monitor, pack download, hardware detection | GitHub `strata_cli/`, `strata_control/`, `docs/TERMINAL*.md` | not-started |
+| S15 | Observability: Prometheus, telemetry, logs | `serve/{prometheus,telemetry}.py`, `docs/monitoring` | not-started |
+| S16 | Pack format + model catalog + HF download | `setup.py`, packs dir, `docs/MODELS.md` | not-started |
+| S17 | Multi-architecture strategy for "any MoE" (arch registry, GGUF key mapping per arch) | llama.cpp `llama-arch.*`, `llama-model.cpp` | not-started |
+| S18 | Vision input (images) | `docs/DETAILS.md#images`, `serve` | **deferred** (not requested; revisit) |
+
+Cross-cutting open question: how much of upstream's behavior is specified only by the (unpublished-in-repo?) paper vs code.

@@ -6,5 +6,8 @@ Status: **planning only, no code.** Everything below describes intent unless mar
 - [architecture.md](architecture.md): target structure (aspirational) next to the upstream map (surveyed)
 - [roadmap.md](roadmap.md): phased plan with exit criteria
 - [glossary.md](glossary.md): terms
-- [decisions/](decisions/): ADRs (0001 scope and order, 0002 purity definition)
+- [process.md](process.md): spec -> tests -> code gates
+- [specs/README.md](specs/README.md): spec backlog S01-S18 and status
+- [research/qwen4exp-findings.md](research/qwen4exp-findings.md): first-target model architecture facts
+- [decisions/](decisions/): ADRs (0001 scope/order, 0002 purity, 0003 scope update: no app, no upstream runtime dep, any MoE)
 - [research/upstream-survey.md](research/upstream-survey.md): what upstream contains, sizes, risks (measured by `wc`, not by reading every file)

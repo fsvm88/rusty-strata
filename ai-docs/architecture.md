@@ -13,7 +13,7 @@
 | ggml (i-quant dequant / CPU kernels) | `third_party/ggml`, `third_party/llama.cpp` (166 MB) | C | vendored |
 | HTTP server, chat template, tool/MCP, responses API, structured output | `serve/` | Python | ~5.6k server.py + ~3k others |
 | CLI/TUI/control (`strata launch/connect/status`) | `strata_cli/`, `strata_control/` | Python | not in local checkout; read on GitHub |
-| Desktop app | `apps/desktop` (Tauri), `apps/host` (Node) | Rust/TS | not in local checkout |
+| Desktop app | `apps/desktop`, `apps/host` | Rust/TS | **out of scope (ADR 0003)** |
 
 Server and engine talk over a subprocess boundary (the Python server spawns the engine, config in a JSON like
 `strata-swift-iq2_xs.json`). Not yet verified in detail: the exact protocol. First task of Phase 1.
@@ -30,4 +30,4 @@ Cargo workspace, crates added only when a phase touches them (no empty crates):
 - `strata-cli`: launch/status/stop/connect, later TUI (ratatui)
 - `strata-conformance`: harness replaying prompts against upstream and us, comparing logits/tokens
 
-Server may initially drive the *upstream* engine as a subprocess (Phase 2) so it is testable before the engine exists.
+The server talks to an `Engine` trait; tests use a scripted mock (as upstream's `MockEngine`). The shipped server never spawns the upstream engine (ADR 0003). Upstream's engine protocol (line-based stdin/stdout: `--serve`, commands like VRAM/STOP/SAVE/RESTORE/QUIT) is a *reference for the trait's semantics*, not something we must reproduce.

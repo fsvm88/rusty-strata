@@ -1,16 +1,30 @@
-# Roadmap (plan, nothing started)
+# Roadmap (plan only; nothing started)
 
-Each phase ends with a measurable exit criterion; no phase is "done" without it.
+Supersedes the earlier draft per ADR 0003: no desktop app, no dependency on the upstream engine at runtime, any MoE model in scope.
+Every area goes through the three gates in [process.md](process.md). Phases are about *which area is in which gate*.
 
-0. **Conformance oracle.** Rust workspace skeleton + `strata-conformance`. Capture from running upstream (`localhost:8080`):
-   fixed-seed greedy token sequences, top-k logprobs, API response shapes. Reuse upstream `serve/test_*.py` and
-   `chat_golden.json` as spec. Exit: recorded corpus + replay tool, committed with provenance.
-1. **GGUF + tokenizer + chat template.** Exit: tokenize/detokenize and render chat template byte-identical to the corpus; read the Swift IQ2_XS pack's metadata/tensors.
-2. **Server.** axum implementation of OpenAI chat/completions, Anthropic messages, Responses, SSE, tools, structured output, slots, Prometheus, driving upstream's engine as a subprocess (protocol to be reverse-engineered first). Exit: upstream's server tests ported and passing against it.
-3. **CPU reference engine** for Qwen3.x MoE (attention, DeltaNet, router, experts, IQ2_XS/Q2_0 dequant). Exit: top-1 token parity with oracle on the corpus (tiny model first, then real pack, slowly).
-4. **HIP backend** (kernel-language spike -> ADR). Exit: parity + measured tok/s on RX 9070 XT vs upstream, reported honestly.
-5. **Offload machinery:** expert cache, pinned RAM experts, CPU/GPU co-compute, MTP + prompt-lookup speculation, conversation cache, long-context prefill.
-6. **CLI/TUI** (`launch/status/stop/connect/monitor`).
-7. **Desktop app** (optional; upstream's host is Node, Tauri shell is already Rust).
+## Stage A: Specification (now)
+Produce and review S01..S17 in [specs/README.md](specs/README.md). Suggested order:
+1. S01 GGUF/quants, S02 tokenizer, S03 chat template (small, bit-exact, unblock early tests)
+2. S04 forward pass (the critical-path research item), S05 sampling, S11 numerics policy
+3. S06 speculation, S07 KV/state, S08 expert offload, S09 prefill, S10 conversation cache
+4. S12 server API, S13 config, S15 observability, S14 CLI, S16 packs/catalog, S17 multi-arch
+Exit: all non-deferred specs `accepted`; oracle capture tooling designed (what to record, how, provenance).
 
-Open questions for the user: which model/pack is the first parity target (suggest Swift 1.5 IQ2_XS, already on disk); whether Phase 2 may depend on the upstream engine binary; DeepSeek V4.1 in scope or not.
+## Stage B: Tests
+Cargo workspace skeleton; `scripts/ci.sh`; `scripts/spec-coverage`; `testdata/` with oracle-captured vectors; failing tests per requirement.
+Order follows Stage A: bit-exact units first, then engine parity tests (tiny/synthetic model first), then server conformance
+(ported from upstream `serve/test_*.py`), then CLI tests.
+
+## Stage C: Implementation (suggested crate order, subject to specs)
+1. `strata-gguf`, `strata-tok`, `strata-template`
+2. `strata-engine` + `strata-backend-cpu` (reference, parity with oracle on Swift IQ2_XS, slow)
+3. `strata-server` against an `Engine` trait (mock first, then the real engine)
+4. `strata-backend-hip` (kernel-language ADR), offload/expert cache, speculation, caches
+5. `strata-cli`
+6. Additional MoE architectures (S17)
+
+## Risks
+- S04 is derived from ~100k lines of undocumented kernels; if the paper/code are insufficient, differential black-box probing against the oracle is the fallback.
+- 64 GB pack vs 50 GB RAM budget: CPU reference engine needs mmap/streaming and may be impractically slow; small-arch fixtures needed for fast loops.
+- No Rust-only GPU kernel path proven (ADR 0002 spike).
