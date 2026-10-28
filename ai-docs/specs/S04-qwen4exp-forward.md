@@ -1,0 +1,194 @@
+# S04: `qwen4exp` forward pass (reference graph)
+
+Status: **drafted**. Not reviewed; numerics contract of upstream's Strata engine is *not* covered (see S11). Crate target: `strata-engine` (model part).
+
+## Purpose
+Define, mathematically and with exact tensor shapes, what one forward pass of `general.architecture = qwen4exp`
+computes: the *reference graph*. This is the contract the CPU reference engine implements first; GPU backends and
+optimised kernels must agree with it within the tolerances set in S11.
+
+## Sources studied (all read in full unless noted)
+- `third_party/llama.cpp/src/models/qwen4exp.cpp` (1294 lines): hparams loading, tensor shapes, whole graph. **Primary source.** It is upstream's fork of llama.cpp; its header cites transformers/vLLM/SGLang `qwen4_exp` configs as the origin (not checked).
+- `conversion/qwen4exp.py` (HF -> GGUF conversion: which gammas are folded to `1+w`, the indexer q/k split, PLE shard concat).
+- `src/models/delta-net-base.cpp` L289-L445 (recurrent step), `src/models/models.h` (`build_gdn_l2_norm`), `src/llama-graph.cpp` L1993-L2200 (`build_moe_ffn`), `ggml-cpu/ops.cpp` L5988-L6240 (rope), `src/llama-memory-hybrid-idx.cpp` L273-L570 (QSA block bookkeeping).
+- Strata headers `include/strata/kernels/{gr,mrope}.hpp` (confirm the HC maths and rope sector rule; add the numerics notes).
+- GGUF header of Swift IQ2_XS (shapes below verified against it).
+- **Not read:** `delta-net-base.cpp` chunked/prefill path (L16-L288; must equal the sequential recurrence, spec'd as such), `build_attn` / `build_attn_mha` plain attention internals (standard GQA softmax attention assumed `[UNVERIFIED]`), Strata's own kernels (`src/kernels/*`), the paper (non-technical).
+
+## Notation
+`E`=n_embd=2560, `H`=hc=4 streams, `Dh`=H*E=10240, `R`=hc_lr=320, `V`=n_vocab=248320, `L`=n_layer=48, `T`=tokens in the batch.
+GGUF dims list the contiguous axis first: weight `[in, out]` means `y = W x` with `W` stored row-major as `out` rows of `in` (so a GGUF `[2560, 640, 512]` expert tensor is 512 experts of (640 rows x 2560)).
+All activations are f32 in this reference unless said otherwise. `rms(x) = x / sqrt(mean(x^2) + eps)`, eps = `attention.layer_norm_rms_epsilon` = 1e-6. `sigmoid`, `silu(x)=x*sigmoid(x)`, `softplus(x)=ln(1+e^x)`.
+
+## Hyperparameters (read from GGUF `qwen4exp.*`; Swift value)
+| key | value | use |
+| --- | --- | --- |
+| block_count | 48 | L |
+| embedding_length | 2560 | E |
+| attention.head_count / head_count_kv | 24 / 2 | full-attention heads |
+| attention.key_length = value_length | 256 | head dim `dh` (must be equal) |
+| rope.dimension_count / freq_base / dimension_sections | 64 / 1e7 / [11,11,10,0] | IMRoPE |
+| expert_count / expert_used_count | 512 / 10 | MoE |
+| expert_feed_forward_length / expert_shared_feed_forward_length | 640 / 640 | FFN widths |
+| ssm.conv_kernel / state_size / group_count / time_step_rank / inner_size | 4 / 128 / 16 / 48 / 6144 | linear attention: conv width, head dim `dk=dv`, K heads `Hk`, V heads `Hv`, `Hv*dv` |
+| full_attention_interval | 4 | layer `i` is recurrent iff `(i+1) % 4 != 0`; or explicit `attention.recurrent_layers` bool array (wins if present) |
+| hyper_connection.count / low_rank | 4 / 320 | H, R; `count <= 1` is an error; `low_rank == 0` is an error |
+| attention.indexer.head_count / key_length / top_k | 4 / 128 / 2048 | QSA |
+| attention.compress_ratios | 0,0,0,4 repeating | per-layer ratio `r`; 4 on attention layers, 0 = dense attention |
+| ple.layers / ngram_size / heads_per_ngram / conv_kernel / eos_token_id / image_token_id | [1] / 3 / 8 / 4 / 248044 / 248056 | PLE |
+| embedding_length_per_layer_input | 160 | PLE row dim |
+| ple.layer_multipliers / head_offsets / head_vocab_sizes | 3 u64 / 16 u64 / 16 u64 | PLE hash |
+| (absent in Swift) expert_weights_scale, attention.scale | default 0.0 | 0 means "no scaling" / `1/sqrt(dh)` |
+
+Derived: `n_k_heads=ssm.group_count`, `n_v_heads=ssm.time_step_rank`, `key_dim=dk*n_k_heads=2048`, `value_dim=dv*n_v_heads=6144`, `conv_dim=2*key_dim+value_dim=10240`, `ple_n_heads=(ngram_size-1)*heads_per_ngram=16`, `n_out_embd = H*E`.
+- **S04-R001 Validation** (errors, never panics/asserts): `conv_kernel, inner_size, state_size, time_step_rank, group_count, hc_low_rank, indexer.*` all > 0; `hc_count > 1`; `inner_size == dv*n_v_heads` and `n_v_heads % n_k_heads == 0`; key_length == value_length; PLE: `ngram_size` in [2, max], `ple_n_heads` in [1, max], exactly **one** PLE layer, it is a recurrent layer, `layer_multipliers.len >= ngram_size`, `head_offsets.len / head_vocab_sizes.len >= ple_n_heads`, each head vocab > 0 and `offset+vocab <= i32::MAX`; `per_layer_token_embd` rows >= max(offset+vocab). (Max values are `LLAMA_MAX_PLE_*` constants: **not yet looked up**.)
+- **S04-R002** Layer kind: recurrent iff `recurrent_layers[i]` if the array exists else `(i+1) % full_attention_interval != 0` (interval default 4, must be > 0).
+
+## Tensors (names `blk.N.*` per layer; shapes `[ne0, ne1, ...]` as in GGUF; verified against the Swift shard headers where marked ✓)
+Global: `token_embd.weight [E,V]` ✓; `output.weight [E,V]` ✓ (if absent, tied to `token_embd`); `output_hc_norm.weight [Dh]` (reshape to `[E,H]`) ✓; `output_hc_down.weight [Dh,R]` ✓; `output_hc_up.weight [R,Dh]` ✓; `per_layer_token_embd.weight [160, rows]` ✓ (rows 320,001,536 >= max(offset+vocab)=320,001,446).
+Every layer, two HC modules `hc_attn_*` and `hc_ffn_*`: `norm [Dh]`(->[E,H]), `down [Dh,R]`, `up [R,Dh]`, `inject [Dh,H]` ✓.
+MoE (every layer): `ffn_gate_inp [E,512]` (router, F32 ✓), `ffn_up_exps [E,640,512]`, `ffn_gate_exps [E,640,512]` (or fused `ffn_gate_up_exps`), `ffn_down_exps [640,E,512]` ✓, shared expert `ffn_{gate,up}_shexp [E,640]`, `ffn_down_shexp [640,E]`, scalar gate `ffn_gate_inp_shexp [E]` ✓.
+Attention layers (12): `attn_q [E, 2*dh*24=12288]` (q and gate interleaved per head) ✓, `attn_k [E, dh*2=512]` ✓, `attn_v [E,512]` ✓, `attn_output [dh*24=6144, E]` ✓, `attn_q_norm [dh]`, `attn_k_norm [dh]` ✓, `indexer.q_proj [E, 4*128=512]` ✓, `indexer.k_proj [E,128]` ✓, `indexer.q_norm [128]`, `indexer.k_norm [128]` ✓.
+Recurrent layers (36): `attn_qkv [E, conv_dim=10240]` ✓, `attn_gate [E, value_dim=6144]` ✓, `ssm_conv1d [4, conv_dim]` ✓, `ssm_dt.bias [48]` ✓, `ssm_a [48]` ✓ (no `.weight` suffix), `ssm_beta [E,48]`, `ssm_alpha [E,48]` (BF16 ✓), `ssm_norm [dv=128]` ✓, `ssm_out [6144, E]` ✓.
+PLE layer (index 1): `ple_key [E=2560, Dh]`... wait: input is the 2560-wide gathered embedding (`160*16`), output `Dh`: GGUF shows `ple_key [2560,10240]` ✓; `ple_value [2560,2560]` ✓; `ple_norm_{key,query,conv} [Dh]`(->[E,H]) ✓; `ple_conv1d [4, Dh]` ✓.
+- **Gamma convention (converter):** norm gammas `hc_*_norm`, `output_hc_norm`, `ple_norm_*`, `indexer.{q,k}_norm` are stored as **(1 + w)** already (Gemma-style zero-centred), so the runtime multiplies by the stored tensor directly. Other RMS norms (`attn_q_norm`, `attn_k_norm`, `ssm_norm`) are regular weights as written by the inherited converter rule `[UNVERIFIED]` whether that rule also adds 1 for them (check `Qwen3.5` base converter before accepting).
+
+## Forward pass
+Input tokens `t[0..T)` (or image embeddings), positions `pos` (3 tracks t,h,w; text: all equal).
+
+1. `x = token_embd[t]` (f32 dequantised rows) `[E,T]`. Residual stack `res` shape `[E,H,T]`: **H identical copies of x**.
+2. If PLE enabled: `ple_emb = gather(per_layer_token_embd, rows)` (below) -> `[160*16 = 2560, T]`.
+3. For layer `il` in 0..L:
+   a. If `il` is the PLE layer: `res = ple(res, ple_emb, il)`.
+   b. `(cur, inj) = hc_mix(res, hc_attn_*)`; `cur` is `[E,T]`, `inj` is `[H,T]`.
+   c. Recurrent layer: `cur = linear_attn(cur)`; else `cur = full_attn(cur, pos)`.
+   d. (Last layer only, when only some positions need logits: select those rows from `cur`, `inj`, `res` before combining.)
+   e. `res = hc_combine(res, cur, inj)`.
+   f. `(cur, inj) = hc_mix(res, hc_ffn_*)`; `cur = moe_ffn(cur)`; `res = hc_combine(res, cur, inj)`.
+4. Final: `cur = hc_mix(res, output_hc_*)` with **no inject** (this is the output norm; there is no separate `output_norm`) -> `[E,T]`; `logits = output · cur` -> `[V,T]` (f32).
+
+### hc_mix (S04-R010)
+Given `res [E,H,T]`, gamma `g [E,H]`, `Wd [R,Dh]` (GGUF `[Dh,R]`), `Wu [Dh,R]`, optional `Wi [H,Dh]`:
+```
+xn   = rms_per_stream(res) * g          # RMS over E, separately for each of the H streams; then elementwise gamma; reshaped to [Dh,T]
+lo   = silu( (Wd · xn) / H )            # [R,T]; the division by H is INSIDE the silu
+gate = Wu · lo                          # [Dh,T] -> [E,H,T]
+mixed = (1/H) * sum_over_streams( xn * sigmoid(gate) )   # [E,T]; accumulate streams in index order 0..H
+inj   = Wi · xn                         # [H,T], only when Wi given
+```
+Upstream's Strata engine rounds activations to BF16 before the two projections by default (`gr.hpp`: "historical BF16-rounded reference"; opt-in FP32 contract). The reference graph above is the f32 one. The BF16 rounding is an engine numerics option in S11.
+
+### hc_combine (S04-R011)
+`w[c,t] = 2 * sigmoid(inj[c,t] / H)`; `res_out[:,c,t] = res[:,c,t] + cur[:,t] * w[c,t]` (the same `cur` is added to every stream, scaled per stream; zero injection == plain residual add).
+
+### Full attention layer (12 of 48) (S04-R020)
+Input `cur [E,T]` (the HC-mixed vector).
+1. Optional QSA (if layer ratio `r > 0` and the indexer cache exists): `top_k = qsa_top_k(cur, ...)` (below).
+2. `Qfull = Wq · cur` -> per head h (24): `[q_h(256) | gate_h(256)]` interleaved; `q = RMSnorm(q_h, attn_q_norm)`; `gate = gate_h`. (Reshape order: `Qfull` is viewed as `[2*dh, n_head, T]`, q = first dh of each head, gate = the next dh.)
+3. `K = Wk · cur` -> `[dh, 2, T]`, `K = RMSnorm(K, attn_k_norm)` per kv-head; `V = Wv · cur` -> `[dh, 2, T]` (no norm on V).
+4. IMRoPE on `q` and `K` (see Rope).
+5. Attention: scale `1/sqrt(dh)` (or `attention.scale` if non-zero), causal, GQA (24 q-heads / 2 kv-heads: head h uses kv-head `h / 12`), softmax over keys. With QSA only the cells in `top_k` participate (mask), else all causal cells. Standard softmax attention `[UNVERIFIED: build_attn internals not read; sliding window / softcap / sinks absent in this graph]`.
+6. `out = attn_out * sigmoid(gate)` (elementwise, per element of the 24*256 vector); `y = Wo · out` -> `[E,T]`.
+
+### Rope: IMRoPE (S04-R021)
+`n_rot = 64` of the 256 head dims are rotated; the other 192 pass through unchanged. NEOX-style pairing: pair `i` (0..32) rotates elements `(i, i+32)` of the rotated slice. Angle of pair `i`: `theta_i = P_track(i) * freq_base^(-2i/64)` with `freq_scale=1, ext_factor=0, attn_factor=1` `[UNVERIFIED: yarn params not read from GGUF; no rope scaling keys exist in the Swift file]`.
+`track(i)`: `sector = i % 32` (sect_dims = 11+11+10+0 = 32); if `sector%3==1 && sector < 3*11` -> **h**; elif `sector%3==2 && sector < 3*10` -> **w**; elif `sector%3==0 && sector < 3*11` -> **t**; else the 4th ("extra") position. For pairs 0..31 this reduces to `i % 3` (t,h,w repeating) as stated in `mrope.hpp`. Text has `P_t=P_h=P_w=pos`. Image tokens: `t=p, h=p+y, w=p+x`; text after an image continues at `p+max(nx,ny)` (vision is out of scope, S18).
+`cos/sin` computed in f32 (`rope_yarn` with ext_factor 0 reduces to `cos(theta*freq_scale)`). Strata's CUDA path may use a float64-built table instead (`STRATA_ROPE_TABLE`); S11.
+
+### Linear-attention (gated DeltaNet) layer (36 of 48) (S04-R030)
+Persistent state per sequence per layer: `conv_state [3, conv_dim]` (last `conv_kernel-1` inputs) and `S [dv, dv, Hv]` (f32).
+```
+qkv  = Wqkv · cur                       # [conv_dim, T]
+z    = Wgate · cur                      # [value_dim, T]
+beta = sigmoid(Wbeta · cur)             # [Hv, T]
+a    = Walpha · cur + ssm_dt.bias       # [Hv, T]
+g    = softplus(a) * ssm_a              # [Hv, T]   (ssm_a already holds -exp(A_log); g <= 0)
+conv_in = concat(conv_state, qkv along time)          # [conv_dim, 3+T]
+c[t] = silu( sum_{k=0..3} conv1d[k, ch] * conv_in[ch, t+k] )   # depthwise causal conv, per channel; taps oldest->newest = k 0..3
+new conv_state = last 3 columns of conv_in
+q = c[0:key_dim] -> [dk, Hk, T]; k = c[key_dim:2*key_dim] -> [dk, Hk, T]; v = c[2*key_dim:] -> [dv, Hv, T]
+q = l2n(q); k = l2n(k)      with l2n(x) = rms(x; eps/n) / sqrt(n),  n = dk   (so ~ x/||x||, eps scaled by 1/n)
+q, k repeated along heads so that each K head serves Hv/Hk = 3 consecutive V heads (ggml repeat_4d: head j uses K head j % Hk -- NOT j / 3 !)  [see O3]
+per token t (sequential recurrence), per V head h:
+   S = S * exp(g[h,t])
+   d = (v[:,h,t] - S^T k[:,h,t]) * beta[h,t]        # S^T k : sum over the first S axis (sk[j] = sum_i S[i,j]*k[i])
+   S = S + k[:,h,t] ⊗ d                              # outer product, S[i,j] += k[i]*d[j]
+   o[:,h,t] = S^T (q[:,h,t] / sqrt(dk))              # o[j] = sum_i S[i,j]*q[i]*scale
+out = rms(o per (dv)) * ssm_norm * sigmoid(z)        # gated RMSNorm: normalise o over dv, times gamma, times sigmoid(z) (sigmoid, not silu: the one difference to Qwen3.5)
+y = Wout · out_flattened [value_dim, T] -> [E,T]
+```
+The chunked (prefill) algorithm in `delta-net-base.cpp` must equal this sequential recurrence mathematically; implementations may use any equivalent (chunked) form but must stay within S11 tolerance. State shapes: `S[dv,dv,Hv]` with first axis = the "k" side (index i), second = "v" side (j) per the ggml layout `[S_v, S_v, H_v]`.
+
+### MoE FFN (S04-R040)
+```
+logits = Wr · cur                       # [512,T], router weight F32
+p      = softmax(logits)                # over all 512 experts
+sel    = top-10 indices of p            # no selection bias; ties -> lowest index [UNVERIFIED tie rule]
+w      = p[sel]; w = w / max(sum(w), 6.103515625e-5)    # renormalise top-k (norm_w = true)
+if expert_weights_scale not in {0,1}: w *= scale        # absent in Swift
+y_moe  = sum_k w_k * Wdown_{sel_k} · ( silu(Wgate_{sel_k} · cur) * (Wup_{sel_k} · cur) )
+shared = Wdown_sh · ( silu(Wgate_sh · cur) * (Wup_sh · cur) )
+y      = y_moe + shared * sigmoid( dot(Wsg, cur) )      # Wsg is the [E] vector ffn_gate_inp_shexp; scalar per token
+```
+No expert groups (n_expert_groups<=1), no bias. The expert FFN is SwiGLU: `silu(gate) * up`.
+
+### PLE (per-layer n-gram hash embedding), layer index 1 (S04-R050)
+Hash (host side, exact integer arithmetic in **u64 with wrapping not specified: uses plain `(uint64_t) token * multiplier` which can overflow mod 2^64**; Rust must use `wrapping_mul`):
+```
+for token position i with window ctx[0]=t[i], ctx[s]=t[i-s] for s=1..ngram-1:
+   cut=false; for s in 1..ngram: tok = cut ? NULL : t[i-s] (missing before sequence start -> NULL);
+                 cut = cut || tok<0 || tok==eos; ctx[s] = cut ? eos : tok      # EOS in the window resets everything older; the token's own EOS does not cut its own context
+for n in 2..=ngram:   mixed = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])   # u64 wrapping mul, xor
+   for g in 0..heads_per_ngram: h=(n-2)*heads_per_ngram+g;  row[h] = (mixed % head_vocab[h]) + head_offset[h]   # u64 modulo, then add; must fit i32
+emb[:,i] = concat over h in 0..16 of per_layer_token_embd[:, row[h]]   (each 160 wide) -> 2560
+```
+Image-embedding positions (no token id) use `image_token_id` (else eos) as `ctx[0]`. Predecessor tokens come from the sequence's already-processed tokens (also across chunked prefill and, with speculation, from the accepted history).
+Block (`ple(res, emb, il)`, applied to `res [E,H,T]` before layer `il`'s attention mixer):
+```
+key   = Wple_key · emb          # [Dh,T]
+value = Wple_value · emb        # [E,T]
+key   = rms_per_stream(key)   * g_key            # grouped norm like hc_mix, gamma ple_norm_key
+query = rms_per_stream(res)   * g_query
+s     = sum_over_E(key * query) / sqrt(E)        # [H,T]  per-stream dot product
+gate  = sigmoid( sign(s) * sqrt(max(|s|, 1e-6)) )
+gated = value (broadcast to H streams) * gate    # [E,H,T]
+normed= rms_per_stream(gated) * g_conv           # gamma ple_norm_conv, on the flattened [Dh,T]
+conv  = silu( depthwise causal conv over time of `normed` (flattened [Dh,T]), kernel 4, DILATION = ngram_size (3):
+              out[c,t] = sum_{k=0..3} w[k,c] * normed[c, t - (3-k)*3] )     # history (K-1)*dil = 9 steps carried in a per-sequence state
+res_out = res + gated + conv
+```
+Conv history is part of recurrent state (`(K-1)*dil = 9` columns × Dh channels); chunked prefill must equal single-shot.
+
+### QSA: sparse attention block selection (attention layers with `r > 0`) (S04-R060)
+Indexer keys are cached **raw** (per cell): `k_raw = Wik · cur [128]`. Blocks = groups of `r=4` consecutive positions (position index `idx`; block `b = idx / r`); only **complete** blocks (all r slots present) are pooled; cells in the incomplete tail are never pooled and always visible to the current query.
+```
+pooled_b = mean over the r raw keys of block b;  pooled_b = rms(pooled_b)*g_ik;  then IMRoPE at the block's position ( = block start index b*r, all 3 tracks equal for text ).
+q_i      = rope( rms( Wiq · cur ) * g_iq )  per indexer head (4 heads × 128), rope with the query token's position
+score(b) = sum_{head=0..3} relu( q_i[head] · pooled_b )          # DeepSeek "lightning indexer"
+(token-level) every cell inherits its block's score; the visible tail (tokens at index >= ((q_idx+1)/r)*r, i.e. incomplete block containing/after the query) gets +1e9 so it always wins top-k; cells that are future/foreign get -inf (the ordinary attention mask is added)
+top-k width = min(n_kv, indexer_top_k + r - 1) over cells ( = 2048+3 cells, i.e. up to 2048 cells' worth of whole blocks plus the tail )
+attention mask for this query = original causal mask restricted to the selected cells (everything else -inf)
+```
+This is exactly specified only for a single text sequence with no gaps; the llama.cpp implementation also handles multi-sequence caches, unpooled leftover cells ("dead block" with finite bias), and 2D image positions (ranking cells by (t,y,x)). For our scope: **single-sequence text positions contiguous from 0** are normative; other cases are `[OPEN]`.
+Edge: context shorter than `top_k` cells ⇒ all causal cells selected ⇒ QSA == dense attention (**S04-R061**, a strong test: for contexts <= 2048 tokens QSA layers must equal dense attention up to tie behaviour at the boundary).
+
+### Output (S04-R070)
+`logits[v,t] = sum_e output[e,v] * cur[e,t]`, f32 `[V,T]`. Only positions that need logits are computed (prompt prefill needs the last one only).
+
+## Tolerances / parity metric
+Defined in S11. Proposed: greedy top-1 token agreement with the upstream oracle over the corpus; relative L2 on final logits < 1e-2 for the CPU f32 reference vs the oracle (to be set from oracle self-variance, since Strata rounds HC activations to BF16 by default).
+
+## Test-vector plan
+1. **Op-level vectors** from tiny random weights generated in Python (numpy f32 straight from the formulas above) *and* cross-checked against `llama.cpp` graph via a synthetic tiny GGUF of arch qwen4exp (the converter + upstream `llama-cli`/`test-*` build in scratch): hc_mix, hc_combine, gated DeltaNet step + chunk, gated rms, MoE router (incl. ties), PLE hash (incl. EOS reset, u64 overflow cases), PLE block incl. conv history across chunk boundaries, IMRoPE angles, QSA top-k (short and long contexts, tail handling).
+2. **Layer-level:** one recurrent layer and one attention layer from the real Swift weights (needs lazily loaded blocks) vs upstream's per-layer dumps (`ref/load.py` hints at a reference loader; Strata has `tests/core`, `tests/data` fixtures to mine).
+3. **Model-level:** first N prompts' logits/top-5 from the running oracle `strata.service` (OpenAI `logprobs`), greedy token sequences of 64 tokens.
+4. **Invariants:** chunked prefill == token-by-token decode (recurrent state, conv state, PLE conv state); batch-size independence; QSA == dense when n_kv <= top_k; permuting experts order irrelevant.
+
+## Open questions
+- **O1** Does Strata's engine implement this graph with the same operation order/precision (BF16-rounded HC activations, Q8-quantised activations for quantised matmuls)? Required to know how tight parity can be (S11, reading `src/kernels`).
+- **O2** `build_attn` / mask semantics (sliding windows? none expected). Read `llama-graph.cpp::build_attn_mha`.
+- **O3** The head-repeat rule for K->V heads (`ggml_repeat_4d` tiles, i.e. V head `j` uses K head `j % Hk`; HF Qwen3-Next uses `repeat_interleave`, i.e. `j / 3`). The converter has `_LinearAttentionVReorderBase` that **reorders V heads at conversion time** to make the tiled repeat correct. So the rule in the GGUF is `j % Hk`, and the HF `j/3` rule is compensated in the weights. Confirm by reading the base class; matters if we ever read non-reordered weights.
+- **O4** Whether `attn_q_norm`/`attn_k_norm`/`ssm_norm` get the `+1` fold (see gamma convention).
+- **O5** `LLAMA_MAX_PLE_NGRAM`, `LLAMA_MAX_PLE_HEADS` constants; PLE for multiple layers is unsupported upstream, we mirror that.
+- **O6** MTP draft layer (separate GGUF `mtp-q2_0.gguf`, 31 tensors) is S06.
+- **O7** DeepSeek V4.1-Flash and Qwen3.6-35B-A3B are other families (`dsv4_*` fields hint that DSV4 shares HC/compressed-attention machinery); S17.
