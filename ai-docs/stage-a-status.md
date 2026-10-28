@@ -1,5 +1,7 @@
 # Stage A status (specification) —
 
+> **Update (same day, later): Stage B/C have started.** Implemented and tested so far: `strata-gguf` (S01, 12 quant types bit-exact vs ggml, container, split sets, real Swift pack census), `strata-tok` (S02, 742-case corpus incl. real 248k vocab, all-code-point Unicode scan), `strata-template` (S03, 108 cases byte-identical to jinja2 on two real templates), `strata-engine` (S05 sampler; S11 activation quantisers; reference CPU engine for **qwen35moe** verified against llama.cpp on the real Qwen3.6-35B-A3B model: next-token KL 4.6e-3, identical top-5, 2.7 tok/s), `strata-cli` (`strata generate`). `scripts/ci.sh` (fmt, clippy -D warnings, tests, spec coverage) is green; 61 of 168 requirement ids have tests. Not started: qwen4exp-specific layers (HC, QSA, PLE), server (S12), config (S13), HIP/GPU backends, speculation, caches, packs/download, CLI `launch`/`connect`.
+
 All 17 specs are **drafted** (none *reviewed/accepted* yet). 169 distinct requirement IDs exist. This page is the honest ledger: depth, risk, and what blocks acceptance.
 
 | Spec | Depth | Evidence base | Biggest gap / risk | Blocks |
