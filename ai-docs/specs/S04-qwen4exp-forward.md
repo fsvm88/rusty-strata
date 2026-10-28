@@ -50,7 +50,7 @@ Every layer, two HC modules `hc_attn_*` and `hc_ffn_*`: `norm [Dh]`(->[E,H]), `d
 MoE (every layer): `ffn_gate_inp [E,512]` (router, F32 ✓), `ffn_up_exps [E,640,512]`, `ffn_gate_exps [E,640,512]` (or fused `ffn_gate_up_exps`), `ffn_down_exps [640,E,512]` ✓, shared expert `ffn_{gate,up}_shexp [E,640]`, `ffn_down_shexp [640,E]`, scalar gate `ffn_gate_inp_shexp [E]` ✓.
 Attention layers (12): `attn_q [E, 2*dh*24=12288]` (q and gate interleaved per head) ✓, `attn_k [E, dh*2=512]` ✓, `attn_v [E,512]` ✓, `attn_output [dh*24=6144, E]` ✓, `attn_q_norm [dh]`, `attn_k_norm [dh]` ✓, `indexer.q_proj [E, 4*128=512]` ✓, `indexer.k_proj [E,128]` ✓, `indexer.q_norm [128]`, `indexer.k_norm [128]` ✓.
 Recurrent layers (36): `attn_qkv [E, conv_dim=10240]` ✓, `attn_gate [E, value_dim=6144]` ✓, `ssm_conv1d [4, conv_dim]` ✓, `ssm_dt.bias [48]` ✓, `ssm_a [48]` ✓ (no `.weight` suffix), `ssm_beta [E,48]`, `ssm_alpha [E,48]` (BF16 ✓), `ssm_norm [dv=128]` ✓, `ssm_out [6144, E]` ✓.
-PLE layer (index 1): `ple_key [E=2560, Dh]`... wait: input is the 2560-wide gathered embedding (`160*16`), output `Dh`: GGUF shows `ple_key [2560,10240]` ✓; `ple_value [2560,2560]` ✓; `ple_norm_{key,query,conv} [Dh]`(->[E,H]) ✓; `ple_conv1d [4, Dh]` ✓.
+PLE layer (index 1): `ple_key [2560,10240]` ✓ (input is the 2560-wide gathered embedding `160*16`, output `Dh`); `ple_value [2560,2560]` ✓; `ple_norm_{key,query,conv} [Dh]`(->[E,H]) ✓; `ple_conv1d [4, Dh]` ✓.
 - **Gamma convention (converter):** norm gammas `hc_*_norm`, `output_hc_norm`, `ple_norm_*`, `indexer.{q,k}_norm` are stored as **(1 + w)** already (Gemma-style zero-centred), so the runtime multiplies by the stored tensor directly. Other RMS norms (`attn_q_norm`, `attn_k_norm`, `ssm_norm`) are regular weights as written by the inherited converter rule `[UNVERIFIED]` whether that rule also adds 1 for them (check `Qwen3.5` base converter before accepting).
 
 ## Forward pass
@@ -108,7 +108,7 @@ c[t] = silu( sum_{k=0..3} conv1d[k, ch] * conv_in[ch, t+k] )   # depthwise causa
 new conv_state = last 3 columns of conv_in
 q = c[0:key_dim] -> [dk, Hk, T]; k = c[key_dim:2*key_dim] -> [dk, Hk, T]; v = c[2*key_dim:] -> [dv, Hv, T]
 q = l2n(q); k = l2n(k)      with l2n(x) = rms(x; eps/n) / sqrt(n),  n = dk   (so ~ x/||x||, eps scaled by 1/n)
-q, k repeated along heads so that each K head serves Hv/Hk = 3 consecutive V heads (ggml repeat_4d: head j uses K head j % Hk -- NOT j / 3 !)  [see O3]
+q, k repeated along heads so that each K head serves Hv/Hk = 3 consecutive V heads (ggml `repeat_4d` tiles, which I read as V head j <- K head `j % Hk`, not `j / 3`; `[UNVERIFIED]`, see O3)
 per token t (sequential recurrence), per V head h:
    S = S * exp(g[h,t])
    d = (v[:,h,t] - S^T k[:,h,t]) * beta[h,t]        # S^T k : sum over the first S axis (sk[j] = sum_i S[i,j]*k[i])
