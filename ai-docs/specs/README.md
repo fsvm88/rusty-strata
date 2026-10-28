@@ -16,7 +16,7 @@ Status of this table is the source of truth for Gate 1.
 | S09 | Prefill pipeline (chunked, layer streaming, CPU share) | `src/prefill`, `docs/DETAILS.md` | not-started |
 | S10 | Conversation/prompt cache, snapshots, message-boundary cache, save/restore | `src/core/conversation_*`, `docs/{MESSAGE_BOUNDARY_CACHE,PROMPT_CACHE_TAIL}.md` | not-started |
 | S11 | Backend abstraction + kernel catalogue + numerics policy; HIP kernel-language spike | `src/kernels`, `docs/AMD_HIP*.md` | not-started |
-| S12 | Server API: OpenAI chat/completions/models, Anthropic messages, Responses, SSE, tools, MCP client, structured output, reasoning handling, slots/parallel, cancel, errors | `serve/*.py` + tests | not-started |
+| S12 | Server API: OpenAI chat/completions/models, Anthropic messages, Responses, SSE, tools, MCP client, structured output, reasoning handling, slots/parallel, cancel, errors | `serve/*.py` + tests | **drafted (master)** ([S12](S12-server-api.md)); sub-specs S12a-h not written |
 | S13 | Config/run-config/presets, lazy load + idle unload, VRAM reserve | `serve/runconfig.py`, `strata-*.json` | not-started |
 | S14 | CLI: launch/plan/status/stop/show-key/connect/monitor, pack download, hardware detection | GitHub `strata_cli/`, `strata_control/`, `docs/TERMINAL*.md` | not-started |
 | S15 | Observability: Prometheus, telemetry, logs | `serve/{prometheus,telemetry}.py`, `docs/monitoring` | not-started |
