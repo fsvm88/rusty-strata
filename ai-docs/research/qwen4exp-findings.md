@@ -17,7 +17,7 @@ head dim 256 (key and value); RoPE base 1e7, rope dim 64, mrope sections [11,11,
   [160, 320001536], IQ4_NL, enormous), conv kernel 4, only on layer index 1 (`ple.layers=[1]`).
 - Tensor type mix in shard 1: F32(0), F16(1), Q8_0(8), Q6_K(14), IQ2_XXS(16), IQ4_NL(20), IQ3_S(21), IQ2_S(22), IQ4_XS(23),
   IQ1_M(29), BF16(30), Q2_0(42, custom in Strata's ggml). Type ids from `third_party/llama.cpp/ggml/include/ggml.h` for 23/30/40/41/42;
-  others from memory of ggml numbering `[UNVERIFIED]` - S01 must confirm from the header.
+  confirmed against ggml.h in S01. Note: the pack named IQ2_XS has no IQ2_XS tensors (see S01).
 - Expert tensors are fused 3-D (`ffn_*_exps` [in, out, 512]); experts of a layer mix quant types across layers.
 - Tokenizer: `gpt2` BPE, pre-tokenizer `qwen35`, 248,320 tokens, 247,587 merges; chat template embedded in GGUF.
 - Separate MTP file (`mtp/mtp-q2_0.gguf` and a `mtp/rt` dir), an expert profile (`data/expert-profile.bin`), and a "pack"
