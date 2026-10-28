@@ -20,6 +20,8 @@ incremental (streaming) UTF-8 decoding. Bit-exact: a one-id difference changes t
   243 UNUSED(5) named `[PAD<id>]` (248077..248319).
 - `bos=padding=248044`, `eos=248046`, `add_bos_token=false`. GGUF metadata `tokenizer.ggml.eos_token_id` etc.; `tokenizer.ggml.pre='qwen35'`.
 
+- **Cross-oracle check (`tools/oracle/tokcmp.py`):** upstream's `strata_tokenizer.py` (with `parse_special=True`) and the llama.cpp fork's `llama-tokenize` (built CPU-only, ADR 0005) produced **identical ids on 39/39 test strings** (ASCII, CRLF runs, tabs, CJK, Arabic, Devanagari, Hangul, emoji incl. flags, combining marks, NBSP/zero-width/BOM, control chars, contractions, special/control tokens, near-miss `<|im_star`, 300×`x`). So the reference tokenizer == llama.cpp on that corpus. Not yet covered: all-code-point Unicode differential, random fuzz, very long inputs, `parse_special=false`.
+
 ## Requirements
 - **S02-R001 Construction** from GGUF metadata (`tokenizer.ggml.{model,pre,tokens,token_type,merges,*_token_id}`, `add_bos_token`); `model` must be `gpt2`, else error naming it. `pre` selects a pre-tokenizer from a registry; only `qwen35` is specified now (S17 adds others). Unknown `pre` = error (never a silent default).
 - **S02-R002 Validation:** tokens must be unique; each merge is exactly two space-separated tokens, both in the vocabulary; error otherwise (reference raises on all three).

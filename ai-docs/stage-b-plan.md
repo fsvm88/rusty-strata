@@ -33,7 +33,7 @@ Parses `ai-docs/specs/*.md` for `**Sxx-Rnnn**` IDs and `// covers Sxx-Rnnn` (or 
 8. **M1 model-level** (needs `qwen35moe` model + oracle): layer-by-layer tensor dumps from llama.cpp fork vs our CPU engine; greedy 32-token continuation parity.
 
 ## Oracle tooling tasks
-- [x] Scratch build of llama.cpp fork configured (CPU, Ninja) — binaries: see session state.
+- [x] Scratch build of llama.cpp fork (CPU, Ninja): `llama-debug llama-completion llama-tokenize` built and working; recipe in `tools/README.md`.
 - [ ] `tools/oracle/build.sh` (copy tree → scratch → cmake → ninja `llama-debug llama-completion llama-tokenize`), idempotent.
 - [ ] Tensor dump harness: use `llama-debug` (eval callback) to dump named intermediate tensors (`hc_mixed`, `linear_attn_out`, `ffn_moe_out`, `result_norm`, ...) for a prompt; the fork's `cb(...)` names in `qwen4exp.cpp`/`qwen35moe.cpp` are the stable handles.
 - [ ] Fixture format: `.npy`-like raw f32 with a JSON header (shape, dtype, tensor name, layer, token range) + provenance.

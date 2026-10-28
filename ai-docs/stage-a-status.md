@@ -23,7 +23,7 @@ All 17 specs are **drafted** (none *reviewed/accepted* yet). 169 distinct requir
 | S17 Multi-arch | medium | llama.cpp fork survey | LayerPlan genericity | M1 (qwen35moe) |
 
 ## Open questions that gate Stage B work (resolve first)
-1. **Oracle build works?** llama.cpp fork builds CPU-only here (ADR 0005): configure OK; binaries pending (see session state). Needed for every model-level fixture.
+1. **Oracle build works — YES.** llama.cpp fork builds CPU-only (`llama-debug`, `llama-completion`, `llama-tokenize`; recipe in `tools/README.md`) and `llama-tokenize` agrees with upstream's Python tokenizer on 39/39 strings (S02). Still untested: running a model forward pass (`qwen35moe` 11.5 GB; `qwen4exp` 64 GB).
 2. **S03-O1/O2** template engine + golden provenance → decide by running minijinja vs Python on the corpus (first Stage B experiment).
 3. **S02-O1/O2** Unicode drift measurement (first Stage B experiment).
 4. **S04 `build_attn_mha`** and rope yarn parameters: read before writing S04 tests.
