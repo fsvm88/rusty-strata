@@ -18,7 +18,7 @@ Status of this table is the source of truth for Gate 1.
 | S11 | Backend abstraction + kernel catalogue + numerics policy; HIP kernel-language spike | `src/kernels`, `docs/AMD_HIP*.md` | not-started |
 | S12 | Server API: OpenAI chat/completions/models, Anthropic messages, Responses, SSE, tools, MCP client, structured output, reasoning handling, slots/parallel, cancel, errors | `serve/*.py` + tests | **drafted (master)** ([S12](S12-server-api.md)); sub-specs S12a-h not written |
 | S13 | Config/run-config/presets, lazy load + idle unload, VRAM reserve | `serve/runconfig.py`, `strata-*.json` | not-started |
-| S14 | CLI: launch/plan/status/stop/show-key/connect/monitor, pack download, hardware detection | GitHub `strata_cli/`, `strata_control/`, `docs/TERMINAL*.md` | not-started |
+| S14 | CLI: launch/plan/status/stop/show-key/connect/monitor, pack download, hardware detection | GitHub `strata_cli/`, `strata_control/`, `docs/TERMINAL_LAUNCH.md` | **drafted (scope+flags)** ([S14](S14-cli.md)); Python not read |
 | S15 | Observability: Prometheus, telemetry, logs | `serve/{prometheus,telemetry}.py`, `docs/monitoring` | not-started |
 | S16 | Pack format + model catalog + HF download | `setup.py`, packs dir, `docs/MODELS.md` | not-started |
 | S17 | Multi-architecture strategy for "any MoE" (arch registry, GGUF key mapping per arch) | llama.cpp `llama-arch.*`, `llama-model.cpp` | not-started |
