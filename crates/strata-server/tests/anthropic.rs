@@ -1,0 +1,424 @@
+//! S12b: Anthropic Messages over the scripted MockEngine.
+#![allow(missing_docs)]
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use strata_server::anthropic::pin_billing_stamp;
+use strata_server::engine::{Engine, MockEngine};
+use strata_server::{ServerConfig, router};
+use tower::ServiceExt;
+
+fn app(e: Arc<MockEngine>) -> Router {
+    router(e, ServerConfig::default())
+}
+
+async fn post(
+    a: &Router,
+    path: &str,
+    body: &Value,
+    headers: &[(&str, &str)],
+) -> (StatusCode, String) {
+    let mut req = Request::post(path).header("content-type", "application/json");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let res = a
+        .clone()
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let st = res.status();
+    (
+        st,
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap(),
+    )
+}
+
+fn msg(text: &str) -> Value {
+    json!({"model": "claude", "max_tokens": 200, "messages": [{"role": "user", "content": text}]})
+}
+
+fn events(body: &str) -> Vec<(String, Value)> {
+    body.split("\n\n")
+        .filter(|f| !f.is_empty())
+        .map(|f| {
+            let name = f
+                .lines()
+                .find_map(|l| l.strip_prefix("event: "))
+                .unwrap()
+                .to_owned();
+            let data = f.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+            (name, serde_json::from_str(data).unwrap())
+        })
+        .collect()
+}
+
+const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+
+// covers S12b-R001
+// covers S12b-R003
+#[tokio::test(flavor = "multi_thread")]
+async fn non_stream_message_with_thinking_and_text() {
+    let e = Arc::new(MockEngine::new(&["Let me think.</think>\n\nHello!"]));
+    let (st, body) = post(&app(e), "/v1/messages", &msg("Hi"), &[]).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["type"], "message");
+    assert_eq!(v["role"], "assistant");
+    assert!(v["id"].as_str().unwrap().starts_with("msg_") && v["id"].as_str().unwrap().len() == 28);
+    assert_eq!(
+        v["content"][0],
+        json!({"type": "thinking", "thinking": "Let me think.", "signature": ""})
+    );
+    assert_eq!(v["content"][1], json!({"type": "text", "text": "Hello!"}));
+    assert_eq!(v["stop_reason"], "end_turn");
+    assert_eq!(v["stop_sequence"], Value::Null);
+    assert!(
+        v["usage"]["input_tokens"].as_u64().unwrap() > 0
+            && v["usage"]["output_tokens"].as_u64().unwrap() > 0
+    );
+    assert_eq!(v["usage"]["cache_read_input_tokens"], 0);
+}
+
+// covers S12b-R002
+#[tokio::test(flavor = "multi_thread")]
+async fn stream_event_sequence() {
+    let e = Arc::new(MockEngine::new(&["Hmm</think>Hello"]));
+    let mut b = msg("Hi");
+    b["stream"] = json!(true);
+    let (st, body) = post(&app(e), "/v1/messages?beta=true", &b, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    let ev = events(&body);
+    let names: Vec<&str> = ev.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names.first(), Some(&"message_start"));
+    assert_eq!(&names[names.len() - 2..], ["message_delta", "message_stop"]);
+    assert_eq!(ev[0].1["message"]["content"], json!([]));
+    assert_eq!(ev[0].1["message"]["usage"]["output_tokens"], 0);
+    assert!(
+        ev[0].1["message"]["usage"]["input_tokens"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    // blocks: thinking (start, deltas, stop) then text (start, deltas, stop), indices 0 and 1
+    let starts: Vec<&Value> = ev
+        .iter()
+        .filter(|(n, _)| n == "content_block_start")
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(
+        starts[0]["content_block"],
+        json!({"type": "thinking", "thinking": "", "signature": ""})
+    );
+    assert_eq!(
+        starts[1]["content_block"],
+        json!({"type": "text", "text": ""})
+    );
+    assert_eq!(
+        (starts[0]["index"].clone(), starts[1]["index"].clone()),
+        (json!(0), json!(1))
+    );
+    let stops = names.iter().filter(|n| **n == "content_block_stop").count();
+    assert_eq!(stops, 2);
+    let think: String = ev
+        .iter()
+        .filter_map(|(_, v)| v["delta"]["thinking"].as_str())
+        .collect();
+    let text: String = ev
+        .iter()
+        .filter_map(|(_, v)| v["delta"]["text"].as_str())
+        .collect();
+    assert_eq!((think.as_str(), text.as_str()), ("Hmm", "Hello"));
+    // every stop closes the block that is open, in order: start0 ... stop0 start1 ... stop1
+    let order: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| n.starts_with("content_block_s"))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "content_block_start",
+            "content_block_stop",
+            "content_block_start",
+            "content_block_stop"
+        ]
+    );
+    let last = &ev[ev.len() - 2].1;
+    assert_eq!(last["delta"]["stop_reason"], "end_turn");
+    assert!(last["usage"]["output_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(last["usage"]["cache_read_input_tokens"], 0);
+    assert!(last["usage"]["input_tokens"].as_u64().unwrap() > 0);
+}
+
+// covers S12b-R004
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_use_block_and_stop_reason() {
+    let script = format!("</think>Checking.\n\n{CALL}");
+    let e = Arc::new(MockEngine::new(&[script.as_str()]));
+    let mut b = msg("weather in Paris?");
+    b["tools"] = json!([{"name": "get_weather", "description": "d", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}]);
+    let (_, body) = post(&app(e.clone()), "/v1/messages", &b, &[]).await;
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        v["content"][0],
+        json!({"type": "text", "text": "Checking."})
+    );
+    let tu = &v["content"][1];
+    assert_eq!(
+        (tu["type"].clone(), tu["name"].clone(), tu["input"].clone()),
+        (
+            json!("tool_use"),
+            json!("get_weather"),
+            json!({"city": "Paris"})
+        )
+    );
+    assert!(tu["id"].as_str().unwrap().starts_with("call_"));
+    assert_eq!(v["stop_reason"], "tool_use");
+    // streamed: input arrives as one input_json_delta
+    b["stream"] = json!(true);
+    let (_, body) = post(&app(e), "/v1/messages", &b, &[]).await;
+    let ev = events(&body);
+    let delta = ev
+        .iter()
+        .find(|(_, v)| v["delta"]["type"] == "input_json_delta")
+        .unwrap();
+    assert_eq!(delta.1["delta"]["partial_json"], r#"{"city": "Paris"}"#);
+    assert_eq!(
+        ev.iter()
+            .filter(|(n, _)| n == "content_block_start")
+            .count(),
+        2
+    );
+    assert_eq!(ev[ev.len() - 2].1["delta"]["stop_reason"], "tool_use");
+}
+
+// covers S12b-R005
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_reasons() {
+    let e = Arc::new(MockEngine::new(&["</think>one two STOP three"]));
+    let mut b = msg("x");
+    b["stop_sequences"] = json!(["STOP"]);
+    let v: Value =
+        serde_json::from_str(&post(&app(e.clone()), "/v1/messages", &b, &[]).await.1).unwrap();
+    assert_eq!(
+        (v["stop_reason"].clone(), v["stop_sequence"].clone()),
+        (json!("stop_sequence"), json!("STOP"))
+    );
+    assert_eq!(v["content"][0]["text"], "one two ");
+    let mut b = msg("x");
+    b["max_tokens"] = json!(4);
+    let v: Value =
+        serde_json::from_str(&post(&app(e.clone()), "/v1/messages", &b, &[]).await.1).unwrap();
+    assert_eq!(v["stop_reason"], "max_tokens");
+    assert_eq!(v["usage"]["output_tokens"], 4);
+    let v: Value =
+        serde_json::from_str(&post(&app(e), "/v1/messages", &msg("x"), &[]).await.1).unwrap();
+    assert_eq!(v["stop_reason"], "end_turn");
+}
+
+// covers S12b-R006
+#[test]
+fn billing_stamp_is_pinned() {
+    let s = "x-anthropic-billing-header: cc_version=2.1.170.bf4; cc_entrypoint=sdk-cli; cch=b145e; You are Claude Code.";
+    assert_eq!(
+        pin_billing_stamp(s),
+        "x-anthropic-billing-header: cc_version=2.1.170.fff; cc_entrypoint=sdk-cli; cch=fffff; You are Claude Code."
+    );
+    // a plain version (3 parts) is kept; only cch changes
+    let s = "x-anthropic-billing-header: cc_version=2.1.170; cch=ab12;";
+    assert_eq!(
+        pin_billing_stamp(s),
+        "x-anthropic-billing-header: cc_version=2.1.170; cch=ffff;"
+    );
+    // only at the very start
+    let s = "You are helpful. x-anthropic-billing-header: cch=b145e;";
+    assert_eq!(pin_billing_stamp(s), s);
+    let s = "no header cch=abcde;";
+    assert_eq!(pin_billing_stamp(s), s);
+    // values beyond the bounds are left alone
+    let long = format!("x-anthropic-billing-header: cch={};", "a".repeat(17));
+    assert_eq!(pin_billing_stamp(&long), long);
+    assert_eq!(pin_billing_stamp(""), "");
+}
+
+// covers S12b-R006
+// covers S12b-R007
+#[tokio::test(flavor = "multi_thread")]
+async fn system_and_message_blocks_become_template_messages() {
+    let e = Arc::new(MockEngine::new(&["</think>ok"]));
+    let b = json!({"model": "c", "max_tokens": 50,
+        "system": [{"type": "text", "text": "Be "}, {"type": "text", "text": "brief."}],
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "weather?"}]},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "checking"}, {"type": "tool_use", "id": "t1", "name": "get_weather", "input": {"city": "Paris"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "sunny"}]}, {"type": "text", "text": "thanks"}]}]});
+    let (st, body) = post(&app(e.clone()), "/v1/messages", &b, &[]).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let seen = e.seen.lock().unwrap();
+    let prompt = e.tokenizer().decode(&seen[0].ids).unwrap();
+    // mock template prints "<|im_start|>{role}\n{content}<|im_end|>\n" for each message, in order
+    let roles: Vec<&str> = prompt
+        .split("<|im_start|>")
+        .skip(1)
+        .map(|t| t.split('\n').next().unwrap())
+        .collect();
+    assert_eq!(
+        roles,
+        ["system", "user", "assistant", "tool", "user", "assistant"],
+        "{prompt:?}"
+    );
+    assert!(
+        prompt.starts_with("<|im_start|>system\nBe brief.<|im_end|>"),
+        "{prompt:?}"
+    );
+    assert!(
+        prompt.contains("<|im_start|>tool\nsunny<|im_end|>"),
+        "{prompt:?}"
+    );
+    assert!(
+        prompt.contains("<|im_start|>user\nthanks<|im_end|>"),
+        "{prompt:?}"
+    );
+}
+
+// covers S12b-R007
+// covers S12b-R008
+#[tokio::test(flavor = "multi_thread")]
+async fn validation_errors() {
+    let e = Arc::new(MockEngine::new(&["</think>ok"]));
+    let a = app(e);
+    let bad = [
+        json!({"max_tokens": 5}),
+        json!({"max_tokens": 5, "messages": "x"}),
+        json!({"max_tokens": 5, "messages": [{"role": "user"}]}),
+        json!({"max_tokens": 5, "messages": [{"role": "robot", "content": "x"}]}),
+        json!({"max_tokens": 5, "messages": [{"role": "user", "content": 5}]}),
+        json!({"max_tokens": 5, "messages": [{"role": "user", "content": "x"}], "tools": [{"description": "no name"}]}),
+        json!({"max_tokens": 5, "messages": [{"role": "user", "content": "x"}], "tools": [{"name": "f", "input_schema": "bad"}]}),
+        json!({"max_tokens": 5, "messages": [{"role": "user", "content": "x"}], "temperature": -1}),
+        json!({"max_tokens": 5, "messages": [{"role": "user", "content": "x"}], "stop_sequences": "STOP"}),
+        json!({"max_tokens": 5, "messages": [{"role": "user", "content": "x"}], "output_config": {"effort": "ludicrous"}}),
+    ];
+    for b in bad {
+        let (st, body) = post(&a, "/v1/messages", &b, &[]).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{b} -> {body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["error"]["type"],
+            "invalid_request_error"
+        );
+    }
+}
+
+// covers S12b-R009
+#[tokio::test(flavor = "multi_thread")]
+async fn thinking_controls() {
+    let e = Arc::new(MockEngine::new(&["ok"]));
+    let ends_closed = |e: &Arc<MockEngine>| {
+        let seen = e.seen.lock().unwrap();
+        e.tokenizer()
+            .decode(&seen.last().unwrap().ids)
+            .unwrap()
+            .ends_with("</think>\n\n")
+    };
+    let mut b = msg("x");
+    b["thinking"] = json!({"type": "disabled"});
+    post(&app(e.clone()), "/v1/messages", &b, &[]).await;
+    assert!(ends_closed(&e));
+    let mut b = msg("x");
+    b["thinking"] = json!({"type": "enabled", "budget_tokens": 1024});
+    let (st, _) = post(&app(e.clone()), "/v1/messages", &b, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !ends_closed(&e),
+        "enabled thinking leaves the think block open"
+    );
+    let mut b = msg("x");
+    b["output_config"] = json!({"effort": "low"});
+    assert_eq!(
+        post(&app(e.clone()), "/v1/messages", &b, &[]).await.0,
+        StatusCode::OK
+    );
+    post(&app(e.clone()), "/v1/messages", &msg("x"), &[]).await;
+    assert!(
+        !ends_closed(&e),
+        "unasked: the template's default (it thinks)"
+    );
+}
+
+// covers S12b-R010
+#[tokio::test(flavor = "multi_thread")]
+async fn count_tokens_matches_the_prompt_without_running_the_model() {
+    let e = Arc::new(MockEngine::new(&["</think>ok"]));
+    let b = msg("count my tokens please");
+    let (st, body) = post(&app(e.clone()), "/v1/messages/count_tokens", &b, &[]).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let n = serde_json::from_str::<Value>(&body).unwrap()["input_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(e.seen.lock().unwrap().is_empty(), "the model must not run");
+    let v: Value = serde_json::from_str(&post(&app(e), "/v1/messages", &b, &[]).await.1).unwrap();
+    assert_eq!(
+        v["usage"]["input_tokens"].as_u64().unwrap(),
+        n,
+        "same prompt as the real request"
+    );
+    let (st, _) = post(
+        &app(Arc::new(MockEngine::new(&["x"]))),
+        "/v1/messages/count_tokens",
+        &json!({"messages": "bad"}),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+// covers S12b-R011
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_headers() {
+    let e = Arc::new(MockEngine::new(&["</think>ok"]));
+    let a = router(
+        e,
+        ServerConfig {
+            api_key: Some("k".into()),
+        },
+    );
+    assert_eq!(
+        post(&a, "/v1/messages", &msg("x"), &[]).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post(
+            &a,
+            "/v1/messages",
+            &msg("x"),
+            &[("x-api-key", "k"), ("anthropic-version", "2023-06-01")]
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(
+            &a,
+            "/v1/messages?beta=true",
+            &msg("x"),
+            &[("authorization", "Bearer k")]
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(&a, "/v1/messages/count_tokens", &msg("x"), &[])
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+}

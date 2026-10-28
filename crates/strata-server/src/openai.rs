@@ -26,7 +26,7 @@ pub struct ChatRequest {
 }
 
 /// Maps a client's reasoning effort spelling onto the template's kwargs (spec S12 pipeline step 2).
-fn effort_kwargs(v: &Value, kwargs: &mut Map<String, Value>) -> Result<(), ApiError> {
+pub(crate) fn effort_kwargs(v: &Value, kwargs: &mut Map<String, Value>) -> Result<(), ApiError> {
     let Some(s) = (match v {
         Value::Null => None,
         Value::String(s) if s.is_empty() => None,
@@ -70,7 +70,7 @@ fn tool_arguments(v: Option<&Value>) -> Value {
     }
 }
 
-fn number(req: &Value, key: &str) -> Result<Option<f64>, ApiError> {
+pub(crate) fn number(req: &Value, key: &str) -> Result<Option<f64>, ApiError> {
     match req.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v
@@ -227,6 +227,21 @@ pub fn parse_chat_request(req: &Value) -> Result<ChatRequest, ApiError> {
         }
     };
 
+    let sampling = parse_sampling(req)?;
+    let stop = stop_strings(req).map_err(ApiError::invalid)?;
+    Ok(ChatRequest {
+        messages,
+        tools,
+        kwargs,
+        stream: obj.get("stream").and_then(Value::as_bool).unwrap_or(false),
+        max_new,
+        sampling,
+        stop,
+    })
+}
+
+/// Sampling parameters shared by the OpenAI and Anthropic request shapes (spec S12a-R006). Absent temperature = greedy.
+pub(crate) fn parse_sampling(req: &Value) -> Result<SamplerParams, ApiError> {
     let mut sampling = SamplerParams {
         temperature: 0.0,
         ..SamplerParams::default()
@@ -282,14 +297,5 @@ pub fn parse_chat_request(req: &Value) -> Result<ChatRequest, ApiError> {
     sampling
         .validate()
         .map_err(|e| ApiError::invalid(e.to_string()))?;
-    let stop = stop_strings(req).map_err(ApiError::invalid)?;
-    Ok(ChatRequest {
-        messages,
-        tools,
-        kwargs,
-        stream: obj.get("stream").and_then(Value::as_bool).unwrap_or(false),
-        max_new,
-        sampling,
-        stop,
-    })
+    Ok(sampling)
 }

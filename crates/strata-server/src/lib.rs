@@ -1,5 +1,6 @@
 //! HTTP API server over an [`Engine`] (spec S12): OpenAI-compatible chat completions, models and health.
 
+pub mod anthropic;
 pub mod cpu;
 pub mod engine;
 pub mod error;
@@ -63,6 +64,8 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
         .route("/v1/models", get(models))
         .route("/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(messages))
+        .route("/v1/messages/count_tokens", post(count_tokens))
         .fallback(|| async { ApiError::not_found() })
         .with_state(state)
 }
@@ -114,7 +117,7 @@ async fn models(State(s): State<Shared>, headers: HeaderMap) -> Result<Response,
 }
 
 /// What the worker sends back.
-enum Out {
+pub(crate) enum Out {
     Piece(Kind, String),
     Call {
         name: String,
@@ -124,19 +127,27 @@ enum Out {
         finish: &'static str,
         prompt_tokens: usize,
         completion_tokens: usize,
+        stop_sequence: Option<String>,
     },
     Failed(String),
 }
 
-struct Prepared {
-    ids: Vec<u32>,
-    thinking: bool,
-    max_new: usize,
-    req: ChatRequest,
+pub(crate) struct Prepared {
+    pub(crate) ids: Vec<u32>,
+    pub(crate) thinking: bool,
+    pub(crate) max_new: usize,
+    pub(crate) req: ChatRequest,
 }
 
 fn prepare(engine: &dyn Engine, body: &Value) -> Result<Prepared, ApiError> {
-    let mut req = parse_chat_request(body)?;
+    prepare_request(engine, parse_chat_request(body)?)
+}
+
+/// Renders the template, protects typed special tokens, tokenizes and checks the budget (spec S12 pipeline steps 4-5).
+pub(crate) fn prepare_request(
+    engine: &dyn Engine,
+    mut req: ChatRequest,
+) -> Result<Prepared, ApiError> {
     let tok = engine.tokenizer();
     let literals = tok.special_literals();
     // special-token text typed by the user must stay text (spec S12 cluster 2)
@@ -286,6 +297,7 @@ fn spawn_generation(
                     finish,
                     prompt_tokens,
                     completion_tokens: stats.completion_tokens,
+                    stop_sequence: stops.hit.clone(),
                 });
             }
             Err(e) => {
@@ -377,6 +389,7 @@ async fn chat_completions(
                 finish,
                 prompt_tokens,
                 completion_tokens,
+                ..
             } => last = Some((finish, prompt_tokens, completion_tokens)),
             Out::Failed(m) => return Err(ApiError::server(m)),
         }
@@ -423,7 +436,7 @@ fn async_stream_events(
             }
             Out::Piece(Kind::Content, t) => vec![Ok(Event::default().data(chunk(json!({"content": t}), Value::Null).to_string()))],
             Out::Piece(Kind::Reasoning, t) => vec![Ok(Event::default().data(chunk(json!({"reasoning_content": t}), Value::Null).to_string()))],
-            Out::Done { finish, prompt_tokens, completion_tokens } => {
+            Out::Done { finish, prompt_tokens, completion_tokens, .. } => {
                 let mut last = chunk(json!({}), json!(finish));
                 last["usage"] = json!({"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
                     "total_tokens": prompt_tokens + completion_tokens, "prompt_tokens_details": {"cached_tokens": 0}});
@@ -449,4 +462,80 @@ pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::R
             let _ = tokio::signal::ctrl_c().await;
         })
         .await
+}
+
+fn new_msg_id(state: &AppState) -> String {
+    format!("msg_{}", new_hex(state, 24))
+}
+
+/// `POST /v1/messages` (spec S12b).
+async fn messages(
+    State(s): State<Shared>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    authorized(&headers, &s)?;
+    let body: Value = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
+    let engine = s.engine.clone();
+    let prepared = tokio::task::block_in_place(|| {
+        anthropic::parse_messages_request(&body).and_then(|r| prepare_request(engine.as_ref(), r))
+    })?;
+    let stream = prepared.req.stream;
+    let prompt_tokens = prepared.ids.len();
+    let mut enc = anthropic::Encoder::new(
+        new_msg_id(&s),
+        s.engine.model_name().to_owned(),
+        prompt_tokens,
+    );
+    let guard = s.fifo.clone().lock_owned().await;
+    let rx = spawn_generation(engine, prepared, guard);
+    let state = s.clone();
+    let mut call_id = move || format!("call_{}", new_hex(&state, 24));
+    let sse_event =
+        |(name, data): (String, Value)| Event::default().event(name).data(data.to_string());
+    if stream {
+        let head = tokio_stream::once((enc.start(), true));
+        let body = ReceiverStream::new(rx).flat_map(move |o| {
+            let evs: Vec<((String, Value), bool)> = enc
+                .push(o, &mut call_id)
+                .into_iter()
+                .map(|e| (e, false))
+                .collect();
+            tokio_stream::iter(evs)
+        });
+        let events = head
+            .chain(body)
+            .map(move |(e, _)| Ok::<Event, Infallible>(sse_event(e)));
+        return Ok(Sse::new(events)
+            .keep_alive(KeepAlive::default())
+            .into_response());
+    }
+    let mut rx = rx;
+    let mut events = vec![enc.start()];
+    while let Some(o) = rx.recv().await {
+        if let Out::Failed(m) = &o {
+            return Err(ApiError::server(m.clone()));
+        }
+        events.extend(enc.push(o, &mut call_id));
+    }
+    Ok(axum::Json(anthropic::fold_message(&events)).into_response())
+}
+
+/// `POST /v1/messages/count_tokens`: the prompt length the same request would send; the model does not run.
+async fn count_tokens(
+    State(s): State<Shared>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    authorized(&headers, &s)?;
+    let body: Value = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
+    let engine = s.engine.clone();
+    let n = tokio::task::block_in_place(|| -> Result<usize, ApiError> {
+        let mut req = anthropic::parse_messages_request(&body)?;
+        req.max_new = None;
+        Ok(prepare_request(engine.as_ref(), req)?.ids.len())
+    })?;
+    Ok(axum::Json(json!({"input_tokens": n})).into_response())
 }
