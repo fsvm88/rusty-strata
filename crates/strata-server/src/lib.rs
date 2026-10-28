@@ -7,6 +7,7 @@ pub mod openai;
 pub mod prompt;
 pub mod stop;
 pub mod think;
+pub mod toolcall;
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -29,6 +30,7 @@ use crate::error::ApiError;
 use crate::openai::{ChatRequest, parse_chat_request};
 use crate::stop::StopMatcher;
 use crate::think::{Kind, ThinkSplitter};
+use crate::toolcall::{ToolEvent, ToolParser};
 
 /// Server settings.
 #[derive(Clone, Debug, Default)]
@@ -114,6 +116,10 @@ async fn models(State(s): State<Shared>, headers: HeaderMap) -> Result<Response,
 /// What the worker sends back.
 enum Out {
     Piece(Kind, String),
+    Call {
+        name: String,
+        arguments: Value,
+    },
     Done {
         finish: &'static str,
         prompt_tokens: usize,
@@ -194,6 +200,7 @@ fn spawn_generation(
         let tok = engine.tokenizer();
         let mut detok = tok.detokenizer();
         let mut think = ThinkSplitter::new(p.thinking);
+        let mut tools = ToolParser::new(tool_schemas(p.req.tools.as_deref()));
         let mut stops = StopMatcher::new(p.req.stop.clone());
         let prompt_tokens = p.ids.len();
         let gen_req = GenRequest {
@@ -201,22 +208,38 @@ fn spawn_generation(
             max_new: p.max_new,
             sampling: p.req.sampling,
         };
-        let mut stopped_by_string = false;
+        let mut calls = 0usize;
+        // think pieces -> tool parser (content only) -> stop matcher (content only) -> channel
         let route = |pieces: Vec<(Kind, String)>,
+                     tools: &mut ToolParser,
                      stops: &mut StopMatcher,
-                     tx: &mpsc::Sender<Out>,
-                     cancel: &AtomicBool| {
-            for (kind, text) in pieces {
-                let text = if kind == Kind::Content {
-                    stops.push(&text)
-                } else {
-                    text
-                };
-                if !text.is_empty() && tx.blocking_send(Out::Piece(kind, text)).is_err() {
+                     calls: &mut usize| {
+            let send = |o: Out| {
+                if tx.blocking_send(o).is_err() {
                     cancel.store(true, Ordering::Relaxed); // the client went away
                 }
-                if stops.hit.is_some() {
-                    cancel.store(true, Ordering::Relaxed);
+            };
+            for (kind, text) in pieces {
+                if kind == Kind::Reasoning {
+                    send(Out::Piece(Kind::Reasoning, text));
+                    continue;
+                }
+                for ev in tools.push(&text) {
+                    match ev {
+                        ToolEvent::Content(t) => {
+                            let t = stops.push(&t);
+                            if !t.is_empty() {
+                                send(Out::Piece(Kind::Content, t));
+                            }
+                            if stops.hit.is_some() {
+                                cancel.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        ToolEvent::Call { name, arguments } => {
+                            *calls += 1;
+                            send(Out::Call { name, arguments });
+                        }
+                    }
                 }
             }
         };
@@ -224,7 +247,7 @@ fn spawn_generation(
             if let Ok(text) = detok.push(tok, id)
                 && !text.is_empty()
             {
-                route(think.push(&text), &mut stops, &tx, &cancel);
+                route(think.push(&text), &mut tools, &mut stops, &mut calls);
             }
         });
         match result {
@@ -236,17 +259,27 @@ fn spawn_generation(
                     think.push(&tail)
                 };
                 pieces.extend(think.finish());
-                route(pieces, &mut stops, &tx, &cancel);
-                if stops.hit.is_none() {
+                route(pieces, &mut tools, &mut stops, &mut calls);
+                // a call cut by the token limit and any held text become content
+                for ev in tools.finish() {
+                    if let ToolEvent::Content(t) = ev {
+                        let t = stops.push(&t);
+                        if !t.is_empty() {
+                            let _ = tx.blocking_send(Out::Piece(Kind::Content, t));
+                        }
+                    }
+                }
+                let by_string = stops.hit.is_some();
+                if !by_string {
                     let rest = stops.flush();
                     if !rest.is_empty() {
                         let _ = tx.blocking_send(Out::Piece(Kind::Content, rest));
                     }
-                } else {
-                    stopped_by_string = true;
                 }
-                let finish = match (stopped_by_string, stats.finish) {
-                    (true, _) | (_, Finish::Stop) | (_, Finish::Cancelled) => "stop",
+                let finish = match (by_string, stats.finish) {
+                    (true, _) | (_, Finish::Cancelled) => "stop",
+                    (_, Finish::Stop) if calls > 0 => "tool_calls",
+                    (_, Finish::Stop) => "stop",
                     (_, Finish::Length) => "length",
                 };
                 let _ = tx.blocking_send(Out::Done {
@@ -263,15 +296,37 @@ fn spawn_generation(
     rx
 }
 
-fn new_id(state: &AppState) -> String {
+/// tool name -> its `parameters` schema, for typing argument values.
+fn tool_schemas(tools: Option<&[Value]>) -> serde_json::Map<String, Value> {
+    let mut m = serde_json::Map::new();
+    for t in tools.unwrap_or_default() {
+        if let Some(name) = t.get("name").and_then(Value::as_str) {
+            m.insert(
+                name.to_owned(),
+                t.get("parameters").cloned().unwrap_or(Value::Null),
+            );
+        }
+    }
+    m
+}
+
+fn call_json(index: usize, id: &str, name: &str, arguments: &Value) -> Value {
+    json!({"index": index, "id": id, "type": "function", "function": {"name": name, "arguments": strata_template::py_json::dumps(arguments, None, false)}})
+}
+
+fn new_hex(state: &AppState, digits: usize) -> String {
     let n = state.counter.fetch_add(1, Ordering::Relaxed);
     let t = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    format!(
-        "chatcmpl-{:024x}",
-        (t ^ (u128::from(n) << 64)) & ((1u128 << 96) - 1)
-    )
+    let v = (t.rotate_left(17)
+        ^ (u128::from(n).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835)))
+        & ((1u128 << (4 * digits.min(31))) - 1);
+    format!("{v:0digits$x}")
+}
+
+fn new_id(state: &AppState) -> String {
+    format!("chatcmpl-{}", new_hex(state, 24))
 }
 
 async fn chat_completions(
@@ -296,15 +351,26 @@ async fn chat_completions(
     let mut rx = spawn_generation(engine, prepared, guard);
     let chunk = move |delta: Value, finish: Value| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     if stream {
-        let events = async_stream_events(rx, chunk);
+        let state = s.clone();
+        let events =
+            async_stream_events(rx, chunk, move || format!("call_{}", new_hex(&state, 24)));
         return Ok(Sse::new(events)
             .keep_alive(KeepAlive::default())
             .into_response());
     }
     let (mut content, mut reasoning) = (String::new(), String::new());
     let mut last = None;
+    let mut tool_calls: Vec<Value> = Vec::new();
     while let Some(o) = rx.recv().await {
         match o {
+            Out::Call { name, arguments } => {
+                tool_calls.push(call_json(
+                    tool_calls.len(),
+                    &format!("call_{}", new_hex(&s, 24)),
+                    &name,
+                    &arguments,
+                ));
+            }
             Out::Piece(Kind::Content, t) => content.push_str(&t),
             Out::Piece(Kind::Reasoning, t) => reasoning.push_str(&t),
             Out::Done {
@@ -322,6 +388,16 @@ async fn chat_completions(
     if !reasoning.is_empty() {
         message["reasoning_content"] = json!(reasoning);
     }
+    if !tool_calls.is_empty() {
+        let calls: Vec<Value> = tool_calls
+            .into_iter()
+            .map(|mut c| {
+                c.as_object_mut().map(|o| o.remove("index"));
+                c
+            })
+            .collect();
+        message["tool_calls"] = Value::Array(calls);
+    }
     Ok(axum::Json(json!({
         "id": c["id"], "object": "chat.completion", "created": c["created"], "model": c["model"],
         "choices": [{"index": 0, "message": message, "finish_reason": finish}],
@@ -333,11 +409,18 @@ async fn chat_completions(
 fn async_stream_events(
     rx: mpsc::Receiver<Out>,
     chunk: impl Fn(Value, Value) -> Value + Send + 'static,
+    mut call_id: impl FnMut() -> String + Send + 'static,
 ) -> impl futures_util::Stream<Item = Result<Event, Infallible>> {
+    let mut n_calls = 0usize;
     let first = chunk(json!({"role": "assistant", "content": ""}), Value::Null);
     let head = tokio_stream::once(Ok(Event::default().data(first.to_string())));
     let body = ReceiverStream::new(rx).flat_map(move |o| {
         let events: Vec<Result<Event, Infallible>> = match o {
+            Out::Call { name, arguments } => {
+                let c = call_json(n_calls, &call_id(), &name, &arguments);
+                n_calls += 1;
+                vec![Ok(Event::default().data(chunk(json!({"tool_calls": [c]}), Value::Null).to_string()))]
+            }
             Out::Piece(Kind::Content, t) => vec![Ok(Event::default().data(chunk(json!({"content": t}), Value::Null).to_string()))],
             Out::Piece(Kind::Reasoning, t) => vec![Ok(Event::default().data(chunk(json!({"reasoning_content": t}), Value::Null).to_string()))],
             Out::Done { finish, prompt_tokens, completion_tokens } => {
