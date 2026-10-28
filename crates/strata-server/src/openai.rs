@@ -1,0 +1,295 @@
+//! OpenAI Chat Completions request handling (spec S12a): validation and normalisation to template messages.
+
+use serde_json::{Map, Value, json};
+use strata_engine::sampler::SamplerParams;
+
+use crate::error::ApiError;
+use crate::stop::stop_strings;
+
+/// A validated chat request.
+#[derive(Debug)]
+pub struct ChatRequest {
+    /// Template messages.
+    pub messages: Vec<Value>,
+    /// Template tools (function objects).
+    pub tools: Option<Vec<Value>>,
+    /// Extra template variables (`enable_thinking`, `reasoning_effort`, ...).
+    pub kwargs: Map<String, Value>,
+    /// SSE streaming requested.
+    pub stream: bool,
+    /// Requested completion budget (`None` = the rest of the context).
+    pub max_new: Option<usize>,
+    /// Sampling.
+    pub sampling: SamplerParams,
+    /// Stop strings.
+    pub stop: Vec<String>,
+}
+
+/// Maps a client's reasoning effort spelling onto the template's kwargs (spec S12 pipeline step 2).
+fn effort_kwargs(v: &Value, kwargs: &mut Map<String, Value>) -> Result<(), ApiError> {
+    let Some(s) = (match v {
+        Value::Null => None,
+        Value::String(s) if s.is_empty() => None,
+        Value::String(s) => Some(s.to_lowercase()),
+        Value::Bool(false) => Some("false".to_owned()),
+        _ => return Err(ApiError::invalid("reasoning_effort: expected a string")),
+    }) else {
+        return Ok(());
+    };
+    match s.as_str() {
+        "none" | "off" | "minimal" | "disabled" | "false" => {
+            kwargs.insert("enable_thinking".into(), json!(false));
+        }
+        "low" => {
+            kwargs.insert("reasoning_effort".into(), json!("low"));
+        }
+        "medium" => {
+            kwargs.insert("reasoning_effort".into(), json!("medium"));
+        }
+        "high" | "xhigh" | "max" | "maximum" => {
+            kwargs.insert("reasoning_effort".into(), json!("xhigh"));
+        }
+        other => {
+            return Err(ApiError::invalid(format!(
+                "reasoning_effort: unknown value {other:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn tool_arguments(v: Option<&Value>) -> Value {
+    match v {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::String(s)) if s.trim().is_empty() => json!({}),
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| Value::String(s.clone())),
+        Some(other) => other.clone(),
+    }
+}
+
+fn number(req: &Value, key: &str) -> Result<Option<f64>, ApiError> {
+    match req.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| ApiError::invalid(format!("{key}: expected a number"))),
+    }
+}
+
+/// Parses and validates a chat completions body.
+///
+/// # Errors
+/// [`ApiError`] (400) naming the offending field.
+pub fn parse_chat_request(req: &Value) -> Result<ChatRequest, ApiError> {
+    let obj = req
+        .as_object()
+        .ok_or_else(|| ApiError::invalid("send a JSON object"))?;
+    let raw = match obj.get("messages") {
+        Some(Value::Array(a)) => a.clone(),
+        // some clients send the messages as a JSON string
+        Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
+            Ok(Value::Array(a)) => a,
+            _ => return Err(ApiError::invalid("messages: expected a list")),
+        },
+        _ => return Err(ApiError::invalid("messages: expected a list")),
+    };
+    let mut messages = Vec::with_capacity(raw.len());
+    let mut seen_non_system = false;
+    for m in &raw {
+        let m = m
+            .as_object()
+            .ok_or_else(|| ApiError::invalid("messages: each message must be an object"))?;
+        let mut role = m
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if role == "developer" {
+            role = "system".into();
+        }
+        // a system message after the conversation started cannot be a system prompt: treat it as user text
+        if role == "system" && seen_non_system {
+            role = "user".into();
+        }
+        if role != "system" {
+            seen_non_system = true;
+        }
+        let mut out = Map::new();
+        out.insert("role".into(), json!(role));
+        out.insert(
+            "content".into(),
+            m.get("content").cloned().unwrap_or(Value::Null),
+        );
+        if let Some(r) = m
+            .get("reasoning_content")
+            .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+        {
+            out.insert("reasoning_content".into(), r.clone());
+        }
+        if let Some(calls) = m.get("tool_calls").filter(|v| !v.is_null()) {
+            let calls = calls
+                .as_array()
+                .ok_or_else(|| ApiError::invalid("tool_calls must be a list"))?;
+            let mut norm = Vec::new();
+            for c in calls {
+                let f = c.get("function").unwrap_or(c);
+                let f = f.as_object().ok_or_else(|| {
+                    ApiError::invalid(
+                        "tool_calls must be a list of objects (each with a \"function\" object)",
+                    )
+                })?;
+                norm.push(json!({"function": {"name": f.get("name"), "arguments": tool_arguments(f.get("arguments"))}}));
+            }
+            out.insert("tool_calls".into(), Value::Array(norm));
+        }
+        messages.push(Value::Object(out));
+    }
+    if !messages.iter().any(|m| m["role"] == "user")
+        && !messages.is_empty()
+        && messages.iter().all(|m| m["role"] != "tool")
+    {
+        return Err(ApiError::invalid(
+            "messages: there must be at least one user message",
+        ));
+    }
+    let tools = match obj.get("tools") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) if a.is_empty() => None,
+        Some(Value::Array(a)) => {
+            let mut out = Vec::new();
+            for t in a {
+                let t = t
+                    .as_object()
+                    .ok_or_else(|| ApiError::invalid("tools: each tool must be an object"))?;
+                let f = if t.get("type").and_then(Value::as_str) == Some("function") {
+                    t.get("function").and_then(Value::as_object).unwrap_or(t)
+                } else {
+                    t
+                };
+                if f.get("name").and_then(Value::as_str).is_none() {
+                    return Err(ApiError::invalid("tools: each tool needs a name"));
+                }
+                if f.get("parameters")
+                    .is_some_and(|p| !p.is_null() && !p.is_object())
+                {
+                    return Err(ApiError::invalid(
+                        "tools: parameters must be a JSON schema object",
+                    ));
+                }
+                out.push(Value::Object(f.clone()));
+            }
+            Some(out)
+        }
+        Some(_) => return Err(ApiError::invalid("tools: expected a list")),
+    };
+    // tool_choice "none" offers no tools
+    let tools = if obj.get("tool_choice").and_then(Value::as_str) == Some("none") {
+        None
+    } else {
+        tools
+    };
+
+    let mut kwargs = Map::new();
+    let reasoning = obj.get("reasoning").and_then(|r| r.get("effort")).cloned();
+    effort_kwargs(
+        obj.get("reasoning_effort")
+            .filter(|v| !v.is_null())
+            .or(reasoning.as_ref())
+            .unwrap_or(&Value::Null),
+        &mut kwargs,
+    )?;
+    if let Some(Value::Object(k)) = obj.get("chat_template_kwargs") {
+        for (key, v) in k {
+            if key == "enable_thinking" && v.as_bool() == Some(false) {
+                kwargs.clear();
+                kwargs.insert("enable_thinking".into(), json!(false));
+            } else if key == "reasoning_effort" && !kwargs.contains_key("enable_thinking") {
+                effort_kwargs(v, &mut kwargs)?;
+            }
+        }
+    }
+
+    let max_new = match obj
+        .get("max_completion_tokens")
+        .filter(|v| !v.is_null())
+        .or(obj.get("max_tokens"))
+    {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .ok_or_else(|| ApiError::invalid("max_tokens: expected an integer"))?;
+            (n > 0).then_some(n as usize) // 0 and -1 mean "the rest of the context"
+        }
+    };
+
+    let mut sampling = SamplerParams {
+        temperature: 0.0,
+        ..SamplerParams::default()
+    };
+    if let Some(t) = number(req, "temperature")? {
+        if !(t >= 0.0 && t.is_finite()) {
+            return Err(ApiError::invalid("temperature: expected a number >= 0"));
+        }
+        sampling.temperature = t as f32;
+    }
+    if let Some(p) = number(req, "top_p")? {
+        if !(p > 0.0 && p <= 1.0) {
+            return Err(ApiError::invalid("top_p: 0 < top_p <= 1"));
+        }
+        sampling.top_p = p as f32;
+    }
+    if let Some(k) = number(req, "top_k")? {
+        if k.fract() != 0.0 || !(1.0..=64.0).contains(&k) {
+            return Err(ApiError::invalid("top_k: an integer 1..64"));
+        }
+        sampling.top_k = k as i32;
+    }
+    if let Some(p) = number(req, "min_p")? {
+        if !(0.0..=1.0).contains(&p) {
+            return Err(ApiError::invalid("min_p: 0 <= min_p <= 1"));
+        }
+        sampling.min_p = p as f32;
+    }
+    if let Some(r) = number(req, "repetition_penalty")? {
+        sampling.penalty_repeat = r as f32;
+    }
+    if let Some(r) = number(req, "frequency_penalty")? {
+        sampling.penalty_freq = r as f32;
+    }
+    if let Some(r) = number(req, "presence_penalty")? {
+        sampling.penalty_present = r as f32;
+    }
+    let penalised = sampling.penalty_repeat != 1.0
+        || sampling.penalty_freq != 0.0
+        || sampling.penalty_present != 0.0;
+    sampling.penalty_last_n = match number(req, "penalty_last_n")? {
+        Some(n) if n > 0.0 => n as i32,
+        _ if penalised => 64,
+        _ => 0,
+    };
+    sampling.seed = match number(req, "seed")? {
+        Some(s) if s >= 1.0 && s.fract() == 0.0 => s as u64,
+        Some(_) => return Err(ApiError::invalid("seed: expected a positive integer")),
+        None => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64 | 1),
+    };
+    sampling
+        .validate()
+        .map_err(|e| ApiError::invalid(e.to_string()))?;
+    let stop = stop_strings(req).map_err(ApiError::invalid)?;
+    Ok(ChatRequest {
+        messages,
+        tools,
+        kwargs,
+        stream: obj.get("stream").and_then(Value::as_bool).unwrap_or(false),
+        max_new,
+        sampling,
+        stop,
+    })
+}

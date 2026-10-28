@@ -16,16 +16,20 @@ fn main() -> ExitCode {
     }
 }
 
-/// Finds `Sxx-Rnnn` ids at `pos` (bytes), returns the id if present.
+/// Finds `Sxx[a]-Rnnn` ids (e.g. `S04-R010`, `S12a-R003`) at `pos`.
 fn id_at(s: &[u8], pos: usize) -> Option<String> {
-    let b = s.get(pos..pos + 8)?;
-    let ok = b[0] == b'S'
-        && b[1].is_ascii_digit()
-        && b[2].is_ascii_digit()
-        && b[3] == b'-'
-        && b[4] == b'R'
-        && b[5..8].iter().all(u8::is_ascii_digit);
-    ok.then(|| String::from_utf8_lossy(b).into_owned())
+    let rest = s.get(pos..)?;
+    if rest.first() != Some(&b'S') || !rest.get(1..3)?.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut i = 3;
+    if rest.get(i).is_some_and(u8::is_ascii_lowercase) {
+        i += 1;
+    }
+    if rest.get(i..i + 2)? != b"-R" || !rest.get(i + 2..i + 5)?.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&rest[..i + 5]).into_owned())
 }
 
 fn all_ids(text: &str) -> Vec<String> {
@@ -89,7 +93,9 @@ fn spec_coverage() -> ExitCode {
     );
     let mut per_spec: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     for id in &defined {
-        let e = per_spec.entry(&id[..3]).or_default();
+        let e = per_spec
+            .entry(&id[..id.find('-').unwrap_or(3)])
+            .or_default();
         e.0 += 1;
         e.1 += usize::from(covered.contains_key(id));
     }

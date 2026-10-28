@@ -1,0 +1,236 @@
+//! The engine boundary of the server (spec S12): token ids in, token ids out, cooperative cancellation.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use strata_engine::sampler::SamplerParams;
+use strata_template::ChatTemplate;
+use strata_tok::Tokenizer;
+
+/// Why generation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Finish {
+    /// An end-of-turn token was produced.
+    Stop,
+    /// `max_new` tokens were produced.
+    Length,
+    /// The caller cancelled.
+    Cancelled,
+}
+
+/// Outcome of one generation.
+#[derive(Debug, Clone, Copy)]
+pub struct GenStats {
+    /// Tokens generated.
+    pub completion_tokens: usize,
+    /// Why it ended.
+    pub finish: Finish,
+}
+
+/// Engine failures.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    /// The engine failed while generating.
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// One generation request.
+#[derive(Debug, Clone)]
+pub struct GenRequest {
+    /// Prompt token ids.
+    pub ids: Vec<u32>,
+    /// Maximum new tokens.
+    pub max_new: usize,
+    /// Sampling parameters (temperature <= 0 = greedy).
+    pub sampling: SamplerParams,
+}
+
+/// A model that can generate tokens. Implementations are blocking; the server runs them on a worker thread.
+pub trait Engine: Send + Sync + 'static {
+    /// Name reported by `/v1/models`.
+    fn model_name(&self) -> &str;
+    /// Context length (prompt + generated tokens).
+    fn max_context(&self) -> usize;
+    /// The tokenizer.
+    fn tokenizer(&self) -> &Tokenizer;
+    /// The chat template.
+    fn chat_template(&self) -> &ChatTemplate;
+    /// Generates tokens, calling `on_token` for each (not for the end-of-turn token). Must poll `cancel` between tokens.
+    ///
+    /// # Errors
+    /// [`EngineError`].
+    fn generate(
+        &self,
+        req: &GenRequest,
+        cancel: &AtomicBool,
+        on_token: &mut dyn FnMut(u32),
+    ) -> Result<GenStats, EngineError>;
+}
+
+/// A scripted engine: replies with canned texts, records requests. The same idea as upstream's `MockEngine`, so every API
+/// path is testable without a model.
+pub struct MockEngine {
+    tok: Tokenizer,
+    template: ChatTemplate,
+    script: Mutex<Vec<String>>,
+    /// Prompt ids of every request received, oldest first.
+    pub seen: Mutex<Vec<GenRequest>>,
+    /// Delay before each token (to test streaming and cancellation).
+    pub delay: Duration,
+    context: usize,
+    eos: u32,
+    /// Outcome of the most recent generation.
+    pub last_stats: Mutex<Option<GenStats>>,
+    /// Highest number of generations that ran at the same time.
+    pub max_concurrent: std::sync::atomic::AtomicUsize,
+    active: std::sync::atomic::AtomicUsize,
+}
+
+/// Minimal ChatML template for the mock.
+pub const MOCK_TEMPLATE: &str = "{%- for m in messages %}<|im_start|>{{ m.role }}{{ '\\n' }}{{ m.content }}<|im_end|>{{ '\\n' }}{%- endfor %}{%- if add_generation_prompt %}<|im_start|>assistant{{ '\\n' }}{%- if enable_thinking is defined and enable_thinking is false %}<think>{{ '\\n\\n' }}</think>{{ '\\n\\n' }}{%- else %}<think>{{ '\\n' }}{%- endif %}{%- endif %}";
+
+impl MockEngine {
+    /// A mock replying with `script` in turn (cycling), with a 4096-token context.
+    ///
+    /// # Panics
+    /// Never for the built-in vocabulary.
+    #[must_use]
+    pub fn new(script: &[&str]) -> Self {
+        let mut tokens: Vec<String> = (0..=255u8)
+            .map(|b| strata_tok::byte_to_char(b).to_string())
+            .collect();
+        let mut types = vec![1; 256];
+        for (lit, ty) in [
+            ("<|im_start|>", 3),
+            ("<|im_end|>", 3),
+            ("<|endoftext|>", 3),
+            ("<think>", 4),
+            ("</think>", 4),
+        ] {
+            tokens.push(lit.to_owned());
+            types.push(ty);
+        }
+        let tok = Tokenizer::new(tokens, vec![], Some(types), "qwen35").expect("mock vocabulary");
+        let eos = tok.token_id("<|im_end|>").expect("eos");
+        Self {
+            tok,
+            template: ChatTemplate::new(MOCK_TEMPLATE).expect("mock template"),
+            script: Mutex::new(script.iter().map(|s| (*s).to_owned()).collect()),
+            seen: Mutex::new(Vec::new()),
+            delay: Duration::ZERO,
+            context: 4096,
+            eos,
+            last_stats: Mutex::new(None),
+            max_concurrent: std::sync::atomic::AtomicUsize::new(0),
+            active: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Replaces the chat template.
+    ///
+    /// # Panics
+    /// If the template does not compile.
+    #[must_use]
+    pub fn with_template(mut self, source: &str) -> Self {
+        self.template = ChatTemplate::new(source).expect("template");
+        self
+    }
+
+    /// Sets the context length.
+    #[must_use]
+    pub fn with_context(mut self, n: usize) -> Self {
+        self.context = n;
+        self
+    }
+
+    /// Sets a per-token delay.
+    #[must_use]
+    pub fn with_delay(mut self, d: Duration) -> Self {
+        self.delay = d;
+        self
+    }
+}
+
+impl Engine for MockEngine {
+    fn model_name(&self) -> &str {
+        "mock-model"
+    }
+    fn max_context(&self) -> usize {
+        self.context
+    }
+    fn tokenizer(&self) -> &Tokenizer {
+        &self.tok
+    }
+    fn chat_template(&self) -> &ChatTemplate {
+        &self.template
+    }
+    fn generate(
+        &self,
+        req: &GenRequest,
+        cancel: &AtomicBool,
+        on_token: &mut dyn FnMut(u32),
+    ) -> Result<GenStats, EngineError> {
+        let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_concurrent.fetch_max(now, Ordering::SeqCst);
+        let res = self.generate_inner(req, cancel, on_token);
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        if let Ok(stats) = &res {
+            *self.last_stats.lock().expect("lock") = Some(*stats);
+        }
+        res
+    }
+}
+
+impl MockEngine {
+    fn generate_inner(
+        &self,
+        req: &GenRequest,
+        cancel: &AtomicBool,
+        on_token: &mut dyn FnMut(u32),
+    ) -> Result<GenStats, EngineError> {
+        self.seen.lock().expect("lock").push(req.clone());
+        let text = {
+            let mut s = self.script.lock().expect("lock");
+            let t = s.remove(0);
+            s.push(t.clone());
+            t
+        };
+        let mut ids = self
+            .tok
+            .encode(&text, true)
+            .map_err(|e| EngineError::Failed(e.to_string()))?;
+        ids.push(self.eos);
+        let mut produced = 0;
+        for id in ids {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(GenStats {
+                    completion_tokens: produced,
+                    finish: Finish::Cancelled,
+                });
+            }
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+            if id == self.eos {
+                return Ok(GenStats {
+                    completion_tokens: produced,
+                    finish: Finish::Stop,
+                });
+            }
+            if produced >= req.max_new {
+                return Ok(GenStats {
+                    completion_tokens: produced,
+                    finish: Finish::Length,
+                });
+            }
+            on_token(id);
+            produced += 1;
+        }
+        Ok(GenStats {
+            completion_tokens: produced,
+            finish: Finish::Stop,
+        })
+    }
+}

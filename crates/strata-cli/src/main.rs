@@ -26,6 +26,27 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Serve the OpenAI-compatible API (reference CPU engine).
+    Serve {
+        /// GGUF model (first shard of a split model).
+        #[arg(long)]
+        model: PathBuf,
+        /// Address to bind (use 0.0.0.0 for the network; set --api-key then).
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Port.
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// Context length in tokens.
+        #[arg(long, default_value_t = 8192)]
+        context: usize,
+        /// Model name reported by the API.
+        #[arg(long)]
+        name: Option<String>,
+        /// Require this API key (Authorization: Bearer or x-api-key).
+        #[arg(long, env = "STRATA_API_KEY")]
+        api_key: Option<String>,
+    },
     /// Generate text from a prompt with the reference CPU engine (developer command).
     Generate {
         /// GGUF model (first shard of a split model).
@@ -72,11 +93,21 @@ enum CliError {
     Sampler(#[from] strata_engine::sampler::SamplerError),
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Load(#[from] strata_server::cpu::LoadError),
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.cmd {
+        Cmd::Serve {
+            model,
+            host,
+            port,
+            context,
+            name,
+            api_key,
+        } => serve(&model, &host, port, context, name, api_key),
         Cmd::Generate {
             model,
             prompt,
@@ -172,4 +203,42 @@ fn generate(
         );
     }
     Ok(())
+}
+
+fn serve(
+    path: &std::path::Path,
+    host: &str,
+    port: u16,
+    context: usize,
+    name: Option<String>,
+    api_key: Option<String>,
+) -> Result<(), CliError> {
+    let name = name.unwrap_or_else(|| {
+        path.file_stem()
+            .map_or_else(|| "model".to_owned(), |s| s.to_string_lossy().into_owned())
+    });
+    eprintln!("loading {} ...", path.display());
+    let engine = std::sync::Arc::new(strata_server::cpu::CpuEngine::load(path, &name, context)?);
+    if api_key.is_none() && host != "127.0.0.1" && host != "localhost" {
+        eprintln!(
+            "warning: serving on {host} without an API key: anyone who can reach the port can use the model"
+        );
+    }
+    let app = strata_server::router(engine, strata_server::ServerConfig { api_key });
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind((host, port)).await?;
+        eprintln!("serving {name} on http://{}", listener.local_addr()?);
+        axum_serve(listener, app).await
+    })?;
+    Ok(())
+}
+
+async fn axum_serve(
+    listener: tokio::net::TcpListener,
+    app: strata_server::Router,
+) -> std::io::Result<()> {
+    strata_server::serve(listener, app).await
 }

@@ -1,0 +1,369 @@
+//! HTTP API server over an [`Engine`] (spec S12): OpenAI-compatible chat completions, models and health.
+
+pub mod cpu;
+pub mod engine;
+pub mod error;
+pub mod openai;
+pub mod prompt;
+pub mod stop;
+pub mod think;
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub use axum::Router;
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
+
+use crate::engine::{Engine, Finish, GenRequest};
+use crate::error::ApiError;
+use crate::openai::{ChatRequest, parse_chat_request};
+use crate::stop::StopMatcher;
+use crate::think::{Kind, ThinkSplitter};
+
+/// Server settings.
+#[derive(Clone, Debug, Default)]
+pub struct ServerConfig {
+    /// Require this key (`Authorization: Bearer` or `x-api-key`).
+    pub api_key: Option<String>,
+}
+
+struct AppState {
+    engine: Arc<dyn Engine>,
+    config: ServerConfig,
+    /// One generation at a time (spec S12-R017).
+    fifo: Arc<Mutex<()>>,
+    counter: AtomicU64,
+}
+
+type Shared = Arc<AppState>;
+
+/// Builds the router.
+pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
+    let state = Arc::new(AppState {
+        engine,
+        config,
+        fifo: Arc::new(Mutex::new(())),
+        counter: AtomicU64::new(1),
+    });
+    Router::new()
+        .route("/health", get(health))
+        .route("/api/health", get(health))
+        .route("/v1/models", get(models))
+        .route("/models", get(models))
+        .route("/v1/chat/completions", post(chat_completions))
+        .fallback(|| async { ApiError::not_found() })
+        .with_state(state)
+}
+
+fn authorized(headers: &HeaderMap, state: &AppState) -> Result<(), ApiError> {
+    let Some(key) = &state.config.api_key else {
+        return Ok(());
+    };
+    let given = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.get(..7)
+                .filter(|p| p.eq_ignore_ascii_case("bearer "))
+                .map(|_| v[7..].trim())
+        })
+        .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()));
+    // constant-time comparison of the bytes
+    let ok = given.is_some_and(|g| {
+        g.len() == key.len()
+            && g.bytes()
+                .zip(key.bytes())
+                .fold(0u8, |a, (x, y)| a | (x ^ y))
+                == 0
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError::unauthorized())
+    }
+}
+
+async fn health(State(s): State<Shared>) -> Response {
+    axum::Json(json!({
+        "status": "ok", "max_context": s.engine.max_context(), "model": s.engine.model_name(),
+        "images": false, "api_key": s.config.api_key.is_some(), "loaded": true, "service": "strata"
+    }))
+    .into_response()
+}
+
+async fn models(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
+    authorized(&headers, &s)?;
+    Ok(axum::Json(json!({"object": "list", "data": [{
+        "id": s.engine.model_name(), "object": "model", "status": {"value": "loaded"},
+        "meta": {"n_ctx": s.engine.max_context()},
+        "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}
+    }]}))
+    .into_response())
+}
+
+/// What the worker sends back.
+enum Out {
+    Piece(Kind, String),
+    Done {
+        finish: &'static str,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+    },
+    Failed(String),
+}
+
+struct Prepared {
+    ids: Vec<u32>,
+    thinking: bool,
+    max_new: usize,
+    req: ChatRequest,
+}
+
+fn prepare(engine: &dyn Engine, body: &Value) -> Result<Prepared, ApiError> {
+    let mut req = parse_chat_request(body)?;
+    let tok = engine.tokenizer();
+    let literals = tok.special_literals();
+    // special-token text typed by the user must stay text (spec S12 cluster 2)
+    let mut messages = Value::Array(std::mem::take(&mut req.messages));
+    prompt::mark_value(&mut messages, &literals);
+    let mut tools = req.tools.take().map(Value::Array);
+    if let Some(t) = tools.as_mut() {
+        prompt::mark_value(t, &literals);
+    }
+    let mut ctx = json!({"messages": messages, "tools": tools.clone().unwrap_or(Value::Null), "add_generation_prompt": true});
+    for (k, v) in &req.kwargs {
+        ctx[k] = v.clone();
+    }
+    let rendered = engine.chat_template().render(&ctx).map_err(|e| match e {
+        strata_template::TemplateError::Refused(m) => ApiError::invalid(m),
+        other => ApiError::invalid(other.to_string()),
+    })?;
+    let (text, plain) = prompt::unmark(&rendered, &literals);
+    let ids = tok
+        .encode_with_plain(&text, true, &plain)
+        .map_err(|e| ApiError::invalid(e.to_string()))?;
+    req.messages = messages.as_array().cloned().unwrap_or_default();
+    req.tools = tools.and_then(|t| t.as_array().cloned());
+    let ctx_len = engine.max_context();
+    if ids.len() >= ctx_len {
+        return Err(ApiError::invalid(format!(
+            "the prompt has {} tokens but the context is {ctx_len}",
+            ids.len()
+        )));
+    }
+    let room = ctx_len - ids.len();
+    let max_new = match req.max_new {
+        Some(n) if n > room => {
+            return Err(ApiError::invalid(format!(
+                "the prompt ({} tokens) plus max_tokens ({n}) exceeds the context ({ctx_len})",
+                ids.len()
+            )));
+        }
+        Some(n) => n,
+        None => room,
+    };
+    let thinking = text.trim_end().ends_with("<think>");
+    Ok(Prepared {
+        ids,
+        thinking,
+        max_new,
+        req,
+    })
+}
+
+/// Runs the generation on a worker thread and streams processed pieces.
+fn spawn_generation(
+    engine: Arc<dyn Engine>,
+    p: Prepared,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+) -> mpsc::Receiver<Out> {
+    let (tx, rx) = mpsc::channel::<Out>(64);
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let cancel = AtomicBool::new(false);
+        let tok = engine.tokenizer();
+        let mut detok = tok.detokenizer();
+        let mut think = ThinkSplitter::new(p.thinking);
+        let mut stops = StopMatcher::new(p.req.stop.clone());
+        let prompt_tokens = p.ids.len();
+        let gen_req = GenRequest {
+            ids: p.ids,
+            max_new: p.max_new,
+            sampling: p.req.sampling,
+        };
+        let mut stopped_by_string = false;
+        let route = |pieces: Vec<(Kind, String)>,
+                     stops: &mut StopMatcher,
+                     tx: &mpsc::Sender<Out>,
+                     cancel: &AtomicBool| {
+            for (kind, text) in pieces {
+                let text = if kind == Kind::Content {
+                    stops.push(&text)
+                } else {
+                    text
+                };
+                if !text.is_empty() && tx.blocking_send(Out::Piece(kind, text)).is_err() {
+                    cancel.store(true, Ordering::Relaxed); // the client went away
+                }
+                if stops.hit.is_some() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        };
+        let result = engine.generate(&gen_req, &cancel, &mut |id| {
+            if let Ok(text) = detok.push(tok, id)
+                && !text.is_empty()
+            {
+                route(think.push(&text), &mut stops, &tx, &cancel);
+            }
+        });
+        match result {
+            Ok(stats) => {
+                let tail = detok.finish();
+                let mut pieces = if tail.is_empty() {
+                    Vec::new()
+                } else {
+                    think.push(&tail)
+                };
+                pieces.extend(think.finish());
+                route(pieces, &mut stops, &tx, &cancel);
+                if stops.hit.is_none() {
+                    let rest = stops.flush();
+                    if !rest.is_empty() {
+                        let _ = tx.blocking_send(Out::Piece(Kind::Content, rest));
+                    }
+                } else {
+                    stopped_by_string = true;
+                }
+                let finish = match (stopped_by_string, stats.finish) {
+                    (true, _) | (_, Finish::Stop) | (_, Finish::Cancelled) => "stop",
+                    (_, Finish::Length) => "length",
+                };
+                let _ = tx.blocking_send(Out::Done {
+                    finish,
+                    prompt_tokens,
+                    completion_tokens: stats.completion_tokens,
+                });
+            }
+            Err(e) => {
+                let _ = tx.blocking_send(Out::Failed(e.to_string()));
+            }
+        }
+    });
+    rx
+}
+
+fn new_id(state: &AppState) -> String {
+    let n = state.counter.fetch_add(1, Ordering::Relaxed);
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!(
+        "chatcmpl-{:024x}",
+        (t ^ (u128::from(n) << 64)) & ((1u128 << 96) - 1)
+    )
+}
+
+async fn chat_completions(
+    State(s): State<Shared>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    authorized(&headers, &s)?;
+    let body: Value = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
+    let engine = s.engine.clone();
+    let prepared = tokio::task::block_in_place(|| prepare(engine.as_ref(), &body))?;
+    let stream = prepared.req.stream;
+    let model = s.engine.model_name().to_owned();
+    let (id, created) = (
+        new_id(&s),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    );
+    let guard = s.fifo.clone().lock_owned().await;
+    let mut rx = spawn_generation(engine, prepared, guard);
+    let chunk = move |delta: Value, finish: Value| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+    if stream {
+        let events = async_stream_events(rx, chunk);
+        return Ok(Sse::new(events)
+            .keep_alive(KeepAlive::default())
+            .into_response());
+    }
+    let (mut content, mut reasoning) = (String::new(), String::new());
+    let mut last = None;
+    while let Some(o) = rx.recv().await {
+        match o {
+            Out::Piece(Kind::Content, t) => content.push_str(&t),
+            Out::Piece(Kind::Reasoning, t) => reasoning.push_str(&t),
+            Out::Done {
+                finish,
+                prompt_tokens,
+                completion_tokens,
+            } => last = Some((finish, prompt_tokens, completion_tokens)),
+            Out::Failed(m) => return Err(ApiError::server(m)),
+        }
+    }
+    let (finish, pt, ct) =
+        last.ok_or_else(|| ApiError::server("the engine ended without a result"))?;
+    let c = chunk(json!({}), json!(finish));
+    let mut message = json!({"role": "assistant", "content": if content.is_empty() { Value::Null } else { json!(content) }});
+    if !reasoning.is_empty() {
+        message["reasoning_content"] = json!(reasoning);
+    }
+    Ok(axum::Json(json!({
+        "id": c["id"], "object": "chat.completion", "created": c["created"], "model": c["model"],
+        "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+        "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "prompt_tokens_details": {"cached_tokens": 0}}
+    }))
+    .into_response())
+}
+
+fn async_stream_events(
+    rx: mpsc::Receiver<Out>,
+    chunk: impl Fn(Value, Value) -> Value + Send + 'static,
+) -> impl futures_util::Stream<Item = Result<Event, Infallible>> {
+    let first = chunk(json!({"role": "assistant", "content": ""}), Value::Null);
+    let head = tokio_stream::once(Ok(Event::default().data(first.to_string())));
+    let body = ReceiverStream::new(rx).flat_map(move |o| {
+        let events: Vec<Result<Event, Infallible>> = match o {
+            Out::Piece(Kind::Content, t) => vec![Ok(Event::default().data(chunk(json!({"content": t}), Value::Null).to_string()))],
+            Out::Piece(Kind::Reasoning, t) => vec![Ok(Event::default().data(chunk(json!({"reasoning_content": t}), Value::Null).to_string()))],
+            Out::Done { finish, prompt_tokens, completion_tokens } => {
+                let mut last = chunk(json!({}), json!(finish));
+                last["usage"] = json!({"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens, "prompt_tokens_details": {"cached_tokens": 0}});
+                vec![Ok(Event::default().data(last.to_string())), Ok(Event::default().data("[DONE]"))]
+            }
+            Out::Failed(m) => vec![
+                Ok(Event::default().data(json!({"error": {"type": "server_error", "message": m}}).to_string())),
+                Ok(Event::default().data("[DONE]")),
+            ],
+        };
+        tokio_stream::iter(events)
+    });
+    head.chain(body)
+}
+
+/// Serves `app` on `listener` until the process receives Ctrl-C.
+///
+/// # Errors
+/// I/O errors from the listener.
+pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+}

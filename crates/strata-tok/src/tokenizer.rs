@@ -354,6 +354,15 @@ impl Tokenizer {
         }
     }
 
+    /// Texts of all special-token literals (CONTROL and USER_DEFINED), longest first.
+    #[must_use]
+    pub fn special_literals(&self) -> Vec<String> {
+        self.all_special
+            .iter()
+            .map(|(l, _)| l.to_string())
+            .collect()
+    }
+
     /// Looks a token up by its exact text.
     #[must_use]
     pub fn token_id(&self, text: &str) -> Option<u32> {

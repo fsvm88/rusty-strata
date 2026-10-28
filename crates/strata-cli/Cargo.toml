@@ -12,10 +12,12 @@ name = "strata"
 path = "src/main.rs"
 
 [dependencies]
-clap = { version = "4.5.40", features = ["derive"] }
+clap = { version = "4.5.40", features = ["derive", "env"] }
 serde_json = { version = "1.0.140", features = ["preserve_order"] }
 strata-engine = { path = "../strata-engine" }
 strata-gguf = { path = "../strata-gguf" }
+strata-server = { path = "../strata-server" }
+tokio = { version = "1.45.1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 strata-template = { path = "../strata-template" }
 strata-tok = { path = "../strata-tok" }
 thiserror = "2.0.12"
