@@ -58,6 +58,9 @@ test_server 264, responses 39, slots 30, mcp 25, security 23, reasoning_rescue 2
 - MCP tools (`strata_mcp:true`, stdio and HTTP transports).
 - Slot file names: non-empty string <=200 bytes, no control chars, none of `/ \ : * ? " < > |`, no leading dot, no trailing dot/space, not a Windows device name.
 
+## Test ledger
+See [S12-test-ledger.md](S12-test-ledger.md): 23 clusters distilled from the upstream test names (bodies unread), each mapped to a sub-spec.
+
 ## Rust improvements (allowed deviations that keep wire compatibility)
 Bounded memory per request and in monitoring; typed errors (engine died vs refused vs cancelled) instead of string matching; no global interpreter lock effects (true concurrency of queue/monitor/metrics); graceful shutdown; backpressure on slow SSE clients (drop connection after a deadline instead of unbounded buffering); strict UTF-8 handling; structured logging; `Engine` trait with a deterministic mock (the upstream `MockEngine`).
 
