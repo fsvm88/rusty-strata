@@ -11,10 +11,10 @@ Status of this table is the source of truth for Gate 1.
 | S04 | `qwen4exp` forward pass: embeddings, hyper-connections, full attention + indexer + mrope, DeltaNet/SSM layers, MoE router/experts/shared expert, PLE, norms, output head | `src/core/layer.cpp`, `graph.cpp`, `src/kernels/*`, `include/strata/kernels/{mrope,gr,native_ple_postops}.hpp`, paper PDF | **drafted** ([S04](S04-qwen4exp-forward.md)); reference graph from llama.cpp fork |
 | S05 | Sampling: temperature/top-k/top-p/min-p/penalties/seed, logprobs | `src/kernels/cuda/sampler.cu`, `include/strata/kernels/sampler.hpp`, `serve/server.py` | **drafted** ([S05](S05-sampling.md)) |
 | S06 | Speculative decoding: MTP draft layer, prompt-lookup n-gram, verification/acceptance | `src/core/mtp.cpp`, `verify.cpp`, `src/spec` | **drafted (shallow)** ([S06](S06-speculative-decoding.md)) |
-| S07 | KV cache + recurrent state: int8 KV, resident window, long-context behavior | `docs/KV_PREFETCH.md`, `src/core/session.cpp` | not-started |
-| S08 | Expert placement/cache/offload: VRAM cache, pinned RAM, CPU co-compute, profile file, elastic VRAM | `docs/{VRAM_ELASTIC,DISJOINT_EXPERT_CACHE,BATCHED_DMA}.md`, `src/core/expert_*.cpp` | not-started |
-| S09 | Prefill pipeline (chunked, layer streaming, CPU share) | `src/prefill`, `docs/DETAILS.md` | not-started |
-| S10 | Conversation/prompt cache, snapshots, message-boundary cache, save/restore | `src/core/conversation_*`, `docs/{MESSAGE_BOUNDARY_CACHE,PROMPT_CACHE_TAIL}.md` | not-started |
+| S07 | KV cache + recurrent state: int8 KV, resident window, long-context behavior | `docs/KV_PREFETCH.md`, `src/core/session.cpp` | **drafted (shallow)** ([S07](S07-kv-and-state.md)) |
+| S08 | Expert placement/cache/offload: VRAM cache, pinned RAM, CPU co-compute, profile file, elastic VRAM | `docs/{VRAM_ELASTIC,DISJOINT_EXPERT_CACHE,BATCHED_DMA}.md`, `src/core/expert_*.cpp` | **drafted (shallow)** ([S08](S08-expert-placement.md)) |
+| S09 | Prefill pipeline (chunked, layer streaming, CPU share) | `src/prefill`, `docs/DETAILS.md` | **drafted (shallow)** ([S09](S09-prefill.md)) |
+| S10 | Conversation/prompt cache, snapshots, message-boundary cache, save/restore | `src/core/conversation_*`, `docs/{MESSAGE_BOUNDARY_CACHE,PROMPT_CACHE_TAIL}.md` | **drafted (shallow)** ([S10](S10-conversation-cache.md)) |
 | S11 | Backend abstraction + kernel catalogue + numerics policy; HIP kernel-language spike | `src/kernels`, `docs/AMD_HIP*.md` | not-started |
 | S12 | Server API: OpenAI chat/completions/models, Anthropic messages, Responses, SSE, tools, MCP client, structured output, reasoning handling, slots/parallel, cancel, errors | `serve/*.py` + tests | **drafted (master)** ([S12](S12-server-api.md)); sub-specs S12a-h not written |
 | S13 | Config/run-config/presets, lazy load + idle unload, VRAM reserve | `serve/runconfig.py`, `strata-*.json` | not-started |
