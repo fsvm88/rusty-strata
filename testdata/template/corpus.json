@@ -1,0 +1,4268 @@
+{
+"provenance": {
+"generator": "tools/oracle/gen_template_corpus.py",
+"jinja2": "3.1.6",
+"python": "3.14.8",
+"templates": "tokenizer.chat_template of Swift-Qwen3.8-Flash-Next IQ2_XS and Qwen3.6-35B-A3B-UD-IQ2_M",
+"date": "2026-10-28"
+},
+"cases": [
+{
+"template": "swift",
+"name": "single user",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "Hello"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "system+user",
+"ctx": {
+"messages": [
+{
+"role": "system",
+"content": "You are helpful."
+},
+{
+"role": "user",
+"content": "Hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nYou are helpful.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "system with spaces",
+"ctx": {
+"messages": [
+{
+"role": "system",
+"content": "  padded system \n"
+},
+{
+"role": "user",
+"content": "  padded user \n\n"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\npadded system<|im_end|>\n<|im_start|>user\npadded user<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "multi-turn",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "a"
+},
+{
+"role": "assistant",
+"content": "b"
+},
+{
+"role": "user",
+"content": "c"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nb<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "multi-turn+system",
+"ctx": {
+"messages": [
+{
+"role": "system",
+"content": "sys"
+},
+{
+"role": "user",
+"content": "a"
+},
+{
+"role": "assistant",
+"content": "b"
+},
+{
+"role": "user",
+"content": "c"
+},
+{
+"role": "assistant",
+"content": "d"
+},
+{
+"role": "user",
+"content": "e"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nsys<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nb<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nd<|im_end|>\n<|im_start|>user\ne<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "assistant reasoning",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+},
+{
+"role": "assistant",
+"content": "answer",
+"reasoning_content": "step one\nstep two"
+},
+{
+"role": "user",
+"content": "next"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\nstep one\nstep two\n</think>\n\nanswer<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "assistant reasoning, preserve off",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+},
+{
+"role": "assistant",
+"content": "answer",
+"reasoning_content": " think "
+},
+{
+"role": "user",
+"content": "next"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"preserve_thinking": false
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\nanswer<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "assistant reasoning, preserve on",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+},
+{
+"role": "assistant",
+"content": "answer",
+"reasoning_content": " think "
+},
+{
+"role": "user",
+"content": "next"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"preserve_thinking": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\nthink\n</think>\n\nanswer<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "assistant reasoning non-string",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+},
+{
+"role": "assistant",
+"content": "answer",
+"reasoning_content": 5
+},
+{
+"role": "assistant",
+"content": "x",
+"reasoning_content": null
+},
+{
+"role": "user",
+"content": "next"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nanswer<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nx<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "assistant content None",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+},
+{
+"role": "assistant",
+"content": null
+},
+{
+"role": "user",
+"content": "next"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "assistant empty content",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+},
+{
+"role": "assistant",
+"content": ""
+},
+{
+"role": "user",
+"content": "next"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "tool call (wrapped)",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "weather?"
+},
+{
+"role": "assistant",
+"content": "",
+"tool_calls": [
+{
+"function": {
+"name": "get_weather",
+"arguments": {
+"city": "Paris",
+"n": 3,
+"f": 1.5,
+"g": 0.1,
+"h": 1e-07,
+"i": 1e+22,
+"ok": true,
+"no": null,
+"list": [
+1,
+"two",
+[
+3
+],
+{
+"k": "v"
+}
+],
+"obj": {
+"a": {
+"b": "ü"
+}
+},
+"txt": "multi\nline \"q\" 日本"
+}
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "sunny"
+},
+{
+"role": "user",
+"content": "thanks"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nweather?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=n>\n3\n</parameter>\n<parameter=f>\n1.5\n</parameter>\n<parameter=g>\n0.1\n</parameter>\n<parameter=h>\n1e-07\n</parameter>\n<parameter=i>\n1e+22\n</parameter>\n<parameter=ok>\ntrue\n</parameter>\n<parameter=no>\nnull\n</parameter>\n<parameter=list>\n[1, \"two\", [3], {\"k\": \"v\"}]\n</parameter>\n<parameter=obj>\n{\"a\": {\"b\": \"ü\"}}\n</parameter>\n<parameter=txt>\nmulti\nline \"q\" 日本\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsunny\n</tool_response><|im_end|>\n<|im_start|>user\nthanks<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "tool call (flat)",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "weather?"
+},
+{
+"role": "assistant",
+"content": "let me check",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": {
+"city": "Paris",
+"n": 3,
+"f": 1.5,
+"g": 0.1,
+"h": 1e-07,
+"i": 1e+22,
+"ok": true,
+"no": null,
+"list": [
+1,
+"two",
+[
+3
+],
+{
+"k": "v"
+}
+],
+"obj": {
+"a": {
+"b": "ü"
+}
+},
+"txt": "multi\nline \"q\" 日本"
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "sunny"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nweather?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nlet me check\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=n>\n3\n</parameter>\n<parameter=f>\n1.5\n</parameter>\n<parameter=g>\n0.1\n</parameter>\n<parameter=h>\n1e-07\n</parameter>\n<parameter=i>\n1e+22\n</parameter>\n<parameter=ok>\ntrue\n</parameter>\n<parameter=no>\nnull\n</parameter>\n<parameter=list>\n[1, \"two\", [3], {\"k\": \"v\"}]\n</parameter>\n<parameter=obj>\n{\"a\": {\"b\": \"ü\"}}\n</parameter>\n<parameter=txt>\nmulti\nline \"q\" 日本\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsunny\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "tool call string args",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "x"
+},
+{
+"role": "assistant",
+"content": "",
+"tool_calls": [
+{
+"function": {
+"name": "f",
+"arguments": ""
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "r"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nr\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "tool call no args key",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "x"
+},
+{
+"role": "assistant",
+"content": "",
+"tool_calls": [
+{
+"function": {
+"name": "f"
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "r"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nr\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "tool call empty dict args",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "x"
+},
+{
+"role": "assistant",
+"content": "",
+"tool_calls": [
+{
+"function": {
+"name": "f",
+"arguments": {}
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "r"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nr\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "parallel tool calls",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "x"
+},
+{
+"role": "assistant",
+"content": "ok",
+"tool_calls": [
+{
+"function": {
+"name": "a",
+"arguments": {
+"x": 1
+}
+}
+},
+{
+"function": {
+"name": "b",
+"arguments": {
+"y": "z"
+}
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "ra"
+},
+{
+"role": "tool",
+"content": "rb"
+},
+{
+"role": "user",
+"content": "go on"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nok\n\n<tool_call>\n<function=a>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=b>\n<parameter=y>\nz\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nra\n</tool_response>\n<tool_response>\nrb\n</tool_response><|im_end|>\n<|im_start|>user\ngo on<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "tool responses then assistant",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "x"
+},
+{
+"role": "assistant",
+"content": "",
+"tool_calls": [
+{
+"function": {
+"name": "a",
+"arguments": {}
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "r1"
+},
+{
+"role": "assistant",
+"content": "done"
+},
+{
+"role": "user",
+"content": "more"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=a>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nr1\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\ndone<|im_end|>\n<|im_start|>user\nmore<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "tool message last",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "x"
+},
+{
+"role": "assistant",
+"content": "",
+"tool_calls": [
+{
+"function": {
+"name": "a",
+"arguments": {}
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "r1"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=a>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nr1\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "tool response multiline",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "x"
+},
+{
+"role": "assistant",
+"content": "",
+"tool_calls": [
+{
+"function": {
+"name": "a",
+"arguments": {}
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "line1\nline2\n"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=a>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nline1\nline2\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "user tool_response wrapper only (no query)",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "<tool_response>\nx\n</tool_response>"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"err": {
+"kind": "refused",
+"msg": "No user query found in messages."
+}
+}
+},
+{
+"template": "swift",
+"name": "tools + system",
+"ctx": {
+"messages": [
+{
+"role": "system",
+"content": "Be brief."
+},
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "tools empty list",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": [],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "tools single",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "content parts text",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": [
+{
+"type": "text",
+"text": "one "
+},
+{
+"type": "text",
+"text": "two"
+}
+]
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\none two<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "content part image",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": [
+{
+"type": "image",
+"image": "x.png"
+},
+{
+"type": "text",
+"text": "what?"
+}
+]
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>what?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "content part image_url + vision ids",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": [
+{
+"type": "image_url",
+"image_url": {
+"url": "u"
+}
+},
+{
+"type": "text",
+"text": "a"
+},
+{
+"type": "image"
+}
+]
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"add_vision_id": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nPicture 1: <|vision_start|><|image_pad|><|vision_end|>aPicture 2: <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "content part video",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": [
+{
+"type": "video",
+"video": "v.mp4"
+},
+{
+"type": "text",
+"text": "a"
+}
+]
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"add_vision_id": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nVideo 1: <|vision_start|><|video_pad|><|vision_end|>a<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "system parts",
+"ctx": {
+"messages": [
+{
+"role": "system",
+"content": [
+{
+"type": "text",
+"text": "sys parts"
+}
+]
+},
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nsys parts<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "system with image (error)",
+"ctx": {
+"messages": [
+{
+"role": "system",
+"content": [
+{
+"type": "image"
+}
+]
+},
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"err": {
+"kind": "refused",
+"msg": "System message cannot contain images."
+}
+}
+},
+{
+"template": "swift",
+"name": "empty user",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": ""
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "whitespace/newlines",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "\n\n  a \n b \n\n"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\na \n b<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "unicode",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "日本語 émoji 😀  nbsp   "
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\n日本語 émoji 😀  nbsp<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "jinja-looking text",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "{{ 1+1 }} {% if x %}y{% endif %} {# c #}"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\n{{ 1+1 }} {% if x %}y{% endif %} {# c #}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "tag-looking text",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "</think> <think> <tool_call> <|im_end|>"
+},
+{
+"role": "assistant",
+"content": "<tool_call>x</tool_call>"
+},
+{
+"role": "user",
+"content": "n"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\n</think> <think> <tool_call> <|im_end|><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>x</tool_call><|im_end|>\n<|im_start|>user\nn<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "no generation prompt",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": false
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
+}
+},
+{
+"template": "swift",
+"name": "thinking disabled",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"enable_thinking": false
+},
+"expected": {
+"ok": "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+}
+},
+{
+"template": "swift",
+"name": "thinking enabled",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"enable_thinking": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "effort low",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"reasoning_effort": "low"
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "effort medium",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"reasoning_effort": "medium"
+},
+"expected": {
+"ok": "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "effort xhigh",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"reasoning_effort": "xhigh"
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "effort bad",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"reasoning_effort": "turbo"
+},
+"expected": {
+"err": {
+"kind": "refused",
+"msg": "Unexpected reasoning effort turbo. Supported types are xhigh (default), medium, and low."
+}
+}
+},
+{
+"template": "swift",
+"name": "effort + thinking off",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"reasoning_effort": "low",
+"enable_thinking": false
+},
+"expected": {
+"ok": "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+}
+},
+{
+"template": "swift",
+"name": "effort + system + tools",
+"ctx": {
+"messages": [
+{
+"role": "system",
+"content": "sys"
+},
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true,
+"reasoning_effort": "low"
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nsys<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "swift",
+"name": "error: no messages",
+"ctx": {
+"messages": [],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"err": {
+"kind": "refused",
+"msg": "No messages provided."
+}
+}
+},
+{
+"template": "swift",
+"name": "error: system not first",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "a"
+},
+{
+"role": "system",
+"content": "late"
+},
+{
+"role": "user",
+"content": "b"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"err": {
+"kind": "refused",
+"msg": "System message must be at the beginning."
+}
+}
+},
+{
+"template": "swift",
+"name": "error: unknown role",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "a"
+},
+{
+"role": "narrator",
+"content": "x"
+},
+{
+"role": "user",
+"content": "b"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"err": {
+"kind": "refused",
+"msg": "Unexpected message role."
+}
+}
+},
+{
+"template": "swift",
+"name": "developer role",
+"ctx": {
+"messages": [
+{
+"role": "developer",
+"content": "dev"
+},
+{
+"role": "user",
+"content": "b"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"err": {
+"kind": "refused",
+"msg": "Unexpected message role."
+}
+}
+},
+{
+"template": "swift",
+"name": "developer + system",
+"ctx": {
+"messages": [
+{
+"role": "developer",
+"content": "dev"
+},
+{
+"role": "system",
+"content": "sys"
+},
+{
+"role": "user",
+"content": "b"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"err": {
+"kind": "refused",
+"msg": "Unexpected message role."
+}
+}
+},
+{
+"template": "swift",
+"name": "error: content int",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": 5
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"err": {
+"kind": "refused",
+"msg": "Unexpected content type."
+}
+}
+},
+{
+"template": "swift",
+"name": "error: content part unknown",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": [
+{
+"type": "audio"
+}
+]
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"err": {
+"kind": "refused",
+"msg": "Unexpected item type in content."
+}
+}
+},
+{
+"template": "swift",
+"name": "content mapping",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": {
+"text": "x"
+}
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"err": {
+"kind": "refused",
+"msg": "Unexpected content type."
+}
+}
+},
+{
+"template": "swift",
+"name": "only assistant",
+"ctx": {
+"messages": [
+{
+"role": "assistant",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"err": {
+"kind": "refused",
+"msg": "No user query found in messages."
+}
+}
+},
+{
+"template": "swift",
+"name": "long conversation",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "q0"
+},
+{
+"role": "assistant",
+"content": "a0",
+"reasoning_content": "t0"
+},
+{
+"role": "user",
+"content": "q1"
+},
+{
+"role": "assistant",
+"content": "a1",
+"reasoning_content": "t1"
+},
+{
+"role": "user",
+"content": "q2"
+},
+{
+"role": "assistant",
+"content": "a2",
+"reasoning_content": "t2"
+},
+{
+"role": "user",
+"content": "q3"
+},
+{
+"role": "assistant",
+"content": "a3",
+"reasoning_content": "t3"
+},
+{
+"role": "user",
+"content": "q4"
+},
+{
+"role": "assistant",
+"content": "a4",
+"reasoning_content": "t4"
+},
+{
+"role": "user",
+"content": "q5"
+},
+{
+"role": "assistant",
+"content": "a5",
+"reasoning_content": "t5"
+},
+{
+"role": "user",
+"content": "last"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nq0<|im_end|>\n<|im_start|>assistant\n<think>\nt0\n</think>\n\na0<|im_end|>\n<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\n<think>\nt1\n</think>\n\na1<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n<think>\nt2\n</think>\n\na2<|im_end|>\n<|im_start|>user\nq3<|im_end|>\n<|im_start|>assistant\n<think>\nt3\n</think>\n\na3<|im_end|>\n<|im_start|>user\nq4<|im_end|>\n<|im_start|>assistant\n<think>\nt4\n</think>\n\na4<|im_end|>\n<|im_start|>user\nq5<|im_end|>\n<|im_start|>assistant\n<think>\nt5\n</think>\n\na5<|im_end|>\n<|im_start|>user\nlast<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "single user",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "Hello"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "system+user",
+"ctx": {
+"messages": [
+{
+"role": "system",
+"content": "You are helpful."
+},
+{
+"role": "user",
+"content": "Hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "system with spaces",
+"ctx": {
+"messages": [
+{
+"role": "system",
+"content": "  padded system \n"
+},
+{
+"role": "user",
+"content": "  padded user \n\n"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\npadded system<|im_end|>\n<|im_start|>user\npadded user<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "multi-turn",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "a"
+},
+{
+"role": "assistant",
+"content": "b"
+},
+{
+"role": "user",
+"content": "c"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\nb<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "multi-turn+system",
+"ctx": {
+"messages": [
+{
+"role": "system",
+"content": "sys"
+},
+{
+"role": "user",
+"content": "a"
+},
+{
+"role": "assistant",
+"content": "b"
+},
+{
+"role": "user",
+"content": "c"
+},
+{
+"role": "assistant",
+"content": "d"
+},
+{
+"role": "user",
+"content": "e"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nsys<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\nb<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\nd<|im_end|>\n<|im_start|>user\ne<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "assistant reasoning",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+},
+{
+"role": "assistant",
+"content": "answer",
+"reasoning_content": "step one\nstep two"
+},
+{
+"role": "user",
+"content": "next"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\nanswer<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "assistant reasoning, preserve off",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+},
+{
+"role": "assistant",
+"content": "answer",
+"reasoning_content": " think "
+},
+{
+"role": "user",
+"content": "next"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"preserve_thinking": false
+},
+"expected": {
+"ok": "<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\nanswer<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "assistant reasoning, preserve on",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+},
+{
+"role": "assistant",
+"content": "answer",
+"reasoning_content": " think "
+},
+{
+"role": "user",
+"content": "next"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"preserve_thinking": true
+},
+"expected": {
+"ok": "<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\nthink\n</think>\n\nanswer<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "assistant reasoning non-string",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+},
+{
+"role": "assistant",
+"content": "answer",
+"reasoning_content": 5
+},
+{
+"role": "assistant",
+"content": "x",
+"reasoning_content": null
+},
+{
+"role": "user",
+"content": "next"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\nanswer<|im_end|>\n<|im_start|>assistant\nx<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "assistant content None",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+},
+{
+"role": "assistant",
+"content": null
+},
+{
+"role": "user",
+"content": "next"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "assistant empty content",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+},
+{
+"role": "assistant",
+"content": ""
+},
+{
+"role": "user",
+"content": "next"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "tool call (wrapped)",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "weather?"
+},
+{
+"role": "assistant",
+"content": "",
+"tool_calls": [
+{
+"function": {
+"name": "get_weather",
+"arguments": {
+"city": "Paris",
+"n": 3,
+"f": 1.5,
+"g": 0.1,
+"h": 1e-07,
+"i": 1e+22,
+"ok": true,
+"no": null,
+"list": [
+1,
+"two",
+[
+3
+],
+{
+"k": "v"
+}
+],
+"obj": {
+"a": {
+"b": "ü"
+}
+},
+"txt": "multi\nline \"q\" 日本"
+}
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "sunny"
+},
+{
+"role": "user",
+"content": "thanks"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nweather?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=n>\n3\n</parameter>\n<parameter=f>\n1.5\n</parameter>\n<parameter=g>\n0.1\n</parameter>\n<parameter=h>\n1e-07\n</parameter>\n<parameter=i>\n1e+22\n</parameter>\n<parameter=ok>\nTrue\n</parameter>\n<parameter=no>\nNone\n</parameter>\n<parameter=list>\n[1, \"two\", [3], {\"k\": \"v\"}]\n</parameter>\n<parameter=obj>\n{\"a\": {\"b\": \"ü\"}}\n</parameter>\n<parameter=txt>\nmulti\nline \"q\" 日本\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsunny\n</tool_response><|im_end|>\n<|im_start|>user\nthanks<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "tool call (flat)",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "weather?"
+},
+{
+"role": "assistant",
+"content": "let me check",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": {
+"city": "Paris",
+"n": 3,
+"f": 1.5,
+"g": 0.1,
+"h": 1e-07,
+"i": 1e+22,
+"ok": true,
+"no": null,
+"list": [
+1,
+"two",
+[
+3
+],
+{
+"k": "v"
+}
+],
+"obj": {
+"a": {
+"b": "ü"
+}
+},
+"txt": "multi\nline \"q\" 日本"
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "sunny"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nweather?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nlet me check\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=n>\n3\n</parameter>\n<parameter=f>\n1.5\n</parameter>\n<parameter=g>\n0.1\n</parameter>\n<parameter=h>\n1e-07\n</parameter>\n<parameter=i>\n1e+22\n</parameter>\n<parameter=ok>\nTrue\n</parameter>\n<parameter=no>\nNone\n</parameter>\n<parameter=list>\n[1, \"two\", [3], {\"k\": \"v\"}]\n</parameter>\n<parameter=obj>\n{\"a\": {\"b\": \"ü\"}}\n</parameter>\n<parameter=txt>\nmulti\nline \"q\" 日本\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsunny\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "tool call string args",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "x"
+},
+{
+"role": "assistant",
+"content": "",
+"tool_calls": [
+{
+"function": {
+"name": "f",
+"arguments": ""
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "r"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nr\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "tool call no args key",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "x"
+},
+{
+"role": "assistant",
+"content": "",
+"tool_calls": [
+{
+"function": {
+"name": "f"
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "r"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nr\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "tool call empty dict args",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "x"
+},
+{
+"role": "assistant",
+"content": "",
+"tool_calls": [
+{
+"function": {
+"name": "f",
+"arguments": {}
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "r"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nr\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "parallel tool calls",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "x"
+},
+{
+"role": "assistant",
+"content": "ok",
+"tool_calls": [
+{
+"function": {
+"name": "a",
+"arguments": {
+"x": 1
+}
+}
+},
+{
+"function": {
+"name": "b",
+"arguments": {
+"y": "z"
+}
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "ra"
+},
+{
+"role": "tool",
+"content": "rb"
+},
+{
+"role": "user",
+"content": "go on"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\nok\n\n<tool_call>\n<function=a>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=b>\n<parameter=y>\nz\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nra\n</tool_response>\n<tool_response>\nrb\n</tool_response><|im_end|>\n<|im_start|>user\ngo on<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "tool responses then assistant",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "x"
+},
+{
+"role": "assistant",
+"content": "",
+"tool_calls": [
+{
+"function": {
+"name": "a",
+"arguments": {}
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "r1"
+},
+{
+"role": "assistant",
+"content": "done"
+},
+{
+"role": "user",
+"content": "more"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=a>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nr1\n</tool_response><|im_end|>\n<|im_start|>assistant\ndone<|im_end|>\n<|im_start|>user\nmore<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "tool message last",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "x"
+},
+{
+"role": "assistant",
+"content": "",
+"tool_calls": [
+{
+"function": {
+"name": "a",
+"arguments": {}
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "r1"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=a>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nr1\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "tool response multiline",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "x"
+},
+{
+"role": "assistant",
+"content": "",
+"tool_calls": [
+{
+"function": {
+"name": "a",
+"arguments": {}
+}
+}
+]
+},
+{
+"role": "tool",
+"content": "line1\nline2\n"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=a>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nline1\nline2\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "user tool_response wrapper only (no query)",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "<tool_response>\nx\n</tool_response>"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\n<tool_response>\nx\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "tools + system",
+"ctx": {
+"messages": [
+{
+"role": "system",
+"content": "Be brief."
+},
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "tools empty list",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": [],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "tools single",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+}
+],
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "content parts text",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": [
+{
+"type": "text",
+"text": "one "
+},
+{
+"type": "text",
+"text": "two"
+}
+]
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\none two<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "content part image",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": [
+{
+"type": "image",
+"image": "x.png"
+},
+{
+"type": "text",
+"text": "what?"
+}
+]
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>what?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "content part image_url + vision ids",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": [
+{
+"type": "image_url",
+"image_url": {
+"url": "u"
+}
+},
+{
+"type": "text",
+"text": "a"
+},
+{
+"type": "image"
+}
+]
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"add_vision_id": true
+},
+"expected": {
+"ok": "<|im_start|>user\nPicture 1: <|vision_start|><|image_pad|><|vision_end|>aPicture 2: <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "content part video",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": [
+{
+"type": "video",
+"video": "v.mp4"
+},
+{
+"type": "text",
+"text": "a"
+}
+]
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"add_vision_id": true
+},
+"expected": {
+"ok": "<|im_start|>user\nVideo 1: <|vision_start|><|video_pad|><|vision_end|>a<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "system parts",
+"ctx": {
+"messages": [
+{
+"role": "system",
+"content": [
+{
+"type": "text",
+"text": "sys parts"
+}
+]
+},
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\nsys parts<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "system with image (error)",
+"ctx": {
+"messages": [
+{
+"role": "system",
+"content": [
+{
+"type": "image"
+}
+]
+},
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"err": {
+"kind": "refused",
+"msg": "System message cannot contain images."
+}
+}
+},
+{
+"template": "qwen36",
+"name": "empty user",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": ""
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "whitespace/newlines",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "\n\n  a \n b \n\n"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\na \n b<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "unicode",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "日本語 émoji 😀  nbsp   "
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\n日本語 émoji 😀  nbsp<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "jinja-looking text",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "{{ 1+1 }} {% if x %}y{% endif %} {# c #}"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\n{{ 1+1 }} {% if x %}y{% endif %} {# c #}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "tag-looking text",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "</think> <think> <tool_call> <|im_end|>"
+},
+{
+"role": "assistant",
+"content": "<tool_call>x</tool_call>"
+},
+{
+"role": "user",
+"content": "n"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\n</think> <think> <tool_call> <|im_end|><|im_end|>\n<|im_start|>assistant\n<tool_call>x</tool_call><|im_end|>\n<|im_start|>user\nn<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "no generation prompt",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": false
+},
+"expected": {
+"ok": "<|im_start|>user\nhi<|im_end|>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "thinking disabled",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"enable_thinking": false
+},
+"expected": {
+"ok": "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+}
+},
+{
+"template": "qwen36",
+"name": "thinking enabled",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"enable_thinking": true
+},
+"expected": {
+"ok": "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "effort low",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"reasoning_effort": "low"
+},
+"expected": {
+"ok": "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "effort medium",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"reasoning_effort": "medium"
+},
+"expected": {
+"ok": "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "effort xhigh",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"reasoning_effort": "xhigh"
+},
+"expected": {
+"ok": "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "effort bad",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"reasoning_effort": "turbo"
+},
+"expected": {
+"ok": "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "effort + thinking off",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true,
+"reasoning_effort": "low",
+"enable_thinking": false
+},
+"expected": {
+"ok": "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+}
+},
+{
+"template": "qwen36",
+"name": "effort + system + tools",
+"ctx": {
+"messages": [
+{
+"role": "system",
+"content": "sys"
+},
+{
+"role": "user",
+"content": "hi"
+}
+],
+"tools": [
+{
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7.5
+}
+},
+"required": [
+"city"
+]
+}
+},
+{
+"name": "search",
+"description": "Üñíçødé search 🔍",
+"parameters": {
+"type": "object",
+"properties": {
+"q": {
+"type": "string"
+},
+"limit": {
+"type": "number",
+"default": 0.1
+},
+"tiny": {
+"type": "number",
+"default": 1e-07
+},
+"big": {
+"type": "number",
+"default": 1e+16
+},
+"flag": {
+"type": "boolean",
+"default": true
+},
+"none": {
+"default": null
+}
+}
+}
+}
+],
+"add_generation_prompt": true,
+"reasoning_effort": "low"
+},
+"expected": {
+"ok": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}, \"tiny\": {\"type\": \"number\", \"default\": 1e-07}, \"big\": {\"type\": \"number\", \"default\": 1e+16}, \"flag\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"default\": null}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nsys<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "error: no messages",
+"ctx": {
+"messages": [],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"err": {
+"kind": "refused",
+"msg": "No messages provided."
+}
+}
+},
+{
+"template": "qwen36",
+"name": "error: system not first",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "a"
+},
+{
+"role": "system",
+"content": "late"
+},
+{
+"role": "user",
+"content": "b"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\na<|im_end|>\n<|im_start|>user\nb<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "error: unknown role",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "a"
+},
+{
+"role": "narrator",
+"content": "x"
+},
+{
+"role": "user",
+"content": "b"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\na<|im_end|>\n<|im_start|>user\nb<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "developer role",
+"ctx": {
+"messages": [
+{
+"role": "developer",
+"content": "dev"
+},
+{
+"role": "user",
+"content": "b"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\ndev<|im_end|>\n<|im_start|>user\nb<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "developer + system",
+"ctx": {
+"messages": [
+{
+"role": "developer",
+"content": "dev"
+},
+{
+"role": "system",
+"content": "sys"
+},
+{
+"role": "user",
+"content": "b"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>system\ndev\nsys<|im_end|>\n<|im_start|>user\nb<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "error: content int",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": 5
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"err": {
+"kind": "refused",
+"msg": "Unexpected content type."
+}
+}
+},
+{
+"template": "qwen36",
+"name": "error: content part unknown",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": [
+{
+"type": "audio"
+}
+]
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"err": {
+"kind": "refused",
+"msg": "Unexpected item type in content."
+}
+}
+},
+{
+"template": "qwen36",
+"name": "content mapping",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": {
+"text": "x"
+}
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"err": {
+"kind": "refused",
+"msg": "Unexpected content type."
+}
+}
+},
+{
+"template": "qwen36",
+"name": "only assistant",
+"ctx": {
+"messages": [
+{
+"role": "assistant",
+"content": "hi"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>assistant\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+},
+{
+"template": "qwen36",
+"name": "long conversation",
+"ctx": {
+"messages": [
+{
+"role": "user",
+"content": "q0"
+},
+{
+"role": "assistant",
+"content": "a0",
+"reasoning_content": "t0"
+},
+{
+"role": "user",
+"content": "q1"
+},
+{
+"role": "assistant",
+"content": "a1",
+"reasoning_content": "t1"
+},
+{
+"role": "user",
+"content": "q2"
+},
+{
+"role": "assistant",
+"content": "a2",
+"reasoning_content": "t2"
+},
+{
+"role": "user",
+"content": "q3"
+},
+{
+"role": "assistant",
+"content": "a3",
+"reasoning_content": "t3"
+},
+{
+"role": "user",
+"content": "q4"
+},
+{
+"role": "assistant",
+"content": "a4",
+"reasoning_content": "t4"
+},
+{
+"role": "user",
+"content": "q5"
+},
+{
+"role": "assistant",
+"content": "a5",
+"reasoning_content": "t5"
+},
+{
+"role": "user",
+"content": "last"
+}
+],
+"tools": null,
+"add_generation_prompt": true
+},
+"expected": {
+"ok": "<|im_start|>user\nq0<|im_end|>\n<|im_start|>assistant\na0<|im_end|>\n<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\na1<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\na2<|im_end|>\n<|im_start|>user\nq3<|im_end|>\n<|im_start|>assistant\na3<|im_end|>\n<|im_start|>user\nq4<|im_end|>\n<|im_start|>assistant\na4<|im_end|>\n<|im_start|>user\nq5<|im_end|>\n<|im_start|>assistant\na5<|im_end|>\n<|im_start|>user\nlast<|im_end|>\n<|im_start|>assistant\n<think>\n"
+}
+}
+]
+}

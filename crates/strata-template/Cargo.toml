@@ -1,0 +1,18 @@
+[package]
+name = "strata-template"
+version = "0.0.1"
+description = "Chat template rendering (spec S03)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+minijinja = { version = "2", features = ["loop_controls", "preserve_order", "fuel"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+serde_json = { version = "1.0.140", features = ["preserve_order"] }
+strata-gguf = { path = "../strata-gguf" }
+thiserror = "2.0.12"
+
+[lints]
+workspace = true
