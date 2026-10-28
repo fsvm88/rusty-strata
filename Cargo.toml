@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/strata-gguf", "xtask"]
+members = ["crates/strata-gguf", "crates/strata-tok", "xtask"]
 
 [workspace.package]
 edition = "2024"

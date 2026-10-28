@@ -1,6 +1,6 @@
 # S02: Tokenizer (byte-level BPE, `gpt2` model, `qwen35` pre-tokenizer)
 
-Status: **drafted**. Not reviewed. Crate target: `strata-tok`.
+Status: **implemented and tested** (crate `strata-tok`, 14/14 requirements covered, CI green). Spec not yet formally reviewed. O2 resolved, O5 partially.
 
 ## Purpose
 Encode text to token ids and decode ids to bytes/text exactly like the reference, including special-token handling and
@@ -21,6 +21,8 @@ incremental (streaming) UTF-8 decoding. Bit-exact: a one-id difference changes t
 - `bos=padding=248044`, `eos=248046`, `add_bos_token=false`. GGUF metadata `tokenizer.ggml.eos_token_id` etc.; `tokenizer.ggml.pre='qwen35'`.
 
 - **Cross-oracle check (`tools/oracle/tokcmp.py`):** upstream's `strata_tokenizer.py` (with `parse_special=True`) and the llama.cpp fork's `llama-tokenize` (built CPU-only, ADR 0005) produced **identical ids on 39/39 test strings** (ASCII, CRLF runs, tabs, CJK, Arabic, Devanagari, Hangul, emoji incl. flags, combining marks, NBSP/zero-width/BOM, control chars, contractions, special/control tokens, near-miss `<|im_star`, 300×`x`). So the reference tokenizer == llama.cpp on that corpus. Not yet covered: all-code-point Unicode differential, random fuzz, very long inputs, `parse_special=false`.
+
+- **Unicode scan (`tools/oracle/uniscan.py`):** all 1,112,064 non-surrogate code points, each as `x<cp>x`, tokenise identically in upstream's Python reference and llama.cpp. **Zero mismatches**, so the `regex` module's L/M/N/\\s classes (used to generate the Rust tables) equal llama.cpp's behaviour for this tokenizer. Corpus `testdata/tokenizer/corpus.json`: 742 cases (371 texts × parse_special on/off, incl. 300 seeded random), 0 disagreements between the two oracles.
 
 ## Requirements
 - **S02-R001 Construction** from GGUF metadata (`tokenizer.ggml.{model,pre,tokens,token_type,merges,*_token_id}`, `add_bos_token`); `model` must be `gpt2`, else error naming it. `pre` selects a pre-tokenizer from a registry; only `qwen35` is specified now (S17 adds others). Unknown `pre` = error (never a silent default).
@@ -56,7 +58,8 @@ incremental (streaming) UTF-8 decoding. Bit-exact: a one-id difference changes t
 
 ## Open questions
 - **O1** Pre-tokenizer implementation choice in Rust (hand-coded vs fancy-regex) and its Unicode tables source (crate `unicode-*` vs generated from Python `regex`/llama.cpp tables). Decide in review after measuring O2.
-- **O2** How far Python `regex`'s and llama.cpp's Unicode versions differ for \p{L}/\p{M}/\p{N}; which one is "truth" when the model's training tokenizer (HF `tokenizers`) differs from both.
+- **O2 (resolved for llama.cpp)** zero differences over all code points (see Measurements). Whether the model's *training* tokenizer (HF `tokenizers`) differs from both is out of scope.
+- **Implementation decisions:** hand-written pre-tokenizer (no regex crate), Unicode range tables generated from the reference engine (`tools/gen_unicode_tables.py`), id-based merge table `(left,right)->(rank,merged)`, heap BPE for all lengths with (rank, position) ordering, flat token-text arena.
 - **O3** `tokenizer.json`/`pre_pattern` shipped in the pack vs the pattern hard-coded per `pre` name: spec says registry by `pre` name, pack's `pre_pattern` is informational. Confirm no pack overrides it.
 - **O4** Other tokenizer families for "any MoE" (SentencePiece/llama-style for Mixtral, tiktoken-style for gpt-oss, DeepSeek's) are S17.
 - **O5** Whether `ignore_merges`, `add_space_prefix`, NFC normalization apply for `gpt2`/`qwen35` in llama.cpp (reference does none; verify against `llama-tokenize`).
