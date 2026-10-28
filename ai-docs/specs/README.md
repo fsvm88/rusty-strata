@@ -7,7 +7,7 @@ Status of this table is the source of truth for Gate 1.
 | --- | --- | --- | --- |
 | S01 | GGUF container + quant block layouts (every type used by target packs, incl. custom Q2_0=42) | `include/strata/artifact/gguf_reader.hpp`, `third_party/llama.cpp/ggml/src/ggml-quants.*`, ggml.h | **drafted** ([S01](S01-gguf-and-quant-formats.md)); container + 12 types verified against real files |
 | S02 | Tokenizer: gpt2 BPE with `qwen35` pre-tokenizer, special tokens, detokenization (incl. partial-UTF8 streaming) | llama.cpp `llama-vocab.cpp`, `serve/test_detok.py`, pack `tokenizer/`, `tools/strata_tokenizer.py` | **drafted** ([S02](S02-tokenizer.md)) |
-| S03 | Chat template (Jinja subset used), tool-call/reasoning formatting | `serve/chat_template.jinja`, `serve/chat_golden.json` | not-started |
+| S03 | Chat template (Jinja subset used), tool-call/reasoning formatting | `serve/chat_template.jinja`, `serve/chat_golden.json`, `serve/frontend.py`, pack `chat_template.jinja` | **drafted** ([S03](S03-chat-template.md)) |
 | S04 | `qwen4exp` forward pass: embeddings, hyper-connections, full attention + indexer + mrope, DeltaNet/SSM layers, MoE router/experts/shared expert, PLE, norms, output head | `src/core/layer.cpp`, `graph.cpp`, `src/kernels/*`, `include/strata/kernels/{mrope,gr,native_ple_postops}.hpp`, paper PDF | surveyed (see research/qwen4exp-findings.md) |
 | S05 | Sampling: temperature/top-k/top-p/min-p/penalties/seed, logprobs | `src/kernels/sampler*`, `serve/server.py` | not-started |
 | S06 | Speculative decoding: MTP draft layer, prompt-lookup n-gram, verification/acceptance | `src/core/mtp.cpp`, `verify.cpp`, `src/ngram`, `src/spec` | not-started |
