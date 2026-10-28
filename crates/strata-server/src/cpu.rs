@@ -73,6 +73,7 @@ pub struct CpuEngine {
     template: ChatTemplate,
     model: AnyModel,
     name: String,
+    path: String,
     context: usize,
     stop: Vec<u32>,
 }
@@ -100,6 +101,7 @@ impl CpuEngine {
             template,
             model,
             name: name.to_owned(),
+            path: path.display().to_string(),
             context,
             stop,
         })
@@ -112,6 +114,9 @@ impl Engine for CpuEngine {
     }
     fn max_context(&self) -> usize {
         self.context
+    }
+    fn model_path(&self) -> Option<String> {
+        Some(self.path.clone())
     }
     fn tokenizer(&self) -> &Tokenizer {
         &self.tok

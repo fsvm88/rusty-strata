@@ -1,0 +1,327 @@
+//! S15: metrics, status, props and slots.
+#![allow(missing_docs)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use strata_server::engine::MockEngine;
+use strata_server::{ServerConfig, router};
+use tower::ServiceExt;
+
+async fn call(a: &Router, req: Request<Body>) -> (StatusCode, String, Option<String>) {
+    let res = a.clone().oneshot(req).await.unwrap();
+    let st = res.status();
+    let ct = res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    (
+        st,
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap(),
+        ct,
+    )
+}
+
+async fn get(
+    a: &Router,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, String, Option<String>) {
+    let mut r = Request::get(path);
+    for (k, v) in headers {
+        r = r.header(*k, *v);
+    }
+    call(a, r.body(Body::empty()).unwrap()).await
+}
+
+async fn chat(a: &Router, text: &str) -> Value {
+    let body = json!({"messages": [{"role": "user", "content": text}]});
+    let (_, b, _) = call(
+        a,
+        Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await;
+    serde_json::from_str(&b).unwrap()
+}
+
+fn app(script: &[&str]) -> Router {
+    router(Arc::new(MockEngine::new(script)), ServerConfig::default())
+}
+
+// covers S15-R001
+// covers S15-R004
+#[tokio::test(flavor = "multi_thread")]
+async fn json_metrics_count_each_finished_request_once() {
+    let a = app(&["</think>one two three"]);
+    let (_, body, ct) = get(&a, "/metrics", &[]).await;
+    let m: Value = serde_json::from_str(&body).unwrap();
+    assert!(ct.unwrap().starts_with("application/json"));
+    assert_eq!(m["engine"]["model"], "mock-model");
+    assert_eq!(m["engine"]["max_context"], 4096);
+    assert_eq!(m["live"]["state"], "idle");
+    assert_eq!(m["totals"]["requests"], 0);
+    let r1 = chat(&a, "hello").await;
+    let r2 = chat(&a, "hello again").await;
+    let m: Value = serde_json::from_str(&get(&a, "/metrics", &[]).await.1).unwrap();
+    let t = &m["totals"];
+    assert_eq!(t["requests"], 2);
+    let p = r1["usage"]["prompt_tokens"].as_u64().unwrap()
+        + r2["usage"]["prompt_tokens"].as_u64().unwrap();
+    let o = r1["usage"]["completion_tokens"].as_u64().unwrap()
+        + r2["usage"]["completion_tokens"].as_u64().unwrap();
+    assert_eq!(
+        (
+            t["prompt_tokens"].as_u64().unwrap(),
+            t["output_tokens"].as_u64().unwrap()
+        ),
+        (p, o)
+    );
+    assert_eq!(
+        (
+            t["reused"].clone(),
+            t["drafts_offered"].clone(),
+            t["drafts_accepted"].clone()
+        ),
+        (json!(0), json!(0), json!(0))
+    );
+    let reqs = m["requests"].as_array().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0]["state"], "completed", "newest first");
+    assert_eq!(reqs[0]["path"], "/v1/chat/completions");
+    assert!(
+        m.get("hardware").is_none(),
+        "unknown hardware is omitted, never faked"
+    );
+}
+
+// covers S15-R022
+#[tokio::test(flavor = "multi_thread")]
+async fn live_state_and_queue_are_visible_while_busy() {
+    let long = format!("</think>{}", "x".repeat(300));
+    let e = Arc::new(MockEngine::new(&[long.as_str()]).with_delay(Duration::from_millis(10)));
+    let a = router(e, ServerConfig::default());
+    let body = json!({"messages": [{"role": "user", "content": "hi"}]});
+    let mk = || {
+        Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let (a1, a2) = (a.clone(), a.clone());
+    let (r1, r2) = (mk(), mk());
+    let h1 = tokio::spawn(async move { call(&a1, r1).await.0 });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let h2 = tokio::spawn(async move { call(&a2, r2).await.0 });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let m: Value = serde_json::from_str(&get(&a, "/metrics", &[]).await.1).unwrap();
+    assert_eq!(m["live"]["state"], "generating");
+    assert_eq!(m["live"]["running"], 1);
+    assert_eq!(
+        m["live"]["queued"], 1,
+        "the second request waits for the first"
+    );
+    let s: Value = serde_json::from_str(&get(&a, "/status", &[]).await.1).unwrap();
+    assert_eq!(s["busy"], true);
+    assert_eq!(s["queued"], 1);
+    let sl: Value = serde_json::from_str(&get(&a, "/slots", &[]).await.1).unwrap();
+    assert_eq!(sl[0]["is_processing"], true);
+    assert_eq!(h1.await.unwrap(), StatusCode::OK);
+    assert_eq!(h2.await.unwrap(), StatusCode::OK);
+    let m: Value = serde_json::from_str(&get(&a, "/metrics", &[]).await.1).unwrap();
+    assert_eq!(
+        (m["live"]["state"].clone(), m["totals"]["requests"].clone()),
+        (json!("idle"), json!(2))
+    );
+}
+
+// covers S15-R002
+#[tokio::test(flavor = "multi_thread")]
+async fn prometheus_text_format() {
+    let a = app(&["</think>hello there"]);
+    chat(&a, "x").await;
+    chat(&a, "y").await;
+    for headers in [
+        vec![("accept", "text/plain")],
+        vec![("accept", "application/openmetrics-text; version=1.0.0")],
+    ] {
+        let (st, text, ct) = get(&a, "/metrics", &headers).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ct.unwrap(), "text/plain; version=0.0.4; charset=utf-8");
+        check_exposition(&text);
+    }
+    let (_, text, _) = get(&a, "/metrics?format=prometheus", &[]).await;
+    check_exposition(&text);
+    // JSON stays the default
+    assert!(
+        get(&a, "/metrics", &[("accept", "*/*")])
+            .await
+            .1
+            .starts_with('{')
+    );
+}
+
+fn check_exposition(text: &str) {
+    let lab = r#"{model_name="mock-model"}"#;
+    for name in [
+        "vllm:num_requests_running",
+        "vllm:num_requests_waiting",
+        "vllm:kv_cache_usage_perc",
+        "vllm:prompt_tokens_total",
+        "vllm:generation_tokens_total",
+        "vllm:request_success_total",
+        "vllm:prefix_cache_queries_total",
+        "vllm:prefix_cache_hits_total",
+        "vllm:spec_decode_num_draft_tokens_total",
+        "vllm:spec_decode_num_accepted_tokens_total",
+        "vllm:num_preemptions_total",
+    ] {
+        assert!(
+            text.contains(&format!("# HELP {name} ")) && text.contains(&format!("# TYPE {name} ")),
+            "{name}"
+        );
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with(&format!("{name}{lab} "))),
+            "{name} sample"
+        );
+    }
+    assert!(text.contains(&format!("vllm:request_success_total{lab} 2")));
+    // one HELP and one TYPE per family
+    let mut helps = std::collections::HashSet::new();
+    for l in text.lines().filter(|l| l.starts_with("# HELP ")) {
+        assert!(
+            helps.insert(l.split(' ').nth(2).unwrap().to_owned()),
+            "duplicate HELP: {l}"
+        );
+    }
+    // histograms: cumulative buckets, +Inf bucket == count, sum present
+    for h in [
+        "vllm:time_to_first_token_seconds",
+        "vllm:inter_token_latency_seconds",
+        "vllm:e2e_request_latency_seconds",
+    ] {
+        assert!(text.contains(&format!("# TYPE {h} histogram")));
+        let buckets: Vec<(String, f64)> = text
+            .lines()
+            .filter(|l| l.starts_with(&format!("{h}_bucket{{")))
+            .map(|l| {
+                (
+                    l.split("le=\"")
+                        .nth(1)
+                        .unwrap()
+                        .split('"')
+                        .next()
+                        .unwrap()
+                        .to_owned(),
+                    l.rsplit(' ').next().unwrap().parse().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(buckets.len(), 23, "{h}: 22 bounds + +Inf");
+        assert!(
+            buckets.windows(2).all(|w| w[0].1 <= w[1].1),
+            "{h} buckets are cumulative"
+        );
+        assert_eq!(buckets.last().unwrap().0, "+Inf");
+        let count: f64 = text
+            .lines()
+            .find(|l| l.starts_with(&format!("{h}_count{lab} ")))
+            .unwrap()
+            .rsplit(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(buckets.last().unwrap().1, count);
+        assert!(text.contains(&format!("{h}_sum{lab} ")));
+    }
+    assert!(
+        text.contains("le=\"0.001\"") && text.contains("le=\"2560.0\"")
+            || text.contains("le=\"2560\"")
+    );
+    assert!(text.contains("strata:live_state"), "strata families exist");
+    assert!(text.ends_with('\n'));
+}
+
+// covers S15-R020
+// covers S15-R021
+#[tokio::test(flavor = "multi_thread")]
+async fn props_and_slots() {
+    let a = app(&["</think>ok"]);
+    let (st, body, _) = get(&a, "/props", &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    let p: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(p["default_generation_settings"]["n_ctx"], 4096);
+    assert!(
+        p["default_generation_settings"]["params"]
+            .get("temperature")
+            .is_some()
+    );
+    assert_eq!(
+        (
+            p["total_slots"].clone(),
+            p["model_alias"].clone(),
+            p["modalities"]["vision"].clone()
+        ),
+        (json!(1), json!("mock-model"), json!(false))
+    );
+    assert!(p["chat_template"].as_str().unwrap().contains("im_start"));
+    assert!(p["chat_template_caps"].is_object());
+    assert_eq!(
+        get(&a, "/props?model=mock-model", &[]).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(&a, "/props?model=other", &[]).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let r = chat(&a, "hello slot").await;
+    let sl: Value = serde_json::from_str(&get(&a, "/slots", &[]).await.1).unwrap();
+    assert_eq!(sl[0]["id"], 0);
+    assert_eq!(sl[0]["n_ctx"], 4096);
+    assert_eq!(sl[0]["is_processing"], false);
+    assert_eq!(
+        sl[0]["n_prompt_tokens"], r["usage"]["prompt_tokens"],
+        "kept after the request ends"
+    );
+}
+
+// covers S15-R003
+#[tokio::test(flavor = "multi_thread")]
+async fn status_and_authorization() {
+    let e = Arc::new(MockEngine::new(&["</think>ok"]));
+    let a = router(
+        e,
+        ServerConfig {
+            api_key: Some("k".into()),
+        },
+    );
+    for path in ["/metrics", "/status", "/props", "/slots"] {
+        assert_eq!(
+            get(&a, path, &[]).await.0,
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+        assert_eq!(
+            get(&a, path, &[("authorization", "Bearer k")]).await.0,
+            StatusCode::OK,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        get(&a, "/metrics", &[("accept", "text/plain")]).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let s: Value =
+        serde_json::from_str(&get(&a, "/status", &[("x-api-key", "k")]).await.1).unwrap();
+    assert_eq!(s["busy"], false);
+}

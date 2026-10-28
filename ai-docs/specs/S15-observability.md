@@ -18,3 +18,9 @@ Status: **drafted**. Crate target: `strata-server` (metrics) + `strata-engine` (
 Golden Prometheus output with fixed metrics (parse with a Prometheus text parser in tests, check HELP/TYPE uniqueness, bucket monotonicity, `+Inf == count`); JSON schema tests; accounting tests with scripted requests (completed/cancelled/errored); hardware readers with fake sysfs trees.
 ## Open questions
 O1 `telemetry.py` (what else is collected; any remote reporting? must confirm there is **no phone-home** and keep it that way). O2 The monitor TUI contents (S14).
+
+## Implementation status
+`strata-server::metrics`: JSON `/metrics`, Prometheus text on `Accept: text/plain`/`?format=prometheus`, `/status`, plus `/props` and `/slots` (S12). Implemented: R001 (without `hardware`, which is omitted rather than faked), R002 (vLLM names, histograms, `strata:` families for what exists), R003, R004. Not yet: R005 hardware telemetry, R006 structured logging, R007 `/api/requests`. Additional requirement ids for the pieces implemented here:
+- **S15-R020 `/props`:** `{default_generation_settings:{n_ctx, params:{temperature,top_p,top_k,min_p,seed,repeat_penalty,presence_penalty,frequency_penalty,repeat_last_n}, n_predict}, total_slots, model_alias, chat_template, chat_template_caps, modalities:{vision:false}, models_autoload:false, is_sleeping:false, model_path?, build_info}`; authorized; `?model=` other than the served model (or an alias) -> 404.
+- **S15-R021 `/slots`:** `[{id:0, n_ctx, is_processing, n_prompt_tokens}]` where `n_prompt_tokens` is the last request's prompt length (kept after it ends).
+- **S15-R022 Live state:** `live.state` is `idle|reading|generating` and `running`/`queued` count requests in flight and waiting for the FIFO; `/metrics` shows the last 12 requests (`requests=all` keeps the retained ring of 100) with `{id, path, state, prompt_tokens, output_tokens, finish, ttft_ms, decode_ms, wallclock_s}`.

@@ -4,6 +4,7 @@ pub mod anthropic;
 pub mod cpu;
 pub mod engine;
 pub mod error;
+pub mod metrics;
 pub mod openai;
 pub mod prompt;
 pub mod stop;
@@ -42,6 +43,8 @@ pub struct ServerConfig {
 
 struct AppState {
     engine: Arc<dyn Engine>,
+    metrics: Arc<metrics::Metrics>,
+    caps: Value,
     config: ServerConfig,
     /// One generation at a time (spec S12-R017).
     fifo: Arc<Mutex<()>>,
@@ -53,6 +56,11 @@ type Shared = Arc<AppState>;
 /// Builds the router.
 pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
     let state = Arc::new(AppState {
+        metrics: Arc::new(metrics::Metrics::new(
+            engine.model_name(),
+            engine.max_context(),
+        )),
+        caps: template_caps(engine.chat_template()),
         engine,
         config,
         fifo: Arc::new(Mutex::new(())),
@@ -61,6 +69,11 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/api/health", get(health))
+        .route("/metrics", get(metrics_endpoint))
+        .route("/status", get(status))
+        .route("/v1/status", get(status))
+        .route("/props", get(props))
+        .route("/slots", get(slots))
         .route("/v1/models", get(models))
         .route("/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
@@ -198,15 +211,51 @@ pub(crate) fn prepare_request(
     })
 }
 
+/// Counts a request as queued until it runs; dropping it unrun (client gone while waiting) un-counts it.
+pub(crate) struct Ticket {
+    metrics: Arc<metrics::Metrics>,
+    armed: bool,
+}
+
+impl Ticket {
+    fn new(metrics: &Arc<metrics::Metrics>) -> Self {
+        metrics.enqueue();
+        Self {
+            metrics: metrics.clone(),
+            armed: true,
+        }
+    }
+}
+
+impl Ticket {
+    /// Hands the metrics over once the request runs (`begin` takes it out of the queue itself).
+    fn start(mut self) -> Arc<metrics::Metrics> {
+        self.armed = false;
+        self.metrics.clone()
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if self.armed {
+            self.metrics.dequeue();
+        }
+    }
+}
+
 /// Runs the generation on a worker thread and streams processed pieces.
 fn spawn_generation(
     engine: Arc<dyn Engine>,
     p: Prepared,
     guard: tokio::sync::OwnedMutexGuard<()>,
+    ticket: Ticket,
+    path: &'static str,
 ) -> mpsc::Receiver<Out> {
     let (tx, rx) = mpsc::channel::<Out>(64);
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
+        let metrics = ticket.start();
+        let mid = metrics.begin(path, p.ids.len());
         let cancel = AtomicBool::new(false);
         let tok = engine.tokenizer();
         let mut detok = tok.detokenizer();
@@ -255,6 +304,7 @@ fn spawn_generation(
             }
         };
         let result = engine.generate(&gen_req, &cancel, &mut |id| {
+            metrics.token();
             if let Ok(text) = detok.push(tok, id)
                 && !text.is_empty()
             {
@@ -293,6 +343,7 @@ fn spawn_generation(
                     (_, Finish::Stop) => "stop",
                     (_, Finish::Length) => "length",
                 };
+                metrics.end(mid, finish, stats.completion_tokens, true);
                 let _ = tx.blocking_send(Out::Done {
                     finish,
                     prompt_tokens,
@@ -301,6 +352,7 @@ fn spawn_generation(
                 });
             }
             Err(e) => {
+                metrics.end(mid, "error", 0, false);
                 let _ = tx.blocking_send(Out::Failed(e.to_string()));
             }
         }
@@ -359,8 +411,9 @@ async fn chat_completions(
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
     );
+    let ticket = Ticket::new(&s.metrics);
     let guard = s.fifo.clone().lock_owned().await;
-    let mut rx = spawn_generation(engine, prepared, guard);
+    let mut rx = spawn_generation(engine, prepared, guard, ticket, "/v1/chat/completions");
     let chunk = move |delta: Value, finish: Value| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     if stream {
         let state = s.clone();
@@ -488,8 +541,9 @@ async fn messages(
         s.engine.model_name().to_owned(),
         prompt_tokens,
     );
+    let ticket = Ticket::new(&s.metrics);
     let guard = s.fifo.clone().lock_owned().await;
-    let rx = spawn_generation(engine, prepared, guard);
+    let rx = spawn_generation(engine, prepared, guard, ticket, "/v1/messages");
     let state = s.clone();
     let mut call_id = move || format!("call_{}", new_hex(&state, 24));
     let sse_event =
@@ -538,4 +592,115 @@ async fn count_tokens(
         Ok(prepare_request(engine.as_ref(), req)?.ids.len())
     })?;
     Ok(axum::Json(json!({"input_tokens": n})).into_response())
+}
+
+fn wants_prometheus(headers: &HeaderMap, q: &std::collections::HashMap<String, String>) -> bool {
+    let accept = headers
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    q.get("format").is_some_and(|f| f == "prometheus")
+        || accept.contains("openmetrics")
+        || accept.contains("text/plain")
+}
+
+async fn metrics_endpoint(
+    State(s): State<Shared>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    authorized(&headers, &s)?;
+    if wants_prometheus(&headers, &q) {
+        return Ok((
+            [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
+            s.metrics.prometheus(),
+        )
+            .into_response());
+    }
+    Ok(axum::Json(
+        s.metrics
+            .json(q.get("requests").is_some_and(|v| v == "all")),
+    )
+    .into_response())
+}
+
+async fn status(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
+    authorized(&headers, &s)?;
+    Ok(axum::Json(s.metrics.status()).into_response())
+}
+
+async fn slots(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
+    authorized(&headers, &s)?;
+    let (busy, _) = s.metrics.busy();
+    Ok(axum::Json(json!([{"id": 0, "n_ctx": s.engine.max_context(), "is_processing": busy, "n_prompt_tokens": s.metrics.last_prompt_tokens()}])).into_response())
+}
+
+async fn props(
+    State(s): State<Shared>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    authorized(&headers, &s)?;
+    if q.get("model").is_some_and(|m| m != s.engine.model_name()) {
+        return Err(ApiError {
+            status: axum::http::StatusCode::NOT_FOUND,
+            kind: "not_found_error",
+            message: "model not found".into(),
+        });
+    }
+    let mut p = json!({
+        "default_generation_settings": {"n_ctx": s.engine.max_context(), "params": {"temperature": 0.0, "top_p": 1.0, "top_k": 20, "min_p": 0.0, "seed": -1,
+            "repeat_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0, "repeat_last_n": 0}, "n_predict": -1},
+        "total_slots": 1, "model_alias": s.engine.model_name(), "chat_template": s.engine.chat_template().source(),
+        "chat_template_caps": s.caps, "modalities": {"vision": false}, "models_autoload": false, "is_sleeping": false,
+        "build_info": format!("Strata (Rust) {}", env!("CARGO_PKG_VERSION")),
+    });
+    if let Some(path) = s.engine.model_path() {
+        p["model_path"] = json!(path);
+    }
+    Ok(axum::Json(p).into_response())
+}
+
+/// Which features the chat template renders, probed like llama.cpp's capability check (spec S12-R010).
+fn template_caps(t: &strata_template::ChatTemplate) -> Value {
+    let render = |messages: Value, tools: Value| {
+        t.render(&json!({"messages": messages, "tools": tools, "add_generation_prompt": true}))
+            .unwrap_or_default()
+    };
+    let user = json!({"role": "user", "content": "strata_caps_user"});
+    let tools = json!([0, 1].map(|i| json!({"name": format!("strata_caps_call_{i}"), "description": "strata_caps_description", "parameters": {"type": "object", "properties": {"arg": {"type": "string"}}}})));
+    let supports_tools = {
+        let p = render(json!([user.clone()]), tools.clone());
+        [
+            "strata_caps_call_0",
+            "strata_caps_description",
+            "<tool_call>",
+            "<function=",
+        ]
+        .iter()
+        .all(|m| p.contains(m))
+    };
+    let calls = |n: usize| {
+        let cs: Vec<Value> = (0..n).map(|i| json!({"function": {"name": format!("strata_caps_call_{i}"), "arguments": {"arg": format!("strata_caps_arg_{i}")}}})).collect();
+        let mut m = vec![
+            user.clone(),
+            json!({"role": "assistant", "content": "", "tool_calls": cs}),
+        ];
+        m.extend(
+            (0..n).map(|i| json!({"role": "tool", "content": format!("strata_caps_result_{i}")})),
+        );
+        m.push(user.clone());
+        let p = render(Value::Array(m), tools.clone());
+        (0..n).all(|i| {
+            p.contains(&format!("strata_caps_arg_{i}"))
+                && p.contains(&format!("strata_caps_result_{i}"))
+        })
+    };
+    json!({
+        "supports_tools": supports_tools,
+        "supports_tool_calls": calls(1),
+        "supports_system_role": render(json!([{"role": "system", "content": "strata_caps_system"}, user.clone()]), Value::Null).contains("strata_caps_system"),
+        "supports_parallel_tool_calls": calls(2),
+        "supports_preserve_reasoning": render(json!([user.clone(), {"role": "assistant", "content": "strata_caps_answer", "reasoning_content": "strata_caps_reasoning"}, user]), Value::Null).contains("strata_caps_reasoning"),
+    })
 }

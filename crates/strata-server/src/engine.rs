@@ -53,6 +53,10 @@ pub trait Engine: Send + Sync + 'static {
     fn model_name(&self) -> &str;
     /// Context length (prompt + generated tokens).
     fn max_context(&self) -> usize;
+    /// Where the model file lives, when there is one.
+    fn model_path(&self) -> Option<String> {
+        None
+    }
     /// The tokenizer.
     fn tokenizer(&self) -> &Tokenizer;
     /// The chat template.
