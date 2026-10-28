@@ -1,0 +1,556 @@
+//! The `qwen35moe` model: hybrid gated-delta-net / full-attention layers, MoE feed-forward (spec S04, S17).
+//! Reference implementation: processes one token at a time with f32 activations.
+
+use strata_gguf::{GgufError, GgufSet, dequantize_row};
+
+use crate::attention::{AttnShape, KvCache, KvFormat, attend};
+use crate::deltanet::{LinearShape, LinearState, conv_step, delta_step};
+use crate::linear::Matrix;
+use crate::moe::{ExpertSet, MoeWeights, moe_forward};
+use crate::ops::{rms_norm_weighted, sigmoid, softplus};
+use crate::rope::rope_text;
+
+/// Engine errors.
+#[derive(Debug, thiserror::Error)]
+pub enum ModelError {
+    /// A required GGUF key is missing or has the wrong type.
+    #[error("missing or invalid GGUF key {0}")]
+    Key(String),
+    /// A required tensor is missing.
+    #[error("missing tensor {0}")]
+    Tensor(String),
+    /// Tensor shape differs from the architecture's expectation.
+    #[error("tensor {name}: expected dims {expected:?}, found {found:?}")]
+    Shape {
+        /// Tensor name.
+        name: String,
+        /// Expected dims.
+        expected: Vec<u64>,
+        /// Found dims.
+        found: Vec<u64>,
+    },
+    /// Unsupported architecture.
+    #[error("unsupported architecture {0:?} (supported: qwen35moe)")]
+    Arch(String),
+    /// Lower-level GGUF error.
+    #[error(transparent)]
+    Gguf(#[from] GgufError),
+    /// Token id outside the vocabulary.
+    #[error("token id {0} is outside the vocabulary")]
+    BadToken(u32),
+}
+
+/// Receives named intermediate activations (names follow llama.cpp's graph callbacks, suffixed `-<layer>`).
+pub trait Tracer {
+    /// Called once per recorded tensor per token.
+    fn trace(&mut self, name: &str, data: &[f32]);
+}
+
+impl<F: FnMut(&str, &[f32])> Tracer for F {
+    fn trace(&mut self, name: &str, data: &[f32]) {
+        self(name, data);
+    }
+}
+
+struct NoTrace;
+impl Tracer for NoTrace {
+    fn trace(&mut self, _: &str, _: &[f32]) {}
+}
+
+/// Hyperparameters.
+#[derive(Debug, Clone)]
+pub struct Hparams {
+    /// Layers.
+    pub n_layer: usize,
+    /// Model width.
+    pub n_embd: usize,
+    /// Query heads.
+    pub n_head: usize,
+    /// KV heads.
+    pub n_head_kv: usize,
+    /// Head dimension.
+    pub head_dim: usize,
+    /// Experts per layer.
+    pub n_expert: usize,
+    /// Experts used per token.
+    pub n_expert_used: usize,
+    /// Expert FFN width.
+    pub n_ff_exp: usize,
+    /// Shared expert FFN width.
+    pub n_ff_shexp: usize,
+    /// RoPE base.
+    pub rope_base: f32,
+    /// Rotated dimensions per head.
+    pub n_rot: usize,
+    /// RMS eps.
+    pub eps: f32,
+    /// Every `full_attention_interval`-th layer is full attention.
+    pub full_attention_interval: usize,
+    /// Linear attention shape.
+    pub linear: LinearShape,
+    /// Vocabulary size.
+    pub n_vocab: usize,
+}
+
+enum Mixer<'a> {
+    Linear {
+        qkv: Matrix<'a>,
+        gate: Matrix<'a>,
+        conv_w: Vec<f32>,
+        dt_bias: Vec<f32>,
+        a: Vec<f32>,
+        beta: Matrix<'a>,
+        alpha: Matrix<'a>,
+        norm: Vec<f32>,
+        out: Matrix<'a>,
+    },
+    Attn {
+        q: Matrix<'a>,
+        k: Matrix<'a>,
+        v: Matrix<'a>,
+        o: Matrix<'a>,
+        q_norm: Vec<f32>,
+        k_norm: Vec<f32>,
+    },
+}
+
+struct Layer<'a> {
+    attn_norm: Vec<f32>,
+    post_norm: Vec<f32>,
+    mixer: Mixer<'a>,
+    moe: MoeWeights<'a>,
+}
+
+/// Per-layer sequence state.
+pub enum LayerState {
+    /// Linear-attention state.
+    Linear(LinearState),
+    /// Attention KV cache.
+    Attn(KvCache),
+}
+
+/// All state of one sequence.
+pub struct SeqState {
+    /// Next position.
+    pub pos: u32,
+    /// Per-layer state.
+    pub layers: Vec<LayerState>,
+}
+
+/// A loaded model borrowing the GGUF mapping.
+pub struct Qwen35Moe<'a> {
+    /// Hyperparameters.
+    pub hp: Hparams,
+    tok_embd: Matrix<'a>,
+    output_norm: Vec<f32>,
+    output: Matrix<'a>,
+    layers: Vec<Layer<'a>>,
+}
+
+fn key_u(set: &GgufSet, k: &str) -> Result<usize, ModelError> {
+    set.get_u64(k)
+        .map(|v| v as usize)
+        .ok_or_else(|| ModelError::Key(k.to_owned()))
+}
+
+fn key_f(set: &GgufSet, k: &str) -> Result<f32, ModelError> {
+    match set.get(k) {
+        Some(strata_gguf::Value::F32(v)) => Ok(*v),
+        Some(strata_gguf::Value::F64(v)) => Ok(*v as f32),
+        _ => Err(ModelError::Key(k.to_owned())),
+    }
+}
+
+fn f32_tensor(set: &GgufSet, name: &str, len: usize) -> Result<Vec<f32>, ModelError> {
+    let info = set
+        .tensor_info(name)
+        .ok_or_else(|| ModelError::Tensor(name.to_owned()))?;
+    if info.n_elements() as usize != len {
+        return Err(ModelError::Shape {
+            name: name.to_owned(),
+            expected: vec![len as u64],
+            found: info.dims.clone(),
+        });
+    }
+    let mut out = vec![0f32; len];
+    dequantize_row(info.ty, set.tensor_data(name)?, &mut out)?;
+    Ok(out)
+}
+
+fn matrix<'a>(
+    set: &'a GgufSet,
+    name: &str,
+    cols: usize,
+    rows: usize,
+) -> Result<Matrix<'a>, ModelError> {
+    let info = set
+        .tensor_info(name)
+        .ok_or_else(|| ModelError::Tensor(name.to_owned()))?;
+    if info.dims != [cols as u64, rows as u64] {
+        return Err(ModelError::Shape {
+            name: name.to_owned(),
+            expected: vec![cols as u64, rows as u64],
+            found: info.dims.clone(),
+        });
+    }
+    Ok(Matrix::new(set.tensor_data(name)?, info.ty, rows, cols)?)
+}
+
+fn experts<'a>(
+    set: &'a GgufSet,
+    name: &str,
+    cols: usize,
+    rows: usize,
+    n: usize,
+) -> Result<ExpertSet<'a>, ModelError> {
+    let info = set
+        .tensor_info(name)
+        .ok_or_else(|| ModelError::Tensor(name.to_owned()))?;
+    if info.dims != [cols as u64, rows as u64, n as u64] {
+        return Err(ModelError::Shape {
+            name: name.to_owned(),
+            expected: vec![cols as u64, rows as u64, n as u64],
+            found: info.dims.clone(),
+        });
+    }
+    Ok(ExpertSet::new(
+        set.tensor_data(name)?,
+        info.ty,
+        rows,
+        cols,
+        n,
+    )?)
+}
+
+impl<'a> Qwen35Moe<'a> {
+    /// Binds the model's tensors from `set`.
+    ///
+    /// # Errors
+    /// Wrong architecture, missing keys/tensors, shape mismatches.
+    pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
+        let arch = set.get_str("general.architecture").unwrap_or_default();
+        if arch != "qwen35moe" {
+            return Err(ModelError::Arch(arch.to_owned()));
+        }
+        let p = |s: &str| format!("qwen35moe.{s}");
+        let n_embd = key_u(set, &p("embedding_length"))?;
+        let linear = LinearShape {
+            conv_kernel: key_u(set, &p("ssm.conv_kernel"))?,
+            head_dim: key_u(set, &p("ssm.state_size"))?,
+            n_k_heads: key_u(set, &p("ssm.group_count"))?,
+            n_v_heads: key_u(set, &p("ssm.time_step_rank"))?,
+        };
+        let tok = set
+            .tensor_info("token_embd.weight")
+            .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
+        let hp = Hparams {
+            n_layer: key_u(set, &p("block_count"))?,
+            n_embd,
+            n_head: key_u(set, &p("attention.head_count"))?,
+            n_head_kv: key_u(set, &p("attention.head_count_kv"))?,
+            head_dim: key_u(set, &p("attention.key_length"))?,
+            n_expert: key_u(set, &p("expert_count"))?,
+            n_expert_used: key_u(set, &p("expert_used_count"))?,
+            n_ff_exp: key_u(set, &p("expert_feed_forward_length"))?,
+            n_ff_shexp: key_u(set, &p("expert_shared_feed_forward_length"))?,
+            rope_base: key_f(set, &p("rope.freq_base"))?,
+            n_rot: key_u(set, &p("rope.dimension_count"))?,
+            eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
+            full_attention_interval: set.get_u64(&p("full_attention_interval")).unwrap_or(4)
+                as usize,
+            linear,
+            n_vocab: tok.dims[1] as usize,
+        };
+        let tok_embd = matrix(set, "token_embd.weight", n_embd, hp.n_vocab)?;
+        let output = if set.tensor_info("output.weight").is_some() {
+            matrix(set, "output.weight", n_embd, hp.n_vocab)?
+        } else {
+            tok_embd
+        };
+        let mut layers = Vec::with_capacity(hp.n_layer);
+        for il in 0..hp.n_layer {
+            let t = |s: &str| format!("blk.{il}.{s}");
+            let recurrent = (il + 1) % hp.full_attention_interval != 0;
+            let mixer = if recurrent {
+                Mixer::Linear {
+                    qkv: matrix(set, &t("attn_qkv.weight"), n_embd, linear.conv_dim())?,
+                    gate: matrix(set, &t("attn_gate.weight"), n_embd, linear.value_dim())?,
+                    conv_w: f32_tensor(
+                        set,
+                        &t("ssm_conv1d.weight"),
+                        linear.conv_kernel * linear.conv_dim(),
+                    )?,
+                    dt_bias: f32_tensor(set, &t("ssm_dt.bias"), linear.n_v_heads)?,
+                    a: f32_tensor(set, &t("ssm_a"), linear.n_v_heads)?,
+                    beta: matrix(set, &t("ssm_beta.weight"), n_embd, linear.n_v_heads)?,
+                    alpha: matrix(set, &t("ssm_alpha.weight"), n_embd, linear.n_v_heads)?,
+                    norm: f32_tensor(set, &t("ssm_norm.weight"), linear.head_dim)?,
+                    out: matrix(set, &t("ssm_out.weight"), linear.value_dim(), n_embd)?,
+                }
+            } else {
+                let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
+                Mixer::Attn {
+                    q: matrix(set, &t("attn_q.weight"), n_embd, 2 * hd * nh)?,
+                    k: matrix(set, &t("attn_k.weight"), n_embd, hd * nkv)?,
+                    v: matrix(set, &t("attn_v.weight"), n_embd, hd * nkv)?,
+                    o: matrix(set, &t("attn_output.weight"), hd * nh, n_embd)?,
+                    q_norm: f32_tensor(set, &t("attn_q_norm.weight"), hd)?,
+                    k_norm: f32_tensor(set, &t("attn_k_norm.weight"), hd)?,
+                }
+            };
+            let moe = MoeWeights {
+                router: matrix(set, &t("ffn_gate_inp.weight"), n_embd, hp.n_expert)?,
+                gate: experts(
+                    set,
+                    &t("ffn_gate_exps.weight"),
+                    n_embd,
+                    hp.n_ff_exp,
+                    hp.n_expert,
+                )?,
+                up: experts(
+                    set,
+                    &t("ffn_up_exps.weight"),
+                    n_embd,
+                    hp.n_ff_exp,
+                    hp.n_expert,
+                )?,
+                down: experts(
+                    set,
+                    &t("ffn_down_exps.weight"),
+                    hp.n_ff_exp,
+                    n_embd,
+                    hp.n_expert,
+                )?,
+                sh_gate: matrix(set, &t("ffn_gate_shexp.weight"), n_embd, hp.n_ff_shexp)?,
+                sh_up: matrix(set, &t("ffn_up_shexp.weight"), n_embd, hp.n_ff_shexp)?,
+                sh_down: matrix(set, &t("ffn_down_shexp.weight"), hp.n_ff_shexp, n_embd)?,
+                sh_gate_inp: f32_tensor(set, &t("ffn_gate_inp_shexp.weight"), n_embd)?,
+            };
+            layers.push(Layer {
+                attn_norm: f32_tensor(set, &t("attn_norm.weight"), n_embd)?,
+                post_norm: f32_tensor(set, &t("post_attention_norm.weight"), n_embd)?,
+                mixer,
+                moe,
+            });
+        }
+        Ok(Self {
+            output_norm: f32_tensor(set, "output_norm.weight", n_embd)?,
+            hp,
+            tok_embd,
+            output,
+            layers,
+        })
+    }
+
+    /// A fresh sequence state with the given KV storage format.
+    #[must_use]
+    pub fn new_state_with(&self, kv: KvFormat) -> SeqState {
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| match l.mixer {
+                Mixer::Linear { .. } => LayerState::Linear(self.hp.linear.new_state()),
+                Mixer::Attn { .. } => LayerState::Attn(KvCache {
+                    format: kv,
+                    ..KvCache::default()
+                }),
+            })
+            .collect();
+        SeqState { pos: 0, layers }
+    }
+
+    /// A fresh sequence state with full-precision KV.
+    #[must_use]
+    pub fn new_state(&self) -> SeqState {
+        self.new_state_with(KvFormat::F32)
+    }
+
+    /// Runs one token through the model and returns the logits.
+    ///
+    /// # Errors
+    /// [`ModelError::BadToken`].
+    pub fn forward(
+        &self,
+        st: &mut SeqState,
+        token: u32,
+        tracer: Option<&mut dyn Tracer>,
+    ) -> Result<Vec<f32>, ModelError> {
+        let mut no = NoTrace;
+        let tr: &mut dyn Tracer = match tracer {
+            Some(t) => t,
+            None => &mut no,
+        };
+        let hp = &self.hp;
+        if token as usize >= hp.n_vocab {
+            return Err(ModelError::BadToken(token));
+        }
+        let e = hp.n_embd;
+        let mut x = vec![0f32; e];
+        self.tok_embd.row_into(token as usize, &mut x);
+        tr.trace("model.input_embed", &x);
+        let (mut cur, mut tmp) = (vec![0f32; e], vec![0f32; e]);
+        for (il, layer) in self.layers.iter().enumerate() {
+            let sfx = |n: &str| format!("{n}-{il}");
+            rms_norm_weighted(&x, &layer.attn_norm, hp.eps, &mut cur);
+            tr.trace(&sfx("attn_norm"), &cur);
+            let mut mixed = vec![0f32; e];
+            match (&layer.mixer, &mut st.layers[il]) {
+                (
+                    Mixer::Linear {
+                        qkv,
+                        gate,
+                        conv_w,
+                        dt_bias,
+                        a,
+                        beta,
+                        alpha,
+                        norm,
+                        out,
+                    },
+                    LayerState::Linear(ls),
+                ) => {
+                    let sh = &hp.linear;
+                    let mut qkv_v = vec![0f32; sh.conv_dim()];
+                    let mut z = vec![0f32; sh.value_dim()];
+                    let mut beta_v = vec![0f32; sh.n_v_heads];
+                    let mut alpha_v = vec![0f32; sh.n_v_heads];
+                    qkv.matvec(&cur, &mut qkv_v);
+                    gate.matvec(&cur, &mut z);
+                    beta.matvec(&cur, &mut beta_v);
+                    alpha.matvec(&cur, &mut alpha_v);
+                    tr.trace(&sfx("linear_attn_qkv_mixed"), &qkv_v);
+                    tr.trace(&sfx("z"), &z);
+                    tr.trace(&sfx("alpha"), &alpha_v);
+                    beta_v.iter_mut().for_each(|b| *b = sigmoid(*b));
+                    tr.trace(&sfx("beta_sigmoid"), &beta_v);
+                    let sp: Vec<f32> = (0..sh.n_v_heads)
+                        .map(|h| softplus(alpha_v[h] + dt_bias[h]))
+                        .collect();
+                    tr.trace(&sfx("a_softplus"), &sp);
+                    let g: Vec<f32> = (0..sh.n_v_heads).map(|h| sp[h] * a[h]).collect();
+                    tr.trace(&sfx("gate"), &g);
+                    let mut conv_out = vec![0f32; sh.conv_dim()];
+                    conv_step(sh, ls, &qkv_v, conv_w, &mut conv_out);
+                    tr.trace(&sfx("conv_output_silu"), &conv_out);
+                    {
+                        let kd = sh.key_dim();
+                        let mut qn = conv_out[..kd].to_vec();
+                        let mut kn = conv_out[kd..2 * kd].to_vec();
+                        for h in 0..sh.n_k_heads {
+                            crate::ops::l2_norm(
+                                &mut qn[h * sh.head_dim..(h + 1) * sh.head_dim],
+                                hp.eps,
+                            );
+                            crate::ops::l2_norm(
+                                &mut kn[h * sh.head_dim..(h + 1) * sh.head_dim],
+                                hp.eps,
+                            );
+                        }
+                        tr.trace(&sfx("q_conv_predelta"), &qn);
+                        tr.trace(&sfx("k_conv_predelta"), &kn);
+                        tr.trace(&sfx("v_conv_predelta"), &conv_out[2 * kd..]);
+                    }
+                    let mut o = vec![0f32; sh.value_dim()];
+                    delta_step(sh, ls, &conv_out, &g, &beta_v, hp.eps, &mut o);
+                    // gated RMS norm per value head: rms_norm(o) * norm_w * sigmoid(z)
+                    let hd = sh.head_dim;
+                    let mut normed = vec![0f32; sh.value_dim()];
+                    for h in 0..sh.n_v_heads {
+                        rms_norm_weighted(
+                            &o[h * hd..(h + 1) * hd],
+                            norm,
+                            hp.eps,
+                            &mut normed[h * hd..(h + 1) * hd],
+                        );
+                    }
+                    // qwen35moe gates with SiLU (qwen4exp uses a sigmoid: the one difference between the two delta nets)
+                    for (n, &zv) in normed.iter_mut().zip(&z) {
+                        *n *= crate::ops::silu(zv);
+                    }
+                    tr.trace(&sfx("final_output"), &normed);
+                    out.matvec(&normed, &mut mixed);
+                    tr.trace(&sfx("linear_attn_out"), &mixed);
+                }
+                (
+                    Mixer::Attn {
+                        q,
+                        k,
+                        v,
+                        o,
+                        q_norm,
+                        k_norm,
+                    },
+                    LayerState::Attn(cache),
+                ) => {
+                    let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
+                    let mut qfull = vec![0f32; 2 * hd * nh];
+                    q.matvec(&cur, &mut qfull);
+                    let (mut qv, mut gate) = (vec![0f32; hd * nh], vec![0f32; hd * nh]);
+                    for h in 0..nh {
+                        let src = &qfull[h * 2 * hd..(h + 1) * 2 * hd];
+                        rms_norm_weighted(
+                            &src[..hd],
+                            q_norm,
+                            hp.eps,
+                            &mut qv[h * hd..(h + 1) * hd],
+                        );
+                        gate[h * hd..(h + 1) * hd].copy_from_slice(&src[hd..]);
+                    }
+                    let (mut kv, mut vv) = (vec![0f32; hd * nkv], vec![0f32; hd * nkv]);
+                    k.matvec(&cur, &mut kv);
+                    v.matvec(&cur, &mut vv);
+                    let kraw = kv.clone();
+                    for h in 0..nkv {
+                        rms_norm_weighted(
+                            &kraw[h * hd..(h + 1) * hd],
+                            k_norm,
+                            hp.eps,
+                            &mut kv[h * hd..(h + 1) * hd],
+                        );
+                    }
+                    rope_text(&mut qv, hd, hp.n_rot, st.pos, hp.rope_base);
+                    rope_text(&mut kv, hd, hp.n_rot, st.pos, hp.rope_base);
+                    let mut att = vec![0f32; hd * nh];
+                    attend(
+                        &AttnShape {
+                            n_head: nh,
+                            n_kv_head: nkv,
+                            head_dim: hd,
+                        },
+                        cache,
+                        &qv,
+                        &gate,
+                        &kv,
+                        &vv,
+                        &mut att,
+                    );
+                    tr.trace(&sfx("attn_gated"), &att);
+                    o.matvec(&att, &mut mixed);
+                    tr.trace(&sfx("attn_output"), &mixed);
+                }
+                _ => unreachable!("state kind always matches the layer kind"),
+            }
+            for (m, &r) in mixed.iter_mut().zip(&x) {
+                *m += r;
+            }
+            tr.trace(&sfx("attn_residual"), &mixed);
+            rms_norm_weighted(&mixed, &layer.post_norm, hp.eps, &mut cur);
+            tr.trace(&sfx("attn_post_norm"), &cur);
+            moe_forward(&layer.moe, &cur, hp.n_expert_used, &mut tmp, &mut |n, d| {
+                tr.trace(&format!("{n}-{il}"), d)
+            });
+            tr.trace(&sfx("ffn_out"), &tmp);
+            for ((xo, &f), &r) in x.iter_mut().zip(&tmp).zip(&mixed) {
+                *xo = f + r;
+            }
+            tr.trace(&sfx("l_out"), &x);
+        }
+        rms_norm_weighted(&x, &self.output_norm, hp.eps, &mut cur);
+        tr.trace("result_norm", &cur);
+        let mut logits = vec![0f32; hp.n_vocab];
+        self.output.matvec(&cur, &mut logits);
+        tr.trace("result_output", &logits);
+        st.pos += 1;
+        Ok(logits)
+    }
+}

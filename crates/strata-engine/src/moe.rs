@@ -1,0 +1,180 @@
+//! Mixture-of-experts feed-forward with a gated shared expert (spec S04-R040).
+
+use strata_gguf::{GgmlType, GgufError};
+
+use crate::linear::Matrix;
+use crate::ops::{dot, sigmoid, silu, softmax};
+
+/// A stack of per-expert matrices stored as one fused 3-D tensor `[cols, rows, n_expert]`.
+#[derive(Clone, Copy)]
+pub struct ExpertSet<'a> {
+    data: &'a [u8],
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+    /// Number of experts.
+    pub n_expert: usize,
+}
+
+impl<'a> ExpertSet<'a> {
+    /// Wraps the whole fused tensor.
+    ///
+    /// # Errors
+    /// Buffer-size mismatch.
+    pub fn new(
+        data: &'a [u8],
+        ty: GgmlType,
+        rows: usize,
+        cols: usize,
+        n_expert: usize,
+    ) -> Result<Self, GgufError> {
+        let per = rows * (cols / ty.block_elems()) * ty.block_bytes();
+        if !cols.is_multiple_of(ty.block_elems()) || data.len() != per * n_expert {
+            return Err(GgufError::BadBuffer {
+                ty: ty.name(),
+                src: data.len(),
+                dst: rows * cols * n_expert,
+            });
+        }
+        Ok(Self {
+            data,
+            ty,
+            rows,
+            cols,
+            n_expert,
+        })
+    }
+
+    /// Expert `e`'s matrix.
+    #[must_use]
+    pub fn get(&self, e: usize) -> Matrix<'a> {
+        let per = self.data.len() / self.n_expert;
+        Matrix::new(
+            &self.data[e * per..(e + 1) * per],
+            self.ty,
+            self.rows,
+            self.cols,
+        )
+        .expect("validated in ExpertSet::new")
+    }
+}
+
+/// Weights of one MoE layer.
+pub struct MoeWeights<'a> {
+    /// Router `[n_expert][E]`.
+    pub router: Matrix<'a>,
+    /// Routed expert gate projections.
+    pub gate: ExpertSet<'a>,
+    /// Routed expert up projections.
+    pub up: ExpertSet<'a>,
+    /// Routed expert down projections.
+    pub down: ExpertSet<'a>,
+    /// Shared expert gate.
+    pub sh_gate: Matrix<'a>,
+    /// Shared expert up.
+    pub sh_up: Matrix<'a>,
+    /// Shared expert down.
+    pub sh_down: Matrix<'a>,
+    /// Shared expert scalar gate vector `[E]`.
+    pub sh_gate_inp: Vec<f32>,
+}
+
+/// Indices of the `k` largest entries in descending order (ties: lower index first).
+#[must_use]
+pub fn top_k(p: &[f32], k: usize) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..p.len()).collect();
+    idx.sort_by(|&a, &b| {
+        p[b].partial_cmp(&p[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    idx.truncate(k);
+    idx
+}
+
+/// Receives named intermediates (same names as llama.cpp's graph nodes, without the layer suffix).
+pub type MoeTrace<'t> = &'t mut dyn FnMut(&str, &[f32]);
+
+fn swiglu_ffn(
+    gate: &Matrix,
+    up: &Matrix,
+    down: &Matrix,
+    x: &[f32],
+    out: &mut [f32],
+    tr: MoeTrace,
+    names: [&str; 4],
+) {
+    let mut g = vec![0f32; gate.rows];
+    let mut u = vec![0f32; up.rows];
+    gate.matvec(x, &mut g);
+    up.matvec(x, &mut u);
+    tr(names[0], &g);
+    tr(names[1], &u);
+    for (a, &b) in g.iter_mut().zip(&u) {
+        *a = silu(*a) * b;
+    }
+    tr(names[2], &g);
+    down.matvec(&g, out);
+    tr(names[3], out);
+}
+
+/// Routed + shared expert output for one token, with the selected experts and their normalised weights for tracing.
+pub fn moe_forward(
+    w: &MoeWeights,
+    x: &[f32],
+    n_used: usize,
+    out: &mut [f32],
+    tr: MoeTrace,
+) -> (Vec<usize>, Vec<f32>) {
+    let mut probs = vec![0f32; w.router.rows];
+    w.router.matvec(x, &mut probs);
+    tr("ffn_moe_logits", &probs);
+    softmax(&mut probs);
+    tr("ffn_moe_probs", &probs);
+    let sel = top_k(&probs, n_used);
+    let mut weights: Vec<f32> = sel.iter().map(|&e| probs[e]).collect();
+    let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
+    weights.iter_mut().for_each(|v| *v /= sum);
+    tr("ffn_moe_weights_norm", &weights);
+    out.iter_mut().for_each(|v| *v = 0.0);
+    let mut tmp = vec![0f32; out.len()];
+    for (slot, &e) in sel.iter().enumerate() {
+        let names = [
+            "ffn_moe_gate",
+            "ffn_moe_up",
+            "ffn_moe_swiglu",
+            "ffn_moe_down",
+        ];
+        swiglu_ffn(
+            &w.gate.get(e),
+            &w.up.get(e),
+            &w.down.get(e),
+            x,
+            &mut tmp,
+            &mut *tr,
+            names,
+        );
+        for (o, &t) in out.iter_mut().zip(&tmp) {
+            if slot == 0 {
+                *o = t * weights[slot];
+            } else {
+                *o += t * weights[slot];
+            }
+        }
+    }
+    swiglu_ffn(
+        &w.sh_gate,
+        &w.sh_up,
+        &w.sh_down,
+        x,
+        &mut tmp,
+        &mut *tr,
+        ["shexp_gate", "shexp_up", "ffn_swiglu", "ffn_shexp"],
+    );
+    let gate = sigmoid(dot(&w.sh_gate_inp, x));
+    tr("shared_expert_gate_sigmoid", &[gate]);
+    for (o, &t) in out.iter_mut().zip(&tmp) {
+        *o += t * gate;
+    }
+    (sel, weights)
+}

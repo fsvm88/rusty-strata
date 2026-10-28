@@ -17,3 +17,10 @@ cmake -S $SCRATCH/oracle/src -B $SCRATCH/oracle/build -G Ninja -DCMAKE_BUILD_TYP
 ninja -C $SCRATCH/oracle/build llama-debug llama-completion llama-tokenize     # ~142 steps, a few minutes, targets are NOT named llama-cli in this fork
 export LD_LIBRARY_PATH=$SCRATCH/oracle/build/bin
 ```
+
+## Layer-level dumps and fixtures (verified)
+- `oracle/dump_tensors.cpp`: runs a prompt (token ids) through llama.cpp's CPU graph and writes every node matching a regex as full-precision `*.f32` (header `TFX1`, `ne[4]`). Build line is in the file header; example:
+  `dump_tensors MODEL.gguf OUTDIR 760,6511,314,9338,369 '^(model\.input_embed|result_norm|result_output|l_out-[0-9]+|.*-(0|1|2|3))$' 8`.
+  Used by `crates/strata-engine/tests/qwen35moe_oracle.rs` (env `STRATA_TEST_QWEN35`, `STRATA_ORACLE_DUMPS`; run with `--release`).
+- `oracle/gen_quant_fixtures.c`, `gen_actquant_fixtures.c`, `gen_sampler_fixtures.c`: C generators for `testdata/quant`, `testdata/actquant`, `testdata/sampler`.
+- `oracle/gen_tok_corpus.py`, `gen_pretok.py`, `uniscan.py`, `gen_template_corpus.py`: Python generators/scans for the tokenizer and template fixtures. `gen_tables.py`, `gen_unicode_tables.py` generate Rust tables.

@@ -30,7 +30,7 @@ R' = h + e                                                                      
 R' -> attention hyper-connection (hc_mix/hc_combine as S04) -> QSA attention (own K/V cache, own indexer; full attention block with the same shape as the main model's attention layers: q_proj 12288, k/v 512, o_proj, q/k norm, indexer qk) -> MLP hyper-connection -> MoE (512 experts, top-10, gate_up fused, shared expert + gate) -> R += y*2*sigmoid(inject/hc) -> final mixer (hyper_connection_mixer: hc_norm, down, up) -> main model's output head
 ```
 - Drafts are *greedy* draws of the MTP's own head (optionally a reduced "draft vocab" subset file for speed; **affects draft quality only**).
-- Attention inside the MTP is dense over all its cells in upstream's runtime (identical to QSA below 2,051 cells); a Rust implementation may do either since it only changes draft quality (S06-R001).
+- Attention inside the MTP is dense over all its cells in upstream's runtime (identical to QSA below 2,051 cells); a Rust implementation may do either since it only changes draft quality (**S06-R001**).
 - Measured acceptance (upstream `tools/mtp_probe.py`, greedy): 0.89 / 0.86 / 0.85 at draft steps 1/2/3; end-to-end "2.4-3.2 tokens per pass" (HOW_IT_WORKS). Treat as performance targets, not tests.
 - The MTP file is separate from the main GGUF (`--mtp <dir>`: an `rt` directory produced by `tools/mtp_rt.py` with Q8-quantised projections; the GGUF is the master). Our pipeline reads the GGUF directly (S16 decides on a runtime repack).
 

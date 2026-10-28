@@ -335,3 +335,42 @@ fn iq3_xxs(b: &[u8], y: &mut [f32]) {
         }
     }
 }
+
+/// IEEE binary32 to binary16, round to nearest even; overflow gives infinity, NaN stays NaN (quiet).
+#[must_use]
+pub fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let man = bits & 0x007F_FFFF;
+    if exp == 0xFF {
+        return sign
+            | 0x7C00
+            | if man != 0 {
+                0x0200 | (man >> 13) as u16
+            } else {
+                0
+            };
+    }
+    let e = exp - 127 + 15; // rebiased exponent
+    if e >= 0x1F {
+        return sign | 0x7C00; // overflow
+    }
+    if e <= 0 {
+        // subnormal half (or zero): shift the significand with its implicit bit right
+        if e < -10 {
+            return sign;
+        }
+        let m = man | 0x0080_0000;
+        let shift = (14 - e) as u32; // 13 + (1 - e)
+        let half = m >> shift;
+        let rem = m & ((1 << shift) - 1);
+        let halfway = 1u32 << (shift - 1);
+        let round_up = rem > halfway || (rem == halfway && half & 1 == 1);
+        return sign | (half + u32::from(round_up)) as u16;
+    }
+    let half = ((e as u32) << 10) | (man >> 13);
+    let rem = man & 0x1FFF;
+    let round_up = rem > 0x1000 || (rem == 0x1000 && half & 1 == 1);
+    sign | (half + u32::from(round_up)) as u16 // a carry into the exponent is correct (rounds up to the next binade or infinity)
+}

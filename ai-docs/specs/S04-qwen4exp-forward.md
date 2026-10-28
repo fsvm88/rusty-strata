@@ -15,6 +15,9 @@ optimised kernels must agree with it within the tolerances set in S11.
 - GGUF header of Swift IQ2_XS (shapes below verified against it).
 - **Not read:** `delta-net-base.cpp` chunked/prefill path (L16-L288; must equal the sequential recurrence, spec'd as such), `build_attn` / `build_attn_mha` plain attention internals (standard GQA softmax attention assumed `[UNVERIFIED]`), Strata's own kernels (`src/kernels/*`), the paper (non-technical).
 
+## Implementation status
+The shared machinery (hybrid delta-net / attention layers, MoE with gated shared expert, IMRoPE, activation-quantised matmuls) is implemented in `strata-engine` for **`qwen35moe`** and verified against llama.cpp on the real Qwen3.6-35B-A3B IQ2_M model (ADR 0004 M1): layer 0 matches at ~1e-7 relative error, the next-token distribution at KL 4.6e-3 with an identical top-5 (llama.cpp vs itself with flash-attention toggled: KL 2.2e-3). Differences between the two architectures found while doing this: **`qwen35moe` gates the delta-net output with SiLU, `qwen4exp` with a sigmoid** (the line "sigmoid, not silu" in `qwen4exp.cpp` is a real difference, not a comment about the reference); `qwen35moe` has ordinary pre/post RMS norms and `output_norm` instead of hyper-connections; no indexer / PLE. The `qwen4exp`-specific parts (HC, QSA, PLE) are not implemented yet (M2).
+
 ## Notation
 `E`=n_embd=2560, `H`=hc=4 streams, `Dh`=H*E=10240, `R`=hc_lr=320, `V`=n_vocab=248320, `L`=n_layer=48, `T`=tokens in the batch.
 GGUF dims list the contiguous axis first: weight `[in, out]` means `y = W x` with `W` stored row-major as `out` rows of `in` (so a GGUF `[2560, 640, 512]` expert tensor is 512 experts of (640 rows x 2560)).
@@ -67,7 +70,7 @@ Input tokens `t[0..T)` (or image embeddings), positions `pos` (3 tracks t,h,w; t
    f. `(cur, inj) = hc_mix(res, hc_ffn_*)`; `cur = moe_ffn(cur)`; `res = hc_combine(res, cur, inj)`.
 4. Final: `cur = hc_mix(res, output_hc_*)` with **no inject** (this is the output norm; there is no separate `output_norm`) -> `[E,T]`; `logits = output · cur` -> `[V,T]` (f32).
 
-### hc_mix (S04-R010)
+### hc_mix (**S04-R010**)
 Given `res [E,H,T]`, gamma `g [E,H]`, `Wd [R,Dh]` (GGUF `[Dh,R]`), `Wu [Dh,R]`, optional `Wi [H,Dh]`:
 ```
 xn   = rms_per_stream(res) * g          # RMS over E, separately for each of the H streams; then elementwise gamma; reshaped to [Dh,T]
@@ -78,10 +81,10 @@ inj   = Wi · xn                         # [H,T], only when Wi given
 ```
 Upstream's Strata engine rounds activations to BF16 before the two projections by default (`gr.hpp`: "historical BF16-rounded reference"; opt-in FP32 contract). The reference graph above is the f32 one. The BF16 rounding is an engine numerics option in S11.
 
-### hc_combine (S04-R011)
+### hc_combine (**S04-R011**)
 `w[c,t] = 2 * sigmoid(inj[c,t] / H)`; `res_out[:,c,t] = res[:,c,t] + cur[:,t] * w[c,t]` (the same `cur` is added to every stream, scaled per stream; zero injection == plain residual add).
 
-### Full attention layer (12 of 48) (S04-R020)
+### Full attention layer (12 of 48) (**S04-R020**)
 Input `cur [E,T]` (the HC-mixed vector).
 1. Optional QSA (if layer ratio `r > 0` and the indexer cache exists): `top_k = qsa_top_k(cur, ...)` (below).
 2. `Qfull = Wq · cur` -> per head h (24): `[q_h(256) | gate_h(256)]` interleaved; `q = RMSnorm(q_h, attn_q_norm)`; `gate = gate_h`. (Reshape order: `Qfull` is viewed as `[2*dh, n_head, T]`, q = first dh of each head, gate = the next dh.)
@@ -90,12 +93,12 @@ Input `cur [E,T]` (the HC-mixed vector).
 5. Attention: scale `1/sqrt(dh)` (or `attention.scale` if non-zero), causal, GQA (24 q-heads / 2 kv-heads: head h uses kv-head `h / 12`), softmax over keys. With QSA only the cells in `top_k` participate (mask), else all causal cells. Standard softmax attention `[UNVERIFIED: build_attn internals not read; sliding window / softcap / sinks absent in this graph]`.
 6. `out = attn_out * sigmoid(gate)` (elementwise, per element of the 24*256 vector); `y = Wo · out` -> `[E,T]`.
 
-### Rope: IMRoPE (S04-R021)
+### Rope: IMRoPE (**S04-R021**)
 `n_rot = 64` of the 256 head dims are rotated; the other 192 pass through unchanged. NEOX-style pairing: pair `i` (0..32) rotates elements `(i, i+32)` of the rotated slice. Angle of pair `i`: `theta_i = P_track(i) * freq_base^(-2i/64)` with `freq_scale=1, ext_factor=0, attn_factor=1` `[UNVERIFIED: yarn params not read from GGUF; no rope scaling keys exist in the Swift file]`.
 `track(i)`: `sector = i % 32` (sect_dims = 11+11+10+0 = 32); if `sector%3==1 && sector < 3*11` -> **h**; elif `sector%3==2 && sector < 3*10` -> **w**; elif `sector%3==0 && sector < 3*11` -> **t**; else the 4th ("extra") position. For pairs 0..31 this reduces to `i % 3` (t,h,w repeating) as stated in `mrope.hpp`. Text has `P_t=P_h=P_w=pos`. Image tokens: `t=p, h=p+y, w=p+x`; text after an image continues at `p+max(nx,ny)` (vision is out of scope, S18).
 `cos/sin` computed in f32 (`rope_yarn` with ext_factor 0 reduces to `cos(theta*freq_scale)`). Strata's CUDA path may use a float64-built table instead (`STRATA_ROPE_TABLE`); S11.
 
-### Linear-attention (gated DeltaNet) layer (36 of 48) (S04-R030)
+### Linear-attention (gated DeltaNet) layer (36 of 48) (**S04-R030**)
 Persistent state per sequence per layer: `conv_state [3, conv_dim]` (last `conv_kernel-1` inputs) and `S [dv, dv, Hv]` (f32).
 ```
 qkv  = Wqkv · cur                       # [conv_dim, T]
@@ -119,7 +122,7 @@ y = Wout · out_flattened [value_dim, T] -> [E,T]
 ```
 The chunked (prefill) algorithm in `delta-net-base.cpp` must equal this sequential recurrence mathematically; implementations may use any equivalent (chunked) form but must stay within S11 tolerance. State shapes: `S[dv,dv,Hv]` with first axis = the "k" side (index i), second = "v" side (j) per the ggml layout `[S_v, S_v, H_v]`.
 
-### MoE FFN (S04-R040)
+### MoE FFN (**S04-R040**)
 ```
 logits = Wr · cur                       # [512,T], router weight F32
 p      = softmax(logits)                # over all 512 experts
@@ -132,7 +135,7 @@ y      = y_moe + shared * sigmoid( dot(Wsg, cur) )      # Wsg is the [E] vector 
 ```
 No expert groups (n_expert_groups<=1), no bias. The expert FFN is SwiGLU: `silu(gate) * up`.
 
-### PLE (per-layer n-gram hash embedding), layer index 1 (S04-R050)
+### PLE (per-layer n-gram hash embedding), layer index 1 (**S04-R050**)
 Hash (host side, exact integer arithmetic in **u64 with wrapping not specified: uses plain `(uint64_t) token * multiplier` which can overflow mod 2^64**; Rust must use `wrapping_mul`):
 ```
 for token position i with window ctx[0]=t[i], ctx[s]=t[i-s] for s=1..ngram-1:
@@ -159,7 +162,7 @@ res_out = res + gated + conv
 ```
 Conv history is part of recurrent state (`(K-1)*dil = 9` columns × Dh channels); chunked prefill must equal single-shot.
 
-### QSA: sparse attention block selection (attention layers with `r > 0`) (S04-R060)
+### QSA: sparse attention block selection (attention layers with `r > 0`) (**S04-R060**)
 Indexer keys are cached **raw** (per cell): `k_raw = Wik · cur [128]`. Blocks = groups of `r=4` consecutive positions (position index `idx`; block `b = idx / r`); only **complete** blocks (all r slots present) are pooled; cells in the incomplete tail are never pooled and always visible to the current query.
 ```
 pooled_b = mean over the r raw keys of block b;  pooled_b = rms(pooled_b)*g_ik;  then IMRoPE at the block's position ( = block start index b*r, all 3 tracks equal for text ).
@@ -172,7 +175,7 @@ attention mask for this query = original causal mask restricted to the selected 
 This is exactly specified only for a single text sequence with no gaps; the llama.cpp implementation also handles multi-sequence caches, unpooled leftover cells ("dead block" with finite bias), and 2D image positions (ranking cells by (t,y,x)). For our scope: **single-sequence text positions contiguous from 0** are normative; other cases are `[OPEN]`.
 Edge: context shorter than `top_k` cells ⇒ all causal cells selected ⇒ QSA == dense attention (**S04-R061**, a strong test: for contexts <= 2048 tokens QSA layers must equal dense attention up to tie behaviour at the boundary).
 
-### Output (S04-R070)
+### Output (**S04-R070**)
 `logits[v,t] = sum_e output[e,v] * cur[e,t]`, f32 `[V,T]`. Only positions that need logits are computed (prompt prefill needs the last one only).
 
 ## Tolerances / parity metric
