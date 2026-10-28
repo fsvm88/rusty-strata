@@ -10,7 +10,7 @@ Status of this table is the source of truth for Gate 1.
 | S03 | Chat template (Jinja subset used), tool-call/reasoning formatting | `serve/chat_template.jinja`, `serve/chat_golden.json`, `serve/frontend.py`, pack `chat_template.jinja` | **drafted** ([S03](S03-chat-template.md)) |
 | S04 | `qwen4exp` forward pass: embeddings, hyper-connections, full attention + indexer + mrope, DeltaNet/SSM layers, MoE router/experts/shared expert, PLE, norms, output head | `src/core/layer.cpp`, `graph.cpp`, `src/kernels/*`, `include/strata/kernels/{mrope,gr,native_ple_postops}.hpp`, paper PDF | **drafted** ([S04](S04-qwen4exp-forward.md)); reference graph from llama.cpp fork |
 | S05 | Sampling: temperature/top-k/top-p/min-p/penalties/seed, logprobs | `src/kernels/cuda/sampler.cu`, `include/strata/kernels/sampler.hpp`, `serve/server.py` | **drafted** ([S05](S05-sampling.md)) |
-| S06 | Speculative decoding: MTP draft layer, prompt-lookup n-gram, verification/acceptance | `src/core/mtp.cpp`, `verify.cpp`, `src/ngram`, `src/spec` | not-started |
+| S06 | Speculative decoding: MTP draft layer, prompt-lookup n-gram, verification/acceptance | `src/core/mtp.cpp`, `verify.cpp`, `src/spec` | **drafted (shallow)** ([S06](S06-speculative-decoding.md)) |
 | S07 | KV cache + recurrent state: int8 KV, resident window, long-context behavior | `docs/KV_PREFETCH.md`, `src/core/session.cpp` | not-started |
 | S08 | Expert placement/cache/offload: VRAM cache, pinned RAM, CPU co-compute, profile file, elastic VRAM | `docs/{VRAM_ELASTIC,DISJOINT_EXPERT_CACHE,BATCHED_DMA}.md`, `src/core/expert_*.cpp` | not-started |
 | S09 | Prefill pipeline (chunked, layer streaming, CPU share) | `src/prefill`, `docs/DETAILS.md` | not-started |
