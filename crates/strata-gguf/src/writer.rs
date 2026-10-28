@@ -1,0 +1,106 @@
+//! GGUF v3 writer (S01-R024): used for synthetic test models and, later, repacking and exports.
+
+use crate::file::Value;
+use crate::types::GgmlType;
+
+/// A tensor to write.
+#[derive(Debug, Clone)]
+pub struct TensorSpec {
+    /// Tensor name.
+    pub name: String,
+    /// Dimensions, innermost first.
+    pub dims: Vec<u64>,
+    /// Storage type.
+    pub ty: GgmlType,
+    /// Raw bytes (already in the type's block layout).
+    pub data: Vec<u8>,
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend((s.len() as u64).to_le_bytes());
+    out.extend(s.as_bytes());
+}
+
+fn type_id(v: &Value) -> u32 {
+    match v {
+        Value::U8(_) => 0,
+        Value::I8(_) => 1,
+        Value::U16(_) => 2,
+        Value::I16(_) => 3,
+        Value::U32(_) => 4,
+        Value::I32(_) => 5,
+        Value::F32(_) => 6,
+        Value::Bool(_) => 7,
+        Value::Str(_) => 8,
+        Value::Array(_) => 9,
+        Value::U64(_) => 10,
+        Value::I64(_) => 11,
+        Value::F64(_) => 12,
+    }
+}
+
+fn put_value(out: &mut Vec<u8>, v: &Value) {
+    match v {
+        Value::U8(x) => out.push(*x),
+        Value::I8(x) => out.push(*x as u8),
+        Value::U16(x) => out.extend(x.to_le_bytes()),
+        Value::I16(x) => out.extend(x.to_le_bytes()),
+        Value::U32(x) => out.extend(x.to_le_bytes()),
+        Value::I32(x) => out.extend(x.to_le_bytes()),
+        Value::F32(x) => out.extend(x.to_le_bytes()),
+        Value::Bool(x) => out.push(u8::from(*x)),
+        Value::Str(x) => put_str(out, x),
+        Value::Array(items) => {
+            out.extend(items.first().map_or(4, type_id).to_le_bytes());
+            out.extend((items.len() as u64).to_le_bytes());
+            items.iter().for_each(|i| put_value(out, i));
+        }
+        Value::U64(x) => out.extend(x.to_le_bytes()),
+        Value::I64(x) => out.extend(x.to_le_bytes()),
+        Value::F64(x) => out.extend(x.to_le_bytes()),
+    }
+}
+
+/// Serialises a GGUF v3 file. `general.alignment` is written when `alignment != 32`.
+#[must_use]
+pub fn write_gguf(kv: &[(String, Value)], tensors: &[TensorSpec], alignment: u64) -> Vec<u8> {
+    assert!(alignment > 0, "alignment must be positive");
+    let mut out = b"GGUF".to_vec();
+    out.extend(3u32.to_le_bytes());
+    out.extend((tensors.len() as u64).to_le_bytes());
+    let extra = u64::from(alignment != 32);
+    out.extend((kv.len() as u64 + extra).to_le_bytes());
+    for (k, v) in kv {
+        put_str(&mut out, k);
+        out.extend(type_id(v).to_le_bytes());
+        put_value(&mut out, v);
+    }
+    if alignment != 32 {
+        put_str(&mut out, "general.alignment");
+        out.extend(4u32.to_le_bytes());
+        out.extend((alignment as u32).to_le_bytes());
+    }
+    let mut offsets = Vec::with_capacity(tensors.len());
+    let mut off = 0u64;
+    for t in tensors {
+        offsets.push(off);
+        off += (t.data.len() as u64).div_ceil(alignment) * alignment;
+    }
+    for (t, o) in tensors.iter().zip(&offsets) {
+        put_str(&mut out, &t.name);
+        out.extend((t.dims.len() as u32).to_le_bytes());
+        t.dims.iter().for_each(|d| out.extend(d.to_le_bytes()));
+        out.extend(t.ty.id().to_le_bytes());
+        out.extend(o.to_le_bytes());
+    }
+    while !(out.len() as u64).is_multiple_of(alignment) {
+        out.push(0);
+    }
+    for t in tensors {
+        out.extend(&t.data);
+        while !(out.len() as u64).is_multiple_of(alignment) {
+            out.push(0);
+        }
+    }
+    out
+}

@@ -1,6 +1,6 @@
 # S09: Prompt processing (prefill)
 
-Status: **drafted, shallow**. Crate target: `strata-engine` (prefill module).
+Status: **R001 implemented**: `Qwen35Moe::forward_batch` (chunked prefill; batched projections and expert-grouped MoE; recurrent state and attention sequential) is bit-identical to token-by-token for any chunk partition, tested on a synthetic model with F32 and Q8_0 weights; real model: 22-token prompt 8.45 s -> 3.08 s, 275-token tool prompt 42 s total. R002-R007 (auto chunk size, progress callbacks, OOM retry) not yet. Otherwise shallow. Crate target: `strata-engine` (prefill module).
 
 ## Purpose
 Read a prompt (up to the full context) into the sequence state quickly, in large chunks, while producing exactly the state sequential single-token processing would.

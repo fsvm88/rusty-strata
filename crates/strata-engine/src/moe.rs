@@ -178,3 +178,80 @@ pub fn moe_forward(
     }
     (sel, weights)
 }
+
+/// Batched [`moe_forward`] for `t` tokens (`xs` and `out` are `t * E`). Tokens routed to the same expert share one pass over
+/// that expert's weights; each token's result is bit-identical to calling [`moe_forward`] on it alone.
+pub fn moe_forward_batch(w: &MoeWeights, xs: &[f32], t: usize, n_used: usize, out: &mut [f32]) {
+    let e = xs.len() / t.max(1);
+    // routing per token
+    let mut sel: Vec<Vec<usize>> = Vec::with_capacity(t);
+    let mut wts: Vec<Vec<f32>> = Vec::with_capacity(t);
+    for x in xs.chunks(e) {
+        let mut probs = vec![0f32; w.router.rows];
+        w.router.matvec(x, &mut probs);
+        softmax(&mut probs);
+        let s = top_k(&probs, n_used);
+        let mut wt: Vec<f32> = s.iter().map(|&i| probs[i]).collect();
+        let sum = wt.iter().sum::<f32>().max(6.103_515_6e-5);
+        wt.iter_mut().for_each(|v| *v /= sum);
+        sel.push(s);
+        wts.push(wt);
+    }
+    // group (token, slot) pairs by expert
+    let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); w.router.rows];
+    for (ti, s) in sel.iter().enumerate() {
+        for (slot, &ex) in s.iter().enumerate() {
+            by_expert[ex].push((ti, slot));
+        }
+    }
+    let mut results: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); n_used]; t];
+    for (ex, items) in by_expert.iter().enumerate() {
+        if items.is_empty() {
+            continue;
+        }
+        let n = items.len();
+        let gather: Vec<f32> = items
+            .iter()
+            .flat_map(|&(ti, _)| xs[ti * e..(ti + 1) * e].iter().copied())
+            .collect();
+        let (gate, up, down) = (w.gate.get(ex), w.up.get(ex), w.down.get(ex));
+        let mut g = vec![0f32; n * gate.rows];
+        let mut u = vec![0f32; n * up.rows];
+        gate.matmul(&gather, n, &mut g);
+        up.matmul(&gather, n, &mut u);
+        for (a, &b) in g.iter_mut().zip(&u) {
+            *a = silu(*a) * b;
+        }
+        let mut d = vec![0f32; n * e];
+        down.matmul(&g, n, &mut d);
+        for (k, &(ti, slot)) in items.iter().enumerate() {
+            results[ti][slot] = d[k * e..(k + 1) * e].to_vec();
+        }
+    }
+    // shared expert for all tokens at once
+    let mut sg = vec![0f32; t * w.sh_gate.rows];
+    let mut su = vec![0f32; t * w.sh_up.rows];
+    w.sh_gate.matmul(xs, t, &mut sg);
+    w.sh_up.matmul(xs, t, &mut su);
+    for (a, &b) in sg.iter_mut().zip(&su) {
+        *a = silu(*a) * b;
+    }
+    let mut sd = vec![0f32; t * e];
+    w.sh_down.matmul(&sg, t, &mut sd);
+    for ti in 0..t {
+        let o = &mut out[ti * e..(ti + 1) * e];
+        for (slot, r) in results[ti].iter().enumerate() {
+            for (ov, &v) in o.iter_mut().zip(r) {
+                if slot == 0 {
+                    *ov = v * wts[ti][slot];
+                } else {
+                    *ov += v * wts[ti][slot];
+                }
+            }
+        }
+        let gate = sigmoid(dot(&w.sh_gate_inp, &xs[ti * e..(ti + 1) * e]));
+        for (ov, &v) in o.iter_mut().zip(&sd[ti * e..(ti + 1) * e]) {
+            *ov += v * gate;
+        }
+    }
+}

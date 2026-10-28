@@ -28,6 +28,9 @@ pub enum LoadError {
     Model(#[from] ModelError),
 }
 
+/// Prompt tokens processed per pass (spec S09: chunked prefill, bit-identical to token-by-token).
+const PREFILL_CHUNK: usize = 64;
+
 /// Reference CPU engine for `qwen35moe` models.
 pub struct CpuEngine {
     tok: Tokenizer,
@@ -86,14 +89,14 @@ impl Engine for CpuEngine {
         let fail = |e: ModelError| EngineError::Failed(e.to_string());
         let mut st = self.model.new_state();
         let mut logits = Vec::new();
-        for &t in &req.ids {
+        for chunk in req.ids.chunks(PREFILL_CHUNK) {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(GenStats {
                     completion_tokens: 0,
                     finish: Finish::Cancelled,
                 });
             }
-            logits = self.model.forward(&mut st, t, None).map_err(fail)?;
+            logits = self.model.forward_batch(&mut st, chunk).map_err(fail)?;
         }
         let mut history: Vec<i32> = req.ids.iter().map(|&i| i as i32).collect();
         let mut produced = 0;

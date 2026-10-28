@@ -72,6 +72,38 @@ impl<'a> Matrix<'a> {
         );
     }
 
+    /// `out[t][r] = dot(row r, x[t])` for `t` activation rows (`x` is `t * cols`, `out` is `t * rows`).
+    ///
+    /// Every weight row is dequantised once for all `t` activations; each result is bit-identical to what
+    /// [`Self::matvec`] gives for that activation alone (same quantisation, same dot).
+    pub fn matmul(&self, x: &[f32], t: usize, out: &mut [f32]) {
+        assert_eq!(x.len(), t * self.cols);
+        assert_eq!(out.len(), t * self.rows);
+        if t == 0 {
+            return;
+        }
+        let q = ActQuant::for_type(self.ty);
+        let xs: Vec<Vec<f32>> = x.chunks(self.cols).map(|row| q.apply(row)).collect();
+        // computed row-major (row, token) so each worker owns whole rows, then transposed into token-major order
+        let mut tmp = vec![0f32; self.rows * t];
+        tmp.par_chunks_mut(t * 8).enumerate().for_each_init(
+            || vec![0f32; self.cols],
+            |scratch, (ci, chunk)| {
+                for (k, res) in chunk.chunks_mut(t).enumerate() {
+                    self.row_into(ci * 8 + k, scratch);
+                    for (o, xt) in res.iter_mut().zip(&xs) {
+                        *o = dot(scratch, xt);
+                    }
+                }
+            },
+        );
+        for r in 0..self.rows {
+            for ti in 0..t {
+                out[ti * self.rows + r] = tmp[r * t + ti];
+            }
+        }
+    }
+
     /// Dot of a single row with `x` (used for the one-output router/gate vectors).
     #[must_use]
     pub fn row_dot(&self, r: usize, x: &[f32]) -> f32 {

@@ -170,8 +170,8 @@ fn generate(
     let mut st = model.new_state();
     let start = Instant::now();
     let mut logits = Vec::new();
-    for &t in &ids {
-        logits = model.forward(&mut st, t, None)?;
+    for chunk in ids.chunks(64) {
+        logits = model.forward_batch(&mut st, chunk)?;
     }
     let prefill = start.elapsed();
     let mut detok = tok.detokenizer();
