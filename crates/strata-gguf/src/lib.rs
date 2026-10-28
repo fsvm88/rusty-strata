@@ -13,7 +13,7 @@ mod tables;
 mod types;
 pub mod writer;
 
-pub use dequant::{dequantize_row, f16_to_f32, f32_to_f16};
+pub use dequant::{dequantize_row, f16_to_f32, f32_to_bf16, f32_to_f16};
 pub use error::{GgufError, Result};
 pub use file::{GgufFile, TensorInfo, Value};
 pub use set::GgufSet;

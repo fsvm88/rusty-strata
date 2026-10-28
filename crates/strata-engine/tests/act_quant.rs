@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use strata_engine::quant::{ActQuant, quantize_q8_0, quantize_q8_k};
-use strata_gguf::f32_to_f16;
+use strata_gguf::{f32_to_bf16, f32_to_f16};
 
 fn data(name: &str) -> Vec<u8> {
     std::fs::read(
@@ -121,4 +121,36 @@ fn activation_as_seen_by_the_dot_is_the_dequantised_quantised_row() {
         ActQuant::for_type(strata_gguf::GgmlType::F32),
         ActQuant::None
     );
+}
+
+// covers S11-R001
+#[test]
+fn f32_to_bf16_matches_ggml_round_to_nearest_even() {
+    let b = data("bf16.bin");
+    assert_eq!(&b[..4], b"QBF1");
+    let n = u32le(&b, 4);
+    for i in 0..n {
+        let o = 8 + 6 * i;
+        let bits = u32le(&b, o) as u32;
+        let want = u16::from_le_bytes([b[o + 4], b[o + 5]]);
+        let got = f32_to_bf16(f32::from_bits(bits));
+        if f32::from_bits(bits).is_nan() {
+            assert_eq!(got & 0x7F80, 0x7F80);
+        } else {
+            assert_eq!(got, want, "f32 bits {bits:#010x}");
+        }
+    }
+}
+
+// covers S11-R002
+#[test]
+fn bf16_and_f16_weights_see_rounded_activations() {
+    let x = [1.000_976_6_f32, -2.5e-3, std::f32::consts::PI, 70000.0];
+    let bf = ActQuant::for_type(strata_gguf::GgmlType::Bf16).apply(&x);
+    let h = ActQuant::for_type(strata_gguf::GgmlType::F16).apply(&x);
+    for (i, v) in x.iter().enumerate() {
+        assert_eq!(bf[i].to_bits(), (u32::from(f32_to_bf16(*v))) << 16);
+        assert_eq!(h[i], strata_gguf::f16_to_f32(f32_to_f16(*v)));
+    }
+    assert!(h[3].is_infinite(), "70000 overflows half precision");
 }

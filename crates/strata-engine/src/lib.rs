@@ -5,6 +5,7 @@ pub mod attention;
 pub mod deltanet;
 pub mod linear;
 pub mod model;
+pub mod model4;
 pub mod moe;
 pub mod ops;
 pub mod quant;

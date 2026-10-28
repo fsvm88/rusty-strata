@@ -50,6 +50,8 @@ Backends declare capabilities (supported weight types, KV formats, fused ops); t
 - Noise floor: llama.cpp compared with itself (flash-attention on vs off) differs by rel L2 3.5e-2 on the logits and KL 2.2e-3 with a changed top-5 tail; thread count changes nothing (bit-identical). Ours vs llama.cpp: KL 4.6e-3, identical top-5. f16 KV storage (llama.cpp's default) did not reduce the gap (KL 5.1e-3).
 - **Therefore the model-level acceptance criterion (N2) is distributional:** same top-1, top-5 overlap >= 4, KL(oracle || ours) < 1e-2 on the next-token distribution, plus elementwise parity (<1e-5) only for layer 0 / single-op tests. Thresholds to be re-validated on a multi-prompt corpus.
 
+- **qwen4exp (Swift IQ2_XS):** noise floor measured on the same prompt: llama.cpp flash-attention auto vs off gives KL 2.6e-2 / rel L2 9.8e-2 (higher than qwen35moe's 2.2e-3 / 3.5e-2: the hyper-connection residual streams and 2-bit experts amplify rounding flips); ours vs llama.cpp KL 1.6e-2, identical top-5. BF16 weights multiply BF16-rounded activations: not rounding makes layer 0 worse (8e-3 vs 5e-4) and KL 3.1e-2 vs 1.6e-2, confirming ggml's `vec_dot_type = BF16` behaviour.
+
 ## Test plan
 Per-op parity tests exactly mirror upstream's `*_parity` list as inspiration (listed in the sources) but are our own: reference = Python/numpy f64 formulas from S04 + ggml C functions built in scratch for N0 items; GPU backend vs CPU backend at op and layer level; SIMD vs scalar equivalence; thread-count invariance; NaN-guard tests.
 

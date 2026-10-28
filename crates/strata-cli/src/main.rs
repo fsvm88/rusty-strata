@@ -7,11 +7,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-use strata_engine::model::Qwen35Moe;
-use strata_engine::sampler::{SamplerParams, sample_token};
-use strata_gguf::GgufSet;
-use strata_template::ChatTemplate;
-use strata_tok::Tokenizer;
+use strata_engine::sampler::SamplerParams;
 
 #[derive(Parser)]
 #[command(
@@ -95,6 +91,8 @@ enum CliError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Load(#[from] strata_server::cpu::LoadError),
+    #[error("{0}")]
+    Engine(String),
 }
 
 fn main() -> ExitCode {
@@ -150,56 +148,53 @@ fn generate(
     params: SamplerParams,
     verbose: bool,
 ) -> Result<(), CliError> {
-    let set = GgufSet::open(path)?;
-    let tok = Tokenizer::from_gguf(&set)?;
-    let model = Qwen35Moe::load(&set)?;
+    use std::sync::atomic::AtomicBool;
+    use strata_server::engine::{Engine, GenRequest};
+    let engine = strata_server::cpu::CpuEngine::load(path, "model", 1 << 20)?;
+    let tok = engine.tokenizer();
     let text = if chat {
-        let t = ChatTemplate::from_gguf(&set)?;
-        t.render(&serde_json::json!({"messages": [{"role": "user", "content": prompt}], "tools": null, "add_generation_prompt": true}))?
+        engine.chat_template().render(&serde_json::json!({"messages": [{"role": "user", "content": prompt}], "tools": null, "add_generation_prompt": true}))?
     } else {
         prompt.to_owned()
     };
     let ids = tok.encode(&text, true)?;
-    let eos: Vec<u32> = ["<|im_end|>", "<|endoftext|>"]
-        .iter()
-        .filter_map(|s| tok.token_id(s))
-        .collect();
     if verbose {
         eprintln!("prompt tokens ({}): {ids:?}", ids.len());
     }
-    let mut st = model.new_state();
     let start = Instant::now();
-    let mut logits = Vec::new();
-    for chunk in ids.chunks(64) {
-        logits = model.forward_batch(&mut st, chunk)?;
-    }
-    let prefill = start.elapsed();
+    let mut first = None;
     let mut detok = tok.detokenizer();
-    let mut history: Vec<i32> = ids.iter().map(|&i| i as i32).collect();
     let mut out = std::io::stdout();
-    let gen_start = Instant::now();
-    let mut produced = 0;
-    for step in 0..n {
-        let next = sample_token(&logits, &history, &params, step as u64)?;
-        if eos.contains(&next) {
-            break;
-        }
-        write!(out, "{}", detok.push(&tok, next)?)?;
-        out.flush()?;
-        history.push(next as i32);
-        produced += 1;
-        if step + 1 < n {
-            logits = model.forward(&mut st, next, None)?;
-        }
-    }
+    let req = GenRequest {
+        ids: ids.clone(),
+        max_new: n,
+        sampling: params,
+    };
+    let cancel = AtomicBool::new(false);
+    let mut produced = 0usize;
+    let stats = engine
+        .generate(&req, &cancel, &mut |id| {
+            first.get_or_insert_with(|| start.elapsed());
+            produced += 1;
+            if let Ok(t) = detok.push(tok, id) {
+                let _ = write!(out, "{t}");
+                let _ = out.flush();
+            }
+        })
+        .map_err(|e| CliError::Engine(e.to_string()))?;
     writeln!(out, "{}", detok.finish())?;
     if verbose {
+        let total = start.elapsed();
+        let ttft = first.unwrap_or(total);
+        let rate = if produced > 1 {
+            (produced - 1) as f64 / (total - ttft).as_secs_f64()
+        } else {
+            0.0
+        };
         eprintln!(
-            "prefill {} tokens in {:.2?}; generated {produced} tokens in {:.2?} ({:.2} tok/s)",
+            "{} prompt tokens, first token after {ttft:.2?}, {produced} generated ({:?}), {rate:.2} tok/s after the first",
             ids.len(),
-            prefill,
-            gen_start.elapsed(),
-            produced as f64 / gen_start.elapsed().as_secs_f64()
+            stats.finish
         );
     }
     Ok(())

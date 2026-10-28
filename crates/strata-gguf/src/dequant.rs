@@ -374,3 +374,13 @@ pub fn f32_to_f16(x: f32) -> u16 {
     let round_up = rem > 0x1000 || (rem == 0x1000 && half & 1 == 1);
     sign | (half + u32::from(round_up)) as u16 // a carry into the exponent is correct (rounds up to the next binade or infinity)
 }
+
+/// IEEE binary32 to bfloat16, round to nearest even (ggml `ggml_fp32_to_bf16`); NaN stays NaN (quiet).
+#[must_use]
+pub fn f32_to_bf16(x: f32) -> u16 {
+    let u = x.to_bits();
+    if x.is_nan() {
+        return ((u >> 16) | 64) as u16;
+    }
+    ((u.wrapping_add(0x7FFF + ((u >> 16) & 1))) >> 16) as u16
+}

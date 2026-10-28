@@ -3,7 +3,8 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use strata_engine::model::{ModelError, Qwen35Moe};
+use strata_engine::model::{ModelError, Qwen35Moe, SeqState};
+use strata_engine::model4::{Qwen4Exp, SeqState4};
 use strata_engine::sampler::sample_token;
 use strata_gguf::{GgufError, GgufSet};
 use strata_template::{ChatTemplate, TemplateError};
@@ -31,11 +32,46 @@ pub enum LoadError {
 /// Prompt tokens processed per pass (spec S09: chunked prefill, bit-identical to token-by-token).
 const PREFILL_CHUNK: usize = 64;
 
-/// Reference CPU engine for `qwen35moe` models.
+/// The architectures the reference engine runs.
+enum AnyModel {
+    Qwen35(Qwen35Moe<'static>),
+    Qwen4(Qwen4Exp<'static>),
+}
+
+enum AnyState {
+    Qwen35(SeqState),
+    Qwen4(SeqState4),
+}
+
+impl AnyModel {
+    fn new_state(&self) -> AnyState {
+        match self {
+            Self::Qwen35(m) => AnyState::Qwen35(m.new_state()),
+            Self::Qwen4(m) => AnyState::Qwen4(m.new_state()),
+        }
+    }
+
+    /// Feeds `tokens` (a chunk) and returns the logits after the last one.
+    fn feed(&self, st: &mut AnyState, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+        match (self, st) {
+            (Self::Qwen35(m), AnyState::Qwen35(s)) => m.forward_batch(s, tokens),
+            (Self::Qwen4(m), AnyState::Qwen4(s)) => {
+                let mut last = Vec::new();
+                for &t in tokens {
+                    last = m.forward(s, t, None)?;
+                }
+                Ok(last)
+            }
+            _ => unreachable!("state kind matches the model kind"),
+        }
+    }
+}
+
+/// Reference CPU engine (`qwen35moe` and `qwen4exp`).
 pub struct CpuEngine {
     tok: Tokenizer,
     template: ChatTemplate,
-    model: Qwen35Moe<'static>,
+    model: AnyModel,
     name: String,
     context: usize,
     stop: Vec<u32>,
@@ -51,7 +87,10 @@ impl CpuEngine {
         let set: &'static GgufSet = Box::leak(Box::new(GgufSet::open(path)?));
         let tok = Tokenizer::from_gguf(set)?;
         let template = ChatTemplate::from_gguf(set)?;
-        let model = Qwen35Moe::load(set)?;
+        let model = match set.get_str("general.architecture").unwrap_or_default() {
+            "qwen4exp" => AnyModel::Qwen4(Qwen4Exp::load(set)?),
+            _ => AnyModel::Qwen35(Qwen35Moe::load(set)?),
+        };
         let stop = ["<|im_end|>", "<|endoftext|>"]
             .iter()
             .filter_map(|s| tok.token_id(s))
@@ -96,7 +135,7 @@ impl Engine for CpuEngine {
                     finish: Finish::Cancelled,
                 });
             }
-            logits = self.model.forward_batch(&mut st, chunk).map_err(fail)?;
+            logits = self.model.feed(&mut st, chunk).map_err(fail)?;
         }
         let mut history: Vec<i32> = req.ids.iter().map(|&i| i as i32).collect();
         let mut produced = 0;
@@ -119,7 +158,7 @@ impl Engine for CpuEngine {
             produced += 1;
             history.push(next as i32);
             if produced < req.max_new {
-                logits = self.model.forward(&mut st, next, None).map_err(fail)?;
+                logits = self.model.feed(&mut st, &[next]).map_err(fail)?;
             }
         }
         Ok(GenStats {

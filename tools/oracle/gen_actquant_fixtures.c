@@ -47,5 +47,14 @@ int main(int argc, char **argv) {
         else { uint64_t r = rnd(); int e = (int) (r % 60) - 40; float v = ldexpf((float) (unif() * 2.0 - 1.0), e); memcpy(&bits, &v, 4); }
         float v; memcpy(&v, &bits, 4); uint16_t h = ggml_fp32_to_fp16(v); fwrite(&bits, 4, 1, f); fwrite(&h, 2, 1, f);
     }
+    fclose(f);
+    // bf16.bin: "QBF1", u32 n, n x {u32 f32 bits, u16 bf16 bits}: ggml_fp32_to_bf16 (round to nearest even)
+    snprintf(path, sizeof path, "%s/bf16.bin", dir); f = fopen(path, "wb"); n = 4000; fwrite("QBF1", 1, 4, f); fwrite(&n, 4, 1, f);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t bits;
+        if (i < 16) { const uint32_t sp[] = {0, 0x80000000, 0x3f800000, 0x3f808000, 0x3f818000, 0x3f800001, 0x3f80ffff, 0x7f7fffff, 0x7f800000, 0xff800000, 0x00000001, 0x007fffff, 0x3f7fffff, 0x477fe000, 0x38800000, 0xbf808000}; bits = sp[i]; }
+        else { uint64_t r = rnd(); int e = (int) (r % 80) - 50; float v = ldexpf((float) (unif() * 2.0 - 1.0), e); memcpy(&bits, &v, 4); }
+        float v; memcpy(&v, &bits, 4); ggml_bf16_t h = ggml_fp32_to_bf16(v); uint16_t hb; memcpy(&hb, &h, 2); fwrite(&bits, 4, 1, f); fwrite(&hb, 2, 1, f);
+    }
     fclose(f); printf("ok\n"); return 0;
 }

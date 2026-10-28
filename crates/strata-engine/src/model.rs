@@ -29,8 +29,11 @@ pub enum ModelError {
         /// Found dims.
         found: Vec<u64>,
     },
+    /// A feature this engine does not implement yet (reported, never silently approximated).
+    #[error("unsupported: {0}")]
+    Unsupported(String),
     /// Unsupported architecture.
-    #[error("unsupported architecture {0:?} (supported: qwen35moe)")]
+    #[error("unsupported architecture {0:?} (supported: qwen35moe, qwen4exp)")]
     Arch(String),
     /// Lower-level GGUF error.
     #[error(transparent)]
@@ -55,7 +58,7 @@ impl<F: FnMut(&str, &[f32])> Tracer for F {
     }
 }
 
-struct NoTrace;
+pub(crate) struct NoTrace;
 impl Tracer for NoTrace {
     fn trace(&mut self, _: &str, _: &[f32]) {}
 }
@@ -150,13 +153,13 @@ pub struct Qwen35Moe<'a> {
     layers: Vec<Layer<'a>>,
 }
 
-fn key_u(set: &GgufSet, k: &str) -> Result<usize, ModelError> {
+pub(crate) fn key_u(set: &GgufSet, k: &str) -> Result<usize, ModelError> {
     set.get_u64(k)
         .map(|v| v as usize)
         .ok_or_else(|| ModelError::Key(k.to_owned()))
 }
 
-fn key_f(set: &GgufSet, k: &str) -> Result<f32, ModelError> {
+pub(crate) fn key_f(set: &GgufSet, k: &str) -> Result<f32, ModelError> {
     match set.get(k) {
         Some(strata_gguf::Value::F32(v)) => Ok(*v),
         Some(strata_gguf::Value::F64(v)) => Ok(*v as f32),
@@ -164,7 +167,7 @@ fn key_f(set: &GgufSet, k: &str) -> Result<f32, ModelError> {
     }
 }
 
-fn f32_tensor(set: &GgufSet, name: &str, len: usize) -> Result<Vec<f32>, ModelError> {
+pub(crate) fn f32_tensor(set: &GgufSet, name: &str, len: usize) -> Result<Vec<f32>, ModelError> {
     let info = set
         .tensor_info(name)
         .ok_or_else(|| ModelError::Tensor(name.to_owned()))?;
@@ -180,7 +183,7 @@ fn f32_tensor(set: &GgufSet, name: &str, len: usize) -> Result<Vec<f32>, ModelEr
     Ok(out)
 }
 
-fn matrix<'a>(
+pub(crate) fn matrix<'a>(
     set: &'a GgufSet,
     name: &str,
     cols: usize,
@@ -199,7 +202,7 @@ fn matrix<'a>(
     Ok(Matrix::new(set.tensor_data(name)?, info.ty, rows, cols)?)
 }
 
-fn experts<'a>(
+pub(crate) fn experts<'a>(
     set: &'a GgufSet,
     name: &str,
     cols: usize,

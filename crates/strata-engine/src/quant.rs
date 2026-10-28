@@ -4,7 +4,7 @@
 //! `vec_dot_type`. The reference backend reproduces that by quantising and dequantising the activation, then running the
 //! ordinary fixed-order f32 dot, which equals ggml's integer dot up to float rounding.
 
-use strata_gguf::{GgmlType, f16_to_f32, f32_to_f16};
+use strata_gguf::{GgmlType, f16_to_f32, f32_to_bf16, f32_to_f16};
 
 /// One Q8_K block: 256 values `d * qs[i]`.
 #[derive(Clone, Debug, PartialEq)]
@@ -94,6 +94,10 @@ pub enum ActQuant {
     Q8K,
     /// Quantised to Q8_0 (Q8_0, IQ4_NL, Q2_0).
     Q8_0,
+    /// Rounded to half precision (F16 weights).
+    F16,
+    /// Rounded to bfloat16 (BF16 weights).
+    Bf16,
 }
 
 impl ActQuant {
@@ -111,7 +115,9 @@ impl ActQuant {
             | GgmlType::Iq4Xs
             | GgmlType::Iq1M => Self::Q8K,
             GgmlType::Q8_0 | GgmlType::Iq4Nl | GgmlType::Q2_0 => Self::Q8_0,
-            GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 => Self::None,
+            GgmlType::F32 => Self::None,
+            GgmlType::F16 => Self::F16,
+            GgmlType::Bf16 => Self::Bf16,
         }
     }
 
@@ -123,6 +129,11 @@ impl ActQuant {
             Self::Q8K => quantize_q8_k(x)
                 .iter()
                 .flat_map(|b| b.qs.iter().map(move |&q| b.d * f32::from(q)))
+                .collect(),
+            Self::F16 => x.iter().map(|&v| f16_to_f32(f32_to_f16(v))).collect(),
+            Self::Bf16 => x
+                .iter()
+                .map(|&v| f32::from_bits(u32::from(f32_to_bf16(v)) << 16))
                 .collect(),
             Self::Q8_0 => quantize_q8_0(x)
                 .iter()
