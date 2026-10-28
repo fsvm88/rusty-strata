@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/strata-gguf", "xtask"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+rust-version = "1.98"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }

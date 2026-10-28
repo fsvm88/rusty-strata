@@ -1,0 +1,150 @@
+//! S01 dequantisation vs ggml reference vectors (testdata/quant, see PROVENANCE.md).
+#![allow(missing_docs)]
+
+use std::path::PathBuf;
+use strata_gguf::{GgmlType, dequantize_row};
+
+fn load(name: &str) -> (u32, usize, usize, Vec<u8>, Vec<f32>) {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/quant")
+        .join(name);
+    let b = std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    assert_eq!(&b[..4], b"QFX1");
+    let u = |i: usize| u32::from_le_bytes(b[4 + 4 * i..8 + 4 * i].try_into().unwrap()) as usize;
+    let (ty, be, bb, nb) = (u(0) as u32, u(1), u(2), u(3));
+    let inp = b[20..20 + bb * nb].to_vec();
+    let out = b[20 + bb * nb..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect::<Vec<_>>();
+    assert_eq!(out.len(), be * nb);
+    (ty, be, bb, inp, out)
+}
+
+fn check(file: &str) {
+    let (ty, be, bb, inp, expect) = load(file);
+    let t = GgmlType::from_id(ty).unwrap();
+    assert_eq!(
+        (t.block_elems(), t.block_bytes()),
+        (be, bb),
+        "{file} geometry"
+    );
+    let nb = inp.len() / bb;
+    // whole buffer at once
+    let mut got = vec![0f32; nb * be];
+    dequantize_row(t, &inp, &mut got).unwrap();
+    for (i, (g, e)) in got.iter().zip(&expect).enumerate() {
+        assert_eq!(
+            g.to_bits(),
+            e.to_bits(),
+            "{file}: element {i} (block {}): got {g} want {e}",
+            i / be
+        );
+    }
+    // S01 test plan 4: a multi-block row equals concatenated per-block results
+    for b in 0..nb {
+        let mut one = vec![0f32; be];
+        dequantize_row(t, &inp[b * bb..(b + 1) * bb], &mut one).unwrap();
+        assert_eq!(
+            one.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            expect[b * be..(b + 1) * be]
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+// covers S01-R010
+#[test]
+fn q8_0() {
+    check("q8_0.bin");
+}
+// covers S01-R011
+#[test]
+fn q2_0() {
+    check("q2_0.bin");
+}
+// covers S01-R012
+#[test]
+fn q6_k() {
+    check("q6_K.bin");
+}
+// covers S01-R013
+#[test]
+fn iq4_nl() {
+    check("iq4_nl.bin");
+}
+// covers S01-R014
+#[test]
+fn iq4_xs() {
+    check("iq4_xs.bin");
+}
+// covers S01-R015
+#[test]
+fn iq2_xxs() {
+    check("iq2_xxs.bin");
+}
+// covers S01-R016
+#[test]
+fn iq2_s() {
+    check("iq2_s.bin");
+}
+// covers S01-R017
+#[test]
+fn iq3_s() {
+    check("iq3_s.bin");
+}
+// covers S01-R018
+#[test]
+fn iq1_m() {
+    check("iq1_m.bin");
+}
+
+// covers S01-R019
+#[test]
+fn f16_bf16_f32_exact() {
+    let mut out = [0f32; 4];
+    // f16: 1.0, -2.0, smallest subnormal 2^-24, +inf
+    let f16: Vec<u8> = [0x3C00u16, 0xC000, 0x0001, 0x7C00]
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+    dequantize_row(GgmlType::F16, &f16, &mut out).unwrap();
+    assert_eq!(out[0], 1.0);
+    assert_eq!(out[1], -2.0);
+    assert_eq!(out[2], 2f32.powi(-24));
+    assert!(out[3].is_infinite() && out[3] > 0.0);
+    // bf16 is the top half of an f32
+    let bf: Vec<u8> = [0x3F80u16, 0xBF80, 0x4000, 0x7FC0]
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+    dequantize_row(GgmlType::Bf16, &bf, &mut out).unwrap();
+    assert_eq!(&out[..3], &[1.0, -1.0, 2.0]);
+    assert!(out[3].is_nan());
+    let f32b: Vec<u8> = [0.5f32, -3.25, 0.0, 1e-30]
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+    dequantize_row(GgmlType::F32, &f32b, &mut out).unwrap();
+    assert_eq!(out, [0.5, -3.25, 0.0, 1e-30]);
+}
+
+// covers S01-R008
+#[test]
+fn rejects_bad_buffers() {
+    let mut out = [0f32; 64];
+    assert!(
+        dequantize_row(GgmlType::Q2_0, &[0u8; 17], &mut out).is_err(),
+        "short source"
+    );
+    assert!(
+        dequantize_row(GgmlType::Q2_0, &[0u8; 18], &mut out[..63]).is_err(),
+        "dst not a block multiple"
+    );
+    assert!(GgmlType::from_id(31).is_err(), "removed ggml type id");
+    assert!(GgmlType::from_id(9999).is_err());
+}

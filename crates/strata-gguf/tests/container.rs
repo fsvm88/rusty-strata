@@ -1,0 +1,258 @@
+//! S01 container tests with synthetic GGUF files.
+#![allow(missing_docs)]
+mod common;
+
+use common::{T, V, write};
+use strata_gguf::{GgmlType, GgufError, GgufFile, Value};
+
+fn q8_tensor(name: &'static str, rows: u64, cols: u64) -> T {
+    let n = (rows * cols / 32 * 34) as usize;
+    T {
+        name,
+        dims: vec![cols, rows],
+        ty: 8,
+        data: (0..n).map(|i| (i % 251) as u8).collect(),
+    }
+}
+
+// covers S01-R001
+#[test]
+fn header_magic_and_version() {
+    let ok = write(3, &[], &[], 32);
+    assert_eq!(GgufFile::from_bytes(ok).unwrap().version(), 3);
+    assert!(matches!(
+        GgufFile::from_bytes(write(2, &[], &[], 32)),
+        Err(GgufError::UnsupportedVersion(2))
+    ));
+    assert!(matches!(
+        GgufFile::from_bytes(write(4, &[], &[], 32)),
+        Err(GgufError::UnsupportedVersion(4))
+    ));
+    let mut bad = write(3, &[], &[], 32);
+    bad[0] = b'X';
+    assert!(matches!(
+        GgufFile::from_bytes(bad),
+        Err(GgufError::BadMagic)
+    ));
+    assert!(GgufFile::from_bytes(Vec::new()).is_err());
+}
+
+// covers S01-R002
+#[test]
+fn all_value_types_round_trip() {
+    let kv = [
+        ("u8", V::U8(200)),
+        ("i8", V::I8(-5)),
+        ("u16", V::U16(60000)),
+        ("i16", V::I16(-3000)),
+        ("u32", V::U32(4_000_000_000)),
+        ("i32", V::I32(-2_000_000_000)),
+        ("f32", V::F32(1.5)),
+        ("bool", V::Bool(true)),
+        ("str", V::Str("héllo")),
+        ("u64", V::U64(u64::MAX)),
+        ("i64", V::I64(i64::MIN)),
+        ("f64", V::F64(-2.25)),
+        ("arr", V::Arr(4, vec![V::U32(1), V::U32(2), V::U32(3)])),
+        ("strs", V::Arr(8, vec![V::Str("a"), V::Str("bc")])),
+        (
+            "nested",
+            V::Arr(9, vec![V::Arr(4, vec![V::U32(7)]), V::Arr(4, vec![])]),
+        ),
+    ];
+    let g = GgufFile::from_bytes(write(3, &kv, &[], 32)).unwrap();
+    assert_eq!(g.get("u8"), Some(&Value::U8(200)));
+    assert_eq!(g.get("i8"), Some(&Value::I8(-5)));
+    assert_eq!(g.get("u16"), Some(&Value::U16(60000)));
+    assert_eq!(g.get("i16"), Some(&Value::I16(-3000)));
+    assert_eq!(g.get("u32"), Some(&Value::U32(4_000_000_000)));
+    assert_eq!(g.get("i32"), Some(&Value::I32(-2_000_000_000)));
+    assert_eq!(g.get("f32"), Some(&Value::F32(1.5)));
+    assert_eq!(g.get("bool"), Some(&Value::Bool(true)));
+    assert_eq!(g.get("str"), Some(&Value::Str("héllo".into())));
+    assert_eq!(g.get("u64"), Some(&Value::U64(u64::MAX)));
+    assert_eq!(g.get("i64"), Some(&Value::I64(i64::MIN)));
+    assert_eq!(g.get("f64"), Some(&Value::F64(-2.25)));
+    assert_eq!(
+        g.get("arr"),
+        Some(&Value::Array(vec![
+            Value::U32(1),
+            Value::U32(2),
+            Value::U32(3)
+        ]))
+    );
+    assert_eq!(
+        g.get("strs"),
+        Some(&Value::Array(vec![
+            Value::Str("a".into()),
+            Value::Str("bc".into())
+        ]))
+    );
+    assert_eq!(
+        g.get("nested"),
+        Some(&Value::Array(vec![
+            Value::Array(vec![Value::U32(7)]),
+            Value::Array(vec![])
+        ]))
+    );
+    assert_eq!(g.get("missing"), None);
+    assert_eq!(g.get_u64("u32"), Some(4_000_000_000));
+    assert_eq!(g.get_str("str"), Some("héllo"));
+}
+
+// covers S01-R002
+#[test]
+fn invalid_utf8_string_is_lossy_not_a_panic() {
+    let mut b = write(3, &[("k", V::Str("abc"))], &[], 32);
+    let pos = b.windows(3).position(|w| w == b"abc").unwrap();
+    b[pos + 1] = 0xFF;
+    let g = GgufFile::from_bytes(b).unwrap();
+    assert_eq!(g.get_str("k"), Some("a\u{FFFD}c"));
+}
+
+// covers S01-R003
+// covers S01-R004
+// covers S01-R005
+#[test]
+fn tensors_dims_alignment_and_sizes() {
+    for align in [32u64, 64] {
+        let t = [q8_tensor("a", 3, 64), q8_tensor("b.weight", 5, 32)];
+        let g = GgufFile::from_bytes(write(3, &[], &t, align)).unwrap();
+        assert_eq!(g.alignment(), align);
+        assert_eq!(g.tensors().len(), 2);
+        let a = g.tensor("a").unwrap();
+        assert_eq!(a.dims, vec![64, 3]);
+        assert_eq!(a.ty, GgmlType::Q8_0);
+        assert_eq!(a.n_elements(), 192);
+        assert_eq!(a.row_bytes().unwrap(), 2 * 34);
+        assert_eq!(a.n_bytes().unwrap(), 6 * 34);
+        assert_eq!(a.offset % align, 0);
+        let b = g.tensor("b.weight").unwrap();
+        assert_eq!(b.offset % align, 0);
+        assert_eq!(g.tensor_data(a).unwrap(), &t[0].data[..]);
+        assert_eq!(g.tensor_data(b).unwrap(), &t[1].data[..]);
+        assert!(g.tensor("nope").is_none());
+    }
+}
+
+// covers S01-R005
+#[test]
+fn expert_tensor_slices_by_expert() {
+    // [in=64, out=2, n_expert=3] Q8_0: expert e starts at e * out * row_bytes
+    let data: Vec<u8> = (0..(3 * 2 * 2 * 34) as usize).map(|i| i as u8).collect();
+    let t = T {
+        name: "blk.0.ffn_up_exps.weight",
+        dims: vec![64, 2, 3],
+        ty: 8,
+        data,
+    };
+    let g = GgufFile::from_bytes(write(3, &[], &[t], 32)).unwrap();
+    let info = g.tensor("blk.0.ffn_up_exps.weight").unwrap();
+    let all = g.tensor_data(info).unwrap();
+    let e1 = info.slice_outer(all, 1).unwrap();
+    assert_eq!(e1.len(), 2 * 2 * 34);
+    assert_eq!(e1, &all[2 * 2 * 34..2 * 2 * 2 * 34]);
+    assert!(info.slice_outer(all, 3).is_err());
+}
+
+// covers S01-R005
+// covers S01-R008
+#[test]
+fn row_not_block_multiple_is_an_error() {
+    let t = T {
+        name: "w",
+        dims: vec![33, 2],
+        ty: 8,
+        data: vec![0; 128],
+    };
+    let g = GgufFile::from_bytes(write(3, &[], &[t], 32)).unwrap();
+    let info = g.tensor("w").unwrap();
+    assert!(matches!(
+        info.row_bytes(),
+        Err(GgufError::RowNotBlockMultiple { .. })
+    ));
+    assert!(g.tensor_data(info).is_err());
+}
+
+// covers S01-R008
+#[test]
+fn unknown_type_and_truncation_and_overflow() {
+    let t = T {
+        name: "w",
+        dims: vec![32],
+        ty: 9999,
+        data: vec![0; 34],
+    };
+    let err = GgufFile::from_bytes(write(3, &[], &[t], 32)).unwrap_err();
+    assert!(
+        matches!(err, GgufError::UnknownType { id: 9999, .. }),
+        "{err}"
+    );
+    assert!(
+        err.to_string().contains('w'),
+        "error names the tensor: {err}"
+    );
+
+    let good = write(3, &[("k", V::U32(1))], &[q8_tensor("a", 4, 32)], 32);
+    // every prefix that loses tensor bytes is an error, never a panic (the last <32 bytes are only alignment padding)
+    for cut in (0..good.len() - 32).step_by(7) {
+        let r = GgufFile::from_bytes(good[..cut].to_vec());
+        if let Ok(g) = r {
+            // header parsed but data is short: reading the tensor must fail
+            assert!(
+                g.tensor_data(g.tensor("a").unwrap()).is_err(),
+                "cut at {cut}"
+            );
+        }
+    }
+    // dims product overflows u64
+    let t = T {
+        name: "big",
+        dims: vec![1 << 40, 1 << 40],
+        ty: 0,
+        data: vec![],
+    };
+    let g = GgufFile::from_bytes(write(3, &[], &[t], 32)).unwrap();
+    assert!(g.tensor("big").unwrap().n_bytes().is_err());
+    assert!(g.tensor_data(g.tensor("big").unwrap()).is_err());
+    // absurd counts must not allocate/loop forever
+    let mut hdr = b"GGUF".to_vec();
+    hdr.extend(3u32.to_le_bytes());
+    hdr.extend(u64::MAX.to_le_bytes());
+    hdr.extend(0u64.to_le_bytes());
+    assert!(GgufFile::from_bytes(hdr).is_err());
+}
+
+// covers S01-R007
+#[test]
+fn open_maps_a_file_zero_copy() {
+    let dir = std::env::temp_dir().join(format!("strata-gguf-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m.gguf");
+    let t = q8_tensor("a", 2, 32);
+    std::fs::write(
+        &path,
+        write(
+            3,
+            &[("general.architecture", V::Str("test"))],
+            &[t.clone_data()],
+            32,
+        ),
+    )
+    .unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    assert_eq!(g.get_str("general.architecture"), Some("test"));
+    assert_eq!(g.tensor_data(g.tensor("a").unwrap()).unwrap(), &t.data[..]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+impl T {
+    fn clone_data(&self) -> T {
+        T {
+            name: self.name,
+            dims: self.dims.clone(),
+            ty: self.ty,
+            data: self.data.clone(),
+        }
+    }
+}

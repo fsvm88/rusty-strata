@@ -1,0 +1,110 @@
+//! S01-R006 split (multi-shard) sets.
+#![allow(missing_docs)]
+mod common;
+
+use common::{T, V, write};
+use std::path::{Path, PathBuf};
+use strata_gguf::{GgufError, GgufSet};
+
+fn tensor(name: &'static str) -> T {
+    T {
+        name,
+        dims: vec![32],
+        ty: 8,
+        data: (0..34).map(|i| i as u8).collect(),
+    }
+}
+
+fn shard(dir: &Path, i: u32, n: u32, total: u32, tensors: &[T], extra_kv: bool) -> PathBuf {
+    let mut kv: Vec<(&str, V)> = vec![
+        ("split.no", V::U16(i as u16)),
+        ("split.count", V::U16(n as u16)),
+        ("split.tensors.count", V::I32(total as i32)),
+    ];
+    if extra_kv {
+        kv.push(("general.architecture", V::Str("test")));
+    }
+    let p = dir.join(format!("m-{:05}-of-{:05}.gguf", i + 1, n));
+    std::fs::write(&p, write(3, &kv, tensors, 32)).unwrap();
+    p
+}
+
+fn tmp(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("strata-gguf-split-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+// covers S01-R006
+#[test]
+fn opens_all_shards_from_the_first() {
+    let d = tmp("ok");
+    let p0 = shard(&d, 0, 2, 3, &[tensor("a"), tensor("b")], true);
+    shard(&d, 1, 2, 3, &[tensor("c")], false);
+    let set = GgufSet::open(&p0).unwrap();
+    assert_eq!(set.shard_count(), 2);
+    assert_eq!(set.get_str("general.architecture"), Some("test"));
+    let names: Vec<_> = set.tensor_names().collect();
+    assert_eq!(names, vec!["a", "b", "c"]);
+    assert_eq!(set.tensor_data("c").unwrap().len(), 34);
+    assert!(set.tensor_data("zzz").is_err());
+    // opening shard 2 directly finds the same set
+    assert_eq!(
+        GgufSet::open(&d.join("m-00002-of-00002.gguf"))
+            .unwrap()
+            .shard_count(),
+        2
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+// covers S01-R006
+#[test]
+fn missing_duplicate_and_miscounted_shards_are_errors() {
+    let d = tmp("missing");
+    let p0 = shard(&d, 0, 2, 2, &[tensor("a")], true);
+    assert!(matches!(
+        GgufSet::open(&p0),
+        Err(GgufError::MissingShard { .. })
+    ));
+    shard(&d, 1, 2, 2, &[tensor("a")], false); // duplicate tensor name
+    assert!(matches!(
+        GgufSet::open(&p0),
+        Err(GgufError::DuplicateTensor(_))
+    ));
+    std::fs::remove_dir_all(&d).unwrap();
+
+    let d = tmp("count");
+    let p0 = shard(&d, 0, 2, 5, &[tensor("a")], true);
+    shard(&d, 1, 2, 5, &[tensor("b")], false);
+    assert!(matches!(
+        GgufSet::open(&p0),
+        Err(GgufError::TensorCountMismatch {
+            expected: 5,
+            found: 2
+        })
+    ));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+// covers S01-R006
+#[test]
+fn single_file_is_a_set_of_one() {
+    let d = tmp("single");
+    let p = d.join("m.gguf");
+    std::fs::write(
+        &p,
+        write(
+            3,
+            &[("general.architecture", V::Str("x"))],
+            &[tensor("a")],
+            32,
+        ),
+    )
+    .unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    assert_eq!(set.shard_count(), 1);
+    assert_eq!(set.tensor_data("a").unwrap().len(), 34);
+    std::fs::remove_dir_all(&d).unwrap();
+}

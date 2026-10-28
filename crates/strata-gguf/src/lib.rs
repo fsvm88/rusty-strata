@@ -1,0 +1,17 @@
+//! GGUF v3 container reader and ggml dequantisers for the quantisation types used by the target packs.
+//!
+//! Spec: `ai-docs/specs/S01-gguf-and-quant-formats.md`. Lookup tables in [`tables`] are transcribed from ggml
+//! (MIT licence, see `THIRD_PARTY_NOTICES.md`).
+
+mod dequant;
+mod error;
+mod file;
+mod set;
+mod tables;
+mod types;
+
+pub use dequant::{dequantize_row, f16_to_f32};
+pub use error::{GgufError, Result};
+pub use file::{GgufFile, TensorInfo, Value};
+pub use set::GgufSet;
+pub use types::GgmlType;

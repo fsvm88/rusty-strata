@@ -1,0 +1,456 @@
+//! Single-file GGUF v3 reader (S01-R001..R005, R007, R008). Zero-copy: tensor data is borrowed from the mapping.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::error::{GgufError, Result};
+use crate::types::GgmlType;
+
+const MAX_DEPTH: u32 = 8;
+const DEFAULT_ALIGNMENT: u64 = 32;
+
+/// A metadata value (GGUF value types 0..=12).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    /// u8
+    U8(u8),
+    /// i8
+    I8(i8),
+    /// u16
+    U16(u16),
+    /// i16
+    I16(i16),
+    /// u32
+    U32(u32),
+    /// i32
+    I32(i32),
+    /// f32
+    F32(f32),
+    /// bool
+    Bool(bool),
+    /// UTF-8 string (invalid sequences replaced by U+FFFD)
+    Str(String),
+    /// array (elements share one type)
+    Array(Vec<Value>),
+    /// u64
+    U64(u64),
+    /// i64
+    I64(i64),
+    /// f64
+    F64(f64),
+}
+
+impl Value {
+    /// Any non-negative integer value as `u64`.
+    #[must_use]
+    pub fn as_u64(&self) -> Option<u64> {
+        match *self {
+            Self::U8(v) => Some(u64::from(v)),
+            Self::U16(v) => Some(u64::from(v)),
+            Self::U32(v) => Some(u64::from(v)),
+            Self::U64(v) => Some(v),
+            Self::I8(v) => u64::try_from(v).ok(),
+            Self::I16(v) => u64::try_from(v).ok(),
+            Self::I32(v) => u64::try_from(v).ok(),
+            Self::I64(v) => u64::try_from(v).ok(),
+            _ => None,
+        }
+    }
+
+    /// String value.
+    #[must_use]
+    pub fn as_str(&self) -> Option<&str> {
+        if let Self::Str(s) = self {
+            Some(s)
+        } else {
+            None
+        }
+    }
+}
+
+/// One entry of the tensor directory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TensorInfo {
+    /// Tensor name.
+    pub name: String,
+    /// Dimensions, innermost (contiguous) first.
+    pub dims: Vec<u64>,
+    /// Storage type.
+    pub ty: GgmlType,
+    /// Offset relative to the start of the data section.
+    pub offset: u64,
+}
+
+impl TensorInfo {
+    fn bad_dims(&self) -> GgufError {
+        GgufError::BadDims {
+            tensor: self.name.clone(),
+            dims: self.dims.clone(),
+        }
+    }
+
+    /// Number of elements (saturating at `u64::MAX` on overflow).
+    #[must_use]
+    pub fn n_elements(&self) -> u64 {
+        self.dims
+            .iter()
+            .try_fold(1u64, |a, &d| a.checked_mul(d))
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Bytes in one row (`dims[0]` elements).
+    ///
+    /// # Errors
+    /// [`GgufError::RowNotBlockMultiple`] or [`GgufError::BadDims`].
+    pub fn row_bytes(&self) -> Result<u64> {
+        let ne0 = *self.dims.first().ok_or_else(|| self.bad_dims())?;
+        let block = self.ty.block_elems() as u64;
+        if !ne0.is_multiple_of(block) {
+            return Err(GgufError::RowNotBlockMultiple {
+                tensor: self.name.clone(),
+                ne0,
+                block,
+                ty: self.ty.name(),
+            });
+        }
+        (ne0 / block)
+            .checked_mul(self.ty.block_bytes() as u64)
+            .ok_or_else(|| self.bad_dims())
+    }
+
+    /// Total bytes of the tensor.
+    ///
+    /// # Errors
+    /// As [`Self::row_bytes`], plus overflow.
+    pub fn n_bytes(&self) -> Result<u64> {
+        let rows = self.dims[1..]
+            .iter()
+            .try_fold(1u64, |a, &d| a.checked_mul(d));
+        rows.and_then(|r| r.checked_mul(self.row_bytes().ok()?))
+            .ok_or_else(|| {
+                // report the more specific row error when that is the cause
+                self.row_bytes().err().unwrap_or_else(|| self.bad_dims())
+            })
+    }
+
+    /// The `index`-th slice along the last dimension of `data` (the whole tensor): e.g. one expert of
+    /// a fused `[in, out, n_expert]` tensor.
+    ///
+    /// # Errors
+    /// [`GgufError::OuterIndex`] when `index` is out of range.
+    pub fn slice_outer<'a>(&self, data: &'a [u8], index: u64) -> Result<&'a [u8]> {
+        let count = *self.dims.last().ok_or_else(|| self.bad_dims())?;
+        if index >= count {
+            return Err(GgufError::OuterIndex {
+                tensor: self.name.clone(),
+                index,
+                count,
+            });
+        }
+        let chunk = self.n_bytes()? / count;
+        let (start, end) = (index * chunk, (index + 1) * chunk);
+        data.get(start as usize..end as usize)
+            .ok_or(GgufError::Truncated {
+                at: start,
+                need: chunk,
+                len: data.len() as u64,
+            })
+    }
+}
+
+enum Backing {
+    Map(memmap2::Mmap),
+    Owned(Vec<u8>),
+}
+
+impl Backing {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Map(m) => m,
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+/// An opened GGUF file.
+pub struct GgufFile {
+    backing: Backing,
+    version: u32,
+    metadata: Vec<(String, Value)>,
+    meta_index: HashMap<String, usize>,
+    tensors: Vec<TensorInfo>,
+    tensor_index: HashMap<String, usize>,
+    alignment: u64,
+    data_start: u64,
+}
+
+struct Cursor<'a> {
+    b: &'a [u8],
+    pos: u64,
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: u64) -> Result<&'a [u8]> {
+        let len = self.b.len() as u64;
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&e| e <= len)
+            .ok_or(GgufError::Truncated {
+                at: self.pos,
+                need: n,
+                len,
+            })?;
+        let s = &self.b[self.pos as usize..end as usize];
+        self.pos = end;
+        Ok(s)
+    }
+    fn remaining(&self) -> u64 {
+        self.b.len() as u64 - self.pos.min(self.b.len() as u64)
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().expect("4 bytes"),
+        ))
+    }
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(
+            self.take(8)?.try_into().expect("8 bytes"),
+        ))
+    }
+    fn string(&mut self) -> Result<String> {
+        let n = self.u64()?;
+        Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
+    }
+
+    fn value(&mut self, ty: u32, depth: u32) -> Result<Value> {
+        macro_rules! num {
+            ($v:ident, $t:ty, $n:expr) => {
+                Value::$v(<$t>::from_le_bytes(
+                    self.take($n)?.try_into().expect("fixed size"),
+                ))
+            };
+        }
+        Ok(match ty {
+            0 => Value::U8(self.take(1)?[0]),
+            1 => Value::I8(self.take(1)?[0] as i8),
+            2 => num!(U16, u16, 2),
+            3 => num!(I16, i16, 2),
+            4 => num!(U32, u32, 4),
+            5 => num!(I32, i32, 4),
+            6 => num!(F32, f32, 4),
+            7 => Value::Bool(self.take(1)?[0] != 0),
+            8 => Value::Str(self.string()?),
+            9 => {
+                if depth >= MAX_DEPTH {
+                    return Err(GgufError::TooDeep);
+                }
+                let et = self.u32()?;
+                let n = self.u64()?;
+                // every element occupies at least one byte (empty nested arrays 12): reject impossible counts before allocating
+                if n > self.remaining() {
+                    return Err(GgufError::BadCount {
+                        what: "array element",
+                        count: n,
+                    });
+                }
+                let mut v = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    v.push(self.value(et, depth + 1)?);
+                }
+                Value::Array(v)
+            }
+            10 => num!(U64, u64, 8),
+            11 => num!(I64, i64, 8),
+            12 => num!(F64, f64, 8),
+            other => return Err(GgufError::UnknownValueType(other)),
+        })
+    }
+}
+
+impl GgufFile {
+    /// Maps and parses the file at `path`.
+    ///
+    /// # Errors
+    /// I/O and format errors; see [`GgufError`].
+    pub fn open(path: &Path) -> Result<Self> {
+        let io = |source| GgufError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        let f = std::fs::File::open(path).map_err(io)?;
+        // SAFETY: the mapping is read-only and private; we never expose mutable access. As with any mmap, another
+        // process truncating the file while mapped could fault (SIGBUS); model files are treated as immutable.
+        let map = unsafe { memmap2::Mmap::map(&f) }.map_err(io)?;
+        Self::parse(Backing::Map(map))
+    }
+
+    /// Parses an in-memory file (tests, small fixtures).
+    ///
+    /// # Errors
+    /// Format errors; see [`GgufError`].
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        Self::parse(Backing::Owned(bytes))
+    }
+
+    fn parse(backing: Backing) -> Result<Self> {
+        let (version, metadata, tensors, header_end) = {
+            let mut c = Cursor {
+                b: backing.bytes(),
+                pos: 0,
+            };
+            if c.take(4).map_err(|_| GgufError::BadMagic)? != b"GGUF" {
+                return Err(GgufError::BadMagic);
+            }
+            let version = c.u32()?;
+            if version != 3 {
+                return Err(GgufError::UnsupportedVersion(version));
+            }
+            let n_tensors = c.u64()?;
+            let n_kv = c.u64()?;
+            let mut metadata = Vec::new();
+            for _ in 0..n_kv {
+                let key = c.string()?;
+                let ty = c.u32()?;
+                metadata.push((key, c.value(ty, 0)?));
+            }
+            let mut tensors = Vec::new();
+            for _ in 0..n_tensors {
+                let name = c.string()?;
+                let nd = c.u32()?;
+                if u64::from(nd) * 8 > c.remaining() {
+                    return Err(GgufError::BadCount {
+                        what: "tensor dimension",
+                        count: u64::from(nd),
+                    });
+                }
+                let dims = (0..nd).map(|_| c.u64()).collect::<Result<Vec<_>>>()?;
+                let id = c.u32()?;
+                let ty = GgmlType::from_id(id).map_err(|_| GgufError::UnknownType {
+                    id,
+                    tensor: Some(name.clone()),
+                })?;
+                let offset = c.u64()?;
+                tensors.push(TensorInfo {
+                    name,
+                    dims,
+                    ty,
+                    offset,
+                });
+            }
+            (version, metadata, tensors, c.pos)
+        };
+        let meta_index: HashMap<_, _> = metadata
+            .iter()
+            .enumerate()
+            .map(|(i, (k, _))| (k.clone(), i))
+            .collect();
+        let alignment = match meta_index
+            .get("general.alignment")
+            .and_then(|&i| metadata[i].1.as_u64())
+        {
+            Some(0) => return Err(GgufError::BadAlignment(0)),
+            Some(a) => a,
+            None => DEFAULT_ALIGNMENT,
+        };
+        let data_start = header_end.div_ceil(alignment).saturating_mul(alignment);
+        let tensor_index = tensors
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.name.clone(), i))
+            .collect();
+        Ok(Self {
+            backing,
+            version,
+            metadata,
+            meta_index,
+            tensors,
+            tensor_index,
+            alignment,
+            data_start,
+        })
+    }
+
+    /// GGUF version (always 3).
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Data alignment in bytes.
+    #[must_use]
+    pub fn alignment(&self) -> u64 {
+        self.alignment
+    }
+
+    /// Metadata in file order.
+    #[must_use]
+    pub fn metadata(&self) -> &[(String, Value)] {
+        &self.metadata
+    }
+
+    /// Metadata lookup.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.meta_index.get(key).map(|&i| &self.metadata[i].1)
+    }
+
+    /// Integer metadata as `u64`.
+    #[must_use]
+    pub fn get_u64(&self, key: &str) -> Option<u64> {
+        self.get(key)?.as_u64()
+    }
+
+    /// String metadata.
+    #[must_use]
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.get(key)?.as_str()
+    }
+
+    /// Tensor directory in file order.
+    #[must_use]
+    pub fn tensors(&self) -> &[TensorInfo] {
+        &self.tensors
+    }
+
+    /// Tensor lookup by name.
+    #[must_use]
+    pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
+        self.tensor_index.get(name).map(|&i| &self.tensors[i])
+    }
+
+    /// The raw bytes of a tensor, borrowed from the file mapping.
+    ///
+    /// # Errors
+    /// Size errors from [`TensorInfo::n_bytes`] or [`GgufError::DataOutOfRange`] when the file is too short.
+    pub fn tensor_data(&self, t: &TensorInfo) -> Result<&[u8]> {
+        let n = t.n_bytes()?;
+        let all = self.backing.bytes();
+        let len = all.len() as u64;
+        let range = self
+            .data_start
+            .checked_add(t.offset)
+            .and_then(|s| s.checked_add(n).map(|e| (s, e)))
+            .filter(|&(_, e)| e <= len);
+        match range {
+            Some((s, e)) => Ok(&all[s as usize..e as usize]),
+            None => Err(GgufError::DataOutOfRange {
+                tensor: t.name.clone(),
+                start: self.data_start.saturating_add(t.offset),
+                end: self.data_start.saturating_add(t.offset).saturating_add(n),
+                len,
+            }),
+        }
+    }
+}
+
+impl std::fmt::Debug for GgufFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GgufFile")
+            .field("version", &self.version)
+            .field("metadata_keys", &self.metadata.len())
+            .field("tensors", &self.tensors.len())
+            .field("alignment", &self.alignment)
+            .finish()
+    }
+}
