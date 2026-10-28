@@ -1,0 +1,20 @@
+# S15: Metrics, monitoring, logs
+
+Status: **drafted**. Crate target: `strata-server` (metrics) + `strata-engine` (counters).
+
+## Sources studied
+`serve/prometheus.py` (all 160 lines), `GET /metrics` & `/status` handlers in `server.py` (L4248-L4309), `serve/telemetry.py` (363 lines, listed only), `serve/test_prometheus.py` (6), `test_monitor.py` (10), `test_request_accounting.py` (7).
+
+## Requirements
+- **S15-R001 `GET /metrics`** (auth like other routes): JSON snapshot by default (keys `engine{model,max_context,version...}`, `live{state(unloaded|idle|reading|generating),running,queued,waiting,prompt_tokens,prompt_read,generated,tok_s,prefill_tok_s_mean,slots[]}`, `totals{requests,prompt_tokens,output_tokens,reused,prompt_ms,decode_ms,drafts_offered,drafts_accepted}`, `hardware{gpus[{index,util,mem_used,mem_total,temp,power}],cpu,ram_used,ram_total}`, `requests[]` (last 12; `?requests=all` all kept)). Unknown/unavailable hardware fields are omitted, never faked.
+- **S15-R002 Prometheus text** when `Accept` contains `text/plain` or `openmetrics` or `?format=prometheus`; `Content-Type: text/plain; version=0.0.4; charset=utf-8`. Names (vLLM-compatible), all labelled `model_name="<model>"`: gauges `vllm:num_requests_running`, `vllm:num_requests_waiting`, `vllm:kv_cache_usage_perc` (running request's share of context, clamp 1.0, 4 decimals); counters `vllm:prompt_tokens_total`, `vllm:generation_tokens_total`, `vllm:request_success_total`, `vllm:prefix_cache_queries_total` (= prompt tokens), `vllm:prefix_cache_hits_total` (= reused), `vllm:spec_decode_num_draft_tokens_total`, `vllm:spec_decode_num_accepted_tokens_total`, `vllm:num_preemptions_total` (always 0); histograms `vllm:time_to_first_token_seconds`, `vllm:inter_token_latency_seconds`, `vllm:e2e_request_latency_seconds` with buckets `0.001,0.005,0.01,0.02,0.04,0.06,0.08,0.1,0.25,0.5,0.75,1,2.5,5,7.5,10,20,40,80,160,640,2560,+Inf` (inter-token latency observed once per gap using the mean gap `decode_s/(n-1)`); plus `strata:*` families named after JSON keys (`strata:live_state{state=...}`, `live_tok_s`, `live_prefill_tok_s_mean`, `live_prompt_read`, `live_slots{state}`, `engine_max_context`, `totals_prompt_seconds_total`, `totals_decode_seconds_total`, `last_hit_rate`, `last_decode_tok_s`, `gpu_util|gpu_mem_used_bytes|gpu_mem_total_bytes|gpu_temp_celsius|gpu_power_watts{gpu=i}`, `cpu`, `ram_used_bytes`, `ram_total_bytes`). One `# HELP`/`# TYPE` per family; non-numeric values emit no sample. **Note:** metric names containing `:` are legal but reserved for recording rules in Prometheus convention; kept for compatibility.
+- **S15-R003 `/status`** (authorized): `{busy, queued, prompt_tokens, ..., elapsed_s, tokens_per_s, tokens_per_s_mean}` for the running request.
+- **S15-R004 Accounting correctness** (test_request_accounting): totals increase exactly once per finished request, including cancelled and errored ones where tokens were produced; no double-count across restarts of the engine; reused-prefix tokens counted from the cache report.
+- **S15-R005 Hardware telemetry (Linux):** AMD via sysfs/hwmon (`/sys/class/drm/card*/device/{gpu_busy_percent,mem_info_vram_*}`, hwmon temp/power), NVIDIA via NVML (dlopen, optional), CPU/RAM via `/proc`; all optional, sampled ≤ 1 Hz in a background task, bounded.
+- **S15-R006 Logging:** structured logs (`tracing`), levels configurable, secrets redacted, per-request id correlates log lines and monitor records; engine-level log file path from config; log rotation left to the OS.
+- **S15-R007 Request records:** bounded ring (default 100) with byte budget; `GET /api/requests[?id=]` JSON (deferred with the monitor page).
+
+## Tests
+Golden Prometheus output with fixed metrics (parse with a Prometheus text parser in tests, check HELP/TYPE uniqueness, bucket monotonicity, `+Inf == count`); JSON schema tests; accounting tests with scripted requests (completed/cancelled/errored); hardware readers with fake sysfs trees.
+## Open questions
+O1 `telemetry.py` (what else is collected; any remote reporting? must confirm there is **no phone-home** and keep it that way). O2 The monitor TUI contents (S14).
