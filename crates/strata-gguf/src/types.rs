@@ -11,12 +11,18 @@ pub enum GgmlType {
     F16,
     /// 8-bit blocks of 32 (id 8).
     Q8_0,
+    /// 4-bit k-quant with min, 256 per block (id 12).
+    Q4K,
+    /// 5-bit k-quant with min, 256 per block (id 13).
+    Q5K,
     /// 6-bit k-quant, 256 per block (id 14).
     Q6K,
     /// i-quant 2.06 bpw (id 16).
     Iq2Xxs,
     /// 4-bit non-linear blocks of 32 (id 20).
     Iq4Nl,
+    /// i-quant 3.06 bpw (id 18).
+    Iq3Xxs,
     /// i-quant 3.44 bpw (id 21).
     Iq3S,
     /// i-quant 2.5 bpw (id 22).
@@ -41,8 +47,11 @@ impl GgmlType {
             0 => Self::F32,
             1 => Self::F16,
             8 => Self::Q8_0,
+            12 => Self::Q4K,
+            13 => Self::Q5K,
             14 => Self::Q6K,
             16 => Self::Iq2Xxs,
+            18 => Self::Iq3Xxs,
             20 => Self::Iq4Nl,
             21 => Self::Iq3S,
             22 => Self::Iq2S,
@@ -61,8 +70,11 @@ impl GgmlType {
             Self::F32 => 0,
             Self::F16 => 1,
             Self::Q8_0 => 8,
+            Self::Q4K => 12,
+            Self::Q5K => 13,
             Self::Q6K => 14,
             Self::Iq2Xxs => 16,
+            Self::Iq3Xxs => 18,
             Self::Iq4Nl => 20,
             Self::Iq3S => 21,
             Self::Iq2S => 22,
@@ -80,7 +92,15 @@ impl GgmlType {
             Self::F32 | Self::F16 | Self::Bf16 => 1,
             Self::Q8_0 | Self::Iq4Nl => 32,
             Self::Q2_0 => 64,
-            Self::Q6K | Self::Iq2Xxs | Self::Iq3S | Self::Iq2S | Self::Iq4Xs | Self::Iq1M => 256,
+            Self::Q4K
+            | Self::Q5K
+            | Self::Q6K
+            | Self::Iq2Xxs
+            | Self::Iq3Xxs
+            | Self::Iq3S
+            | Self::Iq2S
+            | Self::Iq4Xs
+            | Self::Iq1M => 256,
         }
     }
 
@@ -92,7 +112,10 @@ impl GgmlType {
             Self::F16 | Self::Bf16 => 2,
             Self::Q8_0 => 34,
             Self::Iq4Nl | Self::Q2_0 => 18,
+            Self::Q4K => 144,
+            Self::Q5K => 176,
             Self::Q6K => 210,
+            Self::Iq3Xxs => 98,
             Self::Iq2Xxs => 66,
             Self::Iq3S => 110,
             Self::Iq2S => 82,
@@ -108,7 +131,10 @@ impl GgmlType {
             Self::F32 => "F32",
             Self::F16 => "F16",
             Self::Q8_0 => "Q8_0",
+            Self::Q4K => "Q4_K",
+            Self::Q5K => "Q5_K",
             Self::Q6K => "Q6_K",
+            Self::Iq3Xxs => "IQ3_XXS",
             Self::Iq2Xxs => "IQ2_XXS",
             Self::Iq4Nl => "IQ4_NL",
             Self::Iq3S => "IQ3_S",

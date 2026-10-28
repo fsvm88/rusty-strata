@@ -103,6 +103,22 @@ fn iq1_m() {
     check("iq1_m.bin");
 }
 
+// covers S01-R021
+#[test]
+fn q4_k() {
+    check("q4_K.bin");
+}
+// covers S01-R022
+#[test]
+fn q5_k() {
+    check("q5_K.bin");
+}
+// covers S01-R023
+#[test]
+fn iq3_xxs() {
+    check("iq3_xxs.bin");
+}
+
 // covers S01-R019
 #[test]
 fn f16_bf16_f32_exact() {

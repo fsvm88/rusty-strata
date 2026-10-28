@@ -7,6 +7,8 @@ mod dequant;
 mod error;
 mod file;
 mod set;
+#[cfg(test)]
+mod table_tests;
 mod tables;
 mod types;
 

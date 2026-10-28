@@ -2,7 +2,8 @@
 
 use crate::error::{GgufError, Result};
 use crate::tables::{
-    IQ1S_GRID, IQ2S_GRID, IQ2XXS_GRID, IQ3S_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS, KVALUES_IQ4NL,
+    IQ1S_GRID, IQ2S_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS,
+    KVALUES_IQ4NL,
 };
 use crate::types::GgmlType;
 
@@ -72,12 +73,15 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
             GgmlType::Bf16 => y[0] = f32::from_bits(u32::from(rd_u16(b, 0)) << 16),
             GgmlType::Q8_0 => q8_0(b, y),
             GgmlType::Q2_0 => q2_0(b, y),
+            GgmlType::Q4K => q4_k(b, y),
+            GgmlType::Q5K => q5_k(b, y),
             GgmlType::Q6K => q6_k(b, y),
             GgmlType::Iq4Nl => iq4_nl(b, y),
             GgmlType::Iq4Xs => iq4_xs(b, y),
             GgmlType::Iq2Xxs => iq2_xxs(b, y),
             GgmlType::Iq2S => iq2_s(b, y),
             GgmlType::Iq3S => iq3_s(b, y),
+            GgmlType::Iq3Xxs => iq3_xxs(b, y),
             GgmlType::Iq1M => iq1_m(b, y),
         }
     }
@@ -260,6 +264,73 @@ fn iq1_m(b: &[u8], y: &mut [f32]) {
             let grid = IQ1S_GRID[idx[l]].to_le_bytes();
             for j in 0..8 {
                 y[ib * 32 + l * 8 + j] = dl * (f32::from(grid[j] as i8) + delta[l]);
+            }
+        }
+    }
+}
+
+/// ggml `get_scale_min_k4`: the 6-bit scale and min of sub-block `j` packed in 12 bytes.
+fn scale_min_k4(j: usize, s: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (s[j] & 63, s[j + 4] & 63)
+    } else {
+        (
+            (s[j + 4] & 0xF) | ((s[j - 4] >> 6) << 4),
+            (s[j + 4] >> 4) | ((s[j] >> 6) << 4),
+        )
+    }
+}
+
+fn q4_k(b: &[u8], y: &mut [f32]) {
+    let (d, min) = (rd_f16(b, 0), rd_f16(b, 2));
+    let (scales, qs) = (&b[4..16], &b[16..144]);
+    for g in 0..4 {
+        let (sc, m) = scale_min_k4(2 * g, scales);
+        let (d1, m1) = (d * f32::from(sc), min * f32::from(m));
+        let (sc, m) = scale_min_k4(2 * g + 1, scales);
+        let (d2, m2) = (d * f32::from(sc), min * f32::from(m));
+        let q = &qs[g * 32..];
+        for l in 0..32 {
+            y[g * 64 + l] = d1 * f32::from(q[l] & 0xF) - m1;
+            y[g * 64 + 32 + l] = d2 * f32::from(q[l] >> 4) - m2;
+        }
+    }
+}
+
+fn q5_k(b: &[u8], y: &mut [f32]) {
+    let (d, min) = (rd_f16(b, 0), rd_f16(b, 2));
+    let (scales, qh, qs) = (&b[4..16], &b[16..48], &b[48..176]);
+    let (mut u1, mut u2) = (1u8, 2u8);
+    for g in 0..4 {
+        let (sc, m) = scale_min_k4(2 * g, scales);
+        let (d1, m1) = (d * f32::from(sc), min * f32::from(m));
+        let (sc, m) = scale_min_k4(2 * g + 1, scales);
+        let (d2, m2) = (d * f32::from(sc), min * f32::from(m));
+        let ql = &qs[g * 32..];
+        for l in 0..32 {
+            let lo = f32::from((ql[l] & 0xF) + if qh[l] & u1 != 0 { 16 } else { 0 });
+            let hi = f32::from((ql[l] >> 4) + if qh[l] & u2 != 0 { 16 } else { 0 });
+            y[g * 64 + l] = d1 * lo - m1;
+            y[g * 64 + 32 + l] = d2 * hi - m2;
+        }
+        u1 <<= 2;
+        u2 <<= 2;
+    }
+}
+
+fn iq3_xxs(b: &[u8], y: &mut [f32]) {
+    let d = rd_f16(b, 0);
+    let (qs, sas) = (&b[2..98], &b[2 + 64..98]);
+    for ib32 in 0..8 {
+        let aux = rd_u32(sas, 4 * ib32);
+        let db = d * (0.5f32 + (aux >> 28) as f32) * 0.5f32;
+        for l in 0..4 {
+            let signs = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize];
+            let g1 = IQ3XXS_GRID[usize::from(qs[ib32 * 8 + 2 * l])].to_le_bytes();
+            let g2 = IQ3XXS_GRID[usize::from(qs[ib32 * 8 + 2 * l + 1])].to_le_bytes();
+            for j in 0..4 {
+                y[ib32 * 32 + l * 8 + j] = db * f32::from(g1[j]) * sgn(signs, j);
+                y[ib32 * 32 + l * 8 + j + 4] = db * f32::from(g2[j]) * sgn(signs, j + 4);
             }
         }
     }
