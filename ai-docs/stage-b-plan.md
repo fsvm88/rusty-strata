@@ -35,7 +35,8 @@ Parses `ai-docs/specs/*.md` for `**Sxx-Rnnn**` IDs and `// covers Sxx-Rnnn` (or 
 ## Oracle tooling tasks
 - [x] Scratch build of llama.cpp fork (CPU, Ninja): `llama-debug llama-completion llama-tokenize` built and working; recipe in `tools/README.md`.
 - [ ] `tools/oracle/build.sh` (copy tree → scratch → cmake → ninja `llama-debug llama-completion llama-tokenize`), idempotent.
-- [ ] Tensor dump harness: use `llama-debug` (eval callback) to dump named intermediate tensors (`hc_mixed`, `linear_attn_out`, `ffn_moe_out`, `result_norm`, ...) for a prompt; the fork's `cb(...)` names in `qwen4exp.cpp`/`qwen35moe.cpp` are the stable handles.
+- [x] Model-level logits fixtures are producible: `llama-debug ... --save-logits --logits-output-dir DIR` (verified on qwen35moe).
+- [ ] Tensor dump harness (full precision needs a custom C++ eval-callback tool; `llama-debug --verbose` only prints abbreviated values + sum): use `llama-debug` (eval callback) to dump named intermediate tensors (`hc_mixed`, `linear_attn_out`, `ffn_moe_out`, `result_norm`, ...) for a prompt; the fork's `cb(...)` names in `qwen4exp.cpp`/`qwen35moe.cpp` are the stable handles.
 - [ ] Fixture format: `.npy`-like raw f32 with a JSON header (shape, dtype, tensor name, layer, token range) + provenance.
 - [ ] Python generator for numpy f64 op references (dev-only).
 

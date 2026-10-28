@@ -23,7 +23,7 @@ All 17 specs are **drafted** (none *reviewed/accepted* yet). 169 distinct requir
 | S17 Multi-arch | medium | llama.cpp fork survey | LayerPlan genericity | M1 (qwen35moe) |
 
 ## Open questions that gate Stage B work (resolve first)
-1. **Oracle build works — YES.** llama.cpp fork builds CPU-only (`llama-debug`, `llama-completion`, `llama-tokenize`; recipe in `tools/README.md`) and `llama-tokenize` agrees with upstream's Python tokenizer on 39/39 strings (S02). Still untested: running a model forward pass (`qwen35moe` 11.5 GB; `qwen4exp` 64 GB).
+1. **Oracle build works — YES.** llama.cpp fork builds CPU-only (`llama-debug`, `llama-completion`, `llama-tokenize`; recipe in `tools/README.md`) and `llama-tokenize` agrees with upstream's Python tokenizer on 39/39 strings (S02). **Forward pass verified for `qwen35moe`:** `llama-debug -m Qwen3.6-35B-A3B-UD-IQ2_M.gguf -p "The capital of France is" -n 1 --save-logits` runs in ~11 s on this CPU and writes full-precision logits (248,320 f32; top-1 ` Paris` 16.91, then ` a`, ` the`, ` one`) plus abbreviated per-tensor prints for every graph node (`--verbose --tensor-filter REGEX`); full-precision intermediate dumps need a small custom eval-callback program (Stage B task). `qwen4exp` (64 GB) run not yet attempted.
 2. **S03-O1/O2** template engine + golden provenance → decide by running minijinja vs Python on the corpus (first Stage B experiment).
 3. **S02-O1/O2** Unicode drift measurement (first Stage B experiment).
 4. **S04 `build_attn_mha`** and rope yarn parameters: read before writing S04 tests.
