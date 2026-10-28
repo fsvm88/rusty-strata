@@ -1,0 +1,33 @@
+# Architecture
+
+## Upstream (surveyed, local checkout at /var/lib/strata/strata, see research/upstream-survey.md)
+
+| Part | Upstream location | Lang | Size |
+| --- | --- | --- | --- |
+| Engine core (graph, layers, expert cache, MTP, sessions, conversation cache) | `src/core` | C++/CUDA | ~21k LOC |
+| GPU/CPU kernels (gemv, router, rope, sampler, verify, expert groups) | `src/kernels` | CUDA/HIP/C++ | ~48k |
+| Prefill pipeline | `src/prefill` | C++ | ~10k |
+| "program" (largest single module) | `src/program` | C++ | ~12k |
+| N-gram / prompt lookup, speculative | `src/ngram`, `src/spec` | C++ | ~1.7k |
+| SYCL backend | `sycl/` | C++ | 227 files |
+| ggml (i-quant dequant / CPU kernels) | `third_party/ggml`, `third_party/llama.cpp` (166 MB) | C | vendored |
+| HTTP server, chat template, tool/MCP, responses API, structured output | `serve/` | Python | ~5.6k server.py + ~3k others |
+| CLI/TUI/control (`strata launch/connect/status`) | `strata_cli/`, `strata_control/` | Python | not in local checkout; read on GitHub |
+| Desktop app | `apps/desktop` (Tauri), `apps/host` (Node) | Rust/TS | not in local checkout |
+
+Server and engine talk over a subprocess boundary (the Python server spawns the engine, config in a JSON like
+`strata-swift-iq2_xs.json`). Not yet verified in detail: the exact protocol. First task of Phase 1.
+
+## Target (ASPIRATIONAL, nothing built)
+
+Cargo workspace, crates added only when a phase touches them (no empty crates):
+
+- `strata-gguf`: GGUF reader, tensor views, quant block layouts, dequant reference (CPU, scalar then SIMD)
+- `strata-tok`: tokenizer + chat template (minijinja)
+- `strata-engine`: model graph, KV/DeltaNet state, expert cache, sampling, MTP verify; backend trait
+- `strata-backend-cpu`, `strata-backend-hip` (FFI to HIP runtime): kernels behind the backend trait
+- `strata-server`: axum, OpenAI + Anthropic + Responses APIs, SSE, slots, Prometheus
+- `strata-cli`: launch/status/stop/connect, later TUI (ratatui)
+- `strata-conformance`: harness replaying prompts against upstream and us, comparing logits/tokens
+
+Server may initially drive the *upstream* engine as a subprocess (Phase 2) so it is testable before the engine exists.

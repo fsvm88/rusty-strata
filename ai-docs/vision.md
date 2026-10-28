@@ -1,0 +1,18 @@
+# Vision
+
+Upstream Strata runs very large MoE models (Qwen3.8-Flash-Next, DeepSeek V4.1-Flash, Qwen3.6-35B-A3B) on consumer
+GPUs by keeping hot experts in VRAM, all experts pinned in RAM (CPU computes the rest in place), and using MTP
+speculative decoding. It ships as an engine (C++/CUDA/HIP/SYCL/Metal), a Python OpenAI/Anthropic-compatible server,
+a `strata` CLI/TUI, and a Node/Tauri desktop app.
+
+**Goal:** the same product with all our own code in Rust, behaviorally compatible where it matters (API, config,
+GGUF packs), verified against upstream as an oracle.
+
+**Non-goals (for now):** new model families, beating upstream's speed before matching correctness, Metal/SYCL/Windows
+parity, the Tauri desktop app, being a drop-in for upstream's Python internals.
+
+**Primary target hardware:** testbox (RX 9070 XT, HIP, Linux, 50 GB RAM budget), running Swift 1.5 IQ2_XS today
+under upstream. That is the machine where a result can be compared against upstream.
+
+**Honest caveat:** upstream's engine is ~250k lines of C++/CUDA tuned over many releases and reuses ggml's i-quant
+kernels. A Rust engine that matches its speed is a multi-month research effort; correctness first, speed later.
