@@ -28,3 +28,6 @@ Order follows Stage A: bit-exact units first, then engine parity tests (tiny/syn
 - S04 is derived from ~100k lines of undocumented kernels; if the paper/code are insufficient, differential black-box probing against the oracle is the fallback.
 - 64 GB pack vs 50 GB RAM budget: CPU reference engine needs mmap/streaming and may be impractically slow; small-arch fixtures needed for fast loops.
 - No Rust-only GPU kernel path proven (ADR 0002 spike).
+
+## Update (ADR 0004/0005)
+Milestones: M0 synthetic + shared blocks; M1 `qwen35moe` real model on CPU + server + minimal `launch`; M2 `qwen4exp` (HC, QSA, PLE, MTP) incl. the Swift pack; M3 HIP backend + offload + speculation + caches; M4 more MoE archs + CLI niceties. Oracles: llama.cpp fork (CPU build in scratch) first, upstream service second (ADR 0005). Stage A status: all specs S01-S17 drafted (some shallow); next is a review pass, then Stage B (workspace, oracle tooling, fixtures, failing tests for M0/M1 requirements).

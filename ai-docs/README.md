@@ -9,5 +9,5 @@ Status: **planning only, no code.** Everything below describes intent unless mar
 - [process.md](process.md): spec -> tests -> code gates
 - [specs/README.md](specs/README.md): spec backlog S01-S18 and status
 - [research/qwen4exp-findings.md](research/qwen4exp-findings.md): first-target model architecture facts
-- [decisions/](decisions/): ADRs (0001 scope/order, 0002 purity, 0003 scope update: no app, no upstream runtime dep, any MoE)
+- [decisions/](decisions/): ADRs (0001 scope/order, 0002 purity, 0003 scope update: no app, no upstream runtime dep, any MoE; 0004 milestones + CLI scope; 0005 test oracles/fixtures)
 - [research/upstream-survey.md](research/upstream-survey.md): what upstream contains, sizes, risks (measured by `wc`, not by reading every file)

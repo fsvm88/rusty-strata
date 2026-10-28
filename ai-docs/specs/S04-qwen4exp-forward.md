@@ -51,7 +51,7 @@ MoE (every layer): `ffn_gate_inp [E,512]` (router, F32 ✓), `ffn_up_exps [E,640
 Attention layers (12): `attn_q [E, 2*dh*24=12288]` (q and gate interleaved per head) ✓, `attn_k [E, dh*2=512]` ✓, `attn_v [E,512]` ✓, `attn_output [dh*24=6144, E]` ✓, `attn_q_norm [dh]`, `attn_k_norm [dh]` ✓, `indexer.q_proj [E, 4*128=512]` ✓, `indexer.k_proj [E,128]` ✓, `indexer.q_norm [128]`, `indexer.k_norm [128]` ✓.
 Recurrent layers (36): `attn_qkv [E, conv_dim=10240]` ✓, `attn_gate [E, value_dim=6144]` ✓, `ssm_conv1d [4, conv_dim]` ✓, `ssm_dt.bias [48]` ✓, `ssm_a [48]` ✓ (no `.weight` suffix), `ssm_beta [E,48]`, `ssm_alpha [E,48]` (BF16 ✓), `ssm_norm [dv=128]` ✓, `ssm_out [6144, E]` ✓.
 PLE layer (index 1): `ple_key [2560,10240]` ✓ (input is the 2560-wide gathered embedding `160*16`, output `Dh`); `ple_value [2560,2560]` ✓; `ple_norm_{key,query,conv} [Dh]`(->[E,H]) ✓; `ple_conv1d [4, Dh]` ✓.
-- **Gamma convention (converter):** norm gammas `hc_*_norm`, `output_hc_norm`, `ple_norm_*`, `indexer.{q,k}_norm` are stored as **(1 + w)** already (Gemma-style zero-centred), so the runtime multiplies by the stored tensor directly. Other RMS norms (`attn_q_norm`, `attn_k_norm`, `ssm_norm`) are regular weights as written by the inherited converter rule `[UNVERIFIED]` whether that rule also adds 1 for them (check `Qwen3.5` base converter before accepting).
+- **Gamma convention (converter, verified in `conversion/qwen.py` L401-402):** every tensor whose name ends in `norm.weight` gets `+1` at conversion **except** `linear_attn.norm.weight` (= `ssm_norm`); `qwen4exp.py` adds the same fold for `ple.norm_{key,query,conv}`, `indexer.{q,k}_layernorm` and states the HC gammas are `(1+w)`. Consequence: **at runtime every RMS-norm gamma, including `attn_q_norm`/`attn_k_norm`/`hc_*_norm`/`ple_norm_*`/`indexer.*_norm`, multiplies exactly as stored; `ssm_norm` too (it simply was not shifted).** No `+1` at runtime anywhere.
 
 ## Forward pass
 Input tokens `t[0..T)` (or image embeddings), positions `pos` (3 tracks t,h,w; text: all equal).
@@ -108,7 +108,7 @@ c[t] = silu( sum_{k=0..3} conv1d[k, ch] * conv_in[ch, t+k] )   # depthwise causa
 new conv_state = last 3 columns of conv_in
 q = c[0:key_dim] -> [dk, Hk, T]; k = c[key_dim:2*key_dim] -> [dk, Hk, T]; v = c[2*key_dim:] -> [dv, Hv, T]
 q = l2n(q); k = l2n(k)      with l2n(x) = rms(x; eps/n) / sqrt(n),  n = dk   (so ~ x/||x||, eps scaled by 1/n)
-q, k repeated along heads so that each K head serves Hv/Hk = 3 consecutive V heads (ggml `repeat_4d` tiles, which I read as V head j <- K head `j % Hk`, not `j / 3`; `[UNVERIFIED]`, see O3)
+q, k repeated along heads so that each K head serves Hv/Hk = 3 consecutive V heads (ggml `repeat_4d` tiles: V head j <- K head `j % Hk`, not `j / 3`; verified from the converter, see O3)
 per token t (sequential recurrence), per V head h:
    S = S * exp(g[h,t])
    d = (v[:,h,t] - S^T k[:,h,t]) * beta[h,t]        # S^T k : sum over the first S axis (sk[j] = sum_i S[i,j]*k[i])
@@ -187,8 +187,8 @@ Defined in S11. Proposed: greedy top-1 token agreement with the upstream oracle 
 ## Open questions
 - **O1** Does Strata's engine implement this graph with the same operation order/precision (BF16-rounded HC activations, Q8-quantised activations for quantised matmuls)? Required to know how tight parity can be (S11, reading `src/kernels`).
 - **O2** `build_attn` / mask semantics (sliding windows? none expected). Read `llama-graph.cpp::build_attn_mha`.
-- **O3** The head-repeat rule for K->V heads (`ggml_repeat_4d` tiles, i.e. V head `j` uses K head `j % Hk`; HF Qwen3-Next uses `repeat_interleave`, i.e. `j / 3`). The converter has `_LinearAttentionVReorderBase` that **reorders V heads at conversion time** to make the tiled repeat correct. So the rule in the GGUF is `j % Hk`, and the HF `j/3` rule is compensated in the weights. Confirm by reading the base class; matters if we ever read non-reordered weights.
-- **O4** Whether `attn_q_norm`/`attn_k_norm`/`ssm_norm` get the `+1` fold (see gamma convention).
+- **O3 (resolved)** Head-repeat: `_LinearAttentionVReorderBase` (conversion/qwen.py L453-476) reorders V heads from HF's grouped order (`[G0_v0..v{r-1}, G1_v0..]`) to tiled order (`[G0_v0, G1_v0, .., G0_v1, ..]`) so ggml's tiled `repeat` works. In the GGUF the rule is therefore **V head `j` uses K head `j % Hk`** (S04 body is correct; remove `[UNVERIFIED]` there once the oracle test passes). Applies to `attn_qkv` (V rows), `attn_gate`, `ssm_beta/alpha/a/dt`, `ssm_out` columns: all already reordered in the file.
+- **O4 (resolved)** see the gamma convention above.
 - **O5** `LLAMA_MAX_PLE_NGRAM`, `LLAMA_MAX_PLE_HEADS` constants; PLE for multiple layers is unsupported upstream, we mirror that.
 - **O6** MTP draft layer (separate GGUF `mtp-q2_0.gguf`, 31 tensors) is S06.
 - **O7** DeepSeek V4.1-Flash and Qwen3.6-35B-A3B are other families (`dsv4_*` fields hint that DSV4 shares HC/compressed-attention machinery); S17.
