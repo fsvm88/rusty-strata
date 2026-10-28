@@ -34,8 +34,8 @@ const PREFILL_CHUNK: usize = 64;
 
 /// The architectures the reference engine runs.
 enum AnyModel {
-    Qwen35(Qwen35Moe<'static>),
-    Qwen4(Qwen4Exp<'static>),
+    Qwen35(Box<Qwen35Moe<'static>>),
+    Qwen4(Box<Qwen4Exp<'static>>),
 }
 
 enum AnyState {
@@ -88,8 +88,8 @@ impl CpuEngine {
         let tok = Tokenizer::from_gguf(set)?;
         let template = ChatTemplate::from_gguf(set)?;
         let model = match set.get_str("general.architecture").unwrap_or_default() {
-            "qwen4exp" => AnyModel::Qwen4(Qwen4Exp::load(set)?),
-            _ => AnyModel::Qwen35(Qwen35Moe::load(set)?),
+            "qwen4exp" => AnyModel::Qwen4(Box::new(Qwen4Exp::load(set)?)),
+            _ => AnyModel::Qwen35(Box::new(Qwen35Moe::load(set)?)),
         };
         let stop = ["<|im_end|>", "<|endoftext|>"]
             .iter()
