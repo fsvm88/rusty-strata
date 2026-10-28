@@ -1,6 +1,6 @@
 # S05: Sampling
 
-Status: **drafted**. Not reviewed. Crate target: `strata-engine` (sampler module).
+Status: **implemented and tested** (`strata-engine::sampler`, 11/12 requirements covered; R010 Gumbel mode intentionally not implemented). Fixtures are generated from a host-C transcription of the CUDA reference (testdata/sampler/PROVENANCE.md), so they validate our reading of the spec, not the GPU kernel. Open: O1 (tie rule) resolved: total order = value desc, index asc, NaN/-inf never selected, missing slots read as (-inf, id 0).
 
 ## Purpose
 Pick the next token from logits exactly like upstream's sampler chain, with reproducible seeded sampling, and define the

@@ -90,6 +90,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-engine"
+version = "0.0.1"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "strata-gguf"
 version = "0.0.1"
 dependencies = [
