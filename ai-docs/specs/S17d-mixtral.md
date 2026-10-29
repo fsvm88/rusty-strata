@@ -4,7 +4,7 @@ Status: **drafted**, engine implemented and tested on synthetic fixtures (no rea
 `strata_engine::mixtral` (engine), `strata_engine::arch::Arch::Mixtral` (registry, `Arch::from_gguf`), `strata_engine::rope::rope_text_interleaved`
 (shared NORM RoPE). Parent: [S17](S17-multi-architecture.md) (R004, M3). Siblings: [S17b](S17b-qwen3moe.md) (`qwen3moe`, the template),
 [S17c](S17c-qwen2moe.md) (`qwen2moe`). Test status: see "Test status"; R011 is a committed llama.cpp oracle test (F32 KV, no flash
-attention, CPU). One finding is open: the full-model drift of the Q8_0 synthetic (U6, R008).
+attention, CPU), for F32 and for Q8_0 weights. The Q8_0 drift finding (U6) is closed: the f64 reference lacked ggml's Q8_0 activation rule.
 
 ## Purpose
 Mixtral is the dense `llama` graph with its feed-forward replaced by a routed MoE. In GGUF it is **not** a separate architecture name: the
@@ -144,11 +144,16 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
   and an empty chunk leave the state unchanged.
 - **S17d-R007 KV formats:** every `KvFormat` (F32, F16, Int8, Q4, K8V4) runs the graph with finite logits, is deterministic and is chunk-invariant.
   The size of the error versus F32 is not measured here (unverified).
-- **S17d-R008 Quantised weights:** Q8_0 matrices and expert stacks run the same graph. Two checks. (a) Kernel: one Q8_0 matvec (attention
-  matrix, expert matrix) is within 1% of its largest output of the f64 dot product of the dequantised weights (measured 0.3-0.5%). (b) Model:
-  the full quantised model stays within 10% of the largest logit of the f64 reference of the same dequantised weights, with greedy flips only
-  inside the margin. **(b) is not met** on the committed synthetic: 27% at the last position, 2 flips in 9 (finding, U6). Its test is kept, with
-  `#[ignore]`, so the bound is not weakened.
+- **S17d-R008 Quantised weights:** Q8_0 matrices and expert stacks run the same graph, with ggml's Q8_0 activation rule (the
+  activation of every Q8_0 product is quantised to 32-blocks, `strata_engine::quant::quantize_q8_0`). Three checks. (a) Kernel: one Q8_0
+  matvec (attention matrix, expert matrix) is within 1% of its largest output of the f64 dot product of the dequantised weights (measured
+  0.3-0.5%). (b) Oracle: the full quantised model agrees with llama.cpp on the same bytes (`testdata/oracle/mixtral_synth_q8_f32.txt`, seed 55):
+  logits within 1e-4 absolute, top-1 equal at every position, and the routed experts and their weights equal llama.cpp's at every layer and
+  position (`testdata/oracle/mixtral_synth_q8_routes.txt`). Measured: 4.8e-7 maximum logit difference, 27 of 27 routing decisions equal,
+  weights within 3e-7. (c) f64 reference: the full quantised model stays within 10% of the largest logit of an f64 reference of the dequantised
+  weights that applies the same Q8_0 activation rule (`q8_0_activation` in `tests/mixtral_reference.rs`), with greedy flips only inside the
+  margin. Measured 5.6e-8 with the rule; 27% without it (U6). **Met** for the committed synthetic (seed 55) and, in a sweep not committed, for
+  the seeds 1-12 (7 distinct models: `seed | 1` pairs them): every Q8_0 position within 1e-6 of llama.cpp.
 - **S17d-R009 Renormalised router:** the selected experts' weights are the softmax probabilities divided by their sum. Checked against an
   f64 expectation computed from the raw tensors (tests/mixtral.rs), and the unnormalised variant differs by more than 1e-3, so the flag is not ignored.
 - **S17d-R010 Server:** `serve` (CPU engine) loads a Mixtral file and generates greedy tokens equal to the engine's own greedy loop; `--mtp` is
@@ -156,6 +161,7 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
   a dense llama is refused with the supported list (S17-R001, `crates/strata-server/tests/arch.rs`, existing test, unchanged).
 - **S17d-R011 Oracle (llama.cpp):** logits of the synthetic model from `libllama` (CPU, F32 KV, flash attention off) agree with this engine
   within 1e-4 absolute, and the top-1 token agrees at every position (`tests/mixtral_oracle.rs`, fixture `testdata/oracle/mixtral_synth_f32.txt`).
+  The same holds for the Q8_0 synthetic (seed 55, fixture `testdata/oracle/mixtral_synth_q8_f32.txt`) and its routing trace (R008(b)).
   Measured worst absolute difference 2.1e-6. Mutation checks (run and reverted): renormalisation off gives 865 mismatches; NEOX instead of NORM
   gives 774. The oracle sees both differences.
 - **S17d-R012 NORM RoPE:** `rope::rope_text_interleaved` pairs `(2i, 2i+1)` with the angle of NEOX pair `i`. Unit tests (`strata_engine::rope`):
@@ -167,11 +173,12 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
   `n_head_kv = 2`, `head_dim = 16` (so `n_head * head_dim = n_embd`), 8 experts with 2 used, expert width 32 (`feed_forward_length`),
   vocabulary 96, QKV biases present, output untied, rope base 10000 over the full head.
 - R001-R003, R005-R009: `crates/strata-engine/tests/mixtral.rs`.
-- R004, R008 (model drift, ignored), tied output: `crates/strata-engine/tests/mixtral_reference.rs` (f64 code, its own RMS, NORM RoPE,
-  attention, router, SwiGLU; shares only the GGUF reader and the dequantiser with the engine).
+- R004, R008(c), tied output: `crates/strata-engine/tests/mixtral_reference.rs` (f64 code, its own RMS, NORM RoPE, attention, router, SwiGLU;
+  shares only the GGUF reader and the dequantiser with the engine; for Q8_0 weights it applies the Q8_0 activation rule).
 - R008 (kernel): `tests/mixtral.rs::q8_matvec_is_close_to_the_f64_dot_product_of_the_dequantised_weights`.
 - R010: `crates/strata-server/tests/mixtral.rs` (three tests); the dense-llama refusal is in `crates/strata-server/tests/arch.rs`.
-- R011: `crates/strata-engine/tests/mixtral_oracle.rs` (committed llama.cpp output; regeneration in `tools/oracle/README.md` section 6).
+- R011 and R008(b): `crates/strata-engine/tests/mixtral_oracle.rs` (committed llama.cpp output for F32 and Q8_0, and the Q8_0 routing trace;
+  regeneration in `tools/oracle/README.md` sections 6 and 7).
 - R012: unit tests in `crates/strata-engine/src/rope.rs`.
 
 ## Unverified items (honest list)
@@ -185,13 +192,15 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
   engine does the same; it refuses only the array form (`reject_unsupported_keys`, a conservative extra refusal).
 - **U5** `.scale` tensors (NVFP4-style per-tensor scales): loaded by the reference's generic pass; the graph multiplies by them (by reading of the
   `build_lora_mm` and `build_moe_ffn` scale arguments, not run). This engine refuses them. Not tested with a real file.
-- **U6** **Finding, open.** The Q8_0 synthetic model differs from the f64 reference of its own dequantised weights by 27% of the largest logit at
-  position 8 (bound 10%), with 2 greedy flips in 9 positions (the top-1 changes at positions 6 and 8). The F32 engine on the same dequantised
-  weights matches the reference to 1.3e-6, and one Q8_0 matvec is within 0.5% of its f64 value, so the integer kernels are within their normal
-  precision. A hypothesis, not measured: the growth over positions may come from the discontinuous top-2 expert choice under that noise (a
-  near-tie in the router flips an expert). **Unverified:** not measured per layer or per router decision. For comparison, the same bound passes for `qwen2moe` (7.5%) and `qwen3moe` (8.5%) on
-  their own synthetic models (other weights; why this one differs is not established). Decision needed: accept a looser full-model bound for quantised
-  MoE, or change the fixture's scales. Not done here: the bound was not changed.
+- **U6Closed: not a bug in the engine.** The first report: the Q8_0 synthetic differed from the f64 reference of its dequantised
+  weights by 27% of the largest logit (bound 10%). Cause: the reference multiplied the dequantised weights by unquantised activations. ggml (and this
+  engine, `quantize_q8_0`) quantises the activation of every Q8_0 product to Q8_0 first (vec_dot_type), so the f64 reference was not computing the
+  same function. Evidence, all on the same bytes (seed 55 unless stated): (1) llama.cpp oracle vs engine: 4.8e-7 logits, 27/27 routing decisions
+  equal, top-1 9/9; (2) the f64 reference with the Q8_0 activation rule: 5.6e-8 (27% without); the same experiment on the `qwen3moe` (8.5% -> 8.4e-8)
+  and `qwen2moe` (7.5% -> 7.8e-8) synthetic models; (3) a seed sweep of 7 distinct models (the generator uses `seed | 1`, so seeds 2 and 3 are the same
+  model) agrees with llama.cpp to under 1e-6 at every position. The f64 reference is therefore only a check of the arithmetic of F32 weights, or of
+  Q8_0 weights with the rule applied. Caveat, not Mixtral-specific: an activation flip (one int8 value rounded the other way, because the upstream
+  f32 value differs by float-summation order) can move a logit by ~1e-3 of its scale; see S17c for the one case observed.
 - **U7** Real Mixtral files: none on this machine. The tokenizer of real Mixtral files is SPM (`tokenizer.ggml.model = llama`), which the
   engine's tokenizer cannot load (S02, "only gpt2 byte-level BPE"). A real Mixtral file is therefore refused at tokenizer load, not run. The
   server test uses the gpt2 test vocabulary with the `llama` architecture to test the model path only. **Also:** `cpu.rs` hardcodes the Qwen
@@ -213,13 +222,16 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
 ## Test status
 - R001-R003, R005, R006, R007, R009: `crates/strata-engine/tests/mixtral.rs` (all pass).
 - R004 (two seeds and the tied output): `crates/strata-engine/tests/mixtral_reference.rs` (pass, worst relative error 2.7e-6).
-- R008 kernel: `tests/mixtral.rs` (pass, 0.3-0.5% of the largest output); R008 model drift: **ignored, finding U6** (27%).
+- R008(a) kernel: `tests/mixtral.rs` (pass, 0.3-0.5% of the largest output). R008(b) oracle, Q8_0: `tests/mixtral_oracle.rs`
+  (`quantised_logits_match_the_llama_cpp_oracle` 4.8e-7; `quantised_routing_matches_the_llama_cpp_oracle` 27 of 27 equal, weights within 3e-7).
+  R008(c) f64 reference with the rule: `tests/mixtral_reference.rs` (pass, 5.6e-8; un-ignored).
 - R010: `crates/strata-server/tests/mixtral.rs` (3 pass); dense llama refusal in `tests/arch.rs` (existing, unchanged, pass).
-- R011: `crates/strata-engine/tests/mixtral_oracle.rs` (pass, worst absolute difference 2.1e-6, top-1 equal at 9 of 9 positions).
+- R011: `crates/strata-engine/tests/mixtral_oracle.rs` (pass, F32 worst absolute difference 2.1e-6; Q8_0 4.8e-7; top-1 equal at 9 of 9 positions).
 - R012: `rope.rs` unit tests (pass).
 - Not run: any real Mixtral file (U7); speed (U13); llama.cpp's default configuration (U15).
 
 ## Open questions
 - Q1 Slot files for Mixtral: not implemented; the server refuses save and restore for this arch (as S17b-Q2, S17c-Q1). Needs a new slot kind.
-- Q2 The U6 decision: whether the quantised-MoE bound is the right guard (see U6), before any real Q8 Mixtral is served.
+- Q2 (closed with U6) The quantised-MoE check: the f64 reference applies the Q8_0 activation rule; the oracle is the precision check. Real Q8
+  Mixtral files still need the tokenizer (Q3) and a real-file run.
 - Q3 The SPM tokenizer (U7) is needed before any real Mixtral file can be served. It belongs to S02.

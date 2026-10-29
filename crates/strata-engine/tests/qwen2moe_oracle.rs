@@ -12,6 +12,9 @@ use strata_engine::qwen2moe::Qwen2Moe;
 use strata_gguf::{GgufSet, Value};
 
 const ORACLE_SEED: u64 = 3;
+/// Seed of the Q8_0 oracle fixture: the seed the quantised f64 reference test uses (`qwen2moe_reference.rs`), fixed before
+/// the oracle was run on it (spec S17c-R008).
+const Q8_SEED: u64 = 55;
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../testdata/oracle/qwen2moe_synth_f32.txt"
@@ -19,17 +22,27 @@ const FIXTURE: &str = concat!(
 /// Absolute tolerance on every logit. The engine-vs-llama.cpp difference is measured in the fixture header; 1e-4 leaves
 /// room for other machines and SIMD paths.
 const TOL: f32 = 1e-4;
+const FIXTURE_Q8: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testdata/oracle/qwen2moe_synth_q8_f32.txt"
+);
 
 /// The oracle's input: the untied F32 synthetic `qwen2moe` model of seed [`ORACLE_SEED`] plus a 96-token byte-level BPE vocabulary
 /// (`t0`..`t95`). llama.cpp refuses a GGUF without `tokenizer.ggml.*`; the engine ignores these keys. The tokenizer
 /// keys are part of the hashed bytes.
 fn oracle_gguf_bytes() -> Vec<u8> {
+    oracle_gguf_bytes_for(ORACLE_SEED, false)
+}
+
+/// [`oracle_gguf_bytes`] for any seed, F32 or Q8_0 weights.
+fn oracle_gguf_bytes_for(seed: u64, quantised: bool) -> Vec<u8> {
     let tokens = (0..common::N_VOCAB)
         .map(|i| Value::Str(format!("t{i}")))
         .collect();
     common::tiny_qwen2moe_opts(
-        ORACLE_SEED,
+        seed,
         &common::Qwen2Opts {
+            quantised,
             meta: vec![
                 ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
                 ("tokenizer.ggml.pre".into(), Value::Str("default".into())),
@@ -149,6 +162,73 @@ fn logits_and_top1_match_the_llama_cpp_oracle() {
     std::fs::remove_file(&path).unwrap();
     eprintln!(
         "qwen2moe vs llama.cpp: worst absolute logit difference {worst:e} over {} positions",
+        tokens.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "{} mismatches, first: {:?}",
+        failures.len(),
+        failures.first()
+    );
+}
+
+/// Regenerates the Q8_0 oracle input (seed [`Q8_SEED`]). See tools/oracle/README.md.
+/// `STRATA_ORACLE_GGUF_OUT=/path/qwen2moe_q8.gguf cargo test -p strata-engine --test qwen2moe_oracle -- --exact write_oracle_gguf_q8 --ignored`.
+#[test]
+#[ignore = "writes the oracle input; see tools/oracle/README.md"]
+fn write_oracle_gguf_q8() {
+    let Some(out) = std::env::var_os("STRATA_ORACLE_GGUF_OUT") else {
+        eprintln!("SKIP: STRATA_ORACLE_GGUF_OUT not set (see tools/oracle/README.md)");
+        return;
+    };
+    std::fs::write(out, oracle_gguf_bytes_for(Q8_SEED, true)).unwrap();
+}
+
+// covers S17c-R008
+#[test]
+fn quantised_logits_match_the_llama_cpp_oracle() {
+    // Q8_0 weights with Q8_0 activations as ggml applies them; the fixture is llama.cpp's output on the same bytes.
+    let fx = Fixture::parse(&std::fs::read_to_string(FIXTURE_Q8).expect("oracle fixture"));
+    let bytes = oracle_gguf_bytes_for(Q8_SEED, true);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        fx.get("gguf_sha256"),
+        "the synthetic Q8_0 qwen2moe GGUF changed: regenerate testdata/oracle (tools/oracle/README.md)"
+    );
+    let tokens = fx.tokens();
+    assert_eq!(fx.rows.len(), tokens.len(), "one oracle row per token");
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "strata-qwen2moe-q8-oracle-{}-{n}.gguf",
+        std::process::id()
+    ));
+    std::fs::write(&path, &bytes).unwrap();
+    let set = GgufSet::open(&path).unwrap();
+    let m = Qwen2Moe::load(&set).unwrap();
+    let mut st = m.new_state_with(KvFormat::F32);
+    let mut worst = 0f32;
+    let mut failures = Vec::new();
+    for (pos, (&t, want)) in tokens.iter().zip(&fx.rows).enumerate() {
+        let got = m.forward(&mut st, t).unwrap();
+        assert_eq!(got.len(), want.len(), "position {pos}: vocabulary size");
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            let err = (g - w).abs();
+            worst = worst.max(err);
+            if err > TOL {
+                failures.push(format!(
+                    "position {pos}, logit {i}: engine {g}, llama.cpp {w}"
+                ));
+            }
+        }
+        if argmax(&got) != argmax(want) {
+            failures.push(format!("position {pos}: top-1 differs"));
+        }
+    }
+    drop(set);
+    std::fs::remove_file(&path).unwrap();
+    eprintln!(
+        "qwen2moe Q8_0 vs llama.cpp: worst absolute logit difference {worst:e} over {} positions",
         tokens.len()
     );
     assert!(

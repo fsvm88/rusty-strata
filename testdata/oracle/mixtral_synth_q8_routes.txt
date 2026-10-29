@@ -1,0 +1,38 @@
+# mixtral Q8_0 routing trace: the experts llama.cpp selects (ffn_moe_topk) and their normalised weights (ffn_moe_weights_norm) per layer and position (spec S17d-R008). Regenerate with tools/oracle/README.md section 6; do not edit by hand.
+# format: layer position expert_0 expert_1 weight_0 weight_1 (descending llama.cpp order of ffn_moe_topk); the fixture of the same bytes is testdata/oracle/mixtral_synth_q8_f32.txt
+# model and seed as in mixtral_synth_q8_f32.txt (seed 55, Q8_0 weights)
+# measured: engine selects the same experts at all 27 (layer, position) pairs; weights differ by at most 3e-7 (2026-10-29)
+# gguf_sha256: 4b32bbba3d1e9a1919842815360fc05e76d1ce091e0299f27d91fbd3dc7ad8a6
+# gguf_bytes: 222688
+# llama_source_tree_sha256: 1799452be7b13f0fefd16bd35a7624dd926fc7edcadc5b4e5cfcdc061a793d1f (sha256 of sorted per-file sha256 list; upstream Strata commit e8ca9afd03d839d4f8dbbe82dffce7f8a3bafd7a; the llama.cpp tree is gitignored there, so it has no commit of its own)
+# llama_build: cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON, GGML_CUDA/VULKAN/METAL/OPENMP off, LLAMA_CURL/TESTS/EXAMPLES/SERVER/TOOLS/COMMON off, target llama (the build reused from an earlier session's scratch copy)
+# toolchain: gcc (GCC) 16.2.1 20260810; cmake version 4.4.5; ninja 1.13.2
+# date: 2026-10-29
+# tokens: 5 17 3 90 41 41 8 63 2
+0 0 1 2 9.656140804e-01 3.438591957e-02
+0 1 1 3 9.967292547e-01 3.270763438e-03
+0 2 5 3 8.546891809e-01 1.453108490e-01
+0 3 1 2 8.106437922e-01 1.893562227e-01
+0 4 3 2 9.971790910e-01 2.820927650e-03
+0 5 3 6 9.985932708e-01 1.406768919e-03
+0 6 7 3 9.252751470e-01 7.472488284e-02
+0 7 3 7 9.247669578e-01 7.523303479e-02
+0 8 2 5 8.164326549e-01 1.835673153e-01
+1 0 4 7 6.168920994e-01 3.831079006e-01
+1 1 7 5 8.960257769e-01 1.039741933e-01
+1 2 3 5 6.007010937e-01 3.992989361e-01
+1 3 5 3 5.801756382e-01 4.198243618e-01
+1 4 0 5 9.251006842e-01 7.489936799e-02
+1 5 0 5 9.855377674e-01 1.446226798e-02
+1 6 3 0 7.105654478e-01 2.894345522e-01
+1 7 0 7 6.139160991e-01 3.860839009e-01
+1 8 2 6 6.281949282e-01 3.718050122e-01
+2 0 4 5 8.479045630e-01 1.520954072e-01
+2 1 3 2 9.386135340e-01 6.138649583e-02
+2 2 4 6 7.263826728e-01 2.736173570e-01
+2 3 2 0 9.806059003e-01 1.939404383e-02
+2 4 4 5 8.227679729e-01 1.772320271e-01
+2 5 4 5 5.194203258e-01 4.805796742e-01
+2 6 5 2 9.679933190e-01 3.200668097e-02
+2 7 5 0 9.223326445e-01 7.766740024e-02
+2 8 3 7 9.100406170e-01 8.995939791e-02

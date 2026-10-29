@@ -187,6 +187,9 @@ struct Layer<'a> {
     moe: RoutedMoe<'a>,
 }
 
+/// The routing probe of [`Mixtral::forward_traced`]: called with `(layer, selected experts, their weights)`.
+pub type RouteProbe<'a> = dyn FnMut(usize, &[usize], &[f32]) + 'a;
+
 /// A loaded Mixtral model borrowing the GGUF mapping.
 pub struct Mixtral<'a> {
     /// Hyperparameters.
@@ -361,6 +364,21 @@ impl<'a> Mixtral<'a> {
     /// [`ModelError::BadToken`] (nothing is consumed); [`ModelError::NonFinite`] (the state must then be discarded or
     /// restored from a checkpoint).
     pub fn forward(&self, st: &mut SeqState, token: u32) -> Result<Vec<f32>, ModelError> {
+        self.forward_traced(st, token, &mut |_, _, _| {})
+    }
+
+    /// [`Self::forward`] with a probe: `on_route(layer, experts, weights)` is called once per layer with the selected
+    /// experts (descending probability) and their normalised weights, exactly as the expert sum uses them (S17d-U6
+    /// diagnostics; the output is the same whatever the probe does).
+    ///
+    /// # Errors
+    /// As [`Self::forward`].
+    pub fn forward_traced(
+        &self,
+        st: &mut SeqState,
+        token: u32,
+        on_route: &mut RouteProbe<'_>,
+    ) -> Result<Vec<f32>, ModelError> {
         let hp = &self.hp;
         if token as usize >= hp.n_vocab {
             return Err(ModelError::BadToken(token));
@@ -394,7 +412,7 @@ impl<'a> Mixtral<'a> {
             }
             ensure_finite(&mixed, il, "attention output")?;
             rms_norm_weighted(&mixed, &layer.ffn_norm, hp.eps, &mut cur);
-            moe_forward_routed_with(
+            let (sel, weights) = moe_forward_routed_with(
                 &layer.moe,
                 &cur,
                 hp.n_expert_used,
@@ -402,6 +420,7 @@ impl<'a> Mixtral<'a> {
                 &mut ffn,
                 &mut |_, _| {},
             );
+            on_route(il, &sel, &weights);
             ensure_finite(&ffn, il, "expert output")?;
             for ((xo, &f), &r) in x.iter_mut().zip(&ffn).zip(&mixed) {
                 *xo = f + r;

@@ -162,3 +162,50 @@ Check with `cargo test -p strata-engine --test mixtral_oracle`. llama.cpp loads 
 finds none). Mutation checks used for S17d-R011 (run and reverted): renormalisation off gives 865 mismatches, NEOX instead of
 NORM gives 774.
 
+## 7. Q8_0 fixtures and the routing trace (S17d-R008, S17b-R008, S17c-R008)
+
+The same libllama build and the same token list (`5 17 3 90 41 41 8 63 2`) as sections 1-6. Each Q8_0 input is the quantised synthetic
+model of seed 55 (the seed the quantised f64 reference tests use, fixed before the oracle was run); every large matrix and expert stack is
+Q8_0, and the router and norms are F32.
+
+| fixture (`testdata/oracle/`) | writer (`--test`, `--exact`) | harness |
+|---|---|---|
+| `mixtral_synth_q8_f32.txt` | `mixtral_oracle write_oracle_gguf_q8` | `oracle_routing` (logits) |
+| `mixtral_synth_q8_routes.txt` | (same GGUF) | `oracle_routing` (routing) |
+| `qwen3moe_synth_q8_f32.txt` | `qwen3moe_oracle write_oracle_gguf_q8` | `oracle_qwen3moe` |
+| `qwen2moe_synth_q8_f32.txt` | `qwen2moe_oracle write_oracle_gguf_q8` | `oracle_qwen3moe` |
+
+`tools/oracle/oracle_routing.c` is `oracle_qwen3moe.c` plus a trace: it writes the routed experts and their normalised weights
+(`ffn_moe_topk-<layer>`, `ffn_moe_weights_norm-<layer>`, or `ffn_moe_weights-<layer>` when the graph does not normalise) through the
+scheduler's eval callback, one line per layer and token, to a second file. Build it like `oracle_qwen3moe` (section 2), with the same
+`-I` and `-l` flags and `tools/oracle/oracle_routing.c` as the source. Usage: `oracle_routing model.gguf ROUTES_OUT tok...`.
+
+```sh
+for A in mixtral qwen3moe qwen2moe; do
+  STRATA_ORACLE_GGUF_OUT="$SCRATCH/oracle/${A}_q8.gguf" \
+    cargo test -q -p strata-engine --test ${A}_oracle -- --exact write_oracle_gguf_q8 --ignored
+done
+sha256sum "$SCRATCH/oracle/mixtral_q8.gguf"   # the gguf_sha256 in each fixture header must match (per arch)
+"$SCRATCH/oracle/oracle_routing" "$SCRATCH/oracle/mixtral_q8.gguf" "$SCRATCH/oracle/mx_q8_routes.txt" 5 17 3 90 41 41 8 63 2 \
+  > "$SCRATCH/oracle/mx_q8_body.txt"
+"$SCRATCH/oracle/oracle_qwen3moe" "$SCRATCH/oracle/qwen3moe_q8.gguf" 5 17 3 90 41 41 8 63 2 > "$SCRATCH/oracle/q3_q8_body.txt"
+```
+
+Each fixture is its `#` header (gguf sha256 and byte count, source digest, toolchain, date, token list) followed by the body; write the
+routing fixture the same way (its body is the trace lines). `cargo test -p strata-engine --test mixtral_oracle` (and the `qwen3moe_oracle`,
+`qwen2moe_oracle` tests) checks the GGUF SHA-256 and compares.
+
+Measured (engine vs llama.cpp on the same bytes): Mixtral Q8_0 4.8e-7 maximum logit difference, top-1 9 of 9, routing 27 of 27
+pairs equal, weights within 3e-7; qwen3moe Q8_0 4.8e-7; qwen2moe Q8_0 (seed 55) 4.8e-7.
+
+**Seed sweep (not committed).** The generator uses `seed | 1`, so seeds 2 and 3 give the same model. Over seeds 1-12 (7 distinct models per
+architecture): Mixtral and qwen3moe agree within 1e-6 at every position. qwen2moe does not for two models: seed 3 (= seed 2) at position 4 by
+9.5e-3, and seed 13 (= seed 12) at position 1 by 2.8e-3 (S17c-U12). The seed-3 case was traced to one int8 activation value rounded the other
+way (forcing that value brings every position to 4.8e-7); the seed-13 case is not established. The method that found the first (temporary,
+reverted) instrumentation of `quantize_q8_0`: log, per 32-block, the element whose `x * id` lies closest to a rounding boundary, and index the
+log by token position. Forcing one value to its other neighbour then tests whether it is the cause.
+
+Two llama.cpp build facts that matter for Q8_0: the CPU build here takes the AVX2 `quantize_row_q8_0` (`id = 127/amax`, round half to even),
+while `quantize_row_q8_0_ref` (the one the engine's S11-R001 fixtures test) uses `id = 1/(amax/127)` and `roundf`. Switching the engine to the
+AVX2 formula did not change the seed-3 deviation, so the choice is not the cause; it is recorded for future comparisons.
+

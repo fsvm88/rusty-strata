@@ -137,9 +137,13 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
   token (bad id) and an empty chunk leave the state unchanged.
 - **S17c-R007 KV formats:** every `KvFormat` (F32, F16, Int8, Q4, K8V4) runs the graph with finite logits, is deterministic and is
   chunk-invariant. The size of the error versus F32 is **not** measured here (unverified).
-- **S17c-R008 Quantised weights:** Q8_0 matrices and expert stacks run the same graph; the output stays within 10% of the largest
-  logit of the f64 reference computed from the same dequantised weights, and the greedy token changes only where the reference's
-  top-two margin is inside twice that bound (same bound and reasoning as S17b-R008).
+- **S17c-R008 Quantised weights:** Q8_0 matrices and expert stacks run the same graph, with ggml's Q8_0 activation rule. Three
+  checks. (a) Kernel as S17b-R008. (b) Oracle: the quantised synthetic with seed 55 (committed fixture
+  `testdata/oracle/qwen2moe_synth_q8_f32.txt`) agrees with llama.cpp on the same bytes to 4.8e-7 absolute, top-1 at every position
+  (`tests/qwen2moe_oracle.rs::quantised_logits_match_the_llama_cpp_oracle`). **Partly met:** a seed sweep (not committed; 7 distinct
+  models, seeds 1-12, since `seed | 1` pairs them) shows two models that differ from llama.cpp by more than 1e-5 at one position each:
+  9.5e-3 (seed 2/3 model, position 4) and 2.8e-3 (seed 12 model, position 1). See U12. (c) f64 reference with the Q8_0 activation
+  rule: within 10% of the largest logit (measured 7.8e-8; without the rule 7.5%, S17d-U6), with greedy flips only inside the margin.
 - **S17c-R009 Router without normalisation:** the selected experts' weights are the softmax probabilities and are not divided by
   their sum (`norm_w = false`). Checked by the reference (R004), and by a direct test that the engine's routed output for a
   token equals the sum of the unnormalised weighted expert outputs.
@@ -186,14 +190,34 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
 - **U11** The oracle comparison covers one synthetic file, 9 positions, F32 KV, flash attention off, CPU. It does not cover llama.cpp's
   default configuration (F16 KV, flash attention on), which differs from the engine at the 1e-3 level on other models (S17b-U5).
 
+- **U12Finding, open.** Q8_0 oracle agreement is not uniform across synthetic models. The seed sweep covers 7 distinct
+  models (seeds 1-12 under the generator's `seed | 1`: models 1, 3, 5, 7, 9, 11, 13); 5 of them agree with llama.cpp to under 1e-6 at
+  every position and 2 do not. With the committed seed 55 that is 6 of 8 distinct models agreeing.
+  - Model 3 (seeds 2 and 3): position 4 differs by 9.5e-3 (1.7e-3 of the largest logit). **Cause established:** one int8 activation
+    value rounded the other way. The engine's Q8_0 quantisation of that token's activation at call 368 (by block count, the output
+    head's first quantised block; inferred from the per-token block count of 74, not instrumented) has `x * id = -80.4999847`, 1.5e-5
+    quanta from the rounding boundary; llama.cpp's upstream value (differing by float-summation order) rounds to -81. Forcing that single
+    value to -81 brings every position to 4.8e-7 against llama.cpp. Routing agrees at all 27 (layer, position) pairs.
+  - Model 13 (seed 12): position 1 differs by 2.8e-3. Routing sets agree at all 27 pairs and the routed weights to 3e-7. The
+    near-tie candidates at that position (five blocks with margins 3.4e-4 to 8.6e-4) were each forced; every forced flip made the
+    difference larger (1e-2 to 7e-2), so no single flip among them explains it. **Not established.** The next step is a per-layer
+    hidden-state comparison (llama.cpp `l_out-*`, `ffn_moe_out-*` through `cb_eval`; the engine's residual stream).
+  Consequence: the committed Q8_0 fixture is seed 55 (the seed the quantised f64 tests already used, fixed before the oracle was run).
+  The qwen2moe Q8_0 oracle claim is "agrees on the committed seed; 2 of 7 sampled models show rare larger differences", not a general
+  bound: a flip-driven difference can exceed 1e-3 of the largest logit, so the 1e-4 tolerance is not a guarantee for other seeds.
+  Mixtral and qwen3moe showed no such case in the same sweep (S17d-U6, S17b-R008).
+
 ## Test status
 - R001, R002, R003, R005, R006, R007, R009: `crates/strata-engine/tests/qwen2moe.rs` (13 tests, all pass). R009 is
   checked directly: the selected weights are the raw probabilities (`moe_forward_with(norm = false)` equals the sum of the
   experts weighted by probabilities plus the gated shared expert, within 1e-5), and the normalised variant differs by more than
   1e-3, so the flag is not ignored.
-- R004, R008: `crates/strata-engine/tests/qwen2moe_reference.rs` (3 tests, pass). Two seeds agree with the f64 reference to
-  1.7e-6 relative. The quantised model is 7.5% of the largest logit off the reference (bound 10%; S17b measured 8.5%), with 0
-  greedy flips in 9 positions.
+- R004, R008(c): `crates/strata-engine/tests/qwen2moe_reference.rs` (3 tests, pass). Two seeds agree with the f64 reference to
+  1.7e-6 relative. The quantised model agrees to 7.8e-8 of the largest logit with the Q8_0 activation rule (7.5% without it), with
+  0 greedy flips in 9 positions.
+- R008(b): `tests/qwen2moe_oracle.rs::quantised_logits_match_the_llama_cpp_oracle` (seed 55, passes, worst 4.8e-7). Seed sweep,
+  not committed: 5 of 7 distinct models agree to 1e-6; seed 3 (= seed 2) to 9.5e-3 at position 4; seed 13 (= seed 12) to 2.8e-3 at
+  position 1 (U12).
 - R010: `crates/strata-server/tests/qwen2moe.rs` (3 tests, pass): greedy tokens equal the engine loop; `--mtp`, slot save and
   slot restore are refused with a qwen2moe message.
 - R011: `crates/strata-engine/tests/qwen2moe_oracle.rs` (1 test, passes): the GGUF bytes match the fixture's SHA-256; logits

@@ -7,7 +7,7 @@ mod common;
 
 use common::Qwen3Opts;
 use strata_engine::qwen3moe::Qwen3Moe;
-use strata_gguf::{GgufSet, dequantize_row};
+use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 const TOL: f64 = 1e-4;
 const PROMPT: [u32; 9] = [5, 17, 3, 90, 41, 41, 8, 63, 2];
@@ -23,6 +23,27 @@ fn tensor(set: &GgufSet, name: &str) -> (Vec<f64>, Vec<u64>) {
     let mut out = vec![0f32; n];
     dequantize_row(info.ty, set.tensor_data(name).unwrap(), &mut out).unwrap();
     (out.into_iter().map(f64::from).collect(), info.dims.clone())
+}
+
+/// The Q8_0 activation rule of ggml's `vec_dot_type` for Q8_0 weights (S17d-R008; the same rule as
+/// `strata_engine::quant::quantize_q8_0`): each 32-block gets `d = amax/127`, `id = 1/d` and quants `round(x * id)`
+/// (half away from zero), the value is `f16(d) * q`. The products are then f64. The rounding decisions are made in f32 as
+/// the engine makes them; the rule itself is checked against llama.cpp by the Q8_0 oracle fixtures.
+fn q8_0_activation(x: &[f64]) -> Vec<f64> {
+    x.chunks(32)
+        .flat_map(|blk| {
+            let amax = blk.iter().fold(0f32, |m, &v| m.max((v as f32).abs()));
+            if amax == 0.0 {
+                return vec![0f64; blk.len()];
+            }
+            let d = amax / 127.0;
+            let id = 1.0 / d;
+            let d16 = f64::from(strata_gguf::f16_to_f32(strata_gguf::f32_to_f16(d)));
+            blk.iter()
+                .map(|&v| d16 * f64::from(((v as f32) * id).round()))
+                .collect::<Vec<f64>>()
+        })
+        .collect()
 }
 
 /// `y[r] = sum_j w[r*cols + j] x[j]` for a row-major `rows x cols` matrix.
@@ -69,6 +90,8 @@ fn rope(x: &mut [f64], hd: usize, pos: usize, base: f64) {
 
 /// The weights of the reference, in f64.
 struct Ref {
+    /// The weights are Q8_0, so the Q8_0 activation rule applies to the large products (see `q8_0_activation`).
+    q8_act: bool,
     e: usize,
     hd: usize,
     nh: usize,
@@ -134,6 +157,9 @@ impl Ref {
             })
             .collect();
         Self {
+            q8_act: set
+                .tensor_info("blk.0.attn_q.weight")
+                .is_some_and(|i| i.ty == GgmlType::Q8_0),
             e,
             hd: 16,
             nh: 4,
@@ -153,6 +179,13 @@ impl Ref {
 
     /// Logits after every token of `toks`, computed with a growing K/V history.
     fn logits(&self, toks: &[u32]) -> Vec<Vec<f64>> {
+        let act = |v: &[f64]| {
+            if self.q8_act {
+                q8_0_activation(v)
+            } else {
+                v.to_vec()
+            }
+        };
         let (e, hd, nh, nkv) = (self.e, self.hd, self.nh, self.nkv);
         let group = nh / nkv;
         let mut kh: Vec<Vec<Vec<f64>>> = vec![Vec::new(); self.layers.len()];
@@ -163,9 +196,9 @@ impl Ref {
             for (il, l) in self.layers.iter().enumerate() {
                 // attention: norm, projections, per-head QK-norm, NEOX RoPE
                 let h = rms(&x, &l.attn_norm, self.eps);
-                let mut q = mv(&l.wq, nh * hd, e, &h);
-                let mut k = mv(&l.wk, nkv * hd, e, &h);
-                let v = mv(&l.wv, nkv * hd, e, &h);
+                let mut q = mv(&l.wq, nh * hd, e, &act(&h));
+                let mut k = mv(&l.wk, nkv * hd, e, &act(&h));
+                let v = mv(&l.wv, nkv * hd, e, &act(&h));
                 for head in q.chunks_exact_mut(hd) {
                     head.copy_from_slice(&rms(head, &l.qn, self.eps));
                 }
@@ -195,7 +228,7 @@ impl Ref {
                         }
                     }
                 }
-                let a = mv(&l.wo, e, nh * hd, &att);
+                let a = mv(&l.wo, e, nh * hd, &act(&att));
                 let y: Vec<f64> = a.iter().zip(&x).map(|(p, q)| p + q).collect();
                 // MoE: softmax over all experts, top-k by probability, weights renormalised; no shared expert
                 let g = rms(&y, &l.ffn_norm, self.eps);
@@ -210,10 +243,10 @@ impl Ref {
                     let gw = &l.gate[ex * self.nff * e..(ex + 1) * self.nff * e];
                     let uw = &l.up[ex * self.nff * e..(ex + 1) * self.nff * e];
                     let dw = &l.down[ex * e * self.nff..(ex + 1) * e * self.nff];
-                    let gv = mv(gw, self.nff, e, &g);
-                    let uv = mv(uw, self.nff, e, &g);
+                    let gv = mv(gw, self.nff, e, &act(&g));
+                    let uv = mv(uw, self.nff, e, &act(&g));
                     let s: Vec<f64> = gv.iter().zip(&uv).map(|(a, b)| silu(*a) * b).collect();
-                    let d = mv(dw, e, self.nff, &s);
+                    let d = mv(dw, e, self.nff, &act(&s));
                     for (mi, di) in m.iter_mut().zip(&d) {
                         *mi += w * di;
                     }
@@ -221,7 +254,7 @@ impl Ref {
                 x = m.iter().zip(&y).map(|(p, q)| p + q).collect();
             }
             let z = rms(&x, &self.out_norm, self.eps);
-            out.push(mv(&self.out, self.vocab, e, &z));
+            out.push(mv(&self.out, self.vocab, e, &act(&z)));
         }
         out
     }
@@ -291,12 +324,11 @@ fn tied_model_matches_the_f64_reference_at_every_position() {
 // covers S17b-R008
 #[test]
 fn quantised_model_stays_close_to_the_reference_and_keeps_the_greedy_token() {
-    // The integer kernels quantise the activations (Q8_K / Q8_0), so the engine is not bit-exact to the f64 reference
-    // of the dequantised weights. A single Q8_0 matvec is within about 0.8% of that reference (worst of 64 rows,
-    // measured). Through three layers of quantised matmuls and the router the logits drift by a few per cent, so the
-    // drift is measured at 8.5% of the largest logit (worst position, this random model), so the bound is 10%: a guard
-    // against gross errors, not a precision claim. The greedy token may change only where the reference's top-two
-    // margin is inside twice that bound (random weights have near ties; the flip count is printed).
+    // The reference applies ggml's Q8_0 activation rule to the large products (`q8_0_activation`), as the engine's integer
+    // kernels do. Without that rule the f64 products of the dequantised weights differ by 8.5% of the largest logit on
+    // this seed (measured); with it the drift is 8.4e-8. The bound is a guard against gross errors, not a
+    // precision claim: 10% of the largest logit. The greedy token may change only where the reference's top-two margin
+    // is inside twice that bound (the flip count is printed).
     let bytes = common::tiny_qwen3moe_opts(
         55,
         &Qwen3Opts {

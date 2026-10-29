@@ -8,7 +8,7 @@ mod common;
 
 use common::MixtralOpts;
 use strata_engine::mixtral::Mixtral;
-use strata_gguf::{GgufSet, dequantize_row};
+use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 const TOL: f64 = 1e-4;
 const PROMPT: [u32; 9] = [5, 17, 3, 90, 41, 41, 8, 63, 2];
@@ -24,6 +24,27 @@ fn tensor(set: &GgufSet, name: &str) -> (Vec<f64>, Vec<u64>) {
     let mut out = vec![0f32; n];
     dequantize_row(info.ty, set.tensor_data(name).unwrap(), &mut out).unwrap();
     (out.into_iter().map(f64::from).collect(), info.dims.clone())
+}
+
+/// The Q8_0 activation rule of ggml's `vec_dot_type` for Q8_0 weights (S17d-R008; the same rule as
+/// `strata_engine::quant::quantize_q8_0`): each 32-block gets `d = amax/127`, `id = 1/d` and quants `round(x * id)`
+/// (half away from zero), the value is `f16(d) * q`. The products are then f64. The rounding decisions are made in f32 as
+/// the engine makes them; the rule itself is checked against llama.cpp by the Q8_0 oracle fixtures.
+fn q8_0_activation(x: &[f64]) -> Vec<f64> {
+    x.chunks(32)
+        .flat_map(|blk| {
+            let amax = blk.iter().fold(0f32, |m, &v| m.max((v as f32).abs()));
+            if amax == 0.0 {
+                return vec![0f64; blk.len()];
+            }
+            let d = amax / 127.0;
+            let id = 1.0 / d;
+            let d16 = f64::from(strata_gguf::f16_to_f32(strata_gguf::f32_to_f16(d)));
+            blk.iter()
+                .map(|&v| d16 * f64::from(((v as f32) * id).round()))
+                .collect::<Vec<f64>>()
+        })
+        .collect()
 }
 
 /// `y[r] = sum_j w[r*cols + j] x[j]` for a row-major `rows x cols` matrix.
@@ -69,6 +90,8 @@ fn rope(x: &mut [f64], hd: usize, pos: usize, base: f64) {
 
 /// The weights of the reference, in f64.
 struct Ref {
+    /// The weights are Q8_0, so the Q8_0 activation rule applies to the large products (see `q8_0_activation`).
+    q8_act: bool,
     e: usize,
     hd: usize,
     nh: usize,
@@ -142,6 +165,9 @@ impl Ref {
             })
             .collect();
         Self {
+            q8_act: set
+                .tensor_info("blk.0.attn_q.weight")
+                .is_some_and(|i| i.ty == GgmlType::Q8_0),
             e,
             hd: 16,
             nh: 4,
@@ -161,6 +187,13 @@ impl Ref {
 
     /// Logits after every token of `toks`, computed with a growing K/V history.
     fn logits(&self, toks: &[u32]) -> Vec<Vec<f64>> {
+        let act = |v: &[f64]| {
+            if self.q8_act {
+                q8_0_activation(v)
+            } else {
+                v.to_vec()
+            }
+        };
         let (e, hd, nh, nkv) = (self.e, self.hd, self.nh, self.nkv);
         let group = nh / nkv;
         let mut kh: Vec<Vec<Vec<f64>>> = vec![Vec::new(); self.layers.len()];
@@ -171,15 +204,15 @@ impl Ref {
             for (il, l) in self.layers.iter().enumerate() {
                 // attention: norm, projections with biases, NORM RoPE (no QK-norm)
                 let h = rms(&x, &l.attn_norm, self.eps);
-                let mut q = mv(&l.wq, nh * hd, e, &h);
+                let mut q = mv(&l.wq, nh * hd, e, &act(&h));
                 for (a, b) in q.iter_mut().zip(&l.bq) {
                     *a += b;
                 }
-                let mut k = mv(&l.wk, nkv * hd, e, &h);
+                let mut k = mv(&l.wk, nkv * hd, e, &act(&h));
                 for (a, b) in k.iter_mut().zip(&l.bk) {
                     *a += b;
                 }
-                let mut v = mv(&l.wv, nkv * hd, e, &h);
+                let mut v = mv(&l.wv, nkv * hd, e, &act(&h));
                 for (a, b) in v.iter_mut().zip(&l.bv) {
                     *a += b;
                 }
@@ -206,7 +239,7 @@ impl Ref {
                         }
                     }
                 }
-                let a = mv(&l.wo, e, nh * hd, &att);
+                let a = mv(&l.wo, e, nh * hd, &act(&att));
                 let y: Vec<f64> = a.iter().zip(&x).map(|(p, q)| p + q).collect();
                 // MoE: softmax over all experts, top-k by probability, the selected probabilities divided by their sum
                 let g = rms(&y, &l.ffn_norm, self.eps);
@@ -221,10 +254,10 @@ impl Ref {
                     let gw = &l.gate[ex * self.nff * e..(ex + 1) * self.nff * e];
                     let uw = &l.up[ex * self.nff * e..(ex + 1) * self.nff * e];
                     let dw = &l.down[ex * e * self.nff..(ex + 1) * e * self.nff];
-                    let gv = mv(gw, self.nff, e, &g);
-                    let uv = mv(uw, self.nff, e, &g);
+                    let gv = mv(gw, self.nff, e, &act(&g));
+                    let uv = mv(uw, self.nff, e, &act(&g));
                     let s: Vec<f64> = gv.iter().zip(&uv).map(|(a, b)| silu(*a) * b).collect();
-                    let d = mv(dw, e, self.nff, &s);
+                    let d = mv(dw, e, self.nff, &act(&s));
                     for (mi, di) in m.iter_mut().zip(&d) {
                         *mi += w * di;
                     }
@@ -232,7 +265,7 @@ impl Ref {
                 x = m.iter().zip(&y).map(|(p, q)| p + q).collect();
             }
             let z = rms(&x, &self.out_norm, self.eps);
-            out.push(mv(&self.out, self.vocab, e, &z));
+            out.push(mv(&self.out, self.vocab, e, &act(&z)));
         }
         out
     }
@@ -309,18 +342,14 @@ fn a_file_without_output_weight_uses_the_token_table_as_the_output_head() {
 }
 
 // covers S17d-R008
-// FINDING (not fixed): the full-model drift of the Q8_0 synthetic is 27% of the largest logit at the last
-// position (bound 10%), with 2 greedy flips in 9 positions. The kernels are not the cause of the scale: one Q8_0 matvec
-// is within 0.5% of its f64 dot product (see `q8_matvec_is_close_to_the_f64_dot_product` in tests/mixtral.rs), and the F32
-// engine on the same dequantised weights matches this reference to 1.3e-6. The likely cause is the discontinuous top-2
-// expert choice under kernel noise (unverified). Kept as an ignored test so the bound is not weakened; run with --ignored.
-#[ignore = "S17d-R008 finding: Q8_0 full-model drift 27% > 10% bound (spec S17d-U6); run with --ignored"]
+// Measured (spec S17d-U6, closed): without the Q8_0 activation rule this test's drift is 27% of the largest
+// logit on this seed; with it, 5.6e-8. The engine's logits are the oracle-checked ones (tests/mixtral_oracle.rs).
 #[test]
 fn quantised_model_stays_close_to_the_reference_and_keeps_the_greedy_token() {
-    // The integer kernels quantise the activations (Q8_K / Q8_0), so the engine is not bit-exact to the f64 reference
-    // of the dequantised weights. The same bound as S17b-R008 applies: the drift is guarded at 10% of the largest logit
-    // (a guard against gross errors, not a precision claim). The greedy token may change only where the reference's
-    // top-two margin is inside twice that bound (the flip count is printed).
+    // The reference applies ggml's Q8_0 activation rule to the large products (`q8_0_activation`), as the engine's integer
+    // kernels do; without it the f64 product of the dequantised weights differs by 27% of the largest logit (measured).
+    // The bound is a guard against gross errors, not a precision claim: 10% of the largest logit. The greedy token may
+    // change only where the reference's top-two margin is inside twice that bound (the flip count is printed).
     let bytes = common::tiny_mixtral_opts(
         55,
         &MixtralOpts {

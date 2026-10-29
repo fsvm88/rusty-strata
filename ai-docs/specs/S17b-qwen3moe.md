@@ -127,11 +127,14 @@ rotation).
   a rejected token (bad id) leaves the state unchanged.
 - **S17b-R007 KV formats:** every `KvFormat` (F32, F16, Int8, Q4, K8V4) runs the graph with finite logits, is
   deterministic, and is chunk-invariant. The size of the error versus F32 is **not** measured here (unverified).
-- **S17b-R008 Quantised weights:** Q8_0 matrices and expert stacks run the same graph; the result stays within 10% of
-  the largest logit of each position of the f64 reference computed from the same dequantised weights, and the greedy
-  token changes only where the reference's top-two margin is inside twice that bound. The bound is **measured, not
-  derived**: a single Q8_0 matvec is within 0.8% of the reference (worst of 64 rows), and the whole model drifts by 8.5%
-  of the largest logit on the synthetic quantised file (one greedy flip in 9 positions, inside the margin).
+- **S17b-R008 Quantised weights:** Q8_0 matrices and expert stacks run the same graph, with ggml's Q8_0 activation rule
+  (`quantize_q8_0` in the engine; `q8_0_activation` in the reference). Three checks. (a) Kernel: a single Q8_0 matvec is within
+  0.8% of its f64 reference (worst of 64 rows, measured). (b) Oracle: the quantised synthetic (seed 55, committed fixture
+  `testdata/oracle/qwen3moe_synth_q8_f32.txt`) agrees with llama.cpp on the same bytes to 4.8e-7 absolute, top-1 at every position
+  (`tests/qwen3moe_oracle.rs::quantised_logits_match_the_llama_cpp_oracle`). (c) f64 reference with the Q8_0 activation rule: the
+  quantised model stays within 10% of the largest logit (measured 8.4e-8; without the rule 8.5%, the same finding as S17d-U6), with
+  greedy flips only inside the margin. **Met** on the committed seed. A seed sweep (not committed; seeds 1-12, 7 distinct models)
+  agrees with llama.cpp to under 1e-6 at every position.
 - **S17b-R009 Server:** `serve` (CPU engine) loads a `qwen3moe` file and generates greedy tokens equal to the
   engine's own greedy loop; `--mtp` is refused for this arch; slot save/restore is refused with a message (not
   implemented, see below); an unknown architecture is still refused with the supported list (S17-R001).
@@ -173,8 +176,10 @@ rotation).
 
 ## Test status
 - R001, R002, R003, R005, R006, R007, R008: `crates/strata-engine/tests/qwen3moe.rs` (9 tests, all pass).
-- R004, R008 (drift bound): `crates/strata-engine/tests/qwen3moe_reference.rs` (3 tests, all pass). Untied and tied
-  models agree with the f64 reference to about 1e-6 relative; the quantised model to 8.5% of the largest logit.
+- R004, R008(c): `crates/strata-engine/tests/qwen3moe_reference.rs` (3 tests, all pass). Untied and tied models agree with
+  the f64 reference to about 1e-6 relative. The quantised model agrees to 8.4e-8 of the largest logit with the Q8_0 activation
+  rule (8.5% without it).
+- R008(b): `tests/qwen3moe_oracle.rs::quantised_logits_match_the_llama_cpp_oracle` (passes, worst 4.8e-7 over 9 positions).
 - R009: `crates/strata-server/tests/qwen3moe.rs` (3 tests, pass): greedy tokens equal the engine loop; `--mtp`, slot
   save and slot restore are refused with a qwen3moe message.
 - R010: `tests/qwen3moe_oracle.rs` (1 test, passes): the GGUF bytes must match the fixture's SHA-256; logits within

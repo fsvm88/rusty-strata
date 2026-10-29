@@ -12,9 +12,21 @@ use strata_engine::mixtral::Mixtral;
 use strata_gguf::{GgufSet, Value};
 
 const ORACLE_SEED: u64 = 3;
+/// The seed of the Q8_0 oracle fixtures: the seed the quantised f64 reference tests use (`mixtral_reference.rs`), fixed
+/// before the oracle was run on it (S17d-R008).
+const Q8_SEED: u64 = 55;
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../testdata/oracle/mixtral_synth_f32.txt"
+);
+const FIXTURE_Q8: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testdata/oracle/mixtral_synth_q8_f32.txt"
+);
+/// The routed experts and their weights per layer and position (`tools/oracle/oracle_routing.c`).
+const ROUTES_Q8: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testdata/oracle/mixtral_synth_q8_routes.txt"
 );
 /// Absolute tolerance on every logit. The engine-vs-llama.cpp difference is measured in the fixture header; 1e-4 leaves
 /// room for other machines and SIMD paths.
@@ -24,12 +36,18 @@ const TOL: f32 = 1e-4;
 /// (`t0`..`t95`). llama.cpp refuses a GGUF without `tokenizer.ggml.*`; the engine ignores these keys. The tokenizer
 /// keys are part of the hashed bytes.
 fn oracle_gguf_bytes() -> Vec<u8> {
+    oracle_gguf_bytes_for(ORACLE_SEED, false)
+}
+
+/// [`oracle_gguf_bytes`] for any seed, F32 or Q8_0 weights (the tokenizer keys are the same).
+fn oracle_gguf_bytes_for(seed: u64, quantised: bool) -> Vec<u8> {
     let tokens = (0..common::N_VOCAB)
         .map(|i| Value::Str(format!("t{i}")))
         .collect();
     common::tiny_mixtral_opts(
-        ORACLE_SEED,
+        seed,
         &common::MixtralOpts {
+            quantised,
             meta: vec![
                 ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
                 ("tokenizer.ggml.pre".into(), Value::Str("default".into())),
@@ -156,5 +174,141 @@ fn logits_and_top1_match_the_llama_cpp_oracle() {
         "{} mismatches, first: {:?}",
         failures.len(),
         failures.first()
+    );
+}
+
+/// Regenerates the Q8_0 oracle input (seed [`Q8_SEED`]). See tools/oracle/README.md section 6.
+/// `STRATA_ORACLE_GGUF_OUT=/path/mx_q8.gguf cargo test -p strata-engine --test mixtral_oracle -- --exact write_oracle_gguf_q8 --ignored`.
+#[test]
+#[ignore = "writes the oracle input; see tools/oracle/README.md"]
+fn write_oracle_gguf_q8() {
+    let Some(out) = std::env::var_os("STRATA_ORACLE_GGUF_OUT") else {
+        eprintln!("SKIP: STRATA_ORACLE_GGUF_OUT not set (see tools/oracle/README.md)");
+        return;
+    };
+    std::fs::write(out, oracle_gguf_bytes_for(Q8_SEED, true)).unwrap();
+}
+
+/// Writes `bytes` to a temp file, runs `f` on the opened set, removes the file.
+fn with_temp_gguf<R>(bytes: &[u8], f: impl FnOnce(&GgufSet) -> R) -> R {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("strata-mxq8-{}-{n}.gguf", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let set = GgufSet::open(&path).unwrap();
+    let r = f(&set);
+    drop(set);
+    std::fs::remove_file(&path).unwrap();
+    r
+}
+
+// covers S17d-R008
+#[test]
+fn quantised_logits_match_the_llama_cpp_oracle() {
+    // Q8_0 weights (every large matrix and expert stack), Q8_0 activations as ggml applies them. The fixture was computed
+    // by llama.cpp on the same bytes; the engine matches it to about 5e-7 (measured, tools/oracle/README.md section 6).
+    let fx = Fixture::parse(&std::fs::read_to_string(FIXTURE_Q8).expect("oracle fixture"));
+    let bytes = oracle_gguf_bytes_for(Q8_SEED, true);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        fx.get("gguf_sha256"),
+        "the synthetic Q8_0 mixtral GGUF changed: regenerate testdata/oracle (tools/oracle/README.md)"
+    );
+    let tokens = fx.tokens();
+    assert_eq!(fx.rows.len(), tokens.len(), "one oracle row per token");
+    let (worst, failures) = with_temp_gguf(&bytes, |set| {
+        let m = Mixtral::load(set).unwrap();
+        let mut st = m.new_state_with(KvFormat::F32);
+        let mut worst = 0f32;
+        let mut failures = Vec::new();
+        for (pos, (&t, want)) in tokens.iter().zip(&fx.rows).enumerate() {
+            let got = m.forward(&mut st, t).unwrap();
+            for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                let err = (g - w).abs();
+                worst = worst.max(err);
+                if err > TOL {
+                    failures.push(format!(
+                        "position {pos}, logit {i}: engine {g}, llama.cpp {w}"
+                    ));
+                }
+            }
+            if argmax(&got) != argmax(want) {
+                failures.push(format!("position {pos}: top-1 differs"));
+            }
+        }
+        (worst, failures)
+    });
+    eprintln!("mixtral Q8_0 vs llama.cpp: worst absolute logit difference {worst:e}");
+    assert!(
+        failures.is_empty(),
+        "{} mismatches, first: {:?}",
+        failures.len(),
+        failures.first()
+    );
+}
+
+// covers S17d-R008
+#[test]
+fn quantised_routing_matches_the_llama_cpp_oracle() {
+    // For every layer and position the engine's selected experts are llama.cpp's (`ffn_moe_topk`), and their normalised
+    // weights agree (`ffn_moe_weights_norm`) to 1e-5 (measured 3e-7).
+    let fx = Fixture::parse(&std::fs::read_to_string(FIXTURE_Q8).expect("oracle fixture"));
+    let tokens = fx.tokens();
+    let routes = std::fs::read_to_string(ROUTES_Q8).expect("routing fixture");
+    let mut want = std::collections::HashMap::new();
+    for line in routes
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+    {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let (il, tok): (usize, usize) = (f[0].parse().unwrap(), f[1].parse().unwrap());
+        let ids: Vec<usize> = f[2..4].iter().map(|x| x.parse().unwrap()).collect();
+        let w: Vec<f32> = f[4..6].iter().map(|x| x.parse().unwrap()).collect();
+        want.insert((il, tok), (ids, w));
+    }
+    let layers = want.len() / tokens.len();
+    assert_eq!(
+        want.len(),
+        layers * tokens.len(),
+        "one routing record per layer and position"
+    );
+    let bytes = oracle_gguf_bytes_for(Q8_SEED, true);
+    let mut checked = 0;
+    with_temp_gguf(&bytes, |set| {
+        let m = Mixtral::load(set).unwrap();
+        let mut st = m.new_state_with(KvFormat::F32);
+        for (pos, &t) in tokens.iter().enumerate() {
+            let mut got = Vec::new();
+            m.forward_traced(&mut st, t, &mut |il, sel, w| {
+                got.push((il, sel.to_vec(), w.to_vec()))
+            })
+            .unwrap();
+            assert_eq!(got.len(), layers, "one routing record per layer");
+            for (il, sel, w) in got {
+                let (ids, ww) = &want[&(il, pos)];
+                let mut a = sel.clone();
+                a.sort_unstable();
+                let mut b = ids.clone();
+                b.sort_unstable();
+                assert_eq!(
+                    a, b,
+                    "layer {il}, position {pos}: experts differ from llama.cpp"
+                );
+                for (e, wt) in sel.iter().zip(&w) {
+                    let j = ids.iter().position(|x| x == e).unwrap();
+                    assert!(
+                        (wt - ww[j]).abs() <= 1e-5,
+                        "layer {il}, position {pos}, expert {e}: weight {wt} vs llama.cpp {}",
+                        ww[j]
+                    );
+                }
+                checked += 1;
+            }
+        }
+    });
+    assert_eq!(
+        checked,
+        want.len(),
+        "every (layer, position) pair was compared"
     );
 }
