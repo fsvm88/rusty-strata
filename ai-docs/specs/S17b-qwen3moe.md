@@ -2,8 +2,8 @@
 
 Status: **drafted**, engine implemented and tested on synthetic fixtures (no real file was available).
 Implementation: `strata_engine::qwen3moe`. Parent: [S17](S17-multi-architecture.md) (R004, M3). Test status: R001-R009
-have tests (see Test plan); R010 was checked once by hand against llama.cpp: met at the R004 tolerance in the
-configuration with F32 KV cache and flash attention disabled, not met with llama.cpp's defaults (see U5).
+have tests (see Test plan). R010 is a committed oracle test against llama.cpp: met at 1e-4 absolute, top-1 at every
+position, in the configuration with F32 KV cache and flash attention disabled; not met with llama.cpp's defaults (see U5).
 
 ## Purpose
 Second family after `qwen35moe` and `qwen4exp` for the "any MoE" goal (ADR 0003 item 4). `qwen3moe` is the
@@ -135,10 +135,11 @@ rotation).
 - **S17b-R009 Server:** `serve` (CPU engine) loads a `qwen3moe` file and generates greedy tokens equal to the
   engine's own greedy loop; `--mtp` is refused for this arch; slot save/restore is refused with a message (not
   implemented, see below); an unknown architecture is still refused with the supported list (S17-R001).
-- **S17b-R010 Oracle (llama.cpp):** logits of the synthetic model from `libllama` (CPU, the fork in the scratch build)
-  agree with this engine within the tolerance of R004, in a configuration where both sides use full-precision KV and
-  no flash attention. **Status: met in that configuration (manual run, no committed test); not met with llama.cpp's
-  default configuration (U5).**
+- **S17b-R010 Oracle (llama.cpp):** logits of the synthetic model from `libllama` (CPU, the fork built from a copy,
+  `tools/oracle/`) agree with this engine within 1e-4 absolute, and the top-1 token agrees at every position, in a
+  configuration where both sides use full-precision KV and no flash attention. **Status: met (committed test
+  `tests/qwen3moe_oracle.rs`, fixture `testdata/oracle/qwen3moe_synth_f32.txt` with provenance, worst
+  difference 1.5e-6); not met with llama.cpp's default configuration (U5).**
 
 ## Test plan
 - Synthetic tiny model (`tests/common/mod.rs::tiny_qwen3moe_*`, F32; Q8_0 variant for R008): 3 layers, `n_embd=64`,
@@ -148,7 +149,7 @@ rotation).
   dequantiser with the engine.
 - R005-R008: `tests/qwen3moe.rs`.
 - R009: `crates/strata-server/tests/qwen3moe.rs` (tokenizer keys added through the fixture's `extra` hook).
-- R010: see status.
+- R010: `crates/strata-engine/tests/qwen3moe_oracle.rs` (committed llama.cpp output; regeneration in `tools/oracle/README.md`).
 
 ## Unverified items (honest list)
 - **U1** ggml `argsort_top_k` tie order: this engine breaks ties by lower index. Ties need exactly equal f32 probabilities,
@@ -176,9 +177,9 @@ rotation).
   models agree with the f64 reference to about 1e-6 relative; the quantised model to 8.5% of the largest logit.
 - R009: `crates/strata-server/tests/qwen3moe.rs` (3 tests, pass): greedy tokens equal the engine loop; `--mtp`, slot
   save and slot restore are refused with a qwen3moe message.
-- R010: one manual run, not a committed test (the C harness and the scratch build live outside the repo; ADR 0005's
-  provenance and fixture rules were not applied to it). Met in the F32-KV, no-flash-attention configuration (U5).
-  Coverage in the xtask report stays at 9 of 10 for S17b.
+- R010: `tests/qwen3moe_oracle.rs` (1 test, passes): the GGUF bytes must match the fixture's SHA-256; logits within
+  1e-4 absolute of the committed llama.cpp output at all 9 positions; top-1 equal at every position. Met in the
+  F32-KV, no-flash-attention configuration (U5). Coverage in the xtask report: 10 of 10 for S17b.
 - Not run: any real `qwen3moe` file (none on this machine; U2). No speed numbers (U6).
 
 ## Open questions

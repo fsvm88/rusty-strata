@@ -10,6 +10,9 @@ Shipped code is Rust only; these are Python because the oracles (ggml, upstream 
 - `oracle/tokcmp.py LLAMA_TOKENIZE_BIN` — compares upstream `tools/strata_tokenizer.py` with the llama.cpp fork's `llama-tokenize` on a corpus (S02: 39 strings, 0 diffs). Needs the oracle build below.
 
 ## Oracle build (CPU, scratch; verified)
+
+The qwen3moe harness (`tools/oracle/oracle_qwen3moe.c`, see `tools/oracle/README.md`) uses the same copy-and-build layout with the `llama` target only.
+
 ```
 cp -r /var/lib/strata/strata/third_party/llama.cpp $SCRATCH/oracle/src
 cmake -S $SCRATCH/oracle/src -B $SCRATCH/oracle/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON \
