@@ -8,6 +8,8 @@ The model has 48 x 512 = 24,576 experts (~64 GiB of weights in the target pack) 
 ## Sources studied
 `docs/HOW_IT_WORKS.md`, `include/strata/core/expert_cache.hpp` (header), `tools/make_profile.py` (header + `read_profile/write_profile/read_trace`), real profile `data/expert-profile.bin` (196,632 bytes, parsed), `docs/{VRAM_ELASTIC,DISJOINT_EXPERT_CACHE,BATCHED_DMA}.md` (heads), config `strata-swift-iq2_xs.json`, upstream `--expert-cache auto --expert-profile ... --vram-reserve-mib 2900`. Not read: `expert_cache.cpp`, `expert_source.cpp`, `peer_experts`, `remote_experts`, the adaptive tier (`--adapt-every`), CPU expert pool kernels.
 
+> **Experiment (no change made):** `madvise(MADV_RANDOM)` on the model mapping, to stop readahead around expert reads on the 68 GB Swift pack (62 GB RAM), made no measurable difference with a warm page cache (1.24 vs 1.23 tok/s, same 12-token run twice in a row). The cold-cache case could not be tested without root (`drop_caches`), so the question stays open; do not add the option without a cold measurement. Same run: decode on the Swift pack is ~1.2 tok/s after the dequantisation speedup (was 0.87).
+
 ## Tiers
 1. **VRAM expert cache**: S slots (each holds one expert's gate+up+down in the pack's native quant); `(layer, expert) -> slot | -1` residency table (`kNotResident = -1`); filled at start from the profile ranking until the VRAM budget (total VRAM − dense weights − KV − buffers − `vram_reserve_mib`) is used; adapts online (opt-in `--adapt-every`).
 2. **Pinned host RAM**: all experts (or, in "low-RAM" modes, only what GPU does not hold / mmap'd). The CPU computes experts that miss in VRAM **in place** from RAM, concurrently with the GPU.
