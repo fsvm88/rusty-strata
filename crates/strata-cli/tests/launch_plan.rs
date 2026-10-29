@@ -1,0 +1,155 @@
+//! S14-R001 (`launch --plan` changes nothing) and S14-R005 (context spellings, parallel, mtp), through the binary.
+#![allow(missing_docs)]
+
+use std::process::Command;
+
+use strata_cli::launch::parse_context;
+use strata_gguf::writer::{TensorSpec, write_gguf};
+use strata_gguf::{GgmlType, Value};
+
+fn tiny_model(dir: &std::path::Path) -> std::path::PathBuf {
+    let meta = vec![
+        (
+            "general.architecture".to_owned(),
+            Value::Str("qwen35moe".into()),
+        ),
+        ("general.name".to_owned(), Value::Str("tiny".into())),
+    ];
+    let ts = vec![TensorSpec {
+        name: "a".into(),
+        dims: vec![32],
+        ty: GgmlType::F32,
+        data: vec![0; 128],
+    }];
+    let p = dir.join("tiny.gguf");
+    std::fs::write(&p, write_gguf(&meta, &ts, 32)).unwrap();
+    p
+}
+
+fn launch(args: &[&str], state: &std::path::Path) -> (i32, String, String) {
+    let o = Command::new(env!("CARGO_BIN_EXE_strata"))
+        .arg("launch")
+        .args(args)
+        .arg("--state-dir")
+        .arg(state)
+        .output()
+        .unwrap();
+    (
+        o.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+// covers S14-R005
+#[test]
+fn context_accepts_tokens_and_ki_spellings() {
+    assert_eq!(parse_context("8192"), Ok(8192));
+    for (text, want) in [
+        ("32k", 32_768),
+        ("64K", 65_536),
+        ("128k", 131_072),
+        ("256k", 262_144),
+        (" 4k ", 4096),
+    ] {
+        assert_eq!(parse_context(text), Ok(want), "{text}");
+    }
+    for bad in [
+        "",
+        "0",
+        "0k",
+        "k",
+        "-1",
+        "1.5k",
+        "big",
+        "99999999999999999999",
+        "9999999999k",
+    ] {
+        assert!(parse_context(bad).is_err(), "{bad:?} must be refused");
+    }
+}
+
+// covers S14-R001
+// covers S14-R005
+#[test]
+fn plan_reports_the_choices_and_changes_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let model = tiny_model(d.path());
+    let state = d.path().join("state");
+    let m = model.to_str().unwrap();
+    let (code, out, err) = launch(
+        &[
+            "--model",
+            m,
+            "--plan",
+            "--output",
+            "json",
+            "--context",
+            "64k",
+            "--kv",
+            "int8",
+            "--lookup-draft",
+            "4",
+            "--port",
+            "18555",
+        ],
+        &state,
+    );
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["context"], 65_536);
+    assert_eq!(
+        (
+            v["kv"].as_str(),
+            v["lookup_draft"].as_u64(),
+            v["parallel"].as_u64()
+        ),
+        (Some("int8"), Some(4), Some(1))
+    );
+    assert_eq!(v["port"], 18_555);
+    assert_eq!(v["download_bytes"], 0);
+    assert_eq!(v["action"], "start");
+    // nothing was started, written or locked
+    assert!(
+        !state.exists() || std::fs::read_dir(&state).unwrap().count() == 0,
+        "state dir untouched"
+    );
+    assert_eq!(
+        std::fs::read_dir(d.path()).unwrap().count(),
+        1 + usize::from(state.exists()),
+        "no other files"
+    );
+    // the human form says the same things
+    let (code, out, _) = launch(&["--model", m, "--plan", "--context", "32k"], &state);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("context 32768")
+            && out.contains("kv f32")
+            && out.contains("parallel 1")
+            && out.contains("nothing is downloaded"),
+        "{out}"
+    );
+}
+
+// covers S14-R005
+#[test]
+fn unsupported_choices_are_usage_errors_that_say_why() {
+    let d = tempfile::tempdir().unwrap();
+    let model = tiny_model(d.path());
+    let m = model.to_str().unwrap();
+    for (extra, needle) in [
+        (&["--parallel", "2"][..], "one request at a time"),
+        (&["--parallel", "0"], "one request at a time"),
+        (&["--mtp", "on"], "not implemented"),
+        (&["--mtp", "maybe"], "expected on or off"),
+        (&["--context", "lots"], "not a number of tokens"),
+        (&["--context", "0"], "out of range"),
+    ] {
+        let mut args = vec!["--model", m, "--plan"];
+        args.extend(extra);
+        let (code, _, err) = launch(&args, &d.path().join("s"));
+        assert_eq!(code, 2, "{extra:?}: {err}");
+        assert!(err.contains(needle), "{extra:?}: {err}");
+    }
+}

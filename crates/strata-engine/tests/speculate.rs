@@ -59,6 +59,7 @@ fn the_most_recent_occurrence_wins_and_there_is_no_self_match() {
 const PROMPT: [u32; 9] = [5, 17, 3, 90, 41, 41, 8, 63, 2];
 
 // covers S06-R004
+// covers S07-R002
 #[test]
 fn rolling_back_and_replaying_equals_sequential_processing() {
     let path = common::tiny_model_file("spec", 3, false);

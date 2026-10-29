@@ -5,6 +5,24 @@ use std::path::PathBuf;
 
 use crate::runstate::RunState;
 
+/// Parses a context length: a whole number of tokens, or a number of Ki tokens (`32k`, `64k`, `128K`).
+///
+/// # Errors
+/// A sentence saying what is accepted.
+pub fn parse_context(text: &str) -> Result<u64, String> {
+    let t = text.trim();
+    let (digits, mult) = match t.strip_suffix(['k', 'K']) {
+        Some(d) => (d, 1024u64),
+        None => (t, 1),
+    };
+    let n: u64 = digits
+        .parse()
+        .map_err(|_| format!("context {text:?} is not a number of tokens (use 8192 or 32k)"))?;
+    n.checked_mul(mult)
+        .filter(|&v| v > 0 && v <= 1 << 30)
+        .ok_or_else(|| format!("context {text:?} is out of range (1 token to 1Gi tokens)"))
+}
+
 /// Who may reach the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {

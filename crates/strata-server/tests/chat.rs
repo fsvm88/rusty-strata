@@ -504,6 +504,7 @@ async fn typed_special_tokens_stay_text() {
 }
 
 // covers S12a-R011
+// covers S12-R014
 #[tokio::test(flavor = "multi_thread")]
 async fn template_refusal_is_a_400_with_its_message() {
     let t = "{%- if not messages %}{{ raise_exception('No messages provided.') }}{% endif %}{% for m in messages %}{% if m.role == 'tool' %}{{ raise_exception('tools are not welcome') }}{% endif %}{{ m.content }}{% endfor %}";
@@ -520,6 +521,7 @@ async fn template_refusal_is_a_400_with_its_message() {
 
 // covers S12a-R012
 // covers S10-R007
+// covers S12-R017
 #[tokio::test(flavor = "multi_thread")]
 async fn one_generation_at_a_time() {
     let e = Arc::new(MockEngine::new(&["</think>0123456789"]).with_delay(Duration::from_millis(5)));
@@ -541,6 +543,7 @@ async fn one_generation_at_a_time() {
 }
 
 // covers S12a-R013
+// covers S12-R016
 #[tokio::test(flavor = "multi_thread")]
 async fn dropping_the_response_cancels_generation() {
     let long = format!("</think>{}", "x".repeat(2000));
@@ -576,6 +579,8 @@ async fn dropping_the_response_cancels_generation() {
 }
 
 // covers S12a-R014
+// covers S12-R010
+// covers S12-R014
 #[tokio::test(flavor = "multi_thread")]
 async fn api_key_is_enforced() {
     let e = Arc::new(MockEngine::new(&["</think>ok"]));

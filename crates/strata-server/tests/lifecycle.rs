@@ -92,6 +92,8 @@ async fn unload_and_load_endpoints() {
 }
 
 // covers S13-R005
+// covers S12-R017
+// covers S12-R014
 #[tokio::test(flavor = "multi_thread")]
 async fn unload_is_refused_while_a_request_runs() {
     let e = Arc::new(

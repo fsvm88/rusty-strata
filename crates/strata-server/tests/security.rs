@@ -347,6 +347,7 @@ async fn a_rebinding_host_is_refused_everywhere_unless_allowed_or_keyed() {
 }
 
 // covers S12h-R006
+// covers S12-R011
 #[tokio::test(flavor = "multi_thread")]
 async fn cross_site_pages_cannot_use_a_keyless_server() {
     let a = app(ServerConfig::default());
@@ -567,6 +568,7 @@ async fn control_endpoints_need_json_from_the_own_page() {
 }
 
 // covers S12h-R008
+// covers S12-R013
 #[tokio::test(flavor = "multi_thread")]
 async fn cors_headers_for_listed_origins_only() {
     let a = app(ServerConfig {

@@ -152,9 +152,15 @@ struct LaunchArgs {
     /// Port (default 8080).
     #[arg(long)]
     port: Option<u16>,
-    /// Context length in tokens (default 8192).
+    /// Context length: tokens (8192) or Ki tokens (32k, 64k, 128k, 256k). Default 8192.
     #[arg(long)]
-    context: Option<u64>,
+    context: Option<String>,
+    /// Requests served at once. This build runs one at a time, so only 1 is accepted.
+    #[arg(long, default_value_t = 1)]
+    parallel: u32,
+    /// MTP draft layer (`off`; `on` is refused until the layer is implemented).
+    #[arg(long, default_value = "off")]
+    mtp: String,
     /// `local` (default: this computer) or `lan` (the network; generates an API key).
     #[arg(long)]
     access: Option<String>,
@@ -605,10 +611,29 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         .map_err(|e| CliError::Usage(e.to_string()))?;
     let pv = preset.as_ref();
     let port = a.port.or_else(|| pv.and_then(|p| p.port)).unwrap_or(8080);
-    let context = a
-        .context
-        .or_else(|| pv.and_then(|p| p.context))
-        .unwrap_or(8192);
+    if a.parallel != 1 {
+        return Err(CliError::Usage(format!(
+            "--parallel {}: this build serves one request at a time (S12-R017); use --parallel 1",
+            a.parallel
+        )));
+    }
+    match a.mtp.as_str() {
+        "off" => {}
+        "on" => {
+            return Err(CliError::Usage(
+                "--mtp on: the MTP draft layer is not implemented (S06-R010); use --mtp off, or --lookup-draft N for prompt-lookup drafts".into(),
+            ));
+        }
+        other => {
+            return Err(CliError::Usage(format!(
+                "--mtp {other}: expected on or off"
+            )));
+        }
+    }
+    let context = match &a.context {
+        Some(c) => strata_cli::launch::parse_context(c).map_err(CliError::Usage)?,
+        None => pv.and_then(|p| p.context).unwrap_or(8192),
+    };
     let access_name = a
         .access
         .clone()
@@ -722,15 +747,17 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         };
         say(
             format!(
-                "model {}\ncontext {}\naccess {} ({}:{})\napi key {}\nwould: {what}\nnothing is downloaded",
+                "model {}\ncontext {}\nkv {}\nlookup draft {}\nparallel 1\nengine cpu (all layers on the CPU)\naccess {} ({}:{})\napi key {}\nwould: {what}\nnothing is downloaded",
                 model.display(),
                 context,
+                a.kv.as_deref().unwrap_or("f32"),
+                a.lookup_draft.unwrap_or(0),
                 access.name(),
                 net.host,
                 port,
                 if net.api_key.is_some() { "yes" } else { "no" }
             ),
-            serde_json::json!({"ok": true, "model": model, "context": context, "access": access.name(), "host": net.host, "port": port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
+            serde_json::json!({"ok": true, "model": model, "context": context, "kv": a.kv.as_deref().unwrap_or("f32"), "lookup_draft": a.lookup_draft.unwrap_or(0), "parallel": 1, "engine": "cpu", "access": access.name(), "host": net.host, "port": port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
         );
         return Ok(());
     }
