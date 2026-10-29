@@ -170,3 +170,26 @@ fn f16_kv_cache_changes_numbers_slightly() {
         assert!((num / den).sqrt() < 5e-2, "f16 KV must stay close to f32");
     });
 }
+
+// covers S17-R003
+#[test]
+fn bad_hyperparameters_are_errors_not_panics() {
+    with_model(false, |m| {
+        m.hp.validate().unwrap();
+        type Mutate = fn(&mut strata_engine::model::Hparams);
+        let cases: [(&str, Mutate); 6] = [
+            ("full_attention_interval", |h| h.full_attention_interval = 0),
+            ("head_count_kv", |h| h.n_head_kv = 0),
+            ("multiple of head_count_kv", |h| h.n_head_kv = h.n_head + 1),
+            ("exceeds expert_count", |h| h.n_expert_used = h.n_expert + 1),
+            ("rope.dimension_count", |h| h.n_rot = h.head_dim + 2),
+            ("positive and finite", |h| h.eps = f32::NAN),
+        ];
+        for (needle, mutate) in cases {
+            let mut hp = m.hp.clone();
+            mutate(&mut hp);
+            let err = hp.validate().unwrap_err().to_string();
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
+    });
+}

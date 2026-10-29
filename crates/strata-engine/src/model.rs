@@ -38,6 +38,9 @@ pub enum ModelError {
     /// Lower-level GGUF error.
     #[error(transparent)]
     Gguf(#[from] GgufError),
+    /// A hyperparameter value that cannot describe a runnable model.
+    #[error("invalid hyperparameter: {0}")]
+    Hparam(String),
     /// Token id outside the vocabulary.
     #[error("token id {0} is outside the vocabulary")]
     BadToken(u32),
@@ -155,6 +158,55 @@ pub struct Qwen35Moe<'a> {
     layers: Vec<Layer<'a>>,
 }
 
+impl Hparams {
+    /// Rejects values that would divide by zero or index out of range later (spec S17-R003).
+    ///
+    /// # Errors
+    /// [`ModelError::Hparam`] naming the first offending field.
+    pub fn validate(&self) -> Result<(), ModelError> {
+        let bad = |m: &str| Err(ModelError::Hparam(m.to_owned()));
+        let positive = [
+            ("block_count", self.n_layer),
+            ("embedding_length", self.n_embd),
+            ("attention.head_count", self.n_head),
+            ("attention.head_count_kv", self.n_head_kv),
+            ("attention.key_length", self.head_dim),
+            ("expert_count", self.n_expert),
+            ("expert_used_count", self.n_expert_used),
+            ("expert_feed_forward_length", self.n_ff_exp),
+            ("full_attention_interval", self.full_attention_interval),
+            ("ssm.conv_kernel", self.linear.conv_kernel),
+            ("ssm.state_size", self.linear.head_dim),
+            ("ssm.group_count", self.linear.n_k_heads),
+            ("ssm.time_step_rank", self.linear.n_v_heads),
+            ("vocabulary size", self.n_vocab),
+        ];
+        if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
+            return Err(ModelError::Hparam(format!("{name} is zero")));
+        }
+        if !self.n_head.is_multiple_of(self.n_head_kv) {
+            return bad("attention.head_count is not a multiple of head_count_kv");
+        }
+        if self.n_expert_used > self.n_expert {
+            return bad("expert_used_count exceeds expert_count");
+        }
+        if self.n_rot > self.head_dim || !self.n_rot.is_multiple_of(2) {
+            return bad("rope.dimension_count must be even and at most key_length");
+        }
+        if !self.linear.n_v_heads.is_multiple_of(self.linear.n_k_heads) {
+            return bad("ssm.time_step_rank is not a multiple of ssm.group_count");
+        }
+        if !(self.eps.is_finite()
+            && self.eps > 0.0
+            && self.rope_base.is_finite()
+            && self.rope_base > 0.0)
+        {
+            return bad("rms epsilon and rope base must be positive and finite");
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn key_u(set: &GgufSet, k: &str) -> Result<usize, ModelError> {
     set.get_u64(k)
         .map(|v| v as usize)
@@ -269,6 +321,7 @@ impl<'a> Qwen35Moe<'a> {
             linear,
             n_vocab: tok.dims[1] as usize,
         };
+        hp.validate()?;
         let tok_embd = matrix(set, "token_embd.weight", n_embd, hp.n_vocab)?;
         let output = if set.tensor_info("output.weight").is_some() {
             matrix(set, "output.weight", n_embd, hp.n_vocab)?

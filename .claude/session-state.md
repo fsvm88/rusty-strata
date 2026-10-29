@@ -10,3 +10,5 @@ Updated, goal mode (spec -> tests -> code, autonomous).
 
 
 Last session end: committed everything, machine shut down on user request. Resume with: `scripts/ci.sh`, then open items: S12e structured output, S12g MCP, S13 failed-engine restart + reasoning settings, S14 --set/connect/models import --plan/kv-parallel-mtp flags, S16 downloads, S17 R002-R007, qwen4exp batch prefill/QSA, KV formats, expert offload, GPU spike.
+
+ (goal resumed): added Hparams::validate for qwen35moe (S17-R003 partial), CI green. Still TODO: slot save/restore real-model run, validate for model4, then open items above.
