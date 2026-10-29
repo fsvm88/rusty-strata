@@ -1,6 +1,6 @@
 # S13: Configuration, run-config, model lifecycle
 
-Status: **config part implemented** (`crates/strata-config`: typed TOML, validation table, comment-preserving atomic edit with `.bak`, key-permission warning, `api_key_env`, sampling precedence; R001/R003/R004/R008/R009 tested). `strata serve --config` consumes model path/name/context/host/port/api key only. **Not yet:** `GET/POST /config` HTTP endpoints, aliases/sampling/reasoning/lifecycle settings are parsed but not consumed by the server, R002 import, R005 lifecycle, R006 before_load, R007 env registry. Crate: `strata-config`.
+Status: **config part implemented** (`crates/strata-config`: typed TOML, validation table, comment-preserving atomic edit with `.bak`, key-permission warning, `api_key_env`, sampling precedence; R001/R003/R004/R008/R009 tested). `strata serve --config` consumes model path/name/context/host/port/api key, `sampling.*` defaults (all three APIs), `model.aliases` (listed by /v1/models) and `reasoning.fit_max_tokens` (tests/settings.rs). **Not yet:** `GET/POST /config` HTTP endpoints, reasoning budget/anthropic_thinking/effort_position and lifecycle settings are parsed but not consumed by the server, R002 import, R005 lifecycle, R006 before_load, R007 env registry. Crate: `strata-config`.
 
 ## Purpose
 One typed configuration for server+engine (replacing upstream's JSON "run config" that carries raw engine CLI args), with validation, safe editing, and the lazy-load/idle-unload lifecycle.

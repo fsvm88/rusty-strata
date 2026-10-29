@@ -303,6 +303,7 @@ async fn status_and_authorization() {
         e,
         ServerConfig {
             api_key: Some("k".into()),
+            ..ServerConfig::default()
         },
     );
     for path in ["/metrics", "/status", "/props", "/slots"] {

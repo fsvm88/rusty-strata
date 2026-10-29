@@ -387,6 +387,7 @@ async fn auth_headers() {
         e,
         ServerConfig {
             api_key: Some("k".into()),
+            ..ServerConfig::default()
         },
     );
     assert_eq!(

@@ -256,7 +256,25 @@ fn serve(
             "warning: serving on {host} without an API key: anyone who can reach the port can use the model"
         );
     }
-    let app = strata_server::router(engine, strata_server::ServerConfig { api_key });
+    let mut server_cfg = strata_server::ServerConfig {
+        api_key,
+        ..strata_server::ServerConfig::default()
+    };
+    if let Some(c) = cfg {
+        let s = &c.sampling;
+        server_cfg.sampling = strata_server::SamplingDefaults {
+            temperature: s.temperature,
+            top_p: s.top_p,
+            top_k: s.top_k,
+            min_p: s.min_p,
+            presence_penalty: s.presence_penalty,
+            frequency_penalty: s.frequency_penalty,
+            seed: s.seed,
+        };
+        server_cfg.aliases.clone_from(&c.model.aliases);
+        server_cfg.fit_max_tokens = c.reasoning.fit_max_tokens;
+    }
+    let app = strata_server::router(engine, server_cfg);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

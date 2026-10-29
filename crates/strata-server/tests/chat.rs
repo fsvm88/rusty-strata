@@ -18,6 +18,7 @@ fn app(engine: Arc<MockEngine>, key: Option<&str>) -> Router {
         engine,
         ServerConfig {
             api_key: key.map(str::to_owned),
+            ..ServerConfig::default()
         },
     )
 }

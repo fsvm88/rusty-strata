@@ -40,6 +40,52 @@ use crate::toolcall::{ToolEvent, ToolParser};
 pub struct ServerConfig {
     /// Require this key (`Authorization: Bearer` or `x-api-key`).
     pub api_key: Option<String>,
+    /// Sampling values for requests that send none (spec S13-R009).
+    pub sampling: SamplingDefaults,
+    /// Other model names `/v1/models` lists.
+    pub aliases: Vec<String>,
+    /// Shorten a `max_tokens` that does not fit the context instead of answering 400.
+    pub fit_max_tokens: bool,
+}
+
+/// Config-level sampling defaults; `None` = leave the built-in default.
+#[derive(Clone, Debug, Default)]
+pub struct SamplingDefaults {
+    /// Temperature.
+    pub temperature: Option<f64>,
+    /// Top-p.
+    pub top_p: Option<f64>,
+    /// Top-k.
+    pub top_k: Option<i64>,
+    /// Min-p.
+    pub min_p: Option<f64>,
+    /// Presence penalty.
+    pub presence_penalty: Option<f64>,
+    /// Frequency penalty.
+    pub frequency_penalty: Option<f64>,
+    /// Seed.
+    pub seed: Option<u64>,
+}
+
+impl SamplingDefaults {
+    /// Inserts each default the request body does not set.
+    fn fill(&self, body: &mut Value) {
+        let Some(o) = body.as_object_mut() else {
+            return;
+        };
+        let mut put = |k: &str, v: Option<Value>| {
+            if let Some(v) = v.filter(|_| o.get(k).is_none_or(Value::is_null)) {
+                o.insert(k.to_owned(), v);
+            }
+        };
+        put("temperature", self.temperature.map(Value::from));
+        put("top_p", self.top_p.map(Value::from));
+        put("top_k", self.top_k.map(Value::from));
+        put("min_p", self.min_p.map(Value::from));
+        put("presence_penalty", self.presence_penalty.map(Value::from));
+        put("frequency_penalty", self.frequency_penalty.map(Value::from));
+        put("seed", self.seed.map(Value::from));
+    }
 }
 
 struct AppState {
@@ -129,12 +175,23 @@ async fn health(State(s): State<Shared>) -> Response {
 
 async fn models(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
     authorized(&headers, &s)?;
-    Ok(axum::Json(json!({"object": "list", "data": [{
-        "id": s.engine.model_name(), "object": "model", "status": {"value": "loaded"},
-        "meta": {"n_ctx": s.engine.max_context()},
-        "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}
-    }]}))
-    .into_response())
+    let mut names = vec![s.engine.model_name()];
+    for a in &s.config.aliases {
+        if !names.contains(&a.as_str()) {
+            names.push(a);
+        }
+    }
+    let data: Vec<Value> = names
+        .into_iter()
+        .map(|id| {
+            json!({
+                "id": id, "object": "model", "status": {"value": "loaded"},
+                "meta": {"n_ctx": s.engine.max_context()},
+                "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}
+            })
+        })
+        .collect();
+    Ok(axum::Json(json!({"object": "list", "data": data})).into_response())
 }
 
 /// What the worker sends back.
@@ -160,13 +217,16 @@ pub(crate) struct Prepared {
     pub(crate) req: ChatRequest,
 }
 
-fn prepare(engine: &dyn Engine, body: &Value) -> Result<Prepared, ApiError> {
-    prepare_request(engine, parse_chat_request(body)?)
+fn prepare(engine: &dyn Engine, config: &ServerConfig, body: &Value) -> Result<Prepared, ApiError> {
+    let mut body = body.clone();
+    config.sampling.fill(&mut body);
+    prepare_request(engine, config.fit_max_tokens, parse_chat_request(&body)?)
 }
 
 /// Renders the template, protects typed special tokens, tokenizes and checks the budget (spec S12 pipeline steps 4-5).
 pub(crate) fn prepare_request(
     engine: &dyn Engine,
+    fit_max_tokens: bool,
     mut req: ChatRequest,
 ) -> Result<Prepared, ApiError> {
     let tok = engine.tokenizer();
@@ -201,6 +261,7 @@ pub(crate) fn prepare_request(
     }
     let room = ctx_len - ids.len();
     let max_new = match req.max_new {
+        Some(n) if n > room && fit_max_tokens => room,
         Some(n) if n > room => {
             return Err(ApiError::invalid(format!(
                 "the prompt ({} tokens) plus max_tokens ({n}) exceeds the context ({ctx_len})",
@@ -410,7 +471,7 @@ async fn chat_completions(
     let body: Value = serde_json::from_slice(&body)
         .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
     let engine = s.engine.clone();
-    let prepared = tokio::task::block_in_place(|| prepare(engine.as_ref(), &body))?;
+    let prepared = tokio::task::block_in_place(|| prepare(engine.as_ref(), &s.config, &body))?;
     let stream = prepared.req.stream;
     let model = s.engine.model_name().to_owned();
     let (id, created) = (
@@ -540,7 +601,10 @@ async fn messages(
         .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
     let engine = s.engine.clone();
     let prepared = tokio::task::block_in_place(|| {
-        anthropic::parse_messages_request(&body).and_then(|r| prepare_request(engine.as_ref(), r))
+        let mut body = body;
+        s.config.sampling.fill(&mut body);
+        anthropic::parse_messages_request(&body)
+            .and_then(|r| prepare_request(engine.as_ref(), s.config.fit_max_tokens, r))
     })?;
     let stream = prepared.req.stream;
     let prompt_tokens = prepared.ids.len();
@@ -597,7 +661,11 @@ async fn count_tokens(
     let n = tokio::task::block_in_place(|| -> Result<usize, ApiError> {
         let mut req = anthropic::parse_messages_request(&body)?;
         req.max_new = None;
-        Ok(prepare_request(engine.as_ref(), req)?.ids.len())
+        Ok(
+            prepare_request(engine.as_ref(), s.config.fit_max_tokens, req)?
+                .ids
+                .len(),
+        )
     })?;
     Ok(axum::Json(json!({"input_tokens": n})).into_response())
 }
@@ -736,8 +804,13 @@ async fn responses(
         .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
     let engine = s.engine.clone();
     let (parsed, prepared) = tokio::task::block_in_place(|| -> Result<_, responses::RespError> {
+        let mut body = body;
+        s.config.sampling.fill(&mut body);
         let (chat, parsed) = responses::parse_request(&body)?;
-        Ok((parsed, prepare_request(engine.as_ref(), chat)?))
+        Ok((
+            parsed,
+            prepare_request(engine.as_ref(), s.config.fit_max_tokens, chat)?,
+        ))
     })?;
     let stream = prepared.req.stream;
     let created = SystemTime::now()
