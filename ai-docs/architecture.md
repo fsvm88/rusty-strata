@@ -26,6 +26,7 @@ Cargo workspace, crates added only when a phase touches them (no empty crates):
 - `strata-tok`: tokenizer + chat template (minijinja)
 - `strata-engine`: model graph, KV/DeltaNet state, expert cache, sampling, MTP draft layer (`mtp`, the `Drafter` for speculative decoding); backend trait
 - `strata-backend-cpu`, `strata-backend-hip` (FFI to HIP runtime): kernels behind the backend trait
+- `strata-gpu` (**optional, spike, built**, ADR 0009): wgpu/WGSL compute kernels (Q8_0 and IQ2_S matvec, gated delta-net step) with Rust host code. No other crate depends on it; no model integration. Tests skip without a Vulkan adapter.
 - `strata-server`: axum, OpenAI + Anthropic + Responses APIs, SSE, slots, Prometheus
 - `strata-cli`: launch/status/stop/connect, later TUI (ratatui)
 - `strata-conformance`: harness replaying prompts against upstream and us, comparing logits/tokens

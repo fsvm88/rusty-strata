@@ -15,6 +15,13 @@ pub(crate) fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
+/// The IQ2_S grid: 1024 entries of 8 weight bytes each (little-endian: byte `j` is bits `8j..8j+8`). Exposed for the
+/// wgpu spike (`strata-gpu`, ADR 0009), which uploads the same table; the integer kernels here read it too.
+#[must_use]
+pub fn iq2s_grid() -> &'static [u64; 1024] {
+    &IQ2S_GRID
+}
+
 /// Is there an integer kernel for `ty` (Q8_K activations)?
 #[must_use]
 pub fn has_kernel(ty: GgmlType) -> bool {

@@ -31,6 +31,10 @@ Routing trace (`--dump-routing`): repeated records `i32 layer, i32 k, k × i32 e
 - **S08-R015 Failure modes are typed:** VRAM allocation failure => replan with fewer slots (log), not abort; pinned-memory failure => fall back to pageable with a warning; file read errors on mmap'd experts => request error, engine stays alive.
 - **S08-R016 `POST /v1/vram {reserve_mib}`** (VRAM elastic): shrink/grow the expert cache in segments (default 512 MiB, min 64) to leave VRAM for other programs; only the expert cache moves; replies per `docs/VRAM_ELASTIC.md` table; opt-in, NVIDIA-only upstream. **Deferred** (needs GPU backend first).
 
+## GPU spike notes (not placement)
+- The wgpu spike (ADR 0009, `crates/strata-gpu`) measured expert-sized matvecs only, weights from memory: 512x2048 Q8_0 (1.1 MB) takes 4.7 us of kernel time and 512x2048 IQ2_S (0.34 MB) 10 us, against about 80 us for one host round trip. A call-by-call device expert would be dominated by that round trip, which argues for one submission per token covering all of its experts (per op, a batch of expert-sized Q8_0 matvecs took 13.5 us, against 61 us on 32 CPU threads). Nothing in this spike is wired into placement, the residency table or the cache. R001, R011 and R012 are unchanged.
+- S08-R014 is not affected: the spike does not run experts on the GPU.
+
 ## Tests
 Profile read/write round trip and rejection cases (use the real shipped file as a fixture: size and arithmetic above); `plan()` property tests (monotone in budget, never exceeds budget, deterministic); placement-invariance test on the synthetic tiny model with randomised placements and a fake "device" that computes slightly differently (tolerance); residency-table race test with loom/stress.
 
