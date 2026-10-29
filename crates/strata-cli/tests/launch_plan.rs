@@ -90,6 +90,7 @@ fn plan_reports_the_choices_and_changes_nothing() {
             "int8",
             "--lookup-draft",
             "4",
+            "--gumbel",
             "--port",
             "18555",
         ],
@@ -107,6 +108,7 @@ fn plan_reports_the_choices_and_changes_nothing() {
         ),
         (Some("int8"), Some(4), Some(1))
     );
+    assert_eq!(v["gumbel"], true);
     assert_eq!(v["port"], 18_555);
     assert_eq!(v["download_bytes"], 0);
     assert_eq!(v["action"], "start");
@@ -126,6 +128,7 @@ fn plan_reports_the_choices_and_changes_nothing() {
     assert!(
         out.contains("context 32768")
             && out.contains("kv f32")
+            && out.contains("gumbel off")
             && out.contains("parallel 1")
             && out.contains("nothing is downloaded"),
         "{out}"

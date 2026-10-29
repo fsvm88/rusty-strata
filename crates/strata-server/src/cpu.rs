@@ -9,6 +9,7 @@ use strata_engine::attention::KvFormat;
 use strata_engine::model::{ModelError, Qwen35Moe, SeqState};
 use strata_engine::model4::{Qwen4Exp, SeqState4};
 use strata_engine::prefix_cache::PrefixCache;
+use strata_engine::sampler::SamplerParams;
 use strata_engine::slotfile::Slot;
 use strata_engine::speculate::{DecodeError, DecodeParams, Decoder, Ending, decode};
 use strata_gguf::{GgufError, GgufSet};
@@ -205,6 +206,8 @@ pub struct CpuEngine {
     kv: KvFormat,
     /// Longest prompt-lookup draft verified per step; 0 turns speculation off (spec S06).
     spec_draft: usize,
+    /// Draw sampled tokens by Gumbel-max (spec S05-R010); greedy decoding ignores it.
+    gumbel: bool,
     /// Prompt tokens per prefill pass (spec S09-R002).
     prefill_chunk: usize,
     /// Test seam run before each prefill pass (spec S09-R004/R006); `None` in production.
@@ -254,6 +257,7 @@ impl CpuEngine {
             turn: tok_turn,
             kv: KvFormat::default(),
             spec_draft: 0,
+            gumbel: false,
             prefill_chunk: DEFAULT_PREFILL_CHUNK,
             prefill_probe: None,
             last_reused: std::sync::atomic::AtomicUsize::new(0),
@@ -295,6 +299,14 @@ impl CpuEngine {
     #[must_use]
     pub fn with_speculation(mut self, n: usize) -> Self {
         self.spec_draft = n;
+        self
+    }
+
+    /// Draws sampled tokens by Gumbel-max instead of the Philox inverse-CDF (spec S05-R010) for every request. Greedy
+    /// decoding is unchanged.
+    #[must_use]
+    pub fn with_gumbel(mut self, on: bool) -> Self {
+        self.gumbel = on;
         self
     }
 
@@ -488,8 +500,12 @@ impl Engine for CpuEngine {
                 self.st.restore(ck);
             }
         }
+        let sampling = SamplerParams {
+            gumbel: self.gumbel,
+            ..req.sampling
+        };
         let params = DecodeParams {
-            sampling: &req.sampling,
+            sampling: &sampling,
             stop: &self.stop,
             max_new: req.max_new,
             max_draft: self.spec_draft,

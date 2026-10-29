@@ -126,6 +126,7 @@ pub(crate) static FIELDS: &[Field] = &[
         Kind::Num(-2.0, Some(2.0), false),
     ),
     f("sampling.seed", Kind::Int(0, None)),
+    f("sampling.gumbel", Kind::Bool),
     f("model.path", Kind::Text),
     f("model.name", Kind::Text),
     f("model.context", Kind::Int(1, None)),

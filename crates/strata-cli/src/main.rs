@@ -55,6 +55,10 @@ enum Cmd {
         /// Prompt tokens per prefill pass: a number, or `auto` (64). Same text for any value; speed and memory differ.
         #[arg(long)]
         prefill: Option<String>,
+        /// Draw sampled tokens by Gumbel-max (spec S05-R010) instead of the Philox draw. Greedy is unchanged.
+        /// Also STRATA_SPEC_GUMBEL=1 and config sampling.gumbel.
+        #[arg(long)]
+        gumbel: bool,
         /// Override a config setting for this run, e.g. `--set server.port=9000` (repeatable; not saved, and the
         /// settings page becomes read-only).
         #[arg(long = "set", value_name = "KEY=VALUE")]
@@ -221,6 +225,9 @@ struct LaunchArgs {
     /// Longest prompt-lookup draft verified per step (0 = off).
     #[arg(long)]
     lookup_draft: Option<usize>,
+    /// Draw sampled tokens by Gumbel-max (spec S05-R010). Greedy is unchanged.
+    #[arg(long)]
+    gumbel: bool,
     /// Override a config setting for this server, e.g. `--set server.slot_save_path=/tmp/slots` (repeatable).
     #[arg(long = "set", value_name = "KEY=VALUE")]
     sets: Vec<String>,
@@ -345,6 +352,7 @@ fn main() -> ExitCode {
             kv,
             prefill,
             lookup_draft,
+            gumbel,
             sets,
         } => serve(
             config.as_deref(),
@@ -357,6 +365,7 @@ fn main() -> ExitCode {
             kv.as_deref(),
             prefill.as_deref(),
             lookup_draft,
+            gumbel,
             &sets,
         ),
         Cmd::Launch(a) => launch(&a),
@@ -759,18 +768,19 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         };
         say(
             format!(
-                "model {}\ncontext {}\nkv {}\nprefill {}\nlookup draft {}\nparallel 1\nengine cpu (all layers on the CPU)\naccess {} ({}:{})\napi key {}\nwould: {what}\nnothing is downloaded",
+                "model {}\ncontext {}\nkv {}\nprefill {}\nlookup draft {}\ngumbel {}\nparallel 1\nengine cpu (all layers on the CPU)\naccess {} ({}:{})\napi key {}\nwould: {what}\nnothing is downloaded",
                 model.display(),
                 context,
                 a.kv.as_deref().unwrap_or("f32"),
                 a.prefill.as_deref().unwrap_or("auto"),
                 a.lookup_draft.unwrap_or(0),
+                if a.gumbel { "on" } else { "off" },
                 access.name(),
                 net.host,
                 port,
                 if net.api_key.is_some() { "yes" } else { "no" }
             ),
-            serde_json::json!({"ok": true, "model": model, "context": context, "kv": a.kv.as_deref().unwrap_or("f32"), "prefill": a.prefill.as_deref().unwrap_or("auto"), "lookup_draft": a.lookup_draft.unwrap_or(0), "parallel": 1, "engine": "cpu", "access": access.name(), "host": net.host, "port": port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
+            serde_json::json!({"ok": true, "model": model, "context": context, "kv": a.kv.as_deref().unwrap_or("f32"), "prefill": a.prefill.as_deref().unwrap_or("auto"), "lookup_draft": a.lookup_draft.unwrap_or(0), "gumbel": a.gumbel, "parallel": 1, "engine": "cpu", "access": access.name(), "host": net.host, "port": port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
         );
         return Ok(());
     }
@@ -814,6 +824,9 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     }
     if let Some(n) = a.lookup_draft {
         cmd.arg("--lookup-draft").arg(n.to_string());
+    }
+    if a.gumbel {
+        cmd.arg("--gumbel");
     }
     for s in &a.sets {
         cmd.arg("--set").arg(s);
@@ -1267,6 +1280,7 @@ fn serve(
     kv: Option<&str>,
     prefill: Option<&str>,
     lookup_draft: Option<usize>,
+    gumbel: bool,
     sets: &[String],
 ) -> Result<(), CliError> {
     init_logging();
@@ -1335,6 +1349,15 @@ fn serve(
         .transpose()
         .map_err(CliError::Usage)?
         .unwrap_or(strata_server::cpu::DEFAULT_PREFILL_CHUNK);
+    // command line > environment > config file > off (spec S05-R010)
+    let gumbel = if gumbel {
+        true
+    } else {
+        match strata_config::env::get("STRATA_SPEC_GUMBEL", &|n| std::env::var(n).ok())? {
+            Some(v) => strata_config::env::parse_switch("STRATA_SPEC_GUMBEL", &v)?,
+            None => cfg.is_some_and(|c| c.sampling.gumbel),
+        }
+    };
     let engine = strata_server::cpu::CpuEngine::open_lazy(path, &name, context)?
         .with_before_load(hook)
         .with_kv(kv)
@@ -1343,7 +1366,8 @@ fn serve(
             lookup_draft
                 .or_else(|| cfg.and_then(|c| c.model.lookup_draft).map(|n| n as usize))
                 .unwrap_or(0),
-        );
+        )
+        .with_gumbel(gumbel);
     if !lazy {
         strata_server::engine::Engine::load(&engine)
             .map_err(|e| CliError::Engine(e.to_string()))?;

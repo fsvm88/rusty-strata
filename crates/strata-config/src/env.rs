@@ -28,6 +28,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Log filter for `strata serve` (tracing syntax: `warn`, `debug`, `strata::request=debug,info`). Logs go to stderr; requests log ids, sizes and timings, never prompts or keys.",
     },
     EnvVar {
+        name: "STRATA_SPEC_GUMBEL",
+        default: "unset: the config file's sampling.gumbel decides (off by default)",
+        doc: "1 draws sampled tokens by Gumbel-max (spec S05-R010) instead of the Philox draw, 0 keeps the Philox draw; `serve --gumbel` overrides it. Greedy decoding ignores it.",
+    },
+    EnvVar {
         name: "STRATA_INSTALL_DIR",
         default: "the data directory's models folder",
         doc: "Directory `strata models list` searches exclusively when set.",
@@ -48,4 +53,18 @@ pub fn get(
         )));
     }
     Ok(lookup(name).filter(|v| !v.is_empty()))
+}
+
+/// Reads a `1` or `0` switch value, for a variable such as `STRATA_SPEC_GUMBEL`.
+///
+/// # Errors
+/// [`ConfigError::Invalid`] naming `name` for any other text.
+pub fn parse_switch(name: &str, text: &str) -> Result<bool, ConfigError> {
+    match text.trim() {
+        "1" => Ok(true),
+        "0" => Ok(false),
+        other => Err(ConfigError::Invalid(format!(
+            "{name}: expected 1 or 0, not {other:?}"
+        ))),
+    }
 }

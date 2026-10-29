@@ -157,6 +157,9 @@ pub struct SamplingCfg {
     pub frequency_penalty: Option<f64>,
     /// Fixed seed.
     pub seed: Option<u64>,
+    /// Draw sampled tokens by Gumbel-max instead of the Philox inverse-CDF (spec S05-R010). Greedy ignores it.
+    #[serde(default)]
+    pub gumbel: bool,
 }
 
 /// Sampling values a request carries (or a model's GGUF recommends); `None` = not given.

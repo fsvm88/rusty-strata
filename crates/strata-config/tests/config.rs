@@ -504,3 +504,40 @@ fn set_overrides_apply_in_memory_and_unknown_names_only_warn() {
     assert!(err.contains("server.port"), "{err}");
     assert!(strata_config::with_overrides("", &["noequals".to_owned()]).is_err());
 }
+
+// covers S05-R010
+#[test]
+fn sampling_gumbel_is_a_bool_that_defaults_to_false() {
+    assert!(!Config::from_toml("").unwrap().sampling.gumbel);
+    let off = Config::from_toml("[sampling]\ngumbel = false\n").unwrap();
+    assert!(!off.sampling.gumbel);
+    let on = Config::from_toml("[sampling]\ngumbel = true\n").unwrap();
+    assert!(on.sampling.gumbel);
+    for bad in [
+        "gumbel = \"yes\"",
+        "gumbel = \"true\"",
+        "gumbel = 1",
+        "gumbel = 0",
+    ] {
+        let toml = format!("[sampling]\n{bad}\n");
+        let e = Config::from_toml(&toml).expect_err(&toml).to_string();
+        assert!(e.contains("sampling.gumbel"), "{toml}: {e}");
+    }
+}
+
+// covers S05-R010
+#[test]
+fn strata_spec_gumbel_takes_one_or_zero_and_nothing_else() {
+    use strata_config::env::parse_switch;
+    assert!(parse_switch("STRATA_SPEC_GUMBEL", "1").unwrap());
+    assert!(!parse_switch("STRATA_SPEC_GUMBEL", " 0\n").unwrap());
+    for bad in ["", "yes", "true", "2", "on"] {
+        let e = parse_switch("STRATA_SPEC_GUMBEL", bad)
+            .expect_err(bad)
+            .to_string();
+        assert!(
+            e.contains("STRATA_SPEC_GUMBEL") && e.contains("1 or 0"),
+            "{bad:?}: {e}"
+        );
+    }
+}
