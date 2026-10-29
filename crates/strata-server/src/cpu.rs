@@ -208,6 +208,7 @@ impl Engine for CpuEngine {
                 });
             }
             logits = model.feed(&mut st, chunk).map_err(fail)?;
+            req.progress.fetch_add(1, Ordering::Relaxed);
         }
         let mut history: Vec<i32> = req.ids.iter().map(|&i| i as i32).collect();
         let mut produced = 0;
@@ -227,6 +228,7 @@ impl Engine for CpuEngine {
                 });
             }
             on_token(next);
+            req.progress.fetch_add(1, Ordering::Relaxed);
             produced += 1;
             history.push(next as i32);
             if produced < req.max_new {

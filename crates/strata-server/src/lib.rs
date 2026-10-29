@@ -48,6 +48,8 @@ pub struct ServerConfig {
     pub fit_max_tokens: bool,
     /// Unload the model after this long without requests.
     pub idle_unload: Option<std::time::Duration>,
+    /// End a request when the engine makes no progress for this long (`None`: wait forever).
+    pub engine_silence: Option<std::time::Duration>,
     /// The config file the `/config` endpoints edit (none: they answer 404).
     pub config_file: Option<Arc<std::sync::Mutex<strata_config::ConfigFile>>>,
 }
@@ -330,13 +332,44 @@ fn spawn_generation(
     guard: tokio::sync::OwnedMutexGuard<()>,
     ticket: Ticket,
     path: &'static str,
+    silence: Option<std::time::Duration>,
 ) -> mpsc::Receiver<Out> {
     let (tx, rx) = mpsc::channel::<Out>(64);
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
         let metrics = ticket.start();
         let mid = metrics.begin(path, p.ids.len());
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let silent = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        if let Some(limit) = silence.filter(|d| !d.is_zero()) {
+            let (cancel, progress, silent, done) = (
+                cancel.clone(),
+                progress.clone(),
+                silent.clone(),
+                done.clone(),
+            );
+            std::thread::spawn(move || {
+                let tick = (limit / 4).clamp(
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_secs(1),
+                );
+                let (mut seen, mut since) =
+                    (progress.load(Ordering::Relaxed), std::time::Instant::now());
+                while !done.load(Ordering::Relaxed) {
+                    std::thread::sleep(tick);
+                    let now = progress.load(Ordering::Relaxed);
+                    if now != seen {
+                        (seen, since) = (now, std::time::Instant::now());
+                    } else if since.elapsed() >= limit {
+                        silent.store(true, Ordering::Relaxed);
+                        cancel.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            });
+        }
         let tok = engine.tokenizer();
         let mut detok = tok.detokenizer();
         let mut think = ThinkSplitter::new(p.thinking);
@@ -347,6 +380,7 @@ fn spawn_generation(
             ids: p.ids,
             max_new: p.max_new,
             sampling: p.req.sampling,
+            progress: progress.clone(),
         };
         let mut calls = 0usize;
         // think pieces -> tool parser (content only) -> stop matcher (content only) -> channel
@@ -391,6 +425,16 @@ fn spawn_generation(
                 route(think.push(&text), &mut tools, &mut stops, &mut calls);
             }
         });
+        done.store(true, Ordering::Relaxed);
+        if silent.load(Ordering::Relaxed) {
+            let m = format!(
+                "the engine was silent for {:.0} s; the request was ended",
+                silence.map_or(0.0, |d| d.as_secs_f64())
+            );
+            metrics.end(mid, "error", 0, false);
+            let _ = tx.blocking_send(Out::Failed(m));
+            return;
+        }
         match result {
             Ok(stats) => {
                 let tail = detok.finish();
@@ -493,7 +537,14 @@ async fn chat_completions(
     );
     let ticket = Ticket::new(&s.metrics);
     let guard = s.fifo.clone().lock_owned().await;
-    let mut rx = spawn_generation(engine, prepared, guard, ticket, "/v1/chat/completions");
+    let mut rx = spawn_generation(
+        engine,
+        prepared,
+        guard,
+        ticket,
+        "/v1/chat/completions",
+        s.config.engine_silence,
+    );
     let chunk = move |delta: Value, finish: Value| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     if stream {
         let state = s.clone();
@@ -626,7 +677,14 @@ async fn messages(
     );
     let ticket = Ticket::new(&s.metrics);
     let guard = s.fifo.clone().lock_owned().await;
-    let rx = spawn_generation(engine, prepared, guard, ticket, "/v1/messages");
+    let rx = spawn_generation(
+        engine,
+        prepared,
+        guard,
+        ticket,
+        "/v1/messages",
+        s.config.engine_silence,
+    );
     let state = s.clone();
     let mut call_id = move || format!("call_{}", new_hex(&state, 24));
     let sse_event =
@@ -835,7 +893,14 @@ async fn responses(
     );
     let ticket = Ticket::new(&s.metrics);
     let guard = s.fifo.clone().lock_owned().await;
-    let mut rx = spawn_generation(engine, prepared, guard, ticket, "/v1/responses");
+    let mut rx = spawn_generation(
+        engine,
+        prepared,
+        guard,
+        ticket,
+        "/v1/responses",
+        s.config.engine_silence,
+    );
     let state = s.clone();
     let mut call_id = move || format!("call_{}", new_hex(&state, 24));
     let sse = |e: Value| {

@@ -159,3 +159,64 @@ async fn idle_unload_frees_the_model_only_when_nothing_runs() {
     );
     assert_eq!(e.loads.load(Ordering::SeqCst), 1);
 }
+
+fn chat_stream() -> Value {
+    json!({"messages": [{"role": "user", "content": "hi"}], "stream": true})
+}
+
+// covers S13-R005
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_engine_ends_the_request_and_the_server_recovers() {
+    let e = Arc::new(MockEngine::new(&["</think>one two three"]).with_stall_after(1));
+    let a = router(
+        e.clone(),
+        ServerConfig {
+            engine_silence: Some(Duration::from_millis(300)),
+            ..ServerConfig::default()
+        },
+    );
+    let t = std::time::Instant::now();
+    let (st, b) = post(&a, "/v1/chat/completions", &chat()).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert!(b.contains("silent"), "{b}");
+    assert!(t.elapsed() < Duration::from_secs(5));
+    // the stall was a one-off: the next request is served
+    let (st, b) = post(&a, "/v1/chat/completions", &chat()).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+}
+
+// covers S13-R005
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_engine_in_a_stream_ends_with_an_error_frame() {
+    let e = Arc::new(MockEngine::new(&["</think>one two three"]).with_stall_after(1));
+    let a = router(
+        e,
+        ServerConfig {
+            engine_silence: Some(Duration::from_millis(300)),
+            ..ServerConfig::default()
+        },
+    );
+    let (st, b) = post(&a, "/v1/chat/completions", &chat_stream()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        b.contains("silent") && b.trim_end().ends_with("data: [DONE]"),
+        "{b}"
+    );
+}
+
+// covers S13-R005
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_but_progressing_requests_are_not_cut() {
+    let e = Arc::new(
+        MockEngine::new(&["</think>a b c d e f g h"]).with_delay(Duration::from_millis(100)),
+    );
+    let a = router(
+        e,
+        ServerConfig {
+            engine_silence: Some(Duration::from_millis(400)),
+            ..ServerConfig::default()
+        },
+    );
+    let (st, b) = post(&a, "/v1/chat/completions", &chat()).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+}

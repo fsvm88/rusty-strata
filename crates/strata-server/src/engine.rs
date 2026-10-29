@@ -45,6 +45,9 @@ pub struct GenRequest {
     pub max_new: usize,
     /// Sampling parameters (temperature <= 0 = greedy).
     pub sampling: SamplerParams,
+    /// Bumped by the engine whenever it makes progress (a prompt chunk done, a token produced); the server's
+    /// watchdog treats a counter that stops moving as a silent engine (spec S13-R005 `engine_silence_s`).
+    pub progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// A model that can generate tokens. Implementations are blocking; the server runs them on a worker thread.
@@ -107,6 +110,7 @@ pub struct MockEngine {
     active: std::sync::atomic::AtomicUsize,
     loaded: AtomicBool,
     fail_load: AtomicBool,
+    stall_after: Mutex<Option<usize>>,
     /// How many times the weights were loaded.
     pub loads: std::sync::atomic::AtomicUsize,
 }
@@ -150,6 +154,7 @@ impl MockEngine {
             active: std::sync::atomic::AtomicUsize::new(0),
             loaded: AtomicBool::new(true),
             fail_load: AtomicBool::new(false),
+            stall_after: Mutex::new(None),
             loads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -168,6 +173,13 @@ impl MockEngine {
     #[must_use]
     pub fn unloaded(self) -> Self {
         self.loaded.store(false, Ordering::SeqCst);
+        self
+    }
+
+    /// The first generation stops producing after `n` tokens and hangs until cancelled (a stuck engine).
+    #[must_use]
+    pub fn with_stall_after(self, n: usize) -> Self {
+        *self.stall_after.lock().expect("lock") = Some(n);
         self
     }
 
@@ -283,7 +295,26 @@ impl MockEngine {
                     finish: Finish::Length,
                 });
             }
+            let stall = {
+                let mut g = self.stall_after.lock().expect("lock");
+                if *g == Some(produced) {
+                    g.take();
+                    true
+                } else {
+                    false
+                }
+            };
+            if stall {
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                return Ok(GenStats {
+                    completion_tokens: produced,
+                    finish: Finish::Cancelled,
+                });
+            }
             on_token(id);
+            req.progress.fetch_add(1, Ordering::Relaxed);
             produced += 1;
         }
         Ok(GenStats {

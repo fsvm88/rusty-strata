@@ -284,6 +284,7 @@ fn generate(
         ids: ids.clone(),
         max_new: n,
         sampling: params,
+        progress: Default::default(),
     };
     let cancel = AtomicBool::new(false);
     let mut produced = 0usize;
@@ -728,6 +729,7 @@ fn serve(
     }
     let mut server_cfg = strata_server::ServerConfig {
         api_key,
+        engine_silence: Some(std::time::Duration::from_secs(300)),
         ..strata_server::ServerConfig::default()
     };
     if let Some(c) = cfg {
@@ -743,6 +745,10 @@ fn serve(
         };
         server_cfg.aliases.clone_from(&c.model.aliases);
         server_cfg.fit_max_tokens = c.reasoning.fit_max_tokens;
+        if let Some(secs) = c.lifecycle.engine_silence_s {
+            server_cfg.engine_silence =
+                (secs > 0.0).then(|| std::time::Duration::from_secs_f64(secs));
+        }
         server_cfg.idle_unload = c
             .lifecycle
             .idle_unload_s
