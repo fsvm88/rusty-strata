@@ -509,6 +509,8 @@ impl Engine for CpuEngine {
         let cancelled = || GenStats {
             completion_tokens: 0,
             cached_tokens: 0,
+            draft_proposed: 0,
+            draft_accepted: 0,
             finish: Finish::Cancelled,
         };
         let cache = &weights.cache;
@@ -663,9 +665,17 @@ impl Engine for CpuEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             mtp.as_ref().map(MtpDrafter::stats);
+        let drafts = mtp.as_ref().map(MtpDrafter::stats).unwrap_or_default();
+        if mtp.is_some() {
+            tracing::info!(target: "strata::request", draft_proposed = drafts.proposed,
+                draft_accepted = drafts.accepted, draft_rounds = drafts.rounds,
+                draft_ms = (drafts.draft_ns as f64 / 1e6 * 10.0).round() / 10.0, "mtp draft time");
+        }
         Ok(GenStats {
             completion_tokens: produced,
             cached_tokens: start,
+            draft_proposed: drafts.proposed,
+            draft_accepted: drafts.accepted,
             finish: match ending {
                 Ending::Length => Finish::Length,
                 Ending::Stop => Finish::Stop,

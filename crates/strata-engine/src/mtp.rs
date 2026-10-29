@@ -176,6 +176,35 @@ pub struct MtpCell {
     pub logits: Vec<f32>,
 }
 
+/// Where the draft head comes from for a model (S17-R006): the MTP layer only where the GGUF carries one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftHeadReport {
+    /// The main GGUF is `qwen4exp` and has `mtp.*` tensors of its own.
+    pub embedded: bool,
+    /// A sibling draft file (`general.architecture == "qwen4exp-mtp"`) was given for a `qwen4exp` model.
+    pub sibling: bool,
+}
+
+impl DraftHeadReport {
+    /// Whether MTP drafting is possible at all. Without it, drafting is prompt lookup only (S17-R006).
+    #[must_use]
+    pub fn available(self) -> bool {
+        self.embedded || self.sibling
+    }
+}
+
+/// Reports whether `main` carries a draft head (S17-R006): tensors named `mtp.*` in a `qwen4exp` GGUF, or a sibling
+/// draft file for a `qwen4exp` model. Any other architecture has no draft head here. Binding (S06-R010) still checks
+/// the shapes of a head that is reported.
+#[must_use]
+pub fn draft_head_report(main: &GgufSet, sibling: Option<&GgufSet>) -> DraftHeadReport {
+    let qwen4 = main.get_str("general.architecture") == Some("qwen4exp");
+    let embedded = qwen4 && main.tensor_names().any(|n| n.starts_with("mtp."));
+    let sibling =
+        qwen4 && sibling.is_some_and(|s| s.get_str("general.architecture") == Some("qwen4exp-mtp"));
+    DraftHeadReport { embedded, sibling }
+}
+
 /// Counters of the draft rounds, for diagnostics and tests.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MtpStats {
@@ -185,6 +214,9 @@ pub struct MtpStats {
     pub proposed: usize,
     /// Drafts the decode loop kept (the sum of the `accepted` arguments of `on_round`).
     pub accepted: usize,
+    /// Wall time spent in the draft rounds ([`Drafter::propose`]), nanoseconds: catch-up, the chain, and the cache
+    /// trim. Not the verify window's time.
+    pub draft_ns: u64,
 }
 
 /// The draft layer bound to a loaded main model, with its KV cache of one cell per position.
@@ -231,7 +263,11 @@ impl Drafter for MtpDrafter<'_, '_> {
         if self.broken || max_draft == 0 {
             return Vec::new();
         }
-        match self.round(max_draft) {
+        let started = std::time::Instant::now();
+        let result = self.round(max_draft);
+        let spent = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.stats.draft_ns = self.stats.draft_ns.saturating_add(spent);
+        match result {
             Ok(drafts) => {
                 self.stats.proposed += drafts.len();
                 drafts

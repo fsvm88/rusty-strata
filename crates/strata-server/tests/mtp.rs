@@ -209,3 +209,39 @@ fn a_draft_file_that_does_not_bind_is_a_load_error_not_a_panic() {
     let _ = std::fs::remove_file(&main);
     let _ = std::fs::remove_file(&mtp);
 }
+
+// covers S06-R016
+#[test]
+fn generate_reports_the_drafts_it_proposed_and_kept() {
+    let main = main_fixture("stats");
+    let mtp = tiny_mtp_file("srv-stats", 6, &MtpFixture::default());
+    let req = |ids: Vec<u32>| GenRequest {
+        ids,
+        max_new: 16,
+        sampling: greedy(),
+        progress: Arc::new(AtomicU64::new(0)),
+        prefill: Arc::new(Prefill::default()),
+    };
+    let with = open(&main, 3).with_mtp(&mtp).unwrap();
+    let st = with
+        .generate(&req(prompt(4)), &AtomicBool::new(false), &mut |_| {})
+        .unwrap();
+    let s = with
+        .last_mtp
+        .lock()
+        .unwrap()
+        .expect("the MTP drafter was the draft source");
+    assert!(st.draft_proposed > 0, "non-vacuous: {st:?}");
+    assert_eq!(st.draft_proposed, s.proposed);
+    assert_eq!(st.draft_accepted, s.accepted);
+    assert!(st.draft_accepted <= st.draft_proposed);
+    assert!(s.draft_ns > 0, "the draft rounds were timed");
+
+    let plain = open(&main, 0);
+    let st0 = plain
+        .generate(&req(prompt(4)), &AtomicBool::new(false), &mut |_| {})
+        .unwrap();
+    assert_eq!((st0.draft_proposed, st0.draft_accepted), (0, 0));
+    let _ = std::fs::remove_file(&main);
+    let _ = std::fs::remove_file(&mtp);
+}

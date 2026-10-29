@@ -80,6 +80,10 @@ struct Totals {
     output_tokens: u64,
     prompt_ms: f64,
     decode_ms: f64,
+    /// Draft tokens offered by the MTP drafter (S06-R016).
+    draft_tokens: u64,
+    /// Draft tokens kept by the decode loop.
+    accepted_tokens: u64,
 }
 
 #[derive(Default)]
@@ -182,6 +186,17 @@ impl Metrics {
         if i.first_token.is_none() {
             i.first_token = Some(Instant::now());
             i.state = "generating";
+        }
+    }
+
+    /// Draft counts of request `id` (MTP drafter, S06-R016); call before [`Metrics::end`] for that request.
+    pub fn drafts(&self, id: u64, proposed: usize, accepted: usize) {
+        let mut i = self.lock();
+        i.totals.draft_tokens += proposed as u64;
+        i.totals.accepted_tokens += accepted as u64;
+        if proposed > 0 {
+            tracing::info!(target: "strata::request", request_id = id, draft_proposed = proposed,
+                draft_accepted = accepted, "drafts");
         }
     }
 
@@ -380,14 +395,14 @@ impl Metrics {
         metric(
             "vllm:spec_decode_num_draft_tokens_total",
             "counter",
-            "Draft tokens offered.",
-            "0".into(),
+            "Draft tokens offered (MTP drafter; 0 without --mtp).",
+            i.totals.draft_tokens.to_string(),
         );
         metric(
             "vllm:spec_decode_num_accepted_tokens_total",
             "counter",
-            "Draft tokens accepted.",
-            "0".into(),
+            "Draft tokens accepted (MTP drafter; 0 without --mtp).",
+            i.totals.accepted_tokens.to_string(),
         );
         metric(
             "vllm:num_preemptions_total",

@@ -578,6 +578,7 @@ fn spawn_generation(
                 } else {
                     metrics::Outcome::Completed
                 };
+                metrics.drafts(mid, stats.draft_proposed, stats.draft_accepted);
                 metrics.end(mid, finish, stats.completion_tokens, outcome);
                 let _ = tx.blocking_send(Out::Done {
                     finish,

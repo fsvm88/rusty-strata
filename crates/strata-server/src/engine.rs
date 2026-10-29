@@ -28,6 +28,10 @@ pub struct GenStats {
     pub finish: Finish,
     /// Prompt tokens served from the prefix cache instead of being recomputed.
     pub cached_tokens: usize,
+    /// Draft tokens the MTP drafter proposed in this request (0 without `--mtp`, S06-R016).
+    pub draft_proposed: usize,
+    /// Draft tokens the decode loop kept (verified equal to the sampled token, S06-R001).
+    pub draft_accepted: usize,
 }
 
 /// Engine failures.
@@ -415,6 +419,8 @@ impl MockEngine {
                 return Ok(GenStats {
                     completion_tokens: produced,
                     cached_tokens: cached,
+                    draft_proposed: 0,
+                    draft_accepted: 0,
                     finish: Finish::Cancelled,
                 });
             }
@@ -425,6 +431,8 @@ impl MockEngine {
                 return Ok(GenStats {
                     completion_tokens: produced,
                     cached_tokens: cached,
+                    draft_proposed: 0,
+                    draft_accepted: 0,
                     finish: Finish::Stop,
                 });
             }
@@ -432,6 +440,8 @@ impl MockEngine {
                 return Ok(GenStats {
                     completion_tokens: produced,
                     cached_tokens: cached,
+                    draft_proposed: 0,
+                    draft_accepted: 0,
                     finish: Finish::Length,
                 });
             }
@@ -451,6 +461,8 @@ impl MockEngine {
                 return Ok(GenStats {
                     completion_tokens: produced,
                     cached_tokens: cached,
+                    draft_proposed: 0,
+                    draft_accepted: 0,
                     finish: Finish::Cancelled,
                 });
             }
@@ -461,6 +473,8 @@ impl MockEngine {
         Ok(GenStats {
             completion_tokens: produced,
             cached_tokens: cached,
+            draft_proposed: 0,
+            draft_accepted: 0,
             finish: Finish::Stop,
         })
     }

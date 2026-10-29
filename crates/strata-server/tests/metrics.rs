@@ -423,3 +423,27 @@ async fn a_client_that_leaves_mid_stream_is_recorded_as_disconnected() {
     let m: Value = serde_json::from_str(&get(&a, "/metrics", &[]).await.1).unwrap();
     assert_eq!(m["totals"]["requests"], 1, "counted once, as finished");
 }
+
+// covers S06-R016
+#[test]
+fn spec_decode_counters_add_up_the_drafts_of_finished_requests() {
+    use strata_server::metrics::{Metrics, Outcome};
+    let m = Metrics::new("mock-model", 1024);
+    for (proposed, accepted) in [(5usize, 2usize), (4, 4)] {
+        let id = m.begin("/v1/chat/completions", 4);
+        m.drafts(id, proposed, accepted);
+        m.end(id, "length", 3, Outcome::Completed);
+    }
+    let text = m.prometheus();
+    let lab = r#"{model_name="mock-model"}"#;
+    assert!(
+        text.lines()
+            .any(|l| l == format!("vllm:spec_decode_num_draft_tokens_total{lab} 9")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l == format!("vllm:spec_decode_num_accepted_tokens_total{lab} 6")),
+        "{text}"
+    );
+}
