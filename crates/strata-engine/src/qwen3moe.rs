@@ -92,7 +92,7 @@ impl Qwen3MoeHparams {
 }
 
 /// An optional unsigned key: `None` when absent, an error when present with the wrong type.
-fn opt_u(set: &GgufSet, k: &str) -> Result<Option<usize>, ModelError> {
+pub(crate) fn opt_u(set: &GgufSet, k: &str) -> Result<Option<usize>, ModelError> {
     match set.get(k) {
         None => Ok(None),
         Some(_) => Ok(Some(
@@ -103,7 +103,10 @@ fn opt_u(set: &GgufSet, k: &str) -> Result<Option<usize>, ModelError> {
 }
 
 /// Rejects the GGUF features this engine does not run (S17b-R003) and returns nothing when they are absent.
-fn reject_unsupported_keys(set: &GgufSet, p: &dyn Fn(&str) -> String) -> Result<(), ModelError> {
+pub(crate) fn reject_unsupported_keys(
+    set: &GgufSet,
+    p: &dyn Fn(&str) -> String,
+) -> Result<(), ModelError> {
     if let Some(v) = set.get(&p("expert_feed_forward_length"))
         && matches!(v, Value::Array(_))
     {

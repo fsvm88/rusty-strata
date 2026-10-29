@@ -34,7 +34,7 @@ pub enum ModelError {
     #[error("unsupported: {0}")]
     Unsupported(String),
     /// Unsupported architecture.
-    #[error("unsupported architecture {0:?} (supported: qwen35moe, qwen4exp, qwen3moe)")]
+    #[error("unsupported architecture {0:?} (supported: qwen35moe, qwen4exp, qwen3moe, qwen2moe)")]
     Arch(String),
     /// Lower-level GGUF error.
     #[error(transparent)]

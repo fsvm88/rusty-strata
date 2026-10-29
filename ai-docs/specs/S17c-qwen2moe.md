@@ -1,0 +1,212 @@
+# S17c: `qwen2moe` (M3, plain GQA with QKV biases and a shared expert)
+
+Status: **drafted**, engine implemented and tested on synthetic fixtures (no real file was available).
+Implementation: `strata_engine::qwen2moe`. Parent: [S17](S17-multi-architecture.md) (R004, M3). Sibling: [S17b](S17b-qwen3moe.md)
+(`qwen3moe`, the template this spec follows). Test status: see "Test status" below; R010 is a committed oracle test against
+llama.cpp in the F32-KV, no-flash-attention configuration.
+
+## Purpose
+Third plain-attention MoE after `qwen3moe` (S17b). It adds three things `qwen3moe` does not have, and drops one:
+- **QKV biases** (optional per tensor in the fork, applied before RoPE).
+- **A shared expert** with a scalar sigmoid gate on its output (`ffn_*_shexp`, `ffn_gate_inp_shexp`), added to the routed
+  output. The shared expert is the one `qwen35moe` already uses (`moe.rs`, S04-R040).
+- **No router weight normalisation.** The graph passes `norm_w = false`, so the top-k weights are the softmax
+  probabilities of the selected experts and do not sum to one. `qwen3moe` normalises them.
+- **No QK-norm.** Queries and keys get RoPE only.
+- **`output.weight` is required.** The fork has no tied-embedding fallback for this arch (S17b has one).
+
+It shares with `qwen3moe` the attention cache and kernel, the RoPE, the state and checkpoint types, the expert arithmetic
+and the batched MoE path.
+
+## Sources studied
+Reference (read-only, MIT, the llama.cpp fork vendored by upstream Strata, `third_party/llama.cpp/src`):
+- `models/qwen2moe.cpp`: `load_arch_hparams` (lines 3-14: expert widths via `get_key_or_arr`, `expert_shared_feed_forward_length`
+  optional, RMS eps), `load_arch_tensors` (16-59: `attn_q/k/v` via `create_tensor_qkv` with n_embd, n_embd, n_embd_gqa,
+  n_embd_gqa; `attn_output` `{n_embd, n_embd}`; router; routed experts with width `n_ff_exp` (fallback `n_ff / n_expert_used`);
+  shared expert with width `n_ff_shexp` (fallback `n_ff`)), graph (65-end: per layer `build_qkv`, RoPE on Q and K with
+  `rope_type`, `build_attn` with scale `1/sqrt(n_embd_head)`, `build_moe_ffn(..., norm_w = false, w_scale = hparams.expert_weights_scale, SOFTMAX)`
+  at lines 132-143, shared expert at 145-168 with the gate `silu(z)/z` (z = `ffn_gate_inp_shexp` applied to the normed input); residual at 170).
+- `llama-graph.cpp`: `build_moe_ffn` (1993-2165): softmax gating, top-k selection, `norm_w` branch (weights divided by their sum
+  clamped to `6.1035e-5`), `w_scale` applied only if not 0 and not 1. `build_qkv` (1633-1700): separate Q/K/V path adds each
+  `wq_b`, `wk_b`, `wv_b` when it exists, before any reshape or RoPE.
+- `llama-model.cpp`: `llama_model_rope_type` (case group that contains `LLM_ARCH_QWEN2MOE`, lines 2993 and the NEOX return
+  near 3051); `create_tensor_qkv` (3270-3300, optional `attn_*.bias`, fused `attn_qkv.weight` if present); generic hparams
+  loader (1320-1400: `feed_forward_length` as `n_ff_arr`, rope base default 10000, `attention.key_length` defaults).
+- `llama-arch.cpp`: arch name `qwen2moe` (line 34); key templates `%s.expert_shared_feed_forward_length` (204) and `%s.expert_feed_forward_length`.
+- `expert_weights_scale`, `expert_weights_norm` and `expert_gating_func` are written by the saver but **never read by the loader**
+  for any architecture (grep of `llama-model.cpp`, `llama-arch.cpp`, `llama-hparams.cpp`): the router scale is 0, the gating is
+  the softmax passed explicitly by the graph.
+- `attention.clamp_kqv` is read only by other architectures (`dbrx`, `mpt`), not by `qwen2moe`.
+- Our own: `strata_engine::{model, moe, attention, blocks, rope, ops, qwen3moe}` (shared pieces, S17-R002).
+- Upstream checkout is read-only; the oracle build is the one recorded in `testdata/oracle/qwen2moe_synth_f32.txt` (source tree
+  digest `1799452b...`, which matches the upstream tree).
+
+## Hyperparameters (GGUF keys, prefix `qwen2moe.`)
+
+| Key | Use | Required | Default / rule |
+| --- | --- | --- | --- |
+| `block_count` | layers | yes | |
+| `context_length` | not used by the arithmetic | yes for llama.cpp's loader (`key not found` otherwise); this engine does not read it | |
+| `embedding_length` | `n_embd` | yes | |
+| `attention.head_count` | `n_head` | yes | |
+| `attention.head_count_kv` | `n_head_kv` | no | `n_head` (fork default) |
+| `attention.key_length` | `head_dim` | no | `n_embd / n_head` (fork default); **must satisfy `n_head * head_dim == n_embd`** (see below) |
+| `attention.value_length` | must equal `head_dim` | no | `head_dim`; a different value is an error (this engine's choice, see U7) |
+| `rope.dimension_count` | `n_rot` | no | `head_dim`; must equal `head_dim` (the fork asserts `n_embd_head == n_rot`) |
+| `rope.freq_base` | RoPE base | no | `10000` (fork default) |
+| `attention.layer_norm_rms_epsilon` | RMS eps | yes | |
+| `expert_count` | `n_expert` | yes | |
+| `expert_used_count` | `n_expert_used` | yes | must be `<= n_expert` |
+| `expert_feed_forward_length` | `n_ff_exp` | no | `feed_forward_length / expert_used_count` (fork fallback); if neither key exists: error. Array-valued: error (U4) |
+| `expert_shared_feed_forward_length` | `n_ff_shexp` | no | `feed_forward_length` (fork fallback `n_ff`); if neither key exists: error |
+| `feed_forward_length` | only as the fallback above | no | |
+| `rope.scaling.type`, `rope.scaling.factor`, `rope.scale_linear` | rope scaling | no | as S17b: absent, or type `none` with factor 1; otherwise `Unsupported` |
+| `expert_weights_scale`, `expert_weights_norm`, `expert_gating_func` | | | **not read** by the loader (see Sources); the router scale is 0 and the normalisation is off (`norm_w = false` in the graph) |
+| `attention.clamp_kqv` | | | not read for this arch |
+
+Validation (errors name the field): any of block_count, embedding_length, head_count, head_count_kv, head_dim, expert_count,
+expert_used_count, n_ff_exp, n_ff_shexp, vocab size is zero: error; `head_count % head_count_kv != 0`: error;
+`head_count * head_dim != embedding_length`: error (the reference's query and output projections are `{n_embd, n_embd}`, so
+the fork cannot load another width; this engine says so instead of a shape error); `expert_used_count > expert_count`: error;
+`head_dim` odd: error; `n_rot != head_dim`: error; RMS eps or rope base not positive and finite: error.
+
+## Tensors (GGUF dims are innermost first, `[cols, rows(, experts)]`)
+
+| Name | Dims | Required | Notes |
+| --- | --- | --- | --- |
+| `token_embd.weight` | `[n_embd, n_vocab]` | yes | vocab = dims[1] |
+| `output_norm.weight` | `[n_embd]` | yes | |
+| `output.weight` | `[n_embd, n_vocab]` | **yes** | no tied fallback (the fork's `output` has no `TENSOR_DUPLICATED`); a missing `output.weight` is an error naming it (U8) |
+| `blk.N.attn_norm.weight` | `[n_embd]` | yes | |
+| `blk.N.attn_q.weight` | `[n_embd, n_head*head_dim]` | yes | `n_head*head_dim = n_embd` |
+| `blk.N.attn_q.bias` | `[n_head*head_dim]` | no | added to the query projection before RoPE, if present |
+| `blk.N.attn_k.weight` | `[n_embd, n_head_kv*head_dim]` | yes | |
+| `blk.N.attn_k.bias` | `[n_head_kv*head_dim]` | no | |
+| `blk.N.attn_v.weight` | `[n_embd, n_head_kv*head_dim]` | yes | |
+| `blk.N.attn_v.bias` | `[n_head_kv*head_dim]` | no | |
+| `blk.N.attn_output.weight` | `[n_head*head_dim, n_embd]` | yes | no bias (see R003) |
+| `blk.N.ffn_norm.weight` | `[n_embd]` | yes | norm before the MoE and the shared expert |
+| `blk.N.ffn_gate_inp.weight` | `[n_embd, n_expert]` | yes | router |
+| `blk.N.ffn_gate_exps.weight` | `[n_embd, n_ff_exp, n_expert]` | yes | |
+| `blk.N.ffn_up_exps.weight` | `[n_embd, n_ff_exp, n_expert]` | yes | |
+| `blk.N.ffn_down_exps.weight` | `[n_ff_exp, n_embd, n_expert]` | yes | |
+| `blk.N.ffn_gate_inp_shexp.weight` | `[n_embd]` | yes | the shared expert's scalar gate vector |
+| `blk.N.ffn_gate_shexp.weight` | `[n_embd, n_ff_shexp]` | yes | |
+| `blk.N.ffn_up_shexp.weight` | `[n_embd, n_ff_shexp]` | yes | |
+| `blk.N.ffn_down_shexp.weight` | `[n_ff_shexp, n_embd]` | yes | |
+
+Rejected as `Unsupported` (the fork would load or ignore them; this engine refuses, so a file carrying them is not silently run
+as the wrong graph): `blk.N.attn_qkv.weight` (fused QKV); `blk.N.attn_output.bias` (the fork never loads it and warns that it is
+unused, see U6); `blk.N.attn_q_norm.weight` and `blk.N.attn_k_norm.weight` (QK-norm is not part of this arch, U6).
+Unknown extra tensors are not checked (S17-R003 warning not implemented).
+
+## Graph, per layer (fork `qwen2moe.cpp`)
+
+Let `x` be the residual stream (`n_embd`), `t` the token position.
+1. `h = RMSNorm(x; attn_norm, eps)`.
+2. `q = W_q h (+ b_q)`, `k = W_k h (+ b_k)`, `v = W_v h (+ b_v)`; each bias only if the tensor exists. Widths `n_head*head_dim`, `n_head_kv*head_dim`, `n_head_kv*head_dim`.
+3. NEOX RoPE on `q` (per head) and on `k` (per kv head) at position `t`. **No norm** on `q` or `k`. `v` is not rotated.
+4. Causal attention over the cache including this token: `softmax(q k^T / sqrt(head_dim)) v` per query head; GQA maps query head `h` to kv head `h / (n_head/n_head_kv)`. No gate, no softcap, no sliding window.
+5. `a = W_o (attention output)` (no bias); `y = a + x` (residual 1).
+6. `g = RMSNorm(y; ffn_norm, eps)`.
+7. Routed: `p = softmax(W_router g)` over all experts; select the `expert_used_count` largest `p` (ties: lower index, U1); the weights are `w_i = p_{sel_i}`, **not normalised** (`norm_w = false`), and not scaled.
+   `r = sum_i w_i SwiGLU_{e_i}(g)` with `SwiGLU_e(g) = W_down,e (silu(W_gate,e g) * (W_up,e g))`, widths `n_ff_exp`.
+8. Shared: `s = sigma(gate_inp_shexp . g) * SwiGLU_shared(g)`, with `SwiGLU_shared` of widths `n_ff_shexp` and `sigma` the logistic
+   function (llama.cpp computes `silu(z)/z` for the same value, see U9).
+9. `m = r + s`; `x' = m + y` (residual 2).
+
+After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W_out` is `output.weight`).
+`RMSNorm(x; w) = x / sqrt(mean(x^2) + eps) * w`; the mean is accumulated in f64 (as in `ops.rs`).
+
+## Requirements
+
+- **S17c-R001 Hyperparameters:** the keys and defaults of the table load; a missing required key is an error naming the key;
+  the validation rules above reject zero, inconsistent (including `head_count * head_dim != embedding_length`) or non-finite
+  values with an error naming the field. The shared-expert width falls back to `feed_forward_length` when its key is absent.
+- **S17c-R002 Tensor map:** every required tensor of the table is bound with its dims; a missing required tensor (including
+  `output.weight`) is an error naming it; a wrong shape is an error naming the tensor and both dim lists. The biases are optional
+  per tensor: a file with some of them, or none, runs with the ones present (llama.cpp does the same).
+- **S17c-R003 Unsupported features are refused:** fused QKV, `attn_output.bias`, QK-norm tensors, rope scaling, per-layer expert
+  widths, `value_length != key_length`, `rope.dimension_count != key_length`: each gives an `Unsupported` or `Hparam` error, never
+  a silent approximation.
+- **S17c-R004 Forward equals the reference:** the logits of every position of a tiny random model with biases and a shared expert
+  match an independent f64 implementation of the graph above within `1e-4 * (1 + |want|)` (`tests/qwen2moe_reference.rs`).
+- **S17c-R005 Chunk invariance:** `forward_batch` (last row) and `forward_batch_all` (every row) are bit-identical to feeding the
+  same tokens one by one with `forward`, for every partition of the sequence into chunks.
+- **S17c-R006 Checkpoint and restore:** restoring a checkpoint and replaying the same tokens gives bit-identical logits; a rejected
+  token (bad id) and an empty chunk leave the state unchanged.
+- **S17c-R007 KV formats:** every `KvFormat` (F32, F16, Int8, Q4, K8V4) runs the graph with finite logits, is deterministic and is
+  chunk-invariant. The size of the error versus F32 is **not** measured here (unverified).
+- **S17c-R008 Quantised weights:** Q8_0 matrices and expert stacks run the same graph; the output stays within 10% of the largest
+  logit of the f64 reference computed from the same dequantised weights, and the greedy token changes only where the reference's
+  top-two margin is inside twice that bound (same bound and reasoning as S17b-R008).
+- **S17c-R009 Router without normalisation:** the selected experts' weights are the softmax probabilities and are not divided by
+  their sum (`norm_w = false`). Checked by the reference (R004), and by a direct test that the engine's routed output for a
+  token equals the sum of the unnormalised weighted expert outputs.
+- **S17c-R010 Server:** `serve` (CPU engine) loads a `qwen2moe` file and generates greedy tokens equal to the engine's own greedy
+  loop; `--mtp` is refused for this arch; slot save and restore are refused with a qwen2moe message (not implemented, see Q2); an
+  unknown architecture is still refused with the supported list (S17-R001).
+- **S17c-R011 Oracle (llama.cpp):** logits of the synthetic model from `libllama` (CPU, the fork built from a copy, `tools/oracle/`)
+  agree with this engine within 1e-4 absolute, and the top-1 token agrees at every position, in a configuration where both sides use
+  full-precision KV and no flash attention (`tests/qwen2moe_oracle.rs`, fixture `testdata/oracle/qwen2moe_synth_f32.txt`).
+
+## Test plan
+- Synthetic tiny model (`tests/common/mod.rs::tiny_qwen2moe_*`, F32; Q8_0 variant for R008): 3 layers, `n_embd = 64`,
+  `n_head = 4`, `n_head_kv = 2`, `head_dim = 16` (so `n_head * head_dim = n_embd`), 8 experts with 2 used, routed width 32, shared
+  width 48, `feed_forward_length = 96` (used only by the fallback test), vocabulary 96, QKV biases present, output untied.
+- R001-R003: `tests/qwen2moe.rs` (hparams and fallbacks, errors, missing/shape errors, unsupported features).
+- R004: `tests/qwen2moe_reference.rs`, f64 code with its own RMS, RoPE, attention, router, SwiGLU and shared expert; shares only the
+  GGUF reader and the dequantiser with the engine.
+- R005-R009: `tests/qwen2moe.rs` (R009 router check included).
+- R010: `crates/strata-server/tests/qwen2moe.rs`.
+- R011: `crates/strata-engine/tests/qwen2moe_oracle.rs` (committed llama.cpp output; regeneration in `tools/oracle/README.md`
+  section 4).
+
+## Unverified items (honest list)
+- **U1** ggml `argsort_top_k` tie order: this engine breaks ties by lower index (same as S17b-U1). Not checked against ggml.
+- **U2** Real `qwen2moe` GGUF files: none on this machine. The tensor names and shapes come from the fork loader, not from a real
+  file's header. Real Qwen1.5/Qwen2 MoE files are expected to carry `expert_shared_feed_forward_length` and the QKV biases, but this
+  is not checked.
+- **U3** Whether real files carry `attention.key_length`: the fallback `n_embd / n_head` is used when the key is absent, as in S17b-U3.
+- **U4** Per-layer (array) `expert_feed_forward_length`: the fork accepts it; this engine rejects it.
+- **U5** Pre-tokenizer: real qwen2-family files are expected to name the tokenizer `pre` value `qwen2` (not checked: no such file
+  here), which the server does not accept (S17-R005 supports only `qwen35`). A real qwen2moe file therefore cannot be served until the tokenizer registry gains that value. The synthetic test
+  uses `qwen35`, which the server accepts, so it is unaffected.
+- **U6** Refusal versus the fork's behaviour: the fork ignores `attn_output.bias`, `attn_q_norm`/`attn_k_norm` and other unused
+  tensors with a warning; this engine refuses them. Deliberate (a file with these is not the graph described here).
+- **U7** `attention.value_length != attention.key_length`: the fork's graph asserts the head widths are equal for this arch;
+  this engine refuses with a named error.
+- **U8** `output.weight` absent: the fork requires it (no tied fallback). **Checked against the fork** (the oracle
+  harness on a copy of the file without it): llama.cpp fails to load with `check_tensor_dims: tensor 'output.weight' not found`.
+  This engine refuses with a named error.
+- **U9** Shared-expert gate numerics: llama.cpp computes `silu(z) / z`, which equals `sigmoid(z)` up to rounding, and at exactly
+  `z = 0` gives `0 / 0 = NaN` (by reading of the fork, not run). This engine uses `sigmoid(z)`, which is 0.5 at `z = 0`. The
+  difference is one rounding step in general, and a NaN-versus-value difference only at the exact zero of the gate input (not
+  reached in the synthetic runs).
+- **U10** Performance: the per-token path is the reference (same style as `qwen3moe`); no speed claim.
+- **U11** The oracle comparison covers one synthetic file, 9 positions, F32 KV, flash attention off, CPU. It does not cover llama.cpp's
+  default configuration (F16 KV, flash attention on), which differs from the engine at the 1e-3 level on other models (S17b-U5).
+
+## Test status
+- R001, R002, R003, R005, R006, R007, R009: `crates/strata-engine/tests/qwen2moe.rs` (13 tests, all pass). R009 is
+  checked directly: the selected weights are the raw probabilities (`moe_forward_with(norm = false)` equals the sum of the
+  experts weighted by probabilities plus the gated shared expert, within 1e-5), and the normalised variant differs by more than
+  1e-3, so the flag is not ignored.
+- R004, R008: `crates/strata-engine/tests/qwen2moe_reference.rs` (3 tests, pass). Two seeds agree with the f64 reference to
+  1.7e-6 relative. The quantised model is 7.5% of the largest logit off the reference (bound 10%; S17b measured 8.5%), with 0
+  greedy flips in 9 positions.
+- R010: `crates/strata-server/tests/qwen2moe.rs` (3 tests, pass): greedy tokens equal the engine loop; `--mtp`, slot save and
+  slot restore are refused with a qwen2moe message.
+- R011: `crates/strata-engine/tests/qwen2moe_oracle.rs` (1 test, passes): the GGUF bytes match the fixture's SHA-256; logits
+  within 1e-4 of the committed llama.cpp output at all 9 positions; top-1 equal at every position. **Worst absolute difference
+  4.5e-6** (F32 KV, flash attention off, CPU; the same harness build whose qwen3moe body reproduces the committed fixture byte
+  for byte). Coverage in the xtask report: 11 of 11 for S17c.
+- Mutation checks on the oracle (run and reverted): renormalising the top-k weights gives 866 mismatches; dropping
+  the shared expert (zeroing the routed+shared output) gives 869; removing the QKV bias of the query gives 769. The oracle
+  therefore sees each of the three differences from qwen3moe.
+- Not run: any real `qwen2moe` file (U2); speed (U10); llama.cpp's default configuration (U11).
+
+## Open questions
+- Q1 Slot files for `qwen2moe`: not implemented; the server refuses save and restore for this arch (same as S17b-Q2). Needs a new
+  slot kind and its spec entry before it can be added.
+- Q2 Tokenizer `pre = qwen2` (U5): needed before real files can be served; the S02 spec owns it.

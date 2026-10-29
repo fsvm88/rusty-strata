@@ -176,10 +176,17 @@ fn swiglu_ffn(
     tr(names[3], out);
 }
 
-/// The router for one token: softmax over the router logits, the `n_used` largest, and their weights normalised to
-/// sum to one (with a floor on the sum). Used by the one-token and batched paths alike, so every caller routes the
-/// same way. `tr` receives the logits, the probabilities and the normalised weights.
-fn route_traced(router: &Matrix, x: &[f32], n_used: usize, tr: MoeTrace) -> (Vec<usize>, Vec<f32>) {
+/// The router for one token: softmax over the router logits, the `n_used` largest, and their weights. With `norm`, the
+/// weights are normalised to sum to one (with a floor on the sum); without it they are the softmax probabilities of the
+/// selected experts (llama.cpp `build_moe_ffn` with `norm_w = false`, used by `qwen2moe`). Used by the one-token and
+/// batched paths alike, so every caller routes the same way. `tr` receives the logits, the probabilities and the weights.
+fn route_traced(
+    router: &Matrix,
+    x: &[f32],
+    n_used: usize,
+    norm: bool,
+    tr: MoeTrace,
+) -> (Vec<usize>, Vec<f32>) {
     let mut probs = vec![0f32; router.rows];
     router.matvec(x, &mut probs);
     tr("ffn_moe_logits", &probs);
@@ -187,8 +194,10 @@ fn route_traced(router: &Matrix, x: &[f32], n_used: usize, tr: MoeTrace) -> (Vec
     tr("ffn_moe_probs", &probs);
     let sel = top_k(&probs, n_used);
     let mut weights: Vec<f32> = sel.iter().map(|&e| probs[e]).collect();
-    let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
-    weights.iter_mut().for_each(|v| *v /= sum);
+    if norm {
+        let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
+        weights.iter_mut().for_each(|v| *v /= sum);
+    }
     tr("ffn_moe_weights_norm", &weights);
     (sel, weights)
 }
@@ -236,7 +245,20 @@ pub fn moe_forward(
     out: &mut [f32],
     tr: MoeTrace,
 ) -> (Vec<usize>, Vec<f32>) {
-    let res = moe_forward_routed(&w.routed(), x, n_used, out, &mut *tr);
+    moe_forward_with(w, x, n_used, true, out, tr)
+}
+
+/// [`moe_forward`] with the router's weight normalisation chosen by `norm` (see [`route_traced`]). `norm = true` is
+/// [`moe_forward`] exactly.
+pub fn moe_forward_with(
+    w: &MoeWeights,
+    x: &[f32],
+    n_used: usize,
+    norm: bool,
+    out: &mut [f32],
+    tr: MoeTrace,
+) -> (Vec<usize>, Vec<f32>) {
+    let res = moe_forward_routed_with(&w.routed(), x, n_used, norm, out, &mut *tr);
     let mut tmp = vec![0f32; out.len()];
     let gate = shared_part(w, x, &mut tmp, &mut *tr);
     for (o, &t) in out.iter_mut().zip(&tmp) {
@@ -253,7 +275,19 @@ pub fn moe_forward_routed(
     out: &mut [f32],
     tr: MoeTrace,
 ) -> (Vec<usize>, Vec<f32>) {
-    let (sel, weights) = route_traced(&r.router, x, n_used, &mut *tr);
+    moe_forward_routed_with(r, x, n_used, true, out, tr)
+}
+
+/// [`moe_forward_routed`] with the weight normalisation chosen by `norm` (see [`route_traced`]).
+pub fn moe_forward_routed_with(
+    r: &RoutedMoe,
+    x: &[f32],
+    n_used: usize,
+    norm: bool,
+    out: &mut [f32],
+    tr: MoeTrace,
+) -> (Vec<usize>, Vec<f32>) {
+    let (sel, weights) = route_traced(&r.router, x, n_used, norm, &mut *tr);
     out.iter_mut().for_each(|v| *v = 0.0);
     let mut tmp = vec![0f32; out.len()];
     for (slot, &e) in sel.iter().enumerate() {
@@ -287,7 +321,21 @@ pub fn moe_forward_batch_probed(
     out: &mut [f32],
     on_pass: &mut dyn FnMut(usize, usize),
 ) {
-    moe_forward_batch_routed_probed(&w.routed(), xs, t, n_used, out, on_pass);
+    moe_forward_batch_probed_with(w, xs, t, n_used, true, out, on_pass);
+}
+
+/// [`moe_forward_batch_probed`] with the weight normalisation chosen by `norm` (see [`route_traced`]); `norm = true` is
+/// [`moe_forward_batch_probed`] exactly.
+pub fn moe_forward_batch_probed_with(
+    w: &MoeWeights,
+    xs: &[f32],
+    t: usize,
+    n_used: usize,
+    norm: bool,
+    out: &mut [f32],
+    on_pass: &mut dyn FnMut(usize, usize),
+) {
+    moe_forward_batch_routed_probed_with(&w.routed(), xs, t, n_used, norm, out, on_pass);
     shared_batch_add(w, xs, t, out);
 }
 
@@ -301,12 +349,25 @@ pub fn moe_forward_batch_routed_probed(
     out: &mut [f32],
     on_pass: &mut dyn FnMut(usize, usize),
 ) {
+    moe_forward_batch_routed_probed_with(r, xs, t, n_used, true, out, on_pass);
+}
+
+/// [`moe_forward_batch_routed_probed`] with the weight normalisation chosen by `norm` (see [`route_traced`]).
+pub fn moe_forward_batch_routed_probed_with(
+    r: &RoutedMoe,
+    xs: &[f32],
+    t: usize,
+    n_used: usize,
+    norm: bool,
+    out: &mut [f32],
+    on_pass: &mut dyn FnMut(usize, usize),
+) {
     let e = xs.len() / t.max(1);
     // routing per token
     let mut sel: Vec<Vec<usize>> = Vec::with_capacity(t);
     let mut wts: Vec<Vec<f32>> = Vec::with_capacity(t);
     for x in xs.chunks(e) {
-        let (s, wt) = route_traced(&r.router, x, n_used, &mut |_, _| {});
+        let (s, wt) = route_traced(&r.router, x, n_used, norm, &mut |_, _| {});
         sel.push(s);
         wts.push(wt);
     }
@@ -382,7 +443,7 @@ fn shared_batch_add(w: &MoeWeights, xs: &[f32], t: usize, out: &mut [f32]) {
 /// [`moe_forward`] does. Lets a caller say which experts a token needs before computing any of them (spec S08-R010).
 #[must_use]
 pub fn route(w: &MoeWeights, x: &[f32], n_used: usize) -> (Vec<usize>, Vec<f32>) {
-    route_traced(&w.router, x, n_used, &mut |_, _| {})
+    route_traced(&w.router, x, n_used, true, &mut |_, _| {})
 }
 
 /// Adds `weight * FFN_e(x)` for one routed expert `e` to `out` (the expert's SwiGLU FFN, no router, no shared expert).

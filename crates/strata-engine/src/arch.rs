@@ -9,6 +9,8 @@ pub enum Arch {
     Qwen4Exp,
     /// `qwen3moe`: plain GQA with QK-norm, softmax-routed MoE, no shared expert (spec S17b).
     Qwen3Moe,
+    /// `qwen2moe`: plain GQA with QKV biases, unnormalised top-k routing and a sigmoid-gated shared expert (spec S17c).
+    Qwen2Moe,
 }
 
 /// Why an architecture cannot be used.
@@ -29,7 +31,12 @@ pub enum ArchError {
 
 impl Arch {
     /// Every supported family.
-    pub const ALL: &'static [Arch] = &[Arch::Qwen35Moe, Arch::Qwen4Exp, Arch::Qwen3Moe];
+    pub const ALL: &'static [Arch] = &[
+        Arch::Qwen35Moe,
+        Arch::Qwen4Exp,
+        Arch::Qwen3Moe,
+        Arch::Qwen2Moe,
+    ];
 
     /// The `general.architecture` string.
     #[must_use]
@@ -38,6 +45,7 @@ impl Arch {
             Self::Qwen35Moe => "qwen35moe",
             Self::Qwen4Exp => "qwen4exp",
             Self::Qwen3Moe => "qwen3moe",
+            Self::Qwen2Moe => "qwen2moe",
         }
     }
 

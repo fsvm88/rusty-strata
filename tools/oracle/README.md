@@ -1,4 +1,4 @@
-# tools/oracle: llama.cpp oracle (ADR 0005, spec S17b-R010)
+# tools/oracle: llama.cpp oracle (ADR 0005, specs S17b-R010 and S17c-R011)
 
 What is here:
 - `oracle_qwen3moe.c`: a small C program that loads a GGUF with `libllama` and prints the logits after each input token.
@@ -7,6 +7,7 @@ What is here:
 - The committed outputs it produced: `testdata/oracle/qwen3moe_synth_f32.txt`, and (section 3) the qwen35moe and qwen4exp
   synthetic fixtures `testdata/oracle/qwen35moe_synth_f32.txt`, `qwen4exp_synth_f32.txt`, `qwen4exp_ple_synth_f32.txt`
   (provenance header, 9 positions x 96 logits each), plus two `*_sections1111_f32.txt` reproductions of a known finding.
+- The qwen2moe fixture `testdata/oracle/qwen2moe_synth_f32.txt` (section 4), made with the same harness.
 - The other `*.c`, `*.py` and `dump_tensors.cpp` files in this directory are older oracle or fixture generators with their
   own header comments; they are not covered here.
 
@@ -82,6 +83,21 @@ Two more things about the fixtures:
   writers add them. The engine reads only `rope.dimension_sections`.
 - llama.cpp feeds **0** on the fourth imrope track for text, and the engine models that (S04-R021): a pair on the fourth
   track is not rotated. Both `2,1,1,0` and `1,1,1,1` are committed oracles.
+
+## 4. Regenerate the qwen2moe fixture
+
+Same harness (`oracle_qwen3moe.c`, reused unchanged). The GGUF comes from the `qwen2moe_oracle` writer test; the fixture
+(`testdata/oracle/qwen2moe_synth_f32.txt`) has the same `#` header as section 2 with its own `gguf_sha256` and byte count:
+
+```sh
+STRATA_ORACLE_GGUF_OUT="$SCRATCH/oracle/qwen2moe_synth.gguf" \
+  cargo test -q -p strata-engine --test qwen2moe_oracle -- --exact write_oracle_gguf --ignored
+"$SCRATCH/oracle/oracle_qwen3moe" "$SCRATCH/oracle/qwen2moe_synth.gguf" 5 17 3 90 41 41 8 63 2 \
+  > "$SCRATCH/oracle/q2.body" 2> "$SCRATCH/oracle/q2.log"
+```
+
+Check with `cargo test -p strata-engine --test qwen2moe_oracle`. The harness build is the same libllama as sections 1-3. llama.cpp
+refuses a qwen2moe file without `output.weight` (`check_tensor_dims: tensor 'output.weight' not found`, S17c-U8).
 
 ## About `dump_tensors` (layer-level dumps)
 

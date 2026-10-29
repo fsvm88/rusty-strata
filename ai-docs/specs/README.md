@@ -23,6 +23,7 @@ Status of this table is the source of truth for Gate 1.
 | S16 | Pack format + model catalog + HF download | `setup.py`, packs dir, `docs/MODELS.md` | **drafted (shallow)** ([S16](S16-packs-and-catalog.md)) |
 | S17 | Multi-architecture strategy for "any MoE" (arch registry, GGUF key mapping per arch) | llama.cpp `llama-arch.*`, `llama-model.cpp` | **drafted** ([S17](S17-multi-architecture.md)) |
 | S17b | `qwen3moe` (M3): plain GQA with QK-norm + softmax-routed MoE, no shared expert, no delta-net | llama.cpp `src/models/qwen3moe.cpp`, `llama-graph.cpp` `build_moe_ffn`, `llama-model.cpp` | **drafted** ([S17b](S17b-qwen3moe.md)); engine implemented on synthetic fixtures; R010 llama.cpp oracle test committed |
+| S17c | `qwen2moe` (M3): GQA with QKV biases and no QK-norm, unnormalised top-k routing, sigmoid-gated shared expert; `output.weight` required | llama.cpp `src/models/qwen2moe.cpp`, `llama-graph.cpp` `build_moe_ffn` (`norm_w = false`), `llama-model.cpp` | **drafted** ([S17c](S17c-qwen2moe.md)); engine implemented on synthetic fixtures; R011 llama.cpp oracle test committed |
 | S18 | Vision input (images) | `docs/DETAILS.md#images`, `serve` | **deferred** (not requested; revisit) |
 
 Cross-cutting open question: how much of upstream's behavior is specified only by the (unpublished-in-repo?) paper vs code.
