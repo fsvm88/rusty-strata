@@ -6,12 +6,20 @@ use crate::linear::Matrix;
 use crate::ops::{dot, sigmoid, silu, softmax};
 
 /// A stack of per-expert matrices stored as one fused 3-D tensor `[cols, rows, n_expert]`.
+///
+/// A set can also be a row-offset view of a larger stack (see [`ExpertSet::rows_view`]): each expert's block in
+/// the buffer keeps its stored row count, and the view reads a contiguous run of rows from inside it.
 #[derive(Clone, Copy)]
 pub struct ExpertSet<'a> {
     data: &'a [u8],
     ty: GgmlType,
+    /// Rows visible through this set.
     rows: usize,
     cols: usize,
+    /// Rows stored per expert block in `data`.
+    stored_rows: usize,
+    /// First stored row of this set inside each expert block.
+    row_offset: usize,
     /// Number of experts.
     pub n_expert: usize,
 }
@@ -41,16 +49,39 @@ impl<'a> ExpertSet<'a> {
             ty,
             rows,
             cols,
+            stored_rows: rows,
+            row_offset: 0,
             n_expert,
         })
+    }
+
+    /// The rows `start..start + count` of every expert, without copying: a fused gate+up tensor with `2n` rows per
+    /// expert (gate in rows `0..n`, up in `n..2n`) gives both as `rows_view(0, n)` and `rows_view(n, n)`.
+    ///
+    /// # Panics
+    /// If `start + count` exceeds this set's rows (a programming error).
+    #[must_use]
+    pub fn rows_view(&self, start: usize, count: usize) -> Self {
+        assert!(
+            start + count <= self.rows,
+            "rows {start}..{} outside a {}-row expert set",
+            start + count,
+            self.rows
+        );
+        Self {
+            rows: count,
+            row_offset: self.row_offset + start,
+            ..*self
+        }
     }
 
     /// Expert `e`'s matrix.
     #[must_use]
     pub fn get(&self, e: usize) -> Matrix<'a> {
-        let per = self.data.len() / self.n_expert;
+        let row_bytes = self.cols / self.ty.block_elems() * self.ty.block_bytes();
+        let base = e * self.stored_rows * row_bytes + self.row_offset * row_bytes;
         Matrix::new(
-            &self.data[e * per..(e + 1) * per],
+            &self.data[base..base + self.rows * row_bytes],
             self.ty,
             self.rows,
             self.cols,

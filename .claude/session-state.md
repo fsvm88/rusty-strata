@@ -11,7 +11,7 @@ Updated (goal mode: spec -> tests -> code, autonomous). Session ended on the use
 - Fixtures: synthetic qwen35moe and qwen4exp (+PLE) models in `crates/strata-engine/tests/common`.
 
 **Open (none blocked on the user):**
-- NEXT: implement MTP draft layer per S06 R010-R019 (spec verified, ~1.4k lines, 4-5 steps: Drafter trait in speculate.rs; forward_batch_all_residuals in model4.rs; fused gate/up ExpertSet view; mtp.rs binder+cell with f64 reference test; synthetic MTP fixture).
+- NEXT: MTP draft layer per S06 R010-R019. Step 1 (Drafter trait) committed; step 2 done UNCOMMITTED (`forward_batch_all_residuals` S06-R015 with tests; `ExpertSet::rows_view` fused gate/up view, tests/expert_view.rs; ci.sh green). Next: step 3 = mtp.rs binder + cell with f64 reference test + synthetic MTP fixture (R010-R014, R018).
 - (QSA done, verified vs llama.cpp: see S04 spec; remaining QSA gaps: tie order of a partial block, selected-cell sets not compared.)
 - S11 R010/R013 (SIMD parity, GPU spike) remain; R011/R012/R014 done.
 - GPU kernel spike (ADR 0002); integer dot kernels now cover Q4_K/Q5_K/Q6_K/IQ2_XXS/IQ3_XXS/IQ4_XS/IQ2_S/IQ3_S/IQ1_M/Q2_0 (Q8_0, IQ4_NL, floats still dequantise+dot); expert cache using the S08 plan, MTP draft layer (S06-R010+), sampled speculation modes.

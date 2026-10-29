@@ -811,7 +811,7 @@ impl<'a> Qwen4Exp<'a> {
         st: &mut SeqState4,
         tokens: &[u32],
     ) -> Result<Vec<f32>, ModelError> {
-        self.run_batch(st, tokens, false)
+        self.run_batch(st, tokens, false, None)
     }
 
     /// As [`Self::forward_batch`], but returns the logits after every token, row after row.
@@ -823,14 +823,33 @@ impl<'a> Qwen4Exp<'a> {
         st: &mut SeqState4,
         tokens: &[u32],
     ) -> Result<Vec<f32>, ModelError> {
-        self.run_batch(st, tokens, true)
+        self.run_batch(st, tokens, true, None)
     }
 
+    /// As [`Self::forward_batch_all`], and also returns the main residual streams of every token (S06-R015): row `t`
+    /// of the second value is `HC * n_embd` floats, the residual after the last layer for `tokens[t]`, before the
+    /// output head. The logits and residuals are bit-identical to those of [`Self::forward_batch_all`] and of
+    /// token-by-token feeding.
+    ///
+    /// # Errors
+    /// As [`Self::forward_batch`]; on error the state is untouched and nothing is returned.
+    pub fn forward_batch_all_residuals(
+        &self,
+        st: &mut SeqState4,
+        tokens: &[u32],
+    ) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
+        let mut residuals = Vec::new();
+        let logits = self.run_batch(st, tokens, true, Some(&mut residuals))?;
+        Ok((logits, residuals))
+    }
+
+    /// `res_out`, when given, receives the residual rows once the whole chunk has succeeded (none otherwise).
     fn run_batch(
         &self,
         st: &mut SeqState4,
         tokens: &[u32],
         all_rows: bool,
+        res_out: Option<&mut Vec<f32>>,
     ) -> Result<Vec<f32>, ModelError> {
         let hp = &self.hp;
         if tokens.is_empty() {
@@ -1063,6 +1082,9 @@ impl<'a> Qwen4Exp<'a> {
             self.output.matmul(&fin, rows, &mut logits);
         }
         ensure_finite(&logits, hp.n_layer, "logits")?;
+        if let Some(out) = res_out {
+            *out = res;
+        }
         st.pos += t as u32;
         st.prev = prev;
         Ok(logits)
