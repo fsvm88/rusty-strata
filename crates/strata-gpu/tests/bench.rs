@@ -199,3 +199,89 @@ fn bench_matvec() {
         );
     }
 }
+
+/// Device layer against the CPU layer, one token at a time (spec S19 G1 timing). Shape: 2048 wide, 16 query heads, 2
+/// key/value heads, head dim 128, FFN 6144: about 51 MB of Q8_0 weights, which fit in cache, so this is the optimistic
+/// case for the GPU. Times are medians over the tokens after a 2-token warm-up. Run in release
+/// (`cargo test --release`): the workspace has no opt-level overrides, so a debug build inflates the CPU and host-side
+/// numbers several-fold.
+#[test]
+#[ignore = "measurement, run with --ignored --nocapture"]
+fn bench_dense_layer() {
+    use common::layer_ref::{CpuLayer, Weights};
+    use strata_gpu::{DenseLayer, LayerShape, Ops};
+
+    let Some(gpu) = gpu_or_skip("bench_dense_layer") else {
+        return;
+    };
+    let info = gpu.info();
+    println!(
+        "adapter: {} | driver: {} ({}) | backend: {:?} | type: {:?} | timestamps: {}",
+        info.name,
+        info.driver,
+        info.driver_info,
+        info.backend,
+        info.device_type,
+        gpu.timestamps()
+    );
+    println!("cpu threads: {}", rayon::current_num_threads());
+    let s = LayerShape {
+        n_embd: 2048,
+        n_head: 16,
+        n_kv_head: 2,
+        head_dim: 128,
+        ffn: 6144,
+        max_ctx: 64,
+        eps: 1e-6,
+        rope_base: 1_000_000.0,
+    };
+    let mut rng = Rng::new(900);
+    let w = Weights::random(&mut rng, &s);
+    let ops = Ops::new(&gpu);
+    let mut dev = DenseLayer::new(&ops, s, &w.view()).expect("device layer");
+    let mut cpu = CpuLayer::new(s, w.view());
+    let weight_bytes: usize = [&w.q, &w.k, &w.v, &w.o, &w.gate, &w.up, &w.down]
+        .iter()
+        .map(|m| m.len())
+        .sum();
+    println!(
+        "layer: {} dispatches per token; Q8_0 weights {:.1} MB; KV cache {:.2} MB at {} cells",
+        dev.dispatches(),
+        weight_bytes as f64 / 1e6,
+        dev.kv_bytes() as f64 / 1e6,
+        s.max_ctx
+    );
+    let (mut wall, mut gpu_ns, mut cpu_t) = (Vec::new(), Vec::new(), Vec::new());
+    for pos in 0..32u32 {
+        let x: Vec<f32> = (0..s.n_embd).map(|_| rng.unit()).collect();
+        let t = Instant::now();
+        dev.forward(&gpu, &x).expect("forward");
+        let dt = t.elapsed().as_secs_f64() * 1e6;
+        if let Some(ns) = dev.time_last_token(&gpu).expect("timed rerun") {
+            gpu_ns.push(ns / 1e3);
+        }
+        let t = Instant::now();
+        cpu.forward(&x, pos);
+        let ct = t.elapsed().as_secs_f64() * 1e6;
+        if pos >= 2 {
+            wall.push(dt);
+            cpu_t.push(ct);
+        }
+    }
+    println!(
+        "device, encode+submit+wait+readback (median of {}): {:.0} us per token",
+        wall.len(),
+        median(wall)
+    );
+    let gpu_tail = gpu_ns[2..].to_vec();
+    println!(
+        "device, GPU pass time from timestamps (median of {}): {:.0} us per token",
+        gpu_tail.len(),
+        median(gpu_tail)
+    );
+    println!(
+        "cpu, strata_engine layer on the rayon pool (median of {}): {:.0} us per token",
+        cpu_t.len(),
+        median(cpu_t)
+    );
+}

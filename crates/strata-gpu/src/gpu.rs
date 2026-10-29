@@ -157,6 +157,15 @@ impl Gpu {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         enc.copy_buffer_to_buffer(src, 0, rb, 0, bytes);
         self.queue.submit(Some(enc.finish()));
+        self.map_read(rb, bytes)
+    }
+
+    /// Waits for all submitted work, then maps the first `bytes` of the mappable buffer `rb` and returns a copy.
+    /// Work copied into `rb` by an earlier submission is what is read.
+    ///
+    /// # Errors
+    /// [`GpuError::Map`] when the buffer cannot be mapped; [`GpuError::Device`] when waiting fails.
+    pub fn map_read(&self, rb: &wgpu::Buffer, bytes: u64) -> Result<Vec<u8>, GpuError> {
         let slice = rb.slice(..bytes);
         let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -172,6 +181,34 @@ impl Gpu {
             .to_vec();
         rb.unmap();
         Ok(out)
+    }
+
+    /// As [`Gpu::map_read`], reading `n` f32 values.
+    ///
+    /// # Errors
+    /// As [`Gpu::map_read`].
+    pub fn map_read_f32(&self, rb: &wgpu::Buffer, n: usize) -> Result<Vec<f32>, GpuError> {
+        let bytes = self.map_read(rb, (n * 4) as u64)?;
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect())
+    }
+
+    /// A uniform buffer holding `words` (little-endian u32s), padded to 16 bytes, writable later with [`Gpu::write`].
+    pub(crate) fn uniform(&self, words: &[u32]) -> wgpu::Buffer {
+        let mut data: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        data.resize(data.len().next_multiple_of(16).max(16), 0);
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: data.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&buf, 0, &data);
+        buf
     }
 
     /// Like [`Gpu::download`], reading `n` f32 values.

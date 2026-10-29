@@ -1,17 +1,27 @@
-//! Optional wgpu/WGSL compute spike (spec S11-R013, ADR 0009). **Not a backend**: no model code depends on this crate,
-//! and nothing in it is wired into the engine.
+//! Optional wgpu/WGSL GPU crate (spec S11-R013, ADR 0009, device graph of spec S19). **Not a backend**: no model code
+//! depends on this crate, and nothing in it is wired into the engine.
 //!
 //! - [`DeviceMatrix`]: quantised matrix-vector product, Q8_0 weights with f32 activations, and IQ2_S weights with Q8_K
-//!   activations (the integer scheme of `strata_gguf::vecdot`).
+//!   activations (the integer scheme of `strata_gguf::vecdot`). Spike kernels, one call per submission.
 //! - [`GdnStep`]: the gated delta-net recurrence step (`strata_engine::deltanet::delta_step`), state kept on the device.
+//! - [`Ops`] and [`DenseLayer`] (spec S19, G1): a device graph of one token's work, one submission and one readback per
+//!   token. Q8_0 weights, device-side Q8_0 activation quantisation (S11-R002 contract), RMS norm, NEOX rope, a
+//!   device-resident f32 KV cache, single-token GQA attention, and one dense layer. Tested against the CPU engine's
+//!   ops; not yet used by any model.
 //!
 //! Host code only; no `unsafe`. Creating a [`Gpu`] is the only thing that touches a GPU. [`Gpu::new`] returns
 //! `Ok(None)` when no Vulkan adapter exists, so callers can skip.
 
 mod gdn;
 mod gpu;
+mod graph;
+mod layer;
 mod matvec;
+mod ops;
 
 pub use gdn::GdnStep;
 pub use gpu::{Gpu, GpuError, f32_bytes};
+pub use graph::{Graph, Step, Timer};
+pub use layer::{DenseLayer, LayerShape, LayerWeights};
 pub use matvec::{Call, DeviceMatrix, MatvecKernels, Weights, batch_wall_ns, gpu_spans_ns};
+pub use ops::{AttnBuffers, AttnDims, Ops, rope_table};

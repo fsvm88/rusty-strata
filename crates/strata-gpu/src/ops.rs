@@ -1,0 +1,476 @@
+//! Device ops of spec S19 (G1): pipelines compiled once per device, one step builder per op, and host runners that
+//! execute one op on host data (for the per-op tests; a model never calls them).
+
+use crate::gpu::{Gpu, GpuError, f32_bytes};
+use crate::graph::{Graph, Step};
+
+const COMMON: &str = include_str!("shaders/common.wgsl");
+
+/// Largest workgroup x-count the device dispatch allows (the wrap of the matvec row mapping).
+const WRAP: u32 = 65535;
+
+/// The RoPE NEOX `(cos, sin)` table of position `pos` for head width `hd` (`hd / 2` pairs, interleaved as
+/// `[cos_0, sin_0, cos_1, sin_1, ...]`). Computed exactly as `strata_engine::rope` computes its angles: the angle of
+/// pair `i` is `pos * theta_scale^i` by repeated f32 multiplication, then `cos` and `sin` in f32 (spec S19-R006).
+#[must_use]
+pub fn rope_table(hd: usize, pos: u32, freq_base: f32) -> Vec<f32> {
+    let theta_scale = freq_base.powf(-2.0 / hd as f32);
+    let mut theta = pos as f32;
+    let mut out = Vec::with_capacity(hd);
+    for _ in 0..hd / 2 {
+        out.push(theta.cos());
+        out.push(theta.sin());
+        theta *= theta_scale;
+    }
+    out
+}
+
+/// Compiled pipelines of the G1 ops, and the device they run on.
+pub struct Ops<'g> {
+    gpu: &'g Gpu,
+    rmsnorm: wgpu::ComputePipeline,
+    quant: wgpu::ComputePipeline,
+    matvec: wgpu::ComputePipeline,
+    rope: wgpu::ComputePipeline,
+    attention: wgpu::ComputePipeline,
+    add: wgpu::ComputePipeline,
+    silu_mul: wgpu::ComputePipeline,
+    copy_pos: wgpu::ComputePipeline,
+}
+
+/// Buffers of one attention call (spec S19-R007). `kc` and `vc` are the device KV cache of the layer, `sc` the score
+/// scratch `[n_head][max_ctx]`.
+pub struct AttnBuffers<'a> {
+    /// Rotated queries `[n_head][head_dim]`.
+    pub q: &'a wgpu::Buffer,
+    /// Keys `[max_ctx][n_kv][head_dim]`.
+    pub kc: &'a wgpu::Buffer,
+    /// Values `[max_ctx][n_kv][head_dim]`.
+    pub vc: &'a wgpu::Buffer,
+    /// Score scratch `[n_head][max_ctx]`.
+    pub sc: &'a wgpu::Buffer,
+    /// Output `[n_head][head_dim]`.
+    pub out: &'a wgpu::Buffer,
+}
+
+/// Shape of one attention call (spec S19-R007).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttnDims {
+    /// Query heads.
+    pub n_head: u32,
+    /// Key/value heads (`n_head` must be a multiple of it).
+    pub n_kv: u32,
+    /// Head dimension (at most 256).
+    pub hd: u32,
+    /// Cache capacity in cells.
+    pub max_ctx: u32,
+}
+
+fn pipeline(gpu: &Gpu, label: &str, src: &str, entry: &str) -> wgpu::ComputePipeline {
+    let module = gpu
+        .device()
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+    gpu.device()
+        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: None,
+            module: &module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+}
+
+fn with_common(src: &str) -> String {
+    format!("{COMMON}\n{src}")
+}
+
+fn groups_1d(n: u32, per_group: u32) -> [u32; 3] {
+    [n.div_ceil(per_group).max(1), 1, 1]
+}
+
+impl<'g> Ops<'g> {
+    /// Compiles every G1 op for `gpu`.
+    #[must_use]
+    pub fn new(gpu: &'g Gpu) -> Self {
+        Self {
+            gpu,
+            rmsnorm: pipeline(gpu, "rmsnorm", include_str!("shaders/rmsnorm.wgsl"), "main"),
+            quant: pipeline(
+                gpu,
+                "quant_q8_0",
+                &with_common(include_str!("shaders/quant_q8_0.wgsl")),
+                "main",
+            ),
+            matvec: pipeline(
+                gpu,
+                "matvec_q8_0_q8",
+                &with_common(include_str!("shaders/matvec_q8_0_q8.wgsl")),
+                "main",
+            ),
+            rope: pipeline(
+                gpu,
+                "rope_neox",
+                include_str!("shaders/rope_neox.wgsl"),
+                "main",
+            ),
+            attention: pipeline(
+                gpu,
+                "attention_decode",
+                include_str!("shaders/attention_decode.wgsl"),
+                "main",
+            ),
+            add: pipeline(gpu, "add", include_str!("shaders/ewise.wgsl"), "add"),
+            silu_mul: pipeline(
+                gpu,
+                "silu_mul",
+                include_str!("shaders/ewise.wgsl"),
+                "silu_mul",
+            ),
+            copy_pos: pipeline(
+                gpu,
+                "copy_pos",
+                include_str!("shaders/ewise.wgsl"),
+                "copy_pos",
+            ),
+        }
+    }
+
+    /// The device this set of pipelines runs on.
+    #[must_use]
+    pub fn gpu(&self) -> &'g Gpu {
+        self.gpu
+    }
+
+    /// RMS norm of `rows` rows of `n` values: `y = (x * s) * gain`, `s = 1/sqrt(mean(x^2) + eps)` (spec S19-R005).
+    #[must_use]
+    pub fn rmsnorm(
+        &self,
+        x: &wgpu::Buffer,
+        gain: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) -> Step {
+        let p = self.gpu.uniform(&[n, rows, eps.to_bits(), 0]);
+        Step::new(
+            self.gpu,
+            &self.rmsnorm,
+            &[(0, x), (1, gain), (2, y), (3, &p)],
+            [rows, 1, 1],
+        )
+    }
+
+    /// Q8_0 quantisation of `n` activations into `n / 32` blocks (spec S19-R003).
+    #[must_use]
+    pub fn quantize(&self, x: &wgpu::Buffer, qa: &wgpu::Buffer, da: &wgpu::Buffer, n: u32) -> Step {
+        let nb = n / 32;
+        let p = self.gpu.uniform(&[nb, 0, 0, 0]);
+        Step::new(
+            self.gpu,
+            &self.quant,
+            &[(0, x), (1, qa), (2, da), (3, &p)],
+            groups_1d(nb, 64),
+        )
+    }
+
+    /// Q8_0 weights (`rows` x `cols`, raw GGUF bytes in `w`) times the quantised activation (`qa`, `da`) into
+    /// `y` (`rows` values) (spec S19-R004).
+    #[must_use]
+    pub fn matvec(
+        &self,
+        w: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        rows: u32,
+        cols: u32,
+    ) -> Step {
+        let blocks = cols / 32;
+        let p = self.gpu.uniform(&[rows, blocks, blocks * 34, WRAP]);
+        let groups = if rows <= WRAP {
+            [rows, 1, 1]
+        } else {
+            [WRAP, rows.div_ceil(WRAP), 1]
+        };
+        Step::new(
+            self.gpu,
+            &self.matvec,
+            &[(0, w), (1, qa), (2, da), (3, y), (4, &p)],
+            groups,
+        )
+    }
+
+    /// NEOX rotation of `rows` heads of `hd` values from `src` into `dst`, at the position in `tok` (spec S19-R006).
+    /// The output of row `r` goes to element `tok.pos * stride + r * hd`; `stride = 0` for a scratch buffer.
+    #[must_use]
+    pub fn rope(
+        &self,
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+        cs: &wgpu::Buffer,
+        tok: &wgpu::Buffer,
+        dims: [u32; 3],
+    ) -> Step {
+        let [rows, hd, stride] = dims;
+        let p = self.gpu.uniform(&[rows, hd, stride, 0]);
+        Step::new(
+            self.gpu,
+            &self.rope,
+            &[(0, src), (1, cs), (2, dst), (3, &p), (4, tok)],
+            groups_1d(rows * hd / 2, 64),
+        )
+    }
+
+    /// Single-token GQA attention over the device cache, cells `0..tok.n_cells` (spec S19-R007).
+    #[must_use]
+    pub fn attention(&self, bufs: &AttnBuffers, tok: &wgpu::Buffer, dims: AttnDims) -> Step {
+        let scale = 1.0 / (dims.hd as f32).sqrt();
+        let p = self.gpu.uniform(&[
+            dims.n_head,
+            dims.n_kv,
+            dims.hd,
+            dims.max_ctx,
+            scale.to_bits(),
+            0,
+            0,
+            0,
+        ]);
+        Step::new(
+            self.gpu,
+            &self.attention,
+            &[
+                (0, bufs.q),
+                (1, bufs.kc),
+                (2, bufs.vc),
+                (3, bufs.sc),
+                (4, bufs.out),
+                (5, &p),
+                (6, tok),
+            ],
+            [dims.n_head, 1, 1],
+        )
+    }
+
+    /// `o = a + b` for `n` values (spec S19-R008).
+    #[must_use]
+    pub fn add(&self, a: &wgpu::Buffer, b: &wgpu::Buffer, o: &wgpu::Buffer, n: u32) -> Step {
+        let p = self.gpu.uniform(&[n, 0, 0, 0]);
+        Step::new(
+            self.gpu,
+            &self.add,
+            &[(0, a), (1, b), (2, o), (3, &p)],
+            groups_1d(n, 64),
+        )
+    }
+
+    /// `o = silu(a) * b` for `n` values, `a` the gate and `b` the up projection (spec S19-R008).
+    #[must_use]
+    pub fn silu_mul(&self, a: &wgpu::Buffer, b: &wgpu::Buffer, o: &wgpu::Buffer, n: u32) -> Step {
+        let p = self.gpu.uniform(&[n, 0, 0, 0]);
+        Step::new(
+            self.gpu,
+            &self.silu_mul,
+            &[(0, a), (1, b), (2, o), (3, &p)],
+            groups_1d(n, 64),
+        )
+    }
+
+    /// Appends `n` values of `a` to `o` at cell `tok.pos` (the value half of the KV append, spec S19-R002).
+    #[must_use]
+    pub fn copy_pos(&self, a: &wgpu::Buffer, o: &wgpu::Buffer, tok: &wgpu::Buffer, n: u32) -> Step {
+        let p = self.gpu.uniform(&[n, 0, 0, 0]);
+        Step::new(
+            self.gpu,
+            &self.copy_pos,
+            &[(0, a), (2, o), (3, &p), (4, tok)],
+            groups_1d(n, 64),
+        )
+    }
+
+    /// A storage buffer holding `data` (readable for copy-out).
+    #[must_use]
+    pub fn buf_f32(&self, data: &[f32]) -> wgpu::Buffer {
+        let b = self.gpu.storage_zeroed(
+            (data.len() * 4).max(4) as u64,
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        );
+        self.gpu.write(&b, &f32_bytes(data));
+        b
+    }
+
+    /// A zeroed storage buffer of `bytes` bytes (a multiple of 4), readable for copy-out.
+    #[must_use]
+    pub fn buf_zero(&self, bytes: u64) -> wgpu::Buffer {
+        self.gpu.storage_zeroed(
+            bytes.max(4),
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        )
+    }
+
+    /// Runs `graph`, copies `n` f32 of `out` back and returns them (host runner for the per-op tests).
+    fn run_read_f32(
+        &self,
+        graph: &Graph,
+        out: &wgpu::Buffer,
+        n: usize,
+    ) -> Result<Vec<f32>, GpuError> {
+        let staging = self.gpu.staging((n * 4) as u64);
+        graph.execute(self.gpu, Some((out, &staging, (n * 4) as u64)));
+        self.gpu.map_read_f32(&staging, n)
+    }
+
+    /// Host runner: the Q8_0 quantiser on `x` (length a multiple of 32). Returns the quants as `n` bytes packed in u32
+    /// words and the block scales (f16-rounded), as the device holds them.
+    ///
+    /// # Errors
+    /// Read-back failures.
+    pub fn quantize_q8_0_host(&self, x: &[f32]) -> Result<(Vec<u32>, Vec<f32>), GpuError> {
+        let n = x.len() as u32;
+        let xb = self.buf_f32(x);
+        let nb = x.len() / 32;
+        let qa = self.buf_zero(u64::from(n));
+        let da = self.buf_zero((nb * 4) as u64);
+        let mut g = Graph::new();
+        g.push(self.quantize(&xb, &qa, &da, n));
+        let staging = self.gpu.staging(u64::from(n));
+        g.execute(self.gpu, Some((&qa, &staging, u64::from(n))));
+        let words = self
+            .gpu
+            .map_read(&staging, u64::from(n))?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let scales = self.run_read_f32(&Graph::new(), &da, nb)?;
+        Ok((words, scales))
+    }
+
+    /// Host runner: `W x` with Q8_0 weights `w` (`rows` x `cols`, raw GGUF bytes) and an f32 activation `x`, quantised
+    /// on the device first (S19-R003, S19-R004).
+    ///
+    /// # Errors
+    /// Read-back failures.
+    pub fn matvec_q8_0_host(
+        &self,
+        w: &[u8],
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+    ) -> Result<Vec<f32>, GpuError> {
+        let wb = self.gpu.upload(w);
+        let xb = self.buf_f32(x);
+        let qa = self.buf_zero(cols as u64);
+        let da = self.buf_zero((cols / 32 * 4) as u64);
+        let y = self.buf_zero((rows * 4) as u64);
+        let mut g = Graph::new();
+        g.push(self.quantize(&xb, &qa, &da, cols as u32));
+        g.push(self.matvec(&wb, &qa, &da, &y, rows as u32, cols as u32));
+        self.run_read_f32(&g, &y, rows)
+    }
+
+    /// Host runner: RMS norm of `rows` rows of `n` values with gain `gain` (length `n`).
+    ///
+    /// # Errors
+    /// Read-back failures.
+    pub fn rmsnorm_host(
+        &self,
+        x: &[f32],
+        gain: &[f32],
+        rows: usize,
+        n: usize,
+        eps: f32,
+    ) -> Result<Vec<f32>, GpuError> {
+        let xb = self.buf_f32(x);
+        let gb = self.buf_f32(gain);
+        let y = self.buf_zero((rows * n * 4) as u64);
+        let mut g = Graph::new();
+        g.push(self.rmsnorm(&xb, &gb, &y, n as u32, rows as u32, eps));
+        self.run_read_f32(&g, &y, rows * n)
+    }
+
+    /// Host runner: NEOX rotation of `rows` heads of `hd` values at position `pos`, with the host rope table.
+    ///
+    /// # Errors
+    /// Read-back failures.
+    pub fn rope_host(
+        &self,
+        x: &[f32],
+        rows: usize,
+        hd: usize,
+        pos: u32,
+        freq_base: f32,
+    ) -> Result<Vec<f32>, GpuError> {
+        let xb = self.buf_f32(x);
+        let cs = self.buf_f32(&rope_table(hd, pos, freq_base));
+        let tok = self.gpu.uniform(&[pos, pos + 1, 0, 0]);
+        let y = self.buf_zero((rows * hd * 4) as u64);
+        let mut g = Graph::new();
+        g.push(self.rope(&xb, &y, &cs, &tok, [rows as u32, hd as u32, 0]));
+        self.run_read_f32(&g, &y, rows * hd)
+    }
+
+    /// Host runner: attention of one query token over `n_cells` cells of host-side caches `kc`, `vc`
+    /// (`[max_ctx][n_kv][hd]`, only the first `n_cells` cells are read).
+    ///
+    /// # Errors
+    /// Read-back failures.
+    pub fn attention_host(
+        &self,
+        q: &[f32],
+        kc: &[f32],
+        vc: &[f32],
+        dims: AttnDims,
+        n_cells: usize,
+    ) -> Result<Vec<f32>, GpuError> {
+        let qb = self.buf_f32(q);
+        let kb = self.buf_f32(kc);
+        let vb = self.buf_f32(vc);
+        let sc = self.buf_zero(u64::from(dims.n_head) * u64::from(dims.max_ctx) * 4);
+        let out = self.buf_zero(u64::from(dims.n_head) * u64::from(dims.hd) * 4);
+        let tok = self
+            .gpu
+            .uniform(&[n_cells as u32 - 1, n_cells as u32, 0, 0]);
+        let bufs = AttnBuffers {
+            q: &qb,
+            kc: &kb,
+            vc: &vb,
+            sc: &sc,
+            out: &out,
+        };
+        let mut g = Graph::new();
+        g.push(self.attention(&bufs, &tok, dims));
+        self.run_read_f32(&g, &out, (dims.n_head * dims.hd) as usize)
+    }
+
+    /// Host runner: elementwise `a + b`.
+    ///
+    /// # Errors
+    /// Read-back failures.
+    pub fn add_host(&self, a: &[f32], b: &[f32]) -> Result<Vec<f32>, GpuError> {
+        let ab = self.buf_f32(a);
+        let bb = self.buf_f32(b);
+        let o = self.buf_zero((a.len() * 4) as u64);
+        let mut g = Graph::new();
+        g.push(self.add(&ab, &bb, &o, a.len() as u32));
+        self.run_read_f32(&g, &o, a.len())
+    }
+
+    /// Host runner: elementwise `silu(g) * u`.
+    ///
+    /// # Errors
+    /// Read-back failures.
+    pub fn silu_mul_host(&self, g_in: &[f32], u: &[f32]) -> Result<Vec<f32>, GpuError> {
+        let gb = self.buf_f32(g_in);
+        let ub = self.buf_f32(u);
+        let o = self.buf_zero((g_in.len() * 4) as u64);
+        let mut g = Graph::new();
+        g.push(self.silu_mul(&gb, &ub, &o, g_in.len() as u32));
+        self.run_read_f32(&g, &o, g_in.len())
+    }
+}

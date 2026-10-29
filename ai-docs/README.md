@@ -31,7 +31,7 @@ Status column is the spec's own status line. Coverage is what `cargo run -q -p x
 | [S08](specs/S08-expert-placement.md) | Expert placement, cache, offload | partial: profile file and placement planner implemented and tested, not wired into an engine; adaptive tier R013 and VRAM elastic R016 not implemented |
 | [S09](specs/S09-prefill.md) | Prefill (chunked, batched) | implemented (batched prefill bit-identical to token-by-token) |
 | [S10](specs/S10-conversation-cache.md) | Conversation / prompt cache, slot save-restore | partial: LRU prefix cache implemented and tested |
-| [S11](specs/S11-backend-and-numerics.md) | Backend abstraction, numerics contract, kernels | partial: scalar reference kernels; AVX2 integer and f32 dot kernels (ADR 0007); no AVX-512/NEON; wgpu spike only (R013); HIP not started |
+| [S11](specs/S11-backend-and-numerics.md) | Backend abstraction, numerics contract, kernels | partial: scalar reference kernels; AVX2 integer and f32 dot kernels (ADR 0007); no AVX-512/NEON; wgpu spike and the S19 G1 device layer (R013, test-only); HIP not started |
 | [S12](specs/S12-server-api.md) | HTTP server master spec | partial (see S12a-S12h) |
 | [S12a](specs/S12a-openai-chat.md) | OpenAI Chat Completions | implemented for the text subset |
 | [S12b](specs/S12b-anthropic-messages.md) | Anthropic Messages (+ count_tokens) | implemented for text, thinking, tool use; images and forced `tool_choice` not done |
@@ -50,6 +50,7 @@ Status column is the spec's own status line. Coverage is what `cargo run -q -p x
 | [S17c](specs/S17c-qwen2moe.md) | `qwen2moe` | implemented; llama.cpp oracle on a synthetic file; open S17c-U12 (Q8_0 float-order deviation); no real file |
 | [S17d](specs/S17d-mixtral.md) | Mixtral (`llama` with experts) | implemented; llama.cpp oracle on a synthetic file; Q8_0 drift finding closed (ADR 0008); no real file |
 | S18 | Vision input | deferred (not requested; no spec file) |
+| [S19](specs/S19-gpu-backend.md) | GPU backend: device graph, op list, numerics, memory budget, G1-G5 | drafted; G1 implemented as a test-only layer harness, R010 amended; G2-G5 not started |
 
 Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S18) with the same statuses.
 
@@ -63,7 +64,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S18) w
 - [0006](decisions/0006-mcp-and-web-app-out-of-scope.md) MCP client hub and web-app chat features out of scope (accepted; S12g not written)
 - [0007](decisions/0007-scoped-unsafe-simd.md) AVX2 integer kernels behind one scoped `unsafe` module (accepted, amended)
 - [0008](decisions/0008-mixtral-is-llama-with-experts.md) Mixtral is `llama` with experts; dense llama is refused (accepted)
-- [0009](decisions/0009-gpu-wgpu-wgsl-spike.md) GPU spike: wgpu/WGSL, optional `strata-gpu` crate; spike result, **not** accepted as a backend
+- [0009](decisions/0009-gpu-wgpu-wgsl-spike.md) GPU spike: wgpu/WGSL, optional `strata-gpu` crate; spike result plus G1 follow-up notes, **not** accepted as a backend
 
 ## Research (`research/`)
 
@@ -98,7 +99,7 @@ Outside `ai-docs/` but part of the evidence chain:
 - **CLI** (`strata-cli`): `serve`, `launch` (`--plan`, `--status`, `--stop`), `doctor`, `models list|catalog|pull`, `connect` (print, `--write`, `--check`), `config import/env`.
 - **Kernels:** AVX2 integer dot kernels for every integer-kernel type plus the f32 dot, bit-identical to the scalar path (ADR 0007); all 15 S01 types dequantise and multiply within tolerance of an f64 reference.
 - **Tokenizer:** gpt2 BPE with the `qwen35`, `qwen2` and `llama-bpe` pre-tokenizers; SentencePiece (`llama`). Goldens against llama.cpp: real Qwen vocabulary 1704/1704; SPM on a synthetic vocabulary and on llama.cpp's own SPM test vocabulary.
-- **Spike (not a backend):** `strata-gpu` (optional, wgpu 30 / WGSL, ADR 0009): Q8_0 and IQ2_S matvec and the gated delta-net step, tested against the CPU path (worst relative error 1.6e-7 and 6.6e-7); benchmark is an ignored test. No other crate depends on it. Tests skip without a Vulkan adapter.
+- **Spike and G1 (not a backend):** `strata-gpu` (optional, wgpu 30 / WGSL, ADR 0009, S19): spike kernels (Q8_0 and IQ2_S matvec, gated delta-net step; worst relative error 1.6e-7 and 6.6e-7 against the CPU path) and the G1 device graph: one dense qwen3moe-style layer in one submission per token, per stage 4.4e-7 against the CPU ops, end to end 1.6e-7 to 2.3e-7 on three shapes and 4.8e-3 on one token of a fourth, where one attention-output quant differs and cascades (S19-R010; flip-aware bound 2e-2). Release timing for one 50 MB layer: 438 us wall per token on the device, 246 us GPU pass, 1141 us on the CPU reference. Benchmarks are ignored tests. No model uses the crate. Tests skip without a Vulkan adapter.
 
 **Partial**
 

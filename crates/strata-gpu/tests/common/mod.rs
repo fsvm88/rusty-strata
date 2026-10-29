@@ -1,6 +1,8 @@
 //! Shared test helpers: a seeded PRNG (S11-R014) and GPU acquisition with an explicit skip note.
 #![allow(dead_code, missing_docs)]
 
+pub mod layer_ref;
+
 use strata_gpu::Gpu;
 
 /// xorshift64*: deterministic, seeded. Failure messages must print the seed.
@@ -58,4 +60,24 @@ pub fn rel_err(got: &[f32], want: &[f32]) -> f64 {
         .zip(want)
         .fold(0f64, |m, (g, w)| m.max(f64::from(g - w).abs()));
     diff / scale.max(f64::MIN_POSITIVE)
+}
+
+/// Random Q8_0 rows as raw GGUF bytes (`rows` x `cols`, 34-byte blocks): each block scale has magnitude in
+/// `[scale/2, scale]` with a random sign, and the 32 int8 quants cover the full range (-128..127).
+pub fn q8_0_rows(rng: &mut Rng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rows * cols / 32 * 34);
+    for _ in 0..rows * cols / 32 {
+        let mag = scale * (0.5 + 0.5 * rng.unit().abs());
+        let d = if rng.byte() & 1 == 0 { mag } else { -mag };
+        out.extend_from_slice(&strata_gguf::f32_to_f16(d).to_le_bytes());
+        for _ in 0..32 {
+            out.push(rng.byte());
+        }
+    }
+    out
+}
+
+/// `n` random values in [-1, 1).
+pub fn unit_vec(rng: &mut Rng, n: usize) -> Vec<f32> {
+    (0..n).map(|_| rng.unit()).collect()
 }

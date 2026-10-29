@@ -77,3 +77,11 @@ weights rotated over 256 MiB so they come from memory, see the bench's module do
 - The maintainer rules that WGSL shaders break ADR 0002. Then use candidate (a) or (c), or stay on the CPU.
 - The GPU numerics, f32 in WGSL, shift a full-model greedy decode away from the CPU reference beyond the S11 tolerance policy.
   Not tested here: the spike does not run a model.
+
+**Follow-up (spec S19, G1; the decision above stands, status still spike).**
+- *Q8_0 contract.* The G1 device graph follows S11-R002 for Q8_0: activations are quantised on the device (S19-R003), so the "f32 activations" caveat above no longer applies to the layer path. The spike's `DeviceMatrix` Q8_0 kernel still takes f32 activations; it is kept as the spike bench, not used by the layer.
+- *Whole-token graph, measured for one layer.* A 50.1 MB dense layer (2048 wide, FFN 6144, 22 dispatches) runs in 246 us of GPU pass time, and 438 us of wall time per token including host writes, submission, wait and readback (release build, RX 9070 XT, medians over 30 tokens). The CPU reference takes 1141 us for the same layer on 32 threads. That is 2.6x faster in wall time and 4.6x in pass time, for one cache-warm-optimistic layer. It is not a model measurement, so the invalidation condition (a whole-token graph slower than the CPU) is not met for one layer and remains open for a full model.
+- *Numerics.* Per stage on the device's own inputs the layer matches the CPU ops to 4.4e-7. End to end, shapes A to C match to 2e-7. On shape D, one token has one attention-output quant one step off (a 5e-7 float difference upstream), which cascades to 13 FFN-input and 128 activation quant differences and gives 4.8e-3 at the output (S19-R010). The strict 1e-3 end-to-end target is therefore not met on every token; the flip-aware bound is the amended contract. No greedy decision is measured here (no model run), so the "shift a full-model greedy decode" condition is still open for G4.
+- *Purity.* The shaders are still WGSL, and the maintainer has not ruled on it. G1 adds no new non-Rust source type; it adds more WGSL. Nothing built on it is accepted until the question is answered.
+- *Memory.* No device buffer is allocated outside a layer or op runner, and every test drops its `Gpu` at its end. Bytes per layer are stated in S19-R011.
+
