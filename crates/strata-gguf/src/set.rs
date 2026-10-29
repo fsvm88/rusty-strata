@@ -138,3 +138,96 @@ impl std::fmt::Debug for GgufSet {
             .finish()
     }
 }
+
+/// What a model is, independent of its file name and layout (spec S16-R002): three digests, each moving only with its
+/// own input, so a cache can tell "same weights, new tokenizer" from "different model".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelId {
+    /// `general.architecture`.
+    pub arch: String,
+    /// Hash of the architecture's hyper-parameters (`<arch>.*` keys).
+    pub hparams: String,
+    /// Hash of the tokenizer metadata (`tokenizer.*` keys).
+    pub tokenizer: String,
+    /// Hash of the tensor directory: names, shapes and storage types (not the weights' bytes).
+    pub quants: String,
+}
+
+impl std::fmt::Display for ModelId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{}:{}:{}",
+            self.arch, self.hparams, self.tokenizer, self.quants
+        )
+    }
+}
+
+fn digest(parts: impl IntoIterator<Item = String>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p.as_bytes());
+    }
+    h.finalize()
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl GgufSet {
+    /// The model identity, computed from metadata and the tensor directory only.
+    #[must_use]
+    pub fn model_id(&self) -> ModelId {
+        let arch = self
+            .get_str("general.architecture")
+            .unwrap_or("unknown")
+            .to_owned();
+        let prefix = format!("{arch}.");
+        let mut meta: Vec<&(String, Value)> = self.shards[0].metadata().iter().collect();
+        meta.sort_by(|a, b| a.0.cmp(&b.0));
+        let part = |keep: &dyn Fn(&str) -> bool| {
+            digest(
+                meta.iter()
+                    .filter(|(k, _)| keep(k))
+                    .map(|(k, v)| format!("{k}={v:?}")),
+            )
+        };
+        let hparams = part(&|k| k.starts_with(&prefix) || k == "general.architecture");
+        let tokenizer = part(&|k| k.starts_with("tokenizer."));
+        let mut tensors: Vec<&TensorInfo> = self
+            .order
+            .iter()
+            .filter_map(|n| self.tensor_info(n))
+            .collect();
+        tensors.sort_by(|a, b| a.name.cmp(&b.name));
+        let quants = digest(
+            tensors
+                .iter()
+                .map(|t| format!("{}:{:?}:{:?}", t.name, t.dims, t.ty)),
+        );
+        ModelId {
+            arch,
+            hparams,
+            tokenizer,
+            quants,
+        }
+    }
+
+    /// Checks that every shard's file holds all the bytes its tensor directory promises (a download cut short, a
+    /// damaged copy). Reading such a file through the memory map would end in a crash (SIGBUS), so loaders call this
+    /// first (spec S16-R005).
+    ///
+    /// # Errors
+    /// [`GgufError::DataOutOfRange`] naming the first tensor that reaches beyond the file.
+    pub fn check_complete(&self) -> Result<()> {
+        for s in &self.shards {
+            for t in s.tensors() {
+                s.tensor_data(t)?;
+            }
+        }
+        Ok(())
+    }
+}

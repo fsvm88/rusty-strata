@@ -1,6 +1,6 @@
 # S16: Model files, "packs", catalog, downloads
 
-Status: **drafted, shallow**. Crate target: `strata-models`.
+Status: **R002 (`GgufSet::model_id`, three SHA-256 digests) and R005 (`GgufSet::check_complete`, called by CpuEngine at open/load: the truncated Distill file now fails fast with the cut tensor named instead of a SIGBUS risk) implemented and tested; R001 holds (no pack step exists); R004 downloads, R006, R007 not started.** Original status: drafted, shallow. Crate target: `strata-models`.
 
 ## Purpose
 Upstream converts the downloaded GGUF into a "pack" (repacked dense weights + tokenizer + conversion manifests) before first use, and keeps separate MTP/draft files. Decide what we keep, what we drop, and how model files are found, verified and downloaded.

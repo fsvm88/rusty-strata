@@ -99,6 +99,8 @@ struct Loaded {
 impl Loaded {
     fn open(path: &Path) -> Result<Self, LoadError> {
         let set = Box::new(GgufSet::open(path)?);
+        // a cut-short file would crash the process (SIGBUS) mid-generation: refuse it here (spec S16-R005)
+        set.check_complete()?;
         // SAFETY: `set` is heap-allocated and owned by the returned `Loaded`, which drops `model` (the only borrower)
         // before `set`; the 'static lifetime never escapes this struct's methods.
         let static_set: &'static GgufSet = unsafe { &*std::ptr::from_ref::<GgufSet>(&*set) };
@@ -155,6 +157,7 @@ impl CpuEngine {
     /// [`LoadError`].
     pub fn open_lazy(path: &Path, name: &str, context: usize) -> Result<Self, LoadError> {
         let set = GgufSet::open(path)?;
+        set.check_complete()?;
         let tok = Tokenizer::from_gguf(&set)?;
         let template = ChatTemplate::from_gguf(&set)?;
         let stop = ["<|im_end|>", "<|endoftext|>"]
