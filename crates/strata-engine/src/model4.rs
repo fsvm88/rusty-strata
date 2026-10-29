@@ -40,6 +40,56 @@ pub struct PleHp {
     pub vocab_sizes: Vec<u64>,
 }
 
+impl Hp4 {
+    /// Rejects values that would divide by zero or index out of range later (spec S17-R003).
+    ///
+    /// # Errors
+    /// [`ModelError::Hparam`] naming the first offending field.
+    pub fn validate(&self) -> Result<(), ModelError> {
+        let positive = [
+            ("block_count", self.n_layer),
+            ("embedding_length", self.n_embd),
+            ("attention.head_count", self.n_head),
+            ("attention.head_count_kv", self.n_head_kv),
+            ("attention.key_length", self.head_dim),
+            ("expert_count", self.n_expert),
+            ("expert_used_count", self.n_expert_used),
+            ("ssm.conv_kernel", self.linear.conv_kernel),
+            ("ssm.state_size", self.linear.head_dim),
+            ("ssm.group_count", self.linear.n_k_heads),
+            ("ssm.time_step_rank", self.linear.n_v_heads),
+            ("vocabulary size", self.n_vocab),
+        ];
+        let bad = |m: &str| Err(ModelError::Hparam(m.to_owned()));
+        if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
+            return Err(ModelError::Hparam(format!("{name} is zero")));
+        }
+        if self.recurrent.len() != self.n_layer {
+            return bad("recurrent layer map does not match block_count");
+        }
+        if !self.n_head.is_multiple_of(self.n_head_kv) {
+            return bad("attention.head_count is not a multiple of head_count_kv");
+        }
+        if self.n_expert_used > self.n_expert {
+            return bad("expert_used_count exceeds expert_count");
+        }
+        if self.n_rot > self.head_dim || !self.n_rot.is_multiple_of(2) {
+            return bad("rope.dimension_count must be even and at most key_length");
+        }
+        if !self.linear.n_v_heads.is_multiple_of(self.linear.n_k_heads) {
+            return bad("ssm.time_step_rank is not a multiple of ssm.group_count");
+        }
+        if !(self.eps.is_finite()
+            && self.eps > 0.0
+            && self.rope_base.is_finite()
+            && self.rope_base > 0.0)
+        {
+            return bad("rms epsilon and rope base must be positive and finite");
+        }
+        Ok(())
+    }
+}
+
 impl PleHp {
     /// Hash heads: `(ngram - 1) * heads_per_ngram`.
     #[must_use]
@@ -213,6 +263,9 @@ impl<'a> Qwen4Exp<'a> {
             n_v_heads: key_u(set, &p("ssm.time_step_rank"))?,
         };
         let interval = set.get_u64(&p("full_attention_interval")).unwrap_or(4) as usize;
+        if interval == 0 {
+            return Err(ModelError::Hparam("full_attention_interval is zero".into()));
+        }
         let recurrent: Vec<bool> = match set.get(&p("attention.recurrent_layers")) {
             Some(Value::Array(a)) if a.len() >= n_layer => a
                 .iter()
@@ -290,6 +343,7 @@ impl<'a> Qwen4Exp<'a> {
             n_vocab: tok.dims[1] as usize,
             ple,
         };
+        hp.validate()?;
         let n_ff_exp = key_u(set, &p("expert_feed_forward_length"))?;
         let n_ff_shexp = key_u(set, &p("expert_shared_feed_forward_length"))?;
         let tok_embd = matrix(set, "token_embd.weight", n_embd, hp.n_vocab)?;
