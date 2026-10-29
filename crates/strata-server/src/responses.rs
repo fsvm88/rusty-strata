@@ -586,7 +586,9 @@ pub fn parse_request(body: &Value) -> Result<(ChatRequest, Parsed), RespError> {
         .get("include")
         .and_then(Value::as_array)
         .is_some_and(|a| a.iter().any(|v| v == "reasoning.encrypted_content"));
+    let force = crate::toolcall::forced_opening(obj.get("tool_choice"), tools.as_deref());
     let chat = ChatRequest {
+        force,
         messages,
         tools,
         kwargs,

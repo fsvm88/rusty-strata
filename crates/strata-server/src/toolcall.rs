@@ -150,3 +150,52 @@ impl ToolParser {
         Some((name.to_owned(), Value::Object(args)))
     }
 }
+
+/// `tool_choice` in any of the three APIs' shapes -> `("auto"|"none"|"required"|"named"|"unknown", name)`.
+fn choice_of(choice: Option<&Value>) -> (&'static str, Option<&str>) {
+    match choice {
+        None | Some(Value::Null) => ("auto", None),
+        Some(Value::String(s)) => match s.as_str() {
+            "auto" => ("auto", None),
+            "none" => ("none", None),
+            "required" => ("required", None),
+            _ => ("unknown", None),
+        },
+        Some(Value::Object(o)) => match o.get("type").and_then(Value::as_str) {
+            Some("auto") => ("auto", None),
+            Some("none") => ("none", None),
+            Some("any" | "required") => ("required", None),
+            Some("function" | "tool") => {
+                let name = o
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .or_else(|| o.get("name").and_then(Value::as_str))
+                    .filter(|n| !n.is_empty());
+                name.map_or(("unknown", None), |n| ("named", Some(n)))
+            }
+            _ => ("unknown", None),
+        },
+        Some(_) => ("unknown", None),
+    }
+}
+
+/// The text that opens the call a forced `tool_choice` demands (spec S12d-R007); `None` = the model decides.
+/// Values that cannot be honoured act as `auto`.
+#[must_use]
+pub fn forced_opening(choice: Option<&Value>, tools: Option<&[Value]>) -> Option<String> {
+    let names: Vec<&str> = tools
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    let (kind, name) = choice_of(choice);
+    match (kind, name) {
+        ("required", _) if names.len() == 1 => {
+            Some(format!("<tool_call>\n<function={}>\n", names[0]))
+        }
+        ("required", _) if !names.is_empty() => Some("<tool_call>\n<function=".to_owned()),
+        ("named", Some(n)) if names.contains(&n) => Some(format!("<tool_call>\n<function={n}>\n")),
+        _ => None,
+    }
+}

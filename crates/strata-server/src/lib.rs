@@ -226,6 +226,7 @@ pub(crate) enum Out {
 pub(crate) struct Prepared {
     pub(crate) ids: Vec<u32>,
     pub(crate) thinking: bool,
+    pub(crate) force: Option<String>,
     pub(crate) max_new: usize,
     pub(crate) req: ChatRequest,
 }
@@ -255,11 +256,19 @@ pub(crate) fn prepare_request(
     for (k, v) in &req.kwargs {
         ctx[k] = v.clone();
     }
+    if req.force.is_some() {
+        // the server writes the call's opening itself: no thinking first (spec S12d-R008)
+        ctx["enable_thinking"] = json!(false);
+        ctx.as_object_mut().map(|o| o.remove("reasoning_effort"));
+    }
     let rendered = engine.chat_template().render(&ctx).map_err(|e| match e {
         strata_template::TemplateError::Refused(m) => ApiError::invalid(m),
         other => ApiError::invalid(other.to_string()),
     })?;
-    let (text, plain) = prompt::unmark(&rendered, &literals);
+    let (mut text, plain) = prompt::unmark(&rendered, &literals);
+    if let Some(f) = &req.force {
+        text.push_str(f);
+    }
     let ids = tok
         .encode_with_plain(&text, true, &plain)
         .map_err(|e| ApiError::invalid(e.to_string()))?;
@@ -288,6 +297,7 @@ pub(crate) fn prepare_request(
     Ok(Prepared {
         ids,
         thinking,
+        force: req.force.clone(),
         max_new,
         req,
     })
@@ -374,6 +384,10 @@ fn spawn_generation(
         let mut detok = tok.detokenizer();
         let mut think = ThinkSplitter::new(p.thinking);
         let mut tools = ToolParser::new(tool_schemas(p.req.tools.as_deref()));
+        if let Some(f) = &p.force {
+            // the opening is already in the prompt; the parser reads the reply as the rest of that call
+            let _ = tools.push(f);
+        }
         let mut stops = StopMatcher::new(p.req.stop.clone());
         let prompt_tokens = p.ids.len();
         let gen_req = GenRequest {

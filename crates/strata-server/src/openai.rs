@@ -23,6 +23,8 @@ pub struct ChatRequest {
     pub sampling: SamplerParams,
     /// Stop strings.
     pub stop: Vec<String>,
+    /// Text that opens the call a forced `tool_choice` demands (spec S12d-R007).
+    pub force: Option<String>,
 }
 
 /// Maps a client's reasoning effort spelling onto the template's kwargs (spec S12 pipeline step 2).
@@ -229,7 +231,9 @@ pub fn parse_chat_request(req: &Value) -> Result<ChatRequest, ApiError> {
 
     let sampling = parse_sampling(req)?;
     let stop = stop_strings(req).map_err(ApiError::invalid)?;
+    let force = crate::toolcall::forced_opening(obj.get("tool_choice"), tools.as_deref());
     Ok(ChatRequest {
+        force,
         messages,
         tools,
         kwargs,
