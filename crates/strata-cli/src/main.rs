@@ -118,14 +118,29 @@ struct LaunchArgs {
     #[arg(long)]
     config: Option<PathBuf>,
     /// Port (default 8080).
-    #[arg(long, default_value_t = 8080)]
-    port: u16,
+    #[arg(long)]
+    port: Option<u16>,
     /// Context length in tokens (default 8192).
-    #[arg(long, default_value_t = 8192)]
-    context: u64,
-    /// `local` (this computer) or `lan` (the network; generates an API key).
-    #[arg(long, default_value = "local")]
-    access: String,
+    #[arg(long)]
+    context: Option<u64>,
+    /// `local` (default: this computer) or `lan` (the network; generates an API key).
+    #[arg(long)]
+    access: Option<String>,
+    /// Start from a saved preset (command-line options override it for this start).
+    #[arg(long)]
+    preset: Option<String>,
+    /// Save the choices of this launch as a preset.
+    #[arg(long)]
+    save_preset: Option<String>,
+    /// List saved presets.
+    #[arg(long)]
+    list_presets: bool,
+    /// Delete a saved preset.
+    #[arg(long)]
+    delete_preset: Option<String>,
+    /// Directory of presets (default ~/.config/strata/launch-presets).
+    #[arg(long)]
+    presets_dir: Option<PathBuf>,
     /// Use this API key.
     #[arg(long)]
     api_key: Option<String>,
@@ -324,6 +339,81 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    let presets_dir = a.presets_dir.clone().unwrap_or_else(|| {
+        let base = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || {
+                    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+                        .join(".config")
+                },
+                PathBuf::from,
+            );
+        base.join("strata/launch-presets")
+    });
+    if a.list_presets {
+        let all = strata_cli::presets::list(&presets_dir);
+        let human = if all.is_empty() {
+            "No presets saved. Use --save-preset NAME with a launch.".to_owned()
+        } else {
+            all.iter()
+                .map(|p| {
+                    format!(
+                        "{}  {}  context {}  port {}",
+                        p.name,
+                        p.model
+                            .as_ref()
+                            .map_or("?".into(), |m| m.display().to_string()),
+                        p.context.map_or("-".into(), |c| c.to_string()),
+                        p.port.map_or("-".into(), |c| c.to_string())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let js: Vec<_> = all
+            .iter()
+            .map(|p| serde_json::json!({"name": p.name, "model": p.model, "config": p.config, "context": p.context, "access": p.access, "port": p.port, "last_used": p.last_used}))
+            .collect();
+        say(human, serde_json::json!({"ok": true, "presets": js}));
+        return Ok(());
+    }
+    if let Some(name) = &a.delete_preset {
+        let gone = strata_cli::presets::delete(&presets_dir, name)
+            .map_err(|e| CliError::Engine(e.to_string()))?;
+        say(
+            if gone {
+                format!("Deleted preset {name}.")
+            } else {
+                format!("No preset named {name}.")
+            },
+            serde_json::json!({"ok": true, "deleted": gone}),
+        );
+        return Ok(());
+    }
+    let preset = a
+        .preset
+        .as_deref()
+        .map(|n| strata_cli::presets::load(&presets_dir, n))
+        .transpose()
+        .map_err(|e| CliError::Usage(e.to_string()))?;
+    let pv = preset.as_ref();
+    let port = a.port.or_else(|| pv.and_then(|p| p.port)).unwrap_or(8080);
+    let context = a
+        .context
+        .or_else(|| pv.and_then(|p| p.context))
+        .unwrap_or(8192);
+    let access_name = a
+        .access
+        .clone()
+        .or_else(|| pv.and_then(|p| p.access.clone()))
+        .unwrap_or_else(|| "local".into());
+    let model_arg = a.model.clone().or_else(|| pv.and_then(|p| p.model.clone()));
+    let config_arg = a
+        .config
+        .clone()
+        .or_else(|| pv.and_then(|p| p.config.clone()));
     let running = read_all(&dir, &is_alive);
     if a.status {
         if running.is_empty() {
@@ -356,10 +446,7 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         return Ok(());
     }
     if a.show_key {
-        let r = running
-            .iter()
-            .find(|r| r.port == a.port)
-            .or(running.first());
+        let r = running.iter().find(|r| r.port == port).or(running.first());
         return match r.and_then(|r| r.api_key.as_deref()) {
             Some(k) => {
                 say(k.to_owned(), serde_json::json!({"ok": true, "key": k}));
@@ -369,12 +456,7 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         };
     }
     if a.stop {
-        let explicit = std::env::args().any(|x| x == "--port" || x.starts_with("--port="));
-        let stopped = stop(
-            &dir,
-            explicit.then_some(a.port),
-            std::time::Duration::from_secs(20),
-        )?;
+        let stopped = stop(&dir, a.port, std::time::Duration::from_secs(20))?;
         say(
             if stopped.is_empty() {
                 "Nothing was running.".into()
@@ -392,7 +474,7 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         );
         return Ok(());
     }
-    let access = match a.access.as_str() {
+    let access = match access_name.as_str() {
         "local" => Access::Local,
         "lan" => Access::Lan,
         other => {
@@ -401,7 +483,7 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
             )));
         }
     };
-    let model = a.model.clone().ok_or_else(|| {
+    let model = model_arg.ok_or_else(|| {
         CliError::Usage("no model: pass --model PATH (see `strata models list`)".into())
     })?;
     if !model.is_file() {
@@ -411,9 +493,9 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         )));
     }
     let want = Wanted {
-        port: a.port,
+        port,
         model: model.clone(),
-        context: a.context,
+        context,
         access,
     };
     let net = resolve_network(
@@ -424,7 +506,7 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         a.no_api_key,
         a.new_key,
     );
-    let existing = running.iter().find(|r| r.port == a.port);
+    let existing = running.iter().find(|r| r.port == port);
     let decision = decide(existing, &want, a.restart);
     if a.plan {
         let what = match &decision {
@@ -437,13 +519,13 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
             format!(
                 "model {}\ncontext {}\naccess {} ({}:{})\napi key {}\nwould: {what}\nnothing is downloaded",
                 model.display(),
-                a.context,
+                context,
                 access.name(),
                 net.host,
-                a.port,
+                port,
                 if net.api_key.is_some() { "yes" } else { "no" }
             ),
-            serde_json::json!({"ok": true, "model": model, "context": a.context, "access": access.name(), "host": net.host, "port": a.port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
+            serde_json::json!({"ok": true, "model": model, "context": context, "access": access.name(), "host": net.host, "port": port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
         );
         return Ok(());
     }
@@ -463,12 +545,12 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
             return Ok(());
         }
         Decision::RestartFirst => {
-            stop(&dir, Some(a.port), std::time::Duration::from_secs(20))?;
+            stop(&dir, Some(port), std::time::Duration::from_secs(20))?;
         }
         Decision::Start => {}
     }
     std::fs::create_dir_all(&dir)?;
-    let log = std::fs::File::create(dir.join(format!("launch-{}.log", a.port)))?;
+    let log = std::fs::File::create(dir.join(format!("launch-{}.log", port)))?;
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
     cmd.arg("serve")
         .arg("--model")
@@ -476,10 +558,10 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         .arg("--host")
         .arg(&net.host)
         .arg("--port")
-        .arg(a.port.to_string())
+        .arg(port.to_string())
         .arg("--context")
-        .arg(a.context.to_string());
-    if let Some(c) = &a.config {
+        .arg(context.to_string());
+    if let Some(c) = &config_arg {
         cmd.arg("--config").arg(c);
     }
     match &net.api_key {
@@ -499,11 +581,11 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     let mut child = cmd.spawn()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
     loop {
-        if health_ok(&net.host, a.port) {
+        if health_ok(&net.host, port) {
             break;
         }
         if let Some(st) = child.try_wait()? {
-            let tail = std::fs::read_to_string(dir.join(format!("launch-{}.log", a.port)))
+            let tail = std::fs::read_to_string(dir.join(format!("launch-{}.log", port)))
                 .unwrap_or_default();
             let last = tail.lines().last().unwrap_or("").to_owned();
             return Err(CliError::Engine(format!(
@@ -520,15 +602,37 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     }
     let state = RunState {
         pid: child.id(),
-        port: a.port,
+        port,
         host: net.host.clone(),
         access: access.name().into(),
         model: model.display().to_string(),
-        context: a.context,
+        context,
         api_key: net.api_key.clone(),
         started_at: now,
     };
     state.write(&dir)?;
+    // remember the choices: --save-preset stores them, --preset stamps its last use
+    let remember = |p: strata_cli::presets::Preset| {
+        if let Err(e) = strata_cli::presets::save(&presets_dir, &p) {
+            eprintln!("warning: preset not saved: {e}");
+        }
+    };
+    if let Some(name) = &a.save_preset {
+        remember(strata_cli::presets::Preset {
+            name: name.clone(),
+            model: Some(model.clone()),
+            config: config_arg.clone(),
+            context: Some(context),
+            access: Some(access.name().into()),
+            port: Some(port),
+            last_used: Some(now),
+        });
+    } else if let Some(p) = preset {
+        remember(strata_cli::presets::Preset {
+            last_used: Some(now),
+            ..p
+        });
+    }
     let url = format!(
         "http://{}:{}",
         if net.host == "0.0.0.0" {
@@ -536,7 +640,7 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         } else {
             &net.host
         },
-        a.port
+        port
     );
     let key_line = net.api_key.as_deref().map_or(String::new(), |k| {
         format!(
