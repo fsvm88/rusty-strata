@@ -61,6 +61,8 @@ pub struct ModelCfg {
     pub context: Option<u64>,
     /// KV cache precision: `f32` (default), `f16` or `int8`.
     pub kv: Option<String>,
+    /// Longest prompt-lookup draft verified per step (0 = off). Never changes the text.
+    pub lookup_draft: Option<u64>,
 }
 
 /// `[server]`.

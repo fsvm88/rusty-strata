@@ -113,6 +113,24 @@ impl KvStore {
         }
     }
 
+    /// Drops everything after the first `n` values.
+    pub fn truncate(&mut self, n: usize) {
+        match self {
+            Self::F32(v) => v.truncate(n),
+            Self::F16(v) => v.truncate(n),
+            Self::Int8 { q, scales } => {
+                if n == 0 {
+                    q.clear();
+                    scales.clear();
+                } else if !scales.is_empty() {
+                    let row_len = q.len() / scales.len();
+                    q.truncate(n);
+                    scales.truncate(n / row_len);
+                }
+            }
+        }
+    }
+
     /// Reads values `[start, start + out.len())` as f32; `row_len` is the quantisation row.
     pub fn read(&self, start: usize, out: &mut [f32], row_len: usize) {
         match self {
@@ -178,6 +196,12 @@ impl KvCache {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.k.bytes() + self.v.bytes()
+    }
+
+    /// Drops cells past the first `values` stored values of each side (rollback after a rejected draft).
+    pub fn truncate(&mut self, values: usize) {
+        self.k.truncate(values);
+        self.v.truncate(values);
     }
 }
 

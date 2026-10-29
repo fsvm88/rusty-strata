@@ -1,0 +1,440 @@
+//! S06-R030: the prompt-lookup drafter, and rollback of sequence state (S06-R004).
+#![allow(missing_docs)]
+mod common;
+
+use strata_engine::model::Qwen35Moe;
+use strata_engine::model4::Qwen4Exp;
+use strata_engine::speculate::LookupDrafter;
+use strata_gguf::GgufSet;
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+// covers S06-R030
+#[test]
+fn proposes_what_followed_the_last_three_tokens() {
+    let mut d = LookupDrafter::new(4);
+    assert!(d.draft().is_empty(), "no context, no draft");
+    d.extend(&[1, 2, 3, 10, 11, 12, 13, 14, 9, 1, 2, 3]);
+    assert_eq!(d.draft(), [10, 11, 12, 13], "at most max_draft tokens");
+    d.push(10);
+    assert_eq!(
+        d.draft(),
+        [11, 12, 13, 14],
+        "[2,3,10] occurred earlier, followed by 11"
+    );
+    d.push(77);
+    assert!(d.draft().is_empty(), "[3,10,77] never occurred");
+}
+
+// covers S06-R030
+#[test]
+fn the_most_recent_occurrence_wins_and_there_is_no_self_match() {
+    let mut d = LookupDrafter::new(3);
+    d.extend(&[5, 6, 7, 100, 5, 6, 7, 200, 201, 5, 6, 7]);
+    assert_eq!(
+        d.draft(),
+        [200, 201, 5],
+        "the later of two earlier occurrences"
+    );
+    let mut d = LookupDrafter::new(3);
+    d.extend(&[1, 2, 3]);
+    assert!(
+        d.draft().is_empty(),
+        "the suffix itself is not an earlier occurrence"
+    );
+    d.extend(&[1, 2, 3]);
+    assert_eq!(d.draft(), [1, 2, 3]);
+    assert_eq!(LookupDrafter::new(0).draft(), Vec::<u32>::new());
+    // pushing one by one equals extending
+    let (mut a, mut b) = (LookupDrafter::new(4), LookupDrafter::new(4));
+    let ctx = [4, 4, 4, 4, 9, 4, 4, 4];
+    a.extend(&ctx);
+    ctx.iter().for_each(|&t| b.push(t));
+    assert_eq!(a.draft(), b.draft());
+    assert_eq!(a.len(), 8);
+}
+
+const PROMPT: [u32; 9] = [5, 17, 3, 90, 41, 41, 8, 63, 2];
+
+// covers S06-R004
+#[test]
+fn rolling_back_and_replaying_equals_sequential_processing() {
+    let path = common::tiny_model_file("spec", 3, false);
+    let set = GgufSet::open(&path).unwrap();
+    let m = Qwen35Moe::load(&set).unwrap();
+    for kv in [
+        strata_engine::attention::KvFormat::F32,
+        strata_engine::attention::KvFormat::Int8,
+    ] {
+        let mut want = m.new_state_with(kv);
+        let rows_want: Vec<Vec<f32>> = PROMPT
+            .iter()
+            .map(|&t| m.forward(&mut want, t, None).unwrap())
+            .collect();
+        // all-rows logits of one batch equal the sequential rows
+        let mut st = m.new_state_with(kv);
+        let all = m.forward_batch_all(&mut st, &PROMPT).unwrap();
+        let nv = m.hp.n_vocab;
+        for (i, w) in rows_want.iter().enumerate() {
+            assert_eq!(bits(&all[i * nv..(i + 1) * nv]), bits(w), "{kv:?} row {i}");
+        }
+        // verify-window pattern: process a window, reject the tail, roll back, replay the kept part
+        for keep in 1..=4 {
+            let mut st = m.new_state_with(kv);
+            m.forward_batch(&mut st, &PROMPT[..3]).unwrap();
+            let ck = st.checkpoint();
+            m.forward_batch_all(&mut st, &PROMPT[3..8]).unwrap();
+            st.restore(&ck);
+            assert_eq!(st.pos, 3);
+            let got = m.forward_batch(&mut st, &PROMPT[3..3 + keep]).unwrap();
+            let mut seq = m.new_state_with(kv);
+            let mut last = Vec::new();
+            for &t in &PROMPT[..3 + keep] {
+                last = m.forward(&mut seq, t, None).unwrap();
+            }
+            assert_eq!(bits(&got), bits(&last), "{kv:?} keep {keep}");
+            assert_eq!(st.bytes(), seq.bytes(), "no stale KV cells left");
+            assert_eq!(
+                bits(&m.forward(&mut st, 7, None).unwrap()),
+                bits(&m.forward(&mut seq, 7, None).unwrap()),
+                "continuation"
+            );
+        }
+    }
+    drop(m);
+    drop(set);
+    std::fs::remove_file(path).unwrap();
+
+    // the same for qwen4exp with its per-layer-embedding history
+    let path = std::env::temp_dir().join(format!("strata-spec4-{}.gguf", std::process::id()));
+    std::fs::write(&path, common::tiny_qwen4_ple_bytes(5)).unwrap();
+    let set = GgufSet::open(&path).unwrap();
+    let m = Qwen4Exp::load(&set).unwrap();
+    for keep in 1..=4 {
+        let mut st = m.new_state();
+        m.forward_batch(&mut st, &PROMPT[..3]).unwrap();
+        let ck = st.checkpoint();
+        m.forward_batch_all(&mut st, &PROMPT[3..8]).unwrap();
+        st.restore(&ck);
+        let got = m.forward_batch(&mut st, &PROMPT[3..3 + keep]).unwrap();
+        let mut seq = m.new_state();
+        let mut last = Vec::new();
+        for &t in &PROMPT[..3 + keep] {
+            last = m.forward(&mut seq, t, None).unwrap();
+        }
+        assert_eq!(bits(&got), bits(&last), "qwen4exp keep {keep}");
+        assert_eq!(st.prev, seq.prev);
+    }
+    let mut st = m.new_state();
+    let all = m.forward_batch_all(&mut st, &PROMPT).unwrap();
+    let mut seq = m.new_state();
+    let nv = m.hp.n_vocab;
+    for (i, &t) in PROMPT.iter().enumerate() {
+        assert_eq!(
+            bits(&all[i * nv..(i + 1) * nv]),
+            bits(&m.forward(&mut seq, t, None).unwrap()),
+            "qwen4exp row {i}"
+        );
+    }
+    drop(m);
+    drop(set);
+    std::fs::remove_file(path).unwrap();
+}
+
+use std::cell::Cell;
+use strata_engine::model::{ModelError, SeqState};
+use strata_engine::sampler::SamplerParams;
+use strata_engine::speculate::{DecodeParams, Decoder, Ending, decode};
+
+struct Run<'a, 'm> {
+    model: &'a Qwen35Moe<'m>,
+    st: SeqState,
+    windows: &'a Cell<usize>,
+    rollbacks: &'a Cell<usize>,
+}
+
+impl Decoder for Run<'_, '_> {
+    type Checkpoint = strata_engine::model::Checkpoint;
+    fn feed(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
+        self.model.forward_batch(&mut self.st, t)
+    }
+    fn feed_all(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
+        self.windows.set(self.windows.get() + 1);
+        self.model.forward_batch_all(&mut self.st, t)
+    }
+    fn checkpoint(&self) -> Self::Checkpoint {
+        self.st.checkpoint()
+    }
+    fn restore(&mut self, ck: &Self::Checkpoint) {
+        self.rollbacks.set(self.rollbacks.get() + 1);
+        self.st.restore(ck);
+    }
+}
+
+fn run(
+    m: &Qwen35Moe,
+    prompt: &[u32],
+    sampling: &SamplerParams,
+    stop: &[u32],
+    max_new: usize,
+    max_draft: usize,
+) -> (Vec<u32>, Ending, usize, usize) {
+    let (windows, rollbacks) = (Cell::new(0), Cell::new(0));
+    let mut d = Run {
+        model: m,
+        st: m.new_state(),
+        windows: &windows,
+        rollbacks: &rollbacks,
+    };
+    let logits = d.feed(prompt).unwrap();
+    let mut out = Vec::new();
+    let (n, ending) = decode(
+        &mut d,
+        prompt,
+        logits,
+        &DecodeParams {
+            sampling,
+            stop,
+            max_new,
+            max_draft,
+        },
+        &|| false,
+        &mut |t| out.push(t),
+    )
+    .unwrap();
+    assert_eq!(n, out.len());
+    (out, ending, windows.get(), rollbacks.get())
+}
+
+// covers S06-R001
+// covers S06-R002
+// covers S06-R003
+// covers S06-R006
+#[test]
+fn drafts_never_change_the_tokens() {
+    let path = common::tiny_model_file("specdec", 17, false);
+    let set = GgufSet::open(&path).unwrap();
+    let m = Qwen35Moe::load(&set).unwrap();
+    // repeated phrases give the lookup drafter something to propose
+    let prompts: [&[u32]; 3] = [
+        &[5, 17, 3, 90, 41, 5, 17, 3, 90, 41, 5, 17, 3],
+        &[8, 8, 8, 8, 8, 8, 8, 8],
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+    ];
+    let greedy = SamplerParams {
+        temperature: 0.0,
+        ..SamplerParams::default()
+    };
+    let sampled = |seed| SamplerParams {
+        temperature: 0.9,
+        top_k: 20,
+        top_p: 0.95,
+        seed,
+        ..SamplerParams::default()
+    };
+    for prompt in prompts {
+        for params in [greedy, sampled(1), sampled(42)] {
+            for stop in [&[][..], &[7u32, 60][..]] {
+                for max_new in [1, 7, 20] {
+                    let (plain, end_plain, w0, _) = run(&m, prompt, &params, stop, max_new, 0);
+                    assert_eq!(w0, 0, "no drafting when off");
+                    for max_draft in [1, 3, 6] {
+                        let (spec, end_spec, w, r) =
+                            run(&m, prompt, &params, stop, max_new, max_draft);
+                        assert_eq!(
+                            spec, plain,
+                            "{prompt:?} {params:?} stop {stop:?} max_new {max_new} draft {max_draft}"
+                        );
+                        assert_eq!(end_spec, end_plain);
+                        assert!(spec.len() <= max_new, "never more than asked");
+                        let _ = (w, r);
+                    }
+                }
+            }
+        }
+    }
+    drop(m);
+    drop(set);
+    std::fs::remove_file(path).unwrap();
+}
+
+/// A model-free decoder: the next token depends on the last two tokens and the position, with a flat tail of
+/// alternatives so sampled runs deviate sometimes. Gives the drafter cycles to find and the verifier misses to reject.
+struct Fake<'a> {
+    seen: Vec<u32>,
+    windows: &'a Cell<usize>,
+    rollbacks: &'a Cell<usize>,
+}
+
+const V: usize = 24;
+
+impl Fake<'_> {
+    fn row(&self, upto: usize) -> Vec<f32> {
+        let h = &self.seen[..upto];
+        let (a, b) = (h[upto - 2] as usize, h[upto - 1] as usize);
+        let target = (a * 7 + b * 3 + upto % 3) % V;
+        (0..V)
+            .map(|i| {
+                let noise = ((i * 2_654_435 + a * 31 + b * 17) % 1000) as f32 / 1000.0;
+                noise * 2.0 + if i == target { 5.0 } else { 0.0 }
+            })
+            .collect()
+    }
+}
+
+impl Decoder for Fake<'_> {
+    type Checkpoint = usize;
+    fn feed(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
+        self.seen.extend_from_slice(t);
+        Ok(self.row(self.seen.len()))
+    }
+    fn feed_all(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
+        self.windows.set(self.windows.get() + 1);
+        let base = self.seen.len();
+        self.seen.extend_from_slice(t);
+        Ok((1..=t.len()).flat_map(|i| self.row(base + i)).collect())
+    }
+    fn checkpoint(&self) -> usize {
+        self.seen.len()
+    }
+    fn restore(&mut self, ck: &usize) {
+        self.rollbacks.set(self.rollbacks.get() + 1);
+        self.seen.truncate(*ck);
+    }
+}
+
+fn run_fake(
+    prompt: &[u32],
+    sampling: &SamplerParams,
+    stop: &[u32],
+    max_new: usize,
+    max_draft: usize,
+) -> (Vec<u32>, Ending, usize, usize) {
+    let (windows, rollbacks) = (Cell::new(0), Cell::new(0));
+    let mut d = Fake {
+        seen: Vec::new(),
+        windows: &windows,
+        rollbacks: &rollbacks,
+    };
+    let logits = d.feed(prompt).unwrap();
+    let mut out = Vec::new();
+    let (_, ending) = decode(
+        &mut d,
+        prompt,
+        logits,
+        &DecodeParams {
+            sampling,
+            stop,
+            max_new,
+            max_draft,
+        },
+        &|| false,
+        &mut |t| out.push(t),
+    )
+    .unwrap();
+    (out, ending, windows.get(), rollbacks.get())
+}
+
+// covers S06-R001
+// covers S06-R002
+// covers S06-R003
+// covers S06-R004
+// covers S06-R005
+// covers S06-R006
+#[test]
+fn verification_keeps_exactly_what_plain_decoding_produces() {
+    let prompt = [3u32, 9, 14, 2, 9, 14, 2, 9];
+    let greedy = SamplerParams {
+        temperature: 0.0,
+        ..SamplerParams::default()
+    };
+    // repetition penalties make the history matter: row t must see tail ++ window[..=t] (S06-R005)
+    let penalised = SamplerParams {
+        temperature: 0.0,
+        penalty_repeat: 1.3,
+        penalty_present: 0.4,
+        penalty_freq: 0.2,
+        ..SamplerParams::default()
+    };
+    let sampled = |seed| SamplerParams {
+        temperature: 0.8,
+        top_k: 8,
+        top_p: 0.95,
+        seed,
+        ..SamplerParams::default()
+    };
+    let (mut windows, mut rollbacks, mut full, mut stopped, mut cut) = (0, 0, 0, 0, 0);
+    for params in [greedy, penalised, sampled(1), sampled(2), sampled(99)] {
+        for stop in [&[][..], &[5u32][..], &[11u32, 17, 20][..]] {
+            for max_new in [1, 2, 3, 8, 40, 120] {
+                let (plain, end, w0, _) = run_fake(&prompt, &params, stop, max_new, 0);
+                assert_eq!(w0, 0);
+                for max_draft in [1, 2, 5, 8] {
+                    let (spec, end2, w, r) = run_fake(&prompt, &params, stop, max_new, max_draft);
+                    assert_eq!(
+                        spec, plain,
+                        "{params:?} stop {stop:?} max_new {max_new} draft {max_draft}"
+                    );
+                    assert_eq!(end2, end);
+                    assert!(spec.len() <= max_new);
+                    windows += w;
+                    rollbacks += r;
+                    full += w - r;
+                    stopped += usize::from(end == Ending::Stop);
+                    cut += usize::from(spec.len() == max_new);
+                }
+            }
+        }
+    }
+    assert!(windows > 100, "windows ran: {windows}");
+    assert!(rollbacks > 20, "wrong drafts were rolled back: {rollbacks}");
+    assert!(full > 20, "right drafts were kept whole: {full}");
+    assert!(
+        stopped > 0 && cut > 0,
+        "stop tokens and max_new both ended runs inside windows"
+    );
+}
+
+// covers S06-R007
+#[test]
+fn cancellation_is_honoured_between_windows() {
+    let (windows, rollbacks) = (Cell::new(0), Cell::new(0));
+    let mut d = Fake {
+        seen: Vec::new(),
+        windows: &windows,
+        rollbacks: &rollbacks,
+    };
+    let prompt = [3u32, 9, 14, 2, 9, 14, 2, 9];
+    let logits = d.feed(&prompt).unwrap();
+    let greedy = SamplerParams {
+        temperature: 0.0,
+        ..SamplerParams::default()
+    };
+    let emitted = Cell::new(0usize);
+    let mut out = Vec::new();
+    let (n, ending) = decode(
+        &mut d,
+        &prompt,
+        logits,
+        &DecodeParams {
+            sampling: &greedy,
+            stop: &[],
+            max_new: 100,
+            max_draft: 5,
+        },
+        &|| emitted.get() >= 10,
+        &mut |t| {
+            out.push(t);
+            emitted.set(emitted.get() + 1);
+        },
+    )
+    .unwrap();
+    assert_eq!(ending, Ending::Cancelled);
+    assert_eq!(n, out.len());
+    assert!(
+        (10..=16).contains(&n),
+        "stopped within one window of the request: {n}"
+    );
+}

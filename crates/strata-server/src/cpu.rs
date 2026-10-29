@@ -9,8 +9,8 @@ use strata_engine::attention::KvFormat;
 use strata_engine::model::{ModelError, Qwen35Moe, SeqState};
 use strata_engine::model4::{Qwen4Exp, SeqState4};
 use strata_engine::prefix_cache::PrefixCache;
-use strata_engine::sampler::sample_token;
 use strata_engine::slotfile::Slot;
+use strata_engine::speculate::{DecodeError, DecodeParams, Decoder, Ending, decode};
 use strata_gguf::{GgufError, GgufSet};
 use strata_template::{ChatTemplate, TemplateError};
 use strata_tok::{TokError, Tokenizer};
@@ -59,7 +59,28 @@ enum AnyState {
     Qwen4(SeqState4),
 }
 
+/// A rollback point of an [`AnyState`].
+enum AnyCheckpoint {
+    Qwen35(strata_engine::model::Checkpoint),
+    Qwen4(strata_engine::model4::Checkpoint4),
+}
+
 impl AnyState {
+    fn checkpoint(&self) -> AnyCheckpoint {
+        match self {
+            Self::Qwen35(s) => AnyCheckpoint::Qwen35(s.checkpoint()),
+            Self::Qwen4(s) => AnyCheckpoint::Qwen4(s.checkpoint()),
+        }
+    }
+
+    fn restore(&mut self, ck: &AnyCheckpoint) {
+        match (self, ck) {
+            (Self::Qwen35(s), AnyCheckpoint::Qwen35(c)) => s.restore(c),
+            (Self::Qwen4(s), AnyCheckpoint::Qwen4(c)) => s.restore(c),
+            _ => unreachable!("a checkpoint belongs to the state it was taken from"),
+        }
+    }
+
     fn bytes(&self) -> usize {
         match self {
             Self::Qwen35(s) => s.bytes(),
@@ -81,6 +102,15 @@ impl AnyModel {
         match (self, st) {
             (Self::Qwen35(m), AnyState::Qwen35(s)) => m.forward_batch(s, tokens),
             (Self::Qwen4(m), AnyState::Qwen4(s)) => m.forward_batch(s, tokens),
+            _ => unreachable!("state kind matches the model kind"),
+        }
+    }
+
+    /// As [`Self::feed`], with the logits after every token of the chunk.
+    fn feed_all(&self, st: &mut AnyState, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+        match (self, st) {
+            (Self::Qwen35(m), AnyState::Qwen35(s)) => m.forward_batch_all(s, tokens),
+            (Self::Qwen4(m), AnyState::Qwen4(s)) => m.forward_batch_all(s, tokens),
             _ => unreachable!("state kind matches the model kind"),
         }
     }
@@ -140,6 +170,8 @@ pub struct CpuEngine {
     turn: Option<u32>,
     /// Storage precision of the attention KV cache (spec S07-R004).
     kv: KvFormat,
+    /// Longest prompt-lookup draft verified per step; 0 turns speculation off (spec S06).
+    spec_draft: usize,
     /// Prompt tokens served from the cache by the latest request (for tests and diagnostics).
     pub last_reused: std::sync::atomic::AtomicUsize,
 }
@@ -184,6 +216,7 @@ impl CpuEngine {
             before_load: Vec::new(),
             turn: tok_turn,
             kv: KvFormat::default(),
+            spec_draft: 0,
             last_reused: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -192,6 +225,14 @@ impl CpuEngine {
     #[must_use]
     pub fn with_kv(mut self, kv: KvFormat) -> Self {
         self.kv = kv;
+        self
+    }
+
+    /// Verifies up to `n` prompt-lookup draft tokens per step (0 = off). The text never changes: a draft is kept
+    /// only when plain decoding would have produced it (spec S06-R001/R002).
+    #[must_use]
+    pub fn with_speculation(mut self, n: usize) -> Self {
+        self.spec_draft = n;
         self
     }
 
@@ -352,37 +393,54 @@ impl Engine for CpuEngine {
             }
             snapshot(&st, end, (end == req.ids.len()).then(|| logits.clone()));
         }
-        let mut history: Vec<i32> = req.ids.iter().map(|&i| i as i32).collect();
-        let mut produced = 0;
-        while produced < req.max_new {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(GenStats {
-                    completion_tokens: produced,
-                    cached_tokens: start,
-                    finish: Finish::Cancelled,
-                });
+        struct Run<'a> {
+            model: &'a AnyModel,
+            st: &'a mut AnyState,
+        }
+        impl Decoder for Run<'_> {
+            type Checkpoint = AnyCheckpoint;
+            fn feed(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
+                self.model.feed(self.st, t)
             }
-            let next = sample_token(&logits, &history, &req.sampling, produced as u64)
-                .map_err(|e| EngineError::Failed(e.to_string()))?;
-            if self.stop.contains(&next) {
-                return Ok(GenStats {
-                    completion_tokens: produced,
-                    cached_tokens: start,
-                    finish: Finish::Stop,
-                });
+            fn feed_all(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
+                self.model.feed_all(self.st, t)
             }
-            on_token(next);
-            req.progress.fetch_add(1, Ordering::Relaxed);
-            produced += 1;
-            history.push(next as i32);
-            if produced < req.max_new {
-                logits = model.feed(&mut st, &[next]).map_err(fail)?;
+            fn checkpoint(&self) -> AnyCheckpoint {
+                self.st.checkpoint()
+            }
+            fn restore(&mut self, ck: &AnyCheckpoint) {
+                self.st.restore(ck);
             }
         }
+        let params = DecodeParams {
+            sampling: &req.sampling,
+            stop: &self.stop,
+            max_new: req.max_new,
+            max_draft: self.spec_draft,
+        };
+        let (produced, ending) = decode(
+            &mut Run { model, st: &mut st },
+            &req.ids,
+            logits,
+            &params,
+            &|| cancel.load(Ordering::Relaxed),
+            &mut |id| {
+                on_token(id);
+                req.progress.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .map_err(|e| match e {
+            DecodeError::Model(m) => fail(m),
+            DecodeError::Sampler(s) => EngineError::Failed(s.to_string()),
+        })?;
         Ok(GenStats {
             completion_tokens: produced,
             cached_tokens: start,
-            finish: Finish::Length,
+            finish: match ending {
+                Ending::Length => Finish::Length,
+                Ending::Stop => Finish::Stop,
+                Ending::Cancelled => Finish::Cancelled,
+            },
         })
     }
 }

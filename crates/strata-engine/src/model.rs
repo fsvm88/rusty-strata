@@ -148,6 +148,61 @@ pub struct SeqState {
     pub layers: Vec<LayerState>,
 }
 
+/// What a layer needs to be rolled back: recurrent state is copied, a KV cache only remembers its length.
+#[derive(Clone)]
+pub enum LayerCheckpoint {
+    /// Copy of the recurrent state.
+    Linear(LinearState),
+    /// Stored values per side at the checkpoint.
+    Attn(usize),
+}
+
+impl LayerState {
+    /// Notes what is needed to come back to this point.
+    #[must_use]
+    pub fn checkpoint(&self) -> LayerCheckpoint {
+        match self {
+            Self::Linear(l) => LayerCheckpoint::Linear(l.clone()),
+            Self::Attn(k) => LayerCheckpoint::Attn(k.k.len()),
+        }
+    }
+
+    /// Returns to a checkpoint taken earlier on this same layer (cells appended since are dropped).
+    pub fn restore(&mut self, ck: &LayerCheckpoint) {
+        match (self, ck) {
+            (Self::Linear(l), LayerCheckpoint::Linear(c)) => l.clone_from(c),
+            (Self::Attn(k), LayerCheckpoint::Attn(n)) => k.truncate(*n),
+            _ => unreachable!("a checkpoint belongs to the layer it was taken from"),
+        }
+    }
+}
+
+/// A point of a sequence to roll back to (spec S06-R004). Cheap: no KV cells are copied.
+#[derive(Clone)]
+pub struct Checkpoint {
+    pos: u32,
+    layers: Vec<LayerCheckpoint>,
+}
+
+impl SeqState {
+    /// Notes the current point.
+    #[must_use]
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            pos: self.pos,
+            layers: self.layers.iter().map(LayerState::checkpoint).collect(),
+        }
+    }
+
+    /// Rolls back to `ck`, taken from this sequence earlier.
+    pub fn restore(&mut self, ck: &Checkpoint) {
+        self.pos = ck.pos;
+        for (l, c) in self.layers.iter_mut().zip(&ck.layers) {
+            l.restore(c);
+        }
+    }
+}
+
 /// A loaded model borrowing the GGUF mapping.
 pub struct Qwen35Moe<'a> {
     /// Hyperparameters.
@@ -432,6 +487,28 @@ impl<'a> Qwen35Moe<'a> {
     /// # Errors
     /// [`ModelError::BadToken`] (nothing is consumed), or an empty chunk.
     pub fn forward_batch(&self, st: &mut SeqState, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+        self.run_batch(st, tokens, false)
+    }
+
+    /// As [`Self::forward_batch`], but returns the logits after every token, row after row (`tokens.len() * n_vocab`
+    /// values); row `i` equals what feeding the tokens one by one would return after token `i`.
+    ///
+    /// # Errors
+    /// As [`Self::forward_batch`].
+    pub fn forward_batch_all(
+        &self,
+        st: &mut SeqState,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>, ModelError> {
+        self.run_batch(st, tokens, true)
+    }
+
+    fn run_batch(
+        &self,
+        st: &mut SeqState,
+        tokens: &[u32],
+        all_rows: bool,
+    ) -> Result<Vec<f32>, ModelError> {
         let hp = &self.hp;
         if tokens.is_empty() {
             return Err(ModelError::EmptyBatch);
@@ -584,10 +661,18 @@ impl<'a> Qwen35Moe<'a> {
                 *xo = f + r;
             }
         }
-        let mut last = vec![0f32; e];
-        rms_norm_weighted(&x[(t - 1) * e..], &self.output_norm, hp.eps, &mut last);
-        let mut logits = vec![0f32; hp.n_vocab];
-        self.output.matvec(&last, &mut logits);
+        let first = if all_rows { 0 } else { t - 1 };
+        let rows = t - first;
+        let mut normed = vec![0f32; rows * e];
+        for (n, xi) in normed.chunks_mut(e).zip(x[first * e..].chunks(e)) {
+            rms_norm_weighted(xi, &self.output_norm, hp.eps, n);
+        }
+        let mut logits = vec![0f32; rows * hp.n_vocab];
+        if rows == 1 {
+            self.output.matvec(&normed, &mut logits);
+        } else {
+            self.output.matmul(&normed, rows, &mut logits);
+        }
         st.pos += t as u32;
         Ok(logits)
     }

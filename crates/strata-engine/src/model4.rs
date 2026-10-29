@@ -727,6 +727,27 @@ impl<'a> Qwen4Exp<'a> {
         st: &mut SeqState4,
         tokens: &[u32],
     ) -> Result<Vec<f32>, ModelError> {
+        self.run_batch(st, tokens, false)
+    }
+
+    /// As [`Self::forward_batch`], but returns the logits after every token, row after row.
+    ///
+    /// # Errors
+    /// As [`Self::forward_batch`].
+    pub fn forward_batch_all(
+        &self,
+        st: &mut SeqState4,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>, ModelError> {
+        self.run_batch(st, tokens, true)
+    }
+
+    fn run_batch(
+        &self,
+        st: &mut SeqState4,
+        tokens: &[u32],
+        all_rows: bool,
+    ) -> Result<Vec<f32>, ModelError> {
         let hp = &self.hp;
         if tokens.is_empty() {
             return Err(ModelError::EmptyBatch);
@@ -933,9 +954,18 @@ impl<'a> Qwen4Exp<'a> {
                 );
             }
         }
-        let (fin, _) = self.hc_mix(&self.head, &res[(t - 1) * dh..]);
-        let mut logits = vec![0f32; hp.n_vocab];
-        self.output.matvec(&fin, &mut logits);
+        let first = if all_rows { 0 } else { t - 1 };
+        let rows = t - first;
+        let mut fin = vec![0f32; rows * e];
+        for (f, r) in fin.chunks_mut(e).zip(res[first * dh..].chunks(dh)) {
+            f.copy_from_slice(&self.hc_mix(&self.head, r).0);
+        }
+        let mut logits = vec![0f32; rows * hp.n_vocab];
+        if rows == 1 {
+            self.output.matvec(&fin, &mut logits);
+        } else {
+            self.output.matmul(&fin, rows, &mut logits);
+        }
         st.pos += t as u32;
         st.prev = prev;
         Ok(logits)
@@ -1056,7 +1086,37 @@ impl<'a> Qwen4Exp<'a> {
     }
 }
 
+/// A point of a qwen4exp sequence to roll back to (spec S06-R004).
+#[derive(Clone)]
+pub struct Checkpoint4 {
+    pos: u32,
+    layers: Vec<crate::model::LayerCheckpoint>,
+    ple_hist: Vec<f32>,
+    prev: Vec<i64>,
+}
+
 impl SeqState4 {
+    /// Notes the current point (recurrent and PLE state are copied; KV cells are not).
+    #[must_use]
+    pub fn checkpoint(&self) -> Checkpoint4 {
+        Checkpoint4 {
+            pos: self.pos,
+            layers: self.layers.iter().map(LayerState::checkpoint).collect(),
+            ple_hist: self.ple_hist.clone(),
+            prev: self.prev.clone(),
+        }
+    }
+
+    /// Rolls back to `ck`, taken from this sequence earlier.
+    pub fn restore(&mut self, ck: &Checkpoint4) {
+        self.pos = ck.pos;
+        self.ple_hist.clone_from(&ck.ple_hist);
+        self.prev.clone_from(&ck.prev);
+        for (l, c) in self.layers.iter_mut().zip(&ck.layers) {
+            l.restore(c);
+        }
+    }
+
     /// Approximate heap bytes held (what a cached copy costs).
     #[must_use]
     pub fn bytes(&self) -> usize {

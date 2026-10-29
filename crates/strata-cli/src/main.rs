@@ -45,6 +45,10 @@ enum Cmd {
         /// Require this API key (Authorization: Bearer or x-api-key).
         #[arg(long, env = "STRATA_API_KEY")]
         api_key: Option<String>,
+        /// Longest prompt-lookup draft verified per step (0 = off). Same text, fewer passes when the answer repeats
+        /// the prompt.
+        #[arg(long)]
+        lookup_draft: Option<usize>,
         /// KV cache precision: f32 (default), f16 or int8 (a quarter of the memory; changes numerics slightly).
         #[arg(long)]
         kv: Option<String>,
@@ -202,6 +206,9 @@ struct LaunchArgs {
     /// KV cache precision for the server: f32 (default), f16 or int8.
     #[arg(long)]
     kv: Option<String>,
+    /// Longest prompt-lookup draft verified per step (0 = off).
+    #[arg(long)]
+    lookup_draft: Option<usize>,
     /// Override a config setting for this server, e.g. `--set server.slot_save_path=/tmp/slots` (repeatable).
     #[arg(long = "set", value_name = "KEY=VALUE")]
     sets: Vec<String>,
@@ -312,6 +319,7 @@ fn main() -> ExitCode {
             name,
             api_key,
             kv,
+            lookup_draft,
             sets,
         } => serve(
             config.as_deref(),
@@ -322,6 +330,7 @@ fn main() -> ExitCode {
             name,
             api_key,
             kv.as_deref(),
+            lookup_draft,
             &sets,
         ),
         Cmd::Launch(a) => launch(&a),
@@ -742,6 +751,9 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     if let Some(kv) = &a.kv {
         cmd.arg("--kv").arg(kv);
     }
+    if let Some(n) = a.lookup_draft {
+        cmd.arg("--lookup-draft").arg(n.to_string());
+    }
     for s in &a.sets {
         cmd.arg("--set").arg(s);
     }
@@ -1108,6 +1120,7 @@ fn serve(
     name: Option<String>,
     api_key: Option<String>,
     kv: Option<&str>,
+    lookup_draft: Option<usize>,
     sets: &[String],
 ) -> Result<(), CliError> {
     init_logging();
@@ -1171,7 +1184,12 @@ fn serve(
         .unwrap_or_default();
     let engine = strata_server::cpu::CpuEngine::open_lazy(path, &name, context)?
         .with_before_load(hook)
-        .with_kv(kv);
+        .with_kv(kv)
+        .with_speculation(
+            lookup_draft
+                .or_else(|| cfg.and_then(|c| c.model.lookup_draft).map(|n| n as usize))
+                .unwrap_or(0),
+        );
     if !lazy {
         strata_server::engine::Engine::load(&engine)
             .map_err(|e| CliError::Engine(e.to_string()))?;

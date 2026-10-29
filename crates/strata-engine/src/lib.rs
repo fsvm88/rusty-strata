@@ -14,3 +14,4 @@ pub mod quant;
 pub mod rope;
 pub mod sampler;
 pub mod slotfile;
+pub mod speculate;

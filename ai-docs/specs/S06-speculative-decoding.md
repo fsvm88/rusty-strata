@@ -1,6 +1,6 @@
 # S06: Speculative decoding (MTP draft layer, prompt lookup / suffix drafts, verify window)
 
-Status: **drafted, shallow**: invariants and the MTP layer are specified; the adaptive policy is recorded as non-normative tuning. Crate target: `strata-engine` (spec module).
+Status: **drafted, shallow**: invariants and the MTP layer are specified; the adaptive policy is recorded as non-normative tuning. **Prompt-lookup drafting implemented** (`strata_engine::speculate`: `LookupDrafter`, the generic `decode` loop with verify window and rollback, `forward_batch_all`, `SeqState::{checkpoint,restore}` for qwen35moe and qwen4exp; R001-R007 and R030 tested with a model-free scripted decoder (many seeds, penalties, stop tokens, `max_new` cut inside a window, rollbacks and full accepts all exercised) plus the tiny real-model path). Enabled with `serve --lookup-draft N` / `launch --lookup-draft N` / config `model.lookup_draft` (**default 0 = off**). Live on Qwen3.6 IQ2_M (CPU), "repeat this text" prompt, greedy: identical output, 16.5 s -> 14.4 s for 33 tokens (about 13%, prefill included; a wider window reads more experts, so the gain is modest on this engine). No adaptive policy (always drafts when a trigram matches, replays kept tokens after a miss), **MTP draft layer (R010+) and sampled coupled/probabilistic modes not implemented**. Crate target: `strata-engine` (spec module).
 
 ## Purpose
 Emit several tokens per full-model pass without changing what is emitted. The *only* normative guarantee is output
@@ -35,6 +35,7 @@ R' -> attention hyper-connection (hc_mix/hc_combine as S04) -> QSA attention (ow
 - The MTP file is separate from the main GGUF (`--mtp <dir>`: an `rt` directory produced by `tools/mtp_rt.py` with Q8-quantised projections; the GGUF is the master). Our pipeline reads the GGUF directly (S16 decides on a runtime repack).
 
 ## Prompt lookup / suffix drafts (S06-R030..)
+- **S06-R030 Prompt-lookup drafts:** the draft is the continuation (at most `max_draft` tokens) of the most recent earlier occurrence of the context's last three tokens; no earlier occurrence (the suffix itself does not count) means no draft. Which occurrence or how long is non-normative (S06-R001 makes any draft safe).
 - History hash table keyed on the last 3 tokens (`min_match >= 3`, default window up to 5-6 drafted tokens, `max_match` bounds match length), open-addressing, load factor <= 0.5, capacity in tokens; `reset()` per conversation; if the history outgrows capacity the table stops inserting (draft quality only).
 - Draft = continuation of the most recent (or longest) earlier occurrence of the current suffix. Output invariance makes the exact structure non-normative; the constants above are informative.
 

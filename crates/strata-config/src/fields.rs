@@ -128,6 +128,7 @@ pub(crate) static FIELDS: &[Field] = &[
     f("model.name", Kind::Text),
     f("model.context", Kind::Int(1, None)),
     f("model.kv", Kind::Enum(&["f32", "f16", "int8"])),
+    f("model.lookup_draft", Kind::Int(0, Some(16))),
     f("server.host", Kind::Text),
     f("server.slot_save_path", Kind::Text),
     f("server.port", Kind::Int(1, Some(65535))),
