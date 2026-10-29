@@ -540,6 +540,7 @@ impl<'a> Qwen4Exp<'a> {
         cache: &mut KvCache,
         cur: &[f32],
         pos: u32,
+        tr: &mut dyn Tracer,
     ) -> Option<Vec<usize>> {
         let (w, (heads, dim, top_k)) = (index?, self.hp.index?);
         let hp = IndexHp {
@@ -554,7 +555,17 @@ impl<'a> Qwen4Exp<'a> {
             eps: self.hp.eps,
         };
         cache.index.append(w, &hp, &rope, cur);
-        cache.index.select(w, &hp, &rope, cur, pos as usize)
+        let name = |n: &str| format!("{n}-{il}");
+        tr.trace(
+            &name("indexer_k_raw"),
+            &cache.index.raw[cache.index.raw.len() - dim..],
+        );
+        tr.trace(&name("indexer_k"), &cache.index.pooled);
+        cache
+            .index
+            .select(w, &hp, &rope, cur, pos as usize, &mut |n, d| {
+                tr.trace(&name(n), d)
+            })
     }
 
     /// Hyper-connection read: returns `(mixed [E], inject [H], normed stack [H*E])`.
@@ -741,7 +752,7 @@ impl<'a> Qwen4Exp<'a> {
                     rope_text(&mut qv, hd, hp.n_rot, st.pos, hp.rope_base);
                     rope_text(&mut kv, hd, hp.n_rot, st.pos, hp.rope_base);
                     let mut att = vec![0f32; hd * nh];
-                    let selected = self.sparse_cells(il, index.as_ref(), cache, &cur, st.pos);
+                    let selected = self.sparse_cells(il, index.as_ref(), cache, &cur, st.pos, tr);
                     attend(
                         &AttnShape {
                             n_head: nh,
@@ -993,6 +1004,7 @@ impl<'a> Qwen4Exp<'a> {
                             cache,
                             &cur[ti * e..(ti + 1) * e],
                             pos,
+                            &mut NoTrace,
                         );
                         attend(
                             &AttnShape {

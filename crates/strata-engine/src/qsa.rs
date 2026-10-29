@@ -129,6 +129,7 @@ impl IndexCache {
         rope: &RopeCfg,
         cur: &[f32],
         pos: usize,
+        trace: &mut dyn FnMut(&str, &[f32]),
     ) -> Option<Vec<usize>> {
         let (r, n_cells, width) = (hp.ratio, pos + 1, hp.width());
         if n_cells <= width {
@@ -141,6 +142,7 @@ impl IndexCache {
             rms_norm_weighted(src, &w.q_norm, rope.eps, dst);
         }
         rope_text(&mut qn, hp.dim, rope.n_rot, pos as u32, rope.base);
+        trace("indexer_q", &qn);
         // the incomplete tail is always visible; complete blocks before it compete
         let tail_start = n_cells / r * r;
         let n_blocks = tail_start / r;
@@ -154,6 +156,7 @@ impl IndexCache {
             sum
         };
         let scores: Vec<f32> = (0..n_blocks).map(score).collect();
+        trace("indexer_score", &scores);
         let mut order: Vec<usize> = (0..n_blocks).collect();
         // best first; equal scores keep the lower block first (ggml leaves ties unspecified)
         order.sort_by(|&a, &b| {

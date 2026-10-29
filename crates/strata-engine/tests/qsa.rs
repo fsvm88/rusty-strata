@@ -80,7 +80,7 @@ fn selection_is_the_whole_context_until_the_budget_then_tail_plus_best_blocks() 
             (pos + 1) / HP.ratio * HP.dim,
             "a block is pooled when it completes"
         );
-        let sel = cache.select(&iw, &HP, &ROPE, cur, pos);
+        let sel = cache.select(&iw, &HP, &ROPE, cur, pos, &mut |_, _| {});
         if pos < width {
             assert!(
                 sel.is_none(),
@@ -122,7 +122,9 @@ fn the_chosen_blocks_are_the_highest_scoring_ones() {
     }
     let pos = 47; // 48 cells: 12 complete blocks, no tail; budget 11 = two whole blocks + 3 cells of a third
     let cur = &acts[pos];
-    let cells = cache.select(&iw, &HP, &ROPE, cur, pos).unwrap();
+    let cells = cache
+        .select(&iw, &HP, &ROPE, cur, pos, &mut |_, _| {})
+        .unwrap();
     // an independent brute-force ranking of the blocks
     let mut q = vec![0f32; HP.n_head * HP.dim];
     iw.q_proj.matvec(cur, &mut q);
