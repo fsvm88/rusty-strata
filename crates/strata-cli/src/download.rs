@@ -22,6 +22,8 @@ pub struct Pull<'a> {
     pub sha256: Option<&'a str>,
     /// Free space to leave on the disk after the download.
     pub reserve_bytes: u64,
+    /// Expected size in bytes; a different size deletes the download.
+    pub expected_size: Option<u64>,
 }
 
 /// Why a download did not finish.
@@ -66,6 +68,14 @@ pub enum DownloadError {
         got: u64,
         /// Bytes expected.
         expected: u64,
+    },
+    /// The finished file has another size than the catalog says; it was deleted.
+    #[error("the file has {found} bytes but {expected} were expected; the download was deleted")]
+    Size {
+        /// Expected bytes.
+        expected: u64,
+        /// Bytes received.
+        found: u64,
     },
     /// The file is not the one expected; it was deleted.
     #[error("sha256 mismatch: expected {expected}, got {found}; the download was deleted")]
@@ -252,6 +262,16 @@ pub fn pull(
         });
     }
     file.flush()?;
+    if let Some(expected) = p.expected_size
+        && done != expected
+    {
+        drop(file);
+        std::fs::remove_file(&partial)?;
+        return Err(DownloadError::Size {
+            expected,
+            found: done,
+        });
+    }
     if let Some(expected) = p.sha256 {
         let found = sha256_of(&mut file)?;
         if !found.eq_ignore_ascii_case(expected.trim()) {

@@ -35,6 +35,7 @@ fn gguf(path: &Path, arch: &str, name: &str, split: Option<u32>) {
 }
 
 // covers S14-R010
+// covers S16-R003
 #[test]
 fn lists_single_and_split_models_and_flags_missing_shards() {
     let d = tempfile::tempdir().unwrap();

@@ -285,10 +285,22 @@ enum ModelsCmd {
         #[arg(long, default_value = "human")]
         output: String,
     },
+    /// List the models in the catalog file.
+    Catalog {
+        /// Catalog file (default: ~/.config/strata/catalog.toml).
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        /// `human` or `json`.
+        #[arg(long, default_value = "human")]
+        output: String,
+    },
     /// Download a model file (resumes an interrupted download; verifies its sha256 when given).
     Pull {
-        /// https address of a .gguf file.
+        /// https address of a .gguf file, or the name of a catalog entry.
         url: String,
+        /// Catalog file (default: ~/.config/strata/catalog.toml).
+        #[arg(long)]
+        catalog: Option<PathBuf>,
         /// Directory to put it in (default: where `models list` looks first).
         #[arg(long)]
         dir: Option<PathBuf>,
@@ -361,6 +373,7 @@ fn main() -> ExitCode {
             cmd:
                 ModelsCmd::Pull {
                     url,
+                    catalog,
                     dir,
                     name,
                     sha256,
@@ -369,12 +382,16 @@ fn main() -> ExitCode {
                 },
         } => models_pull(
             &url,
+            catalog.as_deref(),
             dir.as_deref(),
             name.as_deref(),
             sha256.as_deref(),
             reserve_gb,
             &output,
         ),
+        Cmd::Models {
+            cmd: ModelsCmd::Catalog { catalog, output },
+        } => models_catalog(catalog.as_deref(), &output),
         Cmd::Generate {
             model,
             prompt,
@@ -1040,8 +1057,52 @@ fn config_import(file: &std::path::Path, output: Option<&std::path::Path>) -> Re
     Ok(())
 }
 
+fn load_catalog(
+    path: Option<&std::path::Path>,
+) -> Result<Vec<strata_cli::catalog::Entry>, CliError> {
+    let explicit = path.is_some();
+    let path = match path {
+        Some(p) => Some(p.to_path_buf()),
+        None => strata_cli::catalog::default_path(&|k| std::env::var(k).ok()),
+    };
+    match path {
+        Some(p) => {
+            strata_cli::catalog::load(&p, explicit).map_err(|e| CliError::Usage(e.to_string()))
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+fn models_catalog(path: Option<&std::path::Path>, output: &str) -> Result<(), CliError> {
+    if output != "human" && output != "json" {
+        return Err(CliError::Usage("--output must be human or json".into()));
+    }
+    let entries = load_catalog(path)?;
+    if output == "json" {
+        println!("{}", serde_json::json!({"ok": true, "models": entries}));
+    } else if entries.is_empty() {
+        println!(
+            "The catalog is empty. Add [[model]] entries to ~/.config/strata/catalog.toml (see `strata models pull --help`), or pull a URL directly."
+        );
+    } else {
+        for e in &entries {
+            println!(
+                "{:<28} {:<10} {:>9}  {}",
+                e.name,
+                e.arch.as_deref().unwrap_or("-"),
+                e.size_bytes
+                    .map_or("-".to_owned(), |b| format!("{} MiB", b >> 20)),
+                e.license.as_deref().unwrap_or("license not stated")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)] // one parameter per command-line flag
 fn models_pull(
-    url: &str,
+    target: &str,
+    catalog: Option<&std::path::Path>,
     dir: Option<&std::path::Path>,
     name: Option<&str>,
     sha256: Option<&str>,
@@ -1050,6 +1111,42 @@ fn models_pull(
 ) -> Result<(), CliError> {
     if output != "human" && output != "json" {
         return Err(CliError::Usage("--output must be human or json".into()));
+    }
+    let mut licenses = Vec::new();
+    let (url, name, sha256, expected_size) = if target.starts_with("http://")
+        || target.starts_with("https://")
+    {
+        (
+            target.to_owned(),
+            name.map(str::to_owned),
+            sha256.map(str::to_owned),
+            None,
+        )
+    } else {
+        let entries = load_catalog(catalog)?;
+        let e = strata_cli::catalog::find(&entries, target).ok_or_else(|| {
+            CliError::Usage(format!(
+                "{target:?} is not an address and not in the catalog ({}); see `strata models catalog`",
+                if entries.is_empty() {
+                    "the catalog is empty".to_owned()
+                } else {
+                    entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", ")
+                }
+            ))
+        })?;
+        licenses = strata_cli::catalog::license_lines(e);
+        (
+            e.url.clone(),
+            name.map(str::to_owned).or_else(|| e.file.clone()),
+            sha256.map(str::to_owned).or_else(|| e.sha256.clone()),
+            e.size_bytes,
+        )
+    };
+    let (url, name, sha256) = (url.as_str(), name.as_deref(), sha256.as_deref());
+    if output == "human" {
+        for l in &licenses {
+            println!("{l}");
+        }
     }
     let dir = match dir {
         Some(d) => d.to_path_buf(),
@@ -1067,6 +1164,7 @@ fn models_pull(
             file_name: name,
             sha256,
             reserve_bytes: reserve_gb << 30,
+            expected_size,
         },
         &mut |done, total| {
             if let (true, Some(t)) = (human, total.filter(|t| *t > 0)) {
@@ -1087,7 +1185,10 @@ fn models_pull(
         eprintln!();
         println!("downloaded {}", path.display());
     } else {
-        println!("{}", serde_json::json!({"ok": true, "path": path}));
+        println!(
+            "{}",
+            serde_json::json!({"ok": true, "path": path, "licenses": licenses})
+        );
     }
     Ok(())
 }

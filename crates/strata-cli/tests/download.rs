@@ -114,6 +114,7 @@ fn pull_to(
             file_name: None,
             sha256: sha,
             reserve_bytes: 0,
+            expected_size: None,
         },
         &mut |_, _| {},
     )
@@ -133,6 +134,7 @@ fn downloads_verifies_and_leaves_no_partial() {
             file_name: None,
             sha256: Some(&hex(&d).to_uppercase()),
             reserve_bytes: 0,
+            expected_size: None,
         },
         &mut |done, total| last = (done, total),
     )
@@ -242,6 +244,7 @@ fn unsafe_requests_are_refused_before_any_network_use() {
                 file_name: Some(name),
                 sha256: None,
                 reserve_bytes: 0,
+                expected_size: None,
             },
             &mut |_, _| {},
         );
@@ -270,6 +273,7 @@ fn space_server_errors_and_concurrent_writers_are_reported() {
             file_name: None,
             sha256: None,
             reserve_bytes: u64::MAX / 2,
+            expected_size: None,
         },
         &mut |_, _| {},
     );
