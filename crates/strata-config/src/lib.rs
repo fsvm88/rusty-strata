@@ -11,7 +11,7 @@ use std::fmt;
 use serde::Deserialize;
 use serde_json::Value;
 
-pub use file::ConfigFile;
+pub use file::{ConfigFile, with_overrides};
 
 /// Configuration errors.
 #[derive(Debug, thiserror::Error)]

@@ -45,6 +45,10 @@ enum Cmd {
         /// Require this API key (Authorization: Bearer or x-api-key).
         #[arg(long, env = "STRATA_API_KEY")]
         api_key: Option<String>,
+        /// Override a config setting for this run, e.g. `--set server.port=9000` (repeatable; not saved, and the
+        /// settings page becomes read-only).
+        #[arg(long = "set", value_name = "KEY=VALUE")]
+        sets: Vec<String>,
     },
     /// Start, inspect or stop a background server.
     Launch(Box<LaunchArgs>),
@@ -192,6 +196,9 @@ struct LaunchArgs {
     /// No screens (accepted; launch has none).
     #[arg(long)]
     no_tui: bool,
+    /// Override a config setting for this server, e.g. `--set server.slot_save_path=/tmp/slots` (repeatable).
+    #[arg(long = "set", value_name = "KEY=VALUE")]
+    sets: Vec<String>,
     /// `human` or `json`.
     #[arg(long, default_value = "human")]
     output: String,
@@ -272,7 +279,17 @@ fn main() -> ExitCode {
             context,
             name,
             api_key,
-        } => serve(config.as_deref(), model, host, port, context, name, api_key),
+            sets,
+        } => serve(
+            config.as_deref(),
+            model,
+            host,
+            port,
+            context,
+            name,
+            api_key,
+            &sets,
+        ),
         Cmd::Launch(a) => launch(&a),
         Cmd::Config {
             cmd: ConfigCmd::Import { file, output },
@@ -643,6 +660,9 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         .arg(port.to_string())
         .arg("--context")
         .arg(context.to_string());
+    for s in &a.sets {
+        cmd.arg("--set").arg(s);
+    }
     if let Some(c) = &config_arg {
         cmd.arg("--config").arg(c);
     }
@@ -923,6 +943,7 @@ fn models_list(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // one parameter per command-line flag
 fn serve(
     config: Option<&std::path::Path>,
     model: Option<PathBuf>,
@@ -931,12 +952,28 @@ fn serve(
     context: Option<usize>,
     name: Option<String>,
     api_key: Option<String>,
+    sets: &[String],
 ) -> Result<(), CliError> {
-    let file = config.map(strata_config::ConfigFile::open).transpose()?;
-    let cfg = file.as_ref().map(strata_config::ConfigFile::config);
+    let mut file = config.map(strata_config::ConfigFile::open).transpose()?;
     for w in file.iter().flat_map(strata_config::ConfigFile::warnings) {
         eprintln!("warning: {w}");
     }
+    let overridden;
+    let cfg = if sets.is_empty() {
+        file.as_ref().map(strata_config::ConfigFile::config)
+    } else {
+        let base = match config {
+            Some(p) => std::fs::read_to_string(p)?,
+            None => String::new(),
+        };
+        let (c, warnings) = strata_config::with_overrides(&base, sets)?;
+        for w in warnings {
+            eprintln!("warning: {w}");
+        }
+        overridden = c;
+        file = None; // an edit through the settings page would otherwise save the overrides
+        Some(&overridden)
+    };
     // command line > config file > default
     let path = model
         .or_else(|| cfg.and_then(|c| c.model.path.as_deref().map(PathBuf::from)))

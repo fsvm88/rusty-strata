@@ -431,3 +431,39 @@ fn every_strata_variable_named_in_the_sources_is_registered() {
         );
     }
 }
+
+// covers S14-R008
+#[test]
+fn set_overrides_apply_in_memory_and_unknown_names_only_warn() {
+    let sets: Vec<String> = [
+        "server.port=9000",
+        "model.name=other",
+        "sampling.top_k=5",
+        "STRATA_API_KEY=k1",
+        "bogus.key=1",
+        "server.api_monitor=true",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let (c, warnings) = strata_config::with_overrides(FULL, &sets).unwrap();
+    assert_eq!(c.server.port, Some(9000));
+    assert_eq!(c.model.name.as_deref(), Some("other"));
+    assert_eq!(
+        c.server.api_key.as_ref().map(strata_config::Secret::expose),
+        Some("k1")
+    );
+    assert!(c.server.api_monitor);
+    assert_eq!(c.model.context, Some(8192), "untouched keys stay");
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("bogus.key"));
+    // works without any file, and a numeric-looking value for a text key is a string
+    let (c, _) = strata_config::with_overrides("", &["model.name=123".to_owned()]).unwrap();
+    assert_eq!(c.model.name.as_deref(), Some("123"));
+    // bad values and malformed items are errors that name the key
+    let err = strata_config::with_overrides("", &["server.port=high".to_owned()])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("server.port"), "{err}");
+    assert!(strata_config::with_overrides("", &["noequals".to_owned()]).is_err());
+}

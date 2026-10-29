@@ -190,6 +190,47 @@ fn to_item(v: &Value) -> Item {
     }
 }
 
+/// `STRATA_*` names that mean a config key (spec S14-R008).
+const ENV_ALIASES: &[(&str, &str)] = &[("STRATA_API_KEY", "server.api_key")];
+
+/// Applies `--set KEY=VALUE` overrides to the config text `base` (empty for none) without saving anything.
+/// `VALUE` is JSON when it parses as such (`true`, `8080`, `["a","b"]`), else a plain string. Names the server does
+/// not know are returned as warnings, not refused (spec S14-R008); a known key with a bad value is an error.
+///
+/// # Errors
+/// [`ConfigError::Invalid`] naming the key; [`ConfigError::Parse`] for a broken `base`.
+pub fn with_overrides(base: &str, sets: &[String]) -> Result<(Config, Vec<String>), ConfigError> {
+    let mut doc: DocumentMut = base
+        .parse()
+        .map_err(|e: toml_edit::TomlError| ConfigError::Parse(e.to_string()))?;
+    let mut warnings = Vec::new();
+    for item in sets {
+        let (name, raw) = item
+            .split_once('=')
+            .ok_or_else(|| ConfigError::Invalid(format!("--set {item:?}: expected KEY=VALUE")))?;
+        let name = name.trim();
+        let key = ENV_ALIASES
+            .iter()
+            .find(|(env, _)| *env == name)
+            .map_or(name, |(_, k)| *k);
+        let Some(field) = fields::find(key) else {
+            warnings.push(format!(
+                "--set {name}: not a setting this server knows; ignored"
+            ));
+            continue;
+        };
+        let parsed =
+            serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.to_owned()));
+        // "8080" for a text key is the string, not the number
+        let checked = fields::check(key, field.kind, &parsed).or_else(|e| match &parsed {
+            Value::String(_) => Err(e),
+            _ => fields::check(key, field.kind, &Value::String(raw.to_owned())),
+        })?;
+        set(&mut doc, key, &checked);
+    }
+    Ok((Config::from_toml(&doc.to_string())?, warnings))
+}
+
 fn set(doc: &mut DocumentMut, key: &str, new: &Value) {
     let (table, name) = key.split_once('.').expect("dotted key");
     if new.is_null() {
