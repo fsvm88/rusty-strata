@@ -81,6 +81,28 @@ impl GgufSet {
         })
     }
 
+    /// Opens a single in-memory file as a set (tests and small fixtures). Split metadata is not followed: the set
+    /// holds the one file.
+    ///
+    /// # Errors
+    /// As [`GgufFile::from_bytes`].
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        let shard0 = GgufFile::from_bytes(bytes)?;
+        let mut order = Vec::new();
+        let mut index = HashMap::new();
+        for (ti, t) in shard0.tensors().iter().enumerate() {
+            if index.insert(t.name.clone(), (0, ti)).is_some() {
+                return Err(GgufError::DuplicateTensor(t.name.clone()));
+            }
+            order.push(t.name.clone());
+        }
+        Ok(Self {
+            shards: vec![shard0],
+            order,
+            index,
+        })
+    }
+
     /// Number of files.
     #[must_use]
     pub fn shard_count(&self) -> usize {

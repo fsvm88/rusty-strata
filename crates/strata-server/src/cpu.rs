@@ -515,7 +515,9 @@ impl Engine for CpuEngine {
         };
         let cache = &weights.cache;
         // the MTP drafter needs the residual rows of every prompt position (S06-R015/R017), which the prefix snapshots
-        // do not keep: with MTP on, the prompt is always read from the start (no prefix reuse for that request)
+        // do not keep: with MTP on, the prompt is always read from the start (no prefix reuse for that request). The
+        // drafter is told the prompt tokens up front, so each prefill chunk's rows go into its cache as they arrive
+        // (S06-R017, memory) instead of being held until decoding starts.
         let mtp_set = match (&self.mtp, self.spec_draft) {
             (Some(path), n) if n > 0 => {
                 let set = GgufSet::open(path).map_err(|e| EngineError::Failed(e.to_string()))?;
@@ -527,7 +529,11 @@ impl Engine for CpuEngine {
         };
         let mut mtp = match (&mtp_set, model) {
             (Some(set), AnyModel::Qwen4(m)) => {
-                Some(MtpDrafter::load(set, m).map_err(|e| EngineError::Failed(e.to_string()))?)
+                let mut d =
+                    MtpDrafter::load(set, m).map_err(|e| EngineError::Failed(e.to_string()))?;
+                d.expect_prompt(&req.ids)
+                    .map_err(|e| EngineError::Failed(e.to_string()))?;
+                Some(d)
             }
             (Some(_), AnyModel::Qwen35(_)) => {
                 return Err(EngineError::Failed("--mtp needs a qwen4exp model".into()));

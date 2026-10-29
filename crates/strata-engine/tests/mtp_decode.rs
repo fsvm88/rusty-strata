@@ -239,10 +239,11 @@ fn fresh_cache(
     let (_, rows) = m.forward_batch_all_residuals(&mut st, full).unwrap();
     let mut fresh = MtpDrafter::load(mtp, m).unwrap();
     let row_len = fresh.row_len();
+    // rows first, then the tokens, as the decode loop orders them: a round then finds the row of its full cell pending
+    fresh.observe_residuals(&rows[..cells * row_len]);
     for &t in &full[..=cells] {
         fresh.observe(t);
     }
-    fresh.observe_residuals(&rows[..cells * row_len]);
     let _ = fresh.propose(1);
     assert!(fresh.active(), "the reference drafter must not break");
     assert_eq!(fresh.cells(), cells);
@@ -434,5 +435,108 @@ fn acceptance_counters_are_consistent_on_the_random_fixture() {
             "synthetic MTP fixture, greedy, 4 prompts x 24 tokens, max_draft 3: rounds {rounds}, proposed {proposed}, accepted {accepted}"
         );
         assert!(rounds > 0 && proposed > 0);
+    });
+}
+
+/// As [`decode_run`], but the way the server feeds it (S06-R017, memory): the prompt is given to the drafter with
+/// [`MtpDrafter::expect_prompt`], and the prefill runs in chunks of `chunk` tokens, each chunk's residual rows going to
+/// the drafter as they come.
+fn decode_run_chunked(
+    m: &Qwen4Exp<'_>,
+    mtp: &GgufSet,
+    prompt: &[u32],
+    max_new: usize,
+    max_draft: usize,
+    chunk: usize,
+) -> Outcome {
+    let mut d = Run {
+        m,
+        st: m.new_state(),
+    };
+    let mut mine = MtpDrafter::load(mtp, m).unwrap();
+    mine.expect_prompt(prompt).unwrap();
+    let mut logits = Vec::new();
+    for part in prompt.chunks(chunk) {
+        let (l, rows) = m.forward_batch_residuals(&mut d.st, part).unwrap();
+        logits = l;
+        mine.observe_residuals(&rows);
+    }
+    let mut tokens = Vec::new();
+    decode(
+        &mut d,
+        &mut mine,
+        prompt,
+        logits,
+        &DecodeParams {
+            sampling: &greedy(),
+            stop: &[],
+            max_new,
+            max_draft,
+        },
+        &|| false,
+        &mut |t| tokens.push(t),
+    )
+    .unwrap();
+    outcome(tokens, Some(&mine))
+}
+
+// covers S06-R017
+#[test]
+fn prompt_rows_fed_per_chunk_give_the_same_drafts_and_cache_holding_one_row() {
+    with_pair("r017-chunk", &MtpFixture::default(), |m, mtp| {
+        for prompt in prompts().into_iter().filter(|p| p.len() > 3) {
+            let whole = decode_run(m, Some(mtp), &prompt, &greedy(), 20, 3);
+            let whole_stats = whole.stats.unwrap();
+            // the counter discriminates: without the prompt the rows wait until the first round
+            assert_eq!(whole_stats.peak_rows, prompt.len(), "{prompt:?}");
+            for chunk in [1, 3, 4] {
+                let got = decode_run_chunked(m, mtp, &prompt, 20, 3, chunk);
+                assert_eq!(got.tokens, whole.tokens, "prompt {prompt:?}, chunk {chunk}");
+                let s = got.stats.unwrap();
+                assert!(
+                    s.peak_rows <= chunk,
+                    "chunk {chunk}: held {} rows",
+                    s.peak_rows
+                );
+                assert_eq!(
+                    (s.proposed, s.accepted, s.rounds),
+                    (
+                        whole_stats.proposed,
+                        whole_stats.accepted,
+                        whole_stats.rounds
+                    ),
+                    "chunk {chunk}"
+                );
+                assert_eq!(got.cells, whole.cells);
+                let (k, v) = got.cache.clone().unwrap();
+                let (wk, wv) = whole.cache.clone().unwrap();
+                assert_eq!(bits(&k), bits(&wk), "K, chunk {chunk}");
+                assert_eq!(bits(&v), bits(&wv), "V, chunk {chunk}");
+            }
+        }
+    });
+}
+
+// covers S06-R017
+#[test]
+fn expect_prompt_refuses_a_used_drafter_and_a_diverging_prompt_breaks_it() {
+    with_pair("r017-guard", &MtpFixture::default(), |m, mtp| {
+        let mut used = MtpDrafter::load(mtp, m).unwrap();
+        used.observe(1);
+        assert!(used.expect_prompt(&[1, 2]).is_err());
+
+        let mut fresh = MtpDrafter::load(mtp, m).unwrap();
+        fresh.expect_prompt(&[1, 2, 3]).unwrap();
+        fresh.observe(1);
+        fresh.observe(2);
+        assert!(
+            fresh.active(),
+            "matching prompt tokens keep the drafter active"
+        );
+        fresh.observe(9);
+        assert!(
+            !fresh.active(),
+            "a committed token that differs from the prompt breaks the drafter"
+        );
     });
 }

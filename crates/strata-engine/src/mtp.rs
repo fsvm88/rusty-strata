@@ -214,9 +214,13 @@ pub struct MtpStats {
     pub proposed: usize,
     /// Drafts the decode loop kept (the sum of the `accepted` arguments of `on_round`).
     pub accepted: usize,
-    /// Wall time spent in the draft rounds ([`Drafter::propose`]), nanoseconds: catch-up, the chain, and the cache
-    /// trim. Not the verify window's time.
+    /// Wall time spent in the draft work, nanoseconds: the front-only catch-up (run as residual rows arrive, see
+    /// [`MtpDrafter::expect_prompt`], and again in each round), the chain, and the cache trim. Not the verify
+    /// window's time.
     pub draft_ns: u64,
+    /// High-water mark of residual rows held by the drafter (rows received but not yet written to the cache), measured
+    /// right after each row is received and before it is drained. With the prompt known up front (S06-R017) this is 1.
+    pub peak_rows: usize,
 }
 
 /// The draft layer bound to a loaded main model, with its KV cache of one cell per position.
@@ -229,14 +233,22 @@ pub struct MtpStats {
 /// chain's cells again, so the cache only ever holds cells whose inputs were committed (S06-R017). A gap between the
 /// tokens and the residual rows (a decoder that returns no residuals, or any model error) turns the drafter off for
 /// good: it then proposes nothing and asks for no residuals.
+///
+/// With the prompt given to [`Self::expect_prompt`] before its residual rows arrive (S06-R017, memory), each row is
+/// written to the cache as soon as its next token is known, so a prefill chunk's rows are held only until the chunk is
+/// processed and at most one row is held at a time. Without it the rows wait until the first round, as before.
 pub struct MtpDrafter<'m, 'a> {
     main: &'m Qwen4Exp<'a>,
     w: MtpWeights<'a>,
     opts: MtpOptions,
     cache: KvCache,
     cells: usize,
-    /// Committed tokens, in order (fed through [`Drafter::observe`]).
+    /// Known tokens, in order: the prompt (from [`Self::expect_prompt`]) and then the committed tokens (fed through
+    /// [`Drafter::observe`]).
     tokens: Vec<u32>,
+    /// Prompt tokens (the start of `tokens`) that the decode loop has not yet passed to [`Drafter::observe`]: each
+    /// such call checks the token against the prompt instead of adding it again.
+    prompt_left: usize,
     /// Residual rows reported but not yet in the cache; the first one is the row of position `cells`.
     pending: VecDeque<Vec<f32>>,
     broken: bool,
@@ -256,7 +268,16 @@ fn argmax(v: &[f32]) -> u32 {
 
 impl Drafter for MtpDrafter<'_, '_> {
     fn observe(&mut self, token: u32) {
-        self.tokens.push(token);
+        if self.prompt_left > 0 {
+            // a prompt token given by `expect_prompt`: confirm it, do not add it again
+            let at = self.tokens.len() - self.prompt_left;
+            if self.tokens[at] != token {
+                self.broken = true;
+            }
+            self.prompt_left -= 1;
+        } else {
+            self.tokens.push(token);
+        }
     }
 
     fn propose(&mut self, max_draft: usize) -> Vec<u32> {
@@ -297,8 +318,14 @@ impl Drafter for MtpDrafter<'_, '_> {
             self.broken = true;
             return;
         }
-        self.pending
-            .extend(rows.chunks_exact(len).map(<[f32]>::to_vec));
+        for row in rows.chunks_exact(len) {
+            self.pending.push_back(row.to_vec());
+            self.stats.peak_rows = self.stats.peak_rows.max(self.pending.len());
+            if self.catch_up().is_err() {
+                self.broken = true;
+                return;
+            }
+        }
     }
 }
 
@@ -316,10 +343,29 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
             cache: KvCache::new(KvFormat::F32),
             cells: 0,
             tokens: Vec::new(),
+            prompt_left: 0,
             pending: VecDeque::new(),
             broken: false,
             stats: MtpStats::default(),
         })
+    }
+
+    /// Gives the drafter the whole prompt before its residual rows arrive (S06-R017, memory): `prompt` must be the
+    /// tokens the decode loop will feed, and the decode loop must observe each of them once, in order (it does when
+    /// it is given the same prompt). Call it on a fresh drafter only.
+    ///
+    /// # Errors
+    /// [`ModelError::Mtp`] when the drafter already has tokens, cells or rows.
+    pub fn expect_prompt(&mut self, prompt: &[u32]) -> Result<(), ModelError> {
+        if !self.tokens.is_empty() || self.cells != 0 || !self.pending.is_empty() {
+            return Err(ModelError::Mtp(
+                "expect_prompt needs a fresh drafter (no tokens, cells or residual rows yet)"
+                    .into(),
+            ));
+        }
+        self.tokens = prompt.to_vec();
+        self.prompt_left = prompt.len();
+        Ok(())
     }
 
     /// Counters of the draft rounds so far.
@@ -426,6 +472,32 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
     #[must_use]
     pub fn row_len(&self) -> usize {
         self.main.hp.hc * self.main.hp.n_embd
+    }
+
+    /// Writes every pending row whose next token is known (rows at positions `cells` with `cells + 1 < tokens.len()`)
+    /// to the cache, front-only (S06-R014 step 2). The row at `tokens.len() - 1` stays pending: its next token is not
+    /// known yet, and the first round computes it as the full cell.
+    ///
+    /// A round needs the row of its last full cell (position `n - 2`) still pending. The decode loop always observes
+    /// the sampled token between the last rows and a round, so `n - 2 >= tokens.len() - 2` holds there. A caller that
+    /// reports rows after all tokens and then proposes at once makes the round fail (the drafter breaks: no drafts,
+    /// output unchanged), it does not corrupt the cache.
+    fn catch_up(&mut self) -> Result<(), ModelError> {
+        let started = std::time::Instant::now();
+        let mut result = Ok(());
+        while self.cells + 1 < self.tokens.len() {
+            let Some(row) = self.pending.pop_front() else {
+                break;
+            };
+            let next = self.tokens[self.cells + 1];
+            if let Err(err) = self.front(self.cells as u32, &row, next) {
+                result = Err(err);
+                break;
+            }
+        }
+        let spent = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.stats.draft_ns = self.stats.draft_ns.saturating_add(spent);
+        result
     }
 
     fn take_row(&mut self) -> Result<Vec<f32>, ModelError> {

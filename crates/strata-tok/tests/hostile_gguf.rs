@@ -1,0 +1,172 @@
+//! Hostile metadata for the tokenizer built from GGUF (spec S02-R015): every truncation and every seeded or targeted
+//! change of a small tokenizer file gives a typed error or a tokenizer that encodes and decodes, never a panic. The
+//! byte-level harness is the GGUF crate's (`strata-gguf/tests/common/hostile.rs`, S01-R008).
+#![allow(missing_docs)]
+
+#[path = "../../strata-gguf/tests/common/mod.rs"]
+mod gguf_common;
+
+use gguf_common::hostile::{Prng, field_values, mutate_once, put};
+use gguf_common::{V, write};
+use strata_gguf::GgufSet;
+use strata_tok::Tokenizer;
+
+const SEEDS: [u64; 3] = [0x70C0_0001, 0x70C0_0002, 0x70C0_BEEF];
+const ITERATIONS: usize = 1200;
+
+/// A small valid tokenizer file: `gpt2` with the `qwen35` pre-tokenizer, seven tokens, two merges.
+fn base() -> Vec<u8> {
+    let tokens = ["a", "b", "ab", "c", "bc", "abc", "<|x|>"];
+    let kv = [
+        ("tokenizer.ggml.model", V::Str("gpt2")),
+        ("tokenizer.ggml.pre", V::Str("qwen35")),
+        (
+            "tokenizer.ggml.tokens",
+            V::Arr(8, tokens.iter().map(|t| V::Str(t)).collect()),
+        ),
+        (
+            "tokenizer.ggml.token_type",
+            V::Arr(
+                5,
+                vec![
+                    V::I32(1),
+                    V::I32(1),
+                    V::I32(1),
+                    V::I32(1),
+                    V::I32(1),
+                    V::I32(1),
+                    V::I32(3),
+                ],
+            ),
+        ),
+        (
+            "tokenizer.ggml.merges",
+            V::Arr(8, vec![V::Str("a b"), V::Str("ab c")]),
+        ),
+    ];
+    write(3, &kv, &[], 32)
+}
+
+fn cat(parts: &[&[u8]]) -> Vec<u8> {
+    parts.concat()
+}
+
+/// Builds the tokenizer and, when it builds, runs the calls a request makes. Returns the refusal, if any.
+fn touch(bytes: &[u8]) -> Option<String> {
+    let set = match GgufSet::from_bytes(bytes.to_vec()) {
+        Ok(s) => s,
+        Err(e) => return Some(e.to_string()),
+    };
+    let tok = match Tokenizer::from_gguf(&set) {
+        Ok(t) => t,
+        Err(e) => return Some(e.to_string()),
+    };
+    let _ = tok.vocab_size();
+    if let Ok(ids) = tok.encode("abc ab <|x|>", true) {
+        let _ = tok.decode(&ids);
+    }
+    for id in 0..tok.vocab_size().min(64) as u32 {
+        let _ = tok.token_bytes(id);
+    }
+    let _ = tok.special_literals();
+    None
+}
+
+fn check(seed: u64, iter: usize, what: &str, bytes: &[u8]) -> Option<String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| touch(bytes))) {
+        Ok(refused) => refused,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_default();
+            panic!(
+                "hostile tokenizer metadata panicked: seed {seed:#x}, iteration {iter}, mutation: {what}: {msg}"
+            );
+        }
+    }
+}
+
+// covers S02-R015
+#[test]
+fn the_base_tokenizer_builds_and_encodes() {
+    assert_eq!(touch(&base()), None);
+    let set = GgufSet::from_bytes(base()).unwrap();
+    let tok = Tokenizer::from_gguf(&set).unwrap();
+    let ids = tok.encode("abc", false).unwrap();
+    assert_eq!(tok.decode(&ids).unwrap(), "abc");
+}
+
+// covers S02-R015
+#[test]
+fn truncation_at_every_offset_is_refused_or_read_within_bounds() {
+    let good = base();
+    for n in 0..good.len() {
+        check(
+            0,
+            n,
+            &format!("truncate to {n} of {}", good.len()),
+            &good[..n],
+        );
+    }
+}
+
+// covers S02-R015
+#[test]
+fn seeded_damage_to_the_tokenizer_metadata_never_panics() {
+    let good = base();
+    let whole = (0, good.len());
+    for seed in SEEDS {
+        let mut rng = Prng::new(seed);
+        for iter in 0..ITERATIONS {
+            let mut bytes = good.clone();
+            let mut what = Vec::new();
+            for _ in 0..1 + rng.below(4) {
+                what.push(mutate_once(&mut rng, &mut bytes, whole));
+            }
+            check(seed, iter, &what.join("; "), &bytes);
+        }
+    }
+}
+
+// covers S02-R015
+#[test]
+fn hostile_array_counts_and_lengths_in_the_tokenizer_metadata_never_panic() {
+    // the counts of the three arrays, found by their first elements: the token list, the token types, the merges
+    let good = base();
+    let find = |pat: &[u8]| {
+        let hits: Vec<usize> = good
+            .windows(pat.len())
+            .enumerate()
+            .filter(|(_, w)| *w == pat)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(hits.len(), 1, "pattern occurs once: {hits:?}");
+        hits[0]
+    };
+    let tokens = find(&cat(&[
+        &8u32.to_le_bytes(),
+        &7u64.to_le_bytes(),
+        &1u64.to_le_bytes(),
+        b"a",
+    ])) + 4;
+    let types = find(&cat(&[&5u32.to_le_bytes(), &7u64.to_le_bytes()])) + 4;
+    let merges = find(&cat(&[
+        &8u32.to_le_bytes(),
+        &2u64.to_le_bytes(),
+        &3u64.to_le_bytes(),
+        b"a b",
+    ])) + 4;
+    for (name, at) in [
+        ("token count", tokens),
+        ("token type count", types),
+        ("merge count", merges),
+    ] {
+        for (i, &v) in field_values(good.len()).iter().enumerate() {
+            let mut bytes = good.clone();
+            put(&mut bytes, at, v, 8);
+            check(0, i, &format!("{name} := {v:#x}"), &bytes);
+        }
+    }
+}

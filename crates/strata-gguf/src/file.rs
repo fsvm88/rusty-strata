@@ -8,6 +8,31 @@ use crate::types::GgmlType;
 
 const MAX_DEPTH: u32 = 8;
 const DEFAULT_ALIGNMENT: u64 = 32;
+/// Most elements one metadata array may claim (S01-R025). Real arrays (token lists, merges, scores) are far below
+/// this; the cap bounds the allocation a hostile count can ask for, whatever the file size.
+const MAX_ARRAY_LEN: u64 = 1 << 24;
+/// Fewest bytes one key-value entry can occupy (key length 8, value type 4, a 1-byte value) (S01-R025).
+const MIN_KV_BYTES: u64 = 13;
+/// Fewest bytes one tensor-info entry can occupy (name length 8, dims count 4, type 4, offset 8) (S01-R025).
+const MIN_TENSOR_BYTES: u64 = 24;
+
+/// Fewest bytes one element of a metadata array of type `ty` occupies: strings 8 (length), arrays 12 (type and
+/// count), a bool or byte 1. Unknown types count as 1; the element then fails to parse.
+fn min_elem_bytes(ty: u32) -> u64 {
+    match ty {
+        0 | 1 | 7 => 1,
+        2 | 3 => 2,
+        4..=6 => 4,
+        8 | 10..=12 => 8,
+        9 => 12,
+        _ => 1,
+    }
+}
+
+/// Whether elements of type `ty` have a fixed size (so the count alone fixes the bytes they need).
+fn fixed_elem_bytes(ty: u32) -> bool {
+    matches!(ty, 0..=7 | 10..=12)
+}
 
 /// A metadata value (GGUF value types 0..=12).
 #[derive(Debug, Clone, PartialEq)]
@@ -123,9 +148,9 @@ impl TensorInfo {
     /// # Errors
     /// As [`Self::row_bytes`], plus overflow.
     pub fn n_bytes(&self) -> Result<u64> {
-        let rows = self.dims[1..]
-            .iter()
-            .try_fold(1u64, |a, &d| a.checked_mul(d));
+        // no dims at all is an error here, not a slice panic (S01-R008)
+        let rest = self.dims.get(1..).ok_or_else(|| self.bad_dims())?;
+        let rows = rest.iter().try_fold(1u64, |a, &d| a.checked_mul(d));
         rows.and_then(|r| r.checked_mul(self.row_bytes().ok()?))
             .ok_or_else(|| {
                 // report the more specific row error when that is the cause
@@ -247,14 +272,23 @@ impl<'a> Cursor<'a> {
                 }
                 let et = self.u32()?;
                 let n = self.u64()?;
-                // every element occupies at least one byte (empty nested arrays 12): reject impossible counts before allocating
-                if n > self.remaining() {
+                // every element takes at least `min` bytes: reject impossible counts before allocating (S01-R025)
+                let min = min_elem_bytes(et);
+                let fits = n
+                    .checked_mul(min)
+                    .is_some_and(|need| need <= self.remaining());
+                if n > MAX_ARRAY_LEN || !fits {
                     return Err(GgufError::BadCount {
                         what: "array element",
                         count: n,
                     });
                 }
-                let mut v = Vec::with_capacity(n as usize);
+                // the count is exact only for fixed-size elements; others grow as they parse
+                let mut v = if fixed_elem_bytes(et) {
+                    Vec::with_capacity(n as usize)
+                } else {
+                    Vec::new()
+                };
                 for _ in 0..n {
                     v.push(self.value(et, depth + 1)?);
                 }
@@ -309,11 +343,25 @@ impl GgufFile {
             }
             let n_tensors = c.u64()?;
             let n_kv = c.u64()?;
+            // every entry takes at least its minimum size: a count beyond what the rest of the file can hold is
+            // rejected before anything is allocated for it (S01-R025)
+            if n_kv > c.remaining() / MIN_KV_BYTES {
+                return Err(GgufError::BadCount {
+                    what: "metadata key",
+                    count: n_kv,
+                });
+            }
             let mut metadata = Vec::new();
             for _ in 0..n_kv {
                 let key = c.string()?;
                 let ty = c.u32()?;
                 metadata.push((key, c.value(ty, 0)?));
+            }
+            if n_tensors > c.remaining() / MIN_TENSOR_BYTES {
+                return Err(GgufError::BadCount {
+                    what: "tensor",
+                    count: n_tensors,
+                });
             }
             let mut tensors = Vec::new();
             for _ in 0..n_tensors {
@@ -354,6 +402,13 @@ impl GgufFile {
             Some(a) => a,
             None => DEFAULT_ALIGNMENT,
         };
+        if let Some(t) = tensors.iter().find(|t| t.offset % alignment != 0) {
+            return Err(GgufError::MisalignedOffset {
+                tensor: t.name.clone(),
+                offset: t.offset,
+                alignment,
+            });
+        }
         let data_start = header_end.div_ceil(alignment).saturating_mul(alignment);
         let tensor_index = tensors
             .iter()

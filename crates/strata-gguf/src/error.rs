@@ -86,6 +86,16 @@ pub enum GgufError {
     /// Alignment key is zero.
     #[error("invalid general.alignment {0}")]
     BadAlignment(u64),
+    /// A tensor offset is not a multiple of the data alignment (S01-R004): its bytes would be read from the wrong place.
+    #[error("tensor `{tensor}`: offset {offset} is not a multiple of the alignment {alignment}")]
+    MisalignedOffset {
+        /// Tensor name.
+        tensor: String,
+        /// Offset within the data section.
+        offset: u64,
+        /// Data alignment.
+        alignment: u64,
+    },
     /// Outer index out of range.
     #[error("tensor `{tensor}`: outer index {index} out of range ({count})")]
     OuterIndex {

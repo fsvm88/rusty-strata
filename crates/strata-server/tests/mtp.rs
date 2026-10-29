@@ -235,13 +235,43 @@ fn generate_reports_the_drafts_it_proposed_and_kept() {
     assert_eq!(st.draft_proposed, s.proposed);
     assert_eq!(st.draft_accepted, s.accepted);
     assert!(st.draft_accepted <= st.draft_proposed);
-    assert!(s.draft_ns > 0, "the draft rounds were timed");
+    // draft_ns also counts the prefill catch-up (S06-R017), so this holds even without a draft round
+    assert!(s.draft_ns > 0, "the draft work was timed");
 
     let plain = open(&main, 0);
     let st0 = plain
         .generate(&req(prompt(4)), &AtomicBool::new(false), &mut |_| {})
         .unwrap();
     assert_eq!((st0.draft_proposed, st0.draft_accepted), (0, 0));
+    let _ = std::fs::remove_file(&main);
+    let _ = std::fs::remove_file(&mtp);
+}
+
+// covers S06-R017
+#[test]
+fn chunked_prefill_with_mtp_holds_at_most_one_residual_row_and_keeps_the_text() {
+    // the prompt (14 tokens) takes several prefill passes of 3: each pass's residual rows go into the MTP cache at
+    // once, so the drafter never holds more than one row, and the text is the one an unchunked prefill gives
+    let main = main_fixture("chunk");
+    let mtp = tiny_mtp_file("srv-chunk", 5, &MtpFixture::default());
+    let whole = open(&main, 3).with_mtp(&mtp).unwrap();
+    let chunked = open(&main, 3).with_mtp(&mtp).unwrap().with_prefill(3);
+    for ids in [prompt(6), prompt(7)] {
+        let want = run_text(&whole, ids.clone(), greedy(), 12);
+        let got = run_text(&chunked, ids, greedy(), 12);
+        assert_eq!(got, want);
+        let s = chunked
+            .last_mtp
+            .lock()
+            .unwrap()
+            .expect("the MTP drafter was the draft source");
+        assert!(s.proposed > 0, "non-vacuous: {s:?}");
+        assert!(
+            s.peak_rows <= 3,
+            "held {} rows with 3-token passes",
+            s.peak_rows
+        );
+    }
     let _ = std::fs::remove_file(&main);
     let _ = std::fs::remove_file(&mtp);
 }

@@ -1,6 +1,6 @@
 # S02: Tokenizer (byte-level BPE, `gpt2` model, `qwen35` pre-tokenizer)
 
-Status: **implemented and tested** (crate `strata-tok`, 14/14 requirements covered, CI green). Spec not yet formally reviewed. O2 resolved, O5 partially.
+Status: **implemented and tested** (crate `strata-tok`, 15/15 requirements covered by `xtask spec-coverage`, CI green). Spec not yet formally reviewed. O2 resolved, O5 partially.
 
 ## Purpose
 Encode text to token ids and decode ids to bytes/text exactly like the reference, including special-token handling and
@@ -47,6 +47,7 @@ incremental (streaming) UTF-8 decoding. Bit-exact: a one-id difference changes t
 - **S02-R011 `decode(ids)`** = concatenated token bytes, UTF-8 decoded with replacement of invalid sequences by U+FFFD (Python `errors="replace"` semantics: maximal-subpart replacement; Rust `String::from_utf8_lossy` has the same WHATWG semantics, to be confirmed by test).
 - **S02-R012 Round trip:** `decode(encode(s)) == s` for all valid UTF-8 `s` with `parse_special=false` (property test + the boundary corpus below).
 - **S02-R013 Incremental detokenizer:** feeding token bytes through an incremental UTF-8 decoder (errors→U+FFFD) emits complete characters, holds a split multi-byte character until complete, reports `pending()` while bytes are held, and the concatenation of all emitted chunks equals `decode(all ids)`. Constant time per token (no re-decode).
+- **S02-R015 Hostile metadata:** `Tokenizer::from_gguf` on any change to the tokenizer keys of a valid file (truncation at every byte, seeded damage, hostile array counts) either returns a typed error or a tokenizer whose `encode`, `decode` and `token_bytes` return values or errors. Never a panic. Status: tested in `tests/hostile_gguf.rs` (the parse is the GGUF reader's, S01-R008/R025; this covers the construction and the calls after it).
 - **S02-R014 Performance floor:** encode of a 5,000-char single-token-class string must not be quadratic (heap path); reference needed 8K-char CJK run fix (#268).
 
 ## Test-vector plan

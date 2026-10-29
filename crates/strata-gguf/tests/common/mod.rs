@@ -1,6 +1,8 @@
 //! Test helper: a minimal GGUF v3 writer for synthetic files.
 #![allow(dead_code, missing_docs)]
 
+pub mod hostile;
+
 pub enum V {
     U8(u8),
     I8(i8),
