@@ -241,6 +241,12 @@ struct ConnectArgs {
     /// Replace existing files without asking.
     #[arg(long)]
     yes: bool,
+    /// Send one prompt and one tool call to the server the way the app does; exit 1 unless both work.
+    #[arg(long)]
+    check: bool,
+    /// Seconds to wait for each probe.
+    #[arg(long, default_value_t = 600)]
+    check_timeout: u64,
     /// `human` or `json`.
     #[arg(long, default_value = "human")]
     output: String,
@@ -869,6 +875,27 @@ fn connect(a: &ConnectArgs) -> Result<(), CliError> {
         model: a.model.clone(),
         context: a.context,
     };
+    if a.check {
+        let report =
+            strata_cli::connect::check(app, &t, std::time::Duration::from_secs(a.check_timeout));
+        if json {
+            println!("{}", serde_json::to_string(&report).unwrap_or_default());
+        } else {
+            for c in &report.checks {
+                println!(
+                    "{} {:<9} {:>6.1}s  {}",
+                    if c.ok { "ok  " } else { "FAIL" },
+                    c.name,
+                    c.seconds,
+                    c.detail
+                );
+            }
+        }
+        return match report.error {
+            None => Ok(()),
+            Some(e) => Err(CliError::Engine(e)),
+        };
+    }
     let r = render(app, &t, a.show_key); // what is printed: masked unless --show-key
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)

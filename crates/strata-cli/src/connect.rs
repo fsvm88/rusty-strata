@@ -284,3 +284,180 @@ pub fn write_files(r: &Rendered, home: &Path, replace: bool) -> Result<Vec<PathB
     }
     Ok(backups)
 }
+
+/// One probe of `connect --check`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Check {
+    /// `prompt` or `tool call`.
+    pub name: &'static str,
+    /// Passed.
+    pub ok: bool,
+    /// What happened, in a sentence.
+    pub detail: String,
+    /// Wall time.
+    pub seconds: f64,
+}
+
+/// The outcome of `connect --check`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CheckReport {
+    /// Both probes passed.
+    pub ok: bool,
+    /// The server address probed.
+    pub checked_server: String,
+    /// The probes.
+    pub checks: Vec<Check>,
+    /// Why it failed (first failing probe).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+const TOOL: &str = "get_weather";
+
+fn tool_params() -> serde_json::Value {
+    json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]})
+}
+
+/// Sends one prompt and one forced tool call "the way `app` does" (spec S14-R009): Claude Code speaks Anthropic
+/// Messages (`?beta=true`), Codex the Responses API, the others chat completions. Passing needs a 200 with the
+/// right shape; for the tool call, a call of `get_weather` with arguments that parse as JSON.
+#[must_use]
+pub fn check(app: App, t: &Target, timeout: std::time::Duration) -> CheckReport {
+    let url = t.url.trim_end_matches('/');
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(timeout))
+        .build()
+        .into();
+    let (path, prompt_body, tool_body): (&str, serde_json::Value, serde_json::Value) = match app {
+        App::ClaudeCode => (
+            "/v1/messages?beta=true",
+            json!({"model": t.model, "max_tokens": 32, "messages": [{"role": "user", "content": "Say hi."}]}),
+            json!({"model": t.model, "max_tokens": 128, "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+                "tools": [{"name": TOOL, "description": "Weather for a city", "input_schema": tool_params()}],
+                "tool_choice": {"type": "tool", "name": TOOL}}),
+        ),
+        App::Codex => (
+            "/v1/responses",
+            json!({"model": t.model, "input": "Say hi.", "max_output_tokens": 32}),
+            json!({"model": t.model, "input": "What is the weather in Paris?", "max_output_tokens": 128,
+                "tools": [{"type": "function", "name": TOOL, "description": "Weather for a city", "parameters": tool_params()}],
+                "tool_choice": {"type": "function", "name": TOOL}}),
+        ),
+        App::OpenCode | App::Chat => (
+            "/v1/chat/completions",
+            json!({"model": t.model, "max_tokens": 32, "messages": [{"role": "user", "content": "Say hi."}]}),
+            json!({"model": t.model, "max_tokens": 128, "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+                "tools": [{"type": "function", "function": {"name": TOOL, "description": "Weather for a city", "parameters": tool_params()}}],
+                "tool_choice": {"type": "function", "function": {"name": TOOL}}}),
+        ),
+    };
+    let post = |body: &serde_json::Value| -> Result<serde_json::Value, String> {
+        let mut req = agent
+            .post(format!("{url}{path}"))
+            .header("content-type", "application/json");
+        if let Some(k) = &t.key {
+            req = if app == App::ClaudeCode {
+                req.header("x-api-key", k)
+                    .header("anthropic-version", "2023-06-01")
+            } else {
+                req.header("authorization", format!("Bearer {k}"))
+            };
+        }
+        let mut resp = req
+            .send(body.to_string())
+            .map_err(|e| format!("could not reach {url}: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("reading the answer failed: {e}"))?;
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        if status != 200 {
+            let msg = v["error"]["message"].as_str().unwrap_or(text.trim());
+            return Err(format!("the server answered HTTP {status}: {msg}"));
+        }
+        Ok(v)
+    };
+    let prompt_ok = |v: &serde_json::Value| -> Result<String, String> {
+        match app {
+            App::ClaudeCode => v["content"].is_array().then(|| "got a message".to_owned()),
+            App::Codex => v["output"].is_array().then(|| "got a response".to_owned()),
+            _ => v["choices"][0]["message"]
+                .is_object()
+                .then(|| "got a completion".to_owned()),
+        }
+        .ok_or_else(|| "the answer has the wrong shape for this app".to_owned())
+    };
+    let tool_ok = |v: &serde_json::Value| -> Result<String, String> {
+        let (name, args): (Option<String>, Option<String>) = match app {
+            App::ClaudeCode => {
+                let b = v["content"]
+                    .as_array()
+                    .and_then(|a| a.iter().find(|b| b["type"] == "tool_use"));
+                (
+                    b.and_then(|b| b["name"].as_str()).map(str::to_owned),
+                    b.map(|b| b["input"].to_string()),
+                )
+            }
+            App::Codex => {
+                let b = v["output"]
+                    .as_array()
+                    .and_then(|a| a.iter().find(|b| b["type"] == "function_call"));
+                (
+                    b.and_then(|b| b["name"].as_str()).map(str::to_owned),
+                    b.and_then(|b| b["arguments"].as_str()).map(str::to_owned),
+                )
+            }
+            _ => {
+                let c = &v["choices"][0]["message"]["tool_calls"][0]["function"];
+                (
+                    c["name"].as_str().map(str::to_owned),
+                    c["arguments"].as_str().map(str::to_owned),
+                )
+            }
+        };
+        match (name, args) {
+            (Some(n), Some(a))
+                if n == TOOL && serde_json::from_str::<serde_json::Value>(&a).is_ok() =>
+            {
+                Ok(format!("called {n}({a})"))
+            }
+            (Some(n), _) if n != TOOL => Err(format!("called {n:?} instead of {TOOL:?}")),
+            (Some(_), _) => Err("the call's arguments are not valid JSON".to_owned()),
+            _ => Err("the model made no tool call".to_owned()),
+        }
+    };
+    let mut checks = Vec::new();
+    for (name, body, judge) in [
+        (
+            "prompt",
+            &prompt_body,
+            &prompt_ok as &dyn Fn(&serde_json::Value) -> Result<String, String>,
+        ),
+        ("tool call", &tool_body, &tool_ok),
+    ] {
+        let start = std::time::Instant::now();
+        let outcome = post(body).and_then(|v| judge(&v));
+        let (ok, detail) = match outcome {
+            Ok(d) => (true, d),
+            Err(e) => (false, e),
+        };
+        checks.push(Check {
+            name,
+            ok,
+            detail,
+            seconds: start.elapsed().as_secs_f64(),
+        });
+    }
+    let error = checks
+        .iter()
+        .find(|c| !c.ok)
+        .map(|c| format!("{} check failed: {}", c.name, c.detail));
+    CheckReport {
+        ok: error.is_none(),
+        checked_server: url.to_owned(),
+        checks,
+        error,
+    }
+}

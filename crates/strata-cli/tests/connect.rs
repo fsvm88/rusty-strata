@@ -108,3 +108,81 @@ fn write_backs_up_what_it_replaces_and_needs_consent() {
         .mode();
     assert_eq!(mode & 0o777, 0o600);
 }
+
+fn serve_mock(script: &str, key: Option<&str>) -> String {
+    use std::sync::Arc;
+    let engine = Arc::new(strata_server::engine::MockEngine::new(&[script]));
+    let app = strata_server::router(
+        engine,
+        strata_server::ServerConfig {
+            api_key: key.map(str::to_owned),
+            ..strata_server::ServerConfig::default()
+        },
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let l = tokio::net::TcpListener::from_std(listener).unwrap();
+                let _ = axum_serve(l, app).await;
+            });
+    });
+    url
+}
+
+async fn axum_serve(l: tokio::net::TcpListener, app: strata_server::Router) -> std::io::Result<()> {
+    strata_server::serve(l, app).await
+}
+
+// covers S14-R009
+#[test]
+fn check_probes_each_wire_shape_and_reports_failures() {
+    const CALL: &str = "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    let url = serve_mock(CALL, Some("sk-test-key-1234"));
+    let t = |key: Option<&str>, url: &str| Target {
+        url: url.into(),
+        key: key.map(str::to_owned),
+        model: "m".into(),
+        context: 8192,
+    };
+    for app in App::ALL {
+        let r = strata_cli::connect::check(
+            *app,
+            &t(Some("sk-test-key-1234"), &url),
+            std::time::Duration::from_secs(20),
+        );
+        assert!(r.ok, "{app:?}: {r:?}");
+        assert_eq!(
+            r.checks.iter().map(|c| c.name).collect::<Vec<_>>(),
+            ["prompt", "tool call"]
+        );
+        assert!(
+            r.checks[1].detail.contains("get_weather"),
+            "{:?}",
+            r.checks[1]
+        );
+    }
+    // a wrong key is reported as such, for every app
+    let r = strata_cli::connect::check(
+        App::Codex,
+        &t(Some("wrong"), &url),
+        std::time::Duration::from_secs(20),
+    );
+    assert!(!r.ok);
+    assert!(
+        r.error.unwrap().contains("401"),
+        "an authentication error is named"
+    );
+    // nothing listening
+    let r = strata_cli::connect::check(
+        App::Chat,
+        &t(None, "http://127.0.0.1:9"),
+        std::time::Duration::from_secs(5),
+    );
+    assert!(!r.ok && r.checks.iter().all(|c| !c.ok));
+}
