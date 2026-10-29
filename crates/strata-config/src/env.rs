@@ -33,6 +33,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "1 draws sampled tokens by Gumbel-max (spec S05-R010) instead of the Philox draw, 0 keeps the Philox draw; `serve --gumbel` overrides it. Greedy decoding ignores it.",
     },
     EnvVar {
+        name: "STRATA_NO_SIMD",
+        default: "unset: the AVX2 integer kernels are used when the CPU has AVX2",
+        doc: "1 makes the engine use the scalar integer kernels (bit-identical results, slower). Read once per process by `strata-gguf` (spec S11-R010).",
+    },
+    EnvVar {
         name: "STRATA_INSTALL_DIR",
         default: "the data directory's models folder",
         doc: "Directory `strata models list` searches exclusively when set.",

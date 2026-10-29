@@ -1,6 +1,7 @@
 # Files that may contain `#[allow(unsafe_code)]` (spec S11-R011). Every `unsafe` in them needs a `SAFETY:` comment.
 # Adding a line here is a review decision: say in the commit message why safe Rust cannot do it.
 crates/strata-gguf/src/file.rs          mmap of the model file
+crates/strata-gguf/src/simd.rs          AVX2 intrinsics for the integer dot kernels (ADR 0007); the only SIMD module
 crates/strata-server/src/cpu.rs         weights borrow the mapping owned next to them (drop order documented)
 crates/strata-cli/src/runstate.rs       kill(2) on a validated pid
 crates/strata-cli/src/download.rs       statvfs(3), flock(2)

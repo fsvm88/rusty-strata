@@ -7,6 +7,7 @@ mod dequant;
 mod error;
 mod file;
 mod set;
+mod simd;
 #[cfg(test)]
 mod table_tests;
 mod tables;
