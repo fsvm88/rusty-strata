@@ -1,11 +1,11 @@
 # Session state (crash-resume journal)
 
-Updated (goal mode: spec -> tests -> code, autonomous). Session ended on the user's request (out of tokens); everything below is committed. `scripts/ci.sh` green; spec-coverage 213/245 (`cargo run -p xtask -- spec-coverage`).
+Updated (goal mode: spec -> tests -> code, autonomous). Session ended on the user's request (out of tokens); everything below is committed. `scripts/ci.sh` green; spec-coverage 220/245 (`cargo run -p xtask -- spec-coverage`).
 
 **Resume with:** `scripts/ci.sh`, then pick from "Open" below. Read `ai-docs/README.md` first; ADRs in `ai-docs/decisions/` (0006: MCP hub/web app out of scope).
 
 **Done (all committed, details in the spec files' Status lines):**
-- Engines: qwen35moe + qwen4exp reference CPU engines (real-model verified), batched prefill for both (bit-identical to token-by-token), KV formats f32/f16/int8/q4_0/k8v4 (`--kv`, `model.kv`), hparam validation, engine-panic recovery, prompt-lookup speculation (`--lookup-draft`, default off), expert profile + placement plan (S08 R001/R011, unused by engine).
+- Engines: qwen35moe + qwen4exp reference CPU engines (real-model verified), batched prefill for both (bit-identical to token-by-token), KV formats f32/f16/int8/q4_0/k8v4 (`--kv`, `model.kv`), hparam validation, engine-panic recovery, prompt-lookup speculation (`--lookup-draft`, default off), expert profile + placement plan (S08 R001/R011), pure MoE placement-invariance test (R010, single layer), residency table (R012), pure replan after alloc failure (R015); none wired into the engine, uncommitted.
 - Server: OpenAI chat, Anthropic Messages, Responses, tool calls + forcing, structured output (S12e), slots save/restore (real-model verified), metrics/props/slots, security guard, tracing request logs (`STRATA_LOG`), prefix cache, lifecycle, cached_tokens usage.
 - CLI: serve/launch/doctor/models list|catalog|pull/connect (print, --write, --check)/config import/env, `--set KEY=VALUE`, exit codes + JSON errors.
 - Fixtures: synthetic qwen35moe and qwen4exp (+PLE) models in `crates/strata-engine/tests/common`.

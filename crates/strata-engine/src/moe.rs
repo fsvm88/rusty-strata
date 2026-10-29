@@ -255,3 +255,59 @@ pub fn moe_forward_batch(w: &MoeWeights, xs: &[f32], t: usize, n_used: usize, ou
         }
     }
 }
+
+/// Router for one token: the `n_used` selected experts and their normalised weights, computed exactly as
+/// [`moe_forward`] does. Lets a caller say which experts a token needs before computing any of them (spec S08-R010).
+#[must_use]
+pub fn route(w: &MoeWeights, x: &[f32], n_used: usize) -> (Vec<usize>, Vec<f32>) {
+    let mut probs = vec![0f32; w.router.rows];
+    w.router.matvec(x, &mut probs);
+    softmax(&mut probs);
+    let sel = top_k(&probs, n_used);
+    let mut weights: Vec<f32> = sel.iter().map(|&e| probs[e]).collect();
+    let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
+    weights.iter_mut().for_each(|v| *v /= sum);
+    (sel, weights)
+}
+
+/// Adds `weight * FFN_e(x)` for one routed expert `e` to `out` (the expert's SwiGLU FFN, no router, no shared expert).
+/// `out` is accumulated into, not cleared. The per-expert building block of a placement-partitioned MoE (spec S08-R010).
+pub fn expert_ffn_add(w: &MoeWeights, e: usize, x: &[f32], weight: f32, out: &mut [f32]) {
+    let mut tmp = vec![0f32; out.len()];
+    swiglu_ffn(
+        &w.gate.get(e),
+        &w.up.get(e),
+        &w.down.get(e),
+        x,
+        &mut tmp,
+        &mut |_, _| {},
+        [
+            "ffn_moe_gate",
+            "ffn_moe_up",
+            "ffn_moe_swiglu",
+            "ffn_moe_down",
+        ],
+    );
+    for (o, &t) in out.iter_mut().zip(&tmp) {
+        *o += t * weight;
+    }
+}
+
+/// Adds the gated shared-expert contribution for one token to `out` (accumulated, not cleared), exactly as
+/// [`moe_forward`] adds it (spec S04-R040).
+pub fn shared_expert_add(w: &MoeWeights, x: &[f32], out: &mut [f32]) {
+    let mut tmp = vec![0f32; out.len()];
+    swiglu_ffn(
+        &w.sh_gate,
+        &w.sh_up,
+        &w.sh_down,
+        x,
+        &mut tmp,
+        &mut |_, _| {},
+        ["shexp_gate", "shexp_up", "ffn_swiglu", "ffn_shexp"],
+    );
+    let gate = sigmoid(dot(&w.sh_gate_inp, x));
+    for (o, &t) in out.iter_mut().zip(&tmp) {
+        *o += t * gate;
+    }
+}

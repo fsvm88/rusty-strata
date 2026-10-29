@@ -1,7 +1,12 @@
-//! Expert profile files and placement planning (spec S08-R001, S08-R011).
+//! Expert profile files, placement planning and residency tables (spec S08-R001, S08-R011, S08-R012, S08-R015).
+//!
+//! [`ResidencyTable`] holds `(layer, expert) -> slot` snapshots (R012, table semantics only: no slot memory).
+//! [`replan_after_alloc_failure`] is the pure part of R015 (the GPU allocation itself is not modelled).
 //!
 //! Where an expert lives never changes what is computed, so planning is a pure function of a budget, a ranking and
 //! the sizes of the experts: testable without a GPU.
+
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// `STRP` profile: experts ranked hottest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,6 +248,26 @@ pub fn plan(
         used += need;
         resident.push((l, e));
     }
+    placement_of(
+        resident,
+        used,
+        host_ram_bytes,
+        profile,
+        expert_bytes,
+        counts,
+    )
+}
+
+/// Builds the [`Placement`] summary for a chosen resident set (shared by [`plan`] and
+/// [`replan_after_alloc_failure`], so both report bytes and hit rates the same way).
+fn placement_of(
+    resident: Vec<(u16, u16)>,
+    used: u64,
+    host_ram_bytes: u64,
+    profile: &Profile,
+    expert_bytes: &dyn Fn(u16) -> u64,
+    counts: Option<&[u64]>,
+) -> Placement {
     let host_bytes = (0..profile.n_layers)
         .map(|l| expert_bytes(l as u16).saturating_mul(u64::from(profile.n_expert)))
         .sum();
@@ -262,5 +287,129 @@ pub fn plan(
         host_bytes,
         expected_hit_rate,
         fits_host: host_bytes <= host_ram_bytes,
+    }
+}
+
+/// Replans after a fast-memory allocation failure (spec S08-R015, the pure part): the request for `failed_slots`
+/// experts is halved (rounding down), so the new resident set is the ranking's prefix of `failed_slots / 2` experts,
+/// capped at the ranking's length. Never panics; `failed_slots <= 1` yields all-host (no resident experts). Bytes and
+/// hit rate are recomputed from `expert_bytes` and `counts`, as [`plan`] does. The caller logs the failure.
+#[must_use]
+pub fn replan_after_alloc_failure(
+    profile: &Profile,
+    failed_slots: usize,
+    host_ram_bytes: u64,
+    expert_bytes: &dyn Fn(u16) -> u64,
+    counts: Option<&[u64]>,
+) -> Placement {
+    let keep = (failed_slots / 2).min(profile.ranked.len());
+    let resident = profile.ranked[..keep].to_vec();
+    let used = resident
+        .iter()
+        .fold(0u64, |acc, &(l, _)| acc.saturating_add(expert_bytes(l)));
+    placement_of(
+        resident,
+        used,
+        host_ram_bytes,
+        profile,
+        expert_bytes,
+        counts,
+    )
+}
+
+/// Sentinel for "not resident" in a residency table, as in upstream's `kNotResident` (spec S08-R012).
+pub const NOT_RESIDENT: i32 = -1;
+
+/// Immutable `(layer, expert) -> slot | NOT_RESIDENT` map (spec S08-R012). Built whole, then published through a
+/// [`ResidencyTable`]; it never changes after construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResidencyMap {
+    n_layers: u32,
+    n_expert: u32,
+    slots: Vec<i32>,
+}
+
+impl ResidencyMap {
+    /// A map in which no expert is resident.
+    #[must_use]
+    pub fn new(n_layers: u32, n_expert: u32) -> Self {
+        Self {
+            n_layers,
+            n_expert,
+            slots: vec![NOT_RESIDENT; n_layers as usize * n_expert as usize],
+        }
+    }
+
+    /// A map in which `resident[i]` lives in slot `i` (the plan's order: hottest first).
+    ///
+    /// # Errors
+    /// [`ProfileError::Entry`] when an expert lies outside the model or is listed twice.
+    pub fn from_resident(
+        n_layers: u32,
+        n_expert: u32,
+        resident: &[(u16, u16)],
+    ) -> Result<Self, ProfileError> {
+        let mut map = Self::new(n_layers, n_expert);
+        for (index, &(l, e)) in resident.iter().enumerate() {
+            if u32::from(l) >= n_layers || u32::from(e) >= n_expert {
+                return Err(ProfileError::Entry {
+                    index,
+                    why: "outside the model",
+                });
+            }
+            let at = l as usize * n_expert as usize + e as usize;
+            if map.slots[at] != NOT_RESIDENT {
+                return Err(ProfileError::Entry {
+                    index,
+                    why: "listed twice",
+                });
+            }
+            map.slots[at] = index as i32;
+        }
+        Ok(map)
+    }
+
+    /// Slot of an expert, or [`NOT_RESIDENT`]. Out-of-range experts are not resident.
+    #[must_use]
+    pub fn slot(&self, layer: u16, expert: u16) -> i32 {
+        if u32::from(layer) >= self.n_layers || u32::from(expert) >= self.n_expert {
+            return NOT_RESIDENT;
+        }
+        self.slots[layer as usize * self.n_expert as usize + expert as usize]
+    }
+}
+
+/// Shared residency table whose readers see one whole [`ResidencyMap`] at a time (spec S08-R012).
+///
+/// A reader calls [`snapshot`](Self::snapshot) once per compute pass and uses that `Arc` for the whole pass; a writer
+/// calls [`publish`](Self::publish) with a complete new map. Because a published map is never edited, no reader can
+/// observe a mix of old and new entries. Std only: an `RwLock` guards the `Arc` pointer, not the map. A poisoned lock
+/// is recovered, since the stored pointer is always a complete map.
+#[derive(Debug)]
+pub struct ResidencyTable {
+    current: RwLock<Arc<ResidencyMap>>,
+}
+
+impl ResidencyTable {
+    /// A table starting with `initial`.
+    #[must_use]
+    pub fn new(initial: ResidencyMap) -> Self {
+        Self {
+            current: RwLock::new(Arc::new(initial)),
+        }
+    }
+
+    /// The map current at the time of the call. It stays unchanged however often the table is published afterwards.
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<ResidencyMap> {
+        let guard = self.current.read().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(&guard)
+    }
+
+    /// Replaces the whole map. Snapshots taken earlier keep the old map; the previous map is returned so the caller
+    /// can drop it when the last reader is done.
+    pub fn publish(&self, map: ResidencyMap) -> Arc<ResidencyMap> {
+        let mut guard = self.current.write().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut *guard, Arc::new(map))
     }
 }
