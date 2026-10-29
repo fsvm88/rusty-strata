@@ -1,6 +1,6 @@
 # S17: Multi-architecture strategy ("any MoE")
 
-Status: **drafted**; `qwen35moe` implemented and verified (M1 reference engine, see S04/S11). Crate target: `strata-engine` (`arch/` modules).
+Status: **drafted**; R001 registry implemented (`strata_engine::arch::Arch`, no silent fallback: previously any unknown architecture was loaded as qwen35moe); `qwen35moe` implemented and verified (M1 reference engine, see S04/S11). Crate target: `strata-engine` (`arch/` modules).
 
 ## Purpose
 Support more than `qwen4exp` without turning the engine into a pile of special cases, and pick the order in which architectures arrive.

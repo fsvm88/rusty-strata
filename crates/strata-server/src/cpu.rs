@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use strata_engine::arch::{Arch, ArchError};
 use strata_engine::model::{ModelError, Qwen35Moe, SeqState};
 use strata_engine::model4::{Qwen4Exp, SeqState4};
 use strata_engine::prefix_cache::PrefixCache;
@@ -29,6 +30,9 @@ pub enum LoadError {
     /// Model problem.
     #[error(transparent)]
     Model(#[from] ModelError),
+    /// Unsupported architecture.
+    #[error(transparent)]
+    Arch(#[from] ArchError),
     /// Anything else.
     #[error("{0}")]
     Other(String),
@@ -158,6 +162,7 @@ impl CpuEngine {
     pub fn open_lazy(path: &Path, name: &str, context: usize) -> Result<Self, LoadError> {
         let set = GgufSet::open(path)?;
         set.check_complete()?;
+        Arch::from_name(set.get_str("general.architecture").unwrap_or_default())?;
         let tok = Tokenizer::from_gguf(&set)?;
         let template = ChatTemplate::from_gguf(&set)?;
         let stop = ["<|im_end|>", "<|endoftext|>"]
