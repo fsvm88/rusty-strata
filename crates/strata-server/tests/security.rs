@@ -652,3 +652,79 @@ async fn cors_headers_for_listed_origins_only() {
     .await;
     assert_eq!(h["access-control-allow-origin"], "https://anything.example");
 }
+
+// covers S12-R012
+#[tokio::test(flavor = "multi_thread")]
+async fn control_endpoints_only_answer_their_own_page() {
+    let a = app(ServerConfig::default());
+    // another site's page is refused on every control path, with a JSON body, before anything is done
+    for path in [
+        "/load",
+        "/unload",
+        "/v1/load",
+        "/v1/unload",
+        "/config",
+        "/slots/0?action=erase",
+    ] {
+        let (st, _, body) = send(
+            &a,
+            "POST",
+            path,
+            &[
+                JSON,
+                ("host", "127.0.0.1:8080"),
+                ("origin", "http://evil.example.com"),
+            ],
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{path}: {body}");
+    }
+    // the server's own page (Origin equal to the Host it was reached on) is allowed
+    let (st, _, body) = send(
+        &a,
+        "POST",
+        "/unload",
+        &[
+            JSON,
+            ("host", "127.0.0.1:8080"),
+            ("origin", "http://127.0.0.1:8080"),
+        ],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    // S12h-R005 is looser than strict same-origin: a loopback origin on another port passes as well (recorded here so
+    // a change to that rule is a visible decision)
+    let (st, _, body) = send(
+        &a,
+        "POST",
+        "/unload",
+        &[
+            JSON,
+            ("host", "127.0.0.1:8080"),
+            ("origin", "http://localhost:3000"),
+        ],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    // with an api key the origin rule is not applied (the key is the protection), so a key-holder's page passes
+    let k = app(ServerConfig {
+        api_key: Some("k".into()),
+        ..ServerConfig::default()
+    });
+    let (st, _, body) = send(
+        &k,
+        "POST",
+        "/unload",
+        &[
+            JSON,
+            ("authorization", "Bearer k"),
+            ("origin", "http://evil.example.com"),
+        ],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+}

@@ -16,6 +16,6 @@ Request → the same template messages/tools/kwargs as chat (S12 pipeline); outp
 - **S12c-R010 Non-stream response:** object `response`, `status` completed (or `incomplete` with `incomplete_details.reason=max_output_tokens` on length), `output` items in order: `reasoning` (content `reasoning_text`; `encrypted_content` only when `include` has `reasoning.encrypted_content`), `message` (content one `output_text`), `function_call` (`call_id`, `name`, `arguments` JSON string, `namespace`), `custom_tool_call` (`input`); `usage` {input_tokens, output_tokens, total_tokens, details}; echoes `store:false`.
 - **S12c-R011 Streaming order:** `response.created`, `response.in_progress`, per item `response.output_item.added`, (message: `content_part.added`), deltas (`reasoning_text.delta`, `output_text.delta`, `function_call_arguments.delta`, `custom_tool_call_input.delta`), done events, `response.output_item.done`, finally `response.completed` / `response.incomplete`; every event carries a `sequence_number` counting from 0. Failure after start → `response.failed`.
 - **S12c-R012 Text format:** `text.format` json_object/json_schema is enforced by S12e (implemented).
-- **S12c-R013 Codex title turn:** deferred (thread-title and compaction special cases: ledger).
+- **S12c-R013 Codex title turn:** deferred (thread-title and compaction special cases: ledger). **Status: not built, no test** (a test would only assert the absence of a special case).
 
 Tests: `crates/strata-server/tests/responses.rs`.

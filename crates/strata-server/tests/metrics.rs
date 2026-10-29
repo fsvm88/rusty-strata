@@ -326,3 +326,99 @@ async fn status_and_authorization() {
         serde_json::from_str(&get(&a, "/status", &[("x-api-key", "k")]).await.1).unwrap();
     assert_eq!(s["busy"], false);
 }
+
+// covers S15-R007
+// covers S12-R019
+#[tokio::test(flavor = "multi_thread")]
+async fn the_monitor_keeps_the_last_hundred_requests_and_finds_one_by_id() {
+    let a = app(&["</think>ok"]);
+    for i in 0..105 {
+        chat(&a, &format!("request {i}")).await;
+    }
+    let (st, body, _) = get(&a, "/api/requests", &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    let reqs: Value = serde_json::from_str(&body).unwrap();
+    let list = reqs["requests"].as_array().unwrap();
+    // 105 requests ran, ids 1..=105: the ring keeps 100, newest first
+    assert_eq!(list.len(), 100, "ring bound (RING = 100)");
+    assert_eq!(list[0]["id"], 105, "newest first");
+    assert_eq!(list[99]["id"], 6, "the five oldest were dropped");
+    assert!(list.iter().all(|r| r["state"] == "completed"));
+    let all: Value = serde_json::from_str(&get(&a, "/metrics?requests=all", &[]).await.1).unwrap();
+    assert_eq!(all["requests"].as_array().unwrap().len(), 100);
+    let (st, one, _) = get(&a, "/api/requests?id=6", &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(serde_json::from_str::<Value>(&one).unwrap()["id"], 6);
+    let (st, gone, _) = get(&a, "/api/requests?id=5", &[]).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(
+        serde_json::from_str::<Value>(&gone).unwrap()["error"]["type"],
+        "not_found_error"
+    );
+
+    // a configured key guards the monitor like /metrics
+    let keyed = router(
+        Arc::new(MockEngine::new(&["</think>ok"])),
+        ServerConfig {
+            api_key: Some("k".into()),
+            ..ServerConfig::default()
+        },
+    );
+    assert_eq!(
+        get(&keyed, "/api/requests", &[]).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get(&keyed, "/api/requests", &[("authorization", "Bearer k")])
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
+
+// covers S12-R019
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_leaves_mid_stream_is_recorded_as_disconnected() {
+    // a long slow reply: the client reads one frame and drops the response
+    let words = vec!["word"; 400].join(" ");
+    let engine =
+        MockEngine::new(&[&format!("</think>{words}")]).with_delay(Duration::from_millis(10));
+    let a = router(Arc::new(engine), ServerConfig::default());
+    let body = json!({"messages": [{"role": "user", "content": "go"}], "stream": true});
+    let res = a
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut stream = res.into_body();
+    let first = stream.frame().await.expect("a first frame").unwrap();
+    assert!(first.is_data());
+    drop(stream);
+    // the engine notices the closed channel on its next piece and stops; the record then turns `disconnected`
+    let mut state = String::new();
+    for _ in 0..500 {
+        let (_, b, _) = get(&a, "/api/requests", &[]).await;
+        let v: Value = serde_json::from_str(&b).unwrap();
+        state = v["requests"][0]["state"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if state != "running" {
+            let tokens = v["requests"][0]["output_tokens"].as_u64().unwrap();
+            assert!(
+                tokens < 400,
+                "the generation was cut short ({tokens} tokens)"
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(state, "disconnected");
+    let m: Value = serde_json::from_str(&get(&a, "/metrics", &[]).await.1).unwrap();
+    assert_eq!(m["totals"]["requests"], 1, "counted once, as finished");
+}

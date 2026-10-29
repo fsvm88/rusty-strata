@@ -174,6 +174,7 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
         .route("/health", get(health))
         .route("/api/health", get(health))
         .route("/metrics", get(metrics_endpoint))
+        .route("/api/requests", get(api_requests))
         .route("/status", get(status))
         .route("/v1/status", get(status))
         .route("/props", get(props))
@@ -535,7 +536,7 @@ fn spawn_generation(
                 "the engine was silent for {:.0} s; the request was ended",
                 silence.map_or(0.0, |d| d.as_secs_f64())
             );
-            metrics.end(mid, "error", 0, false);
+            metrics.end(mid, "error", 0, metrics::Outcome::Error);
             let _ = tx.blocking_send(Out::Failed(m));
             return;
         }
@@ -571,7 +572,13 @@ fn spawn_generation(
                     (_, Finish::Stop) => "stop",
                     (_, Finish::Length) => "length",
                 };
-                metrics.end(mid, finish, stats.completion_tokens, true);
+                // the client went away while the reply was produced: the engine was cancelled (spec S12-R016)
+                let outcome = if tx.is_closed() {
+                    metrics::Outcome::Disconnected
+                } else {
+                    metrics::Outcome::Completed
+                };
+                metrics.end(mid, finish, stats.completion_tokens, outcome);
                 let _ = tx.blocking_send(Out::Done {
                     finish,
                     prompt_tokens,
@@ -581,7 +588,7 @@ fn spawn_generation(
                 });
             }
             Err(e) => {
-                metrics.end(mid, "error", 0, false);
+                metrics.end(mid, "error", 0, metrics::Outcome::Error);
                 let _ = tx.blocking_send(Out::Failed(e.to_string()));
             }
         }
@@ -936,6 +943,29 @@ async fn metrics_endpoint(
         body["hardware"] = h.latest();
     }
     Ok(axum::Json(body).into_response())
+}
+
+/// `GET /api/requests[?id=N]`: the retained request records, newest first, or one of them (spec S15-R007).
+async fn api_requests(
+    State(s): State<Shared>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    authorized(&headers, &s)?;
+    let all = s.metrics.json(true);
+    let reqs = all["requests"].as_array().cloned().unwrap_or_default();
+    match q.get("id") {
+        None => Ok(axum::Json(json!({"requests": reqs})).into_response()),
+        Some(id) => reqs
+            .into_iter()
+            .find(|r| r["id"].as_u64().map(|n| n.to_string()).as_deref() == Some(id.as_str()))
+            .map(|r| axum::Json(r).into_response())
+            .ok_or_else(|| ApiError {
+                status: axum::http::StatusCode::NOT_FOUND,
+                kind: "not_found_error",
+                message: format!("no request with id {id}"),
+            }),
+    }
 }
 
 async fn status(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {

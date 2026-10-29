@@ -11,7 +11,31 @@ pub const BUCKETS: [f64; 22] = [
     0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
     20.0, 40.0, 80.0, 160.0, 640.0, 2560.0,
 ];
-const RING: usize = 100;
+/// Requests kept in the monitor ring (spec S15-R007: a count bound; no byte budget yet, records hold no bodies).
+pub const RING: usize = 100;
+
+/// How a request ended, as the monitor records it (spec S12-R019).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The generation ran to its end (stop, length, tool call or a cancel by a stop string).
+    Completed,
+    /// The client went away before the generation ended; the engine was cancelled.
+    Disconnected,
+    /// The engine failed, went silent or panicked.
+    Error,
+}
+
+impl Outcome {
+    /// The name shown in `/metrics` and `/api/requests`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Disconnected => "disconnected",
+            Self::Error => "error",
+        }
+    }
+}
 
 #[derive(Default, Clone)]
 struct Histogram {
@@ -162,7 +186,7 @@ impl Metrics {
     }
 
     /// The request ended.
-    pub fn end(&self, id: u64, finish: &str, completion_tokens: usize, ok: bool) {
+    pub fn end(&self, id: u64, finish: &str, completion_tokens: usize, outcome: Outcome) {
         let mut i = self.lock();
         let now = Instant::now();
         let start = i.started.unwrap_or(now);
@@ -188,12 +212,19 @@ impl Metrics {
             );
         }
         i.e2e.observe(wall, 1);
-        if ok {
-            tracing::info!(target: "strata::request", request_id = id, finish, completion_tokens,
-                prompt_tokens = i.prompt_tokens, ttft_ms = (ttft * 1000.0).round(), seconds = (wall * 1000.0).round() / 1000.0,
-                "request finished");
-        } else {
-            tracing::warn!(target: "strata::request", request_id = id, finish, seconds = (wall * 1000.0).round() / 1000.0, "request failed");
+        match outcome {
+            Outcome::Completed => {
+                tracing::info!(target: "strata::request", request_id = id, finish, completion_tokens,
+                    prompt_tokens = i.prompt_tokens, ttft_ms = (ttft * 1000.0).round(), seconds = (wall * 1000.0).round() / 1000.0,
+                    "request finished");
+            }
+            Outcome::Disconnected => {
+                tracing::info!(target: "strata::request", request_id = id, finish, completion_tokens,
+                    seconds = (wall * 1000.0).round() / 1000.0, "request disconnected");
+            }
+            Outcome::Error => {
+                tracing::warn!(target: "strata::request", request_id = id, finish, seconds = (wall * 1000.0).round() / 1000.0, "request failed");
+            }
         }
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -203,7 +234,7 @@ impl Metrics {
             *r = Record {
                 id,
                 path: r.path.clone(),
-                state: if ok { "completed" } else { "error" },
+                state: outcome.as_str(),
                 prompt_tokens: prompt,
                 output_tokens: completion_tokens,
                 finish: finish.to_owned(),
