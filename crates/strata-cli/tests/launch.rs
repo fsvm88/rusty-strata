@@ -90,7 +90,14 @@ fn launches_are_serialised_by_a_lock() {
         "second must wait"
     );
     drop(first);
-    assert!(Lock::try_acquire(d.path()).unwrap().is_some());
+    // a sibling test may be between fork and exec holding a copy of the descriptor for an instant: allow a moment
+    let reacquired = (0..50).any(|_| {
+        Lock::try_acquire(d.path()).unwrap().is_some() || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            false
+        }
+    });
+    assert!(reacquired);
 }
 
 // covers S14-R002

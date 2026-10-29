@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use strata_engine::model::{ModelError, Qwen35Moe, SeqState};
 use strata_engine::model4::{Qwen4Exp, SeqState4};
+use strata_engine::prefix_cache::PrefixCache;
 use strata_engine::sampler::sample_token;
 use strata_gguf::{GgufError, GgufSet};
 use strata_template::{ChatTemplate, TemplateError};
@@ -36,15 +37,29 @@ pub enum LoadError {
 /// Prompt tokens processed per pass (spec S09: chunked prefill, bit-identical to token-by-token).
 const PREFILL_CHUNK: usize = 64;
 
+/// Memory the prompt snapshots may use, and how many are kept (spec S10-R005).
+const CACHE_BYTES: usize = 1 << 30;
+const CACHE_ENTRIES: usize = 6;
+
 /// The architectures the reference engine runs.
 enum AnyModel {
     Qwen35(Box<Qwen35Moe<'static>>),
     Qwen4(Box<Qwen4Exp<'static>>),
 }
 
+#[derive(Clone)]
 enum AnyState {
     Qwen35(SeqState),
     Qwen4(SeqState4),
+}
+
+impl AnyState {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Qwen35(s) => s.bytes(),
+            Self::Qwen4(s) => s.bytes(),
+        }
+    }
 }
 
 impl AnyModel {
@@ -73,6 +88,8 @@ impl AnyModel {
 
 /// The weights and the mapping they borrow. `model` is declared first so it drops before `set`.
 struct Loaded {
+    /// Snapshots of processed prompts (spec S10); dies with the weights.
+    cache: Mutex<PrefixCache<AnyState>>,
     model: AnyModel,
     #[allow(dead_code)] // owned only to keep the mapping alive
     // Boxed so its address is stable while `model` borrows it; never exposed.
@@ -92,7 +109,11 @@ impl Loaded {
             "qwen4exp" => AnyModel::Qwen4(Box::new(Qwen4Exp::load(static_set)?)),
             _ => AnyModel::Qwen35(Box::new(Qwen35Moe::load(static_set)?)),
         };
-        Ok(Self { model, set })
+        Ok(Self {
+            cache: Mutex::new(PrefixCache::new(CACHE_BYTES, CACHE_ENTRIES)),
+            model,
+            set,
+        })
     }
 }
 
@@ -107,6 +128,10 @@ pub struct CpuEngine {
     path: String,
     context: usize,
     stop: Vec<u32>,
+    /// Chat turn marker: prompt snapshots are taken before the last one.
+    turn: Option<u32>,
+    /// Prompt tokens served from the cache by the latest request (for tests and diagnostics).
+    pub last_reused: std::sync::atomic::AtomicUsize,
 }
 
 impl CpuEngine {
@@ -134,6 +159,7 @@ impl CpuEngine {
             .iter()
             .filter_map(|s| tok.token_id(s))
             .collect();
+        let tok_turn = tok.token_id("<|im_start|>");
         Ok(Self {
             tok,
             template,
@@ -143,6 +169,8 @@ impl CpuEngine {
             path: path.display().to_string(),
             context,
             stop,
+            turn: tok_turn,
+            last_reused: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -198,17 +226,48 @@ impl Engine for CpuEngine {
         let fail = |e: ModelError| EngineError::Failed(e.to_string());
         let weights = self.weights()?;
         let model = &weights.model;
-        let mut st = model.new_state();
-        let mut logits = Vec::new();
-        for chunk in req.ids.chunks(PREFILL_CHUNK) {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(GenStats {
-                    completion_tokens: 0,
-                    finish: Finish::Cancelled,
-                });
+        let cancelled = || GenStats {
+            completion_tokens: 0,
+            finish: Finish::Cancelled,
+        };
+        let cache = &weights.cache;
+        let hit = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lookup(&req.ids);
+        let (mut st, start, mut logits) = match hit {
+            Some(h) => (h.state, h.len, h.logits.unwrap_or_default()),
+            None => (model.new_state(), 0, Vec::new()),
+        };
+        self.last_reused.store(start, Ordering::Relaxed);
+        let snapshot = |st: &AnyState, upto: usize, logits: Option<Vec<f32>>| {
+            cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(req.ids[..upto].to_vec(), st.clone(), logits, st.bytes());
+        };
+        // a snapshot before the last chat turn survives the next request re-rendering the reply; one at the end
+        // serves an identical or extended prompt
+        let boundary = self
+            .turn
+            .and_then(|t| req.ids.iter().rposition(|&i| i == t))
+            .filter(|&b| b > start);
+        let mut at = start;
+        for end in boundary
+            .into_iter()
+            .chain([req.ids.len()])
+            .filter(|&e| e > start)
+        {
+            while at < end {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(cancelled());
+                }
+                let to = (at + PREFILL_CHUNK).min(end);
+                logits = model.feed(&mut st, &req.ids[at..to]).map_err(fail)?;
+                req.progress.fetch_add(1, Ordering::Relaxed);
+                at = to;
             }
-            logits = model.feed(&mut st, chunk).map_err(fail)?;
-            req.progress.fetch_add(1, Ordering::Relaxed);
+            snapshot(&st, end, (end == req.ids.len()).then(|| logits.clone()));
         }
         let mut history: Vec<i32> = req.ids.iter().map(|&i| i as i32).collect();
         let mut produced = 0;

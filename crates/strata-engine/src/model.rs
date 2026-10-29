@@ -128,6 +128,7 @@ struct Layer<'a> {
 }
 
 /// Per-layer sequence state.
+#[derive(Clone)]
 pub enum LayerState {
     /// Linear-attention state.
     Linear(LinearState),
@@ -136,6 +137,7 @@ pub enum LayerState {
 }
 
 /// All state of one sequence.
+#[derive(Clone)]
 pub struct SeqState {
     /// Next position.
     pub pos: u32,
@@ -727,5 +729,24 @@ impl<'a> Qwen35Moe<'a> {
         tr.trace("result_output", &logits);
         st.pos += 1;
         Ok(logits)
+    }
+}
+
+impl LayerState {
+    /// Approximate heap bytes held.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Linear(l) => (l.conv.len() + l.s.len()) * 4,
+            Self::Attn(k) => (k.k.len() + k.v.len()) * 4,
+        }
+    }
+}
+
+impl SeqState {
+    /// Approximate heap bytes held (what a cached copy costs).
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.layers.iter().map(LayerState::bytes).sum()
     }
 }

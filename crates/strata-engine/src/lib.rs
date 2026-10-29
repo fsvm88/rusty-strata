@@ -8,6 +8,7 @@ pub mod model;
 pub mod model4;
 pub mod moe;
 pub mod ops;
+pub mod prefix_cache;
 pub mod quant;
 pub mod rope;
 pub mod sampler;

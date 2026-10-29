@@ -134,6 +134,7 @@ struct Layer<'a> {
 }
 
 /// All state of one sequence.
+#[derive(Clone)]
 pub struct SeqState4 {
     /// Next position.
     pub pos: u32,
@@ -769,5 +770,15 @@ impl<'a> Qwen4Exp<'a> {
         for i in 0..dh {
             res[i] += gated[i] + conv[i];
         }
+    }
+}
+
+impl SeqState4 {
+    /// Approximate heap bytes held (what a cached copy costs).
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.layers.iter().map(LayerState::bytes).sum::<usize>()
+            + self.ple_hist.len() * 4
+            + self.prev.len() * 8
     }
 }
