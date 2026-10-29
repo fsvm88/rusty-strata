@@ -92,8 +92,9 @@ impl SpecialTokens {
                 eos.push(id);
             }
         }
+        // absent: llama.cpp's default is true for SPM (`llama-vocab.cpp` L2429), false for BPE (S02-R040)
         let add_bos = match set.get(ADD_BOS) {
-            None => false,
+            None => tok.is_sentencepiece(),
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err(bad(ADD_BOS, "expected a boolean")),
         };

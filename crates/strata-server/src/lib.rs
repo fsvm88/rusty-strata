@@ -30,6 +30,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use strata_tok::Tokenizer;
 use tokio::sync::{Mutex, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -293,6 +294,46 @@ fn prepare(engine: &dyn Engine, config: &ServerConfig, body: &Value) -> Result<P
     prepare_request(engine, config.fit_max_tokens, parse_chat_request(&body)?)
 }
 
+/// Sets the template variables `bos_token` and `eos_token` to the texts of the BOS and EOS tokens, or to empty strings
+/// when the metadata has none (S02-R044; llama.cpp `common/chat.cpp` L811-830, L918).
+pub fn template_special_vars(tok: &Tokenizer, ctx: &mut Value) {
+    let text = |id: Option<u32>| id.and_then(|i| tok.token_text(i)).unwrap_or("").to_owned();
+    ctx["bos_token"] = json!(text(tok.bos_id()));
+    ctx["eos_token"] = json!(text(tok.eos_id()));
+}
+
+/// Tokenizes a rendered prompt (S02-R044). With `add_bos` the prompt gets exactly one BOS id: the template's leading BOS
+/// text, when it has one, is removed first (llama.cpp `common/chat.cpp` L959-960), and the id is prepended as
+/// `add_special = true` does. Without `add_bos` this is `encode_with_plain(text, true, plain)`.
+///
+/// # Errors
+/// The tokenizer's error (see [`Tokenizer::encode_with_plain`]).
+pub fn encode_prompt(
+    tok: &Tokenizer,
+    text: &str,
+    plain: &[(usize, usize)],
+) -> Result<Vec<u32>, strata_tok::TokError> {
+    let Some(bos) = tok.add_bos_id() else {
+        return tok.encode_with_plain(text, true, plain);
+    };
+    let bos_text = tok.token_text(bos).unwrap_or("");
+    let (body, plain) = match text.strip_prefix(bos_text) {
+        Some(rest) if !bos_text.is_empty() => {
+            let cut = bos_text.len();
+            let shifted = plain
+                .iter()
+                .filter(|&&(_, e)| e > cut)
+                .map(|&(a, e)| (a.saturating_sub(cut), e - cut))
+                .collect::<Vec<_>>();
+            (rest, shifted)
+        }
+        _ => (text, plain.to_vec()),
+    };
+    let mut ids = vec![bos];
+    ids.extend(tok.encode_with_plain(body, true, &plain)?);
+    Ok(ids)
+}
+
 /// Renders the template, protects typed special tokens, tokenizes and checks the budget (spec S12 pipeline steps 4-5).
 pub(crate) fn prepare_request(
     engine: &dyn Engine,
@@ -312,6 +353,7 @@ pub(crate) fn prepare_request(
         prompt::mark_value(t, &literals);
     }
     let mut ctx = json!({"messages": messages, "tools": tools.clone().unwrap_or(Value::Null), "add_generation_prompt": true});
+    template_special_vars(tok, &mut ctx);
     for (k, v) in &req.kwargs {
         ctx[k] = v.clone();
     }
@@ -328,9 +370,7 @@ pub(crate) fn prepare_request(
     if let Some(f) = &req.force {
         text.push_str(f);
     }
-    let ids = tok
-        .encode_with_plain(&text, true, &plain)
-        .map_err(|e| ApiError::invalid(e.to_string()))?;
+    let ids = encode_prompt(tok, &text, &plain).map_err(|e| ApiError::invalid(e.to_string()))?;
     req.messages = messages.as_array().cloned().unwrap_or_default();
     req.tools = tools.and_then(|t| t.as_array().cloned());
     let ctx_len = engine.max_context();

@@ -39,13 +39,14 @@ pub fn template_turn_tokens(
     tok: &Tokenizer,
     template: &ChatTemplate,
 ) -> (Option<u32>, Option<u32>) {
-    let ctx = serde_json::json!({
+    let mut ctx = serde_json::json!({
         "messages": [
             {"role": "user", "content": TURN_PROBE_USER},
             {"role": "assistant", "content": TURN_PROBE_REPLY},
         ],
         "add_generation_prompt": false,
     });
+    crate::template_special_vars(tok, &mut ctx);
     let Ok(rendered) = template.render(&ctx) else {
         return (None, None);
     };

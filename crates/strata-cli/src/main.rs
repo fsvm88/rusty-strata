@@ -512,11 +512,14 @@ fn generate(
     let engine = strata_server::cpu::CpuEngine::load(path, "model", 1 << 20)?;
     let tok = engine.tokenizer();
     let text = if chat {
-        engine.chat_template().render(&serde_json::json!({"messages": [{"role": "user", "content": prompt}], "tools": null, "add_generation_prompt": true}))?
+        let mut ctx = serde_json::json!({"messages": [{"role": "user", "content": prompt}], "tools": null, "add_generation_prompt": true});
+        strata_server::template_special_vars(tok, &mut ctx);
+        engine.chat_template().render(&ctx)?
     } else {
         prompt.to_owned()
     };
-    let ids = tok.encode(&text, true)?;
+    // the same prompt tokenization as the server (S02-R044): one BOS when the model adds one
+    let ids = strata_server::encode_prompt(tok, &text, &[])?;
     if verbose {
         eprintln!("prompt tokens ({}): {ids:?}", ids.len());
     }

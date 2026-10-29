@@ -1,6 +1,6 @@
-# S02: Tokenizer (byte-level BPE, `gpt2` model, pre-tokenizers `qwen35`, `qwen2`, `llama-bpe`)
+# S02: Tokenizer (byte-level BPE, `gpt2` model, pre-tokenizers `qwen35`, `qwen2`, `llama-bpe`; SentencePiece, `llama` model, R025-R045)
 
-Status: **implemented and tested** (crate `strata-tok`, 15/15 requirements covered by `xtask spec-coverage`, CI green). Spec not yet formally reviewed. O2 resolved, O5 partially. Added (uncommitted): special-token roles and the end-of-generation set (R020-R024, `SpecialTokens`); the Qwen stop set is now derived, not hardcoded in `cpu.rs`, and equals the old ids on the real file. Deviations from llama.cpp are listed in R020/R021.
+Status: **implemented and tested** (crate `strata-tok`, 15/15 requirements covered by `xtask spec-coverage`, CI green). Spec not yet formally reviewed. O2 resolved, O5 partially. Added (uncommitted): special-token roles and the end-of-generation set (R020-R024, `SpecialTokens`); the Qwen stop set is now derived, not hardcoded in `cpu.rs`, and equals the old ids on the real file. Deviations from llama.cpp are listed in R020/R021. Added: SentencePiece (`llama`) tokenizer, R025-R045, tested against llama.cpp on a synthetic vocabulary and on llama.cpp's own vocabulary file (gated); the server and CLI use one prompt encoder with the BOS rule (R044). Spec not formally reviewed.
 
 Registry update (S02-R016..R019): `qwen2` and `llama-bpe` (with llama.cpp's aliases) are implemented and tested; the registry (`crates/strata-tok/src/registry.rs`) is the single list of accepted `pre` names. Real-vocabulary goldens (R019) passed 1704/1704 comparisons; the qwen2/llama-bpe splits are also differential-tested against the llama.cpp patterns (Python `regex`, 1508 strings). Not verified: any real llama-bpe GGUF (none on disk; the llama-bpe ids were checked on the Qwen vocabulary and a synthetic vocabulary, R019); llama.cpp's detokenize cleanup for llama-bpe (O6).
 
@@ -74,6 +74,111 @@ incremental (streaming) UTF-8 decoding. Bit-exact: a one-id difference changes t
 - **S02-R023 Hostile special metadata:** for any mix of value types and out-of-range numbers in the R020 keys, `SpecialTokens::from_gguf` returns `TokError::BadSpecialToken` or a set whose ids are in the vocabulary, sorted and unique. Never a panic. Status: seeded test (600 combinations) in `tests/special.rs`; not run on byte-level damage of a real file.
 - **S02-R024 Real-file check (gated):** on the Qwen3.6 IQ2_M file, `eog` = `[248044, 248046]` (`<|endoftext|>`, `<|im_end|>`), `eos` = `[248046]`, `bos` = 248044, no `eot` or `eom`, `add_bos` false, no warnings. These equal the ids the Qwen path hardcoded before this change. Gate: `STRATA_TEST_TOKENIZER_GGUF`, in `tests/special_real.rs` (tokenizer) and `strata-server/tests/special_real.rs` (engine stop set and turn marker). Status: passed on the real file. The FIM tokens listed in R021 were checked in the same file: they are present and are not in `eog`.
 
+## SentencePiece (`llama`) tokenizer: R025..R045 (added)
+
+Scope: the SentencePiece unigram-with-scores tokenizer that llama.cpp selects with `tokenizer.ggml.model = llama` (Mixtral and
+the llama-1/2 family). Source: llama.cpp `src/llama-vocab.cpp` in the read-only checkout `third_party/llama.cpp` (the tree
+whose digest is in the fixture headers). Line numbers are that file's. This is a separate code path; R001-R019 (BPE) are
+unchanged. Each requirement's status line says what has been run.
+
+- **S02-R025 Construction.** `tokenizer.ggml.model = llama` builds the SPM tokenizer (L1972). Inputs:
+  `tokenizer.ggml.tokens` (string array, unique, R002), `tokenizer.ggml.scores` (f32 array of the same length, **required**;
+  deviation: llama.cpp accepts an absent array and uses 0.0, L2470-2476), `tokenizer.ggml.token_type` (optional; absent means
+  every token is NORMAL, L2515-2524). `tokenizer.ggml.merges` and `tokenizer.ggml.pre` are not read (the SPM branch sets the
+  pre-type to DEFAULT, L2425-2426). A NaN or infinite score is a typed error (deviation: C++ comparison with NaN has no
+  defined result for the queue order). Status: verified. Goldens on the synthetic vocabulary (`spm_synth`), and on llama.cpp's real file (`spm_real`, gated, passes). Score count and NaN errors: `score_count_and_finiteness_are_checked`.
+- **S02-R026 `add_space_prefix`.** `tokenizer.ggml.add_space_prefix` (bool) controls the prefix rule of R028. Default **true**
+  for SPM (L2427), overridden by the key (L2452). A non-boolean value is a typed error. Status: verified (goldens for both `spm_synth.gguf` and `spm_synth_nopref.gguf`; `no_prefix_space_when_the_flag_is_false`).
+- **S02-R027 Whitespace escape.** Before tokenisation every U+0020 of a raw fragment becomes U+2581 (`▁`, bytes E2 96 81).
+  No other character changes (tabs, newlines and NBSP stay as they are; L3385-3387, applied at L3457). Status: verified (goldens; the tab, newline and NBSP cases are in the corpus).
+- **S02-R028 Prefix space.** A raw fragment gets one leading U+0020, before R027, when `add_space_prefix` is on and the piece
+  before the fragment is a special token **or there is no piece before it** (`is_prev_special` starts true, L3435; L3448).
+  So `x` is `▁x`, and `<s>x` is `<s>` then `▁x`. The rule applies after every special token. Status: verified (goldens; `prefix_space_follows_a_special_token`). Mutation M3 (prefix only at the start) fails 3 tests.
+- **S02-R029 Special literals.** Literals are the texts of tokens of type CONTROL (3) and UNKNOWN (2), matched only when
+  `parse_special` is true, and of type USER_DEFINED (4), always (cache L3033-3034; skip L3256). The literals are processed one
+  at a time in order of decreasing text length (L3038). For each literal, every raw fragment is split at its non-overlapping
+  occurrences, left to right (L3262-3300). So a longer literal beats an overlapping shorter literal that starts earlier: with
+  literals `wx` and `xyz` on `wxyz`, the result is `w` `xyz`. The BPE scan of R007 does not do this (finding F1; the BPE path
+  is not changed). Equal lengths: llama.cpp sorts with an unstable `std::sort` (L3038), so the order is implementation-defined;
+  this crate uses ascending id [UNVERIFIED: no fixture depends on it]. A literal whose first byte lies in a `plain` span is not
+  split (R045). Status: verified (goldens; `longer_literal_wins_over_an_earlier_overlapping_one`, `user_defined_matches_without_parse_special_but_control_does_not`). Mutation M4 (shortest first) fails 2 tests. The tie order for equal-length literals is not tested [UNVERIFIED].
+- **S02-R030 Symbol merging.** The escaped fragment becomes one symbol per UTF-8 character. A candidate is a pair of adjacent
+  symbols whose concatenated text is a vocabulary text of **any** type (`text_to_token`, L4029). So plain text can merge into a
+  CONTROL token: `</` + `s>` gives `</s>` even with `parse_special` off. The candidate with the highest score goes first; on
+  equal scores the one with the smaller left position goes first (comparator L99-101: `l.score < r.score || (l.score ==
+  r.score && l.left > r.left)`). Scores compare with C `==`, so `-0.0` equals `0.0` (not `total_cmp`). A merge replaces the
+  pair and adds the two new neighbour pairs as candidates (L203-215, L118-160). A queued candidate is stale when one side has
+  merged or the combined size differs, and is skipped (L131-136). The loop ends when no candidate is left. Status: verified (goldens; `equal_scores_merge_leftmost_first`, `negative_zero_equals_zero_in_the_queue_order`, `higher_score_wins_over_position`, `plain_text_forms_a_control_token_by_merging`). Mutations: M1 (rightmost tie) and M2 (total_cmp) each fail the goldens and the tie tests. M6 (size check removed) is an equivalent mutant: the size check cannot fire once the `n == 0` checks are in place (a candidate's right symbol only ever goes to n = 0, and its left symbol only grows by absorbing that same right symbol).
+- **S02-R031 Resegmentation and byte fallback.** Walking the final symbols left to right: a symbol whose text is a vocabulary
+  text becomes that token. Otherwise each of its bytes `b` becomes the token `<0xBB>` (uppercase hex, any type, L3996-4003). If
+  that is absent, the one-byte token whose text is `b`. If that is absent too: `TokError::NoByteFallback(b)` (llama.cpp calls
+  `.at()` and throws, L4001-4009; [UNVERIFIED end-to-end]). SPM never emits the UNKNOWN token. The `rev_merge` recursion of
+  llama.cpp (L177-200) is not ported: its entries are created only for texts that are vocabulary tokens (L203-215), and
+  `resegment` checks the vocabulary before it reaches the recursion, so the branch cannot run. Status: verified for the order of the fallbacks (`a_character_with_no_fallback_is_a_typed_error`: `<0xC3>` missing gives the typed error, a one-byte token stands in for `<0x61>`). The throw in llama.cpp is not exercised by the oracle [UNVERIFIED end-to-end].
+- **S02-R032 Empty input.** `encode("")` is `[]`, with and without `parse_special` (no fragment, L3424-3426). Status: verified (`empty_text_has_no_tokens`, and the empty string in the goldens).
+- **S02-R033 BOS.** `encode` adds neither BOS nor EOS (R009). `Tokenizer::add_bos_id()` gives the id llama.cpp prepends for
+  `add_special = true`: `tokenizer.ggml.bos_token_id` when `tokenizer.ggml.add_bos_token` is true, which is the SPM default
+  (L2429, L2636-2640). The golden for `add_special = true` is `[bos]` followed by the `add_special = false` ids. EOS is not
+  added: `tokenizer.ggml.add_eos_token` is not read (llama.cpp default false, L2430). Status: verified (goldens for `add_special = 1`: `[bos] + encode`; `encode_adds_no_bos_and_the_bos_id_is_the_metadata_one`). EOS not added: `add_eos_token` is not read.
+- **S02-R034 Piece per token (decode).** From `token_to_piece` (L3655-3775): UNDEFINED (0) and UNUSED (5) give empty text;
+  NORMAL (1) gives its text with `▁` replaced by a space; UNKNOWN (2), CONTROL (3) and USER_DEFINED (4) give their text
+  unchanged; BYTE (6) gives the single byte of `<0xXX>`. A BYTE token whose text is not `<0xXX>` (two hex digits) is
+  `TokError::BadByteToken` (deviation: llama.cpp reads it with `strtol`). Status: verified (decode goldens over every token type; `every_token_type_has_its_piece`; `a_byte_token_with_bad_text_is_a_typed_error`). Mutation of the first-token rule (M5) fails 3 tests.
+- **S02-R035 Leading space.** When `add_space_prefix` is on, the first token of a decode sequence loses one leading U+0020 byte
+  of its piece, if it has one (`remove_space`, L3801; `_try_copy` skips at most one, L3655-3670). Only the first token is
+  affected, even when it contributes no text (`remove_space = false` after each token, L3815-3816). The byte token `<0x20>` is
+  affected, since its piece is the space byte. Status: verified (`first_space_byte_is_stripped_and_an_unused_first_token_is_not`; decode goldens for `<0x20>` first and for UNUSED first).
+- **S02-R036 Decode.** `decode(ids)` is the concatenation of the pieces (R034) with R035, then UTF-8 decoded with U+FFFD
+  replacement (R011). `clean_spaces` is **false** for SPM (L2428) and no key sets it, so llama.cpp's
+  `clean_up_tokenization` (L3835-3870) never runs for this type; not implemented. Specials are kept (the oracle call is
+  `remove_special = false, unparse_special = true`). Status: verified (decode goldens compared byte for byte through `decode_bytes`, 426 cases). `clean_spaces` not implemented, as stated.
+- **S02-R037 Streaming detokenizer.** The incremental `Detokenizer` (R013) emits each token's piece **without** the R035
+  strip, which is llama.cpp's `lstrip = 0` path (`common_token_to_piece`, used by `tools/server/server-context.cpp`). So the
+  concatenation of its output is `decode(ids)` with one leading space restored when the first piece began with a space.
+  Status: verified (`streaming_output_is_the_decode_without_the_leading_space_rule`).
+- **S02-R038 Round trip.** For valid UTF-8 `s` with no special literal in it, `decode(encode(s)) == s`: leading spaces, space
+  runs, newlines, byte-fallback characters and combining marks included. If `s` contains special literals, each raw fragment
+  after a special token gains one leading space (R028), so the round trip is not exact; the test asserts that normalisation.
+  A literal U+2581 decodes as a space, so it does not round-trip. Status: verified (`round_trip_on_the_corpus_without_specials`, the fuzz test, `a_special_is_followed_by_one_extra_space_after_the_round_trip`). The fuzz test excludes `wx` and `xyz` from the exact comparison because they are USER_DEFINED literals without a `<`.
+- **S02-R039 Model names.** `tokenizer.ggml.model` must be `gpt2` (R001) or `llama` (SPM). Any other value is
+  `TokError::UnsupportedModel`, which names it and lists both (as `UnknownPre` lists its names). Status: verified (`unknown_model_is_a_typed_error_naming_it` in `tests/registry.rs`).
+- **S02-R040 Special metadata for SPM.** `SpecialTokens::from_gguf` (R020) applies, with two SPM differences: the absent-key
+  default of `add_bos` is **true** for SPM (L2429, L2636) and **false** for BPE (unchanged); llama.cpp's SPM id defaults for
+  bos 1 and eos 2 (L1975-1976) are **not** applied, as R020 already says for BPE. Status: verified (`spm_special_metadata_defaults_and_ids`: add_bos true with the key absent, bos 1, eos 2).
+- **S02-R041 Oracle goldens (synthetic vocabulary).** `testdata/tokenizer/spm_synth.gguf` (`add_space_prefix` absent) and
+  `spm_synth_nopref.gguf` (`add_space_prefix` false) are vocabulary-only GGUFs written by `tools/oracle/gen_spm_synth.py`. The
+  vocabulary has every token type, all 256 byte tokens, a `-0.0`/`0.0` tie, equal-score ties, overlapping specials and a `</s>`
+  that plain text can form by merging. `testdata/tokenizer/spm_synth.json` holds llama.cpp's answers from
+  `tools/oracle/tokenize_batch.c` (`add_special` 0/1, `parse_special` 0/1) for a corpus of strings, and from
+  `tools/oracle/detokenize_batch.c` (`remove_special = false`, `unparse_special = true`) for id sequences. `tests/spm_synth.rs`
+  compares id for id and byte for byte. Status: verified: `encode_and_decode_match_llama_cpp_on_the_synthetic_vocabulary` compares every golden id for id and every decode byte for byte (532 encode and 426 decode cases in the JSON; the test asserts more than 500 encode checks per file and more than 400 decode cases).
+- **S02-R042 Real vocabulary (gated).** llama.cpp ships `models/ggml-vocab-llama-spm.gguf` (vocabulary only) and its
+  `.inp` inputs. `tests/spm_real.rs` is gated on `STRATA_TEST_SPM_GGUF` (the file is not committed). It compares the ids for
+  the `.inp` strings and the synthetic corpus with `tokenize_batch` on that file. The `.out` file (HF reference) is reported as
+  an agreement count, not used as the golden. Status: verified on llama.cpp's `ggml-vocab-llama-spm.gguf` (723,869 bytes), run with `STRATA_TEST_SPM_GGUF`: 112 strings, four comparisons each, all equal. Without the variable the test skips. The `.out` file is not compared (its format is not the llama.cpp ids).
+- **S02-R043 Seeded fuzz.** `tests/spm_fuzz.rs` draws strings from fixed seeds, over ASCII with space runs, `\n`, `\t`, `é`,
+  CJK, an emoji, combining marks, `▁`, and `< > / s` (which reach specials and the merges into them). Asserts: no panic; encode
+  succeeds (all 256 byte tokens present); every id is in the vocabulary; `decode(encode(s)) == s` when `s` has no `<`
+  (R038). Invariants only; not compared with llama.cpp. Status: verified (`random_text_never_panics_and_round_trips_without_angle_brackets`, `random_text_with_specials_and_marks_encodes_and_decodes_without_panic`, `long_runs_encode_without_error`; seeded, 3000 strings each).
+- **S02-R044 Server end to end.** A `llama` file with experts (Mixtral, S17d) loads through `CpuEngine::open_lazy`. Template
+  variables `bos_token` and `eos_token` are the texts of the BOS and EOS tokens when those ids exist, else empty
+  (`common/chat.cpp` L811-830, L918). When `add_bos` holds and the rendered prompt starts with the BOS text, the server removes
+  that text and prepends the BOS id (`common/chat.cpp` L959-960 with `add_special`; the server tokenizes with `add_special =
+  true`, `tools/server/server-context.cpp` L2239, L4299). So a template starting with `{{ bos_token }}` yields exactly one
+  BOS. Templates that use neither variable are unaffected. Status: verified at the server boundary (`strata-server/tests/spm_mixtral.rs`: prompt_tokens 3 for BOS + `▁a` + `b`, with the template BOS variable and without it; a template-less file is refused at load). The CLI uses the same `encode_prompt`.
+- **S02-R045 `plain` spans (server extension, not llama.cpp).** `encode_with_plain` (R008) applies to SPM with the same meaning:
+  a literal whose first byte lies in a `plain` span is not split, and the search goes on after the literal's end, as for BPE.
+  Status: verified (`a_literal_inside_a_plain_span_stays_text`).
+
+**Deviations and not implemented (SPM):** no `clean_spaces` (R036); no per-token LSTRIP/RSTRIP attributes and no name-based
+attribute fixups (L3088-3115 match names such as phi-3 and jina, not the llama family) [UNVERIFIED that no llama-family name
+triggers them]; no `add_eos_token`; no `unknown_token_id` (SPM never emits UNKNOWN); absent `scores` is an error (R025); no
+BOS/EOS id defaults (R040); a missing byte token with no single-byte token is an error (R031), where llama.cpp throws.
+
+**Findings:** F1: the BPE scan (R007) and the SPM partition (R029) differ on overlapping literals of different lengths. The BPE
+path is not changed; no BPE fixture contains such a case. F2: llama.cpp's streaming path does not strip the leading space
+(R037); the server keeps llama.cpp's behaviour (O7).
+
 ## Test-vector plan
 1. Python reference (`strata_tokenizer.py`, run read-only) over the corpus in its `--check` list plus a larger corpus (code, multilingual, emoji, combining marks, `\r\n` runs, NBSP, U+2028/2029, C0 controls, 5k-char runs, special-literal edge cases, near-miss literals) -> `(text, parse_special, plain, expected ids)` JSON with the reference commit and pack sha256.
 2. Independent cross-check against llama.cpp's tokenizer (build `llama-tokenize` from `third_party/llama.cpp` in scratch, feed same corpus, `--no-bos`) to confirm reference == llama.cpp, and record disagreements as spec findings, not silently accepted.
@@ -86,6 +191,9 @@ incremental (streaming) UTF-8 decoding. Bit-exact: a one-id difference changes t
 - **O2 (resolved for llama.cpp)** zero differences over all code points (see Measurements). Whether the model's *training* tokenizer (HF `tokenizers`) differs from both is out of scope.
 - **Implementation decisions:** hand-written pre-tokenizer (no regex crate), Unicode range tables generated from the reference engine (`tools/gen_unicode_tables.py`), id-based merge table `(left,right)->(rank,merged)`, heap BPE for all lengths with (rank, position) ordering, flat token-text arena.
 - **O3** `tokenizer.json`/`pre_pattern` shipped in the pack vs the pattern hard-coded per `pre` name: spec says registry by `pre` name, pack's `pre_pattern` is informational. Confirm no pack overrides it.
-- **O4** Other tokenizer families for "any MoE" (SentencePiece/llama-style for Mixtral, tiktoken-style for gpt-oss, DeepSeek's) are S17.
+- **O4 (SentencePiece part resolved, R025-R045)** Other tokenizer families for "any MoE" (tiktoken-style for gpt-oss, DeepSeek's) remain open; the llama/SentencePiece family is implemented (R025-R045, the Mixtral path). Other tokenizer families for "any MoE" (SentencePiece/llama-style for Mixtral, tiktoken-style for gpt-oss, DeepSeek's) are S17.
 - **O5** Whether `ignore_merges`, `add_space_prefix`, NFC normalization apply for `gpt2`/`qwen35` in llama.cpp. Partly answered: `qwen35` and `qwen2` set no `ignore_merges` (L2266-2267, L2259-2262); `add_space_prefix` is false for every BPE type (L2155); the qwen35 golden (R019) matches llama.cpp on 284 strings. NFC: no normalization step in the registry types [UNVERIFIED beyond those goldens].
 - **O6 (open) llama.cpp detokenize cleanup for `llama-bpe`:** `clean_spaces` stays `true` for this type (L2158, not reset at L2184-2185), and llama.cpp applies `clean_up_tokenization` in its detokenize path (`llama-vocab.cpp` L3835). This crate's `decode` returns raw token bytes (R010/R011) and does not implement the cleanup. Text decoded for `llama-bpe` can therefore differ from llama.cpp's detokenized text. Not implemented; the encode side is unaffected. Source reading only [UNVERIFIED end-to-end].
+- **O7 (open, decision for the user) streaming leading space.** llama.cpp's server streams pieces with `lstrip = 0` (`common_token_to_piece`), so a generated first SentencePiece token keeps its `▁` as a space (R037). `decode` (the whole-sequence path) strips it (R035). The server streams with the detokenizer, so a streamed reply to a Mixtral-type model starts with a space. Kept as llama.cpp does it; not verified against a real Mixtral reply.
+- **O8 (open) BOS when the template has no BOS text.** R044 follows llama.cpp: `add_special = true` always adds BOS for SPM (`add_bos_token` defaults to true). A template that puts no BOS text in the prompt therefore still gets one BOS id. Whether every target template expects that is not checked; no real Mixtral template is on disk.
+- **O9 (open) equal-length literal order.** llama.cpp sorts the specials with an unstable sort (L3038), so the order of equal-length literals is not fixed by the source. This crate uses ascending id. No fixture depends on it.

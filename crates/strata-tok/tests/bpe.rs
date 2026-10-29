@@ -261,14 +261,14 @@ fn no_bos_or_eos_is_inserted() {
 #[test]
 fn token_bytes_and_range() {
     let t = with_specials();
-    assert_eq!(t.token_bytes(id(&t, "hello")).unwrap(), b"hello");
+    assert_eq!(t.token_bytes(id(&t, "hello")).unwrap().as_ref(), b"hello");
     assert_eq!(
-        t.token_bytes(id(&t, " ")).unwrap_or_default(),
+        t.token_bytes(id(&t, " ")).unwrap_or_default().as_ref(),
         b" ",
         "space token is the shifted char"
     );
     assert_eq!(
-        t.token_bytes(id(&t, SPECIAL_CONTROL)).unwrap(),
+        t.token_bytes(id(&t, SPECIAL_CONTROL)).unwrap().as_ref(),
         SPECIAL_CONTROL.as_bytes()
     );
     assert!(matches!(

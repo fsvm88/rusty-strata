@@ -250,3 +250,32 @@ Putting both arithmetic details into the engine was tried and reverted (the samp
 
 The llama.cpp side of the trace does not change llama's output: the traced and untraced harnesses print byte-identical logits (seed 12,
 and the committed f32 fixture body for the f32 model).
+
+## 9. SentencePiece (`llama`) tokenizer goldens (S02-R041, R042)
+
+`tokenize_batch.c` takes an optional fourth argument, `ADD_SPECIAL` (default 0; the BPE goldens are unchanged). `detokenize_batch.c` is
+new: it reads one id sequence per line (decimal, space separated) and writes the raw bytes of `llama_detokenize(remove_special = false,
+unparse_special = true)` as hex, so invalid UTF-8 is kept. Build both against the libllama of section 1 (`$SRC` is the copied source, `$BUILD`
+the build directory):
+
+```sh
+gcc -O2 -Wall -Wextra -I"$SRC/include" -I"$SRC/ggml/include" tools/oracle/tokenize_batch.c -o "$SCRATCH/spm/tokenize_batch" \
+  -L"$BUILD/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$BUILD/bin"
+gcc -O2 -Wall -Wextra -I"$SRC/include" -I"$SRC/ggml/include" tools/oracle/detokenize_batch.c -o "$SCRATCH/spm/detokenize_batch" \
+  -L"$BUILD/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$BUILD/bin"
+```
+
+`gen_spm_synth.py` writes the fixtures and the goldens (it needs both binaries and the llama.cpp source tree that they were built from):
+
+```sh
+python3 -I tools/oracle/gen_spm_synth.py "$SCRATCH/spm/tokenize_batch" "$SCRATCH/spm/detokenize_batch" "$SRC" testdata/tokenizer "$SCRATCH/spm/work"
+# real vocabulary (not copied; the test is gated on STRATA_TEST_SPM_GGUF):
+python3 -I tools/oracle/gen_spm_synth.py "$SCRATCH/spm/tokenize_batch" "$SCRATCH/spm/detokenize_batch" <llama.cpp root> testdata/tokenizer \
+  "$SCRATCH/spm/work_real" --real <llama.cpp root>/models/ggml-vocab-llama-spm.gguf --real-inp <llama.cpp root>/models/ggml-vocab-llama-spm.gguf.inp
+```
+
+The synthetic run writes `spm_synth.gguf`, `spm_synth_nopref.gguf` and `spm_synth.json` (the vocabulary is built in `build_vocab`, its comments say
+which rule each token shows). The real run writes `spm_real.json`. The provenance in each JSON file records the sha256 of the llama.cpp files
+`src/llama-vocab.cpp`, `src/unicode.cpp`, `src/unicode.h`, `src/llama-vocab.h`, the GGUF sizes and hashes. Check with
+`cargo test -p strata-tok --test spm_synth`, and with `STRATA_TEST_SPM_GGUF=<the llama.cpp file> cargo test -p strata-tok --test spm_real`.
+Regenerating with a different llama.cpp tree changes the hashes; check the goldens still pass before committing new ones.

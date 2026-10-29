@@ -8,6 +8,7 @@ mod error;
 mod pretok;
 mod registry;
 mod special;
+mod spm;
 mod tokenizer;
 mod unicode;
 mod unicode_tables;

@@ -6,10 +6,13 @@
  * Input: one string per line, UTF-8 encoded as lowercase hex (so no shell or newline quoting is involved; an empty line is
  * the empty string). Output: one line per input, the token ids separated by single spaces.
  *
+ * ADD_SPECIAL (optional fourth argument, default 0) is llama_tokenize's add_special: with 1, llama.cpp adds the BOS (and
+ * EOS, when the model sets add_eos). S02-R033 uses it. The default keeps the earlier BPE goldens unchanged.
+ *
  * Build (see tools/oracle/README.md section 5), from the repo root:
  *   gcc -O2 -Wall -Wextra -I"$SRC/include" -I"$SRC/ggml/include" tools/oracle/tokenize_batch.c -o "$OUT" \
  *       -L"$BUILD/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$BUILD/bin"
- * Usage: tokenize_batch MODEL.gguf PARSE_SPECIAL(0|1) INPUT_HEX_LINES
+ * Usage: tokenize_batch MODEL.gguf PARSE_SPECIAL(0|1) INPUT_HEX_LINES [ADD_SPECIAL(0|1)]
  */
 #include "llama.h"
 
@@ -31,11 +34,12 @@ static int hex_val(int c) {
 }
 
 int main(int argc, char ** argv) {
-    if (argc != 4) {
-        fprintf(stderr, "usage: %s MODEL.gguf PARSE_SPECIAL(0|1) INPUT_HEX_LINES\n", argv[0]);
+    if (argc != 4 && argc != 5) {
+        fprintf(stderr, "usage: %s MODEL.gguf PARSE_SPECIAL(0|1) INPUT_HEX_LINES [ADD_SPECIAL(0|1)]\n", argv[0]);
         return 2;
     }
     const int parse_special = atoi(argv[2]);
+    const int add_special = argc == 5 ? atoi(argv[4]) : 0;
     llama_log_set(quiet_log, NULL);
     llama_backend_init();
     struct llama_model_params mp = llama_model_default_params();
@@ -74,7 +78,7 @@ int main(int argc, char ** argv) {
         text[len] = '\0';
         /* every token is at least one byte, so len + 8 slots always suffice */
         llama_token * toks = malloc((len + 8) * sizeof(llama_token));
-        int32_t count = llama_tokenize(vocab, text, (int32_t) len, toks, (int32_t) (len + 8), false, parse_special != 0);
+        int32_t count = llama_tokenize(vocab, text, (int32_t) len, toks, (int32_t) (len + 8), add_special != 0, parse_special != 0);
         if (count < 0) {
             fprintf(stderr, "tokenize_batch: llama_tokenize returned %d\n", count);
             return 1;

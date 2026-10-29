@@ -1,5 +1,7 @@
-//! The tokenizer: construction (S02-R001/R002), BPE (R006), specials (R007/R008), decode (R010-R013).
+//! The tokenizer: construction (S02-R001/R002, R025-R026), BPE (R006), SentencePiece (R029-R031, see `spm.rs`), specials
+//! (R007/R008), decode (R010-R013, R034-R037).
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
@@ -8,23 +10,39 @@ use strata_gguf::{GgufSet, Value};
 use crate::alphabet::{byte_to_char, char_to_byte};
 use crate::error::{Result, TokError};
 use crate::pretok::{self, Variant};
-use crate::registry;
+use crate::{registry, spm};
 
 const NONE: u32 = u32::MAX;
+const TYPE_NORMAL: i32 = 1;
+const TYPE_UNKNOWN: i32 = 2;
 const TYPE_CONTROL: i32 = 3;
 const TYPE_USER_DEFINED: i32 = 4;
 
-/// Byte-level BPE tokenizer with one of the registry pre-tokenizers (S02-R016: `qwen35`, `qwen2`, `llama-bpe`).
-pub struct Tokenizer {
+const K_MODEL: &str = "tokenizer.ggml.model";
+const K_TOKENS: &str = "tokenizer.ggml.tokens";
+const K_MERGES: &str = "tokenizer.ggml.merges";
+const K_TYPES: &str = "tokenizer.ggml.token_type";
+const K_PRE: &str = "tokenizer.ggml.pre";
+const K_SCORES: &str = "tokenizer.ggml.scores";
+const K_PREFIX: &str = "tokenizer.ggml.add_space_prefix";
+const K_BOS: &str = "tokenizer.ggml.bos_token_id";
+const K_EOS: &str = "tokenizer.ggml.eos_token_id";
+const K_ADD_BOS: &str = "tokenizer.ggml.add_bos_token";
+
+/// The model-specific part of a tokenizer.
+enum Kind {
+    /// Byte-level BPE (`gpt2`, S02-R001..R019).
+    Bpe(Bpe),
+    /// SentencePiece unigram-with-scores (`llama`, S02-R025..R045).
+    Spm(spm::Spm),
+}
+
+/// Byte-level BPE data (S02-R003, R006, R016..R018).
+struct Bpe {
     /// Splitter variant of the pre-tokenizer named in the GGUF.
     variant: Variant,
     /// llama.cpp `ignore_merges` for this pre-tokenizer (S02-R018).
     ignore_merges: bool,
-    /// All token strings, concatenated; `offsets[i]..offsets[i+1]` is token `i`'s text.
-    text: String,
-    offsets: Vec<u32>,
-    /// token text -> id
-    ids: HashMap<Box<str>, u32>,
     /// id of the single-character token for each byte (`NONE` if absent)
     byte_ids: [u32; 256],
     /// (left id, right id) -> (rank, merged id or `NONE`)
@@ -33,14 +51,37 @@ pub struct Tokenizer {
     bytes: Vec<u8>,
     byte_offsets: Vec<u32>,
     byte_ok: Vec<bool>,
+}
+
+/// The vocabulary parts shared by both models.
+struct Vocab {
+    /// All token strings, concatenated; `offsets[i]..offsets[i+1]` is token `i`'s text.
+    text: String,
+    offsets: Vec<u32>,
+    /// token text -> id
+    ids: HashMap<Box<str>, u32>,
+    /// ggml token type per id (S02-R034, R037 for SPM); NORMAL when the GGUF has no `token_type` array.
+    types: Vec<i32>,
     /// literals matched even without `parse_special` (USER_DEFINED), longest first
     always: Vec<(Box<str>, u32)>,
-    /// all special literals (CONTROL + USER_DEFINED), longest first
+    /// all special literals (see [`Tokenizer::literals`]), longest first
     all_special: Vec<(Box<str>, u32)>,
 }
 
+/// A tokenizer for `gpt2` (BPE) or `llama` (SentencePiece) vocabularies.
+pub struct Tokenizer {
+    kind: Kind,
+    vocab: Vocab,
+    /// `tokenizer.ggml.bos_token_id` when it is inside the vocabulary (S02-R033).
+    bos: Option<u32>,
+    /// `tokenizer.ggml.eos_token_id` when it is inside the vocabulary.
+    eos: Option<u32>,
+    /// `tokenizer.ggml.add_bos_token` after its default (true for SPM, false for BPE; S02-R033, R040).
+    add_bos: bool,
+}
+
 impl Tokenizer {
-    /// Builds a tokenizer from its parts (the GGUF `tokenizer.ggml.*` arrays).
+    /// Builds a byte-level BPE tokenizer from its parts (the GGUF `tokenizer.ggml.*` arrays).
     ///
     /// `merges` are `"left right"` strings in rank order; `token_types` are ggml token types (3 = CONTROL, 4 = USER_DEFINED).
     ///
@@ -53,21 +94,12 @@ impl Tokenizer {
         pre: &str,
     ) -> Result<Self> {
         let spec = registry::lookup(pre).ok_or_else(|| TokError::UnknownPre(pre.to_owned()))?;
-        let mut text = String::new();
-        let mut offsets = Vec::with_capacity(tokens.len() + 1);
-        let mut ids: HashMap<Box<str>, u32> = HashMap::with_capacity(tokens.len());
-        for (i, t) in tokens.iter().enumerate() {
-            offsets.push(text.len() as u32);
-            text.push_str(t);
-            if ids.insert(t.as_str().into(), i as u32).is_some() {
-                return Err(TokError::DuplicateToken(t.clone()));
-            }
-        }
-        offsets.push(text.len() as u32);
+        let types = padded_types(&tokens, token_types, false)?;
+        let vocab = build_vocab(&tokens, types, &[TYPE_CONTROL, TYPE_USER_DEFINED])?;
         let mut byte_ids = [NONE; 256];
         for b in 0..=255u8 {
             let mut buf = [0u8; 4];
-            if let Some(&id) = ids.get(&*byte_to_char(b).encode_utf8(&mut buf)) {
+            if let Some(&id) = vocab.ids.get(&*byte_to_char(b).encode_utf8(&mut buf)) {
                 byte_ids[usize::from(b)] = id;
             }
         }
@@ -82,10 +114,14 @@ impl Tokenizer {
             let (Some(l), Some(r), None) = (parts.next(), parts.next(), parts.next()) else {
                 return Err(bad("not a pair"));
             };
-            let (Some(&li), Some(&ri)) = (ids.get(l), ids.get(r)) else {
+            let (Some(&li), Some(&ri)) = (vocab.ids.get(l), vocab.ids.get(r)) else {
                 return Err(bad("names a token outside the vocabulary"));
             };
-            let merged = ids.get(format!("{l}{r}").as_str()).copied().unwrap_or(NONE);
+            let merged = vocab
+                .ids
+                .get(format!("{l}{r}").as_str())
+                .copied()
+                .unwrap_or(NONE);
             table.entry((li, ri)).or_insert((i as u32, merged)); // first occurrence = lowest rank
         }
         let mut bytes = Vec::new();
@@ -103,49 +139,75 @@ impl Tokenizer {
             byte_ok.push(ok);
         }
         byte_offsets.push(bytes.len() as u32);
-        let (mut always, mut all_special) = (Vec::new(), Vec::new());
-        if let Some(types) = token_types {
-            for (i, &ty) in types.iter().enumerate().take(tokens.len()) {
-                if ty == TYPE_CONTROL || ty == TYPE_USER_DEFINED {
-                    let lit: Box<str> = tokens[i].as_str().into();
-                    all_special.push((lit.clone(), i as u32));
-                    if ty == TYPE_USER_DEFINED {
-                        always.push((lit, i as u32));
-                    }
-                }
-            }
-            for v in [&mut always, &mut all_special] {
-                v.retain(|(l, _)| !l.is_empty());
-                v.sort_by_key(|(l, _)| Reverse(l.len()));
-            }
-        }
         Ok(Self {
-            variant: spec.variant,
-            ignore_merges: spec.ignore_merges,
-            text,
-            offsets,
-            ids,
-            byte_ids,
-            merges: table,
-            bytes,
-            byte_offsets,
-            byte_ok,
-            always,
-            all_special,
+            kind: Kind::Bpe(Bpe {
+                variant: spec.variant,
+                ignore_merges: spec.ignore_merges,
+                byte_ids,
+                merges: table,
+                bytes,
+                byte_offsets,
+                byte_ok,
+            }),
+            vocab,
+            bos: None,
+            eos: None,
+            add_bos: false,
         })
     }
 
-    /// Builds the tokenizer from a model's GGUF metadata.
+    /// Builds a SentencePiece (`llama`) tokenizer from its parts (S02-R025): token strings, one score per token (finite),
+    /// optional ggml token types, and the `add_space_prefix` flag (S02-R026).
+    ///
+    /// The BOS/EOS ids and `add_bos` are set by [`Self::from_gguf`] (none here, `add_bos` false).
     ///
     /// # Errors
-    /// Missing keys, non-`gpt2` model, unknown `pre`, and validation errors from [`Self::new`].
-    pub fn from_gguf(set: &GgufSet) -> Result<Self> {
-        let model = set
-            .get_str("tokenizer.ggml.model")
-            .ok_or(TokError::MissingKey("tokenizer.ggml.model"))?;
-        if model != "gpt2" {
-            return Err(TokError::UnsupportedModel(model.to_owned()));
+    /// Duplicate tokens, a score array of the wrong length, a score that is not finite, a token-type array shorter than
+    /// the vocabulary.
+    pub fn new_spm(
+        tokens: Vec<String>,
+        scores: Vec<f32>,
+        token_types: Option<Vec<i32>>,
+        add_space_prefix: bool,
+    ) -> Result<Self> {
+        if scores.len() != tokens.len() {
+            return Err(TokError::BadKey {
+                key: K_SCORES,
+                reason: "one score per token is required",
+            });
         }
+        if let Some(i) = scores.iter().position(|s| !s.is_finite()) {
+            return Err(TokError::NonFiniteScore(i));
+        }
+        let types = padded_types(&tokens, token_types, true)?;
+        let vocab = build_vocab(
+            &tokens,
+            types,
+            &[TYPE_UNKNOWN, TYPE_CONTROL, TYPE_USER_DEFINED],
+        )?;
+        let byte_ids = spm::byte_fallback_ids(|s| vocab.ids.get(s).copied());
+        Ok(Self {
+            kind: Kind::Spm(spm::Spm {
+                scores,
+                add_space_prefix,
+                byte_ids,
+            }),
+            vocab,
+            bos: None,
+            eos: None,
+            add_bos: false,
+        })
+    }
+
+    /// Builds the tokenizer from a model's GGUF metadata (S02-R001, R025, R039).
+    ///
+    /// `tokenizer.ggml.model` selects the model: `gpt2` (BPE, which needs `tokenizer.ggml.pre` and `merges`) or `llama`
+    /// (SentencePiece, which needs `scores`). `add_bos_token` defaults to true for SPM and false for BPE (S02-R033).
+    ///
+    /// # Errors
+    /// Missing or malformed keys, an unsupported model, an unknown `pre`, and the validation errors of the constructors.
+    pub fn from_gguf(set: &GgufSet) -> Result<Self> {
+        let model = set.get_str(K_MODEL).ok_or(TokError::MissingKey(K_MODEL))?;
         let strings = |key: &'static str| -> Result<Vec<String>> {
             match set.get(key) {
                 Some(Value::Array(a)) => a
@@ -159,38 +221,133 @@ impl Tokenizer {
                 _ => Err(TokError::MissingKey(key)),
             }
         };
-        let tokens = strings("tokenizer.ggml.tokens")?;
-        let merges = strings("tokenizer.ggml.merges")?;
-        let types = match set.get("tokenizer.ggml.token_type") {
+        let tokens = strings(K_TOKENS)?;
+        let types = match set.get(K_TYPES) {
             Some(Value::Array(a)) => Some(
                 a.iter()
                     .map(|v| {
                         v.as_u64()
                             .map(|x| x as i32)
-                            .ok_or(TokError::MissingKey("tokenizer.ggml.token_type"))
+                            .ok_or(TokError::MissingKey(K_TYPES))
                     })
                     .collect::<Result<Vec<_>>>()?,
             ),
             _ => None,
         };
-        let pre = set
-            .get_str("tokenizer.ggml.pre")
-            .ok_or(TokError::MissingKey("tokenizer.ggml.pre"))?;
-        Self::new(tokens, merges, types, pre)
+        let spm = match model {
+            "gpt2" => {
+                let merges = strings(K_MERGES)?;
+                let pre = set.get_str(K_PRE).ok_or(TokError::MissingKey(K_PRE))?;
+                Self::new(tokens, merges, types, pre)?
+            }
+            "llama" => {
+                let scores = match set.get(K_SCORES) {
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .map(|v| match v {
+                            Value::F32(f) => Ok(*f),
+                            _ => Err(TokError::MissingKey(K_SCORES)),
+                        })
+                        .collect::<Result<Vec<f32>>>()?,
+                    _ => return Err(TokError::MissingKey(K_SCORES)),
+                };
+                let add_space_prefix = match set.get(K_PREFIX) {
+                    None => true,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => {
+                        return Err(TokError::BadKey {
+                            key: K_PREFIX,
+                            reason: "expected a boolean",
+                        });
+                    }
+                };
+                Self::new_spm(tokens, scores, types, add_space_prefix)?
+            }
+            other => return Err(TokError::UnsupportedModel(other.to_owned())),
+        };
+        let mut t = spm;
+        let n = t.vocab_size() as u64;
+        let id_in_vocab = |key: &str| -> Option<u32> {
+            set.get(key)
+                .and_then(Value::as_u64)
+                .filter(|&x| x < n)
+                .map(|x| x as u32)
+        };
+        t.bos = id_in_vocab(K_BOS);
+        t.eos = id_in_vocab(K_EOS);
+        // a non-boolean value keeps the default here; `SpecialTokens::from_gguf` reports it (S02-R020)
+        t.add_bos = match set.get(K_ADD_BOS) {
+            Some(Value::Bool(b)) => *b,
+            _ => t.is_sentencepiece(),
+        };
+        Ok(t)
     }
 
     /// Number of tokens.
     #[must_use]
     pub fn vocab_size(&self) -> usize {
-        self.offsets.len() - 1
+        self.vocab.offsets.len() - 1
+    }
+
+    /// Whether this is the SentencePiece (`llama`) tokenizer (S02-R025).
+    #[must_use]
+    pub fn is_sentencepiece(&self) -> bool {
+        matches!(self.kind, Kind::Spm(_))
+    }
+
+    /// The BOS id that [`crate::Tokenizer::encode`] callers prepend for `add_special` (S02-R033): present when the
+    /// metadata sets a BOS id and `add_bos_token` holds. `encode` itself never adds it.
+    #[must_use]
+    pub fn add_bos_id(&self) -> Option<u32> {
+        if self.add_bos { self.bos } else { None }
+    }
+
+    /// The BOS id from `tokenizer.ggml.bos_token_id`, when it is inside the vocabulary.
+    #[must_use]
+    pub fn bos_id(&self) -> Option<u32> {
+        self.bos
+    }
+
+    /// The EOS id from `tokenizer.ggml.eos_token_id`, when it is inside the vocabulary.
+    #[must_use]
+    pub fn eos_id(&self) -> Option<u32> {
+        self.eos
+    }
+
+    /// The text of a token exactly as the GGUF stores it (no decoding). `None` outside the vocabulary.
+    #[must_use]
+    pub fn token_text(&self, id: u32) -> Option<&str> {
+        ((id as usize) < self.vocab_size()).then(|| self.token_str(id))
+    }
+
+    pub(crate) fn token_str(&self, id: u32) -> &str {
+        let v = &self.vocab;
+        &v.text[v.offsets[id as usize] as usize..v.offsets[id as usize + 1] as usize]
+    }
+
+    pub(crate) fn token_type(&self, id: u32) -> i32 {
+        self.vocab.types[id as usize]
+    }
+
+    /// The literals to match in raw text (S02-R007, R029): all specials when `parse_special`, else USER_DEFINED only.
+    pub(crate) fn literals(&self, parse_special: bool) -> &[(Box<str>, u32)] {
+        if parse_special {
+            &self.vocab.all_special
+        } else {
+            &self.vocab.always
+        }
+    }
+
+    pub(crate) fn sentencepiece(&self) -> Option<&spm::Spm> {
+        match &self.kind {
+            Kind::Spm(s) => Some(s),
+            Kind::Bpe(_) => None,
+        }
     }
 
     /// BPE of one pre-token piece.
-    fn bpe(&self, piece: &str, out: &mut Vec<u32>) -> Result<()> {
-        let mut syms: Vec<u32> = piece
-            .bytes()
-            .map(|b| self.byte_ids[usize::from(b)])
-            .collect();
+    fn bpe(&self, b: &Bpe, piece: &str, out: &mut Vec<u32>) -> Result<()> {
+        let mut syms: Vec<u32> = piece.bytes().map(|x| b.byte_ids[usize::from(x)]).collect();
         let n = syms.len();
         if n == 0 {
             return Ok(());
@@ -206,7 +363,7 @@ impl Tokenizer {
                 let (l, r) = (syms[i], syms[j as usize]);
                 if l != NONE
                     && r != NONE
-                    && let Some(&(rank, _)) = self.merges.get(&(l, r))
+                    && let Some(&(rank, _)) = b.merges.get(&(l, r))
                 {
                     heap.push(Reverse((rank, i as u32, l, r)));
                 }
@@ -221,10 +378,10 @@ impl Tokenizer {
             if !alive[i] || j == NONE || syms[i] != l || syms[j as usize] != r {
                 continue; // stale entry: one of the symbols has merged since it was pushed
             }
-            let merged = self.merges[&(l, r)].1;
+            let merged = b.merges[&(l, r)].1;
             if merged == NONE {
-                let (a, b) = (self.token_str(l), self.token_str(r));
-                return Err(TokError::NotInVocab(format!("{a}{b}")));
+                let (x, y) = (self.token_str(l), self.token_str(r));
+                return Err(TokError::NotInVocab(format!("{x}{y}")));
             }
             syms[i] = merged;
             alive[j as usize] = false;
@@ -260,33 +417,31 @@ impl Tokenizer {
         Ok(())
     }
 
-    fn token_str(&self, id: u32) -> &str {
-        &self.text[self.offsets[id as usize] as usize..self.offsets[id as usize + 1] as usize]
-    }
-
     /// The id of a pre-token whose byte-alphabet string is itself a vocabulary entry (llama.cpp `ignore_merges`).
     fn whole_piece_id(&self, piece: &str) -> Option<u32> {
         let mapped: String = piece.bytes().map(byte_to_char).collect();
-        self.ids.get(mapped.as_str()).copied()
+        self.vocab.ids.get(mapped.as_str()).copied()
     }
 
-    fn encode_plain(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
-        for piece in pretok::split(self.variant, text) {
-            if self.ignore_merges
+    fn encode_plain(&self, b: &Bpe, text: &str, out: &mut Vec<u32>) -> Result<()> {
+        for piece in pretok::split(b.variant, text) {
+            if b.ignore_merges
                 && let Some(id) = self.whole_piece_id(piece)
             {
                 out.push(id);
                 continue;
             }
-            self.bpe(piece, out)?;
+            self.bpe(b, piece, out)?;
         }
         Ok(())
     }
 
-    /// Tokenises `text`. `parse_special` enables CONTROL literals; USER_DEFINED literals always match. No BOS/EOS is added.
+    /// Tokenises `text`. `parse_special` enables CONTROL literals (and UNKNOWN ones for SPM); USER_DEFINED literals always
+    /// match. No BOS/EOS is added (see [`Self::add_bos_id`]).
     ///
     /// # Errors
-    /// [`TokError::NotInVocab`] when the merge table yields a symbol the vocabulary lacks.
+    /// [`TokError::NotInVocab`] when the BPE merge table yields a symbol the vocabulary lacks; for SPM,
+    /// [`TokError::NoByteFallback`] when a character has no byte token.
     pub fn encode(&self, text: &str, parse_special: bool) -> Result<Vec<u32>> {
         self.encode_with_plain(text, parse_special, &[])
     }
@@ -301,29 +456,40 @@ impl Tokenizer {
         parse_special: bool,
         plain: &[(usize, usize)],
     ) -> Result<Vec<u32>> {
-        let lits = if parse_special {
-            &self.all_special
-        } else {
-            &self.always
-        };
+        match &self.kind {
+            Kind::Spm(s) => spm::encode(self, s, text, parse_special, plain),
+            Kind::Bpe(b) => self.encode_bpe(b, text, parse_special, plain),
+        }
+    }
+
+    fn encode_bpe(
+        &self,
+        b: &Bpe,
+        text: &str,
+        parse_special: bool,
+        plain: &[(usize, usize)],
+    ) -> Result<Vec<u32>> {
+        let lits = self.literals(parse_special);
         let mut out = Vec::new();
         if lits.is_empty() {
-            self.encode_plain(text, &mut out)?;
+            self.encode_plain(b, text, &mut out)?;
             return Ok(out);
         }
         let mut first = [false; 256];
         for (l, _) in lits {
             first[usize::from(l.as_bytes()[0])] = true;
         }
-        let b = text.as_bytes();
+        let bytes = text.as_bytes();
         let (mut done, mut i) = (0usize, 0usize);
-        while i < b.len() {
-            if first[usize::from(b[i])]
-                && let Some((lit, id)) = lits.iter().find(|(l, _)| b[i..].starts_with(l.as_bytes()))
+        while i < bytes.len() {
+            if first[usize::from(bytes[i])]
+                && let Some((lit, id)) = lits
+                    .iter()
+                    .find(|(l, _)| bytes[i..].starts_with(l.as_bytes()))
             {
                 let end = i + lit.len();
                 if !plain.iter().any(|&(a, e)| a <= i && i < e) {
-                    self.encode_plain(&text[done..i], &mut out)?;
+                    self.encode_plain(b, &text[done..i], &mut out)?;
                     out.push(*id);
                     done = end;
                 }
@@ -332,35 +498,59 @@ impl Tokenizer {
             }
             i += 1;
         }
-        self.encode_plain(&text[done..], &mut out)?;
+        self.encode_plain(b, &text[done..], &mut out)?;
         Ok(out)
     }
 
-    /// The raw bytes of one token.
+    /// The piece of one token, as llama.cpp's `token_to_piece` gives it, without any leading-space rule (S02-R034, R037).
+    /// For BPE, the raw bytes of the token.
     ///
     /// # Errors
-    /// [`TokError::BadId`] or [`TokError::NotByteToken`].
-    pub fn token_bytes(&self, id: u32) -> Result<&[u8]> {
+    /// [`TokError::BadId`], [`TokError::NotByteToken`] (BPE), or [`TokError::BadByteToken`] (SPM).
+    pub fn token_bytes(&self, id: u32) -> Result<Cow<'_, [u8]>> {
         let i = id as usize;
         if i >= self.vocab_size() {
             return Err(TokError::BadId(id));
         }
-        if !self.byte_ok[i] {
-            return Err(TokError::NotByteToken(id));
+        match &self.kind {
+            Kind::Spm(_) => spm::piece(self, id),
+            Kind::Bpe(b) => {
+                if !b.byte_ok[i] {
+                    return Err(TokError::NotByteToken(id));
+                }
+                Ok(Cow::Borrowed(
+                    &b.bytes[b.byte_offsets[i] as usize..b.byte_offsets[i + 1] as usize],
+                ))
+            }
         }
-        Ok(&self.bytes[self.byte_offsets[i] as usize..self.byte_offsets[i + 1] as usize])
     }
 
-    /// Decodes ids to text (invalid UTF-8 becomes U+FFFD).
+    /// Decodes ids to text (invalid UTF-8 becomes U+FFFD). For SPM the first token loses one leading space when
+    /// `add_space_prefix` is on (S02-R035).
     ///
     /// # Errors
     /// As [`Self::token_bytes`].
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.decode_bytes(ids)?).into_owned())
+    }
+
+    /// The bytes of [`Self::decode`] before UTF-8 replacement (the form llama.cpp's `llama_detokenize` returns).
+    ///
+    /// # Errors
+    /// As [`Self::token_bytes`].
+    pub fn decode_bytes(&self, ids: &[u32]) -> Result<Vec<u8>> {
+        let strip = self.sentencepiece().is_some_and(|s| s.add_space_prefix);
         let mut raw = Vec::new();
-        for &id in ids {
-            raw.extend_from_slice(self.token_bytes(id)?);
+        for (k, &id) in ids.iter().enumerate() {
+            let piece = self.token_bytes(id)?;
+            let piece: &[u8] = &piece;
+            if k == 0 && strip {
+                raw.extend_from_slice(piece.strip_prefix(b" ").unwrap_or(piece));
+            } else {
+                raw.extend_from_slice(piece);
+            }
         }
-        Ok(String::from_utf8_lossy(&raw).into_owned())
+        Ok(raw)
     }
 
     /// A streaming decoder that holds back incomplete multi-byte characters.
@@ -371,10 +561,11 @@ impl Tokenizer {
         }
     }
 
-    /// Texts of all special-token literals (CONTROL and USER_DEFINED), longest first.
+    /// Texts of all special-token literals (CONTROL and USER_DEFINED, plus UNKNOWN for SPM), longest first.
     #[must_use]
     pub fn special_literals(&self) -> Vec<String> {
-        self.all_special
+        self.vocab
+            .all_special
             .iter()
             .map(|(l, _)| l.to_string())
             .collect()
@@ -383,17 +574,21 @@ impl Tokenizer {
     /// Looks a token up by its exact text.
     #[must_use]
     pub fn token_id(&self, text: &str) -> Option<u32> {
-        self.ids.get(text).copied()
+        self.vocab.ids.get(text).copied()
     }
 
-    /// Whether `id` is a special token: CONTROL or USER_DEFINED (S02-R007). False for ids outside the vocabulary.
+    /// Whether `id` is a special token: CONTROL or USER_DEFINED (S02-R007; UNKNOWN too for SPM). False for ids outside
+    /// the vocabulary.
     #[must_use]
     pub fn is_special(&self, id: u32) -> bool {
-        self.all_special.iter().any(|(_, i)| *i == id)
+        self.vocab.all_special.iter().any(|(_, i)| *i == id)
     }
 }
 
 /// Incremental UTF-8 decoder over token bytes (S02-R013): emits complete characters, holds a split character.
+///
+/// For SPM the leading space of the first token is not removed here (S02-R037), so the concatenation of the output is
+/// `decode` without that one rule.
 #[derive(Debug, Default)]
 pub struct Detokenizer {
     pending: Vec<u8>,
@@ -405,7 +600,7 @@ impl Detokenizer {
     /// # Errors
     /// As [`Tokenizer::token_bytes`].
     pub fn push(&mut self, tok: &Tokenizer, id: u32) -> Result<String> {
-        self.pending.extend_from_slice(tok.token_bytes(id)?);
+        self.pending.extend_from_slice(&tok.token_bytes(id)?);
         let mut out = String::new();
         loop {
             match std::str::from_utf8(&self.pending) {
@@ -453,9 +648,71 @@ impl Detokenizer {
 
 impl std::fmt::Debug for Tokenizer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Tokenizer")
-            .field("vocab_size", &self.vocab_size())
-            .field("merges", &self.merges.len())
-            .finish()
+        let mut d = f.debug_struct("Tokenizer");
+        d.field("vocab_size", &self.vocab_size());
+        match &self.kind {
+            Kind::Bpe(b) => d.field("merges", &b.merges.len()),
+            Kind::Spm(_) => d.field("model", &"llama"),
+        };
+        d.finish()
     }
+}
+
+/// The token types, one per token: the given array (which must not be shorter than the vocabulary for SPM), padded with
+/// NORMAL for BPE as before.
+fn padded_types(tokens: &[String], types: Option<Vec<i32>>, strict: bool) -> Result<Vec<i32>> {
+    match types {
+        None => Ok(vec![TYPE_NORMAL; tokens.len()]),
+        Some(mut t) => {
+            if t.len() < tokens.len() {
+                if strict {
+                    return Err(TokError::BadKey {
+                        key: K_TYPES,
+                        reason: "shorter than the token array",
+                    });
+                }
+                t.resize(tokens.len(), TYPE_NORMAL);
+            }
+            t.truncate(tokens.len());
+            Ok(t)
+        }
+    }
+}
+
+/// Builds the shared vocabulary: text arena, id map, the special literals (types in `specials`, USER_DEFINED also in
+/// `always`), longest first.
+fn build_vocab(tokens: &[String], types: Vec<i32>, specials: &[i32]) -> Result<Vocab> {
+    let mut text = String::new();
+    let mut offsets = Vec::with_capacity(tokens.len() + 1);
+    let mut ids: HashMap<Box<str>, u32> = HashMap::with_capacity(tokens.len());
+    for (i, t) in tokens.iter().enumerate() {
+        offsets.push(text.len() as u32);
+        text.push_str(t);
+        if ids.insert(t.as_str().into(), i as u32).is_some() {
+            return Err(TokError::DuplicateToken(t.clone()));
+        }
+    }
+    offsets.push(text.len() as u32);
+    let (mut always, mut all_special) = (Vec::new(), Vec::new());
+    for (i, &ty) in types.iter().enumerate() {
+        if specials.contains(&ty) {
+            let lit: Box<str> = tokens[i].as_str().into();
+            all_special.push((lit.clone(), i as u32));
+            if ty == TYPE_USER_DEFINED {
+                always.push((lit, i as u32));
+            }
+        }
+    }
+    for v in [&mut always, &mut all_special] {
+        v.retain(|(l, _)| !l.is_empty());
+        v.sort_by_key(|(l, _)| Reverse(l.len()));
+    }
+    Ok(Vocab {
+        text,
+        offsets,
+        ids,
+        types,
+        always,
+        all_special,
+    })
 }

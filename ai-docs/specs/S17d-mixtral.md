@@ -201,11 +201,7 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
   model) agrees with llama.cpp to under 1e-6 at every position. The f64 reference is therefore only a check of the arithmetic of F32 weights, or of
   Q8_0 weights with the rule applied. Caveat, not Mixtral-specific: an activation flip (one int8 value rounded the other way, because the upstream
   f32 value differs by float-summation order) can move a logit by ~1e-3 of its scale; see S17c for the one case observed.
-- **U7** Real Mixtral files: none on this machine. The tokenizer of real Mixtral files is SPM (`tokenizer.ggml.model = llama`), which the
-  engine's tokenizer cannot load (S02, "only gpt2 byte-level BPE"). A real Mixtral file is therefore refused at tokenizer load, not run. The
-  server test uses the gpt2 test vocabulary with the `llama` architecture to test the model path only. **Also:** `cpu.rs` hardcodes the Qwen
-  stop tokens (`<|im_end|>`, `<|endoftext|>`) and the turn marker (`<|im_start|>`); a Mixtral file (`</s>` EOS) would not stop on its own end
-  token even after SPM lands. Not changed here; needs per-file stop and turn tokens (S03/S02 owner).
+- **U7** Real Mixtral files: none on this machine. The SPM tokenizer (`tokenizer.ggml.model = llama`) is implemented (S02-R025..R045): tested against llama.cpp on a synthetic SPM vocabulary and on llama.cpp's own `ggml-vocab-llama-spm.gguf` (gated, passes). The server serves a Mixtral file with that tokenizer through one prompt encoder with the BOS rule (S02-R044; `strata-server/tests/spm_mixtral.rs`, synthetic model). Not run: a real Mixtral file (none on disk), so the model's output with that tokenizer is still unchecked against a real file. Stop and turn tokens come from the metadata (S02-R020..R024), so a `</s>` EOS in the file stops generation.
 - **U8** Non-square attention (`head_count * head_dim != embedding_length`): the code and the f64 reference handle it as the reference does, but no
   test exercises it. Unverified.
 - **U9** The default RoPE base 10000 is the fork's default. Real Mixtral files carry a larger base (1e6 in the public files, from memory, not
@@ -233,5 +229,5 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
 ## Open questions
 - Q1 Slot files for Mixtral: not implemented; the server refuses save and restore for this arch (as S17b-Q2, S17c-Q1). Needs a new slot kind.
 - Q2 (closed with U6) The quantised-MoE check: the f64 reference applies the Q8_0 activation rule; the oracle is the precision check. Real Q8
-  Mixtral files still need the tokenizer (Q3) and a real-file run.
-- Q3 The SPM tokenizer (U7) is needed before any real Mixtral file can be served. It belongs to S02.
+  Mixtral files still need a real-file run (Q3: the tokenizer is done).
+- Q3 (tokenizer part closed, S02-R025..R045) The SPM tokenizer is implemented. A real Mixtral file has still not been served or compared.

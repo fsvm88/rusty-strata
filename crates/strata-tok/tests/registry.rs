@@ -89,13 +89,16 @@ fn unknown_pre_is_a_typed_error_naming_it_and_listing_the_supported_ones() {
 }
 
 // covers S02-R016
+// covers S02-R039
 #[test]
 fn unknown_model_is_a_typed_error_naming_it() {
-    let p = gguf_with("unknown_model", "llama", Some("qwen35"));
-    let e = load(&p).expect_err("SPM (llama) tokenizers are not implemented yet");
+    let p = gguf_with("unknown_model", "bert", Some("qwen35"));
+    let e = load(&p).expect_err("only gpt2 and llama are supported");
     assert!(
-        matches!(e, TokError::UnsupportedModel(ref s) if s == "llama"),
+        matches!(e, TokError::UnsupportedModel(ref s) if s == "bert"),
         "{e:?}"
     );
+    let msg = e.to_string();
+    assert!(msg.contains("gpt2") && msg.contains("llama"), "{msg}");
     let _ = std::fs::remove_file(&p);
 }
