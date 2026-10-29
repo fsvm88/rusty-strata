@@ -7,9 +7,9 @@
 //! layer is plain dense attention. Single text sequence with contiguous positions only (other cases are open in the
 //! spec).
 
+use crate::blocks::norm_rope_heads;
 use crate::linear::Matrix;
-use crate::ops::{dot, rms_norm_weighted};
-use crate::rope::rope_text;
+use crate::ops::dot;
 
 /// Indexer shape.
 #[derive(Debug, Clone, Copy)]
@@ -112,9 +112,15 @@ impl IndexCache {
             }
             let scale = 1.0 / hp.ratio as f32;
             pooled.iter_mut().for_each(|p| *p *= scale);
-            let mut normed = vec![0f32; hp.dim];
-            rms_norm_weighted(&pooled, &w.k_norm, rope.eps, &mut normed);
-            rope_text(&mut normed, hp.dim, rope.n_rot, first as u32, rope.base);
+            let normed = norm_rope_heads(
+                &pooled,
+                &w.k_norm,
+                rope.eps,
+                hp.dim,
+                rope.n_rot,
+                first as u32,
+                rope.base,
+            );
             self.pooled.extend_from_slice(&normed);
         }
     }
@@ -137,11 +143,9 @@ impl IndexCache {
         }
         let mut q = vec![0f32; hp.n_head * hp.dim];
         w.q_proj.matvec(cur, &mut q);
-        let mut qn = vec![0f32; q.len()];
-        for (src, dst) in q.chunks(hp.dim).zip(qn.chunks_mut(hp.dim)) {
-            rms_norm_weighted(src, &w.q_norm, rope.eps, dst);
-        }
-        rope_text(&mut qn, hp.dim, rope.n_rot, pos as u32, rope.base);
+        let qn = norm_rope_heads(
+            &q, &w.q_norm, rope.eps, hp.dim, rope.n_rot, pos as u32, rope.base,
+        );
         trace("indexer_q", &qn);
         // the incomplete tail is always visible; complete blocks before it compete
         let tail_start = n_cells / r * r;

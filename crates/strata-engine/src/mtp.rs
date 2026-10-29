@@ -11,12 +11,12 @@ use std::collections::VecDeque;
 use strata_gguf::{GgufSet, dequantize_row};
 
 use crate::attention::{AttnShape, KvCache, KvFormat, attend};
+use crate::blocks::QkNormRope;
 use crate::linear::Matrix;
 use crate::model::{ModelError, ensure_finite, experts, matrix};
 use crate::model4::{Hc, Hp4, Qwen4Exp};
 use crate::moe::{MoeWeights, moe_forward};
 use crate::ops::rms_norm_weighted;
-use crate::rope::rope_text;
 use crate::speculate::Drafter;
 
 /// Draft-only options. None of them can change the output of a verified decode (S06-R001).
@@ -594,22 +594,28 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
         Ok(out)
     }
 
+    /// The draft layer's query/key normalisation and rotation (the same gated attention as the main layers, S04-R020).
+    fn qk(&self) -> QkNormRope<'_> {
+        let hp = &self.main.hp;
+        QkNormRope {
+            head_dim: hp.head_dim,
+            n_head: hp.n_head,
+            n_kv_head: hp.n_head_kv,
+            q_norm: &self.w.q_norm,
+            k_norm: &self.w.k_norm,
+            eps: hp.eps,
+            n_rot: hp.n_rot,
+            rope_base: hp.rope_base,
+        }
+    }
+
     /// Normed and rotated K (`[kv head][head dim]`) and V of the cell at `pos`, from the attention HC read `cur`.
     fn kv(&self, cur: &[f32], pos: u32) -> (Vec<f32>, Vec<f32>) {
         let hp = &self.main.hp;
         let (hd, nkv) = (hp.head_dim, hp.n_head_kv);
         let mut kraw = vec![0f32; hd * nkv];
         self.w.k.matvec(cur, &mut kraw);
-        let mut k = vec![0f32; hd * nkv];
-        for i in 0..nkv {
-            rms_norm_weighted(
-                &kraw[i * hd..(i + 1) * hd],
-                &self.w.k_norm,
-                hp.eps,
-                &mut k[i * hd..(i + 1) * hd],
-            );
-        }
-        rope_text(&mut k, hd, hp.n_rot, pos, hp.rope_base);
+        let k = self.qk().key(&kraw, pos);
         let mut v = vec![0f32; hd * nkv];
         self.w.v.matvec(cur, &mut v);
         (k, v)
@@ -624,18 +630,7 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
         let (k, v) = self.kv(&cur, pos);
         let mut qfull = vec![0f32; 2 * hd * nh];
         self.w.q.matvec(&cur, &mut qfull);
-        let (mut qv, mut gate) = (vec![0f32; hd * nh], vec![0f32; hd * nh]);
-        for i in 0..nh {
-            let src = &qfull[i * 2 * hd..(i + 1) * 2 * hd];
-            rms_norm_weighted(
-                &src[..hd],
-                &self.w.q_norm,
-                hp.eps,
-                &mut qv[i * hd..(i + 1) * hd],
-            );
-            gate[i * hd..(i + 1) * hd].copy_from_slice(&src[hd..]);
-        }
-        rope_text(&mut qv, hd, hp.n_rot, pos, hp.rope_base);
+        let (qv, gate) = self.qk().query(&qfull, pos);
         let mut att = vec![0f32; hd * nh];
         attend(
             &AttnShape {

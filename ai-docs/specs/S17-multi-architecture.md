@@ -1,6 +1,6 @@
 # S17: Multi-architecture strategy ("any MoE")
 
-Status: **drafted** (test status: R001 and R003 have tests, R005 partly, R007 covered; R002 partly (three blocks shared by both models, pass 1), R006 covered by `tests/draft_head.rs`, see Requirements). R001 registry implemented (`strata_engine::arch::Arch`, no silent fallback: previously any unknown architecture was loaded as qwen35moe); `qwen35moe` implemented and verified (M1 reference engine, see S04/S11). Crate target: `strata-engine` (`arch/` modules).
+Status: **drafted** (test status: R001 and R003 have tests, R005 partly, R007 covered; R002 partly (pass 1: three blocks shared by both models; pass 2,: query/key rope also used by the MTP draft layer and the QSA indexer, MoE router and expert pieces single-sourced in `moe.rs`), R006 covered by `tests/draft_head.rs`, see Requirements). R001 registry implemented (`strata_engine::arch::Arch`, no silent fallback: previously any unknown architecture was loaded as qwen35moe); `qwen35moe` implemented and verified (M1 reference engine, see S04/S11). Crate target: `strata-engine` (`arch/` modules).
 
 ## Purpose
 Support more than `qwen4exp` without turning the engine into a pile of special cases, and pick the order in which architectures arrive.
@@ -15,7 +15,7 @@ Support more than `qwen4exp` without turning the engine into a pile of special c
 
 ## Requirements
 - **S17-R001 Arch registry:** `general.architecture` string → `ArchSpec { hparams_loader, tensor_map, graph_builder, tokenizer_pre, chat_template_hints }`. Unknown architecture ⇒ clear error listing supported ones (no silent fallback).
-- **S17-R002 Shared building blocks** (**partly**: three blocks are shared and tested, the rest are still per model or not started, see the status below) (each specified once, tested once, reused): `rms_norm`, `rope(kind: normal|neox|mrope|imrope, yarn params)`, `attention(gqa, qk_norm, gate, sliding_window?, sinks?)`, `mla` (later), `gated_delta_net`, `moe(router: softmax|sigmoid|sqrt_softplus, bias, groups, norm_topk, scale; experts: swiglu|…; shared expert (+gate))`, `hyper_connection`, `qsa_indexer`, `ple`, `ffn_dense`. An architecture = a list of layer kinds wired from these blocks by data (`LayerPlan`), not bespoke code, as far as possible.
+- **S17-R002 Shared building blocks** (**partly**: three blocks are shared by both models and tested, the query/key rope is also used by the MTP draft layer and the QSA indexer, the MoE router and expert pieces are single-sourced; the rest are still per model or not started, see the status below) (each specified once, tested once, reused): `rms_norm`, `rope(kind: normal|neox|mrope|imrope, yarn params)`, `attention(gqa, qk_norm, gate, sliding_window?, sinks?)`, `mla` (later), `gated_delta_net`, `moe(router: softmax|sigmoid|sqrt_softplus, bias, groups, norm_topk, scale; experts: swiglu|…; shared expert (+gate))`, `hyper_connection`, `qsa_indexer`, `ple`, `ffn_dense`. An architecture = a list of layer kinds wired from these blocks by data (`LayerPlan`), not bespoke code, as far as possible.
 - **S17-R003 Tensor naming/shape contract** per arch derived from the fork's `load_arch_tensors` (as done in S04 for qwen4exp), with validation: missing required tensor ⇒ error naming it; shape mismatch ⇒ error; unexpected extra tensors ⇒ warning. **Partly implemented:** missing-tensor/shape errors and `Hparams::validate` (zero/inconsistent hyperparameters are errors, not panics; qwen35moe and qwen4exp; extra-tensor warning not done).
 - **S17-R004 Order of arrival (decision, ADR 0004):** M0 synthetic tiny models for every block; M1 `qwen35moe` (real model: Qwen3.6-35B-A3B IQ2_M, on disk); M2 `qwen4exp` (target); M3 `qwen3moe`/`qwen2moe`/`mixtral` (plain attention + MoE, high user value, little new code); M4 `deepseek2/3` (MLA) and `gpt-oss`; then by demand. Each new arch requires: a spec delta (graph, tensors, hparams), op-level and model-level oracle vectors, and a GGUF fixture (real small model or synthetic).
 - **S17-R005 Tokenizers:** **Partly implemented:** only `gpt2` + `qwen35` exists. `Tokenizer::from_gguf` rejects any other `model` or `pre` with a typed error naming it (tests: `strata-tok/tests/registry.rs`). No multi-`pre` registry yet; SPM and the other `pre` values are not started. Spec text: registry by `tokenizer.ggml.model` + `pre`: `gpt2/qwen35` (S02), then `gpt2` with other `pre` (llama3, deepseek, …), then SPM/`llama` (Mixtral). Chat templates are data (S03) — no per-arch code except probe-able capabilities.
@@ -55,7 +55,7 @@ and model4.rs 414), the MoE weight binding (model.rs 440-467, model4.rs 470-491)
 model4.rs 517-535), and `Hparams::validate` (model.rs 244-285) against `Hp4::validate` (model4.rs 50-93), which run the same
 checks in a different order. The order decides which error is reported first, and `tests/hp4_validate.rs` depends on it.
 Also outside the two models, the same q/k-norm-then-RoPE pattern appears in `mtp.rs` 600-640 (MTP draft layer, not covered
-by the snapshot below) and in `qsa.rs` 116-117 and 142-144 (indexer); neither was touched.
+by the snapshot below) and in `qsa.rs` 116-117 and 142-144 (indexer); neither was touched in pass 1 (both done in pass 2, see below).
 
 Status after pass 1:
 - Shared and tested: `QkNormRope::apply`, `delta_gates`, `gated_head_norm`. Each is called from the one-token `forward` and
@@ -75,6 +75,54 @@ Status after pass 1:
   scale), `ffn_dense`. `ops::rms_norm` and `rms_norm_weighted` already exist as the shared norm.
 - The pass stopped at three extractions by decision. Next candidates: the attention arm (needs the sparse-selection hook as an
   option) and the linear arm (needs a trace hook that both models can use).
+
+### R002 status (pass 2)
+
+Scope: the two follow-up items of pass 1 that could be done without moving the attention or linear arms. Rules as in pass 1: existing tests unmodified, float operation order unchanged, results bit-identical.
+
+Changed:
+- `blocks::norm_rope_heads` (new, `pub(crate)`): per-head RMS norm with a gain, then RoPE over the whole vector. It is the
+  shared q/k-norm-then-RoPE step.
+- `blocks::QkNormRope` is split into `query` (gated query: returns `q` and the raw gate) and `key` (returns `k`). `apply`
+  is `query` plus `key`, so the two model call sites are unchanged.
+- MTP draft layer (`mtp.rs`, previously 600-640): `kv()` now uses `QkNormRope::key` and `cell_body` uses
+  `QkNormRope::query`, through one `MtpDrafter::qk()` that builds the block from the draft layer's weights. This is the
+  MTP's use of the shared block, not a second copy.
+- QSA indexer (`qsa.rs`): the query and the pooled key use `norm_rope_heads`. They do not use `QkNormRope` itself: the
+  indexer query is a plain per-head vector with no interleaved gate, which does not match `QkNormRope`'s input layout.
+- MoE (`moe.rs`): `moe_forward` and `moe_forward_batch` already were one function used by `model.rs`, `model4.rs` and
+  `mtp.rs`. Pass 2 removed the copies inside `moe.rs`: the router (softmax, top-k, normalised weights) is one function
+  `route_traced` used by `moe_forward`, `moe_forward_batch` and `route`; the routed expert SwiGLU is `routed_expert`
+  (used by `moe_forward`, `expert_ffn_add`); the shared expert SwiGLU and its gate are `shared_part` (used by
+  `moe_forward`, `shared_expert_add`). Trace calls stay in the callers' order.
+
+Not shared (kept per model or per caller, deliberately):
+- The MoE residual step and `ensure_finite` after it: `model.rs` adds `x = f + r`, `model4.rs` and `mtp.rs` use
+  `hc_combine`. The trace names are also per model.
+- The per-expert grouped matmul path of `moe_forward_batch` (batch only); it is not a copy of the one-token path.
+- The MoE is not moved into `blocks.rs`: it already lives in `moe.rs` as one module, and moving it would only rename it.
+- Everything listed under "Not shared" in pass 1 (linear and attention arms, hyper-connection streams, PLE, loaders,
+  validation, state constructors, layer enums) is unchanged.
+
+Evidence and limits:
+- Bit-level snapshot, temporary (deleted before commit, not kept as a test): on the synthetic fixtures (qwen35moe plain and
+  quantised; qwen4exp plain, PLE and QSA; the MTP draft file, default and zero-norms). The model cases ran with KV F32, F16
+  and Int8. The MTP cases ran F32 only (`MtpDrafter::load` uses F32 and the main state is `new_state()`). It hashed
+  per-token logits, every traced tensor (name and values), batched all-row logits, chunked (3 and 4) all-row and last-row
+  logits and residuals, greedy generation of 8 tokens, and MTP cell outputs (in order, after `truncate`, and after
+  `front`). 135 cases. The hashes were identical before and after this pass, and after `cargo fmt`.
+- Sensitivity, one check only: a one-ulp-scale change in the MoE router normalisation (multiply by the reciprocal instead
+  of dividing) changed 120 of the 135 hashes. The 15 unchanged are exactly the greedy-generation lines, since argmax
+  absorbs the perturbation. This does not test the q/k or `norm_rope_heads` path, which was checked only by the
+  equality above.
+- The snapshot was not kept as a regression test: it stores no expected values, and its hashes depend on the platform's
+  `exp`/`sin`/`cos`, so they are not shown to be identical across machines.
+- The llama.cpp trace oracles (`tests/qwen35moe_oracle.rs`, `tests/qwen4exp_oracle.rs`) skip on this machine and were not
+  re-run. The real-model QSA parity test was not run.
+- `scripts/ci.sh` exits 0 on the working tree (uncommitted at the time of writing).
+
+Still open after pass 2: the attention arm (needs the sparse-selection hook as an option) and the linear arm (needs a
+trace hook that both models can use), as listed under pass 1.
 
 ## Test plan
 Per-arch conformance: hparams parse golden; tensor-map validation (good and broken GGUFs, synthetic); graph build smoke; model-level oracle (llama.cpp-fork CPU build in scratch, same GGUF) top-1 agreement; sampling of `LayerPlan` property tests (shapes consistent for random valid hparams).

@@ -25,6 +25,26 @@ impl OutGate {
     }
 }
 
+/// RMS-normalise each `head_dim` slice of `x` with `gain`, then rotate the whole vector with RoPE at `pos`. This is the
+/// query/key pattern of attention (see [`QkNormRope`]) and of the QSA indexer ([`crate::qsa`]), which run the same
+/// two steps in the same order. Returns `x.len()` values.
+pub(crate) fn norm_rope_heads(
+    x: &[f32],
+    gain: &[f32],
+    eps: f32,
+    head_dim: usize,
+    n_rot: usize,
+    pos: u32,
+    base: f32,
+) -> Vec<f32> {
+    let mut out = vec![0f32; x.len()];
+    for (src, dst) in x.chunks_exact(head_dim).zip(out.chunks_exact_mut(head_dim)) {
+        rms_norm_weighted(src, gain, eps, dst);
+    }
+    rope_text(&mut out, head_dim, n_rot, pos, base);
+    out
+}
+
 /// Query/key normalisation and rotation of one attention layer (the gated GQA attention of S04-R020, with IMRoPE for
 /// text positions). `q_norm` and `k_norm` are the per-head RMS gains.
 pub(crate) struct QkNormRope<'a> {
@@ -47,40 +67,54 @@ pub(crate) struct QkNormRope<'a> {
 }
 
 impl QkNormRope<'_> {
-    /// For one token: `qfull` is the query projection, `n_head` heads of `2 * head_dim` values each (the query, then the
-    /// output gate); `kraw` is the key projection, `n_kv_head * head_dim` values. Returns `(q, gate, k)`: normalised and
-    /// rotated query (`n_head * head_dim`), the raw gate (`n_head * head_dim`), and normalised and rotated key
-    /// (`n_kv_head * head_dim`). Position `pos` sets the rotation angles.
+    /// Query half, for one token: `qfull` is the query projection, `n_head` heads of `2 * head_dim` values each (the
+    /// query, then the output gate). Returns `(q, gate)`: the normalised and rotated query (`n_head * head_dim`) and
+    /// the raw gate (`n_head * head_dim`).
+    pub(crate) fn query(&self, qfull: &[f32], pos: u32) -> (Vec<f32>, Vec<f32>) {
+        let hd = self.head_dim;
+        let (mut qraw, mut gate) = (vec![0f32; hd * self.n_head], vec![0f32; hd * self.n_head]);
+        for h in 0..self.n_head {
+            let src = &qfull[h * 2 * hd..(h + 1) * 2 * hd];
+            qraw[h * hd..(h + 1) * hd].copy_from_slice(&src[..hd]);
+            gate[h * hd..(h + 1) * hd].copy_from_slice(&src[hd..]);
+        }
+        let q = norm_rope_heads(
+            &qraw,
+            self.q_norm,
+            self.eps,
+            hd,
+            self.n_rot,
+            pos,
+            self.rope_base,
+        );
+        (q, gate)
+    }
+
+    /// Key half, for one token: `kraw` is the key projection, `n_kv_head * head_dim` values (extra input is ignored).
+    /// Returns the normalised and rotated key (`n_kv_head * head_dim`).
+    pub(crate) fn key(&self, kraw: &[f32], pos: u32) -> Vec<f32> {
+        let n = self.head_dim * self.n_kv_head;
+        norm_rope_heads(
+            &kraw[..n],
+            self.k_norm,
+            self.eps,
+            self.head_dim,
+            self.n_rot,
+            pos,
+            self.rope_base,
+        )
+    }
+
+    /// Both halves for one token: `qfull` as in [`Self::query`], `kraw` as in [`Self::key`]. Returns `(q, gate, k)`.
+    /// Position `pos` sets the rotation angles.
     pub(crate) fn apply(
         &self,
         qfull: &[f32],
         kraw: &[f32],
         pos: u32,
     ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        let hd = self.head_dim;
-        let (mut q, mut gate) = (vec![0f32; hd * self.n_head], vec![0f32; hd * self.n_head]);
-        for h in 0..self.n_head {
-            let src = &qfull[h * 2 * hd..(h + 1) * 2 * hd];
-            rms_norm_weighted(
-                &src[..hd],
-                self.q_norm,
-                self.eps,
-                &mut q[h * hd..(h + 1) * hd],
-            );
-            gate[h * hd..(h + 1) * hd].copy_from_slice(&src[hd..]);
-        }
-        let mut k = vec![0f32; hd * self.n_kv_head];
-        for h in 0..self.n_kv_head {
-            rms_norm_weighted(
-                &kraw[h * hd..(h + 1) * hd],
-                self.k_norm,
-                self.eps,
-                &mut k[h * hd..(h + 1) * hd],
-            );
-        }
-        rope_text(&mut q, hd, self.n_rot, pos, self.rope_base);
-        rope_text(&mut k, hd, self.n_rot, pos, self.rope_base);
-        (q, gate, k)
+        let (q, gate) = self.query(qfull, pos);
+        (q, gate, self.key(kraw, pos))
     }
 }
 

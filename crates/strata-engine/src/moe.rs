@@ -149,14 +149,10 @@ fn swiglu_ffn(
     tr(names[3], out);
 }
 
-/// Routed + shared expert output for one token, with the selected experts and their normalised weights for tracing.
-pub fn moe_forward(
-    w: &MoeWeights,
-    x: &[f32],
-    n_used: usize,
-    out: &mut [f32],
-    tr: MoeTrace,
-) -> (Vec<usize>, Vec<f32>) {
+/// The router for one token: softmax over the router logits, the `n_used` largest, and their weights normalised to
+/// sum to one (with a floor on the sum). Used by the one-token and batched paths alike, so every caller routes the
+/// same way. `tr` receives the logits, the probabilities and the normalised weights.
+fn route_traced(w: &MoeWeights, x: &[f32], n_used: usize, tr: MoeTrace) -> (Vec<usize>, Vec<f32>) {
     let mut probs = vec![0f32; w.router.rows];
     w.router.matvec(x, &mut probs);
     tr("ffn_moe_logits", &probs);
@@ -167,24 +163,57 @@ pub fn moe_forward(
     let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
     weights.iter_mut().for_each(|v| *v /= sum);
     tr("ffn_moe_weights_norm", &weights);
-    out.iter_mut().for_each(|v| *v = 0.0);
-    let mut tmp = vec![0f32; out.len()];
-    for (slot, &e) in sel.iter().enumerate() {
-        let names = [
+    (sel, weights)
+}
+
+/// Routed expert `e`'s SwiGLU FFN for one token, written to `out` (no weight applied).
+fn routed_expert(w: &MoeWeights, e: usize, x: &[f32], out: &mut [f32], tr: MoeTrace) {
+    swiglu_ffn(
+        &w.gate.get(e),
+        &w.up.get(e),
+        &w.down.get(e),
+        x,
+        out,
+        tr,
+        [
             "ffn_moe_gate",
             "ffn_moe_up",
             "ffn_moe_swiglu",
             "ffn_moe_down",
-        ];
-        swiglu_ffn(
-            &w.gate.get(e),
-            &w.up.get(e),
-            &w.down.get(e),
-            x,
-            &mut tmp,
-            &mut *tr,
-            names,
-        );
+        ],
+    );
+}
+
+/// The shared expert for one token: its SwiGLU FFN written to `out`, and its scalar gate `sigmoid(sh_gate_inp . x)`,
+/// which is returned (the caller applies it, S04-R040).
+fn shared_part(w: &MoeWeights, x: &[f32], out: &mut [f32], tr: MoeTrace) -> f32 {
+    swiglu_ffn(
+        &w.sh_gate,
+        &w.sh_up,
+        &w.sh_down,
+        x,
+        out,
+        tr,
+        ["shexp_gate", "shexp_up", "ffn_swiglu", "ffn_shexp"],
+    );
+    let gate = sigmoid(dot(&w.sh_gate_inp, x));
+    tr("shared_expert_gate_sigmoid", &[gate]);
+    gate
+}
+
+/// Routed + shared expert output for one token, with the selected experts and their normalised weights for tracing.
+pub fn moe_forward(
+    w: &MoeWeights,
+    x: &[f32],
+    n_used: usize,
+    out: &mut [f32],
+    tr: MoeTrace,
+) -> (Vec<usize>, Vec<f32>) {
+    let (sel, weights) = route_traced(w, x, n_used, &mut *tr);
+    out.iter_mut().for_each(|v| *v = 0.0);
+    let mut tmp = vec![0f32; out.len()];
+    for (slot, &e) in sel.iter().enumerate() {
+        routed_expert(w, e, x, &mut tmp, &mut *tr);
         for (o, &t) in out.iter_mut().zip(&tmp) {
             if slot == 0 {
                 *o = t * weights[slot];
@@ -193,17 +222,7 @@ pub fn moe_forward(
             }
         }
     }
-    swiglu_ffn(
-        &w.sh_gate,
-        &w.sh_up,
-        &w.sh_down,
-        x,
-        &mut tmp,
-        &mut *tr,
-        ["shexp_gate", "shexp_up", "ffn_swiglu", "ffn_shexp"],
-    );
-    let gate = sigmoid(dot(&w.sh_gate_inp, x));
-    tr("shared_expert_gate_sigmoid", &[gate]);
+    let gate = shared_part(w, x, &mut tmp, &mut *tr);
     for (o, &t) in out.iter_mut().zip(&tmp) {
         *o += t * gate;
     }
@@ -218,13 +237,7 @@ pub fn moe_forward_batch(w: &MoeWeights, xs: &[f32], t: usize, n_used: usize, ou
     let mut sel: Vec<Vec<usize>> = Vec::with_capacity(t);
     let mut wts: Vec<Vec<f32>> = Vec::with_capacity(t);
     for x in xs.chunks(e) {
-        let mut probs = vec![0f32; w.router.rows];
-        w.router.matvec(x, &mut probs);
-        softmax(&mut probs);
-        let s = top_k(&probs, n_used);
-        let mut wt: Vec<f32> = s.iter().map(|&i| probs[i]).collect();
-        let sum = wt.iter().sum::<f32>().max(6.103_515_6e-5);
-        wt.iter_mut().for_each(|v| *v /= sum);
+        let (s, wt) = route_traced(w, x, n_used, &mut |_, _| {});
         sel.push(s);
         wts.push(wt);
     }
@@ -291,34 +304,14 @@ pub fn moe_forward_batch(w: &MoeWeights, xs: &[f32], t: usize, n_used: usize, ou
 /// [`moe_forward`] does. Lets a caller say which experts a token needs before computing any of them (spec S08-R010).
 #[must_use]
 pub fn route(w: &MoeWeights, x: &[f32], n_used: usize) -> (Vec<usize>, Vec<f32>) {
-    let mut probs = vec![0f32; w.router.rows];
-    w.router.matvec(x, &mut probs);
-    softmax(&mut probs);
-    let sel = top_k(&probs, n_used);
-    let mut weights: Vec<f32> = sel.iter().map(|&e| probs[e]).collect();
-    let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
-    weights.iter_mut().for_each(|v| *v /= sum);
-    (sel, weights)
+    route_traced(w, x, n_used, &mut |_, _| {})
 }
 
 /// Adds `weight * FFN_e(x)` for one routed expert `e` to `out` (the expert's SwiGLU FFN, no router, no shared expert).
 /// `out` is accumulated into, not cleared. The per-expert building block of a placement-partitioned MoE (spec S08-R010).
 pub fn expert_ffn_add(w: &MoeWeights, e: usize, x: &[f32], weight: f32, out: &mut [f32]) {
     let mut tmp = vec![0f32; out.len()];
-    swiglu_ffn(
-        &w.gate.get(e),
-        &w.up.get(e),
-        &w.down.get(e),
-        x,
-        &mut tmp,
-        &mut |_, _| {},
-        [
-            "ffn_moe_gate",
-            "ffn_moe_up",
-            "ffn_moe_swiglu",
-            "ffn_moe_down",
-        ],
-    );
+    routed_expert(w, e, x, &mut tmp, &mut |_, _| {});
     for (o, &t) in out.iter_mut().zip(&tmp) {
         *o += t * weight;
     }
@@ -328,16 +321,7 @@ pub fn expert_ffn_add(w: &MoeWeights, e: usize, x: &[f32], weight: f32, out: &mu
 /// [`moe_forward`] adds it (spec S04-R040).
 pub fn shared_expert_add(w: &MoeWeights, x: &[f32], out: &mut [f32]) {
     let mut tmp = vec![0f32; out.len()];
-    swiglu_ffn(
-        &w.sh_gate,
-        &w.sh_up,
-        &w.sh_down,
-        x,
-        &mut tmp,
-        &mut |_, _| {},
-        ["shexp_gate", "shexp_up", "ffn_swiglu", "ffn_shexp"],
-    );
-    let gate = sigmoid(dot(&w.sh_gate_inp, x));
+    let gate = shared_part(w, x, &mut tmp, &mut |_, _| {});
     for (o, &t) in out.iter_mut().zip(&tmp) {
         *o += t * gate;
     }
