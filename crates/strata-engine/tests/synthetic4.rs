@@ -123,3 +123,96 @@ fn layer_kinds_follow_the_array_or_the_interval() {
     let err = load_with(&[("full_attention_interval", Value::U32(0))]).unwrap_err();
     assert!(err.contains("full_attention_interval"), "{err}");
 }
+
+// covers S09-R001
+#[test]
+fn chunked_prefill_is_bit_identical_to_token_by_token() {
+    with_model(|m| {
+        let mut seq = m.new_state();
+        let want = PROMPT
+            .iter()
+            .map(|&t| m.forward(&mut seq, t, None).unwrap())
+            .last()
+            .unwrap();
+        for split in [vec![9], vec![4, 5], vec![1, 3, 2, 3], vec![1; 9]] {
+            let mut st = m.new_state();
+            let mut at = 0;
+            let mut got = Vec::new();
+            for n in &split {
+                got = m.forward_batch(&mut st, &PROMPT[at..at + n]).unwrap();
+                at += n;
+            }
+            assert_eq!(bits(&got), bits(&want), "chunks {split:?}");
+            assert_eq!(st.pos, seq.pos);
+            // the state left behind continues exactly like the sequential one
+            let (mut a, mut b) = (st.clone(), seq.clone());
+            assert_eq!(
+                bits(&m.forward(&mut a, 7, None).unwrap()),
+                bits(&m.forward(&mut b, 7, None).unwrap()),
+                "continuation after {split:?}"
+            );
+        }
+    });
+}
+
+// covers S09-R001
+#[test]
+fn bad_batches_are_rejected_without_touching_the_state() {
+    with_model(|m| {
+        let mut st = m.new_state();
+        m.forward_batch(&mut st, &[1, 2, 3]).unwrap();
+        let before = st.clone();
+        assert!(matches!(
+            m.forward_batch(&mut st, &[]),
+            Err(strata_engine::model::ModelError::EmptyBatch)
+        ));
+        assert!(matches!(
+            m.forward_batch(&mut st, &[4, common::N_VOCAB as u32]),
+            Err(strata_engine::model::ModelError::BadToken(_))
+        ));
+        let too_many = vec![1u32; m.hp.dense_limit];
+        assert!(matches!(
+            m.forward_batch(&mut st, &too_many),
+            Err(strata_engine::model::ModelError::Unsupported(_))
+        ));
+        assert_eq!(st.pos, before.pos);
+        assert_eq!(st.bytes(), before.bytes());
+    });
+}
+
+// covers S09-R001
+#[test]
+fn chunked_prefill_with_a_ple_block_is_bit_identical_too() {
+    let path = std::env::temp_dir().join(format!("strata-tiny4-ple-{}.gguf", std::process::id()));
+    std::fs::write(&path, common::tiny_qwen4_ple_bytes(13)).unwrap();
+    let set = GgufSet::open(&path).unwrap();
+    let m = Qwen4Exp::load(&set).unwrap();
+    assert!(m.hp.ple.is_some());
+    let mut seq = m.new_state();
+    let want = PROMPT
+        .iter()
+        .map(|&t| m.forward(&mut seq, t, None).unwrap())
+        .last()
+        .unwrap();
+    assert!(want.iter().all(|x| x.is_finite()));
+    for split in [vec![9], vec![4, 5], vec![2, 1, 4, 2], vec![1; 9]] {
+        let mut st = m.new_state();
+        let mut at = 0;
+        let mut got = Vec::new();
+        for n in &split {
+            got = m.forward_batch(&mut st, &PROMPT[at..at + n]).unwrap();
+            at += n;
+        }
+        assert_eq!(bits(&got), bits(&want), "chunks {split:?}");
+        assert_eq!(st.prev, seq.prev, "n-gram context carried across chunks");
+        let (mut a, mut b) = (st.clone(), seq.clone());
+        assert_eq!(
+            bits(&m.forward(&mut a, 7, None).unwrap()),
+            bits(&m.forward(&mut b, 7, None).unwrap()),
+            "continuation after {split:?}"
+        );
+    }
+    drop(m);
+    drop(set);
+    std::fs::remove_file(path).unwrap();
+}

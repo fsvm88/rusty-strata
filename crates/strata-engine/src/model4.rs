@@ -13,7 +13,7 @@ use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, NoTrace, Tracer, experts, f32_tensor, key_f, key_u, matrix,
 };
-use crate::moe::{MoeWeights, moe_forward};
+use crate::moe::{MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::{rms_norm_weighted, sigmoid, silu, softplus};
 use crate::rope::rope_text;
 
@@ -714,14 +714,246 @@ impl<'a> Qwen4Exp<'a> {
         Ok(logits)
     }
 
+    /// Runs a chunk of tokens through the model and returns the logits after the last one. The projections and the
+    /// experts see the whole chunk at once (each weight is read once per chunk, not once per token); the recurrent
+    /// state, attention and per-layer-embedding steps still run in token order, so the result equals feeding the
+    /// tokens one by one bit for bit.
+    ///
+    /// # Errors
+    /// [`ModelError::BadToken`] or [`ModelError::EmptyBatch`] (nothing is consumed);
+    /// [`ModelError::Unsupported`] when the chunk would outgrow the dense-equivalent window.
+    pub fn forward_batch(
+        &self,
+        st: &mut SeqState4,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>, ModelError> {
+        let hp = &self.hp;
+        if tokens.is_empty() {
+            return Err(ModelError::EmptyBatch);
+        }
+        if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= hp.n_vocab) {
+            return Err(ModelError::BadToken(bad));
+        }
+        if st.pos as usize + tokens.len() > hp.dense_limit {
+            return Err(ModelError::Unsupported(format!(
+                "context beyond {} cells needs the sparse (QSA) attention, which is not implemented yet",
+                hp.dense_limit
+            )));
+        }
+        let (t, e, h) = (tokens.len(), hp.n_embd, hp.hc);
+        let dh = h * e;
+        let mut res = vec![0f32; t * dh];
+        let mut x = vec![0f32; e];
+        for (row, &tok) in res.chunks_mut(dh).zip(tokens) {
+            self.tok_embd.row_into(tok as usize, &mut x);
+            for stream in row.chunks_mut(e) {
+                stream.copy_from_slice(&x);
+            }
+        }
+        // each token's n-gram context is the tokens before it, including those earlier in this chunk
+        let mut prev = st.prev.clone();
+        let mut ple_embs: Vec<Option<Vec<f32>>> = Vec::with_capacity(t);
+        for &tok in tokens {
+            ple_embs.push(self.ple_embedding_after(&prev, tok));
+            if let Some(p) = &hp.ple {
+                prev.push(i64::from(tok));
+                if prev.len() > p.ngram - 1 {
+                    prev.remove(0);
+                }
+            }
+        }
+        let mut no = NoTrace;
+        for (il, layer) in self.layers.iter().enumerate() {
+            if let (Some(w), Some(ph)) = (&layer.ple, &hp.ple) {
+                for (ti, emb) in ple_embs.iter().enumerate() {
+                    if let Some(emb) = emb {
+                        self.ple_block(
+                            w,
+                            ph,
+                            st,
+                            emb,
+                            &mut res[ti * dh..(ti + 1) * dh],
+                            &mut no,
+                            il,
+                        );
+                    }
+                }
+            }
+            let mut cur = vec![0f32; t * e];
+            let mut inject = vec![vec![]; t];
+            for ti in 0..t {
+                let (c, inj) = self.hc_mix(&layer.hc_attn, &res[ti * dh..(ti + 1) * dh]);
+                cur[ti * e..(ti + 1) * e].copy_from_slice(&c);
+                inject[ti] = inj;
+            }
+            let mut mixed = vec![0f32; t * e];
+            match (&layer.mixer, &mut st.layers[il]) {
+                (
+                    Mixer::Linear {
+                        qkv,
+                        gate,
+                        conv_w,
+                        dt_bias,
+                        a,
+                        beta,
+                        alpha,
+                        norm,
+                        out,
+                    },
+                    LayerState::Linear(ls),
+                ) => {
+                    let sh = &hp.linear;
+                    let (cd, vd, nv, hd) =
+                        (sh.conv_dim(), sh.value_dim(), sh.n_v_heads, sh.head_dim);
+                    let (mut qkv_v, mut z) = (vec![0f32; t * cd], vec![0f32; t * vd]);
+                    let (mut beta_v, mut alpha_v) = (vec![0f32; t * nv], vec![0f32; t * nv]);
+                    qkv.matmul(&cur, t, &mut qkv_v);
+                    gate.matmul(&cur, t, &mut z);
+                    beta.matmul(&cur, t, &mut beta_v);
+                    alpha.matmul(&cur, t, &mut alpha_v);
+                    let mut normed = vec![0f32; t * vd];
+                    for ti in 0..t {
+                        let bv: Vec<f32> = beta_v[ti * nv..(ti + 1) * nv]
+                            .iter()
+                            .map(|&b| sigmoid(b))
+                            .collect();
+                        let g: Vec<f32> = (0..nv)
+                            .map(|i| softplus(alpha_v[ti * nv + i] + dt_bias[i]) * a[i])
+                            .collect();
+                        let mut conv_out = vec![0f32; cd];
+                        conv_step(
+                            sh,
+                            ls,
+                            &qkv_v[ti * cd..(ti + 1) * cd],
+                            conv_w,
+                            &mut conv_out,
+                        );
+                        let mut o = vec![0f32; vd];
+                        delta_step(sh, ls, &conv_out, &g, &bv, hp.eps, &mut o);
+                        let n_out = &mut normed[ti * vd..(ti + 1) * vd];
+                        for i in 0..nv {
+                            rms_norm_weighted(
+                                &o[i * hd..(i + 1) * hd],
+                                norm,
+                                hp.eps,
+                                &mut n_out[i * hd..(i + 1) * hd],
+                            );
+                        }
+                        // qwen4exp gates with a sigmoid (qwen35moe uses SiLU)
+                        for (n, &zv) in n_out.iter_mut().zip(&z[ti * vd..(ti + 1) * vd]) {
+                            *n *= sigmoid(zv);
+                        }
+                    }
+                    out.matmul(&normed, t, &mut mixed);
+                }
+                (
+                    Mixer::Attn {
+                        q,
+                        k,
+                        v,
+                        o,
+                        q_norm,
+                        k_norm,
+                    },
+                    LayerState::Attn(cache),
+                ) => {
+                    let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
+                    let (mut qfull, mut kraw, mut vraw) = (
+                        vec![0f32; t * 2 * hd * nh],
+                        vec![0f32; t * hd * nkv],
+                        vec![0f32; t * hd * nkv],
+                    );
+                    q.matmul(&cur, t, &mut qfull);
+                    k.matmul(&cur, t, &mut kraw);
+                    v.matmul(&cur, t, &mut vraw);
+                    let mut att = vec![0f32; t * hd * nh];
+                    for ti in 0..t {
+                        let (mut qv, mut gate) = (vec![0f32; hd * nh], vec![0f32; hd * nh]);
+                        for i in 0..nh {
+                            let src = &qfull[ti * 2 * hd * nh + i * 2 * hd
+                                ..ti * 2 * hd * nh + (i + 1) * 2 * hd];
+                            rms_norm_weighted(
+                                &src[..hd],
+                                q_norm,
+                                hp.eps,
+                                &mut qv[i * hd..(i + 1) * hd],
+                            );
+                            gate[i * hd..(i + 1) * hd].copy_from_slice(&src[hd..]);
+                        }
+                        let mut kv = vec![0f32; hd * nkv];
+                        for i in 0..nkv {
+                            rms_norm_weighted(
+                                &kraw[ti * hd * nkv + i * hd..ti * hd * nkv + (i + 1) * hd],
+                                k_norm,
+                                hp.eps,
+                                &mut kv[i * hd..(i + 1) * hd],
+                            );
+                        }
+                        let pos = st.pos + ti as u32;
+                        rope_text(&mut qv, hd, hp.n_rot, pos, hp.rope_base);
+                        rope_text(&mut kv, hd, hp.n_rot, pos, hp.rope_base);
+                        attend(
+                            &AttnShape {
+                                n_head: nh,
+                                n_kv_head: nkv,
+                                head_dim: hd,
+                            },
+                            cache,
+                            &qv,
+                            &gate,
+                            &kv,
+                            &vraw[ti * hd * nkv..(ti + 1) * hd * nkv],
+                            &mut att[ti * hd * nh..(ti + 1) * hd * nh],
+                        );
+                    }
+                    o.matmul(&att, t, &mut mixed);
+                }
+                _ => unreachable!("state kind always matches the layer kind"),
+            }
+            for ti in 0..t {
+                self.hc_combine(
+                    &mut res[ti * dh..(ti + 1) * dh],
+                    &mixed[ti * e..(ti + 1) * e],
+                    &inject[ti],
+                );
+            }
+            let mut cur = vec![0f32; t * e];
+            for ti in 0..t {
+                let (c, inj) = self.hc_mix(&layer.hc_ffn, &res[ti * dh..(ti + 1) * dh]);
+                cur[ti * e..(ti + 1) * e].copy_from_slice(&c);
+                inject[ti] = inj;
+            }
+            let mut ffn = vec![0f32; t * e];
+            moe_forward_batch(&layer.moe, &cur, t, hp.n_expert_used, &mut ffn);
+            for ti in 0..t {
+                self.hc_combine(
+                    &mut res[ti * dh..(ti + 1) * dh],
+                    &ffn[ti * e..(ti + 1) * e],
+                    &inject[ti],
+                );
+            }
+        }
+        let (fin, _) = self.hc_mix(&self.head, &res[(t - 1) * dh..]);
+        let mut logits = vec![0f32; hp.n_vocab];
+        self.output.matvec(&fin, &mut logits);
+        st.pos += t as u32;
+        st.prev = prev;
+        Ok(logits)
+    }
+
     /// The gathered n-gram embedding for `token` (`n_embd` values), or `None` without a PLE block.
     fn ple_embedding(&self, st: &SeqState4, token: u32) -> Option<Vec<f32>> {
+        self.ple_embedding_after(&st.prev, token)
+    }
+
+    /// As [`Self::ple_embedding`], with the previous tokens given explicitly (a batch advances them itself).
+    fn ple_embedding_after(&self, prev: &[i64], token: u32) -> Option<Vec<f32>> {
         let (p, table) = (self.hp.ple.as_ref()?, self.ple_table.as_ref()?);
         let mut ctx = vec![i64::from(token)];
         let mut cut = false;
         for s in 1..p.ngram {
-            let raw = if s <= st.prev.len() {
-                st.prev[st.prev.len() - s]
+            let raw = if s <= prev.len() {
+                prev[prev.len() - s]
             } else {
                 -1
             };

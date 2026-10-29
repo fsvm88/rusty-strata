@@ -260,6 +260,25 @@ pub fn tiny_qwen4_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
         0.3,
         0.0,
     );
+    let ple_layer = extra
+        .iter()
+        .find(|(k, _)| *k == "ple.layers")
+        .and_then(|(_, v)| match v {
+            Value::Array(a) => match a.first() {
+                Some(Value::U32(l)) => Some(*l as usize),
+                _ => None,
+            },
+            _ => None,
+        });
+    if ple_layer.is_some() {
+        add(
+            "per_layer_token_embd.weight".into(),
+            &[16, 400],
+            &mut r,
+            0.5,
+            0.0,
+        );
+    }
     add("output_hc_norm.weight".into(), &[dh], &mut r, 0.1, 1.0);
     add(
         "output_hc_down.weight".into(),
@@ -313,6 +332,14 @@ pub fn tiny_qwen4_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
             add(t("attn_q_norm.weight"), &[16], &mut r, 0.1, 1.0);
             add(t("attn_k_norm.weight"), &[16], &mut r, 0.1, 1.0);
         }
+        if ple_layer == Some(il) {
+            add(t("ple_key.weight"), &[e, dh], &mut r, 0.25, 0.0);
+            add(t("ple_value.weight"), &[e, e], &mut r, 0.25, 0.0);
+            add(t("ple_norm_key.weight"), &[dh], &mut r, 0.1, 1.0);
+            add(t("ple_norm_query.weight"), &[dh], &mut r, 0.1, 1.0);
+            add(t("ple_norm_conv.weight"), &[dh], &mut r, 0.1, 1.0);
+            add(t("ple_conv1d.weight"), &[3, dh], &mut r, 0.5, 0.0);
+        }
         add(t("ffn_gate_inp.weight"), &[e, 8], &mut r, 0.6, 0.0);
         add(t("ffn_gate_exps.weight"), &[e, 32, 8], &mut r, 0.25, 0.0);
         add(t("ffn_up_exps.weight"), &[e, 32, 8], &mut r, 0.25, 0.0);
@@ -335,4 +362,26 @@ pub fn tiny_qwen4_file(tag: &str, seed: u64) -> PathBuf {
     ));
     std::fs::write(&p, tiny_qwen4_bytes(seed)).unwrap();
     p
+}
+
+/// A tiny qwen4exp model with a per-layer-embedding block on layer 1.
+pub fn tiny_qwen4_ple_bytes(seed: u64) -> Vec<u8> {
+    let u = |v: &[u64]| Value::Array(v.iter().map(|x| Value::U64(*x)).collect());
+    tiny_qwen4_with(
+        seed,
+        &[
+            ("ple.layers", Value::Array(vec![Value::U32(1)])),
+            ("ple.ngram_size", Value::U32(3)),
+            ("ple.heads_per_ngram", Value::U32(2)),
+            ("ple.conv_kernel", Value::U32(3)),
+            ("ple.eos_token_id", Value::U32(2)),
+            ("embedding_length_per_layer_input", Value::U32(16)),
+            (
+                "ple.layer_multipliers",
+                u(&[1_000_003, 998_244_353, 19_260_817]),
+            ),
+            ("ple.head_offsets", u(&[0, 100, 200, 300])),
+            ("ple.head_vocab_sizes", u(&[97, 89, 83, 79])),
+        ],
+    )
 }

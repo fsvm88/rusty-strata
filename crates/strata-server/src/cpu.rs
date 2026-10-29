@@ -80,13 +80,7 @@ impl AnyModel {
     fn feed(&self, st: &mut AnyState, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         match (self, st) {
             (Self::Qwen35(m), AnyState::Qwen35(s)) => m.forward_batch(s, tokens),
-            (Self::Qwen4(m), AnyState::Qwen4(s)) => {
-                let mut last = Vec::new();
-                for &t in tokens {
-                    last = m.forward(s, t, None)?;
-                }
-                Ok(last)
-            }
+            (Self::Qwen4(m), AnyState::Qwen4(s)) => m.forward_batch(s, tokens),
             _ => unreachable!("state kind matches the model kind"),
         }
     }
