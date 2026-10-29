@@ -1,4 +1,6 @@
-# Roadmap (plan only; nothing started)
+# Roadmap (plan, with status as then)
+
+**Status header:** the plan below was written when nothing existed. Most of it is now done: Stage A is drafted (not formally accepted), Stage B and most of Stage C are in the repo, and milestones M0-M2 are substantially met. Each stage carries a `Status:` line. The original plan text is kept as written, so the record of what was intended stays intact. Current state and the open list are in [README.md](README.md#current-state).
 
 Supersedes the earlier draft per ADR 0003: no desktop app, no dependency on the upstream engine at runtime, any MoE model in scope.
 Every area goes through the three gates in [process.md](process.md). Phases are about *which area is in which gate*.
@@ -11,10 +13,14 @@ Produce and review S01..S17 in [specs/README.md](specs/README.md). Suggested ord
 4. S12 server API, S13 config, S15 observability, S14 CLI, S16 packs/catalog, S17 multi-arch
 Exit: all non-deferred specs `accepted`; oracle capture tooling designed (what to record, how, provenance).
 
+*Status:* all specs S01-S17d exist (plus the S12a-S12h sub-specs). None is formally `accepted`; most are `drafted`. The spec-coverage check reports 319 of 327 requirement IDs with tests. Oracle capture tooling exists (`tools/oracle/`, see its README). Exit criterion not met: no spec has been reviewed and accepted.
+
 ## Stage B: Tests
 Cargo workspace skeleton; `scripts/ci.sh`; `scripts/spec-coverage`; `testdata/` with oracle-captured vectors; failing tests per requirement.
 Order follows Stage A: bit-exact units first, then engine parity tests (tiny/synthetic model first), then server conformance
 (ported from upstream `serve/test_*.py`), then CLI tests.
+
+*Status:* done in practice. The workspace exists; `scripts/ci.sh` (fmt, clippy `-D warnings`, tests, spec coverage) is green; `testdata/` holds oracle and fixture vectors with provenance. Notes: the spec-coverage tool is `cargo run -q -p xtask -- spec-coverage`; there is no `scripts/spec-coverage` file (it lives in `xtask`, called from `scripts/ci.sh`). Server conformance is not a full port of upstream's Python suite: `S12-test-ledger.md` groups upstream test names, and the Rust tests cite requirement IDs. Whether every test was seen failing first (process.md, Gate 2) is not recorded per requirement.
 
 ## Stage C: Implementation (suggested crate order, subject to specs)
 1. `strata-gguf`, `strata-tok`, `strata-template`
@@ -24,10 +30,31 @@ Order follows Stage A: bit-exact units first, then engine parity tests (tiny/syn
 5. `strata-cli`
 6. Additional MoE architectures (S17)
 
+*Status, per item:*
+1. Done: `strata-gguf`, `strata-tok`, `strata-template` (all implemented and tested).
+2. Done in part: the reference CPU engine is in `strata-engine`, with no separate `strata-backend-cpu` crate. Parity with llama.cpp is verified for `qwen35moe` and `qwen4exp` on the real files (the Swift IQ2_XS pack runs end to end, very slowly, about 0.9 decode tok/s, dominated by paging because the pack does not fit in RAM).
+3. Done: `strata-server` with `Engine` trait, `MockEngine` and the real `CpuEngine`.
+4. Not started: `strata-backend-hip` (no kernel-language ADR accepted). Done in part: prompt-lookup speculation; MTP draft layer (no speed gain on the real pack); prefix cache. Not done: expert cache / offload, which is S08 planner only and not wired.
+5. Done in part: `strata-cli` has serve, launch, doctor, models, connect, config. No TUI.
+6. Done for three architectures on synthetic fixtures (`qwen3moe`, `qwen2moe`, `mixtral`); `qwen2moe` has an open Q8_0 float-order deviation (S17c-U12). Dense `llama` is refused.
+
+*Original status of this step (kept):* no GPU path is a backend. The `strata-gpu` spike (ADR 0009) is not part of the roadmap's implementation order.
+
 ## Risks
 - S04 is derived from ~100k lines of undocumented kernels; if the paper/code are insufficient, differential black-box probing against the oracle is the fallback.
 - 64 GB pack vs 50 GB RAM budget: CPU reference engine needs mmap/streaming and may be impractically slow; small-arch fixtures needed for fast loops.
 - No Rust-only GPU kernel path proven (ADR 0002 spike).
 
+*Status:* the first risk materialised as stated: the Swift pack (68 GB) is larger than RAM (62 GB) and decode is about 0.9 tok/s on the reference engine. The third risk is partly addressed by the `strata-gpu` spike, which covers matvec and the delta-net step only; whether WGSL counts as non-Rust code under ADR 0002 is open for the maintainer.
+
 ## Update (ADR 0004/0005)
 Milestones: M0 synthetic + shared blocks; M1 `qwen35moe` real model on CPU + server + minimal `launch`; M2 `qwen4exp` (HC, QSA, PLE, MTP) incl. the Swift pack; M3 HIP backend + offload + speculation + caches; M4 more MoE archs + CLI niceties. Oracles: llama.cpp fork (CPU build in scratch) first, upstream service second (ADR 0005). Stage A status: all specs S01-S17 drafted (some shallow); next is a review pass, then Stage B (workspace, oracle tooling, fixtures, failing tests for M0/M1 requirements).
+
+*Status, per milestone:*
+- M0 (synthetic + shared blocks): done.
+- M1 (`qwen35moe` on CPU, server, minimal `launch`): done. Real Qwen3.6-35B-A3B verified against llama.cpp.
+- M2 (`qwen4exp` incl. the Swift pack): mostly done. HC, PLE, QSA verified; MTP implemented (output-identical, not faster). Swift pack runs, slowly (about 0.9 decode tok/s on this machine).
+- M3 (HIP backend, offload, speculation, caches): **not reached.** No HIP backend; no expert offload; speculation and caches partly done on CPU. The three M3 MoE architectures (`qwen3moe`, `qwen2moe`, `mixtral`) were implemented as M3 items in the specs and are done on synthetic fixtures.
+- M4 (more MoE archs, CLI niceties): partly done (the M3 architectures above; no TUI; no adaptive expert tier).
+
+Stage A exit (accepted specs) is still open; see the specs table in [specs/README.md](specs/README.md).

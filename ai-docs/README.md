@@ -1,13 +1,135 @@
 # ai-docs index
 
-Status: **planning only, no code.** Everything below describes intent unless marked otherwise.
+Status: **a working CPU reference engine, server and CLI exist** (see [Current state](#current-state)). Marks used below:
+**implemented** = in code and tested; **partial** = some requirements done, the rest open; **drafted** = spec written, little or no code;
+**deferred** / **not implemented** = not built, on purpose or not yet. Anything not marked as verified is not verified.
+
+## Foundation
 
 - [vision.md](vision.md): what "pure-Rust Strata" means, goals, non-goals
-- [architecture.md](architecture.md): target structure (aspirational) next to the upstream map (surveyed)
-- [roadmap.md](roadmap.md): phased plan with exit criteria
-- [glossary.md](glossary.md): terms
-- [process.md](process.md): spec -> tests -> code gates
-- [specs/README.md](specs/README.md): spec backlog S01-S18 and status
-- [research/qwen4exp-findings.md](research/qwen4exp-findings.md): first-target model architecture facts
-- [decisions/](decisions/): ADRs (0001 scope/order, 0002 purity, 0003 scope update: no app, no upstream runtime dep, any MoE; 0004 milestones + CLI scope; 0005 test oracles/fixtures; 0006 MCP/web app out of scope; 0007 scoped `unsafe` for AVX2 kernels; 0008 Mixtral is llama with experts; 0009 GPU spike: wgpu/WGSL, optional `strata-gpu` crate, spike result only)
-- [research/upstream-survey.md](research/upstream-survey.md): what upstream contains, sizes, risks (measured by `wc`, not by reading every file)
+- [architecture.md](architecture.md): the current crate map, plus the upstream map (surveyed) and the target (aspirational parts marked)
+- [roadmap.md](roadmap.md): phased plan; the status header at the top records what has happened since it was written
+- [glossary.md](glossary.md): terms, defined once
+- [process.md](process.md): spec -> tests -> code gates, requirement IDs, status values
+- [stage-a-status.md](stage-a-status.md): the spec-depth ledger (historical snapshot)
+- [stage-b-plan.md](stage-b-plan.md): the Stage B plan (historical; the workspace it describes now exists)
+- [unsafe-allowlist.txt](unsafe-allowlist.txt): the only files that may contain `#[allow(unsafe_code)]` (S11-R011)
+
+## Specs (`specs/`)
+
+Status column is the spec's own status line. Coverage is what `cargo run -q -p xtask -- spec-coverage` reports at the time of writing (see [Current state](#current-state)).
+
+| Spec | Topic | Status |
+| --- | --- | --- |
+| [S01](specs/S01-gguf-and-quant-formats.md) | GGUF container, quant block formats | drafted; geometry and 12 quant types verified bit-exact vs ggml |
+| [S02](specs/S02-tokenizer.md) | Tokenizer: gpt2 BPE, pre-tokenizers `qwen35`/`qwen2`/`llama-bpe`, SentencePiece (`llama`) | implemented and tested (SPM tested on synthetic and llama.cpp vocab, no real Mixtral file) |
+| [S03](specs/S03-chat-template.md) | Chat template (minijinja) | implemented and tested |
+| [S04](specs/S04-qwen4exp-forward.md) | `qwen4exp` forward pass (HC, QSA, PLE, MTP-adjacent parts) | partial: qwen4exp runs on the real pack; QSA verified vs llama.cpp; spec not reviewed |
+| [S05](specs/S05-sampling.md) | Sampling (incl. Gumbel mode, R010) | implemented and tested |
+| [S06](specs/S06-speculative-decoding.md) | Speculative decoding: prompt lookup, MTP draft layer, verify window | partial: prompt lookup and MTP implemented (MTP off by default and slower on the real pack); opt-in sampled modes R020/R021 not implemented |
+| [S07](specs/S07-kv-and-state.md) | KV cache and recurrent state | drafted, partial (KV formats f32/f16/int8/q4_0/k8v4); resident window R005 not implemented |
+| [S08](specs/S08-expert-placement.md) | Expert placement, cache, offload | partial: profile file and placement planner implemented and tested, not wired into an engine; adaptive tier R013 and VRAM elastic R016 not implemented |
+| [S09](specs/S09-prefill.md) | Prefill (chunked, batched) | implemented (batched prefill bit-identical to token-by-token) |
+| [S10](specs/S10-conversation-cache.md) | Conversation / prompt cache, slot save-restore | partial: LRU prefix cache implemented and tested |
+| [S11](specs/S11-backend-and-numerics.md) | Backend abstraction, numerics contract, kernels | partial: scalar reference kernels; AVX2 integer and f32 dot kernels (ADR 0007); no AVX-512/NEON; wgpu spike only (R013); HIP not started |
+| [S12](specs/S12-server-api.md) | HTTP server master spec | partial (see S12a-S12h) |
+| [S12a](specs/S12a-openai-chat.md) | OpenAI Chat Completions | implemented for the text subset |
+| [S12b](specs/S12b-anthropic-messages.md) | Anthropic Messages (+ count_tokens) | implemented for text, thinking, tool use; images and forced `tool_choice` not done |
+| [S12c](specs/S12c-responses.md) | OpenAI Responses (Codex subset) | implemented, stateless |
+| [S12d](specs/S12d-tool-calls.md) | Tool calls (parser, OpenAI wire shape) | implemented for the basic path; streamed arguments and forced `tool_choice` not done |
+| [S12e](specs/S12e-structured-output.md) | Structured output (`response_format`) | implemented; mock-tested plus one real-model smoke run |
+| [S12f](specs/S12f-slots.md) | Slot save/restore | implemented; real-model verified |
+| [S12h](specs/S12h-security.md) | Host/Origin/CORS protection | implemented |
+| [S12-test-ledger](specs/S12-test-ledger.md) | Upstream test names grouped by area (input to S12) | reference |
+| [S13](specs/S13-config-and-lifecycle.md) | Config file, run-config, model lifecycle | partial: config crate implemented; lazy load and idle unload implemented; VRAM reserve not done (no GPU backend) |
+| [S14](specs/S14-cli.md) | CLI `strata` | partial: serve, launch, doctor, models list/catalog/pull, connect (print/write/check), config import/env implemented; connect apps omp/pi/Hermes/OpenClaw not done |
+| [S15](specs/S15-observability.md) | Metrics, logs, telemetry | partial: `/metrics`, request logs (`STRATA_LOG`), hardware telemetry; some counters open |
+| [S16](specs/S16-packs-and-catalog.md) | Model files, packs, catalog, downloads | partial: split sets, digests, completeness check, resumable verified downloads |
+| [S17](specs/S17-multi-architecture.md) | Multi-architecture strategy ("any MoE") | partial: shared blocks pass 1-2 done; attention and linear arms still open (R002) |
+| [S17b](specs/S17b-qwen3moe.md) | `qwen3moe` | implemented; llama.cpp oracle on a synthetic file; no real file |
+| [S17c](specs/S17c-qwen2moe.md) | `qwen2moe` | implemented; llama.cpp oracle on a synthetic file; open S17c-U12 (Q8_0 float-order deviation); no real file |
+| [S17d](specs/S17d-mixtral.md) | Mixtral (`llama` with experts) | implemented; llama.cpp oracle on a synthetic file; Q8_0 drift finding closed (ADR 0008); no real file |
+| S18 | Vision input | deferred (not requested; no spec file) |
+
+Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S18) with the same statuses.
+
+## Decisions (`decisions/`)
+
+- [0001](decisions/0001-scope-and-order.md) docs-first; conformance oracle before code; engine last (accepted)
+- [0002](decisions/0002-purity-definition.md) "pure Rust" means no non-Rust code of our own; vendor GPU FFI allowed (accepted; WGSL shaders in `strata-gpu` are an open question for the maintainer)
+- [0003](decisions/0003-scope-update.md) scope update: no desktop app, no upstream runtime dependency, any MoE, CLI in scope (accepted)
+- [0004](decisions/0004-milestones-and-cli-scope.md) milestone order, first real model (`qwen35moe` before `qwen4exp`), CLI scope (accepted)
+- [0005](decisions/0005-test-oracles-and-fixtures.md) test oracles, fixtures, provenance (accepted)
+- [0006](decisions/0006-mcp-and-web-app-out-of-scope.md) MCP client hub and web-app chat features out of scope (accepted; S12g not written)
+- [0007](decisions/0007-scoped-unsafe-simd.md) AVX2 integer kernels behind one scoped `unsafe` module (accepted, amended)
+- [0008](decisions/0008-mixtral-is-llama-with-experts.md) Mixtral is `llama` with experts; dense llama is refused (accepted)
+- [0009](decisions/0009-gpu-wgpu-wgsl-spike.md) GPU spike: wgpu/WGSL, optional `strata-gpu` crate; spike result, **not** accepted as a backend
+
+## Research (`research/`)
+
+- [qwen4exp-findings.md](research/qwen4exp-findings.md): first-target model architecture facts
+- [upstream-survey.md](research/upstream-survey.md): what upstream contains, sizes, risks (measured by `wc`, not by reading every file)
+
+## Tools and oracles
+
+Outside `ai-docs/` but part of the evidence chain:
+
+- [../tools/oracle/README.md](../tools/oracle/README.md): the llama.cpp oracle harness (CPU-only libllama build, fixture generators, trace tools)
+- [../tools/analysis/](../tools/analysis/): GGUF inspection helpers (`gguf_dump.py`, `gguf_get.py`, `census.py`, `verify_geom.py`)
+- [../tools/](../tools/): table and corpus generators (`gen_tables.py`, `gen_unicode_tables.py`)
+- [../scripts/ci.sh](../scripts/ci.sh): the single CI entry point (fmt, clippy `-D warnings`, tests, spec coverage)
+
+## Testdata (`../testdata/`)
+
+- `oracle/`: llama.cpp reference logits for synthetic models (`*_synth_f32.txt`, `*_synth_q8_f32.txt`, plus the `sections1111` reproductions) and the Mixtral routing file. Provenance headers are in the files.
+- `quant/`: one fixture per quant type (`q2_0`, `q4_K` ... `iq4_xs`), generated by `tools/oracle/gen_quant_fixtures.c`; `PROVENANCE.md`.
+- `tokenizer/`: pre-tokenizer and SPM goldens (`pre_golden.json`, `pretok*.json`, `spm_synth*.gguf/json`, `spm_real.json`), `corpus.json`.
+- `template/`: chat template corpus and two real templates (`qwen36.jinja`, `swift.jinja`).
+- `sampler/`: Philox and sampler cases; `PROVENANCE.md`.
+- `actquant/`: activation quantiser fixtures.
+
+## Current state
+
+**Implemented and verified**
+
+- **Reference CPU engine, real files:** `qwen35moe` (Qwen3.6-35B-A3B) matches llama.cpp on the real file (next-token KL 4.6e-3, same top-5, ledger); `qwen4exp` (Swift 1.5 IQ2_XS pack) runs end to end with QSA verified against llama.cpp on the pack. Speed is low: about 0.9 decode tok/s on the Swift pack, because the 68 GB pack does not fit in 62 GB RAM and first-touch paging dominates.
+- **Reference CPU engine, synthetic files only:** `qwen3moe`, `qwen2moe`, `mixtral` match llama.cpp on small synthetic GGUFs (worst logit deviation 1.5e-6, 4.5e-6, 2.1e-6 in f32; Mixtral Q8_0 agrees to 4.8e-7 with 27/27 routing decisions equal). No real file for these three has been loaded.
+- **Server** (`strata-server`, axum): OpenAI Chat, Anthropic Messages (+count_tokens), OpenAI Responses (Codex subset); tool calls; structured output; slot save/restore; `/metrics`; Host/Origin/CORS guard. Verified over a scripted mock engine and by manual runs against the Qwen3.6 model.
+- **CLI** (`strata-cli`): `serve`, `launch` (`--plan`, `--status`, `--stop`), `doctor`, `models list|catalog|pull`, `connect` (print, `--write`, `--check`), `config import/env`.
+- **Kernels:** AVX2 integer dot kernels for every integer-kernel type plus the f32 dot, bit-identical to the scalar path (ADR 0007); all 15 S01 types dequantise and multiply within tolerance of an f64 reference.
+- **Tokenizer:** gpt2 BPE with the `qwen35`, `qwen2` and `llama-bpe` pre-tokenizers; SentencePiece (`llama`). Goldens against llama.cpp: real Qwen vocabulary 1704/1704; SPM on a synthetic vocabulary and on llama.cpp's own SPM test vocabulary.
+- **Spike (not a backend):** `strata-gpu` (optional, wgpu 30 / WGSL, ADR 0009): Q8_0 and IQ2_S matvec and the gated delta-net step, tested against the CPU path (worst relative error 1.6e-7 and 6.6e-7); benchmark is an ignored test. No other crate depends on it. Tests skip without a Vulkan adapter.
+
+**Partial**
+
+- S04 qwen4exp: QSA verified on the pack; remaining QSA gaps are tie order of a partial block and selected-cell sets, which are not compared.
+- S06 speculation: prompt lookup (default off) implemented. MTP draft layer implemented and output-identical to plain greedy decoding on the real pack, but **not faster**: measured 3x slower on prose (26% accepted) and 6-22% slower on code (100% accepted) on the server. Draft-vocabulary subset (Part B) not implemented; its gate was not met.
+- S08 expert placement: profile file and planner tested; not wired into any engine. S07 residency and expert cache are not in the engine.
+- S10 prefix cache: LRU snapshots in `CpuEngine` (6 snapshots / 1 GiB per loaded model).
+- S12 server: S12g (MCP hub) deliberately not written (ADR 0006); forced `tool_choice`, streamed tool arguments and Anthropic images not done.
+- S13 config: implemented; lazy load and idle unload implemented; VRAM reserve not done (no GPU backend).
+- S14 CLI: connect for apps omp / pi / Hermes / OpenClaw not done (their config formats are unknown: the upstream checkout lacks that code).
+- S17 multi-arch: shared blocks passes 1-2 done; attention and linear arms still open.
+
+**Stub, untested, or unmeasured**
+
+- S18 vision: deferred.
+- GPU: the wgpu spike is not a backend. No full-model GPU path, no comparison with upstream's HIP build, no GDN timing. Whether WGSL counts as non-Rust code under ADR 0002 is open for the maintainer.
+- HIP backend (`strata-backend-hip`): not started.
+- MTP: no speed gain on the real pack; acceptance is measured only on two short raw-id prompts and on the server prose/code runs, not on a representative real-text corpus.
+- Real files not loaded for `qwen2moe`, `qwen3moe`, `mixtral`, or the `llama-bpe` tokenizer path (synthetic and vocabulary-level tests only).
+- Dense `llama` is refused on purpose (`ArchError::DenseLlama`); it is not supported.
+- Performance numbers are single measurements on this machine, not benchmarks.
+
+**Honest open list**
+
+1. S06-R020/R021: opt-in sampled speculation (coupled, probabilistic) not implemented; spec'd as extension points only.
+2. S07-R005: KV resident window (`--kv-resident`) not implemented (needs a fast/host memory tier, M4).
+3. S08-R013: adaptive expert tier (M4). S08-R016: `POST /v1/vram` elastic reserve.
+4. S17c-U12: `qwen2moe` seed-dependent Q8_0 deviation from llama.cpp (one rounding flip at the output head, seeds 2 and 12). Cause established; not fixed; seed-12 fixture not added.
+5. GPU backend beyond the spike (full model, HIP comparison).
+6. MTP: slower than plain decoding on the real pack; acceptance on real text unmeasured.
+7. No real file for `qwen2moe`, `qwen3moe`, `mixtral`, or `llama-bpe` has been loaded and checked.
+8. Connect apps omp / pi / Hermes / OpenClaw: formats unknown.
+9. Dense `llama` architecture unsupported (refused with a typed error).
+10. SPM open items O7 (streaming leading space), O8 (BOS policy), O9 (equal-length literal order) need decisions; llama-bpe detokenize cleanup (O6) not implemented.

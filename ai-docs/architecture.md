@@ -1,5 +1,27 @@
 # Architecture
 
+Status: the crate map below is the **as-built** structure, checked against `Cargo.toml` and `crates/*/src`.
+The "Target" section at the end was the original plan; it is kept, with each item marked built, partial or not built.
+
+## Current crate map (as built)
+
+Workspace members (`Cargo.toml`): 8 crates plus `xtask` (spec-coverage and helper tasks).
+
+| Crate | Role | Status |
+| --- | --- | --- |
+| `strata-gguf` | GGUF reader and writer, split sets, quant block formats and dequant, integer dot kernels (`vecdot`), AVX2 kernels (`simd`, the only SIMD module, ADR 0007) | implemented (S01, S11 kernels) |
+| `strata-tok` | byte-level BPE (`gpt2`, pre-tokenizers `qwen35`/`qwen2`/`llama-bpe`), SentencePiece (`spm.rs`, `llama` model), special tokens | implemented (S02) |
+| `strata-template` | chat template rendering (minijinja, S03) | implemented |
+| `strata-engine` | reference CPU engine: `qwen35moe`, `qwen4exp` (`model4`, QSA in `qsa`, PLE), `qwen3moe`, `qwen2moe`, `mixtral` (architectures in `arch`), attention, DeltaNet (`deltanet`), MoE (`moe`), expert plan (`expert_plan`), MTP draft layer (`mtp`, `Drafter` in `speculate`), prompt-lookup speculation, prefix cache, slot file, RoPE variants, sampler, thread pool config | implemented for the listed architectures; expert cache and GPU backend not built |
+| `strata-config` | typed TOML config, validation, comment-preserving edit, env and `--set` handling | config part implemented (S13) |
+| `strata-server` | axum HTTP server: OpenAI Chat, Anthropic Messages, Responses, tool calls, structured output, slots, metrics, security guard, request logs. `Engine` trait (`engine.rs`) with `MockEngine` for tests and `CpuEngine` (`cpu.rs`) for the real engine | implemented for the subsets in the specs (S12) |
+| `strata-cli` | `strata` binary: serve, launch, doctor, models, connect, config import/env | partial (S14) |
+| `strata-gpu` | **optional spike** (ADR 0009): wgpu 30 / WGSL compute shaders for Q8_0 and IQ2_S matvec and the gated delta-net step, with Rust host code. No other crate depends on it. Tests skip without a Vulkan adapter. | spike only; not a backend |
+
+Dependency edges (from the `Cargo.toml` files): `strata-gguf` depends on nothing in the workspace; `strata-engine`, `strata-tok` and `strata-template` depend on `strata-gguf`; `strata-server` depends on `strata-config`, `strata-engine`, `strata-gguf`, `strata-template` and `strata-tok`; `strata-cli` depends on all of those plus `strata-server`; `strata-gpu` depends on `strata-engine` and `strata-gguf`. No crate depends on `strata-gpu`.
+
+Engine boundary: the server talks to the `Engine` trait, so tests run against `MockEngine` and the real model runs through `CpuEngine`. There is no separate backend trait; the CPU kernels live inside `strata-engine` and `strata-gguf`.
+
 ## Upstream (surveyed, local checkout at /var/lib/strata/strata, see research/upstream-survey.md)
 
 | Part | Upstream location | Lang | Size |
@@ -18,17 +40,21 @@
 Server and engine talk over a subprocess boundary (the Python server spawns the engine, config in a JSON like
 `strata-swift-iq2_xs.json`). Not yet verified in detail: the exact protocol. First task of Phase 1.
 
-## Target (ASPIRATIONAL, nothing built)
+(Status note: the Rust port does not spawn an upstream engine; see ADR 0003. The upstream protocol remains a reference only.)
 
-Cargo workspace, crates added only when a phase touches them (no empty crates):
+## Target (original plan; each item marked with its status today)
 
-- `strata-gguf`: GGUF reader, tensor views, quant block layouts, dequant reference and integer dot kernels (scalar; AVX2 for every integer-kernel type and the f32 dot in `simd.rs`, the workspace's only SIMD module and one of the audited `unsafe` sites, ADR 0007).
-- `strata-tok`: tokenizer + chat template (minijinja)
-- `strata-engine`: model graph, KV/DeltaNet state, expert cache, sampling, MTP draft layer (`mtp`, the `Drafter` for speculative decoding); backend trait
-- `strata-backend-cpu`, `strata-backend-hip` (FFI to HIP runtime): kernels behind the backend trait
-- `strata-gpu` (**optional, spike, built**, ADR 0009): wgpu/WGSL compute kernels (Q8_0 and IQ2_S matvec, gated delta-net step) with Rust host code. No other crate depends on it; no model integration. Tests skip without a Vulkan adapter.
-- `strata-server`: axum, OpenAI + Anthropic + Responses APIs, SSE, slots, Prometheus
-- `strata-cli`: launch/status/stop/connect, later TUI (ratatui)
-- `strata-conformance`: harness replaying prompts against upstream and us, comparing logits/tokens
+The original target list. Items marked **not built** have no code; **partial** means a subset exists.
+
+- `strata-gguf`: GGUF reader, tensor views, quant block layouts, dequant reference and integer dot kernels (scalar; AVX2 for every integer-kernel type and the f32 dot in `simd.rs`, the workspace's only SIMD module and one of the audited `unsafe` sites, ADR 0007). **Built.**
+- `strata-tok`: tokenizer + chat template (minijinja). Tokenizer **built**; chat template lives in `strata-template`.
+- `strata-engine`: model graph, KV/DeltaNet state, expert cache, sampling, MTP draft layer (`mtp`, the `Drafter` for speculative decoding); backend trait. Model graph, DeltaNet, sampling, MTP draft layer **built**; **expert cache not built** (S08 planner tested, not wired); **backend trait not built** (no trait; CPU code is inline).
+- `strata-backend-cpu`, `strata-backend-hip` (FFI to HIP runtime): kernels behind the backend trait. **Not built.** The CPU path is inside `strata-engine`; HIP is not started.
+- `strata-gpu` (**optional, spike, built**, ADR 0009): wgpu/WGSL compute kernels (Q8_0 and IQ2_S matvec, gated delta-net step) with Rust host code. No other crate depends on it; no model integration. Tests skip without a Vulkan adapter. **Spike only.**
+- `strata-server`: axum, OpenAI + Anthropic + Responses APIs, SSE, slots, Prometheus. **Built** for the subsets in S12a-S12h; MCP (S12g) deliberately not written (ADR 0006).
+- `strata-cli`: launch/status/stop/connect, later TUI (ratatui). **Partial**: launch/status/stop and connect exist; **no TUI** (ratatui not used).
+- `strata-conformance`: harness replaying prompts against upstream and us, comparing logits/tokens. **Not built as a crate.** The equivalent is the llama.cpp oracle harness in `tools/oracle/` and the committed fixtures in `testdata/oracle/`; the upstream-service oracle (ADR 0005, second oracle) is not built.
+- `strata-config`: not in the original target list; **built** (S13 config part).
+- `strata-template`: not in the original target list; **built** (S03).
 
 The server talks to an `Engine` trait; tests use a scripted mock (as upstream's `MockEngine`). The shipped server never spawns the upstream engine (ADR 0003). Upstream's engine protocol (line-based stdin/stdout: `--serve`, commands like VRAM/STOP/SAVE/RESTORE/QUIT) is a *reference for the trait's semantics*, not something we must reproduce.
