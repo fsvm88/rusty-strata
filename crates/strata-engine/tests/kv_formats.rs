@@ -2,7 +2,7 @@
 #![allow(missing_docs)]
 mod common;
 
-use strata_engine::attention::{KvFormat, KvStore};
+use strata_engine::attention::{AttnShape, KvCache, KvFormat, KvStore, attend};
 use strata_engine::model::Qwen35Moe;
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
@@ -150,4 +150,73 @@ fn format_names_parse() {
             .unwrap_err()
             .contains("f32, f16 or int8")
     );
+}
+
+/// Plain causal grouped-query attention with a sigmoid gate over explicit key/value rows.
+fn naive(shape: &AttnShape, ks: &[Vec<f32>], vs: &[Vec<f32>], q: &[f32], gate: &[f32]) -> Vec<f32> {
+    let (hd, nkv) = (shape.head_dim, shape.n_kv_head);
+    let group = shape.n_head / nkv;
+    let mut out = vec![0f32; shape.n_head * hd];
+    for h in 0..shape.n_head {
+        let kvh = h / group;
+        let logits: Vec<f64> = ks
+            .iter()
+            .map(|k| {
+                (0..hd)
+                    .map(|d| f64::from(q[h * hd + d]) * f64::from(k[kvh * hd + d]))
+                    .sum::<f64>()
+                    / (hd as f64).sqrt()
+            })
+            .collect();
+        let m = logits.iter().cloned().fold(f64::MIN, f64::max);
+        let e: Vec<f64> = logits.iter().map(|l| (l - m).exp()).collect();
+        let z: f64 = e.iter().sum();
+        for d in 0..hd {
+            let o: f64 = e
+                .iter()
+                .zip(vs)
+                .map(|(w, v)| w / z * f64::from(v[kvh * hd + d]))
+                .sum();
+            let g = 1.0 / (1.0 + (-f64::from(gate[h * hd + d])).exp());
+            out[h * hd + d] = (o * g) as f32;
+        }
+    }
+    out
+}
+
+// covers S07-R003
+#[test]
+fn attention_reads_the_cache_exactly_as_stored_in_every_format() {
+    let shape = AttnShape {
+        n_head: 4,
+        n_kv_head: 2,
+        head_dim: 16,
+    };
+    let width = shape.n_kv_head * shape.head_dim;
+    for fmt in [KvFormat::F32, KvFormat::F16, KvFormat::Int8] {
+        let mut cache = KvCache::new(fmt);
+        for step in 0..9 {
+            let (k, v) = (pseudo(width + step), pseudo(width + 100 + step));
+            let (k, v) = (k[..width].to_vec(), v[..width].to_vec());
+            let q = pseudo(shape.n_head * shape.head_dim + 7 * step);
+            let q = &q[..shape.n_head * shape.head_dim];
+            let gate = pseudo(shape.n_head * shape.head_dim + 3 * step);
+            let gate = &gate[..shape.n_head * shape.head_dim];
+            let mut out = vec![0f32; shape.n_head * shape.head_dim];
+            attend(&shape, &mut cache, q, gate, &k, &v, &mut out);
+            // the reference sees what the cache holds, not what was appended
+            let stored = |s: &KvStore| s.to_f32();
+            let (sk, sv) = (stored(&cache.k), stored(&cache.v));
+            let ks: Vec<Vec<f32>> = sk.chunks(width).map(<[f32]>::to_vec).collect();
+            let vs: Vec<Vec<f32>> = sv.chunks(width).map(<[f32]>::to_vec).collect();
+            assert_eq!(ks.len(), step + 1, "one cell per appended token");
+            let want = naive(&shape, &ks, &vs, q, gate);
+            for (a, b) in out.iter().zip(&want) {
+                assert!(
+                    (a - b).abs() <= 1e-5 * (1.0 + b.abs()),
+                    "{fmt:?} step {step}: {a} vs {b}"
+                );
+            }
+        }
+    }
 }

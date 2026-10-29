@@ -350,7 +350,14 @@ fn main() -> ExitCode {
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            if json_errors_requested(std::env::args()) {
+                println!(
+                    "{}",
+                    serde_json::json!({"ok": false, "error": e.to_string()})
+                );
+            } else {
+                eprintln!("error: {e}");
+            }
             // 1 = the operation failed, 2 = usage error (spec S14-R011)
             ExitCode::from(if matches!(e, CliError::Usage(_)) {
                 2
@@ -359,6 +366,15 @@ fn main() -> ExitCode {
             })
         }
     }
+}
+
+/// True when the command line asks for `--output json` (errors then are `{"ok": false, "error": ...}`).
+fn json_errors_requested(args: impl Iterator<Item = String>) -> bool {
+    let args: Vec<String> = args.collect();
+    args.iter().any(|a| a == "--output=json")
+        || args
+            .windows(2)
+            .any(|w| w[0] == "--output" && w[1] == "json")
 }
 
 fn generate(

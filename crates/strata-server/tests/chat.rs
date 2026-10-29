@@ -321,7 +321,7 @@ async fn token_budget() {
         let (st, body) = post(&app(e.clone(), None), "/v1/chat/completions", &b, &[]).await;
         assert_eq!(st, StatusCode::OK, "{body}");
     }
-    // over the context is a 400, never truncated
+    // covers S07-R006: over the context is a 400, never truncated
     let small = Arc::new(MockEngine::new(&["x"]).with_context(64));
     let mut b = chat("x");
     b["max_tokens"] = json!(60);
