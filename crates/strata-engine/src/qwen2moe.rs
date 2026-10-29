@@ -127,7 +127,7 @@ fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), Model
 }
 
 /// Adds a bias vector to every `b.len()`-long row of `x` (the query, key or value projection of one token or of a chunk).
-fn add_bias(x: &mut [f32], b: &Option<Vec<f32>>) {
+pub(crate) fn add_bias(x: &mut [f32], b: &Option<Vec<f32>>) {
     if let Some(b) = b {
         for row in x.chunks_mut(b.len()) {
             for (v, &bv) in row.iter_mut().zip(b) {

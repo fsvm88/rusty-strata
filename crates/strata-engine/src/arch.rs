@@ -1,4 +1,10 @@
 //! Architecture registry (spec S17-R001): `general.architecture` -> a supported model family, or a clear error.
+//!
+//! `llama` names two families: the mixture-of-experts one (`llama.expert_count > 0`, spec S17d, [`Arch::Mixtral`]) and
+//! the dense one, which is not implemented ([`ArchError::DenseLlama`]). The name alone cannot tell them apart, so
+//! [`Arch::from_gguf`] reads the file; [`Arch::from_name`] refuses `llama` for that reason.
+
+use strata_gguf::GgufSet;
 
 /// A model family the engine can run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,7 +17,13 @@ pub enum Arch {
     Qwen3Moe,
     /// `qwen2moe`: plain GQA with QKV biases, unnormalised top-k routing and a sigmoid-gated shared expert (spec S17c).
     Qwen2Moe,
+    /// `llama` with `llama.expert_count > 0` (Mixtral): plain GQA, NORM RoPE, renormalised softmax top-k, no shared
+    /// expert (spec S17d). Reached through [`Arch::from_gguf`] only.
+    Mixtral,
 }
+
+/// The families [`Arch::from_name`] resolves, as listed in the errors.
+const SUPPORTED: &str = "qwen35moe, qwen4exp, qwen3moe, qwen2moe, llama (mixture of experts)";
 
 /// Why an architecture cannot be used.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -27,10 +39,19 @@ pub enum ArchError {
         /// Comma-separated supported names.
         supported: String,
     },
+    /// `general.architecture = "llama"` without `llama.expert_count > 0`: the dense llama graph is not implemented
+    /// (spec S17d-R001).
+    #[error(
+        "dense llama not supported yet: architecture \"llama\" with no llama.expert_count > 0 is a dense model, \
+         which this engine does not run; this engine runs: qwen35moe, qwen4exp, qwen3moe, qwen2moe, \
+         llama (mixture of experts)"
+    )]
+    DenseLlama,
 }
 
 impl Arch {
-    /// Every supported family.
+    /// Every family that [`Self::from_name`] resolves. [`Arch::Mixtral`] is not listed: its name is `llama`, which
+    /// needs the file (see [`Self::from_gguf`]).
     pub const ALL: &'static [Arch] = &[
         Arch::Qwen35Moe,
         Arch::Qwen4Exp,
@@ -46,10 +67,12 @@ impl Arch {
             Self::Qwen4Exp => "qwen4exp",
             Self::Qwen3Moe => "qwen3moe",
             Self::Qwen2Moe => "qwen2moe",
+            Self::Mixtral => "llama",
         }
     }
 
-    /// Resolves a `general.architecture` value exactly (no case folding, no fallback).
+    /// Resolves a `general.architecture` value exactly (no case folding, no fallback). `llama` is refused here
+    /// because it needs the file to tell the MoE family from the dense one; use [`Self::from_gguf`].
     ///
     /// # Errors
     /// [`ArchError`].
@@ -63,11 +86,27 @@ impl Arch {
             .find(|a| a.name() == name)
             .ok_or_else(|| ArchError::Unsupported {
                 found: name.to_owned(),
-                supported: Self::ALL
-                    .iter()
-                    .map(|a| a.name())
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                supported: SUPPORTED.to_owned(),
             })
+    }
+
+    /// Resolves the family of an opened file: `llama` with `llama.expert_count > 0` is [`Arch::Mixtral`]; `llama`
+    /// without it is [`ArchError::DenseLlama`]; any other name goes through [`Self::from_name`].
+    ///
+    /// # Errors
+    /// [`ArchError`].
+    pub fn from_gguf(set: &GgufSet) -> Result<Self, ArchError> {
+        let name = set.get_str("general.architecture").unwrap_or_default();
+        if name == "llama" {
+            // a present but malformed expert_count is still the MoE family: Mixtral::load names that key in its error
+            return match set.get("llama.expert_count") {
+                None => Err(ArchError::DenseLlama),
+                Some(_) if set.get_u64("llama.expert_count") == Some(0) => {
+                    Err(ArchError::DenseLlama)
+                }
+                Some(_) => Ok(Self::Mixtral),
+            };
+        }
+        Self::from_name(name)
     }
 }

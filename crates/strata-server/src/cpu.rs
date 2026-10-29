@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use strata_engine::arch::{Arch, ArchError};
 use strata_engine::attention::KvFormat;
+use strata_engine::mixtral::Mixtral;
 use strata_engine::model::{ModelError, Qwen35Moe, SeqState};
 use strata_engine::model4::{Qwen4Exp, SeqState4};
 use strata_engine::mtp::{MtpDrafter, MtpStats};
@@ -91,12 +92,18 @@ const QWEN3_NO_SLOTS: &str = "slot files are not implemented for the qwen3moe ar
 /// Slot files have no kind for `qwen2moe` yet (spec S17c, Q1): save and restore are refused with this message.
 const QWEN2_NO_SLOTS: &str = "slot files are not implemented for the qwen2moe architecture yet";
 
+/// Slot files have no kind for `llama` with experts (Mixtral) yet (spec S17d, Q1): save and restore are refused with this
+/// message.
+const MIXTRAL_NO_SLOTS: &str =
+    "slot files are not implemented for the mixtral (llama with experts) architecture yet";
+
 /// The architectures the reference engine runs.
 enum AnyModel {
     Qwen35(Box<Qwen35Moe<'static>>),
     Qwen4(Box<Qwen4Exp<'static>>),
     Qwen3(Box<Qwen3Moe<'static>>),
     Qwen2(Box<Qwen2Moe<'static>>),
+    Mixtral(Box<Mixtral<'static>>),
 }
 
 #[derive(Clone)]
@@ -107,6 +114,8 @@ enum AnyState {
     Qwen3(SeqState),
     /// `qwen2moe` also uses the attention-only state (no recurrent layers).
     Qwen2(SeqState),
+    /// `llama` with experts uses the attention-only state too.
+    Mixtral(SeqState),
 }
 
 /// A rollback point of an [`AnyState`].
@@ -115,6 +124,7 @@ enum AnyCheckpoint {
     Qwen4(strata_engine::model4::Checkpoint4),
     Qwen3(strata_engine::model::Checkpoint),
     Qwen2(strata_engine::model::Checkpoint),
+    Mixtral(strata_engine::model::Checkpoint),
 }
 
 impl AnyState {
@@ -124,6 +134,7 @@ impl AnyState {
             Self::Qwen4(s) => AnyCheckpoint::Qwen4(s.checkpoint()),
             Self::Qwen3(s) => AnyCheckpoint::Qwen3(s.checkpoint()),
             Self::Qwen2(s) => AnyCheckpoint::Qwen2(s.checkpoint()),
+            Self::Mixtral(s) => AnyCheckpoint::Mixtral(s.checkpoint()),
         }
     }
 
@@ -133,6 +144,7 @@ impl AnyState {
             (Self::Qwen4(s), AnyCheckpoint::Qwen4(c)) => s.restore(c),
             (Self::Qwen3(s), AnyCheckpoint::Qwen3(c)) => s.restore(c),
             (Self::Qwen2(s), AnyCheckpoint::Qwen2(c)) => s.restore(c),
+            (Self::Mixtral(s), AnyCheckpoint::Mixtral(c)) => s.restore(c),
             _ => unreachable!("a checkpoint belongs to the state it was taken from"),
         }
     }
@@ -143,6 +155,7 @@ impl AnyState {
             Self::Qwen4(s) => s.bytes(),
             Self::Qwen3(s) => s.bytes(),
             Self::Qwen2(s) => s.bytes(),
+            Self::Mixtral(s) => s.bytes(),
         }
     }
 }
@@ -189,6 +202,14 @@ impl AnyModel {
                 };
                 Ok((logits, None))
             }
+            (Self::Mixtral(m), AnyState::Mixtral(s)) => {
+                let logits = if all_rows {
+                    m.forward_batch_all(s, tokens)?
+                } else {
+                    m.forward_batch(s, tokens)?
+                };
+                Ok((logits, None))
+            }
             _ => unreachable!("state kind matches the model kind"),
         }
     }
@@ -199,6 +220,7 @@ impl AnyModel {
             Self::Qwen4(m) => AnyState::Qwen4(m.new_state_with(kv)),
             Self::Qwen3(m) => AnyState::Qwen3(m.new_state_with(kv)),
             Self::Qwen2(m) => AnyState::Qwen2(m.new_state_with(kv)),
+            Self::Mixtral(m) => AnyState::Mixtral(m.new_state_with(kv)),
         }
     }
 
@@ -209,6 +231,7 @@ impl AnyModel {
             (Self::Qwen4(m), AnyState::Qwen4(s)) => m.forward_batch(s, tokens),
             (Self::Qwen3(m), AnyState::Qwen3(s)) => m.forward_batch(s, tokens),
             (Self::Qwen2(m), AnyState::Qwen2(s)) => m.forward_batch(s, tokens),
+            (Self::Mixtral(m), AnyState::Mixtral(s)) => m.forward_batch(s, tokens),
             _ => unreachable!("state kind matches the model kind"),
         }
     }
@@ -220,6 +243,7 @@ impl AnyModel {
             (Self::Qwen4(m), AnyState::Qwen4(s)) => m.forward_batch_all(s, tokens),
             (Self::Qwen3(m), AnyState::Qwen3(s)) => m.forward_batch_all(s, tokens),
             (Self::Qwen2(m), AnyState::Qwen2(s)) => m.forward_batch_all(s, tokens),
+            (Self::Mixtral(m), AnyState::Mixtral(s)) => m.forward_batch_all(s, tokens),
             _ => unreachable!("state kind matches the model kind"),
         }
     }
@@ -247,15 +271,12 @@ impl Loaded {
         // before `set`; the 'static lifetime never escapes this struct's methods.
         let static_set: &'static GgufSet = unsafe { &*std::ptr::from_ref::<GgufSet>(&*set) };
         // exhaustive on the registry: a new family is a compile error here until it is wired in
-        let model = match Arch::from_name(
-            static_set
-                .get_str("general.architecture")
-                .unwrap_or_default(),
-        )? {
+        let model = match Arch::from_gguf(static_set)? {
             Arch::Qwen35Moe => AnyModel::Qwen35(Box::new(Qwen35Moe::load(static_set)?)),
             Arch::Qwen4Exp => AnyModel::Qwen4(Box::new(Qwen4Exp::load(static_set)?)),
             Arch::Qwen3Moe => AnyModel::Qwen3(Box::new(Qwen3Moe::load(static_set)?)),
             Arch::Qwen2Moe => AnyModel::Qwen2(Box::new(Qwen2Moe::load(static_set)?)),
+            Arch::Mixtral => AnyModel::Mixtral(Box::new(Mixtral::load(static_set)?)),
         };
         if let Some(mtp) = mtp {
             // bind the draft file once now, so a wrong file is a load error and not a failure mid-request
@@ -265,7 +286,10 @@ impl Loaded {
                 AnyModel::Qwen4(m) => {
                     MtpDrafter::load(&mtp_set, m)?;
                 }
-                AnyModel::Qwen35(_) | AnyModel::Qwen3(_) | AnyModel::Qwen2(_) => {
+                AnyModel::Qwen35(_)
+                | AnyModel::Qwen3(_)
+                | AnyModel::Qwen2(_)
+                | AnyModel::Mixtral(_) => {
                     return Err(LoadError::Other(
                         "--mtp needs a qwen4exp model; this model is not qwen4exp".into(),
                     ));
@@ -335,7 +359,7 @@ impl CpuEngine {
     pub fn open_lazy(path: &Path, name: &str, context: usize) -> Result<Self, LoadError> {
         let set = GgufSet::open(path)?;
         set.check_complete()?;
-        Arch::from_name(set.get_str("general.architecture").unwrap_or_default())?;
+        Arch::from_gguf(&set)?;
         let tok = Tokenizer::from_gguf(&set)?;
         let template = ChatTemplate::from_gguf(&set)?;
         let stop = ["<|im_end|>", "<|endoftext|>"]
@@ -508,6 +532,9 @@ impl Engine for CpuEngine {
             AnyState::Qwen2(_) => {
                 return Err(SlotFail::Refused(QWEN2_NO_SLOTS.into()));
             }
+            AnyState::Mixtral(_) => {
+                return Err(SlotFail::Refused(MIXTRAL_NO_SLOTS.into()));
+            }
         };
         crate::slots::write_atomic(path, &bytes)
             .map_err(|e| SlotFail::Failed(format!("{}: {e}", path.display())))?;
@@ -528,13 +555,18 @@ impl Engine for CpuEngine {
         if matches!(w.model, AnyModel::Qwen2(_)) {
             return Err(SlotFail::Refused(QWEN2_NO_SLOTS.into()));
         }
+        if matches!(w.model, AnyModel::Mixtral(_)) {
+            return Err(SlotFail::Refused(MIXTRAL_NO_SLOTS.into()));
+        }
         let slot =
             Slot::decode(&bytes, &w.model_id).map_err(|e| SlotFail::Refused(e.to_string()))?;
         let (ids, logits) = (slot.ids.clone(), slot.logits.clone());
         let state = match &w.model {
             AnyModel::Qwen35(m) => slot.into_qwen35(m).map(AnyState::Qwen35),
             AnyModel::Qwen4(m) => slot.into_qwen4(m).map(AnyState::Qwen4),
-            AnyModel::Qwen3(_) | AnyModel::Qwen2(_) => unreachable!("refused above"),
+            AnyModel::Qwen3(_) | AnyModel::Qwen2(_) | AnyModel::Mixtral(_) => {
+                unreachable!("refused above")
+            }
         }
         .map_err(|e| SlotFail::Refused(e.to_string()))?;
         let size = state.bytes();
@@ -596,7 +628,13 @@ impl Engine for CpuEngine {
                     .map_err(|e| EngineError::Failed(e.to_string()))?;
                 Some(d)
             }
-            (Some(_), AnyModel::Qwen35(_) | AnyModel::Qwen3(_) | AnyModel::Qwen2(_)) => {
+            (
+                Some(_),
+                AnyModel::Qwen35(_)
+                | AnyModel::Qwen3(_)
+                | AnyModel::Qwen2(_)
+                | AnyModel::Mixtral(_),
+            ) => {
                 return Err(EngineError::Failed("--mtp needs a qwen4exp model".into()));
             }
             (None, _) => None,

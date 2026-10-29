@@ -957,3 +957,128 @@ pub fn tiny_qwen2moe_file(tag: &str, seed: u64) -> PathBuf {
     std::fs::write(&p, tiny_qwen2moe_bytes(seed)).unwrap();
     p
 }
+
+/// Options of the synthetic Mixtral model (`general.architecture = llama` with experts; see [`tiny_mixtral_opts`]). The
+/// fields are those of [`Qwen2Opts`]; kept separate so the other fixture bytes (pinned by their oracles) do not change.
+#[derive(Clone, Default)]
+pub struct MixtralOpts {
+    /// Metadata to add or replace: `tokenizer.*` keys as they are, other keys get the `llama.` prefix.
+    pub meta: Vec<(String, Value)>,
+    /// Metadata keys (full names) to leave out of the file.
+    pub drop_meta: Vec<String>,
+    /// Tensors (full names) to leave out.
+    pub omit: Vec<String>,
+    /// Tensors (full names) to write with these dims instead of the valid ones (the data length follows the dims).
+    pub dims: Vec<(String, Vec<u64>)>,
+    /// Extra F32 tensors (full name, dims) to write.
+    pub extra: Vec<(String, Vec<u64>)>,
+    /// Write the large matrices and expert stacks as Q8_0 instead of F32.
+    pub quantised: bool,
+}
+
+/// The valid untied F32 Mixtral model of [`tiny_mixtral_opts`] with `seed`.
+pub fn tiny_mixtral_bytes(seed: u64) -> Vec<u8> {
+    tiny_mixtral_opts(seed, &MixtralOpts::default())
+}
+
+/// A tiny random Mixtral model (`general.architecture = llama`, `llama.expert_count = 8`): 3 layers, width 64, 4 query and
+/// 2 kv heads of 16, QKV biases, NORM RoPE with base 10000 over the full head, 8 experts with 2 used and width 32
+/// (`feed_forward_length`, the reference's expert width), renormalised top-k, no shared expert, vocabulary [`N_VOCAB`],
+/// output untied (spec S17d).
+pub fn tiny_mixtral_opts(seed: u64, o: &MixtralOpts) -> Vec<u8> {
+    let mut r = Rng(seed | 1);
+    let kv = |k: &str, v: Value| (k.to_owned(), v);
+    let p = |s: &str| format!("llama.{s}");
+    let mut meta = vec![
+        kv("general.architecture", Value::Str("llama".into())),
+        kv(&p("block_count"), Value::U32(3)),
+        // required by llama.cpp's loader (the fork); this engine does not read it
+        kv(&p("context_length"), Value::U32(256)),
+        kv(&p("embedding_length"), Value::U32(64)),
+        kv(&p("feed_forward_length"), Value::U32(32)),
+        kv(&p("attention.head_count"), Value::U32(4)),
+        kv(&p("attention.head_count_kv"), Value::U32(2)),
+        kv(&p("attention.key_length"), Value::U32(16)),
+        kv(&p("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
+        kv(&p("expert_count"), Value::U32(8)),
+        kv(&p("expert_used_count"), Value::U32(2)),
+        kv(&p("rope.freq_base"), Value::F32(10000.0)),
+        kv(&p("rope.dimension_count"), Value::U32(16)),
+    ];
+    for (k, v) in &o.meta {
+        let key = if k.starts_with("tokenizer.") {
+            k.clone()
+        } else {
+            p(k)
+        };
+        meta.retain(|(have, _)| have != &key);
+        meta.push((key, v.clone()));
+    }
+    meta.retain(|(k, _)| !o.drop_meta.contains(k));
+    meta.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // (name, dims innermost first, big (quantisable), scale, offset)
+    let mut specs: Vec<(String, Vec<u64>, bool, f32, f32)> = Vec::new();
+    let mut push = |name: &str, dims: &[u64], big: bool, scale: f32, offset: f32| {
+        specs.push((name.to_owned(), dims.to_vec(), big, scale, offset));
+    };
+    let (e, v, hd) = (64u64, N_VOCAB as u64, 16u64);
+    push("token_embd.weight", &[e, v], true, 0.5, 0.0);
+    push("output_norm.weight", &[e], false, 0.1, 1.0);
+    push("output.weight", &[e, v], true, 0.3, 0.0);
+    for il in 0..3 {
+        let t = |s: &str| format!("blk.{il}.{s}");
+        push(&t("attn_norm.weight"), &[e], false, 0.1, 1.0);
+        push(&t("attn_q.weight"), &[e, 4 * hd], true, 0.25, 0.0);
+        push(&t("attn_q.bias"), &[4 * hd], false, 0.2, 0.0);
+        push(&t("attn_k.weight"), &[e, 2 * hd], true, 0.25, 0.0);
+        push(&t("attn_k.bias"), &[2 * hd], false, 0.2, 0.0);
+        push(&t("attn_v.weight"), &[e, 2 * hd], true, 0.25, 0.0);
+        push(&t("attn_v.bias"), &[2 * hd], false, 0.2, 0.0);
+        push(&t("attn_output.weight"), &[4 * hd, e], true, 0.25, 0.0);
+        push(&t("ffn_norm.weight"), &[e], false, 0.1, 1.0);
+        push(&t("ffn_gate_inp.weight"), &[e, 8], false, 0.6, 0.0);
+        push(&t("ffn_gate_exps.weight"), &[e, 32, 8], true, 0.25, 0.0);
+        push(&t("ffn_up_exps.weight"), &[e, 32, 8], true, 0.25, 0.0);
+        push(&t("ffn_down_exps.weight"), &[32, e, 8], true, 0.25, 0.0);
+    }
+    for (name, dims) in &o.extra {
+        specs.push((name.clone(), dims.clone(), false, 0.2, 0.0));
+    }
+    let mut ts: Vec<TensorSpec> = Vec::new();
+    for (name, dims, big, scale, offset) in specs {
+        if o.omit.contains(&name) {
+            continue;
+        }
+        let dims = o
+            .dims
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map_or(dims, |(_, d)| d.clone());
+        let n: usize = dims.iter().product::<u64>() as usize;
+        let (ty, data) = if big && o.quantised {
+            (GgmlType::Q8_0, q8_bytes(&mut r, n))
+        } else {
+            (GgmlType::F32, f32_bytes(&mut r, n, scale, offset))
+        };
+        ts.push(TensorSpec {
+            name,
+            dims,
+            ty,
+            data,
+        });
+    }
+    write_gguf(&meta, &ts, 32)
+}
+
+/// Writes the valid model of [`tiny_mixtral_bytes`] to a temp file (callers delete it).
+pub fn tiny_mixtral_file(tag: &str, seed: u64) -> PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!(
+        "strata-tinymx-{tag}-{}-{seed}-{n}.gguf",
+        std::process::id()
+    ));
+    std::fs::write(&p, tiny_mixtral_bytes(seed)).unwrap();
+    p
+}

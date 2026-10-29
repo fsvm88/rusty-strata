@@ -7,6 +7,7 @@ mod blocks;
 pub mod deltanet;
 pub mod expert_plan;
 pub mod linear;
+pub mod mixtral;
 pub mod model;
 pub mod model4;
 pub mod moe;

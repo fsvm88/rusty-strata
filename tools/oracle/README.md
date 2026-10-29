@@ -8,6 +8,7 @@ What is here:
   synthetic fixtures `testdata/oracle/qwen35moe_synth_f32.txt`, `qwen4exp_synth_f32.txt`, `qwen4exp_ple_synth_f32.txt`
   (provenance header, 9 positions x 96 logits each), plus two `*_sections1111_f32.txt` reproductions of a known finding.
 - The qwen2moe fixture `testdata/oracle/qwen2moe_synth_f32.txt` (section 4), made with the same harness.
+- The Mixtral fixture `testdata/oracle/mixtral_synth_f32.txt` (section 6, `general.architecture = llama` with experts), made with the same harness.
 - The tokenizer oracles of section 5 (`tokenize_batch.c`, `gguf_pre_vocab.py`, `gen_pre_golden.py`, `gen_pre_synth.py`, `gen_pretok_variants.py`).
 - The other `*.c`, `*.py` and `dump_tensors.cpp` files in this directory are older oracle or fixture generators with their
   own header comments; they are not covered here.
@@ -142,3 +143,22 @@ tests were generated with the default; do not compare them with F32 dumps.
 - The synthetic model is random and has 96 tokens; it says nothing about real Qwen3-MoE files (S17b U2).
 - Upstream's checkout is never edited. `third_party/llama.cpp` is gitignored in upstream Strata and has no commit of its
   own; the source tree digest in the fixture header identifies the copy that was built.
+
+## 6. Regenerate the Mixtral fixture (S17d-R011)
+
+Same harness (`oracle_qwen3moe.c`, unchanged). The GGUF comes from the `mixtral_oracle` writer test (`general.architecture = llama`,
+`llama.expert_count = 8`); the fixture `testdata/oracle/mixtral_synth_f32.txt` has the `#` header of section 2 with its own `gguf_sha256`
+and byte count, plus the load facts of the llama.cpp log (rope type 0 = NORM, n_expert 8, n_expert_used 2, n_ff 32):
+
+```sh
+STRATA_ORACLE_GGUF_OUT="$SCRATCH/oracle/mixtral_synth.gguf" \
+  cargo test -q -p strata-engine --test mixtral_oracle -- --exact write_oracle_gguf --ignored
+sha256sum "$SCRATCH/oracle/mixtral_synth.gguf"
+"$SCRATCH/oracle/oracle_qwen3moe" "$SCRATCH/oracle/mixtral_synth.gguf" 5 17 3 90 41 41 8 63 2 \
+  > "$SCRATCH/oracle/mx.body" 2> "$SCRATCH/oracle/mx.log"
+```
+
+Check with `cargo test -p strata-engine --test mixtral_oracle`. llama.cpp loads the file with `rope_freqs.weight` absent (it probes for it and
+finds none). Mutation checks used for S17d-R011 (run and reverted): renormalisation off gives 865 mismatches, NEOX instead of
+NORM gives 774.
+

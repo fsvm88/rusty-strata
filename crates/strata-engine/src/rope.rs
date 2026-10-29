@@ -1,7 +1,8 @@
 //! Rotary position embedding for text positions (spec S04-R021, S17-R004).
 //!
-//! Pairing is NEOX: pair `i` (`0..n_rot/2`) rotates elements `(i, i + n_rot/2)`, and its angle is
-//! `pos * freq_base^(-2i/n_rot)`, accumulated by repeated multiplication as ggml does.
+//! Two pairings. NEOX (`qwen35moe`, `qwen4exp`, `qwen3moe`, `qwen2moe`, [`rope_text`]): pair `i` (`0..n_rot/2`) rotates elements
+//! `(i, i + n_rot/2)`. NORM (`llama`, Mixtral, [`rope_text_interleaved`]): pair `i` rotates the adjacent elements `(2i, 2i+1)`. In both,
+//! the angle is `pos * freq_base^(-2i/n_rot)`, accumulated by repeated multiplication as ggml does.
 //!
 //! Position tracks. An imrope model (`qwen35moe`, `qwen4exp`) reads four position tracks `[t, h, w, extra]` and
 //! `rope.dimension_sections` assigns each pair to one of them (llama.cpp `ggml_mrope_cache_init`, imrope branch). A text
@@ -48,6 +49,47 @@ pub fn rope_text_with(
     sections: Option<&Sections>,
 ) {
     let half = n_rot / 2;
+    let cs = pair_cos_sin(n_rot, pos, freq_base, sections);
+    for head in x.chunks_exact_mut(head_dim) {
+        for (i, &(c, s)) in cs.iter().enumerate() {
+            let (x0, x1) = (head[i], head[i + half]);
+            head[i] = x0 * c - x1 * s;
+            head[i + half] = x0 * s + x1 * c;
+        }
+    }
+}
+
+/// Rotates the first `n_rot` elements of every head in `x` for text position `pos`, with the NORM pairing of llama.cpp
+/// `LLAMA_ROPE_TYPE_NORM` (used by `llama`, spec S17d-R012): pair `i` is the adjacent elements `(2i, 2i + 1)`, and its
+/// angle is `pos * freq_base^(-2i/n_rot)`, the same angle [`rope_text`] gives pair `i` of the NEOX layout. Elements
+/// beyond `n_rot` pass through.
+pub fn rope_text_interleaved(
+    x: &mut [f32],
+    head_dim: usize,
+    n_rot: usize,
+    pos: u32,
+    freq_base: f32,
+) {
+    let cs = pair_cos_sin(n_rot, pos, freq_base, None);
+    for head in x.chunks_exact_mut(head_dim) {
+        for (i, &(c, s)) in cs.iter().enumerate() {
+            let (x0, x1) = (head[2 * i], head[2 * i + 1]);
+            head[2 * i] = x0 * c - x1 * s;
+            head[2 * i + 1] = x0 * s + x1 * c;
+        }
+    }
+}
+
+/// The `(cos, sin)` of every rotary pair (`n_rot / 2` of them) at text position `pos`, shared by both pairings. Pairs on
+/// the extra imrope track get `(1, 0)` when `sections` is given. The angle of pair `i` is `pos * theta_scale^i`,
+/// accumulated by repeated f32 multiplication exactly as ggml does.
+fn pair_cos_sin(
+    n_rot: usize,
+    pos: u32,
+    freq_base: f32,
+    sections: Option<&Sections>,
+) -> Vec<(f32, f32)> {
+    let half = n_rot / 2;
     let theta_scale = freq_base.powf(-2.0 / n_rot as f32);
     let mut cs = Vec::with_capacity(half);
     let mut theta = pos as f32;
@@ -60,13 +102,7 @@ pub fn rope_text_with(
         });
         theta *= theta_scale;
     }
-    for head in x.chunks_exact_mut(head_dim) {
-        for (i, &(c, s)) in cs.iter().enumerate() {
-            let (x0, x1) = (head[i], head[i + half]);
-            head[i] = x0 * c - x1 * s;
-            head[i + half] = x0 * s + x1 * c;
-        }
-    }
+    cs
 }
 
 #[cfg(test)]
@@ -146,5 +182,76 @@ mod tests {
         rope_text(&mut a, 16, 8, 5, 10_000.0);
         rope_text_with(&mut b, 16, 8, 5, 10_000.0, None);
         assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+
+    // covers S17d-R012
+    #[test]
+    fn norm_pairing_at_position_zero_is_the_identity() {
+        let x0 = data(16, 21);
+        let mut x = x0.clone();
+        rope_text_interleaved(&mut x, 8, 8, 0, 10_000.0);
+        assert!(x.iter().zip(&x0).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    // covers S17d-R012
+    #[test]
+    fn norm_pairing_matches_a_hand_computed_rotation() {
+        // head 4, n_rot 4, base 10000: theta_scale = 10000^(-1/2) = 0.01. Pair 0 is (x0, x1) at angle 1 * pos,
+        // pair 1 is (x2, x3) at angle 0.01 * pos. Input [1, 0, 0, 1] at pos 1.
+        let mut x = [1.0f32, 0.0, 0.0, 1.0];
+        rope_text_interleaved(&mut x, 4, 4, 1, 10_000.0);
+        let (c0, s0) = (1f64.cos(), 1f64.sin());
+        let (c1, s1) = (0.01f64.cos(), 0.01f64.sin());
+        let want = [c0, s0, -s1, c1];
+        for (g, w) in x.iter().zip(want) {
+            assert!((f64::from(*g) - w).abs() < 1e-6, "got {g}, want {w}");
+        }
+    }
+
+    // covers S17d-R012
+    #[test]
+    fn norm_pairing_is_the_neox_rotation_of_the_de_interleaved_layout_bit_for_bit() {
+        // De-interleaving puts element 2i at slot i and 2i+1 at slot half + i, so the NEOX pair i of the permuted vector
+        // is the NORM pair i of the original: the two rotations must agree bit for bit.
+        let (hd, n_rot, pos) = (8usize, 8usize, 13u32);
+        let x0 = data(3 * hd, 5);
+        let mut norm = x0.clone();
+        rope_text_interleaved(&mut norm, hd, n_rot, pos, 10_000.0);
+
+        let half = n_rot / 2;
+        let mut permuted = vec![0f32; x0.len()];
+        for (h, head) in x0.chunks(hd).enumerate() {
+            for i in 0..half {
+                permuted[h * hd + i] = head[2 * i];
+                permuted[h * hd + half + i] = head[2 * i + 1];
+            }
+        }
+        rope_text(&mut permuted, hd, n_rot, pos, 10_000.0);
+        let mut back = vec![0f32; x0.len()];
+        for (h, head) in permuted.chunks(hd).enumerate() {
+            for i in 0..half {
+                back[h * hd + 2 * i] = head[i];
+                back[h * hd + 2 * i + 1] = head[half + i];
+            }
+        }
+        assert!(
+            norm.iter()
+                .zip(&back)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "NORM pairing differs from NEOX on the permuted layout"
+        );
+    }
+
+    // covers S17d-R012
+    #[test]
+    fn norm_pairing_leaves_elements_beyond_n_rot_alone() {
+        let x0 = data(16, 9);
+        let mut x = x0.clone();
+        rope_text_interleaved(&mut x, 8, 4, 7, 10_000.0);
+        for h in 0..2 {
+            for j in 4..8 {
+                assert_eq!(x[h * 8 + j].to_bits(), x0[h * 8 + j].to_bits());
+            }
+        }
     }
 }
