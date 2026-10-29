@@ -253,6 +253,7 @@ pub(crate) enum Out {
         finish: &'static str,
         prompt_tokens: usize,
         completion_tokens: usize,
+        cached_tokens: usize,
         stop_sequence: Option<String>,
     },
     Failed(String),
@@ -521,6 +522,7 @@ fn spawn_generation(
                     finish,
                     prompt_tokens,
                     completion_tokens: stats.completion_tokens,
+                    cached_tokens: stats.cached_tokens,
                     stop_sequence: stops.hit.clone(),
                 });
             }
@@ -622,12 +624,13 @@ async fn chat_completions(
                 finish,
                 prompt_tokens,
                 completion_tokens,
+                cached_tokens,
                 ..
-            } => last = Some((finish, prompt_tokens, completion_tokens)),
+            } => last = Some((finish, prompt_tokens, completion_tokens, cached_tokens)),
             Out::Failed(m) => return Err(ApiError::server(m)),
         }
     }
-    let (finish, pt, ct) =
+    let (finish, pt, ct, cached) =
         last.ok_or_else(|| ApiError::server("the engine ended without a result"))?;
     let c = chunk(json!({}), json!(finish));
     let mut message = json!({"role": "assistant", "content": if content.is_empty() { Value::Null } else { json!(content) }});
@@ -647,7 +650,7 @@ async fn chat_completions(
     Ok(axum::Json(json!({
         "id": c["id"], "object": "chat.completion", "created": c["created"], "model": c["model"],
         "choices": [{"index": 0, "message": message, "finish_reason": finish}],
-        "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "prompt_tokens_details": {"cached_tokens": 0}}
+        "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "prompt_tokens_details": {"cached_tokens": cached}}
     }))
     .into_response())
 }
@@ -669,10 +672,10 @@ fn async_stream_events(
             }
             Out::Piece(Kind::Content, t) => vec![Ok(Event::default().data(chunk(json!({"content": t}), Value::Null).to_string()))],
             Out::Piece(Kind::Reasoning, t) => vec![Ok(Event::default().data(chunk(json!({"reasoning_content": t}), Value::Null).to_string()))],
-            Out::Done { finish, prompt_tokens, completion_tokens, .. } => {
+            Out::Done { finish, prompt_tokens, completion_tokens, cached_tokens, .. } => {
                 let mut last = chunk(json!({}), json!(finish));
                 last["usage"] = json!({"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens + completion_tokens, "prompt_tokens_details": {"cached_tokens": 0}});
+                    "total_tokens": prompt_tokens + completion_tokens, "prompt_tokens_details": {"cached_tokens": cached_tokens}});
                 vec![Ok(Event::default().data(last.to_string())), Ok(Event::default().data("[DONE]"))]
             }
             Out::Failed(m) => vec![

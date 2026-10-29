@@ -682,3 +682,27 @@ async fn health_models_and_unknown_paths() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 }
+
+// covers S10-R002 (reused prefix reported to clients)
+#[tokio::test(flavor = "multi_thread")]
+async fn usage_reports_cached_prompt_tokens() {
+    let e = Arc::new(MockEngine::new(&["</think>ok"]));
+    let a = app(e, None);
+    let mut cached = Vec::new();
+    for _ in 0..2 {
+        let (st, body) = post(&a, "/v1/chat/completions", &chat("Hi"), &[]).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        cached.push((
+            v["usage"]["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap(),
+            v["usage"]["prompt_tokens"].as_u64().unwrap(),
+        ));
+    }
+    assert_eq!(cached[0].0, 0);
+    assert_eq!(
+        cached[1].0, cached[1].1,
+        "an identical prompt is fully cached"
+    );
+}

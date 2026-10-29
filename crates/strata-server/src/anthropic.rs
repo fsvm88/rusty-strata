@@ -318,6 +318,7 @@ impl Encoder {
                 finish,
                 prompt_tokens,
                 completion_tokens,
+                cached_tokens,
                 stop_sequence,
             } => {
                 self.close(&mut out);
@@ -332,7 +333,7 @@ impl Encoder {
                 };
                 out.push(("message_delta".into(), json!({"type": "message_delta",
                     "delta": {"stop_reason": stop_reason, "stop_sequence": stop_sequence},
-                    "usage": {"input_tokens": prompt_tokens, "cache_read_input_tokens": 0, "output_tokens": completion_tokens}})));
+                    "usage": {"input_tokens": prompt_tokens, "cache_read_input_tokens": cached_tokens, "output_tokens": completion_tokens}})));
                 out.push(("message_stop".into(), json!({"type": "message_stop"})));
             }
             Out::Failed(m) => {

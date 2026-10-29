@@ -26,6 +26,8 @@ pub struct GenStats {
     pub completion_tokens: usize,
     /// Why it ended.
     pub finish: Finish,
+    /// Prompt tokens served from the prefix cache instead of being recomputed.
+    pub cached_tokens: usize,
 }
 
 /// Engine failures.
@@ -327,7 +329,19 @@ impl MockEngine {
         cancel: &AtomicBool,
         on_token: &mut dyn FnMut(u32),
     ) -> Result<GenStats, EngineError> {
-        self.seen.lock().expect("lock").push(req.clone());
+        // mimics a prefix cache: the leading tokens shared with the previous request count as reused
+        let cached = {
+            let mut seen = self.seen.lock().expect("lock");
+            let n = seen.last().map_or(0, |p| {
+                p.ids
+                    .iter()
+                    .zip(&req.ids)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            });
+            seen.push(req.clone());
+            n
+        };
         *self.slot.lock().expect("lock") = Some(req.ids.len());
         let text = {
             let mut s = self.script.lock().expect("lock");
@@ -345,6 +359,7 @@ impl MockEngine {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(GenStats {
                     completion_tokens: produced,
+                    cached_tokens: cached,
                     finish: Finish::Cancelled,
                 });
             }
@@ -354,12 +369,14 @@ impl MockEngine {
             if id == self.eos {
                 return Ok(GenStats {
                     completion_tokens: produced,
+                    cached_tokens: cached,
                     finish: Finish::Stop,
                 });
             }
             if produced >= req.max_new {
                 return Ok(GenStats {
                     completion_tokens: produced,
+                    cached_tokens: cached,
                     finish: Finish::Length,
                 });
             }
@@ -378,6 +395,7 @@ impl MockEngine {
                 }
                 return Ok(GenStats {
                     completion_tokens: produced,
+                    cached_tokens: cached,
                     finish: Finish::Cancelled,
                 });
             }
@@ -387,6 +405,7 @@ impl MockEngine {
         }
         Ok(GenStats {
             completion_tokens: produced,
+            cached_tokens: cached,
             finish: Finish::Stop,
         })
     }

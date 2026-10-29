@@ -305,6 +305,7 @@ impl Engine for CpuEngine {
         let model = &weights.model;
         let cancelled = || GenStats {
             completion_tokens: 0,
+            cached_tokens: 0,
             finish: Finish::Cancelled,
         };
         let cache = &weights.cache;
@@ -352,6 +353,7 @@ impl Engine for CpuEngine {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(GenStats {
                     completion_tokens: produced,
+                    cached_tokens: start,
                     finish: Finish::Cancelled,
                 });
             }
@@ -360,6 +362,7 @@ impl Engine for CpuEngine {
             if self.stop.contains(&next) {
                 return Ok(GenStats {
                     completion_tokens: produced,
+                    cached_tokens: start,
                     finish: Finish::Stop,
                 });
             }
@@ -373,6 +376,7 @@ impl Engine for CpuEngine {
         }
         Ok(GenStats {
             completion_tokens: produced,
+            cached_tokens: start,
             finish: Finish::Length,
         })
     }
