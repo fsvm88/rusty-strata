@@ -144,8 +144,8 @@ fn unsupported_choices_are_usage_errors_that_say_why() {
     for (extra, needle) in [
         (&["--parallel", "2"][..], "one request at a time"),
         (&["--parallel", "0"], "one request at a time"),
-        (&["--mtp", "on"], "not implemented"),
-        (&["--mtp", "maybe"], "expected on or off"),
+        (&["--mtp", "on"], "no such file"),
+        (&["--mtp", "maybe"], "no such file"),
         (&["--context", "lots"], "not a number of tokens"),
         (&["--context", "0"], "out of range"),
     ] {
@@ -155,4 +155,59 @@ fn unsupported_choices_are_usage_errors_that_say_why() {
         assert_eq!(code, 2, "{extra:?}: {err}");
         assert!(err.contains(needle), "{extra:?}: {err}");
     }
+}
+
+// covers S14-R005
+#[test]
+fn mtp_names_a_draft_file_and_the_plan_says_which_source_drafts() {
+    let d = tempfile::tempdir().unwrap();
+    let model = tiny_model(d.path());
+    let m = model.to_str().unwrap();
+    let mtp = d.path().join("mtp-q2_0.gguf");
+    std::fs::write(&mtp, b"not read by --plan").unwrap();
+    let state = d.path().join("state");
+    let (code, out, err) = launch(
+        &[
+            "--model",
+            m,
+            "--plan",
+            "--output",
+            "json",
+            "--mtp",
+            mtp.to_str().unwrap(),
+        ],
+        &state,
+    );
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(
+        (
+            v["draft_source"].as_str(),
+            v["lookup_draft"].as_u64(),
+            v["mtp"].as_str(),
+        ),
+        (Some("mtp"), Some(3), mtp.to_str()),
+        "with a draft file and no length, MTP drafts up to 3 tokens"
+    );
+    let (code, out, _) = launch(
+        &[
+            "--model",
+            m,
+            "--plan",
+            "--output",
+            "json",
+            "--mtp",
+            mtp.to_str().unwrap(),
+            "--lookup-draft",
+            "0",
+        ],
+        &state,
+    );
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(
+        v["lookup_draft"].as_u64(),
+        Some(0),
+        "an explicit 0 turns drafting off"
+    );
 }

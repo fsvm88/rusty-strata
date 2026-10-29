@@ -541,3 +541,12 @@ fn strata_spec_gumbel_takes_one_or_zero_and_nothing_else() {
         );
     }
 }
+
+// covers S13-R001
+#[test]
+fn model_mtp_is_a_text_key_for_the_draft_file() {
+    let c = strata_config::Config::from_toml("[model]\nmtp = \"/data/mtp-q2_0.gguf\"\n").unwrap();
+    assert_eq!(c.model.mtp.as_deref(), Some("/data/mtp-q2_0.gguf"));
+    let c = strata_config::Config::from_toml("").unwrap();
+    assert_eq!(c.model.mtp, None, "no draft file by default");
+}

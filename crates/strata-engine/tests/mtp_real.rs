@@ -6,8 +6,12 @@
 #![allow(missing_docs)]
 
 use std::path::{Path, PathBuf};
-use strata_engine::model4::Qwen4Exp;
+use std::time::Instant;
+use strata_engine::model::ModelError;
+use strata_engine::model4::{Checkpoint4, Qwen4Exp, SeqState4};
 use strata_engine::mtp::MtpDrafter;
+use strata_engine::sampler::SamplerParams;
+use strata_engine::speculate::{DecodeParams, Decoder, Drafter, LookupDrafter, decode};
 use strata_gguf::{GgmlType, GgufSet};
 
 const DEFAULT_MTP: &str = "/var/lib/strata/Strata-data/mtp/mtp-q2_0.gguf";
@@ -52,4 +56,135 @@ fn the_real_mtp_file_binds_against_the_swift_hparams() {
     assert!(cell.residual.iter().all(|v| v.is_finite()));
     assert!(cell.logits.iter().all(|v| v.is_finite()));
     assert_eq!(cell.logits.len(), main.hp.n_vocab);
+}
+
+/// The Swift pack behind the decode loop, with residuals reported on the traced calls (S06-R015/R016).
+struct Swift<'a, 'm> {
+    m: &'a Qwen4Exp<'m>,
+    st: SeqState4,
+}
+
+impl Decoder for Swift<'_, '_> {
+    type Checkpoint = Checkpoint4;
+    fn feed(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
+        self.m.forward_batch(&mut self.st, t)
+    }
+    fn feed_all(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
+        self.m.forward_batch_all(&mut self.st, t)
+    }
+    fn feed_traced(
+        &mut self,
+        t: &[u32],
+        all_rows: bool,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
+        let (logits, res) = if all_rows {
+            self.m.forward_batch_all_residuals(&mut self.st, t)?
+        } else {
+            self.m.forward_batch_residuals(&mut self.st, t)?
+        };
+        Ok((logits, Some(res)))
+    }
+    fn checkpoint(&self) -> Checkpoint4 {
+        self.st.checkpoint()
+    }
+    fn restore(&mut self, ck: &Checkpoint4) {
+        self.st.restore(ck);
+    }
+}
+
+/// Greedy decode of `max_new` tokens after `prompt`, plain (`mtp` None) or with the MTP drafter. Returns the tokens,
+/// the drafter's counters (MTP only) and the seconds taken.
+fn greedy_run(
+    m: &Qwen4Exp<'_>,
+    mtp: Option<&GgufSet>,
+    prompt: &[u32],
+    max_new: usize,
+    max_draft: usize,
+) -> (Vec<u32>, Option<strata_engine::mtp::MtpStats>, f64) {
+    let started = Instant::now();
+    let mut d = Swift {
+        m,
+        st: m.new_state(),
+    };
+    let (logits, rows) = m.forward_batch_residuals(&mut d.st, prompt).unwrap();
+    let mut mine = mtp.map(|set| MtpDrafter::load(set, m).unwrap());
+    if let Some(x) = mine.as_mut() {
+        x.observe_residuals(&rows);
+    }
+    let mut lookup = LookupDrafter::new(0);
+    let drafter: &mut dyn Drafter = match mine.as_mut() {
+        Some(x) => x,
+        None => &mut lookup,
+    };
+    let params = SamplerParams {
+        temperature: 0.0,
+        ..SamplerParams::default()
+    };
+    let mut out = Vec::new();
+    decode(
+        &mut d,
+        drafter,
+        prompt,
+        logits,
+        &DecodeParams {
+            sampling: &params,
+            stop: &[],
+            max_new,
+            max_draft,
+        },
+        &|| false,
+        &mut |t| out.push(t),
+    )
+    .unwrap();
+    (
+        out,
+        mine.map(|x| x.stats()),
+        started.elapsed().as_secs_f64(),
+    )
+}
+
+// covers S06-R016
+// covers S06-R019
+#[test]
+#[ignore = "needs the real MTP file and the Swift pack (68 GB: slow, first touch pages it in)"]
+fn greedy_text_with_the_real_draft_equals_plain_decoding() {
+    let mtp_path = path_or("STRATA_TEST_MTP", DEFAULT_MTP);
+    let swift_path = path_or("STRATA_TEST_SWIFT", DEFAULT_SWIFT);
+    if !Path::new(&mtp_path).exists() || !Path::new(&swift_path).exists() {
+        eprintln!(
+            "SKIP: {} or {} not present",
+            mtp_path.display(),
+            swift_path.display()
+        );
+        return;
+    }
+    // raw token ids (this test has no tokenizer): STRATA_TEST_PROMPT_IDS="1,2,3" overrides the default
+    let prompt: Vec<u32> = std::env::var("STRATA_TEST_PROMPT_IDS").map_or_else(
+        |_| vec![760, 3253, 1196, 760, 3253],
+        |v| {
+            v.split(',')
+                .map(|t| t.trim().parse().expect("a token id"))
+                .collect()
+        },
+    );
+    let max_new = 8;
+    let main_set = GgufSet::open(&swift_path).expect("open the Swift pack");
+    let main = Qwen4Exp::load(&main_set).expect("the Swift pack loads as qwen4exp");
+    let mtp_set = GgufSet::open(&mtp_path).expect("open the draft file");
+    let (plain, _, t_plain) = greedy_run(&main, None, &prompt, max_new, 0);
+    let (drafted, stats, t_mtp) = greedy_run(&main, Some(&mtp_set), &prompt, max_new, 3);
+    let stats = stats.expect("the MTP drafter ran");
+    eprintln!(
+        "real MTP, greedy, prompt {prompt:?}, {max_new} tokens: plain {plain:?} ({t_plain:.1} s), \
+         MTP {drafted:?} ({t_mtp:.1} s); rounds {}, proposed {}, accepted {}",
+        stats.rounds, stats.proposed, stats.accepted
+    );
+    assert_eq!(
+        drafted, plain,
+        "the draft source never changes greedy text (S06-R001)"
+    );
+    assert!(
+        stats.proposed > 0,
+        "the drafter must have proposed (non-vacuous)"
+    );
 }

@@ -1,9 +1,12 @@
 //! The MTP draft layer of `qwen4exp` (spec S06-R010..R014): a one-layer head that predicts the token two positions
 //! ahead from the main model's residual streams, with its own dense KV cache.
 //!
-//! This module is the binder ([`MtpWeights::bind`]) and one cell ([`MtpDrafter::cell`]), plus the front-only catch-up
-//! ([`MtpDrafter::front`]) and rollback ([`MtpDrafter::truncate`]). The draft rounds (S06-R014) and the wiring into
-//! the decoder (S06-R016) are not here yet. Drafts only: nothing in this module changes what a verified decode emits.
+//! The MTP draft layer: the binder ([`MtpWeights::bind`]), one cell ([`MtpDrafter::cell`]), the front-only catch-up
+//! ([`MtpDrafter::front`]), rollback ([`MtpDrafter::truncate`]), and the draft round of S06-R014 as a [`Drafter`]
+//! ([`MtpDrafter::propose`]). Drafts only: nothing here changes what a verified decode emits (S06-R001); a wrong MTP is
+//! slow, not wrong.
+
+use std::collections::VecDeque;
 
 use strata_gguf::{GgufSet, dequantize_row};
 
@@ -14,6 +17,7 @@ use crate::model4::{Hc, Hp4, Qwen4Exp};
 use crate::moe::{MoeWeights, moe_forward};
 use crate::ops::rms_norm_weighted;
 use crate::rope::rope_text;
+use crate::speculate::Drafter;
 
 /// Draft-only options. None of them can change the output of a verified decode (S06-R001).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -172,16 +176,94 @@ pub struct MtpCell {
     pub logits: Vec<f32>,
 }
 
+/// Counters of the draft rounds, for diagnostics and tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MtpStats {
+    /// Verify windows reported through [`Drafter::on_round`].
+    pub rounds: usize,
+    /// Drafts returned by [`Drafter::propose`], before the decode loop cuts them to the tokens still wanted.
+    pub proposed: usize,
+    /// Drafts the decode loop kept (the sum of the `accepted` arguments of `on_round`).
+    pub accepted: usize,
+}
+
 /// The draft layer bound to a loaded main model, with its KV cache of one cell per position.
 ///
 /// Cell `c` pairs the main residual `R_c` with the token at `c + 1` and has RoPE position `c` (S06-R014). Cells are
 /// appended strictly in order: a cell at position `p` needs exactly `p` cells before it.
+///
+/// As a [`Drafter`] (S06-R016) it keeps the committed tokens and the residual rows the decode loop reports, and in
+/// [`Drafter::propose`] it brings the cache up to the committed context, computes the draft chain, and drops the
+/// chain's cells again, so the cache only ever holds cells whose inputs were committed (S06-R017). A gap between the
+/// tokens and the residual rows (a decoder that returns no residuals, or any model error) turns the drafter off for
+/// good: it then proposes nothing and asks for no residuals.
 pub struct MtpDrafter<'m, 'a> {
     main: &'m Qwen4Exp<'a>,
     w: MtpWeights<'a>,
     opts: MtpOptions,
     cache: KvCache,
     cells: usize,
+    /// Committed tokens, in order (fed through [`Drafter::observe`]).
+    tokens: Vec<u32>,
+    /// Residual rows reported but not yet in the cache; the first one is the row of position `cells`.
+    pending: VecDeque<Vec<f32>>,
+    broken: bool,
+    stats: MtpStats,
+}
+
+/// Index of the largest value; the lowest index wins a tie (S06-R014, `[UNVERIFIED]` against upstream's kernel).
+fn argmax(v: &[f32]) -> u32 {
+    let mut best = 0;
+    for (i, &x) in v.iter().enumerate() {
+        if x > v[best] {
+            best = i;
+        }
+    }
+    best as u32
+}
+
+impl Drafter for MtpDrafter<'_, '_> {
+    fn observe(&mut self, token: u32) {
+        self.tokens.push(token);
+    }
+
+    fn propose(&mut self, max_draft: usize) -> Vec<u32> {
+        if self.broken || max_draft == 0 {
+            return Vec::new();
+        }
+        match self.round(max_draft) {
+            Ok(drafts) => {
+                self.stats.proposed += drafts.len();
+                drafts
+            }
+            Err(_) => {
+                self.broken = true;
+                Vec::new()
+            }
+        }
+    }
+
+    fn on_round(&mut self, accepted: usize, _committed: &[u32]) {
+        self.stats.rounds += 1;
+        self.stats.accepted += accepted;
+    }
+
+    fn wants_residuals(&self) -> bool {
+        !self.broken
+    }
+
+    fn observe_residuals(&mut self, rows: &[f32]) {
+        let len = self.row_len();
+        if self.broken {
+            return;
+        }
+        if rows.is_empty() || !rows.len().is_multiple_of(len) {
+            self.broken = true;
+            return;
+        }
+        self.pending
+            .extend(rows.chunks_exact(len).map(<[f32]>::to_vec));
+    }
 }
 
 impl<'m, 'a> MtpDrafter<'m, 'a> {
@@ -197,7 +279,30 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
             opts: MtpOptions::default(),
             cache: KvCache::new(KvFormat::F32),
             cells: 0,
+            tokens: Vec::new(),
+            pending: VecDeque::new(),
+            broken: false,
+            stats: MtpStats::default(),
         })
+    }
+
+    /// Counters of the draft rounds so far.
+    #[must_use]
+    pub fn stats(&self) -> MtpStats {
+        self.stats
+    }
+
+    /// Whether the drafter is still proposing (false after a gap or a model error, for the rest of the request).
+    #[must_use]
+    pub fn active(&self) -> bool {
+        !self.broken
+    }
+
+    /// The stored K and V of every cell, as f32 (diagnostics: S06-R017 compares them bit for bit).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn cache_values(&self) -> (Vec<f32>, Vec<f32>) {
+        (self.cache.k.to_f32(), self.cache.v.to_f32())
     }
 
     /// Replaces the draft-only options.
@@ -279,6 +384,58 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
     /// Stored values per cell on each side of the cache.
     fn kv_width(&self) -> usize {
         self.main.hp.head_dim * self.main.hp.n_head_kv
+    }
+
+    /// Residual values per position (`HC * E`).
+    #[must_use]
+    pub fn row_len(&self) -> usize {
+        self.main.hp.hc * self.main.hp.n_embd
+    }
+
+    fn take_row(&mut self) -> Result<Vec<f32>, ModelError> {
+        self.pending.pop_front().ok_or_else(|| {
+            ModelError::Mtp(
+                "no residual row for the next cell (the decode loop reported too few)".into(),
+            )
+        })
+    }
+
+    /// One draft round (S06-R014) over the committed context: `tokens` ends with the token about to be sampled
+    /// (`next`, at position `n - 1`). Residual rows for positions `0..n-1` are pending or already cached.
+    fn round(&mut self, max_draft: usize) -> Result<Vec<u32>, ModelError> {
+        let n = self.tokens.len();
+        if n < 2 {
+            return Ok(Vec::new());
+        }
+        if self.cells + self.pending.len() != n - 1 {
+            return Err(ModelError::Mtp(format!(
+                "{} cells and {} residual rows for {n} committed tokens (rows must cover positions 0..{})",
+                self.cells,
+                self.pending.len(),
+                n - 1
+            )));
+        }
+        // front-only catch-up of positions below n - 2: their inputs (row, token) are committed (S06-R014 step 2)
+        while self.cells + 2 < n {
+            let row = self.take_row()?;
+            let next = self.tokens[self.cells + 1];
+            self.front(self.cells as u32, &row, next)?;
+        }
+        // full cell at n - 2: the real residual and the token at n - 1; its output is draft 0 (step 3)
+        let row = self.take_row()?;
+        let first = self.cell(self.cells as u32, &row, self.tokens[n - 1])?;
+        let mut drafts = vec![argmax(&first.logits)];
+        let mut carry = first.residual;
+        // chain (step 4): each cell takes the previous layer output and the previous draft
+        while drafts.len() < max_draft {
+            let token = drafts[drafts.len() - 1];
+            let out = self.cell(self.cells as u32, &carry, token)?;
+            drafts.push(argmax(&out.logits));
+            carry = out.residual;
+        }
+        // the chain's cells were computed from draft tokens: drop them (S06-R017)
+        self.truncate(n - 1);
+        Ok(drafts)
     }
 
     /// Cell input `R'` (S06-R012): `R'_c = fc_hidden(hn_c) + fc_embedding(en)` for every stream `c`.

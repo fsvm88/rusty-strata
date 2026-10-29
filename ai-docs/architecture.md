@@ -24,7 +24,7 @@ Cargo workspace, crates added only when a phase touches them (no empty crates):
 
 - `strata-gguf`: GGUF reader, tensor views, quant block layouts, dequant reference (CPU, scalar then SIMD)
 - `strata-tok`: tokenizer + chat template (minijinja)
-- `strata-engine`: model graph, KV/DeltaNet state, expert cache, sampling, MTP verify; backend trait
+- `strata-engine`: model graph, KV/DeltaNet state, expert cache, sampling, MTP draft layer (`mtp`, the `Drafter` for speculative decoding); backend trait
 - `strata-backend-cpu`, `strata-backend-hip` (FFI to HIP runtime): kernels behind the backend trait
 - `strata-server`: axum, OpenAI + Anthropic + Responses APIs, SSE, slots, Prometheus
 - `strata-cli`: launch/status/stop/connect, later TUI (ratatui)

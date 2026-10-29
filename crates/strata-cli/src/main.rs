@@ -9,6 +9,9 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use strata_engine::sampler::SamplerParams;
 
+/// Longest MTP draft when `--mtp` is given without a draft length (spec S06-R016).
+const DEFAULT_MTP_DRAFT: usize = 3;
+
 #[derive(Parser)]
 #[command(
     name = "strata",
@@ -46,9 +49,13 @@ enum Cmd {
         #[arg(long, env = "STRATA_API_KEY")]
         api_key: Option<String>,
         /// Longest prompt-lookup draft verified per step (0 = off). Same text, fewer passes when the answer repeats
-        /// the prompt.
+        /// the prompt. With `--mtp` it is the longest MTP draft instead (default 3).
         #[arg(long)]
         lookup_draft: Option<usize>,
+        /// MTP draft layer file (`mtp-q2_0.gguf`, qwen4exp models): drafts from the layer instead of prompt lookup.
+        /// Same text; speed differs. Also `model.mtp` in the config.
+        #[arg(long, value_name = "PATH")]
+        mtp: Option<PathBuf>,
         /// KV cache precision: f32 (default), f16, int8, q4_0 or k8v4 (smaller cache, slightly different numerics).
         #[arg(long)]
         kv: Option<String>,
@@ -165,7 +172,7 @@ struct LaunchArgs {
     /// Requests served at once. This build runs one at a time, so only 1 is accepted.
     #[arg(long, default_value_t = 1)]
     parallel: u32,
-    /// MTP draft layer (`off`; `on` is refused until the layer is implemented).
+    /// MTP draft layer file (qwen4exp models), or `off`. The layer then drafts instead of prompt lookup.
     #[arg(long, default_value = "off")]
     mtp: String,
     /// `local` (default: this computer) or `lan` (the network; generates an API key).
@@ -352,6 +359,7 @@ fn main() -> ExitCode {
             kv,
             prefill,
             lookup_draft,
+            mtp,
             gumbel,
             sets,
         } => serve(
@@ -365,6 +373,7 @@ fn main() -> ExitCode {
             kv.as_deref(),
             prefill.as_deref(),
             lookup_draft,
+            mtp,
             gumbel,
             &sets,
         ),
@@ -638,19 +647,23 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
             a.parallel
         )));
     }
-    match a.mtp.as_str() {
-        "off" => {}
-        "on" => {
-            return Err(CliError::Usage(
-                "--mtp on: the MTP draft layer is not implemented (S06-R010); use --mtp off, or --lookup-draft N for prompt-lookup drafts".into(),
-            ));
-        }
+    let mtp_path: Option<PathBuf> = match a.mtp.as_str() {
+        "off" => None,
         other => {
-            return Err(CliError::Usage(format!(
-                "--mtp {other}: expected on or off"
-            )));
+            let path = PathBuf::from(other);
+            if !path.is_file() {
+                return Err(CliError::Usage(format!(
+                    "--mtp {other}: no such file (give the path of the MTP draft file, or off)"
+                )));
+            }
+            Some(path)
         }
-    }
+    };
+    let draft_len = a.lookup_draft.unwrap_or(if mtp_path.is_some() {
+        DEFAULT_MTP_DRAFT
+    } else {
+        0
+    });
     let context = match &a.context {
         Some(c) => strata_cli::launch::parse_context(c).map_err(CliError::Usage)?,
         None => pv.and_then(|p| p.context).unwrap_or(8192),
@@ -768,19 +781,20 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         };
         say(
             format!(
-                "model {}\ncontext {}\nkv {}\nprefill {}\nlookup draft {}\ngumbel {}\nparallel 1\nengine cpu (all layers on the CPU)\naccess {} ({}:{})\napi key {}\nwould: {what}\nnothing is downloaded",
+                "model {}\ncontext {}\nkv {}\nprefill {}\ndraft {} up to {draft_len} tokens\nmtp {}\ngumbel {}\nparallel 1\nengine cpu (all layers on the CPU)\naccess {} ({}:{})\napi key {}\nwould: {what}\nnothing is downloaded",
                 model.display(),
                 context,
                 a.kv.as_deref().unwrap_or("f32"),
                 a.prefill.as_deref().unwrap_or("auto"),
-                a.lookup_draft.unwrap_or(0),
+                if mtp_path.is_some() { "mtp" } else { "lookup" },
+                a.mtp,
                 if a.gumbel { "on" } else { "off" },
                 access.name(),
                 net.host,
                 port,
                 if net.api_key.is_some() { "yes" } else { "no" }
             ),
-            serde_json::json!({"ok": true, "model": model, "context": context, "kv": a.kv.as_deref().unwrap_or("f32"), "prefill": a.prefill.as_deref().unwrap_or("auto"), "lookup_draft": a.lookup_draft.unwrap_or(0), "gumbel": a.gumbel, "parallel": 1, "engine": "cpu", "access": access.name(), "host": net.host, "port": port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
+            serde_json::json!({"ok": true, "model": model, "context": context, "kv": a.kv.as_deref().unwrap_or("f32"), "prefill": a.prefill.as_deref().unwrap_or("auto"), "lookup_draft": draft_len, "draft_source": if mtp_path.is_some() { "mtp" } else { "lookup" }, "mtp": a.mtp, "gumbel": a.gumbel, "parallel": 1, "engine": "cpu", "access": access.name(), "host": net.host, "port": port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
         );
         return Ok(());
     }
@@ -824,6 +838,9 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     }
     if let Some(n) = a.lookup_draft {
         cmd.arg("--lookup-draft").arg(n.to_string());
+    }
+    if let Some(p) = &mtp_path {
+        cmd.arg("--mtp").arg(p);
     }
     if a.gumbel {
         cmd.arg("--gumbel");
@@ -1280,6 +1297,7 @@ fn serve(
     kv: Option<&str>,
     prefill: Option<&str>,
     lookup_draft: Option<usize>,
+    mtp: Option<PathBuf>,
     gumbel: bool,
     sets: &[String],
 ) -> Result<(), CliError> {
@@ -1358,16 +1376,22 @@ fn serve(
             None => cfg.is_some_and(|c| c.sampling.gumbel),
         }
     };
-    let engine = strata_server::cpu::CpuEngine::open_lazy(path, &name, context)?
+    let mtp = mtp.or_else(|| cfg.and_then(|c| c.model.mtp.clone()).map(PathBuf::from));
+    // the draft length: the flag, else the config, else 3 with an MTP file and 0 (off) without one
+    let draft_len = lookup_draft
+        .or_else(|| cfg.and_then(|c| c.model.lookup_draft).map(|n| n as usize))
+        .unwrap_or(if mtp.is_some() { DEFAULT_MTP_DRAFT } else { 0 });
+    let mut engine = strata_server::cpu::CpuEngine::open_lazy(path, &name, context)?
         .with_before_load(hook)
         .with_kv(kv)
         .with_prefill(prefill)
-        .with_speculation(
-            lookup_draft
-                .or_else(|| cfg.and_then(|c| c.model.lookup_draft).map(|n| n as usize))
-                .unwrap_or(0),
-        )
+        .with_speculation(draft_len)
         .with_gumbel(gumbel);
+    if let Some(p) = &mtp {
+        engine = engine
+            .with_mtp(p)
+            .map_err(|e| CliError::Engine(e.to_string()))?;
+    }
     if !lazy {
         strata_server::engine::Engine::load(&engine)
             .map_err(|e| CliError::Engine(e.to_string()))?;

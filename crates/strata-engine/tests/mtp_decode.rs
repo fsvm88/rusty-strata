@@ -1,0 +1,438 @@
+//! The MTP drafter through the generic decode loop (spec S06-R016) and its cache after rounds and rollbacks (S06-R017),
+//! on the tiny qwen4exp fixture with a synthetic MTP file (random F32 weights).
+//!
+//! The synthetic weights give almost no accepted drafts, so the forced test replaces every second draft of the MTP
+//! drafter's proposal with a known wrong token and every other one with the true continuation. The MTP drafter still
+//! builds and trims its own cache on every call; only the drafts the decode loop sees are chosen.
+#![allow(missing_docs)]
+mod common;
+
+use common::{MtpFixture, N_VOCAB, tiny_mtp_file, tiny_qwen4_file};
+use strata_engine::model::ModelError;
+use strata_engine::model4::{Checkpoint4, Qwen4Exp, SeqState4};
+use strata_engine::mtp::{MtpDrafter, MtpStats};
+use strata_engine::sampler::SamplerParams;
+use strata_engine::speculate::{DecodeParams, Decoder, Drafter, LookupDrafter, decode};
+use strata_gguf::GgufSet;
+
+/// The tiny model behind the decode loop. Residuals are reported by the traced calls.
+struct Run<'a, 'm> {
+    m: &'a Qwen4Exp<'m>,
+    st: SeqState4,
+}
+
+impl Decoder for Run<'_, '_> {
+    type Checkpoint = Checkpoint4;
+    fn feed(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
+        self.m.forward_batch(&mut self.st, t)
+    }
+    fn feed_all(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
+        self.m.forward_batch_all(&mut self.st, t)
+    }
+    fn feed_traced(
+        &mut self,
+        t: &[u32],
+        all_rows: bool,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
+        let (logits, res) = if all_rows {
+            self.m.forward_batch_all_residuals(&mut self.st, t)?
+        } else {
+            self.m.forward_batch_residuals(&mut self.st, t)?
+        };
+        Ok((logits, Some(res)))
+    }
+    fn checkpoint(&self) -> Checkpoint4 {
+        self.st.checkpoint()
+    }
+    fn restore(&mut self, ck: &Checkpoint4) {
+        self.st.restore(ck);
+    }
+}
+
+/// A decoder with no residuals: the default `feed_traced` (S06-R016: the MTP drafter then proposes nothing).
+struct NoResiduals<'a, 'm> {
+    m: &'a Qwen4Exp<'m>,
+    st: SeqState4,
+}
+
+impl Decoder for NoResiduals<'_, '_> {
+    type Checkpoint = Checkpoint4;
+    fn feed(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
+        self.m.forward_batch(&mut self.st, t)
+    }
+    fn feed_all(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
+        self.m.forward_batch_all(&mut self.st, t)
+    }
+    fn checkpoint(&self) -> Checkpoint4 {
+        self.st.checkpoint()
+    }
+    fn restore(&mut self, ck: &Checkpoint4) {
+        self.st.restore(ck);
+    }
+}
+
+/// Runs `f` with the tiny model and a synthetic MTP file bound to it; removes both files afterwards.
+fn with_pair<T>(tag: &str, fx: &MtpFixture, f: impl FnOnce(&Qwen4Exp<'_>, &GgufSet) -> T) -> T {
+    let main_path = tiny_qwen4_file(tag, 23);
+    let mtp_path = tiny_mtp_file(tag, 23, fx);
+    let main_set = GgufSet::open(&main_path).unwrap();
+    let mtp_set = GgufSet::open(&mtp_path).unwrap();
+    let m = Qwen4Exp::load(&main_set).unwrap();
+    let out = f(&m, &mtp_set);
+    let _ = std::fs::remove_file(&main_path);
+    let _ = std::fs::remove_file(&mtp_path);
+    out
+}
+
+/// What one decode run produced, and the MTP drafter's state at its end.
+#[derive(Debug)]
+struct Outcome {
+    tokens: Vec<u32>,
+    stats: Option<MtpStats>,
+    cells: usize,
+    cache: Option<(Vec<f32>, Vec<f32>)>,
+}
+
+fn outcome(tokens: Vec<u32>, mtp: Option<&MtpDrafter<'_, '_>>) -> Outcome {
+    Outcome {
+        tokens,
+        stats: mtp.map(MtpDrafter::stats),
+        cells: mtp.map_or(0, MtpDrafter::cells),
+        cache: mtp.map(MtpDrafter::cache_values),
+    }
+}
+
+/// Decodes like the server does: the prompt is fed with its residual rows, which go to the MTP drafter when there is
+/// one. Without `mtp` it is plain decoding (the lookup drafter with `max_draft` 0, which is never called).
+fn decode_run(
+    m: &Qwen4Exp<'_>,
+    mtp: Option<&GgufSet>,
+    prompt: &[u32],
+    sampling: &SamplerParams,
+    max_new: usize,
+    max_draft: usize,
+) -> Outcome {
+    let mut d = Run {
+        m,
+        st: m.new_state(),
+    };
+    let (logits, rows) = m.forward_batch_residuals(&mut d.st, prompt).unwrap();
+    let mut mine = mtp.map(|set| MtpDrafter::load(set, m).unwrap());
+    if let Some(x) = mine.as_mut() {
+        x.observe_residuals(&rows);
+    }
+    let mut lookup = LookupDrafter::new(max_draft);
+    let drafter: &mut dyn Drafter = match mine.as_mut() {
+        Some(x) => x,
+        None => &mut lookup,
+    };
+    let mut tokens = Vec::new();
+    decode(
+        &mut d,
+        drafter,
+        prompt,
+        logits,
+        &DecodeParams {
+            sampling,
+            stop: &[],
+            max_new,
+            max_draft,
+        },
+        &|| false,
+        &mut |t| tokens.push(t),
+    )
+    .unwrap();
+    outcome(tokens, mine.as_ref())
+}
+
+/// The MTP drafter with the drafts the decode loop sees replaced (see the module comment). `truth` is the plain
+/// decoding output; the drafter's own proposal is still made, so its cache follows the real rounds.
+struct Forced<'d, 'm, 'a> {
+    inner: &'d mut MtpDrafter<'m, 'a>,
+    truth: Vec<u32>,
+    prompt_len: usize,
+    seen: usize,
+}
+
+impl Drafter for Forced<'_, '_, '_> {
+    fn observe(&mut self, token: u32) {
+        self.seen += 1;
+        self.inner.observe(token);
+    }
+    fn propose(&mut self, max_draft: usize) -> Vec<u32> {
+        let mut drafts = self.inner.propose(max_draft);
+        let start = self.seen - self.prompt_len;
+        for (i, d) in drafts.iter_mut().enumerate() {
+            let Some(&t) = self.truth.get(start + i) else {
+                continue;
+            };
+            *d = if i % 2 == 0 {
+                t
+            } else {
+                (t + 1) % N_VOCAB as u32
+            };
+        }
+        drafts
+    }
+    fn on_round(&mut self, accepted: usize, committed: &[u32]) {
+        self.inner.on_round(accepted, committed);
+    }
+    fn wants_residuals(&self) -> bool {
+        self.inner.wants_residuals()
+    }
+    fn observe_residuals(&mut self, rows: &[f32]) {
+        self.inner.observe_residuals(rows);
+    }
+}
+
+/// As [`decode_run`] with the forced drafts of [`Forced`]. `truth` must be the plain output for the same settings.
+fn decode_forced(
+    m: &Qwen4Exp<'_>,
+    mtp: &GgufSet,
+    prompt: &[u32],
+    sampling: &SamplerParams,
+    max_new: usize,
+    max_draft: usize,
+    truth: &[u32],
+) -> Outcome {
+    let mut d = Run {
+        m,
+        st: m.new_state(),
+    };
+    let (logits, rows) = m.forward_batch_residuals(&mut d.st, prompt).unwrap();
+    let mut inner = MtpDrafter::load(mtp, m).unwrap();
+    inner.observe_residuals(&rows);
+    let mut forced = Forced {
+        inner: &mut inner,
+        truth: truth.to_vec(),
+        prompt_len: prompt.len(),
+        seen: 0,
+    };
+    let mut tokens = Vec::new();
+    decode(
+        &mut d,
+        &mut forced,
+        prompt,
+        logits,
+        &DecodeParams {
+            sampling,
+            stop: &[],
+            max_new,
+            max_draft,
+        },
+        &|| false,
+        &mut |t| tokens.push(t),
+    )
+    .unwrap();
+    outcome(tokens, Some(&inner))
+}
+
+/// The cache a drafter builds from the committed sequence alone: reference residual rows from one forward pass over
+/// `full`, the first `cells + 1` tokens observed, one proposal to bring the cache to `cells` cells.
+fn fresh_cache(
+    m: &Qwen4Exp<'_>,
+    mtp: &GgufSet,
+    full: &[u32],
+    cells: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut st = m.new_state();
+    let (_, rows) = m.forward_batch_all_residuals(&mut st, full).unwrap();
+    let mut fresh = MtpDrafter::load(mtp, m).unwrap();
+    let row_len = fresh.row_len();
+    for &t in &full[..=cells] {
+        fresh.observe(t);
+    }
+    fresh.observe_residuals(&rows[..cells * row_len]);
+    let _ = fresh.propose(1);
+    assert!(fresh.active(), "the reference drafter must not break");
+    assert_eq!(fresh.cells(), cells);
+    fresh.cache_values()
+}
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+fn prompts() -> Vec<Vec<u32>> {
+    vec![
+        vec![5, 17, 3, 90, 41, 41, 8, 63, 2],
+        vec![1, 2, 3, 1, 2, 3, 1, 2, 3, 1],
+        vec![33],
+        (0..20u32).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect(),
+    ]
+}
+
+fn greedy() -> SamplerParams {
+    SamplerParams {
+        temperature: 0.0,
+        ..SamplerParams::default()
+    }
+}
+
+fn sampled(seed: u64) -> SamplerParams {
+    SamplerParams {
+        temperature: 0.9,
+        top_k: 20,
+        top_p: 0.95,
+        seed,
+        ..SamplerParams::default()
+    }
+}
+
+// covers S06-R016
+#[test]
+fn mtp_drafts_never_change_greedy_output() {
+    with_pair("inv-greedy", &MtpFixture::default(), |m, mtp| {
+        for prompt in prompts() {
+            let plain = decode_run(m, None, &prompt, &greedy(), 24, 0).tokens;
+            assert_eq!(plain.len(), 24, "the plain run emits the whole budget");
+            for max_draft in [1, 2, 4] {
+                let got = decode_run(m, Some(mtp), &prompt, &greedy(), 24, max_draft);
+                assert_eq!(
+                    got.tokens, plain,
+                    "prompt {prompt:?}, max_draft {max_draft}"
+                );
+                let stats = got.stats.unwrap();
+                assert!(
+                    stats.proposed > 0 && stats.rounds > 0,
+                    "the drafter must have proposed (non-vacuous): {stats:?}"
+                );
+                assert!(stats.accepted <= stats.proposed);
+            }
+        }
+    });
+}
+
+// covers S06-R016
+#[test]
+fn mtp_drafts_never_change_seeded_sampled_output() {
+    with_pair("inv-sampled", &MtpFixture::default(), |m, mtp| {
+        for prompt in prompts() {
+            for seed in [1, 42, 977] {
+                let plain = decode_run(m, None, &prompt, &sampled(seed), 24, 0).tokens;
+                for max_draft in [1, 3] {
+                    let got = decode_run(m, Some(mtp), &prompt, &sampled(seed), 24, max_draft);
+                    assert_eq!(
+                        got.tokens, plain,
+                        "prompt {prompt:?}, seed {seed}, max_draft {max_draft}"
+                    );
+                    assert!(got.stats.unwrap().proposed > 0);
+                }
+            }
+        }
+    });
+}
+
+// covers S06-R016
+#[test]
+fn forced_mixed_acceptance_never_changes_greedy_or_sampled_output() {
+    with_pair("inv-forced", &MtpFixture::default(), |m, mtp| {
+        for prompt in prompts() {
+            for params in [greedy(), sampled(7)] {
+                let plain = decode_run(m, None, &prompt, &params, 24, 0).tokens;
+                for max_draft in [2, 3, 5] {
+                    let got = decode_forced(m, mtp, &prompt, &params, 24, max_draft, &plain);
+                    assert_eq!(
+                        got.tokens, plain,
+                        "prompt {prompt:?}, max_draft {max_draft}"
+                    );
+                    let stats = got.stats.unwrap();
+                    assert!(
+                        stats.accepted > 0 && stats.accepted < stats.proposed,
+                        "the forced drafts must give both kinds of round: {stats:?}"
+                    );
+                }
+            }
+        }
+    });
+}
+
+// covers S06-R016
+#[test]
+fn a_decoder_without_residuals_gets_no_drafts_and_the_same_output() {
+    with_pair("no-res", &MtpFixture::default(), |m, mtp| {
+        let prompt = prompts().remove(0);
+        let plain = decode_run(m, None, &prompt, &greedy(), 12, 0).tokens;
+        let mut d = NoResiduals {
+            m,
+            st: m.new_state(),
+        };
+        let (logits, _) = m.forward_batch_residuals(&mut d.st, &prompt).unwrap();
+        let mut drafter = MtpDrafter::load(mtp, m).unwrap();
+        let mut got = Vec::new();
+        decode(
+            &mut d,
+            &mut drafter,
+            &prompt,
+            logits,
+            &DecodeParams {
+                sampling: &greedy(),
+                stop: &[],
+                max_new: 12,
+                max_draft: 3,
+            },
+            &|| false,
+            &mut |t| got.push(t),
+        )
+        .unwrap();
+        assert_eq!(got, plain);
+        assert_eq!(drafter.stats().proposed, 0, "no residuals, no drafts");
+        assert!(!drafter.active(), "the gap turns the drafter off");
+        assert!(!drafter.wants_residuals());
+    });
+}
+
+// covers S06-R017
+#[test]
+fn the_cache_after_random_rounds_equals_a_fresh_build() {
+    with_pair("r017-rand", &MtpFixture::default(), |m, mtp| {
+        for prompt in prompts() {
+            for params in [greedy(), sampled(3)] {
+                let got = decode_run(m, Some(mtp), &prompt, &params, 20, 3);
+                let full = [prompt.clone(), got.tokens.clone()].concat();
+                let (k, v) = got.cache.clone().unwrap();
+                let (rk, rv) = fresh_cache(m, mtp, &full, got.cells);
+                assert_eq!(bits(&k), bits(&rk), "K of {} cells", got.cells);
+                assert_eq!(bits(&v), bits(&rv), "V of {} cells", got.cells);
+            }
+        }
+    });
+}
+
+// covers S06-R017
+#[test]
+fn the_cache_after_forced_accept_and_reject_rounds_equals_a_fresh_build() {
+    with_pair("r017-forced", &MtpFixture::default(), |m, mtp| {
+        for prompt in prompts() {
+            let plain = decode_run(m, None, &prompt, &greedy(), 20, 0).tokens;
+            let got = decode_forced(m, mtp, &prompt, &greedy(), 20, 3, &plain);
+            let full = [prompt.clone(), got.tokens.clone()].concat();
+            let (k, v) = got.cache.clone().unwrap();
+            let (rk, rv) = fresh_cache(m, mtp, &full, got.cells);
+            assert_eq!(bits(&k), bits(&rk), "K of {} cells", got.cells);
+            assert_eq!(bits(&v), bits(&rv), "V of {} cells", got.cells);
+        }
+    });
+}
+
+/// Acceptance on the synthetic random MTP weights (no claim about the real file): printed, not asserted beyond the
+/// counters being consistent.
+#[test]
+fn acceptance_counters_are_consistent_on_the_random_fixture() {
+    with_pair("acc", &MtpFixture::default(), |m, mtp| {
+        let (mut proposed, mut accepted, mut rounds) = (0, 0, 0);
+        for prompt in prompts() {
+            let s = decode_run(m, Some(mtp), &prompt, &greedy(), 24, 3)
+                .stats
+                .unwrap();
+            assert!(s.accepted <= s.proposed, "{s:?}");
+            proposed += s.proposed;
+            accepted += s.accepted;
+            rounds += s.rounds;
+        }
+        eprintln!(
+            "synthetic MTP fixture, greedy, 4 prompts x 24 tokens, max_draft 3: rounds {rounds}, proposed {proposed}, accepted {accepted}"
+        );
+        assert!(rounds > 0 && proposed > 0);
+    });
+}

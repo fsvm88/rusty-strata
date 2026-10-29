@@ -36,15 +36,20 @@ fn q8_bytes(r: &mut Rng, n_elems: usize) -> Vec<u8> {
 }
 
 pub fn tiny_model_bytes(seed: u64, quantised: bool) -> Vec<u8> {
-    tiny_model_impl(seed, quantised, None)
+    tiny_model_impl(seed, quantised, None, &[])
 }
 
 /// As [`tiny_model_bytes`] with a NaN planted in the first value of the (f32) tensor `poison`.
 pub fn tiny_model_poisoned(seed: u64, poison: &str) -> Vec<u8> {
-    tiny_model_impl(seed, false, Some(poison))
+    tiny_model_impl(seed, false, Some(poison), &[])
 }
 
-fn tiny_model_impl(seed: u64, quantised: bool, poison: Option<&str>) -> Vec<u8> {
+fn tiny_model_impl(
+    seed: u64,
+    quantised: bool,
+    poison: Option<&str>,
+    extra: &[(&str, Value)],
+) -> Vec<u8> {
     let mut r = Rng(seed | 1);
     let kv = |k: &str, v: Value| (k.to_owned(), v);
     let mut meta = vec![
@@ -74,6 +79,16 @@ fn tiny_model_impl(seed: u64, quantised: bool, poison: Option<&str>) -> Vec<u8> 
         kv("qwen35moe.ssm.time_step_rank", Value::U32(4)),
         kv("qwen35moe.ssm.inner_size", Value::U32(64)),
     ];
+    for (k, v) in extra {
+        // `tokenizer.*` keys are not architecture-prefixed (as in tiny_qwen4_impl); others are qwen35moe keys
+        let key = if k.starts_with("tokenizer.") {
+            (*k).to_owned()
+        } else {
+            format!("qwen35moe.{k}")
+        };
+        meta.retain(|(have, _)| have != &key);
+        meta.push((key, v.clone()));
+    }
     meta.sort_by(|a, b| a.0.cmp(&b.0));
     let mut ts: Vec<TensorSpec> = Vec::new();
     let mut add = |name: String, dims: &[u64], big: bool, r: &mut Rng, scale: f32, offset: f32| {
@@ -195,6 +210,12 @@ fn tiny_model_impl(seed: u64, quantised: bool, poison: Option<&str>) -> Vec<u8> 
 }
 
 /// Writes the tiny model to a temp file and returns its path (callers delete it).
+/// As [`tiny_model_bytes`] (unquantised), with `extra` metadata keys added or replacing the defaults (`tokenizer.*`
+/// keys as they are; other keys get the `qwen35moe.` prefix).
+pub fn tiny_model_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
+    tiny_model_impl(seed, false, None, extra)
+}
+
 pub fn tiny_model_file(tag: &str, seed: u64, quantised: bool) -> PathBuf {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

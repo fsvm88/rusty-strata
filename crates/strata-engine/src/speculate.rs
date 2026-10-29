@@ -117,6 +117,21 @@ pub trait Drafter {
     fn on_round(&mut self, accepted: usize, committed: &[u32]) {
         let _ = (accepted, committed);
     }
+
+    /// Whether this drafter needs the main model's residual rows (S06-R015/R016). When true, the decode loop feeds
+    /// through [`Decoder::feed_traced`] and reports every committed position's row through
+    /// [`observe_residuals`](Drafter::observe_residuals). False (the default) means the decode loop calls only
+    /// `feed` and `feed_all`, exactly as before.
+    fn wants_residuals(&self) -> bool {
+        false
+    }
+
+    /// Residual rows (`HC * E` values each, in feeding order) of the positions the decode loop has just committed
+    /// or fed. Called only when [`wants_residuals`](Drafter::wants_residuals) is true and the decoder returned them.
+    /// Rows of rejected drafts are never reported.
+    fn observe_residuals(&mut self, rows: &[f32]) {
+        let _ = rows;
+    }
 }
 
 /// What the decode loop needs from a model run: feed tokens, and go back to an earlier point.
@@ -133,6 +148,26 @@ pub trait Decoder {
     /// # Errors
     /// The model's error.
     fn feed_all(&mut self, tokens: &[u32]) -> Result<Vec<f32>, crate::model::ModelError>;
+    /// Feeds tokens once and returns the logits (after the last token, or after each token when `all_rows`) together
+    /// with the residual rows of the model (S06-R015: `HC * E` values per token, in order), when it has them.
+    ///
+    /// The default feeds with `feed` or `feed_all` (one call, so the state advances once) and returns no residuals.
+    /// A decoder that returns residuals for one call returns them for every call of the same kind.
+    ///
+    /// # Errors
+    /// The model's error.
+    fn feed_traced(
+        &mut self,
+        tokens: &[u32],
+        all_rows: bool,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), crate::model::ModelError> {
+        let logits = if all_rows {
+            self.feed_all(tokens)?
+        } else {
+            self.feed(tokens)?
+        };
+        Ok((logits, None))
+    }
     /// Notes the current point.
     fn checkpoint(&self) -> Self::Checkpoint;
     /// Returns to a point noted earlier.
@@ -226,15 +261,28 @@ pub fn decode<D: Decoder>(
             Vec::new()
         };
         drafts.truncate(p.max_new - produced);
+        let residuals = drafting && drafter.wants_residuals();
         if drafts.is_empty() {
-            logits = d.feed(&[next])?;
+            logits = if residuals {
+                let (l, res) = d.feed_traced(&[next], false)?;
+                if let Some(res) = res {
+                    drafter.observe_residuals(&res);
+                }
+                l
+            } else {
+                d.feed(&[next])?
+            };
             continue;
         }
         // verify window (S06-R003): [next, drafts...] in one pass, each row judged as plain decoding would
         let ck = d.checkpoint();
         let mut window = vec![next];
         window.extend(&drafts);
-        let rows = d.feed_all(&window)?;
+        let (rows, window_res) = if residuals {
+            d.feed_traced(&window, true)?
+        } else {
+            (d.feed_all(&window)?, None)
+        };
         let nv = rows.len() / window.len();
         let mut kept = 0;
         while kept < drafts.len() && produced < p.max_new {
@@ -250,6 +298,12 @@ pub fn decode<D: Decoder>(
                 drafter.observe(pick);
             }
             kept += 1;
+        }
+        if let Some(res) = window_res {
+            // only the committed rows 0..=kept: row t is the residual of window[t], which sits at the position of
+            // the token committed as t. Rows of rejected drafts are never reported (S06-R017).
+            let row_len = res.len() / window.len();
+            drafter.observe_residuals(&res[..(kept + 1) * row_len]);
         }
         drafter.on_round(kept, &drafts[..kept]);
         if kept == drafts.len() {

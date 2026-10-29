@@ -63,6 +63,9 @@ pub struct ModelCfg {
     pub kv: Option<String>,
     /// Longest prompt-lookup draft verified per step (0 = off). Never changes the text.
     pub lookup_draft: Option<u64>,
+    /// MTP draft layer file (qwen4exp models); when set it is the draft source instead of prompt lookup. Never changes
+    /// the text.
+    pub mtp: Option<String>,
     /// Prompt tokens per prefill pass: a whole number of at least 1, or `"auto"`. Never changes the text.
     pub prefill: Option<PrefillCfg>,
 }

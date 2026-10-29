@@ -8,10 +8,13 @@ use strata_engine::arch::{Arch, ArchError};
 use strata_engine::attention::KvFormat;
 use strata_engine::model::{ModelError, Qwen35Moe, SeqState};
 use strata_engine::model4::{Qwen4Exp, SeqState4};
+use strata_engine::mtp::{MtpDrafter, MtpStats};
 use strata_engine::prefix_cache::PrefixCache;
 use strata_engine::sampler::SamplerParams;
 use strata_engine::slotfile::Slot;
-use strata_engine::speculate::{DecodeError, DecodeParams, Decoder, Ending, LookupDrafter, decode};
+use strata_engine::speculate::{
+    DecodeError, DecodeParams, Decoder, Drafter, Ending, LookupDrafter, decode,
+};
 use strata_gguf::{GgufError, GgufSet};
 use strata_template::{ChatTemplate, TemplateError};
 use strata_tok::{TokError, Tokenizer};
@@ -123,6 +126,35 @@ impl AnyState {
 }
 
 impl AnyModel {
+    /// Feeds `tokens` like [`Self::feed`] (`all_rows` false) or [`Self::feed_all`] (true), and returns the residual rows
+    /// too when the model has them (S06-R015). `qwen35moe` has none (no MTP for that family).
+    fn feed_traced(
+        &self,
+        st: &mut AnyState,
+        tokens: &[u32],
+        all_rows: bool,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
+        match (self, st) {
+            (Self::Qwen35(m), AnyState::Qwen35(s)) => {
+                let logits = if all_rows {
+                    m.forward_batch_all(s, tokens)?
+                } else {
+                    m.forward_batch(s, tokens)?
+                };
+                Ok((logits, None))
+            }
+            (Self::Qwen4(m), AnyState::Qwen4(s)) => {
+                let (logits, res) = if all_rows {
+                    m.forward_batch_all_residuals(s, tokens)?
+                } else {
+                    m.forward_batch_residuals(s, tokens)?
+                };
+                Ok((logits, Some(res)))
+            }
+            _ => unreachable!("state kind matches the model kind"),
+        }
+    }
+
     fn new_state(&self, kv: KvFormat) -> AnyState {
         match self {
             Self::Qwen35(m) => AnyState::Qwen35(m.new_state_with(kv)),
@@ -163,7 +195,7 @@ struct Loaded {
 
 impl Loaded {
     #[allow(unsafe_code)] // the self-referential mapping; see the SAFETY comment inside
-    fn open(path: &Path) -> Result<Self, LoadError> {
+    fn open(path: &Path, mtp: Option<&Path>) -> Result<Self, LoadError> {
         let set = Box::new(GgufSet::open(path)?);
         // a cut-short file would crash the process (SIGBUS) mid-generation: refuse it here (spec S16-R005)
         set.check_complete()?;
@@ -177,6 +209,21 @@ impl Loaded {
             "qwen4exp" => AnyModel::Qwen4(Box::new(Qwen4Exp::load(static_set)?)),
             _ => AnyModel::Qwen35(Box::new(Qwen35Moe::load(static_set)?)),
         };
+        if let Some(mtp) = mtp {
+            // bind the draft file once now, so a wrong file is a load error and not a failure mid-request
+            let mtp_set = GgufSet::open(mtp)?;
+            mtp_set.check_complete()?;
+            match &model {
+                AnyModel::Qwen4(m) => {
+                    MtpDrafter::load(&mtp_set, m)?;
+                }
+                AnyModel::Qwen35(_) => {
+                    return Err(LoadError::Other(
+                        "--mtp needs a qwen4exp model; this model is not qwen4exp".into(),
+                    ));
+                }
+            }
+        }
         let model_id = static_set.model_id().to_string();
         Ok(Self {
             model_id,
@@ -204,8 +251,12 @@ pub struct CpuEngine {
     turn: Option<u32>,
     /// Storage precision of the attention KV cache (spec S07-R004).
     kv: KvFormat,
-    /// Longest prompt-lookup draft verified per step; 0 turns speculation off (spec S06).
+    /// Longest draft verified per step; 0 turns speculation off (spec S06).
     spec_draft: usize,
+    /// The MTP draft layer file (spec S06-R016); when set and `spec_draft` > 0, it is the draft source (qwen4exp only).
+    mtp: Option<std::path::PathBuf>,
+    /// Counters of the MTP drafter in the latest request (`None` when that request had no MTP drafter).
+    pub last_mtp: std::sync::Mutex<Option<MtpStats>>,
     /// Draw sampled tokens by Gumbel-max (spec S05-R010); greedy decoding ignores it.
     gumbel: bool,
     /// Prompt tokens per prefill pass (spec S09-R002).
@@ -257,6 +308,8 @@ impl CpuEngine {
             turn: tok_turn,
             kv: KvFormat::default(),
             spec_draft: 0,
+            mtp: None,
+            last_mtp: std::sync::Mutex::new(None),
             gumbel: false,
             prefill_chunk: DEFAULT_PREFILL_CHUNK,
             prefill_probe: None,
@@ -302,6 +355,33 @@ impl CpuEngine {
         self
     }
 
+    /// Uses the MTP draft layer at `path` as the draft source (spec S06-R016) instead of prompt lookup, for qwen4exp
+    /// models; the draft length is still the one set by [`Self::with_speculation`]. The file is checked against the
+    /// model when the weights load.
+    ///
+    /// # Errors
+    /// [`LoadError`] when the file is missing, is not a `qwen4exp-mtp` file, or the model is not `qwen4exp`.
+    pub fn with_mtp(mut self, path: &Path) -> Result<Self, LoadError> {
+        let main = GgufSet::open(&self.file)?;
+        let arch = main.get_str("general.architecture").unwrap_or_default();
+        if arch != "qwen4exp" {
+            return Err(LoadError::Other(format!(
+                "--mtp needs a qwen4exp model; {} is {arch:?}",
+                self.file.display()
+            )));
+        }
+        let set = GgufSet::open(path)?;
+        let arch = set.get_str("general.architecture").unwrap_or_default();
+        if arch != "qwen4exp-mtp" {
+            return Err(LoadError::Other(format!(
+                "{} is not an MTP draft file (architecture {arch:?}, expected \"qwen4exp-mtp\")",
+                path.display()
+            )));
+        }
+        self.mtp = Some(path.to_owned());
+        Ok(self)
+    }
+
     /// Draws sampled tokens by Gumbel-max instead of the Philox inverse-CDF (spec S05-R010) for every request. Greedy
     /// decoding is unchanged.
     #[must_use]
@@ -335,7 +415,10 @@ impl CpuEngine {
                 eprintln!("before_load: {}", out.trim());
             }
         }
-        let m = Arc::new(Loaded::open(&self.file).map_err(|e| EngineError::Failed(e.to_string()))?);
+        let m = Arc::new(
+            Loaded::open(&self.file, self.mtp.as_deref())
+                .map_err(|e| EngineError::Failed(e.to_string()))?,
+        );
         *slot = Some(m.clone());
         Ok(m)
     }
@@ -429,10 +512,34 @@ impl Engine for CpuEngine {
             finish: Finish::Cancelled,
         };
         let cache = &weights.cache;
-        let hit = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lookup(&req.ids);
+        // the MTP drafter needs the residual rows of every prompt position (S06-R015/R017), which the prefix snapshots
+        // do not keep: with MTP on, the prompt is always read from the start (no prefix reuse for that request)
+        let mtp_set = match (&self.mtp, self.spec_draft) {
+            (Some(path), n) if n > 0 => {
+                let set = GgufSet::open(path).map_err(|e| EngineError::Failed(e.to_string()))?;
+                set.check_complete()
+                    .map_err(|e| EngineError::Failed(e.to_string()))?;
+                Some(set)
+            }
+            _ => None,
+        };
+        let mut mtp = match (&mtp_set, model) {
+            (Some(set), AnyModel::Qwen4(m)) => {
+                Some(MtpDrafter::load(set, m).map_err(|e| EngineError::Failed(e.to_string()))?)
+            }
+            (Some(_), AnyModel::Qwen35(_)) => {
+                return Err(EngineError::Failed("--mtp needs a qwen4exp model".into()));
+            }
+            (None, _) => None,
+        };
+        let hit = if mtp.is_some() {
+            None
+        } else {
+            cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lookup(&req.ids)
+        };
         let (mut st, start, mut logits) = match hit {
             Some(h) => (h.state, h.len, h.logits.unwrap_or_default()),
             None => (model.new_state(self.kv), 0, Vec::new()),
@@ -474,7 +581,18 @@ impl Engine for CpuEngine {
                         "out of memory while reading the prompt, even one token per pass".into(),
                     ));
                 }
-                logits = model.feed(&mut st, &req.ids[at..to]).map_err(fail)?;
+                logits = match mtp.as_mut() {
+                    Some(d) => {
+                        let (l, res) = model
+                            .feed_traced(&mut st, &req.ids[at..to], false)
+                            .map_err(fail)?;
+                        if let Some(res) = res {
+                            d.observe_residuals(&res);
+                        }
+                        l
+                    }
+                    None => model.feed(&mut st, &req.ids[at..to]).map_err(fail)?,
+                };
                 req.progress.fetch_add(1, Ordering::Relaxed);
                 req.prefill.advance(to);
                 at = to;
@@ -493,6 +611,13 @@ impl Engine for CpuEngine {
             fn feed_all(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
                 self.model.feed_all(self.st, t)
             }
+            fn feed_traced(
+                &mut self,
+                t: &[u32],
+                all_rows: bool,
+            ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
+                self.model.feed_traced(self.st, t, all_rows)
+            }
             fn checkpoint(&self) -> AnyCheckpoint {
                 self.st.checkpoint()
             }
@@ -510,10 +635,16 @@ impl Engine for CpuEngine {
             max_new: req.max_new,
             max_draft: self.spec_draft,
         };
+        // MTP when configured (S06-R016), else prompt lookup, the default drafter (S06-R030); `spec_draft` 0 means
+        // plain decoding
+        let mut lookup = LookupDrafter::new(self.spec_draft);
+        let drafter: &mut dyn Drafter = match mtp.as_mut() {
+            Some(d) => d,
+            None => &mut lookup,
+        };
         let (produced, ending) = decode(
             &mut Run { model, st: &mut st },
-            // prompt lookup is the default drafter (S06-R030); `spec_draft` 0 means plain decoding
-            &mut LookupDrafter::new(self.spec_draft),
+            drafter,
             &req.ids,
             logits,
             &params,
@@ -527,6 +658,11 @@ impl Engine for CpuEngine {
             DecodeError::Model(m) => fail(m),
             DecodeError::Sampler(s) => EngineError::Failed(s.to_string()),
         })?;
+        *self
+            .last_mtp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            mtp.as_ref().map(MtpDrafter::stats);
         Ok(GenStats {
             completion_tokens: produced,
             cached_tokens: start,

@@ -851,6 +851,21 @@ impl<'a> Qwen4Exp<'a> {
         Ok((logits, residuals))
     }
 
+    /// As [`Self::forward_batch`] (logits after the last token only), and also returns the residual rows of every
+    /// token (S06-R015). Used by prompt prefill of the MTP drafter, which needs every row but only the last logits.
+    ///
+    /// # Errors
+    /// As [`Self::forward_batch`]; on error the state is untouched and nothing is returned.
+    pub fn forward_batch_residuals(
+        &self,
+        st: &mut SeqState4,
+        tokens: &[u32],
+    ) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
+        let mut residuals = Vec::new();
+        let logits = self.run_batch(st, tokens, false, Some(&mut residuals))?;
+        Ok((logits, residuals))
+    }
+
     /// `res_out`, when given, receives the residual rows once the whole chunk has succeeded (none otherwise).
     fn run_batch(
         &self,

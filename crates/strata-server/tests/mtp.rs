@@ -1,0 +1,211 @@
+//! The MTP draft layer through the CPU engine (spec S06-R016): the text with `--mtp` equals the text without drafts,
+//! drafts are really proposed, and a wrong file or model is refused at configuration or load time, never by a panic.
+#![allow(missing_docs)]
+
+// the synthetic engine fixtures (tiny qwen4exp and qwen35moe models, MTP draft files)
+#[path = "../../strata-engine/tests/common/mod.rs"]
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+
+use common::{MtpFixture, tiny_mtp_file};
+use strata_engine::sampler::SamplerParams;
+use strata_gguf::Value;
+use strata_server::cpu::CpuEngine;
+use strata_server::engine::{Engine, GenRequest, Prefill};
+
+/// The tiny qwen4exp model with a tokenizer and chat template, written to a file unique to `tag`.
+fn main_fixture(tag: &str) -> PathBuf {
+    let tokens: Vec<Value> = ["a", "b", "ab", "<unused>"]
+        .iter()
+        .map(|t| Value::Str((*t).into()))
+        .collect();
+    let bytes = common::tiny_qwen4_with(
+        11,
+        &[
+            ("tokenizer.ggml.model", Value::Str("gpt2".into())),
+            ("tokenizer.ggml.pre", Value::Str("qwen35".into())),
+            ("tokenizer.ggml.tokens", Value::Array(tokens)),
+            (
+                "tokenizer.ggml.merges",
+                Value::Array(vec![Value::Str("a b".into())]),
+            ),
+            (
+                "tokenizer.chat_template",
+                Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
+            ),
+        ],
+    );
+    let path =
+        std::env::temp_dir().join(format!("strata-mtpsrv-{tag}-{}.gguf", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn prompt(seed: u32) -> Vec<u32> {
+    (0..14u32)
+        .map(|i| (i * 29 + seed * 11 + 5) % common::N_VOCAB as u32)
+        .collect()
+}
+
+/// One request on `e`, cold or not; returns the text.
+fn run_text(e: &CpuEngine, ids: Vec<u32>, sampling: SamplerParams, max_new: usize) -> Vec<u32> {
+    let req = GenRequest {
+        ids,
+        max_new,
+        sampling,
+        progress: Arc::new(AtomicU64::new(0)),
+        prefill: Arc::new(Prefill::default()),
+    };
+    let mut out = Vec::new();
+    e.generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))
+        .unwrap();
+    out
+}
+
+fn greedy() -> SamplerParams {
+    SamplerParams {
+        temperature: 0.0,
+        ..SamplerParams::default()
+    }
+}
+
+fn sampled(seed: u64) -> SamplerParams {
+    SamplerParams {
+        temperature: 0.9,
+        top_k: 20,
+        seed,
+        ..SamplerParams::default()
+    }
+}
+
+fn open(main: &Path, drafts: usize) -> CpuEngine {
+    CpuEngine::open_lazy(main, "m", 1024)
+        .unwrap()
+        .with_speculation(drafts)
+}
+
+// covers S06-R016
+#[test]
+fn text_with_the_mtp_drafter_equals_text_without_drafts() {
+    let main = main_fixture("eq");
+    let mtp = tiny_mtp_file("srv-eq", 5, &MtpFixture::default());
+    let plain = open(&main, 0);
+    let with = open(&main, 3).with_mtp(&mtp).unwrap();
+    for (ids, params) in [
+        (prompt(1), greedy()),
+        (prompt(2), sampled(9)),
+        (prompt(3), sampled(123)),
+    ] {
+        let want = run_text(&plain, ids.clone(), params, 16);
+        assert_eq!(want.len(), 16, "the plain run emits the whole budget");
+        let got = run_text(&with, ids, params, 16);
+        assert_eq!(got, want);
+        let stats = with
+            .last_mtp
+            .lock()
+            .unwrap()
+            .expect("the MTP drafter was the draft source");
+        assert!(stats.proposed > 0, "non-vacuous: {stats:?}");
+    }
+    assert!(
+        plain.last_mtp.lock().unwrap().is_none(),
+        "no MTP drafter without --mtp"
+    );
+    let _ = std::fs::remove_file(&main);
+    let _ = std::fs::remove_file(&mtp);
+}
+
+// covers S06-R016
+#[test]
+fn a_request_with_mtp_reads_the_prompt_from_the_start() {
+    // the prefix snapshots carry no residual rows, so a cache hit would leave the drafter without its cells: with MTP
+    // on, the second identical request reuses nothing
+    let main = main_fixture("nocache");
+    let mtp = tiny_mtp_file("srv-nocache", 5, &MtpFixture::default());
+    let e = open(&main, 3).with_mtp(&mtp).unwrap();
+    let ids = prompt(4);
+    let first = run_text(&e, ids.clone(), greedy(), 8);
+    let second = run_text(&e, ids, greedy(), 8);
+    assert_eq!(first, second);
+    assert_eq!(e.last_reused.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let _ = std::fs::remove_file(&main);
+    let _ = std::fs::remove_file(&mtp);
+}
+
+// covers S06-R016
+#[test]
+fn zero_drafts_means_no_mtp_drafter_even_with_a_file() {
+    let main = main_fixture("zero");
+    let mtp = tiny_mtp_file("srv-zero", 5, &MtpFixture::default());
+    let e = open(&main, 0).with_mtp(&mtp).unwrap();
+    let got = run_text(&e, prompt(5), greedy(), 8);
+    assert_eq!(got.len(), 8);
+    assert!(e.last_mtp.lock().unwrap().is_none());
+    let _ = std::fs::remove_file(&main);
+    let _ = std::fs::remove_file(&mtp);
+}
+
+// covers S06-R016
+#[test]
+fn a_file_that_is_not_a_draft_file_is_refused_at_configuration() {
+    let main = main_fixture("notdraft");
+    let err = open(&main, 3).with_mtp(&main).err().expect("refused");
+    assert!(err.to_string().contains("not an MTP draft file"), "{err}");
+    let _ = std::fs::remove_file(&main);
+}
+
+// covers S06-R016
+/// The tiny qwen35moe model with a tokenizer, so that it opens: `--mtp` must refuse it.
+fn qwen35_fixture() -> Vec<u8> {
+    let tokens: Vec<Value> = ["a", "b", "ab", "<unused>"]
+        .iter()
+        .map(|t| Value::Str((*t).into()))
+        .collect();
+    common::tiny_model_with(
+        17,
+        &[
+            ("tokenizer.ggml.model", Value::Str("gpt2".into())),
+            ("tokenizer.ggml.pre", Value::Str("qwen35".into())),
+            ("tokenizer.ggml.tokens", Value::Array(tokens)),
+            (
+                "tokenizer.ggml.merges",
+                Value::Array(vec![Value::Str("a b".into())]),
+            ),
+            (
+                "tokenizer.chat_template",
+                Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
+            ),
+        ],
+    )
+}
+
+// covers S06-R016
+#[test]
+fn mtp_needs_a_qwen4exp_model() {
+    let qwen35 = std::env::temp_dir().join(format!("strata-mtpsrv-35-{}.gguf", std::process::id()));
+    std::fs::write(&qwen35, qwen35_fixture()).unwrap();
+    let mtp = tiny_mtp_file("srv-35", 5, &MtpFixture::default());
+    let err = open(&qwen35, 3).with_mtp(&mtp).err().expect("refused");
+    assert!(err.to_string().contains("qwen4exp"), "{err}");
+    let _ = std::fs::remove_file(&qwen35);
+    let _ = std::fs::remove_file(&mtp);
+}
+
+// covers S06-R016
+#[test]
+fn a_draft_file_that_does_not_bind_is_a_load_error_not_a_panic() {
+    let main = main_fixture("bind");
+    let fx = MtpFixture {
+        reshape: Some(("mtp.fc_hidden.weight", vec![64, 32])),
+        ..MtpFixture::default()
+    };
+    let mtp = tiny_mtp_file("srv-bind", 5, &fx);
+    let e = open(&main, 3).with_mtp(&mtp).unwrap();
+    let err = Engine::load(&e).expect_err("a mis-shaped draft file must not load");
+    assert!(err.to_string().contains("mtp.fc_hidden.weight"), "{err}");
+    let _ = std::fs::remove_file(&main);
+    let _ = std::fs::remove_file(&mtp);
+}
