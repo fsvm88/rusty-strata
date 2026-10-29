@@ -1,6 +1,6 @@
 # S12e: Structured output (`response_format`)
 
-Status: **implemented** in `strata-server::structured` for chat completions and Responses `text.format` (R001-R013). **Tested against MockEngine only; not yet run against a real model** (answer quality with the directive-only method on Qwen3.6 is unmeasured). Anthropic Messages has no structured output upstream or here. Source: `serve/structured.py`, `serve/test_structured.py`, `server.py` (`_openai`, error mapping).
+Status: **implemented** in `strata-server::structured` for chat completions and Responses `text.format` (R001-R013). Tests use MockEngine; one real-model smoke run (Qwen3.6 IQ2_M, 2-field schema, thinking off) returned valid conforming JSON in 19 s. Answer quality on larger schemas and with thinking on is unmeasured. Anthropic Messages has no structured output upstream or here. Source: `serve/structured.py`, `serve/test_structured.py`, `server.py` (`_openai`, error mapping).
 
 ## Design (same method as upstream, stricter checking)
 No grammar decoder: the schema is put in the prompt as a system directive, the whole answer is generated, then validated **before anything is delivered**. A failed generation is an error, never retried, never returned as a success. Upstream validates json_schema only when the optional Python `jsonschema` package is installed; here the `jsonschema` crate (pinned 0.33, no default features so no network resolver) is always present, so json_schema is always fully validated.
