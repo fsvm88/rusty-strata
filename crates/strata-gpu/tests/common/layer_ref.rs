@@ -6,13 +6,14 @@ use strata_engine::attention::{AttnShape, KvCache, KvFormat, attend_ungated};
 use strata_engine::linear::Matrix;
 use strata_engine::ops::{rms_norm_weighted, silu};
 use strata_engine::rope::rope_text;
-use strata_gguf::GgmlType;
 use strata_gpu::{LayerShape, LayerWeights};
 
-use super::{Rng, q8_0_rows};
+use super::{Rng, kquant_rows};
+use strata_gpu::{LayerKinds, WeightKind};
 
-/// Owned random weights of one layer (raw Q8_0 bytes and f32 gains).
+/// Owned random weights of one layer (raw bytes of each kind and f32 gains).
 pub struct Weights {
+    pub kinds: LayerKinds,
     pub attn_norm: Vec<f32>,
     pub q_norm: Vec<f32>,
     pub k_norm: Vec<f32>,
@@ -27,7 +28,13 @@ pub struct Weights {
 }
 
 impl Weights {
+    /// Every matrix Q8_0.
     pub fn random(rng: &mut Rng, s: &LayerShape) -> Self {
+        Self::random_kinds(rng, s, LayerKinds::all(WeightKind::Q8_0))
+    }
+
+    /// Random weights of the given kinds (scales keep every projection O(1) for unit-range inputs).
+    pub fn random_kinds(rng: &mut Rng, s: &LayerShape, kinds: LayerKinds) -> Self {
         let (e, hd, nh, nkv, f) = (s.n_embd, s.head_dim, s.n_head, s.n_kv_head, s.ffn);
         let (qd, kd) = (nh * hd, nkv * hd);
         // scale ~ 1/(64 sqrt(cols)) keeps every projection O(1) for unit-range inputs
@@ -35,23 +42,26 @@ impl Weights {
         let gain = |rng: &mut Rng, n: usize| -> Vec<f32> {
             (0..n).map(|_| 1.0 + 0.5 * rng.unit()).collect()
         };
+        let a = kinds.attn;
         Self {
+            kinds,
             attn_norm: gain(rng, e),
             q_norm: gain(rng, hd),
             k_norm: gain(rng, hd),
             ffn_norm: gain(rng, e),
-            q: q8_0_rows(rng, qd, e, sc(e)),
-            k: q8_0_rows(rng, kd, e, sc(e)),
-            v: q8_0_rows(rng, kd, e, sc(e)),
-            o: q8_0_rows(rng, e, qd, sc(qd)),
-            gate: q8_0_rows(rng, f, e, sc(e)),
-            up: q8_0_rows(rng, f, e, sc(e)),
-            down: q8_0_rows(rng, e, f, sc(f)),
+            q: kquant_rows(rng, a.q, qd, e, sc(e)),
+            k: kquant_rows(rng, a.k, kd, e, sc(e)),
+            v: kquant_rows(rng, a.v, kd, e, sc(e)),
+            o: kquant_rows(rng, a.o, e, qd, sc(qd)),
+            gate: kquant_rows(rng, kinds.gate, f, e, sc(e)),
+            up: kquant_rows(rng, kinds.up, f, e, sc(e)),
+            down: kquant_rows(rng, kinds.down, e, f, sc(f)),
         }
     }
 
     pub fn view(&self) -> LayerWeights<'_> {
         LayerWeights {
+            kinds: self.kinds,
             attn_norm: &self.attn_norm,
             q_norm: &self.q_norm,
             k_norm: &self.k_norm,
@@ -104,20 +114,20 @@ pub fn head_norm(x: &[f32], gain: &[f32], hd: usize, eps: f32) -> Vec<f32> {
 
 impl<'a> CpuLayer<'a> {
     pub fn new(s: LayerShape, w: LayerWeights<'a>) -> Self {
-        let m = |d: &'a [u8], rows: usize, cols: usize| {
-            Matrix::new(d, GgmlType::Q8_0, rows, cols).expect("layout")
+        let m = |d: &'a [u8], rows: usize, cols: usize, kind: WeightKind| {
+            Matrix::new(d, kind.ggml(), rows, cols).expect("layout")
         };
         let (e, hd, nh, nkv, f) = (s.n_embd, s.head_dim, s.n_head, s.n_kv_head, s.ffn);
         Self {
             s,
             w,
-            q: m(w.q, nh * hd, e),
-            k: m(w.k, nkv * hd, e),
-            v: m(w.v, nkv * hd, e),
-            o: m(w.o, e, nh * hd),
-            gate: m(w.gate, f, e),
-            up: m(w.up, f, e),
-            down: m(w.down, e, f),
+            q: m(w.q, nh * hd, e, w.kinds.attn.q),
+            k: m(w.k, nkv * hd, e, w.kinds.attn.k),
+            v: m(w.v, nkv * hd, e, w.kinds.attn.v),
+            o: m(w.o, e, nh * hd, w.kinds.attn.o),
+            gate: m(w.gate, f, e, w.kinds.gate),
+            up: m(w.up, f, e, w.kinds.up),
+            down: m(w.down, e, f, w.kinds.down),
             cache: KvCache::new(KvFormat::F32),
             stages: Stages::default(),
         }

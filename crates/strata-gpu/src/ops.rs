@@ -3,6 +3,7 @@
 
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Step};
+use crate::kquant::{ActKind, KPipes, WeightKind, iq2s_grid_bytes};
 
 const COMMON: &str = include_str!("shaders/common.wgsl");
 
@@ -28,6 +29,9 @@ pub fn rope_table(hd: usize, pos: u32, freq_base: f32) -> Vec<f32> {
 /// Compiled pipelines of the G1 ops, and the device they run on.
 pub struct Ops<'g> {
     gpu: &'g Gpu,
+    kp: KPipes,
+    /// The IQ2_S grid, uploaded once (binding 6 of the IQ2_S kernel).
+    grid: wgpu::Buffer,
     rmsnorm: wgpu::ComputePipeline,
     quant: wgpu::ComputePipeline,
     matvec: wgpu::ComputePipeline,
@@ -87,7 +91,7 @@ pub struct AttnDims {
     pub max_ctx: u32,
 }
 
-fn pipeline(gpu: &Gpu, label: &str, src: &str, entry: &str) -> wgpu::ComputePipeline {
+pub(crate) fn pipeline(gpu: &Gpu, label: &str, src: &str, entry: &str) -> wgpu::ComputePipeline {
     let module = gpu
         .device()
         .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -119,6 +123,8 @@ impl<'g> Ops<'g> {
     pub fn new(gpu: &'g Gpu) -> Self {
         Self {
             gpu,
+            kp: KPipes::new(gpu),
+            grid: gpu.upload(&iq2s_grid_bytes()),
             rmsnorm: pipeline(gpu, "rmsnorm", include_str!("shaders/rmsnorm.wgsl"), "main"),
             quant: pipeline(
                 gpu,
@@ -468,6 +474,152 @@ impl<'g> Ops<'g> {
         )
     }
 
+    /// Quantises `n` values into the activation type `act` (`n` a multiple of its block size).
+    #[must_use]
+    pub fn quantize_act(
+        &self,
+        act: ActKind,
+        x: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        n: u32,
+    ) -> Step {
+        match act {
+            ActKind::Q8_0 => self.quantize(x, qa, da, n),
+            ActKind::Q8K => self.quantize_k(x, qa, da, n),
+        }
+    }
+
+    /// Q8_K quantisation of `n` values into `n / 256` blocks (S19-R022). `n` is a multiple of 256 and `n / 256` at most
+    /// 65535 (one workgroup per block).
+    #[must_use]
+    pub fn quantize_k(
+        &self,
+        x: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        n: u32,
+    ) -> Step {
+        let nb = n / 256;
+        let p = self.gpu.uniform(&[nb, 0, 0, 0]);
+        Step::new(
+            self.gpu,
+            &self.kp.quant_q8k,
+            &[(0, x), (1, qa), (2, da), (3, &p)],
+            [nb.max(1), 1, 1],
+        )
+    }
+
+    /// `act = silu(g) * u` and its Q8_K quantisation (S19-R028); `n` a multiple of 256.
+    #[must_use]
+    pub fn swiglu_quant_k(
+        &self,
+        g: &wgpu::Buffer,
+        u: &wgpu::Buffer,
+        act: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        n: u32,
+    ) -> Step {
+        let nb = n / 256;
+        let p = self.gpu.uniform(&[nb, 0, 0, 0]);
+        Step::new(
+            self.gpu,
+            &self.kp.swiglu_q8k,
+            &[(0, g), (1, u), (2, act), (3, qa), (4, da), (5, &p)],
+            [nb.max(1), 1, 1],
+        )
+    }
+
+    /// One K-kind matvec kernel call (S19-R023, S19-R024): `slots` dispatches in y, `ids` the expert of each slot
+    /// (`use_ids`), `x_slot` the activation blocks per slot (0 for a shared activation).
+    #[allow(clippy::too_many_arguments)]
+    fn kmatvec(
+        &self,
+        kind: WeightKind,
+        w: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        ids: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        rows: u32,
+        cols: u32,
+        slots: u32,
+        x_slot: u32,
+        use_ids: bool,
+    ) -> Step {
+        let pipe = self
+            .kp
+            .matvec(kind)
+            .expect("kmatvec is for the K kinds; Q8_0 has its own kernels");
+        let blocks = cols / 256;
+        let row_bytes = blocks * kind.block_bytes() as u32;
+        let p = self.gpu.uniform(&[
+            rows,
+            blocks,
+            row_bytes,
+            x_slot,
+            rows * row_bytes,
+            u32::from(use_ids),
+            0,
+            0,
+        ]);
+        let mut b: Vec<(u32, &wgpu::Buffer)> =
+            vec![(0, w), (1, qa), (2, da), (3, ids), (4, y), (5, &p)];
+        if kind == WeightKind::Iq2S {
+            b.push((6, &self.grid));
+        }
+        Step::new(self.gpu, pipe, &b, [rows.div_ceil(8).max(1), slots, 1])
+    }
+
+    /// `y = W x` for a weight of `kind` (`rows` x `cols`, raw GGUF bytes) against the activation of `kind.act()` in
+    /// `qa`/`da` (S19-R021). Q8_0 uses [`Ops::matvec`]; the K kinds use the kernels of S19-R025..R027.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_kind(
+        &self,
+        kind: WeightKind,
+        w: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        rows: u32,
+        cols: u32,
+    ) -> Step {
+        match kind {
+            WeightKind::Q8_0 => self.matvec(w, qa, da, y, rows, cols),
+            _ => {
+                let ids = self.gpu.storage_zeroed(4, wgpu::BufferUsages::COPY_DST);
+                self.kmatvec(kind, w, qa, da, &ids, y, rows, cols, 1, 0, false)
+            }
+        }
+    }
+
+    /// Grouped expert matvec (S19-R015) for any kind: as [`Ops::expert_matvec`] for Q8_0; the K kinds take the same
+    /// `ids` and per-slot rule (`dims.per_slot`: the activation of slot `s` is block range `s * cols / 256`).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn expert_matvec_kind(
+        &self,
+        kind: WeightKind,
+        w: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        ids: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        dims: ExpertDims,
+    ) -> Step {
+        match kind {
+            WeightKind::Q8_0 => self.expert_matvec(w, qa, da, ids, y, dims),
+            _ => {
+                let x_slot = if dims.per_slot { dims.cols / 256 } else { 0 };
+                self.kmatvec(
+                    kind, w, qa, da, ids, y, dims.rows, dims.cols, dims.slots, x_slot, true,
+                )
+            }
+        }
+    }
+
     /// A storage buffer holding `data` (readable for copy-out).
     #[must_use]
     pub fn buf_f32(&self, data: &[f32]) -> wgpu::Buffer {
@@ -548,6 +700,91 @@ impl<'g> Ops<'g> {
         g.push(self.quantize(&xb, &qa, &da, cols as u32));
         g.push(self.matvec(&wb, &qa, &da, &y, rows as u32, cols as u32));
         self.run_read_f32(&g, &y, rows)
+    }
+
+    /// Host runner: the activation quantiser of type `act` on `x` (a multiple of its block size). Returns the quants
+    /// as `x.len()` bytes packed in u32 words and one f32 scale per block, as the device holds them.
+    ///
+    /// # Errors
+    /// Read-back failures.
+    pub fn quantize_host(&self, act: ActKind, x: &[f32]) -> Result<(Vec<u32>, Vec<f32>), GpuError> {
+        let n = x.len() as u32;
+        let nb = x.len() / act.block();
+        let xb = self.buf_f32(x);
+        let qa = self.buf_zero(u64::from(n));
+        let da = self.buf_zero((nb * 4) as u64);
+        let mut g = Graph::new();
+        g.push(self.quantize_act(act, &xb, &qa, &da, n));
+        let staging = self.gpu.staging(u64::from(n));
+        g.execute(self.gpu, Some((&qa, &staging, u64::from(n))));
+        let words = self
+            .gpu
+            .map_read(&staging, u64::from(n))?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let scales = self.run_read_f32(&Graph::new(), &da, nb)?;
+        Ok((words, scales))
+    }
+
+    /// Host runner: `W x` for a weight of `kind` (`rows` x `cols`, raw GGUF bytes) and an f32 activation `x`, quantised
+    /// on the device to the kind's activation type first (S19-R021).
+    ///
+    /// # Errors
+    /// Read-back failures.
+    pub fn matvec_kind_host(
+        &self,
+        kind: WeightKind,
+        w: &[u8],
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+    ) -> Result<Vec<f32>, GpuError> {
+        let wb = self.gpu.upload(w);
+        let xb = self.buf_f32(x);
+        let act = kind.act();
+        let nb = cols / act.block();
+        let qa = self.buf_zero(cols as u64);
+        let da = self.buf_zero((nb * 4) as u64);
+        let y = self.buf_zero((rows * 4) as u64);
+        let mut g = Graph::new();
+        g.push(self.quantize_act(act, &xb, &qa, &da, cols as u32));
+        g.push(self.matvec_kind(kind, &wb, &qa, &da, &y, rows as u32, cols as u32));
+        self.run_read_f32(&g, &y, rows)
+    }
+
+    /// Host runner: the grouped expert matvec (S19-R015) of any kind, as [`Ops::expert_matvec_host`] for Q8_0.
+    /// `x` is one shared activation (`cols` values) or, with `dims.per_slot`, `slots * cols` values.
+    ///
+    /// # Errors
+    /// Read-back failures.
+    pub fn expert_matvec_kind_host(
+        &self,
+        kind: WeightKind,
+        stack: &[u8],
+        dims: ExpertDims,
+        ids: &[u32],
+        x: &[f32],
+    ) -> Result<Vec<f32>, GpuError> {
+        let (rows, slots) = (dims.rows as usize, dims.slots as usize);
+        let wb = self.gpu.upload(stack);
+        let act = kind.act();
+        let xn = x.len();
+        let xb = self.buf_f32(x);
+        let qa = self.buf_zero(xn as u64);
+        let da = self.buf_zero((xn / act.block() * 4) as u64);
+        let ids_buf = self.gpu.upload(
+            &ids.iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let y = self.buf_zero((slots * rows * 4) as u64);
+        let mut g = Graph::new();
+        g.push(self.quantize_act(act, &xb, &qa, &da, xn as u32));
+        g.push(self.expert_matvec_kind(kind, &wb, &qa, &da, &ids_buf, &y, dims));
+        self.run_read_f32(&g, &y, slots * rows)
     }
 
     /// Host runner: RMS norm of `rows` rows of `n` values with gain `gain` (length `n`).

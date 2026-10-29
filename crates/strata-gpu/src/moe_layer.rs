@@ -4,11 +4,12 @@
 //! graph, one submission and one readback. The CPU reference is `strata_engine::moe` (tests/common/moe_ref.rs).
 
 use strata_engine::linear::Matrix;
-use strata_gguf::GgmlType;
 
+use crate::act::Acts;
 use crate::attn::{AttnDevice, attention};
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Timer};
+use crate::kquant::{ActKind, MoeKinds, WeightKind};
 use crate::layer::{LayerShape, TokenIo, run_token};
 use crate::ops::{ExpertDims, Ops};
 
@@ -85,6 +86,8 @@ pub struct SharedWeights<'a> {
 /// `n_embd`; `down`: `n_embd` x `ffn`).
 #[derive(Clone, Copy)]
 pub struct MoeLayerWeights<'a> {
+    /// The weight kind of each projection and expert stack (S19-R029). The router is typed by [`RouterType`].
+    pub kinds: MoeKinds,
     /// Attention input norm gain `[n_embd]`.
     pub attn_norm: &'a [f32],
     /// Per-head query norm gain `[head_dim]`.
@@ -123,16 +126,25 @@ fn check_len(name: &str, got: usize, want: usize) -> Result<(), GpuError> {
     }
 }
 
-fn check_q8(name: &str, data: &[u8], rows: usize, cols: usize, n: usize) -> Result<(), GpuError> {
-    let per = rows * (cols / 32) * 34;
+/// Checks `n` matrices of `rows` x `cols` of `kind` (raw GGUF bytes, consecutive, as an expert stack).
+fn check_kind(
+    name: &str,
+    data: &[u8],
+    rows: usize,
+    cols: usize,
+    n: usize,
+    kind: WeightKind,
+) -> Result<(), GpuError> {
+    kind.check_cols(cols, name)?;
+    let per = rows * (cols / kind.block()) * kind.block_bytes();
     if data.len() != per * n {
         return Err(GpuError::Shape(format!(
-            "{name}: {} bytes, want {} ({n} matrices of {rows} x {cols} Q8_0)",
+            "{name}: {} bytes, want {} ({n} matrices of {rows} x {cols} {kind:?})",
             data.len(),
             per * n
         )));
     }
-    Matrix::new(&data[..per], GgmlType::Q8_0, rows, cols)
+    Matrix::new(&data[..per], kind.ggml(), rows, cols)
         .map(|_| ())
         .map_err(|e| GpuError::Shape(format!("{name}: {e}")))
 }
@@ -145,17 +157,18 @@ fn check_weights(s: &MoeShape, w: &MoeLayerWeights) -> Result<(), GpuError> {
     check_len("q_norm", w.q_norm.len(), hd)?;
     check_len("k_norm", w.k_norm.len(), hd)?;
     check_len("ffn_norm", w.ffn_norm.len(), e)?;
-    check_q8("q", w.q, qdim, e, 1)?;
-    check_q8("k", w.k, kvdim, e, 1)?;
-    check_q8("v", w.v, kvdim, e, 1)?;
-    check_q8("o", w.o, e, qdim, 1)?;
+    let k = w.kinds;
+    check_kind("q", w.q, qdim, e, 1, k.attn.q)?;
+    check_kind("k", w.k, kvdim, e, 1, k.attn.k)?;
+    check_kind("v", w.v, kvdim, e, 1, k.attn.v)?;
+    check_kind("o", w.o, e, qdim, 1, k.attn.o)?;
     match s.router {
         RouterType::F32 => check_len("router (f32 bytes)", w.router.len(), s.n_expert * e * 4)?,
-        RouterType::Q8_0 => check_q8("router", w.router, s.n_expert, e, 1)?,
+        RouterType::Q8_0 => check_kind("router", w.router, s.n_expert, e, 1, WeightKind::Q8_0)?,
     }
-    check_q8("gate stack", w.gate, f, e, s.n_expert)?;
-    check_q8("up stack", w.up, f, e, s.n_expert)?;
-    check_q8("down stack", w.down, e, f, s.n_expert)?;
+    check_kind("gate stack", w.gate, f, e, s.n_expert, k.gate)?;
+    check_kind("up stack", w.up, f, e, s.n_expert, k.up)?;
+    check_kind("down stack", w.down, e, f, s.n_expert, k.down)?;
     if let Some(sh) = w.shared {
         if s.shared_ffn == 0 {
             return Err(GpuError::Shape(
@@ -164,9 +177,9 @@ fn check_weights(s: &MoeShape, w: &MoeLayerWeights) -> Result<(), GpuError> {
         }
         let m = s.shared_ffn;
         check_len("shared gate_inp", sh.gate_inp.len(), e)?;
-        check_q8("shared gate", sh.gate, m, e, 1)?;
-        check_q8("shared up", sh.up, m, e, 1)?;
-        check_q8("shared down", sh.down, e, m, 1)?;
+        check_kind("shared gate", sh.gate, m, e, 1, k.shared)?;
+        check_kind("shared up", sh.up, m, e, 1, k.shared)?;
+        check_kind("shared down", sh.down, e, m, 1, k.shared)?;
     } else if s.shared_ffn != 0 {
         return Err(GpuError::Shape(
             "shape has a shared expert but no shared weights were given".into(),
@@ -292,6 +305,7 @@ impl MoeLayer {
             wk: gpu.upload(w.k),
             wv: gpu.upload(w.v),
             wo: gpu.upload(w.o),
+            kinds: w.kinds.attn,
         };
         let ffn_norm = gain(w.ffn_norm);
         let router = gpu.upload(w.router);
@@ -322,9 +336,16 @@ impl MoeLayer {
         for step in a.steps {
             g.push(step);
         }
+        let k_ = w.kinds;
+        let mut h2_types = vec![k_.gate.act(), k_.up.act()];
+        if shape.router == RouterType::Q8_0 {
+            h2_types.push(ActKind::Q8_0);
+        }
+        if shape.shared_ffn != 0 {
+            h2_types.push(k_.shared.act());
+        }
+        let h2_acts = Acts::new(gpu, e, &h2_types);
         let h2 = st(e * 4);
-        let qa_h2 = st(e);
-        let da_h2 = st(e / 32 * 4);
         let logits = st(ne * 4);
         let probs = st(ne * 4);
         let ids = st(k * 4);
@@ -332,19 +353,22 @@ impl MoeLayer {
         let gate_o = st(k * f * 4);
         let up_o = st(k * f * 4);
         let act = st(k * f * 4);
-        let qa_act = st(k * f);
-        let da_act = st(k * f / 32 * 4);
+        let act_acts = Acts::new(gpu, k * f, &[k_.down.act()]);
+        let (qa_act, da_act) = act_acts.get(k_.down.act());
         let down_o = st(k * e * 4);
         let sg = st(4);
         let sh_out = st(e * 4);
         let out = st(e * 4);
 
         g.push(ops.rmsnorm(&a.x1, &ffn_norm, &h2, e as u32, 1, eps));
-        g.push(ops.quantize(&h2, &qa_h2, &da_h2, e as u32));
+        for step in h2_acts.steps(ops, &h2) {
+            g.push(step);
+        }
         match shape.router {
             RouterType::F32 => g.push(ops.matvec_f32(&router, &h2, &logits, ne as u32, e as u32)),
             RouterType::Q8_0 => {
-                g.push(ops.matvec(&router, &qa_h2, &da_h2, &logits, ne as u32, e as u32))
+                let (qa_r, da_r) = h2_acts.get(ActKind::Q8_0);
+                g.push(ops.matvec(&router, qa_r, da_r, &logits, ne as u32, e as u32))
             }
         }
         g.push(ops.route(&logits, &probs, &ids, &wts, ne as u32, k as u32, shape.norm));
@@ -354,13 +378,23 @@ impl MoeLayer {
             slots: k as u32,
             per_slot: false,
         };
-        g.push(ops.expert_matvec(&wgate, &qa_h2, &da_h2, &ids, &gate_o, dims_gu));
-        g.push(ops.expert_matvec(&wup, &qa_h2, &da_h2, &ids, &up_o, dims_gu));
-        g.push(ops.swiglu_quant(&gate_o, &up_o, &act, &qa_act, &da_act, (k * f) as u32));
-        g.push(ops.expert_matvec(
+        let (qa_g, da_g) = h2_acts.get(k_.gate.act());
+        let (qa_u, da_u) = h2_acts.get(k_.up.act());
+        g.push(ops.expert_matvec_kind(k_.gate, &wgate, qa_g, da_g, &ids, &gate_o, dims_gu));
+        g.push(ops.expert_matvec_kind(k_.up, &wup, qa_u, da_u, &ids, &up_o, dims_gu));
+        match k_.down.act() {
+            ActKind::Q8_0 => {
+                g.push(ops.swiglu_quant(&gate_o, &up_o, &act, qa_act, da_act, (k * f) as u32))
+            }
+            ActKind::Q8K => {
+                g.push(ops.swiglu_quant_k(&gate_o, &up_o, &act, qa_act, da_act, (k * f) as u32))
+            }
+        }
+        g.push(ops.expert_matvec_kind(
+            k_.down,
             &wdown,
-            &qa_act,
-            &da_act,
+            qa_act,
+            da_act,
             &ids,
             &down_o,
             ExpertDims {
@@ -374,12 +408,16 @@ impl MoeLayer {
             let m = shape.shared_ffn;
             g.push(ops.matvec_f32(gi, &h2, &sg, 1, e as u32));
             let (sh_g, sh_u, sh_act) = (st(m * 4), st(m * 4), st(m * 4));
-            let (qa_sh, da_sh) = (st(m), st(m / 32 * 4));
-            g.push(ops.matvec(sgate, &qa_h2, &da_h2, &sh_g, m as u32, e as u32));
-            g.push(ops.matvec(sup, &qa_h2, &da_h2, &sh_u, m as u32, e as u32));
+            let sh_acts = Acts::new(gpu, m, &[k_.shared.act()]);
+            let (qa_sg, da_sg) = h2_acts.get(k_.shared.act());
+            g.push(ops.matvec_kind(k_.shared, sgate, qa_sg, da_sg, &sh_g, m as u32, e as u32));
+            g.push(ops.matvec_kind(k_.shared, sup, qa_sg, da_sg, &sh_u, m as u32, e as u32));
             g.push(ops.silu_mul(&sh_g, &sh_u, &sh_act, m as u32));
-            g.push(ops.quantize(&sh_act, &qa_sh, &da_sh, m as u32));
-            g.push(ops.matvec(sdown, &qa_sh, &da_sh, &sh_out, e as u32, m as u32));
+            for step in sh_acts.steps(ops, &sh_act) {
+                g.push(step);
+            }
+            let (qa_sh, da_sh) = sh_acts.get(k_.shared.act());
+            g.push(ops.matvec_kind(k_.shared, sdown, qa_sh, da_sh, &sh_out, e as u32, m as u32));
         }
         g.push(ops.combine(
             &a.x1,

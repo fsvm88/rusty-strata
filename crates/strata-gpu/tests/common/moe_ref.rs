@@ -17,7 +17,8 @@ use strata_gguf::GgmlType;
 use strata_gpu::{MoeLayerWeights, MoeShape, RouterType, SharedWeights};
 
 use super::layer_ref::head_norm;
-use super::{Rng, q8_0_rows};
+use super::{Rng, kquant_rows, q8_0_rows};
+use strata_gpu::{MoeKinds, WeightKind};
 
 /// A zero Q8_0 block, the placeholder for the shared expert of a layer without one (never read).
 static ZERO_BLOCK: [u8; 34] = [0; 34];
@@ -57,22 +58,22 @@ impl<'a> MoeCpu<'a> {
     pub fn new(s: MoeShape, w: MoeLayerWeights<'a>) -> Self {
         let l = s.layer;
         let (e, hd, nh, nkv, f) = (l.n_embd, l.head_dim, l.n_head, l.n_kv_head, l.ffn);
-        let m = |d: &'a [u8], rows: usize, cols: usize| {
-            Matrix::new(d, GgmlType::Q8_0, rows, cols).expect("layout")
+        let m = |d: &'a [u8], rows: usize, cols: usize, kind: WeightKind| {
+            Matrix::new(d, kind.ggml(), rows, cols).expect("layout")
         };
         let router = match s.router {
             RouterType::F32 => {
                 Matrix::new(w.router, GgmlType::F32, s.n_expert, e).expect("f32 router")
             }
-            RouterType::Q8_0 => m(w.router, s.n_expert, e),
+            RouterType::Q8_0 => m(w.router, s.n_expert, e, WeightKind::Q8_0),
         };
         let (sh_gate, sh_up, sh_down, sh_gate_inp) = match w.shared {
             Some(sh) => {
                 let ms = s.shared_ffn;
                 (
-                    m(sh.gate, ms, e),
-                    m(sh.up, ms, e),
-                    m(sh.down, e, ms),
+                    m(sh.gate, ms, e, w.kinds.shared),
+                    m(sh.up, ms, e, w.kinds.shared),
+                    m(sh.down, e, ms, w.kinds.shared),
                     sh.gate_inp.to_vec(),
                 )
             }
@@ -85,9 +86,11 @@ impl<'a> MoeCpu<'a> {
         };
         let moe = MoeWeights {
             router,
-            gate: ExpertSet::new(w.gate, GgmlType::Q8_0, f, e, s.n_expert).expect("gate stack"),
-            up: ExpertSet::new(w.up, GgmlType::Q8_0, f, e, s.n_expert).expect("up stack"),
-            down: ExpertSet::new(w.down, GgmlType::Q8_0, e, f, s.n_expert).expect("down stack"),
+            gate: ExpertSet::new(w.gate, w.kinds.gate.ggml(), f, e, s.n_expert)
+                .expect("gate stack"),
+            up: ExpertSet::new(w.up, w.kinds.up.ggml(), f, e, s.n_expert).expect("up stack"),
+            down: ExpertSet::new(w.down, w.kinds.down.ggml(), e, f, s.n_expert)
+                .expect("down stack"),
             sh_gate,
             sh_up,
             sh_down,
@@ -96,10 +99,10 @@ impl<'a> MoeCpu<'a> {
         Self {
             s,
             w,
-            q: m(w.q, nh * hd, e),
-            k: m(w.k, nkv * hd, e),
-            v: m(w.v, nkv * hd, e),
-            o: m(w.o, e, nh * hd),
+            q: m(w.q, nh * hd, e, w.kinds.attn.q),
+            k: m(w.k, nkv * hd, e, w.kinds.attn.k),
+            v: m(w.v, nkv * hd, e, w.kinds.attn.v),
+            o: m(w.o, e, nh * hd, w.kinds.attn.o),
             moe,
             cache: KvCache::new(KvFormat::F32),
         }
@@ -246,6 +249,7 @@ pub type SharedOwned = (Vec<f32>, Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// Owned random weights of one MoE layer.
 pub struct Owned {
+    pub kinds: MoeKinds,
     pub attn_norm: Vec<f32>,
     pub q_norm: Vec<f32>,
     pub k_norm: Vec<f32>,
@@ -262,7 +266,14 @@ pub struct Owned {
 }
 
 impl Owned {
+    /// Every projection and expert stack Q8_0.
     pub fn random(rng: &mut Rng, s: &MoeShape, mode: RouterMode) -> Self {
+        Self::random_kinds(rng, s, mode, MoeKinds::all(WeightKind::Q8_0))
+    }
+
+    /// Random weights of the given kinds: attention, expert stacks and shared expert (the router is F32 or Q8_0 by
+    /// `s.router`, as before).
+    pub fn random_kinds(rng: &mut Rng, s: &MoeShape, mode: RouterMode, kinds: MoeKinds) -> Self {
         let l = s.layer;
         let (e, hd, nh, nkv, f) = (l.n_embd, l.head_dim, l.n_head, l.n_kv_head, l.ffn);
         let (qd, kd) = (nh * hd, nkv * hd);
@@ -309,30 +320,32 @@ impl Owned {
                 .collect();
             (
                 gi,
-                q8_0_rows(rng, m, e, sc(e)),
-                q8_0_rows(rng, m, e, sc(e)),
-                q8_0_rows(rng, e, m, sc(m)),
+                kquant_rows(rng, kinds.shared, m, e, sc(e)),
+                kquant_rows(rng, kinds.shared, m, e, sc(e)),
+                kquant_rows(rng, kinds.shared, e, m, sc(m)),
             )
         });
         Self {
+            kinds,
             attn_norm: gain(rng, e),
             q_norm: gain(rng, hd),
             k_norm: gain(rng, hd),
             ffn_norm: gain(rng, e),
-            q: q8_0_rows(rng, qd, e, sc(e)),
-            k: q8_0_rows(rng, kd, e, sc(e)),
-            v: q8_0_rows(rng, kd, e, sc(e)),
-            o: q8_0_rows(rng, e, qd, sc(qd)),
+            q: kquant_rows(rng, kinds.attn.q, qd, e, sc(e)),
+            k: kquant_rows(rng, kinds.attn.k, kd, e, sc(e)),
+            v: kquant_rows(rng, kinds.attn.v, kd, e, sc(e)),
+            o: kquant_rows(rng, kinds.attn.o, e, qd, sc(qd)),
             router,
-            gate: q8_0_rows(rng, s.n_expert * f, e, sc(e)),
-            up: q8_0_rows(rng, s.n_expert * f, e, sc(e)),
-            down: q8_0_rows(rng, s.n_expert * e, f, sc(f)),
+            gate: kquant_rows(rng, kinds.gate, s.n_expert * f, e, sc(e)),
+            up: kquant_rows(rng, kinds.up, s.n_expert * f, e, sc(e)),
+            down: kquant_rows(rng, kinds.down, s.n_expert * e, f, sc(f)),
             shared,
         }
     }
 
     pub fn view(&self) -> MoeLayerWeights<'_> {
         MoeLayerWeights {
+            kinds: self.kinds,
             attn_norm: &self.attn_norm,
             q_norm: &self.q_norm,
             k_norm: &self.k_norm,

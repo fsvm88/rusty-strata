@@ -6,6 +6,7 @@ use strata_engine::quant::quantize_q8_k;
 use strata_gguf::GgmlType;
 
 use crate::gpu::{Gpu, GpuError, f32_bytes};
+use crate::kquant::{KPipes, iq2s_grid_bytes};
 
 /// Weight types with a device kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +29,7 @@ impl Weights {
 /// Compiled pipelines, shared by all matrices of a kind.
 pub struct MatvecKernels {
     q8_0: wgpu::ComputePipeline,
-    iq2_s: wgpu::ComputePipeline,
+    kp: KPipes,
 }
 
 impl MatvecKernels {
@@ -54,7 +55,7 @@ impl MatvecKernels {
         };
         Self {
             q8_0: make("matvec_q8_0", include_str!("shaders/matvec_q8_0.wgsl")),
-            iq2_s: make("matvec_iq2_s", include_str!("shaders/matvec_iq2_s.wgsl")),
+            kp: KPipes::new(gpu),
         }
     }
 }
@@ -102,28 +103,32 @@ impl DeviceMatrix {
             Weights::Q8_0 => (cols / 32, cols / 32 * 34),
             Weights::Iq2S => (cols / 256, cols / 256 * 82),
         };
-        let mut params = Vec::with_capacity(16);
-        for v in [rows as u32, blocks as u32, row_bytes as u32, WRAP] {
+        // Q8_0: 4 words (rows, blocks, row_bytes, wrap). IQ2_S: the K kernel's 8-word layout (kquant.rs).
+        let words: Vec<u32> = match ty {
+            Weights::Q8_0 => vec![rows as u32, blocks as u32, row_bytes as u32, WRAP],
+            Weights::Iq2S => vec![
+                rows as u32,
+                blocks as u32,
+                row_bytes as u32,
+                0,
+                (rows * row_bytes) as u32,
+                0,
+                0,
+                0,
+            ],
+        };
+        let mut params = Vec::with_capacity(words.len() * 4);
+        for v in words {
             params.extend_from_slice(&v.to_le_bytes());
         }
         let params_buf = gpu.storage_zeroed(
-            16,
+            params.len() as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
         gpu.write(&params_buf, &params);
         let grid = match ty {
             Weights::Q8_0 => None,
-            Weights::Iq2S => {
-                let words: Vec<u8> = strata_gguf::vecdot::iq2s_grid()
-                    .iter()
-                    .flat_map(|e| {
-                        let lo = (*e as u32).to_le_bytes();
-                        let hi = ((*e >> 32) as u32).to_le_bytes();
-                        [lo, hi].concat()
-                    })
-                    .collect();
-                Some(gpu.upload(&words))
-            }
+            Weights::Iq2S => Some(gpu.upload(&iq2s_grid_bytes())),
         };
         Ok(Self {
             ty,
@@ -135,7 +140,7 @@ impl DeviceMatrix {
             params: params_buf,
             pipeline: match ty {
                 Weights::Q8_0 => kernels.q8_0.clone(),
-                Weights::Iq2S => kernels.iq2_s.clone(),
+                Weights::Iq2S => kernels.kp.iq2_s.clone(),
             },
         })
     }
@@ -171,11 +176,13 @@ impl DeviceMatrix {
                 let blocks = quantize_q8_k(x);
                 let qs: Vec<u8> = blocks.iter().flat_map(|b| b.qs.map(|q| q as u8)).collect();
                 let ds: Vec<u8> = blocks.iter().flat_map(|b| b.d.to_le_bytes()).collect();
+                let ids = gpu.storage_zeroed(4, wgpu::BufferUsages::COPY_DST);
                 entries.push((1, gpu.upload(&qs)));
                 entries.push((2, gpu.upload(&ds)));
-                entries.push((3, self.grid.clone().expect("IQ2_S has a grid")));
+                entries.push((3, ids));
                 entries.push((4, out.clone()));
                 entries.push((5, self.params.clone()));
+                entries.push((6, self.grid.clone().expect("IQ2_S has a grid")));
             }
         }
         // binding 0 is the weights
@@ -191,10 +198,10 @@ impl DeviceMatrix {
                 })
                 .collect::<Vec<_>>(),
         });
-        let groups = if self.rows as u32 <= WRAP {
-            (self.rows.max(1) as u32, 1)
-        } else {
-            (WRAP, (self.rows as u32).div_ceil(WRAP))
+        let groups = match self.ty {
+            Weights::Q8_0 if self.rows as u32 <= WRAP => (self.rows.max(1) as u32, 1),
+            Weights::Q8_0 => (WRAP, (self.rows as u32).div_ceil(WRAP)),
+            Weights::Iq2S => (self.rows.div_ceil(8).max(1) as u32, 1),
         };
         Ok(Call {
             bind,

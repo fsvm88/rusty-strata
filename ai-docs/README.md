@@ -50,7 +50,7 @@ Status column is the spec's own status line. Coverage is what `cargo run -q -p x
 | [S17c](specs/S17c-qwen2moe.md) | `qwen2moe` | implemented; llama.cpp oracle on a synthetic file; open S17c-U12 (Q8_0 float-order deviation); no real file |
 | [S17d](specs/S17d-mixtral.md) | Mixtral (`llama` with experts) | implemented; llama.cpp oracle on a synthetic file; Q8_0 drift finding closed (ADR 0008); no real file |
 | S18 | Vision input | deferred (not requested; no spec file) |
-| [S19](specs/S19-gpu-backend.md) | GPU backend: device graph, op list, numerics, memory budget, MoE, G1-G5 | drafted; G1 (dense layer) and G2 (MoE layer, R013-R020) implemented as test-only layer harnesses, R010 amended; G2b, G3-G5 not started |
+| [S19](specs/S19-gpu-backend.md) | GPU backend: device graph, op list, numerics, memory budget, MoE, K-quant kernels, G1-G5 | drafted; G1 (dense layer), G2 (MoE layer, R013-R020) and G2b (IQ2_S, Q4_K, Q6_K kernels with a device Q8_K quantiser, R021-R032) implemented as test-only harnesses; the other K types, G2c, G3-G5 not started |
 
 Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S18) with the same statuses.
 
@@ -66,6 +66,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S18) w
 - [0008](decisions/0008-mixtral-is-llama-with-experts.md) Mixtral is `llama` with experts; dense llama is refused (accepted)
 - [0009](decisions/0009-gpu-wgpu-wgsl-spike.md) GPU spike: wgpu/WGSL, optional `strata-gpu` crate; spike result plus G1 follow-up notes, **not** accepted as a backend
 - [0010](decisions/0010-moe-routing-on-device.md) MoE routing on the device: CPU tie order in the device top-k, a 1e-5 probability margin at layer level, counted routing flips (G2 harness)
+- [0011](decisions/0011-k-quant-kernels-on-device.md) K-quant kernels on the device: `WeightKind` with CPU activation types, device Q8_K quantiser, `dot4I8Packed` with a sign split (G2b harness)
 
 ## Research (`research/`)
 
@@ -102,6 +103,7 @@ Outside `ai-docs/` but part of the evidence chain:
 - **Tokenizer:** gpt2 BPE with the `qwen35`, `qwen2` and `llama-bpe` pre-tokenizers; SentencePiece (`llama`). Goldens against llama.cpp: real Qwen vocabulary 1704/1704; SPM on a synthetic vocabulary and on llama.cpp's own SPM test vocabulary.
 - **Spike and G1 (not a backend):** `strata-gpu` (optional, wgpu 30 / WGSL, ADR 0009, S19): spike kernels (Q8_0 and IQ2_S matvec, gated delta-net step; worst relative error 1.6e-7 and 6.6e-7 against the CPU path) and the G1 device graph: one dense qwen3moe-style layer in one submission per token, per stage 4.4e-7 against the CPU ops, end to end 1.6e-7 to 2.3e-7 on three shapes and 4.8e-3 on one token of a fourth, where one attention-output quant differs and cascades (S19-R010; flip-aware bound 2e-2). Release timing for one 50 MB layer: 438 us wall per token on the device, 246 us GPU pass, 1141 us on the CPU reference. Benchmarks are ignored tests. No model uses the crate. Tests skip without a Vulkan adapter.
 - **G2 (not a backend):** the MoE layer (`strata_gpu::MoeLayer`, S19-R013..R020) runs router, softmax, top-k, indirect expert matvecs, SwiGLU, combine and an optional shared expert in the attention layer's submission. 0 routing flips and 3 exact-tie tokens on four shapes; stages at most 6.5e-7; end to end at most 1.4e-3 (flip-aware). Tie order and the margin rule: ADR 0010. Timing for three rotated 128-expert layers (2048 hidden, expert width 512, top-8): 635 us wall and 356 us GPU pass per token (the GPU figure with warm weights) against 3213 us for the CPU layer; process VRAM peaked at 1402 MB, inside the budget, after two memory fixes in `strata-gpu` (S19-R020). Not done: the model-file loader, whole-model KV, prefill, sampling on device, multi-layer graphs (the bench runs three layers in turn, not one graph), and expert types other than Q8_0.
+- **G2b (not a backend):** device K-quant kernels (S19-R021..R032, ADR 0011): IQ2_S, Q4_K and Q6_K matvec with a device Q8_K quantiser (0 of 2048 quants off by one LSB in the test), grouped expert variant, `WeightKind` in the dense and MoE layers. Kernels against `vec_dot_scalar` within 1.5e-7 norm-wise; mutation checks caught; dense and MoE layer tests pass with IQ2_S, Q4_K and Q6_K. Bench: GPU 20% (IQ2_S) to 48% (Q4_K) of nominal bandwidth on 2048x4096, 4.4x to 9.2x faster than AVX2 on 32 threads. The other integer types (IQ2_XXS, IQ3_XXS, IQ4_XS, Q5_K, Q2_0, IQ1_M, IQ3_S) are not on the device.
 
 **Partial**
 

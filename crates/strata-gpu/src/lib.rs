@@ -3,6 +3,9 @@
 //!
 //! - [`DeviceMatrix`]: quantised matrix-vector product, Q8_0 weights with f32 activations, and IQ2_S weights with Q8_K
 //!   activations (the integer scheme of `strata_gguf::vecdot`). Spike kernels, one call per submission.
+//! - [`WeightKind`] and [`Ops::matvec_kind`] (spec S19, G2b): the IQ2_S, Q4_K and Q6_K matvec kernels with Q8_K
+//!   activations quantised on the device (ADR 0011); Q8_0 goes through the same dispatch. The layers take a kind per
+//!   matrix ([`LayerKinds`], [`MoeKinds`]).
 //! - [`GdnStep`]: the gated delta-net recurrence step (`strata_engine::deltanet::delta_step`), state kept on the device.
 //! - [`MoeLayer`] (spec S19, G2): one MoE layer on the device (router, softmax and top-k, grouped expert matvecs with
 //!   device-side expert ids, SwiGLU, weighted combine, optional shared expert), in the same single-submission graph.
@@ -14,10 +17,12 @@
 //! Host code only; no `unsafe`. Creating a [`Gpu`] is the only thing that touches a GPU. [`Gpu::new`] returns
 //! `Ok(None)` when no Vulkan adapter exists, so callers can skip.
 
+mod act;
 mod attn;
 mod gdn;
 mod gpu;
 mod graph;
+mod kquant;
 mod layer;
 mod matvec;
 mod moe_layer;
@@ -25,7 +30,8 @@ mod ops;
 
 pub use gdn::GdnStep;
 pub use gpu::{Gpu, GpuError, f32_bytes};
-pub use graph::{Graph, Step, Timer};
+pub use graph::{Graph, Step, Timer, step_spans_ns};
+pub use kquant::{ActKind, AttnKinds, LayerKinds, MoeKinds, WeightKind, iq2s_grid_bytes};
 pub use layer::{DenseLayer, LayerShape, LayerTrace, LayerWeights};
 pub use matvec::{Call, DeviceMatrix, MatvecKernels, Weights, batch_wall_ns, gpu_spans_ns};
 pub use moe_layer::{

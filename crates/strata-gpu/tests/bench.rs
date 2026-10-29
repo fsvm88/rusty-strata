@@ -11,7 +11,7 @@ mod common;
 
 use std::time::Instant;
 
-use common::{Rng, gpu_or_skip};
+use common::{Rng, gpu_or_skip, kquant_rows};
 use strata_engine::linear::Matrix;
 use strata_gguf::GgmlType;
 use strata_gpu::{DeviceMatrix, MatvecKernels, Weights, batch_wall_ns, f32_bytes, gpu_spans_ns};
@@ -505,4 +505,131 @@ fn bench_moe_layer() {
 /// The card-wide counter right now, for the report (0 without the counter).
 fn after_upload_card(vram: &Option<std::path::PathBuf>) -> u64 {
     vram.as_deref().and_then(read_bytes).unwrap_or(0)
+}
+
+/// Kernel benchmark of the device matvec per weight kind (spec S19-R032): a 2048 x 4096 projection and a 512 x 2048
+/// expert-sized matrix, cache-cold by rotating over 256 MiB of distinct weights. Device time is the GPU timestamp of each
+/// dispatch (kernel only: the activation was quantised once beforehand). CPU time is `Matrix::matvec` (AVX2 kernels when
+/// `simd_enabled`, the rayon pool) over the same rotation, including its own activation quantisation.
+#[test]
+#[ignore = "measurement, run with --ignored --nocapture"]
+fn bench_kquant() {
+    use strata_gpu::{Graph, Ops, WeightKind, step_spans_ns};
+    let Some(gpu) = gpu_or_skip("bench_kquant") else {
+        return;
+    };
+    let info = gpu.info();
+    println!(
+        "adapter: {} | driver: {} ({}) | backend: {:?} | timestamps: {} | cpu threads: {} | cpu simd (AVX2): {}",
+        info.name,
+        info.driver,
+        info.driver_info,
+        info.backend,
+        gpu.timestamps(),
+        rayon::current_num_threads(),
+        strata_gguf::vecdot::simd_enabled()
+    );
+    let vram_card = vram_used_path();
+    let proc0 = my_vram_bytes();
+    let card0 = after_upload_card(&vram_card);
+    println!(
+        "VRAM before: this process {:.0} MB, card-wide {:.0} MB",
+        proc0 as f64 / 1e6,
+        card0 as f64 / 1e6
+    );
+    let ops = Ops::new(&gpu);
+    let mut rng = Rng::new(9100);
+    println!(
+        "{:<8} {:>12} {:>5} {:>10} {:>9} {:>9} {:>8} {:>10} {:>9} {:>9} {:>8}",
+        "kind",
+        "shape",
+        "mats",
+        "bytes/call",
+        "gpu us",
+        "ns/weight",
+        "GB/s",
+        "% nominal",
+        "cpu us",
+        "cpu GB/s",
+        "gpu/cpu"
+    );
+    let mut peak_proc = proc0;
+    for (rows, cols) in [(2048usize, 4096usize), (512, 2048)] {
+        for kind in [
+            WeightKind::Q8_0,
+            WeightKind::Iq2S,
+            WeightKind::Q4K,
+            WeightKind::Q6K,
+        ] {
+            let per_call = rows * (cols / kind.block()) * kind.block_bytes();
+            let n = (WORKING_SET / per_call as u64).max(2) as usize;
+            let datas: Vec<Vec<u8>> = (0..n)
+                .map(|_| kquant_rows(&mut rng, kind, rows, cols, 0.05))
+                .collect();
+            let x: Vec<f32> = (0..cols).map(|_| rng.unit()).collect();
+            // device: quantise the activation once, then one matvec step per matrix (rotated)
+            let xb = ops.buf_f32(&x);
+            let act = kind.act();
+            let qa = ops.buf_zero(cols as u64);
+            let da = ops.buf_zero((cols / act.block() * 4) as u64);
+            let y = ops.buf_zero((rows * 4) as u64);
+            let mut pre = Graph::new();
+            pre.push(ops.quantize_act(act, &xb, &qa, &da, cols as u32));
+            pre.execute(&gpu, None);
+            gpu.wait().expect("wait");
+            let wbufs: Vec<wgpu::Buffer> = datas.iter().map(|d| gpu.upload(d)).collect();
+            let passes = (2 * n).max(200);
+            let steps: Vec<_> = (0..passes)
+                .map(|i| {
+                    ops.matvec_kind(kind, &wbufs[i % n], &qa, &da, &y, rows as u32, cols as u32)
+                })
+                .collect();
+            let _ = step_spans_ns(&gpu, &steps[..n.min(passes)]).expect("warm");
+            let spans = step_spans_ns(&gpu, &steps).expect("spans");
+            let gpu_ns = median(spans.iter().map(|(b, e)| e - b).collect());
+            let gbs = per_call as f64 / gpu_ns;
+            peak_proc = peak_proc.max(my_vram_bytes());
+
+            // CPU: the reference matrices (the same bytes), rotated the same way
+            let cpu_mats: Vec<Matrix> = datas
+                .iter()
+                .map(|d| Matrix::new(d, kind.ggml(), rows, cols).expect("cpu matrix"))
+                .collect();
+            let mut out = vec![0f32; rows];
+            for m in cpu_mats.iter().take(3) {
+                m.matvec(&x, &mut out);
+            }
+            let mut cpu = Vec::new();
+            for i in 0..(4 * n).max(40) {
+                let t = Instant::now();
+                cpu_mats[i % n].matvec(&x, &mut out);
+                cpu.push(t.elapsed().as_secs_f64() * 1e9);
+            }
+            let cpu_ns = median(cpu);
+            let shape = format!("{rows}x{cols}");
+            println!(
+                "{:<8} {:>12} {:>5} {:>10} {:>9.1} {:>9.3} {:>8.1} {:>9.1}% {:>9.1} {:>9.1} {:>7.2}x",
+                format!("{kind:?}"),
+                shape,
+                n,
+                per_call,
+                gpu_ns / 1e3,
+                gpu_ns / (rows * cols) as f64,
+                gbs,
+                100.0 * gbs / PEAK_GBS,
+                cpu_ns / 1e3,
+                per_call as f64 / cpu_ns,
+                cpu_ns / gpu_ns
+            );
+            drop(wbufs);
+            drop(steps);
+        }
+    }
+    let card1 = after_upload_card(&vram_card);
+    println!(
+        "VRAM after: this process {:.0} MB (peak sampled during the run {:.0} MB), card-wide {:.0} MB; budget 1.5 GiB = 1610 MB",
+        my_vram_bytes() as f64 / 1e6,
+        peak_proc as f64 / 1e6,
+        card1 as f64 / 1e6
+    );
 }

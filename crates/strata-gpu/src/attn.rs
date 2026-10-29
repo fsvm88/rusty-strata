@@ -2,12 +2,14 @@
 //! NEOX rope, the device KV append, single-token GQA attention, the output projection and the residual. Shared by
 //! [`crate::DenseLayer`] and [`crate::MoeLayer`]; it returns its dispatches for the caller's graph.
 
+use crate::act::Acts;
 use crate::gpu::Gpu;
 use crate::graph::Step;
+use crate::kquant::AttnKinds;
 use crate::layer::LayerShape;
 use crate::ops::{AttnBuffers, AttnDims, Ops};
 
-/// Device-resident attention weights: f32 gains and the Q8_0 projections (raw GGUF bytes).
+/// Device-resident attention weights: f32 gains and the projections (raw GGUF bytes, each of its kind).
 pub(crate) struct AttnDevice {
     pub attn_norm: wgpu::Buffer,
     pub q_norm: wgpu::Buffer,
@@ -16,6 +18,7 @@ pub(crate) struct AttnDevice {
     pub wk: wgpu::Buffer,
     pub wv: wgpu::Buffer,
     pub wo: wgpu::Buffer,
+    pub kinds: AttnKinds,
 }
 
 /// The attention dispatches of one layer and the buffers their trace and tests read.
@@ -64,8 +67,8 @@ pub(crate) fn attention(gpu: &Gpu, ops: &Ops, s: &LayerShape, d: &AttnDevice) ->
     };
     let x_in = st(e * 4);
     let h1 = st(e * 4);
-    let qa1 = st(e);
-    let da1 = st(e / 32 * 4);
+    let h1_acts = Acts::new(gpu, e, &[d.kinds.q.act(), d.kinds.k.act(), d.kinds.v.act()]);
+    let att_acts = Acts::new(gpu, qdim, &[d.kinds.o.act()]);
     let q_raw = st(qdim * 4);
     let k_raw = st(kvdim * 4);
     let v_raw = st(kvdim * 4);
@@ -76,8 +79,6 @@ pub(crate) fn attention(gpu: &Gpu, ops: &Ops, s: &LayerShape, d: &AttnDevice) ->
     let vc = st(mc * kvdim * 4);
     let sc = st(nh * mc * 4);
     let att = st(qdim * 4);
-    let qa_att = st(qdim);
-    let da_att = st(qdim / 32 * 4);
     let att_o = st(e * 4);
     let x1 = st(e * 4);
     let cs = st(hd * 4);
@@ -90,12 +91,17 @@ pub(crate) fn attention(gpu: &Gpu, ops: &Ops, s: &LayerShape, d: &AttnDevice) ->
         max_ctx: mc as u32,
     };
     let eps = s.eps;
-    let steps = vec![
-        ops.rmsnorm(&x_in, &d.attn_norm, &h1, e as u32, 1, eps),
-        ops.quantize(&h1, &qa1, &da1, e as u32),
-        ops.matvec(&d.wq, &qa1, &da1, &q_raw, qdim as u32, e as u32),
-        ops.matvec(&d.wk, &qa1, &da1, &k_raw, kvdim as u32, e as u32),
-        ops.matvec(&d.wv, &qa1, &da1, &v_raw, kvdim as u32, e as u32),
+    let mut steps = vec![ops.rmsnorm(&x_in, &d.attn_norm, &h1, e as u32, 1, eps)];
+    steps.extend(h1_acts.steps(ops, &h1));
+    let (qa1, da1) = h1_acts.get(d.kinds.q.act());
+    let (ka1, dk1) = h1_acts.get(d.kinds.k.act());
+    let (va1, dv1) = h1_acts.get(d.kinds.v.act());
+    steps.extend([
+        ops.matvec_kind(d.kinds.q, &d.wq, qa1, da1, &q_raw, qdim as u32, e as u32),
+        ops.matvec_kind(d.kinds.k, &d.wk, ka1, dk1, &k_raw, kvdim as u32, e as u32),
+        ops.matvec_kind(d.kinds.v, &d.wv, va1, dv1, &v_raw, kvdim as u32, e as u32),
+    ]);
+    let rest = vec![
         ops.rmsnorm(&q_raw, &d.q_norm, &qn, hd as u32, nh as u32, eps),
         ops.rmsnorm(&k_raw, &d.k_norm, &kn, hd as u32, nkv as u32, eps),
         ops.rope(&qn, &q_rot, &cs, &tok, [nh as u32, hd as u32, 0]),
@@ -112,10 +118,20 @@ pub(crate) fn attention(gpu: &Gpu, ops: &Ops, s: &LayerShape, d: &AttnDevice) ->
             &tok,
             dims,
         ),
-        ops.quantize(&att, &qa_att, &da_att, qdim as u32),
-        ops.matvec(&d.wo, &qa_att, &da_att, &att_o, e as u32, qdim as u32),
-        ops.add(&x_in, &att_o, &x1, e as u32),
     ];
+    steps.extend(rest);
+    steps.extend(att_acts.steps(ops, &att));
+    let (qa_att, da_att) = att_acts.get(d.kinds.o.act());
+    steps.push(ops.matvec_kind(
+        d.kinds.o,
+        &d.wo,
+        qa_att,
+        da_att,
+        &att_o,
+        e as u32,
+        qdim as u32,
+    ));
+    steps.push(ops.add(&x_in, &att_o, &x1, e as u32));
     Attention {
         steps,
         x_in,

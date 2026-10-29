@@ -141,3 +141,63 @@ impl Graph {
         Ok(t1.wrapping_sub(t0) as f64 * f64::from(gpu.timestamp_period_ns()))
     }
 }
+
+/// GPU begin and end timestamps (ns, relative to the first begin) of each step, each in its own compute pass, all in one
+/// submission: kernel time per dispatch with no host work between them (benchmarks only, spec S19-R032).
+///
+/// # Errors
+/// [`GpuError::Device`] when the adapter has no timestamp queries or the wait fails; [`GpuError::Map`] from the readback.
+pub fn step_spans_ns(gpu: &Gpu, steps: &[Step]) -> Result<Vec<(f64, f64)>, GpuError> {
+    if !gpu.timestamps() {
+        return Err(GpuError::Device(
+            "timestamp queries are not available".into(),
+        ));
+    }
+    let n = steps.len() as u32;
+    let set = gpu.device().create_query_set(&wgpu::QuerySetDescriptor {
+        label: None,
+        ty: wgpu::QueryType::Timestamp,
+        count: 2 * n,
+    });
+    let buf = gpu.storage_zeroed(
+        u64::from(2 * n) * 8,
+        wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let mut enc = gpu.encoder();
+    for (i, s) in steps.iter().enumerate() {
+        let i = i as u32;
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                query_set: &set,
+                beginning_of_pass_write_index: Some(2 * i),
+                end_of_pass_write_index: Some(2 * i + 1),
+            }),
+        });
+        pass.set_pipeline(&s.pipeline);
+        pass.set_bind_group(0, &s.bind, &[]);
+        pass.dispatch_workgroups(s.groups[0], s.groups[1], s.groups[2]);
+    }
+    enc.resolve_query_set(&set, 0..2 * n, &buf, 0);
+    gpu.submit(enc);
+    let raw = gpu.download(&buf, u64::from(2 * n) * 8)?;
+    let period = f64::from(gpu.timestamp_period_ns());
+    let ticks: Vec<u64> = raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    let t0 = ticks.first().copied().unwrap_or(0);
+    Ok(ticks
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[b, e]| {
+            (
+                b.wrapping_sub(t0) as f64 * period,
+                e.wrapping_sub(t0) as f64 * period,
+            )
+        })
+        .collect())
+}

@@ -16,9 +16,11 @@ const END_TO_END_TOL: f64 = 2e-2;
 const STRICT_TOL: f64 = 1e-3;
 use strata_engine::attention::{AttnShape, KvCache, KvFormat, attend_ungated};
 use strata_engine::ops::{rms_norm_weighted, silu};
-use strata_engine::quant::quantize_q8_0;
+use strata_engine::quant::{quantize_q8_0, quantize_q8_k};
 use strata_engine::rope::rope_text;
-use strata_gpu::{DenseLayer, GpuError, LayerShape, LayerWeights, Ops};
+use strata_gpu::{
+    ActKind, DenseLayer, GpuError, LayerKinds, LayerShape, LayerWeights, Ops, WeightKind,
+};
 
 /// Checks one token's stages, each on the device's own input for that stage (chained). Returns the worst stage error.
 fn check_stages(
@@ -105,14 +107,29 @@ fn check_stages(
     worst
 }
 
-/// Q8_0 quants that differ between two activation vectors, counted over whole blocks (the device's quantiser against
-/// the CPU's, on the same chain). Zero means the two sides quantise identically on this stage.
-fn quant_flips(cpu_side: &[f32], dev_side: &[f32]) -> usize {
-    let (a, b) = (quantize_q8_0(cpu_side), quantize_q8_0(dev_side));
-    a.iter()
-        .zip(&b)
-        .map(|(x, y)| x.qs.iter().zip(&y.qs).filter(|(p, q)| p != q).count())
-        .sum()
+/// Quants of activation type `act` that differ between two activation vectors, counted over whole blocks (the device's
+/// quantiser against the CPU's, on the same chain). Zero means the two sides quantise identically on this stage.
+fn quant_flips(act: ActKind, cpu_side: &[f32], dev_side: &[f32]) -> usize {
+    fn count<const N: usize>(
+        a: &[strata_engine::quant::Q80Block],
+        b: &[strata_engine::quant::Q80Block],
+    ) -> usize {
+        let _ = N;
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| x.qs.iter().zip(&y.qs).filter(|(p, q)| p != q).count())
+            .sum()
+    }
+    match act {
+        ActKind::Q8_0 => count::<32>(&quantize_q8_0(cpu_side), &quantize_q8_0(dev_side)),
+        ActKind::Q8K => {
+            let (a, b) = (quantize_q8_k(cpu_side), quantize_q8_k(dev_side));
+            a.iter()
+                .zip(&b)
+                .map(|(x, y)| x.qs.iter().zip(&y.qs).filter(|(p, q)| p != q).count())
+                .sum()
+        }
+    }
 }
 
 /// Runs `tokens` consecutive tokens through the device layer and the CPU layer. Every stage is checked on the device's
@@ -124,11 +141,12 @@ fn check_shape(
     gpu: &strata_gpu::Gpu,
     ops: &Ops,
     s: LayerShape,
+    kinds: LayerKinds,
     seed: u64,
     tokens: usize,
 ) -> (f64, f64, usize, f64, f64) {
     let mut rng = Rng::new(seed);
-    let w = Weights::random(&mut rng, &s);
+    let w = Weights::random_kinds(&mut rng, &s, kinds);
     let mut dev = DenseLayer::new(ops, s, &w.view()).expect("device layer");
     let mut cpu = CpuLayer::new(s, w.view());
     let (mut worst_stage, mut worst_e2e, mut flipped, mut worst_flipped) =
@@ -140,10 +158,10 @@ fn check_shape(
         worst_stage = worst_stage.max(check_stages(gpu, &dev, &cpu, &x, pos, &got));
         let t = dev.trace(gpu).expect("trace");
         let per_stage = [
-            quant_flips(&cpu.stages.h, &t.h1),
-            quant_flips(&cpu.stages.att, &t.att),
-            quant_flips(&cpu.stages.h2, &t.h2),
-            quant_flips(&cpu.stages.act, &t.act),
+            quant_flips(kinds.attn.q.act(), &cpu.stages.h, &t.h1),
+            quant_flips(kinds.attn.o.act(), &cpu.stages.att, &t.att),
+            quant_flips(kinds.gate.act(), &cpu.stages.h2, &t.h2),
+            quant_flips(kinds.down.act(), &cpu.stages.act, &t.act),
         ];
         let flips: usize = per_stage.iter().sum();
         let e2e = rel_err(&got, &want);
@@ -235,8 +253,14 @@ fn dense_layer_matches_cpu_over_shapes_and_tokens() {
         ),
     ];
     for (i, (name, s)) in shapes.iter().enumerate() {
-        let (stage, e2e, flipped, worst_flipped, kv) =
-            check_shape(&gpu, &ops, *s, 200 + i as u64, 12);
+        let (stage, e2e, flipped, worst_flipped, kv) = check_shape(
+            &gpu,
+            &ops,
+            *s,
+            LayerKinds::all(WeightKind::Q8_0),
+            200 + i as u64,
+            12,
+        );
         eprintln!(
             "shape {name}: worst stage {stage:.2e}; end-to-end worst {e2e:.2e} (tokens with a quant flip: {flipped} of 12, worst of those {worst_flipped:.2e}); kv cache {kv:.2e}"
         );
@@ -291,4 +315,80 @@ fn layer_errors_are_typed_and_the_context_never_wraps() {
     // the context is full: the next token is refused, not written over an old cell
     assert!(matches!(dev.forward(&gpu, &x), Err(GpuError::Shape(_))));
     assert_eq!(dev.pos(), 2);
+}
+
+// covers S19-R021
+// covers S19-R029
+// covers S19-R030
+/// The K kinds on the device layer, all four shapes: IQ2_S, Q4_K and Q6_K projections and feed-forward matrices, with
+/// the same two checks as the Q8_0 test (S19-R010), each activation quantised with its own kind's rule.
+#[test]
+fn dense_layer_k_kinds_match_cpu_over_shapes_and_tokens() {
+    let Some(gpu) = gpu_or_skip("dense_layer_k_kinds_match_cpu_over_shapes_and_tokens") else {
+        return;
+    };
+    let ops = Ops::new(&gpu);
+    let shapes = [
+        (
+            "A",
+            LayerShape {
+                n_embd: 256,
+                n_head: 4,
+                n_kv_head: 4,
+                head_dim: 64,
+                ffn: 512,
+                max_ctx: 16,
+                eps: 1e-6,
+                rope_base: 10_000.0,
+            },
+        ),
+        (
+            "B",
+            LayerShape {
+                n_embd: 512,
+                n_head: 8,
+                n_kv_head: 2,
+                head_dim: 64,
+                ffn: 768,
+                max_ctx: 16,
+                eps: 1e-6,
+                rope_base: 10_000.0,
+            },
+        ),
+        (
+            "C",
+            LayerShape {
+                n_embd: 256,
+                n_head: 4,
+                n_kv_head: 1,
+                head_dim: 128,
+                ffn: 512,
+                max_ctx: 16,
+                eps: 1e-6,
+                rope_base: 1_000_000.0,
+            },
+        ),
+        (
+            "D",
+            LayerShape {
+                n_embd: 1024,
+                n_head: 8,
+                n_kv_head: 1,
+                head_dim: 128,
+                ffn: 1536,
+                max_ctx: 16,
+                eps: 1e-6,
+                rope_base: 1_000_000.0,
+            },
+        ),
+    ];
+    for kind in [WeightKind::Iq2S, WeightKind::Q4K, WeightKind::Q6K] {
+        for (i, (name, s)) in shapes.iter().enumerate() {
+            let (stage, e2e, flipped, worst_flipped, kv) =
+                check_shape(&gpu, &ops, *s, LayerKinds::all(kind), 300 + i as u64, 12);
+            eprintln!(
+                "{kind:?} shape {name}: worst stage {stage:.2e}; end-to-end worst {e2e:.2e} (tokens with a quant flip: {flipped} of 12, worst of those {worst_flipped:.2e}); kv cache {kv:.2e}"
+            );
+        }
+    }
 }

@@ -11,9 +11,12 @@ use common::{Rng, gpu_or_skip, rel_err, unit_vec};
 use strata_engine::attention::{AttnShape, KvCache, KvFormat, attend_ungated};
 use strata_engine::moe::top_k;
 use strata_engine::ops::{dot, rms_norm_weighted, sigmoid};
-use strata_engine::quant::quantize_q8_0;
+use strata_engine::quant::{quantize_q8_0, quantize_q8_k};
 use strata_engine::rope::rope_text;
-use strata_gpu::{Gpu, LayerShape, MoeLayer, MoeLayerWeights, MoeShape, Ops, RouterType};
+use strata_gpu::{
+    ActKind, Gpu, LayerShape, MoeKinds, MoeLayer, MoeLayerWeights, MoeShape, Ops, RouterType,
+    WeightKind,
+};
 
 /// Chained per-stage tolerance (norm-wise), as S19-R010 check 1.
 const STAGE_TOL: f64 = 1e-3;
@@ -26,13 +29,25 @@ const ROUTE_MARGIN: f64 = 1e-5;
 /// Tie margin on a token whose FFN input was quantised differently from the CPU (S19-R019).
 const ROUTE_MARGIN_Q: f64 = 1e-3;
 
-/// Q8_0 quants that differ between two activation vectors (the device's quantiser against the CPU's), counted per block.
-fn quant_flips(cpu_side: &[f32], dev_side: &[f32]) -> usize {
-    let (a, b) = (quantize_q8_0(cpu_side), quantize_q8_0(dev_side));
-    a.iter()
-        .zip(&b)
-        .map(|(x, y)| x.qs.iter().zip(&y.qs).filter(|(p, q)| p != q).count())
-        .sum()
+/// Quants of activation type `act` that differ between two activation vectors (the device's quantiser against the CPU's),
+/// counted per block.
+fn quant_flips(act: ActKind, cpu_side: &[f32], dev_side: &[f32]) -> usize {
+    match act {
+        ActKind::Q8_0 => {
+            let (a, b) = (quantize_q8_0(cpu_side), quantize_q8_0(dev_side));
+            a.iter()
+                .zip(&b)
+                .map(|(x, y)| x.qs.iter().zip(&y.qs).filter(|(p, q)| p != q).count())
+                .sum()
+        }
+        ActKind::Q8K => {
+            let (a, b) = (quantize_q8_k(cpu_side), quantize_q8_k(dev_side));
+            a.iter()
+                .zip(&b)
+                .map(|(x, y)| x.qs.iter().zip(&y.qs).filter(|(p, q)| p != q).count())
+                .sum()
+        }
+    }
 }
 
 /// The routing rule of S19-R019 for one token: the CPU probabilities `p`, the device's selection and the margin.
@@ -126,13 +141,13 @@ fn check_attention(
     let mut q = vec![0f32; nh * hd];
     let mut kr = vec![0f32; kd];
     let mut vv = vec![0f32; kd];
-    strata_engine::linear::Matrix::new(w.q, strata_gguf::GgmlType::Q8_0, nh * hd, e)
+    strata_engine::linear::Matrix::new(w.q, w.kinds.attn.q.ggml(), nh * hd, e)
         .expect("q")
         .matvec(&t.h1, &mut q);
-    strata_engine::linear::Matrix::new(w.k, strata_gguf::GgmlType::Q8_0, kd, e)
+    strata_engine::linear::Matrix::new(w.k, w.kinds.attn.k.ggml(), kd, e)
         .expect("k")
         .matvec(&t.h1, &mut kr);
-    strata_engine::linear::Matrix::new(w.v, strata_gguf::GgmlType::Q8_0, kd, e)
+    strata_engine::linear::Matrix::new(w.v, w.kinds.attn.v.ggml(), kd, e)
         .expect("v")
         .matvec(&t.h1, &mut vv);
     check("q_raw", &t.q_raw, &q);
@@ -161,7 +176,7 @@ fn check_attention(
     attend_ungated(&shape, &mut cache, &t.q_rot, dk, dv, None, &mut att);
     check("att", &t.att, &att);
     let mut o = vec![0f32; e];
-    strata_engine::linear::Matrix::new(w.o, strata_gguf::GgmlType::Q8_0, e, nh * hd)
+    strata_engine::linear::Matrix::new(w.o, w.kinds.attn.o.ggml(), e, nh * hd)
         .expect("o")
         .matvec(&t.att, &mut o);
     check("att_o", &t.att_o, &o);
@@ -191,9 +206,10 @@ fn check_shape(
     seed: u64,
     tokens: usize,
     mode: RouterMode,
+    kinds: MoeKinds,
 ) -> Summary {
     let mut rng = Rng::new(seed);
-    let owned = Owned::random(&mut rng, &s, mode);
+    let owned = Owned::random_kinds(&mut rng, &s, mode, kinds);
     let w = owned.view();
     let mut dev = MoeLayer::new(ops, s, &w).expect("device layer");
     let mut cpu = MoeCpu::new(s, w);
@@ -226,7 +242,7 @@ fn check_shape(
             "{s:?} token {pos} stage h2: rel err {err_h2:.2e}"
         );
         sum.worst_stage = sum.worst_stage.max(err_h2);
-        let ffn_flips = quant_flips(&h2, &t.h2);
+        let ffn_flips = quant_flips(ActKind::Q8_0, &h2, &t.h2);
         let margin = if ffn_flips == 0 {
             ROUTE_MARGIN
         } else {
@@ -331,10 +347,10 @@ fn check_shape(
 
         // end to end: the CPU chain follows the device's accepted selection (S19-R019); flip-aware bounds (S19-R010)
         let chain = cpu.chain(&x, pos as u32, Some((&dev_ids, &t.wts)));
-        let flips = quant_flips(&chain.h, &t.h1)
-            + quant_flips(&chain.att, &t.att)
-            + quant_flips(&chain.h2, &t.h2)
-            + quant_flips(&chain.act, &t.act);
+        let flips = quant_flips(kinds.attn.q.act(), &chain.h, &t.h1)
+            + quant_flips(kinds.attn.o.act(), &chain.att, &t.att)
+            + quant_flips(kinds.gate.act(), &chain.h2, &t.h2)
+            + quant_flips(kinds.down.act(), &chain.act, &t.act);
         let e2e = rel_err(&got, &chain.out);
         sum.worst_e2e = sum.worst_e2e.max(e2e);
         if flips == 0 {
@@ -454,7 +470,15 @@ fn moe_layer_matches_cpu_over_shapes_and_tokens() {
         ),
     ];
     for (name, s, seed, mode) in cases {
-        let sum = check_shape(&gpu, &ops, s, seed, 12, mode);
+        let sum = check_shape(
+            &gpu,
+            &ops,
+            s,
+            seed,
+            12,
+            mode,
+            MoeKinds::all(WeightKind::Q8_0),
+        );
         eprintln!(
             "shape {name} ({} experts top-{}, norm {}, shared {}, router {:?}): worst stage {:.2e}; end to end worst {:.2e} (quant-flip tokens {} of 12, worst of those {:.2e}); routing flips {}; near-tie tokens {} (margin {:e}); smallest gap {:.2e}; kv {:.2e}",
             s.n_expert,
@@ -472,5 +496,64 @@ fn moe_layer_matches_cpu_over_shapes_and_tokens() {
             sum.min_gap,
             sum.kv
         );
+    }
+}
+
+// covers S19-R016
+// covers S19-R018
+// covers S19-R019
+// covers S19-R028
+// covers S19-R029
+// covers S19-R030
+/// The K kinds on the MoE layer: IQ2_S and Q4_K attention, expert stacks and shared expert, with expert and shared widths of
+/// 256 (the K-kind down projection quantises 256-value blocks per slot, S19-R028). Same checks as the Q8_0 test.
+#[test]
+fn moe_layer_k_kinds_match_cpu() {
+    let Some(gpu) = gpu_or_skip("moe_layer_k_kinds_match_cpu") else {
+        return;
+    };
+    let ops = Ops::new(&gpu);
+    for kind in [WeightKind::Iq2S, WeightKind::Q4K, WeightKind::Q6K] {
+        let cases = [
+            (
+                "E",
+                shape(256, 4, 4, 64, 256, 8, 2, true, 0, RouterType::F32, 10_000.0),
+                400u64,
+                RouterMode::Random,
+            ),
+            (
+                "G",
+                shape(
+                    256,
+                    4,
+                    2,
+                    64,
+                    256,
+                    8,
+                    2,
+                    false,
+                    256,
+                    RouterType::F32,
+                    10_000.0,
+                ),
+                401,
+                RouterMode::DupHalf,
+            ),
+        ];
+        for (name, s, seed, mode) in cases {
+            let sum = check_shape(&gpu, &ops, s, seed, 12, mode, MoeKinds::all(kind));
+            eprintln!(
+                "{kind:?} shape {name} ({} experts top-{}, shared {}): worst stage {:.2e}; end to end worst {:.2e} (quant-flip tokens {} of 12, worst of those {:.2e}); routing flips {}; kv {:.2e}",
+                s.n_expert,
+                s.n_used,
+                s.shared_ffn,
+                sum.worst_stage,
+                sum.worst_e2e,
+                sum.quant_flip_tokens,
+                sum.worst_flipped_e2e,
+                sum.flips,
+                sum.kv
+            );
+        }
     }
 }

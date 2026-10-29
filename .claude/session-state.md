@@ -1,8 +1,8 @@
 # Session state (crash-resume journal)
 
-Updated (S19 G2, final: memory fixes, routing shader ordering, three-layer timing). HEAD `5c40d4b` (G1 committed there). The G2 work is **uncommitted, by request** (staged with `git add`, not committed). `scripts/ci.sh` exit 0 with a GPU adapter (554 passed, 21 ignored; spec coverage 337/347) and exit 0 with `STRATA_TEST_GPU=0` (GPU tests print SKIP). Attribution lines in the eventual commit: Co-Authored-By Claude Haiku 5.5.
+Updated (S19 G2b: K-quant kernels, WeightKind, device Q8_K quantiser). HEAD `a569f29` (G2 is committed there); **G2b is uncommitted, by request**. `scripts/ci.sh` exit 0 with a GPU adapter and with `STRATA_TEST_GPU=0` (561 passed, 22 ignored; spec coverage 347/359).
 
-**Uncommitted now:** S19 G2 MoE layer (`ai-docs/specs/S19-gpu-backend.md` G2 renumbering, R013-R020, results; `strata-gpu` `attn.rs` (shared attention half), `moe_layer.rs`, `ops.rs` MoE pipelines and runners, `route.wgsl`, `matvec_f32.wgsl`, `matvec_expert_q8.wgsl`, `swiglu_quant.wgsl`, `moe_combine.wgsl`, `layer.rs` refactor (G1 tests unchanged and green); tests `moe_ops.rs`, `moe_layer.rs`, `common/moe_ref.rs`; bench `bench_moe_layer`; ADR 0010; S11 R013, S08, architecture, both README indexes, glossary, CLAUDE.md state line).
+**Uncommitted now:** S19 G2b only (`ai-docs/specs/S19-gpu-backend.md` G2b section R021-R032 and status; `ADR 0011`; `strata-gpu` `kquant.rs`, `act.rs`, `shaders/kq_*.wgsl`, `kquant_main.wgsl`, `q8k_common.wgsl`, `quant_q8_k.wgsl`, `swiglu_quant_k.wgsl`; `ops.rs`, `layer.rs`, `attn.rs`, `moe_layer.rs` WeightKind wiring; `graph.rs` `step_spans_ns`; tests `tests/kquant.rs`, `bench.rs::bench_kquant`; `matvec_iq2_s.wgsl` removed).
 
 **Resume with:** `scripts/ci.sh`, then read `ai-docs/README.md` ("Current state"), then pick from Open below.
 
@@ -11,7 +11,7 @@ Updated (S19 G2, final: memory fixes, routing shader ordering, three-layer timin
 - Not built: HIP backend, expert offload/cache (S08 planner only), KV resident window (S07-R005), adaptive expert tier, VRAM elastic reserve, TUI, connect apps omp/pi/Hermes/OpenClaw.
 
 ## Open (none blocked on the user unless marked)
-- GPU (S19): G2 done (MoE layer, test-only). Next: G2b (IQ2_S with a device Q8_K quantiser, Q4_K/Q6_K, typed device-lost, typed wgpu validation errors), then G3 (residency with a RAM-mapped fallback; a real-expert-count memory test). Decision for the maintainer: whether WGSL counts as non-Rust code under ADR 0002 (still open; G1 and G2 add WGSL). S19-R001 and R002 have no direct test.
+- GPU (S19): G2 done (MoE layer, test-only). G2b done for IQ2_S, Q4_K, Q6_K (kernels, Q8_K quantiser, WeightKind in dense and MoE layers; IQ2_S at 20% of nominal bandwidth, the main open speed item). Not done: IQ2_XXS, IQ3_XXS, IQ4_XS, Q5_K, Q2_0, IQ1_M, IQ3_S kernels; G2c (typed device-lost, typed validation errors, shared scratch); then G3 (residency with a RAM-mapped fallback). Decision for the maintainer: whether WGSL counts as non-Rust code under ADR 0002.
 - GPU memory (S19-R020): two causes were found and fixed in `strata-gpu`: wgpu's default memory hint sub-allocates in power-of-two blocks (`Gpu::new` now requests `MemoryUsage`), and `write_buffer` staging stayed charged until the next submission (`Gpu::upload` now writes in 16 MiB chunks with an empty submit after each; these also apply to G1, re-measured unchanged). The final three-layer bench peaks at 1402 MB process VRAM (budget 1610 MB). An earlier three-layer run under the default hint exceeded the budget (card-wide VRAM 3.7 GB above baseline) and was not repeated before the fixes.
 - S17c-U12: qwen2moe Q8_0 seed-dependent deviation (one rounding flip at the output head, seeds 2 and 12). Cause known; not fixed.
 - MTP (S06): output-identical but slower than plain decoding on the real pack; acceptance on real text unmeasured. Part B (draft subset, adaptive length) not implemented, gate not met.

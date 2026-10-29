@@ -3,11 +3,12 @@
 //! and one submission; the host writes the input, the rope table and the token uniform, then reads the output once.
 
 use strata_engine::linear::Matrix;
-use strata_gguf::GgmlType;
 
+use crate::act::Acts;
 use crate::attn::{AttnDevice, attention};
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Timer};
+use crate::kquant::{LayerKinds, WeightKind};
 use crate::ops::{Ops, rope_table};
 
 /// Shape of one layer (spec S19-R009). `ffn` is the dense feed-forward width.
@@ -65,11 +66,13 @@ impl LayerShape {
     }
 }
 
-/// The weights of one layer: norm gains in f32, and each matrix as raw Q8_0 GGUF bytes (rows of `cols` values, shape
-/// given by the layer shape). `q`, `k`, `v`: `[n_head * hd, n_embd]`, `[n_kv * hd, n_embd]`, `[n_kv * hd, n_embd]`;
-/// `o`: `[n_embd, n_head * hd]`; `gate`, `up`: `[ffn, n_embd]`; `down`: `[n_embd, ffn]`.
+/// The weights of one layer: norm gains in f32, and each matrix as raw GGUF bytes of its kind (`kinds`, S19-R029;
+/// rows of `cols` values, shape given by the layer shape). `q`, `k`, `v`: `[n_head * hd, n_embd]`, `[n_kv * hd, n_embd]`,
+/// `[n_kv * hd, n_embd]`; `o`: `[n_embd, n_head * hd]`; `gate`, `up`: `[ffn, n_embd]`; `down`: `[n_embd, ffn]`.
 #[derive(Clone, Copy)]
 pub struct LayerWeights<'a> {
+    /// The weight kind of each matrix.
+    pub kinds: LayerKinds,
     /// Attention input norm gain `[n_embd]`.
     pub attn_norm: &'a [f32],
     /// Per-head query norm gain `[head_dim]`.
@@ -78,24 +81,31 @@ pub struct LayerWeights<'a> {
     pub k_norm: &'a [f32],
     /// Feed-forward input norm gain `[n_embd]`.
     pub ffn_norm: &'a [f32],
-    /// Query projection (Q8_0 bytes).
+    /// Query projection (bytes of `kinds.attn.q`).
     pub q: &'a [u8],
-    /// Key projection (Q8_0 bytes).
+    /// Key projection (bytes of `kinds.attn.k`).
     pub k: &'a [u8],
-    /// Value projection (Q8_0 bytes).
+    /// Value projection (bytes of `kinds.attn.v`).
     pub v: &'a [u8],
-    /// Output projection (Q8_0 bytes).
+    /// Output projection (bytes of `kinds.attn.o`).
     pub o: &'a [u8],
-    /// Feed-forward gate projection (Q8_0 bytes).
+    /// Feed-forward gate projection (bytes of `kinds.gate`).
     pub gate: &'a [u8],
-    /// Feed-forward up projection (Q8_0 bytes).
+    /// Feed-forward up projection (bytes of `kinds.up`).
     pub up: &'a [u8],
-    /// Feed-forward down projection (Q8_0 bytes).
+    /// Feed-forward down projection (bytes of `kinds.down`).
     pub down: &'a [u8],
 }
 
-fn check_matrix(name: &str, data: &[u8], rows: usize, cols: usize) -> Result<(), GpuError> {
-    Matrix::new(data, GgmlType::Q8_0, rows, cols)
+fn check_matrix(
+    name: &str,
+    data: &[u8],
+    rows: usize,
+    cols: usize,
+    kind: WeightKind,
+) -> Result<(), GpuError> {
+    kind.check_cols(cols, name)?;
+    Matrix::new(data, kind.ggml(), rows, cols)
         .map(|_| ())
         .map_err(|e| GpuError::Shape(format!("{name}: {e}")))
 }
@@ -225,13 +235,14 @@ impl DenseLayer {
         check_len("q_norm", w.q_norm.len(), hd)?;
         check_len("k_norm", w.k_norm.len(), hd)?;
         check_len("ffn_norm", w.ffn_norm.len(), e)?;
-        check_matrix("q", w.q, qdim, e)?;
-        check_matrix("k", w.k, kvdim, e)?;
-        check_matrix("v", w.v, kvdim, e)?;
-        check_matrix("o", w.o, e, qdim)?;
-        check_matrix("gate", w.gate, f, e)?;
-        check_matrix("up", w.up, f, e)?;
-        check_matrix("down", w.down, e, f)?;
+        let k = w.kinds;
+        check_matrix("q", w.q, qdim, e, k.attn.q)?;
+        check_matrix("k", w.k, kvdim, e, k.attn.k)?;
+        check_matrix("v", w.v, kvdim, e, k.attn.v)?;
+        check_matrix("o", w.o, e, qdim, k.attn.o)?;
+        check_matrix("gate", w.gate, f, e, k.gate)?;
+        check_matrix("up", w.up, f, e, k.up)?;
+        check_matrix("down", w.down, e, f, k.down)?;
 
         let gpu = ops.gpu();
         let st = |bytes: usize| {
@@ -249,6 +260,7 @@ impl DenseLayer {
             wk: gpu.upload(w.k),
             wv: gpu.upload(w.v),
             wo: gpu.upload(w.o),
+            kinds: k.attn,
         };
         let ffn_norm = gain(w.ffn_norm);
         let (wgate, wup, wdown) = (gpu.upload(w.gate), gpu.upload(w.up), gpu.upload(w.down));
@@ -260,23 +272,28 @@ impl DenseLayer {
             g.push(step);
         }
         let h2 = st(e * 4);
-        let qa_h2 = st(e);
-        let da_h2 = st(e / 32 * 4);
         let gate = st(f * 4);
         let up = st(f * 4);
         let act = st(f * 4);
-        let qa_act = st(f);
-        let da_act = st(f / 32 * 4);
         let ffn_o = st(e * 4);
         let x_out = st(e * 4);
         let tok_bufs = (a.x_in.clone(), a.tok.clone(), a.cs.clone());
+        let h2_acts = Acts::new(gpu, e, &[k.gate.act(), k.up.act()]);
+        let act_acts = Acts::new(gpu, f, &[k.down.act()]);
         g.push(ops.rmsnorm(&a.x1, &ffn_norm, &h2, e as u32, 1, eps));
-        g.push(ops.quantize(&h2, &qa_h2, &da_h2, e as u32));
-        g.push(ops.matvec(&wgate, &qa_h2, &da_h2, &gate, f as u32, e as u32));
-        g.push(ops.matvec(&wup, &qa_h2, &da_h2, &up, f as u32, e as u32));
+        for step in h2_acts.steps(ops, &h2) {
+            g.push(step);
+        }
+        let (qa_g, da_g) = h2_acts.get(k.gate.act());
+        let (qa_u, da_u) = h2_acts.get(k.up.act());
+        g.push(ops.matvec_kind(k.gate, &wgate, qa_g, da_g, &gate, f as u32, e as u32));
+        g.push(ops.matvec_kind(k.up, &wup, qa_u, da_u, &up, f as u32, e as u32));
         g.push(ops.silu_mul(&gate, &up, &act, f as u32));
-        g.push(ops.quantize(&act, &qa_act, &da_act, f as u32));
-        g.push(ops.matvec(&wdown, &qa_act, &da_act, &ffn_o, e as u32, f as u32));
+        for step in act_acts.steps(ops, &act) {
+            g.push(step);
+        }
+        let (qa_d, da_d) = act_acts.get(k.down.act());
+        g.push(ops.matvec_kind(k.down, &wdown, qa_d, da_d, &ffn_o, e as u32, f as u32));
         g.push(ops.add(&a.x1, &ffn_o, &x_out, e as u32));
 
         let trace = TraceBufs {
