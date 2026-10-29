@@ -151,6 +151,7 @@ pub struct MockEngine {
     loaded: AtomicBool,
     fail_load: AtomicBool,
     stall_after: Mutex<Option<usize>>,
+    panic_next: AtomicBool,
     slot: Mutex<Option<usize>>,
     /// How many times the weights were loaded.
     pub loads: std::sync::atomic::AtomicUsize,
@@ -196,6 +197,7 @@ impl MockEngine {
             loaded: AtomicBool::new(true),
             fail_load: AtomicBool::new(false),
             stall_after: Mutex::new(None),
+            panic_next: AtomicBool::new(false),
             slot: Mutex::new(None),
             loads: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -237,6 +239,11 @@ impl MockEngine {
     pub fn with_context(mut self, n: usize) -> Self {
         self.context = n;
         self
+    }
+
+    /// Makes the next generation panic, as a bug in a real engine would.
+    pub fn panic_on_next(&self) {
+        self.panic_next.store(true, Ordering::SeqCst);
     }
 
     /// Sets a per-token delay.
@@ -311,6 +318,10 @@ impl Engine for MockEngine {
         on_token: &mut dyn FnMut(u32),
     ) -> Result<GenStats, EngineError> {
         self.load()?;
+        assert!(
+            !self.panic_next.swap(false, Ordering::SeqCst),
+            "injected engine panic"
+        );
         let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_concurrent.fetch_max(now, Ordering::SeqCst);
         let res = self.generate_inner(req, cancel, on_token);

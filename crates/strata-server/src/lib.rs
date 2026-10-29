@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::engine::{Engine, Finish, GenRequest};
+use crate::engine::{Engine, EngineError, Finish, GenRequest};
 use crate::error::ApiError;
 use crate::openai::{ChatRequest, parse_chat_request};
 use crate::stop::StopMatcher;
@@ -471,13 +471,26 @@ fn spawn_generation(
                 }
             }
         };
-        let result = engine.generate(&gen_req, &cancel, &mut |id| {
-            metrics.token();
-            if let Ok(text) = detok.push(tok, id)
-                && !text.is_empty()
-            {
-                route(think.push(&text), &mut tools, &mut stops, &mut calls);
-            }
+        // a bug in the engine ends this request with an error; it must not wedge the server (spec S13-R005)
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.generate(&gen_req, &cancel, &mut |id| {
+                metrics.token();
+                if let Ok(text) = detok.push(tok, id)
+                    && !text.is_empty()
+                {
+                    route(think.push(&text), &mut tools, &mut stops, &mut calls);
+                }
+            })
+        }))
+        .unwrap_or_else(|panic| {
+            let what = panic
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            Err(EngineError::Failed(format!(
+                "the engine failed unexpectedly ({what}); the next request starts again"
+            )))
         });
         done.store(true, Ordering::Relaxed);
         if silent.load(Ordering::Relaxed) {
