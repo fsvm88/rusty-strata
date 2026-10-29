@@ -211,3 +211,68 @@ fn mtp_names_a_draft_file_and_the_plan_says_which_source_drafts() {
         "an explicit 0 turns drafting off"
     );
 }
+
+// covers S13-R010
+#[test]
+fn threads_flag_is_reported_by_the_plan_and_zero_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = tiny_model(dir.path());
+    let m = m.to_str().unwrap();
+    let state = dir.path().join("state");
+    let (code, out, err) = launch(
+        &[
+            "--model",
+            m,
+            "--plan",
+            "--output",
+            "json",
+            "--threads",
+            "3",
+            "--port",
+            "18556",
+        ],
+        &state,
+    );
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["threads"].as_u64(), Some(3));
+
+    let (code, out, _) = launch(
+        &[
+            "--model", m, "--plan", "--output", "json", "--port", "18557",
+        ],
+        &state,
+    );
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert!(v["threads"].is_null(), "unset means auto: {v}");
+
+    let (code, _, err) = launch(
+        &["--model", m, "--plan", "--threads", "0", "--port", "18558"],
+        &state,
+    );
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--threads 0"), "{err}");
+}
+
+// covers S13-R010
+#[test]
+fn serve_refuses_zero_threads_before_loading_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = tiny_model(dir.path());
+    let o = Command::new(env!("CARGO_BIN_EXE_strata"))
+        .args([
+            "serve",
+            "--model",
+            m.to_str().unwrap(),
+            "--threads",
+            "0",
+            "--port",
+            "18559",
+        ])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "{err}");
+    assert!(err.contains("at least 1"), "{err}");
+}

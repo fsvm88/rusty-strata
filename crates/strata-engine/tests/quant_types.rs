@@ -2,7 +2,13 @@
 //! product path (integer kernel or dequantise-then-dot); any other ggml id is a typed error naming the id.
 #![allow(missing_docs)]
 
+#[path = "common/experts.rs"]
+mod experts;
+
+use experts::{Dims, Layer, Rng, random_layer, weights};
 use strata_engine::linear::Matrix;
+use strata_engine::moe::expert_ffn_add;
+use strata_engine::quant::ActQuant;
 use strata_gguf::vecdot::has_kernel;
 use strata_gguf::{GgmlType, GgufError, dequantize_row};
 
@@ -94,5 +100,118 @@ fn every_s01_type_dequantises_and_multiplies_zero_blocks() {
             y.iter().all(|v| *v == 0.0),
             "{ty:?}: zero weights must give zero products"
         );
+    }
+}
+
+// ---- S08-R014: the expert FFN path, every S01 type ----
+
+/// Seed of the expert weights and inputs (recorded in the failure message, S11-R014).
+const EXPERT_SEED: u64 = 0x0814_e7ff_0000_0001;
+
+/// Every row of a `rows x cols` matrix of `ty` (bytes in GGUF layout) dequantised to f64.
+fn dequant_rows(ty: GgmlType, bytes: &[u8], rows: usize, cols: usize) -> Vec<Vec<f64>> {
+    let (be, bb) = (ty.block_elems(), ty.block_bytes());
+    let rb = cols / be * bb;
+    (0..rows)
+        .map(|r| {
+            let mut out = vec![0f32; cols];
+            dequantize_row(ty, &bytes[r * rb..(r + 1) * rb], &mut out)
+                .unwrap_or_else(|e| panic!("{ty:?}: dequant failed: {e}"));
+            out.iter().map(|&v| f64::from(v)).collect()
+        })
+        .collect()
+}
+
+fn matvec64(rows: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
+    rows.iter()
+        .map(|r| r.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
+}
+
+/// Expert `e`'s SwiGLU FFN in f64 over the dequantised weights. The activation entering each product is quantised as
+/// the engine's weight type requires (`ActQuant`, S11-R002), so this is the dequantised reference of the quantised
+/// path, not an unquantised one.
+fn expert_ffn_f64(ty: GgmlType, l: &Layer, d: Dims, e: usize, x: &[f32]) -> Vec<f64> {
+    let rb = |cols: usize| cols / ty.block_elems() * ty.block_bytes();
+    let gate = dequant_rows(
+        ty,
+        &l.gate[e * d.ff * rb(d.e)..(e + 1) * d.ff * rb(d.e)],
+        d.ff,
+        d.e,
+    );
+    let up = dequant_rows(
+        ty,
+        &l.up[e * d.ff * rb(d.e)..(e + 1) * d.ff * rb(d.e)],
+        d.ff,
+        d.e,
+    );
+    let down = dequant_rows(
+        ty,
+        &l.down[e * d.e * rb(d.ff)..(e + 1) * d.e * rb(d.ff)],
+        d.e,
+        d.ff,
+    );
+    let act = |v: &[f32]| -> Vec<f64> {
+        ActQuant::for_type(ty)
+            .apply(v)
+            .iter()
+            .map(|&a| f64::from(a))
+            .collect()
+    };
+    let xq = act(x);
+    let g = matvec64(&gate, &xq);
+    let u = matvec64(&up, &xq);
+    let h: Vec<f32> = g
+        .iter()
+        .zip(&u)
+        .map(|(&g, &u)| ((g / (1.0 + (-g).exp())) * u) as f32)
+        .collect();
+    matvec64(&down, &act(&h))
+}
+
+/// Largest |got - want| relative to the largest |want| of one expert's output.
+fn relative_error(got: &[f32], want: &[f64]) -> f64 {
+    let scale = want.iter().fold(0f64, |m, v| m.max(v.abs()));
+    let err = got
+        .iter()
+        .zip(want)
+        .fold(0f64, |m, (&g, &w)| m.max((f64::from(g) - w).abs()));
+    err / scale
+}
+
+// covers S08-R014
+#[test]
+fn expert_ffn_runs_every_s01_type_within_its_tolerance_of_the_f64_reference() {
+    let d = Dims {
+        e: 256,
+        ff: 256,
+        n_expert: 3,
+    };
+    for ty in experts::ALL_TYPES {
+        let mut rng = Rng(EXPERT_SEED ^ ((ty.id() as u64) << 8));
+        let layer = random_layer(ty, d, &mut rng);
+        let w = weights(&layer, ty, d);
+        let mut worst = 0f64;
+        for e in 0..d.n_expert {
+            let x: Vec<f32> = (0..d.e).map(|_| rng.unit()).collect();
+            let mut got = vec![0f32; d.e];
+            expert_ffn_add(&w, e, &x, 1.0, &mut got);
+            let want = expert_ffn_f64(ty, &layer, d, e, &x);
+            let err = relative_error(&got, &want);
+            assert!(
+                err.is_finite(),
+                "{ty:?} expert {e}: non-finite output (seed {EXPERT_SEED:#x})"
+            );
+            worst = worst.max(err);
+        }
+        // one bound for every type: the worst case measured when this was written was 6e-7 (F16 activations) and 3e-7
+        // (integer kernels), so 1e-5 leaves room for summation order without hiding a wrong layout (which is O(1))
+        let tol = 1e-5;
+        assert!(
+            worst <= tol,
+            "{ty:?} ({:?} activations): worst relative error {worst:e} > {tol:e} (seed {EXPERT_SEED:#x})",
+            ActQuant::for_type(ty)
+        );
+        eprintln!("S08-R014 {ty:?}: worst relative error {worst:.3e}");
     }
 }

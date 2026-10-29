@@ -1,0 +1,91 @@
+//! S09-R005 (MoE in prefill): the tokens of a chunk are grouped by expert, so each routed expert's weights are read once
+//! per chunk. Observed through `moe_forward_batch_probed`, which reports every expert pass; the output must equal
+//! per-token `moe_forward` bit for bit.
+#![allow(missing_docs)]
+
+#[path = "common/experts.rs"]
+mod experts;
+
+use std::collections::BTreeMap;
+
+use experts::{Dims, Rng, random_layer, weights};
+use strata_engine::moe::{moe_forward, moe_forward_batch, moe_forward_batch_probed, route};
+use strata_gguf::GgmlType;
+
+const D: Dims = Dims {
+    e: 256,
+    ff: 256,
+    n_expert: 8,
+};
+const N_USED: usize = 2;
+/// Tokens per chunk: 24 tokens x 2 slots over 8 experts, so most experts serve several tokens.
+const T: usize = 24;
+const SEED: u64 = 0x0517_2c0d_e5a1_9b33;
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|f| f.to_bits()).collect()
+}
+
+// covers S09-R005
+#[test]
+fn each_routed_expert_is_read_once_per_chunk_and_the_output_is_per_token_exact() {
+    for ty in [GgmlType::F32, GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Iq2S] {
+        let mut rng = Rng(SEED ^ ty.id() as u64);
+        let layer = random_layer(ty, D, &mut rng);
+        let w = weights(&layer, ty, D);
+        let xs: Vec<f32> = (0..T * D.e).map(|_| 0.5 * rng.unit()).collect();
+        let ctx = format!("{ty:?}, seed {SEED:#x}");
+
+        // which experts each token is routed to, and how many (token, slot) rows each expert must get
+        let mut want_rows: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut selected = Vec::with_capacity(T);
+        for x in xs.chunks(D.e) {
+            let (sel, _) = route(&w, x, N_USED);
+            for &ex in &sel {
+                *want_rows.entry(ex).or_default() += 1;
+            }
+            selected.push(sel);
+        }
+        assert!(
+            want_rows.values().any(|&n| n > 1),
+            "{ctx}: no expert serves two rows, the chunk does not overlap experts"
+        );
+
+        // every expert pass the batched call makes
+        let mut passes: Vec<(usize, usize)> = Vec::new();
+        let mut out = vec![0f32; T * D.e];
+        moe_forward_batch_probed(&w, &xs, T, N_USED, &mut out, &mut |ex, rows| {
+            passes.push((ex, rows));
+        });
+
+        // one pass per routed expert: no expert twice, none unrouted, each with the rows routed to it
+        let mut got_rows: BTreeMap<usize, usize> = BTreeMap::new();
+        for &(ex, rows) in &passes {
+            assert!(
+                got_rows.insert(ex, rows).is_none(),
+                "{ctx}: expert {ex} read more than once in one chunk"
+            );
+        }
+        assert_eq!(
+            got_rows, want_rows,
+            "{ctx}: passes do not match the routing"
+        );
+        let total: usize = passes.iter().map(|p| p.1).sum();
+        assert_eq!(total, T * N_USED, "{ctx}: rows over all passes");
+
+        // the output: same as the unprobed call and as one token at a time through moe_forward
+        let mut plain = vec![0f32; T * D.e];
+        moe_forward_batch(&w, &xs, T, N_USED, &mut plain);
+        assert_eq!(bits(&out), bits(&plain), "{ctx}: probe changed the output");
+        for (t, x) in xs.chunks(D.e).enumerate() {
+            let mut one = vec![0f32; D.e];
+            let (sel, _) = moe_forward(&w, x, N_USED, &mut one, &mut |_, _| {});
+            assert_eq!(sel, selected[t], "{ctx}: token {t} routed differently");
+            assert_eq!(
+                bits(&out[t * D.e..(t + 1) * D.e]),
+                bits(&one),
+                "{ctx}: token {t} differs from moe_forward"
+            );
+        }
+    }
+}

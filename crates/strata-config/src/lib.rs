@@ -68,6 +68,8 @@ pub struct ModelCfg {
     pub mtp: Option<String>,
     /// Prompt tokens per prefill pass: a whole number of at least 1, or `"auto"`. Never changes the text.
     pub prefill: Option<PrefillCfg>,
+    /// CPU worker threads, 1 to 256 (spec S13-R010). Unset = one per logical CPU. Never changes the text.
+    pub threads: Option<u64>,
 }
 
 /// `model.prefill` (spec S09-R002): tokens per prefill pass, or `"auto"`.

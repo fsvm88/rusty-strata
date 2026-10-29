@@ -6,6 +6,9 @@ use strata_engine::quant::{quantize_q8_0, quantize_q8_k};
 use strata_gguf::vecdot::{has_kernel, has_kernel_q8_0, vec_dot, vec_dot_q8_0};
 use strata_gguf::{GgmlType, dequantize_row};
 
+#[path = "common/experts.rs"]
+mod experts;
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -182,4 +185,26 @@ fn the_q2_0_kernel_reads_q8_0_activations() {
         }
     }
     assert!(vec_dot_q8_0(GgmlType::Q4K, &[], &[], &[]).is_none());
+}
+
+// covers S11-R002
+#[test]
+fn row_dot_is_bit_identical_to_the_matvec_entry_for_every_type() {
+    // one row's dot must round exactly as matvec rounds it (router and gate vectors use row_dot)
+    let (rows, cols) = (5usize, 512usize);
+    for ty in experts::ALL_TYPES {
+        let mut rng = experts::Rng(0x5eed_0002_d070 ^ ty.id() as u64);
+        let bytes = experts::random_matrix(ty, rows, cols, &mut rng);
+        let m = Matrix::new(&bytes, ty, rows, cols).unwrap();
+        let x: Vec<f32> = (0..cols).map(|_| rng.unit()).collect();
+        let mut y = vec![0f32; rows];
+        m.matvec(&x, &mut y);
+        for (r, &v) in y.iter().enumerate() {
+            assert_eq!(
+                m.row_dot(r, &x).to_bits(),
+                v.to_bits(),
+                "{ty:?} row {r}: row_dot differs from matvec (seed 0x5eed0002d070 ^ id)"
+            );
+        }
+    }
 }

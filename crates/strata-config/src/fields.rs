@@ -134,6 +134,7 @@ pub(crate) static FIELDS: &[Field] = &[
     f("model.lookup_draft", Kind::Int(0, Some(16))),
     f("model.mtp", Kind::Text),
     f("model.prefill", Kind::Prefill),
+    f("model.threads", Kind::Int(1, Some(256))),
     f("server.host", Kind::Text),
     f("server.slot_save_path", Kind::Text),
     f("server.port", Kind::Int(1, Some(65535))),

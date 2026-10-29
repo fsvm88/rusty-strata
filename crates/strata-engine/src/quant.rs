@@ -1,8 +1,10 @@
 //! Activation quantisation as applied by ggml before quantised dot products (spec S11-R001/R002).
 //!
 //! A quantised-weight matmul multiplies the weights with the activation row quantised to the weight type's
-//! `vec_dot_type`. The reference backend reproduces that by quantising and dequantising the activation, then running the
-//! ordinary fixed-order f32 dot, which equals ggml's integer dot up to float rounding.
+//! `vec_dot_type`. The engine does that directly for every type with an integer kernel: [`quantize_q8_k`] or
+//! [`quantize_q8_0`] feed `strata_gguf::vecdot`, which takes exact integer sums (`crate::linear`). [`ActQuant::apply`]
+//! is the same rounding written back as f32, used by the scalar fallback (F32/F16/BF16, where it rounds the activation
+//! or does nothing) and by tests that build an f64 reference of the quantised path (S08-R014).
 
 use strata_gguf::{GgmlType, f16_to_f32, f32_to_bf16, f32_to_f16};
 
@@ -121,7 +123,8 @@ impl ActQuant {
         }
     }
 
-    /// The activation row as the dot product sees it (quantised then dequantised).
+    /// The activation row as the dot product sees it: quantised then dequantised for the block types, rounded for
+    /// F16 and BF16, unchanged for F32.
     #[must_use]
     pub fn apply(self, x: &[f32]) -> Vec<f32> {
         match self {

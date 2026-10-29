@@ -158,6 +158,33 @@ fn prefill_is_a_whole_number_of_at_least_one_or_auto() {
     }
 }
 
+// covers S13-R010
+#[test]
+fn threads_is_a_whole_number_from_1_to_256_and_unset_means_auto() {
+    assert_eq!(Config::from_toml("[model]\n").unwrap().model.threads, None);
+    for (toml, n) in [
+        ("[model]\nthreads = 1\n", 1),
+        ("[model]\nthreads = 4\n", 4),
+        ("[model]\nthreads = 256\n", 256),
+    ] {
+        assert_eq!(
+            Config::from_toml(toml).unwrap().model.threads,
+            Some(n),
+            "{toml}"
+        );
+    }
+    for toml in [
+        "[model]\nthreads = 0\n",
+        "[model]\nthreads = 257\n",
+        "[model]\nthreads = -2\n",
+        "[model]\nthreads = 2.5\n",
+        "[model]\nthreads = \"4\"\n",
+    ] {
+        let e = Config::from_toml(toml).expect_err(toml).to_string();
+        assert!(e.contains("model.threads"), "{toml}: {e}");
+    }
+}
+
 fn file(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("strata.toml");

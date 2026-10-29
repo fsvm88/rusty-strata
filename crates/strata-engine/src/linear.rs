@@ -1,8 +1,15 @@
 //! Matrix-vector products over (possibly quantised) GGUF weights (spec S04/S11).
 //!
-//! Reference semantics: each row is dequantised to f32 (bit-exact to ggml, S01) and dotted with the f32 activation using
-//! the fixed-order [`crate::ops::dot`]. Parallel over rows; every output element is computed by exactly one thread, so the
-//! result is independent of the thread count (N1).
+//! Two paths, chosen by weight type (S11-R002, S11-R010):
+//! - **Integer kernels** (`strata_gguf::vecdot`): the activation row is quantised the way ggml quantises it for that type
+//!   (Q8_K for Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ3_XXS, IQ4_XS, IQ2_S, IQ3_S, IQ1_M; Q8_0 for Q2_0, Q8_0, IQ4_NL) and the row is
+//!   dotted in exact integer sums. On x86_64 with AVX2 those sums use SIMD, bit-identical to the scalar kernels.
+//! - **Scalar fallback** (F32, F16, BF16; no integer kernel): the activation is rounded as the type requires (F16 or BF16
+//!   rounding, nothing for F32), each row is dequantised (bit-exact to ggml, S01) and dotted with the fixed-order
+//!   [`crate::ops::dot`].
+//!
+//! Parallel over rows (rayon's global pool, see [`crate::threads`]); every output element is computed by exactly one
+//! thread in a fixed order, so the result is independent of the thread count (N1).
 
 use rayon::prelude::*;
 use strata_gguf::vecdot::{has_kernel, has_kernel_q8_0, vec_dot, vec_dot_q8_0};
@@ -99,10 +106,8 @@ impl<'a> Matrix<'a> {
         &self.data[r * self.row_bytes..(r + 1) * self.row_bytes]
     }
 
-    /// `out[r] = dot(row r, x)` for all rows.
-    ///
-    /// Types with an integer kernel multiply the Q8_K-quantised activation directly (ggml's `vec_dot`); the rest
-    /// dequantise the row and take the fixed-order f32 dot.
+    /// `out[r] = dot(row r, x)` for all rows, by the path the module header describes. [`Self::row_dot`] gives exactly
+    /// the same value for one row.
     pub fn matvec(&self, x: &[f32], out: &mut [f32]) {
         assert_eq!(x.len(), self.cols);
         assert_eq!(out.len(), self.rows);
@@ -130,8 +135,9 @@ impl<'a> Matrix<'a> {
 
     /// `out[t][r] = dot(row r, x[t])` for `t` activation rows (`x` is `t * cols`, `out` is `t * rows`).
     ///
-    /// Every weight row is dequantised once for all `t` activations; each result is bit-identical to what
-    /// [`Self::matvec`] gives for that activation alone (same quantisation, same dot).
+    /// Each weight row is read once for all `t` activations (integer-kernel types: one row decode per output row;
+    /// scalar types: one dequantisation per row). Each result is bit-identical to what [`Self::matvec`] gives for that
+    /// activation alone (same quantisation, same dot).
     pub fn matmul(&self, x: &[f32], t: usize, out: &mut [f32]) {
         assert_eq!(x.len(), t * self.cols);
         assert_eq!(out.len(), t * self.rows);
@@ -183,9 +189,15 @@ impl<'a> Matrix<'a> {
         }
     }
 
-    /// Dot of a single row with `x` (used for the one-output router/gate vectors).
+    /// Dot of row `r` with `x`: the value [`Self::matvec`] writes to `out[r]`, bit for bit, for every weight type
+    /// (same activation quantisation, same kernel or fallback).
     #[must_use]
     pub fn row_dot(&self, r: usize, x: &[f32]) -> f32 {
+        assert_eq!(x.len(), self.cols);
+        assert!(r < self.rows, "row {r} of {}", self.rows);
+        if let Some(act) = QAct::for_type(self.ty, x) {
+            return act.dot(self.ty, self.row_bytes_of(r));
+        }
         let mut scratch = vec![0f32; self.cols];
         self.row_into(r, &mut scratch);
         dot(&scratch, &ActQuant::for_type(self.ty).apply(x))

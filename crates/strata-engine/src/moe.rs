@@ -232,6 +232,21 @@ pub fn moe_forward(
 /// Batched [`moe_forward`] for `t` tokens (`xs` and `out` are `t * E`). Tokens routed to the same expert share one pass over
 /// that expert's weights; each token's result is bit-identical to calling [`moe_forward`] on it alone.
 pub fn moe_forward_batch(w: &MoeWeights, xs: &[f32], t: usize, n_used: usize, out: &mut [f32]) {
+    moe_forward_batch_probed(w, xs, t, n_used, out, &mut |_, _| {});
+}
+
+/// [`moe_forward_batch`] with a probe. `on_pass(expert, rows)` is called once per expert whose weights this call reads,
+/// just before the read, with the number of (token, slot) rows that pass computes. Observability for the expert-grouping
+/// requirement (S09-R005), not a progress API; the output is the same whatever the probe does.
+#[doc(hidden)]
+pub fn moe_forward_batch_probed(
+    w: &MoeWeights,
+    xs: &[f32],
+    t: usize,
+    n_used: usize,
+    out: &mut [f32],
+    on_pass: &mut dyn FnMut(usize, usize),
+) {
     let e = xs.len() / t.max(1);
     // routing per token
     let mut sel: Vec<Vec<usize>> = Vec::with_capacity(t);
@@ -254,6 +269,7 @@ pub fn moe_forward_batch(w: &MoeWeights, xs: &[f32], t: usize, n_used: usize, ou
             continue;
         }
         let n = items.len();
+        on_pass(ex, n);
         let gather: Vec<f32> = items
             .iter()
             .flat_map(|&(ti, _)| xs[ti * e..(ti + 1) * e].iter().copied())

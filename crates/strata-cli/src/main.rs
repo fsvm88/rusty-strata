@@ -62,6 +62,10 @@ enum Cmd {
         /// Prompt tokens per prefill pass: a number, or `auto` (64). Same text for any value; speed and memory differ.
         #[arg(long)]
         prefill: Option<String>,
+        /// CPU worker threads, 1 to 256 (default: one per logical CPU; spec S13-R010). Same text for any value.
+        /// Also config model.threads.
+        #[arg(long)]
+        threads: Option<usize>,
         /// Draw sampled tokens by Gumbel-max (spec S05-R010) instead of the Philox draw. Greedy is unchanged.
         /// Also STRATA_SPEC_GUMBEL=1 and config sampling.gumbel.
         #[arg(long)]
@@ -232,6 +236,9 @@ struct LaunchArgs {
     /// Longest prompt-lookup draft verified per step (0 = off).
     #[arg(long)]
     lookup_draft: Option<usize>,
+    /// CPU worker threads, 1 to 256 (default: one per logical CPU; spec S13-R010).
+    #[arg(long)]
+    threads: Option<usize>,
     /// Draw sampled tokens by Gumbel-max (spec S05-R010). Greedy is unchanged.
     #[arg(long)]
     gumbel: bool,
@@ -360,6 +367,7 @@ fn main() -> ExitCode {
             prefill,
             lookup_draft,
             mtp,
+            threads,
             gumbel,
             sets,
         } => serve(
@@ -374,6 +382,7 @@ fn main() -> ExitCode {
             prefill.as_deref(),
             lookup_draft,
             mtp,
+            threads,
             gumbel,
             &sets,
         ),
@@ -664,6 +673,14 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     } else {
         0
     });
+    if a.threads == Some(0) {
+        return Err(CliError::Usage(
+            "--threads 0: give at least 1 worker thread (or leave it out for one per CPU)".into(),
+        ));
+    }
+    let threads_text = a
+        .threads
+        .map_or_else(|| "auto".to_owned(), |n| n.to_string());
     let context = match &a.context {
         Some(c) => strata_cli::launch::parse_context(c).map_err(CliError::Usage)?,
         None => pv.and_then(|p| p.context).unwrap_or(8192),
@@ -781,7 +798,7 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         };
         say(
             format!(
-                "model {}\ncontext {}\nkv {}\nprefill {}\ndraft {} up to {draft_len} tokens\nmtp {}\ngumbel {}\nparallel 1\nengine cpu (all layers on the CPU)\naccess {} ({}:{})\napi key {}\nwould: {what}\nnothing is downloaded",
+                "model {}\ncontext {}\nkv {}\nprefill {}\nthreads {threads_text}\ndraft {} up to {draft_len} tokens\nmtp {}\ngumbel {}\nparallel 1\nengine cpu (all layers on the CPU)\naccess {} ({}:{})\napi key {}\nwould: {what}\nnothing is downloaded",
                 model.display(),
                 context,
                 a.kv.as_deref().unwrap_or("f32"),
@@ -794,7 +811,7 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
                 port,
                 if net.api_key.is_some() { "yes" } else { "no" }
             ),
-            serde_json::json!({"ok": true, "model": model, "context": context, "kv": a.kv.as_deref().unwrap_or("f32"), "prefill": a.prefill.as_deref().unwrap_or("auto"), "lookup_draft": draft_len, "draft_source": if mtp_path.is_some() { "mtp" } else { "lookup" }, "mtp": a.mtp, "gumbel": a.gumbel, "parallel": 1, "engine": "cpu", "access": access.name(), "host": net.host, "port": port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
+            serde_json::json!({"ok": true, "model": model, "context": context, "kv": a.kv.as_deref().unwrap_or("f32"), "prefill": a.prefill.as_deref().unwrap_or("auto"), "threads": a.threads, "lookup_draft": draft_len, "draft_source": if mtp_path.is_some() { "mtp" } else { "lookup" }, "mtp": a.mtp, "gumbel": a.gumbel, "parallel": 1, "engine": "cpu", "access": access.name(), "host": net.host, "port": port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
         );
         return Ok(());
     }
@@ -838,6 +855,9 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     }
     if let Some(n) = a.lookup_draft {
         cmd.arg("--lookup-draft").arg(n.to_string());
+    }
+    if let Some(n) = a.threads {
+        cmd.arg("--threads").arg(n.to_string());
     }
     if let Some(p) = &mtp_path {
         cmd.arg("--mtp").arg(p);
@@ -1298,6 +1318,7 @@ fn serve(
     prefill: Option<&str>,
     lookup_draft: Option<usize>,
     mtp: Option<PathBuf>,
+    threads: Option<usize>,
     gumbel: bool,
     sets: &[String],
 ) -> Result<(), CliError> {
@@ -1377,6 +1398,12 @@ fn serve(
         }
     };
     let mtp = mtp.or_else(|| cfg.and_then(|c| c.model.mtp.clone()).map(PathBuf::from));
+    // the worker threads: the flag, else the config, else one per logical CPU (spec S13-R010). Set before any parallel
+    // work, because rayon fixes its global pool at first use.
+    let threads = threads.or_else(|| cfg.and_then(|c| c.model.threads).map(|n| n as usize));
+    if let Some(n) = threads {
+        strata_engine::threads::init_global_pool(n).map_err(CliError::Usage)?;
+    }
     // the draft length: the flag, else the config, else 3 with an MTP file and 0 (off) without one
     let draft_len = lookup_draft
         .or_else(|| cfg.and_then(|c| c.model.lookup_draft).map(|n| n as usize))
