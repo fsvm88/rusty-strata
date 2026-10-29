@@ -46,6 +46,8 @@ pub struct ServerConfig {
     pub aliases: Vec<String>,
     /// Shorten a `max_tokens` that does not fit the context instead of answering 400.
     pub fit_max_tokens: bool,
+    /// The config file the `/config` endpoints edit (none: they answer 404).
+    pub config_file: Option<Arc<std::sync::Mutex<strata_config::ConfigFile>>>,
 }
 
 /// Config-level sampling defaults; `None` = leave the built-in default.
@@ -126,6 +128,7 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
         .route("/v1/messages/count_tokens", post(count_tokens))
+        .route("/config", get(config_view).post(config_edit))
         .route("/v1/responses", post(responses))
         .route(
             "/v1/responses/{id}",
@@ -852,4 +855,47 @@ async fn responses(
     }
     let done = last.ok_or_else(|| ApiError::server("the engine ended without a result"))?;
     Ok(axum::Json(done["response"].clone()).into_response())
+}
+
+fn config_file(
+    s: &AppState,
+) -> Result<&Arc<std::sync::Mutex<strata_config::ConfigFile>>, ApiError> {
+    s.config
+        .config_file
+        .as_ref()
+        .ok_or_else(ApiError::not_found)
+}
+
+/// `GET /config`: the editable settings (spec S13-R004).
+async fn config_view(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
+    authorized(&headers, &s)?;
+    let f = config_file(&s)?
+        .lock()
+        .map_err(|_| ApiError::server("config lock poisoned"))?;
+    Ok(axum::Json(f.view()).into_response())
+}
+
+/// `POST /config` with `{"set": {key: value-or-null}}`: validated whole, saved atomically, used from the next load.
+async fn config_edit(
+    State(s): State<Shared>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    authorized(&headers, &s)?;
+    let body: Value = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
+    let set = body
+        .get("set")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ApiError::invalid(r#"send {"set": {"<key>": <value or null>, ...}}"#))?;
+    let mut f = config_file(&s)?
+        .lock()
+        .map_err(|_| ApiError::server("config lock poisoned"))?;
+    let changed = f.apply(set).map_err(|e| ApiError::invalid(e.to_string()))?;
+    if !changed.is_empty() {
+        f.save().map_err(|e| ApiError::server(e.to_string()))?;
+    }
+    let mut v = f.view();
+    v["changed"] = json!(changed);
+    Ok(axum::Json(v).into_response())
 }

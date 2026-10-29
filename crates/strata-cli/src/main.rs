@@ -274,6 +274,7 @@ fn serve(
         server_cfg.aliases.clone_from(&c.model.aliases);
         server_cfg.fit_max_tokens = c.reasoning.fit_max_tokens;
     }
+    server_cfg.config_file = file.map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
     let app = strata_server::router(engine, server_cfg);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

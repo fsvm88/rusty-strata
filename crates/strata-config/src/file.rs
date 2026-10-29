@@ -12,6 +12,7 @@ use crate::fields::{self, FIELDS};
 use crate::{Config, ConfigError};
 
 /// A config file and its edit state.
+#[derive(Debug)]
 pub struct ConfigFile {
     path: PathBuf,
     doc: DocumentMut,

@@ -144,3 +144,108 @@ async fn fit_max_tokens_shortens_instead_of_refusing() {
     let r = e.seen.lock().unwrap()[0].clone();
     assert_eq!(r.ids.len() + r.max_new, 512);
 }
+
+fn with_file(text: &str, key: Option<&str>) -> (tempfile::TempDir, std::path::PathBuf, Router) {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("strata.toml");
+    std::fs::write(&p, text).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let file = strata_config::ConfigFile::open(&p).unwrap();
+    let a = router(
+        Arc::new(MockEngine::new(&["ok"])),
+        ServerConfig {
+            api_key: key.map(str::to_owned),
+            config_file: Some(Arc::new(std::sync::Mutex::new(file))),
+            ..ServerConfig::default()
+        },
+    );
+    (d, p, a)
+}
+
+// covers S13-R004
+#[tokio::test(flavor = "multi_thread")]
+async fn config_endpoint_views_and_edits_atomically() {
+    let (d, p, a) = with_file("# keep\n[sampling]\ntop_k = 20\n", None);
+    let (st, b) = call(&a, Request::get("/config").body(Body::empty()).unwrap()).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["file"], "strata.toml");
+    assert_eq!(v["keys"].as_array().unwrap().len(), 14);
+    // good edit
+    let (st, b) = post(
+        &a,
+        "/config",
+        &json!({"set": {"sampling.top_k": 33, "lifecycle.lazy_load": true}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(
+        v["changed"],
+        json!(["sampling.top_k", "lifecycle.lazy_load"])
+    );
+    assert!(v["note"].as_str().unwrap().contains("next"));
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert!(
+        text.contains("# keep") && text.contains("top_k = 33") && text.contains("lazy_load = true"),
+        "{text}"
+    );
+    assert!(d.path().join("strata.toml.bak").exists());
+    // a bad value changes nothing and answers 400 naming the key
+    let (st, b) = post(
+        &a,
+        "/config",
+        &json!({"set": {"sampling.top_k": 1, "sampling.top_p": 5}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(b.contains("sampling.top_p"), "{b}");
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+    // the view reflects the edit
+    let (_, b) = call(&a, Request::get("/config").body(Body::empty()).unwrap()).await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["keys"][2]["value"], 33);
+    // malformed bodies
+    for bad in [
+        json!({}),
+        json!({"set": 3}),
+        json!({"set": {}}),
+        json!({"set": {"server.api_key": "x"}}),
+    ] {
+        assert_eq!(
+            post(&a, "/config", &bad).await.0,
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+    }
+}
+
+// covers S13-R004
+#[tokio::test(flavor = "multi_thread")]
+async fn config_endpoint_needs_the_key_and_a_file() {
+    let (_d, _p, a) = with_file("", Some("k"));
+    assert_eq!(
+        call(&a, Request::get("/config").body(Body::empty()).unwrap())
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let ok = call(
+        &a,
+        Request::get("/config")
+            .header("authorization", "Bearer k")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ok.0, StatusCode::OK);
+    // a server started without a config file has nothing to edit
+    let bare = router(Arc::new(MockEngine::new(&["ok"])), ServerConfig::default());
+    assert_eq!(
+        call(&bare, Request::get("/config").body(Body::empty()).unwrap())
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}
