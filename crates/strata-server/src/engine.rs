@@ -57,6 +57,21 @@ pub trait Engine: Send + Sync + 'static {
     fn model_path(&self) -> Option<String> {
         None
     }
+    /// Whether the weights are in memory.
+    fn is_loaded(&self) -> bool {
+        true
+    }
+    /// Loads the weights if they are not (idempotent). `generate` loads on demand too.
+    ///
+    /// # Errors
+    /// [`EngineError`] when loading fails; the engine stays unloaded.
+    fn load(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+    /// Frees the weights; the next `generate` or `load` brings them back. Returns whether anything was freed.
+    fn unload(&self) -> bool {
+        false
+    }
     /// The tokenizer.
     fn tokenizer(&self) -> &Tokenizer;
     /// The chat template.
@@ -90,6 +105,10 @@ pub struct MockEngine {
     /// Highest number of generations that ran at the same time.
     pub max_concurrent: std::sync::atomic::AtomicUsize,
     active: std::sync::atomic::AtomicUsize,
+    loaded: AtomicBool,
+    fail_load: AtomicBool,
+    /// How many times the weights were loaded.
+    pub loads: std::sync::atomic::AtomicUsize,
 }
 
 /// Minimal ChatML template for the mock.
@@ -129,6 +148,9 @@ impl MockEngine {
             last_stats: Mutex::new(None),
             max_concurrent: std::sync::atomic::AtomicUsize::new(0),
             active: std::sync::atomic::AtomicUsize::new(0),
+            loaded: AtomicBool::new(true),
+            fail_load: AtomicBool::new(false),
+            loads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -139,6 +161,20 @@ impl MockEngine {
     #[must_use]
     pub fn with_template(mut self, source: &str) -> Self {
         self.template = ChatTemplate::new(source).expect("template");
+        self
+    }
+
+    /// Starts with the weights not loaded.
+    #[must_use]
+    pub fn unloaded(self) -> Self {
+        self.loaded.store(false, Ordering::SeqCst);
+        self
+    }
+
+    /// Makes every load attempt fail.
+    #[must_use]
+    pub fn failing_load(self) -> Self {
+        self.fail_load.store(true, Ordering::SeqCst);
         self
     }
 
@@ -164,6 +200,23 @@ impl Engine for MockEngine {
     fn max_context(&self) -> usize {
         self.context
     }
+    fn is_loaded(&self) -> bool {
+        self.loaded.load(Ordering::SeqCst)
+    }
+    fn load(&self) -> Result<(), EngineError> {
+        if self.fail_load.load(Ordering::SeqCst) {
+            return Err(EngineError::Failed(
+                "the model file could not be loaded".into(),
+            ));
+        }
+        if !self.loaded.swap(true, Ordering::SeqCst) {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+    fn unload(&self) -> bool {
+        self.loaded.swap(false, Ordering::SeqCst)
+    }
     fn tokenizer(&self) -> &Tokenizer {
         &self.tok
     }
@@ -176,6 +229,7 @@ impl Engine for MockEngine {
         cancel: &AtomicBool,
         on_token: &mut dyn FnMut(u32),
     ) -> Result<GenStats, EngineError> {
+        self.load()?;
         let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_concurrent.fetch_max(now, Ordering::SeqCst);
         let res = self.generate_inner(req, cancel, on_token);

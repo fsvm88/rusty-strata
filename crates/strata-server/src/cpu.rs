@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use strata_engine::model::{ModelError, Qwen35Moe, SeqState};
 use strata_engine::model4::{Qwen4Exp, SeqState4};
@@ -27,6 +28,9 @@ pub enum LoadError {
     /// Model problem.
     #[error(transparent)]
     Model(#[from] ModelError),
+    /// Anything else.
+    #[error("{0}")]
+    Other(String),
 }
 
 /// Prompt tokens processed per pass (spec S09: chunked prefill, bit-identical to token-by-token).
@@ -67,31 +71,65 @@ impl AnyModel {
     }
 }
 
-/// Reference CPU engine (`qwen35moe` and `qwen4exp`).
+/// The weights and the mapping they borrow. `model` is declared first so it drops before `set`.
+struct Loaded {
+    model: AnyModel,
+    #[allow(dead_code)] // owned only to keep the mapping alive
+    // Boxed so its address is stable while `model` borrows it; never exposed.
+    set: Box<GgufSet>,
+}
+
+impl Loaded {
+    fn open(path: &Path) -> Result<Self, LoadError> {
+        let set = Box::new(GgufSet::open(path)?);
+        // SAFETY: `set` is heap-allocated and owned by the returned `Loaded`, which drops `model` (the only borrower)
+        // before `set`; the 'static lifetime never escapes this struct's methods.
+        let static_set: &'static GgufSet = unsafe { &*std::ptr::from_ref::<GgufSet>(&*set) };
+        let model = match static_set
+            .get_str("general.architecture")
+            .unwrap_or_default()
+        {
+            "qwen4exp" => AnyModel::Qwen4(Box::new(Qwen4Exp::load(static_set)?)),
+            _ => AnyModel::Qwen35(Box::new(Qwen35Moe::load(static_set)?)),
+        };
+        Ok(Self { model, set })
+    }
+}
+
+/// Reference CPU engine (`qwen35moe` and `qwen4exp`). The tokenizer and template stay resident; the weights can be
+/// unloaded and are loaded again on demand (spec S13-R005).
 pub struct CpuEngine {
     tok: Tokenizer,
     template: ChatTemplate,
-    model: AnyModel,
+    model: Mutex<Option<Arc<Loaded>>>,
     name: String,
+    file: std::path::PathBuf,
     path: String,
     context: usize,
     stop: Vec<u32>,
 }
 
 impl CpuEngine {
-    /// Loads the model at `path`. The mapping is intentionally leaked: the model borrows it for the process lifetime
-    /// (unloading is a lifecycle feature, S13, which needs an owning model type).
+    /// Reads the tokenizer and template and loads the weights.
     ///
     /// # Errors
     /// [`LoadError`].
     pub fn load(path: &Path, name: &str, context: usize) -> Result<Self, LoadError> {
-        let set: &'static GgufSet = Box::leak(Box::new(GgufSet::open(path)?));
-        let tok = Tokenizer::from_gguf(set)?;
-        let template = ChatTemplate::from_gguf(set)?;
-        let model = match set.get_str("general.architecture").unwrap_or_default() {
-            "qwen4exp" => AnyModel::Qwen4(Box::new(Qwen4Exp::load(set)?)),
-            _ => AnyModel::Qwen35(Box::new(Qwen35Moe::load(set)?)),
-        };
+        let e = Self::open_lazy(path, name, context)?;
+        Engine::load(&e).map_err(|err| match err {
+            EngineError::Failed(m) => LoadError::Other(m),
+        })?;
+        Ok(e)
+    }
+
+    /// Reads the tokenizer and template only; the weights load on first use.
+    ///
+    /// # Errors
+    /// [`LoadError`].
+    pub fn open_lazy(path: &Path, name: &str, context: usize) -> Result<Self, LoadError> {
+        let set = GgufSet::open(path)?;
+        let tok = Tokenizer::from_gguf(&set)?;
+        let template = ChatTemplate::from_gguf(&set)?;
         let stop = ["<|im_end|>", "<|endoftext|>"]
             .iter()
             .filter_map(|s| tok.token_id(s))
@@ -99,12 +137,29 @@ impl CpuEngine {
         Ok(Self {
             tok,
             template,
-            model,
+            model: Mutex::new(None),
             name: name.to_owned(),
+            file: path.to_owned(),
             path: path.display().to_string(),
             context,
             stop,
         })
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<Loaded>>> {
+        self.model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn weights(&self) -> Result<Arc<Loaded>, EngineError> {
+        let mut slot = self.slot();
+        if let Some(m) = slot.as_ref() {
+            return Ok(m.clone());
+        }
+        let m = Arc::new(Loaded::open(&self.file).map_err(|e| EngineError::Failed(e.to_string()))?);
+        *slot = Some(m.clone());
+        Ok(m)
     }
 }
 
@@ -117,6 +172,16 @@ impl Engine for CpuEngine {
     }
     fn model_path(&self) -> Option<String> {
         Some(self.path.clone())
+    }
+    fn is_loaded(&self) -> bool {
+        self.slot().is_some()
+    }
+    fn load(&self) -> Result<(), EngineError> {
+        self.weights().map(|_| ())
+    }
+    fn unload(&self) -> bool {
+        // a running generation keeps its own Arc, so the memory goes when that one ends
+        self.slot().take().is_some()
     }
     fn tokenizer(&self) -> &Tokenizer {
         &self.tok
@@ -131,7 +196,9 @@ impl Engine for CpuEngine {
         on_token: &mut dyn FnMut(u32),
     ) -> Result<GenStats, EngineError> {
         let fail = |e: ModelError| EngineError::Failed(e.to_string());
-        let mut st = self.model.new_state();
+        let weights = self.weights()?;
+        let model = &weights.model;
+        let mut st = model.new_state();
         let mut logits = Vec::new();
         for chunk in req.ids.chunks(PREFILL_CHUNK) {
             if cancel.load(Ordering::Relaxed) {
@@ -140,7 +207,7 @@ impl Engine for CpuEngine {
                     finish: Finish::Cancelled,
                 });
             }
-            logits = self.model.feed(&mut st, chunk).map_err(fail)?;
+            logits = model.feed(&mut st, chunk).map_err(fail)?;
         }
         let mut history: Vec<i32> = req.ids.iter().map(|&i| i as i32).collect();
         let mut produced = 0;
@@ -163,7 +230,7 @@ impl Engine for CpuEngine {
             produced += 1;
             history.push(next as i32);
             if produced < req.max_new {
-                logits = self.model.feed(&mut st, &[next]).map_err(fail)?;
+                logits = model.feed(&mut st, &[next]).map_err(fail)?;
             }
         }
         Ok(GenStats {

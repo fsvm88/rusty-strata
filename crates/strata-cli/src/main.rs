@@ -250,7 +250,12 @@ fn serve(
             .map_or_else(|| "model".to_owned(), |s| s.to_string_lossy().into_owned())
     });
     eprintln!("loading {} ...", path.display());
-    let engine = std::sync::Arc::new(strata_server::cpu::CpuEngine::load(path, &name, context)?);
+    let lazy = cfg.is_some_and(|c| c.lifecycle.lazy_load);
+    let engine = std::sync::Arc::new(if lazy {
+        strata_server::cpu::CpuEngine::open_lazy(path, &name, context)?
+    } else {
+        strata_server::cpu::CpuEngine::load(path, &name, context)?
+    });
     if api_key.is_none() && host != "127.0.0.1" && host != "localhost" {
         eprintln!(
             "warning: serving on {host} without an API key: anyone who can reach the port can use the model"
@@ -273,6 +278,11 @@ fn serve(
         };
         server_cfg.aliases.clone_from(&c.model.aliases);
         server_cfg.fit_max_tokens = c.reasoning.fit_max_tokens;
+        server_cfg.idle_unload = c
+            .lifecycle
+            .idle_unload_s
+            .filter(|s| *s > 0.0)
+            .map(std::time::Duration::from_secs_f64);
     }
     server_cfg.config_file = file.map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
     let app = strata_server::router(engine, server_cfg);

@@ -46,6 +46,8 @@ pub struct ServerConfig {
     pub aliases: Vec<String>,
     /// Shorten a `max_tokens` that does not fit the context instead of answering 400.
     pub fit_max_tokens: bool,
+    /// Unload the model after this long without requests.
+    pub idle_unload: Option<std::time::Duration>,
     /// The config file the `/config` endpoints edit (none: they answer 404).
     pub config_file: Option<Arc<std::sync::Mutex<strata_config::ConfigFile>>>,
 }
@@ -115,6 +117,9 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
         fifo: Arc::new(Mutex::new(())),
         counter: AtomicU64::new(1),
     });
+    if let Some(idle) = state.config.idle_unload.filter(|d| !d.is_zero()) {
+        spawn_idle_unloader(Arc::downgrade(&state), idle);
+    }
     Router::new()
         .route("/health", get(health))
         .route("/api/health", get(health))
@@ -128,6 +133,8 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
         .route("/v1/messages/count_tokens", post(count_tokens))
+        .route("/load", post(load_model))
+        .route("/unload", post(unload_model))
         .route("/config", get(config_view).post(config_edit))
         .route("/v1/responses", post(responses))
         .route(
@@ -171,7 +178,7 @@ fn authorized(headers: &HeaderMap, state: &AppState) -> Result<(), ApiError> {
 async fn health(State(s): State<Shared>) -> Response {
     axum::Json(json!({
         "status": "ok", "max_context": s.engine.max_context(), "model": s.engine.model_name(),
-        "images": false, "api_key": s.config.api_key.is_some(), "loaded": true, "service": "strata"
+        "images": false, "api_key": s.config.api_key.is_some(), "loaded": s.engine.is_loaded(), "service": "strata"
     }))
     .into_response()
 }
@@ -184,11 +191,12 @@ async fn models(State(s): State<Shared>, headers: HeaderMap) -> Result<Response,
             names.push(a);
         }
     }
+    let loaded = s.engine.is_loaded();
     let data: Vec<Value> = names
         .into_iter()
         .map(|id| {
             json!({
-                "id": id, "object": "model", "status": {"value": "loaded"},
+                "id": id, "object": "model", "status": {"value": if loaded { "loaded" } else { "unloaded" }},
                 "meta": {"n_ctx": s.engine.max_context()},
                 "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}
             })
@@ -898,4 +906,52 @@ async fn config_edit(
     let mut v = f.view();
     v["changed"] = json!(changed);
     Ok(axum::Json(v).into_response())
+}
+
+/// Whether a generation runs or waits (spec S13-R005: never unload then).
+fn busy(s: &AppState) -> bool {
+    let (running, queued) = s.metrics.busy();
+    running || queued > 0 || s.fifo.try_lock().is_err()
+}
+
+/// Frees the model after `idle` without requests; stops when the server state is dropped.
+fn spawn_idle_unloader(state: std::sync::Weak<AppState>, idle: std::time::Duration) {
+    let tick = (idle / 4).clamp(
+        std::time::Duration::from_millis(20),
+        std::time::Duration::from_secs(5),
+    );
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(tick);
+            let Some(s) = state.upgrade() else { return };
+            if s.engine.is_loaded() && s.metrics.idle_for() >= idle && !busy(&s) {
+                s.engine.unload();
+            }
+        }
+    });
+}
+
+/// `POST /load`: loads the model now.
+async fn load_model(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
+    authorized(&headers, &s)?;
+    let engine = s.engine.clone();
+    tokio::task::spawn_blocking(move || engine.load())
+        .await
+        .map_err(|e| ApiError::server(e.to_string()))?
+        .map_err(|e| ApiError::server(e.to_string()))?;
+    Ok(axum::Json(json!({"status": "loaded"})).into_response())
+}
+
+/// `POST /unload`: frees the model; 409 `model_busy` while a request runs or waits.
+async fn unload_model(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
+    authorized(&headers, &s)?;
+    if busy(&s) {
+        return Err(ApiError {
+            status: axum::http::StatusCode::CONFLICT,
+            kind: "model_busy",
+            message: "a request is running or waiting; try again when it is done".into(),
+        });
+    }
+    s.engine.unload();
+    Ok(axum::Json(json!({"status": "unloaded"})).into_response())
 }

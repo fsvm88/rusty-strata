@@ -69,6 +69,7 @@ struct Inner {
     started: Option<Instant>,
     first_token: Option<Instant>,
     last_prompt_tokens: usize,
+    last_activity: Option<Instant>,
     next_id: u64,
     ring: VecDeque<Record>,
     ttft: Histogram,
@@ -79,6 +80,7 @@ struct Inner {
 /// Thread-safe request accounting.
 pub struct Metrics {
     inner: Mutex<Inner>,
+    created: Instant,
     model: String,
     max_context: usize,
 }
@@ -92,6 +94,7 @@ impl Metrics {
                 state: "idle",
                 ..Inner::default()
             }),
+            created: Instant::now(),
             model: model.to_owned(),
             max_context,
         }
@@ -105,7 +108,9 @@ impl Metrics {
 
     /// A request starts waiting for the FIFO.
     pub fn enqueue(&self) {
-        self.lock().queued += 1;
+        let mut i = self.lock();
+        i.queued += 1;
+        i.last_activity = Some(Instant::now());
     }
 
     /// The request got the engine: it starts reading its prompt. Returns its id.
@@ -114,6 +119,7 @@ impl Metrics {
         i.queued = i.queued.saturating_sub(1);
         i.running += 1;
         i.state = "reading";
+        i.last_activity = Some(Instant::now());
         i.generated = 0;
         i.prompt_tokens = prompt_tokens;
         i.last_prompt_tokens = prompt_tokens;
@@ -165,6 +171,7 @@ impl Metrics {
             now.duration_since(start).as_secs_f64(),
         );
         i.running = i.running.saturating_sub(1);
+        i.last_activity = Some(now);
         i.state = "idle";
         i.totals.requests += 1;
         i.totals.prompt_tokens += i.prompt_tokens as u64;
@@ -197,6 +204,13 @@ impl Metrics {
                 finished_at: at,
             };
         }
+    }
+
+    /// Time since the last request arrived or finished (since start if none).
+    #[must_use]
+    pub fn idle_for(&self) -> std::time::Duration {
+        let i = self.lock();
+        i.last_activity.unwrap_or(self.created).elapsed()
     }
 
     /// Prompt length of the latest request (for `/slots`).
