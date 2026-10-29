@@ -140,6 +140,8 @@ impl Metrics {
             finished_at: 0,
         });
         i.ring.truncate(RING);
+        // ids, sizes and timings only: never prompts, answers or credentials (spec S15-R006)
+        tracing::info!(target: "strata::request", request_id = id, path, prompt_tokens, "request started");
         id
     }
 
@@ -186,6 +188,13 @@ impl Metrics {
             );
         }
         i.e2e.observe(wall, 1);
+        if ok {
+            tracing::info!(target: "strata::request", request_id = id, finish, completion_tokens,
+                prompt_tokens = i.prompt_tokens, ttft_ms = (ttft * 1000.0).round(), seconds = (wall * 1000.0).round() / 1000.0,
+                "request finished");
+        } else {
+            tracing::warn!(target: "strata::request", request_id = id, finish, seconds = (wall * 1000.0).round() / 1000.0, "request failed");
+        }
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());

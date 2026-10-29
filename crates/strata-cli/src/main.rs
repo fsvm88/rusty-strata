@@ -368,6 +368,17 @@ fn main() -> ExitCode {
     }
 }
 
+/// Request and lifecycle logs on stderr, filtered by `STRATA_LOG` (spec S15-R006).
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_env("STRATA_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // a second call (tests) or a bad environment must not stop the server
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+}
+
 /// True when the command line asks for `--output json` (errors then are `{"ok": false, "error": ...}`).
 fn json_errors_requested(args: impl Iterator<Item = String>) -> bool {
     let args: Vec<String> = args.collect();
@@ -982,6 +993,7 @@ fn serve(
     kv: Option<&str>,
     sets: &[String],
 ) -> Result<(), CliError> {
+    init_logging();
     let mut file = config.map(strata_config::ConfigFile::open).transpose()?;
     for w in file.iter().flat_map(strata_config::ConfigFile::warnings) {
         eprintln!("warning: {w}");

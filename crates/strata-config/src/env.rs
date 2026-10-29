@@ -23,6 +23,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "API key the server requires (`strata serve`), or the key `strata launch` passes to the server it starts.",
     },
     EnvVar {
+        name: "STRATA_LOG",
+        default: "info",
+        doc: "Log filter for `strata serve` (tracing syntax: `warn`, `debug`, `strata::request=debug,info`). Logs go to stderr; requests log ids, sizes and timings, never prompts or keys.",
+    },
+    EnvVar {
         name: "STRATA_INSTALL_DIR",
         default: "the data directory's models folder",
         doc: "Directory `strata models list` searches exclusively when set.",
