@@ -46,6 +46,11 @@ enum Cmd {
         #[arg(long, env = "STRATA_API_KEY")]
         api_key: Option<String>,
     },
+    /// Find and describe GGUF models on disk.
+    Models {
+        #[command(subcommand)]
+        cmd: ModelsCmd,
+    },
     /// Generate text from a prompt with the reference CPU engine (developer command).
     Generate {
         /// GGUF model (first shard of a split model).
@@ -102,6 +107,22 @@ enum CliError {
     Usage(String),
 }
 
+#[derive(Subcommand)]
+enum ModelsCmd {
+    /// List the models found (a split model is one entry).
+    List {
+        /// Extra directory to search (repeatable).
+        #[arg(long = "dir")]
+        dirs: Vec<PathBuf>,
+        /// Search only here (also STRATA_INSTALL_DIR).
+        #[arg(long)]
+        install_dir: Option<PathBuf>,
+        /// `human` or `json`.
+        #[arg(long, default_value = "human")]
+        output: String,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.cmd {
@@ -114,6 +135,14 @@ fn main() -> ExitCode {
             name,
             api_key,
         } => serve(config.as_deref(), model, host, port, context, name, api_key),
+        Cmd::Models {
+            cmd:
+                ModelsCmd::List {
+                    dirs,
+                    install_dir,
+                    output,
+                },
+        } => models_list(&dirs, install_dir.as_deref(), &output),
         Cmd::Generate {
             model,
             prompt,
@@ -204,6 +233,24 @@ fn generate(
             ids.len(),
             stats.finish
         );
+    }
+    Ok(())
+}
+
+fn models_list(
+    dirs: &[PathBuf],
+    install_dir: Option<&std::path::Path>,
+    output: &str,
+) -> Result<(), CliError> {
+    if output != "human" && output != "json" {
+        return Err(CliError::Usage("--output must be human or json".into()));
+    }
+    let search = strata_cli::models::search_dirs(install_dir, dirs, &|k| std::env::var(k).ok());
+    let found = strata_cli::models::list(&search);
+    if output == "json" {
+        println!("{}", serde_json::json!({"ok": true, "models": found}));
+    } else {
+        print!("{}", strata_cli::models::render_human(&found));
     }
     Ok(())
 }

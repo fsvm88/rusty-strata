@@ -1,6 +1,6 @@
 # S14: `strata` command-line tool
 
-Status: **drafted (scope + flag-level contract from docs; behavior of `cli.py` itself not yet read)**. Crate target: `strata-cli` (clap) + `strata-serve` binary mode.
+Status: **`models list` implemented (R010: `strata models list [--dir D] [--install-dir D] [--output json]`, detects split sets, missing shards and truncated files; tested incl. real packs); `models import --plan`, launch/connect/status/stop/presets not started.** Originally: drafted (scope + flag-level contract from docs; behavior of `cli.py` itself not yet read)**. Crate target: `strata-cli` (clap) + `strata-serve` binary mode.
 
 ## Purpose
 `strata launch|connect|models|...` with the same flags and machine-readable output as upstream for the in-scope subset, but built around **one self-contained Rust binary** (CLI + server + engine in-process): there is no separate engine package to download, sign-check or test-start, no Python, no `setup.py`.
@@ -44,3 +44,6 @@ Golden-output tests for `--plan`/`--status` with fake hardware; flag parsing tab
 - **O1** Read `cli.py` + `connections.py` + `presets.py` + `runtime.py` for exact outputs, env var names, state file layout (S14b).
 - **O2** Do we daemonise ourselves or require systemd/launchd? (Recommendation: self-daemonise via fork-exec of `strata serve` with a pidfile; provide a sample systemd unit.)
 - **O3** Interactive screens: not before M3.
+
+
+Note: upstream's `strata_cli/connections.py` turned out to be *monitor connection records*, not the per-app `connect` templates; those templates live elsewhere upstream and remain unread (O1).

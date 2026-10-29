@@ -699,6 +699,7 @@ dependencies = [
  "strata-server",
  "strata-template",
  "strata-tok",
+ "tempfile",
  "thiserror",
  "tokio",
 ]
