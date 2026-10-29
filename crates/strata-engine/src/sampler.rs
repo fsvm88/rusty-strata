@@ -31,6 +31,8 @@ pub struct SamplerParams {
     pub seed: u64,
     /// Absolute draw index of row 0 (the stream is a function of `(seed, counter + row)`).
     pub counter: u64,
+    /// Draw by Gumbel-max (S05-R010) instead of the Philox inverse-CDF; off by default. Greedy decoding ignores it.
+    pub gumbel: bool,
 }
 
 impl Default for SamplerParams {
@@ -47,6 +49,7 @@ impl Default for SamplerParams {
             penalty_present: 0.0,
             seed: 0,
             counter: 0,
+            gumbel: false,
         }
     }
 }
@@ -116,6 +119,24 @@ pub fn philox_uniform(seed: u64, counter: u64) -> f32 {
     (c0 >> 8) as f32 * (1.0 / 16_777_216.0)
 }
 
+/// Gumbel-max noise `E = -ln u` with `u` in `(0, 1)` from a splitmix64-style hash of `(seed, counter, token)` (S05-R010).
+///
+/// Transcribed from upstream Strata's `host_gumbel_exp` (`src/kernels/sampler_parity.cpp`, MIT, Copyright (c) Niko1221
+/// and contributors; see `LICENSE` of the upstream checkout). The sampled token is the argmax of `p_i / E_i`, an exact
+/// sample from `p`. Unlike the Philox path, the draw depends on the candidate's token id as well as the counter.
+#[must_use]
+pub fn gumbel_exp(seed: u64, counter: u64, token: u32) -> f64 {
+    let mut z = seed
+        ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(token).wrapping_mul(0xD1B5_4A32_D192_ED03);
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let u = ((z >> 11) as f64 + 0.5) * (1.0 / 9_007_199_254_740_992.0);
+    -u.ln()
+}
+
 fn penalise(logit: f32, count: u32, p: &SamplerParams) -> f32 {
     if count == 0 {
         return logit;
@@ -137,6 +158,7 @@ fn before(a: (f32, usize), b: (f32, usize)) -> bool {
 ///
 /// `history` holds the latest tokens (most recent last; `-1` and ids outside the vocabulary are ignored). `row` is added
 /// to `params.counter` to key the random draw, so row `t` of a verify window draws like a single decode at `counter + t`.
+/// The draw is Philox inverse-CDF, or Gumbel-max when `params.gumbel` is set (S05-R010).
 ///
 /// # Errors
 /// Invalid parameters or empty logits.
@@ -255,10 +277,21 @@ pub fn sample_token(
         .collect();
     let sum: f64 = ex.iter().sum();
     ex.iter_mut().for_each(|e| *e /= sum);
-    let u = f64::from(philox_uniform(
-        params.seed,
-        params.counter.wrapping_add(row),
-    ));
+    let draw = params.counter.wrapping_add(row);
+    if params.gumbel {
+        // S05-R010: argmax of p_i / E_i over the kept candidates; the first wins ties (strict `>`), best starts at -1
+        let mut best = -1.0f64;
+        let mut pick = ids[n_keep.saturating_sub(1)];
+        for (e, &id) in ex.iter().zip(&ids) {
+            let r = e / gumbel_exp(params.seed, draw, id as u32);
+            if r > best {
+                best = r;
+                pick = id;
+            }
+        }
+        return Ok(pick as u32);
+    }
+    let u = f64::from(philox_uniform(params.seed, draw));
     let mut pick = ids[n_keep.saturating_sub(1)];
     let mut cum = 0.0f64;
     for (i, e) in ex.iter().enumerate() {

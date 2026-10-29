@@ -82,6 +82,7 @@ fn chain_matches_reference_on_300_random_cases() {
             seed: u64le(&b, off + 40),
             counter: u64le(&b, off + 48),
             min_keep: u32le(&b, off + 60) as i32,
+            gumbel: false,
         };
         let hist_len = u32le(&b, off + 56) as usize;
         let expected = u32le(&b, off + 64);
@@ -296,4 +297,133 @@ fn penalty_rows_helper_matches_plain_decode_history() {
     let rows = penalty_rows(&[7], &[8, 9], 5);
     assert_eq!(rows[0], vec![-1, -1, -1, 7, 8]);
     assert_eq!(rows[1], vec![-1, -1, 7, 8, 9]);
+}
+
+// covers S05-R010
+#[test]
+fn gumbel_exp_matches_upstream_host_transcription() {
+    // Golden values from a g++ build of upstream's host_gumbel_exp (sampler_parity.cpp), printed with %.17g.
+    // (seed, counter, token, %.17g of upstream's value). Kept as text so the digits stay exactly as printed.
+    let golden: [(u64, u64, u32, &str); 8] = [
+        (0, 0, 0, "0.12407814913061165"),
+        (1, 0, 0, "0.56816951038327912"),
+        (0, 1, 0, "0.84042288748465221"),
+        (0, 0, 1, "1.737199908275707"),
+        (42, 7, 1234, "0.40525531553958943"),
+        (
+            0xDEAD_BEEF_CAFE_BABE,
+            u64::MAX,
+            u32::MAX,
+            "0.25459142590337341",
+        ),
+        (
+            0x0123_4567_89AB_CDEF,
+            1 << 32,
+            248_319,
+            "1.5945686932935432",
+        ),
+        (12_345_678_901_234, 999_999, 65_535, "0.11823258614539056"),
+    ];
+    for (seed, counter, token, text) in golden {
+        let want: f64 = text.parse().unwrap();
+        let got = strata_engine::sampler::gumbel_exp(seed, counter, token);
+        assert!(
+            (got - want).abs() <= 1e-12 * want,
+            "seed {seed} counter {counter} token {token}: got {got:.17}, want {text}"
+        );
+    }
+}
+
+// covers S05-R010
+#[test]
+fn gumbel_draw_is_deterministic_and_seed_dependent() {
+    let logits = [1.0f32, 0.5, 0.25, -0.5, 2.0, 1.5];
+    let p = SamplerParams {
+        gumbel: true,
+        seed: 7,
+        ..SamplerParams::default()
+    };
+    for c in 0..200u64 {
+        let q = SamplerParams { counter: c, ..p };
+        let first = sample_token(&logits, &[], &q, 0).unwrap();
+        for _ in 0..3 {
+            assert_eq!(sample_token(&logits, &[], &q, 0).unwrap(), first);
+        }
+    }
+    // a different seed changes the stream somewhere in 200 draws
+    let differs = (0..200u64).any(|c| {
+        let a = sample_token(&logits, &[], &SamplerParams { counter: c, ..p }, 0).unwrap();
+        let b = sample_token(
+            &logits,
+            &[],
+            &SamplerParams {
+                counter: c,
+                seed: 8,
+                ..p
+            },
+            0,
+        )
+        .unwrap();
+        a != b
+    });
+    assert!(differs);
+}
+
+// covers S05-R010
+#[test]
+fn gumbel_frequencies_match_softmax_within_two_points() {
+    let logits = [2.0f32, 1.0, 0.5, -1.0];
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let exps: Vec<f64> = logits.iter().map(|&l| f64::from(l - max).exp()).collect();
+    let total: f64 = exps.iter().sum();
+    let want: Vec<f64> = exps.iter().map(|e| e / total).collect();
+
+    // top_p = 1 and min_p = 0 keep the full softmax; top_k = 20 keeps all four candidates
+    let p = SamplerParams {
+        gumbel: true,
+        top_p: 1.0,
+        seed: 1234,
+        ..SamplerParams::default()
+    };
+    const N: u64 = 20_000;
+    let mut count = [0u64; 4];
+    for c in 0..N {
+        let t = sample_token(&logits, &[], &SamplerParams { counter: c, ..p }, 0).unwrap();
+        count[t as usize] += 1;
+    }
+    for (i, (&n, &w)) in count.iter().zip(&want).enumerate() {
+        let freq = n as f64 / N as f64;
+        assert!(
+            (freq - w).abs() < 0.02,
+            "token {i}: empirical {freq:.4} vs softmax {w:.4}"
+        );
+    }
+}
+
+// covers S05-R010
+#[test]
+fn greedy_is_unchanged_by_gumbel() {
+    let rows: [&[f32]; 3] = [
+        &[1.0, 3.0, 3.0, 2.0],
+        &[-5.0, -1.0, -7.0],
+        &[0.1, 0.2, 9.0, 9.0, -2.0],
+    ];
+    for logits in rows {
+        for c in 0..50u64 {
+            let base = SamplerParams {
+                temperature: 0.0,
+                seed: 99,
+                counter: c,
+                ..SamplerParams::default()
+            };
+            let on = SamplerParams {
+                gumbel: true,
+                ..base
+            };
+            assert_eq!(
+                sample_token(logits, &[], &on, 0).unwrap(),
+                sample_token(logits, &[], &base, 0).unwrap()
+            );
+        }
+    }
 }
