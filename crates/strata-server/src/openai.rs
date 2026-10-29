@@ -25,6 +25,8 @@ pub struct ChatRequest {
     pub stop: Vec<String>,
     /// Text that opens the call a forced `tool_choice` demands (spec S12d-R007).
     pub force: Option<String>,
+    /// Send `prompt_progress` chunks while the prompt is read (streaming only, spec S12-R015).
+    pub return_progress: bool,
     /// JSON answer format to enforce by validation (spec S12e).
     pub format: Option<std::sync::Arc<crate::structured::Format>>,
 }
@@ -242,6 +244,7 @@ pub fn parse_chat_request(req: &Value) -> Result<ChatRequest, ApiError> {
         ));
     }
     Ok(ChatRequest {
+        return_progress: obj.get("return_progress").and_then(Value::as_bool) == Some(true),
         format,
         force,
         messages,

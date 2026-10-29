@@ -365,6 +365,7 @@ impl Engine for CpuEngine {
             None => (model.new_state(self.kv), 0, Vec::new()),
         };
         self.last_reused.store(start, Ordering::Relaxed);
+        req.prefill.start(req.ids.len(), start);
         let snapshot = |st: &AnyState, upto: usize, logits: Option<Vec<f32>>| {
             cache
                 .lock()
@@ -390,6 +391,7 @@ impl Engine for CpuEngine {
                 let to = (at + PREFILL_CHUNK).min(end);
                 logits = model.feed(&mut st, &req.ids[at..to]).map_err(fail)?;
                 req.progress.fetch_add(1, Ordering::Relaxed);
+                req.prefill.advance(to);
                 at = to;
             }
             snapshot(&st, end, (end == req.ids.len()).then(|| logits.clone()));

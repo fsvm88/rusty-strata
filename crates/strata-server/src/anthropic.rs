@@ -210,6 +210,7 @@ pub fn parse_messages_request(req: &Value) -> Result<ChatRequest, ApiError> {
     };
     let force = crate::toolcall::forced_opening(obj.get("tool_choice"), tools.as_deref());
     Ok(ChatRequest {
+        return_progress: false,
         format: None,
         force,
         messages,

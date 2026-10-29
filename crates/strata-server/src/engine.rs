@@ -38,6 +38,33 @@ pub enum EngineError {
     Failed(String),
 }
 
+/// How far the engine is through reading the prompt (spec S12-R015 `return_progress`).
+#[derive(Debug, Default)]
+pub struct Prefill {
+    /// Prompt tokens in total.
+    pub total: std::sync::atomic::AtomicUsize,
+    /// Prompt tokens served from a cache instead of being read.
+    pub cached: std::sync::atomic::AtomicUsize,
+    /// Prompt tokens done so far, cached ones included.
+    pub processed: std::sync::atomic::AtomicUsize,
+    /// The request ended; no more progress will come.
+    pub finished: AtomicBool,
+}
+
+impl Prefill {
+    /// Records the prompt size and what a cache already covers.
+    pub fn start(&self, total: usize, cached: usize) {
+        self.total.store(total, Ordering::Relaxed);
+        self.cached.store(cached, Ordering::Relaxed);
+        self.processed.store(cached, Ordering::Relaxed);
+    }
+
+    /// Records that `processed` prompt tokens are done.
+    pub fn advance(&self, processed: usize) {
+        self.processed.store(processed, Ordering::Relaxed);
+    }
+}
+
 /// One generation request.
 #[derive(Debug, Clone)]
 pub struct GenRequest {
@@ -50,6 +77,8 @@ pub struct GenRequest {
     /// Bumped by the engine whenever it makes progress (a prompt chunk done, a token produced); the server's
     /// watchdog treats a counter that stops moving as a silent engine (spec S13-R005 `engine_silence_s`).
     pub progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Prompt-reading progress, for clients that ask to see it.
+    pub prefill: std::sync::Arc<Prefill>,
 }
 
 /// What a slot save or restore moved.
@@ -152,6 +181,7 @@ pub struct MockEngine {
     fail_load: AtomicBool,
     stall_after: Mutex<Option<usize>>,
     panic_next: AtomicBool,
+    prefill_steps: Mutex<(usize, Duration)>,
     slot: Mutex<Option<usize>>,
     /// How many times the weights were loaded.
     pub loads: std::sync::atomic::AtomicUsize,
@@ -198,6 +228,7 @@ impl MockEngine {
             fail_load: AtomicBool::new(false),
             stall_after: Mutex::new(None),
             panic_next: AtomicBool::new(false),
+            prefill_steps: Mutex::new((0, Duration::ZERO)),
             slot: Mutex::new(None),
             loads: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -244,6 +275,13 @@ impl MockEngine {
     /// Makes the next generation panic, as a bug in a real engine would.
     pub fn panic_on_next(&self) {
         self.panic_next.store(true, Ordering::SeqCst);
+    }
+
+    /// Reads the prompt in `steps` slices with `pause` between them, reporting each through [`Prefill`].
+    #[must_use]
+    pub fn with_prefill_steps(self, steps: usize, pause: Duration) -> Self {
+        *self.prefill_steps.lock().expect("lock") = (steps, pause);
+        self
     }
 
     /// Sets a per-token delay.
@@ -340,6 +378,12 @@ impl MockEngine {
         cancel: &AtomicBool,
         on_token: &mut dyn FnMut(u32),
     ) -> Result<GenStats, EngineError> {
+        let (steps, pause) = *self.prefill_steps.lock().expect("lock");
+        req.prefill.start(req.ids.len(), 0);
+        for i in 1..=steps {
+            std::thread::sleep(pause);
+            req.prefill.advance(req.ids.len() * i / steps);
+        }
         // mimics a prefix cache: the leading tokens shared with the previous request count as reused
         let cached = {
             let mut seen = self.seen.lock().expect("lock");

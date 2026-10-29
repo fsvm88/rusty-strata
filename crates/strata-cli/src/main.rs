@@ -494,6 +494,7 @@ fn generate(
         max_new: n,
         sampling: params,
         progress: Default::default(),
+        prefill: Default::default(),
     };
     let cancel = AtomicBool::new(false);
     let mut produced = 0usize;

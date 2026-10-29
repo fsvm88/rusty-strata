@@ -282,6 +282,8 @@ pub(crate) struct Prepared {
     pub(crate) force: Option<String>,
     pub(crate) max_new: usize,
     pub(crate) req: ChatRequest,
+    /// Filled in by the engine while it reads the prompt.
+    pub(crate) prefill: Arc<crate::engine::Prefill>,
 }
 
 fn prepare(engine: &dyn Engine, config: &ServerConfig, body: &Value) -> Result<Prepared, ApiError> {
@@ -356,6 +358,7 @@ pub(crate) fn prepare_request(
         force: req.force.clone(),
         max_new,
         req,
+        prefill: Arc::default(),
     })
 }
 
@@ -391,6 +394,22 @@ impl Drop for Ticket {
     }
 }
 
+/// Marks the prompt-progress record finished when the worker ends, however it ends.
+struct FinishOnDrop(Arc<crate::engine::Prefill>);
+
+impl Drop for FinishOnDrop {
+    fn drop(&mut self) {
+        self.0.finished.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The keep-alive comment sent while the prompt is read (spec S12-R015).
+fn keep_alive() -> KeepAlive {
+    KeepAlive::new()
+        .interval(std::time::Duration::from_secs(15))
+        .text("keep-alive")
+}
+
 /// Runs the generation on a worker thread and streams processed pieces.
 fn spawn_generation(
     engine: Arc<dyn Engine>,
@@ -403,6 +422,7 @@ fn spawn_generation(
     let (tx, rx) = mpsc::channel::<Out>(64);
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
+        let _finished = FinishOnDrop(p.prefill.clone());
         let metrics = ticket.start();
         let mid = metrics.begin(path, p.ids.len());
         let cancel = Arc::new(AtomicBool::new(false));
@@ -451,6 +471,7 @@ fn spawn_generation(
             max_new: p.max_new,
             sampling: p.req.sampling,
             progress: progress.clone(),
+            prefill: p.prefill.clone(),
         };
         let mut calls = 0usize;
         // think pieces -> tool parser (content only) -> stop matcher (content only) -> channel
@@ -613,6 +634,7 @@ async fn chat_completions(
     let prepared = tokio::task::block_in_place(|| prepare(engine.as_ref(), &s.config, &body))?;
     let stream = prepared.req.stream;
     let format = prepared.req.format.clone();
+    let progress_of = (stream && prepared.req.return_progress).then(|| prepared.prefill.clone());
     let model = s.engine.model_name().to_owned();
     let (id, created) = (
         new_id(&s),
@@ -633,11 +655,39 @@ async fn chat_completions(
     let chunk = move |delta: Value, finish: Value| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     if stream && format.is_none() {
         let state = s.clone();
+        let progress = progress_of.map(|p| {
+            // llama.cpp's four fields on a chunk with an empty delta (spec S12-R015 `return_progress`)
+            let mut template = chunk(json!({}), Value::Null);
+            let started = std::time::Instant::now();
+            let mut last = usize::MAX;
+            tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(
+                std::time::Duration::from_millis(100),
+            ))
+            .take_while({
+                let p = p.clone();
+                move |_| std::future::ready(!p.finished.load(Ordering::Relaxed))
+            })
+            .filter_map(move |_| {
+                let total = p.total.load(Ordering::Relaxed);
+                let processed = p.processed.load(Ordering::Relaxed);
+                // nothing until the engine has said how long the prompt is, and nothing once it is all read
+                let report = total > 0 && processed != last && processed < total;
+                if report {
+                    last = processed;
+                    template["prompt_progress"] = json!({"total": total, "cache": p.cached.load(Ordering::Relaxed),
+                        "processed": processed, "time_ms": started.elapsed().as_millis() as u64});
+                }
+                std::future::ready(report.then(|| Ok::<Event, Infallible>(Event::default().data(template.to_string()))))
+            })
+        });
         let events =
             async_stream_events(rx, chunk, move || format!("call_{}", new_hex(&state, 24)));
-        return Ok(Sse::new(events)
-            .keep_alive(KeepAlive::default())
-            .into_response());
+        if let Some(progress) = progress {
+            return Ok(Sse::new(futures_util::stream::select(events, progress))
+                .keep_alive(keep_alive())
+                .into_response());
+        }
+        return Ok(Sse::new(events).keep_alive(keep_alive()).into_response());
     }
     let (mut content, mut reasoning) = (String::new(), String::new());
     let mut last = None;
@@ -821,9 +871,7 @@ async fn messages(
         let events = head
             .chain(body)
             .map(move |(e, _)| Ok::<Event, Infallible>(sse_event(e)));
-        return Ok(Sse::new(events)
-            .keep_alive(KeepAlive::default())
-            .into_response());
+        return Ok(Sse::new(events).keep_alive(keep_alive()).into_response());
     }
     let mut rx = rx;
     let mut events = vec![enc.start()];
@@ -1110,9 +1158,7 @@ async fn responses(
         let events = head
             .chain(body)
             .map(move |e| Ok::<Event, Infallible>(sse(&e)));
-        return Ok(Sse::new(events)
-            .keep_alive(KeepAlive::default())
-            .into_response());
+        return Ok(Sse::new(events).keep_alive(keep_alive()).into_response());
     }
     let mut last = None;
     while let Some(o) = rx.recv().await {
