@@ -11,6 +11,7 @@ mod set;
 mod table_tests;
 mod tables;
 mod types;
+pub mod vecdot;
 pub mod writer;
 
 pub use dequant::{dequantize_row, f16_to_f32, f32_to_bf16, f32_to_f16};
