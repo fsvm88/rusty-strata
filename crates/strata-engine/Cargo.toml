@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 rayon = "1.10.0"
+sha2 = "0.10.9"
 strata-gguf = { path = "../strata-gguf" }
 thiserror = "2.0.12"
 

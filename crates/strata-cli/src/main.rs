@@ -863,6 +863,26 @@ fn serve(
         server_cfg.allowed_hosts =
             strata_server::security::allowed_hosts_of(&c.server.allowed_hosts, "")
                 .map_err(CliError::Usage)?;
+        server_cfg.slot_save_path =
+            c.server
+                .slot_save_path
+                .as_deref()
+                .map(PathBuf::from)
+                .map(|p| {
+                    // relative paths are taken from the config file's directory's working dir: make them absolute once
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        std::env::current_dir().map_or(p.clone(), |d| d.join(&p))
+                    }
+                });
+        if let Some(p) = &server_cfg.slot_save_path {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(p)?;
+        }
         server_cfg.cors_origins.clone_from(&c.server.cors_origins);
         server_cfg
             .trusted_origins

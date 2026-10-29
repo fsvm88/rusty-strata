@@ -63,6 +63,22 @@ impl<S: Clone> PrefixCache<S> {
         self.bytes
     }
 
+    /// The most recently used full-prompt snapshot (one that kept its logits): `(ids, state, logits)`.
+    #[must_use]
+    pub fn latest(&self) -> Option<(Vec<u32>, S, Vec<f32>)> {
+        self.entries
+            .iter()
+            .filter(|e| e.logits.is_some())
+            .max_by_key(|e| e.tick)
+            .map(|e| {
+                (
+                    e.ids.clone(),
+                    e.state.clone(),
+                    e.logits.clone().unwrap_or_default(),
+                )
+            })
+    }
+
     /// Drops everything (model reload, config change).
     pub fn clear(&mut self) {
         self.entries.clear();

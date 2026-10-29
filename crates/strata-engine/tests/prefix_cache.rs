@@ -107,3 +107,15 @@ fn resuming_from_a_cloned_state_is_bit_identical_to_a_cold_run() {
         std::fs::remove_file(path).unwrap();
     }
 }
+
+// covers S10-R004
+#[test]
+fn latest_is_the_most_recent_snapshot_that_can_resume() {
+    let mut c = Cache::new(1 << 20, 8);
+    assert!(c.latest().is_none());
+    put(&mut c, &[1, 2], true);
+    put(&mut c, &[1, 2, 3], false); // newer, but no logits: cannot be saved as a session
+    assert_eq!(c.latest().unwrap().0, [1, 2]);
+    put(&mut c, &[9], true);
+    assert_eq!(c.latest().unwrap().0, [9]);
+}

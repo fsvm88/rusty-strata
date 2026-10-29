@@ -13,3 +13,4 @@ pub mod prefix_cache;
 pub mod quant;
 pub mod rope;
 pub mod sampler;
+pub mod slotfile;

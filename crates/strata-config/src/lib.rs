@@ -82,6 +82,8 @@ pub struct ServerCfg {
     /// Allowed `Host` header values.
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
+    /// Directory for saved sessions; unset disables the slots endpoints.
+    pub slot_save_path: Option<String>,
     /// Keep recent requests in memory for the monitor page.
     #[serde(default)]
     pub api_monitor: bool,

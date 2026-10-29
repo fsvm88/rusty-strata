@@ -50,6 +50,26 @@ pub struct GenRequest {
     pub progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// What a slot save or restore moved.
+#[derive(Debug, Clone, Copy)]
+pub struct SlotInfo {
+    /// Prompt tokens in the session.
+    pub tokens: usize,
+    /// Bytes written or read.
+    pub bytes: u64,
+}
+
+/// Why a slot operation failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotFail {
+    /// The engine cannot do this at all.
+    Unsupported(String),
+    /// The request cannot be honoured (nothing to save, wrong model, damaged file): a 400.
+    Refused(String),
+    /// Anything else (disk, memory).
+    Failed(String),
+}
+
 /// A model that can generate tokens. Implementations are blocking; the server runs them on a worker thread.
 pub trait Engine: Send + Sync + 'static {
     /// Name reported by `/v1/models`.
@@ -74,6 +94,24 @@ pub trait Engine: Send + Sync + 'static {
     /// Frees the weights; the next `generate` or `load` brings them back. Returns whether anything was freed.
     fn unload(&self) -> bool {
         false
+    }
+    /// Saves the conversation the engine holds to `path` (spec S12f).
+    ///
+    /// # Errors
+    /// [`SlotFail`].
+    fn slot_save(&self, _path: &std::path::Path) -> Result<SlotInfo, SlotFail> {
+        Err(SlotFail::Unsupported(
+            "this engine cannot save sessions".into(),
+        ))
+    }
+    /// Restores a saved conversation from `path`.
+    ///
+    /// # Errors
+    /// [`SlotFail`].
+    fn slot_restore(&self, _path: &std::path::Path) -> Result<SlotInfo, SlotFail> {
+        Err(SlotFail::Unsupported(
+            "this engine cannot restore sessions".into(),
+        ))
     }
     /// The tokenizer.
     fn tokenizer(&self) -> &Tokenizer;
@@ -111,6 +149,7 @@ pub struct MockEngine {
     loaded: AtomicBool,
     fail_load: AtomicBool,
     stall_after: Mutex<Option<usize>>,
+    slot: Mutex<Option<usize>>,
     /// How many times the weights were loaded.
     pub loads: std::sync::atomic::AtomicUsize,
 }
@@ -155,6 +194,7 @@ impl MockEngine {
             loaded: AtomicBool::new(true),
             fail_load: AtomicBool::new(false),
             stall_after: Mutex::new(None),
+            slot: Mutex::new(None),
             loads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -215,6 +255,33 @@ impl Engine for MockEngine {
     fn is_loaded(&self) -> bool {
         self.loaded.load(Ordering::SeqCst)
     }
+    fn slot_save(&self, path: &std::path::Path) -> Result<SlotInfo, SlotFail> {
+        let n = (*self.slot.lock().expect("lock"))
+            .ok_or_else(|| SlotFail::Refused("there is no session to save yet".into()))?;
+        let text = format!("MOCKSLOT {n}\n");
+        crate::slots::write_atomic(path, text.as_bytes())
+            .map_err(|e| SlotFail::Failed(e.to_string()))?;
+        Ok(SlotInfo {
+            tokens: n,
+            bytes: text.len() as u64,
+        })
+    }
+    fn slot_restore(&self, path: &std::path::Path) -> Result<SlotInfo, SlotFail> {
+        let text = std::fs::read_to_string(path).map_err(|e| SlotFail::Failed(e.to_string()))?;
+        let n = text
+            .strip_prefix("MOCKSLOT ")
+            .and_then(|r| r.trim().parse::<usize>().ok())
+            .ok_or_else(|| {
+                SlotFail::Refused(
+                    "the file is not a session of this model (fingerprint mismatch)".into(),
+                )
+            })?;
+        *self.slot.lock().expect("lock") = Some(n);
+        Ok(SlotInfo {
+            tokens: n,
+            bytes: text.len() as u64,
+        })
+    }
     fn load(&self) -> Result<(), EngineError> {
         if self.fail_load.load(Ordering::SeqCst) {
             return Err(EngineError::Failed(
@@ -261,6 +328,7 @@ impl MockEngine {
         on_token: &mut dyn FnMut(u32),
     ) -> Result<GenStats, EngineError> {
         self.seen.lock().expect("lock").push(req.clone());
+        *self.slot.lock().expect("lock") = Some(req.ids.len());
         let text = {
             let mut s = self.script.lock().expect("lock");
             let t = s.remove(0);

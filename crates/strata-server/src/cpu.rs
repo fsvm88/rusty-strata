@@ -9,11 +9,12 @@ use strata_engine::model::{ModelError, Qwen35Moe, SeqState};
 use strata_engine::model4::{Qwen4Exp, SeqState4};
 use strata_engine::prefix_cache::PrefixCache;
 use strata_engine::sampler::sample_token;
+use strata_engine::slotfile::Slot;
 use strata_gguf::{GgufError, GgufSet};
 use strata_template::{ChatTemplate, TemplateError};
 use strata_tok::{TokError, Tokenizer};
 
-use crate::engine::{Engine, EngineError, Finish, GenRequest, GenStats};
+use crate::engine::{Engine, EngineError, Finish, GenRequest, GenStats, SlotFail, SlotInfo};
 
 /// Errors loading a model.
 #[derive(Debug, thiserror::Error)]
@@ -92,6 +93,8 @@ impl AnyModel {
 
 /// The weights and the mapping they borrow. `model` is declared first so it drops before `set`.
 struct Loaded {
+    /// Fingerprint session files are bound to (spec S16-R002).
+    model_id: String,
     /// Snapshots of processed prompts (spec S10); dies with the weights.
     cache: Mutex<PrefixCache<AnyState>>,
     model: AnyModel,
@@ -115,7 +118,9 @@ impl Loaded {
             "qwen4exp" => AnyModel::Qwen4(Box::new(Qwen4Exp::load(static_set)?)),
             _ => AnyModel::Qwen35(Box::new(Qwen35Moe::load(static_set)?)),
         };
+        let model_id = static_set.model_id().to_string();
         Ok(Self {
+            model_id,
             cache: Mutex::new(PrefixCache::new(CACHE_BYTES, CACHE_ENTRIES)),
             model,
             set,
@@ -231,6 +236,53 @@ impl Engine for CpuEngine {
     }
     fn load(&self) -> Result<(), EngineError> {
         self.weights().map(|_| ())
+    }
+    fn slot_save(&self, path: &Path) -> Result<SlotInfo, SlotFail> {
+        let w = self.slot().clone().ok_or_else(|| {
+            SlotFail::Refused("there is no session to save: the model is not loaded".into())
+        })?;
+        let latest = w
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .latest();
+        let (ids, state, logits) =
+            latest.ok_or_else(|| SlotFail::Refused("there is no session to save yet".into()))?;
+        let bytes = match &state {
+            AnyState::Qwen35(s) => Slot::encode_qwen35(&w.model_id, &ids, s, &logits),
+            AnyState::Qwen4(s) => Slot::encode_qwen4(&w.model_id, &ids, s, &logits),
+        };
+        crate::slots::write_atomic(path, &bytes)
+            .map_err(|e| SlotFail::Failed(format!("{}: {e}", path.display())))?;
+        Ok(SlotInfo {
+            tokens: ids.len(),
+            bytes: bytes.len() as u64,
+        })
+    }
+    fn slot_restore(&self, path: &Path) -> Result<SlotInfo, SlotFail> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| SlotFail::Failed(format!("{}: {e}", path.display())))?;
+        let w = self
+            .weights()
+            .map_err(|e| SlotFail::Failed(e.to_string()))?;
+        let slot =
+            Slot::decode(&bytes, &w.model_id).map_err(|e| SlotFail::Refused(e.to_string()))?;
+        let (ids, logits) = (slot.ids.clone(), slot.logits.clone());
+        let state = match &w.model {
+            AnyModel::Qwen35(m) => slot.into_qwen35(m).map(AnyState::Qwen35),
+            AnyModel::Qwen4(m) => slot.into_qwen4(m).map(AnyState::Qwen4),
+        }
+        .map_err(|e| SlotFail::Refused(e.to_string()))?;
+        let size = state.bytes();
+        let n = ids.len();
+        w.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(ids, state, Some(logits), size);
+        Ok(SlotInfo {
+            tokens: n,
+            bytes: bytes.len() as u64,
+        })
     }
     fn unload(&self) -> bool {
         // a running generation keeps its own Arc, so the memory goes when that one ends

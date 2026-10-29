@@ -128,6 +128,7 @@ pub(crate) static FIELDS: &[Field] = &[
     f("model.name", Kind::Text),
     f("model.context", Kind::Int(1, None)),
     f("server.host", Kind::Text),
+    f("server.slot_save_path", Kind::Text),
     f("server.port", Kind::Int(1, Some(65535))),
     f("server.api_key", Kind::Text),
     f("server.api_key_env", Kind::Text),

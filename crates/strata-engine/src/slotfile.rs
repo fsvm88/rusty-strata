@@ -1,0 +1,328 @@
+//! Session snapshot files (spec S10-R004/R006): a prompt's token ids, the sequence state after it and the logits
+//! after its last token, in a versioned, checksummed, model-bound format.
+//!
+//! Layout (little endian): magic `STRATASLOT`, version u8, model id (u32 length + text), kind u8 (1 = qwen35moe,
+//! 2 = qwen4exp), ids (u32 count + u32s), logits (u32 count + f32s), state, SHA-256 of everything before.
+
+use sha2::{Digest, Sha256};
+
+use crate::attention::{KvCache, KvFormat};
+use crate::deltanet::LinearState;
+use crate::model::{LayerState, ModelError, Qwen35Moe, SeqState};
+use crate::model4::{Qwen4Exp, SeqState4};
+
+const MAGIC: &[u8] = b"STRATASLOT";
+const VERSION: u8 = 1;
+
+/// Why a session file cannot be used.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SlotError {
+    /// Truncated, checksum mismatch, wrong magic or version.
+    #[error("the saved session is damaged or not a session file ({0})")]
+    Damaged(String),
+    /// Written by another model.
+    #[error(
+        "the saved session belongs to another model (model fingerprint {found} is not {expected})"
+    )]
+    WrongModel {
+        /// What the file says.
+        found: String,
+        /// This model.
+        expected: String,
+    },
+    /// Valid file whose state does not fit the model's shape.
+    #[error("the saved session does not fit this model: {0}")]
+    Mismatch(String),
+}
+
+/// A decoded session, not yet bound to a model.
+#[derive(Debug)]
+pub struct Slot {
+    /// Prompt token ids the state was built from.
+    pub ids: Vec<u32>,
+    /// Logits after the last of them.
+    pub logits: Vec<f32>,
+    kind: u8,
+    state: Vec<u8>,
+}
+
+struct W(Vec<u8>);
+impl W {
+    fn u32(&mut self, v: u32) {
+        self.0.extend(v.to_le_bytes());
+    }
+    fn f32s(&mut self, v: &[f32]) {
+        self.u32(v.len() as u32);
+        for x in v {
+            self.0.extend(x.to_le_bytes());
+        }
+    }
+}
+
+struct R<'a>(&'a [u8]);
+impl R<'_> {
+    fn take(&mut self, n: usize) -> Result<&[u8], SlotError> {
+        if self.0.len() < n {
+            return Err(SlotError::Damaged("ends early".into()));
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+    fn u32(&mut self) -> Result<u32, SlotError> {
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().expect("4 bytes"),
+        ))
+    }
+    fn u8(&mut self) -> Result<u8, SlotError> {
+        Ok(self.take(1)?[0])
+    }
+    fn f32s(&mut self) -> Result<Vec<f32>, SlotError> {
+        let n = self.u32()? as usize;
+        let raw = self.take(
+            n.checked_mul(4)
+                .ok_or_else(|| SlotError::Damaged("length".into()))?,
+        )?;
+        Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect())
+    }
+}
+
+fn layers_to(w: &mut W, layers: &[LayerState]) {
+    w.u32(layers.len() as u32);
+    for l in layers {
+        match l {
+            LayerState::Linear(s) => {
+                w.0.push(0);
+                w.f32s(&s.conv);
+                w.f32s(&s.s);
+            }
+            LayerState::Attn(k) => {
+                w.0.push(1);
+                w.0.push(match k.format {
+                    KvFormat::F32 => 0,
+                    KvFormat::F16 => 1,
+                });
+                w.f32s(&k.k);
+                w.f32s(&k.v);
+            }
+        }
+    }
+}
+
+fn layers_from(r: &mut R) -> Result<Vec<LayerState>, SlotError> {
+    let n = r.u32()? as usize;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        out.push(match r.u8()? {
+            0 => LayerState::Linear(LinearState {
+                conv: r.f32s()?,
+                s: r.f32s()?,
+            }),
+            1 => {
+                let format = match r.u8()? {
+                    0 => KvFormat::F32,
+                    1 => KvFormat::F16,
+                    f => return Err(SlotError::Damaged(format!("unknown KV format {f}"))),
+                };
+                KvCache {
+                    format,
+                    k: r.f32s()?,
+                    v: r.f32s()?,
+                }
+                .into_layer()
+            }
+            t => return Err(SlotError::Damaged(format!("unknown layer tag {t}"))),
+        });
+    }
+    Ok(out)
+}
+
+trait IntoLayer {
+    fn into_layer(self) -> LayerState;
+}
+impl IntoLayer for KvCache {
+    fn into_layer(self) -> LayerState {
+        LayerState::Attn(self)
+    }
+}
+
+/// Checks `got` has the structure of a fresh state and consistent attention lengths.
+fn check_layers(
+    got: &[LayerState],
+    fresh: &[LayerState],
+    pos: u32,
+    kv_dim: usize,
+) -> Result<(), SlotError> {
+    let bad = |m: String| Err(SlotError::Mismatch(m));
+    if got.len() != fresh.len() {
+        return bad(format!(
+            "{} layers, the model has {}",
+            got.len(),
+            fresh.len()
+        ));
+    }
+    for (i, (g, f)) in got.iter().zip(fresh).enumerate() {
+        match (g, f) {
+            (LayerState::Linear(a), LayerState::Linear(b))
+                if a.conv.len() == b.conv.len() && a.s.len() == b.s.len() => {}
+            (LayerState::Attn(a), LayerState::Attn(_))
+                if a.k.len() == a.v.len() && a.k.len() == pos as usize * kv_dim => {}
+            _ => return bad(format!("layer {i} has the wrong kind or size")),
+        }
+    }
+    Ok(())
+}
+
+fn header(model_id: &str, kind: u8, ids: &[u32], logits: &[f32]) -> W {
+    let mut w = W(Vec::new());
+    w.0.extend(MAGIC);
+    w.0.push(VERSION);
+    w.u32(model_id.len() as u32);
+    w.0.extend(model_id.as_bytes());
+    w.0.push(kind);
+    w.u32(ids.len() as u32);
+    ids.iter().for_each(|i| w.u32(*i));
+    w.f32s(logits);
+    w
+}
+
+fn seal(mut w: W) -> Vec<u8> {
+    let sum = Sha256::digest(&w.0);
+    w.0.extend(sum);
+    w.0
+}
+
+impl Slot {
+    /// Encodes a `qwen35moe` session.
+    #[must_use]
+    pub fn encode_qwen35(model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8> {
+        let mut w = header(model_id, 1, ids, logits);
+        w.u32(st.pos);
+        layers_to(&mut w, &st.layers);
+        seal(w)
+    }
+
+    /// Encodes a `qwen4exp` session.
+    #[must_use]
+    pub fn encode_qwen4(model_id: &str, ids: &[u32], st: &SeqState4, logits: &[f32]) -> Vec<u8> {
+        let mut w = header(model_id, 2, ids, logits);
+        w.u32(st.pos);
+        layers_to(&mut w, &st.layers);
+        w.f32s(&st.ple_hist);
+        w.u32(st.prev.len() as u32);
+        for p in &st.prev {
+            w.0.extend(p.to_le_bytes());
+        }
+        seal(w)
+    }
+
+    /// Verifies checksum, version and model, and reads the header.
+    ///
+    /// # Errors
+    /// [`SlotError::Damaged`] or [`SlotError::WrongModel`].
+    pub fn decode(bytes: &[u8], model_id: &str) -> Result<Self, SlotError> {
+        if bytes.len() < MAGIC.len() + 1 + 32 || !bytes.starts_with(MAGIC) {
+            return Err(SlotError::Damaged("wrong magic".into()));
+        }
+        let (body, sum) = bytes.split_at(bytes.len() - 32);
+        if Sha256::digest(body).as_slice() != sum {
+            return Err(SlotError::Damaged("checksum mismatch".into()));
+        }
+        let mut r = R(&body[MAGIC.len()..]);
+        let version = r.u8()?;
+        if version != VERSION {
+            return Err(SlotError::Damaged(format!(
+                "version {version}, expected {VERSION}"
+            )));
+        }
+        let n = r.u32()? as usize;
+        let found = String::from_utf8_lossy(r.take(n)?).into_owned();
+        if found != model_id {
+            return Err(SlotError::WrongModel {
+                found,
+                expected: model_id.to_owned(),
+            });
+        }
+        let kind = r.u8()?;
+        let n_ids = r.u32()? as usize;
+        let mut ids = Vec::new();
+        for _ in 0..n_ids {
+            ids.push(r.u32()?);
+        }
+        let logits = r.f32s()?;
+        Ok(Self {
+            ids,
+            logits,
+            kind,
+            state: r.0.to_vec(),
+        })
+    }
+
+    /// Binds the state to a `qwen35moe` model, checking its shape.
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`].
+    pub fn into_qwen35(self, m: &Qwen35Moe) -> Result<SeqState, SlotError> {
+        if self.kind != 1 {
+            return Err(SlotError::Mismatch(
+                "it holds another architecture's state".into(),
+            ));
+        }
+        let mut r = R(&self.state);
+        let pos = r.u32()?;
+        let layers = layers_from(&mut r)?;
+        let fresh = m.new_state();
+        check_layers(&layers, &fresh.layers, pos, m.hp.n_head_kv * m.hp.head_dim)?;
+        if pos as usize != self.ids.len() {
+            return Err(SlotError::Mismatch(
+                "position and prompt length differ".into(),
+            ));
+        }
+        Ok(SeqState { pos, layers })
+    }
+
+    /// Binds the state to a `qwen4exp` model, checking its shape.
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`].
+    pub fn into_qwen4(self, m: &Qwen4Exp) -> Result<SeqState4, SlotError> {
+        if self.kind != 2 {
+            return Err(SlotError::Mismatch(
+                "it holds another architecture's state".into(),
+            ));
+        }
+        let mut r = R(&self.state);
+        let pos = r.u32()?;
+        let layers = layers_from(&mut r)?;
+        let ple_hist = r.f32s()?;
+        let n_prev = r.u32()? as usize;
+        let mut prev = Vec::new();
+        for _ in 0..n_prev {
+            prev.push(i64::from_le_bytes(r.take(8)?.try_into().expect("8")));
+        }
+        let fresh = m.new_state();
+        check_layers(&layers, &fresh.layers, pos, m.hp.n_head_kv * m.hp.head_dim)?;
+        if ple_hist.len() != fresh.ple_hist.len() || pos as usize != self.ids.len() {
+            return Err(SlotError::Mismatch(
+                "PLE history or position do not fit".into(),
+            ));
+        }
+        Ok(SeqState4 {
+            pos,
+            layers,
+            ple_hist,
+            prev,
+        })
+    }
+}
+
+impl From<SlotError> for ModelError {
+    fn from(e: SlotError) -> Self {
+        Self::Unsupported(e.to_string())
+    }
+}
