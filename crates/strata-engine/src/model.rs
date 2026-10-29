@@ -411,10 +411,7 @@ impl<'a> Qwen35Moe<'a> {
             .iter()
             .map(|l| match l.mixer {
                 Mixer::Linear { .. } => LayerState::Linear(self.hp.linear.new_state()),
-                Mixer::Attn { .. } => LayerState::Attn(KvCache {
-                    format: kv,
-                    ..KvCache::default()
-                }),
+                Mixer::Attn { .. } => LayerState::Attn(KvCache::new(kv)),
             })
             .collect();
         SeqState { pos: 0, layers }
@@ -791,7 +788,7 @@ impl LayerState {
     pub fn bytes(&self) -> usize {
         match self {
             Self::Linear(l) => (l.conv.len() + l.s.len()) * 4,
-            Self::Attn(k) => (k.k.len() + k.v.len()) * 4,
+            Self::Attn(k) => k.bytes(),
         }
     }
 }

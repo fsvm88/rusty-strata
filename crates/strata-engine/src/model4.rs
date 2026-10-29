@@ -470,10 +470,7 @@ impl<'a> Qwen4Exp<'a> {
             .iter()
             .map(|l| match l.mixer {
                 Mixer::Linear { .. } => LayerState::Linear(self.hp.linear.new_state()),
-                Mixer::Attn { .. } => LayerState::Attn(KvCache {
-                    format: kv,
-                    ..KvCache::default()
-                }),
+                Mixer::Attn { .. } => LayerState::Attn(KvCache::new(kv)),
             })
             .collect();
         let hist = self.hp.ple.as_ref().map_or(0, |p| {

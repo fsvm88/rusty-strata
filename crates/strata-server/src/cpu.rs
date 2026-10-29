@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use strata_engine::arch::{Arch, ArchError};
+use strata_engine::attention::KvFormat;
 use strata_engine::model::{ModelError, Qwen35Moe, SeqState};
 use strata_engine::model4::{Qwen4Exp, SeqState4};
 use strata_engine::prefix_cache::PrefixCache;
@@ -68,10 +69,10 @@ impl AnyState {
 }
 
 impl AnyModel {
-    fn new_state(&self) -> AnyState {
+    fn new_state(&self, kv: KvFormat) -> AnyState {
         match self {
-            Self::Qwen35(m) => AnyState::Qwen35(m.new_state()),
-            Self::Qwen4(m) => AnyState::Qwen4(m.new_state()),
+            Self::Qwen35(m) => AnyState::Qwen35(m.new_state_with(kv)),
+            Self::Qwen4(m) => AnyState::Qwen4(m.new_state_with(kv)),
         }
     }
 
@@ -143,6 +144,8 @@ pub struct CpuEngine {
     before_load: Vec<String>,
     /// Chat turn marker: prompt snapshots are taken before the last one.
     turn: Option<u32>,
+    /// Storage precision of the attention KV cache (spec S07-R004).
+    kv: KvFormat,
     /// Prompt tokens served from the cache by the latest request (for tests and diagnostics).
     pub last_reused: std::sync::atomic::AtomicUsize,
 }
@@ -186,8 +189,16 @@ impl CpuEngine {
             stop,
             before_load: Vec::new(),
             turn: tok_turn,
+            kv: KvFormat::default(),
             last_reused: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// Sets the KV cache precision for new sessions (default full precision; `Int8` needs a quarter of the memory).
+    #[must_use]
+    pub fn with_kv(mut self, kv: KvFormat) -> Self {
+        self.kv = kv;
+        self
     }
 
     /// Sets the hook run before every load of the weights; a failing hook blocks the load.
@@ -315,7 +326,7 @@ impl Engine for CpuEngine {
             .lookup(&req.ids);
         let (mut st, start, mut logits) = match hit {
             Some(h) => (h.state, h.len, h.logits.unwrap_or_default()),
-            None => (model.new_state(), 0, Vec::new()),
+            None => (model.new_state(self.kv), 0, Vec::new()),
         };
         self.last_reused.store(start, Ordering::Relaxed);
         let snapshot = |st: &AnyState, upto: usize, logits: Option<Vec<f32>>| {

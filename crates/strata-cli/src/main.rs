@@ -45,6 +45,9 @@ enum Cmd {
         /// Require this API key (Authorization: Bearer or x-api-key).
         #[arg(long, env = "STRATA_API_KEY")]
         api_key: Option<String>,
+        /// KV cache precision: f32 (default), f16 or int8 (a quarter of the memory; changes numerics slightly).
+        #[arg(long)]
+        kv: Option<String>,
         /// Override a config setting for this run, e.g. `--set server.port=9000` (repeatable; not saved, and the
         /// settings page becomes read-only).
         #[arg(long = "set", value_name = "KEY=VALUE")]
@@ -196,6 +199,9 @@ struct LaunchArgs {
     /// No screens (accepted; launch has none).
     #[arg(long)]
     no_tui: bool,
+    /// KV cache precision for the server: f32 (default), f16 or int8.
+    #[arg(long)]
+    kv: Option<String>,
     /// Override a config setting for this server, e.g. `--set server.slot_save_path=/tmp/slots` (repeatable).
     #[arg(long = "set", value_name = "KEY=VALUE")]
     sets: Vec<String>,
@@ -279,6 +285,7 @@ fn main() -> ExitCode {
             context,
             name,
             api_key,
+            kv,
             sets,
         } => serve(
             config.as_deref(),
@@ -288,6 +295,7 @@ fn main() -> ExitCode {
             context,
             name,
             api_key,
+            kv.as_deref(),
             &sets,
         ),
         Cmd::Launch(a) => launch(&a),
@@ -660,6 +668,9 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         .arg(port.to_string())
         .arg("--context")
         .arg(context.to_string());
+    if let Some(kv) = &a.kv {
+        cmd.arg("--kv").arg(kv);
+    }
     for s in &a.sets {
         cmd.arg("--set").arg(s);
     }
@@ -952,6 +963,7 @@ fn serve(
     context: Option<usize>,
     name: Option<String>,
     api_key: Option<String>,
+    kv: Option<&str>,
     sets: &[String],
 ) -> Result<(), CliError> {
     let mut file = config.map(strata_config::ConfigFile::open).transpose()?;
@@ -1006,8 +1018,15 @@ fn serve(
     let hook = cfg
         .map(|c| c.lifecycle.before_load.clone())
         .unwrap_or_default();
-    let engine =
-        strata_server::cpu::CpuEngine::open_lazy(path, &name, context)?.with_before_load(hook);
+    let kv = kv
+        .or_else(|| cfg.and_then(|c| c.model.kv.as_deref()))
+        .map(strata_engine::attention::KvFormat::parse)
+        .transpose()
+        .map_err(CliError::Usage)?
+        .unwrap_or_default();
+    let engine = strata_server::cpu::CpuEngine::open_lazy(path, &name, context)?
+        .with_before_load(hook)
+        .with_kv(kv);
     if !lazy {
         strata_server::engine::Engine::load(&engine)
             .map_err(|e| CliError::Engine(e.to_string()))?;

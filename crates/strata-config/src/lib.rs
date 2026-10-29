@@ -59,6 +59,8 @@ pub struct ModelCfg {
     pub aliases: Vec<String>,
     /// Context length in tokens.
     pub context: Option<u64>,
+    /// KV cache precision: `f32` (default), `f16` or `int8`.
+    pub kv: Option<String>,
 }
 
 /// `[server]`.

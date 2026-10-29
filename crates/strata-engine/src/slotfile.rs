@@ -6,7 +6,7 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::attention::{KvCache, KvFormat};
+use crate::attention::{KvCache, KvFormat, KvStore};
 use crate::deltanet::LinearState;
 use crate::model::{LayerState, ModelError, Qwen35Moe, SeqState};
 use crate::model4::{Qwen4Exp, SeqState4};
@@ -106,15 +106,17 @@ fn layers_to(w: &mut W, layers: &[LayerState]) {
                 w.0.push(match k.format {
                     KvFormat::F32 => 0,
                     KvFormat::F16 => 1,
+                    KvFormat::Int8 => 2,
                 });
-                w.f32s(&k.k);
-                w.f32s(&k.v);
+                // always stored as f32: lossless for every format, and the file does not depend on the layout
+                w.f32s(&k.k.to_f32());
+                w.f32s(&k.v.to_f32());
             }
         }
     }
 }
 
-fn layers_from(r: &mut R) -> Result<Vec<LayerState>, SlotError> {
+fn layers_from(r: &mut R, row_len: usize) -> Result<Vec<LayerState>, SlotError> {
     let n = r.u32()? as usize;
     let mut out = Vec::new();
     for _ in 0..n {
@@ -127,12 +129,14 @@ fn layers_from(r: &mut R) -> Result<Vec<LayerState>, SlotError> {
                 let format = match r.u8()? {
                     0 => KvFormat::F32,
                     1 => KvFormat::F16,
+                    2 => KvFormat::Int8,
                     f => return Err(SlotError::Damaged(format!("unknown KV format {f}"))),
                 };
+                let (k, v) = (r.f32s()?, r.f32s()?);
                 KvCache {
                     format,
-                    k: r.f32s()?,
-                    v: r.f32s()?,
+                    k: KvStore::from_f32(format, &k, row_len),
+                    v: KvStore::from_f32(format, &v, row_len),
                 }
                 .into_layer()
             }
@@ -275,7 +279,7 @@ impl Slot {
         }
         let mut r = R(&self.state);
         let pos = r.u32()?;
-        let layers = layers_from(&mut r)?;
+        let layers = layers_from(&mut r, m.hp.head_dim)?;
         let fresh = m.new_state();
         check_layers(&layers, &fresh.layers, pos, m.hp.n_head_kv * m.hp.head_dim)?;
         if pos as usize != self.ids.len() {
@@ -298,7 +302,7 @@ impl Slot {
         }
         let mut r = R(&self.state);
         let pos = r.u32()?;
-        let layers = layers_from(&mut r)?;
+        let layers = layers_from(&mut r, m.hp.head_dim)?;
         let ple_hist = r.f32s()?;
         let n_prev = r.u32()? as usize;
         let mut prev = Vec::new();

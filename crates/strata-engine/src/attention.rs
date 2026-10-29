@@ -5,11 +5,151 @@ use crate::ops::{dot, sigmoid, softmax};
 /// Storage precision of cached keys and values (spec S07-R004).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KvFormat {
-    /// Full precision.
+    /// Full precision (4 bytes per value).
     #[default]
     F32,
-    /// Rounded to IEEE half precision on append (llama.cpp's default cache type).
+    /// IEEE half precision, stored as 16 bits (2 bytes per value; llama.cpp's default cache type).
     F16,
+    /// Signed 8 bits with one f32 scale per head row (about 1.03 bytes per value at head size 128).
+    Int8,
+}
+
+impl KvFormat {
+    /// Parses a command-line / config spelling.
+    ///
+    /// # Errors
+    /// The list of valid names.
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name.to_ascii_lowercase().as_str() {
+            "f32" | "fp32" => Ok(Self::F32),
+            "f16" | "fp16" => Ok(Self::F16),
+            "int8" | "q8_0" | "q8" => Ok(Self::Int8),
+            _ => Err(format!(
+                "unknown KV format {name:?}; choose f32, f16 or int8"
+            )),
+        }
+    }
+}
+
+/// Storage of one side (keys or values) of a layer's cache, `[pos][kv_head][head_dim]` flattened.
+#[derive(Clone, Debug)]
+pub enum KvStore {
+    /// 32-bit floats.
+    F32(Vec<f32>),
+    /// 16-bit floats (bit patterns).
+    F16(Vec<u16>),
+    /// Quantised values with the scale of each `head_dim` row.
+    Int8 {
+        /// Quantised values.
+        q: Vec<i8>,
+        /// One scale per row.
+        scales: Vec<f32>,
+    },
+}
+
+impl Default for KvStore {
+    fn default() -> Self {
+        Self::F32(Vec::new())
+    }
+}
+
+impl KvStore {
+    /// An empty store of `format`.
+    #[must_use]
+    pub fn new(format: KvFormat) -> Self {
+        match format {
+            KvFormat::F32 => Self::F32(Vec::new()),
+            KvFormat::F16 => Self::F16(Vec::new()),
+            KvFormat::Int8 => Self::Int8 {
+                q: Vec::new(),
+                scales: Vec::new(),
+            },
+        }
+    }
+
+    /// Values held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::F32(v) => v.len(),
+            Self::F16(v) => v.len(),
+            Self::Int8 { q, .. } => q.len(),
+        }
+    }
+
+    /// No values held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Heap bytes held.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::F32(v) => v.len() * 4,
+            Self::F16(v) => v.len() * 2,
+            Self::Int8 { q, scales } => q.len() + scales.len() * 4,
+        }
+    }
+
+    /// Appends rows of `row_len` values (`x.len()` is a multiple of it).
+    pub fn push(&mut self, x: &[f32], row_len: usize) {
+        match self {
+            Self::F32(v) => v.extend_from_slice(x),
+            Self::F16(v) => v.extend(x.iter().map(|&f| strata_gguf::f32_to_f16(f))),
+            Self::Int8 { q, scales } => {
+                for row in x.chunks(row_len) {
+                    let max = row.iter().fold(0f32, |m, &f| m.max(f.abs()));
+                    let scale = max / 127.0;
+                    let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                    scales.push(scale);
+                    q.extend(
+                        row.iter()
+                            .map(|&f| (f * inv).round().clamp(-127.0, 127.0) as i8),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Reads values `[start, start + out.len())` as f32; `row_len` is the quantisation row.
+    pub fn read(&self, start: usize, out: &mut [f32], row_len: usize) {
+        match self {
+            Self::F32(v) => out.copy_from_slice(&v[start..start + out.len()]),
+            Self::F16(v) => {
+                for (o, &h) in out.iter_mut().zip(&v[start..]) {
+                    *o = strata_gguf::f16_to_f32(h);
+                }
+            }
+            Self::Int8 { q, scales } => {
+                for (i, o) in out.iter_mut().enumerate() {
+                    let at = start + i;
+                    *o = f32::from(q[at]) * scales[at / row_len];
+                }
+            }
+        }
+    }
+
+    /// Everything as f32 (slot files).
+    #[must_use]
+    pub fn to_f32(&self) -> Vec<f32> {
+        let row_len = match self {
+            Self::Int8 { q, scales } if !scales.is_empty() => q.len() / scales.len(),
+            _ => 1,
+        };
+        let mut out = vec![0f32; self.len()];
+        self.read(0, &mut out, row_len);
+        out
+    }
+
+    /// Builds a store of `format` from f32 values.
+    #[must_use]
+    pub fn from_f32(format: KvFormat, x: &[f32], row_len: usize) -> Self {
+        let mut s = Self::new(format);
+        s.push(x, row_len);
+        s
+    }
 }
 
 /// Per-sequence KV cache of one attention layer.
@@ -17,10 +157,28 @@ pub enum KvFormat {
 pub struct KvCache {
     /// Storage precision.
     pub format: KvFormat,
-    /// `[pos][kv_head][head_dim]`
-    pub k: Vec<f32>,
-    /// `[pos][kv_head][head_dim]`
-    pub v: Vec<f32>,
+    /// Keys, `[pos][kv_head][head_dim]`.
+    pub k: KvStore,
+    /// Values, `[pos][kv_head][head_dim]`.
+    pub v: KvStore,
+}
+
+impl KvCache {
+    /// An empty cache of `format`.
+    #[must_use]
+    pub fn new(format: KvFormat) -> Self {
+        Self {
+            format,
+            k: KvStore::new(format),
+            v: KvStore::new(format),
+        }
+    }
+
+    /// Heap bytes held.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.k.bytes() + self.v.bytes()
+    }
 }
 
 /// Attention shape.
@@ -46,39 +204,36 @@ pub fn attend(
     out: &mut [f32],
 ) {
     let (hd, nkv) = (shape.head_dim, shape.n_kv_head);
-    match cache.format {
-        KvFormat::F32 => {
-            cache.k.extend_from_slice(k);
-            cache.v.extend_from_slice(v);
-        }
-        KvFormat::F16 => {
-            let round = |x: &f32| strata_gguf::f16_to_f32(strata_gguf::f32_to_f16(*x));
-            cache.k.extend(k.iter().map(round));
-            cache.v.extend(v.iter().map(round));
-        }
-    }
+    cache.k.push(k, hd);
+    cache.v.push(v, hd);
     let n_pos = cache.k.len() / (nkv * hd);
     let group = shape.n_head / nkv;
     let scale = 1.0 / (hd as f32).sqrt();
     let mut scores = vec![0f32; n_pos];
-    for h in 0..shape.n_head {
-        let kvh = h / group;
-        let qh = &q[h * hd..(h + 1) * hd];
-        for (p, s) in scores.iter_mut().enumerate() {
-            let kk = &cache.k[(p * nkv + kvh) * hd..(p * nkv + kvh + 1) * hd];
-            *s = dot(qh, kk) * scale;
+    // one kv head at a time: its keys and values are dequantised once and shared by the query heads of the group
+    let (mut kbuf, mut vbuf) = (vec![0f32; n_pos * hd], vec![0f32; n_pos * hd]);
+    for kvh in 0..nkv {
+        for p in 0..n_pos {
+            let at = (p * nkv + kvh) * hd;
+            cache.k.read(at, &mut kbuf[p * hd..(p + 1) * hd], hd);
+            cache.v.read(at, &mut vbuf[p * hd..(p + 1) * hd], hd);
         }
-        softmax(&mut scores);
-        let o = &mut out[h * hd..(h + 1) * hd];
-        o.iter_mut().for_each(|x| *x = 0.0);
-        for (p, &w) in scores.iter().enumerate() {
-            let vv = &cache.v[(p * nkv + kvh) * hd..(p * nkv + kvh + 1) * hd];
-            for (ov, &x) in o.iter_mut().zip(vv) {
-                *ov += w * x;
+        for h in kvh * group..(kvh + 1) * group {
+            let qh = &q[h * hd..(h + 1) * hd];
+            for (p, s) in scores.iter_mut().enumerate() {
+                *s = dot(qh, &kbuf[p * hd..(p + 1) * hd]) * scale;
             }
-        }
-        for (ov, &gv) in o.iter_mut().zip(&gate[h * hd..(h + 1) * hd]) {
-            *ov *= sigmoid(gv);
+            softmax(&mut scores);
+            let o = &mut out[h * hd..(h + 1) * hd];
+            o.iter_mut().for_each(|x| *x = 0.0);
+            for (p, &w) in scores.iter().enumerate() {
+                for (ov, &x) in o.iter_mut().zip(&vbuf[p * hd..(p + 1) * hd]) {
+                    *ov += w * x;
+                }
+            }
+            for (ov, &gv) in o.iter_mut().zip(&gate[h * hd..(h + 1) * hd]) {
+                *ov *= sigmoid(gv);
+            }
         }
     }
 }
