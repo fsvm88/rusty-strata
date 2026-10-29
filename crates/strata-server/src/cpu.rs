@@ -65,6 +65,16 @@ pub fn parse_prefill(text: &str) -> Result<usize, String> {
     }
 }
 
+/// Memory ran out while reading a prompt chunk (spec S09-R006). The reference engine never reports this itself: a
+/// Rust allocation failure aborts the process. Only the test seam [`PrefillProbe`] produces it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutOfMemory;
+
+/// Runs before each prefill pass with the prompt tokens already done and the chunk about to be fed. `Err` fails that
+/// pass as out of memory, so the engine retries the chunk at half size (spec S09-R006). Also a seam for observing
+/// progress (spec S09-R004). A test seam, not a configuration surface.
+pub type PrefillProbe = Arc<dyn Fn(usize, &[u32]) -> Result<(), OutOfMemory> + Send + Sync>;
+
 /// Memory the prompt snapshots may use, and how many are kept (spec S10-R005).
 const CACHE_BYTES: usize = 1 << 30;
 const CACHE_ENTRIES: usize = 6;
@@ -197,6 +207,8 @@ pub struct CpuEngine {
     spec_draft: usize,
     /// Prompt tokens per prefill pass (spec S09-R002).
     prefill_chunk: usize,
+    /// Test seam run before each prefill pass (spec S09-R004/R006); `None` in production.
+    prefill_probe: Option<PrefillProbe>,
     /// Prompt tokens served from the cache by the latest request (for tests and diagnostics).
     pub last_reused: std::sync::atomic::AtomicUsize,
 }
@@ -243,6 +255,7 @@ impl CpuEngine {
             kv: KvFormat::default(),
             spec_draft: 0,
             prefill_chunk: DEFAULT_PREFILL_CHUNK,
+            prefill_probe: None,
             last_reused: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -260,6 +273,21 @@ impl CpuEngine {
     pub fn with_prefill(mut self, tokens: usize) -> Self {
         self.prefill_chunk = tokens.max(1);
         self
+    }
+
+    /// Installs the test seam [`PrefillProbe`] (spec S09-R004/R006). Not a configuration surface.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_prefill_probe(mut self, probe: PrefillProbe) -> Self {
+        self.prefill_probe = Some(probe);
+        self
+    }
+
+    /// Runs the probe for one prefill pass; `Err` means that pass is out of memory.
+    fn probe_pass(&self, done: usize, chunk: &[u32]) -> Result<(), OutOfMemory> {
+        self.prefill_probe
+            .as_ref()
+            .map_or(Ok(()), |p| p(done, chunk))
     }
 
     /// Verifies up to `n` prompt-lookup draft tokens per step (0 = off). The text never changes: a draft is kept
@@ -412,6 +440,8 @@ impl Engine for CpuEngine {
             .and_then(|t| req.ids.iter().rposition(|&i| i == t))
             .filter(|&b| b > start);
         let mut at = start;
+        // the chunk size in effect; a pass that runs out of memory halves it for the rest of the prompt (S09-R006)
+        let mut size = self.prefill_chunk;
         for end in boundary
             .into_iter()
             .chain([req.ids.len()])
@@ -421,7 +451,17 @@ impl Engine for CpuEngine {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(cancelled());
                 }
-                let to = (at + self.prefill_chunk).min(end);
+                let to = (at + size).min(end);
+                if self.probe_pass(at, &req.ids[at..to]).is_err() {
+                    if to - at > 1 {
+                        // the failed pass ran nothing: the state is as before it, so retry the same tokens smaller
+                        size = ((to - at) / 2).max(1);
+                        continue;
+                    }
+                    return Err(EngineError::Failed(
+                        "out of memory while reading the prompt, even one token per pass".into(),
+                    ));
+                }
                 logits = model.feed(&mut st, &req.ids[at..to]).map_err(fail)?;
                 req.progress.fetch_add(1, Ordering::Relaxed);
                 req.prefill.advance(to);
