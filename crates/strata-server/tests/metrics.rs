@@ -408,7 +408,8 @@ async fn a_client_that_leaves_mid_stream_is_recorded_as_disconnected() {
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        if state != "running" {
+        // an empty state means the request is not recorded yet; wait for it like for "running"
+        if !state.is_empty() && state != "running" {
             let tokens = v["requests"][0]["output_tokens"].as_u64().unwrap();
             assert!(
                 tokens < 400,
