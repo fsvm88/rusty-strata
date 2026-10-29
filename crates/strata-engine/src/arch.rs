@@ -7,6 +7,8 @@ pub enum Arch {
     Qwen35Moe,
     /// `qwen4exp`: `qwen35moe` plus hyper-connections, per-layer embeddings, 512 experts.
     Qwen4Exp,
+    /// `qwen3moe`: plain GQA with QK-norm, softmax-routed MoE, no shared expert (spec S17b).
+    Qwen3Moe,
 }
 
 /// Why an architecture cannot be used.
@@ -27,7 +29,7 @@ pub enum ArchError {
 
 impl Arch {
     /// Every supported family.
-    pub const ALL: &'static [Arch] = &[Arch::Qwen35Moe, Arch::Qwen4Exp];
+    pub const ALL: &'static [Arch] = &[Arch::Qwen35Moe, Arch::Qwen4Exp, Arch::Qwen3Moe];
 
     /// The `general.architecture` string.
     #[must_use]
@@ -35,6 +37,7 @@ impl Arch {
         match self {
             Self::Qwen35Moe => "qwen35moe",
             Self::Qwen4Exp => "qwen4exp",
+            Self::Qwen3Moe => "qwen3moe",
         }
     }
 

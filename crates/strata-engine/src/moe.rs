@@ -110,6 +110,33 @@ pub struct MoeWeights<'a> {
     pub sh_gate_inp: Vec<f32>,
 }
 
+/// The routed half of an MoE layer: the router and the expert stacks, without a shared expert. `qwen3moe` has no shared
+/// expert (S17b-R002); `qwen35moe` and `qwen4exp` use [`MoeWeights`], whose [`MoeWeights::routed`] is this part.
+#[derive(Clone, Copy)]
+pub struct RoutedMoe<'a> {
+    /// Router `[n_expert][E]`.
+    pub router: Matrix<'a>,
+    /// Routed expert gate projections.
+    pub gate: ExpertSet<'a>,
+    /// Routed expert up projections.
+    pub up: ExpertSet<'a>,
+    /// Routed expert down projections.
+    pub down: ExpertSet<'a>,
+}
+
+impl<'a> MoeWeights<'a> {
+    /// The routed half of this layer (router and experts; the shared expert is not part of it).
+    #[must_use]
+    pub fn routed(&self) -> RoutedMoe<'a> {
+        RoutedMoe {
+            router: self.router,
+            gate: self.gate,
+            up: self.up,
+            down: self.down,
+        }
+    }
+}
+
 /// Indices of the `k` largest entries in descending order (ties: lower index first).
 #[must_use]
 pub fn top_k(p: &[f32], k: usize) -> Vec<usize> {
@@ -152,9 +179,9 @@ fn swiglu_ffn(
 /// The router for one token: softmax over the router logits, the `n_used` largest, and their weights normalised to
 /// sum to one (with a floor on the sum). Used by the one-token and batched paths alike, so every caller routes the
 /// same way. `tr` receives the logits, the probabilities and the normalised weights.
-fn route_traced(w: &MoeWeights, x: &[f32], n_used: usize, tr: MoeTrace) -> (Vec<usize>, Vec<f32>) {
-    let mut probs = vec![0f32; w.router.rows];
-    w.router.matvec(x, &mut probs);
+fn route_traced(router: &Matrix, x: &[f32], n_used: usize, tr: MoeTrace) -> (Vec<usize>, Vec<f32>) {
+    let mut probs = vec![0f32; router.rows];
+    router.matvec(x, &mut probs);
     tr("ffn_moe_logits", &probs);
     softmax(&mut probs);
     tr("ffn_moe_probs", &probs);
@@ -167,11 +194,11 @@ fn route_traced(w: &MoeWeights, x: &[f32], n_used: usize, tr: MoeTrace) -> (Vec<
 }
 
 /// Routed expert `e`'s SwiGLU FFN for one token, written to `out` (no weight applied).
-fn routed_expert(w: &MoeWeights, e: usize, x: &[f32], out: &mut [f32], tr: MoeTrace) {
+fn routed_expert(r: &RoutedMoe, e: usize, x: &[f32], out: &mut [f32], tr: MoeTrace) {
     swiglu_ffn(
-        &w.gate.get(e),
-        &w.up.get(e),
-        &w.down.get(e),
+        &r.gate.get(e),
+        &r.up.get(e),
+        &r.down.get(e),
         x,
         out,
         tr,
@@ -209,11 +236,28 @@ pub fn moe_forward(
     out: &mut [f32],
     tr: MoeTrace,
 ) -> (Vec<usize>, Vec<f32>) {
-    let (sel, weights) = route_traced(w, x, n_used, &mut *tr);
+    let res = moe_forward_routed(&w.routed(), x, n_used, out, &mut *tr);
+    let mut tmp = vec![0f32; out.len()];
+    let gate = shared_part(w, x, &mut tmp, &mut *tr);
+    for (o, &t) in out.iter_mut().zip(&tmp) {
+        *o += t * gate;
+    }
+    res
+}
+
+/// The routed part of [`moe_forward`] for one token (router and experts, no shared expert). `out` is overwritten.
+pub fn moe_forward_routed(
+    r: &RoutedMoe,
+    x: &[f32],
+    n_used: usize,
+    out: &mut [f32],
+    tr: MoeTrace,
+) -> (Vec<usize>, Vec<f32>) {
+    let (sel, weights) = route_traced(&r.router, x, n_used, &mut *tr);
     out.iter_mut().for_each(|v| *v = 0.0);
     let mut tmp = vec![0f32; out.len()];
     for (slot, &e) in sel.iter().enumerate() {
-        routed_expert(w, e, x, &mut tmp, &mut *tr);
+        routed_expert(r, e, x, &mut tmp, &mut *tr);
         for (o, &t) in out.iter_mut().zip(&tmp) {
             if slot == 0 {
                 *o = t * weights[slot];
@@ -221,10 +265,6 @@ pub fn moe_forward(
                 *o += t * weights[slot];
             }
         }
-    }
-    let gate = shared_part(w, x, &mut tmp, &mut *tr);
-    for (o, &t) in out.iter_mut().zip(&tmp) {
-        *o += t * gate;
     }
     (sel, weights)
 }
@@ -247,17 +287,31 @@ pub fn moe_forward_batch_probed(
     out: &mut [f32],
     on_pass: &mut dyn FnMut(usize, usize),
 ) {
+    moe_forward_batch_routed_probed(&w.routed(), xs, t, n_used, out, on_pass);
+    shared_batch_add(w, xs, t, out);
+}
+
+/// The routed part of [`moe_forward_batch_probed`]: `out` is overwritten with every token's routed expert sum (no shared
+/// expert). Same grouping and bit-identity as [`moe_forward_batch`]; `on_pass` as there.
+pub fn moe_forward_batch_routed_probed(
+    r: &RoutedMoe,
+    xs: &[f32],
+    t: usize,
+    n_used: usize,
+    out: &mut [f32],
+    on_pass: &mut dyn FnMut(usize, usize),
+) {
     let e = xs.len() / t.max(1);
     // routing per token
     let mut sel: Vec<Vec<usize>> = Vec::with_capacity(t);
     let mut wts: Vec<Vec<f32>> = Vec::with_capacity(t);
     for x in xs.chunks(e) {
-        let (s, wt) = route_traced(w, x, n_used, &mut |_, _| {});
+        let (s, wt) = route_traced(&r.router, x, n_used, &mut |_, _| {});
         sel.push(s);
         wts.push(wt);
     }
     // group (token, slot) pairs by expert
-    let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); w.router.rows];
+    let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); r.router.rows];
     for (ti, s) in sel.iter().enumerate() {
         for (slot, &ex) in s.iter().enumerate() {
             by_expert[ex].push((ti, slot));
@@ -274,7 +328,7 @@ pub fn moe_forward_batch_probed(
             .iter()
             .flat_map(|&(ti, _)| xs[ti * e..(ti + 1) * e].iter().copied())
             .collect();
-        let (gate, up, down) = (w.gate.get(ex), w.up.get(ex), w.down.get(ex));
+        let (gate, up, down) = (r.gate.get(ex), r.up.get(ex), r.down.get(ex));
         let mut g = vec![0f32; n * gate.rows];
         let mut u = vec![0f32; n * up.rows];
         gate.matmul(&gather, n, &mut g);
@@ -288,7 +342,24 @@ pub fn moe_forward_batch_probed(
             results[ti][slot] = d[k * e..(k + 1) * e].to_vec();
         }
     }
-    // shared expert for all tokens at once
+    for ti in 0..t {
+        let o = &mut out[ti * e..(ti + 1) * e];
+        for (slot, res) in results[ti].iter().enumerate() {
+            for (ov, &v) in o.iter_mut().zip(res) {
+                if slot == 0 {
+                    *ov = v * wts[ti][slot];
+                } else {
+                    *ov += v * wts[ti][slot];
+                }
+            }
+        }
+    }
+}
+
+/// The shared expert of [`moe_forward_batch_probed`]: for all `t` tokens at once, adds its gated output to `out`
+/// (accumulated, after the routed part).
+fn shared_batch_add(w: &MoeWeights, xs: &[f32], t: usize, out: &mut [f32]) {
+    let e = xs.len() / t.max(1);
     let mut sg = vec![0f32; t * w.sh_gate.rows];
     let mut su = vec![0f32; t * w.sh_up.rows];
     w.sh_gate.matmul(xs, t, &mut sg);
@@ -300,15 +371,6 @@ pub fn moe_forward_batch_probed(
     w.sh_down.matmul(&sg, t, &mut sd);
     for ti in 0..t {
         let o = &mut out[ti * e..(ti + 1) * e];
-        for (slot, r) in results[ti].iter().enumerate() {
-            for (ov, &v) in o.iter_mut().zip(r) {
-                if slot == 0 {
-                    *ov = v * wts[ti][slot];
-                } else {
-                    *ov += v * wts[ti][slot];
-                }
-            }
-        }
         let gate = sigmoid(dot(&w.sh_gate_inp, &xs[ti * e..(ti + 1) * e]));
         for (ov, &v) in o.iter_mut().zip(&sd[ti * e..(ti + 1) * e]) {
             *ov += v * gate;
@@ -320,14 +382,14 @@ pub fn moe_forward_batch_probed(
 /// [`moe_forward`] does. Lets a caller say which experts a token needs before computing any of them (spec S08-R010).
 #[must_use]
 pub fn route(w: &MoeWeights, x: &[f32], n_used: usize) -> (Vec<usize>, Vec<f32>) {
-    route_traced(w, x, n_used, &mut |_, _| {})
+    route_traced(&w.router, x, n_used, &mut |_, _| {})
 }
 
 /// Adds `weight * FFN_e(x)` for one routed expert `e` to `out` (the expert's SwiGLU FFN, no router, no shared expert).
 /// `out` is accumulated into, not cleared. The per-expert building block of a placement-partitioned MoE (spec S08-R010).
 pub fn expert_ffn_add(w: &MoeWeights, e: usize, x: &[f32], weight: f32, out: &mut [f32]) {
     let mut tmp = vec![0f32; out.len()];
-    routed_expert(w, e, x, &mut tmp, &mut |_, _| {});
+    routed_expert(&w.routed(), e, x, &mut tmp, &mut |_, _| {});
     for (o, &t) in out.iter_mut().zip(&tmp) {
         *o += t * weight;
     }

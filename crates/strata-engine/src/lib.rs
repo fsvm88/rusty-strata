@@ -15,6 +15,7 @@ pub mod ops;
 pub mod prefix_cache;
 pub mod qsa;
 pub mod quant;
+pub mod qwen3moe;
 pub mod rope;
 pub mod sampler;
 pub mod slotfile;

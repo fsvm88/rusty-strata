@@ -8,6 +8,7 @@ use strata_engine::arch::{Arch, ArchError};
 fn known_architectures_resolve_and_unknown_ones_list_the_supported() {
     assert_eq!(Arch::from_name("qwen35moe").unwrap(), Arch::Qwen35Moe);
     assert_eq!(Arch::from_name("qwen4exp").unwrap(), Arch::Qwen4Exp);
+    assert_eq!(Arch::from_name("qwen3moe").unwrap(), Arch::Qwen3Moe);
     assert_eq!(Arch::Qwen4Exp.name(), "qwen4exp");
     for a in Arch::ALL {
         assert_eq!(Arch::from_name(a.name()).unwrap(), *a, "names round-trip");

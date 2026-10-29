@@ -317,6 +317,37 @@ pub fn attend(
     select: Option<&[usize]>,
     out: &mut [f32],
 ) {
+    attend_core(shape, cache, q, Some(gate), k, v, select, out);
+}
+
+/// As [`attend`] without the output gate: returns `softmax(q k^T / sqrt(d)) v` (no sigmoid factor). Used by
+/// architectures whose attention has no gate, such as `qwen3moe` (S17b-R002).
+#[allow(clippy::too_many_arguments)] // the attention call: shape, cache, q, k, v, selection, output
+pub fn attend_ungated(
+    shape: &AttnShape,
+    cache: &mut KvCache,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    select: Option<&[usize]>,
+    out: &mut [f32],
+) {
+    attend_core(shape, cache, q, None, k, v, select, out);
+}
+
+/// The shared body of [`attend`] and [`attend_ungated`]. With a gate, each output value is multiplied by
+/// `sigmoid(gate)` after the weighted sum; without one, it is left as the sum.
+#[allow(clippy::too_many_arguments)] // see `attend`
+fn attend_core(
+    shape: &AttnShape,
+    cache: &mut KvCache,
+    q: &[f32],
+    gate: Option<&[f32]>,
+    k: &[f32],
+    v: &[f32],
+    select: Option<&[usize]>,
+    out: &mut [f32],
+) {
     let (hd, nkv) = (shape.head_dim, shape.n_kv_head);
     cache.k.push(k, hd);
     cache.v.push(v, hd);
@@ -347,8 +378,10 @@ pub fn attend(
                     *ov += w * x;
                 }
             }
-            for (ov, &gv) in o.iter_mut().zip(&gate[h * hd..(h + 1) * hd]) {
-                *ov *= sigmoid(gv);
+            if let Some(gate) = gate {
+                for (ov, &gv) in o.iter_mut().zip(&gate[h * hd..(h + 1) * hd]) {
+                    *ov *= sigmoid(gv);
+                }
             }
         }
     }

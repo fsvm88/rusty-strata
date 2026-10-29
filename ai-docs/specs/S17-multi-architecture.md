@@ -1,6 +1,6 @@
 # S17: Multi-architecture strategy ("any MoE")
 
-Status: **drafted** (test status: R001 and R003 have tests, R005 partly, R007 covered; R002 partly (pass 1: three blocks shared by both models; pass 2,: query/key rope also used by the MTP draft layer and the QSA indexer, MoE router and expert pieces single-sourced in `moe.rs`), R006 covered by `tests/draft_head.rs`, see Requirements). R001 registry implemented (`strata_engine::arch::Arch`, no silent fallback: previously any unknown architecture was loaded as qwen35moe); `qwen35moe` implemented and verified (M1 reference engine, see S04/S11). Crate target: `strata-engine` (`arch/` modules).
+Status: **drafted** (test status: R001 and R003 have tests, R005 partly, R007 covered; R002 partly (pass 1: three blocks shared by both models; pass 2,: query/key rope also used by the MTP draft layer and the QSA indexer, MoE router and expert pieces single-sourced in `moe.rs`), R006 covered by `tests/draft_head.rs`, see Requirements). R001 registry implemented (`strata_engine::arch::Arch`, no silent fallback: previously any unknown architecture was loaded as qwen35moe); `qwen35moe` implemented and verified (M1 reference engine, see S04/S11). Crate target: `strata-engine` (`arch/` modules). `qwen3moe` (M3, S17-R004) is specified in [S17b](S17b-qwen3moe.md).
 
 ## Purpose
 Support more than `qwen4exp` without turning the engine into a pile of special cases, and pick the order in which architectures arrive.
