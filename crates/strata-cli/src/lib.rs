@@ -2,6 +2,7 @@
 
 pub mod connect;
 pub mod doctor;
+pub mod download;
 pub mod launch;
 pub mod models;
 pub mod presets;

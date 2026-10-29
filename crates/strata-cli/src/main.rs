@@ -272,6 +272,26 @@ enum ModelsCmd {
         #[arg(long, default_value = "human")]
         output: String,
     },
+    /// Download a model file (resumes an interrupted download; verifies its sha256 when given).
+    Pull {
+        /// https address of a .gguf file.
+        url: String,
+        /// Directory to put it in (default: where `models list` looks first).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// File name (default: from the URL).
+        #[arg(long)]
+        name: Option<String>,
+        /// Expected sha256 of the file, in hex.
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Free disk space to leave after the download, in GiB.
+        #[arg(long, default_value_t = 1)]
+        reserve_gb: u64,
+        /// `human` or `json`.
+        #[arg(long, default_value = "human")]
+        output: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -322,6 +342,24 @@ fn main() -> ExitCode {
                     output,
                 },
         } => models_list(&dirs, install_dir.as_deref(), &output),
+        Cmd::Models {
+            cmd:
+                ModelsCmd::Pull {
+                    url,
+                    dir,
+                    name,
+                    sha256,
+                    reserve_gb,
+                    output,
+                },
+        } => models_pull(
+            &url,
+            dir.as_deref(),
+            name.as_deref(),
+            sha256.as_deref(),
+            reserve_gb,
+            &output,
+        ),
         Cmd::Generate {
             model,
             prompt,
@@ -959,6 +997,58 @@ fn config_import(file: &std::path::Path, output: Option<&std::path::Path>) -> Re
             f.sync_all()?;
             eprintln!("wrote {}", p.display());
         }
+    }
+    Ok(())
+}
+
+fn models_pull(
+    url: &str,
+    dir: Option<&std::path::Path>,
+    name: Option<&str>,
+    sha256: Option<&str>,
+    reserve_gb: u64,
+    output: &str,
+) -> Result<(), CliError> {
+    if output != "human" && output != "json" {
+        return Err(CliError::Usage("--output must be human or json".into()));
+    }
+    let dir = match dir {
+        Some(d) => d.to_path_buf(),
+        None => strata_cli::models::search_dirs(None, &[], &|k| std::env::var(k).ok())
+            .into_iter()
+            .next()
+            .ok_or_else(|| CliError::Usage("no directory to download into: pass --dir".into()))?,
+    };
+    let human = output == "human";
+    let mut last_pct = u64::MAX;
+    let path = strata_cli::download::pull(
+        &strata_cli::download::Pull {
+            url,
+            dir: &dir,
+            file_name: name,
+            sha256,
+            reserve_bytes: reserve_gb << 30,
+        },
+        &mut |done, total| {
+            if let (true, Some(t)) = (human, total.filter(|t| *t > 0)) {
+                let pct = done * 100 / t;
+                if pct != last_pct {
+                    last_pct = pct;
+                    eprint!("\r{pct:>3}%  {} / {} MiB", done >> 20, t >> 20);
+                }
+            }
+        },
+    )
+    .map_err(|e| match e {
+        strata_cli::download::DownloadError::BadUrl(_)
+        | strata_cli::download::DownloadError::BadName(_) => CliError::Usage(e.to_string()),
+        other => CliError::Engine(other.to_string()),
+    })?;
+    if human {
+        eprintln!();
+        println!("downloaded {}", path.display());
+    } else {
+        println!("{}", serde_json::json!({"ok": true, "path": path}));
     }
     Ok(())
 }
