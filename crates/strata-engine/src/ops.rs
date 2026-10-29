@@ -1,21 +1,10 @@
 //! Elementwise and normalisation ops with ggml's exact f32/f64 evaluation order (spec S04, S11 class N1).
 
 /// Eight-lane dot product with a fixed combination order, so results do not depend on SIMD width or thread count.
+/// Delegates to the AVX2-or-scalar kernel in `strata_gguf::vecdot::dot_f32` (bit-identical either way).
 #[must_use]
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
-    let mut acc = [0f32; 8];
-    let (ca, ra) = a.as_chunks::<8>();
-    let (cb, rb) = b.as_chunks::<8>();
-    for (x, y) in ca.iter().zip(cb) {
-        for j in 0..8 {
-            acc[j] += x[j] * y[j];
-        }
-    }
-    for (j, (x, y)) in ra.iter().zip(rb).enumerate() {
-        acc[j] += x * y;
-    }
-    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+    strata_gguf::vecdot::dot_f32(a, b)
 }
 
 /// `x / (1 + e^-x)`

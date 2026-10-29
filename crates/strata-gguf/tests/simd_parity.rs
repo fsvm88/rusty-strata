@@ -1,18 +1,28 @@
-//! S11-R010: the AVX2 integer kernels (Q4_K, Q5_K, Q6_K, IQ4_XS, IQ2_XXS, IQ3_XXS) are bit-identical to the scalar kernels on seeded
-//! random and edge-value blocks; the scalar kernels work on their own; `STRATA_NO_SIMD` disables the AVX2 path.
+//! S11-R010: the AVX2 integer kernels are bit-identical to the scalar kernels on seeded random and edge-value blocks, for
+//! every type with an integer kernel (Q8_K-activation k/i-quants, and the Q8_0-activation Q8_0, IQ4_NL and Q2_0); the
+//! scalar kernels work on their own; `STRATA_NO_SIMD` disables the AVX2 path.
 #![allow(missing_docs)]
 
-use strata_gguf::vecdot::{simd_enabled, vec_dot, vec_dot_scalar};
+use strata_gguf::vecdot::{
+    has_kernel, has_kernel_q8_0, simd_enabled, vec_dot, vec_dot_q8_0, vec_dot_q8_0_scalar,
+    vec_dot_scalar,
+};
 use strata_gguf::{GgmlType, dequantize_row, f32_to_f16};
 
-/// Types with an AVX2 kernel.
-const SIMD_TYPES: [GgmlType; 6] = [
+/// Types with an AVX2 kernel: the Q8_K-activation types, then the Q8_0-activation types.
+const SIMD_TYPES: [GgmlType; 12] = [
     GgmlType::Q4K,
     GgmlType::Q5K,
     GgmlType::Q6K,
     GgmlType::Iq4Xs,
     GgmlType::Iq2Xxs,
     GgmlType::Iq3Xxs,
+    GgmlType::Iq2S,
+    GgmlType::Iq3S,
+    GgmlType::Iq1M,
+    GgmlType::Q8_0,
+    GgmlType::Iq4Nl,
+    GgmlType::Q2_0,
 ];
 
 const SEED: u64 = 0x5a5a_1357_9bdf_0246;
@@ -33,12 +43,28 @@ impl Rng {
     }
 }
 
-/// Byte offset of the f16 scale that every kernel reads, and of the K-quant min (when present).
+/// Byte offset of the f16 scale that every kernel reads, and of the K-quant min (when present). IQ1_M has no such
+/// offset: its scale is spread over the top nibbles of its four scale words (see [`put_scale`]).
 fn scale_offsets(ty: GgmlType) -> Vec<usize> {
     match ty {
         GgmlType::Q6K => vec![208],
         GgmlType::Q4K | GgmlType::Q5K => vec![0, 2],
         _ => vec![0],
+    }
+}
+
+/// Writes the f16 `bits` as the block's scale: at [`scale_offsets`], or for IQ1_M into the top nibble of each of the
+/// four u16 scale words at bytes 48..56 (nibble `k` of `bits` goes to word `k`, as `iq1_m_dot_with` reads it back).
+fn put_scale(ty: GgmlType, b: &mut [u8], bits: u16) {
+    if ty == GgmlType::Iq1M {
+        for k in 0..4 {
+            let at = 49 + 2 * k;
+            b[at] = (b[at] & 0x0F) | ((((bits >> (4 * k)) & 0xF) as u8) << 4);
+        }
+        return;
+    }
+    for at in scale_offsets(ty) {
+        b[at..at + 2].copy_from_slice(&bits.to_le_bytes());
     }
 }
 
@@ -63,15 +89,23 @@ fn weight_row(ty: GgmlType, blocks: usize, fill: Option<u8>, r: &mut Rng) -> Vec
         .map(|_| fill.unwrap_or_else(|| (r.next() >> 24) as u8))
         .collect();
     for b in row.chunks_mut(ty.block_bytes()) {
-        for at in scale_offsets(ty) {
-            b[at..at + 2].copy_from_slice(&f16_scale(r).to_le_bytes());
+        if ty == GgmlType::Iq1M {
+            put_scale(ty, b, f16_scale(r));
+        } else {
+            for at in scale_offsets(ty) {
+                b[at..at + 2].copy_from_slice(&f16_scale(r).to_le_bytes());
+            }
         }
     }
     row
 }
 
-/// `n` Q8_K-style activation quants: random, or one of the extreme patterns (all -128, all 127, all 0, a mix of
-/// extremes).
+/// Activation block length of `ty`'s integer kernel: 256 for the Q8_K types, 32 for the Q8_0 types.
+fn act_block(ty: GgmlType) -> usize {
+    if has_kernel(ty) { 256 } else { 32 }
+}
+
+/// `n` activation quants: random, or one of the extreme patterns (all -128, all 127, all 0, a mix of extremes).
 fn activation_quants(n: usize, r: &mut Rng) -> Vec<i8> {
     match r.below(5) {
         0 => vec![-128; n],
@@ -96,9 +130,24 @@ fn activation_scales(n: usize, r: &mut Rng) -> Vec<f32> {
         .collect()
 }
 
+/// `(scalar, dispatched)` results of `ty`'s dot product: the scalar kernel, and the dispatch (AVX2 when active).
+fn both(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> (f32, f32) {
+    if has_kernel(ty) {
+        (
+            vec_dot_scalar(ty, row, d, qs).expect("scalar kernel"),
+            vec_dot(ty, row, d, qs).expect("kernel"),
+        )
+    } else {
+        assert!(has_kernel_q8_0(ty), "{ty:?} has no integer kernel");
+        (
+            vec_dot_q8_0_scalar(ty, row, d, qs).expect("scalar kernel"),
+            vec_dot_q8_0(ty, row, d, qs).expect("kernel"),
+        )
+    }
+}
+
 fn assert_bit_identical(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8], ctx: &str) {
-    let scalar = vec_dot_scalar(ty, row, d, qs).expect("type has a scalar kernel");
-    let dispatched = vec_dot(ty, row, d, qs).expect("type has a kernel");
+    let (scalar, dispatched) = both(ty, row, d, qs);
     assert_eq!(
         dispatched.to_bits(),
         scalar.to_bits(),
@@ -111,11 +160,13 @@ fn assert_bit_identical(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8], ctx: &st
 fn simd_matches_scalar_bit_for_bit_on_random_blocks() {
     let mut r = Rng(SEED);
     for ty in SIMD_TYPES {
+        let ab = act_block(ty);
         for case in 0..4000 {
             let blocks = 1 + r.below(3) as usize;
+            let cols = blocks * ty.block_elems();
             let row = weight_row(ty, blocks, None, &mut r);
-            let d = activation_scales(blocks, &mut r);
-            let qs = activation_quants(blocks * 256, &mut r);
+            let d = activation_scales(cols / ab, &mut r);
+            let qs = activation_quants(cols, &mut r);
             assert_bit_identical(ty, &row, &d, &qs, &format!("case {case}, {blocks} blocks"));
         }
     }
@@ -126,12 +177,14 @@ fn simd_matches_scalar_bit_for_bit_on_random_blocks() {
 fn simd_matches_scalar_bit_for_bit_on_edge_patterns() {
     let mut r = Rng(SEED ^ 0xed9e);
     for ty in SIMD_TYPES {
+        let ab = act_block(ty);
         for fill in [0x00u8, 0xFF, 0x55, 0xAA, 0x0F, 0xF0, 0x80, 0x7F] {
             for q in [-128i8, 127, 0] {
                 for blocks in [1usize, 2] {
+                    let cols = blocks * ty.block_elems();
                     let row = weight_row(ty, blocks, Some(fill), &mut r);
-                    let d = vec![1.0f32; blocks];
-                    let qs = vec![q; blocks * 256];
+                    let d = vec![1.0f32; cols / ab];
+                    let qs = vec![q; cols];
                     assert_bit_identical(
                         ty,
                         &row,
@@ -144,20 +197,16 @@ fn simd_matches_scalar_bit_for_bit_on_edge_patterns() {
             // largest finite f16 scale in every scale position, with the extreme activations
             let mut row = weight_row(ty, 2, Some(fill), &mut r);
             for b in row.chunks_mut(ty.block_bytes()) {
-                for at in scale_offsets(ty) {
-                    b[at..at + 2].copy_from_slice(&f32_to_f16(65504.0).to_le_bytes());
-                }
+                put_scale(ty, b, f32_to_f16(65504.0));
             }
-            let qs: Vec<i8> = (0..512)
+            let cols = 2 * ty.block_elems();
+            let qs: Vec<i8> = (0..cols)
                 .map(|i| if i % 2 == 0 { -128 } else { 127 })
                 .collect();
-            assert_bit_identical(
-                ty,
-                &row,
-                &[1.0e4, 3.0e-3],
-                &qs,
-                &format!("max scales, fill {fill:#04x}"),
-            );
+            let d: Vec<f32> = (0..cols / ab)
+                .map(|i| if i % 2 == 0 { 1.0e4 } else { 3.0e-3 })
+                .collect();
+            assert_bit_identical(ty, &row, &d, &qs, &format!("max scales, fill {fill:#04x}"));
         }
     }
 }
@@ -167,18 +216,24 @@ fn simd_matches_scalar_bit_for_bit_on_edge_patterns() {
 fn scalar_kernels_agree_with_the_dequantised_dot_on_their_own() {
     let mut r = Rng(SEED ^ 0x0ddba11);
     for ty in SIMD_TYPES {
+        let ab = act_block(ty);
         for case in 0..300 {
             let blocks = 1 + r.below(3) as usize;
-            let n = blocks * 256;
+            let n = blocks * ty.block_elems();
             let row = weight_row(ty, blocks, None, &mut r);
-            let d = activation_scales(blocks, &mut r);
+            let d = activation_scales(n / ab, &mut r);
             let qs = activation_quants(n, &mut r);
-            let got = vec_dot_scalar(ty, &row, &d, &qs).expect("scalar kernel");
+            let got = if has_kernel(ty) {
+                vec_dot_scalar(ty, &row, &d, &qs)
+            } else {
+                vec_dot_q8_0_scalar(ty, &row, &d, &qs)
+            }
+            .expect("scalar kernel");
             let mut w = vec![0f32; n];
             dequantize_row(ty, &row, &mut w).expect("dequantise");
             let (mut want, mut mag) = (0f64, 0f64);
             for (i, wi) in w.iter().enumerate() {
-                let x = f64::from(d[i / 256]) * f64::from(qs[i]);
+                let x = f64::from(d[i / ab]) * f64::from(qs[i]);
                 want += f64::from(*wi) * x;
                 mag += (f64::from(*wi) * x).abs();
             }
@@ -251,4 +306,34 @@ fn escape_hatch_disables_simd_in_a_fresh_process() {
         "child process failed or did not run the test:\n{stdout}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+// covers S11-R010
+#[test]
+fn f32_dot_matches_scalar_bit_for_bit() {
+    use strata_gguf::vecdot::{dot_f32, dot_f32_scalar};
+    let mut r = Rng(SEED ^ 0xf32d);
+    for case in 0..2000 {
+        // lengths 0..=300, so every tail length 0..8 and the empty case are covered
+        let n = r.below(301) as usize;
+        let vals = |r: &mut Rng| -> Vec<f32> {
+            (0..n)
+                .map(|_| match r.below(8) {
+                    0 => 0.0,
+                    1 => -0.0,
+                    2 => f32::MIN_POSITIVE,
+                    3 => 3.0e4,
+                    _ => r.f32_in(-8.0, 8.0),
+                })
+                .collect()
+        };
+        let a = vals(&mut r);
+        let b = vals(&mut r);
+        let (want, got) = (dot_f32_scalar(&a, &b), dot_f32(&a, &b));
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "f32 dot case {case}, length {n}: {got} vs scalar {want} (rng seed {SEED:#x})"
+        );
+    }
 }

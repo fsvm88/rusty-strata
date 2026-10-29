@@ -55,14 +55,54 @@ pub(crate) fn vec_dot(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<
     }
 }
 
+/// AVX2 dot for a Q8_0-activation type (Q8_0, IQ4_NL, Q2_0), or `None` when the kernel is off or `ty` has none.
+/// Same arguments as [`crate::vecdot::vec_dot_q8_0`].
+#[must_use]
+pub(crate) fn vec_dot_q8_0(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<f32> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !enabled() {
+            return None;
+        }
+        // SAFETY: `enabled()` returned true, so the running CPU supports AVX2, the only feature `dispatch_q8_0` requires.
+        unsafe { x86::dispatch_q8_0(ty, row, d, qs) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (ty, row, d, qs);
+        None
+    }
+}
+
+/// AVX2 f32 dot with the same operations and order as `vecdot::dot_f32_scalar`, or `None` when the kernel is off.
+#[must_use]
+pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> Option<f32> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !enabled() {
+            return None;
+        }
+        // SAFETY: `enabled()` returned true, so the running CPU supports AVX2, the only feature `x86::dot_f32` requires.
+        Some(unsafe { x86::dot_f32(a, b) })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (a, b);
+        None
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
 
     use crate::GgmlType;
-    use crate::tables::{IQ2XXS_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
+    use crate::tables::{
+        IQ1S_GRID, IQ2S_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL,
+    };
     use crate::vecdot::{
-        iq2_xxs_dot_with, iq3_xxs_dot_with, iq4_xs_dot_with, k_dot_with, q6_dot_with, u32_at,
+        iq1_m_dot_with, iq2_s_dot_with, iq2_xxs_dot_with, iq3_s_dot_with, iq3_xxs_dot_with,
+        iq4_xs_dot_with, k_dot_with, q2_0_dot_with, q6_dot_with, q8_0_dot_with, u32_at,
         unpack_scales_mins,
     };
 
@@ -77,6 +117,20 @@ mod x86 {
             GgmlType::Iq4Xs => iq4_xs_dot_with(row, d, qs, |q4, q8| iq4_xs_sums(q4, q8)),
             GgmlType::Iq2Xxs => iq2_xxs_dot_with(row, d, qs, |b, q8| iq2_xxs_bsum(b, q8)),
             GgmlType::Iq3Xxs => iq3_xxs_dot_with(row, d, qs, |b, q8| iq3_xxs_bsum(b, q8)),
+            GgmlType::Iq2S => iq2_s_dot_with(row, d, qs, |b, q8| iq2_s_bsum(b, q8)),
+            GgmlType::Iq3S => iq3_s_dot_with(row, d, qs, |b, q8| iq3_s_bsum(b, q8)),
+            GgmlType::Iq1M => iq1_m_dot_with(row, d, qs, |b, q8| iq1_m_sums(b, q8)),
+            _ => return None,
+        })
+    }
+
+    /// Entry point for the Q8_0-activation types: only called after `enabled()` confirmed AVX2.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn dispatch_q8_0(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<f32> {
+        Some(match ty {
+            GgmlType::Q8_0 => q8_0_dot_with(row, d, qs, 34, |b, q8| q8_0_sum(b, q8)),
+            GgmlType::Iq4Nl => q8_0_dot_with(row, d, qs, 18, |b, q8| iq4_nl_sum(b, q8)),
+            GgmlType::Q2_0 => q2_0_dot_with(row, d, qs, |b, q8| q2_0_sums(b, q8)),
             _ => return None,
         })
     }
@@ -247,12 +301,13 @@ mod x86 {
         out
     }
 
-    /// Sum over one 32-value group of `grid * sign * y`, exact in i32. `g[l]` holds the eight grid bytes of lanes
-    /// `8l..8l+8` (little-endian u64); `signs[l]` has bit `k` set when lane `8l+k` is negated. Grid bytes are
-    /// unsigned (up to 255), so they are widened as unsigned and the sign is applied to the 16-bit product by
-    /// `(p ^ m) - m`, which is exact for every activation value (no `-128` wrap as in `sign_epi8`).
+    /// Sums of `grid * sign * y` over the two 16-value halves of one 32-value group, each exact in i32: `[lanes 0..16,
+    /// lanes 16..32]`. `g[l]` holds the eight grid bytes of lanes `8l..8l+8` (little-endian u64); `signs[l]` has bit `k`
+    /// set when lane `8l+k` is negated. Grid bytes are unsigned (up to 255), so they are widened as unsigned and the sign
+    /// is applied to the 16-bit product by `(p ^ m) - m`, which is exact for every activation value (no `-128` wrap as in
+    /// `sign_epi8`).
     #[target_feature(enable = "avx2")]
-    fn grid_group_sum(g: [u64; 4], signs: [u8; 4], y: &[i8]) -> i32 {
+    fn grid_group_halves(g: [u64; 4], signs: [u8; 4], y: &[i8]) -> [i32; 2] {
         let grid = _mm256_set_epi64x(g[3] as i64, g[2] as i64, g[1] as i64, g[0] as i64);
         // byte k of the lane group l gets sign byte l: broadcast the four sign bytes, then select per lane
         let packed = u32::from_le_bytes(signs) as i32;
@@ -268,8 +323,8 @@ mod x86 {
         let neg = _mm256_cmpeq_epi8(_mm256_and_si256(spread, bit), bit);
         let yv = load32_i8(y);
         let ones = _mm256_set1_epi16(1);
-        let mut acc = _mm256_setzero_si256();
-        for half in 0..2 {
+        let mut out = [0i32; 2];
+        for (half, o) in out.iter_mut().enumerate() {
             let (gb, nb, yb) = if half == 0 {
                 (
                     _mm256_castsi256_si128(grid),
@@ -286,9 +341,16 @@ mod x86 {
             let p = _mm256_mullo_epi16(_mm256_cvtepu8_epi16(gb), _mm256_cvtepi8_epi16(yb));
             let m = _mm256_cvtepi8_epi16(nb); // -1 (0xFFFF) where negated, else 0
             let p = _mm256_sub_epi16(_mm256_xor_si256(p, m), m);
-            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p, ones));
+            *o = hsum(_mm256_madd_epi16(p, ones));
         }
-        hsum(acc)
+        out
+    }
+
+    /// Sum over one 32-value group of `grid * sign * y`, exact in i32 (see [`grid_group_halves`]).
+    #[target_feature(enable = "avx2")]
+    fn grid_group_sum(g: [u64; 4], signs: [u8; 4], y: &[i8]) -> i32 {
+        let [a, b] = grid_group_halves(g, signs, y);
+        a + b
     }
 
     /// Exact integer `bsum` of one IQ2_XXS block, as `vecdot::iq2_xxs_bsum_scalar`.
@@ -349,5 +411,208 @@ mod x86 {
             *o = hsum(s);
         }
         out
+    }
+
+    /// Sum of the four i32 lanes of a 128-bit vector.
+    #[target_feature(enable = "avx2")]
+    fn hsum128(v: __m128i) -> i32 {
+        let s = _mm_add_epi32(v, _mm_shuffle_epi32::<0x4E>(v));
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0xB1>(s));
+        _mm_cvtsi128_si32(s)
+    }
+
+    /// Exact i32 sum of the 32 products `w[j] * y[j]`, both operands signed. The bytes are widened to i16 before
+    /// `madd`, so `-128` is handled exactly (no `sign_epi8`/`maddubs` wrap).
+    #[target_feature(enable = "avx2")]
+    fn dot32_i8(w: &[u8], y: &[i8]) -> i32 {
+        let (w, y) = (load32(w), load32_i8(y));
+        let lo = _mm256_madd_epi16(
+            _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w)),
+            _mm256_cvtepi8_epi16(_mm256_castsi256_si128(y)),
+        );
+        let hi = _mm256_madd_epi16(
+            _mm256_cvtepi8_epi16(_mm256_extracti128_si256::<1>(w)),
+            _mm256_cvtepi8_epi16(_mm256_extracti128_si256::<1>(y)),
+        );
+        hsum(_mm256_add_epi32(lo, hi))
+    }
+
+    /// Exact integer sum of one Q8_0 block (`b[2..34]` against the 32 activations).
+    #[target_feature(enable = "avx2")]
+    fn q8_0_sum(b: &[u8], q8: &[i8]) -> i32 {
+        dot32_i8(&b[2..34], &q8[..32])
+    }
+
+    /// Exact integer sum of one IQ4_NL block: nibbles mapped through the IQ4_NL table with `pshufb`.
+    #[target_feature(enable = "avx2")]
+    fn iq4_nl_sum(b: &[u8], q8: &[i8]) -> i32 {
+        let table = load16_i8(&KVALUES_IQ4NL);
+        let q = load16_u8(&b[2..18]);
+        let m4 = _mm_set1_epi8(0x0F);
+        let lo = _mm_shuffle_epi8(table, _mm_and_si128(q, m4));
+        let hi = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16::<4>(q), m4));
+        let y_lo = _mm256_cvtepi8_epi16(load16_i8(&q8[..16]));
+        let y_hi = _mm256_cvtepi8_epi16(load16_i8(&q8[16..32]));
+        hsum(_mm256_add_epi32(
+            _mm256_madd_epi16(y_lo, _mm256_cvtepi8_epi16(lo)),
+            _mm256_madd_epi16(y_hi, _mm256_cvtepi8_epi16(hi)),
+        ))
+    }
+
+    /// The four 2-bit fields of a byte as values `field - 1` in the four bytes of a u32 (field `p` in byte `p`).
+    const fn q2_expand() -> [u32; 256] {
+        let mut t = [0u32; 256];
+        let mut b = 0usize;
+        while b < 256 {
+            let mut w = 0u32;
+            let mut p = 0usize;
+            while p < 4 {
+                let v = ((b >> (2 * p)) & 3) as i32 - 1;
+                w |= ((v as i8) as u8 as u32) << (8 * p);
+                p += 1;
+            }
+            t[b] = w;
+            b += 1;
+        }
+        t
+    }
+
+    static Q2_EXPAND: [u32; 256] = q2_expand();
+
+    /// Exact integer sums of the two 32-value sub-blocks of one Q2_0 block (`value = field - 1`).
+    #[target_feature(enable = "avx2")]
+    fn q2_0_sums(b: &[u8], q8: &[i8]) -> [i32; 2] {
+        std::array::from_fn(|k| {
+            let mut buf = [0u8; 32];
+            for (chunk, &byte) in buf
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&b[2 + 8 * k..][..8])
+            {
+                chunk.copy_from_slice(&Q2_EXPAND[usize::from(byte)].to_le_bytes());
+            }
+            dot32_i8(&buf, &q8[32 * k..][..32])
+        })
+    }
+
+    /// Exact integer `bsum` of one IQ2_S block, as `vecdot::iq2_s_bsum_scalar`.
+    #[target_feature(enable = "avx2")]
+    fn iq2_s_bsum(b: &[u8], q8: &[i8]) -> i32 {
+        let (qs_b, qh, scales) = (&b[2..66], &b[66..74], &b[74..82]);
+        let signs = &qs_b[32..];
+        let mut bsum = 0i32;
+        for ib32 in 0..8 {
+            let ls = [
+                1 + 2 * i32::from(scales[ib32] & 0xF),
+                1 + 2 * i32::from(scales[ib32] >> 4),
+            ];
+            let g: [u64; 4] = std::array::from_fn(|l| {
+                let idx = usize::from(qs_b[ib32 * 4 + l])
+                    | ((usize::from(qh[ib32]) << (8 - 2 * l)) & 0x300);
+                IQ2S_GRID[idx]
+            });
+            let sg: [u8; 4] = std::array::from_fn(|l| signs[ib32 * 4 + l]);
+            let [s0, s1] = grid_group_halves(g, sg, &q8[ib32 * 32..]);
+            bsum += ls[0] * s0 + ls[1] * s1;
+        }
+        bsum
+    }
+
+    /// Exact integer `bsum` of one IQ3_S block, as `vecdot::iq3_s_bsum_scalar`: lane group `l` is the two grid words
+    /// `g1` (lanes 0..4) and `g2` (lanes 4..8), so the u64 is `g1 | g2 << 32`.
+    #[target_feature(enable = "avx2")]
+    fn iq3_s_bsum(b: &[u8], q8: &[i8]) -> i32 {
+        let (q3, qh, signs, scales) = (&b[2..66], &b[66..74], &b[74..106], &b[106..110]);
+        let mut bsum = 0i32;
+        for ib32 in (0..8).step_by(2) {
+            for pass in 0..2 {
+                let ls = 2 * i32::from(if pass == 0 {
+                    scales[ib32 / 2] & 0xF
+                } else {
+                    scales[ib32 / 2] >> 4
+                }) + 1;
+                let blk = ib32 + pass;
+                let h = usize::from(qh[blk]);
+                let g: [u64; 4] = std::array::from_fn(|l| {
+                    let g1 = u64::from(
+                        IQ3S_GRID[usize::from(q3[blk * 8 + 2 * l]) | ((h << (8 - 2 * l)) & 256)],
+                    );
+                    let g2 = u64::from(
+                        IQ3S_GRID
+                            [usize::from(q3[blk * 8 + 2 * l + 1]) | ((h << (7 - 2 * l)) & 256)],
+                    );
+                    g1 | (g2 << 32)
+                });
+                let sg: [u8; 4] = std::array::from_fn(|l| signs[blk * 4 + l]);
+                bsum += grid_group_sum(g, sg, &q8[blk * 32..]) * ls;
+            }
+        }
+        bsum
+    }
+
+    /// Exact integer `(sumi1, sumi2)` of one IQ1_M block, as `vecdot::iq1_m_sums_scalar`. The grid bytes are signed
+    /// here (-1/0/1 style values), so they are widened as signed; each 16-bit product is at most 128 * 128 in magnitude,
+    /// so `mullo_epi16` is exact.
+    #[target_feature(enable = "avx2")]
+    fn iq1_m_sums(b: &[u8], q8: &[i8]) -> (i32, i32) {
+        let (qs_b, qh) = (&b[0..32], &b[32..48]);
+        let sc: [u16; 4] =
+            std::array::from_fn(|k| u16::from_le_bytes([b[48 + 2 * k], b[49 + 2 * k]]));
+        let ones = _mm256_set1_epi16(1);
+        let (mut sumi1, mut sumi2) = (0i32, 0i32);
+        for ib in 0..8 {
+            let (q, h) = (&qs_b[ib * 4..], &qh[ib * 2..]);
+            let delta = [
+                if h[0] & 0x08 != 0 { -1i32 } else { 1 },
+                if h[0] & 0x80 != 0 { -1 } else { 1 },
+                if h[1] & 0x08 != 0 { -1 } else { 1 },
+                if h[1] & 0x80 != 0 { -1 } else { 1 },
+            ];
+            let g: [u64; 4] = std::array::from_fn(|l| {
+                let idx =
+                    usize::from(q[l]) | ((usize::from(h[l / 2]) << (8 - 4 * (l % 2))) & 0x700);
+                IQ1S_GRID[idx]
+            });
+            let (mut sum1, mut sum2) = ([0i32; 2], [0i32; 2]);
+            for half in 0..2 {
+                // group l = 2*half is the low 8 bytes of the half, l = 2*half + 1 the high 8 bytes
+                let grid = _mm_set_epi64x(g[2 * half + 1] as i64, g[2 * half] as i64);
+                let yv = load16_i8(&q8[ib * 32 + 16 * half..]);
+                let p = _mm256_mullo_epi16(_mm256_cvtepi8_epi16(grid), _mm256_cvtepi8_epi16(yv));
+                sum1[half] = hsum(_mm256_madd_epi16(p, ones));
+                let ys = _mm256_madd_epi16(_mm256_cvtepi8_epi16(yv), ones);
+                let y_lo = hsum128(_mm256_castsi256_si128(ys));
+                let y_hi = hsum128(_mm256_extracti128_si256::<1>(ys));
+                sum2[half] = y_lo * delta[2 * half] + y_hi * delta[2 * half + 1];
+            }
+            let ls1 = 2 * i32::from((sc[ib / 2] >> (6 * (ib % 2))) & 7) + 1;
+            let ls2 = 2 * i32::from((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 7) + 1;
+            sumi1 += sum1[0] * ls1 + sum1[1] * ls2;
+            sumi2 += sum2[0] * ls1 + sum2[1] * ls2;
+        }
+        (sumi1, sumi2)
+    }
+
+    /// Eight-lane f32 dot: lane `j` accumulates `a[8k+j] * b[8k+j]` as a rounded product then a rounded sum (no FMA, so
+    /// each lane is the scalar `acc[j] += x * y`), the tail goes into lanes `0..r`, then the same fixed tree.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+        let (ca, ra) = a.as_chunks::<8>();
+        let (cb, rb) = b.as_chunks::<8>();
+        let mut acc = _mm256_setzero_ps();
+        for (x, y) in ca.iter().zip(cb) {
+            // SAFETY: `x` and `y` are live arrays of eight f32 (32 bytes); unaligned loads need no more alignment.
+            let (xv, yv) = unsafe { (_mm256_loadu_ps(x.as_ptr()), _mm256_loadu_ps(y.as_ptr())) };
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(xv, yv));
+        }
+        let mut lanes = [0f32; 8];
+        // SAFETY: `lanes` is 32 writable bytes; the store is unaligned.
+        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
+        for (j, (x, y)) in ra.iter().zip(rb).enumerate() {
+            lanes[j] += x * y;
+        }
+        ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+            + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]))
     }
 }

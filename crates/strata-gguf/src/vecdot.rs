@@ -35,15 +35,26 @@ pub fn has_kernel(ty: GgmlType) -> bool {
 /// Is there an integer kernel for `ty` with Q8_0 activations?
 #[must_use]
 pub fn has_kernel_q8_0(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::Q2_0)
+    matches!(ty, GgmlType::Q2_0 | GgmlType::Q8_0 | GgmlType::Iq4Nl)
 }
 
 /// Like [`vec_dot`] for types whose activation is Q8_0: `d[i]` is the scale of 32-value block `i`, `qs[i * 32 ..]`
 /// its quants. `None` when [`has_kernel_q8_0`] is false.
 #[must_use]
 pub fn vec_dot_q8_0(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<f32> {
+    if let Some(v) = simd::vec_dot_q8_0(ty, row, d, qs) {
+        return Some(v);
+    }
+    vec_dot_q8_0_scalar(ty, row, d, qs)
+}
+
+/// The scalar kernel for a Q8_0-activation type, never the AVX2 one; same contract as [`vec_dot_q8_0`].
+#[must_use]
+pub fn vec_dot_q8_0_scalar(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<f32> {
     Some(match ty {
         GgmlType::Q2_0 => q2_0(row, d, qs),
+        GgmlType::Q8_0 => q8_0(row, d, qs),
+        GgmlType::Iq4Nl => iq4_nl(row, d, qs),
         _ => return None,
     })
 }
@@ -101,6 +112,31 @@ pub(crate) fn unpack_scales_mins(s: &[u8]) -> ([u8; 8], [u8; 8]) {
     mins[..4].copy_from_slice(&utmp2.to_le_bytes());
     mins[4..].copy_from_slice(&utmp3.to_le_bytes());
     (scales, mins)
+}
+
+/// Eight-lane f32 dot with a fixed combination order: `a` and `b` must have the same length. AVX2 when active; the
+/// result is bit-identical to [`dot_f32_scalar`] either way, so it does not depend on the SIMD width or the thread count.
+#[must_use]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    simd::dot_f32(a, b).unwrap_or_else(|| dot_f32_scalar(a, b))
+}
+
+/// The scalar eight-lane f32 dot (the reference order for [`dot_f32`]).
+#[must_use]
+pub fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut acc = [0f32; 8];
+    let (ca, ra) = a.as_chunks::<8>();
+    let (cb, rb) = b.as_chunks::<8>();
+    for (x, y) in ca.iter().zip(cb) {
+        for j in 0..8 {
+            acc[j] += x[j] * y[j];
+        }
+    }
+    for (j, (x, y)) in ra.iter().zip(rb).enumerate() {
+        acc[j] += x * y;
+    }
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
 }
 
 /// Sum of `q8[l] * v[l]` over one 32-value group, exact in i32 (written as a plain reduction so it vectorises).
@@ -385,142 +421,246 @@ fn iq4_xs(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
     iq4_xs_dot_with(row, d, qs, iq4_xs_sums_scalar)
 }
 
+/// IQ2_S row: `0.125 * sum` over blocks of 82 bytes (see [`bsum_dot_with`]).
+#[inline(always)]
+pub(crate) fn iq2_s_dot_with(
+    row: &[u8],
+    d: &[f32],
+    qs: &[i8],
+    bsum: impl Fn(&[u8], &[i8]) -> i32,
+) -> f32 {
+    0.125 * bsum_dot_with(row, d, qs, 82, bsum)
+}
+
+/// IQ3_S row: blocks of 110 bytes, no extra factor (see [`bsum_dot_with`]).
+#[inline(always)]
+pub(crate) fn iq3_s_dot_with(
+    row: &[u8],
+    d: &[f32],
+    qs: &[i8],
+    bsum: impl Fn(&[u8], &[i8]) -> i32,
+) -> f32 {
+    bsum_dot_with(row, d, qs, 110, bsum)
+}
+
 fn iq2_s(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
-    let mut sumf = 0f32;
-    for (i, b) in row.as_chunks::<82>().0.iter().enumerate() {
-        let dall = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * d[i];
-        let (qs_b, qh, scales) = (&b[2..66], &b[66..74], &b[74..82]);
-        let signs = &qs_b[32..];
-        let q8 = &qs[i * QK_K..(i + 1) * QK_K];
-        let mut bsum = 0i32;
-        for ib32 in 0..8 {
-            let ls = [
-                1 + 2 * i32::from(scales[ib32] & 0xF),
-                1 + 2 * i32::from(scales[ib32] >> 4),
-            ];
-            let mut sumi = [0i32; 2];
-            for l in 0..4 {
-                let idx = usize::from(qs_b[ib32 * 4 + l])
-                    | ((usize::from(qh[ib32]) << (8 - 2 * l)) & 0x300);
-                let grid = IQ2S_GRID[idx].to_le_bytes();
-                let sg = signs[ib32 * 4 + l];
-                let y = &q8[ib32 * 32 + l * 8..][..8];
-                for j in 0..8 {
-                    let v = i32::from(y[j]) * i32::from(grid[j]);
-                    sumi[l / 2] += if (sg >> j) & 1 != 0 { -v } else { v };
-                }
+    iq2_s_dot_with(row, d, qs, iq2_s_bsum_scalar)
+}
+
+/// Exact integer `bsum` of one IQ2_S block: per 32-value group, `ls[0]` times the first 16 products plus `ls[1]`
+/// times the last 16.
+pub(crate) fn iq2_s_bsum_scalar(b: &[u8], q8: &[i8]) -> i32 {
+    let (qs_b, qh, scales) = (&b[2..66], &b[66..74], &b[74..82]);
+    let signs = &qs_b[32..];
+    let mut bsum = 0i32;
+    for ib32 in 0..8 {
+        let ls = [
+            1 + 2 * i32::from(scales[ib32] & 0xF),
+            1 + 2 * i32::from(scales[ib32] >> 4),
+        ];
+        let mut sumi = [0i32; 2];
+        for l in 0..4 {
+            let idx =
+                usize::from(qs_b[ib32 * 4 + l]) | ((usize::from(qh[ib32]) << (8 - 2 * l)) & 0x300);
+            let grid = IQ2S_GRID[idx].to_le_bytes();
+            let sg = signs[ib32 * 4 + l];
+            let y = &q8[ib32 * 32 + l * 8..][..8];
+            for j in 0..8 {
+                let v = i32::from(y[j]) * i32::from(grid[j]);
+                sumi[l / 2] += if (sg >> j) & 1 != 0 { -v } else { v };
             }
-            bsum += ls[0] * sumi[0] + ls[1] * sumi[1];
         }
-        sumf += dall * bsum as f32;
+        bsum += ls[0] * sumi[0] + ls[1] * sumi[1];
     }
-    0.125 * sumf
+    bsum
 }
 
 fn iq3_s(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
-    let mut sumf = 0f32;
-    for (i, b) in row.as_chunks::<110>().0.iter().enumerate() {
-        let dall = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * d[i];
-        let (q3, qh, signs, scales) = (&b[2..66], &b[66..74], &b[74..106], &b[106..110]);
-        let q8 = &qs[i * QK_K..(i + 1) * QK_K];
-        let mut bsum = 0i32;
-        for ib32 in (0..8).step_by(2) {
-            for pass in 0..2 {
-                let ls = 2 * i32::from(if pass == 0 {
-                    scales[ib32 / 2] & 0xF
-                } else {
-                    scales[ib32 / 2] >> 4
-                }) + 1;
-                let blk = ib32 + pass;
-                let h = usize::from(qh[blk]);
-                let mut sumi = 0i32;
-                for l in 0..4 {
-                    let g1 = IQ3S_GRID
-                        [usize::from(q3[blk * 8 + 2 * l]) | ((h << (8 - 2 * l)) & 256)]
-                        .to_le_bytes();
-                    let g2 = IQ3S_GRID
-                        [usize::from(q3[blk * 8 + 2 * l + 1]) | ((h << (7 - 2 * l)) & 256)]
-                        .to_le_bytes();
-                    let sg = signs[blk * 4 + l];
-                    let y = &q8[blk * 32 + l * 8..][..8];
-                    for j in 0..4 {
-                        let (v1, v2) = (
-                            i32::from(g1[j]) * i32::from(y[j]),
-                            i32::from(g2[j]) * i32::from(y[j + 4]),
-                        );
-                        sumi += if (sg >> j) & 1 != 0 { -v1 } else { v1 };
-                        sumi += if (sg >> (j + 4)) & 1 != 0 { -v2 } else { v2 };
-                    }
-                }
-                bsum += sumi * ls;
-            }
-        }
-        sumf += dall * bsum as f32;
-    }
-    sumf
+    iq3_s_dot_with(row, d, qs, iq3_s_bsum_scalar)
 }
 
-fn iq1_m(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+/// Exact integer `bsum` of one IQ3_S block: four 32-value sub-blocks, each `(sum of signed grid products) * ls`.
+pub(crate) fn iq3_s_bsum_scalar(b: &[u8], q8: &[i8]) -> i32 {
+    let (q3, qh, signs, scales) = (&b[2..66], &b[66..74], &b[74..106], &b[106..110]);
+    let mut bsum = 0i32;
+    for ib32 in (0..8).step_by(2) {
+        for pass in 0..2 {
+            let ls = 2 * i32::from(if pass == 0 {
+                scales[ib32 / 2] & 0xF
+            } else {
+                scales[ib32 / 2] >> 4
+            }) + 1;
+            let blk = ib32 + pass;
+            let h = usize::from(qh[blk]);
+            let mut sumi = 0i32;
+            for l in 0..4 {
+                let g1 = IQ3S_GRID[usize::from(q3[blk * 8 + 2 * l]) | ((h << (8 - 2 * l)) & 256)]
+                    .to_le_bytes();
+                let g2 = IQ3S_GRID
+                    [usize::from(q3[blk * 8 + 2 * l + 1]) | ((h << (7 - 2 * l)) & 256)]
+                    .to_le_bytes();
+                let sg = signs[blk * 4 + l];
+                let y = &q8[blk * 32 + l * 8..][..8];
+                for j in 0..4 {
+                    let (v1, v2) = (
+                        i32::from(g1[j]) * i32::from(y[j]),
+                        i32::from(g2[j]) * i32::from(y[j + 4]),
+                    );
+                    sumi += if (sg >> j) & 1 != 0 { -v1 } else { v1 };
+                    sumi += if (sg >> (j + 4)) & 1 != 0 { -v2 } else { v2 };
+                }
+            }
+            bsum += sumi * ls;
+        }
+    }
+    bsum
+}
+
+/// Float combination of an IQ1_M row. The block scale is the f16 assembled from the top nibbles of the four u16 words
+/// at bytes 48..56. `sums(b, q8)` returns the exact integer `(sumi1, sumi2)` of one block: the signed grid dot and the
+/// delta-weighted activation sum (see [`iq1_m_sums_scalar`]). The scalar and AVX2 kernels share this function.
+#[inline(always)]
+pub(crate) fn iq1_m_dot_with(
+    row: &[u8],
+    d: &[f32],
+    qs: &[i8],
+    sums: impl Fn(&[u8], &[i8]) -> (i32, i32),
+) -> f32 {
     const DELTA: f32 = 0.125;
     let mut sumf = 0f32;
     for (i, b) in row.as_chunks::<56>().0.iter().enumerate() {
-        let (qs_b, qh) = (&b[0..32], &b[32..48]);
         let sc: [u16; 4] =
             std::array::from_fn(|k| u16::from_le_bytes([b[48 + 2 * k], b[49 + 2 * k]]));
         let scale =
             (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
-        let q8 = &qs[i * QK_K..(i + 1) * QK_K];
-        let (mut sumi1, mut sumi2) = (0i32, 0i32);
-        for ib in 0..8 {
-            let (q, h) = (&qs_b[ib * 4..], &qh[ib * 2..]);
-            let delta = [
-                if h[0] & 0x08 != 0 { -1i32 } else { 1 },
-                if h[0] & 0x80 != 0 { -1 } else { 1 },
-                if h[1] & 0x08 != 0 { -1 } else { 1 },
-                if h[1] & 0x80 != 0 { -1 } else { 1 },
-            ];
-            let (mut sum1, mut sum2) = ([0i32; 2], [0i32; 2]);
-            for l in 0..4 {
-                let idx =
-                    usize::from(q[l]) | ((usize::from(h[l / 2]) << (8 - 4 * (l % 2))) & 0x700);
-                let grid = IQ1S_GRID[idx].to_le_bytes();
-                let y = &q8[ib * 32 + l * 8..][..8];
-                let (mut l1, mut l2) = (0i32, 0i32);
-                for j in 0..8 {
-                    l1 += i32::from(y[j]) * i32::from(grid[j] as i8);
-                    l2 += i32::from(y[j]);
-                }
-                sum1[l / 2] += l1;
-                sum2[l / 2] += l2 * delta[l];
-            }
-            let ls1 = 2 * i32::from((sc[ib / 2] >> (6 * (ib % 2))) & 7) + 1;
-            let ls2 = 2 * i32::from((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 7) + 1;
-            sumi1 += sum1[0] * ls1 + sum1[1] * ls2;
-            sumi2 += sum2[0] * ls1 + sum2[1] * ls2;
-        }
+        let (sumi1, sumi2) = sums(b, &qs[i * QK_K..(i + 1) * QK_K]);
         sumf += f16_to_f32(scale) * d[i] * (sumi1 as f32 + DELTA * sumi2 as f32);
     }
     sumf
 }
 
-fn q2_0(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+fn iq1_m(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+    iq1_m_dot_with(row, d, qs, iq1_m_sums_scalar)
+}
+
+/// Exact integer `(sumi1, sumi2)` of one IQ1_M block (see [`iq1_m_dot_with`]).
+pub(crate) fn iq1_m_sums_scalar(b: &[u8], q8: &[i8]) -> (i32, i32) {
+    let (qs_b, qh) = (&b[0..32], &b[32..48]);
+    let sc: [u16; 4] = std::array::from_fn(|k| u16::from_le_bytes([b[48 + 2 * k], b[49 + 2 * k]]));
+    let (mut sumi1, mut sumi2) = (0i32, 0i32);
+    for ib in 0..8 {
+        let (q, h) = (&qs_b[ib * 4..], &qh[ib * 2..]);
+        let delta = [
+            if h[0] & 0x08 != 0 { -1i32 } else { 1 },
+            if h[0] & 0x80 != 0 { -1 } else { 1 },
+            if h[1] & 0x08 != 0 { -1 } else { 1 },
+            if h[1] & 0x80 != 0 { -1 } else { 1 },
+        ];
+        let (mut sum1, mut sum2) = ([0i32; 2], [0i32; 2]);
+        for l in 0..4 {
+            let idx = usize::from(q[l]) | ((usize::from(h[l / 2]) << (8 - 4 * (l % 2))) & 0x700);
+            let grid = IQ1S_GRID[idx].to_le_bytes();
+            let y = &q8[ib * 32 + l * 8..][..8];
+            let (mut l1, mut l2) = (0i32, 0i32);
+            for j in 0..8 {
+                l1 += i32::from(y[j]) * i32::from(grid[j] as i8);
+                l2 += i32::from(y[j]);
+            }
+            sum1[l / 2] += l1;
+            sum2[l / 2] += l2 * delta[l];
+        }
+        let ls1 = 2 * i32::from((sc[ib / 2] >> (6 * (ib % 2))) & 7) + 1;
+        let ls2 = 2 * i32::from((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 7) + 1;
+        sumi1 += sum1[0] * ls1 + sum1[1] * ls2;
+        sumi2 += sum2[0] * ls1 + sum2[1] * ls2;
+    }
+    (sumi1, sumi2)
+}
+
+/// Float combination of a row with Q8_0 activations (32-value blocks, `d[i]` and `qs[i * 32..]`) and 18- or 34-byte
+/// weight blocks with an f16 scale in bytes 0..2. `sum(b, q8)` is the exact integer sum of one block. The scalar and
+/// AVX2 kernels share this function.
+#[inline(always)]
+pub(crate) fn q8_0_dot_with(
+    row: &[u8],
+    d: &[f32],
+    qs: &[i8],
+    block_bytes: usize,
+    sum: impl Fn(&[u8], &[i8]) -> i32,
+) -> f32 {
+    let mut sumf = 0f32;
+    for (i, b) in row.chunks_exact(block_bytes).enumerate() {
+        let dall = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * d[i];
+        sumf += dall * sum(b, &qs[i * 32..(i + 1) * 32]) as f32;
+    }
+    sumf
+}
+
+/// Q8_0 weights (34-byte blocks): `sum_j w[j] * y[j]` per block.
+fn q8_0(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+    q8_0_dot_with(row, d, qs, 34, q8_0_sum_scalar)
+}
+
+pub(crate) fn q8_0_sum_scalar(b: &[u8], q8: &[i8]) -> i32 {
+    b[2..34]
+        .iter()
+        .zip(q8)
+        .map(|(&w, &y)| i32::from(w as i8) * i32::from(y))
+        .sum()
+}
+
+/// IQ4_NL weights (18-byte blocks, 16 nibbles, the IQ4_NL table): `sum_j y[j]*kv[lo_j] + y[j+16]*kv[hi_j]` per block.
+fn iq4_nl(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+    q8_0_dot_with(row, d, qs, 18, iq4_nl_sum_scalar)
+}
+
+pub(crate) fn iq4_nl_sum_scalar(b: &[u8], q8: &[i8]) -> i32 {
+    let mut s = 0i32;
+    for j in 0..16 {
+        s += i32::from(q8[j]) * i32::from(KVALUES_IQ4NL[usize::from(b[2 + j] & 0xF)]);
+        s += i32::from(q8[j + 16]) * i32::from(KVALUES_IQ4NL[usize::from(b[2 + j] >> 4)]);
+    }
+    s
+}
+
+/// Float combination of a Q2_0 row with Q8_0 activations: 18-byte blocks of 64 weights, each two 32-value sub-blocks
+/// with their own activation scale. `sums(b, q8)` returns the exact integer sum of each sub-block. The scalar and AVX2
+/// kernels share this function.
+#[inline(always)]
+pub(crate) fn q2_0_dot_with(
+    row: &[u8],
+    d: &[f32],
+    qs: &[i8],
+    sums: impl Fn(&[u8], &[i8]) -> [i32; 2],
+) -> f32 {
     let mut sumf = 0f32;
     for (i, b) in row.as_chunks::<18>().0.iter().enumerate() {
         let d0 = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        let s = sums(b, &qs[i * 64..(i + 1) * 64]);
         let mut sumi = 0f32;
-        // one Q2_0 block of 64 weights covers two Q8_0 blocks of 32
         for k in 0..2 {
-            let q = &b[2 + k * 8..][..8];
-            let y = &qs[(i * 2 + k) * 32..][..32];
-            let mut block = 0i32;
-            for (bi, &byte) in q.iter().enumerate() {
-                for p in 0..4 {
-                    block += (i32::from((byte >> (2 * p)) & 3) - 1) * i32::from(y[bi * 4 + p]);
-                }
-            }
-            sumi += d[i * 2 + k] * block as f32;
+            sumi += d[i * 2 + k] * s[k] as f32;
         }
         sumf += d0 * sumi;
     }
     sumf
+}
+
+fn q2_0(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+    q2_0_dot_with(row, d, qs, q2_0_sums_scalar)
+}
+
+/// Exact integer sums of the two 32-value sub-blocks of one Q2_0 block (`value = bits - 1`).
+pub(crate) fn q2_0_sums_scalar(b: &[u8], q8: &[i8]) -> [i32; 2] {
+    std::array::from_fn(|k| {
+        let q = &b[2 + k * 8..][..8];
+        let y = &q8[k * 32..][..32];
+        let mut block = 0i32;
+        for (bi, &byte) in q.iter().enumerate() {
+            for p in 0..4 {
+                block += (i32::from((byte >> (2 * p)) & 3) - 1) * i32::from(y[bi * 4 + p]);
+            }
+        }
+        block
+    })
 }

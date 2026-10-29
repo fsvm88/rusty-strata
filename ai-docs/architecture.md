@@ -22,7 +22,7 @@ Server and engine talk over a subprocess boundary (the Python server spawns the 
 
 Cargo workspace, crates added only when a phase touches them (no empty crates):
 
-- `strata-gguf`: GGUF reader, tensor views, quant block layouts, dequant reference and integer dot kernels (scalar; AVX2 for Q4_K/Q5_K/Q6_K/IQ4_XS/IQ2_XXS/IQ3_XXS in `simd.rs`, the workspace's only SIMD module and one of the audited `unsafe` sites, ADR 0007).
+- `strata-gguf`: GGUF reader, tensor views, quant block layouts, dequant reference and integer dot kernels (scalar; AVX2 for every integer-kernel type and the f32 dot in `simd.rs`, the workspace's only SIMD module and one of the audited `unsafe` sites, ADR 0007).
 - `strata-tok`: tokenizer + chat template (minijinja)
 - `strata-engine`: model graph, KV/DeltaNet state, expert cache, sampling, MTP draft layer (`mtp`, the `Drafter` for speculative decoding); backend trait
 - `strata-backend-cpu`, `strata-backend-hip` (FFI to HIP runtime): kernels behind the backend trait
