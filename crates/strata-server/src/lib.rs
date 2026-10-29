@@ -4,6 +4,7 @@ pub mod anthropic;
 pub mod cpu;
 pub mod engine;
 pub mod error;
+pub mod hook;
 pub mod metrics;
 pub mod openai;
 pub mod prompt;

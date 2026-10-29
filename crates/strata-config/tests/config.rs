@@ -324,3 +324,110 @@ fn sampling_defaults_fill_only_what_the_request_left_out() {
     assert_eq!(r.top_p, 0.8); // model beats the hard default
     assert_eq!(r.min_p, 0.0); // hard default
 }
+
+// covers S13-R006
+#[test]
+fn before_load_is_an_argv_list_and_never_editable() {
+    let c = Config::from_toml("[lifecycle]\nbefore_load = [\"/usr/bin/free-vram\", \"--now\"]\n")
+        .unwrap();
+    assert_eq!(c.lifecycle.before_load, ["/usr/bin/free-vram", "--now"]);
+    assert!(
+        Config::from_toml("")
+            .unwrap()
+            .lifecycle
+            .before_load
+            .is_empty()
+    );
+    // a shell string is not accepted: no shell is involved
+    let e = Config::from_toml("[lifecycle]\nbefore_load = \"free-vram --now\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("lifecycle.before_load"), "{e}");
+    let e = Config::from_toml("[lifecycle]\nbefore_load = [\"\"]\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("lifecycle.before_load"), "{e}");
+    // programs run with the user's rights, so the web page may not set the hook
+    let (_d, p) = file("");
+    let mut f = ConfigFile::open(&p).unwrap();
+    let e = f
+        .apply(json!({"lifecycle.before_load": ["x"]}).as_object().unwrap())
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("cannot be changed"), "{e}");
+}
+
+// covers S13-R007
+#[test]
+fn env_registry_is_complete_documented_and_unique() {
+    use strata_config::env::{REGISTRY, get};
+    let mut names: Vec<_> = REGISTRY.iter().map(|v| v.name).collect();
+    names.sort_unstable();
+    let n = names.len();
+    names.dedup();
+    assert_eq!(names.len(), n, "duplicate names");
+    for v in REGISTRY {
+        assert!(
+            v.name.starts_with("STRATA_")
+                && v.name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'),
+            "{}",
+            v.name
+        );
+        assert!(v.doc.len() > 10, "{} needs a doc string", v.name);
+    }
+    assert_eq!(
+        get("STRATA_API_KEY", &|n| (n == "STRATA_API_KEY")
+            .then(|| "k".to_owned()))
+        .unwrap(),
+        Some("k".into())
+    );
+    assert_eq!(get("STRATA_API_KEY", &|_| None).unwrap(), None);
+    // an empty value counts as unset
+    assert_eq!(
+        get("STRATA_INSTALL_DIR", &|_| Some(String::new())).unwrap(),
+        None
+    );
+    // reading a name that is not registered is an error, not a silent getenv
+    assert!(get("STRATA_NOT_A_THING", &|_| Some("x".into())).is_err());
+}
+
+// covers S13-R007
+#[test]
+fn every_strata_variable_named_in_the_sources_is_registered() {
+    use std::collections::BTreeSet;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut found = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n != "tests" && n != "target") {
+                    stack.push(p);
+                }
+            } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("env.rs") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                for (i, _) in text.match_indices("\"STRATA_") {
+                    let rest = &text[i + 1..];
+                    let end = rest.find('"').unwrap();
+                    let name = &rest[..end];
+                    if name
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                    {
+                        found.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    assert!(!found.is_empty());
+    for name in found {
+        assert!(
+            strata_config::env::REGISTRY.iter().any(|v| v.name == name),
+            "{name} is read in the sources but missing from strata_config::env::REGISTRY"
+        );
+    }
+}

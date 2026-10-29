@@ -48,6 +48,8 @@ enum Cmd {
     },
     /// Start, inspect or stop a background server.
     Launch(Box<LaunchArgs>),
+    /// List the environment variables the program reads.
+    Env,
     /// Find and describe GGUF models on disk.
     Models {
         #[command(subcommand)]
@@ -208,6 +210,12 @@ fn main() -> ExitCode {
             api_key,
         } => serve(config.as_deref(), model, host, port, context, name, api_key),
         Cmd::Launch(a) => launch(&a),
+        Cmd::Env => {
+            for v in strata_config::env::REGISTRY {
+                println!("{}\n    default: {}\n    {}", v.name, v.default, v.doc);
+            }
+            Ok(())
+        }
         Cmd::Models {
             cmd:
                 ModelsCmd::List {
@@ -717,11 +725,16 @@ fn serve(
     });
     eprintln!("loading {} ...", path.display());
     let lazy = cfg.is_some_and(|c| c.lifecycle.lazy_load);
-    let engine = std::sync::Arc::new(if lazy {
-        strata_server::cpu::CpuEngine::open_lazy(path, &name, context)?
-    } else {
-        strata_server::cpu::CpuEngine::load(path, &name, context)?
-    });
+    let hook = cfg
+        .map(|c| c.lifecycle.before_load.clone())
+        .unwrap_or_default();
+    let engine =
+        strata_server::cpu::CpuEngine::open_lazy(path, &name, context)?.with_before_load(hook);
+    if !lazy {
+        strata_server::engine::Engine::load(&engine)
+            .map_err(|e| CliError::Engine(e.to_string()))?;
+    }
+    let engine = std::sync::Arc::new(engine);
     if api_key.is_none() && host != "127.0.0.1" && host != "localhost" {
         eprintln!(
             "warning: serving on {host} without an API key: anyone who can reach the port can use the model"

@@ -128,6 +128,8 @@ pub struct CpuEngine {
     path: String,
     context: usize,
     stop: Vec<u32>,
+    /// Program run before each load (spec S13-R006).
+    before_load: Vec<String>,
     /// Chat turn marker: prompt snapshots are taken before the last one.
     turn: Option<u32>,
     /// Prompt tokens served from the cache by the latest request (for tests and diagnostics).
@@ -169,9 +171,17 @@ impl CpuEngine {
             path: path.display().to_string(),
             context,
             stop,
+            before_load: Vec::new(),
             turn: tok_turn,
             last_reused: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// Sets the hook run before every load of the weights; a failing hook blocks the load.
+    #[must_use]
+    pub fn with_before_load(mut self, argv: Vec<String>) -> Self {
+        self.before_load = argv;
+        self
     }
 
     fn slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<Loaded>>> {
@@ -184,6 +194,13 @@ impl CpuEngine {
         let mut slot = self.slot();
         if let Some(m) = slot.as_ref() {
             return Ok(m.clone());
+        }
+        if !self.before_load.is_empty() {
+            let out = crate::hook::run(&self.before_load, std::time::Duration::from_secs(120))
+                .map_err(EngineError::Failed)?;
+            if !out.trim().is_empty() {
+                eprintln!("before_load: {}", out.trim());
+            }
         }
         let m = Arc::new(Loaded::open(&self.file).map_err(|e| EngineError::Failed(e.to_string()))?);
         *slot = Some(m.clone());

@@ -1,6 +1,7 @@
 //! Typed TOML configuration for server and engine (spec S13): one table of fields drives validation, the editable
 //! subset, and the settings view, so they cannot drift apart.
 
+pub mod env;
 mod fields;
 mod file;
 
@@ -225,6 +226,9 @@ pub struct LifecycleCfg {
     pub idle_unload_s: Option<f64>,
     /// End a request when the engine is silent this long (0 = wait forever).
     pub engine_silence_s: Option<f64>,
+    /// Program and arguments run (without a shell) before the model loads; a non-zero exit blocks the load.
+    #[serde(default)]
+    pub before_load: Vec<String>,
 }
 
 /// The whole configuration.

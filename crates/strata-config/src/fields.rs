@@ -17,6 +17,8 @@ pub(crate) enum Kind {
     Names,
     Text,
     TextList,
+    /// Non-empty list whose first element (the program) is non-empty.
+    Argv,
 }
 
 pub(crate) struct Field {
@@ -129,6 +131,7 @@ pub(crate) static FIELDS: &[Field] = &[
     f("server.port", Kind::Int(1, Some(65535))),
     f("server.api_key", Kind::Text),
     f("server.api_key_env", Kind::Text),
+    f("lifecycle.before_load", Kind::Argv),
     f("server.cors_origins", Kind::TextList),
     f("server.trusted_origins", Kind::TextList),
     f("server.allowed_hosts", Kind::TextList),
@@ -211,6 +214,16 @@ pub(crate) fn check(key: &str, kind: Kind, v: &Value) -> Result<Value, ConfigErr
             .is_string()
             .then(|| v.clone())
             .ok_or_else(|| bad("text".into())),
+        Kind::Argv => match v {
+            Value::Array(a)
+                if !a.is_empty()
+                    && a.iter().all(|x| x.as_str().is_some())
+                    && a[0].as_str().is_some_and(|p| !p.is_empty()) =>
+            {
+                Ok(v.clone())
+            }
+            _ => Err(bad("a list: the program, then its arguments".into())),
+        },
         Kind::TextList => match v {
             Value::Array(a) if a.iter().all(Value::is_string) => Ok(v.clone()),
             _ => Err(bad("a list of text".into())),
@@ -250,7 +263,7 @@ pub(crate) fn view_kind(kind: Kind) -> &'static str {
         Kind::Int(..) | Kind::Num(..) => "number",
         Kind::Enum(_) => "enum",
         Kind::Names => "names",
-        Kind::Text | Kind::TextList => "text",
+        Kind::Text | Kind::TextList | Kind::Argv => "text",
     }
 }
 
