@@ -252,8 +252,14 @@ fn tiny_qwen4_impl(seed: u64, extra: &[(&str, Value)], poison: Option<&str>) -> 
         kv(&p("ssm.inner_size"), Value::U32(64)),
     ];
     for (k, v) in extra {
-        meta.retain(|(have, _)| have != &p(k));
-        meta.push((p(k), v.clone()));
+        // `tokenizer.*` keys are not architecture-prefixed (a test can add a tokenizer this way)
+        let key = if k.starts_with("tokenizer.") {
+            (*k).to_owned()
+        } else {
+            p(k)
+        };
+        meta.retain(|(have, _)| have != &key);
+        meta.push((key, v.clone()));
     }
     meta.sort_by(|a, b| a.0.cmp(&b.0));
     let mut ts: Vec<TensorSpec> = Vec::new();

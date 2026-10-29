@@ -121,6 +121,43 @@ fn ranges_are_checked_with_precise_messages() {
     }
 }
 
+// covers S09-R002
+#[test]
+fn prefill_is_a_whole_number_of_at_least_one_or_auto() {
+    for ok in [
+        "[model]\nprefill = 1\n",
+        "[model]\nprefill = 512\n",
+        "[model]\nprefill = \"auto\"\n",
+    ] {
+        assert!(
+            Config::from_toml(ok).unwrap().model.prefill.is_some(),
+            "{ok}"
+        );
+    }
+    assert_eq!(
+        Config::from_toml("[model]\nprefill = 64\n")
+            .unwrap()
+            .model
+            .prefill
+            .map(|p| p.spelling()),
+        Some("64".to_owned())
+    );
+    let cases = [
+        (
+            "[model]\nprefill = 0\n",
+            "model.prefill: expected a whole number of at least 1",
+        ),
+        ("[model]\nprefill = -4\n", "model.prefill"),
+        ("[model]\nprefill = 2.5\n", "model.prefill"),
+        ("[model]\nprefill = \"64\"\n", "model.prefill"),
+        ("[model]\nprefill = \"fast\"\n", "model.prefill"),
+    ];
+    for (toml, want) in cases {
+        let e = Config::from_toml(toml).expect_err(toml).to_string();
+        assert!(e.contains(want), "{toml}: {e}");
+    }
+}
+
 fn file(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("strata.toml");

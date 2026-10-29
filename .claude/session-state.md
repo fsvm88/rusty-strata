@@ -1,6 +1,6 @@
 # Session state (crash-resume journal)
 
-Updated (goal mode: spec -> tests -> code, autonomous). Session ended on the user's request (out of tokens); everything below is committed. `scripts/ci.sh` green; spec-coverage 197/245 (`cargo run -p xtask -- spec-coverage`).
+Updated (goal mode: spec -> tests -> code, autonomous). Session ended on the user's request (out of tokens); everything below is committed. `scripts/ci.sh` green; spec-coverage 213/245 (`cargo run -p xtask -- spec-coverage`).
 
 **Resume with:** `scripts/ci.sh`, then pick from "Open" below. Read `ai-docs/README.md` first; ADRs in `ai-docs/decisions/` (0006: MCP hub/web app out of scope).
 

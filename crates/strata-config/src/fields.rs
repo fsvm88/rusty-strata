@@ -13,6 +13,8 @@ pub(crate) enum Kind {
     /// Number; `open` excludes `lo`.
     Num(f64, Option<f64>, bool),
     Enum(&'static [&'static str]),
+    /// Whole number of at least 1, or the text `"auto"` (spec S09-R002).
+    Prefill,
     /// List of non-empty names.
     Names,
     Text,
@@ -129,6 +131,7 @@ pub(crate) static FIELDS: &[Field] = &[
     f("model.context", Kind::Int(1, None)),
     f("model.kv", Kind::Enum(&["f32", "f16", "int8"])),
     f("model.lookup_draft", Kind::Int(0, Some(16))),
+    f("model.prefill", Kind::Prefill),
     f("server.host", Kind::Text),
     f("server.slot_save_path", Kind::Text),
     f("server.port", Kind::Int(1, Some(65535))),
@@ -192,6 +195,13 @@ pub(crate) fn check(key: &str, kind: Kind, v: &Value) -> Result<Value, ConfigErr
         Kind::Enum(choices) => match v.as_str() {
             Some(s) if choices.contains(&s) => Ok(v.clone()),
             _ => Err(bad(format!("one of {}", choices.join(", ")))),
+        },
+        Kind::Prefill => match v {
+            Value::String(s) if s == "auto" => Ok(v.clone()),
+            _ => match v.as_u64() {
+                Some(n) if n >= 1 => Ok(v.clone()),
+                _ => Err(bad("a whole number of at least 1, or \"auto\"".into())),
+            },
         },
         Kind::Names => {
             let list: Vec<Value> = match v {
@@ -266,7 +276,7 @@ pub(crate) fn view_kind(kind: Kind) -> &'static str {
         Kind::Int(..) | Kind::Num(..) => "number",
         Kind::Enum(_) => "enum",
         Kind::Names => "names",
-        Kind::Text | Kind::TextList | Kind::Argv => "text",
+        Kind::Text | Kind::TextList | Kind::Argv | Kind::Prefill => "text",
     }
 }
 

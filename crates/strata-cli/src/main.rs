@@ -52,6 +52,9 @@ enum Cmd {
         /// KV cache precision: f32 (default), f16, int8, q4_0 or k8v4 (smaller cache, slightly different numerics).
         #[arg(long)]
         kv: Option<String>,
+        /// Prompt tokens per prefill pass: a number, or `auto` (64). Same text for any value; speed and memory differ.
+        #[arg(long)]
+        prefill: Option<String>,
         /// Override a config setting for this run, e.g. `--set server.port=9000` (repeatable; not saved, and the
         /// settings page becomes read-only).
         #[arg(long = "set", value_name = "KEY=VALUE")]
@@ -212,6 +215,9 @@ struct LaunchArgs {
     /// KV cache precision for the server: f32 (default), f16 or int8.
     #[arg(long)]
     kv: Option<String>,
+    /// Prompt tokens per prefill pass: a number, or `auto` (64).
+    #[arg(long)]
+    prefill: Option<String>,
     /// Longest prompt-lookup draft verified per step (0 = off).
     #[arg(long)]
     lookup_draft: Option<usize>,
@@ -337,6 +343,7 @@ fn main() -> ExitCode {
             name,
             api_key,
             kv,
+            prefill,
             lookup_draft,
             sets,
         } => serve(
@@ -348,6 +355,7 @@ fn main() -> ExitCode {
             name,
             api_key,
             kv.as_deref(),
+            prefill.as_deref(),
             lookup_draft,
             &sets,
         ),
@@ -532,6 +540,9 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         Access, Decision, Wanted, decide, default_state_dir, health_ok, mask_key, resolve_network,
     };
     use strata_cli::runstate::{Lock, RunState, is_alive, read_all, stop};
+    if let Some(p) = &a.prefill {
+        strata_server::cpu::parse_prefill(p).map_err(CliError::Usage)?;
+    }
     let json_out = match a.output.as_str() {
         "human" => false,
         "json" => true,
@@ -748,17 +759,18 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         };
         say(
             format!(
-                "model {}\ncontext {}\nkv {}\nlookup draft {}\nparallel 1\nengine cpu (all layers on the CPU)\naccess {} ({}:{})\napi key {}\nwould: {what}\nnothing is downloaded",
+                "model {}\ncontext {}\nkv {}\nprefill {}\nlookup draft {}\nparallel 1\nengine cpu (all layers on the CPU)\naccess {} ({}:{})\napi key {}\nwould: {what}\nnothing is downloaded",
                 model.display(),
                 context,
                 a.kv.as_deref().unwrap_or("f32"),
+                a.prefill.as_deref().unwrap_or("auto"),
                 a.lookup_draft.unwrap_or(0),
                 access.name(),
                 net.host,
                 port,
                 if net.api_key.is_some() { "yes" } else { "no" }
             ),
-            serde_json::json!({"ok": true, "model": model, "context": context, "kv": a.kv.as_deref().unwrap_or("f32"), "lookup_draft": a.lookup_draft.unwrap_or(0), "parallel": 1, "engine": "cpu", "access": access.name(), "host": net.host, "port": port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
+            serde_json::json!({"ok": true, "model": model, "context": context, "kv": a.kv.as_deref().unwrap_or("f32"), "prefill": a.prefill.as_deref().unwrap_or("auto"), "lookup_draft": a.lookup_draft.unwrap_or(0), "parallel": 1, "engine": "cpu", "access": access.name(), "host": net.host, "port": port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
         );
         return Ok(());
     }
@@ -796,6 +808,9 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         .arg(context.to_string());
     if let Some(kv) = &a.kv {
         cmd.arg("--kv").arg(kv);
+    }
+    if let Some(p) = &a.prefill {
+        cmd.arg("--prefill").arg(p);
     }
     if let Some(n) = a.lookup_draft {
         cmd.arg("--lookup-draft").arg(n.to_string());
@@ -1250,6 +1265,7 @@ fn serve(
     name: Option<String>,
     api_key: Option<String>,
     kv: Option<&str>,
+    prefill: Option<&str>,
     lookup_draft: Option<usize>,
     sets: &[String],
 ) -> Result<(), CliError> {
@@ -1312,9 +1328,17 @@ fn serve(
         .transpose()
         .map_err(CliError::Usage)?
         .unwrap_or_default();
+    let prefill = prefill
+        .map(str::to_owned)
+        .or_else(|| cfg.and_then(|c| c.model.prefill.as_ref().map(|p| p.spelling())))
+        .map(|s| strata_server::cpu::parse_prefill(&s))
+        .transpose()
+        .map_err(CliError::Usage)?
+        .unwrap_or(strata_server::cpu::DEFAULT_PREFILL_CHUNK);
     let engine = strata_server::cpu::CpuEngine::open_lazy(path, &name, context)?
         .with_before_load(hook)
         .with_kv(kv)
+        .with_prefill(prefill)
         .with_speculation(
             lookup_draft
                 .or_else(|| cfg.and_then(|c| c.model.lookup_draft).map(|n| n as usize))

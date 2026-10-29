@@ -63,6 +63,29 @@ pub struct ModelCfg {
     pub kv: Option<String>,
     /// Longest prompt-lookup draft verified per step (0 = off). Never changes the text.
     pub lookup_draft: Option<u64>,
+    /// Prompt tokens per prefill pass: a whole number of at least 1, or `"auto"`. Never changes the text.
+    pub prefill: Option<PrefillCfg>,
+}
+
+/// `model.prefill` (spec S09-R002): tokens per prefill pass, or `"auto"`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum PrefillCfg {
+    /// A chunk size in tokens (at least 1; checked by the field table).
+    Tokens(u64),
+    /// `"auto"` (checked by the field table).
+    Auto(String),
+}
+
+impl PrefillCfg {
+    /// The spelling the command line uses (`"64"` or `"auto"`).
+    #[must_use]
+    pub fn spelling(&self) -> String {
+        match self {
+            Self::Tokens(n) => n.to_string(),
+            Self::Auto(s) => s.clone(),
+        }
+    }
 }
 
 /// `[server]`.

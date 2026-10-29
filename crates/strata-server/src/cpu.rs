@@ -40,8 +40,30 @@ pub enum LoadError {
     Other(String),
 }
 
-/// Prompt tokens processed per pass (spec S09: chunked prefill, bit-identical to token-by-token).
-const PREFILL_CHUNK: usize = 64;
+/// Prompt tokens processed per pass when the setting is `auto` or absent (spec S09-R002: chunked prefill,
+/// bit-identical to token-by-token for any chunk size). `auto` does not size by memory yet.
+pub const DEFAULT_PREFILL_CHUNK: usize = 64;
+
+/// Parses a prefill setting (`--prefill`, `model.prefill`): `auto` gives [`DEFAULT_PREFILL_CHUNK`], otherwise a
+/// whole number of tokens of at least 1 (spec S09-R002).
+///
+/// # Errors
+/// A message naming the valid spellings, for anything else (including 0 and negative numbers).
+pub fn parse_prefill(text: &str) -> Result<usize, String> {
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("auto") {
+        return Ok(DEFAULT_PREFILL_CHUNK);
+    }
+    match t.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        Ok(_) => Err(format!(
+            "prefill chunk must be at least 1 token (got {t:?}); choose auto or a whole number of tokens"
+        )),
+        Err(_) => Err(format!(
+            "unknown prefill setting {t:?}; choose auto or a whole number of tokens"
+        )),
+    }
+}
 
 /// Memory the prompt snapshots may use, and how many are kept (spec S10-R005).
 const CACHE_BYTES: usize = 1 << 30;
@@ -173,6 +195,8 @@ pub struct CpuEngine {
     kv: KvFormat,
     /// Longest prompt-lookup draft verified per step; 0 turns speculation off (spec S06).
     spec_draft: usize,
+    /// Prompt tokens per prefill pass (spec S09-R002).
+    prefill_chunk: usize,
     /// Prompt tokens served from the cache by the latest request (for tests and diagnostics).
     pub last_reused: std::sync::atomic::AtomicUsize,
 }
@@ -218,6 +242,7 @@ impl CpuEngine {
             turn: tok_turn,
             kv: KvFormat::default(),
             spec_draft: 0,
+            prefill_chunk: DEFAULT_PREFILL_CHUNK,
             last_reused: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -226,6 +251,14 @@ impl CpuEngine {
     #[must_use]
     pub fn with_kv(mut self, kv: KvFormat) -> Self {
         self.kv = kv;
+        self
+    }
+
+    /// Sets the prompt tokens per prefill pass (spec S09-R002); the text does not change with it. Values below 1
+    /// count as 1.
+    #[must_use]
+    pub fn with_prefill(mut self, tokens: usize) -> Self {
+        self.prefill_chunk = tokens.max(1);
         self
     }
 
@@ -388,7 +421,7 @@ impl Engine for CpuEngine {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(cancelled());
                 }
-                let to = (at + PREFILL_CHUNK).min(end);
+                let to = (at + self.prefill_chunk).min(end);
                 logits = model.feed(&mut st, &req.ids[at..to]).map_err(fail)?;
                 req.progress.fetch_add(1, Ordering::Relaxed);
                 req.prefill.advance(to);
