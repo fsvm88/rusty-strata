@@ -170,8 +170,7 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
 - **U3** Whether real files carry `attention.key_length`: the fallback `n_embd / n_head` is used when the key is absent, as in S17b-U3.
 - **U4** Per-layer (array) `expert_feed_forward_length`: the fork accepts it; this engine rejects it.
 - **U5** Pre-tokenizer: real qwen2-family files are expected to name the tokenizer `pre` value `qwen2` (not checked: no such file
-  here), which the server does not accept (S17-R005 supports only `qwen35`). A real qwen2moe file therefore cannot be served until the tokenizer registry gains that value. The synthetic test
-  uses `qwen35`, which the server accepts, so it is unaffected.
+  here). Resolved: the tokenizer registry accepts `qwen2` (S02-R017, verified against llama.cpp by S02-R019). Before that date the server rejected it; the synthetic test uses `qwen35` and was never affected.
 - **U6** Refusal versus the fork's behaviour: the fork ignores `attn_output.bias`, `attn_q_norm`/`attn_k_norm` and other unused
   tensors with a warning; this engine refuses them. Deliberate (a file with these is not the graph described here).
 - **U7** `attention.value_length != attention.key_length`: the fork's graph asserts the head widths are equal for this arch;

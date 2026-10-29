@@ -1,11 +1,12 @@
-//! S17-R005 (tokenizer registry, first stage): `Tokenizer::from_gguf` dispatches on `tokenizer.ggml.model` and `pre`.
-//! Only `gpt2` + `qwen35` is implemented; anything else must fail with a typed error that names the offending value.
+//! S02-R016 / S17-R005: `Tokenizer::from_gguf` dispatches on `tokenizer.ggml.model` and `pre` through the registry.
+//! Every registry name and alias builds; any other `pre` must fail with a typed error that names the value and lists the
+//! supported ones.
 #![allow(missing_docs)]
 
 use std::path::{Path, PathBuf};
 
 use strata_gguf::{GgufSet, Value, writer::write_gguf};
-use strata_tok::{TokError, Tokenizer, byte_to_char};
+use strata_tok::{SUPPORTED_PRE, TokError, Tokenizer, byte_to_char, pretokenize_as, registry};
 
 /// Writes a minimal GGUF with the tokenizer keys (256 byte tokens, no merges) to a file unique to `tag`.
 fn gguf_with(tag: &str, model: &str, pre: Option<&str>) -> PathBuf {
@@ -36,32 +37,58 @@ fn load(path: &Path) -> Result<Tokenizer, TokError> {
 }
 
 // covers S17-R005
+// covers S02-R016
 #[test]
 fn supported_gpt2_qwen35_builds_and_encodes() {
     let p = gguf_with("supported", "gpt2", Some("qwen35"));
-    let t = load(&p).expect("gpt2 + qwen35 is the supported pair");
+    let t = load(&p).expect("gpt2 + qwen35 is supported");
     assert_eq!(t.encode("a", false).unwrap(), vec![97]);
     let _ = std::fs::remove_file(&p);
 }
 
-// covers S17-R005
+// covers S02-R016
 #[test]
-fn unknown_pre_is_a_typed_error_naming_it() {
-    let p = gguf_with("unknown_pre", "gpt2", Some("llama3"));
-    let e = load(&p).expect_err("llama3 is not implemented yet");
+fn registry_lists_exactly_the_supported_names() {
+    let names: Vec<&str> = registry().iter().map(|s| s.name).collect();
+    assert_eq!(names, SUPPORTED_PRE);
+}
+
+// covers S02-R016
+// covers S02-R017
+// covers S02-R018
+#[test]
+fn every_registry_name_and_alias_builds_from_gguf() {
+    for spec in registry() {
+        for pre in std::iter::once(spec.name).chain(spec.aliases.iter().copied()) {
+            let p = gguf_with(&format!("ok_{pre}"), "gpt2", Some(pre));
+            load(&p).unwrap_or_else(|e| panic!("{pre}: {e}"));
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+// covers S02-R016
+#[test]
+fn unknown_pre_is_a_typed_error_naming_it_and_listing_the_supported_ones() {
+    let p = gguf_with("unknown_pre", "gpt2", Some("deepseek-llm"));
+    let e = load(&p).expect_err("deepseek-llm is not in the registry");
     assert!(
-        matches!(e, TokError::UnknownPre(ref s) if s == "llama3"),
+        matches!(e, TokError::UnknownPre(ref s) if s == "deepseek-llm"),
         "{e:?}"
     );
     let msg = e.to_string();
-    assert!(
-        msg.contains("llama3") && msg.contains("qwen35"),
-        "message must name the value and the supported one: {msg}"
-    );
+    assert!(msg.contains("deepseek-llm"), "{msg}");
+    for name in SUPPORTED_PRE {
+        assert!(msg.contains(name), "message must list {name}: {msg}");
+    }
+    assert!(matches!(
+        pretokenize_as("deepseek-llm", "x"),
+        Err(TokError::UnknownPre(_))
+    ));
     let _ = std::fs::remove_file(&p);
 }
 
-// covers S17-R005
+// covers S02-R016
 #[test]
 fn unknown_model_is_a_typed_error_naming_it() {
     let p = gguf_with("unknown_model", "llama", Some("qwen35"));

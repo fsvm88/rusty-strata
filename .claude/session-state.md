@@ -23,4 +23,6 @@ Updated (goal mode: spec -> tests -> code, autonomous). Session ended on the use
 
 - (UNCOMMITTED, ci.sh green, exit 0) `qwen2moe` (S17c, M3): engine `strata_engine::qwen2moe` (biases, no QK-norm, unnormalised top-k via `moe::*_with(norm)`, shared expert), server wiring (`cpu.rs`, slots and MTP refused), synthetic tests, f64 reference, llama.cpp oracle (worst 4.5e-6, fixture `testdata/oracle/qwen2moe_synth_f32.txt`). Open: real qwen2moe file (none here), tokenizer `pre = qwen2` (S17c-U5).
 
+- (UNCOMMITTED, ci.sh exit 0) S02 pre-tokenizer registry (R016): `qwen2` (R017) and `llama-bpe` with `ignore_merges` (R018) added; goldens vs llama.cpp (R019: real Qwen vocab 1704/1704 via `STRATA_TEST_TOKENIZER_GGUF`, synthetic vocab in CI). Open: O6 llama-bpe detokenize cleanup (clean_spaces) not implemented. Finding: the Qwen vocabulary cannot tell qwen2 from llama-bpe (no digit merges), so only the synthetic vocab and the split fixture discriminate them. Server test for an unknown pre added. Not committed.
+
 **Findings to remember:** qwen35moe gates delta-net with SiLU, qwen4exp with sigmoid; upstream `strata.service` on :8080 must never be restarted; Qwen3.8-35B-A3B-Distill-Q6_K.gguf in strata-eval/baseline is truncated; Swift pack (68 GB) > RAM (62 GB): first-touch paging dominates timings (64-token prefill 46.5 s, decode 0.87 tok/s).

@@ -8,6 +8,7 @@ What is here:
   synthetic fixtures `testdata/oracle/qwen35moe_synth_f32.txt`, `qwen4exp_synth_f32.txt`, `qwen4exp_ple_synth_f32.txt`
   (provenance header, 9 positions x 96 logits each), plus two `*_sections1111_f32.txt` reproductions of a known finding.
 - The qwen2moe fixture `testdata/oracle/qwen2moe_synth_f32.txt` (section 4), made with the same harness.
+- The tokenizer oracles of section 5 (`tokenize_batch.c`, `gguf_pre_vocab.py`, `gen_pre_golden.py`, `gen_pre_synth.py`, `gen_pretok_variants.py`).
 - The other `*.c`, `*.py` and `dump_tensors.cpp` files in this directory are older oracle or fixture generators with their
   own header comments; they are not covered here.
 
@@ -98,6 +99,32 @@ STRATA_ORACLE_GGUF_OUT="$SCRATCH/oracle/qwen2moe_synth.gguf" \
 
 Check with `cargo test -p strata-engine --test qwen2moe_oracle`. The harness build is the same libllama as sections 1-3. llama.cpp
 refuses a qwen2moe file without `output.weight` (`check_tensor_dims: tensor 'output.weight' not found`, S17c-U8).
+
+## 5. Tokenizer oracles (S02-R016..R019)
+
+`tokenize_batch.c` tokenizes many strings in one process with libllama's `llama_tokenize` (vocabulary only, no weights),
+with the same settings as `llama-tokenize --ids --no-bos` (`--no-parse-special` when the flag is 0). Input is one string per
+line as hex, so no quoting is involved. Build it against the same libllama as section 1 (`$SRC` is the copied source,
+`$BUILD` the build directory):
+
+```sh
+gcc -O2 -Wall -Wextra -I"$SRC/include" -I"$SRC/ggml/include" tools/oracle/tokenize_batch.c -o "$SCRATCH/tokenize_batch" \
+  -L"$BUILD/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$BUILD/bin"
+```
+
+- `gguf_pre_vocab.py SRC OUT PRE` writes a vocabulary-only copy of a GGUF (no tensors) with `tokenizer.ggml.pre` set to
+  `PRE`; every other key and the vocabulary bytes are unchanged. Used to test one vocabulary under several pre-tokenizers.
+- `gen_pre_golden.py TOKENIZE_BATCH SRC_DIR SOURCE_GGUF WORKDIR OUT` writes `testdata/tokenizer/pre_golden.json` (real Qwen
+  vocabulary, `qwen35`/`qwen2`/`llama-bpe`). The Rust test is gated: `STRATA_TEST_TOKENIZER_GGUF=<the Qwen3.6 GGUF> cargo test -p strata-tok --test pre_golden -- --nocapture`.
+- `gen_pre_synth.py TOKENIZE_BATCH SRC_DIR WORKDIR OUT` writes `testdata/tokenizer/pre_synth.json` (synthetic vocabulary;
+  the CI test `tests/pre_synth.rs` needs no model).
+- `gen_pretok_variants.py OUT` writes `testdata/tokenizer/pretok_variants.json` from Python `regex` over the llama.cpp
+  patterns (no libllama needed).
+
+The two llama.cpp-derived files (`pre_golden.json`, `pre_synth.json`) record the sha256 of llama.cpp's `src/llama-vocab.cpp`,
+`src/unicode.cpp`, `src/unicode.h` and `src/llama-vocab.h`; `pre_golden.json` also records the source GGUF size and the vocabulary
+copy hashes. `pretok_variants.json` comes from Python `regex` and records the regex module version and the pattern source lines
+instead. Regenerating with a different llama.cpp tree changes the hashes; check the goldens still pass before committing new ones.
 
 ## About `dump_tensors` (layer-level dumps)
 

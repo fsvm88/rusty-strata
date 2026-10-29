@@ -1,0 +1,77 @@
+//! The pre-tokenizer registry (S02-R016): `tokenizer.ggml.pre` name to splitter variant and flags.
+//!
+//! Only the entries listed here exist. Any other name is [`crate::TokError::UnknownPre`], never a silent default.
+//! Each `regex` is the pattern llama.cpp documents for its type (the splitter in `pretok.rs` implements it by hand); the
+//! `source` field names the llama.cpp lines it was taken from (`third_party/llama.cpp/src`, read-only upstream copy).
+
+use crate::error::TokError;
+use crate::pretok::{self, LLAMA3, QWEN2, QWEN35, Variant};
+
+/// One pre-tokenizer as the registry knows it (read-only view, S02-R016).
+pub struct PreSpec {
+    /// Canonical name (the one real GGUF files write).
+    pub name: &'static str,
+    /// Other names llama.cpp maps to the same type with the same settings.
+    pub aliases: &'static [&'static str],
+    pub(crate) variant: Variant,
+    /// llama.cpp `ignore_merges`: a pre-token whose byte-alphabet string is a vocabulary entry is emitted as that token
+    /// without BPE (`llama-vocab.cpp` L633-634, set for this type at L2184).
+    pub ignore_merges: bool,
+    /// The regex llama.cpp documents for this type (the splitter implements it by hand).
+    pub regex: &'static str,
+    /// llama.cpp source lines (names, settings, regex, custom splitter).
+    pub source: &'static str,
+}
+
+/// The whole registry, in registry order.
+#[must_use]
+pub fn registry() -> &'static [PreSpec] {
+    REGISTRY
+}
+
+/// Every supported `tokenizer.ggml.pre` name (S02-R016). Keep in step with [`SUPPORTED_PRE`].
+const REGISTRY: &[PreSpec] = &[
+    PreSpec {
+        name: "qwen35",
+        aliases: &[],
+        variant: QWEN35,
+        ignore_merges: false,
+        regex: r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        source: "llama-vocab.cpp:392-397 (regex, LLAMA_VOCAB_PRE_TYPE_QWEN35), 2266-2268 (name L2266-2267, clean_spaces L2268); unicode.cpp:610 (custom splitter)",
+    },
+    PreSpec {
+        name: "qwen2",
+        aliases: &["deepseek-r1-qwen", "kormo", "f2llmv2"],
+        variant: QWEN2,
+        ignore_merges: false,
+        regex: r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        source: "llama-vocab.cpp:383-390 (regex, LLAMA_VOCAB_PRE_TYPE_QWEN2), 2259-2264 (names L2259-2262, clean_spaces L2264); unicode.cpp:474 (custom splitter)",
+    },
+    PreSpec {
+        name: "llama-bpe",
+        aliases: &["llama3", "llama-v3"],
+        variant: LLAMA3,
+        ignore_merges: true,
+        regex: r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        source: "llama-vocab.cpp:284-291 (regex, LLAMA_VOCAB_PRE_TYPE_LLAMA3), 2174-2176 (names), 2184 (ignore_merges), 2185 (add_bos, not used by encode); unicode.cpp:333 (custom splitter)",
+    },
+];
+
+/// The canonical names, in registry order. Shown in the error for an unknown `pre`.
+pub const SUPPORTED_PRE: &[&str] = &["qwen35", "qwen2", "llama-bpe"];
+
+/// Looks up a `tokenizer.ggml.pre` value (canonical name or alias).
+pub(crate) fn lookup(pre: &str) -> Option<&'static PreSpec> {
+    REGISTRY
+        .iter()
+        .find(|s| s.name == pre || s.aliases.contains(&pre))
+}
+
+/// Splits `text` with the pre-tokenizer named `pre` (canonical name or alias).
+///
+/// # Errors
+/// [`TokError::UnknownPre`] when `pre` is not in the registry.
+pub fn pretokenize_as<'a>(pre: &str, text: &'a str) -> Result<Vec<&'a str>, TokError> {
+    let spec = lookup(pre).ok_or_else(|| TokError::UnknownPre(pre.to_owned()))?;
+    Ok(pretok::split(spec.variant, text))
+}

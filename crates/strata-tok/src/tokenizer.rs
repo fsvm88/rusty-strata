@@ -7,14 +7,19 @@ use strata_gguf::{GgufSet, Value};
 
 use crate::alphabet::{byte_to_char, char_to_byte};
 use crate::error::{Result, TokError};
-use crate::pretok::pretokenize;
+use crate::pretok::{self, Variant};
+use crate::registry;
 
 const NONE: u32 = u32::MAX;
 const TYPE_CONTROL: i32 = 3;
 const TYPE_USER_DEFINED: i32 = 4;
 
-/// Byte-level BPE tokenizer with the `qwen35` pre-tokenizer.
+/// Byte-level BPE tokenizer with one of the registry pre-tokenizers (S02-R016: `qwen35`, `qwen2`, `llama-bpe`).
 pub struct Tokenizer {
+    /// Splitter variant of the pre-tokenizer named in the GGUF.
+    variant: Variant,
+    /// llama.cpp `ignore_merges` for this pre-tokenizer (S02-R018).
+    ignore_merges: bool,
     /// All token strings, concatenated; `offsets[i]..offsets[i+1]` is token `i`'s text.
     text: String,
     offsets: Vec<u32>,
@@ -40,16 +45,14 @@ impl Tokenizer {
     /// `merges` are `"left right"` strings in rank order; `token_types` are ggml token types (3 = CONTROL, 4 = USER_DEFINED).
     ///
     /// # Errors
-    /// Duplicate tokens, malformed merges, unknown `pre`.
+    /// Duplicate tokens, malformed merges, unknown `pre` (see [`crate::SUPPORTED_PRE`]).
     pub fn new(
         tokens: Vec<String>,
         merges: Vec<String>,
         token_types: Option<Vec<i32>>,
         pre: &str,
     ) -> Result<Self> {
-        if pre != "qwen35" {
-            return Err(TokError::UnknownPre(pre.to_owned()));
-        }
+        let spec = registry::lookup(pre).ok_or_else(|| TokError::UnknownPre(pre.to_owned()))?;
         let mut text = String::new();
         let mut offsets = Vec::with_capacity(tokens.len() + 1);
         let mut ids: HashMap<Box<str>, u32> = HashMap::with_capacity(tokens.len());
@@ -117,6 +120,8 @@ impl Tokenizer {
             }
         }
         Ok(Self {
+            variant: spec.variant,
+            ignore_merges: spec.ignore_merges,
             text,
             offsets,
             ids,
@@ -259,8 +264,20 @@ impl Tokenizer {
         &self.text[self.offsets[id as usize] as usize..self.offsets[id as usize + 1] as usize]
     }
 
+    /// The id of a pre-token whose byte-alphabet string is itself a vocabulary entry (llama.cpp `ignore_merges`).
+    fn whole_piece_id(&self, piece: &str) -> Option<u32> {
+        let mapped: String = piece.bytes().map(byte_to_char).collect();
+        self.ids.get(mapped.as_str()).copied()
+    }
+
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
-        for piece in pretokenize(text) {
+        for piece in pretok::split(self.variant, text) {
+            if self.ignore_merges
+                && let Some(id) = self.whole_piece_id(piece)
+            {
+                out.push(id);
+                continue;
+            }
             self.bpe(piece, out)?;
         }
         Ok(())

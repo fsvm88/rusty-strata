@@ -1,7 +1,7 @@
 [package]
 name = "strata-tok"
 version = "0.0.1"
-description = "Byte-level BPE tokenizer with the qwen35 pre-tokenizer (spec S02)"
+description = "Byte-level BPE tokenizer with the qwen35, qwen2 and llama-bpe pre-tokenizers (spec S02)"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

@@ -16,8 +16,8 @@ pub enum TokError {
         /// What is wrong.
         reason: &'static str,
     },
-    /// The pre-tokenizer name is not implemented.
-    #[error("unknown pre-tokenizer {0:?} (supported: qwen35)")]
+    /// The `tokenizer.ggml.pre` name is not in the registry (S02-R016); the message lists the supported names.
+    #[error("unknown pre-tokenizer {0:?} (supported: {supported})", supported = crate::SUPPORTED_PRE.join(", "))]
     UnknownPre(String),
     /// Only `gpt2` byte-level BPE is supported.
     #[error("unsupported tokenizer model {0:?} (only gpt2 byte-level BPE)")]
