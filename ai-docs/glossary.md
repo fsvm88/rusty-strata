@@ -9,3 +9,5 @@
 - **GGUF**: ggml model container format.
 - **Oracle**: upstream Strata, used as the reference implementation for conformance tests.
 - **Pack**: a downloadable set of GGUF files for one model/quant (e.g. ISTA-DASLab IQ2_XS).
+- **Routing flip**: a device top-k selection that differs from the CPU engine's exact top-k (S19-R019). Allowed only when the two selected and unselected probabilities are within the tie margin.
+- **Tie margin**: the absolute probability tolerance (1e-5 at layer level, 1e-3 when the FFN input was quantised differently) inside which a selection may differ from the CPU's (S19-R019, ADR 0010).

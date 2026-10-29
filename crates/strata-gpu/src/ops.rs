@@ -36,6 +36,11 @@ pub struct Ops<'g> {
     add: wgpu::ComputePipeline,
     silu_mul: wgpu::ComputePipeline,
     copy_pos: wgpu::ComputePipeline,
+    matvec_f32: wgpu::ComputePipeline,
+    route: wgpu::ComputePipeline,
+    expert: wgpu::ComputePipeline,
+    swiglu_quant: wgpu::ComputePipeline,
+    combine: wgpu::ComputePipeline,
 }
 
 /// Buffers of one attention call (spec S19-R007). `kc` and `vc` are the device KV cache of the layer, `sc` the score
@@ -51,6 +56,22 @@ pub struct AttnBuffers<'a> {
     pub sc: &'a wgpu::Buffer,
     /// Output `[n_head][head_dim]`.
     pub out: &'a wgpu::Buffer,
+}
+
+/// Host result of [`Ops::route_host`]: the probabilities, the selected ids (slot order) and the weights.
+pub type RouteHost = (Vec<f32>, Vec<u32>, Vec<f32>);
+
+/// Shape of one grouped expert matvec (S19-R015).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertDims {
+    /// Rows per expert (the output width).
+    pub rows: u32,
+    /// Columns per expert (the input width, a multiple of 32).
+    pub cols: u32,
+    /// Selected experts (the `ids` length).
+    pub slots: u32,
+    /// Each slot reads its own activation (down projection) rather than one shared one (gate and up).
+    pub per_slot: bool,
 }
 
 /// Shape of one attention call (spec S19-R007).
@@ -135,6 +156,31 @@ impl<'g> Ops<'g> {
                 "copy_pos",
                 include_str!("shaders/ewise.wgsl"),
                 "copy_pos",
+            ),
+            matvec_f32: pipeline(
+                gpu,
+                "matvec_f32",
+                include_str!("shaders/matvec_f32.wgsl"),
+                "main",
+            ),
+            route: pipeline(gpu, "route", include_str!("shaders/route.wgsl"), "main"),
+            expert: pipeline(
+                gpu,
+                "matvec_expert_q8",
+                &with_common(include_str!("shaders/matvec_expert_q8.wgsl")),
+                "main",
+            ),
+            swiglu_quant: pipeline(
+                gpu,
+                "swiglu_quant",
+                &with_common(include_str!("shaders/swiglu_quant.wgsl")),
+                "main",
+            ),
+            combine: pipeline(
+                gpu,
+                "moe_combine",
+                include_str!("shaders/moe_combine.wgsl"),
+                "main",
             ),
         }
     }
@@ -288,6 +334,136 @@ impl<'g> Ops<'g> {
             self.gpu,
             &self.copy_pos,
             &[(0, a), (2, o), (3, &p), (4, tok)],
+            groups_1d(n, 64),
+        )
+    }
+
+    /// f32 router or vector product `y[r] = w[r] . x` for `rows` rows of `cols` f32 values (S19-R013), summed in the
+    /// eight-lane order of `strata_gguf::vecdot::dot_f32_scalar`. `cols` must be a multiple of 8.
+    #[must_use]
+    pub fn matvec_f32(
+        &self,
+        w: &wgpu::Buffer,
+        x: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        rows: u32,
+        cols: u32,
+    ) -> Step {
+        let p = self.gpu.uniform(&[rows, cols, 0, 0]);
+        Step::new(
+            self.gpu,
+            &self.matvec_f32,
+            &[(0, w), (1, x), (2, y), (3, &p)],
+            [rows.div_ceil(8).max(1), 1, 1],
+        )
+    }
+
+    /// Router decision (S19-R014): softmax of the `n` logits into `probs`, the `k` largest into `ids` (lower index first
+    /// on equal probabilities) with their weights into `wts`, renormalised when `norm`. `k <= 16`, `k <= n`.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn route(
+        &self,
+        lg: &wgpu::Buffer,
+        probs: &wgpu::Buffer,
+        ids: &wgpu::Buffer,
+        wts: &wgpu::Buffer,
+        n: u32,
+        k: u32,
+        norm: bool,
+    ) -> Step {
+        let p = self.gpu.uniform(&[n, k, u32::from(norm), 0]);
+        Step::new(
+            self.gpu,
+            &self.route,
+            &[(0, lg), (1, probs), (2, ids), (3, wts), (4, &p)],
+            [1, 1, 1],
+        )
+    }
+
+    /// Grouped expert matvec (S19-R015): rows `r` of the Q8_0 expert stack `w` (`rows` x `cols` per expert, `n_expert`
+    /// experts) for the `slots` experts in `ids`, against the activation `qa`/`da`: one shared activation when
+    /// `per_slot` is false, slot `s`'s own (`cols / 32` blocks at `s * cols / 32`) when true. Output `y[s * rows + r]`.
+    #[must_use]
+    pub fn expert_matvec(
+        &self,
+        w: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        ids: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        dims: ExpertDims,
+    ) -> Step {
+        let blocks = dims.cols / 32;
+        let row_bytes = blocks * 34;
+        let p = self.gpu.uniform(&[
+            dims.rows,
+            blocks,
+            row_bytes,
+            if dims.per_slot { blocks } else { 0 },
+            dims.rows * row_bytes,
+            0,
+            0,
+            0,
+        ]);
+        Step::new(
+            self.gpu,
+            &self.expert,
+            &[(0, w), (1, qa), (2, da), (3, ids), (4, y), (5, &p)],
+            [dims.rows, dims.slots, 1],
+        )
+    }
+
+    /// `act = silu(g) * u` over `n` values and its Q8_0 quantisation into `qa`/`da` (S19-R016). `n` is a multiple of 32.
+    #[must_use]
+    pub fn swiglu_quant(
+        &self,
+        g: &wgpu::Buffer,
+        u: &wgpu::Buffer,
+        act: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        n: u32,
+    ) -> Step {
+        let nb = n / 32;
+        let p = self.gpu.uniform(&[nb, 0, 0, 0]);
+        Step::new(
+            self.gpu,
+            &self.swiglu_quant,
+            &[(0, g), (1, u), (2, act), (3, qa), (4, da), (5, &p)],
+            groups_1d(nb, 64),
+        )
+    }
+
+    /// Combine (S19-R017): `out = x1 + sum_s wts[s] * down[s]` in slot order, plus `sigmoid(sg[0]) * sh` when `shared`.
+    /// `sh` and `sg` are read only when `shared` (pass any buffer otherwise).
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn combine(
+        &self,
+        x1: &wgpu::Buffer,
+        down: &wgpu::Buffer,
+        wts: &wgpu::Buffer,
+        sh: &wgpu::Buffer,
+        sg: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        n: u32,
+        k: u32,
+        shared: bool,
+    ) -> Step {
+        let p = self.gpu.uniform(&[n, k, u32::from(shared), 0]);
+        Step::new(
+            self.gpu,
+            &self.combine,
+            &[
+                (0, x1),
+                (1, down),
+                (2, wts),
+                (3, sh),
+                (4, sg),
+                (5, out),
+                (6, &p),
+            ],
             groups_1d(n, 64),
         )
     }
@@ -459,6 +635,119 @@ impl<'g> Ops<'g> {
         let mut g = Graph::new();
         g.push(self.add(&ab, &bb, &o, a.len() as u32));
         self.run_read_f32(&g, &o, a.len())
+    }
+
+    /// Host runner: the f32 router product (S19-R013) of `rows` x `cols` f32 weights `w` with `x`.
+    ///
+    /// # Errors
+    /// Read-back failures.
+    pub fn matvec_f32_host(
+        &self,
+        w: &[f32],
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+    ) -> Result<Vec<f32>, GpuError> {
+        let wb = self.buf_f32(w);
+        let xb = self.buf_f32(x);
+        let y = self.buf_zero((rows * 4) as u64);
+        let mut g = Graph::new();
+        g.push(self.matvec_f32(&wb, &xb, &y, rows as u32, cols as u32));
+        self.run_read_f32(&g, &y, rows)
+    }
+
+    /// Host runner: the router decision (S19-R014) on host logits. Returns (probs, ids, wts).
+    ///
+    /// # Errors
+    /// Read-back failures.
+    pub fn route_host(&self, logits: &[f32], k: usize, norm: bool) -> Result<RouteHost, GpuError> {
+        let n = logits.len();
+        let lg = self.buf_f32(logits);
+        let probs = self.buf_zero((n * 4) as u64);
+        let ids = self.buf_zero((k * 4) as u64);
+        let wts = self.buf_zero((k * 4) as u64);
+        let mut g = Graph::new();
+        g.push(self.route(&lg, &probs, &ids, &wts, n as u32, k as u32, norm));
+        g.execute(self.gpu, None);
+        let p_host = self.gpu.download_f32(&probs, n)?;
+        let w_host = self.gpu.download_f32(&wts, k)?;
+        let ids_out: Vec<u32> = self
+            .gpu
+            .download(&ids, (k * 4) as u64)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        Ok((p_host, ids_out, w_host))
+    }
+
+    /// Host runner: the grouped expert matvec (S19-R015). `stack` holds `n_expert` Q8_0 matrices of `rows` x `cols`
+    /// (raw GGUF bytes); `x` is one shared activation (`cols` values) or `slots` activations (`slots * cols` values,
+    /// `per_slot`). Quantises `x` on the device first. Returns `slots * rows` values, slot-major.
+    ///
+    /// # Errors
+    /// Read-back failures.
+    pub fn expert_matvec_host(
+        &self,
+        stack: &[u8],
+        dims: ExpertDims,
+        ids: &[u32],
+        x: &[f32],
+    ) -> Result<Vec<f32>, GpuError> {
+        let (rows, slots) = (dims.rows as usize, dims.slots as usize);
+        let wb = self.gpu.upload(stack);
+        let xn = x.len();
+        let xb = self.buf_f32(x);
+        let qa = self.buf_zero(xn as u64);
+        let da = self.buf_zero((xn / 32 * 4) as u64);
+        let ids_buf = self
+            .gpu
+            .storage_zeroed((slots * 4).max(4) as u64, wgpu::BufferUsages::COPY_DST);
+        let id_bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.gpu.write(&ids_buf, &id_bytes);
+        let y = self.buf_zero((slots * rows * 4) as u64);
+        let mut g = Graph::new();
+        g.push(self.quantize(&xb, &qa, &da, xn as u32));
+        g.push(self.expert_matvec(&wb, &qa, &da, &ids_buf, &y, dims));
+        self.run_read_f32(&g, &y, slots * rows)
+    }
+
+    /// Host runner: the combine (S19-R017) of `slots` down outputs (`slots * n`, slot-major) with weights `wts`, the
+    /// residual `x1` and optionally a shared output `sh` with gate logit `sg`. Returns `x1 + acc`.
+    ///
+    /// # Errors
+    /// Read-back failures.
+    pub fn combine_host(
+        &self,
+        x1: &[f32],
+        down: &[f32],
+        wts: &[f32],
+        shared: Option<(&[f32], f32)>,
+    ) -> Result<Vec<f32>, GpuError> {
+        let n = x1.len();
+        let slots = wts.len();
+        let x1b = self.buf_f32(x1);
+        let db = self.buf_f32(down);
+        let wb = self.buf_f32(wts);
+        let (shb, sgb) = match shared {
+            Some((sh, sg)) => (self.buf_f32(sh), self.buf_f32(&[sg])),
+            None => (self.buf_zero(4), self.buf_zero(4)),
+        };
+        let o = self.buf_zero((n * 4) as u64);
+        let mut g = Graph::new();
+        g.push(self.combine(
+            &x1b,
+            &db,
+            &wb,
+            &shb,
+            &sgb,
+            &o,
+            n as u32,
+            slots as u32,
+            shared.is_some(),
+        ));
+        self.run_read_f32(&g, &o, n)
     }
 
     /// Host runner: elementwise `silu(g) * u`.

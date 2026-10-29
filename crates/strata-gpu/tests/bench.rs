@@ -285,3 +285,224 @@ fn bench_dense_layer() {
         median(cpu_t)
     );
 }
+
+/// The AMD card's VRAM-used counter (sysfs, `mem_info_vram_used`), if this machine has one. It counts every client of the
+/// card, so it moves with other programs (the upstream service); the per-process counter below is the one to read.
+fn vram_used_path() -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    for ent in entries.flatten() {
+        let dev = ent.path().join("device");
+        let vendor = std::fs::read_to_string(dev.join("vendor")).unwrap_or_default();
+        let used = dev.join("mem_info_vram_used");
+        if vendor.trim() == "0x1002" && used.exists() {
+            return Some(used);
+        }
+    }
+    None
+}
+
+fn read_bytes(path: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// VRAM held by this process's amdgpu DRM clients (`drm-memory-vram` in `/proc/self/fdinfo`), in bytes. Unlike the
+/// card-wide sysfs counter it excludes other programs (the upstream service); it counts what wgpu has allocated, staging
+/// included, until that staging is released (S19-R020).
+fn my_vram_bytes() -> u64 {
+    let mut total = 0u64;
+    let Ok(dir) = std::fs::read_dir("/proc/self/fdinfo") else {
+        return 0;
+    };
+    for ent in dir.flatten() {
+        let Ok(text) = std::fs::read_to_string(ent.path()) else {
+            continue;
+        };
+        if !text.contains("drm-driver:\tamdgpu") {
+            continue;
+        }
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("drm-memory-vram:") {
+                let kib: u64 = rest
+                    .trim()
+                    .trim_end_matches(" KiB")
+                    .trim()
+                    .parse()
+                    .unwrap_or(0);
+                total += kib * 1024;
+            }
+        }
+    }
+    total
+}
+
+/// MoE layer on the device against the CPU engine (spec S19 G2 timing). Shape: 2048 hidden, 16 query heads, 2 KV heads,
+/// head dim 128, 128 experts of width 512, top-8, F32 router. Three layers, rotated token by token, 439 MB of Q8_0 weights
+/// each. A token reads 26.7 MB of experts, 1.05 MB of router and 9.4 MB of attention, about 37 MB. Between two reads of a
+/// layer's attention, the other two layers' tokens go by (about 74 MB), and that layer's own router and experts (about
+/// 28 MB): about 102 MB of distinct traffic, past the 64 MB last-level cache. Under random routing consecutive tokens share
+/// about 0.5 of their 8 experts, so most expert bytes are cold; real routing is skewed toward hot experts, which is cheaper
+/// again. Times are medians over 60 measured tokens after two warm-up tokens per layer. The wall time is
+/// encode+submit+wait+readback of the whole token. The GPU pass time is measured by re-running the token's graph right
+/// after it, so its weights are warm (an optimistic bound). The CPU layer is `MoeCpu::chain` (attention and the engine's
+/// routed MoE); the CPU MoE alone is `moe_engine` on a random FFN input. An earlier run with three layers under wgpu's
+/// default memory hint, before the fixes in S19-R020, measured card-wide VRAM 3.7 GB above baseline (over the budget).
+// covers S19-R020
+#[test]
+#[ignore = "measurement, run with --ignored --nocapture"]
+fn bench_moe_layer() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use common::moe_ref::{MoeCpu, Owned, RouterMode};
+    use strata_gpu::{LayerShape, MoeLayer, MoeShape, Ops, RouterType};
+
+    let Some(gpu) = gpu_or_skip("bench_moe_layer") else {
+        return;
+    };
+    let info = gpu.info();
+    println!(
+        "adapter: {} | driver: {} | backend: {:?} | timestamps: {} | max storage binding {} MB",
+        info.name,
+        info.driver,
+        info.backend,
+        gpu.timestamps(),
+        gpu.max_storage_binding() >> 20
+    );
+    println!("cpu threads: {}", rayon::current_num_threads());
+
+    // Layers rotated per token (S19-R020). Each layer's expert stacks are 3 x 142.6 MB; the rotation distance is what
+    // keeps a token's reads out of the 64 MB last-level cache: the two other layers' tokens (about 37 MB each) go by first.
+    const LAYERS: usize = 3;
+    const WARM: usize = 2 * LAYERS;
+    const TOKENS: usize = 60;
+    let s = MoeShape {
+        layer: LayerShape {
+            n_embd: 2048,
+            n_head: 16,
+            n_kv_head: 2,
+            head_dim: 128,
+            ffn: 512,
+            max_ctx: 64,
+            eps: 1e-6,
+            rope_base: 1_000_000.0,
+        },
+        n_expert: 128,
+        n_used: 8,
+        norm: true,
+        shared_ffn: 0,
+        router: RouterType::F32,
+    };
+    let vram = vram_used_path();
+    let base = vram.as_deref().and_then(read_bytes).unwrap_or(0);
+    let my_base = my_vram_bytes();
+    let stop = Arc::new(AtomicBool::new(false));
+    let peak = Arc::new(AtomicU64::new(base));
+    let my_peak = Arc::new(AtomicU64::new(my_base));
+    let sampler = {
+        let (stop, peak, my_peak) = (stop.clone(), peak.clone(), my_peak.clone());
+        let path = vram.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if let Some(v) = path.as_deref().and_then(read_bytes) {
+                    peak.fetch_max(v, Ordering::Relaxed);
+                }
+                my_peak.fetch_max(my_vram_bytes(), Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        })
+    };
+
+    let mut rng = Rng::new(950);
+    let owned: Vec<Owned> = (0..LAYERS)
+        .map(|_| Owned::random(&mut rng, &s, RouterMode::Random))
+        .collect();
+    let ops = Ops::new(&gpu);
+    let mut devs: Vec<MoeLayer> = Vec::with_capacity(LAYERS);
+    for o in &owned {
+        devs.push(MoeLayer::new(&ops, s, &o.view()).expect("device layer"));
+        gpu.wait().expect("wait");
+    }
+    let after_upload = my_vram_bytes();
+    let weight_mb: f64 = devs.iter().map(|d| d.weight_bytes() as f64).sum::<f64>() / 1e6;
+    println!(
+        "device: {} dispatches per token; {LAYERS} layers, weights {:.1} MB per layer ({:.0} MB total); KV {:.2} MB per layer at 64 cells",
+        devs[0].dispatches(),
+        devs[0].weight_bytes() as f64 / 1e6,
+        weight_mb,
+        devs[0].kv_bytes() as f64 / 1e6
+    );
+    let mut cpus: Vec<MoeCpu> = owned.iter().map(|o| MoeCpu::new(s, o.view())).collect();
+
+    let (mut dev_wall, mut dev_gpu, mut cpu_layer, mut cpu_moe) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for t in 0..WARM + TOKENS {
+        let l = t % LAYERS;
+        let pos = t / LAYERS;
+        let x = common::unit_vec(&mut rng, s.layer.n_embd);
+        let t0 = Instant::now();
+        devs[l].forward(&gpu, &x).expect("forward");
+        let dt = t0.elapsed().as_secs_f64() * 1e6;
+        let gns = devs[l].time_last_token(&gpu).expect("timed rerun");
+        let t1 = Instant::now();
+        cpus[l].chain(&x, pos as u32, None);
+        let ct = t1.elapsed().as_secs_f64() * 1e6;
+        let h2 = common::unit_vec(&mut rng, s.layer.n_embd);
+        let t2 = Instant::now();
+        cpus[l].moe_engine(&h2);
+        let mt = t2.elapsed().as_secs_f64() * 1e6;
+        if t >= WARM {
+            dev_wall.push(dt);
+            cpu_layer.push(ct);
+            cpu_moe.push(mt);
+            if let Some(ns) = gns {
+                dev_gpu.push(ns / 1e3);
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    sampler.join().expect("sampler");
+    let peak_bytes = peak.load(Ordering::Relaxed);
+    let my_peak_bytes = my_peak.load(Ordering::Relaxed);
+    let my_after = my_vram_bytes();
+    println!(
+        "device layer, encode+submit+wait+readback (median of {}): {:.0} us per token",
+        dev_wall.len(),
+        median(dev_wall)
+    );
+    println!(
+        "device layer, GPU pass time, weights warm because the graph is re-run right after the token (median of {}): {:.0} us per token",
+        dev_gpu.len(),
+        median(dev_gpu)
+    );
+    println!(
+        "cpu layer, MoeCpu::chain (attention + engine routed MoE, rayon pool; median of {}): {:.0} us per token",
+        cpu_layer.len(),
+        median(cpu_layer)
+    );
+    println!(
+        "cpu MoE alone, engine moe_forward_routed_with on a random FFN input (median of {}): {:.0} us per token",
+        cpu_moe.len(),
+        median(cpu_moe)
+    );
+    let mb = |b: u64| b as f64 / 1e6;
+    println!(
+        "VRAM, this process (drm-memory-vram): before the layers {:.0} MB, after upload {:.0} MB, peak during upload and run {:.0} MB, after the run {:.0} MB; budget 1.5 GiB = 1610 MB",
+        mb(my_base),
+        mb(after_upload),
+        mb(my_peak_bytes),
+        mb(my_after)
+    );
+    if vram.is_some() {
+        println!(
+            "VRAM, whole card (sysfs, includes the upstream service and drifts with it): baseline {:.0} MB, after upload {:.0} MB, peak {:.0} MB",
+            mb(base),
+            mb(after_upload_card(&vram)),
+            mb(peak_bytes)
+        );
+    }
+}
+
+/// The card-wide counter right now, for the report (0 without the counter).
+fn after_upload_card(vram: &Option<std::path::PathBuf>) -> u64 {
+    vram.as_deref().and_then(read_bytes).unwrap_or(0)
+}

@@ -4,6 +4,8 @@
 //! - [`DeviceMatrix`]: quantised matrix-vector product, Q8_0 weights with f32 activations, and IQ2_S weights with Q8_K
 //!   activations (the integer scheme of `strata_gguf::vecdot`). Spike kernels, one call per submission.
 //! - [`GdnStep`]: the gated delta-net recurrence step (`strata_engine::deltanet::delta_step`), state kept on the device.
+//! - [`MoeLayer`] (spec S19, G2): one MoE layer on the device (router, softmax and top-k, grouped expert matvecs with
+//!   device-side expert ids, SwiGLU, weighted combine, optional shared expert), in the same single-submission graph.
 //! - [`Ops`] and [`DenseLayer`] (spec S19, G1): a device graph of one token's work, one submission and one readback per
 //!   token. Q8_0 weights, device-side Q8_0 activation quantisation (S11-R002 contract), RMS norm, NEOX rope, a
 //!   device-resident f32 KV cache, single-token GQA attention, and one dense layer. Tested against the CPU engine's
@@ -12,16 +14,21 @@
 //! Host code only; no `unsafe`. Creating a [`Gpu`] is the only thing that touches a GPU. [`Gpu::new`] returns
 //! `Ok(None)` when no Vulkan adapter exists, so callers can skip.
 
+mod attn;
 mod gdn;
 mod gpu;
 mod graph;
 mod layer;
 mod matvec;
+mod moe_layer;
 mod ops;
 
 pub use gdn::GdnStep;
 pub use gpu::{Gpu, GpuError, f32_bytes};
 pub use graph::{Graph, Step, Timer};
-pub use layer::{DenseLayer, LayerShape, LayerWeights};
+pub use layer::{DenseLayer, LayerShape, LayerTrace, LayerWeights};
 pub use matvec::{Call, DeviceMatrix, MatvecKernels, Weights, batch_wall_ns, gpu_spans_ns};
-pub use ops::{AttnBuffers, AttnDims, Ops, rope_table};
+pub use moe_layer::{
+    MoeLayer, MoeLayerTrace, MoeLayerWeights, MoeShape, RouterType, SharedWeights,
+};
+pub use ops::{AttnBuffers, AttnDims, ExpertDims, Ops, rope_table};

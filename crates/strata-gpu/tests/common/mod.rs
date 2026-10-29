@@ -2,6 +2,7 @@
 #![allow(dead_code, missing_docs)]
 
 pub mod layer_ref;
+pub mod moe_ref;
 
 use strata_gpu::Gpu;
 

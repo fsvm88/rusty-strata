@@ -26,6 +26,9 @@ impl std::fmt::Display for GpuError {
 
 impl std::error::Error for GpuError {}
 
+/// Bytes per `write_buffer` in [`Gpu::upload`] (a multiple of 4): bounds the staging that wgpu holds until a flush.
+const UPLOAD_CHUNK: usize = 16 << 20;
+
 /// An open device and queue.
 pub struct Gpu {
     device: wgpu::Device,
@@ -68,6 +71,9 @@ impl Gpu {
                 .request_device(&wgpu::DeviceDescriptor {
                     required_features,
                     required_limits: adapter.limits(),
+                    // Favour memory use: with the default (`Performance`) hint wgpu sub-allocates in power-of-two blocks,
+                    // so a 142.6 MB buffer was charged 256 MiB; `MemoryUsage` charges it 136 MiB (S19-R020).
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
                     ..Default::default()
                 })
                 .await
@@ -93,6 +99,12 @@ impl Gpu {
         self.timestamps
     }
 
+    /// Largest storage buffer binding this device allows, in bytes (the limit the adapter reports, requested as is).
+    #[must_use]
+    pub fn max_storage_binding(&self) -> u64 {
+        self.device.limits().max_storage_buffer_binding_size
+    }
+
     /// Nanoseconds per timestamp tick.
     #[must_use]
     pub fn timestamp_period_ns(&self) -> f32 {
@@ -104,7 +116,9 @@ impl Gpu {
     }
 
     /// Uploads `bytes` into a new storage buffer, padded to a multiple of 4 and with 8 trailing zero bytes, so that
-    /// unaligned word reads at the end of the data stay in bounds.
+    /// unaligned word reads at the end of the data stay in bounds. The data goes in chunks of [`UPLOAD_CHUNK`] bytes,
+    /// each followed by an empty submission: wgpu keeps a staging copy of every `write_buffer` allocated until the next
+    /// real submission, so an unflushed upload of a large stack doubles the device memory peak (S19-R020).
     #[must_use]
     pub fn upload(&self, bytes: &[u8]) -> wgpu::Buffer {
         let mut data = bytes.to_vec();
@@ -117,7 +131,11 @@ impl Gpu {
                 | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&buf, 0, &data);
+        for (i, chunk) in data.chunks(UPLOAD_CHUNK).enumerate() {
+            self.queue
+                .write_buffer(&buf, (i * UPLOAD_CHUNK) as u64, chunk);
+            self.queue.submit(std::iter::empty::<wgpu::CommandBuffer>());
+        }
         buf
     }
 
