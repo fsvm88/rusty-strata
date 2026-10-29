@@ -273,6 +273,7 @@ impl GgufFile {
     ///
     /// # Errors
     /// I/O and format errors; see [`GgufError`].
+    #[allow(unsafe_code)] // the memory map; see the SAFETY comment inside
     pub fn open(path: &Path) -> Result<Self> {
         let io = |source| GgufError::Io {
             path: path.to_path_buf(),

@@ -11,7 +11,8 @@ use crate::attention::{AttnShape, KvCache, KvFormat, attend};
 use crate::deltanet::{LinearShape, conv_step, delta_step};
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, NoTrace, Tracer, experts, f32_tensor, key_f, key_u, matrix,
+    LayerState, ModelError, NoTrace, Tracer, ensure_finite, experts, f32_tensor, key_f, key_u,
+    matrix,
 };
 use crate::moe::{MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::{rms_norm_weighted, sigmoid, silu, softplus};
@@ -691,10 +692,12 @@ impl<'a> Qwen4Exp<'a> {
                 }
                 _ => unreachable!("state kind always matches the layer kind"),
             }
+            ensure_finite(&mixed, il, "mixer output")?;
             self.hc_combine(&mut res, &mixed, &inject);
             let (cur, inject) = self.hc_mix(&layer.hc_ffn, &res);
             let mut ffn = vec![0f32; e];
             moe_forward(&layer.moe, &cur, hp.n_expert_used, &mut ffn, &mut |_, _| {});
+            ensure_finite(&ffn, il, "expert output")?;
             tr.trace(&sfx("ffn_out"), &ffn);
             self.hc_combine(&mut res, &ffn, &inject);
             tr.trace(&sfx("l_last"), &res);
@@ -703,6 +706,7 @@ impl<'a> Qwen4Exp<'a> {
         tr.trace("result_norm", &fin);
         let mut logits = vec![0f32; hp.n_vocab];
         self.output.matvec(&fin, &mut logits);
+        ensure_finite(&logits, hp.n_layer, "logits")?;
         tr.trace("result_output", &logits);
         st.pos += 1;
         if let Some(p) = &hp.ple {
@@ -931,6 +935,7 @@ impl<'a> Qwen4Exp<'a> {
                 }
                 _ => unreachable!("state kind always matches the layer kind"),
             }
+            ensure_finite(&mixed, il, "mixer output")?;
             for ti in 0..t {
                 self.hc_combine(
                     &mut res[ti * dh..(ti + 1) * dh],
@@ -946,6 +951,7 @@ impl<'a> Qwen4Exp<'a> {
             }
             let mut ffn = vec![0f32; t * e];
             moe_forward_batch(&layer.moe, &cur, t, hp.n_expert_used, &mut ffn);
+            ensure_finite(&ffn, il, "expert output")?;
             for ti in 0..t {
                 self.hc_combine(
                     &mut res[ti * dh..(ti + 1) * dh],
@@ -966,6 +972,7 @@ impl<'a> Qwen4Exp<'a> {
         } else {
             self.output.matmul(&fin, rows, &mut logits);
         }
+        ensure_finite(&logits, hp.n_layer, "logits")?;
         st.pos += t as u32;
         st.prev = prev;
         Ok(logits)

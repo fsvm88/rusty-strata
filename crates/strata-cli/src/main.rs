@@ -519,6 +519,7 @@ fn generate(
     Ok(())
 }
 
+#[allow(unsafe_code)] // pre_exec(setsid) for the detached server; see the SAFETY comment inside
 fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     use strata_cli::launch::{
         Access, Decision, Wanted, decide, default_state_dir, health_ok, mask_key, resolve_network,

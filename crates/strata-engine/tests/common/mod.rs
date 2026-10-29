@@ -36,6 +36,15 @@ fn q8_bytes(r: &mut Rng, n_elems: usize) -> Vec<u8> {
 }
 
 pub fn tiny_model_bytes(seed: u64, quantised: bool) -> Vec<u8> {
+    tiny_model_impl(seed, quantised, None)
+}
+
+/// As [`tiny_model_bytes`] with a NaN planted in the first value of the (f32) tensor `poison`.
+pub fn tiny_model_poisoned(seed: u64, poison: &str) -> Vec<u8> {
+    tiny_model_impl(seed, false, Some(poison))
+}
+
+fn tiny_model_impl(seed: u64, quantised: bool, poison: Option<&str>) -> Vec<u8> {
     let mut r = Rng(seed | 1);
     let kv = |k: &str, v: Value| (k.to_owned(), v);
     let mut meta = vec![
@@ -69,11 +78,14 @@ pub fn tiny_model_bytes(seed: u64, quantised: bool) -> Vec<u8> {
     let mut ts: Vec<TensorSpec> = Vec::new();
     let mut add = |name: String, dims: &[u64], big: bool, r: &mut Rng, scale: f32, offset: f32| {
         let n: usize = dims.iter().product::<u64>() as usize;
-        let (ty, data) = if big && quantised {
+        let (ty, mut data) = if big && quantised {
             (GgmlType::Q8_0, q8_bytes(r, n))
         } else {
             (GgmlType::F32, f32_bytes(r, n, scale, offset))
         };
+        if poison == Some(name.as_str()) {
+            data[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        }
         ts.push(TensorSpec {
             name,
             dims: dims.to_vec(),
@@ -201,6 +213,15 @@ pub fn tiny_qwen4_bytes(seed: u64) -> Vec<u8> {
 
 /// As [`tiny_qwen4_bytes`], with `extra` metadata keys added or replacing the defaults.
 pub fn tiny_qwen4_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
+    tiny_qwen4_impl(seed, extra, None)
+}
+
+/// A tiny qwen4exp model with a NaN planted in the first value of the tensor `poison`.
+pub fn tiny_qwen4_poisoned(seed: u64, poison: &str) -> Vec<u8> {
+    tiny_qwen4_impl(seed, &[], Some(poison))
+}
+
+fn tiny_qwen4_impl(seed: u64, extra: &[(&str, Value)], poison: Option<&str>) -> Vec<u8> {
     let mut r = Rng(seed | 1);
     let (hc, rank) = (2u64, 8u64);
     let dh = hc * E as u64;
@@ -238,11 +259,15 @@ pub fn tiny_qwen4_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
     let mut ts: Vec<TensorSpec> = Vec::new();
     let mut add = |name: String, dims: &[u64], r: &mut Rng, scale: f32, offset: f32| {
         let n: usize = dims.iter().product::<u64>() as usize;
+        let mut data = f32_bytes(r, n, scale, offset);
+        if poison == Some(name.as_str()) {
+            data[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        }
         ts.push(TensorSpec {
             name,
             dims: dims.to_vec(),
             ty: GgmlType::F32,
-            data: f32_bytes(r, n, scale, offset),
+            data,
         });
     };
     let e = E as u64;

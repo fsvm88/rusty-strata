@@ -1,0 +1,8 @@
+# Files that may contain `#[allow(unsafe_code)]` (spec S11-R011). Every `unsafe` in them needs a `SAFETY:` comment.
+# Adding a line here is a review decision: say in the commit message why safe Rust cannot do it.
+crates/strata-gguf/src/file.rs          mmap of the model file
+crates/strata-server/src/cpu.rs         weights borrow the mapping owned next to them (drop order documented)
+crates/strata-cli/src/runstate.rs       kill(2) on a validated pid
+crates/strata-cli/src/download.rs       statvfs(3), flock(2)
+crates/strata-cli/src/main.rs           pre_exec(setsid) to detach the launched server
+crates/strata-cli/tests/download.rs     flock(2) in a test

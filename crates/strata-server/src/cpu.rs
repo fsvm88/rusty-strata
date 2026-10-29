@@ -129,6 +129,7 @@ struct Loaded {
 }
 
 impl Loaded {
+    #[allow(unsafe_code)] // the self-referential mapping; see the SAFETY comment inside
     fn open(path: &Path) -> Result<Self, LoadError> {
         let set = Box::new(GgufSet::open(path)?);
         // a cut-short file would crash the process (SIGBUS) mid-generation: refuse it here (spec S16-R005)

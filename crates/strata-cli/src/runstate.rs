@@ -158,6 +158,7 @@ pub fn read_all(dir: &Path, alive: &dyn Fn(u32) -> bool) -> Vec<RunState> {
 ///
 /// # Errors
 /// I/O errors removing state.
+#[allow(unsafe_code)] // kill(2); see the SAFETY comments inside
 pub fn stop(dir: &Path, port: Option<u16>, timeout: Duration) -> std::io::Result<Vec<u16>> {
     let mut stopped = Vec::new();
     for s in read_all(dir, &is_alive)

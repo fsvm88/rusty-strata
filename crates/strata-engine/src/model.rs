@@ -47,6 +47,25 @@ pub enum ModelError {
     /// A chunk with no tokens.
     #[error("cannot run an empty chunk")]
     EmptyBatch,
+    /// A NaN or infinity appeared in the activations (spec S11-R012): the weights or the input are broken.
+    #[error(
+        "non-finite value in the {what} of layer {layer}; the model produced garbage and the request was stopped"
+    )]
+    NonFinite {
+        /// Layer index (the number of layers for the final logits).
+        layer: usize,
+        /// Which activation.
+        what: &'static str,
+    },
+}
+
+/// Fails with [`ModelError::NonFinite`] if `x` holds a NaN or infinity. One pass over a few thousand floats per layer.
+pub(crate) fn ensure_finite(x: &[f32], layer: usize, what: &'static str) -> Result<(), ModelError> {
+    if x.iter().all(|v| v.is_finite()) {
+        Ok(())
+    } else {
+        Err(ModelError::NonFinite { layer, what })
+    }
 }
 
 /// Receives named intermediate activations (names follow llama.cpp's graph callbacks, suffixed `-<layer>`).
@@ -652,11 +671,13 @@ impl<'a> Qwen35Moe<'a> {
             for (m, &r) in mixed.iter_mut().zip(&x) {
                 *m += r;
             }
+            ensure_finite(&mixed, il, "attention output")?;
             for (c, mi) in cur.chunks_mut(e).zip(mixed.chunks(e)) {
                 rms_norm_weighted(mi, &layer.post_norm, hp.eps, c);
             }
             let mut ffn = vec![0f32; t * e];
             moe_forward_batch(&layer.moe, &cur, t, hp.n_expert_used, &mut ffn);
+            ensure_finite(&ffn, il, "expert output")?;
             for ((xo, &f), &r) in x.iter_mut().zip(&ffn).zip(&mixed) {
                 *xo = f + r;
             }
@@ -673,6 +694,7 @@ impl<'a> Qwen35Moe<'a> {
         } else {
             self.output.matmul(&normed, rows, &mut logits);
         }
+        ensure_finite(&logits, hp.n_layer, "logits")?;
         st.pos += t as u32;
         Ok(logits)
     }
@@ -846,12 +868,14 @@ impl<'a> Qwen35Moe<'a> {
                 *m += r;
             }
             tr.trace(&sfx("attn_residual"), &mixed);
+            ensure_finite(&mixed, il, "attention output")?;
             rms_norm_weighted(&mixed, &layer.post_norm, hp.eps, &mut cur);
             tr.trace(&sfx("attn_post_norm"), &cur);
             moe_forward(&layer.moe, &cur, hp.n_expert_used, &mut tmp, &mut |n, d| {
                 tr.trace(&format!("{n}-{il}"), d)
             });
             tr.trace(&sfx("ffn_out"), &tmp);
+            ensure_finite(&tmp, il, "expert output")?;
             for ((xo, &f), &r) in x.iter_mut().zip(&tmp).zip(&mixed) {
                 *xo = f + r;
             }
@@ -861,6 +885,7 @@ impl<'a> Qwen35Moe<'a> {
         tr.trace("result_norm", &cur);
         let mut logits = vec![0f32; hp.n_vocab];
         self.output.matvec(&cur, &mut logits);
+        ensure_finite(&logits, hp.n_layer, "logits")?;
         tr.trace("result_output", &logits);
         st.pos += 1;
         Ok(logits)

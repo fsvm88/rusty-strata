@@ -262,6 +262,7 @@ fn unsafe_requests_are_refused_before_any_network_use() {
 
 // covers S16-R004
 #[test]
+#[allow(unsafe_code)] // flock(2) on a descriptor this test owns
 fn space_server_errors_and_concurrent_writers_are_reported() {
     let d = data();
     let s = serve(d.clone(), Behaviour::default());

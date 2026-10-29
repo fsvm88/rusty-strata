@@ -108,6 +108,7 @@ fn check_name(name: &str) -> Result<(), DownloadError> {
     Ok(())
 }
 
+#[allow(unsafe_code)] // statvfs(3); see the SAFETY comments inside
 fn free_space(dir: &Path) -> std::io::Result<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes())
@@ -122,6 +123,7 @@ fn free_space(dir: &Path) -> std::io::Result<u64> {
     Ok(u64::from(st.f_bavail).saturating_mul(u64::from(st.f_frsize)))
 }
 
+#[allow(unsafe_code)] // flock(2); see the SAFETY comment inside
 fn lock(f: &File) -> bool {
     // SAFETY: the descriptor is valid for the life of `f`; flock has no memory effects.
     unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
