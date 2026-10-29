@@ -49,7 +49,7 @@ enum Cmd {
         /// the prompt.
         #[arg(long)]
         lookup_draft: Option<usize>,
-        /// KV cache precision: f32 (default), f16 or int8 (a quarter of the memory; changes numerics slightly).
+        /// KV cache precision: f32 (default), f16, int8, q4_0 or k8v4 (smaller cache, slightly different numerics).
         #[arg(long)]
         kv: Option<String>,
         /// Override a config setting for this run, e.g. `--set server.port=9000` (repeatable; not saved, and the

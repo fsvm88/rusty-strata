@@ -12,6 +12,10 @@ pub enum KvFormat {
     F16,
     /// Signed 8 bits with one f32 scale per head row (about 1.03 bytes per value at head size 128).
     Int8,
+    /// Signed 4 bits (two per byte) with one f32 scale per head row (about 0.53 bytes per value at head size 128).
+    Q4,
+    /// Keys as [`Self::Int8`], values as [`Self::Q4`]: keys steer which cells matter, so they keep more bits.
+    K8V4,
 }
 
 impl KvFormat {
@@ -24,8 +28,10 @@ impl KvFormat {
             "f32" | "fp32" => Ok(Self::F32),
             "f16" | "fp16" => Ok(Self::F16),
             "int8" | "q8_0" | "q8" => Ok(Self::Int8),
+            "q4" | "q4_0" => Ok(Self::Q4),
+            "k8v4" => Ok(Self::K8V4),
             _ => Err(format!(
-                "unknown KV format {name:?}; choose f32, f16 or int8"
+                "unknown KV format {name:?}; choose f32, f16, int8, q4_0 or k8v4"
             )),
         }
     }
@@ -45,6 +51,15 @@ pub enum KvStore {
         /// One scale per row.
         scales: Vec<f32>,
     },
+    /// Quantised 4-bit values (offset binary, two per byte, each row padded to whole bytes), one scale per row.
+    Q4 {
+        /// Packed values.
+        q: Vec<u8>,
+        /// One scale per row.
+        scales: Vec<f32>,
+        /// Values per row (0 until the first push).
+        row_len: usize,
+    },
 }
 
 impl Default for KvStore {
@@ -60,10 +75,24 @@ impl KvStore {
         match format {
             KvFormat::F32 => Self::F32(Vec::new()),
             KvFormat::F16 => Self::F16(Vec::new()),
-            KvFormat::Int8 => Self::Int8 {
+            KvFormat::Int8 | KvFormat::K8V4 => Self::Int8 {
                 q: Vec::new(),
                 scales: Vec::new(),
             },
+            KvFormat::Q4 => Self::Q4 {
+                q: Vec::new(),
+                scales: Vec::new(),
+                row_len: 0,
+            },
+        }
+    }
+
+    /// An empty store for the values side of a cache of `format` (only `K8V4` differs from the keys).
+    #[must_use]
+    pub fn new_values(format: KvFormat) -> Self {
+        match format {
+            KvFormat::K8V4 => Self::new(KvFormat::Q4),
+            other => Self::new(other),
         }
     }
 
@@ -74,6 +103,9 @@ impl KvStore {
             Self::F32(v) => v.len(),
             Self::F16(v) => v.len(),
             Self::Int8 { q, .. } => q.len(),
+            Self::Q4 {
+                scales, row_len, ..
+            } => scales.len() * row_len,
         }
     }
 
@@ -90,6 +122,7 @@ impl KvStore {
             Self::F32(v) => v.len() * 4,
             Self::F16(v) => v.len() * 2,
             Self::Int8 { q, scales } => q.len() + scales.len() * 4,
+            Self::Q4 { q, scales, .. } => q.len() + scales.len() * 4,
         }
     }
 
@@ -110,6 +143,26 @@ impl KvStore {
                     );
                 }
             }
+            Self::Q4 {
+                q,
+                scales,
+                row_len: stored,
+            } => {
+                *stored = row_len;
+                for row in x.chunks(row_len) {
+                    let max = row.iter().fold(0f32, |m, &f| m.max(f.abs()));
+                    let scale = max / 7.0;
+                    let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                    scales.push(scale);
+                    // offset binary: -7..=7 are stored as 1..=15 (8 is zero)
+                    let nib = |f: f32| ((f * inv).round().clamp(-7.0, 7.0) as i32 + 8) as u8;
+                    for pair in row.chunks(2) {
+                        let lo = nib(pair[0]);
+                        let hi = pair.get(1).map_or(8, |&f| nib(f));
+                        q.push(lo | (hi << 4));
+                    }
+                }
+            }
         }
     }
 
@@ -126,6 +179,16 @@ impl KvStore {
                     let row_len = q.len() / scales.len();
                     q.truncate(n);
                     scales.truncate(n / row_len);
+                }
+            }
+            Self::Q4 { q, scales, row_len } => {
+                if n == 0 || *row_len == 0 {
+                    q.clear();
+                    scales.clear();
+                } else {
+                    let rows = n / *row_len;
+                    q.truncate(rows * row_len.div_ceil(2));
+                    scales.truncate(rows);
                 }
             }
         }
@@ -146,6 +209,16 @@ impl KvStore {
                     *o = f32::from(q[at]) * scales[at / row_len];
                 }
             }
+            Self::Q4 { q, scales, .. } => {
+                let row_bytes = row_len.div_ceil(2);
+                for (i, o) in out.iter_mut().enumerate() {
+                    let at = start + i;
+                    let (row, col) = (at / row_len, at % row_len);
+                    let byte = q[row * row_bytes + col / 2];
+                    let nib = if col % 2 == 0 { byte & 15 } else { byte >> 4 };
+                    *o = (f32::from(nib) - 8.0) * scales[row];
+                }
+            }
         }
     }
 
@@ -154,6 +227,7 @@ impl KvStore {
     pub fn to_f32(&self) -> Vec<f32> {
         let row_len = match self {
             Self::Int8 { q, scales } if !scales.is_empty() => q.len() / scales.len(),
+            Self::Q4 { row_len, .. } => (*row_len).max(1),
             _ => 1,
         };
         let mut out = vec![0f32; self.len()];
@@ -165,6 +239,14 @@ impl KvStore {
     #[must_use]
     pub fn from_f32(format: KvFormat, x: &[f32], row_len: usize) -> Self {
         let mut s = Self::new(format);
+        s.push(x, row_len);
+        s
+    }
+
+    /// As [`Self::from_f32`] for the values side.
+    #[must_use]
+    pub fn values_from_f32(format: KvFormat, x: &[f32], row_len: usize) -> Self {
+        let mut s = Self::new_values(format);
         s.push(x, row_len);
         s
     }
@@ -188,7 +270,7 @@ impl KvCache {
         Self {
             format,
             k: KvStore::new(format),
-            v: KvStore::new(format),
+            v: KvStore::new_values(format),
         }
     }
 

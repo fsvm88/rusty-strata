@@ -107,6 +107,8 @@ fn layers_to(w: &mut W, layers: &[LayerState]) {
                     KvFormat::F32 => 0,
                     KvFormat::F16 => 1,
                     KvFormat::Int8 => 2,
+                    KvFormat::Q4 => 3,
+                    KvFormat::K8V4 => 4,
                 });
                 // always stored as f32: lossless for every format, and the file does not depend on the layout
                 w.f32s(&k.k.to_f32());
@@ -130,13 +132,15 @@ fn layers_from(r: &mut R, row_len: usize) -> Result<Vec<LayerState>, SlotError> 
                     0 => KvFormat::F32,
                     1 => KvFormat::F16,
                     2 => KvFormat::Int8,
+                    3 => KvFormat::Q4,
+                    4 => KvFormat::K8V4,
                     f => return Err(SlotError::Damaged(format!("unknown KV format {f}"))),
                 };
                 let (k, v) = (r.f32s()?, r.f32s()?);
                 KvCache {
                     format,
                     k: KvStore::from_f32(format, &k, row_len),
-                    v: KvStore::from_f32(format, &v, row_len),
+                    v: KvStore::values_from_f32(format, &v, row_len),
                 }
                 .into_layer()
             }

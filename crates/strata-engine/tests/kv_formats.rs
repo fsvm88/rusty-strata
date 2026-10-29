@@ -55,9 +55,43 @@ fn stores_round_trip_within_their_error_bounds() {
             );
         }
     }
+    let (s4, o4) = read(KvFormat::Q4);
+    assert_eq!(
+        s4.bytes(),
+        rows * hd / 2 + rows * 4,
+        "q4 packs two values per byte"
+    );
+    for (row, back) in x.chunks(hd).zip(o4.chunks(hd)) {
+        let max = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+        for (a, b) in row.iter().zip(back) {
+            assert!(
+                (a - b).abs() <= max / 14.0 * 1.001,
+                "q4 error is at most half a step"
+            );
+        }
+    }
+    // an odd row length still packs and reads back
+    let odd = KvStore::from_f32(KvFormat::Q4, &x[..21], 7);
+    let mut back = vec![0f32; 21];
+    odd.read(0, &mut back, 7);
+    for (a, b) in x[..21].iter().zip(&back) {
+        assert!((a - b).abs() <= 6.0 / 14.0 * 1.01);
+    }
     // an all-zero row stays zero
-    let z = KvStore::from_f32(KvFormat::Int8, &vec![0.0; hd], hd);
-    assert!(z.to_f32().iter().all(|v| *v == 0.0));
+    for fmt in [KvFormat::Int8, KvFormat::Q4] {
+        let z = KvStore::from_f32(fmt, &vec![0.0; hd], hd);
+        assert!(z.to_f32().iter().all(|v| *v == 0.0), "{fmt:?}");
+    }
+    // truncation keeps whole rows and the rest reads the same
+    for fmt in [KvFormat::Int8, KvFormat::Q4] {
+        let mut t = KvStore::from_f32(fmt, &x, hd);
+        let before = t.to_f32();
+        t.truncate(3 * hd);
+        assert_eq!(t.len(), 3 * hd, "{fmt:?}");
+        assert_eq!(bits(&t.to_f32()), bits(&before[..3 * hd]), "{fmt:?}");
+        t.truncate(0);
+        assert!(t.is_empty());
+    }
     // a partial read starts where asked
     let mut part = vec![0f32; hd];
     s8.read(2 * hd, &mut part, hd);
@@ -83,6 +117,8 @@ fn compact_formats_shrink_the_state_and_stay_close() {
     let (l32, s32) = run(KvFormat::F32);
     let (l16, s16) = run(KvFormat::F16);
     let (l8, s8) = run(KvFormat::Int8);
+    let (l4, s4) = run(KvFormat::Q4);
+    let (lk, sk) = run(KvFormat::K8V4);
     let attn = |s: &strata_engine::model::SeqState| {
         s.layers
             .iter()
@@ -93,13 +129,27 @@ fn compact_formats_shrink_the_state_and_stay_close() {
             .sum::<usize>()
     };
     let (a32, a16, a8) = (attn(&s32), attn(&s16), attn(&s8));
+    let (a4, ak) = (attn(&s4), attn(&sk));
+    assert!(
+        a4 < a8 && a4 * 5 < a32,
+        "q4 is the smallest: {a4} vs {a8} vs {a32}"
+    );
+    assert!(
+        a4 < ak && ak < a8,
+        "k8v4 sits between q4 and int8: {a4} {ak} {a8}"
+    );
     assert_eq!(a16 * 2, a32, "f16 halves the cache");
     assert!(
         a8 * 3 < a32,
         "int8 needs under a third of f32: {a8} vs {a32}"
     );
     assert!(s8.bytes() < s32.bytes());
-    for (name, l) in [("f16", &l16), ("int8", &l8)] {
+    for (name, l, tol) in [
+        ("f16", &l16, 5e-2),
+        ("int8", &l8, 5e-2),
+        ("q4", &l4, 0.1),
+        ("k8v4", &lk, 0.1),
+    ] {
         let num: f64 = l32
             .iter()
             .zip(l)
@@ -107,7 +157,9 @@ fn compact_formats_shrink_the_state_and_stay_close() {
             .sum();
         let den: f64 = l32.iter().map(|x| f64::from(*x).powi(2)).sum();
         assert!(l.iter().all(|x| x.is_finite()));
-        assert!((num / den).sqrt() < 5e-2, "{name} stays close to f32");
+        let err = (num / den).sqrt();
+        eprintln!("{name}: relative logit error {err:.4}");
+        assert!(err < tol, "{name} stays close to f32: {err}");
     }
     drop(m);
     drop(set);
@@ -122,7 +174,7 @@ fn slot_files_keep_compact_formats() {
     let set = GgufSet::open(&path).unwrap();
     let m = Qwen35Moe::load(&set).unwrap();
     let id = set.model_id().to_string();
-    for kv in [KvFormat::F16, KvFormat::Int8] {
+    for kv in [KvFormat::F16, KvFormat::Int8, KvFormat::Q4, KvFormat::K8V4] {
         let mut st = m.new_state_with(kv);
         let logits = m.forward_batch(&mut st, &PROMPT).unwrap();
         let bytes = Slot::encode_qwen35(&id, &PROMPT, &st, &logits);
@@ -145,11 +197,9 @@ fn slot_files_keep_compact_formats() {
 fn format_names_parse() {
     assert_eq!(KvFormat::parse("INT8"), Ok(KvFormat::Int8));
     assert_eq!(KvFormat::parse("fp16"), Ok(KvFormat::F16));
-    assert!(
-        KvFormat::parse("q4_0")
-            .unwrap_err()
-            .contains("f32, f16 or int8")
-    );
+    assert_eq!(KvFormat::parse("q4_0"), Ok(KvFormat::Q4));
+    assert_eq!(KvFormat::parse("K8V4"), Ok(KvFormat::K8V4));
+    assert!(KvFormat::parse("q5").unwrap_err().contains("q4_0 or k8v4"));
 }
 
 /// Plain causal grouped-query attention with a sigmoid gate over explicit key/value rows.
@@ -193,7 +243,13 @@ fn attention_reads_the_cache_exactly_as_stored_in_every_format() {
         head_dim: 16,
     };
     let width = shape.n_kv_head * shape.head_dim;
-    for fmt in [KvFormat::F32, KvFormat::F16, KvFormat::Int8] {
+    for fmt in [
+        KvFormat::F32,
+        KvFormat::F16,
+        KvFormat::Int8,
+        KvFormat::Q4,
+        KvFormat::K8V4,
+    ] {
         let mut cache = KvCache::new(fmt);
         for step in 0..9 {
             let (k, v) = (pseudo(width + step), pseudo(width + 100 + step));
