@@ -162,6 +162,8 @@ res_out = res + gated + conv
 ```
 Conv history is part of recurrent state (`(K-1)*dil = 9` columns × Dh channels); chunked prefill must equal single-shot.
 
+> **Status: not implemented on purpose.** Past `dense_limit` (2051 cells) the engine refuses with a clear error instead of approximating. Implementing this without an oracle would ship plausible but unverified long-context behaviour: the indexer tensor names, the indexer's rope dimensions and the pooling details are not confirmed, and the llama.cpp reference build used for earlier parity checks (ADR 0005) is not persistent. Do it after rebuilding the oracle and dumping indexer scores for a >2100-token prompt.
+
 ### QSA: sparse attention block selection (attention layers with `r > 0`) (**S04-R060**)
 Indexer keys are cached **raw** (per cell): `k_raw = Wik · cur [128]`. Blocks = groups of `r=4` consecutive positions (position index `idx`; block `b = idx / r`); only **complete** blocks (all r slots present) are pooled; cells in the incomplete tail are never pooled and always visible to the current query.
 ```
