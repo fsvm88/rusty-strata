@@ -5,25 +5,49 @@
 //! result is independent of the thread count (N1).
 
 use rayon::prelude::*;
-use strata_gguf::vecdot::{has_kernel, vec_dot};
-use strata_gguf::{GgmlType, GgufError, dequantize_row};
+use strata_gguf::vecdot::{has_kernel, has_kernel_q8_0, vec_dot, vec_dot_q8_0};
+use strata_gguf::{GgmlType, GgufError, dequantize_row, f16_to_f32};
 
 use crate::ops::dot;
-use crate::quant::{ActQuant, quantize_q8_k};
+use crate::quant::{ActQuant, quantize_q8_0, quantize_q8_k};
 
-/// An activation row quantised to Q8_K, as flat scales and quants (what the integer kernels read).
-struct Q8KRow {
+/// An activation row quantised the way the weight type's integer kernel reads it: Q8_K (256-value blocks) or Q8_0
+/// (32-value blocks), as flat scales and quants.
+struct QAct {
     d: Vec<f32>,
     qs: Vec<i8>,
+    q8_0: bool,
 }
 
-impl Q8KRow {
-    fn new(x: &[f32]) -> Self {
-        let blocks = quantize_q8_k(x);
-        Self {
-            d: blocks.iter().map(|b| b.d).collect(),
-            qs: blocks.iter().flat_map(|b| b.qs).collect(),
+impl QAct {
+    /// `None` when `ty` has no integer kernel.
+    fn for_type(ty: GgmlType, x: &[f32]) -> Option<Self> {
+        if has_kernel(ty) {
+            let blocks = quantize_q8_k(x);
+            Some(Self {
+                d: blocks.iter().map(|b| b.d).collect(),
+                qs: blocks.iter().flat_map(|b| b.qs).collect(),
+                q8_0: false,
+            })
+        } else if has_kernel_q8_0(ty) {
+            let blocks = quantize_q8_0(x);
+            Some(Self {
+                d: blocks.iter().map(|b| f16_to_f32(b.d)).collect(),
+                qs: blocks.iter().flat_map(|b| b.qs).collect(),
+                q8_0: true,
+            })
+        } else {
+            None
         }
+    }
+
+    fn dot(&self, ty: GgmlType, row: &[u8]) -> f32 {
+        let r = if self.q8_0 {
+            vec_dot_q8_0(ty, row, &self.d, &self.qs)
+        } else {
+            vec_dot(ty, row, &self.d, &self.qs)
+        };
+        r.expect("the kernel exists: QAct::for_type succeeded for this type")
     }
 }
 
@@ -82,12 +106,10 @@ impl<'a> Matrix<'a> {
     pub fn matvec(&self, x: &[f32], out: &mut [f32]) {
         assert_eq!(x.len(), self.cols);
         assert_eq!(out.len(), self.rows);
-        if has_kernel(self.ty) {
-            let act = Q8KRow::new(x);
+        if let Some(act) = QAct::for_type(self.ty, x) {
             out.par_chunks_mut(32).enumerate().for_each(|(ci, chunk)| {
                 for (k, o) in chunk.iter_mut().enumerate() {
-                    *o = vec_dot(self.ty, self.row_bytes_of(ci * 32 + k), &act.d, &act.qs)
-                        .expect("has_kernel was checked");
+                    *o = act.dot(self.ty, self.row_bytes_of(ci * 32 + k));
                 }
             });
             return;
@@ -116,8 +138,11 @@ impl<'a> Matrix<'a> {
         if t == 0 {
             return;
         }
-        if has_kernel(self.ty) {
-            let acts: Vec<Q8KRow> = x.chunks(self.cols).map(Q8KRow::new).collect();
+        if has_kernel(self.ty) || has_kernel_q8_0(self.ty) {
+            let acts: Vec<QAct> = x
+                .chunks(self.cols)
+                .map(|r| QAct::for_type(self.ty, r).expect("checked"))
+                .collect();
             let mut tmp = vec![0f32; self.rows * t];
             tmp.par_chunks_mut(t * 8)
                 .enumerate()
@@ -125,8 +150,7 @@ impl<'a> Matrix<'a> {
                     for (k, res) in chunk.chunks_mut(t).enumerate() {
                         let row = self.row_bytes_of(ci * 8 + k);
                         for (o, a) in res.iter_mut().zip(&acts) {
-                            *o =
-                                vec_dot(self.ty, row, &a.d, &a.qs).expect("has_kernel was checked");
+                            *o = a.dot(self.ty, row);
                         }
                     }
                 });

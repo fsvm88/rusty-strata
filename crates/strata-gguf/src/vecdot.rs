@@ -3,7 +3,9 @@
 //! result differs from ggml's SIMD builds only by float rounding of the per-block combination.
 
 use crate::dequant::f16_to_f32;
-use crate::tables::{IQ2XXS_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
+use crate::tables::{
+    IQ1S_GRID, IQ2S_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL,
+};
 use crate::types::GgmlType;
 
 const QK_K: usize = 256;
@@ -23,7 +25,26 @@ pub fn has_kernel(ty: GgmlType) -> bool {
             | GgmlType::Iq2Xxs
             | GgmlType::Iq3Xxs
             | GgmlType::Iq4Xs
+            | GgmlType::Iq2S
+            | GgmlType::Iq3S
+            | GgmlType::Iq1M
     )
+}
+
+/// Is there an integer kernel for `ty` with Q8_0 activations?
+#[must_use]
+pub fn has_kernel_q8_0(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q2_0)
+}
+
+/// Like [`vec_dot`] for types whose activation is Q8_0: `d[i]` is the scale of 32-value block `i`, `qs[i * 32 ..]`
+/// its quants. `None` when [`has_kernel_q8_0`] is false.
+#[must_use]
+pub fn vec_dot_q8_0(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<f32> {
+    Some(match ty {
+        GgmlType::Q2_0 => q2_0(row, d, qs),
+        _ => return None,
+    })
 }
 
 /// Dot of one weight row (`row` = whole blocks of `ty`) with the activation: `d[i]` is the scale of Q8_K block `i`
@@ -37,6 +58,9 @@ pub fn vec_dot(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<f32> {
         GgmlType::Iq2Xxs => iq2_xxs(row, d, qs),
         GgmlType::Iq3Xxs => iq3_xxs(row, d, qs),
         GgmlType::Iq4Xs => iq4_xs(row, d, qs),
+        GgmlType::Iq2S => iq2_s(row, d, qs),
+        GgmlType::Iq3S => iq3_s(row, d, qs),
+        GgmlType::Iq1M => iq1_m(row, d, qs),
         _ => return None,
     })
 }
@@ -248,6 +272,146 @@ fn iq4_xs(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
                 sumf += d4d8 * (ls - 32) as f32 * (s1 + s2) as f32;
             }
         }
+    }
+    sumf
+}
+
+fn iq2_s(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+    let mut sumf = 0f32;
+    for (i, b) in row.as_chunks::<82>().0.iter().enumerate() {
+        let dall = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * d[i];
+        let (qs_b, qh, scales) = (&b[2..66], &b[66..74], &b[74..82]);
+        let signs = &qs_b[32..];
+        let q8 = &qs[i * QK_K..(i + 1) * QK_K];
+        let mut bsum = 0i32;
+        for ib32 in 0..8 {
+            let ls = [
+                1 + 2 * i32::from(scales[ib32] & 0xF),
+                1 + 2 * i32::from(scales[ib32] >> 4),
+            ];
+            let mut sumi = [0i32; 2];
+            for l in 0..4 {
+                let idx = usize::from(qs_b[ib32 * 4 + l])
+                    | ((usize::from(qh[ib32]) << (8 - 2 * l)) & 0x300);
+                let grid = IQ2S_GRID[idx].to_le_bytes();
+                let sg = signs[ib32 * 4 + l];
+                let y = &q8[ib32 * 32 + l * 8..][..8];
+                for j in 0..8 {
+                    let v = i32::from(y[j]) * i32::from(grid[j]);
+                    sumi[l / 2] += if (sg >> j) & 1 != 0 { -v } else { v };
+                }
+            }
+            bsum += ls[0] * sumi[0] + ls[1] * sumi[1];
+        }
+        sumf += dall * bsum as f32;
+    }
+    0.125 * sumf
+}
+
+fn iq3_s(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+    let mut sumf = 0f32;
+    for (i, b) in row.as_chunks::<110>().0.iter().enumerate() {
+        let dall = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * d[i];
+        let (q3, qh, signs, scales) = (&b[2..66], &b[66..74], &b[74..106], &b[106..110]);
+        let q8 = &qs[i * QK_K..(i + 1) * QK_K];
+        let mut bsum = 0i32;
+        for ib32 in (0..8).step_by(2) {
+            for pass in 0..2 {
+                let ls = 2 * i32::from(if pass == 0 {
+                    scales[ib32 / 2] & 0xF
+                } else {
+                    scales[ib32 / 2] >> 4
+                }) + 1;
+                let blk = ib32 + pass;
+                let h = usize::from(qh[blk]);
+                let mut sumi = 0i32;
+                for l in 0..4 {
+                    let g1 = IQ3S_GRID
+                        [usize::from(q3[blk * 8 + 2 * l]) | ((h << (8 - 2 * l)) & 256)]
+                        .to_le_bytes();
+                    let g2 = IQ3S_GRID
+                        [usize::from(q3[blk * 8 + 2 * l + 1]) | ((h << (7 - 2 * l)) & 256)]
+                        .to_le_bytes();
+                    let sg = signs[blk * 4 + l];
+                    let y = &q8[blk * 32 + l * 8..][..8];
+                    for j in 0..4 {
+                        let (v1, v2) = (
+                            i32::from(g1[j]) * i32::from(y[j]),
+                            i32::from(g2[j]) * i32::from(y[j + 4]),
+                        );
+                        sumi += if (sg >> j) & 1 != 0 { -v1 } else { v1 };
+                        sumi += if (sg >> (j + 4)) & 1 != 0 { -v2 } else { v2 };
+                    }
+                }
+                bsum += sumi * ls;
+            }
+        }
+        sumf += dall * bsum as f32;
+    }
+    sumf
+}
+
+fn iq1_m(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+    const DELTA: f32 = 0.125;
+    let mut sumf = 0f32;
+    for (i, b) in row.as_chunks::<56>().0.iter().enumerate() {
+        let (qs_b, qh) = (&b[0..32], &b[32..48]);
+        let sc: [u16; 4] =
+            std::array::from_fn(|k| u16::from_le_bytes([b[48 + 2 * k], b[49 + 2 * k]]));
+        let scale =
+            (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+        let q8 = &qs[i * QK_K..(i + 1) * QK_K];
+        let (mut sumi1, mut sumi2) = (0i32, 0i32);
+        for ib in 0..8 {
+            let (q, h) = (&qs_b[ib * 4..], &qh[ib * 2..]);
+            let delta = [
+                if h[0] & 0x08 != 0 { -1i32 } else { 1 },
+                if h[0] & 0x80 != 0 { -1 } else { 1 },
+                if h[1] & 0x08 != 0 { -1 } else { 1 },
+                if h[1] & 0x80 != 0 { -1 } else { 1 },
+            ];
+            let (mut sum1, mut sum2) = ([0i32; 2], [0i32; 2]);
+            for l in 0..4 {
+                let idx =
+                    usize::from(q[l]) | ((usize::from(h[l / 2]) << (8 - 4 * (l % 2))) & 0x700);
+                let grid = IQ1S_GRID[idx].to_le_bytes();
+                let y = &q8[ib * 32 + l * 8..][..8];
+                let (mut l1, mut l2) = (0i32, 0i32);
+                for j in 0..8 {
+                    l1 += i32::from(y[j]) * i32::from(grid[j] as i8);
+                    l2 += i32::from(y[j]);
+                }
+                sum1[l / 2] += l1;
+                sum2[l / 2] += l2 * delta[l];
+            }
+            let ls1 = 2 * i32::from((sc[ib / 2] >> (6 * (ib % 2))) & 7) + 1;
+            let ls2 = 2 * i32::from((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 7) + 1;
+            sumi1 += sum1[0] * ls1 + sum1[1] * ls2;
+            sumi2 += sum2[0] * ls1 + sum2[1] * ls2;
+        }
+        sumf += f16_to_f32(scale) * d[i] * (sumi1 as f32 + DELTA * sumi2 as f32);
+    }
+    sumf
+}
+
+fn q2_0(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+    let mut sumf = 0f32;
+    for (i, b) in row.as_chunks::<18>().0.iter().enumerate() {
+        let d0 = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        let mut sumi = 0f32;
+        // one Q2_0 block of 64 weights covers two Q8_0 blocks of 32
+        for k in 0..2 {
+            let q = &b[2 + k * 8..][..8];
+            let y = &qs[(i * 2 + k) * 32..][..32];
+            let mut block = 0i32;
+            for (bi, &byte) in q.iter().enumerate() {
+                for p in 0..4 {
+                    block += (i32::from((byte >> (2 * p)) & 3) - 1) * i32::from(y[bi * 4 + p]);
+                }
+            }
+            sumi += d[i * 2 + k] * block as f32;
+        }
+        sumf += d0 * sumi;
     }
     sumf
 }

@@ -2,8 +2,8 @@
 #![allow(missing_docs)]
 
 use strata_engine::linear::Matrix;
-use strata_engine::quant::quantize_q8_k;
-use strata_gguf::vecdot::{has_kernel, vec_dot};
+use strata_engine::quant::{quantize_q8_0, quantize_q8_k};
+use strata_gguf::vecdot::{has_kernel, has_kernel_q8_0, vec_dot, vec_dot_q8_0};
 use strata_gguf::{GgmlType, dequantize_row};
 
 struct Rng(u64);
@@ -16,13 +16,16 @@ impl Rng {
     }
 }
 
-const TYPES: [GgmlType; 6] = [
+const TYPES: [GgmlType; 9] = [
     GgmlType::Q4K,
     GgmlType::Q5K,
     GgmlType::Q6K,
     GgmlType::Iq2Xxs,
     GgmlType::Iq3Xxs,
     GgmlType::Iq4Xs,
+    GgmlType::Iq2S,
+    GgmlType::Iq3S,
+    GgmlType::Iq1M,
 ];
 
 /// Random valid blocks: arbitrary quant bytes, small finite f16 scales (the first half-word of Q4_K/Q5_K/IQ4_XS/IQ2/IQ3
@@ -32,7 +35,16 @@ fn random_row(ty: GgmlType, blocks: usize, r: &mut Rng) -> Vec<u8> {
         .map(|_| (r.next() >> 24) as u8)
         .collect();
     for b in v.chunks_mut(ty.block_bytes()) {
-        let scale = strata_gguf::f32_to_f16(0.002 + (r.next() % 1000) as f32 * 1e-5).to_le_bytes();
+        let scale_bits = strata_gguf::f32_to_f16(0.002 + (r.next() % 1000) as f32 * 1e-5);
+        let scale = scale_bits.to_le_bytes();
+        if ty == GgmlType::Iq1M {
+            // the f16 scale is spread over the top nibbles of the four 16-bit scale words at bytes 48..56
+            for k in 0..4 {
+                let nibble = (scale_bits >> (4 * k)) & 0xF;
+                b[49 + 2 * k] = (b[49 + 2 * k] & 0x0F) | ((nibble as u8) << 4);
+            }
+            continue;
+        }
         let at = if ty == GgmlType::Q6K { 208 } else { 0 };
         b[at..at + 2].copy_from_slice(&scale);
         if matches!(ty, GgmlType::Q4K | GgmlType::Q5K) {
@@ -96,9 +108,9 @@ fn integer_kernels_match_the_dequantised_dot_to_float_rounding() {
 #[test]
 fn matrix_products_use_the_kernels_and_agree_between_matvec_and_matmul() {
     let mut r = Rng(0xfeed_beef_1234_5671);
-    for ty in TYPES {
+    for ty in TYPES.into_iter().chain([GgmlType::Q2_0]) {
         let (rows, cols) = (24usize, 512usize);
-        let bytes = random_row(ty, rows * cols / 256, &mut r);
+        let bytes = random_row(ty, rows * cols / ty.block_elems(), &mut r);
         let m = Matrix::new(&bytes, ty, rows, cols).unwrap();
         let t = 3;
         let x: Vec<f32> = (0..t * cols)
@@ -120,4 +132,54 @@ fn matrix_products_use_the_kernels_and_agree_between_matvec_and_matmul() {
             );
         }
     }
+}
+
+// covers S11-R001
+// covers S11-R002
+#[test]
+fn the_q2_0_kernel_reads_q8_0_activations() {
+    let mut r = Rng(0xabcd_ef01_2345_6789);
+    assert!(has_kernel_q8_0(GgmlType::Q2_0) && !has_kernel(GgmlType::Q2_0));
+    for blocks in [1usize, 3, 9] {
+        let n = blocks * 64;
+        for _ in 0..30 {
+            let x: Vec<f32> = (0..n)
+                .map(|_| ((r.next() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 5.0)
+                .collect();
+            let mut row = random_row(GgmlType::Q2_0, blocks, &mut r);
+            for b in row.chunks_mut(18) {
+                b[..2].copy_from_slice(
+                    &strata_gguf::f32_to_f16(0.003 + (r.next() % 500) as f32 * 1e-5).to_le_bytes(),
+                );
+            }
+            let q = quantize_q8_0(&x);
+            let d: Vec<f32> = q.iter().map(|b| strata_gguf::f16_to_f32(b.d)).collect();
+            let qs: Vec<i8> = q.iter().flat_map(|b| b.qs).collect();
+            let got = vec_dot_q8_0(GgmlType::Q2_0, &row, &d, &qs).unwrap();
+            let mut w = vec![0f32; n];
+            dequantize_row(GgmlType::Q2_0, &row, &mut w).unwrap();
+            let xd: Vec<f32> = q
+                .iter()
+                .flat_map(|b| {
+                    b.qs.iter()
+                        .map(move |&v| strata_gguf::f16_to_f32(b.d) * f32::from(v))
+                })
+                .collect();
+            let want: f64 = w
+                .iter()
+                .zip(&xd)
+                .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                .sum();
+            let mag: f64 = w
+                .iter()
+                .zip(&xd)
+                .map(|(a, b)| (f64::from(*a) * f64::from(*b)).abs())
+                .sum();
+            assert!(
+                (f64::from(got) - want).abs() <= 2e-5 * mag.max(1e-9),
+                "{blocks} blocks: {got} vs {want}"
+            );
+        }
+    }
+    assert!(vec_dot_q8_0(GgmlType::Q4K, &[], &[], &[]).is_none());
 }
