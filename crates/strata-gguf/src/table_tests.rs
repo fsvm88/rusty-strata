@@ -13,6 +13,10 @@ fn fnv(bytes: impl Iterator<Item = u8>) -> u64 {
 fn tables_match_checksums_computed_independently_from_ggml_common_h() {
     // FNV-1a over little-endian entries, computed by a separate script directly from ggml-common.h
     assert_eq!(fnv(KMASK_IQ2XS.iter().copied()), 0x0af7003a53c25e16);
+    assert!(
+        KMASK_IQ2XS.iter().enumerate().all(|(j, &m)| m == 1 << j),
+        "dequant relies on kmask[j] == 1 << j"
+    );
     assert_eq!(fnv(KSIGNS_IQ2XS.iter().copied()), 0xf19ba8f8c3292ba5);
     assert_eq!(
         fnv(IQ2XXS_GRID.iter().flat_map(|v| v.to_le_bytes())),

@@ -2,8 +2,7 @@
 
 use crate::error::{GgufError, Result};
 use crate::tables::{
-    IQ1S_GRID, IQ2S_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS,
-    KVALUES_IQ4NL,
+    IQ1S_GRID, IQ2S_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL,
 };
 use crate::types::GgmlType;
 
@@ -42,13 +41,13 @@ fn rd_u32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-/// Sign flip used by the i-quants: `signs & kmask[j]` set means negative.
-fn sgn(signs: u8, j: usize) -> f32 {
-    if signs & KMASK_IQ2XS[j] != 0 {
-        -1.0
-    } else {
-        1.0
-    }
+/// `v` negated when bit `j` of `signs` is set (the i-quants' `signs & kmask[j]`, where `kmask[j] == 1 << j`).
+///
+/// Flipping the sign bit equals multiplying by `-1.0` or `1.0` for every value a valid file can produce, and has no
+/// branch, so the loops around it vectorise.
+#[inline(always)]
+fn signed(v: f32, signs: u8, j: usize) -> f32 {
+    f32::from_bits(v.to_bits() ^ (u32::from((signs >> j) & 1) << 31))
 }
 
 /// Dequantises whole blocks of `ty` from `src` into `dst`.
@@ -160,8 +159,9 @@ fn iq2_xxs(b: &[u8], y: &mut [f32]) {
         for l in 0..4 {
             let grid = IQ2XXS_GRID[usize::from(a0.to_le_bytes()[l])].to_le_bytes();
             let signs = KSIGNS_IQ2XS[((a1 >> (7 * l)) & 127) as usize];
-            for j in 0..8 {
-                y[ib32 * 32 + l * 8 + j] = db * f32::from(grid[j]) * sgn(signs, j);
+            let out = &mut y[ib32 * 32 + l * 8..][..8];
+            for (j, (o, &g)) in out.iter_mut().zip(&grid).enumerate() {
+                *o = signed(db * f32::from(g), signs, j);
             }
         }
     }
@@ -183,8 +183,9 @@ fn iq2_s(b: &[u8], y: &mut [f32]) {
                 usize::from(qs[ib32 * 4 + l]) | ((usize::from(qh[ib32]) << (8 - 2 * l)) & 0x300);
             let grid = IQ2S_GRID[idx].to_le_bytes();
             let signs = qs[32 + ib32 * 4 + l];
-            for j in 0..8 {
-                y[ib32 * 32 + l * 8 + j] = dl * f32::from(grid[j]) * sgn(signs, j);
+            let out = &mut y[ib32 * 32 + l * 8..][..8];
+            for (j, (o, &g)) in out.iter_mut().zip(&grid).enumerate() {
+                *o = signed(dl * f32::from(g), signs, j);
             }
         }
     }
@@ -208,9 +209,10 @@ fn iq3_s(b: &[u8], y: &mut [f32]) {
                 let g2 = IQ3S_GRID[usize::from(qs[qo + 2 * l + 1]) | ((h << (7 - 2 * l)) & 256)]
                     .to_le_bytes();
                 let sg = signs[so + l];
+                let out = &mut y[yo..][..8];
                 for j in 0..4 {
-                    y[yo + j] = db * f32::from(g1[j]) * sgn(sg, j);
-                    y[yo + j + 4] = db * f32::from(g2[j]) * sgn(sg, j + 4);
+                    out[j] = signed(db * f32::from(g1[j]), sg, j);
+                    out[j + 4] = signed(db * f32::from(g2[j]), sg, j + 4);
                 }
                 yo += 8;
             }
@@ -289,10 +291,11 @@ fn q4_k(b: &[u8], y: &mut [f32]) {
         let (d1, m1) = (d * f32::from(sc), min * f32::from(m));
         let (sc, m) = scale_min_k4(2 * g + 1, scales);
         let (d2, m2) = (d * f32::from(sc), min * f32::from(m));
-        let q = &qs[g * 32..];
-        for l in 0..32 {
-            y[g * 64 + l] = d1 * f32::from(q[l] & 0xF) - m1;
-            y[g * 64 + 32 + l] = d2 * f32::from(q[l] >> 4) - m2;
+        let q = &qs[g * 32..][..32];
+        let (lo, hi) = y[g * 64..][..64].split_at_mut(32);
+        for ((l, h), &qv) in lo.iter_mut().zip(hi.iter_mut()).zip(q) {
+            *l = d1 * f32::from(qv & 0xF) - m1;
+            *h = d2 * f32::from(qv >> 4) - m2;
         }
     }
 }
@@ -306,12 +309,13 @@ fn q5_k(b: &[u8], y: &mut [f32]) {
         let (d1, m1) = (d * f32::from(sc), min * f32::from(m));
         let (sc, m) = scale_min_k4(2 * g + 1, scales);
         let (d2, m2) = (d * f32::from(sc), min * f32::from(m));
-        let ql = &qs[g * 32..];
-        for l in 0..32 {
-            let lo = f32::from((ql[l] & 0xF) + if qh[l] & u1 != 0 { 16 } else { 0 });
-            let hi = f32::from((ql[l] >> 4) + if qh[l] & u2 != 0 { 16 } else { 0 });
-            y[g * 64 + l] = d1 * lo - m1;
-            y[g * 64 + 32 + l] = d2 * hi - m2;
+        let ql = &qs[g * 32..][..32];
+        let (ylo, yhi) = y[g * 64..][..64].split_at_mut(32);
+        for (((o1, o2), &q), &h) in ylo.iter_mut().zip(yhi.iter_mut()).zip(ql).zip(qh) {
+            let lo = f32::from((q & 0xF) + (u8::from(h & u1 != 0) << 4));
+            let hi = f32::from((q >> 4) + (u8::from(h & u2 != 0) << 4));
+            *o1 = d1 * lo - m1;
+            *o2 = d2 * hi - m2;
         }
         u1 <<= 2;
         u2 <<= 2;
@@ -328,9 +332,10 @@ fn iq3_xxs(b: &[u8], y: &mut [f32]) {
             let signs = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize];
             let g1 = IQ3XXS_GRID[usize::from(qs[ib32 * 8 + 2 * l])].to_le_bytes();
             let g2 = IQ3XXS_GRID[usize::from(qs[ib32 * 8 + 2 * l + 1])].to_le_bytes();
+            let out = &mut y[ib32 * 32 + l * 8..][..8];
             for j in 0..4 {
-                y[ib32 * 32 + l * 8 + j] = db * f32::from(g1[j]) * sgn(signs, j);
-                y[ib32 * 32 + l * 8 + j + 4] = db * f32::from(g2[j]) * sgn(signs, j + 4);
+                out[j] = signed(db * f32::from(g1[j]), signs, j);
+                out[j + 4] = signed(db * f32::from(g2[j]), signs, j + 4);
             }
         }
     }
