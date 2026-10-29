@@ -108,6 +108,7 @@ fn free_space(dir: &Path) -> std::io::Result<u64> {
     if unsafe { libc::statvfs(c.as_ptr(), &raw mut st) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
+    #[allow(clippy::useless_conversion)] // the field types differ between platforms
     Ok(u64::from(st.f_bavail).saturating_mul(u64::from(st.f_frsize)))
 }
 
@@ -297,12 +298,8 @@ fn copy(
     let mut reader = body.as_reader();
     let mut buf = vec![0u8; 1 << 16];
     let mut done = start;
-    loop {
-        // a connection that drops mid-body is a truncation: keep what arrived so a rerun can resume
-        let n = match reader.read(&mut buf) {
-            Ok(n) => n,
-            Err(_) => break,
-        };
+    // a connection that drops mid-body is a truncation: keep what arrived so a rerun can resume
+    while let Ok(n) = reader.read(&mut buf) {
         if n == 0 {
             break;
         }
