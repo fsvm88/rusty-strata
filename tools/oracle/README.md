@@ -10,6 +10,9 @@ What is here:
 - The qwen2moe fixture `testdata/oracle/qwen2moe_synth_f32.txt` (section 4), made with the same harness.
 - The Mixtral fixture `testdata/oracle/mixtral_synth_f32.txt` (section 6, `general.architecture = llama` with experts), made with the same harness.
 - The tokenizer oracles of section 5 (`tokenize_batch.c`, `gguf_pre_vocab.py`, `gen_pre_golden.py`, `gen_pre_synth.py`, `gen_pretok_variants.py`).
+- The qwen2moe trace harness and its checks (section 8): `oracle_trace.c` (llama.cpp per-node trace), `compare_trace.py`
+  (engine vs llama trace, f32 bits), `q8_head_check.py` (Q8_0 output head attribution), `q8_qproj_check.py` (Q8_0 projection dot
+  orders and activation rules), `rope_fma_check.py` (RoPE rounding).
 - The other `*.c`, `*.py` and `dump_tensors.cpp` files in this directory are older oracle or fixture generators with their
   own header comments; they are not covered here.
 
@@ -198,10 +201,11 @@ routing fixture the same way (its body is the trace lines). `cargo test -p strat
 Measured (engine vs llama.cpp on the same bytes): Mixtral Q8_0 4.8e-7 maximum logit difference, top-1 9 of 9, routing 27 of 27
 pairs equal, weights within 3e-7; qwen3moe Q8_0 4.8e-7; qwen2moe Q8_0 (seed 55) 4.8e-7.
 
-**Seed sweep (not committed).** The generator uses `seed | 1`, so seeds 2 and 3 give the same model. Over seeds 1-12 (7 distinct models per
+**Seed sweep (reproducible, section 8).** The generator uses `seed | 1`, so seeds 2 and 3 give the same model. Over seeds 1-12 (7 distinct models per
 architecture): Mixtral and qwen3moe agree within 1e-6 at every position. qwen2moe does not for two models: seed 3 (= seed 2) at position 4 by
-9.5e-3, and seed 13 (= seed 12) at position 1 by 2.8e-3 (S17c-U12). The seed-3 case was traced to one int8 activation value rounded the other
-way (forcing that value brings every position to 4.8e-7); the seed-13 case is not established. The method that found the first (temporary,
+9.5e-3, and seed 13 (= seed 12) at position 1 by 2.8e-3 (S17c-U12). The seed-3 case was traced to one int8 activation value of the output head's input rounded the other
+way (forcing that value brings every position to 4.8e-7); the seed-13 case is one f16 block scale of the same input, one
+ulp off (section 8, S17c-U12). The method that found the first (temporary,
 reverted) instrumentation of `quantize_q8_0`: log, per 32-block, the element whose `x * id` lies closest to a rounding boundary, and index the
 log by token position. Forcing one value to its other neighbour then tests whether it is the cause.
 
@@ -209,3 +213,40 @@ Two llama.cpp build facts that matter for Q8_0: the CPU build here takes the AVX
 while `quantize_row_q8_0_ref` (the one the engine's S11-R001 fixtures test) uses `id = 1/(amax/127)` and `roundf`. Switching the engine to the
 AVX2 formula did not change the seed-3 deviation, so the choice is not the cause; it is recorded for future comparisons.
 
+## 8. Per-tensor trace against llama.cpp (S17c-U12)
+
+Used to locate the first divergence of the qwen2moe Q8_0 sweep. Same libllama and settings as section 1 (CPU, one thread, F32
+K/V, flash attention off, one batch); build the harness from the same copy:
+
+```sh
+gcc -O2 -Wall -Wextra -I"$SCRATCH/oracle/src/include" -I"$SCRATCH/oracle/src/ggml/include" \
+  tools/oracle/oracle_trace.c -o "$SCRATCH/oracle/oracle_trace" \
+  -L"$SCRATCH/oracle/build/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$SCRATCH/oracle/build/bin"
+```
+
+- **llama.cpp side**, `oracle_trace model.gguf TRACE_OUT tok...`: prints the logits as the other harnesses do and writes, through
+  the scheduler's eval callback, every named node of the qwen2moe graph (`models/qwen2moe.cpp`): `attn_norm-N`, `Qcur-N`, `Kcur-N`,
+  `Vcur-N`, `kqv_out-N` (attention output before `wo`), `ffn_inp-N`, `ffn_norm-N`, `ffn_moe_logits-N`, `ffn_moe_probs-N`,
+  `ffn_moe_weights-N`, `ffn_moe_out-N` (routed sum alone), `ffn_shexp_gate_inp-N` (the logit `z`), `ffn_shexp_gate-N` (`silu(z)/z`),
+  `ffn_shexp-N`, `ffn_shexp_out-N`, `ffn_out-N`, `l_out-N`, `result_norm`, `result_output`. One line per tensor and token, `%.9e`.
+  `Qcur` and `Kcur` occur several times (matmul output, bias add, views, post-RoPE); the last occurrence is the post-RoPE node that
+  attention reads. `Qcur-N` at occurrence 1 is the bias-added node before RoPE.
+- **Engine side**, the ignored test `dump_trace` in `crates/strata-engine/tests/qwen2moe_oracle.rs`:
+  `STRATA_TRACE_GGUF=model.gguf STRATA_TRACE_TOKENS="5 17 3 90 41 41 8 63 2" STRATA_TRACE_OUT=engine.txt cargo test -q -p strata-engine --test qwen2moe_oracle -- --exact dump_trace --ignored`.
+  Same names, except that the engine's shared gate is `sigmoid(z)` (under `ffn_shexp_gate`); `ffn_moe_out` is the routed sum from `moe::moe_forward_with`.
+- **Input GGUFs of the sweep**: `STRATA_ORACLE_SEED=N cargo test -q -p strata-engine --test qwen2moe_oracle -- --exact write_oracle_gguf_q8 --ignored`
+  with `STRATA_ORACLE_GGUF_OUT` set (N = 55 is the committed fixture's seed; the default).
+- **Comparison**: `python3 tools/oracle/compare_trace.py LLAMA_TRACE ENGINE_TRACE` lists the tensors, in graph order, whose
+  absolute difference exceeds 1e-6. The head attribution (which quantity of the Q8_0 output head carries a logit difference) is
+  `python3 tools/oracle/q8_head_check.py MODEL.gguf BASE POS`, where `BASE.llama_trace`, `BASE.engine_trace` and `BASE.llama_body`
+  (llama's logits, one line per token) are the outputs above. It reads only `output.weight` from the GGUF.
+
+Result (seeds 1, 2, 4, 6, 8, 10, 12; S17c-U12): five seeds agree to 1.1e-6 at every position; seed 2 differs at
+position 4 by 9.50e-3 and seed 12 at position 1 by 2.83e-3. Bitwise (`compare_trace.py`), `attn_norm-0` is identical and the first
+differing tensors are layer 0's `Qcur`, `Kcur` and `Vcur`: llama.cpp's AVX2 Q8_0 dot order (8 FMA lanes, `hsum_float_8`) and its
+fused RoPE. `q8_qproj_check.py` and `rope_fma_check.py` reproduce llama's values for those ops bit for bit. The logit deviations are
+Q8_0 rounding flips of the output head's input (`q8_head_check.py`: an int8 value for seed 2, an f16 block scale for seed 12).
+Putting both arithmetic details into the engine was tried and reverted (the sample was not closer on all seven models; S17c-U12).
+
+The llama.cpp side of the trace does not change llama's output: the traced and untraced harnesses print byte-identical logits (seed 12,
+and the committed f32 fixture body for the f32 model).

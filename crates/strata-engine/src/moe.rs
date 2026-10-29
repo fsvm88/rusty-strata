@@ -259,6 +259,8 @@ pub fn moe_forward_with(
     tr: MoeTrace,
 ) -> (Vec<usize>, Vec<f32>) {
     let res = moe_forward_routed_with(&w.routed(), x, n_used, norm, out, &mut *tr);
+    // the routed sum alone, before the shared expert is added (trace only; the output is unchanged)
+    tr("ffn_moe_routed", out);
     let mut tmp = vec![0f32; out.len()];
     let gate = shared_part(w, x, &mut tmp, &mut *tr);
     for (o, &t) in out.iter_mut().zip(&tmp) {

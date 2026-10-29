@@ -20,9 +20,52 @@ use strata_engine::speculate::{
 };
 use strata_gguf::{GgufError, GgufSet};
 use strata_template::{ChatTemplate, TemplateError};
-use strata_tok::{TokError, Tokenizer};
+use strata_tok::{SpecialTokens, TokError, Tokenizer};
 
 use crate::engine::{Engine, EngineError, Finish, GenRequest, GenStats, SlotFail, SlotInfo};
+
+/// The probe user text the turn derivation looks for in the rendered template (spec S10-R008).
+const TURN_PROBE_USER: &str = "strata-turn-probe-user";
+/// The probe assistant reply the end-of-turn derivation looks for in the rendered template (spec S10-R009).
+const TURN_PROBE_REPLY: &str = "strata-turn-probe-reply";
+
+/// Derives from the chat template the prompt-cache turn marker and the token that closes an assistant turn (spec
+/// S10-R008/R009). The probe renders one user message and one assistant reply. The marker is the last special token
+/// before the probe user text; the end-of-turn token is the first special token after the probe reply. Each is `None`
+/// when the render fails or the probe does not show it. A wrong or missing marker costs prompt-cache reuse only, never
+/// output (S10-R001).
+#[must_use]
+pub fn template_turn_tokens(
+    tok: &Tokenizer,
+    template: &ChatTemplate,
+) -> (Option<u32>, Option<u32>) {
+    let ctx = serde_json::json!({
+        "messages": [
+            {"role": "user", "content": TURN_PROBE_USER},
+            {"role": "assistant", "content": TURN_PROBE_REPLY},
+        ],
+        "add_generation_prompt": false,
+    });
+    let Ok(rendered) = template.render(&ctx) else {
+        return (None, None);
+    };
+    let specials = |text: &str| -> Vec<u32> {
+        tok.encode(text, true)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&id| tok.is_special(id))
+            .collect()
+    };
+    let turn = rendered
+        .find(TURN_PROBE_USER)
+        .and_then(|p| specials(&rendered[..p]).last().copied());
+    let end = rendered.find(TURN_PROBE_REPLY).and_then(|p| {
+        specials(&rendered[p + TURN_PROBE_REPLY.len()..])
+            .first()
+            .copied()
+    });
+    (turn, end)
+}
 
 /// Errors loading a model.
 #[derive(Debug, thiserror::Error)]
@@ -362,11 +405,17 @@ impl CpuEngine {
         Arch::from_gguf(&set)?;
         let tok = Tokenizer::from_gguf(&set)?;
         let template = ChatTemplate::from_gguf(&set)?;
-        let stop = ["<|im_end|>", "<|endoftext|>"]
-            .iter()
-            .filter_map(|s| tok.token_id(s))
-            .collect();
-        let tok_turn = tok.token_id("<|im_start|>");
+        // stop tokens from the metadata and llama.cpp's text list (S02-R021); turn marker from the template (S10-R008)
+        let special = SpecialTokens::from_gguf(&set, &tok)?;
+        let (turn, end_of_turn) = template_turn_tokens(&tok, &template);
+        for w in &special.warnings {
+            tracing::warn!(target: "strata::load", "{w}");
+        }
+        if let Some(e) = end_of_turn.filter(|&e| !special.is_eog(e)) {
+            let text = tok.decode(&[e]).unwrap_or_default();
+            tracing::warn!(target: "strata::load", "the chat template ends each assistant turn with {text:?} (id {e}), which is not an end-of-generation token: generation will not stop at it");
+        }
+        let stop = special.eog;
         Ok(Self {
             tok,
             template,
@@ -377,7 +426,7 @@ impl CpuEngine {
             context,
             stop,
             before_load: Vec::new(),
-            turn: tok_turn,
+            turn,
             kv: KvFormat::default(),
             spec_draft: 0,
             mtp: None,
@@ -387,6 +436,20 @@ impl CpuEngine {
             prefill_probe: None,
             last_reused: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// The end-of-generation ids in use (spec S02-R021). A test seam, not a configuration surface.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn stop_set(&self) -> &[u32] {
+        &self.stop
+    }
+
+    /// The prompt-cache turn marker in use, derived from the template (spec S10-R008). A test seam.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn turn_marker(&self) -> Option<u32> {
+        self.turn
     }
 
     /// Sets the KV cache precision for new sessions (default full precision; `Int8` needs a quarter of the memory).

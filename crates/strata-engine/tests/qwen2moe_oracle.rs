@@ -181,7 +181,44 @@ fn write_oracle_gguf_q8() {
         eprintln!("SKIP: STRATA_ORACLE_GGUF_OUT not set (see tools/oracle/README.md)");
         return;
     };
-    std::fs::write(out, oracle_gguf_bytes_for(Q8_SEED, true)).unwrap();
+    // STRATA_ORACLE_SEED selects another model of the sweep (S17c-U12); the committed fixture is Q8_SEED.
+    let seed = std::env::var("STRATA_ORACLE_SEED")
+        .map(|s| s.parse().expect("STRATA_ORACLE_SEED is a u64"))
+        .unwrap_or(Q8_SEED);
+    std::fs::write(out, oracle_gguf_bytes_for(seed, true)).unwrap();
+}
+
+/// Engine side of the S17c-U12 trace comparison (tools/oracle/README.md section 8): runs the GGUF named by
+/// `STRATA_TRACE_GGUF` over the token ids in `STRATA_TRACE_TOKENS` (space separated) and writes every traced tensor as
+/// one line `name position v0 v1 ...` (`%e`, exact for f32) to `STRATA_TRACE_OUT`.
+#[test]
+#[ignore = "diagnostic dump; see tools/oracle/README.md section 8"]
+fn dump_trace() {
+    use std::fmt::Write as _;
+    let (Some(gguf), Some(toks), Some(out)) = (
+        std::env::var_os("STRATA_TRACE_GGUF"),
+        std::env::var("STRATA_TRACE_TOKENS").ok(),
+        std::env::var_os("STRATA_TRACE_OUT"),
+    ) else {
+        eprintln!("SKIP: STRATA_TRACE_GGUF, STRATA_TRACE_TOKENS and STRATA_TRACE_OUT must be set");
+        return;
+    };
+    let set = GgufSet::open(std::path::Path::new(&gguf)).unwrap();
+    let m = Qwen2Moe::load(&set).unwrap();
+    let mut st = m.new_state_with(KvFormat::F32);
+    let mut text = String::new();
+    for (pos, tok) in toks.split_whitespace().enumerate() {
+        let tok: u32 = tok.parse().expect("token id");
+        let mut rec = |name: &str, d: &[f32]| {
+            let _ = write!(text, "{name} {pos}");
+            for v in d {
+                let _ = write!(text, " {v:e}");
+            }
+            text.push('\n');
+        };
+        m.forward_traced(&mut st, tok, &mut rec).unwrap();
+    }
+    std::fs::write(out, text).unwrap();
 }
 
 // covers S17c-R008

@@ -385,6 +385,12 @@ impl Tokenizer {
     pub fn token_id(&self, text: &str) -> Option<u32> {
         self.ids.get(text).copied()
     }
+
+    /// Whether `id` is a special token: CONTROL or USER_DEFINED (S02-R007). False for ids outside the vocabulary.
+    #[must_use]
+    pub fn is_special(&self, id: u32) -> bool {
+        self.all_special.iter().any(|(_, i)| *i == id)
+    }
 }
 
 /// Incremental UTF-8 decoder over token bytes (S02-R013): emits complete characters, holds a split character.

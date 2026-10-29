@@ -12,10 +12,11 @@ use strata_gguf::GgufSet;
 use crate::attention::{AttnShape, KvCache, KvFormat, attend_ungated};
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, ensure_finite, experts, f32_tensor, key_f, key_u, matrix,
+    LayerState, ModelError, NoTrace, SeqState, Tracer, ensure_finite, experts, f32_tensor, key_f,
+    key_u, matrix,
 };
 use crate::moe::{MoeWeights, moe_forward_batch_probed_with, moe_forward_with};
-use crate::ops::rms_norm_weighted;
+use crate::ops::{dot, rms_norm_weighted};
 use crate::qwen3moe::{opt_u, reject_unsupported_keys};
 use crate::rope::rope_text;
 
@@ -306,6 +307,7 @@ impl<'a> Qwen2Moe<'a> {
         pos: u32,
         (qraw, kraw, vraw): (&[f32], &[f32], &[f32]),
         att: &mut [f32],
+        (il, tr): (usize, &mut dyn Tracer),
     ) {
         let hp = &self.hp;
         let (hd, base) = (hp.head_dim, hp.rope_base);
@@ -314,6 +316,8 @@ impl<'a> Qwen2Moe<'a> {
         rope_text(&mut q, hd, hd, pos, base);
         let mut k = kraw.to_vec();
         rope_text(&mut k, hd, hd, pos, base);
+        tr.trace(&format!("Qcur-{il}"), &q);
+        tr.trace(&format!("Kcur-{il}"), &k);
         attend_ungated(
             &AttnShape {
                 n_head: hp.n_head,
@@ -335,6 +339,24 @@ impl<'a> Qwen2Moe<'a> {
     /// [`ModelError::BadToken`] (nothing is consumed); [`ModelError::NonFinite`] (the state must then be discarded or
     /// restored from a checkpoint).
     pub fn forward(&self, st: &mut SeqState, token: u32) -> Result<Vec<f32>, ModelError> {
+        self.forward_traced(st, token, &mut NoTrace)
+    }
+
+    /// [`Self::forward`] with the intermediate activations passed to `tr`, named as llama.cpp names its graph nodes
+    /// (`attn_norm-N`, `Qcur-N` and `Kcur-N` after RoPE, `Vcur-N`, `kqv_out-N`, `ffn_inp-N`, `ffn_norm-N`,
+    /// `ffn_moe_logits-N`, `ffn_moe_probs-N`, `ffn_moe_weights-N`, `ffn_moe_out-N` (routed sum), `ffn_shexp_gate_inp-N`
+    /// (the shared gate's logit `z`), `ffn_shexp_gate-N` (this engine's `sigmoid(z)`; llama.cpp's is `silu(z)/z`),
+    /// `ffn_shexp-N`, `ffn_out-N`, `l_out-N`, `result_norm`, `result_output`). Tracing does not change the output
+    /// (S17c-U12 diagnostics).
+    ///
+    /// # Errors
+    /// As [`Self::forward`].
+    pub fn forward_traced(
+        &self,
+        st: &mut SeqState,
+        token: u32,
+        tr: &mut dyn Tracer,
+    ) -> Result<Vec<f32>, ModelError> {
         let hp = &self.hp;
         if token as usize >= hp.n_vocab {
             return Err(ModelError::BadToken(token));
@@ -346,6 +368,7 @@ impl<'a> Qwen2Moe<'a> {
         let (mut cur, mut mixed, mut ffn) = (vec![0f32; e], vec![0f32; e], vec![0f32; e]);
         for (il, layer) in self.layers.iter().enumerate() {
             rms_norm_weighted(&x, &layer.attn_norm, hp.eps, &mut cur);
+            tr.trace(&format!("attn_norm-{il}"), &cur);
             let (mut qraw, mut kraw, mut vraw) = (
                 vec![0f32; nh * hd],
                 vec![0f32; nkv * hd],
@@ -357,33 +380,53 @@ impl<'a> Qwen2Moe<'a> {
             add_bias(&mut kraw, &layer.bk);
             layer.v.matvec(&cur, &mut vraw);
             add_bias(&mut vraw, &layer.bv);
+            tr.trace(&format!("Vcur-{il}"), &vraw);
             let mut att = vec![0f32; nh * hd];
             let LayerState::Attn(cache) = &mut st.layers[il] else {
                 unreachable!("qwen2moe states hold only attention caches")
             };
-            self.attend_token(cache, pos, (&qraw, &kraw, &vraw), &mut att);
+            self.attend_token(cache, pos, (&qraw, &kraw, &vraw), &mut att, (il, tr));
+            tr.trace(&format!("kqv_out-{il}"), &att);
             layer.o.matvec(&att, &mut mixed);
             for (m, &r) in mixed.iter_mut().zip(&x) {
                 *m += r;
             }
             ensure_finite(&mixed, il, "attention output")?;
+            tr.trace(&format!("ffn_inp-{il}"), &mixed);
             rms_norm_weighted(&mixed, &layer.ffn_norm, hp.eps, &mut cur);
+            tr.trace(&format!("ffn_norm-{il}"), &cur);
+            tr.trace(
+                &format!("ffn_shexp_gate_inp-{il}"),
+                &[dot(&layer.moe.sh_gate_inp, &cur)],
+            );
             moe_forward_with(
                 &layer.moe,
                 &cur,
                 hp.n_expert_used,
                 NORM_TOPK,
                 &mut ffn,
-                &mut |_, _| {},
+                &mut |n, d| match n {
+                    "ffn_moe_logits" | "ffn_moe_probs" => tr.trace(&format!("{n}-{il}"), d),
+                    "ffn_moe_weights_norm" => tr.trace(&format!("ffn_moe_weights-{il}"), d),
+                    "ffn_moe_routed" => tr.trace(&format!("ffn_moe_out-{il}"), d),
+                    "shared_expert_gate_sigmoid" => tr.trace(&format!("ffn_shexp_gate-{il}"), d),
+                    "ffn_shexp" => tr.trace(&format!("ffn_shexp-{il}"), d),
+                    // per-expert gate, up, swiglu and down outputs: not compared with llama.cpp
+                    _ => {}
+                },
             );
             ensure_finite(&ffn, il, "expert output")?;
+            tr.trace(&format!("ffn_out-{il}"), &ffn);
             for ((xo, &f), &r) in x.iter_mut().zip(&ffn).zip(&mixed) {
                 *xo = f + r;
             }
+            tr.trace(&format!("l_out-{il}"), &x);
         }
         rms_norm_weighted(&x, &self.output_norm, hp.eps, &mut cur);
+        tr.trace("result_norm", &cur);
         let mut logits = vec![0f32; hp.n_vocab];
         self.output.matvec(&cur, &mut logits);
+        tr.trace("result_output", &logits);
         ensure_finite(&logits, hp.n_layer, "logits")?;
         st.pos += 1;
         Ok(logits)
@@ -468,6 +511,7 @@ impl<'a> Qwen2Moe<'a> {
                         &vraw[ti * nkv * hd..(ti + 1) * nkv * hd],
                     ),
                     &mut att[ti * nh * hd..(ti + 1) * nh * hd],
+                    (0, &mut NoTrace),
                 );
             }
             layer.o.matmul(&att, t, &mut mixed);

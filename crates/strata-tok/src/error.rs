@@ -34,6 +34,14 @@ pub enum TokError {
     /// A token string contains characters outside the byte alphabet.
     #[error("token {0} contains a character outside the byte alphabet")]
     NotByteToken(u32),
+    /// A special-token metadata key holds a value of the wrong type (S02-R020).
+    #[error("GGUF key {key} is unusable: {reason}")]
+    BadSpecialToken {
+        /// The GGUF key.
+        key: &'static str,
+        /// What the key must hold.
+        reason: &'static str,
+    },
     /// Error reading the GGUF.
     #[error(transparent)]
     Gguf(#[from] strata_gguf::GgufError),
