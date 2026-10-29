@@ -39,6 +39,16 @@ impl RespError {
             code: None,
         }
     }
+    /// 502 `structured_output_failed` (spec S12e-R009).
+    pub(crate) fn structured(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            kind: "structured_output_failed",
+            message: message.into(),
+            param: None,
+            code: Some("structured_output_failed"),
+        }
+    }
     fn coded(mut self, code: &'static str) -> Self {
         self.code = Some(code);
         self
@@ -571,23 +581,24 @@ pub fn parse_request(body: &Value) -> Result<(ChatRequest, Parsed), RespError> {
             RespError::bad("reasoning.effort: expected a string", "reasoning.effort")
         })?;
     }
-    if let Some(fmt) = obj.get("text").and_then(|t| t.get("format"))
-        && fmt.get("type").and_then(Value::as_str) == Some("json_schema")
-    {
-        return Err(RespError::bad(
-            "structured output (json_schema) is not supported yet",
-            "text.format.type",
-        )
-        .coded("unsupported_parameter"));
-    }
+    let response_format = text_format(obj)?;
     let messages = input_messages(obj)?;
     let (tools, names) = request_tools(obj)?;
+    let format = crate::structured::Format::parse(response_format.as_ref(), tools.is_some())
+        .map_err(|e| {
+            RespError::bad(
+                e.message.replace("response_format", "text.format"),
+                "text.format",
+            )
+        })?
+        .map(std::sync::Arc::new);
     let encrypted = obj
         .get("include")
         .and_then(Value::as_array)
         .is_some_and(|a| a.iter().any(|v| v == "reasoning.encrypted_content"));
     let force = crate::toolcall::forced_opening(obj.get("tool_choice"), tools.as_deref());
     let chat = ChatRequest {
+        format,
         force,
         messages,
         tools,
@@ -605,6 +616,40 @@ pub fn parse_request(body: &Value) -> Result<(ChatRequest, Parsed), RespError> {
             echo: body.clone(),
         },
     ))
+}
+
+/// `text.format` as the chat path's `response_format` (`None`: plain text; spec S12e-R012).
+fn text_format(obj: &Map<String, Value>) -> Result<Option<Value>, RespError> {
+    let Some(text) = obj.get("text").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(text) = text.as_object() else {
+        return Err(RespError::bad("text must be an object", "text"));
+    };
+    let Some(fmt) = text.get("format").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(fmt) = fmt.as_object() else {
+        return Err(RespError::bad(
+            "text.format must be an object",
+            "text.format",
+        ));
+    };
+    match fmt.get("type").and_then(Value::as_str) {
+        None | Some("text") => Ok(None),
+        Some("json_object") => Ok(Some(json!({"type": "json_object"}))),
+        Some("json_schema") => {
+            let spec: Map<String, Value> = ["name", "schema", "strict", "description"]
+                .iter()
+                .filter_map(|k| fmt.get(*k).map(|v| ((*k).to_owned(), v.clone())))
+                .collect();
+            Ok(Some(json!({"type": "json_schema", "json_schema": spec})))
+        }
+        Some(_) => Err(RespError::bad(
+            "text.format.type must be text, json_object or json_schema",
+            "text.format.type",
+        )),
+    }
 }
 
 /// Builds Responses items and typed events from the generation's pieces.
@@ -831,17 +876,19 @@ impl Assembler {
                 let r = self.response.clone();
                 out.push(self.event(kind, json!({"response": r})));
             }
-            Out::Failed(m) => {
-                if self.open.is_some() {
-                    let at = self.open.take().expect("open");
-                    self.response["output"][at]["status"] = json!("incomplete");
-                }
-                self.response["status"] = json!("failed");
-                self.response["error"] = json!({"code": "server_error", "message": m});
-                let r = self.response.clone();
-                out.push(self.event("response.failed", json!({"response": r})));
-            }
+            Out::Failed(m) => out.extend(self.fail("server_error", &m)),
         }
         out
+    }
+
+    /// Ends the response as failed with `code` (a single `response.failed` event).
+    pub fn fail(&mut self, code: &str, message: &str) -> Vec<Value> {
+        if let Some(at) = self.open.take() {
+            self.response["output"][at]["status"] = json!("incomplete");
+        }
+        self.response["status"] = json!("failed");
+        self.response["error"] = json!({"code": code, "message": message});
+        let r = self.response.clone();
+        vec![self.event("response.failed", json!({"response": r}))]
     }
 }

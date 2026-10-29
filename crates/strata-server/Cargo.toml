@@ -11,6 +11,8 @@ publish.workspace = true
 axum = { version = "0.8.4", features = ["json"] }
 base64 = "0.22.1"
 futures-util = "0.3.31"
+jsonschema = { version = "0.33", default-features = false }
+serde = "1"
 serde_json = { version = "1.0.140", features = ["preserve_order"] }
 strata-config = { path = "../strata-config" }
 strata-engine = { path = "../strata-engine" }

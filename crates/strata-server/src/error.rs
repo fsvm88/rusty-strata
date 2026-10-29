@@ -53,9 +53,21 @@ impl ApiError {
             message: message.into(),
         }
     }
+    /// 502 `structured_output_failed` (spec S12e-R009).
+    #[must_use]
+    pub fn structured(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            kind: "structured_output_failed",
+            message: message.into(),
+        }
+    }
     /// The JSON body.
     #[must_use]
     pub fn body(&self) -> serde_json::Value {
+        if self.kind == "structured_output_failed" {
+            return json!({"error": {"type": self.kind, "code": self.kind, "message": self.message}});
+        }
         json!({"error": {"type": self.kind, "message": self.message}})
     }
 }

@@ -25,6 +25,8 @@ pub struct ChatRequest {
     pub stop: Vec<String>,
     /// Text that opens the call a forced `tool_choice` demands (spec S12d-R007).
     pub force: Option<String>,
+    /// JSON answer format to enforce by validation (spec S12e).
+    pub format: Option<std::sync::Arc<crate::structured::Format>>,
 }
 
 /// Maps a client's reasoning effort spelling onto the template's kwargs (spec S12 pipeline step 2).
@@ -232,7 +234,15 @@ pub fn parse_chat_request(req: &Value) -> Result<ChatRequest, ApiError> {
     let sampling = parse_sampling(req)?;
     let stop = stop_strings(req).map_err(ApiError::invalid)?;
     let force = crate::toolcall::forced_opening(obj.get("tool_choice"), tools.as_deref());
+    let format = crate::structured::Format::parse(obj.get("response_format"), tools.is_some())?
+        .map(std::sync::Arc::new);
+    if format.is_some() && tools.is_some() {
+        return Err(ApiError::invalid(
+            "structured response_format with tools/MCP is not supported",
+        ));
+    }
     Ok(ChatRequest {
+        format,
         force,
         messages,
         tools,

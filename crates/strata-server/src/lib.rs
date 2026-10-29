@@ -12,6 +12,7 @@ pub mod responses;
 pub mod security;
 pub mod slots;
 pub mod stop;
+pub mod structured;
 pub mod think;
 pub mod toolcall;
 
@@ -279,6 +280,9 @@ pub(crate) fn prepare_request(
     fit_max_tokens: bool,
     mut req: ChatRequest,
 ) -> Result<Prepared, ApiError> {
+    if let Some(f) = &req.format {
+        f.inject(&mut req.messages);
+    }
     let tok = engine.tokenizer();
     let literals = tok.special_literals();
     // special-token text typed by the user must stay text (spec S12 cluster 2)
@@ -579,6 +583,7 @@ async fn chat_completions(
     let engine = s.engine.clone();
     let prepared = tokio::task::block_in_place(|| prepare(engine.as_ref(), &s.config, &body))?;
     let stream = prepared.req.stream;
+    let format = prepared.req.format.clone();
     let model = s.engine.model_name().to_owned();
     let (id, created) = (
         new_id(&s),
@@ -597,7 +602,7 @@ async fn chat_completions(
         s.config.engine_silence,
     );
     let chunk = move |delta: Value, finish: Value| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
-    if stream {
+    if stream && format.is_none() {
         let state = s.clone();
         let events =
             async_stream_events(rx, chunk, move || format!("call_{}", new_hex(&state, 24)));
@@ -632,6 +637,39 @@ async fn chat_completions(
     }
     let (finish, pt, ct, cached) =
         last.ok_or_else(|| ApiError::server("the engine ended without a result"))?;
+    let verdict = format.as_ref().map(|f| f.validate(&content, finish));
+    if let Some(v) = &verdict {
+        match v {
+            Ok(canonical) => content.clone_from(canonical),
+            // a stream carries the error as its one event (spec S12e-R009); nothing else was sent
+            Err(e) if stream => {
+                let events = vec![
+                    Ok::<_, Infallible>(Event::default().data(e.body().to_string())),
+                    Ok(Event::default().data("[DONE]")),
+                ];
+                return Ok(Sse::new(tokio_stream::iter(events)).into_response());
+            }
+            Err(e) => return Err(e.clone()),
+        }
+    }
+    if stream {
+        // spec S12e-R010: the validated answer arrives whole
+        let mut last = chunk(json!({}), json!(finish));
+        last["usage"] = json!({"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct,
+            "prompt_tokens_details": {"cached_tokens": cached}});
+        let mut deltas = vec![json!({"role": "assistant", "content": ""})];
+        if !reasoning.is_empty() {
+            deltas.push(json!({"reasoning_content": reasoning}));
+        }
+        deltas.push(json!({"content": content}));
+        let mut events: Vec<Result<Event, Infallible>> = deltas
+            .into_iter()
+            .map(|d| Ok(Event::default().data(chunk(d, Value::Null).to_string())))
+            .collect();
+        events.push(Ok(Event::default().data(last.to_string())));
+        events.push(Ok(Event::default().data("[DONE]")));
+        return Ok(Sse::new(tokio_stream::iter(events)).into_response());
+    }
     let c = chunk(json!({}), json!(finish));
     let mut message = json!({"role": "assistant", "content": if content.is_empty() { Value::Null } else { json!(content) }});
     if !reasoning.is_empty() {
@@ -851,6 +889,7 @@ async fn props(
         "total_slots": 1, "model_alias": s.engine.model_name(), "chat_template": s.engine.chat_template().source(),
         "chat_template_caps": s.caps, "modalities": {"vision": false}, "models_autoload": false, "is_sleeping": false,
         "build_info": format!("Strata (Rust) {}", env!("CARGO_PKG_VERSION")),
+        "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate"},
     });
     if let Some(path) = s.engine.model_path() {
         p["model_path"] = json!(path);
@@ -915,6 +954,12 @@ async fn no_stored_responses() -> responses::RespError {
 }
 
 /// `POST /v1/responses` (spec S12c).
+fn sse_event(e: &Value) -> Event {
+    Event::default()
+        .event(e["type"].as_str().unwrap_or("message"))
+        .data(e.to_string())
+}
+
 async fn responses(
     State(s): State<Shared>,
     headers: HeaderMap,
@@ -934,6 +979,7 @@ async fn responses(
         ))
     })?;
     let stream = prepared.req.stream;
+    let format = prepared.req.format.clone();
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -955,18 +1001,84 @@ async fn responses(
     );
     let state = s.clone();
     let mut call_id = move || format!("call_{}", new_hex(&state, 24));
-    let sse = |e: Value| {
-        Event::default()
-            .event(e["type"].as_str().unwrap_or("message"))
-            .data(e.to_string())
-    };
+    if let Some(f) = format {
+        // spec S12e-R012: buffer, validate, then replay the whole answer (or one failure)
+        let mut outs = Vec::new();
+        while let Some(o) = rx.recv().await {
+            outs.push(o);
+        }
+        let called = outs.iter().any(|o| matches!(o, Out::Call { .. }));
+        let content: String = outs
+            .iter()
+            .filter_map(|o| match o {
+                Out::Piece(Kind::Content, t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        let finish = outs.iter().find_map(|o| match o {
+            Out::Done { finish, .. } => Some(*finish),
+            _ => None,
+        });
+        let failure = outs.iter().find_map(|o| match o {
+            Out::Failed(m) => Some(m.clone()),
+            _ => None,
+        });
+        let verdict = match (failure, finish) {
+            (Some(m), _) => return Err(ApiError::server(m).into()),
+            (None, None) => {
+                return Err(ApiError::server("the engine ended without a result").into());
+            }
+            (None, Some(_)) if called => Ok(None),
+            (None, Some(fin)) => f.validate(&content, fin).map(Some),
+        };
+        let mut replay = Vec::new();
+        let mut events = asm.start();
+        match verdict {
+            Err(e) => events.extend(asm.fail("structured_output_failed", &e.message)),
+            Ok(canonical) => {
+                let mut placed = canonical.is_none();
+                for o in outs {
+                    match o {
+                        Out::Piece(Kind::Content, _) => {
+                            if let (false, Some(c)) = (placed, &canonical) {
+                                replay.push(Out::Piece(Kind::Content, c.clone()));
+                                placed = true;
+                            }
+                        }
+                        other => replay.push(other),
+                    }
+                }
+                for o in replay {
+                    events.extend(asm.push(o, &mut call_id));
+                }
+            }
+        }
+        if stream {
+            let events = events
+                .into_iter()
+                .map(move |e| Ok::<Event, Infallible>(sse_event(&e)));
+            return Ok(Sse::new(tokio_stream::iter(events)).into_response());
+        }
+        let done = events
+            .pop()
+            .ok_or_else(|| ApiError::server("the engine ended without a result"))?;
+        return match done["type"].as_str() {
+            Some("response.failed") => Err(responses::RespError::structured(
+                done["response"]["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default(),
+            )),
+            _ => Ok(axum::Json(done["response"].clone()).into_response()),
+        };
+    }
+    let sse = sse_event;
     if stream {
         let head = tokio_stream::iter(asm.start());
         let body = ReceiverStream::new(rx)
             .flat_map(move |o| tokio_stream::iter(asm.push(o, &mut call_id)));
         let events = head
             .chain(body)
-            .map(move |e| Ok::<Event, Infallible>(sse(e)));
+            .map(move |e| Ok::<Event, Infallible>(sse(&e)));
         return Ok(Sse::new(events)
             .keep_alive(KeepAlive::default())
             .into_response());

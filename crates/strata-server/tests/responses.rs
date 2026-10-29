@@ -407,16 +407,58 @@ async fn stream_length_ends_incomplete() {
 }
 
 // covers S12c-R012
+// covers S12e-R012
 #[tokio::test(flavor = "multi_thread")]
-async fn json_schema_is_refused_until_structured_output_exists() {
-    let e = Arc::new(MockEngine::new(&["{}"]));
-    let a = app(e);
-    let (st, body) = post(&a, &json!({"input": "x", "text": {"format": {"type": "json_schema", "name": "n", "schema": {}}}})).await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
+async fn text_format_json_schema_is_validated() {
+    let schema =
+        json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]});
+    let req = |extra: Value| {
+        let mut r = json!({"input": "x", "text": {"format": {"type": "json_schema", "name": "n", "schema": schema, "strict": true}}});
+        for (k, v) in extra.as_object().unwrap() {
+            r[k] = v.clone();
+        }
+        r
+    };
+    let a = app(Arc::new(MockEngine::new(&["</think>{\"a\": 1}"])));
+    let (st, body) = post(&a, &req(json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["status"], "completed");
+    let text = v["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "message")
+        .unwrap()["content"][0]["text"]
+        .clone();
+    assert_eq!(text, "{\"a\":1}");
+
+    let a = app(Arc::new(MockEngine::new(&["</think>{\"a\": \"no\"}"])));
+    let (st, body) = post(&a, &req(json!({}))).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{body}");
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
-        "unsupported_parameter"
+        "structured_output_failed"
     );
+    let (_, body) = post(&a, &req(json!({"stream": true}))).await;
+    let evs = events(&body);
+    assert_eq!(evs.last().unwrap()["type"], "response.failed");
+    assert_eq!(
+        evs.last().unwrap()["response"]["error"]["code"],
+        "structured_output_failed"
+    );
+    assert!(
+        !evs.iter()
+            .any(|e| e["type"] == "response.output_text.delta"),
+        "{body}"
+    );
+
+    let (st, _) = post(
+        &a,
+        &json!({"input": "x", "text": {"format": {"type": "json_schema", "name": "n"}}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(
         post(
             &a,
@@ -424,6 +466,6 @@ async fn json_schema_is_refused_until_structured_output_exists() {
         )
         .await
         .0,
-        StatusCode::OK
+        StatusCode::OK // plain text is never validated
     );
 }
