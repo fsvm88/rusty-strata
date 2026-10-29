@@ -519,6 +519,7 @@ async fn template_refusal_is_a_400_with_its_message() {
 }
 
 // covers S12a-R012
+// covers S10-R007
 #[tokio::test(flavor = "multi_thread")]
 async fn one_generation_at_a_time() {
     let e = Arc::new(MockEngine::new(&["</think>0123456789"]).with_delay(Duration::from_millis(5)));

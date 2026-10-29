@@ -216,3 +216,22 @@ fn chunked_prefill_with_a_ple_block_is_bit_identical_too() {
     drop(set);
     std::fs::remove_file(path).unwrap();
 }
+
+// covers S09-R003
+#[test]
+fn only_the_last_position_gets_logits_unless_asked() {
+    with_model(|m| {
+        let nv = m.hp.n_vocab;
+        let mut a = m.new_state();
+        assert_eq!(
+            m.forward_batch(&mut a, &PROMPT).unwrap().len(),
+            nv,
+            "one row for a prompt chunk"
+        );
+        let mut b = m.new_state();
+        assert_eq!(
+            m.forward_batch_all(&mut b, &PROMPT).unwrap().len(),
+            PROMPT.len() * nv
+        );
+    });
+}
