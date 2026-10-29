@@ -1,0 +1,844 @@
+//! OpenAI Responses API, stateless (spec S12c): request normalisation and the item/event assembler.
+
+use std::collections::HashMap;
+
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use serde_json::{Map, Value, json};
+
+use crate::Out;
+use crate::error::ApiError;
+use crate::openai::{ChatRequest, effort_kwargs, parse_sampling};
+use crate::think::Kind;
+
+const ENCRYPTED_PREFIX: &str = "strata.r1:";
+
+/// A request error in the Responses envelope `{"error": {message, type, param, code}}`.
+#[derive(Debug)]
+pub struct RespError {
+    /// HTTP status.
+    pub status: StatusCode,
+    /// `type`.
+    pub kind: &'static str,
+    /// Message.
+    pub message: String,
+    /// Offending parameter.
+    pub param: Option<String>,
+    /// Machine code.
+    pub code: Option<&'static str>,
+}
+
+impl RespError {
+    fn bad(message: impl Into<String>, param: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            kind: "invalid_request_error",
+            message: message.into(),
+            param: Some(param.into()),
+            code: None,
+        }
+    }
+    fn coded(mut self, code: &'static str) -> Self {
+        self.code = Some(code);
+        self
+    }
+}
+
+impl From<ApiError> for RespError {
+    fn from(e: ApiError) -> Self {
+        Self {
+            status: e.status,
+            kind: e.kind,
+            message: e.message,
+            param: None,
+            code: None,
+        }
+    }
+}
+
+impl IntoResponse for RespError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            axum::Json(json!({"error": {"message": self.message, "type": self.kind, "param": self.param, "code": self.code}})),
+        )
+            .into_response()
+    }
+}
+
+/// Template tool name -> (namespace, name, kind) for mapping calls back.
+pub type Names = HashMap<String, (Option<String>, String, String)>;
+
+/// What the response needs of the request besides the chat-path request.
+pub struct Parsed {
+    /// How template tool names map back to Responses items.
+    pub names: Names,
+    /// `include` asked for `reasoning.encrypted_content`.
+    pub encrypted: bool,
+    /// The request as sent (echoed in the response object).
+    pub echo: Value,
+}
+
+fn text_of_parts(content: &Value, param: &str) -> Result<String, RespError> {
+    match content {
+        Value::Null => Ok(String::new()),
+        Value::String(s) => Ok(s.clone()),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            for (j, part) in parts.iter().enumerate() {
+                if let Some(s) = part.as_str() {
+                    out.push_str(s);
+                    continue;
+                }
+                let Some(o) = part.as_object() else {
+                    return Err(RespError::bad(
+                        "expected a content part object",
+                        format!("{param}[{j}]"),
+                    ));
+                };
+                let text = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("");
+                match o.get("type").and_then(Value::as_str) {
+                    Some(
+                        "input_text" | "output_text" | "text" | "summary_text" | "reasoning_text",
+                    ) => out.push_str(text("text")),
+                    Some("refusal") => out.push_str(text("refusal")),
+                    Some("input_image" | "image_url") => {
+                        return Err(RespError::bad(
+                            "images are not supported by this server",
+                            format!("{param}[{j}]"),
+                        )
+                        .coded("unsupported_parameter"));
+                    }
+                    _ => {
+                        return Err(RespError::bad(
+                            "content parts of this type are not supported (text is)",
+                            format!("{param}[{j}].type"),
+                        )
+                        .coded("unsupported_parameter"));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(RespError::bad(
+            "expected a string or an array of content parts",
+            param,
+        )),
+    }
+}
+
+fn reasoning_text(item: &Value, param: &str) -> Result<String, RespError> {
+    let texts: String = item
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|p| {
+            matches!(
+                p.get("type").and_then(Value::as_str),
+                Some("reasoning_text" | "text")
+            )
+        })
+        .filter_map(|p| p.get("text").and_then(Value::as_str))
+        .collect();
+    if !texts.is_empty() {
+        return Ok(texts);
+    }
+    if let Some(enc) = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .and_then(|e| e.strip_prefix(ENCRYPTED_PREFIX))
+    {
+        let damaged = || {
+            RespError::bad(
+                "this reasoning item's encrypted_content is damaged",
+                format!("{param}.encrypted_content"),
+            )
+            .coded("invalid_encrypted_content")
+        };
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(enc)
+            .map_err(|_| damaged())?;
+        let v: Value = serde_json::from_slice(&raw).map_err(|_| damaged())?;
+        return v
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(damaged);
+    }
+    Ok(String::new())
+}
+
+fn arguments_of(raw: Option<&Value>, param: &str) -> Result<Value, RespError> {
+    match raw {
+        None | Some(Value::Null) => Ok(json!({})),
+        Some(v @ Value::Object(_)) => Ok(v.clone()),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(json!({})),
+        Some(Value::String(s)) => Ok(match serde_json::from_str::<Value>(s) {
+            Ok(v @ Value::Object(_)) => v,
+            Ok(v) => json!({"arguments": v}),
+            Err(_) => json!({"arguments": s}),
+        }),
+        Some(_) => Err(RespError::bad(
+            "function_call arguments must be a JSON string",
+            param,
+        )),
+    }
+}
+
+fn tool_output(item: &Value, param: &str) -> Result<String, RespError> {
+    match item.get("output") {
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(v @ Value::Object(_)) => Ok(strata_template::py_json::dumps(v, None, false)),
+        Some(v) => text_of_parts(v, &format!("{param}.output")),
+        None => Ok(String::new()),
+    }
+}
+
+fn call_id_of(m: &Value) -> Option<&str> {
+    m.get("_call_id").and_then(Value::as_str)
+}
+
+/// Each run of tool messages follows the call order of the assistant turn before it; private ids are dropped.
+fn order_tool_results(messages: &mut [Value]) {
+    let mut i = 0;
+    while i < messages.len() {
+        if messages[i]["role"] != "tool" {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < messages.len() && messages[j]["role"] == "tool" {
+            j += 1;
+        }
+        let order: Vec<String> = if i == 0 {
+            vec![]
+        } else {
+            messages[i - 1]["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| call_id_of(c).map(str::to_owned))
+                .collect()
+        };
+        let rank = |m: &Value| {
+            call_id_of(m)
+                .and_then(|id| order.iter().position(|o| o == id))
+                .unwrap_or(order.len())
+        };
+        messages[i..j].sort_by_key(rank);
+        i = j;
+    }
+    for m in messages {
+        if let Some(o) = m.as_object_mut() {
+            o.remove("_call_id");
+            if let Some(calls) = o.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                for c in calls {
+                    if let Some(co) = c.as_object_mut() {
+                        co.remove("_call_id");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn input_messages(req: &Map<String, Value>) -> Result<Vec<Value>, RespError> {
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(ins) = req.get("instructions").filter(|v| !v.is_null()) {
+        let t = text_of_parts(ins, "instructions")?;
+        if !t.is_empty() {
+            messages.push(json!({"role": "system", "content": t}));
+        }
+    }
+    let items = match req.get("input") {
+        None | Some(Value::Null) => {
+            return Err(RespError::bad(
+                "input is required: a string or an array of input items",
+                "input",
+            )
+            .coded("missing_required_parameter"));
+        }
+        Some(Value::String(s)) => vec![json!({"type": "message", "role": "user", "content": s})],
+        Some(Value::Array(a)) => a.clone(),
+        Some(_) => {
+            return Err(RespError::bad(
+                "input must be a string or an array of input items",
+                "input",
+            ));
+        }
+    };
+    let mut thinking = String::new();
+    // index in `messages` of the assistant turn the next function_call joins
+    let mut open: Option<usize> = None;
+    let new_turn = |messages: &mut Vec<Value>, thinking: &mut String, content: String| {
+        let mut m = json!({"role": "assistant", "content": content});
+        if !thinking.is_empty() {
+            m["reasoning_content"] = json!(std::mem::take(thinking));
+        }
+        messages.push(m);
+        messages.len() - 1
+    };
+    for (i, item) in items.iter().enumerate() {
+        let param = format!("input[{i}]");
+        let Some(o) = item.as_object() else {
+            return Err(RespError::bad("expected an input item object", param));
+        };
+        let kind = o
+            .get("type")
+            .and_then(Value::as_str)
+            .or(o.contains_key("role").then_some("message"));
+        match kind {
+            Some("message") => {
+                let role = o.get("role").and_then(Value::as_str).unwrap_or("");
+                if !matches!(role, "user" | "assistant" | "system" | "developer") {
+                    return Err(RespError::bad(
+                        format!("unknown message role {role:?}"),
+                        format!("{param}.role"),
+                    ));
+                }
+                let content = text_of_parts(
+                    o.get("content").unwrap_or(&Value::Null),
+                    &format!("{param}.content"),
+                )?;
+                if role == "assistant" {
+                    open = Some(new_turn(&mut messages, &mut thinking, content));
+                } else {
+                    open = None;
+                    thinking.clear();
+                    messages.push(json!({"role": if role == "developer" { "system" } else { role }, "content": content}));
+                }
+            }
+            Some("reasoning") => {
+                let t = reasoning_text(item, &param)?;
+                if !t.is_empty() {
+                    if let Some(k) = open {
+                        let m = &messages[k];
+                        if m.get("tool_calls").is_some()
+                            || m["content"].as_str().is_some_and(|c| !c.is_empty())
+                        {
+                            open = None;
+                        }
+                    }
+                    thinking.push_str(&t);
+                }
+            }
+            Some(k @ ("function_call" | "custom_tool_call")) => {
+                let Some(name) = o
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty())
+                else {
+                    return Err(RespError::bad(
+                        "a function_call needs a name",
+                        format!("{param}.name"),
+                    ));
+                };
+                let name = match o
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty())
+                {
+                    Some(ns) => format!("{ns}.{name}"),
+                    None => name.to_owned(),
+                };
+                let args = if k == "function_call" {
+                    arguments_of(o.get("arguments"), &format!("{param}.arguments"))?
+                } else {
+                    json!({"input": o.get("input").and_then(Value::as_str).unwrap_or("")})
+                };
+                let idx = match open {
+                    Some(k) if thinking.is_empty() => k,
+                    _ => new_turn(&mut messages, &mut thinking, String::new()),
+                };
+                open = Some(idx);
+                let calls = messages[idx]
+                    .as_object_mut()
+                    .expect("object")
+                    .entry("tool_calls")
+                    .or_insert_with(|| json!([]));
+                calls.as_array_mut().expect("array").push(json!({"function": {"name": name, "arguments": args}, "_call_id": o.get("call_id")}));
+            }
+            Some("function_call_output" | "custom_tool_call_output") => {
+                messages.push(json!({"role": "tool", "content": tool_output(item, &param)?, "_call_id": o.get("call_id")}));
+                open = None;
+                thinking.clear();
+            }
+            Some("additional_tools") => {}
+            Some("item_reference") => {
+                return Err(RespError::bad(
+                    "item references need stored responses, and this server keeps none: send the items themselves",
+                    param,
+                )
+                .coded("unsupported_parameter"));
+            }
+            other => {
+                return Err(RespError::bad(
+                    format!("input items of type {other:?} are not supported"),
+                    format!("{param}.type"),
+                )
+                .coded("unsupported_parameter"));
+            }
+        }
+    }
+    order_tool_results(&mut messages);
+    // leading system messages merge; later ones become user messages in place
+    let lead = messages
+        .iter()
+        .take_while(|m| m["role"] == "system")
+        .count();
+    if lead > 1 {
+        let joined = messages[..lead]
+            .iter()
+            .filter_map(|m| m["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        messages.splice(..lead, [json!({"role": "system", "content": joined})]);
+    }
+    for m in messages.iter_mut().skip(1) {
+        if m["role"] == "system" {
+            m["role"] = json!("user");
+        }
+    }
+    Ok(messages)
+}
+
+fn request_tools(req: &Map<String, Value>) -> Result<(Option<Vec<Value>>, Names), RespError> {
+    let mut given: Vec<Value> = match req.get("tools") {
+        None | Some(Value::Null) => vec![],
+        Some(Value::Array(a)) => a.clone(),
+        Some(_) => return Err(RespError::bad("tools must be an array", "tools")),
+    };
+    for item in req
+        .get("input")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if item.get("type").and_then(Value::as_str) == Some("additional_tools")
+            && let Some(extra) = item.get("tools").and_then(Value::as_array)
+        {
+            given.extend(extra.iter().cloned());
+        }
+    }
+    let mut tools = Vec::new();
+    let mut names = Names::new();
+    let mut add = |tool: &Value,
+                   param: String,
+                   ns: Option<&str>,
+                   ns_desc: &str|
+     -> Result<(), RespError> {
+        let Some(name) = tool
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+        else {
+            return Err(RespError::bad(
+                "a tool needs a name",
+                format!("{param}.name"),
+            ));
+        };
+        let kind = tool
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("function");
+        let flat = ns.map_or_else(|| name.to_owned(), |n| format!("{n}.{name}"));
+        let mut description = tool
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if !ns_desc.is_empty() {
+            description = if description.is_empty() {
+                ns_desc.to_owned()
+            } else {
+                format!("{ns_desc}\n\n{description}")
+            };
+        }
+        let params = if kind == "function" {
+            tool.get("parameters")
+                .filter(|p| p.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object", "properties": {}}))
+        } else {
+            if let Some(f) = tool.get("format").filter(|f| f["type"] == "grammar")
+                && let Some(def) = f.get("definition").and_then(Value::as_str)
+            {
+                description.push_str(&format!(
+                    "\n\nThe input must follow this {} grammar:\n{def}",
+                    f.get("syntax").and_then(Value::as_str).unwrap_or("")
+                ));
+            }
+            json!({"type": "object", "properties": {"input": {"type": "string", "description": "the raw input"}}, "required": ["input"]})
+        };
+        tools.push(json!({"name": flat, "description": description, "parameters": params}));
+        names.insert(
+            flat,
+            (ns.map(str::to_owned), name.to_owned(), kind.to_owned()),
+        );
+        Ok(())
+    };
+    for (i, tool) in given.iter().enumerate() {
+        let param = format!("tools[{i}]");
+        match tool.get("type").and_then(Value::as_str) {
+            Some("function" | "custom") => add(tool, param, None, "")?,
+            Some("namespace") => {
+                let ns = tool.get("name").and_then(Value::as_str);
+                let desc = tool
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                for (j, m) in tool
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    if !matches!(
+                        m.get("type").and_then(Value::as_str).unwrap_or("function"),
+                        "function" | "custom"
+                    ) {
+                        return Err(RespError::bad(
+                            "a namespace holds function tools",
+                            format!("{param}.tools[{j}]"),
+                        ));
+                    }
+                    add(m, format!("{param}.tools[{j}]"), ns, desc)?;
+                }
+            }
+            Some(_) => {} // hosted tools: the model cannot run them
+            None => {
+                return Err(RespError::bad(
+                    "a tool needs a type",
+                    format!("{param}.type"),
+                ));
+            }
+        }
+    }
+    if req.get("tool_choice").and_then(Value::as_str) == Some("none") {
+        return Ok((None, names));
+    }
+    Ok(((!tools.is_empty()).then_some(tools), names))
+}
+
+/// Parses a Responses request (spec S12c-R001..R009).
+///
+/// # Errors
+/// [`RespError`] in the Responses envelope.
+pub fn parse_request(body: &Value) -> Result<(ChatRequest, Parsed), RespError> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| RespError::bad("send a JSON object", "body"))?;
+    for k in [
+        "previous_response_id",
+        "conversation",
+        "background",
+        "prompt",
+    ] {
+        if obj
+            .get(k)
+            .is_some_and(|v| !v.is_null() && v != &json!(false) && v != &json!(""))
+        {
+            return Err(RespError::bad(
+                format!("this server keeps no responses (stateless): {k} is not supported, send the whole conversation in input"),
+                k,
+            )
+            .coded("unsupported_parameter"));
+        }
+    }
+    let max_new = match obj.get("max_output_tokens").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => match v.as_u64().filter(|n| *n >= 1 && !v.is_boolean()) {
+            Some(n) => Some(n as usize),
+            None => {
+                return Err(RespError::bad(
+                    "max_output_tokens must be a positive whole number",
+                    "max_output_tokens",
+                ));
+            }
+        },
+    };
+    let reasoning = match obj.get("reasoning").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::Object(o)) => Some(o),
+        Some(_) => return Err(RespError::bad("reasoning must be an object", "reasoning")),
+    };
+    let mut kwargs = Map::new();
+    if let Some(e) = reasoning.and_then(|r| r.get("effort")) {
+        effort_kwargs(e, &mut kwargs).map_err(|_| {
+            RespError::bad("reasoning.effort: expected a string", "reasoning.effort")
+        })?;
+    }
+    if let Some(fmt) = obj.get("text").and_then(|t| t.get("format"))
+        && fmt.get("type").and_then(Value::as_str) == Some("json_schema")
+    {
+        return Err(RespError::bad(
+            "structured output (json_schema) is not supported yet",
+            "text.format.type",
+        )
+        .coded("unsupported_parameter"));
+    }
+    let messages = input_messages(obj)?;
+    let (tools, names) = request_tools(obj)?;
+    let encrypted = obj
+        .get("include")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|v| v == "reasoning.encrypted_content"));
+    let chat = ChatRequest {
+        messages,
+        tools,
+        kwargs,
+        stream: obj.get("stream").and_then(Value::as_bool).unwrap_or(false),
+        max_new,
+        sampling: parse_sampling(body)?,
+        stop: vec![],
+    };
+    Ok((
+        chat,
+        Parsed {
+            names,
+            encrypted,
+            echo: body.clone(),
+        },
+    ))
+}
+
+/// Builds Responses items and typed events from the generation's pieces.
+pub struct Assembler {
+    seq: u64,
+    response: Value,
+    open: Option<usize>,
+    names: Names,
+    encrypted: bool,
+}
+
+fn new_id(prefix: &str, n: u64) -> String {
+    format!("{prefix}_{n:024x}")
+}
+
+impl Assembler {
+    /// A new assembler; `id` is the `resp_...` id.
+    #[must_use]
+    pub fn new(id: String, created: u64, model: &str, p: &Parsed) -> Self {
+        let e = &p.echo;
+        let reasoning = e.get("reasoning").filter(|r| r.is_object());
+        let response = json!({
+            "id": id, "object": "response", "created_at": created, "status": "in_progress", "background": false,
+            "error": null, "incomplete_details": null, "instructions": e.get("instructions"),
+            "max_output_tokens": e.get("max_output_tokens"), "model": model, "output": [],
+            "parallel_tool_calls": e.get("parallel_tool_calls").cloned().unwrap_or(json!(true)),
+            "previous_response_id": null,
+            "reasoning": {"effort": reasoning.and_then(|r| r.get("effort")), "summary": reasoning.and_then(|r| r.get("summary"))},
+            "store": false, "temperature": e.get("temperature"),
+            "text": e.get("text").filter(|t| t.is_object()).cloned().unwrap_or(json!({"format": {"type": "text"}})),
+            "tool_choice": e.get("tool_choice").cloned().unwrap_or(json!("auto")),
+            "tools": e.get("tools").cloned().unwrap_or(json!([])), "top_p": e.get("top_p"),
+            "truncation": "disabled", "usage": null, "user": null,
+            "metadata": e.get("metadata").cloned().unwrap_or(json!({}))});
+        Self {
+            seq: 0,
+            response,
+            open: None,
+            names: p.names.clone(),
+            encrypted: p.encrypted,
+        }
+    }
+
+    fn event(&mut self, kind: &str, data: Value) -> Value {
+        let mut e = json!({"type": kind, "sequence_number": self.seq});
+        self.seq += 1;
+        if let (Some(eo), Some(d)) = (e.as_object_mut(), data.as_object()) {
+            eo.extend(d.clone());
+        }
+        e
+    }
+
+    /// `response.created` and `response.in_progress`.
+    pub fn start(&mut self) -> Vec<Value> {
+        let r = self.response.clone();
+        vec![
+            self.event("response.created", json!({"response": r})),
+            self.event("response.in_progress", json!({"response": r})),
+        ]
+    }
+
+    fn item(&mut self) -> &mut Value {
+        let i = self.open.expect("an open item");
+        &mut self.response["output"][i]
+    }
+
+    fn index(&self) -> usize {
+        self.response["output"]
+            .as_array()
+            .map_or(0, Vec::len)
+            .saturating_sub(1)
+    }
+
+    fn open_item(&mut self, item: Value, out: &mut Vec<Value>) {
+        let is_message = item["type"] == "message";
+        self.response["output"]
+            .as_array_mut()
+            .expect("array")
+            .push(item.clone());
+        self.open = Some(self.index());
+        let at = self.index();
+        out.push(self.event(
+            "response.output_item.added",
+            json!({"output_index": at, "item": item}),
+        ));
+        if is_message {
+            let part =
+                json!({"type": "output_text", "text": "", "annotations": [], "logprobs": []});
+            self.item()["content"] = json!([part.clone()]);
+            let id = self.item()["id"].clone();
+            out.push(self.event(
+                "response.content_part.added",
+                json!({"item_id": id, "output_index": at, "content_index": 0, "part": part}),
+            ));
+        }
+    }
+
+    fn close(&mut self, status: &str, out: &mut Vec<Value>) {
+        let Some(at) = self.open.take() else { return };
+        self.response["output"][at]["status"] = json!(status);
+        let item = self.response["output"][at].clone();
+        let id = item["id"].clone();
+        match item["type"].as_str() {
+            Some("message") => {
+                let part = item["content"][0].clone();
+                out.push(self.event("response.output_text.done", json!({"item_id": id, "output_index": at, "content_index": 0, "text": part["text"], "logprobs": []})));
+                out.push(self.event("response.content_part.done", json!({"item_id": id, "output_index": at, "content_index": 0, "part": part})));
+            }
+            Some("reasoning") => {
+                let text = item["content"][0]["text"].clone();
+                out.push(self.event("response.reasoning_text.done", json!({"item_id": id, "output_index": at, "content_index": 0, "text": text})));
+                if self.encrypted {
+                    let blob = base64::engine::general_purpose::STANDARD.encode(json!({"text": text}).to_string());
+                    self.response["output"][at]["encrypted_content"] = json!(format!("{ENCRYPTED_PREFIX}{blob}"));
+                }
+            }
+            Some("function_call") => out.push(self.event("response.function_call_arguments.done", json!({"item_id": id, "output_index": at, "name": item["name"], "arguments": item["arguments"]}))),
+            Some("custom_tool_call") => out.push(self.event("response.custom_tool_call_input.done", json!({"item_id": id, "output_index": at, "input": item["input"]}))),
+            _ => {}
+        }
+        let item = self.response["output"][at].clone();
+        out.push(self.event(
+            "response.output_item.done",
+            json!({"output_index": at, "item": item}),
+        ));
+    }
+
+    fn append(&mut self, kind: &str, key: &str, delta: &str, extra: Value, out: &mut Vec<Value>) {
+        let at = self.index();
+        let id = self.item()["id"].clone();
+        let slot = if kind == "message" || kind == "reasoning" {
+            &mut self.item()["content"][0]["text"]
+        } else {
+            &mut self.item()[key]
+        };
+        let mut s = slot.as_str().unwrap_or("").to_owned();
+        s.push_str(delta);
+        *slot = json!(s);
+        let name = match kind {
+            "message" => "response.output_text.delta",
+            "reasoning" => "response.reasoning_text.delta",
+            "function_call" => "response.function_call_arguments.delta",
+            _ => "response.custom_tool_call_input.delta",
+        };
+        let mut data = json!({"item_id": id, "output_index": at, "delta": delta});
+        if kind == "message" || kind == "reasoning" {
+            data["content_index"] = json!(0);
+        }
+        if let (Some(d), Some(x)) = (data.as_object_mut(), extra.as_object()) {
+            d.extend(x.clone());
+        }
+        out.push(self.event(name, data));
+    }
+
+    /// Encodes one piece; `call_id` supplies `call_...` ids.
+    pub(crate) fn push(&mut self, o: Out, call_id: &mut dyn FnMut() -> String) -> Vec<Value> {
+        let mut out = Vec::new();
+        match o {
+            Out::Piece(Kind::Reasoning, t) => {
+                if self.open.is_none_or(|_| self.item()["type"] != "reasoning") {
+                    self.close("completed", &mut out);
+                    let id = new_id("rs", self.seq);
+                    self.open_item(json!({"id": id, "type": "reasoning", "status": "in_progress", "summary": [], "content": [{"type": "reasoning_text", "text": ""}]}), &mut out);
+                }
+                self.append("reasoning", "", &t, json!({}), &mut out);
+            }
+            Out::Piece(Kind::Content, t) => {
+                if self.open.is_none_or(|_| self.item()["type"] != "message") {
+                    self.close("completed", &mut out);
+                    let id = new_id("msg", self.seq);
+                    self.open_item(json!({"id": id, "type": "message", "status": "in_progress", "role": "assistant", "content": []}), &mut out);
+                }
+                self.append("message", "", &t, json!({"logprobs": []}), &mut out);
+            }
+            Out::Call { name, arguments } => {
+                self.close("completed", &mut out);
+                let (ns, short, kind) =
+                    self.names
+                        .get(&name)
+                        .cloned()
+                        .unwrap_or((None, name, "function".into()));
+                let mut item = if kind == "custom" {
+                    json!({"id": new_id("ctc", self.seq), "type": "custom_tool_call", "status": "in_progress", "call_id": call_id(), "name": short, "input": ""})
+                } else {
+                    json!({"id": new_id("fc", self.seq), "type": "function_call", "status": "in_progress", "call_id": call_id(), "name": short, "arguments": ""})
+                };
+                if let Some(ns) = ns {
+                    item["namespace"] = json!(ns);
+                }
+                self.open_item(item, &mut out);
+                if kind == "custom" {
+                    let input = arguments
+                        .get("input")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| arguments.to_string(), str::to_owned);
+                    self.append("custom_tool_call", "input", &input, json!({}), &mut out);
+                } else {
+                    let args = strata_template::py_json::dumps(&arguments, None, false);
+                    self.append("function_call", "arguments", &args, json!({}), &mut out);
+                }
+                self.close("completed", &mut out);
+            }
+            Out::Done {
+                finish,
+                prompt_tokens,
+                completion_tokens,
+                ..
+            } => {
+                let length = finish == "length";
+                self.close(if length { "incomplete" } else { "completed" }, &mut out);
+                self.response["usage"] = json!({
+                    "input_tokens": prompt_tokens, "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": completion_tokens, "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": prompt_tokens + completion_tokens});
+                let kind = if length {
+                    self.response["status"] = json!("incomplete");
+                    self.response["incomplete_details"] = json!({"reason": "max_output_tokens"});
+                    "response.incomplete"
+                } else {
+                    self.response["status"] = json!("completed");
+                    "response.completed"
+                };
+                let r = self.response.clone();
+                out.push(self.event(kind, json!({"response": r})));
+            }
+            Out::Failed(m) => {
+                if self.open.is_some() {
+                    let at = self.open.take().expect("open");
+                    self.response["output"][at]["status"] = json!("incomplete");
+                }
+                self.response["status"] = json!("failed");
+                self.response["error"] = json!({"code": "server_error", "message": m});
+                let r = self.response.clone();
+                out.push(self.event("response.failed", json!({"response": r})));
+            }
+        }
+        out
+    }
+}

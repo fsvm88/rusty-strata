@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 axum = { version = "0.8.4", features = ["json"] }
+base64 = "0.22.1"
 futures-util = "0.3.31"
 serde_json = { version = "1.0.140", features = ["preserve_order"] }
 strata-engine = { path = "../strata-engine" }

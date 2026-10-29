@@ -20,7 +20,7 @@ All 17 specs are **drafted** (none *reviewed/accepted* yet). 169 distinct requir
 | S12 Server API | medium (master) | handler code + 559-test inventory | sub-specs S12a-h unwritten; wire shapes of Anthropic/Responses unspecified | M1 |
 | S13 Config | medium | runconfig.py read in full | env switch inventory | M1 |
 | S14 CLI | shallow | docs only, Python unread | outputs/state layout | M1 |
-| S15 Observability | medium | prometheus.py read in full | telemetry.py unread | M1 |
+| S15 Observability | medium | prometheus.py read in full; /metrics,/status,/props,/slots implemented + mock-tested (7/10) | telemetry.py unread; not run against a real model | M1 |
 | S16 Packs/catalog | shallow-medium | real pack inspected | first-load cost without pack | M1 |
 | S17 Multi-arch | medium | llama.cpp fork survey | LayerPlan genericity | M1 (qwen35moe) |
 

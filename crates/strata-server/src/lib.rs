@@ -7,6 +7,7 @@ pub mod error;
 pub mod metrics;
 pub mod openai;
 pub mod prompt;
+pub mod responses;
 pub mod stop;
 pub mod think;
 pub mod toolcall;
@@ -79,6 +80,13 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
         .route("/v1/messages/count_tokens", post(count_tokens))
+        .route("/v1/responses", post(responses))
+        .route(
+            "/v1/responses/{id}",
+            get(no_stored_responses)
+                .delete(no_stored_responses)
+                .post(no_stored_responses),
+        )
         .fallback(|| async { ApiError::not_found() })
         .with_state(state)
 }
@@ -703,4 +711,72 @@ fn template_caps(t: &strata_template::ChatTemplate) -> Value {
         "supports_parallel_tool_calls": calls(2),
         "supports_preserve_reasoning": render(json!([user.clone(), {"role": "assistant", "content": "strata_caps_answer", "reasoning_content": "strata_caps_reasoning"}, user]), Value::Null).contains("strata_caps_reasoning"),
     })
+}
+
+/// `GET/DELETE/POST /v1/responses/{id}`: this server stores nothing (spec S12c-R008).
+async fn no_stored_responses() -> responses::RespError {
+    responses::RespError {
+        status: axum::http::StatusCode::NOT_FOUND,
+        kind: "not_found_error",
+        message: "this server keeps no responses (stateless): send the whole conversation in input"
+            .into(),
+        param: None,
+        code: Some("not_found"),
+    }
+}
+
+/// `POST /v1/responses` (spec S12c).
+async fn responses(
+    State(s): State<Shared>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, responses::RespError> {
+    authorized(&headers, &s)?;
+    let body: Value = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
+    let engine = s.engine.clone();
+    let (parsed, prepared) = tokio::task::block_in_place(|| -> Result<_, responses::RespError> {
+        let (chat, parsed) = responses::parse_request(&body)?;
+        Ok((parsed, prepare_request(engine.as_ref(), chat)?))
+    })?;
+    let stream = prepared.req.stream;
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut asm = responses::Assembler::new(
+        format!("resp_{}", new_hex(&s, 24)),
+        created,
+        s.engine.model_name(),
+        &parsed,
+    );
+    let ticket = Ticket::new(&s.metrics);
+    let guard = s.fifo.clone().lock_owned().await;
+    let mut rx = spawn_generation(engine, prepared, guard, ticket, "/v1/responses");
+    let state = s.clone();
+    let mut call_id = move || format!("call_{}", new_hex(&state, 24));
+    let sse = |e: Value| {
+        Event::default()
+            .event(e["type"].as_str().unwrap_or("message"))
+            .data(e.to_string())
+    };
+    if stream {
+        let head = tokio_stream::iter(asm.start());
+        let body = ReceiverStream::new(rx)
+            .flat_map(move |o| tokio_stream::iter(asm.push(o, &mut call_id)));
+        let events = head
+            .chain(body)
+            .map(move |e| Ok::<Event, Infallible>(sse(e)));
+        return Ok(Sse::new(events)
+            .keep_alive(KeepAlive::default())
+            .into_response());
+    }
+    let mut last = None;
+    while let Some(o) = rx.recv().await {
+        if let Out::Failed(m) = &o {
+            return Err(ApiError::server(m.clone()).into());
+        }
+        last = asm.push(o, &mut call_id).pop().or(last);
+    }
+    let done = last.ok_or_else(|| ApiError::server("the engine ended without a result"))?;
+    Ok(axum::Json(done["response"].clone()).into_response())
 }
