@@ -9,6 +9,7 @@ use crate::deltanet::{LinearShape, LinearState, conv_step, delta_step};
 use crate::linear::Matrix;
 use crate::moe::{ExpertSet, MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::{rms_norm_weighted, softplus};
+use crate::rope::Sections;
 
 /// Engine errors.
 #[derive(Debug, thiserror::Error)]
@@ -234,6 +235,8 @@ pub struct Qwen35Moe<'a> {
     output_norm: Vec<f32>,
     output: Matrix<'a>,
     layers: Vec<Layer<'a>>,
+    /// imrope sections (`rope.dimension_sections`), `None` when the key is absent (see [`read_rope_sections`]).
+    pub(crate) rope_sections: Option<Sections>,
 }
 
 impl Hparams {
@@ -297,6 +300,65 @@ pub(crate) fn key_f(set: &GgufSet, k: &str) -> Result<f32, ModelError> {
         Some(strata_gguf::Value::F64(v)) => Ok(*v as f32),
         _ => Err(ModelError::Key(k.to_owned())),
     }
+}
+
+/// `rope.dimension_sections` (imrope, llama.cpp `hparams.rope_sections`, S04-R021).
+///
+/// Absent gives `None`: every rotary pair then follows the one text position, as before this key was read. llama.cpp
+/// refuses such a file (the key is required there); this engine keeps loading it, and the test generators rely on that.
+/// Present, it must be exactly 4 `int32` or `uint32` values (llama.cpp's loader types), none negative, with at least one
+/// of the first three positive, and with a sum of at most `head_dim` (llama.cpp asserts `sect_dims <= ne0` in
+/// `ggml_mrope_cache_init`).
+pub(crate) fn read_rope_sections(
+    set: &GgufSet,
+    k: &str,
+    head_dim: usize,
+) -> Result<Option<Sections>, ModelError> {
+    use strata_gguf::Value;
+    let Some(v) = set.get(k) else {
+        return Ok(None);
+    };
+    let Value::Array(items) = v else {
+        return Err(ModelError::Hparam(format!(
+            "{k} must be an array of 4 integers"
+        )));
+    };
+    if items.len() != 4 {
+        return Err(ModelError::Hparam(format!(
+            "{k} has {} values, expected 4",
+            items.len()
+        )));
+    }
+    let mut s = [0usize; 4];
+    for (dst, item) in s.iter_mut().zip(items) {
+        let x = match item {
+            Value::I32(x) => i64::from(*x),
+            Value::U32(x) => i64::from(*x),
+            _ => {
+                return Err(ModelError::Hparam(format!(
+                    "{k} must hold int32 or uint32 values"
+                )));
+            }
+        };
+        if x < 0 {
+            return Err(ModelError::Hparam(format!(
+                "{k} holds the negative section {x}"
+            )));
+        }
+        *dst = x as usize;
+    }
+    if s[..3].iter().all(|&x| x == 0) {
+        return Err(ModelError::Hparam(format!(
+            "{k} = {s:?}: no section on the t, h or w track"
+        )));
+    }
+    let sum: usize = s.iter().sum();
+    if sum > head_dim {
+        return Err(ModelError::Hparam(format!(
+            "{k} sums to {sum}, more than the head dimension {head_dim}"
+        )));
+    }
+    Ok(Some(s))
 }
 
 pub(crate) fn f32_tensor(set: &GgufSet, name: &str, len: usize) -> Result<Vec<f32>, ModelError> {
@@ -472,12 +534,14 @@ impl<'a> Qwen35Moe<'a> {
                 moe,
             });
         }
+        let rope_sections = read_rope_sections(set, &p("rope.dimension_sections"), hp.head_dim)?;
         Ok(Self {
             output_norm: f32_tensor(set, "output_norm.weight", n_embd)?,
             hp,
             tok_embd,
             output,
             layers,
+            rope_sections,
         })
     }
 
@@ -637,10 +701,11 @@ impl<'a> Qwen35Moe<'a> {
                     };
                     for ti in 0..t {
                         let pos = st.pos + ti as u32;
-                        let (qv, gate, kv) = qk.apply(
+                        let (qv, gate, kv) = qk.apply_with(
                             &qfull[ti * 2 * hd * nh..(ti + 1) * 2 * hd * nh],
                             &kraw[ti * hd * nkv..(ti + 1) * hd * nkv],
                             pos,
+                            self.rope_sections.as_ref(),
                         );
                         attend(
                             &AttnShape {
@@ -821,7 +886,12 @@ impl<'a> Qwen35Moe<'a> {
                         n_rot: hp.n_rot,
                         rope_base: hp.rope_base,
                     }
-                    .apply(&qfull, &kraw, st.pos);
+                    .apply_with(
+                        &qfull,
+                        &kraw,
+                        st.pos,
+                        self.rope_sections.as_ref(),
+                    );
                     let mut att = vec![0f32; hd * nh];
                     attend(
                         &AttnShape {

@@ -615,7 +615,9 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
         let (hd, nkv) = (hp.head_dim, hp.n_head_kv);
         let mut kraw = vec![0f32; hd * nkv];
         self.w.k.matvec(cur, &mut kraw);
-        let k = self.qk().key(&kraw, pos);
+        let k = self
+            .qk()
+            .key_with(&kraw, pos, self.main.rope_sections.as_ref());
         let mut v = vec![0f32; hd * nkv];
         self.w.v.matvec(cur, &mut v);
         (k, v)
@@ -630,7 +632,9 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
         let (k, v) = self.kv(&cur, pos);
         let mut qfull = vec![0f32; 2 * hd * nh];
         self.w.q.matvec(&cur, &mut qfull);
-        let (qv, gate) = self.qk().query(&qfull, pos);
+        let (qv, gate) = self
+            .qk()
+            .query_with(&qfull, pos, self.main.rope_sections.as_ref());
         let mut att = vec![0f32; hd * nh];
         attend(
             &AttnShape {

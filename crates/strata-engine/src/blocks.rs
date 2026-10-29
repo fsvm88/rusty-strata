@@ -4,7 +4,7 @@
 //! arithmetic lives here. The operation order is unchanged from the original inline code: results are bit-identical.
 
 use crate::ops::{rms_norm_weighted, sigmoid, silu, softplus};
-use crate::rope::rope_text;
+use crate::rope::{Sections, rope_text_with};
 
 /// The activation that gates the gated delta net output per value channel. This is the one difference between the
 /// two delta nets: `qwen35moe` uses SiLU, `qwen4exp` a sigmoid.
@@ -27,7 +27,9 @@ impl OutGate {
 
 /// RMS-normalise each `head_dim` slice of `x` with `gain`, then rotate the whole vector with RoPE at `pos`. This is the
 /// query/key pattern of attention (see [`QkNormRope`]) and of the QSA indexer ([`crate::qsa`]), which run the same
-/// two steps in the same order. Returns `x.len()` values.
+/// two steps in the same order. `sections` is the imrope extra-track rule of [`crate::rope::rope_text_with`] (`None`
+/// rotates every pair at the text position). Returns `x.len()` values.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn norm_rope_heads(
     x: &[f32],
     gain: &[f32],
@@ -36,12 +38,13 @@ pub(crate) fn norm_rope_heads(
     n_rot: usize,
     pos: u32,
     base: f32,
+    sections: Option<&Sections>,
 ) -> Vec<f32> {
     let mut out = vec![0f32; x.len()];
     for (src, dst) in x.chunks_exact(head_dim).zip(out.chunks_exact_mut(head_dim)) {
         rms_norm_weighted(src, gain, eps, dst);
     }
-    rope_text(&mut out, head_dim, n_rot, pos, base);
+    rope_text_with(&mut out, head_dim, n_rot, pos, base, sections);
     out
 }
 
@@ -69,8 +72,13 @@ pub(crate) struct QkNormRope<'a> {
 impl QkNormRope<'_> {
     /// Query half, for one token: `qfull` is the query projection, `n_head` heads of `2 * head_dim` values each (the
     /// query, then the output gate). Returns `(q, gate)`: the normalised and rotated query (`n_head * head_dim`) and
-    /// the raw gate (`n_head * head_dim`).
-    pub(crate) fn query(&self, qfull: &[f32], pos: u32) -> (Vec<f32>, Vec<f32>) {
+    /// the raw gate (`n_head * head_dim`). `sections`: the model's imrope sections (`None` for none).
+    pub(crate) fn query_with(
+        &self,
+        qfull: &[f32],
+        pos: u32,
+        sections: Option<&Sections>,
+    ) -> (Vec<f32>, Vec<f32>) {
         let hd = self.head_dim;
         let (mut qraw, mut gate) = (vec![0f32; hd * self.n_head], vec![0f32; hd * self.n_head]);
         for h in 0..self.n_head {
@@ -86,13 +94,14 @@ impl QkNormRope<'_> {
             self.n_rot,
             pos,
             self.rope_base,
+            sections,
         );
         (q, gate)
     }
 
     /// Key half, for one token: `kraw` is the key projection, `n_kv_head * head_dim` values (extra input is ignored).
-    /// Returns the normalised and rotated key (`n_kv_head * head_dim`).
-    pub(crate) fn key(&self, kraw: &[f32], pos: u32) -> Vec<f32> {
+    /// Returns the normalised and rotated key (`n_kv_head * head_dim`). `sections` as in [`Self::query_with`].
+    pub(crate) fn key_with(&self, kraw: &[f32], pos: u32, sections: Option<&Sections>) -> Vec<f32> {
         let n = self.head_dim * self.n_kv_head;
         norm_rope_heads(
             &kraw[..n],
@@ -102,19 +111,32 @@ impl QkNormRope<'_> {
             self.n_rot,
             pos,
             self.rope_base,
+            sections,
         )
     }
 
-    /// Both halves for one token: `qfull` as in [`Self::query`], `kraw` as in [`Self::key`]. Returns `(q, gate, k)`.
-    /// Position `pos` sets the rotation angles.
+    /// Both halves for one token: `qfull` as in [`Self::query_with`], `kraw` as in [`Self::key_with`]. Returns
+    /// `(q, gate, k)`. Position `pos` sets the rotation angles.
+    pub(crate) fn apply_with(
+        &self,
+        qfull: &[f32],
+        kraw: &[f32],
+        pos: u32,
+        sections: Option<&Sections>,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let (q, gate) = self.query_with(qfull, pos, sections);
+        (q, gate, self.key_with(kraw, pos, sections))
+    }
+
+    /// [`Self::apply_with`] without imrope sections (the all-tracks-equal rotation).
+    #[cfg(test)]
     pub(crate) fn apply(
         &self,
         qfull: &[f32],
         kraw: &[f32],
         pos: u32,
     ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        let (q, gate) = self.query(qfull, pos);
-        (q, gate, self.key(kraw, pos))
+        self.apply_with(qfull, kraw, pos, None)
     }
 }
 

@@ -18,7 +18,7 @@ so the source tree digest is recorded) instead of a sidecar; the GGUF input is g
 its SHA-256. **Update:** the qwen35moe and qwen4exp (dense and PLE) synthetic models have committed oracle outputs
 too (`qwen35moe_synth_oracle.rs`, `qwen4exp_synth_oracle.rs`, same harness, S17-R004). Building them found a llama.cpp
 behaviour the spec did not state: for text, imrope pairs on the fourth track rotate by position 0 (S04-R021 finding); the
-passing fixtures use rope sections that avoid that track, and the failing layout is kept as an ignored reproduction.
+passing fixtures use rope sections that avoid that track, and the failing layout is kept as an ignored reproduction. **Update (same day, later):** the engine now reads `rope.dimension_sections` and treats track 4 as llama.cpp does (S04-R021); the `1,1,1,1` reproductions are no longer ignored and pass.
 
 **Alternatives.** Only upstream-Strata-as-oracle (needs GPU service, slow, cannot dump internals); only self-written numpy (risks encoding our misunderstanding in both code and test).
 **Invalidated if** the llama.cpp fork cannot build/run `qwen4exp` on this machine within memory (then the qwen4exp model-level oracle falls back to the service and layer-level vectors from `qwen35moe`-shared ops).

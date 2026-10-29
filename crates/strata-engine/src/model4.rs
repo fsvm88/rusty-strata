@@ -13,11 +13,12 @@ use crate::deltanet::{LinearShape, conv_step, delta_step};
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, NoTrace, Tracer, ensure_finite, experts, f32_tensor, key_f, key_u,
-    matrix,
+    matrix, read_rope_sections,
 };
 use crate::moe::{MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::{rms_norm_weighted, sigmoid, silu};
 use crate::qsa::{IndexHp, IndexWeights, RopeCfg};
+use crate::rope::Sections;
 
 /// Per-layer-embedding hyperparameters.
 #[derive(Debug, Clone)]
@@ -220,6 +221,8 @@ pub struct Qwen4Exp<'a> {
     head: Hc<'a>,
     pub(crate) output: Matrix<'a>,
     layers: Vec<Layer<'a>>,
+    /// imrope sections (`rope.dimension_sections`), `None` when the key is absent (see [`read_rope_sections`]).
+    pub(crate) rope_sections: Option<Sections>,
 }
 
 fn u64_array(set: &GgufSet, k: &str) -> Result<Vec<u64>, ModelError> {
@@ -502,6 +505,17 @@ impl<'a> Qwen4Exp<'a> {
         if all_sparse_have_indexers && hp.ratios.iter().any(|&r| r > 0) {
             hp.dense_limit = usize::MAX;
         }
+        let rope_sections = read_rope_sections(set, &p("rope.dimension_sections"), hp.head_dim)?;
+        // llama.cpp asserts the sections also fit the indexer's query rope (its head dimension) when there is an indexer
+        if let Some(sec) = rope_sections {
+            let idx_dim = key_u(set, &p("attention.indexer.key_length")).unwrap_or(0);
+            let sum: usize = sec.iter().sum();
+            if idx_dim > 0 && sum > idx_dim {
+                return Err(ModelError::Hparam(format!(
+                    "rope.dimension_sections sums to {sum}, more than the indexer key length {idx_dim}"
+                )));
+            }
+        }
         Ok(Self {
             head: hc_weights(set, "output_hc", dh, hc_rank, hc, false)?,
             hp,
@@ -509,6 +523,7 @@ impl<'a> Qwen4Exp<'a> {
             ple_table,
             output,
             layers,
+            rope_sections,
         })
     }
 
@@ -569,11 +584,15 @@ impl<'a> Qwen4Exp<'a> {
             &cache.index.raw[cache.index.raw.len() - dim..],
         );
         tr.trace(&name("indexer_k"), &cache.index.pooled);
-        cache
-            .index
-            .select(w, &hp, &rope, cur, pos as usize, &mut |n, d| {
-                tr.trace(&name(n), d)
-            })
+        cache.index.select_with(
+            w,
+            &hp,
+            &rope,
+            cur,
+            pos as usize,
+            self.rope_sections.as_ref(),
+            &mut |n, d| tr.trace(&name(n), d),
+        )
     }
 
     /// Hyper-connection read: returns `(mixed [E], inject [H], normed stack [H*E])`.
@@ -740,7 +759,12 @@ impl<'a> Qwen4Exp<'a> {
                         n_rot: hp.n_rot,
                         rope_base: hp.rope_base,
                     }
-                    .apply(&qfull, &kraw, st.pos);
+                    .apply_with(
+                        &qfull,
+                        &kraw,
+                        st.pos,
+                        self.rope_sections.as_ref(),
+                    );
                     let mut att = vec![0f32; hd * nh];
                     let selected = self.sparse_cells(il, index.as_ref(), cache, &cur, st.pos, tr);
                     attend(
@@ -1004,10 +1028,11 @@ impl<'a> Qwen4Exp<'a> {
                     };
                     for ti in 0..t {
                         let pos = st.pos + ti as u32;
-                        let (qv, gate, kv) = qk.apply(
+                        let (qv, gate, kv) = qk.apply_with(
                             &qfull[ti * 2 * hd * nh..(ti + 1) * 2 * hd * nh],
                             &kraw[ti * hd * nkv..(ti + 1) * hd * nkv],
                             pos,
+                            self.rope_sections.as_ref(),
                         );
                         let selected = self.sparse_cells(
                             il,

@@ -95,20 +95,34 @@ Input `cur [E,T]` (the HC-mixed vector).
 
 ### Rope: IMRoPE (**S04-R021**)
 `n_rot = 64` of the 256 head dims are rotated; the other 192 pass through unchanged. NEOX-style pairing: pair `i` (0..32) rotates elements `(i, i+32)` of the rotated slice. Angle of pair `i`: `theta_i = P_track(i) * freq_base^(-2i/64)` with `freq_scale=1, ext_factor=0, attn_factor=1` `[UNVERIFIED: yarn params not read from GGUF; no rope scaling keys exist in the Swift file]`.
-`track(i)`: `sector = i % 32` (sect_dims = 11+11+10+0 = 32); if `sector%3==1 && sector < 3*11` -> **h**; elif `sector%3==2 && sector < 3*10` -> **w**; elif `sector%3==0 && sector < 3*11` -> **t**; else the 4th ("extra") position. For pairs 0..31 this reduces to `i % 3` (t,h,w repeating) as stated in `mrope.hpp`. Text has `P_t=P_h=P_w=pos`. Image tokens: `t=p, h=p+y, w=p+x`; text after an image continues at `p+max(nx,ny)` (vision is out of scope, S18).
+`track(i)`: `sector = i % 32` (sect_dims = 11+11+10+0 = 32); if `sector%3==1 && sector < 3*11` -> **h**; elif `sector%3==2 && sector < 3*10` -> **w**; elif `sector%3==0 && sector < 3*11` -> **t**; else the 4th ("extra") position. For pairs 0..31 this reduces to `i % 3` (t,h,w repeating) as stated in `mrope.hpp`. Text has `P_t=P_h=P_w=pos` and `P_e=0` on the fourth ("extra") track (llama.cpp feeds 0 there for text); a pair whose sector maps to the fourth track therefore has angle 0 (not rotated). The sections come from `rope.dimension_sections`. Image tokens: `t=p, h=p+y, w=p+x`; text after an image continues at `p+max(nx,ny)` (vision is out of scope, S18).
 `cos/sin` computed in f32 (`rope_yarn` with ext_factor 0 reduces to `cos(theta*freq_scale)`). Strata's CUDA path may use a float64-built table instead (`STRATA_ROPE_TABLE`); S11.
 
-> **Status: finding, not fixed (engine differs from llama.cpp for some section layouts).** The engine treats
-> all four position tracks as equal and ignores `rope.dimension_sections`. llama.cpp's text path feeds **0** on the 4th
-> track (`llm_graph_input_pos::set_input`, `src/llama-graph.cpp`), and `ggml_mrope_cache_init` (`ggml/src/ggml-cpu/ops.cpp`)
-> rotates a pair whose sector is outside the t/h/w ranges with that track, so that pair stays unrotated. The spec text above
-> does not say what the 4th track holds for text. For the real Swift and Qwen3.6 layouts (`11,11,10,0`) no pair maps there,
-> so the engine agrees by construction; this is not measured on a real file here. A synthetic file with sections `1,1,1,1`
-> differs from llama.cpp by 1.58e-3 absolute (qwen35moe, 418 logits over 9 positions) and 4.3e-4 (qwen4exp, 114 logits);
-> with sections `2,1,1,0` the same generator agrees to 3.1e-5 and 1.9e-6 (`tests/qwen35moe_synth_oracle.rs`,
-> `tests/qwen4exp_synth_oracle.rs`; the `1,1,1,1` reproductions are `#[ignore]`d). Which side is wrong: llama.cpp defines
-> the GGUF semantics, so the engine is wrong for such layouts. The fix is in the engine (read the sections; for text use
-> angle 0 on pairs whose sector is the 4th track); not made here.
+> **Status: implemented, verified on synthetic models against llama.cpp.** The engine reads
+> `rope.dimension_sections` (`model::read_rope_sections`) and, for text, gives a pair on the fourth track angle 0
+> (`rope::rope_text_with`), as llama.cpp does: `llm_graph_input_pos::set_input` (`src/llama-graph.cpp`) feeds 0 on
+> track 4 for text, and `ggml_mrope_cache_init` (`ggml/src/ggml-cpu/ops.cpp`, imrope branch) assigns a pair outside the
+> t/h/w ranges to track 4. The rule applies to the main attention Q and K (`qwen35moe`, `qwen4exp`), to the QSA indexer
+> query (`qsa::select_with`) and to the MTP draft layer, which takes the main model's sections. **Not applied to the QSA
+> indexer keys:** for text, llama.cpp's `set_input_qsa` (`src/llama-memory-hybrid-idx.cpp`) gives all four rows of
+> `blk_pos` the block index (its `ranked` flag, which would use image positions, is set only for duplicate 2-D image
+> positions), so keys rotate every pair at the block start (`qsa::IndexCache::append`). The MTP draft has
+> no llama.cpp oracle in this checkout, so its sections are unverified.
+> Validation (`ModelError::Hparam`): exactly 4 `int32`/`uint32` values, none negative, at least one of the first three
+> positive, and sum <= head dimension (llama.cpp asserts `sect_dims <= ne0`); for `qwen4exp` also sum <= the indexer key
+> length when an indexer exists. Deviation: an **absent** key keeps the old all-tracks-equal behaviour, where llama.cpp
+> refuses the file. Evidence: `tests/qwen35moe_synth_oracle.rs` and `tests/qwen4exp_synth_oracle.rs` pass for `2,1,1,0`
+> and for `1,1,1,1` (worst absolute logit difference 3.0e-5 and 1.8e-6; before the fix 1.58e-3 and 4.3e-4).
+> Bit identity with the previous code, checked by hashing every logit and traced tensor of the synthetic models
+> (temporary harness, not committed): 20 of 24 hashed cases identical, namely qwen35moe, qwen4exp dense and PLE (no key,
+> `2,1,1,0`), qwen3moe (no key, and with a `1,1,1,1` key that it must ignore), and the real Swift layout rope at head 256.
+> The QSA sparse-selection path was hashed over 40 tokens (past the 11-cell budget, 29 indexer queries): identical to the
+> previous code with `2,1,1,0`. The four `1,1,1,1` hashed lines (qwen35moe and qwen4exp, token by token and batched) changed, as designed. The MTP draft was not hashed; it is covered
+> only by its reference tests, which pass. The sparse query with a pair on track 4 has no oracle here and is untested.
+> Real files: `Qwen3.6-35B-A3B-UD-IQ2_M.gguf` (`qwen35moe`) and the Swift 1.5 IQ2_XS pack (`qwen4exp`, first shard) both load
+> under the new validator; both carry `rope.dimension_sections` as I32 `[11,11,10,0]` with head dimension 256 (the Swift
+> indexer key length is 128). The real-file oracle tests need llama.cpp dumps and were not run.
+> `qwen3moe` is NEOX and does not read the key (llama.cpp uses no sections for it), so it is unaffected.
 
 ### Linear-attention (gated DeltaNet) layer (36 of 48) (**S04-R030**)
 Persistent state per sequence per layer: `conv_state [3, conv_dim]` (last `conv_kernel-1` inputs) and `S [dv, dv, Hv]` (f32).
@@ -183,7 +197,7 @@ Conv history is part of recurrent state (`(K-1)*dil = 9` columns × Dh channels)
 ### QSA: sparse attention block selection (attention layers with `r > 0`) (**S04-R060**)
 Indexer keys are cached **raw** (per cell): `k_raw = Wik · cur [128]`. Blocks = groups of `r=4` consecutive positions (position index `idx`; block `b = idx / r`); only **complete** blocks (all r slots present) are pooled; cells in the incomplete tail are never pooled and always visible to the current query.
 ```
-pooled_b = mean over the r raw keys of block b;  pooled_b = rms(pooled_b)*g_ik;  then IMRoPE at the block's position ( = block start index b*r, all 3 tracks equal for text ).
+pooled_b = mean over the r raw keys of block b;  pooled_b = rms(pooled_b)*g_ik;  then IMRoPE at the block's position ( = block start index b*r on all four tracks for text, as llama.cpp's `set_input_qsa`; so no extra-track rule for keys ).
 q_i      = rope( rms( Wiq · cur ) * g_iq )  per indexer head (4 heads × 128), rope with the query token's position
 score(b) = sum_{head=0..3} relu( q_i[head] · pooled_b )          # DeepSeek "lightning indexer"
 (token-level) every cell inherits its block's score; the visible tail (tokens at index >= ((q_idx+1)/r)*r, i.e. incomplete block containing/after the query) gets +1e9 so it always wins top-k; cells that are future/foreign get -inf (the ordinary attention mask is added)

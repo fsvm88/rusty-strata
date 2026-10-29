@@ -75,14 +75,13 @@ STRATA_ORACLE_GGUF_OUT="$SCRATCH/q35.gguf" cargo test -q -p strata-engine --test
 ```
 
 Each fixture is its `#` header (as in section 2, with the GGUF's `sha256sum` and byte count, the source digest and the
-date) followed by the body. The `1,1,1,1` fixtures are the reproductions of the S04-R021 finding and are read only by
-`#[ignore]`d tests. The sections are part of the hashed GGUF bytes, so changing them requires regenerating.
+date) followed by the body. The `1,1,1,1` fixtures are the reproductions of the S04-R021 finding (no longer ignored: they pass since the fix). The sections are part of the hashed GGUF bytes, so changing them requires regenerating.
 
 Two more things about the fixtures:
 - llama.cpp's loaders need `context_length`, `rope.dimension_sections`, a tokenizer and (qwen4exp) the indexer keys; the
-  writers add them. The engine ignores them.
-- llama.cpp feeds **0** on the fourth imrope track for text, and the engine does not model that (S04-R021). Keep
-  `rope.dimension_sections` with every pair on tracks t, h or w (`2,1,1,0`) for a passing oracle.
+  writers add them. The engine reads only `rope.dimension_sections`.
+- llama.cpp feeds **0** on the fourth imrope track for text, and the engine models that (S04-R021): a pair on the fourth
+  track is not rotated. Both `2,1,1,0` and `1,1,1,1` are committed oracles.
 
 ## About `dump_tensors` (layer-level dumps)
 

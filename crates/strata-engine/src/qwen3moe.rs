@@ -311,8 +311,9 @@ impl<'a> Qwen3Moe<'a> {
     ) {
         let hp = &self.hp;
         let (hd, rope) = (hp.head_dim, hp.rope_base);
-        let q = norm_rope_heads(qraw, &layer.q_norm, hp.eps, hd, hd, pos, rope);
-        let k = norm_rope_heads(kraw, &layer.k_norm, hp.eps, hd, hd, pos, rope);
+        // NEOX rope (llama.cpp `LLM_ARCH_QWEN3MOE`): no imrope sections, so every pair is at the text position.
+        let q = norm_rope_heads(qraw, &layer.q_norm, hp.eps, hd, hd, pos, rope, None);
+        let k = norm_rope_heads(kraw, &layer.k_norm, hp.eps, hd, hd, pos, rope, None);
         attend_ungated(
             &AttnShape {
                 n_head: hp.n_head,

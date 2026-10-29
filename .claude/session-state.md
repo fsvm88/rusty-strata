@@ -19,4 +19,6 @@ Updated (goal mode: spec -> tests -> code, autonomous). Session ended on the use
 
 - (UNCOMMITTED, ci.sh green) S09-R005 tested (`moe_forward_batch_probed`, `tests/moe_batch.rs`: grouping already existed); S08-R014 tested (expert FFN, all 15 S01 types vs f64, `quant_types.rs`; 1-vs-4 worker bit identity, `expert_threads.rs`); `model.threads` + `serve/launch --threads` (S13-R010, `strata_engine::threads`); `Matrix::row_dot` now bit-identical to `matvec` (S11-R002 amendment); linear.rs/quant.rs docs corrected. Not done: whole-model 1-vs-N check, speed measurement.
 
+- (UNCOMMITTED, ci.sh green) S04-R021 imrope fix: the engine reads `rope.dimension_sections` and gives text pairs on track 4 angle 0 (`rope::rope_text_with`; QSA keys excluded, see S04 status); both `1,1,1,1` oracle reproductions un-ignored and passing; new `tests/rope_sections.rs`. Absent key = old behaviour (deviation from llama.cpp, documented). Not done: real-file oracles not re-run; MTP draft sections unverified.
+
 **Findings to remember:** qwen35moe gates delta-net with SiLU, qwen4exp with sigmoid; upstream `strata.service` on :8080 must never be restarted; Qwen3.8-35B-A3B-Distill-Q6_K.gguf in strata-eval/baseline is truncated; Swift pack (68 GB) > RAM (62 GB): first-touch paging dominates timings (64-token prefill 46.5 s, decode 0.87 tok/s).

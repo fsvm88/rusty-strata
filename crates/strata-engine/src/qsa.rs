@@ -10,6 +10,7 @@
 use crate::blocks::norm_rope_heads;
 use crate::linear::Matrix;
 use crate::ops::dot;
+use crate::rope::Sections;
 
 /// Indexer shape.
 #[derive(Debug, Clone, Copy)]
@@ -112,6 +113,8 @@ impl IndexCache {
             }
             let scale = 1.0 / hp.ratio as f32;
             pooled.iter_mut().for_each(|p| *p *= scale);
+            // Keys use every track at the block's first position (llama.cpp `set_input_qsa`: for text blocks all four
+            // rows of `blk_pos` are the block index), so no extra-track rule applies to them.
             let normed = norm_rope_heads(
                 &pooled,
                 &w.k_norm,
@@ -120,6 +123,7 @@ impl IndexCache {
                 rope.n_rot,
                 first as u32,
                 rope.base,
+                None,
             );
             self.pooled.extend_from_slice(&normed);
         }
@@ -137,6 +141,23 @@ impl IndexCache {
         pos: usize,
         trace: &mut dyn FnMut(&str, &[f32]),
     ) -> Option<Vec<usize>> {
+        self.select_with(w, hp, rope, cur, pos, None, trace)
+    }
+
+    /// As [`Self::select`], with the model's imrope `sections` for the query rotation (llama.cpp rotates the indexer
+    /// query with `inp_pos`, which is 0 on the extra track for text). `None` is [`Self::select`].
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_with(
+        &self,
+        w: &IndexWeights,
+        hp: &IndexHp,
+        rope: &RopeCfg,
+        cur: &[f32],
+        pos: usize,
+        sections: Option<&Sections>,
+        trace: &mut dyn FnMut(&str, &[f32]),
+    ) -> Option<Vec<usize>> {
         let (r, n_cells, width) = (hp.ratio, pos + 1, hp.width());
         if n_cells <= width {
             return None;
@@ -144,7 +165,7 @@ impl IndexCache {
         let mut q = vec![0f32; hp.n_head * hp.dim];
         w.q_proj.matvec(cur, &mut q);
         let qn = norm_rope_heads(
-            &q, &w.q_norm, rope.eps, hp.dim, rope.n_rot, pos as u32, rope.base,
+            &q, &w.q_norm, rope.eps, hp.dim, rope.n_rot, pos as u32, rope.base, sections,
         );
         trace("indexer_q", &qn);
         // the incomplete tail is always visible; complete blocks before it compete
