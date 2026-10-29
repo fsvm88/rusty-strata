@@ -1,14 +1,22 @@
 # S06: Speculative decoding (MTP draft layer, prompt lookup / suffix drafts, verify window)
 
-Status: **drafted, shallow**: invariants and the MTP layer are specified; the adaptive policy is recorded as non-normative tuning. **Prompt-lookup drafting implemented** (`strata_engine::speculate`: `LookupDrafter`, the generic `decode` loop with verify window and rollback, `forward_batch_all`, `SeqState::{checkpoint,restore}` for qwen35moe and qwen4exp; R001-R007 and R030 tested with a model-free scripted decoder (many seeds, penalties, stop tokens, `max_new` cut inside a window, rollbacks and full accepts all exercised) plus the tiny real-model path). Enabled with `serve --lookup-draft N` / `launch --lookup-draft N` / config `model.lookup_draft` (**default 0 = off**). Live on Qwen3.6 IQ2_M (CPU), "repeat this text" prompt, greedy: identical output, 16.5 s -> 14.4 s for 33 tokens (about 13%, prefill included; a wider window reads more experts, so the gain is modest on this engine). No adaptive policy (always drafts when a trigram matches, replays kept tokens after a miss), **MTP draft layer (R010+) and sampled coupled/probabilistic modes not implemented**. Requirement coverage: **S06-R008** covered for the sources that exist, (b) lookup and (c) none (`crates/strata-engine/tests/speculate_sources.rs`, scripted decoder with a brute-force lookup oracle; a round is a lookup window or a single step, and a rejected lookup draft is replayed); source (a) MTP is absent, so the per-round policy between sources is not tested. **S06-R020/R021 (coupled, probabilistic): skipped, not implemented**, no test; the opt-in modes need the same design decision as S05-R010. Crate target: `strata-engine` (spec module).
+Status: **drafted, shallow** (MTP section rewritten from upstream source and the real GGUF, not yet reviewed): invariants and the MTP layer are specified; the adaptive policy is recorded as non-normative tuning. **Prompt-lookup drafting implemented** (`strata_engine::speculate`: `LookupDrafter`, the generic `decode` loop with verify window and rollback, `forward_batch_all`, `SeqState::{checkpoint,restore}` for qwen35moe and qwen4exp; R001-R007 and R030 tested with a model-free scripted decoder (many seeds, penalties, stop tokens, `max_new` cut inside a window, rollbacks and full accepts all exercised) plus the tiny real-model path). Enabled with `serve --lookup-draft N` / `launch --lookup-draft N` / config `model.lookup_draft` (**default 0 = off**). Live on Qwen3.6 IQ2_M (CPU), "repeat this text" prompt, greedy: identical output, 16.5 s -> 14.4 s for 33 tokens (about 13%, prefill included; a wider window reads more experts, so the gain is modest on this engine). No adaptive policy (always drafts when a trigram matches, replays kept tokens after a miss). **MTP draft layer (R010-R019) is specified but not implemented and has no tests**; the spec is now checked against upstream source, so the next step is the test plan in this file, not more reading. **S06-R020/R021 (coupled, probabilistic): skipped, not implemented**, no test; the opt-in modes need the same design decision as S05-R010. Crate target: `strata-engine` (spec module).
 
 ## Purpose
 Emit several tokens per full-model pass without changing what is emitted. The *only* normative guarantee is output
 invariance; speed policy is tunable and not part of the compatibility contract.
 
 ## Sources studied
-`include/strata/core/mtp.hpp` (header comment: layer maths), `include/strata/core/verify.hpp` (window + commit semantics), `src/spec/{controller,draft_policy,suffix_drafter}.cpp` (heads), `docs/DETAILS.md` L1075 (sampled drafting), `docs/BATCHING.md` (batch slots), MTP inventory `/var/lib/strata/Strata-data/mtp/mtp-inventory.md` and GGUF census (S01).
-Not read: `src/core/mtp.cpp` (1501 lines), `verify.cpp` (3128), `src/spec/draft_source.cpp`, `coupled_draft.hpp`, `spec_prob.hpp`; the exact vLLM/HF MTP reference (`tools/mtp_probe.py`, cited by mtp.hpp, not looked up).
+- `include/strata/core/mtp.hpp` (whole file, 279 lines): API and header maths (the header says "fc_hidden per stream"; checked below).
+- `src/core/mtp.cpp` (upstream, MIT, read-only): L58-80 (catch-up env), L184-330 (`make_q4_*`, `load`: dense/expert files, required tensor list, KV ring), L664-800 (`record_front`: embedding, fc projections, attention HC, K/V), L787-1000 (`record_rest`: q/gate/rope, dense attention, o_proj, MLP HC, router, experts, shared expert, final mixer, head, argmax), L1021-1110 (prefill and round/step capture, `draft` cell layout), L1137-1375 (`prefill`, `draft`), L1486-1501 (`draft_first`). Not read in mtp.cpp: L330-660 (KV ring, coupled setup, top-2 diagnostic), L1377-1485 (`stage_source_R`, `prepare_chain`, `chain_launch`: pipelining and forcing, which do not change the cell maths).
+- `src/kernels/cuda/verify_kernels.cu` L564-580 (`mtp_select`: next step's residual is the layer's output residual row, token is the row's argmax); `src/kernels/cuda/native_router.cu` L95-97 and L147-149 (router: softmax over 512, top-10, renormalise with floor `6.1035e-5`, the same rule as S04-R040); `include/strata/core/coupled_draft.hpp` L86-89 (`coupled_draft_cell(p,a,j) = p+a+j`, counter `cell+1`; only the cell rule is used here).
+- `tools/mtp_pack.py` (how the GGUF was written: raw HF tensors, F32 for 1-D, experts Q2_0 with per-block MSE scale), `tools/mtp_rt.py` L26-28, L61-111 (the runtime files: experts blob layout, `+1` on every F32 tensor, Q8 list), `tools/draft_vocab.py` (draft-head subset, header only).
+- Runtime artefacts already on disk: `/var/lib/strata/Strata-data/mtp/rt/{dense.bin,dense.txt,experts.bin,draft_vocab.bin}`. Checked: `experts.bin` = 512 x 1,382,400 B = 707,788,800 B, equal to the two Q2_0 tensors in the GGUF; `dense.bin` F32 entries equal the GGUF's raw values **plus 1** (e.g. `pre_fc_norm_embedding[0]` raw -0.64453 -> runtime 0.35547).
+- The real MTP GGUF `/var/lib/strata/Strata-data/mtp/mtp-q2_0.gguf` (header read with the strata-gguf reader from a scratch crate, nothing committed): 31 tensors, 5 metadata keys (table below).
+- `crates/strata-engine/src/{model4.rs (L100-260 load, L572-625 hc_mix/hc_combine, L809-1070 run_batch), moe.rs (L1-80 `ExpertSet`, `MoeWeights`), attention.rs (L300-330 `attend`), linear.rs (L60-135 `Matrix`), model.rs (L298-330 `f32_tensor`, `matrix`), speculate.rs (whole file), tests/speculate.rs, tests/speculate_sources.rs, tests/common/mod.rs (tiny qwen4exp builder), tests/qwen4exp_oracle.rs (skip-on-missing pattern)}`.
+- `third_party/llama.cpp` (in `/var/lib/strata/strata`): **no MTP graph for qwen4exp** (grep for mtp/nextn finds only the converter flags). So llama.cpp is *not* an MTP oracle.
+- `tools/mtp_probe.py`: cited by `mtp.hpp` (the acceptance numbers); **not present in the checkout** (`tools/` has `mtp_fetch.py`, `mtp_pack.py`, `mtp_rt.py` only). The acceptance numbers below are therefore quoted, not re-measured.
+Not read: `verify.cpp` (3128 lines), `spec_prob.hpp`, `coupled_draft.hpp` beyond L86-89, `src/spec/*`, `docs/DETAILS.md`, the `native_qsa_*` kernels beyond their call sites (their scale constants are assumed, see below), the GGUF tensor data beyond a few norm values.
 
 ## Normative requirements
 - **S06-R001 Output invariance (greedy):** with temperature 0, the token stream is identical with speculation on or off and for any draft source/length. A draft is accepted iff it equals the token plain decode would produce (argmax of the verify row computed with the same arithmetic as single-token decode: upstream makes the multi-token kernels bit-identical per token; our requirement is "same token", realised however our backend guarantees it; where a backend cannot guarantee bitwise-equal logits across window sizes, the invariance claim weakens to "equal up to S11 tolerance" and must be stated per backend).
@@ -21,18 +29,146 @@ Not read: `src/core/mtp.cpp` (1501 lines), `verify.cpp` (3128), `src/spec/draft_
 - **S06-R007 Cancellation/STOP** between windows only (the window is atomic); the committed prefix is exactly what has been emitted.
 - **S06-R008 Mixed sources:** drafts may come from (a) the MTP layer, (b) prompt lookup / suffix match over the context, (c) none; the choice per round is a policy (below); a round never mixes sources. A draft with no distribution (lookup) always uses exact-match acceptance.
 
-## MTP draft layer (S06-R010..) — `mtp-q2_0.gguf` (31 tensors, 889 MB as Q2_0; 5.2 GB in BF16)
-Sequence of cells: **cell `i` pairs the main model's final multi-stream residual `R_i` at position `i` with the token embedding of the token at position `i+1`, rotary position `i`**; its output predicts the token at position `i+2`; its own residual feeds the next draft step (for drafts beyond the first).
+## MTP draft layer (S06-R010..R019) — `mtp-q2_0.gguf`
+
+### What the file is (verified)
+- `general.architecture = "qwen4exp-mtp"` (not `qwen4exp`: the main loader must reject it and this loader must reject `qwen4exp`). Metadata has **no hyper-parameters**: only `strata.mtp.source` ("Qwen/Qwen3.8-Flash-Next BF16 checkpoint"), `strata.mtp.source_sha256`, `strata.mtp.expert_format = "q2_0"`, `strata.mtp.expert_quantizer`. Every shape comes from the main model (below).
+- GGUF v3, alignment 32, **31 tensors**, 889,014,272 bytes: 707,788,800 B of routed experts (Q2_0) + 181,225,472 B of dense tensors. Names are the HF names with the `mtp.` prefix (`mtp.layers.0.*`), **not** the main model's `blk.N.*`. Dims are stored innermost first, so a linear `[in, out]` is written `[in, out]` (same convention as S04).
+- Type census: **20 BF16, 9 F32, 2 Q2_0** (`ggml` ids 30, 0, 42; all already decodable by `strata-gguf`, no new quant type).
+
+| # | GGUF name | dims (stored) | type | used by the draft | runtime role |
+|---|---|---|---|---|---|
+| 1 | `mtp.fc_embedding.weight` | [2560, 2560] | BF16 | yes | `e = W_fe · en` |
+| 2 | `mtp.fc_hidden.weight` | [2560, 2560] | BF16 | yes | `h_c = W_fh · hn_c`, applied to each stream |
+| 3 | `mtp.pre_fc_norm_embedding.weight` | [2560] | F32 | yes | gamma of `en` (+1 at load, R011) |
+| 4 | `mtp.pre_fc_norm_hidden.weight` | [10240] | F32 | yes | gamma of `hn` over `HC*E` (+1, R011) |
+| 5 | `mtp.hyper_connection_mixer.hc_norm.weight` | [10240] | F32 | yes | final mixer norm (+1) |
+| 6 | `mtp.hyper_connection_mixer.input_mix_weight_down.weight` | [10240, 320] | BF16 | yes | final mixer `down` |
+| 7 | `mtp.hyper_connection_mixer.input_mix_weight_up.weight` | [320, 10240] | BF16 | yes | final mixer `up` |
+| 8 | `mtp.layers.0.attn_hyper_connection.hc_norm.weight` | [10240] | F32 | yes | attention HC norm (+1) |
+| 9 | `mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight` | [10240, 320] | BF16 | yes | attention HC `down` |
+| 10 | `mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight` | [320, 10240] | BF16 | yes | attention HC `up` |
+| 11 | `mtp.layers.0.attn_hyper_connection.block_inject_weight.weight` | [10240, 4] | BF16 | yes | attention HC `inject` (`[HC, DH]`) |
+| 12 | `mtp.layers.0.mlp_hyper_connection.hc_norm.weight` | [10240] | F32 | yes | MLP HC norm (+1) |
+| 13 | `mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight` | [10240, 320] | BF16 | yes | MLP HC `down` |
+| 14 | `mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight` | [320, 10240] | BF16 | yes | MLP HC `up` |
+| 15 | `mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight` | [10240, 4] | BF16 | yes | MLP HC `inject` |
+| 16 | `mtp.layers.0.self_attn.q_proj.weight` | [2560, 12288] | BF16 | yes | `Qfull`, per head `[q(256) \| gate(256)]` |
+| 17 | `mtp.layers.0.self_attn.k_proj.weight` | [2560, 512] | BF16 | yes | K (2 kv heads x 256) |
+| 18 | `mtp.layers.0.self_attn.v_proj.weight` | [2560, 512] | BF16 | yes | V (no norm) |
+| 19 | `mtp.layers.0.self_attn.o_proj.weight` | [6144, 2560] | BF16 | yes | attention output projection |
+| 20 | `mtp.layers.0.self_attn.q_norm.weight` | [256] | F32 | yes | per-head q norm (+1) |
+| 21 | `mtp.layers.0.self_attn.k_norm.weight` | [256] | F32 | yes | per-kv-head k norm (+1) |
+| 22 | `mtp.layers.0.self_attn.indexer.index_qk_proj.weight` | [2560, 640] | BF16 | **no** | upstream's dense attention never reads it (loaded or ignored, R010) |
+| 23 | `mtp.layers.0.self_attn.indexer.q_layernorm.weight` | [128] | F32 | **no** | (+1 in the runtime file, unused) |
+| 24 | `mtp.layers.0.self_attn.indexer.k_layernorm.weight` | [128] | F32 | **no** | (+1 in the runtime file, unused) |
+| 25 | `mtp.layers.0.mlp.gate.weight` | [2560, 512] | BF16 | yes | router, 512 x 2560 (**BF16 here, F32 in the main model**) |
+| 26 | `mtp.layers.0.mlp.experts.gate_up_proj` | [2560, 1280, 512] | Q2_0 | yes | per expert: rows 0..639 = gate, 640..1279 = up |
+| 27 | `mtp.layers.0.mlp.experts.down_proj` | [640, 2560, 512] | Q2_0 | yes | per expert down, 2560 x 640 |
+| 28 | `mtp.layers.0.mlp.shared_expert.gate_proj.weight` | [2560, 640] | BF16 | yes | shared expert gate |
+| 29 | `mtp.layers.0.mlp.shared_expert.up_proj.weight` | [2560, 640] | BF16 | yes | shared expert up |
+| 30 | `mtp.layers.0.mlp.shared_expert.down_proj.weight` | [640, 2560] | BF16 | yes | shared expert down |
+| 31 | `mtp.layers.0.mlp.shared_expert_gate.weight` | [2560, 1] | BF16 | yes | scalar gate: `sigmoid(dot(w, x))` over 2560 values |
+
+- **Not in the file (taken from the main model):** `token_embd.weight` (the draft embeds with the main table, upstream `wt_->find("token_embd.weight")`) and `output.weight` (+ the main output HC is **not** used; the draft has its own final mixer, rows 5-7, and then the main head). No PLE block: the draft never adds a per-layer embedding.
+- Checked against the runtime file: `rt/dense.txt` lists the same 29 dense tensors (the 26 used plus the 3 indexer tensors; `index_qk_proj` is re-packed as Q8_0 there and still unused upstream) and `experts.bin` holds the 2 expert tensors.
+- Storage cost to the engine: BF16 dense ~0.18 GB; experts stay Q2_0 (read by the existing Q2_0 dot).
+
+### Hyper-parameters (bind against the main model, not the MTP file)
+Taken from the main `Hp4` (`qwen4exp.*` keys of the main GGUF): `E = n_embd = 2560`, `HC = hc_count = 4`, `DH = HC*E = 10240`, `HCR = hc_low_rank = 320`, `NH = 24`, `HD = 256`, `NKV = 2`, `n_rot = 64`, `rope_base`, `NE = 512`, `K = 10`, `FF = 640` (expert and shared), `V = n_vocab`. Each must equal the shape implied by the table above (R010). `eps = 1e-6` is the constant `EPS` in `mtp.cpp` (the main model's `attention.layer_norm_rms_epsilon` is the same value in S04). The rope (`n_rot`, base, sections) is the main model's (upstream shares `ModelGeometry`); attention scale `1/sqrt(HD)`: the value is passed in by `qsa_decode_attn_batch`, not read; **[UNVERIFIED: the scale constant, assumed as in S04-R020]**.
+
+### Cell input: `e` and `h` (**S06-R012**), verified from `record_front`
 ```
-e  = fc_embedding · ( rms(embed(tok_{i+1})) * (1+w_pre_fc_norm_embedding) )     # [E]
-h  = fc_hidden   · ( rms_over_10240(R_i)     * (1+w_pre_fc_norm_hidden) )        # one RMS over all 4 streams (default) ; opt-in per-stream norm (--mtp-hnorm stream) matches llama.cpp's graph
-R' = h + e                                                                      # (per stream: h is per-stream [E,H]; e broadcast [UNVERIFIED: shapes; mtp.hpp says "fc_hidden per stream"])
-R' -> attention hyper-connection (hc_mix/hc_combine as S04) -> QSA attention (own K/V cache, own indexer; full attention block with the same shape as the main model's attention layers: q_proj 12288, k/v 512, o_proj, q/k norm, indexer qk) -> MLP hyper-connection -> MoE (512 experts, top-10, gate_up fused, shared expert + gate) -> R += y*2*sigmoid(inject/hc) -> final mixer (hyper_connection_mixer: hc_norm, down, up) -> main model's output head
+en  = rms_E(emb(tok))  * g_pe            # g_pe = 1 + stored #3 ; emb = main token_embd row; rms over E only
+e   = W_fe · en                          # W_fe = #1 (rows = out 2560, cols = in 2560), [E]
+hn  = rms_DH(flat(R))  * g_ph            # ONE RMS over all DH = HC*E values; g_ph = 1 + stored #4 (length DH)
+for each stream c in 0..HC:  h_c = W_fh · hn[c*E .. (c+1)*E]        # the same [E,E] matrix per stream, [E] out
+R'_c = h_c + e                           # e broadcast to every stream
 ```
-- Drafts are *greedy* draws of the MTP's own head (optionally a reduced "draft vocab" subset file for speed; **affects draft quality only**).
-- Attention inside the MTP is dense over all its cells in upstream's runtime (identical to QSA below 2,051 cells); a Rust implementation may do either since it only changes draft quality (**S06-R001**).
-- Measured acceptance (upstream `tools/mtp_probe.py`, greedy): 0.89 / 0.86 / 0.85 at draft steps 1/2/3; end-to-end "2.4-3.2 tokens per pass" (HOW_IT_WORKS). Treat as performance targets, not tests.
-- The MTP file is separate from the main GGUF (`--mtp <dir>`: an `rt` directory produced by `tools/mtp_rt.py` with Q8-quantised projections; the GGUF is the master). Our pipeline reads the GGUF directly (S16 decides on a runtime repack).
+Resolved: the spec's old `[UNVERIFIED: shapes]` is settled: `fc_hidden` is `[2560, 2560]` so it takes one stream's slice, and it is applied once per stream (upstream `record_front`: one `native_mmvq` per group of up to 8 stream rows, then `add_streams_broadcast`). The opt-in `--mtp-hnorm stream` (upstream) replaces the single RMS by one RMS per stream with its own slice of `g_ph`; it is **not** normative here and gets no requirement (drafts only).
+
+### The attention HC read (**S06-R013**)
+`(cur, inj) = hc_mix(attn_hc, R')` with the S04-R010 formula, using #8 (norm), #9/#10 (down/up), #11 (inject). `cur` is `[E]`, `inj` is `[HC]`. **[UNVERIFIED: `fused_gr_read_multi` is assumed to be the same arithmetic as the main layer's `gr_read` (both upstream `gr` kernels); the test for this is the f64 cell oracle, R018.]**
+
+### The layer (**S06-R013**)
+```
+K  = W_k · cur      -> [NKV, HD]; k_h = rms_HD(K_h) * g_k (g_k = 1 + #21); rope(k_h, pos) on the first n_rot dims
+V  = W_v · cur      -> [NKV, HD]; no norm, no rope
+Qf = W_q · cur      -> [NH, 2*HD]; q_h = first HD of each chunk, gate_h = second HD
+q_h = rope(rms_HD(q_h) * g_q, pos)     (g_q = 1 + #20)
+att = softmax(q_h · k_{kvh}^T / sqrt(HD)) · v over ALL cells 0..=pos of this layer's own cache (dense, causal, GQA: query head h uses kv head h / (NH/NKV))
+att_h *= sigmoid(gate_h)            # elementwise, [NH*HD]
+bo  = W_o · att                      # [E]
+R'' = R' + bo * 2*sigmoid(inj / HC)  # hc_combine (S04-R011): per stream c, weight w_c = 2 sigmoid(inj_c/HC)
+(cur2, inj2) = hc_mix(mlp_hc, R'')   # #12 norm, #13/#14 down/up, #15 inject
+logits_r = W_r · cur2                # #25, [NE], BF16 router
+p = softmax(logits_r); sel = top-10 (ties to the lowest index, as S04-R040); w = p[sel] / max(sum, 6.1035e-5)
+y_moe = sum_k w_k · Wdown_{sel_k} ( silu(Wgate_{sel_k} cur2) * (Wup_{sel_k} cur2) )   # Wgate = rows 0..639 of expert sel_k's #26 block, Wup = rows 640..1279
+s   = W_sd ( silu(W_sg cur2) * (W_su cur2) )          # #28-#30
+y   = y_moe + s * sigmoid(dot(#31, cur2))
+R_out = hc_combine(R'', y, inj2)     # the layer's output residual, [HC, E]
+```
+- The K/V of a cell depend only on `R'` (the front), not on the attention: a cell's K/V can be written without running the rest (**used by catch-up**, R014).
+- The ordering "K norm then rope, V appended unrotated, then attention reads the cell itself" matches upstream (`record_front` appends before `record_rest` attends; `attend` in Rust pushes before reading, the same).
+- The router and expert arithmetic is the main model's (`moe.rs`); the renormalisation rule and floor are verified against `native_router.cu` L114-149 (same as S04-R040). **[UNVERIFIED: tie order of the top-10 selection in the upstream kernel.]**
+
+### The output head (**S06-R014**)
+```
+fin    = hc_mix_noinject(hyper_connection_mixer, R_out)   # #5 (+1), #6/#7; no inject: [E]
+logits = W_out · fin                                         # W_out = the MAIN output.weight [V, E]; or only the rows of rt/draft_vocab.bin
+draft  = argmax(logits)  (mapped back to real token ids when a subset is used)
+prob   = softmax top-1 probability (informative, used by a min_p policy only)
+```
+Upstream's draft uses the main head (`head_->weights()`) or the subset (`dhead_`), greedy only (`argmax_rows` / `sample_tokens` with `greedy = true`). **[UNVERIFIED: the argmax tie rule of the upstream kernel; we use the lowest index, which S05's greedy sampler is expected to use.]**
+
+### Cell bookkeeping and rounds (**S06-R014**), verified from `prefill`, `draft`, `capture_round`, `capture_step`, `mtp_select`
+- **Cell index = absolute position.** Cell `c` pairs `R_c` (the main model's residual of position `c`) with `tok_{c+1}` (the token at position `c+1`) and has rope position `c`. Its output predicts the token at `c+2`.
+- **Prefill:** cells `0..P-2` of a P-token prompt, from `R_0..R_{P-2}` and `prompt[1..P-1]`. Front only (K/V), no output needed. Cell `P-1` is not prefilled: it needs the first sampled token.
+- **Round** `round(p, rows, picks, a, max_drafts)`: `rows` are the residuals of window rows `0..=a` (positions `p..p+a`), `picks[t]` is the token at position `p+t+1` (`picks[t] = drafts[t]` for the accepted rows, and `picks[a]` = the bonus token, which is the next token the main model emits).
+  1. Truncate the MTP cache to `p` cells (cells `< p` are the accepted path; everything from `p` on is dropped).
+  2. Front (K/V only) for cells `p..p+a-1` with `picks[t]`.
+  3. Full cell for cell `p+a` with `rows[a]` and `picks[a]`: its output token is **draft 0** (predicts position `p+a+2`) and its `R_out` is the next input.
+  4. For `j = 1..max_drafts`: full cell for cell `p+a+j` with input residual = the previous `R_out` (**not** the final-mixer output: upstream `mtp_select` copies the layer's output residual `R_`) and token `draft_{j-1}` (which is the token at position `p+a+j+1`). Its output is draft `j`. A chain may stop early (policy), not earlier than draft 0.
+  5. Return the drafts. The next round's `p` is the position of the new window's row 0 (the bonus token), i.e. `p+a+1`, so the speculative cells `>= p+a+1` are truncated before reuse.
+- **First round** (`draft_first`): after the prompt, `round(p = P-1, rows = [R_{P-1}], picks = [next], a = 0)`: the prompt's last residual with the first sampled token. Upstream does the same with `T` identical copies of the row for batching; a single row is equivalent.
+- Upstream's default catch-up is `T = a+1` rows (`STRATA_MTP_CATCHUP_ALL=1` also catches up the rejected rows; off by default). We use the default: rejected rows are never caught up.
+- Cell count bookkeeping: after a round with `a` accepted drafts the cache holds cells `0..=p+a` (all accepted) plus the speculative cells of the chain, which the next round drops.
+
+### Residuals of the main model (**S06-R015**, new engine API)
+The MTP needs `R_c` (the residual after the last layer, **before** the output HC mix: `run_batch`'s `res`) for every position it prefills and for each verify-window row. Today `run_batch` returns logits only. The residual rows are exactly the `res` rows that the existing `hc_mix(&self.head, r)` consumes; returning them costs no extra arithmetic.
+
+### Draft plug-in (**S06-R016**)
+Today `speculate::decode` hard-wires `LookupDrafter` (`max_draft: usize`) and `Decoder::{feed, feed_all}` return logits only. Proposed (not implemented): a `Drafter` trait with two calls, `observe(Window)` and `propose(max) -> Vec<u32>`, where
+```
+Window { pos: usize,           // position of window row 0
+         residuals: &[f32],     // rows 0..=a, HC*E each (verify window rows that were kept, causal, so equal to a re-feed)
+         picks: &[u32] }        // a+1 tokens: picks[t] = token at pos+t+1; picks[a] = the bonus
+```
+- `LookupDrafter` implements `observe` by appending `picks`; `propose` is the current trigram draft.
+- `decode` gets a `&mut dyn Drafter` (the current `max_draft` becomes a `LookupDrafter::new(max_draft)` built by the caller, so the existing call sites keep their results). It calls `observe(Window)` after each verify, then `propose(max_new - produced)`.
+- The rows `0..=a` of the verify call are reused after a mismatch: the restore-and-refeed path (`d.restore(&ck); d.feed(&window[..=kept])`) recomputes the same rows, so the residual rows of the first call are valid. `Decoder` gains `feed_all_residuals(&mut self, tokens) -> Result<(logits_rows, residual_rows)>` with a default that returns `ModelError::Unsupported`; qwen35moe does not implement it (no MTP for that family, S17).
+- The first round needs the prompt's last residual and the first sampled token: the caller passes them in an initial `observe(Window { pos: P-1, residuals: [R_{P-1}], picks: [next] })`.
+- Prompt prefill: the caller streams `forward_batch_all_residuals` chunks into `MtpDrafter::prefill` (per chunk, not the whole prompt: 40 KB per token, 335 MB for 8K tokens and 1.3 GB at 32K).
+
+### Requirement list (new engine API, verified targets)
+- **S06-R010 MTP binding and shapes:** `MtpDrafter::load(mtp: &GgufSet, main: &Qwen4Exp)` checks `general.architecture == "qwen4exp-mtp"`; binds the 28 tensors of the table (#1-#21, #25-#31) with the shapes of the table, checked against the main `Hp4` (E, HC, HCR, NH, HD, NKV, NE, K, FF); the 3 indexer tensors (#22-#24) may be present or absent and are never read; the experts must be `Q2_0` with `NE*FF*2*E` and `NE*E*FF` element counts. Errors are `ModelError`s, never panics. The main model's `token_embd` and `output` are borrowed from `main`, not copied.
+- **S06-R011 Norm gamma convention:** every F32 norm of the MTP file (the 9 F32 tensors: #3, #4, #5, #8, #12, #20, #21, #23, #24) is applied as `1 + stored` (`x / sqrt(mean(x^2)+eps) * (1 + w)`). This differs from the main model, whose converter folded the `+1` into the GGUF (S04 "gamma convention"): the MTP packer did not, and upstream's `mtp_rt.py` adds it when writing `dense.bin` (checked: `dense.bin` = GGUF + 1). Without the fold the output is off by a per-channel factor that is near 0 for `pre_fc_norm_embedding` (stored mean -0.76).
+- **S06-R012 Cell input:** `e`, `h_c` and `R'_c` as in "Cell input" above, one RMS over `DH` for the hidden side, the same `fc_hidden` for every stream, `e` broadcast.
+- **S06-R013 Cell layer:** the attention HC read, dense causal attention over the layer's own K/V cache (the cell's own K/V appended before its attention, a cell attends to cells `0..=pos`), gated output, the attention write (`hc_combine`), the MLP HC read, the MoE with a fused-gate-up expert set and the BF16 router, the shared expert with scalar gate, the MLP write. Output: `R_out`.
+- **S06-R014 Head, bookkeeping and rounds:** final mixer without inject, main head (or the subset), greedy argmax; the cell/position rules and round algorithm above (truncate, front-only catch-up for rows `< a`, full cell for `a`, chain with the output residual, drafts `>= 0`).
+- **S06-R015 Residuals of the main model:** `Qwen4Exp::forward_batch_all_residuals(st, tokens) -> (logits_rows, residual_rows)` returns the same logits as `forward_batch_all` **bit for bit**, and `residual_rows[t]` is the `res` after the last layer for `tokens[t]`; `head(hc_mix(residual_rows[last]))` reproduces the last logits row exactly (the same code path).
+- **S06-R016 Drafter plug-in:** `decode` with a `Drafter` returns the same token stream as plain decoding for any drafts (S06-R001/R002 for greedy and seeded sampling), with the MTP drafter and with scripted drafters (the R010-R014 rules are not needed for invariance; invariance must hold for any draft values).
+- **S06-R017 Speculative cells are never read stale:** after any sequence of rounds and rejections, the MTP cache of cells `0..p` equals the cache a fresh drafter would build from the same accepted residuals and tokens (state hash over the K/V of each cell, as S06 test plan 2). A rejected chain's cells never affect a later draft.
+- **S06-R018 Independent cell oracle:** the cell output of R012-R014 equals an independent f64 reference, written from this spec's formulas on the same weights, to relative L2 `1e-4` (synthetic fixture; the bound is a test choice, not S11). This catches arithmetic and fold errors that invariance (R016) cannot see, because a wrong draft only costs speed.
+- **S06-R019 Real-file binding and one cell:** with `STRATA_TEST_MTP` (and the main model's `STRATA_TEST_SWIFT`) set, the real `mtp-q2_0.gguf` binds (R010), one cell over a real residual is finite, and the first draft for the prompt "repeat" is in vocabulary range. Without the variables the test prints `SKIP:` and passes (the `qwen4exp_oracle.rs` pattern). The greedy acceptance smoke test is `#[ignore]`d with a loose floor (acceptance is a target, not a gate; see the upstream numbers).
+
+### Numerics of the draft (**non-normative**, S06-R001 makes any draft safe)
+- Upstream runs the attention, `fc_*` and shared-expert projections as Q8_0 (`mtp_rt.py` `Q8` list), the experts as Q2_0 with a Q8 activation, and the router and HC matrices as BF16. Ours runs BF16 tensors through the existing dequant+f32-dot path (`linear.rs` `matvec` fallback; activation quantisation as for the main model's BF16 tensors **[UNVERIFIED: `ActQuant::for_type(BF16)`]**). Drafts may differ from upstream's; the output may not.
+- **Cost (computed from shapes, not measured):** per draft step the dense cell is about 160 MMAC (q 31 M, o 16 M, MoE 49 M (10 experts x 3 x 2560 x 640), shared 5 M, fc_hidden 26 M (four streams), fc_embedding 7 M, HC matrices 20 M, K/V 3 M, router 1 M), and the head is `2560 x 248320 = 636 MMAC`, so **the head is about 80% of a draft step (about 4x the cell)**. `rt/draft_vocab.bin` holds **106,299** int32 ids (425,196 B; the doc comment in `tools/draft_vocab.py` and `mtp.hpp` quote 40K for the `_en` file), which cuts the head to about 43%. The ratio of a draft step to a main decode token is **not computed here** (it needs the main model's active-parameter count and the type of `output.weight`); measure before choosing the default.
+- Measured acceptance (upstream `tools/mtp_probe.py`, greedy, not in this checkout): 0.89 / 0.86 / 0.85 at draft steps 1/2/3; "2.4-3.2 tokens per pass" (HOW_IT_WORKS). Performance targets only.
+
+### Open issue: the draft model is from a different checkpoint
+The file's metadata names `Qwen/Qwen3.8-Flash-Next`; our main pack is the Swift Qwen4exp IQ2_XS. **Verified:** all shapes match the main model's table (E, HC, HCR, 512 experts, top-10, FF 640). **[UNVERIFIED]:** that the draft weights are meaningful for our main pack. Only measured acceptance can show it.
 
 ## Prompt lookup / suffix drafts (S06-R030..)
 - **S06-R030 Prompt-lookup drafts:** the draft is the continuation (at most `max_draft` tokens) of the most recent earlier occurrence of the context's last three tokens; no earlier occurrence (the suffix itself does not count) means no draft. Which occurrence or how long is non-normative (S06-R001 makes any draft safe).
@@ -41,23 +177,36 @@ R' -> attention hyper-connection (hc_mix/hc_combine as S04) -> QSA attention (ow
 
 ## Policy (non-normative; tuning notes)
 Upstream's `Controller` maximises expected tokens/ms: `E[tokens](k) = 1 + sum_{i<k} prod_{j<=i} p_j` using per-position MTP acceptance priors (0.86 each) and match-length bucketed lookup acceptance priors (0.35/0.6/0.8/0.92 or 0.75/0.88/0.93/0.96 in `DraftPolicy`; buckets by match length <6, <12, <24, else), learned online with EMA (α 0.05-0.1), against a measured cost model of window cost vs size (`kShape` = 0,1,1.35,1.7,2.05,2.45,2.85,3.25,3.6 relative to one token), only drafting if the gain exceeds a margin. `K_MAX` and `kMaxT=8`.
-Our requirement: a policy interface (`choose(context) -> {source, k}` + `observe(outcome)`) so policies are swappable and testable with a fake cost model; ship upstream's as default.
+Our requirement: a policy interface (`choose(context) -> {source, k}` + `observe(outcome)`) so policies are swappable and testable with a fake cost model; ship upstream's as default. The MTP's chain stop rule (`pj >= min_p`, upstream `draft`) is one input of this policy.
 
 ## Opt-in sampled modes (S06-R020/R021, lower priority)
-- **Coupled** (`STRATA_SPEC_COUPLED=1`): the drafter samples with the request's own params and the same random number the verify row will use; seed->text unchanged.
+- **Coupled** (`STRATA_SPEC_COUPLED=1`): the drafter samples with the request's own params and the same random number the verify row will use; seed->text unchanged. The draft's counter is `cell + 1` (`coupled_draft_counter`), i.e. the position of the verifying row.
 - **Probabilistic/rejection** (`STRATA_SPEC_PROB=1`): drafter samples from its distribution `q`; accept with prob `min(1, p/q)`; on reject sample from `norm(max(0, p-q))`; distribution-exact, text for a seed depends on drafts. Upstream proof: chi-square test with 2M trials per case.
 - **Gumbel** coupling (`STRATA_SPEC_GUMBEL=1`) see S05-R010.
 Upstream measured none of these as faster; **decision: not implemented in the first milestones; spec'd as extension points only.**
 
 ## Test-vector plan
-1. Invariance tests (core of this spec): for a fixed model (tiny synthetic first) and several prompts: plain decode vs speculation with (a) perfect oracle drafts, (b) adversarial random drafts, (c) drafts always wrong, (d) variable-length windows, greedy and seeded-sampled — token streams identical.
-2. State commit tests: after any accepted-length pattern, recurrent/conv/PLE/KV/indexer state equals sequential processing (state hash comparison, upstream has `STRATA_STATE_HASH` as a precedent).
+1. Invariance tests (core of this spec): for a fixed model (tiny synthetic first) and several prompts: plain decode vs speculation with (a) perfect oracle drafts, (b) adversarial random drafts, (c) drafts always wrong, (d) variable-length windows, greedy and seeded-sampled — token streams identical. **R016.** With the MTP drafter this is the same test with a real drafter; it proves nothing about the cell math (a wrong MTP is just slow).
+2. State commit tests: after any accepted-length pattern, recurrent/conv/PLE/KV/indexer state equals sequential processing (state hash comparison, upstream has `STRATA_STATE_HASH` as a precedent). For the MTP cache, **R017**.
 3. Suffix drafter unit tests (port `suffix_drafter_test.cpp`, `draft_policy_test.cpp`, `controller_test.cpp`: read for cases in Stage B).
-4. MTP layer parity vs oracle on recorded (R_i, token) -> draft logits (needs oracle dump support; else acceptance-rate statistical test on a corpus).
+4. MTP cell parity. **Upstream oracle is not available in this checkout**: no `mtp_probe.py`, no MTP graph in the llama.cpp fork, and upstream's runtime has only the top-2 diagnostic (`STRATA_MTP_TOP2`, token ids, no residuals). Therefore: (a) the **f64 reference cell** from this spec's formulas (R018), and (b) a statistical acceptance test on a corpus once the real file binds (R019, ignored, loose floor). If a dump of `R_c`, `e`, `h`, cell output from upstream is wanted later, it needs a small instrumented build (open question O5).
 5. Policy: with a deterministic fake cost model, choice sequence matches upstream's on recorded traces.
+
+### Synthetic MTP fixture (for R010-R018)
+A builder in `crates/strata-engine/tests/common` that writes a `qwen4exp-mtp` GGUF with the 31 names and shapes of the table, sized to the existing tiny qwen4exp fixture (E=2560 is too large for a fast test, so the fixture must use the tiny `E`, `HC`, `NH`, `HD`, `NE`, `K`, `FF` of `tiny_qwen4_bytes`; the binder's shape check takes these from the main `Hp4`, so the table's *names and rank* are kept and only the sizes shrink). Small random BF16/F32 values, Q2_0 experts from the existing `quant` helpers, F32 norms written **raw** (`w` centred on 0), so the fold of R011 is exercised. Expected values for the f64 reference cell come from the same weights.
+- A test with `w = 0` for every norm must give a non-zero output (the effective gamma is 1); a second test with the fold removed must fail R018 (checked once by hand, then kept as a documented mutation, not as CI).
+
+### Engine-side tests
+- R015: `forward_batch_all_residuals` vs `forward_batch_all` on the tiny qwen4exp fixture: logits bit-equal; residual rows fed to `hc_mix` + output reproduce the logits (bit-equal).
+- R016: scripted drafters (random, perfect, always wrong, variable `a`) through the generic `decode` and the MTP drafter on the tiny fixture, greedy and seeded, many seeds (the `speculate.rs` harness).
+- R017: many random accept patterns with rollbacks; state hash of the MTP cache vs a fresh build.
 
 ## Open questions
 - **O1** Whether bit-identical logits between window sizes are achievable on our CPU/GPU kernels (determines S06-R001 strength; relates to S11).
-- **O2** MTP shapes of `h`/`e` combination exactly (read `src/core/mtp.cpp` or `tools/mtp_probe.py`).
+- **O2 (resolved)** `h`/`e` shapes: `fc_hidden` is `[2560,2560]` and applied per stream to one RMS over the 10240 values (`mtp.cpp` L698-709); `e` is broadcast. Settled in "Cell input".
 - **O3** How batch slots interact (`--batch-mtp`); batching is S09/S12 scope decision (see S12: upstream default is one request at a time).
 - **O4** Is MTP available for other MoE families? (Only if the GGUF provides it; S17.)
+- **O5** Upstream MTP oracle: needs an instrumented upstream build (dump `R_c`, `e`, `h`, the cell output per draft). Not blocking R010-R018 (f64 reference); needed only for a true layer-level parity test.
+- **O6** Draft head subset: which of `rt/draft_vocab.bin` (106,299 ids) and `data/draft_vocab_en.bin` (quoted as 40K) the engine should use, and whether a subset changes greedy drafts only (it does, by construction; S06-R001 covers it).
+- **O7** The argmax tie rule of upstream's greedy head and the top-10 tie order (both `[UNVERIFIED]`; drafts only).
+- **O8** Whether the MTP weights are meaningful for the Swift pack (see "Open issue").
