@@ -1,6 +1,6 @@
 # S08: Expert placement, caching and offload
 
-Status: **drafted, shallow**. Crate target: `strata-engine` (experts module) + backends.
+Status: **drafted, shallow**. **Implemented: R001 (profile read/write/validate, builder from routing counts; both shipped upstream files parse and re-serialise byte for byte) and R011 (`plan`: longest ranking prefix that fits, nested/monotone in the budget, hit-rate estimate only when routing counts are supplied) in `strata_engine::expert_plan`.** Nothing consumes the plan yet: there is no GPU backend, no routing-trace dump, no `madvise`/`mlock` use of it for the CPU engine; R010, R012-R016 are untested. Crate target: `strata-engine` (experts module) + backends.
 
 ## Purpose
 The model has 48 x 512 = 24,576 experts (~64 GiB of weights in the target pack) that never fit in a consumer GPU. Define the tiers, the placement plan, the profile file and the invariants, so that *where* an expert lives never changes *what* is computed.
