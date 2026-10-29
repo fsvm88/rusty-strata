@@ -22,6 +22,44 @@ pub fn iq2s_grid() -> &'static [u64; 1024] {
     &IQ2S_GRID
 }
 
+/// The IQ2_XXS grid: 256 entries of 8 weight bytes each (little-endian). Exposed for the device kernels (`strata-gpu`,
+/// spec S19 G2b, ADR 0011); the integer kernels here read the same table.
+#[must_use]
+pub fn iq2xxs_grid() -> &'static [u64; 256] {
+    &IQ2XXS_GRID
+}
+
+/// The IQ3_XXS grid: 256 entries of 4 weight bytes each, one u32 per entry (little-endian). Exposed for `strata-gpu`.
+#[must_use]
+pub fn iq3xxs_grid() -> &'static [u32; 256] {
+    &IQ3XXS_GRID
+}
+
+/// The IQ3_S grid: 512 entries of 4 weight bytes each, one u32 per entry (little-endian). Exposed for `strata-gpu`.
+#[must_use]
+pub fn iq3s_grid() -> &'static [u32; 512] {
+    &IQ3S_GRID
+}
+
+/// The IQ1_S grid used by IQ1_M: 2048 entries of 8 signed weight bytes each (little-endian). Exposed for `strata-gpu`.
+#[must_use]
+pub fn iq1s_grid() -> &'static [u64; 2048] {
+    &IQ1S_GRID
+}
+
+/// `ksigns_iq2xs`: the 128 sign masks of the IQ2_XXS, IQ3_XXS sign words (bit `j` set = negate value `j`). Exposed for
+/// `strata-gpu`.
+#[must_use]
+pub fn ksigns_iq2xs() -> &'static [u8; 128] {
+    &KSIGNS_IQ2XS
+}
+
+/// `kvalues_iq4nl`: the 16 IQ4_NL (and IQ4_XS) codebook values, signed. Exposed for `strata-gpu`.
+#[must_use]
+pub fn kvalues_iq4nl() -> &'static [i8; 16] {
+    &KVALUES_IQ4NL
+}
+
 /// Is there an integer kernel for `ty` (Q8_K activations)?
 #[must_use]
 pub fn has_kernel(ty: GgmlType) -> bool {

@@ -508,13 +508,27 @@ fn after_upload_card(vram: &Option<std::path::PathBuf>) -> u64 {
 }
 
 /// Kernel benchmark of the device matvec per weight kind (spec S19-R032): a 2048 x 4096 projection and a 512 x 2048
-/// expert-sized matrix, cache-cold by rotating over 256 MiB of distinct weights. Device time is the GPU timestamp of each
-/// dispatch (kernel only: the activation was quantised once beforehand). CPU time is `Matrix::matvec` (AVX2 kernels when
-/// `simd_enabled`, the rayon pool) over the same rotation, including its own activation quantisation.
+/// expert-sized matrix, cache-cold by rotating over up to 256 MiB of distinct weights (at most 1024 matrices). Device
+/// time is the GPU timestamp of each dispatch (kernel only: the activation was quantised once beforehand). CPU time is
+/// `Matrix::matvec` (AVX2 kernels for every type when `simd_enabled`, the rayon pool) over the same rotation, including
+/// its own activation quantisation. Each shape is run twice (warm-up rotations, then timed passes), and the timed
+/// rotation is repeated; the per-kind process split is the protocol: run one kind per process with
+/// `STRATA_BENCH_KIND=Q4K cargo test -p strata-gpu --release --test bench bench_kquant -- --ignored --nocapture`
+/// (the process VRAM of one kind stays under the 1.5 GiB budget; one process with every kind does not, because wgpu
+/// does not return dropped buffers to this process's count). The "floor" line is one tiny dispatch timed the same way.
 #[test]
 #[ignore = "measurement, run with --ignored --nocapture"]
 fn bench_kquant() {
-    use strata_gpu::{Graph, Ops, WeightKind, step_spans_ns};
+    use strata_gpu::{ActKind, Graph, Ops, WeightKind, step_spans_ns};
+    // The default run would put every kind in one process, whose VRAM count stays above the 1.5 GiB budget (wgpu does
+    // not return dropped buffers to the count): name the per-kind protocol and stop instead.
+    if std::env::var("STRATA_BENCH_KIND").is_err() {
+        println!(
+            "bench_kquant runs one kind per process (VRAM budget). Set STRATA_BENCH_KIND to a kind, e.g.\n  STRATA_BENCH_KIND=Iq2S cargo test -p strata-gpu --release --test bench bench_kquant -- --ignored --nocapture\nKinds: {}",
+            WeightKind::ALL.map(|k| format!("{k:?}")).join(", ")
+        );
+        return;
+    }
     let Some(gpu) = gpu_or_skip("bench_kquant") else {
         return;
     };
@@ -546,23 +560,45 @@ fn bench_kquant() {
         "mats",
         "bytes/call",
         "gpu us",
-        "ns/weight",
+        "ps/weight",
         "GB/s",
         "% nominal",
         "cpu us",
         "cpu GB/s",
         "gpu/cpu"
     );
+    // Fixed cost of one dispatch: the activation quantiser on one 256-value block (a single workgroup, a few bytes),
+    // timed the same way. The % nominal of a small matrix includes this floor.
+    {
+        let fx = ops.buf_f32(&vec![0.5f32; 256]);
+        let fq = ops.buf_zero(256);
+        let fd = ops.buf_zero(4);
+        let steps: Vec<_> = (0..400)
+            .map(|_| ops.quantize_act(ActKind::Q8K, &fx, &fq, &fd, 256))
+            .collect();
+        let _ = step_spans_ns(&gpu, &steps).expect("warm");
+        let spans = step_spans_ns(&gpu, &steps).expect("floor");
+        let floor = median(spans.iter().map(|(b, e)| e - b).collect());
+        let gaps: Vec<f64> = spans.windows(2).map(|w| w[1].0 - w[0].1).collect();
+        println!(
+            "floor: one-workgroup dispatch {:.1} us (median GPU timestamp span), gap between dispatches {:.1} us",
+            floor / 1e3,
+            median(gaps) / 1e3
+        );
+    }
     let mut peak_proc = proc0;
     for (rows, cols) in [(2048usize, 4096usize), (512, 2048)] {
-        for kind in [
-            WeightKind::Q8_0,
-            WeightKind::Iq2S,
-            WeightKind::Q4K,
-            WeightKind::Q6K,
-        ] {
+        for kind in WeightKind::ALL {
+            // STRATA_BENCH_KIND=Q4K,IQ2_S... (Debug names) runs only those kinds; one process per kind keeps the process
+            // VRAM for one kind's weights (wgpu does not give dropped buffers back to this process's count)
+            if std::env::var("STRATA_BENCH_KIND")
+                .is_ok_and(|list| !list.split(',').any(|k| k.trim() == format!("{kind:?}")))
+            {
+                continue;
+            }
             let per_call = rows * (cols / kind.block()) * kind.block_bytes();
-            let n = (WORKING_SET / per_call as u64).max(2) as usize;
+            // at most 1024 matrices, so 2n passes (two timestamps each) fit the 4096-query limit of a query set
+            let n = (WORKING_SET / per_call as u64).clamp(2, 1024) as usize;
             let datas: Vec<Vec<u8>> = (0..n)
                 .map(|_| kquant_rows(&mut rng, kind, rows, cols, 0.05))
                 .collect();
@@ -578,13 +614,15 @@ fn bench_kquant() {
             pre.execute(&gpu, None);
             gpu.wait().expect("wait");
             let wbufs: Vec<wgpu::Buffer> = datas.iter().map(|d| gpu.upload(d)).collect();
-            let passes = (2 * n).max(200);
-            let steps: Vec<_> = (0..passes)
-                .map(|i| {
-                    ops.matvec_kind(kind, &wbufs[i % n], &qa, &da, &y, rows as u32, cols as u32)
-                })
+            // one step per matrix; the timed passes repeat them (clones share the GPU objects, no new buffers)
+            let once: Vec<_> = wbufs
+                .iter()
+                .map(|w| ops.matvec_kind(kind, w, &qa, &da, &y, rows as u32, cols as u32))
                 .collect();
-            let _ = step_spans_ns(&gpu, &steps[..n.min(passes)]).expect("warm");
+            let steps: Vec<_> = once.iter().chain(once.iter()).cloned().collect();
+            // two full rotations before timing, so the clocks are up
+            let _ = step_spans_ns(&gpu, &steps).expect("warm");
+            let _ = step_spans_ns(&gpu, &steps).expect("warm");
             let spans = step_spans_ns(&gpu, &steps).expect("spans");
             let gpu_ns = median(spans.iter().map(|(b, e)| e - b).collect());
             let gbs = per_call as f64 / gpu_ns;
@@ -608,13 +646,13 @@ fn bench_kquant() {
             let cpu_ns = median(cpu);
             let shape = format!("{rows}x{cols}");
             println!(
-                "{:<8} {:>12} {:>5} {:>10} {:>9.1} {:>9.3} {:>8.1} {:>9.1}% {:>9.1} {:>9.1} {:>7.2}x",
+                "{:<8} {:>12} {:>5} {:>10} {:>9.1} {:>9.4} {:>8.1} {:>9.1}% {:>9.1} {:>9.1} {:>7.2}x",
                 format!("{kind:?}"),
                 shape,
                 n,
                 per_call,
                 gpu_ns / 1e3,
-                gpu_ns / (rows * cols) as f64,
+                gpu_ns * 1e3 / (rows * cols) as f64,
                 gbs,
                 100.0 * gbs / PEAK_GBS,
                 cpu_ns / 1e3,
@@ -622,7 +660,11 @@ fn bench_kquant() {
                 cpu_ns / gpu_ns
             );
             drop(wbufs);
+            drop(once);
             drop(steps);
+            // wgpu frees a dropped buffer only after the queue has finished with it: wait, so the next kind's upload
+            // does not stack on this one (the process VRAM budget, S19-R020)
+            gpu.wait().expect("wait");
         }
     }
     let card1 = after_upload_card(&vram_card);

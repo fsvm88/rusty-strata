@@ -3,7 +3,7 @@
 
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Step};
-use crate::kquant::{ActKind, KPipes, WeightKind, iq2s_grid_bytes};
+use crate::kquant::{ActKind, KPipes, KQ_LANES, KTables, WeightKind};
 
 const COMMON: &str = include_str!("shaders/common.wgsl");
 
@@ -30,8 +30,10 @@ pub fn rope_table(hd: usize, pos: u32, freq_base: f32) -> Vec<f32> {
 pub struct Ops<'g> {
     gpu: &'g Gpu,
     kp: KPipes,
-    /// The IQ2_S grid, uploaded once (binding 6 of the IQ2_S kernel).
-    grid: wgpu::Buffer,
+    /// The lookup tables of the K kinds, uploaded once (S19-R025).
+    ktables: KTables,
+    /// One zeroed expert id, bound by the dense K-kind matvec (one shared buffer, not one per call).
+    zero_ids: wgpu::Buffer,
     rmsnorm: wgpu::ComputePipeline,
     quant: wgpu::ComputePipeline,
     matvec: wgpu::ComputePipeline,
@@ -124,7 +126,8 @@ impl<'g> Ops<'g> {
         Self {
             gpu,
             kp: KPipes::new(gpu),
-            grid: gpu.upload(&iq2s_grid_bytes()),
+            ktables: KTables::new(gpu),
+            zero_ids: gpu.storage_zeroed(4, wgpu::BufferUsages::COPY_DST),
             rmsnorm: pipeline(gpu, "rmsnorm", include_str!("shaders/rmsnorm.wgsl"), "main"),
             quant: pipeline(
                 gpu,
@@ -532,7 +535,7 @@ impl<'g> Ops<'g> {
     }
 
     /// One K-kind matvec kernel call (S19-R023, S19-R024): `slots` dispatches in y, `ids` the expert of each slot
-    /// (`use_ids`), `x_slot` the activation blocks per slot (0 for a shared activation).
+    /// (`use_ids`), `x_slot` the weight blocks per slot whose activation is read (0 for a shared activation).
     #[allow(clippy::too_many_arguments)]
     fn kmatvec(
         &self,
@@ -552,7 +555,7 @@ impl<'g> Ops<'g> {
             .kp
             .matvec(kind)
             .expect("kmatvec is for the K kinds; Q8_0 has its own kernels");
-        let blocks = cols / 256;
+        let blocks = cols / kind.block() as u32;
         let row_bytes = blocks * kind.block_bytes() as u32;
         let p = self.gpu.uniform(&[
             rows,
@@ -566,10 +569,16 @@ impl<'g> Ops<'g> {
         ]);
         let mut b: Vec<(u32, &wgpu::Buffer)> =
             vec![(0, w), (1, qa), (2, da), (3, ids), (4, y), (5, &p)];
-        if kind == WeightKind::Iq2S {
-            b.push((6, &self.grid));
+        for &(binding, table) in kind.tables() {
+            b.push((binding, self.ktables.get(table)));
         }
-        Step::new(self.gpu, pipe, &b, [rows.div_ceil(8).max(1), slots, 1])
+        let rows_per_group = 256 / KQ_LANES;
+        Step::new(
+            self.gpu,
+            pipe,
+            &b,
+            [rows.div_ceil(rows_per_group).max(1), slots, 1],
+        )
     }
 
     /// `y = W x` for a weight of `kind` (`rows` x `cols`, raw GGUF bytes) against the activation of `kind.act()` in
@@ -588,10 +597,7 @@ impl<'g> Ops<'g> {
     ) -> Step {
         match kind {
             WeightKind::Q8_0 => self.matvec(w, qa, da, y, rows, cols),
-            _ => {
-                let ids = self.gpu.storage_zeroed(4, wgpu::BufferUsages::COPY_DST);
-                self.kmatvec(kind, w, qa, da, &ids, y, rows, cols, 1, 0, false)
-            }
+            _ => self.kmatvec(kind, w, qa, da, &self.zero_ids, y, rows, cols, 1, 0, false),
         }
     }
 
@@ -612,7 +618,12 @@ impl<'g> Ops<'g> {
         match kind {
             WeightKind::Q8_0 => self.expert_matvec(w, qa, da, ids, y, dims),
             _ => {
-                let x_slot = if dims.per_slot { dims.cols / 256 } else { 0 };
+                // Activation blocks per slot, in weight blocks (the kind maps a weight block to its activation blocks).
+                let x_slot = if dims.per_slot {
+                    dims.cols / kind.block() as u32
+                } else {
+                    0
+                };
                 self.kmatvec(
                     kind, w, qa, da, ids, y, dims.rows, dims.cols, dims.slots, x_slot, true,
                 )

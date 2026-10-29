@@ -4,7 +4,9 @@
 
 use crate::gpu::{Gpu, GpuError};
 
-/// One compute dispatch: its pipeline, its bind group (created once) and its workgroup counts.
+/// One compute dispatch: its pipeline, its bind group (created once) and its workgroup counts. Cloning shares the GPU
+/// objects (no new buffers), so a rotation can repeat the same steps.
+#[derive(Clone)]
 pub struct Step {
     pipeline: wgpu::ComputePipeline,
     bind: wgpu::BindGroup,

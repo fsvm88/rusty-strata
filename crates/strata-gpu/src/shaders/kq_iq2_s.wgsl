@@ -6,12 +6,6 @@ const BLOCK_BYTES: u32 = 82u;
 
 @group(0) @binding(6) var<storage, read> grid: array<u32>;
 
-// Bit j of n (j < 4) to byte j of the result: 0xFF where the bit is set, 0 elsewhere.
-fn expand4(n: u32) -> u32 {
-    let m = (n & 1u) | ((n & 2u) << 7u) | ((n & 4u) << 14u) | ((n & 8u) << 21u);
-    return m * 255u;
-}
-
 fn kitem(blk: u32, ab: u32, ib: u32) -> f32 {
     let dall = f16_to_f32(byte_word(blk) & 0xFFFFu) * da[ab];
     let sc = kbyte(blk + 74u + ib);

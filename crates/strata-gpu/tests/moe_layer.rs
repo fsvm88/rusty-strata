@@ -505,15 +505,18 @@ fn moe_layer_matches_cpu_over_shapes_and_tokens() {
 // covers S19-R028
 // covers S19-R029
 // covers S19-R030
-/// The K kinds on the MoE layer: IQ2_S and Q4_K attention, expert stacks and shared expert, with expert and shared widths of
-/// 256 (the K-kind down projection quantises 256-value blocks per slot, S19-R028). Same checks as the Q8_0 test.
+/// Every template kind on the MoE layer: the kind's attention, expert stacks and shared expert, with expert and shared
+/// widths of 256 (the down projection quantises its activation per slot, S19-R028). Same checks as the Q8_0 test.
 #[test]
-fn moe_layer_k_kinds_match_cpu() {
-    let Some(gpu) = gpu_or_skip("moe_layer_k_kinds_match_cpu") else {
+fn moe_layer_kinds_match_cpu() {
+    let Some(gpu) = gpu_or_skip("moe_layer_kinds_match_cpu") else {
         return;
     };
     let ops = Ops::new(&gpu);
-    for kind in [WeightKind::Iq2S, WeightKind::Q4K, WeightKind::Q6K] {
+    for kind in WeightKind::ALL
+        .into_iter()
+        .filter(|k| *k != WeightKind::Q8_0)
+    {
         let cases = [
             (
                 "E",

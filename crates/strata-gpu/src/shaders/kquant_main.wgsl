@@ -2,7 +2,18 @@
 // front of this one, defines: `ITEMS` (items per 256-value weight block), `BLOCK_BYTES` (its GGUF block size) and
 // `fn kitem(blk: u32, ab: u32, it: u32) -> f32`, the float contribution of item `it` of the block at byte offset `blk`
 // of the stack, against Q8_K activation block `ab` (global block index). Extra bindings a kind reads are declared there.
-// Workgroup: 8 rows x 32 lanes. Dispatch (ceil(rows / 8), slots, 1). Output y[slot * rows + row].
+// Workgroup: 256 threads, LANES per row (ROWS = 256 / LANES rows per workgroup). Dispatch (ceil(rows / ROWS), slots, 1).
+// Output y[slot * rows + row]. The Rust side mirrors LANES as `KQ_LANES` in kquant.rs.
+
+const LANES: u32 = 32u;
+const ROWS: u32 = 256u / LANES;
+
+// Bit j of n (j < 4) to byte j of the result: 0xFF where the bit is set, 0 elsewhere. Used to split signs: a signed
+// sum over packed bytes is dot(g, a) - 2 * dot(g, a & expand4(mask)) (the kinds' sign rule, ADR 0011).
+fn expand4(n: u32) -> u32 {
+    let m = (n & 1u) | ((n & 2u) << 7u) | ((n & 4u) << 14u) | ((n & 8u) << 21u);
+    return m * 255u;
+}
 
 struct Params {
     rows: u32,
@@ -42,9 +53,9 @@ fn kbyte(off: u32) -> u32 {
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let t = lid.x;
-    let rl = t >> 5u;
-    let lane = t & 31u;
-    let r = wg.x * 8u + rl;
+    let rl = t / LANES;
+    let lane = t % LANES;
+    let r = wg.x * ROWS + rl;
     let s = wg.y;
     let valid = r < p.rows;
     var e = 0u;
@@ -56,14 +67,14 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     var acc = 0.0;
     if (valid) {
         let items = p.blocks * ITEMS;
-        for (var it = lane; it < items; it += 32u) {
+        for (var it = lane; it < items; it += LANES) {
             let b = it / ITEMS;
             acc += kitem(base + b * BLOCK_BYTES, xb + b, it - b * ITEMS);
         }
     }
     red[t] = acc;
     workgroupBarrier();
-    for (var h = 16u; h > 0u; h = h >> 1u) {
+    for (var h = LANES / 2u; h > 0u; h = h >> 1u) {
         if (lane < h) {
             red[t] = red[t] + red[t + h];
         }

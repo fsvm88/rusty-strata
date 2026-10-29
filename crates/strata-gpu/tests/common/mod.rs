@@ -83,9 +83,10 @@ pub fn unit_vec(rng: &mut Rng, n: usize) -> Vec<f32> {
     (0..n).map(|_| rng.unit()).collect()
 }
 
-/// Random rows of a K-quant or Q8_0 weight kind as raw GGUF bytes (`rows` x `cols`). Every block has f16 scales of
-/// magnitude `scale * [0.5, 1]` with a random sign (never NaN, Inf or zero), and random bytes everywhere else, so every
-/// packed field (grid index, signs, six-bit scales, nibbles) takes its full range. Q6_K's scale `d` is at bytes 208..210.
+/// Random rows of a weight kind as raw GGUF bytes (`rows` x `cols`). Every block has finite f16 scales of magnitude
+/// `scale * [0.5, 1]` with a random sign (never NaN, Inf or zero) at the kind's scale offsets, and random bytes
+/// everywhere else, so every packed field (grid index, signs, six-bit scales, nibbles) takes its full range. IQ1_M has
+/// no f16 at a fixed offset: its scale is the top nibbles of the four u16 words at 48..56, written here.
 pub fn kquant_rows(
     rng: &mut Rng,
     kind: strata_gpu::WeightKind,
@@ -94,11 +95,19 @@ pub fn kquant_rows(
     scale: f32,
 ) -> Vec<u8> {
     use strata_gpu::WeightKind;
-    let (bb, scale_at): (usize, &[usize]) = match kind {
-        WeightKind::Q8_0 => (34, &[0]),
-        WeightKind::Iq2S => (82, &[0]),
-        WeightKind::Q4K => (144, &[0, 2]),
-        WeightKind::Q6K => (210, &[208]),
+    let bb = kind.block_bytes();
+    let scale_at: &[usize] = match kind {
+        WeightKind::Q8_0
+        | WeightKind::Q2_0
+        | WeightKind::Iq4Nl
+        | WeightKind::Iq2S
+        | WeightKind::Iq2Xxs
+        | WeightKind::Iq3Xxs
+        | WeightKind::Iq3S
+        | WeightKind::Iq4Xs => &[0],
+        WeightKind::Iq1M => &[],
+        WeightKind::Q4K | WeightKind::Q5K => &[0, 2],
+        WeightKind::Q6K => &[208],
     };
     let blocks = rows * cols / kind.block();
     let mut out = Vec::with_capacity(blocks * bb);
@@ -108,18 +117,21 @@ pub fn kquant_rows(
         for b in &mut out[start..] {
             *b = rng.byte();
         }
-        if kind == WeightKind::Q8_0 {
-            // Q8_0 blocks are written by q8_0_rows; keep the same convention here
-            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
-            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
-            out[start..start + 2].copy_from_slice(&strata_gguf::f32_to_f16(d).to_le_bytes());
-            continue;
-        }
         for &at in scale_at {
             let mag = scale * (0.5 + 0.5 * rng.unit().abs());
             let d = if rng.byte() & 1 == 0 { mag } else { -mag };
             out[start + at..start + at + 2]
                 .copy_from_slice(&strata_gguf::f32_to_f16(d).to_le_bytes());
+        }
+        if kind == WeightKind::Iq1M {
+            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
+            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
+            let bits = u32::from(strata_gguf::f32_to_f16(d));
+            for k in 0..4 {
+                let at = start + 49 + 2 * k;
+                let nib = ((bits >> (4 * k)) & 0xF) as u8;
+                out[at] = (out[at] & 0x0F) | (nib << 4);
+            }
         }
     }
     out
