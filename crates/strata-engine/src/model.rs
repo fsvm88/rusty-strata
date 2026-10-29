@@ -4,11 +4,11 @@
 use strata_gguf::{GgufError, GgufSet, dequantize_row};
 
 use crate::attention::{AttnShape, KvCache, KvFormat, attend};
+use crate::blocks::{OutGate, QkNormRope, delta_gates, gated_head_norm};
 use crate::deltanet::{LinearShape, LinearState, conv_step, delta_step};
 use crate::linear::Matrix;
 use crate::moe::{ExpertSet, MoeWeights, moe_forward, moe_forward_batch};
-use crate::ops::{rms_norm_weighted, sigmoid, softplus};
-use crate::rope::rope_text;
+use crate::ops::{rms_norm_weighted, softplus};
 
 /// Engine errors.
 #[derive(Debug, thiserror::Error)]
@@ -576,13 +576,12 @@ impl<'a> Qwen35Moe<'a> {
                     alpha.matmul(&cur, t, &mut alpha_v);
                     let mut normed = vec![0f32; t * vd];
                     for ti in 0..t {
-                        let bv: Vec<f32> = beta_v[ti * nv..(ti + 1) * nv]
-                            .iter()
-                            .map(|&b| sigmoid(b))
-                            .collect();
-                        let g: Vec<f32> = (0..nv)
-                            .map(|h| softplus(alpha_v[ti * nv + h] + dt_bias[h]) * a[h])
-                            .collect();
+                        let (bv, g) = delta_gates(
+                            &beta_v[ti * nv..(ti + 1) * nv],
+                            &alpha_v[ti * nv..(ti + 1) * nv],
+                            dt_bias,
+                            a,
+                        );
                         let mut conv_out = vec![0f32; cd];
                         conv_step(
                             sh,
@@ -593,18 +592,15 @@ impl<'a> Qwen35Moe<'a> {
                         );
                         let mut o = vec![0f32; vd];
                         delta_step(sh, ls, &conv_out, &g, &bv, hp.eps, &mut o);
-                        let n_out = &mut normed[ti * vd..(ti + 1) * vd];
-                        for h in 0..nv {
-                            rms_norm_weighted(
-                                &o[h * hd..(h + 1) * hd],
-                                norm,
-                                hp.eps,
-                                &mut n_out[h * hd..(h + 1) * hd],
-                            );
-                        }
-                        for (nv_, &zv) in n_out.iter_mut().zip(&z[ti * vd..(ti + 1) * vd]) {
-                            *nv_ *= crate::ops::silu(zv);
-                        }
+                        gated_head_norm(
+                            &o,
+                            &z[ti * vd..(ti + 1) * vd],
+                            norm,
+                            hp.eps,
+                            hd,
+                            OutGate::Silu,
+                            &mut normed[ti * vd..(ti + 1) * vd],
+                        );
                     }
                     out.matmul(&normed, t, &mut mixed);
                 }
@@ -629,31 +625,23 @@ impl<'a> Qwen35Moe<'a> {
                     k.matmul(&cur, t, &mut kraw);
                     v.matmul(&cur, t, &mut vraw);
                     let mut att = vec![0f32; t * hd * nh];
+                    let qk = QkNormRope {
+                        head_dim: hd,
+                        n_head: nh,
+                        n_kv_head: nkv,
+                        q_norm,
+                        k_norm,
+                        eps: hp.eps,
+                        n_rot: hp.n_rot,
+                        rope_base: hp.rope_base,
+                    };
                     for ti in 0..t {
-                        let (mut qv, mut gate) = (vec![0f32; hd * nh], vec![0f32; hd * nh]);
-                        for h in 0..nh {
-                            let src = &qfull[ti * 2 * hd * nh + h * 2 * hd
-                                ..ti * 2 * hd * nh + (h + 1) * 2 * hd];
-                            rms_norm_weighted(
-                                &src[..hd],
-                                q_norm,
-                                hp.eps,
-                                &mut qv[h * hd..(h + 1) * hd],
-                            );
-                            gate[h * hd..(h + 1) * hd].copy_from_slice(&src[hd..]);
-                        }
-                        let mut kv = vec![0f32; hd * nkv];
-                        for h in 0..nkv {
-                            rms_norm_weighted(
-                                &kraw[ti * hd * nkv + h * hd..ti * hd * nkv + (h + 1) * hd],
-                                k_norm,
-                                hp.eps,
-                                &mut kv[h * hd..(h + 1) * hd],
-                            );
-                        }
                         let pos = st.pos + ti as u32;
-                        rope_text(&mut qv, hd, hp.n_rot, pos, hp.rope_base);
-                        rope_text(&mut kv, hd, hp.n_rot, pos, hp.rope_base);
+                        let (qv, gate, kv) = qk.apply(
+                            &qfull[ti * 2 * hd * nh..(ti + 1) * 2 * hd * nh],
+                            &kraw[ti * hd * nkv..(ti + 1) * hd * nkv],
+                            pos,
+                        );
                         attend(
                             &AttnShape {
                                 n_head: nh,
@@ -760,13 +748,13 @@ impl<'a> Qwen35Moe<'a> {
                     tr.trace(&sfx("linear_attn_qkv_mixed"), &qkv_v);
                     tr.trace(&sfx("z"), &z);
                     tr.trace(&sfx("alpha"), &alpha_v);
-                    beta_v.iter_mut().for_each(|b| *b = sigmoid(*b));
-                    tr.trace(&sfx("beta_sigmoid"), &beta_v);
+                    let (bv, g) = delta_gates(&beta_v, &alpha_v, dt_bias, a);
+                    tr.trace(&sfx("beta_sigmoid"), &bv);
+                    // trace only: the softplus stage that delta_gates folds into g
                     let sp: Vec<f32> = (0..sh.n_v_heads)
                         .map(|h| softplus(alpha_v[h] + dt_bias[h]))
                         .collect();
                     tr.trace(&sfx("a_softplus"), &sp);
-                    let g: Vec<f32> = (0..sh.n_v_heads).map(|h| sp[h] * a[h]).collect();
                     tr.trace(&sfx("gate"), &g);
                     let mut conv_out = vec![0f32; sh.conv_dim()];
                     conv_step(sh, ls, &qkv_v, conv_w, &mut conv_out);
@@ -790,22 +778,18 @@ impl<'a> Qwen35Moe<'a> {
                         tr.trace(&sfx("v_conv_predelta"), &conv_out[2 * kd..]);
                     }
                     let mut o = vec![0f32; sh.value_dim()];
-                    delta_step(sh, ls, &conv_out, &g, &beta_v, hp.eps, &mut o);
-                    // gated RMS norm per value head: rms_norm(o) * norm_w * sigmoid(z)
-                    let hd = sh.head_dim;
+                    delta_step(sh, ls, &conv_out, &g, &bv, hp.eps, &mut o);
+                    // per-head RMS norm, gated by SiLU(z) (qwen4exp uses a sigmoid: the one difference between the two delta nets)
                     let mut normed = vec![0f32; sh.value_dim()];
-                    for h in 0..sh.n_v_heads {
-                        rms_norm_weighted(
-                            &o[h * hd..(h + 1) * hd],
-                            norm,
-                            hp.eps,
-                            &mut normed[h * hd..(h + 1) * hd],
-                        );
-                    }
-                    // qwen35moe gates with SiLU (qwen4exp uses a sigmoid: the one difference between the two delta nets)
-                    for (n, &zv) in normed.iter_mut().zip(&z) {
-                        *n *= crate::ops::silu(zv);
-                    }
+                    gated_head_norm(
+                        &o,
+                        &z,
+                        norm,
+                        hp.eps,
+                        sh.head_dim,
+                        OutGate::Silu,
+                        &mut normed,
+                    );
                     tr.trace(&sfx("final_output"), &normed);
                     out.matvec(&normed, &mut mixed);
                     tr.trace(&sfx("linear_attn_out"), &mixed);
@@ -824,31 +808,20 @@ impl<'a> Qwen35Moe<'a> {
                     let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
                     let mut qfull = vec![0f32; 2 * hd * nh];
                     q.matvec(&cur, &mut qfull);
-                    let (mut qv, mut gate) = (vec![0f32; hd * nh], vec![0f32; hd * nh]);
-                    for h in 0..nh {
-                        let src = &qfull[h * 2 * hd..(h + 1) * 2 * hd];
-                        rms_norm_weighted(
-                            &src[..hd],
-                            q_norm,
-                            hp.eps,
-                            &mut qv[h * hd..(h + 1) * hd],
-                        );
-                        gate[h * hd..(h + 1) * hd].copy_from_slice(&src[hd..]);
-                    }
-                    let (mut kv, mut vv) = (vec![0f32; hd * nkv], vec![0f32; hd * nkv]);
-                    k.matvec(&cur, &mut kv);
+                    let (mut kraw, mut vv) = (vec![0f32; hd * nkv], vec![0f32; hd * nkv]);
+                    k.matvec(&cur, &mut kraw);
                     v.matvec(&cur, &mut vv);
-                    let kraw = kv.clone();
-                    for h in 0..nkv {
-                        rms_norm_weighted(
-                            &kraw[h * hd..(h + 1) * hd],
-                            k_norm,
-                            hp.eps,
-                            &mut kv[h * hd..(h + 1) * hd],
-                        );
+                    let (qv, gate, kv) = QkNormRope {
+                        head_dim: hd,
+                        n_head: nh,
+                        n_kv_head: nkv,
+                        q_norm,
+                        k_norm,
+                        eps: hp.eps,
+                        n_rot: hp.n_rot,
+                        rope_base: hp.rope_base,
                     }
-                    rope_text(&mut qv, hd, hp.n_rot, st.pos, hp.rope_base);
-                    rope_text(&mut kv, hd, hp.n_rot, st.pos, hp.rope_base);
+                    .apply(&qfull, &kraw, st.pos);
                     let mut att = vec![0f32; hd * nh];
                     attend(
                         &AttnShape {

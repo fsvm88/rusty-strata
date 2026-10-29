@@ -1,6 +1,6 @@
 # S17: Multi-architecture strategy ("any MoE")
 
-Status: **drafted** (test status: R001 and R003 have tests, R005 partly, R007 covered; R002 open, R006 covered by `tests/draft_head.rs`, see Requirements). R001 registry implemented (`strata_engine::arch::Arch`, no silent fallback: previously any unknown architecture was loaded as qwen35moe); `qwen35moe` implemented and verified (M1 reference engine, see S04/S11). Crate target: `strata-engine` (`arch/` modules).
+Status: **drafted** (test status: R001 and R003 have tests, R005 partly, R007 covered; R002 partly (three blocks shared by both models, pass 1), R006 covered by `tests/draft_head.rs`, see Requirements). R001 registry implemented (`strata_engine::arch::Arch`, no silent fallback: previously any unknown architecture was loaded as qwen35moe); `qwen35moe` implemented and verified (M1 reference engine, see S04/S11). Crate target: `strata-engine` (`arch/` modules).
 
 ## Purpose
 Support more than `qwen4exp` without turning the engine into a pile of special cases, and pick the order in which architectures arrive.
@@ -15,12 +15,66 @@ Support more than `qwen4exp` without turning the engine into a pile of special c
 
 ## Requirements
 - **S17-R001 Arch registry:** `general.architecture` string → `ArchSpec { hparams_loader, tensor_map, graph_builder, tokenizer_pre, chat_template_hints }`. Unknown architecture ⇒ clear error listing supported ones (no silent fallback).
-- **S17-R002 Shared building blocks** (**open**: most listed blocks are not separate shared blocks yet, e.g. rope has only the text kind and no yarn; no test tags this id) (each specified once, tested once, reused): `rms_norm`, `rope(kind: normal|neox|mrope|imrope, yarn params)`, `attention(gqa, qk_norm, gate, sliding_window?, sinks?)`, `mla` (later), `gated_delta_net`, `moe(router: softmax|sigmoid|sqrt_softplus, bias, groups, norm_topk, scale; experts: swiglu|…; shared expert (+gate))`, `hyper_connection`, `qsa_indexer`, `ple`, `ffn_dense`. An architecture = a list of layer kinds wired from these blocks by data (`LayerPlan`), not bespoke code, as far as possible.
+- **S17-R002 Shared building blocks** (**partly**: three blocks are shared and tested, the rest are still per model or not started, see the status below) (each specified once, tested once, reused): `rms_norm`, `rope(kind: normal|neox|mrope|imrope, yarn params)`, `attention(gqa, qk_norm, gate, sliding_window?, sinks?)`, `mla` (later), `gated_delta_net`, `moe(router: softmax|sigmoid|sqrt_softplus, bias, groups, norm_topk, scale; experts: swiglu|…; shared expert (+gate))`, `hyper_connection`, `qsa_indexer`, `ple`, `ffn_dense`. An architecture = a list of layer kinds wired from these blocks by data (`LayerPlan`), not bespoke code, as far as possible.
 - **S17-R003 Tensor naming/shape contract** per arch derived from the fork's `load_arch_tensors` (as done in S04 for qwen4exp), with validation: missing required tensor ⇒ error naming it; shape mismatch ⇒ error; unexpected extra tensors ⇒ warning. **Partly implemented:** missing-tensor/shape errors and `Hparams::validate` (zero/inconsistent hyperparameters are errors, not panics; qwen35moe and qwen4exp; extra-tensor warning not done).
 - **S17-R004 Order of arrival (decision, ADR 0004):** M0 synthetic tiny models for every block; M1 `qwen35moe` (real model: Qwen3.6-35B-A3B IQ2_M, on disk); M2 `qwen4exp` (target); M3 `qwen3moe`/`qwen2moe`/`mixtral` (plain attention + MoE, high user value, little new code); M4 `deepseek2/3` (MLA) and `gpt-oss`; then by demand. Each new arch requires: a spec delta (graph, tensors, hparams), op-level and model-level oracle vectors, and a GGUF fixture (real small model or synthetic).
 - **S17-R005 Tokenizers:** **Partly implemented:** only `gpt2` + `qwen35` exists. `Tokenizer::from_gguf` rejects any other `model` or `pre` with a typed error naming it (tests: `strata-tok/tests/registry.rs`). No multi-`pre` registry yet; SPM and the other `pre` values are not started. Spec text: registry by `tokenizer.ggml.model` + `pre`: `gpt2/qwen35` (S02), then `gpt2` with other `pre` (llama3, deepseek, …), then SPM/`llama` (Mixtral). Chat templates are data (S03) — no per-arch code except probe-able capabilities.
 - **S17-R006 MTP / speculative** only where the GGUF carries a draft head; otherwise prompt-lookup drafting only. **Covered by tests** (`strata-engine/tests/draft_head.rs`, synthetic fixtures): `strata_engine::mtp::draft_head_report(main, sibling)` reports a head when a `qwen4exp` GGUF has `mtp.*` tensors or a sibling file has architecture `qwen4exp-mtp`; a qwen35moe model, or a qwen4exp model with neither, reports none. Not yet: the CLI and server still decide from the `--mtp` flag and check only the sibling's architecture (`CpuEngine::with_mtp`), so the report is not wired into the refusal messages.
 - **S17-R007 Quant types** (**covered by tests**, `strata-engine/tests/quant_types.rs`: the 15 S01 types have spec geometry, zero-block dequant and product paths; other ids give `UnknownType` naming the id). Spec text: supported grow with the packs we meet (S01 list is the Swift set; Qwen3.6 IQ2_M uses Q4_K(12), Q5_K(13), Q6_K(14), IQ3_S? (18=IQ3_XXS), IQ2_XXS(16), IQ4_XS(23) per the tensor census of that file — S01 must add Q4_K, Q5_K, IQ3_XXS dequant + dots when M1 starts).
+
+### R002 status (pass 1)
+
+Inventory before the pass (tree at commit ae4be01; `model.rs` 918 lines, `model4.rs` 1269 lines). Each duplicated arithmetic
+region exists once in the one-token `forward` and once in the chunk `run_batch` of each model, so four copies per region.
+
+- Gated attention prep (per token: query split into query and gate per head, query norm, key norm, RoPE on both):
+  model.rs `forward` 824-851 and `run_batch` 632-656; model4.rs `forward` 734-761 and `run_batch` 1018-1042. Identical
+  arithmetic. **Extracted** as `blocks::QkNormRope::apply`.
+- Delta-net gates (`beta = sigmoid(beta_raw)`, `g = softplus(alpha + dt_bias) * a`): model.rs `forward` 763-770 (with trace
+  calls), `run_batch` 579-585; model4.rs `forward` 693-698, `run_batch` 963-969. **Extracted** as `blocks::delta_gates`.
+- Delta-net output (per-head RMS norm, then gating by an activation of z): model.rs `forward` 794-808 and `run_batch`
+  596-607, both SiLU; model4.rs `forward` 704-717 and `run_batch` 981-992, both sigmoid. **Extracted** as
+  `blocks::gated_head_norm` with `blocks::OutGate::{Silu, Sigmoid}`. This enum is the one difference between the two
+  delta nets.
+- Linear mixer arm as a whole (model.rs `forward` 737-812, `run_batch` 554-610; model4.rs `forward` 667-721,
+  `run_batch` 938-995): **not extracted**. The projections are matvec in one and matmul in the other, the trace names
+  differ (model.rs also traces `a_softplus` and the q/k/v pre-delta values; model4 traces neither), and the sequences
+  interleave trace points. The arithmetic of the parts is shared; the glue stays per model.
+- Attention arm as a whole (model.rs `forward` 813-870, `run_batch` 611-673; model4.rs `forward` 722-780, `run_batch`
+  996-1067): **not extracted**. model4 calls `sparse_cells` (the QSA indexer, `qsa.rs`) between the prep and `attend`;
+  model.rs does not.
+- Residual adds and `ensure_finite` after each mixer and expert block: trivial, left in place.
+
+Already shared before this pass (not counted): `moe::moe_forward` and `moe::moe_forward_batch` (both models call them);
+`attention::attend` with `KvCache`/`KvStore` (KV append and readback, including the sparse selection argument);
+`deltanet::conv_step` and `delta_step`; `ops::{rms_norm_weighted, silu, sigmoid, softplus}`; `rope::rope_text`; the
+`LayerState` and `SeqState` kinds; loaders `model::{matrix, experts, f32_tensor, key_u, key_f}`.
+
+Duplicated but deliberately not touched: the linear-mixer tensor binding (both `load`, `Mixer::Linear` at model.rs 414
+and model4.rs 414), the MoE weight binding (model.rs 440-467, model4.rs 470-491), `new_state_with` (model.rs 486-496,
+model4.rs 517-535), and `Hparams::validate` (model.rs 244-285) against `Hp4::validate` (model4.rs 50-93), which run the same
+checks in a different order. The order decides which error is reported first, and `tests/hp4_validate.rs` depends on it.
+Also outside the two models, the same q/k-norm-then-RoPE pattern appears in `mtp.rs` 600-640 (MTP draft layer, not covered
+by the snapshot below) and in `qsa.rs` 116-117 and 142-144 (indexer); neither was touched.
+
+Status after pass 1:
+- Shared and tested: `QkNormRope::apply`, `delta_gates`, `gated_head_norm`. Each is called from the one-token `forward` and
+  the chunk `run_batch` of both models. Unit tests in `blocks.rs` (tag `covers S17-R002`) compare each with a closed-form
+  f64 reference on seeded random inputs (tolerance 1e-4 for q and k, 1e-5 for gates and norms); the gate copy in
+  `QkNormRope` is compared bit for bit.
+- Behaviour evidence: the llama.cpp trace oracles (`tests/qwen35moe_oracle.rs`, `tests/qwen4exp_oracle.rs`) skip on this
+  machine (no GGUF or dump environment), so they were not re-run. The evidence is a temporary bit-level snapshot over the
+  synthetic fixtures, removed before commit: both models, KV F32 and F16, quantised and plain qwen35moe weights, plain,
+  PLE and QSA qwen4exp. It hashed every per-token logit, every traced intermediate (name and values), greedy generation,
+  and batched and chunked logits and residuals. All hashes were identical before and after the pass.
+- Not shared: the linear and attention mixer arms, the hyper-connection residual streams (`hc_mix`, `hc_combine`, qwen4exp
+  only), the PLE block (qwen4exp only), the QSA indexer (`qsa.rs`, qwen4exp only), the loaders, the validation functions,
+  the state constructors and the layer enums.
+- Not started from the R002 list: rope kinds other than text (neox, mrope, imrope, yarn), attention options
+  (`sliding_window`, `sinks`), `mla`, router variants other than softmax and the router options (bias, groups, norm_topk,
+  scale), `ffn_dense`. `ops::rms_norm` and `rms_norm_weighted` already exist as the shared norm.
+- The pass stopped at three extractions by decision. Next candidates: the attention arm (needs the sparse-selection hook as an
+  option) and the linear arm (needs a trace hook that both models can use).
 
 ## Test plan
 Per-arch conformance: hparams parse golden; tensor-map validation (good and broken GGUFs, synthetic); graph build smoke; model-level oracle (llama.cpp-fork CPU build in scratch, same GGUF) top-1 agreement; sampling of `LayerPlan` property tests (shapes consistent for random valid hparams).
