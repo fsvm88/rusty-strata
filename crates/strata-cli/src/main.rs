@@ -46,6 +46,8 @@ enum Cmd {
         #[arg(long, env = "STRATA_API_KEY")]
         api_key: Option<String>,
     },
+    /// Start, inspect or stop a background server.
+    Launch(Box<LaunchArgs>),
     /// Find and describe GGUF models on disk.
     Models {
         #[command(subcommand)]
@@ -107,6 +109,61 @@ enum CliError {
     Usage(String),
 }
 
+#[derive(clap::Args)]
+struct LaunchArgs {
+    /// GGUF model (first shard of a split model).
+    #[arg(long)]
+    model: Option<PathBuf>,
+    /// TOML config file passed to the server.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Port (default 8080).
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+    /// Context length in tokens (default 8192).
+    #[arg(long, default_value_t = 8192)]
+    context: u64,
+    /// `local` (this computer) or `lan` (the network; generates an API key).
+    #[arg(long, default_value = "local")]
+    access: String,
+    /// Use this API key.
+    #[arg(long)]
+    api_key: Option<String>,
+    /// Generate a new API key.
+    #[arg(long)]
+    new_key: bool,
+    /// Serve `lan` without an API key.
+    #[arg(long)]
+    no_api_key: bool,
+    /// Print what would happen; change nothing.
+    #[arg(long)]
+    plan: bool,
+    /// Show the running server(s).
+    #[arg(long)]
+    status: bool,
+    /// Stop the running server (on --port if given explicitly, else all).
+    #[arg(long)]
+    stop: bool,
+    /// Print the running server's API key.
+    #[arg(long)]
+    show_key: bool,
+    /// Stop a running server first.
+    #[arg(long)]
+    restart: bool,
+    /// Never ask (accepted; launch never asks).
+    #[arg(long)]
+    yes: bool,
+    /// No screens (accepted; launch has none).
+    #[arg(long)]
+    no_tui: bool,
+    /// `human` or `json`.
+    #[arg(long, default_value = "human")]
+    output: String,
+    /// Directory for run state (default: the user runtime dir).
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum ModelsCmd {
     /// List the models found (a split model is one entry).
@@ -135,6 +192,7 @@ fn main() -> ExitCode {
             name,
             api_key,
         } => serve(config.as_deref(), model, host, port, context, name, api_key),
+        Cmd::Launch(a) => launch(&a),
         Cmd::Models {
             cmd:
                 ModelsCmd::List {
@@ -172,7 +230,12 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
-            ExitCode::FAILURE
+            // 1 = the operation failed, 2 = usage error (spec S14-R011)
+            ExitCode::from(if matches!(e, CliError::Usage(_)) {
+                2
+            } else {
+                1
+            })
         }
     }
 }
@@ -234,6 +297,257 @@ fn generate(
             stats.finish
         );
     }
+    Ok(())
+}
+
+fn launch(a: &LaunchArgs) -> Result<(), CliError> {
+    use strata_cli::launch::{
+        Access, Decision, Wanted, decide, default_state_dir, health_ok, mask_key, resolve_network,
+    };
+    use strata_cli::runstate::{Lock, RunState, is_alive, read_all, stop};
+    let json_out = match a.output.as_str() {
+        "human" => false,
+        "json" => true,
+        _ => return Err(CliError::Usage("--output must be human or json".into())),
+    };
+    let dir = a
+        .state_dir
+        .clone()
+        .unwrap_or_else(|| default_state_dir(&|k| std::env::var(k).ok()));
+    let say = |human: String, js: serde_json::Value| {
+        if json_out {
+            println!("{js}");
+        } else {
+            println!("{human}");
+        }
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let running = read_all(&dir, &is_alive);
+    if a.status {
+        if running.is_empty() {
+            say(
+                "No server is running.".into(),
+                serde_json::json!({"ok": true, "running": false, "servers": []}),
+            );
+        } else {
+            let list: Vec<_> = running.iter().map(|r| r.status_json(now)).collect();
+            let human = running
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{} on {}:{} ({} access, {} context, up {} s)",
+                        r.model,
+                        r.host,
+                        r.port,
+                        r.access,
+                        r.context,
+                        now.saturating_sub(r.started_at)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            say(
+                human,
+                serde_json::json!({"ok": true, "running": true, "servers": list}),
+            );
+        }
+        return Ok(());
+    }
+    if a.show_key {
+        let r = running
+            .iter()
+            .find(|r| r.port == a.port)
+            .or(running.first());
+        return match r.and_then(|r| r.api_key.as_deref()) {
+            Some(k) => {
+                say(k.to_owned(), serde_json::json!({"ok": true, "key": k}));
+                Ok(())
+            }
+            None => Err(CliError::Engine("no running server with an API key".into())),
+        };
+    }
+    if a.stop {
+        let explicit = std::env::args().any(|x| x == "--port" || x.starts_with("--port="));
+        let stopped = stop(
+            &dir,
+            explicit.then_some(a.port),
+            std::time::Duration::from_secs(20),
+        )?;
+        say(
+            if stopped.is_empty() {
+                "Nothing was running.".into()
+            } else {
+                format!(
+                    "Stopped the server on port {}.",
+                    stopped
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            },
+            serde_json::json!({"ok": true, "stopped": stopped}),
+        );
+        return Ok(());
+    }
+    let access = match a.access.as_str() {
+        "local" => Access::Local,
+        "lan" => Access::Lan,
+        other => {
+            return Err(CliError::Usage(format!(
+                "--access must be local or lan, not {other:?}"
+            )));
+        }
+    };
+    let model = a.model.clone().ok_or_else(|| {
+        CliError::Usage("no model: pass --model PATH (see `strata models list`)".into())
+    })?;
+    if !model.is_file() {
+        return Err(CliError::Usage(format!(
+            "{} is not a file; `strata models list` shows what is installed",
+            model.display()
+        )));
+    }
+    let want = Wanted {
+        port: a.port,
+        model: model.clone(),
+        context: a.context,
+        access,
+    };
+    let net = resolve_network(
+        access,
+        a.api_key
+            .clone()
+            .or_else(|| std::env::var("STRATA_API_KEY").ok()),
+        a.no_api_key,
+        a.new_key,
+    );
+    let existing = running.iter().find(|r| r.port == a.port);
+    let decision = decide(existing, &want, a.restart);
+    if a.plan {
+        let what = match &decision {
+            Decision::Start => "start".to_owned(),
+            Decision::AlreadyRunning => "keep the running server".to_owned(),
+            Decision::RestartFirst => "stop the running server, then start".to_owned(),
+            Decision::Conflict(m) => format!("refuse: {m}"),
+        };
+        say(
+            format!(
+                "model {}\ncontext {}\naccess {} ({}:{})\napi key {}\nwould: {what}\nnothing is downloaded",
+                model.display(),
+                a.context,
+                access.name(),
+                net.host,
+                a.port,
+                if net.api_key.is_some() { "yes" } else { "no" }
+            ),
+            serde_json::json!({"ok": true, "model": model, "context": a.context, "access": access.name(), "host": net.host, "port": a.port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
+        );
+        return Ok(());
+    }
+    let Some(_lock) = Lock::try_acquire(&dir)? else {
+        return Err(CliError::Engine(
+            "another launch is in progress; try again in a moment".into(),
+        ));
+    };
+    match decision {
+        Decision::Conflict(m) => return Err(CliError::Engine(m)),
+        Decision::AlreadyRunning => {
+            let r = existing.expect("running");
+            say(
+                format!("Already running: http://{}:{}", r.host, r.port),
+                serde_json::json!({"ok": true, "already_running": true, "status": r.status_json(now)}),
+            );
+            return Ok(());
+        }
+        Decision::RestartFirst => {
+            stop(&dir, Some(a.port), std::time::Duration::from_secs(20))?;
+        }
+        Decision::Start => {}
+    }
+    std::fs::create_dir_all(&dir)?;
+    let log = std::fs::File::create(dir.join(format!("launch-{}.log", a.port)))?;
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.arg("serve")
+        .arg("--model")
+        .arg(&model)
+        .arg("--host")
+        .arg(&net.host)
+        .arg("--port")
+        .arg(a.port.to_string())
+        .arg("--context")
+        .arg(a.context.to_string());
+    if let Some(c) = &a.config {
+        cmd.arg("--config").arg(c);
+    }
+    match &net.api_key {
+        Some(k) => cmd.env("STRATA_API_KEY", k),
+        None => cmd.env_remove("STRATA_API_KEY"),
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    // SAFETY: setsid() in the forked child before exec is async-signal-safe; it detaches the server from this terminal.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
+    loop {
+        if health_ok(&net.host, a.port) {
+            break;
+        }
+        if let Some(st) = child.try_wait()? {
+            let tail = std::fs::read_to_string(dir.join(format!("launch-{}.log", a.port)))
+                .unwrap_or_default();
+            let last = tail.lines().last().unwrap_or("").to_owned();
+            return Err(CliError::Engine(format!(
+                "the server stopped at start ({st}): {last}"
+            )));
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            return Err(CliError::Engine(
+                "the server did not answer within 15 minutes; see the launch log".into(),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let state = RunState {
+        pid: child.id(),
+        port: a.port,
+        host: net.host.clone(),
+        access: access.name().into(),
+        model: model.display().to_string(),
+        context: a.context,
+        api_key: net.api_key.clone(),
+        started_at: now,
+    };
+    state.write(&dir)?;
+    let url = format!(
+        "http://{}:{}",
+        if net.host == "0.0.0.0" {
+            "127.0.0.1"
+        } else {
+            &net.host
+        },
+        a.port
+    );
+    let key_line = net.api_key.as_deref().map_or(String::new(), |k| {
+        format!(
+            "\nAPI key {} (strata launch --show-key prints it)",
+            mask_key(k)
+        )
+    });
+    say(
+        format!("Running: {url}{key_line}"),
+        serde_json::json!({"ok": true, "url": url, "pid": child.id(), "key": net.api_key.is_some()}),
+    );
     Ok(())
 }
 

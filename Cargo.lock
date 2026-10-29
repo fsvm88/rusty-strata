@@ -692,6 +692,7 @@ name = "strata-cli"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "libc",
  "serde_json",
  "strata-config",
  "strata-engine",

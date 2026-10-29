@@ -1,0 +1,204 @@
+//! S14-R002..R006, R012: launch decisions, keys, run state, stop.
+#![allow(missing_docs)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+use serde_json::json;
+use strata_cli::launch::{Access, Decision, Wanted, decide, mask_key, new_key, resolve_network};
+use strata_cli::runstate::{Lock, RunState, is_alive, read_all, stop};
+
+fn state(port: u16, pid: u32) -> RunState {
+    RunState {
+        pid,
+        port,
+        host: "127.0.0.1".into(),
+        access: "local".into(),
+        model: "/m/a.gguf".into(),
+        context: 8192,
+        api_key: None,
+        started_at: 1_700_000_000,
+    }
+}
+
+fn wanted(port: u16, model: &str) -> Wanted {
+    Wanted {
+        port,
+        model: PathBuf::from(model),
+        context: 8192,
+        access: Access::Local,
+    }
+}
+
+// covers S14-R012
+#[test]
+fn state_round_trips_atomically_and_privately() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = state(8080, std::process::id());
+    s.api_key = Some("k".repeat(32));
+    s.write(d.path()).unwrap();
+    let p = d.path().join("launch-8080.json");
+    assert_eq!(
+        std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        std::fs::read_dir(d.path()).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp"))
+    );
+    let all = read_all(d.path(), &|_| true);
+    assert_eq!(all, vec![s.clone()]);
+    // overwriting replaces
+    let mut s2 = s;
+    s2.context = 4096;
+    s2.write(d.path()).unwrap();
+    assert_eq!(read_all(d.path(), &|_| true)[0].context, 4096);
+}
+
+// covers S14-R012
+#[test]
+fn stale_and_damaged_state_is_cleaned() {
+    let d = tempfile::tempdir().unwrap();
+    state(8080, 4_000_000).write(d.path()).unwrap();
+    state(8081, 1).write(d.path()).unwrap();
+    std::fs::write(d.path().join("launch-9.json"), "{ not json").unwrap();
+    let live = read_all(d.path(), &|pid| pid == 1);
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].port, 8081);
+    assert!(
+        !d.path().join("launch-8080.json").exists(),
+        "stale file removed"
+    );
+    assert!(
+        !d.path().join("launch-9.json").exists(),
+        "damaged file removed"
+    );
+    assert!(!is_alive(4_000_000));
+    assert!(is_alive(std::process::id()));
+}
+
+// covers S14-R012
+#[test]
+fn launches_are_serialised_by_a_lock() {
+    let d = tempfile::tempdir().unwrap();
+    let first = Lock::try_acquire(d.path()).unwrap().expect("first gets it");
+    assert!(
+        Lock::try_acquire(d.path()).unwrap().is_none(),
+        "second must wait"
+    );
+    drop(first);
+    assert!(Lock::try_acquire(d.path()).unwrap().is_some());
+}
+
+// covers S14-R002
+// covers S14-R003
+#[test]
+fn already_running_decisions() {
+    let run = state(8080, 1);
+    assert_eq!(
+        decide(None, &wanted(8080, "/m/a.gguf"), false),
+        Decision::Start
+    );
+    assert_eq!(
+        decide(Some(&run), &wanted(8080, "/m/a.gguf"), false),
+        Decision::AlreadyRunning
+    );
+    // same, even with --restart: only different choices restart... but --restart always restarts
+    assert_eq!(
+        decide(Some(&run), &wanted(8080, "/m/a.gguf"), true),
+        Decision::RestartFirst
+    );
+    match decide(Some(&run), &wanted(8080, "/m/b.gguf"), false) {
+        Decision::Conflict(msg) => {
+            assert!(
+                msg.contains("/m/a.gguf") && msg.contains("8080") && msg.contains("--restart"),
+                "{msg}"
+            );
+            assert!(!msg.contains('\n'), "one line");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        decide(Some(&run), &wanted(8080, "/m/b.gguf"), true),
+        Decision::RestartFirst
+    );
+    let mut ctx = wanted(8080, "/m/a.gguf");
+    ctx.context = 4096;
+    assert!(matches!(
+        decide(Some(&run), &ctx, false),
+        Decision::Conflict(_)
+    ));
+}
+
+// covers S14-R006
+#[test]
+fn access_decides_host_and_key() {
+    let local = resolve_network(Access::Local, None, false, false);
+    assert_eq!(
+        (local.host.as_str(), local.api_key.clone()),
+        ("127.0.0.1", None)
+    );
+    let lan = resolve_network(Access::Lan, None, false, false);
+    assert_eq!(lan.host, "0.0.0.0");
+    let key = lan.api_key.expect("lan generates a key");
+    assert_eq!(key.len(), 32);
+    assert_ne!(new_key(), new_key());
+    assert!(
+        resolve_network(Access::Lan, None, true, false)
+            .api_key
+            .is_none(),
+        "--no-api-key"
+    );
+    assert_eq!(
+        resolve_network(Access::Lan, Some("mine".into()), false, false)
+            .api_key
+            .as_deref(),
+        Some("mine")
+    );
+    assert!(
+        resolve_network(Access::Local, None, false, true)
+            .api_key
+            .is_some(),
+        "--new-key"
+    );
+    assert_eq!(mask_key("abcdefghijklmnop"), "abcd…mnop");
+    assert_eq!(mask_key("short"), "…");
+}
+
+// covers S14-R004
+#[test]
+fn status_json_and_stop_are_idempotent() {
+    let d = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut s = state(8123, child.id());
+    s.api_key = Some("secretsecretsecretsecretsecret12".into());
+    s.write(d.path()).unwrap();
+    let js = s.status_json(1_700_000_100);
+    assert_eq!(js["port"], 8123);
+    assert_eq!(js["key"], true);
+    assert_eq!(js["uptime_s"], 100);
+    assert!(
+        !js.to_string().contains("secretsecret"),
+        "status never prints the key"
+    );
+    assert_eq!(js["model"], json!("/m/a.gguf"));
+    // stop ends the process and removes the state; the second stop is a no-op
+    assert_eq!(
+        stop(d.path(), Some(8123), std::time::Duration::from_secs(5)).unwrap(),
+        vec![8123]
+    );
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+    assert!(read_all(d.path(), &is_alive).is_empty());
+    assert!(
+        stop(d.path(), Some(8123), std::time::Duration::from_secs(1))
+            .unwrap()
+            .is_empty()
+    );
+}

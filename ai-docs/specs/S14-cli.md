@@ -1,6 +1,6 @@
 # S14: `strata` command-line tool
 
-Status: **`models list` implemented (R010: `strata models list [--dir D] [--install-dir D] [--output json]`, detects split sets, missing shards and truncated files; tested incl. real packs); `models import --plan`, launch/connect/status/stop/presets not started.** Originally: drafted (scope + flag-level contract from docs; behavior of `cli.py` itself not yet read)**. Crate target: `strata-cli` (clap) + `strata-serve` binary mode.
+Status: **`models list` implemented (R010: `strata models list [--dir D] [--install-dir D] [--output json]`, detects split sets, missing shards and truncated files; tested incl. real packs); `launch` implemented: `--plan`, start (detached `strata serve`, waits for /health), `--status`, `--stop`, `--show-key`, `--restart`, access/keys, run-state files keyed by port with start-time validation + lock (R002-R004, R006, R011 exit codes, R012; verified end-to-end on Qwen3.6). Not yet: presets (R007), `--set` (R008), `connect` (R009), `models import --plan`, kv/parallel/mtp flags, `doctor`.** Originally: drafted (scope + flag-level contract from docs; behavior of `cli.py` itself not yet read)**. Crate target: `strata-cli` (clap) + `strata-serve` binary mode.
 
 ## Purpose
 `strata launch|connect|models|...` with the same flags and machine-readable output as upstream for the in-scope subset, but built around **one self-contained Rust binary** (CLI + server + engine in-process): there is no separate engine package to download, sign-check or test-start, no Python, no `setup.py`.

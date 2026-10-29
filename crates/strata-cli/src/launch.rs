@@ -1,0 +1,166 @@
+//! Decisions behind `strata launch` (spec S14-R002..R006): what to do about a running server, network exposure, keys.
+
+use std::io::Read;
+use std::path::PathBuf;
+
+use crate::runstate::RunState;
+
+/// Who may reach the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Only this computer (127.0.0.1).
+    Local,
+    /// The local network (all interfaces); an API key is generated unless refused.
+    Lan,
+}
+
+impl Access {
+    /// The name used in state files and output.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Lan => "lan",
+        }
+    }
+}
+
+/// What the user asked for.
+#[derive(Debug, Clone)]
+pub struct Wanted {
+    /// Port.
+    pub port: u16,
+    /// Model path.
+    pub model: PathBuf,
+    /// Context length.
+    pub context: u64,
+    /// Exposure.
+    pub access: Access,
+}
+
+/// What `launch` should do.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// Nothing runs on that port: start.
+    Start,
+    /// The same server already runs: print its addresses.
+    AlreadyRunning,
+    /// Stop the running one first, then start.
+    RestartFirst,
+    /// Different choices and no `--restart`: refuse with this one line.
+    Conflict(String),
+}
+
+/// Compares the request with the server already on that port (spec S14-R003).
+#[must_use]
+pub fn decide(running: Option<&RunState>, want: &Wanted, restart: bool) -> Decision {
+    let Some(r) = running else {
+        return Decision::Start;
+    };
+    if restart {
+        return Decision::RestartFirst;
+    }
+    let same = r.model == want.model.display().to_string()
+        && r.context == want.context
+        && r.access == want.access.name();
+    if same {
+        Decision::AlreadyRunning
+    } else {
+        Decision::Conflict(format!(
+            "{} is already running on port {} ({} context, {} access); use --restart to replace it or --port for a second server",
+            r.model, r.port, r.context, r.access
+        ))
+    }
+}
+
+/// Where to bind and which key to require.
+#[derive(Debug, Clone)]
+pub struct Network {
+    /// Bind address.
+    pub host: String,
+    /// API key, if any.
+    pub api_key: Option<String>,
+}
+
+/// A fresh random key (32 hex characters from the operating system's randomness).
+///
+/// # Panics
+/// If `/dev/urandom` cannot be read.
+#[must_use]
+pub fn new_key() -> String {
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .expect("read /dev/urandom");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Host and key from the flags (spec S14-R006). `lan` generates a key unless `no_key`; `new_key_flag` forces one.
+#[must_use]
+pub fn resolve_network(
+    access: Access,
+    given_key: Option<String>,
+    no_key: bool,
+    new_key_flag: bool,
+) -> Network {
+    let host = match access {
+        Access::Local => "127.0.0.1",
+        Access::Lan => "0.0.0.0",
+    };
+    let api_key = if no_key {
+        None
+    } else if let Some(k) = given_key {
+        Some(k)
+    } else if new_key_flag || access == Access::Lan {
+        Some(new_key())
+    } else {
+        None
+    };
+    Network {
+        host: host.into(),
+        api_key,
+    }
+}
+
+/// `abcd…wxyz`; short keys are hidden entirely.
+#[must_use]
+pub fn mask_key(key: &str) -> String {
+    let n = key.chars().count();
+    if n < 12 {
+        return "…".into();
+    }
+    let head: String = key.chars().take(4).collect();
+    let tail: String = key.chars().skip(n - 4).collect();
+    format!("{head}…{tail}")
+}
+
+/// One plain `GET /health`; true on an HTTP 200 answer. No HTTP client needed.
+#[must_use]
+pub fn health_ok(host: &str, port: u16) -> bool {
+    use std::io::Write;
+    let host = if host == "0.0.0.0" { "127.0.0.1" } else { host };
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::new(host.parse().unwrap_or([127, 0, 0, 1].into()), port),
+        std::time::Duration::from_secs(1),
+    ) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    if s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut head = [0u8; 12];
+    s.read_exact(&mut head).is_ok() && head.ends_with(b" 200") || head.starts_with(b"HTTP/1.1 200")
+}
+
+/// The directory for run state: `$XDG_RUNTIME_DIR/strata`, else `~/.local/state/strata`.
+#[must_use]
+pub fn default_state_dir(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    if let Some(d) = env("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
+        return PathBuf::from(d).join("strata");
+    }
+    let home = env("HOME").unwrap_or_else(|| "/tmp".into());
+    PathBuf::from(home).join(".local/state/strata")
+}
