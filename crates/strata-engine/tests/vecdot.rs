@@ -92,7 +92,7 @@ fn integer_kernels_match_the_dequantised_dot_to_float_rounding() {
                     .sum();
                 assert!(
                     (f64::from(got) - want).abs() <= 2e-5 * mag.max(1e-9),
-                    "{ty:?} {blocks} blocks: {got} vs {want} (magnitude {mag})"
+                    "{ty:?} {blocks} blocks: {got} vs {want} (magnitude {mag}; rng seed 0x123456789abcdef1)"
                 );
             }
         }
@@ -128,7 +128,7 @@ fn matrix_products_use_the_kernels_and_agree_between_matvec_and_matmul() {
                 .collect();
             assert_eq!(
                 a, b,
-                "{ty:?}: a batch row equals the single product bit for bit"
+                "{ty:?}: a batch row equals the single product bit for bit (rng seed 0xfeedbeef12345671)"
             );
         }
     }
@@ -177,7 +177,7 @@ fn the_q2_0_kernel_reads_q8_0_activations() {
                 .sum();
             assert!(
                 (f64::from(got) - want).abs() <= 2e-5 * mag.max(1e-9),
-                "{blocks} blocks: {got} vs {want}"
+                "{blocks} blocks: {got} vs {want} (rng seed 0xabcdef0123456789)"
             );
         }
     }

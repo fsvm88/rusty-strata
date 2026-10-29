@@ -256,3 +256,27 @@ impl T {
         }
     }
 }
+
+// covers S01-R009
+#[test]
+fn unknown_or_missing_architecture_is_not_the_readers_business() {
+    let kv = [
+        ("general.architecture", V::Str("no-such-arch-9000")),
+        ("no-such-arch-9000.block_count", V::U32(7)),
+    ];
+    let g = GgufFile::from_bytes(write(3, &kv, &[], 32)).unwrap();
+    assert_eq!(g.get_str("general.architecture"), Some("no-such-arch-9000"));
+    let bare = GgufFile::from_bytes(write(3, &[], &[], 32)).unwrap();
+    assert!(bare.get("general.architecture").is_none());
+
+    // the multi-file reader and the identity take the architecture verbatim, and only as a name
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("unknown.gguf");
+    std::fs::write(&p, write(3, &kv, &[], 32)).unwrap();
+    let set = strata_gguf::GgufSet::open(&p).unwrap();
+    assert_eq!(set.model_id().arch, "no-such-arch-9000");
+    let p = d.path().join("bare.gguf");
+    std::fs::write(&p, write(3, &[], &[], 32)).unwrap();
+    let set = strata_gguf::GgufSet::open(&p).unwrap();
+    assert_eq!(set.model_id().arch, "unknown");
+}

@@ -89,7 +89,11 @@ fn selection_is_the_whole_context_until_the_budget_then_tail_plus_best_blocks() 
             continue;
         }
         let cells = sel.expect("past the budget");
-        assert_eq!(cells.len(), width, "exactly the budget at position {pos}");
+        assert_eq!(
+            cells.len(),
+            width,
+            "exactly the budget at position {pos} (activations pseudo(100 + pos))"
+        );
         assert!(
             cells.windows(2).all(|p| p[0] < p[1]),
             "ascending, no duplicates"
@@ -106,7 +110,11 @@ fn selection_is_the_whole_context_until_the_budget_then_tail_plus_best_blocks() 
         let partial = per_block.values().filter(|&&n| n != HP.ratio).count();
         assert!(partial <= 1, "at most one partial block: {per_block:?}");
         let expect_partial = !(width - (pos + 1 - tail_start)).is_multiple_of(HP.ratio);
-        assert_eq!(partial == 1, expect_partial, "position {pos}");
+        assert_eq!(
+            partial == 1,
+            expect_partial,
+            "position {pos} (activations pseudo(100 + pos))"
+        );
     }
 }
 

@@ -1,6 +1,6 @@
 # S01: GGUF container and quantisation block formats
 
-Status: **drafted**. Not reviewed. Crate target: `strata-gguf`.
+Status: **drafted**. Not reviewed. Crate target: `strata-gguf`. Requirement coverage: S01-R009 covered (`crates/strata-gguf/tests/container.rs`; the reader and `GgufSet` accept any or missing `general.architecture`; the caller-side rejection is `rejects_bad_tokens_and_wrong_architecture` in `crates/strata-engine/tests/synthetic.rs`, S17).
 
 ## Purpose
 Read GGUF v3 files (single and split shards) and dequantise every tensor type present in the target packs, bit-exactly

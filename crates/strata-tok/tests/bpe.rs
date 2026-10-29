@@ -144,7 +144,7 @@ fn long_words_match_a_naive_reference() {
             assert_eq!(
                 t.encode(&word, false).unwrap(),
                 want,
-                "len {len} word {word}"
+                "generator seed 12345, len {len}, word {word}"
             );
         }
     }
@@ -295,7 +295,11 @@ fn round_trip_and_lossy_decode() {
             s.push(char::from_u32(cps[(seed % cps.len() as u64) as usize]).unwrap());
         }
         let ids = t.encode(&s, false).unwrap();
-        assert_eq!(t.decode(&ids).unwrap(), s, "round trip of {s:?}");
+        assert_eq!(
+            t.decode(&ids).unwrap(),
+            s,
+            "generator seed 99, round trip of {s:?}"
+        );
     }
     // a split multi-byte character decodes to U+FFFD when cut
     let e = "é".as_bytes();
@@ -350,7 +354,7 @@ fn incremental_equals_full_decode_on_random_byte_streams() {
             inc.push_str(&d.push(&t, i).unwrap());
         }
         inc.push_str(&d.finish());
-        assert_eq!(inc, full, "ids {ids:?}");
+        assert_eq!(inc, full, "generator seed 4242, ids {ids:?}");
     }
 }
 

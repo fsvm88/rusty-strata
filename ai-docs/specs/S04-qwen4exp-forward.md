@@ -184,6 +184,8 @@ Edge: context shorter than `top_k` cells ⇒ all causal cells selected ⇒ QSA =
 ### Output (**S04-R070**)
 `logits[v,t] = sum_e output[e,v] * cur[e,t]`, f32 `[V,T]`. Only positions that need logits are computed (prompt prefill needs the last one only).
 
+> **Status: covered** (`crates/strata-engine/tests/qwen4exp_output.rs`, tiny f32 fixture, not a real model). Logits equal the stored output matrix applied to the traced final norm, in f64, within 1e-5 of the term magnitude (floored at 1 for near-zero magnitudes). `forward_batch` returns one row; `forward_batch_all` returns one row per position, and its last row equals `forward_batch` bit for bit. The projection count itself is not observable through the API, so only the output shape is tested.
+
 ## Tolerances / parity metric
 Defined in S11. Proposed: greedy top-1 token agreement with the upstream oracle over the corpus; relative L2 on final logits < 1e-2 for the CPU f32 reference vs the oracle (to be set from oracle self-variance, since Strata rounds HC activations to BF16 by default).
 
