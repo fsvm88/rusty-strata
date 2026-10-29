@@ -24,18 +24,21 @@ struct Cli {
 enum Cmd {
     /// Serve the OpenAI-compatible API (reference CPU engine).
     Serve {
+        /// TOML config file (command-line options override it).
+        #[arg(long)]
+        config: Option<PathBuf>,
         /// GGUF model (first shard of a split model).
         #[arg(long)]
-        model: PathBuf,
-        /// Address to bind (use 0.0.0.0 for the network; set --api-key then).
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        /// Port.
-        #[arg(long, default_value_t = 8080)]
-        port: u16,
-        /// Context length in tokens.
-        #[arg(long, default_value_t = 8192)]
-        context: usize,
+        model: Option<PathBuf>,
+        /// Address to bind (default 127.0.0.1; use 0.0.0.0 for the network and set an API key then).
+        #[arg(long)]
+        host: Option<String>,
+        /// Port (default 8080).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Context length in tokens (default 8192).
+        #[arg(long)]
+        context: Option<usize>,
         /// Model name reported by the API.
         #[arg(long)]
         name: Option<String>,
@@ -93,19 +96,24 @@ enum CliError {
     Load(#[from] strata_server::cpu::LoadError),
     #[error("{0}")]
     Engine(String),
+    #[error(transparent)]
+    Config(#[from] strata_config::ConfigError),
+    #[error("{0}")]
+    Usage(String),
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.cmd {
         Cmd::Serve {
+            config,
             model,
             host,
             port,
             context,
             name,
             api_key,
-        } => serve(&model, &host, port, context, name, api_key),
+        } => serve(config.as_deref(), model, host, port, context, name, api_key),
         Cmd::Generate {
             model,
             prompt,
@@ -201,13 +209,42 @@ fn generate(
 }
 
 fn serve(
-    path: &std::path::Path,
-    host: &str,
-    port: u16,
-    context: usize,
+    config: Option<&std::path::Path>,
+    model: Option<PathBuf>,
+    host: Option<String>,
+    port: Option<u16>,
+    context: Option<usize>,
     name: Option<String>,
     api_key: Option<String>,
 ) -> Result<(), CliError> {
+    let file = config.map(strata_config::ConfigFile::open).transpose()?;
+    let cfg = file.as_ref().map(strata_config::ConfigFile::config);
+    for w in file.iter().flat_map(strata_config::ConfigFile::warnings) {
+        eprintln!("warning: {w}");
+    }
+    // command line > config file > default
+    let path = model
+        .or_else(|| cfg.and_then(|c| c.model.path.as_deref().map(PathBuf::from)))
+        .ok_or_else(|| {
+            CliError::Usage("no model: pass --model or set model.path in the config".into())
+        })?;
+    let host = host
+        .or_else(|| cfg.and_then(|c| c.server.host.clone()))
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
+    let host = host.as_str();
+    let port = port
+        .or_else(|| cfg.and_then(|c| c.server.port))
+        .unwrap_or(8080);
+    let context = context
+        .or_else(|| cfg.and_then(|c| c.model.context).map(|n| n as usize))
+        .unwrap_or(8192);
+    let name = name.or_else(|| cfg.and_then(|c| c.model.name.clone()));
+    let api_key = match (api_key, cfg) {
+        (Some(k), _) => Some(k),
+        (None, Some(c)) => c.server.resolve_api_key(|n| std::env::var(n).ok())?,
+        (None, None) => None,
+    };
+    let path = path.as_path();
     let name = name.unwrap_or_else(|| {
         path.file_stem()
             .map_or_else(|| "model".to_owned(), |s| s.to_string_lossy().into_owned())

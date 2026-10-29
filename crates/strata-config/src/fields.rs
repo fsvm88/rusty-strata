@@ -1,0 +1,270 @@
+//! The table of every config field: kind, range, and whether (and how) the settings view may edit it.
+
+use serde_json::Value;
+
+use crate::ConfigError;
+
+/// What a field holds.
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    Bool,
+    /// Whole number in `lo..=hi`.
+    Int(i64, Option<i64>),
+    /// Number; `open` excludes `lo`.
+    Num(f64, Option<f64>, bool),
+    Enum(&'static [&'static str]),
+    /// List of non-empty names.
+    Names,
+    Text,
+    TextList,
+}
+
+pub(crate) struct Field {
+    pub key: &'static str,
+    pub kind: Kind,
+    /// Help text when the settings view may edit the field.
+    pub editable: Option<&'static str>,
+}
+
+const fn f(key: &'static str, kind: Kind) -> Field {
+    Field {
+        key,
+        kind,
+        editable: None,
+    }
+}
+const fn e(key: &'static str, kind: Kind, help: &'static str) -> Field {
+    Field {
+        key,
+        kind,
+        editable: Some(help),
+    }
+}
+
+/// Editable fields come first, in the settings view's order.
+pub(crate) static FIELDS: &[Field] = &[
+    e(
+        "sampling.temperature",
+        Kind::Num(0.0, None, false),
+        "Default temperature for requests that send none (0 = greedy)",
+    ),
+    e(
+        "sampling.top_p",
+        Kind::Num(0.0, Some(1.0), true),
+        "Default top_p for requests that send none",
+    ),
+    e(
+        "sampling.top_k",
+        Kind::Int(1, Some(64)),
+        "Default top_k for requests that send none (1-64)",
+    ),
+    e(
+        "sampling.min_p",
+        Kind::Num(0.0, Some(1.0), false),
+        "Default min_p for requests that send none",
+    ),
+    e(
+        "reasoning.budget_tokens",
+        Kind::Int(0, None),
+        "Cap the thinking of every request at this many tokens (0 or empty: no cap)",
+    ),
+    e(
+        "reasoning.fit_max_tokens",
+        Kind::Bool,
+        "Shorten a max_tokens that does not fit the context instead of answering 400",
+    ),
+    e(
+        "reasoning.anthropic_thinking",
+        Kind::Enum(&["model", "on_request"]),
+        "Anthropic requests that do not ask for thinking: think as the model does (model) or not (on_request)",
+    ),
+    e(
+        "reasoning.effort_position",
+        Kind::Enum(&["start", "end"]),
+        "Where a non-default reasoning effort goes: start (the default) or end (keeps the cache when it changes)",
+    ),
+    e(
+        "model.aliases",
+        Kind::Names,
+        "Other model names the server lists and answers to (comma-separated)",
+    ),
+    e(
+        "lifecycle.idle_unload_s",
+        Kind::Num(0.0, None, false),
+        "Unload the model after this many seconds without requests (0 or empty: never)",
+    ),
+    e(
+        "lifecycle.lazy_load",
+        Kind::Bool,
+        "Start without loading the model; the first request loads it",
+    ),
+    e(
+        "lifecycle.engine_silence_s",
+        Kind::Num(0.0, None, false),
+        "End a request when the engine says nothing for this long (0 = wait)",
+    ),
+    e(
+        "server.api_monitor",
+        Kind::Bool,
+        "Keep the last 100 requests' prompts and answers in memory for the monitor page",
+    ),
+    e(
+        "server.open_browser",
+        Kind::Bool,
+        "Open the chat page in the browser when the model is ready",
+    ),
+    f(
+        "sampling.presence_penalty",
+        Kind::Num(-2.0, Some(2.0), false),
+    ),
+    f(
+        "sampling.frequency_penalty",
+        Kind::Num(-2.0, Some(2.0), false),
+    ),
+    f("sampling.seed", Kind::Int(0, None)),
+    f("model.path", Kind::Text),
+    f("model.name", Kind::Text),
+    f("model.context", Kind::Int(1, None)),
+    f("server.host", Kind::Text),
+    f("server.port", Kind::Int(1, Some(65535))),
+    f("server.api_key", Kind::Text),
+    f("server.api_key_env", Kind::Text),
+    f("server.cors_origins", Kind::TextList),
+    f("server.trusted_origins", Kind::TextList),
+    f("server.allowed_hosts", Kind::TextList),
+];
+
+pub(crate) fn find(key: &str) -> Option<&'static Field> {
+    FIELDS.iter().find(|f| f.key == key)
+}
+
+fn shown(v: &Value) -> String {
+    v.to_string()
+}
+
+/// Checks `v` against the field's kind; returns the normalised value (names become a list).
+pub(crate) fn check(key: &str, kind: Kind, v: &Value) -> Result<Value, ConfigError> {
+    let bad =
+        |what: String| ConfigError::Invalid(format!("{key}: expected {what}, not {}", shown(v)));
+    match kind {
+        Kind::Bool => v
+            .is_boolean()
+            .then(|| v.clone())
+            .ok_or_else(|| bad("true or false".into())),
+        Kind::Int(lo, hi) => {
+            let range = hi.map_or_else(
+                || format!("at least {lo}"),
+                |h| format!("at least {lo} and at most {h}"),
+            );
+            let n = v.as_i64().or_else(|| {
+                v.as_f64()
+                    .filter(|x| x.fract() == 0.0 && x.abs() < 9e15)
+                    .map(|x| x as i64)
+            });
+            match n {
+                Some(n) if n >= lo && hi.is_none_or(|h| n <= h) => Ok(Value::from(n)),
+                _ => Err(bad(format!("a whole number, {range}"))),
+            }
+        }
+        Kind::Num(lo, hi, open) => {
+            let range = format!(
+                "{} {lo}{}",
+                if open { "more than" } else { "at least" },
+                hi.map_or_else(String::new, |h| format!(" and at most {h}"))
+            );
+            match v.as_f64() {
+                Some(x)
+                    if v.is_number()
+                        && (if open { x > lo } else { x >= lo })
+                        && hi.is_none_or(|h| x <= h) =>
+                {
+                    Ok(v.clone())
+                }
+                _ => Err(bad(format!("a number, {range}"))),
+            }
+        }
+        Kind::Enum(choices) => match v.as_str() {
+            Some(s) if choices.contains(&s) => Ok(v.clone()),
+            _ => Err(bad(format!("one of {}", choices.join(", ")))),
+        },
+        Kind::Names => {
+            let list: Vec<Value> = match v {
+                Value::String(s) => s
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(Value::from)
+                    .collect(),
+                Value::Array(a)
+                    if a.iter().all(|x| {
+                        x.as_str()
+                            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 128)
+                    }) =>
+                {
+                    a.clone()
+                }
+                _ => return Err(bad("a list of model names".into())),
+            };
+            Ok(Value::Array(list))
+        }
+        Kind::Text => v
+            .is_string()
+            .then(|| v.clone())
+            .ok_or_else(|| bad("text".into())),
+        Kind::TextList => match v {
+            Value::Array(a) if a.iter().all(Value::is_string) => Ok(v.clone()),
+            _ => Err(bad("a list of text".into())),
+        },
+    }
+}
+
+fn lookup<'a>(tree: &'a Value, key: &str) -> Option<&'a Value> {
+    key.split('.').try_fold(tree, |t, k| t.get(k))
+}
+
+/// Validates every known field present in a parsed tree.
+pub(crate) fn check_tree(tree: &Value) -> Result<(), ConfigError> {
+    for field in FIELDS {
+        if let Some(v) = lookup(tree, field.key).filter(|v| !v.is_null()) {
+            // model.aliases must be a real list in a file (the comma form is for the settings view only)
+            if matches!(field.kind, Kind::Names) && !v.is_array() {
+                return Err(ConfigError::Invalid(format!(
+                    "{}: expected a list of model names, not {v}",
+                    field.key
+                )));
+            }
+            check(field.key, field.kind, v)?;
+        }
+    }
+    Ok(())
+}
+
+/// The value of `key` in a JSON tree, if set.
+pub(crate) fn value_of(tree: &Value, key: &str) -> Value {
+    lookup(tree, key).cloned().unwrap_or(Value::Null)
+}
+
+pub(crate) fn view_kind(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Bool => "bool",
+        Kind::Int(..) | Kind::Num(..) => "number",
+        Kind::Enum(_) => "enum",
+        Kind::Names => "names",
+        Kind::Text | Kind::TextList => "text",
+    }
+}
+
+pub(crate) fn choices(kind: Kind) -> Option<Value> {
+    match kind {
+        Kind::Enum(c) => Some(Value::Array(c.iter().map(|s| Value::from(*s)).collect())),
+        _ => None,
+    }
+}
+
+/// Numbers compare by value, everything else structurally.
+pub(crate) fn same(a: &Value, b: &Value) -> bool {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) if a.is_number() && b.is_number() => x == y,
+        _ => a == b,
+    }
+}

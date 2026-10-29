@@ -1,0 +1,269 @@
+//! Typed TOML configuration for server and engine (spec S13): one table of fields drives validation, the editable
+//! subset, and the settings view, so they cannot drift apart.
+
+mod fields;
+mod file;
+
+use std::fmt;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+pub use file::ConfigFile;
+
+/// Configuration errors.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// The text is not valid TOML or has an unknown key or wrong shape.
+    #[error("{0}")]
+    Parse(String),
+    /// A value is out of range or inconsistent; the message names the key.
+    #[error("{0}")]
+    Invalid(String),
+    /// File access failed.
+    #[error("{0}")]
+    Io(String),
+}
+
+/// A secret: never shown by `Debug`.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    /// The secret text.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+/// `[model]`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCfg {
+    /// GGUF path (first shard).
+    pub path: Option<String>,
+    /// Name reported by `/v1/models`.
+    pub name: Option<String>,
+    /// Other names the server answers to.
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// Context length in tokens.
+    pub context: Option<u64>,
+}
+
+/// `[server]`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerCfg {
+    /// Bind address.
+    pub host: Option<String>,
+    /// Port.
+    pub port: Option<u16>,
+    /// API key (prefer `api_key_env`).
+    pub api_key: Option<Secret>,
+    /// Name of the environment variable holding the API key.
+    pub api_key_env: Option<String>,
+    /// Allowed browser origins.
+    #[serde(default)]
+    pub cors_origins: Vec<String>,
+    /// Origins trusted for the web page.
+    #[serde(default)]
+    pub trusted_origins: Vec<String>,
+    /// Allowed `Host` header values.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    /// Keep recent requests in memory for the monitor page.
+    #[serde(default)]
+    pub api_monitor: bool,
+    /// Open the chat page when the model is ready.
+    #[serde(default)]
+    pub open_browser: bool,
+}
+
+impl ServerCfg {
+    /// The API key: from the environment variable `api_key_env` names (read through `lookup`), else `api_key`.
+    ///
+    /// # Errors
+    /// [`ConfigError::Invalid`] when the named variable is unset.
+    pub fn resolve_api_key(
+        &self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<String>, ConfigError> {
+        match &self.api_key_env {
+            Some(name) => lookup(name).map(Some).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "server.api_key_env: the environment variable {name} is not set"
+                ))
+            }),
+            None => Ok(self.api_key.as_ref().map(|k| k.expose().to_owned())),
+        }
+    }
+}
+
+/// `[sampling]`: defaults for requests that send none.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SamplingCfg {
+    /// Temperature (0 = greedy).
+    pub temperature: Option<f64>,
+    /// Nucleus mass.
+    pub top_p: Option<f64>,
+    /// Top-k (1..=64).
+    pub top_k: Option<i64>,
+    /// Min-p.
+    pub min_p: Option<f64>,
+    /// Presence penalty.
+    pub presence_penalty: Option<f64>,
+    /// Frequency penalty.
+    pub frequency_penalty: Option<f64>,
+    /// Fixed seed.
+    pub seed: Option<u64>,
+}
+
+/// Sampling values a request carries (or a model's GGUF recommends); `None` = not given.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Given {
+    /// Temperature.
+    pub temperature: Option<f64>,
+    /// Top-p.
+    pub top_p: Option<f64>,
+    /// Top-k.
+    pub top_k: Option<i64>,
+    /// Min-p.
+    pub min_p: Option<f64>,
+    /// Presence penalty.
+    pub presence_penalty: Option<f64>,
+    /// Frequency penalty.
+    pub frequency_penalty: Option<f64>,
+    /// Seed.
+    pub seed: Option<u64>,
+}
+
+/// What the model file recommends.
+pub type SamplingDefaults = Given;
+
+/// Final sampling values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resolved {
+    /// Temperature.
+    pub temperature: f64,
+    /// Top-p.
+    pub top_p: f64,
+    /// Top-k.
+    pub top_k: i64,
+    /// Min-p.
+    pub min_p: f64,
+    /// Presence penalty.
+    pub presence_penalty: f64,
+    /// Frequency penalty.
+    pub frequency_penalty: f64,
+    /// Seed (`None` = random).
+    pub seed: Option<u64>,
+}
+
+impl SamplingCfg {
+    /// Precedence (S13-R009): request > this config > model recommendation > hard default (greedy).
+    #[must_use]
+    pub fn resolve(&self, request: &Given, model: &SamplingDefaults) -> Resolved {
+        fn pick<T: Copy>(a: Option<T>, b: Option<T>, c: Option<T>) -> Option<T> {
+            a.or(b).or(c)
+        }
+        Resolved {
+            temperature: pick(request.temperature, self.temperature, model.temperature)
+                .unwrap_or(0.0),
+            top_p: pick(request.top_p, self.top_p, model.top_p).unwrap_or(1.0),
+            top_k: pick(request.top_k, self.top_k, model.top_k).unwrap_or(20),
+            min_p: pick(request.min_p, self.min_p, model.min_p).unwrap_or(0.0),
+            presence_penalty: pick(
+                request.presence_penalty,
+                self.presence_penalty,
+                model.presence_penalty,
+            )
+            .unwrap_or(0.0),
+            frequency_penalty: pick(
+                request.frequency_penalty,
+                self.frequency_penalty,
+                model.frequency_penalty,
+            )
+            .unwrap_or(0.0),
+            seed: pick(request.seed, self.seed, model.seed),
+        }
+    }
+}
+
+/// `[reasoning]`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReasoningCfg {
+    /// Cap on thinking tokens per request (0/unset = none).
+    pub budget_tokens: Option<u64>,
+    /// Shorten a `max_tokens` that does not fit instead of answering 400.
+    #[serde(default)]
+    pub fit_max_tokens: bool,
+    /// `model` or `on_request`.
+    pub anthropic_thinking: Option<String>,
+    /// `start` or `end`.
+    pub effort_position: Option<String>,
+}
+
+/// `[lifecycle]`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleCfg {
+    /// Start unloaded; the first request loads the model.
+    #[serde(default)]
+    pub lazy_load: bool,
+    /// Unload after this many idle seconds (0/unset = never).
+    pub idle_unload_s: Option<f64>,
+    /// End a request when the engine is silent this long (0 = wait forever).
+    pub engine_silence_s: Option<f64>,
+}
+
+/// The whole configuration.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// `[model]`.
+    #[serde(default)]
+    pub model: ModelCfg,
+    /// `[server]`.
+    #[serde(default)]
+    pub server: ServerCfg,
+    /// `[sampling]`.
+    #[serde(default)]
+    pub sampling: SamplingCfg,
+    /// `[reasoning]`.
+    #[serde(default)]
+    pub reasoning: ReasoningCfg,
+    /// `[lifecycle]`.
+    #[serde(default)]
+    pub lifecycle: LifecycleCfg,
+}
+
+impl Config {
+    /// Parses and validates a TOML document.
+    ///
+    /// # Errors
+    /// [`ConfigError`] naming the offending key.
+    pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
+        let tree: Value =
+            toml_edit::de::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        fields::check_tree(&tree)?;
+        let c: Self =
+            toml_edit::de::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        if c.server.api_key.is_some() && c.server.api_key_env.is_some() {
+            return Err(ConfigError::Invalid(
+                "server: set api_key or api_key_env, not both".into(),
+            ));
+        }
+        Ok(c)
+    }
+}

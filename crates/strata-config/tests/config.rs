@@ -1,0 +1,326 @@
+//! S13: typed configuration, validation, safe editing.
+#![allow(missing_docs)]
+
+use std::os::unix::fs::PermissionsExt;
+
+use serde_json::{Value, json};
+use strata_config::{Config, ConfigFile};
+
+const FULL: &str = r#"
+# my server
+[model]
+path = "/models/q.gguf"
+name = "qwen"
+aliases = ["gpt-4", "claude"]
+context = 8192
+
+[server]
+host = "127.0.0.1"
+port = 8080
+api_key = "secret"      # keep private
+cors_origins = ["http://localhost:3000"]
+api_monitor = true
+
+[sampling]
+temperature = 0.7
+top_p = 1
+top_k = 20
+min_p = 0.05
+
+[reasoning]
+budget_tokens = 1024
+fit_max_tokens = true
+anthropic_thinking = "model"
+effort_position = "start"
+
+[lifecycle]
+lazy_load = true
+idle_unload_s = 900
+engine_silence_s = 300
+"#;
+
+// covers S13-R001
+#[test]
+fn full_config_parses_and_defaults_are_empty() {
+    let c = Config::from_toml(FULL).unwrap();
+    assert_eq!(c.model.name.as_deref(), Some("qwen"));
+    assert_eq!(c.model.aliases, ["gpt-4", "claude"]);
+    assert_eq!(c.server.port, Some(8080));
+    assert_eq!(c.sampling.top_p, Some(1.0));
+    assert_eq!(c.sampling.top_k, Some(20));
+    assert_eq!(c.lifecycle.idle_unload_s, Some(900.0));
+    assert!(c.lifecycle.lazy_load);
+    let d = Config::from_toml("").unwrap();
+    assert_eq!(d.sampling.temperature, None);
+    assert!(!d.lifecycle.lazy_load);
+    assert!(d.model.aliases.is_empty());
+}
+
+// covers S13-R001
+#[test]
+fn unknown_keys_are_errors_naming_the_key() {
+    let e = Config::from_toml("[sampling]\ntemprature = 0.5\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("temprature"), "{e}");
+    let e = Config::from_toml("[nope]\nx = 1\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("nope"), "{e}");
+    // an upstream-style raw engine arg list is not accepted
+    assert!(Config::from_toml("args = [\"--x\"]\n").is_err());
+}
+
+// covers S13-R003
+#[test]
+fn ranges_are_checked_with_precise_messages() {
+    let cases = [
+        (
+            "[sampling]\ntop_k = 0\n",
+            "sampling.top_k: expected a whole number, at least 1 and at most 64, not 0",
+        ),
+        ("[sampling]\ntop_k = 65\n", "sampling.top_k"),
+        ("[sampling]\ntop_k = 2.5\n", "sampling.top_k"),
+        (
+            "[sampling]\ntop_p = 0\n",
+            "sampling.top_p: expected a number, more than 0 and at most 1, not 0",
+        ),
+        ("[sampling]\nmin_p = 1.5\n", "sampling.min_p"),
+        (
+            "[sampling]\ntemperature = -1\n",
+            "sampling.temperature: expected a number, at least 0, not -1",
+        ),
+        (
+            "[lifecycle]\nidle_unload_s = -5\n",
+            "lifecycle.idle_unload_s",
+        ),
+        (
+            "[lifecycle]\nengine_silence_s = -1\n",
+            "lifecycle.engine_silence_s",
+        ),
+        (
+            "[reasoning]\nbudget_tokens = -2\n",
+            "reasoning.budget_tokens",
+        ),
+        (
+            "[reasoning]\neffort_position = \"middle\"\n",
+            "reasoning.effort_position: expected one of start, end",
+        ),
+        (
+            "[reasoning]\nanthropic_thinking = \"maybe\"\n",
+            "reasoning.anthropic_thinking",
+        ),
+        ("[server]\nport = 0\n", "server.port"),
+        ("[server]\nport = 70000\n", "server.port"),
+        ("[model]\ncontext = 0\n", "model.context"),
+        ("[model]\naliases = [\"\"]\n", "model.aliases"),
+    ];
+    for (toml, want) in cases {
+        let e = Config::from_toml(toml).expect_err(toml).to_string();
+        assert!(e.contains(want), "{toml}: {e}");
+    }
+}
+
+fn file(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("strata.toml");
+    std::fs::write(&p, text).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    (d, p)
+}
+
+// covers S13-R004
+#[test]
+fn view_lists_the_editable_keys_with_values() {
+    let (_d, p) = file(FULL);
+    let f = ConfigFile::open(&p).unwrap();
+    let v = f.view();
+    assert_eq!(v["file"], "strata.toml");
+    let keys = v["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 14);
+    let get = |k: &str| {
+        keys.iter()
+            .find(|e| e["key"] == k)
+            .unwrap_or_else(|| panic!("{k}"))
+    };
+    assert_eq!(get("sampling.top_k")["value"], 20);
+    assert_eq!(get("sampling.top_k")["kind"], "number");
+    assert_eq!(
+        get("reasoning.effort_position")["choices"],
+        json!(["start", "end"])
+    );
+    assert_eq!(get("lifecycle.lazy_load")["kind"], "bool");
+    assert_eq!(get("model.aliases")["kind"], "names");
+    assert_eq!(get("model.aliases")["value"], json!(["gpt-4", "claude"]));
+    let (_d2, p2) = file("");
+    assert_eq!(
+        ConfigFile::open(&p2).unwrap().view()["keys"][0]["value"],
+        Value::Null
+    );
+    assert!(v["note"].as_str().unwrap().contains("next"));
+    assert!(
+        keys.iter()
+            .all(|e| e["help"].as_str().is_some_and(|h| !h.is_empty()))
+    );
+}
+
+// covers S13-R004
+#[test]
+fn apply_changes_only_named_keys_keeps_comments_and_makes_a_backup() {
+    let (d, p) = file(FULL);
+    let mut f = ConfigFile::open(&p).unwrap();
+    let changed = f
+        .apply(json!({"sampling.top_k": 40, "lifecycle.lazy_load": false, "sampling.temperature": 0.7, "model.aliases": "a, b"}).as_object().unwrap())
+        .unwrap();
+    assert_eq!(
+        changed,
+        ["sampling.top_k", "lifecycle.lazy_load", "model.aliases"]
+    ); // temperature unchanged
+    f.save().unwrap();
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert!(
+        text.contains("# my server") && text.contains("# keep private"),
+        "{text}"
+    );
+    assert!(text.contains("api_key = \"secret\""));
+    let c = Config::from_toml(&text).unwrap();
+    assert_eq!(c.sampling.top_k, Some(40));
+    assert!(!c.lifecycle.lazy_load);
+    assert_eq!(c.model.aliases, ["a", "b"]);
+    assert_eq!(c.server.port, Some(8080));
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("strata.toml.bak")).unwrap(),
+        FULL
+    );
+    assert!(!d.path().join("strata.toml.tmp").exists());
+    assert_eq!(
+        std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+// covers S13-R004
+#[test]
+fn null_removes_a_key_and_an_emptied_table() {
+    let (_d, p) = file("[sampling]\ntop_k = 5\n\n[server]\nport = 9\n");
+    let mut f = ConfigFile::open(&p).unwrap();
+    assert_eq!(
+        f.apply(json!({"sampling.top_k": null}).as_object().unwrap())
+            .unwrap(),
+        ["sampling.top_k"]
+    );
+    f.save().unwrap();
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert!(
+        !text.contains("sampling") && text.contains("port = 9"),
+        "{text}"
+    );
+    // removing something unset changes nothing
+    assert!(
+        f.apply(json!({"sampling.top_k": null}).as_object().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// covers S13-R004
+#[test]
+fn one_bad_value_changes_nothing() {
+    let (_d, p) = file(FULL);
+    let mut f = ConfigFile::open(&p).unwrap();
+    let e = f
+        .apply(
+            json!({"sampling.top_k": 40, "sampling.top_p": 2})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("sampling.top_p"), "{e}");
+    f.save().unwrap();
+    assert_eq!(
+        Config::from_toml(&std::fs::read_to_string(&p).unwrap())
+            .unwrap()
+            .sampling
+            .top_k,
+        Some(20)
+    );
+    for bad in [
+        json!({"server.api_key": "x"}),
+        json!({"server.host": "0.0.0.0"}),
+        json!({"nope": 1}),
+        json!({}),
+    ] {
+        assert!(f.apply(bad.as_object().unwrap()).is_err(), "{bad}");
+    }
+    for bad in [
+        json!({"lifecycle.lazy_load": "yes"}),
+        json!({"reasoning.effort_position": "x"}),
+        json!({"model.aliases": 5}),
+        json!({"sampling.top_k": true}),
+    ] {
+        assert!(f.apply(bad.as_object().unwrap()).is_err(), "{bad}");
+    }
+}
+
+// covers S13-R004
+#[test]
+fn lazy_load_with_vision_is_not_a_concern_yet_but_save_never_writes_an_invalid_file() {
+    let (_d, p) = file(FULL);
+    let mut f = ConfigFile::open(&p).unwrap();
+    f.apply(json!({"sampling.min_p": 0.1}).as_object().unwrap())
+        .unwrap();
+    f.save().unwrap();
+    assert!(ConfigFile::open(&p).is_ok());
+}
+
+// covers S13-R008
+#[test]
+fn key_files_must_not_be_readable_by_others_and_keys_can_come_from_env() {
+    let (_d, p) = file(FULL);
+    assert!(ConfigFile::open(&p).unwrap().warnings().is_empty());
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let w = ConfigFile::open(&p).unwrap().warnings();
+    assert!(w.iter().any(|m| m.contains("readable")), "{w:?}");
+    assert!(w.iter().all(|m| !m.contains("secret")));
+    // no key in the file: permissions do not matter
+    let (_d2, p2) = file("[server]\nport = 1\n");
+    std::fs::set_permissions(&p2, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(ConfigFile::open(&p2).unwrap().warnings().is_empty());
+    // api_key_env
+    let c = Config::from_toml("[server]\napi_key_env = \"MY_KEY\"\n").unwrap();
+    assert_eq!(
+        c.server
+            .resolve_api_key(|n| (n == "MY_KEY").then(|| "from-env".to_owned()))
+            .unwrap()
+            .as_deref(),
+        Some("from-env")
+    );
+    assert!(c.server.resolve_api_key(|_| None).is_err());
+    assert!(Config::from_toml("[server]\napi_key = \"a\"\napi_key_env = \"B\"\n").is_err());
+    // the key never shows up in Debug output
+    let dbg = format!("{:?}", Config::from_toml(FULL).unwrap());
+    assert!(!dbg.contains("secret"), "{dbg}");
+}
+
+// covers S13-R009
+#[test]
+fn sampling_defaults_fill_only_what_the_request_left_out() {
+    let c = Config::from_toml("[sampling]\ntemperature = 0.5\ntop_k = 10\n").unwrap();
+    let given = strata_config::Given {
+        temperature: Some(0.9),
+        ..Default::default()
+    };
+    let r = c.sampling.resolve(
+        &given,
+        &strata_config::SamplingDefaults {
+            top_p: Some(0.8),
+            top_k: Some(99),
+            ..Default::default()
+        },
+    );
+    assert_eq!(r.temperature, 0.9); // request wins
+    assert_eq!(r.top_k, 10); // config beats the model
+    assert_eq!(r.top_p, 0.8); // model beats the hard default
+    assert_eq!(r.min_p, 0.0); // hard default
+}
