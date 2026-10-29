@@ -48,6 +48,11 @@ enum Cmd {
     },
     /// Start, inspect or stop a background server.
     Launch(Box<LaunchArgs>),
+    /// Work with config files.
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
     /// List the environment variables the program reads.
     Env,
     /// Find and describe GGUF models on disk.
@@ -182,6 +187,18 @@ struct LaunchArgs {
 }
 
 #[derive(Subcommand)]
+enum ConfigCmd {
+    /// Convert an upstream strata-<model>.json run config to a TOML config.
+    Import {
+        /// The upstream JSON file.
+        file: PathBuf,
+        /// Write the TOML here (default: print it). Refuses to overwrite.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum ModelsCmd {
     /// List the models found (a split model is one entry).
     List {
@@ -210,6 +227,9 @@ fn main() -> ExitCode {
             api_key,
         } => serve(config.as_deref(), model, host, port, context, name, api_key),
         Cmd::Launch(a) => launch(&a),
+        Cmd::Config {
+            cmd: ConfigCmd::Import { file, output },
+        } => config_import(&file, output.as_deref()),
         Cmd::Env => {
             for v in strata_config::env::REGISTRY {
                 println!("{}\n    default: {}\n    {}", v.name, v.default, v.doc);
@@ -661,6 +681,33 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         format!("Running: {url}{key_line}"),
         serde_json::json!({"ok": true, "url": url, "pid": child.id(), "key": net.api_key.is_some()}),
     );
+    Ok(())
+}
+
+fn config_import(file: &std::path::Path, output: Option<&std::path::Path>) -> Result<(), CliError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let text = std::fs::read_to_string(file)?;
+    let imported = strata_config::import::from_upstream_json(&text)?;
+    for w in &imported.warnings {
+        eprintln!("note: {w}");
+    }
+    match output {
+        None => print!("{}", imported.toml),
+        Some(p) => {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(p)
+                .map_err(|e| {
+                    CliError::Usage(format!("{}: {e} (will not overwrite)", p.display()))
+                })?;
+            f.write_all(imported.toml.as_bytes())?;
+            f.sync_all()?;
+            eprintln!("wrote {}", p.display());
+        }
+    }
     Ok(())
 }
 
