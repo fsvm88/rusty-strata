@@ -193,3 +193,146 @@ pub fn tiny_model_file(tag: &str, seed: u64, quantised: bool) -> PathBuf {
     std::fs::write(&p, tiny_model_bytes(seed, quantised)).unwrap();
     p
 }
+
+/// A tiny random `qwen4exp` model (hyper-connections, no per-layer-embedding block, dense attention range only).
+pub fn tiny_qwen4_bytes(seed: u64) -> Vec<u8> {
+    tiny_qwen4_with(seed, &[])
+}
+
+/// As [`tiny_qwen4_bytes`], with `extra` metadata keys added or replacing the defaults.
+pub fn tiny_qwen4_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
+    let mut r = Rng(seed | 1);
+    let (hc, rank) = (2u64, 8u64);
+    let dh = hc * E as u64;
+    let kv = |k: &str, v: Value| (k.to_owned(), v);
+    let p = |s: &str| format!("qwen4exp.{s}");
+    let mut meta = vec![
+        kv("general.architecture", Value::Str("qwen4exp".into())),
+        kv(&p("block_count"), Value::U32(4)),
+        kv(&p("embedding_length"), Value::U32(E as u32)),
+        kv(&p("attention.head_count"), Value::U32(4)),
+        kv(&p("attention.head_count_kv"), Value::U32(2)),
+        kv(&p("attention.key_length"), Value::U32(16)),
+        kv(&p("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
+        kv(&p("attention.indexer.top_k"), Value::U32(64)),
+        kv(&p("expert_count"), Value::U32(8)),
+        kv(&p("expert_used_count"), Value::U32(2)),
+        kv(&p("expert_feed_forward_length"), Value::U32(32)),
+        kv(&p("expert_shared_feed_forward_length"), Value::U32(32)),
+        kv(&p("rope.freq_base"), Value::F32(10000.0)),
+        kv(&p("rope.dimension_count"), Value::U32(8)),
+        kv(&p("full_attention_interval"), Value::U32(4)),
+        kv(&p("hyper_connection.count"), Value::U32(hc as u32)),
+        kv(&p("hyper_connection.low_rank"), Value::U32(rank as u32)),
+        kv(&p("ssm.conv_kernel"), Value::U32(4)),
+        kv(&p("ssm.state_size"), Value::U32(16)),
+        kv(&p("ssm.group_count"), Value::U32(2)),
+        kv(&p("ssm.time_step_rank"), Value::U32(4)),
+        kv(&p("ssm.inner_size"), Value::U32(64)),
+    ];
+    for (k, v) in extra {
+        meta.retain(|(have, _)| have != &p(k));
+        meta.push((p(k), v.clone()));
+    }
+    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut ts: Vec<TensorSpec> = Vec::new();
+    let mut add = |name: String, dims: &[u64], r: &mut Rng, scale: f32, offset: f32| {
+        let n: usize = dims.iter().product::<u64>() as usize;
+        ts.push(TensorSpec {
+            name,
+            dims: dims.to_vec(),
+            ty: GgmlType::F32,
+            data: f32_bytes(r, n, scale, offset),
+        });
+    };
+    let e = E as u64;
+    add(
+        "token_embd.weight".into(),
+        &[e, N_VOCAB as u64],
+        &mut r,
+        0.5,
+        0.0,
+    );
+    add(
+        "output.weight".into(),
+        &[e, N_VOCAB as u64],
+        &mut r,
+        0.3,
+        0.0,
+    );
+    add("output_hc_norm.weight".into(), &[dh], &mut r, 0.1, 1.0);
+    add(
+        "output_hc_down.weight".into(),
+        &[dh, rank],
+        &mut r,
+        0.2,
+        0.0,
+    );
+    add("output_hc_up.weight".into(), &[rank, dh], &mut r, 0.2, 0.0);
+    for il in 0..4 {
+        let t = |s: &str| format!("blk.{il}.{s}");
+        for hcn in ["hc_attn", "hc_ffn"] {
+            add(t(&format!("{hcn}_norm.weight")), &[dh], &mut r, 0.1, 1.0);
+            add(
+                t(&format!("{hcn}_down.weight")),
+                &[dh, rank],
+                &mut r,
+                0.2,
+                0.0,
+            );
+            add(
+                t(&format!("{hcn}_up.weight")),
+                &[rank, dh],
+                &mut r,
+                0.2,
+                0.0,
+            );
+            add(
+                t(&format!("{hcn}_inject.weight")),
+                &[dh, hc],
+                &mut r,
+                0.2,
+                0.0,
+            );
+        }
+        if il < 3 {
+            add(t("attn_qkv.weight"), &[e, 128], &mut r, 0.25, 0.0);
+            add(t("attn_gate.weight"), &[e, 64], &mut r, 0.25, 0.0);
+            add(t("ssm_conv1d.weight"), &[4, 128], &mut r, 0.5, 0.0);
+            add(t("ssm_dt.bias"), &[4], &mut r, 0.5, 0.0);
+            add(t("ssm_a"), &[4], &mut r, 0.4, -0.6);
+            add(t("ssm_beta.weight"), &[e, 4], &mut r, 0.3, 0.0);
+            add(t("ssm_alpha.weight"), &[e, 4], &mut r, 0.3, 0.0);
+            add(t("ssm_norm.weight"), &[16], &mut r, 0.1, 1.0);
+            add(t("ssm_out.weight"), &[64, e], &mut r, 0.25, 0.0);
+        } else {
+            add(t("attn_q.weight"), &[e, 128], &mut r, 0.25, 0.0);
+            add(t("attn_k.weight"), &[e, 32], &mut r, 0.25, 0.0);
+            add(t("attn_v.weight"), &[e, 32], &mut r, 0.25, 0.0);
+            add(t("attn_output.weight"), &[64, e], &mut r, 0.25, 0.0);
+            add(t("attn_q_norm.weight"), &[16], &mut r, 0.1, 1.0);
+            add(t("attn_k_norm.weight"), &[16], &mut r, 0.1, 1.0);
+        }
+        add(t("ffn_gate_inp.weight"), &[e, 8], &mut r, 0.6, 0.0);
+        add(t("ffn_gate_exps.weight"), &[e, 32, 8], &mut r, 0.25, 0.0);
+        add(t("ffn_up_exps.weight"), &[e, 32, 8], &mut r, 0.25, 0.0);
+        add(t("ffn_down_exps.weight"), &[32, e, 8], &mut r, 0.25, 0.0);
+        add(t("ffn_gate_shexp.weight"), &[e, 32], &mut r, 0.25, 0.0);
+        add(t("ffn_up_shexp.weight"), &[e, 32], &mut r, 0.25, 0.0);
+        add(t("ffn_down_shexp.weight"), &[32, e], &mut r, 0.25, 0.0);
+        add(t("ffn_gate_inp_shexp.weight"), &[e], &mut r, 0.5, 0.0);
+    }
+    write_gguf(&meta, &ts, 32)
+}
+
+/// Writes the tiny qwen4exp model to a temp file (callers delete it).
+pub fn tiny_qwen4_file(tag: &str, seed: u64) -> PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!(
+        "strata-tiny4-{tag}-{}-{seed}-{n}.gguf",
+        std::process::id()
+    ));
+    std::fs::write(&p, tiny_qwen4_bytes(seed)).unwrap();
+    p
+}
