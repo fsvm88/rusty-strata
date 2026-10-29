@@ -12,7 +12,7 @@ Updated (goal mode: spec -> tests -> code, autonomous). `scripts/ci.sh` green; s
 
 **Open (none blocked on the user):**
 - qwen4exp QSA beyond 2051 cells (S04-R060): specified but indexer tensor names/rope dims unverified and no persistent oracle (the llama.cpp fork build in scratch is gone: rebuild per tools/README.md, then dump indexer scores). Until then contexts past the dense limit are refused with a clear error (not approximated).
-- GPU kernel spike (ADR 0002), expert cache using the S08 plan, MTP draft layer (S06-R010+), sampled speculation modes.
+- GPU kernel spike (ADR 0002) (hardware telemetry for /metrics is done), expert cache using the S08 plan, MTP draft layer (S06-R010+), sampled speculation modes.
 - S17 shared-block refactor (R002), more architectures (R004), connect apps omp/pi/Hermes/OpenClaw (formats unknown: upstream checkout lacks the code), `launch` kv/parallel/mtp flags beyond `--kv`/`--lookup-draft`, S15-R005/R007 telemetry/records, S16-R007 data assets, S12 misc (R013-R019 unverified list in spec), S11 numerics tests.
 
 **Findings to remember:** qwen35moe gates delta-net with SiLU, qwen4exp with sigmoid; upstream `strata.service` on :8080 must never be restarted; Qwen3.8-35B-A3B-Distill-Q6_K.gguf in strata-eval/baseline is truncated; Swift pack (68 GB) > RAM (62 GB): first-touch paging dominates timings (64-token prefill 46.5 s, decode 0.87 tok/s).

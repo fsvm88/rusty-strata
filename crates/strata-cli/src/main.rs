@@ -1357,6 +1357,7 @@ fn serve(
             .filter(|s| *s > 0.0)
             .map(std::time::Duration::from_secs_f64);
     }
+    server_cfg.hardware_root = Some(PathBuf::from("/"));
     server_cfg.config_file = file.map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
     let app = strata_server::router(engine, server_cfg);
     let rt = tokio::runtime::Builder::new_multi_thread()

@@ -4,6 +4,7 @@ pub mod anthropic;
 pub mod cpu;
 pub mod engine;
 pub mod error;
+pub mod hardware;
 pub mod hook;
 pub mod metrics;
 pub mod openai;
@@ -66,6 +67,11 @@ pub struct ServerConfig {
     pub slot_save_path: Option<std::path::PathBuf>,
     /// The config file the `/config` endpoints edit (none: they answer 404).
     pub config_file: Option<Arc<std::sync::Mutex<strata_config::ConfigFile>>>,
+    /// Report CPU, memory and GPU readings in `/metrics`, reading files under this root (`/` on a real machine;
+    /// `None` = no hardware section, spec S15-R005).
+    pub hardware_root: Option<std::path::PathBuf>,
+    /// How often hardware is read (default one second).
+    pub hardware_every: Option<std::time::Duration>,
 }
 
 /// Config-level sampling defaults; `None` = leave the built-in default.
@@ -118,6 +124,8 @@ struct AppState {
     counter: AtomicU64,
     /// Names the server answers to (spec S12h-R003).
     host_names: std::collections::HashSet<String>,
+    /// Background hardware reader, when asked for.
+    hardware: Option<hardware::Sampler>,
 }
 
 type Shared = Arc<AppState>;
@@ -145,6 +153,14 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
             engine.max_context(),
         )),
         caps: template_caps(engine.chat_template()),
+        hardware: config.hardware_root.clone().map(|root| {
+            hardware::Sampler::start(
+                root,
+                config
+                    .hardware_every
+                    .unwrap_or(std::time::Duration::from_secs(1)),
+            )
+        }),
         engine,
         config,
         fifo: Arc::new(Mutex::new(())),
@@ -865,11 +881,13 @@ async fn metrics_endpoint(
         )
             .into_response());
     }
-    Ok(axum::Json(
-        s.metrics
-            .json(q.get("requests").is_some_and(|v| v == "all")),
-    )
-    .into_response())
+    let mut body = s
+        .metrics
+        .json(q.get("requests").is_some_and(|v| v == "all"));
+    if let Some(h) = &s.hardware {
+        body["hardware"] = h.latest();
+    }
+    Ok(axum::Json(body).into_response())
 }
 
 async fn status(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
