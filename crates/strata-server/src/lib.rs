@@ -9,6 +9,7 @@ pub mod metrics;
 pub mod openai;
 pub mod prompt;
 pub mod responses;
+pub mod security;
 pub mod stop;
 pub mod think;
 pub mod toolcall;
@@ -51,6 +52,14 @@ pub struct ServerConfig {
     pub idle_unload: Option<std::time::Duration>,
     /// End a request when the engine makes no progress for this long (`None`: wait forever).
     pub engine_silence: Option<std::time::Duration>,
+    /// Address the server listens on (decides which host names it answers to; empty = loopback).
+    pub bind_host: String,
+    /// Extra `Host` names to accept (spec S12h).
+    pub allowed_hosts: Vec<String>,
+    /// Browser origins allowed to use the API (`*` = all).
+    pub cors_origins: Vec<String>,
+    /// Origins of pages that front this server.
+    pub trusted_origins: Vec<String>,
     /// The config file the `/config` endpoints edit (none: they answer 404).
     pub config_file: Option<Arc<std::sync::Mutex<strata_config::ConfigFile>>>,
 }
@@ -103,12 +112,29 @@ struct AppState {
     /// One generation at a time (spec S12-R017).
     fifo: Arc<Mutex<()>>,
     counter: AtomicU64,
+    /// Names the server answers to (spec S12h-R003).
+    host_names: std::collections::HashSet<String>,
 }
 
 type Shared = Arc<AppState>;
 
 /// Builds the router.
 pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
+    let bind = if config.bind_host.is_empty() {
+        "127.0.0.1"
+    } else {
+        config.bind_host.as_str()
+    };
+    let pc = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|h| h.trim().to_owned());
+    let host_names = security::host_names_for(
+        bind,
+        &config.allowed_hosts,
+        &config.trusted_origins,
+        pc.as_deref(),
+        &[],
+    );
     let state = Arc::new(AppState {
         metrics: Arc::new(metrics::Metrics::new(
             engine.model_name(),
@@ -119,6 +145,7 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
         config,
         fifo: Arc::new(Mutex::new(())),
         counter: AtomicU64::new(1),
+        host_names,
     });
     if let Some(idle) = state.config.idle_unload.filter(|d| !d.is_zero()) {
         spawn_idle_unloader(Arc::downgrade(&state), idle);
@@ -138,6 +165,8 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
         .route("/v1/messages/count_tokens", post(count_tokens))
         .route("/load", post(load_model))
         .route("/unload", post(unload_model))
+        .route("/v1/load", post(load_model))
+        .route("/v1/unload", post(unload_model))
         .route("/config", get(config_view).post(config_edit))
         .route("/v1/responses", post(responses))
         .route(
@@ -147,6 +176,7 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
                 .post(no_stored_responses),
         )
         .fallback(|| async { ApiError::not_found() })
+        .layer(axum::middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
 }
 
@@ -1034,4 +1064,115 @@ async fn unload_model(State(s): State<Shared>, headers: HeaderMap) -> Result<Res
     }
     s.engine.unload();
     Ok(axum::Json(json!({"status": "unloaded"})).into_response())
+}
+
+fn forbidden(message: String) -> Response {
+    ApiError {
+        status: axum::http::StatusCode::FORBIDDEN,
+        kind: "forbidden",
+        message,
+    }
+    .into_response()
+}
+
+fn is_control(path: &str) -> bool {
+    matches!(
+        path,
+        "/load" | "/unload" | "/v1/load" | "/v1/unload" | "/config"
+    ) || path.starts_with("/slots")
+}
+
+/// Request guard (spec S12h-R006..R008): Host check, Origin and content-type rules, CORS.
+async fn guard(
+    State(s): State<Shared>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::http::{Method, StatusCode, header};
+    let h = req.headers();
+    let host = h
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let origin = h
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let ctype = h
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    let preflight_headers = h
+        .get("access-control-request-headers")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let (method, path) = (req.method().clone(), req.uri().path().to_owned());
+    let keyed = s.config.api_key.is_some();
+    let cfg = &s.config;
+    let any_host = cfg.allowed_hosts.iter().any(|x| x == "*");
+    if !keyed && !security::host_allowed(host.as_deref(), &s.host_names, any_host) {
+        return forbidden(format!(
+            "The Host header {:?} is not a name this server answers to (protection against DNS rebinding). \
+             List it in allowed_hosts, or set an api_key (requests with a key skip this check).",
+            host.unwrap_or_default()
+        ));
+    }
+    let origins: Vec<String> = cfg
+        .cors_origins
+        .iter()
+        .chain(&cfg.trusted_origins)
+        .cloned()
+        .collect();
+    let cors_listed = origin.as_deref().is_some_and(|o| {
+        cfg.cors_origins
+            .iter()
+            .any(|c| c == "*" || c == o.trim_end_matches('/'))
+    });
+    if method == Method::OPTIONS && path.starts_with("/v1/") {
+        let mut b = Response::builder().status(StatusCode::NO_CONTENT);
+        if let (true, Some(o)) = (cors_listed, origin.as_deref()) {
+            b = b
+                .header("access-control-allow-origin", o)
+                .header("vary", "Origin")
+                .header("access-control-allow-methods", "GET, POST, OPTIONS")
+                .header(
+                    "access-control-allow-headers",
+                    preflight_headers.unwrap_or_else(|| {
+                        "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta".into()
+                    }),
+                )
+                .header("access-control-max-age", "600");
+        }
+        return b.body(axum::body::Body::empty()).unwrap_or_default();
+    }
+    let control = method == Method::POST && is_control(&path);
+    let api = method == Method::POST && path.starts_with("/v1/") && !control;
+    if (control || api)
+        && !keyed
+        && let Some(o) = origin.as_deref()
+        && !security::origin_allowed(o, host.as_deref(), &s.host_names, &origins)
+    {
+        return forbidden(format!(
+            "Pages from {o:?} may not use this server without an API key. Set an api_key, or list the origin in cors_origins."
+        ));
+    }
+    let json_needed = control || (api && !keyed && origin.is_some());
+    if json_needed && !ctype.starts_with("application/json") {
+        return ApiError {
+            status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            kind: "invalid_request_error",
+            message: "send the request body as application/json".into(),
+        }
+        .into_response();
+    }
+    let mut res = next.run(req).await;
+    if let (true, Some(o), true) = (cors_listed, origin.as_deref(), path.starts_with("/v1/"))
+        && let Ok(v) = o.parse()
+    {
+        res.headers_mut().insert("access-control-allow-origin", v);
+        res.headers_mut()
+            .insert("vary", axum::http::HeaderValue::from_static("Origin"));
+    }
+    res
 }

@@ -843,6 +843,7 @@ fn serve(
     }
     let mut server_cfg = strata_server::ServerConfig {
         api_key,
+        bind_host: host.to_owned(),
         engine_silence: Some(std::time::Duration::from_secs(300)),
         ..strata_server::ServerConfig::default()
     };
@@ -859,6 +860,13 @@ fn serve(
         };
         server_cfg.aliases.clone_from(&c.model.aliases);
         server_cfg.fit_max_tokens = c.reasoning.fit_max_tokens;
+        server_cfg.allowed_hosts =
+            strata_server::security::allowed_hosts_of(&c.server.allowed_hosts, "")
+                .map_err(CliError::Usage)?;
+        server_cfg.cors_origins.clone_from(&c.server.cors_origins);
+        server_cfg
+            .trusted_origins
+            .clone_from(&c.server.trusted_origins);
         if let Some(secs) = c.lifecycle.engine_silence_s {
             server_cfg.engine_silence =
                 (secs > 0.0).then(|| std::time::Duration::from_secs_f64(secs));
