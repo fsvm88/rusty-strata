@@ -147,7 +147,7 @@ fn rolling_back_and_replaying_equals_sequential_processing() {
 use std::cell::Cell;
 use strata_engine::model::{ModelError, SeqState};
 use strata_engine::sampler::SamplerParams;
-use strata_engine::speculate::{DecodeParams, Decoder, Ending, decode};
+use strata_engine::speculate::{DecodeParams, Decoder, Drafter, Ending, decode};
 
 struct Run<'a, 'm> {
     model: &'a Qwen35Moe<'m>,
@@ -193,6 +193,7 @@ fn run(
     let mut out = Vec::new();
     let (n, ending) = decode(
         &mut d,
+        &mut LookupDrafter::new(max_draft),
         prompt,
         logits,
         &DecodeParams {
@@ -323,6 +324,7 @@ fn run_fake(
     let mut out = Vec::new();
     let (_, ending) = decode(
         &mut d,
+        &mut LookupDrafter::new(max_draft),
         prompt,
         logits,
         &DecodeParams {
@@ -417,6 +419,7 @@ fn cancellation_is_honoured_between_windows() {
     let mut out = Vec::new();
     let (n, ending) = decode(
         &mut d,
+        &mut LookupDrafter::new(5),
         &prompt,
         logits,
         &DecodeParams {
@@ -438,4 +441,131 @@ fn cancellation_is_honoured_between_windows() {
         (10..=16).contains(&n),
         "stopped within one window of the request: {n}"
     );
+}
+
+/// A drafter scripted by a closure over the tokens generated so far and the proposal budget. It records every
+/// committed token and every window's (proposed, accepted) pair, so the test can check the drafter contract too.
+struct ScriptedDrafter<'a> {
+    prompt_len: usize,
+    seen: Vec<u32>,
+    script: &'a dyn Fn(&[u32], usize) -> Vec<u32>,
+    proposed: usize,
+    rounds: Vec<(usize, usize)>,
+}
+
+impl Drafter for ScriptedDrafter<'_> {
+    fn observe(&mut self, token: u32) {
+        self.seen.push(token);
+    }
+    fn propose(&mut self, max_draft: usize) -> Vec<u32> {
+        let mut d = (self.script)(&self.seen[self.prompt_len..], max_draft);
+        d.truncate(max_draft);
+        self.proposed = d.len();
+        d
+    }
+    fn on_round(&mut self, accepted: usize, committed: &[u32]) {
+        assert_eq!(committed.len(), accepted, "committed = the kept drafts");
+        assert!(accepted <= self.proposed);
+        self.rounds.push((self.proposed, accepted));
+    }
+}
+
+/// The plain-decoding output's tokens after `done` generated so far, at most `max` of them.
+fn future<'p>(plain: &'p [u32], done: &[u32], max: usize) -> &'p [u32] {
+    let from = done.len().min(plain.len());
+    &plain[from..plain.len().min(from + max)]
+}
+
+// covers S06-R001
+// covers S06-R002
+#[test]
+fn any_drafter_leaves_greedy_and_seeded_output_unchanged() {
+    let prompt = [3u32, 9, 14, 2, 9, 14, 2, 9];
+    let greedy = SamplerParams {
+        temperature: 0.0,
+        ..SamplerParams::default()
+    };
+    let sampled = SamplerParams {
+        temperature: 0.8,
+        top_k: 8,
+        top_p: 0.95,
+        seed: 5,
+        ..SamplerParams::default()
+    };
+    for params in [greedy, sampled] {
+        let (plain, _, _, _) = run_fake(&prompt, &params, &[], 40, 0);
+        assert_eq!(plain.len(), 40);
+
+        // (a) the exact continuation of the plain output: every draft is the sampler's pick, so all are kept
+        let exact = |done: &[u32], max: usize| future(&plain, done, max).to_vec();
+        // (b) always wrong: each draft is the plain token plus one, so the first draft of every window is rejected
+        let wrong = |done: &[u32], max: usize| {
+            future(&plain, done, max)
+                .iter()
+                .map(|&t| (t + 1) % V as u32)
+                .collect()
+        };
+
+        for (name, script) in [
+            ("exact", &exact as &dyn Fn(&[u32], usize) -> Vec<u32>),
+            ("wrong", &wrong),
+        ] {
+            for max_draft in [1, 4, 8] {
+                let windows = Cell::new(0);
+                let rollbacks = Cell::new(0);
+                let mut d = Fake {
+                    seen: Vec::new(),
+                    windows: &windows,
+                    rollbacks: &rollbacks,
+                };
+                let logits = d.feed(&prompt).unwrap();
+                let mut drafter = ScriptedDrafter {
+                    prompt_len: prompt.len(),
+                    seen: Vec::new(),
+                    script,
+                    proposed: 0,
+                    rounds: Vec::new(),
+                };
+                let mut out = Vec::new();
+                let (n, ending) = decode(
+                    &mut d,
+                    &mut drafter,
+                    &prompt,
+                    logits,
+                    &DecodeParams {
+                        sampling: &params,
+                        stop: &[],
+                        max_new: 40,
+                        max_draft,
+                    },
+                    &|| false,
+                    &mut |t| out.push(t),
+                )
+                .unwrap();
+                assert_eq!(out, plain, "{name} drafts, {params:?}, draft {max_draft}");
+                assert_eq!((n, ending), (40, Ending::Length));
+                // the drafter saw the prompt and every committed token, once each, in order
+                let mut expected = prompt.to_vec();
+                expected.extend(&out);
+                assert_eq!(drafter.seen, expected, "{name}: observe contract");
+                assert!(!drafter.rounds.is_empty(), "{name}: windows happened");
+                if name == "exact" {
+                    assert!(
+                        drafter.rounds.iter().any(|&(p, a)| p > 0 && a == p),
+                        "exact drafts were kept whole at least once"
+                    );
+                } else {
+                    assert!(
+                        drafter.rounds.iter().all(|&(_, a)| a == 0),
+                        "wrong drafts were never kept"
+                    );
+                    assert_eq!(
+                        rollbacks.get(),
+                        drafter.rounds.len(),
+                        "each rejected window rolled back"
+                    );
+                }
+            }
+        }
+    }
 }

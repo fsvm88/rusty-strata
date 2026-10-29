@@ -59,11 +59,16 @@ impl LookupDrafter {
         self.history.is_empty()
     }
 
-    /// The continuation of the most recent earlier occurrence of the last three tokens (empty when there is none).
+    /// The continuation of the most recent earlier occurrence of the last three tokens, at most the `max_draft` given
+    /// at construction (empty when there is none).
     #[must_use]
     pub fn draft(&self) -> Vec<u32> {
+        self.draft_upto(self.max_draft)
+    }
+
+    fn draft_upto(&self, max: usize) -> Vec<u32> {
         let n = self.history.len();
-        if n < MIN_MATCH || self.max_draft == 0 {
+        if n < MIN_MATCH || max == 0 {
             return Vec::new();
         }
         let key = [
@@ -72,9 +77,45 @@ impl LookupDrafter {
             self.history[n - 1],
         ];
         match self.next_after.get(&key) {
-            Some(&at) => self.history[at..n.min(at + self.max_draft)].to_vec(),
+            Some(&at) => self.history[at..n.min(at + max)].to_vec(),
             None => Vec::new(),
         }
+    }
+}
+
+impl Drafter for LookupDrafter {
+    fn observe(&mut self, token: u32) {
+        self.push(token);
+    }
+
+    fn propose(&mut self, max_draft: usize) -> Vec<u32> {
+        self.draft_upto(max_draft)
+    }
+}
+
+/// A source of draft tokens for [`decode`] (spec S06-R008/R016).
+///
+/// When `max_draft` is 0 the decode loop never calls any method of the drafter (plain decoding). Otherwise it calls,
+/// in order: [`observe`](Drafter::observe) for every prompt token before the first step and for every token it commits
+/// afterwards (including the sampled token that starts each round); [`propose`](Drafter::propose) at most once per
+/// step; and, after each verify window, [`on_round`](Drafter::on_round).
+/// A drafter sees only committed tokens, never the drafts it proposed, so any proposal is safe: the decode loop keeps
+/// a draft only when the sampler picks exactly that token (S06-R001/R002). Drafts cost time, never output.
+pub trait Drafter {
+    /// Appends one committed token of context. The decode loop calls this exactly once per token, in order.
+    fn observe(&mut self, token: u32);
+
+    /// Proposes up to `max_draft` tokens that may follow the current context. An empty vector means no draft for
+    /// this step. The drafter must not treat the proposal as committed; the decode loop reports the outcome through
+    /// [`on_round`](Drafter::on_round) and [`observe`](Drafter::observe).
+    fn propose(&mut self, max_draft: usize) -> Vec<u32>;
+
+    /// Called after each verify window, once the accepted prefix is known. `accepted` is how many of the proposed
+    /// drafts were kept; `committed` holds those kept tokens, which the drafter has already seen through
+    /// [`observe`](Drafter::observe). A stateful drafter (for example one with its own cache) rolls back its
+    /// speculative state here: it must not observe the committed tokens a second time. Not called for plain steps.
+    fn on_round(&mut self, accepted: usize, committed: &[u32]) {
+        let _ = (accepted, committed);
     }
 }
 
@@ -133,14 +174,19 @@ pub struct DecodeParams<'a> {
 }
 
 /// Generates up to `max_new` tokens after `prompt` (whose last logits are `logits`), calling `on_token` for each.
-/// With `max_draft > 0` prompt-lookup drafts are verified in one pass per step. The tokens emitted are the same
-/// with or without drafts (spec S06-R001/R002): a draft is kept only when the sampler, given the same logits,
-/// history and draw counter as plain decoding, picks exactly it. Returns the tokens emitted and why it ended.
+/// With `max_draft > 0` the drafts that `drafter` proposes are verified in one pass per step. The tokens emitted are
+/// the same with or without drafts, whatever the drafter proposes (spec S06-R001/R002/R016): a draft is kept only when
+/// the sampler, given the same logits, history and draw counter as plain decoding, picks exactly it. Returns the
+/// tokens emitted and why it ended.
+///
+/// `drafter` must be fresh (no context yet). With `max_draft > 0` this function feeds it the prompt through
+/// [`Drafter::observe`]; with 0 it is not called at all.
 ///
 /// # Errors
 /// [`DecodeError`].
 pub fn decode<D: Decoder>(
     d: &mut D,
+    drafter: &mut dyn Drafter,
     prompt: &[u32],
     mut logits: Vec<f32>,
     p: &DecodeParams<'_>,
@@ -149,11 +195,13 @@ pub fn decode<D: Decoder>(
 ) -> Result<(usize, Ending), DecodeError> {
     use crate::sampler::sample_token;
     let mut history: Vec<i32> = prompt.iter().map(|&i| i as i32).collect();
-    let mut drafter = (p.max_draft > 0).then(|| {
-        let mut dr = LookupDrafter::new(p.max_draft);
-        dr.extend(prompt);
-        dr
-    });
+    // with `max_draft` 0 the drafter is never used, so it is not fed either (plain decoding does no drafter work)
+    let drafting = p.max_draft > 0;
+    if drafting {
+        for &t in prompt {
+            drafter.observe(t);
+        }
+    }
     let mut produced = 0;
     while produced < p.max_new {
         if cancelled() {
@@ -166,16 +214,17 @@ pub fn decode<D: Decoder>(
         on_token(next);
         produced += 1;
         history.push(next as i32);
-        if let Some(dr) = &mut drafter {
-            dr.push(next);
+        if drafting {
+            drafter.observe(next);
         }
         if produced >= p.max_new {
             break;
         }
-        let mut drafts = drafter
-            .as_ref()
-            .map(LookupDrafter::draft)
-            .unwrap_or_default();
+        let mut drafts = if drafting {
+            drafter.propose(p.max_draft)
+        } else {
+            Vec::new()
+        };
         drafts.truncate(p.max_new - produced);
         if drafts.is_empty() {
             logits = d.feed(&[next])?;
@@ -197,11 +246,12 @@ pub fn decode<D: Decoder>(
             on_token(pick);
             produced += 1;
             history.push(pick as i32);
-            if let Some(dr) = &mut drafter {
-                dr.push(pick);
+            if drafting {
+                drafter.observe(pick);
             }
             kept += 1;
         }
+        drafter.on_round(kept, &drafts[..kept]);
         if kept == drafts.len() {
             logits = rows[kept * nv..(kept + 1) * nv].to_vec();
         } else if produced < p.max_new {

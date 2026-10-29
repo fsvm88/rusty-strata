@@ -5,7 +5,7 @@
 
 use strata_engine::model::ModelError;
 use strata_engine::sampler::SamplerParams;
-use strata_engine::speculate::{DecodeParams, Decoder, Ending, decode};
+use strata_engine::speculate::{DecodeParams, Decoder, Ending, LookupDrafter, decode};
 
 const VOCAB: u32 = 40;
 
@@ -102,7 +102,17 @@ fn run(
         max_new,
         max_draft,
     };
-    let (n, end) = decode(&mut d, prompt, logits, &p, &|| false, &mut |t| out.push(t)).unwrap();
+    let mut drafter = LookupDrafter::new(max_draft);
+    let (n, end) = decode(
+        &mut d,
+        &mut drafter,
+        prompt,
+        logits,
+        &p,
+        &|| false,
+        &mut |t| out.push(t),
+    )
+    .unwrap();
     assert_eq!(n, out.len());
     (out, end, d.events)
 }

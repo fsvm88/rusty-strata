@@ -11,7 +11,7 @@ use strata_engine::model4::{Qwen4Exp, SeqState4};
 use strata_engine::prefix_cache::PrefixCache;
 use strata_engine::sampler::SamplerParams;
 use strata_engine::slotfile::Slot;
-use strata_engine::speculate::{DecodeError, DecodeParams, Decoder, Ending, decode};
+use strata_engine::speculate::{DecodeError, DecodeParams, Decoder, Ending, LookupDrafter, decode};
 use strata_gguf::{GgufError, GgufSet};
 use strata_template::{ChatTemplate, TemplateError};
 use strata_tok::{TokError, Tokenizer};
@@ -512,6 +512,8 @@ impl Engine for CpuEngine {
         };
         let (produced, ending) = decode(
             &mut Run { model, st: &mut st },
+            // prompt lookup is the default drafter (S06-R030); `spec_draft` 0 means plain decoding
+            &mut LookupDrafter::new(self.spec_draft),
             &req.ids,
             logits,
             &params,
