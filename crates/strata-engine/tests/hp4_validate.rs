@@ -13,6 +13,8 @@ fn good() -> Hp4 {
         head_dim: 16,
         n_expert: 8,
         n_expert_used: 2,
+        n_ff_exp: 16,
+        n_ff_shexp: 16,
         rope_base: 1e6,
         n_rot: 8,
         eps: 1e-6,

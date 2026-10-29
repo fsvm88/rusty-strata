@@ -47,6 +47,10 @@ pub enum ModelError {
     /// A chunk with no tokens.
     #[error("cannot run an empty chunk")]
     EmptyBatch,
+    /// The MTP draft layer was given a file of another architecture, or a cell was requested out of order
+    /// (spec S06-R010, R014).
+    #[error("MTP draft layer: {0}")]
+    Mtp(String),
     /// A NaN or infinity appeared in the activations (spec S11-R012): the weights or the input are broken.
     #[error(
         "non-finite value in the {what} of layer {layer}; the model produced garbage and the request was stopped"

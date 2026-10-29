@@ -117,6 +117,10 @@ pub struct Hp4 {
     pub n_expert: usize,
     /// Experts used per token.
     pub n_expert_used: usize,
+    /// Width of one routed expert (`expert_feed_forward_length`).
+    pub n_ff_exp: usize,
+    /// Width of the shared expert (`expert_shared_feed_forward_length`).
+    pub n_ff_shexp: usize,
     /// RoPE base.
     pub rope_base: f32,
     /// Rotated dimensions per head.
@@ -144,11 +148,13 @@ pub struct Hp4 {
     pub ple: Option<PleHp>,
 }
 
-struct Hc<'a> {
-    norm: Vec<f32>,
-    down: Matrix<'a>,
-    up: Matrix<'a>,
-    inject: Option<Matrix<'a>>,
+/// One hyper-connection block (spec S04-R010/R011): norm gamma `[H*E]`, bottleneck `down`/`up`, and the optional
+/// per-stream `inject`. Shared with the MTP draft layer (S06).
+pub(crate) struct Hc<'a> {
+    pub(crate) norm: Vec<f32>,
+    pub(crate) down: Matrix<'a>,
+    pub(crate) up: Matrix<'a>,
+    pub(crate) inject: Option<Matrix<'a>>,
 }
 
 enum Mixer<'a> {
@@ -209,10 +215,10 @@ pub struct SeqState4 {
 pub struct Qwen4Exp<'a> {
     /// Hyperparameters.
     pub hp: Hp4,
-    tok_embd: Matrix<'a>,
+    pub(crate) tok_embd: Matrix<'a>,
     ple_table: Option<Matrix<'a>>,
     head: Hc<'a>,
-    output: Matrix<'a>,
+    pub(crate) output: Matrix<'a>,
     layers: Vec<Layer<'a>>,
 }
 
@@ -339,6 +345,8 @@ impl<'a> Qwen4Exp<'a> {
         let tok = set
             .tensor_info("token_embd.weight")
             .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
+        let n_ff_exp = key_u(set, &p("expert_feed_forward_length"))?;
+        let n_ff_shexp = key_u(set, &p("expert_shared_feed_forward_length"))?;
         let mut hp = Hp4 {
             n_layer,
             n_embd,
@@ -347,6 +355,8 @@ impl<'a> Qwen4Exp<'a> {
             head_dim: key_u(set, &p("attention.key_length"))?,
             n_expert: key_u(set, &p("expert_count"))?,
             n_expert_used: key_u(set, &p("expert_used_count"))?,
+            n_ff_exp,
+            n_ff_shexp,
             rope_base: key_f(set, &p("rope.freq_base"))?,
             n_rot: key_u(set, &p("rope.dimension_count"))?,
             eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
@@ -361,8 +371,6 @@ impl<'a> Qwen4Exp<'a> {
             ple,
         };
         hp.validate()?;
-        let n_ff_exp = key_u(set, &p("expert_feed_forward_length"))?;
-        let n_ff_shexp = key_u(set, &p("expert_shared_feed_forward_length"))?;
         let tok_embd = matrix(set, "token_embd.weight", n_embd, hp.n_vocab)?;
         let output = if set.tensor_info("output.weight").is_some() {
             matrix(set, "output.weight", n_embd, hp.n_vocab)?
@@ -569,7 +577,7 @@ impl<'a> Qwen4Exp<'a> {
     }
 
     /// Hyper-connection read: returns `(mixed [E], inject [H], normed stack [H*E])`.
-    fn hc_mix(&self, w: &Hc, res: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    pub(crate) fn hc_mix(&self, w: &Hc, res: &[f32]) -> (Vec<f32>, Vec<f32>) {
         let (e, h) = (self.hp.n_embd, self.hp.hc);
         let mut xn = vec![0f32; h * e];
         for c in 0..h {
@@ -606,7 +614,7 @@ impl<'a> Qwen4Exp<'a> {
     }
 
     /// Hyper-connection write: adds `block_out` to every stream, weighted per stream by `2 * sigmoid(inject / H)`.
-    fn hc_combine(&self, res: &mut [f32], block_out: &[f32], inject: &[f32]) {
+    pub(crate) fn hc_combine(&self, res: &mut [f32], block_out: &[f32], inject: &[f32]) {
         let (e, h) = (self.hp.n_embd, self.hp.hc);
         let inv = 1.0 / h as f32;
         for c in 0..h {

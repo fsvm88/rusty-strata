@@ -447,3 +447,235 @@ pub fn tiny_qwen4_qsa_bytes(seed: u64) -> Vec<u8> {
         ],
     )
 }
+
+/// Options of the synthetic MTP draft file (see [`tiny_mtp_bytes`]). The default is the valid file.
+#[derive(Clone)]
+pub struct MtpFixture {
+    /// `general.architecture` (the valid value is `qwen4exp-mtp`).
+    pub arch: &'static str,
+    /// Every F32 norm is written as zero (the effective gamma is then `1 + 0 = 1`, S06-R011).
+    pub zero_norms: bool,
+    /// Whether the three indexer tensors are written (the draft never reads them, S06-R010).
+    pub indexer: bool,
+    /// A tensor to leave out of the file.
+    pub omit: Option<&'static str>,
+    /// A tensor to write with other dims (same element count not required).
+    pub reshape: Option<(&'static str, Vec<u64>)>,
+}
+
+impl Default for MtpFixture {
+    fn default() -> Self {
+        Self {
+            arch: "qwen4exp-mtp",
+            zero_norms: false,
+            indexer: true,
+            omit: None,
+            reshape: None,
+        }
+    }
+}
+
+/// One tensor of the draft file: name, dims (innermost first), whether it is an RMS gamma, and the random scale.
+type Spec = (String, Vec<u64>, bool, f32);
+
+fn spec(name: &str, dims: Vec<u64>, norm: bool, scale: f32) -> Spec {
+    (name.to_owned(), dims, norm, scale)
+}
+
+/// The tensors of one hyper-connection block under `prefix` (S06-R013).
+fn hyper_specs(prefix: &str, dh: u64, rank: u64, hc: u64, inject: bool) -> Vec<Spec> {
+    let mut v = vec![
+        spec(&format!("{prefix}.hc_norm.weight"), vec![dh], true, 0.3),
+        spec(
+            &format!("{prefix}.input_mix_weight_down.weight"),
+            vec![dh, rank],
+            false,
+            0.2,
+        ),
+        spec(
+            &format!("{prefix}.input_mix_weight_up.weight"),
+            vec![rank, dh],
+            false,
+            0.2,
+        ),
+    ];
+    if inject {
+        v.push(spec(
+            &format!("{prefix}.block_inject_weight.weight"),
+            vec![dh, hc],
+            false,
+            0.2,
+        ));
+    }
+    v
+}
+
+/// A tiny `qwen4exp-mtp` draft file for the tiny qwen4exp model of [`tiny_qwen4_bytes`] (same `Hp4`: E=64, HC=2,
+/// HCR=8, NH=4, HD=16, NKV=2, NE=8, K=2, FF=32, V=96). All tensors are F32 (Q2_0 blocks are 64 values, which does
+/// not fit FF=32; the real file is Q2_0/BF16 and is checked by the ignored real-file test). Norms are written raw,
+/// centred on zero, so the `1 + w` fold of S06-R011 is exercised.
+pub fn tiny_mtp_bytes(seed: u64, fx: &MtpFixture) -> Vec<u8> {
+    let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let (e, dh, rank, hc) = (E as u64, 2 * E as u64, 8u64, 2u64);
+    let (hd, nh, nkv, ne, ff) = (16u64, 4u64, 2u64, 8u64, 32u64);
+    let meta = vec![
+        (
+            "general.architecture".to_owned(),
+            Value::Str(fx.arch.into()),
+        ),
+        (
+            "strata.mtp.source".to_owned(),
+            Value::Str("synthetic test fixture".into()),
+        ),
+    ];
+    let mut list: Vec<Spec> = vec![
+        spec("mtp.fc_embedding.weight", vec![e, e], false, 0.25),
+        spec("mtp.fc_hidden.weight", vec![e, e], false, 0.25),
+        spec("mtp.pre_fc_norm_embedding.weight", vec![e], true, 0.3),
+        spec("mtp.pre_fc_norm_hidden.weight", vec![dh], true, 0.3),
+    ];
+    list.extend(hyper_specs(
+        "mtp.hyper_connection_mixer",
+        dh,
+        rank,
+        hc,
+        false,
+    ));
+    list.extend(hyper_specs(
+        "mtp.layers.0.attn_hyper_connection",
+        dh,
+        rank,
+        hc,
+        true,
+    ));
+    list.extend(hyper_specs(
+        "mtp.layers.0.mlp_hyper_connection",
+        dh,
+        rank,
+        hc,
+        true,
+    ));
+    let l = "mtp.layers.0";
+    list.extend([
+        spec(
+            &format!("{l}.self_attn.q_proj.weight"),
+            vec![e, 2 * hd * nh],
+            false,
+            0.25,
+        ),
+        spec(
+            &format!("{l}.self_attn.k_proj.weight"),
+            vec![e, hd * nkv],
+            false,
+            0.25,
+        ),
+        spec(
+            &format!("{l}.self_attn.v_proj.weight"),
+            vec![e, hd * nkv],
+            false,
+            0.25,
+        ),
+        spec(
+            &format!("{l}.self_attn.o_proj.weight"),
+            vec![hd * nh, e],
+            false,
+            0.25,
+        ),
+        spec(&format!("{l}.self_attn.q_norm.weight"), vec![hd], true, 0.3),
+        spec(&format!("{l}.self_attn.k_norm.weight"), vec![hd], true, 0.3),
+        spec(&format!("{l}.mlp.gate.weight"), vec![e, ne], false, 0.6),
+        spec(
+            &format!("{l}.mlp.experts.gate_up_proj"),
+            vec![e, 2 * ff, ne],
+            false,
+            0.25,
+        ),
+        spec(
+            &format!("{l}.mlp.experts.down_proj"),
+            vec![ff, e, ne],
+            false,
+            0.25,
+        ),
+        spec(
+            &format!("{l}.mlp.shared_expert.gate_proj.weight"),
+            vec![e, ff],
+            false,
+            0.25,
+        ),
+        spec(
+            &format!("{l}.mlp.shared_expert.up_proj.weight"),
+            vec![e, ff],
+            false,
+            0.25,
+        ),
+        spec(
+            &format!("{l}.mlp.shared_expert.down_proj.weight"),
+            vec![ff, e],
+            false,
+            0.25,
+        ),
+        spec(
+            &format!("{l}.mlp.shared_expert_gate.weight"),
+            vec![e, 1],
+            false,
+            0.5,
+        ),
+    ]);
+    if fx.indexer {
+        list.extend([
+            spec(
+                &format!("{l}.self_attn.indexer.index_qk_proj.weight"),
+                vec![e, 20],
+                false,
+                0.3,
+            ),
+            spec(
+                &format!("{l}.self_attn.indexer.q_layernorm.weight"),
+                vec![8],
+                true,
+                0.3,
+            ),
+            spec(
+                &format!("{l}.self_attn.indexer.k_layernorm.weight"),
+                vec![8],
+                true,
+                0.3,
+            ),
+        ]);
+    }
+    let mut ts: Vec<TensorSpec> = Vec::new();
+    for (name, dims, norm, scale) in list {
+        if fx.omit == Some(name.as_str()) {
+            continue;
+        }
+        let dims = match &fx.reshape {
+            Some((n, d)) if *n == name.as_str() => d.clone(),
+            _ => dims,
+        };
+        let n: usize = dims.iter().product::<u64>() as usize;
+        let data = if norm && fx.zero_norms {
+            vec![0u8; 4 * n]
+        } else {
+            f32_bytes(&mut r, n, scale, 0.0)
+        };
+        ts.push(TensorSpec {
+            name,
+            dims,
+            ty: GgmlType::F32,
+            data,
+        });
+    }
+    write_gguf(&meta, &ts, 32)
+}
+
+/// Writes the draft file for [`tiny_mtp_bytes`] to a temp file (callers delete it).
+pub fn tiny_mtp_file(tag: &str, seed: u64, fx: &MtpFixture) -> PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!(
+        "strata-tinymtp-{tag}-{}-{seed}-{n}.gguf",
+        std::process::id()
+    ));
+    std::fs::write(&p, tiny_mtp_bytes(seed, fx)).unwrap();
+    p
+}

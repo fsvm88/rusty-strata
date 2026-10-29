@@ -9,6 +9,7 @@ pub mod linear;
 pub mod model;
 pub mod model4;
 pub mod moe;
+pub mod mtp;
 pub mod ops;
 pub mod prefix_cache;
 pub mod qsa;
