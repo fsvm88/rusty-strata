@@ -98,6 +98,18 @@ Input `cur [E,T]` (the HC-mixed vector).
 `track(i)`: `sector = i % 32` (sect_dims = 11+11+10+0 = 32); if `sector%3==1 && sector < 3*11` -> **h**; elif `sector%3==2 && sector < 3*10` -> **w**; elif `sector%3==0 && sector < 3*11` -> **t**; else the 4th ("extra") position. For pairs 0..31 this reduces to `i % 3` (t,h,w repeating) as stated in `mrope.hpp`. Text has `P_t=P_h=P_w=pos`. Image tokens: `t=p, h=p+y, w=p+x`; text after an image continues at `p+max(nx,ny)` (vision is out of scope, S18).
 `cos/sin` computed in f32 (`rope_yarn` with ext_factor 0 reduces to `cos(theta*freq_scale)`). Strata's CUDA path may use a float64-built table instead (`STRATA_ROPE_TABLE`); S11.
 
+> **Status: finding, not fixed (engine differs from llama.cpp for some section layouts).** The engine treats
+> all four position tracks as equal and ignores `rope.dimension_sections`. llama.cpp's text path feeds **0** on the 4th
+> track (`llm_graph_input_pos::set_input`, `src/llama-graph.cpp`), and `ggml_mrope_cache_init` (`ggml/src/ggml-cpu/ops.cpp`)
+> rotates a pair whose sector is outside the t/h/w ranges with that track, so that pair stays unrotated. The spec text above
+> does not say what the 4th track holds for text. For the real Swift and Qwen3.6 layouts (`11,11,10,0`) no pair maps there,
+> so the engine agrees by construction; this is not measured on a real file here. A synthetic file with sections `1,1,1,1`
+> differs from llama.cpp by 1.58e-3 absolute (qwen35moe, 418 logits over 9 positions) and 4.3e-4 (qwen4exp, 114 logits);
+> with sections `2,1,1,0` the same generator agrees to 3.1e-5 and 1.9e-6 (`tests/qwen35moe_synth_oracle.rs`,
+> `tests/qwen4exp_synth_oracle.rs`; the `1,1,1,1` reproductions are `#[ignore]`d). Which side is wrong: llama.cpp defines
+> the GGUF semantics, so the engine is wrong for such layouts. The fix is in the engine (read the sections; for text use
+> angle 0 on pairs whose sector is the 4th track); not made here.
+
 ### Linear-attention (gated DeltaNet) layer (36 of 48) (**S04-R030**)
 Persistent state per sequence per layer: `conv_state [3, conv_dim]` (last `conv_kernel-1` inputs) and `S [dv, dv, Hv]` (f32).
 ```

@@ -427,24 +427,29 @@ pub fn tiny_qwen4_file(tag: &str, seed: u64) -> PathBuf {
 
 /// A tiny qwen4exp model with a per-layer-embedding block on layer 1.
 pub fn tiny_qwen4_ple_bytes(seed: u64) -> Vec<u8> {
+    tiny_qwen4_ple_with(seed, &[])
+}
+
+/// As [`tiny_qwen4_ple_bytes`], with `extra` metadata keys added or replacing the PLE and default keys (same rules as
+/// [`tiny_qwen4_with`]).
+pub fn tiny_qwen4_ple_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
     let u = |v: &[u64]| Value::Array(v.iter().map(|x| Value::U64(*x)).collect());
-    tiny_qwen4_with(
-        seed,
-        &[
-            ("ple.layers", Value::Array(vec![Value::U32(1)])),
-            ("ple.ngram_size", Value::U32(3)),
-            ("ple.heads_per_ngram", Value::U32(2)),
-            ("ple.conv_kernel", Value::U32(3)),
-            ("ple.eos_token_id", Value::U32(2)),
-            ("embedding_length_per_layer_input", Value::U32(16)),
-            (
-                "ple.layer_multipliers",
-                u(&[1_000_003, 998_244_353, 19_260_817]),
-            ),
-            ("ple.head_offsets", u(&[0, 100, 200, 300])),
-            ("ple.head_vocab_sizes", u(&[97, 89, 83, 79])),
-        ],
-    )
+    let mut all: Vec<(&str, Value)> = vec![
+        ("ple.layers", Value::Array(vec![Value::U32(1)])),
+        ("ple.ngram_size", Value::U32(3)),
+        ("ple.heads_per_ngram", Value::U32(2)),
+        ("ple.conv_kernel", Value::U32(3)),
+        ("ple.eos_token_id", Value::U32(2)),
+        ("embedding_length_per_layer_input", Value::U32(16)),
+        (
+            "ple.layer_multipliers",
+            u(&[1_000_003, 998_244_353, 19_260_817]),
+        ),
+        ("ple.head_offsets", u(&[0, 100, 200, 300])),
+        ("ple.head_vocab_sizes", u(&[97, 89, 83, 79])),
+    ];
+    all.extend(extra.iter().cloned());
+    tiny_qwen4_with(seed, &all)
 }
 
 /// A tiny qwen4exp model whose last layer is a sparse (QSA) attention layer: 2 indexer heads of 16, blocks of 4

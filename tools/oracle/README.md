@@ -4,7 +4,9 @@ What is here:
 - `oracle_qwen3moe.c`: a small C program that loads a GGUF with `libllama` and prints the logits after each input token.
   Fixed settings: CPU only, one thread, F32 K/V cache, flash attention off, one batch, context 64. MIT attribution is in
   the file header (llama.cpp, Copyright (c) 2023-2026 The ggml authors).
-- The committed output it produced: `testdata/oracle/qwen3moe_synth_f32.txt` (provenance header, 9 positions x 96 logits).
+- The committed outputs it produced: `testdata/oracle/qwen3moe_synth_f32.txt`, and (section 3) the qwen35moe and qwen4exp
+  synthetic fixtures `testdata/oracle/qwen35moe_synth_f32.txt`, `qwen4exp_synth_f32.txt`, `qwen4exp_ple_synth_f32.txt`
+  (provenance header, 9 positions x 96 logits each), plus two `*_sections1111_f32.txt` reproductions of a known finding.
 - The other `*.c`, `*.py` and `dump_tensors.cpp` files in this directory are older oracle or fixture generators with their
   own header comments; they are not covered here.
 
@@ -53,6 +55,43 @@ Then write `testdata/oracle/qwen3moe_synth_f32.txt` as the existing header (the 
 
 Check with `cargo test -p strata-engine --test qwen3moe_oracle`. The test fails with "the synthetic qwen3moe GGUF changed"
 when the generator's bytes no longer match the header hash; regenerate, do not edit the hash by hand.
+
+## 3. Regenerate the qwen35moe and qwen4exp fixtures
+
+The same harness (`oracle_qwen3moe.c` loads any GGUF) is used. Each GGUF comes from a writer test; run them with
+`--exact` so the name filter does not pick up its neighbours. Replace `OUT` with a path in `$SCRATCH`:
+
+| fixture (`testdata/oracle/`) | writer (`--test`, `--exact`) | env var | sections |
+|---|---|---|---|
+| `qwen35moe_synth_f32.txt` | `qwen35moe_synth_oracle write_oracle_gguf` | `STRATA_ORACLE_GGUF_OUT` | `2,1,1,0` |
+| `qwen35moe_synth_sections1111_f32.txt` | `qwen35moe_synth_oracle write_oracle_gguf_sections1111` | `STRATA_ORACLE_GGUF_SECTIONS1111_OUT` | `1,1,1,1` |
+| `qwen4exp_synth_f32.txt` | `qwen4exp_synth_oracle write_oracle_gguf` | `STRATA_ORACLE_GGUF_OUT` | `2,1,1,0` |
+| `qwen4exp_ple_synth_f32.txt` | `qwen4exp_synth_oracle write_oracle_gguf_ple` | `STRATA_ORACLE_GGUF_PLE_OUT` | `2,1,1,0` |
+| `qwen4exp_synth_sections1111_f32.txt` | `qwen4exp_synth_oracle write_oracle_gguf_sections1111` | `STRATA_ORACLE_GGUF_SECTIONS1111_OUT` | `1,1,1,1` |
+
+```sh
+STRATA_ORACLE_GGUF_OUT="$SCRATCH/q35.gguf" cargo test -q -p strata-engine --test qwen35moe_synth_oracle -- --exact write_oracle_gguf --ignored
+"$SCRATCH/oracle_qwen3moe" "$SCRATCH/q35.gguf" 5 17 3 90 41 41 8 63 2 > "$SCRATCH/q35.body" 2> "$SCRATCH/q35.log"
+```
+
+Each fixture is its `#` header (as in section 2, with the GGUF's `sha256sum` and byte count, the source digest and the
+date) followed by the body. The `1,1,1,1` fixtures are the reproductions of the S04-R021 finding and are read only by
+`#[ignore]`d tests. The sections are part of the hashed GGUF bytes, so changing them requires regenerating.
+
+Two more things about the fixtures:
+- llama.cpp's loaders need `context_length`, `rope.dimension_sections`, a tokenizer and (qwen4exp) the indexer keys; the
+  writers add them. The engine ignores them.
+- llama.cpp feeds **0** on the fourth imrope track for text, and the engine does not model that (S04-R021). Keep
+  `rope.dimension_sections` with every pair on tracks t, h or w (`2,1,1,0`) for a passing oracle.
+
+## About `dump_tensors` (layer-level dumps)
+
+`tools/oracle/dump_tensors.cpp` uses llama.cpp's default context: F16 K/V cache and flash attention auto. Its dumps are
+therefore not comparable with the F32, no-flash configuration above, and differ from it at the 1e-3 level on attention
+layers. To compare F32-exact, build a copy of that file with `cp.type_k = cp.type_v = GGML_TYPE_F32;` and
+`cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;` in the context setup (checked on the qwen35moe synthetic file,
+: llama.cpp's attention then matches an independent recomputation to 1.7e-7). The existing real-model layer
+tests were generated with the default; do not compare them with F32 dumps.
 
 ## What the match means (and does not)
 
