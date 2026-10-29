@@ -12,7 +12,7 @@ use crate::model::{LayerState, ModelError, Qwen35Moe, SeqState};
 use crate::model4::{Qwen4Exp, SeqState4};
 
 const MAGIC: &[u8] = b"STRATASLOT";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2; // 2: attention layers also carry their QSA indexer keys
 
 /// Why a session file cannot be used.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -113,6 +113,10 @@ fn layers_to(w: &mut W, layers: &[LayerState]) {
                 // always stored as f32: lossless for every format, and the file does not depend on the layout
                 w.f32s(&k.k.to_f32());
                 w.f32s(&k.v.to_f32());
+                w.u32(k.index.dim as u32);
+                w.u32(k.index.ratio as u32);
+                w.f32s(&k.index.raw);
+                w.f32s(&k.index.pooled);
             }
         }
     }
@@ -137,10 +141,28 @@ fn layers_from(r: &mut R, row_len: usize) -> Result<Vec<LayerState>, SlotError> 
                     f => return Err(SlotError::Damaged(format!("unknown KV format {f}"))),
                 };
                 let (k, v) = (r.f32s()?, r.f32s()?);
+                let (dim, ratio) = (r.u32()? as usize, r.u32()? as usize);
+                let (raw, pooled) = (r.f32s()?, r.f32s()?);
+                let consistent = if dim == 0 {
+                    ratio == 0 && raw.is_empty() && pooled.is_empty()
+                } else {
+                    ratio > 0
+                        && raw.len().is_multiple_of(dim)
+                        && pooled.len() == raw.len() / dim / ratio * dim
+                };
+                if !consistent {
+                    return Err(SlotError::Damaged("indexer keys do not add up".into()));
+                }
                 KvCache {
                     format,
                     k: KvStore::from_f32(format, &k, row_len),
                     v: KvStore::values_from_f32(format, &v, row_len),
+                    index: crate::qsa::IndexCache {
+                        dim,
+                        ratio,
+                        raw,
+                        pooled,
+                    },
                 }
                 .into_layer()
             }
@@ -179,7 +201,9 @@ fn check_layers(
             (LayerState::Linear(a), LayerState::Linear(b))
                 if a.conv.len() == b.conv.len() && a.s.len() == b.s.len() => {}
             (LayerState::Attn(a), LayerState::Attn(_))
-                if a.k.len() == a.v.len() && a.k.len() == pos as usize * kv_dim => {}
+                if a.k.len() == a.v.len()
+                    && a.k.len() == pos as usize * kv_dim
+                    && (a.index.dim == 0 || a.index.cells() == pos as usize) => {}
             _ => return bad(format!("layer {i} has the wrong kind or size")),
         }
     }

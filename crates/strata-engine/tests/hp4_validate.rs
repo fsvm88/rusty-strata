@@ -26,6 +26,8 @@ fn good() -> Hp4 {
         },
         recurrent: vec![true, true, true, false],
         dense_limit: 100,
+        index: None,
+        ratios: vec![],
         n_vocab: 100,
         ple: None,
     }

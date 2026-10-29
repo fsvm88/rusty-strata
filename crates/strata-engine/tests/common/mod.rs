@@ -285,6 +285,9 @@ fn tiny_qwen4_impl(seed: u64, extra: &[(&str, Value)], poison: Option<&str>) -> 
         0.3,
         0.0,
     );
+    let qsa = extra
+        .iter()
+        .any(|(k, _)| *k == "attention.indexer.head_count");
     let ple_layer = extra
         .iter()
         .find(|(k, _)| *k == "ple.layers")
@@ -357,6 +360,12 @@ fn tiny_qwen4_impl(seed: u64, extra: &[(&str, Value)], poison: Option<&str>) -> 
             add(t("attn_q_norm.weight"), &[16], &mut r, 0.1, 1.0);
             add(t("attn_k_norm.weight"), &[16], &mut r, 0.1, 1.0);
         }
+        if qsa && il == 3 {
+            add(t("indexer.q_proj.weight"), &[e, 32], &mut r, 0.4, 0.0);
+            add(t("indexer.k_proj.weight"), &[e, 16], &mut r, 0.4, 0.0);
+            add(t("indexer.q_norm.weight"), &[16], &mut r, 0.1, 1.0);
+            add(t("indexer.k_norm.weight"), &[16], &mut r, 0.1, 1.0);
+        }
         if ple_layer == Some(il) {
             add(t("ple_key.weight"), &[e, dh], &mut r, 0.25, 0.0);
             add(t("ple_value.weight"), &[e, e], &mut r, 0.25, 0.0);
@@ -407,6 +416,28 @@ pub fn tiny_qwen4_ple_bytes(seed: u64) -> Vec<u8> {
             ),
             ("ple.head_offsets", u(&[0, 100, 200, 300])),
             ("ple.head_vocab_sizes", u(&[97, 89, 83, 79])),
+        ],
+    )
+}
+
+/// A tiny qwen4exp model whose last layer is a sparse (QSA) attention layer: 2 indexer heads of 16, blocks of 4
+/// cells and a budget of `top_k = 8` blocks' worth, i.e. 11 cells, so a context of a few dozen tokens is sparse.
+pub fn tiny_qwen4_qsa_bytes(seed: u64) -> Vec<u8> {
+    tiny_qwen4_with(
+        seed,
+        &[
+            ("attention.indexer.head_count", Value::U32(2)),
+            ("attention.indexer.key_length", Value::U32(16)),
+            ("attention.indexer.top_k", Value::U32(8)),
+            (
+                "attention.compress_ratios",
+                Value::Array(vec![
+                    Value::U32(0),
+                    Value::U32(0),
+                    Value::U32(0),
+                    Value::U32(4),
+                ]),
+            ),
         ],
     )
 }

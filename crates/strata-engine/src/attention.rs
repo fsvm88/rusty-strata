@@ -261,6 +261,8 @@ pub struct KvCache {
     pub k: KvStore,
     /// Values, `[pos][kv_head][head_dim]`.
     pub v: KvStore,
+    /// Indexer keys of QSA layers (empty elsewhere).
+    pub index: crate::qsa::IndexCache,
 }
 
 impl KvCache {
@@ -271,19 +273,22 @@ impl KvCache {
             format,
             k: KvStore::new(format),
             v: KvStore::new_values(format),
+            index: crate::qsa::IndexCache::default(),
         }
     }
 
     /// Heap bytes held.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.k.bytes() + self.v.bytes()
+        self.k.bytes() + self.v.bytes() + self.index.bytes()
     }
 
-    /// Drops cells past the first `values` stored values of each side (rollback after a rejected draft).
-    pub fn truncate(&mut self, values: usize) {
+    /// Drops cells past the first `values` stored values of each side (rollback after a rejected draft), and the
+    /// indexer keys past the first `index_cells` cells.
+    pub fn truncate(&mut self, values: usize, index_cells: usize) {
         self.k.truncate(values);
         self.v.truncate(values);
+        self.index.truncate(index_cells);
     }
 }
 
@@ -299,7 +304,9 @@ pub struct AttnShape {
 }
 
 /// Appends this token's `k`, `v` (already normed and rotated) and returns `softmax(q k^T / sqrt(d)) v * sigmoid(gate)`
-/// for every query head. `q` and `gate` are `n_head * head_dim`.
+/// for every query head. `q` and `gate` are `n_head * head_dim`. `select` limits the keys to those cells (ascending,
+/// from the QSA indexer); `None` attends every cell.
+#[allow(clippy::too_many_arguments)] // the attention call: shape, cache, q, gate, k, v, selection, output
 pub fn attend(
     shape: &AttnShape,
     cache: &mut KvCache,
@@ -307,12 +314,14 @@ pub fn attend(
     gate: &[f32],
     k: &[f32],
     v: &[f32],
+    select: Option<&[usize]>,
     out: &mut [f32],
 ) {
     let (hd, nkv) = (shape.head_dim, shape.n_kv_head);
     cache.k.push(k, hd);
     cache.v.push(v, hd);
-    let n_pos = cache.k.len() / (nkv * hd);
+    let n_cells = cache.k.len() / (nkv * hd);
+    let n_pos = select.map_or(n_cells, <[usize]>::len);
     let group = shape.n_head / nkv;
     let scale = 1.0 / (hd as f32).sqrt();
     let mut scores = vec![0f32; n_pos];
@@ -320,7 +329,8 @@ pub fn attend(
     let (mut kbuf, mut vbuf) = (vec![0f32; n_pos * hd], vec![0f32; n_pos * hd]);
     for kvh in 0..nkv {
         for p in 0..n_pos {
-            let at = (p * nkv + kvh) * hd;
+            let cell = select.map_or(p, |s| s[p]);
+            let at = (cell * nkv + kvh) * hd;
             cache.k.read(at, &mut kbuf[p * hd..(p + 1) * hd], hd);
             cache.v.read(at, &mut vbuf[p * hd..(p + 1) * hd], hd);
         }

@@ -172,8 +172,8 @@ pub struct SeqState {
 pub enum LayerCheckpoint {
     /// Copy of the recurrent state.
     Linear(LinearState),
-    /// Stored values per side at the checkpoint.
-    Attn(usize),
+    /// Stored values per side, and indexer cells, at the checkpoint.
+    Attn(usize, usize),
 }
 
 impl LayerState {
@@ -182,7 +182,7 @@ impl LayerState {
     pub fn checkpoint(&self) -> LayerCheckpoint {
         match self {
             Self::Linear(l) => LayerCheckpoint::Linear(l.clone()),
-            Self::Attn(k) => LayerCheckpoint::Attn(k.k.len()),
+            Self::Attn(k) => LayerCheckpoint::Attn(k.k.len(), k.index.cells()),
         }
     }
 
@@ -190,7 +190,7 @@ impl LayerState {
     pub fn restore(&mut self, ck: &LayerCheckpoint) {
         match (self, ck) {
             (Self::Linear(l), LayerCheckpoint::Linear(c)) => l.clone_from(c),
-            (Self::Attn(k), LayerCheckpoint::Attn(n)) => k.truncate(*n),
+            (Self::Attn(k), LayerCheckpoint::Attn(n, cells)) => k.truncate(*n, *cells),
             _ => unreachable!("a checkpoint belongs to the layer it was taken from"),
         }
     }
@@ -661,6 +661,7 @@ impl<'a> Qwen35Moe<'a> {
                             &gate,
                             &kv,
                             &vraw[ti * hd * nkv..(ti + 1) * hd * nkv],
+                            None,
                             &mut att[ti * hd * nh..(ti + 1) * hd * nh],
                         );
                     }
@@ -856,6 +857,7 @@ impl<'a> Qwen35Moe<'a> {
                         &gate,
                         &kv,
                         &vv,
+                        None,
                         &mut att,
                     );
                     tr.trace(&sfx("attn_gated"), &att);

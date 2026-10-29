@@ -16,6 +16,7 @@ use crate::model::{
 };
 use crate::moe::{MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::{rms_norm_weighted, sigmoid, silu, softplus};
+use crate::qsa::{IndexHp, IndexWeights, RopeCfg};
 use crate::rope::rope_text;
 
 /// Per-layer-embedding hyperparameters.
@@ -130,8 +131,13 @@ pub struct Hp4 {
     pub linear: LinearShape,
     /// Layers that are recurrent (linear attention).
     pub recurrent: Vec<bool>,
-    /// Indexer budget: the dense-equivalent cache length is `indexer_top_k + ratio - 1`.
+    /// Longest context the engine can run: unlimited when every sparse layer has its indexer weights, else the
+    /// dense-equivalent length `indexer_top_k + ratio - 1`.
     pub dense_limit: usize,
+    /// Indexer heads, key length and `top_k` (the ratio is per layer, see `ratios`).
+    pub index: Option<(usize, usize, usize)>,
+    /// Compress ratio of each layer (0 = dense attention).
+    pub ratios: Vec<usize>,
     /// Vocabulary size.
     pub n_vocab: usize,
     /// The PLE block, when present.
@@ -164,6 +170,8 @@ enum Mixer<'a> {
         o: Matrix<'a>,
         q_norm: Vec<f32>,
         k_norm: Vec<f32>,
+        /// Sparse-attention indexer (spec S04-R060), when this layer has one.
+        index: Option<IndexWeights<'a>>,
     },
 }
 
@@ -276,10 +284,16 @@ impl<'a> Qwen4Exp<'a> {
             _ => (0..n_layer).map(|i| (i + 1) % interval != 0).collect(),
         };
         let top_k = key_u(set, &p("attention.indexer.top_k"))?;
-        let ratio = match set.get(&p("attention.compress_ratios")) {
-            Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).max().unwrap_or(0) as usize,
-            _ => 0,
+        let ratios: Vec<usize> = match set.get(&p("attention.compress_ratios")) {
+            Some(Value::Array(a)) => a.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect(),
+            _ => Vec::new(),
         };
+        let ratio = ratios.iter().copied().max().unwrap_or(0);
+        let index_hp = (
+            key_u(set, &p("attention.indexer.head_count")).unwrap_or(0),
+            key_u(set, &p("attention.indexer.key_length")).unwrap_or(0),
+            top_k,
+        );
         let ple = match set.get(&p("ple.layers")) {
             Some(Value::Array(a)) if !a.is_empty() => {
                 if a.len() != 1 {
@@ -325,7 +339,7 @@ impl<'a> Qwen4Exp<'a> {
         let tok = set
             .tensor_info("token_embd.weight")
             .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
-        let hp = Hp4 {
+        let mut hp = Hp4 {
             n_layer,
             n_embd,
             n_head: key_u(set, &p("attention.head_count"))?,
@@ -341,6 +355,8 @@ impl<'a> Qwen4Exp<'a> {
             linear,
             recurrent,
             dense_limit: top_k + ratio.saturating_sub(1),
+            index: (index_hp.0 > 0 && index_hp.1 > 0).then_some(index_hp),
+            ratios,
             n_vocab: tok.dims[1] as usize,
             ple,
         };
@@ -404,6 +420,20 @@ impl<'a> Qwen4Exp<'a> {
                 }
             } else {
                 let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
+                // sparse layers carry an indexer; a layer with a ratio but no weights stays limited to the dense range
+                let index = match (hp.index, hp.ratios.get(il).copied().unwrap_or(0)) {
+                    (Some((heads, dim, _)), r)
+                        if r > 0 && set.tensor_info(&t("indexer.q_proj.weight")).is_some() =>
+                    {
+                        Some(IndexWeights {
+                            q_proj: matrix(set, &t("indexer.q_proj.weight"), n_embd, heads * dim)?,
+                            k_proj: matrix(set, &t("indexer.k_proj.weight"), n_embd, dim)?,
+                            q_norm: f32_tensor(set, &t("indexer.q_norm.weight"), dim)?,
+                            k_norm: f32_tensor(set, &t("indexer.k_norm.weight"), dim)?,
+                        })
+                    }
+                    _ => None,
+                };
                 Mixer::Attn {
                     q: matrix(set, &t("attn_q.weight"), n_embd, 2 * hd * nh)?,
                     k: matrix(set, &t("attn_k.weight"), n_embd, hd * nkv)?,
@@ -411,6 +441,7 @@ impl<'a> Qwen4Exp<'a> {
                     o: matrix(set, &t("attn_output.weight"), hd * nh, n_embd)?,
                     q_norm: f32_tensor(set, &t("attn_q_norm.weight"), hd)?,
                     k_norm: f32_tensor(set, &t("attn_k_norm.weight"), hd)?,
+                    index,
                 }
             };
             let ple = match &hp.ple {
@@ -453,6 +484,16 @@ impl<'a> Qwen4Exp<'a> {
                 ple,
             });
         }
+        // every sparse layer has its indexer: the context is limited only by what the server allows
+        let all_sparse_have_indexers = layers.iter().enumerate().all(|(il, l)| match &l.mixer {
+            Mixer::Attn { index, .. } => {
+                index.is_some() || hp.ratios.get(il).copied().unwrap_or(0) == 0
+            }
+            Mixer::Linear { .. } => true,
+        });
+        if all_sparse_have_indexers && hp.ratios.iter().any(|&r| r > 0) {
+            hp.dense_limit = usize::MAX;
+        }
         Ok(Self {
             head: hc_weights(set, "output_hc", dh, hc_rank, hc, false)?,
             hp,
@@ -489,6 +530,31 @@ impl<'a> Qwen4Exp<'a> {
     #[must_use]
     pub fn new_state(&self) -> SeqState4 {
         self.new_state_with(KvFormat::F32)
+    }
+
+    /// For a sparse layer: stores this token's indexer key and returns the cells the query attends (`None` = all).
+    fn sparse_cells(
+        &self,
+        il: usize,
+        index: Option<&IndexWeights>,
+        cache: &mut KvCache,
+        cur: &[f32],
+        pos: u32,
+    ) -> Option<Vec<usize>> {
+        let (w, (heads, dim, top_k)) = (index?, self.hp.index?);
+        let hp = IndexHp {
+            n_head: heads,
+            dim,
+            top_k,
+            ratio: self.hp.ratios.get(il).copied().filter(|&r| r > 0)?,
+        };
+        let rope = RopeCfg {
+            n_rot: self.hp.n_rot,
+            base: self.hp.rope_base,
+            eps: self.hp.eps,
+        };
+        cache.index.append(w, &hp, &rope, cur);
+        cache.index.select(w, &hp, &rope, cur, pos as usize)
     }
 
     /// Hyper-connection read: returns `(mixed [E], inject [H], normed stack [H*E])`.
@@ -642,6 +708,7 @@ impl<'a> Qwen4Exp<'a> {
                         o,
                         q_norm,
                         k_norm,
+                        index,
                     },
                     LayerState::Attn(cache),
                 ) => {
@@ -674,6 +741,7 @@ impl<'a> Qwen4Exp<'a> {
                     rope_text(&mut qv, hd, hp.n_rot, st.pos, hp.rope_base);
                     rope_text(&mut kv, hd, hp.n_rot, st.pos, hp.rope_base);
                     let mut att = vec![0f32; hd * nh];
+                    let selected = self.sparse_cells(il, index.as_ref(), cache, &cur, st.pos);
                     attend(
                         &AttnShape {
                             n_head: nh,
@@ -685,6 +753,7 @@ impl<'a> Qwen4Exp<'a> {
                         &gate,
                         &kv,
                         &vv,
+                        selected.as_deref(),
                         &mut att,
                     );
                     o.matvec(&att, &mut mixed);
@@ -879,6 +948,7 @@ impl<'a> Qwen4Exp<'a> {
                         o,
                         q_norm,
                         k_norm,
+                        index,
                     },
                     LayerState::Attn(cache),
                 ) => {
@@ -917,6 +987,13 @@ impl<'a> Qwen4Exp<'a> {
                         let pos = st.pos + ti as u32;
                         rope_text(&mut qv, hd, hp.n_rot, pos, hp.rope_base);
                         rope_text(&mut kv, hd, hp.n_rot, pos, hp.rope_base);
+                        let selected = self.sparse_cells(
+                            il,
+                            index.as_ref(),
+                            cache,
+                            &cur[ti * e..(ti + 1) * e],
+                            pos,
+                        );
                         attend(
                             &AttnShape {
                                 n_head: nh,
@@ -928,6 +1005,7 @@ impl<'a> Qwen4Exp<'a> {
                             &gate,
                             &kv,
                             &vraw[ti * hd * nkv..(ti + 1) * hd * nkv],
+                            selected.as_deref(),
                             &mut att[ti * hd * nh..(ti + 1) * hd * nh],
                         );
                     }

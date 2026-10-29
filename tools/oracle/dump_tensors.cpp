@@ -49,7 +49,8 @@ int main(int argc, char **argv) {
     llama_backend_init();
     llama_model_params mp = llama_model_default_params(); mp.n_gpu_layers = 0;
     llama_model *m = llama_model_load_from_file(argv[1], mp); if (!m) { fprintf(stderr, "load failed\n"); return 1; }
-    llama_context_params cp = llama_context_default_params(); cp.n_ctx = 2048; cp.n_batch = 2048; cp.n_ubatch = 2048; cp.cb_eval = cb; cp.cb_eval_user_data = &c;
+    llama_context_params cp = llama_context_default_params(); const uint32_t need = (uint32_t) ids.size() + 16; const uint32_t sz = need > 2048 ? need : 2048; // prompts over 2048 tokens (QSA tests) get a context and ubatch that fit
+    cp.n_ctx = sz; cp.n_batch = sz; cp.n_ubatch = sz; cp.cb_eval = cb; cp.cb_eval_user_data = &c;
     cp.n_threads = cp.n_threads_batch = argc > 5 ? atoi(argv[5]) : 8;
     llama_context *ctx = llama_init_from_model(m, cp); if (!ctx) { fprintf(stderr, "ctx failed\n"); return 1; }
     llama_batch b = llama_batch_get_one(ids.data(), (int32_t) ids.size());

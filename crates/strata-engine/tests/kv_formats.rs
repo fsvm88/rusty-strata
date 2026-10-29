@@ -259,7 +259,7 @@ fn attention_reads_the_cache_exactly_as_stored_in_every_format() {
             let gate = pseudo(shape.n_head * shape.head_dim + 3 * step);
             let gate = &gate[..shape.n_head * shape.head_dim];
             let mut out = vec![0f32; shape.n_head * shape.head_dim];
-            attend(&shape, &mut cache, q, gate, &k, &v, &mut out);
+            attend(&shape, &mut cache, q, gate, &k, &v, None, &mut out);
             // the reference sees what the cache holds, not what was appended
             let stored = |s: &KvStore| s.to_f32();
             let (sk, sv) = (stored(&cache.k), stored(&cache.v));
