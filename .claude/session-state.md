@@ -22,6 +22,8 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 
 - Added S19-R059 (partial G4: synthetic corpus parity, `crates/strata-gpu/tests/gpu_corpus.rs`, 6 prompts x 16 steps x 6 configs, one engine with reset). Finding: qwen3moe Q8_0 had 4 soft steps (>2e-2, consecutive, prompt 5) and 1 flip-bound disagreement; soft allowance relaxed to 6 per configuration (explained for qwen3moe Q8_0 (quantiser-flip cascade, see S19 R059); qwen2moe IQ2_S and Q8_0 tokens still unexplained, no per-layer trace yet). R011 bare `<function=` recovery done. CI exit 0; S19 53/59; `strata.service` still active, `loaded: false`.
 
+- later: S12d R009-R015 (recovery forms, streaming args on 3 APIs, reasoning rescue, #210 block end), S14 R014/R015, S15 R002/R005/R023/R024, S06 R020/R021 + S13-R011 (`speculation.accept`), qwen3moe Q8_0 deviation explained (quantiser-flip cascade), G3c designed (S19-R060..R067, ADR 0014: layer split, option A) and its CPU side built (`embed`/`forward_layers`/`head` in the 3 engines, S19-R061, bit-identical). Next for G3c: device prefix mode (read residual after K layers), `GpuEngine` hybrid step, free-VRAM measurement for K. Known cost: qwen2moe/mixtral build `format!` trace names per layer even with NoTrace (fix before G3c timing).
+
 ## Current state
 - Working (test-only, not a backend): CPU reference engine for `qwen35moe`, `qwen4exp` (real files), `qwen3moe`, `qwen2moe`,
   `mixtral` (synthetic); server; CLI; AVX2 kernels; `strata-gpu`: spike, G1 dense layer, G2 MoE layer, G2b integer kernels,

@@ -7,6 +7,8 @@
 //! the state and checkpoint types of [`crate::model`]. `forward` runs one token; `forward_batch` runs a chunk and is
 //! bit-identical to running its tokens one by one (S17b-R005).
 
+use std::ops::Range;
+
 use strata_gguf::{GgufSet, Value};
 
 use crate::attention::{AttnShape, KvCache, KvFormat, attend_ungated};
@@ -332,22 +334,48 @@ impl<'a> Qwen3Moe<'a> {
         );
     }
 
-    /// Runs one token through the model and returns the logits (S17b, one-token path).
+    /// The embedding row of `token`, the first step of [`Self::forward`] (S19-R061).
     ///
     /// # Errors
-    /// [`ModelError::BadToken`] (nothing is consumed); [`ModelError::NonFinite`] (the state must then be discarded or
-    /// restored from a checkpoint).
-    pub fn forward(&self, st: &mut SeqState, token: u32) -> Result<Vec<f32>, ModelError> {
+    /// [`ModelError::BadToken`] (nothing is consumed).
+    pub fn embed(&self, token: u32) -> Result<Vec<f32>, ModelError> {
         let hp = &self.hp;
         if token as usize >= hp.n_vocab {
             return Err(ModelError::BadToken(token));
         }
-        let (e, hd, nh, nkv) = (hp.n_embd, hp.head_dim, hp.n_head, hp.n_head_kv);
-        let pos = st.pos;
-        let mut x = vec![0f32; e];
+        let mut x = vec![0f32; hp.n_embd];
         self.tok_embd.row_into(token as usize, &mut x);
+        Ok(x)
+    }
+
+    /// Runs the layers in `layers` (half-open) on the residual `hidden` of the token at position `pos`, appending that
+    /// token's key and value to the KV caches of those layers only (S19-R061). Does not advance `st.pos`: the caller
+    /// advances it once per token. With `0..n_layer` this is the layer loop of [`Self::forward`].
+    ///
+    /// # Errors
+    /// [`ModelError::NonFinite`] (the state must then be discarded or restored from a checkpoint).
+    ///
+    /// # Panics
+    /// If `layers` is not inside `0..n_layer`, or `hidden` is not `n_embd` long.
+    pub fn forward_layers(
+        &self,
+        st: &mut SeqState,
+        hidden: Vec<f32>,
+        layers: Range<usize>,
+        pos: u32,
+    ) -> Result<Vec<f32>, ModelError> {
+        let hp = &self.hp;
+        assert!(
+            layers.start <= layers.end && layers.end <= hp.n_layer,
+            "layer range {layers:?} outside 0..{}",
+            hp.n_layer
+        );
+        assert_eq!(hidden.len(), hp.n_embd, "hidden width");
+        let (e, hd, nh, nkv) = (hp.n_embd, hp.head_dim, hp.n_head, hp.n_head_kv);
+        let mut x = hidden;
         let (mut cur, mut mixed, mut ffn) = (vec![0f32; e], vec![0f32; e], vec![0f32; e]);
-        for (il, layer) in self.layers.iter().enumerate() {
+        for il in layers {
+            let layer = &self.layers[il];
             rms_norm_weighted(&x, &layer.attn_norm, hp.eps, &mut cur);
             let (mut qraw, mut kraw, mut vraw) = (
                 vec![0f32; nh * hd],
@@ -374,10 +402,34 @@ impl<'a> Qwen3Moe<'a> {
                 *xo = f + r;
             }
         }
-        rms_norm_weighted(&x, &self.output_norm, hp.eps, &mut cur);
+        Ok(x)
+    }
+
+    /// The output norm and the output matrix on the residual `hidden` after the last layer: the logits (S19-R061).
+    ///
+    /// # Errors
+    /// [`ModelError::NonFinite`] (the state must then be discarded or restored from a checkpoint).
+    pub fn head(&self, hidden: &[f32]) -> Result<Vec<f32>, ModelError> {
+        let hp = &self.hp;
+        let mut cur = vec![0f32; hp.n_embd];
+        rms_norm_weighted(hidden, &self.output_norm, hp.eps, &mut cur);
         let mut logits = vec![0f32; hp.n_vocab];
         self.output.matvec(&cur, &mut logits);
         ensure_finite(&logits, hp.n_layer, "logits")?;
+        Ok(logits)
+    }
+
+    /// Runs one token through the model and returns the logits (S17b, one-token path). This is
+    /// [`Self::embed`], then [`Self::forward_layers`] over all layers, then [`Self::head`].
+    ///
+    /// # Errors
+    /// [`ModelError::BadToken`] (nothing is consumed); [`ModelError::NonFinite`] (the state must then be discarded or
+    /// restored from a checkpoint).
+    pub fn forward(&self, st: &mut SeqState, token: u32) -> Result<Vec<f32>, ModelError> {
+        let x = self.embed(token)?;
+        let pos = st.pos;
+        let x = self.forward_layers(st, x, 0..self.hp.n_layer, pos)?;
+        let logits = self.head(&x)?;
         st.pos += 1;
         Ok(logits)
     }

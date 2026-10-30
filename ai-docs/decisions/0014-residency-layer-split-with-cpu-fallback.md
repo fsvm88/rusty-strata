@@ -1,6 +1,6 @@
 # 0014: Residency with a CPU fallback by layer split (not expert streaming)
 
-Status: **proposed** (spec S19 R060..R067, G3c). Nothing is built; the numbers below are the inputs, not
+Status: **proposed** (spec S19 R060..R067, G3c). Only the CPU partial forward of S19-R061 is built (G3c step 1); the numbers below are the inputs, not
 measurements of the design. Supersedes the expert-level fallback sketched in S19-R011 and the G3 milestone line.
 
 ## Context
