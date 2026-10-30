@@ -18,7 +18,6 @@
 //! Host code only; no `unsafe`. Creating a [`Gpu`] is the only thing that touches a GPU. [`Gpu::new`] returns
 //! `Ok(None)` when no Vulkan adapter exists, so callers can skip.
 
-mod act;
 mod attn;
 mod gdn;
 mod gpu;
@@ -28,10 +27,12 @@ mod layer;
 mod matvec;
 mod moe_layer;
 mod ops;
+mod scratch;
+mod stack;
 
 pub use gdn::GdnStep;
 pub use gpu::{Gpu, GpuError, f32_bytes};
-pub use graph::{Graph, Step, Timer, step_spans_ns};
+pub use graph::{Copy, Graph, Step, Timer, step_spans_ns};
 pub use kquant::{ActKind, AttnKinds, LayerKinds, MoeKinds, WeightKind, iq2s_grid_bytes};
 pub use layer::{DenseLayer, LayerShape, LayerTrace, LayerWeights};
 pub use matvec::{Call, DeviceMatrix, MatvecKernels, Weights, batch_wall_ns, gpu_spans_ns};
@@ -39,3 +40,6 @@ pub use moe_layer::{
     MoeLayer, MoeLayerTrace, MoeLayerWeights, MoeShape, RouterType, SharedWeights,
 };
 pub use ops::{AttnBuffers, AttnDims, ExpertDims, Ops, rope_table};
+pub use stack::{
+    Head, MAX_VOCAB, Stack, StackLayer, StackLayerTrace, StackMemory, StackTrace, TokenOut,
+};

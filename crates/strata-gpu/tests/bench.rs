@@ -11,9 +11,10 @@ mod common;
 
 use std::time::Instant;
 
-use common::{Rng, gpu_or_skip, kquant_rows};
+use common::{Rng, gpu_or_skip, kquant_rows, process_vram_bytes, unit_vec};
 use strata_engine::linear::Matrix;
 use strata_gguf::GgmlType;
+use strata_gpu::{DenseLayer, MoeLayer};
 use strata_gpu::{DeviceMatrix, MatvecKernels, Weights, batch_wall_ns, f32_bytes, gpu_spans_ns};
 
 /// Published peak memory bandwidth of the RX 9070 XT (256-bit GDDR6, 20 Gbps). Spec sheet value, not measured here.
@@ -305,35 +306,7 @@ fn read_bytes(path: &std::path::Path) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// VRAM held by this process's amdgpu DRM clients (`drm-memory-vram` in `/proc/self/fdinfo`), in bytes. Unlike the
-/// card-wide sysfs counter it excludes other programs (the upstream service); it counts what wgpu has allocated, staging
-/// included, until that staging is released (S19-R020).
-fn my_vram_bytes() -> u64 {
-    let mut total = 0u64;
-    let Ok(dir) = std::fs::read_dir("/proc/self/fdinfo") else {
-        return 0;
-    };
-    for ent in dir.flatten() {
-        let Ok(text) = std::fs::read_to_string(ent.path()) else {
-            continue;
-        };
-        if !text.contains("drm-driver:\tamdgpu") {
-            continue;
-        }
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("drm-memory-vram:") {
-                let kib: u64 = rest
-                    .trim()
-                    .trim_end_matches(" KiB")
-                    .trim()
-                    .parse()
-                    .unwrap_or(0);
-                total += kib * 1024;
-            }
-        }
-    }
-    total
-}
+use common::process_vram_bytes as my_vram_bytes;
 
 /// MoE layer on the device against the CPU engine (spec S19 G2 timing). Shape: 2048 hidden, 16 query heads, 2 KV heads,
 /// head dim 128, 128 experts of width 512, top-8, F32 router. Three layers, rotated token by token, 439 MB of Q8_0 weights
@@ -611,7 +584,7 @@ fn bench_kquant() {
             let y = ops.buf_zero((rows * 4) as u64);
             let mut pre = Graph::new();
             pre.push(ops.quantize_act(act, &xb, &qa, &da, cols as u32));
-            pre.execute(&gpu, None);
+            pre.execute(&gpu, None).expect("warm-up submission");
             gpu.wait().expect("wait");
             let wbufs: Vec<wgpu::Buffer> = datas.iter().map(|d| gpu.upload(d)).collect();
             // one step per matrix; the timed passes repeat them (clones share the GPU objects, no new buffers)
@@ -674,4 +647,243 @@ fn bench_kquant() {
         peak_proc as f64 / 1e6,
         card1 as f64 / 1e6
     );
+}
+
+/// Median of a non-empty list (the list is sorted in place).
+fn median_of(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    v[v.len() / 2]
+}
+
+/// The multi-layer graph against the chained CPU reference, timed (spec S19-R045). Shape: 2048 hidden, 16 query heads, 2
+/// KV heads, head dim 128, 4096-wide dense FFN; four layers (dense Q8_0, MoE with Q4_K experts, dense Q8_0, MoE with
+/// Q8_0 router and 64 experts of width 512, top-8), a Q6_K head over 4096 rows. Every token reads each layer's weights
+/// once (about 0.5 GB of weights, about 8 times the 64 MB last-level cache), so the weights are cold per token; the
+/// experts actually read are the routed ones. The device path is one submission per token (`Stack::forward`): wall time
+/// is write, submit, wait and readback; the GPU pass is the timestamp of the same graph re-run. The CPU reference runs
+/// the same layers and head on its own state, with the engine's routing (no forced selection), on the same embedding
+/// sequence (the device's tokens). Medians over 40 measured tokens after 2 warm-up tokens. Process VRAM is read before,
+/// after and at the peak of the run. Run alone: `cargo test -p strata-gpu --release --test bench bench_stack -- --ignored --nocapture`.
+// covers S19-R045
+#[test]
+#[ignore = "measurement, run with --ignored --nocapture"]
+fn bench_stack() {
+    use crate::common::layer_ref::{CpuLayer, Weights};
+    use crate::common::moe_ref::{MoeCpu, Owned, RouterMode};
+    use strata_engine::ops::rms_norm_weighted;
+    use strata_gpu::{
+        AttnKinds, Head, LayerKinds, LayerShape, MoeKinds, MoeShape, Ops, RouterType, Stack,
+        StackLayer, WeightKind,
+    };
+    let Some(gpu) = gpu_or_skip("bench_stack") else {
+        return;
+    };
+    let info = gpu.info();
+    println!(
+        "adapter: {} | driver: {} | timestamps: {} | cpu threads: {} | cpu simd (AVX2): {}",
+        info.name,
+        info.driver_info,
+        gpu.timestamps(),
+        rayon::current_num_threads(),
+        strata_gguf::vecdot::simd_enabled()
+    );
+    let (e, nh, nkv, hd, mc, eps, rope) = (
+        2048usize, 16usize, 2usize, 128usize, 512usize, 1e-6f32, 10_000f32,
+    );
+    let lshape = |ffn: usize| LayerShape {
+        n_embd: e,
+        n_head: nh,
+        n_kv_head: nkv,
+        head_dim: hd,
+        ffn,
+        max_ctx: mc,
+        eps,
+        rope_base: rope,
+    };
+    let (dense_shape, moe_a, moe_b) = (
+        lshape(4096),
+        MoeShape {
+            layer: lshape(512),
+            n_expert: 64,
+            n_used: 8,
+            norm: true,
+            shared_ffn: 0,
+            router: RouterType::F32,
+        },
+        MoeShape {
+            layer: lshape(512),
+            n_expert: 64,
+            n_used: 8,
+            norm: true,
+            shared_ffn: 0,
+            router: RouterType::Q8_0,
+        },
+    );
+    let dense_k = LayerKinds::all(WeightKind::Q8_0);
+    let moe_a_k = MoeKinds {
+        attn: AttnKinds::all(WeightKind::Q8_0),
+        gate: WeightKind::Q4K,
+        up: WeightKind::Q4K,
+        down: WeightKind::Q4K,
+        shared: WeightKind::Q8_0,
+    };
+    let moe_b_k = MoeKinds {
+        attn: AttnKinds::all(WeightKind::Q8_0),
+        gate: WeightKind::Iq3S,
+        up: WeightKind::Iq3S,
+        down: WeightKind::Iq3S,
+        shared: WeightKind::Q8_0,
+    };
+    let mut rng = Rng::new(0x5_7AC);
+    let w0 = Weights::random_kinds(&mut rng, &dense_shape, dense_k);
+    let w1 = Owned::random_kinds(&mut rng, &moe_a, RouterMode::Random, moe_a_k);
+    let w2 = Weights::random_kinds(&mut rng, &dense_shape, dense_k);
+    let w3 = Owned::random_kinds(&mut rng, &moe_b, RouterMode::Random, moe_b_k);
+    let norm: Vec<f32> = unit_vec(&mut rng, e)
+        .iter()
+        .map(|v| 1.0 + 0.2 * v)
+        .collect();
+    let vocab = 4096usize;
+    let head_w = kquant_rows(&mut rng, WeightKind::Q6K, vocab, e, 2e-3);
+    let emb = unit_vec(&mut rng, vocab * e);
+    let ops = Ops::new(&gpu);
+    let specs = [
+        StackLayer::Dense {
+            shape: dense_shape,
+            w: w0.view(),
+        },
+        StackLayer::Moe {
+            shape: moe_a,
+            w: w1.view(),
+        },
+        StackLayer::Dense {
+            shape: dense_shape,
+            w: w2.view(),
+        },
+        StackLayer::Moe {
+            shape: moe_b,
+            w: w3.view(),
+        },
+    ];
+    let head = Head {
+        kind: WeightKind::Q6K,
+        vocab,
+        norm: &norm,
+        w: &head_w,
+        eps,
+    };
+    // Before: the same four layers as separate single-layer harnesses, each with its own arena (S19-R039). Built, read,
+    // dropped; their bytes are counted and their VRAM returned before the stack is built.
+    let before_sep = gpu.created_bytes();
+    let mut sep_arena = 0u64;
+    let vram_pre_sep = process_vram_bytes();
+    for cycle in 0..2 {
+        {
+            let d = DenseLayer::new(&ops, dense_shape, &w0.view()).expect("dense layer");
+            sep_arena += d.scratch_bytes();
+            let m = MoeLayer::new(&ops, moe_a, &w1.view()).expect("moe layer");
+            sep_arena += m.scratch_bytes();
+            let d2 = DenseLayer::new(&ops, dense_shape, &w2.view()).expect("dense layer");
+            sep_arena += d2.scratch_bytes();
+            let m2 = MoeLayer::new(&ops, moe_b, &w3.view()).expect("moe layer");
+            sep_arena += m2.scratch_bytes();
+        }
+        gpu.wait()
+            .expect("wait after the separate layers were dropped");
+        println!(
+            "separate layers, cycle {cycle}: process VRAM {:.0} MB before, {:.0} MB after the drop and a wait",
+            vram_pre_sep as f64 / 1e6,
+            process_vram_bytes() as f64 / 1e6
+        );
+    }
+    sep_arena /= 2;
+    let sep_bytes = (gpu.created_bytes() - before_sep) / 2;
+    let vram0 = process_vram_bytes();
+    let before = gpu.created_bytes();
+    let mut stack = Stack::new(&ops, &specs, &head, false).expect("stack");
+    let mut vram_peak = process_vram_bytes();
+    let mem = stack.memory();
+    println!(
+        "built: {} layers, {} dispatches per token, {:.1} MB created ({:.1} MB weights, {:.1} MB KV, {:.2} MB arena, {:.2} MB per-layer), process VRAM {:.0} -> {:.0} MB",
+        specs.len(),
+        stack.dispatches(),
+        (gpu.created_bytes() - before) as f64 / 1e6,
+        mem.weights as f64 / 1e6,
+        mem.kv as f64 / 1e6,
+        mem.arena as f64 / 1e6,
+        mem.per_layer as f64 / 1e6,
+        vram0 as f64 / 1e6,
+        process_vram_bytes() as f64 / 1e6
+    );
+    println!(
+        "arena before/after (S19-R039): four separate layers hold {sep_arena} bytes of arena and created {sep_bytes} bytes in all; the stack holds {} bytes of arena and created {:.0} bytes in all",
+        mem.arena,
+        gpu.created_bytes() - before
+    );
+    let head_mat = Matrix::new(&head_w, WeightKind::Q6K.ggml(), vocab, e).expect("head");
+    let mut cpus: Vec<enum_cpu::Cpu> = vec![
+        enum_cpu::Cpu::Dense(Box::new(CpuLayer::new(dense_shape, w0.view()))),
+        enum_cpu::Cpu::Moe(Box::new(MoeCpu::new(moe_a, w1.view()))),
+        enum_cpu::Cpu::Dense(Box::new(CpuLayer::new(dense_shape, w2.view()))),
+        enum_cpu::Cpu::Moe(Box::new(MoeCpu::new(moe_b, w3.view()))),
+    ];
+    let (warm, n) = (2usize, 40usize);
+    let (mut wall, mut gpu_t, mut cpu_t) = (Vec::new(), Vec::new(), Vec::new());
+    let mut x: Vec<f32> = emb[..e].to_vec();
+    for t in 0..warm + n {
+        let t0 = Instant::now();
+        let out = stack.forward(&gpu, &x).expect("forward");
+        let w = t0.elapsed().as_secs_f64() * 1e6;
+        let g = stack.time_last_token(&gpu).expect("timing");
+        let t1 = Instant::now();
+        let mut cur = x.clone();
+        for c in cpus.iter_mut() {
+            cur = match c {
+                enum_cpu::Cpu::Dense(l) => l.forward(&cur, t as u32).0,
+                enum_cpu::Cpu::Moe(l) => l.chain(&cur, t as u32, None).out,
+            };
+        }
+        let mut hn = vec![0f32; e];
+        rms_norm_weighted(&cur, &norm, eps, &mut hn);
+        let mut logits = vec![0f32; vocab];
+        head_mat.matvec(&hn, &mut logits);
+        std::hint::black_box(&logits);
+        let c = t1.elapsed().as_secs_f64() * 1e6;
+        vram_peak = vram_peak.max(process_vram_bytes());
+        if t >= warm {
+            wall.push(w);
+            cpu_t.push(c);
+            if let Some(ns) = g {
+                gpu_t.push(ns / 1e3);
+            }
+        }
+        x = emb[out.token as usize * e..(out.token as usize + 1) * e].to_vec();
+    }
+    let (mw, mc_, mcpu) = (
+        median_of(&mut wall),
+        median_of(&mut gpu_t),
+        median_of(&mut cpu_t),
+    );
+    println!(
+        "per token (median of {n}): device wall {mw:.0} us, device GPU pass {mc_:.0} us (timestamps, warm rerun); CPU chain (4 layers + head) {mcpu:.0} us; wall speedup {:.1}x, GPU pass {:.1}x",
+        mcpu / mw,
+        mcpu / mc_
+    );
+    println!(
+        "process VRAM: peak {:.0} MB during the run (budget 1610 MB), end {:.0} MB; card-wide {:.0} MB",
+        vram_peak as f64 / 1e6,
+        process_vram_bytes() as f64 / 1e6,
+        after_upload_card(&vram_used_path()) as f64 / 1e6
+    );
+}
+
+/// The CPU layers of [`bench_stack`] (kept apart so the bench's own names stay readable).
+mod enum_cpu {
+    use crate::common::layer_ref::CpuLayer;
+    use crate::common::moe_ref::MoeCpu;
+
+    pub enum Cpu<'a> {
+        Dense(Box<CpuLayer<'a>>),
+        Moe(Box<MoeCpu<'a>>),
+    }
 }

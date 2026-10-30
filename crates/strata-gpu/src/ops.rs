@@ -47,6 +47,7 @@ pub struct Ops<'g> {
     expert: wgpu::ComputePipeline,
     swiglu_quant: wgpu::ComputePipeline,
     combine: wgpu::ComputePipeline,
+    argmax: wgpu::ComputePipeline,
 }
 
 /// Buffers of one attention call (spec S19-R007). `kc` and `vc` are the device KV cache of the layer, `sc` the score
@@ -172,6 +173,7 @@ impl<'g> Ops<'g> {
                 include_str!("shaders/matvec_f32.wgsl"),
                 "main",
             ),
+            argmax: pipeline(gpu, "argmax", include_str!("shaders/argmax.wgsl"), "main"),
             route: pipeline(gpu, "route", include_str!("shaders/route.wgsl"), "main"),
             expert: pipeline(
                 gpu,
@@ -386,6 +388,19 @@ impl<'g> Ops<'g> {
             self.gpu,
             &self.route,
             &[(0, lg), (1, probs), (2, ids), (3, wts), (4, &p)],
+            [1, 1, 1],
+        )
+    }
+
+    /// Greedy choice of the `n` logits (S19-R042): writes the lowest index of the largest value to `out[0]` and its
+    /// bits to `out[1]`. The logits must be finite.
+    #[must_use]
+    pub fn argmax(&self, logits: &wgpu::Buffer, out: &wgpu::Buffer, n: u32) -> Step {
+        let p = self.gpu.uniform(&[n, 0, 0, 0]);
+        Step::new(
+            self.gpu,
+            &self.argmax,
+            &[(0, logits), (1, out), (2, &p)],
             [1, 1, 1],
         )
     }
@@ -659,8 +674,40 @@ impl<'g> Ops<'g> {
         n: usize,
     ) -> Result<Vec<f32>, GpuError> {
         let staging = self.gpu.staging((n * 4) as u64);
-        graph.execute(self.gpu, Some((out, &staging, (n * 4) as u64)));
+        graph.execute(self.gpu, Some((out, &staging, (n * 4) as u64)))?;
         self.gpu.map_read_f32(&staging, n)
+    }
+
+    /// Host runner: the device argmax of `logits` (S19-R042): the index (lowest on equal values) and its value.
+    ///
+    /// # Errors
+    /// Read-back failures; `Shape` for an empty or oversized vector.
+    pub fn argmax_host(&self, logits: &[f32]) -> Result<(u32, f32), GpuError> {
+        if logits.is_empty() || logits.len() > crate::stack::MAX_VOCAB {
+            return Err(GpuError::Shape(format!(
+                "argmax of {} values is outside 1..={}",
+                logits.len(),
+                crate::stack::MAX_VOCAB
+            )));
+        }
+        let lg = self.buf_f32(logits);
+        let out = self.buf_zero(8);
+        let mut g = Graph::new();
+        g.push(self.argmax(&lg, &out, logits.len() as u32));
+        let staging = self.gpu.staging(8);
+        g.execute(self.gpu, Some((&out, &staging, 8)))?;
+        let words = self.gpu.map_read(&staging, 8)?;
+        let idx = u32::from_le_bytes(
+            words[0..4]
+                .try_into()
+                .map_err(|_| GpuError::Map("argmax readback".into()))?,
+        );
+        let val = f32::from_le_bytes(
+            words[4..8]
+                .try_into()
+                .map_err(|_| GpuError::Map("argmax readback".into()))?,
+        );
+        Ok((idx, val))
     }
 
     /// Host runner: the Q8_0 quantiser on `x` (length a multiple of 32). Returns the quants as `n` bytes packed in u32
@@ -677,7 +724,7 @@ impl<'g> Ops<'g> {
         let mut g = Graph::new();
         g.push(self.quantize(&xb, &qa, &da, n));
         let staging = self.gpu.staging(u64::from(n));
-        g.execute(self.gpu, Some((&qa, &staging, u64::from(n))));
+        g.execute(self.gpu, Some((&qa, &staging, u64::from(n))))?;
         let words = self
             .gpu
             .map_read(&staging, u64::from(n))?
@@ -727,7 +774,7 @@ impl<'g> Ops<'g> {
         let mut g = Graph::new();
         g.push(self.quantize_act(act, &xb, &qa, &da, n));
         let staging = self.gpu.staging(u64::from(n));
-        g.execute(self.gpu, Some((&qa, &staging, u64::from(n))));
+        g.execute(self.gpu, Some((&qa, &staging, u64::from(n))))?;
         let words = self
             .gpu
             .map_read(&staging, u64::from(n))?
@@ -916,7 +963,7 @@ impl<'g> Ops<'g> {
         let wts = self.buf_zero((k * 4) as u64);
         let mut g = Graph::new();
         g.push(self.route(&lg, &probs, &ids, &wts, n as u32, k as u32, norm));
-        g.execute(self.gpu, None);
+        g.execute(self.gpu, None)?;
         let p_host = self.gpu.download_f32(&probs, n)?;
         let w_host = self.gpu.download_f32(&wts, k)?;
         let ids_out: Vec<u32> = self

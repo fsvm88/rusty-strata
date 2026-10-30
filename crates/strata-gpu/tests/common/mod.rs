@@ -1,6 +1,7 @@
 //! Shared test helpers: a seeded PRNG (S11-R014) and GPU acquisition with an explicit skip note.
 #![allow(dead_code, missing_docs)]
 
+pub mod check;
 pub mod layer_ref;
 pub mod moe_ref;
 
@@ -135,4 +136,34 @@ pub fn kquant_rows(
         }
     }
     out
+}
+
+/// VRAM held by this process's amdgpu DRM clients (`drm-memory-vram` in `/proc/self/fdinfo`), in bytes. Unlike the
+/// card-wide sysfs counter it excludes other programs (the upstream service); it counts what wgpu has allocated, staging
+/// included, until that staging is released (S19-R020).
+pub fn process_vram_bytes() -> u64 {
+    let mut total = 0u64;
+    let Ok(dir) = std::fs::read_dir("/proc/self/fdinfo") else {
+        return 0;
+    };
+    for ent in dir.flatten() {
+        let Ok(text) = std::fs::read_to_string(ent.path()) else {
+            continue;
+        };
+        if !text.contains("drm-driver:\tamdgpu") {
+            continue;
+        }
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("drm-memory-vram:") {
+                let kib: u64 = rest
+                    .trim()
+                    .trim_end_matches(" KiB")
+                    .trim()
+                    .parse()
+                    .unwrap_or(0);
+                total += kib * 1024;
+            }
+        }
+    }
+    total
 }

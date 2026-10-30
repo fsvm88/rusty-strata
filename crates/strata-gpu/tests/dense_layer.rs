@@ -3,6 +3,8 @@
 
 mod common;
 
+use common::check::quant_flips;
+
 use common::layer_ref::{CpuLayer, Weights, head_norm};
 use common::{Rng, gpu_or_skip, rel_err, unit_vec};
 
@@ -16,11 +18,8 @@ const END_TO_END_TOL: f64 = 2e-2;
 const STRICT_TOL: f64 = 1e-3;
 use strata_engine::attention::{AttnShape, KvCache, KvFormat, attend_ungated};
 use strata_engine::ops::{rms_norm_weighted, silu};
-use strata_engine::quant::{quantize_q8_0, quantize_q8_k};
 use strata_engine::rope::rope_text;
-use strata_gpu::{
-    ActKind, DenseLayer, GpuError, LayerKinds, LayerShape, LayerWeights, Ops, WeightKind,
-};
+use strata_gpu::{DenseLayer, GpuError, LayerKinds, LayerShape, LayerWeights, Ops, WeightKind};
 
 /// The bounds one layer run is checked against (S19-R010). `stage`: each stage on the device's own input. `flip`: the
 /// end-to-end output on a token where a quantised activation differs from the CPU's. `strict`: the end-to-end output on a
@@ -145,34 +144,6 @@ fn check_stages(
 
 /// Quants of activation type `act` that differ between two activation vectors, counted over whole blocks (the device's
 /// quantiser against the CPU's, on the same chain). Zero means the two sides quantise identically on this stage.
-fn quant_flips(act: ActKind, cpu_side: &[f32], dev_side: &[f32]) -> usize {
-    fn count<const N: usize>(
-        a: &[strata_engine::quant::Q80Block],
-        b: &[strata_engine::quant::Q80Block],
-    ) -> usize {
-        let _ = N;
-        a.iter()
-            .zip(b)
-            .map(|(x, y)| x.qs.iter().zip(&y.qs).filter(|(p, q)| p != q).count())
-            .sum()
-    }
-    match act {
-        ActKind::Q8_0 => count::<32>(&quantize_q8_0(cpu_side), &quantize_q8_0(dev_side)),
-        ActKind::Q8K => {
-            let (a, b) = (quantize_q8_k(cpu_side), quantize_q8_k(dev_side));
-            a.iter()
-                .zip(&b)
-                .map(|(x, y)| x.qs.iter().zip(&y.qs).filter(|(p, q)| p != q).count())
-                .sum()
-        }
-    }
-}
-
-/// Runs `tokens` consecutive tokens through the device layer and the CPU layer. Every stage is checked on the device's
-/// own inputs (STAGE_TOL). The end-to-end output is checked per token against STRICT_TOL when no quantised activation
-/// differs between the two sides (flip-aware, S19-R010), and against `flip_tol` when one does; the KV cache is
-/// checked against STRICT_TOL at the end. Returns (worst stage error, worst end-to-end error, tokens with a flip, the
-/// worst end-to-end error among those, KV error).
 fn check_shape(
     gpu: &strata_gpu::Gpu,
     ops: &Ops,

@@ -1,15 +1,16 @@
 //! One dense qwen3moe-style transformer layer on the device (spec S19-R009): GQA attention with per-head QK norm and NEOX
-//! rope, then a dense SwiGLU feed-forward, with the device KV cache. The whole layer for one token is one [`Graph`]
-//! and one submission; the host writes the input, the rope table and the token uniform, then reads the output once.
+//! rope, then a dense SwiGLU feed-forward, with the device KV cache. [`DenseDev`] is the layer's device state and its
+//! dispatches (used by [`crate::Stack`] too); [`DenseLayer`] is the single-layer harness the tests use: one graph, one
+//! submission and one readback per token, with its own arena.
 
 use strata_engine::linear::Matrix;
 
-use crate::act::Acts;
-use crate::attn::{AttnDevice, attention};
+use crate::attn::{AttnDevice, KvCache, push_attention};
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Timer};
 use crate::kquant::{LayerKinds, WeightKind};
 use crate::ops::{Ops, rope_table};
+use crate::scratch::{Input, Scratch, ScratchDims};
 
 /// Shape of one layer (spec S19-R009). `ffn` is the dense feed-forward width.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,6 +65,23 @@ impl LayerShape {
         }
         Ok(())
     }
+
+    /// The arena sizes of this layer alone (S19-R039).
+    #[must_use]
+    pub(crate) fn scratch_dims(&self) -> ScratchDims {
+        ScratchDims {
+            e: self.n_embd,
+            qdim: self.n_head * self.head_dim,
+            kvdim: self.n_kv_head * self.head_dim,
+            hd: self.head_dim,
+            nh: self.n_head,
+            mc: self.max_ctx,
+            ffn: self.ffn,
+            down: self.n_embd,
+            ne: 0,
+            m: 0,
+        }
+    }
 }
 
 /// The weights of one layer: norm gains in f32, and each matrix as raw GGUF bytes of its kind (`kinds`, S19-R029;
@@ -97,7 +115,7 @@ pub struct LayerWeights<'a> {
     pub down: &'a [u8],
 }
 
-fn check_matrix(
+pub(crate) fn check_matrix(
     name: &str,
     data: &[u8],
     rows: usize,
@@ -110,7 +128,7 @@ fn check_matrix(
         .map_err(|e| GpuError::Shape(format!("{name}: {e}")))
 }
 
-fn check_len(name: &str, got: usize, want: usize) -> Result<(), GpuError> {
+pub(crate) fn check_len(name: &str, got: usize, want: usize) -> Result<(), GpuError> {
     if got == want {
         Ok(())
     } else {
@@ -150,78 +168,77 @@ pub struct LayerTrace {
     pub ffn_o: Vec<f32>,
 }
 
-/// Buffers behind [`LayerTrace`], in the same order.
-struct TraceBufs {
-    h1: wgpu::Buffer,
-    q_raw: wgpu::Buffer,
-    k_raw: wgpu::Buffer,
-    qn: wgpu::Buffer,
-    kn: wgpu::Buffer,
-    q_rot: wgpu::Buffer,
-    att: wgpu::Buffer,
-    att_o: wgpu::Buffer,
-    x1: wgpu::Buffer,
-    h2: wgpu::Buffer,
-    act: wgpu::Buffer,
-    ffn_o: wgpu::Buffer,
-}
-
-/// The per-token buffers a layer's graph reads and writes at its ends: the input, the token uniform, the rope table,
-/// the output, and the staging buffer for the one readback.
-pub(crate) struct TokenIo {
-    pub x_in: wgpu::Buffer,
-    pub tok: wgpu::Buffer,
-    pub cs: wgpu::Buffer,
-    pub x_out: wgpu::Buffer,
-    pub staging: wgpu::Buffer,
-}
-
-/// Runs one token through `graph` for a layer of shape `s` at position `pos` (S19-R001): writes the input, the token
-/// uniform and the rope table, submits the graph with the output copy, and reads the output back. The caller checks
-/// the position and advances it.
-pub(crate) fn run_token(
-    gpu: &Gpu,
-    graph: &Graph,
-    s: &LayerShape,
-    io: &TokenIo,
-    pos: usize,
-    x: &[f32],
-) -> Result<Vec<f32>, GpuError> {
-    let (e, hd) = (s.n_embd, s.head_dim);
+/// Writes the per-token inputs of the arena for position `pos`: the rope table and the token uniform `{pos, n_cells}`.
+pub(crate) fn write_token(gpu: &Gpu, sc: &Scratch, pos: usize, hd: usize, rope_base: f32) {
     let p = pos as u32;
-    gpu.write(&io.x_in, &f32_bytes(x));
     gpu.write(
-        &io.tok,
+        &sc.tok,
         &[p, p + 1, 0, 0]
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect::<Vec<u8>>(),
     );
-    gpu.write(&io.cs, &f32_bytes(&rope_table(hd, p, s.rope_base)));
-    graph.execute(gpu, Some((&io.x_out, &io.staging, (e * 4) as u64)));
-    gpu.map_read_f32(&io.staging, e)
+    gpu.write(&sc.cs, &f32_bytes(&rope_table(hd, p, rope_base)));
 }
 
-/// A device-resident layer: weights, KV cache, scratch, and the token graph.
-pub struct DenseLayer {
-    shape: LayerShape,
-    graph: Graph,
-    timer: Option<Timer>,
-    io: TokenIo,
-    kc: wgpu::Buffer,
-    vc: wgpu::Buffer,
-    trace: TraceBufs,
+/// The residual buffers one token reads and writes, and the staging buffer of its readback.
+pub(crate) struct Readout<'a> {
+    /// The input residual.
+    pub x_in: &'a wgpu::Buffer,
+    /// The output residual, copied out after the graph.
+    pub x_out: &'a wgpu::Buffer,
+    /// The mappable copy of `x_out`.
+    pub staging: &'a wgpu::Buffer,
+}
+
+/// Runs one token through `graph` (S19-R001): writes the input and the token inputs, submits the graph with the copy of
+/// the output into the staging buffer, and reads the output back. The caller checks the position and advances it.
+pub(crate) fn run_token(
+    gpu: &Gpu,
+    graph: &Graph,
+    sc: &Scratch,
+    s: &LayerShape,
+    io: &Readout,
     pos: usize,
-    last_timed: Option<f64>,
+    x: &[f32],
+) -> Result<Vec<f32>, GpuError> {
+    let e = s.n_embd;
+    gpu.check()?;
+    gpu.write(io.x_in, &f32_bytes(x));
+    write_token(gpu, sc, pos, s.head_dim, s.rope_base);
+    graph.execute(gpu, Some((io.x_out, io.staging, (e * 4) as u64)))?;
+    gpu.map_read_f32(io.staging, e)
 }
 
-impl DenseLayer {
-    /// Uploads the weights and builds the token graph. The weight and scratch buffers are owned by the graph's bind
-    /// groups and by this struct; dropping the layer releases them.
+/// The device state of one dense layer: weights, KV cache, the residual input and output, and its dispatches.
+pub(crate) struct DenseDev {
+    pub shape: LayerShape,
+    attn: AttnDevice,
+    pub cache: KvCache,
+    ffn_norm: wgpu::Buffer,
+    wgate: wgpu::Buffer,
+    wup: wgpu::Buffer,
+    wdown: wgpu::Buffer,
+    kinds: LayerKinds,
+    /// The residual this layer reads (the token input, or the previous layer's output).
+    pub x_in: wgpu::Buffer,
+    /// The residual this layer writes.
+    pub x_out: wgpu::Buffer,
+    /// Raw GGUF bytes of the weights, as uploaded (f32 gains included).
+    pub weight_bytes: u64,
+}
+
+impl DenseDev {
+    /// Checks the shape and every weight (before any upload), uploads them, and allocates the KV cache and the output.
     ///
     /// # Errors
-    /// [`GpuError::Shape`] for a shape or a weight that does not fit (checked before any upload).
-    pub fn new(ops: &Ops, shape: LayerShape, w: &LayerWeights) -> Result<Self, GpuError> {
+    /// [`GpuError::Shape`] for a shape or weight that does not fit; the arena's allocation errors otherwise.
+    pub fn new(
+        gpu: &Gpu,
+        shape: LayerShape,
+        w: &LayerWeights,
+        x_in: wgpu::Buffer,
+    ) -> Result<Self, GpuError> {
         shape.validate()?;
         let (e, hd, nh, nkv, f) = (
             shape.n_embd,
@@ -244,15 +261,17 @@ impl DenseLayer {
         check_matrix("up", w.up, f, e, k.up)?;
         check_matrix("down", w.down, e, f, k.down)?;
 
-        let gpu = ops.gpu();
-        let st = |bytes: usize| {
-            gpu.storage_zeroed(
-                bytes as u64,
-                wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-            )
-        };
         let gain = |g: &[f32]| gpu.upload(&f32_bytes(g));
-        let adev = AttnDevice {
+        let weight_bytes = (w.q.len()
+            + w.k.len()
+            + w.v.len()
+            + w.o.len()
+            + w.gate.len()
+            + w.up.len()
+            + w.down.len()
+            + 4 * (w.attn_norm.len() + w.q_norm.len() + w.k_norm.len() + w.ffn_norm.len()))
+            as u64;
+        let attn = AttnDevice {
             attn_norm: gain(w.attn_norm),
             q_norm: gain(w.q_norm),
             k_norm: gain(w.k_norm),
@@ -262,80 +281,105 @@ impl DenseLayer {
             wo: gpu.upload(w.o),
             kinds: k.attn,
         };
-        let ffn_norm = gain(w.ffn_norm);
-        let (wgate, wup, wdown) = (gpu.upload(w.gate), gpu.upload(w.up), gpu.upload(w.down));
-
-        let a = attention(gpu, ops, &shape, &adev);
-        let eps = shape.eps;
-        let mut g = Graph::new();
-        for step in a.steps {
-            g.push(step);
-        }
-        let h2 = st(e * 4);
-        let gate = st(f * 4);
-        let up = st(f * 4);
-        let act = st(f * 4);
-        let ffn_o = st(e * 4);
-        let x_out = st(e * 4);
-        let tok_bufs = (a.x_in.clone(), a.tok.clone(), a.cs.clone());
-        let h2_acts = Acts::new(gpu, e, &[k.gate.act(), k.up.act()]);
-        let act_acts = Acts::new(gpu, f, &[k.down.act()]);
-        g.push(ops.rmsnorm(&a.x1, &ffn_norm, &h2, e as u32, 1, eps));
-        for step in h2_acts.steps(ops, &h2) {
-            g.push(step);
-        }
-        let (qa_g, da_g) = h2_acts.get(k.gate.act());
-        let (qa_u, da_u) = h2_acts.get(k.up.act());
-        g.push(ops.matvec_kind(k.gate, &wgate, qa_g, da_g, &gate, f as u32, e as u32));
-        g.push(ops.matvec_kind(k.up, &wup, qa_u, da_u, &up, f as u32, e as u32));
-        g.push(ops.silu_mul(&gate, &up, &act, f as u32));
-        for step in act_acts.steps(ops, &act) {
-            g.push(step);
-        }
-        let (qa_d, da_d) = act_acts.get(k.down.act());
-        g.push(ops.matvec_kind(k.down, &wdown, qa_d, da_d, &ffn_o, e as u32, f as u32));
-        g.push(ops.add(&a.x1, &ffn_o, &x_out, e as u32));
-
-        let trace = TraceBufs {
-            h1: a.h1.clone(),
-            q_raw: a.q_raw.clone(),
-            k_raw: a.k_raw.clone(),
-            qn: a.qn.clone(),
-            kn: a.kn.clone(),
-            q_rot: a.q_rot.clone(),
-            att: a.att.clone(),
-            att_o: a.att_o.clone(),
-            x1: a.x1.clone(),
-            h2: h2.clone(),
-            act: act.clone(),
-            ffn_o: ffn_o.clone(),
-        };
-        let staging = gpu.staging((e * 4) as u64);
-        let (x_in, tok, cs) = tok_bufs;
-        let io = TokenIo {
-            x_in,
-            tok,
-            cs,
-            x_out,
-            staging,
-        };
+        let usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST;
         Ok(Self {
             shape,
-            graph: g,
-            timer: Timer::new(gpu),
-            io,
-            kc: a.kc,
-            vc: a.vc,
-            trace,
-            pos: 0,
-            last_timed: None,
+            attn,
+            cache: KvCache::new(gpu, &shape)?,
+            ffn_norm: gain(w.ffn_norm),
+            wgate: gpu.upload(w.gate),
+            wup: gpu.upload(w.up),
+            wdown: gpu.upload(w.down),
+            kinds: k,
+            x_in,
+            x_out: gpu.buffer((e * 4) as u64, usage)?,
+            weight_bytes,
+        })
+    }
+
+    /// Appends this layer's dispatches (attention, then the dense FFN) to `g`, with the arena `sc`.
+    pub fn push(&self, ops: &Ops, g: &mut Graph, sc: &Scratch) {
+        let s = &self.shape;
+        let (e, f, k) = (s.n_embd, s.ffn, self.kinds);
+        push_attention(ops, g, s, &self.attn, sc, &self.x_in, &self.cache);
+        g.push(ops.rmsnorm(&sc.x1, &self.ffn_norm, &sc.h2, e as u32, 1, s.eps));
+        sc.quantise(ops, g, Input::H2, &[k.gate.act(), k.up.act()], &sc.h2, e);
+        let (qa_g, da_g) = sc.quant(Input::H2, k.gate.act());
+        let (qa_u, da_u) = sc.quant(Input::H2, k.up.act());
+        g.push(ops.matvec_kind(
+            k.gate,
+            &self.wgate,
+            qa_g,
+            da_g,
+            &sc.gate,
+            f as u32,
+            e as u32,
+        ));
+        g.push(ops.matvec_kind(k.up, &self.wup, qa_u, da_u, &sc.up, f as u32, e as u32));
+        g.push(ops.silu_mul(&sc.gate, &sc.up, &sc.act, f as u32));
+        sc.quantise(ops, g, Input::Act, &[k.down.act()], &sc.act, f);
+        let (qa_d, da_d) = sc.quant(Input::Act, k.down.act());
+        g.push(ops.matvec_kind(
+            k.down,
+            &self.wdown,
+            qa_d,
+            da_d,
+            &sc.ffn_o,
+            e as u32,
+            f as u32,
+        ));
+        g.push(ops.add(&sc.x1, &sc.ffn_o, &self.x_out, e as u32));
+    }
+}
+
+/// A device-resident dense layer, run alone: weights, KV cache, arena, and the token graph.
+pub struct DenseLayer {
+    dev: DenseDev,
+    scratch: Scratch,
+    graph: Graph,
+    timer: Option<Timer>,
+    staging: wgpu::Buffer,
+    pos: usize,
+    last_timed: Option<f64>,
+}
+
+impl DenseLayer {
+    /// Uploads the weights and builds the token graph. Dropping the layer releases its buffers.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a shape or a weight that does not fit (checked before any upload); the errors of the
+    /// allocations and of wgpu's validation, captured inside the constructor's error scope (S19-R036).
+    pub fn new(ops: &Ops, shape: LayerShape, w: &LayerWeights) -> Result<Self, GpuError> {
+        let gpu = ops.gpu();
+        gpu.scoped("DenseLayer::new", || {
+            shape.validate()?;
+            let usage = wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST;
+            let x_in = gpu.buffer((shape.n_embd * 4) as u64, usage)?;
+            let dev = DenseDev::new(gpu, shape, w, x_in)?;
+            let scratch = Scratch::new(gpu, shape.scratch_dims())?;
+            let mut graph = Graph::new();
+            dev.push(ops, &mut graph, &scratch);
+            let staging = gpu.staging((shape.n_embd * 4) as u64);
+            Ok(Self {
+                dev,
+                scratch,
+                graph,
+                timer: Timer::new(gpu),
+                staging,
+                pos: 0,
+                last_timed: None,
+            })
         })
     }
 
     /// The shape this layer was built for.
     #[must_use]
     pub fn shape(&self) -> &LayerShape {
-        &self.shape
+        &self.dev.shape
     }
 
     /// Tokens processed so far (the next token's position).
@@ -353,29 +397,55 @@ impl DenseLayer {
     /// Bytes of device KV cache this layer holds (both sides, f32, full capacity).
     #[must_use]
     pub fn kv_bytes(&self) -> usize {
-        2 * self.shape.max_ctx * self.shape.n_kv_head * self.shape.head_dim * 4
+        let s = &self.dev.shape;
+        2 * s.max_ctx * s.n_kv_head * s.head_dim * 4
+    }
+
+    /// Bytes of this layer's arena (S19-R039): the per-token scratch it holds alone.
+    #[must_use]
+    pub fn scratch_bytes(&self) -> u64 {
+        self.scratch.bytes()
+    }
+
+    /// Raw GGUF bytes of the weights this layer uploaded.
+    #[must_use]
+    pub fn weight_bytes(&self) -> u64 {
+        self.dev.weight_bytes
     }
 
     /// Runs one token through the layer and returns its output (`n_embd` values). One submission, one readback.
     ///
     /// # Errors
-    /// [`GpuError::Shape`] for a wrong input length or a full context (never wraps); [`GpuError::Map`] or
-    /// [`GpuError::Device`] from the readback.
+    /// [`GpuError::Shape`] for a wrong input length or a full context (never wraps); [`GpuError::Map`],
+    /// [`GpuError::DeviceLost`] or a stored validation error from the device.
     pub fn forward(&mut self, gpu: &Gpu, x: &[f32]) -> Result<Vec<f32>, GpuError> {
-        let e = self.shape.n_embd;
+        let e = self.dev.shape.n_embd;
         if x.len() != e {
             return Err(GpuError::Shape(format!(
                 "input has {} values, want {e}",
                 x.len()
             )));
         }
-        if self.pos >= self.shape.max_ctx {
+        if self.pos >= self.dev.shape.max_ctx {
             return Err(GpuError::Shape(format!(
                 "context full: position {} of {}",
-                self.pos, self.shape.max_ctx
+                self.pos, self.dev.shape.max_ctx
             )));
         }
-        let out = run_token(gpu, &self.graph, &self.shape, &self.io, self.pos, x)?;
+        let io = Readout {
+            x_in: &self.dev.x_in,
+            x_out: &self.dev.x_out,
+            staging: &self.staging,
+        };
+        let out = run_token(
+            gpu,
+            &self.graph,
+            &self.scratch,
+            &self.dev.shape,
+            &io,
+            self.pos,
+            x,
+        )?;
         self.pos += 1;
         Ok(out)
     }
@@ -410,14 +480,9 @@ impl DenseLayer {
     /// # Errors
     /// As [`Gpu::download_f32`].
     pub fn trace(&self, gpu: &Gpu) -> Result<LayerTrace, GpuError> {
-        let (e, hd, nh, nkv, f) = (
-            self.shape.n_embd,
-            self.shape.head_dim,
-            self.shape.n_head,
-            self.shape.n_kv_head,
-            self.shape.ffn,
-        );
-        let t = &self.trace;
+        let s = &self.dev.shape;
+        let (e, hd, nh, nkv, f) = (s.n_embd, s.head_dim, s.n_head, s.n_kv_head, s.ffn);
+        let t = &self.scratch;
         let d = |b: &wgpu::Buffer, n: usize| gpu.download_f32(b, n);
         Ok(LayerTrace {
             h1: d(&t.h1, e)?,
@@ -441,10 +506,11 @@ impl DenseLayer {
     /// # Errors
     /// As [`Gpu::download_f32`].
     pub fn kv_host(&self, gpu: &Gpu, cells: usize) -> Result<(Vec<f32>, Vec<f32>), GpuError> {
-        let n = cells * self.shape.n_kv_head * self.shape.head_dim;
+        let s = &self.dev.shape;
+        let n = cells * s.n_kv_head * s.head_dim;
         Ok((
-            gpu.download_f32(&self.kc, n)?,
-            gpu.download_f32(&self.vc, n)?,
+            gpu.download_f32(&self.dev.cache.kc, n)?,
+            gpu.download_f32(&self.dev.cache.vc, n)?,
         ))
     }
 }

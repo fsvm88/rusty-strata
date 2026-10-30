@@ -1,0 +1,557 @@
+//! A device graph of N transformer layers, a final norm, an output head and a greedy argmax, run as one submission per
+//! token (spec S19-R041..R043). The layers are dense (S19-R009) or MoE (S19-R018), each with its own KV cache and its own
+//! weight kinds, and they share one arena (S19-R039). The host supplies the input embedding of each token (there is no
+//! model loader yet, G3b) and reads back one small buffer: the token, its logit, and the routing of every MoE layer.
+
+use crate::attn::KvCache;
+use crate::gpu::{Gpu, GpuError, f32_bytes};
+use crate::graph::{Copy, Graph, Timer};
+use crate::kquant::WeightKind;
+use crate::layer::{DenseDev, LayerShape, LayerWeights, check_len, check_matrix, write_token};
+use crate::moe_layer::{MoeDev, MoeLayerWeights, MoeShape};
+use crate::ops::Ops;
+use crate::scratch::{Input, Scratch, ScratchDims};
+
+/// Largest vocabulary: the head is one dispatch of one workgroup per 8 rows, at most 65535 workgroups (S19-R042).
+pub const MAX_VOCAB: usize = 65535 * 8;
+
+/// One layer of a stack.
+pub enum StackLayer<'a> {
+    /// A dense SwiGLU layer (S19-R009).
+    Dense {
+        /// The layer shape.
+        shape: LayerShape,
+        /// Its weights.
+        w: LayerWeights<'a>,
+    },
+    /// An MoE layer (S19-R018).
+    Moe {
+        /// The layer shape (its `layer` part is the attention shape).
+        shape: MoeShape,
+        /// Its weights.
+        w: MoeLayerWeights<'a>,
+    },
+}
+
+impl StackLayer<'_> {
+    fn layer(&self) -> &LayerShape {
+        match self {
+            Self::Dense { shape, .. } => shape,
+            Self::Moe { shape, .. } => &shape.layer,
+        }
+    }
+
+    fn scratch_dims(&self) -> ScratchDims {
+        match self {
+            Self::Dense { shape, .. } => shape.scratch_dims(),
+            Self::Moe { shape, .. } => shape.scratch_dims(),
+        }
+    }
+}
+
+/// The head: the final RMS norm gain, the output projection (`vocab` rows of `n_embd`, of `kind`, raw GGUF bytes).
+pub struct Head<'a> {
+    /// Weight kind of the projection (its activation type quantises the normed hidden state).
+    pub kind: WeightKind,
+    /// Vocabulary size (rows of the projection).
+    pub vocab: usize,
+    /// Final norm gain `[n_embd]`.
+    pub norm: &'a [f32],
+    /// Projection bytes, `vocab x n_embd` of `kind`.
+    pub w: &'a [u8],
+    /// RMS norm epsilon.
+    pub eps: f32,
+}
+
+/// The result of one token: the greedy token, its logit, and the experts each MoE layer selected (slot order, layers
+/// in order, dense layers skipped).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenOut {
+    /// The argmax token (the lowest index on equal logits).
+    pub token: u32,
+    /// Its logit.
+    pub logit: f32,
+    /// Per MoE layer: the selected expert ids.
+    pub routes: Vec<Vec<u32>>,
+}
+
+/// Per-layer intermediates copied out during a traced token (test builds only, S19-R044).
+struct StageBufs {
+    h1: wgpu::Buffer,
+    att: wgpu::Buffer,
+    h2: wgpu::Buffer,
+    act: wgpu::Buffer,
+    /// Bytes of each buffer for this layer (its own sizes, not the arena's).
+    sizes: [usize; 4],
+}
+
+/// One layer's traced values for the last token (see [`Stack::trace`]).
+#[derive(Clone, Debug, Default)]
+pub struct StackLayerTrace {
+    /// Output residual of the layer `[n_embd]`.
+    pub x_out: Vec<f32>,
+    /// Attention input after RMS norm.
+    pub h1: Vec<f32>,
+    /// Attention output before the output projection.
+    pub att: Vec<f32>,
+    /// FFN input after RMS norm.
+    pub h2: Vec<f32>,
+    /// SwiGLU activation (`[ffn]` dense, `[slot][ffn]` MoE).
+    pub act: Vec<f32>,
+    /// Selected experts (MoE; empty for a dense layer).
+    pub ids: Vec<u32>,
+    /// Selected weights (MoE; empty for a dense layer).
+    pub wts: Vec<f32>,
+}
+
+/// The traced values of the last token: per layer, the final normed hidden state, and the head's logits.
+#[derive(Clone, Debug, Default)]
+pub struct StackTrace {
+    /// Per layer, in order.
+    pub layers: Vec<StackLayerTrace>,
+    /// The head's input (the final RMS norm of the last layer's output) `[n_embd]`.
+    pub head_in: Vec<f32>,
+    /// The logits `[vocab]`.
+    pub logits: Vec<f32>,
+}
+
+/// Device bytes of a stack by category (exact, from the buffers each part allocated).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StackMemory {
+    /// Raw GGUF bytes of every layer's weights, the head, and the f32 gains.
+    pub weights: u64,
+    /// KV caches of all layers (f32, full capacity).
+    pub kv: u64,
+    /// The shared arena (S19-R039).
+    pub arena: u64,
+    /// The per-layer outputs, expert ids and weights, the head's logits and the readback buffers.
+    pub per_layer: u64,
+}
+
+enum Dev {
+    /// Boxed (both variants): the device state is large, and the enum is held in a vector.
+    Dense(Box<DenseDev>),
+    Moe(Box<MoeDev>),
+}
+
+impl Dev {
+    fn x_out(&self) -> &wgpu::Buffer {
+        match self {
+            Self::Dense(d) => &d.x_out,
+            Self::Moe(d) => &d.x_out,
+        }
+    }
+
+    fn cache(&self) -> &KvCache {
+        match self {
+            Self::Dense(d) => &d.cache,
+            Self::Moe(d) => &d.cache,
+        }
+    }
+
+    fn weight_bytes(&self) -> u64 {
+        match self {
+            Self::Dense(d) => d.weight_bytes,
+            Self::Moe(d) => d.weight_bytes,
+        }
+    }
+
+    fn push(&self, ops: &Ops, g: &mut Graph, sc: &Scratch) {
+        match self {
+            Self::Dense(d) => d.push(ops, g, sc),
+            Self::Moe(d) => d.push(ops, g, sc),
+        }
+    }
+}
+
+/// A device-resident stack of layers with its head (S19-R041..R043).
+pub struct Stack {
+    layers: Vec<(Dev, LayerShape, usize)>,
+    scratch: Scratch,
+    graph: Graph,
+    timer: Option<Timer>,
+    x_in: wgpu::Buffer,
+    head_kind: WeightKind,
+    vocab: usize,
+    logits: wgpu::Buffer,
+    out_bytes: u64,
+    staging: wgpu::Buffer,
+    tail: Vec<Copy>,
+    traces: Vec<StageBufs>,
+    route_words: Vec<usize>,
+    weight_bytes: u64,
+    pos: usize,
+    max_ctx: usize,
+    last_timed: Option<f64>,
+}
+
+impl Stack {
+    /// Checks the layers and the head, uploads the weights, and builds the one-token graph. With `trace` set, the graph
+    /// also copies each layer's stage activations out for [`Stack::trace`] (test builds; this breaks the timing, so a
+    /// traced stack is not timed).
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] when the layers do not share one attention shape, a layer or the head does not fit, or the
+    /// vocabulary is past [`MAX_VOCAB`]; the allocation and validation errors of the constructor's scope (S19-R036).
+    pub fn new(
+        ops: &Ops,
+        layers: &[StackLayer],
+        head: &Head,
+        trace: bool,
+    ) -> Result<Self, GpuError> {
+        let gpu = ops.gpu();
+        gpu.scoped("Stack::new", || {
+            let first = layers
+                .first()
+                .ok_or_else(|| GpuError::Shape("a stack needs at least one layer".into()))?
+                .layer();
+            let mut dims = ScratchDims::default();
+            for l in layers {
+                let s = l.layer();
+                let same = s.n_embd == first.n_embd
+                    && s.n_head == first.n_head
+                    && s.n_kv_head == first.n_kv_head
+                    && s.head_dim == first.head_dim
+                    && s.max_ctx == first.max_ctx
+                    && s.eps == first.eps
+                    && s.rope_base == first.rope_base;
+                if !same {
+                    return Err(GpuError::Shape(
+                        "all layers must share one attention shape (n_embd, heads, head_dim, max_ctx, eps, rope_base)"
+                            .into(),
+                    ));
+                }
+                let d = l.scratch_dims();
+                dims = ScratchDims {
+                    e: d.e,
+                    qdim: d.qdim,
+                    kvdim: d.kvdim,
+                    hd: d.hd,
+                    nh: d.nh,
+                    mc: d.mc,
+                    ffn: dims.ffn.max(d.ffn),
+                    down: dims.down.max(d.down),
+                    ne: dims.ne.max(d.ne),
+                    m: dims.m.max(d.m),
+                };
+            }
+            let e = first.n_embd;
+            if head.vocab == 0 || head.vocab > MAX_VOCAB {
+                return Err(GpuError::Shape(format!(
+                    "vocabulary of {} rows is outside 1..={MAX_VOCAB}",
+                    head.vocab
+                )));
+            }
+            if head.eps.is_nan() || head.eps <= 0.0 {
+                return Err(GpuError::Shape("head eps must be positive".into()));
+            }
+            check_len("head norm", head.norm.len(), e)?;
+            check_matrix("head", head.w, head.vocab, e, head.kind)?;
+
+            let usage = wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST;
+            let x_in = gpu.buffer((e * 4) as u64, usage)?;
+            let mut cur = x_in.clone();
+            let mut devs: Vec<(Dev, LayerShape, usize)> = Vec::with_capacity(layers.len());
+            for l in layers {
+                let (dev, k) = match l {
+                    StackLayer::Dense { shape, w } => {
+                        shape.validate()?;
+                        (Dev::Dense(Box::new(DenseDev::new(gpu, *shape, w, cur.clone())?)), 0)
+                    }
+                    StackLayer::Moe { shape, w } => {
+                        (Dev::Moe(Box::new(MoeDev::new(gpu, *shape, w, cur.clone())?)), shape.n_used)
+                    }
+                };
+                cur = dev.x_out().clone();
+                devs.push((dev, *l.layer(), k));
+            }
+            let scratch = Scratch::new(gpu, dims)?;
+            let head_norm = gpu.upload(&f32_bytes(head.norm));
+            let head_w = gpu.upload(head.w);
+            let logits = gpu.buffer((head.vocab * 4) as u64, usage)?;
+            let route_words: Vec<usize> = devs.iter().map(|d| d.2).collect();
+            let total_words = 2 + route_words.iter().sum::<usize>();
+            let out_bytes = (total_words * 4) as u64;
+            let out = gpu.buffer(out_bytes, usage)?;
+            let staging = gpu.staging(out_bytes);
+
+            let mut g = Graph::new();
+            let mut traces = Vec::new();
+            for (dev, shape, _) in &devs {
+                dev.push(ops, &mut g, &scratch);
+                if trace {
+                    let (qdim, f) = (shape.n_head * shape.head_dim, shape.ffn);
+                    let k_ffn = match dev {
+                        Dev::Dense(_) => f,
+                        Dev::Moe(d) => d.shape.n_used * f,
+                    };
+                    let sizes = [e * 4, qdim * 4, e * 4, k_ffn * 4];
+                    let mk = |b: usize| gpu.buffer(b as u64, usage);
+                    let st = StageBufs {
+                        h1: mk(sizes[0])?,
+                        att: mk(sizes[1])?,
+                        h2: mk(sizes[2])?,
+                        act: mk(sizes[3])?,
+                        sizes,
+                    };
+                    g.push_copy(Copy::new(&scratch.h1, 0, &st.h1, 0, sizes[0] as u64));
+                    g.push_copy(Copy::new(&scratch.att, 0, &st.att, 0, sizes[1] as u64));
+                    g.push_copy(Copy::new(&scratch.h2, 0, &st.h2, 0, sizes[2] as u64));
+                    g.push_copy(Copy::new(&scratch.act, 0, &st.act, 0, sizes[3] as u64));
+                    traces.push(st);
+                }
+            }
+            let last = devs.last().map(|d| d.0.x_out().clone()).unwrap_or_else(|| x_in.clone());
+            g.push(ops.rmsnorm(&last, &head_norm, &scratch.h2, e as u32, 1, head.eps));
+            scratch.quantise(ops, &mut g, Input::Head, &[head.kind.act()], &scratch.h2, e);
+            let (qa, da) = scratch.quant(Input::Head, head.kind.act());
+            g.push(ops.matvec_kind(
+                head.kind,
+                &head_w,
+                qa,
+                da,
+                &logits,
+                head.vocab as u32,
+                e as u32,
+            ));
+            g.push(ops.argmax(&logits, &out, head.vocab as u32));
+
+            // The readback: each MoE layer's ids into its slot of `out`, then the whole of `out` into the staging buffer.
+            let mut tail = Vec::new();
+            let mut word = 2usize;
+            for (dev, _, k) in &devs {
+                if let Dev::Moe(d) = dev {
+                    tail.push(Copy::new(&d.ids, 0, &out, (word * 4) as u64, (k * 4) as u64));
+                }
+                word += k;
+            }
+            tail.push(Copy::new(&out, 0, &staging, 0, out_bytes));
+
+            let weight_bytes = devs.iter().map(|d| d.0.weight_bytes()).sum::<u64>()
+                + head.w.len() as u64
+                + 4 * (head.norm.len() as u64);
+            let timer = Timer::new(gpu);
+            Ok(Self {
+                layers: devs,
+                scratch,
+                graph: g,
+                timer,
+                x_in,
+                head_kind: head.kind,
+                vocab: head.vocab,
+                logits,
+                out_bytes,
+                staging,
+                tail,
+                traces,
+                route_words,
+                weight_bytes,
+                pos: 0,
+                max_ctx: first.max_ctx,
+                last_timed: None,
+            })
+        })
+    }
+
+    /// Layers in the stack.
+    #[must_use]
+    pub fn layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Tokens processed so far (the next position).
+    #[must_use]
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Dispatches per token (layers, head and argmax).
+    #[must_use]
+    pub fn dispatches(&self) -> usize {
+        self.graph.len()
+    }
+
+    /// Head kind and vocabulary size, for the caller's checks.
+    #[must_use]
+    pub fn head(&self) -> (WeightKind, usize) {
+        (self.head_kind, self.vocab)
+    }
+
+    /// Device bytes by category (S19-R040). Exact: the buffers this stack allocated, and the weights as uploaded.
+    #[must_use]
+    pub fn memory(&self) -> StackMemory {
+        let e = self.layers.first().map_or(0, |l| l.1.n_embd) as u64;
+        let per_layer_outputs: u64 = self.layers.iter().map(|_| e * 4).sum();
+        let routes: u64 = self
+            .layers
+            .iter()
+            .map(|(_, _, k)| 2 * (*k as u64) * 4)
+            .sum();
+        let traces: u64 = self
+            .traces
+            .iter()
+            .map(|t| t.sizes.iter().map(|&b| b as u64).sum::<u64>())
+            .sum();
+        StackMemory {
+            weights: self.weight_bytes,
+            kv: self.kv_bytes(),
+            arena: self.scratch.bytes(),
+            per_layer: per_layer_outputs
+                + routes
+                + (self.vocab * 4) as u64
+                + 2 * self.out_bytes
+                + e * 4
+                + traces,
+        }
+    }
+
+    fn kv_bytes(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|(_, s, _)| (2 * s.max_ctx * s.n_kv_head * s.head_dim * 4) as u64)
+            .sum()
+    }
+
+    /// Runs one token: writes the input embedding `x`, submits the graph and the readback copies once, and reads the
+    /// token, its logit and the MoE routing back (one readback).
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a wrong input length or a full context (never wraps); [`GpuError::Map`],
+    /// [`GpuError::DeviceLost`] or a stored validation error from the device.
+    pub fn forward(&mut self, gpu: &Gpu, x: &[f32]) -> Result<TokenOut, GpuError> {
+        gpu.check()?;
+        let (_, s0, _) = self
+            .layers
+            .first()
+            .ok_or_else(|| GpuError::Shape("a stack needs at least one layer".into()))?;
+        let (e, hd, rope) = (s0.n_embd, s0.head_dim, s0.rope_base);
+        if x.len() != e {
+            return Err(GpuError::Shape(format!(
+                "input has {} values, want {e}",
+                x.len()
+            )));
+        }
+        if self.pos >= self.max_ctx {
+            return Err(GpuError::Shape(format!(
+                "context full: position {} of {}",
+                self.pos, self.max_ctx
+            )));
+        }
+        gpu.write(&self.x_in, &f32_bytes(x));
+        write_token(gpu, &self.scratch, self.pos, hd, rope);
+        self.graph.execute_copies(gpu, &self.tail)?;
+        let raw = gpu.map_read(&self.staging, self.out_bytes)?;
+        let words: Vec<u32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let mut routes = Vec::new();
+        let mut at = 2usize;
+        for &k in &self.route_words {
+            if k > 0 {
+                routes.push(words[at..at + k].to_vec());
+            }
+            at += k;
+        }
+        self.pos += 1;
+        Ok(TokenOut {
+            token: words[0],
+            logit: f32::from_bits(words[1]),
+            routes,
+        })
+    }
+
+    /// GPU time of the last token's graph (dispatches only) in nanoseconds, by re-running it with the same inputs (the
+    /// same KV cells are written with the same values). `None` without timestamp queries, before the first token, or on
+    /// a traced stack.
+    ///
+    /// # Errors
+    /// As [`Graph::execute_timed`].
+    pub fn time_last_token(&mut self, gpu: &Gpu) -> Result<Option<f64>, GpuError> {
+        if !self.traces.is_empty() {
+            return Ok(None);
+        }
+        let Some(timer) = &self.timer else {
+            return Ok(None);
+        };
+        if self.pos == 0 {
+            return Ok(None);
+        }
+        let ns = self.graph.execute_timed(gpu, timer)?;
+        self.last_timed = Some(ns);
+        Ok(Some(ns))
+    }
+
+    /// The most recent [`Stack::time_last_token`] result.
+    #[must_use]
+    pub fn last_timed_ns(&self) -> Option<f64> {
+        self.last_timed
+    }
+
+    /// The traced values of the last token (test readback: one extra submission per buffer). Needs a stack built with
+    /// `trace` set.
+    ///
+    /// # Errors
+    /// [`GpuError::Unsupported`] on an untraced stack; the readback errors otherwise.
+    pub fn trace(&self, gpu: &Gpu) -> Result<StackTrace, GpuError> {
+        if self.traces.is_empty() {
+            return Err(GpuError::Unsupported(
+                "the stack was built without trace".into(),
+            ));
+        }
+        let mut layers: Vec<StackLayerTrace> = Vec::with_capacity(self.layers.len());
+        for ((dev, s, k), st) in self.layers.iter().zip(&self.traces) {
+            let e = s.n_embd;
+            let (ids, wts) = match dev {
+                Dev::Moe(d) => (
+                    gpu.download(&d.ids, (k * 4) as u64)?
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| u32::from_le_bytes(*c))
+                        .collect(),
+                    gpu.download_f32(&d.wts, *k)?,
+                ),
+                Dev::Dense(_) => (Vec::new(), Vec::new()),
+            };
+            layers.push(StackLayerTrace {
+                x_out: gpu.download_f32(dev.x_out(), e)?,
+                h1: gpu.download_f32(&st.h1, st.sizes[0] / 4)?,
+                att: gpu.download_f32(&st.att, st.sizes[1] / 4)?,
+                h2: gpu.download_f32(&st.h2, st.sizes[2] / 4)?,
+                act: gpu.download_f32(&st.act, st.sizes[3] / 4)?,
+                ids,
+                wts,
+            });
+        }
+        let e = self.layers.first().map_or(0, |l| l.1.n_embd);
+        Ok(StackTrace {
+            layers,
+            head_in: gpu.download_f32(&self.scratch.h2, e)?,
+            logits: gpu.download_f32(&self.logits, self.vocab)?,
+        })
+    }
+
+    /// The first `cells` cells of layer `layer`'s KV cache, keys then values. Test-only readback.
+    ///
+    /// # Errors
+    /// As [`Gpu::download_f32`]; `Shape` for a layer index out of range.
+    pub fn kv_host(
+        &self,
+        gpu: &Gpu,
+        layer: usize,
+        cells: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>), GpuError> {
+        let (dev, s, _) = self
+            .layers
+            .get(layer)
+            .ok_or_else(|| GpuError::Shape(format!("layer {layer} of {}", self.layers.len())))?;
+        let n = cells * s.n_kv_head * s.head_dim;
+        let c = dev.cache();
+        Ok((gpu.download_f32(&c.kc, n)?, gpu.download_f32(&c.vc, n)?))
+    }
+}

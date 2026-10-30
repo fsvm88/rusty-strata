@@ -246,7 +246,7 @@ impl Call {
     /// (kernel only: no upload, no readback, no host round trip between dispatches).
     ///
     /// # Errors
-    /// [`GpuError::Device`] when the adapter has no timestamp queries.
+    /// [`GpuError::Unsupported`] when the adapter has no timestamp queries.
     pub fn gpu_times_ns(&self, gpu: &Gpu, n: u32) -> Result<Vec<f64>, GpuError> {
         Ok(gpu_spans_ns(gpu, &[self], n)?
             .into_iter()
@@ -265,10 +265,10 @@ impl Call {
 /// `calls[i % calls.len()]` in one submission. Rotating over more matrices than the caches hold measures memory traffic.
 ///
 /// # Errors
-/// [`GpuError::Device`] when the adapter has no timestamp queries.
+/// [`GpuError::Unsupported`] when the adapter has no timestamp queries.
 pub fn gpu_spans_ns(gpu: &Gpu, calls: &[&Call], passes: u32) -> Result<Vec<(f64, f64)>, GpuError> {
     if !gpu.timestamps() {
-        return Err(GpuError::Device(
+        return Err(GpuError::Unsupported(
             "timestamp queries are not available".into(),
         ));
     }

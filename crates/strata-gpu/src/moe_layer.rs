@@ -5,13 +5,13 @@
 
 use strata_engine::linear::Matrix;
 
-use crate::act::Acts;
-use crate::attn::{AttnDevice, attention};
+use crate::attn::{AttnDevice, KvCache, push_attention};
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Timer};
 use crate::kquant::{ActKind, MoeKinds, WeightKind};
-use crate::layer::{LayerShape, TokenIo, run_token};
+use crate::layer::{LayerShape, Readout, check_len, run_token};
 use crate::ops::{ExpertDims, Ops};
+use crate::scratch::{Input, Scratch, ScratchDims};
 
 /// Router type on the device (S19-R013). Other types are not on the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,16 +116,6 @@ pub struct MoeLayerWeights<'a> {
     pub shared: Option<SharedWeights<'a>>,
 }
 
-fn check_len(name: &str, got: usize, want: usize) -> Result<(), GpuError> {
-    if got == want {
-        Ok(())
-    } else {
-        Err(GpuError::Shape(format!(
-            "{name} has {got} values, want {want}"
-        )))
-    }
-}
-
 /// Checks `n` matrices of `rows` x `cols` of `kind` (raw GGUF bytes, consecutive, as an expert stack).
 fn check_kind(
     name: &str,
@@ -188,28 +178,6 @@ fn check_weights(s: &MoeShape, w: &MoeLayerWeights) -> Result<(), GpuError> {
     Ok(())
 }
 
-/// Intermediate buffers of the last token, read back by [`MoeLayer::trace`] (test and debug only).
-struct TraceBufs {
-    h1: wgpu::Buffer,
-    q_raw: wgpu::Buffer,
-    k_raw: wgpu::Buffer,
-    qn: wgpu::Buffer,
-    kn: wgpu::Buffer,
-    q_rot: wgpu::Buffer,
-    att: wgpu::Buffer,
-    att_o: wgpu::Buffer,
-    x1: wgpu::Buffer,
-    h2: wgpu::Buffer,
-    logits: wgpu::Buffer,
-    probs: wgpu::Buffer,
-    ids: wgpu::Buffer,
-    wts: wgpu::Buffer,
-    act: wgpu::Buffer,
-    down: wgpu::Buffer,
-    sg: wgpu::Buffer,
-    sh_out: wgpu::Buffer,
-}
-
 /// The intermediates of the last token (names follow S19-R013..R017; `ids` are the device's selected experts in slot
 /// order; `act` and `down` are `[slot][ffn]` and `[slot][n_embd]`; `sg` and `sh_out` are empty without a shared
 /// expert).
@@ -253,30 +221,54 @@ pub struct MoeLayerTrace {
     pub sh_out: Vec<f32>,
 }
 
-/// A device-resident MoE layer: weights, KV cache, scratch, and the token graph.
-pub struct MoeLayer {
-    shape: MoeShape,
-    graph: Graph,
-    timer: Option<Timer>,
-    io: TokenIo,
-    kc: wgpu::Buffer,
-    vc: wgpu::Buffer,
-    trace: TraceBufs,
-    weight_bytes: usize,
-    pos: usize,
-    last_timed: Option<f64>,
+/// The shared expert's device buffers (S19-R017).
+struct SharedDev {
+    gate_inp: wgpu::Buffer,
+    gate: wgpu::Buffer,
+    up: wgpu::Buffer,
+    down: wgpu::Buffer,
 }
 
-impl MoeLayer {
-    /// Checks the shape and every weight size (before any upload), uploads the weights and builds the token graph.
+/// The device state of one MoE layer: weights, KV cache, the residual input and output, the expert ids and weights of
+/// the token (kept per layer for the routing readback), and its dispatches.
+pub(crate) struct MoeDev {
+    pub shape: MoeShape,
+    attn: AttnDevice,
+    pub cache: KvCache,
+    ffn_norm: wgpu::Buffer,
+    router: wgpu::Buffer,
+    wgate: wgpu::Buffer,
+    wup: wgpu::Buffer,
+    wdown: wgpu::Buffer,
+    shared: Option<SharedDev>,
+    kinds: MoeKinds,
+    /// Selected experts of the token, slot order (`n_used` u32).
+    pub ids: wgpu::Buffer,
+    /// Selected weights of the token, slot order (`n_used` f32).
+    pub wts: wgpu::Buffer,
+    /// The residual this layer reads.
+    pub x_in: wgpu::Buffer,
+    /// The residual this layer writes.
+    pub x_out: wgpu::Buffer,
+    /// Raw GGUF bytes of the weights, as uploaded.
+    pub weight_bytes: u64,
+}
+
+impl MoeDev {
+    /// Checks the shape and every weight and stack (before any upload), uploads the weights, and allocates the KV
+    /// cache, the expert ids and weights and the output.
     ///
     /// # Errors
     /// [`GpuError::Shape`] for a shape or weight that does not fit, including an expert stack larger than the device's
-    /// storage binding limit.
-    pub fn new(ops: &Ops, shape: MoeShape, w: &MoeLayerWeights) -> Result<Self, GpuError> {
+    /// storage binding limit; the arena's allocation errors otherwise.
+    pub fn new(
+        gpu: &Gpu,
+        shape: MoeShape,
+        w: &MoeLayerWeights,
+        x_in: wgpu::Buffer,
+    ) -> Result<Self, GpuError> {
         shape.validate()?;
         check_weights(&shape, w)?;
-        let gpu = ops.gpu();
         let stacks = [w.gate.len(), w.up.len(), w.down.len()];
         for (name, bytes) in ["gate stack", "up stack", "down stack"].iter().zip(stacks) {
             if bytes as u64 > gpu.max_storage_binding() {
@@ -287,17 +279,12 @@ impl MoeLayer {
             }
         }
         let l = shape.layer;
-        let (e, f) = (l.n_embd, l.ffn);
-        let (k, ne) = (shape.n_used, shape.n_expert);
-        let st = |bytes: usize| {
-            gpu.storage_zeroed(
-                bytes.max(4) as u64,
-                wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-            )
-        };
+        let (e, k) = (l.n_embd, shape.n_used);
+        let usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST;
         let gain = |g: &[f32]| gpu.upload(&f32_bytes(g));
-
-        let adev = AttnDevice {
+        let attn = AttnDevice {
             attn_norm: gain(w.attn_norm),
             q_norm: gain(w.q_norm),
             k_norm: gain(w.k_norm),
@@ -307,18 +294,7 @@ impl MoeLayer {
             wo: gpu.upload(w.o),
             kinds: w.kinds.attn,
         };
-        let ffn_norm = gain(w.ffn_norm);
-        let router = gpu.upload(w.router);
-        let (wgate, wup, wdown) = (gpu.upload(w.gate), gpu.upload(w.up), gpu.upload(w.down));
-        let shared_bufs = w.shared.map(|sh| {
-            (
-                gpu.upload(&f32_bytes(sh.gate_inp)),
-                gpu.upload(sh.gate),
-                gpu.upload(sh.up),
-                gpu.upload(sh.down),
-            )
-        });
-        let weight_bytes = w.q.len()
+        let weight_bytes = (w.q.len()
             + w.k.len()
             + w.v.len()
             + w.o.len()
@@ -328,75 +304,101 @@ impl MoeLayer {
             + w.down.len()
             + w.shared.map_or(0, |sh| {
                 sh.gate.len() + sh.up.len() + sh.down.len() + sh.gate_inp.len() * 4
-            });
+            })) as u64
+            + 4 * (w.attn_norm.len() + w.q_norm.len() + w.k_norm.len() + w.ffn_norm.len()) as u64;
+        let shared = w.shared.map(|sh| SharedDev {
+            gate_inp: gpu.upload(&f32_bytes(sh.gate_inp)),
+            gate: gpu.upload(sh.gate),
+            up: gpu.upload(sh.up),
+            down: gpu.upload(sh.down),
+        });
+        Ok(Self {
+            shape,
+            attn,
+            cache: KvCache::new(gpu, &l)?,
+            ffn_norm: gain(w.ffn_norm),
+            router: gpu.upload(w.router),
+            wgate: gpu.upload(w.gate),
+            wup: gpu.upload(w.up),
+            wdown: gpu.upload(w.down),
+            shared,
+            kinds: w.kinds,
+            ids: gpu.buffer((k * 4) as u64, usage)?,
+            wts: gpu.buffer((k * 4) as u64, usage)?,
+            x_in,
+            x_out: gpu.buffer((e * 4) as u64, usage)?,
+            weight_bytes,
+        })
+    }
 
-        let a = attention(gpu, ops, &l, &adev);
-        let eps = l.eps;
-        let mut g = Graph::new();
-        for step in a.steps {
-            g.push(step);
-        }
-        let k_ = w.kinds;
-        let mut h2_types = vec![k_.gate.act(), k_.up.act()];
-        if shape.router == RouterType::Q8_0 {
+    /// Appends this layer's dispatches (attention, router, expert FFN, shared expert, combine) to `g`, with the arena.
+    pub fn push(&self, ops: &Ops, g: &mut Graph, sc: &Scratch) {
+        let s = &self.shape;
+        let l = &s.layer;
+        let (e, f, k, ne) = (l.n_embd, l.ffn, s.n_used, s.n_expert);
+        let kd = self.kinds;
+        push_attention(ops, g, l, &self.attn, sc, &self.x_in, &self.cache);
+        g.push(ops.rmsnorm(&sc.x1, &self.ffn_norm, &sc.h2, e as u32, 1, l.eps));
+        let mut h2_types = vec![kd.gate.act(), kd.up.act()];
+        if s.router == RouterType::Q8_0 {
             h2_types.push(ActKind::Q8_0);
         }
-        if shape.shared_ffn != 0 {
-            h2_types.push(k_.shared.act());
+        if s.shared_ffn != 0 {
+            h2_types.push(kd.shared.act());
         }
-        let h2_acts = Acts::new(gpu, e, &h2_types);
-        let h2 = st(e * 4);
-        let logits = st(ne * 4);
-        let probs = st(ne * 4);
-        let ids = st(k * 4);
-        let wts = st(k * 4);
-        let gate_o = st(k * f * 4);
-        let up_o = st(k * f * 4);
-        let act = st(k * f * 4);
-        let act_acts = Acts::new(gpu, k * f, &[k_.down.act()]);
-        let (qa_act, da_act) = act_acts.get(k_.down.act());
-        let down_o = st(k * e * 4);
-        let sg = st(4);
-        let sh_out = st(e * 4);
-        let out = st(e * 4);
-
-        g.push(ops.rmsnorm(&a.x1, &ffn_norm, &h2, e as u32, 1, eps));
-        for step in h2_acts.steps(ops, &h2) {
-            g.push(step);
-        }
-        match shape.router {
-            RouterType::F32 => g.push(ops.matvec_f32(&router, &h2, &logits, ne as u32, e as u32)),
+        sc.quantise(ops, g, Input::H2, &h2_types, &sc.h2, e);
+        match s.router {
+            RouterType::F32 => {
+                g.push(ops.matvec_f32(&self.router, &sc.h2, &sc.logits, ne as u32, e as u32))
+            }
             RouterType::Q8_0 => {
-                let (qa_r, da_r) = h2_acts.get(ActKind::Q8_0);
-                g.push(ops.matvec(&router, qa_r, da_r, &logits, ne as u32, e as u32))
+                let (qa_r, da_r) = sc.quant(Input::H2, ActKind::Q8_0);
+                g.push(ops.matvec(&self.router, qa_r, da_r, &sc.logits, ne as u32, e as u32))
             }
         }
-        g.push(ops.route(&logits, &probs, &ids, &wts, ne as u32, k as u32, shape.norm));
+        g.push(ops.route(
+            &sc.logits, &sc.probs, &self.ids, &self.wts, ne as u32, k as u32, s.norm,
+        ));
         let dims_gu = ExpertDims {
             rows: f as u32,
             cols: e as u32,
             slots: k as u32,
             per_slot: false,
         };
-        let (qa_g, da_g) = h2_acts.get(k_.gate.act());
-        let (qa_u, da_u) = h2_acts.get(k_.up.act());
-        g.push(ops.expert_matvec_kind(k_.gate, &wgate, qa_g, da_g, &ids, &gate_o, dims_gu));
-        g.push(ops.expert_matvec_kind(k_.up, &wup, qa_u, da_u, &ids, &up_o, dims_gu));
-        match k_.down.act() {
+        let (qa_g, da_g) = sc.quant(Input::H2, kd.gate.act());
+        let (qa_u, da_u) = sc.quant(Input::H2, kd.up.act());
+        g.push(ops.expert_matvec_kind(
+            kd.gate,
+            &self.wgate,
+            qa_g,
+            da_g,
+            &self.ids,
+            &sc.gate,
+            dims_gu,
+        ));
+        g.push(ops.expert_matvec_kind(kd.up, &self.wup, qa_u, da_u, &self.ids, &sc.up, dims_gu));
+        // The SwiGLU writes the activation and quantises it in the down kind's activation type (S19-R016, S19-R028).
+        let (qa_act, da_act) = sc.quant(Input::Act, kd.down.act());
+        match kd.down.act() {
             ActKind::Q8_0 => {
-                g.push(ops.swiglu_quant(&gate_o, &up_o, &act, qa_act, da_act, (k * f) as u32))
+                g.push(ops.swiglu_quant(&sc.gate, &sc.up, &sc.act, qa_act, da_act, (k * f) as u32))
             }
-            ActKind::Q8K => {
-                g.push(ops.swiglu_quant_k(&gate_o, &up_o, &act, qa_act, da_act, (k * f) as u32))
-            }
+            ActKind::Q8K => g.push(ops.swiglu_quant_k(
+                &sc.gate,
+                &sc.up,
+                &sc.act,
+                qa_act,
+                da_act,
+                (k * f) as u32,
+            )),
         }
         g.push(ops.expert_matvec_kind(
-            k_.down,
-            &wdown,
+            kd.down,
+            &self.wdown,
             qa_act,
             da_act,
-            &ids,
-            &down_o,
+            &self.ids,
+            &sc.ffn_o,
             ExpertDims {
                 rows: e as u32,
                 cols: f as u32,
@@ -404,79 +406,102 @@ impl MoeLayer {
                 per_slot: true,
             },
         ));
-        if let Some((gi, sgate, sup, sdown)) = &shared_bufs {
-            let m = shape.shared_ffn;
-            g.push(ops.matvec_f32(gi, &h2, &sg, 1, e as u32));
-            let (sh_g, sh_u, sh_act) = (st(m * 4), st(m * 4), st(m * 4));
-            let sh_acts = Acts::new(gpu, m, &[k_.shared.act()]);
-            let (qa_sg, da_sg) = h2_acts.get(k_.shared.act());
-            g.push(ops.matvec_kind(k_.shared, sgate, qa_sg, da_sg, &sh_g, m as u32, e as u32));
-            g.push(ops.matvec_kind(k_.shared, sup, qa_sg, da_sg, &sh_u, m as u32, e as u32));
-            g.push(ops.silu_mul(&sh_g, &sh_u, &sh_act, m as u32));
-            for step in sh_acts.steps(ops, &sh_act) {
-                g.push(step);
-            }
-            let (qa_sh, da_sh) = sh_acts.get(k_.shared.act());
-            g.push(ops.matvec_kind(k_.shared, sdown, qa_sh, da_sh, &sh_out, e as u32, m as u32));
+        if let Some(sh) = &self.shared {
+            let m = s.shared_ffn;
+            g.push(ops.matvec_f32(&sh.gate_inp, &sc.h2, &sc.sg, 1, e as u32));
+            let (qa_sg, da_sg) = sc.quant(Input::H2, kd.shared.act());
+            g.push(ops.matvec_kind(
+                kd.shared, &sh.gate, qa_sg, da_sg, &sc.sh_g, m as u32, e as u32,
+            ));
+            g.push(ops.matvec_kind(
+                kd.shared, &sh.up, qa_sg, da_sg, &sc.sh_u, m as u32, e as u32,
+            ));
+            g.push(ops.silu_mul(&sc.sh_g, &sc.sh_u, &sc.sh_act, m as u32));
+            sc.quantise(ops, g, Input::Shared, &[kd.shared.act()], &sc.sh_act, m);
+            let (qa_sh, da_sh) = sc.quant(Input::Shared, kd.shared.act());
+            g.push(ops.matvec_kind(
+                kd.shared, &sh.down, qa_sh, da_sh, &sc.sh_out, e as u32, m as u32,
+            ));
         }
         g.push(ops.combine(
-            &a.x1,
-            &down_o,
-            &wts,
-            &sh_out,
-            &sg,
-            &out,
+            &sc.x1,
+            &sc.ffn_o,
+            &self.wts,
+            &sc.sh_out,
+            &sc.sg,
+            &self.x_out,
             e as u32,
             k as u32,
-            shape.shared_ffn != 0,
+            s.shared_ffn != 0,
         ));
+    }
+}
 
-        let trace = TraceBufs {
-            h1: a.h1.clone(),
-            q_raw: a.q_raw.clone(),
-            k_raw: a.k_raw.clone(),
-            qn: a.qn.clone(),
-            kn: a.kn.clone(),
-            q_rot: a.q_rot.clone(),
-            att: a.att.clone(),
-            att_o: a.att_o.clone(),
-            x1: a.x1.clone(),
-            h2,
-            logits,
-            probs,
-            ids,
-            wts,
-            act,
-            down: down_o,
-            sg,
-            sh_out,
-        };
-        let staging = gpu.staging((e * 4) as u64);
-        let io = TokenIo {
-            x_in: a.x_in,
-            tok: a.tok,
-            cs: a.cs,
-            x_out: out,
-            staging,
-        };
-        Ok(Self {
-            shape,
-            graph: g,
-            timer: Timer::new(gpu),
-            io,
-            kc: a.kc,
-            vc: a.vc,
-            trace,
-            weight_bytes,
-            pos: 0,
-            last_timed: None,
+impl MoeShape {
+    /// The arena sizes of this layer alone (S19-R039): the FFN buffers hold `n_used` slots.
+    #[must_use]
+    pub(crate) fn scratch_dims(&self) -> ScratchDims {
+        let l = &self.layer;
+        ScratchDims {
+            e: l.n_embd,
+            qdim: l.n_head * l.head_dim,
+            kvdim: l.n_kv_head * l.head_dim,
+            hd: l.head_dim,
+            nh: l.n_head,
+            mc: l.max_ctx,
+            ffn: self.n_used * l.ffn,
+            down: self.n_used * l.n_embd,
+            ne: self.n_expert,
+            m: self.shared_ffn,
+        }
+    }
+}
+
+/// A device-resident MoE layer, run alone: weights, KV cache, arena, and the token graph.
+pub struct MoeLayer {
+    dev: MoeDev,
+    scratch: Scratch,
+    graph: Graph,
+    timer: Option<Timer>,
+    staging: wgpu::Buffer,
+    pos: usize,
+    last_timed: Option<f64>,
+}
+
+impl MoeLayer {
+    /// Checks the shape and every weight size (before any upload), uploads the weights and builds the token graph.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a shape or weight that does not fit, including an expert stack larger than the device's
+    /// storage binding limit; the errors of the allocations and of wgpu's validation (S19-R036).
+    pub fn new(ops: &Ops, shape: MoeShape, w: &MoeLayerWeights) -> Result<Self, GpuError> {
+        let gpu = ops.gpu();
+        gpu.scoped("MoeLayer::new", || {
+            let usage = wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST;
+            let x_in = gpu.buffer((shape.layer.n_embd * 4) as u64, usage)?;
+            let dev = MoeDev::new(gpu, shape, w, x_in)?;
+            let scratch = Scratch::new(gpu, shape.scratch_dims())?;
+            let mut graph = Graph::new();
+            dev.push(ops, &mut graph, &scratch);
+            let staging = gpu.staging((shape.layer.n_embd * 4) as u64);
+            Ok(Self {
+                dev,
+                scratch,
+                graph,
+                timer: Timer::new(gpu),
+                staging,
+                pos: 0,
+                last_timed: None,
+            })
         })
     }
 
     /// The shape this layer was built for.
     #[must_use]
     pub fn shape(&self) -> &MoeShape {
-        &self.shape
+        &self.dev.shape
     }
 
     /// Tokens processed so far (the next token's position).
@@ -494,23 +519,29 @@ impl MoeLayer {
     /// Bytes of device weights this layer holds (raw GGUF bytes and f32 gains as uploaded, padding excluded).
     #[must_use]
     pub fn weight_bytes(&self) -> usize {
-        self.weight_bytes
+        self.dev.weight_bytes as usize
     }
 
     /// Bytes of device KV cache this layer holds (both sides, f32, full capacity).
     #[must_use]
     pub fn kv_bytes(&self) -> usize {
-        let l = &self.shape.layer;
+        let l = &self.dev.shape.layer;
         2 * l.max_ctx * l.n_kv_head * l.head_dim * 4
+    }
+
+    /// Bytes of this layer's arena (S19-R039).
+    #[must_use]
+    pub fn scratch_bytes(&self) -> u64 {
+        self.scratch.bytes()
     }
 
     /// Runs one token through the layer and returns its output. One submission, one readback.
     ///
     /// # Errors
-    /// [`GpuError::Shape`] for a wrong input length or a full context (never wraps); [`GpuError::Map`] or
-    /// [`GpuError::Device`] from the readback.
+    /// [`GpuError::Shape`] for a wrong input length or a full context (never wraps); [`GpuError::Map`],
+    /// [`GpuError::DeviceLost`] or a stored validation error from the device.
     pub fn forward(&mut self, gpu: &Gpu, x: &[f32]) -> Result<Vec<f32>, GpuError> {
-        let l = &self.shape.layer;
+        let l = &self.dev.shape.layer;
         if x.len() != l.n_embd {
             return Err(GpuError::Shape(format!(
                 "input has {} values, want {}",
@@ -524,7 +555,12 @@ impl MoeLayer {
                 self.pos, l.max_ctx
             )));
         }
-        let out = run_token(gpu, &self.graph, l, &self.io, self.pos, x)?;
+        let io = Readout {
+            x_in: &self.dev.x_in,
+            x_out: &self.dev.x_out,
+            staging: &self.staging,
+        };
+        let out = run_token(gpu, &self.graph, &self.scratch, l, &io, self.pos, x)?;
         self.pos += 1;
         Ok(out)
     }
@@ -558,12 +594,13 @@ impl MoeLayer {
     /// # Errors
     /// As [`Gpu::download_f32`].
     pub fn trace(&self, gpu: &Gpu) -> Result<MoeLayerTrace, GpuError> {
-        let l = &self.shape.layer;
+        let s = &self.dev.shape;
+        let l = &s.layer;
         let (e, hd, nh, nkv, f) = (l.n_embd, l.head_dim, l.n_head, l.n_kv_head, l.ffn);
-        let (k, ne) = (self.shape.n_used, self.shape.n_expert);
-        let t = &self.trace;
+        let (k, ne) = (s.n_used, s.n_expert);
+        let t = &self.scratch;
         let d = |b: &wgpu::Buffer, n: usize| gpu.download_f32(b, n);
-        let has_sh = self.shape.shared_ffn != 0;
+        let has_sh = s.shared_ffn != 0;
         let u32s = |b: &wgpu::Buffer, n: usize| -> Result<Vec<u32>, GpuError> {
             Ok(gpu
                 .download(b, (n * 4) as u64)?
@@ -586,10 +623,10 @@ impl MoeLayer {
             h2: d(&t.h2, e)?,
             logits: d(&t.logits, ne)?,
             probs: d(&t.probs, ne)?,
-            ids: u32s(&t.ids, k)?,
-            wts: d(&t.wts, k)?,
+            ids: u32s(&self.dev.ids, k)?,
+            wts: d(&self.dev.wts, k)?,
             act: d(&t.act, k * f)?,
-            down: d(&t.down, k * e)?,
+            down: d(&t.ffn_o, k * e)?,
             sg: if has_sh { d(&t.sg, 1)? } else { Vec::new() },
             sh_out: if has_sh { d(&t.sh_out, e)? } else { Vec::new() },
         })
@@ -600,11 +637,11 @@ impl MoeLayer {
     /// # Errors
     /// As [`Gpu::download_f32`].
     pub fn kv_host(&self, gpu: &Gpu, cells: usize) -> Result<(Vec<f32>, Vec<f32>), GpuError> {
-        let l = &self.shape.layer;
+        let l = &self.dev.shape.layer;
         let n = cells * l.n_kv_head * l.head_dim;
         Ok((
-            gpu.download_f32(&self.kc, n)?,
-            gpu.download_f32(&self.vc, n)?,
+            gpu.download_f32(&self.dev.cache.kc, n)?,
+            gpu.download_f32(&self.dev.cache.vc, n)?,
         ))
     }
 }

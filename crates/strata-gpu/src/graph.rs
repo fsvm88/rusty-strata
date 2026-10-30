@@ -68,10 +68,48 @@ impl Timer {
     }
 }
 
-/// The dispatches of one token, in execution order.
+/// A buffer-to-buffer copy recorded in a graph (a node between compute passes, or a tail copy after the last dispatch).
+#[derive(Clone)]
+pub struct Copy {
+    src: wgpu::Buffer,
+    src_off: u64,
+    dst: wgpu::Buffer,
+    dst_off: u64,
+    bytes: u64,
+}
+
+impl Copy {
+    /// `bytes` bytes of `src` at `src_off` into `dst` at `dst_off` (both offsets and the size multiples of 4).
+    #[must_use]
+    pub fn new(
+        src: &wgpu::Buffer,
+        src_off: u64,
+        dst: &wgpu::Buffer,
+        dst_off: u64,
+        bytes: u64,
+    ) -> Self {
+        Self {
+            src: src.clone(),
+            src_off,
+            dst: dst.clone(),
+            dst_off,
+            bytes,
+        }
+    }
+}
+
+/// One node of a graph: a dispatch, or a copy that ends the current compute pass.
+#[derive(Clone)]
+enum Node {
+    Step(Step),
+    Copy(Copy),
+}
+
+/// The dispatches of one token, in execution order, with the copies between them (S19-R043).
 #[derive(Default)]
 pub struct Graph {
-    steps: Vec<Step>,
+    nodes: Vec<Node>,
+    dispatches: usize,
 }
 
 impl Graph {
@@ -83,63 +121,123 @@ impl Graph {
 
     /// Appends a dispatch. Dispatches run in the order they were pushed.
     pub fn push(&mut self, step: Step) {
-        self.steps.push(step);
+        self.nodes.push(Node::Step(step));
+        self.dispatches += 1;
+    }
+
+    /// Appends a copy. A copy in the middle ends the compute pass before it (a copy cannot be recorded inside a pass),
+    /// so the dispatches after it start a new pass in the same encoder and submission. Used by the test traces of
+    /// [`crate::Stack`]; the production readback copy is a tail copy (see [`Graph::execute_copies`]).
+    pub fn push_copy(&mut self, copy: Copy) {
+        self.nodes.push(Node::Copy(copy));
     }
 
     /// Number of dispatches.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.steps.len()
+        self.dispatches
     }
 
     /// No dispatches.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.steps.is_empty()
+        self.dispatches == 0
     }
 
     fn record(&self, enc: &mut wgpu::CommandEncoder, ts: Option<&Timer>) {
-        let timestamp_writes = ts.map(|t| wgpu::ComputePassTimestampWrites {
-            query_set: &t.set,
-            beginning_of_pass_write_index: Some(0),
-            end_of_pass_write_index: Some(1),
-        });
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes,
-        });
-        for s in &self.steps {
-            pass.set_pipeline(&s.pipeline);
-            pass.set_bind_group(0, &s.bind, &[]);
-            pass.dispatch_workgroups(s.groups[0], s.groups[1], s.groups[2]);
+        let mut i = 0;
+        let mut first = true;
+        while i < self.nodes.len() {
+            let end = self.nodes[i..]
+                .iter()
+                .position(|n| matches!(n, Node::Copy(_)))
+                .map_or(self.nodes.len(), |p| i + p);
+            if end > i {
+                let timestamp_writes = match (first, ts) {
+                    (true, Some(t)) => Some(wgpu::ComputePassTimestampWrites {
+                        query_set: &t.set,
+                        beginning_of_pass_write_index: Some(0),
+                        end_of_pass_write_index: Some(1),
+                    }),
+                    _ => None,
+                };
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: None,
+                    timestamp_writes,
+                });
+                for n in &self.nodes[i..end] {
+                    if let Node::Step(s) = n {
+                        pass.set_pipeline(&s.pipeline);
+                        pass.set_bind_group(0, &s.bind, &[]);
+                        pass.dispatch_workgroups(s.groups[0], s.groups[1], s.groups[2]);
+                    }
+                }
+                first = false;
+            }
+            if let Some(Node::Copy(c)) = self.nodes.get(end) {
+                enc.copy_buffer_to_buffer(&c.src, c.src_off, &c.dst, c.dst_off, c.bytes);
+            }
+            i = end + 1;
         }
+    }
+
+    /// Runs every dispatch in one submission (a compute pass, or more when the graph has mid-graph copies) and then the
+    /// tail copies. Returns without waiting; the caller reads the destination with [`Gpu::map_read`], which waits.
+    ///
+    /// # Errors
+    /// [`GpuError::DeviceLost`] when the device was lost before the submission.
+    pub fn execute_copies(&self, gpu: &Gpu, tail: &[Copy]) -> Result<(), GpuError> {
+        gpu.check()?;
+        let mut enc = gpu.encoder();
+        self.record(&mut enc, None);
+        for c in tail {
+            enc.copy_buffer_to_buffer(&c.src, c.src_off, &c.dst, c.dst_off, c.bytes);
+        }
+        gpu.submit(enc);
+        Ok(())
     }
 
     /// Runs every dispatch in one compute pass and one submission. With `copy_out = Some((src, dst, bytes))` the same
     /// submission also copies `bytes` of `src` into the mappable `dst`, which the caller reads with
     /// [`Gpu::map_read`] (that call waits for the submission). Returns without waiting.
-    pub fn execute(&self, gpu: &Gpu, copy_out: Option<(&wgpu::Buffer, &wgpu::Buffer, u64)>) {
+    ///
+    /// # Errors
+    /// [`GpuError::DeviceLost`] when the device was lost before the submission.
+    pub fn execute(
+        &self,
+        gpu: &Gpu,
+        copy_out: Option<(&wgpu::Buffer, &wgpu::Buffer, u64)>,
+    ) -> Result<(), GpuError> {
+        gpu.check()?;
         let mut enc = gpu.encoder();
         self.record(&mut enc, None);
         if let Some((src, dst, bytes)) = copy_out {
             enc.copy_buffer_to_buffer(src, 0, dst, 0, bytes);
         }
         gpu.submit(enc);
+        Ok(())
     }
 
     /// Runs the graph as [`Graph::execute`] (no copy-out) and returns the GPU time of its pass in nanoseconds, from the
-    /// timestamp queries. Waits for completion. Benchmarks only: the timestamp readback is an extra submission.
+    /// timestamp queries. Waits for completion. Benchmarks only: the timestamp readback is an extra submission. The
+    /// timestamps cover the first compute pass, so a timed graph has no mid-graph copies.
     ///
     /// # Errors
     /// [`GpuError::Map`] or [`GpuError::Device`] from the readback and the wait.
     pub fn execute_timed(&self, gpu: &Gpu, timer: &Timer) -> Result<f64, GpuError> {
+        gpu.check()?;
         let mut enc = gpu.encoder();
         self.record(&mut enc, Some(timer));
         enc.resolve_query_set(&timer.set, 0..2, &timer.buf, 0);
         gpu.submit(enc);
         let raw = gpu.download(&timer.buf, 16)?;
-        let t0 = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
-        let t1 = u64::from_le_bytes(raw[8..16].try_into().expect("8 bytes"));
+        let word = |at: usize| -> Result<u64, GpuError> {
+            raw.get(at..at + 8)
+                .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                .map(u64::from_le_bytes)
+                .ok_or_else(|| GpuError::Map("timestamp readback is too short".into()))
+        };
+        let (t0, t1) = (word(0)?, word(8)?);
         Ok(t1.wrapping_sub(t0) as f64 * f64::from(gpu.timestamp_period_ns()))
     }
 }
@@ -148,10 +246,10 @@ impl Graph {
 /// submission: kernel time per dispatch with no host work between them (benchmarks only, spec S19-R032).
 ///
 /// # Errors
-/// [`GpuError::Device`] when the adapter has no timestamp queries or the wait fails; [`GpuError::Map`] from the readback.
+/// [`GpuError::Unsupported`] when the adapter has no timestamp queries or the wait fails; [`GpuError::Map`] from the readback.
 pub fn step_spans_ns(gpu: &Gpu, steps: &[Step]) -> Result<Vec<(f64, f64)>, GpuError> {
     if !gpu.timestamps() {
-        return Err(GpuError::Device(
+        return Err(GpuError::Unsupported(
             "timestamp queries are not available".into(),
         ));
     }
