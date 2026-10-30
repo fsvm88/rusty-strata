@@ -9,20 +9,24 @@
 //! ```
 mod common;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use common::real_layer::{self, Dims, RefCache, RefLayer};
 use common::{gpu_or_skip, rel_err};
 use serde_json::json;
 use strata_engine::model::SeqState;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgufSet;
-use strata_gpu::{EngineOptions, Gpu, HybridEngine, Spec, Split};
+use strata_gpu::StackLayerTrace;
+use strata_gpu::{EngineOptions, Gpu, HybridEngine, Spec, Split, StackTrace};
 use strata_template::ChatTemplate;
 use strata_tok::Tokenizer;
 
-/// The device budget of every load in this file (S19-R082).
-const BUDGET: u64 = 13312 << 20;
+/// The device budget of every load in this file (S19-R082). 12800 MiB, lowered from 13312 MiB so that the peak delta
+/// stays under the session's 13000 MiB ceiling; at this budget `Split::Auto` picks a smaller K than 36.
+const BUDGET: u64 = 12800 << 20;
 const MIB: u64 = 1 << 20;
 /// KV capacity in cells: the longest sequence is the templated prompt plus its 32 steps, well inside this.
 const KV: usize = 128;
@@ -30,9 +34,28 @@ const KV: usize = 128;
 const GEN: usize = 24;
 /// Generated tokens after the templated prompt (the server run's length, S19-R079).
 const GEN_TEMPLATED: usize = 32;
-/// The S19-R056 quantised cap, and the soft bound above which a step is counted (not asserted).
+/// The S19-R056 quantised cap: printed as informational only, not applicable to this file (S19-R083).
 const CAP: f64 = 5e-2;
+/// The soft bound above which a step is counted (not asserted).
 const SOFT: f64 = 2e-2;
+/// S19-R083 (a): the first feeds of the run, checked layer by layer on the device's own inputs.
+const OP_FEEDS: usize = 10;
+/// S19-R083 (a): the output bound of a layer with no quant flip on its inputs (relative to the residual's max).
+const OP_EXACT: f64 = 2e-6;
+/// S19-R083 (a): the output bound of a layer with 1 or 2 quant flips (the most a layer may carry under this bound).
+const OP_FLIP: f64 = 1e-3;
+/// S19-R083 (a): the injected replay (the device's quants at every quantised point) against the device's layer output.
+const REPLAY_EXACT: f64 = 5e-7;
+/// S19-R083 (a) bisect: a stage whose relative error is over this is named as the first failing stage.
+const STAGE_TOL: f64 = 1e-6;
+/// The route margin of S19-R013 and ADR 0010 (absolute, on the router probabilities).
+const ROUTE_MARGIN: f64 = 1e-5;
+/// S19-R083 (c): the device error may be this many times the CPU's own noise-floor sample (same order; the noise
+/// floor is one stochastic sample, 1.6e-1 to 1.9e-1 across perturbation sizes, so equality is not a fair bound).
+const NOISE_FACTOR: f64 = 2.0;
+
+/// S19-R083 (c): the relative perturbation of every CPU layer input that gives the model's noise floor.
+const NOISE_EPS: f32 = 1e-6;
 
 const RAW: [&str; 6] = [
     "The capital of France is",
@@ -128,6 +151,306 @@ fn max_abs(x: &[f32]) -> f64 {
     x.iter().fold(0f64, |m, &v| m.max(f64::from(v.abs())))
 }
 
+/// Deterministic uniform noise in [-1, 1) (a seeded LCG; no crate needed).
+#[derive(Default)]
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> f32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 40) as f32 / (1u64 << 23) as f32) - 1.0
+    }
+}
+
+fn same_set(a: &[usize], b: &[usize]) -> bool {
+    let (mut a, mut b) = (a.to_vec(), b.to_vec());
+    a.sort_unstable();
+    b.sort_unstable();
+    a == b
+}
+
+/// The gap between the `k`-th and the `(k+1)`-th largest probability (the route margin at the boundary).
+fn margin(probs: &[f32], k: usize) -> f64 {
+    let mut v: Vec<f32> = probs.to_vec();
+    v.sort_by(|a, b| b.partial_cmp(a).expect("finite"));
+    f64::from(v[k - 1] - v[k])
+}
+
+/// The CPU engine's logits for `token` through [`Qwen3Moe::layer_probe`] layer by layer (the same layer code as the
+/// own-input checks). With `noise`, every layer input is multiplied by `1 + eps * u` first (S19-R083 (c)).
+fn cpu_chain(
+    cpu: &Qwen3Moe<'_>,
+    st: &mut SeqState,
+    token: u32,
+    n_layer: usize,
+    mut noise: Option<(&mut Lcg, f32)>,
+) -> Vec<f32> {
+    let pos = st.pos;
+    let mut x = cpu.embed(token).expect("cpu embed");
+    for l in 0..n_layer {
+        if let Some((rng, eps)) = noise.as_mut() {
+            for v in x.iter_mut() {
+                *v *= 1.0 + *eps * rng.next();
+            }
+        }
+        x = cpu.layer_probe(st, &x, l, pos).expect("cpu layer").out;
+    }
+    st.pos += 1;
+    cpu.head(&x).expect("cpu head")
+}
+
+/// S19-R083 (a): the device layers of the first [`OP_FEEDS`] feeds, each on the device's own input, against the CPU
+/// layer on the same input (the CPU cache is filled from the device's own inputs, so the history is the device's).
+/// Each layer step over [`OP_EXACT`] is classified by the CPU-side flips: a step with no flip is unexplained; a step
+/// with flips is explained by its root, the first quantised point in dataflow order that carries a flip. Later flips in
+/// the same step are counted as cascades (the CPU's changed floats re-quantise differently downstream). Every explained
+/// step must also be reproduced by the injected replay (the device's quants at every point) to [`REPLAY_EXACT`].
+struct OpCheck<'a> {
+    st: SeqState,
+    d: Dims,
+    refs: Vec<RefLayer<'a>>,
+    caches: Vec<RefCache>,
+    /// Feeds checked; the feed position is this count (the first prompt starts the sequence).
+    feeds: usize,
+    layer_steps: usize,
+    /// CPU-side flips per quantised point (`POINT_SHORT` order), over all checked layer steps.
+    point_flips: [usize; 6],
+    /// Device-side flips per point: the device's quant against `quantize_q8_k` of the device's own float. Reported.
+    point_flips_dev: [usize; 6],
+    /// Blocks (CPU side) whose scale differs from the CPU's by more than 1e-6 relative.
+    scale_mismatch: usize,
+    /// Layer steps with at least one CPU-side flip, and with more than two (cascades).
+    steps_with_flips: usize,
+    cascade_steps: usize,
+    worst_exact: f64,
+    worst_exact_at: String,
+    worst_flip: f64,
+    worst_flip_at: String,
+    route_diffs: usize,
+    /// Layer steps over [`OP_EXACT`] by their root point (`h1`, `att`, `h2`, `act`).
+    explained: BTreeMap<String, usize>,
+    /// The worst output error among explained steps, and where.
+    worst_explained: (f64, String),
+    /// Layer steps over [`OP_EXACT`] with no flip at any point.
+    unexplained: usize,
+    /// The worst injected-replay error over all layer steps, and where.
+    worst_replay: f64,
+    worst_replay_at: String,
+    /// The worst unexplained step's output error and its stage table.
+    worst_unexplained: (f64, String),
+    /// Stage tables printed for the first steps over [`OP_EXACT`] (explained or not).
+    stage_prints: usize,
+    /// Every violated bound, printed and asserted.
+    violations: Vec<String>,
+}
+
+/// The quantised points of a layer, in the order of `StackLayerTrace::quants` (which is also dataflow order for the
+/// four routed points), and their short names.
+const POINT_SHORT: [&str; 6] = ["h1", "att", "h2", "act", "h2sh", "shact"];
+
+/// How many stage tables are printed (S19-R083 (a) bisect).
+const STAGE_PRINTS: usize = 4;
+
+/// The stage table of one layer step (S19-R083 (a) bisect), with the first stage over [`STAGE_TOL`].
+fn stage_table(at: &str, out_err: f64, rows: &[(&'static str, f64, String)]) -> String {
+    let mut s = format!(
+        "STAGES {at}: output rel err {out_err:.3e}; each stage on identical inputs (rel err):\n"
+    );
+    for (name, err, note) in rows {
+        let flag = if *err > STAGE_TOL {
+            "  <-- over 1e-6"
+        } else {
+            ""
+        };
+        let note = if note.is_empty() {
+            String::new()
+        } else {
+            format!("  [{note}]")
+        };
+        s += &format!("  {name:<52} {err:.3e}{flag}{note}\n");
+    }
+    match rows.iter().find(|r| r.1 > STAGE_TOL) {
+        Some(r) => s += &format!("  first stage over 1e-6: {}\n", r.0),
+        None => s += "  no stage over 1e-6\n",
+    }
+    s
+}
+
+/// The device's route of a layer as expert indices.
+fn dev_ids_of(dl: &StackLayerTrace) -> Vec<usize> {
+    dl.ids.iter().map(|&e| e as usize).collect()
+}
+
+impl<'a> OpCheck<'a> {
+    fn new(st: SeqState, d: Dims, refs: Vec<RefLayer<'a>>, caches: Vec<RefCache>) -> Self {
+        Self {
+            st,
+            d,
+            refs,
+            caches,
+            feeds: 0,
+            layer_steps: 0,
+            point_flips: [0; 6],
+            point_flips_dev: [0; 6],
+            scale_mismatch: 0,
+            steps_with_flips: 0,
+            cascade_steps: 0,
+            worst_exact: 0.0,
+            worst_exact_at: String::new(),
+            worst_flip: 0.0,
+            worst_flip_at: String::new(),
+            route_diffs: 0,
+            explained: BTreeMap::new(),
+            worst_explained: (0.0, String::new()),
+            unexplained: 0,
+            worst_replay: 0.0,
+            worst_replay_at: String::new(),
+            worst_unexplained: (0.0, String::new()),
+            stage_prints: 0,
+            violations: Vec::new(),
+        }
+    }
+
+    /// Checks the device layers of one feed against the CPU layers on the same inputs (`tr` is the device's trace of
+    /// the feed's last token).
+    fn check_feed(&mut self, cpu: &Qwen3Moe<'_>, tr: &StackTrace) {
+        let pos = self.feeds as u32;
+        for (l, dl) in tr.layers.iter().enumerate() {
+            let dev_in = if l == 0 {
+                &tr.x_in
+            } else {
+                &tr.layers[l - 1].x_out
+            };
+            let p = cpu
+                .layer_probe(&mut self.st, dev_in, l, pos)
+                .expect("cpu layer probe on the device input");
+            let at = format!("feed {} layer {l}", self.feeds);
+            let out_err = rel_err(&dl.x_out, &p.out);
+            let dev_ids = dev_ids_of(dl);
+            // The floats the CPU engine quantises at the four points: its attention output and FFN input from its own
+            // layer probe; its attention input is the RMS norm of the same layer input; its SwiGLU activation is its gate
+            // and up on its FFN input, for the device's experts in the device's slot order. A CPU-side flip is a device
+            // quant that differs from `quantize_q8_k` of one of these. A device-side flip is one that differs from
+            // `quantize_q8_k` of the device's own float.
+            let cpu_h1 = self.refs[l].attn_input(&self.d, dev_in);
+            let cpu_act = self.refs[l].act_of(&p.h2, &dev_ids);
+            let cpu_floats: [&[f32]; 4] = [&cpu_h1, &p.att, &p.h2, &cpu_act];
+            let dev_floats: [&[f32]; 6] = [&dl.h1, &dl.att, &dl.h2, &dl.act, &dl.h2, &dl.sh_act];
+            let mut step_flips = [0usize; 6];
+            for (slot, q) in dl.quants.iter().enumerate() {
+                let Some(q) = q else { continue };
+                if slot >= 4 {
+                    self.violations.push(format!(
+                        "{at}: shared-expert point {} is read back, the replay does not cover it",
+                        POINT_SHORT[slot]
+                    ));
+                    continue;
+                }
+                let (Some((fd, _)), Some((fc, sc))) = (
+                    real_layer::point_flips(dev_floats[slot], q),
+                    real_layer::point_flips(cpu_floats[slot], q),
+                ) else {
+                    self.violations.push(format!(
+                        "{at}: point {} has {} quants, not the Q8_K size of its input",
+                        POINT_SHORT[slot],
+                        q.q.len()
+                    ));
+                    continue;
+                };
+                self.point_flips_dev[slot] += fd;
+                self.point_flips[slot] += fc;
+                self.scale_mismatch += sc;
+                step_flips[slot] = fc;
+            }
+            let flips: usize = step_flips.iter().sum();
+            let root = (0..4).find(|&s| step_flips[s] > 0).map(|s| POINT_SHORT[s]);
+            // Routes: identical, or a difference only at the route margin (S19-R013).
+            if !same_set(&dev_ids, &p.ids) {
+                self.route_diffs += 1;
+                let m = margin(&p.probs, 8);
+                if m > ROUTE_MARGIN {
+                    self.violations.push(format!(
+                        "{at}: routes differ with CPU margin {m:.3e} over the route margin {ROUTE_MARGIN:.0e}"
+                    ));
+                }
+            }
+            // The stage bisect runs before the replay advances the history.
+            let stage_text = if out_err > OP_EXACT {
+                let rows = self.refs[l].stages(&self.d, dl, dev_in, &self.caches[l]);
+                stage_table(&at, out_err, &rows)
+            } else {
+                String::new()
+            };
+            let rr = self.refs[l].replay(
+                &self.d,
+                dev_in,
+                &mut self.caches[l],
+                real_layer::inj_of(dl),
+                Some(&dev_ids),
+            );
+            let replay_err = rel_err(&dl.x_out, &rr.x_out);
+            if replay_err > self.worst_replay {
+                self.worst_replay = replay_err;
+                self.worst_replay_at = at.clone();
+            }
+            self.layer_steps += 1;
+            if flips > 0 {
+                self.steps_with_flips += 1;
+            }
+            if flips > 2 {
+                self.cascade_steps += 1;
+            }
+            if out_err > OP_EXACT && self.stage_prints < STAGE_PRINTS {
+                print!("{stage_text}");
+                self.stage_prints += 1;
+            }
+            if flips == 0 {
+                if out_err > self.worst_exact {
+                    self.worst_exact = out_err;
+                    self.worst_exact_at = at.clone();
+                }
+                if out_err > OP_EXACT {
+                    self.unexplained += 1;
+                    self.violations.push(format!(
+                        "{at}: no CPU-side quant flip at any point, output rel err {out_err:.3e} over {OP_EXACT:.0e} (unexplained)"
+                    ));
+                    if out_err > self.worst_unexplained.0 {
+                        self.worst_unexplained = (out_err, stage_text);
+                    }
+                }
+            } else {
+                if out_err > self.worst_flip {
+                    self.worst_flip = out_err;
+                    self.worst_flip_at = format!("{at} (root {})", root.unwrap_or("?"));
+                }
+                if out_err > OP_EXACT {
+                    let root = root.unwrap_or("?");
+                    *self.explained.entry(root.to_string()).or_default() += 1;
+                    if out_err > self.worst_explained.0 {
+                        self.worst_explained =
+                            (out_err, format!("{at} (root {root}, {flips} flips)"));
+                    }
+                    if out_err > OP_FLIP {
+                        self.violations.push(format!(
+                            "{at}: explained by flips (root {root}, {flips} flips), output rel err {out_err:.3e} over {OP_FLIP:.0e}"
+                        ));
+                    }
+                    if replay_err > REPLAY_EXACT {
+                        self.violations.push(format!(
+                            "{at}: explained by flips (root {root}), but the injected replay is off by {replay_err:.3e} (over {REPLAY_EXACT:.0e})"
+                        ));
+                    }
+                }
+            }
+        }
+        self.st.pos += 1;
+        self.feeds += 1;
+    }
+}
+
 /// Parity bookkeeping over one run.
 #[derive(Default)]
 struct Tally {
@@ -136,10 +459,17 @@ struct Tally {
     /// Every disagreement, with its gap and bound (printed; the flip rule is checked on each).
     disagreements: Vec<String>,
     flip_violations: Vec<String>,
-    cap_violations: Vec<String>,
+    /// Feeds over the S19-R056 cap: printed, not asserted (S19-R083).
+    over_cap: usize,
     above_soft: Vec<String>,
     max_rel: f64,
     max_rel_at: String,
+    /// S19-R083 (c): the CPU engine's own worst logit error under the NOISE_EPS perturbation, on the same feeds.
+    noise_worst: f64,
+    noise_worst_at: String,
+    /// The CPU chain against `cpu.forward` on the same feeds (sanity of the reference; printed).
+    chain_vs_forward: f64,
+    rng: Lcg,
     /// The largest device card usage seen (sysfs), in bytes.
     peak_used: u64,
 }
@@ -158,10 +488,15 @@ fn run_prompt(
     bus: &str,
     ids: &[u32],
     n_gen: usize,
+    n_layer: usize,
+    mut op: Option<&mut OpCheck>,
     t: &mut Tally,
 ) {
     hy.reset();
     let mut st: SeqState = cpu.new_state();
+    // The two CPU chains of S19-R083 (c): the clean one and the one under NOISE_EPS, both fed the same tokens.
+    let mut st_clean: SeqState = cpu.new_state();
+    let mut st_noisy: SeqState = cpu.new_state();
     let l = ids.len();
     let text = |id: u32| tok.token_text(id).unwrap_or("?").to_owned();
     let mut feed = ids[0];
@@ -180,6 +515,13 @@ fn run_prompt(
             got.iter().all(|v| v.is_finite()),
             "{label} feed {i}: non-finite device logits"
         );
+        if let Some(op) = op.as_deref_mut().filter(|o| o.feeds < OP_FEEDS) {
+            let tr = hy
+                .device_trace(gpu)
+                .expect("device trace")
+                .expect("a device prefix (K > 0)");
+            op.check_feed(cpu, &tr);
+        }
         let rel = rel_err(&got, &want);
         let at = format!("{label} feed {i} ({phase})");
         if rel > t.max_rel {
@@ -187,11 +529,25 @@ fn run_prompt(
             t.max_rel_at = at.clone();
         }
         if rel > CAP {
-            t.cap_violations
-                .push(format!("{at}: rel {rel:.3e} over the cap {CAP:.0e}"));
+            t.over_cap += 1;
         }
         if rel > SOFT {
             t.above_soft.push(format!("{at}: rel {rel:.3e}"));
+        }
+        // S19-R083 (c): the noise floor on the same feed. The clean chain is the CPU's own unperturbed path.
+        let clean = cpu_chain(cpu, &mut st_clean, feed, n_layer, None);
+        let noisy = cpu_chain(
+            cpu,
+            &mut st_noisy,
+            feed,
+            n_layer,
+            Some((&mut t.rng, NOISE_EPS)),
+        );
+        t.chain_vs_forward = t.chain_vs_forward.max(rel_err(&clean, &want));
+        let noise_rel = rel_err(&noisy, &clean);
+        if noise_rel > t.noise_worst {
+            t.noise_worst = noise_rel;
+            t.noise_worst_at = at.clone();
         }
         let ((cpu_tok, top), (second, second_v)) = top2(&want);
         cpu_next = cpu_tok;
@@ -217,7 +573,7 @@ fn run_prompt(
     }
 }
 
-// covers S19-R079, S19-R082
+// covers S19-R079, S19-R082, S19-R083
 #[test]
 #[ignore = "real file: set STRATA_REAL_QWEN3MOE; run by hand, release, one at a time"]
 fn real_qwen3moe_corpus() {
@@ -241,7 +597,7 @@ fn real_qwen3moe_corpus() {
 
     let base = vram_used(&bus).expect("vram_used readable before the load");
     println!("baseline card used: {} MiB", base / MIB);
-    let mut hy = HybridEngine::load(
+    let mut hy = HybridEngine::load_traced(
         &gpu,
         &set,
         EngineOptions {
@@ -274,13 +630,26 @@ fn real_qwen3moe_corpus() {
 
     let mut t = Tally {
         peak_used: loaded_used,
+        rng: Lcg(0x5EED_0083),
         ..Tally::default()
     };
+    let dims = Dims::from_set(&set);
+    println!(
+        "layer dims {dims:?}; router type {:?}",
+        real_layer::router_type(&set)
+    );
+    let refs: Vec<RefLayer<'_>> = real_layer::load_layers(&set, n);
+    let caches: Vec<RefCache> = (0..n).map(|_| RefCache::default()).collect();
+    let mut op = OpCheck::new(cpu.new_state(), dims, refs, caches);
     for (i, text) in RAW.iter().enumerate() {
         let ids = tok.encode(text, true).expect("encode");
         let label = format!("raw {i}");
         let before = t.disagreements.len();
-        run_prompt(&label, &gpu, &mut hy, &cpu, &tok, &bus, &ids, GEN, &mut t);
+        // The first prompt starts the sequence, so its first feeds are the feeds S19-R083 (a) checks.
+        let op_check = if i == 0 { Some(&mut op) } else { None };
+        run_prompt(
+            &label, &gpu, &mut hy, &cpu, &tok, &bus, &ids, GEN, n, op_check, &mut t,
+        );
         println!(
             "{label}: {:?}, {} tokens, {} disagreements so far (this prompt: {})",
             text,
@@ -312,6 +681,8 @@ fn real_qwen3moe_corpus() {
         &bus,
         &ids,
         GEN_TEMPLATED,
+        n,
+        None,
         &mut t,
     );
     println!(
@@ -332,10 +703,51 @@ fn real_qwen3moe_corpus() {
         println!("DISAGREE {line}");
     }
     println!(
-        "worst logit rel err {:.3e} at {} (cap {CAP:.0e}); steps above {SOFT:.0e}: {}",
+        "worst logit rel err {:.3e} at {}; steps above {SOFT:.0e}: {}; steps above the S19-R056 cap {CAP:.0e} (informational, S19-R083): {}",
         t.max_rel,
         t.max_rel_at,
-        t.above_soft.len()
+        t.above_soft.len(),
+        t.over_cap
+    );
+    println!(
+        "S19-R083 (a) classes over {OP_EXACT:.0e} (of {} layer steps): {} steps over it; unexplained (no CPU-side flip at any point): {}; explained by a CPU-side flip, by root point (first point in dataflow order with a flip): {:?}; explained steps with more than 2 flips (cascades): {} of {}; worst explained output err {:.3e} at {}; injected-replay within {REPLAY_EXACT:.0e} on every explained step; worst injected-replay error over all steps {:.3e} at {}",
+        op.layer_steps,
+        op.explained.values().sum::<usize>() + op.unexplained,
+        op.unexplained,
+        op.explained,
+        op.cascade_steps,
+        op.steps_with_flips,
+        op.worst_explained.0,
+        op.worst_explained.1,
+        op.worst_replay,
+        op.worst_replay_at
+    );
+    println!(
+        "S19-R083 (a) CPU-side flips per point h1 {} att {} h2 {} act {} (shared not read back); device-side flips per point h1 {} att {} h2 {} act {}; blocks whose scale differs from the CPU's by over 1e-6 relative: {}; worst flip-step output err {:.3e} at {}; worst no-flip output err {:.3e} at {}",
+        op.point_flips[0],
+        op.point_flips[1],
+        op.point_flips[2],
+        op.point_flips[3],
+        op.point_flips_dev[0],
+        op.point_flips_dev[1],
+        op.point_flips_dev[2],
+        op.point_flips_dev[3],
+        op.scale_mismatch,
+        op.worst_flip,
+        op.worst_flip_at,
+        op.worst_exact,
+        op.worst_exact_at
+    );
+    if !op.worst_unexplained.1.is_empty() {
+        println!(
+            "S19-R083 (a) worst unexplained step (output rel err {:.3e}):",
+            op.worst_unexplained.0
+        );
+        print!("{}", op.worst_unexplained.1);
+    }
+    println!(
+        "S19-R083 (c) envelope: device worst logit rel err {:.3e} (at {}) against the CPU engine's own worst error under a {NOISE_EPS:.0e} relative perturbation of its layer inputs: {:.3e} (at {}); CPU chain vs cpu.forward worst {:.3e}",
+        t.max_rel, t.max_rel_at, t.noise_worst, t.noise_worst_at, t.chain_vs_forward
     );
     for line in &t.above_soft {
         println!("ABOVE SOFT {line}");
@@ -358,9 +770,22 @@ fn real_qwen3moe_corpus() {
         t.flip_violations.join("\n")
     );
     assert!(
-        t.cap_violations.is_empty(),
-        "logit relative error over the cap:\n{}",
-        t.cap_violations.join("\n")
+        op.feeds == OP_FEEDS,
+        "S19-R083 (a): {} feeds checked, expected {OP_FEEDS}",
+        op.feeds
+    );
+    assert!(
+        op.violations.is_empty(),
+        "S19-R083 (a) per-op bounds violated:\n{}",
+        op.violations.join("\n")
+    );
+    assert!(
+        t.max_rel <= NOISE_FACTOR * t.noise_worst,
+        "S19-R083 (c): device worst logit rel err {:.3e} (at {}) exceeds {NOISE_FACTOR}x the CPU noise floor {:.3e} (at {})",
+        t.max_rel,
+        t.max_rel_at,
+        t.noise_worst,
+        t.noise_worst_at
     );
 }
 

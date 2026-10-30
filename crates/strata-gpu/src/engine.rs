@@ -625,6 +625,48 @@ impl<'a> HybridEngine<'a> {
         probe: &dyn DevicePlacement,
         reserve: u64,
     ) -> Result<Self, EngineError> {
+        Self::load_inner(gpu, set, opts, split, probe, reserve, false)
+    }
+
+    /// As [`HybridEngine::load`], with the device prefix traced (test builds, S19-R083): [`HybridEngine::device_trace`]
+    /// reads the taps of the last token. The taps are extra copies in the same submission, so the logits are those of
+    /// the untraced graph. Not a backend.
+    ///
+    /// # Errors
+    /// As [`HybridEngine::load`].
+    #[doc(hidden)]
+    pub fn load_traced(
+        gpu: &Gpu,
+        set: &'a GgufSet,
+        opts: EngineOptions,
+        split: Split,
+    ) -> Result<Self, EngineError> {
+        Self::load_inner(gpu, set, opts, split, gpu, DEFAULT_VRAM_RESERVE, true)
+    }
+
+    /// The traced values of the last token of the device prefix (test seam, S19-R083), built by
+    /// [`HybridEngine::load_traced`]. `None` when there is no device prefix (`K = 0`, or after a device loss).
+    ///
+    /// # Errors
+    /// A device error of the readback.
+    #[doc(hidden)]
+    pub fn device_trace(&self, gpu: &Gpu) -> Result<Option<crate::stack::StackTrace>, EngineError> {
+        match &self.device {
+            Some(dev) => Ok(Some(dev.trace(gpu)?)),
+            None => Ok(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_inner(
+        gpu: &Gpu,
+        set: &'a GgufSet,
+        opts: EngineOptions,
+        split: Split,
+        probe: &dyn DevicePlacement,
+        reserve: u64,
+        trace: bool,
+    ) -> Result<Self, EngineError> {
         let spec = Spec::from_set(set)?;
         spec.check_limits(opts.kv_capacity)?;
         let n = spec.layers.len();
@@ -642,7 +684,7 @@ impl<'a> HybridEngine<'a> {
             }
             let built = match probe.fail_build(k) {
                 Some(e) => Err(EngineError::Gpu(e)),
-                None => build_device(gpu, &spec, kv, k, false),
+                None => build_device(gpu, &spec, kv, k, trace),
             };
             match built {
                 Ok(stack) => break Some(stack),
