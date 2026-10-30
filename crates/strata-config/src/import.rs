@@ -28,6 +28,7 @@ const DIRECT: &[(&str, &str)] = &[
     ("api_monitor", "server.api_monitor"),
     ("open_browser", "server.open_browser"),
     ("tool_call_recovery", "server.tool_call_recovery"),
+    ("codex_thread_titles", "server.codex_thread_titles"),
     ("lazy_load", "lifecycle.lazy_load"),
     ("idle_unload_s", "lifecycle.idle_unload_s"),
     ("engine_silence_s", "lifecycle.engine_silence_s"),

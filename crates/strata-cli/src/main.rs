@@ -1564,6 +1564,7 @@ fn serve(
                 (secs > 0.0).then(|| std::time::Duration::from_secs_f64(secs));
         }
         server_cfg.tool_call_recovery = c.server.tool_call_recovery;
+        server_cfg.codex_thread_titles = c.server.codex_thread_titles;
         server_cfg.idle_unload = c
             .lifecycle
             .idle_unload_s

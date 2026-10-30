@@ -122,6 +122,9 @@ pub struct ServerCfg {
     /// Also read tool calls written as JSON inside `<tool_call>` (spec S12d-R009).
     #[serde(default)]
     pub tool_call_recovery: bool,
+    /// Answer Codex's thread-title turns without the engine (spec S12c-R013).
+    #[serde(default)]
+    pub codex_thread_titles: bool,
     /// Open the chat page when the model is ready.
     #[serde(default)]
     pub open_browser: bool,

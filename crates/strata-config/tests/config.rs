@@ -552,6 +552,21 @@ fn sampling_gumbel_is_a_bool_that_defaults_to_false() {
     }
 }
 
+// covers S12c-R013
+#[test]
+fn codex_thread_titles_is_a_bool_that_defaults_to_false() {
+    assert!(!Config::from_toml("").unwrap().server.codex_thread_titles);
+    let off = Config::from_toml("[server]\ncodex_thread_titles = false\n").unwrap();
+    assert!(!off.server.codex_thread_titles);
+    let on = Config::from_toml("[server]\ncodex_thread_titles = true\n").unwrap();
+    assert!(on.server.codex_thread_titles);
+    for bad in ["codex_thread_titles = \"yes\"", "codex_thread_titles = 1"] {
+        let toml = format!("[server]\n{bad}\n");
+        let e = Config::from_toml(&toml).expect_err(&toml).to_string();
+        assert!(e.contains("codex_thread_titles"), "{toml}: {e}");
+    }
+}
+
 // covers S05-R010
 #[test]
 fn strata_spec_gumbel_takes_one_or_zero_and_nothing_else() {

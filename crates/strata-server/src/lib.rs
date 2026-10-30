@@ -57,6 +57,8 @@ pub struct ServerConfig {
     pub fit_max_tokens: bool,
     /// Read tool calls written as JSON inside `<tool_call>` too (spec S12d-R009).
     pub tool_call_recovery: bool,
+    /// Answer Codex's thread-title turns without the engine (spec S12c-R013).
+    pub codex_thread_titles: bool,
     /// Unload the model after this long without requests.
     pub idle_unload: Option<std::time::Duration>,
     /// End a request when the engine makes no progress for this long (`None`: wait forever).
@@ -1243,6 +1245,20 @@ fn sse_event(e: &Value) -> Event {
         .data(e.to_string())
 }
 
+/// A finished Responses result that did not run on the engine (spec S12c-R013): SSE or the final body.
+fn responses_ready(stream: bool, mut events: Vec<Value>) -> Result<Response, responses::RespError> {
+    if stream {
+        let events = events
+            .into_iter()
+            .map(move |e| Ok::<Event, Infallible>(sse_event(&e)));
+        return Ok(Sse::new(tokio_stream::iter(events)).into_response());
+    }
+    let done = events
+        .pop()
+        .ok_or_else(|| ApiError::server("the response has no events"))?;
+    Ok(axum::Json(done["response"].clone()).into_response())
+}
+
 async fn responses(
     State(s): State<Shared>,
     headers: HeaderMap,
@@ -1252,17 +1268,10 @@ async fn responses(
     let body: Value = serde_json::from_slice(&body)
         .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
     let engine = s.engine.clone();
-    let (parsed, prepared) = tokio::task::block_in_place(|| -> Result<_, responses::RespError> {
-        let mut body = body;
-        s.config.sampling.fill(&mut body);
-        let (chat, parsed) = responses::parse_request(&body)?;
-        Ok((
-            parsed,
-            prepare_request(engine.as_ref(), s.config.fit_max_tokens, chat)?,
-        ))
-    })?;
-    let stream = prepared.req.stream;
-    let format = prepared.req.format.clone();
+    let mut body = body;
+    s.config.sampling.fill(&mut body);
+    let (chat, parsed) = tokio::task::block_in_place(|| responses::parse_request(&body))?;
+    let stream = chat.stream;
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -1272,6 +1281,14 @@ async fn responses(
         s.engine.model_name(),
         &parsed,
     );
+    if s.config.codex_thread_titles && responses::is_thread_title(&body) {
+        let text = json!({"title": responses::title_text(&body)}).to_string();
+        return responses_ready(stream, asm.thread_title(&text));
+    }
+    let prepared = tokio::task::block_in_place(|| {
+        prepare_request(engine.as_ref(), s.config.fit_max_tokens, chat)
+    })?;
+    let format = prepared.req.format.clone();
     let ticket = Ticket::new(&s.metrics);
     let guard = s.fifo.clone().lock_owned().await;
     let mut rx = spawn_generation(

@@ -75,6 +75,20 @@ fn optional_keys_and_sampling_map_across() {
 }
 
 // covers S13-R002
+// covers S12c-R013
+#[test]
+fn codex_thread_titles_imports_under_server() {
+    let i = from_upstream_json(r#"{"model_name": "m", "codex_thread_titles": true}"#).unwrap();
+    let c = Config::from_toml(&i.toml).unwrap();
+    assert!(c.server.codex_thread_titles);
+    assert!(
+        !i.warnings.iter().any(|w| w.contains("codex_thread_titles")),
+        "{:?}",
+        i.warnings
+    );
+}
+
+// covers S13-R002
 #[test]
 fn bad_input_is_a_clear_error_and_invalid_values_are_not_imported_silently() {
     assert!(

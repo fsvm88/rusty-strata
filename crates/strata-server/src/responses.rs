@@ -653,6 +653,73 @@ fn text_format(obj: &Map<String, Value>) -> Result<Option<Value>, RespError> {
     }
 }
 
+/// Codex's turn metadata: `client_metadata["x-codex-turn-metadata"]` parsed as an object (spec S12c-R013 a).
+fn turn_body(body: &Value) -> Option<Value> {
+    let raw = body
+        .get("client_metadata")?
+        .get("x-codex-turn-metadata")?
+        .as_str()?;
+    let turn: Value = serde_json::from_str(raw).ok()?;
+    turn.is_object().then_some(turn)
+}
+
+/// Whether `body` is Codex's thread-title turn (spec S12c-R013 a).
+#[must_use]
+pub fn is_thread_title(body: &Value) -> bool {
+    turn_body(body).is_some_and(|t| t["thread_source"] == "thread_title")
+}
+
+/// The title Codex asked for (spec S12c-R013 c): the user messages, cut to the schema's 36 characters.
+#[must_use]
+pub fn title_text(body: &Value) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    match body.get("input") {
+        Some(Value::String(s)) => parts.push(s),
+        Some(Value::Array(items)) => {
+            for item in items {
+                if item.get("role").and_then(Value::as_str) != Some("user") {
+                    continue;
+                }
+                match item.get("content") {
+                    Some(Value::String(s)) => parts.push(s),
+                    Some(Value::Array(pieces)) => {
+                        for piece in pieces {
+                            if let Some(t) = piece.get("text").and_then(Value::as_str) {
+                                parts.push(t);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    let text = parts.join("\n");
+    let text = text
+        .split_once("User prompt:")
+        .map_or(text.as_str(), |(_, after)| after);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("Untitled");
+    let mut line = line.trim_matches(|c| matches!(c, ' ' | '"' | '\'' | '`'));
+    while let Some(c) = line.chars().next_back() {
+        if !".。!！?？,，;；:：".contains(c) {
+            break;
+        }
+        line = line[..line.len() - c.len_utf8()].trim_end();
+    }
+    let title = line.chars().take(36).collect::<String>();
+    let title = title.trim_end();
+    if title.is_empty() {
+        "Untitled".into()
+    } else {
+        title.into()
+    }
+}
+
 /// Builds Responses items and typed events from the generation's pieces.
 pub struct Assembler {
     seq: u64,
@@ -734,6 +801,25 @@ impl Assembler {
             self.event("response.created", json!({"response": r})),
             self.event("response.in_progress", json!({"response": r})),
         ]
+    }
+
+    /// The events of a thread-title answer (spec S12c-R013 d): one assistant message carrying `text`.
+    pub fn thread_title(&mut self, text: &str) -> Vec<Value> {
+        let mut out = self.start();
+        self.open_item(
+            json!({"id": new_id("msg", self.seq), "type": "message", "status": "in_progress", "role": "assistant", "content": []}),
+            &mut out,
+        );
+        self.append("message", "", text, json!({"logprobs": []}), &mut out);
+        self.close("completed", &mut out);
+        self.response["usage"] = json!({
+            "input_tokens": 0, "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 0});
+        self.response["status"] = json!("completed");
+        let r = self.response.clone();
+        out.push(self.event("response.completed", json!({"response": r})));
+        out
     }
 
     fn item(&mut self) -> &mut Value {
