@@ -8,6 +8,8 @@
 //!   Q4_K, Q5_K, Q6_K with Q8_K activations), quantised on the device (ADR 0011). The layers take a kind per matrix
 //!   ([`LayerKinds`], [`MoeKinds`]).
 //! - [`GdnStep`]: the gated delta-net recurrence step (`strata_engine::deltanet::delta_step`), state kept on the device.
+//! - [`DeltaMixer`] (spec S19-R090, G6c): the whole gated delta-net mixer of a qwen4exp or qwen35moe linear layer, pushed
+//!   into a [`Graph`] (conv with history, gates, recurrence, gated head norm, quantised projections), state on the device.
 //! - [`MoeLayer`] (spec S19, G2): one MoE layer on the device (router, softmax and top-k, grouped expert matvecs with
 //!   device-side expert ids, SwiGLU, weighted combine, optional shared expert), in the same single-submission graph.
 //! - [`Ops`] and [`DenseLayer`] (spec S19, G1): a device graph of one token's work, one submission and one readback per
@@ -19,6 +21,7 @@
 //! `Ok(None)` when no Vulkan adapter exists, so callers can skip.
 
 mod attn;
+mod delta;
 mod engine;
 mod gdn;
 mod gpu;
@@ -32,6 +35,7 @@ mod ops;
 mod scratch;
 mod stack;
 
+pub use delta::{DeltaMixer, DeltaOps, MixerMatrix, MixerWeights, OutGate};
 pub use engine::{
     DEFAULT_VRAM_RESERVE, DeviceLoss, DevicePlacement, EngineError, EngineOptions, GpuEngine,
     HybridEngine, Loaded, Placement, Split, load_on, load_on_traced, load_prefix_traced,

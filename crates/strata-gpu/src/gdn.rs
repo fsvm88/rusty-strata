@@ -5,6 +5,13 @@ use strata_engine::deltanet::{LinearShape, LinearState};
 
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 
+/// The compiled recurrence step (`shaders/gdn_step.wgsl`) for head dimension `dk`, bindings as in that shader: state,
+/// conv output `[q | k | v]`, gb `[g | beta]`, out, params. Shared by [`GdnStep`] and the graph ops of `delta.rs`.
+pub(crate) fn recurrence_pipeline(gpu: &Gpu, dk: usize) -> wgpu::ComputePipeline {
+    let src = include_str!("shaders/gdn_step.wgsl").replace("__DK__", &format!("{dk}u"));
+    crate::ops::pipeline(gpu, "gdn_step", &src, "main")
+}
+
 /// One layer's recurrent state and step kernel.
 pub struct GdnStep {
     shape: LinearShape,
@@ -42,23 +49,7 @@ impl GdnStep {
                 init.s.len()
             )));
         }
-        let src = include_str!("shaders/gdn_step.wgsl").replace("__DK__", &format!("{dk}u"));
-        let module = gpu
-            .device()
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("gdn_step"),
-                source: wgpu::ShaderSource::Wgsl(src.into()),
-            });
-        let pipeline = gpu
-            .device()
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("gdn_step"),
-                layout: None,
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+        let pipeline = recurrence_pipeline(gpu, dk);
         let conv_len = 2 * shape.key_dim() + shape.value_dim();
         let mut params = Vec::with_capacity(32);
         params.extend_from_slice(&(shape.n_k_heads as u32).to_le_bytes());

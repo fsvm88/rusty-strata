@@ -45,7 +45,7 @@ pub(crate) struct QuantPair {
 
 impl QuantPair {
     /// Buffers for `n` values in both types, and their total bytes.
-    fn new(gpu: &Gpu, n: usize) -> Result<(Self, u64), GpuError> {
+    pub(crate) fn new(gpu: &Gpu, n: usize) -> Result<(Self, u64), GpuError> {
         let n = n.max(4);
         let (q8_d, qk_d) = (n.div_ceil(32) * 4, n.div_ceil(256) * 4);
         let q8 = gpu.buffer(n as u64, USAGE)?;
