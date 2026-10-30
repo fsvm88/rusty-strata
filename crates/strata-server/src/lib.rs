@@ -1096,9 +1096,13 @@ async fn metrics_endpoint(
 ) -> Result<Response, ApiError> {
     authorized(&headers, &s)?;
     if wants_prometheus(&headers, &q) {
+        let hardware = s
+            .hardware
+            .as_ref()
+            .map_or(Value::Null, hardware::Sampler::latest);
         return Ok((
             [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
-            s.metrics.prometheus(),
+            s.metrics.prometheus_with(&hardware),
         )
             .into_response());
     }

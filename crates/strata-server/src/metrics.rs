@@ -71,6 +71,8 @@ struct Record {
     decode_ms: f64,
     wall_s: f64,
     finished_at: u64,
+    /// (output tokens - 1) / decode seconds, once finished with two or more tokens (spec S15-R002).
+    decode_tok_s: Option<f64>,
 }
 
 /// What a finished request adds to the totals beyond tokens and drafts (spec S15-R023, S15-R024).
@@ -128,6 +130,115 @@ struct Inner {
     ttft: Histogram,
     itl: Histogram,
     e2e: Histogram,
+}
+
+/// One decimal, as the JSON reports rates.
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+/// Decode rate of the running request (tokens after the first over the time since it); 0 when idle.
+fn live_tok_s(i: &Inner) -> f64 {
+    match (i.running > 0, i.first_token, i.generated) {
+        (true, Some(f), n) if n > 1 => round1((n - 1) as f64 / f.elapsed().as_secs_f64().max(1e-9)),
+        _ => 0.0,
+    }
+}
+
+/// Prompt tokens over the time to the first token of the running request (an approximation of the
+/// prompt-reading rate); 0 when idle; `None` while the running request has no first token yet.
+fn prefill_tok_s(i: &Inner) -> Option<f64> {
+    if i.running == 0 {
+        return Some(0.0);
+    }
+    let (start, first) = (i.started?, i.first_token?);
+    Some(round1(
+        i.prompt_tokens as f64 / first.duration_since(start).as_secs_f64().max(1e-9),
+    ))
+}
+
+/// One `strata:` family: HELP and TYPE once, then its samples (`extra` is more labels, with the comma).
+/// No finite sample, no lines at all (spec S15-R002, S15-R005).
+fn family(
+    out: &mut String,
+    lab: &str,
+    name: &str,
+    help: &str,
+    kind: &str,
+    samples: &[(String, f64)],
+) {
+    let samples: Vec<_> = samples.iter().filter(|(_, v)| v.is_finite()).collect();
+    if samples.is_empty() {
+        return;
+    }
+    out.push_str(&format!(
+        "# HELP strata:{name} {help}\n# TYPE strata:{name} {kind}\n"
+    ));
+    for (extra, v) in samples {
+        out.push_str(&format!("strata:{name}{{{lab}{extra}}} {v}\n"));
+    }
+}
+
+/// The hardware gauges from the `hardware` section of the JSON (spec S15-R005); `Null` = no section.
+fn hardware_families(out: &mut String, lab: &str, hw: &Value) {
+    type Samples = Vec<(String, f64)>;
+    let gpus = hw["gpus"].as_array().map_or(&[][..], Vec::as_slice);
+    let per_gpu = |key: &str| -> Samples {
+        gpus.iter()
+            .enumerate()
+            .filter_map(|(idx, g)| Some((format!(",gpu=\"{idx}\""), g[key].as_f64()?)))
+            .collect()
+    };
+    let one = |v: Option<f64>| -> Samples { v.map(|v| (String::new(), v)).into_iter().collect() };
+    let ram_used = hw["memory_total_bytes"]
+        .as_f64()
+        .zip(hw["memory_available_bytes"].as_f64())
+        .map(|(t, a)| t - a);
+    let families: [(&str, &str, Samples); 8] = [
+        (
+            "gpu_util",
+            "GPU busy, percent (hardware.gpus[].busy_percent).",
+            per_gpu("busy_percent"),
+        ),
+        (
+            "gpu_mem_used_bytes",
+            "GPU memory in use (hardware.gpus[].vram_used_bytes).",
+            per_gpu("vram_used_bytes"),
+        ),
+        (
+            "gpu_mem_total_bytes",
+            "GPU memory (hardware.gpus[].vram_total_bytes).",
+            per_gpu("vram_total_bytes"),
+        ),
+        (
+            "gpu_temp_celsius",
+            "GPU temperature (hardware.gpus[].temperature_c).",
+            per_gpu("temperature_c"),
+        ),
+        (
+            "gpu_power_watts",
+            "GPU power draw (hardware.gpus[].power_w).",
+            per_gpu("power_w"),
+        ),
+        (
+            "cpu",
+            "CPU busy, percent (hardware.cpu_percent).",
+            one(hw["cpu_percent"].as_f64()),
+        ),
+        (
+            "ram_used_bytes",
+            "RAM in use (hardware.memory_total_bytes - hardware.memory_available_bytes).",
+            one(ram_used),
+        ),
+        (
+            "ram_total_bytes",
+            "RAM (hardware.memory_total_bytes).",
+            one(hw["memory_total_bytes"].as_f64()),
+        ),
+    ];
+    for (name, help, samples) in families {
+        family(out, lab, name, help, "gauge", &samples);
+    }
 }
 
 /// Thread-safe request accounting.
@@ -191,6 +302,7 @@ impl Metrics {
             decode_ms: 0.0,
             wall_s: 0.0,
             finished_at: 0,
+            decode_tok_s: None,
         });
         i.ring.truncate(RING);
         // ids, sizes and timings only: never prompts, answers or credentials (spec S15-R006)
@@ -285,6 +397,8 @@ impl Metrics {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let prompt = i.prompt_tokens;
+        let decode_tok_s = (completion_tokens > 1 && decode > 0.0)
+            .then(|| round1((completion_tokens - 1) as f64 / decode));
         if let Some(r) = i.ring.iter_mut().find(|r| r.id == id) {
             *r = Record {
                 id,
@@ -297,6 +411,7 @@ impl Metrics {
                 decode_ms: decode * 1000.0,
                 wall_s: wall,
                 finished_at: at,
+                decode_tok_s,
             };
         }
     }
@@ -322,11 +437,12 @@ impl Metrics {
     }
 
     fn live(i: &Inner) -> Value {
-        let tok_s = match (i.first_token, i.generated) {
-            (Some(f), n) if n > 1 => (n - 1) as f64 / f.elapsed().as_secs_f64().max(1e-9),
-            _ => 0.0,
-        };
-        json!({"state": i.state, "running": i.running, "queued": i.queued, "waiting": 0, "prompt_tokens": if i.running > 0 { i.prompt_tokens } else { 0 }, "generated": if i.running > 0 { i.generated } else { 0 }, "tok_s": (tok_s * 10.0).round() / 10.0})
+        let running = i.running > 0;
+        json!({"state": i.state, "running": i.running, "queued": i.queued, "waiting": 0,
+               "prompt_tokens": if running { i.prompt_tokens } else { 0 },
+               "generated": if running { i.generated } else { 0 },
+               "tok_s": live_tok_s(i), "prefill_tok_s_mean": prefill_tok_s(i),
+               "slots": [{"id": 0, "state": i.state}]})
     }
 
     /// The JSON `/metrics` body.
@@ -334,7 +450,7 @@ impl Metrics {
     pub fn json(&self, all: bool) -> Value {
         let i = self.lock();
         let n = if all { RING } else { 12 };
-        let reqs: Vec<Value> = i.ring.iter().take(n).map(|r| json!({"id": r.id, "path": r.path, "state": r.state, "prompt_tokens": r.prompt_tokens, "output_tokens": r.output_tokens, "finish": r.finish, "ttft_ms": r.ttft_ms.round(), "decode_ms": r.decode_ms.round(), "wallclock_s": (r.wall_s * 1000.0).round() / 1000.0, "finished_at": r.finished_at})).collect();
+        let reqs: Vec<Value> = i.ring.iter().take(n).map(|r| json!({"id": r.id, "path": r.path, "state": r.state, "prompt_tokens": r.prompt_tokens, "output_tokens": r.output_tokens, "finish": r.finish, "ttft_ms": r.ttft_ms.round(), "decode_ms": r.decode_ms.round(), "wallclock_s": (r.wall_s * 1000.0).round() / 1000.0, "finished_at": r.finished_at, "decode_tok_s": r.decode_tok_s})).collect();
         json!({
             "engine": {"model": self.model, "max_context": self.max_context},
             "live": Self::live(&i),
@@ -363,9 +479,15 @@ impl Metrics {
         s
     }
 
-    /// Prometheus text exposition (vLLM metric names plus `strata:` families).
+    /// Prometheus text exposition (vLLM metric names plus `strata:` families), without hardware.
     #[must_use]
     pub fn prometheus(&self) -> String {
+        self.prometheus_with(&Value::Null)
+    }
+
+    /// Prometheus text exposition; `hardware` is the JSON `hardware` section, or `Null` when there is none.
+    #[must_use]
+    pub fn prometheus_with(&self, hardware: &Value) -> String {
         let i = self.lock();
         let model = self.model.replace('\\', "\\\\").replace('"', "\\\"");
         let lab = format!("model_name=\"{model}\"");
@@ -530,6 +652,59 @@ impl Metrics {
         ] {
             gauge(&mut out, name, help, "counter", v.to_string());
         }
+        let slots: Vec<(String, f64)> = ["idle", "reading", "generating"]
+            .iter()
+            .map(|st| {
+                (
+                    format!(",state=\"{st}\""),
+                    f64::from(u8::from(i.state == *st)),
+                )
+            })
+            .collect();
+        family(
+            &mut out,
+            &lab,
+            "live_slots",
+            "The batch slots in each state (live.slots).",
+            "gauge",
+            &slots,
+        );
+        family(
+            &mut out,
+            &lab,
+            "live_tok_s",
+            "Decode rate over the last seconds (live.tok_s).",
+            "gauge",
+            &[(String::new(), live_tok_s(&i))],
+        );
+        let prefill: Vec<(String, f64)> = prefill_tok_s(&i)
+            .map(|v| (String::new(), v))
+            .into_iter()
+            .collect();
+        family(
+            &mut out,
+            &lab,
+            "live_prefill_tok_s_mean",
+            "Prompt reading rate of the running request (live.prefill_tok_s_mean).",
+            "gauge",
+            &prefill,
+        );
+        let last: Vec<(String, f64)> = i
+            .ring
+            .front()
+            .and_then(|r| r.decode_tok_s)
+            .map(|v| (String::new(), v))
+            .into_iter()
+            .collect();
+        family(
+            &mut out,
+            &lab,
+            "last_decode_tok_s",
+            "The last request's decode rate (requests[0].decode_tok_s).",
+            "gauge",
+            &last,
+        );
+        hardware_families(&mut out, &lab, hardware);
         out
     }
 }

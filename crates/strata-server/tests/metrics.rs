@@ -561,3 +561,218 @@ fn tool_and_cache_counters_reach_json_and_prometheus() {
         assert!(text.lines().any(|l| l == line), "{line}: {text}");
     }
 }
+
+/// The value of the sample whose series (name and labels) is `series`, if the text has it.
+fn value_of(text: &str, series: &str) -> Option<f64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
+}
+
+// covers S15-R002
+#[test]
+fn live_gauges_follow_the_json_and_omit_what_is_unknown() {
+    use strata_server::metrics::{Metrics, Outcome};
+    let lab = r#"model_name="mock-model""#;
+    let m = Metrics::new("mock-model", 1024);
+    // idle: rates are 0, the one slot is idle, the last record does not exist yet
+    let text = m.prometheus();
+    assert_eq!(
+        value_of(&text, &format!("strata:live_tok_s{{{lab}}}")),
+        Some(0.0)
+    );
+    assert_eq!(
+        value_of(&text, &format!("strata:live_prefill_tok_s_mean{{{lab}}}")),
+        Some(0.0)
+    );
+    assert_eq!(
+        value_of(&text, &format!("strata:live_slots{{{lab},state=\"idle\"}}")),
+        Some(1.0)
+    );
+    assert!(!text.contains("strata:last_decode_tok_s"), "{text}");
+    // reading the prompt: no first token, so no prefill rate yet
+    let id = m.begin("/v1/chat/completions", 100);
+    let text = m.prometheus();
+    assert!(!text.contains("strata:live_prefill_tok_s_mean"), "{text}");
+    assert_eq!(
+        value_of(
+            &text,
+            &format!("strata:live_slots{{{lab},state=\"reading\"}}")
+        ),
+        Some(1.0)
+    );
+    assert_eq!(
+        value_of(&text, &format!("strata:live_slots{{{lab},state=\"idle\"}}")),
+        Some(0.0)
+    );
+    // generating: the prefill rate is prompt tokens over the time to the first token
+    m.token();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    for _ in 0..4 {
+        m.token();
+    }
+    let text = m.prometheus();
+    let prefill = value_of(&text, &format!("strata:live_prefill_tok_s_mean{{{lab}}}")).unwrap();
+    assert!(prefill > 0.0, "{text}");
+    assert_eq!(
+        value_of(
+            &text,
+            &format!("strata:live_slots{{{lab},state=\"generating\"}}")
+        ),
+        Some(1.0)
+    );
+    // finished: the newest record's decode rate is the last_decode_tok_s gauge, and the idle rate is 0 again
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    m.end(id, "stop", 5, Outcome::Completed);
+    let json = m.json(false);
+    let decode = json["requests"][0]["decode_tok_s"]
+        .as_f64()
+        .expect("decode rate of the finished request");
+    assert!(decode > 0.0);
+    let text = m.prometheus();
+    assert_eq!(
+        value_of(&text, &format!("strata:last_decode_tok_s{{{lab}}}")),
+        Some(decode)
+    );
+    assert_eq!(
+        value_of(&text, &format!("strata:live_tok_s{{{lab}}}")),
+        Some(0.0)
+    );
+    assert_eq!(
+        json["live"]["tok_s"].as_f64(),
+        Some(0.0),
+        "the JSON rate is 0 once idle"
+    );
+    // not emitted: no source for them (see the spec, S15-R002)
+    assert!(!text.contains("strata:live_prompt_read"), "{text}");
+    assert!(!text.contains("strata:last_hit_rate"), "{text}");
+}
+
+// covers S15-R002
+#[tokio::test(flavor = "multi_thread")]
+async fn live_gauges_reach_the_endpoint_after_a_request() {
+    let a = app(&["</think>hello there"]);
+    chat(&a, "x").await;
+    let (_, text, _) = get(&a, "/metrics?format=prometheus", &[]).await;
+    for name in [
+        "strata:live_tok_s",
+        "strata:live_prefill_tok_s_mean",
+        "strata:live_slots",
+        "strata:last_decode_tok_s",
+    ] {
+        assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
+        assert!(
+            text.lines().any(|l| l.starts_with(&format!("{name}{{"))),
+            "{name} sample: {text}"
+        );
+    }
+}
+
+fn write_file(root: &std::path::Path, rel: &str, text: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, text).unwrap();
+}
+
+// covers S15-R005
+#[tokio::test(flavor = "multi_thread")]
+async fn hardware_gauges_are_exported_and_omitted_when_unknown() {
+    let lab = r#"model_name="mock-model""#;
+    // no hardware_root: not one hardware line, HELP included
+    let off = app(&["x"]);
+    let text = get(&off, "/metrics?format=prometheus", &[]).await.1;
+    for name in [
+        "gpu_util",
+        "gpu_mem_used_bytes",
+        "gpu_temp_celsius",
+        "gpu_power_watts",
+        "cpu",
+        "ram_used_bytes",
+        "ram_total_bytes",
+    ] {
+        assert!(
+            !text.contains(&format!("strata:{name}")),
+            "{name} without hardware: {text}"
+        );
+    }
+    // an AMD card with busy and VRAM files, no hwmon folder, and /proc: no temperature, power or cpu
+    let d = tempfile::tempdir().unwrap();
+    let dev = "sys/class/drm/card0/device";
+    write_file(d.path(), &format!("{dev}/gpu_busy_percent"), "37\n");
+    write_file(
+        d.path(),
+        &format!("{dev}/mem_info_vram_used"),
+        "1073741824\n",
+    );
+    write_file(
+        d.path(),
+        &format!("{dev}/mem_info_vram_total"),
+        "17179869184\n",
+    );
+    write_file(
+        d.path(),
+        "proc/meminfo",
+        "MemTotal:       65536000 kB\nMemAvailable:   32768000 kB\n",
+    );
+    write_file(d.path(), "proc/stat", "cpu  600 0 0 2900 0 0 0 0\n");
+    let config = || ServerConfig {
+        hardware_root: Some(d.path().to_path_buf()),
+        // one reading only: the background reader does not refresh during the test
+        hardware_every: Some(Duration::from_secs(3600)),
+        ..ServerConfig::default()
+    };
+    let a = router(Arc::new(MockEngine::new(&["x"])), config());
+    let text = get(&a, "/metrics?format=prometheus", &[]).await.1;
+    let gpu = format!("{{{lab},gpu=\"0\"}}");
+    assert_eq!(
+        value_of(&text, &format!("strata:gpu_util{gpu}")),
+        Some(37.0),
+        "{text}"
+    );
+    assert_eq!(
+        value_of(&text, &format!("strata:gpu_mem_used_bytes{gpu}")),
+        Some(1_073_741_824.0)
+    );
+    assert_eq!(
+        value_of(&text, &format!("strata:gpu_mem_total_bytes{gpu}")),
+        Some(17_179_869_184.0)
+    );
+    assert_eq!(
+        value_of(&text, &format!("strata:ram_total_bytes{{{lab}}}")),
+        Some(67_108_864_000.0)
+    );
+    assert_eq!(
+        value_of(&text, &format!("strata:ram_used_bytes{{{lab}}}")),
+        Some(33_554_432_000.0)
+    );
+    for name in ["gpu_temp_celsius", "gpu_power_watts", "cpu"] {
+        assert!(
+            !text.contains(&format!("strata:{name}")),
+            "{name} is unknown here: {text}"
+        );
+    }
+    // the same card with hwmon temperature (millidegrees) and power (microwatts) files
+    write_file(
+        d.path(),
+        &format!("{dev}/hwmon/hwmon1/temp1_input"),
+        "61000\n",
+    );
+    write_file(
+        d.path(),
+        &format!("{dev}/hwmon/hwmon1/power1_average"),
+        "150000000\n",
+    );
+    let a = router(Arc::new(MockEngine::new(&["x"])), config());
+    let text = get(&a, "/metrics?format=prometheus", &[]).await.1;
+    assert_eq!(
+        value_of(&text, &format!("strata:gpu_temp_celsius{gpu}")),
+        Some(61.0),
+        "{text}"
+    );
+    assert_eq!(
+        value_of(&text, &format!("strata:gpu_power_watts{gpu}")),
+        Some(150.0),
+        "{text}"
+    );
+    // one HELP and one TYPE per family, also for the hardware families
+    assert_eq!(text.matches("# HELP strata:gpu_util ").count(), 1);
+}
