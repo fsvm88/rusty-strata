@@ -15,6 +15,9 @@ wgpu = { version = "30.0.1", default-features = false, features = ["std", "vulka
 
 [dev-dependencies]
 rayon = "1.10.0"
+serde_json = { version = "1.0.140", features = ["preserve_order"] }
+strata-template = { path = "../strata-template" }
+strata-tok = { path = "../strata-tok" }
 
 [lints]
 workspace = true

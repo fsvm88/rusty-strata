@@ -38,6 +38,7 @@ fn request<'a>(kind: DeviceKind, path: &'a Path, hook: &'a [String]) -> DeviceRe
         name: "m",
         context: 256,
         vram_reserve_mib: 700,
+        vram_budget_mib: None,
         speculation: false,
         kv: KvFormat::F32,
         gumbel: false,

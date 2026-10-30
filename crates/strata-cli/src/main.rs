@@ -1463,6 +1463,7 @@ fn serve(
     let vram_reserve_mib = cfg
         .and_then(|c| c.device.vram_reserve_mib)
         .unwrap_or(DEFAULT_VRAM_RESERVE_MIB);
+    let vram_budget_mib = cfg.and_then(|c| c.device.vram_budget_mib);
     let choice = strata_server::device::choose(
         &strata_server::device::DeviceRequest {
             kind,
@@ -1470,6 +1471,7 @@ fn serve(
             name: &name,
             context,
             vram_reserve_mib,
+            vram_budget_mib,
             speculation: draft_len > 0 || mtp.is_some(),
             kv,
             gumbel,

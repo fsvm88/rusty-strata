@@ -1816,8 +1816,11 @@ version = "0.0.1"
 dependencies = [
  "pollster",
  "rayon",
+ "serde_json",
  "strata-engine",
  "strata-gguf",
+ "strata-template",
+ "strata-tok",
  "wgpu",
 ]
 

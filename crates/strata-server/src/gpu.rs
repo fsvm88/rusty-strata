@@ -31,6 +31,8 @@ pub struct GpuOptions {
     pub split: Split,
     /// Free device memory kept free, in bytes (`device.vram_reserve_mib`).
     pub reserve_bytes: u64,
+    /// Hard cap on the device bytes (`device.vram_budget_mib`), `None` for no cap.
+    pub cap_bytes: Option<u64>,
     /// Sampled tokens by Gumbel-max, as the CPU engine's `gumbel`.
     pub gumbel: bool,
 }
@@ -132,9 +134,10 @@ impl GpuBackedEngine {
     fn build(&self) -> Result<HybridEngine<'static>, Refusal> {
         let reserve = self.options.reserve_bytes;
         let free = self.gpu.free_bytes().ok_or(Refusal::VramUnknown)?;
+        let cap = self.options.cap_bytes.unwrap_or(u64::MAX);
         let budget = match self.options.split {
-            Split::Auto => u64::MAX,
-            _ => free.saturating_sub(reserve),
+            Split::Auto => cap,
+            _ => free.saturating_sub(reserve).min(cap),
         };
         let opts = EngineOptions {
             budget,

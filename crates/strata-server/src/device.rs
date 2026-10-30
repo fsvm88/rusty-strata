@@ -116,6 +116,8 @@ pub struct DeviceRequest<'a> {
     pub context: usize,
     /// `device.vram_reserve_mib` in MiB (default 700).
     pub vram_reserve_mib: u64,
+    /// `device.vram_budget_mib`: a hard cap on the device bytes, in MiB (`None`: no cap beyond the free memory).
+    pub vram_budget_mib: Option<u64>,
     /// Speculative decoding is asked for (`lookup_draft` above 0, or an MTP file).
     pub speculation: bool,
     /// The KV cache format asked for.
@@ -202,6 +204,7 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
             crate::gpu::GpuOptions {
                 split,
                 reserve_bytes: req.vram_reserve_mib << 20,
+                cap_bytes: req.vram_budget_mib.map(|m| m << 20),
                 gumbel: req.gumbel,
             },
             req.before_load,

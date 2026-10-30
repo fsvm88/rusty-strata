@@ -265,6 +265,9 @@ pub struct DeviceCfg {
     pub kind: Option<String>,
     /// Free device memory kept free by the device engine, in MiB (default 700; spec S19-R071).
     pub vram_reserve_mib: Option<u64>,
+    /// Hard cap on the bytes the device engine may place on the device, in MiB (unset: only the free memory minus the
+    /// reserve limits it; spec S19-R071).
+    pub vram_budget_mib: Option<u64>,
 }
 
 /// `[speculation]` (spec S13-R011). Config file only.

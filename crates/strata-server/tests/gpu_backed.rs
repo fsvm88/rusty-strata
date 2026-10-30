@@ -95,6 +95,7 @@ fn device(
         GpuOptions {
             split,
             reserve_bytes,
+            cap_bytes: None,
             gumbel: false,
         },
         &[],
@@ -347,6 +348,7 @@ fn gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits() {
         GpuOptions {
             split: Split::Refuse,
             reserve_bytes: huge,
+            cap_bytes: None,
             gumbel: false,
         },
         &[],
@@ -367,6 +369,7 @@ fn gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits() {
         GpuOptions {
             split: Split::Auto,
             reserve_bytes: huge,
+            cap_bytes: None,
             gumbel: false,
         },
         &[],
@@ -393,6 +396,7 @@ fn auto_chooses_the_device_engine_for_a_model_that_fits() {
         name: "m",
         context: 256,
         vram_reserve_mib: 700,
+        vram_budget_mib: None,
         speculation: false,
         kv: strata_engine::attention::KvFormat::F32,
         gumbel: false,
