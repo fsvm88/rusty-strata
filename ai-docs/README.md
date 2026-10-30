@@ -39,6 +39,7 @@ Status column is the spec's own status line. Coverage is what `cargo run -q -p x
 | [S12d](specs/S12d-tool-calls.md) | Tool calls (parser, OpenAI wire shape) | implemented for the basic path; forced `tool_choice`; streamed arguments on OpenAI Chat (R012), Anthropic Messages and Responses (R013); value and block ends of upstream #210 (R015: a value may hold `</parameter>`, `</tool_call>`; MockEngine tests only); reasoning rescue of calls written inside `<think>`, with the recovery forms too (R014, R016; upstream rescues only the template form); custom-tool input not streamed; no real-model stream measured |
 | [S12e](specs/S12e-structured-output.md) | Structured output (`response_format`) | implemented; mock-tested plus one real-model smoke run |
 | [S12f](specs/S12f-slots.md) | Slot save/restore | implemented; real-model verified |
+| [S12g](specs/S12g-mcp-client.md) | MCP client hub (stdio and Streamable HTTP) | drafted, not implemented |
 | [S12h](specs/S12h-security.md) | Host/Origin/CORS protection | implemented |
 | [S12-test-ledger](specs/S12-test-ledger.md) | Upstream test names grouped by area (input to S12) | reference |
 | [S13](specs/S13-config-and-lifecycle.md) | Config file, run-config, model lifecycle | partial: config crate implemented; lazy load and idle unload implemented; VRAM reserve not done (no GPU backend) |
