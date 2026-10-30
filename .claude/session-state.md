@@ -16,6 +16,10 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 
 **Resume with:** `scripts/ci.sh`, then read `ai-docs/specs/S19-gpu-backend.md` ("G3b status"), then pick from Open.
 
+## later session
+- Added S12d-R009 (opt-in `server.tool_call_recovery`: JSON `{"name","arguments"}` inside `<tool_call>`), commit b08e499; `scripts/ci.sh` exit 0. S12b/S12d status headers corrected (forced `tool_choice` was already done).
+- Still open in S12d: `tool_start`/`tool_args` streaming, reasoning rescue, other recovery forms (`<parameter=NAME>` opener, bare `<function=`, batch).
+
 ## Current state
 - Working (test-only, not a backend): CPU reference engine for `qwen35moe`, `qwen4exp` (real files), `qwen3moe`, `qwen2moe`,
   `mixtral` (synthetic); server; CLI; AVX2 kernels; `strata-gpu`: spike, G1 dense layer, G2 MoE layer, G2b integer kernels,
