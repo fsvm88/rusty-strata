@@ -131,6 +131,7 @@ fn greedy_run(
             stop: &[],
             max_new,
             max_draft,
+            accept: strata_engine::speculate::DraftAccept::Exact,
         },
         &|| false,
         &mut |t| out.push(t),

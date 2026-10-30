@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use crate::sampler::{philox_uniform, sample_distribution, sample_token};
+
 /// Tokens that must match before a continuation is proposed.
 pub const MIN_MATCH: usize = 3;
 
@@ -196,6 +198,19 @@ pub enum DecodeError {
     Sampler(#[from] crate::sampler::SamplerError),
 }
 
+/// How a draft is accepted under sampling (S06-R002, R021). Greedy decoding always uses exact match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DraftAccept {
+    /// Keep a draft only when it equals the token the row's own draw picks (S06-R002). The default.
+    #[default]
+    Exact,
+    /// Keep a draft `d` with probability `p(d)`, else emit a residual sample from `p` with `d` removed (S06-R021).
+    /// Draws: `u_accept = philox(seed, draw | 1<<62)`, `u_resid = philox(seed, draw | 1<<63)`, `draw = counter + position`.
+    /// For point-mass drafts only (the lookup drafter); the output is distributed as plain sampling but a seed no
+    /// longer gives the plain text.
+    Prob,
+}
+
 /// Settings of [`decode`].
 pub struct DecodeParams<'a> {
     /// Sampling parameters.
@@ -206,6 +221,53 @@ pub struct DecodeParams<'a> {
     pub max_new: usize,
     /// Longest prompt-lookup draft verified per step (0 = plain decoding).
     pub max_draft: usize,
+    /// How sampled drafts are accepted (S06-R021); ignored for greedy decoding and without drafts.
+    pub accept: DraftAccept,
+}
+
+/// The residual sample of S06-R021 for a point-mass draft `draft`: the inverse-CDF pick over the distribution `(ids, ex)`
+/// with `draft` removed, drawn with `u`. `None` when nothing else has mass (the caller accepts the draft then).
+fn residual_pick(ids: &[u32], ex: &[f64], draft: u32, u: f32) -> Option<u32> {
+    let sum: f64 = ids
+        .iter()
+        .zip(ex)
+        .filter(|&(&id, _)| id != draft)
+        .map(|(_, &e)| e)
+        .sum();
+    if sum.is_nan() || sum <= 0.0 {
+        return None;
+    }
+    let u = f64::from(u);
+    let mut cum = 0.0;
+    let mut last = None;
+    for (&id, &e) in ids.iter().zip(ex) {
+        if id == draft || e.is_nan() || e <= 0.0 {
+            continue;
+        }
+        last = Some(id);
+        cum += e / sum;
+        if u < cum {
+            return Some(id);
+        }
+    }
+    last
+}
+
+/// Commits one accepted draft token: emits it, counts it and gives it to the history and the drafter.
+fn accept_token(
+    token: u32,
+    produced: &mut usize,
+    history: &mut Vec<i32>,
+    drafter: &mut dyn Drafter,
+    drafting: bool,
+    on_token: &mut dyn FnMut(u32),
+) {
+    on_token(token);
+    *produced += 1;
+    history.push(token as i32);
+    if drafting {
+        drafter.observe(token);
+    }
 }
 
 /// Generates up to `max_new` tokens after `prompt` (whose last logits are `logits`), calling `on_token` for each.
@@ -228,7 +290,6 @@ pub fn decode<D: Decoder>(
     cancelled: &dyn Fn() -> bool,
     on_token: &mut dyn FnMut(u32),
 ) -> Result<(usize, Ending), DecodeError> {
-    use crate::sampler::sample_token;
     let mut history: Vec<i32> = prompt.iter().map(|&i| i as i32).collect();
     // with `max_draft` 0 the drafter is never used, so it is not fed either (plain decoding does no drafter work)
     let drafting = p.max_draft > 0;
@@ -238,11 +299,17 @@ pub fn decode<D: Decoder>(
         }
     }
     let mut produced = 0;
+    // a token already decided by the residual of S06-R021, for the next position (it is not sampled again)
+    let mut pending: Option<u32> = None;
+    let prob = p.accept == DraftAccept::Prob && p.sampling.temperature > 0.0;
     while produced < p.max_new {
         if cancelled() {
             return Ok((produced, Ending::Cancelled));
         }
-        let next = sample_token(&logits, &history, p.sampling, produced as u64)?;
+        let next = match pending.take() {
+            Some(t) => t,
+            None => sample_token(&logits, &history, p.sampling, produced as u64)?,
+        };
         if p.stop.contains(&next) {
             return Ok((produced, Ending::Stop));
         }
@@ -287,6 +354,53 @@ pub fn decode<D: Decoder>(
         let mut kept = 0;
         while kept < drafts.len() && produced < p.max_new {
             let row = &rows[kept * nv..(kept + 1) * nv];
+            if prob {
+                // S06-R021 for a point-mass draft: a draft that is a stop token is not decided here (the position is
+                // resampled plainly below; the same distribution). Otherwise accept with p(d), else the residual.
+                let draft = drafts[kept];
+                if p.stop.contains(&draft) {
+                    break;
+                }
+                let draw = p.sampling.counter.wrapping_add(produced as u64);
+                let (ids, ex) = sample_distribution(row, &history, p.sampling)?;
+                let pd = ids
+                    .iter()
+                    .zip(&ex)
+                    .find(|&(&id, _)| id == draft)
+                    .map_or(0.0, |(_, &e)| e);
+                let u_accept = f64::from(philox_uniform(p.sampling.seed, draw | 1u64 << 62));
+                if u_accept < pd {
+                    accept_token(
+                        draft,
+                        &mut produced,
+                        &mut history,
+                        drafter,
+                        drafting,
+                        on_token,
+                    );
+                    kept += 1;
+                    continue;
+                }
+                let u_resid = philox_uniform(p.sampling.seed, draw | 1u64 << 63);
+                match residual_pick(&ids, &ex, draft, u_resid) {
+                    Some(r) => {
+                        pending = Some(r);
+                        break;
+                    }
+                    None => {
+                        accept_token(
+                            draft,
+                            &mut produced,
+                            &mut history,
+                            drafter,
+                            drafting,
+                            on_token,
+                        );
+                        kept += 1;
+                        continue;
+                    }
+                }
+            }
             let pick = sample_token(row, &history, p.sampling, produced as u64)?;
             if pick != drafts[kept] || p.stop.contains(&pick) {
                 break;

@@ -805,6 +805,7 @@ impl Engine for CpuEngine {
             stop: &self.stop,
             max_new: req.max_new,
             max_draft: self.spec_draft,
+            accept: strata_engine::speculate::DraftAccept::Exact,
         };
         // MTP when configured (S06-R016), else prompt lookup, the default drafter (S06-R030); `spec_draft` 0 means
         // plain decoding

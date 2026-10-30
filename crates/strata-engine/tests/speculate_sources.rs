@@ -101,6 +101,7 @@ fn run(
         stop: &[],
         max_new,
         max_draft,
+        accept: strata_engine::speculate::DraftAccept::Exact,
     };
     let mut drafter = LookupDrafter::new(max_draft);
     let (n, end) = decode(

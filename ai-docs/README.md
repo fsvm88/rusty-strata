@@ -26,7 +26,7 @@ Status column is the spec's own status line. Coverage is what `cargo run -q -p x
 | [S03](specs/S03-chat-template.md) | Chat template (minijinja) | implemented and tested |
 | [S04](specs/S04-qwen4exp-forward.md) | `qwen4exp` forward pass (HC, QSA, PLE, MTP-adjacent parts) | partial: qwen4exp runs on the real pack; QSA verified vs llama.cpp; spec not reviewed |
 | [S05](specs/S05-sampling.md) | Sampling (incl. Gumbel mode, R010) | implemented and tested |
-| [S06](specs/S06-speculative-decoding.md) | Speculative decoding: prompt lookup, MTP draft layer, verify window | partial: prompt lookup and MTP implemented (MTP off by default and slower on the real pack); opt-in sampled modes R020/R021 not implemented |
+| [S06](specs/S06-speculative-decoding.md) | Speculative decoding: prompt lookup, MTP draft layer, verify window | partial: prompt lookup and MTP implemented (MTP off by default and slower on the real pack); opt-in sampled modes: R021 for prompt-lookup drafts in the engine (`DecodeParams::accept = Prob`, not wired to CLI/config/server); R020 is met for lookup drafts by R002; R021 with a draft distribution and MTP coupled drafting not implemented |
 | [S07](specs/S07-kv-and-state.md) | KV cache and recurrent state | drafted, partial (KV formats f32/f16/int8/q4_0/k8v4); resident window R005 not implemented |
 | [S08](specs/S08-expert-placement.md) | Expert placement, cache, offload | partial: profile file and placement planner implemented and tested, not wired into an engine; adaptive tier R013 and VRAM elastic R016 not implemented |
 | [S09](specs/S09-prefill.md) | Prefill (chunked, batched) | implemented (batched prefill bit-identical to token-by-token) |
@@ -132,7 +132,7 @@ Outside `ai-docs/` but part of the evidence chain:
 
 **Honest open list**
 
-1. S06-R020/R021: opt-in sampled speculation (coupled, probabilistic) not implemented; spec'd as extension points only.
+1. S06-R021 with a draft distribution (MTP) and MTP coupled drafting (R020): not implemented. R021 for point-mass (lookup) drafts is in the engine only, opt-in, with no CLI, config or server switch yet; its speed effect is not measured (none expected).
 2. S07-R005: KV resident window (`--kv-resident`) not implemented (needs a fast/host memory tier, M4).
 3. S08-R013: adaptive expert tier (M4). S08-R016: `POST /v1/vram` elastic reserve.
 4. S17c-U12: `qwen2moe` seed-dependent Q8_0 deviation from llama.cpp (one rounding flip at the output head, seeds 2 and 12). Cause established; not fixed; seed-12 fixture not added.

@@ -154,25 +154,13 @@ fn before(a: (f32, usize), b: (f32, usize)) -> bool {
     a.0 > b.0 || (a.0 == b.0 && a.1 < b.1)
 }
 
-/// Picks the next token from one row of logits.
-///
-/// `history` holds the latest tokens (most recent last; `-1` and ids outside the vocabulary are ignored). `row` is added
-/// to `params.counter` to key the random draw, so row `t` of a verify window draws like a single decode at `counter + t`.
-/// The draw is Philox inverse-CDF, or Gumbel-max when `params.gumbel` is set (S05-R010).
-///
-/// # Errors
-/// Invalid parameters or empty logits.
-pub fn sample_token(
-    logits: &[f32],
+/// The penalised logit of every id for one row (S05-R002): the penalty window is the tail of `history` counted per id.
+fn penalised_logits<'a>(
+    logits: &'a [f32],
     history: &[i32],
-    params: &SamplerParams,
-    row: u64,
-) -> Result<u32, SamplerError> {
-    params.validate()?;
+    params: &'a SamplerParams,
+) -> impl Fn(usize) -> f32 + 'a {
     let n = logits.len();
-    if n == 0 {
-        return Err(SamplerError::EmptyVocab);
-    }
     // penalty window: the tail of `history`, counted per token id
     let hlen = (params.penalty_last_n.max(0) as usize).min(history.len());
     let mut window: Vec<u32> = history[history.len() - hlen..]
@@ -181,33 +169,29 @@ pub fn sample_token(
         .map(|&t| t as u32)
         .collect();
     window.sort_unstable();
-    let count_of = |v: usize| -> u32 {
-        let lo = window.partition_point(|&t| (t as usize) < v);
-        window[lo..]
-            .iter()
-            .take_while(|&&t| t as usize == v)
-            .count() as u32
-    };
-    let penalised = |v: usize| -> f32 {
+    move |v: usize| -> f32 {
         if window.is_empty() {
             logits[v]
         } else {
-            penalise(logits[v], count_of(v), params)
+            let lo = window.partition_point(|&t| (t as usize) < v);
+            let count = window[lo..]
+                .iter()
+                .take_while(|&&t| t as usize == v)
+                .count() as u32;
+            penalise(logits[v], count, params)
         }
-    };
-
-    if params.temperature <= 0.0 {
-        // greedy: argmax, lowest index wins ties, NaN never wins
-        let (mut best, mut bv) = (n, f32::NEG_INFINITY);
-        for v in 0..n {
-            let s = penalised(v);
-            if s > bv {
-                (bv, best) = (s, v);
-            }
-        }
-        return Ok(if best < n { best as u32 } else { 0 });
     }
+}
 
+/// The sampled chain of one row (S05-R002..R006, temperature > 0): the kept candidate ids in candidate order and their
+/// probabilities (f64, the sampler's own `ex`). Both lists have the same length, at least one. The parameters are checked.
+fn sampled_chain(
+    logits: &[f32],
+    history: &[i32],
+    params: &SamplerParams,
+) -> (Vec<usize>, Vec<f64>) {
+    let n = logits.len();
+    let penalised = penalised_logits(logits, history, params);
     // top-k in the selection order; NaN and -inf are never candidates; empty slots read as (-inf, id 0)
     let k = if params.top_k > 0 && (params.top_k as usize) < MAX_TOP_K {
         params.top_k as usize
@@ -277,11 +261,71 @@ pub fn sample_token(
         .collect();
     let sum: f64 = ex.iter().sum();
     ex.iter_mut().for_each(|e| *e /= sum);
+    (ids[..n_keep].to_vec(), ex)
+}
+
+/// The post-chain distribution of one row (S05-R002..R006): the ids the sampler draws from and their probabilities
+/// (f64, summing to 1). This is the list `p` of S06-R021. Greedy decoding (`temperature <= 0`) gives the argmax with
+/// probability 1.
+///
+/// # Errors
+/// Invalid parameters or empty logits.
+pub fn sample_distribution(
+    logits: &[f32],
+    history: &[i32],
+    params: &SamplerParams,
+) -> Result<(Vec<u32>, Vec<f64>), SamplerError> {
+    params.validate()?;
+    if logits.is_empty() {
+        return Err(SamplerError::EmptyVocab);
+    }
+    if params.temperature <= 0.0 {
+        let id = sample_token(logits, history, params, 0)?;
+        return Ok((vec![id], vec![1.0]));
+    }
+    let (ids, ex) = sampled_chain(logits, history, params);
+    Ok((ids.into_iter().map(|i| i as u32).collect(), ex))
+}
+
+/// Picks the next token from one row of logits.
+///
+/// `history` holds the latest tokens (most recent last; `-1` and ids outside the vocabulary are ignored). `row` is added
+/// to `params.counter` to key the random draw, so row `t` of a verify window draws like a single decode at `counter + t`.
+/// The draw is Philox inverse-CDF, or Gumbel-max when `params.gumbel` is set (S05-R010).
+///
+/// # Errors
+/// Invalid parameters or empty logits.
+pub fn sample_token(
+    logits: &[f32],
+    history: &[i32],
+    params: &SamplerParams,
+    row: u64,
+) -> Result<u32, SamplerError> {
+    params.validate()?;
+    let n = logits.len();
+    if n == 0 {
+        return Err(SamplerError::EmptyVocab);
+    }
+    if params.temperature <= 0.0 {
+        // greedy: argmax, lowest index wins ties, NaN never wins
+        let penalised = penalised_logits(logits, history, params);
+        let (mut best, mut bv) = (n, f32::NEG_INFINITY);
+        for v in 0..n {
+            let s = penalised(v);
+            if s > bv {
+                (bv, best) = (s, v);
+            }
+        }
+        return Ok(if best < n { best as u32 } else { 0 });
+    }
+
+    let (ids, ex) = sampled_chain(logits, history, params);
+    let last = ids.last().copied().unwrap_or(0);
     let draw = params.counter.wrapping_add(row);
     if params.gumbel {
         // S05-R010: argmax of p_i / E_i over the kept candidates; the first wins ties (strict `>`), best starts at -1
         let mut best = -1.0f64;
-        let mut pick = ids[n_keep.saturating_sub(1)];
+        let mut pick = last;
         for (e, &id) in ex.iter().zip(&ids) {
             let r = e / gumbel_exp(params.seed, draw, id as u32);
             if r > best {
@@ -292,7 +336,7 @@ pub fn sample_token(
         return Ok(pick as u32);
     }
     let u = f64::from(philox_uniform(params.seed, draw));
-    let mut pick = ids[n_keep.saturating_sub(1)];
+    let mut pick = last;
     let mut cum = 0.0f64;
     for (i, e) in ex.iter().enumerate() {
         cum += e;

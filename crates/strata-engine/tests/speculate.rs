@@ -147,7 +147,7 @@ fn rolling_back_and_replaying_equals_sequential_processing() {
 use std::cell::Cell;
 use strata_engine::model::{ModelError, SeqState};
 use strata_engine::sampler::SamplerParams;
-use strata_engine::speculate::{DecodeParams, Decoder, Drafter, Ending, decode};
+use strata_engine::speculate::{DecodeParams, Decoder, DraftAccept, Drafter, Ending, decode};
 
 struct Run<'a, 'm> {
     model: &'a Qwen35Moe<'m>,
@@ -201,6 +201,7 @@ fn run(
             stop,
             max_new,
             max_draft,
+            accept: strata_engine::speculate::DraftAccept::Exact,
         },
         &|| false,
         &mut |t| out.push(t),
@@ -314,6 +315,24 @@ fn run_fake(
     max_new: usize,
     max_draft: usize,
 ) -> (Vec<u32>, Ending, usize, usize) {
+    run_fake_with(
+        prompt,
+        sampling,
+        stop,
+        max_new,
+        max_draft,
+        DraftAccept::Exact,
+    )
+}
+
+fn run_fake_with(
+    prompt: &[u32],
+    sampling: &SamplerParams,
+    stop: &[u32],
+    max_new: usize,
+    max_draft: usize,
+    accept: DraftAccept,
+) -> (Vec<u32>, Ending, usize, usize) {
     let (windows, rollbacks) = (Cell::new(0), Cell::new(0));
     let mut d = Fake {
         seen: Vec::new(),
@@ -332,6 +351,7 @@ fn run_fake(
             stop,
             max_new,
             max_draft,
+            accept,
         },
         &|| false,
         &mut |t| out.push(t),
@@ -427,6 +447,7 @@ fn cancellation_is_honoured_between_windows() {
             stop: &[],
             max_new: 100,
             max_draft: 5,
+            accept: strata_engine::speculate::DraftAccept::Exact,
         },
         &|| emitted.get() >= 10,
         &mut |t| {
@@ -537,6 +558,7 @@ fn any_drafter_leaves_greedy_and_seeded_output_unchanged() {
                         stop: &[],
                         max_new: 40,
                         max_draft,
+                        accept: strata_engine::speculate::DraftAccept::Exact,
                     },
                     &|| false,
                     &mut |t| out.push(t),
@@ -568,4 +590,278 @@ fn any_drafter_leaves_greedy_and_seeded_output_unchanged() {
             }
         }
     }
+}
+
+/// A model-free decoder whose logits ignore the context, so every position has the same distribution and the draws of
+/// many seeds can be compared with its softmax (S06-R021 statistical test).
+struct Flat {
+    logits: Vec<f32>,
+}
+
+impl Decoder for Flat {
+    type Checkpoint = ();
+    fn feed(&mut self, _t: &[u32]) -> Result<Vec<f32>, ModelError> {
+        Ok(self.logits.clone())
+    }
+    fn feed_all(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
+        Ok(self.logits.repeat(t.len()))
+    }
+    fn checkpoint(&self) {}
+    fn restore(&mut self, _ck: &()) {}
+}
+
+/// Three tokens of `Flat` decoding with a drafter that always proposes `d` (one draft per window), under `accept`:
+/// the emitted tokens and the drafter's (proposed, accepted) rounds.
+fn flat_run(
+    logits: &[f32],
+    d: u32,
+    seed: u64,
+    accept: DraftAccept,
+    max_new: usize,
+) -> (Vec<u32>, Vec<(usize, usize)>) {
+    let params = SamplerParams {
+        temperature: 1.0,
+        top_k: 4,
+        top_p: 1.0,
+        seed,
+        ..SamplerParams::default()
+    };
+    let mut model = Flat {
+        logits: logits.to_vec(),
+    };
+    let script = move |_: &[u32], m: usize| vec![d; m];
+    let mut drafter = ScriptedDrafter {
+        prompt_len: 0,
+        seen: Vec::new(),
+        script: &script,
+        proposed: 0,
+        rounds: Vec::new(),
+    };
+    let mut out = Vec::new();
+    let (n, ending) = decode(
+        &mut model,
+        &mut drafter,
+        &[],
+        logits.to_vec(),
+        &DecodeParams {
+            sampling: &params,
+            stop: &[],
+            max_new,
+            max_draft: 1,
+            accept,
+        },
+        &|| false,
+        &mut |t| out.push(t),
+    )
+    .unwrap();
+    assert_eq!((n, ending), (max_new, Ending::Length));
+    (out, drafter.rounds)
+}
+
+// covers S06-R021
+// covers S06-R008
+#[test]
+fn probabilistic_acceptance_keeps_the_sampler_distribution() {
+    // p = softmax over the finite logits (top_k 4 and top_p 1 keep them all); token 3 has p = 0
+    let logits = [1.0f32, 0.0, -0.5, f32::NEG_INFINITY];
+    let z: f64 = logits
+        .iter()
+        .filter(|x| x.is_finite())
+        .map(|&x| f64::from(x).exp())
+        .sum();
+    let p: Vec<f64> = logits
+        .iter()
+        .map(|&x| {
+            if x.is_finite() {
+                f64::from(x).exp() / z
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    // 20000 seeds; for the largest bin (p = 0.5) one standard deviation is 0.0035, so 0.02 is about 5.7 of them
+    const SEEDS: u64 = 20_000;
+    const TOL: f64 = 0.02;
+    for d in [0u32, 2, 3] {
+        // high, low and zero probability drafts
+        for accept in [DraftAccept::Exact, DraftAccept::Prob] {
+            let mut counts = [[0u64; 4]; 3];
+            let (mut proposed, mut accepted) = (0usize, 0usize);
+            for seed in 0..SEEDS {
+                let (out, rounds) = flat_run(&logits, d, seed, accept, 3);
+                for (pos, &tok) in out.iter().enumerate() {
+                    counts[pos][tok as usize] += 1;
+                }
+                for (pr, ac) in rounds {
+                    proposed += pr;
+                    accepted += ac;
+                }
+            }
+            for (pos, row) in counts.iter().enumerate() {
+                for (tok, &c) in row.iter().enumerate() {
+                    let freq = c as f64 / SEEDS as f64;
+                    assert!(
+                        (freq - p[tok]).abs() <= TOL,
+                        "{accept:?}, draft {d}, position {pos}, token {tok}: frequency {freq:.4} vs p {:.4}",
+                        p[tok]
+                    );
+                }
+            }
+            // a draft is kept with probability p(d) under both rules; zero for a token outside the list
+            let rate = accepted as f64 / proposed as f64;
+            assert!(
+                (rate - p[d as usize]).abs() <= TOL,
+                "{accept:?}, draft {d}: kept {rate:.4} of the drafts vs p(d) {:.4}",
+                p[d as usize]
+            );
+        }
+    }
+}
+
+// covers S06-R021
+#[test]
+fn probabilistic_mode_is_plain_without_drafts_and_for_greedy() {
+    let prompt = [3u32, 9, 14, 2, 9, 14, 2, 9];
+    let greedy = SamplerParams {
+        temperature: 0.0,
+        ..SamplerParams::default()
+    };
+    let sampled = SamplerParams {
+        temperature: 0.8,
+        top_k: 8,
+        top_p: 0.95,
+        seed: 5,
+        ..SamplerParams::default()
+    };
+    // without drafts the mode is never used
+    let (plain, ..) = run_fake(&prompt, &sampled, &[], 40, 0);
+    let (no_drafts, ..) = run_fake_with(&prompt, &sampled, &[], 40, 0, DraftAccept::Prob);
+    assert_eq!(no_drafts, plain);
+    // greedy ignores the mode: drafts are kept by exact match, so the output is the plain greedy output
+    let (plain_greedy, ..) = run_fake(&prompt, &greedy, &[], 40, 0);
+    let (greedy_drafts, ..) = run_fake_with(&prompt, &greedy, &[], 40, 4, DraftAccept::Prob);
+    assert_eq!(greedy_drafts, plain_greedy);
+    // sampled with drafts: full length, and the residual path ran (rejected drafts roll back)
+    let (mut windows, mut rollbacks) = (0, 0);
+    for seed in 1..=8 {
+        let params = SamplerParams { seed, ..sampled };
+        let (out, ending, w, r) = run_fake_with(&prompt, &params, &[], 40, 4, DraftAccept::Prob);
+        assert_eq!((out.len(), ending), (40, Ending::Length));
+        windows += w;
+        rollbacks += r;
+    }
+    assert!(
+        windows > 0 && rollbacks > 0,
+        "windows {windows}, rollbacks {rollbacks}"
+    );
+}
+
+// covers S06-R021
+#[test]
+fn probabilistic_mode_never_emits_a_stop_token() {
+    let prompt = [3u32, 9, 14, 2, 9, 14, 2, 9];
+    let mut stopped = 0;
+    for seed in 1..=16 {
+        let params = SamplerParams {
+            temperature: 0.8,
+            top_k: 8,
+            top_p: 0.95,
+            seed,
+            ..SamplerParams::default()
+        };
+        let (out, ending, ..) = run_fake_with(&prompt, &params, &[7], 40, 4, DraftAccept::Prob);
+        assert!(
+            !out.contains(&7),
+            "seed {seed}: the stop token was emitted: {out:?}"
+        );
+        if ending == Ending::Stop {
+            stopped += 1;
+        }
+    }
+    assert!(
+        stopped > 0,
+        "some run must stop on token 7 (the test would prove nothing otherwise)"
+    );
+}
+
+// covers S06-R020
+#[test]
+fn lookup_drafts_keep_the_seeded_output_under_gumbel() {
+    let prompt = [3u32, 9, 14, 2, 9, 14, 2, 9];
+    for seed in 1..=8 {
+        let params = SamplerParams {
+            temperature: 0.8,
+            top_k: 8,
+            top_p: 0.95,
+            seed,
+            gumbel: true,
+            ..SamplerParams::default()
+        };
+        let (plain, ..) = run_fake(&prompt, &params, &[], 40, 0);
+        for max_draft in [1, 4, 8] {
+            let (drafted, ..) = run_fake(&prompt, &params, &[], 40, max_draft);
+            assert_eq!(drafted, plain, "seed {seed}, draft {max_draft}, Gumbel");
+        }
+    }
+}
+
+// covers S06-R021
+// covers S06-R004
+#[test]
+fn probabilistic_mode_leaves_the_model_on_the_committed_tokens() {
+    // Prob output differs from plain decoding by design, so this checks the state directly: after a residual reject the
+    // model must hold exactly the committed tokens (prompt ++ output), one short at most (the last token is not fed).
+    let prompt = [3u32, 9, 14, 2, 9, 14, 2, 9];
+    let mut rollbacks_total = 0;
+    for seed in 1..=16 {
+        let params = SamplerParams {
+            temperature: 0.8,
+            top_k: 8,
+            top_p: 0.95,
+            seed,
+            ..SamplerParams::default()
+        };
+        let (windows, rollbacks) = (Cell::new(0), Cell::new(0));
+        let mut d = Fake {
+            seen: Vec::new(),
+            windows: &windows,
+            rollbacks: &rollbacks,
+        };
+        let logits = d.feed(&prompt).unwrap();
+        let mut out = Vec::new();
+        decode(
+            &mut d,
+            &mut LookupDrafter::new(4),
+            &prompt,
+            logits,
+            &DecodeParams {
+                sampling: &params,
+                stop: &[],
+                max_new: 40,
+                max_draft: 4,
+                accept: DraftAccept::Prob,
+            },
+            &|| false,
+            &mut |t| out.push(t),
+        )
+        .unwrap();
+        let mut committed = prompt.to_vec();
+        committed.extend(&out);
+        let fed = d.seen.len();
+        assert!(
+            fed + 1 >= committed.len() && fed <= committed.len(),
+            "seed {seed}: model holds {fed} tokens for {} committed",
+            committed.len()
+        );
+        assert_eq!(
+            d.seen[..],
+            committed[..fed],
+            "seed {seed}: the model's tokens are not the committed ones"
+        );
+        rollbacks_total += rollbacks.get();
+    }
+    assert!(
+        rollbacks_total > 0,
+        "rejections (and rollbacks) must have happened"
+    );
 }
