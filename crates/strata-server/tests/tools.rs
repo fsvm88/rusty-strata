@@ -48,7 +48,10 @@ fn parses_a_call_with_typed_arguments() {
     let ev = merged(run(&[&format!("Let me check.\n\n{CALL}")]));
     assert_eq!(ev.len(), 2, "{ev:?}");
     assert_eq!(ev[0], ToolEvent::Content("Let me check.".into()));
-    let ToolEvent::Call { name, arguments } = &ev[1] else {
+    let ToolEvent::Call {
+        name, arguments, ..
+    } = &ev[1]
+    else {
         panic!("{ev:?}")
     };
     assert_eq!(name, "get_weather");
@@ -296,6 +299,7 @@ fn recovery_reads_json_inside_the_wrapper() {
     let want = vec![ToolEvent::Call {
         name: "get_weather".into(),
         arguments: json!({"city": "Rome"}),
+        complete: true,
     }];
     assert_eq!(run_with(true, body), want);
     // off by default: the block stays content
@@ -306,7 +310,8 @@ fn recovery_reads_json_inside_the_wrapper() {
         run_with(true, alt),
         vec![ToolEvent::Call {
             name: "get_weather".into(),
-            arguments: json!({"city": "Oslo"})
+            arguments: json!({"city": "Oslo"}),
+            complete: true,
         }]
     );
     // undeclared tool, non-object arguments, bad JSON: content
@@ -331,6 +336,7 @@ fn recovery_reads_parameter_opener_and_batches() {
     let call = |c: &str| ToolEvent::Call {
         name: "get_weather".into(),
         arguments: json!({"city": c}),
+        complete: true,
     };
     let opener = "<tool_call>\n<parameter=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call>";
     assert_eq!(go(true, opener), vec![call("Rome")]);
@@ -361,6 +367,7 @@ fn recovery_reads_bare_function_calls() {
     let call = ToolEvent::Call {
         name: "get_weather".into(),
         arguments: json!({"city": "Paris"}),
+        complete: true,
     };
     let bare = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>";
     let text = format!("Checking.\n{bare}\n</tool_call>");

@@ -81,6 +81,8 @@ pub struct ServerConfig {
     pub hardware_root: Option<std::path::PathBuf>,
     /// How often hardware is read (default one second).
     pub hardware_every: Option<std::time::Duration>,
+    /// The MCP hub, when at least one server is configured (spec S12g); `None` makes `strata_mcp` a no-op.
+    pub mcp: Option<Arc<mcp::Hub>>,
 }
 
 /// Config-level sampling defaults; `None` = leave the built-in default.
@@ -191,6 +193,7 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
         .route("/slots/{id}", post(slot_action))
         .route("/v1/models", get(models))
         .route("/models", get(models))
+        .route("/mcp", get(mcp_status))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
         .route("/v1/messages/count_tokens", post(count_tokens))
@@ -275,6 +278,8 @@ pub(crate) enum Out {
     Call {
         name: String,
         arguments: Value,
+        /// False when the output ended inside the call (spec S12g-R017: the hub must not run it).
+        complete: bool,
     },
     /// A streamed call has started (spec S12d-R012); the server mints its id.
     CallStart {
@@ -288,6 +293,17 @@ pub(crate) enum Out {
         completion_tokens: usize,
         cached_tokens: usize,
         stop_sequence: Option<String>,
+        /// Calls the parser delivered in this generation (MCP ones included).
+        calls: usize,
+        /// Calls rescued from the reasoning.
+        rescued: usize,
+        /// Declared calls kept as reasoning text.
+        refused: usize,
+        /// Draft tokens proposed and accepted (MTP).
+        draft_proposed: usize,
+        draft_accepted: usize,
+        /// The engine stopped because the caller cancelled.
+        cancelled: bool,
     },
     Failed(String),
 }
@@ -473,24 +489,54 @@ struct CallReading {
     stream: bool,
 }
 
+/// Who accounts for one generation (spec S12g: a request may run several generations under one record).
+enum Accounting {
+    /// The generation takes the queue ticket and records the request itself.
+    Own(Ticket),
+    /// The caller records one request over several generations (the MCP loop).
+    Shared {
+        metrics: Arc<metrics::Metrics>,
+        id: u64,
+    },
+}
+
+/// The FIFO slot, accounting and cancel flag of one generation.
+struct GenRun {
+    /// The FIFO slot this generation holds; the MCP loop holds one across all its rounds.
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    accounting: Accounting,
+    /// A cancel flag shared with the caller; `None` makes a private one.
+    cancel: Option<Arc<AtomicBool>>,
+}
+
 /// Runs the generation on a worker thread and streams processed pieces.
 fn spawn_generation(
     engine: Arc<dyn Engine>,
     p: Prepared,
-    guard: tokio::sync::OwnedMutexGuard<()>,
-    ticket: Ticket,
+    run: GenRun,
     path: &'static str,
     silence: Option<std::time::Duration>,
     reading: CallReading,
 ) -> mpsc::Receiver<Out> {
     let (tx, rx) = mpsc::channel::<Out>(64);
     tokio::task::spawn_blocking(move || {
+        let GenRun {
+            guard,
+            accounting,
+            cancel: shared_cancel,
+        } = run;
         let _guard = guard;
         let _finished = FinishOnDrop(p.prefill.clone());
-        let metrics = ticket.start();
-        let mid = metrics.begin(path, p.ids.len());
+        let (metrics, mid, own) = match accounting {
+            Accounting::Own(ticket) => {
+                let metrics = ticket.start();
+                let mid = metrics.begin(path, p.ids.len());
+                (metrics, mid, true)
+            }
+            Accounting::Shared { metrics, id } => (metrics, id, false),
+        };
         metrics.attach_prefill(mid, p.prefill.clone());
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = shared_cancel.unwrap_or_default();
         let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let silent = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
@@ -557,9 +603,17 @@ fn spawn_generation(
                     cancel.store(true, Ordering::Relaxed);
                 }
             }
-            ToolEvent::Call { name, arguments } => {
+            ToolEvent::Call {
+                name,
+                arguments,
+                complete,
+            } => {
                 *calls += 1;
-                send(Out::Call { name, arguments });
+                send(Out::Call {
+                    name,
+                    arguments,
+                    complete,
+                });
             }
             ToolEvent::CallStart { name } => send(Out::CallStart { name }),
             ToolEvent::Args(text) => send(Out::Args(text)),
@@ -569,7 +623,11 @@ fn spawn_generation(
             ReasonEvent::Reasoning(text) => send(Out::Piece(Kind::Reasoning, text)),
             ReasonEvent::Call { name, arguments } => {
                 *calls += 1;
-                send(Out::Call { name, arguments });
+                send(Out::Call {
+                    name,
+                    arguments,
+                    complete: true,
+                });
             }
         };
         // think pieces -> reasoning rescue (S12d-R014) -> tool parser (content only) -> stop matcher -> channel
@@ -647,17 +705,19 @@ fn spawn_generation(
                 "the engine was silent for {:.0} s; the request was ended",
                 silence.map_or(0.0, |d| d.as_secs_f64())
             );
-            metrics.extras(
-                mid,
-                metrics::Extras {
-                    tool_calls: calls,
-                    rescued: reason.rescued,
-                    refused: reason.refused,
-                    forced,
-                    ..Default::default()
-                },
-            );
-            metrics.end(mid, "error", 0, metrics::Outcome::Error);
+            if own {
+                metrics.extras(
+                    mid,
+                    metrics::Extras {
+                        tool_calls: calls,
+                        rescued: reason.rescued,
+                        refused: reason.refused,
+                        forced,
+                        ..Default::default()
+                    },
+                );
+                metrics.end(mid, "error", 0, metrics::Outcome::Error);
+            }
             let _ = tx.blocking_send(Out::Failed(m));
             return;
         }
@@ -706,38 +766,48 @@ fn spawn_generation(
                 } else {
                     metrics::Outcome::Completed
                 };
-                metrics.drafts(mid, stats.draft_proposed, stats.draft_accepted);
-                metrics.extras(
-                    mid,
-                    metrics::Extras {
-                        reused: stats.cached_tokens,
-                        tool_calls: calls,
-                        rescued: reason.rescued,
-                        refused: reason.refused,
-                        forced,
-                    },
-                );
-                metrics.end(mid, finish, stats.completion_tokens, outcome);
+                if own {
+                    metrics.drafts(mid, stats.draft_proposed, stats.draft_accepted);
+                    metrics.extras(
+                        mid,
+                        metrics::Extras {
+                            reused: stats.cached_tokens,
+                            tool_calls: calls,
+                            rescued: reason.rescued,
+                            refused: reason.refused,
+                            forced,
+                        },
+                    );
+                    metrics.end(mid, finish, stats.completion_tokens, outcome);
+                }
                 let _ = tx.blocking_send(Out::Done {
                     finish,
                     prompt_tokens,
                     completion_tokens: stats.completion_tokens,
                     cached_tokens: stats.cached_tokens,
                     stop_sequence: stops.hit.clone(),
+                    calls,
+                    rescued: reason.rescued,
+                    refused: reason.refused,
+                    draft_proposed: stats.draft_proposed,
+                    draft_accepted: stats.draft_accepted,
+                    cancelled: matches!(stats.finish, Finish::Cancelled),
                 });
             }
             Err(e) => {
-                metrics.extras(
-                    mid,
-                    metrics::Extras {
-                        tool_calls: calls,
-                        rescued: reason.rescued,
-                        refused: reason.refused,
-                        forced,
-                        ..Default::default()
-                    },
-                );
-                metrics.end(mid, "error", 0, metrics::Outcome::Error);
+                if own {
+                    metrics.extras(
+                        mid,
+                        metrics::Extras {
+                            tool_calls: calls,
+                            rescued: reason.rescued,
+                            refused: reason.refused,
+                            forced,
+                            ..Default::default()
+                        },
+                    );
+                    metrics.end(mid, "error", 0, metrics::Outcome::Error);
+                }
                 let _ = tx.blocking_send(Out::Failed(e.to_string()));
             }
         }
@@ -778,6 +848,51 @@ fn new_id(state: &AppState) -> String {
     format!("chatcmpl-{}", new_hex(state, 24))
 }
 
+/// Why the MCP opt-in's own-page rule refused a request (spec S12g-R020).
+enum McpRefused {
+    /// The body is not `application/json`.
+    NotJson,
+    /// A foreign `Origin` (not the request's `Host`, not a `trusted_origins` entry).
+    ForeignOrigin,
+}
+
+impl McpRefused {
+    /// The refusal in R020's shape.
+    fn response(self) -> Response {
+        match self {
+            Self::NotJson => (
+                axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                axum::Json(json!({"error": {"message": "send application/json"}})),
+            )
+                .into_response(),
+            Self::ForeignOrigin => (
+                axum::http::StatusCode::FORBIDDEN,
+                axum::Json(json!({"error": {"message": "MCP tools can be used only from Strata's own page (or an origin in the config's trusted_origins)"}})),
+            )
+                .into_response(),
+        }
+    }
+}
+
+/// The MCP opt-in's own-page rule (spec S12g-R020): JSON, and no foreign `Origin`. `cors_origins` and S12h's loopback
+/// leniency open nothing here.
+fn mcp_own_page(headers: &HeaderMap, s: &AppState) -> Result<(), McpRefused> {
+    let ctype = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    if !ctype.starts_with("application/json") {
+        return Err(McpRefused::NotJson);
+    }
+    let origin = headers.get("origin").and_then(|v| v.to_str().ok());
+    let host = headers.get("host").and_then(|v| v.to_str().ok());
+    if !security::own_page_origin(origin, host, &s.config.trusted_origins) {
+        return Err(McpRefused::ForeignOrigin);
+    }
+    Ok(())
+}
+
 async fn chat_completions(
     State(s): State<Shared>,
     headers: HeaderMap,
@@ -786,6 +901,46 @@ async fn chat_completions(
     authorized(&headers, &s)?;
     let body: Value = serde_json::from_slice(&body)
         .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
+    // MCP opt-in (spec S12g-R001): only the JSON boolean `true`, only with a hub. Parsed before the own-page check so
+    // R021 is refused before it (and before the engine is loaded).
+    if let Some(hub) = s.config.mcp.clone()
+        && body.get("strata_mcp") == Some(&Value::Bool(true))
+    {
+        let mut b = body.clone();
+        s.config.sampling.fill(&mut b);
+        let mut req = tokio::task::block_in_place(|| parse_chat_request(&b))?;
+        if let Err(refusal) = mcp_own_page(&headers, &s) {
+            return Ok(refusal.response());
+        }
+        hub.wait_ready(std::time::Duration::from_secs(10)).await;
+        let own: std::collections::HashSet<String> = req
+            .tools
+            .iter()
+            .flatten()
+            .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let extras: Vec<mcp::McpTool> = hub
+            .tools()
+            .into_iter()
+            .filter(|t| !own.contains(&t.route))
+            .collect();
+        if !extras.is_empty() {
+            if req.force.is_some() {
+                return Err(ApiError::invalid(
+                    "a forced tool_choice with MCP tools is not supported",
+                ));
+            }
+            req.tools
+                .get_or_insert_with(Vec::new)
+                .extend(extras.iter().map(mcp::McpTool::template));
+            let engine = s.engine.clone();
+            let prepared = tokio::task::block_in_place(|| {
+                prepare_request(engine.as_ref(), s.config.fit_max_tokens, req)
+            })?;
+            return chat_completions_mcp(&s, engine, prepared, hub, extras).await;
+        }
+        // no MCP tool is routable: the request stays a plain chat (spec S12g-R001)
+    }
     let engine = s.engine.clone();
     let prepared = tokio::task::block_in_place(|| prepare(engine.as_ref(), &s.config, &body))?;
     let stream = prepared.req.stream;
@@ -803,8 +958,11 @@ async fn chat_completions(
     let mut rx = spawn_generation(
         engine,
         prepared,
-        guard,
-        ticket,
+        GenRun {
+            guard: Some(guard),
+            accounting: Accounting::Own(ticket),
+            cancel: None,
+        },
         "/v1/chat/completions",
         s.config.engine_silence,
         CallReading {
@@ -854,7 +1012,9 @@ async fn chat_completions(
     let mut tool_calls: Vec<Value> = Vec::new();
     while let Some(o) = rx.recv().await {
         match o {
-            Out::Call { name, arguments } => {
+            Out::Call {
+                name, arguments, ..
+            } => {
                 tool_calls.push(call_json(
                     tool_calls.len(),
                     &format!("call_{}", new_hex(&s, 24)),
@@ -934,6 +1094,610 @@ async fn chat_completions(
     .into_response())
 }
 
+/// One value the MCP loop sends to the response side (spec S12g-R014).
+enum McpOut {
+    /// One OpenAI chunk.
+    Chunk(Value),
+    /// The generation or a re-prepare failed; the response side renders it as a server error.
+    Error(String),
+}
+
+/// Sends one value; a closed receiver (the client went away) sets the request's cancel flag (spec S12g-R018).
+async fn mcp_send(tx: &mpsc::Sender<McpOut>, cancel: &AtomicBool, o: McpOut) -> bool {
+    if tx.send(o).await.is_ok() {
+        true
+    } else {
+        cancel.store(true, Ordering::Relaxed);
+        false
+    }
+}
+
+/// One `Out::Call` of a generation read by the MCP loop (spec S12g-R015/R017).
+struct McpRoundCall {
+    /// Function name (an offered MCP route, or one of the request's own tools).
+    name: String,
+    /// Parsed arguments (the object the parser produced).
+    arguments: Value,
+    /// Whether the call's block closed; a cut call gets no `call`/`result` and never runs (R017).
+    complete: bool,
+    /// The `call_<24 hex>` id announced by a `start` event; a rescued call has none yet.
+    id: Option<String>,
+}
+
+/// The end of one generation inside the MCP loop.
+struct RoundDone {
+    finish: &'static str,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_tokens: usize,
+    stop_sequence: Option<String>,
+    calls: usize,
+    rescued: usize,
+    refused: usize,
+    draft_proposed: usize,
+    draft_accepted: usize,
+    cancelled: bool,
+}
+
+/// What the MCP loop needs for one request: one FIFO slot and one metrics record over all its generations.
+struct McpRun {
+    state: Shared,
+    engine: Arc<dyn Engine>,
+    hub: Arc<mcp::Hub>,
+    extras: Vec<mcp::McpTool>,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    metrics: Arc<metrics::Metrics>,
+    mid: u64,
+    tx: mpsc::Sender<McpOut>,
+    cancel: Arc<AtomicBool>,
+    id: String,
+    created: u64,
+}
+
+/// The client-facing finish after a generation (spec S12g-R015/R017, upstream `openai_chunks`): MCP calls never make a
+/// `tool_calls`; the generator's `tool_calls` stands only when every own call of the turn closed, and a stop string
+/// keeps `stop`.
+fn mcp_finish(
+    round: &RoundDone,
+    own_started: usize,
+    own_completed: usize,
+    stream: bool,
+) -> &'static str {
+    if round.cancelled {
+        return "stop";
+    }
+    if round.finish == "length" {
+        return "length";
+    }
+    if round.stop_sequence.is_some() {
+        return "stop";
+    }
+    let whole = if stream {
+        own_started > 0 && own_completed == own_started
+    } else {
+        own_completed > 0
+    };
+    if whole { "tool_calls" } else { "stop" }
+}
+
+/// Appends one executed round to the conversation (spec S12g-R016).
+fn append_round(
+    messages: &mut Vec<Value>,
+    content: &str,
+    reasoning: &str,
+    calls: &[&McpRoundCall],
+    results: &[String],
+) {
+    let calls_json: Vec<Value> = calls
+        .iter()
+        .map(|c| json!({"function": {"name": c.name, "arguments": c.arguments}}))
+        .collect();
+    let mut assistant = json!({"role": "assistant", "content": content.trim()});
+    if !reasoning.trim().is_empty() {
+        assistant["reasoning_content"] = json!(reasoning.trim());
+    }
+    assistant["tool_calls"] = Value::Array(calls_json);
+    messages.push(assistant);
+    for r in results {
+        messages.push(json!({"role": "tool", "content": r}));
+    }
+}
+
+/// Collects the chunks of a non-stream MCP response into the final body (spec S12g-R014/R016; upstream `openai_collect`).
+fn collect_mcp_chunks(chunks: &[Value]) -> Value {
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut by_index: std::collections::BTreeMap<u64, Value> = std::collections::BTreeMap::new();
+    let mut mcp: Vec<Value> = Vec::new();
+    for c in chunks {
+        if let Some(x) = c.get("strata_mcp") {
+            mcp.push(x.clone());
+        }
+        let d = &c["choices"][0]["delta"];
+        if let Some(s) = d.get("content").and_then(Value::as_str) {
+            content.push_str(s);
+        }
+        if let Some(s) = d.get("reasoning_content").and_then(Value::as_str) {
+            reasoning.push_str(s);
+        }
+        for tc in d
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let index = tc
+                .get("index")
+                .and_then(Value::as_u64)
+                .unwrap_or(by_index.len() as u64);
+            let cur = by_index.entry(index).or_insert_with(
+                || json!({"id": Value::Null, "type": "function", "function": {"name": "", "arguments": ""}}),
+            );
+            if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                cur["id"] = json!(id);
+            }
+            if let Some(f) = tc.get("function") {
+                for (key, part) in [("name", f.get("name")), ("arguments", f.get("arguments"))] {
+                    if let Some(s) = part.and_then(Value::as_str) {
+                        let joined = format!("{}{s}", cur["function"][key].as_str().unwrap_or(""));
+                        cur["function"][key] = json!(joined);
+                    }
+                }
+            }
+        }
+    }
+    let last = chunks.last().cloned().unwrap_or_else(|| json!({}));
+    let mut message = json!({"role": "assistant", "content": if content.is_empty() { Value::Null } else { json!(content) }});
+    if !reasoning.is_empty() {
+        message["reasoning_content"] = json!(reasoning);
+    }
+    let calls: Vec<Value> = by_index.into_values().collect();
+    if !calls.is_empty() {
+        message["tool_calls"] = Value::Array(calls);
+    }
+    if !mcp.is_empty() {
+        message["strata_mcp"] = Value::Array(mcp);
+    }
+    json!({
+        "id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
+        "choices": [{"index": 0, "message": message, "finish_reason": last["choices"][0]["finish_reason"]}],
+        "usage": last["usage"],
+    })
+}
+
+/// Sets the request's cancel flag when the response side goes away: a dropped SSE body or a dropped handler future is
+/// the client's disconnect (spec S12g-R018).
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The MCP chat path (spec S12g-R014..R018): the hub's tools were offered next to the request's own; the loop reads a
+/// generation, executes the completed MCP calls, appends them to the conversation and generates again, up to
+/// `max_rounds`. One request, several generations: the FIFO slot and the metrics record stay for the whole loop.
+async fn chat_completions_mcp(
+    s: &Shared,
+    engine: Arc<dyn Engine>,
+    prepared: Prepared,
+    hub: Arc<mcp::Hub>,
+    extras: Vec<mcp::McpTool>,
+) -> Result<Response, ApiError> {
+    let stream = prepared.req.stream;
+    let id = new_id(s);
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let ticket = Ticket::new(&s.metrics);
+    let guard = s.fifo.clone().lock_owned().await;
+    let metrics = ticket.start();
+    let mid = metrics.begin("/v1/chat/completions", prepared.ids.len());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, mut rx) = mpsc::channel::<McpOut>(64);
+    let run = McpRun {
+        state: Arc::clone(s),
+        engine,
+        hub,
+        extras,
+        guard,
+        metrics,
+        mid,
+        tx,
+        cancel: Arc::clone(&cancel),
+        id,
+        created,
+    };
+    tokio::spawn(async move { run_mcp_loop(run, prepared).await });
+    if stream {
+        // the guard rides in the stream: dropping the body (client gone) sets the cancel flag
+        let gone = CancelOnDrop(Arc::clone(&cancel));
+        let events = ReceiverStream::new(rx).flat_map(move |o| {
+            let _ = &gone;
+            let events: Vec<Result<Event, Infallible>> = match o {
+                McpOut::Chunk(v) => vec![Ok(Event::default().data(v.to_string()))],
+                McpOut::Error(m) => vec![Ok(Event::default()
+                    .data(json!({"error": {"type": "server_error", "message": m}}).to_string()))],
+            };
+            tokio_stream::iter(events)
+        });
+        let done = tokio_stream::once(Ok::<Event, Infallible>(Event::default().data("[DONE]")));
+        return Ok(Sse::new(events.chain(done))
+            .keep_alive(keep_alive())
+            .into_response());
+    }
+    // the guard rides in the handler: a dropped request future (client gone) sets the cancel flag
+    let _gone = CancelOnDrop(Arc::clone(&cancel));
+    let mut chunks = Vec::new();
+    while let Some(o) = rx.recv().await {
+        match o {
+            McpOut::Chunk(v) => chunks.push(v),
+            McpOut::Error(m) => return Err(ApiError::server(m)),
+        }
+    }
+    Ok(axum::Json(collect_mcp_chunks(&chunks)).into_response())
+}
+
+/// The loop itself (spec S12g-R014..R018): events go to the client as chunks with an empty delta and a top-level
+/// `strata_mcp` field; the loop emits the generation's finish and usage once, in the last chunk.
+async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
+    let McpRun {
+        state,
+        engine,
+        hub,
+        extras,
+        guard,
+        metrics,
+        mid,
+        tx,
+        cancel,
+        id,
+        created,
+    } = run;
+    let _guard = guard;
+    let stream = prepared.req.stream;
+    let rounds_limit = hub.max_rounds();
+    let offered: std::collections::HashSet<String> =
+        extras.iter().map(|t| t.route.clone()).collect();
+    let routes: std::collections::HashMap<String, (String, String)> = extras
+        .iter()
+        .map(|t| (t.route.clone(), (t.server.clone(), t.tool.clone())))
+        .collect();
+    let head = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": state.engine.model_name()});
+    let chunk = {
+        let head = head.clone();
+        move |delta: Value, finish: Value| {
+            let mut c = head.clone();
+            c["choices"] = json!([{"index": 0, "delta": delta, "finish_reason": finish}]);
+            c
+        }
+    };
+    let mcp_chunk = {
+        let head = head;
+        move |event: Value| {
+            let mut c = head.clone();
+            c["strata_mcp"] = event;
+            c
+        }
+    };
+    let call_id_state = Arc::clone(&state);
+    let call_id = move || format!("call_{}", new_hex(&call_id_state, 24));
+    let mut name_calls = 0usize;
+    let mut rounds = 0usize;
+    let mut total_completion = 0usize;
+    let mut last_prompt = prepared.ids.len();
+    let mut last_cached = 0usize;
+    let mut last_drafts = (0usize, 0usize);
+    let mut tool_calls = 0usize;
+    let mut rescued = 0usize;
+    let mut refused = 0usize;
+    let mut finish: &'static str = "stop";
+    let mut error = false;
+    let mut first = true;
+    'request: loop {
+        if first {
+            first = false;
+            let role = chunk(json!({"role": "assistant", "content": ""}), Value::Null);
+            if !mcp_send(&tx, &cancel, McpOut::Chunk(role)).await {
+                break 'request;
+            }
+        }
+        let next_req = prepared.req.clone();
+        let rx = spawn_generation(
+            Arc::clone(&engine),
+            prepared,
+            GenRun {
+                guard: None,
+                accounting: Accounting::Shared {
+                    metrics: Arc::clone(&metrics),
+                    id: mid,
+                },
+                cancel: Some(Arc::clone(&cancel)),
+            },
+            "/v1/chat/completions",
+            state.config.engine_silence,
+            CallReading {
+                recover: state.config.tool_call_recovery,
+                stream,
+            },
+        );
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut calls: Vec<McpRoundCall> = Vec::new();
+        let mut pending: std::collections::HashMap<String, std::collections::VecDeque<String>> =
+            std::collections::HashMap::new();
+        let mut open: Option<String> = None;
+        let mut own_started = 0usize;
+        let mut own_completed = 0usize;
+        let mut round: Option<RoundDone> = None;
+        let mut failed: Option<String> = None;
+        let mut rx = rx;
+        while let Some(o) = rx.recv().await {
+            match o {
+                Out::Piece(Kind::Content, t) => {
+                    content.push_str(&t);
+                    if !mcp_send(
+                        &tx,
+                        &cancel,
+                        McpOut::Chunk(chunk(json!({"content": t}), Value::Null)),
+                    )
+                    .await
+                    {
+                        break 'request;
+                    }
+                }
+                Out::Piece(Kind::Reasoning, t) => {
+                    reasoning.push_str(&t);
+                    if !mcp_send(
+                        &tx,
+                        &cancel,
+                        McpOut::Chunk(chunk(json!({"reasoning_content": t}), Value::Null)),
+                    )
+                    .await
+                    {
+                        break 'request;
+                    }
+                }
+                Out::CallStart { name } => {
+                    if offered.contains(&name) {
+                        // the model has started writing a call to an MCP tool (spec S12g-R014)
+                        let cid = call_id();
+                        pending
+                            .entry(name.clone())
+                            .or_default()
+                            .push_back(cid.clone());
+                        let ev = json!({"event": "start", "id": cid, "name": name});
+                        if !mcp_send(&tx, &cancel, McpOut::Chunk(mcp_chunk(ev))).await {
+                            break 'request;
+                        }
+                    } else {
+                        // an own call stays on the S12d-R012 streaming path
+                        own_started += 1;
+                        let c = json!({"index": name_calls, "id": call_id(), "type": "function",
+                            "function": {"name": name, "arguments": ""}});
+                        name_calls += 1;
+                        if !mcp_send(
+                            &tx,
+                            &cancel,
+                            McpOut::Chunk(chunk(json!({"tool_calls": [c]}), Value::Null)),
+                        )
+                        .await
+                        {
+                            break 'request;
+                        }
+                    }
+                    open = Some(name);
+                }
+                Out::Args(text) => {
+                    // the argument pieces of an MCP call never reach the client (spec S12g-R014)
+                    if !open.as_ref().is_some_and(|n| offered.contains(n)) {
+                        let c = json!({"index": name_calls.saturating_sub(1), "function": {"arguments": text}});
+                        if !mcp_send(
+                            &tx,
+                            &cancel,
+                            McpOut::Chunk(chunk(json!({"tool_calls": [c]}), Value::Null)),
+                        )
+                        .await
+                        {
+                            break 'request;
+                        }
+                    }
+                }
+                Out::Call {
+                    name,
+                    arguments,
+                    complete,
+                } => {
+                    let was_open = open.take().is_some();
+                    if offered.contains(&name) {
+                        let id = pending
+                            .get_mut(&name)
+                            .and_then(std::collections::VecDeque::pop_front);
+                        calls.push(McpRoundCall {
+                            name,
+                            arguments,
+                            complete,
+                            id,
+                        });
+                    } else {
+                        if complete {
+                            own_completed += 1;
+                        }
+                        if !was_open {
+                            // a call rescued from the reasoning, or a one-shot (non-stream) generation
+                            let c = call_json(name_calls, &call_id(), &name, &arguments);
+                            name_calls += 1;
+                            if !mcp_send(
+                                &tx,
+                                &cancel,
+                                McpOut::Chunk(chunk(json!({"tool_calls": [c]}), Value::Null)),
+                            )
+                            .await
+                            {
+                                break 'request;
+                            }
+                        }
+                    }
+                }
+                Out::Done {
+                    finish: f,
+                    prompt_tokens,
+                    completion_tokens,
+                    cached_tokens,
+                    stop_sequence,
+                    calls: n,
+                    rescued: r,
+                    refused: rf,
+                    draft_proposed,
+                    draft_accepted,
+                    cancelled,
+                } => {
+                    round = Some(RoundDone {
+                        finish: f,
+                        prompt_tokens,
+                        completion_tokens,
+                        cached_tokens,
+                        stop_sequence,
+                        calls: n,
+                        rescued: r,
+                        refused: rf,
+                        draft_proposed,
+                        draft_accepted,
+                        cancelled,
+                    });
+                }
+                Out::Failed(m) => failed = Some(m),
+            }
+        }
+        let Some(round) = round else {
+            let m = failed.unwrap_or_else(|| "the engine ended without a result".to_owned());
+            let _ = mcp_send(&tx, &cancel, McpOut::Error(m)).await;
+            error = true;
+            finish = "error";
+            break;
+        };
+        total_completion += round.completion_tokens;
+        last_prompt = round.prompt_tokens;
+        last_cached = round.cached_tokens;
+        last_drafts = (round.draft_proposed, round.draft_accepted);
+        tool_calls += round.calls;
+        rescued += round.rescued;
+        refused += round.refused;
+
+        let mcp_calls: Vec<&McpRoundCall> = calls
+            .iter()
+            .filter(|c| offered.contains(&c.name) && c.complete)
+            .collect();
+        let own_done = calls
+            .iter()
+            .filter(|c| !offered.contains(&c.name) && c.complete)
+            .count();
+        let engine_stop = !round.cancelled && round.finish != "length";
+        let mut run_them = !mcp_calls.is_empty() && own_done == 0 && engine_stop;
+        if run_them && rounds >= rounds_limit {
+            let ev = json!({"event": "limit", "max_rounds": rounds_limit});
+            if !mcp_send(&tx, &cancel, McpOut::Chunk(mcp_chunk(ev))).await {
+                break 'request;
+            }
+            run_them = false;
+        }
+        if !run_them {
+            // announced, never run: close them in the client's view (spec S12g-R015 step 4)
+            for c in &mcp_calls {
+                let cid = c.id.clone().unwrap_or_else(&call_id);
+                let ev = json!({"event": "result", "id": cid, "ok": false, "skipped": true,
+                    "text": "not run", "chars": 0, "truncated": false, "ms": 0});
+                if !mcp_send(&tx, &cancel, McpOut::Chunk(mcp_chunk(ev))).await {
+                    break 'request;
+                }
+            }
+            finish = mcp_finish(&round, own_started, own_completed, stream);
+            break;
+        }
+        rounds += 1;
+        let mut results: Vec<String> = Vec::with_capacity(mcp_calls.len());
+        for c in &mcp_calls {
+            let cid = c.id.clone().unwrap_or_else(&call_id);
+            let (server, tool) = routes.get(&c.name).map_or(
+                (Value::Null, Value::String(c.name.clone())),
+                |(server, tool)| (json!(server), json!(tool)),
+            );
+            let ev = json!({"event": "call", "id": cid, "name": c.name, "server": server, "tool": tool,
+                "arguments": c.arguments, "round": rounds});
+            if !mcp_send(&tx, &cancel, McpOut::Chunk(mcp_chunk(ev))).await {
+                break 'request;
+            }
+            match hub
+                .call(&c.name, c.arguments.clone(), Some(cancel.as_ref()))
+                .await
+            {
+                Ok(r) => {
+                    let ev = json!({"event": "result", "id": cid, "ok": !r.is_error, "text": r.text,
+                        "chars": r.chars, "truncated": r.truncated, "ms": r.ms});
+                    results.push(r.text);
+                    if !mcp_send(&tx, &cancel, McpOut::Chunk(mcp_chunk(ev))).await {
+                        break 'request;
+                    }
+                }
+                // only cancellation comes back as an error (spec S12g-R013/R018): no result, end the loop
+                Err(_) => break,
+            }
+        }
+        if cancel.load(Ordering::Relaxed) || results.len() < mcp_calls.len() {
+            finish = "stop"; // a cancel maps to stop (spec S12g-R018)
+            break;
+        }
+        let mut next = next_req;
+        append_round(
+            &mut next.messages,
+            &content,
+            &reasoning,
+            &mcp_calls,
+            &results,
+        );
+        let engine_for_prepare = Arc::clone(&engine);
+        let fit = state.config.fit_max_tokens;
+        prepared = match tokio::task::block_in_place(|| {
+            prepare_request(engine_for_prepare.as_ref(), fit, next)
+        }) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = mcp_send(&tx, &cancel, McpOut::Error(e.message.clone())).await;
+                error = true;
+                finish = "error";
+                break;
+            }
+        };
+    }
+    metrics.drafts(mid, last_drafts.0, last_drafts.1);
+    metrics.extras(
+        mid,
+        metrics::Extras {
+            reused: last_cached,
+            tool_calls,
+            rescued,
+            refused,
+            forced: false,
+        },
+    );
+    if !error && !tx.is_closed() {
+        let mut last = chunk(json!({}), json!(finish));
+        last["usage"] = json!({"prompt_tokens": last_prompt, "completion_tokens": total_completion,
+            "total_tokens": last_prompt + total_completion,
+            "prompt_tokens_details": {"cached_tokens": last_cached}});
+        let _ = mcp_send(&tx, &cancel, McpOut::Chunk(last)).await;
+    }
+    let outcome = if error {
+        metrics::Outcome::Error
+    } else if tx.is_closed() {
+        metrics::Outcome::Disconnected
+    } else {
+        metrics::Outcome::Completed
+    };
+    metrics.end(mid, finish, total_completion, outcome);
+}
+
 fn async_stream_events(
     rx: mpsc::Receiver<Out>,
     chunk: impl Fn(Value, Value) -> Value + Send + 'static,
@@ -957,7 +1721,9 @@ fn async_stream_events(
                 vec![Ok(Event::default().data(chunk(json!({"tool_calls": [c]}), Value::Null).to_string()))]
             }
             Out::Call { .. } if std::mem::take(&mut open) => Vec::new(),
-            Out::Call { name, arguments } => {
+            Out::Call {
+                name, arguments, ..
+            } => {
                 let c = call_json(n_calls, &call_id(), &name, &arguments);
                 n_calls += 1;
                 vec![Ok(Event::default().data(chunk(json!({"tool_calls": [c]}), Value::Null).to_string()))]
@@ -1024,8 +1790,11 @@ async fn messages(
     let rx = spawn_generation(
         engine,
         prepared,
-        guard,
-        ticket,
+        GenRun {
+            guard: Some(guard),
+            accounting: Accounting::Own(ticket),
+            cancel: None,
+        },
         "/v1/messages",
         s.config.engine_silence,
         CallReading {
@@ -1295,8 +2064,11 @@ async fn responses(
     let mut rx = spawn_generation(
         engine,
         prepared,
-        guard,
-        ticket,
+        GenRun {
+            guard: Some(guard),
+            accounting: Accounting::Own(ticket),
+            cancel: None,
+        },
         "/v1/responses",
         s.config.engine_silence,
         CallReading {
@@ -1462,6 +2234,17 @@ fn spawn_idle_unloader(state: std::sync::Weak<AppState>, idle: std::time::Durati
             }
         }
     });
+}
+
+/// `GET /mcp`: the hub's servers and tools (spec S12g-R019); with no hub exactly `{"servers": [], "tools": 0}`.
+async fn mcp_status(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
+    authorized(&headers, &s)?;
+    let body = s
+        .config
+        .mcp
+        .as_ref()
+        .map_or_else(|| json!({"servers": [], "tools": 0}), |hub| hub.status());
+    Ok(axum::Json(body).into_response())
 }
 
 /// `POST /load`: loads the model now.

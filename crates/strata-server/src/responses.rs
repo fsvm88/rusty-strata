@@ -955,7 +955,9 @@ impl Assembler {
             Out::Call { .. } if std::mem::take(&mut self.streamed) => {
                 self.close("completed", &mut out);
             }
-            Out::Call { name, arguments } => {
+            Out::Call {
+                name, arguments, ..
+            } => {
                 self.close("completed", &mut out);
                 let (ns, short, kind) = self.resolve(name);
                 let item = self.call_item(ns, short, &kind, call_id());

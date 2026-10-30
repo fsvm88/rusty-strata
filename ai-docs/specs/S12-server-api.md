@@ -13,7 +13,7 @@ Not read in detail: the rest of `server.py` (Service class: queueing, lazy load/
 test_server 264, responses 39, slots 30, mcp 25, security 23, reasoning_rescue 22, parallel 16, reasoning_loop_recovery 16, restart_waiters 11, structured 10, monitor 10, lifecycle 9, reasoning_tools 9, runconfig 9, frontend 8, fatal_recovery 8, chunked_body 8, detok 8, request_accounting 7, vram 7, prometheus 6, quiet_cancel 5, exif 4 (vision, deferred), winjob 3 (Windows-only, dropped), control_cancel 2 = 559. Many tests need a real tokenizer pack (skipped without); the mock engine uses a 1-id-per-byte stand-in tokenizer (`ByteTokenizer`, specials >= 256) which we replicate for hermetic tests.
 
 ## Endpoints
-- **S12-R001 Endpoint inventory:** the paths below are routed, except those marked not built. Status: the routed set is tested in `crates/strata-server/tests/inventory.rs`, which also checks the not-built paths answer the generic 404. Not built: `/settings` (only `/config` exists), `/v1/vram`, `/mcp`, the web UI (`/`, `/web/*`, `/fonts/*`), `/api-monitor`. `/api/requests` (S15-R007) was added beyond the original table. `GET/DELETE/POST /v1/responses/{id}` answer the Responses-style 404 by design.
+- **S12-R001 Endpoint inventory:** the paths below are routed, except those marked not built. Status: the routed set is tested in `crates/strata-server/tests/inventory.rs`, which also checks the not-built paths answer the generic 404. Not built: `/settings` (only `/config` exists), `/v1/vram`, the web UI (`/`, `/web/*`, `/fonts/*`), `/api-monitor`. `/api/requests` (S15-R007) was added beyond the original table. `GET/DELETE/POST /v1/responses/{id}` answer the Responses-style 404 by design. `GET /mcp` was built (S12g-R019; opt-in chat tool loop, S12g), as decision Q1 of that spec records.
 
 | Method + path | Purpose | Notes |
 | --- | --- | --- |
@@ -30,7 +30,7 @@ test_server 264, responses 39, slots 30, mcp 25, security 23, reasoning_rescue 2
 | GET `/metrics` | JSON snapshot (`?requests=all`); Prometheus text if `Accept` asks or `?format=` (vLLM metric names) | S15 |
 | POST `/load`, `/unload`, `/v1/load`, `/v1/unload`, `/v1/vram` | lifecycle control; own-page/same-origin protected | S13 |
 | GET/POST `/config`, `/settings` | run-config get/set (web app) | S13 |
-| GET `/mcp` | MCP hub status | S12g |
+| GET `/mcp` | MCP hub status (built; opt-in, S12g-R019) | S12g |
 | GET `/`, `/web/*`, `/fonts/*`, `/api-monitor`, `/api/requests` | built-in web UI and API monitor | **deferred** (UI not in scope; keep `/api/requests` JSON if cheap) |
 
 ## Cross-cutting behavior

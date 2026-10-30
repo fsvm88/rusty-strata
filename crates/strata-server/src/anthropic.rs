@@ -330,7 +330,9 @@ impl Encoder {
             }
             // the pieces carried the whole input (spec S12d-R013 a): the block only closes
             Out::Call { .. } if std::mem::take(&mut self.streamed) => self.close(&mut out),
-            Out::Call { name, arguments } => {
+            Out::Call {
+                name, arguments, ..
+            } => {
                 self.open_block(
                     Open::ToolUse,
                     json!({"type": "tool_use", "id": call_id(), "name": name, "input": {}}),
@@ -345,6 +347,7 @@ impl Encoder {
                 completion_tokens,
                 cached_tokens,
                 stop_sequence,
+                ..
             } => {
                 self.close(&mut out);
                 let stop_reason = if stop_sequence.is_some() {

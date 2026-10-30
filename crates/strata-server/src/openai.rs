@@ -7,7 +7,7 @@ use crate::error::ApiError;
 use crate::stop::stop_strings;
 
 /// A validated chat request.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ChatRequest {
     /// Template messages.
     pub messages: Vec<Value>,
@@ -83,6 +83,18 @@ pub(crate) fn number(req: &Value, key: &str) -> Result<Option<f64>, ApiError> {
             .as_f64()
             .map(Some)
             .ok_or_else(|| ApiError::invalid(format!("{key}: expected a number"))),
+    }
+}
+
+/// Python truthiness of a JSON value (`strata_mcp` is read the way upstream reads it, spec S12g-R021).
+fn truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
     }
 }
 
@@ -238,7 +250,7 @@ pub fn parse_chat_request(req: &Value) -> Result<ChatRequest, ApiError> {
     let force = crate::toolcall::forced_opening(obj.get("tool_choice"), tools.as_deref());
     let format = crate::structured::Format::parse(obj.get("response_format"), tools.is_some())?
         .map(std::sync::Arc::new);
-    if format.is_some() && tools.is_some() {
+    if format.is_some() && (tools.is_some() || truthy(obj.get("strata_mcp"))) {
         return Err(ApiError::invalid(
             "structured response_format with tools/MCP is not supported",
         ));

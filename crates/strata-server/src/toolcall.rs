@@ -16,12 +16,14 @@ const PARAM_END: &str = "</parameter>";
 pub enum ToolEvent {
     /// Answer text.
     Content(String),
-    /// A complete call.
+    /// A call; `complete` is false when the output ended inside it (spec S12d-R012 f, S12g-R017).
     Call {
         /// Function name.
         name: String,
         /// Arguments in source order.
         arguments: Value,
+        /// Whether the call's block was closed (only a streamed call cut by the end is incomplete).
+        complete: bool,
     },
     /// A template-form call has started (spec S12d-R012, streaming only). Its `Args` follow, then its `Call`.
     CallStart {
@@ -193,11 +195,13 @@ impl ToolParser {
                     continue;
                 }
                 match calls {
-                    Some(calls) => out.extend(
-                        calls
-                            .into_iter()
-                            .map(|(name, arguments)| ToolEvent::Call { name, arguments }),
-                    ),
+                    Some(calls) => {
+                        out.extend(calls.into_iter().map(|(name, arguments)| ToolEvent::Call {
+                            name,
+                            arguments,
+                            complete: true,
+                        }))
+                    }
                     None => {
                         let text =
                             format!("{}{OPEN}{body}{CLOSE}", std::mem::take(&mut self.trimmed));
@@ -304,6 +308,7 @@ impl ToolParser {
                 ToolEvent::Call {
                     name: s.name,
                     arguments,
+                    complete: false,
                 },
             ];
         }
@@ -377,7 +382,11 @@ impl ToolParser {
         self.bare = false;
         let lead = std::mem::take(&mut self.trimmed);
         match self.parse_call(&body) {
-            Some((name, arguments)) => vec![ToolEvent::Call { name, arguments }],
+            Some((name, arguments)) => vec![ToolEvent::Call {
+                name,
+                arguments,
+                complete: true,
+            }],
             None => vec![self.content(format!("{lead}{body}"))],
         }
     }
@@ -1224,6 +1233,7 @@ impl ToolParser {
         out.push(ToolEvent::Call {
             name: s.name,
             arguments,
+            complete: true,
         });
     }
 }

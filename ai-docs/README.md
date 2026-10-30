@@ -39,7 +39,7 @@ Status column is the spec's own status line. Coverage is what `cargo run -q -p x
 | [S12d](specs/S12d-tool-calls.md) | Tool calls (parser, OpenAI wire shape) | implemented for the basic path; forced `tool_choice`; streamed arguments on OpenAI Chat (R012), Anthropic Messages and Responses (R013); value and block ends of upstream #210 (R015: a value may hold `</parameter>`, `</tool_call>`; MockEngine tests only); reasoning rescue of calls written inside `<think>`, with the recovery forms too (R014, R016; upstream rescues only the template form); custom-tool input not streamed; no real-model stream measured |
 | [S12e](specs/S12e-structured-output.md) | Structured output (`response_format`) | implemented; mock-tested plus one real-model smoke run |
 | [S12f](specs/S12f-slots.md) | Slot save/restore | implemented; real-model verified |
-| [S12g](specs/S12g-mcp-client.md) | MCP client hub (stdio and Streamable HTTP) | drafted, not implemented |
+| [S12g](specs/S12g-mcp-client.md) | MCP client hub (stdio and Streamable HTTP) | implemented and tested: config/import, hub, both transports, results (R002–R013) and the opt-in chat tool loop with `strata_mcp` events, `GET /mcp`, own-page/structured/forced rules (R001, R014–R021); upstream tests 1–25 ported; no real MCP server run |
 | [S12h](specs/S12h-security.md) | Host/Origin/CORS protection | implemented |
 | [S12-test-ledger](specs/S12-test-ledger.md) | Upstream test names grouped by area (input to S12) | reference |
 | [S13](specs/S13-config-and-lifecycle.md) | Config file, run-config, model lifecycle | partial: config crate implemented; lazy load and idle unload implemented; VRAM reserve not done (no GPU backend) |
@@ -62,7 +62,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S18) w
 - [0003](decisions/0003-scope-update.md) scope update: no desktop app, no upstream runtime dependency, any MoE, CLI in scope (accepted)
 - [0004](decisions/0004-milestones-and-cli-scope.md) milestone order, first real model (`qwen35moe` before `qwen4exp`), CLI scope (accepted)
 - [0005](decisions/0005-test-oracles-and-fixtures.md) test oracles, fixtures, provenance (accepted)
-- [0006](decisions/0006-mcp-and-web-app-out-of-scope.md) MCP client hub and web-app chat features out of scope (accepted; S12g not written)
+- [0006](decisions/0006-mcp-and-web-app-out-of-scope.md) MCP client hub and web-app chat features out of scope (accepted; **amended**: S12g built as an opt-in chat-completions feature; the web page stays deferred)
 - [0007](decisions/0007-scoped-unsafe-simd.md) AVX2 integer kernels behind one scoped `unsafe` module (accepted, amended)
 - [0008](decisions/0008-mixtral-is-llama-with-experts.md) Mixtral is `llama` with experts; dense llama is refused (accepted)
 - [0009](decisions/0009-gpu-wgpu-wgsl-spike.md) GPU spike: wgpu/WGSL, optional `strata-gpu` crate; spike result plus G1 follow-up notes, **not** accepted as a backend
@@ -121,7 +121,7 @@ Outside `ai-docs/` but part of the evidence chain:
 - S06 speculation: prompt lookup (default off) implemented. MTP draft layer implemented and output-identical to plain greedy decoding on the real pack, but **not faster**: measured 3x slower on prose (26% accepted) and 6-22% slower on code (100% accepted) on the server. Draft-vocabulary subset (Part B) not implemented; its gate was not met.
 - S08 expert placement: profile file and planner tested; not wired into any engine. S07 residency and expert cache are not in the engine.
 - S10 prefix cache: LRU snapshots in `CpuEngine` (6 snapshots / 1 GiB per loaded model).
-- S12 server: S12g (MCP hub) deliberately not written (ADR 0006); forced `tool_choice` and streamed tool arguments (R012, R013) are done, Anthropic images are not.
+- S12 server: S12g (MCP client hub) implemented as an opt-in chat-completions feature (ADR 0006 amended; web page still deferred); forced `tool_choice` and streamed tool arguments (R012, R013) are done, Anthropic images are not.
 - S13 config: implemented; lazy load and idle unload implemented; VRAM reserve not done (no GPU backend).
 - S14 CLI: connect for omp / pi / Hermes / OpenClaw is print only (R014); `--write` and `--check` are refused (R015) because the upstream checkout does not give their config formats or wire shapes.
 - S17 multi-arch: shared blocks passes 1-2 done; attention and linear arms still open.

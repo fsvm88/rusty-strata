@@ -176,3 +176,26 @@ pub fn origin_allowed(
             || name.ends_with(".localhost")
             || name_in(&name, names))
 }
+
+/// The own-page rule of the MCP opt-in (spec S12g-R020): no `Origin` (an empty value counts as absent, as upstream
+/// reads it), an origin whose `scheme://host[:port]` suffix is the request's `Host`, or an origin listed in
+/// `trusted_origins`. Unlike [`origin_allowed`], loopback names and `cors_origins` open nothing.
+#[must_use]
+pub fn own_page_origin(origin: Option<&str>, host: Option<&str>, trusted: &[String]) -> bool {
+    let Some(origin) = origin
+        .map(|o| o.trim().trim_end_matches('/'))
+        .filter(|o| !o.is_empty())
+    else {
+        return true;
+    };
+    if trusted
+        .iter()
+        .any(|t| t.trim().trim_end_matches('/') == origin)
+    {
+        return true;
+    }
+    let Some((_, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    host.is_some_and(|h| !h.trim().is_empty() && rest.eq_ignore_ascii_case(h.trim()))
+}

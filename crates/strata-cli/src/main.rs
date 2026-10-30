@@ -30,6 +30,10 @@ enum Cmd {
         /// TOML config file (command-line options override it).
         #[arg(long)]
         config: Option<PathBuf>,
+        /// MCP servers from a Claude Desktop config file (`{"mcpServers": {...}}`); entries override same-named
+        /// `[mcp.servers.*]` tables (spec S12g-R003).
+        #[arg(long, value_name = "PATH")]
+        mcp_config: Option<PathBuf>,
         /// GGUF model (first shard of a split model).
         #[arg(long)]
         model: Option<PathBuf>,
@@ -365,6 +369,7 @@ fn main() -> ExitCode {
     let res = match cli.cmd {
         Cmd::Serve {
             config,
+            mcp_config,
             model,
             host,
             port,
@@ -381,6 +386,7 @@ fn main() -> ExitCode {
             sets,
         } => serve(
             config.as_deref(),
+            mcp_config.as_deref(),
             model,
             host,
             port,
@@ -1345,6 +1351,7 @@ const DEFAULT_VRAM_RESERVE_MIB: u64 = 700;
 #[allow(clippy::too_many_arguments)] // one parameter per command-line flag
 fn serve(
     config: Option<&std::path::Path>,
+    mcp_config: Option<&std::path::Path>,
     model: Option<PathBuf>,
     host: Option<String>,
     port: Option<u16>,
@@ -1380,6 +1387,13 @@ fn serve(
         overridden = c;
         file = None; // an edit through the settings page would otherwise save the overrides
         Some(&overridden)
+    };
+    // MCP servers are validated here, before the engine loads (spec S12g-R003, S13-R003); the hub itself starts inside
+    // the runtime below (spec S12g-R005).
+    let mcp_settings = {
+        let empty = strata_config::Config::default();
+        let base = cfg.unwrap_or(&empty);
+        strata_server::mcp::McpSettings::from_config(base, mcp_config).map_err(CliError::Config)?
     };
     // command line > config file > default
     let path = model
@@ -1573,14 +1587,24 @@ fn serve(
     }
     server_cfg.hardware_root = Some(PathBuf::from("/"));
     server_cfg.config_file = file.map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
-    let app = strata_server::router(engine, server_cfg);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(async {
+    rt.block_on(async move {
+        // the hub starts every configured server in the background; startup does not wait (spec S12g-R005)
+        let hub = (!mcp_settings.servers.is_empty())
+            .then(|| std::sync::Arc::new(strata_server::mcp::Hub::start(mcp_settings)));
+        if let Some(hub) = &hub {
+            server_cfg.mcp = Some(std::sync::Arc::clone(hub));
+        }
+        let app = strata_server::router(engine, server_cfg);
         let listener = tokio::net::TcpListener::bind((host, port)).await?;
         eprintln!("serving {name} on http://{}", listener.local_addr()?);
-        axum_serve(listener, app).await
+        let served = axum_serve(listener, app).await;
+        if let Some(hub) = hub {
+            hub.close().await; // best-effort, spec S12g-R005
+        }
+        served
     })?;
     Ok(())
 }

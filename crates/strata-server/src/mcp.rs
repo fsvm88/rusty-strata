@@ -2,8 +2,8 @@
 //!
 //! A [`Hub`] is built from [`McpSettings`] and starts every server in the background. Tools are offered to the model
 //! as `<server>__<tool>`; [`Hub::call`] routes a call back to its server and returns text, with failures rendered as
-//! `error: ...` results instead of failing the request. Only the hub is implemented here; the chat tool loop and the
-//! `GET /mcp` endpoint are a later stage.
+//! `error: ...` results instead of failing the request. The chat tool loop and `GET /mcp` live in `lib.rs` (stage 2),
+//! over this hub.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
@@ -246,6 +246,16 @@ pub struct McpTool {
 }
 
 impl McpTool {
+    /// The chat-template shape: the function object the template's `tools` list holds (spec S12g-R011).
+    #[must_use]
+    pub fn template(&self) -> Value {
+        json!({
+            "name": self.route,
+            "description": self.description,
+            "parameters": self.input_schema,
+        })
+    }
+
     /// The OpenAI function-tool shape (`{"type": "function", "function": ...}`, spec S12g-R011).
     #[must_use]
     pub fn openai(&self) -> Value {
@@ -544,6 +554,14 @@ pub struct Hub {
     servers: Vec<Arc<Server>>,
 }
 
+impl std::fmt::Debug for Hub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hub")
+            .field("servers", &self.servers.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Hub {
     /// Creates the hub and starts every server concurrently in the background.
     ///
@@ -562,6 +580,12 @@ impl Hub {
             tokio::spawn(async move { server.start().await });
         }
         Self { settings, servers }
+    }
+
+    /// The configured limit on executed tool rounds (spec S12g-R015).
+    #[must_use]
+    pub fn max_rounds(&self) -> usize {
+        self.settings.max_rounds
     }
 
     /// Waits (at most `timeout` in total) for servers that are still starting.

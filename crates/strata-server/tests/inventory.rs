@@ -60,6 +60,7 @@ async fn every_implemented_endpoint_is_routed_and_the_undone_ones_fall_through()
         ),
         ("GET", "/v1/models", None, StatusCode::OK),
         ("GET", "/models", None, StatusCode::OK),
+        ("GET", "/mcp", None, StatusCode::OK),
         ("POST", "/v1/chat/completions", Some(chat), StatusCode::OK),
         (
             "POST",
@@ -96,7 +97,6 @@ async fn every_implemented_endpoint_is_routed_and_the_undone_ones_fall_through()
         ("POST", "/settings"),
         ("GET", "/v1/vram"),
         ("POST", "/v1/vram"),
-        ("GET", "/mcp"),
         ("GET", "/config"),
         ("GET", "/api-monitor"),
     ] {

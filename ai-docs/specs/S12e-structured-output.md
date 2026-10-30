@@ -18,7 +18,7 @@ Dependency choice: `jsonschema` 0.33 (alternatives: `boon`, `valico`), default f
 - **S12e-R008 Completion:** `finish_reason` other than `stop` (e.g. `length`) ⇒ error `structured output was incomplete (finish_reason=length); increase the output budget`.
 - **S12e-R009 Failure shape:** non-stream ⇒ HTTP 502 `{"error":{"type":"structured_output_failed","code":"structured_output_failed","message":...}}`. Stream ⇒ no content chunk is ever sent; one `data:` error event with that body, then `data: [DONE]`. Exactly one generation per request.
 - **S12e-R010 Streaming success:** the stream is buffered; on success it carries role chunk, the canonical content in one chunk, the finish chunk with usage, `[DONE]`. Reasoning text is delivered as `reasoning_content` as usual.
-- **S12e-R011 Incompatible features:** structured `response_format` together with `tools` ⇒ 400 (chat). `strata_mcp` is not supported by this server.
+- **S12e-R011 Incompatible features:** structured `response_format` together with `tools` ⇒ 400 (chat). A truthy `strata_mcp` also counts (S12g-R021; built): the message is `structured response_format with tools/MCP is not supported`.
 - **S12e-R012 Responses API:** `text.format` `json_schema`/`json_object` maps to the same machinery (name/schema/strict at `text.format.*`); failure ⇒ `response.failed` with code `structured_output_failed`. (Second step, after chat.)
 - **S12e-R013 Capability report:** `/props` advertises `structured_output: {formats: [json_object, json_schema], method: prompt_and_validate}`.
 
