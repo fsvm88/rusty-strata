@@ -115,6 +115,20 @@ pub struct Loaded {
 /// # Errors
 /// [`EngineError::Load`], [`EngineError::WouldExceedBudget`], or a device error.
 pub fn load_on(gpu: &Gpu, set: &GgufSet, opts: EngineOptions) -> Result<Loaded, EngineError> {
+    load_on_traced(gpu, set, opts, false)
+}
+
+/// As [`load_on`], with the per-layer trace taps of [`Stack::trace`] when `trace` is set (test builds: the taps are
+/// extra copies in the same submission, so the values are those of the untraced graph; timing is not meaningful).
+///
+/// # Errors
+/// As [`load_on`].
+pub fn load_on_traced(
+    gpu: &Gpu,
+    set: &GgufSet,
+    opts: EngineOptions,
+    trace: bool,
+) -> Result<Loaded, EngineError> {
     let spec = Spec::from_set(set)?;
     spec.check_limits(opts.kv_capacity)?;
     let plan = spec.plan(opts.kv_capacity);
@@ -187,7 +201,7 @@ pub fn load_on(gpu: &Gpu, set: &GgufSet, opts: EngineOptions) -> Result<Loaded, 
         w: spec.head_w,
         eps: spec.layer.eps,
     };
-    let stack = Stack::new_with_embedding(&ops, &layers, &embed, &head, false)?;
+    let stack = Stack::new_with_embedding(&ops, &layers, &embed, &head, trace)?;
     Ok(Loaded {
         stack,
         plan,

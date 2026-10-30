@@ -32,7 +32,7 @@ mod ops;
 mod scratch;
 mod stack;
 
-pub use engine::{EngineError, EngineOptions, GpuEngine, Loaded, load_on};
+pub use engine::{EngineError, EngineOptions, GpuEngine, Loaded, load_on, load_on_traced};
 pub use gdn::GdnStep;
 pub use gpu::{Gpu, GpuError, f32_bytes};
 pub use graph::{Copy, Graph, Step, Timer, step_spans_ns};

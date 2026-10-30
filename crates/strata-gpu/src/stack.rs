@@ -96,14 +96,26 @@ pub struct TokenOut {
     pub routes: Vec<Vec<u32>>,
 }
 
-/// Per-layer intermediates copied out during a traced token (test builds only, S19-R044).
+/// One traced buffer: a device copy of an arena buffer of one layer, and its byte count.
+struct Tap {
+    buf: wgpu::Buffer,
+    bytes: usize,
+}
+
+/// Per-layer intermediates copied out during a traced token (test builds only, S19-R044). The MoE-only taps are `None`
+/// for a dense layer.
 struct StageBufs {
-    h1: wgpu::Buffer,
-    att: wgpu::Buffer,
-    h2: wgpu::Buffer,
-    act: wgpu::Buffer,
-    /// Bytes of each buffer for this layer (its own sizes, not the arena's).
-    sizes: [usize; 4],
+    h1: Tap,
+    att: Tap,
+    h2: Tap,
+    act: Tap,
+    q_raw: Tap,
+    q_rot: Tap,
+    att_o: Tap,
+    x1: Tap,
+    logits: Option<Tap>,
+    probs: Option<Tap>,
+    ffn_o: Option<Tap>,
 }
 
 /// One layer's traced values for the last token (see [`Stack::trace`]).
@@ -113,12 +125,26 @@ pub struct StackLayerTrace {
     pub x_out: Vec<f32>,
     /// Attention input after RMS norm.
     pub h1: Vec<f32>,
+    /// Query after the projection, before the per-head norm `[n_head * head_dim]`.
+    pub q_raw: Vec<f32>,
+    /// Query after rope `[n_head * head_dim]`.
+    pub q_rot: Vec<f32>,
     /// Attention output before the output projection.
     pub att: Vec<f32>,
+    /// Output projection `[n_embd]`.
+    pub att_o: Vec<f32>,
+    /// Residual after attention `[n_embd]`.
+    pub x1: Vec<f32>,
     /// FFN input after RMS norm.
     pub h2: Vec<f32>,
     /// SwiGLU activation (`[ffn]` dense, `[slot][ffn]` MoE).
     pub act: Vec<f32>,
+    /// Router logits `[n_expert]` (MoE; empty for a dense layer).
+    pub logits: Vec<f32>,
+    /// Router probabilities `[n_expert]` (MoE; empty for a dense layer).
+    pub probs: Vec<f32>,
+    /// Per-slot expert outputs before the weighted sum `[slot][n_embd]` (MoE; empty for a dense layer).
+    pub ffn_o: Vec<f32>,
     /// Selected experts (MoE; empty for a dense layer).
     pub ids: Vec<u32>,
     /// Selected weights (MoE; empty for a dense layer).
@@ -128,6 +154,8 @@ pub struct StackLayerTrace {
 /// The traced values of the last token: per layer, the final normed hidden state, and the head's logits.
 #[derive(Clone, Debug, Default)]
 pub struct StackTrace {
+    /// The embedding (the input of layer 0) `[n_embd]`.
+    pub x_in: Vec<f32>,
     /// Per layer, in order.
     pub layers: Vec<StackLayerTrace>,
     /// The head's input (the final RMS norm of the last layer's output) `[n_embd]`.
@@ -385,19 +413,28 @@ impl Stack {
                         Dev::Dense(_) => f,
                         Dev::Moe(d) => d.shape.n_used * f,
                     };
-                    let sizes = [e * 4, qdim * 4, e * 4, k_ffn * 4];
-                    let mk = |b: usize| gpu.buffer(b as u64, usage);
-                    let st = StageBufs {
-                        h1: mk(sizes[0])?,
-                        att: mk(sizes[1])?,
-                        h2: mk(sizes[2])?,
-                        act: mk(sizes[3])?,
-                        sizes,
+                    let mut tap = |src: &wgpu::Buffer, bytes: usize| -> Result<Tap, GpuError> {
+                        let buf = gpu.buffer(bytes as u64, usage)?;
+                        g.push_copy(Copy::new(src, 0, &buf, 0, bytes as u64));
+                        Ok(Tap { buf, bytes })
                     };
-                    g.push_copy(Copy::new(&scratch.h1, 0, &st.h1, 0, sizes[0] as u64));
-                    g.push_copy(Copy::new(&scratch.att, 0, &st.att, 0, sizes[1] as u64));
-                    g.push_copy(Copy::new(&scratch.h2, 0, &st.h2, 0, sizes[2] as u64));
-                    g.push_copy(Copy::new(&scratch.act, 0, &st.act, 0, sizes[3] as u64));
+                    let (ne, kk) = match dev {
+                        Dev::Moe(d) => (Some(d.shape.n_expert), d.shape.n_used),
+                        Dev::Dense(_) => (None, 0),
+                    };
+                    let st = StageBufs {
+                        h1: tap(&scratch.h1, e * 4)?,
+                        att: tap(&scratch.att, qdim * 4)?,
+                        h2: tap(&scratch.h2, e * 4)?,
+                        act: tap(&scratch.act, k_ffn * 4)?,
+                        q_raw: tap(&scratch.q_raw, qdim * 4)?,
+                        q_rot: tap(&scratch.q_rot, qdim * 4)?,
+                        att_o: tap(&scratch.att_o, e * 4)?,
+                        x1: tap(&scratch.x1, e * 4)?,
+                        logits: ne.map(|n| tap(&scratch.logits, n * 4)).transpose()?,
+                        probs: ne.map(|n| tap(&scratch.probs, n * 4)).transpose()?,
+                        ffn_o: ne.map(|_| tap(&scratch.ffn_o, kk * e * 4)).transpose()?,
+                    };
                     traces.push(st);
                 }
             }
@@ -492,7 +529,22 @@ impl Stack {
         let traces: u64 = self
             .traces
             .iter()
-            .map(|t| t.sizes.iter().map(|&b| b as u64).sum::<u64>())
+            .map(|t| {
+                let taps = [
+                    Some(&t.h1),
+                    Some(&t.att),
+                    Some(&t.h2),
+                    Some(&t.act),
+                    Some(&t.q_raw),
+                    Some(&t.q_rot),
+                    Some(&t.att_o),
+                    Some(&t.x1),
+                    t.logits.as_ref(),
+                    t.probs.as_ref(),
+                    t.ffn_o.as_ref(),
+                ];
+                taps.iter().flatten().map(|x| x.bytes as u64).sum::<u64>()
+            })
             .sum();
         StackMemory {
             weights: self.weight_bytes,
@@ -684,18 +736,28 @@ impl Stack {
                 ),
                 Dev::Dense(_) => (Vec::new(), Vec::new()),
             };
+            let tap = |t: &Tap| gpu.download_f32(&t.buf, t.bytes / 4);
+            let opt = |t: &Option<Tap>| t.as_ref().map_or(Ok(Vec::new()), tap);
             layers.push(StackLayerTrace {
                 x_out: gpu.download_f32(dev.x_out(), e)?,
-                h1: gpu.download_f32(&st.h1, st.sizes[0] / 4)?,
-                att: gpu.download_f32(&st.att, st.sizes[1] / 4)?,
-                h2: gpu.download_f32(&st.h2, st.sizes[2] / 4)?,
-                act: gpu.download_f32(&st.act, st.sizes[3] / 4)?,
+                h1: tap(&st.h1)?,
+                q_raw: tap(&st.q_raw)?,
+                q_rot: tap(&st.q_rot)?,
+                att: tap(&st.att)?,
+                att_o: tap(&st.att_o)?,
+                x1: tap(&st.x1)?,
+                h2: tap(&st.h2)?,
+                act: tap(&st.act)?,
+                logits: opt(&st.logits)?,
+                probs: opt(&st.probs)?,
+                ffn_o: opt(&st.ffn_o)?,
                 ids,
                 wts,
             });
         }
         let e = self.layers.first().map_or(0, |l| l.1.n_embd);
         Ok(StackTrace {
+            x_in: gpu.download_f32(&self.x_in, e)?,
             layers,
             head_in: gpu.download_f32(&self.scratch.h2, e)?,
             logits: gpu.download_f32(&self.logits, self.vocab)?,
