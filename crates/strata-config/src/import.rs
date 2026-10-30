@@ -1,9 +1,10 @@
 //! Converts an upstream `strata-<model>.json` run config to our TOML (spec S13-R002). Best effort: what we implement
 //! is mapped, everything else is listed in the warnings, and values that fail validation are dropped with a warning.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use toml_edit::{DocumentMut, Item, Table, value};
 
+use crate::mcp::py_str;
 use crate::{Config, ConfigError};
 
 /// The result of an import.
@@ -152,10 +153,18 @@ pub fn from_upstream_json(text: &str) -> Result<Imported, ConfigError> {
             Err(e) => warnings.push(format!("{e}; not imported")),
         }
     }
+    import_mcp(&obj, &mut doc, &mut warnings)?;
     let known: std::collections::BTreeSet<&str> = DIRECT
         .iter()
         .map(|(u, _)| *u)
-        .chain(["sampling", "args", "before_load"])
+        .chain([
+            "sampling",
+            "args",
+            "before_load",
+            "mcp",
+            "mcp_servers",
+            "mcpServers",
+        ])
         .collect();
     for k in obj.keys() {
         if known.contains(k.as_str()) {
@@ -174,4 +183,220 @@ pub fn from_upstream_json(text: &str) -> Result<Imported, ConfigError> {
         toml: doc.to_string(),
         warnings,
     })
+}
+
+fn mcp_error(message: String) -> ConfigError {
+    ConfigError::Invalid(message)
+}
+
+fn mcp_string(value: Option<&Value>, name: &str, key: &str) -> Result<Option<String>, ConfigError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(v) => Err(mcp_error(format!(
+            "mcp_servers.{name}.{key}: expected text, not {v}"
+        ))),
+    }
+}
+
+fn mcp_args(value: Option<&Value>, name: &str) -> Result<Vec<String>, ConfigError> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(a)) => {
+            let mut out = Vec::with_capacity(a.len());
+            for x in a {
+                let Some(s) = x.as_str() else {
+                    return Err(mcp_error(format!(
+                        "mcp_servers.{name}.args: expected a list of text, not {x}"
+                    )));
+                };
+                out.push(s.to_owned());
+            }
+            Ok(out)
+        }
+        Some(v) => Err(mcp_error(format!(
+            "mcp_servers.{name}.args: expected a list of text, not {v}"
+        ))),
+    }
+}
+
+fn mcp_string_map(
+    values: Option<&Value>,
+    name: &str,
+    key: &str,
+    warnings: &mut Vec<String>,
+) -> Result<toml_edit::Table, ConfigError> {
+    let Some(map) = values.filter(|v| !v.is_null()) else {
+        return Ok(toml_edit::Table::new());
+    };
+    let Value::Object(o) = map else {
+        return Err(mcp_error(format!(
+            "mcp_servers.{name}.{key}: expected an object of text values, not {map}"
+        )));
+    };
+    let mut table = toml_edit::Table::new();
+    for (k, v) in o {
+        if !v.is_string() {
+            warnings.push(format!(
+                "mcp_servers.{name}.{key}.{k}: the value {v} is not a string; written as {:?}",
+                py_str(v)
+            ));
+        }
+        table.insert(k, value(py_str(v)));
+    }
+    Ok(table)
+}
+
+/// Maps the upstream run config's `mcp_servers`/`mcpServers` and `mcp` blocks to `[mcp.servers.NAME]` and `[mcp]`
+/// (spec S12g-R004).
+fn import_mcp(
+    obj: &Map<String, Value>,
+    doc: &mut DocumentMut,
+    warnings: &mut Vec<String>,
+) -> Result<(), ConfigError> {
+    let mut entries: Vec<(String, Value)> = Vec::new();
+    let mut index: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for block in ["mcp_servers", "mcpServers"] {
+        let Some(v) = obj.get(block).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let Value::Object(o) = v else {
+            return Err(mcp_error(format!(
+                "{block}: expected an object {{\"name\": {{...}}}}, not {v}"
+            )));
+        };
+        for (name, entry) in o {
+            if let Some(&i) = index.get(name) {
+                entries[i].1 = entry.clone(); // mcpServers wins a same-named entry
+            } else {
+                index.insert(name.clone(), entries.len());
+                entries.push((name.clone(), entry.clone()));
+            }
+        }
+    }
+    let mut mcp_table = Table::new();
+    let mut server_tables = Table::new();
+    server_tables.set_implicit(true);
+    for (name, entry) in &entries {
+        server_tables.insert(name, Item::Table(import_server(name, entry, warnings)?));
+    }
+    if !entries.is_empty() {
+        mcp_table.insert("servers", Item::Table(server_tables));
+    }
+    if let Some(v) = obj.get("mcp").filter(|v| !v.is_null()) {
+        let Value::Object(o) = v else {
+            return Err(mcp_error(format!(
+                "mcp: expected an object of settings, not {v}"
+            )));
+        };
+        for (key, v) in o {
+            match key.as_str() {
+                "timeout_s" | "start_timeout_s" => {
+                    let n = v.as_f64().filter(|x| *x > 0.0).ok_or_else(|| {
+                        mcp_error(format!(
+                            "mcp.{key}: expected a number of seconds > 0, not {v}"
+                        ))
+                    })?;
+                    mcp_table.insert(key, value(n));
+                }
+                "max_result_chars" | "max_rounds" => {
+                    let n = v.as_u64().filter(|x| *x >= 1).ok_or_else(|| {
+                        mcp_error(format!("mcp.{key}: expected a positive integer, not {v}"))
+                    })?;
+                    let n = i64::try_from(n).map_err(|_| {
+                        mcp_error(format!("mcp.{key}: {n} is too large for this config"))
+                    })?;
+                    mcp_table.insert(key, value(n));
+                }
+                _ => warnings.push(format!("mcp.{key}: unknown key; not imported")),
+            }
+        }
+    }
+    if !mcp_table.is_empty() {
+        doc.insert("mcp", Item::Table(mcp_table));
+    }
+    Ok(())
+}
+
+fn import_server(
+    name: &str,
+    entry: &Value,
+    warnings: &mut Vec<String>,
+) -> Result<Table, ConfigError> {
+    let Value::Object(o) = entry else {
+        return Err(mcp_error(format!(
+            "mcp_servers.{name}: expected an object, not {entry}"
+        )));
+    };
+    let disabled = match o.get("disabled") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(v) => {
+            return Err(mcp_error(format!(
+                "mcp_servers.{name}.disabled: expected true or false, not {v}"
+            )));
+        }
+    };
+    if let Some(Value::String(kind)) = o.get("type")
+        && kind == "sse"
+    {
+        return Err(mcp_error(format!(
+            "mcp_servers.{name}: uses the old SSE transport (\"type\": \"sse\"); Strata speaks Streamable HTTP"
+        )));
+    }
+    let mut command = mcp_string(o.get("command"), name, "command")?;
+    let url = mcp_string(o.get("url"), name, "url")?;
+    if command.is_some() && url.is_some() {
+        warnings.push(format!(
+            "mcp_servers.{name}: both command and url are set; url is kept and command is ignored"
+        ));
+        command = None;
+    }
+    if !disabled && command.is_none() && url.is_none() {
+        return Err(mcp_error(format!(
+            "mcp_servers.{name}: needs command (a program to start) or url"
+        )));
+    }
+    let args = mcp_args(o.get("args"), name)?;
+    let env = mcp_string_map(o.get("env"), name, "env", warnings)?;
+    let headers = mcp_string_map(o.get("headers"), name, "headers", warnings)?;
+    let cwd = mcp_string(o.get("cwd"), name, "cwd")?;
+    let mut t = Table::new();
+    if let Some(c) = command {
+        t.insert("command", value(c));
+    }
+    if !args.is_empty() {
+        let mut a = toml_edit::Array::new();
+        for s in args {
+            a.push(s);
+        }
+        t.insert("args", value(a));
+    }
+    if !env.is_empty() {
+        t.insert("env", Item::Table(env));
+    }
+    if let Some(c) = cwd {
+        t.insert("cwd", value(c));
+    }
+    if let Some(u) = url {
+        t.insert("url", value(u));
+    }
+    if !headers.is_empty() {
+        t.insert("headers", Item::Table(headers));
+    }
+    if disabled {
+        t.insert("disabled", value(true));
+    }
+    for key in o.keys() {
+        if ![
+            "command", "args", "env", "cwd", "url", "headers", "disabled", "type",
+        ]
+        .contains(&key.as_str())
+        {
+            warnings.push(format!(
+                "mcp_servers.{name}.{key}: no counterpart; not imported"
+            ));
+        }
+    }
+    Ok(t)
 }

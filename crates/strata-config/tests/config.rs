@@ -691,3 +691,196 @@ fn device_keys_are_config_file_only_and_unknown_device_keys_are_refused() {
         .to_string();
     assert!(e.contains("fast"), "{e}");
 }
+
+// covers S12g-R002
+#[test]
+fn mcp_tables_are_typed_with_defaults_and_redacted_secrets() {
+    let c = Config::from_toml(
+        r#"
+[mcp]
+timeout_s = 2.5
+start_timeout_s = 7
+max_result_chars = 1234
+max_rounds = 3
+
+[mcp.servers.files]
+command = "npx"
+args = ["-y", "server-filesystem", "/notes"]
+cwd = "/tmp"
+env = { TOKEN = "hunter2" }
+
+[mcp.servers.search]
+url = "https://example.test/mcp"
+headers = { Authorization = "Bearer hunter3" }
+
+[mcp.servers.off]
+disabled = true
+"#,
+    )
+    .unwrap();
+    assert_eq!(c.mcp.timeout_s, Some(2.5));
+    assert_eq!(c.mcp.start_timeout_s, Some(7.0));
+    assert_eq!(c.mcp.max_result_chars, Some(1234));
+    assert_eq!(c.mcp.max_rounds, Some(3));
+    let r = c.mcp.resolved(None).unwrap();
+    assert_eq!(
+        (
+            r.timeout_s,
+            r.start_timeout_s,
+            r.max_result_chars,
+            r.max_rounds
+        ),
+        (2.5, 7.0, 1234, 3)
+    );
+    let names: Vec<&str> = r.servers.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["files", "search"]);
+    let files = &r.servers[0].1;
+    assert_eq!(files.command.as_deref(), Some("npx"));
+    assert_eq!(files.args, ["-y", "server-filesystem", "/notes"]);
+    assert_eq!(files.cwd.as_deref(), Some("/tmp"));
+    assert_eq!(files.env["TOKEN"].expose(), "hunter2");
+    assert!(!files.is_http());
+    let search = &r.servers[1].1;
+    assert_eq!(search.url.as_deref(), Some("https://example.test/mcp"));
+    assert_eq!(search.headers["Authorization"].expose(), "Bearer hunter3");
+    assert!(search.is_http());
+
+    // defaults
+    let d = Config::from_toml("").unwrap().mcp.resolved(None).unwrap();
+    assert_eq!(
+        (
+            d.timeout_s,
+            d.start_timeout_s,
+            d.max_result_chars,
+            d.max_rounds
+        ),
+        (60.0, 120.0, 20_000, 8)
+    );
+    assert!(d.servers.is_empty());
+
+    // nothing prints an env value or a header value
+    for debug in [format!("{:?}", c.mcp), format!("{r:?}")] {
+        assert!(
+            !debug.contains("hunter2") && !debug.contains("hunter3"),
+            "{debug}"
+        );
+    }
+
+    // the settings view may not change any MCP key
+    let (_d, p) = file("[mcp]\ntimeout_s = 5\n");
+    let f = ConfigFile::open(&p).unwrap();
+    assert!(
+        f.view()["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|k| !k["key"].as_str().unwrap().starts_with("mcp."))
+    );
+    let mut f = f;
+    let e = f
+        .apply(json!({"mcp.timeout_s": 6}).as_object().unwrap())
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("cannot be changed"), "{e}");
+}
+
+// covers S12g-R002
+#[test]
+fn bad_mcp_tables_name_the_key_or_server() {
+    let cases = [
+        ("[mcp]\ntimeout_s = 0\n", "mcp.timeout_s"),
+        ("[mcp]\ntimeout_s = -1\n", "mcp.timeout_s"),
+        ("[mcp]\nstart_timeout_s = 0\n", "mcp.start_timeout_s"),
+        ("[mcp]\nmax_result_chars = 0\n", "mcp.max_result_chars"),
+        ("[mcp]\nmax_result_chars = 1.5\n", "mcp.max_result_chars"),
+        ("[mcp]\nmax_rounds = 0\n", "mcp.max_rounds"),
+        ("[mcp]\nmax_rounds = 2.5\n", "mcp.max_rounds"),
+        ("[mcp]\nbogus = 1\n", "bogus"),
+        ("[mcp.servers.x]\n", "mcp.servers.x"),
+        (
+            "[mcp.servers.x]\ncommand = \"a\"\nurl = \"http://a/mcp\"\n",
+            "mcp.servers.x",
+        ),
+        ("[mcp.servers.x]\ncommand = \"\"\n", "mcp.servers.x.command"),
+        ("[mcp.servers.x]\nurl = \"ftp://a\"\n", "mcp.servers.x"),
+        ("[mcp.servers.x]\ncommand = \"a\"\nextra = 1\n", "extra"),
+        ("[mcp.servers.x]\ncommand = 1\n", "command"),
+        ("[mcp.servers.x]\ncommand = \"a\"\nargs = [1]\n", "args"),
+        (
+            "[mcp.servers.x]\ncommand = \"a\"\nenv = { A = 1 }\n",
+            "env.A",
+        ),
+        (
+            "[mcp.servers.x]\nurl = \"http://a\"\nheaders = { A = 1 }\n",
+            "headers.A",
+        ),
+        (
+            "[mcp.servers.x]\ncommand = \"a\"\ndisabled = \"yes\"\n",
+            "disabled",
+        ),
+    ];
+    for (toml, want) in cases {
+        let e = Config::from_toml(toml).expect_err(toml).to_string();
+        assert!(e.contains(want), "{toml}: {e}");
+    }
+    // disabled entries are omitted before transport validation
+    let c = Config::from_toml("[mcp.servers.x]\ndisabled = true\nurl = \"ftp://a\"\n").unwrap();
+    assert!(c.mcp.resolved(None).unwrap().servers.is_empty());
+}
+
+// covers S12g-R003
+#[test]
+fn mcp_config_file_merges_over_the_toml_and_is_validated() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("claude_desktop_config.json");
+    std::fs::write(
+        &path,
+        r#"{"mcpServers": {
+            "a": {"command": "from-file", "args": ["1"]},
+            "b": {"url": "http://127.0.0.1:9/mcp"},
+            "off": {"command": "x", "disabled": true}
+        }}"#,
+    )
+    .unwrap();
+    let c = Config::from_toml(
+        "[mcp.servers.a]\ncommand = \"from-toml\"\n\n[mcp.servers.c]\ncommand = \"c\"\n",
+    )
+    .unwrap();
+    let r = c.mcp.resolved(Some(&path)).unwrap();
+    let names: Vec<&str> = r.servers.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["a", "b", "c"]);
+    let a = &r.servers[0].1;
+    assert_eq!(a.command.as_deref(), Some("from-file")); // the file wins a name clash
+    assert_eq!(a.args, ["1"]);
+    assert!(r.servers[1].1.is_http());
+
+    // the mcp_servers spelling, a BOM and mcpServers winning the whole block when both are present
+    std::fs::write(
+        &path,
+        "\u{feff}{\"mcp_servers\": {\"old\": {\"command\": \"x\"}}, \"mcpServers\": {\"new\": {\"command\": \"y\"}}}",
+    )
+    .unwrap();
+    let r = c.mcp.resolved(Some(&path)).unwrap();
+    let names: Vec<&str> = r.servers.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["a", "c", "new"]);
+
+    // every bad file names the path
+    for text in [
+        "not json",
+        "[]",
+        "{}",
+        r#"{"mcpServers": []}"#,
+        r#"{"mcpServers": {"x": {}}}"#,
+        r#"{"mcpServers": {"x": {"command": "a", "args": "b"}}}"#,
+        r#"{"mcpServers": {"x": {"command": "a", "env": []}}}"#,
+        r#"{"mcpServers": {"x": {"url": "http://a", "headers": "x"}}}"#,
+        r#"{"mcpServers": {"x": {"url": "http://a", "type": "sse"}}}"#,
+    ] {
+        std::fs::write(&path, text).unwrap();
+        let e = c.mcp.resolved(Some(&path)).expect_err(text).to_string();
+        assert!(e.contains(&path.display().to_string()), "{text}: {e}");
+    }
+    let missing = d.path().join("missing.json");
+    let e = c.mcp.resolved(Some(&missing)).unwrap_err().to_string();
+    assert!(e.contains(&missing.display().to_string()), "{e}");
+}

@@ -151,6 +151,10 @@ pub(crate) static FIELDS: &[Field] = &[
     f("device.kind", Kind::Enum(&["cpu", "gpu", "auto"])),
     f("device.vram_reserve_mib", Kind::Int(0, Some(1 << 20))),
     f("device.vram_budget_mib", Kind::Int(1, Some(1 << 20))),
+    f("mcp.timeout_s", Kind::Num(0.0, None, true)),
+    f("mcp.start_timeout_s", Kind::Num(0.0, None, true)),
+    f("mcp.max_result_chars", Kind::Int(1, None)),
+    f("mcp.max_rounds", Kind::Int(1, None)),
 ];
 
 pub(crate) fn find(key: &str) -> Option<&'static Field> {

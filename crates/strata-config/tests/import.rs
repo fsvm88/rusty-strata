@@ -71,7 +71,11 @@ fn optional_keys_and_sampling_map_across() {
         i.warnings
     );
     assert!(i.warnings.iter().any(|w| w.contains("slot_save_path")));
-    assert!(i.warnings.iter().any(|w| w.contains("mcp_servers")));
+    assert!(
+        !i.warnings.iter().any(|w| w.contains("mcp_servers")),
+        "an empty mcp_servers block is mapped without a warning: {:?}",
+        i.warnings
+    );
 }
 
 // covers S13-R002
@@ -124,4 +128,84 @@ fn bad_input_is_a_clear_error_and_invalid_values_are_not_imported_silently() {
         Config::from_toml(&i.toml).unwrap().lifecycle.before_load,
         ["free-vram", "--now"]
     );
+}
+
+// covers S12g-R004
+#[test]
+fn mcp_servers_and_settings_are_imported_with_warnings() {
+    let j = r#"{
+      "mcp_servers": {
+        "a": {"command": "old", "args": ["x", "y"], "env": {"COUNT": 2, "TEXT": "t"}, "cwd": "/work"},
+        "dup": {"command": "from-old"},
+        "off": {"command": "x", "disabled": true}
+      },
+      "mcpServers": {
+        "dup": {"url": "http://127.0.0.1:9/mcp", "headers": {"Authorization": "Bearer t"}},
+        "both": {"command": "ignored", "url": "https://example.test/mcp"},
+        "typed": {"command": "c", "type": "http"},
+        "extra": {"command": "c", "unknown": 1}
+      },
+      "mcp": {"timeout_s": 5, "start_timeout_s": 7, "max_result_chars": 100, "max_rounds": 3, "extra": 1}
+    }"#;
+    let i = from_upstream_json(j).unwrap();
+    let c = Config::from_toml(&i.toml).unwrap_or_else(|e| panic!("{e}\n{}", i.toml));
+    let r = c.mcp.resolved(None).unwrap();
+    let names: Vec<&str> = r.servers.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["a", "both", "dup", "extra", "typed"]);
+    let a = &r.servers[0].1;
+    assert_eq!(a.command.as_deref(), Some("old"));
+    assert_eq!(a.args, ["x", "y"]);
+    assert_eq!(a.env["COUNT"].expose(), "2");
+    assert_eq!(a.env["TEXT"].expose(), "t");
+    assert_eq!(a.cwd.as_deref(), Some("/work"));
+    let both = &r.servers[1].1;
+    assert_eq!(both.url.as_deref(), Some("https://example.test/mcp"));
+    assert_eq!(both.command, None);
+    let dup = &r.servers[2].1;
+    assert_eq!(dup.url.as_deref(), Some("http://127.0.0.1:9/mcp"));
+    assert_eq!(dup.headers["Authorization"].expose(), "Bearer t");
+    assert_eq!(dup.command, None); // mcpServers wins a same-named entry
+    let typed = &r.servers[4].1;
+    assert_eq!(typed.command.as_deref(), Some("c")); // a non-sse type is dropped
+    assert_eq!(
+        (
+            r.timeout_s,
+            r.start_timeout_s,
+            r.max_result_chars,
+            r.max_rounds
+        ),
+        (5.0, 7.0, 100, 3)
+    );
+    let w = i.warnings.join("\n");
+    assert!(w.contains("COUNT"), "a non-string env value is warned: {w}");
+    assert!(w.contains("command and url"), "{w}");
+    assert!(w.contains("mcp.extra"), "{w}");
+    assert!(w.contains("mcp_servers.extra.unknown"), "{w}");
+}
+
+// covers S12g-R004
+#[test]
+fn bad_mcp_entries_are_import_errors() {
+    for bad in [
+        r#"{"mcp_servers": ["x"]}"#,
+        r#"{"mcpServers": {"x": {}}}"#,
+        r#"{"mcp_servers": {"x": {"command": 1}}}"#,
+        r#"{"mcp_servers": {"x": {"command": "a", "args": "b"}}}"#,
+        r#"{"mcp_servers": {"x": {"command": "a", "env": []}}}"#,
+        r#"{"mcp_servers": {"x": {"url": "http://a", "headers": "x"}}}"#,
+        r#"{"mcp_servers": {"x": {"url": "http://a", "type": "sse"}}}"#,
+        r#"{"mcp_servers": {"x": {"command": "a", "type": "sse", "disabled": true}}}"#,
+        r#"{"mcp": []}"#,
+        r#"{"mcp": {"timeout_s": 0}}"#,
+        r#"{"mcp": {"start_timeout_s": "fast"}}"#,
+        r#"{"mcp": {"max_result_chars": 0}}"#,
+        r#"{"mcp": {"max_rounds": 1.5}}"#,
+    ] {
+        assert!(from_upstream_json(bad).is_err(), "{bad}");
+    }
+    // a disabled entry without a command or url is preserved, not rejected
+    let i = from_upstream_json(r#"{"mcp_servers": {"off": {"disabled": true}}}"#).unwrap();
+    let c = Config::from_toml(&i.toml).unwrap();
+    assert!(c.mcp.servers["off"].disabled);
+    assert!(c.mcp.resolved(None).unwrap().servers.is_empty());
 }

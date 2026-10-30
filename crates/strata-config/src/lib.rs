@@ -5,6 +5,7 @@ pub mod env;
 mod fields;
 mod file;
 pub mod import;
+pub mod mcp;
 
 use std::fmt;
 
@@ -33,6 +34,12 @@ pub enum ConfigError {
 pub struct Secret(String);
 
 impl Secret {
+    /// A secret from its text.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
     /// The secret text.
     #[must_use]
     pub fn expose(&self) -> &str {
@@ -322,6 +329,9 @@ pub struct Config {
     /// `[device]` (spec S19-R068).
     #[serde(default)]
     pub device: DeviceCfg,
+    /// `[mcp]` (spec S12g-R002).
+    #[serde(default)]
+    pub mcp: mcp::McpCfg,
 }
 
 impl Config {
@@ -340,6 +350,7 @@ impl Config {
                 "server: set api_key or api_key_env, not both".into(),
             ));
         }
+        c.mcp.validate()?;
         Ok(c)
     }
 }

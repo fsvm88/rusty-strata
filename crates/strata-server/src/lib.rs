@@ -9,6 +9,7 @@ pub mod error;
 pub mod gpu;
 pub mod hardware;
 pub mod hook;
+pub mod mcp;
 pub mod metrics;
 pub mod openai;
 pub mod prompt;

@@ -42,6 +42,11 @@ pub static REGISTRY: &[EnvVar] = &[
         default: "the data directory's models folder",
         doc: "Directory `strata models list` searches exclusively when set.",
     },
+    EnvVar {
+        name: "STRATA_DEBUG",
+        default: "unset: MCP server stderr is kept only for error messages",
+        doc: "1 logs the stderr lines of MCP servers at debug level (spec S12g-R006); the last 40 lines are kept for error text either way.",
+    },
 ];
 
 /// Reads a registered variable through `lookup` (normally `std::env::var(..).ok()`); empty counts as unset.
