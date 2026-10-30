@@ -29,6 +29,8 @@ pub struct ToolParser {
     in_call: bool,
     /// whitespace dropped before the current call (restored if the block turns out not to be a call)
     trimmed: String,
+    /// opt-in `tool_call_recovery` (S12d-R009)
+    recover: bool,
 }
 
 impl ToolParser {
@@ -40,7 +42,15 @@ impl ToolParser {
             buf: String::new(),
             in_call: false,
             trimmed: String::new(),
+            recover: false,
         }
+    }
+
+    /// Turns on the `tool_call_recovery` forms (S12d-R009): `{"name":..,"arguments":{..}}` inside the wrapper.
+    #[must_use]
+    pub fn with_recovery(mut self, on: bool) -> Self {
+        self.recover = on;
+        self
     }
 
     fn holdback(buf: &str) -> usize {
@@ -60,7 +70,7 @@ impl ToolParser {
                 let body: String = self.buf.drain(..j).collect();
                 self.buf.drain(..CLOSE.len());
                 self.in_call = false;
-                match self.parse_call(&body) {
+                match self.parse_call(&body).or_else(|| self.json_call(&body)) {
                     Some((name, arguments)) => out.push(ToolEvent::Call { name, arguments }),
                     None => out.push(ToolEvent::Content(format!(
                         "{}{OPEN}{body}{CLOSE}",
@@ -108,6 +118,25 @@ impl ToolParser {
         } else {
             vec![ToolEvent::Content(text)]
         }
+    }
+
+    /// recover: `{"name": N, "arguments"|"parameters": {..} or a JSON string}` of a declared tool.
+    fn json_call(&self, body: &str) -> Option<(String, Value)> {
+        if !self.recover {
+            return None;
+        }
+        let obj: Value = serde_json::from_str(body.trim()).ok()?;
+        let name = obj.get("name")?.as_str()?;
+        if !self.schemas.contains_key(name) {
+            return None;
+        }
+        let args = obj.get("arguments").or_else(|| obj.get("parameters"));
+        let args = match args {
+            None | Some(Value::Null) => Value::Object(Map::new()),
+            Some(Value::String(s)) => serde_json::from_str(s).ok()?,
+            Some(v) => v.clone(),
+        };
+        args.is_object().then(|| (name.to_owned(), args))
     }
 
     fn parse_call(&self, body: &str) -> Option<(String, Value)> {

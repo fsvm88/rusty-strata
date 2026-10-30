@@ -27,6 +27,7 @@ const DIRECT: &[(&str, &str)] = &[
     ("allowed_hosts", "server.allowed_hosts"),
     ("api_monitor", "server.api_monitor"),
     ("open_browser", "server.open_browser"),
+    ("tool_call_recovery", "server.tool_call_recovery"),
     ("lazy_load", "lifecycle.lazy_load"),
     ("idle_unload_s", "lifecycle.idle_unload_s"),
     ("engine_silence_s", "lifecycle.engine_silence_s"),

@@ -52,6 +52,8 @@ pub struct ServerConfig {
     pub aliases: Vec<String>,
     /// Shorten a `max_tokens` that does not fit the context instead of answering 400.
     pub fit_max_tokens: bool,
+    /// Read tool calls written as JSON inside `<tool_call>` too (spec S12d-R009).
+    pub tool_call_recovery: bool,
     /// Unload the model after this long without requests.
     pub idle_unload: Option<std::time::Duration>,
     /// End a request when the engine makes no progress for this long (`None`: wait forever).
@@ -459,6 +461,7 @@ fn spawn_generation(
     ticket: Ticket,
     path: &'static str,
     silence: Option<std::time::Duration>,
+    recover_calls: bool,
 ) -> mpsc::Receiver<Out> {
     let (tx, rx) = mpsc::channel::<Out>(64);
     tokio::task::spawn_blocking(move || {
@@ -500,7 +503,8 @@ fn spawn_generation(
         let tok = engine.tokenizer();
         let mut detok = tok.detokenizer();
         let mut think = ThinkSplitter::new(p.thinking);
-        let mut tools = ToolParser::new(tool_schemas(p.req.tools.as_deref()));
+        let mut tools =
+            ToolParser::new(tool_schemas(p.req.tools.as_deref())).with_recovery(recover_calls);
         if let Some(f) = &p.force {
             // the opening is already in the prompt; the parser reads the reply as the rest of that call
             let _ = tools.push(f);
@@ -699,6 +703,7 @@ async fn chat_completions(
         ticket,
         "/v1/chat/completions",
         s.config.engine_silence,
+        s.config.tool_call_recovery,
     );
     let chunk = move |delta: Value, finish: Value| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     if stream && format.is_none() {
@@ -901,6 +906,7 @@ async fn messages(
         ticket,
         "/v1/messages",
         s.config.engine_silence,
+        s.config.tool_call_recovery,
     );
     let state = s.clone();
     let mut call_id = move || format!("call_{}", new_hex(&state, 24));
@@ -1148,6 +1154,7 @@ async fn responses(
         ticket,
         "/v1/responses",
         s.config.engine_silence,
+        s.config.tool_call_recovery,
     );
     let state = s.clone();
     let mut call_id = move || format!("call_{}", new_hex(&state, 24));

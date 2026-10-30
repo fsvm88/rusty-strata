@@ -119,6 +119,9 @@ pub struct ServerCfg {
     /// Keep recent requests in memory for the monitor page.
     #[serde(default)]
     pub api_monitor: bool,
+    /// Also read tool calls written as JSON inside `<tool_call>` (spec S12d-R009).
+    #[serde(default)]
+    pub tool_call_recovery: bool,
     /// Open the chat page when the model is ready.
     #[serde(default)]
     pub open_browser: bool,

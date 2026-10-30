@@ -269,3 +269,39 @@ async fn tool_results_and_assistant_calls_in_history_are_accepted() {
         "It is sunny."
     );
 }
+
+// covers S12d-R009
+#[test]
+fn recovery_reads_json_inside_the_wrapper() {
+    let run_with = |on: bool, text: &str| {
+        let mut p = ToolParser::new(schemas()).with_recovery(on);
+        let mut out = p.push(text);
+        out.extend(p.finish());
+        merged(out)
+    };
+    let body = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Rome\"}}\n</tool_call>";
+    let want = vec![ToolEvent::Call {
+        name: "get_weather".into(),
+        arguments: json!({"city": "Rome"}),
+    }];
+    assert_eq!(run_with(true, body), want);
+    // off by default: the block stays content
+    assert_eq!(run_with(false, body), vec![ToolEvent::Content(body.into())]);
+    // "parameters" alias and arguments as a JSON string
+    let alt = "<tool_call>{\"name\":\"get_weather\",\"parameters\":\"{\\\"city\\\":\\\"Oslo\\\"}\"}</tool_call>";
+    assert_eq!(
+        run_with(true, alt),
+        vec![ToolEvent::Call {
+            name: "get_weather".into(),
+            arguments: json!({"city": "Oslo"})
+        }]
+    );
+    // undeclared tool, non-object arguments, bad JSON: content
+    for bad in [
+        "<tool_call>{\"name\":\"nope\",\"arguments\":{}}</tool_call>",
+        "<tool_call>{\"name\":\"get_weather\",\"arguments\":[1]}</tool_call>",
+        "<tool_call>{oops}</tool_call>",
+    ] {
+        assert_eq!(run_with(true, bad), vec![ToolEvent::Content(bad.into())]);
+    }
+}
