@@ -79,6 +79,12 @@ pub(crate) fn ensure_finite(x: &[f32], layer: usize, what: &'static str) -> Resu
 pub trait Tracer {
     /// Called once per recorded tensor per token.
     fn trace(&mut self, name: &str, data: &[f32]);
+
+    /// Whether `trace` does anything. Call sites that build a name with `format!` check this first, so a disabled
+    /// tracer costs no allocation (S19-R061 follow-up). Defaults to `true`.
+    fn enabled(&self) -> bool {
+        true
+    }
 }
 
 impl<F: FnMut(&str, &[f32])> Tracer for F {
@@ -90,6 +96,10 @@ impl<F: FnMut(&str, &[f32])> Tracer for F {
 pub(crate) struct NoTrace;
 impl Tracer for NoTrace {
     fn trace(&mut self, _: &str, _: &[f32]) {}
+
+    fn enabled(&self) -> bool {
+        false
+    }
 }
 
 /// Hyperparameters.

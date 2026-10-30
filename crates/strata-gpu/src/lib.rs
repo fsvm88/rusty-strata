@@ -32,7 +32,9 @@ mod ops;
 mod scratch;
 mod stack;
 
-pub use engine::{EngineError, EngineOptions, GpuEngine, Loaded, load_on, load_on_traced};
+pub use engine::{
+    EngineError, EngineOptions, GpuEngine, HybridEngine, Loaded, Split, load_on, load_on_traced,
+};
 pub use gdn::GdnStep;
 pub use gpu::{Gpu, GpuError, f32_bytes};
 pub use graph::{Copy, Graph, Step, Timer, step_spans_ns};
@@ -45,6 +47,6 @@ pub use moe_layer::{
 };
 pub use ops::{AttnBuffers, AttnDims, EmbedKind, ExpertDims, Ops, RopeStyle, rope_table};
 pub use stack::{
-    Embedding, Head, MAX_VOCAB, Stack, StackLayer, StackLayerTrace, StackMemory, StackTrace,
-    TokenOut,
+    Embedding, Head, MAX_VOCAB, PrefixOut, Stack, StackLayer, StackLayerTrace, StackMemory,
+    StackTrace, TokenOut,
 };

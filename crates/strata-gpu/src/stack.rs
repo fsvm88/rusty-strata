@@ -96,6 +96,16 @@ pub struct TokenOut {
     pub routes: Vec<Vec<u32>>,
 }
 
+/// The result of one token of a prefix stack (S19-R062): the residual of its last layer, and the experts each of its MoE
+/// layers selected (slot order, layers in order, dense layers skipped).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefixOut {
+    /// The residual after the last device layer `[n_embd]`.
+    pub hidden: Vec<f32>,
+    /// Per MoE layer: the selected expert ids.
+    pub routes: Vec<Vec<u32>>,
+}
+
 /// One traced buffer: a device copy of an arena buffer of one layer, and its byte count.
 struct Tap {
     buf: wgpu::Buffer,
@@ -220,9 +230,12 @@ pub struct Stack {
     graph: Graph,
     timer: Option<Timer>,
     x_in: wgpu::Buffer,
-    head_kind: WeightKind,
-    vocab: usize,
-    logits: wgpu::Buffer,
+    /// The head's weight kind and rows; `None` for a prefix stack (S19-R062), which reads back its residual instead.
+    head: Option<(WeightKind, usize)>,
+    /// The logits, when the stack has a head.
+    logits: Option<wgpu::Buffer>,
+    /// The embedding width of the layers (the residual of a prefix stack has this many values).
+    n_embd: usize,
     out_bytes: u64,
     staging: wgpu::Buffer,
     tail: Vec<Copy>,
@@ -249,7 +262,7 @@ impl Stack {
         head: &Head,
         trace: bool,
     ) -> Result<Self, GpuError> {
-        Self::build(ops, layers, None, head, trace)
+        Self::build(ops, layers, None, Some(head), trace)
     }
 
     /// As [`Stack::new`], with the token embedding gathered on the device (S19-R050): the input of each token is its id
@@ -264,14 +277,34 @@ impl Stack {
         head: &Head,
         trace: bool,
     ) -> Result<Self, GpuError> {
-        Self::build(ops, layers, Some(embed), head, trace)
+        Self::build(ops, layers, Some(embed), Some(head), trace)
+    }
+
+    /// A prefix stack (S19-R062): the first layers of a model with the token embedding gathered on the device, and no
+    /// head and no argmax. [`Stack::forward_prefix`] returns the residual of its last layer and its routes, in one
+    /// submission. Traces are not built for a prefix stack.
+    ///
+    /// # Errors
+    /// As [`Stack::new`]; [`GpuError::Unsupported`] when `trace` is set.
+    pub fn new_prefix_with_embedding(
+        ops: &Ops,
+        layers: &[StackLayer],
+        embed: &Embedding,
+        trace: bool,
+    ) -> Result<Self, GpuError> {
+        if trace {
+            return Err(GpuError::Unsupported(
+                "trace taps are not built for a prefix stack (S19-R062)".into(),
+            ));
+        }
+        Self::build(ops, layers, Some(embed), None, false)
     }
 
     fn build(
         ops: &Ops,
         layers: &[StackLayer],
         embed: Option<&Embedding>,
-        head: &Head,
+        head: Option<&Head>,
         trace: bool,
     ) -> Result<Self, GpuError> {
         let gpu = ops.gpu();
@@ -311,28 +344,35 @@ impl Stack {
                 };
             }
             let e = first.n_embd;
-            if head.vocab == 0 || head.vocab > MAX_VOCAB {
-                return Err(GpuError::Shape(format!(
-                    "vocabulary of {} rows is outside 1..={MAX_VOCAB}",
-                    head.vocab
-                )));
+            if head.is_none() && embed.is_none() {
+                return Err(GpuError::Shape(
+                    "a prefix stack gathers its tokens: it needs the embedding (S19-R062)".into(),
+                ));
             }
-            if head.eps.is_nan() || head.eps <= 0.0 {
-                return Err(GpuError::Shape("head eps must be positive".into()));
-            }
-            check_len("head norm", head.norm.len(), e)?;
-            let head_bytes: &[u8] = match embed {
-                Some(em) if em.tied => em.table,
-                _ => head.w,
-            };
-            check_matrix("head", head_bytes, head.vocab, e, head.kind)?;
-            if let Some(em) = embed
-                && em.vocab != head.vocab
-            {
-                return Err(GpuError::Shape(format!(
-                    "head has {} rows, the embedding {}",
-                    head.vocab, em.vocab
-                )));
+            if let Some(head) = head {
+                if head.vocab == 0 || head.vocab > MAX_VOCAB {
+                    return Err(GpuError::Shape(format!(
+                        "vocabulary of {} rows is outside 1..={MAX_VOCAB}",
+                        head.vocab
+                    )));
+                }
+                if head.eps.is_nan() || head.eps <= 0.0 {
+                    return Err(GpuError::Shape("head eps must be positive".into()));
+                }
+                check_len("head norm", head.norm.len(), e)?;
+                let head_bytes: &[u8] = match embed {
+                    Some(em) if em.tied => em.table,
+                    _ => head.w,
+                };
+                check_matrix("head", head_bytes, head.vocab, e, head.kind)?;
+                if let Some(em) = embed
+                    && em.vocab != head.vocab
+                {
+                    return Err(GpuError::Shape(format!(
+                        "head has {} rows, the embedding {}",
+                        head.vocab, em.vocab
+                    )));
+                }
             }
 
             let usage = wgpu::BufferUsages::STORAGE
@@ -340,7 +380,7 @@ impl Stack {
                 | wgpu::BufferUsages::COPY_DST;
             let x_in = gpu.buffer((e * 4) as u64, usage)?;
             let mut g = Graph::new();
-            let tied = embed.is_some_and(|em| em.tied);
+            let tied = embed.is_some_and(|em| em.tied) && head.is_some();
             let embed_dev = match embed {
                 None => None,
                 Some(em) => {
@@ -359,7 +399,10 @@ impl Stack {
                             em.vocab
                         )));
                     }
-                    if tied && em.kind.head_kind() != Some(head.kind) {
+                    if let Some(head) = head
+                        && tied
+                        && em.kind.head_kind() != Some(head.kind)
+                    {
                         return Err(GpuError::Unsupported(format!(
                             "a tied head of {:?} weights has no device matvec (S19-R051); use an untied head",
                             em.kind
@@ -392,14 +435,22 @@ impl Stack {
                 devs.push((dev, *l.layer(), k));
             }
             let scratch = Scratch::new(gpu, dims)?;
-            let head_norm = gpu.upload(&f32_bytes(head.norm));
-            let head_w = match &embed_dev {
-                Some(d) if tied => d.table.clone(),
-                _ => gpu.upload(head.w),
+            let head_parts = match head {
+                Some(h) => {
+                    let head_norm = gpu.upload(&f32_bytes(h.norm));
+                    let head_w = match &embed_dev {
+                        Some(d) if tied => d.table.clone(),
+                        _ => gpu.upload(h.w),
+                    };
+                    let logits = gpu.buffer((h.vocab * 4) as u64, usage)?;
+                    Some((h, head_norm, head_w, logits))
+                }
+                None => None,
             };
-            let logits = gpu.buffer((head.vocab * 4) as u64, usage)?;
             let route_words: Vec<usize> = devs.iter().map(|d| d.2).collect();
-            let total_words = 2 + route_words.iter().sum::<usize>();
+            // the readback words: the token, its logit and the ids (with a head), or the residual and the ids (S19-R062)
+            let head_words = if head.is_some() { 2 } else { e };
+            let total_words = head_words + route_words.iter().sum::<usize>();
             let out_bytes = (total_words * 4) as u64;
             let out = gpu.buffer(out_bytes, usage)?;
             let staging = gpu.staging(out_bytes);
@@ -439,23 +490,28 @@ impl Stack {
                 }
             }
             let last = devs.last().map(|d| d.0.x_out().clone()).unwrap_or_else(|| x_in.clone());
-            g.push(ops.rmsnorm(&last, &head_norm, &scratch.h2, e as u32, 1, head.eps));
-            scratch.quantise(ops, &mut g, Input::Head, &[head.kind.act()], &scratch.h2, e);
-            let (qa, da) = scratch.quant(Input::Head, head.kind.act());
-            g.push(ops.matvec_kind(
-                head.kind,
-                &head_w,
-                qa,
-                da,
-                &logits,
-                head.vocab as u32,
-                e as u32,
-            ));
-            g.push(ops.argmax(&logits, &out, head.vocab as u32));
+            let mut tail = Vec::new();
+            if let Some((h, head_norm, head_w, logits)) = &head_parts {
+                g.push(ops.rmsnorm(&last, head_norm, &scratch.h2, e as u32, 1, h.eps));
+                scratch.quantise(ops, &mut g, Input::Head, &[h.kind.act()], &scratch.h2, e);
+                let (qa, da) = scratch.quant(Input::Head, h.kind.act());
+                g.push(ops.matvec_kind(
+                    h.kind,
+                    head_w,
+                    qa,
+                    da,
+                    logits,
+                    h.vocab as u32,
+                    e as u32,
+                ));
+                g.push(ops.argmax(logits, &out, h.vocab as u32));
+            } else {
+                // a prefix stack: the residual of its last layer is the first words of the readback (S19-R062)
+                tail.push(Copy::new(&last, 0, &out, 0, (e * 4) as u64));
+            }
 
             // The readback: each MoE layer's ids into its slot of `out`, then the whole of `out` into the staging buffer.
-            let mut tail = Vec::new();
-            let mut word = 2usize;
+            let mut word = head_words;
             for (dev, _, k) in &devs {
                 if let Dev::Moe(d) = dev {
                     tail.push(Copy::new(&d.ids, 0, &out, (word * 4) as u64, (k * 4) as u64));
@@ -466,8 +522,9 @@ impl Stack {
 
             let weight_bytes = devs.iter().map(|d| d.0.weight_bytes()).sum::<u64>()
                 + embed_dev.as_ref().map_or(0, |d| d.table_bytes)
-                + if tied { 0 } else { head.w.len() as u64 }
-                + 4 * (head.norm.len() as u64);
+                + head_parts.as_ref().map_or(0, |(h, _, _, _)| {
+                    (if tied { 0 } else { h.w.len() as u64 }) + 4 * (h.norm.len() as u64)
+                });
             let timer = Timer::new(gpu);
             Ok(Self {
                 layers: devs,
@@ -475,9 +532,9 @@ impl Stack {
                 graph: g,
                 timer,
                 x_in,
-                head_kind: head.kind,
-                vocab: head.vocab,
-                logits,
+                head: head.map(|h| (h.kind, h.vocab)),
+                logits: head_parts.map(|(_, _, _, logits)| logits),
+                n_embd: e,
                 out_bytes,
                 staging,
                 tail,
@@ -510,10 +567,10 @@ impl Stack {
         self.graph.len()
     }
 
-    /// Head kind and vocabulary size, for the caller's checks.
+    /// Head kind and vocabulary size, for the caller's checks; `None` for a prefix stack (S19-R062).
     #[must_use]
-    pub fn head(&self) -> (WeightKind, usize) {
-        (self.head_kind, self.vocab)
+    pub fn head(&self) -> Option<(WeightKind, usize)> {
+        self.head
     }
 
     /// Device bytes by category (S19-R040). Exact: the buffers this stack allocated, and the weights as uploaded.
@@ -552,7 +609,7 @@ impl Stack {
             arena: self.scratch.bytes(),
             per_layer: per_layer_outputs
                 + routes
-                + (self.vocab * 4) as u64
+                + self.head.map_or(0, |(_, v)| (v * 4) as u64)
                 + 2 * self.out_bytes
                 + e * 4
                 + traces,
@@ -604,6 +661,11 @@ impl Stack {
     /// [`GpuError::ContextFull`] when the cache is full (nothing is written); the device errors of [`Stack::forward`].
     pub fn forward_token(&mut self, gpu: &Gpu, token: u32) -> Result<TokenOut, GpuError> {
         gpu.check()?;
+        if self.head.is_none() {
+            return Err(GpuError::Unsupported(
+                "a prefix stack has no head: use forward_prefix (S19-R062)".into(),
+            ));
+        }
         let Some(em) = &self.embed else {
             return Err(GpuError::Unsupported(
                 "this stack takes host vectors: use forward, or build it with new_with_embedding"
@@ -619,6 +681,47 @@ impl Stack {
         self.check_room()?;
         gpu.write(&em.tok, &token.to_le_bytes());
         self.run(gpu)
+    }
+
+    /// Runs one token of a prefix stack (S19-R062) given its id: the gather, the layers, and one readback of the
+    /// residual of the last layer and of the routes. Needs a stack built with
+    /// [`Stack::new_prefix_with_embedding`].
+    ///
+    /// # Errors
+    /// [`GpuError::Unsupported`] on a stack with a head; [`GpuError::Shape`] for a token id outside the vocabulary;
+    /// [`GpuError::ContextFull`] when the cache is full (nothing is written); the device errors of [`Stack::forward`].
+    pub fn forward_prefix(&mut self, gpu: &Gpu, token: u32) -> Result<PrefixOut, GpuError> {
+        gpu.check()?;
+        if self.head.is_some() {
+            return Err(GpuError::Unsupported(
+                "this stack has a head: use forward_token".into(),
+            ));
+        }
+        let Some(em) = &self.embed else {
+            return Err(GpuError::Unsupported(
+                "a prefix stack takes token ids: build it with new_prefix_with_embedding".into(),
+            ));
+        };
+        if token as usize >= em.vocab {
+            return Err(GpuError::Shape(format!(
+                "token {token} is outside the vocabulary of {} rows",
+                em.vocab
+            )));
+        }
+        self.check_room()?;
+        gpu.write(&em.tok, &token.to_le_bytes());
+        let words = self.run_words(gpu)?;
+        let e = self.n_embd;
+        let hidden: Vec<f32> = words[..e].iter().map(|w| f32::from_bits(*w)).collect();
+        let mut routes = Vec::new();
+        let mut at = e;
+        for &k in &self.route_words {
+            if k > 0 {
+                routes.push(words[at..at + k].to_vec());
+            }
+            at += k;
+        }
+        Ok(PrefixOut { hidden, routes })
     }
 
     /// Fails with [`GpuError::ContextFull`] when the next token has no cache cell (S19-R055).
@@ -643,7 +746,12 @@ impl Stack {
     /// # Errors
     /// The readback errors of [`Gpu::download_f32`].
     pub fn logits_host(&self, gpu: &Gpu) -> Result<Vec<f32>, GpuError> {
-        gpu.download_f32(&self.logits, self.vocab)
+        let (Some(logits), Some((_, vocab))) = (&self.logits, self.head) else {
+            return Err(GpuError::Unsupported(
+                "a prefix stack has no logits (S19-R062)".into(),
+            ));
+        };
+        gpu.download_f32(logits, vocab)
     }
 
     /// Device bytes of the token embedding table, when the stack gathers on the device.
@@ -652,7 +760,9 @@ impl Stack {
         self.embed.as_ref().map_or(0, |d| d.table_bytes)
     }
 
-    fn run(&mut self, gpu: &Gpu) -> Result<TokenOut, GpuError> {
+    /// One submission of the token at `self.pos` (the rope table and the token uniform are written first), then the
+    /// readback words of the stack. Advances the position.
+    fn run_words(&mut self, gpu: &Gpu) -> Result<Vec<u32>, GpuError> {
         let (_, s0, _) = self
             .layers
             .first()
@@ -667,6 +777,12 @@ impl Stack {
             .iter()
             .map(|c| u32::from_le_bytes(*c))
             .collect();
+        self.pos += 1;
+        Ok(words)
+    }
+
+    fn run(&mut self, gpu: &Gpu) -> Result<TokenOut, GpuError> {
+        let words = self.run_words(gpu)?;
         let mut routes = Vec::new();
         let mut at = 2usize;
         for &k in &self.route_words {
@@ -675,7 +791,6 @@ impl Stack {
             }
             at += k;
         }
-        self.pos += 1;
         Ok(TokenOut {
             token: words[0],
             logit: f32::from_bits(words[1]),
@@ -716,6 +831,11 @@ impl Stack {
     /// # Errors
     /// [`GpuError::Unsupported`] on an untraced stack; the readback errors otherwise.
     pub fn trace(&self, gpu: &Gpu) -> Result<StackTrace, GpuError> {
+        let (Some(logits), Some((_, vocab))) = (&self.logits, self.head) else {
+            return Err(GpuError::Unsupported(
+                "a prefix stack has no trace (S19-R062)".into(),
+            ));
+        };
         if self.traces.is_empty() {
             return Err(GpuError::Unsupported(
                 "the stack was built without trace".into(),
@@ -760,7 +880,7 @@ impl Stack {
             x_in: gpu.download_f32(&self.x_in, e)?,
             layers,
             head_in: gpu.download_f32(&self.scratch.h2, e)?,
-            logits: gpu.download_f32(&self.logits, self.vocab)?,
+            logits: gpu.download_f32(logits, vocab)?,
         })
     }
 

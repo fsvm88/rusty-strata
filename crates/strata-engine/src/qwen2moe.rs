@@ -318,8 +318,10 @@ impl<'a> Qwen2Moe<'a> {
         rope_text(&mut q, hd, hd, pos, base);
         let mut k = kraw.to_vec();
         rope_text(&mut k, hd, hd, pos, base);
-        tr.trace(&format!("Qcur-{il}"), &q);
-        tr.trace(&format!("Kcur-{il}"), &k);
+        if tr.enabled() {
+            tr.trace(&format!("Qcur-{il}"), &q);
+            tr.trace(&format!("Kcur-{il}"), &k);
+        }
         attend_ungated(
             &AttnShape {
                 n_head: hp.n_head,
@@ -436,7 +438,9 @@ impl<'a> Qwen2Moe<'a> {
         for il in layers {
             let layer = &self.layers[il];
             rms_norm_weighted(&x, &layer.attn_norm, hp.eps, &mut cur);
-            tr.trace(&format!("attn_norm-{il}"), &cur);
+            if tr.enabled() {
+                tr.trace(&format!("attn_norm-{il}"), &cur);
+            }
             let (mut qraw, mut kraw, mut vraw) = (
                 vec![0f32; nh * hd],
                 vec![0f32; nkv * hd],
@@ -448,47 +452,68 @@ impl<'a> Qwen2Moe<'a> {
             add_bias(&mut kraw, &layer.bk);
             layer.v.matvec(&cur, &mut vraw);
             add_bias(&mut vraw, &layer.bv);
-            tr.trace(&format!("Vcur-{il}"), &vraw);
+            if tr.enabled() {
+                tr.trace(&format!("Vcur-{il}"), &vraw);
+            }
             let mut att = vec![0f32; nh * hd];
             let LayerState::Attn(cache) = &mut st.layers[il] else {
                 unreachable!("qwen2moe states hold only attention caches")
             };
             self.attend_token(cache, pos, (&qraw, &kraw, &vraw), &mut att, (il, tr));
-            tr.trace(&format!("kqv_out-{il}"), &att);
+            if tr.enabled() {
+                tr.trace(&format!("kqv_out-{il}"), &att);
+            }
             layer.o.matvec(&att, &mut mixed);
             for (m, &r) in mixed.iter_mut().zip(&x) {
                 *m += r;
             }
             ensure_finite(&mixed, il, "attention output")?;
-            tr.trace(&format!("ffn_inp-{il}"), &mixed);
+            if tr.enabled() {
+                tr.trace(&format!("ffn_inp-{il}"), &mixed);
+            }
             rms_norm_weighted(&mixed, &layer.ffn_norm, hp.eps, &mut cur);
-            tr.trace(&format!("ffn_norm-{il}"), &cur);
-            tr.trace(
-                &format!("ffn_shexp_gate_inp-{il}"),
-                &[dot(&layer.moe.sh_gate_inp, &cur)],
-            );
+            if tr.enabled() {
+                tr.trace(&format!("ffn_norm-{il}"), &cur);
+                tr.trace(
+                    &format!("ffn_shexp_gate_inp-{il}"),
+                    &[dot(&layer.moe.sh_gate_inp, &cur)],
+                );
+            }
             moe_forward_with(
                 &layer.moe,
                 &cur,
                 hp.n_expert_used,
                 NORM_TOPK,
                 &mut ffn,
-                &mut |n, d| match n {
-                    "ffn_moe_logits" | "ffn_moe_probs" => tr.trace(&format!("{n}-{il}"), d),
-                    "ffn_moe_weights_norm" => tr.trace(&format!("ffn_moe_weights-{il}"), d),
-                    "ffn_moe_routed" => tr.trace(&format!("ffn_moe_out-{il}"), d),
-                    "shared_expert_gate_sigmoid" => tr.trace(&format!("ffn_shexp_gate-{il}"), d),
-                    "ffn_shexp" => tr.trace(&format!("ffn_shexp-{il}"), d),
-                    // per-expert gate, up, swiglu and down outputs: not compared with llama.cpp
-                    _ => {}
+                &mut |n, d| {
+                    if !tr.enabled() {
+                        return;
+                    }
+                    match n {
+                        "ffn_moe_logits" | "ffn_moe_probs" => {
+                            tr.trace(&format!("{n}-{il}"), d);
+                        }
+                        "ffn_moe_weights_norm" => tr.trace(&format!("ffn_moe_weights-{il}"), d),
+                        "ffn_moe_routed" => tr.trace(&format!("ffn_moe_out-{il}"), d),
+                        "shared_expert_gate_sigmoid" => {
+                            tr.trace(&format!("ffn_shexp_gate-{il}"), d);
+                        }
+                        "ffn_shexp" => tr.trace(&format!("ffn_shexp-{il}"), d),
+                        // per-expert gate, up, swiglu and down outputs: not compared with llama.cpp
+                        _ => {}
+                    }
                 },
             );
             ensure_finite(&ffn, il, "expert output")?;
-            tr.trace(&format!("ffn_out-{il}"), &ffn);
+            if tr.enabled() {
+                tr.trace(&format!("ffn_out-{il}"), &ffn);
+            }
             for ((xo, &f), &r) in x.iter_mut().zip(&ffn).zip(&mixed) {
                 *xo = f + r;
             }
-            tr.trace(&format!("l_out-{il}"), &x);
+            if tr.enabled() {
+                tr.trace(&format!("l_out-{il}"), &x);
+            }
         }
         Ok(x)
     }

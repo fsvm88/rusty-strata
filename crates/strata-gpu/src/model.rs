@@ -493,15 +493,29 @@ impl<'a> Spec<'a> {
     }
 
     /// The device bytes the stack will hold at `kv_capacity` cells (S19-R053), counted as the uploads and buffers of
-    /// the stack do. Pure host arithmetic.
+    /// the stack do. Pure host arithmetic. This is [`Spec::plan_prefix`] at `K = N`.
     #[must_use]
     pub fn plan(&self, kv_capacity: usize) -> MemoryPlan {
+        self.plan_prefix(kv_capacity, self.layers.len())
+    }
+
+    /// The device bytes of a stack of the first `k` layers (S19-R063). For `k = 0` nothing is held (no device stack).
+    /// For `0 < k < N` the stack has no head: no head weights, no head norm, no logits; its readback is the residual
+    /// and the routes. For `k = N` it is the full stack of S19-R053 (`plan()`). The caller checks `k <= N`; a larger `k`
+    /// is the plan of all `N` layers.
+    #[must_use]
+    pub fn plan_prefix(&self, kv_capacity: usize, k: usize) -> MemoryPlan {
+        let n = self.layers.len();
+        if k == 0 || n == 0 {
+            return MemoryPlan::default();
+        }
+        let head = k >= n;
         let l = self.shape_at(kv_capacity);
         let (e, hd, nkv) = (l.n_embd as u64, l.head_dim as u64, l.n_kv_head as u64);
         let mut weights = 0u64;
         let mut kv = 0u64;
         let mut per_layer = 0u64;
-        for lay in &self.layers {
+        for lay in self.layers.iter().take(k) {
             weights += padded(4 * lay.attn_norm.len() as u64)
                 + padded(4 * lay.q_norm.len() as u64)
                 + padded(4 * lay.k_norm.len() as u64)
@@ -528,26 +542,44 @@ impl<'a> Spec<'a> {
             kv += 2 * (l.max_ctx as u64) * nkv * hd * 4;
             per_layer += 4 * e; // the residual output of the layer
         }
-        // the expert ids and weights of every MoE layer (2 * k words each), the readback words (token, logit, ids)
-        let sum_k = (self.layers.len() * self.n_used) as u64;
-        let out_words = 2 + sum_k;
+        // the expert ids and weights of every device MoE layer (2 * k words each)
+        let sum_k = (k * self.n_used) as u64;
+        // the embedding table is on the device whenever a device layer runs (S19-R060, the device gathers)
         weights += padded(self.embed.table.len() as u64);
-        if !self.embed.tied {
-            weights += padded(self.head_w.len() as u64);
+        if head {
+            if !self.embed.tied {
+                weights += padded(self.head_w.len() as u64);
+            }
+            weights += padded(4 * self.out_norm.len() as u64);
         }
-        weights += padded(4 * self.out_norm.len() as u64);
         let arena = Scratch::planned_bytes(self.arena_dims(kv_capacity));
         per_layer += 2 * sum_k * 4 // ids and weights
-            + 4 * self.n_vocab as u64 // logits
-            + 2 * out_words * 4 // the readback buffer and its staging copy
             + 4 * e // the input embedding (x_in)
             + 4; // the token id
+        // the readback buffer and its staging copy: the token, its logit and the ids (full stack), or the residual and
+        // the ids (prefix)
+        per_layer += if head {
+            4 * self.n_vocab as u64 // logits
+                + 2 * (2 + sum_k) * 4
+        } else {
+            2 * (e + sum_k) * 4
+        };
         MemoryPlan {
             weights,
             kv,
             arena,
             per_layer,
         }
+    }
+
+    /// The largest `K` in `0..=N` whose [`Spec::plan_prefix`] fits `budget` (S19-R063, `Split::Auto`), by a scan from
+    /// `N` down; `0` when no device layer fits (the CPU then runs alone). No monotonicity in `K` is assumed.
+    #[must_use]
+    pub fn largest_prefix(&self, kv_capacity: usize, budget: u64) -> usize {
+        (0..=self.layers.len())
+            .rev()
+            .find(|&k| self.plan_prefix(kv_capacity, k).total() <= budget)
+            .unwrap_or(0)
     }
 
     /// The arena sizes of the stack: the maximum over its layers (S19-R039), as `Stack::new` computes them.
