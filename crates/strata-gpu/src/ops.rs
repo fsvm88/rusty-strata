@@ -5,7 +5,7 @@ use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Step};
 use crate::kquant::{ActKind, KPipes, KQ_LANES, KTables, WeightKind};
 
-/// The table types the device can gather a row from (S19-R050): F32, F16, BF16 and Q8_0.
+/// The table types the device can gather a row from (S19-R050, S19-R075): F32, F16, BF16, Q8_0, Q4_K, Q5_K and Q6_K.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmbedKind {
     /// Little-endian f32 values.
@@ -16,6 +16,12 @@ pub enum EmbedKind {
     Bf16,
     /// Q8_0 blocks of 32 values (34 bytes each).
     Q8_0,
+    /// Q4_K blocks of 256 values (144 bytes each).
+    Q4K,
+    /// Q5_K blocks of 256 values (176 bytes each).
+    Q5K,
+    /// Q6_K blocks of 256 values (210 bytes each).
+    Q6K,
 }
 
 impl EmbedKind {
@@ -28,27 +34,36 @@ impl EmbedKind {
             GgmlType::F16 => Some(Self::F16),
             GgmlType::Bf16 => Some(Self::Bf16),
             GgmlType::Q8_0 => Some(Self::Q8_0),
+            GgmlType::Q4K => Some(Self::Q4K),
+            GgmlType::Q5K => Some(Self::Q5K),
+            GgmlType::Q6K => Some(Self::Q6K),
             _ => None,
         }
     }
 
-    /// Bytes of one row of `e` values.
+    /// Bytes of one row of `e` values (for the K-quants `e` is a multiple of 256, the CPU matrix refuses other widths).
     #[must_use]
     pub fn row_bytes(self, e: usize) -> usize {
         match self {
             Self::F32 => 4 * e,
             Self::F16 | Self::Bf16 => 2 * e,
             Self::Q8_0 => e / 32 * 34,
+            Self::Q4K => e / 256 * 144,
+            Self::Q5K => e / 256 * 176,
+            Self::Q6K => e / 256 * 210,
         }
     }
 
-    /// The projection kind of a tied head that reads this table (S19-R051): F32 and Q8_0 have a device matvec, F16 and
-    /// BF16 do not.
+    /// The projection kind of a tied head that reads this table (S19-R051, S19-R077): every kind with a device matvec
+    /// (F32, Q8_0 and the K-quants) maps to its own kind; F16 and BF16 have none.
     #[must_use]
     pub fn head_kind(self) -> Option<WeightKind> {
         match self {
             Self::F32 => Some(WeightKind::F32),
             Self::Q8_0 => Some(WeightKind::Q8_0),
+            Self::Q4K => Some(WeightKind::Q4K),
+            Self::Q5K => Some(WeightKind::Q5K),
+            Self::Q6K => Some(WeightKind::Q6K),
             Self::F16 | Self::Bf16 => None,
         }
     }
@@ -59,6 +74,9 @@ impl EmbedKind {
             Self::F16 => 1,
             Self::Bf16 => 2,
             Self::Q8_0 => 3,
+            Self::Q4K => 4,
+            Self::Q5K => 5,
+            Self::Q6K => 6,
         }
     }
 }

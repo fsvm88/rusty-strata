@@ -169,6 +169,78 @@ fn gather_is_bit_exact_against_the_engine_row() {
     }
 }
 
+/// A K-quant table of `vocab` rows of `e` values (`e` a multiple of 256): the `d` and `dmin` of each block are finite and
+/// normal (set by hand at their offsets), the other bytes are random, so every scale, min, high bit and 6-bit value of
+/// the blocks occurs. Q6_K has `d` at offset 208 and no `dmin`.
+fn kquant_table(rng: &mut Rng, ty: GgmlType, vocab: usize, e: usize) -> Vec<u8> {
+    let bytes = match ty {
+        GgmlType::Q4K => 144,
+        GgmlType::Q5K => 176,
+        GgmlType::Q6K => 210,
+        other => panic!("{other:?} is not a K-quant gathered here"),
+    };
+    let mut out = Vec::with_capacity(vocab * e / 256 * bytes);
+    for _ in 0..vocab * e / 256 {
+        let mut blk: Vec<u8> = (0..bytes).map(|_| rng.byte()).collect();
+        // magnitudes in [1e-4, 4e-4] (normal f16), either sign
+        let mut finite = || {
+            let sign = if rng.byte() & 1 == 0 { 1.0 } else { -1.0 };
+            strata_gguf::f32_to_f16(sign * (1e-4 + 3e-4 * rng.unit().abs()))
+        };
+        match ty {
+            GgmlType::Q6K => blk[208..210].copy_from_slice(&finite().to_le_bytes()),
+            _ => {
+                blk[0..2].copy_from_slice(&finite().to_le_bytes());
+                blk[2..4].copy_from_slice(&finite().to_le_bytes());
+            }
+        }
+        out.extend(blk);
+    }
+    out
+}
+
+// covers S19-R075
+// covers S19-R050
+#[test]
+fn kquant_gather_is_bit_exact_against_the_engine_row() {
+    let Some(gpu) = gpu_or_skip("kquant_gather_is_bit_exact_against_the_engine_row") else {
+        return;
+    };
+    let ops = Ops::new(&gpu);
+    let mut rng = Rng::new(0x3D_0001);
+    // two blocks per row, so the block index inside a row is exercised
+    let (vocab, e) = (11usize, 512usize);
+    let usage =
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+    for (kind, ty) in [
+        (EmbedKind::Q4K, GgmlType::Q4K),
+        (EmbedKind::Q5K, GgmlType::Q5K),
+        (EmbedKind::Q6K, GgmlType::Q6K),
+    ] {
+        let table = kquant_table(&mut rng, ty, vocab, e);
+        let dev_table = gpu.upload(&table);
+        for row in [0usize, 5, vocab - 1] {
+            let tok = gpu.upload(&(row as u32).to_le_bytes());
+            let out = gpu.buffer((e * 4) as u64, usage).expect("out");
+            let mut g = Graph::new();
+            g.push(ops.gather(&dev_table, kind, &tok, &out, e as u32));
+            let got = read(&gpu, &g, &out, e);
+            let m = Matrix::new(&table, ty, vocab, e).expect("matrix");
+            let mut want = vec![0f32; e];
+            m.row_into(row, &mut want);
+            let bad = got
+                .iter()
+                .zip(&want)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(
+                bad, 0,
+                "{kind:?} row {row}: {bad} of {e} values differ from Matrix::row_into"
+            );
+        }
+    }
+}
+
 // covers S19-R048
 #[test]
 fn router_input_rounding_is_exact_against_the_cpu_rule() {

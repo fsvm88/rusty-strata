@@ -356,6 +356,66 @@ fn mixtral_tied_q8_head_with_q4k_experts_matches_the_cpu_engine() {
     assert_eq!(s.agree + s.flips, 24);
 }
 
+// covers S19-R050
+// covers S19-R056
+// covers S19-R075
+// covers S19-R078
+#[test]
+fn qwen3moe_q4k_embedding_f32_stream_matches_the_cpu_engine() {
+    let Some(gpu) = gpu_or_skip("qwen3moe_q4k_embedding_f32_stream_matches_the_cpu_engine") else {
+        return;
+    };
+    // the gather is exact, and the layers are F32: the F32 bounds apply (S19-R078 a)
+    let cfg = Cfg {
+        embed: GgmlType::Q4K,
+        ..Cfg::base(Family::Qwen3Moe, 0x3D_0101)
+    };
+    let s = parity(&gpu, &cfg, 24, 1e-3, 1e-3, 0);
+    assert_eq!(s.agree + s.flips, 24);
+}
+
+// covers S19-R051
+// covers S19-R056
+// covers S19-R076
+// covers S19-R077
+// covers S19-R078
+#[test]
+fn qwen3moe_tied_q6k_head_stream_matches_the_cpu_engine() {
+    let Some(gpu) = gpu_or_skip("qwen3moe_tied_q6k_head_stream_matches_the_cpu_engine") else {
+        return;
+    };
+    // a tied Q6_K table is the head (a Q6_K matvec): the quantised bounds apply (S19-R078 b)
+    let cfg = Cfg {
+        tied: true,
+        embed: GgmlType::Q6K,
+        weight: GgmlType::Q4K,
+        ..Cfg::base(Family::Qwen3Moe, 0x3D_0102)
+    };
+    let s = parity(&gpu, &cfg, 24, 2e-2, 5e-2, 2);
+    assert_eq!(s.agree + s.flips, 24);
+}
+
+// covers S19-R051
+// covers S19-R056
+// covers S19-R076
+// covers S19-R077
+// covers S19-R078
+#[test]
+fn qwen3moe_tied_q4k_head_stream_matches_the_cpu_engine() {
+    let Some(gpu) = gpu_or_skip("qwen3moe_tied_q4k_head_stream_matches_the_cpu_engine") else {
+        return;
+    };
+    // a tied Q4_K table is the head (a Q4_K matvec), with Q4_K projections: quantised bounds (S19-R078 c)
+    let cfg = Cfg {
+        tied: true,
+        embed: GgmlType::Q4K,
+        weight: GgmlType::Q4K,
+        ..Cfg::base(Family::Qwen3Moe, 0x3D_0103)
+    };
+    let s = parity(&gpu, &cfg, 24, 2e-2, 5e-2, 2);
+    assert_eq!(s.agree + s.flips, 24);
+}
+
 /// A device-free check of the plan against the file: the plan is in the spec, before any upload (S19-R053).
 // covers S19-R053
 #[test]
@@ -472,10 +532,10 @@ fn unsupported_types_are_typed_errors_naming_the_tensor() {
         },
         "tied head",
     );
-    // an embedding table of a kind without a gather (S19-R050)
+    // an embedding table of a kind without a gather (S19-R050; the K-quants have one, S19-R075)
     check(
         Cfg {
-            embed: GgmlType::Q4K,
+            embed: GgmlType::Iq2S,
             ..Cfg::base(Family::Qwen3Moe, 0x3B_0304)
         },
         "token_embd.weight",

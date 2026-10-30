@@ -38,7 +38,7 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - Working (test-only, not a backend): CPU reference engine for `qwen35moe`, `qwen4exp` (real files), `qwen3moe`, `qwen2moe`,
   `mixtral` (synthetic); server; CLI; AVX2 kernels; `strata-gpu`: spike, G1 dense layer, G2 MoE layer, G2b integer kernels,
   G2c/G3a stack (typed errors, device-loss state, arena, argmax), and G3b: `load_on` and `GpuEngine` (loader in `model.rs`).
-- Not built: residency with a RAM fallback (G3c), prefill, sampling beyond greedy, K-quant and IQ embedding gathers (refused),
+- Not built: residency with a RAM fallback (G3c), prefill, sampling beyond greedy, IQ embedding gathers (refused; Q4_K/Q5_K/Q6_K done, S19-R075..R078),
   HIP backend, expert offload/cache, KV resident window, adaptive expert tier, VRAM elastic reserve, connect apps, server/CLI
   use of the device path (G5), real-file runs (not done, needs the user's go-ahead: VRAM is shared with `strata.service`).
 
