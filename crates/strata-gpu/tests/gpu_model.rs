@@ -809,3 +809,47 @@ fn engine_fixture_mixtral_tied_matches_the_cpu_engine() {
     );
     assert_eq!(s.agree + s.flips, 24);
 }
+
+/// The real qwen3moe dimensions (head_dim 128, 32 query heads over 4 kv heads, expert width 768, 128 experts with 8
+/// used, width 2048), two layers, vocabulary 96. The attention, rope, GQA and top-8-of-128 kernels at the shape of the
+/// real file, on a synthetic file (the real-file check is `real_file.rs`, S19-R079).
+fn real_dims(weight: GgmlType, ne: usize, seed: u64) -> Cfg {
+    Cfg {
+        n_layer: 2,
+        e: 2048,
+        nh: 32,
+        nkv: 4,
+        hd: 128,
+        nff: 768,
+        ne,
+        k: 8,
+        vocab: 96,
+        weight,
+        ..Cfg::base(Family::Qwen3Moe, seed)
+    }
+}
+
+// covers S19-R047
+// covers S19-R056
+#[test]
+fn qwen3moe_real_dims_f32_stream_matches_the_cpu_engine() {
+    let Some(gpu) = gpu_or_skip("qwen3moe_real_dims_f32_stream_matches_the_cpu_engine") else {
+        return;
+    };
+    // F32 layers: the F32 bounds apply (S19-R056)
+    let cfg = real_dims(GgmlType::F32, 16, 0x5A_0102);
+    let s = parity(&gpu, &cfg, 24, 1e-3, 1e-3, 0);
+    assert_eq!(s.agree + s.flips, 24);
+}
+
+// covers S19-R056
+#[test]
+fn qwen3moe_real_dims_q4k_stream_matches_the_cpu_engine() {
+    let Some(gpu) = gpu_or_skip("qwen3moe_real_dims_q4k_stream_matches_the_cpu_engine") else {
+        return;
+    };
+    // Q4_K projections and experts: the quantised bounds apply (S19-R056)
+    let cfg = real_dims(GgmlType::Q4K, 128, 0x5A_0101);
+    let s = parity(&gpu, &cfg, 24, 2e-2, 5e-2, 2);
+    assert_eq!(s.agree + s.flips, 24);
+}

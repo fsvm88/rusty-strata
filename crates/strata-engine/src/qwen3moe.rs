@@ -23,6 +23,27 @@ use crate::ops::rms_norm_weighted;
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "qwen3moe";
 
+/// The values of one layer from [`Qwen3Moe::layer_probe`] (diagnostic).
+#[derive(Clone, Debug, Default)]
+pub struct LayerProbe {
+    /// The attention output plus the layer input (the FFN residual) `[n_embd]`.
+    pub mixed: Vec<f32>,
+    /// The FFN input after RMS norm `[n_embd]`.
+    pub h2: Vec<f32>,
+    /// Router logits `[n_expert]`.
+    pub router_logits: Vec<f32>,
+    /// Router probabilities `[n_expert]` (after the softmax).
+    pub probs: Vec<f32>,
+    /// The selected experts, in selection order.
+    pub ids: Vec<usize>,
+    /// The selected weights (normalised, as the engine does).
+    pub weights: Vec<f32>,
+    /// The layer output `[n_embd]`.
+    pub out: Vec<f32>,
+    /// The attention output before the output projection `[n_head * head_dim]`.
+    pub att: Vec<f32>,
+}
+
 /// Hyperparameters of a `qwen3moe` model (spec S17b, hparams table). The rotated width is always the head width: the
 /// reference asserts `n_rot == head_dim` (S17b-R001).
 #[derive(Debug, Clone, PartialEq)]
@@ -403,6 +424,72 @@ impl<'a> Qwen3Moe<'a> {
             }
         }
         Ok(x)
+    }
+
+    /// Diagnostic (S19-R079 bisect, `doc(hidden)`, not a path): layer `il` at `pos` on `hidden`, with the cache of `st`
+    /// (as [`Self::forward_layers`] does for that layer; it writes the layer's cache at `pos`), and its router decision.
+    /// The router logits and probabilities are the engine's own (`ffn_moe_logits`, `ffn_moe_probs`).
+    ///
+    /// # Errors
+    /// [`ModelError`] when a value is not finite.
+    #[doc(hidden)]
+    pub fn layer_probe(
+        &self,
+        st: &mut SeqState,
+        hidden: &[f32],
+        il: usize,
+        pos: u32,
+    ) -> Result<LayerProbe, ModelError> {
+        let hp = &self.hp;
+        let (e, hd, nh, nkv) = (hp.n_embd, hp.head_dim, hp.n_head, hp.n_head_kv);
+        let layer = &self.layers[il];
+        let mut cur = vec![0f32; e];
+        rms_norm_weighted(hidden, &layer.attn_norm, hp.eps, &mut cur);
+        let (mut qraw, mut kraw, mut vraw) = (
+            vec![0f32; nh * hd],
+            vec![0f32; nkv * hd],
+            vec![0f32; nkv * hd],
+        );
+        layer.q.matvec(&cur, &mut qraw);
+        layer.k.matvec(&cur, &mut kraw);
+        layer.v.matvec(&cur, &mut vraw);
+        let LayerState::Attn(cache) = &mut st.layers[il] else {
+            unreachable!("qwen3moe states hold only attention caches")
+        };
+        let mut att = vec![0f32; nh * hd];
+        self.attend_token(layer, cache, pos, (&qraw, &kraw, &vraw), &mut att);
+        let mut mixed = vec![0f32; e];
+        layer.o.matvec(&att, &mut mixed);
+        for (m, &r) in mixed.iter_mut().zip(hidden) {
+            *m += r;
+        }
+        let mut h2 = vec![0f32; e];
+        rms_norm_weighted(&mixed, &layer.ffn_norm, hp.eps, &mut h2);
+        let mut ffn = vec![0f32; e];
+        let (mut logits, mut probs) = (Vec::new(), Vec::new());
+        let (ids, weights) = moe_forward_routed(
+            &layer.moe,
+            &h2,
+            hp.n_expert_used,
+            &mut ffn,
+            &mut |name, data| match name {
+                "ffn_moe_logits" => logits = data.to_vec(),
+                "ffn_moe_probs" => probs = data.to_vec(),
+                _ => {}
+            },
+        );
+        let out: Vec<f32> = ffn.iter().zip(&mixed).map(|(f, r)| f + r).collect();
+        ensure_finite(&out, il, "layer probe output")?;
+        Ok(LayerProbe {
+            mixed,
+            h2,
+            router_logits: logits,
+            probs,
+            ids,
+            weights,
+            out,
+            att,
+        })
     }
 
     /// The output norm and the output matrix on the residual `hidden` after the last layer: the logits (S19-R061).

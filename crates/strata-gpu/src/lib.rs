@@ -34,7 +34,7 @@ mod stack;
 
 pub use engine::{
     DEFAULT_VRAM_RESERVE, DeviceLoss, DevicePlacement, EngineError, EngineOptions, GpuEngine,
-    HybridEngine, Loaded, Placement, Split, load_on, load_on_traced,
+    HybridEngine, Loaded, Placement, Split, load_on, load_on_traced, load_prefix_traced,
 };
 pub use gdn::GdnStep;
 pub use gpu::{Gpu, GpuError, f32_bytes, free_vram_from};

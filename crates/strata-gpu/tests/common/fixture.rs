@@ -244,6 +244,8 @@ pub fn write(c: &Cfg) -> Vec<u8> {
         (p("attention.head_count"), Value::U32(c.nh as u32)),
         (p("attention.head_count_kv"), Value::U32(c.nkv as u32)),
         (p("attention.key_length"), Value::U32(c.hd as u32)),
+        // the engine's default is `embedding_length / head_count`, which is not `hd` at the real qwen3moe shape
+        (p("attention.value_length"), Value::U32(c.hd as u32)),
         (p("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
         (p("expert_count"), Value::U32(c.ne as u32)),
         (p("expert_used_count"), Value::U32(c.k as u32)),

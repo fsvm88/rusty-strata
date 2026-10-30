@@ -327,22 +327,18 @@ impl Stack {
 
     /// A prefix stack (S19-R062): the first layers of a model with the token embedding gathered on the device, and no
     /// head and no argmax. [`Stack::forward_prefix`] returns the residual of its last layer and its routes, in one
-    /// submission. Traces are not built for a prefix stack.
+    /// submission. With `trace` set, the stage taps are built as for [`Stack::new`]; [`Stack::trace`] then returns the
+    /// layers and the embedding, with empty head fields (test builds, the real-file bisect).
     ///
     /// # Errors
-    /// As [`Stack::new`]; [`GpuError::Unsupported`] when `trace` is set.
+    /// As [`Stack::new`].
     pub fn new_prefix_with_embedding(
         ops: &Ops,
         layers: &[StackLayer],
         embed: &Embedding,
         trace: bool,
     ) -> Result<Self, GpuError> {
-        if trace {
-            return Err(GpuError::Unsupported(
-                "trace taps are not built for a prefix stack (S19-R062)".into(),
-            ));
-        }
-        Self::build(ops, layers, Some(embed), None, false)
+        Self::build(ops, layers, Some(embed), None, trace)
     }
 
     fn build(
@@ -925,11 +921,6 @@ impl Stack {
     /// # Errors
     /// [`GpuError::Unsupported`] on an untraced stack; the readback errors otherwise.
     pub fn trace(&self, gpu: &Gpu) -> Result<StackTrace, GpuError> {
-        let (Some(logits), Some((_, vocab))) = (&self.logits, self.head) else {
-            return Err(GpuError::Unsupported(
-                "a prefix stack has no trace (S19-R062)".into(),
-            ));
-        };
         if self.traces.is_empty() {
             return Err(GpuError::Unsupported(
                 "the stack was built without trace".into(),
@@ -1000,11 +991,18 @@ impl Stack {
             });
         }
         let e = self.layers.first().map_or(0, |l| l.1.n_embd);
+        let (head_in, logits) = match (&self.logits, self.head) {
+            (Some(logits), Some((_, vocab))) => (
+                gpu.download_f32(&self.scratch.h2, e)?,
+                gpu.download_f32(logits, vocab)?,
+            ),
+            _ => (Vec::new(), Vec::new()),
+        };
         Ok(StackTrace {
             x_in: gpu.download_f32(&self.x_in, e)?,
             layers,
-            head_in: gpu.download_f32(&self.scratch.h2, e)?,
-            logits: gpu.download_f32(logits, vocab)?,
+            head_in,
+            logits,
         })
     }
 

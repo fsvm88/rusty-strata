@@ -1,5 +1,11 @@
 # Session state (crash-resume journal)
 
+## S19-R079 investigation (uncommitted, do not commit without review)
+- Cause of the real-file failure: not a device fault; the file is numerically sensitive (CPU alone, 1e-7 input perturbation gives 0.18 logit error via top-8 route changes). Spec: S19 "Cause of the S19-R079 failure". Bound unchanged; S19-R079 still FAILS; criterion is an open user decision (options listed in the spec).
+- Changed: `crates/strata-gpu/src/stack.rs` (prefix stacks may be traced; `trace()` tolerates no head), `src/engine.rs` + `src/lib.rs` (`load_prefix_traced`, doc hidden), `crates/strata-engine/src/qwen3moe.rs` (`LayerProbe`, `layer_probe`, doc hidden), `tests/common/fixture.rs` (`attention.value_length`), `tests/gpu_model.rs` (two real-dims parity tests), new diagnostic `tests/real_bisect.rs` (ignored, not in CI), spec S19 (R062 amended, R079 cause), README and CLAUDE.md state lines.
+- CI: `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings` (exit 0), `cargo test -q --workspace` (exit 0, 713 passed, 40 ignored). Spec coverage S19 74/82.
+- Not done: llama.cpp comparison (no binary built here).
+
 Updated (S19 G5 partial, see the entry below; earlier: S19 G3c step 3: device-loss replay R065, free-VRAM Auto placement R063; see the entry below).
 Committed (see `git log`); the G3b commit is the latest. Session ended at the user's request (goal cleared, machine shut down after the final commit). `scripts/ci.sh` exit 0 with a GPU
 adapter (`ci_final_gpu.log`) and exit 0 with `STRATA_TEST_GPU=0` (`ci_final_nogpu.log`); 591 passed, 0 failed, 26 ignored in

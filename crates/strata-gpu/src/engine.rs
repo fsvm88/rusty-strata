@@ -183,6 +183,31 @@ pub fn load_on_traced(
     })
 }
 
+/// The device prefix of the first `k` layers (S19-R062), traced (test builds): the real-file bisect reads each layer's
+/// stages with [`Stack::trace`], and the prefix's residual is the input the CPU tail takes in [`HybridEngine`]. `k` must
+/// be below the layer count. Not a backend.
+///
+/// # Errors
+/// As [`load_on`]; [`EngineError::WouldExceedBudget`] when the prefix's plan is over the budget.
+#[doc(hidden)]
+pub fn load_prefix_traced(
+    gpu: &Gpu,
+    set: &GgufSet,
+    opts: EngineOptions,
+    k: usize,
+) -> Result<Stack, EngineError> {
+    let spec = Spec::from_set(set)?;
+    spec.check_limits(opts.kv_capacity)?;
+    let plan = spec.plan_prefix(opts.kv_capacity, k);
+    if plan.total() > opts.budget {
+        return Err(EngineError::WouldExceedBudget {
+            need: plan.total(),
+            budget: opts.budget,
+        });
+    }
+    build_device(gpu, &spec, opts.kv_capacity, k, true)
+}
+
 /// A model on the device with greedy decoding (S19-R054, S19-R055). One token is one submission: the input is the token
 /// id, the output is the greedy token.
 pub struct GpuEngine {
