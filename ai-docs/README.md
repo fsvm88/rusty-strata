@@ -42,7 +42,7 @@ Status column is the spec's own status line. Coverage is what `cargo run -q -p x
 | [S12h](specs/S12h-security.md) | Host/Origin/CORS protection | implemented |
 | [S12-test-ledger](specs/S12-test-ledger.md) | Upstream test names grouped by area (input to S12) | reference |
 | [S13](specs/S13-config-and-lifecycle.md) | Config file, run-config, model lifecycle | partial: config crate implemented; lazy load and idle unload implemented; VRAM reserve not done (no GPU backend) |
-| [S14](specs/S14-cli.md) | CLI `strata` | partial: serve, launch, doctor, models list/catalog/pull, connect (print/write/check), config import/env implemented; connect apps omp/pi/Hermes/OpenClaw not done |
+| [S14](specs/S14-cli.md) | CLI `strata` | partial: serve, launch, doctor, models list/catalog/pull, connect (print/write/check) for opencode, claude-code, codex, chat; omp/pi/Hermes/OpenClaw print only (R014; write/check refused, R015: settings format not in upstream); config import/env implemented |
 | [S15](specs/S15-observability.md) | Metrics, logs, telemetry | partial: `/metrics`, request logs (`STRATA_LOG`), hardware telemetry; some counters open |
 | [S16](specs/S16-packs-and-catalog.md) | Model files, packs, catalog, downloads | partial: split sets, digests, completeness check, resumable verified downloads |
 | [S17](specs/S17-multi-architecture.md) | Multi-architecture strategy ("any MoE") | partial: shared blocks pass 1-2 done; attention and linear arms still open (R002) |
@@ -100,7 +100,7 @@ Outside `ai-docs/` but part of the evidence chain:
 - **Reference CPU engine, real files:** `qwen35moe` (Qwen3.6-35B-A3B) matches llama.cpp on the real file (next-token KL 4.6e-3, same top-5, ledger); `qwen4exp` (Swift 1.5 IQ2_XS pack) runs end to end with QSA verified against llama.cpp on the pack. Speed is low: about 0.9 decode tok/s on the Swift pack, because the 68 GB pack does not fit in 62 GB RAM and first-touch paging dominates.
 - **Reference CPU engine, synthetic files only:** `qwen3moe`, `qwen2moe`, `mixtral` match llama.cpp on small synthetic GGUFs (worst logit deviation 1.5e-6, 4.5e-6, 2.1e-6 in f32; Mixtral Q8_0 agrees to 4.8e-7 with 27/27 routing decisions equal). No real file for these three has been loaded.
 - **Server** (`strata-server`, axum): OpenAI Chat, Anthropic Messages (+count_tokens), OpenAI Responses (Codex subset); tool calls; structured output; slot save/restore; `/metrics`; Host/Origin/CORS guard. Verified over a scripted mock engine and by manual runs against the Qwen3.6 model.
-- **CLI** (`strata-cli`): `serve`, `launch` (`--plan`, `--status`, `--stop`), `doctor`, `models list|catalog|pull`, `connect` (print, `--write`, `--check`), `config import/env`.
+- **CLI** (`strata-cli`): `serve`, `launch` (`--plan`, `--status`, `--stop`), `doctor`, `models list|catalog|pull`, `connect` (print, `--write`, `--check`; print only for omp/pi/Hermes/OpenClaw), `config import/env`.
 - **Kernels:** AVX2 integer dot kernels for every integer-kernel type plus the f32 dot, bit-identical to the scalar path (ADR 0007); all 15 S01 types dequantise and multiply within tolerance of an f64 reference.
 - **Tokenizer:** gpt2 BPE with the `qwen35`, `qwen2` and `llama-bpe` pre-tokenizers; SentencePiece (`llama`). Goldens against llama.cpp: real Qwen vocabulary 1704/1704; SPM on a synthetic vocabulary and on llama.cpp's own SPM test vocabulary.
 - **Spike and G1 (not a backend):** `strata-gpu` (optional, wgpu 30 / WGSL, ADR 0009, S19): spike kernels (Q8_0 and IQ2_S matvec, gated delta-net step; worst relative error 1.6e-7 and 6.6e-7 against the CPU path) and the G1 device graph: one dense qwen3moe-style layer in one submission per token, per stage 4.4e-7 against the CPU ops, end to end 1.6e-7 to 2.3e-7 on three shapes and 4.8e-3 on one token of a fourth, where one attention-output quant differs and cascades (S19-R010; flip-aware bound 2e-2). Release timing for one 50 MB layer: 438 us wall per token on the device, 246 us GPU pass, 1141 us on the CPU reference. Benchmarks are ignored tests. No model uses the crate. Tests skip without a Vulkan adapter.
@@ -117,7 +117,7 @@ Outside `ai-docs/` but part of the evidence chain:
 - S10 prefix cache: LRU snapshots in `CpuEngine` (6 snapshots / 1 GiB per loaded model).
 - S12 server: S12g (MCP hub) deliberately not written (ADR 0006); forced `tool_choice` and streamed tool arguments (R012, R013) are done, Anthropic images are not.
 - S13 config: implemented; lazy load and idle unload implemented; VRAM reserve not done (no GPU backend).
-- S14 CLI: connect for apps omp / pi / Hermes / OpenClaw not done (their config formats are unknown: the upstream checkout lacks that code).
+- S14 CLI: connect for omp / pi / Hermes / OpenClaw is print only (R014); `--write` and `--check` are refused (R015) because the upstream checkout does not give their config formats or wire shapes.
 - S17 multi-arch: shared blocks passes 1-2 done; attention and linear arms still open.
 
 **Stub, untested, or unmeasured**
@@ -139,6 +139,6 @@ Outside `ai-docs/` but part of the evidence chain:
 5. GPU backend beyond the spike: model loader and real files (S19 G3b), residency with a RAM fallback (G3c), prefill and sampling on the device, the full-model comparison with the upstream HIP service (S19 G4-G5), and a real driver device-loss test.
 6. MTP: slower than plain decoding on the real pack; acceptance on real text unmeasured.
 7. No real file for `qwen2moe`, `qwen3moe`, `mixtral`, or `llama-bpe` has been loaded and checked.
-8. Connect apps omp / pi / Hermes / OpenClaw: formats unknown.
+8. Connect apps omp / pi / Hermes / OpenClaw: print only; their config file formats and check shapes are unknown upstream, so write and check wait for a source.
 9. Dense `llama` architecture unsupported (refused with a typed error).
 10. SPM open items O7 (streaming leading space), O8 (BOS policy), O9 (equal-length literal order) need decisions; llama-bpe detokenize cleanup (O6) not implemented.

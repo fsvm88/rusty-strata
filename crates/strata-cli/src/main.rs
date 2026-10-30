@@ -987,6 +987,14 @@ fn connect(a: &ConnectArgs) -> Result<(), CliError> {
         return Ok(());
     };
     let app = App::parse(name).map_err(CliError::Usage)?;
+    if app.is_print_only() && (a.write || a.check) {
+        let flag = if a.check { "--check" } else { "--write" };
+        return Err(CliError::Usage(format!(
+            "connect {} {flag} is not implemented: upstream does not say where {} keeps its settings; use plain connect to print",
+            app.name(),
+            app.name()
+        )));
+    }
     let key =
         match (&a.key, &a.key_env) {
             (Some(k), _) => Some(k.clone()),

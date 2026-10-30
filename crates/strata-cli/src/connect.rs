@@ -17,11 +17,28 @@ pub enum App {
     Codex,
     /// Any "OpenAI-compatible" chat app.
     Chat,
+    /// omp (print only: its settings format is not in upstream).
+    Omp,
+    /// pi (print only).
+    Pi,
+    /// Hermes (print only).
+    Hermes,
+    /// OpenClaw (print only).
+    OpenClaw,
 }
 
 impl App {
     /// Every app, in listing order.
-    pub const ALL: &'static [App] = &[App::OpenCode, App::ClaudeCode, App::Codex, App::Chat];
+    pub const ALL: &'static [App] = &[
+        App::OpenCode,
+        App::ClaudeCode,
+        App::Codex,
+        App::Chat,
+        App::Omp,
+        App::Pi,
+        App::Hermes,
+        App::OpenClaw,
+    ];
 
     /// The name used on the command line.
     #[must_use]
@@ -31,7 +48,18 @@ impl App {
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
             Self::Chat => "chat",
+            Self::Omp => "omp",
+            Self::Pi => "pi",
+            Self::Hermes => "hermes",
+            Self::OpenClaw => "openclaw",
         }
+    }
+
+    /// True for apps whose settings format upstream does not give: `connect` only prints for them, and
+    /// `--write` and `--check` are refused (spec S14-R014, S14-R015).
+    #[must_use]
+    pub fn is_print_only(self) -> bool {
+        matches!(self, Self::Omp | Self::Pi | Self::Hermes | Self::OpenClaw)
     }
 
     /// One line saying what the app is.
@@ -42,6 +70,10 @@ impl App {
             Self::ClaudeCode => "Claude Code: environment variables (Anthropic Messages API)",
             Self::Codex => "Codex CLI: provider block for config.toml (Responses API)",
             Self::Chat => "any OpenAI-compatible chat app: base URL and key",
+            Self::Omp => "omp: print only (settings format not in upstream)",
+            Self::Pi => "pi: print only (settings format not in upstream)",
+            Self::Hermes => "Hermes: print only (settings format not in upstream)",
+            Self::OpenClaw => "OpenClaw: print only (settings format not in upstream)",
         }
     }
 
@@ -197,6 +229,24 @@ pub fn render(app: App, t: &Target, show_key: bool) -> Rendered {
                 ],
             }
         }
+        App::Omp | App::Pi | App::Hermes | App::OpenClaw => Rendered {
+            files: vec![],
+            env: vec![
+                ("OPENAI_BASE_URL".into(), format!("{url}/v1")),
+                ("OPENAI_API_KEY".into(), key),
+            ],
+            notes: vec![
+                format!(
+                    "{} keeps its settings in a format upstream Strata does not describe, so no config file is printed.",
+                    app.name()
+                ),
+                format!(
+                    "Enter the base URL and key in the app's OpenAI-compatible provider settings. Model name: {}. Context: {} tokens.",
+                    t.model, t.context
+                ),
+                "The variables above are the usual OpenAI SDK names; whether this app reads them is not verified.".into(),
+            ],
+        },
         App::Chat => Rendered {
             files: vec![],
             env: vec![
@@ -324,6 +374,17 @@ fn tool_params() -> serde_json::Value {
 #[must_use]
 pub fn check(app: App, t: &Target, timeout: std::time::Duration) -> CheckReport {
     let url = t.url.trim_end_matches('/');
+    if app.is_print_only() {
+        return CheckReport {
+            ok: false,
+            checked_server: url.to_owned(),
+            checks: vec![],
+            error: Some(format!(
+                "{} --check is not implemented: no upstream source gives its wire shape",
+                app.name()
+            )),
+        };
+    }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(timeout))
@@ -344,7 +405,7 @@ pub fn check(app: App, t: &Target, timeout: std::time::Duration) -> CheckReport 
                 "tools": [{"type": "function", "name": TOOL, "description": "Weather for a city", "parameters": tool_params()}],
                 "tool_choice": {"type": "function", "name": TOOL}}),
         ),
-        App::OpenCode | App::Chat => (
+        App::OpenCode | App::Chat | App::Omp | App::Pi | App::Hermes | App::OpenClaw => (
             "/v1/chat/completions",
             json!({"model": t.model, "max_tokens": 32, "messages": [{"role": "user", "content": "Say hi."}]}),
             json!({"model": t.model, "max_tokens": 128, "messages": [{"role": "user", "content": "What is the weather in Paris?"}],

@@ -48,6 +48,71 @@ fn every_app_fills_in_address_model_and_context() {
     assert!(App::parse("vim").unwrap_err().contains("opencode"));
 }
 
+// covers S14-R014
+#[test]
+fn print_only_apps_print_address_key_and_context_and_no_file() {
+    assert_eq!(App::parse("OpenClaw").unwrap(), App::OpenClaw);
+    assert_eq!(App::parse("hermes").unwrap(), App::Hermes);
+    assert_eq!(App::parse("pi").unwrap(), App::Pi);
+    assert_eq!(App::parse("omp").unwrap(), App::Omp);
+    let t = target(Some("sk-abcdefgh1234"));
+    for app in [App::Omp, App::Pi, App::Hermes, App::OpenClaw] {
+        assert!(app.is_print_only());
+        let r = render(app, &t, false);
+        assert!(r.files.is_empty(), "{app:?} prints no config file");
+        let env: std::collections::HashMap<_, _> = r.env.iter().cloned().collect();
+        assert_eq!(env["OPENAI_BASE_URL"], "http://127.0.0.1:8080/v1");
+        assert_eq!(env["OPENAI_API_KEY"], "****1234");
+        let notes = r.notes.join(" ");
+        assert!(
+            notes.contains("Qwen3.6") && notes.contains("65536"),
+            "{notes}"
+        );
+        assert!(
+            notes.contains("not verified"),
+            "guesses are marked: {notes}"
+        );
+        let shown = render(app, &t, true);
+        assert!(shown.env.iter().any(|(_, v)| v == "sk-abcdefgh1234"));
+    }
+    assert!(!App::OpenCode.is_print_only() && !App::Chat.is_print_only());
+    // the check is not run for them
+    let r = strata_cli::connect::check(App::Pi, &t, std::time::Duration::from_secs(1));
+    assert!(!r.ok && r.checks.is_empty());
+    assert!(r.error.unwrap().contains("not implemented"));
+}
+
+// covers S14-R015
+#[test]
+fn print_only_apps_refuse_write_and_check_before_touching_anything() {
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        ["connect", "omp", "--write", "--yes"].as_slice(),
+        [
+            "connect",
+            "openclaw",
+            "--check",
+            "--url",
+            "http://127.0.0.1:9",
+        ]
+        .as_slice(),
+    ] {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_strata"))
+            .args(args)
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("not implemented"), "{err}");
+    }
+    assert_eq!(
+        std::fs::read_dir(home.path()).unwrap().count(),
+        0,
+        "nothing written under HOME"
+    );
+}
+
 // covers S14-R009
 #[test]
 fn keys_are_masked_unless_asked() {
@@ -150,7 +215,7 @@ fn check_probes_each_wire_shape_and_reports_failures() {
         model: "m".into(),
         context: 8192,
     };
-    for app in App::ALL {
+    for app in App::ALL.iter().filter(|a| !a.is_print_only()) {
         let r = strata_cli::connect::check(
             *app,
             &t(Some("sk-test-key-1234"), &url),
