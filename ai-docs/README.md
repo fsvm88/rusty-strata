@@ -50,7 +50,7 @@ Status column is the spec's own status line. Coverage is what `cargo run -q -p x
 | [S17c](specs/S17c-qwen2moe.md) | `qwen2moe` | implemented; llama.cpp oracle on a synthetic file; open S17c-U12 (Q8_0 float-order deviation); no real file |
 | [S17d](specs/S17d-mixtral.md) | Mixtral (`llama` with experts) | implemented; llama.cpp oracle on a synthetic file; Q8_0 drift finding closed (ADR 0008); no real file |
 | S18 | Vision input | deferred (not requested; no spec file) |
-| [S19](specs/S19-gpu-backend.md) | GPU backend: device graph, op list, numerics, memory budget, MoE, integer kernels, typed errors, multi-layer graph, model loader and GpuEngine (G3b), G1-G5 | drafted; G1 (dense layer), G2 (MoE layer, R013-R020), G2b (integer kernels for all twelve weight types, R021-R034), G2c (typed errors, device-loss state, shared arena, R035-R040) and G3a (N-layer graph with head and argmax, R041-R046) implemented as test-only harnesses; G3b (loader, GpuEngine, S19-R047..R058) implemented as a test-only harness on synthetic files; G4, G5 not started |
+| [S19](specs/S19-gpu-backend.md) | GPU backend: device graph, op list, numerics, memory budget, MoE, integer kernels, typed errors, multi-layer graph, model loader and GpuEngine (G3b), G1-G5 | drafted; G1 (dense layer), G2 (MoE layer, R013-R020), G2b (integer kernels for all twelve weight types, R021-R034), G2c (typed errors, device-loss state, shared arena, R035-R040) and G3a (N-layer graph with head and argmax, R041-R046) implemented as test-only harnesses; G3b (loader, GpuEngine, S19-R047..R058) implemented as a test-only harness on synthetic files; G4, G5 not started; G3c (residency with a CPU fallback by layer split, S19-R060..R067, ADR 0014) planned as a design only, nothing built |
 
 Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S18) with the same statuses.
 
@@ -69,6 +69,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S18) w
 - [0011](decisions/0011-k-quant-kernels-on-device.md) Integer matvec kernels on the device: `WeightKind` with CPU activation types, device Q8_K and Q8_0 quantisers, `dot4I8Packed` with a sign split, lookup tables as storage buffers; the flip-sweep finding (G2b harness)
 - [0013](decisions/0013-model-loader-and-gpu-engine.md) Model loader and GpuEngine on the device: no new crate, the engine's loaders validate, F16/BF16 router rounding, device embedding gather, budget before upload (G3b harness)
 - [0012](decisions/0012-multi-layer-graph-and-typed-errors.md) Multi-layer device graph: error scopes and a device-loss state, a shared arena, one readback per token with the device argmax, teacher-forced comparison (G2c and G3a harness)
+- [0014](decisions/0014-residency-layer-split-with-cpu-fallback.md) Residency with a CPU fallback by layer split (K device layers, the rest and the head on the CPU), not expert streaming; proposed, G3c design only, nothing built
 
 ## Research (`research/`)
 
