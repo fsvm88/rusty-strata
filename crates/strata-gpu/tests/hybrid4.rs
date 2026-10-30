@@ -1,0 +1,564 @@
+//! G6f-3 tests (spec S19-R094): the qwen4exp hybrid engine, the first `K` layers on the device (`Layer4`) and the rest on
+//! the CPU through the engine's split API, on the synthetic qwen4exp files of `common/qwen4.rs` (S19-R093, S19-R058). The
+//! comparisons are teacher forced against the CPU engine (`Qwen4Exp::forward`) over 12 tokens. Every test with a device
+//! skips with no adapter or with `STRATA_TEST_GPU=0`; the planner and the refusals of `Split` need no adapter.
+mod common;
+
+use common::hybrid::argmax2;
+use common::qwen4::{Cfg4, Kinds4, set_of};
+use common::{gpu_or_skip, rel_err};
+use strata_engine::model4::Qwen4Exp;
+use strata_gguf::GgmlType;
+use strata_gpu::{
+    DevicePlacement, EngineError, EngineOptions, GpuError, Hybrid4Engine, Ops, Plan4, Split,
+};
+
+/// Tokens of every stream.
+const TOKENS: usize = 12;
+/// The first token of every stream.
+const START: u32 = 3;
+/// Logit bound of the hybrid against the CPU engine, relative (norm-wise), per token. It is the smallest of the CPU's
+/// own noise floors of the three configurations (`the_cpu_noise_floor_is_reported`: 2.3e-2 for config C, 3.4e-2 for B,
+/// 4.9e-2 for A): a device split whose rounding moves the logits less than the CPU moves itself under 1e-6 input noise
+/// is as close to the CPU as this fixture allows. The measured errors sit below it (K = 1 and 2 of config A at 1e-5,
+/// the device layers of config B at 4.5e-3, config A at K >= 3 at 1.1e-2). The bound is not a precision claim beyond
+/// that: the fixture's chain is ill-conditioned, so the per-layer tests (S19-R093) carry the tight checks.
+const LOGIT_BOUND: f64 = 2e-2;
+/// The reserve of the placement tests: 1000 bytes, so the arithmetic is visible (the product default is 700 MiB).
+const RESERVE: u64 = 1000;
+
+/// Three configurations of the qwen4exp fixture: the BF16 hyper-connections with the first kinds, the F16 ones with the
+/// second kinds, and the first kinds with the per-layer-embedding block on layer 0 (the host runs it inside `embed`).
+fn configs() -> Vec<(&'static str, Cfg4)> {
+    vec![
+        ("A bf16", Cfg4::base(7, Kinds4::a(), GgmlType::Bf16)),
+        ("B f16", Cfg4::base(11, Kinds4::b(), GgmlType::F16)),
+        (
+            "C bf16 + PLE",
+            Cfg4 {
+                ple_layer: Some(0),
+                ..Cfg4::base(13, Kinds4::a(), GgmlType::Bf16)
+            },
+        ),
+    ]
+}
+
+fn bits(x: &[f32]) -> Vec<u32> {
+    x.iter().map(|v| v.to_bits()).collect()
+}
+
+fn opts(kv: usize) -> EngineOptions {
+    EngineOptions {
+        budget: u64::MAX,
+        kv_capacity: kv,
+    }
+}
+
+/// A probe with a fixed free figure and a list of layer counts whose build fails with `OutOfMemory` (the test seam of
+/// S19-R063; no VRAM is exhausted).
+struct Fake {
+    free: Option<u64>,
+    fail: Vec<usize>,
+}
+
+impl DevicePlacement for Fake {
+    fn free_bytes(&self) -> Option<u64> {
+        self.free
+    }
+
+    fn fail_build(&self, k: usize) -> Option<GpuError> {
+        self.fail.contains(&k).then(|| GpuError::OutOfMemory {
+            context: format!("injected at K={k}"),
+        })
+    }
+}
+
+/// Teacher-forced run of `eng` against the CPU engine over `TOKENS` tokens: the CPU's greedy token is fed next. Every
+/// step's logits are within `bound` (relative) of the CPU's, and a different greedy token is allowed only where the CPU's
+/// margin is inside the flip bound (`2 * rel * scale`, as the corpus tests). Returns the worst relative error, the number
+/// of agreeing and flipped tokens, and the worst flip margin.
+struct Stats {
+    max_rel: f64,
+    agree: usize,
+    flips: usize,
+    max_margin: f32,
+}
+
+fn teacher_forced(
+    label: &str,
+    eng: &mut Hybrid4Engine<'_>,
+    cpu: &Qwen4Exp<'_>,
+    start: u32,
+    bound: f64,
+) -> Stats {
+    let mut st = cpu.new_state();
+    let mut tok = start;
+    let mut s = Stats {
+        max_rel: 0.0,
+        agree: 0,
+        flips: 0,
+        max_margin: 0.0,
+    };
+    for step in 0..TOKENS {
+        let want = cpu.forward(&mut st, tok, None).expect("cpu forward");
+        let (dev_tok, got) = eng
+            .step_logits(tok)
+            .unwrap_or_else(|e| panic!("{label} step {step}: {e}"));
+        assert!(
+            got.iter().all(|v| v.is_finite()),
+            "{label} step {step}: non-finite logits"
+        );
+        let rel = rel_err(&got, &want);
+        s.max_rel = s.max_rel.max(rel);
+        assert!(
+            rel <= bound,
+            "{label} step {step}: logit relative error {rel:.3e} over the bound {bound:.1e}"
+        );
+        let (cpu_tok, top, second) = argmax2(&want);
+        if dev_tok == cpu_tok {
+            s.agree += 1;
+        } else {
+            let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let margin = top - second;
+            let flip_bound = 2.0 * rel as f32 * scale;
+            assert!(
+                margin <= flip_bound,
+                "{label} step {step}: hybrid argmax {dev_tok} vs CPU {cpu_tok}, CPU margin {margin:.3e} is outside the flip bound {flip_bound:.3e}"
+            );
+            s.flips += 1;
+            s.max_margin = s.max_margin.max(margin);
+        }
+        tok = cpu_tok;
+    }
+    s
+}
+
+// covers S19-R094
+#[test]
+fn k_zero_is_the_cpu_engine_bit_for_bit() {
+    let Some(gpu) = gpu_or_skip("k_zero_is_the_cpu_engine_bit_for_bit") else {
+        return;
+    };
+    for (label, cfg) in configs() {
+        let set = set_of(&cfg);
+        let mut eng = Hybrid4Engine::load(&gpu, &set, opts(TOKENS), Split::Layers(0)).expect("k=0");
+        assert_eq!(eng.split_k(), 0, "{label}");
+        assert_eq!(
+            eng.device_plan().total(),
+            0,
+            "{label}: K = 0 holds no device bytes"
+        );
+        assert!(eng.device_lost().is_none());
+        let cpu = Qwen4Exp::load(&set).expect("cpu");
+        let mut st = cpu.new_state();
+        let mut tok = START;
+        for t in 0..TOKENS {
+            let want = cpu.forward(&mut st, tok, None).expect("cpu forward");
+            let (next, got) = eng.step_logits(tok).expect("k=0 step");
+            assert_eq!(
+                bits(&got),
+                bits(&want),
+                "{label} token {t}: K = 0 logits differ"
+            );
+            assert_eq!(next, argmax2(&want).0, "{label} token {t}: greedy token");
+            tok = next;
+        }
+    }
+}
+
+// covers S19-R094
+#[test]
+fn every_split_matches_the_cpu_engine_over_twelve_tokens() {
+    let Some(gpu) = gpu_or_skip("every_split_matches_the_cpu_engine_over_twelve_tokens") else {
+        return;
+    };
+    for (label, cfg) in configs() {
+        let set = set_of(&cfg);
+        let cpu = Qwen4Exp::load(&set).expect("cpu");
+        let n = cfg.n_layer;
+        for k in 0..=n {
+            // a separate engine for each K (varying K is not a run-time change)
+            let mut eng = Hybrid4Engine::load(&gpu, &set, opts(TOKENS), Split::Layers(k))
+                .unwrap_or_else(|e| panic!("{label} K={k}: load: {e}"));
+            assert_eq!(eng.split_k(), k, "{label}: device layers");
+            let s = teacher_forced(
+                &format!("{label} K={k}"),
+                &mut eng,
+                &cpu,
+                START,
+                LOGIT_BOUND,
+            );
+            println!(
+                "hybrid4 {label} K={k} of {n}: {TOKENS} tokens, {} agree, {} flips, worst logit rel err {:.3e} (bound {LOGIT_BOUND:.0e})",
+                s.agree, s.flips, s.max_rel
+            );
+        }
+    }
+}
+
+// covers S19-R094
+#[test]
+fn reset_reuses_the_engine_and_zeroes_the_device_state() {
+    let Some(gpu) = gpu_or_skip("reset_reuses_the_engine_and_zeroes_the_device_state") else {
+        return;
+    };
+    let cfg = Cfg4 {
+        ple_layer: Some(0),
+        ..Cfg4::base(13, Kinds4::a(), GgmlType::Bf16)
+    };
+    let set = set_of(&cfg);
+    let cpu = Qwen4Exp::load(&set).expect("cpu");
+    for k in [2usize, 4] {
+        let mut eng =
+            Hybrid4Engine::load(&gpu, &set, opts(TOKENS), Split::Layers(k)).expect("load");
+        let first = teacher_forced(
+            &format!("reset K={k} first"),
+            &mut eng,
+            &cpu,
+            START,
+            LOGIT_BOUND,
+        );
+        assert_eq!(eng.positions(), TOKENS);
+        eng.reset();
+        assert_eq!(eng.positions(), 0, "K={k}: reset goes back to position 0");
+        assert!(eng.history().is_empty(), "K={k}: the history is cleared");
+        // the second sequence starts from another token: a leaked conv history or recurrent state would show
+        let second = teacher_forced(
+            &format!("reset K={k} second"),
+            &mut eng,
+            &cpu,
+            7,
+            LOGIT_BOUND,
+        );
+        println!(
+            "hybrid4 reset K={k}: first sequence worst rel err {:.3e}, after reset {:.3e}",
+            first.max_rel, second.max_rel
+        );
+    }
+}
+
+// covers S19-R094
+#[test]
+fn refusals_come_before_any_device_buffer() {
+    let Some(gpu) = gpu_or_skip("refusals_come_before_any_device_buffer") else {
+        return;
+    };
+    let cfg = Cfg4::base(7, Kinds4::a(), GgmlType::Bf16);
+    let set = set_of(&cfg);
+    let plan = |k: usize| {
+        Hybrid4Engine::plan_prefix(&set, TOKENS, k)
+            .expect("plan")
+            .total()
+    };
+
+    // the budget: one byte short of the K = 2 plan, and of the whole model under Refuse
+    let before = gpu.created_bytes();
+    let tight = EngineOptions {
+        budget: plan(2) - 1,
+        kv_capacity: TOKENS,
+    };
+    match Hybrid4Engine::load(&gpu, &set, tight, Split::Layers(2)) {
+        Err(EngineError::WouldExceedBudget { need, budget }) => {
+            assert_eq!(need, plan(2));
+            assert_eq!(budget, plan(2) - 1);
+        }
+        other => panic!(
+            "K=2 over budget: want WouldExceedBudget, got {:?}",
+            other.err()
+        ),
+    }
+    let whole = EngineOptions {
+        budget: plan(4) - 1,
+        kv_capacity: TOKENS,
+    };
+    match Hybrid4Engine::load(&gpu, &set, whole, Split::Refuse) {
+        Err(EngineError::WouldExceedBudget { need, .. }) => assert_eq!(need, plan(4)),
+        other => panic!(
+            "Refuse over budget: want WouldExceedBudget, got {:?}",
+            other.err()
+        ),
+    }
+    assert_eq!(
+        gpu.created_bytes(),
+        before,
+        "a refused load creates no device buffer (the pipelines are not built either)"
+    );
+
+    // a split past the model's layers
+    match Hybrid4Engine::load(&gpu, &set, opts(TOKENS), Split::Layers(5)) {
+        Err(EngineError::SplitOutOfRange { k: 5, layers: 4 }) => {}
+        other => panic!("K=5 of 4: want SplitOutOfRange, got {:?}", other.err()),
+    }
+
+    // a context beyond the dense range of the model (the fixture's indexer keeps 64 cells): refused for every K,
+    // including K = 0, so the CPU engine never runs past it
+    let dense = Qwen4Exp::load(&set).expect("cpu").hp.dense_limit;
+    for k in [0usize, 2] {
+        match Hybrid4Engine::load(&gpu, &set, opts(dense + 1), Split::Layers(k)) {
+            Err(EngineError::Load(_)) => {}
+            other => panic!(
+                "K={k} with {} cells: want a load refusal, got {:?}",
+                dense + 1,
+                other.err()
+            ),
+        }
+    }
+    println!(
+        "refusals: budget {} / plan K=2 {}, dense range {dense}",
+        plan(2) - 1,
+        plan(2)
+    );
+}
+
+// covers S19-R094
+#[test]
+fn a_device_loss_mid_stream_continues_on_the_cpu() {
+    if gpu_or_skip("a_device_loss_mid_stream_continues_on_the_cpu").is_none() {
+        return;
+    }
+    let loss_at = 5usize;
+    for (label, cfg) in configs() {
+        let set = set_of(&cfg);
+        let cpu = Qwen4Exp::load(&set).expect("cpu");
+        for k in [1usize, 2, 4] {
+            // a fresh device for each case: a loss destroys the device handle
+            let Some(gpu) = gpu_or_skip("a_device_loss_mid_stream_continues_on_the_cpu") else {
+                return;
+            };
+            let mut eng =
+                Hybrid4Engine::load(&gpu, &set, opts(TOKENS), Split::Layers(k)).expect("load");
+            let mut st = cpu.new_state();
+            let mut tok = START;
+            for step in 0..TOKENS {
+                if step == loss_at {
+                    gpu.destroy();
+                }
+                let want = cpu.forward(&mut st, tok, None).expect("cpu forward");
+                let (next, got) = eng.step_logits(tok).unwrap_or_else(|e| {
+                    panic!("{label} K={k} step {step}: the stream must not fail: {e}")
+                });
+                if step < loss_at {
+                    let rel = rel_err(&got, &want);
+                    assert!(
+                        rel <= LOGIT_BOUND,
+                        "{label} K={k} step {step}: rel err {rel:.3e} before the loss"
+                    );
+                } else {
+                    assert_eq!(
+                        bits(&got),
+                        bits(&want),
+                        "{label} K={k} step {step}: after the loss the logits are the CPU engine's, bit for bit"
+                    );
+                }
+                assert_eq!(
+                    next,
+                    argmax2(&want).0,
+                    "{label} K={k} step {step}: greedy token"
+                );
+                tok = next;
+            }
+            let loss = eng.device_lost().expect("the loss is recorded");
+            assert_eq!(
+                eng.split_k(),
+                0,
+                "{label} K={k}: the engine stays on the CPU"
+            );
+            assert_eq!(
+                loss.at_position(),
+                loss_at,
+                "{label} K={k}: position of the loss"
+            );
+            assert_eq!(loss.replayed(), loss_at, "{label} K={k}: tokens replayed");
+            assert!(
+                loss.reason().contains("Destroyed"),
+                "{label} K={k}: reason {:?}",
+                loss.reason()
+            );
+        }
+    }
+}
+
+// covers S19-R094
+#[test]
+fn auto_picks_k_from_the_plan_and_retries_on_injected_oom() {
+    let Some(gpu) = gpu_or_skip("auto_picks_k_from_the_plan_and_retries_on_injected_oom") else {
+        return;
+    };
+    let cfg = Cfg4::base(7, Kinds4::a(), GgmlType::Bf16);
+    let set = set_of(&cfg);
+    let cpu = Qwen4Exp::load(&set).expect("cpu");
+    let n = cfg.n_layer;
+    let plan = |k: usize| {
+        Hybrid4Engine::plan_prefix(&set, TOKENS, k)
+            .expect("plan")
+            .total()
+    };
+    // (free memory, expected K): the limit is min(budget, free - reserve), so each row checks one arm of it
+    let rows: Vec<(Option<u64>, usize)> = vec![
+        (None, n),
+        (Some(plan(2) + RESERVE), 2),
+        (Some(plan(3) + RESERVE - 1), 2),
+        (Some(plan(1) + RESERVE - 1), 0),
+        (Some(RESERVE / 2), 0),
+    ];
+    for (free, want_k) in rows {
+        let probe = Fake { free, fail: vec![] };
+        let eng = Hybrid4Engine::load_with(&gpu, &set, opts(TOKENS), Split::Auto, &probe, RESERVE)
+            .expect("auto load");
+        assert_eq!(eng.split_k(), want_k, "free {free:?}: K");
+        assert_eq!(eng.placement().free, free, "the free figure is reported");
+        assert_eq!(eng.placement().retries, 0);
+    }
+
+    // an injected OOM at K = 4 and K = 3 retries down to K = 2, and the stream is the hybrid's
+    let probe = Fake {
+        free: None,
+        fail: vec![4, 3],
+    };
+    let mut eng = Hybrid4Engine::load_with(&gpu, &set, opts(TOKENS), Split::Auto, &probe, RESERVE)
+        .expect("auto survives two injected failures");
+    assert_eq!(eng.split_k(), 2, "the first K whose build succeeds");
+    assert_eq!(eng.placement().retries, 2);
+    let s = teacher_forced("auto retry K=2", &mut eng, &cpu, START, LOGIT_BOUND);
+    println!(
+        "auto retry: K=2 of 4 after two injected OOMs, worst logit rel err {:.3e}",
+        s.max_rel
+    );
+
+    // every build refused: the CPU alone, with the retries counted
+    let all = Fake {
+        free: None,
+        fail: vec![1, 2, 3, 4],
+    };
+    let eng = Hybrid4Engine::load_with(&gpu, &set, opts(TOKENS), Split::Auto, &all, RESERVE)
+        .expect("auto");
+    assert_eq!(eng.split_k(), 0);
+    assert_eq!(eng.placement().retries, 4);
+    assert_eq!(eng.device_plan().total(), 0);
+
+    // Refuse and explicit splits do not retry: the out-of-memory error is returned
+    let oom = Fake {
+        free: None,
+        fail: vec![4],
+    };
+    match Hybrid4Engine::load_with(&gpu, &set, opts(TOKENS), Split::Refuse, &oom, RESERVE) {
+        Err(EngineError::Gpu(GpuError::OutOfMemory { .. })) => {}
+        other => panic!(
+            "Refuse: want the OutOfMemory of the build, got {:?}",
+            other.err()
+        ),
+    }
+}
+
+// covers S19-R094
+#[test]
+fn the_plan_is_at_least_the_device_allocation() {
+    let Some(gpu) = gpu_or_skip("the_plan_is_at_least_the_device_allocation") else {
+        return;
+    };
+    for (label, cfg) in configs() {
+        let set = set_of(&cfg);
+        // the pipelines are not part of the plan (they are the same for every K); measure them on their own
+        let before = gpu.created_bytes();
+        let _ops = Ops::new(&gpu);
+        let ops_bytes = gpu.created_bytes() - before;
+        drop(_ops);
+        for k in 0..=cfg.n_layer {
+            let plan: Plan4 = Hybrid4Engine::plan_prefix(&set, TOKENS, k).expect("plan");
+            let before = gpu.created_bytes();
+            let eng =
+                Hybrid4Engine::load(&gpu, &set, opts(TOKENS), Split::Layers(k)).expect("load");
+            let made = gpu.created_bytes() - before;
+            let built = made.saturating_sub(if k == 0 { 0 } else { ops_bytes });
+            println!(
+                "plan {label} K={k}: plan {} bytes (weights {}, kv {}, state {}, arena {}, per layer {}), device allocation {built} bytes, margin {}",
+                plan.total(),
+                plan.weights,
+                plan.kv,
+                plan.state,
+                plan.arena,
+                plan.per_layer,
+                plan.total() as i128 - built as i128
+            );
+            assert!(
+                built <= plan.total(),
+                "{label} K={k}: the device allocation {built} is over the plan {}",
+                plan.total()
+            );
+            drop(eng);
+        }
+    }
+}
+
+// covers S19-R094
+#[test]
+fn the_cpu_tail_holds_no_rows_for_the_device_layers() {
+    let Some(gpu) = gpu_or_skip("the_cpu_tail_holds_no_rows_for_the_device_layers") else {
+        return;
+    };
+    let cfg = Cfg4::base(7, Kinds4::a(), GgmlType::Bf16);
+    let set = set_of(&cfg);
+    let mut sizes = Vec::new();
+    for k in 0..=cfg.n_layer {
+        let eng = Hybrid4Engine::load(&gpu, &set, opts(TOKENS), Split::Layers(k)).expect("load");
+        sizes.push(eng.tail_bytes());
+    }
+    println!("CPU tail state bytes for K = 0..=N: {sizes:?}");
+    for w in sizes.windows(2) {
+        assert!(
+            w[1] <= w[0],
+            "more device layers, more CPU state: {sizes:?}"
+        );
+    }
+    assert!(
+        sizes[4] < sizes[0],
+        "the device layers take their state off the CPU: {sizes:?}"
+    );
+}
+
+/// The CPU engine's own sensitivity to rounding-sized noise (no device): the same teacher-forced stream run twice, once
+/// clean and once with each token's embedding stream multiplied by `1 +- NOISE` (alternating values), the state of each
+/// chain carried on its own. The worst per-step logit error of the perturbed chain is the noise floor a device split is
+/// measured against: a split whose rounding is of this size cannot be closer to the CPU than this (S19-R094).
+const NOISE: f32 = 1e-6;
+
+fn cpu_noise_floor(cpu: &Qwen4Exp<'_>) -> Vec<f64> {
+    let (mut clean, mut noisy) = (cpu.new_state(), cpu.new_state());
+    let mut tok = START;
+    let mut per_step = Vec::with_capacity(TOKENS);
+    for _ in 0..TOKENS {
+        let mut a = cpu.embed(&mut clean, tok, None).expect("embed");
+        let want = {
+            cpu.forward_layers(&mut clean, &mut a, 0..cpu.hp.n_layer, tok, None)
+                .expect("layers");
+            cpu.head(&a, None).expect("head")
+        };
+        cpu.advance(&mut clean, tok);
+        let mut b = cpu.embed(&mut noisy, tok, None).expect("embed");
+        for (i, v) in b.iter_mut().enumerate() {
+            *v *= 1.0 + if i % 2 == 0 { NOISE } else { -NOISE };
+        }
+        cpu.forward_layers(&mut noisy, &mut b, 0..cpu.hp.n_layer, tok, None)
+            .expect("layers");
+        let got = cpu.head(&b, None).expect("head");
+        cpu.advance(&mut noisy, tok);
+        per_step.push(rel_err(&got, &want));
+        tok = argmax2(&want).0;
+    }
+    per_step
+}
+
+// covers S19-R094
+#[test]
+fn the_cpu_noise_floor_is_reported() {
+    for (label, cfg) in configs() {
+        let set = set_of(&cfg);
+        let cpu = Qwen4Exp::load(&set).expect("cpu");
+        let floor = cpu_noise_floor(&cpu);
+        let worst = floor.iter().fold(0f64, |m, v| m.max(*v));
+        let steps: Vec<String> = floor.iter().map(|v| format!("{v:.1e}")).collect();
+        println!(
+            "CPU noise floor {label} (per-token 1e-6 input noise): worst logit rel err {worst:.3e}, per step {steps:?}"
+        );
+    }
+}

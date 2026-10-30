@@ -1,0 +1,572 @@
+//! `Hybrid4Engine`: a qwen4exp model split between the device and the CPU (spec S19-R094, G6f-3). The first `K` layers run
+//! on the device ([`Layer4`], one graph submission per token); layers `K..N` and the output head run on the CPU through
+//! the engine's split API (`embed`, `forward_layers`, `head`, `advance`, S19-R087), which is bit-identical to `forward`.
+//!
+//! Per token: the host `embed` (the token embedding, and layer 0's per-layer-embedding block) gives the `H * E` stream,
+//! the stream is uploaded, the device layers `0..K` run in one submission and the stream is read back, the CPU runs
+//! `K..N`, then the head, then `advance`. `K = 0` never touches the device. The head and the embedding stay on the CPU
+//! for every `K`: the device has no head for qwen4exp, so `K` is at most `N` and `K = N` still ends in the CPU head.
+//!
+//! The device layers own their state (conv history, recurrent state, KV cache); the CPU tail holds the sequence state of
+//! its own layers only (the entries of layers `0..K` are empty placeholders). A device loss (`GpuError::DeviceLost`) is
+//! replayed into a fresh CPU state of all `N` layers and the sequence goes on with `K = 0` (S19-R065, D9, D10).
+//!
+//! Test-only, like [`HybridEngine`](crate::HybridEngine): nothing is wired into the server or the CLI (S19-R058).
+
+use strata_engine::attention::{KvCache, KvFormat};
+use strata_engine::model::{LayerState, ModelError};
+use strata_engine::model4::{Hp4, Qwen4Exp, SeqState4};
+use strata_gguf::{GgmlType, GgufSet};
+
+use crate::engine::{
+    DEFAULT_VRAM_RESERVE, DeviceLoss, DevicePlacement, EngineError, EngineOptions, Placement, Split,
+};
+use crate::gpu::{Gpu, GpuError, f32_bytes};
+use crate::graph::Graph;
+use crate::layer4::{Layer4, Layer4Error, load_layer4, moe_shape};
+use crate::model::LoadError;
+use crate::moe_block::MoeBlockScratch;
+use crate::ops::Ops;
+use crate::scratch::Scratch;
+
+/// Device bytes of a qwen4exp device prefix (S19-R094): the sibling of [`crate::MemoryPlan`], with the delta-net and
+/// attention state of the layers split out. The device has no embedding and no head in this plan (both stay on the CPU).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Plan4 {
+    /// Weight payloads of the device layers as uploaded (quantised bytes, and 4 bytes per value of the 16-bit tensors
+    /// that are held as f32), with the upload padding.
+    pub weights: u64,
+    /// Attention KV caches of the device layers (f32, at the planned capacity).
+    pub kv: u64,
+    /// Delta-net state of the device layers: the conv history and the recurrent state.
+    pub state: u64,
+    /// The shared MoE arena (one per prefix, S19-R039).
+    pub arena: u64,
+    /// Per-layer intermediates, the stream and its readback buffers, and the routing buffers.
+    pub per_layer: u64,
+}
+
+impl Plan4 {
+    /// The total the device prefix will hold.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.weights + self.kv + self.state + self.arena + self.per_layer
+    }
+}
+
+/// Upload padding of a weight tensor (`Gpu::upload`: up to 3 bytes of rounding and 8 trailing bytes).
+const UPLOAD_PAD: u64 = 12;
+/// Parameter buffers created with a layer (the uniforms of the hyper-connection and attention blocks, 16 bytes each,
+/// allowed at a generous 1 KiB per layer).
+const UNIFORM_ALLOWANCE: u64 = 1024;
+
+/// Bytes of the activation pair of one `n`-value input (`QuantPair::new`): Q8_0 and Q8_K values and their scales.
+fn pair_bytes(n: u64) -> u64 {
+    let n = n.max(4);
+    2 * n + 4 * n.div_ceil(32) + 4 * n.div_ceil(256)
+}
+
+/// Whether `load_layer4` refuses layer `il` at `kv` cells: a PLE block on a layer other than 0 (the host runs layer 0's),
+/// or a sparse layer whose dense range is smaller than `kv`. Mirrors the refusals of `load_layer4` (S19-R093).
+fn refuses(hp: &Hp4, il: usize, kv: usize) -> bool {
+    if hp.ple.as_ref().is_some_and(|p| p.layer == il) && il != 0 {
+        return true;
+    }
+    let ratio = hp.ratios.get(il).copied().unwrap_or(0);
+    match hp.index {
+        Some((_, _, top_k)) if ratio > 0 => kv > top_k + ratio - 1,
+        _ => false,
+    }
+}
+
+/// The leading layers the device can take at `kv` cells: the first refused layer ends the prefix (S19-R094).
+fn device_limit(hp: &Hp4, kv: usize) -> usize {
+    (0..hp.n_layer)
+        .find(|&il| refuses(hp, il, kv))
+        .unwrap_or(hp.n_layer)
+}
+
+/// The device plan of the first `k` layers at `kv` cells (S19-R094). `k = 0` holds nothing. The weights are the tensor
+/// payloads of each layer's `blk.<il>.` tensors (an upper bound: a PLE tensor on layer 0 is counted though the host
+/// reads it). Every term is host arithmetic; the buffers of [`build_device`] are the ones counted here.
+fn plan_of(set: &GgufSet, hp: &Hp4, kv: usize, k: usize) -> Plan4 {
+    let mut p = Plan4::default();
+    if k == 0 {
+        return p;
+    }
+    let (e, hc, r) = (hp.n_embd as u64, hp.hc as u64, hp.hc_rank as u64);
+    let he = hc * e;
+    let kused = hp.n_expert_used as u64;
+    for il in 0..k {
+        let prefix = format!("blk.{il}.");
+        // the per-layer-embedding tensors (`blk.<il>.ple_*`) are read on the host, never uploaded
+        for name in set
+            .tensor_names()
+            .filter(|n| n.starts_with(&prefix) && !n.starts_with(&format!("{prefix}ple_")))
+        {
+            if let (Some(info), Ok(data)) = (set.tensor_info(name), set.tensor_data(name)) {
+                let bytes = match info.ty {
+                    GgmlType::Bf16 | GgmlType::F16 => 4 * info.n_elements(),
+                    _ => data.len() as u64,
+                };
+                p.weights += bytes + UPLOAD_PAD;
+            }
+        }
+        // two hyper-connection reads (xn and gate: he each; xr: max(he, r); lo: r), the four stream buffers, the
+        // inject buffers, the MoE ids and weights, and the uniforms
+        p.per_layer += 2 * 4 * (2 * he + he.max(r) + r)
+            + 4 * 4 * e
+            + 2 * 4 * hc
+            + 2 * 4 * kused
+            + UNIFORM_ALLOWANCE;
+        if hp.recurrent[il] {
+            let sh = hp.linear;
+            let (cd, vd, nv) = (
+                sh.conv_dim() as u64,
+                sh.value_dim() as u64,
+                sh.n_v_heads as u64,
+            );
+            let hd = sh.head_dim as u64;
+            let kern = sh.conv_kernel as u64;
+            p.state += 4 * ((kern - 1) * cd + nv * hd * hd);
+            p.per_layer += pair_bytes(e) + pair_bytes(vd) + 4 * (e + 2 * cd + 3 * vd + 4 * nv);
+        } else {
+            let (nh, nkv, hd) = (hp.n_head as u64, hp.n_head_kv as u64, hp.head_dim as u64);
+            let (qdim, kvdim, kv) = (nh * hd, nkv * hd, kv as u64);
+            // KV cache: keys and values, f32, at the planned capacity
+            p.kv += 2 * 4 * kv * kvdim;
+            // per-token vectors: rope table, query (2 * qdim with the gate), key, value, and the normed and rotated
+            // query, key and gate; the score scratch of `nh` heads by `kv` cells
+            p.per_layer += pair_bytes(e)
+                + pair_bytes(qdim)
+                + 4 * (hp.n_rot as u64 + 7 * qdim + 3 * kvdim + nh * kv);
+        }
+    }
+    p.arena = Scratch::planned_bytes(moe_shape(hp).scratch_dims());
+    p.per_layer += 2 * 4 * he; // the stream and its staging buffer
+    p
+}
+
+/// Maps a layer build error: device errors keep their type (so an out-of-memory build is retried under `Auto`, D12);
+/// the refusals name the tensor or the layer.
+fn map_layer(e: Layer4Error) -> EngineError {
+    match e {
+        Layer4Error::Gpu(g) => EngineError::from(g),
+        Layer4Error::Unsupported(m) => EngineError::Load(LoadError::Unsupported(m)),
+        Layer4Error::Tensor(m) | Layer4Error::Format(m) => EngineError::Load(LoadError::Gguf(m)),
+    }
+}
+
+/// The device side of an engine with `K > 0`: the operations (pipelines, one per engine), the layers, the shared MoE
+/// arena, the stream buffer the layers update in place, and its readback buffer.
+struct Device4<'a> {
+    ops: Ops<'a>,
+    layers: Vec<Layer4>,
+    scratch: MoeBlockScratch,
+    stream: wgpu::Buffer,
+    staging: wgpu::Buffer,
+}
+
+/// Builds the device layers `0..k` at `kv` cells, then the stream buffers (S19-R094).
+fn build_device<'a>(
+    gpu: &'a Gpu,
+    set: &GgufSet,
+    model: &Qwen4Exp<'_>,
+    kv: usize,
+    k: usize,
+) -> Result<Device4<'a>, EngineError> {
+    let ops = Ops::new(gpu);
+    let mut layers = Vec::with_capacity(k);
+    for il in 0..k {
+        layers.push(load_layer4(&ops, set, model, il, kv).map_err(map_layer)?);
+    }
+    let scratch = Layer4::scratch(&ops, &model.hp).map_err(map_layer)?;
+    let bytes = 4 * (model.hp.hc * model.hp.n_embd) as u64;
+    let stream = ops.buf_zero(bytes);
+    let staging = gpu.staging(bytes);
+    Ok(Device4 {
+        ops,
+        layers,
+        scratch,
+        stream,
+        staging,
+    })
+}
+
+/// The CPU sequence state for layers `K..N`: a fresh state of all `N` layers, with the entries of layers `0..K` replaced
+/// by empty placeholders (no KV rows, no conv or recurrent state; the device holds those). PLE history and position are
+/// kept (the embedding and layer 0's block run on the CPU).
+fn fresh_tail(model: &Qwen4Exp<'_>, k: usize) -> SeqState4 {
+    let mut st = model.new_state();
+    for l in st.layers.iter_mut().take(k) {
+        *l = LayerState::Attn(KvCache::new(KvFormat::F32));
+    }
+    st
+}
+
+/// The rule of `Split` on the planner: the device layer count for `split` (S19-R063, D4). `k_max` is the prefix the
+/// device can take at all (S19-R094); `plan(k)` is the plan total of `k` layers; `limit` is the budget or the free-memory
+/// limit. `Refuse` and explicit splits are refused, never reduced.
+fn resolve(
+    n: usize,
+    k_max: usize,
+    kv: usize,
+    limit: u64,
+    split: Split,
+    plan: impl Fn(usize) -> u64,
+) -> Result<usize, EngineError> {
+    let not_on_device = |layer: usize| {
+        EngineError::Load(LoadError::Unsupported(format!(
+            "layer {layer} cannot run on the device at {kv} cells (a per-layer block, or a sparse layer past its dense range)"
+        )))
+    };
+    match split {
+        Split::Refuse => {
+            if k_max < n {
+                return Err(not_on_device(k_max));
+            }
+            let need = plan(n);
+            if need > limit {
+                return Err(EngineError::WouldExceedBudget {
+                    need,
+                    budget: limit,
+                });
+            }
+            Ok(n)
+        }
+        // the plan is monotone in K, so the largest prefix that fits is the first from the top that fits
+        Split::Auto => Ok((0..=k_max).rev().find(|&k| plan(k) <= limit).unwrap_or(0)),
+        Split::Layers(k) => {
+            if k > n {
+                return Err(EngineError::SplitOutOfRange { k, layers: n });
+            }
+            if k > k_max {
+                return Err(not_on_device(k_max));
+            }
+            let need = plan(k);
+            if need > limit {
+                return Err(EngineError::WouldExceedBudget {
+                    need,
+                    budget: limit,
+                });
+            }
+            Ok(k)
+        }
+    }
+}
+
+/// What a load chose and what it holds (S19-R094): the engine's [`Placement`] and the plan of the chosen `K`.
+/// A qwen4exp model split between the device (layers `0..K`) and the CPU (layers `K..N` and the head), with greedy
+/// decoding. Test-only (S19-R058).
+pub struct Hybrid4Engine<'a> {
+    model: Qwen4Exp<'a>,
+    tail: SeqState4,
+    device: Option<Device4<'a>>,
+    n: usize,
+    k: usize,
+    vocab: usize,
+    kv_capacity: usize,
+    n_stream: usize,
+    pos: usize,
+    plan: Plan4,
+    failed: bool,
+    /// The tokens of this sequence, in order, after each successful step (its length is `pos`).
+    history: Vec<u32>,
+    placement: Placement,
+    device_lost: Option<DeviceLoss>,
+}
+
+impl<'a> Hybrid4Engine<'a> {
+    /// The device plan of the first `k` layers of `set` at `kv` cells, without loading anything onto the device
+    /// (S19-R094). `k` must be at most the layer count.
+    ///
+    /// # Errors
+    /// [`EngineError::Load`] when the engine cannot read the file.
+    pub fn plan_prefix(set: &GgufSet, kv: usize, k: usize) -> Result<Plan4, EngineError> {
+        let model = Qwen4Exp::load(set).map_err(|e| EngineError::Load(LoadError::Model(e)))?;
+        Ok(plan_of(set, &model.hp, kv, k))
+    }
+
+    /// Loads `set` with `split` device layers (S19-R094). The free memory is read from the device with the default
+    /// reserve (D11); see [`Hybrid4Engine::load_with`].
+    ///
+    /// # Errors
+    /// [`EngineError::Load`], [`EngineError::WouldExceedBudget`], [`EngineError::SplitOutOfRange`], or a device error.
+    pub fn load(
+        gpu: &'a Gpu,
+        set: &'a GgufSet,
+        opts: EngineOptions,
+        split: Split,
+    ) -> Result<Self, EngineError> {
+        Self::load_with(gpu, set, opts, split, gpu, DEFAULT_VRAM_RESERVE)
+    }
+
+    /// As [`Hybrid4Engine::load`], with the device placement given (S19-R063, D12): `probe` supplies the free memory and
+    /// the test seam, and `reserve` is kept free from the `Auto` limit. Under [`Split::Auto`] the limit is
+    /// `min(budget, free - reserve)`, and a device build that fails with `OutOfMemory` is retried with `K - 1` down to 0.
+    ///
+    /// # Errors
+    /// [`EngineError::Load`] (a refused context, a layer the device cannot take, a model the loader refuses),
+    /// [`EngineError::WouldExceedBudget`], [`EngineError::SplitOutOfRange`], or a device error. The refusals come before
+    /// any device buffer exists.
+    pub fn load_with(
+        gpu: &'a Gpu,
+        set: &'a GgufSet,
+        opts: EngineOptions,
+        split: Split,
+        probe: &dyn DevicePlacement,
+        reserve: u64,
+    ) -> Result<Self, EngineError> {
+        let model = Qwen4Exp::load(set).map_err(|e| EngineError::Load(LoadError::Model(e)))?;
+        let hp = &model.hp;
+        let (n, kv) = (hp.n_layer, opts.kv_capacity);
+        if kv == 0 || kv > hp.dense_limit {
+            return Err(EngineError::Load(LoadError::Model(
+                ModelError::Unsupported(format!(
+                    "a KV capacity of {kv} cells is outside the dense range 1..={} of the model (S19-R094)",
+                    hp.dense_limit
+                )),
+            )));
+        }
+        let k_max = device_limit(hp, kv);
+        let free = probe.free_bytes();
+        let limit = match (split, free) {
+            (Split::Auto, Some(f)) => opts.budget.min(f.saturating_sub(reserve)),
+            _ => opts.budget,
+        };
+        let mut k = resolve(n, k_max, kv, limit, split, |k| {
+            plan_of(set, hp, kv, k).total()
+        })?;
+        let mut retries = 0usize;
+        let mut device = None;
+        while k > 0 {
+            let built = match probe.fail_build(k) {
+                Some(e) => Err(EngineError::Gpu(e)),
+                None => build_device(gpu, set, &model, kv, k),
+            };
+            match built {
+                Ok(d) => {
+                    device = Some(d);
+                    break;
+                }
+                Err(EngineError::Gpu(GpuError::OutOfMemory { .. })) if split == Split::Auto => {
+                    k -= 1;
+                    retries += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let plan = plan_of(set, hp, kv, k);
+        let tail = fresh_tail(&model, k);
+        Ok(Self {
+            tail,
+            device,
+            n,
+            k,
+            vocab: hp.n_vocab,
+            kv_capacity: kv,
+            n_stream: hp.hc * hp.n_embd,
+            pos: 0,
+            plan,
+            failed: false,
+            history: Vec::with_capacity(kv),
+            placement: Placement {
+                k,
+                free,
+                limit,
+                reserve,
+                retries,
+            },
+            device_lost: None,
+            model,
+        })
+    }
+
+    /// Vocabulary size.
+    #[must_use]
+    pub fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    /// Layers of the model (`N`).
+    #[must_use]
+    pub fn layers(&self) -> usize {
+        self.n
+    }
+
+    /// Layers on the device (`K`); `0` after a device loss (D10).
+    #[must_use]
+    pub fn split_k(&self) -> usize {
+        self.k
+    }
+
+    /// What the load chose: `K`, the free memory read, the limit, the reserve and the retries (S19-R063).
+    #[must_use]
+    pub fn placement(&self) -> Placement {
+        self.placement
+    }
+
+    /// The device loss this engine handled (S19-R065), or `None`. Kept across [`Hybrid4Engine::reset`].
+    #[must_use]
+    pub fn device_lost(&self) -> Option<&DeviceLoss> {
+        self.device_lost.as_ref()
+    }
+
+    /// The device plan of this split (S19-R094); zero when `K = 0`.
+    #[must_use]
+    pub fn device_plan(&self) -> Plan4 {
+        self.plan
+    }
+
+    /// Heap bytes of the CPU sequence state (the layers `K..N` and the PLE history). Layers `0..K` hold no rows.
+    #[must_use]
+    pub fn tail_bytes(&self) -> usize {
+        self.tail.bytes()
+    }
+
+    /// Tokens processed since the last [`Hybrid4Engine::reset`] (the next position).
+    #[must_use]
+    pub fn positions(&self) -> usize {
+        self.pos
+    }
+
+    /// The tokens of this sequence, in order.
+    #[must_use]
+    pub fn history(&self) -> &[u32] {
+        &self.history
+    }
+
+    /// Starts a new sequence (S19-R094): both sides go back to position 0. The device layers zero their conv history,
+    /// recurrent state and KV rows ([`Layer4::reset`]), and the CPU state is fresh.
+    pub fn reset(&mut self) {
+        self.pos = 0;
+        self.failed = false;
+        self.history.clear();
+        if let Some(d) = &self.device {
+            for l in &d.layers {
+                l.reset(&d.ops);
+            }
+        }
+        self.tail = fresh_tail(&self.model, self.k);
+    }
+
+    /// Runs one token and returns the greedy next token and its logits (S19-R094). The refusals (token, context) come
+    /// before any state changes. A device loss is not an error for the caller: the tokens so far are replayed on the
+    /// CPU into all `N` layers, the device is dropped, and this token runs on the CPU (S19-R065, D9, D10).
+    ///
+    /// # Errors
+    /// [`EngineError::TokenOutOfRange`] and [`EngineError::ContextFull`] (nothing is written); the device and CPU errors.
+    /// An error inside the run (other than a loss) leaves the sequence failed: [`EngineError::SequenceFailed`] until a
+    /// reset (D7).
+    pub fn step_logits(&mut self, token: u32) -> Result<(u32, Vec<f32>), EngineError> {
+        if self.failed {
+            return Err(EngineError::SequenceFailed);
+        }
+        if token as usize >= self.vocab {
+            return Err(EngineError::TokenOutOfRange {
+                token,
+                vocab: self.vocab,
+            });
+        }
+        if self.pos >= self.kv_capacity {
+            return Err(EngineError::ContextFull {
+                pos: self.pos,
+                max: self.kv_capacity,
+            });
+        }
+        let r = match self.run(token) {
+            Err(EngineError::Gpu(GpuError::DeviceLost { reason })) if self.device.is_some() => {
+                // the device work of this token did not reach the CPU, so the CPU side is still at `pos`
+                match self.fall_back(reason) {
+                    Ok(()) => self.run(token),
+                    Err(e) => Err(e),
+                }
+            }
+            other => other,
+        };
+        match r {
+            Ok((next, logits)) => {
+                self.history.push(token);
+                Ok((next, logits))
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// Replays the history into a fresh CPU state of all `N` layers (`embed`, `forward_layers(0..N)`, `advance` per
+    /// stored token, as `forward` does, S19-R087), drops the device, and sets `K = 0` (D9, D10).
+    fn fall_back(&mut self, reason: String) -> Result<(), EngineError> {
+        self.device = None;
+        let mut st = self.model.new_state();
+        for &t in &self.history {
+            let mut x = self
+                .model
+                .embed(&mut st, t, None)
+                .map_err(EngineError::Cpu)?;
+            self.model
+                .forward_layers(&mut st, &mut x, 0..self.n, t, None)
+                .map_err(EngineError::Cpu)?;
+            self.model.advance(&mut st, t);
+        }
+        self.device_lost = Some(DeviceLoss::new(reason, self.pos, self.history.len()));
+        self.tail = st;
+        self.k = 0;
+        Ok(())
+    }
+
+    /// One token: the host embedding, the device layers `0..K` (one submission, one readback), the CPU layers `K..N`,
+    /// the head, and `advance`.
+    fn run(&mut self, token: u32) -> Result<(u32, Vec<f32>), EngineError> {
+        let mut x = self
+            .model
+            .embed(&mut self.tail, token, None)
+            .map_err(EngineError::Cpu)?;
+        if let Some(d) = &self.device {
+            x = device_token(d, &x, self.tail.pos as usize, self.n_stream)?;
+        }
+        self.model
+            .forward_layers(&mut self.tail, &mut x, self.k..self.n, token, None)
+            .map_err(EngineError::Cpu)?;
+        let logits = self.model.head(&x, None).map_err(EngineError::Cpu)?;
+        self.model.advance(&mut self.tail, token);
+        self.pos += 1;
+        Ok((greedy(&logits), logits))
+    }
+}
+
+/// The device layers `0..K` on the stream `x` at position `pos`: the stream is written, every layer is pushed into one
+/// graph, the graph runs once, and the stream is read back (S19-R094). The positions are written at push time, so the
+/// graph runs before the next push.
+fn device_token(
+    d: &Device4<'_>,
+    x: &[f32],
+    pos: usize,
+    n_stream: usize,
+) -> Result<Vec<f32>, EngineError> {
+    let gpu = d.ops.gpu();
+    gpu.check().map_err(EngineError::from)?;
+    gpu.write(&d.stream, &f32_bytes(x));
+    let mut g = Graph::new();
+    for l in &d.layers {
+        l.push(&d.ops, &mut g, &d.scratch, &d.stream, pos)
+            .map_err(EngineError::from)?;
+    }
+    g.execute(gpu, Some((&d.stream, &d.staging, 4 * n_stream as u64)))
+        .map_err(EngineError::from)?;
+    gpu.map_read_f32(&d.staging, n_stream)
+        .map_err(EngineError::from)
+}
+
+/// The greedy token: the lowest index among the largest logits (as `strata_engine::sampler`).
+fn greedy(x: &[f32]) -> u32 {
+    let mut best = 0usize;
+    for (i, &v) in x.iter().enumerate() {
+        if v > x[best] {
+            best = i;
+        }
+    }
+    best as u32
+}

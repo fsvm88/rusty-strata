@@ -442,6 +442,15 @@ pub struct DeviceLoss {
 }
 
 impl DeviceLoss {
+    /// The record of a loss handled by a hybrid engine (S19-R065); shared by the qwen3moe and qwen4exp hybrids.
+    pub(crate) fn new(reason: String, at_position: usize, replayed: usize) -> Self {
+        Self {
+            reason,
+            at_position,
+            replayed,
+        }
+    }
+
     /// The reason the device reported (for a forced loss, `Destroyed: Gpu::destroy`).
     #[must_use]
     pub fn reason(&self) -> &str {

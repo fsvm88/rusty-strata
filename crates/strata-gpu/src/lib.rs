@@ -26,6 +26,7 @@
 mod attn;
 mod delta;
 mod engine;
+mod engine4;
 mod gattn;
 mod gdn;
 mod gpu;
@@ -47,6 +48,7 @@ pub use engine::{
     DEFAULT_VRAM_RESERVE, DeviceLoss, DevicePlacement, EngineError, EngineOptions, GpuEngine,
     HybridEngine, Loaded, Placement, Split, load_on, load_on_traced, load_prefix_traced,
 };
+pub use engine4::{Hybrid4Engine, Plan4};
 pub use gattn::{GatedAttention, GattnShape, GattnWeights};
 pub use gdn::GdnStep;
 pub use gpu::{Gpu, GpuError, f32_bytes, free_vram_from};

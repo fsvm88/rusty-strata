@@ -173,7 +173,7 @@ impl Layer4 {
 
 /// The MoE shape of a qwen4exp model: the routed and shared widths, the top-k, and the route renormalisation the
 /// engine's layer uses (`moe_forward`, `norm = true`).
-fn moe_shape(hp: &Hp4) -> MoeBlockShape {
+pub(crate) fn moe_shape(hp: &Hp4) -> MoeBlockShape {
     MoeBlockShape {
         n_embd: hp.n_embd,
         n_expert: hp.n_expert,

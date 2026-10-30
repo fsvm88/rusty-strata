@@ -64,7 +64,7 @@ impl MoeBlockShape {
     }
 
     /// The arena sizes of this block (S19-R039): the FFN buffers hold `n_used` slots; no attention.
-    fn scratch_dims(&self) -> ScratchDims {
+    pub(crate) fn scratch_dims(&self) -> ScratchDims {
         ScratchDims {
             e: self.n_embd,
             qdim: 0,
