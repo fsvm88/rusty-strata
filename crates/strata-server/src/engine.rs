@@ -40,6 +40,14 @@ pub enum EngineError {
     /// The engine failed while generating.
     #[error("{0}")]
     Failed(String),
+    /// The sequence would take a position past the context (spec S19-R072); the device engine reports this.
+    #[error("context full: position {pos} of {max} cells")]
+    ContextFull {
+        /// The position the next token would take.
+        pos: usize,
+        /// The context length in cells.
+        max: usize,
+    },
 }
 
 /// How far the engine is through reading the prompt (spec S12-R015 `return_progress`).

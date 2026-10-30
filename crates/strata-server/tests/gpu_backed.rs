@@ -1,0 +1,411 @@
+//! S19-R069..R074: the device engine behind the server (`GpuBackedEngine`) on a synthetic `qwen3moe` file with F32
+//! weights (width 256, vocabulary 256, tokenizer metadata). Built only with `--features gpu`. Every test skips with a
+//! printed note when there is no adapter or with `STRATA_TEST_GPU=0`, as the strata-gpu tests do.
+#![cfg(feature = "gpu")]
+#![allow(missing_docs)]
+
+// the synthetic fixture writer of strata-gpu (width 256, the shapes the device kernels are tested at), compiled unchanged
+#[path = "../../strata-gpu/tests/common/mod.rs"]
+mod gpu_common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use gpu_common::fixture::{self, Cfg, Family};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use strata_engine::sampler::SamplerParams;
+use strata_gguf::Value as GgufValue;
+use strata_gpu::Split;
+use strata_server::cpu::CpuEngine;
+use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe, Refusal, choose};
+use strata_server::engine::{Engine, EngineError, Finish, GenRequest, GenStats, Prefill, SlotFail};
+use strata_server::gpu::{GpuBackedEngine, GpuOptions};
+use strata_server::{ServerConfig, router};
+use tower::ServiceExt;
+
+/// The payload seed of the fixture. Chosen because the greedy text agrees with the CPU engine for the prompts below
+/// (S19-R074); other seeds were not searched for.
+const SEED: u64 = 1;
+
+/// Prompt token ids (byte-level vocabulary: the ids are the bytes).
+const PROMPT: [u32; 6] = [97, 98, 99, 100, 101, 102];
+
+/// Skips with a printed note when there is no device (`STRATA_TEST_GPU=0`, or no adapter). `true` means run.
+fn device_or_skip(test: &str) -> bool {
+    if std::env::var("STRATA_TEST_GPU").is_ok_and(|v| v == "0") {
+        eprintln!("SKIP {test}: STRATA_TEST_GPU=0");
+        return false;
+    }
+    match strata_gpu::Gpu::new(false) {
+        Ok(Some(_)) => true,
+        Ok(None) => {
+            eprintln!("SKIP {test}: no wgpu adapter on this machine");
+            false
+        }
+        Err(e) => {
+            eprintln!("SKIP {test}: {e}");
+            false
+        }
+    }
+}
+
+/// The tokenizer keys the CPU engine and the device engine both read: byte-level, one token per byte.
+fn tokenizer_meta() -> Vec<(String, GgufValue)> {
+    let tokens: Vec<GgufValue> = (0..=255u8)
+        .map(|b| GgufValue::Str(strata_tok::byte_to_char(b).to_string()))
+        .collect();
+    vec![
+        ("tokenizer.ggml.model".into(), GgufValue::Str("gpt2".into())),
+        ("tokenizer.ggml.pre".into(), GgufValue::Str("qwen35".into())),
+        ("tokenizer.ggml.tokens".into(), GgufValue::Array(tokens)),
+        ("tokenizer.ggml.merges".into(), GgufValue::Array(Vec::new())),
+        (
+            "tokenizer.chat_template".into(),
+            GgufValue::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
+        ),
+    ]
+}
+
+fn write_model(dir: &Path) -> PathBuf {
+    let cfg = Cfg {
+        vocab: 256,
+        extra_meta: tokenizer_meta(),
+        ..Cfg::base(Family::Qwen3Moe, SEED)
+    };
+    let path = dir.join("synthetic-qwen3moe.gguf");
+    std::fs::write(&path, fixture::write(&cfg)).unwrap();
+    path
+}
+
+fn device(
+    path: &Path,
+    context: usize,
+    split: Split,
+    reserve_bytes: u64,
+) -> Result<GpuBackedEngine, Refusal> {
+    GpuBackedEngine::open(
+        path,
+        "m",
+        context,
+        GpuOptions {
+            split,
+            reserve_bytes,
+            gumbel: false,
+        },
+        &[],
+    )
+}
+
+fn request(ids: Vec<u32>, max_new: usize, temperature: f32, seed: u64) -> GenRequest {
+    GenRequest {
+        ids,
+        max_new,
+        sampling: SamplerParams {
+            temperature,
+            seed,
+            ..SamplerParams::default()
+        },
+        progress: Arc::new(AtomicU64::new(0)),
+        prefill: Arc::new(Prefill::default()),
+    }
+}
+
+fn generate(e: &dyn Engine, r: &GenRequest) -> (Vec<u32>, GenStats) {
+    let mut out = Vec::new();
+    let st = e
+        .generate(r, &AtomicBool::new(false), &mut |t| out.push(t))
+        .unwrap();
+    (out, st)
+}
+
+// covers S19-R072, S19-R074
+#[test]
+fn device_greedy_tokens_equal_the_cpu_engine() {
+    if !device_or_skip("device_greedy_tokens_equal_the_cpu_engine") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let cpu = CpuEngine::open_lazy(&path, "m", 256).unwrap();
+    let gpu = device(&path, 256, Split::Refuse, 0).unwrap();
+    let (want, _) = generate(&cpu, &request(PROMPT.to_vec(), 8, 0.0, 1));
+    let (got, st) = generate(&gpu, &request(PROMPT.to_vec(), 8, 0.0, 1));
+    assert_eq!(want.len(), 8, "the fixture must produce a full reply");
+    assert_eq!(
+        got, want,
+        "greedy ids of the device engine and the CPU engine"
+    );
+    assert_eq!(st.finish, Finish::Length);
+    assert_eq!(st.cached_tokens, 0);
+}
+
+async fn chat_text(app: &Router, body: &Value) -> String {
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    v["choices"][0]["message"]["content"]
+        .as_str()
+        .expect("content")
+        .to_owned()
+}
+
+// covers S19-R072, S19-R074
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_completion_through_the_router_has_the_cpu_text() {
+    if !device_or_skip("chat_completion_through_the_router_has_the_cpu_text") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let cpu_app = router(
+        Arc::new(CpuEngine::open_lazy(&path, "m", 256).unwrap()) as Arc<dyn Engine>,
+        ServerConfig::default(),
+    );
+    let gpu_app = router(
+        Arc::new(device(&path, 256, Split::Refuse, 0).unwrap()) as Arc<dyn Engine>,
+        ServerConfig::default(),
+    );
+    let body = json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "abcdef"}],
+        "max_tokens": 8,
+        "temperature": 0
+    });
+    let want = chat_text(&cpu_app, &body).await;
+    let got = chat_text(&gpu_app, &body).await;
+    assert!(!want.is_empty(), "the fixture must produce text");
+    assert_eq!(got, want);
+}
+
+// covers S19-R072
+#[test]
+fn sampled_text_is_reproducible_with_a_seed() {
+    if !device_or_skip("sampled_text_is_reproducible_with_a_seed") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let gpu = device(&path, 256, Split::Refuse, 0).unwrap();
+    let (a, sa) = generate(&gpu, &request(PROMPT.to_vec(), 8, 0.8, 7));
+    let (b, _) = generate(&gpu, &request(PROMPT.to_vec(), 8, 0.8, 7));
+    assert_eq!(a.len(), 8);
+    assert_eq!(a, b, "the same seed gives the same sampled ids");
+    assert_eq!(sa.finish, Finish::Length);
+}
+
+// covers S19-R072
+#[test]
+fn cancel_is_honoured_before_and_between_tokens() {
+    if !device_or_skip("cancel_is_honoured_before_and_between_tokens") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let gpu = device(&path, 256, Split::Refuse, 0).unwrap();
+    let mut out = Vec::new();
+    let st = gpu
+        .generate(
+            &request(PROMPT.to_vec(), 8, 0.0, 1),
+            &AtomicBool::new(true),
+            &mut |t| out.push(t),
+        )
+        .unwrap();
+    assert_eq!(st.finish, Finish::Cancelled);
+    assert!(out.is_empty());
+
+    let cancel = AtomicBool::new(false);
+    let mut n = 0;
+    let st = gpu
+        .generate(&request(PROMPT.to_vec(), 8, 0.0, 1), &cancel, &mut |_| {
+            n += 1;
+            if n == 2 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+    assert_eq!(st.finish, Finish::Cancelled);
+    assert_eq!(
+        st.completion_tokens, 2,
+        "the loop checks the flag between tokens"
+    );
+    assert_eq!(n, 2);
+}
+
+// covers S19-R072
+#[test]
+fn context_full_is_a_typed_error_not_a_panic() {
+    if !device_or_skip("context_full_is_a_typed_error_not_a_panic") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    // four cells: the prompt fills them, the first sampled token is fed back and does not fit
+    let gpu = device(&path, 4, Split::Refuse, 0).unwrap();
+    let err = gpu
+        .generate(
+            &request(PROMPT[..4].to_vec(), 4, 0.0, 1),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .expect_err("the sequence is longer than the context");
+    match err {
+        EngineError::ContextFull { pos, max } => assert_eq!((pos, max), (4, 4)),
+        other => panic!("expected ContextFull, got {other:?}"),
+    }
+}
+
+// covers S19-R072
+#[test]
+fn no_prefix_reuse_each_request_feeds_the_whole_prompt() {
+    if !device_or_skip("no_prefix_reuse_each_request_feeds_the_whole_prompt") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let gpu = device(&path, 256, Split::Refuse, 0).unwrap();
+    let (a, s1) = generate(&gpu, &request(PROMPT.to_vec(), 3, 0.0, 1));
+    let second = request(PROMPT.to_vec(), 3, 0.0, 1);
+    let (b, s2) = generate(&gpu, &second);
+    assert_eq!(a, b, "a second request starts again from position 0");
+    assert_eq!(s1.cached_tokens, 0);
+    assert_eq!(s2.cached_tokens, 0);
+    assert_eq!(
+        second.prefill.processed.load(Ordering::Relaxed),
+        PROMPT.len()
+    );
+    assert_eq!(second.prefill.total.load(Ordering::Relaxed), PROMPT.len());
+    assert!(second.progress.load(Ordering::Relaxed) >= (PROMPT.len() + b.len()) as u64);
+}
+
+// covers S19-R072
+#[test]
+fn unload_frees_the_device_stack_and_a_request_builds_it_again() {
+    if !device_or_skip("unload_frees_the_device_stack_and_a_request_builds_it_again") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let gpu = device(&path, 256, Split::Refuse, 0).unwrap();
+    assert!(gpu.is_loaded(), "the device load happens at start");
+    assert!(gpu.unload());
+    assert!(!gpu.is_loaded());
+    assert!(!gpu.unload(), "unloading twice frees nothing");
+    let (ids, _) = generate(&gpu, &request(PROMPT.to_vec(), 4, 0.0, 1));
+    assert!(gpu.is_loaded());
+    assert_eq!(ids.len(), 4);
+}
+
+// covers S19-R073
+#[test]
+fn slot_files_are_refused_with_a_message_that_names_the_device() {
+    if !device_or_skip("slot_files_are_refused_with_a_message_that_names_the_device") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let gpu = device(&path, 256, Split::Refuse, 0).unwrap();
+    let file = dir.path().join("slot.bin");
+    match gpu.slot_save(&file) {
+        Err(SlotFail::Unsupported(m)) => assert!(m.contains("device engine"), "{m}"),
+        _ => panic!("slot_save must be unsupported on the device"),
+    }
+    match gpu.slot_restore(&file) {
+        Err(SlotFail::Unsupported(m)) => assert!(m.contains("device engine"), "{m}"),
+        _ => panic!("slot_restore must be unsupported on the device"),
+    }
+}
+
+// covers S19-R071
+#[test]
+fn gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits() {
+    if !device_or_skip("gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    // a reserve larger than any card's memory leaves a budget of 0
+    let huge = 1u64 << 50;
+    match GpuBackedEngine::open(
+        &path,
+        "m",
+        256,
+        GpuOptions {
+            split: Split::Refuse,
+            reserve_bytes: huge,
+            gumbel: false,
+        },
+        &[],
+    ) {
+        Err(Refusal::OverBudget { need, budget }) => {
+            assert!(need > 0);
+            assert_eq!(budget, 0);
+        }
+        // a machine whose free memory cannot be read refuses before the fit check (S19-R071)
+        Err(Refusal::VramUnknown) => eprintln!("NOTE: free VRAM not readable here"),
+        Err(other) => panic!("gpu: expected OverBudget, got {other}"),
+        Ok(_) => panic!("gpu: an over-budget model must not start"),
+    }
+    match GpuBackedEngine::open(
+        &path,
+        "m",
+        256,
+        GpuOptions {
+            split: Split::Auto,
+            reserve_bytes: huge,
+            gumbel: false,
+        },
+        &[],
+    ) {
+        Err(Refusal::NoLayerFits { reserve, .. }) => assert_eq!(reserve, huge),
+        Err(Refusal::VramUnknown) => eprintln!("NOTE: free VRAM not readable here"),
+        Err(other) => panic!("auto: expected NoLayerFits, got {other}"),
+        Ok(_) => panic!("auto: no layer fits, so no device engine"),
+    }
+}
+
+// covers S19-R069
+#[test]
+fn auto_chooses_the_device_engine_for_a_model_that_fits() {
+    if !device_or_skip("auto_chooses_the_device_engine_for_a_model_that_fits") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let hook: Vec<String> = Vec::new();
+    let req = DeviceRequest {
+        kind: DeviceKind::Auto,
+        path: &path,
+        name: "m",
+        context: 256,
+        vram_reserve_mib: 700,
+        speculation: false,
+        kv: strata_engine::attention::KvFormat::F32,
+        gumbel: false,
+        before_load: &hook,
+    };
+    match choose(&req, Probe::Real) {
+        Ok(Choice::Device { engine, summary }) => {
+            assert!(engine.is_loaded());
+            assert!(summary.contains("layers on the device"), "{summary}");
+        }
+        Ok(Choice::Cpu { reason }) => {
+            panic!("auto should pick the device, got a fallback: {reason:?}")
+        }
+        Err(r) => panic!("auto never refuses to start: {r}"),
+    }
+}

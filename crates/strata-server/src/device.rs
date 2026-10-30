@@ -1,0 +1,219 @@
+//! Choosing the engine at start: `--device cpu|gpu|auto` and config `device.kind` (spec S19-R068..R071). This module
+//! holds the policy and the typed refusals without any GPU code, so they are tested on every build. The device engine
+//! itself is `gpu.rs`, behind the `gpu` feature (S19-R072).
+
+use std::path::Path;
+use std::sync::Arc;
+
+use strata_engine::arch::Arch;
+use strata_engine::attention::KvFormat;
+use strata_gguf::GgufSet;
+
+use crate::engine::Engine;
+
+/// What the user asked for (spec S19-R068).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeviceKind {
+    /// The CPU engine; the GPU is never probed (the default).
+    #[default]
+    Cpu,
+    /// The device engine, or a refusal to start with one reason (S19-R069).
+    Gpu,
+    /// The device engine when it can run the model, else the CPU engine and the reason (S19-R069).
+    Auto,
+}
+
+impl DeviceKind {
+    /// Parses `cpu`, `gpu` or `auto`.
+    ///
+    /// # Errors
+    /// A message naming the valid spellings.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text.trim() {
+            "cpu" => Ok(Self::Cpu),
+            "gpu" => Ok(Self::Gpu),
+            "auto" => Ok(Self::Auto),
+            other => Err(format!("unknown device {other:?}: choose cpu, gpu or auto")),
+        }
+    }
+
+    /// The spelling the command line and the config use.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// Why the device engine is not used (spec S19-R069..R073). Each variant is one reason; its message is the one the
+/// user sees.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    /// Speculative decoding or a KV format the device engine does not run (S19-R073).
+    #[error("{0} is not on the device engine (S19-R073)")]
+    Option(String),
+    /// The architecture has no device path (S19-R070). The message names it.
+    #[error("{0}; the device runs qwen3moe, qwen2moe and mixtral (S19-R070)")]
+    Architecture(String),
+    /// This binary was built without the `gpu` feature (S19-R069).
+    #[error("this build has no GPU support (rebuild strata-cli with --features gpu)")]
+    NotBuilt,
+    /// No wgpu adapter on this machine (S19-R069).
+    #[error("no GPU adapter on this machine")]
+    NoAdapter,
+    /// Free device memory could not be read, so the fit cannot be checked (S19-R071).
+    #[error("free VRAM could not be read, so the fit cannot be checked")]
+    VramUnknown,
+    /// The whole model does not fit the budget (`gpu`, S19-R071).
+    #[error(
+        "the model needs {need} bytes of device memory and the budget is {budget} bytes (free VRAM minus the reserve)"
+    )]
+    OverBudget {
+        /// Bytes the stack would hold.
+        need: u64,
+        /// Bytes allowed.
+        budget: u64,
+    },
+    /// No leading layer fits the free memory (`auto`, S19-R071).
+    #[error("no layer fits in the free VRAM ({free} bytes free, {reserve} bytes reserved)")]
+    NoLayerFits {
+        /// Free device memory read.
+        free: u64,
+        /// The reserve kept free.
+        reserve: u64,
+    },
+    /// The file has a tensor type or shape with no device form (S19-R069).
+    #[error("the file cannot run on the device: {0}")]
+    Unsupported(String),
+    /// Anything else the file or the device reported.
+    #[error("device: {0}")]
+    Failed(String),
+}
+
+/// Whether the GPU is probed (S19-R069). `Absent` stands for a machine with no adapter, so the no-adapter path can be
+/// tested on any machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    /// Ask the system for an adapter (only with the `gpu` feature).
+    Real,
+    /// Behave as if there is no adapter.
+    Absent,
+}
+
+/// The settings the choice depends on.
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceRequest<'a> {
+    /// `--device` or `device.kind`.
+    pub kind: DeviceKind,
+    /// The GGUF file (first shard).
+    pub path: &'a Path,
+    /// The model name, for the device engine's reports.
+    pub name: &'a str,
+    /// The context length in tokens; the device KV holds this many positions.
+    pub context: usize,
+    /// `device.vram_reserve_mib` in MiB (default 700).
+    pub vram_reserve_mib: u64,
+    /// Speculative decoding is asked for (`lookup_draft` above 0, or an MTP file).
+    pub speculation: bool,
+    /// The KV cache format asked for.
+    pub kv: KvFormat,
+    /// Sampled tokens by Gumbel-max (the CPU engine's `gumbel`, passed to the device engine too).
+    pub gumbel: bool,
+    /// The `lifecycle.before_load` program, run before the device is probed (S13-R006).
+    pub before_load: &'a [String],
+}
+
+/// What was chosen. `Cpu` carries the reason the device was not used (`auto` only; `None` for `cpu`).
+pub enum Choice {
+    /// The CPU engine should be built.
+    Cpu {
+        /// Why the device engine is not used, when `auto` fell back.
+        reason: Option<Refusal>,
+    },
+    /// The device engine, ready to serve (its device stack is loaded), and its one-line summary (the layers on the
+    /// device, the free memory read and the reserve; S19-R071).
+    Device {
+        /// The engine.
+        engine: Arc<dyn Engine>,
+        /// What the device load chose.
+        summary: String,
+    },
+}
+
+/// Chooses the engine (spec S19-R069). `cpu` never probes. `gpu` returns the device engine or the refusal. `auto`
+/// returns the device engine or the CPU choice with the refusal as its reason.
+///
+/// # Errors
+/// Only for `gpu`: the [`Refusal`] that keeps the device engine from starting.
+pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> {
+    if req.kind == DeviceKind::Cpu {
+        return Ok(Choice::Cpu { reason: None });
+    }
+    match attempt(req, probe) {
+        Ok((engine, summary)) => Ok(Choice::Device { engine, summary }),
+        Err(reason) if req.kind == DeviceKind::Auto => Ok(Choice::Cpu {
+            reason: Some(reason),
+        }),
+        Err(reason) => Err(reason),
+    }
+}
+
+/// The checks of S19-R069 in order. Refusals come before any device buffer exists.
+fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, String), Refusal> {
+    if req.speculation {
+        return Err(Refusal::Option(
+            "speculative decoding (lookup_draft or mtp)".into(),
+        ));
+    }
+    if req.kv != KvFormat::F32 {
+        return Err(Refusal::Option(format!(
+            "a KV format other than f32 ({:?})",
+            req.kv
+        )));
+    }
+    let arch = architecture(req.path)?;
+    if !matches!(arch, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral) {
+        return Err(Refusal::Architecture(format!(
+            "{} has no device path",
+            arch.name()
+        )));
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = probe;
+        Err(Refusal::NotBuilt)
+    }
+    #[cfg(feature = "gpu")]
+    {
+        if probe == Probe::Absent {
+            return Err(Refusal::NoAdapter);
+        }
+        let split = match req.kind {
+            DeviceKind::Auto => strata_gpu::Split::Auto,
+            _ => strata_gpu::Split::Refuse,
+        };
+        let engine = crate::gpu::GpuBackedEngine::open(
+            req.path,
+            req.name,
+            req.context,
+            crate::gpu::GpuOptions {
+                split,
+                reserve_bytes: req.vram_reserve_mib << 20,
+                gumbel: req.gumbel,
+            },
+            req.before_load,
+        )?;
+        let summary = engine.describe();
+        Ok((Arc::new(engine), summary))
+    }
+}
+
+/// The architecture of the file, or the refusal that says why there is none (S19-R070). Reads only the header.
+fn architecture(path: &Path) -> Result<Arch, Refusal> {
+    let set =
+        GgufSet::open(path).map_err(|e| Refusal::Failed(format!("{}: {e}", path.display())))?;
+    Arch::from_gguf(&set).map_err(|e| Refusal::Architecture(e.to_string()))
+}

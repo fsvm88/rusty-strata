@@ -1,0 +1,176 @@
+//! S19-R068..R073: the choice of the engine at start, without any device. Runs on every build: the architecture check
+//! reads only the GGUF header, and the no-adapter path is tested with `Probe::Absent`.
+#![allow(missing_docs)]
+
+// the tiny random qwen3moe fixture from the engine tests (included from its file, not copied)
+#[path = "../../strata-engine/tests/common/mod.rs"]
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use strata_engine::attention::KvFormat;
+use strata_gguf::Value;
+use strata_gguf::writer::write_gguf;
+use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe, Refusal, choose};
+
+/// A GGUF with only the architecture key: enough for the architecture check, which is the first one (S19-R070).
+fn header_only(dir: &Path, arch: &str) -> PathBuf {
+    let bytes = write_gguf(
+        &[("general.architecture".into(), Value::Str(arch.into()))],
+        &[],
+        32,
+    );
+    let path = dir.join(format!("{arch}.gguf"));
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn qwen3moe(dir: &Path) -> PathBuf {
+    let path = dir.join("qwen3moe.gguf");
+    std::fs::write(&path, common::tiny_qwen3moe_bytes(11)).unwrap();
+    path
+}
+
+fn request<'a>(kind: DeviceKind, path: &'a Path, hook: &'a [String]) -> DeviceRequest<'a> {
+    DeviceRequest {
+        kind,
+        path,
+        name: "m",
+        context: 256,
+        vram_reserve_mib: 700,
+        speculation: false,
+        kv: KvFormat::F32,
+        gumbel: false,
+        before_load: hook,
+    }
+}
+
+/// The reason of an `auto` fallback, or the refusal of `gpu`; panics on a device engine.
+fn reason(c: Result<Choice, Refusal>) -> Refusal {
+    match c {
+        Ok(Choice::Cpu {
+            reason: Some(r), ..
+        }) => r,
+        Err(r) => r,
+        Ok(Choice::Cpu { reason: None }) => panic!("expected a reason"),
+        Ok(Choice::Device { .. }) => panic!("expected no device engine on this build or machine"),
+    }
+}
+
+// covers S19-R068
+#[test]
+fn device_kind_has_three_spellings_cpu_is_the_default() {
+    assert_eq!(DeviceKind::default(), DeviceKind::Cpu);
+    assert_eq!(DeviceKind::parse("cpu"), Ok(DeviceKind::Cpu));
+    assert_eq!(DeviceKind::parse(" gpu "), Ok(DeviceKind::Gpu));
+    assert_eq!(DeviceKind::parse("auto"), Ok(DeviceKind::Auto));
+    let e = DeviceKind::parse("hip").unwrap_err();
+    assert!(e.contains("cpu, gpu or auto"), "{e}");
+}
+
+// covers S19-R068
+#[test]
+fn cpu_never_asks_for_the_device() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen35moe");
+    let hook: Vec<String> = Vec::new();
+    match choose(&request(DeviceKind::Cpu, &p, &hook), Probe::Real) {
+        Ok(Choice::Cpu { reason: None }) => {}
+        _ => panic!("cpu: the CPU engine with no reason"),
+    }
+}
+
+// covers S19-R070
+#[test]
+fn auto_on_qwen35moe_falls_back_and_names_the_architecture() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen35moe");
+    let hook: Vec<String> = Vec::new();
+    let r = reason(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Real));
+    assert!(matches!(r, Refusal::Architecture(_)), "{r:?}");
+    let text = r.to_string();
+    assert!(text.contains("qwen35moe has no device path"), "{text}");
+    assert!(text.contains("qwen3moe, qwen2moe and mixtral"), "{text}");
+}
+
+// covers S19-R070
+#[test]
+fn gpu_on_qwen35moe_refuses_to_start_with_the_architecture() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen35moe");
+    let hook: Vec<String> = Vec::new();
+    let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Real));
+    assert!(matches!(r, Refusal::Architecture(_)), "{r:?}");
+    assert!(r.to_string().contains("qwen35moe"), "{r}");
+}
+
+// covers S19-R070
+#[test]
+fn qwen4exp_and_dense_llama_have_no_device_path_either() {
+    let d = tempfile::tempdir().unwrap();
+    let hook: Vec<String> = Vec::new();
+    let p = header_only(d.path(), "qwen4exp");
+    let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Real));
+    assert!(r.to_string().contains("qwen4exp has no device path"), "{r}");
+    let p = header_only(d.path(), "llama");
+    let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Real));
+    assert!(matches!(r, Refusal::Architecture(_)), "{r:?}");
+}
+
+// covers S19-R069
+#[test]
+fn auto_on_qwen3moe_without_an_adapter_falls_back_with_a_reason() {
+    let d = tempfile::tempdir().unwrap();
+    let p = qwen3moe(d.path());
+    let hook: Vec<String> = Vec::new();
+    let r = reason(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Absent));
+    // without the feature the build says so first; with it, the missing adapter (S19-R069)
+    if cfg!(feature = "gpu") {
+        assert_eq!(r, Refusal::NoAdapter);
+        assert!(r.to_string().contains("no GPU adapter"), "{r}");
+    } else {
+        assert_eq!(r, Refusal::NotBuilt);
+        assert!(r.to_string().contains("--features gpu"), "{r}");
+    }
+}
+
+// covers S19-R069
+#[test]
+fn gpu_without_an_adapter_is_a_typed_refusal_not_a_fallback() {
+    let d = tempfile::tempdir().unwrap();
+    let p = qwen3moe(d.path());
+    let hook: Vec<String> = Vec::new();
+    let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Absent));
+    assert!(matches!(r, Refusal::NoAdapter | Refusal::NotBuilt), "{r:?}");
+}
+
+// covers S19-R073
+#[test]
+fn speculation_and_quantised_kv_are_refused_before_the_architecture() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen35moe");
+    let hook: Vec<String> = Vec::new();
+    let mut spec = request(DeviceKind::Gpu, &p, &hook);
+    spec.speculation = true;
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(matches!(r, Refusal::Option(_)), "{r:?}");
+    assert!(r.to_string().contains("speculative decoding"), "{r}");
+
+    let mut kv = request(DeviceKind::Auto, &p, &hook);
+    kv.kv = KvFormat::F16;
+    let r = reason(choose(&kv, Probe::Real));
+    assert!(matches!(r, Refusal::Option(_)), "{r:?}");
+    assert!(r.to_string().contains("KV format other than f32"), "{r}");
+}
+
+// covers S19-R069
+#[test]
+fn a_file_that_is_not_gguf_is_a_refusal_with_the_path() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("junk.gguf");
+    std::fs::write(&p, b"not a model").unwrap();
+    let hook: Vec<String> = Vec::new();
+    let r = reason(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Real));
+    assert!(matches!(r, Refusal::Failed(_)), "{r:?}");
+    assert!(r.to_string().contains("junk.gguf"), "{r}");
+}

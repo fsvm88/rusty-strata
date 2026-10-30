@@ -148,6 +148,8 @@ pub(crate) static FIELDS: &[Field] = &[
     f("server.cors_origins", Kind::TextList),
     f("server.trusted_origins", Kind::TextList),
     f("server.allowed_hosts", Kind::TextList),
+    f("device.kind", Kind::Enum(&["cpu", "gpu", "auto"])),
+    f("device.vram_reserve_mib", Kind::Int(0, Some(1 << 20))),
 ];
 
 pub(crate) fn find(key: &str) -> Option<&'static Field> {

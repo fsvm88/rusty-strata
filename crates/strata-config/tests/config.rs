@@ -618,3 +618,61 @@ fn speculation_accept_is_not_in_the_settings_view() {
         "config-file only"
     );
 }
+
+// covers S19-R068
+#[test]
+fn device_kind_defaults_to_unset_and_takes_cpu_gpu_or_auto() {
+    let d = Config::from_toml("").unwrap();
+    assert_eq!(d.device.kind, None, "unset: the CLI treats it as cpu");
+    assert_eq!(d.device.vram_reserve_mib, None, "unset: 700 MiB at use");
+    for v in ["cpu", "gpu", "auto"] {
+        let c = Config::from_toml(&format!("[device]\nkind = \"{v}\"\n")).unwrap();
+        assert_eq!(c.device.kind.as_deref(), Some(v));
+    }
+}
+
+// covers S19-R068
+#[test]
+fn device_kind_rejects_other_values_naming_the_key() {
+    for text in [
+        "[device]\nkind = \"hip\"\n",
+        "[device]\nkind = 1\n",
+        "[device]\nkind = true\n",
+    ] {
+        let e = Config::from_toml(text).expect_err(text).to_string();
+        assert!(e.contains("device.kind"), "{text:?}: {e}");
+        assert!(e.contains("cpu, gpu, auto"), "{text:?}: {e}");
+    }
+}
+
+// covers S19-R068
+#[test]
+fn device_vram_reserve_is_a_whole_number_and_names_its_key() {
+    let c = Config::from_toml("[device]\nvram_reserve_mib = 0\n").unwrap();
+    assert_eq!(c.device.vram_reserve_mib, Some(0));
+    for text in [
+        "[device]\nvram_reserve_mib = -1\n",
+        "[device]\nvram_reserve_mib = 1.5\n",
+        "[device]\nvram_reserve_mib = \"700\"\n",
+    ] {
+        let e = Config::from_toml(text).expect_err(text).to_string();
+        assert!(e.contains("device.vram_reserve_mib"), "{text:?}: {e}");
+    }
+}
+
+// covers S19-R068
+#[test]
+fn device_keys_are_config_file_only_and_unknown_device_keys_are_refused() {
+    let (_d, p) = file("[device]\nkind = \"auto\"\nvram_reserve_mib = 700\n");
+    let f = ConfigFile::open(&p).unwrap();
+    let keys = f.view()["keys"].as_array().unwrap().clone();
+    assert!(
+        keys.iter()
+            .all(|e| !e["key"].as_str().unwrap_or("").starts_with("device.")),
+        "not in the settings view"
+    );
+    let e = Config::from_toml("[device]\nkind = \"auto\"\nfast = true\n")
+        .expect_err("unknown key")
+        .to_string();
+    assert!(e.contains("fast"), "{e}");
+}

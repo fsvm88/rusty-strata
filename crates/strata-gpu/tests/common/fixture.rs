@@ -62,6 +62,8 @@ pub struct Cfg {
     pub overrides: Vec<(String, GgmlType)>,
     /// Seed of the payloads.
     pub seed: u64,
+    /// Metadata written as it is, after the architecture keys (the server tests add tokenizer keys here; empty elsewhere).
+    pub extra_meta: Vec<(String, Value)>,
 }
 
 impl Cfg {
@@ -89,6 +91,7 @@ impl Cfg {
             biases: family == Family::Qwen2Moe,
             overrides: Vec::new(),
             seed,
+            extra_meta: Vec::new(),
         }
     }
 }
@@ -238,6 +241,7 @@ pub fn write(c: &Cfg) -> Vec<u8> {
         }
         Family::Mixtral => kv.push((p("feed_forward_length"), Value::U32(c.nff as u32))),
     }
+    kv.extend(c.extra_meta.iter().cloned());
     kv.sort_by(|a, b| a.0.cmp(&b.0));
     let mut w = Writer {
         kv,

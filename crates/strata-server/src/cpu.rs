@@ -392,9 +392,7 @@ impl CpuEngine {
     /// [`LoadError`].
     pub fn load(path: &Path, name: &str, context: usize) -> Result<Self, LoadError> {
         let e = Self::open_lazy(path, name, context)?;
-        Engine::load(&e).map_err(|err| match err {
-            EngineError::Failed(m) => LoadError::Other(m),
-        })?;
+        Engine::load(&e).map_err(|err| LoadError::Other(err.to_string()))?;
         Ok(e)
     }
 

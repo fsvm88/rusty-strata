@@ -1835,6 +1835,7 @@ dependencies = [
  "strata-config",
  "strata-engine",
  "strata-gguf",
+ "strata-gpu",
  "strata-template",
  "strata-tok",
  "tempfile",

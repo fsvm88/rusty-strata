@@ -11,6 +11,10 @@ publish.workspace = true
 name = "strata"
 path = "src/main.rs"
 
+[features]
+# The device engine behind `--device gpu|auto` (spec S19-R068, S19-R072). Off by default: no wgpu in the default binary.
+gpu = ["strata-server/gpu"]
+
 [dependencies]
 clap = { version = "4.5.40", features = ["derive", "env"] }
 serde_json = { version = "1.0.140", features = ["preserve_order"] }

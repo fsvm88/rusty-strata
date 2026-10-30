@@ -70,6 +70,11 @@ enum Cmd {
         /// Also STRATA_SPEC_GUMBEL=1 and config sampling.gumbel.
         #[arg(long)]
         gumbel: bool,
+        /// Where the model runs: cpu (default), gpu (the device engine, or a refusal to start with the reason) or auto
+        /// (the device engine when it can run the model, else the CPU engine, with the reason on stderr). Also config
+        /// device.kind (spec S19-R068). Needs a build with the gpu feature for gpu and auto.
+        #[arg(long, value_name = "cpu|gpu|auto")]
+        device: Option<String>,
         /// Override a config setting for this run, e.g. `--set server.port=9000` (repeatable; not saved, and the
         /// settings page becomes read-only).
         #[arg(long = "set", value_name = "KEY=VALUE")]
@@ -242,6 +247,9 @@ struct LaunchArgs {
     /// Draw sampled tokens by Gumbel-max (spec S05-R010). Greedy is unchanged.
     #[arg(long)]
     gumbel: bool,
+    /// Where the model runs: cpu (default), gpu or auto (spec S19-R068; passed to `serve`).
+    #[arg(long, value_name = "cpu|gpu|auto")]
+    device: Option<String>,
     /// Override a config setting for this server, e.g. `--set server.slot_save_path=/tmp/slots` (repeatable).
     #[arg(long = "set", value_name = "KEY=VALUE")]
     sets: Vec<String>,
@@ -369,6 +377,7 @@ fn main() -> ExitCode {
             mtp,
             threads,
             gumbel,
+            device,
             sets,
         } => serve(
             config.as_deref(),
@@ -384,6 +393,7 @@ fn main() -> ExitCode {
             mtp,
             threads,
             gumbel,
+            device.as_deref(),
             &sets,
         ),
         Cmd::Launch(a) => launch(&a),
@@ -572,6 +582,10 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     use strata_cli::runstate::{Lock, RunState, is_alive, read_all, stop};
     if let Some(p) = &a.prefill {
         strata_server::cpu::parse_prefill(p).map_err(CliError::Usage)?;
+    }
+    if let Some(d) = &a.device {
+        strata_server::device::DeviceKind::parse(d)
+            .map_err(|e| CliError::Usage(format!("--device: {e}")))?;
     }
     let json_out = match a.output.as_str() {
         "human" => false,
@@ -793,6 +807,12 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     let existing = running.iter().find(|r| r.port == port);
     let decision = decide(existing, &want, a.restart);
     if a.plan {
+        let device_text = a.device.as_deref().unwrap_or("cpu").to_owned();
+        let engine_line = if device_text == "cpu" {
+            "engine cpu (all layers on the CPU)".to_owned()
+        } else {
+            format!("engine chosen at start (device {device_text}; the server logs the choice)")
+        };
         let what = match &decision {
             Decision::Start => "start".to_owned(),
             Decision::AlreadyRunning => "keep the running server".to_owned(),
@@ -801,7 +821,7 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         };
         say(
             format!(
-                "model {}\ncontext {}\nkv {}\nprefill {}\nthreads {threads_text}\ndraft {} up to {draft_len} tokens\nmtp {}\ngumbel {}\nparallel 1\nengine cpu (all layers on the CPU)\naccess {} ({}:{})\napi key {}\nwould: {what}\nnothing is downloaded",
+                "model {}\ncontext {}\nkv {}\nprefill {}\nthreads {threads_text}\ndraft {} up to {draft_len} tokens\nmtp {}\ngumbel {}\ndevice {device_text}\nparallel 1\n{engine_line}\naccess {} ({}:{})\napi key {}\nwould: {what}\nnothing is downloaded",
                 model.display(),
                 context,
                 a.kv.as_deref().unwrap_or("f32"),
@@ -814,7 +834,7 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
                 port,
                 if net.api_key.is_some() { "yes" } else { "no" }
             ),
-            serde_json::json!({"ok": true, "model": model, "context": context, "kv": a.kv.as_deref().unwrap_or("f32"), "prefill": a.prefill.as_deref().unwrap_or("auto"), "threads": a.threads, "lookup_draft": draft_len, "draft_source": if mtp_path.is_some() { "mtp" } else { "lookup" }, "mtp": a.mtp, "gumbel": a.gumbel, "parallel": 1, "engine": "cpu", "access": access.name(), "host": net.host, "port": port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
+            serde_json::json!({"ok": true, "model": model, "context": context, "kv": a.kv.as_deref().unwrap_or("f32"), "prefill": a.prefill.as_deref().unwrap_or("auto"), "threads": a.threads, "lookup_draft": draft_len, "draft_source": if mtp_path.is_some() { "mtp" } else { "lookup" }, "mtp": a.mtp, "gumbel": a.gumbel, "device": device_text, "parallel": 1, "engine": if device_text == "cpu" { "cpu" } else { "chosen at start" }, "access": access.name(), "host": net.host, "port": port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
         );
         return Ok(());
     }
@@ -867,6 +887,9 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     }
     if a.gumbel {
         cmd.arg("--gumbel");
+    }
+    if let Some(d) = &a.device {
+        cmd.arg("--device").arg(d);
     }
     for s in &a.sets {
         cmd.arg("--set").arg(s);
@@ -1316,6 +1339,9 @@ fn models_list(
     Ok(())
 }
 
+/// Free device memory the device engine keeps free when config `device.vram_reserve_mib` is unset (spec S19-R071).
+const DEFAULT_VRAM_RESERVE_MIB: u64 = 700;
+
 #[allow(clippy::too_many_arguments)] // one parameter per command-line flag
 fn serve(
     config: Option<&std::path::Path>,
@@ -1331,6 +1357,7 @@ fn serve(
     mtp: Option<PathBuf>,
     threads: Option<usize>,
     gumbel: bool,
+    device: Option<&str>,
     sets: &[String],
 ) -> Result<(), CliError> {
     init_logging();
@@ -1424,23 +1451,61 @@ fn serve(
         Some("probabilistic") => strata_engine::speculate::DraftAccept::Prob,
         _ => strata_engine::speculate::DraftAccept::Exact,
     };
-    let mut engine = strata_server::cpu::CpuEngine::open_lazy(path, &name, context)?
-        .with_before_load(hook)
-        .with_kv(kv)
-        .with_prefill(prefill)
-        .with_speculation(draft_len)
-        .with_gumbel(gumbel)
-        .with_accept(accept);
-    if let Some(p) = &mtp {
-        engine = engine
-            .with_mtp(p)
-            .map_err(|e| CliError::Engine(e.to_string()))?;
-    }
-    if !lazy {
-        strata_server::engine::Engine::load(&engine)
-            .map_err(|e| CliError::Engine(e.to_string()))?;
-    }
-    let engine = std::sync::Arc::new(engine);
+    // the engine: `--device` > config `device.kind` > cpu (spec S19-R068); the choice and its reason (S19-R069)
+    let kind = match (device, cfg.and_then(|c| c.device.kind.as_deref())) {
+        (Some(text), _) => strata_server::device::DeviceKind::parse(text)
+            .map_err(|e| CliError::Usage(format!("--device: {e}")))?,
+        (None, Some(text)) => {
+            strata_server::device::DeviceKind::parse(text).map_err(CliError::Usage)?
+        }
+        (None, None) => strata_server::device::DeviceKind::Cpu,
+    };
+    let vram_reserve_mib = cfg
+        .and_then(|c| c.device.vram_reserve_mib)
+        .unwrap_or(DEFAULT_VRAM_RESERVE_MIB);
+    let choice = strata_server::device::choose(
+        &strata_server::device::DeviceRequest {
+            kind,
+            path,
+            name: &name,
+            context,
+            vram_reserve_mib,
+            speculation: draft_len > 0 || mtp.is_some(),
+            kv,
+            gumbel,
+            before_load: &hook,
+        },
+        strata_server::device::Probe::Real,
+    )
+    .map_err(|r| CliError::Engine(format!("--device {}: {r}", kind.name())))?;
+    let engine: std::sync::Arc<dyn strata_server::engine::Engine> = match choice {
+        strata_server::device::Choice::Device { engine, summary } => {
+            eprintln!("device {}: {summary}", kind.name());
+            engine
+        }
+        strata_server::device::Choice::Cpu { reason } => {
+            if let Some(r) = reason {
+                eprintln!("device auto: using the CPU engine: {r}");
+            }
+            let mut engine = strata_server::cpu::CpuEngine::open_lazy(path, &name, context)?
+                .with_before_load(hook)
+                .with_kv(kv)
+                .with_prefill(prefill)
+                .with_speculation(draft_len)
+                .with_gumbel(gumbel)
+                .with_accept(accept);
+            if let Some(p) = &mtp {
+                engine = engine
+                    .with_mtp(p)
+                    .map_err(|e| CliError::Engine(e.to_string()))?;
+            }
+            if !lazy {
+                strata_server::engine::Engine::load(&engine)
+                    .map_err(|e| CliError::Engine(e.to_string()))?;
+            }
+            std::sync::Arc::new(engine)
+        }
+    };
     if api_key.is_none() && host != "127.0.0.1" && host != "localhost" {
         eprintln!(
             "warning: serving on {host} without an API key: anyone who can reach the port can use the model"

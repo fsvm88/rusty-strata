@@ -2,8 +2,11 @@
 
 pub mod anthropic;
 pub mod cpu;
+pub mod device;
 pub mod engine;
 pub mod error;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod hardware;
 pub mod hook;
 pub mod metrics;

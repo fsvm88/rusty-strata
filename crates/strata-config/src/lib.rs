@@ -256,6 +256,17 @@ pub struct ReasoningCfg {
     pub effort_position: Option<String>,
 }
 
+/// `[device]` (spec S19-R068). Config file only: the GPU selection of `serve` and `launch`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceCfg {
+    /// `cpu` (default, never probes the GPU), `gpu` (the device engine or a refusal to start) or `auto` (the device
+    /// engine when it can run the model, else the CPU engine with a reason; spec S19-R069).
+    pub kind: Option<String>,
+    /// Free device memory kept free by the device engine, in MiB (default 700; spec S19-R071).
+    pub vram_reserve_mib: Option<u64>,
+}
+
 /// `[speculation]` (spec S13-R011). Config file only.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -302,6 +313,9 @@ pub struct Config {
     /// `[speculation]` (spec S13-R011).
     #[serde(default)]
     pub speculation: SpeculationCfg,
+    /// `[device]` (spec S19-R068).
+    #[serde(default)]
+    pub device: DeviceCfg,
 }
 
 impl Config {
