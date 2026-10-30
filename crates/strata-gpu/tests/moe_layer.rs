@@ -319,6 +319,7 @@ fn shape(
             max_ctx: 16,
             eps: 1e-6,
             rope_base: rope,
+            arch: Default::default(),
         },
         n_expert,
         n_used,

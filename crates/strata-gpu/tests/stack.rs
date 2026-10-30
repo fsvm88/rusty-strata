@@ -51,6 +51,7 @@ fn lshape(ffn: usize) -> LayerShape {
         max_ctx: MAX_CTX,
         eps: EPS,
         rope_base: ROPE,
+        arch: Default::default(),
     }
 }
 
@@ -597,8 +598,8 @@ fn stack_rejects_bad_shapes_and_contexts_with_typed_errors() {
     stack.forward(&gpu, &x).expect("token 0");
     stack.forward(&gpu, &x).expect("token 1");
     match stack.forward(&gpu, &x) {
-        Err(GpuError::Shape(m)) => assert!(m.contains("context full"), "message: {m}"),
-        other => panic!("want a full-context Shape error, got {other:?}"),
+        Err(GpuError::ContextFull { pos: 2, max: 2 }) => {}
+        other => panic!("want ContextFull {{ pos: 2, max: 2 }}, got {other:?}"),
     }
     assert_eq!(
         stack.pos(),
@@ -609,7 +610,10 @@ fn stack_rejects_bad_shapes_and_contexts_with_typed_errors() {
     let mut dl = DenseLayer::new(&ops, short, &wshort.view()).expect("dense");
     dl.forward(&gpu, &x).expect("dense token");
     dl.forward(&gpu, &x).expect("dense token");
-    assert!(matches!(dl.forward(&gpu, &x), Err(GpuError::Shape(_))));
+    assert!(matches!(
+        dl.forward(&gpu, &x),
+        Err(GpuError::ContextFull { pos: 2, max: 2 })
+    ));
 }
 
 // covers S19-R039

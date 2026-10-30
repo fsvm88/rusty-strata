@@ -5,11 +5,11 @@
 
 use strata_engine::linear::Matrix;
 
-use crate::attn::{AttnDevice, KvCache, push_attention};
+use crate::attn::{AttnDevice, KvCache, bias_buffer, push_attention};
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Timer};
 use crate::kquant::{LayerKinds, WeightKind};
-use crate::ops::{Ops, rope_table};
+use crate::ops::{Ops, RopeStyle, rope_table};
 use crate::scratch::{Input, Scratch, ScratchDims};
 
 /// Shape of one layer (spec S19-R009). `ffn` is the dense feed-forward width.
@@ -31,6 +31,39 @@ pub struct LayerShape {
     pub eps: f32,
     /// RoPE frequency base.
     pub rope_base: f32,
+    /// The attention variant (S19-R052). The default is the qwen3moe form: NEOX rope with QK-norm.
+    pub arch: AttnArch,
+}
+
+/// The attention variant of a layer (S19-R052): the rope pairing, and whether the query and key rows of each head are
+/// normalised before rope (qwen3moe) or go straight to rope (qwen2moe, mixtral).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttnArch {
+    /// NEOX (qwen3moe, qwen2moe) or NORM (mixtral) pairing.
+    pub rope: RopeStyle,
+    /// Whether the per-head RMS QK-norm runs (`q_norm`/`k_norm` are then required).
+    pub qk_norm: bool,
+}
+
+impl Default for AttnArch {
+    fn default() -> Self {
+        Self {
+            rope: RopeStyle::Neox,
+            qk_norm: true,
+        }
+    }
+}
+
+/// The optional QKV biases of a layer (S19-R052). An empty slice means the bias is absent. Each is `n_head * head_dim`
+/// (`q`) or `n_kv_head * head_dim` (`k`, `v`) values.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AttnBias<'a> {
+    /// Query bias.
+    pub q: &'a [f32],
+    /// Key bias.
+    pub k: &'a [f32],
+    /// Value bias.
+    pub v: &'a [f32],
 }
 
 impl LayerShape {
@@ -93,6 +126,8 @@ pub struct LayerWeights<'a> {
     pub kinds: LayerKinds,
     /// Attention input norm gain `[n_embd]`.
     pub attn_norm: &'a [f32],
+    /// Optional QKV biases (empty slices are absent).
+    pub bias: AttnBias<'a>,
     /// Per-head query norm gain `[head_dim]`.
     pub q_norm: &'a [f32],
     /// Per-head key norm gain `[head_dim]`.
@@ -126,6 +161,20 @@ pub(crate) fn check_matrix(
     Matrix::new(data, kind.ggml(), rows, cols)
         .map(|_| ())
         .map_err(|e| GpuError::Shape(format!("{name}: {e}")))
+}
+
+/// The optional biases must be absent or of the projection widths (S19-R052).
+pub(crate) fn check_bias(b: &AttnBias, qdim: usize, kvdim: usize) -> Result<(), GpuError> {
+    for (name, v, want) in [
+        ("bias q", b.q, qdim),
+        ("bias k", b.k, kvdim),
+        ("bias v", b.v, kvdim),
+    ] {
+        if !v.is_empty() {
+            check_len(name, v.len(), want)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn check_len(name: &str, got: usize, want: usize) -> Result<(), GpuError> {
@@ -249,8 +298,11 @@ impl DenseDev {
         );
         let (qdim, kvdim) = (nh * hd, nkv * hd);
         check_len("attn_norm", w.attn_norm.len(), e)?;
-        check_len("q_norm", w.q_norm.len(), hd)?;
-        check_len("k_norm", w.k_norm.len(), hd)?;
+        if shape.arch.qk_norm {
+            check_len("q_norm", w.q_norm.len(), hd)?;
+            check_len("k_norm", w.k_norm.len(), hd)?;
+        }
+        check_bias(&w.bias, qdim, kvdim)?;
         check_len("ffn_norm", w.ffn_norm.len(), e)?;
         let k = w.kinds;
         check_matrix("q", w.q, qdim, e, k.attn.q)?;
@@ -272,6 +324,9 @@ impl DenseDev {
             + 4 * (w.attn_norm.len() + w.q_norm.len() + w.k_norm.len() + w.ffn_norm.len()))
             as u64;
         let attn = AttnDevice {
+            bq: bias_buffer(gpu, w.bias.q),
+            bk: bias_buffer(gpu, w.bias.k),
+            bv: bias_buffer(gpu, w.bias.v),
             attn_norm: gain(w.attn_norm),
             q_norm: gain(w.q_norm),
             k_norm: gain(w.k_norm),
@@ -427,10 +482,10 @@ impl DenseLayer {
             )));
         }
         if self.pos >= self.dev.shape.max_ctx {
-            return Err(GpuError::Shape(format!(
-                "context full: position {} of {}",
-                self.pos, self.dev.shape.max_ctx
-            )));
+            return Err(GpuError::ContextFull {
+                pos: self.pos,
+                max: self.dev.shape.max_ctx,
+            });
         }
         let io = Readout {
             x_in: &self.dev.x_in,

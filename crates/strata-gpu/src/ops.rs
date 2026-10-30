@@ -5,6 +5,74 @@ use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Step};
 use crate::kquant::{ActKind, KPipes, KQ_LANES, KTables, WeightKind};
 
+/// The table types the device can gather a row from (S19-R050): F32, F16, BF16 and Q8_0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbedKind {
+    /// Little-endian f32 values.
+    F32,
+    /// IEEE half values.
+    F16,
+    /// Brain-float values (the top 16 bits of an f32).
+    Bf16,
+    /// Q8_0 blocks of 32 values (34 bytes each).
+    Q8_0,
+}
+
+impl EmbedKind {
+    /// The kind a table of GGML type `ty` gathers as, or `None` when the device has no gather for it.
+    #[must_use]
+    pub fn from_ggml(ty: strata_gguf::GgmlType) -> Option<Self> {
+        use strata_gguf::GgmlType;
+        match ty {
+            GgmlType::F32 => Some(Self::F32),
+            GgmlType::F16 => Some(Self::F16),
+            GgmlType::Bf16 => Some(Self::Bf16),
+            GgmlType::Q8_0 => Some(Self::Q8_0),
+            _ => None,
+        }
+    }
+
+    /// Bytes of one row of `e` values.
+    #[must_use]
+    pub fn row_bytes(self, e: usize) -> usize {
+        match self {
+            Self::F32 => 4 * e,
+            Self::F16 | Self::Bf16 => 2 * e,
+            Self::Q8_0 => e / 32 * 34,
+        }
+    }
+
+    /// The projection kind of a tied head that reads this table (S19-R051): F32 and Q8_0 have a device matvec, F16 and
+    /// BF16 do not.
+    #[must_use]
+    pub fn head_kind(self) -> Option<WeightKind> {
+        match self {
+            Self::F32 => Some(WeightKind::F32),
+            Self::Q8_0 => Some(WeightKind::Q8_0),
+            Self::F16 | Self::Bf16 => None,
+        }
+    }
+
+    fn code(self) -> u32 {
+        match self {
+            Self::F32 => 0,
+            Self::F16 => 1,
+            Self::Bf16 => 2,
+            Self::Q8_0 => 3,
+        }
+    }
+}
+
+/// RoPE pairing (S19-R052): NEOX (`qwen3moe`, `qwen2moe`) or NORM (`llama`, Mixtral).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RopeStyle {
+    /// Pair `i` rotates elements `(i, i + hd/2)`.
+    #[default]
+    Neox,
+    /// Pair `i` rotates the adjacent elements `(2i, 2i+1)`.
+    Norm,
+}
+
 const COMMON: &str = include_str!("shaders/common.wgsl");
 
 /// Largest workgroup x-count the device dispatch allows (the wrap of the matvec row mapping).
@@ -43,6 +111,10 @@ pub struct Ops<'g> {
     silu_mul: wgpu::ComputePipeline,
     copy_pos: wgpu::ComputePipeline,
     matvec_f32: wgpu::ComputePipeline,
+    matvec_f32_expert: wgpu::ComputePipeline,
+    bias_add: wgpu::ComputePipeline,
+    gather: wgpu::ComputePipeline,
+    round_act: wgpu::ComputePipeline,
     route: wgpu::ComputePipeline,
     expert: wgpu::ComputePipeline,
     swiglu_quant: wgpu::ComputePipeline,
@@ -173,6 +245,25 @@ impl<'g> Ops<'g> {
                 include_str!("shaders/matvec_f32.wgsl"),
                 "main",
             ),
+            matvec_f32_expert: pipeline(
+                gpu,
+                "matvec_f32_expert",
+                include_str!("shaders/matvec_f32_expert.wgsl"),
+                "main",
+            ),
+            bias_add: pipeline(
+                gpu,
+                "bias_add",
+                include_str!("shaders/bias_add.wgsl"),
+                "main",
+            ),
+            gather: pipeline(gpu, "gather", include_str!("shaders/gather.wgsl"), "main"),
+            round_act: pipeline(
+                gpu,
+                "round_act",
+                &with_common(include_str!("shaders/round_act.wgsl")),
+                "main",
+            ),
             argmax: pipeline(gpu, "argmax", include_str!("shaders/argmax.wgsl"), "main"),
             route: pipeline(gpu, "route", include_str!("shaders/route.wgsl"), "main"),
             expert: pipeline(
@@ -273,8 +364,69 @@ impl<'g> Ops<'g> {
         tok: &wgpu::Buffer,
         dims: [u32; 3],
     ) -> Step {
+        self.rope_style(src, dst, cs, tok, dims, RopeStyle::Neox)
+    }
+
+    /// Embedding gather (S19-R050): `out[0..e]` = the row `tok[0]` of `table` (`kind`, `row_bytes` per row), dequantised.
+    #[must_use]
+    pub fn gather(
+        &self,
+        table: &wgpu::Buffer,
+        kind: EmbedKind,
+        tok: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        e: u32,
+    ) -> Step {
+        let p = self
+            .gpu
+            .uniform(&[e, kind.code(), kind.row_bytes(e as usize) as u32, 0]);
+        Step::new(
+            self.gpu,
+            &self.gather,
+            &[(0, table), (1, tok), (2, out), (3, &p)],
+            groups_1d(e, 64),
+        )
+    }
+
+    /// Activation rounding of an F16 (`bf16 = false`) or BF16 matrix's input, `y = round(x)` for `n` values (S19-R048).
+    #[must_use]
+    pub fn round_act(&self, x: &wgpu::Buffer, y: &wgpu::Buffer, n: u32, bf16: bool) -> Step {
+        let p = self.gpu.uniform(&[n, u32::from(bf16), 0, 0]);
+        Step::new(
+            self.gpu,
+            &self.round_act,
+            &[(0, x), (1, y), (2, &p)],
+            groups_1d(n, 64),
+        )
+    }
+
+    /// In-place bias add `x[i] += b[i]` for `i < n` (S19-R052); `b` is read only and `x` read and written.
+    #[must_use]
+    pub fn bias_add(&self, b: &wgpu::Buffer, x: &wgpu::Buffer, n: u32) -> Step {
+        let p = self.gpu.uniform(&[n, 0, 0, 0]);
+        Step::new(
+            self.gpu,
+            &self.bias_add,
+            &[(0, b), (1, x), (2, &p)],
+            groups_1d(n, 64),
+        )
+    }
+
+    /// As [`Ops::rope`] with the pairing of `style`: NEOX pairs `(i, i + hd/2)`, NORM pairs `(2i, 2i+1)` (S19-R052).
+    #[must_use]
+    pub fn rope_style(
+        &self,
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+        cs: &wgpu::Buffer,
+        tok: &wgpu::Buffer,
+        dims: [u32; 3],
+        style: RopeStyle,
+    ) -> Step {
         let [rows, hd, stride] = dims;
-        let p = self.gpu.uniform(&[rows, hd, stride, 0]);
+        let p = self
+            .gpu
+            .uniform(&[rows, hd, stride, u32::from(style == RopeStyle::Norm)]);
         Step::new(
             self.gpu,
             &self.rope,
@@ -505,6 +657,9 @@ impl<'g> Ops<'g> {
         match act {
             ActKind::Q8_0 => self.quantize(x, qa, da, n),
             ActKind::Q8K => self.quantize_k(x, qa, da, n),
+            ActKind::F32 => {
+                unreachable!("F32 activations are read as they are, never quantised (S19-R049)")
+            }
         }
     }
 
@@ -612,6 +767,8 @@ impl<'g> Ops<'g> {
     ) -> Step {
         match kind {
             WeightKind::Q8_0 => self.matvec(w, qa, da, y, rows, cols),
+            // F32: `qa` is the f32 activation itself (`da` is unused)
+            WeightKind::F32 => self.matvec_f32(w, qa, y, rows, cols),
             _ => self.kmatvec(kind, w, qa, da, &self.zero_ids, y, rows, cols, 1, 0, false),
         }
     }
@@ -632,6 +789,16 @@ impl<'g> Ops<'g> {
     ) -> Step {
         match kind {
             WeightKind::Q8_0 => self.expert_matvec(w, qa, da, ids, y, dims),
+            WeightKind::F32 => {
+                let x_slot = if dims.per_slot { dims.cols } else { 0 };
+                let p = self.gpu.uniform(&[dims.rows, dims.cols, x_slot, 0]);
+                Step::new(
+                    self.gpu,
+                    &self.matvec_f32_expert,
+                    &[(0, w), (1, qa), (2, ids), (3, y), (4, &p)],
+                    [dims.rows.div_ceil(8).max(1), dims.slots, 1],
+                )
+            }
             _ => {
                 // Activation blocks per slot, in weight blocks (the kind maps a weight block to its activation blocks).
                 let x_slot = if dims.per_slot {
@@ -766,6 +933,11 @@ impl<'g> Ops<'g> {
     /// # Errors
     /// Read-back failures.
     pub fn quantize_host(&self, act: ActKind, x: &[f32]) -> Result<(Vec<u32>, Vec<f32>), GpuError> {
+        if act == ActKind::F32 {
+            return Err(GpuError::Unsupported(
+                "F32 activations are not quantised".into(),
+            ));
+        }
         let n = x.len() as u32;
         let nb = x.len() / act.block();
         let xb = self.buf_f32(x);
@@ -808,7 +980,12 @@ impl<'g> Ops<'g> {
         let da = self.buf_zero((nb * 4) as u64);
         let y = self.buf_zero((rows * 4) as u64);
         let mut g = Graph::new();
-        g.push(self.quantize_act(act, &xb, &qa, &da, cols as u32));
+        let (qa, da) = if act == ActKind::F32 {
+            (xb.clone(), xb.clone())
+        } else {
+            g.push(self.quantize_act(act, &xb, &qa, &da, cols as u32));
+            (qa, da)
+        };
         g.push(self.matvec_kind(kind, &wb, &qa, &da, &y, rows as u32, cols as u32));
         self.run_read_f32(&g, &y, rows)
     }
@@ -840,7 +1017,12 @@ impl<'g> Ops<'g> {
         );
         let y = self.buf_zero((slots * rows * 4) as u64);
         let mut g = Graph::new();
-        g.push(self.quantize_act(act, &xb, &qa, &da, xn as u32));
+        let (qa, da) = if act == ActKind::F32 {
+            (xb.clone(), xb.clone())
+        } else {
+            g.push(self.quantize_act(act, &xb, &qa, &da, xn as u32));
+            (qa, da)
+        };
         g.push(self.expert_matvec_kind(kind, &wb, &qa, &da, &ids_buf, &y, dims));
         self.run_read_f32(&g, &y, slots * rows)
     }
@@ -863,6 +1045,28 @@ impl<'g> Ops<'g> {
         let mut g = Graph::new();
         g.push(self.rmsnorm(&xb, &gb, &y, n as u32, rows as u32, eps));
         self.run_read_f32(&g, &y, rows * n)
+    }
+
+    /// Host runner: rotation of `rows` heads of `hd` values at position `pos` with `style`, with the host rope table.
+    ///
+    /// # Errors
+    /// Read-back failures.
+    pub fn rope_style_host(
+        &self,
+        x: &[f32],
+        rows: usize,
+        hd: usize,
+        pos: u32,
+        freq_base: f32,
+        style: RopeStyle,
+    ) -> Result<Vec<f32>, GpuError> {
+        let xb = self.buf_f32(x);
+        let cs = self.buf_f32(&rope_table(hd, pos, freq_base));
+        let tok = self.gpu.uniform(&[pos, pos + 1, 0, 0]);
+        let y = self.buf_zero((rows * hd * 4) as u64);
+        let mut g = Graph::new();
+        g.push(self.rope_style(&xb, &y, &cs, &tok, [rows as u32, hd as u32, 0], style));
+        self.run_read_f32(&g, &y, rows * hd)
     }
 
     /// Host runner: NEOX rotation of `rows` heads of `hd` values at position `pos`, with the host rope table.

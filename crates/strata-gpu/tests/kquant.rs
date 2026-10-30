@@ -24,6 +24,7 @@ fn kernel_kinds() -> Vec<WeightKind> {
 /// The CPU scalar kernel of `kind` on one row, with the activation scales `da` and quants `qs` the device produced.
 fn cpu_dot(kind: WeightKind, row: &[u8], da: &[f32], qs: &[i8]) -> f32 {
     match kind.act() {
+        ActKind::F32 => unreachable!("integer kinds only"),
         ActKind::Q8K => vec_dot_scalar(kind.ggml(), row, da, qs).expect("K kernel"),
         ActKind::Q8_0 => {
             vec_dot_q8_0_scalar(kind.ggml(), row, da, qs).expect("Q8_0-activation kernel")
@@ -300,6 +301,7 @@ fn q8_0_activation_matches_cpu_quantiser() {
         let cpu_has = match kind.act() {
             ActKind::Q8_0 => strata_gguf::vecdot::has_kernel_q8_0(kind.ggml()),
             ActKind::Q8K => strata_gguf::vecdot::has_kernel(kind.ggml()),
+            ActKind::F32 => false,
         };
         assert!(
             cpu_has,

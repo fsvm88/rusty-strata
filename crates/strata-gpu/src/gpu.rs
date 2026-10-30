@@ -51,6 +51,14 @@ pub enum GpuError {
         /// The call during which the error was captured.
         context: String,
     },
+    /// The KV cache is full: the token would be at position `pos` and the cache holds `max` cells. Nothing is written
+    /// (S19-R055).
+    ContextFull {
+        /// The position the token would take.
+        pos: usize,
+        /// The cache capacity in cells.
+        max: usize,
+    },
     /// The device was lost (a driver fault, or [`Gpu::destroy`] in tests). Every later call on this [`Gpu`] returns
     /// this error; a new [`Gpu::new`] creates a fresh device (S19-R038).
     DeviceLost {
@@ -76,6 +84,9 @@ impl std::fmt::Display for GpuError {
                 write!(f, "validation in {context}: {message}")
             }
             Self::OutOfMemory { context } => write!(f, "out of memory in {context}"),
+            Self::ContextFull { pos, max } => {
+                write!(f, "context full: position {pos} of {max} cells")
+            }
             Self::DeviceLost { reason } => write!(f, "device lost: {reason}"),
         }
     }

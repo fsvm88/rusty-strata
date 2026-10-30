@@ -14,6 +14,9 @@ use crate::gpu::{Gpu, GpuError};
 /// tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WeightKind {
+    /// F32: 4-byte values, f32 activations, no activation quantisation (S19-R049). Not in [`WeightKind::ALL`], which
+    /// lists the integer kinds only.
+    F32,
     /// Q8_0: 34-byte blocks of 32 values, Q8_0 activations (S19-R003, S19-R004).
     Q8_0,
     /// Q2_0: 18-byte blocks of 64 values (two 32-value sub-blocks), Q8_0 activations (`kq_q2_0.wgsl`).
@@ -47,6 +50,8 @@ pub enum ActKind {
     Q8_0,
     /// 256-value blocks, one f32 scale each (`quant_q8_k.wgsl`).
     Q8K,
+    /// No quantisation: the f32 values themselves (for [`WeightKind::F32`], S19-R049).
+    F32,
 }
 
 impl ActKind {
@@ -56,6 +61,7 @@ impl ActKind {
         match self {
             Self::Q8_0 => 32,
             Self::Q8K => 256,
+            Self::F32 => 1,
         }
     }
 }
@@ -81,7 +87,7 @@ pub(crate) enum Table {
 }
 
 impl WeightKind {
-    /// Every kind with a device kernel, Q8_0 included.
+    /// Every integer kind with a device kernel, Q8_0 included (F32 is not an integer kind and is not listed).
     pub const ALL: [WeightKind; 12] = [
         Self::Q8_0,
         Self::Q2_0,
@@ -101,6 +107,7 @@ impl WeightKind {
     #[must_use]
     pub fn block(self) -> usize {
         match self {
+            Self::F32 => 1,
             Self::Q8_0 | Self::Iq4Nl => 32,
             Self::Q2_0 => 64,
             Self::Iq2S
@@ -119,6 +126,7 @@ impl WeightKind {
     #[must_use]
     pub fn block_bytes(self) -> usize {
         match self {
+            Self::F32 => 4,
             Self::Q8_0 => 34,
             Self::Q2_0 | Self::Iq4Nl => 18,
             Self::Iq2S => 82,
@@ -137,6 +145,7 @@ impl WeightKind {
     #[must_use]
     pub fn ggml(self) -> GgmlType {
         match self {
+            Self::F32 => GgmlType::F32,
             Self::Q8_0 => GgmlType::Q8_0,
             Self::Q2_0 => GgmlType::Q2_0,
             Self::Iq4Nl => GgmlType::Iq4Nl,
@@ -156,6 +165,7 @@ impl WeightKind {
     #[must_use]
     pub fn act(self) -> ActKind {
         match self {
+            Self::F32 => ActKind::F32,
             Self::Q8_0 | Self::Q2_0 | Self::Iq4Nl => ActKind::Q8_0,
             Self::Iq2S
             | Self::Iq2Xxs
@@ -173,7 +183,7 @@ impl WeightKind {
     /// rejected by the auto layout, so each kind lists only what its shader declares.
     pub(crate) fn tables(self) -> &'static [(u32, Table)] {
         match self {
-            Self::Q8_0 | Self::Q2_0 | Self::Q4K | Self::Q5K | Self::Q6K => &[],
+            Self::F32 | Self::Q8_0 | Self::Q2_0 | Self::Q4K | Self::Q5K | Self::Q6K => &[],
             Self::Iq2S => &[(6, Table::Iq2sGrid)],
             Self::Iq2Xxs => &[(6, Table::Iq2xxsGrid), (7, Table::KSigns)],
             Self::Iq3Xxs => &[(6, Table::Iq3xxsGrid), (7, Table::KSigns)],
@@ -319,7 +329,7 @@ impl KPipes {
     #[must_use]
     pub fn matvec(&self, kind: WeightKind) -> Option<&wgpu::ComputePipeline> {
         match kind {
-            WeightKind::Q8_0 => None,
+            WeightKind::F32 | WeightKind::Q8_0 => None,
             WeightKind::Q2_0 => Some(&self.q2_0),
             WeightKind::Iq4Nl => Some(&self.iq4_nl),
             WeightKind::Iq2S => Some(&self.iq2_s),

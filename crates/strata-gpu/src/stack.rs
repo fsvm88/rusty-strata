@@ -9,7 +9,7 @@ use crate::graph::{Copy, Graph, Timer};
 use crate::kquant::WeightKind;
 use crate::layer::{DenseDev, LayerShape, LayerWeights, check_len, check_matrix, write_token};
 use crate::moe_layer::{MoeDev, MoeLayerWeights, MoeShape};
-use crate::ops::Ops;
+use crate::ops::{EmbedKind, Ops};
 use crate::scratch::{Input, Scratch, ScratchDims};
 
 /// Largest vocabulary: the head is one dispatch of one workgroup per 8 rows, at most 65535 workgroups (S19-R042).
@@ -61,6 +61,27 @@ pub struct Head<'a> {
     pub w: &'a [u8],
     /// RMS norm epsilon.
     pub eps: f32,
+}
+
+/// The token embedding table of a stack that gathers on the device (S19-R050): its kind, its raw bytes and vocabulary.
+/// `tied` says the head reads the same table (S19-R051): the head then uses this buffer, and `Head::w` is ignored.
+pub struct Embedding<'a> {
+    /// Table type.
+    pub kind: EmbedKind,
+    /// Raw GGUF bytes, `vocab` rows of `n_embd` values of `kind`.
+    pub table: &'a [u8],
+    /// Rows.
+    pub vocab: usize,
+    /// The output head is this table.
+    pub tied: bool,
+}
+
+/// The device side of [`Embedding`]: the table, the token id buffer the host writes each step, and the vocabulary.
+struct EmbedDev {
+    table: wgpu::Buffer,
+    tok: wgpu::Buffer,
+    vocab: usize,
+    table_bytes: u64,
 }
 
 /// The result of one token: the greedy token, its logit, and the experts each MoE layer selected (slot order, layers
@@ -183,6 +204,7 @@ pub struct Stack {
     pos: usize,
     max_ctx: usize,
     last_timed: Option<f64>,
+    embed: Option<EmbedDev>,
 }
 
 impl Stack {
@@ -196,6 +218,31 @@ impl Stack {
     pub fn new(
         ops: &Ops,
         layers: &[StackLayer],
+        head: &Head,
+        trace: bool,
+    ) -> Result<Self, GpuError> {
+        Self::build(ops, layers, None, head, trace)
+    }
+
+    /// As [`Stack::new`], with the token embedding gathered on the device (S19-R050): the input of each token is its id
+    /// ([`Stack::forward_token`]), not a host vector.
+    ///
+    /// # Errors
+    /// As [`Stack::new`], and [`GpuError::Unsupported`] for an embedding kind without a gather or a tied F16/BF16 head.
+    pub fn new_with_embedding(
+        ops: &Ops,
+        layers: &[StackLayer],
+        embed: &Embedding,
+        head: &Head,
+        trace: bool,
+    ) -> Result<Self, GpuError> {
+        Self::build(ops, layers, Some(embed), head, trace)
+    }
+
+    fn build(
+        ops: &Ops,
+        layers: &[StackLayer],
+        embed: Option<&Embedding>,
         head: &Head,
         trace: bool,
     ) -> Result<Self, GpuError> {
@@ -246,12 +293,61 @@ impl Stack {
                 return Err(GpuError::Shape("head eps must be positive".into()));
             }
             check_len("head norm", head.norm.len(), e)?;
-            check_matrix("head", head.w, head.vocab, e, head.kind)?;
+            let head_bytes: &[u8] = match embed {
+                Some(em) if em.tied => em.table,
+                _ => head.w,
+            };
+            check_matrix("head", head_bytes, head.vocab, e, head.kind)?;
+            if let Some(em) = embed
+                && em.vocab != head.vocab
+            {
+                return Err(GpuError::Shape(format!(
+                    "head has {} rows, the embedding {}",
+                    head.vocab, em.vocab
+                )));
+            }
 
             let usage = wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST;
             let x_in = gpu.buffer((e * 4) as u64, usage)?;
+            let mut g = Graph::new();
+            let tied = embed.is_some_and(|em| em.tied);
+            let embed_dev = match embed {
+                None => None,
+                Some(em) => {
+                    if em.vocab == 0 || em.vocab > MAX_VOCAB {
+                        return Err(GpuError::Shape(format!(
+                            "embedding vocabulary of {} rows is outside 1..={MAX_VOCAB}",
+                            em.vocab
+                        )));
+                    }
+                    let row = em.kind.row_bytes(e);
+                    if em.table.len() != em.vocab * row {
+                        return Err(GpuError::Shape(format!(
+                            "token embedding has {} bytes, want {} ({} rows of {row})",
+                            em.table.len(),
+                            em.vocab * row,
+                            em.vocab
+                        )));
+                    }
+                    if tied && em.kind.head_kind() != Some(head.kind) {
+                        return Err(GpuError::Unsupported(format!(
+                            "a tied head of {:?} weights has no device matvec (S19-R051); use an untied head",
+                            em.kind
+                        )));
+                    }
+                    let table = gpu.upload(em.table);
+                    let tok = gpu.buffer(4, usage)?;
+                    g.push(ops.gather(&table, em.kind, &tok, &x_in, e as u32));
+                    Some(EmbedDev {
+                        table,
+                        tok,
+                        vocab: em.vocab,
+                        table_bytes: em.table.len() as u64,
+                    })
+                }
+            };
             let mut cur = x_in.clone();
             let mut devs: Vec<(Dev, LayerShape, usize)> = Vec::with_capacity(layers.len());
             for l in layers {
@@ -269,7 +365,10 @@ impl Stack {
             }
             let scratch = Scratch::new(gpu, dims)?;
             let head_norm = gpu.upload(&f32_bytes(head.norm));
-            let head_w = gpu.upload(head.w);
+            let head_w = match &embed_dev {
+                Some(d) if tied => d.table.clone(),
+                _ => gpu.upload(head.w),
+            };
             let logits = gpu.buffer((head.vocab * 4) as u64, usage)?;
             let route_words: Vec<usize> = devs.iter().map(|d| d.2).collect();
             let total_words = 2 + route_words.iter().sum::<usize>();
@@ -277,7 +376,6 @@ impl Stack {
             let out = gpu.buffer(out_bytes, usage)?;
             let staging = gpu.staging(out_bytes);
 
-            let mut g = Graph::new();
             let mut traces = Vec::new();
             for (dev, shape, _) in &devs {
                 dev.push(ops, &mut g, &scratch);
@@ -330,7 +428,8 @@ impl Stack {
             tail.push(Copy::new(&out, 0, &staging, 0, out_bytes));
 
             let weight_bytes = devs.iter().map(|d| d.0.weight_bytes()).sum::<u64>()
-                + head.w.len() as u64
+                + embed_dev.as_ref().map_or(0, |d| d.table_bytes)
+                + if tied { 0 } else { head.w.len() as u64 }
                 + 4 * (head.norm.len() as u64);
             let timer = Timer::new(gpu);
             Ok(Self {
@@ -351,6 +450,7 @@ impl Stack {
                 pos: 0,
                 max_ctx: first.max_ctx,
                 last_timed: None,
+                embed: embed_dev,
             })
         })
     }
@@ -422,24 +522,90 @@ impl Stack {
     /// [`GpuError::DeviceLost`] or a stored validation error from the device.
     pub fn forward(&mut self, gpu: &Gpu, x: &[f32]) -> Result<TokenOut, GpuError> {
         gpu.check()?;
+        if self.embed.is_some() {
+            return Err(GpuError::Unsupported(
+                "this stack embeds tokens on the device: use forward_token".into(),
+            ));
+        }
         let (_, s0, _) = self
             .layers
             .first()
             .ok_or_else(|| GpuError::Shape("a stack needs at least one layer".into()))?;
-        let (e, hd, rope) = (s0.n_embd, s0.head_dim, s0.rope_base);
+        let e = s0.n_embd;
         if x.len() != e {
             return Err(GpuError::Shape(format!(
                 "input has {} values, want {e}",
                 x.len()
             )));
         }
-        if self.pos >= self.max_ctx {
+        self.check_room()?;
+        gpu.write(&self.x_in, &f32_bytes(x));
+        self.run(gpu)
+    }
+
+    /// Runs one token given its id (S19-R054): the id is written to the device, the gather, the layers, the head and the
+    /// argmax run in one submission, and one readback returns the greedy token. Needs a stack built with
+    /// [`Stack::new_with_embedding`].
+    ///
+    /// # Errors
+    /// [`GpuError::Unsupported`] without a device embedding; [`GpuError::Shape`] for a token id outside the vocabulary;
+    /// [`GpuError::ContextFull`] when the cache is full (nothing is written); the device errors of [`Stack::forward`].
+    pub fn forward_token(&mut self, gpu: &Gpu, token: u32) -> Result<TokenOut, GpuError> {
+        gpu.check()?;
+        let Some(em) = &self.embed else {
+            return Err(GpuError::Unsupported(
+                "this stack takes host vectors: use forward, or build it with new_with_embedding"
+                    .into(),
+            ));
+        };
+        if token as usize >= em.vocab {
             return Err(GpuError::Shape(format!(
-                "context full: position {} of {}",
-                self.pos, self.max_ctx
+                "token {token} is outside the vocabulary of {} rows",
+                em.vocab
             )));
         }
-        gpu.write(&self.x_in, &f32_bytes(x));
+        self.check_room()?;
+        gpu.write(&em.tok, &token.to_le_bytes());
+        self.run(gpu)
+    }
+
+    /// Fails with [`GpuError::ContextFull`] when the next token has no cache cell (S19-R055).
+    fn check_room(&self) -> Result<(), GpuError> {
+        if self.pos >= self.max_ctx {
+            return Err(GpuError::ContextFull {
+                pos: self.pos,
+                max: self.max_ctx,
+            });
+        }
+        Ok(())
+    }
+
+    /// Starts a new sequence: the position goes back to 0. Cells beyond it are never read (attention reads cells
+    /// `0..n_cells`, S19-R007), so the caches need no clearing.
+    pub fn reset(&mut self) {
+        self.pos = 0;
+    }
+
+    /// The device logits of the last token `[vocab]` (test readback: one extra submission, S19-R054).
+    ///
+    /// # Errors
+    /// The readback errors of [`Gpu::download_f32`].
+    pub fn logits_host(&self, gpu: &Gpu) -> Result<Vec<f32>, GpuError> {
+        gpu.download_f32(&self.logits, self.vocab)
+    }
+
+    /// Device bytes of the token embedding table, when the stack gathers on the device.
+    #[must_use]
+    pub fn embedding_bytes(&self) -> u64 {
+        self.embed.as_ref().map_or(0, |d| d.table_bytes)
+    }
+
+    fn run(&mut self, gpu: &Gpu) -> Result<TokenOut, GpuError> {
+        let (_, s0, _) = self
+            .layers
+            .first()
+            .ok_or_else(|| GpuError::Shape("a stack needs at least one layer".into()))?;
+        let (hd, rope) = (s0.head_dim, s0.rope_base);
         write_token(gpu, &self.scratch, self.pos, hd, rope);
         self.graph.execute_copies(gpu, &self.tail)?;
         let raw = gpu.map_read(&self.staging, self.out_bytes)?;

@@ -235,6 +235,7 @@ fn bench_dense_layer() {
         max_ctx: 64,
         eps: 1e-6,
         rope_base: 1_000_000.0,
+        arch: Default::default(),
     };
     let mut rng = Rng::new(900);
     let w = Weights::random(&mut rng, &s);
@@ -358,6 +359,7 @@ fn bench_moe_layer() {
             max_ctx: 64,
             eps: 1e-6,
             rope_base: 1_000_000.0,
+            arch: Default::default(),
         },
         n_expert: 128,
         n_used: 8,
@@ -699,6 +701,7 @@ fn bench_stack() {
         max_ctx: mc,
         eps,
         rope_base: rope,
+        arch: Default::default(),
     };
     let (dense_shape, moe_a, moe_b) = (
         lshape(4096),

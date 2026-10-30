@@ -218,6 +218,7 @@ fn dense_layer_matches_cpu_over_shapes_and_tokens() {
                 max_ctx: 16,
                 eps: 1e-6,
                 rope_base: 10_000.0,
+                arch: Default::default(),
             },
         ),
         (
@@ -231,6 +232,7 @@ fn dense_layer_matches_cpu_over_shapes_and_tokens() {
                 max_ctx: 16,
                 eps: 1e-6,
                 rope_base: 10_000.0,
+                arch: Default::default(),
             },
         ),
         (
@@ -244,6 +246,7 @@ fn dense_layer_matches_cpu_over_shapes_and_tokens() {
                 max_ctx: 16,
                 eps: 1e-6,
                 rope_base: 1_000_000.0,
+                arch: Default::default(),
             },
         ),
         (
@@ -257,6 +260,7 @@ fn dense_layer_matches_cpu_over_shapes_and_tokens() {
                 max_ctx: 16,
                 eps: 1e-6,
                 rope_base: 1_000_000.0,
+                arch: Default::default(),
             },
         ),
     ];
@@ -293,6 +297,7 @@ fn layer_errors_are_typed_and_the_context_never_wraps() {
         max_ctx: 2,
         eps: 1e-6,
         rope_base: 10_000.0,
+        arch: Default::default(),
     };
     let mut rng = Rng::new(300);
     let w = Weights::random(&mut rng, &s);
@@ -322,7 +327,10 @@ fn layer_errors_are_typed_and_the_context_never_wraps() {
     dev.forward(&gpu, &x).expect("position 0");
     dev.forward(&gpu, &x).expect("position 1");
     // the context is full: the next token is refused, not written over an old cell
-    assert!(matches!(dev.forward(&gpu, &x), Err(GpuError::Shape(_))));
+    assert!(matches!(
+        dev.forward(&gpu, &x),
+        Err(GpuError::ContextFull { pos: 2, max: 2 })
+    ));
     assert_eq!(dev.pos(), 2);
 }
 
@@ -349,6 +357,7 @@ fn dense_layer_kinds_match_cpu_over_shapes_and_tokens() {
                 max_ctx: 16,
                 eps: 1e-6,
                 rope_base: 10_000.0,
+                arch: Default::default(),
             },
         ),
         (
@@ -362,6 +371,7 @@ fn dense_layer_kinds_match_cpu_over_shapes_and_tokens() {
                 max_ctx: 16,
                 eps: 1e-6,
                 rope_base: 10_000.0,
+                arch: Default::default(),
             },
         ),
         (
@@ -375,6 +385,7 @@ fn dense_layer_kinds_match_cpu_over_shapes_and_tokens() {
                 max_ctx: 16,
                 eps: 1e-6,
                 rope_base: 1_000_000.0,
+                arch: Default::default(),
             },
         ),
         (
@@ -388,6 +399,7 @@ fn dense_layer_kinds_match_cpu_over_shapes_and_tokens() {
                 max_ctx: 16,
                 eps: 1e-6,
                 rope_base: 1_000_000.0,
+                arch: Default::default(),
             },
         ),
     ];
@@ -433,6 +445,7 @@ fn flip_tolerance_sweep() {
             max_ctx: 16,
             eps: 1e-6,
             rope_base: 10_000.0,
+            arch: Default::default(),
         },
         LayerShape {
             n_embd: 1024,
@@ -443,6 +456,7 @@ fn flip_tolerance_sweep() {
             max_ctx: 16,
             eps: 1e-6,
             rope_base: 1_000_000.0,
+            arch: Default::default(),
         },
     ];
     const SEEDS: u64 = 16;

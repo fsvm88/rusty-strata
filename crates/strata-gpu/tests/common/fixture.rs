@@ -1,0 +1,316 @@
+//! Synthetic GGUF files of the three G3b families (spec S19-R056), written with the tensor names and layouts of the
+//! engine's fixture writers (`strata-engine/tests/common/mod.rs`). Those writers fix the width at 64, too narrow for the
+//! 256-value K-quant blocks, and their bytes are pinned by the engine's oracles, so this writer takes the shape as a
+//! parameter instead. Random block payloads are valid for every kind: the f16 scales are set small by hand (`d` at the
+//! start of the block, or at its end for Q6_K), so the logits stay finite.
+#![allow(dead_code)]
+
+use strata_gguf::writer::{TensorSpec, write_gguf};
+use strata_gguf::{GgmlType, Value, f32_to_bf16, f32_to_f16};
+
+use super::Rng;
+
+/// The three families of G3b.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    /// qwen3moe: QK-norm, NEOX rope, softmax top-k renormalised, no shared expert.
+    Qwen3Moe,
+    /// qwen2moe: QKV biases, NEOX rope, unnormalised top-k, shared expert with a sigmoid gate, output required.
+    Qwen2Moe,
+    /// mixtral (`llama` with experts): optional QKV biases, NORM rope, renormalised top-k, output tied when absent.
+    Mixtral,
+}
+
+/// A fixture shape and its types.
+#[derive(Clone, Debug)]
+pub struct Cfg {
+    /// The family.
+    pub family: Family,
+    /// Layers.
+    pub n_layer: usize,
+    /// Model width.
+    pub e: usize,
+    /// Query heads.
+    pub nh: usize,
+    /// Key/value heads.
+    pub nkv: usize,
+    /// Head dimension.
+    pub hd: usize,
+    /// Expert width.
+    pub nff: usize,
+    /// Shared expert width (qwen2moe; 0 for none).
+    pub nsh: usize,
+    /// Experts per layer.
+    pub ne: usize,
+    /// Experts per token.
+    pub k: usize,
+    /// Vocabulary rows.
+    pub vocab: usize,
+    /// Type of the projections, experts and (untied) head: F32, Q8_0, IQ2_S, Q4_K, ...
+    pub weight: GgmlType,
+    /// Type of the token embedding table: F32, F16, BF16 or Q8_0.
+    pub embed: GgmlType,
+    /// Type of the norm gains: F32, F16 or BF16.
+    pub norm: GgmlType,
+    /// Type of the router: F32 or F16.
+    pub router: GgmlType,
+    /// Write no `output.weight`: the head is the embedding table (qwen3moe and mixtral only).
+    pub tied: bool,
+    /// Write QKV biases (qwen2moe always, mixtral optionally).
+    pub biases: bool,
+    /// Per-tensor type overrides for projections and experts, by full tensor name (tests of unsupported types).
+    pub overrides: Vec<(String, GgmlType)>,
+    /// Seed of the payloads.
+    pub seed: u64,
+}
+
+impl Cfg {
+    /// The G3b test shape: width 256, 4 query heads and 2 kv heads of 64, expert width 256, 8 experts with 2 used,
+    /// vocabulary 96, two layers. Every column count is a multiple of 256.
+    #[must_use]
+    pub fn base(family: Family, seed: u64) -> Self {
+        Self {
+            family,
+            n_layer: 2,
+            e: 256,
+            nh: 4,
+            nkv: 2,
+            hd: 64,
+            nff: 256,
+            nsh: if family == Family::Qwen2Moe { 256 } else { 0 },
+            ne: 8,
+            k: 2,
+            vocab: 96,
+            weight: GgmlType::F32,
+            embed: GgmlType::F32,
+            norm: GgmlType::F32,
+            router: GgmlType::F32,
+            tied: false,
+            biases: family == Family::Qwen2Moe,
+            overrides: Vec::new(),
+            seed,
+        }
+    }
+}
+
+fn f32_data(r: &mut Rng, n: usize, scale: f32, offset: f32) -> Vec<u8> {
+    (0..n)
+        .flat_map(|_| (offset + r.unit() * scale).to_le_bytes())
+        .collect()
+}
+
+/// Half or brain-float values of `n` values (`bf` picks BF16).
+fn half_data(r: &mut Rng, n: usize, scale: f32, offset: f32, bf: bool) -> Vec<u8> {
+    (0..n)
+        .flat_map(|_| {
+            let v = offset + r.unit() * scale;
+            if bf {
+                f32_to_bf16(v).to_le_bytes()
+            } else {
+                f32_to_f16(v).to_le_bytes()
+            }
+        })
+        .collect()
+}
+
+/// A tensor of `n` values of GGML type `ty`, with block payloads that are valid for the kind.
+fn payload(r: &mut Rng, ty: GgmlType, n: usize, scale: f32) -> Vec<u8> {
+    match ty {
+        GgmlType::F32 => f32_data(r, n, scale, 0.0),
+        GgmlType::F16 => half_data(r, n, scale, 0.0, false),
+        GgmlType::Bf16 => half_data(r, n, scale, 0.0, true),
+        GgmlType::Q8_0 => blocks(r, n, 32, 34, 100.0),
+        GgmlType::Iq2S => blocks(r, n, 256, 82, 0.0),
+        GgmlType::Q4K => blocks(r, n, 256, 144, 0.0),
+        other => panic!("fixture payload for {other:?} is not written by these tests"),
+    }
+}
+
+/// Random blocks of `block` values and `bytes` bytes. The f16 scale `d` of each block is small (at offset 0); Q4_K also
+/// gets a small `dmin` at offset 2. `quants` scales the i8 quants of Q8_0 blocks.
+fn blocks(r: &mut Rng, n: usize, block: usize, bytes: usize, quants: f32) -> Vec<u8> {
+    assert!(
+        n.is_multiple_of(block),
+        "{n} values is not a whole number of {block}-value blocks"
+    );
+    let mut out = Vec::with_capacity(n / block * bytes);
+    for _ in 0..n / block {
+        // Q4_K values are d * scale * nibble (scales up to 63, nibbles up to 15), so its d is 16 times smaller than the
+        // others: at the common scale the two-layer logits reach ~200 and drown the shared-expert term (S19-R056).
+        let base = if bytes == 144 { 0.0002 } else { 0.004 };
+        let d = f32_to_f16(base + base * 0.5 * r.unit().abs());
+        let start = out.len();
+        out.extend(d.to_le_bytes());
+        if bytes == 34 {
+            // Q8_0: 32 i8 quants
+            out.extend((0..32).map(|_| (r.unit() * quants) as i8 as u8));
+        } else {
+            // IQ2_S and Q4_K: random payload; Q4_K also gets a small dmin at offset 2
+            if bytes == 144 {
+                out.extend(f32_to_f16(0.0001 + 0.0001 * r.unit().abs()).to_le_bytes());
+            }
+            while out.len() - start < bytes {
+                out.push(r.next_u64() as u8);
+            }
+        }
+        debug_assert_eq!(out.len() - start, bytes);
+    }
+    out
+}
+
+struct Writer {
+    kv: Vec<(String, Value)>,
+    tensors: Vec<TensorSpec>,
+}
+
+impl Writer {
+    fn tensor(&mut self, r: &mut Rng, name: &str, dims: &[u64], ty: GgmlType, scale: f32) {
+        let n: usize = dims.iter().product::<u64>() as usize;
+        self.tensors.push(TensorSpec {
+            name: name.to_owned(),
+            dims: dims.to_vec(),
+            ty,
+            data: payload(r, ty, n, scale),
+        });
+    }
+
+    /// A norm gain of `n` values near 1 in type `ty`.
+    fn norm(&mut self, r: &mut Rng, name: &str, n: u64, ty: GgmlType) {
+        let data = match ty {
+            GgmlType::F32 => f32_data(r, n as usize, 0.1, 1.0),
+            _ => half_data(r, n as usize, 0.1, 1.0, ty == GgmlType::Bf16),
+        };
+        self.tensors.push(TensorSpec {
+            name: name.to_owned(),
+            dims: vec![n],
+            ty,
+            data,
+        });
+    }
+
+    /// An f32 vector (biases, shared gate vector).
+    fn f32_vec(&mut self, r: &mut Rng, name: &str, n: u64, scale: f32) {
+        self.tensors.push(TensorSpec {
+            name: name.to_owned(),
+            dims: vec![n],
+            ty: GgmlType::F32,
+            data: f32_data(r, n as usize, scale, 0.0),
+        });
+    }
+}
+
+/// Writes the GGUF bytes of `c`.
+///
+/// # Panics
+/// On a shape the fixture cannot hold (widths that are not multiples of the block sizes).
+#[must_use]
+pub fn write(c: &Cfg) -> Vec<u8> {
+    let mut r = Rng::new(c.seed | 1);
+    let prefix = match c.family {
+        Family::Qwen3Moe => "qwen3moe",
+        Family::Qwen2Moe => "qwen2moe",
+        Family::Mixtral => "llama",
+    };
+    let p = |s: &str| format!("{prefix}.{s}");
+    let mut kv: Vec<(String, Value)> = vec![
+        ("general.architecture".into(), Value::Str(prefix.into())),
+        (p("block_count"), Value::U32(c.n_layer as u32)),
+        (p("context_length"), Value::U32(256)),
+        (p("embedding_length"), Value::U32(c.e as u32)),
+        (p("attention.head_count"), Value::U32(c.nh as u32)),
+        (p("attention.head_count_kv"), Value::U32(c.nkv as u32)),
+        (p("attention.key_length"), Value::U32(c.hd as u32)),
+        (p("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
+        (p("expert_count"), Value::U32(c.ne as u32)),
+        (p("expert_used_count"), Value::U32(c.k as u32)),
+        (p("rope.freq_base"), Value::F32(10000.0)),
+        (p("rope.dimension_count"), Value::U32(c.hd as u32)),
+    ];
+    match c.family {
+        Family::Qwen3Moe => kv.push((p("expert_feed_forward_length"), Value::U32(c.nff as u32))),
+        Family::Qwen2Moe => {
+            kv.push((p("expert_feed_forward_length"), Value::U32(c.nff as u32)));
+            kv.push((
+                p("expert_shared_feed_forward_length"),
+                Value::U32(c.nsh as u32),
+            ));
+            kv.push((p("feed_forward_length"), Value::U32(c.nff as u32)));
+        }
+        Family::Mixtral => kv.push((p("feed_forward_length"), Value::U32(c.nff as u32))),
+    }
+    kv.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut w = Writer {
+        kv,
+        tensors: Vec::new(),
+    };
+    let (e, v, hd) = (c.e as u64, c.vocab as u64, c.hd as u64);
+    let (qdim, kvdim) = ((c.nh as u64) * hd, (c.nkv as u64) * hd);
+    let (ne, nff, nsh) = (c.ne as u64, c.nff as u64, c.nsh as u64);
+    let ov = |name: &str, dflt: GgmlType| -> GgmlType {
+        c.overrides
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or(dflt, |(_, t)| *t)
+    };
+    // embedding and head
+    w.tensor(&mut r, "token_embd.weight", &[e, v], c.embed, 0.5);
+    w.norm(&mut r, "output_norm.weight", e, c.norm);
+    if !c.tied {
+        let t = ov("output.weight", c.weight);
+        w.tensor(&mut r, "output.weight", &[e, v], t, 0.3);
+    }
+    for il in 0..c.n_layer {
+        let t = |s: &str| format!("blk.{il}.{s}");
+        w.norm(&mut r, &t("attn_norm.weight"), e, c.norm);
+        let names = [
+            ("attn_q.weight", vec![e, qdim]),
+            ("attn_k.weight", vec![e, kvdim]),
+            ("attn_v.weight", vec![e, kvdim]),
+            ("attn_output.weight", vec![qdim, e]),
+        ];
+        for (s, dims) in names {
+            let name = t(s);
+            let ty = ov(&name, c.weight);
+            w.tensor(&mut r, &name, &dims, ty, 0.25);
+        }
+        if c.family == Family::Qwen3Moe {
+            w.norm(&mut r, &t("attn_q_norm.weight"), hd, c.norm);
+            w.norm(&mut r, &t("attn_k_norm.weight"), hd, c.norm);
+        }
+        if c.biases {
+            w.f32_vec(&mut r, &t("attn_q.bias"), qdim, 0.05);
+            w.f32_vec(&mut r, &t("attn_k.bias"), kvdim, 0.05);
+            w.f32_vec(&mut r, &t("attn_v.bias"), kvdim, 0.05);
+        }
+        w.norm(&mut r, &t("ffn_norm.weight"), e, c.norm);
+        // the router: F32 or F16 values (F16 is dequantised on the host by the loader)
+        let router_t = c.router;
+        let router = if router_t == GgmlType::F16 {
+            half_data(&mut r, (ne * e) as usize, 0.6, 0.0, false)
+        } else {
+            f32_data(&mut r, (ne * e) as usize, 0.6, 0.0)
+        };
+        w.tensors.push(TensorSpec {
+            name: t("ffn_gate_inp.weight"),
+            dims: vec![e, ne],
+            ty: router_t,
+            data: router,
+        });
+        let ety = ov(&t("ffn_gate_exps.weight"), c.weight);
+        w.tensor(&mut r, &t("ffn_gate_exps.weight"), &[e, nff, ne], ety, 0.25);
+        let uty = ov(&t("ffn_up_exps.weight"), c.weight);
+        w.tensor(&mut r, &t("ffn_up_exps.weight"), &[e, nff, ne], uty, 0.25);
+        let dty = ov(&t("ffn_down_exps.weight"), c.weight);
+        w.tensor(&mut r, &t("ffn_down_exps.weight"), &[nff, e, ne], dty, 0.25);
+        if c.family == Family::Qwen2Moe {
+            w.f32_vec(&mut r, &t("ffn_gate_inp_shexp.weight"), e, 0.5);
+            let sg = ov(&t("ffn_gate_shexp.weight"), c.weight);
+            w.tensor(&mut r, &t("ffn_gate_shexp.weight"), &[e, nsh], sg, 0.25);
+            let su = ov(&t("ffn_up_shexp.weight"), c.weight);
+            w.tensor(&mut r, &t("ffn_up_shexp.weight"), &[e, nsh], su, 0.25);
+            let sd = ov(&t("ffn_down_shexp.weight"), c.weight);
+            w.tensor(&mut r, &t("ffn_down_shexp.weight"), &[nsh, e], sd, 0.25);
+        }
+    }
+    write_gguf(&w.kv, &w.tensors, 32)
+}

@@ -62,6 +62,7 @@ impl Weights {
     pub fn view(&self) -> LayerWeights<'_> {
         LayerWeights {
             kinds: self.kinds,
+            bias: Default::default(),
             attn_norm: &self.attn_norm,
             q_norm: &self.q_norm,
             k_norm: &self.k_norm,

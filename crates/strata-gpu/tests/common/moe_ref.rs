@@ -66,6 +66,11 @@ impl<'a> MoeCpu<'a> {
                 Matrix::new(w.router, GgmlType::F32, s.n_expert, e).expect("f32 router")
             }
             RouterType::Q8_0 => m(w.router, s.n_expert, e, WeightKind::Q8_0),
+            RouterType::F16 | RouterType::Bf16 => {
+                panic!(
+                    "the layer reference has no F16 or BF16 router; those are covered by gpu_model.rs"
+                )
+            }
         };
         let (sh_gate, sh_up, sh_down, sh_gate_inp) = match w.shared {
             Some(sh) => {
@@ -312,6 +317,11 @@ impl Owned {
                 rows.iter().flat_map(|v| v.to_le_bytes()).collect()
             }
             RouterType::Q8_0 => q8_0_rows(rng, s.n_expert, e, sc(e)),
+            RouterType::F16 | RouterType::Bf16 => {
+                panic!(
+                    "the layer reference generates no F16 or BF16 router; those are covered by gpu_model.rs"
+                )
+            }
         };
         let shared = (s.shared_ffn != 0).then(|| {
             let m = s.shared_ffn;
@@ -346,6 +356,7 @@ impl Owned {
     pub fn view(&self) -> MoeLayerWeights<'_> {
         MoeLayerWeights {
             kinds: self.kinds,
+            bias: Default::default(),
             attn_norm: &self.attn_norm,
             q_norm: &self.q_norm,
             k_norm: &self.k_norm,

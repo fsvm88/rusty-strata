@@ -7,7 +7,7 @@ use crate::gpu::{Gpu, GpuError};
 use crate::graph::Graph;
 use crate::kquant::AttnKinds;
 use crate::layer::LayerShape;
-use crate::ops::{AttnBuffers, AttnDims, Ops};
+use crate::ops::{AttnBuffers, AttnDims, Ops, RopeStyle};
 use crate::scratch::{Input, Scratch};
 
 /// Device-resident attention weights: f32 gains and the projections (raw GGUF bytes, each of its kind).
@@ -20,6 +20,15 @@ pub(crate) struct AttnDevice {
     pub wv: wgpu::Buffer,
     pub wo: wgpu::Buffer,
     pub kinds: AttnKinds,
+    /// Optional projection biases (S19-R052), uploaded when present.
+    pub bq: Option<wgpu::Buffer>,
+    pub bk: Option<wgpu::Buffer>,
+    pub bv: Option<wgpu::Buffer>,
+}
+
+/// An optional f32 bias vector on the device: `None` when the slice is empty (absent).
+pub(crate) fn bias_buffer(gpu: &Gpu, b: &[f32]) -> Option<wgpu::Buffer> {
+    (!b.is_empty()).then(|| gpu.upload(&crate::gpu::f32_bytes(b)))
 }
 
 /// The per-layer KV cache: keys and values `[max_ctx][n_kv][head_dim]` (f32, S19-R002). Persistent across tokens.
@@ -97,21 +106,40 @@ pub(crate) fn push_attention(
         kvdim as u32,
         e as u32,
     ));
-    g.push(ops.rmsnorm(&sc.q_raw, &d.q_norm, &sc.qn, hd as u32, nh as u32, eps));
-    g.push(ops.rmsnorm(&sc.k_raw, &d.k_norm, &sc.kn, hd as u32, nkv as u32, eps));
-    g.push(ops.rope(
-        &sc.qn,
+    // Biases come right after their matvec (llama.cpp `build_qkv`), before the norm or rope (S19-R052).
+    for (b, x, n) in [
+        (&d.bq, &sc.q_raw, qdim),
+        (&d.bk, &sc.k_raw, kvdim),
+        (&d.bv, &sc.v_raw, kvdim),
+    ] {
+        if let Some(b) = b {
+            g.push(ops.bias_add(b, x, n as u32));
+        }
+    }
+    // QK-norm (qwen3moe) normalises each head; without it the raw rows go straight to rope (S19-R052).
+    let (q_src, k_src) = if s.arch.qk_norm {
+        g.push(ops.rmsnorm(&sc.q_raw, &d.q_norm, &sc.qn, hd as u32, nh as u32, eps));
+        g.push(ops.rmsnorm(&sc.k_raw, &d.k_norm, &sc.kn, hd as u32, nkv as u32, eps));
+        (&sc.qn, &sc.kn)
+    } else {
+        (&sc.q_raw, &sc.k_raw)
+    };
+    let style: RopeStyle = s.arch.rope;
+    g.push(ops.rope_style(
+        q_src,
         &sc.q_rot,
         &sc.cs,
         &sc.tok,
         [nh as u32, hd as u32, 0],
+        style,
     ));
-    g.push(ops.rope(
-        &sc.kn,
+    g.push(ops.rope_style(
+        k_src,
         &cache.kc,
         &sc.cs,
         &sc.tok,
         [nkv as u32, hd as u32, kvdim as u32],
+        style,
     ));
     g.push(ops.copy_pos(&sc.v_raw, &cache.vc, &sc.tok, kvdim as u32));
     g.push(ops.attention(

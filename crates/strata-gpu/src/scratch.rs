@@ -62,6 +62,9 @@ impl QuantPair {
         match a {
             ActKind::Q8_0 => (&self.q8, &self.q8_d),
             ActKind::Q8K => (&self.qk, &self.qk_d),
+            ActKind::F32 => {
+                unreachable!("F32 activations are not in a QuantPair (use Scratch::quant)")
+            }
         }
     }
 }
@@ -133,6 +136,8 @@ pub(crate) struct Scratch {
     pub sh_u: wgpu::Buffer,
     /// Shared-expert SwiGLU (`m`).
     pub sh_act: wgpu::Buffer,
+    /// The router's input rounded to F16 or BF16 (S19-R048), `e` values.
+    pub rh: wgpu::Buffer,
     /// Shared-expert output (`e`).
     pub sh_out: wgpu::Buffer,
     /// Rope table of the token (`hd` f32).
@@ -183,6 +188,7 @@ impl Scratch {
         let sh_g = buf(d.m)?;
         let sh_u = buf(d.m)?;
         let sh_act = buf(d.m)?;
+        let rh = buf(d.e)?;
         let sh_out = buf(d.e)?;
         let cs = buf(d.hd)?;
         let tok = gpu.uniform(&[0, 1, 0, 0]);
@@ -221,6 +227,7 @@ impl Scratch {
             sh_g,
             sh_u,
             sh_act,
+            rh,
             sh_out,
             cs,
             tok,
@@ -232,6 +239,46 @@ impl Scratch {
             qhead,
             bytes,
         })
+    }
+
+    /// The bytes [`Scratch::new`] allocates for `d`, computed on the host (S19-R053: the loader's budget check runs before
+    /// any device buffer exists). A unit test checks it against a real arena.
+    #[must_use]
+    pub fn planned_bytes(d: ScratchDims) -> u64 {
+        let f32s = [
+            d.e,
+            d.e,
+            d.qdim,
+            d.kvdim,
+            d.kvdim,
+            d.qdim,
+            d.kvdim,
+            d.qdim,
+            d.nh * d.mc,
+            d.qdim,
+            d.e,
+            d.e,
+            d.ffn,
+            d.ffn,
+            d.ffn,
+            d.down,
+            d.ne,
+            d.ne,
+            1,
+            d.m,
+            d.m,
+            d.m,
+            d.e,
+            d.hd,
+            d.e,
+        ];
+        let mut b: u64 = f32s.iter().map(|&n| (n.max(1) * 4) as u64).sum();
+        b += 16;
+        for n in [d.e, d.qdim, d.e, d.ffn, d.m, d.e] {
+            let n = n.max(4);
+            b += (2 * n + n.div_ceil(32) * 4 + n.div_ceil(256) * 4) as u64;
+        }
+        b
     }
 
     /// Device bytes this arena holds (every buffer it allocated; the padding of [`Gpu::buffer`] is included).
@@ -254,6 +301,17 @@ impl Scratch {
     /// The quantised copy of `input` in activation type `kind`: quants, then scales.
     #[must_use]
     pub fn quant(&self, input: Input, kind: ActKind) -> (&wgpu::Buffer, &wgpu::Buffer) {
+        if kind == ActKind::F32 {
+            // F32 kinds read the f32 values of the input itself (S19-R049); the second slot is unused
+            let x = match input {
+                Input::H1 => &self.h1,
+                Input::Att => &self.att,
+                Input::H2 | Input::Head => &self.h2,
+                Input::Act => &self.act,
+                Input::Shared => &self.sh_act,
+            };
+            return (x, x);
+        }
         self.pair(input).get(kind)
     }
 
@@ -269,12 +327,73 @@ impl Scratch {
     ) {
         let mut done: Vec<ActKind> = Vec::new();
         for &kind in kinds {
-            if done.contains(&kind) {
+            if kind == ActKind::F32 || done.contains(&kind) {
+                // F32 kinds read the values as they are (S19-R049): nothing to quantise
                 continue;
             }
             done.push(kind);
             let (q, d) = self.pair(input).get(kind);
             g.push(ops.quantize_act(kind, x, q, d, n as u32));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // covers S19-R053
+    #[test]
+    fn planned_arena_bytes_match_the_allocated_arena_formula() {
+        // The formula alone (no device): the sizes of Scratch::new for an MoE shape with a shared expert.
+        let d = ScratchDims {
+            e: 256,
+            qdim: 256,
+            kvdim: 128,
+            hd: 64,
+            nh: 4,
+            mc: 32,
+            ffn: 256,
+            down: 256,
+            ne: 8,
+            m: 256,
+        };
+        let planned = Scratch::planned_bytes(d);
+        // Recount by hand: 25 f32 buffers (sum of max(n,1)*4), 16 bytes of token uniform, six quant pairs.
+        let f32_total: usize = [
+            256,
+            256,
+            256,
+            128,
+            128,
+            256,
+            128,
+            256,
+            4 * 32,
+            256,
+            256,
+            256,
+            256,
+            256,
+            256,
+            256,
+            8,
+            8,
+            1,
+            256,
+            256,
+            256,
+            256,
+            64,
+            256,
+        ]
+        .iter()
+        .map(|n| n * 4)
+        .sum();
+        let pairs: usize = [256usize, 256, 256, 256, 256, 256]
+            .iter()
+            .map(|&n| 2 * n + (n / 32) * 4 + (n / 256) * 4)
+            .sum();
+        assert_eq!(planned, (f32_total + 16 + pairs) as u64);
     }
 }

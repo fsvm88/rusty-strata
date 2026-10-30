@@ -19,27 +19,32 @@
 //! `Ok(None)` when no Vulkan adapter exists, so callers can skip.
 
 mod attn;
+mod engine;
 mod gdn;
 mod gpu;
 mod graph;
 mod kquant;
 mod layer;
 mod matvec;
+mod model;
 mod moe_layer;
 mod ops;
 mod scratch;
 mod stack;
 
+pub use engine::{EngineError, EngineOptions, GpuEngine, Loaded, load_on};
 pub use gdn::GdnStep;
 pub use gpu::{Gpu, GpuError, f32_bytes};
 pub use graph::{Copy, Graph, Step, Timer, step_spans_ns};
 pub use kquant::{ActKind, AttnKinds, LayerKinds, MoeKinds, WeightKind, iq2s_grid_bytes};
-pub use layer::{DenseLayer, LayerShape, LayerTrace, LayerWeights};
+pub use layer::{AttnArch, AttnBias, DenseLayer, LayerShape, LayerTrace, LayerWeights};
 pub use matvec::{Call, DeviceMatrix, MatvecKernels, Weights, batch_wall_ns, gpu_spans_ns};
+pub use model::{EmbedSpec, LayerSpec, LoadError, MemoryPlan, SharedSpec, Spec};
 pub use moe_layer::{
     MoeLayer, MoeLayerTrace, MoeLayerWeights, MoeShape, RouterType, SharedWeights,
 };
-pub use ops::{AttnBuffers, AttnDims, ExpertDims, Ops, rope_table};
+pub use ops::{AttnBuffers, AttnDims, EmbedKind, ExpertDims, Ops, RopeStyle, rope_table};
 pub use stack::{
-    Head, MAX_VOCAB, Stack, StackLayer, StackLayerTrace, StackMemory, StackTrace, TokenOut,
+    Embedding, Head, MAX_VOCAB, Stack, StackLayer, StackLayerTrace, StackMemory, StackTrace,
+    TokenOut,
 };

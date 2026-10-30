@@ -2,6 +2,10 @@
 #![allow(dead_code, missing_docs)]
 
 pub mod check;
+/// The engine's own fixture writers (oracle-pinned, width 64), compiled into this test crate unchanged.
+#[path = "../../../strata-engine/tests/common/mod.rs"]
+pub mod engine_fx;
+pub mod fixture;
 pub mod layer_ref;
 pub mod moe_ref;
 
@@ -98,6 +102,7 @@ pub fn kquant_rows(
     use strata_gpu::WeightKind;
     let bb = kind.block_bytes();
     let scale_at: &[usize] = match kind {
+        WeightKind::F32 => &[],
         WeightKind::Q8_0
         | WeightKind::Q2_0
         | WeightKind::Iq4Nl
@@ -166,4 +171,9 @@ pub fn process_vram_bytes() -> u64 {
         }
     }
     total
+}
+
+/// The little-endian bytes of `x` (test uploads).
+pub fn f32_bytes_of(x: &[f32]) -> Vec<u8> {
+    x.iter().flat_map(|v| v.to_le_bytes()).collect()
 }

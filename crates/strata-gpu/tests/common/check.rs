@@ -10,6 +10,7 @@ use strata_gpu::ActKind;
 /// CPU's), counted per block.
 pub fn quant_flips(act: ActKind, cpu_side: &[f32], dev_side: &[f32]) -> usize {
     match act {
+        ActKind::F32 => 0,
         ActKind::Q8_0 => {
             let (a, b) = (quantize_q8_0(cpu_side), quantize_q8_0(dev_side));
             a.iter()

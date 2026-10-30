@@ -5,11 +5,11 @@
 
 use strata_engine::linear::Matrix;
 
-use crate::attn::{AttnDevice, KvCache, push_attention};
+use crate::attn::{AttnDevice, KvCache, bias_buffer, push_attention};
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Timer};
 use crate::kquant::{ActKind, MoeKinds, WeightKind};
-use crate::layer::{LayerShape, Readout, check_len, run_token};
+use crate::layer::{AttnBias, LayerShape, Readout, check_bias, check_len, run_token};
 use crate::ops::{ExpertDims, Ops};
 use crate::scratch::{Input, Scratch, ScratchDims};
 
@@ -20,6 +20,11 @@ pub enum RouterType {
     F32,
     /// Q8_0 blocks, the S19-R004 path on the expert input's quantisation.
     Q8_0,
+    /// F32 values (dequantised from F16 on the host, exact), with the input rounded to F16 first, as the CPU rounds the
+    /// input of an F16 matrix (S19-R048).
+    F16,
+    /// F32 values (dequantised from BF16 on the host, exact), with the input rounded to BF16 first (S19-R048).
+    Bf16,
 }
 
 /// Shape of one MoE layer (spec S19-R018). `layer.ffn` is the routed expert width.
@@ -90,7 +95,9 @@ pub struct MoeLayerWeights<'a> {
     pub kinds: MoeKinds,
     /// Attention input norm gain `[n_embd]`.
     pub attn_norm: &'a [f32],
-    /// Per-head query norm gain `[head_dim]`.
+    /// Optional QKV biases (empty slices are absent, S19-R052).
+    pub bias: AttnBias<'a>,
+    /// Per-head query norm gain `[head_dim]` (used only when the layer's `arch.qk_norm` is set).
     pub q_norm: &'a [f32],
     /// Per-head key norm gain `[head_dim]`.
     pub k_norm: &'a [f32],
@@ -144,8 +151,11 @@ fn check_weights(s: &MoeShape, w: &MoeLayerWeights) -> Result<(), GpuError> {
     let (e, hd, nh, nkv, f) = (l.n_embd, l.head_dim, l.n_head, l.n_kv_head, l.ffn);
     let (qdim, kvdim) = (nh * hd, nkv * hd);
     check_len("attn_norm", w.attn_norm.len(), e)?;
-    check_len("q_norm", w.q_norm.len(), hd)?;
-    check_len("k_norm", w.k_norm.len(), hd)?;
+    if l.arch.qk_norm {
+        check_len("q_norm", w.q_norm.len(), hd)?;
+        check_len("k_norm", w.k_norm.len(), hd)?;
+    }
+    check_bias(&w.bias, qdim, kvdim)?;
     check_len("ffn_norm", w.ffn_norm.len(), e)?;
     let k = w.kinds;
     check_kind("q", w.q, qdim, e, 1, k.attn.q)?;
@@ -153,7 +163,9 @@ fn check_weights(s: &MoeShape, w: &MoeLayerWeights) -> Result<(), GpuError> {
     check_kind("v", w.v, kvdim, e, 1, k.attn.v)?;
     check_kind("o", w.o, e, qdim, 1, k.attn.o)?;
     match s.router {
-        RouterType::F32 => check_len("router (f32 bytes)", w.router.len(), s.n_expert * e * 4)?,
+        RouterType::F32 | RouterType::F16 | RouterType::Bf16 => {
+            check_len("router (f32 bytes)", w.router.len(), s.n_expert * e * 4)?
+        }
         RouterType::Q8_0 => check_kind("router", w.router, s.n_expert, e, 1, WeightKind::Q8_0)?,
     }
     check_kind("gate stack", w.gate, f, e, s.n_expert, k.gate)?;
@@ -285,6 +297,9 @@ impl MoeDev {
             | wgpu::BufferUsages::COPY_DST;
         let gain = |g: &[f32]| gpu.upload(&f32_bytes(g));
         let attn = AttnDevice {
+            bq: bias_buffer(gpu, w.bias.q),
+            bk: bias_buffer(gpu, w.bias.k),
+            bv: bias_buffer(gpu, w.bias.v),
             attn_norm: gain(w.attn_norm),
             q_norm: gain(w.q_norm),
             k_norm: gain(w.k_norm),
@@ -351,6 +366,10 @@ impl MoeDev {
             RouterType::F32 => {
                 g.push(ops.matvec_f32(&self.router, &sc.h2, &sc.logits, ne as u32, e as u32))
             }
+            RouterType::F16 | RouterType::Bf16 => {
+                g.push(ops.round_act(&sc.h2, &sc.rh, e as u32, s.router == RouterType::Bf16));
+                g.push(ops.matvec_f32(&self.router, &sc.rh, &sc.logits, ne as u32, e as u32))
+            }
             RouterType::Q8_0 => {
                 let (qa_r, da_r) = sc.quant(Input::H2, ActKind::Q8_0);
                 g.push(ops.matvec(&self.router, qa_r, da_r, &sc.logits, ne as u32, e as u32))
@@ -380,6 +399,7 @@ impl MoeDev {
         // The SwiGLU writes the activation and quantises it in the down kind's activation type (S19-R016, S19-R028).
         let (qa_act, da_act) = sc.quant(Input::Act, kd.down.act());
         match kd.down.act() {
+            ActKind::F32 => g.push(ops.silu_mul(&sc.gate, &sc.up, &sc.act, (k * f) as u32)),
             ActKind::Q8_0 => {
                 g.push(ops.swiglu_quant(&sc.gate, &sc.up, &sc.act, qa_act, da_act, (k * f) as u32))
             }
@@ -550,10 +570,10 @@ impl MoeLayer {
             )));
         }
         if self.pos >= l.max_ctx {
-            return Err(GpuError::Shape(format!(
-                "context full: position {} of {}",
-                self.pos, l.max_ctx
-            )));
+            return Err(GpuError::ContextFull {
+                pos: self.pos,
+                max: l.max_ctx,
+            });
         }
         let io = Readout {
             x_in: &self.dev.x_in,
