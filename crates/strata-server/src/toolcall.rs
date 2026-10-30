@@ -5,6 +5,8 @@ use serde_json::{Map, Value};
 
 const OPEN: &str = "<tool_call>";
 const CLOSE: &str = "</tool_call>";
+const FUNC_START: &str = "<function=";
+const FUNC_END: &str = "</function>";
 
 /// What the parser produces.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +33,81 @@ pub struct ToolParser {
     trimmed: String,
     /// opt-in `tool_call_recovery` (S12d-R009)
     recover: bool,
+    /// markdown state of the answer text emitted so far (S12d-R011)
+    code: Code,
+    /// a call opened without its `<tool_call>` wrapper is being read (S12d-R011)
+    bare: bool,
+}
+
+/// Markdown code state of the answer text (S12d-R011): inside a ``` fence, or after an unclosed single backtick.
+#[derive(Debug, Clone)]
+struct Code {
+    fence: bool,
+    ticks: bool,
+    /// only whitespace so far on the current line
+    line_ws: bool,
+    /// the current line so far holds only whitespace and backticks (a fence opener may still come)
+    head: bool,
+    /// backticks at the start of the current line
+    run: u8,
+}
+
+impl Code {
+    fn new() -> Self {
+        Self {
+            fence: false,
+            ticks: false,
+            line_ws: true,
+            head: true,
+            run: 0,
+        }
+    }
+
+    fn feed(&mut self, text: &str) {
+        for c in text.chars() {
+            match c {
+                '\n' => {
+                    self.line_ws = true;
+                    self.head = true;
+                    self.run = 0;
+                }
+                '`' => {
+                    if !self.fence {
+                        self.ticks = !self.ticks;
+                    }
+                    self.line_ws = false;
+                    if self.head {
+                        self.run += 1;
+                        if self.run == 3 {
+                            self.fence = !self.fence;
+                            self.ticks = false;
+                            self.head = false;
+                        }
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if self.run > 0 {
+                        self.head = false;
+                    }
+                }
+                _ => {
+                    self.line_ws = false;
+                    self.head = false;
+                }
+            }
+        }
+    }
+
+    /// A call opened here would start a line outside code.
+    fn open_line_start(&self) -> bool {
+        !self.fence && !self.ticks && self.line_ws
+    }
+}
+
+/// A bare `<function=` candidate (S12d-R011): decided at this position, or the name is still arriving.
+enum Bare {
+    Found(usize),
+    Pending(usize),
 }
 
 impl ToolParser {
@@ -43,6 +120,8 @@ impl ToolParser {
             in_call: false,
             trimmed: String::new(),
             recover: false,
+            code: Code::new(),
+            bare: false,
         }
     }
 
@@ -53,11 +132,17 @@ impl ToolParser {
         self
     }
 
-    fn holdback(buf: &str) -> usize {
-        (1..OPEN.len().min(buf.len() + 1))
+    fn holdback(buf: &str, lit: &str) -> usize {
+        (1..lit.len().min(buf.len() + 1))
             .rev()
-            .find(|&k| buf.is_char_boundary(buf.len() - k) && buf.ends_with(&OPEN[..k]))
+            .find(|&k| buf.is_char_boundary(buf.len() - k) && buf.ends_with(&lit[..k]))
             .unwrap_or(0)
+    }
+
+    /// Text that is final content: it also advances the code state (S12d-R011).
+    fn content(&mut self, text: String) -> ToolEvent {
+        self.code.feed(&text);
+        ToolEvent::Content(text)
     }
 
     /// Feeds text and returns the events that are final.
@@ -77,32 +162,80 @@ impl ToolParser {
                             .into_iter()
                             .map(|(name, arguments)| ToolEvent::Call { name, arguments }),
                     ),
-                    None => out.push(ToolEvent::Content(format!(
-                        "{}{OPEN}{body}{CLOSE}",
-                        std::mem::take(&mut self.trimmed)
-                    ))),
+                    None => {
+                        let text =
+                            format!("{}{OPEN}{body}{CLOSE}", std::mem::take(&mut self.trimmed));
+                        out.push(self.content(text));
+                    }
                 }
                 self.trimmed.clear();
                 continue;
             }
-            if let Some(i) = self.buf.find(OPEN) {
+            if self.bare {
+                // S12d-R011: the call ends at its </function>; an immediately following stray </tool_call> is dropped
+                let Some(e) = self.buf.find(FUNC_END).map(|i| i + FUNC_END.len()) else {
+                    break;
+                };
+                let after = &self.buf[e..];
+                let rest = after.trim_start();
+                let drop = if rest.starts_with(CLOSE) {
+                    after.len() - rest.len() + CLOSE.len()
+                } else if CLOSE.starts_with(rest) {
+                    break; // the stray closer may still be on its way
+                } else {
+                    0
+                };
+                let body: String = self.buf.drain(..e).collect();
+                self.buf.drain(..drop);
+                out.extend(self.bare_call(body));
+                continue;
+            }
+            let open = self.buf.find(OPEN);
+            // S12d-R011: a bare call opens before any wrapped opener
+            match self.bare_opener(open.unwrap_or(self.buf.len())) {
+                Some(Bare::Found(p)) => {
+                    let before: String = self.buf.drain(..p).collect();
+                    let kept = before.trim_end();
+                    self.trimmed = before[kept.len()..].to_owned();
+                    if !kept.is_empty() {
+                        out.push(self.content(kept.to_owned()));
+                    }
+                    self.bare = true;
+                    continue;
+                }
+                Some(Bare::Pending(p)) => {
+                    // the whitespace before it stays held: it is dropped only if the call is read
+                    let kept = self.buf[..p].trim_end().len();
+                    if kept > 0 {
+                        let text: String = self.buf.drain(..kept).collect();
+                        out.push(self.content(text));
+                    }
+                    break;
+                }
+                None => {}
+            }
+            if let Some(i) = open {
                 let before: String = self.buf.drain(..i).collect();
                 self.buf.drain(..OPEN.len());
                 let kept = before.trim_end();
                 self.trimmed = before[kept.len()..].to_owned();
                 if !kept.is_empty() {
-                    out.push(ToolEvent::Content(kept.to_owned()));
+                    out.push(self.content(kept.to_owned()));
                 }
                 self.in_call = true;
                 continue;
             }
             // no opener yet: hold back a possible partial opener and any whitespace that might precede a call
-            let keep_open = Self::holdback(&self.buf);
+            let mut keep_open = Self::holdback(&self.buf, OPEN);
+            if self.recover {
+                keep_open = keep_open.max(Self::holdback(&self.buf, FUNC_START));
+            }
             let end = self.buf.len() - keep_open;
             let ws = self.buf[..end].len() - self.buf[..end].trim_end().len();
             let emit = end - ws;
             if emit > 0 {
-                out.push(ToolEvent::Content(self.buf.drain(..emit).collect()));
+                let text: String = self.buf.drain(..emit).collect();
+                out.push(self.content(text));
             }
             break;
         }
@@ -111,6 +244,30 @@ impl ToolParser {
 
     /// Ends the stream: held text and a cut call become content.
     pub fn finish(&mut self) -> Vec<ToolEvent> {
+        if self.bare {
+            if let Some(e) = self.buf.find(FUNC_END).map(|i| i + FUNC_END.len()) {
+                // a complete bare call: a stray closer right after it is dropped, the rest is content
+                let body: String = self.buf.drain(..e).collect();
+                let mut out = self.bare_call(body);
+                let rest = std::mem::take(&mut self.buf);
+                let tail = rest
+                    .trim_start()
+                    .strip_prefix(CLOSE)
+                    .unwrap_or(rest.as_str());
+                if !tail.is_empty() {
+                    out.push(self.content(tail.to_owned()));
+                }
+                return out;
+            }
+            // cut inside a bare call: the text is content, no call (S12d-R005)
+            self.bare = false;
+            let text = format!(
+                "{}{}",
+                std::mem::take(&mut self.trimmed),
+                std::mem::take(&mut self.buf)
+            );
+            return vec![ToolEvent::Content(text)];
+        }
         let rest = std::mem::take(&mut self.buf);
         let text = if self.in_call {
             format!("{}{OPEN}{rest}", std::mem::take(&mut self.trimmed))
@@ -122,6 +279,43 @@ impl ToolParser {
             Vec::new()
         } else {
             vec![ToolEvent::Content(text)]
+        }
+    }
+
+    /// recover (S12d-R011): the first `<function=NAME>` before `limit` that opens a call without its wrapper: at the
+    /// start of a line (only whitespace before it) outside code, NAME a declared tool. `Pending` while NAME is still
+    /// arriving.
+    fn bare_opener(&self, limit: usize) -> Option<Bare> {
+        if !self.recover {
+            return None;
+        }
+        let mut from = 0;
+        while let Some(k) = self.buf[from..limit].find(FUNC_START) {
+            let p = from + k;
+            let mut code = self.code.clone();
+            code.feed(&self.buf[..p]);
+            if code.open_line_start() {
+                let rest = &self.buf[p + FUNC_START.len()..];
+                match rest.find('>') {
+                    Some(gt) if self.schemas.contains_key(&rest[..gt]) => {
+                        return Some(Bare::Found(p));
+                    }
+                    None if !rest.contains(char::is_whitespace) => return Some(Bare::Pending(p)),
+                    _ => {}
+                }
+            }
+            from = p + 1;
+        }
+        None
+    }
+
+    /// A call read without its wrapper (S12d-R011); if it does not parse, its text is content.
+    fn bare_call(&mut self, body: String) -> Vec<ToolEvent> {
+        self.bare = false;
+        let lead = std::mem::take(&mut self.trimmed);
+        match self.parse_call(&body) {
+            Some((name, arguments)) => vec![ToolEvent::Call { name, arguments }],
+            None => vec![self.content(format!("{lead}{body}"))],
         }
     }
 

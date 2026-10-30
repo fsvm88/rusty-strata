@@ -18,7 +18,7 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 
 ## later session
 - Added S12d-R009 (opt-in `server.tool_call_recovery`: JSON `{"name","arguments"}` inside `<tool_call>`), commit b08e499; `scripts/ci.sh` exit 0. S12b/S12d status headers corrected (forced `tool_choice` was already done).
-- Still open in S12d: `tool_start`/`tool_args` streaming, reasoning rescue, bare `<function=` recovery (R010 added opener and batch).
+- Still open in S12d: `tool_start`/`tool_args` streaming, reasoning rescue, (R010 added opener and batch, R011 the bare `<function=` form).
 
 ## Current state
 - Working (test-only, not a backend): CPU reference engine for `qwen35moe`, `qwen4exp` (real files), `qwen3moe`, `qwen2moe`,

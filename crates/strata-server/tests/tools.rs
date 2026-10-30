@@ -332,3 +332,52 @@ fn recovery_reads_parameter_opener_and_batches() {
     let bad = "<tool_call>\n<parameter=nope>\n<parameter=city>\nX\n</parameter>\n</tool_call>";
     assert_eq!(go(true, bad), vec![ToolEvent::Content(bad.into())]);
 }
+
+// covers S12d-R011
+#[test]
+fn recovery_reads_bare_function_calls() {
+    let go = |on: bool, chunks: &[&str]| {
+        let mut p = ToolParser::new(schemas()).with_recovery(on);
+        let mut out = Vec::new();
+        for c in chunks {
+            out.extend(p.push(c));
+        }
+        out.extend(p.finish());
+        merged(out)
+    };
+    let call = ToolEvent::Call {
+        name: "get_weather".into(),
+        arguments: json!({"city": "Paris"}),
+    };
+    let bare = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>";
+    let text = format!("Checking.\n{bare}\n</tool_call>");
+    let want = vec![ToolEvent::Content("Checking.".into()), call.clone()];
+    assert_eq!(go(true, &[&text]), want);
+    // one char at a time gives the same events
+    let chars: Vec<String> = text.chars().map(String::from).collect();
+    let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
+    assert_eq!(go(true, &refs), want, "chunking must not matter");
+    // off by default: the whole text stays content
+    assert_eq!(go(false, &[&text]), vec![ToolEvent::Content(text.clone())]);
+    // mid-line: not a call
+    let mid = format!("Call it as {bare}");
+    assert_eq!(go(true, &[&mid]), vec![ToolEvent::Content(mid.clone())]);
+    // inside a code fence: not a call
+    let fenced = format!("```\n{bare}\n```");
+    assert_eq!(
+        go(true, &[&fenced]),
+        vec![ToolEvent::Content(fenced.clone())]
+    );
+    // inline code left open: not a call
+    let ticked = format!("Use `{bare}");
+    assert_eq!(
+        go(true, &[&ticked]),
+        vec![ToolEvent::Content(ticked.clone())]
+    );
+    // undeclared name: content
+    let other = bare.replace("get_weather", "nope");
+    assert_eq!(go(true, &[&other]), vec![ToolEvent::Content(other.clone())]);
+    // cut mid-call: content, no call
+    let cut = format!("Checking.\n{}", &bare[..30]);
+    assert_eq!(go(true, &[&cut]), vec![ToolEvent::Content(cut.clone())]);
+}
