@@ -33,10 +33,11 @@ mod scratch;
 mod stack;
 
 pub use engine::{
-    EngineError, EngineOptions, GpuEngine, HybridEngine, Loaded, Split, load_on, load_on_traced,
+    DEFAULT_VRAM_RESERVE, DeviceLoss, DevicePlacement, EngineError, EngineOptions, GpuEngine,
+    HybridEngine, Loaded, Placement, Split, load_on, load_on_traced,
 };
 pub use gdn::GdnStep;
-pub use gpu::{Gpu, GpuError, f32_bytes};
+pub use gpu::{Gpu, GpuError, f32_bytes, free_vram_from};
 pub use graph::{Copy, Graph, Step, Timer, step_spans_ns};
 pub use kquant::{ActKind, AttnKinds, LayerKinds, MoeKinds, WeightKind, iq2s_grid_bytes};
 pub use layer::{AttnArch, AttnBias, DenseLayer, LayerShape, LayerTrace, LayerWeights};

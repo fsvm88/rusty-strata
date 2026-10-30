@@ -1,6 +1,6 @@
 # Session state (crash-resume journal)
 
-Updated (S19 G3b: model loader and GpuEngine for qwen3moe, qwen2moe, mixtral on synthetic files).
+Updated (S19 G3c step 3: device-loss replay R065, free-VRAM Auto placement R063; see the entry below).
 Committed (see `git log`); the G3b commit is the latest. Session ended at the user's request (goal cleared, machine shut down after the final commit). `scripts/ci.sh` exit 0 with a GPU
 adapter (`ci_final_gpu.log`) and exit 0 with `STRATA_TEST_GPU=0` (`ci_final_nogpu.log`); 591 passed, 0 failed, 26 ignored in
 both; spec coverage 371/385, S19 52/58 (R001, R002, R031, R032, R046 and R058 are uncovered: four predate G3b, R046 and R058
@@ -25,6 +25,8 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - later: S12d R009-R015 (recovery forms, streaming args on 3 APIs, reasoning rescue, #210 block end), S14 R014/R015, S15 R002/R005/R023/R024, S06 R020/R021 + S13-R011 (`speculation.accept`), qwen3moe Q8_0 deviation explained (quantiser-flip cascade), G3c designed (S19-R060..R067, ADR 0014: layer split, option A) and its CPU side built (`embed`/`forward_layers`/`head` in the 3 engines, S19-R061, bit-identical). Next for G3c: device prefix mode (read residual after K layers), `GpuEngine` hybrid step, free-VRAM measurement for K. Known cost: qwen2moe/mixtral build `format!` trace names per layer even with NoTrace (fix before G3c timing).
 
 - (S19 G3c steps 1 and 2, NOT committed): Part 0: `Tracer::enabled` (default true, `NoTrace` false), qwen2moe's trace-name `format!` calls skipped when disabled; mixtral had none. Step 2: `Stack::new_prefix_with_embedding` / `forward_prefix`, `Spec::plan_prefix` / `largest_prefix`, `Split` (Refuse | Auto | Layers), `HybridEngine` (engine.rs), tests `crates/strata-gpu/tests/hybrid_model.rs` (10 tests). Mutations M1 (tail at K-1), M2 (tail at K+1), M3 (residual zeroed) each fail. `scripts/ci.sh` exit 0 both ways: 671 passed, 0 failed, 28 ignored; spec coverage S19 54 -> 59 of 67. Not built: R065 (loss replay), free-VRAM read and allocation retry (R063), host-input prefix (R062), R066 (c) and (e). Next: N=4 shapes, timing, then R065 if wanted.
+
+- (S19 G3c step 3, NOT committed): R065 device-loss replay (`HybridEngine::step_logits` catches `GpuError::DeviceLost`, replays the token history into a fresh CPU state of all N layers (D9), sets K=0 (D10), `device_lost` record; tests `tests/hybrid_loss.rs`, 36 forced-loss streams, bit-identical after the loss; mutation of D9 fails at the first case). R063 free VRAM: `free_vram_from` (sysfs, pci bus id of the adapter), `HybridEngine::load_with` with `DevicePlacement` (free, injected OOM), `Auto` takes min(budget, free - 700 MiB) and retries K-1 on OOM (`tests/hybrid_vram.rs`, 6 tests; real card read 16616321024 bytes free at the time). `tests/common/hybrid.rs` now holds the shared corpus helpers. `cargo test --workspace`: 680 passed, 28 ignored; STRATA_TEST_GPU=0 strata-gpu: 76 passed, 10 ignored; spec coverage 393/407. Next: R066 (e) timing, if wanted; the replay cost is not measured.
 
 ## Current state
 - Working (test-only, not a backend): CPU reference engine for `qwen35moe`, `qwen4exp` (real files), `qwen3moe`, `qwen2moe`,

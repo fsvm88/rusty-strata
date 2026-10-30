@@ -50,7 +50,7 @@ Status column is the spec's own status line. Coverage is what `cargo run -q -p x
 | [S17c](specs/S17c-qwen2moe.md) | `qwen2moe` | implemented; llama.cpp oracle on a synthetic file; open S17c-U12 (Q8_0 float-order deviation); no real file |
 | [S17d](specs/S17d-mixtral.md) | Mixtral (`llama` with experts) | implemented; llama.cpp oracle on a synthetic file; Q8_0 drift finding closed (ADR 0008); no real file |
 | S18 | Vision input | deferred (not requested; no spec file) |
-| [S19](specs/S19-gpu-backend.md) | GPU backend: device graph, op list, numerics, memory budget, MoE, integer kernels, typed errors, multi-layer graph, model loader and GpuEngine (G3b), G1-G5 | drafted; G1 (dense layer), G2 (MoE layer, R013-R020), G2b (integer kernels for all twelve weight types, R021-R034), G2c (typed errors, device-loss state, shared arena, R035-R040) and G3a (N-layer graph with head and argmax, R041-R046) implemented as test-only harnesses; G3b (loader, GpuEngine, S19-R047..R058) implemented as a test-only harness on synthetic files; G4, G5 not started; G3c (residency with a CPU fallback by layer split, S19-R060..R067, ADR 0014): step 1 (CPU partial forward) and step 2 (device prefix stack, `HybridEngine` with `Split`, synthetic-file parity for qwen3moe, qwen2moe and mixtral at K=0, K=1, K=N-1 and K=N) built as test-only harnesses; loss replay (R065) and the free-VRAM figure not built; no timing yet |
+| [S19](specs/S19-gpu-backend.md) | GPU backend: device graph, op list, numerics, memory budget, MoE, integer kernels, typed errors, multi-layer graph, model loader and GpuEngine (G3b), G1-G5 | drafted; G1 (dense layer), G2 (MoE layer, R013-R020), G2b (integer kernels for all twelve weight types, R021-R034), G2c (typed errors, device-loss state, shared arena, R035-R040) and G3a (N-layer graph with head and argmax, R041-R046) implemented as test-only harnesses; G3b (loader, GpuEngine, S19-R047..R058) implemented as a test-only harness on synthetic files; G4, G5 not started; G3c (residency with a CPU fallback by layer split, S19-R060..R067, ADR 0014): step 1 (CPU partial forward), step 2 (device prefix stack, `HybridEngine` with `Split`, synthetic-file parity for qwen3moe, qwen2moe and mixtral at K=0, K=1, K=N-1 and K=N) and step 3 (device-loss replay on the CPU, R065; free-VRAM read from sysfs and the `Auto` OOM retry, R063) built as test-only harnesses; no timing yet (R066 e) |
 
 Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S18) with the same statuses.
 
@@ -69,7 +69,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S18) w
 - [0011](decisions/0011-k-quant-kernels-on-device.md) Integer matvec kernels on the device: `WeightKind` with CPU activation types, device Q8_K and Q8_0 quantisers, `dot4I8Packed` with a sign split, lookup tables as storage buffers; the flip-sweep finding (G2b harness)
 - [0013](decisions/0013-model-loader-and-gpu-engine.md) Model loader and GpuEngine on the device: no new crate, the engine's loaders validate, F16/BF16 router rounding, device embedding gather, budget before upload (G3b harness)
 - [0012](decisions/0012-multi-layer-graph-and-typed-errors.md) Multi-layer device graph: error scopes and a device-loss state, a shared arena, one readback per token with the device argmax, teacher-forced comparison (G2c and G3a harness)
-- [0014](decisions/0014-residency-layer-split-with-cpu-fallback.md) Residency with a CPU fallback by layer split (K device layers, the rest and the head on the CPU), not expert streaming; accepted, G3c built as a test-only harness (loss replay not built)
+- [0014](decisions/0014-residency-layer-split-with-cpu-fallback.md) Residency with a CPU fallback by layer split (K device layers, the rest and the head on the CPU), not expert streaming; accepted, G3c built as a test-only harness (steps 1 to 3: split, loss replay, free-VRAM retry; no timing)
 
 ## Research (`research/`)
 
@@ -137,7 +137,7 @@ Outside `ai-docs/` but part of the evidence chain:
 2. S07-R005: KV resident window (`--kv-resident`) not implemented (needs a fast/host memory tier, M4).
 3. S08-R013: adaptive expert tier (M4). S08-R016: `POST /v1/vram` elastic reserve.
 4. S17c-U12: `qwen2moe` seed-dependent Q8_0 deviation from llama.cpp (one rounding flip at the output head, seeds 2 and 12). Cause established; not fixed; seed-12 fixture not added.
-5. GPU backend beyond the spike: model loader and real files (S19 G3b), residency with a RAM fallback (G3c: the split is built, the loss replay and timing are not), prefill and sampling on the device, the full-model comparison with the upstream HIP service (S19 G4-G5), and a real driver device-loss test.
+5. GPU backend beyond the spike: model loader and real files (S19 G3b), residency with a RAM fallback (G3c: the split, the loss replay and the free-VRAM retry are built; timing is not), prefill and sampling on the device, the full-model comparison with the upstream HIP service (S19 G4-G5), and a real driver device-loss test.
 6. MTP: slower than plain decoding on the real pack; acceptance on real text unmeasured.
 7. No real file for `qwen2moe`, `qwen3moe`, `mixtral`, or `llama-bpe` has been loaded and checked.
 8. Connect apps omp / pi / Hermes / OpenClaw: print only; their config file formats and check shapes are unknown upstream, so write and check wait for a source.

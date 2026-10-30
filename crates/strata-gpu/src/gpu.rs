@@ -12,6 +12,29 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+/// Free device memory of the card with PCI bus id `bus_id` (as wgpu's `AdapterInfo::device_pci_bus_id` reports it),
+/// read from the sysfs tree under `root` (S19-R063, D11): `mem_info_vram_total` minus `mem_info_vram_used`, card-wide,
+/// so other clients of the card count as used. `None` for an empty or path-like id, or when a figure is missing or not
+/// a number. Used with `root = "/"`. A mirror of `strata-server/src/hardware.rs`, which reads the telemetry of every
+/// card (this crate does not depend on the server).
+#[must_use]
+pub fn free_vram_from(root: &std::path::Path, bus_id: &str) -> Option<u64> {
+    if bus_id.is_empty() || bus_id.contains('/') {
+        return None;
+    }
+    let dev = root.join("sys/bus/pci/devices").join(bus_id);
+    let read = |name: &str| -> Option<u64> {
+        std::fs::read_to_string(dev.join(name))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    let total = read("mem_info_vram_total")?;
+    let used = read("mem_info_vram_used")?;
+    Some(total.saturating_sub(used))
+}
+
 /// How long a readback waits for its mapping after the device has been polled. A healthy device maps in microseconds;
 /// the deadline turns a lost or wedged device into [`GpuError::Map`] instead of a hang (S19-R038).
 const MAP_DEADLINE: Duration = Duration::from_secs(10);

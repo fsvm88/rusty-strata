@@ -6,6 +6,7 @@ pub mod check;
 #[path = "../../../strata-engine/tests/common/mod.rs"]
 pub mod engine_fx;
 pub mod fixture;
+pub mod hybrid;
 pub mod layer_ref;
 pub mod moe_ref;
 

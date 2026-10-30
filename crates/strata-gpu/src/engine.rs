@@ -11,7 +11,7 @@ use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgufSet;
 
-use crate::gpu::{Gpu, GpuError};
+use crate::gpu::{Gpu, GpuError, free_vram_from};
 use crate::kquant::{AttnKinds, MoeKinds};
 use crate::layer::AttnBias;
 use crate::model::{LoadError, MemoryPlan, Spec};
@@ -369,25 +369,104 @@ fn build_device(
     }
 }
 
-/// The device layer count of `split` (S19-R063): refusals are checked against the plans, before any device buffer.
-fn resolve_split(spec: &Spec<'_>, opts: EngineOptions, split: Split) -> Result<usize, EngineError> {
-    let (n, kv, budget) = (spec.layers.len(), opts.kv_capacity, opts.budget);
+/// The device-side choices of a load, read from the device (S19-R063, D11, D12). `Gpu` reads free memory from sysfs and
+/// has no failure seam; tests implement this trait to inject both (deterministic, no VRAM is exhausted).
+pub trait DevicePlacement {
+    /// Free device memory in bytes, card-wide (total minus used), or `None` when it cannot be read.
+    fn free_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    /// Test seam: an error returned in place of building the device layers `0..k` (S19-R063). `None` builds.
+    fn fail_build(&self, _k: usize) -> Option<GpuError> {
+        None
+    }
+}
+
+impl DevicePlacement for Gpu {
+    fn free_bytes(&self) -> Option<u64> {
+        free_vram_from(Path::new("/"), &self.info().device_pci_bus_id)
+    }
+}
+
+/// The reserve kept free by `Split::Auto` by default: 700 MiB, as the S13 `engine.vram_reserve_mib` default (D11).
+pub const DEFAULT_VRAM_RESERVE: u64 = 700 << 20;
+
+/// What a load chose and why (S19-R063): read with [`HybridEngine::placement`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placement {
+    /// The device layers the engine runs (`K`).
+    pub k: usize,
+    /// Free device memory the load read, `None` when unknown.
+    pub free: Option<u64>,
+    /// The limit the planner used: `min(budget, free - reserve)` under `Auto` (the budget alone when `free` is unknown),
+    /// the budget otherwise.
+    pub limit: u64,
+    /// The reserve subtracted from the free memory.
+    pub reserve: u64,
+    /// Device builds that failed with `OutOfMemory` and were retried with fewer layers (`Auto` only, D12).
+    pub retries: usize,
+}
+
+/// The device loss the engine handled (S19-R065, D9, D10): the record is kept across [`HybridEngine::reset`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceLoss {
+    reason: String,
+    at_position: usize,
+    replayed: usize,
+}
+
+impl DeviceLoss {
+    /// The reason the device reported (for a forced loss, `Destroyed: Gpu::destroy`).
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    /// The position of the token that met the loss (the tokens before it were on the device).
+    #[must_use]
+    pub fn at_position(&self) -> usize {
+        self.at_position
+    }
+
+    /// The tokens replayed into the CPU state (all of them: the history of the sequence).
+    #[must_use]
+    pub fn replayed(&self) -> usize {
+        self.replayed
+    }
+}
+
+/// The device layer count of `split` (S19-R063, D4): refusals are checked against the plans, before any device buffer.
+/// `Auto` takes the largest prefix that fits `limit`.
+fn resolve_split(
+    spec: &Spec<'_>,
+    kv: usize,
+    limit: u64,
+    split: Split,
+) -> Result<usize, EngineError> {
+    let n = spec.layers.len();
     match split {
         Split::Refuse => {
             let need = spec.plan(kv).total();
-            if need > budget {
-                return Err(EngineError::WouldExceedBudget { need, budget });
+            if need > limit {
+                return Err(EngineError::WouldExceedBudget {
+                    need,
+                    budget: limit,
+                });
             }
             Ok(n)
         }
-        Split::Auto => Ok(spec.largest_prefix(kv, budget)),
+        Split::Auto => Ok(spec.largest_prefix(kv, limit)),
         Split::Layers(k) => {
             if k > n {
                 return Err(EngineError::SplitOutOfRange { k, layers: n });
             }
             let need = spec.plan_prefix(kv, k).total();
-            if need > budget {
-                return Err(EngineError::WouldExceedBudget { need, budget });
+            if need > limit {
+                return Err(EngineError::WouldExceedBudget {
+                    need,
+                    budget: limit,
+                });
             }
             Ok(k)
         }
@@ -456,7 +535,8 @@ impl<'a> CpuModel<'a> {
     }
 }
 
-/// The CPU tail of a hybrid: the model, and the sequence state whose caches are the layers `K..N` (S19-R064).
+/// The CPU tail of a hybrid: the model, and the sequence state whose caches are the layers `K..N` (S19-R064). After a
+/// device loss it holds the caches of all `N` layers (D9).
 struct Tail<'a> {
     model: CpuModel<'a>,
     state: SeqState,
@@ -464,11 +544,14 @@ struct Tail<'a> {
 
 /// A model split between the device (layers `0..K`) and the CPU engine (layers `K..N`, the head), with greedy decoding
 /// and teacher forcing as [`GpuEngine`] (S19-R060). `K = N` is the device path of [`GpuEngine`]; `K = 0` is the CPU
-/// engine alone. Test-only, like the rest of this crate (S19-R058): nothing is wired into the server or the CLI.
+/// engine alone. A device loss mid-stream is replayed on the CPU and the sequence goes on with `K = 0` (S19-R065).
+/// Test-only, like the rest of this crate (S19-R058): nothing is wired into the server or the CLI.
 pub struct HybridEngine<'a> {
-    /// The CPU tail: `None` when `K = N` (the device has the head).
+    /// The borrowed file, kept for the CPU replay after a device loss (D9).
+    set: &'a GgufSet,
+    /// The CPU tail: `None` while `K = N` (the device has the head) and no loss happened.
     tail: Option<Tail<'a>>,
-    /// The device prefix: `None` when `K = 0` (no device layer; S19-R060).
+    /// The device prefix: `None` when `K = 0`, and after a device loss (D10).
     device: Option<Stack>,
     arch: Arch,
     n: usize,
@@ -480,11 +563,17 @@ pub struct HybridEngine<'a> {
     pos: usize,
     plan: MemoryPlan,
     failed: bool,
+    /// The tokens of this sequence, in order, after each successful step. Its length is `pos`, so it is at most the
+    /// KV capacity (S19-R064) and it is cleared by [`HybridEngine::reset`].
+    history: Vec<u32>,
+    placement: Placement,
+    device_lost: Option<DeviceLoss>,
 }
 
 impl<'a> HybridEngine<'a> {
     /// Loads `set` with `split` device layers (S19-R060, S19-R063). The refusals are checked before any device buffer
-    /// exists: [`EngineError::WouldExceedBudget`], [`EngineError::SplitOutOfRange`].
+    /// exists: [`EngineError::WouldExceedBudget`], [`EngineError::SplitOutOfRange`]. Free device memory is read from the
+    /// device (D11) with the default reserve; see [`HybridEngine::load_with`].
     ///
     /// # Errors
     /// [`EngineError::Load`], [`EngineError::WouldExceedBudget`], [`EngineError::SplitOutOfRange`], or a device error.
@@ -494,16 +583,52 @@ impl<'a> HybridEngine<'a> {
         opts: EngineOptions,
         split: Split,
     ) -> Result<Self, EngineError> {
+        Self::load_with(gpu, set, opts, split, gpu, DEFAULT_VRAM_RESERVE)
+    }
+
+    /// As [`HybridEngine::load`], with the device placement given (S19-R063, D12): `probe` supplies the free memory and
+    /// the test seam, and `reserve` is kept free from the `Auto` limit. Under [`Split::Auto`] the limit is
+    /// `min(budget, free - reserve)`, and a device build that fails with `OutOfMemory` is retried with `K - 1` down to 0.
+    ///
+    /// # Errors
+    /// As [`HybridEngine::load`]; `OutOfMemory` of the build is returned under `Refuse` and `Layers` (no retry).
+    pub fn load_with(
+        gpu: &Gpu,
+        set: &'a GgufSet,
+        opts: EngineOptions,
+        split: Split,
+        probe: &dyn DevicePlacement,
+        reserve: u64,
+    ) -> Result<Self, EngineError> {
         let spec = Spec::from_set(set)?;
         spec.check_limits(opts.kv_capacity)?;
         let n = spec.layers.len();
-        let k = resolve_split(&spec, opts, split)?;
-        let plan = spec.plan_prefix(opts.kv_capacity, k);
-        let device = if k == 0 {
-            None
-        } else {
-            Some(build_device(gpu, &spec, opts.kv_capacity, k, false)?)
+        let kv = opts.kv_capacity;
+        let free = probe.free_bytes();
+        let limit = match (split, free) {
+            (Split::Auto, Some(f)) => opts.budget.min(f.saturating_sub(reserve)),
+            _ => opts.budget,
         };
+        let mut k = resolve_split(&spec, kv, limit, split)?;
+        let mut retries = 0usize;
+        let device = loop {
+            if k == 0 {
+                break None;
+            }
+            let built = match probe.fail_build(k) {
+                Some(e) => Err(EngineError::Gpu(e)),
+                None => build_device(gpu, &spec, kv, k, false),
+            };
+            match built {
+                Ok(stack) => break Some(stack),
+                Err(EngineError::Gpu(GpuError::OutOfMemory { .. })) if split == Split::Auto => {
+                    k -= 1;
+                    retries += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let plan = spec.plan_prefix(kv, k);
         let tail = if k < n {
             let model = CpuModel::load(set, spec.arch)?;
             let state = model.new_state();
@@ -512,17 +637,27 @@ impl<'a> HybridEngine<'a> {
             None
         };
         Ok(Self {
+            set,
             tail,
             device,
             arch: spec.arch,
             n,
             k,
             vocab: spec.n_vocab,
-            kv_capacity: opts.kv_capacity,
+            kv_capacity: kv,
             n_embd: spec.layer.n_embd,
             pos: 0,
             plan,
             failed: false,
+            history: Vec::with_capacity(kv),
+            placement: Placement {
+                k,
+                free,
+                limit,
+                reserve,
+                retries,
+            },
+            device_lost: None,
         })
     }
 
@@ -544,10 +679,22 @@ impl<'a> HybridEngine<'a> {
         self.n
     }
 
-    /// Layers on the device (`K`).
+    /// Layers on the device (`K`); `0` after a device loss (D10).
     #[must_use]
     pub fn split_k(&self) -> usize {
         self.k
+    }
+
+    /// What the load chose: `K`, the free memory read, the limit, the reserve and the retries (S19-R063).
+    #[must_use]
+    pub fn placement(&self) -> Placement {
+        self.placement
+    }
+
+    /// The device loss this engine handled (S19-R065), or `None`. Kept across [`HybridEngine::reset`].
+    #[must_use]
+    pub fn device_lost(&self) -> Option<&DeviceLoss> {
+        self.device_lost.as_ref()
     }
 
     /// The device plan of this split (S19-R063); zero when `K = 0`.
@@ -572,6 +719,7 @@ impl<'a> HybridEngine<'a> {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.failed = false;
+        self.history.clear();
         if let Some(d) = &mut self.device {
             d.reset();
         }
@@ -582,12 +730,13 @@ impl<'a> HybridEngine<'a> {
 
     /// Runs one token and returns the greedy next token and its logits (S19-R060). With `0 < K < N` the device runs
     /// layers `0..K` from the gathered embedding and returns the residual in one readback; the CPU runs `K..N` on it at
-    /// the same position, then the head.
+    /// the same position, then the head. A device loss (`GpuError::DeviceLost`) is not an error for the caller: the
+    /// tokens so far are replayed on the CPU, the device is dropped, and this token runs on the CPU (S19-R065, D9, D10).
     ///
     /// # Errors
     /// [`EngineError::TokenOutOfRange`] and [`EngineError::ContextFull`] (nothing is written); the device and CPU errors.
-    /// An error inside the run (device or CPU) leaves the sequence failed: [`EngineError::SequenceFailed`] until a reset
-    /// (D7). The refusals before the run (token, context) do not.
+    /// An error inside the run (device or CPU, other than a loss) leaves the sequence failed: [`EngineError::SequenceFailed`]
+    /// until a reset (D7). The refusals before the run (token, context) do not.
     pub fn step_logits(&mut self, gpu: &Gpu, token: u32) -> Result<(u32, Vec<f32>), EngineError> {
         if self.failed {
             return Err(EngineError::SequenceFailed);
@@ -604,11 +753,47 @@ impl<'a> HybridEngine<'a> {
                 max: self.kv_capacity,
             });
         }
-        let r = self.run(gpu, token);
+        let r = match self.run(gpu, token) {
+            Err(EngineError::Gpu(GpuError::DeviceLost { reason })) if self.device.is_some() => {
+                // the device work of this token did not reach the CPU, so the CPU state is at `pos`
+                match self.fall_back(reason) {
+                    Ok(()) => self.run(gpu, token),
+                    Err(e) => Err(e),
+                }
+            }
+            other => other,
+        };
         if r.is_err() {
             self.failed = true;
+        } else {
+            self.history.push(token);
         }
         r
+    }
+
+    /// Replays the history into a fresh CPU state of all `N` layers, drops the device stack and sets `K = 0` (D9, D10).
+    /// The replay runs `embed` and `forward_layers(0..N)` per stored token and advances the position by one per token,
+    /// as `forward` does (S19-R061), without the head: the state is the one a pure CPU run would have.
+    fn fall_back(&mut self, reason: String) -> Result<(), EngineError> {
+        self.device = None;
+        let model = CpuModel::load(self.set, self.arch)?;
+        let mut state = model.new_state();
+        for &t in &self.history {
+            let x = model.embed(t).map_err(EngineError::Cpu)?;
+            let pos = state.pos;
+            model
+                .forward_layers(&mut state, x, 0..self.n, pos)
+                .map_err(EngineError::Cpu)?;
+            state.pos += 1;
+        }
+        self.device_lost = Some(DeviceLoss {
+            reason,
+            at_position: self.pos,
+            replayed: self.history.len(),
+        });
+        self.tail = Some(Tail { model, state });
+        self.k = 0;
+        Ok(())
     }
 
     fn run(&mut self, gpu: &Gpu, token: u32) -> Result<(u32, Vec<f32>), EngineError> {

@@ -1,6 +1,6 @@
 # 0014: Residency with a CPU fallback by layer split (not expert streaming)
 
-Status: **accepted for the layer split; built as a test-only harness** (spec S19 R060..R067, G3c steps 1 and 2). The device prefix stack, the hybrid engine (`K = 0`, `0 < K < N`, `K = N`) and the parity tests exist on synthetic files. Not built: the loss replay (R065), a free-VRAM read, and the retry on device allocation failure. Step 2 changed one point of this ADR: the embedding is gathered on the device for `K > 0`, not on the CPU (spec D1). The numbers below are still the inputs; no timing of the split exists. Supersedes the expert-level fallback sketched in S19-R011 and the G3 milestone line.
+Status: **accepted for the layer split; built as a test-only harness** (spec S19 R060..R067, G3c steps 1 to 3). The device prefix stack, the hybrid engine (`K = 0`, `0 < K < N`, `K = N`), the parity tests, the device-loss replay (R065, D9, D10), the free-VRAM read and the `Auto` retry on device allocation failure (R063, D11, D12) exist on synthetic files. Not built: timing per `K` (R066 e). Step 2 changed one point of this ADR: the embedding is gathered on the device for `K > 0`, not on the CPU (spec D1). The numbers below are still the inputs; no timing of the split exists. Supersedes the expert-level fallback sketched in S19-R011 and the G3 milestone line.
 
 ## Context
 
