@@ -418,6 +418,28 @@ impl<'g> Ops<'g> {
         )
     }
 
+    /// Dense F16 or BF16 matrix-vector product `y[r] = W[r] . round(x)` (S19-R089), pushed to `g` as two dispatches: the
+    /// input is rounded to the matrix's type first (`round_act`, the rule of S19-R048 that the engine's `ActQuant`
+    /// applies), then the rounded input is dotted with the rows by `matvec_f32`. `w` holds the `rows` x `cols` values
+    /// dequantised exactly from F16 or BF16 on the host (f32, twice the bytes of the stored halves); `xr` is `cols` f32
+    /// of scratch for the rounded input. Summed in the eight-lane order of the engine's f32 dot. `cols` must be a
+    /// multiple of 8; `rows` need not be a multiple of 8 (the extra threads are idle).
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_dense16(
+        &self,
+        g: &mut Graph,
+        w: &wgpu::Buffer,
+        x: &wgpu::Buffer,
+        xr: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        rows: u32,
+        cols: u32,
+        bf16: bool,
+    ) {
+        g.push(self.round_act(x, xr, cols, bf16));
+        g.push(self.matvec_f32(w, xr, y, rows, cols));
+    }
+
     /// In-place bias add `x[i] += b[i]` for `i < n` (S19-R052); `b` is read only and `x` read and written.
     #[must_use]
     pub fn bias_add(&self, b: &wgpu::Buffer, x: &wgpu::Buffer, n: u32) -> Step {

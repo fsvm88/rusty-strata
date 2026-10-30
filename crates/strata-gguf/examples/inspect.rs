@@ -12,7 +12,9 @@ fn main() {
             Some(rest) => format!("blk.N.{}", rest.split_once('.').map_or("", |x| x.1)),
             None => name.to_owned(),
         };
-        let e = by.entry(format!("{role} {:?} {:?}", t.ty, t.dims)).or_default();
+        let e = by
+            .entry(format!("{role} {:?} {:?}", t.ty, t.dims))
+            .or_default();
         e.0 += 1;
         e.1 += t.n_bytes().unwrap_or(0);
     }

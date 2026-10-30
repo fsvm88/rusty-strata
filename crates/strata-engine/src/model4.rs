@@ -5,6 +5,8 @@
 //! indexer selects while the cache holds at most `indexer_top_k + ratio - 1` cells; longer contexts return
 //! [`ModelError::Unsupported`] instead of silently diverging.
 
+use std::ops::Range;
+
 use strata_gguf::{GgufSet, Value};
 
 use crate::attention::{AttnShape, KvCache, KvFormat, attend};
@@ -644,11 +646,13 @@ impl<'a> Qwen4Exp<'a> {
         }
     }
 
-    /// Runs one token and returns the logits.
+    /// The stream of `token` (the embedding repeated `hc` times), after layer 0's per-layer-embedding block when layer 0
+    /// has one: the first step of [`Self::forward`] (S19-R087 G6a).
     ///
     /// # Errors
-    /// [`ModelError::BadToken`]; [`ModelError::Unsupported`] when the context outgrows the dense-equivalent window.
-    pub fn forward(
+    /// [`ModelError::BadToken`] or [`ModelError::Unsupported`] when the context outgrows the dense-equivalent window
+    /// (both before anything is changed).
+    pub fn embed(
         &self,
         st: &mut SeqState4,
         token: u32,
@@ -674,13 +678,66 @@ impl<'a> Qwen4Exp<'a> {
         self.tok_embd.row_into(token as usize, &mut x);
         tr.trace("model.input_embed", &x);
         let mut res: Vec<f32> = x.iter().copied().cycle().take(h * e).collect();
-        let ple_emb = self.ple_embedding(st, token);
-        for (il, layer) in self.layers.iter().enumerate() {
+        if !self.layers.is_empty() {
+            self.ple_for_layer(0, st, token, &mut res, tr);
+        }
+        Ok(res)
+    }
+
+    /// Layer `il`'s per-layer-embedding block on `res`, when the layer has one (the n-gram embedding of `token` is
+    /// gathered from `st.prev`; the block updates `st.ple_hist`).
+    fn ple_for_layer(
+        &self,
+        il: usize,
+        st: &mut SeqState4,
+        token: u32,
+        res: &mut [f32],
+        tr: &mut dyn Tracer,
+    ) {
+        if let (Some(w), Some(ph)) = (&self.layers[il].ple, &self.hp.ple)
+            && let Some(emb) = self.ple_embedding(st, token)
+        {
+            self.ple_block(w, ph, st, &emb, res, tr, il);
+        }
+    }
+
+    /// Runs the layers in `range` (half-open) on the stream `res` of `token` (S19-R087 G6a). Layer 0's per-layer
+    /// embedding is applied by [`Self::embed`], so `forward_layers(0..n)` after it applies each other layer's exactly
+    /// once. Does not advance `st.pos`: the caller advances it once per token ([`Self::advance`]).
+    ///
+    /// # Errors
+    /// [`ModelError::NonFinite`] (the state must then be discarded or restored from a checkpoint).
+    ///
+    /// # Panics
+    /// If `range` is not inside `0..n_layer`, or `res` is not `hc * n_embd` long.
+    pub fn forward_layers(
+        &self,
+        st: &mut SeqState4,
+        res: &mut [f32],
+        range: Range<usize>,
+        token: u32,
+        tracer: Option<&mut dyn Tracer>,
+    ) -> Result<(), ModelError> {
+        let mut no = NoTrace;
+        let tr: &mut dyn Tracer = match tracer {
+            Some(t) => t,
+            None => &mut no,
+        };
+        let hp = &self.hp;
+        assert!(
+            range.start <= range.end && range.end <= hp.n_layer,
+            "layer range {range:?} outside 0..{}",
+            hp.n_layer
+        );
+        assert_eq!(res.len(), hp.hc * hp.n_embd, "stream width");
+        let e = hp.n_embd;
+        for il in range {
+            let layer = &self.layers[il];
             let sfx = |n: &str| format!("{n}-{il}");
-            if let (Some(w), Some(emb), Some(ph)) = (&layer.ple, &ple_emb, &hp.ple) {
-                self.ple_block(w, ph, st, emb, &mut res, tr, il);
+            if il > 0 {
+                self.ple_for_layer(il, st, token, res, tr);
             }
-            let (cur, inject) = self.hc_mix(&layer.hc_attn, &res);
+            let (cur, inject) = self.hc_mix(&layer.hc_attn, res);
             let mut mixed = vec![0f32; e];
             match (&layer.mixer, &mut st.layers[il]) {
                 (
@@ -787,28 +844,74 @@ impl<'a> Qwen4Exp<'a> {
                 _ => unreachable!("state kind always matches the layer kind"),
             }
             ensure_finite(&mixed, il, "mixer output")?;
-            self.hc_combine(&mut res, &mixed, &inject);
-            let (cur, inject) = self.hc_mix(&layer.hc_ffn, &res);
+            self.hc_combine(res, &mixed, &inject);
+            let (cur, inject) = self.hc_mix(&layer.hc_ffn, res);
             let mut ffn = vec![0f32; e];
             moe_forward(&layer.moe, &cur, hp.n_expert_used, &mut ffn, &mut |_, _| {});
             ensure_finite(&ffn, il, "expert output")?;
             tr.trace(&sfx("ffn_out"), &ffn);
-            self.hc_combine(&mut res, &ffn, &inject);
-            tr.trace(&sfx("l_last"), &res);
+            self.hc_combine(res, &ffn, &inject);
+            tr.trace(&sfx("l_last"), res);
         }
-        let (fin, _) = self.hc_mix(&self.head, &res);
+        Ok(())
+    }
+
+    /// The output norm and the output matrix on the stream after the last layer: the logits (S19-R087 G6a).
+    ///
+    /// # Errors
+    /// [`ModelError::NonFinite`] (the state must then be discarded or restored from a checkpoint).
+    pub fn head(
+        &self,
+        res: &[f32],
+        tracer: Option<&mut dyn Tracer>,
+    ) -> Result<Vec<f32>, ModelError> {
+        let mut no = NoTrace;
+        let tr: &mut dyn Tracer = match tracer {
+            Some(t) => t,
+            None => &mut no,
+        };
+        let hp = &self.hp;
+        let (fin, _) = self.hc_mix(&self.head, res);
         tr.trace("result_norm", &fin);
         let mut logits = vec![0f32; hp.n_vocab];
         self.output.matvec(&fin, &mut logits);
         ensure_finite(&logits, hp.n_layer, "logits")?;
         tr.trace("result_output", &logits);
+        Ok(logits)
+    }
+
+    /// Moves `st` past `token`: the position, and the n-gram history of the per-layer embedding (S19-R087 G6a). The
+    /// last step of [`Self::forward`].
+    pub fn advance(&self, st: &mut SeqState4, token: u32) {
         st.pos += 1;
-        if let Some(p) = &hp.ple {
+        if let Some(p) = &self.hp.ple {
             st.prev.push(i64::from(token));
             if st.prev.len() > p.ngram - 1 {
                 st.prev.remove(0);
             }
         }
+    }
+
+    /// Runs one token and returns the logits: [`Self::embed`], [`Self::forward_layers`] over all layers,
+    /// [`Self::head`], [`Self::advance`].
+    ///
+    /// # Errors
+    /// [`ModelError::BadToken`]; [`ModelError::Unsupported`] when the context outgrows the dense-equivalent window.
+    pub fn forward(
+        &self,
+        st: &mut SeqState4,
+        token: u32,
+        tracer: Option<&mut dyn Tracer>,
+    ) -> Result<Vec<f32>, ModelError> {
+        let mut no = NoTrace;
+        let tr: &mut dyn Tracer = match tracer {
+            Some(t) => t,
+            None => &mut no,
+        };
+        let mut res = self.embed(st, token, Some(&mut *tr))?;
+        self.forward_layers(st, &mut res, 0..self.hp.n_layer, token, Some(&mut *tr))?;
+        let logits = self.head(&res, Some(tr))?;
+        self.advance(st, token);
         Ok(logits)
     }
 

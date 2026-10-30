@@ -1,6 +1,8 @@
 //! The `qwen35moe` model: hybrid gated-delta-net / full-attention layers, MoE feed-forward (spec S04, S17).
 //! Reference implementation: processes one token at a time with f32 activations.
 
+use std::ops::Range;
+
 use strata_gguf::{GgufError, GgufSet, dequantize_row};
 
 use crate::attention::{AttnShape, KvCache, KvFormat, attend};
@@ -769,13 +771,12 @@ impl<'a> Qwen35Moe<'a> {
         Ok(logits)
     }
 
-    /// Runs one token through the model and returns the logits.
+    /// The embedding row of `token`, the first step of [`Self::forward`] (S19-R087 G6a).
     ///
     /// # Errors
-    /// [`ModelError::BadToken`].
-    pub fn forward(
+    /// [`ModelError::BadToken`] (nothing is consumed).
+    pub fn embed(
         &self,
-        st: &mut SeqState,
         token: u32,
         tracer: Option<&mut dyn Tracer>,
     ) -> Result<Vec<f32>, ModelError> {
@@ -788,14 +789,46 @@ impl<'a> Qwen35Moe<'a> {
         if token as usize >= hp.n_vocab {
             return Err(ModelError::BadToken(token));
         }
-        let e = hp.n_embd;
-        let mut x = vec![0f32; e];
+        let mut x = vec![0f32; hp.n_embd];
         self.tok_embd.row_into(token as usize, &mut x);
         tr.trace("model.input_embed", &x);
+        Ok(x)
+    }
+
+    /// Runs the layers in `range` (half-open) on the vector `x` of the token at position `st.pos` (S19-R087 G6a).
+    /// Appends that token's state to the layers in `range` only. Does not advance `st.pos`: the caller advances it
+    /// once per token ([`Self::advance`]). With `0..n_layer` this is the layer loop of [`Self::forward`].
+    ///
+    /// # Errors
+    /// [`ModelError::NonFinite`] (the state must then be discarded or restored from a checkpoint).
+    ///
+    /// # Panics
+    /// If `range` is not inside `0..n_layer`, or `x` is not `n_embd` long.
+    pub fn forward_layers(
+        &self,
+        st: &mut SeqState,
+        x: &mut [f32],
+        range: Range<usize>,
+        tracer: Option<&mut dyn Tracer>,
+    ) -> Result<(), ModelError> {
+        let mut no = NoTrace;
+        let tr: &mut dyn Tracer = match tracer {
+            Some(t) => t,
+            None => &mut no,
+        };
+        let hp = &self.hp;
+        assert!(
+            range.start <= range.end && range.end <= hp.n_layer,
+            "layer range {range:?} outside 0..{}",
+            hp.n_layer
+        );
+        let e = hp.n_embd;
+        assert_eq!(x.len(), e, "hidden width");
         let (mut cur, mut tmp) = (vec![0f32; e], vec![0f32; e]);
-        for (il, layer) in self.layers.iter().enumerate() {
+        for il in range {
+            let layer = &self.layers[il];
             let sfx = |n: &str| format!("{n}-{il}");
-            rms_norm_weighted(&x, &layer.attn_norm, hp.eps, &mut cur);
+            rms_norm_weighted(x, &layer.attn_norm, hp.eps, &mut cur);
             tr.trace(&sfx("attn_norm"), &cur);
             let mut mixed = vec![0f32; e];
             match (&layer.mixer, &mut st.layers[il]) {
@@ -925,7 +958,7 @@ impl<'a> Qwen35Moe<'a> {
                 }
                 _ => unreachable!("state kind always matches the layer kind"),
             }
-            for (m, &r) in mixed.iter_mut().zip(&x) {
+            for (m, &r) in mixed.iter_mut().zip(x.iter()) {
                 *m += r;
             }
             tr.trace(&sfx("attn_residual"), &mixed);
@@ -940,15 +973,57 @@ impl<'a> Qwen35Moe<'a> {
             for ((xo, &f), &r) in x.iter_mut().zip(&tmp).zip(&mixed) {
                 *xo = f + r;
             }
-            tr.trace(&sfx("l_out"), &x);
+            tr.trace(&sfx("l_out"), x);
         }
-        rms_norm_weighted(&x, &self.output_norm, hp.eps, &mut cur);
+        Ok(())
+    }
+
+    /// The output norm and the output matrix on the vector `x` after the last layer: the logits (S19-R087 G6a).
+    ///
+    /// # Errors
+    /// [`ModelError::NonFinite`] (the state must then be discarded or restored from a checkpoint).
+    pub fn head(&self, x: &[f32], tracer: Option<&mut dyn Tracer>) -> Result<Vec<f32>, ModelError> {
+        let mut no = NoTrace;
+        let tr: &mut dyn Tracer = match tracer {
+            Some(t) => t,
+            None => &mut no,
+        };
+        let hp = &self.hp;
+        let mut cur = vec![0f32; hp.n_embd];
+        rms_norm_weighted(x, &self.output_norm, hp.eps, &mut cur);
         tr.trace("result_norm", &cur);
         let mut logits = vec![0f32; hp.n_vocab];
         self.output.matvec(&cur, &mut logits);
         ensure_finite(&logits, hp.n_layer, "logits")?;
         tr.trace("result_output", &logits);
+        Ok(logits)
+    }
+
+    /// Advances `st` past one token: the position (S19-R087 G6a). The last step of [`Self::forward`].
+    pub fn advance(&self, st: &mut SeqState) {
         st.pos += 1;
+    }
+
+    /// Runs one token through the model and returns the logits: [`Self::embed`], [`Self::forward_layers`] over all
+    /// layers, [`Self::head`], [`Self::advance`].
+    ///
+    /// # Errors
+    /// [`ModelError::BadToken`].
+    pub fn forward(
+        &self,
+        st: &mut SeqState,
+        token: u32,
+        tracer: Option<&mut dyn Tracer>,
+    ) -> Result<Vec<f32>, ModelError> {
+        let mut no = NoTrace;
+        let tr: &mut dyn Tracer = match tracer {
+            Some(t) => t,
+            None => &mut no,
+        };
+        let mut x = self.embed(token, Some(&mut *tr))?;
+        self.forward_layers(st, &mut x, 0..self.hp.n_layer, Some(&mut *tr))?;
+        let logits = self.head(&x, Some(tr))?;
+        self.advance(st);
         Ok(logits)
     }
 }
