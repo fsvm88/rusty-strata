@@ -40,6 +40,7 @@ mod model;
 mod moe_block;
 mod moe_layer;
 mod ops;
+mod ple;
 mod scratch;
 mod stack;
 
@@ -66,6 +67,7 @@ pub use moe_layer::{
     MoeLayer, MoeLayerTrace, MoeLayerWeights, MoeShape, RouterType, SharedWeights,
 };
 pub use ops::{AttnBuffers, AttnDims, EmbedKind, ExpertDims, Ops, RopeStyle, rope_table};
+pub use ple::{PleBlock, PleForm, PleShape, PleStages, PleWeights};
 pub use stack::{
     ActQuantTrace, Embedding, Head, MAX_VOCAB, PrefixOut, Stack, StackLayer, StackLayerTrace,
     StackMemory, StackTrace, TokenOut,

@@ -3,9 +3,11 @@
 //! the engine's split API (`embed`, `forward_layers`, `head`, `advance`, S19-R087), which is bit-identical to `forward`.
 //!
 //! Per token: the host `embed` (the token embedding, and layer 0's per-layer-embedding block) gives the `H * E` stream,
-//! the stream is uploaded, the device layers `0..K` run in one submission and the stream is read back, the CPU runs
-//! `K..N`, then the head, then `advance`. `K = 0` never touches the device. The head and the embedding stay on the CPU
-//! for every `K`: the device has no head for qwen4exp, so `K` is at most `N` and `K = N` still ends in the CPU head.
+//! the stream is uploaded, and, when a device layer `1 <= p < K` holds the model's PLE block, the host's n-gram
+//! embedding of the token is uploaded to it (S19-R097). The device layers `0..K` run in one submission and the stream
+//! is read back, the CPU runs `K..N`, then the head, then `advance`. `K = 0` never touches the device. The head and the
+//! embedding stay on the CPU for every `K`: the device has no head for qwen4exp, so `K` is at most `N` and `K = N` still
+//! ends in the CPU head.
 //!
 //! The device layers own their state (conv history, recurrent state, KV cache); the CPU tail holds the sequence state of
 //! its own layers only (the entries of layers `0..K` are empty placeholders). A device loss (`GpuError::DeviceLost`) is
@@ -23,7 +25,7 @@ use crate::engine::{
 };
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::Graph;
-use crate::layer4::{Layer4, Layer4Error, load_layer4, moe_shape};
+use crate::layer4::{Layer4, Layer4Error, load_layer4, moe_shape, ple_on_device};
 use crate::model::LoadError;
 use crate::moe_block::MoeBlockScratch;
 use crate::ops::Ops;
@@ -59,6 +61,8 @@ const UPLOAD_PAD: u64 = 12;
 /// Parameter buffers created with a layer (the uniforms of the hyper-connection and attention blocks, 16 bytes each,
 /// allowed at a generous 1 KiB per layer).
 const UNIFORM_ALLOWANCE: u64 = 1024;
+/// Parameter buffers of the PLE block (three norm uniforms, the gate and the conv, 16 bytes each).
+const PLE_UNIFORM_ALLOWANCE: u64 = 256;
 
 /// Bytes of the activation pair of one `n`-value input (`QuantPair::new`): Q8_0 and Q8_K values and their scales.
 fn pair_bytes(n: u64) -> u64 {
@@ -66,12 +70,10 @@ fn pair_bytes(n: u64) -> u64 {
     2 * n + 4 * n.div_ceil(32) + 4 * n.div_ceil(256)
 }
 
-/// Whether `load_layer4` refuses layer `il` at `kv` cells: a PLE block on a layer other than 0 (the host runs layer 0's),
-/// or a sparse layer whose dense range is smaller than `kv`. Mirrors the refusals of `load_layer4` (S19-R093).
+/// Whether `load_layer4` refuses layer `il` at `kv` cells: a sparse layer whose dense range is smaller than `kv`. Mirrors
+/// the refusals of `load_layer4` (S19-R093). A PLE block is no refusal: the device runs it on layers `1..` (S19-R097),
+/// and the host runs layer 0's in `embed`.
 fn refuses(hp: &Hp4, il: usize, kv: usize) -> bool {
-    if hp.ple.as_ref().is_some_and(|p| p.layer == il) && il != 0 {
-        return true;
-    }
     let ratio = hp.ratios.get(il).copied().unwrap_or(0);
     match hp.index {
         Some((_, _, top_k)) if ratio > 0 => kv > top_k + ratio - 1,
@@ -87,8 +89,9 @@ fn device_limit(hp: &Hp4, kv: usize) -> usize {
 }
 
 /// The device plan of the first `k` layers at `kv` cells (S19-R094). `k = 0` holds nothing. The weights are the tensor
-/// payloads of each layer's `blk.<il>.` tensors (an upper bound: a PLE tensor on layer 0 is counted though the host
-/// reads it). Every term is host arithmetic; the buffers of [`build_device`] are the ones counted here.
+/// payloads of each layer's `blk.<il>.` tensors, the PLE tensors of a layer that runs the block included (S19-R097; a
+/// PLE tensor of layer 0 is read by the host and not counted). Every term is host arithmetic; the buffers of
+/// [`build_device`] are the ones counted here.
 fn plan_of(set: &GgufSet, hp: &Hp4, kv: usize, k: usize) -> Plan4 {
     let mut p = Plan4::default();
     if k == 0 {
@@ -99,10 +102,11 @@ fn plan_of(set: &GgufSet, hp: &Hp4, kv: usize, k: usize) -> Plan4 {
     let kused = hp.n_expert_used as u64;
     for il in 0..k {
         let prefix = format!("blk.{il}.");
-        // the per-layer-embedding tensors (`blk.<il>.ple_*`) are read on the host, never uploaded
+        // the per-layer-embedding tensors (`blk.<il>.ple_*`) are uploaded only where the device runs the block
+        let ple = ple_on_device(hp, il);
         for name in set
             .tensor_names()
-            .filter(|n| n.starts_with(&prefix) && !n.starts_with(&format!("{prefix}ple_")))
+            .filter(|n| n.starts_with(&prefix) && (ple || !n.starts_with(&format!("{prefix}ple_"))))
         {
             if let (Some(info), Ok(data)) = (set.tensor_info(name), set.tensor_data(name)) {
                 let bytes = match info.ty {
@@ -119,6 +123,16 @@ fn plan_of(set: &GgufSet, hp: &Hp4, kv: usize, k: usize) -> Plan4 {
             + 2 * 4 * hc
             + 2 * 4 * kused
             + UNIFORM_ALLOWANCE;
+        if ple {
+            // the block's history (`(kern-1) * dil` columns of `H*E`) is state; its input, the stream-sized products and
+            // the norm and gate scratch are per-layer intermediates (f32 each)
+            let ph = hp.ple.as_ref().expect("ple_on_device implies a PLE block");
+            let (kern, dil) = (ph.conv_kernel as u64, ph.ngram as u64);
+            let dh = he;
+            p.state += 4 * (kern - 1) * dil * dh;
+            // emb, xr and value (E each), key, key_n, query_n, gated, gated_n, conv_out (H*E each), gates (H)
+            p.per_layer += 4 * (3 * e + 6 * dh + hc) + PLE_UNIFORM_ALLOWANCE;
+        }
         if hp.recurrent[il] {
             let sh = hp.linear;
             let (cd, vd, nv) = (
@@ -217,7 +231,7 @@ fn resolve(
 ) -> Result<usize, EngineError> {
     let not_on_device = |layer: usize| {
         EngineError::Load(LoadError::Unsupported(format!(
-            "layer {layer} cannot run on the device at {kv} cells (a per-layer block, or a sparse layer past its dense range)"
+            "layer {layer} cannot run on the device at {kv} cells (a sparse layer past its dense range)"
         )))
     };
     match split {
@@ -525,7 +539,13 @@ impl<'a> Hybrid4Engine<'a> {
             .embed(&mut self.tail, token, None)
             .map_err(EngineError::Cpu)?;
         if let Some(d) = &self.device {
-            x = device_token(d, &x, self.tail.pos as usize, self.n_stream)?;
+            // the device's PLE input is the n-gram embedding after the tokens so far (before `advance`, S19-R097)
+            let emb = if d.layers.iter().any(Layer4::runs_ple) {
+                self.model.ple_embedding_for(&self.tail, token)
+            } else {
+                None
+            };
+            x = device_token(d, &x, self.tail.pos as usize, self.n_stream, emb.as_deref())?;
         }
         self.model
             .forward_layers(&mut self.tail, &mut x, self.k..self.n, token, None)
@@ -537,18 +557,27 @@ impl<'a> Hybrid4Engine<'a> {
     }
 }
 
-/// The device layers `0..K` on the stream `x` at position `pos`: the stream is written, every layer is pushed into one
-/// graph, the graph runs once, and the stream is read back (S19-R094). The positions are written at push time, so the
-/// graph runs before the next push.
+/// The device layers `0..K` on the stream `x` at position `pos`: the stream is written, the token's PLE input is uploaded
+/// to the device layer that runs the block (`emb`, when given), every layer is pushed into one graph, the graph runs
+/// once, and the stream is read back (S19-R094, S19-R097). The positions are written at push time, so the graph runs
+/// before the next push.
 fn device_token(
     d: &Device4<'_>,
     x: &[f32],
     pos: usize,
     n_stream: usize,
+    emb: Option<&[f32]>,
 ) -> Result<Vec<f32>, EngineError> {
     let gpu = d.ops.gpu();
     gpu.check().map_err(EngineError::from)?;
     gpu.write(&d.stream, &f32_bytes(x));
+    if let Some(emb) = emb {
+        for l in &d.layers {
+            if let Some(p) = l.ple() {
+                p.set_emb(gpu, emb).map_err(EngineError::from)?;
+            }
+        }
+    }
     let mut g = Graph::new();
     for l in &d.layers {
         l.push(&d.ops, &mut g, &d.scratch, &d.stream, pos)

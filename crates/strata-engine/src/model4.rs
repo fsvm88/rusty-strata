@@ -1222,6 +1222,14 @@ impl<'a> Qwen4Exp<'a> {
         self.ple_embedding_after(&st.prev, token)
     }
 
+    /// The per-layer-embedding input of `token` after the tokens of `st`: the `n_embd` values the block's key and value
+    /// projections read, or `None` without a PLE block. The device's PLE block takes it as its input (spec S19-R097);
+    /// the host computes it before [`Self::advance`] moves `st` past `token`.
+    #[must_use]
+    pub fn ple_embedding_for(&self, st: &SeqState4, token: u32) -> Option<Vec<f32>> {
+        self.ple_embedding(st, token)
+    }
+
     /// As [`Self::ple_embedding`], with the previous tokens given explicitly (a batch advances them itself).
     fn ple_embedding_after(&self, prev: &[i64], token: u32) -> Option<Vec<f32>> {
         let (p, table) = (self.hp.ple.as_ref()?, self.ple_table.as_ref()?);

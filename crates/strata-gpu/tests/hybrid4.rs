@@ -40,6 +40,17 @@ fn configs() -> Vec<(&'static str, Cfg4)> {
                 ..Cfg4::base(13, Kinds4::a(), GgmlType::Bf16)
             },
         ),
+        // the block on layer 1 (S19-R097): the device runs it on layers 1.., so K = 1 leaves it to the CPU tail and K >= 2
+        // puts it on the device; layer 3 is the attention layer of this pattern
+        (
+            "D bf16 + PLE on layer 1",
+            Cfg4 {
+                ple_layer: Some(1),
+                interval: 4,
+                ple_type: GgmlType::Bf16,
+                ..Cfg4::base(17, Kinds4::a(), GgmlType::Bf16)
+            },
+        ),
     ]
 }
 
@@ -375,6 +386,82 @@ fn a_device_loss_mid_stream_continues_on_the_cpu() {
                 loss.reason()
             );
         }
+    }
+}
+
+// covers S19-R094, S19-R097
+#[test]
+fn a_device_loss_after_the_ple_history_is_filled_replays_it() {
+    // config D (the block on layer 1, device for K >= 2): the loss comes after 8 tokens, when the PLE history's deepest tap
+    // (6 tokens back) holds the device's values, so the replay must rebuild a history the CPU then carries.
+    let loss_at = 8usize;
+    let (label, cfg) = configs()
+        .into_iter()
+        .find(|(l, _)| l.starts_with('D'))
+        .expect("config D");
+    let set = set_of(&cfg);
+    let cpu = Qwen4Exp::load(&set).expect("cpu");
+    for k in [2usize, 4] {
+        let Some(gpu) = gpu_or_skip("a_device_loss_after_the_ple_history_is_filled_replays_it")
+        else {
+            return;
+        };
+        let mut eng =
+            Hybrid4Engine::load(&gpu, &set, opts(TOKENS), Split::Layers(k)).expect("load");
+        let mut st = cpu.new_state();
+        let mut tok = START;
+        let mut flips = 0usize;
+        for step in 0..TOKENS {
+            if step == loss_at {
+                gpu.destroy();
+            }
+            let want = cpu.forward(&mut st, tok, None).expect("cpu forward");
+            let (next, got) = eng.step_logits(tok).unwrap_or_else(|e| {
+                panic!("{label} K={k} step {step}: the stream must not fail: {e}")
+            });
+            let rel = rel_err(&got, &want);
+            let (cpu_tok, top, second) = argmax2(&want);
+            if step < loss_at {
+                assert!(
+                    rel <= LOGIT_BOUND,
+                    "{label} K={k} step {step}: rel err {rel:.3e} before the loss"
+                );
+                if next != cpu_tok {
+                    // a near tie of the CPU (its margin inside the rounding floor), as `teacher_forced` allows
+                    let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    assert!(
+                        top - second <= 2.0 * rel as f32 * scale,
+                        "{label} K={k} step {step}: greedy {next} vs CPU {cpu_tok} outside the flip bound"
+                    );
+                    flips += 1;
+                }
+            } else {
+                assert_eq!(
+                    bits(&got),
+                    bits(&want),
+                    "{label} K={k} step {step}: after the loss the logits are the CPU engine's, bit for bit"
+                );
+                assert_eq!(
+                    next, cpu_tok,
+                    "{label} K={k} step {step}: greedy token after the loss"
+                );
+            }
+            tok = next;
+        }
+        let loss = eng.device_lost().expect("the loss is recorded");
+        assert_eq!(
+            eng.split_k(),
+            0,
+            "{label} K={k}: the engine stays on the CPU"
+        );
+        assert_eq!(
+            loss.at_position(),
+            loss_at,
+            "{label} K={k}: the loss position"
+        );
+        println!(
+            "hybrid4 {label} K={k} loss after {loss_at} tokens: {flips} near-tie flip(s) before the loss"
+        );
     }
 }
 

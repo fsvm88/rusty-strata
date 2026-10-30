@@ -98,6 +98,8 @@ pub struct Cfg4 {
     pub sections: Option<[u32; 4]>,
     /// The layer carrying a per-layer-embedding block (must be linear), when written.
     pub ple_layer: Option<usize>,
+    /// Type of the PLE key and value matrices (F32, BF16 or F16; the real pack's are BF16). The conv and norms are F32.
+    pub ple_type: GgmlType,
     /// Scale of the quantised block scales (the f16 `d` magnitude).
     pub qscale: f32,
     /// Seed of the payloads.
@@ -135,6 +137,7 @@ impl Cfg4 {
             half,
             sections: None,
             ple_layer: None,
+            ple_type: GgmlType::F32,
             qscale: 0.0005,
             seed,
             extra_meta: Vec::new(),
@@ -498,7 +501,7 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
                 &mut r,
                 t("ple_key.weight"),
                 &[e, dh],
-                f,
+                c.ple_type,
                 (0.0, 0.25),
                 q,
             );
@@ -507,7 +510,7 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
                 &mut r,
                 t("ple_value.weight"),
                 &[e, e],
-                f,
+                c.ple_type,
                 (0.0, 0.25),
                 q,
             );

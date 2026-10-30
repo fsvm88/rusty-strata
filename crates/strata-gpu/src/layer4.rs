@@ -1,19 +1,22 @@
 //! One full qwen4exp layer on the device (spec S19-R093, G6f-2): the device twin of the body of the layer loop in
-//! `Qwen4Exp::forward_layers` (`strata_engine::model4`), with the per-layer-embedding block left to the host.
+//! `Qwen4Exp::forward_layers` (`strata_engine::model4`).
 //!
-//! The order is the CPU's: hyper-connection read of the attention block ([`HcRead`]), the mixer on its output
+//! The order is the CPU's: the per-layer-embedding block first, when the layer has one and the device runs it
+//! ([`PleBlock`], S19-R097), then the hyper-connection read of the attention block ([`HcRead`]), the mixer on its output
 //! ([`DeltaMixer`] for a linear layer, [`GatedAttention`] for a full-attention layer), the hyper-connection write
 //! ([`HcWrite`]), the hyper-connection read of the feed-forward block, the MoE block ([`MoeBlock`], no residual), and
-//! the write. The residual stream `res` (`H * E` f32) is owned by the caller and updated in place. The engine's
-//! `embed` (the token embedding and, on layer 0, the PLE block) runs on the host before the device layer, so the device
-//! starts from the stream that `embed` returns.
+//! the write. The residual stream `res` (`H * E` f32) is owned by the caller and updated in place.
+//!
+//! Who runs the block is one rule, [`ple_on_device`]: the device runs the block of layer `il >= 1`. Layer 0's block is
+//! run by the engine's `embed` on the host, before the device layers, so the device layer 0 has no block
+//! ([`Layer4::runs_ple`] is false there), and the caller starts the device from the stream `embed` returns.
 //!
 //! [`load_layer4`] builds one layer from a GGUF set, using the engine's validated hyperparameters and the engine's own
-//! refusals (a PLE block on a layer other than 0; a context beyond the dense range of a sparse layer). Every weight
-//! kind the device has no kernel for is refused, naming the tensor.
+//! refusals (a context beyond the dense range of a sparse layer). Every weight kind the device has no kernel for is
+//! refused, naming the tensor.
 
 use strata_engine::deltanet::LinearShape;
-use strata_engine::model4::{Hp4, Qwen4Exp};
+use strata_engine::model4::{Hp4, PleHp, Qwen4Exp};
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::delta::{DeltaMixer, MixerMatrix, MixerWeights, OutGate};
@@ -26,12 +29,13 @@ use crate::moe_block::{
     BlockShared, MoeBlock, MoeBlockKinds, MoeBlockScratch, MoeBlockShape, MoeBlockWeights,
 };
 use crate::ops::Ops;
+use crate::ple::{PleBlock, PleForm, PleShape, PleWeights};
 
 /// Why a layer cannot be loaded onto the device.
 #[derive(Debug)]
 pub enum Layer4Error {
-    /// The layer or the context is outside what the device runs (an index out of range, a PLE block on a layer other
-    /// than layer 0, a context beyond the dense range of a sparse layer).
+    /// The layer or the context is outside what the device runs (an index out of range, a context beyond the dense range
+    /// of a sparse layer, a PLE tensor of a type the device has no form for).
     Unsupported(String),
     /// A tensor the layer needs is missing from the GGUF.
     Tensor(String),
@@ -88,6 +92,8 @@ pub struct Layer4 {
     inj_a: wgpu::Buffer,
     /// Per-stream inject of the feed-forward block `[H]`.
     inj_f: wgpu::Buffer,
+    /// The per-layer-embedding block, when the device runs it (S19-R097): first in the layer.
+    ple: Option<PleBlock>,
     weight_bytes: u64,
 }
 
@@ -104,27 +110,46 @@ impl Layer4 {
         matches!(self.mixer, Mixer4::Attn(_))
     }
 
+    /// Whether the device runs this layer's per-layer-embedding block (S19-R097): the rule of [`ple_on_device`]. When
+    /// `false` and the model has a block on this layer (layer 0), the engine's `embed` runs it on the host.
+    #[must_use]
+    pub fn runs_ple(&self) -> bool {
+        self.ple.is_some()
+    }
+
+    /// The layer's per-layer-embedding block on the device, when it runs one (see [`Layer4::runs_ple`]). The caller
+    /// uploads the token's input with [`PleBlock::set_emb`] before the graph runs.
+    #[must_use]
+    pub fn ple(&self) -> Option<&PleBlock> {
+        self.ple.as_ref()
+    }
+
     /// The bytes of the layer's weights on the device, for budgeting: the GGUF payload of every projection, expert and
     /// router tensor, and 4 bytes per value of every tensor held as f32 (the hyper-connection and SSM tensors, which
-    /// are BF16 or F16 in the file, and the norms). Excludes the KV cache, the recurrent and conv state, the scratch
-    /// and the upload padding of `Gpu::upload` (at most 11 bytes per buffer).
+    /// are BF16 or F16 in the file, the norms, and the PLE block's tensors when the device runs it). Excludes the KV
+    /// cache, the recurrent, conv and PLE history state, the scratch and the upload padding of `Gpu::upload` (at most
+    /// 11 bytes per buffer).
     #[must_use]
     pub fn weight_bytes(&self) -> u64 {
         self.weight_bytes
     }
 
-    /// Zeroes the mixer's state (conv history, recurrent state, KV cache contents), for a new sequence. The next push
-    /// must then use position 0.
+    /// Zeroes the mixer's state (conv history, recurrent state, KV cache contents) and the PLE history, for a new
+    /// sequence. The next push must then use position 0.
     pub fn reset(&self, ops: &Ops) {
         match &self.mixer {
             Mixer4::Delta(m) => m.reset(ops),
             Mixer4::Attn(a) => a.reset(ops),
         }
+        if let Some(p) = &self.ple {
+            p.reset(ops);
+        }
     }
 
     /// Appends one token of this layer to `g`: `res` (`H * E` f32, the residual stream) is read and updated in place.
     /// `pos` is the token's position (the KV cache cell of an attention layer, and the rope angle); the graph of this
-    /// push must run before the next push, because the position is written to the device now.
+    /// push must run before the next push, because the position is written to the device now. When the layer runs a
+    /// PLE block, [`PleBlock::set_emb`] must have uploaded this token's input before the graph runs.
     ///
     /// `scratch` is the MoE arena of [`Layer4::scratch`]; any layer of the same model may share one.
     ///
@@ -145,6 +170,10 @@ impl Layer4 {
                 "layer {} position {pos} is outside the cache of {} cells",
                 self.il, self.max_ctx
             )));
+        }
+        // the per-layer-embedding block first, as the CPU does (forward_layers, il > 0)
+        if let Some(p) = &self.ple {
+            p.push(ops, g, res);
         }
         // attention block: read, mixer, write
         self.hc_attn.push(ops, g, res, &self.cur, Some(&self.inj_a));
@@ -169,6 +198,13 @@ impl Layer4 {
     pub fn scratch(ops: &Ops, hp: &Hp4) -> Result<MoeBlockScratch, Layer4Error> {
         Ok(MoeBlockScratch::new(ops, &moe_shape(hp))?)
     }
+}
+
+/// Whether the device runs the per-layer-embedding block of layer `il` (spec S19-R097). The model has one block, on
+/// `hp.ple.layer`, which must be a linear layer. Layer 0's block runs in the engine's `embed`, on the host, for every
+/// token, so the device runs a block on layers `1..` only. `plan_of` and the engine's run use the same rule.
+pub(crate) fn ple_on_device(hp: &Hp4, il: usize) -> bool {
+    hp.ple.as_ref().is_some_and(|ph| ph.layer == il && il != 0)
 }
 
 /// The MoE shape of a qwen4exp model: the routed and shared widths, the top-k, and the route renormalisation the
@@ -326,12 +362,63 @@ fn load_hc(
     })
 }
 
+/// The storage form of a PLE matrix tensor: F32, BF16 or F16 (the forms of [`PleForm`]).
+fn ple_form(set: &GgufSet, name: &str) -> Result<PleForm, Layer4Error> {
+    let info = set
+        .tensor_info(name)
+        .ok_or_else(|| Layer4Error::Tensor(name.to_owned()))?;
+    match info.ty {
+        GgmlType::F32 => Ok(PleForm::F32),
+        GgmlType::Bf16 => Ok(PleForm::Bf16),
+        GgmlType::F16 => Ok(PleForm::F16),
+        other => Err(Layer4Error::Unsupported(format!(
+            "tensor {name} has type {other:?}; the device's PLE block takes F32, BF16 or F16"
+        ))),
+    }
+}
+
+/// Loads the PLE block of layer `il` (spec S19-R097): the key `[H*E][E]` and value `[E][E]` matrices, the three norm
+/// gains and the conv weights, as exact f32 values, with the 16-bit form of the two matrices.
+fn load_ple(
+    ops: &Ops,
+    set: &GgufSet,
+    hp: &Hp4,
+    ph: &PleHp,
+    il: usize,
+) -> Result<PleBlock, Layer4Error> {
+    let (e, h) = (hp.n_embd, hp.hc);
+    let dh = h * e;
+    let t = |s: &str| format!("blk.{il}.{s}");
+    let (key_n, value_n) = (t("ple_key.weight"), t("ple_value.weight"));
+    check_dims(set, &key_n, &[e as u64, dh as u64])?;
+    check_dims(set, &value_n, &[e as u64, e as u64])?;
+    let (key_form, value_form) = (ple_form(set, &key_n)?, ple_form(set, &value_n)?);
+    let shape = PleShape {
+        h,
+        e,
+        kern: ph.conv_kernel,
+        dil: ph.ngram,
+        eps: hp.eps,
+    };
+    let weights = PleWeights {
+        key: &f32_of(set, &key_n, dh * e)?,
+        key_form,
+        value: &f32_of(set, &value_n, e * e)?,
+        value_form,
+        norm_key: &f32_of(set, &t("ple_norm_key.weight"), dh)?,
+        norm_query: &f32_of(set, &t("ple_norm_query.weight"), dh)?,
+        norm_conv: &f32_of(set, &t("ple_norm_conv.weight"), dh)?,
+        conv_w: &f32_of(set, &t("ple_conv1d.weight"), ph.conv_kernel * dh)?,
+    };
+    Ok(PleBlock::new(ops, shape, &weights)?)
+}
+
 /// Builds layer `il` of the qwen4exp model `model` (loaded from `set`) on the device, for a KV cache of `max_ctx`
-/// cells (spec S19-R093). The engine's validation has already run in [`Qwen4Exp::load`].
+/// cells (spec S19-R093). The engine's validation has already run in [`Qwen4Exp::load`]. When [`ple_on_device`] holds
+/// for `il`, the layer carries its PLE block (S19-R097); on layer 0 the block is the host's (see [`Layer4::runs_ple`]).
 ///
 /// # Errors
-/// - [`Layer4Error::Unsupported`]: `il` out of range; a PLE block on layer `il` when `il` is not 0 (the PLE block is
-///   applied on the host by `embed` for layer 0 only); `max_ctx` beyond the dense range of the layer (the device runs
+/// - [`Layer4Error::Unsupported`]: `il` out of range; `max_ctx` beyond the dense range of the layer (the device runs
 ///   dense attention, which is exact only where the engine's indexer keeps every cell: `top_k + ratio - 1` cells of a
 ///   sparse layer, and `hp.dense_limit` overall); a tensor kind with no integer kernel in its role (named).
 /// - [`Layer4Error::Tensor`] / [`Layer4Error::Format`]: a missing tensor, or one whose dims or type do not fit.
@@ -348,14 +435,6 @@ pub fn load_layer4(
         return Err(Layer4Error::Unsupported(format!(
             "layer {il} of {} layers",
             hp.n_layer
-        )));
-    }
-    if let Some(ph) = &hp.ple
-        && ph.layer == il
-        && il != 0
-    {
-        return Err(Layer4Error::Unsupported(format!(
-            "layer {il} has a per-layer-embedding block; the device takes it on layer 0 only (embed, on the host)"
         )));
     }
     if max_ctx == 0 || max_ctx > hp.dense_limit {
@@ -563,6 +642,15 @@ pub fn load_layer4(
         },
     )?;
 
+    let ple = if ple_on_device(hp, il) {
+        let ph = hp.ple.as_ref().expect("ple_on_device implies a PLE block");
+        let block = load_ple(ops, set, hp, ph, il)?;
+        wb += block.weight_bytes();
+        Some(block)
+    } else {
+        None
+    };
+
     let f = |n: usize| ops.buf_zero(4 * n as u64);
     Ok(Layer4 {
         il,
@@ -578,6 +666,7 @@ pub fn load_layer4(
         ffn: f(e),
         inj_a: f(h),
         inj_f: f(h),
+        ple,
         weight_bytes: wb,
     })
 }
