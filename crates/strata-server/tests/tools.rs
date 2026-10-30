@@ -200,6 +200,7 @@ async fn openai_non_stream_tool_calls() {
 }
 
 // covers S12d-R006
+// covers S12d-R012
 #[tokio::test(flavor = "multi_thread")]
 async fn openai_stream_tool_calls() {
     let script = format!("</think>{CALL}");
@@ -214,15 +215,27 @@ async fn openai_stream_tool_calls() {
     let calls: Vec<&Value> = chunks
         .iter()
         .filter_map(|c| c["choices"][0]["delta"].get("tool_calls"))
+        .map(|t| &t[0])
         .collect();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0][0]["index"], 0);
-    assert_eq!(calls[0][0]["function"]["name"], "get_weather");
+    // the first chunk names the call; the rest carry its arguments as they are written
+    let first = calls[0];
+    assert_eq!(first["index"], 0);
+    assert_eq!(first["type"], "function");
+    assert!(first["id"].as_str().unwrap().starts_with("call_"));
+    assert_eq!(first["function"]["name"], "get_weather");
+    assert_eq!(first["function"]["arguments"], "");
+    assert!(calls.len() > 2, "arguments arrive in pieces");
+    let args: String = calls
+        .iter()
+        .filter_map(|c| c["function"]["arguments"].as_str())
+        .collect();
+    assert_eq!(
+        args,
+        r#"{"city": "Paris", "days": 3, "opts": {"a": [1, 2]}}"#
+    );
     assert!(
-        calls[0][0]["function"]["arguments"]
-            .as_str()
-            .unwrap()
-            .contains("Paris")
+        calls[1..].iter().all(|c| c.get("id").is_none()),
+        "later chunks carry no id"
     );
     assert_eq!(
         chunks.last().unwrap()["choices"][0]["finish_reason"],
@@ -380,4 +393,143 @@ fn recovery_reads_bare_function_calls() {
     // cut mid-call: content, no call
     let cut = format!("Checking.\n{}", &bare[..30]);
     assert_eq!(go(true, &[&cut]), vec![ToolEvent::Content(cut.clone())]);
+}
+
+fn run_streaming(chunks: &[&str]) -> Vec<ToolEvent> {
+    let mut p = ToolParser::new(schemas()).with_streaming(true);
+    let mut out = Vec::new();
+    for c in chunks {
+        out.extend(p.push(c));
+    }
+    out.extend(p.finish());
+    out
+}
+
+/// The Args pieces of the streamed call, concatenated, and the final Call's arguments.
+fn streamed(events: &[ToolEvent]) -> (String, Value) {
+    let text: String = events
+        .iter()
+        .filter_map(|e| match e {
+            ToolEvent::Args(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    let args = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            ToolEvent::Call { arguments, .. } => Some(arguments.clone()),
+            _ => None,
+        })
+        .expect("a final Call");
+    (text, args)
+}
+
+// covers S12d-R012
+#[test]
+fn streamed_pieces_are_the_final_arguments_text() {
+    let ev = run_streaming(&[CALL]);
+    assert_eq!(
+        ev[0],
+        ToolEvent::CallStart {
+            name: "get_weather".into()
+        }
+    );
+    assert_eq!(ev[1], ToolEvent::Args("{".into()));
+    let (text, args) = streamed(&ev);
+    assert_eq!(
+        text,
+        r#"{"city": "Paris", "days": 3, "opts": {"a": [1, 2]}}"#
+    );
+    assert_eq!(text, strata_template::py_json::dumps(&args, None, false));
+    assert_eq!(args["days"], 3, "the non-string value is decoded");
+    assert_eq!(
+        ev.iter()
+            .filter(|e| matches!(e, ToolEvent::Call { .. }))
+            .count(),
+        1
+    );
+}
+
+// covers S12d-R012
+#[test]
+fn streamed_string_values_are_escaped_like_python() {
+    let body = "<tool_call>\n<function=get_weather>\n<parameter=city>\na \"q\"\n\té\\\n</parameter>\n</function>\n</tool_call>";
+    let ev = run_streaming(&[body]);
+    let (text, args) = streamed(&ev);
+    assert_eq!(args["city"], "a \"q\"\n\té\\");
+    assert_eq!(text, r#"{"city": "a \"q\"\n\té\\"}"#);
+    assert_eq!(text, strata_template::py_json::dumps(&args, None, false));
+}
+
+// covers S12d-R012
+// covers S12d-R003
+#[test]
+fn streamed_pieces_do_not_depend_on_chunking() {
+    let whole = run_streaming(&[CALL]);
+    let chars: Vec<String> = CALL.chars().map(String::from).collect();
+    let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
+    let mut p = ToolParser::new(schemas()).with_streaming(true);
+    let mut ev = Vec::new();
+    for c in &refs {
+        ev.extend(p.push(c));
+        // a partial closing tag is never sent as argument text
+        let so_far: String = ev
+            .iter()
+            .filter_map(|e| match e {
+                ToolEvent::Args(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!so_far.contains("</"), "{so_far:?}");
+    }
+    ev.extend(p.finish());
+    assert_eq!(streamed(&ev), streamed(&whole));
+    let (text, args) = streamed(&ev);
+    assert_eq!(text, strata_template::py_json::dumps(&args, None, false));
+    assert!(ev.contains(&ToolEvent::CallStart {
+        name: "get_weather".into()
+    }));
+}
+
+// covers S12d-R012
+#[test]
+fn streaming_off_emits_no_call_start_or_args() {
+    let mut p = ToolParser::new(schemas());
+    let mut ev = p.push(CALL);
+    ev.extend(p.finish());
+    assert!(
+        ev.iter().all(|e| matches!(e, ToolEvent::Call { .. })),
+        "{ev:?}"
+    );
+    assert_eq!(ev.len(), 1);
+}
+
+// covers S12d-R012
+#[test]
+fn a_call_cut_after_its_start_keeps_what_was_streamed() {
+    let ev = run_streaming(&["<tool_call>\n<function=get_weather>\n<parameter=city>\nPar"]);
+    let (text, args) = streamed(&ev);
+    assert_eq!(args, json!({"city": "Par"}));
+    assert_eq!(text, r#"{"city": "Par"}"#);
+    assert!(
+        matches!(ev.last(), Some(ToolEvent::Call { name, .. }) if name == "get_weather"),
+        "{ev:?}"
+    );
+}
+
+// covers S12d-R012
+#[test]
+fn an_unreadable_block_after_its_start_still_ends_as_a_call() {
+    // a parameter opener without `>` makes R001 refuse the block; the call has started, so it ends as a call
+    let ev = run_streaming(&[
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days\n</tool_call>",
+    ]);
+    let (text, args) = streamed(&ev);
+    assert_eq!(args, json!({"city": "Paris"}));
+    assert_eq!(text, r#"{"city": "Paris"}"#);
+    assert!(
+        !ev.iter().any(|e| matches!(e, ToolEvent::Content(_))),
+        "{ev:?}"
+    );
 }

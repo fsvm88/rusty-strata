@@ -345,6 +345,8 @@ impl Encoder {
                     json!({"type": "error", "error": {"type": "api_error", "message": m}}),
                 ));
             }
+            // streamed calls are not enabled on this path (spec S12d-R012)
+            Out::CallStart { .. } | Out::Args(_) => {}
         }
         out
     }

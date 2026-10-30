@@ -878,6 +878,8 @@ impl Assembler {
                 out.push(self.event(kind, json!({"response": r})));
             }
             Out::Failed(m) => out.extend(self.fail("server_error", &m)),
+            // streamed calls are not enabled on this path (spec S12d-R012)
+            Out::CallStart { .. } | Out::Args(_) => {}
         }
         out
     }

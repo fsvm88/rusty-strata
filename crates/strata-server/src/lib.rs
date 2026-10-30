@@ -270,6 +270,12 @@ pub(crate) enum Out {
         name: String,
         arguments: Value,
     },
+    /// A streamed call has started (spec S12d-R012); the server mints its id.
+    CallStart {
+        name: String,
+    },
+    /// Argument text of the started call (spec S12d-R012).
+    Args(String),
     Done {
         finish: &'static str,
         prompt_tokens: usize,
@@ -453,6 +459,14 @@ fn keep_alive() -> KeepAlive {
         .text("keep-alive")
 }
 
+/// How the tool parser reads a generation: `recover` is the config's `tool_call_recovery`; `stream` sends a call while
+/// it is written (spec S12d-R012), for the OpenAI Chat streaming path only.
+#[derive(Clone, Copy)]
+struct CallReading {
+    recover: bool,
+    stream: bool,
+}
+
 /// Runs the generation on a worker thread and streams processed pieces.
 fn spawn_generation(
     engine: Arc<dyn Engine>,
@@ -461,7 +475,7 @@ fn spawn_generation(
     ticket: Ticket,
     path: &'static str,
     silence: Option<std::time::Duration>,
-    recover_calls: bool,
+    reading: CallReading,
 ) -> mpsc::Receiver<Out> {
     let (tx, rx) = mpsc::channel::<Out>(64);
     tokio::task::spawn_blocking(move || {
@@ -503,12 +517,9 @@ fn spawn_generation(
         let tok = engine.tokenizer();
         let mut detok = tok.detokenizer();
         let mut think = ThinkSplitter::new(p.thinking);
-        let mut tools =
-            ToolParser::new(tool_schemas(p.req.tools.as_deref())).with_recovery(recover_calls);
-        if let Some(f) = &p.force {
-            // the opening is already in the prompt; the parser reads the reply as the rest of that call
-            let _ = tools.push(f);
-        }
+        let mut tools = ToolParser::new(tool_schemas(p.req.tools.as_deref()))
+            .with_recovery(reading.recover)
+            .with_streaming(reading.stream);
         let mut stops = StopMatcher::new(p.req.stop.clone());
         let prompt_tokens = p.ids.len();
         let gen_req = GenRequest {
@@ -519,40 +530,53 @@ fn spawn_generation(
             prefill: p.prefill.clone(),
         };
         let mut calls = 0usize;
+        let send = |o: Out| {
+            if tx.blocking_send(o).is_err() {
+                cancel.store(true, Ordering::Relaxed); // the client went away
+            }
+        };
+        // one event of the tool parser, in order, to the channel
+        let deliver = |ev: ToolEvent, stops: &mut StopMatcher, calls: &mut usize| match ev {
+            ToolEvent::Content(t) => {
+                let t = stops.push(&t);
+                if !t.is_empty() {
+                    send(Out::Piece(Kind::Content, t));
+                }
+                if stops.hit.is_some() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            ToolEvent::Call { name, arguments } => {
+                *calls += 1;
+                send(Out::Call { name, arguments });
+            }
+            ToolEvent::CallStart { name } => send(Out::CallStart { name }),
+            ToolEvent::Args(text) => send(Out::Args(text)),
+        };
         // think pieces -> tool parser (content only) -> stop matcher (content only) -> channel
         let route = |pieces: Vec<(Kind, String)>,
                      tools: &mut ToolParser,
                      stops: &mut StopMatcher,
                      calls: &mut usize| {
-            let send = |o: Out| {
-                if tx.blocking_send(o).is_err() {
-                    cancel.store(true, Ordering::Relaxed); // the client went away
-                }
-            };
             for (kind, text) in pieces {
                 if kind == Kind::Reasoning {
                     send(Out::Piece(Kind::Reasoning, text));
                     continue;
                 }
                 for ev in tools.push(&text) {
-                    match ev {
-                        ToolEvent::Content(t) => {
-                            let t = stops.push(&t);
-                            if !t.is_empty() {
-                                send(Out::Piece(Kind::Content, t));
-                            }
-                            if stops.hit.is_some() {
-                                cancel.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        ToolEvent::Call { name, arguments } => {
-                            *calls += 1;
-                            send(Out::Call { name, arguments });
-                        }
-                    }
+                    deliver(ev, stops, calls);
                 }
             }
         };
+        if let Some(f) = &p.force {
+            // the opening is already in the prompt; the parser reads the reply as the rest of that call
+            route(
+                vec![(Kind::Content, f.clone())],
+                &mut tools,
+                &mut stops,
+                &mut calls,
+            );
+        }
         // a bug in the engine ends this request with an error; it must not wedge the server (spec S13-R005)
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             engine.generate(&gen_req, &cancel, &mut |id| {
@@ -596,12 +620,7 @@ fn spawn_generation(
                 route(pieces, &mut tools, &mut stops, &mut calls);
                 // a call cut by the token limit and any held text become content
                 for ev in tools.finish() {
-                    if let ToolEvent::Content(t) = ev {
-                        let t = stops.push(&t);
-                        if !t.is_empty() {
-                            let _ = tx.blocking_send(Out::Piece(Kind::Content, t));
-                        }
-                    }
+                    deliver(ev, &mut stops, &mut calls);
                 }
                 let by_string = stops.hit.is_some();
                 if !by_string {
@@ -703,7 +722,10 @@ async fn chat_completions(
         ticket,
         "/v1/chat/completions",
         s.config.engine_silence,
-        s.config.tool_call_recovery,
+        CallReading {
+            recover: s.config.tool_call_recovery,
+            stream: stream && format.is_none(),
+        },
     );
     let chunk = move |delta: Value, finish: Value| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     if stream && format.is_none() {
@@ -757,6 +779,8 @@ async fn chat_completions(
             }
             Out::Piece(Kind::Content, t) => content.push_str(&t),
             Out::Piece(Kind::Reasoning, t) => reasoning.push_str(&t),
+            // streamed calls are only enabled for the streaming path (spec S12d-R012)
+            Out::CallStart { .. } | Out::Args(_) => {}
             Out::Done {
                 finish,
                 prompt_tokens,
@@ -831,10 +855,23 @@ fn async_stream_events(
     mut call_id: impl FnMut() -> String + Send + 'static,
 ) -> impl futures_util::Stream<Item = Result<Event, Infallible>> {
     let mut n_calls = 0usize;
+    // a streamed call (spec S12d-R012) was announced and its pieces sent: its final Call sends nothing more
+    let mut open = false;
     let first = chunk(json!({"role": "assistant", "content": ""}), Value::Null);
     let head = tokio_stream::once(Ok(Event::default().data(first.to_string())));
     let body = ReceiverStream::new(rx).flat_map(move |o| {
         let events: Vec<Result<Event, Infallible>> = match o {
+            Out::CallStart { name } => {
+                open = true;
+                let c = json!({"index": n_calls, "id": call_id(), "type": "function", "function": {"name": name, "arguments": ""}});
+                n_calls += 1;
+                vec![Ok(Event::default().data(chunk(json!({"tool_calls": [c]}), Value::Null).to_string()))]
+            }
+            Out::Args(text) => {
+                let c = json!({"index": n_calls.saturating_sub(1), "function": {"arguments": text}});
+                vec![Ok(Event::default().data(chunk(json!({"tool_calls": [c]}), Value::Null).to_string()))]
+            }
+            Out::Call { .. } if std::mem::take(&mut open) => Vec::new(),
             Out::Call { name, arguments } => {
                 let c = call_json(n_calls, &call_id(), &name, &arguments);
                 n_calls += 1;
@@ -906,7 +943,10 @@ async fn messages(
         ticket,
         "/v1/messages",
         s.config.engine_silence,
-        s.config.tool_call_recovery,
+        CallReading {
+            recover: s.config.tool_call_recovery,
+            stream: false,
+        },
     );
     let state = s.clone();
     let mut call_id = move || format!("call_{}", new_hex(&state, 24));
@@ -1154,7 +1194,10 @@ async fn responses(
         ticket,
         "/v1/responses",
         s.config.engine_silence,
-        s.config.tool_call_recovery,
+        CallReading {
+            recover: s.config.tool_call_recovery,
+            stream: false,
+        },
     );
     let state = s.clone();
     let mut call_id = move || format!("call_{}", new_hex(&state, 24));

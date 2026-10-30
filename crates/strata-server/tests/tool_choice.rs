@@ -181,3 +181,49 @@ async fn responses_shapes() {
     .await;
     assert!(prompt(&e).ends_with("<function=get_weather>\n"));
 }
+
+// covers S12d-R007
+// covers S12d-R012
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forced_call_streams_its_start_and_arguments() {
+    let e = Arc::new(MockEngine::new(&[REST]));
+    let mut req = chat(
+        json!({"type": "function", "function": {"name": "get_weather"}}),
+        vec![tool("get_weather"), tool("other")],
+    );
+    req["stream"] = json!(true);
+    let res = router(e.clone(), ServerConfig::default())
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let text =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let chunks: Vec<Value> = text
+        .split("\n\n")
+        .filter_map(|f| f.strip_prefix("data: "))
+        .filter(|f| *f != "[DONE]")
+        .map(|f| serde_json::from_str(f).unwrap())
+        .collect();
+    let calls: Vec<&Value> = chunks
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"].get("tool_calls"))
+        .map(|t| &t[0])
+        .collect();
+    // the opening is in the prompt, so the start is announced before any model text
+    assert_eq!(calls[0]["function"]["name"], "get_weather", "{text}");
+    assert_eq!(calls[0]["function"]["arguments"], "");
+    let args: String = calls
+        .iter()
+        .filter_map(|c| c["function"]["arguments"].as_str())
+        .collect();
+    assert_eq!(args, r#"{"city": "Paris"}"#);
+    assert_eq!(
+        chunks.last().unwrap()["choices"][0]["finish_reason"],
+        "tool_calls"
+    );
+}
