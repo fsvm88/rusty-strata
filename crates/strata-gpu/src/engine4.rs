@@ -21,7 +21,8 @@ use strata_engine::model4::{Hp4, Qwen4Exp, SeqState4};
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::engine::{
-    DEFAULT_VRAM_RESERVE, DeviceLoss, DevicePlacement, EngineError, EngineOptions, Placement, Split,
+    DEFAULT_VRAM_RESERVE, DeviceLoss, DevicePlacement, EngineError, EngineOptions, Placement,
+    Split, place,
 };
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::Graph;
@@ -57,15 +58,15 @@ impl Plan4 {
 }
 
 /// Upload padding of a weight tensor (`Gpu::upload`: up to 3 bytes of rounding and 8 trailing bytes).
-const UPLOAD_PAD: u64 = 12;
+pub(crate) const UPLOAD_PAD: u64 = 12;
 /// Parameter buffers created with a layer (the uniforms of the hyper-connection and attention blocks, 16 bytes each,
 /// allowed at a generous 1 KiB per layer).
-const UNIFORM_ALLOWANCE: u64 = 1024;
+pub(crate) const UNIFORM_ALLOWANCE: u64 = 1024;
 /// Parameter buffers of the PLE block (three norm uniforms, the gate and the conv, 16 bytes each).
 const PLE_UNIFORM_ALLOWANCE: u64 = 256;
 
 /// Bytes of the activation pair of one `n`-value input (`QuantPair::new`): Q8_0 and Q8_K values and their scales.
-fn pair_bytes(n: u64) -> u64 {
+pub(crate) fn pair_bytes(n: u64) -> u64 {
     let n = n.max(4);
     2 * n + 4 * n.div_ceil(32) + 4 * n.div_ceil(256)
 }
@@ -163,7 +164,7 @@ fn plan_of(set: &GgufSet, hp: &Hp4, kv: usize, k: usize) -> Plan4 {
 
 /// Maps a layer build error: device errors keep their type (so an out-of-memory build is retried under `Auto`, D12);
 /// the refusals name the tensor or the layer.
-fn map_layer(e: Layer4Error) -> EngineError {
+pub(crate) fn map_layer(e: Layer4Error) -> EngineError {
     match e {
         Layer4Error::Gpu(g) => EngineError::from(g),
         Layer4Error::Unsupported(m) => EngineError::Load(LoadError::Unsupported(m)),
@@ -216,57 +217,6 @@ fn fresh_tail(model: &Qwen4Exp<'_>, k: usize) -> SeqState4 {
         *l = LayerState::Attn(KvCache::new(KvFormat::F32));
     }
     st
-}
-
-/// The rule of `Split` on the planner: the device layer count for `split` (S19-R063, D4). `k_max` is the prefix the
-/// device can take at all (S19-R094); `plan(k)` is the plan total of `k` layers; `limit` is the budget or the free-memory
-/// limit. `Refuse` and explicit splits are refused, never reduced.
-fn resolve(
-    n: usize,
-    k_max: usize,
-    kv: usize,
-    limit: u64,
-    split: Split,
-    plan: impl Fn(usize) -> u64,
-) -> Result<usize, EngineError> {
-    let not_on_device = |layer: usize| {
-        EngineError::Load(LoadError::Unsupported(format!(
-            "layer {layer} cannot run on the device at {kv} cells (a sparse layer past its dense range)"
-        )))
-    };
-    match split {
-        Split::Refuse => {
-            if k_max < n {
-                return Err(not_on_device(k_max));
-            }
-            let need = plan(n);
-            if need > limit {
-                return Err(EngineError::WouldExceedBudget {
-                    need,
-                    budget: limit,
-                });
-            }
-            Ok(n)
-        }
-        // the plan is monotone in K, so the largest prefix that fits is the first from the top that fits
-        Split::Auto => Ok((0..=k_max).rev().find(|&k| plan(k) <= limit).unwrap_or(0)),
-        Split::Layers(k) => {
-            if k > n {
-                return Err(EngineError::SplitOutOfRange { k, layers: n });
-            }
-            if k > k_max {
-                return Err(not_on_device(k_max));
-            }
-            let need = plan(k);
-            if need > limit {
-                return Err(EngineError::WouldExceedBudget {
-                    need,
-                    budget: limit,
-                });
-            }
-            Ok(k)
-        }
-    }
 }
 
 /// What a load chose and what it holds (S19-R094): the engine's [`Placement`] and the plan of the chosen `K`.
@@ -343,33 +293,18 @@ impl<'a> Hybrid4Engine<'a> {
             )));
         }
         let k_max = device_limit(hp, kv);
-        let free = probe.free_bytes();
-        let limit = match (split, free) {
-            (Split::Auto, Some(f)) => opts.budget.min(f.saturating_sub(reserve)),
-            _ => opts.budget,
-        };
-        let mut k = resolve(n, k_max, kv, limit, split, |k| {
-            plan_of(set, hp, kv, k).total()
-        })?;
-        let mut retries = 0usize;
-        let mut device = None;
-        while k > 0 {
-            let built = match probe.fail_build(k) {
-                Some(e) => Err(EngineError::Gpu(e)),
-                None => build_device(gpu, set, &model, kv, k),
-            };
-            match built {
-                Ok(d) => {
-                    device = Some(d);
-                    break;
-                }
-                Err(EngineError::Gpu(GpuError::OutOfMemory { .. })) if split == Split::Auto => {
-                    k -= 1;
-                    retries += 1;
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        let placed = place(
+            n,
+            k_max,
+            kv,
+            opts.budget,
+            split,
+            probe,
+            reserve,
+            |k| plan_of(set, hp, kv, k).total(),
+            |k| build_device(gpu, set, &model, kv, k),
+        )?;
+        let (k, device, placement) = (placed.k, placed.device, placed.placement);
         let plan = plan_of(set, hp, kv, k);
         let tail = fresh_tail(&model, k);
         Ok(Self {
@@ -384,13 +319,7 @@ impl<'a> Hybrid4Engine<'a> {
             plan,
             failed: false,
             history: Vec::with_capacity(kv),
-            placement: Placement {
-                k,
-                free,
-                limit,
-                reserve,
-                retries,
-            },
+            placement,
             device_lost: None,
             model,
         })
@@ -590,7 +519,7 @@ fn device_token(
 }
 
 /// The greedy token: the lowest index among the largest logits (as `strata_engine::sampler`).
-fn greedy(x: &[f32]) -> u32 {
+pub(crate) fn greedy(x: &[f32]) -> u32 {
     let mut best = 0usize;
     for (i, &v) in x.iter().enumerate() {
         if v > x[best] {

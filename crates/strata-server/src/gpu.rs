@@ -1,6 +1,6 @@
 //! The device engine as a server engine (spec S19-R072): a `HybridEngine` of strata-gpu for qwen3moe, qwen2moe and
-//! mixtral, or a `Hybrid4Engine` for qwen4exp (S19-R095), built only with the `gpu` feature. Plain generation only; what
-//! it refuses is in S19-R073. The policy that chooses it is `device.rs`.
+//! mixtral, a `Hybrid4Engine` for qwen4exp (S19-R095), or a `Hybrid35Engine` for qwen35moe (S19-R099), built only with the
+//! `gpu` feature. Plain generation only; what it refuses is in S19-R073. The policy that chooses it is `device.rs`.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,8 +15,8 @@ use strata_engine::speculate::{
 };
 use strata_gguf::GgufSet;
 use strata_gpu::{
-    DevicePlacement, EngineError as DeviceError, EngineOptions, Gpu, Hybrid4Engine, HybridEngine,
-    LoadError, Placement, Split,
+    DevicePlacement, EngineError as DeviceError, EngineOptions, Gpu, Hybrid4Engine, Hybrid35Engine,
+    HybridEngine, LoadError, Placement, Split,
 };
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
@@ -42,8 +42,8 @@ pub struct GpuOptions {
 
 /// A model on the device behind the server's `Engine` trait (S19-R072).
 pub struct GpuBackedEngine {
-    /// The adapter: owned by a dense engine, leaked for qwen4exp (see [`Adapter`]). Declared before `live`, so the device
-    /// buffers of the engine are dropped first.
+    /// The adapter: owned by a dense engine, leaked for qwen4exp and qwen35moe (see [`Adapter`]). Declared before `live`,
+    /// so the device buffers of the engine are dropped first.
     gpu: Adapter,
     /// The mapped file. Leaked once per engine, for the same reason as `gpu`.
     set: &'static GgufSet,
@@ -59,9 +59,9 @@ pub struct GpuBackedEngine {
     live: Mutex<Option<Live>>,
 }
 
-/// The adapter of one engine. The qwen4exp engine borrows its adapter for `'static` (it holds the device side of the
-/// layers), so that adapter is leaked, once per engine; the dense engines borrow only for the call and the adapter is
-/// dropped with the engine, as before.
+/// The adapter of one engine. The qwen4exp and qwen35moe engines borrow their adapter for `'static` (they hold the device
+/// side of the layers), so that adapter is leaked, once per engine; the dense engines borrow only for the call and the
+/// adapter is dropped with the engine, as before.
 enum Adapter {
     Owned(Box<Gpu>),
     Leaked(&'static Gpu),
@@ -76,11 +76,12 @@ impl Adapter {
     }
 }
 
-/// The device stack of one model: the dense-layer engine of qwen3moe, qwen2moe and mixtral (S19-R072), or the qwen4exp
-/// engine (S19-R095). Both are greedy and plain: the same calls serve either.
+/// The device stack of one model: the dense-layer engine of qwen3moe, qwen2moe and mixtral (S19-R072), the qwen4exp
+/// engine (S19-R095), or the qwen35moe engine (S19-R099). All are greedy and plain: the same calls serve any of them.
 enum Live {
     Dense(Box<HybridEngine<'static>>),
     Qwen4(Box<Hybrid4Engine<'static>>),
+    Qwen35(Box<Hybrid35Engine<'static>>),
 }
 
 impl Live {
@@ -89,6 +90,7 @@ impl Live {
         match self {
             Self::Dense(h) => h.step_logits(gpu, token).map(|(_, logits)| logits),
             Self::Qwen4(h) => h.step_logits(token).map(|(_, logits)| logits),
+            Self::Qwen35(h) => h.step_logits(token).map(|(_, logits)| logits),
         }
     }
 
@@ -96,6 +98,7 @@ impl Live {
         match self {
             Self::Dense(h) => h.reset(),
             Self::Qwen4(h) => h.reset(),
+            Self::Qwen35(h) => h.reset(),
         }
     }
 
@@ -103,6 +106,7 @@ impl Live {
         match self {
             Self::Dense(h) => h.placement(),
             Self::Qwen4(h) => h.placement(),
+            Self::Qwen35(h) => h.placement(),
         }
     }
 
@@ -110,6 +114,7 @@ impl Live {
         match self {
             Self::Dense(h) => h.layers(),
             Self::Qwen4(h) => h.layers(),
+            Self::Qwen35(h) => h.layers(),
         }
     }
 
@@ -117,6 +122,7 @@ impl Live {
         match self {
             Self::Dense(h) => h.split_k(),
             Self::Qwen4(h) => h.split_k(),
+            Self::Qwen35(h) => h.split_k(),
         }
     }
 }
@@ -150,7 +156,7 @@ impl GpuBackedEngine {
         let set = GgufSet::open(path).map_err(|e| file_err(&e))?;
         set.check_complete().map_err(|e| file_err(&e))?;
         let arch = Arch::from_gguf(&set).map_err(|e| Refusal::Architecture(e.to_string()))?;
-        let gpu = if arch == Arch::Qwen4Exp {
+        let gpu = if matches!(arch, Arch::Qwen4Exp | Arch::Qwen35Moe) {
             Adapter::Leaked(Box::leak(Box::new(gpu)))
         } else {
             Adapter::Owned(Box::new(gpu))
@@ -237,11 +243,17 @@ impl GpuBackedEngine {
                         .map_err(refusal)?,
                 ))
             }
-            other => {
-                return Err(Refusal::Architecture(format!(
-                    "{} has no device path yet",
-                    other.name()
-                )));
+            Arch::Qwen35Moe => {
+                // `open` leaks the adapter of a qwen35moe model, so this borrow is `'static` (S19-R099)
+                let Adapter::Leaked(gpu) = self.gpu else {
+                    return Err(Refusal::Failed(
+                        "internal: the qwen35moe engine needs a leaked adapter".into(),
+                    ));
+                };
+                Live::Qwen35(Box::new(
+                    Hybrid35Engine::load_with(gpu, self.set, opts, split, gpu, reserve)
+                        .map_err(refusal)?,
+                ))
             }
         };
         if self.options.split == Split::Auto && live.split_k() == 0 {

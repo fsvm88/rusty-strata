@@ -507,6 +507,124 @@ fn resolve_split(
     }
 }
 
+/// The device layer count of `split` for a hybrid engine (S19-R063, D4), shared by the qwen4exp and qwen35moe hybrids.
+/// `k_max` is the prefix the device can take at all (S19-R094); `plan(k)` is the plan total of `k` layers; `limit` is the
+/// budget or the free-memory limit. `Refuse` and explicit splits are refused, never reduced.
+pub(crate) fn resolve(
+    n: usize,
+    k_max: usize,
+    kv: usize,
+    limit: u64,
+    split: Split,
+    plan: impl Fn(usize) -> u64,
+) -> Result<usize, EngineError> {
+    let not_on_device = |layer: usize| {
+        EngineError::Load(LoadError::Unsupported(format!(
+            "layer {layer} cannot run on the device at {kv} cells (a sparse layer past its dense range)"
+        )))
+    };
+    match split {
+        Split::Refuse => {
+            if k_max < n {
+                return Err(not_on_device(k_max));
+            }
+            let need = plan(n);
+            if need > limit {
+                return Err(EngineError::WouldExceedBudget {
+                    need,
+                    budget: limit,
+                });
+            }
+            Ok(n)
+        }
+        // the plan is monotone in K, so the largest prefix that fits is the first from the top that fits
+        Split::Auto => Ok((0..=k_max).rev().find(|&k| plan(k) <= limit).unwrap_or(0)),
+        Split::Layers(k) => {
+            if k > n {
+                return Err(EngineError::SplitOutOfRange { k, layers: n });
+            }
+            if k > k_max {
+                return Err(not_on_device(k_max));
+            }
+            let need = plan(k);
+            if need > limit {
+                return Err(EngineError::WouldExceedBudget {
+                    need,
+                    budget: limit,
+                });
+            }
+            Ok(k)
+        }
+    }
+}
+
+/// What [`place`] chose: the layer count, the device side built for it (`None` at `K = 0`), and the placement record.
+pub(crate) struct Placed<D> {
+    /// The device layers (`K`).
+    pub k: usize,
+    /// The device side of `K` layers, `None` when `K = 0`.
+    pub device: Option<D>,
+    /// What the load read and chose (S19-R063).
+    pub placement: Placement,
+}
+
+/// The placement of a hybrid engine (S19-R063, D11, D12), shared by the qwen4exp and qwen35moe hybrids. The limit is the
+/// budget, or under `Auto` `min(budget, free - reserve)` when the free memory is known. [`resolve`] chooses `K`, which
+/// refuses before any device buffer exists. `build(k)` creates the device side of the first `k` layers; under `Auto` an
+/// `OutOfMemory` build is retried with `k - 1` down to 0 (D12). `probe` injects the free memory and build failures.
+///
+/// # Errors
+/// The refusals of [`resolve`], or the error of a build that is not retried.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn place<D>(
+    n: usize,
+    k_max: usize,
+    kv: usize,
+    budget: u64,
+    split: Split,
+    probe: &dyn DevicePlacement,
+    reserve: u64,
+    plan: impl Fn(usize) -> u64,
+    build: impl Fn(usize) -> Result<D, EngineError>,
+) -> Result<Placed<D>, EngineError> {
+    let free = probe.free_bytes();
+    let limit = match (split, free) {
+        (Split::Auto, Some(f)) => budget.min(f.saturating_sub(reserve)),
+        _ => budget,
+    };
+    let mut k = resolve(n, k_max, kv, limit, split, &plan)?;
+    let mut retries = 0usize;
+    let mut device = None;
+    while k > 0 {
+        let built = match probe.fail_build(k) {
+            Some(e) => Err(EngineError::Gpu(e)),
+            None => build(k),
+        };
+        match built {
+            Ok(d) => {
+                device = Some(d);
+                break;
+            }
+            Err(EngineError::Gpu(GpuError::OutOfMemory { .. })) if split == Split::Auto => {
+                k -= 1;
+                retries += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Placed {
+        k,
+        device,
+        placement: Placement {
+            k,
+            free,
+            limit,
+            reserve,
+            retries,
+        },
+    })
+}
+
 /// The CPU engine of a family, borrowing the caller's file (S19-R061). Private: the hybrid is the only user.
 enum CpuModel<'a> {
     Qwen3Moe(Qwen3Moe<'a>),

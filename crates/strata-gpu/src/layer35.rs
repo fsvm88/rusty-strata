@@ -124,7 +124,7 @@ impl Layer35 {
 
 /// The MoE shape of a qwen35moe model: the routed and shared widths, the top-k, and the route renormalisation the
 /// engine's layer uses (`moe_forward`, `norm = true`).
-fn moe_shape(hp: &Hparams) -> MoeBlockShape {
+pub(crate) fn moe_shape(hp: &Hparams) -> MoeBlockShape {
     MoeBlockShape {
         n_embd: hp.n_embd,
         n_expert: hp.n_expert,

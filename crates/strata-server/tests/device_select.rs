@@ -81,31 +81,33 @@ fn cpu_never_asks_for_the_device() {
     }
 }
 
-// covers S19-R070
+// covers S19-R070, S19-R099
 #[test]
-fn auto_on_qwen35moe_falls_back_and_names_the_architecture() {
+fn auto_on_dense_llama_falls_back_and_names_the_device_architectures() {
+    // the dense llama graph has no device path: the refusal names the architectures the device runs (S19-R099)
     let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "qwen35moe");
+    let p = header_only(d.path(), "llama");
     let hook: Vec<String> = Vec::new();
     let r = reason(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Real));
     assert!(matches!(r, Refusal::Architecture(_)), "{r:?}");
     let text = r.to_string();
-    assert!(text.contains("qwen35moe has no device path yet"), "{text}");
+    assert!(text.contains("dense llama"), "{text}");
     assert!(
-        text.contains("qwen3moe, qwen2moe, mixtral and qwen4exp"),
+        text.contains("qwen3moe, qwen2moe, mixtral, qwen4exp and qwen35moe"),
         "{text}"
     );
 }
 
-// covers S19-R070
+// covers S19-R070, S19-R099
 #[test]
-fn gpu_on_qwen35moe_refuses_to_start_with_the_architecture() {
+fn gpu_on_qwen35moe_passes_the_architecture_check() {
+    // qwen35moe has a device path now (S19-R099): with no adapter the reason is the adapter (or the missing feature)
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "qwen35moe");
     let hook: Vec<String> = Vec::new();
-    let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Real));
-    assert!(matches!(r, Refusal::Architecture(_)), "{r:?}");
-    assert!(r.to_string().contains("qwen35moe"), "{r}");
+    let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Absent));
+    assert!(!matches!(r, Refusal::Architecture(_)), "{r:?}");
+    assert!(matches!(r, Refusal::NoAdapter | Refusal::NotBuilt), "{r:?}");
 }
 
 // covers S19-R070, S19-R095

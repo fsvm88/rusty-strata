@@ -63,6 +63,8 @@ pub struct Cfg35 {
     pub qscale: f32,
     /// Seed of the payloads.
     pub seed: u64,
+    /// Extra metadata keys written after the fixture's own (the server tests add the tokenizer keys).
+    pub extra_meta: Vec<(String, Value)>,
 }
 
 impl Cfg35 {
@@ -95,6 +97,7 @@ impl Cfg35 {
             sections: None,
             qscale: 0.0005,
             seed,
+            extra_meta: Vec::new(),
         }
     }
 }
@@ -409,6 +412,7 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
             q,
         );
     }
+    meta.extend(c.extra_meta.iter().cloned());
     write_gguf(&meta, &ts, 32)
 }
 
