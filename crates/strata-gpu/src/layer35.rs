@@ -1,0 +1,207 @@
+//! One full qwen35moe layer on the device (spec S19-R098, G7a): the device twin of the body of the layer loop in
+//! `Qwen35Moe::forward_layers` (`strata_engine::model`).
+//!
+//! The order is the CPU's. The mixer's input is the RMS norm of the stream (`attn_norm`); the mixer is the gated
+//! delta-net with the SiLU out-gate on a linear layer ([`Mixer4::Delta`] with [`OutGate::Silu`]), or the gated full
+//! attention on an attention layer ([`Mixer4::Attn`]). The stream is added back (`h = mixer + res`), the feed-forward
+//! input is the RMS norm of `h` (`post_attention_norm`), the MoE block runs on it (with its shared expert, no residual
+//! of its own), and its output is added to `h` (`res = moe + h`). The stream `res` is one vector of `n_embd` f32 values,
+//! owned by the caller and updated in place.
+//!
+//! The layer has no hyper-connections, no per-layer-embedding block and no indexer: the engine's `forward_layers` runs
+//! none of them for qwen35moe. [`load_layer35`] builds one layer from a GGUF set, with the engine's validated
+//! hyperparameters. Every weight kind the device has no kernel for is refused, naming the tensor (as `load_layer4`
+//! does).
+
+use strata_engine::model::{Hparams, Qwen35Moe};
+use strata_gguf::GgufSet;
+
+use crate::delta::OutGate;
+use crate::gattn::GattnShape;
+use crate::gpu::GpuError;
+use crate::graph::Graph;
+use crate::layer4::{Layer4Error, Mixer4, f32_of, load_attn, load_delta, load_moe};
+use crate::moe_block::{MoeBlock, MoeBlockScratch, MoeBlockShape};
+use crate::ops::Ops;
+
+/// One qwen35moe layer on the device (spec S19-R098): its norms, mixer and MoE block, the per-layer intermediates, and
+/// the weights' byte count. Built by [`load_layer35`]; the state (conv history, recurrent state, KV cache) lives in the
+/// mixer.
+pub struct Layer35 {
+    il: usize,
+    max_ctx: usize,
+    n_embd: usize,
+    eps: f32,
+    /// The attention-block norm gain `[E]`.
+    attn_norm: wgpu::Buffer,
+    /// The feed-forward norm gain `[E]` (`post_attention_norm`).
+    post_norm: wgpu::Buffer,
+    mixer: Mixer4,
+    moe: MoeBlock,
+    /// The normed mixer input `[E]`.
+    cur: wgpu::Buffer,
+    /// The mixer output `[E]`.
+    mixed: wgpu::Buffer,
+    /// The stream after the mixer's residual `[E]`.
+    h: wgpu::Buffer,
+    /// The normed feed-forward input `[E]`.
+    cur2: wgpu::Buffer,
+    /// The MoE output `[E]`.
+    ffn: wgpu::Buffer,
+    weight_bytes: u64,
+}
+
+impl Layer35 {
+    /// The layer index in the model.
+    #[must_use]
+    pub fn layer(&self) -> usize {
+        self.il
+    }
+
+    /// Whether the mixer is full attention (`true`) or the gated delta-net (`false`).
+    #[must_use]
+    pub fn is_attention(&self) -> bool {
+        self.mixer.is_attention()
+    }
+
+    /// The bytes of the layer's weights on the device, for budgeting: the GGUF payload of every projection, expert and
+    /// router tensor, and 4 bytes per value of every tensor held as f32 (the SSM tensors that are BF16 or F16 in the
+    /// file, the norms, and the shared-expert gate). Excludes the KV cache, the recurrent and conv state, the scratch
+    /// and the upload padding of `Gpu::upload` (at most 11 bytes per buffer).
+    #[must_use]
+    pub fn weight_bytes(&self) -> u64 {
+        self.weight_bytes
+    }
+
+    /// Zeroes the mixer's state (conv history, recurrent state, KV cache contents) for a new sequence. The next push
+    /// must then use position 0.
+    pub fn reset(&self, ops: &Ops) {
+        self.mixer.reset(ops);
+    }
+
+    /// Appends one token of this layer to `g`: `res` (`E` f32, the residual stream) is read and updated in place. `pos`
+    /// is the token's position (the KV cache cell of an attention layer, and the rope angle); the graph of this push
+    /// must run before the next push, because the position is written to the device now.
+    ///
+    /// `scratch` is the MoE arena of [`Layer35::scratch`]; any layer of the same model may share one.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] when an attention layer is pushed at `pos >= max_ctx`. Nothing is recorded then.
+    pub fn push(
+        &self,
+        ops: &Ops,
+        g: &mut Graph,
+        scratch: &MoeBlockScratch,
+        res: &wgpu::Buffer,
+        pos: usize,
+    ) -> Result<(), GpuError> {
+        if self.mixer.is_attention() && pos >= self.max_ctx {
+            return Err(GpuError::Shape(format!(
+                "layer {} position {pos} is outside the cache of {} cells",
+                self.il, self.max_ctx
+            )));
+        }
+        let e = self.n_embd as u32;
+        // attention block: norm, mixer, residual
+        g.push(ops.rmsnorm(res, &self.attn_norm, &self.cur, e, 1, self.eps));
+        self.mixer.push(ops, g, &self.cur, &self.mixed, pos)?;
+        g.push(ops.add(&self.mixed, res, &self.h, e));
+        // feed-forward block: norm, MoE (no residual), residual
+        g.push(ops.rmsnorm(&self.h, &self.post_norm, &self.cur2, e, 1, self.eps));
+        self.moe.push(ops, g, scratch, &self.cur2, &self.ffn);
+        g.push(ops.add(&self.ffn, &self.h, res, e));
+        Ok(())
+    }
+
+    /// The MoE arena for a model: one per model, shared by its layers (every layer has the same MoE shape).
+    ///
+    /// # Errors
+    /// [`Layer4Error::Gpu`] for a shape the MoE block does not validate, or an allocation failure.
+    pub fn scratch(ops: &Ops, hp: &Hparams) -> Result<MoeBlockScratch, Layer4Error> {
+        Ok(MoeBlockScratch::new(ops, &moe_shape(hp))?)
+    }
+}
+
+/// The MoE shape of a qwen35moe model: the routed and shared widths, the top-k, and the route renormalisation the
+/// engine's layer uses (`moe_forward`, `norm = true`).
+fn moe_shape(hp: &Hparams) -> MoeBlockShape {
+    MoeBlockShape {
+        n_embd: hp.n_embd,
+        n_expert: hp.n_expert,
+        n_used: hp.n_expert_used,
+        ffn: hp.n_ff_exp,
+        shared_ffn: hp.n_ff_shexp,
+        norm: true,
+    }
+}
+
+/// Builds layer `il` of the qwen35moe model `model` (loaded from `set`) on the device, for a KV cache of `max_ctx`
+/// cells (spec S19-R098). The engine's validation has already run in [`Qwen35Moe::load`]. The mixer follows the
+/// engine's own layer choice ([`Qwen35Moe::is_attention_layer`]).
+///
+/// # Errors
+/// - [`Layer4Error::Unsupported`]: `il` out of range, or `max_ctx` is zero; a tensor kind with no integer kernel in its
+///   role (named), or a router that is not F32 (named).
+/// - [`Layer4Error::Tensor`] / [`Layer4Error::Format`]: a missing tensor, or one whose dims or type do not fit. The
+///   SSM `ssm_alpha` and `ssm_beta` must be BF16 or F16 (the device's dense matvec; F32 is refused, naming the tensor).
+/// - [`Layer4Error::Gpu`]: a shape or weight the device blocks reject.
+pub fn load_layer35(
+    ops: &Ops,
+    set: &GgufSet,
+    model: &Qwen35Moe,
+    il: usize,
+    max_ctx: usize,
+) -> Result<Layer35, Layer4Error> {
+    let hp = &model.hp;
+    if il >= hp.n_layer {
+        return Err(Layer4Error::Unsupported(format!(
+            "layer {il} of {} layers",
+            hp.n_layer
+        )));
+    }
+    if max_ctx == 0 {
+        return Err(Layer4Error::Unsupported("a KV cache of 0 cells".to_owned()));
+    }
+    let e = hp.n_embd;
+    let t = |s: &str| format!("blk.{il}.{s}");
+    let attn_norm = f32_of(set, &t("attn_norm.weight"), e)?;
+    let post_norm = f32_of(set, &t("post_attention_norm.weight"), e)?;
+
+    let (mixer, mb) = if model.is_attention_layer(il) {
+        let shape = GattnShape {
+            embd: e,
+            n_head: hp.n_head,
+            n_kv_head: hp.n_head_kv,
+            head_dim: hp.head_dim,
+            n_rot: hp.n_rot,
+            eps: hp.eps,
+            rope_base: hp.rope_base,
+            max_ctx,
+        };
+        let (a, b) = load_attn(ops, set, il, shape, model.rope_sections())?;
+        (Mixer4::Attn(a), b)
+    } else {
+        let (d, b) = load_delta(ops, set, il, hp.linear, e, hp.eps, OutGate::Silu)?;
+        (Mixer4::Delta(d), b)
+    };
+    let (moe, mm) = load_moe(ops, set, il, moe_shape(hp))?;
+
+    let weight_bytes = mb + mm + 4 * (attn_norm.len() + post_norm.len()) as u64;
+    let f = |n: usize| ops.buf_zero(4 * n as u64);
+    Ok(Layer35 {
+        il,
+        max_ctx,
+        n_embd: e,
+        eps: hp.eps,
+        attn_norm: ops.buf_f32(&attn_norm),
+        post_norm: ops.buf_f32(&post_norm),
+        mixer,
+        moe,
+        cur: f(e),
+        mixed: f(e),
+        h: f(e),
+        cur2: f(e),
+        ffn: f(e),
+        weight_bytes,
+    })
+}

@@ -7,9 +7,11 @@ pub mod check;
 pub mod engine_fx;
 pub mod fixture;
 pub mod hybrid;
+pub mod layer35_run;
 pub mod layer4_run;
 pub mod layer_ref;
 pub mod moe_ref;
+pub mod qwen35;
 pub mod qwen4;
 pub mod real_layer;
 

@@ -34,6 +34,7 @@ mod graph;
 mod hc;
 mod kquant;
 mod layer;
+mod layer35;
 mod layer4;
 mod matvec;
 mod model;
@@ -58,6 +59,7 @@ pub use hc::{HcRead, HcShape, HcWeights, HcWrite};
 pub use kquant::{ActKind, AttnKinds, LayerKinds, MoeKinds, WeightKind, iq2s_grid_bytes};
 pub use layer::{AttnArch, AttnBias, DenseLayer, LayerShape, LayerTrace, LayerWeights};
 pub use layer4::{Layer4, Layer4Error, load_layer4};
+pub use layer35::{Layer35, load_layer35};
 pub use matvec::{Call, DeviceMatrix, MatvecKernels, Weights, batch_wall_ns, gpu_spans_ns};
 pub use model::{EmbedSpec, LayerSpec, LoadError, MemoryPlan, SharedSpec, Spec};
 pub use moe_block::{

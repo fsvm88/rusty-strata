@@ -64,10 +64,45 @@ impl From<GpuError> for Layer4Error {
     }
 }
 
-/// The mixer of one layer on the device.
-enum Mixer4 {
+/// The mixer of one layer on the device: the gated delta-net or full attention. Shared with the qwen35moe layer
+/// ([`crate::layer35`]).
+pub(crate) enum Mixer4 {
     Delta(DeltaMixer),
     Attn(GatedAttention),
+}
+
+impl Mixer4 {
+    /// Whether this mixer is full attention (`true`) or the gated delta-net (`false`).
+    pub(crate) fn is_attention(&self) -> bool {
+        matches!(self, Self::Attn(_))
+    }
+
+    /// Zeroes the mixer's state (conv history, recurrent state, KV cache contents).
+    pub(crate) fn reset(&self, ops: &Ops) {
+        match self {
+            Self::Delta(m) => m.reset(ops),
+            Self::Attn(a) => a.reset(ops),
+        }
+    }
+
+    /// Appends the mixer on `input` (the normed `E` values) to `g`, writing `output` (`E` values). `pos` is the token's
+    /// position, used by an attention mixer only.
+    pub(crate) fn push(
+        &self,
+        ops: &Ops,
+        g: &mut Graph,
+        input: &wgpu::Buffer,
+        output: &wgpu::Buffer,
+        pos: usize,
+    ) -> Result<(), GpuError> {
+        match self {
+            Self::Delta(m) => {
+                m.push(ops, g, input, output);
+                Ok(())
+            }
+            Self::Attn(a) => a.push(ops, g, input, output, pos),
+        }
+    }
 }
 
 /// One qwen4exp layer on the device (spec S19-R093): its blocks, the per-layer intermediates, and the weights' byte
@@ -107,7 +142,7 @@ impl Layer4 {
     /// Whether the mixer is full attention (`true`) or the gated delta-net (`false`).
     #[must_use]
     pub fn is_attention(&self) -> bool {
-        matches!(self.mixer, Mixer4::Attn(_))
+        self.mixer.is_attention()
     }
 
     /// Whether the device runs this layer's per-layer-embedding block (S19-R097): the rule of [`ple_on_device`]. When
@@ -137,10 +172,7 @@ impl Layer4 {
     /// Zeroes the mixer's state (conv history, recurrent state, KV cache contents) and the PLE history, for a new
     /// sequence. The next push must then use position 0.
     pub fn reset(&self, ops: &Ops) {
-        match &self.mixer {
-            Mixer4::Delta(m) => m.reset(ops),
-            Mixer4::Attn(a) => a.reset(ops),
-        }
+        self.mixer.reset(ops);
         if let Some(p) = &self.ple {
             p.reset(ops);
         }
@@ -177,10 +209,7 @@ impl Layer4 {
         }
         // attention block: read, mixer, write
         self.hc_attn.push(ops, g, res, &self.cur, Some(&self.inj_a));
-        match &self.mixer {
-            Mixer4::Delta(m) => m.push(ops, g, &self.cur, &self.mixed),
-            Mixer4::Attn(a) => a.push(ops, g, &self.cur, &self.mixed, pos)?,
-        }
+        self.mixer.push(ops, g, &self.cur, &self.mixed, pos)?;
         self.hc_write
             .push(ops, g, res, &self.mixed, Some(&self.inj_a));
         // feed-forward block: read, MoE (no residual), write
@@ -221,7 +250,7 @@ pub(crate) fn moe_shape(hp: &Hp4) -> MoeBlockShape {
 }
 
 /// A tensor's GGML type and raw bytes, or the named error.
-fn raw<'a>(set: &'a GgufSet, name: &str) -> Result<(GgmlType, &'a [u8]), Layer4Error> {
+pub(crate) fn raw<'a>(set: &'a GgufSet, name: &str) -> Result<(GgmlType, &'a [u8]), Layer4Error> {
     let info = set
         .tensor_info(name)
         .ok_or_else(|| Layer4Error::Tensor(name.to_owned()))?;
@@ -232,7 +261,7 @@ fn raw<'a>(set: &'a GgufSet, name: &str) -> Result<(GgmlType, &'a [u8]), Layer4E
 }
 
 /// Checks the GGUF dims of `name` against `want` (the engine's order: `[cols, rows, ...]`).
-fn check_dims(set: &GgufSet, name: &str, want: &[u64]) -> Result<(), Layer4Error> {
+pub(crate) fn check_dims(set: &GgufSet, name: &str, want: &[u64]) -> Result<(), Layer4Error> {
     let info = set
         .tensor_info(name)
         .ok_or_else(|| Layer4Error::Tensor(name.to_owned()))?;
@@ -247,7 +276,7 @@ fn check_dims(set: &GgufSet, name: &str, want: &[u64]) -> Result<(), Layer4Error
 
 /// The device kind of a GGML type for a projection or an expert stack. F32, F16 and BF16 have no integer kernel in
 /// that role, so they are refused.
-fn kind_of(name: &str, ty: GgmlType) -> Result<WeightKind, Layer4Error> {
+pub(crate) fn kind_of(name: &str, ty: GgmlType) -> Result<WeightKind, Layer4Error> {
     WeightKind::ALL
         .iter()
         .copied()
@@ -260,7 +289,7 @@ fn kind_of(name: &str, ty: GgmlType) -> Result<WeightKind, Layer4Error> {
 }
 
 /// A projection `[rows][cols]` in GGUF dims `[cols, rows]`, as its raw bytes and kind.
-fn matrix<'a>(
+pub(crate) fn matrix<'a>(
     set: &'a GgufSet,
     name: &str,
     cols: usize,
@@ -276,7 +305,7 @@ fn matrix<'a>(
 
 /// Whether the tensors are BF16 (`true`) or F16 (`false`): the device's dense matvec takes only these, and one rounding
 /// for all of them (a block's projections round their inputs to the same type). F32 is refused.
-fn half_kind(set: &GgufSet, names: &[&str]) -> Result<bool, Layer4Error> {
+pub(crate) fn half_kind(set: &GgufSet, names: &[&str]) -> Result<bool, Layer4Error> {
     let mut bf16: Option<bool> = None;
     for name in names {
         let info = set
@@ -308,7 +337,7 @@ fn half_kind(set: &GgufSet, names: &[&str]) -> Result<bool, Layer4Error> {
 }
 
 /// The f32 values of a small tensor of `n` values, dequantised on the host as the engine's `f32_tensor` does.
-fn f32_of(set: &GgufSet, name: &str, n: usize) -> Result<Vec<f32>, Layer4Error> {
+pub(crate) fn f32_of(set: &GgufSet, name: &str, n: usize) -> Result<Vec<f32>, Layer4Error> {
     let info = set
         .tensor_info(name)
         .ok_or_else(|| Layer4Error::Tensor(name.to_owned()))?;
@@ -413,6 +442,176 @@ fn load_ple(
     Ok(PleBlock::new(ops, shape, &weights)?)
 }
 
+/// The delta-net mixer of layer `il` on the device (its `blk.{il}.` tensors), with the out-gate `gate`, and its weight
+/// bytes. Shared by the qwen4exp and qwen35moe layers (S19-R093, S19-R098).
+pub(crate) fn load_delta(
+    ops: &Ops,
+    set: &GgufSet,
+    il: usize,
+    sh: LinearShape,
+    e: usize,
+    eps: f32,
+    gate: OutGate,
+) -> Result<(DeltaMixer, u64), Layer4Error> {
+    let (cd, vd, nv) = (sh.conv_dim(), sh.value_dim(), sh.n_v_heads);
+    let t = |s: &str| format!("blk.{il}.{s}");
+    let qkv = matrix(set, &t("attn_qkv.weight"), e, cd)?;
+    let gate_m = matrix(set, &t("attn_gate.weight"), e, vd)?;
+    let out = matrix(set, &t("ssm_out.weight"), vd, e)?;
+    let (alpha_n, beta_n) = (t("ssm_alpha.weight"), t("ssm_beta.weight"));
+    check_dims(set, &alpha_n, &[e as u64, nv as u64])?;
+    check_dims(set, &beta_n, &[e as u64, nv as u64])?;
+    let half_bf16 = half_kind(set, &[&alpha_n, &beta_n])?;
+    let alpha = f32_of(set, &alpha_n, nv * e)?;
+    let beta = f32_of(set, &beta_n, nv * e)?;
+    let conv_w = f32_of(set, &t("ssm_conv1d.weight"), sh.conv_kernel * cd)?;
+    let dt_bias = f32_of(set, &t("ssm_dt.bias"), nv)?;
+    let a = f32_of(set, &t("ssm_a"), nv)?;
+    let norm = f32_of(set, &t("ssm_norm.weight"), sh.head_dim)?;
+    let wb = (qkv.bytes.len() + gate_m.bytes.len() + out.bytes.len()) as u64
+        + 4 * (alpha.len() + beta.len() + conv_w.len() + dt_bias.len() + a.len() + norm.len())
+            as u64;
+    let w = MixerWeights {
+        qkv,
+        gate: gate_m,
+        out,
+        alpha: &alpha,
+        beta: &beta,
+        half_bf16,
+        conv_w: &conv_w,
+        dt_bias: &dt_bias,
+        a: &a,
+        norm: &norm,
+    };
+    Ok((DeltaMixer::new(ops, sh, e, eps, gate, &w)?, wb))
+}
+
+/// The full-attention mixer of layer `il` on the device (its `blk.{il}.` tensors), for `shape`, and its weight bytes.
+/// Shared by the qwen4exp and qwen35moe layers (S19-R093, S19-R098).
+pub(crate) fn load_attn(
+    ops: &Ops,
+    set: &GgufSet,
+    il: usize,
+    shape: GattnShape,
+    sections: Option<strata_engine::rope::Sections>,
+) -> Result<(GatedAttention, u64), Layer4Error> {
+    let t = |s: &str| format!("blk.{il}.{s}");
+    let (e, hd, nh, nkv) = (shape.embd, shape.head_dim, shape.n_head, shape.n_kv_head);
+    let (qdim, kvdim) = (nh * hd, nkv * hd);
+    let q = matrix(set, &t("attn_q.weight"), e, 2 * qdim)?;
+    let k = matrix(set, &t("attn_k.weight"), e, kvdim)?;
+    let v = matrix(set, &t("attn_v.weight"), e, kvdim)?;
+    let o = matrix(set, &t("attn_output.weight"), qdim, e)?;
+    let q_norm = f32_of(set, &t("attn_q_norm.weight"), hd)?;
+    let k_norm = f32_of(set, &t("attn_k_norm.weight"), hd)?;
+    let wb = (q.bytes.len() + k.bytes.len() + v.bytes.len() + o.bytes.len()) as u64
+        + 4 * (q_norm.len() + k_norm.len()) as u64;
+    let w = GattnWeights {
+        q,
+        k,
+        v,
+        o,
+        q_norm: &q_norm,
+        k_norm: &k_norm,
+    };
+    Ok((GatedAttention::new(ops, shape, sections, &w)?, wb))
+}
+
+/// The routed and shared expert block of layer `il` on the device (its `blk.{il}.` tensors), for `shape`, and its
+/// weight bytes. The router must be F32 (the device's router is an f32 matvec; a 16-bit CPU matrix would round its
+/// input). Shared by the qwen4exp and qwen35moe layers (S19-R093, S19-R098).
+pub(crate) fn load_moe(
+    ops: &Ops,
+    set: &GgufSet,
+    il: usize,
+    shape: MoeBlockShape,
+) -> Result<(MoeBlock, u64), Layer4Error> {
+    let t = |s: &str| format!("blk.{il}.{s}");
+    let (e, ne, ff, shared_n) = (shape.n_embd, shape.n_expert, shape.ffn, shape.shared_ffn);
+    let router_n = t("ffn_gate_inp.weight");
+    check_dims(set, &router_n, &[e as u64, ne as u64])?;
+    let (rty, rdata) = raw(set, &router_n)?;
+    if rty != GgmlType::F32 {
+        return Err(Layer4Error::Unsupported(format!(
+            "tensor {router_n} has type {rty:?}; the device's router takes F32 only"
+        )));
+    }
+    let gate_exps = t("ffn_gate_exps.weight");
+    let up_exps = t("ffn_up_exps.weight");
+    let down_exps = t("ffn_down_exps.weight");
+    check_dims(set, &gate_exps, &[e as u64, ff as u64, ne as u64])?;
+    check_dims(set, &up_exps, &[e as u64, ff as u64, ne as u64])?;
+    check_dims(set, &down_exps, &[ff as u64, e as u64, ne as u64])?;
+    let (gty, gdata) = raw(set, &gate_exps)?;
+    let (uty, udata) = raw(set, &up_exps)?;
+    let (dty, ddata) = raw(set, &down_exps)?;
+    let kinds_routed = (
+        kind_of(&gate_exps, gty)?,
+        kind_of(&up_exps, uty)?,
+        kind_of(&down_exps, dty)?,
+    );
+    let (sh_gate, sh_up, sh_down, sh_inp, sh_kinds, sh_bytes) = if shared_n > 0 {
+        let names = [
+            t("ffn_gate_shexp.weight"),
+            t("ffn_up_shexp.weight"),
+            t("ffn_down_shexp.weight"),
+        ];
+        check_dims(set, &names[0], &[e as u64, shared_n as u64])?;
+        check_dims(set, &names[1], &[e as u64, shared_n as u64])?;
+        check_dims(set, &names[2], &[shared_n as u64, e as u64])?;
+        let (t0, d0) = raw(set, &names[0])?;
+        let (t1, d1) = raw(set, &names[1])?;
+        let (t2, d2) = raw(set, &names[2])?;
+        let inp = f32_of(set, &t("ffn_gate_inp_shexp.weight"), e)?;
+        let kinds = (
+            kind_of(&names[0], t0)?,
+            kind_of(&names[1], t1)?,
+            kind_of(&names[2], t2)?,
+        );
+        (
+            d0,
+            d1,
+            d2,
+            Some(inp),
+            Some(kinds),
+            (d0.len() + d1.len() + d2.len()) as u64,
+        )
+    } else {
+        (&[][..], &[][..], &[][..], None, None, 0)
+    };
+    let kinds = MoeBlockKinds {
+        gate: kinds_routed.0,
+        up: kinds_routed.1,
+        down: kinds_routed.2,
+        sh_gate: sh_kinds.map_or(kinds_routed.0, |k| k.0),
+        sh_up: sh_kinds.map_or(kinds_routed.0, |k| k.1),
+        sh_down: sh_kinds.map_or(kinds_routed.0, |k| k.2),
+    };
+    let mut wb = (rdata.len() + gdata.len() + udata.len() + ddata.len()) as u64 + sh_bytes;
+    if let Some(inp) = &sh_inp {
+        wb += 4 * inp.len() as u64;
+    }
+    let shared = sh_inp.as_ref().map(|inp| BlockShared {
+        gate_inp: inp,
+        gate: sh_gate,
+        up: sh_up,
+        down: sh_down,
+    });
+    let moe = MoeBlock::new(
+        ops,
+        shape,
+        kinds,
+        &MoeBlockWeights {
+            router: rdata,
+            gate: gdata,
+            up: udata,
+            down: ddata,
+            shared,
+        },
+    )?;
+    Ok((moe, wb))
+}
+
 /// Builds layer `il` of the qwen4exp model `model` (loaded from `set`) on the device, for a KV cache of `max_ctx`
 /// cells (spec S19-R093). The engine's validation has already run in [`Qwen4Exp::load`]. When [`ple_on_device`] holds
 /// for `il`, the layer carries its PLE block (S19-R097); on layer 0 the block is the host's (see [`Layer4::runs_ple`]).
@@ -492,155 +691,27 @@ pub fn load_layer4(
     )?;
     let hc_write = HcWrite::new(ops, h, e)?;
 
-    let mixer = if hp.recurrent[il] {
-        let sh: LinearShape = hp.linear;
-        let (cd, vd, nv) = (sh.conv_dim(), sh.value_dim(), sh.n_v_heads);
-        let qkv = matrix(set, &t("attn_qkv.weight"), e, cd)?;
-        let gate = matrix(set, &t("attn_gate.weight"), e, vd)?;
-        let out = matrix(set, &t("ssm_out.weight"), vd, e)?;
-        let (alpha_n, beta_n) = (t("ssm_alpha.weight"), t("ssm_beta.weight"));
-        check_dims(set, &alpha_n, &[e as u64, nv as u64])?;
-        check_dims(set, &beta_n, &[e as u64, nv as u64])?;
-        let half_bf16 = half_kind(set, &[&alpha_n, &beta_n])?;
-        let alpha = f32_of(set, &alpha_n, nv * e)?;
-        let beta = f32_of(set, &beta_n, nv * e)?;
-        let conv_w = f32_of(set, &t("ssm_conv1d.weight"), sh.conv_kernel * cd)?;
-        let dt_bias = f32_of(set, &t("ssm_dt.bias"), nv)?;
-        let a = f32_of(set, &t("ssm_a"), nv)?;
-        let norm = f32_of(set, &t("ssm_norm.weight"), sh.head_dim)?;
-        wb += (qkv.bytes.len() + gate.bytes.len() + out.bytes.len()) as u64;
-        wb += 4
-            * (alpha.len() + beta.len() + conv_w.len() + dt_bias.len() + a.len() + norm.len())
-                as u64;
-        let w = MixerWeights {
-            qkv,
-            gate,
-            out,
-            alpha: &alpha,
-            beta: &beta,
-            half_bf16,
-            conv_w: &conv_w,
-            dt_bias: &dt_bias,
-            a: &a,
-            norm: &norm,
-        };
-        Mixer4::Delta(DeltaMixer::new(ops, sh, e, hp.eps, OutGate::Sigmoid, &w)?)
+    let (mixer, mb) = if hp.recurrent[il] {
+        let (d, b) = load_delta(ops, set, il, hp.linear, e, hp.eps, OutGate::Sigmoid)?;
+        (Mixer4::Delta(d), b)
     } else {
-        let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
-        let (qdim, kvdim) = (nh * hd, nkv * hd);
-        let q = matrix(set, &t("attn_q.weight"), e, 2 * qdim)?;
-        let k = matrix(set, &t("attn_k.weight"), e, kvdim)?;
-        let v = matrix(set, &t("attn_v.weight"), e, kvdim)?;
-        let o = matrix(set, &t("attn_output.weight"), qdim, e)?;
-        let q_norm = f32_of(set, &t("attn_q_norm.weight"), hd)?;
-        let k_norm = f32_of(set, &t("attn_k_norm.weight"), hd)?;
-        wb += (q.bytes.len() + k.bytes.len() + v.bytes.len() + o.bytes.len()) as u64;
-        wb += 4 * (q_norm.len() + k_norm.len()) as u64;
         let shape = GattnShape {
             embd: e,
-            n_head: nh,
-            n_kv_head: nkv,
-            head_dim: hd,
+            n_head: hp.n_head,
+            n_kv_head: hp.n_head_kv,
+            head_dim: hp.head_dim,
             n_rot: hp.n_rot,
             eps: hp.eps,
             rope_base: hp.rope_base,
             max_ctx,
         };
-        let w = GattnWeights {
-            q,
-            k,
-            v,
-            o,
-            q_norm: &q_norm,
-            k_norm: &k_norm,
-        };
-        Mixer4::Attn(GatedAttention::new(ops, shape, model.rope_sections(), &w)?)
+        let (a, b) = load_attn(ops, set, il, shape, model.rope_sections())?;
+        (Mixer4::Attn(a), b)
     };
+    wb += mb;
 
-    // MoE: the router is F32 (the device's router is an f32 matvec; a 16-bit CPU matrix would round its input).
-    let ne = hp.n_expert;
-    let router_n = t("ffn_gate_inp.weight");
-    check_dims(set, &router_n, &[e as u64, ne as u64])?;
-    let (rty, rdata) = raw(set, &router_n)?;
-    if rty != GgmlType::F32 {
-        return Err(Layer4Error::Unsupported(format!(
-            "tensor {router_n} has type {rty:?}; the device's router takes F32 only"
-        )));
-    }
-    let gate_exps = t("ffn_gate_exps.weight");
-    let up_exps = t("ffn_up_exps.weight");
-    let down_exps = t("ffn_down_exps.weight");
-    check_dims(set, &gate_exps, &[e as u64, hp.n_ff_exp as u64, ne as u64])?;
-    check_dims(set, &up_exps, &[e as u64, hp.n_ff_exp as u64, ne as u64])?;
-    check_dims(set, &down_exps, &[hp.n_ff_exp as u64, e as u64, ne as u64])?;
-    let (gty, gdata) = raw(set, &gate_exps)?;
-    let (uty, udata) = raw(set, &up_exps)?;
-    let (dty, ddata) = raw(set, &down_exps)?;
-    let kinds_routed = (
-        kind_of(&gate_exps, gty)?,
-        kind_of(&up_exps, uty)?,
-        kind_of(&down_exps, dty)?,
-    );
-    let shared_n = hp.n_ff_shexp;
-    let (sh_gate, sh_up, sh_down, sh_inp, sh_kinds, sh_bytes) = if shared_n > 0 {
-        let names = [
-            t("ffn_gate_shexp.weight"),
-            t("ffn_up_shexp.weight"),
-            t("ffn_down_shexp.weight"),
-        ];
-        check_dims(set, &names[0], &[e as u64, shared_n as u64])?;
-        check_dims(set, &names[1], &[e as u64, shared_n as u64])?;
-        check_dims(set, &names[2], &[shared_n as u64, e as u64])?;
-        let (t0, d0) = raw(set, &names[0])?;
-        let (t1, d1) = raw(set, &names[1])?;
-        let (t2, d2) = raw(set, &names[2])?;
-        let inp = f32_of(set, &t("ffn_gate_inp_shexp.weight"), e)?;
-        let kinds = (
-            kind_of(&names[0], t0)?,
-            kind_of(&names[1], t1)?,
-            kind_of(&names[2], t2)?,
-        );
-        (
-            d0,
-            d1,
-            d2,
-            Some(inp),
-            Some(kinds),
-            (d0.len() + d1.len() + d2.len()) as u64,
-        )
-    } else {
-        (&[][..], &[][..], &[][..], None, None, 0)
-    };
-    let kinds = MoeBlockKinds {
-        gate: kinds_routed.0,
-        up: kinds_routed.1,
-        down: kinds_routed.2,
-        sh_gate: sh_kinds.map_or(kinds_routed.0, |k| k.0),
-        sh_up: sh_kinds.map_or(kinds_routed.0, |k| k.1),
-        sh_down: sh_kinds.map_or(kinds_routed.0, |k| k.2),
-    };
-    wb += (rdata.len() + gdata.len() + udata.len() + ddata.len()) as u64 + sh_bytes;
-    if let Some(inp) = &sh_inp {
-        wb += 4 * inp.len() as u64;
-    }
-    let shared = sh_inp.as_ref().map(|inp| BlockShared {
-        gate_inp: inp,
-        gate: sh_gate,
-        up: sh_up,
-        down: sh_down,
-    });
-    let moe = MoeBlock::new(
-        ops,
-        moe_shape(hp),
-        kinds,
-        &MoeBlockWeights {
-            router: rdata,
-            gate: gdata,
-            up: udata,
-            down: ddata,
-            shared,
-        },
-    )?;
+    let (moe, mb) = load_moe(ops, set, il, moe_shape(hp))?;
+    wb += mb;
 
     let ple = if ple_on_device(hp, il) {
         let ph = hp.ple.as_ref().expect("ple_on_device implies a PLE block");

@@ -559,6 +559,20 @@ impl<'a> Qwen35Moe<'a> {
         })
     }
 
+    /// The imrope sections (`rope.dimension_sections`) this model was loaded with, `None` when the key is absent.
+    /// The device layers take them as they are (spec S19-R098).
+    #[must_use]
+    pub fn rope_sections(&self) -> Option<Sections> {
+        self.rope_sections
+    }
+
+    /// Whether layer `il` is full attention (`true`) or the gated delta-net (`false`), as the engine's layer loop
+    /// chooses it. `il` must be below `hp.n_layer`.
+    #[must_use]
+    pub fn is_attention_layer(&self, il: usize) -> bool {
+        matches!(self.layers[il].mixer, Mixer::Attn { .. })
+    }
+
     /// A fresh sequence state with the given KV storage format.
     #[must_use]
     pub fn new_state_with(&self, kv: KvFormat) -> SeqState {

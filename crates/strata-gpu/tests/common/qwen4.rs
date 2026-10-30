@@ -147,7 +147,7 @@ impl Cfg4 {
 
 /// Appends one tensor: f32, BF16 or F16 values `offset + amp * u` (`u` uniform in [-1, 1)), or a quantised kind with
 /// random blocks of scale `qscale`. `dims` is the GGUF order `[cols, rows, ...]`.
-fn add(
+pub fn add(
     ts: &mut Vec<TensorSpec>,
     r: &mut Rng,
     name: String,
