@@ -1,4 +1,5 @@
-//! Choosing the engine at start: `--device cpu|gpu|auto` and config `device.kind` (spec S19-R068..R071). This module
+//! Choosing the engine at start: `--device cpu|gpu|auto` and config `device.kind` (spec S19-R068..R071, S19-R095 for
+//! qwen4exp). This module
 //! holds the policy and the typed refusals without any GPU code, so they are tested on every build. The device engine
 //! itself is `gpu.rs`, behind the `gpu` feature (S19-R072).
 
@@ -56,7 +57,7 @@ pub enum Refusal {
     #[error("{0} is not on the device engine (S19-R073)")]
     Option(String),
     /// The architecture has no device path (S19-R070). The message names it.
-    #[error("{0}; the device runs qwen3moe, qwen2moe and mixtral (S19-R070)")]
+    #[error("{0}; the device runs qwen3moe, qwen2moe, mixtral and qwen4exp (S19-R070, S19-R095)")]
     Architecture(String),
     /// This binary was built without the `gpu` feature (S19-R069).
     #[error("this build has no GPU support (rebuild strata-cli with --features gpu)")]
@@ -177,9 +178,12 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
         )));
     }
     let arch = architecture(req.path)?;
-    if !matches!(arch, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral) {
+    if !matches!(
+        arch,
+        Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral | Arch::Qwen4Exp
+    ) {
         return Err(Refusal::Architecture(format!(
-            "{} has no device path",
+            "{} has no device path yet",
             arch.name()
         )));
     }

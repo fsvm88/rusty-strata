@@ -102,6 +102,8 @@ pub struct Cfg4 {
     pub qscale: f32,
     /// Seed of the payloads.
     pub seed: u64,
+    /// Metadata appended after the architecture keys (the server tests add tokenizer keys here; empty elsewhere).
+    pub extra_meta: Vec<(String, Value)>,
 }
 
 impl Cfg4 {
@@ -135,6 +137,7 @@ impl Cfg4 {
             ple_layer: None,
             qscale: 0.0005,
             seed,
+            extra_meta: Vec::new(),
         }
     }
 }
@@ -620,6 +623,7 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
             q,
         );
     }
+    meta.extend(c.extra_meta.iter().cloned());
     write_gguf(&meta, &ts, 32)
 }
 

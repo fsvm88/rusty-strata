@@ -16,6 +16,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use gpu_common::fixture::{self, Cfg, Family};
+use gpu_common::qwen4;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use strata_engine::sampler::SamplerParams;
@@ -79,6 +80,23 @@ fn write_model(dir: &Path) -> PathBuf {
     };
     let path = dir.join("synthetic-qwen3moe.gguf");
     std::fs::write(&path, fixture::write(&cfg)).unwrap();
+    path
+}
+
+/// The payload seed of the qwen4exp fixture (S19-R095). Chosen because the greedy text agrees with the CPU engine for the
+/// prompts below; other seeds were not searched for.
+const QWEN4_SEED: u64 = 7;
+
+/// The synthetic qwen4exp file (S19-R095): the strata-gpu builder (width 256, the quantised kinds of config A, BF16
+/// hyper-connections) with the byte-level tokenizer keys. Its dense range is 64 cells, so the tests use a 64-cell context.
+fn write_qwen4(dir: &Path) -> PathBuf {
+    let cfg = qwen4::Cfg4 {
+        vocab: 256,
+        extra_meta: tokenizer_meta(),
+        ..qwen4::Cfg4::base(QWEN4_SEED, qwen4::Kinds4::a(), strata_gguf::GgmlType::Bf16)
+    };
+    let path = dir.join("synthetic-qwen4exp.gguf");
+    std::fs::write(&path, qwen4::write(&cfg)).unwrap();
     path
 }
 
@@ -409,6 +427,88 @@ fn auto_chooses_the_device_engine_for_a_model_that_fits() {
         }
         Ok(Choice::Cpu { reason }) => {
             panic!("auto should pick the device, got a fallback: {reason:?}")
+        }
+        Err(r) => panic!("auto never refuses to start: {r}"),
+    }
+}
+
+// covers S19-R095
+#[test]
+fn qwen4exp_greedy_tokens_equal_the_cpu_engine() {
+    if !device_or_skip("qwen4exp_greedy_tokens_equal_the_cpu_engine") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_qwen4(dir.path());
+    let cpu = CpuEngine::open_lazy(&path, "m", 64).unwrap();
+    let gpu = device(&path, 64, Split::Refuse, 0).unwrap();
+    let (want, _) = generate(&cpu, &request(PROMPT.to_vec(), 8, 0.0, 1));
+    let (got, st) = generate(&gpu, &request(PROMPT.to_vec(), 8, 0.0, 1));
+    assert_eq!(want.len(), 8, "the fixture must produce a full reply");
+    assert_eq!(
+        got, want,
+        "greedy ids of the qwen4exp device engine and the CPU engine"
+    );
+    assert_eq!(st.finish, Finish::Length);
+    assert_eq!(st.cached_tokens, 0);
+}
+
+// covers S19-R095
+#[tokio::test(flavor = "multi_thread")]
+async fn qwen4exp_chat_completion_through_the_router_has_the_cpu_text() {
+    if !device_or_skip("qwen4exp_chat_completion_through_the_router_has_the_cpu_text") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_qwen4(dir.path());
+    let cpu_app = router(
+        Arc::new(CpuEngine::open_lazy(&path, "m", 64).unwrap()) as Arc<dyn Engine>,
+        ServerConfig::default(),
+    );
+    let gpu_app = router(
+        Arc::new(device(&path, 64, Split::Refuse, 0).unwrap()) as Arc<dyn Engine>,
+        ServerConfig::default(),
+    );
+    let body = json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "abcdef"}],
+        "max_tokens": 8,
+        "temperature": 0
+    });
+    let want = chat_text(&cpu_app, &body).await;
+    let got = chat_text(&gpu_app, &body).await;
+    assert!(!want.is_empty(), "the fixture must produce text");
+    assert_eq!(got, want);
+}
+
+// covers S19-R095
+#[test]
+fn auto_chooses_the_device_engine_for_a_qwen4exp_file_that_fits() {
+    if !device_or_skip("auto_chooses_the_device_engine_for_a_qwen4exp_file_that_fits") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_qwen4(dir.path());
+    let hook: Vec<String> = Vec::new();
+    let req = DeviceRequest {
+        kind: DeviceKind::Auto,
+        path: &path,
+        name: "m",
+        context: 64,
+        vram_reserve_mib: 700,
+        vram_budget_mib: None,
+        speculation: false,
+        kv: strata_engine::attention::KvFormat::F32,
+        gumbel: false,
+        before_load: &hook,
+    };
+    match choose(&req, Probe::Real) {
+        Ok(Choice::Device { engine, summary }) => {
+            assert!(engine.is_loaded());
+            assert!(summary.contains("layers on the device"), "{summary}");
+        }
+        Ok(Choice::Cpu { reason }) => {
+            panic!("auto should pick the device for qwen4exp, got a fallback: {reason:?}")
         }
         Err(r) => panic!("auto never refuses to start: {r}"),
     }

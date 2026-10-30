@@ -1,11 +1,13 @@
-//! The device engine as a server engine (spec S19-R072): a `HybridEngine` of strata-gpu, built only with the `gpu`
-//! feature. Plain generation only; what it refuses is in S19-R073. The policy that chooses it is `device.rs`.
+//! The device engine as a server engine (spec S19-R072): a `HybridEngine` of strata-gpu for qwen3moe, qwen2moe and
+//! mixtral, or a `Hybrid4Engine` for qwen4exp (S19-R095), built only with the `gpu` feature. Plain generation only; what
+//! it refuses is in S19-R073. The policy that chooses it is `device.rs`.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use strata_engine::arch::Arch;
 use strata_engine::model::ModelError;
 use strata_engine::sampler::SamplerParams;
 use strata_engine::speculate::{
@@ -13,7 +15,8 @@ use strata_engine::speculate::{
 };
 use strata_gguf::GgufSet;
 use strata_gpu::{
-    DevicePlacement, EngineError as DeviceError, EngineOptions, Gpu, HybridEngine, LoadError, Split,
+    DevicePlacement, EngineError as DeviceError, EngineOptions, Gpu, Hybrid4Engine, HybridEngine,
+    LoadError, Placement, Split,
 };
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
@@ -39,9 +42,12 @@ pub struct GpuOptions {
 
 /// A model on the device behind the server's `Engine` trait (S19-R072).
 pub struct GpuBackedEngine {
-    gpu: Gpu,
-    /// The mapped file. Leaked once per engine: `HybridEngine` borrows it for `'static`, and the server keeps one engine.
+    /// The adapter: owned by a dense engine, leaked for qwen4exp (see [`Adapter`]). Declared before `live`, so the device
+    /// buffers of the engine are dropped first.
+    gpu: Adapter,
+    /// The mapped file. Leaked once per engine, for the same reason as `gpu`.
     set: &'static GgufSet,
+    arch: Arch,
     name: String,
     path: String,
     context: usize,
@@ -50,7 +56,69 @@ pub struct GpuBackedEngine {
     template: ChatTemplate,
     stop: Vec<u32>,
     /// The device engine while loaded; `None` after `unload` (and `load` builds it again).
-    live: Mutex<Option<HybridEngine<'static>>>,
+    live: Mutex<Option<Live>>,
+}
+
+/// The adapter of one engine. The qwen4exp engine borrows its adapter for `'static` (it holds the device side of the
+/// layers), so that adapter is leaked, once per engine; the dense engines borrow only for the call and the adapter is
+/// dropped with the engine, as before.
+enum Adapter {
+    Owned(Box<Gpu>),
+    Leaked(&'static Gpu),
+}
+
+impl Adapter {
+    fn get(&self) -> &Gpu {
+        match self {
+            Self::Owned(g) => g.as_ref(),
+            Self::Leaked(g) => g,
+        }
+    }
+}
+
+/// The device stack of one model: the dense-layer engine of qwen3moe, qwen2moe and mixtral (S19-R072), or the qwen4exp
+/// engine (S19-R095). Both are greedy and plain: the same calls serve either.
+enum Live {
+    Dense(Box<HybridEngine<'static>>),
+    Qwen4(Box<Hybrid4Engine<'static>>),
+}
+
+impl Live {
+    /// One token through the device; the logits of the position.
+    fn step(&mut self, gpu: &Gpu, token: u32) -> Result<Vec<f32>, DeviceError> {
+        match self {
+            Self::Dense(h) => h.step_logits(gpu, token).map(|(_, logits)| logits),
+            Self::Qwen4(h) => h.step_logits(token).map(|(_, logits)| logits),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::Dense(h) => h.reset(),
+            Self::Qwen4(h) => h.reset(),
+        }
+    }
+
+    fn placement(&self) -> Placement {
+        match self {
+            Self::Dense(h) => h.placement(),
+            Self::Qwen4(h) => h.placement(),
+        }
+    }
+
+    fn layers(&self) -> usize {
+        match self {
+            Self::Dense(h) => h.layers(),
+            Self::Qwen4(h) => h.layers(),
+        }
+    }
+
+    fn split_k(&self) -> usize {
+        match self {
+            Self::Dense(h) => h.split_k(),
+            Self::Qwen4(h) => h.split_k(),
+        }
+    }
 }
 
 impl GpuBackedEngine {
@@ -81,6 +149,12 @@ impl GpuBackedEngine {
             |e: &dyn std::fmt::Display| Refusal::Failed(format!("{}: {e}", path.display()));
         let set = GgufSet::open(path).map_err(|e| file_err(&e))?;
         set.check_complete().map_err(|e| file_err(&e))?;
+        let arch = Arch::from_gguf(&set).map_err(|e| Refusal::Architecture(e.to_string()))?;
+        let gpu = if arch == Arch::Qwen4Exp {
+            Adapter::Leaked(Box::leak(Box::new(gpu)))
+        } else {
+            Adapter::Owned(Box::new(gpu))
+        };
         let set: &'static GgufSet = Box::leak(Box::new(set));
         let tok = Tokenizer::from_gguf(set).map_err(|e| Refusal::Failed(e.to_string()))?;
         let template = ChatTemplate::from_gguf(set).map_err(|e| Refusal::Failed(e.to_string()))?;
@@ -92,6 +166,7 @@ impl GpuBackedEngine {
         let engine = Self {
             gpu,
             set,
+            arch,
             name: name.to_owned(),
             path: path.display().to_string(),
             context,
@@ -125,15 +200,15 @@ impl GpuBackedEngine {
         }
     }
 
-    fn slot(&self) -> MutexGuard<'_, Option<HybridEngine<'static>>> {
+    fn slot(&self) -> MutexGuard<'_, Option<Live>> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Builds the device stack. `Auto` takes the largest prefix that fits the free memory minus the reserve, and a
     /// prefix of 0 layers is a refusal (the CPU engine runs instead); `Refuse` needs the whole model to fit (S19-R071).
-    fn build(&self) -> Result<HybridEngine<'static>, Refusal> {
+    fn build(&self) -> Result<Live, Refusal> {
         let reserve = self.options.reserve_bytes;
-        let free = self.gpu.free_bytes().ok_or(Refusal::VramUnknown)?;
+        let free = self.gpu.get().free_bytes().ok_or(Refusal::VramUnknown)?;
         let cap = self.options.cap_bytes.unwrap_or(u64::MAX);
         let budget = match self.options.split {
             Split::Auto => cap,
@@ -143,15 +218,32 @@ impl GpuBackedEngine {
             budget,
             kv_capacity: self.context,
         };
-        let live = HybridEngine::load_with(
-            &self.gpu,
-            self.set,
-            opts,
-            self.options.split,
-            &self.gpu,
-            reserve,
-        )
-        .map_err(refusal)?;
+        let split = self.options.split;
+        let gpu = self.gpu.get();
+        let live = match self.arch {
+            Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral => Live::Dense(Box::new(
+                HybridEngine::load_with(gpu, self.set, opts, split, gpu, reserve)
+                    .map_err(refusal)?,
+            )),
+            Arch::Qwen4Exp => {
+                // `open` leaks the adapter of a qwen4exp model, so this borrow is `'static` (S19-R095)
+                let Adapter::Leaked(gpu) = self.gpu else {
+                    return Err(Refusal::Failed(
+                        "internal: the qwen4exp engine needs a leaked adapter".into(),
+                    ));
+                };
+                Live::Qwen4(Box::new(
+                    Hybrid4Engine::load_with(gpu, self.set, opts, split, gpu, reserve)
+                        .map_err(refusal)?,
+                ))
+            }
+            other => {
+                return Err(Refusal::Architecture(format!(
+                    "{} has no device path yet",
+                    other.name()
+                )));
+            }
+        };
         if self.options.split == Split::Auto && live.split_k() == 0 {
             return Err(Refusal::NoLayerFits { free, reserve });
         }
@@ -226,8 +318,7 @@ impl Engine for GpuBackedEngine {
                     finish: Finish::Cancelled,
                 });
             }
-            let (_, l) = h.step_logits(&self.gpu, t).map_err(engine_error)?;
-            logits = l;
+            logits = h.step(self.gpu.get(), t).map_err(engine_error)?;
             req.progress.fetch_add(1, Ordering::Relaxed);
             req.prefill.advance(i + 1);
         }
@@ -245,7 +336,7 @@ impl Engine for GpuBackedEngine {
         };
         let mut lookup = LookupDrafter::new(0);
         let mut run = Run {
-            gpu: &self.gpu,
+            gpu: self.gpu.get(),
             h,
             err: None,
         };
@@ -288,7 +379,7 @@ impl Engine for GpuBackedEngine {
 /// model error), and `generate` returns the device error itself.
 struct Run<'a> {
     gpu: &'a Gpu,
-    h: &'a mut HybridEngine<'static>,
+    h: &'a mut Live,
     err: Option<DeviceError>,
 }
 
@@ -297,8 +388,8 @@ impl Decoder for Run<'_> {
     fn feed(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         let mut last = None;
         for &t in tokens {
-            match self.h.step_logits(self.gpu, t) {
-                Ok((_, logits)) => last = Some(logits),
+            match self.h.step(self.gpu, t) {
+                Ok(logits) => last = Some(logits),
                 Err(e) => {
                     self.err = Some(e);
                     return Err(ModelError::Unsupported("the device step failed".into()));

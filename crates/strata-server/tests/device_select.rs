@@ -90,8 +90,11 @@ fn auto_on_qwen35moe_falls_back_and_names_the_architecture() {
     let r = reason(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Real));
     assert!(matches!(r, Refusal::Architecture(_)), "{r:?}");
     let text = r.to_string();
-    assert!(text.contains("qwen35moe has no device path"), "{text}");
-    assert!(text.contains("qwen3moe, qwen2moe and mixtral"), "{text}");
+    assert!(text.contains("qwen35moe has no device path yet"), "{text}");
+    assert!(
+        text.contains("qwen3moe, qwen2moe, mixtral and qwen4exp"),
+        "{text}"
+    );
 }
 
 // covers S19-R070
@@ -105,14 +108,16 @@ fn gpu_on_qwen35moe_refuses_to_start_with_the_architecture() {
     assert!(r.to_string().contains("qwen35moe"), "{r}");
 }
 
-// covers S19-R070
+// covers S19-R070, S19-R095
 #[test]
-fn qwen4exp_and_dense_llama_have_no_device_path_either() {
+fn qwen4exp_passes_the_architecture_check_and_dense_llama_does_not() {
     let d = tempfile::tempdir().unwrap();
     let hook: Vec<String> = Vec::new();
+    // qwen4exp has a device path now (S19-R095): with no adapter the reason is the adapter, not the architecture
     let p = header_only(d.path(), "qwen4exp");
-    let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Real));
-    assert!(r.to_string().contains("qwen4exp has no device path"), "{r}");
+    let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Absent));
+    assert!(!matches!(r, Refusal::Architecture(_)), "{r:?}");
+    assert!(matches!(r, Refusal::NoAdapter | Refusal::NotBuilt), "{r:?}");
     let p = header_only(d.path(), "llama");
     let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Real));
     assert!(matches!(r, Refusal::Architecture(_)), "{r:?}");
@@ -162,6 +167,20 @@ fn speculation_and_quantised_kv_are_refused_before_the_architecture() {
     let r = reason(choose(&kv, Probe::Real));
     assert!(matches!(r, Refusal::Option(_)), "{r:?}");
     assert!(r.to_string().contains("KV format other than f32"), "{r}");
+}
+
+// covers S19-R073, S19-R095
+#[test]
+fn qwen4exp_speculation_is_refused_before_the_device_like_the_cpu_path_drafts() {
+    // the CPU path drafts with `--mtp` or a lookup draft above 0; the device refuses either, before any adapter is asked for
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen4exp");
+    let hook: Vec<String> = Vec::new();
+    let mut spec = request(DeviceKind::Gpu, &p, &hook);
+    spec.speculation = true;
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(matches!(r, Refusal::Option(_)), "{r:?}");
+    assert!(r.to_string().contains("speculative decoding"), "{r}");
 }
 
 // covers S19-R069
