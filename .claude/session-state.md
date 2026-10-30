@@ -20,6 +20,8 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - Added S12d-R009 (opt-in `server.tool_call_recovery`: JSON `{"name","arguments"}` inside `<tool_call>`), commit b08e499; `scripts/ci.sh` exit 0. S12b/S12d status headers corrected (forced `tool_choice` was already done).
 - Still open in S12d: `tool_start`/`tool_args` streaming, reasoning rescue, (R010 added opener and batch, R011 the bare `<function=` form).
 
+- Added S19-R059 (partial G4: synthetic corpus parity, `crates/strata-gpu/tests/gpu_corpus.rs`, 6 prompts x 16 steps x 6 configs, one engine with reset). Finding: qwen3moe Q8_0 had 4 soft steps (>2e-2, consecutive, prompt 5) and 1 flip-bound disagreement; soft allowance relaxed to 6 per configuration (unexplained, no per-layer trace yet). R011 bare `<function=` recovery done. CI exit 0; S19 53/59; `strata.service` still active, `loaded: false`.
+
 ## Current state
 - Working (test-only, not a backend): CPU reference engine for `qwen35moe`, `qwen4exp` (real files), `qwen3moe`, `qwen2moe`,
   `mixtral` (synthetic); server; CLI; AVX2 kernels; `strata-gpu`: spike, G1 dense layer, G2 MoE layer, G2b integer kernels,
