@@ -631,30 +631,42 @@ pub enum ReasonEvent {
 /// c). Upstream's `RCALL_MAX`.
 const RCALL_MAX: usize = 32 * 1024;
 
-/// Reasoning rescue (spec S12d-R014): a complete template-form call written inside the reasoning is a call only if,
-/// after it, only whitespace (or more such calls) comes before the end of the reasoning, or the end of a naturally
-/// stopped turn. Otherwise it stays reasoning text. Fed the reasoning pieces of `ThinkSplitter`; the first answer
-/// piece settles what is held, through [`ReasonCalls::answer_started`].
+/// Reasoning rescue (spec S12d-R014, R016): a complete call written inside the reasoning is a real call only if, after
+/// it, only whitespace (or more such calls) comes before the end of the reasoning, or the end of a naturally stopped
+/// turn. Otherwise it stays reasoning text. Fed the reasoning pieces of `ThinkSplitter`; the first answer piece settles
+/// what is held, through [`ReasonCalls::answer_started`].
 #[derive(Debug)]
 pub struct ReasonCalls {
-    /// tool name -> its `parameters` schema; only declared names are rescued
-    schemas: Map<String, Value>,
-    /// the rule is on: tools are declared and `tool_call_recovery` is off (S12d-R014 a)
+    /// The answer path's reader (its schemas and `tool_call_recovery`): a candidate is read as the answer is (R016 b)
+    reader: ToolParser,
+    /// the rule is on: tools are declared (S12d-R014 a)
     on: bool,
     /// reasoning text not yet decided: a candidate call, a partial opener, or whitespace before the next call
     buf: String,
-    /// complete calls waiting for what follows: (raw text, the call if it is declared and well formed)
-    pending: Vec<(String, Option<(String, Value)>)>,
+    /// complete candidates waiting for what follows: (raw text, the calls if all are declared and well formed)
+    pending: Vec<Candidate>,
     /// markdown state of the reasoning text that went out (S12d-R014 b)
     code: Code,
     /// a reasoning run is open: no answer text has arrived since it started
     open: bool,
     /// the reasoning has ended: a candidate may close by the fallback (S12d-R015 c)
     last: bool,
-    /// declared calls delivered from the reasoning (S15-R023)
+    /// declared calls delivered from the reasoning (S15-R023), counted per call
     pub rescued: usize,
     /// declared, well-formed calls kept as reasoning text: followed by text, or the turn was cut (S15-R023)
     pub refused: usize,
+}
+
+/// A complete candidate in the reasoning: its raw text, and its calls if all are declared and well formed (S12d-R016).
+type Candidate = (String, Option<Vec<(String, Value)>>);
+
+/// A candidate's opener at the front of the reasoning text (S12d-R014 b, R016 a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opener {
+    /// a complete `<tool_call>`, or a declared bare `<function=NAME>` (recovery)
+    Whole,
+    /// a prefix that may still become one: a partial tag, or a bare name still arriving
+    Partial,
 }
 
 impl ReasonCalls {
@@ -663,7 +675,7 @@ impl ReasonCalls {
     pub fn new(schemas: Map<String, Value>) -> Self {
         let on = !schemas.is_empty();
         Self {
-            schemas,
+            reader: ToolParser::new(schemas),
             on,
             buf: String::new(),
             pending: Vec::new(),
@@ -675,10 +687,11 @@ impl ReasonCalls {
         }
     }
 
-    /// With `tool_call_recovery` on the rule is off: that path keeps its own reading (spec S12d-R014 a).
+    /// With `tool_call_recovery` on, the candidates are read with its forms too (S12d-R016): the JSON in the wrapper,
+    /// the `<parameter=NAME>` opener, several calls in one block, and the bare `<function=` form.
     #[must_use]
     pub fn with_recovery(mut self, recover: bool) -> Self {
-        self.on = self.on && !recover;
+        self.reader.recover = recover;
         self
     }
 
@@ -728,6 +741,53 @@ impl ReasonCalls {
         out.push(ReasonEvent::Reasoning(text));
     }
 
+    /// Whether `text` (at a candidate's position) opens a candidate: a `<tool_call>`, or with recovery a declared bare
+    /// `<function=NAME>` (R016 a). The line-start test is the caller's. `text` is not empty.
+    fn opener_at(&self, text: &str) -> Option<Opener> {
+        if text.starts_with(OPEN) {
+            return Some(Opener::Whole);
+        }
+        if OPEN.starts_with(text) {
+            return Some(Opener::Partial);
+        }
+        if !self.reader.recover {
+            return None;
+        }
+        if let Some(rest) = text.strip_prefix(FUNC_START) {
+            return match rest.find('>') {
+                Some(gt) if self.reader.schemas.contains_key(&rest[..gt]) => Some(Opener::Whole),
+                Some(_) => None,
+                None if rest.len() <= RCALL_MAX && !rest.contains(char::is_whitespace) => {
+                    Some(Opener::Partial)
+                }
+                None => None,
+            };
+        }
+        FUNC_START.starts_with(text).then_some(Opener::Partial)
+    }
+
+    /// The first opener in `buf` that can start a candidate, with its position: a `<tool_call>` (the caller checks its
+    /// line start), or with recovery a bare `<function=` at a line start outside code (R016 a).
+    fn first_opener(&self) -> Option<(usize, Opener)> {
+        let wrapped = self.buf.find(OPEN);
+        if self.reader.recover {
+            let limit = wrapped.unwrap_or(self.buf.len());
+            let mut from = 0;
+            while let Some(k) = self.buf[from..limit].find(FUNC_START) {
+                let p = from + k;
+                let mut code = self.code.clone();
+                code.feed(&self.buf[..p]);
+                if code.open_line_start()
+                    && let Some(kind) = self.opener_at(&self.buf[p..])
+                {
+                    return Some((p, kind));
+                }
+                from = p + 1;
+            }
+        }
+        wrapped.map(|p| (p, Opener::Whole))
+    }
+
     /// Decides as much of `buf` as the text allows.
     fn scan(&mut self, out: &mut Vec<ReasonEvent>) {
         loop {
@@ -743,26 +803,35 @@ impl ReasonCalls {
                 if self.buf.is_empty() {
                     return;
                 }
-                if !self.buf.starts_with(OPEN) {
-                    if OPEN.starts_with(self.buf.as_str()) {
-                        return;
-                    }
-                    self.release(out, false);
-                    continue;
-                }
                 // a following candidate needs no line start of its own (S12d-R014 d)
+                match self.opener_at(&self.buf) {
+                    Some(Opener::Whole) => {}
+                    Some(Opener::Partial) => return,
+                    None => {
+                        self.release(out, false);
+                        continue;
+                    }
+                }
             } else {
-                if !self.buf.starts_with(OPEN) {
-                    let Some(i) = self.buf.find(OPEN) else {
+                match self.first_opener() {
+                    Some((p, kind)) => {
+                        let text: String = self.buf.drain(..p).collect();
+                        self.say(out, text);
+                        if kind == Opener::Partial {
+                            return;
+                        }
+                    }
+                    None => {
                         // hold back a partial opener; everything before it is reasoning text
-                        let keep = ToolParser::holdback(&self.buf, OPEN);
+                        let mut keep = ToolParser::holdback(&self.buf, OPEN);
+                        if self.reader.recover {
+                            keep = keep.max(ToolParser::holdback(&self.buf, FUNC_START));
+                        }
                         let emit = self.buf.len() - keep;
                         let text: String = self.buf.drain(..emit).collect();
                         self.say(out, text);
                         return;
-                    };
-                    let text: String = self.buf.drain(..i).collect();
-                    self.say(out, text);
+                    }
                 }
                 if !self.code.open_line_start() {
                     // mid-sentence, in a fence or in inline code: a quoted tag, not a call
@@ -770,35 +839,59 @@ impl ReasonCalls {
                     continue;
                 }
             }
-            // buf starts with `<tool_call>`: a candidate (S12d-R014 b, c)
-            let body_start = OPEN.len();
-            let Some(e) = block_end(&self.buf[body_start..], self.last) else {
+            // buf starts with a candidate (S12d-R014 b, c; R016 a): read it once its block is complete
+            let Some((raw_len, body_start, body_end)) = self.candidate_span() else {
                 if self.buf.len() > RCALL_MAX {
                     self.refuse_opener(out);
                     continue;
                 }
                 return;
             };
-            let raw_len = body_start + e + CLOSE.len();
             if raw_len > RCALL_MAX {
                 self.refuse_opener(out);
                 continue;
             }
+            let calls = self.read(&self.buf[body_start..body_end]);
             let raw: String = self.buf.drain(..raw_len).collect();
-            let call = self.read(&raw[body_start..raw_len - CLOSE.len()]);
-            if call.is_some() || !self.pending.is_empty() {
-                self.pending.push((raw, call));
+            if calls.is_some() || !self.pending.is_empty() {
+                self.pending.push((raw, calls));
             } else {
                 self.say(out, raw);
             }
         }
     }
 
-    /// A candidate that cannot be a call: its opening tag is reasoning text and the scan resumes after it. Calls
-    /// pending before it are quotes (they were followed by text).
+    /// The candidate at the front of `buf`: its raw length and the range of its body, or `None` while it is not
+    /// complete. A `<tool_call>` block ends by R015 b (or the fallback at the end, R015 c); a bare call ends at its
+    /// `</function>`, and a `</tool_call>` after it (after whitespace) is its closer (R016 a).
+    fn candidate_span(&self) -> Option<(usize, usize, usize)> {
+        if self.buf.starts_with(OPEN) {
+            let body_start = OPEN.len();
+            let e = block_end(&self.buf[body_start..], self.last)?;
+            return Some((body_start + e + CLOSE.len(), body_start, body_start + e));
+        }
+        let end = function_end(&self.buf, self.last)?;
+        let rest = &self.buf[end..];
+        let t = rest.trim_start();
+        if t.starts_with(CLOSE) {
+            return Some((end + (rest.len() - t.len()) + CLOSE.len(), 0, end));
+        }
+        if !self.last && (t.is_empty() || CLOSE.starts_with(t)) {
+            return None; // the closer may still be on its way
+        }
+        Some((end, 0, end))
+    }
+
+    /// A candidate that cannot be a call: its opener is reasoning text and the scan resumes after it. Calls pending
+    /// before it are quotes (they were followed by text).
     fn refuse_opener(&mut self, out: &mut Vec<ReasonEvent>) {
         self.release(out, false);
-        let tag: String = self.buf.drain(..OPEN.len()).collect();
+        let n = if self.buf.starts_with(OPEN) {
+            OPEN.len()
+        } else {
+            FUNC_START.len()
+        };
+        let tag: String = self.buf.drain(..n).collect();
         self.say(out, tag);
     }
 
@@ -809,7 +902,7 @@ impl ReasonCalls {
         self.last = true;
         self.scan(out);
         self.last = false;
-        if self.buf.starts_with(OPEN) {
+        if !self.buf.is_empty() && self.opener_at(&self.buf).is_some() {
             self.release(out, false);
         } else if !self.pending.is_empty() {
             let clean = natural && self.buf.is_empty();
@@ -819,16 +912,20 @@ impl ReasonCalls {
         self.say(out, rest);
     }
 
-    /// Settles the pending calls: acts when `deliver`, otherwise their text.
+    /// Settles the pending candidates: acts when `deliver`, otherwise their text. Counts per call (S15-R023).
     fn release(&mut self, out: &mut Vec<ReasonEvent>, deliver: bool) {
-        for (raw, call) in std::mem::take(&mut self.pending) {
-            match call {
-                Some((name, arguments)) if deliver => {
-                    self.rescued += 1;
-                    out.push(ReasonEvent::Call { name, arguments })
+        for (raw, calls) in std::mem::take(&mut self.pending) {
+            match calls {
+                Some(calls) if deliver => {
+                    self.rescued += calls.len();
+                    out.extend(
+                        calls
+                            .into_iter()
+                            .map(|(name, arguments)| ReasonEvent::Call { name, arguments }),
+                    );
                 }
-                Some(_) => {
-                    self.refused += 1;
+                Some(calls) => {
+                    self.refused += calls.len();
                     self.say(out, raw)
                 }
                 None => self.say(out, raw),
@@ -836,12 +933,14 @@ impl ReasonCalls {
         }
     }
 
-    /// A complete candidate's call, if its name is declared and its body parses (S12d-R001).
-    fn read(&self, inner: &str) -> Option<(String, Value)> {
-        let (name, arguments) = parse_template(&self.schemas, inner)?;
-        self.schemas
-            .contains_key(&name)
-            .then_some((name, arguments))
+    /// The calls of a candidate's body, read as the answer path reads a block (R009, R010, R001), if every call in it
+    /// is declared and the body parses (S12d-R001, R014 d, R016 b).
+    fn read(&self, body: &str) -> Option<Vec<(String, Value)>> {
+        let calls = self.reader.read_block(body)?;
+        calls
+            .iter()
+            .all(|(name, _)| self.reader.schemas.contains_key(name))
+            .then_some(calls)
     }
 }
 

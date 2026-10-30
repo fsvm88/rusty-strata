@@ -67,8 +67,13 @@ fn merge(items: Vec<Item>) -> Vec<Item> {
 
 /// `natural`: the engine stopped by itself (false: cut by max tokens or cancelled).
 fn run(chunks: &[&str], natural: bool) -> Vec<Item> {
+    run_with(chunks, natural, false)
+}
+
+/// `recover`: the request's `tool_call_recovery` (S12d-R016).
+fn run_with(chunks: &[&str], natural: bool, recover: bool) -> Vec<Item> {
     let mut think = ThinkSplitter::new(true);
-    let mut rc = ReasonCalls::new(schemas()).with_recovery(false);
+    let mut rc = ReasonCalls::new(schemas()).with_recovery(recover);
     let mut out = Vec::new();
     for c in chunks {
         for (kind, text) in think.push(c) {
@@ -467,4 +472,284 @@ fn a_rescued_call_whose_value_holds_a_tool_call_close_tag_is_read_whole() {
             Item::Content("Done.".into()),
         ]
     );
+}
+
+/// The call forms of R009 to R011, each with the calls it holds (`get_weather`, city Paris; the batch adds Oslo).
+fn recovery_forms() -> Vec<(&'static str, String, Vec<Item>)> {
+    let paris = get_weather();
+    let oslo = Item::Call("get_weather".into(), json!({"city": "Oslo"}));
+    vec![
+        ("template", CALL.to_owned(), vec![paris.clone()]),
+        (
+            "json",
+            "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>".into(),
+            vec![paris.clone()],
+        ),
+        (
+            "opener",
+            "<tool_call>\n<parameter=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
+                .into(),
+            vec![paris.clone()],
+        ),
+        (
+            "bare",
+            "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>".into(),
+            vec![paris.clone()],
+        ),
+        (
+            "batch",
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n\
+             <function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>"
+                .into(),
+            vec![paris, oslo],
+        ),
+    ]
+}
+
+// covers S12d-R016
+#[test]
+fn each_recovery_form_is_rescued_at_think_end() {
+    for (name, form, calls) in recovery_forms() {
+        let text = format!("Let me check.\n{form}\n</think>Checking.");
+        let mut want = vec![Item::Reasoning("Let me check.\n".into())];
+        want.extend(calls.clone());
+        want.push(Item::Content("Checking.".into()));
+        assert_eq!(run_with(&[&text], true, true), want, "{name}");
+        // the end of a naturally stopped turn settles it the same way
+        let text = format!("Let me check.\n{form}\n");
+        let mut want = vec![Item::Reasoning("Let me check.\n".into())];
+        want.extend(calls);
+        assert_eq!(run_with(&[&text], true, true), want, "{name} at the end");
+    }
+}
+
+// covers S12d-R016
+#[test]
+fn a_recovery_form_followed_by_text_is_refused() {
+    for (name, form, _) in recovery_forms() {
+        let text = format!("{form} and more</think>ok");
+        assert_eq!(
+            run_with(&[&text], true, true),
+            vec![
+                Item::Reasoning(format!("{form} and more")),
+                Item::Content("ok".into()),
+            ],
+            "{name}"
+        );
+    }
+}
+
+// covers S12d-R016
+#[test]
+fn a_recovery_form_quoted_in_a_fence_or_inline_code_is_refused() {
+    for (name, form, _) in recovery_forms() {
+        let fenced = format!("```\n{form}\n```\n</think>ok");
+        assert_eq!(
+            run_with(&[&fenced], true, true),
+            vec![
+                Item::Reasoning(format!("```\n{form}\n```\n")),
+                Item::Content("ok".into()),
+            ],
+            "fenced {name}"
+        );
+        let inline = format!("use `{form}` here</think>ok");
+        assert_eq!(
+            run_with(&[&inline], true, true),
+            vec![
+                Item::Reasoning(format!("use `{form}` here")),
+                Item::Content("ok".into()),
+            ],
+            "inline {name}"
+        );
+    }
+}
+
+// covers S12d-R016
+#[test]
+fn an_undeclared_name_is_never_rescued_under_recovery() {
+    for (name, form, _) in recovery_forms() {
+        let undeclared = form.replace("get_weather", "other_tool");
+        let text = format!("{undeclared}\n</think>ok");
+        assert_eq!(
+            run_with(&[&text], true, true),
+            vec![
+                Item::Reasoning(format!("{undeclared}\n")),
+                Item::Content("ok".into()),
+            ],
+            "{name}"
+        );
+    }
+    // one undeclared call in a batch makes the whole block text
+    let mixed = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n<function=other_tool>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>";
+    assert_eq!(
+        run_with(&[&format!("{mixed}\n</think>ok")], true, true),
+        vec![
+            Item::Reasoning(format!("{mixed}\n")),
+            Item::Content("ok".into())
+        ]
+    );
+}
+
+// covers S12d-R016
+#[test]
+fn recovery_forms_stay_text_when_recovery_is_off() {
+    // the batch is not here: without recovery it reads as one merged template call (S12d-R010)
+    for (name, form, _) in recovery_forms()
+        .into_iter()
+        .filter(|f| ["json", "opener", "bare"].contains(&f.0))
+    {
+        let text = format!("{form}\n</think>ok");
+        assert_eq!(
+            run_with(&[&text], true, false),
+            vec![
+                Item::Reasoning(format!("{form}\n")),
+                Item::Content("ok".into())
+            ],
+            "{name}"
+        );
+    }
+}
+
+// covers S12d-R016
+#[test]
+fn recovery_forms_mix_in_order() {
+    let bare = recovery_forms()[3].1.clone();
+    let json_call = recovery_forms()[1].1.clone();
+    let opener = recovery_forms()[2].1.clone();
+    let text = format!("{bare}\n{json_call}\n{opener}\n</think>ok");
+    assert_eq!(
+        run_with(&[&text], true, true),
+        vec![
+            get_weather(),
+            get_weather(),
+            get_weather(),
+            Item::Content("ok".into())
+        ]
+    );
+    // a stray </tool_call> after a bare call belongs to it, and the next call still counts
+    let text = format!("{bare}\n</tool_call>\n{CALL}\n</think>ok");
+    assert_eq!(
+        run_with(&[&text], true, true),
+        vec![get_weather(), get_weather(), Item::Content("ok".into())]
+    );
+}
+
+// covers S12d-R016
+#[test]
+fn a_batch_is_one_candidate_that_settles_as_its_calls() {
+    let batch = recovery_forms()[4].1.clone();
+    let paris = get_weather();
+    let oslo = Item::Call("get_weather".into(), json!({"city": "Oslo"}));
+    assert_eq!(
+        run_with(&[&format!("{batch}\n</think>ok")], true, true),
+        vec![paris.clone(), oslo.clone(), Item::Content("ok".into())]
+    );
+    // refused as a whole: both calls are text
+    assert_eq!(
+        run_with(&[&format!("{batch} x</think>ok")], true, true),
+        vec![
+            Item::Reasoning(format!("{batch} x")),
+            Item::Content("ok".into())
+        ]
+    );
+}
+
+// covers S12d-R016
+// covers S15-R023
+#[test]
+fn recovery_forms_are_counted_per_call() {
+    let forms = recovery_forms();
+    let mut rc = ReasonCalls::new(schemas()).with_recovery(true);
+    rc.push(&format!("{}\n", forms[4].1));
+    rc.answer_started();
+    assert_eq!((rc.rescued, rc.refused), (2, 0));
+    let mut rc = ReasonCalls::new(schemas()).with_recovery(true);
+    rc.push(&format!("{} and I will guess.\n", forms[3].1));
+    rc.answer_started();
+    assert_eq!((rc.rescued, rc.refused), (0, 1));
+    let mut rc = ReasonCalls::new(schemas()).with_recovery(true);
+    rc.push(&format!("{}\n", forms[1].1));
+    rc.answer_started();
+    assert_eq!((rc.rescued, rc.refused), (1, 0));
+}
+
+// covers S12d-R016
+#[test]
+fn a_recovery_form_cut_before_think_end_stays_text() {
+    let bare = recovery_forms()[3].1.clone();
+    assert_eq!(
+        run_with(&[&bare], false, true),
+        vec![Item::Reasoning(bare.clone())]
+    );
+    // a bare name still arriving when the reasoning ends is text, not a call
+    assert_eq!(
+        run_with(&["hi\n<function=get_wea"], true, true),
+        vec![Item::Reasoning("hi\n<function=get_wea".into())]
+    );
+}
+
+// covers S12d-R016
+// covers S12d-R014
+#[test]
+fn the_template_form_reads_the_same_with_recovery_on_and_off() {
+    let texts = [
+        format!("Let me check.\n{CALL}\n</think>Checking."),
+        format!("Let me check.\n{CALL}\n"),
+        format!("{CALL} and more</think>ok"),
+        format!("```\n{CALL}\n```\n</think>ok"),
+        format!("use `{CALL}` here</think>ok"),
+        format!("{CALL}\n{CALL}\n</think>ok"),
+        format!("{CALL} and I will guess.\n</think>It is sunny."),
+    ];
+    for text in &texts {
+        assert_eq!(
+            run_with(&[text], true, true),
+            run_with(&[text], true, false),
+            "{text:?}"
+        );
+    }
+}
+
+// covers S12d-R016
+// covers S12d-R003
+#[test]
+fn the_recovery_forms_do_not_depend_on_chunking() {
+    let forms = recovery_forms();
+    let (bare, json_call, opener, batch) = (
+        forms[3].1.clone(),
+        forms[1].1.clone(),
+        forms[2].1.clone(),
+        forms[4].1.clone(),
+    );
+    let texts = [
+        format!("Let me check.\n{bare}\n</think>ok"),
+        format!("x <tool_\n{json_call}</think>ok"),
+        format!("{bare}\n</tool_call>\n{CALL}\n</think>ok"),
+        format!("{batch}\n</think>ok"),
+        format!("{opener} and more</think>ok"),
+        format!("```\n{bare}\n```\n</think>ok"),
+        format!("{bare} partial <function=get_wea"),
+        format!("{json_call}\n<function=gh"),
+    ];
+    for text in &texts {
+        for natural in [true, false] {
+            let whole = run_with(&[text], natural, true);
+            let chars: Vec<String> = text.chars().map(String::from).collect();
+            let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
+            assert_eq!(
+                run_with(&refs, natural, true),
+                whole,
+                "char by char: {text}"
+            );
+            for step in [3usize, 7] {
+                let parts: Vec<String> = text
+                    .as_bytes()
+                    .chunks(step)
+                    .map(|c| String::from_utf8_lossy(c).into_owned())
+                    .collect();
+                let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+                assert_eq!(run_with(&refs, natural, true), whole, "step {step}: {text}");
+            }
+        }
+    }
 }

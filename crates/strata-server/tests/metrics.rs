@@ -776,3 +776,88 @@ async fn hardware_gauges_are_exported_and_omitted_when_unknown() {
     // one HELP and one TYPE per family, also for the hardware families
     assert_eq!(text.matches("# HELP strata:gpu_util ").count(), 1);
 }
+
+// covers S15-R002
+#[test]
+fn live_prompt_read_is_the_running_requests_progress_and_absent_otherwise() {
+    use strata_server::engine::Prefill;
+    use strata_server::metrics::{Metrics, Outcome};
+    let lab = r#"model_name="mock-model""#;
+    let m = Metrics::new("mock-model", 1024);
+    let p = Arc::new(Prefill::default());
+    let id = m.begin("/v1/chat/completions", 10);
+    m.attach_prefill(id, p.clone());
+    // the engine has not reported the prompt yet: reading, but no progress to show
+    assert!(m.json(false)["live"]["prompt_read"].is_null());
+    assert!(!m.prometheus().contains("strata:live_prompt_read{"));
+    p.start(10, 0);
+    p.advance(4);
+    assert_eq!(m.json(false)["live"]["prompt_read"], 4);
+    assert_eq!(
+        value_of(
+            &m.prometheus(),
+            &format!("strata:live_prompt_read{{{lab}}}")
+        ),
+        Some(4.0)
+    );
+    // a cached prefix counts as read: the count runs from token 0
+    p.start(10, 6);
+    p.advance(8);
+    assert_eq!(m.json(false)["live"]["prompt_read"], 8);
+    // the first token ends the reading: no progress any more
+    m.token();
+    assert!(m.json(false)["live"]["prompt_read"].is_null());
+    assert!(!m.prometheus().contains("strata:live_prompt_read{"));
+    m.end(id, "stop", 1, Outcome::Completed);
+    // a request whose progress was never attached has none
+    let id = m.begin("/v1/chat/completions", 10);
+    assert!(m.json(false)["live"]["prompt_read"].is_null());
+    m.end(id, "stop", 0, Outcome::Completed);
+    assert!(!m.prometheus().contains("strata:live_prompt_read{"));
+}
+
+// covers S15-R002
+#[tokio::test(flavor = "multi_thread")]
+async fn live_prompt_read_shows_while_the_prompt_is_read_without_return_progress() {
+    // six prompt steps 250 ms apart: the prompt is read for about 1.5 s before the first token
+    let e = Arc::new(
+        MockEngine::new(&["</think>fine"]).with_prefill_steps(6, Duration::from_millis(250)),
+    );
+    let a = router(e, ServerConfig::default());
+    let body = json!({"messages": [{"role": "user", "content": "read this prompt slowly"}]});
+    let req = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let a2 = a.clone();
+    let h = tokio::spawn(async move { call(&a2, req).await.0 });
+    let (mut json_reads, mut prom_reads) = (Vec::new(), Vec::new());
+    let started = std::time::Instant::now();
+    while !h.is_finished() && started.elapsed() < Duration::from_secs(20) {
+        let m: Value = serde_json::from_str(&get(&a, "/metrics", &[]).await.1).unwrap();
+        if let Some(read) = m["live"]["prompt_read"].as_u64() {
+            let total = m["live"]["prompt_tokens"].as_u64().unwrap();
+            assert!(read <= total, "{read} of {total}");
+            json_reads.push(read);
+        }
+        let text = get(&a, "/metrics?format=prometheus", &[]).await.1;
+        if let Some(v) = value_of(&text, r#"strata:live_prompt_read{model_name="mock-model"}"#) {
+            prom_reads.push(v);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(h.await.unwrap(), StatusCode::OK);
+    assert!(
+        json_reads.iter().any(|r| *r > 0),
+        "the JSON shows the reading: {json_reads:?}"
+    );
+    assert!(
+        prom_reads.iter().any(|r| *r > 0.0),
+        "the gauge shows the reading: {prom_reads:?}"
+    );
+    // once the request has ended there is no reading: null in JSON, no sample in Prometheus
+    let m: Value = serde_json::from_str(&get(&a, "/metrics", &[]).await.1).unwrap();
+    assert!(m["live"]["prompt_read"].is_null(), "{m}");
+    let text = get(&a, "/metrics?format=prometheus", &[]).await.1;
+    assert!(!text.contains("strata:live_prompt_read{"), "{text}");
+}

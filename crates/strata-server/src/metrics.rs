@@ -1,10 +1,13 @@
 //! Request accounting and the Prometheus/JSON renderings (spec S15).
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+
+use crate::engine::Prefill;
 
 /// vLLM's histogram buckets (seconds).
 pub const BUCKETS: [f64; 22] = [
@@ -130,6 +133,8 @@ struct Inner {
     ttft: Histogram,
     itl: Histogram,
     e2e: Histogram,
+    /// The running request's prompt progress, once attached (spec S15-R002 `prompt_read`).
+    prefill: Option<Arc<Prefill>>,
 }
 
 /// One decimal, as the JSON reports rates.
@@ -155,6 +160,15 @@ fn prefill_tok_s(i: &Inner) -> Option<f64> {
     Some(round1(
         i.prompt_tokens as f64 / first.duration_since(start).as_secs_f64().max(1e-9),
     ))
+}
+
+/// Prompt tokens read so far by the running request (spec S15-R002 `prompt_read`): `None` unless it is reading its
+/// prompt, that is, its engine has reported the prompt and no token has come yet.
+fn prompt_read(i: &Inner) -> Option<usize> {
+    let p = i.prefill.as_ref()?;
+    let total = p.total.load(Ordering::Relaxed);
+    (i.running > 0 && i.state == "reading" && total > 0)
+        .then(|| p.processed.load(Ordering::Relaxed).min(total))
 }
 
 /// One `strata:` family: HELP and TYPE once, then its samples (`extra` is more labels, with the comma).
@@ -289,6 +303,7 @@ impl Metrics {
         i.last_prompt_tokens = prompt_tokens;
         i.started = Some(Instant::now());
         i.first_token = None;
+        i.prefill = None;
         i.next_id += 1;
         let id = i.next_id;
         i.ring.push_front(Record {
@@ -308,6 +323,15 @@ impl Metrics {
         // ids, sizes and timings only: never prompts, answers or credentials (spec S15-R006)
         tracing::info!(target: "strata::request", request_id = id, path, prompt_tokens, "request started");
         id
+    }
+
+    /// The running request `id` reads its prompt through `prefill` (spec S15-R002): its progress becomes
+    /// `live.prompt_read`, whether or not the client asked for progress. Call right after [`Metrics::begin`].
+    pub fn attach_prefill(&self, id: u64, prefill: Arc<Prefill>) {
+        let mut i = self.lock();
+        if i.next_id == id {
+            i.prefill = Some(prefill);
+        }
     }
 
     /// A request left the queue without running (rejected after enqueueing).
@@ -366,6 +390,7 @@ impl Metrics {
         i.running = i.running.saturating_sub(1);
         i.last_activity = Some(now);
         i.state = "idle";
+        i.prefill = None;
         i.totals.requests += 1;
         i.totals.prompt_tokens += i.prompt_tokens as u64;
         i.totals.output_tokens += completion_tokens as u64;
@@ -441,7 +466,7 @@ impl Metrics {
         json!({"state": i.state, "running": i.running, "queued": i.queued, "waiting": 0,
                "prompt_tokens": if running { i.prompt_tokens } else { 0 },
                "generated": if running { i.generated } else { 0 },
-               "tok_s": live_tok_s(i), "prefill_tok_s_mean": prefill_tok_s(i),
+               "prompt_read": prompt_read(i), "tok_s": live_tok_s(i), "prefill_tok_s_mean": prefill_tok_s(i),
                "slots": [{"id": 0, "state": i.state}]})
     }
 
@@ -688,6 +713,18 @@ impl Metrics {
             "Prompt reading rate of the running request (live.prefill_tok_s_mean).",
             "gauge",
             &prefill,
+        );
+        let read: Vec<(String, f64)> = prompt_read(&i)
+            .map(|v| (String::new(), v as f64))
+            .into_iter()
+            .collect();
+        family(
+            &mut out,
+            &lab,
+            "live_prompt_read",
+            "Prompt tokens read so far by the running request (live.prompt_read).",
+            "gauge",
+            &read,
         );
         let last: Vec<(String, f64)> = i
             .ring

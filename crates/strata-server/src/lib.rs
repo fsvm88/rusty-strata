@@ -486,6 +486,7 @@ fn spawn_generation(
         let _finished = FinishOnDrop(p.prefill.clone());
         let metrics = ticket.start();
         let mid = metrics.begin(path, p.ids.len());
+        metrics.attach_prefill(mid, p.prefill.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let silent = Arc::new(AtomicBool::new(false));
