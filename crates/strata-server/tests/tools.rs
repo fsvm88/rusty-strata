@@ -305,3 +305,30 @@ fn recovery_reads_json_inside_the_wrapper() {
         assert_eq!(run_with(true, bad), vec![ToolEvent::Content(bad.into())]);
     }
 }
+
+// covers S12d-R010
+#[test]
+fn recovery_reads_parameter_opener_and_batches() {
+    let go = |on: bool, text: &str| {
+        let mut p = ToolParser::new(schemas()).with_recovery(on);
+        let mut out = p.push(text);
+        out.extend(p.finish());
+        merged(out)
+    };
+    let call = |c: &str| ToolEvent::Call {
+        name: "get_weather".into(),
+        arguments: json!({"city": c}),
+    };
+    let opener = "<tool_call>\n<parameter=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call>";
+    assert_eq!(go(true, opener), vec![call("Rome")]);
+    assert_eq!(go(false, opener), vec![ToolEvent::Content(opener.into())]);
+    let one = "<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>";
+    let two = "<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>";
+    let batch = format!("<tool_call>\n{one}\n{two}\n</tool_call>");
+    assert_eq!(go(true, &batch), vec![call("Rome"), call("Oslo")]);
+    // the template form is unchanged with recovery on
+    assert_eq!(go(true, CALL).len(), 1);
+    // a declared-tool check: an unknown name in the opener stays content
+    let bad = "<tool_call>\n<parameter=nope>\n<parameter=city>\nX\n</parameter>\n</tool_call>";
+    assert_eq!(go(true, bad), vec![ToolEvent::Content(bad.into())]);
+}

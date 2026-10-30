@@ -70,8 +70,13 @@ impl ToolParser {
                 let body: String = self.buf.drain(..j).collect();
                 self.buf.drain(..CLOSE.len());
                 self.in_call = false;
-                match self.parse_call(&body).or_else(|| self.json_call(&body)) {
-                    Some((name, arguments)) => out.push(ToolEvent::Call { name, arguments }),
+                let calls = self.read_block(&body);
+                match calls {
+                    Some(calls) => out.extend(
+                        calls
+                            .into_iter()
+                            .map(|(name, arguments)| ToolEvent::Call { name, arguments }),
+                    ),
                     None => out.push(ToolEvent::Content(format!(
                         "{}{OPEN}{body}{CLOSE}",
                         std::mem::take(&mut self.trimmed)
@@ -118,6 +123,39 @@ impl ToolParser {
         } else {
             vec![ToolEvent::Content(text)]
         }
+    }
+
+    /// One block -> its calls. With recovery a block may open as `<parameter=NAME>` (a declared tool) and may hold
+    /// several calls; without it only the template form is read.
+    fn read_block(&self, body: &str) -> Option<Vec<(String, Value)>> {
+        if !self.recover {
+            return self.parse_call(body).map(|c| vec![c]);
+        }
+        let mut rest = body.trim().to_owned();
+        if rest.starts_with('{') {
+            return self.json_call(&rest).map(|c| vec![c]);
+        }
+        let mut calls = Vec::new();
+        while !rest.is_empty() {
+            let text = self.as_function(&rest).unwrap_or_else(|| rest.clone());
+            let end = text.find("</function>").map(|i| i + "</function>".len());
+            let (one, tail) = text.split_at(end.unwrap_or(text.len()));
+            calls.push(self.parse_call(one)?);
+            if end.is_none() {
+                break;
+            }
+            rest = tail.trim_start().to_owned();
+        }
+        (!calls.is_empty()).then_some(calls)
+    }
+
+    /// `<parameter=NAME>` of a declared tool at the start of `text` -> the same text opened as `<function=NAME>`.
+    fn as_function(&self, text: &str) -> Option<String> {
+        let rest = text.strip_prefix("<parameter=")?;
+        let name = &rest[..rest.find('>')?];
+        self.schemas
+            .contains_key(name)
+            .then(|| format!("<function={rest}"))
     }
 
     /// recover: `{"name": N, "arguments"|"parameters": {..} or a JSON string}` of a declared tool.
