@@ -30,6 +30,8 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 
 - (S19 G5 partial, NOT committed): spec S19-R068..R074 (section "Device selection and the server engine"; status not yet a G5 measurement). Built: `device.kind` and `device.vram_reserve_mib` (strata-config, FIELDS + DeviceCfg; 4 tests); `strata-server/src/device.rs` (always built: DeviceKind, typed Refusal, Probe, choose; 9 tests in tests/device_select.rs); `strata-server/src/gpu.rs` (feature `gpu`: GpuBackedEngine over HybridEngine, decode via speculate::decode with no drafts; 10 tests in tests/gpu_backed.rs, parity with the CPU engine on the synthetic F32 qwen3moe fixture, seed 1); `EngineError::ContextFull` in the server; CLI `--device` on serve and launch (launch --plan reports it); S13, S14, S19 D11, architecture.md, README, ADR 0015. Feature wiring: strata-server `gpu = ["dep:strata-gpu"]`, strata-cli `gpu = ["strata-server/gpu"]`; default trees have no wgpu. Fixture: strata-gpu tests/common/fixture.rs got `extra_meta`. Checks: default workspace 156 binaries, 693 passed, 0 failed, 28 ignored; clippy -D warnings default and --all-features exit 0; spec-coverage S19 67/74 (the 7 uncovered are pre-existing); ci.sh does not enable the gpu feature (its tests run only with --features gpu).
 
+- (R056/R059 qwen2moe causes, NOT committed): `gpu_corpus_diag.rs` covers qwen2moe and reads back the device's own quants/scales and the shared-expert taps (`StackLayerTrace::quants`, `ActQuantTrace`, `sg`/`sh_*`; trace-only, `ci.sh` unaffected). All five R056 tokens explained: three origins (one quantiser rounding flip each after ~1e-7 float-order noise, then a cascade; engine steps 21 and 23 inherit step 20). Quants-only replays: 0 to 5.7e-7 on the qwen2moe streams (engine bit-identical); qwen3moe corpus prompt 2 needs the router input (1.13e-3 quants-only, router flips, not in a soft step). S19 R056/R057/R059 notes, ADR 0013, README updated. S17c-U12 not connected (different site). fmt, clippy -D warnings, `cargo test -q -p strata-gpu` all green.
+
 ## Current state
 - Working (test-only, not a backend): CPU reference engine for `qwen35moe`, `qwen4exp` (real files), `qwen3moe`, `qwen2moe`,
   `mixtral` (synthetic); server; CLI; AVX2 kernels; `strata-gpu`: spike, G1 dense layer, G2 MoE layer, G2b integer kernels,
@@ -40,7 +42,7 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 
 ## Open
 - GPU (S19): G3c (residency, RAM fallback), G4 (full-model parity over a real corpus; needs real-file go-ahead), G5 (`--device`).
-- Parity bounds (S19-R056): five tokens above 2e-2 (qwen3moe Q8_0 2.6e-2, qwen2moe IQ2_S 3.1e-2, engine qwen2moe Q8_0 x3 up to 3.7e-2), routes identical where probed (unexplained); the bound was relaxed after the first failing runs.
+- Parity bounds (S19-R056): five tokens above 2e-2 (qwen3moe Q8_0 2.6e-2, qwen2moe IQ2_S 3.1e-2, engine qwen2moe Q8_0 x3 up to 3.7e-2): all five explained (S19-R059: three origins, quantiser rounding flips after float-order noise; routes identical); the bound was relaxed after the first failing runs.
 - The qwen2moe Q4_K test does not detect the shared gate mutation (fixture: shared term small); the F32 and IQ2_S tests do.
 - Mixed-type shared experts are refused (one device kind for the three shared matrices).
 - Memory finding (S19-R040): after dropping separate bench layers, process VRAM kept a ~72 MB plateau; cause not identified.

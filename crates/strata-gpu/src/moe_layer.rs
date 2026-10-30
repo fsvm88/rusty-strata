@@ -253,7 +253,7 @@ pub(crate) struct MoeDev {
     wup: wgpu::Buffer,
     wdown: wgpu::Buffer,
     shared: Option<SharedDev>,
-    kinds: MoeKinds,
+    pub(crate) kinds: MoeKinds,
     /// Selected experts of the token, slot order (`n_used` u32).
     pub ids: wgpu::Buffer,
     /// Selected weights of the token, slot order (`n_used` f32).

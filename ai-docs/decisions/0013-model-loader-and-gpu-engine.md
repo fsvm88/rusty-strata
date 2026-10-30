@@ -55,8 +55,9 @@ submission and resets.
 - Parity over 24 teacher-forced tokens, eleven configurations (synthetic and the engine's own fixtures): 24 of 24 greedy
   tokens agree in each. F32 configurations within 8e-6 of the CPU logits (mixtral tied: 1.4e-4). Quantised configurations:
   five tokens above 2e-2 in total (1 qwen3moe Q8_0, 1 qwen2moe IQ2_S, 3 engine qwen2moe Q8_0), worst 3.7e-2, under the
-  5e-2 cap. Routes were identical on every layer for the four probed ones: unexplained. The bound was relaxed after the
-  first failing runs.
+  5e-2 cap. Routes were identical on every layer wherever probed. All five are explained (S19-R059): three
+  origins, each one quantiser rounding flip after float-order noise of about 1e-7, then a cascade (the engine's steps 21
+  and 23 inherit step 20); no kernel fault (the device's quants equal the CPU quantiser's on identical inputs). The bound was relaxed after the first failing runs.
 - Budget: a plan of 14,435,316 bytes; the counter grows by 31,084 bytes more (the kernel lookup tables, outside the plan).
 - Speed, 429 MB synthetic qwen3moe, release: device 1116 us per token against the CPU engine's 3646 us (about 3.3 times);
   process VRAM sampled peak 492 MB.

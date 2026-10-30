@@ -6,7 +6,7 @@
 use crate::attn::KvCache;
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Copy, Graph, Timer};
-use crate::kquant::WeightKind;
+use crate::kquant::{ActKind, WeightKind};
 use crate::layer::{DenseDev, LayerShape, LayerWeights, check_len, check_matrix, write_token};
 use crate::moe_layer::{MoeDev, MoeLayerWeights, MoeShape};
 use crate::ops::{EmbedKind, Ops};
@@ -126,6 +126,26 @@ struct StageBufs {
     logits: Option<Tap>,
     probs: Option<Tap>,
     ffn_o: Option<Tap>,
+    shared: Option<SharedTaps>,
+    quants: [Option<QuantTap>; 6],
+}
+
+/// The device's quantisation of one activation input, read back for the trace (S19-R044): the quant and scale buffers
+/// the consumer reads (`scratch.quant`), of `n` values in blocks of the kind's size.
+struct QuantTap {
+    kind: ActKind,
+    q: Tap,
+    d: Tap,
+}
+
+/// The shared-expert taps of a MoE layer with a shared expert (qwen2moe, S19-R017): the gate logit, the shared gate and
+/// up outputs, the SwiGLU activation before its quantisation, and the shared output before the gate.
+struct SharedTaps {
+    sg: Tap,
+    sh_g: Tap,
+    sh_u: Tap,
+    sh_act: Tap,
+    sh_out: Tap,
 }
 
 /// One layer's traced values for the last token (see [`Stack::trace`]).
@@ -159,6 +179,31 @@ pub struct StackLayerTrace {
     pub ids: Vec<u32>,
     /// Selected weights (MoE; empty for a dense layer).
     pub wts: Vec<f32>,
+    /// Shared-expert gate logit `dot(gate_inp, h2)` (one value; empty without a shared expert).
+    pub sg: Vec<f32>,
+    /// Shared gate projection before the SwiGLU `[shared_ffn]` (empty without a shared expert).
+    pub sh_g: Vec<f32>,
+    /// Shared up projection `[shared_ffn]` (empty without a shared expert).
+    pub sh_u: Vec<f32>,
+    /// Shared SwiGLU activation before its quantisation `[shared_ffn]` (empty without a shared expert).
+    pub sh_act: Vec<f32>,
+    /// Shared expert output before the gate `[n_embd]` (empty without a shared expert).
+    pub sh_out: Vec<f32>,
+    /// The device's quantisation of the six quantised inputs, in the order attention input (`h1`), attention output
+    /// (`att`), FFN input for the routed gate and up (`h2`), routed SwiGLU activation (`act`), FFN input for the shared
+    /// gate and up (`h2 sh`), shared SwiGLU activation (`sh act`). `None` for an f32 kind or a dense layer.
+    pub quants: [Option<ActQuantTrace>; 6],
+}
+
+/// One device activation quantisation: its kind, the quant of every element and the scale of every block.
+#[derive(Clone, Debug)]
+pub struct ActQuantTrace {
+    /// The activation type (`Q8_0` or `Q8K`).
+    pub kind: ActKind,
+    /// The quants, one per element.
+    pub q: Vec<i8>,
+    /// The scale of each block (`f16` rounded for `Q8_0`).
+    pub d: Vec<f32>,
 }
 
 /// The traced values of the last token: per layer, the final normed hidden state, and the head's logits.
@@ -473,7 +518,36 @@ impl Stack {
                         Dev::Moe(d) => (Some(d.shape.n_expert), d.shape.n_used),
                         Dev::Dense(_) => (None, 0),
                     };
+                    // (input, kind, values) of each tap, in the order of `StackLayerTrace::quants`
+                    let qspec: [(Input, Option<ActKind>, usize); 6] = match dev {
+                        Dev::Moe(d) => {
+                            let kd = &d.kinds;
+                            let sh = d.shape.shared_ffn;
+                            [
+                                (Input::H1, Some(kd.attn.q.act()), e),
+                                (Input::Att, Some(kd.attn.o.act()), qdim),
+                                (Input::H2, Some(kd.gate.act()), e),
+                                (Input::Act, Some(kd.down.act()), k_ffn),
+                                (Input::H2, (sh != 0).then(|| kd.shared.act()), e),
+                                (Input::Shared, (sh != 0).then(|| kd.shared.act()), sh),
+                            ]
+                        }
+                        Dev::Dense(_) => [(Input::H1, None, 0); 6],
+                    };
+                    let mut quants: [Option<QuantTap>; 6] = Default::default();
+                    for (slot, (input, kind, n)) in qspec.into_iter().enumerate() {
+                        let Some(kind) = kind.filter(|k| *k != ActKind::F32) else {
+                            continue;
+                        };
+                        let (qa, da) = scratch.quant(input, kind);
+                        quants[slot] = Some(QuantTap {
+                            kind,
+                            q: tap(qa, n)?,
+                            d: tap(da, n / kind.block() * 4)?,
+                        });
+                    }
                     let st = StageBufs {
+                        quants,
                         h1: tap(&scratch.h1, e * 4)?,
                         att: tap(&scratch.att, qdim * 4)?,
                         h2: tap(&scratch.h2, e * 4)?,
@@ -485,6 +559,19 @@ impl Stack {
                         logits: ne.map(|n| tap(&scratch.logits, n * 4)).transpose()?,
                         probs: ne.map(|n| tap(&scratch.probs, n * 4)).transpose()?,
                         ffn_o: ne.map(|_| tap(&scratch.ffn_o, kk * e * 4)).transpose()?,
+                        shared: match dev {
+                            Dev::Moe(d) if d.shape.shared_ffn != 0 => {
+                                let m = d.shape.shared_ffn;
+                                Some(SharedTaps {
+                                    sg: tap(&scratch.sg, 4)?,
+                                    sh_g: tap(&scratch.sh_g, m * 4)?,
+                                    sh_u: tap(&scratch.sh_u, m * 4)?,
+                                    sh_act: tap(&scratch.sh_act, m * 4)?,
+                                    sh_out: tap(&scratch.sh_out, e * 4)?,
+                                })
+                            }
+                            _ => None,
+                        },
                     };
                     traces.push(st);
                 }
@@ -600,7 +687,14 @@ impl Stack {
                     t.probs.as_ref(),
                     t.ffn_o.as_ref(),
                 ];
-                taps.iter().flatten().map(|x| x.bytes as u64).sum::<u64>()
+                let mut all: Vec<&Tap> = taps.iter().flatten().copied().collect();
+                if let Some(sh) = &t.shared {
+                    all.extend([&sh.sg, &sh.sh_g, &sh.sh_u, &sh.sh_act, &sh.sh_out]);
+                }
+                for q in t.quants.iter().flatten() {
+                    all.extend([&q.q, &q.d]);
+                }
+                all.iter().map(|x| x.bytes as u64).sum::<u64>()
             })
             .sum();
         StackMemory {
@@ -858,7 +952,37 @@ impl Stack {
             };
             let tap = |t: &Tap| gpu.download_f32(&t.buf, t.bytes / 4);
             let opt = |t: &Option<Tap>| t.as_ref().map_or(Ok(Vec::new()), tap);
+            let mut quants: [Option<ActQuantTrace>; 6] = Default::default();
+            for (slot, qt) in st.quants.iter().enumerate() {
+                if let Some(qt) = qt {
+                    quants[slot] = Some(ActQuantTrace {
+                        kind: qt.kind,
+                        q: gpu
+                            .download(&qt.q.buf, qt.q.bytes as u64)?
+                            .into_iter()
+                            .map(|b| b as i8)
+                            .collect(),
+                        d: gpu.download_f32(&qt.d.buf, qt.d.bytes / 4)?,
+                    });
+                }
+            }
+            let (sg, sh_g, sh_u, sh_act, sh_out) = match &st.shared {
+                Some(s) => (
+                    tap(&s.sg)?,
+                    tap(&s.sh_g)?,
+                    tap(&s.sh_u)?,
+                    tap(&s.sh_act)?,
+                    tap(&s.sh_out)?,
+                ),
+                None => Default::default(),
+            };
             layers.push(StackLayerTrace {
+                sg,
+                sh_g,
+                sh_u,
+                sh_act,
+                sh_out,
+                quants,
                 x_out: gpu.download_f32(dev.x_out(), e)?,
                 h1: tap(&st.h1)?,
                 q_raw: tap(&st.q_raw)?,

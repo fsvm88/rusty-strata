@@ -48,6 +48,6 @@ pub use moe_layer::{
 };
 pub use ops::{AttnBuffers, AttnDims, EmbedKind, ExpertDims, Ops, RopeStyle, rope_table};
 pub use stack::{
-    Embedding, Head, MAX_VOCAB, PrefixOut, Stack, StackLayer, StackLayerTrace, StackMemory,
-    StackTrace, TokenOut,
+    ActQuantTrace, Embedding, Head, MAX_VOCAB, PrefixOut, Stack, StackLayer, StackLayerTrace,
+    StackMemory, StackTrace, TokenOut,
 };
