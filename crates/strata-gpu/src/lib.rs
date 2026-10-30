@@ -32,6 +32,7 @@ mod kquant;
 mod layer;
 mod matvec;
 mod model;
+mod moe_block;
 mod moe_layer;
 mod ops;
 mod scratch;
@@ -51,6 +52,9 @@ pub use kquant::{ActKind, AttnKinds, LayerKinds, MoeKinds, WeightKind, iq2s_grid
 pub use layer::{AttnArch, AttnBias, DenseLayer, LayerShape, LayerTrace, LayerWeights};
 pub use matvec::{Call, DeviceMatrix, MatvecKernels, Weights, batch_wall_ns, gpu_spans_ns};
 pub use model::{EmbedSpec, LayerSpec, LoadError, MemoryPlan, SharedSpec, Spec};
+pub use moe_block::{
+    BlockShared, MoeBlock, MoeBlockKinds, MoeBlockScratch, MoeBlockShape, MoeBlockWeights,
+};
 pub use moe_layer::{
     MoeLayer, MoeLayerTrace, MoeLayerWeights, MoeShape, RouterType, SharedWeights,
 };

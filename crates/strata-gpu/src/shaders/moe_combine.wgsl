@@ -1,11 +1,12 @@
-// out[i] = x1[i] + acc[i], with acc = sum over slots s of wts[s] * down[s][i] in slot order (the first term without an
-// add, as moe_forward_routed_with), then, when shared != 0, + sigmoid(sg[0]) * sh[i] (S19-R017, S04-R040).
+// out[i] = x1[i] + acc[i] when residual != 0, out[i] = acc[i] otherwise (S19-R092: the MoE block has no residual), with
+// acc = sum over slots s of wts[s] * down[s][i] in slot order (the first term without an add, as moe_forward_routed_with),
+// then, when shared != 0, + sigmoid(sg[0]) * sh[i] (S19-R017, S04-R040). x1 is not read when residual == 0.
 
 struct Params {
     n: u32,
     k: u32,
     has_sh: u32,
-    _p: u32,
+    residual: u32,
 }
 
 @group(0) @binding(0) var<storage, read> x1: array<f32>;
@@ -34,5 +35,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (p.has_sh != 0u) {
         acc = acc + sh[i] * (1.0 / (1.0 + exp(-sg[0])));
     }
-    out[i] = x1[i] + acc;
+    if (p.residual != 0u) {
+        out[i] = x1[i] + acc;
+    } else {
+        out[i] = acc;
+    }
 }

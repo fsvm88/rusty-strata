@@ -667,7 +667,43 @@ impl<'g> Ops<'g> {
         k: u32,
         shared: bool,
     ) -> Step {
-        let p = self.gpu.uniform(&[n, k, u32::from(shared), 0]);
+        self.combine_flag(1, x1, down, wts, sh, sg, out, n, k, shared)
+    }
+
+    /// The MoE sum without a residual (S19-R092): as [`Ops::combine`] with `out = sum_s wts[s] * down[s]` (slot order),
+    /// plus `sigmoid(sg[0]) * sh` when `shared`. `x1` is not read, so it is not an argument.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn moe_sum(
+        &self,
+        down: &wgpu::Buffer,
+        wts: &wgpu::Buffer,
+        sh: &wgpu::Buffer,
+        sg: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        n: u32,
+        k: u32,
+        shared: bool,
+    ) -> Step {
+        // binding 0 (x1) is declared by the shader; with residual = 0 it is never read, so `down` stands in for it
+        self.combine_flag(0, down, down, wts, sh, sg, out, n, k, shared)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn combine_flag(
+        &self,
+        residual: u32,
+        x1: &wgpu::Buffer,
+        down: &wgpu::Buffer,
+        wts: &wgpu::Buffer,
+        sh: &wgpu::Buffer,
+        sg: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        n: u32,
+        k: u32,
+        shared: bool,
+    ) -> Step {
+        let p = self.gpu.uniform(&[n, k, u32::from(shared), residual]);
         Step::new(
             self.gpu,
             &self.combine,

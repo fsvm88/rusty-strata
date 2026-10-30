@@ -124,7 +124,7 @@ pub struct MoeLayerWeights<'a> {
 }
 
 /// Checks `n` matrices of `rows` x `cols` of `kind` (raw GGUF bytes, consecutive, as an expert stack).
-fn check_kind(
+pub(crate) fn check_kind(
     name: &str,
     data: &[u8],
     rows: usize,
