@@ -1419,12 +1419,18 @@ fn serve(
     let draft_len = lookup_draft
         .or_else(|| cfg.and_then(|c| c.model.lookup_draft).map(|n| n as usize))
         .unwrap_or(if mtp.is_some() { DEFAULT_MTP_DRAFT } else { 0 });
+    // the acceptance rule of sampled drafts: config `speculation.accept` (spec S13-R011), exact by default
+    let accept = match cfg.and_then(|c| c.speculation.accept.as_deref()) {
+        Some("probabilistic") => strata_engine::speculate::DraftAccept::Prob,
+        _ => strata_engine::speculate::DraftAccept::Exact,
+    };
     let mut engine = strata_server::cpu::CpuEngine::open_lazy(path, &name, context)?
         .with_before_load(hook)
         .with_kv(kv)
         .with_prefill(prefill)
         .with_speculation(draft_len)
-        .with_gumbel(gumbel);
+        .with_gumbel(gumbel)
+        .with_accept(accept);
     if let Some(p) = &mtp {
         engine = engine
             .with_mtp(p)

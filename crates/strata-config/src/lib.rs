@@ -256,6 +256,14 @@ pub struct ReasoningCfg {
     pub effort_position: Option<String>,
 }
 
+/// `[speculation]` (spec S13-R011). Config file only.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpeculationCfg {
+    /// `exact` (default, spec S06-R002) or `probabilistic` (spec S06-R021, point-mass drafts only).
+    pub accept: Option<String>,
+}
+
 /// `[lifecycle]`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -291,6 +299,9 @@ pub struct Config {
     /// `[lifecycle]`.
     #[serde(default)]
     pub lifecycle: LifecycleCfg,
+    /// `[speculation]` (spec S13-R011).
+    #[serde(default)]
+    pub speculation: SpeculationCfg,
 }
 
 impl Config {

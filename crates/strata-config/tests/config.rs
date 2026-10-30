@@ -577,3 +577,44 @@ fn model_mtp_is_a_text_key_for_the_draft_file() {
     let c = strata_config::Config::from_toml("").unwrap();
     assert_eq!(c.model.mtp, None, "no draft file by default");
 }
+
+// covers S13-R011
+#[test]
+fn speculation_accept_defaults_to_unset_and_takes_exact_or_probabilistic() {
+    let d = strata_config::Config::from_toml("").unwrap();
+    assert_eq!(d.speculation.accept, None, "unset means exact");
+    for v in ["exact", "probabilistic"] {
+        let c = strata_config::Config::from_toml(&format!("[speculation]\naccept = \"{v}\"\n"))
+            .unwrap();
+        assert_eq!(c.speculation.accept.as_deref(), Some(v));
+    }
+}
+
+// covers S13-R011
+#[test]
+fn speculation_accept_rejects_other_values_naming_the_key() {
+    let cases = [
+        "[speculation]\naccept = \"always\"\n",
+        "[speculation]\naccept = \"Exact\"\n",
+        "[speculation]\naccept = true\n",
+    ];
+    for text in cases {
+        let e = strata_config::Config::from_toml(text)
+            .expect_err(text)
+            .to_string();
+        assert!(e.contains("speculation.accept"), "{text:?}: {e}");
+        assert!(e.contains("exact, probabilistic"), "{text:?}: {e}");
+    }
+}
+
+// covers S13-R011
+#[test]
+fn speculation_accept_is_not_in_the_settings_view() {
+    let (_d, p) = file("[speculation]\naccept = \"probabilistic\"\n");
+    let f = ConfigFile::open(&p).unwrap();
+    let keys = f.view()["keys"].as_array().unwrap().clone();
+    assert!(
+        keys.iter().all(|e| e["key"] != "speculation.accept"),
+        "config-file only"
+    );
+}

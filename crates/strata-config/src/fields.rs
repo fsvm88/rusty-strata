@@ -135,6 +135,10 @@ pub(crate) static FIELDS: &[Field] = &[
     f("model.mtp", Kind::Text),
     f("model.prefill", Kind::Prefill),
     f("model.threads", Kind::Int(1, Some(256))),
+    f(
+        "speculation.accept",
+        Kind::Enum(&["exact", "probabilistic"]),
+    ),
     f("server.host", Kind::Text),
     f("server.slot_save_path", Kind::Text),
     f("server.port", Kind::Int(1, Some(65535))),

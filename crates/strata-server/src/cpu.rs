@@ -375,6 +375,8 @@ pub struct CpuEngine {
     pub last_mtp: std::sync::Mutex<Option<MtpStats>>,
     /// Draw sampled tokens by Gumbel-max (spec S05-R010); greedy decoding ignores it.
     gumbel: bool,
+    /// How sampled drafts are accepted (spec S06-R021, config `speculation.accept`, S13-R011); `Exact` by default.
+    accept: strata_engine::speculate::DraftAccept,
     /// Prompt tokens per prefill pass (spec S09-R002).
     prefill_chunk: usize,
     /// Test seam run before each prefill pass (spec S09-R004/R006); `None` in production.
@@ -433,6 +435,7 @@ impl CpuEngine {
             mtp: None,
             last_mtp: std::sync::Mutex::new(None),
             gumbel: false,
+            accept: strata_engine::speculate::DraftAccept::Exact,
             prefill_chunk: DEFAULT_PREFILL_CHUNK,
             prefill_probe: None,
             last_reused: std::sync::atomic::AtomicUsize::new(0),
@@ -523,6 +526,14 @@ impl CpuEngine {
     #[must_use]
     pub fn with_gumbel(mut self, on: bool) -> Self {
         self.gumbel = on;
+        self
+    }
+
+    /// Sets how sampled drafts are accepted for every request (spec S06-R021, S13-R011). `Exact` (the default) is spec
+    /// S06-R002; `Prob` keeps the same output distribution but a seed no longer gives the exact-mode text.
+    #[must_use]
+    pub fn with_accept(mut self, accept: strata_engine::speculate::DraftAccept) -> Self {
+        self.accept = accept;
         self
     }
 
@@ -805,7 +816,7 @@ impl Engine for CpuEngine {
             stop: &self.stop,
             max_new: req.max_new,
             max_draft: self.spec_draft,
-            accept: strata_engine::speculate::DraftAccept::Exact,
+            accept: self.accept,
         };
         // MTP when configured (S06-R016), else prompt lookup, the default drafter (S06-R030); `spec_draft` 0 means
         // plain decoding
