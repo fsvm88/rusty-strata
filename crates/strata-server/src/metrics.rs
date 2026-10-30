@@ -73,6 +73,21 @@ struct Record {
     finished_at: u64,
 }
 
+/// What a finished request adds to the totals beyond tokens and drafts (spec S15-R023, S15-R024).
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Extras {
+    /// Prompt tokens the engine's prefix cache served (its cache report).
+    pub reused: usize,
+    /// Calls delivered to the client, rescued ones included.
+    pub tool_calls: usize,
+    /// Calls rescued from the reasoning (S12d-R014).
+    pub rescued: usize,
+    /// Declared calls kept as reasoning text (S12d-R014 d).
+    pub refused: usize,
+    /// The request forced a call with `tool_choice`.
+    pub forced: bool,
+}
+
 #[derive(Default)]
 struct Totals {
     requests: u64,
@@ -84,6 +99,16 @@ struct Totals {
     draft_tokens: u64,
     /// Draft tokens kept by the decode loop.
     accepted_tokens: u64,
+    /// Prompt tokens served from the prefix cache.
+    reused: u64,
+    /// Calls delivered to clients.
+    tool_calls: u64,
+    /// Calls rescued from the reasoning.
+    tool_calls_from_reasoning: u64,
+    /// Declared calls kept as reasoning text.
+    tool_calls_refused: u64,
+    /// Requests that forced a call with `tool_choice`.
+    forced_tool_choice: u64,
 }
 
 #[derive(Default)]
@@ -200,6 +225,21 @@ impl Metrics {
         }
     }
 
+    /// Cache, tool-call and forcing counts of request `id` (spec S15-R023, S15-R024); call before [`Metrics::end`].
+    pub fn extras(&self, id: u64, e: Extras) {
+        let mut i = self.lock();
+        let t = &mut i.totals;
+        t.reused += e.reused as u64;
+        t.tool_calls += e.tool_calls as u64;
+        t.tool_calls_from_reasoning += e.rescued as u64;
+        t.tool_calls_refused += e.refused as u64;
+        t.forced_tool_choice += u64::from(e.forced);
+        if e.tool_calls > 0 || e.forced {
+            tracing::info!(target: "strata::request", request_id = id, tool_calls = e.tool_calls,
+                rescued = e.rescued, refused = e.refused, forced = e.forced, "tool calls");
+        }
+    }
+
     /// The request ended.
     pub fn end(&self, id: u64, finish: &str, completion_tokens: usize, outcome: Outcome) {
         let mut i = self.lock();
@@ -298,8 +338,10 @@ impl Metrics {
         json!({
             "engine": {"model": self.model, "max_context": self.max_context},
             "live": Self::live(&i),
-            "totals": {"requests": i.totals.requests, "prompt_tokens": i.totals.prompt_tokens, "output_tokens": i.totals.output_tokens, "reused": 0,
-                       "prompt_ms": i.totals.prompt_ms.round(), "decode_ms": i.totals.decode_ms.round(), "drafts_offered": 0, "drafts_accepted": 0},
+            "totals": {"requests": i.totals.requests, "prompt_tokens": i.totals.prompt_tokens, "output_tokens": i.totals.output_tokens, "reused": i.totals.reused,
+                       "prompt_ms": i.totals.prompt_ms.round(), "decode_ms": i.totals.decode_ms.round(), "drafts_offered": i.totals.draft_tokens, "drafts_accepted": i.totals.accepted_tokens,
+                       "tool_calls": i.totals.tool_calls, "tool_calls_from_reasoning": i.totals.tool_calls_from_reasoning,
+                       "tool_calls_refused": i.totals.tool_calls_refused, "forced_tool_choice": i.totals.forced_tool_choice},
             "requests": reqs,
         })
     }
@@ -390,7 +432,7 @@ impl Metrics {
             "vllm:prefix_cache_hits_total",
             "counter",
             "Prompt tokens the prompt cache already held.",
-            "0".into(),
+            i.totals.reused.to_string(),
         );
         metric(
             "vllm:spec_decode_num_draft_tokens_total",
@@ -464,6 +506,30 @@ impl Metrics {
             "counter",
             format!("{:.3}", i.totals.decode_ms / 1000.0),
         );
+        for (name, help, v) in [
+            (
+                "totals_tool_calls_total",
+                "Tool calls delivered to clients (totals.tool_calls).",
+                i.totals.tool_calls,
+            ),
+            (
+                "totals_tool_calls_from_reasoning_total",
+                "Tool calls rescued from the reasoning (totals.tool_calls_from_reasoning).",
+                i.totals.tool_calls_from_reasoning,
+            ),
+            (
+                "totals_tool_calls_refused_total",
+                "Declared calls kept as reasoning text (totals.tool_calls_refused).",
+                i.totals.tool_calls_refused,
+            ),
+            (
+                "totals_forced_tool_choice_total",
+                "Requests that forced a call with tool_choice (totals.forced_tool_choice).",
+                i.totals.forced_tool_choice,
+            ),
+        ] {
+            gauge(&mut out, name, help, "counter", v.to_string());
+        }
         out
     }
 }

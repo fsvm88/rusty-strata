@@ -1,6 +1,6 @@
 # S15: Metrics, monitoring, logs
 
-Status: **drafted**. Crate target: `strata-server` (metrics) + `strata-engine` (counters).
+Status: **partly implemented** (drafted; counters S15-R023/R024 added). Open items are listed under "Implementation status". Crate target: `strata-server` (metrics) + `strata-engine` (counters).
 
 ## Sources studied
 `serve/prometheus.py` (all 160 lines), `GET /metrics` & `/status` handlers in `server.py` (L4248-L4309), `serve/telemetry.py` (363 lines, listed only), `serve/test_prometheus.py` (6), `test_monitor.py` (10), `test_request_accounting.py` (7).
@@ -19,8 +19,19 @@ Golden Prometheus output with fixed metrics (parse with a Prometheus text parser
 ## Open questions
 O1 `telemetry.py` (what else is collected; any remote reporting? must confirm there is **no phone-home** and keep it that way). O2 The monitor TUI contents (S14).
 
-## Implementation status
+## Implementation status (updated)
+Open counters and why (the honest list; each is a gap, not a claim):
+- `vllm:num_preemptions_total` stays 0: Strata does not preempt requests (by design, not a gap).
+- `live.waiting` stays 0 in JSON: the FIFO has one waiting count (`queued`); nothing separates "waiting" from "queued".
+- R002 `strata:` families not emitted: `live_tok_s`, `live_prefill_tok_s_mean`, `live_prompt_read`, `live_slots{state}`, `last_hit_rate`, `last_decode_tok_s` (gauges, not counters; the JSON values exist in `live`).
+- R005 hardware gauges in Prometheus (`strata:gpu_*`, `cpu`, `ram_*`): not done; the JSON `hardware` section is.
+- R004 across engine restarts: not measured (no restart in the counters' lifetime is tested).
+- Tool-call counters do not count rescues under `tool_call_recovery`: the reasoning rescue is off there (S12d-R014 a), so nothing is rescued to count.
+Done: R023, R024 (tool-call counters; cache and draft totals were constant 0 in JSON).
+Earlier status:
 `strata-server::metrics`: JSON `/metrics`, Prometheus text on `Accept: text/plain`/`?format=prometheus`, `/status`, plus `/props` and `/slots` (S12). Implemented: R001 (without `hardware`, which is omitted rather than faked), R002 (vLLM names, histograms, `strata:` families for what exists), R003, R004. Not yet: R005 hardware telemetry, R006 structured logging. R007 is partly done (see its bullet; `/api/requests` added). Additional requirement ids for the pieces implemented here:
 - **S15-R020 `/props`:** `{default_generation_settings:{n_ctx, params:{temperature,top_p,top_k,min_p,seed,repeat_penalty,presence_penalty,frequency_penalty,repeat_last_n}, n_predict}, total_slots, model_alias, chat_template, chat_template_caps, modalities:{vision:false}, models_autoload:false, is_sleeping:false, model_path?, build_info}`; authorized; `?model=` other than the served model (or an alias) -> 404.
 - **S15-R021 `/slots`:** `[{id:0, n_ctx, is_processing, n_prompt_tokens}]` where `n_prompt_tokens` is the last request's prompt length (kept after it ends).
 - **S15-R022 Live state:** `live.state` is `idle|reading|generating` and `running`/`queued` count requests in flight and waiting for the FIFO; `/metrics` shows the last 12 requests (`requests=all` keeps the retained ring of 100) with `{id, path, state, prompt_tokens, output_tokens, finish, ttft_ms, decode_ms, wallclock_s}`.
+- **S15-R023 Tool-call counters (totals):** a finished request adds to `totals.tool_calls` the calls it delivered to the client on any API, streamed or not (rescued calls included); to `totals.tool_calls_from_reasoning` the calls rescued from the reasoning (S12d-R014); to `totals.tool_calls_refused` the declared, well-formed calls found inside the reasoning that stayed reasoning text (S12d-R014 d: followed by text, or the turn was cut); to `totals.forced_tool_choice` 1 when the request forced a call (S12d-R007: a named function, `required`, `any`). Prometheus, all `model_name`-labelled counters: `strata:totals_tool_calls_total`, `strata:totals_tool_calls_from_reasoning_total`, `strata:totals_tool_calls_refused_total`, `strata:totals_forced_tool_choice_total` (the `strata:totals_<key>` naming of R002). Counted once per request as R004 requires; on an errored or silent request the calls already delivered are counted, the reasoning calls not yet settled are not. Upstream keeps only `tool_calls_from_reasoning` (`serve/server.py` `self.totals`); the other three are Strata's.
+- **S15-R024 Cache and draft totals:** `totals.reused` is the sum of the engine's cache report (`cached_tokens`, the prompt tokens served from the prefix cache, S10-R002); `totals.drafts_offered` and `totals.drafts_accepted` are the MTP draft counts (S06-R016). Before this requirement the JSON totals reported `reused`, `drafts_offered` and `drafts_accepted` as constant 0 although the Prometheus lines for drafts were real. Prometheus `vllm:prefix_cache_hits_total` is now `totals.reused` (it was constant 0). An errored request counts 0 reused tokens (its cache report is not kept on that path).

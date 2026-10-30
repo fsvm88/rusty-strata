@@ -59,6 +59,7 @@ fn app(script: &[&str]) -> Router {
 
 // covers S15-R001
 // covers S15-R004
+// covers S15-R024
 #[tokio::test(flavor = "multi_thread")]
 async fn json_metrics_count_each_finished_request_once() {
     let a = app(&["</think>one two three"]);
@@ -85,13 +86,11 @@ async fn json_metrics_count_each_finished_request_once() {
         ),
         (p, o)
     );
+    // the second prompt opens like the first, so the cache reports reused tokens (S15-R024); no drafts without MTP
+    assert!(t["reused"].as_u64().unwrap() > 0, "{t}");
     assert_eq!(
-        (
-            t["reused"].clone(),
-            t["drafts_offered"].clone(),
-            t["drafts_accepted"].clone()
-        ),
-        (json!(0), json!(0), json!(0))
+        (t["drafts_offered"].clone(), t["drafts_accepted"].clone()),
+        (json!(0), json!(0))
     );
     let reqs = m["requests"].as_array().unwrap();
     assert_eq!(reqs.len(), 2);
@@ -446,4 +445,119 @@ fn spec_decode_counters_add_up_the_drafts_of_finished_requests() {
             .any(|l| l == format!("vllm:spec_decode_num_accepted_tokens_total{lab} 6")),
         "{text}"
     );
+}
+
+const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+const REST: &str = "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+
+fn weather_tool() -> Value {
+    json!({"type": "function", "function": {"name": "get_weather", "description": "d", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}})
+}
+
+async fn totals(a: &Router) -> Value {
+    let (_, b, _) = get(a, "/metrics", &[]).await;
+    serde_json::from_str::<Value>(&b).unwrap()["totals"].clone()
+}
+
+// covers S15-R023
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_call_counters_follow_the_kind_of_each_request() {
+    let plain = format!("</think>{CALL}");
+    let rescued = format!("Let me check.\n{CALL}\n</think>Checking.");
+    let refused = format!("Let me check.\n{CALL} and I will guess.\n</think>It is sunny.");
+    let a = router(
+        Arc::new(MockEngine::new(&[
+            plain.as_str(),
+            rescued.as_str(),
+            refused.as_str(),
+            REST,
+        ])),
+        ServerConfig::default(),
+    );
+    let msgs = json!([{"role": "user", "content": "weather?"}]);
+    let free = json!({"messages": msgs, "tools": [weather_tool()]});
+    let forced = json!({"messages": msgs, "tools": [weather_tool()],
+        "tool_choice": {"type": "function", "function": {"name": "get_weather"}}});
+    // (tool_calls, from_reasoning, refused, forced_tool_choice) after each request
+    let steps = [
+        (free.clone(), json!([1, 0, 0, 0])),
+        (free.clone(), json!([2, 1, 0, 0])),
+        (free.clone(), json!([2, 1, 1, 0])),
+        (forced, json!([3, 1, 1, 1])),
+    ];
+    for (body, want) in steps {
+        let (st, b, _) = call(
+            &a,
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{b}");
+        let t = totals(&a).await;
+        let got = json!([
+            t["tool_calls"],
+            t["tool_calls_from_reasoning"],
+            t["tool_calls_refused"],
+            t["forced_tool_choice"]
+        ]);
+        assert_eq!(got, want, "{t}");
+    }
+    let (_, text, _) = get(&a, "/metrics", &[("accept", "text/plain")]).await;
+    let lab = r#"{model_name="mock-model"}"#;
+    for (name, v) in [
+        ("strata:totals_tool_calls_total", 3),
+        ("strata:totals_tool_calls_from_reasoning_total", 1),
+        ("strata:totals_tool_calls_refused_total", 1),
+        ("strata:totals_forced_tool_choice_total", 1),
+    ] {
+        assert!(
+            text.lines().any(|l| l == format!("{name}{lab} {v}")),
+            "{name}: {text}"
+        );
+    }
+}
+
+// covers S15-R023
+// covers S15-R024
+#[test]
+fn tool_and_cache_counters_reach_json_and_prometheus() {
+    use strata_server::metrics::{Extras, Metrics, Outcome};
+    let m = Metrics::new("mock-model", 1024);
+    let id = m.begin("/v1/chat/completions", 10);
+    m.drafts(id, 5, 2);
+    m.extras(
+        id,
+        Extras {
+            reused: 4,
+            tool_calls: 2,
+            rescued: 1,
+            refused: 3,
+            forced: true,
+        },
+    );
+    m.end(id, "tool_calls", 3, Outcome::Completed);
+    let t = m.json(false)["totals"].clone();
+    assert_eq!(
+        json!([
+            t["reused"],
+            t["drafts_offered"],
+            t["drafts_accepted"],
+            t["tool_calls"],
+            t["tool_calls_from_reasoning"],
+            t["tool_calls_refused"],
+            t["forced_tool_choice"]
+        ]),
+        json!([4, 5, 2, 2, 1, 3, 1])
+    );
+    let text = m.prometheus();
+    let lab = r#"{model_name="mock-model"}"#;
+    for line in [
+        format!("vllm:prefix_cache_hits_total{lab} 4"),
+        format!("strata:totals_tool_calls_refused_total{lab} 3"),
+        format!("strata:totals_forced_tool_choice_total{lab} 1"),
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}: {text}");
+    }
 }

@@ -500,6 +500,10 @@ pub struct ReasonCalls {
     code: Code,
     /// a reasoning run is open: no answer text has arrived since it started
     open: bool,
+    /// declared calls delivered from the reasoning (S15-R023)
+    pub rescued: usize,
+    /// declared, well-formed calls kept as reasoning text: followed by text, or the turn was cut (S15-R023)
+    pub refused: usize,
 }
 
 impl ReasonCalls {
@@ -514,6 +518,8 @@ impl ReasonCalls {
             pending: Vec::new(),
             code: Code::new(),
             open: false,
+            rescued: 0,
+            refused: 0,
         }
     }
 
@@ -662,9 +668,14 @@ impl ReasonCalls {
         for (raw, call) in std::mem::take(&mut self.pending) {
             match call {
                 Some((name, arguments)) if deliver => {
+                    self.rescued += 1;
                     out.push(ReasonEvent::Call { name, arguments })
                 }
-                _ => self.say(out, raw),
+                Some(_) => {
+                    self.refused += 1;
+                    self.say(out, raw)
+                }
+                None => self.say(out, raw),
             }
         }
     }

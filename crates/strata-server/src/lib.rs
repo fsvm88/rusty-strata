@@ -533,6 +533,7 @@ fn spawn_generation(
             prefill: p.prefill.clone(),
         };
         let mut calls = 0usize;
+        let forced = p.force.is_some();
         let send = |o: Out| {
             if tx.blocking_send(o).is_err() {
                 cancel.store(true, Ordering::Relaxed); // the client went away
@@ -639,6 +640,16 @@ fn spawn_generation(
                 "the engine was silent for {:.0} s; the request was ended",
                 silence.map_or(0.0, |d| d.as_secs_f64())
             );
+            metrics.extras(
+                mid,
+                metrics::Extras {
+                    tool_calls: calls,
+                    rescued: reason.rescued,
+                    refused: reason.refused,
+                    forced,
+                    ..Default::default()
+                },
+            );
             metrics.end(mid, "error", 0, metrics::Outcome::Error);
             let _ = tx.blocking_send(Out::Failed(m));
             return;
@@ -689,6 +700,16 @@ fn spawn_generation(
                     metrics::Outcome::Completed
                 };
                 metrics.drafts(mid, stats.draft_proposed, stats.draft_accepted);
+                metrics.extras(
+                    mid,
+                    metrics::Extras {
+                        reused: stats.cached_tokens,
+                        tool_calls: calls,
+                        rescued: reason.rescued,
+                        refused: reason.refused,
+                        forced,
+                    },
+                );
                 metrics.end(mid, finish, stats.completion_tokens, outcome);
                 let _ = tx.blocking_send(Out::Done {
                     finish,
@@ -699,6 +720,16 @@ fn spawn_generation(
                 });
             }
             Err(e) => {
+                metrics.extras(
+                    mid,
+                    metrics::Extras {
+                        tool_calls: calls,
+                        rescued: reason.rescued,
+                        refused: reason.refused,
+                        forced,
+                        ..Default::default()
+                    },
+                );
                 metrics.end(mid, "error", 0, metrics::Outcome::Error);
                 let _ = tx.blocking_send(Out::Failed(e.to_string()));
             }

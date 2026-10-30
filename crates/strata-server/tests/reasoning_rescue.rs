@@ -435,3 +435,16 @@ async fn responses_stream_completes_the_reasoning_item_before_a_rescued_call() {
         "the raw tags never reach the client"
     );
 }
+
+// covers S15-R023
+#[test]
+fn rescued_and_refused_calls_are_counted() {
+    let mut rc = ReasonCalls::new(schemas()).with_recovery(false);
+    rc.push(&format!("Let me check.\n{CALL}\n"));
+    rc.answer_started();
+    assert_eq!((rc.rescued, rc.refused), (1, 0));
+    let mut rc = ReasonCalls::new(schemas()).with_recovery(false);
+    rc.push(&format!("{CALL} and I will guess.\n"));
+    rc.answer_started();
+    assert_eq!((rc.rescued, rc.refused), (0, 1));
+}
