@@ -406,6 +406,168 @@ async fn stream_length_ends_incomplete() {
     assert_eq!(evs.last().unwrap()["type"], "response.incomplete");
 }
 
+const WEATHER_TOOL: &str = r#"{"type": "function", "name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}"#;
+
+fn type_of(evs: &[Value], kind: &str) -> Vec<Value> {
+    evs.iter().filter(|e| e["type"] == kind).cloned().collect()
+}
+
+fn pieces(evs: &[Value]) -> String {
+    evs.iter()
+        .filter(|e| e["type"] == "response.function_call_arguments.delta")
+        .map(|e| e["delta"].as_str().unwrap())
+        .collect()
+}
+
+// covers S12d-R013
+// covers S12c-R005
+#[tokio::test(flavor = "multi_thread")]
+async fn streamed_function_call_arguments_are_deltas() {
+    let e = Arc::new(MockEngine::new(&[&format!(
+        "</think>\n\nChecking.\n{CALL}"
+    )]));
+    let req = json!({"input": "weather?", "stream": true, "tools": [serde_json::from_str::<Value>(WEATHER_TOOL).unwrap()]});
+    let (st, body) = post(&app(e), &req).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let evs = events(&body);
+    let added_at = evs
+        .iter()
+        .position(|e| {
+            e["type"] == "response.output_item.added" && e["item"]["type"] == "function_call"
+        })
+        .unwrap();
+    let added = &evs[added_at]["item"];
+    assert_eq!(
+        (
+            added["name"].clone(),
+            added["arguments"].clone(),
+            added["status"].clone()
+        ),
+        (json!("get_weather"), json!(""), json!("in_progress"))
+    );
+    let call_id = added["call_id"].as_str().unwrap().to_owned();
+    assert!(call_id.starts_with("call_"));
+    let deltas = type_of(&evs, "response.function_call_arguments.delta");
+    assert!(deltas.len() >= 2, "{deltas:?}");
+    let args = pieces(&evs);
+    assert_eq!(args, r#"{"city": "Paris"}"#);
+    // added, then the pieces, then the done events
+    let first = evs
+        .iter()
+        .position(|e| e["type"] == "response.function_call_arguments.delta")
+        .unwrap();
+    let done_at = evs
+        .iter()
+        .position(|e| e["type"] == "response.function_call_arguments.done")
+        .unwrap();
+    assert!(added_at < first && first < done_at);
+    assert_eq!(evs[done_at]["arguments"], args);
+    let item_done = evs
+        .iter()
+        .find(|e| e["type"] == "response.output_item.done" && e["item"]["type"] == "function_call")
+        .unwrap();
+    assert_eq!(
+        (
+            item_done["item"]["arguments"].clone(),
+            item_done["item"]["call_id"].clone(),
+            item_done["item"]["status"].clone()
+        ),
+        (json!(args), json!(call_id), json!("completed"))
+    );
+    // the completed response carries the same call, as the non-stream body does
+    let last = &evs.last().unwrap()["response"]["output"];
+    let call = last
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "function_call")
+        .unwrap();
+    assert_eq!(
+        (call["arguments"].clone(), call["call_id"].clone()),
+        (json!(args), json!(call_id))
+    );
+}
+
+// covers S12d-R013
+// covers S12c-R007
+#[tokio::test(flavor = "multi_thread")]
+async fn streamed_custom_input_is_sent_whole_and_namespaces_stay() {
+    // a custom tool's input is raw text: it is not streamed as JSON pieces (S12d-R013 c)
+    let call = "<tool_call>\n<function=apply_patch>\n<parameter=input>\n*** Begin Patch\n</parameter>\n</function>\n</tool_call>";
+    let e = Arc::new(MockEngine::new(&[&format!("</think>\n\n{call}")]));
+    let req = json!({"input": "x", "stream": true, "tools": [{"type": "custom", "name": "apply_patch", "description": "patch"}]});
+    let (_, body) = post(&app(e), &req).await;
+    let evs = events(&body);
+    assert!(pieces(&evs).is_empty(), "{evs:?}");
+    let input = type_of(&evs, "response.custom_tool_call_input.delta");
+    assert_eq!(input.len(), 1);
+    assert_eq!(input[0]["delta"], "*** Begin Patch");
+
+    // a namespaced function tool keeps its namespace on the streamed item (S12c-R005)
+    let call = "<tool_call>\n<function=mcp__srv.ping>\n</function>\n</tool_call>";
+    let e = Arc::new(MockEngine::new(&[&format!("</think>\n\n{call}")]));
+    let req = json!({"input": "x", "stream": true, "tools": [{"type": "namespace", "name": "mcp__srv", "tools": [{"type": "function", "name": "ping"}]}]});
+    let (_, body) = post(&app(e), &req).await;
+    let evs = events(&body);
+    let added = evs
+        .iter()
+        .find(|e| e["type"] == "response.output_item.added" && e["item"]["type"] == "function_call")
+        .unwrap();
+    assert_eq!(added["item"]["name"], "ping");
+    assert_eq!(added["item"]["namespace"], "mcp__srv");
+    // streamed: "{" at the start and "}" at the close (one-shot would send a single "{}" delta)
+    assert_eq!(pieces(&evs), "{}");
+    assert_eq!(
+        type_of(&evs, "response.function_call_arguments.delta").len(),
+        2
+    );
+}
+
+// covers S12d-R013
+// covers S12d-R012
+#[tokio::test(flavor = "multi_thread")]
+async fn streamed_call_cut_by_the_limit_is_incomplete_with_its_arguments() {
+    let long = "Paris is ".repeat(40);
+    let script = format!(
+        "</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\n{long}\n</parameter>\n</function>\n</tool_call>"
+    );
+    let e = Arc::new(MockEngine::new(&[script.as_str()]));
+    let req = json!({"input": "weather?", "stream": true, "max_output_tokens": 90,"tools": [serde_json::from_str::<Value>(WEATHER_TOOL).unwrap()]});
+    let (_, body) = post(&app(e), &req).await;
+    let evs = events(&body);
+    assert_eq!(evs.last().unwrap()["type"], "response.incomplete");
+    let args = pieces(&evs);
+    let parsed: Value = serde_json::from_str(&args).expect("the pieces are JSON");
+    let city = parsed["city"].as_str().expect("a string city");
+    assert!(!city.is_empty() && long.starts_with(city), "{city:?}");
+    let done = type_of(&evs, "response.output_item.done");
+    let call = done
+        .iter()
+        .find(|e| e["item"]["type"] == "function_call")
+        .unwrap();
+    assert_eq!(call["item"]["arguments"], json!(args));
+    // a delivered call ends `completed` even when the response is `incomplete` (spec S12d-R013 e)
+    assert_eq!(call["item"]["status"], "completed");
+}
+
+// covers S12d-R013
+#[tokio::test(flavor = "multi_thread")]
+async fn streaming_under_recovery_sends_the_arguments_whole() {
+    let cfg = strata_server::ServerConfig {
+        tool_call_recovery: true,
+        ..Default::default()
+    };
+    let e = Arc::new(MockEngine::new(&[&format!("</think>\n\n{CALL}")]));
+    let req = json!({"input": "weather?", "stream": true, "tools": [serde_json::from_str::<Value>(WEATHER_TOOL).unwrap()]});
+    let (_, body) = post(&router(e, cfg), &req).await;
+    let evs = events(&body);
+    assert_eq!(
+        type_of(&evs, "response.function_call_arguments.delta").len(),
+        1
+    );
+    assert_eq!(pieces(&evs), r#"{"city": "Paris"}"#);
+}
+
 // covers S12c-R012
 // covers S12e-R012
 #[tokio::test(flavor = "multi_thread")]

@@ -460,7 +460,7 @@ fn keep_alive() -> KeepAlive {
 }
 
 /// How the tool parser reads a generation: `recover` is the config's `tool_call_recovery`; `stream` sends a call while
-/// it is written (spec S12d-R012), for the OpenAI Chat streaming path only.
+/// it is written (spec S12d-R012, R013): on the streaming paths only, never on a non-stream body.
 #[derive(Clone, Copy)]
 struct CallReading {
     recover: bool,
@@ -945,7 +945,8 @@ async fn messages(
         s.config.engine_silence,
         CallReading {
             recover: s.config.tool_call_recovery,
-            stream: false,
+            // Anthropic has no buffered structured-output path, so the request's `stream` is the whole gate (R013)
+            stream,
         },
     );
     let state = s.clone();
@@ -1196,7 +1197,8 @@ async fn responses(
         s.config.engine_silence,
         CallReading {
             recover: s.config.tool_call_recovery,
-            stream: false,
+            // the buffered structured-output replay (S12e-R012) stays one-shot (R013)
+            stream: stream && format.is_none(),
         },
     );
     let state = s.clone();

@@ -36,7 +36,7 @@ Status column is the spec's own status line. Coverage is what `cargo run -q -p x
 | [S12a](specs/S12a-openai-chat.md) | OpenAI Chat Completions | implemented for the text subset |
 | [S12b](specs/S12b-anthropic-messages.md) | Anthropic Messages (+ count_tokens) | implemented for text, thinking, tool use; images and forced `tool_choice` not done |
 | [S12c](specs/S12c-responses.md) | OpenAI Responses (Codex subset) | implemented, stateless |
-| [S12d](specs/S12d-tool-calls.md) | Tool calls (parser, OpenAI wire shape) | implemented for the basic path; forced `tool_choice`; OpenAI Chat streamed arguments (R012); streamed arguments on Anthropic/Responses not done |
+| [S12d](specs/S12d-tool-calls.md) | Tool calls (parser, OpenAI wire shape) | implemented for the basic path; forced `tool_choice`; streamed arguments on OpenAI Chat (R012), Anthropic Messages and Responses (R013); custom-tool input not streamed; no real-model stream measured |
 | [S12e](specs/S12e-structured-output.md) | Structured output (`response_format`) | implemented; mock-tested plus one real-model smoke run |
 | [S12f](specs/S12f-slots.md) | Slot save/restore | implemented; real-model verified |
 | [S12h](specs/S12h-security.md) | Host/Origin/CORS protection | implemented |
@@ -115,7 +115,7 @@ Outside `ai-docs/` but part of the evidence chain:
 - S06 speculation: prompt lookup (default off) implemented. MTP draft layer implemented and output-identical to plain greedy decoding on the real pack, but **not faster**: measured 3x slower on prose (26% accepted) and 6-22% slower on code (100% accepted) on the server. Draft-vocabulary subset (Part B) not implemented; its gate was not met.
 - S08 expert placement: profile file and planner tested; not wired into any engine. S07 residency and expert cache are not in the engine.
 - S10 prefix cache: LRU snapshots in `CpuEngine` (6 snapshots / 1 GiB per loaded model).
-- S12 server: S12g (MCP hub) deliberately not written (ADR 0006); forced `tool_choice`, streamed tool arguments and Anthropic images not done.
+- S12 server: S12g (MCP hub) deliberately not written (ADR 0006); forced `tool_choice` and streamed tool arguments (R012, R013) are done, Anthropic images are not.
 - S13 config: implemented; lazy load and idle unload implemented; VRAM reserve not done (no GPU backend).
 - S14 CLI: connect for apps omp / pi / Hermes / OpenClaw not done (their config formats are unknown: the upstream checkout lacks that code).
 - S17 multi-arch: shared blocks passes 1-2 done; attention and linear arms still open.

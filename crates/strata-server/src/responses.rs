@@ -660,6 +660,8 @@ pub struct Assembler {
     open: Option<usize>,
     names: Names,
     encrypted: bool,
+    /// a function call is open and its arguments are being sent as pieces (spec S12d-R013 b)
+    streamed: bool,
 }
 
 fn new_id(prefix: &str, n: u64) -> String {
@@ -691,7 +693,29 @@ impl Assembler {
             open: None,
             names: p.names.clone(),
             encrypted: p.encrypted,
+            streamed: false,
         }
+    }
+
+    /// The request's name for a call of `name`: namespace, short name and kind (`function` or `custom`).
+    fn resolve(&self, name: String) -> (Option<String>, String, String) {
+        self.names
+            .get(&name)
+            .cloned()
+            .unwrap_or((None, name, "function".into()))
+    }
+
+    /// The in-progress `custom_tool_call` or `function_call` item of a call (spec S12c-R005, R007).
+    fn call_item(&self, ns: Option<String>, short: String, kind: &str, call_id: String) -> Value {
+        let mut item = if kind == "custom" {
+            json!({"id": new_id("ctc", self.seq), "type": "custom_tool_call", "status": "in_progress", "call_id": call_id, "name": short, "input": ""})
+        } else {
+            json!({"id": new_id("fc", self.seq), "type": "function_call", "status": "in_progress", "call_id": call_id, "name": short, "arguments": ""})
+        };
+        if let Some(ns) = ns {
+            item["namespace"] = json!(ns);
+        }
+        item
     }
 
     fn event(&mut self, kind: &str, data: Value) -> Value {
@@ -825,21 +849,30 @@ impl Assembler {
                 }
                 self.append("message", "", &t, json!({"logprobs": []}), &mut out);
             }
+            // spec S12d-R013 b: a function call opens as it is written
+            Out::CallStart { name } => {
+                let (ns, short, kind) = self.resolve(name);
+                // a custom tool's input is raw text and is sent whole at its end (R013 c)
+                if kind != "custom" {
+                    self.close("completed", &mut out);
+                    let item = self.call_item(ns, short, &kind, call_id());
+                    self.open_item(item, &mut out);
+                    self.streamed = true;
+                }
+            }
+            Out::Args(text) => {
+                if self.streamed {
+                    self.append("function_call", "arguments", &text, json!({}), &mut out);
+                }
+            }
+            // the item carries the pieces already sent; its done events follow (spec S12d-R013 b)
+            Out::Call { .. } if std::mem::take(&mut self.streamed) => {
+                self.close("completed", &mut out);
+            }
             Out::Call { name, arguments } => {
                 self.close("completed", &mut out);
-                let (ns, short, kind) =
-                    self.names
-                        .get(&name)
-                        .cloned()
-                        .unwrap_or((None, name, "function".into()));
-                let mut item = if kind == "custom" {
-                    json!({"id": new_id("ctc", self.seq), "type": "custom_tool_call", "status": "in_progress", "call_id": call_id(), "name": short, "input": ""})
-                } else {
-                    json!({"id": new_id("fc", self.seq), "type": "function_call", "status": "in_progress", "call_id": call_id(), "name": short, "arguments": ""})
-                };
-                if let Some(ns) = ns {
-                    item["namespace"] = json!(ns);
-                }
+                let (ns, short, kind) = self.resolve(name);
+                let item = self.call_item(ns, short, &kind, call_id());
                 self.open_item(item, &mut out);
                 if kind == "custom" {
                     let input = arguments
@@ -878,8 +911,6 @@ impl Assembler {
                 out.push(self.event(kind, json!({"response": r})));
             }
             Out::Failed(m) => out.extend(self.fail("server_error", &m)),
-            // streamed calls are not enabled on this path (spec S12d-R012)
-            Out::CallStart { .. } | Out::Args(_) => {}
         }
         out
     }

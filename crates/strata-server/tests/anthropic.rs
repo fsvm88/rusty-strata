@@ -181,15 +181,11 @@ async fn tool_use_block_and_stop_reason() {
     );
     assert!(tu["id"].as_str().unwrap().starts_with("call_"));
     assert_eq!(v["stop_reason"], "tool_use");
-    // streamed: input arrives as one input_json_delta
+    // streamed: the input arrives as pieces whose concatenation is the same JSON (S12d-R013)
     b["stream"] = json!(true);
     let (_, body) = post(&app(e), "/v1/messages", &b, &[]).await;
     let ev = events(&body);
-    let delta = ev
-        .iter()
-        .find(|(_, v)| v["delta"]["type"] == "input_json_delta")
-        .unwrap();
-    assert_eq!(delta.1["delta"]["partial_json"], r#"{"city": "Paris"}"#);
+    assert_eq!(partial_json(&ev), r#"{"city": "Paris"}"#);
     assert_eq!(
         ev.iter()
             .filter(|(n, _)| n == "content_block_start")
@@ -197,6 +193,123 @@ async fn tool_use_block_and_stop_reason() {
         2
     );
     assert_eq!(ev[ev.len() - 2].1["delta"]["stop_reason"], "tool_use");
+}
+
+/// The `partial_json` pieces of a stream, concatenated.
+fn partial_json(ev: &[(String, Value)]) -> String {
+    ev.iter()
+        .filter(|(_, v)| v["delta"]["type"] == "input_json_delta")
+        .map(|(_, v)| v["delta"]["partial_json"].as_str().unwrap())
+        .collect()
+}
+
+fn weather_tools(b: &mut Value) {
+    b["tools"] = json!([{"name": "get_weather", "description": "d", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}]);
+}
+
+// covers S12d-R013
+// covers S12b-R004
+#[tokio::test(flavor = "multi_thread")]
+async fn streamed_tool_use_block_gets_its_input_as_pieces() {
+    let script = format!("</think>Checking.\n\n{CALL}");
+    let mut b = msg("weather in Paris?");
+    weather_tools(&mut b);
+    b["stream"] = json!(true);
+    let (_, body) = post(
+        &app(Arc::new(MockEngine::new(&[script.as_str()]))),
+        "/v1/messages",
+        &b,
+        &[],
+    )
+    .await;
+    let ev = events(&body);
+    let start = ev
+        .iter()
+        .position(|(n, v)| n == "content_block_start" && v["content_block"]["type"] == "tool_use")
+        .unwrap();
+    let block = &ev[start].1["content_block"];
+    assert_eq!(block["name"], "get_weather");
+    assert_eq!(block["input"], json!({}));
+    assert!(block["id"].as_str().unwrap().starts_with("call_"));
+    // the pieces come before the block's stop; no second block and no whole-input delta follows
+    let pieces: Vec<&(String, Value)> = ev[start + 1..]
+        .iter()
+        .take_while(|(n, _)| n == "content_block_delta")
+        .collect();
+    assert!(pieces.len() >= 2, "{pieces:?}");
+    assert_eq!(ev[start + 1 + pieces.len()].0, "content_block_stop");
+    assert_eq!(partial_json(&ev), r#"{"city": "Paris"}"#);
+    assert_eq!(ev[ev.len() - 2].1["delta"]["stop_reason"], "tool_use");
+    // the folded stream is the non-stream message (S12b-R001), ids aside
+    let plain = {
+        b["stream"] = json!(false);
+        let (_, body) = post(
+            &app(Arc::new(MockEngine::new(&[script.as_str()]))),
+            "/v1/messages",
+            &b,
+            &[],
+        )
+        .await;
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    // the ids are minted per request; everything else is the same
+    let folded = strata_server::anthropic::fold_message(&ev);
+    assert_eq!(folded["content"][0], plain["content"][0]);
+    assert_eq!(folded["content"][1]["name"], plain["content"][1]["name"]);
+    assert_eq!(folded["content"][1]["input"], plain["content"][1]["input"]);
+    assert_eq!(folded["content"].as_array().unwrap().len(), 2);
+    assert_eq!(folded["stop_reason"], plain["stop_reason"]);
+}
+
+// covers S12d-R013
+// covers S12d-R012
+#[tokio::test(flavor = "multi_thread")]
+async fn streamed_call_cut_by_the_limit_still_ends_as_a_call() {
+    let long = "Paris is ".repeat(40);
+    let script = format!(
+        "</think>\n<tool_call>\n<function=get_weather>\n<parameter=city>\n{long}\n</parameter>\n</function>\n</tool_call>"
+    );
+    let mut b = msg("weather in Paris?");
+    weather_tools(&mut b);
+    b["stream"] = json!(true);
+    // the mock is byte-level: the call starts about 42 bytes in, the value after its opener (about 60)
+    b["max_tokens"] = json!(90);
+    let (_, body) = post(
+        &app(Arc::new(MockEngine::new(&[script.as_str()]))),
+        "/v1/messages",
+        &b,
+        &[],
+    )
+    .await;
+    let ev = events(&body);
+    assert_eq!(ev[ev.len() - 2].1["delta"]["stop_reason"], "max_tokens");
+    let args: Value = serde_json::from_str(&partial_json(&ev)).expect("the pieces are JSON");
+    let city = args["city"].as_str().expect("a string city");
+    assert!(!city.is_empty() && long.starts_with(city), "{city:?}");
+    let folded = strata_server::anthropic::fold_message(&ev);
+    assert_eq!(folded["content"][0]["input"], args);
+}
+
+// covers S12d-R013
+#[tokio::test(flavor = "multi_thread")]
+async fn streaming_under_recovery_sends_the_input_whole() {
+    let script = format!("</think>{CALL}");
+    let cfg = strata_server::ServerConfig {
+        tool_call_recovery: true,
+        ..Default::default()
+    };
+    let a = strata_server::router(Arc::new(MockEngine::new(&[script.as_str()])), cfg);
+    let mut b = msg("weather in Paris?");
+    weather_tools(&mut b);
+    b["stream"] = json!(true);
+    let (_, body) = post(&a, "/v1/messages", &b, &[]).await;
+    let ev = events(&body);
+    let deltas = ev
+        .iter()
+        .filter(|(_, v)| v["delta"]["type"] == "input_json_delta")
+        .count();
+    assert_eq!(deltas, 1);
+    assert_eq!(partial_json(&ev), r#"{"city": "Paris"}"#);
 }
 
 // covers S12b-R005

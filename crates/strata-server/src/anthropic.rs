@@ -237,6 +237,8 @@ pub struct Encoder {
     prompt_tokens: usize,
     index: i64,
     open: Option<Open>,
+    /// a streamed call (spec S12d-R013 a) has its block open and its pieces are being sent
+    streamed: bool,
 }
 
 impl Encoder {
@@ -249,6 +251,7 @@ impl Encoder {
             prompt_tokens,
             index: -1,
             open: None,
+            streamed: false,
         }
     }
 
@@ -307,6 +310,26 @@ impl Encoder {
                 }
                 out.push(("content_block_delta".into(), json!({"type": "content_block_delta", "index": self.index, "delta": {"type": "text_delta", "text": t}})));
             }
+            Out::CallStart { name } => {
+                // spec S12d-R013 a: the block opens as the call starts; its input follows as pieces
+                self.open_block(
+                    Open::ToolUse,
+                    json!({"type": "tool_use", "id": call_id(), "name": name, "input": {}}),
+                    &mut out,
+                );
+                self.streamed = true;
+            }
+            Out::Args(text) => {
+                if self.streamed {
+                    out.push((
+                        "content_block_delta".into(),
+                        json!({"type": "content_block_delta", "index": self.index,
+                        "delta": {"type": "input_json_delta", "partial_json": text}}),
+                    ));
+                }
+            }
+            // the pieces carried the whole input (spec S12d-R013 a): the block only closes
+            Out::Call { .. } if std::mem::take(&mut self.streamed) => self.close(&mut out),
             Out::Call { name, arguments } => {
                 self.open_block(
                     Open::ToolUse,
@@ -345,8 +368,6 @@ impl Encoder {
                     json!({"type": "error", "error": {"type": "api_error", "message": m}}),
                 ));
             }
-            // streamed calls are not enabled on this path (spec S12d-R012)
-            Out::CallStart { .. } | Out::Args(_) => {}
         }
         out
     }

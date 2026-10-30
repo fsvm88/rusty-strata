@@ -46,3 +46,4 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - Bench (release, 429 MB synthetic qwen3moe): device 1116 us/token, CPU engine 3646 us/token; process VRAM sampled peak 492 MB.
 - The service stayed `active` with `loaded: false` through every run (`curl localhost:8080/health` after the GPU tests and the bench).
 - S12d-R012 (OpenAI Chat streamed call start, Args, Call): spec, tests (tools.rs, tool_choice.rs), code done; fmt/clippy/strata-server tests green; not committed (uncommitted, see git status).
+- S12d-R013 (streamed call on Anthropic Messages and Responses): spec (S12d R013, S12b/S12c status), tests (anthropic.rs, responses.rs), code done; fmt/clippy/strata-server tests green; not committed (uncommitted, see git status).
