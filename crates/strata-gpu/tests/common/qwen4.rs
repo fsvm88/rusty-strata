@@ -1,0 +1,629 @@
+//! Synthetic qwen4exp GGUF files for the device layer tests (spec S19-R093). The tensor names, dims and metadata keys are
+//! the engine's fixture (`strata-engine/tests/common/mod.rs`, `tiny_qwen4_impl`), copied here because strata-gpu cannot
+//! import engine test code. What differs: the width is 256 (so every K-quant block fits), the projections, experts and
+//! shared experts take the quantised kinds of the real pack (`Cfg4::kinds`), the hyper-connection and SSM 16-bit
+//! tensors are BF16 or F16 (`Cfg4::half`), and the layers alternate linear and full attention (`interval = 2`).
+//! Payloads are random; the block scales are small (`kquant_rows`), so the stream stays finite over a few tokens.
+#![allow(dead_code)]
+
+use strata_gguf::writer::{TensorSpec, write_gguf};
+use strata_gguf::{GgmlType, Value, f32_to_bf16, f32_to_f16};
+use strata_gpu::WeightKind;
+
+use super::{Rng, kquant_rows};
+
+/// The weight kinds of one layer's quantised tensors, by role.
+#[derive(Clone, Copy, Debug)]
+pub struct Kinds4 {
+    /// Attention and linear-attention projections (q, k, v, o; qkv, gate, out).
+    pub mix: WeightKind,
+    /// Routed expert gate and up stacks.
+    pub exp_gu: WeightKind,
+    /// Routed expert down stack.
+    pub exp_down: WeightKind,
+    /// Shared expert gate and up.
+    pub sh_gu: WeightKind,
+    /// Shared expert down.
+    pub sh_down: WeightKind,
+}
+
+impl Kinds4 {
+    /// Q8_0 projections, IQ2_S gate and up with Q2_0 down, IQ4_XS shared gate and up with IQ4_NL down.
+    pub fn a() -> Self {
+        Self {
+            mix: WeightKind::Q8_0,
+            exp_gu: WeightKind::Iq2S,
+            exp_down: WeightKind::Q2_0,
+            sh_gu: WeightKind::Iq4Xs,
+            sh_down: WeightKind::Iq4Nl,
+        }
+    }
+
+    /// Q6_K projections, IQ3_S gate and up with IQ2_XXS down, Q8_0 shared gate and up with Q4_K down.
+    pub fn b() -> Self {
+        Self {
+            mix: WeightKind::Q6K,
+            exp_gu: WeightKind::Iq3S,
+            exp_down: WeightKind::Iq2Xxs,
+            sh_gu: WeightKind::Q8_0,
+            sh_down: WeightKind::Q4K,
+        }
+    }
+}
+
+/// A fixture shape and its types.
+#[derive(Clone, Debug)]
+pub struct Cfg4 {
+    /// Layers.
+    pub n_layer: usize,
+    /// Model width (multiple of 256).
+    pub e: usize,
+    /// Query heads.
+    pub nh: usize,
+    /// Key/value heads.
+    pub nkv: usize,
+    /// Attention head dimension.
+    pub hd: usize,
+    /// Rotated dimensions per head.
+    pub n_rot: usize,
+    /// Experts per layer.
+    pub ne: usize,
+    /// Experts per token.
+    pub k: usize,
+    /// Routed expert width.
+    pub ff: usize,
+    /// Shared expert width.
+    pub shff: usize,
+    /// Residual streams.
+    pub hc: usize,
+    /// Hyper-connection bottleneck rank.
+    pub rank: usize,
+    /// SSM conv kernel.
+    pub conv_kernel: usize,
+    /// SSM head dimension (`ssm.state_size`).
+    pub state: usize,
+    /// SSM key-head groups (`ssm.group_count`).
+    pub groups: usize,
+    /// SSM value heads (`ssm.time_step_rank`).
+    pub nv: usize,
+    /// `full_attention_interval`: layer `i` is full attention when `(i + 1) % interval == 0`.
+    pub interval: usize,
+    /// Vocabulary rows.
+    pub vocab: usize,
+    /// Quantised kinds by role.
+    pub kinds: Kinds4,
+    /// Type of the hyper-connection and `ssm_alpha`/`ssm_beta` 16-bit tensors (BF16 or F16).
+    pub half: GgmlType,
+    /// `rope.dimension_sections`, when written.
+    pub sections: Option<[u32; 4]>,
+    /// The layer carrying a per-layer-embedding block (must be linear), when written.
+    pub ple_layer: Option<usize>,
+    /// Scale of the quantised block scales (the f16 `d` magnitude).
+    pub qscale: f32,
+    /// Seed of the payloads.
+    pub seed: u64,
+}
+
+impl Cfg4 {
+    /// The test shape: 4 layers (linear, attention, linear, attention), width 256, 4 query heads and 2 kv heads of 64,
+    /// rotary 32, 4 streams of rank 16, SSM with state 32, 2 key groups and 8 value heads (value width 256), 8 experts
+    /// with 2 used of width 256, shared width 256, vocabulary 96.
+    #[must_use]
+    pub fn base(seed: u64, kinds: Kinds4, half: GgmlType) -> Self {
+        Self {
+            n_layer: 4,
+            e: 256,
+            nh: 4,
+            nkv: 2,
+            hd: 64,
+            n_rot: 32,
+            ne: 8,
+            k: 2,
+            ff: 256,
+            shff: 256,
+            hc: 4,
+            rank: 16,
+            conv_kernel: 4,
+            state: 32,
+            groups: 2,
+            nv: 8,
+            interval: 2,
+            vocab: 96,
+            kinds,
+            half,
+            sections: None,
+            ple_layer: None,
+            qscale: 0.0005,
+            seed,
+        }
+    }
+}
+
+/// Appends one tensor: f32, BF16 or F16 values `offset + amp * u` (`u` uniform in [-1, 1)), or a quantised kind with
+/// random blocks of scale `qscale`. `dims` is the GGUF order `[cols, rows, ...]`.
+fn add(
+    ts: &mut Vec<TensorSpec>,
+    r: &mut Rng,
+    name: String,
+    dims: &[u64],
+    ty: GgmlType,
+    (offset, amp): (f32, f32),
+    qscale: f32,
+) {
+    let n: usize = dims.iter().product::<u64>() as usize;
+    let cols = dims[0] as usize;
+    let data = match ty {
+        GgmlType::F32 => (0..n)
+            .flat_map(|_| (offset + amp * r.unit()).to_le_bytes())
+            .collect(),
+        GgmlType::Bf16 => (0..n)
+            .flat_map(|_| f32_to_bf16(offset + amp * r.unit()).to_le_bytes())
+            .collect(),
+        GgmlType::F16 => (0..n)
+            .flat_map(|_| f32_to_f16(offset + amp * r.unit()).to_le_bytes())
+            .collect(),
+        other => {
+            let kind = WeightKind::ALL
+                .iter()
+                .copied()
+                .find(|k| k.ggml() == other)
+                .unwrap_or_else(|| panic!("no kind for {other:?}"));
+            kquant_rows(r, kind, n / cols, cols, qscale)
+        }
+    };
+    ts.push(TensorSpec {
+        name,
+        dims: dims.to_vec(),
+        ty,
+        data,
+    });
+}
+
+/// Writes the GGUF file of `c` (in memory).
+#[must_use]
+pub fn write(c: &Cfg4) -> Vec<u8> {
+    let mut r = Rng::new(c.seed);
+    let (e, dh) = (c.e as u64, (c.hc * c.e) as u64);
+    let rank = c.rank as u64;
+    let hc = c.hc as u64;
+    let kv = |k: &str, v: Value| (k.to_owned(), v);
+    let p = |s: &str| format!("qwen4exp.{s}");
+    let key_dim = c.groups * c.state;
+    let value_dim = c.nv * c.state;
+    let conv_dim = 2 * key_dim + value_dim;
+    let mut meta = vec![
+        kv("general.architecture", Value::Str("qwen4exp".into())),
+        kv(&p("block_count"), Value::U32(c.n_layer as u32)),
+        kv(&p("embedding_length"), Value::U32(c.e as u32)),
+        kv(&p("attention.head_count"), Value::U32(c.nh as u32)),
+        kv(&p("attention.head_count_kv"), Value::U32(c.nkv as u32)),
+        kv(&p("attention.key_length"), Value::U32(c.hd as u32)),
+        kv(&p("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
+        // the dense range of the layers without an indexer (no compress ratios): exactly this many cells
+        kv(&p("attention.indexer.top_k"), Value::U32(64)),
+        kv(&p("expert_count"), Value::U32(c.ne as u32)),
+        kv(&p("expert_used_count"), Value::U32(c.k as u32)),
+        kv(&p("expert_feed_forward_length"), Value::U32(c.ff as u32)),
+        kv(
+            &p("expert_shared_feed_forward_length"),
+            Value::U32(c.shff as u32),
+        ),
+        kv(&p("rope.freq_base"), Value::F32(10000.0)),
+        kv(&p("rope.dimension_count"), Value::U32(c.n_rot as u32)),
+        kv(&p("full_attention_interval"), Value::U32(c.interval as u32)),
+        kv(&p("hyper_connection.count"), Value::U32(c.hc as u32)),
+        kv(&p("hyper_connection.low_rank"), Value::U32(c.rank as u32)),
+        kv(&p("ssm.conv_kernel"), Value::U32(c.conv_kernel as u32)),
+        kv(&p("ssm.state_size"), Value::U32(c.state as u32)),
+        kv(&p("ssm.group_count"), Value::U32(c.groups as u32)),
+        kv(&p("ssm.time_step_rank"), Value::U32(c.nv as u32)),
+        kv(&p("ssm.inner_size"), Value::U32(value_dim as u32)),
+    ];
+    if let Some(s) = c.sections {
+        meta.push(kv(
+            &p("rope.dimension_sections"),
+            Value::Array(s.iter().map(|v| Value::U32(*v)).collect()),
+        ));
+    }
+    if let Some(l) = c.ple_layer {
+        let u = |v: &[u64]| Value::Array(v.iter().map(|x| Value::U64(*x)).collect());
+        meta.extend([
+            kv(&p("ple.layers"), Value::Array(vec![Value::U32(l as u32)])),
+            kv(&p("ple.ngram_size"), Value::U32(3)),
+            kv(&p("ple.heads_per_ngram"), Value::U32(2)),
+            kv(&p("ple.conv_kernel"), Value::U32(3)),
+            kv(&p("ple.eos_token_id"), Value::U32(2)),
+            kv(
+                &p("embedding_length_per_layer_input"),
+                Value::U32((c.e / 4) as u32),
+            ),
+            kv(
+                &p("ple.layer_multipliers"),
+                u(&[1_000_003, 998_244_353, 19_260_817]),
+            ),
+            kv(&p("ple.head_offsets"), u(&[0, 100, 200, 300])),
+            kv(&p("ple.head_vocab_sizes"), u(&[97, 89, 83, 79])),
+        ]);
+    }
+    meta.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let q = c.qscale;
+    let f = GgmlType::F32;
+    let mut ts: Vec<TensorSpec> = Vec::new();
+    add(
+        &mut ts,
+        &mut r,
+        "token_embd.weight".into(),
+        &[e, c.vocab as u64],
+        f,
+        (0.0, 0.5),
+        q,
+    );
+    add(
+        &mut ts,
+        &mut r,
+        "output.weight".into(),
+        &[e, c.vocab as u64],
+        f,
+        (0.0, 0.3),
+        q,
+    );
+    if c.ple_layer.is_some() {
+        add(
+            &mut ts,
+            &mut r,
+            "per_layer_token_embd.weight".into(),
+            &[(c.e / 4) as u64, 400],
+            f,
+            (0.0, 0.5),
+            q,
+        );
+    }
+    add(
+        &mut ts,
+        &mut r,
+        "output_hc_norm.weight".into(),
+        &[dh],
+        f,
+        (1.0, 0.1),
+        q,
+    );
+    add(
+        &mut ts,
+        &mut r,
+        "output_hc_down.weight".into(),
+        &[dh, rank],
+        f,
+        (0.0, 0.2),
+        q,
+    );
+    add(
+        &mut ts,
+        &mut r,
+        "output_hc_up.weight".into(),
+        &[rank, dh],
+        f,
+        (0.0, 0.2),
+        q,
+    );
+
+    let mix = c.kinds.mix.ggml();
+    let half = c.half;
+    let (nh, nkv, hd) = (c.nh as u64, c.nkv as u64, c.hd as u64);
+    for il in 0..c.n_layer {
+        let t = |s: &str| format!("blk.{il}.{s}");
+        for hcn in ["hc_attn", "hc_ffn"] {
+            add(
+                &mut ts,
+                &mut r,
+                t(&format!("{hcn}_norm.weight")),
+                &[dh],
+                f,
+                (1.0, 0.1),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t(&format!("{hcn}_down.weight")),
+                &[dh, rank],
+                half,
+                (0.0, 0.2),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t(&format!("{hcn}_up.weight")),
+                &[rank, dh],
+                half,
+                (0.0, 0.2),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t(&format!("{hcn}_inject.weight")),
+                &[dh, hc],
+                half,
+                (0.0, 0.2),
+                q,
+            );
+        }
+        let attn = (il + 1).is_multiple_of(c.interval);
+        if !attn {
+            add(
+                &mut ts,
+                &mut r,
+                t("attn_qkv.weight"),
+                &[e, conv_dim as u64],
+                mix,
+                (0.0, 0.25),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("attn_gate.weight"),
+                &[e, value_dim as u64],
+                mix,
+                (0.0, 0.25),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("ssm_conv1d.weight"),
+                &[c.conv_kernel as u64, conv_dim as u64],
+                f,
+                (0.0, 0.5),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("ssm_dt.bias"),
+                &[c.nv as u64],
+                f,
+                (0.0, 0.5),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("ssm_a"),
+                &[c.nv as u64],
+                f,
+                (-0.6, 0.4),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("ssm_beta.weight"),
+                &[e, c.nv as u64],
+                half,
+                (0.0, 0.3),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("ssm_alpha.weight"),
+                &[e, c.nv as u64],
+                half,
+                (0.0, 0.3),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("ssm_norm.weight"),
+                &[c.state as u64],
+                f,
+                (1.0, 0.1),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("ssm_out.weight"),
+                &[value_dim as u64, e],
+                mix,
+                (0.0, 0.25),
+                q,
+            );
+        } else {
+            add(
+                &mut ts,
+                &mut r,
+                t("attn_q.weight"),
+                &[e, 2 * hd * nh],
+                mix,
+                (0.0, 0.25),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("attn_k.weight"),
+                &[e, hd * nkv],
+                mix,
+                (0.0, 0.25),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("attn_v.weight"),
+                &[e, hd * nkv],
+                mix,
+                (0.0, 0.25),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("attn_output.weight"),
+                &[hd * nh, e],
+                mix,
+                (0.0, 0.25),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("attn_q_norm.weight"),
+                &[hd],
+                f,
+                (1.0, 0.1),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("attn_k_norm.weight"),
+                &[hd],
+                f,
+                (1.0, 0.1),
+                q,
+            );
+        }
+        if c.ple_layer == Some(il) {
+            add(
+                &mut ts,
+                &mut r,
+                t("ple_key.weight"),
+                &[e, dh],
+                f,
+                (0.0, 0.25),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("ple_value.weight"),
+                &[e, e],
+                f,
+                (0.0, 0.25),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("ple_norm_key.weight"),
+                &[dh],
+                f,
+                (1.0, 0.1),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("ple_norm_query.weight"),
+                &[dh],
+                f,
+                (1.0, 0.1),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("ple_norm_conv.weight"),
+                &[dh],
+                f,
+                (1.0, 0.1),
+                q,
+            );
+            add(
+                &mut ts,
+                &mut r,
+                t("ple_conv1d.weight"),
+                &[3, dh],
+                f,
+                (0.0, 0.5),
+                q,
+            );
+        }
+        let (ne, ff, shff) = (c.ne as u64, c.ff as u64, c.shff as u64);
+        add(
+            &mut ts,
+            &mut r,
+            t("ffn_gate_inp.weight"),
+            &[e, ne],
+            f,
+            (0.0, 0.6),
+            q,
+        );
+        let kd = c.kinds;
+        add(
+            &mut ts,
+            &mut r,
+            t("ffn_gate_exps.weight"),
+            &[e, ff, ne],
+            kd.exp_gu.ggml(),
+            (0.0, 0.0),
+            q,
+        );
+        add(
+            &mut ts,
+            &mut r,
+            t("ffn_up_exps.weight"),
+            &[e, ff, ne],
+            kd.exp_gu.ggml(),
+            (0.0, 0.0),
+            q,
+        );
+        add(
+            &mut ts,
+            &mut r,
+            t("ffn_down_exps.weight"),
+            &[ff, e, ne],
+            kd.exp_down.ggml(),
+            (0.0, 0.0),
+            q,
+        );
+        add(
+            &mut ts,
+            &mut r,
+            t("ffn_gate_shexp.weight"),
+            &[e, shff],
+            kd.sh_gu.ggml(),
+            (0.0, 0.0),
+            q,
+        );
+        add(
+            &mut ts,
+            &mut r,
+            t("ffn_up_shexp.weight"),
+            &[e, shff],
+            kd.sh_gu.ggml(),
+            (0.0, 0.0),
+            q,
+        );
+        add(
+            &mut ts,
+            &mut r,
+            t("ffn_down_shexp.weight"),
+            &[shff, e],
+            kd.sh_down.ggml(),
+            (0.0, 0.0),
+            q,
+        );
+        add(
+            &mut ts,
+            &mut r,
+            t("ffn_gate_inp_shexp.weight"),
+            &[e],
+            f,
+            (0.0, 0.5),
+            q,
+        );
+    }
+    write_gguf(&meta, &ts, 32)
+}
+
+/// The GGUF bytes of the test shape `c`, as a `GgufSet` (the engine's loader and the device loader read it).
+pub fn set_of(c: &Cfg4) -> strata_gguf::GgufSet {
+    strata_gguf::GgufSet::from_bytes(write(c)).expect("gguf")
+}

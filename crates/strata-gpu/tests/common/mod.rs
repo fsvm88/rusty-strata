@@ -9,6 +9,7 @@ pub mod fixture;
 pub mod hybrid;
 pub mod layer_ref;
 pub mod moe_ref;
+pub mod qwen4;
 pub mod real_layer;
 
 use strata_gpu::Gpu;

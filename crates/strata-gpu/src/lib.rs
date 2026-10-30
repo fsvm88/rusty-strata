@@ -10,6 +10,9 @@
 //! - [`GdnStep`]: the gated delta-net recurrence step (`strata_engine::deltanet::delta_step`), state kept on the device.
 //! - [`DeltaMixer`] (spec S19-R090, G6c): the whole gated delta-net mixer of a qwen4exp or qwen35moe linear layer, pushed
 //!   into a [`Graph`] (conv with history, gates, recurrence, gated head norm, quantised projections), state on the device.
+//! - [`Layer4`] and [`load_layer4`] (spec S19-R093, G6f-2): one full qwen4exp layer (hyper-connection read and write,
+//!   the gated delta-net or gated attention mixer, the MoE block), built from a GGUF set and checked against the engine's
+//!   `forward_layers`. Not wired into the engine's device path yet.
 //! - [`MoeLayer`] (spec S19, G2): one MoE layer on the device (router, softmax and top-k, grouped expert matvecs with
 //!   device-side expert ids, SwiGLU, weighted combine, optional shared expert), in the same single-submission graph.
 //! - [`Ops`] and [`DenseLayer`] (spec S19, G1): a device graph of one token's work, one submission and one readback per
@@ -30,6 +33,7 @@ mod graph;
 mod hc;
 mod kquant;
 mod layer;
+mod layer4;
 mod matvec;
 mod model;
 mod moe_block;
@@ -50,6 +54,7 @@ pub use graph::{Copy, Graph, Step, Timer, step_spans_ns};
 pub use hc::{HcRead, HcShape, HcWeights, HcWrite};
 pub use kquant::{ActKind, AttnKinds, LayerKinds, MoeKinds, WeightKind, iq2s_grid_bytes};
 pub use layer::{AttnArch, AttnBias, DenseLayer, LayerShape, LayerTrace, LayerWeights};
+pub use layer4::{Layer4, Layer4Error, load_layer4};
 pub use matvec::{Call, DeviceMatrix, MatvecKernels, Weights, batch_wall_ns, gpu_spans_ns};
 pub use model::{EmbedSpec, LayerSpec, LoadError, MemoryPlan, SharedSpec, Spec};
 pub use moe_block::{

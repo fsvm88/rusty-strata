@@ -557,6 +557,13 @@ impl<'a> Qwen4Exp<'a> {
         self.new_state_with(KvFormat::F32)
     }
 
+    /// The imrope sections (`rope.dimension_sections`) this model was loaded with, `None` when the key is absent.
+    /// The device layers take them as they are (spec S19-R093).
+    #[must_use]
+    pub fn rope_sections(&self) -> Option<Sections> {
+        self.rope_sections
+    }
+
     /// For a sparse layer: stores this token's indexer key and returns the cells the query attends (`None` = all).
     fn sparse_cells(
         &self,
