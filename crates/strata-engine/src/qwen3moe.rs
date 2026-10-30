@@ -19,6 +19,7 @@ use crate::model::{
 };
 use crate::moe::{RoutedMoe, moe_forward_batch_routed_probed, moe_forward_routed};
 use crate::ops::rms_norm_weighted;
+use crate::rope::{RopeScaling, read_rope_scaling};
 
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "qwen3moe";
@@ -138,20 +139,6 @@ pub(crate) fn reject_unsupported_keys(
             p("expert_feed_forward_length")
         )));
     }
-    let scaling = p("rope.scaling.type");
-    if set.get(&scaling).is_some() && set.get_str(&scaling) != Some("none") {
-        return Err(ModelError::Unsupported(format!(
-            "{scaling} = {:?}: rope scaling is not implemented (the reference would scale the frequencies)",
-            set.get_str(&scaling).unwrap_or("")
-        )));
-    }
-    for k in [p("rope.scaling.factor"), p("rope.scale_linear")] {
-        if set.get(&k).is_some() && key_f(set, &k)? != 1.0 {
-            return Err(ModelError::Unsupported(format!(
-                "{k} is not 1: rope scaling is not implemented"
-            )));
-        }
-    }
     Ok(())
 }
 
@@ -201,6 +188,8 @@ pub struct Qwen3Moe<'a> {
     output_norm: Vec<f32>,
     output: Matrix<'a>,
     layers: Vec<Layer<'a>>,
+    /// The rope scaling the file carries (spec S20); flags/config replace it before any token runs.
+    rope_scaling: RopeScaling,
 }
 
 impl<'a> Qwen3Moe<'a> {
@@ -263,6 +252,7 @@ impl<'a> Qwen3Moe<'a> {
         };
         hp.validate()?;
         reject_unsupported_tensors(set, hp.n_layer)?;
+        let rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
 
         let (e, hd, nh, nkv, ne, nff) = (
             hp.n_embd,
@@ -305,7 +295,27 @@ impl<'a> Qwen3Moe<'a> {
             tok_embd,
             output,
             layers,
+            rope_scaling,
         })
+    }
+
+    /// The rope scaling the file carries (spec S20), before any flag/config override.
+    #[must_use]
+    pub fn rope_scaling(&self) -> RopeScaling {
+        self.rope_scaling
+    }
+
+    /// Replaces the file's rope scaling with the configuration resolved from the flags and the config file
+    /// (spec S20). Must be called before any token is run: the KV cache stores keys after rotation.
+    ///
+    /// # Errors
+    /// [`ModelError::Hparam`] when the configuration fails its validity rule.
+    pub fn set_rope_scaling(&mut self, scaling: RopeScaling) -> Result<(), ModelError> {
+        scaling
+            .validate()
+            .map_err(|why| ModelError::Hparam(format!("rope scaling: {why}")))?;
+        self.rope_scaling = scaling;
+        Ok(())
     }
 
     /// A fresh sequence state (every layer a KV cache) with the given storage format.
@@ -336,10 +346,10 @@ impl<'a> Qwen3Moe<'a> {
         att: &mut [f32],
     ) {
         let hp = &self.hp;
-        let (hd, rope) = (hp.head_dim, hp.rope_base);
+        let (hd, rope) = (hp.head_dim, self.rope_scaling);
         // NEOX rope (llama.cpp `LLM_ARCH_QWEN3MOE`): no imrope sections, so every pair is at the text position.
-        let q = norm_rope_heads(qraw, &layer.q_norm, hp.eps, hd, hd, pos, rope, None);
-        let k = norm_rope_heads(kraw, &layer.k_norm, hp.eps, hd, hd, pos, rope, None);
+        let q = norm_rope_heads(qraw, &layer.q_norm, hp.eps, hd, hd, pos, &rope, None);
+        let k = norm_rope_heads(kraw, &layer.k_norm, hp.eps, hd, hd, pos, &rope, None);
         attend_ungated(
             &AttnShape {
                 n_head: hp.n_head,

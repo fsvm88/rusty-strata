@@ -5,6 +5,7 @@ mod common;
 use strata_engine::linear::Matrix;
 use strata_engine::model4::Qwen4Exp;
 use strata_engine::qsa::{IndexCache, IndexHp, IndexWeights, RopeCfg};
+use strata_engine::rope::RopeScaling;
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 
@@ -37,7 +38,7 @@ const HP: IndexHp = IndexHp {
 };
 const ROPE: RopeCfg = RopeCfg {
     n_rot: 8,
-    base: 10_000.0,
+    scaling: RopeScaling::unscaled(10_000.0),
     eps: 1e-6,
 };
 
@@ -140,7 +141,7 @@ fn the_chosen_blocks_are_the_highest_scoring_ones() {
     for (s, d) in q.chunks(HP.dim).zip(qn.chunks_mut(HP.dim)) {
         strata_engine::ops::rms_norm_weighted(s, &iw.q_norm, ROPE.eps, d);
     }
-    strata_engine::rope::rope_text(&mut qn, HP.dim, ROPE.n_rot, pos as u32, ROPE.base);
+    strata_engine::rope::rope_text_scaling(&mut qn, HP.dim, ROPE.n_rot, pos as u32, &ROPE.scaling);
     let mut scored: Vec<(usize, f32)> = (0..12)
         .map(|b| {
             let key = &cache.pooled[b * HP.dim..(b + 1) * HP.dim];

@@ -41,6 +41,7 @@ fn request<'a>(kind: DeviceKind, path: &'a Path, hook: &'a [String]) -> DeviceRe
         vram_budget_mib: None,
         speculation: false,
         kv: KvFormat::F32,
+        rope_scaling: false,
         gumbel: false,
         before_load: hook,
     }
@@ -195,4 +196,20 @@ fn a_file_that_is_not_gguf_is_a_refusal_with_the_path() {
     let r = reason(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Real));
     assert!(matches!(r, Refusal::Failed(_)), "{r:?}");
     assert!(r.to_string().contains("junk.gguf"), "{r}");
+}
+
+// covers S20-R009
+#[test]
+fn rope_scaling_is_refused_on_the_device_and_auto_falls_back() {
+    let d = tempfile::tempdir().unwrap();
+    let p = qwen3moe(d.path());
+    let hook: Vec<String> = Vec::new();
+    let mut req = request(DeviceKind::Gpu, &p, &hook);
+    req.rope_scaling = true;
+    let r = reason(choose(&req, Probe::Absent));
+    assert_eq!(r, Refusal::RopeScaling);
+    assert!(r.to_string().contains("rope scaling"), "{r}");
+    // `auto` falls back to the CPU engine with the same reason
+    req.kind = DeviceKind::Auto;
+    assert_eq!(reason(choose(&req, Probe::Absent)), Refusal::RopeScaling);
 }

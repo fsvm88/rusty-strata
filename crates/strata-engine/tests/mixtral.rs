@@ -269,10 +269,9 @@ fn each_projection_bias_is_optional_on_its_own() {
 fn unsupported_features_are_refused_not_ignored() {
     let cases: Vec<(MixtralOpts, &str)> = vec![
         (
-            meta("rope.scaling.type", Value::Str("yarn".into())),
-            "rope scaling",
+            meta("rope.scaling.type", Value::Str("yarn2".into())),
+            "rope.scaling.type",
         ),
-        (meta("rope.scaling.factor", Value::F32(2.0)), "rope scaling"),
         (
             MixtralOpts {
                 extra: vec![("blk.0.attn_qkv.weight".into(), vec![64, 96])],

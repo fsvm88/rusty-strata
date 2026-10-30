@@ -77,6 +77,24 @@ pub struct ModelCfg {
     pub prefill: Option<PrefillCfg>,
     /// CPU worker threads, 1 to 256 (spec S13-R010). Unset = one per logical CPU. Never changes the text.
     pub threads: Option<u64>,
+    /// Rope scaling type: `none`, `linear` or `yarn` (spec S20).
+    pub rope_scaling: Option<String>,
+    /// The extension factor for `linear`/`yarn` (>= 1).
+    pub rope_scale: Option<f64>,
+    /// The rotation frequency base (> 1).
+    pub rope_freq_base: Option<f64>,
+    /// The raw angle shrink (0 = `1/rope_scale`).
+    pub rope_freq_scale: Option<f64>,
+    /// The trained context the YaRN correction targets.
+    pub yarn_orig_ctx: Option<f64>,
+    /// YaRN's correction depth (0 = interpolation only).
+    pub yarn_ext_factor: Option<f64>,
+    /// YaRN's extra magnitude scale.
+    pub yarn_attn_factor: Option<f64>,
+    /// YaRN's beta-fast.
+    pub yarn_beta_fast: Option<f64>,
+    /// YaRN's beta-slow.
+    pub yarn_beta_slow: Option<f64>,
 }
 
 /// `model.prefill` (spec S09-R002): tokens per prefill pass, or `"auto"`.

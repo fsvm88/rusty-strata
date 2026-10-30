@@ -434,6 +434,7 @@ fn auto_chooses_the_device_engine_for_a_model_that_fits() {
         vram_budget_mib: None,
         speculation: false,
         kv: strata_engine::attention::KvFormat::F32,
+        rope_scaling: false,
         gumbel: false,
         before_load: &hook,
     };
@@ -516,6 +517,7 @@ fn auto_chooses_the_device_engine_for_a_qwen4exp_file_that_fits() {
         vram_budget_mib: None,
         speculation: false,
         kv: strata_engine::attention::KvFormat::F32,
+        rope_scaling: false,
         gumbel: false,
         before_load: &hook,
     };
@@ -598,6 +600,7 @@ fn auto_chooses_the_device_engine_for_a_qwen35moe_file_that_fits() {
         vram_budget_mib: None,
         speculation: false,
         kv: strata_engine::attention::KvFormat::F32,
+        rope_scaling: false,
         gumbel: false,
         before_load: &hook,
     };

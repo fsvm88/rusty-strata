@@ -136,6 +136,18 @@ pub(crate) static FIELDS: &[Field] = &[
     f("model.prefill", Kind::Prefill),
     f("model.threads", Kind::Int(1, Some(256))),
     f(
+        "model.rope_scaling",
+        Kind::Enum(&["none", "linear", "yarn"]),
+    ),
+    f("model.rope_scale", Kind::Num(1.0, None, false)),
+    f("model.rope_freq_base", Kind::Num(1.0, None, true)),
+    f("model.rope_freq_scale", Kind::Num(0.0, None, false)),
+    f("model.yarn_orig_ctx", Kind::Num(1.0, None, false)),
+    f("model.yarn_ext_factor", Kind::Num(0.0, None, false)),
+    f("model.yarn_attn_factor", Kind::Num(0.0, None, true)),
+    f("model.yarn_beta_fast", Kind::Num(0.0, None, true)),
+    f("model.yarn_beta_slow", Kind::Num(0.0, None, true)),
+    f(
         "speculation.accept",
         Kind::Enum(&["exact", "probabilistic"]),
     ),

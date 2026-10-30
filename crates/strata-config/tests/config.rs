@@ -185,6 +185,51 @@ fn threads_is_a_whole_number_from_1_to_256_and_unset_means_auto() {
     }
 }
 
+// covers S20-R006
+#[test]
+fn rope_scaling_keys_are_typed_and_range_checked() {
+    let toml = r#"
+[model]
+rope_scaling = "yarn"
+rope_scale = 2.0
+rope_freq_base = 10000000.0
+rope_freq_scale = 0.25
+yarn_orig_ctx = 131072.0
+yarn_ext_factor = 1.0
+yarn_attn_factor = 1.1
+yarn_beta_fast = 32.0
+yarn_beta_slow = 1.0
+"#;
+    let c = Config::from_toml(toml).unwrap();
+    assert_eq!(c.model.rope_scaling.as_deref(), Some("yarn"));
+    assert_eq!(c.model.rope_scale, Some(2.0));
+    assert_eq!(c.model.rope_freq_base, Some(10_000_000.0));
+    assert_eq!(c.model.rope_freq_scale, Some(0.25));
+    assert_eq!(c.model.yarn_orig_ctx, Some(131_072.0));
+    assert_eq!(c.model.yarn_ext_factor, Some(1.0));
+    assert_eq!(c.model.yarn_attn_factor, Some(1.1));
+    assert_eq!(c.model.yarn_beta_fast, Some(32.0));
+    assert_eq!(c.model.yarn_beta_slow, Some(1.0));
+    let d = Config::from_toml("").unwrap();
+    assert_eq!(d.model.rope_scaling, None, "unset by default");
+    assert_eq!(d.model.rope_scale, None);
+    for (toml, key) in [
+        ("[model]\nrope_scaling = \"yarn4\"\n", "model.rope_scaling"),
+        ("[model]\nrope_scale = 0.5\n", "model.rope_scale"),
+        ("[model]\nrope_freq_base = 1.0\n", "model.rope_freq_base"),
+        ("[model]\nrope_freq_scale = -0.5\n", "model.rope_freq_scale"),
+        ("[model]\nyarn_orig_ctx = 0.0\n", "model.yarn_orig_ctx"),
+        ("[model]\nyarn_beta_fast = 0.0\n", "model.yarn_beta_fast"),
+        (
+            "[model]\nyarn_attn_factor = 0.0\n",
+            "model.yarn_attn_factor",
+        ),
+    ] {
+        let e = Config::from_toml(toml).expect_err(toml).to_string();
+        assert!(e.contains(key), "{toml}: {e}");
+    }
+}
+
 fn file(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("strata.toml");

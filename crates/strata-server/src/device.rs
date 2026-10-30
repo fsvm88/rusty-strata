@@ -56,6 +56,11 @@ pub enum Refusal {
     /// Speculative decoding or a KV format the device engine does not run (S19-R073).
     #[error("{0} is not on the device engine (S19-R073)")]
     Option(String),
+    /// Rope scaling is configured (spec S20): the device runs the unscaled rotation only.
+    #[error(
+        "rope scaling is not on the device engine (S20); run --device cpu or drop the --rope-*/--yarn-* flags"
+    )]
+    RopeScaling,
     /// The architecture has no device path (S19-R070). The message names it.
     #[error(
         "{0}; the device runs qwen3moe, qwen2moe, mixtral, qwen4exp and qwen35moe (S19-R070, S19-R095, S19-R099)"
@@ -125,6 +130,9 @@ pub struct DeviceRequest<'a> {
     pub speculation: bool,
     /// The KV cache format asked for.
     pub kv: KvFormat,
+    /// Rope scaling is configured (`--rope-*`/`--yarn-*` or config `model.rope_*`; spec S20): the device engine
+    /// has no scaled-rope kernels and refuses.
+    pub rope_scaling: bool,
     /// Sampled tokens by Gumbel-max (the CPU engine's `gumbel`, passed to the device engine too).
     pub gumbel: bool,
     /// The `lifecycle.before_load` program, run before the device is probed (S13-R006).
@@ -178,6 +186,9 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
             "a KV format other than f32 ({:?})",
             req.kv
         )));
+    }
+    if req.rope_scaling {
+        return Err(Refusal::RopeScaling);
     }
     let arch = architecture(req.path)?;
     if !matches!(

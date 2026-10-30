@@ -4,7 +4,7 @@
 //! arithmetic lives here. The operation order is unchanged from the original inline code: results are bit-identical.
 
 use crate::ops::{rms_norm_weighted, sigmoid, silu, softplus};
-use crate::rope::{Sections, rope_text_with};
+use crate::rope::{RopeScaling, Sections, rope_text_with_scaling};
 
 /// The activation that gates the gated delta net output per value channel. This is the one difference between the
 /// two delta nets: `qwen35moe` uses SiLU, `qwen4exp` a sigmoid.
@@ -25,10 +25,11 @@ impl OutGate {
     }
 }
 
-/// RMS-normalise each `head_dim` slice of `x` with `gain`, then rotate the whole vector with RoPE at `pos`. This is the
-/// query/key pattern of attention (see [`QkNormRope`]) and of the QSA indexer ([`crate::qsa`]), which run the same
-/// two steps in the same order. `sections` is the imrope extra-track rule of [`crate::rope::rope_text_with`] (`None`
-/// rotates every pair at the text position). Returns `x.len()` values.
+/// RMS-normalise each `head_dim` slice of `x` with `gain`, then rotate the whole vector with RoPE at `pos` under
+/// `scaling`. This is the query/key pattern of attention (see [`QkNormRope`]) and of the QSA indexer
+/// ([`crate::qsa`]), which run the same two steps in the same order. `sections` is the imrope extra-track rule of
+/// [`crate::rope::rope_text_with_scaling`] (`None` rotates every pair at the text position). Returns `x.len()`
+/// values.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn norm_rope_heads(
     x: &[f32],
@@ -37,14 +38,14 @@ pub(crate) fn norm_rope_heads(
     head_dim: usize,
     n_rot: usize,
     pos: u32,
-    base: f32,
+    scaling: &RopeScaling,
     sections: Option<&Sections>,
 ) -> Vec<f32> {
     let mut out = vec![0f32; x.len()];
     for (src, dst) in x.chunks_exact(head_dim).zip(out.chunks_exact_mut(head_dim)) {
         rms_norm_weighted(src, gain, eps, dst);
     }
-    rope_text_with(&mut out, head_dim, n_rot, pos, base, sections);
+    rope_text_with_scaling(&mut out, head_dim, n_rot, pos, scaling, sections);
     out
 }
 
@@ -65,8 +66,8 @@ pub(crate) struct QkNormRope<'a> {
     pub(crate) eps: f32,
     /// Rotated dimensions per head.
     pub(crate) n_rot: usize,
-    /// RoPE base.
-    pub(crate) rope_base: f32,
+    /// The rope scaling resolved for the run (spec S20; `none` is the trained rotation).
+    pub(crate) rope_scaling: RopeScaling,
 }
 
 impl QkNormRope<'_> {
@@ -93,7 +94,7 @@ impl QkNormRope<'_> {
             hd,
             self.n_rot,
             pos,
-            self.rope_base,
+            &self.rope_scaling,
             sections,
         );
         (q, gate)
@@ -110,7 +111,7 @@ impl QkNormRope<'_> {
             self.head_dim,
             self.n_rot,
             pos,
-            self.rope_base,
+            &self.rope_scaling,
             sections,
         )
     }
@@ -256,7 +257,7 @@ mod tests {
                 k_norm: &k_norm,
                 eps,
                 n_rot,
-                rope_base: base,
+                rope_scaling: RopeScaling::unscaled(base),
             };
             for pos in [0u32, 1, 7, 30] {
                 let qfull = r.vec(2 * hd * nh, 2.0);

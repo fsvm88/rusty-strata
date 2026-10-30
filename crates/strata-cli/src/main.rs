@@ -23,6 +23,8 @@ struct Cli {
     cmd: Cmd,
 }
 
+// one field per command-line flag, as clap requires for flat subcommand structs
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
     /// Serve the OpenAI-compatible API (reference CPU engine).
@@ -70,6 +72,8 @@ enum Cmd {
         /// Also config model.threads.
         #[arg(long)]
         threads: Option<usize>,
+        #[command(flatten)]
+        rope: RopeFlags,
         /// Draw sampled tokens by Gumbel-max (spec S05-R010) instead of the Philox draw. Greedy is unchanged.
         /// Also STRATA_SPEC_GUMBEL=1 and config sampling.gumbel.
         #[arg(long)]
@@ -138,10 +142,88 @@ enum Cmd {
         /// Sampler seed.
         #[arg(long, default_value_t = 1)]
         seed: u64,
+        #[command(flatten)]
+        rope: RopeFlags,
         /// Print token ids and timings to stderr.
         #[arg(long)]
         verbose: bool,
     },
+}
+
+/// The rope-scaling flags (spec S20), flattened into `serve` and `generate`. The contextual-extension knobs
+/// follow llama.cpp's names; the model file's `rope.scaling.*` keys are the defaults they override.
+#[derive(clap::Args)]
+struct RopeFlags {
+    /// Extend the context past the trained one: none, linear (position interpolation) or yarn. Also config
+    /// model.rope_scaling.
+    #[arg(long, value_name = "none|linear|yarn")]
+    rope_scaling: Option<String>,
+    /// The extension factor for linear/yarn (>= 1; default: the model file's factor, else 1 = off). Also config
+    /// model.rope_scale.
+    #[arg(long, value_name = "F")]
+    rope_scale: Option<f64>,
+    /// The raw frequency base (> 1; default: the model's rope.freq_base). Also config model.rope_freq_base.
+    #[arg(long, value_name = "N")]
+    rope_freq_base: Option<f64>,
+    /// The raw angle shrink (0 = 1/--rope-scale). Also config model.rope_freq_scale.
+    #[arg(long, value_name = "F")]
+    rope_freq_scale: Option<f64>,
+    /// The trained context the YaRN correction targets (default: the model file's, else 262144). Also config
+    /// model.yarn_orig_ctx.
+    #[arg(long, value_name = "N")]
+    yarn_orig_ctx: Option<f64>,
+    /// YaRN's correction depth (0 = interpolation only; absent = auto: 1 for yarn, 0 otherwise). Also config
+    /// model.yarn_ext_factor.
+    #[arg(long, value_name = "F")]
+    yarn_ext_factor: Option<f64>,
+    /// YaRN's extra magnitude scale (default 1). Also config model.yarn_attn_factor.
+    #[arg(long, value_name = "F")]
+    yarn_attn_factor: Option<f64>,
+    /// YaRN's beta-fast (default 32). Also config model.yarn_beta_fast.
+    #[arg(long, value_name = "F")]
+    yarn_beta_fast: Option<f64>,
+    /// YaRN's beta-slow (default 1). Also config model.yarn_beta_slow.
+    #[arg(long, value_name = "F")]
+    yarn_beta_slow: Option<f64>,
+}
+
+impl RopeFlags {
+    /// The scaling the flags ask for, with the config file's `model.rope_*` keys as the fallback (flag > config).
+    /// Nothing given means "no override": the model file's keys decide.
+    ///
+    /// # Errors
+    /// [`CliError::Usage`] for an unknown type name or a value out of range.
+    fn args(
+        &self,
+        cfg: Option<&strata_config::Config>,
+    ) -> Result<strata_engine::rope::RopeScalingArgs, CliError> {
+        use strata_engine::rope::{RopeScalingArgs, RopeScalingType};
+        let m = cfg.map(|c| &c.model);
+        let pick = |flag: Option<f64>, from_config: Option<f64>| flag.or(from_config);
+        let kind = self
+            .rope_scaling
+            .as_deref()
+            .or_else(|| m.and_then(|m| m.rope_scaling.as_deref()))
+            .map(|s| {
+                RopeScalingType::parse(s)
+                    .map_err(|e| CliError::Usage(format!("--rope-scaling: {e}")))
+            })
+            .transpose()?;
+        let args = RopeScalingArgs {
+            kind,
+            factor: pick(self.rope_scale, m.and_then(|m| m.rope_scale)),
+            freq_base: pick(self.rope_freq_base, m.and_then(|m| m.rope_freq_base)),
+            freq_scale: pick(self.rope_freq_scale, m.and_then(|m| m.rope_freq_scale)),
+            orig_ctx: pick(self.yarn_orig_ctx, m.and_then(|m| m.yarn_orig_ctx)),
+            ext_factor: pick(self.yarn_ext_factor, m.and_then(|m| m.yarn_ext_factor)),
+            attn_factor: pick(self.yarn_attn_factor, m.and_then(|m| m.yarn_attn_factor)),
+            beta_fast: pick(self.yarn_beta_fast, m.and_then(|m| m.yarn_beta_fast)),
+            beta_slow: pick(self.yarn_beta_slow, m.and_then(|m| m.yarn_beta_slow)),
+        };
+        args.check()
+            .map_err(|why| CliError::Usage(format!("rope scaling: {why}")))?;
+        Ok(args)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -381,6 +463,7 @@ fn main() -> ExitCode {
             lookup_draft,
             mtp,
             threads,
+            rope,
             gumbel,
             device,
             sets,
@@ -398,6 +481,7 @@ fn main() -> ExitCode {
             lookup_draft,
             mtp,
             threads,
+            &rope,
             gumbel,
             device.as_deref(),
             &sets,
@@ -458,6 +542,7 @@ fn main() -> ExitCode {
             top_k,
             top_p,
             seed,
+            rope,
             verbose,
         } => generate(
             &model,
@@ -471,6 +556,7 @@ fn main() -> ExitCode {
                 seed,
                 ..SamplerParams::default()
             },
+            &rope,
             verbose,
         ),
     };
@@ -521,11 +607,15 @@ fn generate(
     chat: bool,
     n: usize,
     params: SamplerParams,
+    rope: &RopeFlags,
     verbose: bool,
 ) -> Result<(), CliError> {
     use std::sync::atomic::AtomicBool;
     use strata_server::engine::{Engine, GenRequest};
-    let engine = strata_server::cpu::CpuEngine::load(path, "model", 1 << 20)?;
+    let rope_args = rope.args(None)?;
+    let engine = strata_server::cpu::CpuEngine::open_lazy(path, "model", 1 << 20)?
+        .with_rope_scaling(rope_args);
+    Engine::load(&engine).map_err(|e| CliError::Engine(e.to_string()))?;
     let tok = engine.tokenizer();
     let text = if chat {
         let mut ctx = serde_json::json!({"messages": [{"role": "user", "content": prompt}], "tools": null, "add_generation_prompt": true});
@@ -1363,6 +1453,7 @@ fn serve(
     lookup_draft: Option<usize>,
     mtp: Option<PathBuf>,
     threads: Option<usize>,
+    rope: &RopeFlags,
     gumbel: bool,
     device: Option<&str>,
     sets: &[String],
@@ -1388,6 +1479,9 @@ fn serve(
         file = None; // an edit through the settings page would otherwise save the overrides
         Some(&overridden)
     };
+    // the rope scaling: the flags over the config over the model file over the defaults (spec S20). Validated
+    // here so a bad knob dies at startup rather than inside the first rotation.
+    let rope_args = rope.args(cfg)?;
     // MCP servers are validated here, before the engine loads (spec S12g-R003, S13-R003); the hub itself starts inside
     // the runtime below (spec S12g-R005).
     let mcp_settings = {
@@ -1488,6 +1582,7 @@ fn serve(
             vram_budget_mib,
             speculation: draft_len > 0 || mtp.is_some(),
             kv,
+            rope_scaling: rope_args.any(),
             gumbel,
             before_load: &hook,
         },
@@ -1508,6 +1603,7 @@ fn serve(
                 .with_kv(kv)
                 .with_prefill(prefill)
                 .with_speculation(draft_len)
+                .with_rope_scaling(rope_args)
                 .with_gumbel(gumbel)
                 .with_accept(accept);
             if let Some(p) = &mtp {

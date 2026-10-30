@@ -13,6 +13,7 @@ use strata_engine::mtp::{MtpDrafter, MtpStats};
 use strata_engine::prefix_cache::PrefixCache;
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
+use strata_engine::rope::{RopeScaling, RopeScalingArgs};
 use strata_engine::sampler::SamplerParams;
 use strata_engine::slotfile::Slot;
 use strata_engine::speculate::{
@@ -205,6 +206,28 @@ impl AnyState {
 }
 
 impl AnyModel {
+    /// The rope scaling the file carries (spec S20), before the flags/config override.
+    fn rope_scaling(&self) -> RopeScaling {
+        match self {
+            Self::Qwen35(m) => m.rope_scaling(),
+            Self::Qwen4(m) => m.rope_scaling(),
+            Self::Qwen3(m) => m.rope_scaling(),
+            Self::Qwen2(m) => m.rope_scaling(),
+            Self::Mixtral(m) => m.rope_scaling(),
+        }
+    }
+
+    /// Installs the run's resolved rope scaling (spec S20), before any token is fed.
+    fn set_rope_scaling(&mut self, scaling: RopeScaling) -> Result<(), ModelError> {
+        match self {
+            Self::Qwen35(m) => m.set_rope_scaling(scaling),
+            Self::Qwen4(m) => m.set_rope_scaling(scaling),
+            Self::Qwen3(m) => m.set_rope_scaling(scaling),
+            Self::Qwen2(m) => m.set_rope_scaling(scaling),
+            Self::Mixtral(m) => m.set_rope_scaling(scaling),
+        }
+    }
+
     /// Feeds `tokens` like [`Self::feed`] (`all_rows` false) or [`Self::feed_all`] (true), and returns the residual rows
     /// too when the model has them (S06-R015). `qwen35moe` has none (no MTP for that family).
     fn feed_traced(
@@ -307,7 +330,7 @@ struct Loaded {
 
 impl Loaded {
     #[allow(unsafe_code)] // the self-referential mapping; see the SAFETY comment inside
-    fn open(path: &Path, mtp: Option<&Path>) -> Result<Self, LoadError> {
+    fn open(path: &Path, mtp: Option<&Path>, rope: &RopeScalingArgs) -> Result<Self, LoadError> {
         let set = Box::new(GgufSet::open(path)?);
         // a cut-short file would crash the process (SIGBUS) mid-generation: refuse it here (spec S16-R005)
         set.check_complete()?;
@@ -315,13 +338,19 @@ impl Loaded {
         // before `set`; the 'static lifetime never escapes this struct's methods.
         let static_set: &'static GgufSet = unsafe { &*std::ptr::from_ref::<GgufSet>(&*set) };
         // exhaustive on the registry: a new family is a compile error here until it is wired in
-        let model = match Arch::from_gguf(static_set)? {
+        let mut model = match Arch::from_gguf(static_set)? {
             Arch::Qwen35Moe => AnyModel::Qwen35(Box::new(Qwen35Moe::load(static_set)?)),
             Arch::Qwen4Exp => AnyModel::Qwen4(Box::new(Qwen4Exp::load(static_set)?)),
             Arch::Qwen3Moe => AnyModel::Qwen3(Box::new(Qwen3Moe::load(static_set)?)),
             Arch::Qwen2Moe => AnyModel::Qwen2(Box::new(Qwen2Moe::load(static_set)?)),
             Arch::Mixtral => AnyModel::Mixtral(Box::new(Mixtral::load(static_set)?)),
         };
+        // the rope config resolves here, before any token exists: flags/config over the model file's keys over the
+        // defaults (spec S20). The KV cache stores keys after rotation, so this can only happen before the first feed.
+        let resolved = rope
+            .resolve(&model.rope_scaling())
+            .map_err(LoadError::Other)?;
+        model.set_rope_scaling(resolved)?;
         if let Some(mtp) = mtp {
             // bind the draft file once now, so a wrong file is a load error and not a failure mid-request
             let mtp_set = GgufSet::open(mtp)?;
@@ -381,6 +410,8 @@ pub struct CpuEngine {
     prefill_chunk: usize,
     /// Test seam run before each prefill pass (spec S09-R004/R006); `None` in production.
     prefill_probe: Option<PrefillProbe>,
+    /// The rope scaling the flags/config ask for (spec S20); resolved over the model file's keys at load.
+    rope: RopeScalingArgs,
     /// Prompt tokens served from the cache by the latest request (for tests and diagnostics).
     pub last_reused: std::sync::atomic::AtomicUsize,
 }
@@ -436,6 +467,7 @@ impl CpuEngine {
             accept: strata_engine::speculate::DraftAccept::Exact,
             prefill_chunk: DEFAULT_PREFILL_CHUNK,
             prefill_probe: None,
+            rope: RopeScalingArgs::default(),
             last_reused: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -458,6 +490,15 @@ impl CpuEngine {
     #[must_use]
     pub fn with_kv(mut self, kv: KvFormat) -> Self {
         self.kv = kv;
+        self
+    }
+
+    /// Sets the rope scaling the flags and the config file ask for (spec S20). The model file's `rope.scaling.*`
+    /// keys are the defaults; a value here overrides them, and `none` opts out. The scaling is fixed for the whole
+    /// run: the engine caches keys after rotating them, so setting it is only meaningful before the first token.
+    #[must_use]
+    pub fn with_rope_scaling(mut self, rope: RopeScalingArgs) -> Self {
+        self.rope = rope;
         self
     }
 
@@ -561,7 +602,7 @@ impl CpuEngine {
             }
         }
         let m = Arc::new(
-            Loaded::open(&self.file, self.mtp.as_deref())
+            Loaded::open(&self.file, self.mtp.as_deref(), &self.rope)
                 .map_err(|e| EngineError::Failed(e.to_string()))?,
         );
         *slot = Some(m.clone());

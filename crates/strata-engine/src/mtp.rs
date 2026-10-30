@@ -605,7 +605,8 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
             k_norm: &self.w.k_norm,
             eps: hp.eps,
             n_rot: hp.n_rot,
-            rope_base: hp.rope_base,
+            // the draft layer follows the main model's scaling (spec S20): one run, one rotation
+            rope_scaling: self.main.rope_scaling(),
         }
     }
 

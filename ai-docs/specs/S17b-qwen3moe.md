@@ -4,6 +4,8 @@ Status: **drafted**, engine implemented and tested on synthetic fixtures (no rea
 Implementation: `strata_engine::qwen3moe`. Parent: [S17](S17-multi-architecture.md) (R004, M3). Test status: R001-R009
 have tests (see Test plan). R010 is a committed oracle test against llama.cpp: met at 1e-4 absolute, top-1 at every
 position, in the configuration with F32 KV cache and flash attention disabled; not met with llama.cpp's defaults (see U5).
+**Amended ([S20](S20-rope-scaling.md)):** R003's rope-scaling refusal is lifted; the keys are read and
+resolved as defaults under S20.
 
 ## Purpose
 Second family after `qwen35moe` and `qwen4exp` for the "any MoE" goal (ADR 0003 item 4). `qwen3moe` is the
@@ -46,7 +48,7 @@ Reference (read-only, MIT, llama.cpp fork vendored by upstream):
 | `expert_count` | `n_expert` | yes | |
 | `expert_used_count` | `n_expert_used` | yes | must be `<= n_expert` |
 | `expert_feed_forward_length` | `n_ff_exp` | no | `feed_forward_length / expert_used_count` (fork fallback); if neither key exists: error. Array-valued (per-layer) form: error (not implemented) |
-| `rope.scaling.type`, `rope.scaling.factor` | rope scaling | no | must be absent (or type `none` and factor absent or `1`); anything else: `Unsupported` (YaRN/linear scaling not implemented). Reason: the fork applies `freq_scale = 1/factor` and YaRN factors whenever present |
+| `rope.scaling.type`, `rope.scaling.factor`, `rope.scaling.original_context_length`, `rope.scaling.yarn_*` | rope scaling | no | read as defaults under the new S20 rules (type `none`/`linear`/`yarn`, anything else `Unsupported`); the flags/config override them; `none` (or absent keys) is the trained rotation, bit for bit |
 | `expert_weights_scale` | | | **not read** for this arch, so the router scale is `0.0` (no scaling). The engine reads nothing and applies nothing |
 | `expert_weights_norm` | | | not read; the graph always normalises the top-k weights (`norm_w = true`) |
 
@@ -95,9 +97,9 @@ Let `x` be the residual stream (`n_embd`), `t` the token position.
 After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W_out` is `output.weight` or the tied
 `token_embd.weight`). `RMSNorm(x; w) = x / sqrt(mean(x^2) + eps) * w`; the mean is accumulated in f64 (as in `ops.rs`).
 
-**RoPE:** kind NEOX (pair `i` with `i + n_rot/2`), `n_rot = head_dim`, angle `pos * base^(-2i/n_rot)`, no frequency
-scaling, no YaRN, no mrope/imrope sections (the fork's `LLAMA_ROPE_TYPE_NEOX` case; `rope_text` in this repo is that
-rotation).
+**RoPE:** kind NEOX (pair `i` with `i + n_rot/2`), `n_rot = head_dim`, angle `pos * base^(-2i/n_rot)`, no mrope/imrope
+sections (the fork's `LLAMA_ROPE_TYPE_NEOX` case; `rope_text` in this repo is that rotation). The angles may be rescaled
+by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, which is bit-identical to the lines above).
 
 **MoE router (fork `build_moe_ffn`, `norm_w = true`, `w_scale` = 0, gating = softmax, no bias, no groups):**
 1. `logits = W_router g` (`n_expert`).
@@ -116,9 +118,11 @@ rotation).
 - **S17b-R002 Tensor map:** every tensor of the table is bound with its dims; a missing required tensor is an error
   naming it; a wrong shape is an error naming the tensor and both dim lists. Tied embeddings: `output.weight` absent
   gives the same logits as an explicit copy of `token_embd.weight`.
-- **S17b-R003 Unsupported features are refused:** fused QKV, attention biases, shared-expert tensors, rope scaling,
+- **S17b-R003 Unsupported features are refused:** fused QKV, attention biases, shared-expert tensors,
   per-layer expert widths, `value_length != key_length`, `rope.dimension_count != key_length`: each gives
-  `Unsupported`/`Hparam` error, never a silent approximation.
+  `Unsupported`/`Hparam` error, never a silent approximation. **Amended (S20):** rope scaling is now
+  accepted when configured: the `<arch>.rope.scaling.*` keys the loader refused before are read and resolved under
+  [S20](S20-rope-scaling.md); an unknown scaling type name is still refused.
 - **S17b-R004 Forward equals the reference:** the logits of every position of a tiny random model match an
   independent f64 implementation of the graph above within `1e-4 * (1 + |want|)` (`tests/qwen3moe_reference.rs`).
 - **S17b-R005 Chunk invariance:** `forward_batch` (last row) and `forward_batch_all` (every row) are bit-identical to

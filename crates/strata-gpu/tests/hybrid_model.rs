@@ -271,6 +271,55 @@ fn planner_chooses_the_largest_fitting_prefix() {
     }
 }
 
+/// The device path has no scaled-rope kernels: a file whose `<arch>.rope.scaling.type` is not `none` is refused
+/// with `Unsupported`, before any buffer exists (spec S20-R009). No adapter needed.
+// covers S20-R009
+#[test]
+fn a_scaled_rope_file_is_refused_on_the_device() {
+    let prefixes = [
+        (Family::Qwen3Moe, "qwen3moe"),
+        (Family::Qwen2Moe, "qwen2moe"),
+        (Family::Mixtral, "llama"),
+    ];
+    for (family, prefix) in prefixes {
+        let cfg = Cfg {
+            extra_meta: vec![
+                (
+                    format!("{prefix}.rope.scaling.type"),
+                    strata_gguf::Value::Str("yarn".into()),
+                ),
+                (
+                    format!("{prefix}.rope.scaling.factor"),
+                    strata_gguf::Value::F32(2.0),
+                ),
+            ],
+            ..Cfg::base(family, 0x5C_20)
+        };
+        let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("gguf");
+        let err = match Spec::from_set(&set) {
+            Ok(_) => panic!("{family:?}: a scaled file must be refused"),
+            Err(e) => e,
+        };
+        let text = err.to_string();
+        assert!(
+            text.contains("unsupported") && text.contains("rope scaling"),
+            "{family:?}: {text}"
+        );
+    }
+    // `none` (and an absent type) stay loadable
+    for (family, prefix) in prefixes {
+        let cfg = Cfg {
+            extra_meta: vec![(
+                format!("{prefix}.rope.scaling.type"),
+                strata_gguf::Value::Str("none".into()),
+            )],
+            ..Cfg::base(family, 0x5C_21)
+        };
+        let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("gguf");
+        Spec::from_set(&set).expect("a none type must load");
+    }
+}
+
 /// S19-R053, S19-R060: a refused load creates no device buffer; `Refuse` (the default) keeps `WouldExceedBudget`;
 /// `Layers(k)` past `N` is `SplitOutOfRange`.
 // covers S19-R053

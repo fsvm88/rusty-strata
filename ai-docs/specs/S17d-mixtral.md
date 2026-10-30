@@ -63,7 +63,7 @@ Reference (read-only, MIT, the llama.cpp fork vendored by upstream Strata, `thir
 | `rope.freq_base` | RoPE base | no | `10000` (fork default) |
 | `attention.layer_norm_rms_epsilon` | RMS eps | yes | |
 | `context_length` | not used by the arithmetic | yes for llama.cpp's loader | this engine does not read it |
-| `rope.scaling.type`, `rope.scaling.factor`, `rope.scale_linear` | rope scaling | no | as S17b: absent, or type `none` with factor 1; otherwise refused (U11) |
+| `rope.scaling.type`, `rope.scaling.factor`, `rope.scaling.original_context_length`, `rope.scaling.yarn_*` | rope scaling | no | read as defaults under [S20](S20-rope-scaling.md) (type `none`/`linear`/`yarn`; other names `Unsupported`); formerly refused (U11, closed) |
 | `expert_weights_scale` | | | must be 0 (or absent); otherwise refused (U3) |
 | `expert_weights_norm` | | | `true` or absent; `false` refused (U2) |
 | `expert_gating_func` | | | `1` (softmax) or absent; any other value refused (U3) |
@@ -132,9 +132,10 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
   wrong shape is an error naming the tensor and both dim lists. Each QKV bias is optional on its own. A file without `output.weight` runs with
   the token table as the output head (the tied fallback, measured against the reference).
 - **S17d-R003 Unsupported features are refused:** the list above (fused QKV, the output bias, QK-norm, RoPE factors and tensors, shared expert,
-  `.scale` tensors, the MoE gate-up fused tensor, the router bias), rope scaling, array-valued `feed_forward_length` / `head_count` /
+  `.scale` tensors, the MoE gate-up fused tensor, the router bias), array-valued `feed_forward_length` / `head_count` /
   `expert_used_count`, `expert_weights_norm = false`, a non-zero `expert_weights_scale`, a gating function other than softmax. Each gives an
-  `Unsupported` or `Hparam` error naming the item, never a silent approximation.
+  `Unsupported` or `Hparam` error naming the item, never a silent approximation. **Amended (S20):** rope scaling is accepted
+  when configured (the keys are read and resolved under [S20](S20-rope-scaling.md)); an unknown scaling type name is still refused.
 - **S17d-R004 Forward equals the reference:** the logits of every position of a tiny random model (biases, untied output and tied output)
   match an independent f64 implementation of the graph above within `1e-4 * (1 + |want|)` (`tests/mixtral_reference.rs`, two seeds). Measured
   worst relative error 1.5e-6 (seed 91), 1.3e-6 (seed 3), 2.7e-6 (tied).
@@ -207,8 +208,8 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
 - **U9** The default RoPE base 10000 is the fork's default. Real Mixtral files carry a larger base (1e6 in the public files, from memory, not
   checked on this machine). The base is read from the file when present.
 - **U10** `attn_output.bias`: the reference loads it and applies it. This engine refuses it (not implemented; no real Mixtral file needs it).
-- **U11** Rope scaling: `rope.scaling.type = "linear"` with factor 1 is a no-op in the reference, and this engine refuses it (`reject_unsupported_keys`,
-  as for `qwen3moe`). Conservative.
+- **U11 (closed)** Rope scaling: `rope.scaling.type = "linear"` with factor 1 is a no-op in the reference; this engine formerly
+  refused every scaling key and now reads them under [S20](S20-rope-scaling.md) (`none` stays the bit-identical trained rotation).
 - **U12** `rope_freqs.weight` (llama3-style frequency factors): refused. The reference applies it when present.
 - **U13** Performance: the per-token path is the reference (same style as `qwen3moe`); no speed claim.
 - **U14** `ffn_gate_exps.weight` is `TENSOR_NOT_REQUIRED` in the reference; a file with fused `ffn_gate_up_exps` (and no `ffn_gate_exps`) is

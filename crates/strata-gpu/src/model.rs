@@ -253,6 +253,19 @@ impl<'a> Spec<'a> {
     /// [`LoadError`]: the architecture, the engine's refusal, or a type with no device form.
     pub fn from_set(set: &'a GgufSet) -> Result<Self, LoadError> {
         let arch = Arch::from_gguf(set).map_err(|e| LoadError::Arch(e.to_string()))?;
+        // The device path has no scaled-rope kernels: a file whose rope scaling is configured is refused here,
+        // the CPU engine being the way to run it (spec S20). The base only fills a default the check ignores.
+        {
+            let p = |s: &str| format!("{}.{s}", arch.name());
+            let scaling = strata_engine::rope::read_rope_scaling(set, &p, 10_000.0)?;
+            if !scaling.is_none() {
+                return Err(LoadError::Unsupported(format!(
+                    "{} carries rope scaling ({}); the device path runs the unscaled rotation only (spec S20)",
+                    arch.name(),
+                    scaling.kind.name()
+                )));
+            }
+        }
         match arch {
             Arch::Qwen3Moe => {
                 let hp = Qwen3Moe::load(set)?.hp.clone();

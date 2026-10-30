@@ -20,7 +20,7 @@ use crate::model::{
 use crate::moe::{MoeWeights, moe_forward_batch_probed_with, moe_forward_with};
 use crate::ops::{dot, rms_norm_weighted};
 use crate::qwen3moe::{opt_u, reject_unsupported_keys};
-use crate::rope::rope_text;
+use crate::rope::{RopeScaling, read_rope_scaling, rope_text_scaling};
 
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "qwen2moe";
@@ -162,6 +162,8 @@ pub struct Qwen2Moe<'a> {
     output_norm: Vec<f32>,
     output: Matrix<'a>,
     layers: Vec<Layer<'a>>,
+    /// The rope scaling the file carries (spec S20); flags/config replace it before any token runs.
+    rope_scaling: RopeScaling,
 }
 
 impl<'a> Qwen2Moe<'a> {
@@ -229,6 +231,7 @@ impl<'a> Qwen2Moe<'a> {
         };
         hp.validate()?;
         reject_unsupported_tensors(set, hp.n_layer)?;
+        let rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
 
         let (e, hd, nh, nkv, ne, nff, nsh) = (
             hp.n_embd,
@@ -280,7 +283,27 @@ impl<'a> Qwen2Moe<'a> {
             tok_embd,
             output,
             layers,
+            rope_scaling,
         })
+    }
+
+    /// The rope scaling the file carries (spec S20), before any flag/config override.
+    #[must_use]
+    pub fn rope_scaling(&self) -> RopeScaling {
+        self.rope_scaling
+    }
+
+    /// Replaces the file's rope scaling with the configuration resolved from the flags and the config file
+    /// (spec S20). Must be called before any token is run: the KV cache stores keys after rotation.
+    ///
+    /// # Errors
+    /// [`ModelError::Hparam`] when the configuration fails its validity rule.
+    pub fn set_rope_scaling(&mut self, scaling: RopeScaling) -> Result<(), ModelError> {
+        scaling
+            .validate()
+            .map_err(|why| ModelError::Hparam(format!("rope scaling: {why}")))?;
+        self.rope_scaling = scaling;
+        Ok(())
     }
 
     /// A fresh sequence state (every layer a KV cache) with the given storage format.
@@ -312,12 +335,12 @@ impl<'a> Qwen2Moe<'a> {
         (il, tr): (usize, &mut dyn Tracer),
     ) {
         let hp = &self.hp;
-        let (hd, base) = (hp.head_dim, hp.rope_base);
+        let hd = hp.head_dim;
         // NEOX rope (llama.cpp `LLM_ARCH_QWEN2MOE`): no imrope sections, so every pair is at the text position.
         let mut q = qraw.to_vec();
-        rope_text(&mut q, hd, hd, pos, base);
+        rope_text_scaling(&mut q, hd, hd, pos, &self.rope_scaling);
         let mut k = kraw.to_vec();
-        rope_text(&mut k, hd, hd, pos, base);
+        rope_text_scaling(&mut k, hd, hd, pos, &self.rope_scaling);
         if tr.enabled() {
             tr.trace(&format!("Qcur-{il}"), &q);
             tr.trace(&format!("Kcur-{il}"), &k);

@@ -11,7 +11,7 @@ use crate::deltanet::{LinearShape, LinearState, conv_step, delta_step};
 use crate::linear::Matrix;
 use crate::moe::{ExpertSet, MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::{rms_norm_weighted, softplus};
-use crate::rope::Sections;
+use crate::rope::{RopeScaling, Sections, read_rope_scaling};
 
 /// Engine errors.
 #[derive(Debug, thiserror::Error)]
@@ -251,6 +251,8 @@ pub struct Qwen35Moe<'a> {
     layers: Vec<Layer<'a>>,
     /// imrope sections (`rope.dimension_sections`), `None` when the key is absent (see [`read_rope_sections`]).
     pub(crate) rope_sections: Option<Sections>,
+    /// The rope scaling the file carries (spec S20); flags/config replace it before any token runs.
+    pub(crate) rope_scaling: RopeScaling,
 }
 
 impl Hparams {
@@ -549,6 +551,7 @@ impl<'a> Qwen35Moe<'a> {
             });
         }
         let rope_sections = read_rope_sections(set, &p("rope.dimension_sections"), hp.head_dim)?;
+        let rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
         Ok(Self {
             output_norm: f32_tensor(set, "output_norm.weight", n_embd)?,
             hp,
@@ -556,6 +559,7 @@ impl<'a> Qwen35Moe<'a> {
             output,
             layers,
             rope_sections,
+            rope_scaling,
         })
     }
 
@@ -564,6 +568,26 @@ impl<'a> Qwen35Moe<'a> {
     #[must_use]
     pub fn rope_sections(&self) -> Option<Sections> {
         self.rope_sections
+    }
+
+    /// The rope scaling the file carries (spec S20), before any flag/config override.
+    #[must_use]
+    pub fn rope_scaling(&self) -> RopeScaling {
+        self.rope_scaling
+    }
+
+    /// Replaces the file's rope scaling with the configuration resolved from the flags and the config file
+    /// (spec S20). Must be called before any token is run: the KV cache stores keys after rotation, so one cache
+    /// must never mix two scalings.
+    ///
+    /// # Errors
+    /// [`ModelError::Hparam`] when the configuration fails its validity rule.
+    pub fn set_rope_scaling(&mut self, scaling: RopeScaling) -> Result<(), ModelError> {
+        scaling
+            .validate()
+            .map_err(|why| ModelError::Hparam(format!("rope scaling: {why}")))?;
+        self.rope_scaling = scaling;
+        Ok(())
     }
 
     /// Whether layer `il` is full attention (`true`) or the gated delta-net (`false`), as the engine's layer loop
@@ -725,7 +749,7 @@ impl<'a> Qwen35Moe<'a> {
                         k_norm,
                         eps: hp.eps,
                         n_rot: hp.n_rot,
-                        rope_base: hp.rope_base,
+                        rope_scaling: self.rope_scaling,
                     };
                     for ti in 0..t {
                         let pos = st.pos + ti as u32;
@@ -943,7 +967,7 @@ impl<'a> Qwen35Moe<'a> {
                         k_norm,
                         eps: hp.eps,
                         n_rot: hp.n_rot,
-                        rope_base: hp.rope_base,
+                        rope_scaling: self.rope_scaling,
                     }
                     .apply_with(
                         &qfull,

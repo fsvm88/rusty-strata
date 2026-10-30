@@ -10,7 +10,7 @@
 use crate::blocks::norm_rope_heads;
 use crate::linear::Matrix;
 use crate::ops::dot;
-use crate::rope::Sections;
+use crate::rope::{RopeScaling, Sections};
 
 /// Indexer shape.
 #[derive(Debug, Clone, Copy)]
@@ -50,8 +50,8 @@ pub struct IndexWeights<'a> {
 pub struct RopeCfg {
     /// Rotated dimensions per head.
     pub n_rot: usize,
-    /// Base frequency.
-    pub base: f32,
+    /// The resolved rope scaling (spec S20); `none` is the trained rotation.
+    pub scaling: RopeScaling,
     /// RMS epsilon.
     pub eps: f32,
 }
@@ -122,7 +122,7 @@ impl IndexCache {
                 hp.dim,
                 rope.n_rot,
                 first as u32,
-                rope.base,
+                &rope.scaling,
                 None,
             );
             self.pooled.extend_from_slice(&normed);
@@ -165,7 +165,14 @@ impl IndexCache {
         let mut q = vec![0f32; hp.n_head * hp.dim];
         w.q_proj.matvec(cur, &mut q);
         let qn = norm_rope_heads(
-            &q, &w.q_norm, rope.eps, hp.dim, rope.n_rot, pos as u32, rope.base, sections,
+            &q,
+            &w.q_norm,
+            rope.eps,
+            hp.dim,
+            rope.n_rot,
+            pos as u32,
+            &rope.scaling,
+            sections,
         );
         trace("indexer_q", &qn);
         // the incomplete tail is always visible; complete blocks before it compete

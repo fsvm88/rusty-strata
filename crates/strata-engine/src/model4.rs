@@ -20,7 +20,7 @@ use crate::model::{
 use crate::moe::{MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::{rms_norm_weighted, sigmoid, silu};
 use crate::qsa::{IndexHp, IndexWeights, RopeCfg};
-use crate::rope::Sections;
+use crate::rope::{RopeScaling, Sections, read_rope_scaling};
 
 /// Per-layer-embedding hyperparameters.
 #[derive(Debug, Clone)]
@@ -225,6 +225,8 @@ pub struct Qwen4Exp<'a> {
     layers: Vec<Layer<'a>>,
     /// imrope sections (`rope.dimension_sections`), `None` when the key is absent (see [`read_rope_sections`]).
     pub(crate) rope_sections: Option<Sections>,
+    /// The rope scaling the file carries (spec S20); flags/config replace it before any token runs.
+    pub(crate) rope_scaling: RopeScaling,
 }
 
 fn u64_array(set: &GgufSet, k: &str) -> Result<Vec<u64>, ModelError> {
@@ -518,6 +520,7 @@ impl<'a> Qwen4Exp<'a> {
                 )));
             }
         }
+        let rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
         Ok(Self {
             head: hc_weights(set, "output_hc", dh, hc_rank, hc, false)?,
             hp,
@@ -526,6 +529,7 @@ impl<'a> Qwen4Exp<'a> {
             output,
             layers,
             rope_sections,
+            rope_scaling,
         })
     }
 
@@ -564,6 +568,25 @@ impl<'a> Qwen4Exp<'a> {
         self.rope_sections
     }
 
+    /// The rope scaling the file carries (spec S20), before any flag/config override.
+    #[must_use]
+    pub fn rope_scaling(&self) -> RopeScaling {
+        self.rope_scaling
+    }
+
+    /// Replaces the file's rope scaling with the configuration resolved from the flags and the config file
+    /// (spec S20). Must be called before any token is run; the MTP draft layer reads the main model's scaling.
+    ///
+    /// # Errors
+    /// [`ModelError::Hparam`] when the configuration fails its validity rule.
+    pub fn set_rope_scaling(&mut self, scaling: RopeScaling) -> Result<(), ModelError> {
+        scaling
+            .validate()
+            .map_err(|why| ModelError::Hparam(format!("rope scaling: {why}")))?;
+        self.rope_scaling = scaling;
+        Ok(())
+    }
+
     /// For a sparse layer: stores this token's indexer key and returns the cells the query attends (`None` = all).
     fn sparse_cells(
         &self,
@@ -583,7 +606,7 @@ impl<'a> Qwen4Exp<'a> {
         };
         let rope = RopeCfg {
             n_rot: self.hp.n_rot,
-            base: self.hp.rope_base,
+            scaling: self.rope_scaling,
             eps: self.hp.eps,
         };
         cache.index.append(w, &hp, &rope, cur);
@@ -821,7 +844,7 @@ impl<'a> Qwen4Exp<'a> {
                         k_norm,
                         eps: hp.eps,
                         n_rot: hp.n_rot,
-                        rope_base: hp.rope_base,
+                        rope_scaling: self.rope_scaling,
                     }
                     .apply_with(
                         &qfull,
@@ -1134,7 +1157,7 @@ impl<'a> Qwen4Exp<'a> {
                         k_norm,
                         eps: hp.eps,
                         n_rot: hp.n_rot,
-                        rope_base: hp.rope_base,
+                        rope_scaling: self.rope_scaling,
                     };
                     for ti in 0..t {
                         let pos = st.pos + ti as u32;

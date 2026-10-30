@@ -60,7 +60,7 @@ Reference (read-only, MIT, the llama.cpp fork vendored by upstream Strata, `thir
 | `expert_feed_forward_length` | `n_ff_exp` | no | `feed_forward_length / expert_used_count` (fork fallback); if neither key exists: error. Array-valued: error (U4) |
 | `expert_shared_feed_forward_length` | `n_ff_shexp` | no | `feed_forward_length` (fork fallback `n_ff`); if neither key exists: error |
 | `feed_forward_length` | only as the fallback above | no | |
-| `rope.scaling.type`, `rope.scaling.factor`, `rope.scale_linear` | rope scaling | no | as S17b: absent, or type `none` with factor 1; otherwise `Unsupported` |
+| `rope.scaling.type`, `rope.scaling.factor`, `rope.scaling.original_context_length`, `rope.scaling.yarn_*` | rope scaling | no | read as defaults under [S20](S20-rope-scaling.md) (type `none`/`linear`/`yarn`; other names `Unsupported`); formerly refused |
 | `expert_weights_scale`, `expert_weights_norm`, `expert_gating_func` | | | **not read** by the loader (see Sources); the router scale is 0 and the normalisation is off (`norm_w = false` in the graph) |
 | `attention.clamp_kqv` | | | not read for this arch |
 
@@ -126,9 +126,10 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
 - **S17c-R002 Tensor map:** every required tensor of the table is bound with its dims; a missing required tensor (including
   `output.weight`) is an error naming it; a wrong shape is an error naming the tensor and both dim lists. The biases are optional
   per tensor: a file with some of them, or none, runs with the ones present (llama.cpp does the same).
-- **S17c-R003 Unsupported features are refused:** fused QKV, `attn_output.bias`, QK-norm tensors, rope scaling, per-layer expert
+- **S17c-R003 Unsupported features are refused:** fused QKV, `attn_output.bias`, QK-norm tensors, per-layer expert
   widths, `value_length != key_length`, `rope.dimension_count != key_length`: each gives an `Unsupported` or `Hparam` error, never
-  a silent approximation.
+  a silent approximation. **Amended (S20):** rope scaling is accepted when configured (the keys are read
+  and resolved under [S20](S20-rope-scaling.md)); an unknown scaling type name is still refused.
 - **S17c-R004 Forward equals the reference:** the logits of every position of a tiny random model with biases and a shared expert
   match an independent f64 implementation of the graph above within `1e-4 * (1 + |want|)` (`tests/qwen2moe_reference.rs`).
 - **S17c-R005 Chunk invariance:** `forward_batch` (last row) and `forward_batch_all` (every row) are bit-identical to feeding the
