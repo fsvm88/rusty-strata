@@ -486,7 +486,7 @@ impl DeltaMixer {
 
 /// Appends the quantisation of `x` (`n` values) into each activation type of `kinds` that is quantised (each once; the
 /// f32 kinds read `x` as it is).
-fn quantise(
+pub(crate) fn quantise(
     ops: &Ops,
     g: &mut Graph,
     pair: &QuantPair,
@@ -506,7 +506,7 @@ fn quantise(
 }
 
 /// The quantised input of activation type `kind` (for f32 kinds, `x` itself), as the matvec takes it.
-fn act_in<'a>(
+pub(crate) fn act_in<'a>(
     pair: &'a QuantPair,
     x: &'a wgpu::Buffer,
     kind: ActKind,

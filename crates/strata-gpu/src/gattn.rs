@@ -1,0 +1,418 @@
+//! The gated full-attention mixer of the qwen4exp and qwen35moe full-attention layers on the device (spec S19-R091, G6d):
+//! the device twin of the `Mixer::Attn` branch of `Qwen4Exp::forward` (`strata_engine::model4`).
+//!
+//! One token is pushed into a [`Graph`] as dispatches, in the order of the CPU branch: the quantised projections q
+//! (which holds the query and the output gate, `2 * head_dim` rows per head), k and v; the query/gate split; the per-head
+//! RMS norm of q and k; the partial NEOX rope with imrope sections; the append of k and v to the device KV cache; dense
+//! single-token GQA attention (`attention_decode.wgsl`, no indexer: exact within the engine's `dense_limit`); the sigmoid
+//! output gate; the output projection. The rope angles are a host table written at push time, as S19-R006 does for the
+//! dense layers. The KV cache is f32 and stays on the device.
+//!
+//! Each [`GatedAttention::push`] takes the position of the token it computes: the graph of that push must be executed
+//! before the next push, because the position is written to the device when the push is made.
+
+use strata_engine::rope::{Sections, pair_on_extra_track};
+
+use crate::delta::{MixerMatrix, act_in, quantise};
+use crate::gpu::{Gpu, GpuError, f32_bytes};
+use crate::graph::{Graph, Step};
+use crate::kquant::WeightKind;
+use crate::layer::{check_len, check_matrix};
+use crate::ops::{AttnBuffers, AttnDims, Ops, pipeline};
+use crate::scratch::QuantPair;
+
+/// Shape of the gated attention (the attention keys of the engine's `Hp4`, plus the model width).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GattnShape {
+    /// Model width (the input and output of the mixer).
+    pub embd: usize,
+    /// Query heads.
+    pub n_head: usize,
+    /// Key/value heads (`n_head` must be a multiple of it).
+    pub n_kv_head: usize,
+    /// Head dimension (at most 256).
+    pub head_dim: usize,
+    /// Rotated dimensions per head (even, at most `head_dim`); the rest of each head passes through.
+    pub n_rot: usize,
+    /// RMS norm epsilon.
+    pub eps: f32,
+    /// RoPE frequency base.
+    pub rope_base: f32,
+    /// KV cache capacity in cells.
+    pub max_ctx: usize,
+}
+
+/// The weights of one gated attention layer. `q` is `[2 * n_head * head_dim, embd]` (query rows, then the gate rows, per
+/// head), `k` and `v` are `[n_kv_head * head_dim, embd]`, `o` is `[embd, n_head * head_dim]`. `q_norm` and `k_norm` are
+/// the f32 per-head RMS gains `[head_dim]`.
+#[derive(Clone, Copy)]
+pub struct GattnWeights<'a> {
+    /// Query and gate projection.
+    pub q: MixerMatrix<'a>,
+    /// Key projection.
+    pub k: MixerMatrix<'a>,
+    /// Value projection.
+    pub v: MixerMatrix<'a>,
+    /// Output projection.
+    pub o: MixerMatrix<'a>,
+    /// Query RMS gain `[head_dim]`.
+    pub q_norm: &'a [f32],
+    /// Key RMS gain `[head_dim]`.
+    pub k_norm: &'a [f32],
+}
+
+/// The rope angle table of one token: `(cos, sin)` of each of the `n_rot / 2` pairs, interleaved as `cs[2i]`, `cs[2i+1]`.
+/// Computed as `rope::rope_text_with` computes its angles (the repeated f32 multiplication of `pair_cos_sin`, then
+/// `cos` and `sin` in f32); a pair on the imrope extra track gets `(1, 0)`.
+fn rope_pairs(n_rot: usize, pos: u32, freq_base: f32, sections: Option<&Sections>) -> Vec<f32> {
+    let theta_scale = freq_base.powf(-2.0 / n_rot as f32);
+    let mut theta = pos as f32;
+    let mut out = Vec::with_capacity(n_rot);
+    for pair in 0..n_rot / 2 {
+        if sections.is_some_and(|s| pair_on_extra_track(pair, s)) {
+            out.extend([1.0, 0.0]);
+        } else {
+            out.extend([theta.cos(), theta.sin()]);
+        }
+        theta *= theta_scale;
+    }
+    out
+}
+
+/// The compiled pipelines of the three kernels of this layer that the device has no other op for.
+struct Kernels {
+    split: wgpu::ComputePipeline,
+    rope: wgpu::ComputePipeline,
+    gate: wgpu::ComputePipeline,
+}
+
+impl Kernels {
+    fn new(gpu: &Gpu) -> Self {
+        Self {
+            split: pipeline(
+                gpu,
+                "gattn_split",
+                include_str!("shaders/gattn_split.wgsl"),
+                "main",
+            ),
+            rope: pipeline(
+                gpu,
+                "gattn_rope",
+                include_str!("shaders/gattn_rope.wgsl"),
+                "main",
+            ),
+            gate: pipeline(
+                gpu,
+                "gattn_gate",
+                include_str!("shaders/gattn_gate.wgsl"),
+                "main",
+            ),
+        }
+    }
+}
+
+/// A projection on the device: its weight buffer and kind.
+struct Proj {
+    w: wgpu::Buffer,
+    kind: WeightKind,
+}
+
+/// The gated full-attention mixer of one layer on the device (spec S19-R091), with its KV cache.
+pub struct GatedAttention {
+    shape: GattnShape,
+    sections: Option<Sections>,
+    kernels: Kernels,
+    q: Proj,
+    k: Proj,
+    v: Proj,
+    o: Proj,
+    q_norm: wgpu::Buffer,
+    k_norm: wgpu::Buffer,
+    /// Keys `[max_ctx][n_kv][head_dim]` and values, f32, persistent.
+    kc: wgpu::Buffer,
+    vc: wgpu::Buffer,
+    /// The quantised input of the projections (`embd` values) and of the output projection (`n_head * head_dim`).
+    xq: QuantPair,
+    aq: QuantPair,
+    /// The rope angles of the position (`n_rot` values) and the token uniform `{pos, pos + 1}`.
+    cs: wgpu::Buffer,
+    tok: wgpu::Buffer,
+    qfull: wgpu::Buffer,
+    kraw: wgpu::Buffer,
+    vraw: wgpu::Buffer,
+    qraw: wgpu::Buffer,
+    gate: wgpu::Buffer,
+    qn: wgpu::Buffer,
+    kn: wgpu::Buffer,
+    q_rot: wgpu::Buffer,
+    /// Score scratch `[n_head][max_ctx]`.
+    sc: wgpu::Buffer,
+    /// The attention output, gated in place.
+    att: wgpu::Buffer,
+}
+
+impl GatedAttention {
+    /// Checks every shape and weight (before any upload), uploads the weights, and allocates the KV cache (zeroed) and the
+    /// scratch of one token.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a shape or weight that does not fit: a zero dimension, `head_dim` over 256, an odd or
+    /// oversized `n_rot`, `n_head` not a multiple of `n_kv_head`, non-positive `eps` or `rope_base`, sections with a
+    /// zero sum, or a matrix or gain of the wrong size or a kind that cannot hold its columns.
+    pub fn new(
+        ops: &Ops,
+        shape: GattnShape,
+        sections: Option<Sections>,
+        w: &GattnWeights,
+    ) -> Result<Self, GpuError> {
+        let gpu = ops.gpu();
+        let s = shape;
+        let bad = |m: String| Err(GpuError::Shape(m));
+        if s.embd == 0 || s.n_head == 0 || s.n_kv_head == 0 || s.head_dim == 0 || s.max_ctx == 0 {
+            return bad("every dimension must be positive".into());
+        }
+        if s.head_dim > 256 {
+            return bad(format!("head_dim {} must be at most 256", s.head_dim));
+        }
+        if s.n_rot < 2 || !s.n_rot.is_multiple_of(2) || s.n_rot > s.head_dim {
+            return bad(format!(
+                "n_rot {} must be even, at least 2 and at most head_dim {}",
+                s.n_rot, s.head_dim
+            ));
+        }
+        if !s.n_head.is_multiple_of(s.n_kv_head) {
+            return bad("n_head must be a multiple of n_kv_head".into());
+        }
+        if !(s.eps > 0.0 && s.rope_base > 0.0 && s.rope_base.is_finite()) {
+            return bad("eps and rope_base must be positive".into());
+        }
+        if sections.is_some_and(|sec| sec.iter().sum::<usize>() == 0) {
+            return bad("rope sections must have a positive sum".into());
+        }
+        let (e, hd, nh, nkv) = (s.embd, s.head_dim, s.n_head, s.n_kv_head);
+        let (qdim, kvdim) = (nh * hd, nkv * hd);
+        check_matrix("q", w.q.bytes, 2 * qdim, e, w.q.kind)?;
+        check_matrix("k", w.k.bytes, kvdim, e, w.k.kind)?;
+        check_matrix("v", w.v.bytes, kvdim, e, w.v.kind)?;
+        check_matrix("o", w.o.bytes, e, qdim, w.o.kind)?;
+        check_len("q_norm", w.q_norm.len(), hd)?;
+        check_len("k_norm", w.k_norm.len(), hd)?;
+
+        let kernels = Kernels::new(gpu);
+        let (xq, _) = QuantPair::new(gpu, e)?;
+        let (aq, _) = QuantPair::new(gpu, qdim)?;
+        let f32s = |n: usize| ops.buf_zero(n as u64 * 4);
+        let cache_bytes = (s.max_ctx * kvdim * 4) as u64;
+        Ok(Self {
+            shape,
+            sections,
+            kernels,
+            q: Proj {
+                w: gpu.upload(w.q.bytes),
+                kind: w.q.kind,
+            },
+            k: Proj {
+                w: gpu.upload(w.k.bytes),
+                kind: w.k.kind,
+            },
+            v: Proj {
+                w: gpu.upload(w.v.bytes),
+                kind: w.v.kind,
+            },
+            o: Proj {
+                w: gpu.upload(w.o.bytes),
+                kind: w.o.kind,
+            },
+            q_norm: ops.buf_f32(w.q_norm),
+            k_norm: ops.buf_f32(w.k_norm),
+            kc: ops.buf_zero(cache_bytes),
+            vc: ops.buf_zero(cache_bytes),
+            xq,
+            aq,
+            cs: f32s(s.n_rot),
+            tok: gpu.uniform(&[0, 0, 0, 0]),
+            qfull: f32s(2 * qdim),
+            kraw: f32s(kvdim),
+            vraw: f32s(kvdim),
+            qraw: f32s(qdim),
+            gate: f32s(qdim),
+            qn: f32s(qdim),
+            kn: f32s(kvdim),
+            q_rot: f32s(qdim),
+            sc: ops.buf_zero((nh * s.max_ctx) as u64 * 4),
+            att: f32s(qdim),
+        })
+    }
+
+    /// Appends one token's mixer to `g`: `input` (`embd` f32, the normed input of the layer) to `output` (`embd` f32, the
+    /// output projection, without a residual). `pos` is the token's position: the rope angles and the token uniform are
+    /// written to the device now, so the graph must run before the next push.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] when `pos` is outside the cache (`pos >= max_ctx`); nothing is written then.
+    pub fn push(
+        &self,
+        ops: &Ops,
+        g: &mut Graph,
+        input: &wgpu::Buffer,
+        output: &wgpu::Buffer,
+        pos: usize,
+    ) -> Result<(), GpuError> {
+        let s = self.shape;
+        if pos >= s.max_ctx {
+            return Err(GpuError::Shape(format!(
+                "position {pos} is outside the cache of {} cells",
+                s.max_ctx
+            )));
+        }
+        let gpu = ops.gpu();
+        let (e, hd, nh, nkv) = (s.embd, s.head_dim, s.n_head, s.n_kv_head);
+        let (qdim, kvdim) = (nh * hd, nkv * hd);
+        let p = pos as u32;
+        let tok: Vec<u8> = [p, p + 1, 0, 0]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        gpu.write(&self.tok, &tok);
+        gpu.write(
+            &self.cs,
+            &f32_bytes(&rope_pairs(s.n_rot, p, s.rope_base, self.sections.as_ref())),
+        );
+
+        // q (with the gate rows), k, v: one quantisation of the input per activation type
+        quantise(
+            ops,
+            g,
+            &self.xq,
+            input,
+            &[self.q.kind.act(), self.k.kind.act(), self.v.kind.act()],
+            e,
+        );
+        for (proj, y, rows) in [
+            (&self.q, &self.qfull, 2 * qdim),
+            (&self.k, &self.kraw, kvdim),
+            (&self.v, &self.vraw, kvdim),
+        ] {
+            let (qa, da) = act_in(&self.xq, input, proj.kind.act());
+            g.push(ops.matvec_kind(proj.kind, &proj.w, qa, da, y, rows as u32, e as u32));
+        }
+        // the query and the gate, then the per-head norm of q and k (blocks::QkNormRope)
+        g.push(Step::new(
+            gpu,
+            &self.kernels.split,
+            &[
+                (0, &self.qfull),
+                (1, &self.qraw),
+                (2, &self.gate),
+                (3, &gpu.uniform(&[nh as u32, hd as u32, 0, 0])),
+            ],
+            [((qdim as u32).div_ceil(64)).max(1), 1, 1],
+        ));
+        g.push(ops.rmsnorm(
+            &self.qraw,
+            &self.q_norm,
+            &self.qn,
+            hd as u32,
+            nh as u32,
+            s.eps,
+        ));
+        g.push(ops.rmsnorm(
+            &self.kraw,
+            &self.k_norm,
+            &self.kn,
+            hd as u32,
+            nkv as u32,
+            s.eps,
+        ));
+        // partial rope: the query into scratch, the key straight into the cache cell of the token
+        g.push(self.rope_step(gpu, &self.qn, &self.q_rot, nh, hd, 0));
+        g.push(self.rope_step(gpu, &self.kn, &self.kc, nkv, hd, kvdim));
+        g.push(ops.copy_pos(&self.vraw, &self.vc, &self.tok, kvdim as u32));
+        g.push(ops.attention(
+            &AttnBuffers {
+                q: &self.q_rot,
+                kc: &self.kc,
+                vc: &self.vc,
+                sc: &self.sc,
+                out: &self.att,
+            },
+            &self.tok,
+            AttnDims {
+                n_head: nh as u32,
+                n_kv: nkv as u32,
+                hd: hd as u32,
+                max_ctx: s.max_ctx as u32,
+            },
+        ));
+        // the output gate, then the output projection (attention.rs: sigmoid(gate) after the weighted sum)
+        g.push(Step::new(
+            gpu,
+            &self.kernels.gate,
+            &[
+                (0, &self.att),
+                (1, &self.gate),
+                (2, &gpu.uniform(&[qdim as u32, 0, 0, 0])),
+            ],
+            [((qdim as u32).div_ceil(64)).max(1), 1, 1],
+        ));
+        quantise(ops, g, &self.aq, &self.att, &[self.o.kind.act()], qdim);
+        let (qa, da) = act_in(&self.aq, &self.att, self.o.kind.act());
+        g.push(ops.matvec_kind(
+            self.o.kind,
+            &self.o.w,
+            qa,
+            da,
+            output,
+            e as u32,
+            qdim as u32,
+        ));
+        Ok(())
+    }
+
+    /// The partial rope of `rows` rows of `hd` values from `src` into `dst` at the token's cell (`stride` 0 for scratch,
+    /// `n_kv * hd` for the cache).
+    fn rope_step(
+        &self,
+        gpu: &Gpu,
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+        rows: usize,
+        hd: usize,
+        stride: usize,
+    ) -> Step {
+        let p = gpu.uniform(&[
+            rows as u32,
+            hd as u32,
+            self.shape.n_rot as u32,
+            stride as u32,
+        ]);
+        Step::new(
+            gpu,
+            &self.kernels.rope,
+            &[(0, src), (1, &self.cs), (2, dst), (3, &p), (4, &self.tok)],
+            [((rows * hd) as u32).div_ceil(64).max(1), 1, 1],
+        )
+    }
+
+    /// Zeroes the KV cache, for a new sequence. Takes effect at the next graph execution.
+    pub fn reset(&self, ops: &Ops) {
+        let gpu = ops.gpu();
+        let bytes = self.shape.max_ctx * self.shape.n_kv_head * self.shape.head_dim * 4;
+        gpu.write(&self.kc, &vec![0u8; bytes]);
+        gpu.write(&self.vc, &vec![0u8; bytes]);
+    }
+
+    /// The first `cells` cells of the KV cache as the CPU layout `[cell][n_kv][head_dim]`: keys, then values. Waits for
+    /// the device.
+    ///
+    /// # Errors
+    /// As [`Gpu::download_f32`].
+    pub fn kv_host(&self, ops: &Ops, cells: usize) -> Result<(Vec<f32>, Vec<f32>), GpuError> {
+        let gpu = ops.gpu();
+        let n = cells * self.shape.n_kv_head * self.shape.head_dim;
+        Ok((
+            gpu.download_f32(&self.kc, n)?,
+            gpu.download_f32(&self.vc, n)?,
+        ))
+    }
+}

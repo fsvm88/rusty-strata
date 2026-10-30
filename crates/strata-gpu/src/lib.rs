@@ -23,9 +23,11 @@
 mod attn;
 mod delta;
 mod engine;
+mod gattn;
 mod gdn;
 mod gpu;
 mod graph;
+mod hc;
 mod kquant;
 mod layer;
 mod matvec;
@@ -40,9 +42,11 @@ pub use engine::{
     DEFAULT_VRAM_RESERVE, DeviceLoss, DevicePlacement, EngineError, EngineOptions, GpuEngine,
     HybridEngine, Loaded, Placement, Split, load_on, load_on_traced, load_prefix_traced,
 };
+pub use gattn::{GatedAttention, GattnShape, GattnWeights};
 pub use gdn::GdnStep;
 pub use gpu::{Gpu, GpuError, f32_bytes, free_vram_from};
 pub use graph::{Copy, Graph, Step, Timer, step_spans_ns};
+pub use hc::{HcRead, HcShape, HcWeights, HcWrite};
 pub use kquant::{ActKind, AttnKinds, LayerKinds, MoeKinds, WeightKind, iq2s_grid_bytes};
 pub use layer::{AttnArch, AttnBias, DenseLayer, LayerShape, LayerTrace, LayerWeights};
 pub use matvec::{Call, DeviceMatrix, MatvecKernels, Weights, batch_wall_ns, gpu_spans_ns};
