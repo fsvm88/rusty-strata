@@ -47,3 +47,4 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - The service stayed `active` with `loaded: false` through every run (`curl localhost:8080/health` after the GPU tests and the bench).
 - S12d-R012 (OpenAI Chat streamed call start, Args, Call): spec, tests (tools.rs, tool_choice.rs), code done; fmt/clippy/strata-server tests green; not committed (uncommitted, see git status).
 - S12d-R013 (streamed call on Anthropic Messages and Responses): spec (S12d R013, S12b/S12c status), tests (anthropic.rs, responses.rs), code done; fmt/clippy/strata-server tests green; not committed (uncommitted, see git status).
+- S12d-R015 (upstream #210 value and block ends): spec (S12d R015, status), tests (tools.rs, reasoning_rescue.rs), code done; clippy and strata-server tests green; spec-coverage S12d 15/15; not committed.

@@ -533,3 +533,158 @@ fn an_unreadable_block_after_its_start_still_ends_as_a_call() {
         "{ev:?}"
     );
 }
+
+/// A get_weather call whose `city` value is `value` (S12d-R015 tests).
+fn call_with_city(value: &str) -> String {
+    format!(
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\n{value}\n</parameter>\n</function>\n</tool_call>"
+    )
+}
+
+// covers S12d-R015
+#[test]
+fn a_value_holding_a_parameter_close_tag_is_kept() {
+    let body = call_with_city("a </parameter> b");
+    let ev = merged(run(&[&body]));
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    let ToolEvent::Call { arguments, .. } = &ev[0] else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(arguments["city"], "a </parameter> b");
+    let streamed_ev = run_streaming(&[&body]);
+    let (text, args) = streamed(&streamed_ev);
+    assert_eq!(args["city"], "a </parameter> b");
+    assert_eq!(text, strata_template::py_json::dumps(&args, None, false));
+}
+
+// covers S12d-R015
+#[test]
+fn a_value_holding_a_tool_call_close_tag_keeps_the_call_whole() {
+    let body = format!("{}\ndone", call_with_city("x </tool_call> y"));
+    let ev = merged(run(&[&body]));
+    assert_eq!(ev.len(), 2, "{ev:?}");
+    let ToolEvent::Call { arguments, .. } = &ev[0] else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(arguments["city"], "x </tool_call> y");
+    assert_eq!(ev[1], ToolEvent::Content("\ndone".into()));
+}
+
+// covers S12d-R015
+#[test]
+fn a_value_holding_both_tags_and_a_following_parameter() {
+    let body = "<tool_call>\n<function=get_weather>\n<parameter=city>\n</parameter>\n</tool_call>\nthen <parameter=x>\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
+    let ev = merged(run(&[body]));
+    let ToolEvent::Call { arguments, .. } = &ev[0] else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(
+        arguments["city"],
+        "</parameter>\n</tool_call>\nthen <parameter=x>"
+    );
+    assert_eq!(
+        arguments["days"], 3,
+        "the parameter after the value is read"
+    );
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    let body = "<tool_call>\n<function=get_weather>\n<parameter=city>\nA </parameter>\n</tool_call>\nB\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
+    let ev = merged(run(&[body]));
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    let ToolEvent::Call { arguments, .. } = &ev[0] else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(
+        arguments["city"],
+        "A </parameter>\n</tool_call>\nB\n<parameter=days>\n3"
+    );
+    assert!(
+        arguments.get("days").is_none(),
+        "inside the value, not a parameter"
+    );
+}
+
+// covers S12d-R015
+#[test]
+fn a_value_holding_a_function_close_tag() {
+    let body = call_with_city("f </function> g");
+    let ev = merged(run(&[&body]));
+    let ToolEvent::Call { arguments, .. } = &ev[0] else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(arguments["city"], "f </function> g");
+}
+
+// covers S12d-R015
+#[test]
+fn undecided_follower_gives_the_same_result_char_by_char() {
+    let body = format!(
+        "Note: {}\nend",
+        call_with_city("q </parameter> r </parameter>\n</tool_call> s")
+    );
+    let whole_plain = merged(run(&[&body]));
+    let whole_stream = run_streaming(&[&body]);
+    let chars: Vec<String> = body.chars().map(String::from).collect();
+    let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
+    assert_eq!(merged(run(&refs)), whole_plain);
+    // the piece boundaries of the Args may differ with chunking (R012 h); the text and the call do not
+    assert_eq!(streamed(&run_streaming(&refs)), streamed(&whole_stream));
+    let ToolEvent::Call { arguments, .. } = whole_plain
+        .iter()
+        .find(|e| matches!(e, ToolEvent::Call { .. }))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        arguments["city"],
+        "q </parameter> r </parameter>\n</tool_call> s"
+    );
+}
+
+// covers S12d-R015
+#[test]
+fn streamed_text_of_such_a_value_equals_the_json_of_the_final_arguments() {
+    let body = call_with_city("a </parameter> b </tool_call> c </parameter>d");
+    let ev = run_streaming(&[&body]);
+    let (text, args) = streamed(&ev);
+    assert_eq!(
+        args["city"],
+        "a </parameter> b </tool_call> c </parameter>d"
+    );
+    assert_eq!(text, strata_template::py_json::dumps(&args, None, false));
+    // and streamed one character at a time, the same pieces
+    let chars: Vec<String> = body.chars().map(String::from).collect();
+    let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
+    assert_eq!(streamed(&run_streaming(&refs)), (text, args));
+}
+
+// covers S12d-R015
+#[test]
+fn a_cut_call_whose_value_holds_a_close_tag_keeps_what_was_sent() {
+    let cut = "<tool_call>\n<function=get_weather>\n<parameter=city>\nx </parameter> y";
+    // not streamed: the output ends inside the block, so it is content (R005)
+    assert_eq!(merged(run(&[cut])), vec![ToolEvent::Content(cut.into())]);
+    // streamed: the call started, so it ends with the text sent before the tag (R012 f)
+    let ev = run_streaming(&[cut]);
+    let (text, args) = streamed(&ev);
+    assert_eq!(args, json!({"city": "x"}));
+    assert_eq!(text, r#"{"city": "x"}"#);
+}
+
+// covers S12d-R015
+#[test]
+fn a_call_without_its_function_close_still_ends_at_the_tool_call_close() {
+    // the walk is incomplete at the end of the block, so the end of the output falls back to the first closer (S12d-R015 c)
+    let body =
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</tool_call>";
+    let ev = merged(run(&[body, " after"]));
+    let ToolEvent::Call { arguments, .. } = &ev[0] else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(arguments["city"], "Paris");
+    assert_eq!(ev[1], ToolEvent::Content(" after".into()));
+    let streamed_ev = run_streaming(&[body]);
+    let (text, args) = streamed(&streamed_ev);
+    assert_eq!(args["city"], "Paris");
+    assert_eq!(text, r#"{"city": "Paris"}"#);
+}

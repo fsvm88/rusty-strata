@@ -51,6 +51,8 @@ pub struct ToolParser {
     streaming: bool,
     /// the call being streamed, if its start has been sent (S12d-R012)
     stream: Option<Streamed>,
+    /// the output has ended: a block the walk cannot close ends at its first `</tool_call>` (S12d-R015 c)
+    last: bool,
 }
 
 /// Markdown code state of the answer text (S12d-R011): inside a ``` fence, or after an unclosed single backtick.
@@ -138,6 +140,7 @@ impl ToolParser {
             bare: false,
             streaming: false,
             stream: None,
+            last: false,
         }
     }
 
@@ -175,11 +178,11 @@ impl ToolParser {
         let mut out = Vec::new();
         loop {
             if self.in_call {
-                let close = self.buf.find(CLOSE);
+                let end = block_end(&self.buf, self.last);
                 if self.streaming && !self.recover {
-                    self.stream_step(close.unwrap_or(self.buf.len()), &mut out);
+                    self.stream_step(end.unwrap_or(self.buf.len()), &mut out);
                 }
-                let Some(j) = close else { break };
+                let Some(j) = end else { break };
                 let body: String = self.buf.drain(..j).collect();
                 self.buf.drain(..CLOSE.len());
                 self.in_call = false;
@@ -206,7 +209,7 @@ impl ToolParser {
             }
             if self.bare {
                 // S12d-R011: the call ends at its </function>; an immediately following stray </tool_call> is dropped
-                let Some(e) = self.buf.find(FUNC_END).map(|i| i + FUNC_END.len()) else {
+                let Some(e) = function_end(&self.buf, false) else {
                     break;
                 };
                 let after = &self.buf[e..];
@@ -277,6 +280,18 @@ impl ToolParser {
 
     /// Ends the stream: held text and a cut call become content, except a call already started (S12d-R012 f).
     pub fn finish(&mut self) -> Vec<ToolEvent> {
+        let mut out = Vec::new();
+        if self.in_call {
+            // the output has ended: a block the walk cannot close ends at its first `</tool_call>` (S12d-R015 c)
+            self.last = true;
+            out = self.push("");
+        }
+        out.extend(self.finish_cut());
+        out
+    }
+
+    /// The end of the output, once any block that can close has closed.
+    fn finish_cut(&mut self) -> Vec<ToolEvent> {
         if let Some(s) = self.stream.take() {
             self.in_call = false;
             self.trimmed.clear();
@@ -293,7 +308,7 @@ impl ToolParser {
             ];
         }
         if self.bare {
-            if let Some(e) = self.buf.find(FUNC_END).map(|i| i + FUNC_END.len()) {
+            if let Some(e) = function_end(&self.buf, true) {
                 // a complete bare call: a stray closer right after it is dropped, the rest is content
                 let body: String = self.buf.drain(..e).collect();
                 let mut out = self.bare_call(body);
@@ -380,7 +395,7 @@ impl ToolParser {
         let mut calls = Vec::new();
         while !rest.is_empty() {
             let text = self.as_function(&rest).unwrap_or_else(|| rest.clone());
-            let end = text.find("</function>").map(|i| i + "</function>".len());
+            let end = function_end(&text, true);
             let (one, tail) = text.split_at(end.unwrap_or(text.len()));
             calls.push(self.parse_call(one)?);
             if end.is_none() {
@@ -424,6 +439,131 @@ impl ToolParser {
     }
 }
 
+/// Where a parameter value ends in `text` (S12d-R015 a): at the first `</parameter>` followed, after whitespace, by
+/// `<parameter=` or `</function>`. A `</parameter>` followed by other text is value text. `None`: no end is known yet;
+/// with `final_` a `</parameter>` whose follower is still missing (undecided) ends the value too.
+fn param_end(text: &str, final_: bool) -> Option<usize> {
+    let mut from = 0;
+    while let Some(k) = text[from..].find(PARAM_END) {
+        let at = from + k;
+        let after = text[at + PARAM_END.len()..].trim_start();
+        if after.starts_with(PARAM_START) || after.starts_with(FUNC_END) {
+            return Some(at);
+        }
+        if after.is_empty() || PARAM_START.starts_with(after) || FUNC_END.starts_with(after) {
+            // undecided: what follows it is not yet known, so nothing after it can be decided
+            return final_.then_some(at);
+        }
+        from = at + 1;
+    }
+    None
+}
+
+/// How the walk of a `<function=` body ended (S12d-R015 b).
+enum Walk {
+    /// the `</function>` ends here: the index just past it
+    Done(usize),
+    /// the text is not complete yet
+    Wait,
+    /// after this index the text is not in the call format
+    Junk(usize),
+}
+
+/// Walks a `<function=NAME>` body and its parameters (each ends by `param_end`) up to its `</function>` (R015 b).
+fn walk_function(text: &str, final_: bool) -> Walk {
+    let mut pos = text.len() - text.trim_start().len();
+    if !text[pos..].starts_with(FUNC_START) {
+        return if FUNC_START.starts_with(&text[pos..]) {
+            Walk::Wait
+        } else {
+            Walk::Junk(pos)
+        };
+    }
+    let Some(gt) = text[pos..].find('>') else {
+        return Walk::Wait;
+    };
+    pos += gt + 1;
+    loop {
+        let rest = &text[pos..];
+        let s = rest.trim_start();
+        pos += rest.len() - s.len();
+        if s.starts_with(PARAM_START) {
+            let Some(gt) = text[pos..].find('>') else {
+                return Walk::Wait;
+            };
+            let value = pos + gt + 1;
+            let Some(end) = param_end(&text[value..], final_) else {
+                return Walk::Wait;
+            };
+            pos = value + end + PARAM_END.len();
+        } else if s.starts_with(FUNC_END) {
+            return Walk::Done(pos + FUNC_END.len());
+        } else if s.is_empty() || PARAM_START.starts_with(s) || FUNC_END.starts_with(s) {
+            return Walk::Wait;
+        } else {
+            return Walk::Junk(pos);
+        }
+    }
+}
+
+/// The end (just past its `</function>`) of a `<function=` call at the start of `text` (S12d-R015 b). Where the walk
+/// fails (not in the call format, or cut while `final_`), the first `</function>`, as before; `None` while the call is
+/// still arriving.
+fn function_end(text: &str, final_: bool) -> Option<usize> {
+    match walk_function(text, final_) {
+        Walk::Done(end) => Some(end),
+        Walk::Wait if !final_ => None,
+        Walk::Wait | Walk::Junk(_) => text.find(FUNC_END).map(|i| i + FUNC_END.len()),
+    }
+}
+
+/// Where a block body's `</tool_call>` starts in `text` (S12d-R015 b, c): after the call's `</function>` (found by the
+/// walk), or the first `</tool_call>` for a body not in `<function=` form. `None`: not complete yet.
+fn call_end(text: &str, final_: bool) -> Option<usize> {
+    if !text.trim_start().starts_with(FUNC_START) {
+        return if FUNC_START.starts_with(text.trim_start()) {
+            None
+        } else {
+            text.find(CLOSE)
+        };
+    }
+    match walk_function(text, final_) {
+        Walk::Done(end) => {
+            let rest = &text[end..];
+            let t = rest.trim_start();
+            if t.starts_with(CLOSE) {
+                Some(end + rest.len() - t.len())
+            } else if CLOSE.starts_with(t) {
+                None
+            } else {
+                text[end..].find(CLOSE).map(|i| end + i)
+            }
+        }
+        Walk::Wait => None,
+        Walk::Junk(at) => text[at..].find(CLOSE).map(|i| at + i),
+    }
+}
+
+/// The block end for the buffer (S12d-R015 c): `last` is set once the output has ended, and then a block the walk
+/// cannot close ends at its first `</tool_call>`.
+fn block_end(text: &str, last: bool) -> Option<usize> {
+    call_end(text, last).or_else(|| if last { text.find(CLOSE) } else { None })
+}
+
+/// Where the text of a string value that is still arriving must be held (S12d-R015 d): at the first `<` that could
+/// start `</parameter>` or `</function>`, complete or partial, since either may end the value.
+fn value_hold(cur: &str) -> usize {
+    cur.match_indices('<')
+        .find(|(at, _)| {
+            let tail = &cur[*at..];
+            [PARAM_END, FUNC_END]
+                .iter()
+                .copied()
+                .any(|t| t.starts_with(tail) || tail.starts_with(t))
+        })
+        .map_or(cur.len(), |(at, _)| at)
+}
+
 /// The template-form call in `body` (S12d-R001), its values typed by the declared `schemas`.
 fn parse_template(schemas: &Map<String, Value>, body: &str) -> Option<(String, Value)> {
     let body = body.trim();
@@ -436,16 +576,25 @@ fn parse_template(schemas: &Map<String, Value>, body: &str) -> Option<(String, V
     let mut rest = &rest[gt + 1..];
     let props = schemas.get(name).and_then(|s| s.get("properties"));
     let mut args = Map::new();
-    while let Some(i) = rest.find("<parameter=") {
-        rest = &rest[i + "<parameter=".len()..];
+    loop {
+        // the parameters are over at the `</function>` that ends them (S12d-R015 b)
+        let stop = rest.find(FUNC_END).unwrap_or(rest.len());
+        let Some(i) = rest.find(PARAM_START).filter(|&i| i < stop) else {
+            break;
+        };
+        rest = &rest[i + PARAM_START.len()..];
         let gt = rest.find('>')?;
         let pname = rest[..gt].to_owned();
         rest = &rest[gt + 1..];
-        let (value, after) = match rest.find("</parameter>") {
-            Some(end) => (&rest[..end], &rest[end + "</parameter>".len()..]),
-            None => match rest.find("</function>") {
-                Some(end) => (&rest[..end], &rest[end..]),
-                None => (rest, ""),
+        // the value ends at its accepted `</parameter>` (R015 a); without one, at the first closer, as a fallback
+        let (value, after) = match param_end(rest, true) {
+            Some(end) => (&rest[..end], &rest[end + PARAM_END.len()..]),
+            None => match rest.find(PARAM_END) {
+                Some(end) => (&rest[..end], &rest[end + PARAM_END.len()..]),
+                None => match rest.find(FUNC_END) {
+                    Some(end) => (&rest[..end], &rest[end..]),
+                    None => (rest, ""),
+                },
             },
         };
         rest = after;
@@ -500,6 +649,8 @@ pub struct ReasonCalls {
     code: Code,
     /// a reasoning run is open: no answer text has arrived since it started
     open: bool,
+    /// the reasoning has ended: a candidate may close by the fallback (S12d-R015 c)
+    last: bool,
     /// declared calls delivered from the reasoning (S15-R023)
     pub rescued: usize,
     /// declared, well-formed calls kept as reasoning text: followed by text, or the turn was cut (S15-R023)
@@ -518,6 +669,7 @@ impl ReasonCalls {
             pending: Vec::new(),
             code: Code::new(),
             open: false,
+            last: false,
             rescued: 0,
             refused: 0,
         }
@@ -620,7 +772,7 @@ impl ReasonCalls {
             }
             // buf starts with `<tool_call>`: a candidate (S12d-R014 b, c)
             let body_start = OPEN.len();
-            let Some(e) = self.buf[body_start..].find(CLOSE) else {
+            let Some(e) = block_end(&self.buf[body_start..], self.last) else {
                 if self.buf.len() > RCALL_MAX {
                     self.refuse_opener(out);
                     continue;
@@ -653,6 +805,10 @@ impl ReasonCalls {
     /// The end of the reasoning: a candidate still open is reasoning text; pending calls are acts only when the end is
     /// natural and nothing but whitespace came after them; any other held text is reasoning text too.
     fn settle(&mut self, out: &mut Vec<ReasonEvent>, natural: bool) {
+        // the end is known now: a candidate that closes only by the fallback (S12d-R015 c) is read as such
+        self.last = true;
+        self.scan(out);
+        self.last = false;
         if self.buf.starts_with(OPEN) {
             self.release(out, false);
         } else if !self.pending.is_empty() {
@@ -744,25 +900,6 @@ fn unframe(raw: &str) -> &str {
     v.strip_suffix('\n').unwrap_or(v)
 }
 
-/// The index of the first `</` in `text` that may still open a closing tag (`</parameter>`, `</function>`,
-/// `</tool_call>`), if there is one: a partial tag at the end counts (S12d-R012 c).
-fn pending_close(text: &str) -> Option<usize> {
-    let mut from = 0;
-    while let Some(k) = text[from..].find("</") {
-        let at = from + k;
-        let tail = &text[at..];
-        if [PARAM_END, FUNC_END, CLOSE]
-            .iter()
-            .any(|t| t.starts_with(tail) || tail.starts_with(t))
-        {
-            return Some(at);
-        }
-        from = at + 2;
-    }
-    // a `<` at the end may be the first byte of one of those tags
-    text.ends_with('<').then(|| text.len() - 1)
-}
-
 /// `text` as the inside of a JSON string, as Python's `json.dumps(ensure_ascii=False)` writes it (per character).
 fn json_text(text: &str) -> String {
     let q = py_json::dumps(&Value::String(text.to_owned()), None, false);
@@ -778,6 +915,8 @@ enum Member {
     Text { value: usize, done: usize },
     /// a value of another type, sent whole once its `</parameter>` is in; `value` is where its raw text starts
     Raw { value: usize },
+    /// the structural `</function>` came: no more parameters
+    Done,
 }
 
 /// A template-form call whose arguments are being sent as they are written (spec S12d-R012). The JSON text sent so far
@@ -851,42 +990,57 @@ impl Streamed {
         out.push_str(piece);
     }
 
-    /// Reads `body` (the block so far) up to its first `</function>` and returns the JSON text that is now safe to
-    /// send. Text after a `</function>` is left to the final parse (S12d-R012 e).
+    /// Reads `body` (the block so far, or the whole block) and returns the JSON text that is now safe to send (S12d-R012,
+    /// S12d-R015 d). Text after the structural `</function>` is left to the final parse (R012 e).
     fn advance(&mut self, body: &str) -> String {
-        let limit = body.find(FUNC_END).unwrap_or(body.len());
         let mut out = String::new();
         loop {
             match self.member {
+                Member::Done => break,
                 Member::Between => {
-                    let rest = &body[self.pos..limit];
-                    let Some(a) = rest.find(PARAM_START) else {
-                        // keep from a possible partial opener or closer: the block may end (and its body shrink) there
-                        let hold = rest.len() - ToolParser::holdback(rest, PARAM_START);
-                        self.pos += pending_close(rest).map_or(hold, |p| p.min(hold));
+                    // a position past the text (a value read across a closer that the block did not keep) waits
+                    let Some(rest) = body.get(self.pos..) else {
                         break;
                     };
-                    let name_at = self.pos + a + PARAM_START.len();
-                    let Some(gt) = body[name_at..limit].find('>') else {
-                        self.pos += a;
+                    let t = rest.trim_start();
+                    let at = self.pos + rest.len() - t.len();
+                    if t.starts_with(PARAM_START) {
+                        let name_at = at + PARAM_START.len();
+                        let Some(gt) = body[name_at..].find('>') else {
+                            self.pos = at;
+                            break;
+                        };
+                        self.key = body[name_at..name_at + gt].to_owned();
+                        let value = name_at + gt + 1;
+                        self.pos = value;
+                        if self.declared_string() {
+                            let head = format!("{}\"", self.open_member());
+                            self.send(&mut out, &head);
+                            self.member = Member::Text { value, done: 0 };
+                        } else {
+                            self.member = Member::Raw { value };
+                        }
+                    } else if t.starts_with(FUNC_END) {
+                        self.member = Member::Done;
                         break;
-                    };
-                    self.key = body[name_at..name_at + gt].to_owned();
-                    let value = name_at + gt + 1;
-                    self.pos = value;
-                    if self.declared_string() {
-                        let head = format!("{}\"", self.open_member());
-                        self.send(&mut out, &head);
-                        self.member = Member::Text { value, done: 0 };
+                    } else if t.is_empty() || PARAM_START.starts_with(t) || FUNC_END.starts_with(t)
+                    {
+                        self.pos = at;
+                        break;
                     } else {
-                        self.member = Member::Raw { value };
+                        // not in the call format: the final parse decides what this call is
+                        self.member = Member::Done;
+                        break;
                     }
                 }
                 Member::Raw { value } => {
-                    let Some(e) = body[value..limit].find(PARAM_END) else {
+                    let Some(region) = body.get(value..) else {
                         break;
                     };
-                    let v = unframe(&body[value..value + e]);
+                    let Some(e) = param_end(region, false) else {
+                        break;
+                    };
+                    let v = unframe(&region[..e]);
                     let v = serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_owned()));
                     let piece =
                         format!("{}{}", self.open_member(), py_json::dumps(&v, None, false));
@@ -895,8 +1049,10 @@ impl Streamed {
                     self.member = Member::Between;
                 }
                 Member::Text { value, done } => {
-                    let region = &body[value..limit];
-                    if let Some(e) = region.find(PARAM_END) {
+                    let Some(region) = body.get(value..) else {
+                        break;
+                    };
+                    if let Some(e) = param_end(region, false) {
                         // the value is complete: send the rest of its text and close the string
                         let text = unframe(&region[..e]);
                         let rest = text.get(done..).unwrap_or("");
@@ -907,9 +1063,8 @@ impl Streamed {
                         continue;
                     }
                     let cur = region.strip_prefix('\n').unwrap_or(region);
-                    let safe = pending_close(cur).unwrap_or(cur.len());
-                    // trailing whitespace may be trimmed at the end of the block, so it waits too
-                    let safe = cur[..safe].trim_end().len();
+                    // a closer may still end the value, and trailing whitespace may be trimmed: both wait
+                    let safe = cur[..value_hold(cur)].trim_end().len();
                     if safe > done {
                         let piece = json_text(&cur[done..safe]);
                         self.send(&mut out, &piece);

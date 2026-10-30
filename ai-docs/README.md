@@ -36,7 +36,7 @@ Status column is the spec's own status line. Coverage is what `cargo run -q -p x
 | [S12a](specs/S12a-openai-chat.md) | OpenAI Chat Completions | implemented for the text subset |
 | [S12b](specs/S12b-anthropic-messages.md) | Anthropic Messages (+ count_tokens) | implemented for text, thinking, tool use; images and forced `tool_choice` not done |
 | [S12c](specs/S12c-responses.md) | OpenAI Responses (Codex subset) | implemented, stateless |
-| [S12d](specs/S12d-tool-calls.md) | Tool calls (parser, OpenAI wire shape) | implemented for the basic path; forced `tool_choice`; streamed arguments on OpenAI Chat (R012), Anthropic Messages and Responses (R013); custom-tool input not streamed; no real-model stream measured |
+| [S12d](specs/S12d-tool-calls.md) | Tool calls (parser, OpenAI wire shape) | implemented for the basic path; forced `tool_choice`; streamed arguments on OpenAI Chat (R012), Anthropic Messages and Responses (R013); value and block ends of upstream #210 (R015: a value may hold `</parameter>`, `</tool_call>`; MockEngine tests only); custom-tool input not streamed; no real-model stream measured |
 | [S12e](specs/S12e-structured-output.md) | Structured output (`response_format`) | implemented; mock-tested plus one real-model smoke run |
 | [S12f](specs/S12f-slots.md) | Slot save/restore | implemented; real-model verified |
 | [S12h](specs/S12h-security.md) | Host/Origin/CORS protection | implemented |

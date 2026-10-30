@@ -448,3 +448,23 @@ fn rescued_and_refused_calls_are_counted() {
     rc.answer_started();
     assert_eq!((rc.rescued, rc.refused), (0, 1));
 }
+
+// covers S12d-R015
+#[test]
+fn a_rescued_call_whose_value_holds_a_tool_call_close_tag_is_read_whole() {
+    let call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nsee </tool_call> here\n</parameter>\n</function>\n</tool_call>";
+    let mut rc = ReasonCalls::new(schemas());
+    let mut out = Vec::new();
+    route(Kind::Reasoning, call.to_owned(), &mut rc, &mut out);
+    route(Kind::Content, "Done.".into(), &mut rc, &mut out);
+    assert_eq!(
+        merge(out),
+        vec![
+            Item::Call(
+                "get_weather".into(),
+                json!({"city": "see </tool_call> here"})
+            ),
+            Item::Content("Done.".into()),
+        ]
+    );
+}
