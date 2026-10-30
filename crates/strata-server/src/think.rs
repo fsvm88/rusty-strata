@@ -31,6 +31,12 @@ impl ThinkSplitter {
         }
     }
 
+    /// True while the text is inside `<think>` (the reasoning), false once `</think>` has come (or none was opened).
+    #[must_use]
+    pub fn in_reasoning(&self) -> bool {
+        self.reasoning
+    }
+
     fn holdback(buf: &str, tag: &str) -> usize {
         (1..tag.len().min(buf.len() + 1))
             .rev()

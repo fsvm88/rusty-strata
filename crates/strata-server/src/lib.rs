@@ -39,7 +39,7 @@ use crate::error::ApiError;
 use crate::openai::{ChatRequest, parse_chat_request};
 use crate::stop::StopMatcher;
 use crate::think::{Kind, ThinkSplitter};
-use crate::toolcall::{ToolEvent, ToolParser};
+use crate::toolcall::{ReasonCalls, ReasonEvent, ToolEvent, ToolParser};
 
 /// Server settings.
 #[derive(Clone, Debug, Default)]
@@ -517,9 +517,12 @@ fn spawn_generation(
         let tok = engine.tokenizer();
         let mut detok = tok.detokenizer();
         let mut think = ThinkSplitter::new(p.thinking);
-        let mut tools = ToolParser::new(tool_schemas(p.req.tools.as_deref()))
+        let schemas = tool_schemas(p.req.tools.as_deref());
+        let mut tools = ToolParser::new(schemas.clone())
             .with_recovery(reading.recover)
             .with_streaming(reading.stream);
+        // calls written inside the reasoning (spec S12d-R014)
+        let mut reason = ReasonCalls::new(schemas).with_recovery(reading.recover);
         let mut stops = StopMatcher::new(p.req.stop.clone());
         let prompt_tokens = p.ids.len();
         let gen_req = GenRequest {
@@ -553,18 +556,40 @@ fn spawn_generation(
             ToolEvent::CallStart { name } => send(Out::CallStart { name }),
             ToolEvent::Args(text) => send(Out::Args(text)),
         };
-        // think pieces -> tool parser (content only) -> stop matcher (content only) -> channel
+        // one reasoning event (S12d-R014): reasoning text, or a call rescued from it (whole, at its settling)
+        let reason_event = |ev: ReasonEvent, calls: &mut usize| match ev {
+            ReasonEvent::Reasoning(text) => send(Out::Piece(Kind::Reasoning, text)),
+            ReasonEvent::Call { name, arguments } => {
+                *calls += 1;
+                send(Out::Call { name, arguments });
+            }
+        };
+        // think pieces -> reasoning rescue (S12d-R014) -> tool parser (content only) -> stop matcher -> channel
+        // `answering`: `</think>` has come, so the reasoning has ended even if no answer text follows it yet
         let route = |pieces: Vec<(Kind, String)>,
+                     answering: bool,
                      tools: &mut ToolParser,
+                     reason: &mut ReasonCalls,
                      stops: &mut StopMatcher,
                      calls: &mut usize| {
             for (kind, text) in pieces {
                 if kind == Kind::Reasoning {
-                    send(Out::Piece(Kind::Reasoning, text));
+                    for ev in reason.push(&text) {
+                        reason_event(ev, calls);
+                    }
                     continue;
+                }
+                // the answer has started: the reasoning is settled before its first piece (S12d-R014 h)
+                for ev in reason.answer_started() {
+                    reason_event(ev, calls);
                 }
                 for ev in tools.push(&text) {
                     deliver(ev, stops, calls);
+                }
+            }
+            if answering {
+                for ev in reason.answer_started() {
+                    reason_event(ev, calls);
                 }
             }
         };
@@ -572,7 +597,9 @@ fn spawn_generation(
             // the opening is already in the prompt; the parser reads the reply as the rest of that call
             route(
                 vec![(Kind::Content, f.clone())],
+                true,
                 &mut tools,
+                &mut reason,
                 &mut stops,
                 &mut calls,
             );
@@ -584,7 +611,15 @@ fn spawn_generation(
                 if let Ok(text) = detok.push(tok, id)
                     && !text.is_empty()
                 {
-                    route(think.push(&text), &mut tools, &mut stops, &mut calls);
+                    let pieces = think.push(&text);
+                    route(
+                        pieces,
+                        !think.in_reasoning(),
+                        &mut tools,
+                        &mut reason,
+                        &mut stops,
+                        &mut calls,
+                    );
                 }
             })
         }))
@@ -617,7 +652,19 @@ fn spawn_generation(
                     think.push(&tail)
                 };
                 pieces.extend(think.finish());
-                route(pieces, &mut tools, &mut stops, &mut calls);
+                let answering = !think.in_reasoning();
+                route(
+                    pieces,
+                    answering,
+                    &mut tools,
+                    &mut reason,
+                    &mut stops,
+                    &mut calls,
+                );
+                // a call in the reasoning settles now: an act only on a natural stop (S12d-R014 d, e)
+                for ev in reason.finish(matches!(stats.finish, Finish::Stop)) {
+                    reason_event(ev, &mut calls);
+                }
                 // a call cut by the token limit and any held text become content
                 for ev in tools.finish() {
                     deliver(ev, &mut stops, &mut calls);

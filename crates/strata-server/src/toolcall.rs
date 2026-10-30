@@ -420,42 +420,261 @@ impl ToolParser {
     }
 
     fn parse_call(&self, body: &str) -> Option<(String, Value)> {
-        let body = body.trim();
-        let rest = body.strip_prefix("<function=")?;
+        parse_template(&self.schemas, body)
+    }
+}
+
+/// The template-form call in `body` (S12d-R001), its values typed by the declared `schemas`.
+fn parse_template(schemas: &Map<String, Value>, body: &str) -> Option<(String, Value)> {
+    let body = body.trim();
+    let rest = body.strip_prefix("<function=")?;
+    let gt = rest.find('>')?;
+    let name = &rest[..gt];
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return None;
+    }
+    let mut rest = &rest[gt + 1..];
+    let props = schemas.get(name).and_then(|s| s.get("properties"));
+    let mut args = Map::new();
+    while let Some(i) = rest.find("<parameter=") {
+        rest = &rest[i + "<parameter=".len()..];
         let gt = rest.find('>')?;
-        let name = &rest[..gt];
-        if name.is_empty() || name.contains(char::is_whitespace) {
-            return None;
+        let pname = rest[..gt].to_owned();
+        rest = &rest[gt + 1..];
+        let (value, after) = match rest.find("</parameter>") {
+            Some(end) => (&rest[..end], &rest[end + "</parameter>".len()..]),
+            None => match rest.find("</function>") {
+                Some(end) => (&rest[..end], &rest[end..]),
+                None => (rest, ""),
+            },
+        };
+        rest = after;
+        let value = unframe(value);
+        let declared = props
+            .and_then(|p| p.get(&pname))
+            .and_then(|p| p.get("type"))
+            .and_then(Value::as_str);
+        let v = if declared == Some("string") {
+            Value::String(value.to_owned())
+        } else {
+            serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_owned()))
+        };
+        args.insert(pname, v);
+    }
+    Some((name.to_owned(), Value::Object(args)))
+}
+
+/// What the reasoning stage hands on (spec S12d-R014): reasoning text that goes out, or a call rescued from it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReasonEvent {
+    /// Reasoning text, in order.
+    Reasoning(String),
+    /// A complete call written inside the reasoning that the turn showed was an act (S12d-R014 d).
+    Call {
+        /// Function name (declared in the request).
+        name: String,
+        /// Arguments in source order.
+        arguments: Value,
+    },
+}
+
+/// The largest candidate call inside the reasoning, in bytes, from its `<tool_call>` to its `</tool_call>` (S12d-R014
+/// c). Upstream's `RCALL_MAX`.
+const RCALL_MAX: usize = 32 * 1024;
+
+/// Reasoning rescue (spec S12d-R014): a complete template-form call written inside the reasoning is a call only if,
+/// after it, only whitespace (or more such calls) comes before the end of the reasoning, or the end of a naturally
+/// stopped turn. Otherwise it stays reasoning text. Fed the reasoning pieces of `ThinkSplitter`; the first answer
+/// piece settles what is held, through [`ReasonCalls::answer_started`].
+#[derive(Debug)]
+pub struct ReasonCalls {
+    /// tool name -> its `parameters` schema; only declared names are rescued
+    schemas: Map<String, Value>,
+    /// the rule is on: tools are declared and `tool_call_recovery` is off (S12d-R014 a)
+    on: bool,
+    /// reasoning text not yet decided: a candidate call, a partial opener, or whitespace before the next call
+    buf: String,
+    /// complete calls waiting for what follows: (raw text, the call if it is declared and well formed)
+    pending: Vec<(String, Option<(String, Value)>)>,
+    /// markdown state of the reasoning text that went out (S12d-R014 b)
+    code: Code,
+    /// a reasoning run is open: no answer text has arrived since it started
+    open: bool,
+}
+
+impl ReasonCalls {
+    /// `schemas`: the request's declared tools (name -> `parameters`). With none declared the rule is off.
+    #[must_use]
+    pub fn new(schemas: Map<String, Value>) -> Self {
+        let on = !schemas.is_empty();
+        Self {
+            schemas,
+            on,
+            buf: String::new(),
+            pending: Vec::new(),
+            code: Code::new(),
+            open: false,
         }
-        let mut rest = &rest[gt + 1..];
-        let props = self.schemas.get(name).and_then(|s| s.get("properties"));
-        let mut args = Map::new();
-        while let Some(i) = rest.find("<parameter=") {
-            rest = &rest[i + "<parameter=".len()..];
-            let gt = rest.find('>')?;
-            let pname = rest[..gt].to_owned();
-            rest = &rest[gt + 1..];
-            let (value, after) = match rest.find("</parameter>") {
-                Some(end) => (&rest[..end], &rest[end + "</parameter>".len()..]),
-                None => match rest.find("</function>") {
-                    Some(end) => (&rest[..end], &rest[end..]),
-                    None => (rest, ""),
-                },
-            };
-            rest = after;
-            let value = unframe(value);
-            let declared = props
-                .and_then(|p| p.get(&pname))
-                .and_then(|p| p.get("type"))
-                .and_then(Value::as_str);
-            let v = if declared == Some("string") {
-                Value::String(value.to_owned())
+    }
+
+    /// With `tool_call_recovery` on the rule is off: that path keeps its own reading (spec S12d-R014 a).
+    #[must_use]
+    pub fn with_recovery(mut self, recover: bool) -> Self {
+        self.on = self.on && !recover;
+        self
+    }
+
+    /// Feeds reasoning text and returns what is final.
+    pub fn push(&mut self, text: &str) -> Vec<ReasonEvent> {
+        let mut out = Vec::new();
+        if !self.on {
+            self.say(&mut out, text.to_owned());
+            return out;
+        }
+        if !self.open {
+            self.open = true;
+            self.code = Code::new();
+        }
+        self.buf.push_str(text);
+        self.scan(&mut out);
+        out
+    }
+
+    /// The answer has started (`</think>` came before it): the reasoning is settled as at its end.
+    pub fn answer_started(&mut self) -> Vec<ReasonEvent> {
+        let mut out = Vec::new();
+        if self.on && self.open {
+            self.open = false;
+            self.settle(&mut out, true);
+        }
+        out
+    }
+
+    /// The stream ended. `natural`: the engine stopped by itself; a cut turn (length, cancelled) keeps its calls as
+    /// reasoning text (S12d-R014 e).
+    pub fn finish(&mut self, natural: bool) -> Vec<ReasonEvent> {
+        let mut out = Vec::new();
+        if self.on && self.open {
+            self.open = false;
+            self.settle(&mut out, natural);
+        }
+        out
+    }
+
+    /// Reasoning text that goes out; it advances the code state (S12d-R014 b).
+    fn say(&mut self, out: &mut Vec<ReasonEvent>, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        self.code.feed(&text);
+        out.push(ReasonEvent::Reasoning(text));
+    }
+
+    /// Decides as much of `buf` as the text allows.
+    fn scan(&mut self, out: &mut Vec<ReasonEvent>) {
+        loop {
+            if !self.pending.is_empty() {
+                // calls wait for what follows: whitespace and more calls keep them, other text makes them quotes
+                let ws = self.buf.len() - self.buf.trim_start().len();
+                if ws > 0 {
+                    let white: String = self.buf.drain(..ws).collect();
+                    if let Some(last) = self.pending.last_mut() {
+                        last.0.push_str(&white);
+                    }
+                }
+                if self.buf.is_empty() {
+                    return;
+                }
+                if !self.buf.starts_with(OPEN) {
+                    if OPEN.starts_with(self.buf.as_str()) {
+                        return;
+                    }
+                    self.release(out, false);
+                    continue;
+                }
+                // a following candidate needs no line start of its own (S12d-R014 d)
             } else {
-                serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_owned()))
+                if !self.buf.starts_with(OPEN) {
+                    let Some(i) = self.buf.find(OPEN) else {
+                        // hold back a partial opener; everything before it is reasoning text
+                        let keep = ToolParser::holdback(&self.buf, OPEN);
+                        let emit = self.buf.len() - keep;
+                        let text: String = self.buf.drain(..emit).collect();
+                        self.say(out, text);
+                        return;
+                    };
+                    let text: String = self.buf.drain(..i).collect();
+                    self.say(out, text);
+                }
+                if !self.code.open_line_start() {
+                    // mid-sentence, in a fence or in inline code: a quoted tag, not a call
+                    self.refuse_opener(out);
+                    continue;
+                }
+            }
+            // buf starts with `<tool_call>`: a candidate (S12d-R014 b, c)
+            let body_start = OPEN.len();
+            let Some(e) = self.buf[body_start..].find(CLOSE) else {
+                if self.buf.len() > RCALL_MAX {
+                    self.refuse_opener(out);
+                    continue;
+                }
+                return;
             };
-            args.insert(pname, v);
+            let raw_len = body_start + e + CLOSE.len();
+            if raw_len > RCALL_MAX {
+                self.refuse_opener(out);
+                continue;
+            }
+            let raw: String = self.buf.drain(..raw_len).collect();
+            let call = self.read(&raw[body_start..raw_len - CLOSE.len()]);
+            if call.is_some() || !self.pending.is_empty() {
+                self.pending.push((raw, call));
+            } else {
+                self.say(out, raw);
+            }
         }
-        Some((name.to_owned(), Value::Object(args)))
+    }
+
+    /// A candidate that cannot be a call: its opening tag is reasoning text and the scan resumes after it. Calls
+    /// pending before it are quotes (they were followed by text).
+    fn refuse_opener(&mut self, out: &mut Vec<ReasonEvent>) {
+        self.release(out, false);
+        let tag: String = self.buf.drain(..OPEN.len()).collect();
+        self.say(out, tag);
+    }
+
+    /// The end of the reasoning: a candidate still open is reasoning text; pending calls are acts only when the end is
+    /// natural and nothing but whitespace came after them; any other held text is reasoning text too.
+    fn settle(&mut self, out: &mut Vec<ReasonEvent>, natural: bool) {
+        if self.buf.starts_with(OPEN) {
+            self.release(out, false);
+        } else if !self.pending.is_empty() {
+            let clean = natural && self.buf.is_empty();
+            self.release(out, clean);
+        }
+        let rest = std::mem::take(&mut self.buf);
+        self.say(out, rest);
+    }
+
+    /// Settles the pending calls: acts when `deliver`, otherwise their text.
+    fn release(&mut self, out: &mut Vec<ReasonEvent>, deliver: bool) {
+        for (raw, call) in std::mem::take(&mut self.pending) {
+            match call {
+                Some((name, arguments)) if deliver => {
+                    out.push(ReasonEvent::Call { name, arguments })
+                }
+                _ => self.say(out, raw),
+            }
+        }
+    }
+
+    /// A complete candidate's call, if its name is declared and its body parses (S12d-R001).
+    fn read(&self, inner: &str) -> Option<(String, Value)> {
+        let (name, arguments) = parse_template(&self.schemas, inner)?;
+        self.schemas
+            .contains_key(&name)
+            .then_some((name, arguments))
     }
 }
 
