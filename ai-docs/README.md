@@ -53,8 +53,9 @@ Status column is the spec's own status line. Coverage is what `cargo run -q -p x
 | S18 | Vision input | deferred (not requested; no spec file) |
 | [S19](specs/S19-gpu-backend.md) | GPU backend: device graph, op list, numerics, memory budget, MoE, integer kernels, typed errors, multi-layer graph, model loader and GpuEngine (G3b), G1-G5 | drafted; G1 (dense layer), G2 (MoE layer, R013-R020), G2b (integer kernels for all twelve weight types, R021-R034), G2c (typed errors, device-loss state, shared arena, R035-R040) and G3a (N-layer graph with head and argmax, R041-R046) implemented as test-only harnesses; G3b (loader, GpuEngine, S19-R047..R058) implemented as a test-only harness on synthetic files; G3d (K-quant embedding gathers and tied K-quant heads, S19-R075..R078) built as a test-only harness; G4 partial (S19-R059); G5 partial (`--device cpu|gpu|auto`, S19-R068..R074, ADR 0015: the device engine behind the server for plain generation, feature `gpu`, synthetic files only; real-file parity (S19-R079) fails the cap; speed measured on the real file (S19-R080)); G3c (residency with a CPU fallback by layer split, S19-R060..R067, ADR 0014): step 1 (CPU partial forward), step 2 (device prefix stack, `HybridEngine` with `Split`, synthetic-file parity for qwen3moe, qwen2moe and mixtral at K=0, K=1, K=N-1 and K=N) and step 3 (device-loss replay on the CPU, R065; free-VRAM read from sysfs and the `Auto` OOM retry, R063) built as test-only harnesses; timing measured on a real file (R066 e, S19-R080); real-file parity FAILS the cap (S19-R079) | R083 real-file acceptance (test-only, K=35 at 12800 MiB): (a) holds after its revision (30 steps over 2e-6, all explained by CPU-side quant flips, injected replay within 2e-7), (b) holds, (c) FAILS (2.076e-1 against the noise floor 1.616e-1); test left failing;
 | [S20](specs/S20-rope-scaling.md) | Rope scaling (`none`/`linear`/`yarn`) for context extension: the ggml math, model-file keys, config, CLI flags, the `none` bit-identity gate, the device refusal | **implemented and tested on synthetic models**; the `none` regression gate is bitwise, `linear`/`yarn` match independent f64 references; no real file with `rope.scaling.*` keys has been run |
+| [S21](specs/S21-web-app.md) | Built-in web app: the upstream chat/monitor pages embedded unchanged, the static routes (`/`, `/web/*`, `/fonts/*`, `/api-monitor`) and `/settings` (shared sampling defaults) | **implemented and tested**; assets are third-party (ADR 0017); image input, the speed-projection control, shared-settings persistence and the monitor's prompt/answer capture are not covered (listed in the spec) |
 
-Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S18) with the same statuses.
+Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S21) with the same statuses.
 
 ## Decisions (`decisions/`)
 
@@ -63,7 +64,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S18) w
 - [0003](decisions/0003-scope-update.md) scope update: no desktop app, no upstream runtime dependency, any MoE, CLI in scope (accepted)
 - [0004](decisions/0004-milestones-and-cli-scope.md) milestone order, first real model (`qwen35moe` before `qwen4exp`), CLI scope (accepted)
 - [0005](decisions/0005-test-oracles-and-fixtures.md) test oracles, fixtures, provenance (accepted)
-- [0006](decisions/0006-mcp-and-web-app-out-of-scope.md) MCP client hub and web-app chat features out of scope (accepted; **amended**: S12g built as an opt-in chat-completions feature; the web page stays deferred)
+- [0006](decisions/0006-mcp-and-web-app-out-of-scope.md) MCP client hub and web-app chat features out of scope (accepted; **amended**: S12g built as an opt-in chat-completions feature; **amended**: the web page built, see ADR 0017)
 - [0007](decisions/0007-scoped-unsafe-simd.md) AVX2 integer kernels behind one scoped `unsafe` module (accepted, amended)
 - [0008](decisions/0008-mixtral-is-llama-with-experts.md) Mixtral is `llama` with experts; dense llama is refused (accepted)
 - [0009](decisions/0009-gpu-wgpu-wgsl-spike.md) GPU spike: wgpu/WGSL, optional `strata-gpu` crate; spike result plus G1 follow-up notes, **not** accepted as a backend
@@ -72,6 +73,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S18) w
 - [0013](decisions/0013-model-loader-and-gpu-engine.md) Model loader and GpuEngine on the device: no new crate, the engine's loaders validate, F16/BF16 router rounding, device embedding gather, budget before upload (G3b harness)
 - [0012](decisions/0012-multi-layer-graph-and-typed-errors.md) Multi-layer device graph: error scopes and a device-loss state, a shared arena, one readback per token with the device argmax, teacher-forced comparison (G2c and G3a harness)
 - [0014](decisions/0014-residency-layer-split-with-cpu-fallback.md) Residency with a CPU fallback by layer split (K device layers, the rest and the head on the CPU), not expert streaming; accepted, G3c built as a test-only harness (steps 1 to 3: split, loss replay, free-VRAM retry; no timing)
+- [0017](decisions/0017-embedded-web-app-assets.md) Embedded web app assets: unmodified upstream HTML/CSS/JS/SVG/fonts compiled into the binary (accepted; ADR 0002 is not broken by third-party assets; alternatives: own Rust/WASM page, serve from disk)
 
 ## Research (`research/`)
 
@@ -102,7 +104,7 @@ Outside `ai-docs/` but part of the evidence chain:
 
 - **Reference CPU engine, real files:** `qwen35moe` (Qwen3.6-35B-A3B) matches llama.cpp on the real file (next-token KL 4.6e-3, same top-5, ledger); `qwen4exp` (Swift 1.5 IQ2_XS pack) runs end to end with QSA verified against llama.cpp on the pack. Speed is low: about 0.9 decode tok/s on the Swift pack, because the 68 GB pack does not fit in 62 GB RAM and first-touch paging dominates.
 - **Reference CPU engine, synthetic files only:** `qwen3moe`, `qwen2moe`, `mixtral` match llama.cpp on small synthetic GGUFs (worst logit deviation 1.5e-6, 4.5e-6, 2.1e-6 in f32; Mixtral Q8_0 agrees to 4.8e-7 with 27/27 routing decisions equal). No real file for these three has been loaded.
-- **Server** (`strata-server`, axum): OpenAI Chat, Anthropic Messages (+count_tokens), OpenAI Responses (Codex subset); tool calls; structured output; slot save/restore; `/metrics`; Host/Origin/CORS guard. Verified over a scripted mock engine and by manual runs against the Qwen3.6 model.
+- **Server** (`strata-server`, axum): OpenAI Chat, Anthropic Messages (+count_tokens), OpenAI Responses (Codex subset); tool calls; structured output; slot save/restore; `/metrics`; Host/Origin/CORS guard; the built-in web app (chat page, monitor, `/settings`; S21). Verified over a scripted mock engine and by manual runs against the Qwen3.6 model.
 - **CLI** (`strata-cli`): `serve`, `launch` (`--plan`, `--status`, `--stop`), `doctor`, `models list|catalog|pull`, `connect` (print, `--write`, `--check`; print only for omp/pi/Hermes/OpenClaw), `config import/env`.
 - **Kernels:** AVX2 integer dot kernels for every integer-kernel type plus the f32 dot, bit-identical to the scalar path (ADR 0007); all 15 S01 types dequantise and multiply within tolerance of an f64 reference.
 - **Tokenizer:** gpt2 BPE with the `qwen35`, `qwen2` and `llama-bpe` pre-tokenizers; SentencePiece (`llama`). Goldens against llama.cpp: real Qwen vocabulary 1704/1704; SPM on a synthetic vocabulary and on llama.cpp's own SPM test vocabulary.
@@ -122,7 +124,7 @@ Outside `ai-docs/` but part of the evidence chain:
 - S06 speculation: prompt lookup (default off) implemented. MTP draft layer implemented and output-identical to plain greedy decoding on the real pack, but **not faster**: measured 3x slower on prose (26% accepted) and 6-22% slower on code (100% accepted) on the server. Draft-vocabulary subset (Part B) not implemented; its gate was not met.
 - S08 expert placement: profile file and planner tested; not wired into any engine. S07 residency and expert cache are not in the engine.
 - S10 prefix cache: LRU snapshots in `CpuEngine` (6 snapshots / 1 GiB per loaded model).
-- S12 server: S12g (MCP client hub) implemented as an opt-in chat-completions feature (ADR 0006 amended; web page still deferred); forced `tool_choice` and streamed tool arguments (R012, R013) are done, Anthropic images are not.
+- S12 server: S12g (MCP client hub) implemented as an opt-in chat-completions feature (ADR 0006 amended; the web page is served, S21); forced `tool_choice` and streamed tool arguments (R012, R013) are done, Anthropic images are not.
 - S13 config: implemented; lazy load and idle unload implemented; VRAM reserve not done (no GPU backend).
 - S14 CLI: connect for omp / pi / Hermes / OpenClaw is print only (R014); `--write` and `--check` are refused (R015) because the upstream checkout does not give their config formats or wire shapes.
 - S17 multi-arch: shared blocks passes 1-2 done; attention and linear arms still open.

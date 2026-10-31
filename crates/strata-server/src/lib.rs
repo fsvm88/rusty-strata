@@ -20,6 +20,7 @@ pub mod stop;
 pub mod structured;
 pub mod think;
 pub mod toolcall;
+pub mod webapp;
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -74,6 +75,8 @@ pub struct ServerConfig {
     pub trusted_origins: Vec<String>,
     /// Directory for session files; `None` disables `/slots/0?action=save|restore` (spec S12f).
     pub slot_save_path: Option<std::path::PathBuf>,
+    /// Serve the API monitor page at `/api-monitor` (spec S21-R005; the records it shows exist anyway, S15-R007).
+    pub api_monitor: bool,
     /// The config file the `/config` endpoints edit (none: they answer 404).
     pub config_file: Option<Arc<std::sync::Mutex<strata_config::ConfigFile>>>,
     /// Report CPU, memory and GPU readings in `/metrics`, reading files under this root (`/` on a real machine;
@@ -137,6 +140,8 @@ struct AppState {
     host_names: std::collections::HashSet<String>,
     /// Background hardware reader, when asked for.
     hardware: Option<hardware::Sampler>,
+    /// The web app's sampling defaults shared with every client (`POST /settings`, spec S21).
+    shared: std::sync::Mutex<serde_json::Map<String, Value>>,
 }
 
 type Shared = Arc<AppState>;
@@ -177,6 +182,7 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
         fifo: Arc::new(Mutex::new(())),
         counter: AtomicU64::new(1),
         host_names,
+        shared: std::sync::Mutex::default(),
     });
     if let Some(idle) = state.config.idle_unload.filter(|d| !d.is_zero()) {
         spawn_idle_unloader(Arc::downgrade(&state), idle);
@@ -186,6 +192,11 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
         .route("/api/health", get(health))
         .route("/metrics", get(metrics_endpoint))
         .route("/api/requests", get(api_requests))
+        .route("/", get(index_page))
+        .route("/api-monitor", get(monitor_page))
+        .route("/web/{name}", get(web_asset))
+        .route("/fonts/{name}", get(font_asset))
+        .route("/settings", get(settings_view).post(settings_edit))
         .route("/status", get(status))
         .route("/v1/status", get(status))
         .route("/props", get(props))
@@ -899,16 +910,15 @@ async fn chat_completions(
     body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
     authorized(&headers, &s)?;
-    let body: Value = serde_json::from_slice(&body)
+    let mut body: Value = serde_json::from_slice(&body)
         .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
+    s.fill_defaults(&mut body, ApiKind::OpenAi);
     // MCP opt-in (spec S12g-R001): only the JSON boolean `true`, only with a hub. Parsed before the own-page check so
     // R021 is refused before it (and before the engine is loaded).
     if let Some(hub) = s.config.mcp.clone()
         && body.get("strata_mcp") == Some(&Value::Bool(true))
     {
-        let mut b = body.clone();
-        s.config.sampling.fill(&mut b);
-        let mut req = tokio::task::block_in_place(|| parse_chat_request(&b))?;
+        let mut req = tokio::task::block_in_place(|| parse_chat_request(&body))?;
         if let Err(refusal) = mcp_own_page(&headers, &s) {
             return Ok(refusal.response());
         }
@@ -1771,10 +1781,10 @@ async fn messages(
     authorized(&headers, &s)?;
     let body: Value = serde_json::from_slice(&body)
         .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
+    let mut body = body;
+    s.fill_defaults(&mut body, ApiKind::Anthropic);
     let engine = s.engine.clone();
     let prepared = tokio::task::block_in_place(|| {
-        let mut body = body;
-        s.config.sampling.fill(&mut body);
         anthropic::parse_messages_request(&body)
             .and_then(|r| prepare_request(engine.as_ref(), s.config.fit_max_tokens, r))
     })?;
@@ -1842,6 +1852,8 @@ async fn count_tokens(
     authorized(&headers, &s)?;
     let body: Value = serde_json::from_slice(&body)
         .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
+    let mut body = body;
+    s.fill_defaults(&mut body, ApiKind::Anthropic);
     let engine = s.engine.clone();
     let n = tokio::task::block_in_place(|| -> Result<usize, ApiError> {
         let mut req = anthropic::parse_messages_request(&body)?;
@@ -2039,7 +2051,7 @@ async fn responses(
         .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
     let engine = s.engine.clone();
     let mut body = body;
-    s.config.sampling.fill(&mut body);
+    s.fill_defaults(&mut body, ApiKind::Responses);
     let (chat, parsed) = tokio::task::block_in_place(|| responses::parse_request(&body))?;
     let stream = chat.stream;
     let created = SystemTime::now()
@@ -2213,6 +2225,191 @@ async fn config_edit(
     Ok(axum::Json(v).into_response())
 }
 
+/// Which request shape the shared settings are filled into (spec S21-R010).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApiKind {
+    /// `/v1/chat/completions` (the MCP loop included).
+    OpenAi,
+    /// `/v1/messages` and `/v1/messages/count_tokens`.
+    Anthropic,
+    /// `/v1/responses`.
+    Responses,
+}
+
+impl AppState {
+    /// Fills the config's and the web app's shared sampling defaults into a request body (spec S13-R009, S21-R010):
+    /// the request's own fields win (an explicit `null` is "not set"), then the shared settings, then the config.
+    /// The max-tokens and reasoning-effort fills follow upstream's `with_shared` / `_responses_prepare`.
+    fn fill_defaults(&self, body: &mut Value, api: ApiKind) {
+        let shared = match self.shared.lock() {
+            Ok(shared) => shared,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut sampling = self.config.sampling.clone();
+        if let Some(v) = shared.get("temperature").and_then(Value::as_f64) {
+            sampling.temperature = Some(v);
+        }
+        if let Some(v) = shared.get("top_p").and_then(Value::as_f64) {
+            sampling.top_p = Some(v);
+        }
+        if let Some(v) = shared.get("top_k").and_then(Value::as_i64) {
+            sampling.top_k = Some(v);
+        }
+        if let Some(v) = shared.get("seed").and_then(Value::as_u64) {
+            sampling.seed = Some(v);
+        }
+        sampling.fill(body);
+        let Some(o) = body.as_object_mut() else {
+            return;
+        };
+        if let Some(max) = shared.get("max_tokens") {
+            match api {
+                ApiKind::Responses => {
+                    if o.get("max_output_tokens").is_none_or(Value::is_null) {
+                        o.insert("max_output_tokens".into(), max.clone());
+                    }
+                }
+                ApiKind::OpenAi | ApiKind::Anthropic => {
+                    let unset = |k: &str| {
+                        o.get(k)
+                            .is_none_or(|v| v.is_null() || v.as_i64() == Some(0))
+                    };
+                    if unset("max_tokens") && unset("max_completion_tokens") {
+                        o.insert("max_tokens".into(), max.clone());
+                    }
+                }
+            }
+        }
+        let Some(effort) = shared.get("reasoning_effort").cloned() else {
+            return;
+        };
+        match api {
+            ApiKind::OpenAi => {
+                let clear = o.get("reasoning_effort").is_none_or(Value::is_null)
+                    && o.get("reasoning").is_none_or(Value::is_null)
+                    && o.get("chat_template_kwargs")
+                        .and_then(Value::as_object)
+                        .is_none_or(|k| {
+                            !k.contains_key("enable_thinking")
+                                && !k.contains_key("reasoning_effort")
+                        });
+                if clear {
+                    o.insert("reasoning_effort".into(), effort);
+                }
+            }
+            ApiKind::Anthropic => {
+                if o.get("thinking").is_none_or(Value::is_null)
+                    && o.get("output_config").is_none_or(Value::is_null)
+                {
+                    if effort == "none" {
+                        o.insert("thinking".into(), json!({"type": "disabled"}));
+                    } else {
+                        o.insert("output_config".into(), json!({"effort": effort}));
+                    }
+                }
+            }
+            ApiKind::Responses => {
+                let unset = match o.get("reasoning") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::Object(r)) => r.get("effort").is_none_or(Value::is_null),
+                    Some(_) => false,
+                };
+                if unset {
+                    let mut reasoning = match o.get("reasoning").cloned() {
+                        Some(Value::Object(r)) => r,
+                        _ => serde_json::Map::new(),
+                    };
+                    reasoning.insert("effort".into(), effort);
+                    o.insert("reasoning".into(), Value::Object(reasoning));
+                }
+            }
+        }
+    }
+}
+
+/// `GET /`: the chat page (spec S21-R002).
+async fn index_page() -> Response {
+    serve_asset(webapp::INDEX, None)
+}
+
+/// `GET /api-monitor`: the monitor page, only when `server.api_monitor` is on (spec S21-R005).
+async fn monitor_page(State(s): State<Shared>) -> Response {
+    if !s.config.api_monitor {
+        return ApiError::not_found().into_response();
+    }
+    serve_asset(webapp::MONITOR, None)
+}
+
+/// `GET /web/{name}`: the page's styles, scripts and icon sprite (spec S21-R003).
+async fn web_asset(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
+    match webapp::web_file(&name) {
+        Some(f) => serve_asset(f, Some("no-cache")),
+        None => ApiError::not_found().into_response(),
+    }
+}
+
+/// `GET /fonts/{name}`: the Outfit font files (spec S21-R004).
+async fn font_asset(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
+    match webapp::font_file(&name) {
+        Some(f) => serve_asset(f, Some("max-age=86400")),
+        None => ApiError::not_found().into_response(),
+    }
+}
+
+/// One embedded file as a response (spec S21): its exact bytes and content type, and `Cache-Control` when it has one.
+fn serve_asset(f: webapp::File, cache: Option<&'static str>) -> Response {
+    let mut res = Response::new(axum::body::Body::from(f.bytes));
+    res.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(f.content_type),
+    );
+    if let Some(cache) = cache {
+        res.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static(cache),
+        );
+    }
+    res
+}
+
+/// The body of both `/settings` endpoints (spec S21-R007).
+fn shared_body(shared: &serde_json::Map<String, Value>) -> Value {
+    json!({"shared": !shared.is_empty(), "defaults": shared})
+}
+
+/// `GET /settings`: the web app's sampling defaults shared with every client (spec S21-R007).
+async fn settings_view(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
+    authorized(&headers, &s)?;
+    let shared = s
+        .shared
+        .lock()
+        .map_err(|_| ApiError::server("settings lock poisoned"))?;
+    Ok(axum::Json(shared_body(&shared)).into_response())
+}
+
+/// `POST /settings` with `{"defaults": {...}}`; `{"defaults": null}` clears them (spec S21-R008).
+async fn settings_edit(
+    State(s): State<Shared>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    authorized(&headers, &s)?;
+    let body: Value = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
+    let Some(defaults) = body.get("defaults") else {
+        return Err(ApiError::invalid(
+            r#"the body must be {"defaults": {...}} to set them, or {"defaults": null} to clear them"#,
+        ));
+    };
+    let cleaned = webapp::clean_shared_defaults(defaults)?;
+    let mut shared = s
+        .shared
+        .lock()
+        .map_err(|_| ApiError::server("settings lock poisoned"))?;
+    *shared = cleaned;
+    Ok(axum::Json(shared_body(&shared)).into_response())
+}
+
 /// Whether a generation runs or waits (spec S13-R005: never unload then).
 fn busy(s: &AppState) -> bool {
     let (running, queued) = s.metrics.busy();
@@ -2284,7 +2481,7 @@ fn forbidden(message: String) -> Response {
 fn is_control(path: &str) -> bool {
     matches!(
         path,
-        "/load" | "/unload" | "/v1/load" | "/v1/unload" | "/config"
+        "/load" | "/unload" | "/v1/load" | "/v1/unload" | "/config" | "/settings"
     ) || path.starts_with("/slots")
 }
 

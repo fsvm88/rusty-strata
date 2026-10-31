@@ -81,6 +81,21 @@ async fn every_implemented_endpoint_is_routed_and_the_undone_ones_fall_through()
         ("POST", "/v1/unload", Some(json!({})), StatusCode::OK),
         ("POST", "/v1/load", Some(json!({})), StatusCode::OK),
         ("GET", "/api/requests", None, StatusCode::OK),
+        ("GET", "/", None, StatusCode::OK),
+        ("GET", "/web/app.js", None, StatusCode::OK),
+        (
+            "GET",
+            "/fonts/outfit-latin-wght.woff2",
+            None,
+            StatusCode::OK,
+        ),
+        ("GET", "/settings", None, StatusCode::OK),
+        (
+            "POST",
+            "/settings",
+            Some(json!({"defaults": null})),
+            StatusCode::OK,
+        ),
     ];
     for (method, path, body, want) in routed {
         let (st, v) = send(&a, method, path, body.as_ref()).await;
@@ -90,11 +105,9 @@ async fn every_implemented_endpoint_is_routed_and_the_undone_ones_fall_through()
             "{method} {path} fell through to the not-found body"
         );
     }
-    // listed by the spec but not built yet (S12-R001 status), or `/config` without a config file (by design, S13):
-    // they answer the generic not-found body
+    // listed by the spec but not built yet (S12-R001 status), `/config` without a config file (by design, S13),
+    // or the monitor page with `server.api_monitor` off (S21-R005): they answer the same 404 body
     for (method, path) in [
-        ("GET", "/settings"),
-        ("POST", "/settings"),
         ("GET", "/v1/vram"),
         ("POST", "/v1/vram"),
         ("GET", "/config"),
