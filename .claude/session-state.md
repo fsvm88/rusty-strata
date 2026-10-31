@@ -77,5 +77,6 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 
 ## (goal: feature parity, opencode delegation, 6 GB VRAM)
 - Committed: S12c-R013 title turn, S12g MCP client (21/21), S20 rope scaling (9/9), S21 web app (13/13), S04-R020 coverage tag. `scripts/ci.sh` exit 0 each time. Delegation recipe and VRAM cap are in the memory file `rusty-strata-working-agreement`.
-- Also done: S12c-R014 compaction prompt tools, S19-R100 IQ/Q2_0 gathers on the device, open_browser. Open for parity: vision S18, expert offload/adaptive tier/VRAM elastic (S07-R005, S08-R013/R016), MCP management server, S13-O2 env inventory (418 upstream vars, almost all HIP/CUDA). Device gaps from the previous entry stand (prefill, speculation, slot files, prefix reuse, IQ gathers).
+- Also done: S12c-R014 compaction prompt tools, S19-R100 IQ/Q2_0 gathers on the device, open_browser. Open for parity: vision S18, expert offload/adaptive tier/VRAM elastic (S07-R005, S08-R013/R016), S13-O2 env inventory (418 upstream vars, almost all HIP/CUDA). Device gaps from the previous entry stand (prefill, speculation, slot files, prefix reuse, IQ gathers).
 - Free opencode quota ran out mid S12g stage 2; paid `openrouter/deepseek/deepseek-v4.1-flash#max` finished it.
+- later: S22 `strata mcp` built (21/21), 489/506 IDs covered.
