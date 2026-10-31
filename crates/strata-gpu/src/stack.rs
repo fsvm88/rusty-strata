@@ -831,6 +831,24 @@ impl Stack {
         self.pos = 0;
     }
 
+    /// Rolls the sequence back to `n` tokens (S19-R101): the position returns to `n`, so attention reads cells
+    /// `0..n` again and the next tokens overwrite the cells from `n` on (each token writes its own cell). This is
+    /// [`Stack::reset`] at `n = 0`; like a reset, the cells past the position are dead and need no clearing
+    /// (S19-R007).
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] when `n` is past the current position (nothing is changed).
+    pub fn truncate_to(&mut self, n: usize) -> Result<(), GpuError> {
+        if n > self.pos {
+            return Err(GpuError::Shape(format!(
+                "truncate_to({n}) is past the current position of {}",
+                self.pos
+            )));
+        }
+        self.pos = n;
+        Ok(())
+    }
+
     /// The device logits of the last token `[vocab]` (test readback: one extra submission, S19-R054).
     ///
     /// # Errors

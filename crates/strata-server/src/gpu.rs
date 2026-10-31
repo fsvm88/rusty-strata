@@ -316,11 +316,36 @@ impl Engine for GpuBackedEngine {
         let h = guard
             .as_mut()
             .ok_or_else(|| EngineError::Failed("the device engine is not loaded".into()))?;
-        // no prefix reuse: every request starts at position 0 (cached_tokens is 0, S19-R072)
-        h.reset();
-        req.prefill.start(req.ids.len(), 0);
+        // Prefix reuse (S19-R101): the dense (attention-only) engine keeps the longest common prefix of the prompt
+        // with its history, but always feeds the last prompt token (only a fed token has logits). The recurrent
+        // engines (qwen4exp, qwen35moe) keep the reset and reuse nothing.
+        let reused = match h {
+            Live::Dense(d) => {
+                let common = d
+                    .history()
+                    .iter()
+                    .zip(&req.ids)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let reused = common.min(req.ids.len() - 1);
+                match d.truncate_to(reused) {
+                    Ok(()) => reused,
+                    // a sequence failed by an earlier request starts over, as every request did before (D7)
+                    Err(DeviceError::SequenceFailed) => {
+                        d.reset();
+                        0
+                    }
+                    Err(e) => return Err(engine_error(e)),
+                }
+            }
+            Live::Qwen4(_) | Live::Qwen35(_) => {
+                h.reset();
+                0
+            }
+        };
+        req.prefill.start(req.ids.len(), reused);
         let mut logits = Vec::new();
-        for (i, &t) in req.ids.iter().enumerate() {
+        for (i, &t) in req.ids[reused..].iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(GenStats {
                     completion_tokens: 0,
@@ -332,7 +357,7 @@ impl Engine for GpuBackedEngine {
             }
             logits = h.step(self.gpu.get(), t).map_err(engine_error)?;
             req.progress.fetch_add(1, Ordering::Relaxed);
-            req.prefill.advance(i + 1);
+            req.prefill.advance(reused + i + 1);
         }
         // the server's own decode loop with no drafts: one token per step, the engine sampler on the host logits
         let sampling = SamplerParams {
@@ -375,7 +400,7 @@ impl Engine for GpuBackedEngine {
         };
         Ok(GenStats {
             completion_tokens: produced,
-            cached_tokens: 0,
+            cached_tokens: reused,
             draft_proposed: 0,
             draft_accepted: 0,
             finish: match ending {

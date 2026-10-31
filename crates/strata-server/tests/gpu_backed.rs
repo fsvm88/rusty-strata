@@ -306,26 +306,155 @@ fn context_full_is_a_typed_error_not_a_panic() {
 }
 
 // covers S19-R072
+// covers S19-R101
 #[test]
-fn no_prefix_reuse_each_request_feeds_the_whole_prompt() {
-    if !device_or_skip("no_prefix_reuse_each_request_feeds_the_whole_prompt") {
+fn dense_prefix_reuse_serves_the_suffix_and_matches_a_fresh_engine() {
+    if !device_or_skip("dense_prefix_reuse_serves_the_suffix_and_matches_a_fresh_engine") {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let path = write_model(dir.path());
     let gpu = device(&path, 256, Split::Refuse, 0).unwrap();
-    let (a, s1) = generate(&gpu, &request(PROMPT.to_vec(), 3, 0.0, 1));
+    let first_req = request(PROMPT.to_vec(), 3, 0.0, 1);
+    let (first, s1) = generate(&gpu, &first_req);
+    assert_eq!(
+        s1.cached_tokens, 0,
+        "the first request has no history to share"
+    );
+    assert_eq!(
+        first_req.progress.load(Ordering::Relaxed),
+        (PROMPT.len() + first.len()) as u64,
+        "the first request feeds every prompt token"
+    );
     let second = request(PROMPT.to_vec(), 3, 0.0, 1);
-    let (b, s2) = generate(&gpu, &second);
-    assert_eq!(a, b, "a second request starts again from position 0");
-    assert_eq!(s1.cached_tokens, 0);
-    assert_eq!(s2.cached_tokens, 0);
+    let (reused_ids, s2) = generate(&gpu, &second);
+    assert_eq!(reused_ids, first, "the reused run generates the same ids");
+    assert_eq!(
+        s2.cached_tokens,
+        PROMPT.len() - 1,
+        "the whole prompt minus the last token, which is fed for its logits"
+    );
+    assert_eq!(s2.finish, Finish::Length);
+    assert_eq!(
+        second.prefill.cached.load(Ordering::Relaxed),
+        PROMPT.len() - 1
+    );
     assert_eq!(
         second.prefill.processed.load(Ordering::Relaxed),
         PROMPT.len()
     );
-    assert_eq!(second.prefill.total.load(Ordering::Relaxed), PROMPT.len());
-    assert!(second.progress.load(Ordering::Relaxed) >= (PROMPT.len() + b.len()) as u64);
+    // the usage is smaller by the reused count: one prompt token fed instead of six, the same generated tokens
+    assert_eq!(
+        second.progress.load(Ordering::Relaxed),
+        (1 + reused_ids.len()) as u64,
+        "one engine step for the prompt plus the generated tokens"
+    );
+    assert!(second.progress.load(Ordering::Relaxed) < first_req.progress.load(Ordering::Relaxed));
+    println!(
+        "prefix reuse: {} of {} prompt tokens reused, `cached_tokens` {}, second request {} engine steps against {} for the first (both generate {} tokens)",
+        s2.cached_tokens,
+        PROMPT.len(),
+        s2.cached_tokens,
+        second.progress.load(Ordering::Relaxed),
+        first_req.progress.load(Ordering::Relaxed),
+        reused_ids.len()
+    );
+    // and the reused stream is bit for bit a fresh engine's on the same prompt
+    let fresh = device(&path, 256, Split::Refuse, 0).unwrap();
+    let (want, s3) = generate(&fresh, &request(PROMPT.to_vec(), 3, 0.0, 1));
+    assert_eq!(reused_ids, want);
+    assert_eq!(s3.cached_tokens, 0);
+}
+
+// covers S19-R072
+// covers S19-R101
+#[test]
+fn a_prompt_shorter_than_the_history_reuses_its_true_prefix() {
+    if !device_or_skip("a_prompt_shorter_than_the_history_reuses_its_true_prefix") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let gpu = device(&path, 256, Split::Refuse, 0).unwrap();
+    let (_, _) = generate(&gpu, &request(PROMPT.to_vec(), 3, 0.0, 1));
+    // the second prompt is a strict prefix of the history (which also holds the generated tokens)
+    let short = PROMPT[..4].to_vec();
+    let second = request(short.clone(), 3, 0.0, 1);
+    let (got, st) = generate(&gpu, &second);
+    assert_eq!(st.cached_tokens, short.len() - 1);
+    assert_eq!(
+        second.prefill.cached.load(Ordering::Relaxed),
+        short.len() - 1
+    );
+    assert_eq!(
+        second.prefill.processed.load(Ordering::Relaxed),
+        short.len()
+    );
+    let fresh = device(&path, 256, Split::Refuse, 0).unwrap();
+    let (want, _) = generate(&fresh, &request(short, 3, 0.0, 1));
+    assert_eq!(
+        got, want,
+        "the short prompt's stream equals a fresh engine's"
+    );
+}
+
+// covers S19-R072
+// covers S19-R101
+#[test]
+fn a_request_with_no_shared_prefix_feeds_the_whole_prompt() {
+    if !device_or_skip("a_request_with_no_shared_prefix_feeds_the_whole_prompt") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let gpu = device(&path, 256, Split::Refuse, 0).unwrap();
+    let (_, _) = generate(&gpu, &request(PROMPT.to_vec(), 3, 0.0, 1));
+    // no token matches the history, so nothing is reused and no position moves
+    let other: Vec<u32> = vec![200, 201, 202, 203, 204, 205];
+    let second = request(other.clone(), 3, 0.0, 1);
+    let (got, st) = generate(&gpu, &second);
+    assert_eq!(st.cached_tokens, 0);
+    assert_eq!(second.prefill.cached.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        second.prefill.processed.load(Ordering::Relaxed),
+        other.len()
+    );
+    assert_eq!(
+        second.progress.load(Ordering::Relaxed),
+        (other.len() + got.len()) as u64
+    );
+    let fresh = device(&path, 256, Split::Refuse, 0).unwrap();
+    let (want, _) = generate(&fresh, &request(other, 3, 0.0, 1));
+    assert_eq!(got, want);
+}
+
+// covers S19-R101
+#[test]
+fn qwen4exp_requests_still_report_no_reuse() {
+    if !device_or_skip("qwen4exp_requests_still_report_no_reuse") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_qwen4(dir.path());
+    let gpu = device(&path, 64, Split::Refuse, 0).unwrap();
+    let (a, s1) = generate(&gpu, &request(PROMPT.to_vec(), 3, 0.0, 1));
+    let second = request(PROMPT.to_vec(), 3, 0.0, 1);
+    let (b, s2) = generate(&gpu, &second);
+    assert_eq!(a, b, "the recurrent engine starts from position 0 again");
+    assert_eq!(s1.cached_tokens, 0);
+    assert_eq!(
+        s2.cached_tokens, 0,
+        "qwen4exp has recurrent state and no truncate_to"
+    );
+    assert_eq!(second.prefill.cached.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        second.prefill.processed.load(Ordering::Relaxed),
+        PROMPT.len()
+    );
+    assert_eq!(
+        second.progress.load(Ordering::Relaxed),
+        (PROMPT.len() + b.len()) as u64
+    );
 }
 
 // covers S19-R072

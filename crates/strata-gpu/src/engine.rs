@@ -6,7 +6,7 @@ use std::path::Path;
 
 use strata_engine::arch::Arch;
 use strata_engine::mixtral::Mixtral;
-use strata_engine::model::{ModelError, SeqState};
+use strata_engine::model::{LayerState, ModelError, SeqState};
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgufSet;
@@ -85,6 +85,13 @@ pub enum EngineError {
     Cpu(ModelError),
     /// An earlier error in this sequence left the device one position ahead; [`HybridEngine::reset`] first (D7).
     SequenceFailed,
+    /// [`HybridEngine::truncate_to`] past the current position (S19-R101). Nothing was changed.
+    TruncateOutOfRange {
+        /// The position asked for.
+        n: usize,
+        /// The current position.
+        pos: usize,
+    },
 }
 
 impl std::fmt::Display for EngineError {
@@ -112,6 +119,9 @@ impl std::fmt::Display for EngineError {
                 f,
                 "an earlier error in this sequence left the device one position ahead; reset first"
             ),
+            Self::TruncateOutOfRange { n, pos } => {
+                write!(f, "truncate_to({n}) is past the current position of {pos}")
+            }
         }
     }
 }
@@ -685,6 +695,16 @@ impl<'a> CpuModel<'a> {
             Self::Mixtral(m) => m.head(hidden),
         }
     }
+
+    /// Values of one side of one KV cell of a layer (`n_kv_head * head_dim`), for the position-based truncation of
+    /// [`Tail::truncate_to`] (S19-R101).
+    fn kv_width(&self) -> usize {
+        match self {
+            Self::Qwen3Moe(m) => m.hp.n_head_kv * m.hp.head_dim,
+            Self::Qwen2Moe(m) => m.hp.n_head_kv * m.hp.head_dim,
+            Self::Mixtral(m) => m.hp.n_head_kv * m.hp.head_dim,
+        }
+    }
 }
 
 /// The CPU tail of a hybrid: the model, and the sequence state whose caches are the layers `K..N` (S19-R064). After a
@@ -692,6 +712,29 @@ impl<'a> CpuModel<'a> {
 struct Tail<'a> {
     model: CpuModel<'a>,
     state: SeqState,
+}
+
+impl Tail<'_> {
+    /// Rolls the CPU caches of the tail back to `n` tokens (S19-R101): every attention layer drops the cells past the
+    /// first `n` values of each side, and the position follows. The layers below `K` hold no cells (D6) and stay empty;
+    /// after a device loss the state holds all `N` layers (D9). A layer with recurrent state cannot be rolled back
+    /// without a snapshot, so it is refused (the architecture check of [`HybridEngine::truncate_to`] excludes it).
+    fn truncate_to(&mut self, n: usize) -> Result<(), EngineError> {
+        let values = n * self.model.kv_width();
+        for l in &mut self.state.layers {
+            match l {
+                LayerState::Attn(k) => k.truncate(values, n),
+                LayerState::Linear(_) => {
+                    return Err(EngineError::Gpu(GpuError::Unsupported(
+                        "a linear layer has recurrent state that cannot be rolled back (S19-R101)"
+                            .into(),
+                    )));
+                }
+            }
+        }
+        self.state.pos = n as u32;
+        Ok(())
+    }
 }
 
 /// A model split between the device (layers `0..K`) and the CPU engine (layers `K..N`, the head), with greedy decoding
@@ -909,6 +952,24 @@ impl<'a> HybridEngine<'a> {
         self.pos
     }
 
+    /// The tokens of this sequence, in order (one per successful step; its length is [`HybridEngine::positions`]).
+    /// [`HybridEngine::reset`] clears it and [`HybridEngine::truncate_to`] shortens it.
+    #[must_use]
+    pub fn history(&self) -> &[u32] {
+        &self.history
+    }
+
+    /// The stored f32 values of one side of the CPU tail's KV cache of `layer`, `None` when there is no CPU tail
+    /// (`K = N` before a loss) or the layer holds something else (test seam for the truncate check, S19-R101).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn cpu_tail_kv_values(&self, layer: usize) -> Option<usize> {
+        match self.tail.as_ref()?.state.layers.get(layer)? {
+            LayerState::Attn(k) => Some(k.k.len()),
+            LayerState::Linear(_) => None,
+        }
+    }
+
     /// Starts a new sequence (S19-R064): both sides go back to position 0, and the CPU caches are fresh.
     pub fn reset(&mut self) {
         self.pos = 0;
@@ -920,6 +981,43 @@ impl<'a> HybridEngine<'a> {
         if let Some(t) = &mut self.tail {
             t.state = t.model.new_state();
         }
+    }
+
+    /// Rolls this sequence back to its first `n` tokens (S19-R101), so a request can reuse a shared prefix instead of
+    /// re-feeding it. [`Stack::truncate_to`] sets the device position to `n` (the cells past it are dead, S19-R007),
+    /// [`Tail::truncate_to`] drops the CPU caches' cells past `n`, and `pos` and [`HybridEngine::history`] are
+    /// shortened, so a later device-loss replay replays only those tokens. The engines with recurrent state
+    /// (`qwen4exp`, `qwen35moe`) have no `truncate_to`: they are `Hybrid4Engine`/`Hybrid35Engine` (R094, R099), which
+    /// keep [`HybridEngine::reset`] as their only rollback.
+    ///
+    /// # Errors
+    /// [`EngineError::TruncateOutOfRange`] when `n` is past [`HybridEngine::positions`] (nothing is changed);
+    /// [`EngineError::SequenceFailed`] when an earlier error left the sequence failed (D7): reset first.
+    pub fn truncate_to(&mut self, n: usize) -> Result<(), EngineError> {
+        match self.arch {
+            Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral => {}
+            other => {
+                return Err(EngineError::Gpu(GpuError::Unsupported(format!(
+                    "{} has recurrent state; truncate_to is for the attention-only engines (S19-R101)",
+                    other.name()
+                ))));
+            }
+        }
+        if self.failed {
+            return Err(EngineError::SequenceFailed);
+        }
+        if n > self.pos {
+            return Err(EngineError::TruncateOutOfRange { n, pos: self.pos });
+        }
+        if let Some(d) = &mut self.device {
+            d.truncate_to(n)?;
+        }
+        if let Some(t) = &mut self.tail {
+            t.truncate_to(n)?;
+        }
+        self.pos = n;
+        self.history.truncate(n);
+        Ok(())
     }
 
     /// Runs one token and returns the greedy next token and its logits (S19-R060). With `0 < K < N` the device runs
