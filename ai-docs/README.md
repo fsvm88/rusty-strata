@@ -30,19 +30,19 @@ Status column is the spec's own status line. Coverage is what `cargo run -q -p x
 | [S07](specs/S07-kv-and-state.md) | KV cache and recurrent state | drafted, partial (KV formats f32/f16/int8/q4_0/k8v4); resident window R005 not implemented |
 | [S08](specs/S08-expert-placement.md) | Expert placement, cache, offload | partial: profile file and placement planner implemented and tested, not wired into an engine; adaptive tier R013 and VRAM elastic R016 not implemented |
 | [S09](specs/S09-prefill.md) | Prefill (chunked, batched) | implemented (batched prefill bit-identical to token-by-token) |
-| [S10](specs/S10-conversation-cache.md) | Conversation / prompt cache, slot save-restore | partial: LRU prefix cache implemented and tested; slot files implemented for all five CPU architectures (synthetic-model round trips only, no real-model slot run) |
+| [S10](specs/S10-conversation-cache.md) | Conversation / prompt cache, slot save-restore | partial: LRU prefix cache implemented and tested; slot files implemented for all five CPU architectures, with round trips on synthetic models and on real `qwen3moe` and `qwen4exp` files |
 | [S11](specs/S11-backend-and-numerics.md) | Backend abstraction, numerics contract, kernels | partial: scalar reference kernels; AVX2 integer and f32 dot kernels (ADR 0007); no AVX-512/NEON; wgpu spike and the S19 G1 and G2 device layers (R013, test-only); HIP not started |
 | [S12](specs/S12-server-api.md) | HTTP server master spec | partial (see S12a-S12h) |
 | [S12a](specs/S12a-openai-chat.md) | OpenAI Chat Completions | implemented for the text subset |
-| [S12b](specs/S12b-anthropic-messages.md) | Anthropic Messages (+ count_tokens) | implemented for text, thinking, tool use; images and forced `tool_choice` not done |
+| [S12b](specs/S12b-anthropic-messages.md) | Anthropic Messages (+ count_tokens) | implemented for text, thinking, tool use (forced `tool_choice` via S12d-R007); images not done |
 | [S12c](specs/S12c-responses.md) | OpenAI Responses (Codex subset) | implemented, stateless |
 | [S12d](specs/S12d-tool-calls.md) | Tool calls (parser, OpenAI wire shape) | implemented for the basic path; forced `tool_choice`; streamed arguments on OpenAI Chat (R012), Anthropic Messages and Responses (R013); value and block ends of upstream #210 (R015: a value may hold `</parameter>`, `</tool_call>`; MockEngine tests only); reasoning rescue of calls written inside `<think>`, with the recovery forms too (R014, R016; upstream rescues only the template form); custom-tool input not streamed; no real-model stream measured |
 | [S12e](specs/S12e-structured-output.md) | Structured output (`response_format`) | implemented; mock-tested plus one real-model smoke run |
-| [S12f](specs/S12f-slots.md) | Slot save/restore | implemented for all five CPU architectures; synthetic-model round trips, no real-model slot run |
+| [S12f](specs/S12f-slots.md) | Slot save/restore | implemented for all five CPU architectures; real-file round trips on `qwen3moe` and `qwen4exp` |
 | [S12g](specs/S12g-mcp-client.md) | MCP client hub (stdio and Streamable HTTP) | implemented and tested: config/import, hub, both transports, results (R002–R013) and the opt-in chat tool loop with `strata_mcp` events, `GET /mcp`, own-page/structured/forced rules (R001, R014–R021); upstream tests 1–25 ported; no real MCP server run |
 | [S12h](specs/S12h-security.md) | Host/Origin/CORS protection | implemented |
 | [S12-test-ledger](specs/S12-test-ledger.md) | Upstream test names grouped by area (input to S12) | reference |
-| [S13](specs/S13-config-and-lifecycle.md) | Config file, run-config, model lifecycle | partial: config crate implemented; lazy load and idle unload implemented; VRAM reserve not done (no GPU backend) |
+| [S13](specs/S13-config-and-lifecycle.md) | Config file, run-config, model lifecycle | partial: config crate implemented; lazy load and idle unload implemented; VRAM reserve implemented for the device engine (`device.vram_reserve_mib`, default 700); no HIP backend |
 | [S14](specs/S14-cli.md) | CLI `strata` | partial: serve, launch, doctor, models list/catalog/pull, connect (print/write/check) for opencode, claude-code, codex, chat; omp/pi/Hermes/OpenClaw print only (R014; write/check refused, R015: settings format not in upstream); config import/env implemented |
 | [S15](specs/S15-observability.md) | Metrics, logs, telemetry | partial: `/metrics` (JSON and Prometheus, with the tool-call, reasoning-rescue and cache counters of R023/R024), request logs (`STRATA_LOG`), hardware telemetry (JSON and Prometheus gauges, omitted when unavailable); live gauges except `last_hit_rate` (open, listed in the spec) |
 | [S16](specs/S16-packs-and-catalog.md) | Model files, packs, catalog, downloads | partial: split sets, digests, completeness check, resumable verified downloads |
@@ -127,7 +127,7 @@ Outside `ai-docs/` but part of the evidence chain:
 - S08 expert placement: profile file and planner tested; not wired into any engine. S07 residency and expert cache are not in the engine.
 - S10 prefix cache: LRU snapshots in `CpuEngine` (6 snapshots / 1 GiB per loaded model).
 - S12 server: S12g (MCP client hub) implemented as an opt-in chat-completions feature (ADR 0006 amended; the web page is served, S21); forced `tool_choice` and streamed tool arguments (R012, R013) are done, Anthropic images are not.
-- S13 config: implemented; lazy load and idle unload implemented; VRAM reserve not done (no GPU backend).
+- S13 config: implemented; lazy load and idle unload implemented; VRAM reserve implemented for the device engine (`device.vram_reserve_mib`, default 700); no HIP backend.
 - S14 CLI: connect for omp / pi / Hermes / OpenClaw is print only (R014); `--write` and `--check` are refused (R015) because the upstream checkout does not give their config formats or wire shapes.
 - S17 multi-arch: shared blocks passes 1-2 done; attention and linear arms still open.
 

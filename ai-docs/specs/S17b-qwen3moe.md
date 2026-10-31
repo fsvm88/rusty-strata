@@ -1,6 +1,6 @@
 # S17b: `qwen3moe` (M3, first plain-attention MoE)
 
-Status: **drafted**, engine implemented and tested on synthetic fixtures (no real file was available).
+Status: **drafted**, engine implemented and tested on synthetic fixtures; one real Qwen3-30B-A3B Q4_K_M file is now available and has been loaded for greedy generation and a slot save/reload/restore round trip (no llama.cpp oracle on it).
 Implementation: `strata_engine::qwen3moe`. Parent: [S17](S17-multi-architecture.md) (R004, M3). Test status: R001-R009
 have tests (see Test plan). R010 is a committed oracle test against llama.cpp: met at 1e-4 absolute, top-1 at every
 position, in the configuration with F32 KV cache and flash attention disabled; not met with llama.cpp's defaults (see U5).
@@ -142,6 +142,8 @@ by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, whi
 - **S17b-R009 Server:** `serve` (CPU engine) loads a `qwen3moe` file and generates greedy tokens equal to the
   engine's own greedy loop; `--mtp` is refused for this arch; slot save/restore round-trips the attention-only state
   (slot kind 3; see the test plan); an unknown architecture is still refused with the supported list (S17-R001).
+  **Status: met on the synthetic server fixture, and the slot round trip also on a real Qwen3-30B-A3B Q4_K_M file
+  (8-token prompt, model dropped and reloaded, same four greedy tokens after the restore).**
 - **S17b-R010 Oracle (llama.cpp):** logits of the synthetic model from `libllama` (CPU, the fork built from a copy,
   `tools/oracle/`) agree with this engine within 1e-4 absolute, and the top-1 token agrees at every position, in a
   configuration where both sides use full-precision KV and no flash attention. **Status: met (committed test
@@ -162,8 +164,10 @@ by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, whi
 ## Unverified items (honest list)
 - **U1** ggml `argsort_top_k` tie order: this engine breaks ties by lower index. Ties need exactly equal f32 probabilities,
   which is rare with real router logits, but it is not checked against ggml.
-- **U2** Real `qwen3moe` GGUF files: none on this machine. Everything above is from the fork source and synthetic
-  fixtures. The tensor names and shapes are from the fork loader, not from a real file's header.
+- **U2** Real `qwen3moe` GGUF files: one is on this machine (`/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf`,
+  Q4_K_M). It loads and generates, and its slot round trip is tested (`tests/slotfile_real.rs`), but the numeric claims
+  above still come from the fork source and synthetic fixtures: no llama.cpp logits were taken on the real file, and its
+  tensor names and shapes were not compared against the fork loader's header reader.
 - **U3** Whether real Qwen3-MoE files carry `attention.key_length`: the fallback `n_embd / n_head` is used only when the
   key is absent; for models where `head_dim != n_embd/n_head` a missing key would be a silent misread in llama.cpp too.
 - **U4** Per-layer (array) `expert_feed_forward_length`: the fork accepts it; this engine rejects it.
@@ -192,10 +196,13 @@ by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, whi
 - R010: `tests/qwen3moe_oracle.rs` (1 test, passes): the GGUF bytes must match the fixture's SHA-256; logits within
   1e-4 absolute of the committed llama.cpp output at all 9 positions; top-1 equal at every position. Met in the
   F32-KV, no-flash-attention configuration (U5). Coverage in the xtask report: 10 of 10 for S17b.
-- Not run: any real `qwen3moe` file (none on this machine; U2). No speed numbers (U6).
+- Real file: `tests/slotfile_real.rs::real_qwen3moe_session_survives_a_save_reload_restore` (ignored, release)
+  loads `/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf`, reads 8 tokens, saves a 2,182,011-byte slot, drops and
+  reloads the model, restores and gets the same continuation `[1196, 760, 3253, 1196]`; 5.9 s. Not run: llama.cpp logits
+  or a quant check on this file (U2). No speed numbers (U6).
 
 ## Open questions
 - Q1 Whether to share the `model::SeqState`/`Checkpoint` types (done: `qwen3moe` uses them, all layers `LayerState::Attn`).
 - Q2 Slot files for `qwen3moe`: **closed.** Slot kind 3 (`Slot::encode_qwen3`/`into_qwen3`) stores the
-  attention-only `SeqState`; the CPU engine saves and restores it. Covered by `tests/slotfile.rs` and
-  `crates/strata-server/tests/qwen3moe.rs`.
+  attention-only `SeqState`; the CPU engine saves and restores it. Covered by `tests/slotfile.rs`,
+  `crates/strata-server/tests/qwen3moe.rs`, and the real-file round trip in `tests/slotfile_real.rs`.
