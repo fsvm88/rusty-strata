@@ -540,6 +540,33 @@ fn recurrent_device_requests_reuse_saved_sessions() {
     }
 }
 
+// covers S19-R105
+#[test]
+fn a_device_request_with_strata_checkpoint_false_leaves_no_saved_session() {
+    if !device_or_skip("a_device_request_with_strata_checkpoint_false_leaves_no_saved_session") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_qwen4(dir.path());
+    let gpu = device(&path, 64, Split::Layers(2), 0).expect("device engine");
+    // the hint (S10-R011, the engine's `checkpoint` field): this request saves no session, so an identical repeat
+    // finds neither a live prefix nor a prompt session and reads the prompt again
+    let mut first = request(PROMPT.to_vec(), 3, 0.0, 1);
+    first.checkpoint = false;
+    let (a, _) = generate(&gpu, &first);
+    assert_eq!(a.len(), 3);
+    let mut repeat = request(PROMPT.to_vec(), 3, 0.0, 1);
+    repeat.checkpoint = false;
+    let (b, st) = generate(&gpu, &repeat);
+    assert_eq!(b, a, "the reply is the same without sessions");
+    assert_eq!(st.cached_tokens, 0, "nothing was saved to reuse");
+    // the control: without the hint the same repeat reuses the prompt session
+    let control = device(&path, 64, Split::Layers(2), 0).expect("device engine");
+    generate(&control, &request(PROMPT.to_vec(), 3, 0.0, 1));
+    let (_, st) = generate(&control, &request(PROMPT.to_vec(), 3, 0.0, 1));
+    assert_eq!(st.cached_tokens, PROMPT.len(), "the control reuses");
+}
+
 // covers S19-R072
 #[test]
 fn unload_frees_the_device_stack_and_a_request_builds_it_again() {

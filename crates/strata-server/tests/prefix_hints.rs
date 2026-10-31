@@ -249,6 +249,7 @@ async fn a_pinned_document_prefix_survives_the_rotation_and_serves_a_new_questio
                 .unwrap()
                 .with_prompt_cache(
                     3,
+                    1 << 30,
                     Schedule {
                         every: 0,
                         root: 0,

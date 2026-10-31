@@ -99,7 +99,7 @@ fn engine_at(path: &Path, entries: usize, schedule: Schedule) -> CpuEngine {
     let e = CpuEngine::open_lazy(path, "m", 4096)
         .unwrap()
         .with_prefill(8)
-        .with_prompt_cache(entries, schedule);
+        .with_prompt_cache(entries, 1 << 30, schedule);
     assert_eq!(e.turn_marker(), Some(TURN), "the template's turn marker");
     e
 }
@@ -446,4 +446,42 @@ fn prefix_specs_parse_the_upstream_way_and_malformed_ones_are_refused() {
     assert_eq!(lcp(&[1, 2], &[1, 2]), 2);
     assert_eq!(lcp(&[], &[1]), 0);
     assert_eq!(lcp(&[1], &[]), 0);
+}
+
+// covers S10-R005
+#[test]
+fn the_snapshot_byte_budget_bounds_the_parked_conversations() {
+    // the parked conversations of other chats live in the same snapshot cache (S10): the byte budget decides how many
+    // fit, and a budget too small for one state parks nothing (the request is served as a cold one)
+    let path = fixture("budget");
+    let mut p1 = vec![10u32, 11, 12, 13, 14, 15, 16, 17];
+    p1.extend([TURN, 20, 21, TURN, 22, 23]);
+    let warm = |bytes: usize| {
+        let e = engine_at_budget(&path, bytes);
+        run(&e, p1.clone());
+        run(&e, p1.clone()).1.cached_tokens
+    };
+    let big = warm(1 << 30);
+    let tiny = warm(8);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(big, 14, "a budget that fits the state parks it");
+    assert_eq!(tiny, 0, "a budget smaller than one state parks nothing");
+}
+
+/// [`engine_at`] with the byte budget given.
+fn engine_at_budget(path: &Path, bytes: usize) -> CpuEngine {
+    let e = CpuEngine::open_lazy(path, "m", 4096)
+        .unwrap()
+        .with_prefill(8)
+        .with_prompt_cache(
+            6,
+            bytes,
+            Schedule {
+                every: 0,
+                root: 0,
+                ..Schedule::default()
+            },
+        );
+    assert_eq!(e.turn_marker(), Some(TURN), "the template's turn marker");
+    e
 }

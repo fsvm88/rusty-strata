@@ -129,8 +129,10 @@ pub struct OutOfMemory;
 /// progress (spec S09-R004). A test seam, not a configuration surface.
 pub type PrefillProbe = Arc<dyn Fn(usize, &[u32]) -> Result<(), OutOfMemory> + Send + Sync>;
 
-/// Memory the prompt snapshots may use (spec S10-R005).
-const CACHE_BYTES: usize = 1 << 30;
+/// Memory the prompt snapshots may use when nothing says otherwise (spec S10-R005, upstream
+/// `--conversation-cache-mib`: the "parked conversations" of a different chat live in the same snapshot cache, so its
+/// byte budget is the parking budget).
+pub const DEFAULT_PROMPT_CACHE_MIB: usize = 1024;
 /// How many prompt snapshots are kept when nothing says otherwise (spec S10-R005; the upstream `--prompt-cache` slot
 /// count). 0 turns the cache off.
 pub const DEFAULT_PROMPT_CACHE: usize = 6;
@@ -328,6 +330,7 @@ impl Loaded {
         mtp: Option<&Path>,
         rope: &RopeScalingArgs,
         cache_entries: usize,
+        cache_bytes: usize,
     ) -> Result<Self, LoadError> {
         let set = Box::new(GgufSet::open(path)?);
         // a cut-short file would crash the process (SIGBUS) mid-generation: refuse it here (spec S16-R005)
@@ -370,7 +373,7 @@ impl Loaded {
         let model_id = static_set.model_id().to_string();
         Ok(Self {
             model_id,
-            cache: Mutex::new(PrefixCache::new(CACHE_BYTES, cache_entries)),
+            cache: Mutex::new(PrefixCache::new(cache_bytes, cache_entries)),
             model,
             set,
         })
@@ -414,6 +417,8 @@ pub struct CpuEngine {
     prompt_cache: Schedule,
     /// How many snapshots the cache keeps (spec S10-R005, upstream `--prompt-cache`); 0 turns it off.
     prompt_cache_entries: usize,
+    /// The cache's byte budget (spec S10-R005, `model.prompt_cache_mib`): the parked conversations' budget.
+    prompt_cache_bytes: usize,
     /// Prompt tokens served from the cache by the latest request (for tests and diagnostics).
     pub last_reused: std::sync::atomic::AtomicUsize,
 }
@@ -472,6 +477,7 @@ impl CpuEngine {
             rope: RopeScalingArgs::default(),
             prompt_cache: Schedule::default(),
             prompt_cache_entries: DEFAULT_PROMPT_CACHE,
+            prompt_cache_bytes: DEFAULT_PROMPT_CACHE_MIB << 20,
             last_reused: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -514,12 +520,15 @@ impl CpuEngine {
         self
     }
 
-    /// Sets the prompt-cache snapshot count and checkpoint schedule (spec S10-R005/R011; upstream `--prompt-cache`,
-    /// `--prompt-cache-every`, `--prompt-cache-root`, `--prompt-cache-tail`). `entries` 0 turns the cache off. The
-    /// text never changes with any of these; only how much of a prompt has to be read again.
+    /// Sets the prompt-cache snapshot count, checkpoint schedule and byte budget (spec S10-R005/R011; upstream
+    /// `--prompt-cache`, `--prompt-cache-every`, `--prompt-cache-root`, `--prompt-cache-tail` and the parked
+    /// conversations' `--conversation-cache-mib`). `entries` 0 turns the cache off; `bytes` bounds the snapshots'
+    /// memory (0 keeps none). The text never changes with any of these; only how much of a prompt has to be read
+    /// again.
     #[must_use]
-    pub fn with_prompt_cache(mut self, entries: usize, schedule: Schedule) -> Self {
+    pub fn with_prompt_cache(mut self, entries: usize, bytes: usize, schedule: Schedule) -> Self {
         self.prompt_cache_entries = entries;
+        self.prompt_cache_bytes = bytes;
         self.prompt_cache = schedule;
         self
     }
@@ -621,6 +630,7 @@ impl CpuEngine {
                 self.mtp.as_deref(),
                 &self.rope,
                 self.prompt_cache_entries,
+                self.prompt_cache_bytes,
             )
             .map_err(|e| EngineError::Failed(e.to_string()))?,
         );

@@ -597,8 +597,10 @@ impl Engine for GpuBackedEngine {
         }
         // The state at the prompt's end is a saved session too (S19-R105): an identical repeat or a shorter
         // follow-up reuses it, as the CPU engine's end-of-prompt snapshot does. `logits` is empty only when nothing
-        // was fed (a session covering the whole prompt is already saved).
+        // was fed (a session covering the whole prompt is already saved). `strata_checkpoint: false` (S10-R011) turns
+        // every save of this request off, as it does on the CPU engine.
         if h.is_recurrent()
+            && req.checkpoint
             && !logits.is_empty()
             && let Some(Ok(bytes)) = h.snapshot_bytes(&logits)
         {
@@ -652,6 +654,7 @@ impl Engine for GpuBackedEngine {
         // restores it instead of reading the prompt again
         drop(run);
         if h.is_recurrent()
+            && req.checkpoint
             && let Some(bytes) = h.snapshot_bytes(&last)
         {
             match bytes {

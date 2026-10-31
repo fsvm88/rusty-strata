@@ -1591,6 +1591,10 @@ fn serve(
     let prompt_cache_entries = cfg
         .and_then(|c| c.model.prompt_cache)
         .map_or(strata_server::cpu::DEFAULT_PROMPT_CACHE, |n| n as usize);
+    let prompt_cache_bytes = cfg
+        .and_then(|c| c.model.prompt_cache_mib)
+        .map_or(strata_server::cpu::DEFAULT_PROMPT_CACHE_MIB, |n| n as usize)
+        << 20;
     // command line > environment > config file > off (spec S05-R010)
     let gumbel = if gumbel {
         true
@@ -1659,7 +1663,7 @@ fn serve(
                 .with_before_load(hook)
                 .with_kv(kv)
                 .with_prefill(prefill)
-                .with_prompt_cache(prompt_cache_entries, prompt_cache)
+                .with_prompt_cache(prompt_cache_entries, prompt_cache_bytes, prompt_cache)
                 .with_speculation(draft_len)
                 .with_rope_scaling(rope_args)
                 .with_gumbel(gumbel)

@@ -78,6 +78,9 @@ pub struct ModelCfg {
     /// Prompt-cache snapshots kept (spec S10-R005, upstream `--prompt-cache`); 0 turns the cache off. Never changes
     /// the text.
     pub prompt_cache: Option<u64>,
+    /// The snapshot cache's byte budget in MiB (spec S10-R005, upstream `--conversation-cache-mib`; default 1024):
+    /// the parked conversations of other chats live in the same cache. Never changes the text.
+    pub prompt_cache_mib: Option<u64>,
     /// Take a prompt-cache checkpoint every this many fresh prompt tokens (spec S10-R011, upstream
     /// `--prompt-cache-every`, default 16384); 0 turns the periodic checkpoints off. Never changes the text.
     pub prompt_cache_every: Option<u64>,
