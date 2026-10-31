@@ -2,7 +2,8 @@
 //! engine's fixture writers (`strata-engine/tests/common/mod.rs`). Those writers fix the width at 64, too narrow for the
 //! 256-value K-quant blocks, and their bytes are pinned by the engine's oracles, so this writer takes the shape as a
 //! parameter instead. Random block payloads are valid for every kind: the f16 scales are set small by hand (`d` at the
-//! start of the block, or at its end for Q6_K), so the logits stay finite.
+//! start of the block, at its end for Q6_K, in the top nibbles of the `sc` words for IQ1_M), scaled per kind so the
+//! logits stay finite.
 #![allow(dead_code)]
 
 use strata_gguf::writer::{TensorSpec, write_gguf};
@@ -48,7 +49,8 @@ pub struct Cfg {
     pub vocab: usize,
     /// Type of the projections, experts and (untied) head: F32, Q8_0, IQ2_S, Q4_K, ...
     pub weight: GgmlType,
-    /// Type of the token embedding table: F32, F16, BF16, Q8_0, or a K-quant (Q4_K, Q5_K, Q6_K).
+    /// Type of the token embedding table: F32, F16, BF16, Q8_0, a K-quant (Q4_K, Q5_K, Q6_K), or an IQ/Q2_0 kind
+    /// (`Q2_0`, `IQ4_NL`, `IQ4_XS`, `IQ2_S`, `IQ2_XXS`, `IQ3_XXS`, `IQ3_S`, `IQ1_M`; S19-R100).
     pub embed: GgmlType,
     /// Type of the norm gains: F32, F16 or BF16.
     pub norm: GgmlType,
@@ -122,28 +124,32 @@ fn payload(r: &mut Rng, ty: GgmlType, n: usize, scale: f32) -> Vec<u8> {
         GgmlType::F32 => f32_data(r, n, scale, 0.0),
         GgmlType::F16 => half_data(r, n, scale, 0.0, false),
         GgmlType::Bf16 => half_data(r, n, scale, 0.0, true),
-        GgmlType::Q8_0 => blocks(r, n, 32, 34, 100.0),
-        GgmlType::Iq2S => blocks(r, n, 256, 82, 0.0),
-        GgmlType::Q4K => blocks(r, n, 256, 144, 0.0),
-        GgmlType::Q5K => blocks(r, n, 256, 176, 0.0),
+        GgmlType::Q8_0 => blocks(r, n, 32, 34, 100.0, 0.004),
+        GgmlType::Q2_0 => blocks(r, n, 64, 18, 0.0, 0.2),
+        GgmlType::Iq4Nl => blocks(r, n, 32, 18, 0.0, 0.004),
+        GgmlType::Iq2S => blocks(r, n, 256, 82, 0.0, 0.004),
+        GgmlType::Iq2Xxs => blocks(r, n, 256, 66, 0.0, 0.004),
+        GgmlType::Iq3Xxs => blocks(r, n, 256, 98, 0.0, 0.0005),
+        GgmlType::Iq3S => blocks(r, n, 256, 110, 0.0, 0.000125),
+        GgmlType::Iq1M => blocks_iq1m(r, n),
+        GgmlType::Iq4Xs => blocks(r, n, 256, 136, 0.0, 0.000125),
+        GgmlType::Q4K => blocks(r, n, 256, 144, 0.0, 0.0002),
+        GgmlType::Q5K => blocks(r, n, 256, 176, 0.0, 0.0002),
         GgmlType::Q6K => blocks_q6k(r, n),
-        other => panic!("fixture payload for {other:?} is not written by these tests"),
     }
 }
 
-/// Random blocks of `block` values and `bytes` bytes. The f16 scale `d` of each block is small (at offset 0); Q4_K also
-/// gets a small `dmin` at offset 2. `quants` scales the i8 quants of Q8_0 blocks.
-fn blocks(r: &mut Rng, n: usize, block: usize, bytes: usize, quants: f32) -> Vec<u8> {
+/// Random blocks of `block` values and `bytes` bytes. The f16 scale `d` of each block is small (at offset 0, `base`
+/// scaled to `[1, 1.5)` by the RNG); Q4_K and Q5_K also get a small `dmin` at offset 2. `quants` scales the i8 quants
+/// of Q8_0 blocks. `base` is chosen per kind so a dequantised value stays around 1 or below (`0.004` for kinds with a
+/// factor up to about 200, down to `0.000125` for IQ3_S's `255 * 31`).
+fn blocks(r: &mut Rng, n: usize, block: usize, bytes: usize, quants: f32, base: f32) -> Vec<u8> {
     assert!(
         n.is_multiple_of(block),
         "{n} values is not a whole number of {block}-value blocks"
     );
     let mut out = Vec::with_capacity(n / block * bytes);
     for _ in 0..n / block {
-        // Q4_K values are d * scale * nibble (scales up to 63, nibbles up to 15), so its d is 16 times smaller than the
-        // others: at the common scale the two-layer logits reach ~200 and drown the shared-expert term (S19-R056).
-        let kquant = bytes == 144 || bytes == 176;
-        let base = if kquant { 0.0002 } else { 0.004 };
         let d = f32_to_f16(base + base * 0.5 * r.unit().abs());
         let start = out.len();
         out.extend(d.to_le_bytes());
@@ -152,7 +158,7 @@ fn blocks(r: &mut Rng, n: usize, block: usize, bytes: usize, quants: f32) -> Vec
             out.extend((0..32).map(|_| (r.unit() * quants) as i8 as u8));
         } else {
             // IQ2_S and the K-quants: random payload; Q4_K and Q5_K also get a small dmin at offset 2
-            if kquant {
+            if bytes == 144 || bytes == 176 {
                 out.extend(f32_to_f16(0.0001 + 0.0001 * r.unit().abs()).to_le_bytes());
             }
             while out.len() - start < bytes {
@@ -160,6 +166,29 @@ fn blocks(r: &mut Rng, n: usize, block: usize, bytes: usize, quants: f32) -> Vec
             }
         }
         debug_assert_eq!(out.len() - start, bytes);
+    }
+    out
+}
+
+/// Random IQ1_M blocks (56 bytes, 256 values): random payload with the block scale written into the top nibbles of the
+/// four u16 words at 48..56 (the layout `dequant.rs iq1_m` reads), around `2^-10` as [`blocks`] does with its `base`,
+/// so a value is at most `7 * 128 * d` and the logits stay in range.
+fn blocks_iq1m(r: &mut Rng, n: usize) -> Vec<u8> {
+    assert!(
+        n.is_multiple_of(256),
+        "{n} values is not a whole number of 256-value blocks"
+    );
+    let mut out = Vec::with_capacity(n / 256 * 56);
+    for _ in 0..n / 256 {
+        let start = out.len();
+        out.extend((0..56).map(|_| r.next_u64() as u8));
+        let base = 9.765_625e-4f32; // 2^-10
+        let bits = f32_to_f16(base + 0.5 * base * r.unit().abs());
+        for k in 0..4 {
+            let at = start + 49 + 2 * k;
+            let nib = ((bits >> (4 * k)) & 0xF) as u8;
+            out[at] = (out[at] & 0x0F) | (nib << 4);
+        }
     }
     out
 }

@@ -310,11 +310,11 @@ impl Stack {
         Self::build(ops, layers, None, Some(head), trace)
     }
 
-    /// As [`Stack::new`], with the token embedding gathered on the device (S19-R050): the input of each token is its id
-    /// ([`Stack::forward_token`]), not a host vector.
+    /// As [`Stack::new`], with the token embedding gathered on the device (S19-R050, S19-R100): the input of each token
+    /// is its id ([`Stack::forward_token`]), not a host vector.
     ///
     /// # Errors
-    /// As [`Stack::new`], and [`GpuError::Unsupported`] for an embedding kind without a gather or a tied F16/BF16 head.
+    /// As [`Stack::new`], and [`GpuError::Unsupported`] for a tied F16/BF16 head (no device matvec, S19-R051).
     pub fn new_with_embedding(
         ops: &Ops,
         layers: &[StackLayer],

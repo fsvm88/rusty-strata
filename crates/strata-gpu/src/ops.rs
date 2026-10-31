@@ -5,7 +5,9 @@ use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Step};
 use crate::kquant::{ActKind, KPipes, KQ_LANES, KTables, WeightKind};
 
-/// The table types the device can gather a row from (S19-R050, S19-R075): F32, F16, BF16, Q8_0, Q4_K, Q5_K and Q6_K.
+/// The table types the device can gather a row from (S19-R050, S19-R075, S19-R100): F32, F16, BF16, Q8_0, the K-quants
+/// Q4_K, Q5_K and Q6_K, and every remaining integer kind with a CPU row dequantiser (Q2_0, IQ4_NL, IQ4_XS, IQ2_S,
+/// IQ2_XXS, IQ3_XXS, IQ3_S, IQ1_M). Every GGML type `strata_gguf::dequant::dequantize_row` handles has a kind here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmbedKind {
     /// Little-endian f32 values.
@@ -16,6 +18,22 @@ pub enum EmbedKind {
     Bf16,
     /// Q8_0 blocks of 32 values (34 bytes each).
     Q8_0,
+    /// Q2_0 blocks of 64 values (18 bytes each).
+    Q2_0,
+    /// IQ4_NL blocks of 32 values (18 bytes each).
+    Iq4Nl,
+    /// IQ2_S blocks of 256 values (82 bytes each).
+    Iq2S,
+    /// IQ2_XXS blocks of 256 values (66 bytes each).
+    Iq2Xxs,
+    /// IQ3_XXS blocks of 256 values (98 bytes each).
+    Iq3Xxs,
+    /// IQ3_S blocks of 256 values (110 bytes each).
+    Iq3S,
+    /// IQ1_M blocks of 256 values (56 bytes each).
+    Iq1M,
+    /// IQ4_XS blocks of 256 values (136 bytes each).
+    Iq4Xs,
     /// Q4_K blocks of 256 values (144 bytes each).
     Q4K,
     /// Q5_K blocks of 256 values (176 bytes each).
@@ -25,7 +43,8 @@ pub enum EmbedKind {
 }
 
 impl EmbedKind {
-    /// The kind a table of GGML type `ty` gathers as, or `None` when the device has no gather for it.
+    /// The kind a table of GGML type `ty` gathers as, or `None` when the device has no gather for it (no type
+    /// [`strata_gguf::dequant::dequantize_row`] handles is left without one).
     #[must_use]
     pub fn from_ggml(ty: strata_gguf::GgmlType) -> Option<Self> {
         use strata_gguf::GgmlType;
@@ -34,37 +53,76 @@ impl EmbedKind {
             GgmlType::F16 => Some(Self::F16),
             GgmlType::Bf16 => Some(Self::Bf16),
             GgmlType::Q8_0 => Some(Self::Q8_0),
+            GgmlType::Q2_0 => Some(Self::Q2_0),
+            GgmlType::Iq4Nl => Some(Self::Iq4Nl),
+            GgmlType::Iq2S => Some(Self::Iq2S),
+            GgmlType::Iq2Xxs => Some(Self::Iq2Xxs),
+            GgmlType::Iq3Xxs => Some(Self::Iq3Xxs),
+            GgmlType::Iq3S => Some(Self::Iq3S),
+            GgmlType::Iq1M => Some(Self::Iq1M),
+            GgmlType::Iq4Xs => Some(Self::Iq4Xs),
             GgmlType::Q4K => Some(Self::Q4K),
             GgmlType::Q5K => Some(Self::Q5K),
             GgmlType::Q6K => Some(Self::Q6K),
-            _ => None,
         }
     }
 
-    /// Bytes of one row of `e` values (for the K-quants `e` is a multiple of 256, the CPU matrix refuses other widths).
+    /// Bytes of one row of `e` values (`e` must be a multiple of the kind's block: 32 for Q8_0, IQ4_NL and the halves;
+    /// 64 for Q2_0; 256 for the K-quants and the other IQ kinds, the CPU matrix refuses other widths).
     #[must_use]
     pub fn row_bytes(self, e: usize) -> usize {
         match self {
             Self::F32 => 4 * e,
             Self::F16 | Self::Bf16 => 2 * e,
             Self::Q8_0 => e / 32 * 34,
+            Self::Iq4Nl => e / 32 * 18,
+            Self::Q2_0 => e / 64 * 18,
+            Self::Iq2S => e / 256 * 82,
+            Self::Iq2Xxs => e / 256 * 66,
+            Self::Iq3Xxs => e / 256 * 98,
+            Self::Iq3S => e / 256 * 110,
+            Self::Iq1M => e / 256 * 56,
+            Self::Iq4Xs => e / 256 * 136,
             Self::Q4K => e / 256 * 144,
             Self::Q5K => e / 256 * 176,
             Self::Q6K => e / 256 * 210,
         }
     }
 
-    /// The projection kind of a tied head that reads this table (S19-R051, S19-R077): every kind with a device matvec
-    /// (F32, Q8_0 and the K-quants) maps to its own kind; F16 and BF16 have none.
+    /// The projection kind of a tied head that reads this table (S19-R051, S19-R077, S19-R100): every kind with a
+    /// device matvec maps to its own kind; F16 and BF16 have none.
     #[must_use]
     pub fn head_kind(self) -> Option<WeightKind> {
         match self {
             Self::F32 => Some(WeightKind::F32),
             Self::Q8_0 => Some(WeightKind::Q8_0),
+            Self::Q2_0 => Some(WeightKind::Q2_0),
+            Self::Iq4Nl => Some(WeightKind::Iq4Nl),
+            Self::Iq2S => Some(WeightKind::Iq2S),
+            Self::Iq2Xxs => Some(WeightKind::Iq2Xxs),
+            Self::Iq3Xxs => Some(WeightKind::Iq3Xxs),
+            Self::Iq3S => Some(WeightKind::Iq3S),
+            Self::Iq1M => Some(WeightKind::Iq1M),
+            Self::Iq4Xs => Some(WeightKind::Iq4Xs),
             Self::Q4K => Some(WeightKind::Q4K),
             Self::Q5K => Some(WeightKind::Q5K),
             Self::Q6K => Some(WeightKind::Q6K),
             Self::F16 | Self::Bf16 => None,
+        }
+    }
+
+    /// The device lookup tables this kind's gather item binds (S19-R100), as `(binding, table)`, from the uploads of
+    /// `kquant.rs` (S19-R033). Exact, as [`WeightKind::tables`]: each item file declares only what it reads.
+    pub(crate) fn gather_tables(self) -> &'static [(u32, crate::kquant::Table)] {
+        use crate::kquant::Table;
+        match self {
+            Self::Iq2S => &[(6, Table::Iq2sGrid)],
+            Self::Iq2Xxs => &[(6, Table::Iq2xxsGrid), (7, Table::KSigns)],
+            Self::Iq3Xxs => &[(6, Table::Iq3xxsGrid), (7, Table::KSigns)],
+            Self::Iq3S => &[(6, Table::Iq3sGrid)],
+            Self::Iq1M => &[(6, Table::Iq1sGrid)],
+            Self::Iq4Nl | Self::Iq4Xs => &[(6, Table::KValues)],
+            _ => &[],
         }
     }
 
@@ -77,6 +135,14 @@ impl EmbedKind {
             Self::Q4K => 4,
             Self::Q5K => 5,
             Self::Q6K => 6,
+            Self::Q2_0 => 7,
+            Self::Iq4Nl => 8,
+            Self::Iq2S => 9,
+            Self::Iq2Xxs => 10,
+            Self::Iq3Xxs => 11,
+            Self::Iq3S => 12,
+            Self::Iq1M => 13,
+            Self::Iq4Xs => 14,
         }
     }
 }
@@ -132,6 +198,14 @@ pub struct Ops<'g> {
     matvec_f32_expert: wgpu::ComputePipeline,
     bias_add: wgpu::ComputePipeline,
     gather: wgpu::ComputePipeline,
+    gather_q2_0: wgpu::ComputePipeline,
+    gather_iq4_nl: wgpu::ComputePipeline,
+    gather_iq2_s: wgpu::ComputePipeline,
+    gather_iq2_xxs: wgpu::ComputePipeline,
+    gather_iq3_xxs: wgpu::ComputePipeline,
+    gather_iq3_s: wgpu::ComputePipeline,
+    gather_iq1_m: wgpu::ComputePipeline,
+    gather_iq4_xs: wgpu::ComputePipeline,
     round_act: wgpu::ComputePipeline,
     route: wgpu::ComputePipeline,
     expert: wgpu::ComputePipeline,
@@ -206,6 +280,15 @@ fn with_common(src: &str) -> String {
     format!("{COMMON}\n{src}")
 }
 
+/// The shared main of the per-kind gather items (S19-R100): the item file, then `gather_item_main.wgsl`, under
+/// `common.wgsl` (for `f16_to_f32`).
+fn gather_item_src(item: &str) -> String {
+    with_common(&format!(
+        "{item}\n{}",
+        include_str!("shaders/gather_item_main.wgsl")
+    ))
+}
+
 fn groups_1d(n: u32, per_group: u32) -> [u32; 3] {
     [n.div_ceil(per_group).max(1), 1, 1]
 }
@@ -276,6 +359,54 @@ impl<'g> Ops<'g> {
                 "main",
             ),
             gather: pipeline(gpu, "gather", include_str!("shaders/gather.wgsl"), "main"),
+            gather_q2_0: pipeline(
+                gpu,
+                "gather_q2_0",
+                &gather_item_src(include_str!("shaders/gq_q2_0.wgsl")),
+                "main",
+            ),
+            gather_iq4_nl: pipeline(
+                gpu,
+                "gather_iq4_nl",
+                &gather_item_src(include_str!("shaders/gq_iq4_nl.wgsl")),
+                "main",
+            ),
+            gather_iq2_s: pipeline(
+                gpu,
+                "gather_iq2_s",
+                &gather_item_src(include_str!("shaders/gq_iq2_s.wgsl")),
+                "main",
+            ),
+            gather_iq2_xxs: pipeline(
+                gpu,
+                "gather_iq2_xxs",
+                &gather_item_src(include_str!("shaders/gq_iq2_xxs.wgsl")),
+                "main",
+            ),
+            gather_iq3_xxs: pipeline(
+                gpu,
+                "gather_iq3_xxs",
+                &gather_item_src(include_str!("shaders/gq_iq3_xxs.wgsl")),
+                "main",
+            ),
+            gather_iq3_s: pipeline(
+                gpu,
+                "gather_iq3_s",
+                &gather_item_src(include_str!("shaders/gq_iq3_s.wgsl")),
+                "main",
+            ),
+            gather_iq1_m: pipeline(
+                gpu,
+                "gather_iq1_m",
+                &gather_item_src(include_str!("shaders/gq_iq1_m.wgsl")),
+                "main",
+            ),
+            gather_iq4_xs: pipeline(
+                gpu,
+                "gather_iq4_xs",
+                &gather_item_src(include_str!("shaders/gq_iq4_xs.wgsl")),
+                "main",
+            ),
             round_act: pipeline(
                 gpu,
                 "round_act",
@@ -385,7 +516,10 @@ impl<'g> Ops<'g> {
         self.rope_style(src, dst, cs, tok, dims, RopeStyle::Neox)
     }
 
-    /// Embedding gather (S19-R050): `out[0..e]` = the row `tok[0]` of `table` (`kind`, `row_bytes` per row), dequantised.
+    /// Embedding gather (S19-R050, S19-R075, S19-R100): `out[0..e]` = the row `tok[0]` of `table` (`kind`, `row_bytes`
+    /// per row), dequantised element by element as `strata_gguf::dequant::dequantize_row` computes it (bit-exact for
+    /// every kind, the K-quant and IQ op tests). The F32, F16, BF16, Q8_0 and K-quant kinds run the single `gather.wgsl`
+    /// kernel; each remaining integer kind runs its own item (`gq_*.wgsl`) and binds the `kquant.rs` lookup tables.
     #[must_use]
     pub fn gather(
         &self,
@@ -398,12 +532,28 @@ impl<'g> Ops<'g> {
         let p = self
             .gpu
             .uniform(&[e, kind.code(), kind.row_bytes(e as usize) as u32, 0]);
-        Step::new(
-            self.gpu,
-            &self.gather,
-            &[(0, table), (1, tok), (2, out), (3, &p)],
-            groups_1d(e, 64),
-        )
+        let pipe = match kind {
+            EmbedKind::F32
+            | EmbedKind::F16
+            | EmbedKind::Bf16
+            | EmbedKind::Q8_0
+            | EmbedKind::Q4K
+            | EmbedKind::Q5K
+            | EmbedKind::Q6K => &self.gather,
+            EmbedKind::Q2_0 => &self.gather_q2_0,
+            EmbedKind::Iq4Nl => &self.gather_iq4_nl,
+            EmbedKind::Iq2S => &self.gather_iq2_s,
+            EmbedKind::Iq2Xxs => &self.gather_iq2_xxs,
+            EmbedKind::Iq3Xxs => &self.gather_iq3_xxs,
+            EmbedKind::Iq3S => &self.gather_iq3_s,
+            EmbedKind::Iq1M => &self.gather_iq1_m,
+            EmbedKind::Iq4Xs => &self.gather_iq4_xs,
+        };
+        let mut b: Vec<(u32, &wgpu::Buffer)> = vec![(0, table), (1, tok), (2, out), (3, &p)];
+        for &(binding, t) in kind.gather_tables() {
+            b.push((binding, self.ktables.get(t)));
+        }
+        Step::new(self.gpu, pipe, &b, groups_1d(e, 64))
     }
 
     /// Activation rounding of an F16 (`bf16 = false`) or BF16 matrix's input, `y = round(x)` for `n` values (S19-R048).

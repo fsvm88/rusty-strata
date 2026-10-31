@@ -363,7 +363,7 @@ impl<'a> Spec<'a> {
         let (embed_ty, embed_data) = tensor(set, "token_embd.weight")?;
         let embed_kind = EmbedKind::from_ggml(embed_ty).ok_or_else(|| {
             LoadError::Unsupported(format!(
-                "token_embd.weight has type {embed_ty:?}; the device gathers F32, F16, BF16, Q8_0, Q4_K, Q5_K and Q6_K rows (S19-R050, S19-R075)"
+                "token_embd.weight has type {embed_ty:?}; the device gathers every type with a CPU row dequantiser (S19-R050, S19-R075, S19-R100)"
             ))
         })?;
         let tied = set.tensor_info("output.weight").is_none();

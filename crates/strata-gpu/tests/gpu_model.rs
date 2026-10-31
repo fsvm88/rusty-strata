@@ -532,14 +532,8 @@ fn unsupported_types_are_typed_errors_naming_the_tensor() {
         },
         "tied head",
     );
-    // an embedding table of a kind without a gather (S19-R050; the K-quants have one, S19-R075)
-    check(
-        Cfg {
-            embed: GgmlType::Iq2S,
-            ..Cfg::base(Family::Qwen3Moe, 0x3B_0304)
-        },
-        "token_embd.weight",
-    );
+    // An embedding table with no gather is no longer reachable: every type the GGUF crate dequantises has a gather
+    // since S19-R100 (the IQ2_S refusal this test used lived here; `tests/iq_gather.rs` loads such files now).
     // an architecture the device does not run yet (qwen35moe, S19-R058): refused with the arch error
     let arch_only = strata_gguf::writer::write_gguf(
         &[(
