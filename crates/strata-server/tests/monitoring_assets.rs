@@ -73,8 +73,8 @@ async fn the_dashboard_queries_only_metrics_the_server_exposes() {
         )
         .await
         .unwrap();
-    let text = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
-        .unwrap();
+    let text =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     let names = queried();
     assert!(names.len() >= 20, "the dashboard parse found {names:?}");
     // hardware gauges need a hardware root (S15-R005): checked against the source, not this default server
@@ -86,9 +86,15 @@ async fn the_dashboard_queries_only_metrics_the_server_exposes() {
             assert!(!text.contains(n.as_str()), "{n} unexpectedly exposed");
         } else if hardware(n) {
             let short = n.trim_start_matches("strata:");
-            assert!(METRICS_SRC.contains(short), "{n} has no source in metrics.rs");
+            assert!(
+                METRICS_SRC.contains(short),
+                "{n} has no source in metrics.rs"
+            );
         } else if n.starts_with("vllm:spec_decode") || n.starts_with("vllm:prefix_cache") {
-            assert!(METRICS_SRC.contains(n.as_str()), "{n} has no source in metrics.rs");
+            assert!(
+                METRICS_SRC.contains(n.as_str()),
+                "{n} has no source in metrics.rs"
+            );
         } else {
             assert!(
                 text.lines().any(|l| l.starts_with(&format!("# HELP {n} "))),
@@ -102,5 +108,9 @@ async fn the_dashboard_queries_only_metrics_the_server_exposes() {
 #[test]
 fn the_scrape_config_names_the_metrics_path() {
     assert!(PROMETHEUS.contains("/metrics"), "{PROMETHEUS}");
-    assert!(PROMETHEUS.contains("format=prometheus") || PROMETHEUS.contains("Accept") || PROMETHEUS.contains("metrics_path"));
+    assert!(
+        PROMETHEUS.contains("format=prometheus")
+            || PROMETHEUS.contains("Accept")
+            || PROMETHEUS.contains("metrics_path")
+    );
 }
