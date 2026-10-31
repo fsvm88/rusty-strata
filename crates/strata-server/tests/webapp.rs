@@ -201,6 +201,9 @@ async fn the_monitor_page_needs_server_api_monitor() {
     let (st, _, b) = send(&off, "GET", "/api-monitor", &[], None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert_eq!(value(&b)["error"]["type"], "not_found_error");
+    // the records the page reads are one feature with it: with the key off there are none (S15-R007)
+    let (st, _, _) = send(&off, "GET", "/api/requests", &[], None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
     let on = router(
         Arc::new(MockEngine::new(&["ok"])),
         ServerConfig {
@@ -211,6 +214,8 @@ async fn the_monitor_page_needs_server_api_monitor() {
     let (st, _, b) = send(&on, "GET", "/api-monitor", &[], None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(b, asset("monitor.html"));
+    let (st, _, b) = send(&on, "GET", "/api/requests", &[], None).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
 }
 
 // covers S21-R007

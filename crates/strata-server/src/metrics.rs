@@ -14,8 +14,14 @@ pub const BUCKETS: [f64; 22] = [
     0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
     20.0, 40.0, 80.0, 160.0, 640.0, 2560.0,
 ];
-/// Requests kept in the monitor ring (spec S15-R007: a count bound; no byte budget yet, records hold no bodies).
+/// Requests kept in the monitor ring (spec S15-R007: a count bound).
 pub const RING: usize = 100;
+/// Characters captured per request field (spec S15-R007: prompt, answer, reasoning and response capture truncate
+/// at 256 Ki characters each, like upstream's `raw[:262144]`).
+pub const CAPTURE_CHARS: usize = 262_144;
+/// Default byte budget of the monitor ring (spec S15-R007): once the captured bodies exceed it, the oldest records
+/// are dropped first. Upstream keeps a count bound only; this is this engine's added bound.
+pub const MONITOR_BUDGET: usize = 64 << 20;
 
 /// How a request ended, as the monitor records it (spec S12-R019).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +84,123 @@ struct Record {
     decode_tok_s: Option<f64>,
 }
 
+/// One request record of the monitor ring (spec S15-R007): the `/metrics` [`Record`] plus the bounded request and
+/// answer bodies the monitor page shows. Only kept when `server.api_monitor` is on (upstream #332).
+#[derive(Clone)]
+struct MonitorRecord {
+    id: u64,
+    path: String,
+    model: String,
+    /// When the request body was read.
+    started: Instant,
+    /// `started` as epoch seconds, what the page renders.
+    started_at: f64,
+    /// `queued` | `generating` | `completed` | `error` | `disconnected` (upstream's monitor states).
+    state: &'static str,
+    stream: bool,
+    response_format: Option<String>,
+    /// Seconds from `started` to the generation start.
+    queue_s: f64,
+    /// Seconds the engine spent loading; this server loads lazily inside the generation, so it is not tracked yet.
+    load_s: f64,
+    /// Seconds from `started` to the first token.
+    first_token_s: Option<f64>,
+    /// Wallclock seconds, once finished.
+    wallclock_s: Option<f64>,
+    finished_at: Option<u64>,
+    input: String,
+    input_truncated: bool,
+    output: String,
+    output_chars: usize,
+    output_truncated: bool,
+    reasoning: String,
+    reasoning_chars: usize,
+    reasoning_truncated: bool,
+    /// The non-stream JSON response body; `None` for a streamed request (upstream stores none either).
+    response: Option<String>,
+    response_chars: usize,
+    response_truncated: bool,
+    http_status: Option<u16>,
+    error: Option<Value>,
+    usage: Option<Value>,
+    timings: Option<Value>,
+}
+
+impl MonitorRecord {
+    /// The captured bytes this record holds (the byte budget counts these).
+    fn bytes(&self) -> usize {
+        self.input.len()
+            + self.output.len()
+            + self.reasoning.len()
+            + self.response.as_deref().map_or(0, str::len)
+    }
+
+    /// The JSON shown by `/api/requests`: everything, or the list form without the bodies (upstream `request_records`).
+    fn json(&self, full: bool) -> Value {
+        let wallclock = self
+            .wallclock_s
+            .unwrap_or_else(|| round3(self.started.elapsed().as_secs_f64()));
+        let mut v = json!({
+            "id": self.id, "path": self.path, "model": self.model, "started_at": self.started_at,
+            "state": self.state, "stream": self.stream, "response_format": self.response_format,
+            "queue_s": round3(self.queue_s), "load_s": round3(self.load_s), "first_token_s": self.first_token_s,
+            "wallclock_s": wallclock, "input_truncated": self.input_truncated,
+            "output_truncated": self.output_truncated, "reasoning_truncated": self.reasoning_truncated,
+        });
+        for (key, value) in [
+            ("http_status", self.http_status.map(Value::from)),
+            ("finished_at", self.finished_at.map(Value::from)),
+            ("error", self.error.clone()),
+            ("usage", self.usage.clone()),
+            ("timings", self.timings.clone()),
+        ] {
+            if let Some(value) = value {
+                v[key] = value;
+            }
+        }
+        if full {
+            v["input"] = json!(self.input);
+            v["output"] = json!(self.output);
+            v["reasoning"] = json!(self.reasoning);
+            if let Some(response) = &self.response {
+                v["response"] = json!(response);
+                v["response_truncated"] = json!(self.response_truncated);
+            }
+        }
+        v
+    }
+}
+
+/// Seconds with three decimals, as upstream rounds the monitor timings.
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+/// Appends as much of `text` as fits in `cap` characters to `field`, keeping its character count and truncation
+/// flag (spec S15-R007: 256 Ki characters per field, and no quadratic re-counting per streamed piece).
+fn append_capped(
+    field: &mut String,
+    chars: &mut usize,
+    truncated: &mut bool,
+    text: &str,
+    cap: usize,
+) {
+    if *truncated {
+        return;
+    }
+    let room = cap.saturating_sub(*chars);
+    let mut taken = 0usize;
+    for c in text.chars() {
+        if taken == room {
+            *truncated = true;
+            break;
+        }
+        field.push(c);
+        taken += 1;
+    }
+    *chars += taken;
+}
+
 /// What a finished request adds to the totals beyond tokens and drafts (spec S15-R023, S15-R024).
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Extras {
@@ -130,6 +253,14 @@ struct Inner {
     last_activity: Option<Instant>,
     next_id: u64,
     ring: VecDeque<Record>,
+    /// The monitor ring (`/api/requests`, spec S15-R007); empty unless the monitor is on.
+    monitor: VecDeque<MonitorRecord>,
+    /// Captured bytes of `monitor`, kept against `monitor_budget`.
+    monitor_bytes: usize,
+    monitor_budget: usize,
+    /// `server.api_monitor`: whether request bodies are captured at all.
+    monitor_on: bool,
+    next_monitor_id: u64,
     ttft: Histogram,
     itl: Histogram,
     e2e: Histogram,
@@ -140,6 +271,28 @@ struct Inner {
 /// One decimal, as the JSON reports rates.
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
+}
+
+/// Epoch seconds as a float, what the monitor page renders.
+fn epoch() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Drops the oldest monitor records until the ring is within its count and byte bounds (spec S15-R007). The newest
+/// record is always kept, even when it alone exceeds the budget (its capture is bounded per field anyway).
+fn evict_monitor(i: &mut Inner) {
+    while i.monitor.len() > RING {
+        if let Some(old) = i.monitor.pop_back() {
+            i.monitor_bytes = i.monitor_bytes.saturating_sub(old.bytes());
+        }
+    }
+    while i.monitor_bytes > i.monitor_budget && i.monitor.len() > 1 {
+        if let Some(old) = i.monitor.pop_back() {
+            i.monitor_bytes = i.monitor_bytes.saturating_sub(old.bytes());
+        }
+    }
 }
 
 /// Decode rate of the running request (tokens after the first over the time since it); 0 when idle.
@@ -340,13 +493,18 @@ impl Metrics {
         i.queued = i.queued.saturating_sub(1);
     }
 
-    /// One more token was generated.
-    pub fn token(&self) {
+    /// One more token was generated; `monitor` is the request's monitor record (0 when the monitor is off).
+    pub fn token(&self, monitor: u64) {
         let mut i = self.lock();
         i.generated += 1;
         if i.first_token.is_none() {
             i.first_token = Some(Instant::now());
             i.state = "generating";
+        }
+        if let Some(r) = i.monitor.iter_mut().find(|r| r.id == monitor)
+            && r.first_token_s.is_none()
+        {
+            r.first_token_s = Some(round3(r.started.elapsed().as_secs_f64()));
         }
     }
 
@@ -374,6 +532,229 @@ impl Metrics {
             tracing::info!(target: "strata::request", request_id = id, tool_calls = e.tool_calls,
                 rescued = e.rescued, refused = e.refused, forced = e.forced, "tool calls");
         }
+    }
+
+    /// Turns the monitor ring on with a byte budget (spec S15-R007); the router calls this from
+    /// `server.api_monitor`, so nothing is captured without it.
+    pub fn enable_monitor(&self, budget: usize) {
+        let mut i = self.lock();
+        i.monitor_on = true;
+        i.monitor_budget = budget;
+    }
+
+    /// Starts the monitor record of a request (spec S15-R007): the body as it arrived, `queued` until the generation
+    /// starts. Returns its id, or 0 when the monitor is off (all the other calls then do nothing).
+    pub fn monitor_begin(
+        &self,
+        path: &str,
+        model: &str,
+        body: &Value,
+        stream: bool,
+        response_format: Option<&str>,
+    ) -> u64 {
+        let mut i = self.lock();
+        if !i.monitor_on {
+            return 0;
+        }
+        i.next_monitor_id += 1;
+        let id = i.next_monitor_id;
+        let raw = serde_json::to_string_pretty(body).unwrap_or_default();
+        let mut input = String::new();
+        let (mut input_chars, mut input_truncated) = (0, false);
+        append_capped(
+            &mut input,
+            &mut input_chars,
+            &mut input_truncated,
+            &raw,
+            CAPTURE_CHARS,
+        );
+        let rec = MonitorRecord {
+            id,
+            path: path.to_owned(),
+            model: model.to_owned(),
+            started: Instant::now(),
+            started_at: epoch(),
+            state: "queued",
+            stream,
+            response_format: response_format.map(str::to_owned),
+            queue_s: 0.0,
+            load_s: 0.0,
+            first_token_s: None,
+            wallclock_s: None,
+            finished_at: None,
+            input,
+            input_truncated,
+            output: String::new(),
+            output_chars: 0,
+            output_truncated: false,
+            reasoning: String::new(),
+            reasoning_chars: 0,
+            reasoning_truncated: false,
+            response: None,
+            response_chars: 0,
+            response_truncated: false,
+            http_status: None,
+            error: None,
+            usage: None,
+            timings: None,
+        };
+        i.monitor_bytes += rec.bytes();
+        i.monitor.push_front(rec);
+        evict_monitor(&mut i);
+        id
+    }
+
+    /// The request's generation is about to run: `queued` becomes `generating` and the queue wait is recorded.
+    pub fn monitor_running(&self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        let mut i = self.lock();
+        if let Some(r) = i.monitor.iter_mut().find(|r| r.id == id)
+            && r.state == "queued"
+        {
+            r.state = "generating";
+            r.queue_s = r.started.elapsed().as_secs_f64();
+        }
+    }
+
+    /// Appends streamed answer or reasoning text to the request's record (spec S15-R007), bounded at
+    /// [`CAPTURE_CHARS`] characters.
+    pub fn monitor_capture(&self, id: u64, reasoning: bool, text: &str) {
+        if id == 0 || text.is_empty() {
+            return;
+        }
+        let mut i = self.lock();
+        let inner = &mut *i;
+        let Some(pos) = inner.monitor.iter().position(|r| r.id == id) else {
+            return;
+        };
+        let before = inner.monitor[pos].bytes();
+        let r = &mut inner.monitor[pos];
+        if reasoning {
+            append_capped(
+                &mut r.reasoning,
+                &mut r.reasoning_chars,
+                &mut r.reasoning_truncated,
+                text,
+                CAPTURE_CHARS,
+            );
+        } else {
+            append_capped(
+                &mut r.output,
+                &mut r.output_chars,
+                &mut r.output_truncated,
+                text,
+                CAPTURE_CHARS,
+            );
+        }
+        inner.monitor_bytes += inner.monitor[pos].bytes().saturating_sub(before);
+        evict_monitor(inner);
+    }
+
+    /// The answer's HTTP status and JSON body (spec S15-R007); `error`, `usage` and `timings` are copied from the
+    /// body like upstream, and a recorded error wins the final state.
+    pub fn monitor_http(&self, id: u64, status: u16, body: &Value) {
+        if id == 0 {
+            return;
+        }
+        let mut i = self.lock();
+        let inner = &mut *i;
+        let Some(pos) = inner.monitor.iter().position(|r| r.id == id) else {
+            return;
+        };
+        let before = inner.monitor[pos].bytes();
+        let r = &mut inner.monitor[pos];
+        r.http_status = Some(status);
+        let raw = serde_json::to_string_pretty(body).unwrap_or_default();
+        let mut response = String::new();
+        let (mut chars, mut truncated) = (0, false);
+        append_capped(
+            &mut response,
+            &mut chars,
+            &mut truncated,
+            &raw,
+            CAPTURE_CHARS,
+        );
+        r.response = Some(response);
+        r.response_chars = chars;
+        r.response_truncated = truncated;
+        for (key, slot) in [
+            ("error", &mut r.error),
+            ("usage", &mut r.usage),
+            ("timings", &mut r.timings),
+        ] {
+            if let Some(v) = body.get(key) {
+                *slot = Some(v.clone());
+            }
+        }
+        if r.error.is_some() {
+            // an error response ends the record `error`, whenever it arrived (upstream's finally)
+            r.state = "error";
+        }
+        inner.monitor_bytes += inner.monitor[pos].bytes().saturating_sub(before);
+        evict_monitor(inner);
+    }
+
+    /// The status of a streamed answer (spec S15-R007): a stream records no response body, like upstream.
+    pub fn monitor_status(&self, id: u64, status: u16) {
+        if id == 0 {
+            return;
+        }
+        let mut i = self.lock();
+        if let Some(r) = i.monitor.iter_mut().find(|r| r.id == id) {
+            r.http_status = Some(status);
+        }
+    }
+
+    /// The token counts of the finished generation, as the monitor page shows them (spec S15-R007).
+    pub fn monitor_usage(&self, id: u64, prompt: usize, completion: usize, cached: usize) {
+        if id == 0 {
+            return;
+        }
+        let mut i = self.lock();
+        if let Some(r) = i.monitor.iter_mut().find(|r| r.id == id) {
+            r.usage = Some(
+                json!({"prompt_tokens": prompt, "completion_tokens": completion,
+                "total_tokens": prompt + completion, "prompt_tokens_details": {"cached_tokens": cached}}),
+            );
+        }
+    }
+
+    /// Ends the request's monitor record (idempotent, spec S15-R007); a recorded error wins over `state`.
+    pub fn monitor_finish(&self, id: u64, state: &'static str) {
+        if id == 0 {
+            return;
+        }
+        let mut i = self.lock();
+        if let Some(r) = i.monitor.iter_mut().find(|r| r.id == id) {
+            r.state = if r.error.is_some() { "error" } else { state };
+            if r.finished_at.is_none() {
+                r.wallclock_s = Some(r.started.elapsed().as_secs_f64());
+                r.finished_at = Some(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs()),
+                );
+            }
+        }
+    }
+
+    /// The monitor ring for `GET /api/requests`: the list form, newest first, without the bodies (spec S15-R007).
+    #[must_use]
+    pub fn monitor_records(&self) -> Vec<Value> {
+        self.lock().monitor.iter().map(|r| r.json(false)).collect()
+    }
+
+    /// One monitor record in full, by id; `None` when it was never kept or has been evicted (spec S15-R007).
+    #[must_use]
+    pub fn monitor_record(&self, id: &str) -> Option<Value> {
+        let id: u64 = id.parse().ok()?;
+        self.lock()
+            .monitor
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.json(true))
     }
 
     /// The request ended.
@@ -491,7 +872,10 @@ impl Metrics {
     #[must_use]
     pub fn status(&self) -> Value {
         let i = self.lock();
-        let mut s = json!({"busy": i.running > 0, "queued": i.queued, "state": i.state, "prompt_tokens": i.last_prompt_tokens, "generated": i.generated});
+        let mut s = json!({"busy": i.running > 0, "queued": i.queued, "state": i.state,
+            "prompt_tokens": i.last_prompt_tokens, "generated": i.generated,
+            // upstream `/v1/status` shape; the monitor page reads `activity.in_flight` (spec S21-R012)
+            "activity": {"in_flight": i.running + i.queued, "requests": i.totals.requests + i.running as u64}});
         if let Some(start) = i.started.filter(|_| i.running > 0) {
             s["elapsed_s"] = json!((start.elapsed().as_secs_f64() * 10.0).round() / 10.0);
             if let Some(f) = i.first_token.filter(|_| i.generated > 1) {

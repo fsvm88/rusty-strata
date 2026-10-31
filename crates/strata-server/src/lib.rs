@@ -165,11 +165,16 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
         pc.as_deref(),
         &[],
     );
+    let metrics = Arc::new(metrics::Metrics::new(
+        engine.model_name(),
+        engine.max_context(),
+    ));
+    // the monitor ring and its request capture exist only with `server.api_monitor` (spec S15-R007, S21-R005)
+    if config.api_monitor {
+        metrics.enable_monitor(metrics::MONITOR_BUDGET);
+    }
     let state = Arc::new(AppState {
-        metrics: Arc::new(metrics::Metrics::new(
-            engine.model_name(),
-            engine.max_context(),
-        )),
+        metrics,
         caps: template_caps(engine.chat_template()),
         hardware: config.hardware_root.clone().map(|root| {
             hardware::Sampler::start(
@@ -488,6 +493,65 @@ impl Drop for FinishOnDrop {
     }
 }
 
+/// The monitor record of one request (spec S15-R007): created from the body as it arrived and finished when the
+/// handler returns, whatever path it took (upstream's `finally`). A handler that streams the answer to the client
+/// defuses it, because the generation worker finishes the record then.
+struct Monitor {
+    metrics: Arc<metrics::Metrics>,
+    id: u64,
+    armed: bool,
+}
+
+impl Monitor {
+    /// Starts the record of a request to `path`; id 0 when `server.api_monitor` is off (all calls are then no-ops).
+    fn begin(s: &AppState, path: &str, body: &Value) -> Self {
+        let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+        let format = body
+            .pointer("/response_format/type")
+            .and_then(Value::as_str);
+        Self {
+            metrics: s.metrics.clone(),
+            id: s
+                .metrics
+                .monitor_begin(path, s.engine.model_name(), body, stream, format),
+            armed: true,
+        }
+    }
+
+    /// The record's id (0 when the monitor is off).
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The answer's status and JSON body (spec S15-R007).
+    fn http(&self, status: u16, body: &Value) {
+        self.metrics.monitor_http(self.id, status, body);
+    }
+
+    /// An error answer, with the body the client gets.
+    fn error(&self, status: u16, body: &Value) {
+        self.metrics.monitor_http(self.id, status, body);
+    }
+
+    /// The status of a streamed answer (it records no body).
+    fn status(&self, status: u16) {
+        self.metrics.monitor_status(self.id, status);
+    }
+
+    /// Hands the record to the generation worker: it finishes it when the engine ends.
+    fn defuse(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        if self.armed {
+            self.metrics.monitor_finish(self.id, "completed");
+        }
+    }
+}
+
 /// The keep-alive comment sent while the prompt is read (spec S12-R015).
 fn keep_alive() -> KeepAlive {
     KeepAlive::new()
@@ -521,6 +585,8 @@ struct GenRun {
     accounting: Accounting,
     /// A cancel flag shared with the caller; `None` makes a private one.
     cancel: Option<Arc<AtomicBool>>,
+    /// The request's monitor record (spec S15-R007); 0 when the monitor is off.
+    monitor: u64,
 }
 
 /// Runs the generation on a worker thread and streams processed pieces.
@@ -538,6 +604,7 @@ fn spawn_generation(
             guard,
             accounting,
             cancel: shared_cancel,
+            monitor,
         } = run;
         let _guard = guard;
         let _finished = FinishOnDrop(p.prefill.clone());
@@ -549,6 +616,7 @@ fn spawn_generation(
             }
             Accounting::Shared { metrics, id } => (metrics, id, false),
         };
+        metrics.monitor_running(monitor);
         metrics.attach_prefill(mid, p.prefill.clone());
         let cancel = shared_cancel.unwrap_or_default();
         let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -602,6 +670,10 @@ fn spawn_generation(
         let mut calls = 0usize;
         let forced = p.force.is_some();
         let send = |o: Out| {
+            // what reaches the client is what the monitor keeps (spec S15-R007)
+            if let Out::Piece(kind, text) = &o {
+                metrics.monitor_capture(monitor, *kind == Kind::Reasoning, text);
+            }
             if tx.blocking_send(o).is_err() {
                 cancel.store(true, Ordering::Relaxed); // the client went away
             }
@@ -687,7 +759,7 @@ fn spawn_generation(
         // a bug in the engine ends this request with an error; it must not wedge the server (spec S13-R005)
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             engine.generate(&gen_req, &cancel, &mut |id| {
-                metrics.token();
+                metrics.token(monitor);
                 if let Ok(text) = detok.push(tok, id)
                     && !text.is_empty()
                 {
@@ -731,6 +803,8 @@ fn spawn_generation(
                     },
                 );
                 metrics.end(mid, "error", 0, metrics::Outcome::Error);
+                metrics.monitor_http(monitor, 503, &ApiError::server(m.clone()).body());
+                metrics.monitor_finish(monitor, "error");
             }
             let _ = tx.blocking_send(Out::Failed(m));
             return;
@@ -765,6 +839,7 @@ fn spawn_generation(
                 if !by_string {
                     let rest = stops.flush();
                     if !rest.is_empty() {
+                        metrics.monitor_capture(monitor, false, &rest);
                         let _ = tx.blocking_send(Out::Piece(Kind::Content, rest));
                     }
                 }
@@ -793,6 +868,13 @@ fn spawn_generation(
                         },
                     );
                     metrics.end(mid, finish, stats.completion_tokens, outcome);
+                    metrics.monitor_usage(
+                        monitor,
+                        prompt_tokens,
+                        stats.completion_tokens,
+                        stats.cached_tokens,
+                    );
+                    metrics.monitor_finish(monitor, outcome.as_str());
                 }
                 let _ = tx.blocking_send(Out::Done {
                     finish,
@@ -821,6 +903,8 @@ fn spawn_generation(
                         },
                     );
                     metrics.end(mid, "error", 0, metrics::Outcome::Error);
+                    metrics.monitor_http(monitor, 503, &ApiError::server(e.to_string()).body());
+                    metrics.monitor_finish(monitor, "error");
                 }
                 let _ = tx.blocking_send(Out::Failed(e.to_string()));
             }
@@ -915,13 +999,21 @@ async fn chat_completions(
     authorized(&headers, &s)?;
     let mut body: Value = serde_json::from_slice(&body)
         .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
+    // the monitor record starts from the body as it arrived (spec S15-R007)
+    let monitor = Monitor::begin(&s, "/v1/chat/completions", &body);
     s.fill_defaults(&mut body, ApiKind::OpenAi);
     // MCP opt-in (spec S12g-R001): only the JSON boolean `true`, only with a hub. Parsed before the own-page check so
     // R021 is refused before it (and before the engine is loaded).
     if let Some(hub) = s.config.mcp.clone()
         && body.get("strata_mcp") == Some(&Value::Bool(true))
     {
-        let mut req = tokio::task::block_in_place(|| parse_chat_request(&body))?;
+        let mut req = match tokio::task::block_in_place(|| parse_chat_request(&body)) {
+            Ok(req) => req,
+            Err(e) => {
+                monitor.error(e.status.as_u16(), &e.body());
+                return Err(e);
+            }
+        };
         if let Err(refusal) = mcp_own_page(&headers, &s) {
             return Ok(refusal.response());
         }
@@ -939,23 +1031,36 @@ async fn chat_completions(
             .collect();
         if !extras.is_empty() {
             if req.force.is_some() {
-                return Err(ApiError::invalid(
-                    "a forced tool_choice with MCP tools is not supported",
-                ));
+                let e = ApiError::invalid("a forced tool_choice with MCP tools is not supported");
+                monitor.error(e.status.as_u16(), &e.body());
+                return Err(e);
             }
             req.tools
                 .get_or_insert_with(Vec::new)
                 .extend(extras.iter().map(mcp::McpTool::template));
             let engine = s.engine.clone();
-            let prepared = tokio::task::block_in_place(|| {
+            let prepared = match tokio::task::block_in_place(|| {
                 prepare_request(engine.as_ref(), s.config.fit_max_tokens, req)
-            })?;
-            return chat_completions_mcp(&s, engine, prepared, hub, extras).await;
+            }) {
+                Ok(p) => p,
+                Err(e) => {
+                    monitor.error(e.status.as_u16(), &e.body());
+                    return Err(e);
+                }
+            };
+            return chat_completions_mcp(&s, engine, prepared, hub, extras, monitor).await;
         }
         // no MCP tool is routable: the request stays a plain chat (spec S12g-R001)
     }
     let engine = s.engine.clone();
-    let prepared = tokio::task::block_in_place(|| prepare(engine.as_ref(), &s.config, &body))?;
+    let prepared = match tokio::task::block_in_place(|| prepare(engine.as_ref(), &s.config, &body))
+    {
+        Ok(p) => p,
+        Err(e) => {
+            monitor.error(e.status.as_u16(), &e.body());
+            return Err(e);
+        }
+    };
     let stream = prepared.req.stream;
     let format = prepared.req.format.clone();
     let progress_of = (stream && prepared.req.return_progress).then(|| prepared.prefill.clone());
@@ -975,6 +1080,7 @@ async fn chat_completions(
             guard: Some(guard),
             accounting: Accounting::Own(ticket),
             cancel: None,
+            monitor: monitor.id(),
         },
         "/v1/chat/completions",
         s.config.engine_silence,
@@ -1013,6 +1119,8 @@ async fn chat_completions(
         });
         let events =
             async_stream_events(rx, chunk, move || format!("call_{}", new_hex(&state, 24)));
+        monitor.status(200);
+        monitor.defuse();
         if let Some(progress) = progress {
             return Ok(Sse::new(futures_util::stream::select(events, progress))
                 .keep_alive(keep_alive())
@@ -1049,21 +1157,29 @@ async fn chat_completions(
             Out::Failed(m) => return Err(ApiError::server(m)),
         }
     }
-    let (finish, pt, ct, cached) =
-        last.ok_or_else(|| ApiError::server("the engine ended without a result"))?;
+    let Some((finish, pt, ct, cached)) = last else {
+        let e = ApiError::server("the engine ended without a result");
+        monitor.error(e.status.as_u16(), &e.body());
+        return Err(e);
+    };
     let verdict = format.as_ref().map(|f| f.validate(&content, finish));
     if let Some(v) = &verdict {
         match v {
             Ok(canonical) => content.clone_from(canonical),
             // a stream carries the error as its one event (spec S12e-R009); nothing else was sent
             Err(e) if stream => {
+                monitor.http(200, &e.body());
+                monitor.defuse();
                 let events = vec![
                     Ok::<_, Infallible>(Event::default().data(e.body().to_string())),
                     Ok(Event::default().data("[DONE]")),
                 ];
                 return Ok(Sse::new(tokio_stream::iter(events)).into_response());
             }
-            Err(e) => return Err(e.clone()),
+            Err(e) => {
+                monitor.error(e.status.as_u16(), &e.body());
+                return Err(e.clone());
+            }
         }
     }
     if stream {
@@ -1082,6 +1198,8 @@ async fn chat_completions(
             .collect();
         events.push(Ok(Event::default().data(last.to_string())));
         events.push(Ok(Event::default().data("[DONE]")));
+        monitor.status(200);
+        monitor.defuse();
         return Ok(Sse::new(tokio_stream::iter(events)).into_response());
     }
     let c = chunk(json!({}), json!(finish));
@@ -1099,12 +1217,13 @@ async fn chat_completions(
             .collect();
         message["tool_calls"] = Value::Array(calls);
     }
-    Ok(axum::Json(json!({
+    let body = json!({
         "id": c["id"], "object": "chat.completion", "created": c["created"], "model": c["model"],
         "choices": [{"index": 0, "message": message, "finish_reason": finish}],
         "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "prompt_tokens_details": {"cached_tokens": cached}}
-    }))
-    .into_response())
+    });
+    monitor.http(200, &body);
+    Ok(axum::Json(body).into_response())
 }
 
 /// One value the MCP loop sends to the response side (spec S12g-R014).
@@ -1161,6 +1280,8 @@ struct McpRun {
     guard: tokio::sync::OwnedMutexGuard<()>,
     metrics: Arc<metrics::Metrics>,
     mid: u64,
+    /// The request's monitor record (spec S15-R007); 0 when the monitor is off.
+    monitor: u64,
     tx: mpsc::Sender<McpOut>,
     cancel: Arc<AtomicBool>,
     id: String,
@@ -1297,6 +1418,7 @@ async fn chat_completions_mcp(
     prepared: Prepared,
     hub: Arc<mcp::Hub>,
     extras: Vec<mcp::McpTool>,
+    monitor: Monitor,
 ) -> Result<Response, ApiError> {
     let stream = prepared.req.stream;
     let id = new_id(s);
@@ -1307,6 +1429,9 @@ async fn chat_completions_mcp(
     let guard = s.fifo.clone().lock_owned().await;
     let metrics = ticket.start();
     let mid = metrics.begin("/v1/chat/completions", prepared.ids.len());
+    // the loop owns the monitor record from here: it finishes it after the last round (spec S15-R007)
+    let monitor_id = monitor.id();
+    monitor.defuse();
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, mut rx) = mpsc::channel::<McpOut>(64);
     let run = McpRun {
@@ -1317,13 +1442,16 @@ async fn chat_completions_mcp(
         guard,
         metrics,
         mid,
+        monitor: monitor_id,
         tx,
         cancel: Arc::clone(&cancel),
         id,
         created,
     };
     tokio::spawn(async move { run_mcp_loop(run, prepared).await });
+    s.metrics.monitor_running(monitor_id);
     if stream {
+        s.metrics.monitor_status(monitor_id, 200);
         // the guard rides in the stream: dropping the body (client gone) sets the cancel flag
         let gone = CancelOnDrop(Arc::clone(&cancel));
         let events = ReceiverStream::new(rx).flat_map(move |o| {
@@ -1346,10 +1474,17 @@ async fn chat_completions_mcp(
     while let Some(o) = rx.recv().await {
         match o {
             McpOut::Chunk(v) => chunks.push(v),
-            McpOut::Error(m) => return Err(ApiError::server(m)),
+            McpOut::Error(m) => {
+                let e = ApiError::server(m);
+                s.metrics
+                    .monitor_http(monitor_id, e.status.as_u16(), &e.body());
+                return Err(e);
+            }
         }
     }
-    Ok(axum::Json(collect_mcp_chunks(&chunks)).into_response())
+    let body = collect_mcp_chunks(&chunks);
+    s.metrics.monitor_http(monitor_id, 200, &body);
+    Ok(axum::Json(body).into_response())
 }
 
 /// The loop itself (spec S12g-R014..R018): events go to the client as chunks with an empty delta and a top-level
@@ -1363,6 +1498,7 @@ async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
         guard,
         metrics,
         mid,
+        monitor,
         tx,
         cancel,
         id,
@@ -1427,6 +1563,7 @@ async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
                     id: mid,
                 },
                 cancel: Some(Arc::clone(&cancel)),
+                monitor,
             },
             "/v1/chat/completions",
             state.config.engine_silence,
@@ -1585,6 +1722,7 @@ async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
         }
         let Some(round) = round else {
             let m = failed.unwrap_or_else(|| "the engine ended without a result".to_owned());
+            metrics.monitor_http(monitor, 503, &ApiError::server(m.clone()).body());
             let _ = mcp_send(&tx, &cancel, McpOut::Error(m)).await;
             error = true;
             finish = "error";
@@ -1676,6 +1814,7 @@ async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
         }) {
             Ok(p) => p,
             Err(e) => {
+                metrics.monitor_http(monitor, e.status.as_u16(), &e.body());
                 let _ = mcp_send(&tx, &cancel, McpOut::Error(e.message.clone())).await;
                 error = true;
                 finish = "error";
@@ -1709,6 +1848,8 @@ async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
         metrics::Outcome::Completed
     };
     metrics.end(mid, finish, total_completion, outcome);
+    metrics.monitor_usage(monitor, last_prompt, total_completion, last_cached);
+    metrics.monitor_finish(monitor, outcome.as_str());
 }
 
 fn async_stream_events(
@@ -1785,12 +1926,19 @@ async fn messages(
     let body: Value = serde_json::from_slice(&body)
         .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
     let mut body = body;
+    let monitor = Monitor::begin(&s, "/v1/messages", &body);
     s.fill_defaults(&mut body, ApiKind::Anthropic);
     let engine = s.engine.clone();
-    let prepared = tokio::task::block_in_place(|| {
+    let prepared = match tokio::task::block_in_place(|| {
         anthropic::parse_messages_request(&body)
             .and_then(|r| prepare_request(engine.as_ref(), s.config.fit_max_tokens, r))
-    })?;
+    }) {
+        Ok(p) => p,
+        Err(e) => {
+            monitor.error(e.status.as_u16(), &e.body());
+            return Err(e);
+        }
+    };
     let stream = prepared.req.stream;
     let prompt_tokens = prepared.ids.len();
     let mut enc = anthropic::Encoder::new(
@@ -1807,6 +1955,7 @@ async fn messages(
             guard: Some(guard),
             accounting: Accounting::Own(ticket),
             cancel: None,
+            monitor: monitor.id(),
         },
         "/v1/messages",
         s.config.engine_silence,
@@ -1833,6 +1982,8 @@ async fn messages(
         let events = head
             .chain(body)
             .map(move |(e, _)| Ok::<Event, Infallible>(sse_event(e)));
+        monitor.status(200);
+        monitor.defuse();
         return Ok(Sse::new(events).keep_alive(keep_alive()).into_response());
     }
     let mut rx = rx;
@@ -1843,7 +1994,9 @@ async fn messages(
         }
         events.extend(enc.push(o, &mut call_id));
     }
-    Ok(axum::Json(anthropic::fold_message(&events)).into_response())
+    let body = anthropic::fold_message(&events);
+    monitor.http(200, &body);
+    Ok(axum::Json(body).into_response())
 }
 
 /// `POST /v1/messages/count_tokens`: the prompt length the same request would send; the model does not run.
@@ -1906,32 +2059,45 @@ async fn metrics_endpoint(
     Ok(axum::Json(body).into_response())
 }
 
-/// `GET /api/requests[?id=N]`: the retained request records, newest first, or one of them (spec S15-R007).
+/// `GET /api/requests[?id=N]`: the monitor records, newest first, or one in full (spec S15-R007). The whole route is
+/// opt-in with `server.api_monitor`, like the page (upstream treats both as one feature); with it off, 404.
 async fn api_requests(
     State(s): State<Shared>,
     headers: HeaderMap,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     authorized(&headers, &s)?;
-    let all = s.metrics.json(true);
-    let reqs = all["requests"].as_array().cloned().unwrap_or_default();
+    if !s.config.api_monitor {
+        return Err(ApiError::not_found());
+    }
     match q.get("id") {
-        None => Ok(axum::Json(json!({"requests": reqs})).into_response()),
-        Some(id) => reqs
-            .into_iter()
-            .find(|r| r["id"].as_u64().map(|n| n.to_string()).as_deref() == Some(id.as_str()))
-            .map(|r| axum::Json(r).into_response())
-            .ok_or_else(|| ApiError {
-                status: axum::http::StatusCode::NOT_FOUND,
-                kind: "not_found_error",
-                message: format!("no request with id {id}"),
-            }),
+        None => Ok(axum::Json(json!({
+            "requests": s.metrics.monitor_records(), "retention": metrics::RING, "persistent": false,
+            "loaded": s.engine.is_loaded(), "auto_load": true,
+        }))
+        .into_response()),
+        Some(id) => s.metrics.monitor_record(id).map_or_else(
+            || {
+                Err(ApiError {
+                    status: axum::http::StatusCode::NOT_FOUND,
+                    kind: "not_found_error",
+                    message: "request no longer retained".into(),
+                })
+            },
+            |r| Ok(axum::Json(r).into_response()),
+        ),
     }
 }
 
 async fn status(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
     authorized(&headers, &s)?;
-    Ok(axum::Json(s.metrics.status()).into_response())
+    let mut v = s.metrics.status();
+    // what the monitor page reads (spec S21-R012, upstream `/v1/status`)
+    v["model"] = json!(s.engine.model_name());
+    v["loaded"] = json!(s.engine.is_loaded());
+    // every engine here can load on demand (`Engine::load`), upstream's `auto_load` signal
+    v["auto_load"] = json!(true);
+    Ok(axum::Json(v).into_response())
 }
 
 async fn slots(State(s): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
@@ -2031,6 +2197,11 @@ fn sse_event(e: &Value) -> Event {
 }
 
 /// A finished Responses result that did not run on the engine (spec S12c-R013): SSE or the final body.
+/// The error body of a Responses error, as its handler renders it (spec S15-R007 monitor capture).
+fn resp_error_body(e: &responses::RespError) -> Value {
+    json!({"error": {"message": e.message, "type": e.kind, "param": e.param, "code": e.code}})
+}
+
 fn responses_ready(stream: bool, mut events: Vec<Value>) -> Result<Response, responses::RespError> {
     if stream {
         let events = events
@@ -2054,8 +2225,15 @@ async fn responses(
         .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
     let engine = s.engine.clone();
     let mut body = body;
+    let monitor = Monitor::begin(&s, "/v1/responses", &body);
     s.fill_defaults(&mut body, ApiKind::Responses);
-    let (mut chat, parsed) = tokio::task::block_in_place(|| responses::parse_request(&body))?;
+    let (mut chat, parsed) = match tokio::task::block_in_place(|| responses::parse_request(&body)) {
+        Ok(v) => v,
+        Err(e) => {
+            monitor.error(e.status.as_u16(), &resp_error_body(&e));
+            return Err(e);
+        }
+    };
     let stream = chat.stream;
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2068,6 +2246,11 @@ async fn responses(
     );
     if s.config.codex_thread_titles && responses::is_thread_title(&body) {
         let text = json!({"title": responses::title_text(&body)}).to_string();
+        // the synthetic answer records its status only (the guard finishes the record, spec S15-R007)
+        monitor.status(200);
+        if stream {
+            monitor.defuse();
+        }
         return responses_ready(stream, asm.thread_title(&text));
     }
     // spec S12c-R014: a Codex compaction request of a conversation whose last prompt was kept is rendered with those
@@ -2083,7 +2266,7 @@ async fn responses(
     let reused = kept.is_some();
     let shown = kept.or_else(|| own_tools.clone());
     chat.tools = shown.clone();
-    let mut prepared = tokio::task::block_in_place(|| {
+    let mut prepared = match tokio::task::block_in_place(|| {
         let engine = engine.as_ref();
         let fit = s.config.fit_max_tokens;
         if !reused {
@@ -2096,7 +2279,14 @@ async fn responses(
             Err(_) => prepare_request(engine, fit, as_sent),
             ok => ok,
         }
-    })?;
+    }) {
+        Ok(p) => p,
+        Err(e) => {
+            let e: responses::RespError = e.into();
+            monitor.error(e.status.as_u16(), &resp_error_body(&e));
+            return Err(e);
+        }
+    };
     if reused {
         prepared.req.tools = own_tools;
     }
@@ -2117,6 +2307,7 @@ async fn responses(
             guard: Some(guard),
             accounting: Accounting::Own(ticket),
             cancel: None,
+            monitor: monitor.id(),
         },
         "/v1/responses",
         s.config.engine_silence,
@@ -2184,19 +2375,28 @@ async fn responses(
             let events = events
                 .into_iter()
                 .map(move |e| Ok::<Event, Infallible>(sse_event(&e)));
+            monitor.status(200);
+            monitor.defuse();
             return Ok(Sse::new(tokio_stream::iter(events)).into_response());
         }
-        let done = events
-            .pop()
-            .ok_or_else(|| ApiError::server("the engine ended without a result"))?;
-        return match done["type"].as_str() {
-            Some("response.failed") => Err(responses::RespError::structured(
+        let Some(done) = events.pop() else {
+            let e: responses::RespError =
+                ApiError::server("the engine ended without a result").into();
+            monitor.error(e.status.as_u16(), &resp_error_body(&e));
+            return Err(e);
+        };
+        if done["type"] == "response.failed" {
+            let e = responses::RespError::structured(
                 done["response"]["error"]["message"]
                     .as_str()
                     .unwrap_or_default(),
-            )),
-            _ => Ok(axum::Json(done["response"].clone()).into_response()),
-        };
+            );
+            monitor.error(e.status.as_u16(), &resp_error_body(&e));
+            return Err(e);
+        }
+        let body = done["response"].clone();
+        monitor.http(200, &body);
+        return Ok(axum::Json(body).into_response());
     }
     let sse = sse_event;
     if stream {
@@ -2206,6 +2406,8 @@ async fn responses(
         let events = head
             .chain(body)
             .map(move |e| Ok::<Event, Infallible>(sse(&e)));
+        monitor.status(200);
+        monitor.defuse();
         return Ok(Sse::new(events).keep_alive(keep_alive()).into_response());
     }
     let mut last = None;
@@ -2215,8 +2417,14 @@ async fn responses(
         }
         last = asm.push(o, &mut call_id).pop().or(last);
     }
-    let done = last.ok_or_else(|| ApiError::server("the engine ended without a result"))?;
-    Ok(axum::Json(done["response"].clone()).into_response())
+    let Some(done) = last else {
+        let e: responses::RespError = ApiError::server("the engine ended without a result").into();
+        monitor.error(e.status.as_u16(), &resp_error_body(&e));
+        return Err(e);
+    };
+    let body = done["response"].clone();
+    monitor.http(200, &body);
+    Ok(axum::Json(body).into_response())
 }
 
 fn config_file(

@@ -330,7 +330,13 @@ async fn status_and_authorization() {
 // covers S12-R019
 #[tokio::test(flavor = "multi_thread")]
 async fn the_monitor_keeps_the_last_hundred_requests_and_finds_one_by_id() {
-    let a = app(&["</think>ok"]);
+    let a = router(
+        Arc::new(MockEngine::new(&["</think>ok"])),
+        ServerConfig {
+            api_monitor: true,
+            ..ServerConfig::default()
+        },
+    );
     for i in 0..105 {
         chat(&a, &format!("request {i}")).await;
     }
@@ -360,6 +366,7 @@ async fn the_monitor_keeps_the_last_hundred_requests_and_finds_one_by_id() {
         Arc::new(MockEngine::new(&["</think>ok"])),
         ServerConfig {
             api_key: Some("k".into()),
+            api_monitor: true,
             ..ServerConfig::default()
         },
     );
@@ -382,7 +389,13 @@ async fn a_client_that_leaves_mid_stream_is_recorded_as_disconnected() {
     let words = vec!["word"; 400].join(" ");
     let engine =
         MockEngine::new(&[&format!("</think>{words}")]).with_delay(Duration::from_millis(10));
-    let a = router(Arc::new(engine), ServerConfig::default());
+    let a = router(
+        Arc::new(engine),
+        ServerConfig {
+            api_monitor: true,
+            ..ServerConfig::default()
+        },
+    );
     let body = json!({"messages": [{"role": "user", "content": "go"}], "stream": true});
     let res = a
         .clone()
@@ -407,9 +420,11 @@ async fn a_client_that_leaves_mid_stream_is_recorded_as_disconnected() {
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        // an empty state means the request is not recorded yet; wait for it like for "running"
-        if !state.is_empty() && state != "running" {
-            let tokens = v["requests"][0]["output_tokens"].as_u64().unwrap();
+        // queued/generating are still in flight; wait for a final state
+        if !matches!(state.as_str(), "" | "queued" | "generating") {
+            let tokens = v["requests"][0]["usage"]["completion_tokens"]
+                .as_u64()
+                .unwrap();
             assert!(
                 tokens < 400,
                 "the generation was cut short ({tokens} tokens)"
@@ -605,10 +620,10 @@ fn live_gauges_follow_the_json_and_omit_what_is_unknown() {
         Some(0.0)
     );
     // generating: the prefill rate is prompt tokens over the time to the first token
-    m.token();
+    m.token(0);
     std::thread::sleep(std::time::Duration::from_millis(5));
     for _ in 0..4 {
-        m.token();
+        m.token(0);
     }
     let text = m.prometheus();
     let prefill = value_of(&text, &format!("strata:live_prefill_tok_s_mean{{{lab}}}")).unwrap();
@@ -805,7 +820,7 @@ fn live_prompt_read_is_the_running_requests_progress_and_absent_otherwise() {
     p.advance(8);
     assert_eq!(m.json(false)["live"]["prompt_read"], 8);
     // the first token ends the reading: no progress any more
-    m.token();
+    m.token(0);
     assert!(m.json(false)["live"]["prompt_read"].is_null());
     assert!(!m.prometheus().contains("strata:live_prompt_read{"));
     m.end(id, "stop", 1, Outcome::Completed);
