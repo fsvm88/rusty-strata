@@ -33,3 +33,49 @@ fn kitem(blk: u32, ab: u32, ib: u32) -> f32 {
     let ls1 = i32(1u + 2u * (sc >> 4u));
     return 0.125 * dall * f32(ls0 * t0 + ls1 * t1);
 }
+
+// --- Tiled (chunk) item (S19-R107): see `kq_q2_0.wgsl`. The grid lookups are weight-side and are hoisted too. ---
+
+struct WItem {
+    d: f32,
+    sc: u32,
+    sgw: u32,
+    ib: u32,
+    g: array<u32, 8>,
+}
+
+fn kload(blk: u32, ib: u32) -> WItem {
+    let qh = kbyte(blk + 66u + ib);
+    let qsw = byte_word(blk + 2u + ib * 4u);
+    let sgw = byte_word(blk + 34u + ib * 4u);
+    var g: array<u32, 8>;
+    for (var l = 0u; l < 4u; l++) {
+        let idx = ((qsw >> (8u * l)) & 0xFFu) | ((qh << (8u - 2u * l)) & 0x300u);
+        g[2u * l] = grid[idx * 2u];
+        g[2u * l + 1u] = grid[idx * 2u + 1u];
+    }
+    return WItem(f16_to_f32(byte_word(blk) & 0xFFFFu), kbyte(blk + 74u + ib), sgw, ib, g);
+}
+
+fn ksum(wi: WItem, ab: u32) -> f32 {
+    let dall = wi.d * da[ab];
+    var t0 = 0i;
+    var t1 = 0i;
+    for (var l = 0u; l < 4u; l++) {
+        let g0 = wi.g[2u * l];
+        let g1 = wi.g[2u * l + 1u];
+        let sg = (wi.sgw >> (8u * l)) & 0xFFu;
+        let a0 = qa[ab * 64u + wi.ib * 8u + 2u * l];
+        let a1 = qa[ab * 64u + wi.ib * 8u + 2u * l + 1u];
+        let s = dot4I8Packed(g0, a0) - 2 * dot4I8Packed(g0, a0 & expand4(sg & 15u))
+              + dot4I8Packed(g1, a1) - 2 * dot4I8Packed(g1, a1 & expand4(sg >> 4u));
+        if (l < 2u) {
+            t0 += s;
+        } else {
+            t1 += s;
+        }
+    }
+    let ls0 = i32(1u + 2u * (wi.sc & 15u));
+    let ls1 = i32(1u + 2u * (wi.sc >> 4u));
+    return 0.125 * dall * f32(ls0 * t0 + ls1 * t1);
+}

@@ -211,10 +211,14 @@ impl WeightKind {
 const COMMON: &str = include_str!("shaders/common.wgsl");
 const Q8K_COMMON: &str = include_str!("shaders/q8k_common.wgsl");
 const KMAIN: &str = include_str!("shaders/kquant_main.wgsl");
+const KMAIN_T: &str = include_str!("shaders/kquant_main_t.wgsl");
 
 /// Lanes per row of the matvec template, mirrored from `LANES` in `kquant_main.wgsl`. A workgroup has 256 threads, so
 /// it covers `256 / KQ_LANES` rows.
 pub(crate) const KQ_LANES: u32 = 32;
+
+/// Tokens in one tiled matvec call, mirrored from `MAX_T` in the tiled kernels (S19-R107).
+pub const KQ_MAX_T: u32 = 16;
 
 /// The device tables (uploaded once per device, S19-R025). Each is a storage buffer read by the kinds in
 /// [`WeightKind::tables`].
@@ -276,6 +280,12 @@ fn matvec_src(kind: &str) -> String {
     format!("{COMMON}\n{kind}\n{KMAIN}")
 }
 
+/// The tiled (chunk) matvec source of a kind (S19-R107): the same item file (which also defines `WItem`, `kload` and
+/// `ksum`), with the tiled main.
+fn matvec_t_src(kind: &str) -> String {
+    format!("{COMMON}\n{kind}\n{KMAIN_T}")
+}
+
 /// Compiled pipelines of the K-quant ops (spec S19-R022..R028). The Q8_0 matvec is `ops::Ops::matvec` (its own kernel).
 #[derive(Clone)]
 pub(crate) struct KPipes {
@@ -292,6 +302,65 @@ pub(crate) struct KPipes {
     pub q4_k: wgpu::ComputePipeline,
     pub q5_k: wgpu::ComputePipeline,
     pub q6_k: wgpu::ComputePipeline,
+    /// The tiled (chunk) siblings of the twelve matvec pipelines (S19-R107).
+    pub t: KTiled,
+}
+
+/// The tiled (chunk) matvec pipelines of the twelve K kinds (S19-R107).
+#[derive(Clone)]
+pub(crate) struct KTiled {
+    q2_0: wgpu::ComputePipeline,
+    iq4_nl: wgpu::ComputePipeline,
+    iq2_s: wgpu::ComputePipeline,
+    iq2_xxs: wgpu::ComputePipeline,
+    iq3_xxs: wgpu::ComputePipeline,
+    iq3_s: wgpu::ComputePipeline,
+    iq1_m: wgpu::ComputePipeline,
+    iq4_xs: wgpu::ComputePipeline,
+    q4_k: wgpu::ComputePipeline,
+    q5_k: wgpu::ComputePipeline,
+    q6_k: wgpu::ComputePipeline,
+}
+
+impl KTiled {
+    /// Compiles the tiled pipelines for `gpu`.
+    #[must_use]
+    pub fn new(gpu: &Gpu) -> Self {
+        let mk =
+            |label: &str, file: &str| crate::ops::pipeline(gpu, label, &matvec_t_src(file), "main");
+        Self {
+            q2_0: mk("matvec_t_q2_0", include_str!("shaders/kq_q2_0.wgsl")),
+            iq4_nl: mk("matvec_t_iq4_nl", include_str!("shaders/kq_iq4_nl.wgsl")),
+            iq2_s: mk("matvec_t_iq2_s", include_str!("shaders/kq_iq2_s.wgsl")),
+            iq2_xxs: mk("matvec_t_iq2_xxs", include_str!("shaders/kq_iq2_xxs.wgsl")),
+            iq3_xxs: mk("matvec_t_iq3_xxs", include_str!("shaders/kq_iq3_xxs.wgsl")),
+            iq3_s: mk("matvec_t_iq3_s", include_str!("shaders/kq_iq3_s.wgsl")),
+            iq1_m: mk("matvec_t_iq1_m", include_str!("shaders/kq_iq1_m.wgsl")),
+            iq4_xs: mk("matvec_t_iq4_xs", include_str!("shaders/kq_iq4_xs.wgsl")),
+            q4_k: mk("matvec_t_q4_k", include_str!("shaders/kq_q4_k.wgsl")),
+            q5_k: mk("matvec_t_q5_k", include_str!("shaders/kq_q5_k.wgsl")),
+            q6_k: mk("matvec_t_q6_k", include_str!("shaders/kq_q6_k.wgsl")),
+        }
+    }
+
+    /// The tiled matvec pipeline of a kind (`None` for Q8_0 and F32, which have their own kernels).
+    #[must_use]
+    pub fn matvec(&self, kind: WeightKind) -> Option<&wgpu::ComputePipeline> {
+        match kind {
+            WeightKind::F32 | WeightKind::Q8_0 => None,
+            WeightKind::Q2_0 => Some(&self.q2_0),
+            WeightKind::Iq4Nl => Some(&self.iq4_nl),
+            WeightKind::Iq2S => Some(&self.iq2_s),
+            WeightKind::Iq2Xxs => Some(&self.iq2_xxs),
+            WeightKind::Iq3Xxs => Some(&self.iq3_xxs),
+            WeightKind::Iq3S => Some(&self.iq3_s),
+            WeightKind::Iq1M => Some(&self.iq1_m),
+            WeightKind::Iq4Xs => Some(&self.iq4_xs),
+            WeightKind::Q4K => Some(&self.q4_k),
+            WeightKind::Q5K => Some(&self.q5_k),
+            WeightKind::Q6K => Some(&self.q6_k),
+        }
+    }
 }
 
 impl KPipes {
@@ -322,6 +391,7 @@ impl KPipes {
             q4_k: mk("matvec_q4_k", include_str!("shaders/kq_q4_k.wgsl")),
             q5_k: mk("matvec_q5_k", include_str!("shaders/kq_q5_k.wgsl")),
             q6_k: mk("matvec_q6_k", include_str!("shaders/kq_q6_k.wgsl")),
+            t: KTiled::new(gpu),
         }
     }
 

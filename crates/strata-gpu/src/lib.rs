@@ -58,7 +58,7 @@ pub use gdn::GdnStep;
 pub use gpu::{Gpu, GpuError, f32_bytes, free_vram_from};
 pub use graph::{Copy, Graph, Step, Timer, step_spans_ns};
 pub use hc::{HcRead, HcShape, HcWeights, HcWrite};
-pub use kquant::{ActKind, AttnKinds, LayerKinds, MoeKinds, WeightKind, iq2s_grid_bytes};
+pub use kquant::{ActKind, AttnKinds, KQ_MAX_T, LayerKinds, MoeKinds, WeightKind, iq2s_grid_bytes};
 pub use layer::{AttnArch, AttnBias, DenseLayer, LayerShape, LayerTrace, LayerWeights};
 pub use layer4::{Layer4, Layer4Error, load_layer4};
 pub use layer35::{Layer35, load_layer35};

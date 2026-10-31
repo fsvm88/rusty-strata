@@ -22,3 +22,29 @@ fn kitem(blk: u32, ab: u32, it: u32) -> f32 {
     }
     return dall * f32(s);
 }
+
+// --- Tiled (chunk) item (S19-R107): see `kq_q2_0.wgsl`. ---
+
+struct WItem {
+    d: f32,
+    q: array<u32, 4>,
+}
+
+fn kload(blk: u32, it: u32) -> WItem {
+    var q: array<u32, 4>;
+    for (var w = 0u; w < 4u; w++) {
+        q[w] = byte_word(blk + 2u + 4u * w);
+    }
+    return WItem(f16_to_f32(byte_word(blk) & 0xFFFFu), q);
+}
+
+fn ksum(wi: WItem, ab: u32) -> f32 {
+    var s = 0i;
+    for (var w = 0u; w < 4u; w++) {
+        let qw = wi.q[w];
+        let lo = kvpack(qw & 0x0F0F0F0Fu);
+        let hi = kvpack((qw >> 4u) & 0x0F0F0F0Fu);
+        s += dot4I8Packed(lo, qa[ab * 8u + w]) + dot4I8Packed(hi, qa[ab * 8u + 4u + w]);
+    }
+    return wi.d * da[ab] * f32(s);
+}

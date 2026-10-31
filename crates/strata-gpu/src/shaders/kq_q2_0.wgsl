@@ -21,3 +21,35 @@ fn kitem(blk: u32, ab: u32, k: u32) -> f32 {
     }
     return d0 * da[a] * f32(t);
 }
+
+// --- Tiled (chunk) item (S19-R107): the same arithmetic as `kitem`, with the weight sub-block loaded once into `WItem`
+// and dotted with each token's activation block by `ksum`. `kitem == ksum(kload(..), ..)` bit for bit. ---
+
+struct WItem {
+    d0: f32,
+    k: u32,
+    q: array<u32, 2>,
+}
+
+fn kload(blk: u32, k: u32) -> WItem {
+    var q: array<u32, 2>;
+    for (var u = 0u; u < 2u; u++) {
+        q[u] = byte_word(blk + 2u + 8u * k + 4u * u);
+    }
+    return WItem(f16_to_f32(byte_word(blk) & 0xFFFFu), k, q);
+}
+
+fn ksum(wi: WItem, ab: u32) -> f32 {
+    let a = ab * 2u + wi.k;
+    var t = 0i;
+    for (var u = 0u; u < 2u; u++) {
+        let qw = wi.q[u];
+        for (var kk = 0u; kk < 4u; kk++) {
+            let q = (qw >> (8u * kk)) & 0xFFu;
+            let f = (q & 3u) | (((q >> 2u) & 3u) << 8u) | (((q >> 4u) & 3u) << 16u) | (((q >> 6u) & 3u) << 24u);
+            let aw = qa[a * 8u + 4u * u + kk];
+            t += dot4I8Packed(f, aw) - dot4I8Packed(0x01010101u, aw);
+        }
+    }
+    return wi.d0 * da[a] * f32(t);
+}

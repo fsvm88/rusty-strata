@@ -3,7 +3,7 @@
 
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Step};
-use crate::kquant::{ActKind, KPipes, KQ_LANES, KTables, WeightKind};
+use crate::kquant::{ActKind, KPipes, KQ_LANES, KQ_MAX_T, KTables, WeightKind};
 
 /// The table types the device can gather a row from (S19-R050, S19-R075, S19-R100): F32, F16, BF16, Q8_0, the K-quants
 /// Q4_K, Q5_K and Q6_K, and every remaining integer kind with a CPU row dequantiser (Q2_0, IQ4_NL, IQ4_XS, IQ2_S,
@@ -189,13 +189,16 @@ pub struct Ops<'g> {
     rmsnorm: wgpu::ComputePipeline,
     quant: wgpu::ComputePipeline,
     matvec: wgpu::ComputePipeline,
+    matvec_t: wgpu::ComputePipeline,
     rope: wgpu::ComputePipeline,
     attention: wgpu::ComputePipeline,
     add: wgpu::ComputePipeline,
     silu_mul: wgpu::ComputePipeline,
     copy_pos: wgpu::ComputePipeline,
     matvec_f32: wgpu::ComputePipeline,
+    matvec_f32_t: wgpu::ComputePipeline,
     matvec_f32_expert: wgpu::ComputePipeline,
+    matvec_f32_expert_t: wgpu::ComputePipeline,
     bias_add: wgpu::ComputePipeline,
     gather: wgpu::ComputePipeline,
     gather_q2_0: wgpu::ComputePipeline,
@@ -209,6 +212,7 @@ pub struct Ops<'g> {
     round_act: wgpu::ComputePipeline,
     route: wgpu::ComputePipeline,
     expert: wgpu::ComputePipeline,
+    expert_t: wgpu::ComputePipeline,
     swiglu_quant: wgpu::ComputePipeline,
     combine: wgpu::ComputePipeline,
     argmax: wgpu::ComputePipeline,
@@ -315,6 +319,12 @@ impl<'g> Ops<'g> {
                 &with_common(include_str!("shaders/matvec_q8_0_q8.wgsl")),
                 "main",
             ),
+            matvec_t: pipeline(
+                gpu,
+                "matvec_q8_0_q8_t",
+                &with_common(include_str!("shaders/matvec_q8_0_q8_t.wgsl")),
+                "main",
+            ),
             rope: pipeline(
                 gpu,
                 "rope_neox",
@@ -346,10 +356,22 @@ impl<'g> Ops<'g> {
                 include_str!("shaders/matvec_f32.wgsl"),
                 "main",
             ),
+            matvec_f32_t: pipeline(
+                gpu,
+                "matvec_f32_t",
+                include_str!("shaders/matvec_f32_t.wgsl"),
+                "main",
+            ),
             matvec_f32_expert: pipeline(
                 gpu,
                 "matvec_f32_expert",
                 include_str!("shaders/matvec_f32_expert.wgsl"),
+                "main",
+            ),
+            matvec_f32_expert_t: pipeline(
+                gpu,
+                "matvec_f32_expert_t",
+                include_str!("shaders/matvec_f32_expert_t.wgsl"),
                 "main",
             ),
             bias_add: pipeline(
@@ -419,6 +441,12 @@ impl<'g> Ops<'g> {
                 gpu,
                 "matvec_expert_q8",
                 &with_common(include_str!("shaders/matvec_expert_q8.wgsl")),
+                "main",
+            ),
+            expert_t: pipeline(
+                gpu,
+                "matvec_expert_q8_t",
+                &with_common(include_str!("shaders/matvec_expert_q8_t.wgsl")),
                 "main",
             ),
             swiglu_quant: pipeline(
@@ -1039,6 +1067,246 @@ impl<'g> Ops<'g> {
         }
     }
 
+    /// One tiled K-kind matvec (S19-R107): the dense chunk (`experts = 0`, `t` tokens through one matrix) or the
+    /// bucketed expert chunk (`experts > 0`, the workgroup's `wg.y` is the expert). Shared by the public builders.
+    #[allow(clippy::too_many_arguments)]
+    fn kmatvec_t(
+        &self,
+        kind: WeightKind,
+        w: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        ids: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        rows: u32,
+        cols: u32,
+        t: u32,
+        n_used: u32,
+        experts: u32,
+        per_slot: bool,
+    ) -> Step {
+        let pipe = self
+            .kp
+            .t
+            .matvec(kind)
+            .expect("kmatvec_t is for the K kinds; Q8_0 and F32 have their own tiled kernels");
+        let blocks = cols / kind.block() as u32;
+        let row_bytes = blocks * kind.block_bytes() as u32;
+        let p = self.gpu.uniform(&[
+            rows,
+            blocks,
+            row_bytes,
+            n_used,
+            rows * row_bytes,
+            experts,
+            t,
+            u32::from(per_slot),
+        ]);
+        let mut b: Vec<(u32, &wgpu::Buffer)> =
+            vec![(0, w), (1, qa), (2, da), (3, ids), (4, y), (5, &p)];
+        for &(binding, table) in kind.tables() {
+            b.push((binding, self.ktables.get(table)));
+        }
+        let rows_per_group = 256 / KQ_LANES;
+        Step::new(
+            self.gpu,
+            pipe,
+            &b,
+            [rows.div_ceil(rows_per_group).max(1), experts.max(1), 1],
+        )
+    }
+
+    /// Tiled (chunk) Q8_0 matvec (S19-R107): as [`Ops::matvec`] for `t` tokens. `qa`/`da` hold the chunk's activation
+    /// quantisation in the flat `[t][cols / 32]` layout (one quantiser pass over the concatenated rows); `y` holds
+    /// `t * rows` values. `t` is clamped to the kernels' maximum.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_t(
+        &self,
+        w: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        rows: u32,
+        cols: u32,
+        t: u32,
+    ) -> Step {
+        let blocks = cols / 32;
+        let p = self
+            .gpu
+            .uniform(&[rows, blocks, blocks * 34, WRAP, t.min(KQ_MAX_T), 0, 0, 0]);
+        let groups = if rows <= WRAP {
+            [rows, 1, 1]
+        } else {
+            [WRAP, rows.div_ceil(WRAP), 1]
+        };
+        Step::new(
+            self.gpu,
+            &self.matvec_t,
+            &[(0, w), (1, qa), (2, da), (3, y), (4, &p)],
+            groups,
+        )
+    }
+
+    /// Tiled (chunk) f32 matvec (S19-R107): as [`Ops::matvec_f32`] for `t` tokens (`x` is `[t][cols]` f32, `y`
+    /// `t * rows`). `t` is clamped to the kernels' maximum.
+    #[must_use]
+    pub fn matvec_f32_t(
+        &self,
+        w: &wgpu::Buffer,
+        x: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        rows: u32,
+        cols: u32,
+        t: u32,
+    ) -> Step {
+        let p = self.gpu.uniform(&[rows, cols, t.min(KQ_MAX_T), 0]);
+        Step::new(
+            self.gpu,
+            &self.matvec_f32_t,
+            &[(0, w), (1, x), (2, y), (3, &p)],
+            [rows.div_ceil(8).max(1), 1, 1],
+        )
+    }
+
+    /// Tiled (chunk) matvec (S19-R107): `y[ti * rows + r] = W[r] . x[ti]` for `t` tokens, with `W` of `kind` and
+    /// `x` quantised in the flat chunk layout (`qa`/`da` as [`Ops::quantize_act`] writes them for `t * cols` values).
+    /// Bit-identical per token to [`Ops::matvec_kind`] on that token's own quantisation.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for `t` outside `1..=`[`KQ_MAX_T`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_kind_t(
+        &self,
+        kind: WeightKind,
+        w: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        rows: u32,
+        cols: u32,
+        t: u32,
+    ) -> Result<Step, GpuError> {
+        if t == 0 || t > KQ_MAX_T {
+            return Err(GpuError::Shape(format!(
+                "a tiled matvec of {t} tokens is outside 1..={KQ_MAX_T}"
+            )));
+        }
+        Ok(match kind {
+            WeightKind::Q8_0 => self.matvec_t(w, qa, da, y, rows, cols, t),
+            WeightKind::F32 => self.matvec_f32_t(w, qa, y, rows, cols, t),
+            _ => self.kmatvec_t(
+                kind,
+                w,
+                qa,
+                da,
+                &self.zero_ids,
+                y,
+                rows,
+                cols,
+                t,
+                1,
+                0,
+                false,
+            ),
+        })
+    }
+
+    /// Tiled (chunk) grouped expert matvec (S19-R107): `y[a * rows + r]` for the `t * n_used` assignments `a`
+    /// (token-major: assignment `a` is token `a / n_used`, slot `a % n_used`), with `ids[a]` its expert. The workgroup
+    /// covers one expert (`wg.y`), scans the assignments and computes each one that selected it, so the expert's weight
+    /// block is read once for the chunk. `dims.slots` must be `t * n_used`; the activation rows are `[t]` (shared,
+    /// `per_slot == false`) or `[t][n_used]` (per-slot). Bit-identical per assignment to [`Ops::expert_matvec_kind`].
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for `t` outside `1..=`[`KQ_MAX_T`], `n_used == 0`, `dims.slots != t * n_used`, or
+    /// `n_expert == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn expert_matvec_kind_t(
+        &self,
+        kind: WeightKind,
+        w: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        ids: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        dims: ExpertDims,
+        n_expert: u32,
+        n_used: u32,
+        t: u32,
+    ) -> Result<Step, GpuError> {
+        if t == 0 || t > KQ_MAX_T {
+            return Err(GpuError::Shape(format!(
+                "a tiled expert matvec of {t} tokens is outside 1..={KQ_MAX_T}"
+            )));
+        }
+        if n_used == 0 || dims.slots != t * n_used {
+            return Err(GpuError::Shape(format!(
+                "a tiled expert matvec of {} slots is not {t} tokens of {n_used} experts",
+                dims.slots
+            )));
+        }
+        if n_expert == 0 {
+            return Err(GpuError::Shape(
+                "a tiled expert matvec needs at least one expert".into(),
+            ));
+        }
+        Ok(match kind {
+            WeightKind::Q8_0 => {
+                let blocks = dims.cols / 32;
+                let row_bytes = blocks * 34;
+                let p = self.gpu.uniform(&[
+                    dims.rows,
+                    blocks,
+                    row_bytes,
+                    n_used,
+                    dims.rows * row_bytes,
+                    t,
+                    u32::from(dims.per_slot),
+                    0,
+                ]);
+                Step::new(
+                    self.gpu,
+                    &self.expert_t,
+                    &[(0, w), (1, qa), (2, da), (3, ids), (4, y), (5, &p)],
+                    [dims.rows, n_expert, 1],
+                )
+            }
+            WeightKind::F32 => {
+                let p = self.gpu.uniform(&[
+                    dims.rows,
+                    dims.cols,
+                    n_used,
+                    u32::from(dims.per_slot),
+                    t,
+                    0,
+                    0,
+                    0,
+                ]);
+                Step::new(
+                    self.gpu,
+                    &self.matvec_f32_expert_t,
+                    &[(0, w), (1, qa), (2, ids), (3, y), (4, &p)],
+                    [dims.rows.div_ceil(8).max(1), n_expert, 1],
+                )
+            }
+            _ => self.kmatvec_t(
+                kind,
+                w,
+                qa,
+                da,
+                ids,
+                y,
+                dims.rows,
+                dims.cols,
+                t,
+                n_used,
+                n_expert,
+                dims.per_slot,
+            ),
+        })
+    }
+
     /// A storage buffer holding `data` (readable for copy-out).
     #[must_use]
     pub fn buf_f32(&self, data: &[f32]) -> wgpu::Buffer {
@@ -1251,6 +1519,81 @@ impl<'g> Ops<'g> {
         };
         g.push(self.expert_matvec_kind(kind, &wb, &qa, &da, &ids_buf, &y, dims));
         self.run_read_f32(&g, &y, slots * rows)
+    }
+
+    /// Host runner: the tiled (chunk) matvec (S19-R107), as [`Ops::matvec_kind_t`]: `x` is the chunk's `t * cols`
+    /// f32 values (token-major), quantised in one pass. Returns `t * rows` values.
+    ///
+    /// # Errors
+    /// Read-back failures; the shape errors of [`Ops::matvec_kind_t`].
+    pub fn matvec_kind_t_host(
+        &self,
+        kind: WeightKind,
+        w: &[u8],
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        t: usize,
+    ) -> Result<Vec<f32>, GpuError> {
+        let wb = self.gpu.upload(w);
+        let xb = self.buf_f32(x);
+        let act = kind.act();
+        let y = self.buf_zero((t * rows * 4) as u64);
+        let mut g = Graph::new();
+        let (qa, da) = if act == ActKind::F32 {
+            (xb.clone(), xb.clone())
+        } else {
+            let qa = self.buf_zero(x.len() as u64);
+            let da = self.buf_zero((x.len() / act.block() * 4) as u64);
+            g.push(self.quantize_act(act, &xb, &qa, &da, x.len() as u32));
+            (qa, da)
+        };
+        g.push(self.matvec_kind_t(kind, &wb, &qa, &da, &y, rows as u32, cols as u32, t as u32)?);
+        self.run_read_f32(&g, &y, t * rows)
+    }
+
+    /// Host runner: the tiled (chunk) grouped expert matvec (S19-R107), as [`Ops::expert_matvec_kind_t`]: `ids` holds
+    /// the `dims.slots` experts (token-major assignments), `x` the activation rows (`t * cols` shared, `slots * cols`
+    /// per-slot). Returns `slots * rows` values.
+    ///
+    /// # Errors
+    /// Read-back failures; the shape errors of [`Ops::expert_matvec_kind_t`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn expert_matvec_kind_t_host(
+        &self,
+        kind: WeightKind,
+        stack: &[u8],
+        dims: ExpertDims,
+        n_expert: u32,
+        n_used: u32,
+        ids: &[u32],
+        x: &[f32],
+    ) -> Result<Vec<f32>, GpuError> {
+        let t = dims.slots / n_used;
+        let wb = self.gpu.upload(stack);
+        let act = kind.act();
+        let xb = self.buf_f32(x);
+        let ids_buf = self.gpu.upload(
+            &ids.iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let y = self.buf_zero((dims.slots as usize * dims.rows as usize * 4) as u64);
+        let mut g = Graph::new();
+        let (qa, da) = if act == ActKind::F32 {
+            (xb.clone(), xb.clone())
+        } else {
+            let qa = self.buf_zero(x.len() as u64);
+            let da = self.buf_zero((x.len() / act.block() * 4) as u64);
+            g.push(self.quantize_act(act, &xb, &qa, &da, x.len() as u32));
+            (qa, da)
+        };
+        g.push(
+            self.expert_matvec_kind_t(
+                kind, &wb, &qa, &da, &ids_buf, &y, dims, n_expert, n_used, t,
+            )?,
+        );
+        self.run_read_f32(&g, &y, dims.slots as usize * dims.rows as usize)
     }
 
     /// Host runner: RMS norm of `rows` rows of `n` values with gain `gain` (length `n`).
