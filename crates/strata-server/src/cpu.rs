@@ -10,7 +10,7 @@ use strata_engine::mixtral::Mixtral;
 use strata_engine::model::{ModelError, Qwen35Moe, SeqState};
 use strata_engine::model4::{Qwen4Exp, SeqState4};
 use strata_engine::mtp::{MtpDrafter, MtpStats};
-use strata_engine::prefix_cache::PrefixCache;
+use strata_engine::prefix_cache::{PrefixCache, Role};
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_engine::rope::{RopeScaling, RopeScalingArgs};
@@ -22,6 +22,8 @@ use strata_engine::speculate::{
 use strata_gguf::{GgufError, GgufSet};
 use strata_template::{ChatTemplate, TemplateError};
 use strata_tok::{SpecialTokens, TokError, Tokenizer};
+
+use crate::prompt_cache::Schedule;
 
 use crate::engine::{Engine, EngineError, Finish, GenRequest, GenStats, SlotFail, SlotInfo};
 
@@ -127,9 +129,11 @@ pub struct OutOfMemory;
 /// progress (spec S09-R004). A test seam, not a configuration surface.
 pub type PrefillProbe = Arc<dyn Fn(usize, &[u32]) -> Result<(), OutOfMemory> + Send + Sync>;
 
-/// Memory the prompt snapshots may use, and how many are kept (spec S10-R005).
+/// Memory the prompt snapshots may use (spec S10-R005).
 const CACHE_BYTES: usize = 1 << 30;
-const CACHE_ENTRIES: usize = 6;
+/// How many prompt snapshots are kept when nothing says otherwise (spec S10-R005; the upstream `--prompt-cache` slot
+/// count). 0 turns the cache off.
+pub const DEFAULT_PROMPT_CACHE: usize = 6;
 
 /// The architectures the reference engine runs.
 enum AnyModel {
@@ -319,7 +323,12 @@ struct Loaded {
 
 impl Loaded {
     #[allow(unsafe_code)] // the self-referential mapping; see the SAFETY comment inside
-    fn open(path: &Path, mtp: Option<&Path>, rope: &RopeScalingArgs) -> Result<Self, LoadError> {
+    fn open(
+        path: &Path,
+        mtp: Option<&Path>,
+        rope: &RopeScalingArgs,
+        cache_entries: usize,
+    ) -> Result<Self, LoadError> {
         let set = Box::new(GgufSet::open(path)?);
         // a cut-short file would crash the process (SIGBUS) mid-generation: refuse it here (spec S16-R005)
         set.check_complete()?;
@@ -361,7 +370,7 @@ impl Loaded {
         let model_id = static_set.model_id().to_string();
         Ok(Self {
             model_id,
-            cache: Mutex::new(PrefixCache::new(CACHE_BYTES, CACHE_ENTRIES)),
+            cache: Mutex::new(PrefixCache::new(CACHE_BYTES, cache_entries)),
             model,
             set,
         })
@@ -401,6 +410,10 @@ pub struct CpuEngine {
     prefill_probe: Option<PrefillProbe>,
     /// The rope scaling the flags/config ask for (spec S20); resolved over the model file's keys at load.
     rope: RopeScalingArgs,
+    /// The prompt-cache checkpoint schedule (spec S10-R011).
+    prompt_cache: Schedule,
+    /// How many snapshots the cache keeps (spec S10-R005, upstream `--prompt-cache`); 0 turns it off.
+    prompt_cache_entries: usize,
     /// Prompt tokens served from the cache by the latest request (for tests and diagnostics).
     pub last_reused: std::sync::atomic::AtomicUsize,
 }
@@ -457,6 +470,8 @@ impl CpuEngine {
             prefill_chunk: DEFAULT_PREFILL_CHUNK,
             prefill_probe: None,
             rope: RopeScalingArgs::default(),
+            prompt_cache: Schedule::default(),
+            prompt_cache_entries: DEFAULT_PROMPT_CACHE,
             last_reused: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -496,6 +511,16 @@ impl CpuEngine {
     #[must_use]
     pub fn with_prefill(mut self, tokens: usize) -> Self {
         self.prefill_chunk = tokens.max(1);
+        self
+    }
+
+    /// Sets the prompt-cache snapshot count and checkpoint schedule (spec S10-R005/R011; upstream `--prompt-cache`,
+    /// `--prompt-cache-every`, `--prompt-cache-root`, `--prompt-cache-tail`). `entries` 0 turns the cache off. The
+    /// text never changes with any of these; only how much of a prompt has to be read again.
+    #[must_use]
+    pub fn with_prompt_cache(mut self, entries: usize, schedule: Schedule) -> Self {
+        self.prompt_cache_entries = entries;
+        self.prompt_cache = schedule;
         self
     }
 
@@ -591,8 +616,13 @@ impl CpuEngine {
             }
         }
         let m = Arc::new(
-            Loaded::open(&self.file, self.mtp.as_deref(), &self.rope)
-                .map_err(|e| EngineError::Failed(e.to_string()))?,
+            Loaded::open(
+                &self.file,
+                self.mtp.as_deref(),
+                &self.rope,
+                self.prompt_cache_entries,
+            )
+            .map_err(|e| EngineError::Failed(e.to_string()))?,
         );
         *slot = Some(m.clone());
         Ok(m)
@@ -741,26 +771,41 @@ impl Engine for CpuEngine {
         };
         self.last_reused.store(start, Ordering::Relaxed);
         req.prefill.start(req.ids.len(), start);
-        let snapshot = |st: &AnyState, upto: usize, logits: Option<Vec<f32>>| {
+        let snapshot = |st: &AnyState, upto: usize, logits: Option<Vec<f32>>, role: Role| {
             cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(req.ids[..upto].to_vec(), st.clone(), logits, st.bytes());
+                .insert_with(
+                    req.ids[..upto].to_vec(),
+                    st.clone(),
+                    logits,
+                    st.bytes(),
+                    role,
+                );
         };
-        // a snapshot before the last chat turn survives the next request re-rendering the reply; one at the end
-        // serves an identical or extended prompt
-        let boundary = self
+        // The checkpoint schedule (spec S10-R011): the root before the system prompt ends, the periodic points, the
+        // opt-in message boundary and tail, and the last turn boundary - a snapshot before that one survives the next
+        // request re-rendering the reply; the prompt's own end serves an identical or extended prompt.
+        let turn_at = self
             .turn
             .and_then(|t| req.ids.iter().rposition(|&i| i == t))
             .filter(|&b| b > start);
+        let cuts = self.prompt_cache.cuts(
+            &req.ids,
+            start,
+            self.turn,
+            turn_at,
+            self.prefill_chunk,
+            None,
+        );
         let mut at = start;
         // the chunk size in effect; a pass that runs out of memory halves it for the rest of the prompt (S09-R006)
         let mut size = self.prefill_chunk;
-        for end in boundary
+        let pieces = cuts
             .into_iter()
-            .chain([req.ids.len()])
-            .filter(|&e| e > start)
-        {
+            .map(|(end, role)| (end, Some(role)))
+            .chain([(req.ids.len(), None)]);
+        for (end, role) in pieces.filter(|&(e, _)| e > start) {
             while at < end {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(cancelled());
@@ -792,7 +837,10 @@ impl Engine for CpuEngine {
                 req.prefill.advance(to);
                 at = to;
             }
-            snapshot(&st, end, (end == req.ids.len()).then(|| logits.clone()));
+            match role {
+                Some(role) => snapshot(&st, end, None, role),
+                None => snapshot(&st, end, Some(logits.clone()), Role::PLAIN),
+            }
         }
         struct Run<'a> {
             model: &'a AnyModel,

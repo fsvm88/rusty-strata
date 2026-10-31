@@ -1568,6 +1568,27 @@ fn serve(
         .transpose()
         .map_err(CliError::Usage)?
         .unwrap_or(strata_server::cpu::DEFAULT_PREFILL_CHUNK);
+    // the prompt-cache checkpoints and snapshot count (spec S10-R005/R011), the upstream engine's options: the config
+    // file, and for the message boundary the upstream switch `STRATA_CACHE_MESSAGE_BOUNDARY` over it (S13-R007)
+    let mut prompt_cache = strata_server::prompt_cache::Schedule::default();
+    if let Some(n) = cfg.and_then(|c| c.model.prompt_cache_every) {
+        prompt_cache.every = n as usize;
+    }
+    if let Some(n) = cfg.and_then(|c| c.model.prompt_cache_root) {
+        prompt_cache.root = n as usize;
+    }
+    if let Some(b) = cfg.and_then(|c| c.model.prompt_cache_tail) {
+        prompt_cache.tail = b;
+    }
+    prompt_cache.message_boundary =
+        match strata_config::env::get("STRATA_CACHE_MESSAGE_BOUNDARY", &|n| std::env::var(n).ok())?
+        {
+            Some(v) => strata_config::env::parse_switch("STRATA_CACHE_MESSAGE_BOUNDARY", &v)?,
+            None => cfg.is_some_and(|c| c.model.cache_message_boundary.unwrap_or(false)),
+        };
+    let prompt_cache_entries = cfg
+        .and_then(|c| c.model.prompt_cache)
+        .map_or(strata_server::cpu::DEFAULT_PROMPT_CACHE, |n| n as usize);
     // command line > environment > config file > off (spec S05-R010)
     let gumbel = if gumbel {
         true
@@ -1636,6 +1657,7 @@ fn serve(
                 .with_before_load(hook)
                 .with_kv(kv)
                 .with_prefill(prefill)
+                .with_prompt_cache(prompt_cache_entries, prompt_cache)
                 .with_speculation(draft_len)
                 .with_rope_scaling(rope_args)
                 .with_gumbel(gumbel)

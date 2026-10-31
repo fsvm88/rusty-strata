@@ -1,7 +1,119 @@
 //! Prompt prefix cache (spec S10): snapshots of sequence state keyed by the token ids they were built from.
 //!
 //! A snapshot is reusable iff its ids are a prefix of the new prompt. Recurrent state cannot be rolled back, so only
-//! whole snapshots are reused (never truncated). Eviction is least-recently-used under a byte budget and an entry cap.
+//! whole snapshots are reused (never truncated). The byte budget and the entry cap bound the memory (S10-R005) and the
+//! retention rule between them is the upstream conversation cache's policy (`include/strata/program/conv_cache.hpp`,
+//! S10-R010): the chain's shared root is pinned, the `--prompt-cache-tail` checkpoint leaves first, and `pin=N`
+//! prefixes are the last to go.
+
+/// The part a snapshot plays in the conversation cache (spec S10-R010). The flags may combine: the retention policy
+/// checks the root, then the pins, and treats a tail checkpoint as the first to leave.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Role {
+    /// The shared prefix every conversation mounts through (the end of the system prompt, upstream
+    /// `--prompt-cache-root`): never the victim while the cache can hold a second snapshot.
+    pub root: bool,
+    /// The one extra checkpoint near the prompt's end (upstream `--prompt-cache-tail`): evicted before plain ones.
+    pub tail: bool,
+    /// A prefix a request pinned (upstream `pin=N`): evicted only once every unpinned snapshot is gone.
+    pub pinned: bool,
+}
+
+impl Role {
+    /// A plain checkpoint: no rule of its own.
+    pub const PLAIN: Self = Self {
+        root: false,
+        tail: false,
+        pinned: false,
+    };
+    /// The chain's shared root.
+    pub const ROOT: Self = Self {
+        root: true,
+        tail: false,
+        pinned: false,
+    };
+    /// The near-tail checkpoint.
+    pub const TAIL: Self = Self {
+        root: false,
+        tail: true,
+        pinned: false,
+    };
+    /// A pinned prefix.
+    pub const PINNED: Self = Self {
+        root: false,
+        tail: false,
+        pinned: true,
+    };
+}
+
+/// The index in `stamps` of the checkpoint to drop once the chain holds more than `cap` items. A verbatim port of
+/// `strata::program::conv_cache::eviction_victim` (`include/strata/program/conv_cache.hpp`), pure and deterministic so
+/// [`tests`](crate) walk the upstream scenarios by hand.
+///
+/// `stamps` are the items' last-use stamps in chain order: index 0 is the chain's shared root. `tail` marks the
+/// `--prompt-cache-tail` checkpoint, `pinned` the shared prefixes a request pinned. The rules, in order:
+///
+/// * a budget below two slots has no room for root and leaf: the pin is off and index 0 (the oldest) leaves;
+/// * a stale tail checkpoint leaves before the oldest leaf, but the newest item is never the victim;
+/// * the least recently used item that is neither the root nor pinned;
+/// * when every other item is pinned, the oldest pinned one (never the root).
+#[allow(clippy::needless_range_loop)] // the port walks parallel arrays by chain index, as the upstream function does
+pub fn eviction_victim(
+    stamps: &[u64],
+    cap: usize,
+    tail: Option<&[bool]>,
+    pinned: Option<&[bool]>,
+) -> usize {
+    let n = stamps.len();
+    if n == 0 {
+        return 0;
+    }
+    if cap < 2 || n < 2 {
+        return 0; // no room for root and leaf: the pin is off, the oldest leaves
+    }
+    let newest = (1..n).fold(0, |m, i| if stamps[i] > stamps[m] { i } else { m });
+    let marked =
+        |xs: Option<&[bool]>, i: usize| xs.is_some_and(|xs| xs.get(i).copied().unwrap_or(false));
+    if let Some(pinned) = pinned {
+        if tail.is_some() {
+            for i in 1..n {
+                if marked(tail, i) && !pinned[i] && i != newest {
+                    return i;
+                }
+            }
+        }
+        let mut v = n;
+        for i in 1..n {
+            if !pinned[i] && (v == n || stamps[i] < stamps[v]) {
+                v = i;
+            }
+        }
+        if v != n {
+            return v;
+        }
+        let mut v = 1; // every other item is pinned: the oldest of them
+        for i in 2..n {
+            if stamps[i] < stamps[v] {
+                v = i;
+            }
+        }
+        return v;
+    }
+    if tail.is_some() {
+        for i in 1..n {
+            if marked(tail, i) && i != newest {
+                return i;
+            }
+        }
+    }
+    let mut v = 1;
+    for i in 2..n {
+        if stamps[i] < stamps[v] {
+            v = i;
+        }
+    }
+    v
+}
 
 /// One snapshot.
 struct Entry<S> {
@@ -9,7 +121,10 @@ struct Entry<S> {
     state: S,
     logits: Option<Vec<f32>>,
     bytes: usize,
+    /// Last-use stamp: advanced on creation, on a replacement and on a mount (S10-R010).
     tick: u64,
+    /// The retention rules that apply to this snapshot (S10-R010).
+    role: Role,
 }
 
 /// What a lookup returns: a copy of the snapshot to continue from.
@@ -23,7 +138,7 @@ pub struct Hit<S> {
     pub logits: Option<Vec<f32>>,
 }
 
-/// LRU prefix cache.
+/// LRU prefix cache with the upstream conversation-cache retention policy (S10-R010).
 pub struct PrefixCache<S: Clone> {
     entries: Vec<Entry<S>>,
     budget: usize,
@@ -86,7 +201,8 @@ impl<S: Clone> PrefixCache<S> {
     }
 
     /// The longest snapshot whose ids are a prefix of `ids`. A snapshot as long as `ids` counts only if it kept its
-    /// logits (otherwise there is nothing to sample from).
+    /// logits (otherwise there is nothing to sample from). A hit advances the snapshot's stamp (upstream: "when a
+    /// request mounts through it"), so the retention rule then takes a different leaf.
     pub fn lookup(&mut self, ids: &[u32]) -> Option<Hit<S>> {
         self.clock += 1;
         let clock = self.clock;
@@ -107,14 +223,52 @@ impl<S: Clone> PrefixCache<S> {
         })
     }
 
-    /// Stores a snapshot (replacing one with the same ids), evicting least-recently-used entries to fit. A snapshot
+    /// Stores a plain snapshot (replacing one with the same ids), evicting per the retention policy to fit. A snapshot
     /// larger than the whole budget is not stored.
     pub fn insert(&mut self, ids: Vec<u32>, state: S, logits: Option<Vec<f32>>, bytes: usize) {
+        self.insert_with(ids, state, logits, bytes, Role::PLAIN);
+    }
+
+    /// Stores a snapshot with a [`Role`] (S10-R010): the root and the pins are exclusive ("at most one pinned prefix
+    /// at a time", upstream `pin=N`; one chain has one root), the tail checkpoint is the newest one to carry the flag.
+    ///
+    /// A snapshot larger than the whole budget is not stored.
+    pub fn insert_with(
+        &mut self,
+        ids: Vec<u32>,
+        state: S,
+        logits: Option<Vec<f32>>,
+        bytes: usize,
+        mut role: Role,
+    ) {
         if bytes > self.budget || ids.is_empty() {
             return;
         }
+        if role.root {
+            for e in &mut self.entries {
+                e.role.root = false;
+            }
+        }
+        if role.tail {
+            for e in &mut self.entries {
+                e.role.tail = false;
+            }
+        }
+        if role.pinned {
+            for e in &mut self.entries {
+                e.role.pinned = false;
+            }
+        }
         if let Some(i) = self.entries.iter().position(|e| e.ids == ids) {
-            self.bytes -= self.entries.remove(i).bytes;
+            // a checkpoint landed on a length that already has one (upstream: the stamp advances): the state is
+            // replaced and the roles are kept unless the new one supersedes them
+            let old = self.entries.remove(i);
+            self.bytes -= old.bytes;
+            role = Role {
+                root: role.root || old.role.root,
+                tail: role.tail || old.role.tail,
+                pinned: role.pinned || old.role.pinned,
+            };
         }
         self.clock += 1;
         self.entries.push(Entry {
@@ -123,17 +277,37 @@ impl<S: Clone> PrefixCache<S> {
             logits,
             bytes,
             tick: self.clock,
+            role,
         });
         self.bytes += bytes;
         while self.bytes > self.budget || self.entries.len() > self.max_entries {
-            let oldest = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.tick)
-                .map(|(i, _)| i)
-                .expect("non-empty");
-            self.bytes -= self.entries.remove(oldest).bytes;
+            let victim = self.victim();
+            self.bytes -= self.entries.remove(victim).bytes;
         }
+    }
+
+    /// Pins the snapshot covering `tokens` prompt tokens (`Some`) or clears the pin (`None`) and reports whether a
+    /// snapshot was found at that length (S10-R010, upstream `pin=N`). One pinned prefix at a time.
+    pub fn set_pin(&mut self, tokens: Option<usize>) -> bool {
+        let mut found = false;
+        for e in &mut self.entries {
+            e.role.pinned = tokens.is_some_and(|n| e.ids.len() == n);
+            found |= e.role.pinned;
+        }
+        found
+    }
+
+    /// The entry the retention policy drops (S10-R010): `eviction_victim` over the stamps and flags, with the root
+    /// moved to chain position 0 (the deepest shared prefix) and the rest ordered by ascending length.
+    fn victim(&self) -> usize {
+        let mut order: Vec<usize> = (0..self.entries.len()).collect();
+        order.sort_by_key(|&i| (self.entries[i].ids.len(), i));
+        if let Some(r) = order.iter().position(|&i| self.entries[i].role.root) {
+            order.swap(0, r);
+        }
+        let stamps: Vec<u64> = order.iter().map(|&i| self.entries[i].tick).collect();
+        let tail: Vec<bool> = order.iter().map(|&i| self.entries[i].role.tail).collect();
+        let pinned: Vec<bool> = order.iter().map(|&i| self.entries[i].role.pinned).collect();
+        order[eviction_victim(&stamps, self.max_entries, Some(&tail), Some(&pinned))]
     }
 }

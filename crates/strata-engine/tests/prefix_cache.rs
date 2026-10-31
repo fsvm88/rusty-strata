@@ -3,7 +3,7 @@
 mod common;
 
 use strata_engine::model::Qwen35Moe;
-use strata_engine::prefix_cache::PrefixCache;
+use strata_engine::prefix_cache::{PrefixCache, Role, eviction_victim};
 use strata_gguf::GgufSet;
 
 type Cache = PrefixCache<Vec<u32>>;
@@ -118,4 +118,118 @@ fn latest_is_the_most_recent_snapshot_that_can_resume() {
     assert_eq!(c.latest().unwrap().0, [1, 2]);
     put(&mut c, &[9], true);
     assert_eq!(c.latest().unwrap().0, [9]);
+}
+
+// covers S10-R010
+// The upstream `conv_cache_test.cpp` scenarios, verbatim: checkpoints are a prefix chain, stamps[0] is the root (the
+// deepest point every request so far has shared), a stamp advances on creation, on landing on an existing length and
+// on a mount. Index 0 is the root positionally in the upstream policy, so the flags never mark it.
+#[test]
+fn the_upstream_retention_policy_keeps_the_root_and_rotates_the_leaves() {
+    // 1. one conversation over its budget: the oldest leaf leaves (the FIFO it was)
+    let stamps = [1u64, 2, 3, 4, 5, 6, 7];
+    assert_eq!(eviction_victim(&stamps, 6, None, None), 1);
+    // 2. chat B mounts through the root long after it was created; its stamp stays ancient
+    let stamps = [1u64, 100, 101, 102, 103, 104, 105];
+    let v = eviction_victim(&stamps, 6, None, None);
+    assert_eq!(v, 1, "the root's stale stamp never makes it the victim");
+    assert_ne!(v, 0, "the root - the shared prefix - is never the victim");
+    // 3. mounting checkpoint 1 moves its stamp; the rotation then takes the next leaf
+    let stamped = [1u64, 8, 3, 4, 5, 6, 7];
+    assert_eq!(eviction_victim(&stamped, 6, None, None), 2);
+    // 4. a two-slot budget keeps root + newest; a one-slot budget has no pin at all
+    let stamps = [1u64, 90, 91, 92];
+    assert_eq!(eviction_victim(&stamps, 2, None, None), 1);
+    assert_eq!(eviction_victim(&stamps, 1, None, None), 0);
+    // 5. the policy is pure: the same stamps, the same victim, and ties go to the earlier index
+    let stamps = [7u64, 3, 3, 5];
+    assert_eq!(eviction_victim(&stamps, 4, None, None), 1);
+    assert_eq!(eviction_victim(&stamps, 4, None, None), 1);
+    // 6. --prompt-cache-tail: the tail checkpoint goes first; never the root, never the newest item
+    let st = [1u64, 2, 3, 4, 5, 6, 7];
+    let t2 = [false, false, false, true, false, false, false];
+    assert_eq!(eviction_victim(&st, 6, Some(&t2), None), 3);
+    let t3 = [false, false, false, false, false, false, true];
+    assert_eq!(eviction_victim(&st, 6, Some(&t3), None), 1);
+    let t4 = [true, false, false, false, false, false, false];
+    assert_eq!(eviction_victim(&st, 6, Some(&t4), None), 1);
+    assert_eq!(eviction_victim(&st, 6, None, None), 1);
+    // 7. pin=N: a pinned shared prefix is never the victim, however stale its stamp
+    let st = [1u64, 2, 30, 4, 5, 6, 7];
+    let pin1 = [false, true, false, false, false, false, false];
+    assert_eq!(eviction_victim(&st, 6, None, Some(&pin1)), 3);
+    assert_eq!(eviction_victim(&st, 6, None, None), 1);
+    let pin2 = [false, true, false, true, false, false, false];
+    assert_eq!(eviction_victim(&st, 6, None, Some(&pin2)), 4);
+    let tail3 = [false, false, false, true, false, false, false];
+    assert_eq!(eviction_victim(&st, 6, Some(&tail3), Some(&pin2)), 4);
+    let all = [false, true, true, true];
+    let s4 = [1u64, 9, 3, 5];
+    assert_eq!(eviction_victim(&s4, 4, None, Some(&all)), 2);
+    assert_eq!(eviction_victim(&s4, 1, None, Some(&all)), 0);
+}
+
+// covers S10-R010
+#[test]
+fn the_cache_keeps_the_root_and_the_pin_and_sheds_the_stale_tail_first() {
+    // the root outlives arbitrarily many newer snapshots (upstream scenario 2 through the cache)
+    let mut c = Cache::new(1 << 20, 3);
+    c.insert_with(vec![1, 2], vec![1], None, 8, Role::ROOT);
+    for i in 0..5u32 {
+        c.insert(vec![1, 2, 3, 4, 5, 6 + i], vec![9], None, 8);
+    }
+    assert_eq!(c.len(), 3, "the entry cap holds");
+    assert_eq!(
+        c.lookup(&[1, 2, 3]).map(|h| h.len),
+        Some(2),
+        "the root survives every newer snapshot"
+    );
+    // a stale tail checkpoint leaves before the oldest plain one
+    let mut c = Cache::new(1 << 20, 3);
+    c.insert(vec![1, 2], vec![0], None, 8);
+    c.insert_with(vec![1, 2, 3, 4], vec![1], None, 8, Role::TAIL);
+    c.insert(vec![1, 2, 3, 4, 5, 6], vec![2], None, 8);
+    c.insert(vec![7, 7, 7], vec![3], None, 8); // over the cap: the tail must go, not the oldest
+    assert_eq!(
+        c.lookup(&[1, 2, 3, 4]).map(|h| h.len),
+        Some(2),
+        "the tail went first"
+    );
+    assert_eq!(c.lookup(&[1, 2, 3, 4, 5, 6, 7, 8]).map(|h| h.len), Some(6));
+    // a pinned prefix is the last to go; set_pin reports whether the length was found
+    let mut c = Cache::new(1 << 20, 2);
+    c.insert(vec![1, 2], vec![0], None, 8);
+    c.insert(vec![1, 2, 3], vec![1], None, 8);
+    assert!(!c.set_pin(Some(7)));
+    assert!(c.set_pin(Some(2)));
+    c.insert(vec![9, 9], vec![2], Some(vec![2.0]), 8);
+    assert_eq!(
+        c.lookup(&[1, 2, 3, 4]).map(|h| h.len),
+        Some(2),
+        "the pin survives and the unpinned longer snapshot goes"
+    );
+    assert!(c.lookup(&[9, 9]).is_some());
+    // a mount advances the stamp: the next eviction takes a different leaf
+    let mut c = Cache::new(1 << 20, 3);
+    c.insert(vec![1], vec![0], None, 8);
+    c.insert(vec![1, 2], vec![1], None, 8);
+    c.insert(vec![1, 2, 3], vec![2], Some(vec![1.0]), 8);
+    assert_eq!(c.lookup(&[1, 2, 3, 4]).map(|h| h.len), Some(3)); // mount: [1, 2, 3] stamp advances
+    c.insert(vec![1, 2, 3, 4], vec![3], None, 8);
+    assert_eq!(
+        c.lookup(&[1, 2, 9]).map(|h| h.len),
+        Some(1),
+        "the untouched [1, 2] left, not the mounted [1, 2, 3]"
+    );
+    assert_eq!(c.lookup(&[1, 2, 3]).map(|h| h.len), Some(3));
+    // a one-slot cache has no pin at all: the new snapshot replaces everything, root or not
+    let mut c = Cache::new(1 << 20, 1);
+    c.insert_with(vec![1, 2], vec![0], None, 8, Role::ROOT);
+    c.insert(vec![3, 4], vec![1], None, 8);
+    assert_eq!(
+        c.lookup(&[1, 2, 3]).map(|h| h.len),
+        None,
+        "one slot keeps only the newest"
+    );
+    assert_eq!(c.lookup(&[3, 4, 5]).map(|h| h.len), Some(2));
 }

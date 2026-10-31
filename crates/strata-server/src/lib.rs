@@ -13,6 +13,7 @@ pub mod mcp;
 pub mod metrics;
 pub mod openai;
 pub mod prompt;
+pub mod prompt_cache;
 pub mod responses;
 pub mod security;
 pub mod slots;

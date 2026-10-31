@@ -75,6 +75,21 @@ pub struct ModelCfg {
     pub mtp: Option<String>,
     /// Prompt tokens per prefill pass: a whole number of at least 1, or `"auto"`. Never changes the text.
     pub prefill: Option<PrefillCfg>,
+    /// Prompt-cache snapshots kept (spec S10-R005, upstream `--prompt-cache`); 0 turns the cache off. Never changes
+    /// the text.
+    pub prompt_cache: Option<u64>,
+    /// Take a prompt-cache checkpoint every this many fresh prompt tokens (spec S10-R011, upstream
+    /// `--prompt-cache-every`, default 16384); 0 turns the periodic checkpoints off. Never changes the text.
+    pub prompt_cache_every: Option<u64>,
+    /// Take the shared root checkpoint once the system prompt has at least this many tokens (spec S10-R011, upstream
+    /// `--prompt-cache-root`, default 2048); 0 turns it off. Never changes the text.
+    pub prompt_cache_root: Option<u64>,
+    /// Take the extra checkpoint near the prompt's end (spec S10-R011, upstream `--prompt-cache-tail`). Never changes
+    /// the text.
+    pub prompt_cache_tail: Option<bool>,
+    /// Take the checkpoint at the turn boundary before a short final message (spec S10-R011, upstream's opt-in
+    /// `STRATA_CACHE_MESSAGE_BOUNDARY`). Never changes the text.
+    pub cache_message_boundary: Option<bool>,
     /// CPU worker threads, 1 to 256 (spec S13-R010). Unset = one per logical CPU. Never changes the text.
     pub threads: Option<u64>,
     /// Rope scaling type: `none`, `linear` or `yarn` (spec S20).

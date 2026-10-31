@@ -134,6 +134,11 @@ pub(crate) static FIELDS: &[Field] = &[
     f("model.lookup_draft", Kind::Int(0, Some(16))),
     f("model.mtp", Kind::Text),
     f("model.prefill", Kind::Prefill),
+    f("model.prompt_cache", Kind::Int(0, Some(64))),
+    f("model.prompt_cache_every", Kind::Int(0, None)),
+    f("model.prompt_cache_root", Kind::Int(0, None)),
+    f("model.prompt_cache_tail", Kind::Bool),
+    f("model.cache_message_boundary", Kind::Bool),
     f("model.threads", Kind::Int(1, Some(256))),
     f(
         "model.rope_scaling",
