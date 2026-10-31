@@ -728,14 +728,18 @@ fn bench_stack() {
         gate: WeightKind::Q4K,
         up: WeightKind::Q4K,
         down: WeightKind::Q4K,
-        shared: WeightKind::Q8_0,
+        sh_gate: WeightKind::Q8_0,
+        sh_up: WeightKind::Q8_0,
+        sh_down: WeightKind::Q8_0,
     };
     let moe_b_k = MoeKinds {
         attn: AttnKinds::all(WeightKind::Q8_0),
         gate: WeightKind::Iq3S,
         up: WeightKind::Iq3S,
         down: WeightKind::Iq3S,
-        shared: WeightKind::Q8_0,
+        sh_gate: WeightKind::Q8_0,
+        sh_up: WeightKind::Q8_0,
+        sh_down: WeightKind::Q8_0,
     };
     let mut rng = Rng::new(0x5_7AC);
     let w0 = Weights::random_kinds(&mut rng, &dense_shape, dense_k);

@@ -14,8 +14,8 @@ use strata_engine::attention::{AttnShape, KvCache, KvFormat, attend_ungated};
 use strata_engine::ops::{dot, rms_norm_weighted, sigmoid};
 use strata_engine::rope::rope_text;
 use strata_gpu::{
-    ActKind, Gpu, LayerShape, MoeKinds, MoeLayer, MoeLayerWeights, MoeShape, Ops, RouterType,
-    WeightKind,
+    ActKind, AttnKinds, Gpu, LayerShape, MoeKinds, MoeLayer, MoeLayerWeights, MoeShape, Ops,
+    RouterType, WeightKind,
 };
 
 /// Chained per-stage tolerance (norm-wise), as S19-R010 check 1.
@@ -480,5 +480,71 @@ fn moe_layer_kinds_match_cpu() {
                 sum.kv
             );
         }
+    }
+}
+
+// covers S19-R029
+// covers S19-R102
+/// Each shared-expert matrix with its own kind (S19-R102): the shared gate and up get a quantisation of the FFN input
+/// for their own activation type (Q8_0, Q8_K or none), and the shared activation is quantised for the shared down's
+/// kind. The routed stacks stay Q8_0, so the routed path is the one of `moe_layer_matches_cpu_over_shapes_and_tokens`
+/// and the errors come from the shared expert.
+#[test]
+fn moe_layer_mixed_shared_kinds_match_cpu() {
+    let Some(gpu) = gpu_or_skip("moe_layer_mixed_shared_kinds_match_cpu") else {
+        return;
+    };
+    let ops = Ops::new(&gpu);
+    let s = shape(
+        256,
+        4,
+        2,
+        64,
+        256,
+        8,
+        2,
+        false,
+        256,
+        RouterType::F32,
+        10_000.0,
+    );
+    let q80 = AttnKinds::all(WeightKind::Q8_0);
+    let cases = [
+        (
+            "gate Q8_0, up Q4_K, down Q6_K",
+            MoeKinds {
+                attn: q80,
+                gate: WeightKind::Q8_0,
+                up: WeightKind::Q8_0,
+                down: WeightKind::Q8_0,
+                sh_gate: WeightKind::Q8_0,
+                sh_up: WeightKind::Q4K,
+                sh_down: WeightKind::Q6K,
+            },
+        ),
+        (
+            "gate Q4_K, up IQ4_XS, down Q8_0",
+            MoeKinds {
+                attn: q80,
+                gate: WeightKind::Q8_0,
+                up: WeightKind::Q8_0,
+                down: WeightKind::Q8_0,
+                sh_gate: WeightKind::Q4K,
+                sh_up: WeightKind::Iq4Xs,
+                sh_down: WeightKind::Q8_0,
+            },
+        ),
+    ];
+    for (i, (name, kinds)) in cases.into_iter().enumerate() {
+        let sum = check_shape(&gpu, &ops, s, 500 + i as u64, 12, RouterMode::Random, kinds);
+        eprintln!(
+            "mixed shared {name}: worst stage {:.2e}; end to end worst {:.2e} (quant-flip tokens {} of 12, worst of those {:.2e}); routing flips {}; kv {:.2e}",
+            sum.worst_stage,
+            sum.worst_e2e,
+            sum.quant_flip_tokens,
+            sum.worst_flipped_e2e,
+            sum.flips,
+            sum.kv
+        );
     }
 }

@@ -336,7 +336,9 @@ fn stack_layers<'s>(spec: &'s Spec<'_>, kv: usize) -> Vec<StackLayer<'s>> {
                     gate: l.expert_kinds[0],
                     up: l.expert_kinds[1],
                     down: l.expert_kinds[2],
-                    shared: l.shared.as_ref().map_or(l.expert_kinds[0], |s| s.kind),
+                    sh_gate: l.shared.as_ref().map_or(l.expert_kinds[0], |s| s.kinds[0]),
+                    sh_up: l.shared.as_ref().map_or(l.expert_kinds[1], |s| s.kinds[1]),
+                    sh_down: l.shared.as_ref().map_or(l.expert_kinds[2], |s| s.kinds[2]),
                 },
                 attn_norm: &l.attn_norm,
                 bias: AttnBias {

@@ -115,14 +115,18 @@ fn build_layers(rng: &mut Rng) -> Vec<Built> {
         gate: WeightKind::Q4K,
         up: WeightKind::Q4K,
         down: WeightKind::Q6K,
-        shared: WeightKind::Q8_0,
+        sh_gate: WeightKind::Q8_0,
+        sh_up: WeightKind::Q8_0,
+        sh_down: WeightKind::Q8_0,
     };
     let moe_kinds_b = MoeKinds {
         attn: AttnKinds::all(WeightKind::Q8_0),
         gate: WeightKind::Iq3S,
         up: WeightKind::Iq3S,
         down: WeightKind::Iq2Xxs,
-        shared: WeightKind::Q8_0,
+        sh_gate: WeightKind::Q8_0,
+        sh_up: WeightKind::Q8_0,
+        sh_down: WeightKind::Q8_0,
     };
     let sa = mshape(RouterType::F32, true, SHARED);
     let sb = mshape(RouterType::Q8_0, false, 0);

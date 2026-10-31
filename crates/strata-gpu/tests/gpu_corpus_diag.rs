@@ -369,9 +369,9 @@ impl<'a> Layer<'a> {
         let bias = |v: &'a [f32]| (!v.is_empty()).then_some(v);
         let shared = l.shared.as_ref().map(|sh| Shared {
             gate_inp: &sh.gate_inp[..],
-            gate: m(sh.gate, sh.kind, s.shared_ffn, e),
-            up: m(sh.up, sh.kind, s.shared_ffn, e),
-            down: m(sh.down, sh.kind, e, s.shared_ffn),
+            gate: m(sh.gate, sh.kinds[0], s.shared_ffn, e),
+            up: m(sh.up, sh.kinds[1], s.shared_ffn, e),
+            down: m(sh.down, sh.kinds[2], e, s.shared_ffn),
             m: s.shared_ffn,
         });
         Self {
@@ -885,11 +885,11 @@ fn diagnose(
     let layers: Vec<Layer> = spec.layers.iter().map(|l| Layer::new(l, &spec)).collect();
     if let Some(l0) = spec.layers.first() {
         println!(
-            "{label}: router {:?}, attention kinds {:?}, expert kinds gate/up/down {:?}, shared kind {:?}, shared width {}",
+            "{label}: router {:?}, attention kinds {:?}, expert kinds gate/up/down {:?}, shared kinds {:?}, shared width {}",
             l0.router_type,
             l0.attn_kinds,
             l0.expert_kinds,
-            l0.shared.as_ref().map(|s| s.kind),
+            l0.shared.as_ref().map(|s| s.kinds),
             spec.shared_ffn
         );
     }

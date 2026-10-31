@@ -125,11 +125,11 @@ pub struct LayerSpec<'a> {
     pub down: &'a [u8],
     /// The kinds of gate, up and down.
     pub expert_kinds: [WeightKind; 3],
-    /// The shared expert (qwen2moe): its gate vector and matrices, and the kind of its matrices.
+    /// The shared expert (qwen2moe): its gate vector and matrices, and the kind of each matrix (S19-R102).
     pub shared: Option<SharedSpec<'a>>,
 }
 
-/// The shared expert of a layer (qwen2moe, S19-R017).
+/// The shared expert of a layer (qwen2moe, S19-R017, S19-R102).
 pub struct SharedSpec<'a> {
     /// Gate logit vector `[n_embd]` (f32).
     pub gate_inp: Vec<f32>,
@@ -139,8 +139,8 @@ pub struct SharedSpec<'a> {
     pub up: &'a [u8],
     /// Shared down matrix.
     pub down: &'a [u8],
-    /// Kind of the three matrices.
-    pub kind: WeightKind,
+    /// Kinds of gate, up and down.
+    pub kinds: [WeightKind; 3],
 }
 
 /// A model as the device stack takes it: shapes, per-layer tensors and the head (S19-R041..R042).
@@ -391,21 +391,16 @@ impl<'a> Spec<'a> {
             let data = |s: &str| -> Result<&'a [u8], LoadError> { Ok(tensor(set, &t(s))?.1) };
             let (router, router_type) = router_of(set, &t("ffn_gate_inp.weight"), ne * e)?;
             let shared = if nsh > 0 {
-                let kind_sh = kind("ffn_gate_shexp.weight")?;
-                // one kind serves the three shared matrices (MoeKinds::shared); a file that mixes them is refused
-                for name in ["ffn_up_shexp.weight", "ffn_down_shexp.weight"] {
-                    if kind(name)? != kind_sh {
-                        return Err(LoadError::Unsupported(format!(
-                            "the shared expert of layer {il} mixes weight types ({name} differs from ffn_gate_shexp.weight); the device takes one kind for it"
-                        )));
-                    }
-                }
                 Some(SharedSpec {
                     gate_inp: f32_of(set, &t("ffn_gate_inp_shexp.weight"), e)?,
                     gate: data("ffn_gate_shexp.weight")?,
                     up: data("ffn_up_shexp.weight")?,
                     down: data("ffn_down_shexp.weight")?,
-                    kind: kind_sh,
+                    kinds: [
+                        kind("ffn_gate_shexp.weight")?,
+                        kind("ffn_up_shexp.weight")?,
+                        kind("ffn_down_shexp.weight")?,
+                    ],
                 })
             } else {
                 None

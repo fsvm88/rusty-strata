@@ -191,7 +191,8 @@ pub struct StackLayerTrace {
     pub sh_out: Vec<f32>,
     /// The device's quantisation of the six quantised inputs, in the order attention input (`h1`), attention output
     /// (`att`), FFN input for the routed gate and up (`h2`), routed SwiGLU activation (`act`), FFN input for the shared
-    /// gate and up (`h2 sh`), shared SwiGLU activation (`sh act`). `None` for an f32 kind or a dense layer.
+    /// gate (`h2 sh`; the shared up reads the same one when its activation type matches, S19-R102), shared SwiGLU
+    /// activation (`sh act`, quantised for the shared down's kind). `None` for an f32 kind or a dense layer.
     pub quants: [Option<ActQuantTrace>; 6],
 }
 
@@ -524,8 +525,8 @@ impl Stack {
                                 (Input::Att, Some(kd.attn.o.act()), qdim),
                                 (Input::H2, Some(kd.gate.act()), e),
                                 (Input::Act, Some(kd.down.act()), k_ffn),
-                                (Input::H2, (sh != 0).then(|| kd.shared.act()), e),
-                                (Input::Shared, (sh != 0).then(|| kd.shared.act()), sh),
+                                (Input::H2, (sh != 0).then(|| kd.sh_gate.act()), e),
+                                (Input::Shared, (sh != 0).then(|| kd.sh_down.act()), sh),
                             ]
                         }
                         Dev::Dense(_) => [(Input::H1, None, 0); 6],

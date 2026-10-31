@@ -412,7 +412,8 @@ impl LayerKinds {
     }
 }
 
-/// The weight kinds of a MoE layer (S19-R029): attention projections, the expert stacks, and the shared expert.
+/// The weight kinds of a MoE layer (S19-R029): attention projections, the expert stacks, and the shared expert's three
+/// matrices, each with its own kind (S19-R102). The shared kinds are read only when the shape has a shared expert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MoeKinds {
     /// Attention projections.
@@ -423,8 +424,12 @@ pub struct MoeKinds {
     pub up: WeightKind,
     /// Expert down stack.
     pub down: WeightKind,
-    /// Shared expert projections (used when the shape has a shared expert).
-    pub shared: WeightKind,
+    /// Shared expert gate.
+    pub sh_gate: WeightKind,
+    /// Shared expert up.
+    pub sh_up: WeightKind,
+    /// Shared expert down.
+    pub sh_down: WeightKind,
 }
 
 impl MoeKinds {
@@ -436,7 +441,9 @@ impl MoeKinds {
             gate: kind,
             up: kind,
             down: kind,
-            shared: kind,
+            sh_gate: kind,
+            sh_up: kind,
+            sh_down: kind,
         }
     }
 }

@@ -76,9 +76,9 @@ impl<'a> MoeCpu<'a> {
             Some(sh) => {
                 let ms = s.shared_ffn;
                 (
-                    m(sh.gate, ms, e, w.kinds.shared),
-                    m(sh.up, ms, e, w.kinds.shared),
-                    m(sh.down, e, ms, w.kinds.shared),
+                    m(sh.gate, ms, e, w.kinds.sh_gate),
+                    m(sh.up, ms, e, w.kinds.sh_up),
+                    m(sh.down, e, ms, w.kinds.sh_down),
                     sh.gate_inp.to_vec(),
                 )
             }
@@ -330,9 +330,9 @@ impl Owned {
                 .collect();
             (
                 gi,
-                kquant_rows(rng, kinds.shared, m, e, sc(e)),
-                kquant_rows(rng, kinds.shared, m, e, sc(e)),
-                kquant_rows(rng, kinds.shared, e, m, sc(m)),
+                kquant_rows(rng, kinds.sh_gate, m, e, sc(e)),
+                kquant_rows(rng, kinds.sh_up, m, e, sc(e)),
+                kquant_rows(rng, kinds.sh_down, e, m, sc(m)),
             )
         });
         Self {

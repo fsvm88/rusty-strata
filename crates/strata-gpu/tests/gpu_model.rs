@@ -317,6 +317,28 @@ fn qwen2moe_q4k_stream_matches_the_cpu_engine() {
     assert_eq!(s.agree + s.flips, 24);
 }
 
+// covers S19-R048
+// covers S19-R052
+// covers S19-R102
+/// The qwen2moe shared expert with a different kind per matrix (S19-R102): the gate stays F32, the up is Q4_K and the
+/// down Q6_K, so the two Q8_K quantisations of the shared path are both exercised while the routed path stays F32.
+#[test]
+fn qwen2moe_mixed_shared_kinds_stream_matches_the_cpu_engine() {
+    let Some(gpu) = gpu_or_skip("qwen2moe_mixed_shared_kinds_stream_matches_the_cpu_engine") else {
+        return;
+    };
+    let cfg = Cfg {
+        overrides: vec![
+            ("blk.0.ffn_up_shexp.weight".into(), GgmlType::Q4K),
+            ("blk.0.ffn_down_shexp.weight".into(), GgmlType::Q6K),
+            ("blk.1.ffn_gate_shexp.weight".into(), GgmlType::Iq4Xs),
+        ],
+        ..Cfg::base(Family::Qwen2Moe, 0x3B_0307)
+    };
+    let s = parity(&gpu, &cfg, 24, 2e-2, 5e-2, 2);
+    assert_eq!(s.agree + s.flips, 24);
+}
+
 // covers S19-R051
 // covers S19-R052
 // covers S19-R056
@@ -507,14 +529,7 @@ fn unsupported_types_are_typed_errors_naming_the_tensor() {
         },
         "blk.0.attn_q.weight",
     );
-    // a shared expert whose matrices mix types (one device kind serves the three)
-    check(
-        Cfg {
-            overrides: vec![("blk.0.ffn_down_shexp.weight".into(), GgmlType::Q4K)],
-            ..Cfg::base(Family::Qwen2Moe, 0x3B_0306)
-        },
-        "shared expert",
-    );
+    // a shared expert whose matrices mix types loads since S19-R102 (the qwen2moe mixed-shared test below)
     // an expert stack of a type with no device kernel
     check(
         Cfg {

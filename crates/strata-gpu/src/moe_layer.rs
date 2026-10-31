@@ -91,7 +91,8 @@ pub struct SharedWeights<'a> {
 /// `n_embd`; `down`: `n_embd` x `ffn`).
 #[derive(Clone, Copy)]
 pub struct MoeLayerWeights<'a> {
-    /// The weight kind of each projection and expert stack (S19-R029). The router is typed by [`RouterType`].
+    /// The weight kind of each projection and expert stack (S19-R029, S19-R102). The router is typed by
+    /// [`RouterType`].
     pub kinds: MoeKinds,
     /// Attention input norm gain `[n_embd]`.
     pub attn_norm: &'a [f32],
@@ -179,9 +180,9 @@ fn check_weights(s: &MoeShape, w: &MoeLayerWeights) -> Result<(), GpuError> {
         }
         let m = s.shared_ffn;
         check_len("shared gate_inp", sh.gate_inp.len(), e)?;
-        check_kind("shared gate", sh.gate, m, e, 1, k.shared)?;
-        check_kind("shared up", sh.up, m, e, 1, k.shared)?;
-        check_kind("shared down", sh.down, e, m, 1, k.shared)?;
+        check_kind("shared gate", sh.gate, m, e, 1, k.sh_gate)?;
+        check_kind("shared up", sh.up, m, e, 1, k.sh_up)?;
+        check_kind("shared down", sh.down, e, m, 1, k.sh_down)?;
     } else if s.shared_ffn != 0 {
         return Err(GpuError::Shape(
             "shape has a shared expert but no shared weights were given".into(),
@@ -359,7 +360,8 @@ impl MoeDev {
             h2_types.push(ActKind::Q8_0);
         }
         if s.shared_ffn != 0 {
-            h2_types.push(kd.shared.act());
+            h2_types.push(kd.sh_gate.act());
+            h2_types.push(kd.sh_up.act());
         }
         sc.quantise(ops, g, Input::H2, &h2_types, &sc.h2, e);
         match s.router {
@@ -429,18 +431,17 @@ impl MoeDev {
         if let Some(sh) = &self.shared {
             let m = s.shared_ffn;
             g.push(ops.matvec_f32(&sh.gate_inp, &sc.h2, &sc.sg, 1, e as u32));
-            let (qa_sg, da_sg) = sc.quant(Input::H2, kd.shared.act());
+            let (qa_sg, da_sg) = sc.quant(Input::H2, kd.sh_gate.act());
             g.push(ops.matvec_kind(
-                kd.shared, &sh.gate, qa_sg, da_sg, &sc.sh_g, m as u32, e as u32,
+                kd.sh_gate, &sh.gate, qa_sg, da_sg, &sc.sh_g, m as u32, e as u32,
             ));
-            g.push(ops.matvec_kind(
-                kd.shared, &sh.up, qa_sg, da_sg, &sc.sh_u, m as u32, e as u32,
-            ));
+            let (qa_su, da_su) = sc.quant(Input::H2, kd.sh_up.act());
+            g.push(ops.matvec_kind(kd.sh_up, &sh.up, qa_su, da_su, &sc.sh_u, m as u32, e as u32));
             g.push(ops.silu_mul(&sc.sh_g, &sc.sh_u, &sc.sh_act, m as u32));
-            sc.quantise(ops, g, Input::Shared, &[kd.shared.act()], &sc.sh_act, m);
-            let (qa_sh, da_sh) = sc.quant(Input::Shared, kd.shared.act());
+            sc.quantise(ops, g, Input::Shared, &[kd.sh_down.act()], &sc.sh_act, m);
+            let (qa_sh, da_sh) = sc.quant(Input::Shared, kd.sh_down.act());
             g.push(ops.matvec_kind(
-                kd.shared, &sh.down, qa_sh, da_sh, &sc.sh_out, e as u32, m as u32,
+                kd.sh_down, &sh.down, qa_sh, da_sh, &sc.sh_out, e as u32, m as u32,
             ));
         }
         g.push(ops.combine(
