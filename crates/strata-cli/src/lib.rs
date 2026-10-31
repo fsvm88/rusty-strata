@@ -5,6 +5,7 @@ pub mod connect;
 pub mod doctor;
 pub mod download;
 pub mod launch;
+pub mod mcp_server;
 pub mod models;
 pub mod presets;
 pub mod runstate;

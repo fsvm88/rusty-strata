@@ -108,8 +108,13 @@ fn check_name(name: &str) -> Result<(), DownloadError> {
     Ok(())
 }
 
+/// Free bytes on the file system holding `dir` (statvfs). `strata mcp` uses it to check a download's plan
+/// (spec S22-R011).
+///
+/// # Errors
+/// The path cannot be turned into a C string, or statvfs fails.
 #[allow(unsafe_code)] // statvfs(3); see the SAFETY comments inside
-fn free_space(dir: &Path) -> std::io::Result<u64> {
+pub fn free_space(dir: &Path) -> std::io::Result<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::other("path with a NUL"))?;

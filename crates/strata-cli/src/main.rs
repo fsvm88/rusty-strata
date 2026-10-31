@@ -1,5 +1,5 @@
-//! `strata`: command line entry point (spec S14). Currently provides the developer command `generate`;
-//! `launch`, `connect`, `models` and the server follow.
+//! `strata`: command line entry point (spec S14): `serve`, `launch`, `doctor`, `models`, `connect`, `config`,
+//! `generate`, and the MCP stdio server `mcp` that lets an AI assistant drive this Strata (spec S22).
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -147,6 +147,18 @@ enum Cmd {
         /// Print token ids and timings to stderr.
         #[arg(long)]
         verbose: bool,
+    },
+    /// Serve this Strata to an AI assistant as an MCP server on stdio (spec S22).
+    Mcp {
+        /// Directory for run state (default: the user runtime dir).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Search only this model directory (default: the CLI's model search paths).
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+        /// Catalog file for `strata_models`/`strata_pull` (default: ~/.config/strata/catalog.toml).
+        #[arg(long)]
+        catalog: Option<PathBuf>,
     },
 }
 
@@ -559,6 +571,11 @@ fn main() -> ExitCode {
             &rope,
             verbose,
         ),
+        Cmd::Mcp {
+            state_dir,
+            models_dir,
+            catalog,
+        } => mcp(state_dir, models_dir, catalog),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -667,6 +684,23 @@ fn generate(
             stats.finish
         );
     }
+    Ok(())
+}
+
+/// `strata mcp`: the MCP stdio server for the user's AI assistant (spec S22). It never prints to stdout itself;
+/// stdout is the protocol stream.
+fn mcp(
+    state_dir: Option<PathBuf>,
+    models_dir: Option<PathBuf>,
+    catalog: Option<PathBuf>,
+) -> Result<(), CliError> {
+    let opts = strata_cli::mcp_server::Options {
+        state_dir: state_dir
+            .unwrap_or_else(|| strata_cli::launch::default_state_dir(&|k| std::env::var(k).ok())),
+        models_dir,
+        catalog,
+    };
+    strata_cli::mcp_server::run(opts)?;
     Ok(())
 }
 
