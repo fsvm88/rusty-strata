@@ -5,7 +5,7 @@
 
 use strata_engine::linear::Matrix;
 
-use crate::attn::{AttnDevice, KvCache, bias_buffer, push_attention};
+use crate::attn::{AttnDevice, KvCache, bias_buffer, push_attention, push_attention_chunk};
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Timer};
 use crate::kquant::{ActKind, MoeKinds, WeightKind};
@@ -455,6 +455,180 @@ impl MoeDev {
             k as u32,
             s.shared_ffn != 0,
         ));
+    }
+
+    /// Appends this layer's chunk dispatches (S19-R108) for `t` tokens at `run.pos0`: the attention half, then the MoE
+    /// block with the router, the expert matvecs (bucketed over the chunk's `t * n_used` assignments, S19-R107), the
+    /// SwiGLU, the shared expert and the combine. `x_in` and `x_out` are the chunk's `[t][n_embd]` residuals; the
+    /// routing of the chunk goes to buffers created here (kept alive by the bind groups). The per-token arithmetic is
+    /// [`MoeDev::push`]'s.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] from the tiled matvecs when `t` is outside `1..=KQ_MAX_T`; the allocation errors of the
+    /// routing buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_chunk(
+        &self,
+        ops: &Ops,
+        g: &mut Graph,
+        sc: &Scratch,
+        x_in: &wgpu::Buffer,
+        x_out: &wgpu::Buffer,
+        run: &wgpu::Buffer,
+        t: usize,
+    ) -> Result<(), GpuError> {
+        let s = &self.shape;
+        let l = &s.layer;
+        let (e, f, k, ne) = (l.n_embd, l.ffn, s.n_used, s.n_expert);
+        let kd = self.kinds;
+        let t32 = t as u32;
+        let usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST;
+        let chunk_ids = ops.gpu().buffer((t * k * 4) as u64, usage)?;
+        let chunk_wts = ops.gpu().buffer((t * k * 4) as u64, usage)?;
+        push_attention_chunk(ops, g, l, &self.attn, sc, x_in, &self.cache, run, t)?;
+        g.push(ops.rmsnorm(&sc.x1, &self.ffn_norm, &sc.h2, e as u32, t32, l.eps));
+        let mut h2_types = vec![kd.gate.act(), kd.up.act()];
+        if s.router == RouterType::Q8_0 {
+            h2_types.push(ActKind::Q8_0);
+        }
+        if s.shared_ffn != 0 {
+            h2_types.push(kd.sh_gate.act());
+            h2_types.push(kd.sh_up.act());
+        }
+        sc.quantise(ops, g, Input::H2, &h2_types, &sc.h2, t * e);
+        match s.router {
+            RouterType::F32 => {
+                g.push(ops.matvec_f32_t(&self.router, &sc.h2, &sc.logits, ne as u32, e as u32, t32))
+            }
+            RouterType::F16 | RouterType::Bf16 => {
+                g.push(ops.round_act(&sc.h2, &sc.rh, (t * e) as u32, s.router == RouterType::Bf16));
+                g.push(ops.matvec_f32_t(
+                    &self.router,
+                    &sc.rh,
+                    &sc.logits,
+                    ne as u32,
+                    e as u32,
+                    t32,
+                ));
+            }
+            RouterType::Q8_0 => {
+                let (qa_r, da_r) = sc.quant(Input::H2, ActKind::Q8_0);
+                g.push(ops.matvec_t(
+                    &self.router,
+                    qa_r,
+                    da_r,
+                    &sc.logits,
+                    ne as u32,
+                    e as u32,
+                    t32,
+                ));
+            }
+        }
+        g.push(ops.route_t(
+            &sc.logits, &sc.probs, &chunk_ids, &chunk_wts, ne as u32, k as u32, s.norm, t32,
+        ));
+        let dims_gu = ExpertDims {
+            rows: f as u32,
+            cols: e as u32,
+            slots: (t * k) as u32,
+            per_slot: false,
+        };
+        let (qa_g, da_g) = sc.quant(Input::H2, kd.gate.act());
+        let (qa_u, da_u) = sc.quant(Input::H2, kd.up.act());
+        g.push(ops.expert_matvec_kind_t(
+            kd.gate,
+            &self.wgate,
+            qa_g,
+            da_g,
+            &chunk_ids,
+            &sc.gate,
+            dims_gu,
+            ne as u32,
+            k as u32,
+            t32,
+        )?);
+        g.push(ops.expert_matvec_kind_t(
+            kd.up, &self.wup, qa_u, da_u, &chunk_ids, &sc.up, dims_gu, ne as u32, k as u32, t32,
+        )?);
+        // The SwiGLU writes the activation and quantises it in the down kind's activation type (S19-R016, S19-R028).
+        let (qa_act, da_act) = sc.quant(Input::Act, kd.down.act());
+        match kd.down.act() {
+            ActKind::F32 => g.push(ops.silu_mul(&sc.gate, &sc.up, &sc.act, (t * k * f) as u32)),
+            ActKind::Q8_0 => g.push(ops.swiglu_quant(
+                &sc.gate,
+                &sc.up,
+                &sc.act,
+                qa_act,
+                da_act,
+                (t * k * f) as u32,
+            )),
+            ActKind::Q8K => g.push(ops.swiglu_quant_k(
+                &sc.gate,
+                &sc.up,
+                &sc.act,
+                qa_act,
+                da_act,
+                (t * k * f) as u32,
+            )),
+        }
+        g.push(ops.expert_matvec_kind_t(
+            kd.down,
+            &self.wdown,
+            qa_act,
+            da_act,
+            &chunk_ids,
+            &sc.ffn_o,
+            ExpertDims {
+                rows: e as u32,
+                cols: f as u32,
+                slots: (t * k) as u32,
+                per_slot: true,
+            },
+            ne as u32,
+            k as u32,
+            t32,
+        )?);
+        if let Some(sh) = &self.shared {
+            let m = s.shared_ffn;
+            g.push(ops.matvec_f32_t(&sh.gate_inp, &sc.h2, &sc.sg, 1, e as u32, t32));
+            let (qa_sg, da_sg) = sc.quant(Input::H2, kd.sh_gate.act());
+            g.push(ops.matvec_kind_t(
+                kd.sh_gate, &sh.gate, qa_sg, da_sg, &sc.sh_g, m as u32, e as u32, t32,
+            )?);
+            let (qa_su, da_su) = sc.quant(Input::H2, kd.sh_up.act());
+            g.push(ops.matvec_kind_t(
+                kd.sh_up, &sh.up, qa_su, da_su, &sc.sh_u, m as u32, e as u32, t32,
+            )?);
+            g.push(ops.silu_mul(&sc.sh_g, &sc.sh_u, &sc.sh_act, (t * m) as u32));
+            sc.quantise(
+                ops,
+                g,
+                Input::Shared,
+                &[kd.sh_down.act()],
+                &sc.sh_act,
+                t * m,
+            );
+            let (qa_sh, da_sh) = sc.quant(Input::Shared, kd.sh_down.act());
+            g.push(ops.matvec_kind_t(
+                kd.sh_down, &sh.down, qa_sh, da_sh, &sc.sh_out, e as u32, m as u32, t32,
+            )?);
+        }
+        g.push(ops.combine_t(
+            &sc.x1,
+            &sc.ffn_o,
+            &chunk_wts,
+            &sc.sh_out,
+            &sc.sg,
+            x_out,
+            e as u32,
+            k as u32,
+            s.shared_ffn != 0,
+            true,
+            t32,
+        ));
+        Ok(())
     }
 }
 

@@ -343,10 +343,16 @@ impl GpuBackedEngine {
         let split = self.options.split;
         let gpu = self.gpu.get();
         let live = match self.arch {
-            Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral => Live::Dense(Box::new(
-                HybridEngine::load_with(gpu, self.set, opts, split, gpu, reserve)
-                    .map_err(refusal)?,
-            )),
+            Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral => {
+                let mut d = HybridEngine::load_with(gpu, self.set, opts, split, gpu, reserve)
+                    .map_err(refusal)?;
+                // the tiled prefill (S19-R108): full chunks read every weight block once; on failure the S19-R106
+                // staged path stays in use
+                if let Err(e) = d.build_chunk(gpu, strata_gpu::KQ_MAX_T as usize) {
+                    tracing::info!(target: "strata::request", "chunk prefill not built: {e}");
+                }
+                Live::Dense(Box::new(d))
+            }
             Arch::Qwen4Exp => {
                 // `open` leaks the adapter of a qwen4exp model, so this borrow is `'static` (S19-R095)
                 let Adapter::Leaked(gpu) = self.gpu else {

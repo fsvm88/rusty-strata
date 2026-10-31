@@ -166,3 +166,152 @@ pub(crate) fn push_attention(
     ));
     g.push(ops.add(x_in, &sc.att_o, &sc.x1, e as u32));
 }
+
+/// The attention half of one layer for a chunk of `t` tokens (S19-R108): as [`push_attention`], with the projections
+/// run once over the chunk (tiled matvecs, S19-R107) and the position-bound kernels in their chunk form. The chunk
+/// arena is `t` tokens wide (`x_in`, `sc.x1`, the projections and the score scratch are `[t][...]`), `run` holds the
+/// chunk's first position, and the per-token arithmetic is [`push_attention`]'s, so every token's result is identical
+/// to feeding it alone.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_attention_chunk(
+    ops: &Ops,
+    g: &mut Graph,
+    s: &LayerShape,
+    d: &AttnDevice,
+    sc: &Scratch,
+    x_in: &wgpu::Buffer,
+    cache: &KvCache,
+    run: &wgpu::Buffer,
+    t: usize,
+) -> Result<(), GpuError> {
+    let (e, hd, nh, nkv) = (s.n_embd, s.head_dim, s.n_head, s.n_kv_head);
+    let (qdim, kvdim) = (nh * hd, nkv * hd);
+    let eps = s.eps;
+    let t32 = t as u32;
+    let dims = AttnDims {
+        n_head: nh as u32,
+        n_kv: nkv as u32,
+        hd: hd as u32,
+        max_ctx: s.max_ctx as u32,
+    };
+    g.push(ops.rmsnorm(x_in, &d.attn_norm, &sc.h1, e as u32, t32, eps));
+    sc.quantise(
+        ops,
+        g,
+        Input::H1,
+        &[d.kinds.q.act(), d.kinds.k.act(), d.kinds.v.act()],
+        &sc.h1,
+        t * e,
+    );
+    let (qa1, da1) = sc.quant(Input::H1, d.kinds.q.act());
+    let (ka1, dk1) = sc.quant(Input::H1, d.kinds.k.act());
+    let (va1, dv1) = sc.quant(Input::H1, d.kinds.v.act());
+    g.push(ops.matvec_kind_t(
+        d.kinds.q,
+        &d.wq,
+        qa1,
+        da1,
+        &sc.q_raw,
+        qdim as u32,
+        e as u32,
+        t32,
+    )?);
+    g.push(ops.matvec_kind_t(
+        d.kinds.k,
+        &d.wk,
+        ka1,
+        dk1,
+        &sc.k_raw,
+        kvdim as u32,
+        e as u32,
+        t32,
+    )?);
+    g.push(ops.matvec_kind_t(
+        d.kinds.v,
+        &d.wv,
+        va1,
+        dv1,
+        &sc.v_raw,
+        kvdim as u32,
+        e as u32,
+        t32,
+    )?);
+    // Biases come right after their matvec (llama.cpp `build_qkv`), before the norm or rope (S19-R052).
+    for (b, x, n) in [
+        (&d.bq, &sc.q_raw, qdim),
+        (&d.bk, &sc.k_raw, kvdim),
+        (&d.bv, &sc.v_raw, kvdim),
+    ] {
+        if let Some(b) = b {
+            g.push(ops.bias_add_t(b, x, n as u32, t as u32));
+        }
+    }
+    // QK-norm (qwen3moe) normalises each head; without it the raw rows go straight to rope (S19-R052).
+    let (q_src, k_src) = if s.arch.qk_norm {
+        g.push(ops.rmsnorm(
+            &sc.q_raw,
+            &d.q_norm,
+            &sc.qn,
+            hd as u32,
+            (t * nh) as u32,
+            eps,
+        ));
+        g.push(ops.rmsnorm(
+            &sc.k_raw,
+            &d.k_norm,
+            &sc.kn,
+            hd as u32,
+            (t * nkv) as u32,
+            eps,
+        ));
+        (&sc.qn, &sc.kn)
+    } else {
+        (&sc.q_raw, &sc.k_raw)
+    };
+    let style: RopeStyle = s.arch.rope;
+    g.push(ops.rope_style_t(
+        q_src,
+        &sc.q_rot,
+        &sc.cs,
+        [nh as u32, hd as u32, 0],
+        style,
+        run,
+        t32,
+    ));
+    g.push(ops.rope_style_t(
+        k_src,
+        &cache.kc,
+        &sc.cs,
+        [nkv as u32, hd as u32, kvdim as u32],
+        style,
+        run,
+        t32,
+    ));
+    g.push(ops.copy_pos_t(&sc.v_raw, &cache.vc, kvdim as u32, run, t32));
+    g.push(ops.attention_t(
+        &AttnBuffers {
+            q: &sc.q_rot,
+            kc: &cache.kc,
+            vc: &cache.vc,
+            sc: &sc.sc,
+            out: &sc.att,
+        },
+        dims,
+        run,
+        t32,
+    ));
+    sc.quantise(ops, g, Input::Att, &[d.kinds.o.act()], &sc.att, t * qdim);
+    let (qa_att, da_att) = sc.quant(Input::Att, d.kinds.o.act());
+    g.push(ops.matvec_kind_t(
+        d.kinds.o,
+        &d.wo,
+        qa_att,
+        da_att,
+        &sc.att_o,
+        e as u32,
+        qdim as u32,
+        t32,
+    )?);
+    g.push(ops.add(x_in, &sc.att_o, &sc.x1, (t * e) as u32));
+    Ok(())
+}

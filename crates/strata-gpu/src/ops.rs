@@ -200,7 +200,9 @@ pub struct Ops<'g> {
     matvec_f32_expert: wgpu::ComputePipeline,
     matvec_f32_expert_t: wgpu::ComputePipeline,
     bias_add: wgpu::ComputePipeline,
+    bias_add_t: wgpu::ComputePipeline,
     gather: wgpu::ComputePipeline,
+    gather_t: wgpu::ComputePipeline,
     gather_q2_0: wgpu::ComputePipeline,
     gather_iq4_nl: wgpu::ComputePipeline,
     gather_iq2_s: wgpu::ComputePipeline,
@@ -209,12 +211,25 @@ pub struct Ops<'g> {
     gather_iq3_s: wgpu::ComputePipeline,
     gather_iq1_m: wgpu::ComputePipeline,
     gather_iq4_xs: wgpu::ComputePipeline,
+    gather_t_q2_0: wgpu::ComputePipeline,
+    gather_t_iq4_nl: wgpu::ComputePipeline,
+    gather_t_iq2_s: wgpu::ComputePipeline,
+    gather_t_iq2_xxs: wgpu::ComputePipeline,
+    gather_t_iq3_xxs: wgpu::ComputePipeline,
+    gather_t_iq3_s: wgpu::ComputePipeline,
+    gather_t_iq1_m: wgpu::ComputePipeline,
+    gather_t_iq4_xs: wgpu::ComputePipeline,
     round_act: wgpu::ComputePipeline,
     route: wgpu::ComputePipeline,
+    route_t: wgpu::ComputePipeline,
     expert: wgpu::ComputePipeline,
     expert_t: wgpu::ComputePipeline,
     swiglu_quant: wgpu::ComputePipeline,
     combine: wgpu::ComputePipeline,
+    combine_t: wgpu::ComputePipeline,
+    rope_t: wgpu::ComputePipeline,
+    attention_t: wgpu::ComputePipeline,
+    copy_pos_t: wgpu::ComputePipeline,
     argmax: wgpu::ComputePipeline,
 }
 
@@ -293,6 +308,14 @@ fn gather_item_src(item: &str) -> String {
     ))
 }
 
+/// The chunk (S19-R108) main of the per-kind gather items: the item file, then `gather_item_t.wgsl`.
+fn gather_item_t_src(item: &str) -> String {
+    with_common(&format!(
+        "{item}\n{}",
+        include_str!("shaders/gather_item_t.wgsl")
+    ))
+}
+
 fn groups_1d(n: u32, per_group: u32) -> [u32; 3] {
     [n.div_ceil(per_group).max(1), 1, 1]
 }
@@ -331,11 +354,29 @@ impl<'g> Ops<'g> {
                 include_str!("shaders/rope_neox.wgsl"),
                 "main",
             ),
+            rope_t: pipeline(
+                gpu,
+                "rope_neox_t",
+                include_str!("shaders/rope_neox_t.wgsl"),
+                "main",
+            ),
             attention: pipeline(
                 gpu,
                 "attention_decode",
                 include_str!("shaders/attention_decode.wgsl"),
                 "main",
+            ),
+            attention_t: pipeline(
+                gpu,
+                "attention_decode_t",
+                include_str!("shaders/attention_decode_t.wgsl"),
+                "main",
+            ),
+            copy_pos_t: pipeline(
+                gpu,
+                "copy_pos_t",
+                include_str!("shaders/ewise.wgsl"),
+                "copy_pos_t",
             ),
             add: pipeline(gpu, "add", include_str!("shaders/ewise.wgsl"), "add"),
             silu_mul: pipeline(
@@ -380,7 +421,19 @@ impl<'g> Ops<'g> {
                 include_str!("shaders/bias_add.wgsl"),
                 "main",
             ),
+            bias_add_t: pipeline(
+                gpu,
+                "bias_add_t",
+                include_str!("shaders/bias_add.wgsl"),
+                "main_t",
+            ),
             gather: pipeline(gpu, "gather", include_str!("shaders/gather.wgsl"), "main"),
+            gather_t: pipeline(
+                gpu,
+                "gather_t",
+                include_str!("shaders/gather_t.wgsl"),
+                "main",
+            ),
             gather_q2_0: pipeline(
                 gpu,
                 "gather_q2_0",
@@ -429,6 +482,54 @@ impl<'g> Ops<'g> {
                 &gather_item_src(include_str!("shaders/gq_iq4_xs.wgsl")),
                 "main",
             ),
+            gather_t_q2_0: pipeline(
+                gpu,
+                "gather_t_q2_0",
+                &gather_item_t_src(include_str!("shaders/gq_q2_0.wgsl")),
+                "main",
+            ),
+            gather_t_iq4_nl: pipeline(
+                gpu,
+                "gather_t_iq4_nl",
+                &gather_item_t_src(include_str!("shaders/gq_iq4_nl.wgsl")),
+                "main",
+            ),
+            gather_t_iq2_s: pipeline(
+                gpu,
+                "gather_t_iq2_s",
+                &gather_item_t_src(include_str!("shaders/gq_iq2_s.wgsl")),
+                "main",
+            ),
+            gather_t_iq2_xxs: pipeline(
+                gpu,
+                "gather_t_iq2_xxs",
+                &gather_item_t_src(include_str!("shaders/gq_iq2_xxs.wgsl")),
+                "main",
+            ),
+            gather_t_iq3_xxs: pipeline(
+                gpu,
+                "gather_t_iq3_xxs",
+                &gather_item_t_src(include_str!("shaders/gq_iq3_xxs.wgsl")),
+                "main",
+            ),
+            gather_t_iq3_s: pipeline(
+                gpu,
+                "gather_t_iq3_s",
+                &gather_item_t_src(include_str!("shaders/gq_iq3_s.wgsl")),
+                "main",
+            ),
+            gather_t_iq1_m: pipeline(
+                gpu,
+                "gather_t_iq1_m",
+                &gather_item_t_src(include_str!("shaders/gq_iq1_m.wgsl")),
+                "main",
+            ),
+            gather_t_iq4_xs: pipeline(
+                gpu,
+                "gather_t_iq4_xs",
+                &gather_item_t_src(include_str!("shaders/gq_iq4_xs.wgsl")),
+                "main",
+            ),
             round_act: pipeline(
                 gpu,
                 "round_act",
@@ -437,6 +538,7 @@ impl<'g> Ops<'g> {
             ),
             argmax: pipeline(gpu, "argmax", include_str!("shaders/argmax.wgsl"), "main"),
             route: pipeline(gpu, "route", include_str!("shaders/route.wgsl"), "main"),
+            route_t: pipeline(gpu, "route_t", include_str!("shaders/route_t.wgsl"), "main"),
             expert: pipeline(
                 gpu,
                 "matvec_expert_q8",
@@ -459,6 +561,12 @@ impl<'g> Ops<'g> {
                 gpu,
                 "moe_combine",
                 include_str!("shaders/moe_combine.wgsl"),
+                "main",
+            ),
+            combine_t: pipeline(
+                gpu,
+                "moe_combine_t",
+                include_str!("shaders/moe_combine_t.wgsl"),
                 "main",
             ),
         }
@@ -584,6 +692,240 @@ impl<'g> Ops<'g> {
         Step::new(self.gpu, pipe, &b, groups_1d(e, 64))
     }
 
+    /// Chunk embedding gather (S19-R108): as [`Ops::gather`] for `t` tokens whose ids are `tok[0..t]`, writing
+    /// `out[ti * e ..]` per token (`tok` is a `t`-word buffer). Grid `(e / 64, t, 1)`. Each token's row is computed by
+    /// the same per-element arithmetic as the one-token gather (bit-identical).
+    #[must_use]
+    pub fn gather_t(
+        &self,
+        table: &wgpu::Buffer,
+        kind: EmbedKind,
+        tok: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        e: u32,
+        t: u32,
+    ) -> Step {
+        let p = self
+            .gpu
+            .uniform(&[e, kind.code(), kind.row_bytes(e as usize) as u32, t]);
+        let pipe = match kind {
+            EmbedKind::F32
+            | EmbedKind::F16
+            | EmbedKind::Bf16
+            | EmbedKind::Q8_0
+            | EmbedKind::Q4K
+            | EmbedKind::Q5K
+            | EmbedKind::Q6K => &self.gather_t,
+            EmbedKind::Q2_0 => &self.gather_t_q2_0,
+            EmbedKind::Iq4Nl => &self.gather_t_iq4_nl,
+            EmbedKind::Iq2S => &self.gather_t_iq2_s,
+            EmbedKind::Iq2Xxs => &self.gather_t_iq2_xxs,
+            EmbedKind::Iq3Xxs => &self.gather_t_iq3_xxs,
+            EmbedKind::Iq3S => &self.gather_t_iq3_s,
+            EmbedKind::Iq1M => &self.gather_t_iq1_m,
+            EmbedKind::Iq4Xs => &self.gather_t_iq4_xs,
+        };
+        let mut b: Vec<(u32, &wgpu::Buffer)> = vec![(0, table), (1, tok), (2, out), (3, &p)];
+        for &(binding, t) in kind.gather_tables() {
+            b.push((binding, self.ktables.get(t)));
+        }
+        Step::new(self.gpu, pipe, &b, [e.div_ceil(64).max(1), t.max(1), 1])
+    }
+
+    /// Chunk NEOX/NORM rope (S19-R108): as [`Ops::rope_style`] for `t` tokens at `run.pos0..`. `cs` is the chunk's
+    /// angle tables `[t][hd]` (token `ti`'s at `ti * hd`); the source rows are token-major (`[t][rows][hd]`). With
+    /// `stride == 0` the destination is the token's own chunk scratch row block (`[t][rows][hd]`); otherwise it is the
+    /// KV cache, cell `run.pos0 + ti` (`stride = n_kv * hd`).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_style_t(
+        &self,
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+        cs: &wgpu::Buffer,
+        dims: [u32; 3],
+        style: RopeStyle,
+        run: &wgpu::Buffer,
+        t: u32,
+    ) -> Step {
+        let [rows, hd, stride] = dims;
+        let p = self.gpu.uniform(&[
+            rows,
+            hd,
+            stride,
+            u32::from(style == RopeStyle::Norm),
+            t.max(1),
+            0,
+            0,
+            0,
+        ]);
+        Step::new(
+            self.gpu,
+            &self.rope_t,
+            &[(0, src), (1, cs), (2, dst), (3, &p), (4, run)],
+            groups_1d(t.max(1) * rows * hd / 2, 64),
+        )
+    }
+
+    /// Chunk GQA attention (S19-R108): as [`Ops::attention`] for `t` tokens, one workgroup per (token, head): grid
+    /// `(t, n_head, 1)`. The chunk's queries and outputs are `[t][n_head][hd]`, the score scratch `[t][n_head][max_ctx]`
+    /// and the token `wg.x` attends the shared KV cache's cells `0..run.pos0 + token + 1`.
+    #[must_use]
+    pub fn attention_t(
+        &self,
+        bufs: &AttnBuffers,
+        dims: AttnDims,
+        run: &wgpu::Buffer,
+        t: u32,
+    ) -> Step {
+        let scale = 1.0 / (dims.hd as f32).sqrt();
+        let p = self.gpu.uniform(&[
+            dims.n_head,
+            dims.n_kv,
+            dims.hd,
+            dims.max_ctx,
+            scale.to_bits(),
+            t.max(1),
+            0,
+            0,
+        ]);
+        Step::new(
+            self.gpu,
+            &self.attention_t,
+            &[
+                (0, bufs.q),
+                (1, bufs.kc),
+                (2, bufs.vc),
+                (3, bufs.sc),
+                (4, bufs.out),
+                (5, &p),
+                (6, run),
+            ],
+            [t.max(1), dims.n_head, 1],
+        )
+    }
+
+    /// Chunk V append (S19-R108): as [`Ops::copy_pos`] for `t` tokens. `a` is the chunk's `[t][row]` values; value `j`
+    /// of token `ti` goes to `o[(run.pos0 + ti) * row + j]`. Grid `1D(t * row)`.
+    #[must_use]
+    pub fn copy_pos_t(
+        &self,
+        a: &wgpu::Buffer,
+        o: &wgpu::Buffer,
+        row: u32,
+        run: &wgpu::Buffer,
+        t: u32,
+    ) -> Step {
+        let n = t.max(1) * row;
+        let p = self.gpu.uniform(&[n, 0, row, 0]);
+        Step::new(
+            self.gpu,
+            &self.copy_pos_t,
+            &[(0, a), (2, o), (3, &p), (4, run)],
+            groups_1d(n, 64),
+        )
+    }
+
+    /// Chunk router decision (S19-R108): as [`Ops::route`] for `t` tokens, one workgroup per token (grid `(t, 1, 1)`).
+    /// The chunk's logits and probabilities are `[t][n]`, the ids and weights `[t][k]`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_t(
+        &self,
+        lg: &wgpu::Buffer,
+        probs: &wgpu::Buffer,
+        ids: &wgpu::Buffer,
+        wts: &wgpu::Buffer,
+        n: u32,
+        k: u32,
+        norm: bool,
+        t: u32,
+    ) -> Step {
+        let p = self.gpu.uniform(&[n, k, u32::from(norm), t.max(1)]);
+        Step::new(
+            self.gpu,
+            &self.route_t,
+            &[(0, lg), (1, probs), (2, ids), (3, wts), (4, &p)],
+            [t.max(1), 1, 1],
+        )
+    }
+
+    /// Chunk combine (S19-R108): as [`Ops::combine`] for `t` tokens. `x1`, `sh` and `out` are `[t][n]`, `down` is
+    /// `[t][k][n]`, `wts` is `[t][k]` and `sg` is `[t]` (read only when `shared`). Grid `(n / 64, t, 1)`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn combine_t(
+        &self,
+        x1: &wgpu::Buffer,
+        down: &wgpu::Buffer,
+        wts: &wgpu::Buffer,
+        sh: &wgpu::Buffer,
+        sg: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        n: u32,
+        k: u32,
+        shared: bool,
+        residual: bool,
+        t: u32,
+    ) -> Step {
+        let p = self.gpu.uniform(&[
+            n,
+            k,
+            u32::from(shared),
+            u32::from(residual),
+            t.max(1),
+            0,
+            0,
+            0,
+        ]);
+        Step::new(
+            self.gpu,
+            &self.combine_t,
+            &[
+                (0, x1),
+                (1, down),
+                (2, wts),
+                (3, sh),
+                (4, sg),
+                (5, out),
+                (6, &p),
+            ],
+            [n.div_ceil(64).max(1), t.max(1), 1],
+        )
+    }
+
+    /// The chunk without a residual, as [`Ops::moe_sum`] is to [`Ops::combine`] (S19-R092, R108).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_sum_t(
+        &self,
+        down: &wgpu::Buffer,
+        wts: &wgpu::Buffer,
+        sh: &wgpu::Buffer,
+        sg: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        n: u32,
+        k: u32,
+        shared: bool,
+        t: u32,
+    ) -> Step {
+        // binding 0 (x1) is declared by the shader; with residual = 0 it is never read, so `down` stands in for it
+        self.combine_t(down, down, wts, sh, sg, out, n, k, shared, false, t)
+    }
+
+    /// A per-run position uniform (S19-R108): the chunk graph is built once and this buffer is written before each
+    /// submission with the sub-chunk's first position ([`Ops::set_run_pos`]); the position-bound chunk kernels
+    /// ([`Ops::rope_style_t`], [`Ops::attention_t`], [`Ops::copy_pos_t`]) bind it.
+    #[must_use]
+    pub fn run_pos(&self, pos0: u32) -> wgpu::Buffer {
+        self.gpu.uniform(&[pos0, 0, 0, 0])
+    }
+
+    /// Writes `pos0` into a buffer from [`Ops::run_pos`].
+    pub fn set_run_pos(&self, run: &wgpu::Buffer, pos0: u32) {
+        self.gpu.write(run, &pos0.to_le_bytes());
+    }
+
     /// Activation rounding of an F16 (`bf16 = false`) or BF16 matrix's input, `y = round(x)` for `n` values (S19-R048).
     #[must_use]
     pub fn round_act(&self, x: &wgpu::Buffer, y: &wgpu::Buffer, n: u32, bf16: bool) -> Step {
@@ -625,6 +967,20 @@ impl<'g> Ops<'g> {
         Step::new(
             self.gpu,
             &self.bias_add,
+            &[(0, b), (1, x), (2, &p)],
+            groups_1d(n, 64),
+        )
+    }
+
+    /// Chunk in-place bias add (S19-R108): as [`Ops::bias_add`] over `t` token rows of `row` values each, the bias
+    /// repeating per token (`x[i] += b[i % row]`, `i < t * row`).
+    #[must_use]
+    pub fn bias_add_t(&self, b: &wgpu::Buffer, x: &wgpu::Buffer, row: u32, t: u32) -> Step {
+        let n = t.max(1) * row;
+        let p = self.gpu.uniform(&[n, row.max(1), 0, 0]);
+        Step::new(
+            self.gpu,
+            &self.bias_add_t,
             &[(0, b), (1, x), (2, &p)],
             groups_1d(n, 64),
         )

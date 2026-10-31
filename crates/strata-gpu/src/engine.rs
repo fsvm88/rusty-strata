@@ -231,6 +231,16 @@ pub struct GpuEngine {
 }
 
 impl GpuEngine {
+    /// Builds the chunk (tiled prefill) graph (S19-R108) with a capacity of `t` tokens: [`GpuEngine::step_logits`]
+    /// keeps the per-token path; the chunk graph serves callers that prefill chunks through [`load_on`]'s stack.
+    ///
+    /// # Errors
+    /// As [`Stack::build_chunk`].
+    pub fn build_chunk(&mut self, t: usize) -> Result<(), GpuError> {
+        let ops = Ops::new(&self.gpu);
+        self.stack.build_chunk(&ops, t)
+    }
+
     /// Opens a GGUF file of a supported family on the first adapter and loads it (S19-R053).
     ///
     /// # Errors
@@ -923,6 +933,32 @@ impl<'a> HybridEngine<'a> {
     #[must_use]
     pub fn layers(&self) -> usize {
         self.n
+    }
+
+    /// The chunk (tiled prefill) capacity of the device prefix (S19-R108); `None` without a device or before
+    /// [`HybridEngine::build_chunk`].
+    #[must_use]
+    pub fn chunk_capacity(&self) -> Option<usize> {
+        self.device.as_ref().and_then(Stack::chunk_capacity)
+    }
+
+    /// Builds the chunk (tiled prefill) graph (S19-R108) on the device prefix, with a capacity of `t` tokens
+    /// (`1..=KQ_MAX_T`): [`HybridEngine::prefill_prefix`] then runs full `t`-token sub-chunks through the tiled kernels
+    /// (every weight block read once per sub-chunk) and keeps the S19-R106 staged path for the remainder. Without a
+    /// device (`K = 0`, or after a device loss) it does nothing. The build failure is returned so a caller can ignore
+    /// it and keep the staged path.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a capacity outside `1..=KQ_MAX_T`; [`GpuError::Unsupported`] for a traced stack; the
+    /// allocation errors of the chunk graph.
+    pub fn build_chunk(&mut self, gpu: &Gpu, t: usize) -> Result<(), GpuError> {
+        match self.device.as_mut() {
+            Some(dev) => {
+                let ops = Ops::new(gpu);
+                dev.build_chunk(&ops, t)
+            }
+            None => Ok(()),
+        }
     }
 
     /// Layers on the device (`K`); `0` after a device loss (D10).

@@ -46,7 +46,12 @@ pub(crate) struct QuantPair {
 impl QuantPair {
     /// Buffers for `n` values in both types, and their total bytes.
     pub(crate) fn new(gpu: &Gpu, n: usize) -> Result<(Self, u64), GpuError> {
-        let n = n.max(4);
+        Self::new_mult(gpu, n, 1)
+    }
+
+    /// Buffers for `t` tokens of `n` values each (S19-R108): the quantiser's flat `[t][n]` layout.
+    pub(crate) fn new_mult(gpu: &Gpu, n: usize, t: usize) -> Result<(Self, u64), GpuError> {
+        let n = (n * t.max(1)).max(4);
         let (q8_d, qk_d) = (n.div_ceil(32) * 4, n.div_ceil(256) * 4);
         let q8 = gpu.buffer(n as u64, USAGE)?;
         let q8_d = gpu.buffer(q8_d as u64, USAGE)?;
@@ -160,10 +165,21 @@ impl Scratch {
     /// # Errors
     /// The errors of [`Gpu::buffer`] (a size over the device limit, or a validation error).
     pub fn new(gpu: &Gpu, d: ScratchDims) -> Result<Self, GpuError> {
+        Self::new_mult(gpu, d, 1)
+    }
+
+    /// Allocates a chunk arena for `d` with `t` tokens (S19-R108): every per-token buffer holds `t` tokens' values
+    /// (the chunk layout `[t][n]`); the token uniform (`tok`) stays one word (the chunk kernels take their positions
+    /// from their own uniforms). `t = 1` is [`Scratch::new`].
+    ///
+    /// # Errors
+    /// As [`Scratch::new`].
+    pub fn new_mult(gpu: &Gpu, d: ScratchDims, t: usize) -> Result<Self, GpuError> {
+        let t = t.max(1);
         let mut bytes = 0u64;
         let mut buf = |n: usize| -> Result<wgpu::Buffer, GpuError> {
-            let b = gpu.buffer((n.max(1) * 4) as u64, USAGE)?;
-            bytes += (n.max(1) * 4) as u64;
+            let b = gpu.buffer((t * n.max(1) * 4) as u64, USAGE)?;
+            bytes += (t * n.max(1) * 4) as u64;
             Ok(b)
         };
         let x1 = buf(d.e)?;
@@ -194,7 +210,7 @@ impl Scratch {
         let tok = gpu.uniform(&[0, 1, 0, 0]);
         bytes += 16;
         let mut pair = |n: usize| -> Result<QuantPair, GpuError> {
-            let (p, b) = QuantPair::new(gpu, n)?;
+            let (p, b) = QuantPair::new_mult(gpu, n, t)?;
             bytes += b;
             Ok(p)
         };
@@ -245,6 +261,13 @@ impl Scratch {
     /// any device buffer exists). A unit test checks it against a real arena.
     #[must_use]
     pub fn planned_bytes(d: ScratchDims) -> u64 {
+        Self::planned_bytes_mult(d, 1)
+    }
+
+    /// The bytes [`Scratch::new_mult`] allocates for `d` with `t` tokens (S19-R108).
+    #[must_use]
+    pub fn planned_bytes_mult(d: ScratchDims, t: usize) -> u64 {
+        let t = t.max(1) as u64;
         let f32s = [
             d.e,
             d.e,
@@ -272,11 +295,11 @@ impl Scratch {
             d.hd,
             d.e,
         ];
-        let mut b: u64 = f32s.iter().map(|&n| (n.max(1) * 4) as u64).sum();
+        let mut b: u64 = t * f32s.iter().map(|&n| (n.max(1) * 4) as u64).sum::<u64>();
         b += 16;
         for n in [d.e, d.qdim, d.e, d.ffn, d.m, d.e] {
-            let n = n.max(4);
-            b += (2 * n + n.div_ceil(32) * 4 + n.div_ceil(256) * 4) as u64;
+            let n = (n as u64 * t).max(4);
+            b += 2 * n + n.div_ceil(32) * 4 + n.div_ceil(256) * 4;
         }
         b
     }

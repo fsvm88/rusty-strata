@@ -5,7 +5,7 @@
 
 use strata_engine::linear::Matrix;
 
-use crate::attn::{AttnDevice, KvCache, bias_buffer, push_attention};
+use crate::attn::{AttnDevice, KvCache, bias_buffer, push_attention, push_attention_chunk};
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Timer};
 use crate::kquant::{LayerKinds, WeightKind};
@@ -386,6 +386,66 @@ impl DenseDev {
             f as u32,
         ));
         g.push(ops.add(&sc.x1, &sc.ffn_o, &self.x_out, e as u32));
+    }
+
+    /// Appends this layer's chunk dispatches (S19-R108) for `t` tokens at `run.pos0`: the attention half via
+    /// [`push_attention_chunk`], then the dense FFN with the projections tiled over the chunk. `x_in` and `x_out` are
+    /// the chunk's `[t][n_embd]` residuals. The per-token arithmetic is [`DenseDev::push`]'s.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] from the tiled matvecs when `t` is outside `1..=KQ_MAX_T`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_chunk(
+        &self,
+        ops: &Ops,
+        g: &mut Graph,
+        sc: &Scratch,
+        x_in: &wgpu::Buffer,
+        x_out: &wgpu::Buffer,
+        run: &wgpu::Buffer,
+        t: usize,
+    ) -> Result<(), GpuError> {
+        let s = &self.shape;
+        let (e, f, k) = (s.n_embd, s.ffn, self.kinds);
+        let t32 = t as u32;
+        push_attention_chunk(ops, g, s, &self.attn, sc, x_in, &self.cache, run, t)?;
+        g.push(ops.rmsnorm(&sc.x1, &self.ffn_norm, &sc.h2, e as u32, t32, s.eps));
+        sc.quantise(
+            ops,
+            g,
+            Input::H2,
+            &[k.gate.act(), k.up.act()],
+            &sc.h2,
+            t * e,
+        );
+        let (qa_g, da_g) = sc.quant(Input::H2, k.gate.act());
+        let (qa_u, da_u) = sc.quant(Input::H2, k.up.act());
+        g.push(ops.matvec_kind_t(
+            k.gate,
+            &self.wgate,
+            qa_g,
+            da_g,
+            &sc.gate,
+            f as u32,
+            e as u32,
+            t32,
+        )?);
+        g.push(ops.matvec_kind_t(k.up, &self.wup, qa_u, da_u, &sc.up, f as u32, e as u32, t32)?);
+        g.push(ops.silu_mul(&sc.gate, &sc.up, &sc.act, (t * f) as u32));
+        sc.quantise(ops, g, Input::Act, &[k.down.act()], &sc.act, t * f);
+        let (qa_d, da_d) = sc.quant(Input::Act, k.down.act());
+        g.push(ops.matvec_kind_t(
+            k.down,
+            &self.wdown,
+            qa_d,
+            da_d,
+            &sc.ffn_o,
+            e as u32,
+            f as u32,
+            t32,
+        )?);
+        g.push(ops.add(&sc.x1, &sc.ffn_o, x_out, (t * e) as u32));
+        Ok(())
     }
 }
 

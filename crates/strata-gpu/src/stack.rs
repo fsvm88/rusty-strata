@@ -6,7 +6,7 @@
 use crate::attn::KvCache;
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Copy, Graph, Timer};
-use crate::kquant::{ActKind, WeightKind};
+use crate::kquant::{ActKind, KQ_MAX_T, WeightKind};
 use crate::layer::{DenseDev, LayerShape, LayerWeights, check_len, check_matrix, write_token};
 use crate::moe_layer::{MoeDev, MoeLayerWeights, MoeShape};
 use crate::ops::{EmbedKind, Ops, rope_table};
@@ -79,6 +79,7 @@ pub struct Embedding<'a> {
 /// The device side of [`Embedding`]: the table, the token id buffer the host writes each step, and the vocabulary.
 struct EmbedDev {
     table: wgpu::Buffer,
+    kind: EmbedKind,
     tok: wgpu::Buffer,
     vocab: usize,
     table_bytes: u64,
@@ -269,9 +270,26 @@ impl Dev {
     }
 }
 
+/// The chunk (tiled prefill) graph of a stack (S19-R108): a fixed capacity of `t` tokens, the chunk arena, the
+/// per-run buffers (the first position, the rope tables and the token ids) and the graph (the embedding gather and
+/// every layer's chunk dispatches).
+struct Chunk {
+    t: usize,
+    /// The chunk arena; the graph's bind groups keep its buffers alive (this handle is for the byte count).
+    arena: Scratch,
+    graph: Graph,
+    run: wgpu::Buffer,
+    cs: wgpu::Buffer,
+    tok: wgpu::Buffer,
+    x_last: wgpu::Buffer,
+    /// Device bytes this graph added beyond its arena (the residual chain, the per-run buffers).
+    extra: u64,
+}
+
 /// A device-resident stack of layers with its head (S19-R041..R043).
 pub struct Stack {
     layers: Vec<(Dev, LayerShape, usize)>,
+    dims: ScratchDims,
     scratch: Scratch,
     graph: Graph,
     timer: Option<Timer>,
@@ -292,6 +310,8 @@ pub struct Stack {
     max_ctx: usize,
     last_timed: Option<f64>,
     embed: Option<EmbedDev>,
+    /// The chunk (tiled prefill) graph of S19-R108, built by [`Stack::build_chunk`].
+    chunk: Option<Chunk>,
 }
 
 impl Stack {
@@ -455,6 +475,7 @@ impl Stack {
                     g.push(ops.gather(&table, em.kind, &tok, &x_in, e as u32));
                     Some(EmbedDev {
                         table,
+                        kind: em.kind,
                         tok,
                         vocab: em.vocab,
                         table_bytes: em.table.len() as u64,
@@ -612,6 +633,7 @@ impl Stack {
             let timer = Timer::new(gpu);
             Ok(Self {
                 layers: devs,
+                dims,
                 scratch,
                 graph: g,
                 timer,
@@ -629,6 +651,7 @@ impl Stack {
                 max_ctx: first.max_ctx,
                 last_timed: None,
                 embed: embed_dev,
+                chunk: None,
             })
         })
     }
@@ -697,7 +720,8 @@ impl Stack {
         StackMemory {
             weights: self.weight_bytes,
             kv: self.kv_bytes(),
-            arena: self.scratch.bytes(),
+            arena: self.scratch.bytes()
+                + self.chunk.as_ref().map_or(0, |c| c.arena.bytes() + c.extra),
             per_layer: per_layer_outputs
                 + routes
                 + self.head.map_or(0, |(_, v)| (v * 4) as u64)
@@ -815,10 +839,11 @@ impl Stack {
         Ok(PrefixOut { hidden, routes })
     }
 
-    /// Feeds a chunk of tokens with **one submission** (S19-R106, device prefill): the same graph and the same
-    /// dispatch order as [`Stack::forward_token`] would run, once per token, with that token's uniforms (its id, its
-    /// position and its rope table) copied from a staging buffer *inside* the submission. Nothing is read back: a
-    /// caller that needs the last token's logits or residual calls `forward_token`/`forward_prefix` for it.
+    /// Feeds a chunk of tokens (S19-R106, and S19-R108 when the chunk graph is built): with the chunk graph, full
+    /// `t`-token sub-chunks run through the tiled kernels (the weight bytes read once per chunk) and the remainder (when
+    /// shorter than `t`) through the S19-R106 staged path; without it, the whole request is staged token by token.
+    /// Nothing is read back either way: a caller that needs the last token's logits or residual calls
+    /// `forward_token`/`forward_prefix` for it.
     ///
     /// Every token is checked before anything is written. A traced stack refuses (its taps are one token's).
     ///
@@ -827,12 +852,12 @@ impl Stack {
     /// chunk or an id outside the vocabulary; [`GpuError::ContextFull`] when the chunk does not fit (nothing is
     /// written); the device errors of the submission.
     pub fn prefill_tokens(&mut self, gpu: &Gpu, tokens: &[u32]) -> Result<(), GpuError> {
-        self.prefill_chunk(gpu, tokens, None)
+        self.prefill_checked(gpu, tokens, None)
     }
 
     /// As [`Stack::prefill_tokens`], for a prefix stack: returns the residual of every token's last layer
-    /// (`tokens.len() * n_embd` values, in feeding order), copied out during the chunk's single submission and read
-    /// once after it. The caller runs the rest of the model on the host, as the hybrid engine does (S19-R060).
+    /// (`tokens.len() * n_embd` values, in feeding order), copied out during the chunk's submissions and read once
+    /// after them. The caller runs the rest of the model on the host, as the hybrid engine does (S19-R060).
     ///
     /// # Errors
     /// As [`Stack::prefill_tokens`], plus [`GpuError::Unsupported`] on a stack with a head, and the readback errors.
@@ -843,14 +868,90 @@ impl Stack {
             ));
         }
         let e = self.n_embd;
-        let staging = gpu.staging(4 * (e * tokens.len()) as u64);
-        self.prefill_chunk(gpu, tokens, Some(&staging))?;
+        let staging = gpu.staging(4 * (e * tokens.len().max(1)) as u64);
+        self.prefill_checked(gpu, tokens, Some(&staging))?;
         gpu.map_read_f32(&staging, e * tokens.len())
     }
 
-    /// The shared body of the two chunked prefill entries: checks, staged uniforms, one encoder with a graph run per
-    /// token (and a copy of that token's residual into `out` when asked), one submission.
-    fn prefill_chunk(
+    /// Builds the chunk (tiled prefill) graph (S19-R108) with a capacity of `t` tokens (`1` to `KQ_MAX_T`): a chunk
+    /// arena, a chunk residual chain, the per-run buffers (the position, the rope tables and the token ids) and every
+    /// layer's chunk dispatches. [`Stack::prefill_tokens`] and [`Stack::prefill_prefix_host`] then run their requests in
+    /// sub-chunks of `t` through it (the tiled kernels read every weight block once per sub-chunk); a remainder shorter
+    /// than `t` keeps the S19-R106 staged path. A traced stack or one without a device embedding refuses.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a capacity outside `1..=KQ_MAX_T`; [`GpuError::Unsupported`] for a traced stack or one
+    /// without a device embedding; the allocation and validation errors of the graph's scope.
+    pub fn build_chunk(&mut self, ops: &Ops, t: usize) -> Result<(), GpuError> {
+        let gpu = ops.gpu();
+        gpu.scoped("Stack::build_chunk", || {
+            if t == 0 || t as u32 > KQ_MAX_T {
+                return Err(GpuError::Shape(format!(
+                    "a chunk capacity of {t} tokens is outside 1..={KQ_MAX_T}"
+                )));
+            }
+            if !self.traces.is_empty() {
+                return Err(GpuError::Unsupported(
+                    "a traced stack has no chunk graph (its taps are one token's)".into(),
+                ));
+            }
+            let Some(em) = &self.embed else {
+                return Err(GpuError::Unsupported(
+                    "the chunk path gathers on the device: build the stack with new_with_embedding"
+                        .into(),
+                ));
+            };
+            let e = self.n_embd;
+            let usage = wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST;
+            let scratch = Scratch::new_mult(gpu, self.dims, t)?;
+            let run = gpu.uniform(&[0, 0, 0, 0]);
+            // the rope tables live in the chunk arena (`Scratch::cs`, sized `t * head_dim` by the multiplier); this
+            // handle is the per-run write target
+            let cs = scratch.cs.clone();
+            let tok = gpu.buffer((t * 4) as u64, usage)?;
+            let from_embed = gpu.buffer((t * e * 4) as u64, usage)?;
+            let extra = (t * e * 4) as u64 * (self.layers.len() as u64 + 1) + (t * 4) as u64 + 16;
+            let mut graph = Graph::new();
+            graph.push(ops.gather_t(&em.table, em.kind, &tok, &from_embed, e as u32, t as u32));
+            let mut x_in = from_embed.clone();
+            let mut x_last = from_embed.clone();
+            for (dev, _, _) in &self.layers {
+                let x_out = gpu.buffer((t * e * 4) as u64, usage)?;
+                match dev {
+                    Dev::Dense(d) => {
+                        d.push_chunk(ops, &mut graph, &scratch, &x_in, &x_out, &run, t)?
+                    }
+                    Dev::Moe(d) => {
+                        d.push_chunk(ops, &mut graph, &scratch, &x_in, &x_out, &run, t)?
+                    }
+                }
+                x_in = x_out.clone();
+                x_last = x_out;
+            }
+            self.chunk = Some(Chunk {
+                t,
+                arena: scratch,
+                graph,
+                run,
+                cs,
+                tok,
+                x_last,
+                extra,
+            });
+            Ok(())
+        })
+    }
+
+    /// The chunk capacity, when the chunk graph is built (S19-R108).
+    #[must_use]
+    pub fn chunk_capacity(&self) -> Option<usize> {
+        self.chunk.as_ref().map(|c| c.t)
+    }
+
+    /// The shared body of the two chunked prefill entries: the checks, then [`Stack::prefill_run`].
+    fn prefill_checked(
         &mut self,
         gpu: &Gpu,
         tokens: &[u32],
@@ -885,6 +986,80 @@ impl Stack {
                 )));
             }
         }
+        self.prefill_run(gpu, tokens, out)
+    }
+
+    /// The body of the chunked prefill: full `t`-token sub-chunks through the chunk graph (S19-R108) when it is built,
+    /// the rest with the staged S19-R106 path; one submission per sub-chunk. The caller has validated the tokens.
+    fn prefill_run(
+        &mut self,
+        gpu: &Gpu,
+        tokens: &[u32],
+        out: Option<&wgpu::Buffer>,
+    ) -> Result<(), GpuError> {
+        let e = self.n_embd;
+        let mut done = 0usize;
+        while done < tokens.len() {
+            if let Some(ch) = self.chunk.as_ref()
+                && tokens.len() - done >= ch.t
+            {
+                let pos0 = (self.pos + done) as u32;
+                let (_, s0, _) = self
+                    .layers
+                    .first()
+                    .ok_or_else(|| GpuError::Shape("a stack needs at least one layer".into()))?;
+                let (hd, rope) = (s0.head_dim, s0.rope_base);
+                let tok_bytes: Vec<u8> = tokens[done..done + ch.t]
+                    .iter()
+                    .flat_map(|t| t.to_le_bytes())
+                    .collect();
+                let mut cs_bytes = Vec::with_capacity(4 * hd * ch.t);
+                for i in 0..ch.t {
+                    cs_bytes.extend(f32_bytes(&rope_table(hd, pos0 + i as u32, rope)));
+                }
+                gpu.write(&ch.tok, &tok_bytes);
+                gpu.write(&ch.cs, &cs_bytes);
+                gpu.write(&ch.run, &pos0.to_le_bytes());
+                let tail: Vec<Copy> = out
+                    .map(|s| {
+                        Copy::new(
+                            &ch.x_last,
+                            0,
+                            s,
+                            (done * e * 4) as u64,
+                            (ch.t * e * 4) as u64,
+                        )
+                    })
+                    .into_iter()
+                    .collect();
+                ch.graph.execute_copies(gpu, &tail)?;
+                done += ch.t;
+                continue;
+            }
+            self.prefill_staged(gpu, &tokens[done..], done, out)?;
+            done = tokens.len();
+        }
+        self.pos += tokens.len();
+        Ok(())
+    }
+
+    /// The S19-R106 staged path: one encoder with the one-token graph run once per token, the token's uniforms (its
+    /// id, its position and its rope table) copied from staging buffers inside the submission, and (when `out` is
+    /// given) the token's residual copied into it at `out_base + i * n_embd` f32. `done` is the token index of
+    /// `tokens[0]` within the caller's request (its position is `self.pos + done + i`).
+    fn prefill_staged(
+        &self,
+        gpu: &Gpu,
+        tokens: &[u32],
+        done: usize,
+        out: Option<&wgpu::Buffer>,
+    ) -> Result<(), GpuError> {
+        let Some(em) = &self.embed else {
+            return Err(GpuError::Unsupported(
+                "this stack takes host vectors: use forward, or build it with new_with_embedding"
+                    .into(),
+            ));
+        };
         let (_, s0, _) = self
             .layers
             .first()
@@ -901,7 +1076,7 @@ impl Stack {
         let mut tok_bytes = Vec::with_capacity(16 * n);
         let mut cs_bytes = Vec::with_capacity(4 * hd * n);
         for (i, &t) in tokens.iter().enumerate() {
-            let pos = (self.pos + i) as u32;
+            let pos = (self.pos + done + i) as u32;
             id_bytes.extend(t.to_le_bytes());
             tok_bytes.extend([pos, pos + 1, 0, 0].iter().flat_map(|w| w.to_le_bytes()));
             cs_bytes.extend(f32_bytes(&rope_table(hd, pos, rope)));
@@ -922,11 +1097,16 @@ impl Stack {
             enc.copy_buffer_to_buffer(&cs, i * cs_len, &self.scratch.cs, 0, cs_len);
             self.graph.record(&mut enc, None);
             if let Some(staging) = out {
-                enc.copy_buffer_to_buffer(&stream, 0, staging, i * 4 * e as u64, 4 * e as u64);
+                enc.copy_buffer_to_buffer(
+                    &stream,
+                    0,
+                    staging,
+                    (done * e * 4) as u64 + i * 4 * e as u64,
+                    4 * e as u64,
+                );
             }
         }
         gpu.submit(enc);
-        self.pos += n;
         Ok(())
     }
 

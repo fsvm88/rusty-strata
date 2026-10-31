@@ -45,6 +45,125 @@ fn setup() -> (GgufSet, Vec<u32>) {
 }
 
 // covers S19-R106
+// covers S19-R108
+#[test]
+fn a_tiled_prefill_matches_the_token_by_token_stream_bit_for_bit() {
+    let Some(gpu) = gpu_or_skip("a_tiled_prefill_matches_the_token_by_token_stream_bit_for_bit")
+    else {
+        return;
+    };
+    for (family, seed) in [
+        (Family::Qwen3Moe, 0x5D_0201u64),
+        (Family::Qwen2Moe, 0x5D_0202),
+        (Family::Mixtral, 0x5D_0203),
+    ] {
+        let cfg = Cfg {
+            n_layer: LAYERS,
+            ..Cfg::base(family, seed)
+        };
+        let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf");
+        let a: Vec<u32> = (1..=A_LEN as u32).collect();
+        for k in 0..=LAYERS {
+            for t in [2usize, 4, 8, 16] {
+                // the streaming engine: every token through `step_logits`
+                let mut streamed = load(&gpu, &set, k);
+                let mut streamed_logits = Vec::new();
+                for &token in &a {
+                    streamed_logits = streamed.step_logits(&gpu, token).expect("feed").1;
+                }
+                // the tiled engine: the chunk graph, then the prompt minus its last token in chunks of at most `t`
+                let mut chunked = load(&gpu, &set, k);
+                chunked.build_chunk(&gpu, t).expect("chunk graph");
+                assert_eq!(
+                    chunked.chunk_capacity().is_some(),
+                    k > 0,
+                    "{family:?} K={k}: the chunk graph is built only with a device"
+                );
+                chunked
+                    .prefill_prefix(&gpu, &a[..A_LEN - 1])
+                    .expect("tiled prefill");
+                assert_eq!(
+                    chunked.positions(),
+                    A_LEN - 1,
+                    "{family:?} K={k} t={t}: the chunk advanced the position"
+                );
+                assert_eq!(
+                    chunked.history(),
+                    &a[..A_LEN - 1],
+                    "{family:?} K={k} t={t}: the chunk is in the history"
+                );
+                let logits = chunked
+                    .step_logits(&gpu, a[A_LEN - 1])
+                    .expect("last token")
+                    .1;
+                assert_eq!(
+                    bits(&logits),
+                    bits(&streamed_logits),
+                    "{family:?} K={k} t={t}: the tiled state differs from the streamed one"
+                );
+                // the whole state, as the slot file of the engine: the device KV, the tail's KV, the position and the logits
+                let want = streamed
+                    .slot_bytes(&gpu, &streamed_logits)
+                    .expect("streamed slot");
+                let got = chunked.slot_bytes(&gpu, &logits).expect("chunked slot");
+                assert_eq!(
+                    got, want,
+                    "{family:?} K={k} t={t}: the saved sessions differ"
+                );
+            }
+            println!(
+                "{family:?} K={k}: tiled prefill bit-equal to the streamed one at t in {{2, 4, 8, 16}}"
+            );
+        }
+    }
+}
+
+// covers S19-R108
+#[test]
+fn the_chunk_capacity_is_checked_and_a_second_chunk_continues_the_sequence() {
+    let Some(gpu) =
+        gpu_or_skip("the_chunk_capacity_is_checked_and_a_second_chunk_continues_the_sequence")
+    else {
+        return;
+    };
+    let (set, a) = setup();
+    for k in 0..=LAYERS {
+        let mut eng = load(&gpu, &set, k);
+        // the capacity is validated (nothing is built); without a device the call is a no-op
+        for bad in [0usize, strata_gpu::KQ_MAX_T as usize + 1] {
+            match (k, eng.build_chunk(&gpu, bad)) {
+                (0, Ok(())) => {}
+                (_, Err(GpuError::Shape(m))) => assert!(m.contains("chunk capacity"), "{m}"),
+                other => panic!("K={k}: expected a shape error for {bad}, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            eng.chunk_capacity(),
+            None,
+            "K={k}: capacity after refused builds"
+        );
+        // a good capacity is built; a second call replaces it (same capacity)
+        eng.build_chunk(&gpu, 4).expect("chunk graph");
+        eng.build_chunk(&gpu, 4).expect("chunk graph again");
+        assert_eq!(eng.chunk_capacity(), (k > 0).then_some(4), "K={k}");
+        // two full chunks and a remainder (the S19-R106 staged path) in one call
+        eng.prefill_prefix(&gpu, &a[..11]).expect("chunks");
+        // and a second call on top of them: the chunk graph runs at the continuing positions
+        eng.prefill_prefix(&gpu, &a[11..]).expect("the rest");
+        assert_eq!(eng.positions(), A_LEN, "K={k}: the position");
+        assert_eq!(eng.history(), &a, "K={k}: the history");
+        let mut control = load(&gpu, &set, k);
+        for &t in &a {
+            control.step_logits(&gpu, t).expect("control");
+        }
+        // one more token on both: the chunked sequence continues exactly like the streamed one
+        let got = eng.step_logits(&gpu, a[2]).expect("step").1;
+        let want = control.step_logits(&gpu, a[2]).expect("control step").1;
+        assert_eq!(bits(&got), bits(&want), "K={k}: the sequence diverged");
+    }
+}
+
+// covers S19-R106
 #[test]
 fn a_chunked_prefill_matches_the_token_by_token_stream_bit_for_bit() {
     let Some(gpu) = gpu_or_skip("a_chunked_prefill_matches_the_token_by_token_stream_bit_for_bit")
