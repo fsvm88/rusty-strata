@@ -334,6 +334,8 @@ pub(crate) struct Prepared {
     pub(crate) force: Option<String>,
     pub(crate) max_new: usize,
     pub(crate) req: ChatRequest,
+    /// Resolved `strata_prefix` (spec S10-R011): the prompt length to pin, or `None`.
+    pub(crate) pin: Option<usize>,
     /// Filled in by the engine while it reads the prompt.
     pub(crate) prefill: Arc<crate::engine::Prefill>,
 }
@@ -421,6 +423,19 @@ pub(crate) fn prepare_request(
         text.push_str(f);
     }
     let ids = encode_prompt(tok, &text, &plain).map_err(|e| ApiError::invalid(e.to_string()))?;
+    // the request's shared-prefix hint (spec S10-R011): resolved against this render, before the budget checks
+    let pin = match &req.prefix {
+        Some(spec) => resolve_prefix(
+            tok,
+            engine.chat_template(),
+            &ctx,
+            messages.as_array().map_or(&[], Vec::as_slice),
+            &tools,
+            spec,
+            &ids,
+        )?,
+        None => None,
+    };
     req.messages = messages.as_array().cloned().unwrap_or_default();
     req.tools = tools.and_then(|t| t.as_array().cloned());
     let ctx_len = engine.max_context();
@@ -449,8 +464,93 @@ pub(crate) fn prepare_request(
         force: req.force.clone(),
         max_new,
         req,
+        pin,
         prefill: Arc::default(),
     })
+}
+
+/// Resolves a request's `strata_prefix` against the rendered prompt (spec S10-R011, upstream `Service.resolve_prefix`).
+///
+/// `{"tokens": N}` is taken as is. `{"messages": K}` and `{"message": I, "chars": N}` render that head of the
+/// conversation (`add_generation_prompt` false; for `chars`, with the [`prompt_cache::PREFIX_END`] marker so the head
+/// is cut exactly where the characters do) and take the longest common prefix with the prompt's own ids, so the
+/// tokenizer's merges across the boundary are included. Returns the length to pin, or `None` when the prefix is
+/// unusable (it leaves no last message, the message has fewer characters, or no suffix would be left): the request is
+/// never refused for that, only logged.
+///
+/// # Errors
+/// [`ApiError`] (400) for a malformed `strata_prefix` (upstream raises the same way).
+fn resolve_prefix(
+    tok: &Tokenizer,
+    template: &strata_template::ChatTemplate,
+    ctx: &Value,
+    messages: &[Value],
+    tools: &Option<Value>,
+    spec: &Value,
+    ids: &[u32],
+) -> Result<Option<usize>, ApiError> {
+    use crate::prompt_cache::PrefixSpec;
+    let unusable = |what: String| -> Option<usize> {
+        tracing::info!(target: "strata::request", "strata_prefix {what}: ignored, it leaves no usable prefix");
+        None
+    };
+    let spec = crate::prompt_cache::parse_prefix_spec(spec).map_err(ApiError::invalid)?;
+    let n = match spec {
+        PrefixSpec::Tokens(n) => n,
+        PrefixSpec::Messages(k) => {
+            if k >= messages.len() {
+                return Ok(unusable(format!("messages={k}")));
+            }
+            let head = render_head_ids(tok, template, ctx, &messages[..k], tools)?;
+            crate::prompt_cache::lcp(&head, ids)
+        }
+        PrefixSpec::MessageChars { message, chars } => {
+            let text = messages
+                .get(message)
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str);
+            let Some(text) = text else {
+                return Ok(unusable(format!("message={message}")));
+            };
+            if chars > text.chars().count() {
+                return Ok(unusable(format!("message={message},chars={chars}")));
+            }
+            let mut head_messages = messages[..=message].to_vec();
+            let cut: String = text.chars().take(chars).collect();
+            head_messages[message]["content"] =
+                json!(format!("{cut}{}", crate::prompt_cache::PREFIX_END));
+            let head = render_head_ids(tok, template, ctx, &head_messages, tools)?;
+            crate::prompt_cache::lcp(&head, ids)
+        }
+    };
+    if n < 1 || n >= ids.len().saturating_sub(1) {
+        return Ok(unusable(format!("tokens={n}")));
+    }
+    Ok(Some(n))
+}
+
+/// Renders the head of a conversation (`add_generation_prompt` false) and tokenizes it the way the prompt itself was
+/// tokenized, cutting at [`prompt_cache::PREFIX_END`] when the caller planted it.
+fn render_head_ids(
+    tok: &Tokenizer,
+    template: &strata_template::ChatTemplate,
+    ctx: &Value,
+    messages: &[Value],
+    tools: &Option<Value>,
+) -> Result<Vec<u32>, ApiError> {
+    let mut head = ctx.clone();
+    head["messages"] = json!(messages);
+    head["tools"] = tools.clone().unwrap_or(Value::Null);
+    head["add_generation_prompt"] = json!(false);
+    let rendered = template
+        .render(&head)
+        .map_err(|e| ApiError::invalid(e.to_string()))?;
+    let rendered = match rendered.find(crate::prompt_cache::PREFIX_END) {
+        Some(i) => rendered[..i].to_owned(),
+        None => rendered,
+    };
+    let (text, plain) = prompt::unmark(&rendered, &tok.special_literals());
+    encode_prompt(tok, &text, &plain).map_err(|e| ApiError::invalid(e.to_string()))
 }
 
 /// Counts a request as queued until it runs; dropping it unrun (client gone while waiting) un-counts it.
@@ -667,6 +767,8 @@ fn spawn_generation(
             sampling: p.req.sampling,
             progress: progress.clone(),
             prefill: p.prefill.clone(),
+            pin: p.pin,
+            checkpoint: p.req.checkpoint,
         };
         let mut calls = 0usize;
         let forced = p.force.is_some();

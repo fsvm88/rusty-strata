@@ -84,6 +84,8 @@ fn a_gguf_loads_and_generates_from_a_read_only_directory_leaving_it_unchanged() 
         },
         progress: Arc::new(AtomicU64::new(0)),
         prefill: Arc::new(Prefill::default()),
+        pin: None,
+        checkpoint: true,
     };
     let mut out = Vec::new();
     engine

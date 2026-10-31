@@ -1,6 +1,6 @@
 # S12b: Anthropic Messages (`POST /v1/messages`, `/v1/messages/count_tokens`)
 
-Status: **implemented for text, thinking and tool use**. Streamed `input_json_delta` pieces for a template-form call while it is written (S12d-R013, a call under `tool_call_recovery` still arrives as one delta). Not yet: images, server tools, prompt-cache hints.
+Status: **implemented for text, thinking and tool use**. Streamed `input_json_delta` pieces for a template-form call while it is written (S12d-R013, a call under `tool_call_recovery` still arrives as one delta). Not yet: images, server tools. The prompt-cache hints (`strata_checkpoint`, `strata_prefix`, S10-R011) are read.
 Sources: upstream `serve/server.py` `anthropic_events`, `anthropic_collect`, `_anthropic`, `_count_tokens`; `serve/frontend.py` `anthropic_to_messages`, `budget_effort`, `pin_billing_stamp`; test-ledger clusters 6, 10, 21, 22.
 
 - **S12b-R001 Non-stream response:** `{id:"msg_<24 hex>", type:"message", role:"assistant", model, content:[blocks], stop_reason, stop_sequence, usage:{input_tokens, output_tokens, cache_read_input_tokens}}`. Blocks: `{type:"thinking", thinking, signature:""}`, `{type:"text", text}`, `{type:"tool_use", id:"call_<24 hex>", name, input:{...}}`; the non-stream body is exactly the fold of the stream events.

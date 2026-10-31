@@ -91,6 +91,13 @@ pub struct GenRequest {
     pub progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Prompt-reading progress, for clients that ask to see it.
     pub prefill: std::sync::Arc<Prefill>,
+    /// Pin this many prompt tokens as a shared read-only prefix (spec S10-R011, the request's `strata_prefix`): the
+    /// snapshot at that length is never evicted while unpinned ones exist. `None` = no pin.
+    pub pin: Option<usize>,
+    /// Whether the request takes prompt-cache checkpoints (spec S10-R011): `strata_checkpoint: false` turns the
+    /// saving off for one call (a one-shot probe no later request will reuse). Reusing a cached prefix is still
+    /// allowed; only what this request leaves behind changes.
+    pub checkpoint: bool,
 }
 
 /// What a slot save or restore moved.

@@ -1589,6 +1589,8 @@ fn run_benchmark(path: &Path, max_tokens: usize) -> Result<Value, String> {
         sampling: params,
         progress: Default::default(),
         prefill: Default::default(),
+        pin: None,
+        checkpoint: true,
     };
     let cancel = AtomicBool::new(false);
     let start = Instant::now();

@@ -29,6 +29,8 @@ fn greedy(max_new: usize) -> GenRequest {
         },
         progress: Arc::new(AtomicU64::new(0)),
         prefill: Arc::new(Prefill::default()),
+        pin: None,
+        checkpoint: true,
     }
 }
 

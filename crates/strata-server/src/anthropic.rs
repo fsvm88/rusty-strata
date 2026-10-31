@@ -209,6 +209,7 @@ pub fn parse_messages_request(req: &Value) -> Result<ChatRequest, ApiError> {
         }
     };
     let force = crate::toolcall::forced_opening(obj.get("tool_choice"), tools.as_deref());
+    let (checkpoint, prefix) = crate::openai::cache_hints(req);
     Ok(ChatRequest {
         return_progress: false,
         format: None,
@@ -220,6 +221,8 @@ pub fn parse_messages_request(req: &Value) -> Result<ChatRequest, ApiError> {
         max_new,
         sampling: parse_sampling(req)?,
         stop: stop_strings(req).map_err(ApiError::invalid)?,
+        checkpoint,
+        prefix,
     })
 }
 

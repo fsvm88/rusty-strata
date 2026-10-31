@@ -597,6 +597,7 @@ pub fn parse_request(body: &Value) -> Result<(ChatRequest, Parsed), RespError> {
         .and_then(Value::as_array)
         .is_some_and(|a| a.iter().any(|v| v == "reasoning.encrypted_content"));
     let force = crate::toolcall::forced_opening(obj.get("tool_choice"), tools.as_deref());
+    let (checkpoint, prefix) = crate::openai::cache_hints(body);
     let chat = ChatRequest {
         return_progress: false,
         format,
@@ -608,6 +609,8 @@ pub fn parse_request(body: &Value) -> Result<(ChatRequest, Parsed), RespError> {
         max_new,
         sampling: parse_sampling(body)?,
         stop: vec![],
+        checkpoint,
+        prefix,
     };
     Ok((
         chat,

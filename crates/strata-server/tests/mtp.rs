@@ -58,6 +58,8 @@ fn run_text(e: &CpuEngine, ids: Vec<u32>, sampling: SamplerParams, max_new: usiz
         sampling,
         progress: Arc::new(AtomicU64::new(0)),
         prefill: Arc::new(Prefill::default()),
+        pin: None,
+        checkpoint: true,
     };
     let mut out = Vec::new();
     e.generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))
@@ -221,6 +223,8 @@ fn generate_reports_the_drafts_it_proposed_and_kept() {
         sampling: greedy(),
         progress: Arc::new(AtomicU64::new(0)),
         prefill: Arc::new(Prefill::default()),
+        pin: None,
+        checkpoint: true,
     };
     let with = open(&main, 3).with_mtp(&mtp).unwrap();
     let st = with

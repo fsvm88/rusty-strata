@@ -149,6 +149,8 @@ fn request(ids: Vec<u32>, max_new: usize, temperature: f32, seed: u64) -> GenReq
         },
         progress: Arc::new(AtomicU64::new(0)),
         prefill: Arc::new(Prefill::default()),
+        pin: None,
+        checkpoint: true,
     }
 }
 

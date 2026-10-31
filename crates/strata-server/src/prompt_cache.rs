@@ -3,12 +3,78 @@
 //! (`src/program/generate.cpp`; options `--prompt-cache-every`, `--prompt-cache-root`, `--prompt-cache-tail`,
 //! `STRATA_CACHE_MESSAGE_BOUNDARY`, `pin=N`).
 
+use serde_json::Value;
 use strata_engine::prefix_cache::Role;
 
 /// The smallest shared prefix worth a message-boundary checkpoint (upstream `message_boundary.hpp` default).
 pub const MESSAGE_MIN_PREFIX: usize = 8192;
 /// The longest tail that still counts as "a short final message" (upstream `message_boundary.hpp` default).
 pub const MESSAGE_MAX_TAIL: usize = 1024;
+
+/// Marks where a message's shared part ends in the rendered prompt (upstream `Service.PREFIX_END`): appended to the
+/// message text of a `{"message": I, "chars": N}` prefix so the head can be cut exactly there before tokenizing.
+pub const PREFIX_END: &str = "\u{1}strata-prefix-end\u{1}";
+
+/// The message the server answers for a malformed `strata_prefix` (upstream's `resolve_prefix` wording).
+const PREFIX_HINT: &str = "strata_prefix: {\"messages\": K} (the first K messages), \
+     {\"message\": I, \"chars\": N} (the first N characters of message I) or {\"tokens\": N}";
+
+/// One `strata_prefix` specification (spec S10-R011, upstream `resolve_prefix`): where the shared read-only prefix ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixSpec {
+    /// The first N prompt tokens.
+    Tokens(usize),
+    /// The first K messages.
+    Messages(usize),
+    /// The first N characters of message I's text.
+    MessageChars {
+        /// Message index (0 or more).
+        message: usize,
+        /// Characters of that message's text (1 or more).
+        chars: usize,
+    },
+}
+
+/// Parses a `strata_prefix` value (spec S10-R011): `{"messages": K}`, `{"message": I, "chars": N}` or `{"tokens": N}`.
+///
+/// # Errors
+/// The hint text for a wrong shape, or the offending field for a bad number; the server answers a 400 (upstream raises
+/// the same way). An unusable but well-formed specification is not an error: the caller drops it and logs.
+pub fn parse_prefix_spec(spec: &Value) -> Result<PrefixSpec, String> {
+    let obj = spec
+        .as_object()
+        .filter(|o| !o.is_empty())
+        .ok_or_else(|| PREFIX_HINT.to_owned())?;
+    let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    let shape_ok = (keys.len() == 1 && matches!(keys[0], "messages" | "tokens"))
+        || (keys.len() == 2 && keys.contains(&"message") && keys.contains(&"chars"));
+    if !shape_ok {
+        return Err(PREFIX_HINT.to_owned());
+    }
+    let number = |k: &str, min: u64| -> Result<usize, String> {
+        obj.get(k)
+            .and_then(Value::as_u64)
+            .filter(|n| *n >= min)
+            .map(|n| n as usize)
+            .ok_or_else(|| format!("strata_prefix.{k}: a whole number ({min} or more)"))
+    };
+    if keys.contains(&"messages") {
+        return Ok(PrefixSpec::Messages(number("messages", 1)?));
+    }
+    if keys.contains(&"tokens") {
+        return Ok(PrefixSpec::Tokens(number("tokens", 1)?));
+    }
+    Ok(PrefixSpec::MessageChars {
+        message: number("message", 0)?,
+        chars: number("chars", 1)?,
+    })
+}
+
+/// The length of the longest common prefix of two id sequences (upstream `resolve_prefix`'s `lcp`).
+#[must_use]
+pub fn lcp(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
 
 /// Port of `strata::program::message_checkpoint_boundary` (`include/strata/program/message_boundary.hpp`): the
 /// position of the turn boundary just before a short final message, or `None`.

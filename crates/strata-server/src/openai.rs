@@ -29,6 +29,20 @@ pub struct ChatRequest {
     pub return_progress: bool,
     /// JSON answer format to enforce by validation (spec S12e).
     pub format: Option<std::sync::Arc<crate::structured::Format>>,
+    /// Whether the request takes prompt-cache checkpoints (spec S10-R011); `strata_checkpoint: false` turns it off.
+    pub checkpoint: bool,
+    /// The raw `strata_prefix` field (spec S10-R011), resolved against the rendered prompt in `prepare_request`.
+    pub prefix: Option<Value>,
+}
+
+/// The prompt-cache request hints every dialect shares (spec S10-R011): only the JSON boolean `false` is the
+/// `strata_checkpoint` opt-out (upstream reads it the same way: `is False`), and a null or absent `strata_prefix` is no
+/// hint. A present `strata_prefix` of any other shape is resolved, and a malformed one answered as a 400, later.
+pub(crate) fn cache_hints(req: &Value) -> (bool, Option<Value>) {
+    (
+        req.get("strata_checkpoint") != Some(&Value::Bool(false)),
+        req.get("strata_prefix").filter(|v| !v.is_null()).cloned(),
+    )
 }
 
 /// Maps a client's reasoning effort spelling onto the template's kwargs (spec S12 pipeline step 2).
@@ -255,6 +269,7 @@ pub fn parse_chat_request(req: &Value) -> Result<ChatRequest, ApiError> {
             "structured response_format with tools/MCP is not supported",
         ));
     }
+    let (checkpoint, prefix) = cache_hints(req);
     Ok(ChatRequest {
         return_progress: obj.get("return_progress").and_then(Value::as_bool) == Some(true),
         format,
@@ -266,6 +281,8 @@ pub fn parse_chat_request(req: &Value) -> Result<ChatRequest, ApiError> {
         max_new,
         sampling,
         stop,
+        checkpoint,
+        prefix,
     })
 }
 

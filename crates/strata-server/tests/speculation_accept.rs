@@ -70,6 +70,8 @@ fn generate(path: &Path, accept: Option<DraftAccept>, sampling: SamplerParams) -
         sampling,
         progress: Arc::new(AtomicU64::new(0)),
         prefill: Arc::new(Prefill::default()),
+        pin: None,
+        checkpoint: true,
     };
     let mut out = Vec::new();
     e.generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))

@@ -656,6 +656,8 @@ fn generate(
         sampling: params,
         progress: Default::default(),
         prefill: Default::default(),
+        pin: None,
+        checkpoint: true,
     };
     let cancel = AtomicBool::new(false);
     let mut produced = 0usize;

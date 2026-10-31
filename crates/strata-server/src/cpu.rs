@@ -772,6 +772,9 @@ impl Engine for CpuEngine {
         self.last_reused.store(start, Ordering::Relaxed);
         req.prefill.start(req.ids.len(), start);
         let snapshot = |st: &AnyState, upto: usize, logits: Option<Vec<f32>>, role: Role| {
+            if !req.checkpoint {
+                return; // `strata_checkpoint: false`: this request leaves no checkpoint behind (spec S10-R011)
+            }
             cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -790,13 +793,37 @@ impl Engine for CpuEngine {
             .turn
             .and_then(|t| req.ids.iter().rposition(|&i| i == t))
             .filter(|&b| b > start);
+        // The request's pin (`strata_prefix`, upstream `pin=N`): a prefix shorter than the prompt, and only when the
+        // cache can hold the root, the pin and a rotating checkpoint (upstream: `--prompt-cache 3` or more) and this
+        // request may checkpoint at all. A pin inside the reused prefix pins the checkpoint already there.
+        let pin = req
+            .pin
+            .filter(|&p| p + 1 < req.ids.len())
+            .filter(|_| req.checkpoint)
+            .filter(|_| self.prompt_cache_entries >= 3);
+        if let Some(p) = req.pin
+            && pin.is_none()
+        {
+            tracing::info!(target: "strata::request", pin = p,
+                "strata_prefix pin ignored: it needs prompt-cache checkpoints and 3 or more snapshots");
+        }
+        if let Some(p) = pin.filter(|&p| p <= start) {
+            let found = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_pin(Some(p));
+            if !found {
+                tracing::info!(target: "strata::request", pin = p,
+                    "strata_prefix pin: the cache holds no checkpoint at that length");
+            }
+        }
         let cuts = self.prompt_cache.cuts(
             &req.ids,
             start,
             self.turn,
             turn_at,
             self.prefill_chunk,
-            None,
+            pin.filter(|&p| p > start),
         );
         let mut at = start;
         // the chunk size in effect; a pass that runs out of memory halves it for the rest of the prompt (S09-R006)

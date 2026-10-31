@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
+use serde_json::json;
 use strata_engine::prefix_cache::Role;
 use strata_engine::sampler::SamplerParams;
 use strata_gguf::Value;
@@ -78,6 +79,8 @@ fn greedy(max_new: usize, ids: Vec<u32>) -> GenRequest {
         },
         progress: Arc::new(AtomicU64::new(0)),
         prefill: Arc::new(strata_server::engine::Prefill::default()),
+        pin: None,
+        checkpoint: true,
     }
 }
 
@@ -391,4 +394,56 @@ fn the_message_boundary_checkpoint_serves_an_edited_last_message() {
         "reuse changes only latency (S10-R001): the same tokens as a cold run"
     );
     assert_eq!(none.cached_tokens, 0, "the message checkpoint is opt-in");
+}
+
+// covers S10-R011
+#[test]
+fn prefix_specs_parse_the_upstream_way_and_malformed_ones_are_refused() {
+    use strata_server::prompt_cache::{PrefixSpec, lcp, parse_prefix_spec};
+    assert_eq!(
+        parse_prefix_spec(&json!({"tokens": 1234})),
+        Ok(PrefixSpec::Tokens(1234))
+    );
+    assert_eq!(
+        parse_prefix_spec(&json!({"messages": 2})),
+        Ok(PrefixSpec::Messages(2))
+    );
+    assert_eq!(
+        parse_prefix_spec(&json!({"message": 0, "chars": 160})),
+        Ok(PrefixSpec::MessageChars {
+            message: 0,
+            chars: 160
+        })
+    );
+    assert_eq!(
+        parse_prefix_spec(&json!({"message": 7, "chars": 1})),
+        Ok(PrefixSpec::MessageChars {
+            message: 7,
+            chars: 1
+        })
+    );
+    // the upstream test's malformed list, one by one (the server answers each as a 400)
+    for bad in [
+        json!({}),
+        json!([]),
+        json!("pin"),
+        json!({"messages": 0}),
+        json!({"messages": "2"}),
+        json!({"messages": true}),
+        json!({"tokens": 1.5}),
+        json!({"tokens": 0}),
+        json!({"tokens": true}),
+        json!({"x": 1}),
+        json!({"messages": 1, "tokens": 2}),
+        json!({"message": 1}),
+        json!({"chars": 3}),
+        json!({"message": -1, "chars": 3}),
+    ] {
+        let e = parse_prefix_spec(&bad).unwrap_err();
+        assert!(e.starts_with("strata_prefix"), "{bad}: {e}");
+    }
+    assert_eq!(lcp(&[1, 2, 3, 4], &[1, 2, 9]), 2);
+    assert_eq!(lcp(&[1, 2], &[1, 2]), 2);
+    assert_eq!(lcp(&[], &[1]), 0);
+    assert_eq!(lcp(&[1], &[]), 0);
 }
