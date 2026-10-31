@@ -551,6 +551,8 @@ fn set_overrides_apply_in_memory_and_unknown_names_only_warn() {
         "STRATA_API_KEY=k1",
         "bogus.key=1",
         "server.api_monitor=true",
+        "server.tool_call_recovery=true",
+        "server.codex_thread_titles=false",
     ]
     .iter()
     .map(|s| (*s).to_owned())
@@ -563,6 +565,11 @@ fn set_overrides_apply_in_memory_and_unknown_names_only_warn() {
         Some("k1")
     );
     assert!(c.server.api_monitor);
+    assert!(
+        c.server.tool_call_recovery,
+        "a consumed server key is settable"
+    );
+    assert!(!c.server.codex_thread_titles, "and takes the value given");
     assert_eq!(c.model.context, Some(8192), "untouched keys stay");
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("bogus.key"));

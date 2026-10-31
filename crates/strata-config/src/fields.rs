@@ -152,6 +152,8 @@ pub(crate) static FIELDS: &[Field] = &[
         Kind::Enum(&["exact", "probabilistic"]),
     ),
     f("server.host", Kind::Text),
+    f("server.tool_call_recovery", Kind::Bool),
+    f("server.codex_thread_titles", Kind::Bool),
     f("server.slot_save_path", Kind::Text),
     f("server.port", Kind::Int(1, Some(65535))),
     f("server.api_key", Kind::Text),
