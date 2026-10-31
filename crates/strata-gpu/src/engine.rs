@@ -1166,6 +1166,110 @@ impl<'a> HybridEngine<'a> {
         Ok(())
     }
 
+    /// Feeds a chunk of prompt tokens (S19-R106, device prefill). The device prefix runs the whole chunk in **one
+    /// submission**; with `0 < K < N` the residual of every token is read back once and the CPU tail's layers `K..N`
+    /// run on the host, token by token, so both sides end at the chunk's end. The caller that needs the logits after
+    /// the last token feeds that token with [`HybridEngine::step_logits`] instead of including it here (only a fed
+    /// token has logits).
+    ///
+    /// The chunk is checked before anything is written: an empty chunk or an id outside the vocabulary is
+    /// [`EngineError::TokenOutOfRange`]/[`GpuError::Shape`], a chunk that does not fit the context is
+    /// [`EngineError::ContextFull`], and a traced stack refuses (S19-R106).
+    ///
+    /// # Errors
+    /// As above and the device or CPU errors of the chunk.
+    pub fn prefill_prefix(&mut self, gpu: &Gpu, tokens: &[u32]) -> Result<(), EngineError> {
+        if self.failed {
+            return Err(EngineError::SequenceFailed);
+        }
+        if tokens.is_empty() {
+            return Err(EngineError::Gpu(GpuError::Shape(
+                "cannot prefill an empty chunk".into(),
+            )));
+        }
+        for &t in tokens {
+            if t as usize >= self.vocab {
+                return Err(EngineError::TokenOutOfRange {
+                    token: t,
+                    vocab: self.vocab,
+                });
+            }
+        }
+        if self.pos + tokens.len() > self.kv_capacity {
+            return Err(EngineError::ContextFull {
+                pos: self.pos,
+                max: self.kv_capacity,
+            });
+        }
+        let r = match self.prefill_run(gpu, tokens) {
+            Err(EngineError::Gpu(GpuError::DeviceLost { reason })) if self.device.is_some() => {
+                // the chunk did not reach the CPU; the history is replayed and the chunk runs on the CPU
+                match self.fall_back(reason) {
+                    Ok(()) => self.prefill_run(gpu, tokens),
+                    Err(e) => Err(e),
+                }
+            }
+            other => other,
+        };
+        match r {
+            Ok(()) => {
+                self.pos += tokens.len();
+                self.history.extend_from_slice(tokens);
+                Ok(())
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// The body of [`HybridEngine::prefill_prefix`]: the device chunk and, with a tail, the CPU layers on the
+    /// residuals it returns. Without a device (`K = 0`, and after a device loss, D10) the whole chunk runs on the CPU
+    /// tail, exactly as [`HybridEngine::step_logits`] runs one token there.
+    fn prefill_run(&mut self, gpu: &Gpu, tokens: &[u32]) -> Result<(), EngineError> {
+        match (self.device.as_mut(), self.tail.as_mut()) {
+            (Some(dev), None) => dev.prefill_tokens(gpu, tokens).map_err(EngineError::from),
+            (Some(dev), Some(tail)) => {
+                let residuals = dev.prefill_prefix_host(gpu, tokens)?;
+                let e = self.n_embd;
+                if residuals.len() != e * tokens.len() {
+                    return Err(EngineError::Gpu(GpuError::Shape(format!(
+                        "the device returned {} residuals, want {}",
+                        residuals.len(),
+                        e * tokens.len()
+                    ))));
+                }
+                for chunk in residuals.chunks_exact(e) {
+                    let pos = tail.state.pos;
+                    // the head is not needed during a prefill; the caller steps the last token for its logits
+                    let _ = tail
+                        .model
+                        .forward_layers(&mut tail.state, chunk.to_vec(), self.k..self.n, pos)
+                        .map_err(EngineError::Cpu)?;
+                    tail.state.pos += 1;
+                }
+                Ok(())
+            }
+            (None, Some(tail)) => {
+                // a device loss left K = 0: the CPU holds every layer (`run` uses the same arm for one token)
+                for &t in tokens {
+                    let x = tail.model.embed(t).map_err(EngineError::Cpu)?;
+                    let pos = tail.state.pos;
+                    let _ = tail
+                        .model
+                        .forward_layers(&mut tail.state, x, 0..self.n, pos)
+                        .map_err(EngineError::Cpu)?;
+                    tail.state.pos += 1;
+                }
+                Ok(())
+            }
+            (None, None) => Err(EngineError::Gpu(GpuError::Unsupported(
+                "a hybrid engine has a device or a CPU tail".into(),
+            ))),
+        }
+    }
+
     /// Runs one token and returns the greedy next token and its logits (S19-R060). With `0 < K < N` the device runs
     /// layers `0..K` from the gathered embedding and returns the residual in one readback; the CPU runs `K..N` on it at
     /// the same position, then the head. A device loss (`GpuError::DeviceLost`) is not an error for the caller: the

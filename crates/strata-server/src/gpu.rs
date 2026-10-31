@@ -557,7 +557,31 @@ impl Engine for GpuBackedEngine {
         };
         req.prefill.start(req.ids.len(), reused);
         let mut logits = seed.unwrap_or_default();
-        for (i, &t) in req.ids[reused..].iter().enumerate() {
+        // Chunked prefill (S19-R106): the dense engines run the whole remaining prompt but its last token in one
+        // submission. Every token of the chunk is still read (the weights once per token, no batched matmul yet), so
+        // this saves submissions and host round trips, not weight traffic. The last token keeps the per-token path
+        // (it produces the logits the reply samples from), and the recurrent engines have no chunked prefill.
+        let mut fed = 0usize;
+        if let Live::Dense(d) = h
+            && req.ids.len() - reused > 1
+        {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(GenStats {
+                    completion_tokens: 0,
+                    cached_tokens: 0,
+                    draft_proposed: 0,
+                    draft_accepted: 0,
+                    finish: Finish::Cancelled,
+                });
+            }
+            let chunk = &req.ids[reused..req.ids.len() - 1];
+            d.prefill_prefix(self.gpu.get(), chunk)
+                .map_err(engine_error)?;
+            fed = chunk.len();
+            req.progress.fetch_add(fed as u64, Ordering::Relaxed);
+            req.prefill.advance(reused + fed);
+        }
+        for (i, &t) in req.ids[reused + fed..].iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(GenStats {
                     completion_tokens: 0,
@@ -569,7 +593,7 @@ impl Engine for GpuBackedEngine {
             }
             logits = h.step(self.gpu.get(), t).map_err(engine_error)?;
             req.progress.fetch_add(1, Ordering::Relaxed);
-            req.prefill.advance(reused + i + 1);
+            req.prefill.advance(reused + fed + i + 1);
         }
         // The state at the prompt's end is a saved session too (S19-R105): an identical repeat or a shorter
         // follow-up reuses it, as the CPU engine's end-of-prompt snapshot does. `logits` is empty only when nothing

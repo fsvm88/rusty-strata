@@ -144,7 +144,9 @@ impl Graph {
         self.dispatches == 0
     }
 
-    fn record(&self, enc: &mut wgpu::CommandEncoder, ts: Option<&Timer>) {
+    /// Records the graph's dispatches (and mid-graph copies) into `enc`. One compute pass per run of steps between
+    /// copies; callers that interleave their own copies (the chunked prefill, S19-R106) use this directly.
+    pub(crate) fn record(&self, enc: &mut wgpu::CommandEncoder, ts: Option<&Timer>) {
         let mut i = 0;
         let mut first = true;
         while i < self.nodes.len() {

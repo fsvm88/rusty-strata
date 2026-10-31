@@ -9,7 +9,7 @@ use crate::graph::{Copy, Graph, Timer};
 use crate::kquant::{ActKind, WeightKind};
 use crate::layer::{DenseDev, LayerShape, LayerWeights, check_len, check_matrix, write_token};
 use crate::moe_layer::{MoeDev, MoeLayerWeights, MoeShape};
-use crate::ops::{EmbedKind, Ops};
+use crate::ops::{EmbedKind, Ops, rope_table};
 use crate::scratch::{Input, Scratch, ScratchDims};
 
 /// Largest vocabulary: the head is one dispatch of one workgroup per 8 rows, at most 65535 workgroups (S19-R042).
@@ -813,6 +813,121 @@ impl Stack {
             at += k;
         }
         Ok(PrefixOut { hidden, routes })
+    }
+
+    /// Feeds a chunk of tokens with **one submission** (S19-R106, device prefill): the same graph and the same
+    /// dispatch order as [`Stack::forward_token`] would run, once per token, with that token's uniforms (its id, its
+    /// position and its rope table) copied from a staging buffer *inside* the submission. Nothing is read back: a
+    /// caller that needs the last token's logits or residual calls `forward_token`/`forward_prefix` for it.
+    ///
+    /// Every token is checked before anything is written. A traced stack refuses (its taps are one token's).
+    ///
+    /// # Errors
+    /// [`GpuError::Unsupported`] without a device embedding or on a traced stack; [`GpuError::Shape`] for an empty
+    /// chunk or an id outside the vocabulary; [`GpuError::ContextFull`] when the chunk does not fit (nothing is
+    /// written); the device errors of the submission.
+    pub fn prefill_tokens(&mut self, gpu: &Gpu, tokens: &[u32]) -> Result<(), GpuError> {
+        self.prefill_chunk(gpu, tokens, None)
+    }
+
+    /// As [`Stack::prefill_tokens`], for a prefix stack: returns the residual of every token's last layer
+    /// (`tokens.len() * n_embd` values, in feeding order), copied out during the chunk's single submission and read
+    /// once after it. The caller runs the rest of the model on the host, as the hybrid engine does (S19-R060).
+    ///
+    /// # Errors
+    /// As [`Stack::prefill_tokens`], plus [`GpuError::Unsupported`] on a stack with a head, and the readback errors.
+    pub fn prefill_prefix_host(&mut self, gpu: &Gpu, tokens: &[u32]) -> Result<Vec<f32>, GpuError> {
+        if self.head.is_some() {
+            return Err(GpuError::Unsupported(
+                "a stack with a head has no host residual: use prefill_tokens".into(),
+            ));
+        }
+        let e = self.n_embd;
+        let staging = gpu.staging(4 * (e * tokens.len()) as u64);
+        self.prefill_chunk(gpu, tokens, Some(&staging))?;
+        gpu.map_read_f32(&staging, e * tokens.len())
+    }
+
+    /// The shared body of the two chunked prefill entries: checks, staged uniforms, one encoder with a graph run per
+    /// token (and a copy of that token's residual into `out` when asked), one submission.
+    fn prefill_chunk(
+        &mut self,
+        gpu: &Gpu,
+        tokens: &[u32],
+        out: Option<&wgpu::Buffer>,
+    ) -> Result<(), GpuError> {
+        gpu.check()?;
+        if !self.traces.is_empty() {
+            return Err(GpuError::Unsupported(
+                "a traced stack has no chunked prefill (its taps are one token's)".into(),
+            ));
+        }
+        let Some(em) = &self.embed else {
+            return Err(GpuError::Unsupported(
+                "this stack takes host vectors: use forward, or build it with new_with_embedding"
+                    .into(),
+            ));
+        };
+        if tokens.is_empty() {
+            return Err(GpuError::Shape("cannot prefill an empty chunk".into()));
+        }
+        if self.pos + tokens.len() > self.max_ctx {
+            return Err(GpuError::ContextFull {
+                pos: self.pos,
+                max: self.max_ctx,
+            });
+        }
+        for &t in tokens {
+            if t as usize >= em.vocab {
+                return Err(GpuError::Shape(format!(
+                    "token {t} is outside the vocabulary of {} rows",
+                    em.vocab
+                )));
+            }
+        }
+        let (_, s0, _) = self
+            .layers
+            .first()
+            .ok_or_else(|| GpuError::Shape("a stack needs at least one layer".into()))?;
+        let (hd, rope) = (s0.head_dim, s0.rope_base);
+        let e = self.n_embd;
+        let n = tokens.len();
+        // the per-token uniforms, staged: the id (4 bytes), the token uniform (16) and the rope table (`hd` f32)
+        let usage = wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+        let ids = gpu.buffer(4 * n as u64, usage)?;
+        let toks = gpu.buffer(16 * n as u64, usage)?;
+        let cs = gpu.buffer(4 * (hd * n) as u64, usage)?;
+        let mut id_bytes = Vec::with_capacity(4 * n);
+        let mut tok_bytes = Vec::with_capacity(16 * n);
+        let mut cs_bytes = Vec::with_capacity(4 * hd * n);
+        for (i, &t) in tokens.iter().enumerate() {
+            let pos = (self.pos + i) as u32;
+            id_bytes.extend(t.to_le_bytes());
+            tok_bytes.extend([pos, pos + 1, 0, 0].iter().flat_map(|w| w.to_le_bytes()));
+            cs_bytes.extend(f32_bytes(&rope_table(hd, pos, rope)));
+        }
+        gpu.write(&ids, &id_bytes);
+        gpu.write(&toks, &tok_bytes);
+        gpu.write(&cs, &cs_bytes);
+        let (id_len, tok_len, cs_len) = (4u64, 16u64, 4 * hd as u64);
+        let stream = self
+            .layers
+            .last()
+            .map(|(d, _, _)| d.x_out().clone())
+            .expect("layers is non-empty");
+        let mut enc = gpu.encoder();
+        for i in 0..n as u64 {
+            enc.copy_buffer_to_buffer(&ids, i * id_len, &em.tok, 0, id_len);
+            enc.copy_buffer_to_buffer(&toks, i * tok_len, &self.scratch.tok, 0, tok_len);
+            enc.copy_buffer_to_buffer(&cs, i * cs_len, &self.scratch.cs, 0, cs_len);
+            self.graph.record(&mut enc, None);
+            if let Some(staging) = out {
+                enc.copy_buffer_to_buffer(&stream, 0, staging, i * 4 * e as u64, 4 * e as u64);
+            }
+        }
+        gpu.submit(enc);
+        self.pos += n;
+        Ok(())
     }
 
     /// Fails with [`GpuError::ContextFull`] when the next token has no cache cell (S19-R055).
