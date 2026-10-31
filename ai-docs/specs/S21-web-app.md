@@ -26,7 +26,7 @@ Upstream's server serves a small browser chat page (`/`), an API monitor page (`
 ## What is not covered
 - **Image input:** the page's attach/paste/drop picture controls exist; it sends images only when `/health` says `images: true`, which this server always reports false, and no API here accepts image content (S12b refuses Anthropic `image` blocks). The page's text-file attachment folds the file into the message text client-side, so it needs no server support.
 - **The speed-projection drawer control:** hidden unless `metrics.engine.cvec` is nonzero; the server never reports one and ignores the field if a client sends it (R013).
-- **`open_browser`:** the config key exists and is imported (`server.open_browser`, S13), but neither `strata serve` nor `strata launch` opens a browser at the page URL; upstream opens the chat page when the model is ready. Implementing it needs an external command (`xdg-open` / `open` / `start`); no dependency was added. Noted here so the config key is not mistaken for working behaviour.
+- **`open_browser`:** (built) with `server.open_browser = true`, `strata serve` starts `xdg-open` (Linux), `open` (macOS) or `cmd /c start` (Windows) on `http://<bound address>/` after the listener is bound; a missing opener prints one line on stderr and the server goes on. **Not tested** (it would start a browser; the code path is a `Command::spawn` with its output discarded). `strata launch` forwards the config to `serve`, so it opens the page too (unverified).
 - **Persistence of the shared settings between restarts:** upstream writes them next to the run config (`strata-<model>.shared-settings.json`); here they live in the server process only, so a restart starts with `{"shared": false}`.
 - **`/api/requests` is not gated by `server.api_monitor`** (upstream 404s it when off): the S15-R007 records exist anyway and the endpoint keeps its own rules; only the page's route is gated.
 - **The monitor page's per-request capture** (upstream's `input`/`output`/`reasoning`/`response` fields, 256 KiB truncated, S15-R007's open part): not implemented; the page renders the timings, status and token counts it gets and shows `—` for the rest.
@@ -41,4 +41,4 @@ Upstream's server serves a small browser chat page (`/`), an API monitor page (`
 ## Open questions
 - O1 Persist the shared settings across restarts, as upstream does (`strata-<model>.shared-settings.json` next to the run config)?
 - O2 Gate `/api/requests` (and the record keeping) on `server.api_monitor` like upstream, or keep it always on (current, S15-R007)?
-- O3 Should `server.open_browser` open the page from `strata serve`/`launch` (needs the OS opener command; no dependency present)?
+- O3 resolved: `serve` opens the page itself with the OS opener (no dependency).

@@ -1623,6 +1623,7 @@ fn serve(
             "warning: serving on {host} without an API key: anyone who can reach the port can use the model"
         );
     }
+    let open_browser = cfg.is_some_and(|c| c.server.open_browser);
     let mut server_cfg = strata_server::ServerConfig {
         api_key,
         bind_host: host.to_owned(),
@@ -1696,7 +1697,11 @@ fn serve(
         }
         let app = strata_server::router(engine, server_cfg);
         let listener = tokio::net::TcpListener::bind((host, port)).await?;
-        eprintln!("serving {name} on http://{}", listener.local_addr()?);
+        let addr = listener.local_addr()?;
+        eprintln!("serving {name} on http://{addr}");
+        if open_browser {
+            open_in_browser(&format!("http://{addr}/"));
+        }
         let served = axum_serve(listener, app).await;
         if let Some(hub) = hub {
             hub.close().await; // best-effort, spec S12g-R005
@@ -1704,6 +1709,27 @@ fn serve(
         served
     })?;
     Ok(())
+}
+
+/// Opens `url` with the desktop's opener (`xdg-open`, `open`, or `cmd /c start`); a missing opener is a note on stderr,
+/// never an error (spec S21 O3, config `server.open_browser`).
+fn open_in_browser(url: &str) {
+    let mut cmd = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else if cfg!(target_os = "windows") {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/c", "start", ""]);
+        c
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    cmd.arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Err(e) = cmd.spawn() {
+        eprintln!("open_browser: could not start the opener ({e}); open {url} yourself");
+    }
 }
 
 async fn axum_serve(
