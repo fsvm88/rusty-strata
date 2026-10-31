@@ -79,6 +79,32 @@ impl Layer35 {
         self.mixer.reset(ops);
     }
 
+    /// Reads the layer's persistent mixer state back (S19-R104). `cells` is the sequence length; an attention layer's
+    /// KV cells up to that position are read, a linear layer's state does not depend on it.
+    ///
+    /// # Errors
+    /// The readback errors of [`Gpu::download_f32`].
+    pub fn read_state(
+        &self,
+        ops: &Ops,
+        cells: usize,
+    ) -> Result<crate::layer4::MixerState, GpuError> {
+        self.mixer.read_state(ops, cells)
+    }
+
+    /// Uploads a saved mixer state into the layer (S19-R104). The layer need not be reset first: every state buffer
+    /// the mixer has is written.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] when the state is the other mixer's kind or has the wrong length.
+    pub fn write_state(
+        &self,
+        ops: &Ops,
+        state: &crate::layer4::MixerState,
+    ) -> Result<(), GpuError> {
+        self.mixer.write_state(ops, state)
+    }
+
     /// Appends one token of this layer to `g`: `res` (`E` f32, the residual stream) is read and updated in place. `pos`
     /// is the token's position (the KV cache cell of an attention layer, and the rope angle); the graph of this push
     /// must run before the next push, because the position is written to the device now.

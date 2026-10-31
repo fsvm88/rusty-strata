@@ -415,4 +415,27 @@ impl GatedAttention {
             gpu.download_f32(&self.vc, n)?,
         ))
     }
+
+    /// Uploads a saved session's KV cells in the CPU layout `[cell][n_kv][head_dim]`: keys, then values (S19-R104).
+    /// The cell count follows from the lengths; overwrites the first cells of the cache. Takes effect at the next
+    /// graph execution.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] when both vectors are not the same whole number of cells.
+    pub fn kv_upload(&self, ops: &Ops, k: &[f32], v: &[f32]) -> Result<(), GpuError> {
+        let width = self.shape.n_kv_head * self.shape.head_dim;
+        if width == 0 || k.len() != v.len() || !k.len().is_multiple_of(width) {
+            return Err(GpuError::Shape(format!(
+                "kv upload has {}/{} values, want a whole number of cells of {width}",
+                k.len(),
+                v.len()
+            )));
+        }
+        if !k.is_empty() {
+            let gpu = ops.gpu();
+            gpu.write(&self.kc, &f32_bytes(k));
+            gpu.write(&self.vc, &f32_bytes(v));
+        }
+        Ok(())
+    }
 }

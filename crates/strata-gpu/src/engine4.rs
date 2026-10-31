@@ -15,18 +15,20 @@
 //!
 //! Test-only, like [`HybridEngine`](crate::HybridEngine): nothing is wired into the server or the CLI (S19-R058).
 
-use strata_engine::attention::{KvCache, KvFormat};
+use strata_engine::attention::{KvCache, KvFormat, KvStore};
+use strata_engine::deltanet::LinearState;
 use strata_engine::model::{LayerState, ModelError};
 use strata_engine::model4::{Hp4, Qwen4Exp, SeqState4};
+use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::engine::{
     DEFAULT_VRAM_RESERVE, DeviceLoss, DevicePlacement, EngineError, EngineOptions, Placement,
-    Split, place,
+    Split, place, slot_error,
 };
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::Graph;
-use crate::layer4::{Layer4, Layer4Error, load_layer4, moe_shape, ple_on_device};
+use crate::layer4::{Layer4, Layer4Error, MixerState, load_layer4, moe_shape, ple_on_device};
 use crate::model::LoadError;
 use crate::moe_block::MoeBlockScratch;
 use crate::ops::Ops;
@@ -224,6 +226,8 @@ fn fresh_tail(model: &Qwen4Exp<'_>, k: usize) -> SeqState4 {
 /// decoding. Test-only (S19-R058).
 pub struct Hybrid4Engine<'a> {
     model: Qwen4Exp<'a>,
+    /// The GGUF set, for its model id (slot files, S19-R104).
+    set: &'a GgufSet,
     tail: SeqState4,
     device: Option<Device4<'a>>,
     n: usize,
@@ -309,6 +313,7 @@ impl<'a> Hybrid4Engine<'a> {
         let tail = fresh_tail(&model, k);
         Ok(Self {
             tail,
+            set,
             device,
             n,
             k,
@@ -391,6 +396,111 @@ impl<'a> Hybrid4Engine<'a> {
             }
         }
         self.tail = fresh_tail(&self.model, self.k);
+    }
+
+    /// The session as a `qwen4exp` slot file (S19-R104): the ids, the logits the caller passes, and the state at the
+    /// current position. The device layers' mixer state is read back and encoded with the CPU engine's own kind
+    /// ([`Slot::encode_qwen4`]), so a CPU engine can restore it and vice versa. The PLE history comes from the device
+    /// layer that runs the block, when one does; the tail's own copy is used otherwise.
+    ///
+    /// # Errors
+    /// [`EngineError::Gpu`] on a readback or a device error.
+    pub fn slot_bytes(&self, logits: &[f32]) -> Result<Vec<u8>, EngineError> {
+        let state = self.slot_state()?;
+        let id = self.set.model_id().to_string();
+        Ok(Slot::encode_qwen4(&id, &self.history, &state, logits))
+    }
+
+    /// Replaces the sequence with a saved session (S19-R104): the device layers' state is uploaded, the CPU tail takes
+    /// the layers `K..N` (all of them when `K = 0`), and the position, the PLE history and the n-gram ring become the
+    /// slot's. Returns the session's token ids and the logits stored with it (so a resave round-trips). The cells past
+    /// the slot's position stay dead.
+    ///
+    /// # Errors
+    /// [`GpuError::Unsupported`] for a foreign or damaged file (the message names why); [`EngineError::ContextFull`]
+    /// when the slot is longer than this engine's context; the device errors of the uploads.
+    pub fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), EngineError> {
+        let id = self.set.model_id().to_string();
+        let slot = Slot::decode(bytes, &id).map_err(slot_error)?;
+        let ids = slot.ids.clone();
+        let logits = slot.logits.clone();
+        let state = slot.into_qwen4(&self.model).map_err(slot_error)?;
+        if state.pos as usize > self.kv_capacity {
+            return Err(EngineError::ContextFull {
+                pos: state.pos as usize,
+                max: self.kv_capacity,
+            });
+        }
+        self.install_slot_state(state, ids.clone())?;
+        Ok((ids, logits))
+    }
+
+    /// One host state over all `N` layers for [`Hybrid4Engine::slot_bytes`]: layers `0..K` read back from the device,
+    /// every other layer taken from the tail (with `K = 0` or after a device loss there are no device layers to read).
+    fn slot_state(&self) -> Result<SeqState4, EngineError> {
+        let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
+        let mut layers = Vec::with_capacity(self.n);
+        let mut ple_hist = self.tail.ple_hist.clone();
+        for l in 0..self.n {
+            if l < self.k
+                && let Some(d) = &self.device
+            {
+                let state = d.layers[l]
+                    .read_state(&d.ops, self.pos)
+                    .map_err(EngineError::from)?;
+                layers.push(layer_state_of(state, width)?);
+                if let Some(hist) = d.layers[l].ple_hist(&d.ops).map_err(EngineError::from)? {
+                    ple_hist = hist;
+                }
+                continue;
+            }
+            layers.push(self.tail.layers[l].clone());
+        }
+        Ok(SeqState4 {
+            pos: self.pos as u32,
+            layers,
+            ple_hist,
+            prev: self.tail.prev.clone(),
+        })
+    }
+
+    /// Installs a state from [`Hybrid4Engine::load_slot`]: uploads the device layers' state (mixer and PLE history),
+    /// rebuilds the tail's state, and sets the position, the PLE history, the n-gram ring and the history.
+    fn install_slot_state(&mut self, state: SeqState4, ids: Vec<u32>) -> Result<(), EngineError> {
+        if state.layers.len() != self.n {
+            return Err(EngineError::Gpu(GpuError::Unsupported(format!(
+                "the slot has {} layers, the model {}",
+                state.layers.len(),
+                self.n
+            ))));
+        }
+        if let Some(d) = &self.device {
+            for (l, layer) in state.layers.iter().enumerate().take(self.k) {
+                let mixer = mixer_state_of(layer);
+                d.layers[l]
+                    .write_state(&d.ops, &mixer)
+                    .map_err(EngineError::from)?;
+                if d.layers[l].runs_ple() {
+                    d.layers[l]
+                        .set_ple_hist(&d.ops, &state.ple_hist)
+                        .map_err(EngineError::from)?;
+                }
+            }
+        }
+        self.tail = fresh_tail(&self.model, self.k);
+        for (l, layer) in state.layers.iter().enumerate() {
+            // the device layers stay empty in the tail; after a loss (K = 0) it holds every layer
+            if self.k == 0 || l >= self.k {
+                self.tail.layers[l] = layer.clone();
+            }
+        }
+        self.tail.pos = state.pos;
+        self.tail.ple_hist = state.ple_hist;
+        self.tail.prev = state.prev;
+        self.pos = state.pos as usize;
+        self.history = ids;
+        self.failed = false;
+        Ok(())
     }
 
     /// Runs one token and returns the greedy next token and its logits (S19-R094). The refusals (token, context) come
@@ -516,6 +626,43 @@ fn device_token(
         .map_err(EngineError::from)?;
     gpu.map_read_f32(&d.staging, n_stream)
         .map_err(EngineError::from)
+}
+
+/// The host `LayerState` of a device mixer's saved state (S19-R104): the device caches are f32, the CPU kind stores
+/// them as they are.
+pub(crate) fn layer_state_of(state: MixerState, width: usize) -> Result<LayerState, EngineError> {
+    match state {
+        MixerState::Delta { conv, s } => Ok(LayerState::Linear(LinearState { conv, s })),
+        MixerState::Attn { k, v } => {
+            if width == 0 || !k.len().is_multiple_of(width) {
+                return Err(EngineError::Gpu(GpuError::Shape(format!(
+                    "the device KV has {} values, not whole cells of {width}",
+                    k.len()
+                ))));
+            }
+            Ok(LayerState::Attn(KvCache {
+                format: KvFormat::F32,
+                k: KvStore::from_f32(KvFormat::F32, &k, width),
+                v: KvStore::values_from_f32(KvFormat::F32, &v, width),
+                index: strata_engine::qsa::IndexCache::default(),
+            }))
+        }
+    }
+}
+
+/// The device state of a host `LayerState`: the inverse of [`layer_state_of`], decoding a KV store of any CPU kind to
+/// f32 for the upload.
+pub(crate) fn mixer_state_of(state: &LayerState) -> MixerState {
+    match state {
+        LayerState::Linear(st) => MixerState::Delta {
+            conv: st.conv.clone(),
+            s: st.s.clone(),
+        },
+        LayerState::Attn(c) => MixerState::Attn {
+            k: c.k.to_f32(),
+            v: c.v.to_f32(),
+        },
+    }
 }
 
 /// The greedy token: the lowest index among the largest logits (as `strata_engine::sampler`).

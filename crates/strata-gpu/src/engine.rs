@@ -1273,7 +1273,7 @@ impl<'a> HybridEngine<'a> {
 
 /// A slot file error as an engine error: a foreign or damaged file, or a state of the wrong shape, is
 /// [`GpuError::Unsupported`] (S19-R103); the caller maps it to a refusal.
-fn slot_error(e: strata_engine::slotfile::SlotError) -> EngineError {
+pub(crate) fn slot_error(e: strata_engine::slotfile::SlotError) -> EngineError {
     EngineError::Gpu(GpuError::Unsupported(e.to_string()))
 }
 

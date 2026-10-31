@@ -24,10 +24,6 @@ use strata_tok::{SpecialTokens, Tokenizer};
 use crate::device::Refusal;
 use crate::engine::{Engine, EngineError, Finish, GenRequest, GenStats, SlotFail, SlotInfo};
 
-/// Slot files exist for the attention-only device engines (S19-R103); the recurrent ones have no slot kind on the
-/// device yet.
-const NO_SLOTS_RECURRENT: &str = "slot files are not implemented for the recurrent device engines (S19-R103); run with --device cpu to save sessions";
-
 /// How the device engine is built (S19-R071).
 #[derive(Debug, Clone, Copy)]
 pub struct GpuOptions {
@@ -312,8 +308,8 @@ impl Engine for GpuBackedEngine {
         }
         freed
     }
-    /// Saves the live sequence as a slot file (S19-R103), for the attention-only device engines: the device KV is read
-    /// back and encoded with the CPU engine's kind for this architecture. The recurrent engines keep the refusal.
+    /// Saves the live sequence as a slot file (S19-R103 for the attention-only engines, S19-R104 for the recurrent
+    /// ones): the device state is read back and encoded with the CPU engine's kind for this architecture.
     fn slot_save(&self, path: &Path) -> Result<SlotInfo, SlotFail> {
         let guard = self.slot();
         let Some(h) = guard.as_ref() else {
@@ -321,23 +317,40 @@ impl Engine for GpuBackedEngine {
                 "there is no session to save: the model is not loaded".into(),
             ));
         };
-        let Live::Dense(d) = h else {
-            return Err(SlotFail::Unsupported(NO_SLOTS_RECURRENT.into()));
-        };
-        if d.history().is_empty() {
-            return Err(SlotFail::Refused("there is no session to save yet".into()));
-        }
         let logits = self.session_logits().unwrap_or_default();
-        let bytes = d.slot_bytes(self.gpu.get(), &logits).map_err(slot_fail)?;
+        let (tokens, bytes) = match h {
+            Live::Dense(d) => {
+                if d.history().is_empty() {
+                    return Err(SlotFail::Refused("there is no session to save yet".into()));
+                }
+                (
+                    d.history().len(),
+                    d.slot_bytes(self.gpu.get(), &logits).map_err(slot_fail)?,
+                )
+            }
+            Live::Qwen4(d) => {
+                if d.history().is_empty() {
+                    return Err(SlotFail::Refused("there is no session to save yet".into()));
+                }
+                (d.history().len(), d.slot_bytes(&logits).map_err(slot_fail)?)
+            }
+            Live::Qwen35(d) => {
+                if d.history().is_empty() {
+                    return Err(SlotFail::Refused("there is no session to save yet".into()));
+                }
+                (d.history().len(), d.slot_bytes(&logits).map_err(slot_fail)?)
+            }
+        };
         crate::slots::write_atomic(path, &bytes)
             .map_err(|e| SlotFail::Failed(format!("{}: {e}", path.display())))?;
         Ok(SlotInfo {
-            tokens: d.history().len(),
+            tokens,
             bytes: bytes.len() as u64,
         })
     }
-    /// Restores a saved session into the live device engine (S19-R103): the device KV of the file's layers goes back
-    /// into the device caches, the tail takes the rest, and the next request reuses the sequence like any follow-up.
+    /// Restores a saved session into the live device engine (S19-R103, S19-R104): the device state of the file's
+    /// layers goes back into the device buffers, the tail takes the rest, and the next request reuses the sequence
+    /// like any follow-up.
     fn slot_restore(&self, path: &Path) -> Result<SlotInfo, SlotFail> {
         let mut guard = self.slot();
         let Some(h) = guard.as_mut() else {
@@ -345,13 +358,13 @@ impl Engine for GpuBackedEngine {
                 "there is no session to restore into: the model is not loaded".into(),
             ));
         };
-        // the refusal comes before the file is read: an engine without the feature says so whatever the path
-        let Live::Dense(d) = h else {
-            return Err(SlotFail::Unsupported(NO_SLOTS_RECURRENT.into()));
-        };
         let bytes = std::fs::read(path)
             .map_err(|e| SlotFail::Failed(format!("{}: {e}", path.display())))?;
-        let (ids, logits) = d.load_slot(self.gpu.get(), &bytes).map_err(slot_fail)?;
+        let (ids, logits) = match h {
+            Live::Dense(d) => d.load_slot(self.gpu.get(), &bytes).map_err(slot_fail)?,
+            Live::Qwen4(d) => d.load_slot(&bytes).map_err(slot_fail)?,
+            Live::Qwen35(d) => d.load_slot(&bytes).map_err(slot_fail)?,
+        };
         self.set_session(Some(logits));
         Ok(SlotInfo {
             tokens: ids.len(),

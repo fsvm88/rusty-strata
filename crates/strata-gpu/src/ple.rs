@@ -225,8 +225,30 @@ impl PleBlock {
     /// Zeroes the conv history, for a new sequence. Takes effect at the next graph execution.
     pub fn reset(&self, ops: &Ops) {
         let gpu = ops.gpu();
-        let hist_len = (self.shape.kern - 1) * self.shape.dil * self.shape.h * self.shape.e;
-        gpu.write(&self.hist, &vec![0u8; hist_len * 4]);
+        gpu.write(&self.hist, &vec![0u8; self.hist_len() * 4]);
+    }
+
+    /// Values in the conv history (`[(kern-1)*dil][H*E]`).
+    #[must_use]
+    pub fn hist_len(&self) -> usize {
+        (self.shape.kern - 1) * self.shape.dil * self.shape.h * self.shape.e
+    }
+
+    /// Uploads a saved session's conv history (S19-R104), oldest column first, as [`PleBlock::read_hist`] returns it
+    /// (the CPU's `ple_hist`). Overwrites the device history; takes effect at the next graph execution.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a wrong length.
+    pub fn set_hist(&self, ops: &Ops, hist: &[f32]) -> Result<(), GpuError> {
+        if hist.len() != self.hist_len() {
+            return Err(GpuError::Shape(format!(
+                "PLE history has {} values, want {}",
+                hist.len(),
+                self.hist_len()
+            )));
+        }
+        ops.gpu().write(&self.hist, &f32_bytes(hist));
+        Ok(())
     }
 
     /// Appends one token of the block to `g`: `res` (`H*E` f32) is read and updated in place, and the history advances
@@ -340,7 +362,7 @@ impl PleBlock {
     /// # Errors
     /// Read-back failures.
     pub fn read_hist(&self, ops: &Ops) -> Result<Vec<f32>, GpuError> {
-        let n = (self.shape.kern - 1) * self.shape.dil * self.shape.h * self.shape.e;
+        let n = self.hist_len();
         ops.gpu().download_f32(&self.hist, n)
     }
 }

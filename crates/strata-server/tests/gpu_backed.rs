@@ -26,7 +26,7 @@ use strata_gguf::Value as GgufValue;
 use strata_gpu::Split;
 use strata_server::cpu::CpuEngine;
 use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe, Refusal, choose};
-use strata_server::engine::{Engine, EngineError, Finish, GenRequest, GenStats, Prefill, SlotFail};
+use strata_server::engine::{Engine, EngineError, Finish, GenRequest, GenStats, Prefill};
 use strata_server::gpu::{GpuBackedEngine, GpuOptions};
 use strata_server::{ServerConfig, router};
 use tower::ServiceExt;
@@ -543,23 +543,53 @@ fn a_device_session_saves_restores_and_reuses_its_prefix() {
     }
 }
 
-// covers S19-R073, S19-R103
+// covers S19-R104
 #[test]
-fn recurrent_device_engines_still_refuse_slot_files() {
-    if !device_or_skip("recurrent_device_engines_still_refuse_slot_files") {
+fn recurrent_device_engines_save_restore_and_resave_sessions() {
+    if !device_or_skip("recurrent_device_engines_save_restore_and_resave_sessions") {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let path = write_qwen4(dir.path());
-    let gpu = device(&path, 64, Split::Refuse, 0).expect("qwen4exp on the device");
-    let file = dir.path().join("slot.bin");
-    match gpu.slot_save(&file) {
-        Err(SlotFail::Unsupported(m)) => assert!(m.contains("recurrent"), "{m}"),
-        other => panic!("slot_save must be refused for the recurrent engine: {other:?}"),
-    }
-    match gpu.slot_restore(&file) {
-        Err(SlotFail::Unsupported(m)) => assert!(m.contains("recurrent"), "{m}"),
-        other => panic!("slot_restore must be refused for the recurrent engine: {other:?}"),
+    for (arch, write) in [
+        ("qwen4exp", write_qwen4 as fn(&Path) -> PathBuf),
+        ("qwen35moe", write_qwen35),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path());
+        let file = dir.path().join("slot.bin");
+        for split in [Split::Refuse, Split::Layers(1), Split::Layers(2)] {
+            let a = device(&path, 64, split, 0).expect("device engine");
+            let (tokens, _) = generate(&a, &request(PROMPT.to_vec(), 4, 0.0, 1));
+            let saved = a
+                .slot_save(&file)
+                .unwrap_or_else(|e| panic!("{arch} {split:?}: slot_save: {e:?}"));
+            // the history holds every fed token: the prompt and the reply's tokens but the last one, which was sampled
+            // from the stored logits and never fed back
+            let fed = PROMPT.len() + tokens.len() - 1;
+            assert_eq!(saved.tokens, fed, "{arch} {split:?}: saved ids");
+            let bytes = std::fs::read(&file).unwrap();
+            // the file is the CPU engine's kind: it holds the fed sequence
+            let set = strata_gguf::GgufSet::open(&path).unwrap();
+            let decoded = Slot::decode(&bytes, &set.model_id().to_string()).unwrap();
+            let mut want_ids = PROMPT.to_vec();
+            want_ids.extend(&tokens[..tokens.len() - 1]);
+            assert_eq!(
+                decoded.ids, want_ids,
+                "{arch} {split:?}: the file holds the fed sequence"
+            );
+            // a fresh engine of the same split takes the file and saves the same bytes back (the logits round-trip)
+            let b = device(&path, 64, split, 0).expect("device engine");
+            let restored = b
+                .slot_restore(&file)
+                .unwrap_or_else(|e| panic!("{arch} {split:?}: slot_restore: {e:?}"));
+            assert_eq!(restored.tokens, fed, "{arch} {split:?}: restored ids");
+            assert_eq!(restored.bytes, bytes.len() as u64, "{arch} {split:?}");
+            b.slot_save(&file).expect("resave");
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                bytes,
+                "{arch} {split:?}: the resave is byte-identical"
+            );
+        }
     }
 }
 

@@ -462,6 +462,28 @@ impl DeltaMixer {
         gpu.write(&self.s, &vec![0u8; self.s_len() * 4]);
     }
 
+    /// Uploads a saved session's state in the CPU layouts (S19-R104): the conv history `[conv_kernel-1][conv_dim]`,
+    /// then the recurrent state `[n_v][head_dim][head_dim]`, as [`DeltaMixer::read_state`] returns them. Overwrites
+    /// the device state; takes effect at the next graph execution.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a wrong length.
+    pub fn set_state(&self, ops: &Ops, conv: &[f32], s: &[f32]) -> Result<(), GpuError> {
+        if conv.len() != self.hist_len() || s.len() != self.s_len() {
+            return Err(GpuError::Shape(format!(
+                "delta state has {}/{} values, want {}/{}",
+                conv.len(),
+                s.len(),
+                self.hist_len(),
+                self.s_len()
+            )));
+        }
+        let gpu = ops.gpu();
+        gpu.write(&self.hist, &crate::gpu::f32_bytes(conv));
+        gpu.write(&self.s, &crate::gpu::f32_bytes(s));
+        Ok(())
+    }
+
     /// The device state as the CPU layouts: the conv history `[conv_kernel-1][conv_dim]` and the recurrent state
     /// `[n_v][head_dim][head_dim]`. Waits for the device.
     ///

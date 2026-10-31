@@ -71,6 +71,26 @@ pub(crate) enum Mixer4 {
     Attn(GatedAttention),
 }
 
+/// A mixer's saved state (S19-R104), as raw f32 values in the CPU layouts.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MixerState {
+    /// A gated delta-net layer: the conv history `[conv_kernel-1][conv_dim]` and the recurrent state
+    /// `[n_v_heads][head_dim][head_dim]`.
+    Delta {
+        /// Conv history, oldest first (the CPU `LinearState::conv`).
+        conv: Vec<f32>,
+        /// Recurrent state (the CPU `LinearState::s`).
+        s: Vec<f32>,
+    },
+    /// A gated full-attention layer: the first `cells` KV cells, keys then values, each `[cell][n_kv][head_dim]`.
+    Attn {
+        /// Keys.
+        k: Vec<f32>,
+        /// Values.
+        v: Vec<f32>,
+    },
+}
+
 impl Mixer4 {
     /// Whether this mixer is full attention (`true`) or the gated delta-net (`false`).
     pub(crate) fn is_attention(&self) -> bool {
@@ -82,6 +102,35 @@ impl Mixer4 {
         match self {
             Self::Delta(m) => m.reset(ops),
             Self::Attn(a) => a.reset(ops),
+        }
+    }
+
+    /// Reads the mixer's persistent state back as [`MixerState`] (S19-R104). `cells` is the sequence length (the KV
+    /// cells read of an attention mixer; ignored by the delta-net, whose state does not depend on it).
+    pub(crate) fn read_state(&self, ops: &Ops, cells: usize) -> Result<MixerState, GpuError> {
+        match self {
+            Self::Delta(m) => {
+                let (conv, s) = m.read_state(ops)?;
+                Ok(MixerState::Delta { conv, s })
+            }
+            Self::Attn(a) => {
+                let (k, v) = a.kv_host(ops, cells)?;
+                Ok(MixerState::Attn { k, v })
+            }
+        }
+    }
+
+    /// Uploads a saved state into the mixer (S19-R104). The state must be the mixer's own kind.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] when the state is the other kind or has the wrong length.
+    pub(crate) fn write_state(&self, ops: &Ops, state: &MixerState) -> Result<(), GpuError> {
+        match (self, state) {
+            (Self::Delta(m), MixerState::Delta { conv, s }) => m.set_state(ops, conv, s),
+            (Self::Attn(a), MixerState::Attn { k, v }) => a.kv_upload(ops, k, v),
+            _ => Err(GpuError::Shape(
+                "the saved state is not this mixer's kind".into(),
+            )),
         }
     }
 
@@ -226,6 +275,50 @@ impl Layer4 {
     /// [`Layer4Error::Gpu`] for a shape the MoE block does not validate, or an allocation failure.
     pub fn scratch(ops: &Ops, hp: &Hp4) -> Result<MoeBlockScratch, Layer4Error> {
         Ok(MoeBlockScratch::new(ops, &moe_shape(hp))?)
+    }
+
+    /// Reads the layer's persistent mixer state back (S19-R104). `cells` is the sequence length; an attention layer's
+    /// KV cells up to that position are read, a linear layer's state does not depend on it.
+    ///
+    /// # Errors
+    /// The readback errors of [`Gpu::download_f32`].
+    pub fn read_state(&self, ops: &Ops, cells: usize) -> Result<MixerState, GpuError> {
+        self.mixer.read_state(ops, cells)
+    }
+
+    /// Uploads a saved mixer state into the layer (S19-R104). The layer need not be reset first: every state buffer
+    /// the mixer has is written.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] when the state is the other mixer's kind or has the wrong length.
+    pub fn write_state(&self, ops: &Ops, state: &MixerState) -> Result<(), GpuError> {
+        self.mixer.write_state(ops, state)
+    }
+
+    /// The layer's per-layer-embedding conv history, when the device runs the block (S19-R097): the CPU `ple_hist`
+    /// order, oldest column first.
+    ///
+    /// # Errors
+    /// The readback errors of [`Gpu::download_f32`].
+    pub fn ple_hist(&self, ops: &Ops) -> Result<Option<Vec<f32>>, GpuError> {
+        match &self.ple {
+            Some(p) => Ok(Some(p.read_hist(ops)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Uploads a saved per-layer-embedding conv history into the layer's block (S19-R104).
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] when the layer runs no block or the history has the wrong length.
+    pub fn set_ple_hist(&self, ops: &Ops, hist: &[f32]) -> Result<(), GpuError> {
+        match &self.ple {
+            Some(p) => p.set_hist(ops, hist),
+            None => Err(GpuError::Shape(format!(
+                "layer {} runs no PLE block on the device",
+                self.il
+            ))),
+        }
     }
 }
 

@@ -19,13 +19,16 @@
 
 use strata_engine::attention::{KvCache, KvFormat};
 use strata_engine::model::{LayerState, ModelError, Qwen35Moe, SeqState};
+use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::engine::{
     DEFAULT_VRAM_RESERVE, DeviceLoss, DevicePlacement, EngineError, EngineOptions, Placement,
-    Split, place,
+    Split, place, slot_error,
 };
-use crate::engine4::{UNIFORM_ALLOWANCE, UPLOAD_PAD, greedy, map_layer, pair_bytes};
+use crate::engine4::{
+    UNIFORM_ALLOWANCE, UPLOAD_PAD, greedy, layer_state_of, map_layer, mixer_state_of, pair_bytes,
+};
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::Graph;
 use crate::layer35::{Layer35, load_layer35, moe_shape};
@@ -162,6 +165,8 @@ fn fresh_tail(model: &Qwen35Moe<'_>, k: usize) -> SeqState {
 /// model split between the device (layers `0..K`) and the CPU (layers `K..N` and the head), with greedy decoding.
 pub struct Hybrid35Engine<'a> {
     model: Qwen35Moe<'a>,
+    /// The GGUF set, for its model id (slot files, S19-R104).
+    set: &'a GgufSet,
     tail: SeqState,
     device: Option<Device35<'a>>,
     n: usize,
@@ -243,6 +248,7 @@ impl<'a> Hybrid35Engine<'a> {
         let tail = fresh_tail(&model, k);
         Ok(Self {
             tail,
+            set,
             device: placed.device,
             n,
             k,
@@ -331,6 +337,97 @@ impl<'a> Hybrid35Engine<'a> {
             }
         }
         self.tail = fresh_tail(&self.model, self.k);
+    }
+
+    /// The session as a `qwen35moe` slot file (S19-R104): the ids, the logits the caller passes, and the state at the
+    /// current position. The device layers' mixer state is read back and encoded with the CPU engine's own kind
+    /// ([`Slot::encode_qwen35`]), so a CPU engine can restore it and vice versa.
+    ///
+    /// # Errors
+    /// [`EngineError::Gpu`] on a readback or a device error.
+    pub fn slot_bytes(&self, logits: &[f32]) -> Result<Vec<u8>, EngineError> {
+        let state = self.slot_state()?;
+        let id = self.set.model_id().to_string();
+        Ok(Slot::encode_qwen35(&id, &self.history, &state, logits))
+    }
+
+    /// Replaces the sequence with a saved session (S19-R104): the device layers' state is uploaded, the CPU tail takes
+    /// the layers `K..N` (all of them when `K = 0`), and the position and history become the slot's. Returns the
+    /// session's token ids and the logits stored with it (so a resave round-trips). The cells past the slot's position
+    /// stay dead.
+    ///
+    /// # Errors
+    /// [`GpuError::Unsupported`] for a foreign or damaged file (the message names why); [`EngineError::ContextFull`]
+    /// when the slot is longer than this engine's context; the device errors of the uploads.
+    pub fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), EngineError> {
+        let id = self.set.model_id().to_string();
+        let slot = Slot::decode(bytes, &id).map_err(slot_error)?;
+        let ids = slot.ids.clone();
+        let logits = slot.logits.clone();
+        let state = slot.into_qwen35(&self.model).map_err(slot_error)?;
+        if state.pos as usize > self.kv_capacity {
+            return Err(EngineError::ContextFull {
+                pos: state.pos as usize,
+                max: self.kv_capacity,
+            });
+        }
+        self.install_slot_state(state, ids.clone())?;
+        Ok((ids, logits))
+    }
+
+    /// One host state over all `N` layers for [`Hybrid35Engine::slot_bytes`]: layers `0..K` read back from the device,
+    /// every other layer taken from the tail (with `K = 0` or after a device loss there are no device layers to read).
+    fn slot_state(&self) -> Result<SeqState, EngineError> {
+        let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
+        let mut layers = Vec::with_capacity(self.n);
+        for l in 0..self.n {
+            if l < self.k
+                && let Some(d) = &self.device
+            {
+                let state = d.layers[l]
+                    .read_state(&d.ops, self.pos)
+                    .map_err(EngineError::from)?;
+                layers.push(layer_state_of(state, width)?);
+                continue;
+            }
+            layers.push(self.tail.layers[l].clone());
+        }
+        Ok(SeqState {
+            pos: self.pos as u32,
+            layers,
+        })
+    }
+
+    /// Installs a state from [`Hybrid35Engine::load_slot`]: uploads the device layers' state, rebuilds the tail's
+    /// state, and sets the position and history.
+    fn install_slot_state(&mut self, state: SeqState, ids: Vec<u32>) -> Result<(), EngineError> {
+        if state.layers.len() != self.n {
+            return Err(EngineError::Gpu(GpuError::Unsupported(format!(
+                "the slot has {} layers, the model {}",
+                state.layers.len(),
+                self.n
+            ))));
+        }
+        if let Some(d) = &self.device {
+            for (l, layer) in state.layers.iter().enumerate().take(self.k) {
+                let mixer = mixer_state_of(layer);
+                d.layers[l]
+                    .write_state(&d.ops, &mixer)
+                    .map_err(EngineError::from)?;
+            }
+        }
+        self.tail = fresh_tail(&self.model, self.k);
+        for (l, layer) in state.layers.iter().enumerate() {
+            // the device layers stay empty in the tail; after a loss (K = 0) it holds every layer
+            if self.k == 0 || l >= self.k {
+                self.tail.layers[l] = layer.clone();
+            }
+        }
+        self.tail.pos = state.pos;
+        self.pos = state.pos as usize;
+        self.history = ids;
+        self.failed = false;
+        Ok(())
     }
 
     /// Runs one token and returns the greedy next token and its logits (S19-R099). The refusals (token, context) come
