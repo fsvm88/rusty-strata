@@ -384,6 +384,13 @@ impl<'a> Hybrid4Engine<'a> {
         &self.history
     }
 
+    /// Whether an earlier error left the sequence failed (D7): only [`Hybrid4Engine::reset`] or a restored slot
+    /// clears it, and a call that needs the state must not use it (S19-R105).
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        self.failed
+    }
+
     /// Starts a new sequence (S19-R094): both sides go back to position 0. The device layers zero their conv history,
     /// recurrent state and KV rows ([`Layer4::reset`]), and the CPU state is fresh.
     pub fn reset(&mut self) {

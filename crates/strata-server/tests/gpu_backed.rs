@@ -432,9 +432,10 @@ fn a_request_with_no_shared_prefix_feeds_the_whole_prompt() {
 }
 
 // covers S19-R101
+// covers S19-R105
 #[test]
-fn qwen4exp_requests_still_report_no_reuse() {
-    if !device_or_skip("qwen4exp_requests_still_report_no_reuse") {
+fn qwen4exp_repeats_reuse_the_prompt_state() {
+    if !device_or_skip("qwen4exp_repeats_reuse_the_prompt_state") {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -443,21 +444,100 @@ fn qwen4exp_requests_still_report_no_reuse() {
     let (a, s1) = generate(&gpu, &request(PROMPT.to_vec(), 3, 0.0, 1));
     let second = request(PROMPT.to_vec(), 3, 0.0, 1);
     let (b, s2) = generate(&gpu, &second);
-    assert_eq!(a, b, "the recurrent engine starts from position 0 again");
+    assert_eq!(a, b, "an identical prompt gives the identical reply");
     assert_eq!(s1.cached_tokens, 0);
     assert_eq!(
-        s2.cached_tokens, 0,
-        "qwen4exp has recurrent state and no truncate_to"
+        s2.cached_tokens,
+        PROMPT.len(),
+        "the end-of-prompt session is restored (S19-R105)"
     );
-    assert_eq!(second.prefill.cached.load(Ordering::Relaxed), 0);
+    assert_eq!(second.prefill.cached.load(Ordering::Relaxed), PROMPT.len());
     assert_eq!(
         second.prefill.processed.load(Ordering::Relaxed),
         PROMPT.len()
     );
+    // no prompt token was fed: the session's own logits start the reply
     assert_eq!(
-        second.progress.load(Ordering::Relaxed),
-        (PROMPT.len() + b.len()) as u64
+        second.progress.load(Ordering::Relaxed) - s2.completion_tokens as u64,
+        0
     );
+}
+
+// covers S19-R105
+#[test]
+fn recurrent_device_requests_reuse_saved_sessions() {
+    if !device_or_skip("recurrent_device_requests_reuse_saved_sessions") {
+        return;
+    }
+    for (arch, write) in [
+        ("qwen4exp", write_qwen4 as fn(&Path) -> PathBuf),
+        ("qwen35moe", write_qwen35),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path());
+        let gpu = device(&path, 64, Split::Layers(2), 0).expect("device engine");
+        // 1. the first request has nothing to reuse; its prompt end and its end state are saved as sessions
+        let (a, s1) = generate(&gpu, &request(PROMPT.to_vec(), 3, 0.0, 1));
+        assert_eq!(a.len(), 3, "{arch}: a full reply");
+        assert_eq!(s1.cached_tokens, 0, "{arch}: nothing to reuse");
+        // 1b. an identical repeat restores the end-of-prompt session (its stored logits start the reply)
+        let (again, s) = generate(&gpu, &request(PROMPT.to_vec(), 3, 0.0, 1));
+        assert_eq!(again, a, "{arch}: the repeat gives the identical reply");
+        assert_eq!(
+            s.cached_tokens,
+            PROMPT.len(),
+            "{arch}: the prompt is reused"
+        );
+        // the fed sequence: the prompt and the reply's first two tokens (the last is sampled, never fed)
+        let mut history = PROMPT.to_vec();
+        history.extend(&a[..2]);
+        // 2. an unrelated prompt rotates the live sequence away from that session
+        let other: Vec<u32> = vec![200, 201, 202, 203];
+        let (_, s2) = generate(&gpu, &request(other.clone(), 2, 0.0, 1));
+        assert_eq!(s2.cached_tokens, 0, "{arch}: unrelated");
+        // 3. a prompt extending the saved session restores it: the state is not rolled back but reloaded
+        let mut extended = history.clone();
+        extended.extend([7, 9]);
+        let warm = request(extended.clone(), 3, 0.0, 1);
+        let (got, st) = generate(&gpu, &warm);
+        assert_eq!(
+            st.cached_tokens,
+            history.len(),
+            "{arch}: the saved session is reused"
+        );
+        assert_eq!(warm.prefill.cached.load(Ordering::Relaxed), history.len());
+        assert_eq!(
+            warm.progress.load(Ordering::Relaxed) - st.completion_tokens as u64,
+            (extended.len() - history.len()) as u64,
+            "{arch}: only the two new tokens were read"
+        );
+        let fresh = device(&path, 64, Split::Layers(2), 0).expect("fresh engine");
+        let (want, _) = generate(&fresh, &request(extended.clone(), 3, 0.0, 1));
+        assert_eq!(
+            got, want,
+            "{arch}: the reused state continues like a cold one"
+        );
+        // 4. a prompt equal to a saved session starts its reply from the session's own logits
+        let exact = request(history.clone(), 3, 0.0, 1);
+        let (repeat, st) = generate(&gpu, &exact);
+        assert_eq!(st.cached_tokens, history.len(), "{arch}: the whole session");
+        assert_eq!(
+            exact.progress.load(Ordering::Relaxed) - st.completion_tokens as u64,
+            0,
+            "{arch}: nothing was read"
+        );
+        let fresh = device(&path, 64, Split::Layers(2), 0).expect("fresh engine");
+        let (want, _) = generate(&fresh, &request(history.clone(), 3, 0.0, 1));
+        assert_eq!(
+            repeat, want,
+            "{arch}: the stored logits continue like a cold run"
+        );
+        // 5. a branch off the live sequence (not the snapshot) resets, as before
+        let mut branch = history[..2].to_vec();
+        branch.extend([50, 51, 52]);
+        let (_, st) = generate(&gpu, &request(branch, 2, 0.0, 1));
+        assert_eq!(st.cached_tokens, 0, "{arch}: a divergent branch resets");
+    }
 }
 
 // covers S19-R072

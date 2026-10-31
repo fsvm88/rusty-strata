@@ -57,7 +57,18 @@ pub struct GpuBackedEngine {
     /// The logits of the last step of the live sequence, for a slot save (S19-R103): the token ids come from the
     /// engine's own history, the logits from the server's decode loop.
     session: Mutex<Option<Vec<f32>>>,
+    /// Saved sessions of the recurrent engines, newest last (S19-R105): the `qwen4exp`/`qwen35moe` state cannot be
+    /// rolled back, so a request that shares a prefix with one of them restores it rather than reading the prefix
+    /// again. Bounded by [`SNAPSHOT_ENTRIES`] and [`SNAPSHOT_BYTES`]; dropped with the model.
+    snapshots: Mutex<Vec<Snapshot>>,
 }
+
+/// How many saved sessions the recurrent device engines keep (S19-R105), as the CPU engine's snapshot count
+/// (`DEFAULT_PROMPT_CACHE`, S10-R005): a prompt end and an end of reply per conversation.
+const SNAPSHOT_ENTRIES: usize = 6;
+/// The byte budget of those sessions (S19-R105), as the CPU engine's snapshot budget (S10-R005): a `qwen4exp` session
+/// is around 120 MB on the real pack, so two fit and several small-model sessions do.
+const SNAPSHOT_BYTES: usize = 1 << 30;
 
 /// The adapter of one engine. The qwen4exp and qwen35moe engines borrow their adapter for `'static` (they hold the device
 /// side of the layers), so that adapter is leaked, once per engine; the dense engines borrow only for the call and the
@@ -125,6 +136,58 @@ impl Live {
             Self::Qwen35(h) => h.split_k(),
         }
     }
+
+    /// The tokens of the live sequence, in order.
+    fn history(&self) -> &[u32] {
+        match self {
+            Self::Dense(h) => h.history(),
+            Self::Qwen4(h) => h.history(),
+            Self::Qwen35(h) => h.history(),
+        }
+    }
+
+    /// Whether this engine is one of the recurrent two (`qwen4exp`, `qwen35moe`): no `truncate_to`, so a prefix is
+    /// reused from a snapshot instead (S19-R105).
+    fn is_recurrent(&self) -> bool {
+        matches!(self, Self::Qwen4(_) | Self::Qwen35(_))
+    }
+
+    /// Whether an earlier error left the sequence failed (D7).
+    fn is_failed(&self) -> bool {
+        match self {
+            Self::Dense(_) => false, // the dense path recovers through `truncate_to`'s SequenceFailed
+            Self::Qwen4(h) => h.is_failed(),
+            Self::Qwen35(h) => h.is_failed(),
+        }
+    }
+
+    /// The session as a slot file, for the snapshot cache (S19-R105). `None` for the dense engines (their reuse is
+    /// S19-R101's rollback, no snapshots needed).
+    fn snapshot_bytes(&self, logits: &[f32]) -> Option<Result<Vec<u8>, DeviceError>> {
+        match self {
+            Self::Qwen4(h) => Some(h.slot_bytes(logits)),
+            Self::Qwen35(h) => Some(h.slot_bytes(logits)),
+            Self::Dense(_) => None,
+        }
+    }
+
+    /// Installs a snapshot's state and returns its logits (S19-R105). The bytes are the engine's own `slot_bytes`.
+    fn load_snapshot(&mut self, bytes: &[u8]) -> Result<Vec<f32>, DeviceError> {
+        match self {
+            Self::Qwen4(h) => h.load_slot(bytes).map(|(_, logits)| logits),
+            Self::Qwen35(h) => h.load_slot(bytes).map(|(_, logits)| logits),
+            Self::Dense(_) => Err(DeviceError::Gpu(GpuError::Unsupported(
+                "snapshots are for the recurrent engines".into(),
+            ))),
+        }
+    }
+}
+
+/// One saved session of a recurrent device engine (S19-R105): the token ids it covers and the engine's own slot bytes
+/// (state plus the logits after the last fed token), ready for `load_slot`.
+struct Snapshot {
+    ids: Vec<u32>,
+    bytes: Vec<u8>,
 }
 
 impl GpuBackedEngine {
@@ -182,6 +245,7 @@ impl GpuBackedEngine {
             stop: special.eog,
             live: Mutex::new(None),
             session: Mutex::new(None),
+            snapshots: Mutex::new(Vec::new()),
         };
         let live = engine.build()?;
         *engine.slot() = Some(live);
@@ -221,6 +285,45 @@ impl GpuBackedEngine {
 
     fn set_session(&self, logits: Option<Vec<f32>>) {
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = logits;
+    }
+
+    /// Keeps `bytes` as the saved session of `ids` (S19-R105), newest last, evicting oldest-first once the entries or
+    /// the byte budget are over. A session bigger than the whole budget is not kept.
+    fn push_snapshot(&self, ids: Vec<u32>, bytes: Vec<u8>) {
+        if ids.is_empty() || bytes.len() > SNAPSHOT_BYTES {
+            return;
+        }
+        let mut g = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        g.retain(|s| s.ids != ids);
+        g.push(Snapshot { ids, bytes });
+        while g.len() > SNAPSHOT_ENTRIES
+            || g.iter().map(|s| s.bytes.len()).sum::<usize>() > SNAPSHOT_BYTES
+        {
+            g.remove(0);
+        }
+    }
+
+    /// The longest saved session whose ids are a prefix of `ids` (S19-R105): two prefixes of one prompt are equal
+    /// when they are equally long, so the length picks one.
+    fn best_snapshot(&self, ids: &[u32]) -> Option<Vec<u8>> {
+        let g = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        g.iter()
+            .filter(|s| !s.ids.is_empty() && s.ids.len() <= ids.len() && ids.starts_with(&s.ids))
+            .max_by_key(|s| s.ids.len())
+            .map(|s| s.bytes.clone())
+    }
+
+    fn clear_snapshots(&self) {
+        self.snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Builds the device stack. `Auto` takes the largest prefix that fits the free memory minus the reserve, and a
@@ -305,6 +408,7 @@ impl Engine for GpuBackedEngine {
         let freed = self.slot().take().is_some();
         if freed {
             self.set_session(None);
+            self.clear_snapshots();
         }
         freed
     }
@@ -366,6 +470,10 @@ impl Engine for GpuBackedEngine {
             Live::Qwen35(d) => d.load_slot(&bytes).map_err(slot_fail)?,
         };
         self.set_session(Some(logits));
+        // the restored session is a saved session too (S19-R105): an immediate repeat or follow-up reuses it
+        if h.is_recurrent() {
+            self.push_snapshot(ids.clone(), bytes.clone());
+        }
         Ok(SlotInfo {
             tokens: ids.len(),
             bytes: bytes.len() as u64,
@@ -391,10 +499,12 @@ impl Engine for GpuBackedEngine {
         let h = guard
             .as_mut()
             .ok_or_else(|| EngineError::Failed("the device engine is not loaded".into()))?;
-        // Prefix reuse (S19-R101): the dense (attention-only) engine keeps the longest common prefix of the prompt
-        // with its history, but always feeds the last prompt token (only a fed token has logits). The recurrent
-        // engines (qwen4exp, qwen35moe) keep the reset and reuse nothing.
-        let reused = match h {
+        // Prefix reuse. The dense (attention-only) engine keeps the longest common prefix of the prompt with its
+        // history by rolling the position back, but always feeds the last prompt token (only a fed token has logits;
+        // S19-R101). The recurrent engines (qwen4exp, qwen35moe) cannot roll back: they continue from the live history
+        // when it is a strict prefix of the prompt, and otherwise restore the longest saved session that is one
+        // (S19-R105). `seed` carries the logits a restored session already has when it covers the whole prompt.
+        let (reused, seed) = match h {
             Live::Dense(d) => {
                 let common = d
                     .history()
@@ -404,22 +514,49 @@ impl Engine for GpuBackedEngine {
                     .count();
                 let reused = common.min(req.ids.len() - 1);
                 match d.truncate_to(reused) {
-                    Ok(()) => reused,
+                    Ok(()) => (reused, None),
                     // a sequence failed by an earlier request starts over, as every request did before (D7)
                     Err(DeviceError::SequenceFailed) => {
                         d.reset();
-                        0
+                        (0, None)
                     }
                     Err(e) => return Err(engine_error(e)),
                 }
             }
             Live::Qwen4(_) | Live::Qwen35(_) => {
-                h.reset();
-                0
+                let live = h.history().len();
+                let common = h
+                    .history()
+                    .iter()
+                    .zip(&req.ids)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if !h.is_failed() && common == live && req.ids.len() > live {
+                    (common, None) // the live state already covers the prefix: feed only the rest
+                } else if let Some(bytes) = self.best_snapshot(&req.ids) {
+                    match h.load_snapshot(&bytes) {
+                        Ok(stored) => {
+                            let len = h.history().len();
+                            if len == req.ids.len() {
+                                (len, Some(stored))
+                            } else {
+                                (len, None)
+                            }
+                        }
+                        Err(DeviceError::SequenceFailed) => {
+                            h.reset();
+                            (0, None)
+                        }
+                        Err(e) => return Err(engine_error(e)),
+                    }
+                } else {
+                    h.reset();
+                    (0, None)
+                }
             }
         };
         req.prefill.start(req.ids.len(), reused);
-        let mut logits = Vec::new();
+        let mut logits = seed.unwrap_or_default();
         for (i, &t) in req.ids[reused..].iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(GenStats {
@@ -433,6 +570,15 @@ impl Engine for GpuBackedEngine {
             logits = h.step(self.gpu.get(), t).map_err(engine_error)?;
             req.progress.fetch_add(1, Ordering::Relaxed);
             req.prefill.advance(reused + i + 1);
+        }
+        // The state at the prompt's end is a saved session too (S19-R105): an identical repeat or a shorter
+        // follow-up reuses it, as the CPU engine's end-of-prompt snapshot does. `logits` is empty only when nothing
+        // was fed (a session covering the whole prompt is already saved).
+        if h.is_recurrent()
+            && !logits.is_empty()
+            && let Some(Ok(bytes)) = h.snapshot_bytes(&logits)
+        {
+            self.push_snapshot(req.ids.clone(), bytes);
         }
         // the server's own decode loop with no drafts: one token per step, the engine sampler on the host logits
         let sampling = SamplerParams {
@@ -476,7 +622,21 @@ impl Engine for GpuBackedEngine {
             Err(DecodeError::Sampler(s)) => return Err(EngineError::Failed(s.to_string())),
         };
         // the live sequence's last logits, for a later slot save (S19-R103)
-        self.set_session(Some(run.last.clone()));
+        let last = run.last.clone();
+        self.set_session(Some(last.clone()));
+        // keep the recurrent engines' new state as a saved session (S19-R105): the next request of the same chat
+        // restores it instead of reading the prompt again
+        drop(run);
+        if h.is_recurrent()
+            && let Some(bytes) = h.snapshot_bytes(&last)
+        {
+            match bytes {
+                Ok(bytes) => self.push_snapshot(h.history().to_vec(), bytes),
+                Err(e) => {
+                    tracing::info!(target: "strata::request", "session snapshot skipped: {e}");
+                }
+            }
+        }
         Ok(GenStats {
             completion_tokens: produced,
             cached_tokens: reused,
