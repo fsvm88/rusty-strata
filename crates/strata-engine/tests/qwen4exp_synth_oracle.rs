@@ -205,6 +205,7 @@ fn write_oracle_gguf_sections1111() {
 }
 
 // covers S17-R004
+// covers S04-R020
 // covers S04-R070
 #[test]
 fn logits_and_top1_match_the_llama_cpp_oracle() {
