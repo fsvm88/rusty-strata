@@ -131,17 +131,6 @@ pub type PrefillProbe = Arc<dyn Fn(usize, &[u32]) -> Result<(), OutOfMemory> + S
 const CACHE_BYTES: usize = 1 << 30;
 const CACHE_ENTRIES: usize = 6;
 
-/// Slot files have no kind for `qwen3moe` yet (spec S17b, Q2): save and restore are refused with this message.
-const QWEN3_NO_SLOTS: &str = "slot files are not implemented for the qwen3moe architecture yet";
-
-/// Slot files have no kind for `qwen2moe` yet (spec S17c, Q1): save and restore are refused with this message.
-const QWEN2_NO_SLOTS: &str = "slot files are not implemented for the qwen2moe architecture yet";
-
-/// Slot files have no kind for `llama` with experts (Mixtral) yet (spec S17d, Q1): save and restore are refused with this
-/// message.
-const MIXTRAL_NO_SLOTS: &str =
-    "slot files are not implemented for the mixtral (llama with experts) architecture yet";
-
 /// The architectures the reference engine runs.
 enum AnyModel {
     Qwen35(Box<Qwen35Moe<'static>>),
@@ -640,15 +629,9 @@ impl Engine for CpuEngine {
         let bytes = match &state {
             AnyState::Qwen35(s) => Slot::encode_qwen35(&w.model_id, &ids, s, &logits),
             AnyState::Qwen4(s) => Slot::encode_qwen4(&w.model_id, &ids, s, &logits),
-            AnyState::Qwen3(_) => {
-                return Err(SlotFail::Refused(QWEN3_NO_SLOTS.into()));
-            }
-            AnyState::Qwen2(_) => {
-                return Err(SlotFail::Refused(QWEN2_NO_SLOTS.into()));
-            }
-            AnyState::Mixtral(_) => {
-                return Err(SlotFail::Refused(MIXTRAL_NO_SLOTS.into()));
-            }
+            AnyState::Qwen3(s) => Slot::encode_qwen3(&w.model_id, &ids, s, &logits),
+            AnyState::Qwen2(s) => Slot::encode_qwen2(&w.model_id, &ids, s, &logits),
+            AnyState::Mixtral(s) => Slot::encode_mixtral(&w.model_id, &ids, s, &logits),
         };
         crate::slots::write_atomic(path, &bytes)
             .map_err(|e| SlotFail::Failed(format!("{}: {e}", path.display())))?;
@@ -663,24 +646,15 @@ impl Engine for CpuEngine {
         let w = self
             .weights()
             .map_err(|e| SlotFail::Failed(e.to_string()))?;
-        if matches!(w.model, AnyModel::Qwen3(_)) {
-            return Err(SlotFail::Refused(QWEN3_NO_SLOTS.into()));
-        }
-        if matches!(w.model, AnyModel::Qwen2(_)) {
-            return Err(SlotFail::Refused(QWEN2_NO_SLOTS.into()));
-        }
-        if matches!(w.model, AnyModel::Mixtral(_)) {
-            return Err(SlotFail::Refused(MIXTRAL_NO_SLOTS.into()));
-        }
         let slot =
             Slot::decode(&bytes, &w.model_id).map_err(|e| SlotFail::Refused(e.to_string()))?;
         let (ids, logits) = (slot.ids.clone(), slot.logits.clone());
         let state = match &w.model {
             AnyModel::Qwen35(m) => slot.into_qwen35(m).map(AnyState::Qwen35),
             AnyModel::Qwen4(m) => slot.into_qwen4(m).map(AnyState::Qwen4),
-            AnyModel::Qwen3(_) | AnyModel::Qwen2(_) | AnyModel::Mixtral(_) => {
-                unreachable!("refused above")
-            }
+            AnyModel::Qwen3(m) => slot.into_qwen3(m).map(AnyState::Qwen3),
+            AnyModel::Qwen2(m) => slot.into_qwen2(m).map(AnyState::Qwen2),
+            AnyModel::Mixtral(m) => slot.into_mixtral(m).map(AnyState::Mixtral),
         }
         .map_err(|e| SlotFail::Refused(e.to_string()))?;
         let size = state.bytes();

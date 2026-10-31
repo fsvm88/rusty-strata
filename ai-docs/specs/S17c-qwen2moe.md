@@ -150,7 +150,7 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
   their sum (`norm_w = false`). Checked by the reference (R004), and by a direct test that the engine's routed output for a
   token equals the sum of the unnormalised weighted expert outputs.
 - **S17c-R010 Server:** `serve` (CPU engine) loads a `qwen2moe` file and generates greedy tokens equal to the engine's own greedy
-  loop; `--mtp` is refused for this arch; slot save and restore are refused with a qwen2moe message (not implemented, see Q2); an
+  loop; `--mtp` is refused for this arch; slot save/restore round-trips the attention-only state (slot kind 4); an
   unknown architecture is still refused with the supported list (S17-R001).
 - **S17c-R011 Oracle (llama.cpp):** logits of the synthetic model from `libllama` (CPU, the fork built from a copy, `tools/oracle/`)
   agree with this engine within 1e-4 absolute, and the top-1 token agrees at every position, in a configuration where both sides use
@@ -247,8 +247,10 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
 - R008(b): `tests/qwen2moe_oracle.rs::quantised_logits_match_the_llama_cpp_oracle` (seed 55, passes, worst 4.8e-7). Seed sweep
   (`STRATA_ORACLE_SEED` in the writer, `dump_trace`; not a committed test): seeds 1, 4, 6, 8, 10 within 1.1e-6; seed 2
   (= seed 3) 9.5e-3 at position 4; seed 12 (= seed 13) 2.8e-3 at position 1 (U12, cause established).
-- R010: `crates/strata-server/tests/qwen2moe.rs` (3 tests, pass): greedy tokens equal the engine loop; `--mtp`, slot save and
-  slot restore are refused with a qwen2moe message.
+- R010: `crates/strata-server/tests/qwen2moe.rs` (3 tests, pass): greedy tokens equal the engine loop; `--mtp` is refused
+  with a qwen2moe message; a saved session restores into a second engine and serves the same tokens.
+  `crates/strata-engine/tests/slotfile.rs` (`qwen2moe_sessions_round_trip`, pass): the slot resumes bit-identically and
+  re-encodes to the same bytes.
 - R011: `crates/strata-engine/tests/qwen2moe_oracle.rs` (1 test, passes): the GGUF bytes match the fixture's SHA-256; logits
   within 1e-4 of the committed llama.cpp output at all 9 positions; top-1 equal at every position. **Worst absolute difference
   4.5e-6** (F32 KV, flash attention off, CPU; the same harness build whose qwen3moe body reproduces the committed fixture byte
@@ -262,6 +264,6 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
 - Not run: any real `qwen2moe` file (U2); speed (U10); llama.cpp's default configuration (U11).
 
 ## Open questions
-- Q1 Slot files for `qwen2moe`: not implemented; the server refuses save and restore for this arch (same as S17b-Q2). Needs a new
-  slot kind and its spec entry before it can be added.
+- Q1 Slot files for `qwen2moe`: **closed.** Slot kind 4 (`Slot::encode_qwen2`/`into_qwen2`) stores the
+  attention-only `SeqState`; the CPU engine saves and restores it (same encoding as S17b-Q2).
 - Q2 Tokenizer `pre = qwen2` (U5): needed before real files can be served; the S02 spec owns it.

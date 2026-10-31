@@ -8,11 +8,22 @@ use sha2::{Digest, Sha256};
 
 use crate::attention::{KvCache, KvFormat, KvStore};
 use crate::deltanet::LinearState;
+use crate::mixtral::Mixtral;
 use crate::model::{LayerState, ModelError, Qwen35Moe, SeqState};
 use crate::model4::{Qwen4Exp, SeqState4};
+use crate::qwen2moe::Qwen2Moe;
+use crate::qwen3moe::Qwen3Moe;
 
 const MAGIC: &[u8] = b"STRATASLOT";
 const VERSION: u8 = 2; // 2: attention layers also carry their QSA indexer keys
+/// State kinds, one per architecture. Kinds 1 and 2 predate kinds 3 to 5; the encoding of the attention-only state is
+/// the one of `qwen35moe` (position and per-layer `LayerState`s), with no linear layers (S17b-R009, S17c-R010,
+/// S17d-R010).
+const KIND_QWEN35: u8 = 1;
+const KIND_QWEN4: u8 = 2;
+const KIND_QWEN3MOE: u8 = 3;
+const KIND_QWEN2MOE: u8 = 4;
+const KIND_MIXTRAL: u8 = 5;
 
 /// Why a session file cannot be used.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -233,16 +244,31 @@ impl Slot {
     /// Encodes a `qwen35moe` session.
     #[must_use]
     pub fn encode_qwen35(model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8> {
-        let mut w = header(model_id, 1, ids, logits);
-        w.u32(st.pos);
-        layers_to(&mut w, &st.layers);
-        seal(w)
+        Self::encode_seq(model_id, KIND_QWEN35, ids, st, logits)
+    }
+
+    /// Encodes a `qwen3moe` session (S17b-R009): its state is the attention-only [`SeqState`].
+    #[must_use]
+    pub fn encode_qwen3(model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8> {
+        Self::encode_seq(model_id, KIND_QWEN3MOE, ids, st, logits)
+    }
+
+    /// Encodes a `qwen2moe` session (S17c-R010): its state is the attention-only [`SeqState`].
+    #[must_use]
+    pub fn encode_qwen2(model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8> {
+        Self::encode_seq(model_id, KIND_QWEN2MOE, ids, st, logits)
+    }
+
+    /// Encodes a Mixtral session (S17d-R010): its state is the attention-only [`SeqState`].
+    #[must_use]
+    pub fn encode_mixtral(model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8> {
+        Self::encode_seq(model_id, KIND_MIXTRAL, ids, st, logits)
     }
 
     /// Encodes a `qwen4exp` session.
     #[must_use]
     pub fn encode_qwen4(model_id: &str, ids: &[u32], st: &SeqState4, logits: &[f32]) -> Vec<u8> {
-        let mut w = header(model_id, 2, ids, logits);
+        let mut w = header(model_id, KIND_QWEN4, ids, logits);
         w.u32(st.pos);
         layers_to(&mut w, &st.layers);
         w.f32s(&st.ple_hist);
@@ -250,6 +276,14 @@ impl Slot {
         for p in &st.prev {
             w.0.extend(p.to_le_bytes());
         }
+        seal(w)
+    }
+
+    /// Encodes a state that is a position and per-layer [`LayerState`]s (kinds 1 and 3 to 5).
+    fn encode_seq(model_id: &str, kind: u8, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8> {
+        let mut w = header(model_id, kind, ids, logits);
+        w.u32(st.pos);
+        layers_to(&mut w, &st.layers);
         seal(w)
     }
 
@@ -300,16 +334,50 @@ impl Slot {
     /// # Errors
     /// [`SlotError::Mismatch`].
     pub fn into_qwen35(self, m: &Qwen35Moe) -> Result<SeqState, SlotError> {
-        if self.kind != 1 {
+        self.into_seq(KIND_QWEN35, m.hp.head_dim, m.hp.n_head_kv, m.new_state())
+    }
+
+    /// Binds the state to a `qwen3moe` model, checking its shape (S17b-R009).
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`].
+    pub fn into_qwen3(self, m: &Qwen3Moe) -> Result<SeqState, SlotError> {
+        self.into_seq(KIND_QWEN3MOE, m.hp.head_dim, m.hp.n_head_kv, m.new_state())
+    }
+
+    /// Binds the state to a `qwen2moe` model, checking its shape (S17c-R010).
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`].
+    pub fn into_qwen2(self, m: &Qwen2Moe) -> Result<SeqState, SlotError> {
+        self.into_seq(KIND_QWEN2MOE, m.hp.head_dim, m.hp.n_head_kv, m.new_state())
+    }
+
+    /// Binds the state to a Mixtral model, checking its shape (S17d-R010).
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`].
+    pub fn into_mixtral(self, m: &Mixtral) -> Result<SeqState, SlotError> {
+        self.into_seq(KIND_MIXTRAL, m.hp.head_dim, m.hp.n_head_kv, m.new_state())
+    }
+
+    /// The shared decoder of the position-and-layers kinds.
+    fn into_seq(
+        self,
+        kind: u8,
+        head_dim: usize,
+        n_head_kv: usize,
+        fresh: SeqState,
+    ) -> Result<SeqState, SlotError> {
+        if self.kind != kind {
             return Err(SlotError::Mismatch(
                 "it holds another architecture's state".into(),
             ));
         }
         let mut r = R(&self.state);
         let pos = r.u32()?;
-        let layers = layers_from(&mut r, m.hp.head_dim)?;
-        let fresh = m.new_state();
-        check_layers(&layers, &fresh.layers, pos, m.hp.n_head_kv * m.hp.head_dim)?;
+        let layers = layers_from(&mut r, head_dim)?;
+        check_layers(&layers, &fresh.layers, pos, n_head_kv * head_dim)?;
         if pos as usize != self.ids.len() {
             return Err(SlotError::Mismatch(
                 "position and prompt length differ".into(),
@@ -323,7 +391,7 @@ impl Slot {
     /// # Errors
     /// [`SlotError::Mismatch`].
     pub fn into_qwen4(self, m: &Qwen4Exp) -> Result<SeqState4, SlotError> {
-        if self.kind != 2 {
+        if self.kind != KIND_QWEN4 {
             return Err(SlotError::Mismatch(
                 "it holds another architecture's state".into(),
             ));

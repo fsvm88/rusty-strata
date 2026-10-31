@@ -1,5 +1,5 @@
 //! S17b-R009 at the server boundary: the CPU engine loads a `qwen3moe` file, generates the same greedy tokens as the
-//! engine's own loop, and refuses what this architecture does not have (MTP, slot files) with a plain message.
+//! engine's own loop, saves and restores its sessions, and refuses MTP with a plain message.
 #![allow(missing_docs)]
 
 // the tiny random qwen3moe fixture from the engine tests (included from its file, not copied; tokenizer keys added
@@ -15,7 +15,7 @@ use strata_engine::qwen3moe::Qwen3Moe;
 use strata_engine::sampler::SamplerParams;
 use strata_gguf::{GgufSet, Value};
 use strata_server::cpu::CpuEngine;
-use strata_server::engine::{Engine, GenRequest, Prefill, SlotFail};
+use strata_server::engine::{Engine, GenRequest, Prefill};
 
 const PROMPT: [u32; 6] = [5, 17, 3, 9, 41, 2];
 
@@ -102,18 +102,24 @@ fn serve_generates_the_engine_greedy_tokens() {
 
 // covers S17b-R009
 #[test]
-fn mtp_and_slot_files_are_refused_for_qwen3moe_with_a_message() {
+fn mtp_is_refused_for_qwen3moe_with_a_message() {
     let path = fixture("refuse");
     let e = CpuEngine::open_lazy(&path, "m", 1024).unwrap();
     let mtp_msg = match e.with_mtp(&path) {
         Err(err) => err.to_string(),
         Ok(_) => panic!("--mtp must be refused for qwen3moe"),
     };
+    std::fs::remove_file(&path).unwrap();
     assert!(
         mtp_msg.contains("qwen4exp") && mtp_msg.contains("qwen3moe"),
         "{mtp_msg}"
     );
+}
 
+// covers S17b-R009
+#[test]
+fn a_session_saves_and_restores_through_the_cpu_engine() {
+    let path = fixture("slot");
     let e = CpuEngine::open_lazy(&path, "m", 1024).unwrap();
     e.generate(
         &greedy(2, PROMPT.to_vec()),
@@ -122,30 +128,23 @@ fn mtp_and_slot_files_are_refused_for_qwen3moe_with_a_message() {
     )
     .unwrap();
     let slot = std::env::temp_dir().join(format!("strata-q3srv-slot-{}.bin", std::process::id()));
-    let refused = match e.slot_save(&slot) {
-        Err(SlotFail::Refused(msg)) => msg,
-        Err(other) => panic!("expected a refusal, got {other:?}"),
-        Ok(_) => panic!("slot save must be refused for qwen3moe"),
-    };
-    std::fs::remove_file(&path).unwrap();
-    assert!(refused.contains("qwen3moe"), "{refused}");
-    assert!(!slot.exists());
-}
-
-// covers S17b-R009
-#[test]
-fn slot_restore_is_refused_for_qwen3moe_with_a_message() {
-    let path = fixture("restore");
-    let e = CpuEngine::open_lazy(&path, "m", 1024).unwrap();
-    // any readable file: the refusal is about the architecture, not the content
-    let slot = std::env::temp_dir().join(format!("strata-q3srv-rslot-{}.bin", std::process::id()));
-    std::fs::write(&slot, b"not a slot file").unwrap();
-    let refused = match e.slot_restore(&slot) {
-        Err(SlotFail::Refused(msg)) => msg,
-        Err(other) => panic!("expected a refusal, got {other:?}"),
-        Ok(_) => panic!("slot restore must be refused for qwen3moe"),
-    };
+    let saved = e.slot_save(&slot).expect("the session must save");
+    assert_eq!(saved.tokens, PROMPT.len());
+    assert_eq!(std::fs::metadata(&slot).unwrap().len(), saved.bytes);
+    // a second engine restores the file, and serving the same prompt from the restored state produces the same tokens
+    let e2 = CpuEngine::open_lazy(&path, "m", 1024).unwrap();
+    let restored = e2.slot_restore(&slot).expect("the session must restore");
+    assert_eq!(restored.tokens, saved.tokens);
+    assert_eq!(restored.bytes, saved.bytes);
+    assert_eq!(restored.bytes, std::fs::metadata(&slot).unwrap().len());
+    let mut out = Vec::new();
+    e2.generate(
+        &greedy(2, PROMPT.to_vec()),
+        &AtomicBool::new(false),
+        &mut |t| out.push(t),
+    )
+    .unwrap();
+    assert_eq!(out, engine_greedy(&path, 2));
     std::fs::remove_file(&path).unwrap();
     std::fs::remove_file(&slot).unwrap();
-    assert!(refused.contains("qwen3moe"), "{refused}");
 }

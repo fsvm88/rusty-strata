@@ -30,7 +30,7 @@ Status column is the spec's own status line. Coverage is what `cargo run -q -p x
 | [S07](specs/S07-kv-and-state.md) | KV cache and recurrent state | drafted, partial (KV formats f32/f16/int8/q4_0/k8v4); resident window R005 not implemented |
 | [S08](specs/S08-expert-placement.md) | Expert placement, cache, offload | partial: profile file and placement planner implemented and tested, not wired into an engine; adaptive tier R013 and VRAM elastic R016 not implemented |
 | [S09](specs/S09-prefill.md) | Prefill (chunked, batched) | implemented (batched prefill bit-identical to token-by-token) |
-| [S10](specs/S10-conversation-cache.md) | Conversation / prompt cache, slot save-restore | partial: LRU prefix cache implemented and tested |
+| [S10](specs/S10-conversation-cache.md) | Conversation / prompt cache, slot save-restore | partial: LRU prefix cache implemented and tested; slot files implemented for all five CPU architectures (synthetic-model round trips only, no real-model slot run) |
 | [S11](specs/S11-backend-and-numerics.md) | Backend abstraction, numerics contract, kernels | partial: scalar reference kernels; AVX2 integer and f32 dot kernels (ADR 0007); no AVX-512/NEON; wgpu spike and the S19 G1 and G2 device layers (R013, test-only); HIP not started |
 | [S12](specs/S12-server-api.md) | HTTP server master spec | partial (see S12a-S12h) |
 | [S12a](specs/S12a-openai-chat.md) | OpenAI Chat Completions | implemented for the text subset |
@@ -38,7 +38,7 @@ Status column is the spec's own status line. Coverage is what `cargo run -q -p x
 | [S12c](specs/S12c-responses.md) | OpenAI Responses (Codex subset) | implemented, stateless |
 | [S12d](specs/S12d-tool-calls.md) | Tool calls (parser, OpenAI wire shape) | implemented for the basic path; forced `tool_choice`; streamed arguments on OpenAI Chat (R012), Anthropic Messages and Responses (R013); value and block ends of upstream #210 (R015: a value may hold `</parameter>`, `</tool_call>`; MockEngine tests only); reasoning rescue of calls written inside `<think>`, with the recovery forms too (R014, R016; upstream rescues only the template form); custom-tool input not streamed; no real-model stream measured |
 | [S12e](specs/S12e-structured-output.md) | Structured output (`response_format`) | implemented; mock-tested plus one real-model smoke run |
-| [S12f](specs/S12f-slots.md) | Slot save/restore | implemented; real-model verified |
+| [S12f](specs/S12f-slots.md) | Slot save/restore | implemented for all five CPU architectures; synthetic-model round trips, no real-model slot run |
 | [S12g](specs/S12g-mcp-client.md) | MCP client hub (stdio and Streamable HTTP) | implemented and tested: config/import, hub, both transports, results (R002–R013) and the opt-in chat tool loop with `strata_mcp` events, `GET /mcp`, own-page/structured/forced rules (R001, R014–R021); upstream tests 1–25 ported; no real MCP server run |
 | [S12h](specs/S12h-security.md) | Host/Origin/CORS protection | implemented |
 | [S12-test-ledger](specs/S12-test-ledger.md) | Upstream test names grouped by area (input to S12) | reference |

@@ -140,8 +140,8 @@ by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, whi
   greedy flips only inside the margin. **Met** on the committed seed. A seed sweep (not committed; seeds 1-12, 7 distinct models)
   agrees with llama.cpp to under 1e-6 at every position.
 - **S17b-R009 Server:** `serve` (CPU engine) loads a `qwen3moe` file and generates greedy tokens equal to the
-  engine's own greedy loop; `--mtp` is refused for this arch; slot save/restore is refused with a message (not
-  implemented, see below); an unknown architecture is still refused with the supported list (S17-R001).
+  engine's own greedy loop; `--mtp` is refused for this arch; slot save/restore round-trips the attention-only state
+  (slot kind 3; see the test plan); an unknown architecture is still refused with the supported list (S17-R001).
 - **S17b-R010 Oracle (llama.cpp):** logits of the synthetic model from `libllama` (CPU, the fork built from a copy,
   `tools/oracle/`) agree with this engine within 1e-4 absolute, and the top-1 token agrees at every position, in a
   configuration where both sides use full-precision KV and no flash attention. **Status: met (committed test
@@ -155,7 +155,8 @@ by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, whi
 - R004: `tests/qwen3moe_reference.rs`, f64 code with its own RMS, RoPE, attention, router and SwiGLU; shares only the
   dequantiser with the engine.
 - R005-R008: `tests/qwen3moe.rs`.
-- R009: `crates/strata-server/tests/qwen3moe.rs` (tokenizer keys added through the fixture's `extra` hook).
+- R009: `crates/strata-server/tests/qwen3moe.rs` (tokenizer keys added through the fixture's `extra` hook), plus
+  `crates/strata-engine/tests/slotfile.rs` for the slot encoding (kind 3).
 - R010: `crates/strata-engine/tests/qwen3moe_oracle.rs` (committed llama.cpp output; regeneration in `tools/oracle/README.md`).
 
 ## Unverified items (honest list)
@@ -184,8 +185,10 @@ by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, whi
   the f64 reference to about 1e-6 relative. The quantised model agrees to 8.4e-8 of the largest logit with the Q8_0 activation
   rule (8.5% without it).
 - R008(b): `tests/qwen3moe_oracle.rs::quantised_logits_match_the_llama_cpp_oracle` (passes, worst 4.8e-7 over 9 positions).
-- R009: `crates/strata-server/tests/qwen3moe.rs` (3 tests, pass): greedy tokens equal the engine loop; `--mtp`, slot
-  save and slot restore are refused with a qwen3moe message.
+- R009: `crates/strata-server/tests/qwen3moe.rs` (3 tests, pass): greedy tokens equal the engine loop; `--mtp` is
+  refused with a qwen3moe message; a saved session restores into a second engine and serves the same tokens.
+  `crates/strata-engine/tests/slotfile.rs` (`qwen3moe_sessions_round_trip`, pass): the slot resumes bit-identically
+  and re-encodes to the same bytes.
 - R010: `tests/qwen3moe_oracle.rs` (1 test, passes): the GGUF bytes must match the fixture's SHA-256; logits within
   1e-4 absolute of the committed llama.cpp output at all 9 positions; top-1 equal at every position. Met in the
   F32-KV, no-flash-attention configuration (U5). Coverage in the xtask report: 10 of 10 for S17b.
@@ -193,5 +196,6 @@ by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, whi
 
 ## Open questions
 - Q1 Whether to share the `model::SeqState`/`Checkpoint` types (done: `qwen3moe` uses them, all layers `LayerState::Attn`).
-- Q2 Slot files for `qwen3moe` (`slotfile.rs` kinds 1 and 2 today): not implemented; the server refuses save/restore for
-  this arch. Needs a new slot kind and its spec entry before it can be added.
+- Q2 Slot files for `qwen3moe`: **closed.** Slot kind 3 (`Slot::encode_qwen3`/`into_qwen3`) stores the
+  attention-only `SeqState`; the CPU engine saves and restores it. Covered by `tests/slotfile.rs` and
+  `crates/strata-server/tests/qwen3moe.rs`.

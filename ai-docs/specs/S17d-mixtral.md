@@ -158,7 +158,7 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
 - **S17d-R009 Renormalised router:** the selected experts' weights are the softmax probabilities divided by their sum. Checked against an
   f64 expectation computed from the raw tensors (tests/mixtral.rs), and the unnormalised variant differs by more than 1e-3, so the flag is not ignored.
 - **S17d-R010 Server:** `serve` (CPU engine) loads a Mixtral file and generates greedy tokens equal to the engine's own greedy loop; `--mtp` is
-  refused with a message naming the architecture (`"llama"`); slot save and restore are refused with a mixtral message (not implemented, Q1);
+  refused with a message naming the architecture (`"llama"`); slot save/restore round-trips the attention-only state (slot kind 5);
   a dense llama is refused with the supported list (S17-R001, `crates/strata-server/tests/arch.rs`, existing test, unchanged).
 - **S17d-R011 Oracle (llama.cpp):** logits of the synthetic model from `libllama` (CPU, F32 KV, flash attention off) agree with this engine
   within 1e-4 absolute, and the top-1 token agrees at every position (`tests/mixtral_oracle.rs`, fixture `testdata/oracle/mixtral_synth_f32.txt`).
@@ -222,13 +222,17 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
 - R008(a) kernel: `tests/mixtral.rs` (pass, 0.3-0.5% of the largest output). R008(b) oracle, Q8_0: `tests/mixtral_oracle.rs`
   (`quantised_logits_match_the_llama_cpp_oracle` 4.8e-7; `quantised_routing_matches_the_llama_cpp_oracle` 27 of 27 equal, weights within 3e-7).
   R008(c) f64 reference with the rule: `tests/mixtral_reference.rs` (pass, 5.6e-8; un-ignored).
-- R010: `crates/strata-server/tests/mixtral.rs` (3 pass); dense llama refusal in `tests/arch.rs` (existing, unchanged, pass).
+- R010: `crates/strata-server/tests/mixtral.rs` (3 tests, pass): greedy tokens equal the engine loop; `--mtp` is refused with a
+  mixtral message; a saved session restores into a second engine and serves the same tokens. `crates/strata-engine/tests/slotfile.rs`
+  (`mixtral_sessions_round_trip`, pass): the slot resumes bit-identically and re-encodes to the same bytes. The dense llama refusal
+  is in `tests/arch.rs` (existing, unchanged, pass).
 - R011: `crates/strata-engine/tests/mixtral_oracle.rs` (pass, F32 worst absolute difference 2.1e-6; Q8_0 4.8e-7; top-1 equal at 9 of 9 positions).
 - R012: `rope.rs` unit tests (pass).
 - Not run: any real Mixtral file (U7); speed (U13); llama.cpp's default configuration (U15).
 
 ## Open questions
-- Q1 Slot files for Mixtral: not implemented; the server refuses save and restore for this arch (as S17b-Q2, S17c-Q1). Needs a new slot kind.
+- Q1 Slot files for Mixtral: **closed.** Slot kind 5 (`Slot::encode_mixtral`/`into_mixtral`) stores the
+  attention-only `SeqState`; the CPU engine saves and restores it (same encoding as S17b-Q2, S17c-Q1).
 - Q2 (closed with U6) The quantised-MoE check: the f64 reference applies the Q8_0 activation rule; the oracle is the precision check. Real Q8
   Mixtral files still need a real-file run (Q3: the tokenizer is done).
 - Q3 (tokenizer part closed, S02-R025..R045) The SPM tokenizer is implemented. A real Mixtral file has still not been served or compared.

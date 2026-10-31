@@ -2,7 +2,10 @@
 #![allow(missing_docs)]
 mod common;
 
+use strata_engine::mixtral::Mixtral;
 use strata_engine::model::Qwen35Moe;
+use strata_engine::qwen2moe::Qwen2Moe;
+use strata_engine::qwen3moe::Qwen3Moe;
 use strata_engine::slotfile::{Slot, SlotError};
 use strata_gguf::GgufSet;
 
@@ -10,6 +13,27 @@ const PROMPT: [u32; 9] = [5, 17, 3, 90, 41, 8, 63, 2, 77];
 
 fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// Saves `$m`'s session, restores it with `$into`, continues one token on both sides, and compares the re-encoded
+/// state. The encode kind and the binding are passed so each architecture uses its own (S17b-R009, S17c-R010,
+/// S17d-R010).
+macro_rules! round_trip {
+    ($m:expr, $id:expr, $encode:path, $into:path) => {{
+        let m = &$m;
+        let mut st = m.new_state();
+        let logits = m.forward_batch(&mut st, &PROMPT).unwrap();
+        let bytes = $encode(&$id, &PROMPT, &st, &logits);
+        let back = Slot::decode(&bytes, &$id).unwrap();
+        assert_eq!(back.ids, PROMPT);
+        assert_eq!(bits(&back.logits), bits(&logits));
+        let mut resumed = $into(back, m).unwrap();
+        // the restored state re-encodes to the same bytes (the encoding is canonical)
+        assert_eq!($encode(&$id, &PROMPT, &resumed, &logits), bytes);
+        let a = m.forward(&mut resumed, 3).unwrap();
+        let b = m.forward(&mut st, 3).unwrap();
+        assert_eq!(bits(&a), bits(&b));
+    }};
 }
 
 // covers S10-R004
@@ -79,4 +103,86 @@ fn damaged_foreign_and_mismatched_files_are_refused_precisely() {
     drop(m);
     drop(set);
     std::fs::remove_file(path).unwrap();
+}
+
+// covers S17b-R009
+#[test]
+fn qwen3moe_sessions_round_trip() {
+    let path = common::tiny_qwen3moe_file("slot-q3", 31);
+    let set = GgufSet::open(&path).unwrap();
+    let m = Qwen3Moe::load(&set).unwrap();
+    let id = set.model_id().to_string();
+    round_trip!(m, id, Slot::encode_qwen3, Slot::into_qwen3);
+    drop(m);
+    drop(set);
+    std::fs::remove_file(path).unwrap();
+}
+
+// covers S17c-R010
+#[test]
+fn qwen2moe_sessions_round_trip() {
+    let path = common::tiny_qwen2moe_file("slot-q2", 32);
+    let set = GgufSet::open(&path).unwrap();
+    let m = Qwen2Moe::load(&set).unwrap();
+    let id = set.model_id().to_string();
+    round_trip!(m, id, Slot::encode_qwen2, Slot::into_qwen2);
+    drop(m);
+    drop(set);
+    std::fs::remove_file(path).unwrap();
+}
+
+// covers S17d-R010
+#[test]
+fn mixtral_sessions_round_trip() {
+    let path = common::tiny_mixtral_file("slot-mx", 33);
+    let set = GgufSet::open(&path).unwrap();
+    let m = Mixtral::load(&set).unwrap();
+    let id = set.model_id().to_string();
+    round_trip!(m, id, Slot::encode_mixtral, Slot::into_mixtral);
+    drop(m);
+    drop(set);
+    std::fs::remove_file(path).unwrap();
+}
+
+// covers S17b-R009, S17c-R010, S17d-R010
+#[test]
+fn a_slot_of_another_architecture_is_refused_by_kind() {
+    let p3 = common::tiny_qwen3moe_file("slot-kind3", 34);
+    let s3 = GgufSet::open(&p3).unwrap();
+    let m3 = Qwen3Moe::load(&s3).unwrap();
+    let p2 = common::tiny_qwen2moe_file("slot-kind2", 35);
+    let s2 = GgufSet::open(&p2).unwrap();
+    let m2 = Qwen2Moe::load(&s2).unwrap();
+    let pm = common::tiny_mixtral_file("slot-kindmx", 36);
+    let sm = GgufSet::open(&pm).unwrap();
+    let mm = Mixtral::load(&sm).unwrap();
+    // a qwen3 state sealed under another model's fingerprint passes the checksum and the model check, and is refused
+    // on the kind byte alone
+    let mut st = m3.new_state();
+    let logits = m3.forward_batch(&mut st, &PROMPT).unwrap();
+    for (id, into) in [
+        (s2.model_id().to_string(), 0),
+        (sm.model_id().to_string(), 1),
+    ] {
+        let bytes = Slot::encode_qwen3(&id, &PROMPT, &st, &logits);
+        let back = Slot::decode(&bytes, &id).unwrap();
+        let r = if into == 0 {
+            back.into_qwen2(&m2)
+        } else {
+            back.into_mixtral(&mm)
+        };
+        assert!(
+            matches!(r, Err(SlotError::Mismatch(ref e)) if e.contains("architecture")),
+            "kind {into}"
+        );
+    }
+    drop(mm);
+    drop(sm);
+    drop(m2);
+    drop(s2);
+    drop(m3);
+    drop(s3);
+    for p in [p3, p2, pm] {
+        std::fs::remove_file(p).unwrap();
+    }
 }
