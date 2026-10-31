@@ -142,6 +142,8 @@ struct AppState {
     hardware: Option<hardware::Sampler>,
     /// The web app's sampling defaults shared with every client (`POST /settings`, spec S21).
     shared: std::sync::Mutex<serde_json::Map<String, Value>>,
+    /// The tools a Codex conversation's last prompt was rendered with (spec S12c-R014); one entry, per server.
+    kept_prompt_tools: std::sync::Mutex<responses::KeptTools>,
 }
 
 type Shared = Arc<AppState>;
@@ -183,6 +185,7 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
         counter: AtomicU64::new(1),
         host_names,
         shared: std::sync::Mutex::default(),
+        kept_prompt_tools: std::sync::Mutex::default(),
     });
     if let Some(idle) = state.config.idle_unload.filter(|d| !d.is_zero()) {
         spawn_idle_unloader(Arc::downgrade(&state), idle);
@@ -2052,7 +2055,7 @@ async fn responses(
     let engine = s.engine.clone();
     let mut body = body;
     s.fill_defaults(&mut body, ApiKind::Responses);
-    let (chat, parsed) = tokio::task::block_in_place(|| responses::parse_request(&body))?;
+    let (mut chat, parsed) = tokio::task::block_in_place(|| responses::parse_request(&body))?;
     let stream = chat.stream;
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2067,9 +2070,43 @@ async fn responses(
         let text = json!({"title": responses::title_text(&body)}).to_string();
         return responses_ready(stream, asm.thread_title(&text));
     }
-    let prepared = tokio::task::block_in_place(|| {
-        prepare_request(engine.as_ref(), s.config.fit_max_tokens, chat)
+    // spec S12c-R014: a Codex compaction request of a conversation whose last prompt was kept is rendered with those
+    // tools; only the prompt is affected: the parser and the response keep the request's own tools.
+    let own_tools = chat.tools.take();
+    let kept = {
+        let kept = match s.kept_prompt_tools.lock() {
+            Ok(kept) => kept,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        kept.prompt_tools(&body)
+    };
+    let reused = kept.is_some();
+    let shown = kept.or_else(|| own_tools.clone());
+    chat.tools = shown.clone();
+    let mut prepared = tokio::task::block_in_place(|| {
+        let engine = engine.as_ref();
+        let fit = s.config.fit_max_tokens;
+        if !reused {
+            return prepare_request(engine, fit, chat);
+        }
+        let mut as_sent = chat.clone();
+        as_sent.tools = own_tools.clone();
+        match prepare_request(engine, fit, chat) {
+            // too long (or otherwise unrenderable) with the kept tools: the request as sent (spec S12c-R014 c)
+            Err(_) => prepare_request(engine, fit, as_sent),
+            ok => ok,
+        }
     })?;
+    if reused {
+        prepared.req.tools = own_tools;
+    }
+    {
+        let mut kept = match s.kept_prompt_tools.lock() {
+            Ok(kept) => kept,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        kept.prompt_made(&body, shown.as_deref());
+    }
     let format = prepared.req.format.clone();
     let ticket = Ticket::new(&s.metrics);
     let guard = s.fifo.clone().lock_owned().await;

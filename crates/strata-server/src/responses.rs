@@ -720,6 +720,79 @@ pub fn title_text(body: &Value) -> String {
     }
 }
 
+/// A Codex conversation: its `(session_id, thread_id)` (spec S12c-R014).
+type Conversation = (String, String);
+
+/// The kept entry: the conversation and the tools its last non-compaction prompt was rendered with (`None`: none).
+type KeptEntry = (Conversation, Option<Vec<Value>>);
+
+/// Codex's turn metadata (spec S12c-R014 a): the `request_kind` and the conversation `(session_id, thread_id)`; each
+/// is `None` when the metadata is absent, malformed or lacks it (the conversation needs both ids, non-empty).
+fn codex_turn(body: &Value) -> (Option<String>, Option<Conversation>) {
+    let Some(turn) = turn_body(body) else {
+        return (None, None);
+    };
+    let part = |k: &str| {
+        turn.get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let conversation = match (part("session_id"), part("thread_id")) {
+        (Some(session), Some(thread)) => Some((session, thread)),
+        _ => None,
+    };
+    (part("request_kind"), conversation)
+}
+
+/// Whether `body` carries tools of its own (spec S12c-R014 b): a `tools` array with at least one entry.
+fn carries_tools(body: &Value) -> bool {
+    body.get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty())
+}
+
+/// The server's one kept-tools entry (spec S12c-R014): the tools the last non-compaction prompt of one Codex
+/// conversation was rendered with, as template JSON, or none when that prompt had none.
+#[derive(Debug, Default)]
+pub struct KeptTools {
+    entry: Option<KeptEntry>,
+}
+
+impl KeptTools {
+    /// The tools `body`'s prompt is rendered with (spec S12c-R014 b): a fresh copy of the kept tools when `body` is a
+    /// Codex `compaction` request of the kept conversation and carries no tools of its own; `None` means render the
+    /// request as sent.
+    #[must_use]
+    pub fn prompt_tools(&self, body: &Value) -> Option<Vec<Value>> {
+        let (kind, conversation) = codex_turn(body);
+        if kind.as_deref() != Some("compaction") || carries_tools(body) {
+            return None;
+        }
+        let (owner, kept) = self.entry.as_ref()?;
+        if conversation.as_ref() != Some(owner) {
+            return None;
+        }
+        kept.clone()
+    }
+
+    /// The prompt of `body` was rendered with `tools` and reached the engine (spec S12c-R014 d): a Codex request of
+    /// some conversation that is not a compaction keeps those tools for that conversation's compaction. Anything else
+    /// (no conversation, a compaction, a thread-title turn) changes nothing.
+    pub fn prompt_made(&mut self, body: &Value, tools: Option<&[Value]>) {
+        if is_thread_title(body) {
+            return;
+        }
+        let (kind, conversation) = codex_turn(body);
+        if kind.as_deref() == Some("compaction") {
+            return;
+        }
+        if let Some(conversation) = conversation {
+            self.entry = Some((conversation, tools.map(<[Value]>::to_vec)));
+        }
+    }
+}
+
 /// Builds Responses items and typed events from the generation's pieces.
 pub struct Assembler {
     seq: u64,
