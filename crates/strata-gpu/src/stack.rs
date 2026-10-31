@@ -850,6 +850,55 @@ impl Stack {
         Ok(())
     }
 
+    /// Sets the position to `n` after the caller has written the cells `0..n` (S19-R103, the slot restore): the host KV
+    /// goes in through [`Stack::kv_upload`] first. The cells past `n` stay dead (S19-R007).
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] when `n` is past the cache capacity (nothing is changed).
+    pub fn set_position(&mut self, n: usize) -> Result<(), GpuError> {
+        let max = self.layers.first().map_or(0, |(_, s, _)| s.max_ctx);
+        if n > max {
+            return Err(GpuError::Shape(format!(
+                "set_position({n}) is past the cache capacity of {max}"
+            )));
+        }
+        self.pos = n;
+        Ok(())
+    }
+
+    /// Writes the first `cells` cells of layer `layer`'s KV cache from host values (S19-R103): `k` and `v` are
+    /// `cells * n_kv_head * head_dim` f32 values, in the order [`Stack::kv_host`] returns them.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a layer index out of range, or a length that does not fit the layer.
+    pub fn kv_upload(
+        &self,
+        gpu: &Gpu,
+        layer: usize,
+        cells: usize,
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<(), GpuError> {
+        let (dev, s, _) = self
+            .layers
+            .get(layer)
+            .ok_or_else(|| GpuError::Shape(format!("layer {layer} of {}", self.layers.len())))?;
+        let n = cells * s.n_kv_head * s.head_dim;
+        if k.len() != n || v.len() != n {
+            return Err(GpuError::Shape(format!(
+                "kv_upload has {}/{} values, want {n}",
+                k.len(),
+                v.len()
+            )));
+        }
+        if n > 0 {
+            let c = dev.cache();
+            gpu.write(&c.kc, &f32_bytes(k));
+            gpu.write(&c.vc, &f32_bytes(v));
+        }
+        Ok(())
+    }
+
     /// The device logits of the last token `[vocab]` (test readback: one extra submission, S19-R054).
     ///
     /// # Errors
@@ -1025,7 +1074,8 @@ impl Stack {
         })
     }
 
-    /// The first `cells` cells of layer `layer`'s KV cache, keys then values. Test-only readback.
+    /// The first `cells` cells of layer `layer`'s KV cache, keys then values. Used by the tests and by the slot save
+    /// of the dense engines (S19-R103).
     ///
     /// # Errors
     /// As [`Gpu::download_f32`]; `Shape` for a layer index out of range.

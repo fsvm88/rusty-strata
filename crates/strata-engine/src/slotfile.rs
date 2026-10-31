@@ -192,6 +192,30 @@ impl IntoLayer for KvCache {
     }
 }
 
+/// Checks a position-and-layers state against the model's shape directly: the layer count and every layer an
+/// attention cache of `pos` cells of `kv_dim` values (S19-R103, the device engines' binding).
+fn check_shape(
+    got: &[LayerState],
+    n_layer: usize,
+    pos: u32,
+    kv_dim: usize,
+) -> Result<(), SlotError> {
+    let bad = |m: String| Err(SlotError::Mismatch(m));
+    if got.len() != n_layer {
+        return bad(format!("{} layers, the model has {n_layer}", got.len()));
+    }
+    for (i, g) in got.iter().enumerate() {
+        match g {
+            LayerState::Attn(a)
+                if a.k.len() == a.v.len()
+                    && a.k.len() == pos as usize * kv_dim
+                    && (a.index.dim == 0 || a.index.cells() == pos as usize) => {}
+            _ => return bad(format!("layer {i} has the wrong kind or size")),
+        }
+    }
+    Ok(())
+}
+
 /// Checks `got` has the structure of a fresh state and consistent attention lengths.
 fn check_layers(
     got: &[LayerState],
@@ -361,7 +385,47 @@ impl Slot {
         self.into_seq(KIND_MIXTRAL, m.hp.head_dim, m.hp.n_head_kv, m.new_state())
     }
 
-    /// The shared decoder of the position-and-layers kinds.
+    /// As [`Slot::into_qwen3`], with the model's shape given instead of a CPU model (`n_layer`, `head_dim` and
+    /// `n_head_kv`). The device engines bind a restored session with these numbers (S19-R103).
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`].
+    pub fn into_qwen3_shape(
+        self,
+        n_layer: usize,
+        head_dim: usize,
+        n_head_kv: usize,
+    ) -> Result<SeqState, SlotError> {
+        self.into_seq_shape(KIND_QWEN3MOE, n_layer, head_dim, n_head_kv)
+    }
+
+    /// As [`Slot::into_qwen3_shape`] for `qwen2moe`.
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`].
+    pub fn into_qwen2_shape(
+        self,
+        n_layer: usize,
+        head_dim: usize,
+        n_head_kv: usize,
+    ) -> Result<SeqState, SlotError> {
+        self.into_seq_shape(KIND_QWEN2MOE, n_layer, head_dim, n_head_kv)
+    }
+
+    /// As [`Slot::into_qwen3_shape`] for Mixtral.
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`].
+    pub fn into_mixtral_shape(
+        self,
+        n_layer: usize,
+        head_dim: usize,
+        n_head_kv: usize,
+    ) -> Result<SeqState, SlotError> {
+        self.into_seq_shape(KIND_MIXTRAL, n_layer, head_dim, n_head_kv)
+    }
+
+    /// The shared decoder of the position-and-layers kinds: the shape comes from a fresh state of the CPU model.
     fn into_seq(
         self,
         kind: u8,
@@ -378,6 +442,36 @@ impl Slot {
         let pos = r.u32()?;
         let layers = layers_from(&mut r, head_dim)?;
         check_layers(&layers, &fresh.layers, pos, n_head_kv * head_dim)?;
+        if pos as usize != self.ids.len() {
+            return Err(SlotError::Mismatch(
+                "position and prompt length differ".into(),
+            ));
+        }
+        Ok(SeqState { pos, layers })
+    }
+
+    /// As [`Slot::into_seq`], with the model's shape given directly instead of a fresh state: the layer count,
+    /// `head_dim` and `n_head_kv`. Every layer must be an attention cache, so this binds the kinds of the
+    /// attention-only engines; the device engines use it for a restored session (S19-R103).
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`].
+    pub fn into_seq_shape(
+        self,
+        kind: u8,
+        n_layer: usize,
+        head_dim: usize,
+        n_head_kv: usize,
+    ) -> Result<SeqState, SlotError> {
+        if self.kind != kind {
+            return Err(SlotError::Mismatch(
+                "it holds another architecture's state".into(),
+            ));
+        }
+        let mut r = R(&self.state);
+        let pos = r.u32()?;
+        let layers = layers_from(&mut r, head_dim)?;
+        check_shape(&layers, n_layer, pos, n_head_kv * head_dim)?;
         if pos as usize != self.ids.len() {
             return Err(SlotError::Mismatch(
                 "position and prompt length differ".into(),

@@ -131,6 +131,44 @@ fn qwen2moe_sessions_round_trip() {
     std::fs::remove_file(path).unwrap();
 }
 
+// covers S19-R103
+#[test]
+fn the_model_free_binding_checks_the_same_shape() {
+    let path = common::tiny_qwen3moe_file("slot-shape", 37);
+    let set = GgufSet::open(&path).unwrap();
+    let m = Qwen3Moe::load(&set).unwrap();
+    let id = set.model_id().to_string();
+    let mut st = m.new_state();
+    let logits = m.forward_batch(&mut st, &PROMPT).unwrap();
+    let bytes = Slot::encode_qwen3(&id, &PROMPT, &st, &logits);
+    let (n, hd, nkv) = (m.hp.n_layer, m.hp.head_dim, m.hp.n_head_kv);
+    // the model-free binding (the device engines') accepts the same state
+    let bound = Slot::decode(&bytes, &id)
+        .unwrap()
+        .into_qwen3_shape(n, hd, nkv)
+        .unwrap();
+    assert_eq!(bound.pos as usize, PROMPT.len());
+    assert_eq!(bound.layers.len(), n);
+    // a wrong layer count or cell width is refused precisely
+    match Slot::decode(&bytes, &id)
+        .unwrap()
+        .into_qwen3_shape(n + 1, hd, nkv)
+    {
+        Err(SlotError::Mismatch(e)) if e.contains("layers") => {}
+        _ => panic!("a wrong layer count must be refused"),
+    }
+    match Slot::decode(&bytes, &id)
+        .unwrap()
+        .into_qwen3_shape(n, hd, nkv + 1)
+    {
+        Err(SlotError::Mismatch(e)) if e.contains("layer 0") => {}
+        _ => panic!("a wrong cell width must be refused"),
+    }
+    drop(m);
+    drop(set);
+    std::fs::remove_file(path).unwrap();
+}
+
 // covers S17d-R010
 #[test]
 fn mixtral_sessions_round_trip() {

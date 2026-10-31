@@ -21,6 +21,7 @@ use gpu_common::qwen35;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use strata_engine::sampler::SamplerParams;
+use strata_engine::slotfile::Slot;
 use strata_gguf::Value as GgufValue;
 use strata_gpu::Split;
 use strata_server::cpu::CpuEngine;
@@ -475,23 +476,88 @@ fn unload_frees_the_device_stack_and_a_request_builds_it_again() {
     assert_eq!(ids.len(), 4);
 }
 
-// covers S19-R073
+// covers S19-R103
 #[test]
-fn slot_files_are_refused_with_a_message_that_names_the_device() {
-    if !device_or_skip("slot_files_are_refused_with_a_message_that_names_the_device") {
+fn a_device_session_saves_restores_and_reuses_its_prefix() {
+    if !device_or_skip("a_device_session_saves_restores_and_reuses_its_prefix") {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let path = write_model(dir.path());
-    let gpu = device(&path, 256, Split::Refuse, 0).unwrap();
+    let file = dir.path().join("slot.bin");
+    // every split saves and reloads: the whole model on the device, and a device prefix with a CPU tail
+    for split in [Split::Refuse, Split::Layers(1), Split::Layers(2)] {
+        let a = device(&path, 256, split, 0).unwrap();
+        let (tokens, st) = generate(&a, &request(PROMPT.to_vec(), 4, 0.0, 1));
+        assert_eq!(tokens.len(), 4, "{split:?}: a full reply");
+        assert_eq!(st.cached_tokens, 0);
+        let saved = a
+            .slot_save(&file)
+            .unwrap_or_else(|e| panic!("{split:?}: slot_save: {e:?}"));
+        // the history holds every fed token: the prompt and the reply's tokens but the last one, which was sampled
+        // from the stored logits and never fed back
+        let fed = PROMPT.len() + tokens.len() - 1;
+        assert_eq!(saved.tokens, fed, "{split:?}: saved ids");
+        let bytes = std::fs::read(&file).unwrap();
+        // the file is the CPU engine's kind: it holds the fed sequence and the logits after the last fed token
+        let set = strata_gguf::GgufSet::open(&path).unwrap();
+        let decoded = Slot::decode(&bytes, &set.model_id().to_string()).unwrap();
+        let mut want_ids = PROMPT.to_vec();
+        want_ids.extend(&tokens[..tokens.len() - 1]);
+        assert_eq!(
+            decoded.ids, want_ids,
+            "{split:?}: the file holds the fed sequence"
+        );
+        assert_eq!(
+            decoded.logits.len(),
+            256,
+            "{split:?}: the logits after the last fed token are stored"
+        );
+        // a fresh engine takes the file and serves the same prompt: the reused prefix is the first five tokens of
+        // the prompt, so the reply is the first engine's, bit for bit
+        let b = device(&path, 256, split, 0).unwrap();
+        let restored = b
+            .slot_restore(&file)
+            .unwrap_or_else(|e| panic!("{split:?}: slot_restore: {e:?}"));
+        assert_eq!(restored.tokens, fed, "{split:?}: restored ids");
+        assert_eq!(restored.bytes, bytes.len() as u64, "{split:?}");
+        let (again, st) = generate(&b, &request(PROMPT.to_vec(), 4, 0.0, 1));
+        assert_eq!(
+            again, tokens,
+            "{split:?}: the restored engine serves the same tokens"
+        );
+        assert_eq!(
+            st.cached_tokens,
+            PROMPT.len() - 1,
+            "{split:?}: all but the last prompt token came from the restored session"
+        );
+        // and the restored engine saves the same file back (the logits round-trip too)
+        b.slot_save(&file).expect("resave");
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            bytes,
+            "{split:?}: the resave is byte-identical"
+        );
+    }
+}
+
+// covers S19-R073, S19-R103
+#[test]
+fn recurrent_device_engines_still_refuse_slot_files() {
+    if !device_or_skip("recurrent_device_engines_still_refuse_slot_files") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_qwen4(dir.path());
+    let gpu = device(&path, 64, Split::Refuse, 0).expect("qwen4exp on the device");
     let file = dir.path().join("slot.bin");
     match gpu.slot_save(&file) {
-        Err(SlotFail::Unsupported(m)) => assert!(m.contains("device engine"), "{m}"),
-        _ => panic!("slot_save must be unsupported on the device"),
+        Err(SlotFail::Unsupported(m)) => assert!(m.contains("recurrent"), "{m}"),
+        other => panic!("slot_save must be refused for the recurrent engine: {other:?}"),
     }
     match gpu.slot_restore(&file) {
-        Err(SlotFail::Unsupported(m)) => assert!(m.contains("device engine"), "{m}"),
-        _ => panic!("slot_restore must be unsupported on the device"),
+        Err(SlotFail::Unsupported(m)) => assert!(m.contains("recurrent"), "{m}"),
+        other => panic!("slot_restore must be refused for the recurrent engine: {other:?}"),
     }
 }
 

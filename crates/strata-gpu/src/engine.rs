@@ -5,10 +5,12 @@
 use std::path::Path;
 
 use strata_engine::arch::Arch;
+use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::mixtral::Mixtral;
 use strata_engine::model::{LayerState, ModelError, SeqState};
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
+use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
 use crate::gpu::{Gpu, GpuError, free_vram_from};
@@ -757,6 +759,9 @@ pub struct HybridEngine<'a> {
     kv_capacity: usize,
     /// The residual width: the typed check of every hidden state that crosses to the CPU tail.
     n_embd: usize,
+    /// Key/value heads and head dimension, for binding a restored slot (S19-R103).
+    n_kv_head: usize,
+    head_dim: usize,
     pos: usize,
     plan: MemoryPlan,
     failed: bool,
@@ -885,6 +890,8 @@ impl<'a> HybridEngine<'a> {
             vocab: spec.n_vocab,
             kv_capacity: kv,
             n_embd: spec.layer.n_embd,
+            n_kv_head: spec.layer.n_kv_head,
+            head_dim: spec.layer.head_dim,
             pos: 0,
             plan,
             failed: false,
@@ -1022,6 +1029,143 @@ impl<'a> HybridEngine<'a> {
         Ok(())
     }
 
+    /// The sequence as slot bytes (S19-R103): one host state over all `N` layers (the device KV of layers `0..K` is read
+    /// back, the tail's caches are taken as they are) encoded with this architecture's slot kind for the file's model
+    /// id. `logits` are the logits of the last step (the caller holds them; the format stores them, S10-R004). The
+    /// architecture check mirrors [`HybridEngine::truncate_to`]: only the attention-only engines have a slot kind.
+    ///
+    /// # Errors
+    /// [`GpuError::Unsupported`] for an architecture without a slot kind; a device readback error.
+    pub fn slot_bytes(&self, gpu: &Gpu, logits: &[f32]) -> Result<Vec<u8>, EngineError> {
+        let state = self.slot_state(gpu)?;
+        let id = self.set.model_id().to_string();
+        Ok(match self.arch {
+            Arch::Qwen3Moe => Slot::encode_qwen3(&id, &self.history, &state, logits),
+            Arch::Qwen2Moe => Slot::encode_qwen2(&id, &self.history, &state, logits),
+            Arch::Mixtral => Slot::encode_mixtral(&id, &self.history, &state, logits),
+            other => {
+                return Err(EngineError::Gpu(GpuError::Unsupported(format!(
+                    "{} has no slot kind (S19-R103)",
+                    other.name()
+                ))));
+            }
+        })
+    }
+
+    /// Replaces the sequence with a saved session (S19-R103): the host KV of layers `0..K` is uploaded into the device
+    /// caches, the tail takes the layers `K..N` (all of them when `K = 0`), and the position and history become the
+    /// slot's. Returns the session's token ids and the logits stored with it (so a resave round-trips). The cells past
+    /// the slot's position stay dead (S19-R007).
+    ///
+    /// # Errors
+    /// [`GpuError::Unsupported`] for a foreign or damaged file (the message names why) or an architecture without a
+    /// slot kind; [`EngineError::ContextFull`] when the slot is longer than this engine's context; device errors.
+    pub fn load_slot(
+        &mut self,
+        gpu: &Gpu,
+        bytes: &[u8],
+    ) -> Result<(Vec<u32>, Vec<f32>), EngineError> {
+        let slot = Slot::decode(bytes, &self.set.model_id().to_string()).map_err(slot_error)?;
+        let ids = slot.ids.clone();
+        let logits = slot.logits.clone();
+        let state = match self.arch {
+            Arch::Qwen3Moe => slot.into_qwen3_shape(self.n, self.head_dim, self.n_kv_head),
+            Arch::Qwen2Moe => slot.into_qwen2_shape(self.n, self.head_dim, self.n_kv_head),
+            Arch::Mixtral => slot.into_mixtral_shape(self.n, self.head_dim, self.n_kv_head),
+            other => {
+                return Err(EngineError::Gpu(GpuError::Unsupported(format!(
+                    "{} has no slot kind (S19-R103)",
+                    other.name()
+                ))));
+            }
+        }
+        .map_err(slot_error)?;
+        if state.pos as usize > self.kv_capacity {
+            return Err(EngineError::ContextFull {
+                pos: state.pos as usize,
+                max: self.kv_capacity,
+            });
+        }
+        self.install_slot_state(gpu, state, ids.clone())?;
+        Ok((ids, logits))
+    }
+
+    /// One host state over all `N` layers for [`HybridEngine::slot_bytes`]: layers `0..K` read back from the device as
+    /// f32 caches, every other layer taken from the tail (with `K = N` or after a device loss there are no device
+    /// layers to read; D9, D10).
+    fn slot_state(&self, gpu: &Gpu) -> Result<SeqState, EngineError> {
+        let width = self.n_kv_head * self.head_dim;
+        let mut layers = Vec::with_capacity(self.n);
+        for l in 0..self.n {
+            if l < self.k
+                && let Some(d) = &self.device
+            {
+                let (k, v) = d.kv_host(gpu, l, self.pos)?;
+                layers.push(LayerState::Attn(KvCache {
+                    format: KvFormat::F32,
+                    k: KvStore::from_f32(KvFormat::F32, &k, width),
+                    v: KvStore::values_from_f32(KvFormat::F32, &v, width),
+                    index: strata_engine::qsa::IndexCache::default(),
+                }));
+                continue;
+            }
+            let Some(t) = &self.tail else {
+                return Err(EngineError::Gpu(GpuError::Unsupported(
+                    "no layer holds this cell of the sequence".into(),
+                )));
+            };
+            layers.push(t.state.layers[l].clone());
+        }
+        Ok(SeqState {
+            pos: self.pos as u32,
+            layers,
+        })
+    }
+
+    /// Installs a state from [`HybridEngine::load_slot`]: uploads the device layers, rebuilds the tail's state, and sets
+    /// the position and history.
+    fn install_slot_state(
+        &mut self,
+        gpu: &Gpu,
+        state: SeqState,
+        ids: Vec<u32>,
+    ) -> Result<(), EngineError> {
+        if state.layers.len() != self.n {
+            return Err(EngineError::Gpu(GpuError::Unsupported(format!(
+                "the slot has {} layers, the model {}",
+                state.layers.len(),
+                self.n
+            ))));
+        }
+        if let Some(d) = &self.device {
+            for (l, layer) in state.layers.iter().enumerate().take(self.k) {
+                let LayerState::Attn(c) = layer else {
+                    return Err(EngineError::Gpu(GpuError::Unsupported(format!(
+                        "layer {l} of the slot is not an attention cache"
+                    ))));
+                };
+                d.kv_upload(gpu, l, state.pos as usize, &c.k.to_f32(), &c.v.to_f32())?;
+            }
+        }
+        if let Some(d) = &mut self.device {
+            d.set_position(state.pos as usize)?;
+        }
+        if let Some(t) = &mut self.tail {
+            t.state = t.model.new_state();
+            for (l, layer) in state.layers.into_iter().enumerate() {
+                // the device layers stay empty in the tail (D6); after a loss (K = 0) it holds every layer (D9)
+                if self.k == 0 || l >= self.k {
+                    t.state.layers[l] = layer;
+                }
+            }
+            t.state.pos = state.pos;
+        }
+        self.pos = state.pos as usize;
+        self.history = ids;
+        self.failed = false;
+        Ok(())
+    }
+
     /// Runs one token and returns the greedy next token and its logits (S19-R060). With `0 < K < N` the device runs
     /// layers `0..K` from the gathered embedding and returns the residual in one readback; the CPU runs `K..N` on it at
     /// the same position, then the head. A device loss (`GpuError::DeviceLost`) is not an error for the caller: the
@@ -1125,6 +1269,12 @@ impl<'a> HybridEngine<'a> {
             ))),
         }
     }
+}
+
+/// A slot file error as an engine error: a foreign or damaged file, or a state of the wrong shape, is
+/// [`GpuError::Unsupported`] (S19-R103); the caller maps it to a refusal.
+fn slot_error(e: strata_engine::slotfile::SlotError) -> EngineError {
+    EngineError::Gpu(GpuError::Unsupported(e.to_string()))
 }
 
 /// The greedy token: the lowest index among the largest logits (as `strata_engine::sampler`).

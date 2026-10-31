@@ -15,8 +15,8 @@ use strata_engine::speculate::{
 };
 use strata_gguf::GgufSet;
 use strata_gpu::{
-    DevicePlacement, EngineError as DeviceError, EngineOptions, Gpu, Hybrid4Engine, Hybrid35Engine,
-    HybridEngine, LoadError, Placement, Split,
+    DevicePlacement, EngineError as DeviceError, EngineOptions, Gpu, GpuError, Hybrid4Engine,
+    Hybrid35Engine, HybridEngine, LoadError, Placement, Split,
 };
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
@@ -24,8 +24,9 @@ use strata_tok::{SpecialTokens, Tokenizer};
 use crate::device::Refusal;
 use crate::engine::{Engine, EngineError, Finish, GenRequest, GenStats, SlotFail, SlotInfo};
 
-/// Slot files are not on the device (S19-R073).
-const NO_SLOTS: &str = "slot files are not implemented for the device engine (S19-R073); run with --device cpu to save sessions";
+/// Slot files exist for the attention-only device engines (S19-R103); the recurrent ones have no slot kind on the
+/// device yet.
+const NO_SLOTS_RECURRENT: &str = "slot files are not implemented for the recurrent device engines (S19-R103); run with --device cpu to save sessions";
 
 /// How the device engine is built (S19-R071).
 #[derive(Debug, Clone, Copy)]
@@ -57,6 +58,9 @@ pub struct GpuBackedEngine {
     stop: Vec<u32>,
     /// The device engine while loaded; `None` after `unload` (and `load` builds it again).
     live: Mutex<Option<Live>>,
+    /// The logits of the last step of the live sequence, for a slot save (S19-R103): the token ids come from the
+    /// engine's own history, the logits from the server's decode loop.
+    session: Mutex<Option<Vec<f32>>>,
 }
 
 /// The adapter of one engine. The qwen4exp and qwen35moe engines borrow their adapter for `'static` (they hold the device
@@ -181,6 +185,7 @@ impl GpuBackedEngine {
             template,
             stop: special.eog,
             live: Mutex::new(None),
+            session: Mutex::new(None),
         };
         let live = engine.build()?;
         *engine.slot() = Some(live);
@@ -208,6 +213,18 @@ impl GpuBackedEngine {
 
     fn slot(&self) -> MutexGuard<'_, Option<Live>> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The last step's logits of the live sequence (S19-R103); `live` is always locked first, then this.
+    fn session_logits(&self) -> Option<Vec<f32>> {
+        self.session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_session(&self, logits: Option<Vec<f32>>) {
+        *self.session.lock().unwrap_or_else(PoisonError::into_inner) = logits;
     }
 
     /// Builds the device stack. `Auto` takes the largest prefix that fits the free memory minus the reserve, and a
@@ -283,18 +300,63 @@ impl Engine for GpuBackedEngine {
                 self.build()
                     .map_err(|r| EngineError::Failed(r.to_string()))?,
             );
+            self.set_session(None);
         }
         Ok(())
     }
     fn unload(&self) -> bool {
         // the device stack is dropped; a generation in progress holds the lock, so `unload` waits for it
-        self.slot().take().is_some()
+        let freed = self.slot().take().is_some();
+        if freed {
+            self.set_session(None);
+        }
+        freed
     }
-    fn slot_save(&self, _path: &Path) -> Result<SlotInfo, SlotFail> {
-        Err(SlotFail::Unsupported(NO_SLOTS.into()))
+    /// Saves the live sequence as a slot file (S19-R103), for the attention-only device engines: the device KV is read
+    /// back and encoded with the CPU engine's kind for this architecture. The recurrent engines keep the refusal.
+    fn slot_save(&self, path: &Path) -> Result<SlotInfo, SlotFail> {
+        let guard = self.slot();
+        let Some(h) = guard.as_ref() else {
+            return Err(SlotFail::Refused(
+                "there is no session to save: the model is not loaded".into(),
+            ));
+        };
+        let Live::Dense(d) = h else {
+            return Err(SlotFail::Unsupported(NO_SLOTS_RECURRENT.into()));
+        };
+        if d.history().is_empty() {
+            return Err(SlotFail::Refused("there is no session to save yet".into()));
+        }
+        let logits = self.session_logits().unwrap_or_default();
+        let bytes = d.slot_bytes(self.gpu.get(), &logits).map_err(slot_fail)?;
+        crate::slots::write_atomic(path, &bytes)
+            .map_err(|e| SlotFail::Failed(format!("{}: {e}", path.display())))?;
+        Ok(SlotInfo {
+            tokens: d.history().len(),
+            bytes: bytes.len() as u64,
+        })
     }
-    fn slot_restore(&self, _path: &Path) -> Result<SlotInfo, SlotFail> {
-        Err(SlotFail::Unsupported(NO_SLOTS.into()))
+    /// Restores a saved session into the live device engine (S19-R103): the device KV of the file's layers goes back
+    /// into the device caches, the tail takes the rest, and the next request reuses the sequence like any follow-up.
+    fn slot_restore(&self, path: &Path) -> Result<SlotInfo, SlotFail> {
+        let mut guard = self.slot();
+        let Some(h) = guard.as_mut() else {
+            return Err(SlotFail::Refused(
+                "there is no session to restore into: the model is not loaded".into(),
+            ));
+        };
+        // the refusal comes before the file is read: an engine without the feature says so whatever the path
+        let Live::Dense(d) = h else {
+            return Err(SlotFail::Unsupported(NO_SLOTS_RECURRENT.into()));
+        };
+        let bytes = std::fs::read(path)
+            .map_err(|e| SlotFail::Failed(format!("{}: {e}", path.display())))?;
+        let (ids, logits) = d.load_slot(self.gpu.get(), &bytes).map_err(slot_fail)?;
+        self.set_session(Some(logits));
+        Ok(SlotInfo {
+            tokens: ids.len(),
+            bytes: bytes.len() as u64,
+        })
     }
     fn tokenizer(&self) -> &Tokenizer {
         &self.tok
@@ -376,6 +438,8 @@ impl Engine for GpuBackedEngine {
             gpu: self.gpu.get(),
             h,
             err: None,
+            // the logits after the last fed token: the prompt's until a token is fed, for a later slot save (S19-R103)
+            last: logits.clone(),
         };
         let res = decode(
             &mut run,
@@ -398,6 +462,8 @@ impl Engine for GpuBackedEngine {
             }
             Err(DecodeError::Sampler(s)) => return Err(EngineError::Failed(s.to_string())),
         };
+        // the live sequence's last logits, for a later slot save (S19-R103)
+        self.set_session(Some(run.last.clone()));
         Ok(GenStats {
             completion_tokens: produced,
             cached_tokens: reused,
@@ -418,6 +484,8 @@ struct Run<'a> {
     gpu: &'a Gpu,
     h: &'a mut Live,
     err: Option<DeviceError>,
+    /// The logits after the last fed token (the slot save's, S19-R103).
+    last: Vec<f32>,
 }
 
 impl Decoder for Run<'_> {
@@ -433,7 +501,9 @@ impl Decoder for Run<'_> {
                 }
             }
         }
-        last.ok_or_else(|| ModelError::Unsupported("no token to feed".into()))
+        let logits = last.ok_or_else(|| ModelError::Unsupported("no token to feed".into()))?;
+        self.last.clone_from(&logits);
+        Ok(logits)
     }
     fn feed_all(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         // only a verify window (for a draft) calls this, and the device engine proposes no drafts (S19-R073)
@@ -444,6 +514,18 @@ impl Decoder for Run<'_> {
     fn checkpoint(&self) {}
     fn restore(&mut self, _ck: &()) {
         unreachable!("no checkpoint is taken without drafts")
+    }
+}
+
+/// A slot error of the device engine as a slot failure (S19-R103): a foreign or damaged file, or one longer than the
+/// context, is a refusal (400); anything else is a failure (500).
+fn slot_fail(e: DeviceError) -> SlotFail {
+    match &e {
+        DeviceError::Gpu(GpuError::Unsupported(m)) => SlotFail::Refused(m.clone()),
+        DeviceError::ContextFull { .. } => {
+            SlotFail::Refused("the saved session is longer than this engine's context".into())
+        }
+        _ => SlotFail::Failed(e.to_string()),
     }
 }
 
