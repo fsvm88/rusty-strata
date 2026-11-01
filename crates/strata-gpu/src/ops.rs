@@ -229,6 +229,7 @@ pub struct Ops<'g> {
     combine_t: wgpu::ComputePipeline,
     rope_t: wgpu::ComputePipeline,
     attention_t: wgpu::ComputePipeline,
+    attention_qsa: wgpu::ComputePipeline,
     copy_pos_t: wgpu::ComputePipeline,
     argmax: wgpu::ComputePipeline,
 }
@@ -370,6 +371,12 @@ impl<'g> Ops<'g> {
                 gpu,
                 "attention_decode_t",
                 include_str!("shaders/attention_decode_t.wgsl"),
+                "main",
+            ),
+            attention_qsa: pipeline(
+                gpu,
+                "attention_decode_qsa",
+                include_str!("shaders/attention_decode_qsa.wgsl"),
                 "main",
             ),
             copy_pos_t: pipeline(
@@ -1034,6 +1041,51 @@ impl<'g> Ops<'g> {
                 (4, bufs.out),
                 (5, &p),
                 (6, tok),
+            ],
+            [dims.n_head, 1, 1],
+        )
+    }
+
+    /// Single-token GQA attention over the QSA-selected cells (spec S19-R112, S04-R060): as [`Ops::attention`], with
+    /// the mask of `sel` and the device `rank` buffer the indexer wrote ([`crate::qsa::QsaDev::rank_buffer`]). The
+    /// unselected cells are skipped in the scores, the softmax (over the selected set) and the value sum, so the
+    /// output is the CPU's `attend(.., Some(select), ..)` within float rounding; with every cell selected the kernel
+    /// is the dense one, bit for bit.
+    #[must_use]
+    pub fn attention_qsa(
+        &self,
+        bufs: &AttnBuffers,
+        dims: AttnDims,
+        sel: crate::qsa::QsaSelect,
+        ratio: u32,
+        rank: &wgpu::Buffer,
+    ) -> Step {
+        let scale = 1.0 / (dims.hd as f32).sqrt();
+        let p = self.gpu.uniform(&[
+            dims.n_head,
+            dims.n_kv,
+            dims.hd,
+            dims.max_ctx,
+            scale.to_bits(),
+            ratio,
+            sel.whole,
+            sel.rest,
+            sel.tail_start,
+            sel.n_cells,
+            0,
+            0,
+        ]);
+        Step::new(
+            self.gpu,
+            &self.attention_qsa,
+            &[
+                (0, bufs.q),
+                (1, bufs.kc),
+                (2, bufs.vc),
+                (3, bufs.sc),
+                (4, bufs.out),
+                (5, &p),
+                (6, rank),
             ],
             [dims.n_head, 1, 1],
         )

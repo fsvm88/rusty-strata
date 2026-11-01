@@ -64,7 +64,12 @@ pub struct GattnWeights<'a> {
 /// The rope angle table of one token: `(cos, sin)` of each of the `n_rot / 2` pairs, interleaved as `cs[2i]`, `cs[2i+1]`.
 /// Computed as `rope::rope_text_with` computes its angles (the repeated f32 multiplication of `pair_cos_sin`, then
 /// `cos` and `sin` in f32); a pair on the imrope extra track gets `(1, 0)`.
-fn rope_pairs(n_rot: usize, pos: u32, freq_base: f32, sections: Option<&Sections>) -> Vec<f32> {
+pub(crate) fn rope_pairs(
+    n_rot: usize,
+    pos: u32,
+    freq_base: f32,
+    sections: Option<&Sections>,
+) -> Vec<f32> {
     let theta_scale = freq_base.powf(-2.0 / n_rot as f32);
     let mut theta = pos as f32;
     let mut out = Vec::with_capacity(n_rot);
