@@ -1,6 +1,6 @@
 # S15: Metrics, monitoring, logs
 
-Status: **partly implemented** (drafted; counters S15-R023/R024 added). Open items are listed under "Implementation status". Crate target: `strata-server` (metrics) + `strata-engine` (counters).
+Status: **implemented in part; reviewed**. **12/12** requirement ids have tests. Built and serving: `/metrics` (JSON and the Prometheus text), live status, `/v1/status`, `/slots`, the opt-in request records of R007 (256 Ki characters per captured field behind `server.api_monitor`) and the terminal monitor (S14-R016..R018). Deliberately absent: `last_hit_rate` (there is no source for a true value in this engine and a constant would be fake; recorded under the open items). Not verified: upstream's own `telemetry.py` was never read, so any telemetry shape beyond what is served is unspecified.
 
 ## Sources studied
 `serve/prometheus.py` (all 160 lines), `GET /metrics` & `/status` handlers in `server.py` (L4248-L4309), `serve/telemetry.py` (363 lines, listed only), `serve/test_prometheus.py` (6), `test_monitor.py` (10), `test_request_accounting.py` (7).

@@ -1,6 +1,6 @@
 # S07: KV cache and recurrent state
 
-Status: **drafted, shallow**. Sizes are computed from S04 shapes (not measured in a running engine). Crate target: `strata-engine` (state module).
+Status: **implemented in part; reviewed**. `strata-engine` (state module). KV formats (F32/F16/Int8) with save/restore, rollback after speculation (S06-R004), `truncate_to`, slot files for all five architectures (S12f) and the device-side equivalents (S19-R103/R104) are built and tested; **7 of 8** requirement ids have tests. The uncovered one is **S07-R005 (resident KV window, `--kv-resident N`)**, a milestone-M4 performance feature: there is no fast/host memory tier in this engine to split cells across, so it is deferred with that reason rather than unimplemented by oversight. The sizes in the table below are now measured on real sessions (a Qwen3-30B slot is 2,182,011 bytes for 8 tokens; the Swift pack's is 119,487,279; `qwen35moe`'s 65,490 for 5), not only computed from shapes.
 
 ## Purpose
 Define exactly what per-sequence state the model keeps, its sizes, how it is advanced/rolled back/snapshotted, and which compressed KV formats exist, so S06 (rollback), S09 (prefill) and S10 (checkpoints) have one definition.

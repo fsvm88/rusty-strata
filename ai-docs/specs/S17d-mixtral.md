@@ -1,6 +1,6 @@
 # S17d: Mixtral (`general.architecture = llama` with experts)
 
-Status: **drafted**, engine implemented and tested on synthetic fixtures (no real file was available). Implementation:
+Status: **implemented and tested on synthetic fixtures; reviewed, with one open limit**. `strata_engine::mixtral` (`general.architecture = llama` with experts; a dense llama file is refused with a typed error). **12/12** requirement ids have tests, including the committed llama.cpp oracle (R011); the Q8_0 drift finding is closed (ADR 0008) and the SentencePiece tokenizer it needs is implemented (S02). Open limit: **no real Mixtral file exists on this machine**, so every number comes from the synthetic fixtures.
 `strata_engine::mixtral` (engine), `strata_engine::arch::Arch::Mixtral` (registry, `Arch::from_gguf`), `strata_engine::rope::rope_text_interleaved`
 (shared NORM RoPE). Parent: [S17](S17-multi-architecture.md) (R004, M3). Siblings: [S17b](S17b-qwen3moe.md) (`qwen3moe`, the template),
 [S17c](S17c-qwen2moe.md) (`qwen2moe`). Test status: see "Test status"; R011 is a committed llama.cpp oracle test (F32 KV, no flash

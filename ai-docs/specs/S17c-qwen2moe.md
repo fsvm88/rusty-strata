@@ -1,6 +1,6 @@
 # S17c: `qwen2moe` (M3, plain GQA with QKV biases and a shared expert)
 
-Status: **drafted**, engine implemented and tested on synthetic fixtures (no real file was available).
+Status: **implemented and tested on synthetic fixtures; reviewed, with one open limit**. `strata_engine::qwen2moe`. **11/11** requirement ids have tests, including the committed llama.cpp oracle (R011) and the trace harness. Open limit: **no real `qwen2moe` file exists on this machine** (only llama.cpp vocabulary GGUFs), so every qwen2moe number comes from the synthetic fixtures; the Q8_0 float-order deviation (U12) is explained in the spec and not a correctness gap.
 Implementation: `strata_engine::qwen2moe`. Parent: [S17](S17-multi-architecture.md) (R004, M3). Sibling: [S17b](S17b-qwen3moe.md)
 (`qwen3moe`, the template this spec follows). Test status: see "Test status" below; R010 is a committed oracle test against
 llama.cpp in the F32-KV, no-flash-attention configuration.

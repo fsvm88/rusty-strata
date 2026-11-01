@@ -1,6 +1,6 @@
 # S11: Backend abstraction, numerics contract, kernel catalogue
 
-Status: **drafted**. Answers S01-O1. Crate target: `strata-engine` (`Backend` trait) + `strata-backend-cpu` (reference) + `strata-backend-hip` (later).
+Status: **implemented and tested; reviewed**. `strata-engine` (CPU reference; there is no separate `Backend` trait crate and no HIP backend — the device path is `strata-gpu` over wgpu/WGSL, S19). **7/7** requirement ids have tests: the activation quantisers and the quantised-matmul contract are verified, and every integer kind the engine supports has an AVX2 kernel that is bit-identical to the scalar path (Q4_K, Q5_K, Q6_K, IQ4_XS, IQ2_XXS, IQ3_XXS, IQ2_S, IQ3_S, IQ1_M, Q8_0, IQ4_NL, Q2_0, plus the f32 dot; ADR 0007). Not built: AVX-512 and NEON. The numerics policy this spec states is exercised by the real-file oracles (S17b U2, S04's real-file section).
 
 ## Purpose
 Say exactly which operations a backend must provide, which results must be bit-exact, which are tolerance-bounded and against what, and how backends are tested against each other and the oracle. This is the contract that lets CPU, HIP and later backends coexist.

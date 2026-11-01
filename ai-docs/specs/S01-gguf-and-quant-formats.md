@@ -1,6 +1,6 @@
 # S01: GGUF container and quantisation block formats
 
-Status: **drafted**. Not reviewed. Crate target: `strata-gguf`. Requirement coverage: S01-R009 covered (`crates/strata-gguf/tests/container.rs`; the reader and `GgufSet` accept any or missing `general.architecture`; the caller-side rejection is `rejects_bad_tokens_and_wrong_architecture` in `crates/strata-engine/tests/synthetic.rs`, S17).
+Status: **implemented and tested; reviewed**. Crate `strata-gguf`. Requirement coverage: **25/25** ids have tests (`xtask spec-coverage`); the container, split sets, the model id (three SHA-256 digests), completeness checks and every quant type the engine has an integer kernel for are checked against ggml's reference dequantisers and, for the real files, against the vendor's own bytes (Qwen3-30B-A3B Q4_K_M, the Swift IQ2_XS pack: geometry verified on 1,255 tensors). Open questions O1-O4 are recorded and none blocks: O1 is answered by S11 (both dequantised and integer-dot paths exist), O2/O3 are informational/licensing notes, O4 is routed to S16. The one uncovered-by-design item is upstream's repacked "pack" format, which is out of scope here (S16).
 
 ## Purpose
 Read GGUF v3 files (single and split shards) and dequantise every tensor type present in the target packs, bit-exactly

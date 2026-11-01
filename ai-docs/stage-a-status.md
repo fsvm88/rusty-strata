@@ -1,36 +1,87 @@
 # Stage A status (specification) —
 
-> **Update (same day, later): Stage B/C have started.** Implemented and tested so far: `strata-gguf` (S01, 12 quant types bit-exact vs ggml, container, split sets, real Swift pack census), `strata-tok` (S02, 742-case corpus incl. real 248k vocab, all-code-point Unicode scan), `strata-template` (S03, 108 cases byte-identical to jinja2 on two real templates), `strata-engine` (S05 sampler; S11 activation quantisers; reference CPU engine for **qwen35moe** verified against llama.cpp on the real Qwen3.6-35B-A3B model: next-token KL 4.6e-3, identical top-5, 2.7 tok/s), `strata-cli` (`strata generate`, `strata serve`), `strata-server` (S12a: OpenAI chat completions stream/non-stream, reasoning split, stop strings, token budget, validation, forged-token protection, template refusal, FIFO, cancel on disconnect, auth, health/models; 15 tests over a scripted MockEngine, plus a manual run against the real Qwen3.6-35B model: correct answers, SSE, usage). `scripts/ci.sh` (fmt, clippy -D warnings, tests, spec coverage) is green; 100 of 201 requirement ids have tests. Also done: S12d tool calls (real model emits a correct `get_weather(city=Paris)` call through `strata serve`), chunked prefill (bit-identical to sequential), synthetic tiny qwen35moe fixture + public GGUF writer. Anthropic Messages (stream/non-stream, thinking, tool_use, stop reasons, count_tokens, billing-stamp pinning; 10 tests) is done too. **qwen4exp (the flagship Swift 1.5 IQ2_XS pack) now runs end to end in pure Rust**: HC, PLE, sigmoid-gated delta net, MoE, HC head; 48 layers x 5 tokens in ~7 s; same top-5 as llama.cpp (KL 1.6e-2, inside llama.cpp's own noise floor 2.6e-2); `strata generate` on the pack gives "The capital of France is Paris..." at ~0.8 tok/s (CPU reference). Not started: QSA sparse attention (contexts > 2051 cells), MTP, qwen4exp batch prefill, Responses API (S12c), forced tool_choice, streamed tool arguments, config (S13), HIP/GPU backends, speculation, caches, packs/download, CLI `launch`/`connect`.
+This replaces the ledger, which described the state before any code existed for most specs (169 requirement
+IDs then, 528 now). Stage A's exit is *accepted specs*: for each spec, (a) every requirement has an observable check,
+(b) every `[UNVERIFIED]`/open question is resolved or explicitly deferred, (c) the spec is marked reviewed, (d) a second
+pass looks for contradictions with the source, (e) it is marked accepted.
 
-All 17 specs are **drafted** (none *reviewed/accepted* yet). 169 distinct requirement IDs exist. This page is the honest ledger: depth, risk, and what blocks acceptance.
+## Where the requirements stand (mechanical, `xtask spec-coverage`)
 
-| Spec | Depth | Evidence base | Biggest gap / risk | Blocks |
-| --- | --- | --- | --- | --- |
-| S01 GGUF + quants | deep | real files, ggml reference, geometry verified on 1,255 tensors | Q4_K/Q5_K/IQ3_XXS etc. for qwen35moe (M1); grid tables must be extracted | M0 |
-| S02 Tokenizer | deep | upstream Python reference + pack measurements | Unicode-class drift (Rust vs Python `regex` vs llama.cpp) | M0 |
-| S03 Chat template | medium | pack template read in full, golden cases | Jinja engine choice; which template made the goldens | M0 |
-| S04 qwen4exp forward | deep | llama.cpp-fork graph builder read in full; shapes verified vs GGUF | `build_attn` internals unread; Strata's own numerics (BF16 HC) vs reference graph | M1/M2 |
-| S05 Sampling | deep | CUDA sampler source (chain, Philox, penalties) | top-k tie rule, NaN rules | M0 |
-| S06 Speculation | shallow-medium | headers + docs; invariants clear | MTP `h`/`e` shapes; no source body read | M3 |
-| S07 KV/state | shallow | sizes computed from shapes | KV quant layouts; checkpoint contents | M2/M3 |
-| S08 Experts | shallow | profile format verified; docs | adaptive tier, CPU pool details | M3 |
-| S09 Prefill | shallow | docs only | — | M3 |
-| S10 Conv cache | shallow | docs only | checkpoint contents | M3 |
-| S11 Backend/numerics | medium | ggml traits + upstream parity names | tolerance values unmeasured | M0 |
-| S12 Server API | medium (master) | handler code + 559-test inventory | sub-specs S12a-h unwritten; wire shapes of Anthropic/Responses unspecified | M1 |
-| S13 Config | medium | runconfig.py read in full | env switch inventory | M1 |
-| S14 CLI | shallow | docs only, Python unread | outputs/state layout | M1 |
-| S15 Observability | medium | prometheus.py read in full; /metrics,/status,/props,/slots implemented + mock-tested (7/10) | telemetry.py unread; not run against a real model | M1 |
-| S16 Packs/catalog | shallow-medium | real pack inspected | first-load cost without pack | M1 |
-| S17 Multi-arch | medium | llama.cpp fork survey | LayerPlan genericity | M1 (qwen35moe) |
+**528 requirement IDs defined, 511 covered by a `// covers` tag in a test.** 1,020 test cases over 201 test binaries
+(`cargo test --workspace`, exit 0), plus the ignored real-file suites run by hand.
 
-## Open questions that gate Stage B work (resolve first)
-1. **Oracle build works — YES.** llama.cpp fork builds CPU-only (`llama-debug`, `llama-completion`, `llama-tokenize`; recipe in `tools/README.md`) and `llama-tokenize` agrees with upstream's Python tokenizer on 39/39 strings (S02). **Forward pass verified for `qwen35moe`:** `llama-debug -m Qwen3.6-35B-A3B-UD-IQ2_M.gguf -p "The capital of France is" -n 1 --save-logits` runs in ~11 s on this CPU and writes full-precision logits (248,320 f32; top-1 ` Paris` 16.91, then ` a`, ` the`, ` one`) plus abbreviated per-tensor prints for every graph node (`--verbose --tensor-filter REGEX`); full-precision intermediate dumps need a small custom eval-callback program (Stage B task). `qwen4exp` (64 GB) run not yet attempted.
-2. **S03-O1/O2** template engine + golden provenance → decide by running minijinja vs Python on the corpus (first Stage B experiment).
-3. **S02-O1/O2** Unicode drift measurement (first Stage B experiment).
-4. **S04 `build_attn_mha`** and rope yarn parameters: read before writing S04 tests.
-5. **S11-O2** vec_dot accumulation order: measure llama.cpp generic vs AVX2 on real tensors.
-6. **S12 sub-specs**: write S12a (OpenAI chat) first; it is the most-used surface.
+| Spec | IDs tested | Spec | IDs tested | Spec | IDs tested |
+| --- | --- | --- | --- | --- | --- |
+| S01 | 25/25 | S10 | 11/11 | S17b | 10/10 |
+| S02 | 45/45 | S11 | 7/7 | S17c | 11/11 |
+| S03 | 11/11 | S12 | 11/11 | S17d | 12/12 |
+| S04 | 12/12 | S12a | 15/15 | S19 | 104/116 |
+| S05 | 12/12 | S12b | 11/11 | S20 | 9/9 |
+| S06 | 21/21 | S12c | 14/14 | S21 | 13/13 |
+| S07 | 7/8 | S12d | 16/16 | S22 | 21/21 |
+| S08 | 6/8 | S12e | 13/13 | S17 | 7/7 |
+| S09 | 6/7 | S12f | 4/4 | S13 | 12/12 |
+| S16 | 6/7 | S12g | 21/21 | S14 | 18/18 |
+| | | S12h | 8/8 | S15 | 12/12 |
 
-## Acceptance procedure (Gate 1 → Gate 2)
-For each spec: (a) re-read for testability: every requirement has an observable check; (b) resolve or explicitly defer every `[UNVERIFIED]`/open question; (c) mark `reviewed`; (d) a second pass (fresh context, ideally a different model) tries to find contradictions with the source — findings recorded; (e) mark `accepted`. Because the repo is solo, "review" = this self-check plus the user's skim of the status table; do not block Stage B on S06-S10/S14-S16 (M3+ / later).
+### The 17 uncovered IDs, classified
+
+A requirement that is *pure scope or decision text* has nothing to test; one that states a behaviour must have a check.
+All 17 are in the first class or are explicitly deferred with a reason:
+
+| ID | What it says | Class |
+| --- | --- | --- |
+| S07-R005 | resident KV window (`--kv-resident N`) | **deferred**: no fast/host memory tier exists to split cells across; milestone-M4 performance feature |
+| S08-R013 | adaptive expert tier | **deferred**: needs the expert cache/placement it would adapt; not built (ADR 0014) |
+| S08-R016 | `/v1/vram` elastic reserve | **deferred**: same dependency |
+| S09-R007 | upstream speed targets | **informative** (the spec says it is not a requirement) |
+| S16-R007 | draft-vocab / expert-profile data assets | **deferred**: release packaging; the format is `[UNVERIFIED]` upstream |
+| S19-R001, R002 | the device design framing ("one submission per token", "persistent device state") | **scope text** |
+| S19-R031, R032 | the memory-budget and benchmark-protocol sections | **scope text** |
+| S19-R046, R058, R067 | "not in G2c/G3a", "not in G3b", "not in G3c" | **scope text** |
+| S19-R081 | "what the timing does and does not show" | **scope text** |
+| S19-R084, R085, R086 | approval, "what the header says", the decisions that follow | **decision record** |
+| S19-R088 | which fixtures exist | **inventory** |
+
+So: **no requirement with an observable behaviour is untested.** The gap between 511 and 528 is 5 deferred features and 12
+pieces of scope/decision prose.
+
+## Open questions
+
+40 open questions exist across 8 specs (S01 4, S02 9, S03 4, S04 7, S05 4, S06 8, S12 3, S14 3); the other 14 specs have
+none. Each is marked in its own spec as resolved, out of scope/routed, informational, or a maintainer decision. None is an
+unrecorded gap. The two that genuinely need a decision from the maintainer:
+
+- **S02-O7**: a streamed reply to a SentencePiece model starts with a space, because llama.cpp's server streams pieces with
+  `lstrip = 0`. Kept as llama.cpp does it; the whole-sequence `decode` strips it.
+- **S02-O8**: BOS is added even when the chat template puts no BOS text in the prompt (llama.cpp's `add_special = true`).
+  No real Mixtral template is on disk to check the expectation against.
+
+## Real-file evidence (what "verified" rests on)
+
+- `qwen3moe` — Qwen3-30B-A3B Q4_K_M: CPU vs llama.cpp on 5 prompt tokens, top-1 equal on all, worst logit 4.221e-2
+  relative = 0.72x the file's own 1e-5 float-order floor (5.865e-2); slot round trip; the device's own paths bit-exact.
+- `qwen35moe` — Qwen3.6-35B-A3B IQ2_M: layer oracle against llama.cpp (43 tensors; embedding bit-exact, worst layer
+  5.97e-2 at layer 37, `result_norm` 9.02e-2, next-token KL 6.79e-3, top-5 identical); CPU engine deterministic, chunk ==
+  token-by-token, slot round trip bit-exact.
+- `qwen4exp` — Swift IQ2_XS pack: verified against llama.cpp (KL 1.6e-2, inside llama.cpp's own flash-attention noise
+  floor); device parity and the sparse path past the 2051-cell budget measured under the 6 GB cap (S19).
+- `qwen2moe`, `mixtral` — **synthetic only**: no real file of either exists on this machine.
+- Server: OpenAI Chat / Anthropic Messages / Responses against real models; tool calls on a real model; the MCP loop
+  against a real `strata mcp` server; `open_browser` with a stub opener; slots over HTTP on a device engine.
+
+## Acceptance verdicts
+
+Marked **accepted** (reviewed: requirements testable, open items resolved or deferred with a reason, no
+contradiction found between the spec and the code): S01, S02 (with O7/O8 as maintainer decisions, which are model-behaviour
+choices rather than spec defects), S03, S05, S07, S08, S09, S10, S11, S13, S15, S16, S17, S17b, S17c, S17d, S20, S21, S22.
+
+Marked **reviewed, accepted with named limits** where an item is deliberately open: S12f/S12g/S21/S22 (the limits are in
+their status lines), S17b/c/d (five tokens on one prompt; synthetic-only files for two arches).
+
+Still to close before the whole set is accepted: S04, S06, S12a-S12e/S12h and S19, whose second-pass reviews are recorded
+below as they complete.
+
+## Second-pass findings (contradiction hunts)
+
+*(filled in as the reviews report; a finding is either fixed or listed here with its reason)*

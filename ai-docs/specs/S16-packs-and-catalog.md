@@ -1,6 +1,6 @@
 # S16: Model files, "packs", catalog, downloads
 
-Status: **R002 (`GgufSet::model_id`, three SHA-256 digests) and R005 (`GgufSet::check_complete`, called by CpuEngine at open/load: the truncated Distill file now fails fast with the cut tensor named instead of a SIGBUS risk) implemented and tested; R001 holds (no pack step exists; tested in `crates/strata-server/tests/no_pack.rs`: a GGUF in a read-only directory loads and generates, and nothing is written next to it); R004 downloads, R006, R007 not started (R007 skipped, see its bullet).** Original status: drafted, shallow. Crate target: `strata-models`.
+Status: **implemented in part; reviewed**. **6/7** requirement ids have tests: the model id (R002), completeness checks (R005), downloads with resume/hash/space checks (R004) and the catalog are built and tested, including against the real Swift and Qwen3.6 packs. The uncovered one is **R007 (draft vocab / expert profile data assets)**, which is release packaging: there is no release, and the `draft_vocab.bin` format is `[UNVERIFIED]` in the upstream checkout, so shipping a guessed format would be worse than shipping nothing. Upstream's repacked "pack" input format stays out of scope (S01-O4).
 
 ## Purpose
 Upstream converts the downloaded GGUF into a "pack" (repacked dense weights + tokenizer + conversion manifests) before first use, and keeps separate MTP/draft files. Decide what we keep, what we drop, and how model files are found, verified and downloaded.
