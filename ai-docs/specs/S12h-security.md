@@ -1,6 +1,6 @@
 # S12h — Host/Origin/CORS protection of the HTTP API
 
-Status: drafted from upstream `serve/server.py` (`host_name`, `allowed_hosts_of`, `host_names_for`, `host_allowed`, `origin_allowed`, read in full) and `serve/test_security.py` (read in full, 23 cases); behaviour re-derived. Applies to servers **without an API key**; with a key, the key decides and the Host check is off (a rebinding page cannot authenticate; tunnels pass their own name).
+Status: **implemented; reviewed**; 8/8 ids have tests. Drafted from upstream `serve/server.py` (`host_name`, `allowed_hosts_of`, `host_names_for`, `host_allowed`, `origin_allowed`, read in full) and `serve/test_security.py` (read in full, 23 cases); behaviour re-derived. Applies to servers **without an API key**; with a key, the key decides and the Host check is off (a rebinding page cannot authenticate; tunnels pass their own name).
 
 Threat: a web page in the user's browser must not drive a local, unauthenticated model server — neither by DNS rebinding (the page's own name resolves to 127.0.0.1) nor by cross-site requests (`text/plain` "simple" POSTs).
 

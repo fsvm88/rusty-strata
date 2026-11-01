@@ -79,9 +79,32 @@ choices rather than spec defects), S03, S05, S07, S08, S09, S10, S11, S13, S15, 
 Marked **reviewed, accepted with named limits** where an item is deliberately open: S12f/S12g/S21/S22 (the limits are in
 their status lines), S17b/c/d (five tokens on one prompt; synthetic-only files for two arches).
 
-Still to close before the whole set is accepted: S04, S06, S12a-S12e/S12h and S19, whose second-pass reviews are recorded
-below as they complete.
+All 22 spec files now carry a reviewed date. S04, S06, the S12 family and S19 were accepted after their second-pass reviews
+(3 reviews, 36 findings); the findings and their disposition are below.
 
 ## Second-pass findings (contradiction hunts)
 
-*(filled in as the reviews report; a finding is either fixed or listed here with its reason)*
+Three independent reviews (S04+S06, the S12 family, S19) looked for claims the code contradicts. 36 findings, all
+dispositioned:
+
+**Fixed in the specs** (stale status text, wrong test names/counts, superseded design paragraphs): the S19 status header and
+~14 section/requirement notes (G2c/G3a, G4, G5, G6, R012/R013/R061/R072/R073/R075/R082/R086/R095/R096, `gpu_backed.rs`'s
+test count); S04's "what remains is device work" and its 2051-cell `Unsupported` sentence; S06's R019 (no floor is asserted,
+and the test runs by default here), its `qwen4exp` rejection sentence and its `Window`-design paragraph (now marked a
+proposal); S12a's "not yet built" list; S12c/S12h/S12f/S12-server-api "drafted" headers; S12f's recurrent-refusal and
+"all five kinds" claims; S12g's "no real MCP server run" and the fake-server path; S12g's twelve open questions (answered in
+its Decisions section).
+
+**Fixed in the code.** S04-R001: a `qwen4exp` file that declares `attention.compress_ratios > 0` but omits the indexer's
+hyperparameters was silently running dense attention; it is now a typed error at load, as is an indexer with a zero head
+count or key length (`crates/strata-engine/src/model4.rs`, two new cases in `tests/hp4_validate.rs`).
+
+**Recorded, not fixed, with the reason:**
+- **S19-R001 ("one submission per token")** — the engine is built that way, but no counter or assertion checks it; the tests
+  observe results only. Left as design intent, explicitly marked so in the spec.
+- **S19-R032 (benchmark protocol)** — the bench harness (`tests/bench.rs`) prints its measurements and asserts nothing, so it
+  is not tagged as covering the requirement; R031 (the per-kind byte model) *is* tagged, on
+  `kquant.rs::kinds_agree_with_the_cpu_type_table`, which asserts the block sizes and bytes against the CPU table for every kind.
+- **S12a-R005** — with `reasoning.fit_max_tokens` on, `prompt + max > context` is clamped instead of refused with 400, and
+  nothing tests the clamp. A real divergence between spec and code; recorded in the spec, left for a decision because the
+  clamp exists to make small-context reasoning requests work.

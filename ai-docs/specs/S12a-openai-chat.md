@@ -1,6 +1,6 @@
 # S12a: OpenAI Chat Completions (`POST /v1/chat/completions`)
 
-Status: **implemented for the text subset** (`strata-server`). Not yet: tools/tool-call parsing and `tool_choice` forcing (S12d), structured output (S12e), MCP (S12g), images (S18), `n`, `logprobs` (unsupported upstream too), conversation-cache hints (S10).
+Status: **implemented for the text subset; reviewed**; 15/15 ids have tests. One divergence found in review and recorded rather than fixed: with `reasoning.fit_max_tokens` on (`config`), `prompt + max > context` is clamped instead of refused with 400 as R005 says, and no test covers the clamp. (`strata-server`). Since then built (this header was written before them): tools/tool-call parsing and `tool_choice` forcing (S12d), structured output (S12e), MCP (S12g), images (S18), `n`, `logprobs` (unsupported upstream too), conversation-cache hints (S10).
 Sources: upstream `serve/server.py` `_openai`, `openai_chunks`, `openai_collect`, `serve/frontend.py` `openai_to_messages`, `serve/test_server.py` names (S12-test-ledger clusters 1, 2, 3, 6, 10, 19).
 
 ## Requirements

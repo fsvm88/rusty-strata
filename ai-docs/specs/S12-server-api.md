@@ -1,6 +1,6 @@
 # S12: HTTP server and API compatibility
 
-Status: **drafted (master spec + sub-spec backlog)**. Endpoint inventory and cross-cutting behavior are specified; per-API wire detail (S12a-S12g) is *not yet written*. Crate target: `strata-server` (axum/hyper).
+Status: **implemented through its eight sub-specs; reviewed** (master spec written). Endpoint inventory and cross-cutting behavior are specified; per-API wire detail (S12a-S12g) is *not yet written*. Crate target: `strata-server` (axum/hyper).
 
 ## Purpose
 A Rust server that existing clients (OpenAI SDKs, Anthropic SDK, Claude Code, Codex CLI, opencode, llama.cpp-style front-ends, Prometheus) can use unchanged, in front of an `Engine` trait (no upstream engine dependency, ADR 0003). Compatibility is judged by upstream's server tests (559 test methods in `serve/test_*.py`), ported to Rust integration tests against a mock engine.

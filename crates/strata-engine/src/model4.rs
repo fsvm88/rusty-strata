@@ -87,6 +87,20 @@ impl Hp4 {
         if !self.linear.n_v_heads.is_multiple_of(self.linear.n_k_heads) {
             return bad("ssm.time_step_rank is not a multiple of ssm.group_count");
         }
+        // A file that declares sparse layers must carry the indexer's hyperparameters. Without them the engine would
+        // silently attend every cell while the file means "masked attention beyond the ratio's window", i.e. it would
+        // compute a different model (S04-R001: validation is a typed error, never a silent fallback).
+        if self.ratios.iter().any(|&r| r > 0) && self.index.is_none() {
+            return bad(
+                "attention.compress_ratios is non-zero but attention.indexer.head_count/key_length are missing",
+            );
+        }
+        if self
+            .index
+            .is_some_and(|(heads, dim, _)| heads == 0 || dim == 0)
+        {
+            return bad("attention.indexer.head_count and key_length must be positive");
+        }
         if !(self.eps.is_finite()
             && self.eps > 0.0
             && self.rope_base.is_finite()

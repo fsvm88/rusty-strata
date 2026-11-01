@@ -1,6 +1,6 @@
 # S12c — OpenAI Responses API (`POST /v1/responses`)
 
-Status: drafted from `serve/responses.py` (read in full, 690 lines) and its 39-test file's names; behaviour re-derived, not copied. Stateless, Codex-CLI-first. Function-call arguments are streamed as `response.function_call_arguments.delta` while written (S12d-R013); custom-tool input is still sent whole, at its end. Codex compaction prompts are rendered with their conversation's kept tools (S12c-R014, the prompt only).
+Status: **implemented; reviewed**; 14/14 ids have tests (the responses, Codex title and compaction suites); the status text below that calls this "drafted" predates the implementation. drafted from `serve/responses.py` (read in full, 690 lines) and its 39-test file's names; behaviour re-derived, not copied. Stateless, Codex-CLI-first. Function-call arguments are streamed as `response.function_call_arguments.delta` while written (S12d-R013); custom-tool input is still sent whole, at its end. Codex compaction prompts are rendered with their conversation's kept tools (S12c-R014, the prompt only).
 
 Request → the same template messages/tools/kwargs as chat (S12 pipeline); output → Responses items and typed SSE events. Errors use the Responses body `{"error":{"message","type","param","code"}}`.
 

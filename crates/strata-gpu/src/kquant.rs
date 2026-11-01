@@ -525,6 +525,7 @@ mod tests {
     /// The block sizes, bytes and activation rule of every kind agree with the CPU type table and kernel lists
     /// (no device needed; runs under `STRATA_TEST_GPU=0`).
     // covers S19-R021
+    // covers S19-R031
     #[test]
     fn kinds_agree_with_the_cpu_type_table() {
         use strata_gguf::vecdot::{has_kernel, has_kernel_q8_0};

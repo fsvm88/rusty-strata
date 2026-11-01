@@ -36,11 +36,12 @@ fn good() -> Hp4 {
 }
 
 // covers S17-R003
+// covers S04-R001
 #[test]
 fn bad_qwen4exp_hyperparameters_are_errors() {
     good().validate().unwrap();
     type Mutate = fn(&mut Hp4);
-    let cases: [(&str, Mutate); 7] = [
+    let cases: [(&str, Mutate); 9] = [
         ("head_count_kv", |h| h.n_head_kv = 0),
         ("multiple of head_count_kv", |h| h.n_head_kv = 3),
         ("exceeds expert_count", |h| h.n_expert_used = 9),
@@ -50,6 +51,15 @@ fn bad_qwen4exp_hyperparameters_are_errors() {
         }),
         ("ssm.group_count", |h| h.linear.n_k_heads = 0),
         ("positive and finite", |h| h.rope_base = f32::INFINITY),
+        // a file that declares sparse layers must carry the indexer's hyperparameters (S04-R001)
+        ("compress_ratios is non-zero", |h| {
+            h.ratios = vec![0, 0, 4, 0];
+            h.index = None;
+        }),
+        ("indexer.head_count and key_length", |h| {
+            h.ratios = vec![0, 4, 0, 0];
+            h.index = Some((0, 128, 8));
+        }),
     ];
     for (needle, mutate) in cases {
         let mut h = good();
