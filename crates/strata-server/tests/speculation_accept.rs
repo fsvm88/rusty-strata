@@ -121,6 +121,20 @@ fn probabilistic_mode_reaches_the_decode_loop() {
 }
 
 // covers S13-R011
+// covers S06-R020
+#[test]
+fn coupled_mode_keeps_the_seeded_text_with_lookup_drafts() {
+    // a lookup draft has nothing to sample (S06-R020): Coupled behaves exactly as Exact on this engine's drafts
+    let path = fixture("coupled");
+    for seed in 1..=8u64 {
+        let exact = generate(&path, Some(DraftAccept::Exact), sampled(seed));
+        let coupled = generate(&path, Some(DraftAccept::Coupled), sampled(seed));
+        assert_eq!(coupled, exact, "seed {seed}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+// covers S13-R011
 #[test]
 fn the_default_is_exact() {
     let path = fixture("default");

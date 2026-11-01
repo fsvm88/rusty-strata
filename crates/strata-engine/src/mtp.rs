@@ -17,7 +17,8 @@ use crate::model::{ModelError, ensure_finite, experts, matrix};
 use crate::model4::{Hc, Hp4, Qwen4Exp};
 use crate::moe::{MoeWeights, moe_forward};
 use crate::ops::rms_norm_weighted;
-use crate::speculate::Drafter;
+use crate::sampler::{philox_uniform, pick_from_distribution, sample_distribution, sample_token};
+use crate::speculate::{Draft, DraftAccept, DraftCtx, Drafter, SPEC_CTR_DRAFT};
 
 /// Draft-only options. None of them can change the output of a verified decode (S06-R001).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -281,11 +282,18 @@ impl Drafter for MtpDrafter<'_, '_> {
     }
 
     fn propose(&mut self, max_draft: usize) -> Vec<u32> {
+        self.propose_detailed(max_draft, None)
+            .into_iter()
+            .map(|d| d.token)
+            .collect()
+    }
+
+    fn propose_detailed(&mut self, max_draft: usize, ctx: Option<&DraftCtx<'_>>) -> Vec<Draft> {
         if self.broken || max_draft == 0 {
             return Vec::new();
         }
         let started = std::time::Instant::now();
-        let result = self.round(max_draft);
+        let result = self.round(max_draft, ctx);
         let spent = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.stats.draft_ns = self.stats.draft_ns.saturating_add(spent);
         match result {
@@ -509,8 +517,13 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
     }
 
     /// One draft round (S06-R014) over the committed context: `tokens` ends with the token about to be sampled
-    /// (`next`, at position `n - 1`). Residual rows for positions `0..n-1` are pending or already cached.
-    fn round(&mut self, max_draft: usize) -> Result<Vec<u32>, ModelError> {
+    /// (`next`, at position `n - 1`). Residual rows for positions `0..n-1` are pending or already cached. With a
+    /// context (S06-R020/R021) each chain step is sampled with the target's chain instead of the argmax.
+    fn round(
+        &mut self,
+        max_draft: usize,
+        ctx: Option<&DraftCtx<'_>>,
+    ) -> Result<Vec<Draft>, ModelError> {
         let n = self.tokens.len();
         if n < 2 {
             return Ok(Vec::new());
@@ -532,18 +545,67 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
         // full cell at n - 2: the real residual and the token at n - 1; its output is draft 0 (step 3)
         let row = self.take_row()?;
         let first = self.cell(self.cells as u32, &row, self.tokens[n - 1])?;
-        let mut drafts = vec![argmax(&first.logits)];
         let mut carry = first.residual;
+        // the chain's own earlier drafts, in order: the penalty history the verify rows of the next window will
+        // count over (coupled_draft.hpp's ring: the verify row of draft j sees the committed tokens plus drafts 0..j)
+        let mut prior: Vec<u32> = Vec::with_capacity(max_draft);
+        let mut drafts: Vec<Draft> = Vec::with_capacity(max_draft);
+        drafts.push(self.sample_step(&first.logits, &prior, 0, ctx)?);
+        prior.push(drafts[0].token);
         // chain (step 4): each cell takes the previous layer output and the previous draft
         while drafts.len() < max_draft {
-            let token = drafts[drafts.len() - 1];
+            let token = prior[prior.len() - 1];
             let out = self.cell(self.cells as u32, &carry, token)?;
-            drafts.push(argmax(&out.logits));
+            drafts.push(self.sample_step(&out.logits, &prior, drafts.len(), ctx)?);
+            prior.push(drafts[drafts.len() - 1].token);
             carry = out.residual;
         }
         // the chain's cells were computed from draft tokens: drop them (S06-R017)
         self.truncate(n - 1);
         Ok(drafts)
+    }
+
+    /// Samples one chain step (S06-R020/R021): without a context, greedy, or under `Exact`, the argmax point mass of
+    /// S06-R014; under `Coupled`, the target's own chain drawn with the same uniform the verify row will use (the row
+    /// is `ctx.first_row + j`, exactly the draw the decode loop takes for that row, gumbel included); under `Prob`,
+    /// the step's q list — the same chain over the draft head's logits — sampled with the drafter's own stream
+    /// (`| SPEC_CTR_DRAFT`) and exposed on the [`Draft`]. The penalty window is the committed tokens plus this
+    /// chain's earlier drafts: exactly what the verify row of draft `j` will count over.
+    fn sample_step(
+        &self,
+        logits: &[f32],
+        prior: &[u32],
+        j: usize,
+        ctx: Option<&DraftCtx<'_>>,
+    ) -> Result<Draft, ModelError> {
+        let Some(ctx) = ctx else {
+            return Ok(Draft::point(argmax(logits)));
+        };
+        if ctx.sampling.temperature <= 0.0 || ctx.accept == DraftAccept::Exact {
+            return Ok(Draft::point(argmax(logits)));
+        }
+        let mut hist: Vec<i32> = self.tokens.iter().map(|&t| t as i32).collect();
+        hist.extend(prior.iter().map(|&t| t as i32));
+        let row = ctx.first_row + j as u64;
+        let sampler = |e: crate::sampler::SamplerError| ModelError::Mtp(format!("sampler: {e}"));
+        match ctx.accept {
+            DraftAccept::Coupled => {
+                let token = sample_token(logits, &hist, ctx.sampling, row).map_err(sampler)?;
+                Ok(Draft::point(token))
+            }
+            DraftAccept::Prob => {
+                let (ids, ex) =
+                    sample_distribution(logits, &hist, ctx.sampling).map_err(sampler)?;
+                let draw = ctx.sampling.counter.wrapping_add(row) | SPEC_CTR_DRAFT;
+                let u = f64::from(philox_uniform(ctx.sampling.seed, draw));
+                let token = pick_from_distribution(&ids, &ex, u);
+                Ok(Draft {
+                    token,
+                    q: Some(ids.into_iter().zip(ex).collect()),
+                })
+            }
+            DraftAccept::Exact => Ok(Draft::point(argmax(logits))),
+        }
     }
 
     /// Cell input `R'` (S06-R012): `R'_c = fc_hidden(hn_c) + fc_embedding(en)` for every stream `c`.

@@ -34,6 +34,16 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "1 draws sampled tokens by Gumbel-max (spec S05-R010) instead of the Philox draw, 0 keeps the Philox draw; `serve --gumbel` overrides it. Greedy decoding ignores it.",
     },
     EnvVar {
+        name: "STRATA_SPEC_COUPLED",
+        default: "unset: the config file's speculation.accept decides (exact by default)",
+        doc: "1 samples MTP drafts with the verify row's own draw (coupled drafting, spec S06-R020) instead of argmax drafts, 0 leaves the rule to the config; `STRATA_SPEC_PROB` wins when both are set. A drafter with nothing to sample (prompt lookup) is unchanged.",
+    },
+    EnvVar {
+        name: "STRATA_SPEC_PROB",
+        default: "unset: the config file's speculation.accept decides (exact by default)",
+        doc: "1 turns probabilistic draft acceptance (spec S06-R021) on for every request: a draft with a distribution is kept with min(1, p/q) and a residual draw replaces a reject; 0 leaves the rule to the config. Wins over `STRATA_SPEC_COUPLED`.",
+    },
+    EnvVar {
         name: "STRATA_CACHE_MESSAGE_BOUNDARY",
         default: "unset: the config file's model.cache_message_boundary decides (off by default)",
         doc: "1 saves an extra prompt-cache checkpoint at the turn boundary before a short final message, 0 keeps it off (spec S10-R011, upstream's opt-in switch). `strata serve` reads it at startup.",

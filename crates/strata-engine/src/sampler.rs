@@ -348,6 +348,23 @@ pub fn sample_token(
     Ok(pick as u32)
 }
 
+/// The inverse-CDF pick of the sampler's tail (S05-R007) over the list `(ids, ex)`, drawn with `u` in `[0, 1)`: the
+/// first entry whose cumulative probability passes `u` wins, the last entry on a rounding miss. Exposed for the
+/// coupled drafter (S06-R020/R021), which samples from a list it keeps itself.
+#[must_use]
+pub fn pick_from_distribution(ids: &[u32], ex: &[f64], u: f64) -> u32 {
+    let mut pick = ids.last().copied().unwrap_or(0);
+    let mut cum = 0.0f64;
+    for (i, e) in ex.iter().enumerate() {
+        cum += e;
+        if u < cum {
+            pick = ids[i];
+            break;
+        }
+    }
+    pick
+}
+
 /// Penalty-history rows for a verify window: row `t` is the last `h` tokens of `tail ++ window[..=t]` (most recent last,
 /// `-1` in unused front slots), i.e. exactly the history plain decode counts when it picks the token after `window[t]`.
 #[must_use]

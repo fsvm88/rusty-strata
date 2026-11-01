@@ -155,7 +155,7 @@ pub(crate) static FIELDS: &[Field] = &[
     f("model.yarn_beta_slow", Kind::Num(0.0, None, true)),
     f(
         "speculation.accept",
-        Kind::Enum(&["exact", "probabilistic"]),
+        Kind::Enum(&["exact", "coupled", "probabilistic"]),
     ),
     f("server.host", Kind::Text),
     f("server.tool_call_recovery", Kind::Bool),

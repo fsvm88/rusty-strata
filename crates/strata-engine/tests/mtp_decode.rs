@@ -112,6 +112,27 @@ fn decode_run(
     max_new: usize,
     max_draft: usize,
 ) -> Outcome {
+    decode_run_accept(
+        m,
+        mtp,
+        prompt,
+        sampling,
+        max_new,
+        max_draft,
+        strata_engine::speculate::DraftAccept::Exact,
+    )
+}
+
+/// As [`decode_run`], with the acceptance rule the server passes (S06-R020/R021).
+fn decode_run_accept(
+    m: &Qwen4Exp<'_>,
+    mtp: Option<&GgufSet>,
+    prompt: &[u32],
+    sampling: &SamplerParams,
+    max_new: usize,
+    max_draft: usize,
+    accept: strata_engine::speculate::DraftAccept,
+) -> Outcome {
     let mut d = Run {
         m,
         st: m.new_state(),
@@ -137,7 +158,7 @@ fn decode_run(
             stop: &[],
             max_new,
             max_draft,
-            accept: strata_engine::speculate::DraftAccept::Exact,
+            accept,
         },
         &|| false,
         &mut |t| tokens.push(t),
@@ -321,6 +342,69 @@ fn mtp_drafts_never_change_seeded_sampled_output() {
                     );
                     assert!(got.stats.unwrap().proposed > 0);
                 }
+            }
+        }
+    });
+}
+
+// covers S06-R020
+#[test]
+fn coupled_mtp_drafts_never_change_seeded_sampled_output() {
+    with_pair("coupled-mtp", &MtpFixture::default(), |m, mtp| {
+        for prompt in prompts() {
+            for seed in [1, 42, 977] {
+                let params = sampled(seed);
+                let plain = decode_run(m, None, &prompt, &params, 24, 0).tokens;
+                for max_draft in [1, 3] {
+                    let got = decode_run_accept(
+                        m,
+                        Some(mtp),
+                        &prompt,
+                        &params,
+                        24,
+                        max_draft,
+                        strata_engine::speculate::DraftAccept::Coupled,
+                    );
+                    assert_eq!(
+                        got.tokens, plain,
+                        "prompt {prompt:?}, seed {seed}, max_draft {max_draft}: coupled verification is \
+                         exact match, so the text stays the seeded one"
+                    );
+                    let s = got.stats.unwrap();
+                    assert!(
+                        s.proposed > 0,
+                        "the coupled drafter must have proposed: {s:?}"
+                    );
+                }
+            }
+        }
+    });
+}
+
+// covers S06-R021
+#[test]
+fn probabilistic_mtp_drafts_keep_the_cache_at_the_committed_tokens() {
+    with_pair("prob-mtp", &MtpFixture::default(), |m, mtp| {
+        for prompt in prompts() {
+            for seed in [1, 42, 977] {
+                let got = decode_run_accept(
+                    m,
+                    Some(mtp),
+                    &prompt,
+                    &sampled(seed),
+                    20,
+                    3,
+                    strata_engine::speculate::DraftAccept::Prob,
+                );
+                assert_eq!(got.tokens.len(), 20, "seed {seed}: the whole budget");
+                let s = got.stats.unwrap();
+                assert!(s.proposed > 0, "the prob drafter must have proposed: {s:?}");
+                // S06-R017 still holds under the probabilistic rule: the cache holds the committed inputs only
+                let full = [prompt.clone(), got.tokens.clone()].concat();
+                let (k, v) = got.cache.clone().unwrap();
+                let (rk, rv) = fresh_cache(m, mtp, &full, got.cells);
+                assert_eq!(bits(&k), bits(&rk), "K of {} cells", got.cells);
+                assert_eq!(bits(&v), bits(&rv), "V of {} cells", got.cells);
             }
         }
     });

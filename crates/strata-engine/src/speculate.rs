@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::sampler::{philox_uniform, sample_distribution, sample_token};
+use crate::sampler::{MAX_TOP_K, philox_uniform, sample_distribution, sample_token};
 
 /// Tokens that must match before a continuation is proposed.
 pub const MIN_MATCH: usize = 3;
@@ -95,14 +95,57 @@ impl Drafter for LookupDrafter {
     }
 }
 
+/// Draw-counter space of the coupled drafter's own draw (S06-R021, upstream `kSpecCtrDraft`): a probabilistic draft
+/// is sampled from its q list with `philox(seed, draw | SPEC_CTR_DRAFT)` so that the draw is independent of the
+/// verifier's accept/residual uniforms.
+pub const SPEC_CTR_DRAFT: u64 = 1 << 61;
+/// Draw-counter space of S06-R021's acceptance uniform (`u_accept`).
+pub const SPEC_CTR_ACCEPT: u64 = 1 << 62;
+/// Draw-counter space of S06-R021's residual uniform (`u_resid`).
+pub const SPEC_CTR_RESID: u64 = 1 << 63;
+
+/// One draft a [`Drafter`] proposes (S06-R021): the token and, when the drafter knows it, the distribution the token
+/// was drawn from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Draft {
+    /// The proposed token.
+    pub token: u32,
+    /// The drafter's post-chain distribution for this proposal, `(token id, probability)` pairs summing to 1 (at
+    /// most [`crate::sampler::MAX_TOP_K`] entries); `None` means a point mass at `token` (for example the lookup
+    /// drafter, which has nothing to sample).
+    pub q: Option<Vec<(u32, f64)>>,
+}
+
+impl Draft {
+    /// A point-mass draft (no distribution): the default for drafters that only propose tokens.
+    #[must_use]
+    pub fn point(token: u32) -> Self {
+        Self { token, q: None }
+    }
+}
+
+/// What a sampling drafter needs from the decode loop to draft for the coming verify window (S06-R020/R021).
+#[derive(Debug, Clone, Copy)]
+pub struct DraftCtx<'a> {
+    /// The acceptance rule the loop will apply to this window.
+    pub accept: DraftAccept,
+    /// The target's sampling parameters: chain, penalties, seed and counter.
+    pub sampling: &'a crate::sampler::SamplerParams,
+    /// The draw row of the first draft: the loop verifies draft `j` with the draw
+    /// `sampling.counter + first_row + j`, so a coupled drafter (S06-R020) must sample draft `j` with exactly that
+    /// uniform, and a probabilistic one (S06-R021) takes its own from the same draw (see [`SPEC_CTR_DRAFT`]).
+    pub first_row: u64,
+}
+
 /// A source of draft tokens for [`decode`] (spec S06-R008/R016).
 ///
 /// When `max_draft` is 0 the decode loop never calls any method of the drafter (plain decoding). Otherwise it calls,
 /// in order: [`observe`](Drafter::observe) for every prompt token before the first step and for every token it commits
-/// afterwards (including the sampled token that starts each round); [`propose`](Drafter::propose) at most once per
-/// step; and, after each verify window, [`on_round`](Drafter::on_round).
-/// A drafter sees only committed tokens, never the drafts it proposed, so any proposal is safe: the decode loop keeps
-/// a draft only when the sampler picks exactly that token (S06-R001/R002). Drafts cost time, never output.
+/// afterwards (including the sampled token that starts each round); [`propose_detailed`](Drafter::propose_detailed) at
+/// most once per step; and, after each verify window, [`on_round`](Drafter::on_round). A drafter sees only committed
+/// tokens, never the drafts it proposed, so any proposal is safe: the decode loop keeps a draft only when the sampler
+/// picks exactly that token (S06-R001/R002) or the opt-in probabilistic rule keeps it (S06-R021). Drafts cost time,
+/// never output (coupled drafting, S06-R020, included: verification stays exact-match).
 pub trait Drafter {
     /// Appends one committed token of context. The decode loop calls this exactly once per token, in order.
     fn observe(&mut self, token: u32);
@@ -111,6 +154,19 @@ pub trait Drafter {
     /// this step. The drafter must not treat the proposal as committed; the decode loop reports the outcome through
     /// [`on_round`](Drafter::on_round) and [`observe`](Drafter::observe).
     fn propose(&mut self, max_draft: usize) -> Vec<u32>;
+
+    /// Proposes up to `max_draft` tokens with their distributions (S06-R020/R021). The decode loop calls this
+    /// instead of [`propose`](Drafter::propose) for every window; `ctx` is `Some` when the loop may run an opt-in
+    /// sampled mode and carries what a sampling drafter needs (the target's parameters, the acceptance rule and the
+    /// draw row of the window's first draft). The default ignores `ctx` and wraps [`propose`](Drafter::propose), so
+    /// a drafter that only proposes tokens keeps working unchanged.
+    fn propose_detailed(&mut self, max_draft: usize, ctx: Option<&DraftCtx<'_>>) -> Vec<Draft> {
+        let _ = ctx;
+        self.propose(max_draft)
+            .into_iter()
+            .map(Draft::point)
+            .collect()
+    }
 
     /// Called after each verify window, once the accepted prefix is known. `accepted` is how many of the proposed
     /// drafts were kept; `committed` holds those kept tokens, which the drafter has already seen through
@@ -198,16 +254,22 @@ pub enum DecodeError {
     Sampler(#[from] crate::sampler::SamplerError),
 }
 
-/// How a draft is accepted under sampling (S06-R002, R021). Greedy decoding always uses exact match.
+/// How a draft is accepted under sampling (S06-R002, R020, R021). Greedy decoding always uses exact match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DraftAccept {
     /// Keep a draft only when it equals the token the row's own draw picks (S06-R002). The default.
     #[default]
     Exact,
-    /// Keep a draft `d` with probability `p(d)`, else emit a residual sample from `p` with `d` removed (S06-R021).
-    /// Draws: `u_accept = philox(seed, draw | 1<<62)`, `u_resid = philox(seed, draw | 1<<63)`, `draw = counter + position`.
-    /// For point-mass drafts only (the lookup drafter); the output is distributed as plain sampling but a seed no
-    /// longer gives the plain text.
+    /// Sample the draft with the verify row's own draw so the output is a function of the seed alone (S06-R020,
+    /// upstream `coupled_draft.hpp`); the loop then keeps it by exact match, exactly as under [`Exact`](Self::Exact).
+    /// Needs a drafter that can sample; a drafter with nothing to sample (prompt lookup) behaves as under `Exact`.
+    Coupled,
+    /// Keep a draft `d` with probability `min(1, p(d)/q(d))`, else emit a residual sample from `norm(max(0, p - q))`
+    /// (S06-R021). A draft without a q list — or a `d` missing from it — is a point mass: kept with probability
+    /// `p(d)`, residual `p` without `d` (upstream: "no q means point mass, never q = 0"). Draws:
+    /// `u_accept = philox(seed, draw | 1<<62)`, `u_resid = philox(seed, draw | 1<<63)`, `draw = counter + position`;
+    /// a q-list draft is sampled by the drafter with its own stream (`draw | 1<<61`). The output is distributed as
+    /// plain sampling, but a seed no longer gives the plain text.
     Prob,
 }
 
@@ -225,32 +287,90 @@ pub struct DecodeParams<'a> {
     pub accept: DraftAccept,
 }
 
-/// The residual sample of S06-R021 for a point-mass draft `draft`: the inverse-CDF pick over the distribution `(ids, ex)`
-/// with `draft` removed, drawn with `u`. `None` when nothing else has mass (the caller accepts the draft then).
-fn residual_pick(ids: &[u32], ex: &[f64], draft: u32, u: f32) -> Option<u32> {
-    let sum: f64 = ids
-        .iter()
-        .zip(ex)
-        .filter(|&(&id, _)| id != draft)
-        .map(|(_, &e)| e)
-        .sum();
-    if sum.is_nan() || sum <= 0.0 {
-        return None;
+/// The residual weights of S06-R021 over `p`'s (truncated) support and their sum: `max(0, p - q)`, or `p` without
+/// `d` for a point mass. A NaN entry stays NaN (the sum then fails the `> 0` test and the draft is accepted).
+fn residual_weights(
+    p: &[(u32, f64)],
+    d: u32,
+    q: Option<&[(u32, f64)]>,
+    point: bool,
+) -> (Vec<f64>, f64) {
+    let mut w = Vec::with_capacity(p.len());
+    let mut sum = 0.0;
+    for &(id, pi) in p {
+        let wi = if point {
+            if id == d { 0.0 } else { pi }
+        } else {
+            let qi = q
+                .and_then(|q| q.iter().find(|&&(qid, _)| qid == id).map(|&(_, pr)| pr))
+                .unwrap_or(0.0);
+            let wi = pi - qi;
+            if wi < 0.0 { 0.0 } else { wi }
+        };
+        w.push(wi);
+        sum += wi;
     }
+    (w, sum)
+}
+
+/// The inverse-CDF pick of S06-R021's residual (upstream `spec_pick`): over `w[i]/sum`, the first cumulative sum
+/// above `u` wins; past the end the last positive weight wins (the last entry when there is none).
+fn spec_pick(p: &[(u32, f64)], w: &[f64], sum: f64, u: f32) -> u32 {
     let u = f64::from(u);
     let mut cum = 0.0;
     let mut last = None;
-    for (&id, &e) in ids.iter().zip(ex) {
-        if id == draft || e.is_nan() || e <= 0.0 {
-            continue;
+    for (i, &wi) in w.iter().enumerate() {
+        if wi <= 0.0 || wi.is_nan() {
+            continue; // non-positive and NaN weights are skipped, as upstream's `if (!(w[i] > 0.0))`
         }
-        last = Some(id);
-        cum += e / sum;
+        last = Some(p[i].0);
+        cum += wi / sum;
         if u < cum {
-            return Some(id);
+            return p[i].0;
         }
     }
-    last
+    last.unwrap_or_else(|| p.last().map_or(0, |&(id, _)| id))
+}
+
+/// One verify row of S06-R021 (ported from upstream `spec_prob.hpp`'s `spec_verify_row`, MIT, Niko1221 and
+/// contributors; see `THIRD_PARTY_NOTICES.md`): a draft `d` with distribution `q` is kept
+/// with probability `min(1, p(d)/q(d))`; on a reject the replacement is sampled from `norm(max(0, p - q))` over
+/// `p`'s support (at most [`MAX_TOP_K`] entries). A draft with no list — or a `d` missing from it — is a point mass:
+/// kept with probability `p(d)`, residual `p` without `d`. Returns the emitted token and whether it was the draft.
+///
+/// `p` must be the post-chain list the sampler draws from (penalties, top_k, top_p, min_p, temperature,
+/// renormalised), never the raw softmax. The uniforms are S06-R021's: `u_accept` from `draw | 1<<62` and `u_resid`
+/// from `draw | 1<<63`, with `draw` the row's own draw counter.
+#[must_use]
+pub fn spec_verify_row(
+    p: &[(u32, f64)],
+    d: u32,
+    q: Option<&[(u32, f64)]>,
+    u_accept: f32,
+    u_resid: f32,
+) -> (u32, bool) {
+    let pd = p
+        .iter()
+        .find(|&&(id, _)| id == d)
+        .map_or(0.0, |&(_, pr)| pr);
+    let qd = q.and_then(|q| q.iter().find(|&&(id, _)| id == d).map(|&(_, pr)| pr));
+    // a point mass unless a list holds d with a positive probability
+    let point = !matches!(qd, Some(qd) if qd > 0.0);
+    let accept = pd > 0.0
+        && if point {
+            f64::from(u_accept) < pd
+        } else {
+            f64::from(u_accept) * qd.unwrap_or(0.0) < pd
+        };
+    if accept {
+        return (d, true);
+    }
+    let p = &p[..p.len().min(MAX_TOP_K)];
+    let (w, sum) = residual_weights(p, d, q, point);
+    if sum <= 0.0 || sum.is_nan() {
+        return (d, true); // p and q agree everywhere (rounding): the draft is as likely as it can be
+    }
+    (spec_pick(p, &w, sum, u_resid), false)
 }
 
 /// Commits one accepted draft token: emits it, counts it and gives it to the history and the drafter.
@@ -273,8 +393,10 @@ fn accept_token(
 /// Generates up to `max_new` tokens after `prompt` (whose last logits are `logits`), calling `on_token` for each.
 /// With `max_draft > 0` the drafts that `drafter` proposes are verified in one pass per step. The tokens emitted are
 /// the same with or without drafts, whatever the drafter proposes (spec S06-R001/R002/R016): a draft is kept only when
-/// the sampler, given the same logits, history and draw counter as plain decoding, picks exactly it. Returns the
-/// tokens emitted and why it ended.
+/// the sampler, given the same logits, history and draw counter as plain decoding, picks exactly it. Under
+/// [`DraftAccept::Coupled`] the drafter may sample its drafts with that same draw (S06-R020); under
+/// [`DraftAccept::Prob`] the acceptance is the probabilistic rule of S06-R021 instead, and the tokens are distributed
+/// as plain sampling but a seed no longer gives the plain text. Returns the tokens emitted and why it ended.
 ///
 /// `drafter` must be fresh (no context yet). With `max_draft > 0` this function feeds it the prompt through
 /// [`Drafter::observe`]; with 0 it is not called at all.
@@ -322,8 +444,13 @@ pub fn decode<D: Decoder>(
         if produced >= p.max_new {
             break;
         }
+        let ctx = DraftCtx {
+            accept: p.accept,
+            sampling: p.sampling,
+            first_row: produced as u64,
+        };
         let mut drafts = if drafting {
-            drafter.propose(p.max_draft)
+            drafter.propose_detailed(p.max_draft, Some(&ctx))
         } else {
             Vec::new()
         };
@@ -344,7 +471,7 @@ pub fn decode<D: Decoder>(
         // verify window (S06-R003): [next, drafts...] in one pass, each row judged as plain decoding would
         let ck = d.checkpoint();
         let mut window = vec![next];
-        window.extend(&drafts);
+        window.extend(drafts.iter().map(|d| d.token));
         let (rows, window_res) = if residuals {
             d.feed_traced(&window, true)?
         } else {
@@ -354,24 +481,24 @@ pub fn decode<D: Decoder>(
         let mut kept = 0;
         while kept < drafts.len() && produced < p.max_new {
             let row = &rows[kept * nv..(kept + 1) * nv];
+            let draft = drafts[kept].token;
             if prob {
-                // S06-R021 for a point-mass draft: a draft that is a stop token is not decided here (the position is
-                // resampled plainly below; the same distribution). Otherwise accept with p(d), else the residual.
-                let draft = drafts[kept];
+                // S06-R021: a draft that is a stop token is not decided here (the position is resampled plainly
+                // below; the same distribution). Otherwise `spec_verify_row` decides: min(1, p/q) from the draft's
+                // list (a point mass for a draft without one), else the residual max(0, p - q).
                 if p.stop.contains(&draft) {
                     break;
                 }
                 let draw = p.sampling.counter.wrapping_add(produced as u64);
                 let (ids, ex) = sample_distribution(row, &history, p.sampling)?;
-                let pd = ids
-                    .iter()
-                    .zip(&ex)
-                    .find(|&(&id, _)| id == draft)
-                    .map_or(0.0, |(_, &e)| e);
-                let u_accept = f64::from(philox_uniform(p.sampling.seed, draw | 1u64 << 62));
-                if u_accept < pd {
+                let plist: Vec<(u32, f64)> = ids.into_iter().zip(ex).collect();
+                let u_accept = philox_uniform(p.sampling.seed, draw | SPEC_CTR_ACCEPT);
+                let u_resid = philox_uniform(p.sampling.seed, draw | SPEC_CTR_RESID);
+                let (token, accepted) =
+                    spec_verify_row(&plist, draft, drafts[kept].q.as_deref(), u_accept, u_resid);
+                if accepted {
                     accept_token(
-                        draft,
+                        token,
                         &mut produced,
                         &mut history,
                         drafter,
@@ -381,28 +508,11 @@ pub fn decode<D: Decoder>(
                     kept += 1;
                     continue;
                 }
-                let u_resid = philox_uniform(p.sampling.seed, draw | 1u64 << 63);
-                match residual_pick(&ids, &ex, draft, u_resid) {
-                    Some(r) => {
-                        pending = Some(r);
-                        break;
-                    }
-                    None => {
-                        accept_token(
-                            draft,
-                            &mut produced,
-                            &mut history,
-                            drafter,
-                            drafting,
-                            on_token,
-                        );
-                        kept += 1;
-                        continue;
-                    }
-                }
+                pending = Some(token);
+                break;
             }
             let pick = sample_token(row, &history, p.sampling, produced as u64)?;
-            if pick != drafts[kept] || p.stop.contains(&pick) {
+            if pick != draft || p.stop.contains(&pick) {
                 break;
             }
             on_token(pick);
@@ -419,7 +529,8 @@ pub fn decode<D: Decoder>(
             let row_len = res.len() / window.len();
             drafter.observe_residuals(&res[..(kept + 1) * row_len]);
         }
-        drafter.on_round(kept, &drafts[..kept]);
+        let committed: Vec<u32> = drafts[..kept].iter().map(|d| d.token).collect();
+        drafter.on_round(kept, &committed);
         if kept == drafts.len() {
             logits = rows[kept * nv..(kept + 1) * nv].to_vec();
         } else if produced < p.max_new {

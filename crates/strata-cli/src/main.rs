@@ -1700,10 +1700,25 @@ fn serve(
     let draft_len = lookup_draft
         .or_else(|| cfg.and_then(|c| c.model.lookup_draft).map(|n| n as usize))
         .unwrap_or(if mtp.is_some() { DEFAULT_MTP_DRAFT } else { 0 });
-    // the acceptance rule of sampled drafts: config `speculation.accept` (spec S13-R011), exact by default
-    let accept = match cfg.and_then(|c| c.speculation.accept.as_deref()) {
+    // the acceptance rule of sampled drafts (spec S06-R020/R021, S13-R011): the upstream environment switches take
+    // precedence (`STRATA_SPEC_PROB` over `STRATA_SPEC_COUPLED`), then config `speculation.accept`, exact by default
+    let from_config = match cfg.and_then(|c| c.speculation.accept.as_deref()) {
         Some("probabilistic") => strata_engine::speculate::DraftAccept::Prob,
+        Some("coupled") => strata_engine::speculate::DraftAccept::Coupled,
         _ => strata_engine::speculate::DraftAccept::Exact,
+    };
+    let spec_switch = |name: &str| -> Result<bool, CliError> {
+        match strata_config::env::get(name, &|n| std::env::var(n).ok())? {
+            Some(v) => Ok(strata_config::env::parse_switch(name, &v)?),
+            None => Ok(false),
+        }
+    };
+    let accept = if spec_switch("STRATA_SPEC_PROB")? {
+        strata_engine::speculate::DraftAccept::Prob
+    } else if spec_switch("STRATA_SPEC_COUPLED")? {
+        strata_engine::speculate::DraftAccept::Coupled
+    } else {
+        from_config
     };
     // the engine: `--device` > config `device.kind` > cpu (spec S19-R068); the choice and its reason (S19-R069)
     let kind = match (device, cfg.and_then(|c| c.device.kind.as_deref())) {

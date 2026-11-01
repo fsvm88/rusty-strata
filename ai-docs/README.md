@@ -26,7 +26,7 @@ Status column is the spec's own status line. Coverage is what `cargo run -q -p x
 | [S03](specs/S03-chat-template.md) | Chat template (minijinja) | implemented and tested |
 | [S04](specs/S04-qwen4exp-forward.md) | `qwen4exp` forward pass (HC, QSA, PLE, MTP-adjacent parts) | partial: qwen4exp runs on the real pack; QSA verified vs llama.cpp; spec not reviewed |
 | [S05](specs/S05-sampling.md) | Sampling (incl. Gumbel mode, R010) | implemented and tested |
-| [S06](specs/S06-speculative-decoding.md) | Speculative decoding: prompt lookup, MTP draft layer, verify window | partial: prompt lookup and MTP implemented (MTP off by default and slower on the real pack); opt-in sampled modes: R021 for prompt-lookup drafts, set by config `speculation.accept = "probabilistic"` (S13-R011; `serve --config` / `launch --config` only; synthetic evidence only); R020 is met for lookup drafts by R002; R021 with a draft distribution and MTP coupled drafting not implemented |
+| [S06](specs/S06-speculative-decoding.md) | Speculative decoding: prompt lookup, MTP draft layer, verify window | partial: prompt lookup and MTP implemented (MTP off by default and slower on the real pack); opt-in sampled modes complete: R020 (coupled MTP drafts: the drafter samples with the verify row's own draw) and R021 (probabilistic acceptance with q lists, `spec_verify_row` ported) for lookup and MTP drafts, set by config `speculation.accept = "coupled" | "probabilistic"` (S13-R011) or `STRATA_SPEC_COUPLED` / `STRATA_SPEC_PROB`; synthetic evidence only (the ported `coupled_draft_test.cpp` vectors, 100% acceptance of the scripted coupled fixture, a 20000-seed q-list distribution test) |
 | [S07](specs/S07-kv-and-state.md) | KV cache and recurrent state | drafted, partial (KV formats f32/f16/int8/q4_0/k8v4); resident window R005 not implemented |
 | [S08](specs/S08-expert-placement.md) | Expert placement, cache, offload | partial: profile file and placement planner implemented and tested, not wired into an engine; adaptive tier R013 and VRAM elastic R016 not implemented |
 | [S09](specs/S09-prefill.md) | Prefill (chunked, batched) | implemented (batched prefill bit-identical to token-by-token) |
@@ -123,7 +123,7 @@ Outside `ai-docs/` but part of the evidence chain:
 **Partial**
 
 - S04 qwen4exp: QSA verified on the pack; remaining QSA gaps are tie order of a partial block and selected-cell sets, which are not compared.
-- S06 speculation: prompt lookup (default off) implemented. MTP draft layer implemented and output-identical to plain greedy decoding on the real pack, but **not faster**: measured 3x slower on prose (26% accepted) and 6-22% slower on code (100% accepted) on the server. Draft-vocabulary subset (Part B) not implemented; its gate was not met.
+- S06 speculation: prompt lookup (default off) implemented. MTP draft layer implemented and output-identical to plain greedy decoding on the real pack, but **not faster**: measured 3x slower on prose (26% accepted) and 6-22% slower on code (100% accepted) on the server. The opt-in sampled modes are complete for the MTP drafter (coupled sampling, R020; q-list probabilistic acceptance, R021), with synthetic evidence only. Draft-vocabulary subset (Part B) not implemented; its gate was not met.
 - S08 expert placement: profile file and planner tested; not wired into any engine. S07 residency and expert cache are not in the engine.
 - S10 prefix cache: snapshots in `CpuEngine` (6 snapshots / 1 GiB per loaded model by default; `model.prompt_cache`, `model.prompt_cache_mib`), with the upstream retention policy and checkpoint kinds (R010/R011) and the `strata_prefix`/`strata_checkpoint` request hints on all three dialects (the device engines' saved sessions honor the checkpoint half, S19-R105). Parked conversations are the same snapshot cache under that budget; no disk form.
 - S12 server: S12g (MCP client hub) implemented as an opt-in chat-completions feature (ADR 0006 amended; the web page is served, S21); forced `tool_choice` and streamed tool arguments (R012, R013) are done, Anthropic images are not.
@@ -143,7 +143,7 @@ Outside `ai-docs/` but part of the evidence chain:
 
 **Honest open list**
 
-1. S06-R021 with a draft distribution (MTP) and MTP coupled drafting (R020): not implemented. R021 for point-mass (lookup) drafts is opt-in through config `speculation.accept` (S13-R011) only, with no command-line flag; its speed effect is not measured (none expected).
+1. S06-R020/R021 are implemented for lookup and MTP drafts. What remains untested there is real-file evidence: the sampled modes have synthetic evidence only (no measurement on the real pack), and upstream's tuning switches (`STRATA_SPEC_PROB_GATE`, `_DT`, `STRATA_SPEC_MIN_TEMP`, the `--spec-min-p` length gate) are not implemented.
 2. S07-R005: KV resident window (`--kv-resident`) not implemented (needs a fast/host memory tier, M4).
 3. S08-R013: adaptive expert tier (M4). S08-R016: `POST /v1/vram` elastic reserve.
 4. S17c-U12: `qwen2moe` seed-dependent Q8_0 deviation from llama.cpp (one rounding flip at the output head, seeds 2 and 12). Cause established; not fixed; seed-12 fixture not added.

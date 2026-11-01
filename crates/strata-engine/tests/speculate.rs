@@ -146,8 +146,12 @@ fn rolling_back_and_replaying_equals_sequential_processing() {
 
 use std::cell::Cell;
 use strata_engine::model::{ModelError, SeqState};
-use strata_engine::sampler::SamplerParams;
-use strata_engine::speculate::{DecodeParams, Decoder, DraftAccept, Drafter, Ending, decode};
+use strata_engine::sampler::{
+    SamplerParams, philox_uniform, pick_from_distribution, sample_distribution, sample_token,
+};
+use strata_engine::speculate::{
+    DecodeParams, Decoder, Draft, DraftAccept, DraftCtx, Drafter, Ending, SPEC_CTR_DRAFT, decode,
+};
 
 struct Run<'a, 'm> {
     model: &'a Qwen35Moe<'m>,
@@ -864,4 +868,322 @@ fn probabilistic_mode_leaves_the_model_on_the_committed_tokens() {
         rollbacks_total > 0,
         "rejections (and rollbacks) must have happened"
     );
+}
+
+/// Plain decoding of [`Flat`] for a seed (no drafts at all).
+fn flat_plain(logits: &[f32], params: &SamplerParams, max_new: usize) -> Vec<u32> {
+    let mut model = Flat {
+        logits: logits.to_vec(),
+    };
+    let mut out = Vec::new();
+    let (n, ending) = decode(
+        &mut model,
+        &mut LookupDrafter::new(0),
+        &[],
+        logits.to_vec(),
+        &DecodeParams {
+            sampling: params,
+            stop: &[],
+            max_new,
+            max_draft: 0,
+            accept: DraftAccept::Exact,
+        },
+        &|| false,
+        &mut |t| out.push(t),
+    )
+    .unwrap();
+    assert_eq!((n, ending), (max_new, Ending::Length));
+    out
+}
+
+/// A drafter that samples its drafts with the coupled draw (S06-R020): every proposal is drawn from `logits` with
+/// the target's chain and the verify row's own uniform, exactly as the decode loop will draw that row.
+struct CoupledDrafter {
+    logits: Vec<f32>,
+    seen: Vec<u32>,
+    rounds: Vec<(usize, usize)>,
+    proposed: usize,
+}
+
+impl Drafter for CoupledDrafter {
+    fn observe(&mut self, token: u32) {
+        self.seen.push(token);
+    }
+    fn propose(&mut self, max_draft: usize) -> Vec<u32> {
+        self.propose_detailed(max_draft, None)
+            .into_iter()
+            .map(|d| d.token)
+            .collect()
+    }
+    fn propose_detailed(&mut self, max_draft: usize, ctx: Option<&DraftCtx<'_>>) -> Vec<Draft> {
+        let ctx = ctx.expect("a coupled window carries its context");
+        assert_eq!(ctx.accept, DraftAccept::Coupled);
+        // the history of the row that verifies draft j: the committed tokens plus this window's earlier drafts
+        let mut hist: Vec<i32> = self.seen.iter().map(|&t| t as i32).collect();
+        let mut out = Vec::with_capacity(max_draft);
+        for j in 0..max_draft {
+            let token =
+                sample_token(&self.logits, &hist, ctx.sampling, ctx.first_row + j as u64).unwrap();
+            hist.push(token as i32);
+            out.push(Draft::point(token));
+        }
+        self.proposed = out.len();
+        out
+    }
+    fn on_round(&mut self, accepted: usize, committed: &[u32]) {
+        assert_eq!(committed.len(), accepted);
+        self.rounds.push((self.proposed, accepted));
+    }
+}
+
+// covers S06-R020
+#[test]
+fn coupled_drafts_are_kept_whole_for_every_seed() {
+    let logits = [1.0f32, 0.0, -0.5, f32::NEG_INFINITY];
+    let mut windows = 0usize;
+    let mut runs = 0usize;
+    for seed in 1..=16u64 {
+        for gumbel in [false, true] {
+            let params = SamplerParams {
+                temperature: 1.0,
+                top_k: 4,
+                top_p: 1.0,
+                seed,
+                gumbel,
+                ..SamplerParams::default()
+            };
+            let plain = flat_plain(&logits, &params, 24);
+            let mut model = Flat {
+                logits: logits.to_vec(),
+            };
+            let mut d = CoupledDrafter {
+                logits: logits.to_vec(),
+                seen: Vec::new(),
+                rounds: Vec::new(),
+                proposed: 0,
+            };
+            let mut out = Vec::new();
+            decode(
+                &mut model,
+                &mut d,
+                &[],
+                logits.to_vec(),
+                &DecodeParams {
+                    sampling: &params,
+                    stop: &[],
+                    max_new: 24,
+                    max_draft: 3,
+                    accept: DraftAccept::Coupled,
+                },
+                &|| false,
+                &mut |t| out.push(t),
+            )
+            .unwrap();
+            assert_eq!(
+                out, plain,
+                "seed {seed}, gumbel {gumbel}: the coupled text is the seeded text"
+            );
+            assert!(!d.rounds.is_empty(), "seed {seed}: windows must have run");
+            for &(p, a) in &d.rounds {
+                assert_eq!(
+                    a, p,
+                    "seed {seed}, gumbel {gumbel}: a draft sampled from the row's own draw is always kept"
+                );
+                windows += 1;
+            }
+            runs += 1;
+        }
+    }
+    assert!(windows > 100, "windows ran: {windows}");
+    assert_eq!(runs, 32);
+    // control: the same fixture rejects argmax drafts, so the whole-window acceptance above is not vacuous
+    let mut rejected = 0usize;
+    for seed in 1..=16u64 {
+        let params = SamplerParams {
+            temperature: 1.0,
+            top_k: 4,
+            top_p: 1.0,
+            seed,
+            ..SamplerParams::default()
+        };
+        let (out, rounds) = flat_run(&logits, 0, seed, DraftAccept::Coupled, 24);
+        assert_eq!(
+            out,
+            flat_plain(&logits, &params, 24),
+            "argmax drafting still emits the seeded text"
+        );
+        rejected += rounds.iter().filter(|&&(p, a)| a < p).count();
+    }
+    assert!(
+        rejected > 0,
+        "argmax drafts must be rejected at least once ({rejected} windows)"
+    );
+}
+
+/// A drafter that samples its drafts from its own q list with the drafter's stream (`| SPEC_CTR_DRAFT`) and exposes
+/// q, the way `MtpDrafter` does under `DraftAccept::Prob` (S06-R021).
+struct QDrafter {
+    logits: Vec<f32>,
+    seen: Vec<u32>,
+    rounds: Vec<(usize, usize)>,
+    proposed: usize,
+}
+
+impl Drafter for QDrafter {
+    fn observe(&mut self, token: u32) {
+        self.seen.push(token);
+    }
+    fn propose(&mut self, max_draft: usize) -> Vec<u32> {
+        self.propose_detailed(max_draft, None)
+            .into_iter()
+            .map(|d| d.token)
+            .collect()
+    }
+    fn propose_detailed(&mut self, max_draft: usize, ctx: Option<&DraftCtx<'_>>) -> Vec<Draft> {
+        let ctx = ctx.expect("a probabilistic window carries its context");
+        assert_eq!(ctx.accept, DraftAccept::Prob);
+        let mut hist: Vec<i32> = self.seen.iter().map(|&t| t as i32).collect();
+        let mut out = Vec::with_capacity(max_draft);
+        for j in 0..max_draft {
+            let (ids, ex) = sample_distribution(&self.logits, &hist, ctx.sampling).unwrap();
+            let draw = ctx.sampling.counter.wrapping_add(ctx.first_row + j as u64) | SPEC_CTR_DRAFT;
+            let u = f64::from(philox_uniform(ctx.sampling.seed, draw));
+            let token = pick_from_distribution(&ids, &ex, u);
+            hist.push(token as i32);
+            out.push(Draft {
+                token,
+                q: Some(ids.into_iter().zip(ex).collect()),
+            });
+        }
+        self.proposed = out.len();
+        out
+    }
+    fn on_round(&mut self, accepted: usize, committed: &[u32]) {
+        assert_eq!(committed.len(), accepted);
+        self.rounds.push((self.proposed, accepted));
+    }
+}
+
+/// Runs the q drafter over [`Flat`]: the emitted tokens and the (proposed, accepted) totals.
+fn q_run(
+    p_logits: &[f32],
+    q_logits: &[f32],
+    seed: u64,
+    max_new: usize,
+) -> (Vec<u32>, usize, usize) {
+    let params = SamplerParams {
+        temperature: 1.0,
+        top_k: 4,
+        top_p: 1.0,
+        seed,
+        ..SamplerParams::default()
+    };
+    let mut model = Flat {
+        logits: p_logits.to_vec(),
+    };
+    let mut d = QDrafter {
+        logits: q_logits.to_vec(),
+        seen: Vec::new(),
+        rounds: Vec::new(),
+        proposed: 0,
+    };
+    let mut out = Vec::new();
+    let (n, ending) = decode(
+        &mut model,
+        &mut d,
+        &[],
+        p_logits.to_vec(),
+        &DecodeParams {
+            sampling: &params,
+            stop: &[],
+            max_new,
+            max_draft: 1,
+            accept: DraftAccept::Prob,
+        },
+        &|| false,
+        &mut |t| out.push(t),
+    )
+    .unwrap();
+    assert_eq!((n, ending), (max_new, Ending::Length));
+    let (mut proposed, mut accepted) = (0, 0);
+    for (p, a) in d.rounds {
+        proposed += p;
+        accepted += a;
+    }
+    (out, proposed, accepted)
+}
+
+// covers S06-R021
+#[test]
+fn a_draft_distribution_keeps_the_sampler_distribution() {
+    // p = the decoder's post-chain list; q = the drafter's, over different logits
+    let p_logits = [1.0f32, 0.0, -0.5, f32::NEG_INFINITY];
+    let q_logits = [0.5f32, 1.5, -1.0, f32::NEG_INFINITY];
+    let softmax = |l: &[f32; 4]| -> Vec<f64> {
+        let z: f64 = l
+            .iter()
+            .filter(|x| x.is_finite())
+            .map(|&x| f64::from(x).exp())
+            .sum();
+        l.iter()
+            .map(|&x| {
+                if x.is_finite() {
+                    f64::from(x).exp() / z
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    };
+    let p = softmax(&p_logits);
+    let q = softmax(&q_logits);
+    // 20000 seeds; for the largest bin (p about 0.63) one standard deviation is 0.0034, so 0.02 is about 5.9
+    const SEEDS: u64 = 20_000;
+    const TOL: f64 = 0.02;
+    let mut counts = [[0u64; 4]; 3];
+    let (mut proposed, mut accepted) = (0usize, 0usize);
+    for seed in 0..SEEDS {
+        let (out, pr, ac) = q_run(&p_logits, &q_logits, seed, 3);
+        for (pos, &tok) in out.iter().enumerate() {
+            counts[pos][tok as usize] += 1;
+        }
+        proposed += pr;
+        accepted += ac;
+    }
+    for (pos, row) in counts.iter().enumerate() {
+        for (tok, &c) in row.iter().enumerate() {
+            let freq = c as f64 / SEEDS as f64;
+            assert!(
+                (freq - p[tok]).abs() <= TOL,
+                "position {pos}, token {tok}: frequency {freq:.4} vs p {:.4}",
+                p[tok]
+            );
+        }
+    }
+    // a q draft is kept with probability sum_i min(p_i, q_i)
+    let expected: f64 = p.iter().zip(&q).map(|(&pi, &qi)| pi.min(qi)).sum();
+    let rate = accepted as f64 / proposed as f64;
+    assert!(
+        (rate - expected).abs() <= TOL,
+        "kept {rate:.4} of the drafts vs sum min(p, q) {expected:.4}"
+    );
+    assert!(
+        accepted < proposed,
+        "rejections and residual picks must have run"
+    );
+}
+
+// covers S06-R021
+#[test]
+fn q_equal_to_p_accepts_every_draft() {
+    let logits = [1.0f32, 0.0, -0.5, f32::NEG_INFINITY];
+    for seed in 1..=8u64 {
+        let (out, proposed, accepted) = q_run(&logits, &logits, seed, 12);
+        assert!(proposed > 0, "seed {seed}: drafts were offered");
+        assert_eq!(
+            accepted, proposed,
+            "seed {seed}: with q = p, min(1, p/q) = 1 everywhere"
+        );
+        assert_eq!(out.len(), 12);
+    }
 }

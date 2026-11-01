@@ -4,6 +4,7 @@
 pub mod arch;
 pub mod attention;
 mod blocks;
+pub mod coupled;
 pub mod deltanet;
 pub mod expert_plan;
 pub mod linear;
