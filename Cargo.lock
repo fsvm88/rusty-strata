@@ -2546,6 +2546,7 @@ dependencies = [
  "rayon",
  "sha2",
  "strata-gguf",
+ "strata-tok",
  "thiserror 2.0.21",
 ]
 
