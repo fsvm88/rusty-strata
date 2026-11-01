@@ -107,19 +107,21 @@ fn a_wrong_expert_count_is_an_error_naming_the_tensor() {
 }
 
 // covers S06-R010
+// covers S17-R006
 #[test]
 fn the_wrong_architecture_is_rejected_both_ways() {
-    // a qwen4exp file given to the draft loader
-    let fx = MtpFixture {
-        arch: "qwen4exp",
-        ..MtpFixture::default()
-    };
-    with_pair("bind-arch", &fx, |d| {
-        assert!(
-            matches!(d, Err(ModelError::Mtp(_))),
-            "draft loader must reject qwen4exp"
-        );
-    });
+    // a qwen4exp model file with no `mtp.*` tensors given to the draft loader: no draft source, and the message
+    // names both accepted forms (S17-R006)
+    let main_path = tiny_qwen4_file("bind-arch", 11);
+    let main_set = GgufSet::open(&main_path).unwrap();
+    let model = Qwen4Exp::load(&main_set).unwrap();
+    match MtpDrafter::load(&main_set, &model) {
+        Err(ModelError::Mtp(msg)) => assert!(msg.contains("mtp.*"), "{msg}"),
+        Err(other) => panic!("expected an Mtp error, got {other}"),
+        Ok(_) => panic!("a file without a draft head must not bind"),
+    }
+    drop(model);
+    let _ = std::fs::remove_file(&main_path);
     // the draft file given to the main loader
     let mtp_path = tiny_mtp_file("bind-arch2", 11, &MtpFixture::default());
     let set = GgufSet::open(&mtp_path).unwrap();

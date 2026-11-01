@@ -243,6 +243,17 @@ pub fn tiny_qwen4_poisoned(seed: u64, poison: &str) -> Vec<u8> {
 }
 
 fn tiny_qwen4_impl(seed: u64, extra: &[(&str, Value)], poison: Option<&str>) -> Vec<u8> {
+    let (meta, ts) = tiny_qwen4_parts(seed, extra, poison);
+    write_gguf(&meta, &ts, 32)
+}
+
+/// The metadata and tensors of the tiny qwen4exp model, for callers that compose them with another file's (the
+/// embedded draft-head fixture of [`tiny_qwen4_embedded_bytes`], S17-R006).
+fn tiny_qwen4_parts(
+    seed: u64,
+    extra: &[(&str, Value)],
+    poison: Option<&str>,
+) -> (Vec<(String, Value)>, Vec<TensorSpec>) {
     let mut r = Rng(seed | 1);
     let (hc, rank) = (2u64, 8u64);
     let dh = hc * E as u64;
@@ -410,7 +421,7 @@ fn tiny_qwen4_impl(seed: u64, extra: &[(&str, Value)], poison: Option<&str>) -> 
         add(t("ffn_down_shexp.weight"), &[32, e], &mut r, 0.25, 0.0);
         add(t("ffn_gate_inp_shexp.weight"), &[e], &mut r, 0.5, 0.0);
     }
-    write_gguf(&meta, &ts, 32)
+    (meta, ts)
 }
 
 /// Writes the tiny qwen4exp model to a temp file (callers delete it).
@@ -541,6 +552,12 @@ fn hyper_specs(prefix: &str, dh: u64, rank: u64, hc: u64, inject: bool) -> Vec<S
 /// not fit FF=32; the real file is Q2_0/BF16 and is checked by the ignored real-file test). Norms are written raw,
 /// centred on zero, so the `1 + w` fold of S06-R011 is exercised.
 pub fn tiny_mtp_bytes(seed: u64, fx: &MtpFixture) -> Vec<u8> {
+    let (meta, ts) = tiny_mtp_parts(seed, fx);
+    write_gguf(&meta, &ts, 32)
+}
+
+/// The metadata and tensors of the draft file, for the embedded fixture of [`tiny_qwen4_embedded_bytes`].
+fn tiny_mtp_parts(seed: u64, fx: &MtpFixture) -> (Vec<(String, Value)>, Vec<TensorSpec>) {
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let (e, dh, rank, hc) = (E as u64, 2 * E as u64, 8u64, 2u64);
     let (hd, nh, nkv, ne, ff) = (16u64, 4u64, 2u64, 8u64, 32u64);
@@ -691,7 +708,7 @@ pub fn tiny_mtp_bytes(seed: u64, fx: &MtpFixture) -> Vec<u8> {
             data,
         });
     }
-    write_gguf(&meta, &ts, 32)
+    (meta, ts)
 }
 
 /// Writes the draft file for [`tiny_mtp_bytes`] to a temp file (callers delete it).
@@ -703,6 +720,40 @@ pub fn tiny_mtp_file(tag: &str, seed: u64, fx: &MtpFixture) -> PathBuf {
         std::process::id()
     ));
     std::fs::write(&p, tiny_mtp_bytes(seed, fx)).unwrap();
+    p
+}
+
+/// The tiny qwen4exp model with the draft-head tensors embedded in the same file (S17-R006): its two halves are byte
+/// for byte the tensors of [`tiny_qwen4_bytes`] and [`tiny_mtp_bytes`] for the same seed, so a drafter bound to this
+/// file proposes exactly what one bound to the sibling file does.
+pub fn tiny_qwen4_embedded_bytes(seed: u64, fx: &MtpFixture) -> Vec<u8> {
+    tiny_qwen4_embedded_with(seed, &[], fx)
+}
+
+/// As [`tiny_qwen4_embedded_bytes`], with `extra` main-model metadata (the server fixtures add a tokenizer).
+pub fn tiny_qwen4_embedded_with(seed: u64, extra: &[(&str, Value)], fx: &MtpFixture) -> Vec<u8> {
+    let (mut meta, mut ts) = tiny_qwen4_parts(seed, extra, None);
+    let (mmeta, mts) = tiny_mtp_parts(seed, fx);
+    // the main file keeps `general.architecture = qwen4exp`; the draft half contributes its tensors and metadata
+    // (everything but its architecture key)
+    meta.extend(
+        mmeta
+            .into_iter()
+            .filter(|(k, _)| k != "general.architecture"),
+    );
+    ts.extend(mts);
+    write_gguf(&meta, &ts, 32)
+}
+
+/// Writes the embedded fixture to a temp file (callers delete it).
+pub fn tiny_qwen4_embedded_file(tag: &str, seed: u64, fx: &MtpFixture) -> PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!(
+        "strata-tiny4emb-{tag}-{}-{seed}-{n}.gguf",
+        std::process::id()
+    ));
+    std::fs::write(&p, tiny_qwen4_embedded_bytes(seed, fx)).unwrap();
     p
 }
 

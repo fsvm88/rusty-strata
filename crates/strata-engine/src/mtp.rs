@@ -83,9 +83,10 @@ impl<'a> MtpWeights<'a> {
     /// [`ModelError::Shape`] (naming the tensor) for a tensor whose dims differ from the main model's.
     pub fn bind(set: &'a GgufSet, hp: &Hp4) -> Result<Self, ModelError> {
         let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != "qwen4exp-mtp" {
+        // S17-R006: a `qwen4exp-mtp` draft file, or a `qwen4exp` model carrying its own `mtp.*` tensors (embedded)
+        if arch != "qwen4exp-mtp" && !draft_head_report(set, None).embedded {
             return Err(ModelError::Mtp(format!(
-                "architecture {arch:?} is not a draft file (expected \"qwen4exp-mtp\")"
+                "architecture {arch:?} is not a draft source (expected \"qwen4exp-mtp\", or \"qwen4exp\" with mtp.* tensors)"
             )));
         }
         let (e, hc, rank) = (hp.n_embd, hp.hc, hp.hc_rank);
@@ -338,8 +339,9 @@ impl Drafter for MtpDrafter<'_, '_> {
 }
 
 impl<'m, 'a> MtpDrafter<'m, 'a> {
-    /// Binds the draft file `mtp` to the main model `main`. The draft borrows the main model's token embedding and
-    /// output head; it copies none of them.
+    /// Binds the draft source `mtp` to the main model `main`: a `qwen4exp-mtp` draft file, or a `qwen4exp` model whose
+    /// own GGUF carries the `mtp.*` tensors (S17-R006). The draft borrows the main model's token embedding and output
+    /// head; it copies none of them.
     ///
     /// # Errors
     /// As [`MtpWeights::bind`].

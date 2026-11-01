@@ -55,11 +55,13 @@ enum Cmd {
         #[arg(long, env = "STRATA_API_KEY")]
         api_key: Option<String>,
         /// Longest prompt-lookup draft verified per step (0 = off). Same text, fewer passes when the answer repeats
-        /// the prompt. With `--mtp` it is the longest MTP draft instead (default 3).
+        /// the prompt. With `--mtp`, or when the model file itself carries `mtp.*` tensors, it is the longest MTP
+        /// draft instead (default 3 with `--mtp`).
         #[arg(long)]
         lookup_draft: Option<usize>,
-        /// MTP draft layer file (`mtp-q2_0.gguf`, qwen4exp models): drafts from the layer instead of prompt lookup.
-        /// Same text; speed differs. Also `model.mtp` in the config.
+        /// MTP draft layer file (`mtp-q2_0.gguf`, qwen4exp models), or a head-carrying qwen4exp model file: drafts
+        /// from the layer instead of prompt lookup. Same text; speed differs. Also `model.mtp` in the config. A
+        /// qwen4exp model that carries `mtp.*` tensors uses them automatically when no file is given.
         #[arg(long, value_name = "PATH")]
         mtp: Option<PathBuf>,
         /// KV cache precision: f32 (default), f16, int8, q4_0 or k8v4 (smaller cache, slightly different numerics).
@@ -338,7 +340,8 @@ struct LaunchArgs {
     /// Requests served at once. This build runs one at a time, so only 1 is accepted.
     #[arg(long, default_value_t = 1)]
     parallel: u32,
-    /// MTP draft layer file (qwen4exp models), or `off`. The layer then drafts instead of prompt lookup.
+    /// MTP draft layer file (qwen4exp models), or `off`. The layer then drafts instead of prompt lookup. A
+    /// head-carrying qwen4exp model is found automatically when this is `off`.
     #[arg(long, default_value = "off")]
     mtp: String,
     /// `local` (default: this computer) or `lan` (the network; generates an API key).

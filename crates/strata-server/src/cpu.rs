@@ -9,7 +9,7 @@ use strata_engine::attention::KvFormat;
 use strata_engine::mixtral::Mixtral;
 use strata_engine::model::{ModelError, Qwen35Moe, SeqState};
 use strata_engine::model4::{Qwen4Exp, SeqState4};
-use strata_engine::mtp::{MtpDrafter, MtpStats};
+use strata_engine::mtp::{MtpDrafter, MtpStats, draft_head_report};
 use strata_engine::prefix_cache::{PrefixCache, Role};
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
@@ -318,6 +318,9 @@ struct Loaded {
     /// Snapshots of processed prompts (spec S10); dies with the weights.
     cache: Mutex<PrefixCache<AnyState>>,
     model: AnyModel,
+    /// The model file itself carries the draft head (S17-R006: `qwen4exp` with `mtp.*` tensors): with drafting on and
+    /// no `--mtp`, the engine opens the main file again as its own draft source.
+    mtp_embedded: bool,
     #[allow(dead_code)] // owned only to keep the mapping alive
     // Boxed so its address is stable while `model` borrows it; never exposed.
     set: Box<GgufSet>,
@@ -371,10 +374,12 @@ impl Loaded {
             }
         }
         let model_id = static_set.model_id().to_string();
+        let mtp_embedded = draft_head_report(static_set, None).embedded;
         Ok(Self {
             model_id,
             cache: Mutex::new(PrefixCache::new(cache_bytes, cache_entries)),
             model,
+            mtp_embedded,
             set,
         })
     }
@@ -556,12 +561,14 @@ impl CpuEngine {
         self
     }
 
-    /// Uses the MTP draft layer at `path` as the draft source (spec S06-R016) instead of prompt lookup, for qwen4exp
-    /// models; the draft length is still the one set by [`Self::with_speculation`]. The file is checked against the
-    /// model when the weights load.
+    /// Uses the draft source `path` as the draft layer (spec S06-R016) instead of prompt lookup, for qwen4exp models;
+    /// the draft length is still the one set by [`Self::with_speculation`]. The file may be a `qwen4exp-mtp` draft file
+    /// or a `qwen4exp` model carrying its own `mtp.*` tensors (S17-R006). It is checked against the model when the
+    /// weights load.
     ///
     /// # Errors
-    /// [`LoadError`] when the file is missing, is not a `qwen4exp-mtp` file, or the model is not `qwen4exp`.
+    /// [`LoadError`] when the file is missing, carries no draft head, or the model is not `qwen4exp`. With no
+    /// `--mtp`, a qwen4exp model whose own file carries `mtp.*` is used as its own draft source automatically.
     pub fn with_mtp(mut self, path: &Path) -> Result<Self, LoadError> {
         let main = GgufSet::open(&self.file)?;
         let arch = main.get_str("general.architecture").unwrap_or_default();
@@ -572,10 +579,11 @@ impl CpuEngine {
             )));
         }
         let set = GgufSet::open(path)?;
-        let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != "qwen4exp-mtp" {
+        if !draft_head_report(&set, None).embedded
+            && set.get_str("general.architecture") != Some("qwen4exp-mtp")
+        {
             return Err(LoadError::Other(format!(
-                "{} is not an MTP draft file (architecture {arch:?}, expected \"qwen4exp-mtp\")",
+                "{} is not a draft source (expected architecture \"qwen4exp-mtp\", or \"qwen4exp\" with mtp.* tensors)",
                 path.display()
             )));
         }
@@ -742,6 +750,14 @@ impl Engine for CpuEngine {
         let mtp_set = match (&self.mtp, self.spec_draft) {
             (Some(path), n) if n > 0 => {
                 let set = GgufSet::open(path).map_err(|e| EngineError::Failed(e.to_string()))?;
+                set.check_complete()
+                    .map_err(|e| EngineError::Failed(e.to_string()))?;
+                Some(set)
+            }
+            // S17-R006: no `--mtp`, but the model file carries the head: it is its own draft source
+            (None, n) if n > 0 && weights.mtp_embedded => {
+                let set =
+                    GgufSet::open(&self.file).map_err(|e| EngineError::Failed(e.to_string()))?;
                 set.check_complete()
                     .map_err(|e| EngineError::Failed(e.to_string()))?;
                 Some(set)

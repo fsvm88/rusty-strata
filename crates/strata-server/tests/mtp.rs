@@ -155,7 +155,86 @@ fn zero_drafts_means_no_mtp_drafter_even_with_a_file() {
 fn a_file_that_is_not_a_draft_file_is_refused_at_configuration() {
     let main = main_fixture("notdraft");
     let err = open(&main, 3).with_mtp(&main).err().expect("refused");
-    assert!(err.to_string().contains("not an MTP draft file"), "{err}");
+    let msg = err.to_string();
+    assert!(msg.contains("not a draft source"), "{msg}");
+    assert!(msg.contains("mtp.*"), "{msg}");
+    let _ = std::fs::remove_file(&main);
+}
+
+/// The tiny qwen4exp model with the draft head embedded in the same file (S17-R006), tokenizer included.
+fn embedded_fixture(tag: &str) -> PathBuf {
+    let tokens: Vec<Value> = ["a", "b", "ab", "<unused>"]
+        .iter()
+        .map(|t| Value::Str((*t).into()))
+        .collect();
+    let bytes = common::tiny_qwen4_embedded_with(
+        11,
+        &[
+            ("tokenizer.ggml.model", Value::Str("gpt2".into())),
+            ("tokenizer.ggml.pre", Value::Str("qwen35".into())),
+            ("tokenizer.ggml.tokens", Value::Array(tokens)),
+            (
+                "tokenizer.ggml.merges",
+                Value::Array(vec![Value::Str("a b".into())]),
+            ),
+            (
+                "tokenizer.chat_template",
+                Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
+            ),
+        ],
+        &MtpFixture::default(),
+    );
+    let path =
+        std::env::temp_dir().join(format!("strata-mtpsrv-{tag}-{}.gguf", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+// covers S17-R006
+#[test]
+fn an_embedded_head_is_the_draft_source_without_the_mtp_flag() {
+    // the model file carries `mtp.*` itself: with drafting on and no `--mtp`, it is its own draft source
+    let main = embedded_fixture("embedded");
+    let plain = open(&main, 0);
+    let with = open(&main, 3);
+    for (ids, params) in [
+        (prompt(1), greedy()),
+        (prompt(2), sampled(9)),
+        (prompt(3), sampled(123)),
+    ] {
+        let want = run_text(&plain, ids.clone(), params, 16);
+        assert_eq!(want.len(), 16, "the plain run emits the whole budget");
+        let got = run_text(&with, ids, params, 16);
+        assert_eq!(got, want, "the embedded head leaves the text alone");
+        let stats = with
+            .last_mtp
+            .lock()
+            .unwrap()
+            .expect("the embedded head was the draft source");
+        assert!(stats.proposed > 0, "non-vacuous: {stats:?}");
+    }
+    // drafting off (0 drafts): the head stays unused
+    let quiet = open(&main, 0);
+    let got = run_text(&quiet, prompt(1), greedy(), 4);
+    assert_eq!(got.len(), 4);
+    assert!(quiet.last_mtp.lock().unwrap().is_none());
+    let _ = std::fs::remove_file(&main);
+}
+
+// covers S17-R006
+#[test]
+fn a_head_carrying_model_file_is_accepted_as_an_explicit_mtp_file() {
+    // `--mtp <the main file>` is the same source as the automatic embedded path
+    let main = embedded_fixture("embflag");
+    let e = open(&main, 3).with_mtp(&main).unwrap();
+    let got = run_text(&e, prompt(4), greedy(), 8);
+    assert_eq!(got.len(), 8);
+    let stats = e
+        .last_mtp
+        .lock()
+        .unwrap()
+        .expect("the head-carrying file was accepted");
+    assert!(stats.proposed > 0, "non-vacuous: {stats:?}");
     let _ = std::fs::remove_file(&main);
 }
 
