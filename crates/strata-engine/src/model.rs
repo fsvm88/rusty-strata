@@ -5,8 +5,11 @@ use std::ops::Range;
 
 use strata_gguf::{GgufError, GgufSet, dequantize_row};
 
-use crate::attention::{AttnShape, KvCache, KvFormat, attend};
-use crate::blocks::{OutGate, QkNormRope, delta_gates, gated_head_norm};
+use crate::attention::{AttnShape, KvCache, KvFormat};
+use crate::blocks::{
+    AttnWeights, LinearWeights, OutGate, attn_batch, attn_token, delta_gates, gated_head_norm,
+    linear_batch,
+};
 use crate::deltanet::{LinearShape, LinearState, conv_step, delta_step};
 use crate::linear::Matrix;
 use crate::moe::{ExpertSet, MoeWeights, moe_forward, moe_forward_batch};
@@ -681,44 +684,26 @@ impl<'a> Qwen35Moe<'a> {
                     },
                     LayerState::Linear(ls),
                 ) => {
-                    let sh = &hp.linear;
-                    let (cd, vd, nv, hd) =
-                        (sh.conv_dim(), sh.value_dim(), sh.n_v_heads, sh.head_dim);
-                    let (mut qkv_v, mut z) = (vec![0f32; t * cd], vec![0f32; t * vd]);
-                    let (mut beta_v, mut alpha_v) = (vec![0f32; t * nv], vec![0f32; t * nv]);
-                    qkv.matmul(&cur, t, &mut qkv_v);
-                    gate.matmul(&cur, t, &mut z);
-                    beta.matmul(&cur, t, &mut beta_v);
-                    alpha.matmul(&cur, t, &mut alpha_v);
-                    let mut normed = vec![0f32; t * vd];
-                    for ti in 0..t {
-                        let (bv, g) = delta_gates(
-                            &beta_v[ti * nv..(ti + 1) * nv],
-                            &alpha_v[ti * nv..(ti + 1) * nv],
+                    linear_batch(
+                        &hp.linear,
+                        ls,
+                        &LinearWeights {
+                            qkv,
+                            gate,
+                            conv_w,
                             dt_bias,
                             a,
-                        );
-                        let mut conv_out = vec![0f32; cd];
-                        conv_step(
-                            sh,
-                            ls,
-                            &qkv_v[ti * cd..(ti + 1) * cd],
-                            conv_w,
-                            &mut conv_out,
-                        );
-                        let mut o = vec![0f32; vd];
-                        delta_step(sh, ls, &conv_out, &g, &bv, hp.eps, &mut o);
-                        gated_head_norm(
-                            &o,
-                            &z[ti * vd..(ti + 1) * vd],
+                            beta,
+                            alpha,
                             norm,
-                            hp.eps,
-                            hd,
-                            OutGate::Silu,
-                            &mut normed[ti * vd..(ti + 1) * vd],
-                        );
-                    }
-                    out.matmul(&normed, t, &mut mixed);
+                            out,
+                        },
+                        &cur,
+                        t,
+                        hp.eps,
+                        OutGate::Silu,
+                        &mut mixed,
+                    );
                 }
                 (
                     Mixer::Attn {
@@ -732,48 +717,32 @@ impl<'a> Qwen35Moe<'a> {
                     LayerState::Attn(cache),
                 ) => {
                     let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
-                    let (mut qfull, mut kraw, mut vraw) = (
-                        vec![0f32; t * 2 * hd * nh],
-                        vec![0f32; t * hd * nkv],
-                        vec![0f32; t * hd * nkv],
-                    );
-                    q.matmul(&cur, t, &mut qfull);
-                    k.matmul(&cur, t, &mut kraw);
-                    v.matmul(&cur, t, &mut vraw);
-                    let mut att = vec![0f32; t * hd * nh];
-                    let qk = QkNormRope {
-                        head_dim: hd,
+                    let shape = AttnShape {
                         n_head: nh,
                         n_kv_head: nkv,
-                        q_norm,
-                        k_norm,
-                        eps: hp.eps,
-                        n_rot: hp.n_rot,
-                        rope_scaling: self.rope_scaling,
+                        head_dim: hd,
                     };
-                    for ti in 0..t {
-                        let pos = st.pos + ti as u32;
-                        let (qv, gate, kv) = qk.apply_with(
-                            &qfull[ti * 2 * hd * nh..(ti + 1) * 2 * hd * nh],
-                            &kraw[ti * hd * nkv..(ti + 1) * hd * nkv],
-                            pos,
-                            self.rope_sections.as_ref(),
-                        );
-                        attend(
-                            &AttnShape {
-                                n_head: nh,
-                                n_kv_head: nkv,
-                                head_dim: hd,
-                            },
-                            cache,
-                            &qv,
-                            &gate,
-                            &kv,
-                            &vraw[ti * hd * nkv..(ti + 1) * hd * nkv],
-                            None,
-                            &mut att[ti * hd * nh..(ti + 1) * hd * nh],
-                        );
-                    }
+                    let mut att = vec![0f32; t * hd * nh];
+                    attn_batch(
+                        &AttnWeights {
+                            q,
+                            k,
+                            v,
+                            q_norm,
+                            k_norm,
+                        },
+                        &shape,
+                        cache,
+                        hp.eps,
+                        hp.n_rot,
+                        self.rope_scaling,
+                        &cur,
+                        t,
+                        st.pos,
+                        self.rope_sections.as_ref(),
+                        |_, _, _| None,
+                        &mut att,
+                    );
                     o.matmul(&att, t, &mut mixed);
                 }
                 _ => unreachable!("state kind always matches the layer kind"),
@@ -954,39 +923,27 @@ impl<'a> Qwen35Moe<'a> {
                     LayerState::Attn(cache),
                 ) => {
                     let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
-                    let mut qfull = vec![0f32; 2 * hd * nh];
-                    q.matvec(&cur, &mut qfull);
-                    let (mut kraw, mut vv) = (vec![0f32; hd * nkv], vec![0f32; hd * nkv]);
-                    k.matvec(&cur, &mut kraw);
-                    v.matvec(&cur, &mut vv);
-                    let (qv, gate, kv) = QkNormRope {
-                        head_dim: hd,
-                        n_head: nh,
-                        n_kv_head: nkv,
-                        q_norm,
-                        k_norm,
-                        eps: hp.eps,
-                        n_rot: hp.n_rot,
-                        rope_scaling: self.rope_scaling,
-                    }
-                    .apply_with(
-                        &qfull,
-                        &kraw,
-                        st.pos,
-                        self.rope_sections.as_ref(),
-                    );
                     let mut att = vec![0f32; hd * nh];
-                    attend(
+                    attn_token(
+                        &AttnWeights {
+                            q,
+                            k,
+                            v,
+                            q_norm,
+                            k_norm,
+                        },
                         &AttnShape {
                             n_head: nh,
                             n_kv_head: nkv,
                             head_dim: hd,
                         },
                         cache,
-                        &qv,
-                        &gate,
-                        &kv,
-                        &vv,
+                        hp.eps,
+                        hp.n_rot,
+                        self.rope_scaling,
+                        &cur,
+                        st.pos,
+                        self.rope_sections.as_ref(),
                         None,
                         &mut att,
                     );

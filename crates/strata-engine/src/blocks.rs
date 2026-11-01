@@ -3,6 +3,9 @@
 //! the models keep their own projections, their tracer calls and their residual handling, and only the shared
 //! arithmetic lives here. The operation order is unchanged from the original inline code: results are bit-identical.
 
+use crate::attention::{AttnShape, KvCache, attend};
+use crate::deltanet::{conv_step, delta_step};
+use crate::linear::Matrix;
 use crate::ops::{rms_norm_weighted, sigmoid, silu, softplus};
 use crate::rope::{RopeScaling, Sections, rope_text_with_scaling};
 
@@ -177,6 +180,199 @@ pub(crate) fn gated_head_norm(
     for (n, &zv) in out.iter_mut().zip(z) {
         *n *= act.apply(zv);
     }
+}
+
+/// The projections and the norm gains of one gated-attention layer (S17-R002): the query projection yields
+/// `n_head` heads of `2 * head_dim` values (the query, then the output gate).
+pub(crate) struct AttnWeights<'a> {
+    /// `attn_q.weight`.
+    pub(crate) q: &'a Matrix<'a>,
+    /// `attn_k.weight`.
+    pub(crate) k: &'a Matrix<'a>,
+    /// `attn_v.weight`.
+    pub(crate) v: &'a Matrix<'a>,
+    /// `attn_q_norm.weight`.
+    pub(crate) q_norm: &'a [f32],
+    /// `attn_k_norm.weight`.
+    pub(crate) k_norm: &'a [f32],
+}
+
+/// The gated-attention arm of one token (S17-R002), up to the attention kernel: the three projections, the query/key
+/// norm and RoPE ([`QkNormRope`]), and [`attend`]. `att` receives `n_head * head_dim` values; the caller applies the
+/// output projection, so it can trace between the two stages as it does today.
+///
+/// `select` restricts the keys to the cells the QSA indexer chose (S04-R060); `None` attends every cell. The caller
+/// computes it first: [`QkNormRope::apply_with`] does not touch the cache, and the indexer and the key/value stores are
+/// independent, so the order is free.
+#[allow(clippy::too_many_arguments)] // the arm: weights, shape, cache, rope, input, position, selection, output
+pub(crate) fn attn_token(
+    w: &AttnWeights<'_>,
+    shape: &AttnShape,
+    cache: &mut KvCache,
+    eps: f32,
+    n_rot: usize,
+    rope_scaling: RopeScaling,
+    x: &[f32],
+    pos: u32,
+    sections: Option<&Sections>,
+    select: Option<&[usize]>,
+    att: &mut [f32],
+) {
+    let (hd, nh, nkv) = (shape.head_dim, shape.n_head, shape.n_kv_head);
+    let mut qfull = vec![0f32; 2 * hd * nh];
+    w.q.matvec(x, &mut qfull);
+    let (mut kraw, mut vv) = (vec![0f32; hd * nkv], vec![0f32; hd * nkv]);
+    w.k.matvec(x, &mut kraw);
+    w.v.matvec(x, &mut vv);
+    let qk = QkNormRope {
+        head_dim: hd,
+        n_head: nh,
+        n_kv_head: nkv,
+        q_norm: w.q_norm,
+        k_norm: w.k_norm,
+        eps,
+        n_rot,
+        rope_scaling,
+    };
+    let (qv, gate, kv) = qk.apply_with(&qfull, &kraw, pos, sections);
+    attend(shape, cache, &qv, &gate, &kv, &vv, select, att);
+}
+
+/// [`attn_token`] for a chunk of `t` rows of `x`: the projections run once for the whole chunk (each weight row is
+/// dequantised once), the rest stays per row in row order. `select` is called once per row before its attention, with
+/// the row's input and position, and may append to the cache's indexer store; returning `None` attends every cell.
+#[allow(clippy::too_many_arguments)] // the arm: weights, shape, cache, rope, input, rows, selection hook, output
+pub(crate) fn attn_batch<F>(
+    w: &AttnWeights<'_>,
+    shape: &AttnShape,
+    cache: &mut KvCache,
+    eps: f32,
+    n_rot: usize,
+    rope_scaling: RopeScaling,
+    x: &[f32],
+    t: usize,
+    start_pos: u32,
+    sections: Option<&Sections>,
+    mut select: F,
+    att: &mut [f32],
+) where
+    F: FnMut(&mut KvCache, &[f32], u32) -> Option<Vec<usize>>,
+{
+    let (hd, nh, nkv) = (shape.head_dim, shape.n_head, shape.n_kv_head);
+    let (mut qfull, mut kraw, mut vraw) = (
+        vec![0f32; t * 2 * hd * nh],
+        vec![0f32; t * hd * nkv],
+        vec![0f32; t * hd * nkv],
+    );
+    w.q.matmul(x, t, &mut qfull);
+    w.k.matmul(x, t, &mut kraw);
+    w.v.matmul(x, t, &mut vraw);
+    let qk = QkNormRope {
+        head_dim: hd,
+        n_head: nh,
+        n_kv_head: nkv,
+        q_norm: w.q_norm,
+        k_norm: w.k_norm,
+        eps,
+        n_rot,
+        rope_scaling,
+    };
+    let e = x.len() / t;
+    for ti in 0..t {
+        let pos = start_pos + ti as u32;
+        let (qv, gate, kv) = qk.apply_with(
+            &qfull[ti * 2 * hd * nh..(ti + 1) * 2 * hd * nh],
+            &kraw[ti * hd * nkv..(ti + 1) * hd * nkv],
+            pos,
+            sections,
+        );
+        let sel = select(cache, &x[ti * e..(ti + 1) * e], pos);
+        attend(
+            shape,
+            cache,
+            &qv,
+            &gate,
+            &kv,
+            &vraw[ti * hd * nkv..(ti + 1) * hd * nkv],
+            sel.as_deref(),
+            &mut att[ti * hd * nh..(ti + 1) * hd * nh],
+        );
+    }
+}
+
+/// The projections and the norm gain of one gated delta net (S17-R002).
+pub(crate) struct LinearWeights<'a> {
+    /// `linear_attn_qkv.weight`-style projection to the convolution input.
+    pub(crate) qkv: &'a Matrix<'a>,
+    /// The gate projection `z`.
+    pub(crate) gate: &'a Matrix<'a>,
+    /// The short convolution kernel, `conv_kernel * head_dim` values.
+    pub(crate) conv_w: &'a [f32],
+    /// `dt_bias`, one entry per value head.
+    pub(crate) dt_bias: &'a [f32],
+    /// `a`, one entry per value head.
+    pub(crate) a: &'a [f32],
+    /// The `beta` projection.
+    pub(crate) beta: &'a Matrix<'a>,
+    /// The `alpha` projection.
+    pub(crate) alpha: &'a Matrix<'a>,
+    /// The per-value-head RMS gain.
+    pub(crate) norm: &'a [f32],
+    /// The output projection.
+    pub(crate) out: &'a Matrix<'a>,
+}
+
+/// The gated delta net arm for a chunk of `t` rows of `x` (S17-R002): the four projections run once for the whole chunk,
+/// the convolution, the delta rule and the gated head norm stay per row in row order, and the output projection runs
+/// once for the chunk. `act` is the one difference between the two delta nets: `qwen35moe` uses SiLU, `qwen4exp` a
+/// sigmoid. Neither model traces inside this arm; the per-token arms keep their own trace stages, which differ.
+#[allow(clippy::too_many_arguments)] // the arm: shape, state, weights, input, rows, epsilon, activation, output
+pub(crate) fn linear_batch(
+    sh: &crate::deltanet::LinearShape,
+    ls: &mut crate::deltanet::LinearState,
+    w: &LinearWeights<'_>,
+    x: &[f32],
+    t: usize,
+    eps: f32,
+    act: OutGate,
+    out: &mut [f32],
+) {
+    let (cd, vd, nv, hd) = (sh.conv_dim(), sh.value_dim(), sh.n_v_heads, sh.head_dim);
+    let (mut qkv_v, mut z) = (vec![0f32; t * cd], vec![0f32; t * vd]);
+    let (mut beta_v, mut alpha_v) = (vec![0f32; t * nv], vec![0f32; t * nv]);
+    w.qkv.matmul(x, t, &mut qkv_v);
+    w.gate.matmul(x, t, &mut z);
+    w.beta.matmul(x, t, &mut beta_v);
+    w.alpha.matmul(x, t, &mut alpha_v);
+    let mut normed = vec![0f32; t * vd];
+    for ti in 0..t {
+        let (bv, g) = delta_gates(
+            &beta_v[ti * nv..(ti + 1) * nv],
+            &alpha_v[ti * nv..(ti + 1) * nv],
+            w.dt_bias,
+            w.a,
+        );
+        let mut conv_out = vec![0f32; cd];
+        conv_step(
+            sh,
+            ls,
+            &qkv_v[ti * cd..(ti + 1) * cd],
+            w.conv_w,
+            &mut conv_out,
+        );
+        let mut o = vec![0f32; vd];
+        delta_step(sh, ls, &conv_out, &g, &bv, eps, &mut o);
+        gated_head_norm(
+            &o,
+            &z[ti * vd..(ti + 1) * vd],
+            w.norm,
+            eps,
+            hd,
+            act,
+            &mut normed[ti * vd..(ti + 1) * vd],
+        );
+    }
+    w.out.matmul(&normed, t, out);
 }
 
 #[cfg(test)]
