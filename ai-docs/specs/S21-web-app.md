@@ -1,6 +1,6 @@
 # S21: the built-in web app (embedded upstream assets + `/settings`)
 
-Status: **implemented and tested** (`crates/strata-server/src/webapp.rs`, the routes and `/settings` in `lib.rs`, `crates/strata-server/tests/webapp.rs` covers R001-R013). The page files were copied unchanged from upstream into `crates/strata-server/web/` (third-party assets: ADR 0017, `web/NOTICE.md`); no file was edited. Crate: `strata-server`.
+Status: **implemented and tested; reviewed** (`crates/strata-server/src/webapp.rs`, the routes and `/settings` in `lib.rs`, `crates/strata-server/tests/webapp.rs` covers R001-R013). The page files were copied unchanged from upstream into `crates/strata-server/web/` (third-party assets: ADR 0017, `web/NOTICE.md`); no file was edited. Crate: `strata-server`.
 
 ## Purpose
 Upstream's server serves a small browser chat page (`/`), an API monitor page (`/api-monitor`, opt-in), their styles, scripts and icon sprite (`/web/*`) and the Outfit font (`/fonts/*`), plus `/settings`, through which the page stores the sampling settings every other client should get for the fields it leaves out. Existing browser clients (upstream's page) must keep working unchanged.

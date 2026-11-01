@@ -1,6 +1,6 @@
 # S05: Sampling
 
-Status: **implemented and tested** (`strata-engine::sampler`, 12/12 requirements covered as then; R010 Gumbel mode is wired into the CPU engine: flag, env, config and serve/launch, see R010). Fixtures are generated from a host-C transcription of the CUDA reference (testdata/sampler/PROVENANCE.md), so they validate our reading of the spec, not the GPU kernel. Open: O1 (tie rule) resolved: total order = value desc, index asc, NaN/-inf never selected, missing slots read as (-inf, id 0).
+Status: **implemented and tested; reviewed** (`strata-engine::sampler`, 12/12 requirements covered as then; R010 Gumbel mode is wired into the CPU engine: flag, env, config and serve/launch, see R010). Fixtures are generated from a host-C transcription of the CUDA reference (testdata/sampler/PROVENANCE.md), so they validate our reading of the spec, not the GPU kernel. Open: O1 (tie rule) resolved: total order = value desc, index asc, NaN/-inf never selected, missing slots read as (-inf, id 0).
 
 ## Purpose
 Pick the next token from logits exactly like upstream's sampler chain, with reproducible seeded sampling, and define the

@@ -1,6 +1,6 @@
 # S20: Rope scaling (`none` / `linear` / `yarn`) for context extension
 
-Status: **implemented and tested on synthetic models**. The three types, the model-file keys, the
+Status: **implemented and tested on synthetic models; reviewed**. The three types, the model-file keys, the
 config keys and the CLI flags exist; `none` is bit-identical to the pre-S20 rotation (the regression gate passes
 over many bases, widths, positions, both pairings and imrope sections); `linear` and `yarn` match independent
 f64 references. Not verified: any real file that carries `rope.scaling.*` keys, and upstream's own measured losses
