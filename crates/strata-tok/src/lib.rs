@@ -4,6 +4,7 @@
 //! llama.cpp over every code point.
 
 mod alphabet;
+mod clean;
 mod error;
 mod pretok;
 mod registry;

@@ -29,3 +29,4 @@ export LD_LIBRARY_PATH=$SCRATCH/oracle/build/bin
   `tools/oracle/README.md` ("About `dump_tensors`") for the F32 variant.
 - `oracle/gen_quant_fixtures.c`, `gen_actquant_fixtures.c`, `gen_sampler_fixtures.c`: C generators for `testdata/quant`, `testdata/actquant`, `testdata/sampler`.
 - `oracle/gen_tok_corpus.py`, `gen_pretok.py`, `uniscan.py`, `gen_template_corpus.py`: Python generators/scans for the tokenizer and template fixtures. `gen_tables.py`, `gen_unicode_tables.py` generate Rust tables.
+- `oracle/clean_spaces.c` + `gen_clean_spaces.py`: llama.cpp's `clean_spaces` detokenizer block (S02-O6) copied verbatim out of `third_party/llama.cpp/src/llama-vocab.cpp` (L3835-3901) and compiled standalone; the generator runs it over 571 strings into `testdata/tokenizer/clean_spaces.json`. `cc` only, no llama.cpp build needed.

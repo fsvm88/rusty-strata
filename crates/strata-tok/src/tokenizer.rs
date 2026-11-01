@@ -43,6 +43,9 @@ struct Bpe {
     variant: Variant,
     /// llama.cpp `ignore_merges` for this pre-tokenizer (S02-R018).
     ignore_merges: bool,
+    /// llama.cpp `clean_up_tokenization_spaces` for this pre-tokenizer (S02-O6): the detokenizer runs the cleanup
+    /// passes of [`crate::clean`].
+    clean_spaces: bool,
     /// id of the single-character token for each byte (`NONE` if absent)
     byte_ids: [u32; 256],
     /// (left id, right id) -> (rank, merged id or `NONE`)
@@ -143,6 +146,7 @@ impl Tokenizer {
             kind: Kind::Bpe(Bpe {
                 variant: spec.variant,
                 ignore_merges: spec.ignore_merges,
+                clean_spaces: spec.clean_spaces,
                 byte_ids,
                 merges: table,
                 bytes,
@@ -345,6 +349,16 @@ impl Tokenizer {
         }
     }
 
+    /// Whether [`Self::decode`] runs llama.cpp's detokenizer cleanup passes (S02-O6): true for a BPE type whose
+    /// pre-tokenizer keeps `clean_up_tokenization_spaces`, i.e. `llama-bpe` in this registry.
+    #[must_use]
+    pub fn clean_spaces(&self) -> bool {
+        match &self.kind {
+            Kind::Bpe(b) => b.clean_spaces,
+            Kind::Spm(_) => false,
+        }
+    }
+
     /// BPE of one pre-token piece.
     fn bpe(&self, b: &Bpe, piece: &str, out: &mut Vec<u32>) -> Result<()> {
         let mut syms: Vec<u32> = piece.bytes().map(|x| b.byte_ids[usize::from(x)]).collect();
@@ -536,6 +550,10 @@ impl Tokenizer {
 
     /// The bytes of [`Self::decode`] before UTF-8 replacement (the form llama.cpp's `llama_detokenize` returns).
     ///
+    /// For a tokenizer whose type keeps llama.cpp's `clean_up_tokenization_spaces` (`llama-bpe`, see
+    /// [`Self::clean_spaces`]) the three cleanup passes run over the assembled bytes, as they do in
+    /// `llama_vocab::impl::tokenizer_decode` (S02-O6).
+    ///
     /// # Errors
     /// As [`Self::token_bytes`].
     pub fn decode_bytes(&self, ids: &[u32]) -> Result<Vec<u8>> {
@@ -549,6 +567,9 @@ impl Tokenizer {
             } else {
                 raw.extend_from_slice(piece);
             }
+        }
+        if self.clean_spaces() {
+            crate::clean::clean_spaces(&mut raw);
         }
         Ok(raw)
     }

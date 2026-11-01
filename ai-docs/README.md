@@ -152,4 +152,4 @@ Outside `ai-docs/` but part of the evidence chain:
 7. No real file for `qwen2moe`, `mixtral`, or `llama-bpe` has been loaded and checked. `qwen3moe` (Qwen3-30B-A3B Q4_K_M) was run on the device (S19-R079: still over the 5e-2 cap, inside the CPU noise-floor envelope at K = 14 under the 6 GB cap; see the G4 bullet above); its CPU engine is not checked against llama.cpp on this file.
 8. Connect apps omp / pi / Hermes / OpenClaw: print only; their config file formats and check shapes are unknown upstream, so write and check wait for a source.
 9. Dense `llama` architecture unsupported (refused with a typed error).
-10. SPM open items O7 (streaming leading space), O8 (BOS policy), O9 (equal-length literal order) need decisions; llama-bpe detokenize cleanup (O6) not implemented.
+10. SPM open items O7 (streaming leading space), O8 (BOS policy), O9 (equal-length literal order) need decisions; the llama-bpe detokenize cleanup (O6) is implemented and byte-exact against the extracted llama.cpp block over 571 strings.
