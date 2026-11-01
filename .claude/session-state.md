@@ -320,6 +320,29 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - **Device slot save/restore through HTTP.** `strata serve --device auto` + `device.vram_budget_mib=5500` (13 of 48 layers) + `server.slot_save_path`: save 4,934,579 bytes / 47.7 ms, server stopped and restarted, restore 36.9 ms, then the same request returned the same text ("Paris") with `cached_tokens: 20` of 21 prompt tokens, so the restored device session served the prefix (S19-R105) through `/slots`. Note: `/slots` shows `n_prompt_tokens: 0` between restore and the next request (it reports the prefill counter, not the restored length).
 - **Docs.** S12f's HTTP-path paragraph, S12g's new "Real MCP servers" section.
 
+## (later): Stage A reviews, the MCP/slot/browser checks, Q2_K
+- **Stage A is closed for 22 spec files.** New `ai-docs/stage-a-status.md`: 528 requirement ids, 512 covered (S19 105/116),
+  1,020 test cases over 201 binaries; the 17 uncovered ids are classified (5 deferred features, 12 S19 scope/decision
+  prose, plus R032 as a measurement protocol). Every spec header now carries a reviewed date. Three independent reviews
+  (S04+S06, the S12 family, S19) produced 36 findings; the stale ones are fixed, one was a real code gap (below), two are
+  recorded with reasons (S19-R001 has no submission counter; S19-R032's bench asserts nothing). S12a-R005 turned out to be a
+  spec-text gap only (the `fit_max_tokens` clamp is tested) and is now stated.
+- **A real code gap fixed (S04-R001).** A `qwen4exp` file declaring `attention.compress_ratios > 0` without the indexer's
+  hyperparameters used to run dense attention silently; it is a typed error at load now (and a zero indexer head count or
+  key length too), with two new `tests/hp4_validate.rs` cases.
+- **MCP against a real server:** the hub ran against `strata mcp` (8 tools, protocol 2025-06-18) and a chat request with
+  `strata_mcp: true` + `server.tool_call_recovery=true` completed the whole loop (`tool_calls=1`, the reply quoted this
+  machine's real status). Without the recovery flag the call stays content - S12d-R009's documented behaviour.
+- **Device slot over HTTP:** save 4.9 MB / 47.7 ms, restart, restore, same answer with `cached_tokens: 20` of 21.
+- **`open_browser` verified** with a recording `xdg-open` stub: the bound URL with a trailing slash; `/` served the 15 KB page.
+- **Real files:** downloaded Qwen1.5-MoE-A2.7B-Chat Q2_K (5.9 GB) for `qwen2moe`; llama.cpp's reference logits for it are in
+  `~/src/.oracle-build/qwen2moe_real.logits`, and `tests/qwen2moe_real_oracle.rs` is ready to compare once
+  Q2_K lands (the engine refused type 10 before). The Mixtral Q2_K from TheBloke was deleted: it is a pre-2024 3-D expert
+  conversion that neither the fork nor this engine accepts (`ffn_*_exps.weight` required), so Mixtral stays synthetic-only
+  with that reason recorded in S17d.
+- **In progress:** Q2_K support (ggml type 10: dequant + Q8_K vec_dot, scalar and AVX2, with tests) - `crates/strata-gguf`
+  has uncommitted changes from that work.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*
@@ -327,4 +350,4 @@ Status values: todo / in progress / done / blocked (needs a user decision).
 3. **S19-R079/R083 criterion** — assemble the four options and the measured numbers, add the per-op chained acceptance test if option (a) is chosen, and leave the cap unchanged until the user signs off. *done: the user chose (a)+(b); (c) and the cap are printed only; both real-file tests re-run green under the 6 GB cap (see the entry above).*
 4. **Feature gaps** — S07-R005 resident KV window; S08-R013 adaptive expert tier and S08-R016 `/v1/vram` elastic; S18 vision (blocked: no spec/projector file); S14 `bench/update/tune` and `connect --write/--check`; S16-R007 data assets; S15 `last_hit_rate`; SPM O7/O8/O9 and llama-bpe O6; S17 attention/linear arms. *in progress: S02-O6 done (llama.cpp's `clean_up_tokenization_spaces` decode passes for `llama-bpe`, byte-exact against the extracted llama.cpp block over 571 strings); S17-R002 pass 3 done (the attention arm for one token and for a chunk, plus the chunk delta-net arm, shared in `blocks.rs`, 41 snapshot hashes bit-identical; the per-token delta-net arm stays per model, its trace stage sets differ by design). Blocked/deferred with reasons recorded: S07-R005 (M4 infrastructure: no fast/host KV tier in this engine), S08-R013/R016 (need the expert cache/placement of S08-R010..R012, not built), S18 (no projector file, and the spec is a stub), S14 bench/update/tune (the spec itself defers them by design, spec line 28), S16-R007 (release packaging; draft_vocab format `[UNVERIFIED]`), S15 `last_hit_rate` (no source for the value; a constant would be fake).*
 5. **Real-model and end-to-end verification** — a real `qwen35moe` file on the CPU *(done, `qwen35moe_real`: loads, tokenizer, determinism, chunk == token-by-token, slot round trip bit-exact; no parity claim)*; real `qwen2moe`/`mixtral` files (none on disk); `qwen3moe` CPU vs llama.cpp *(done: top-1 equal, worst 4.221e-2 = 0.72x the file's own floor; llama.cpp built CPU-only in `~/src/.oracle-build`)*, and the `qwen35moe` real-file layer oracle *(done: 43 tensors, embedding bit-exact, KL 6.79e-3, top-5 identical)*; MCP client against a real server *(done: real `strata mcp` child, full tool loop)*; device HTTP slot save/restore *(done: restart + restore + cached prefix)*; Grafana dashboard; `strata mcp` real-model start; `open_browser`. *in progress.*
-6. **Stage A** — formal spec review/acceptance (all specs are still drafted). *todo.*
+6. **Stage A** — formal spec review/acceptance. *done: new ledger, 22 spec files reviewed, 3 second-pass reviews (36 findings) with fixes; see the entry above.*
