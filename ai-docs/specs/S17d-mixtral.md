@@ -236,3 +236,10 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
 - Q2 (closed with U6) The quantised-MoE check: the f64 reference applies the Q8_0 activation rule; the oracle is the precision check. Real Q8
   Mixtral files still need a real-file run (Q3: the tokenizer is done).
 - Q3 (tokenizer part closed, S02-R025..R045) The SPM tokenizer is implemented. A real Mixtral file has still not been served or compared.
+
+**Real-file attempt.** A real Mixtral file was downloaded
+(`TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF`, Q2_K, 15.6 GB) and **neither this engine nor the reference fork's loader accepts it**:
+it carries the pre-2024 3-D expert layout (`blk.N.ffn_gate.weight` with `llama.expert_count`), while the fork's `llama.cpp` arch
+requires `blk.N.ffn_gate_exps.weight` (`third_party/llama.cpp/src/llama-model.cpp`, `LLM_TENSOR_FFN_GATE_EXPS`; the fork has no
+3-D mapping), and this engine follows the fork. So the refusal here is parity with the reference, not a gap in this engine.
+A real Mixtral run needs a conversion that carries the `*_exps.weight` names; the file was deleted rather than kept unusable.
