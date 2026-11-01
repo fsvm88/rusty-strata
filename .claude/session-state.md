@@ -267,3 +267,12 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - `ai-docs/architecture.md`: header date touched; the `strata-cli` row mentions `monitor`/`mcp`; the `strata-gpu` row and target bullet reflect the built loader, prefill (chunked/tiled), layer-split residency, slot files and the every-kind embedding gathers; the `strata-server` target bullet notes the MCP hub built (ADR 0006 amended) and the `strata-cli` bullet the monitor TUI. `strata-engine`'s "expert cache not built" stays (true).
 - `ai-docs/specs/README.md`: the index statuses now match the canonical README (S04, S06..S10, S13..S17, S17b-d, S19; S12g's request-capture note).
 - Docs only; `xtask spec-coverage` unchanged (511/528).
+
+## resume queue (user: "All of them, in order")
+Status values: todo / in progress / done / blocked (needs a user decision).
+1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*
+2. **Real-file device validation under the 6 GB cap** — add a budget override to the ignored real-file tests, then run, one at a time: (a) Qwen3-30B-A3B Q4_K_M tiled prefill correctness and prompt throughput at a reduced K, dense slot save/restore, prefix reuse and lookup speculation; (b) the Swift IQ2_XS pack sparse QSA past the dense limit at a reduced K, recurrent slot save/restore and saved-session reuse. Record every number and honest limit; do not claim the full 12.8 GB speed result without a new user go-ahead. *todo.*
+3. **S19-R079/R083 criterion** — assemble the four options and the measured numbers, add the per-op chained acceptance test if option (a) is chosen, and leave the cap unchanged until the user signs off. *blocked on a user decision; evidence prep is todo.*
+4. **Feature gaps** — S07-R005 resident KV window; S08-R013 adaptive expert tier and S08-R016 `/v1/vram` elastic; S18 vision (blocked: no spec/projector file); S14 `bench/update/tune` and `connect --write/--check`; S16-R007 data assets; S15 `last_hit_rate`; SPM O7/O8/O9 and llama-bpe O6; S17 attention/linear arms. *todo, after 2/3.*
+5. **Real-model and end-to-end verification** — a real `qwen35moe` file on the CPU; real `qwen2moe`/`mixtral` files; `qwen3moe` CPU vs llama.cpp; MCP client against a real server; Grafana dashboard; `strata mcp` real-model start; `open_browser`; device HTTP slot save/restore. *todo.*
+6. **Stage A** — formal spec review/acceptance (all specs are still drafted). *todo.*
