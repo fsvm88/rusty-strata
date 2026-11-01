@@ -73,6 +73,7 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
             GgmlType::Q8_0 => q8_0(b, y),
             GgmlType::Q2_0 => q2_0(b, y),
             GgmlType::Q2K => q2_k(b, y),
+            GgmlType::Q3K => q3_k(b, y),
             GgmlType::Q4K => q4_k(b, y),
             GgmlType::Q5K => q5_k(b, y),
             GgmlType::Q6K => q6_k(b, y),
@@ -293,6 +294,59 @@ fn q2_k(b: &[u8], y: &mut [f32]) {
             }
         }
     }
+}
+
+/// `dequantize_row_q3_K` (upstream `ggml/src/ggml-quants.c`): the 2-bit quants in `qs` plus the fourth (high) bit in
+/// `hmask` give signed levels -4..3, and the sixteen 6-bit sub-block scales in `scales` are unsigned fields biased by
+/// 32 (the scale is the field minus 32).
+///
+/// The packing of `scales` is ggml's `dequantize_row_q3_K` / `ggml_vec_dot_q3_K_q8_K_generic` shuffle: sub-block `j`
+/// of 0..8 has its low nibble in `scales[j]` and sub-blocks 8..16 in the high nibble, with the top two bits of every
+/// sub-block scale in the 2-bit fields of `scales[8 + j%4]` (see [`unpack_q3_k_scales`]).
+fn q3_k(b: &[u8], y: &mut [f32]) {
+    let (hm, qs) = (&b[0..32], &b[32..96]);
+    let d = rd_f16(b, 108);
+    let scales = unpack_q3_k_scales(&b[96..108]);
+    for k in 0..2 {
+        let q = &qs[k * 32..][..32];
+        for (j, shift) in [0u32, 2, 4, 6].into_iter().enumerate() {
+            // the 4th bit of half-block 4k + j of the block: bit 4k+j of every hmask byte
+            let m = 1u8 << (4 * k + j);
+            for half in 0..2 {
+                let dl = d * (f32::from(scales[8 * k + 2 * j + half]) - 32.0);
+                for (l, o) in y[(k * 128 + j * 32 + half * 16)..][..16]
+                    .iter_mut()
+                    .enumerate()
+                {
+                    let (q2, h) = (q[half * 16 + l], hm[half * 16 + l]);
+                    let level = i32::from((q2 >> shift) & 3) - if h & m != 0 { 0 } else { 4 };
+                    *o = dl * level as f32;
+                }
+            }
+        }
+    }
+}
+
+/// The sixteen unsigned 6-bit scales of a Q3_K block, unpacked from the 12 bytes ggml packs them in. Each is a scale
+/// biased by +32 (`scale - 32` spans -32..31). This is `dequantize_row_q3_K`'s `uint32_t aux[4]` shuffle, word for
+/// word: sub-blocks 0..8 have their low nibbles in `s[0..8]` and sub-blocks 8..16 their high nibbles, and the top two
+/// bits of every sub-block scale are the 2-bit field `j/4` of `s[8 + j%4]`.
+pub(crate) fn unpack_q3_k_scales(s: &[u8]) -> [u8; 16] {
+    const K1: u32 = 0x0303_0303;
+    const K2: u32 = 0x0f0f_0f0f;
+    let (a0, a1, top) = (rd_u32(s, 0), rd_u32(s, 4), rd_u32(s, 8));
+    let (b0, b1) = (a0, a1);
+    // the second half of the sixteen scales, and the top bits of the first half
+    let a2 = ((b0 >> 4) & K2) | (((top >> 4) & K1) << 4);
+    let a3 = ((b1 >> 4) & K2) | (((top >> 6) & K1) << 4);
+    let a0 = (a0 & K2) | ((top & K1) << 4);
+    let a1 = (a1 & K2) | (((top >> 2) & K1) << 4);
+    let mut out = [0u8; 16];
+    out[..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&a1.to_le_bytes());
+    out[8..12].copy_from_slice(&a2.to_le_bytes());
+    out[12..].copy_from_slice(&a3.to_le_bytes());
+    out
 }
 
 /// ggml `get_scale_min_k4`: the 6-bit scale and min of sub-block `j` packed in 12 bytes.

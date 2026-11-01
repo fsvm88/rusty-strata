@@ -155,6 +155,26 @@ fn a_q2_k_tensor_parses_and_is_located_in_a_file() {
     assert_eq!(g.tensor_data(info).unwrap(), &data[..]);
 }
 
+// covers S01-R027
+#[test]
+fn a_q3_k_tensor_parses_and_is_located_in_a_file() {
+    // type id 11 in a file: accepted by the loader, rows of 110-byte blocks of 256 values
+    let data: Vec<u8> = (0..3 * 3 * 110).map(|i| (i % 253) as u8).collect();
+    let t = T {
+        name: "blk.0.attn_q.weight",
+        dims: vec![768, 3],
+        ty: 11,
+        data: data.clone(),
+    };
+    let g = GgufFile::from_bytes(write(3, &[], &[t], 32)).unwrap();
+    let info = g.tensor("blk.0.attn_q.weight").unwrap();
+    assert_eq!(info.ty, GgmlType::Q3K);
+    assert_eq!((info.ty.id(), info.ty.name()), (11, "Q3_K"));
+    assert_eq!(info.row_bytes().unwrap(), 3 * 110);
+    assert_eq!(info.n_bytes().unwrap(), 9 * 110);
+    assert_eq!(g.tensor_data(info).unwrap(), &data[..]);
+}
+
 // covers S01-R005
 #[test]
 fn expert_tensor_slices_by_expert() {

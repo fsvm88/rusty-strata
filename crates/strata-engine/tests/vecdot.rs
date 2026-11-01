@@ -19,8 +19,9 @@ impl Rng {
     }
 }
 
-const TYPES: [GgmlType; 10] = [
+const TYPES: [GgmlType; 11] = [
     GgmlType::Q2K,
+    GgmlType::Q3K,
     GgmlType::Q4K,
     GgmlType::Q5K,
     GgmlType::Q6K,
@@ -33,7 +34,7 @@ const TYPES: [GgmlType; 10] = [
 ];
 
 /// Random valid blocks: arbitrary quant bytes, small finite f16 scales (the first half-word of Q4_K/Q5_K/IQ4_XS/IQ2/IQ3
-/// blocks; the last of Q6_K and of Q2_K, plus Q2_K's min and Q4_K/Q5_K's min).
+/// blocks; the last of Q6_K, Q2_K and Q3_K, plus Q2_K's min and Q4_K/Q5_K's min).
 fn random_row(ty: GgmlType, blocks: usize, r: &mut Rng) -> Vec<u8> {
     let mut v: Vec<u8> = (0..blocks * ty.block_bytes())
         .map(|_| (r.next() >> 24) as u8)
@@ -51,8 +52,9 @@ fn random_row(ty: GgmlType, blocks: usize, r: &mut Rng) -> Vec<u8> {
         }
         let (at, dmin_at) = match ty {
             GgmlType::Q6K => (208, None),
-            // Q2_K keeps its super-scales at the end of the block: d at 80, dmin at 82
+            // Q2_K keeps its super-scales at the end of the block: d at 80, dmin at 82; Q3_K's d is at 108
             GgmlType::Q2K => (80, Some(82)),
+            GgmlType::Q3K => (108, None),
             GgmlType::Q4K | GgmlType::Q5K => (0, Some(2)),
             _ => (0, None),
         };

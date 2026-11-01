@@ -10,8 +10,9 @@ use strata_gguf::vecdot::{
 use strata_gguf::{GgmlType, dequantize_row, f32_to_f16};
 
 /// Types with an AVX2 kernel: the Q8_K-activation types, then the Q8_0-activation types.
-const SIMD_TYPES: [GgmlType; 13] = [
+const SIMD_TYPES: [GgmlType; 14] = [
     GgmlType::Q2K,
+    GgmlType::Q3K,
     GgmlType::Q4K,
     GgmlType::Q5K,
     GgmlType::Q6K,
@@ -51,6 +52,7 @@ fn scale_offsets(ty: GgmlType) -> Vec<usize> {
         GgmlType::Q6K => vec![208],
         GgmlType::Q4K | GgmlType::Q5K => vec![0, 2],
         GgmlType::Q2K => vec![80, 82],
+        GgmlType::Q3K => vec![108],
         _ => vec![0],
     }
 }

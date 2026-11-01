@@ -173,6 +173,74 @@ fn q2_k_matches_an_independent_f64_derivation() {
     );
 }
 
+// S01-R027: the Q3_K fixture of `tools/oracle/gen_quant_fixtures.c` (ggml's own `dequantize_row_q3_K` output) is
+// reproduced bit for bit, whole buffer and block by block.
+// covers S01-R027
+#[test]
+fn q3_k() {
+    check("q3_K.bin");
+}
+
+/// A second, independent derivation of S01-R027's formula: the fixture's blocks dequantised value by value in f64 from
+/// the documented layout (`hmask:u8[32]`, `qs:u8[64]`, `scales:u8[12]`, `d` at byte 108), unpacking each 6-bit sub-block
+/// scale straight from its documented nibble and 2-bit field instead of the dequantiser's word shuffle, and locating the
+/// fourth bit of each value from the documented `value % 32` / `value / 32` rule (byte and bit of `hmask`) instead of
+/// the dequantiser's half-block loop. Tolerance: 1e-6 of the sub-block's largest value (`|dl| * 4`), i.e. f32-vs-f64
+/// rounding of `dl * level` only.
+#[test]
+fn q3_k_matches_an_independent_f64_derivation() {
+    let (ty, be, bb, inp, _) = load("q3_K.bin");
+    assert_eq!((ty, be, bb), (11, 256, 110), "the fixture is Q3_K");
+    let nb = inp.len() / bb;
+    let mut got = vec![0f32; nb * be];
+    dequantize_row(GgmlType::from_id(ty).unwrap(), &inp, &mut got).unwrap();
+    let f16 = |b: &[u8], at: usize| {
+        f64::from(strata_gguf::f16_to_f32(u16::from_le_bytes([
+            b[at],
+            b[at + 1],
+        ])))
+    };
+    let mut worst = (0f64, usize::MAX);
+    for b in 0..nb {
+        let src = &inp[b * bb..(b + 1) * bb];
+        let d = f16(src, 108);
+        for j in 0..16 {
+            // 6-bit scale: low nibble of scales[j] (j < 8) or its high nibble, plus the 2-bit field j/4 of scales[8+j%4]
+            let low = if j < 8 {
+                src[96 + j] & 0xF
+            } else {
+                src[96 + j - 8] >> 4
+            };
+            let top = (src[96 + 8 + j % 4] >> (2 * (j / 4))) & 3;
+            let dl = d * f64::from(i32::from(low | (top << 4)) - 32);
+            // values 16j..16j+16 of the block: qs byte 32 + (j/8)*32 + (j%2)*16 + l, 2-bit field (j%8)/2;
+            // the fourth bit is bit j/2 of hmask[(j%2)*16 + l] (set: level 0..3, clear: level -4..-1)
+            let (at, shift) = (32 + (j / 8) * 32 + (j % 2) * 16, 2 * ((j % 8) / 2));
+            for l in 0..16 {
+                let field = i32::from((src[at + l] >> shift) & 3);
+                let hi = src[(j % 2) * 16 + l] & (1 << (j / 2)) != 0;
+                let level = field - if hi { 0 } else { 4 };
+                let want = dl * f64::from(level);
+                let got = f64::from(got[b * be + 16 * j + l]);
+                let e = (got - want).abs() / want.abs().max(dl.abs() * 4.0).max(1e-30);
+                if e > worst.0 {
+                    worst = (e, b * be + 16 * j + l);
+                }
+            }
+        }
+    }
+    assert!(
+        worst.0 <= 1e-6,
+        "value {}: worst relative error {:.3e} against the f64 derivation",
+        worst.1,
+        worst.0
+    );
+    eprintln!(
+        "S01-R027 Q3_K: {nb} blocks, worst relative error {:.3e} against the f64 derivation",
+        worst.0
+    );
+}
+
 // covers S01-R019
 #[test]
 fn f16_bf16_f32_exact() {

@@ -2,7 +2,7 @@
 //!
 //! Two paths, chosen by weight type (S11-R002, S11-R010):
 //! - **Integer kernels** (`strata_gguf::vecdot`): the activation row is quantised the way ggml quantises it for that type
-//!   (Q8_K for Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ3_XXS, IQ4_XS, IQ2_S, IQ3_S, IQ1_M; Q8_0 for Q2_0, Q8_0, IQ4_NL) and the row is
+//!   (Q8_K for Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ3_XXS, IQ4_XS, IQ2_S, IQ3_S, IQ1_M; Q8_0 for Q2_0, Q8_0, IQ4_NL) and the row is
 //!   dotted in exact integer sums. On x86_64 with AVX2 those sums use SIMD, bit-identical to the scalar kernels.
 //! - **Scalar fallback** (F32, F16, BF16; no integer kernel): the activation is rounded as the type requires (F16 or BF16
 //!   rounding, nothing for F32), each row is dequantised (bit-exact to ggml, S01) and dotted with the fixed-order

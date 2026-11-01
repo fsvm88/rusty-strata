@@ -1,8 +1,9 @@
 //! The real `qwen2moe` file against llama.cpp (spec S17c-R011, ADR 0005). This is the check S17c listed as missing: the
-//! architecture had only synthetic fixtures because no real file was on this machine.
+//! architecture had only synthetic fixtures because no loadable real file was on this machine.
 //!
 //! The reference is computed by hand with the oracle harness (`tools/oracle/README.md` section 9) on
-//! `Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf`, which is also the first real file that exercises the **Q2_K** weight type:
+//! `Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf`, the first real file that exercises the **Q2_K and Q3_K** weight types (it was a
+//! Q2_K/Q3_K/IQ4_NL/Q6_K/F32 mix, so it only loaded once type 11 was supported):
 //!
 //! ```text
 //! "$SCRATCH/oracle/oracle_qwen3moe" /data/rusty-strata-models/Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf \

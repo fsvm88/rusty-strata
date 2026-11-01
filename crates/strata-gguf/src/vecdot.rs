@@ -3,6 +3,7 @@
 //! result differs from ggml's SIMD builds only by float rounding of the per-block combination.
 
 use crate::dequant::f16_to_f32;
+use crate::dequant::unpack_q3_k_scales;
 use crate::simd;
 use crate::tables::{
     IQ1S_GRID, IQ2S_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL,
@@ -66,6 +67,7 @@ pub fn has_kernel(ty: GgmlType) -> bool {
     matches!(
         ty,
         GgmlType::Q2K
+            | GgmlType::Q3K
             | GgmlType::Q4K
             | GgmlType::Q5K
             | GgmlType::Q6K
@@ -121,6 +123,7 @@ pub fn vec_dot(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<f32> {
 pub fn vec_dot_scalar(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<f32> {
     Some(match ty {
         GgmlType::Q2K => q2_k(row, d, qs),
+        GgmlType::Q3K => q3_k(row, d, qs),
         GgmlType::Q4K => q4_k(row, d, qs),
         GgmlType::Q5K => q5_k(row, d, qs),
         GgmlType::Q6K => q6_k(row, d, qs),
@@ -326,18 +329,22 @@ fn q5_k(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
     k_dot_with(row, d, qs, 176, |b, q8| k_block_scalar(b, q8, true))
 }
 
-/// Float combination of a Q6_K row. `block(b, q8)` returns the eight per-lane exact integer sums of one block (the
-/// scalar and AVX2 kernels share this function).
+/// Float combination of a K-quant row whose block holds sixteen 16-value sub-blocks over eight accumulation lanes:
+/// Q6_K and Q3_K. `d_at` is the byte offset of the f16 super-scale in a block of `block_bytes`; `block(b, q8)` returns
+/// the eight per-lane exact integer sums of one block (the scalar and AVX2 kernels share this function). The order is
+/// ggml's: per block `sums[l] += (block d * activation d[i]) * lanes[l]`, then the eight lanes are summed in order.
 #[inline(always)]
-pub(crate) fn q6_dot_with(
+pub(crate) fn lanes_dot_with(
     row: &[u8],
     d: &[f32],
     qs: &[i8],
+    block_bytes: usize,
+    d_at: usize,
     block: impl Fn(&[u8], &[i8]) -> [i32; 8],
 ) -> f32 {
     let (mut sums, mut sumf) = ([0f32; 8], 0f32);
-    for (i, b) in row.as_chunks::<210>().0.iter().enumerate() {
-        let dd = f16_to_f32(u16::from_le_bytes([b[208], b[209]]));
+    for (i, b) in row.chunks_exact(block_bytes).enumerate() {
+        let dd = f16_to_f32(u16::from_le_bytes([b[d_at], b[d_at + 1]]));
         let lanes = block(b, &qs[i * QK_K..(i + 1) * QK_K]);
         let dall = dd * d[i];
         for l in 0..8 {
@@ -374,7 +381,37 @@ fn q6_block_scalar(b: &[u8], q8: &[i8]) -> [i32; 8] {
 }
 
 fn q6_k(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
-    q6_dot_with(row, d, qs, q6_block_scalar)
+    lanes_dot_with(row, d, qs, 210, 208, q6_block_scalar)
+}
+
+/// Per-lane exact integer sums of one Q3_K block (see [`lanes_dot_with`]): sub-block `j`'s 16 values are weighted by
+/// its scale `sc - 32`, lane `l` taking values `l` and `l + 8` of the sub-block, as the reference's `aux32`. The signed
+/// 3-bit level of a value is the 2-bit field of `qs` minus 4 when the value's bit of `hmask` is clear.
+pub(crate) fn q3_block_scalar(b: &[u8], q8: &[i8]) -> [i32; 8] {
+    let (hm, qs) = (&b[0..32], &b[32..96]);
+    let scales = unpack_q3_k_scales(&b[96..108]);
+    let mut lanes = [0i32; 8];
+    for k in 0..2 {
+        for (j, shift) in [0u32, 2, 4, 6].into_iter().enumerate() {
+            let m = 1u8 << (4 * k + j);
+            let q = &qs[k * 32..][..32];
+            for half in 0..2 {
+                let sc = i32::from(scales[8 * k + 2 * j + half]) - 32;
+                let y = &q8[k * 128 + j * 32 + half * 16..][..16];
+                for l in 0..16 {
+                    let h = hm[half * 16 + l];
+                    let level =
+                        i32::from((q[half * 16 + l] >> shift) & 3) - if h & m != 0 { 0 } else { 4 };
+                    lanes[l % 8] += sc * i32::from(y[l]) * level;
+                }
+            }
+        }
+    }
+    lanes
+}
+
+fn q3_k(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+    lanes_dot_with(row, d, qs, 110, 108, q3_block_scalar)
 }
 
 /// Float combination of an IQ2_XXS or IQ3_XXS row: `bsum(b, q8)` is the exact integer sum of one block (sub-block sums

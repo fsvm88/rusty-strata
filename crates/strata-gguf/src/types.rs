@@ -13,6 +13,8 @@ pub enum GgmlType {
     Q8_0,
     /// 2-bit k-quant with min, 256 per block (id 10).
     Q2K,
+    /// 3-bit k-quant, 256 per block (id 11).
+    Q3K,
     /// 4-bit k-quant with min, 256 per block (id 12).
     Q4K,
     /// 5-bit k-quant with min, 256 per block (id 13).
@@ -50,6 +52,7 @@ impl GgmlType {
             1 => Self::F16,
             8 => Self::Q8_0,
             10 => Self::Q2K,
+            11 => Self::Q3K,
             12 => Self::Q4K,
             13 => Self::Q5K,
             14 => Self::Q6K,
@@ -74,6 +77,7 @@ impl GgmlType {
             Self::F16 => 1,
             Self::Q8_0 => 8,
             Self::Q2K => 10,
+            Self::Q3K => 11,
             Self::Q4K => 12,
             Self::Q5K => 13,
             Self::Q6K => 14,
@@ -97,6 +101,7 @@ impl GgmlType {
             Self::Q8_0 | Self::Iq4Nl => 32,
             Self::Q2_0 => 64,
             Self::Q2K
+            | Self::Q3K
             | Self::Q4K
             | Self::Q5K
             | Self::Q6K
@@ -118,6 +123,7 @@ impl GgmlType {
             Self::Q8_0 => 34,
             Self::Iq4Nl | Self::Q2_0 => 18,
             Self::Q2K => 84,
+            Self::Q3K => 110,
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
@@ -138,6 +144,7 @@ impl GgmlType {
             Self::F16 => "F16",
             Self::Q8_0 => "Q8_0",
             Self::Q2K => "Q2_K",
+            Self::Q3K => "Q3_K",
             Self::Q4K => "Q4_K",
             Self::Q5K => "Q5_K",
             Self::Q6K => "Q6_K",

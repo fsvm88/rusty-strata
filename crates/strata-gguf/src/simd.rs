@@ -97,12 +97,13 @@ mod x86 {
     use std::arch::x86_64::*;
 
     use crate::GgmlType;
+    use crate::dequant::unpack_q3_k_scales;
     use crate::tables::{
         IQ1S_GRID, IQ2S_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL,
     };
     use crate::vecdot::{
         iq1_m_dot_with, iq2_s_dot_with, iq2_xxs_dot_with, iq3_s_dot_with, iq3_xxs_dot_with,
-        iq4_xs_dot_with, k_dot_with, q2_0_dot_with, q2_k_dot_with, q6_dot_with, q8_0_dot_with,
+        iq4_xs_dot_with, k_dot_with, lanes_dot_with, q2_0_dot_with, q2_k_dot_with, q8_0_dot_with,
         u32_at, unpack_scales_mins,
     };
 
@@ -112,9 +113,10 @@ mod x86 {
         // The closures inherit `avx2` from this function, so the kernels they call need no `unsafe`.
         Some(match ty {
             GgmlType::Q2K => q2_k_dot_with(row, d, qs, |b, q8| q2_k_block(b, q8)),
+            GgmlType::Q3K => lanes_dot_with(row, d, qs, 110, 108, |b, q8| q3_block(b, q8)),
             GgmlType::Q4K => k_dot_with(row, d, qs, 144, |b, q8| k_block(b, q8, false)),
             GgmlType::Q5K => k_dot_with(row, d, qs, 176, |b, q8| k_block(b, q8, true)),
-            GgmlType::Q6K => q6_dot_with(row, d, qs, |b, q8| q6_block(b, q8)),
+            GgmlType::Q6K => lanes_dot_with(row, d, qs, 210, 208, |b, q8| q6_block(b, q8)),
             GgmlType::Iq4Xs => iq4_xs_dot_with(row, d, qs, |q4, q8| iq4_xs_sums(q4, q8)),
             GgmlType::Iq2Xxs => iq2_xxs_dot_with(row, d, qs, |b, q8| iq2_xxs_bsum(b, q8)),
             GgmlType::Iq3Xxs => iq3_xxs_dot_with(row, d, qs, |b, q8| iq3_xxs_bsum(b, q8)),
@@ -460,6 +462,56 @@ mod x86 {
             summs += i32::from(s_lo >> 4) * y_lo + i32::from(s_hi >> 4) * y_hi;
         }
         (isum, summs)
+    }
+
+    /// Per-lane exact integer sums of one Q3_K block, as `vecdot::q3_block_scalar`. The 2-bit fields are shifted down
+    /// inside 16-bit lanes and masked to a byte, so the bits a lane shift carries between the two bytes of a word are
+    /// masked off. The fourth bit of a value is its bit of `hmask`; where it is clear the level is 4 lower, so 4 is
+    /// removed with `andnot` (the byte holds -4 exactly). `mullo_epi16` is exact: a level is at most 4 in magnitude and
+    /// an activation at most 128, so a pair sum is at most 1024.
+    #[target_feature(enable = "avx2")]
+    fn q3_block(b: &[u8], q8: &[i8]) -> [i32; 8] {
+        let (hm, qs) = (&b[0..32], &b[32..96]);
+        let scales = unpack_q3_k_scales(&b[96..108]);
+        let m3 = _mm256_set1_epi8(0x03);
+        let c4 = _mm256_set1_epi8(4);
+        let h = load32(hm);
+        let mut acc = _mm256_setzero_si256();
+        for g in 0..8 {
+            let bit = _mm256_set1_epi8((1u8 << g) as i8);
+            let set = _mm256_cmpeq_epi8(_mm256_and_si256(h, bit), bit);
+            let q = load32(&qs[(g / 4) * 32..]);
+            let q = match g % 4 {
+                0 => q,
+                1 => _mm256_srli_epi16::<2>(q),
+                2 => _mm256_srli_epi16::<4>(q),
+                _ => _mm256_srli_epi16::<6>(q),
+            };
+            let level = _mm256_sub_epi8(_mm256_and_si256(q, m3), _mm256_andnot_si256(set, c4));
+            let y = load32_i8(&q8[g * 32..]);
+            // the 32 values are two 16-value sub-blocks with their own scale: lanes 0..8 take values l and l + 8
+            for half in 0..2 {
+                let (a, v) = if half == 0 {
+                    (_mm256_castsi256_si128(level), _mm256_castsi256_si128(y))
+                } else {
+                    (
+                        _mm256_extracti128_si256::<1>(level),
+                        _mm256_extracti128_si256::<1>(y),
+                    )
+                };
+                let p = _mm256_mullo_epi16(_mm256_cvtepi8_epi16(a), _mm256_cvtepi8_epi16(v));
+                let f = _mm_add_epi16(_mm256_castsi256_si128(p), _mm256_extracti128_si256::<1>(p));
+                let sc = i32::from(scales[2 * g + half]) - 32;
+                acc = _mm256_add_epi32(
+                    acc,
+                    _mm256_mullo_epi32(_mm256_cvtepi16_epi32(f), _mm256_set1_epi32(sc)),
+                );
+            }
+        }
+        let mut out = [0i32; 8];
+        // SAFETY: `out` is 32 writable bytes, and the store is unaligned.
+        unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), acc) };
+        out
     }
 
     /// Exact i32 sum of the 32 products `w[j] * y[j]`, both operands signed. The bytes are widened to i16 before

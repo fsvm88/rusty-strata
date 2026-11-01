@@ -7,3 +7,6 @@ Format `QFX1`: u32 type, elems/block, bytes/block, n_blocks, input bytes, f32 LE
 `q2_K.bin` was added 2026-11-01 with the same generator (Q2_K appended to its type list) and the same oracle build
 (`.oracle-build`, ggml 0.24.0); regenerating every type with that build reproduced the twelve older files byte for byte
 before `q2_K.bin` was copied in, so all fixtures come from one reference implementation.
+
+`q3_K.bin` (Q3_K, id 11) was added 2026-11-01 the same way (Q3_K appended to the generator's type list, same oracle
+build); regenerating every type again reproduced all thirteen committed files byte for byte, `q2_K.bin` included.
