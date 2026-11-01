@@ -165,9 +165,14 @@ by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, whi
 - **U1** ggml `argsort_top_k` tie order: this engine breaks ties by lower index. Ties need exactly equal f32 probabilities,
   which is rare with real router logits, but it is not checked against ggml.
 - **U2** Real `qwen3moe` GGUF files: one is on this machine (`/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf`,
-  Q4_K_M). It loads and generates, and its slot round trip is tested (`tests/slotfile_real.rs`), but the numeric claims
-  above still come from the fork source and synthetic fixtures: no llama.cpp logits were taken on the real file, and its
-  tensor names and shapes were not compared against the fork loader's header reader.
+  Q4_K_M). It loads and generates, its slot round trip is tested (`tests/slotfile_real.rs`), and **llama.cpp logits were
+  taken on it** (`tests/qwen3moe_real_oracle.rs`, hand-run, recipe in `tools/oracle/README.md` section 9):
+  five prompt tokens, every one of 151,936 logits compared, top-1 equal on all five, worst relative error 4.221e-2
+  against a floor of 5.865e-2 — the file's own float-order sensitivity under a 1e-5 relative nudge of its layer inputs,
+  measured by the same test — i.e. **0.72x the model's own noise**. Two Q4_K implementations cannot be bit-equal
+  (llama.cpp's `vec_dot` and the engine's AVX2 kernels accumulate in different orders), so the bound is the envelope, not
+  a fixed absolute; a real bug would sit far outside it. Still not compared: the file's tensor names and shapes against
+  the fork loader's header reader. Five tokens, one prompt, one file.
 - **U3** Whether real Qwen3-MoE files carry `attention.key_length`: the fallback `n_embd / n_head` is used only when the
   key is absent; for models where `head_dim != n_embd/n_head` a missing key would be a silent misread in llama.cpp too.
 - **U4** Per-layer (array) `expert_feed_forward_length`: the fork accepts it; this engine rejects it.

@@ -279,3 +279,40 @@ which rule each token shows). The real run writes `spm_real.json`. The provenanc
 `src/llama-vocab.cpp`, `src/unicode.cpp`, `src/unicode.h`, `src/llama-vocab.h`, the GGUF sizes and hashes. Check with
 `cargo test -p strata-tok --test spm_synth`, and with `STRATA_TEST_SPM_GGUF=<the llama.cpp file> cargo test -p strata-tok --test spm_real`.
 Regenerating with a different llama.cpp tree changes the hashes; check the goldens still pass before committing new ones.
+
+## 9. Real files against llama.cpp
+
+The oracles above are committed synthetic fixtures. The real models on this machine are not committed and the build is
+not part of the repo, so these runs are by hand. The harness and libllama are the section 1 build:
+
+```sh
+# one line per prompt token, all logits, the configuration the engine reproduces (CPU, 1 thread, F32 K/V, no flash)
+"$SCRATCH/oracle/oracle_qwen3moe" /data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf 760 6511 314 9338 369 \
+  > "$SCRATCH/qwen3moe_real.logits" 2> "$SCRATCH/qwen3moe_real.log"
+STRATA_REAL_QWEN3MOE=/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf \
+  STRATA_LLAMA_LOGITS="$SCRATCH/qwen3moe_real.logits" \
+  cargo test --release -p strata-engine --test qwen3moe_real_oracle -- --ignored --nocapture
+```
+
+`qwen3moe_real_oracle` asserts what the synthetic oracle cannot: top-1 agreement on every prompt token, and a bound on
+every logit expressed as a multiple of **the model's own** float-order sensitivity, which the test measures by nudging
+every layer input by 1e-7, 1e-6 and 1e-5 and taking the largest move (the same construction as S19-R083 (c)). Measured
+On Qwen3-30B-A3B Q4_K_M: worst relative error 4.221e-2 against a floor of 5.865e-2 (0.72x), top-1 equal on all
+five tokens. Two Q4_K implementations cannot be bit-equal (different `vec_dot` accumulation orders), so a fixed absolute
+bound would be meaningless at this scale; a real engine bug would sit far outside the envelope.
+
+For the `qwen35moe` layer dumps (`qwen35moe_oracle.rs`, `STRATA_TEST_QWEN35` + `STRATA_ORACLE_DUMPS`):
+
+```sh
+g++ -O1 -std=c++17 tools/oracle/dump_tensors.cpp -o "$SCRATCH/oracle/dump_tensors" \
+  -I"$SCRATCH/oracle/src/include" -I"$SCRATCH/oracle/src/ggml/include" \
+  -L"$SCRATCH/oracle/build/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$SCRATCH/oracle/build/bin"
+"$SCRATCH/oracle/dump_tensors" ~/src/strata-eval/baseline/Qwen3.6-35B-A3B-UD-IQ2_M.gguf "$SCRATCH/dumps35" \
+  760,6511,314,9338,369 '^(model\.input_embed|result_norm|result_output|l_out-[0-9]+)$' 8
+STRATA_TEST_QWEN35=<the same file> STRATA_ORACLE_DUMPS="$SCRATCH/dumps35" \
+  cargo test --release -p strata-engine --test qwen35moe_oracle -- --nocapture
+```
+
+`dump_tensors` uses llama.cpp's default context (F16 K/V, flash attention auto), which is why `qwen35moe_oracle.rs`
+defaults to `KvFormat::F16`; see "About `dump_tensors`" for the F32 variant. A dump directory is a few tens of megabytes
+and is not committed.

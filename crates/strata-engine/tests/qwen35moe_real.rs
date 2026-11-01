@@ -110,7 +110,9 @@ fn real_qwen35moe_file_runs_the_reference_engine() {
     // Determinism: a fresh state reads the same prompt to the same logits, bit for bit.
     let mut st_a = m.new_state();
     let t0 = std::time::Instant::now();
-    let logits_a = m.forward_batch(&mut st_a, &prompt).expect("read the prompt");
+    let logits_a = m
+        .forward_batch(&mut st_a, &prompt)
+        .expect("read the prompt");
     let read_s = t0.elapsed().as_secs_f64();
     println!(
         "engine: {} prompt tokens in {read_s:.2} s ({:.2} tok/s), {} logits",
@@ -123,7 +125,11 @@ fn real_qwen35moe_file_runs_the_reference_engine() {
     let logits_b = m
         .forward_batch(&mut st_b, &prompt)
         .expect("read the prompt again");
-    assert_eq!(bits(&logits_a), bits(&logits_b), "the prompt is deterministic");
+    assert_eq!(
+        bits(&logits_a),
+        bits(&logits_b),
+        "the prompt is deterministic"
+    );
 
     // A chunk read equals the token-by-token read (S09-R001), bit for bit.
     let mut st_c = m.new_state();

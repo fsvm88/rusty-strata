@@ -121,7 +121,14 @@ Input `cur [E,T]` (the HC-mixed vector).
 > only by its reference tests, which pass. The sparse query with a pair on track 4 has no oracle here and is untested.
 > Real files: `Qwen3.6-35B-A3B-UD-IQ2_M.gguf` (`qwen35moe`) and the Swift 1.5 IQ2_XS pack (`qwen4exp`, first shard) both load
 > under the new validator; both carry `rope.dimension_sections` as I32 `[11,11,10,0]` with head dimension 256 (the Swift
-> indexer key length is 128). The real-file oracle tests need llama.cpp dumps and were not run.
+> indexer key length is 128). The real-file oracle tests need llama.cpp dumps. **Re-run** on `qwen35moe`: a
+> CPU-only llama.cpp build of the fork (`tools/oracle/README.md` section 9) dumped `model.input_embed`, `result_norm`,
+> `result_output` and all 40 `l_out-*` tensors for the five-token prompt, using llama.cpp's default context (F16 K/V,
+> flash attention auto, which is what `qwen35moe_oracle.rs` defaults to). The engine matches: embedding bit-exact,
+> `l_out-0` 3.8e-7, drift growing with depth to 5.97e-2 at layer 37 (2-bit experts), `result_norm` 9.02e-2,
+> `result_output` 8.11e-2, next-token KL 6.79e-3, top-5 set identical (`11751 264 279 799 271`, our order swapping the
+> last two), top-1 ` Paris`. The `qwen4exp` real-file oracle was not re-run (its dumps would need the same harness on the
+> Swift pack, which `real_qwen4exp_parity` on the device already covers against the CPU engine).
 > `qwen3moe` is NEOX and does not read the key (llama.cpp uses no sections for it), so it is unaffected.
 
 ### Linear-attention (gated DeltaNet) layer (36 of 48) (**S04-R030**)

@@ -137,7 +137,7 @@ Outside `ai-docs/` but part of the evidence chain:
 - GPU: the wgpu spike is not a backend. No full-model GPU path, no comparison with upstream's HIP build, no GDN timing. Whether WGSL counts as non-Rust code under ADR 0002 is open for the maintainer.
 - HIP backend (`strata-backend-hip`): not started.
 - MTP: no speed gain on the real pack; acceptance is measured only on two short raw-id prompts and on the server prose/code runs, not on a representative real-text corpus.
-- No real file has been loaded for `qwen2moe`, `mixtral` or the `llama-bpe` tokenizer path. `qwen3moe` (Qwen3-30B-A3B Q4_K_M) runs on the device (S19-R079: it still exceeds the 5e-2 logit cap, but under the 6 GB cap at K = 14 it is inside the CPU's own noise-floor envelope, S19-R083 (c)) but its CPU engine is not checked against llama.cpp on this file.
+- No real file has been loaded for `qwen2moe`, `mixtral` or the `llama-bpe` tokenizer path. `qwen3moe` (Qwen3-30B-A3B Q4_K_M) runs on the device (S19-R079: it still exceeds the 5e-2 logit cap, but under the 6 GB cap at K = 14 it is inside the CPU's own noise-floor envelope, S19-R083 (c)) and its CPU engine **was** checked against llama.cpp on that file (top-1 equal on all five prompt tokens, worst logit 4.22e-2 relative = 0.72x the file's own float-order floor of 5.87e-2; `qwen3moe_real_oracle`, hand-run, recipe in `tools/oracle/README.md` section 9). `qwen35moe` on its real file re-ran its layer oracle: embedding bit-exact, `l_out-0` 3.8e-7, worst layer 5.97e-2, `result_norm` 9.02e-2, next-token KL 6.79e-3 with an identical top-5.
 - Dense `llama` is refused on purpose (`ArchError::DenseLlama`); it is not supported.
 - Performance numbers are single measurements on this machine, not benchmarks.
 
