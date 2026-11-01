@@ -105,6 +105,6 @@ count or key length (`crates/strata-engine/src/model4.rs`, two new cases in `tes
 - **S19-R032 (benchmark protocol)** — the bench harness (`tests/bench.rs`) prints its measurements and asserts nothing, so it
   is not tagged as covering the requirement; R031 (the per-kind byte model) *is* tagged, on
   `kquant.rs::kinds_agree_with_the_cpu_type_table`, which asserts the block sizes and bytes against the CPU table for every kind.
-- **S12a-R005** — with `reasoning.fit_max_tokens` on, `prompt + max > context` is clamped instead of refused with 400, and
-  nothing tests the clamp. A real divergence between spec and code; recorded in the spec, left for a decision because the
-  clamp exists to make small-context reasoning requests work.
+- **S12a-R005** — the review flagged that `reasoning.fit_max_tokens` clamps `max_tokens` instead of refusing with 400. It
+  turned out to be **tested** (`tests/settings.rs::fit_max_tokens_shortens_instead_of_refusing`); only the requirement text was
+  incomplete, so R005 now states the exception.
