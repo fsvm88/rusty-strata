@@ -1,6 +1,6 @@
 # S17d: Mixtral (`general.architecture = llama` with experts)
 
-Status: **implemented and tested on synthetic fixtures; reviewed, with one open limit**. `strata_engine::mixtral` (`general.architecture = llama` with experts; a dense llama file is refused with a typed error). **12/12** requirement ids have tests, including the committed llama.cpp oracle (R011); the Q8_0 drift finding is closed (ADR 0008) and the SentencePiece tokenizer it needs is implemented (S02). Open limit: **no real Mixtral file exists on this machine**, so every number comes from the synthetic fixtures.
+Status: **implemented and tested, including a real file; reviewed**. `strata_engine::mixtral` (`general.architecture = llama` with experts; a dense llama file is refused with a typed error). **12/12** requirement ids have tests. The "no real file" limit is **closed**: Mixtral-8x7B-Instruct-v0.1 Q2_K (mradermacher's conversion, 17.3 GB, modern `ffn_*_exps.weight` layout) loads and `tests/mixtral_real_oracle.rs` compares it against llama.cpp on five prompt tokens, all 32,000 logits per row: **top-1 equal on every token**, worst relative error **1.609e-1 = 0.94x the file's own float-order floor** (1.719e-1). The Q8_0 drift finding stays closed (ADR 0008) and the SentencePiece tokenizer it needs is implemented (S02).
 `strata_engine::mixtral` (engine), `strata_engine::arch::Arch::Mixtral` (registry, `Arch::from_gguf`), `strata_engine::rope::rope_text_interleaved`
 (shared NORM RoPE). Parent: [S17](S17-multi-architecture.md) (R004, M3). Siblings: [S17b](S17b-qwen3moe.md) (`qwen3moe`, the template),
 [S17c](S17c-qwen2moe.md) (`qwen2moe`). Test status: see "Test status"; R011 is a committed llama.cpp oracle test (F32 KV, no flash
@@ -237,9 +237,9 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
   Mixtral files still need a real-file run (Q3: the tokenizer is done).
 - Q3 (tokenizer part closed, S02-R025..R045) The SPM tokenizer is implemented. A real Mixtral file has still not been served or compared.
 
-**Real-file attempt.** A real Mixtral file was downloaded
-(`TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF`, Q2_K, 15.6 GB) and **neither this engine nor the reference fork's loader accepts it**:
-it carries the pre-2024 3-D expert layout (`blk.N.ffn_gate.weight` with `llama.expert_count`), while the fork's `llama.cpp` arch
-requires `blk.N.ffn_gate_exps.weight` (`third_party/llama.cpp/src/llama-model.cpp`, `LLM_TENSOR_FFN_GATE_EXPS`; the fork has no
-3-D mapping), and this engine follows the fork. So the refusal here is parity with the reference, not a gap in this engine.
-A real Mixtral run needs a conversion that carries the `*_exps.weight` names; the file was deleted rather than kept unusable.
+**Real-file attempt.** Two files were tried. `TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF` Q2_K (15.6 GB) **does not
+load in either engine**: it carries the pre-2024 3-D expert layout (`blk.N.ffn_gate.weight` with `llama.expert_count`), while the
+reference fork's `llama.cpp` arch requires `blk.N.ffn_gate_exps.weight` (`third_party/llama.cpp/src/llama-model.cpp`,
+`LLM_TENSOR_FFN_GATE_EXPS`; the fork has no 3-D mapping) and this engine follows the fork — so that refusal is parity with the
+reference, and the file was deleted. A modern conversion (`mradermacher/Mixtral-8x7B-Instruct-v0.1-GGUF` Q2_K, `ffn_*_exps`
+names) loads in both, and its comparison is the one recorded in the status line above.

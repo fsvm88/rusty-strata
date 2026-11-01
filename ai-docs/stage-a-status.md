@@ -7,7 +7,7 @@ pass looks for contradictions with the source, (e) it is marked accepted.
 
 ## Where the requirements stand (mechanical, `xtask spec-coverage`)
 
-**528 requirement IDs defined, 511 covered by a `// covers` tag in a test.** 1,020 test cases over 201 test binaries
+**530 requirement IDs defined, 514 covered by a `// covers` tag in a test.** 1,020 test cases over 201 test binaries
 (`cargo test --workspace`, exit 0), plus the ignored real-file suites run by hand.
 
 | Spec | IDs tested | Spec | IDs tested | Spec | IDs tested |
@@ -66,7 +66,11 @@ unrecorded gap. The two that genuinely need a decision from the maintainer:
   token-by-token, slot round trip bit-exact.
 - `qwen4exp` — Swift IQ2_XS pack: verified against llama.cpp (KL 1.6e-2, inside llama.cpp's own flash-attention noise
   floor); device parity and the sparse path past the 2051-cell budget measured under the 6 GB cap (S19).
-- `qwen2moe`, `mixtral` — **synthetic only**: no real file of either exists on this machine.
+- `qwen2moe` — Qwen1.5-MoE-A2.7B Q2_K (a quant mix: 169 F32, 145 Q2_K, 72 Q3_K, 24 IQ4_NL, 1 Q6_K): top-1 equal on all five
+  prompt tokens, worst relative error 8.251e-2 = 0.72x the file's own float-order floor. Reaching it needed Q2_K and Q3_K
+  support (S01-R026/R027), added for this run.
+- `mixtral` — Mixtral-8x7B-Instruct-v0.1 Q2_K: top-1 equal on all five, worst 1.609e-1 = 0.94x the file's own floor. (An
+  older pre-2024 3-D expert conversion loads in neither this engine nor the reference fork; that is parity, not a gap.)
 - Server: OpenAI Chat / Anthropic Messages / Responses against real models; tool calls on a real model; the MCP loop
   against a real `strata mcp` server; `open_browser` with a stub opener; slots over HTTP on a device engine.
 
