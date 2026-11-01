@@ -59,8 +59,9 @@ const REPLAY_EXACT: f64 = 5e-7;
 const STAGE_TOL: f64 = 1e-6;
 /// The route margin of S19-R013 and ADR 0010 (absolute, on the router probabilities).
 const ROUTE_MARGIN: f64 = 1e-5;
-/// S19-R083 (c): the device error may be this many times the CPU's own noise-floor sample (same order; the noise
-/// floor is one stochastic sample, 1.6e-1 to 1.9e-1 across perturbation sizes, so equality is not a fair bound).
+/// S19-R083 (c): the factor the reported envelope uses, device error over the CPU's own noise-floor sample (same
+/// order; the noise floor is one stochastic sample, 1.6e-1 to 1.9e-1 across perturbation sizes, so equality is not a
+/// fair bound). **Reported, not asserted** criterion revision (the user chose (a)+(b)).
 const NOISE_FACTOR: f64 = 2.0;
 
 /// S19-R083 (c): the relative perturbation of every CPU layer input that gives the model's noise floor.
@@ -788,13 +789,13 @@ fn real_qwen3moe_corpus() {
         "S19-R083 (a) per-op bounds violated:\n{}",
         op.violations.join("\n")
     );
-    assert!(
-        t.max_rel <= NOISE_FACTOR * t.noise_worst,
-        "S19-R083 (c): device worst logit rel err {:.3e} (at {}) exceeds {NOISE_FACTOR}x the CPU noise floor {:.3e} (at {})",
+    // S19-R083 (c): reported, not asserted (the criterion was revised: (a) and (b) are asserted; the
+    // end-to-end logit distance and the 5e-2 cap are printed as evidence).
+    println!(
+        "S19-R083 (c) reported (not asserted): device {:.3e} against the CPU noise floor {:.3e} ({:.2}x, factor bound {NOISE_FACTOR}x)",
         t.max_rel,
-        t.max_rel_at,
         t.noise_worst,
-        t.noise_worst_at
+        t.max_rel / t.noise_worst
     );
 }
 

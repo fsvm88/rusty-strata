@@ -9,7 +9,9 @@
 //!
 //! `real_qwen4exp_parity` is teacher forced: the CPU engine (`Qwen4Exp`) picks the greedy tokens of three raw prompts of
 //! token ids (no tokenizer), and the hybrid engine is fed the same tokens and compared feed by feed. The CPU reference
-//! runs first and is dropped before the hybrid loads, so only one model is resident at a time.
+//! runs first and is dropped before the hybrid loads, so only one model is resident at a time. **Asserted** (S19-R083
+//! as revised): argmax disagreements only inside the flip bound and the VRAM budget; the logit distance,
+//! the 5e-2 cap and the CPU noise-floor envelope are printed, not asserted.
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -51,7 +53,8 @@ const BENCH_GEN: usize = 12;
 const CAP: f64 = 5e-2;
 /// The soft bound above which a feed is counted (printed, not asserted).
 const SOFT: f64 = 2e-2;
-/// S19-R083 (c): the device error may be this many times the CPU's own noise-floor sample.
+/// S19-R083 (c): the factor the reported envelope uses, device error over the CPU's own noise-floor sample.
+/// **Reported, not asserted** criterion revision (the user chose (a)+(b), S19-R083).
 const NOISE_FACTOR: f64 = 2.0;
 /// S19-R083 (c): the relative perturbation of every CPU layer input that gives the noise floor.
 const NOISE_EPS: f32 = 1e-6;
@@ -393,12 +396,13 @@ fn real_qwen4exp_parity() {
         delta_peak / MIB,
         budget() / MIB
     );
-    // S19-R083 (c) in the form of the qwen3moe run: the device's worst error against the CPU's own noise floor.
-    assert!(
-        worst.0 <= NOISE_FACTOR * cpu_noise_worst,
-        "device worst rel err {:.3e} (at {}) exceeds {NOISE_FACTOR}x the CPU noise floor {cpu_noise_worst:.3e}",
+    // S19-R083 (c): reported, not asserted (the criterion was revised: (a) and (b) are asserted; the
+    // end-to-end logit distance and the 5e-2 cap are printed as evidence).
+    println!(
+        "S19-R083 (c) reported (not asserted): device {:.3e} (at {}) against the CPU noise floor {cpu_noise_worst:.3e} ({:.2}x, factor bound {NOISE_FACTOR}x)",
         worst.0,
-        worst.1
+        worst.1,
+        worst.0 / cpu_noise_worst
     );
 }
 
