@@ -183,3 +183,19 @@ Planned Rust tests: `crates/strata-server/tests/mcp_hub.rs` (stage 1: hub, trans
 - **Q12 — Duplicate raw tool names in one server.** `routes()` suffixes a collision, but `template_tools` looks the raw name up with `next(...)`, so two raw duplicates would share the first schema. R011 does not define this; no upstream test covers it. Recommend keeping the first and warning.
 
 Tests: `crates/strata-config/tests/config.rs` (R002, R003), `crates/strata-config/tests/import.rs` (R004), `crates/strata-server/tests/mcp_hub.rs` (R002, R003, R005–R013; upstream tests 1–13 plus an incomplete-config table, a mid-call crash, a never-answering server, the HTTP session id on every request, and code-point truncation with multi-byte text), `crates/strata-server/tests/mcp_loop.rs` (R001, R014–R021; upstream tests 14–25 plus the R021/Q4 rejections) and `crates/strata-server/examples/mcp_fake_server.rs` (the stdio/HTTP fake). Not done: no real MCP server run, no HTTPS test, no Windows containment, and no measurement of the 10 s wait or the timeouts against a real `npx` server; the browser page, its Monitor card and the web-only `strata_mcp` presentation stay deferred.
+
+## Real MCP servers
+
+The hub has run against a real MCP server, not only the scripted `examples/mcp_fake_server`: `strata serve --mcp-config` with a
+`mcpServers` entry whose command is `strata mcp` (the S22 server in this repo, a real stdio implementation with 8 tools).
+`GET /mcp` reported `status: ready`, the server's `info` (`protocol 2025-06-18`, name, title, version) and all eight tools
+with their descriptions. A chat request with `"strata_mcp": true` then completed the whole loop: the hub offered the MCP
+tools, the model (Qwen3-30B-A3B Q4_K_M) called `strata__strata_status`, the hub executed it in the child process and
+returned its text, and the reply quoted the real state of this machine (the `strata.service` on port 8080, model
+`swift-1.5-iq2_xs`). Log line: `tool calls ... tool_calls=1 rescued=0 refused=0 forced=false`, 782 completion tokens over
+two rounds, `finish_reason: stop`.
+
+Two honest notes. `strata_mcp` is required for the server-side loop (without it the request's own `tools` are the client's
+business and the model's call is returned to the client, which is the OpenAI protocol). And the model writes this call in
+the JSON-in-wrapper form, so `server.tool_call_recovery=true` is needed (S12d-R009, same finding as the real run);
+with the flag off the block stayed content, exactly as that requirement says.
