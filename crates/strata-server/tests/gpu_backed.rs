@@ -133,6 +133,29 @@ fn device(
             reserve_bytes,
             cap_bytes: None,
             gumbel: false,
+            spec_draft: 0,
+        },
+        &[],
+    )
+}
+
+/// As [`device`], with a lookup draft length (S19-R115).
+fn device_draft(
+    path: &Path,
+    context: usize,
+    split: Split,
+    spec_draft: usize,
+) -> Result<GpuBackedEngine, Refusal> {
+    GpuBackedEngine::open(
+        path,
+        "m",
+        context,
+        GpuOptions {
+            split,
+            reserve_bytes: 0,
+            cap_bytes: None,
+            gumbel: false,
+            spec_draft,
         },
         &[],
     )
@@ -160,6 +183,102 @@ fn generate(e: &dyn Engine, r: &GenRequest) -> (Vec<u32>, GenStats) {
         .generate(r, &AtomicBool::new(false), &mut |t| out.push(t))
         .unwrap();
     (out, st)
+}
+
+// covers S19-R115
+// covers S19-R116
+#[test]
+fn lookup_drafts_do_not_change_the_device_text() {
+    if !device_or_skip("lookup_drafts_do_not_change_the_device_text") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let cpu = CpuEngine::open_lazy(&path, "m", 256).unwrap();
+    // A prompt that makes the lookup drafter propose something (S06-R030). The drafter's key is the last three tokens
+    // **including** the token just sampled, so the proposal exists when that token also followed the same trigram
+    // earlier: the test searches for a fixed point `g = next([1, 2, 3, a, b, g, a, b])`, i.e. a prompt whose last pair
+    // (a, b) was earlier followed by exactly the token the model produces next.
+    let mut prompt = None;
+    'fixed: for prefix in [vec![1u32, 2, 3], vec![4, 5, 6, 7], vec![9, 8]] {
+        for (a, b) in [(97u32, 98u32), (65, 66), (200, 201)] {
+            for g in 0..256u32 {
+                let mut candidate = prefix.clone();
+                candidate.extend([a, b, g, a, b]);
+                let (tokens, _) = generate(&cpu, &request(candidate.clone(), 1, 0.0, 1));
+                if tokens.first() == Some(&g) {
+                    prompt = Some(candidate);
+                    break 'fixed;
+                }
+            }
+        }
+    }
+    let prompt =
+        prompt.expect("the fixture must have a fixed point (prefixes x pairs x 256 candidates)");
+    eprintln!("drafts: proposing prompt {prompt:?}");
+    let (want, _) = generate(&cpu, &request(prompt.clone(), 8, 0.0, 1));
+    assert_eq!(want.len(), 8, "the fixture must produce a full reply");
+    // K = 1 of 2: a CPU tail, so the window has the head (S19-R114)
+    let plain = device_draft(&path, 256, Split::Layers(1), 0).unwrap();
+    let (off, st_off) = generate(&plain, &request(prompt.clone(), 8, 0.0, 1));
+    let drafting = device_draft(&path, 256, Split::Layers(1), 4).unwrap();
+    let (on, st_on) = generate(&drafting, &request(prompt.clone(), 8, 0.0, 1));
+    assert_eq!(
+        on, off,
+        "drafts must not change the text (S06-R001): the same engine with and without them"
+    );
+    assert_eq!(on, want, "the device text equals the CPU engine's");
+    assert_eq!(
+        st_off.draft_proposed, 0,
+        "without a draft length nothing is proposed"
+    );
+    assert_eq!(st_off.draft_accepted, 0);
+    assert!(
+        st_on.draft_proposed > 0,
+        "the repeated trigram must produce proposals"
+    );
+    assert!(
+        st_on.draft_accepted <= st_on.draft_proposed,
+        "accepted {} of {}",
+        st_on.draft_accepted,
+        st_on.draft_proposed
+    );
+    // sampled decoding: drafts must not change that text either (the S06-R002 exact-draw rule)
+    let (sampled_off, _) = generate(&plain, &request(prompt.clone(), 8, 0.8, 7));
+    let (sampled_on, _) = generate(&drafting, &request(prompt.clone(), 8, 0.8, 7));
+    assert_eq!(
+        sampled_on, sampled_off,
+        "sampled drafts must not change the text (S06-R002)"
+    );
+    println!(
+        "lookup drafts: {} tokens, text equal with/without drafts and to the CPU engine; proposed {}, accepted {} (the rejected windows exercise restore + re-feed)",
+        on.len(),
+        st_on.draft_proposed,
+        st_on.draft_accepted
+    );
+}
+
+// covers S19-R115
+#[test]
+fn a_whole_model_on_the_device_keeps_drafts_idle() {
+    if !device_or_skip("a_whole_model_on_the_device_keeps_drafts_idle") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    // K = N: no CPU tail, so no window head: the draft length is set but plain decoding runs
+    let eng = device_draft(&path, 256, Split::Refuse, 4).unwrap();
+    let prompt: Vec<u32> = vec![97, 98, 99, 100, 97, 98, 99];
+    let (got, st) = generate(&eng, &request(prompt, 8, 0.0, 1));
+    let cpu = CpuEngine::open_lazy(&path, "m", 256).unwrap();
+    let (want, _) = generate(&cpu, &request(vec![97, 98, 99, 100, 97, 98, 99], 8, 0.0, 1));
+    assert_eq!(got, want, "the text is the CPU engine's");
+    assert_eq!(
+        (st.draft_proposed, st.draft_accepted),
+        (0, 0),
+        "a whole-model split proposes nothing"
+    );
+    println!("whole-model split: draft length set but no window head, plain decoding, text equal");
 }
 
 // covers S19-R072, S19-R074
@@ -719,6 +838,7 @@ fn gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits() {
             reserve_bytes: huge,
             cap_bytes: None,
             gumbel: false,
+            spec_draft: 0,
         },
         &[],
     ) {
@@ -740,6 +860,7 @@ fn gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits() {
             reserve_bytes: huge,
             cap_bytes: None,
             gumbel: false,
+            spec_draft: 0,
         },
         &[],
     ) {
@@ -766,7 +887,8 @@ fn auto_chooses_the_device_engine_for_a_model_that_fits() {
         context: 256,
         vram_reserve_mib: 700,
         vram_budget_mib: None,
-        speculation: false,
+        lookup_draft: 0,
+        mtp: false,
         kv: strata_engine::attention::KvFormat::F32,
         rope_scaling: false,
         gumbel: false,
@@ -849,7 +971,8 @@ fn auto_chooses_the_device_engine_for_a_qwen4exp_file_that_fits() {
         context: 64,
         vram_reserve_mib: 700,
         vram_budget_mib: None,
-        speculation: false,
+        lookup_draft: 0,
+        mtp: false,
         kv: strata_engine::attention::KvFormat::F32,
         rope_scaling: false,
         gumbel: false,
@@ -932,7 +1055,8 @@ fn auto_chooses_the_device_engine_for_a_qwen35moe_file_that_fits() {
         context: 64,
         vram_reserve_mib: 700,
         vram_budget_mib: None,
-        speculation: false,
+        lookup_draft: 0,
+        mtp: false,
         kv: strata_engine::attention::KvFormat::F32,
         rope_scaling: false,
         gumbel: false,

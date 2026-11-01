@@ -11,7 +11,7 @@ use strata_engine::arch::Arch;
 use strata_engine::model::ModelError;
 use strata_engine::sampler::SamplerParams;
 use strata_engine::speculate::{
-    DecodeError, DecodeParams, Decoder, DraftAccept, Ending, LookupDrafter, decode,
+    DecodeError, DecodeParams, Decoder, DraftAccept, Drafter, Ending, LookupDrafter, decode,
 };
 use strata_gguf::GgufSet;
 use strata_gpu::{
@@ -35,6 +35,9 @@ pub struct GpuOptions {
     pub cap_bytes: Option<u64>,
     /// Sampled tokens by Gumbel-max, as the CPU engine's `gumbel`.
     pub gumbel: bool,
+    /// Longest prompt-lookup draft verified per step (0 = off; S19-R115). Used only when the live engine can window
+    /// (a dense prefix with a CPU tail, `K < N`); a whole-model-on-device split keeps plain decoding.
+    pub spec_draft: usize,
 }
 
 /// A model on the device behind the server's `Engine` trait (S19-R072).
@@ -612,7 +615,20 @@ impl Engine for GpuBackedEngine {
         {
             self.push_snapshot(req.ids.clone(), bytes);
         }
-        // the server's own decode loop with no drafts: one token per step, the engine sampler on the host logits
+        // the server's own decode loop: lookup drafts (S19-R115) when the live engine can verify a window, one token
+        // per step otherwise. The text never changes (S06-R001): a draft is kept only when plain decoding would have
+        // produced it.
+        let drafting = match h {
+            Live::Dense(d) => self.options.spec_draft > 0 && d.split_k() < d.layers(),
+            _ => false,
+        };
+        if self.options.spec_draft > 0 && !drafting {
+            tracing::info!(
+                target: "strata::request",
+                "lookup drafts are idle: this engine has no window head (K = N or a recurrent engine, S19-R115)"
+            );
+        }
+        let max_draft = if drafting { self.options.spec_draft } else { 0 };
         let sampling = SamplerParams {
             gumbel: self.options.gumbel,
             ..req.sampling
@@ -621,10 +637,10 @@ impl Engine for GpuBackedEngine {
             sampling: &sampling,
             stop: &self.stop,
             max_new: req.max_new,
-            max_draft: 0,
+            max_draft,
             accept: DraftAccept::Exact,
         };
-        let mut lookup = LookupDrafter::new(0);
+        let mut lookup = CountedDrafter::new(max_draft);
         let mut run = Run {
             gpu: self.gpu.get(),
             h,
@@ -673,14 +689,48 @@ impl Engine for GpuBackedEngine {
         Ok(GenStats {
             completion_tokens: produced,
             cached_tokens: reused,
-            draft_proposed: 0,
-            draft_accepted: 0,
+            draft_proposed: lookup.proposed,
+            draft_accepted: lookup.accepted,
             finish: match ending {
                 Ending::Length => Finish::Length,
                 Ending::Stop => Finish::Stop,
                 Ending::Cancelled => Finish::Cancelled,
             },
         })
+    }
+}
+
+/// The prompt-lookup drafter with counters (S19-R115): how many tokens it proposed and how many the loop kept. The
+/// reply's `draft_proposed`/`draft_accepted` are these numbers (the CPU engine's own counters are MTP-only, S06-R016).
+struct CountedDrafter {
+    inner: LookupDrafter,
+    /// Draft tokens proposed so far.
+    proposed: usize,
+    /// Draft tokens the decode loop kept (verified equal to the sampled token, S06-R001).
+    accepted: usize,
+}
+
+impl CountedDrafter {
+    fn new(max_draft: usize) -> Self {
+        Self {
+            inner: LookupDrafter::new(max_draft),
+            proposed: 0,
+            accepted: 0,
+        }
+    }
+}
+
+impl Drafter for CountedDrafter {
+    fn observe(&mut self, token: u32) {
+        self.inner.observe(token);
+    }
+    fn propose(&mut self, max_draft: usize) -> Vec<u32> {
+        let drafts = self.inner.propose(max_draft);
+        self.proposed += drafts.len();
+        drafts
+    }
+    fn on_round(&mut self, accepted: usize, _committed: &[u32]) {
+        self.accepted += accepted;
     }
 }
 
@@ -695,7 +745,8 @@ struct Run<'a> {
 }
 
 impl Decoder for Run<'_> {
-    type Checkpoint = ();
+    /// The position a verify window started at (S19-R115).
+    type Checkpoint = usize;
     fn feed(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         let mut last = None;
         for &t in tokens {
@@ -711,15 +762,58 @@ impl Decoder for Run<'_> {
         self.last.clone_from(&logits);
         Ok(logits)
     }
-    fn feed_all(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
-        // only a verify window (for a draft) calls this, and the device engine proposes no drafts (S19-R073)
-        Err(ModelError::Unsupported(
-            "the device engine feeds no verify windows".into(),
-        ))
+    /// A verify window (S19-R114/R115): the logits after **every** token, in feeding order. On a dense engine with a
+    /// CPU tail the device prefix runs the window as chunks and the CPU tail (with the head) runs per token; without
+    /// one (the whole model on the device, or a recurrent engine) the tokens are fed one by one and every row kept
+    /// (correct, no gain; the drafts are off there by construction).
+    fn feed_all(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+        if let Live::Dense(d) = self.h
+            && d.split_k() < d.layers()
+        {
+            return match d.window_logits(self.gpu, tokens) {
+                Ok(rows) => {
+                    let n = rows.len() / tokens.len();
+                    self.last
+                        .clone_from(&rows[(tokens.len() - 1) * n..].to_vec());
+                    Ok(rows)
+                }
+                Err(e) => {
+                    self.err = Some(e);
+                    Err(ModelError::Unsupported("the device window failed".into()))
+                }
+            };
+        }
+        let mut rows = Vec::new();
+        let mut last = Vec::new();
+        for &t in tokens {
+            match self.h.step(self.gpu, t) {
+                Ok(logits) => {
+                    rows.extend_from_slice(&logits);
+                    last = logits;
+                }
+                Err(e) => {
+                    self.err = Some(e);
+                    return Err(ModelError::Unsupported("the device step failed".into()));
+                }
+            }
+        }
+        self.last.clone_from(&last);
+        Ok(rows)
     }
-    fn checkpoint(&self) {}
-    fn restore(&mut self, _ck: &()) {
-        unreachable!("no checkpoint is taken without drafts")
+    fn checkpoint(&self) -> usize {
+        match &*self.h {
+            Live::Dense(d) => d.positions(),
+            _ => 0,
+        }
+    }
+    fn restore(&mut self, ck: &usize) {
+        match self.h {
+            Live::Dense(d) => {
+                d.truncate_to(*ck)
+                    .expect("a draft checkpoint is a position the engine held (S19-R115)");
+            }
+            _ => unreachable!("no checkpoint is taken on an engine without a window"),
+        }
     }
 }
 

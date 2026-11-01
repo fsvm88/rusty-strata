@@ -1260,6 +1260,126 @@ impl<'a> HybridEngine<'a> {
         }
     }
 
+    /// Runs a window of tokens and returns the logits **after every token** (`tokens.len() * vocab` values, in
+    /// feeding order; S19-R114). The dense attention-only engines only: with `0 < K < N` the device prefix runs the
+    /// window as S19-R108 chunks (one submission per chunk) and the CPU tail runs its layers and the head once per
+    /// token on the returned residuals; with `K = 0` (after a device loss) the whole window runs on the CPU tail. The
+    /// sequence advances exactly as feeding the tokens one by one would, and a device loss inside the window replays
+    /// the history and re-runs it on the CPU (S19-R065). The server's speculative loop verifies drafts with this; the
+    /// text never changes because the drafts only decide which tokens are fed together (S06-R001).
+    ///
+    /// # Errors
+    /// [`EngineError::TokenOutOfRange`] and [`EngineError::ContextFull`] before anything is written;
+    /// [`EngineError::Gpu(GpuError::Unsupported)`] for an empty window, a recurrent architecture, or no CPU tail
+    /// (`K = N`: the whole-model window head is not built); [`EngineError::SequenceFailed`] after a failed sequence;
+    /// the device and CPU errors of the run.
+    pub fn window_logits(&mut self, gpu: &Gpu, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
+        match self.arch {
+            Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral => {}
+            other => {
+                return Err(EngineError::Gpu(GpuError::Unsupported(format!(
+                    "{} has recurrent state; window logits are for the attention-only engines (S19-R114)",
+                    other.name()
+                ))));
+            }
+        }
+        if self.failed {
+            return Err(EngineError::SequenceFailed);
+        }
+        if tokens.is_empty() {
+            return Err(EngineError::Gpu(GpuError::Shape(
+                "a window needs at least one token".into(),
+            )));
+        }
+        for &t in tokens {
+            if t as usize >= self.vocab {
+                return Err(EngineError::TokenOutOfRange {
+                    token: t,
+                    vocab: self.vocab,
+                });
+            }
+        }
+        if self.pos + tokens.len() > self.kv_capacity {
+            return Err(EngineError::ContextFull {
+                pos: self.pos,
+                max: self.kv_capacity,
+            });
+        }
+        if self.tail.is_none() {
+            return Err(EngineError::Gpu(GpuError::Unsupported(
+                "window logits need a CPU tail (K < N): the whole-model window head is not built (S19-R114)"
+                    .into(),
+            )));
+        }
+        let r = match self.window_run(gpu, tokens) {
+            Err(EngineError::Gpu(GpuError::DeviceLost { reason })) if self.device.is_some() => {
+                // the device work of the window did not reach the CPU: replay and run it on the CPU (S19-R065)
+                match self.fall_back(reason) {
+                    Ok(()) => self.window_run(gpu, tokens),
+                    Err(e) => Err(e),
+                }
+            }
+            other => other,
+        };
+        match r {
+            Ok(logits) => {
+                self.pos += tokens.len();
+                self.history.extend_from_slice(tokens);
+                Ok(logits)
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// The body of [`HybridEngine::window_logits`]: the device prefix as chunks, then the CPU tail (layers and head)
+    /// per token on the residuals. Without a device (`K = 0`, and after a device loss, D10) the whole window runs on
+    /// the CPU tail, exactly as [`HybridEngine::step_logits`] runs one token there.
+    fn window_run(&mut self, gpu: &Gpu, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
+        let e = self.n_embd;
+        let residuals = match self.device.as_mut() {
+            Some(dev) => dev.prefill_prefix_host(gpu, tokens)?,
+            None => Vec::new(),
+        };
+        let tail = self.tail.as_mut().expect("window_logits checks the tail");
+        let mut out = Vec::with_capacity(tokens.len() * self.vocab);
+        if residuals.is_empty() {
+            // no device (K = 0, or after a device loss): the CPU tail holds every layer
+            for &t in tokens {
+                let x = tail.model.embed(t).map_err(EngineError::Cpu)?;
+                let pos = tail.state.pos;
+                let x = tail
+                    .model
+                    .forward_layers(&mut tail.state, x, 0..self.n, pos)
+                    .map_err(EngineError::Cpu)?;
+                let logits = tail.model.head(&x).map_err(EngineError::Cpu)?;
+                tail.state.pos += 1;
+                out.extend(logits);
+            }
+            return Ok(out);
+        }
+        if residuals.len() != e * tokens.len() {
+            return Err(EngineError::Gpu(GpuError::Shape(format!(
+                "the device returned {} residuals, want {}",
+                residuals.len(),
+                e * tokens.len()
+            ))));
+        }
+        for chunk in residuals.chunks_exact(e) {
+            let pos = tail.state.pos;
+            let x = tail
+                .model
+                .forward_layers(&mut tail.state, chunk.to_vec(), self.k..self.n, pos)
+                .map_err(EngineError::Cpu)?;
+            let logits = tail.model.head(&x).map_err(EngineError::Cpu)?;
+            tail.state.pos += 1;
+            out.extend(logits);
+        }
+        Ok(out)
+    }
+
     /// The body of [`HybridEngine::prefill_prefix`]: the device chunk and, with a tail, the CPU layers on the
     /// residuals it returns. Without a device (`K = 0`, and after a device loss, D10) the whole chunk runs on the CPU
     /// tail, exactly as [`HybridEngine::step_logits`] runs one token there.

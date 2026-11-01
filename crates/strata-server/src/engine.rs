@@ -28,7 +28,8 @@ pub struct GenStats {
     pub finish: Finish,
     /// Prompt tokens served from the prefix cache instead of being recomputed.
     pub cached_tokens: usize,
-    /// Draft tokens the MTP drafter proposed in this request (0 without `--mtp`, S06-R016).
+    /// Draft tokens the drafter proposed in this request: the MTP drafter's on the CPU engine (0 without `--mtp`,
+    /// S06-R016) and the device engine's own lookup counts (S19-R115).
     pub draft_proposed: usize,
     /// Draft tokens the decode loop kept (verified equal to the sampled token, S06-R001).
     pub draft_accepted: usize,

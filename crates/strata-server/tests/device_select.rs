@@ -39,7 +39,8 @@ fn request<'a>(kind: DeviceKind, path: &'a Path, hook: &'a [String]) -> DeviceRe
         context: 256,
         vram_reserve_mib: 700,
         vram_budget_mib: None,
-        speculation: false,
+        lookup_draft: 0,
+        mtp: false,
         kv: KvFormat::F32,
         rope_scaling: false,
         gumbel: false,
@@ -155,15 +156,15 @@ fn gpu_without_an_adapter_is_a_typed_refusal_not_a_fallback() {
 
 // covers S19-R073
 #[test]
-fn speculation_and_quantised_kv_are_refused_before_the_architecture() {
+fn mtp_and_quantised_kv_are_refused_before_the_architecture() {
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "qwen35moe");
     let hook: Vec<String> = Vec::new();
     let mut spec = request(DeviceKind::Gpu, &p, &hook);
-    spec.speculation = true;
+    spec.mtp = true;
     let r = reason(choose(&spec, Probe::Real));
     assert!(matches!(r, Refusal::Option(_)), "{r:?}");
-    assert!(r.to_string().contains("speculative decoding"), "{r}");
+    assert!(r.to_string().contains("MTP drafting"), "{r}");
 
     let mut kv = request(DeviceKind::Auto, &p, &hook);
     kv.kv = KvFormat::F16;
@@ -175,15 +176,38 @@ fn speculation_and_quantised_kv_are_refused_before_the_architecture() {
 // covers S19-R073, S19-R095
 #[test]
 fn qwen4exp_speculation_is_refused_before_the_device_like_the_cpu_path_drafts() {
-    // the CPU path drafts with `--mtp` or a lookup draft above 0; the device refuses either, before any adapter is asked for
+    // the CPU path drafts with `--mtp` or a lookup draft above 0; the recurrent device engines have no rollback, so
+    // they refuse a lookup draft (after the architecture check, S19-R115), before any adapter is asked for
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "qwen4exp");
     let hook: Vec<String> = Vec::new();
     let mut spec = request(DeviceKind::Gpu, &p, &hook);
-    spec.speculation = true;
+    spec.lookup_draft = 3;
     let r = reason(choose(&spec, Probe::Real));
     assert!(matches!(r, Refusal::Option(_)), "{r:?}");
-    assert!(r.to_string().contains("speculative decoding"), "{r}");
+    assert!(
+        r.to_string().contains("speculative decoding on qwen4exp"),
+        "{r}"
+    );
+}
+
+// covers S19-R115
+#[test]
+fn a_dense_lookup_draft_no_longer_refuses_the_device() {
+    // the dense attention-only engines verify lookup drafts with their window (S19-R114/R115); with no adapter the
+    // reason must be the adapter, not the draft
+    let d = tempfile::tempdir().unwrap();
+    let p = qwen3moe(d.path());
+    let hook: Vec<String> = Vec::new();
+    let mut spec = request(DeviceKind::Auto, &p, &hook);
+    spec.lookup_draft = 3;
+    let r = reason(choose(&spec, Probe::Absent));
+    // with the gpu feature the adapter check is reached; without it the build-support check is (both come after the
+    // draft check, S19-R069/R115)
+    assert!(
+        matches!(r, Refusal::NoAdapter | Refusal::NotBuilt),
+        "the draft must reach the build or adapter checks, got {r:?}"
+    );
 }
 
 // covers S19-R069

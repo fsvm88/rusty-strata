@@ -126,8 +126,12 @@ pub struct DeviceRequest<'a> {
     pub vram_reserve_mib: u64,
     /// `device.vram_budget_mib`: a hard cap on the device bytes, in MiB (`None`: no cap beyond the free memory).
     pub vram_budget_mib: Option<u64>,
-    /// Speculative decoding is asked for (`lookup_draft` above 0, or an MTP file).
-    pub speculation: bool,
+    /// The lookup draft length (`--lookup-draft` / `model.lookup_draft`; 0 = off). Allowed on the dense
+    /// attention-only architectures (S19-R115): the engine verifies drafts with `window_logits` when its split leaves
+    /// a CPU tail, and keeps plain decoding otherwise.
+    pub lookup_draft: usize,
+    /// An MTP draft file is configured: the device has no MTP draft layer (S19-R115), so this refuses.
+    pub mtp: bool,
     /// The KV cache format asked for.
     pub kv: KvFormat,
     /// Rope scaling is configured (`--rope-*`/`--yarn-*` or config `model.rope_*`; spec S20): the device engine
@@ -176,9 +180,9 @@ pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> 
 
 /// The checks of S19-R069 in order. Refusals come before any device buffer exists.
 fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, String), Refusal> {
-    if req.speculation {
+    if req.mtp {
         return Err(Refusal::Option(
-            "speculative decoding (lookup_draft or mtp)".into(),
+            "MTP drafting on the device (the device has no MTP draft layer, S19-R115)".into(),
         ));
     }
     if req.kv != KvFormat::F32 {
@@ -191,6 +195,13 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
         return Err(Refusal::RopeScaling);
     }
     let arch = architecture(req.path)?;
+    // S19-R115: lookup drafts need a rollback (and a window head), which the dense attention-only engines have
+    if req.lookup_draft > 0 && !matches!(arch, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral) {
+        return Err(Refusal::Option(format!(
+            "speculative decoding on {} (no rollback on the device, S19-R115)",
+            arch.name()
+        )));
+    }
     if !matches!(
         arch,
         Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral | Arch::Qwen4Exp | Arch::Qwen35Moe
@@ -223,6 +234,7 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
                 reserve_bytes: req.vram_reserve_mib << 20,
                 cap_bytes: req.vram_budget_mib.map(|m| m << 20),
                 gumbel: req.gumbel,
+                spec_draft: req.lookup_draft,
             },
             req.before_load,
         )?;
