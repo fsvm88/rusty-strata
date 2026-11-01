@@ -73,7 +73,7 @@ pub use moe_layer::{
 };
 pub use ops::{AttnBuffers, AttnDims, EmbedKind, ExpertDims, Ops, RopeStyle, rope_table};
 pub use ple::{PleBlock, PleForm, PleShape, PleStages, PleWeights};
-pub use qsa::{QsaDev, QsaSelect, QsaShape, QsaWeights};
+pub use qsa::{QsaDev, QsaMatrix, QsaSelect, QsaShape, QsaWeights};
 pub use stack::{
     ActQuantTrace, Embedding, Head, MAX_VOCAB, PrefixOut, Stack, StackLayer, StackLayerTrace,
     StackMemory, StackTrace, TokenOut,

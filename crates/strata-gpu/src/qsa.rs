@@ -62,18 +62,53 @@ impl QsaShape {
     }
 }
 
-/// The weights of one layer's indexer (S19-R110): `q_proj` is `[n_head * dim, n_embd]` and `k_proj` `[dim, n_embd]` of
-/// their file kinds; the gains are f32.
+/// One indexer projection as the device takes it (S19-R110, S19-R113): the file bytes of a kind with a device kernel,
+/// or exact f32 values dequantised on the host from F16/BF16 (the form the PLE and hyper-connection blocks use).
+#[derive(Clone, Copy)]
+pub enum QsaMatrix<'a> {
+    /// Raw GGUF bytes of a weight kind the device multiplies directly (an integer kind or F32).
+    Kind {
+        /// The bytes, as stored in the file.
+        bytes: &'a [u8],
+        /// The weight kind.
+        kind: WeightKind,
+    },
+    /// F16 or BF16, dequantised exactly to f32 on the host; the projection rounds its input to that type first.
+    Dense16 {
+        /// `rows * cols` values, row-major.
+        values: &'a [f32],
+        /// `true` for BF16, `false` for F16.
+        bf16: bool,
+    },
+}
+
+impl QsaMatrix<'_> {
+    /// The bytes this matrix occupies on the device.
+    pub(crate) fn device_bytes(&self) -> u64 {
+        match self {
+            Self::Kind { bytes, .. } => bytes.len() as u64,
+            Self::Dense16 { values, .. } => 4 * values.len() as u64,
+        }
+    }
+}
+
+/// How a projection is multiplied on the device: by a weight kind (its own activation quantisation) or by a 16-bit
+/// matrix dequantised to f32 (with the input rounded to that type).
+#[derive(Clone, Copy)]
+enum ProjForm {
+    Kind(WeightKind),
+    Bf16,
+    F16,
+}
+
+/// The weights of one layer's indexer (S19-R110): `q_proj` is `[n_head * dim, n_embd]` and `k_proj` `[dim, n_embd]`;
+/// the gains are f32.
 #[derive(Clone, Copy)]
 pub struct QsaWeights<'a> {
-    /// Query projection bytes.
-    pub q_proj: &'a [u8],
-    /// Query projection kind.
-    pub q_kind: WeightKind,
-    /// Key projection bytes.
-    pub k_proj: &'a [u8],
-    /// Key projection kind.
-    pub k_kind: WeightKind,
+    /// Query projection.
+    pub q_proj: QsaMatrix<'a>,
+    /// Key projection.
+    pub k_proj: QsaMatrix<'a>,
     /// Query RMS gain `[dim]`.
     pub q_norm: &'a [f32],
     /// Pooled-key RMS gain `[dim]`.
@@ -94,10 +129,31 @@ pub struct QsaSelect {
     pub n_cells: u32,
 }
 
-/// A projection on the device: its weight buffer and kind.
+/// A projection on the device: its weight buffer and how it is multiplied.
 struct Proj {
     w: wgpu::Buffer,
-    kind: WeightKind,
+    form: ProjForm,
+}
+
+/// Checks one indexer matrix against its shape (the counterpart of `layer::check_matrix` that knows the 16-bit form).
+fn check_proj(name: &str, m: &QsaMatrix<'_>, rows: usize, cols: usize) -> Result<(), GpuError> {
+    match m {
+        QsaMatrix::Kind { bytes, kind } => check_matrix(name, bytes, rows, cols, *kind),
+        QsaMatrix::Dense16 { values, .. } => {
+            if cols == 0 || !cols.is_multiple_of(8) {
+                return Err(GpuError::Shape(format!(
+                    "{name}: {cols} columns is not a multiple of the 8-value rounding unit"
+                )));
+            }
+            if values.len() != rows * cols {
+                return Err(GpuError::Shape(format!(
+                    "{name}: {} values for {rows} x {cols}",
+                    values.len()
+                )));
+            }
+            Ok(())
+        }
+    }
 }
 
 /// The compiled pipelines of the indexer's own ops.
@@ -145,6 +201,8 @@ pub struct QsaDev {
     k_norm: wgpu::Buffer,
     /// The quantised input of the projections (`n_embd` values).
     xq: QuantPair,
+    /// The input rounded to F16/BF16 for a 16-bit projection (`n_embd` values).
+    xr: wgpu::Buffer,
     /// Raw keys `[cell][dim]`, the CPU `IndexCache.raw`.
     raw: wgpu::Buffer,
     /// Pooled, normalised, rotated keys of the complete blocks `[block][dim]`, the CPU `IndexCache.pooled`.
@@ -197,35 +255,34 @@ impl QsaDev {
         if !(s.eps > 0.0 && s.rope_base > 0.0 && s.rope_base.is_finite()) {
             return bad("eps and rope_base must be positive".into());
         }
-        check_matrix(
-            "indexer q_proj",
-            w.q_proj,
-            s.n_head * s.dim,
-            s.n_embd,
-            w.q_kind,
-        )?;
-        check_matrix("indexer k_proj", w.k_proj, s.dim, s.n_embd, w.k_kind)?;
+        check_proj("indexer q_proj", &w.q_proj, s.n_head * s.dim, s.n_embd)?;
+        check_proj("indexer k_proj", &w.k_proj, s.dim, s.n_embd)?;
         check_len("indexer q_norm", w.q_norm.len(), s.dim)?;
         check_len("indexer k_norm", w.k_norm.len(), s.dim)?;
         let kernels = Kernels::new(gpu);
         let (xq, _) = QuantPair::new(gpu, s.n_embd)?;
         let f32s = |n: usize| ops.buf_zero(n.max(1) as u64 * 4);
         let blocks = s.max_blocks().max(1);
+        let proj = |m: QsaMatrix| -> Proj {
+            let (w, form) = match m {
+                QsaMatrix::Kind { bytes, kind } => (gpu.upload(bytes), ProjForm::Kind(kind)),
+                QsaMatrix::Dense16 { values, bf16 } => (
+                    ops.buf_f32(values),
+                    if bf16 { ProjForm::Bf16 } else { ProjForm::F16 },
+                ),
+            };
+            Proj { w, form }
+        };
         Ok(Self {
             shape,
             sections,
             kernels,
-            q_proj: Proj {
-                w: gpu.upload(w.q_proj),
-                kind: w.q_kind,
-            },
-            k_proj: Proj {
-                w: gpu.upload(w.k_proj),
-                kind: w.k_kind,
-            },
+            q_proj: proj(w.q_proj),
+            k_proj: proj(w.k_proj),
             q_norm: ops.buf_f32(w.q_norm),
             k_norm: ops.buf_f32(w.k_norm),
             xq,
+            xr: f32s(s.n_embd),
             raw: f32s(s.max_ctx * s.dim),
             pooled: f32s(blocks * s.dim),
             scores: f32s(blocks),
@@ -244,6 +301,33 @@ impl QsaDev {
     #[must_use]
     pub fn shape(&self) -> &QsaShape {
         &self.shape
+    }
+
+    /// Appends `y = W x` for one indexer projection: a weight kind through its own activation quantisation, or a
+    /// 16-bit matrix through [`Ops::matvec_dense16`] (which rounds `x` to F16/BF16 first, as the CPU matrix does).
+    fn proj(
+        &self,
+        ops: &Ops,
+        g: &mut Graph,
+        p: &Proj,
+        x: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        rows: usize,
+    ) {
+        let cols = self.shape.n_embd;
+        match p.form {
+            ProjForm::Kind(kind) => {
+                quantise(ops, g, &self.xq, x, &[kind.act()], cols);
+                let (qa, da) = act_in(&self.xq, x, kind.act());
+                g.push(ops.matvec_kind(kind, &p.w, qa, da, y, rows as u32, cols as u32));
+            }
+            ProjForm::Bf16 => {
+                ops.matvec_dense16(g, &p.w, x, &self.xr, y, rows as u32, cols as u32, true);
+            }
+            ProjForm::F16 => {
+                ops.matvec_dense16(g, &p.w, x, &self.xr, y, rows as u32, cols as u32, false);
+            }
+        }
     }
 
     /// Appends one token's indexer work to `g`: the raw key of `input` at cell `pos`, the pooled key when the token
@@ -279,17 +363,7 @@ impl QsaDev {
                 .collect::<Vec<u8>>(),
         );
         // the raw key of this token
-        quantise(ops, g, &self.xq, input, &[self.k_proj.kind.act()], s.n_embd);
-        let (qa, da) = act_in(&self.xq, input, self.k_proj.kind.act());
-        g.push(ops.matvec_kind(
-            self.k_proj.kind,
-            &self.k_proj.w,
-            qa,
-            da,
-            &self.kraw,
-            s.dim as u32,
-            s.n_embd as u32,
-        ));
+        self.proj(ops, g, &self.k_proj, input, &self.kraw, s.dim);
         g.push(ops.copy_pos(&self.kraw, &self.raw, &self.tok, s.dim as u32));
         // a completed block: pool, normalise and rotate it at the block's first position
         if cells.is_multiple_of(s.ratio) {
@@ -327,17 +401,7 @@ impl QsaDev {
             return Ok(None);
         }
         // the query: projection, per-head norm, partial rope at this position with the model's sections
-        quantise(ops, g, &self.xq, input, &[self.q_proj.kind.act()], s.n_embd);
-        let (qa, da) = act_in(&self.xq, input, self.q_proj.kind.act());
-        g.push(ops.matvec_kind(
-            self.q_proj.kind,
-            &self.q_proj.w,
-            qa,
-            da,
-            &self.qraw,
-            (s.n_head * s.dim) as u32,
-            s.n_embd as u32,
-        ));
+        self.proj(ops, g, &self.q_proj, input, &self.qraw, s.n_head * s.dim);
         g.push(ops.rmsnorm(
             &self.qraw,
             &self.q_norm,

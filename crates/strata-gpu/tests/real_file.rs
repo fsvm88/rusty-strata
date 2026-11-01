@@ -28,6 +28,15 @@ use strata_tok::Tokenizer;
 /// stays under the session's 13000 MiB ceiling; at this budget `Split::Auto` picks a smaller K than 36.
 const BUDGET: u64 = 12800 << 20;
 const MIB: u64 = 1 << 20;
+
+/// The device budget of a run: `STRATA_REAL_BUDGET_MIB` when set, else [`BUDGET`]. The test cap is
+/// 6 GB, so a hand run can lower this without changing the test; the default keeps the historical 12800 MiB.
+fn budget() -> u64 {
+    std::env::var("STRATA_REAL_BUDGET_MIB")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map_or(BUDGET, |mib| mib << 20)
+}
 /// KV capacity in cells: the longest sequence is the templated prompt plus its 32 steps, well inside this.
 const KV: usize = 128;
 /// Generated tokens after each raw prompt (S19-R079).
@@ -601,7 +610,7 @@ fn real_qwen3moe_corpus() {
         &gpu,
         &set,
         EngineOptions {
-            budget: BUDGET,
+            budget: budget(),
             kv_capacity: KV,
         },
         Split::Auto,
@@ -622,10 +631,10 @@ fn real_qwen3moe_corpus() {
         loaded_used.saturating_sub(base) / MIB
     );
     assert!(
-        loaded_used.saturating_sub(base) <= BUDGET,
+        loaded_used.saturating_sub(base) <= budget(),
         "card memory after the load rose {} MiB, over the budget of {} MiB",
         loaded_used.saturating_sub(base) / MIB,
-        BUDGET / MIB
+        budget() / MIB
     );
 
     let mut t = Tally {
@@ -756,13 +765,13 @@ fn real_qwen3moe_corpus() {
         "peak card used {} MiB, delta from baseline {} MiB (budget {} MiB)",
         t.peak_used / MIB,
         t.peak_used.saturating_sub(base) / MIB,
-        BUDGET / MIB
+        budget() / MIB
     );
     assert!(
-        t.peak_used.saturating_sub(base) <= BUDGET,
+        t.peak_used.saturating_sub(base) <= budget(),
         "card memory peak rose {} MiB over the baseline, over the budget of {} MiB",
         t.peak_used.saturating_sub(base) / MIB,
-        BUDGET / MIB
+        budget() / MIB
     );
     assert!(
         t.flip_violations.is_empty(),
@@ -787,6 +796,213 @@ fn real_qwen3moe_corpus() {
         t.noise_worst,
         t.noise_worst_at
     );
+}
+
+/// Bit patterns of a logit row (the device paths of S19-R103/R106/R114 are bit-for-bit each other's).
+fn bits(x: &[f32]) -> Vec<u32> {
+    x.iter().map(|v| v.to_bits()).collect()
+}
+
+/// Asserts that two logit rows are bit-identical, printing the norm-wise relative error when they are not.
+fn same_bits(label: &str, got: &[f32], want: &[f32]) {
+    assert_eq!(
+        bits(got),
+        bits(want),
+        "{label}: logits differ (norm-wise rel err {:.3e})",
+        rel_err(got, want)
+    );
+}
+
+// covers S19-R101
+// covers S19-R103
+// covers S19-R106
+// covers S19-R114
+#[test]
+#[ignore = "real file: set STRATA_REAL_QWEN3MOE; run by hand, release, one at a time"]
+fn real_qwen3moe_device_paths() {
+    let test = "real_qwen3moe_device_paths";
+    let Some(path) = real_path(test) else { return };
+    let Some(gpu) = gpu_or_skip(test) else { return };
+    let set = open(&path);
+    let tok = Tokenizer::from_gguf(&set).expect("tokenizer");
+    let bus = gpu.info().device_pci_bus_id.clone();
+    println!("adapter: {} ({:?})", gpu.info().name, gpu.info().backend);
+    let base = vram_used(&bus).expect("vram_used readable before the load");
+    println!("baseline card used: {} MiB", base / MIB);
+    let t0 = Instant::now();
+    let mut hy = HybridEngine::load(
+        &gpu,
+        &set,
+        EngineOptions {
+            budget: budget(),
+            kv_capacity: KV,
+        },
+        Split::Auto,
+    )
+    .expect("hybrid load");
+    let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let k = hy.split_k();
+    let n = hy.layers();
+    let loaded_used = vram_used(&bus).expect("vram_used readable after the load");
+    println!(
+        "device paths: K={k} of {n} layers, plan {} MiB, load {load_ms:.0} ms, card delta {} MiB (budget {} MiB)",
+        hy.device_plan().total() / MIB,
+        loaded_used.saturating_sub(base) / MIB,
+        budget() / MIB
+    );
+    assert!(k > 0, "no layer on the device: nothing to test");
+    assert!(
+        k < n,
+        "the whole model is on the device: the window head is not built (S19-R114)"
+    );
+
+    let ids = tok.encode(RAW[2], true).expect("encode");
+    assert!(ids.len() >= 10, "the prompt is only {} tokens", ids.len());
+    let prompt = &ids[..ids.len().min(12)];
+    // Token ids outside the prompt's text: the suffix only has to be inside the vocabulary.
+    let extra = [100u32, 200];
+
+    // 1. the token-by-token reference, its slot file, then two suffix tokens
+    hy.reset();
+    let mut rows = Vec::with_capacity(prompt.len());
+    let mut stream_prefix_ms = 0f64;
+    let t0 = Instant::now();
+    for (i, &t) in prompt.iter().enumerate() {
+        rows.push(hy.step_logits(&gpu, t).expect("stream").1);
+        if i + 2 == prompt.len() {
+            stream_prefix_ms = t0.elapsed().as_secs_f64() * 1e3;
+        }
+    }
+    let stream_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let last = rows.last().expect("a prompt").clone();
+    let saved = hy.slot_bytes(&gpu, &last).expect("slot bytes");
+    let mut suffix = Vec::new();
+    for &t in &extra {
+        suffix.push(hy.step_logits(&gpu, t).expect("suffix").1);
+    }
+    println!(
+        "stream: {} tokens one by one in {stream_ms:.0} ms ({:.2} tok/s); slot {} KiB",
+        prompt.len(),
+        prompt.len() as f64 / (stream_ms / 1e3),
+        saved.len() / 1024
+    );
+
+    // 2. the slot file: a reset engine restores it and the suffix is bit-for-bit the live engine's
+    hy.reset();
+    let (ids_back, stored) = hy.load_slot(&gpu, &saved).expect("load slot");
+    assert_eq!(ids_back, prompt, "restored ids");
+    same_bits("slot stored logits", &stored, &last);
+    assert_eq!(hy.positions(), prompt.len(), "restored position");
+    assert_eq!(hy.history(), prompt, "restored history");
+    let mut back_suffix = Vec::new();
+    for &t in &extra {
+        back_suffix.push(hy.step_logits(&gpu, t).expect("reloaded suffix").1);
+    }
+    for (i, (got, want)) in back_suffix.iter().zip(&suffix).enumerate() {
+        same_bits(&format!("reloaded suffix {i}"), got, want);
+    }
+    println!(
+        "slot: {} tokens restored, {} suffix tokens bit-equal",
+        prompt.len(),
+        extra.len()
+    );
+
+    // 3. tiled prefill: chunks of 5 over the prompt minus its last token (5 + 5 + 1: one staged remainder), then
+    // the last token for the logits. The state must equal the streamed one bit for bit, slot file included.
+    hy.reset();
+    hy.build_chunk(&gpu, 5).expect("chunk graph");
+    assert_eq!(hy.chunk_capacity(), Some(5), "chunk capacity");
+    let t0 = Instant::now();
+    hy.prefill_prefix(&gpu, &prompt[..prompt.len() - 1])
+        .expect("tiled prefill");
+    let chunked_ms = t0.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(hy.positions(), prompt.len() - 1, "the chunk advanced");
+    assert_eq!(
+        hy.history(),
+        &prompt[..prompt.len() - 1],
+        "the chunk is in the history"
+    );
+    let chunk_last = hy
+        .step_logits(&gpu, prompt[prompt.len() - 1])
+        .expect("last token")
+        .1;
+    same_bits("tiled prefill", &chunk_last, &last);
+    let chunk_slot = hy.slot_bytes(&gpu, &chunk_last).expect("chunked slot");
+    assert_eq!(chunk_slot, saved, "the tiled and streamed sessions differ");
+    println!(
+        "tiled prefill: {} tokens in {chunked_ms:.0} ms ({:.2} tok/s) against {} streamed tokens in {stream_prefix_ms:.0} ms ({:.2} tok/s), t=5; logits and slot bit-equal",
+        prompt.len() - 1,
+        (prompt.len() - 1) as f64 / (chunked_ms / 1e3),
+        prompt.len() - 1,
+        (prompt.len() - 1) as f64 / (stream_prefix_ms / 1e3)
+    );
+
+    // 4. the verify window: every row bit-for-bit the per-token path's, the same state and slot file
+    hy.reset();
+    let t0 = Instant::now();
+    let got = hy.window_logits(&gpu, prompt).expect("window");
+    let window_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let v = rows[0].len();
+    assert_eq!(got.len(), prompt.len() * v, "one row per token");
+    for (i, want) in rows.iter().enumerate() {
+        same_bits(&format!("window row {i}"), &got[i * v..(i + 1) * v], want);
+    }
+    assert_eq!(hy.positions(), prompt.len(), "window position");
+    assert_eq!(hy.history(), prompt, "window history");
+    let window_slot = hy
+        .slot_bytes(&gpu, &got[got.len() - v..])
+        .expect("window slot");
+    assert_eq!(
+        window_slot, saved,
+        "the window and streamed sessions differ"
+    );
+    println!(
+        "window: {} rows bit-equal in {window_ms:.0} ms ({:.2} tok/s)",
+        prompt.len(),
+        prompt.len() as f64 / (window_ms / 1e3)
+    );
+
+    // 5. prefix reuse: a full feed, a rollback into the middle of the prompt, then the rest again
+    hy.reset();
+    for &t in prompt {
+        hy.step_logits(&gpu, t).expect("full feed");
+    }
+    let keep = 5;
+    hy.truncate_to(keep).expect("truncate");
+    assert_eq!(hy.positions(), keep, "truncated position");
+    assert_eq!(hy.history(), &prompt[..keep], "truncated history");
+    let t0 = Instant::now();
+    let mut reused = Vec::new();
+    for &t in &prompt[keep..] {
+        reused.push(hy.step_logits(&gpu, t).expect("reused").1);
+    }
+    let reuse_ms = t0.elapsed().as_secs_f64() * 1e3;
+    for (i, (got, want)) in reused.iter().zip(&rows[keep..]).enumerate() {
+        same_bits(&format!("reused row {i}"), got, want);
+    }
+    let reuse_slot = hy
+        .slot_bytes(&gpu, reused.last().expect("a suffix"))
+        .expect("reuse slot");
+    assert_eq!(reuse_slot, saved, "the reused and streamed sessions differ");
+    println!(
+        "prefix reuse: rolled back to {keep} cells, {} tokens refed bit-equal in {reuse_ms:.0} ms",
+        prompt.len() - keep
+    );
+
+    let peak = vram_used(&bus).expect("vram_used readable at the end");
+    println!(
+        "device paths done: K={k}, peak card delta {} MiB (budget {} MiB)",
+        peak.saturating_sub(base) / MIB,
+        budget() / MIB
+    );
+    assert!(
+        peak.saturating_sub(base) <= budget(),
+        "card memory rose {} MiB over the budget of {} MiB",
+        peak.saturating_sub(base) / MIB,
+        budget() / MIB
+    );
+    drop(hy);
+    wait_released(&bus, base);
 }
 
 /// The decode timing protocol (S19-R080): one row per configuration.
@@ -886,7 +1102,7 @@ fn device_row(label: &str, set: &GgufSet, prompt: &[u32], split: Split) -> Optio
         &gpu,
         set,
         EngineOptions {
-            budget: BUDGET,
+            budget: budget(),
             kv_capacity: KV,
         },
         split,
@@ -897,7 +1113,7 @@ fn device_row(label: &str, set: &GgufSet, prompt: &[u32], split: Split) -> Optio
     let plan_mib = hy.device_plan().total() / MIB;
     let loaded_used = vram_used(&bus).expect("vram_used readable");
     assert!(
-        loaded_used.saturating_sub(base) <= BUDGET,
+        loaded_used.saturating_sub(base) <= budget(),
         "{label}: card memory after the load rose {} MiB, over the budget",
         loaded_used.saturating_sub(base) / MIB
     );
@@ -948,7 +1164,17 @@ fn bench_qwen3moe_decode() {
 
     let mut rows = Vec::new();
     rows.push(device_row("auto", &set, prompt, Split::Auto).expect("device"));
+    let spec = Spec::from_set(&set).expect("spec");
+    let budget_bytes = budget();
     for k in [24usize, 12, 0] {
+        if k > 0 && spec.plan_prefix(KV, k).total() > budget_bytes {
+            println!(
+                "skip K={k}: plan {} MiB is over the {} MiB budget",
+                spec.plan_prefix(KV, k).total() / MIB,
+                budget_bytes / MIB
+            );
+            continue;
+        }
         rows.push(
             device_row(&format!("layers {k}"), &set, prompt, Split::Layers(k)).expect("device"),
         );

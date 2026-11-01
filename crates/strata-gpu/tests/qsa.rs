@@ -11,7 +11,8 @@ use strata_engine::qsa::{IndexCache, IndexHp, IndexWeights, RopeCfg};
 use strata_engine::rope::RopeScaling;
 use strata_gguf::GgmlType;
 use strata_gpu::{
-    AttnBuffers, AttnDims, Graph, Ops, QsaDev, QsaSelect, QsaShape, QsaWeights, WeightKind,
+    AttnBuffers, AttnDims, Graph, Ops, QsaDev, QsaMatrix, QsaSelect, QsaShape, QsaWeights,
+    WeightKind,
 };
 
 /// Two blocks whose scores are closer than this may swap in a selection without calling the device wrong (the block
@@ -63,10 +64,14 @@ fn the_device_indexer_pools_and_ranks_like_the_cpu() {
         shape,
         sections,
         &QsaWeights {
-            q_proj: &q_bytes,
-            q_kind: WeightKind::F32,
-            k_proj: &k_bytes,
-            k_kind: WeightKind::F32,
+            q_proj: QsaMatrix::Kind {
+                bytes: &q_bytes,
+                kind: WeightKind::F32,
+            },
+            k_proj: QsaMatrix::Kind {
+                bytes: &k_bytes,
+                kind: WeightKind::F32,
+            },
             q_norm: &q_norm,
             k_norm: &k_norm,
         },
@@ -218,6 +223,120 @@ fn the_device_indexer_pools_and_ranks_like_the_cpu() {
     );
     assert!(worst_q < 1e-5, "query rel err {worst_q:.2e}");
     assert!(worst_scores < 1e-4, "scores rel err {worst_scores:.2e}");
+}
+
+/// F16 or BF16 weight rows, as the file stores them.
+fn half_rows(rng: &mut Rng, rows: usize, cols: usize, bf16: bool) -> Vec<u8> {
+    unit_vec(rng, rows * cols)
+        .iter()
+        .flat_map(|&v| {
+            if bf16 {
+                strata_gguf::f32_to_bf16(v)
+            } else {
+                strata_gguf::f32_to_f16(v)
+            }
+            .to_le_bytes()
+        })
+        .collect()
+}
+
+// covers S19-R113
+#[test]
+fn the_device_indexer_rounds_16_bit_projections_like_the_cpu() {
+    let name = "the_device_indexer_rounds_16_bit_projections_like_the_cpu";
+    let Some(gpu) = gpu_or_skip(name) else {
+        return;
+    };
+    let ops = Ops::new(&gpu);
+    let mut rng = Rng::new(9971);
+    let shape = QsaShape {
+        n_embd: 64,
+        n_head: 4,
+        dim: 64,
+        top_k: 4,
+        ratio: 4,
+        n_rot: 64,
+        eps: 1e-6,
+        max_ctx: 40,
+        rope_base: 10_000.0,
+    };
+    let hp = IndexHp {
+        n_head: shape.n_head,
+        dim: shape.dim,
+        top_k: shape.top_k,
+        ratio: shape.ratio,
+    };
+    let rope = RopeCfg {
+        n_rot: shape.n_rot,
+        scaling: RopeScaling::unscaled(shape.rope_base),
+        eps: shape.eps,
+    };
+    for bf16 in [true, false] {
+        let ty = if bf16 { GgmlType::Bf16 } else { GgmlType::F16 };
+        let q_bytes = half_rows(&mut rng, shape.n_head * shape.dim, shape.n_embd, bf16);
+        let k_bytes = half_rows(&mut rng, shape.dim, shape.n_embd, bf16);
+        let q_norm = gains(&mut rng, shape.dim);
+        let k_norm = gains(&mut rng, shape.dim);
+        let mut q_vals = vec![0f32; shape.n_head * shape.dim * shape.n_embd];
+        let mut k_vals = vec![0f32; shape.dim * shape.n_embd];
+        strata_gguf::dequantize_row(ty, &q_bytes, &mut q_vals).expect("q values");
+        strata_gguf::dequantize_row(ty, &k_bytes, &mut k_vals).expect("k values");
+        let dev = QsaDev::new(
+            &ops,
+            shape,
+            None,
+            &QsaWeights {
+                q_proj: QsaMatrix::Dense16 {
+                    values: &q_vals,
+                    bf16,
+                },
+                k_proj: QsaMatrix::Dense16 {
+                    values: &k_vals,
+                    bf16,
+                },
+                q_norm: &q_norm,
+                k_norm: &k_norm,
+            },
+        )
+        .expect("indexer");
+        let w = IndexWeights {
+            q_proj: Matrix::new(&q_bytes, ty, shape.n_head * shape.dim, shape.n_embd).expect("q"),
+            k_proj: Matrix::new(&k_bytes, ty, shape.dim, shape.n_embd).expect("k"),
+            q_norm: q_norm.clone(),
+            k_norm: k_norm.clone(),
+        };
+        let mut cache = IndexCache::default();
+        let (mut worst_raw, mut worst_q) = (0f64, 0f64);
+        let mut sparse = 0usize;
+        for pos in 0..shape.max_ctx {
+            let cur = unit_vec(&mut rng, shape.n_embd);
+            let input = ops.buf_f32(&cur);
+            let mut g = Graph::new();
+            let sel = dev.push(&ops, &mut g, &input, pos).expect("push");
+            g.execute(&gpu, None).expect("execute");
+            cache.append(&w, &hp, &rope, &cur);
+            let mut cpu_q = Vec::new();
+            let cpu_sel = cache.select_with(&w, &hp, &rope, &cur, pos, None, &mut |trace, data| {
+                if trace == "indexer_q" {
+                    cpu_q = data.to_vec();
+                }
+            });
+            assert_eq!(sel.is_some(), cpu_sel.is_some(), "{ty:?} pos {pos}");
+            let raw = dev.raw_host(&ops, pos + 1).expect("raw");
+            worst_raw = worst_raw.max(rel_err(&raw, &cache.raw));
+            if sel.is_some() {
+                sparse += 1;
+                let qn = dev.query_host(&ops).expect("query");
+                worst_q = worst_q.max(rel_err(&qn, &cpu_q));
+            }
+        }
+        eprintln!(
+            "{ty:?} indexer: worst raw {worst_raw:.2e}, query {worst_q:.2e}, {sparse} sparse tokens"
+        );
+        assert!(worst_raw < 1e-5, "{ty:?} raw keys rel err {worst_raw:.2e}");
+        assert!(worst_q < 1e-5, "{ty:?} query rel err {worst_q:.2e}");
+        assert!(sparse > 0, "{ty:?}: the context never outgrew the budget");
+    }
 }
 
 // covers S19-R112

@@ -30,7 +30,7 @@ use crate::moe_block::{
 };
 use crate::ops::Ops;
 use crate::ple::{PleBlock, PleForm, PleShape, PleWeights};
-use crate::qsa::QsaWeights;
+use crate::qsa::{QsaMatrix, QsaWeights};
 
 /// Why a layer cannot be loaded onto the device.
 #[derive(Debug)]
@@ -404,6 +404,40 @@ pub(crate) fn matrix<'a>(
     })
 }
 
+/// One indexer projection as the device takes it (S19-R113): a kind with a device kernel keeps its file bytes, F32 is
+/// accepted as [`WeightKind::F32`], and F16/BF16 are dequantised exactly to f32 here (`dense` receives the values), the
+/// form the device multiplies with [`crate::ops::Ops::matvec_dense16`].
+fn indexer_matrix<'a>(
+    set: &'a GgufSet,
+    name: &str,
+    cols: usize,
+    rows: usize,
+    dense: &'a mut Vec<f32>,
+) -> Result<QsaMatrix<'a>, Layer4Error> {
+    check_dims(set, name, &[cols as u64, rows as u64])?;
+    let (ty, bytes) = raw(set, name)?;
+    match ty {
+        GgmlType::Bf16 | GgmlType::F16 => {
+            let n = rows * cols;
+            *dense = vec![0f32; n];
+            dequantize_row(ty, bytes, dense)
+                .map_err(|e| Layer4Error::Format(format!("{name}: {e}")))?;
+            Ok(QsaMatrix::Dense16 {
+                values: dense,
+                bf16: ty == GgmlType::Bf16,
+            })
+        }
+        GgmlType::F32 => Ok(QsaMatrix::Kind {
+            bytes,
+            kind: WeightKind::F32,
+        }),
+        other => Ok(QsaMatrix::Kind {
+            bytes,
+            kind: kind_of(name, other)?,
+        }),
+    }
+}
+
 /// Whether the tensors are BF16 (`true`) or F16 (`false`): the device's dense matvec takes only these, and one rounding
 /// for all of them (a block's projections round their inputs to the same type). F32 is refused.
 pub(crate) fn half_kind(set: &GgufSet, names: &[&str]) -> Result<bool, Layer4Error> {
@@ -609,23 +643,35 @@ pub(crate) fn load_attn(
         + 4 * (q_norm.len() + k_norm.len()) as u64;
     // the QSA indexer (S19-R110) when the layer's shape has one: its projections and gains
     let mut index_norms = (Vec::new(), Vec::new());
+    let mut index_dense = (Vec::new(), Vec::new());
     let mut index_proj = None;
     if let Some(ix) = shape.indexer {
-        let iq = matrix(set, &t("indexer.q_proj.weight"), e, ix.n_head * ix.dim)?;
-        let ik = matrix(set, &t("indexer.k_proj.weight"), e, ix.dim)?;
+        let iq = indexer_matrix(
+            set,
+            &t("indexer.q_proj.weight"),
+            e,
+            ix.n_head * ix.dim,
+            &mut index_dense.0,
+        )?;
+        let ik = indexer_matrix(
+            set,
+            &t("indexer.k_proj.weight"),
+            e,
+            ix.dim,
+            &mut index_dense.1,
+        )?;
         index_norms = (
             f32_of(set, &t("indexer.q_norm.weight"), ix.dim)?,
             f32_of(set, &t("indexer.k_norm.weight"), ix.dim)?,
         );
-        wb += (iq.bytes.len() + ik.bytes.len()) as u64
+        wb += iq.device_bytes()
+            + ik.device_bytes()
             + 4 * (index_norms.0.len() + index_norms.1.len()) as u64;
         index_proj = Some((iq, ik));
     }
     let indexer = index_proj.map(|(iq, ik)| QsaWeights {
-        q_proj: iq.bytes,
-        q_kind: iq.kind,
-        k_proj: ik.bytes,
-        k_kind: ik.kind,
+        q_proj: iq,
+        k_proj: ik,
         q_norm: &index_norms.0,
         k_norm: &index_norms.1,
     });

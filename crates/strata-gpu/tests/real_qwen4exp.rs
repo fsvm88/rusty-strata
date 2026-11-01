@@ -16,12 +16,23 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::{gpu_or_skip, rel_err};
+use strata_engine::model::LayerState;
 use strata_engine::model4::{Qwen4Exp, SeqState4};
+use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 use strata_gpu::{EngineOptions, Hybrid4Engine, Split};
 
 /// The device budget of every load in this file (S19-R096): 12800 MiB, the same as the qwen3moe run (S19-R082).
 const BUDGET: u64 = 12800 << 20;
+
+/// The device budget of a run: `STRATA_REAL_BUDGET_MIB` when set, else [`BUDGET`]. The test cap is
+/// 6 GB, so a hand run can lower this without changing the test; the default keeps the historical 12800 MiB.
+fn budget() -> u64 {
+    std::env::var("STRATA_REAL_BUDGET_MIB")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map_or(BUDGET, |mib| mib << 20)
+}
 /// The reserve `Split::Auto` keeps free on the card (the engine's default, S19-R063, D11).
 const RESERVE: u64 = 700 << 20;
 const MIB: u64 = 1 << 20;
@@ -265,7 +276,7 @@ fn real_qwen4exp_parity() {
         &gpu,
         &set,
         EngineOptions {
-            budget: BUDGET,
+            budget: budget(),
             kv_capacity: kv,
         },
         Split::Auto,
@@ -293,10 +304,10 @@ fn real_qwen4exp_parity() {
         "the parity run needs a device prefix: K is 0 under the budget"
     );
     assert!(
-        delta <= BUDGET,
+        delta <= budget(),
         "card memory after the load rose {} MiB, over the budget of {} MiB",
         delta / MIB,
-        BUDGET / MIB
+        budget() / MIB
     );
     let mut peak = Peak {
         bus: bus.clone(),
@@ -364,7 +375,7 @@ fn real_qwen4exp_parity() {
         "VRAM: K={k}, plan {plan_mib} MiB, measured delta after load {} MiB, peak delta over the run {} MiB (budget {} MiB)",
         delta / MIB,
         delta_peak / MIB,
-        BUDGET / MIB
+        budget() / MIB
     );
 
     drop(hy);
@@ -377,10 +388,10 @@ fn real_qwen4exp_parity() {
         violations.join("\n")
     );
     assert!(
-        delta_peak <= BUDGET,
+        delta_peak <= budget(),
         "peak card memory over the run rose {} MiB, over the budget of {} MiB",
         delta_peak / MIB,
-        BUDGET / MIB
+        budget() / MIB
     );
     // S19-R083 (c) in the form of the qwen3moe run: the device's worst error against the CPU's own noise floor.
     assert!(
@@ -391,7 +402,244 @@ fn real_qwen4exp_parity() {
     );
 }
 
-/// The decode timing protocol (S19-R096): one row per configuration.
+/// Bit patterns of a logit row (the device's own save/reload path must be bit-for-bit, S19-R104).
+fn bits(x: &[f32]) -> Vec<u32> {
+    x.iter().map(|v| v.to_bits()).collect()
+}
+
+/// Tests of the sparse (QSA) and slot paths on the real pack (S19-R104/R110/R112), past the dense budget.
+///
+/// The Swift pack's `indexer.top_k` is 2048 and its widest compress ratio 4, so the dense-equivalent length is 2051
+/// cells: the run feeds 2052 prefix tokens (one cell past it), then two suffix tokens, on the CPU engine and on the
+/// hybrid engine. The device slot (its conv, recurrent, KV, PLE and indexer state) is saved after the prefix, restored
+/// into the same engine, and the suffix is bit-for-bit the live suffix. The slot after the whole run is bound to the
+/// CPU model and its indexer keys are compared with the CPU state's (the real-file check of the BF16 indexer
+/// projections). Parity with the CPU engine is reported, not asserted at the device's usual tight bound: this pack
+/// amplifies a 1e-6 nudge to 3.6e-1 at 10 tokens, and this run is 2054 tokens long; the honest reference is the CPU's
+/// local noise floor at the same context, sampled here for the first suffix token.
+// covers S19-R104
+// covers S19-R110
+// covers S19-R112
+#[test]
+#[ignore = "real file: set STRATA_REAL_QWEN4EXP; run by hand, release, one at a time (about 30 min)"]
+fn real_qwen4exp_sparse() {
+    let test = "real_qwen4exp_sparse";
+    let Some(path) = real_path(test) else { return };
+    let Some(gpu) = gpu_or_skip(test) else { return };
+    let set = open(&path);
+    let bus = gpu.info().device_pci_bus_id.clone();
+    println!("adapter: {} ({:?})", gpu.info().name, gpu.info().backend);
+
+    let cpu = Qwen4Exp::load(&set).expect("cpu engine");
+    let (_, dim, top_k) = cpu.hp.index.expect("the pack's indexer");
+    let n_layer = cpu.hp.n_layer;
+    let ratios = cpu.hp.ratios.clone();
+    let max_ratio = ratios.iter().copied().max().unwrap_or(0);
+    assert!(max_ratio > 0, "no sparse layer in the pack");
+    assert_eq!(
+        cpu.hp.dense_limit,
+        usize::MAX,
+        "the CPU must run past the dense budget"
+    );
+    let width = top_k + max_ratio - 1;
+    let n_prefix = width + 1;
+    let suffix = [7777u32, 8888];
+    let tokens: Vec<u32> = (0..n_prefix).map(|i| 1000 + (i % 13) as u32).collect();
+    println!(
+        "model: qwen4exp, {} layers, indexer dim {dim} top_k {top_k}, widest ratio {max_ratio}, dense budget {width} cells; run {} + {} tokens",
+        n_layer,
+        n_prefix,
+        suffix.len()
+    );
+
+    // The CPU reference: the prefix, the two suffix feeds, and the local noise floor at the sparse context.
+    let t0 = Instant::now();
+    let mut st = cpu.new_state();
+    for &t in &tokens {
+        cpu.forward(&mut st, t, None).expect("cpu prefix");
+    }
+    let prefix_state = st.clone();
+    let mut want = Vec::with_capacity(suffix.len());
+    for &t in &suffix {
+        want.push(cpu.forward(&mut st, t, None).expect("cpu suffix"));
+    }
+    let cpu_secs = t0.elapsed().as_secs_f64();
+    let mut rng = Lcg(0x5EED_1130);
+    let mut nudged = prefix_state.clone();
+    let n = cpu_chain(&cpu, &mut nudged, suffix[0], Some((&mut rng, NOISE_EPS)));
+    let noise = rel_err(&n, &want[0]);
+    let mut clean = prefix_state.clone();
+    let c = cpu_chain(&cpu, &mut clean, suffix[0], None);
+    let chain_err = rel_err(&c, &want[0]);
+    println!(
+        "CPU: {n_prefix} prefix tokens in {cpu_secs:.0} s ({:.2} tok/s); local noise floor (eps {NOISE_EPS:.0e}) {noise:.3e}; chain vs forward {chain_err:.3e}",
+        n_prefix as f64 / cpu_secs
+    );
+    drop(cpu);
+
+    // The hybrid engine, its prefix and suffix, and the slot round trip.
+    let base = vram_used(&bus).expect("vram_used readable before the load");
+    let kv = n_prefix + suffix.len() + 8;
+    let t0 = Instant::now();
+    let mut hy = Hybrid4Engine::load_with(
+        &gpu,
+        &set,
+        EngineOptions {
+            budget: budget(),
+            kv_capacity: kv,
+        },
+        Split::Auto,
+        &gpu,
+        RESERVE,
+    )
+    .expect("hybrid load");
+    let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let k = hy.split_k();
+    let plan_mib = hy.device_plan().total() / MIB;
+    let loaded_used = vram_used(&bus).expect("vram_used readable after the load");
+    println!(
+        "device: K={k} of {} layers, plan {plan_mib} MiB, load {load_ms:.0} ms, card delta {} MiB (budget {} MiB)",
+        n_layer,
+        loaded_used.saturating_sub(base) / MIB,
+        budget() / MIB
+    );
+    assert!(k > 0, "no layer on the device: nothing to test");
+    let sparse_on_device = ratios[..k].iter().any(|&r| r > 0);
+    assert!(
+        sparse_on_device,
+        "no sparse layer is on the device: K={k} is too small"
+    );
+
+    let t0 = Instant::now();
+    let mut last_prefix = Vec::new();
+    for (i, &t) in tokens.iter().enumerate() {
+        let (_, logits) = hy.step_logits(t).expect("device prefix");
+        if i + 1 == tokens.len() {
+            last_prefix = logits;
+        }
+    }
+    let dev_prefix_secs = t0.elapsed().as_secs_f64();
+    println!(
+        "device: {n_prefix} prefix tokens ({} of them sparse) in {dev_prefix_secs:.0} s ({:.2} tok/s)",
+        n_prefix.saturating_sub(width),
+        n_prefix as f64 / dev_prefix_secs
+    );
+    let slot_prefix = hy.slot_bytes(&last_prefix).expect("prefix slot");
+    assert!(
+        last_prefix.iter().all(|v| v.is_finite()),
+        "non-finite device logits"
+    );
+
+    let mut live_suffix = Vec::new();
+    for &t in &suffix {
+        live_suffix.push(hy.step_logits(t).expect("device suffix").1);
+    }
+    let slot_end = hy
+        .slot_bytes(live_suffix.last().expect("a suffix"))
+        .expect("end slot");
+
+    hy.reset();
+    let (ids_back, stored) = hy.load_slot(&slot_prefix).expect("load the prefix slot");
+    assert_eq!(ids_back, tokens, "restored ids");
+    assert_eq!(bits(&stored), bits(&last_prefix), "restored logits");
+    assert_eq!(hy.positions(), n_prefix, "restored position");
+    let mut restored = Vec::new();
+    for &t in &suffix {
+        restored.push(hy.step_logits(t).expect("restored suffix").1);
+    }
+    for (i, (got, want)) in restored.iter().zip(&live_suffix).enumerate() {
+        assert_eq!(
+            bits(got),
+            bits(want),
+            "restored suffix {i} differs from the live one"
+        );
+    }
+    assert_eq!(
+        hy.slot_bytes(restored.last().expect("a suffix"))
+            .expect("resave"),
+        slot_end,
+        "the resave after a restore differs"
+    );
+    println!(
+        "slot: {n_prefix} tokens (past the {width}-cell budget) restored and {} suffix tokens bit-equal; {n_prefix}-token slot {} KiB",
+        suffix.len(),
+        slot_prefix.len() / 1024
+    );
+
+    // The CPU comparison (reported; see the test's comment on the pack's chaos).
+    let agree = live_suffix
+        .iter()
+        .zip(&want)
+        .filter(|(got, want)| greedy(got) == greedy(want))
+        .count();
+    let mut worst = (0f64, 0usize);
+    for (i, (got, want)) in live_suffix.iter().zip(&want).enumerate() {
+        let rel = rel_err(got, want);
+        if rel > worst.0 {
+            worst = (rel, i);
+        }
+    }
+    println!(
+        "sparse parity: {} suffix tokens, argmax agree {agree}; worst rel err {:.3e} at suffix {}; CPU local noise floor {noise:.3e}",
+        suffix.len(),
+        worst.0,
+        worst.1
+    );
+
+    let peak = vram_used(&bus).expect("vram_used readable at the end");
+    println!(
+        "VRAM: K={k}, plan {plan_mib} MiB, peak delta over the run {} MiB (budget {} MiB)",
+        peak.saturating_sub(base) / MIB,
+        budget() / MIB
+    );
+    assert!(
+        peak.saturating_sub(base) <= budget(),
+        "card memory rose {} MiB over the budget of {} MiB",
+        peak.saturating_sub(base) / MIB,
+        budget() / MIB
+    );
+    drop(hy);
+    wait_released(&bus, base);
+
+    // The saved session, bound to the CPU model: its indexer keys against the CPU's own, first cells and whole run.
+    let cpu = Qwen4Exp::load(&set).expect("cpu engine again");
+    let back = Slot::decode(&slot_end, &set.model_id().to_string())
+        .expect("decode the slot")
+        .into_qwen4(&cpu)
+        .expect("bind the slot to the CPU model");
+    assert_eq!(
+        back.pos as usize,
+        n_prefix + suffix.len(),
+        "the slot's position"
+    );
+    let first_cells = 16usize;
+    let first_blocks = 2usize;
+    let (mut raw_first, mut raw_all, mut pooled_first, mut pooled_all) = (0f64, 0f64, 0f64, 0f64);
+    let mut sparse_layers = 0usize;
+    for il in 0..cpu.hp.n_layer {
+        let (LayerState::Attn(a), LayerState::Attn(b)) = (&st.layers[il], &back.layers[il]) else {
+            continue;
+        };
+        if a.index.dim == 0 {
+            continue;
+        }
+        sparse_layers += 1;
+        let raw_n = (first_cells * dim).min(a.index.raw.len());
+        raw_first = raw_first.max(rel_err(&b.index.raw[..raw_n], &a.index.raw[..raw_n]));
+        raw_all = raw_all.max(rel_err(&b.index.raw, &a.index.raw));
+        let pooled_n = (first_blocks * dim).min(a.index.pooled.len());
+        pooled_first = pooled_first.max(rel_err(
+            &b.index.pooled[..pooled_n],
+            &a.index.pooled[..pooled_n],
+        ));
+        pooled_all = pooled_all.max(rel_err(&b.index.pooled, &a.index.pooled));
+    }
+    println!(
+        "indexer caches against the CPU state: {sparse_layers} sparse layers; raw keys first {first_cells} cells {raw_first:.2e}, all cells {raw_all:.2e}; pooled keys first {first_blocks} blocks {pooled_first:.2e}, all blocks {pooled_all:.2e}"
+    );
+}
+
+/// The Decode timing protocol (S19-R096): one row per configuration.
 struct Row {
     label: String,
     k: String,
@@ -483,7 +731,7 @@ fn hybrid_row(label: &str, set: &GgufSet, prompt: &[u32], kv: usize, split: Spli
         &gpu,
         set,
         EngineOptions {
-            budget: BUDGET,
+            budget: budget(),
             kv_capacity: kv,
         },
         split,
@@ -496,7 +744,7 @@ fn hybrid_row(label: &str, set: &GgufSet, prompt: &[u32], kv: usize, split: Spli
     let plan_mib = hy.device_plan().total() / MIB;
     let loaded_used = vram_used(&bus).expect("vram_used readable");
     assert!(
-        loaded_used.saturating_sub(base) <= BUDGET,
+        loaded_used.saturating_sub(base) <= budget(),
         "{label}: card memory after the load rose {} MiB, over the budget",
         loaded_used.saturating_sub(base) / MIB
     );
