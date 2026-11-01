@@ -8,11 +8,12 @@ use strata_engine::moe::{ExpertSet, MoeWeights};
 use strata_gguf::{GgmlType, f32_to_bf16, f32_to_f16};
 
 /// Every type in S01's block-format table.
-pub const ALL_TYPES: [GgmlType; 15] = [
+pub const ALL_TYPES: [GgmlType; 16] = [
     GgmlType::F32,
     GgmlType::F16,
     GgmlType::Bf16,
     GgmlType::Q8_0,
+    GgmlType::Q2K,
     GgmlType::Q4K,
     GgmlType::Q5K,
     GgmlType::Q6K,
@@ -59,6 +60,7 @@ fn scale_offsets(ty: GgmlType) -> &'static [usize] {
     match ty {
         GgmlType::Q6K => &[208],
         GgmlType::Q4K | GgmlType::Q5K => &[0, 2],
+        GgmlType::Q2K => &[80, 82],
         _ => &[0],
     }
 }

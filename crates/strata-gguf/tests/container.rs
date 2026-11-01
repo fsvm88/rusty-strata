@@ -135,6 +135,26 @@ fn tensors_dims_alignment_and_sizes() {
     }
 }
 
+// covers S01-R026
+#[test]
+fn a_q2_k_tensor_parses_and_is_located_in_a_file() {
+    // type id 10 in a file: accepted by the loader, rows of 84-byte blocks of 256 values
+    let data: Vec<u8> = (0..3 * 3 * 84).map(|i| (i % 253) as u8).collect();
+    let t = T {
+        name: "blk.0.ffn_down.weight",
+        dims: vec![768, 3],
+        ty: 10,
+        data: data.clone(),
+    };
+    let g = GgufFile::from_bytes(write(3, &[], &[t], 32)).unwrap();
+    let info = g.tensor("blk.0.ffn_down.weight").unwrap();
+    assert_eq!(info.ty, GgmlType::Q2K);
+    assert_eq!((info.ty.id(), info.ty.name()), (10, "Q2_K"));
+    assert_eq!(info.row_bytes().unwrap(), 3 * 84);
+    assert_eq!(info.n_bytes().unwrap(), 9 * 84);
+    assert_eq!(g.tensor_data(info).unwrap(), &data[..]);
+}
+
 // covers S01-R005
 #[test]
 fn expert_tensor_slices_by_expert() {

@@ -43,8 +43,9 @@ pub enum EmbedKind {
 }
 
 impl EmbedKind {
-    /// The kind a table of GGML type `ty` gathers as, or `None` when the device has no gather for it (no type
-    /// [`strata_gguf::dequant::dequantize_row`] handles is left without one).
+    /// The kind a table of GGML type `ty` gathers as, or `None` when the device has no gather for it: every type
+    /// [`strata_gguf::dequant::dequantize_row`] handles has one, except Q2_K, which the CPU reads (S01-R026) and the
+    /// device does not.
     #[must_use]
     pub fn from_ggml(ty: strata_gguf::GgmlType) -> Option<Self> {
         use strata_gguf::GgmlType;
@@ -64,6 +65,7 @@ impl EmbedKind {
             GgmlType::Q4K => Some(Self::Q4K),
             GgmlType::Q5K => Some(Self::Q5K),
             GgmlType::Q6K => Some(Self::Q6K),
+            GgmlType::Q2K => None,
         }
     }
 

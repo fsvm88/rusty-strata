@@ -108,15 +108,69 @@ fn iq1_m() {
 fn q4_k() {
     check("q4_K.bin");
 }
+
 // covers S01-R022
 #[test]
 fn q5_k() {
     check("q5_K.bin");
 }
+
 // covers S01-R023
 #[test]
 fn iq3_xxs() {
     check("iq3_xxs.bin");
+}
+
+// S01-R026: the Q2_K fixture of `tools/oracle/gen_quant_fixtures.c` (ggml's own `dequantize_row_q2_K` output) is
+// reproduced bit for bit, whole buffer and block by block.
+// covers S01-R026
+#[test]
+fn q2_k() {
+    check("q2_K.bin");
+}
+
+/// A second, independent derivation of S01-R026's formula: the fixture's blocks dequantised value by value in f64 from
+/// the documented layout (`scales:u8[16]`, `qs:u8[64]`, `d` at byte 80, `dmin` at 82), indexing the 16 sub-blocks one
+/// after another instead of the dequantiser's group/shift loop. Tolerance: 1e-6 relative to the sub-block's magnitude,
+/// i.e. f32-vs-f64 rounding of `dl * q - ml` only.
+#[test]
+fn q2_k_matches_an_independent_f64_derivation() {
+    let (ty, be, bb, inp, _) = load("q2_K.bin");
+    assert_eq!((ty, be, bb), (10, 256, 84), "the fixture is Q2_K");
+    let nb = inp.len() / bb;
+    let mut got = vec![0f32; nb * be];
+    dequantize_row(GgmlType::from_id(ty).unwrap(), &inp, &mut got).unwrap();
+    let f16 = |b: &[u8], at: usize| {
+        f64::from(strata_gguf::f16_to_f32(u16::from_le_bytes([
+            b[at],
+            b[at + 1],
+        ])))
+    };
+    let mut worst = (0f64, 0usize);
+    for b in 0..nb {
+        let src = &inp[b * bb..(b + 1) * bb];
+        let (d, dmin) = (f16(src, 80), f16(src, 82));
+        for j in 0..16 {
+            let sc = src[j];
+            let (dl, ml) = (d * f64::from(sc & 0xF), dmin * f64::from(sc >> 4));
+            // sub-block j covers values 16j..16j+16: its 2-bit field is bits 2*((j%8)/2) of the qs byte of its half
+            let (at, shift) = (16 + (j / 8) * 32 + (j % 2) * 16, 2 * ((j % 8) / 2));
+            for l in 0..16 {
+                let want = dl * f64::from((src[at + l] >> shift) & 3) - ml;
+                let got = f64::from(got[b * be + 16 * j + l]);
+                let e = (got - want).abs() / want.abs().max(dl).max(1e-30);
+                if e > worst.0 {
+                    worst = (e, b * be + 16 * j + l);
+                }
+            }
+        }
+    }
+    assert!(
+        worst.0 <= 1e-6,
+        "value {}: worst relative error {:.3e} against the f64 derivation",
+        worst.1,
+        worst.0
+    );
 }
 
 // covers S01-R019

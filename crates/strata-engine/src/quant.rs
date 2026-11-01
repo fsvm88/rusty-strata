@@ -107,7 +107,8 @@ impl ActQuant {
     #[must_use]
     pub fn for_type(ty: GgmlType) -> Self {
         match ty {
-            GgmlType::Q4K
+            GgmlType::Q2K
+            | GgmlType::Q4K
             | GgmlType::Q5K
             | GgmlType::Q6K
             | GgmlType::Iq2Xxs

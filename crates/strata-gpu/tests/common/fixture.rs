@@ -136,6 +136,7 @@ fn payload(r: &mut Rng, ty: GgmlType, n: usize, scale: f32) -> Vec<u8> {
         GgmlType::Q4K => blocks(r, n, 256, 144, 0.0, 0.0002),
         GgmlType::Q5K => blocks(r, n, 256, 176, 0.0, 0.0002),
         GgmlType::Q6K => blocks_q6k(r, n),
+        GgmlType::Q2K => blocks_q2k(r, n),
     }
 }
 
@@ -207,6 +208,23 @@ fn blocks_q6k(r: &mut Rng, n: usize) -> Vec<u8> {
         out.extend((0..192).map(|_| r.next_u64() as u8)); // ql[128] and qh[64]
         out.extend((0..16).map(|_| ((r.next_u64() as i8) >> 2) as u8)); // scales[16], i8 in -32..=31
         out.extend(d.to_le_bytes());
+    }
+    out
+}
+
+/// Random Q2_K blocks (84 bytes, 256 values). Unlike Q4_K/Q5_K the block's super-scales are at its end: `d` at byte 80
+/// and `dmin` at 82, both small as in [`blocks`], so a value is at most `15 * 3 * d`. The device has no Q2_K kernel
+/// (the CPU reads it, S01-R026); this builder exists so a fixture of any type the CPU reads can be written.
+fn blocks_q2k(r: &mut Rng, n: usize) -> Vec<u8> {
+    assert!(
+        n.is_multiple_of(256),
+        "{n} values is not a whole number of 256-value blocks"
+    );
+    let mut out = Vec::with_capacity(n / 256 * 84);
+    for _ in 0..n / 256 {
+        out.extend((0..80).map(|_| r.next_u64() as u8)); // scales[16] and qs[64]
+        out.extend(f32_to_f16(0.001 + 0.0005 * r.unit().abs()).to_le_bytes()); // d
+        out.extend(f32_to_f16(0.0001 + 0.0001 * r.unit().abs()).to_le_bytes()); // dmin
     }
     out
 }

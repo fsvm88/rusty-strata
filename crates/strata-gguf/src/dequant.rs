@@ -72,6 +72,7 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
             GgmlType::Bf16 => y[0] = f32::from_bits(u32::from(rd_u16(b, 0)) << 16),
             GgmlType::Q8_0 => q8_0(b, y),
             GgmlType::Q2_0 => q2_0(b, y),
+            GgmlType::Q2K => q2_k(b, y),
             GgmlType::Q4K => q4_k(b, y),
             GgmlType::Q5K => q5_k(b, y),
             GgmlType::Q6K => q6_k(b, y),
@@ -266,6 +267,29 @@ fn iq1_m(b: &[u8], y: &mut [f32]) {
             let grid = IQ1S_GRID[idx[l]].to_le_bytes();
             for j in 0..8 {
                 y[ib * 32 + l * 8 + j] = dl * (f32::from(grid[j] as i8) + delta[l]);
+            }
+        }
+    }
+}
+
+/// `dequantize_row_q2_K` (upstream `ggml/src/ggml-quants.c`): 16 sub-blocks of 16 values, each with a 4-bit scale
+/// (low nibble of `scales[j]`) and a 4-bit min (high nibble), the 2-bit quants in `qs` and the super-scales at the end
+/// of the block.
+fn q2_k(b: &[u8], y: &mut [f32]) {
+    let (scales, qs) = (&b[0..16], &b[16..80]);
+    let (d, min) = (rd_f16(b, 80), rd_f16(b, 82));
+    let (mut is, mut at) = (0usize, 0usize);
+    for k in 0..2 {
+        let q = &qs[k * 32..][..32];
+        for shift in [0u32, 2, 4, 6] {
+            for half in 0..2 {
+                let sc = scales[is];
+                is += 1;
+                let (dl, ml) = (d * f32::from(sc & 0xF), min * f32::from(sc >> 4));
+                for (l, o) in y[at..][..16].iter_mut().enumerate() {
+                    *o = dl * f32::from((q[half * 16 + l] >> shift) & 3) - ml;
+                }
+                at += 16;
             }
         }
     }

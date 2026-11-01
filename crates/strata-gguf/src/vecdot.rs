@@ -65,7 +65,8 @@ pub fn kvalues_iq4nl() -> &'static [i8; 16] {
 pub fn has_kernel(ty: GgmlType) -> bool {
     matches!(
         ty,
-        GgmlType::Q4K
+        GgmlType::Q2K
+            | GgmlType::Q4K
             | GgmlType::Q5K
             | GgmlType::Q6K
             | GgmlType::Iq2Xxs
@@ -119,6 +120,7 @@ pub fn vec_dot(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<f32> {
 #[must_use]
 pub fn vec_dot_scalar(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<f32> {
     Some(match ty {
+        GgmlType::Q2K => q2_k(row, d, qs),
         GgmlType::Q4K => q4_k(row, d, qs),
         GgmlType::Q5K => q5_k(row, d, qs),
         GgmlType::Q6K => q6_k(row, d, qs),
@@ -190,6 +192,59 @@ fn dot32(q8: &[i8], v: impl Iterator<Item = u8>) -> i32 {
         .zip(v)
         .map(|(&x, y)| i32::from(x) * i32::from(y))
         .sum()
+}
+
+/// Float combination of a Q2_K row. Q2_K stores `d` and `dmin` at the end of its 84-byte block (bytes 80..84), so
+/// [`k_dot_with`] cannot be reused as is; the accumulation order is that function's (per block, `dd * d[i] * isum` into
+/// `sumf` and `dmin * d[i] * summs` into `neg`, one subtraction at the end) instead of the C reference's
+/// `sumf += dall * isum - dmin * summs` per block, a difference of float rounding only. `block(b, q8)` returns the
+/// exact integer sums `(isum, summs)` of one block: the low-nibble-weighted quant dot and the high-nibble-weighted
+/// activation sums. The scalar and AVX2 kernels share this function.
+#[inline(always)]
+pub(crate) fn q2_k_dot_with(
+    row: &[u8],
+    d: &[f32],
+    qs: &[i8],
+    block: impl Fn(&[u8], &[i8]) -> (i32, i32),
+) -> f32 {
+    let mut sumf = 0f32;
+    let mut neg = 0f32;
+    for (i, b) in row.as_chunks::<84>().0.iter().enumerate() {
+        let (dd, dmin) = (
+            f16_to_f32(u16::from_le_bytes([b[80], b[81]])),
+            f16_to_f32(u16::from_le_bytes([b[82], b[83]])),
+        );
+        let (isum, summs) = block(b, &qs[i * QK_K..(i + 1) * QK_K]);
+        sumf += dd * d[i] * isum as f32;
+        neg += dmin * d[i] * summs as f32;
+    }
+    sumf - neg
+}
+
+/// Exact integer sums `(isum, summs)` of one Q2_K block, as ggml's `ggml_vec_dot_q2_K_q8_K_generic`: `isum` is the
+/// 2-bit quant dot of the eight 32-value groups, each weighted by the low nibble (scale) of the two sub-block scale
+/// bytes that cover it; `summs` is the sixteen 16-value activation sums weighted by the high nibble (min).
+pub(crate) fn q2_k_block_scalar(b: &[u8], q8: &[i8]) -> (i32, i32) {
+    let (scales, qs) = (&b[0..16], &b[16..80]);
+    let mut summs = 0i32;
+    for j in 0..16 {
+        let bsum: i32 = q8[j * 16..][..16].iter().map(|&v| i32::from(v)).sum();
+        summs += bsum * i32::from(scales[j] >> 4);
+    }
+    let mut isum = 0i32;
+    for g in 0..8 {
+        let shift = 2 * (g % 4);
+        let q = &qs[(g / 4) * 32..][..32];
+        let y = &q8[g * 32..][..32];
+        let lo = dot32(&y[..16], q[..16].iter().map(|&v| (v >> shift) & 3));
+        let hi = dot32(&y[16..], q[16..].iter().map(|&v| (v >> shift) & 3));
+        isum += i32::from(scales[2 * g] & 0xF) * lo + i32::from(scales[2 * g + 1] & 0xF) * hi;
+    }
+    (isum, summs)
+}
+
+fn q2_k(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+    q2_k_dot_with(row, d, qs, q2_k_block_scalar)
 }
 
 /// Q4_K and Q5_K share everything but how the 5th bit is added. `high_bit(l, g)` is the extra 16 for value `l` of

@@ -102,8 +102,8 @@ mod x86 {
     };
     use crate::vecdot::{
         iq1_m_dot_with, iq2_s_dot_with, iq2_xxs_dot_with, iq3_s_dot_with, iq3_xxs_dot_with,
-        iq4_xs_dot_with, k_dot_with, q2_0_dot_with, q6_dot_with, q8_0_dot_with, u32_at,
-        unpack_scales_mins,
+        iq4_xs_dot_with, k_dot_with, q2_0_dot_with, q2_k_dot_with, q6_dot_with, q8_0_dot_with,
+        u32_at, unpack_scales_mins,
     };
 
     /// Entry point: only called after `enabled()` confirmed AVX2, which every kernel below is compiled for.
@@ -111,6 +111,7 @@ mod x86 {
     pub(super) fn dispatch(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<f32> {
         // The closures inherit `avx2` from this function, so the kernels they call need no `unsafe`.
         Some(match ty {
+            GgmlType::Q2K => q2_k_dot_with(row, d, qs, |b, q8| q2_k_block(b, q8)),
             GgmlType::Q4K => k_dot_with(row, d, qs, 144, |b, q8| k_block(b, q8, false)),
             GgmlType::Q5K => k_dot_with(row, d, qs, 176, |b, q8| k_block(b, q8, true)),
             GgmlType::Q6K => q6_dot_with(row, d, qs, |b, q8| q6_block(b, q8)),
@@ -419,6 +420,46 @@ mod x86 {
         let s = _mm_add_epi32(v, _mm_shuffle_epi32::<0x4E>(v));
         let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0xB1>(s));
         _mm_cvtsi128_si32(s)
+    }
+
+    /// The sums of the two 128-bit halves of eight i32 lanes: for a vector of 32 values folded to 16-bit pair sums,
+    /// lanes `0..4` are the first 16 values and lanes `4..8` the last 16 (see [`q2_k_block`]).
+    #[target_feature(enable = "avx2")]
+    fn halves(v: __m256i) -> (i32, i32) {
+        (
+            hsum128(_mm256_castsi256_si128(v)),
+            hsum128(_mm256_extracti128_si256::<1>(v)),
+        )
+    }
+
+    /// Exact integer sums `(isum, summs)` of one Q2_K block, as `vecdot::q2_k_block_scalar`. The 2-bit fields are
+    /// shifted down inside 16-bit lanes and masked to a byte, so the bits a lane shift carries between the two bytes of
+    /// a word are masked off. `maddubs` (u8 x i8 into i16 pairs) cannot saturate: the quants are at most 3 and the
+    /// activations 127, so a pair is at most 762 and its i32 pair sum 1524.
+    #[target_feature(enable = "avx2")]
+    fn q2_k_block(b: &[u8], q8: &[i8]) -> (i32, i32) {
+        let (scales, qs) = (&b[0..16], &b[16..80]);
+        let m3 = _mm256_set1_epi8(0x03);
+        let ones8 = _mm256_set1_epi8(1);
+        let ones16 = _mm256_set1_epi16(1);
+        let (mut isum, mut summs) = (0i32, 0i32);
+        for g in 0..8 {
+            let q = load32(&qs[(g / 4) * 32..]);
+            let q = match g % 4 {
+                0 => q,
+                1 => _mm256_srli_epi16::<2>(q),
+                2 => _mm256_srli_epi16::<4>(q),
+                _ => _mm256_srli_epi16::<6>(q),
+            };
+            let q = _mm256_and_si256(q, m3);
+            let y = load32_i8(&q8[g * 32..]);
+            let (lo, hi) = halves(_mm256_madd_epi16(_mm256_maddubs_epi16(q, y), ones16));
+            let (y_lo, y_hi) = halves(_mm256_madd_epi16(_mm256_maddubs_epi16(ones8, y), ones16));
+            let (s_lo, s_hi) = (scales[2 * g], scales[2 * g + 1]);
+            isum += i32::from(s_lo & 0xF) * lo + i32::from(s_hi & 0xF) * hi;
+            summs += i32::from(s_lo >> 4) * y_lo + i32::from(s_hi >> 4) * y_hi;
+        }
+        (isum, summs)
     }
 
     /// Exact i32 sum of the 32 products `w[j] * y[j]`, both operands signed. The bytes are widened to i16 before

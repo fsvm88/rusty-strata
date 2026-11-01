@@ -1,6 +1,6 @@
 # S01: GGUF container and quantisation block formats
 
-Status: **implemented and tested; reviewed**. Crate `strata-gguf`. Requirement coverage: **25/25** ids have tests (`xtask spec-coverage`); the container, split sets, the model id (three SHA-256 digests), completeness checks and every quant type the engine has an integer kernel for are checked against ggml's reference dequantisers and, for the real files, against the vendor's own bytes (Qwen3-30B-A3B Q4_K_M, the Swift IQ2_XS pack: geometry verified on 1,255 tensors). Open questions O1-O4 are recorded and none blocks: O1 is answered by S11 (both dequantised and integer-dot paths exist), O2/O3 are informational/licensing notes, O4 is routed to S16. The one uncovered-by-design item is upstream's repacked "pack" format, which is out of scope here (S16).
+Status: **implemented and tested; reviewed**. Crate `strata-gguf`. Requirement coverage: **26/26** ids have tests (`xtask spec-coverage`); the container, split sets, the model id (three SHA-256 digests), completeness checks and every quant type the engine has an integer kernel for are checked against ggml's reference dequantisers and, for the real files, against the vendor's own bytes (Qwen3-30B-A3B Q4_K_M, the Swift IQ2_XS pack: geometry verified on 1,255 tensors). Q2_K (id 10, R026) was added: geometry, dequantisation and the Q8_K dot path, with a ggml fixture; no real file uses it here yet. Open questions O1-O4 are recorded and none blocks: O1 is answered by S11 (both dequantised and integer-dot paths exist), O2/O3 are informational/licensing notes, O4 is routed to S16. The one uncovered-by-design item is upstream's repacked "pack" format, which is out of scope here (S16).
 
 ## Purpose
 Read GGUF v3 files (single and split shards) and dequantise every tensor type present in the target packs, bit-exactly
@@ -38,6 +38,7 @@ equal to ggml's reference dequantisers. Everything else in the engine sits on th
 | 1 | F16 | 1/2 | raw binary16 |
 | 30 | BF16 | 1/2 | raw bfloat16 (upper 16 bits of f32) |
 | 8 | Q8_0 | 32/34 | `d:f16`, `qs:i8[32]`; `y=d*qs` |
+| 10 | Q2_K | 256/84 | `scales:u8[16]` (low nibble = 4-bit scale, high nibble = 4-bit min of one 16-value sub-block), `qs:u8[64]` (2 bits per element), `d:f16`, `dmin:f16` |
 | 14 | Q6_K | 256/210 | `ql:u8[128]`, `qh:u8[64]`, `scales:i8[16]`, `d:f16` |
 | 16 | IQ2_XXS | 256/66 | `d:f16`, `qs:u16[32]` (viewed as 8 groups of 2xu32) |
 | 22 | IQ2_S | 256/82 | `d:f16`, `qs:u8[64]` (first 32 = grid idx low bits, next 32 = sign bytes), `qh:u8[8]`, `scales:u8[8]` |
@@ -47,7 +48,7 @@ equal to ggml's reference dequantisers. Everything else in the engine sits on th
 | 23 | IQ4_XS | 256/136 | `d:f16`, `scales_h:u16`, `scales_l:u8[4]`, `qs:u8[128]` |
 | 42 | Q2_0 | 64/18 | `d:f16`, `qs:u8[16]`, 2 bits per element, element j = `(qs[j/4] >> ((j%4)*2)) & 3`; value `(q-1)*d` so levels are {-d, 0, +d, +2d} (non-symmetric; comment in ggml says "PrismML ternary 2-bit") |
 
-Types used by other supported packs (ids 2,3,6,7,9..13,15,17..19,24,34,35,39..41) are defined in ggml but **not yet specified here**: add when a target pack needs them (S16 pack catalog); Q4_K/Q5_K/Q3_K/IQ2_XS are likely for the Unsloth packs.
+Types used by other supported packs (ids 2,3,6,7,9,11,15,17,19,24,34,35,39..41) are defined in ggml but **not yet specified here**: add when a target pack needs them (S16 pack catalog); Q3_K and IQ2_XS are likely for the Unsloth packs.
 
 ### Dequantisation (reference algorithms; evaluation order matters for bit-exactness, f32 arithmetic)
 - **S01-R010 Q8_0:** `y[j] = (qs[j] as f32) * d`.
@@ -62,6 +63,7 @@ Types used by other supported packs (ids 2,3,6,7,9..13,15,17..19,24,34,35,39..41
 - **S01-R021 Q4_K** (id 12, 256/144: `d:f16, dmin:f16, scales:u8[12], qs:u8[128]`): per 64-group `j` with `(sc,m)=get_scale_min_k4(is)`/`(is+1)`: `d1=d*sc, m1=dmin*m`; first 32 outputs `d1*(q[l]&15) - m1`, next 32 `d2*(q[l]>>4) - m2`; `q+=32, is+=2`. `get_scale_min_k4(j)`: `j<4: sc=s[j]&63, m=s[j+4]&63` else `sc=(s[j+4]&15)|((s[j-4]>>6)<<4), m=(s[j+4]>>4)|((s[j]>>6)<<4)`.
 - **S01-R022 Q5_K** (id 13, 256/176: `d, dmin, scales[12], qh:u8[32], qs:u8[128]`): as Q4_K with the fifth bit `(qh[l] & u1 ? 16 : 0)` added to the low nibble and `(qh[l] & u2 ? 16 : 0)` to the high nibble; `u1=1,u2=2` shifted left by 2 each 64-group.
 - **S01-R023 IQ3_XXS** (id 18, 256/98: `d:f16, qs:u8[96]`; the last 32 bytes are `scales_and_signs`): per 32-group `ib32`: `aux32 = u32 LE at scales_and_signs+4*ib32`; `db = d*(0.5+(aux32>>28))*0.5`; for l in 0..4: `signs=ksigns_iq2xs[(aux32>>7l)&127]`, `grid1=iq3xxs_grid[qs[2l]]`, `grid2=iq3xxs_grid[qs[2l+1]]` (u32 -> 4 bytes), `y[j]=db*grid1[j]*sgn`, `y[j+4]=db*grid2[j]*sgn(j+4)`; `qs += 8` per group.
+- **S01-R026 Q2_K** (id 10, 256/84: `scales:u8[16], qs:u8[64], d:f16, dmin:f16`): sixteen 16-value sub-blocks `j`; for `k` in 0..2 (32 bytes of `qs` each) and `shift` in {0,2,4,6}: the low 16 values use `qs[k*32 + l] >> shift & 3`, the high 16 `qs[k*32 + 16 + l] >> shift & 3`; sub-block `sc = scales[is++]` with `dl = d*(sc&15)`, `ml = dmin*(sc>>4)`, so `y = dl*q - ml` (left-assoc) with `is` running 0..16 in output order; `q += 32` after the four shifts of each `k`. The 2-bit levels are unsigned 0..3, so a value can be negative only through `ml`.
 - **S01-R024 Writer:** `write_gguf(kv, tensors, alignment)` produces a valid GGUF v3 (header, KV in order, tensor directory with aligned offsets, data) that the reader reads back identically; array element type is taken from the first element (u32 for empty arrays). Used for synthetic test models.
 - **S01-R019 F16/BF16->f32:** exact conversion (BF16: `bits<<16`). F16 incl. subnormals/inf/NaN per IEEE.
 - **S01-R020 Lookup tables** `kmask_iq2xs[8]`, `ksigns_iq2xs[128]`, `iq2xxs_grid[256]` (u64), `iq2s_grid[1024]` (u64), `iq3s_grid[512]` (u32), `iq1s_grid[2048]` (u64 viewed as i8[8]), `kvalues_iq4nl[16]` are embedded as data generated from ggml-common.h (MIT, attribution kept), with a test that checks table length and a checksum recorded from the source.
@@ -72,7 +74,7 @@ Dequantisation is bit-exact (compare `f32::to_bits`) to the ggml reference built
 
 ## Test-vector plan (Stage B)
 1. Build ggml's `dequantize_row_*` from `third_party/llama.cpp` in a scratch dir (reference only, never shipped), feed deterministic pseudo-random blocks (PRNG seed recorded) for every type + adversarial blocks (all-0xFF, d=0, d=inf/NaN/subnormal), store `(type, input bytes, expected f32 bits)` under `testdata/quant/` with the generator command and upstream commit.
-2. Real-tensor spot checks: first N blocks of one tensor per type from the Swift shards; expected values from the same C reference; record file sha256 (do not commit weights).
+2. Real-tensor spot checks: first N blocks of one tensor per type from the Swift shards; expected values from the same C reference; record file sha256 (do not commit weights). **Q2_K hand-run** on `Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf` (the file is a Q2_K/Q3_K mix, so it does not load as a whole until Q3_K exists): 40 blocks from `token_embd.weight`, `blk.0.attn_q.weight` and `blk.0.ffn_gate_exps.weight` dequantise bit-identically to `dequantize_row_q2_K`; 32 rows of `blk.0.attn_q.weight` dotted with real-magnitude Q8_K activations match ggml's `ggml_vec_dot_q2_K_q8_K` bit for bit on 24 of 32 rows and within 1 ulp (1.2e-7 relative) on the rest, with our scalar and AVX2 kernels bit-identical to each other. The harness was ad hoc (ggml-base in `~/src/.oracle-build`), not committed: the committed evidence is `q2_K.bin`.
 3. Container tests: a synthetic GGUF writer in the test crate; truncated/overflow cases; the real shard header parse must reproduce the census above and the geometry check (needs the pack present: mark `#[ignore]`-by-default "needs-pack").
 4. Property: `dequant(row)` for a multi-block row equals concatenated per-block results.
 
