@@ -205,6 +205,7 @@ fn run(gpu: &Gpu, ops: &Ops, c: Case, sections: Option<Sections>, seed: u64) -> 
         eps: EPS,
         rope_base: ROPE_BASE,
         max_ctx: 32,
+        indexer: None,
     };
     let w = GattnWeights {
         q: q8_matrix(&t.q),
@@ -213,6 +214,7 @@ fn run(gpu: &Gpu, ops: &Ops, c: Case, sections: Option<Sections>, seed: u64) -> 
         o: q8_matrix(&t.o),
         q_norm: &t.q_norm,
         k_norm: &t.k_norm,
+        indexer: None,
     };
     let dev = GatedAttention::new(ops, shape, sections, &w).expect("gated attention");
     let mut cpu = Reference::new(c, sections, &t);
@@ -292,6 +294,7 @@ fn gated_attention_refuses_a_position_past_the_cache() {
         eps: EPS,
         rope_base: ROPE_BASE,
         max_ctx: 4,
+        indexer: None,
     };
     let w = GattnWeights {
         q: q8_matrix(&t.q),
@@ -300,6 +303,7 @@ fn gated_attention_refuses_a_position_past_the_cache() {
         o: q8_matrix(&t.o),
         q_norm: &t.q_norm,
         k_norm: &t.k_norm,
+        indexer: None,
     };
     let dev = GatedAttention::new(&ops, shape, None, &w).expect("gated attention");
     let x_b = ops.buf_f32(&unit_vec(&mut rng, SMALL.embd));

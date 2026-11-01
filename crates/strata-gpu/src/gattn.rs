@@ -19,7 +19,23 @@ use crate::graph::{Graph, Step};
 use crate::kquant::WeightKind;
 use crate::layer::{check_len, check_matrix};
 use crate::ops::{AttnBuffers, AttnDims, Ops, pipeline};
+use crate::qsa::{QsaDev, QsaShape, QsaWeights};
 use crate::scratch::QuantPair;
+
+/// The QSA indexer of a gated attention layer (spec S19-R110): present when the model's attention layers are sparse
+/// (a compress ratio above 0 and the `indexer.*` tensors). The rope, epsilon and cache capacity come from the layer's
+/// own [`GattnShape`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GattnIndex {
+    /// Indexer query heads.
+    pub n_head: usize,
+    /// Indexer key length (values per key).
+    pub dim: usize,
+    /// Cell budget in whole blocks (`top_k + ratio - 1` cells are attended).
+    pub top_k: usize,
+    /// Cells per indexer block.
+    pub ratio: usize,
+}
 
 /// Shape of the gated attention (the attention keys of the engine's `Hp4`, plus the model width).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,6 +56,8 @@ pub struct GattnShape {
     pub rope_base: f32,
     /// KV cache capacity in cells.
     pub max_ctx: usize,
+    /// The layer's QSA indexer, when it has one (S19-R110).
+    pub indexer: Option<GattnIndex>,
 }
 
 /// The weights of one gated attention layer. `q` is `[2 * n_head * head_dim, embd]` (query rows, then the gate rows, per
@@ -59,6 +77,8 @@ pub struct GattnWeights<'a> {
     pub q_norm: &'a [f32],
     /// Key RMS gain `[head_dim]`.
     pub k_norm: &'a [f32],
+    /// The QSA indexer's weights, when the layer's shape has an indexer (S19-R110).
+    pub indexer: Option<QsaWeights<'a>>,
 }
 
 /// The rope angle table of one token: `(cos, sin)` of each of the `n_rot / 2` pairs, interleaved as `cs[2i]`, `cs[2i+1]`.
@@ -154,6 +174,11 @@ pub struct GatedAttention {
     sc: wgpu::Buffer,
     /// The attention output, gated in place.
     att: wgpu::Buffer,
+    /// The QSA indexer, when the layer is sparse (S19-R110); `push` then masks the attention with its selection.
+    /// Boxed: a `QsaDev` holds many buffers, and `GatedAttention` sits in an enum beside much smaller mixers.
+    qsa: Option<Box<QsaDev>>,
+    /// The indexer's cells per block, for [`crate::ops::Ops::attention_qsa`].
+    index_ratio: usize,
 }
 
 impl GatedAttention {
@@ -202,6 +227,37 @@ impl GatedAttention {
         check_matrix("o", w.o.bytes, e, qdim, w.o.kind)?;
         check_len("q_norm", w.q_norm.len(), hd)?;
         check_len("k_norm", w.k_norm.len(), hd)?;
+        if s.indexer.is_some() != w.indexer.is_some() {
+            return bad(format!(
+                "the layer's shape {} an indexer but its weights {} one",
+                if s.indexer.is_some() { "has" } else { "has no" },
+                if w.indexer.is_some() {
+                    "have"
+                } else {
+                    "have no"
+                },
+            ));
+        }
+        // the QSA indexer (S19-R110), when the layer has one: its rope, epsilon and capacity follow the attention's
+        let qsa = match (s.indexer, w.indexer) {
+            (Some(ix), Some(iw)) => Some(Box::new(QsaDev::new(
+                ops,
+                QsaShape {
+                    n_embd: e,
+                    n_head: ix.n_head,
+                    dim: ix.dim,
+                    top_k: ix.top_k,
+                    ratio: ix.ratio,
+                    n_rot: s.n_rot,
+                    eps: s.eps,
+                    max_ctx: s.max_ctx,
+                    rope_base: s.rope_base,
+                },
+                sections,
+                &iw,
+            )?)),
+            _ => None,
+        };
 
         let kernels = Kernels::new(gpu);
         let (xq, _) = QuantPair::new(gpu, e)?;
@@ -246,6 +302,8 @@ impl GatedAttention {
             q_rot: f32s(qdim),
             sc: ops.buf_zero((nh * s.max_ctx) as u64 * 4),
             att: f32s(qdim),
+            index_ratio: s.indexer.map_or(0, |ix| ix.ratio),
+            qsa,
         })
     }
 
@@ -333,22 +391,36 @@ impl GatedAttention {
         g.push(self.rope_step(gpu, &self.qn, &self.q_rot, nh, hd, 0));
         g.push(self.rope_step(gpu, &self.kn, &self.kc, nkv, hd, kvdim));
         g.push(ops.copy_pos(&self.vraw, &self.vc, &self.tok, kvdim as u32));
-        g.push(ops.attention(
-            &AttnBuffers {
-                q: &self.q_rot,
-                kc: &self.kc,
-                vc: &self.vc,
-                sc: &self.sc,
-                out: &self.att,
-            },
-            &self.tok,
-            AttnDims {
-                n_head: nh as u32,
-                n_kv: nkv as u32,
-                hd: hd as u32,
-                max_ctx: s.max_ctx as u32,
-            },
-        ));
+        // the QSA indexer (S19-R110) appends its key, pools a completed block and, past the budget, selects the cells
+        let sel = match &self.qsa {
+            Some(q) => q.push(ops, g, input, pos)?,
+            None => None,
+        };
+        let dims = AttnDims {
+            n_head: nh as u32,
+            n_kv: nkv as u32,
+            hd: hd as u32,
+            max_ctx: s.max_ctx as u32,
+        };
+        let bufs = AttnBuffers {
+            q: &self.q_rot,
+            kc: &self.kc,
+            vc: &self.vc,
+            sc: &self.sc,
+            out: &self.att,
+        };
+        match (sel, &self.qsa) {
+            // sparse (S19-R112): the attention masks the cells the indexer selected
+            (Some(sel), Some(q)) => g.push(ops.attention_qsa(
+                &bufs,
+                dims,
+                sel,
+                self.index_ratio as u32,
+                q.rank_buffer(),
+            )),
+            // inside the budget (or without an indexer): every cell is attended, the dense kernel
+            _ => g.push(ops.attention(&bufs, &self.tok, dims)),
+        }
         // the output gate, then the output projection (attention.rs: sigmoid(gate) after the weighted sum)
         g.push(Step::new(
             gpu,
@@ -405,6 +477,87 @@ impl GatedAttention {
         let bytes = self.shape.max_ctx * self.shape.n_kv_head * self.shape.head_dim * 4;
         gpu.write(&self.kc, &vec![0u8; bytes]);
         gpu.write(&self.vc, &vec![0u8; bytes]);
+        if let Some(q) = &self.qsa {
+            q.reset(ops);
+        }
+    }
+
+    /// The indexer's state after `cells` cells as the engine's [`IndexCache`] (S19-R112, S19-R104): the raw keys and
+    /// the pooled keys of the complete blocks, in the CPU layouts. `None` when the layer has no indexer. Waits for the
+    /// device.
+    ///
+    /// # Errors
+    /// As [`Gpu::download_f32`].
+    pub fn index_host(
+        &self,
+        ops: &Ops,
+        cells: usize,
+    ) -> Result<Option<strata_engine::qsa::IndexCache>, GpuError> {
+        let Some(q) = &self.qsa else {
+            return Ok(None);
+        };
+        let s = self.shape;
+        let ratio = self.index_ratio;
+        let (_, dim, _, _) = match s.indexer {
+            Some(ix) => (ix.n_head, ix.dim, ix.top_k, ix.ratio),
+            None => unreachable!("an indexer device implies a shape indexer"),
+        };
+        let raw = q.raw_host(ops, cells)?;
+        let blocks = cells / ratio;
+        let pooled = q.pooled_host(ops, blocks)?;
+        Ok(Some(strata_engine::qsa::IndexCache {
+            dim,
+            ratio,
+            raw,
+            pooled,
+        }))
+    }
+
+    /// Uploads a saved indexer state into the device caches (S19-R112, S19-R104). An empty cache zeroes them (a new
+    /// sequence or a dense file). Takes effect at the next graph execution.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] when the cache's dimensions do not match the layer's indexer or its values do not fit the
+    /// cache.
+    pub fn index_upload(
+        &self,
+        ops: &Ops,
+        cache: Option<&strata_engine::qsa::IndexCache>,
+    ) -> Result<(), GpuError> {
+        let Some(q) = &self.qsa else {
+            return Ok(());
+        };
+        let s = self.shape;
+        let ix = s
+            .indexer
+            .expect("an indexer device implies a shape indexer");
+        let Some(cache) = cache else {
+            q.reset(ops);
+            return Ok(());
+        };
+        if cache.raw.is_empty() {
+            q.reset(ops);
+            return Ok(());
+        }
+        if cache.dim != ix.dim || cache.ratio != ix.ratio {
+            return Err(GpuError::Shape(format!(
+                "the saved indexer has dim {} and ratio {}, the layer has dim {} and ratio {}",
+                cache.dim, cache.ratio, ix.dim, ix.ratio
+            )));
+        }
+        let cells = cache.raw.len() / ix.dim;
+        if cells * ix.dim > s.max_ctx * ix.dim
+            || cache.pooled.len() > (s.max_ctx / ix.ratio) * ix.dim
+        {
+            return Err(GpuError::Shape(format!(
+                "the saved indexer holds {cells} cells, the cache {}",
+                s.max_ctx
+            )));
+        }
+        ops.gpu().write(q.raw_buffer(), &f32_bytes(&cache.raw));
+        ops.gpu()
+            .write(q.pooled_buffer(), &f32_bytes(&cache.pooled));
+        Ok(())
     }
 
     /// The first `cells` cells of the KV cache as the CPU layout `[cell][n_kv][head_dim]`: keys, then values. Waits for

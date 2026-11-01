@@ -101,6 +101,7 @@ fn teacher_forced(
     cpu: &Qwen4Exp<'_>,
     start: u32,
     bound: f64,
+    steps: usize,
 ) -> Stats {
     let mut st = cpu.new_state();
     let mut tok = start;
@@ -110,7 +111,7 @@ fn teacher_forced(
         flips: 0,
         max_margin: 0.0,
     };
-    for step in 0..TOKENS {
+    for step in 0..steps {
         let want = cpu.forward(&mut st, tok, None).expect("cpu forward");
         let (dev_tok, got) = eng
             .step_logits(tok)
@@ -198,6 +199,7 @@ fn every_split_matches_the_cpu_engine_over_twelve_tokens() {
                 &cpu,
                 START,
                 LOGIT_BOUND,
+                TOKENS,
             );
             println!(
                 "hybrid4 {label} K={k} of {n}: {TOKENS} tokens, {} agree, {} flips, worst logit rel err {:.3e} (bound {LOGIT_BOUND:.0e})",
@@ -228,6 +230,7 @@ fn reset_reuses_the_engine_and_zeroes_the_device_state() {
             &cpu,
             START,
             LOGIT_BOUND,
+            TOKENS,
         );
         assert_eq!(eng.positions(), TOKENS);
         eng.reset();
@@ -240,10 +243,51 @@ fn reset_reuses_the_engine_and_zeroes_the_device_state() {
             &cpu,
             7,
             LOGIT_BOUND,
+            TOKENS,
         );
         println!(
             "hybrid4 reset K={k}: first sequence worst rel err {:.3e}, after reset {:.3e}",
             first.max_rel, second.max_rel
+        );
+    }
+}
+
+// covers S19-R112
+// covers S19-R113
+#[test]
+fn a_sparse_file_runs_past_the_dense_limit_on_the_device() {
+    let Some(gpu) = gpu_or_skip("a_sparse_file_runs_past_the_dense_limit_on_the_device") else {
+        return;
+    };
+    // a ratio of 4 with a budget of 8 blocks: the dense range is 11 cells, the runs feed 16
+    let cfg = Cfg4 {
+        index_ratio: 4,
+        index_heads: 2,
+        index_dim: 32,
+        index_top_k: 8,
+        ..Cfg4::base(0x5D_1201, Kinds4::a(), GgmlType::Bf16)
+    };
+    let set = set_of(&cfg);
+    let cpu = Qwen4Exp::load(&set).expect("cpu");
+    assert_eq!(
+        cpu.hp.dense_limit,
+        usize::MAX,
+        "every sparse layer carries its indexer: the engine has no dense range"
+    );
+    let kv = 16;
+    for k in [1usize, 2, 4] {
+        let mut eng = Hybrid4Engine::load(&gpu, &set, opts(kv), Split::Layers(k)).expect("load");
+        let s = teacher_forced(
+            &format!("sparse K={k}"),
+            &mut eng,
+            &cpu,
+            START,
+            LOGIT_BOUND,
+            kv,
+        );
+        println!(
+            "sparse qwen4exp K={k} of 4, {kv} tokens (sparse from cell 12): {} agree, {} flips, worst logit rel err {:.3e} (bound {LOGIT_BOUND:.0e})",
+            s.agree, s.flips, s.max_rel
         );
     }
 }
@@ -506,7 +550,7 @@ fn auto_picks_k_from_the_plan_and_retries_on_injected_oom() {
         .expect("auto survives two injected failures");
     assert_eq!(eng.split_k(), 2, "the first K whose build succeeds");
     assert_eq!(eng.placement().retries, 2);
-    let s = teacher_forced("auto retry K=2", &mut eng, &cpu, START, LOGIT_BOUND);
+    let s = teacher_forced("auto retry K=2", &mut eng, &cpu, START, LOGIT_BOUND, TOKENS);
     println!(
         "auto retry: K=2 of 4 after two injected OOMs, worst logit rel err {:.3e}",
         s.max_rel

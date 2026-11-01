@@ -403,6 +403,18 @@ impl QsaDev {
         &self.rank
     }
 
+    /// The raw key cache buffer (`[cell][dim]`), the upload target of a saved state.
+    #[must_use]
+    pub fn raw_buffer(&self) -> &wgpu::Buffer {
+        &self.raw
+    }
+
+    /// The pooled key cache buffer (`[block][dim]`), the upload target of a saved state.
+    #[must_use]
+    pub fn pooled_buffer(&self) -> &wgpu::Buffer {
+        &self.pooled
+    }
+
     /// Zeroes the raw and pooled key caches, for a new sequence. Takes effect at the next graph execution.
     pub fn reset(&self, ops: &Ops) {
         let s = self.shape;

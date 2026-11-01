@@ -94,6 +94,17 @@ pub struct Cfg4 {
     pub kinds: Kinds4,
     /// Type of the hyper-connection and `ssm_alpha`/`ssm_beta` 16-bit tensors (BF16 or F16).
     pub half: GgmlType,
+    /// QSA compress ratio of the attention layers (S19-R110; 0 = the file has no indexer).
+    pub index_ratio: usize,
+    /// QSA indexer query heads (0 unless `index_ratio > 0`).
+    pub index_heads: usize,
+    /// QSA indexer key length (0 unless `index_ratio > 0`).
+    pub index_dim: usize,
+    /// `attention.indexer.top_k` (the cell budget; the dense range is `top_k + ratio - 1`).
+    pub index_top_k: usize,
+    /// Write the `indexer.*` tensors of the sparse layers (when false the file declares ratios but carries no
+    /// indexer weights: the device then has no selection and refuses past the dense range).
+    pub index_tensors: bool,
     /// `rope.dimension_sections`, when written.
     pub sections: Option<[u32; 4]>,
     /// The layer carrying a per-layer-embedding block (must be linear), when written.
@@ -133,6 +144,11 @@ impl Cfg4 {
             nv: 8,
             interval: 2,
             vocab: 96,
+            index_ratio: 0,
+            index_heads: 0,
+            index_dim: 0,
+            index_top_k: 64,
+            index_tensors: true,
             kinds,
             half,
             sections: None,
@@ -206,7 +222,10 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
         kv(&p("attention.key_length"), Value::U32(c.hd as u32)),
         kv(&p("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
         // the dense range of the layers without an indexer (no compress ratios): exactly this many cells
-        kv(&p("attention.indexer.top_k"), Value::U32(64)),
+        kv(
+            &p("attention.indexer.top_k"),
+            Value::U32(c.index_top_k as u32),
+        ),
         kv(&p("expert_count"), Value::U32(c.ne as u32)),
         kv(&p("expert_used_count"), Value::U32(c.k as u32)),
         kv(&p("expert_feed_forward_length"), Value::U32(c.ff as u32)),
@@ -225,6 +244,31 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
         kv(&p("ssm.time_step_rank"), Value::U32(c.nv as u32)),
         kv(&p("ssm.inner_size"), Value::U32(value_dim as u32)),
     ];
+    if c.index_ratio > 0 {
+        // the indexer block of the attention layers: heads, key length and the per-layer compress ratios
+        meta.push(kv(
+            &p("attention.indexer.head_count"),
+            Value::U32(c.index_heads as u32),
+        ));
+        meta.push(kv(
+            &p("attention.indexer.key_length"),
+            Value::U32(c.index_dim as u32),
+        ));
+        meta.push(kv(
+            &p("attention.compress_ratios"),
+            Value::Array(
+                (0..c.n_layer)
+                    .map(|il| {
+                        if (il + 1).is_multiple_of(c.interval) {
+                            Value::U32(c.index_ratio as u32)
+                        } else {
+                            Value::U32(0)
+                        }
+                    })
+                    .collect(),
+            ),
+        ));
+    }
     if let Some(s) = c.sections {
         meta.push(kv(
             &p("rope.dimension_sections"),
@@ -494,6 +538,45 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
                 (1.0, 0.1),
                 q,
             );
+            if c.index_ratio > 0 && c.index_tensors {
+                // the QSA indexer (S19-R110): the query and key projections (the projections' kind) and their gains
+                add(
+                    &mut ts,
+                    &mut r,
+                    t("indexer.q_proj.weight"),
+                    &[e, (c.index_dim * c.index_heads) as u64],
+                    mix,
+                    (0.0, 0.25),
+                    q,
+                );
+                add(
+                    &mut ts,
+                    &mut r,
+                    t("indexer.k_proj.weight"),
+                    &[e, c.index_dim as u64],
+                    mix,
+                    (0.0, 0.25),
+                    q,
+                );
+                add(
+                    &mut ts,
+                    &mut r,
+                    t("indexer.q_norm.weight"),
+                    &[c.index_dim as u64],
+                    f,
+                    (1.0, 0.1),
+                    q,
+                );
+                add(
+                    &mut ts,
+                    &mut r,
+                    t("indexer.k_norm.weight"),
+                    &[c.index_dim as u64],
+                    f,
+                    (1.0, 0.1),
+                    q,
+                );
+            }
         }
         if c.ple_layer == Some(il) {
             add(

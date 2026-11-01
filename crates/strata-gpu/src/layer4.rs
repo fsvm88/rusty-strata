@@ -20,7 +20,7 @@ use strata_engine::model4::{Hp4, PleHp, Qwen4Exp};
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::delta::{DeltaMixer, MixerMatrix, MixerWeights, OutGate};
-use crate::gattn::{GatedAttention, GattnShape, GattnWeights};
+use crate::gattn::{GatedAttention, GattnIndex, GattnShape, GattnWeights};
 use crate::gpu::GpuError;
 use crate::graph::Graph;
 use crate::hc::{HcRead, HcShape, HcWeights, HcWrite};
@@ -30,6 +30,7 @@ use crate::moe_block::{
 };
 use crate::ops::Ops;
 use crate::ple::{PleBlock, PleForm, PleShape, PleWeights};
+use crate::qsa::QsaWeights;
 
 /// Why a layer cannot be loaded onto the device.
 #[derive(Debug)]
@@ -82,12 +83,15 @@ pub enum MixerState {
         /// Recurrent state (the CPU `LinearState::s`).
         s: Vec<f32>,
     },
-    /// A gated full-attention layer: the first `cells` KV cells, keys then values, each `[cell][n_kv][head_dim]`.
+    /// A gated full-attention layer: the first `cells` KV cells, keys then values, each `[cell][n_kv][head_dim]`, and
+    /// the QSA indexer's caches when the layer has one (S19-R112).
     Attn {
         /// Keys.
         k: Vec<f32>,
         /// Values.
         v: Vec<f32>,
+        /// The indexer's raw and pooled keys, `None` for a layer without an indexer.
+        index: Option<strata_engine::qsa::IndexCache>,
     },
 }
 
@@ -115,7 +119,8 @@ impl Mixer4 {
             }
             Self::Attn(a) => {
                 let (k, v) = a.kv_host(ops, cells)?;
-                Ok(MixerState::Attn { k, v })
+                let index = a.index_host(ops, cells)?;
+                Ok(MixerState::Attn { k, v, index })
             }
         }
     }
@@ -127,7 +132,10 @@ impl Mixer4 {
     pub(crate) fn write_state(&self, ops: &Ops, state: &MixerState) -> Result<(), GpuError> {
         match (self, state) {
             (Self::Delta(m), MixerState::Delta { conv, s }) => m.set_state(ops, conv, s),
-            (Self::Attn(a), MixerState::Attn { k, v }) => a.kv_upload(ops, k, v),
+            (Self::Attn(a), MixerState::Attn { k, v, index }) => {
+                a.kv_upload(ops, k, v)?;
+                a.index_upload(ops, index.as_ref())
+            }
             _ => Err(GpuError::Shape(
                 "the saved state is not this mixer's kind".into(),
             )),
@@ -597,8 +605,30 @@ pub(crate) fn load_attn(
     let o = matrix(set, &t("attn_output.weight"), qdim, e)?;
     let q_norm = f32_of(set, &t("attn_q_norm.weight"), hd)?;
     let k_norm = f32_of(set, &t("attn_k_norm.weight"), hd)?;
-    let wb = (q.bytes.len() + k.bytes.len() + v.bytes.len() + o.bytes.len()) as u64
+    let mut wb = (q.bytes.len() + k.bytes.len() + v.bytes.len() + o.bytes.len()) as u64
         + 4 * (q_norm.len() + k_norm.len()) as u64;
+    // the QSA indexer (S19-R110) when the layer's shape has one: its projections and gains
+    let mut index_norms = (Vec::new(), Vec::new());
+    let mut index_proj = None;
+    if let Some(ix) = shape.indexer {
+        let iq = matrix(set, &t("indexer.q_proj.weight"), e, ix.n_head * ix.dim)?;
+        let ik = matrix(set, &t("indexer.k_proj.weight"), e, ix.dim)?;
+        index_norms = (
+            f32_of(set, &t("indexer.q_norm.weight"), ix.dim)?,
+            f32_of(set, &t("indexer.k_norm.weight"), ix.dim)?,
+        );
+        wb += (iq.bytes.len() + ik.bytes.len()) as u64
+            + 4 * (index_norms.0.len() + index_norms.1.len()) as u64;
+        index_proj = Some((iq, ik));
+    }
+    let indexer = index_proj.map(|(iq, ik)| QsaWeights {
+        q_proj: iq.bytes,
+        q_kind: iq.kind,
+        k_proj: ik.bytes,
+        k_kind: ik.kind,
+        q_norm: &index_norms.0,
+        k_norm: &index_norms.1,
+    });
     let w = GattnWeights {
         q,
         k,
@@ -606,6 +636,7 @@ pub(crate) fn load_attn(
         o,
         q_norm: &q_norm,
         k_norm: &k_norm,
+        indexer,
     };
     Ok((GatedAttention::new(ops, shape, sections, &w)?, wb))
 }
@@ -738,10 +769,16 @@ pub fn load_layer4(
     let ratio = hp.ratios.get(il).copied().unwrap_or(0);
     if let Some((_, _, top_k)) = hp.index.filter(|_| ratio > 0) {
         let lim = top_k + ratio - 1;
-        if max_ctx > lim {
+        // with the indexer's weights the device selects the cells itself (S19-R110..R112) and any capacity works;
+        // without them it runs dense attention, exact only inside the budget
+        if max_ctx > lim
+            && !set
+                .tensor_info(&format!("blk.{il}.indexer.q_proj.weight"))
+                .is_some()
+        {
             return Err(Layer4Error::Unsupported(format!(
-                "layer {il} is sparse (compress ratio {ratio}): the device runs dense attention, exact only up to \
-                 {lim} cells; max_ctx is {max_ctx}"
+                "layer {il} is sparse (compress ratio {ratio}) without its indexer tensors: the device runs dense \
+                 attention, exact only up to {lim} cells; max_ctx is {max_ctx}"
             )));
         }
     }
@@ -788,6 +825,16 @@ pub fn load_layer4(
         let (d, b) = load_delta(ops, set, il, hp.linear, e, hp.eps, OutGate::Sigmoid)?;
         (Mixer4::Delta(d), b)
     } else {
+        let ratio = hp.ratios.get(il).copied().unwrap_or(0);
+        let indexer = hp
+            .index
+            .filter(|_| ratio > 0)
+            .map(|(heads, dim, top_k)| GattnIndex {
+                n_head: heads,
+                dim,
+                top_k,
+                ratio,
+            });
         let shape = GattnShape {
             embd: e,
             n_head: hp.n_head,
@@ -797,6 +844,7 @@ pub fn load_layer4(
             eps: hp.eps,
             rope_base: hp.rope_base,
             max_ctx,
+            indexer,
         };
         let (a, b) = load_attn(ops, set, il, shape, model.rope_sections())?;
         (Mixer4::Attn(a), b)

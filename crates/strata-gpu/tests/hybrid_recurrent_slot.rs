@@ -42,6 +42,18 @@ fn cfg4() -> Cfg4 {
     }
 }
 
+/// The sparse qwen4exp fixture (S19-R112): attention layers with a compress ratio of 4 and a budget of 8 blocks, so
+/// the dense range is 11 cells and the 12-token session is already past it (the indexer has state to carry).
+fn cfg4_sparse() -> Cfg4 {
+    Cfg4 {
+        index_ratio: 4,
+        index_heads: 2,
+        index_dim: 32,
+        index_top_k: 8,
+        ..Cfg4::base(0x5D_1301, Kinds4::a(), GgmlType::Bf16)
+    }
+}
+
 fn cfg35() -> Cfg35 {
     Cfg35::base(41, Kinds4::a(), GgmlType::Bf16)
 }
@@ -52,6 +64,65 @@ fn load4<'a>(gpu: &'a Gpu, set: &'a strata_gguf::GgufSet, k: usize) -> Hybrid4En
 
 fn load35<'a>(gpu: &'a Gpu, set: &'a strata_gguf::GgufSet, k: usize) -> Hybrid35Engine<'a> {
     Hybrid35Engine::load(gpu, set, opts(16), Split::Layers(k)).expect("hybrid35 load")
+}
+
+// covers S19-R104
+// covers S19-R112
+#[test]
+fn a_sparse_qwen4exp_session_round_trips_through_a_slot() {
+    let Some(gpu) = gpu_or_skip("a_sparse_qwen4exp_session_round_trips_through_a_slot") else {
+        return;
+    };
+    let set = set_of(&cfg4_sparse());
+    let cpu = Qwen4Exp::load(&set).expect("cpu qwen4exp");
+    assert_eq!(
+        cpu.hp.dense_limit,
+        usize::MAX,
+        "every sparse layer carries its indexer"
+    );
+    let a: Vec<u32> = (1..=A_LEN as u32).collect();
+    for k in 0..=LAYERS {
+        let mut live = load4(&gpu, &set, k);
+        let mut logits = Vec::new();
+        for &t in &a {
+            logits = live.step_logits(t).expect("feed A").1;
+        }
+        let bytes = live.slot_bytes(&logits).expect("slot bytes");
+        // the file binds to the CPU model and carries the indexer caches (the CPU's own `IndexCache`)
+        let bound = Slot::decode(&bytes, &set.model_id().to_string())
+            .expect("decode")
+            .into_qwen4(&cpu)
+            .expect("bind to the CPU model");
+        assert_eq!(bound.pos as usize, A_LEN, "K={k}: bound position");
+        let indexed = bound.layers.iter().filter(
+            |l| matches!(l, strata_engine::model::LayerState::Attn(c) if !c.index.raw.is_empty()),
+        );
+        assert!(
+            indexed.count() > 0,
+            "K={k}: the slot must carry the indexer keys of the sparse layers"
+        );
+        // a fresh engine of the same split takes the file and continues bit for bit past the dense range
+        let mut back = load4(&gpu, &set, k);
+        let (ids, stored) = back.load_slot(&bytes).expect("load slot");
+        assert_eq!(ids, a, "K={k}: restored ids");
+        assert_eq!(bits(&stored), bits(&logits), "K={k}: stored logits");
+        assert_eq!(back.positions(), A_LEN, "K={k}: restored position");
+        let mut live_logits = Vec::new();
+        let mut back_logits = Vec::new();
+        for &t in &SUFFIX {
+            live_logits = live.step_logits(t).expect("live").1;
+            back_logits = back.step_logits(t).expect("reloaded").1;
+        }
+        assert_eq!(
+            bits(&back_logits),
+            bits(&live_logits),
+            "K={k}: the reloaded sparse session differs from the live one"
+        );
+        println!(
+            "sparse slot K={k} of {LAYERS}: {A_LEN} tokens (past the 11-cell dense range) restored, {} suffix tokens bit-equal",
+            SUFFIX.len()
+        );
+    }
 }
 
 // covers S19-R104

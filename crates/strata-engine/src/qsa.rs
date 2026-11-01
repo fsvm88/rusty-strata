@@ -57,7 +57,7 @@ pub struct RopeCfg {
 }
 
 /// Per-sequence indexer state of one layer.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct IndexCache {
     /// Key length (0 until the first key).
     pub dim: usize,

@@ -159,13 +159,39 @@ fn layer4_refuses_f32_hyper_connections_and_contexts_beyond_the_dense_range() {
             other.map(|_| ())
         ),
     }
-    // the engine's sparse fixture: layer 3 has compress ratio 4 and top_k 8, so its dense range is 11 cells
-    let set = GgufSet::from_bytes(engine_fx::tiny_qwen4_qsa_bytes(5)).expect("gguf");
+    // a sparse fixture (ratio 4, top_k 8, indexer tensors): 12 cells, past the 11-cell dense range, load because the
+    // device selects the cells itself (S19-R110..R112)
+    let c = Cfg4 {
+        index_ratio: 4,
+        index_heads: 2,
+        index_dim: 32,
+        index_top_k: 8,
+        ..Cfg4::base(0x5D_1401, Kinds4::a(), GgmlType::Bf16)
+    };
+    let set = set_of(&c);
     let model = Qwen4Exp::load(&set).expect("engine load (sparse)");
-    match load_layer4(&ops, &set, &model, 3, 12) {
-        Err(Layer4Error::Unsupported(m)) => assert!(m.contains("sparse"), "message: {m}"),
+    let layer = load_layer4(&ops, &set, &model, 1, 12)
+        .expect("12 cells on a sparse layer with its indexer must load");
+    drop(layer);
+    // without the indexer tensors the same sparse layer keeps the dense-range refusal
+    let c = Cfg4 {
+        index_ratio: 4,
+        index_heads: 2,
+        index_dim: 32,
+        index_top_k: 8,
+        index_tensors: false,
+        ..Cfg4::base(0x5D_1401, Kinds4::a(), GgmlType::Bf16)
+    };
+    let set = set_of(&c);
+    let model = Qwen4Exp::load(&set).expect("engine load (sparse, no tensors)");
+    match load_layer4(&ops, &set, &model, 1, 12) {
+        Err(Layer4Error::Unsupported(m)) => {
+            // the engine caps a file whose sparse layers lack their indexer weights at the dense range
+            assert!(m.contains("dense range"), "message: {m}");
+            assert!(m.contains("11"), "message: {m}");
+        }
         other => panic!(
-            "12 cells on a sparse layer must be refused, got {:?}",
+            "12 cells on a sparse layer without indexer tensors must be refused, got {:?}",
             other.map(|_| ())
         ),
     }

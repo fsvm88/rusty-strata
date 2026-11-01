@@ -203,6 +203,8 @@ pub fn load_layer35(
             eps: hp.eps,
             rope_base: hp.rope_base,
             max_ctx,
+            // qwen35moe has no indexer (S04): its attention is always dense
+            indexer: None,
         };
         let (a, b) = load_attn(ops, set, il, shape, model.rope_sections())?;
         (Mixer4::Attn(a), b)

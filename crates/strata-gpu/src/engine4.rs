@@ -73,21 +73,27 @@ pub(crate) fn pair_bytes(n: u64) -> u64 {
     2 * n + 4 * n.div_ceil(32) + 4 * n.div_ceil(256)
 }
 
-/// Whether `load_layer4` refuses layer `il` at `kv` cells: a sparse layer whose dense range is smaller than `kv`. Mirrors
-/// the refusals of `load_layer4` (S19-R093). A PLE block is no refusal: the device runs it on layers `1..` (S19-R097),
-/// and the host runs layer 0's in `embed`.
-fn refuses(hp: &Hp4, il: usize, kv: usize) -> bool {
+/// Whether `load_layer4` refuses layer `il` at `kv` cells: a sparse layer whose dense range is smaller than `kv` and
+/// that carries no indexer tensors (S19-R110: with them the device selects the cells itself, so no capacity is
+/// refused). Mirrors the refusals of `load_layer4` (S19-R093). A PLE block is no refusal: the device runs it on layers
+/// `1..` (S19-R097), and the host runs layer 0's in `embed`.
+fn refuses(set: &GgufSet, hp: &Hp4, il: usize, kv: usize) -> bool {
     let ratio = hp.ratios.get(il).copied().unwrap_or(0);
     match hp.index {
-        Some((_, _, top_k)) if ratio > 0 => kv > top_k + ratio - 1,
+        Some((_, _, top_k)) if ratio > 0 => {
+            kv > top_k + ratio - 1
+                && set
+                    .tensor_info(&format!("blk.{il}.indexer.q_proj.weight"))
+                    .is_none()
+        }
         _ => false,
     }
 }
 
 /// The leading layers the device can take at `kv` cells: the first refused layer ends the prefix (S19-R094).
-fn device_limit(hp: &Hp4, kv: usize) -> usize {
+fn device_limit(set: &GgufSet, hp: &Hp4, kv: usize) -> usize {
     (0..hp.n_layer)
-        .find(|&il| refuses(hp, il, kv))
+        .find(|&il| refuses(set, hp, il, kv))
         .unwrap_or(hp.n_layer)
 }
 
@@ -296,7 +302,7 @@ impl<'a> Hybrid4Engine<'a> {
                 )),
             )));
         }
-        let k_max = device_limit(hp, kv);
+        let k_max = device_limit(set, hp, kv);
         let placed = place(
             n,
             k_max,
@@ -640,7 +646,7 @@ fn device_token(
 pub(crate) fn layer_state_of(state: MixerState, width: usize) -> Result<LayerState, EngineError> {
     match state {
         MixerState::Delta { conv, s } => Ok(LayerState::Linear(LinearState { conv, s })),
-        MixerState::Attn { k, v } => {
+        MixerState::Attn { k, v, index } => {
             if width == 0 || !k.len().is_multiple_of(width) {
                 return Err(EngineError::Gpu(GpuError::Shape(format!(
                     "the device KV has {} values, not whole cells of {width}",
@@ -651,7 +657,7 @@ pub(crate) fn layer_state_of(state: MixerState, width: usize) -> Result<LayerSta
                 format: KvFormat::F32,
                 k: KvStore::from_f32(KvFormat::F32, &k, width),
                 v: KvStore::values_from_f32(KvFormat::F32, &v, width),
-                index: strata_engine::qsa::IndexCache::default(),
+                index: index.unwrap_or_default(),
             }))
         }
     }
@@ -668,6 +674,7 @@ pub(crate) fn mixer_state_of(state: &LayerState) -> MixerState {
         LayerState::Attn(c) => MixerState::Attn {
             k: c.k.to_f32(),
             v: c.v.to_f32(),
+            index: Some(c.index.clone()),
         },
     }
 }
