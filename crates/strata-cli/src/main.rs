@@ -110,8 +110,13 @@ enum Cmd {
     /// Watch a running server in the terminal: seven views over /metrics, /v1/status, /api/requests, /slots and the
     /// Prometheus text (spec S14-R016). Read-only; `--once` or a non-terminal stdout prints one snapshot.
     Monitor(Box<MonitorArgs>),
-    /// List the environment variables the program reads.
-    Env,
+    /// List the environment variables the program reads (`--upstream`: the upstream `STRATA_*` inventory and what
+    /// this build does with each name, spec S13-R012).
+    Env {
+        /// Also list every `STRATA_*` name the upstream checkout uses, with this build's treatment of it.
+        #[arg(long)]
+        upstream: bool,
+    },
     /// Settings for other apps (OpenCode, Claude Code, Codex, chat apps), filled in for this server.
     Connect(Box<ConnectArgs>),
     /// Find and describe GGUF models on disk.
@@ -563,9 +568,29 @@ fn main() -> ExitCode {
         } => doctor(model.as_deref(), port, &output),
         Cmd::Connect(a) => connect(&a),
         Cmd::Monitor(a) => monitor(&a),
-        Cmd::Env => {
+        Cmd::Env { upstream } => {
             for v in strata_config::env::REGISTRY {
                 println!("{}\n    default: {}\n    {}", v.name, v.default, v.doc);
+            }
+            if upstream {
+                println!(
+                    "\nupstream STRATA_* inventory ({} names; spec S13-R012):\n    honoured  this build reads them (listed above)\n    mapped    this build covers the knob under another name\n    dropped   not implemented, with the reason",
+                    strata_config::upstream_env::UPSTREAM.len()
+                );
+                for name in strata_config::upstream_env::UPSTREAM {
+                    match strata_config::env::upstream_class(name) {
+                        Some(strata_config::env::UpstreamClass::Honoured) => {
+                            println!("    honoured  {name}");
+                        }
+                        Some(strata_config::env::UpstreamClass::Mapped(note)) => {
+                            println!("    mapped    {name}: {note}");
+                        }
+                        Some(strata_config::env::UpstreamClass::Dropped(note)) => {
+                            println!("    dropped   {name}: {note}");
+                        }
+                        None => {}
+                    }
+                }
             }
             Ok(())
         }
@@ -1549,6 +1574,11 @@ fn serve(
     device: Option<&str>,
     sets: &[String],
 ) -> Result<(), CliError> {
+    // S13-R012: say which set upstream switches this build does not read, instead of ignoring them silently
+    for line in strata_config::env::unimplemented_notice(std::env::vars()) {
+        eprintln!("{line}");
+    }
+
     init_logging();
     let mut file = config.map(strata_config::ConfigFile::open).transpose()?;
     for w in file.iter().flat_map(strata_config::ConfigFile::warnings) {

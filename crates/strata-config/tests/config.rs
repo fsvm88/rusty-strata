@@ -516,7 +516,11 @@ fn every_strata_variable_named_in_the_sources_is_registered() {
                 if p.file_name().is_some_and(|n| n != "tests" && n != "target") {
                     stack.push(p);
                 }
-            } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("env.rs") {
+            } else if p.extension().is_some_and(|x| x == "rs")
+                && !p.ends_with("env.rs")
+                // the generated upstream inventory (S13-R012) *names* upstream variables without reading them
+                && !p.ends_with("upstream_env.rs")
+            {
                 let text = std::fs::read_to_string(&p).unwrap();
                 for (i, _) in text.match_indices("\"STRATA_") {
                     let rest = &text[i + 1..];

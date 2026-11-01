@@ -6,6 +6,7 @@ mod fields;
 mod file;
 pub mod import;
 pub mod mcp;
+pub mod upstream_env;
 
 use std::fmt;
 

@@ -3,6 +3,7 @@
 //! the sources name a `STRATA_*` variable that is not listed.
 
 use crate::ConfigError;
+use crate::upstream_env::UPSTREAM;
 
 /// One supported variable.
 #[derive(Debug, Clone, Copy)]
@@ -53,6 +54,122 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "1 logs the stderr lines of MCP servers at debug level (spec S12g-R006); the last 40 lines are kept for error text either way.",
     },
 ];
+
+/// How this build treats an upstream `STRATA_*` switch (spec S13-R012, O2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamClass {
+    /// Read by this build: listed in [`REGISTRY`].
+    Honoured,
+    /// Not read by name; this build covers the same knob under another name (the note names it).
+    Mapped(&'static str),
+    /// Not implemented; the note says why (another backend, a diagnostic, a subsystem this build does not have).
+    Dropped(&'static str),
+}
+
+/// The upstream switches whose behaviour this build covers under another name (S13-R012), each with the note
+/// `strata env --upstream` prints.
+static MAPPED: &[(&str, &str)] = &[
+    (
+        "STRATA_MODEL",
+        "our `--model` / the config file's `model.path` (S13-R001)",
+    ),
+    ("STRATA_PORT", "our `--port` / `server.port` (S13-R001)"),
+];
+
+/// The ordered prefix rules of the "dropped" reason (S13-R012): the first group whose needle the name contains wins.
+/// Every other upstream name falls back to the generic reason.
+static DROP_RULES: &[(&[&str], &str)] = &[
+    (
+        &[
+            "CUDA", "HIP", "ROCM", "HIPBLAS", "CUBLAS", "SYCL", "METAL", "VULKAN", "WMMA", "MFMA",
+            "DP4A", "AMX", "GFX", "NVIDIA", "SLANG", "DX12", "D3D", "OPENCL",
+        ],
+        "another backend or its tuning; this build uses the CPU integer kernels or the wgpu device path, which read no tuning switches",
+    ),
+    (
+        &["TRACE", "DEBUG", "DBG", "PROBE", "DUMP", "TRAP", "ASSERT"],
+        "an upstream diagnostic switch; ours are `STRATA_LOG` and `STRATA_DEBUG`",
+    ),
+    (
+        &[
+            "BENCH",
+            "TUNE",
+            "CALIB",
+            "PROFILE",
+            "PERF",
+            "STAT",
+            "LAT",
+            "THROUGHPUT",
+        ],
+        "an upstream benchmark or autotuning switch; this build has no runtime tuning",
+    ),
+    (
+        &[
+            "ARENA", "CVEC", "BATCH", "JOB", "POOL", "ADAPT", "PRIORITY", "EVICT", "PREFETCH",
+            "DMA", "PIN", "MMAP",
+        ],
+        "an upstream scheduler or memory-subsystem switch; this build has no such subsystem",
+    ),
+];
+
+/// The class of an upstream switch, or `None` when `name` is not one of the upstream names in
+/// [`crate::upstream_env::UPSTREAM`] (our own variables such as `STRATA_LOG` are [`UpstreamClass::Honoured`] only when
+/// they appear upstream too; `strata env` lists them from [`REGISTRY`]).
+#[must_use]
+pub fn upstream_class(name: &str) -> Option<UpstreamClass> {
+    if !UPSTREAM.contains(&name) {
+        return None;
+    }
+    if REGISTRY.iter().any(|v| v.name == name) {
+        return Some(UpstreamClass::Honoured);
+    }
+    if let Some((_, note)) = MAPPED.iter().find(|(n, _)| *n == name) {
+        return Some(UpstreamClass::Mapped(note));
+    }
+    Some(UpstreamClass::Dropped(reason_of(name)))
+}
+
+/// The "dropped" reason of `name`, from [`DROP_RULES`] (the generic reason when no rule matches).
+#[must_use]
+fn reason_of(name: &str) -> &'static str {
+    for (needles, reason) in DROP_RULES {
+        if needles.iter().any(|n| name.contains(n)) {
+            return reason;
+        }
+    }
+    "an upstream engine switch this build does not implement (S13-R007: only the registered variables are read)"
+}
+
+/// The set upstream switches present in `vars` that this build does not read (S13-R012), as `(name, note)` in name
+/// order. `vars` is an environment snapshot (`std::env::vars`); only names in the inventory are reported, so an
+/// unrelated `STRATA_*` variable of another program is never mentioned.
+#[must_use]
+pub fn unimplemented_switches(
+    vars: impl Iterator<Item = (String, String)>,
+) -> Vec<(String, &'static str)> {
+    let mut out: Vec<(String, &'static str)> = vars
+        .filter_map(|(name, _)| match upstream_class(&name) {
+            Some(UpstreamClass::Honoured) | None => None,
+            Some(UpstreamClass::Mapped(note)) | Some(UpstreamClass::Dropped(note)) => {
+                Some((name, note))
+            }
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// One stderr line per set-but-unread upstream switch, for the server's startup (S13-R012):
+/// `{name} is an upstream switch this build does not read ({note}); ignored`.
+#[must_use]
+pub fn unimplemented_notice(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
+    unimplemented_switches(vars)
+        .into_iter()
+        .map(|(name, note)| {
+            format!("{name} is an upstream switch this build does not read ({note}); ignored")
+        })
+        .collect()
+}
 
 /// Reads a registered variable through `lookup` (normally `std::env::var(..).ok()`); empty counts as unset.
 ///
