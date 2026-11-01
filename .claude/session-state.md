@@ -261,3 +261,9 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - **Mutations (each caught, restored with cmp).** The report's `qwen4` condition dropped (a qwen35moe file with mtp tensors reports a head); `bind`'s embedded acceptance removed; `Loaded::mtp_embedded` forced false (the automatic source never fires).
 - **Checks.** fmt/clippy clean; the targeted suites green; the full CI log is recorded in the commit.
 - **Honest limits.** Synthetic fixtures only (no real embedded-head GGUF exists here); the device engines refuse MTP entirely (S19); `launch --plan` reports the `--mtp` flag, not the auto-detected head.
+
+## docs: plan-document statuses brought up to date (pre-shutdown pass)
+- `ai-docs/roadmap.md`: Stage C item 5 and the M3/M4 milestone statuses note the monitor TUI, the device speculation and the coupled/probabilistic modes; a new "Update " section lists what changed and points at README's current state.
+- `ai-docs/architecture.md`: header date touched; the `strata-cli` row mentions `monitor`/`mcp`; the `strata-gpu` row and target bullet reflect the built loader, prefill (chunked/tiled), layer-split residency, slot files and the every-kind embedding gathers; the `strata-server` target bullet notes the MCP hub built (ADR 0006 amended) and the `strata-cli` bullet the monitor TUI. `strata-engine`'s "expert cache not built" stays (true).
+- `ai-docs/specs/README.md`: the index statuses now match the canonical README (S04, S06..S10, S13..S17, S17b-d, S19; S12g's request-capture note).
+- Docs only; `xtask spec-coverage` unchanged (511/528).

@@ -35,10 +35,22 @@ Order follows Stage A: bit-exact units first, then engine parity tests (tiny/syn
 2. Done in part: the reference CPU engine is in `strata-engine`, with no separate `strata-backend-cpu` crate. Parity with llama.cpp is verified for `qwen35moe` and `qwen4exp` on the real files (the Swift IQ2_XS pack runs end to end, very slowly, about 0.9 decode tok/s, dominated by paging because the pack does not fit in RAM).
 3. Done: `strata-server` with `Engine` trait, `MockEngine` and the real `CpuEngine`.
 4. Not started: `strata-backend-hip` (no kernel-language ADR accepted). Done in part: prompt-lookup speculation; MTP draft layer (no speed gain on the real pack); prefix cache. Not done: expert cache / offload, which is S08 planner only and not wired.
-5. Done in part: `strata-cli` has serve, launch, doctor, models, connect, config. No TUI.
+5. Done in part: `strata-cli` has serve, launch, doctor, models, connect, config. No TUI. *(the `strata monitor` TUI exists, S14-R016..R018; `strata mcp` too, S22.)*
 6. Done for three architectures on synthetic fixtures (`qwen3moe`, `qwen2moe`, `mixtral`); `qwen2moe` has an open Q8_0 float-order deviation (S17c-U12). Dense `llama` is refused.
 
 *Original status of this step (kept):* no GPU path is a backend. The `strata-gpu` spike (ADR 0009) is not part of the roadmap's implementation order.
+
+## Update
+
+ statuses: the GPU path grew from the spike into an optional layer-split engine behind the
+server's `Engine` trait (`--device cpu|gpu|auto`: chunked and tiled prefill S19-R106..R108, device QSA
+S19-R110..R113, device lookup speculation S19-R114..R116, prefix reuse by rollback and saved sessions
+S19-R101/R105, slot files R103/R104; the real-file runs still need the user's VRAM go-ahead). The opt-in sampled
+speculation modes were completed for the MTP drafter (S06-R020 coupled drafting, S06-R021 q-list probabilistic
+acceptance) and the draft-head report was wired (S17-R006: a `qwen4exp` model carrying `mtp.*` is its own draft
+source). The upstream `STRATA_*` inventory closed O2 (S13-R012), the terminal monitor was built (S14-R016..R018),
+and the conversation-cache retention and checkpoint kinds landed (S10-R010/R011). Current state and the open
+list stay canonical in [README.md](README.md#current-state).
 
 ## Risks
 - S04 is derived from ~100k lines of undocumented kernels; if the paper/code are insufficient, differential black-box probing against the oracle is the fallback.
@@ -54,7 +66,7 @@ Milestones: M0 synthetic + shared blocks; M1 `qwen35moe` real model on CPU + ser
 - M0 (synthetic + shared blocks): done.
 - M1 (`qwen35moe` on CPU, server, minimal `launch`): done. Real Qwen3.6-35B-A3B verified against llama.cpp.
 - M2 (`qwen4exp` incl. the Swift pack): mostly done. HC, PLE, QSA verified; MTP implemented (output-identical, not faster). Swift pack runs, slowly (about 0.9 decode tok/s on this machine).
-- M3 (HIP backend, offload, speculation, caches): **not reached.** No HIP backend; no expert offload; speculation and caches partly done on CPU. The three M3 MoE architectures (`qwen3moe`, `qwen2moe`, `mixtral`) were implemented as M3 items in the specs and are done on synthetic fixtures.
-- M4 (more MoE archs, CLI niceties): partly done (the M3 architectures above; no TUI; no adaptive expert tier).
+- M3 (HIP backend, offload, speculation, caches): **not reached.** No HIP backend; no expert offload; speculation and caches partly done on CPU (updated: device lookup speculation and the opt-in coupled/probabilistic MTP modes are built, S19-R114..R116 and S06-R020/R021; the conversation-cache retention and checkpoint kinds are built, S10-R010/R011; the wgpu device path is an optional engine, not HIP). The three M3 MoE architectures (`qwen3moe`, `qwen2moe`, `mixtral`) were implemented as M3 items in the specs and are done on synthetic fixtures.
+- M4 (more MoE archs, CLI niceties): partly done (the M3 architectures above; no adaptive expert tier). The `strata monitor` TUI was built (S14-R016..R018).
 
 Stage A exit (accepted specs) is still open; see the specs table in [specs/README.md](specs/README.md).
