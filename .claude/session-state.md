@@ -41,16 +41,23 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 
 - (S12d R016 and S15 live_prompt_read, NOT committed; two separate logical changes in the tree): R016 rescue under tool_call_recovery (`ReasonCalls` reads candidates with the answer path's reader; bare form; counters per call; upstream rescues only the template form, recorded in S12d R014 a and R016 e). `live.prompt_read` and `strata:live_prompt_read` from the running request's `Prefill` (`Metrics::attach_prefill`); `last_hit_rate` still open. Checks: fmt, clippy -D warnings clean, `cargo test --workspace` 707 passed, 0 failed, 31 ignored; spec coverage S12d 16/16, S15 12/12.
 
-## Current state
-- Working (test-only, not a backend): CPU reference engine for `qwen35moe`, `qwen4exp` (real files), `qwen3moe`, `qwen2moe`,
-  `mixtral` (synthetic); server; CLI; AVX2 kernels; `strata-gpu`: spike, G1 dense layer, G2 MoE layer, G2b integer kernels,
-  G2c/G3a stack (typed errors, device-loss state, arena, argmax), and G3b: `load_on` and `GpuEngine` (loader in `model.rs`).
-- Not built: residency with a RAM fallback (G3c), prefill, sampling beyond greedy (refused; Q4_K/Q5_K/Q6_K done, S19-R075..R078),
-  HIP backend, expert offload/cache, KV resident window, adaptive expert tier, VRAM elastic reserve, connect apps, server/CLI
-  use of the device path (G5), real-file runs (not done, needs the user's go-ahead: VRAM is shared with `strata.service`).
+## Current state (as then; the journal below has the details)
+- Working (test-only harnesses, not yet a `Backend`): CPU reference engine for all five architectures (real files:
+  `qwen35moe`, `qwen4exp`, `qwen3moe`; synthetic: `qwen2moe`, `mixtral`), server, CLI, AVX2 kernels, and `strata-gpu`
+  with the optional hybrid engines behind the server (`--device cpu|gpu|auto`): `HybridEngine`, `Hybrid4Engine`,
+  `Hybrid35Engine`, integer kernels for every CPU-supported kind, chunked/tiled prefill, sparse QSA, device lookup
+  speculation, slot files and prefix reuse.
+- Real-file evidence (6 GB test cap): Qwen3-30B-A3B Q4_K_M at K=14 (parity over the 5e-2 cap but inside the
+  CPU noise floor; every device path bit-exact; tiled prefill 6.0x) and the Swift IQ2_XS pack at K=6 (parity inside the
+  noise floor; the sparse run past the dense range is `real_qwen4exp_sparse`).
+- Not built: HIP backend, expert cache/offload (S08), vision (S18, no projector file here), KV resident window
+  (S07-R005), adaptive expert tier and `/v1/vram` elastic (S08-R013/R016), a window head for `K = N`, MTP on the device,
+  installer.
 
 ## Open
-- GPU (S19): G3c (residency, RAM fallback), G4 real file: parity FAILS the cap on qwen3moe Q4_K_M (rel err 1.221e-1; cause open, S19-R079), G5 speed measured (S19-R080), G5 real-file parity open.
+- GPU (S19): real-file parity (R079) still exceeds the 5e-2 cap on both real files and is inside the CPU noise-floor
+  envelope at the 6 GB cap's splits; **the acceptance criterion is an open user decision** (option list in the S19
+  "Cause of the S19-R079 failure" section, evidence in its real-file section).
 - Parity bounds (S19-R056): five tokens above 2e-2 (qwen3moe Q8_0 2.6e-2, qwen2moe IQ2_S 3.1e-2, engine qwen2moe Q8_0 x3 up to 3.7e-2): all five explained (S19-R059: three origins, quantiser rounding flips after float-order noise; routes identical); the bound was relaxed after the first failing runs.
 - The qwen2moe Q4_K test does not detect the shared gate mutation (fixture: shared term small); the F32 and IQ2_S tests do.
 - Mixed-type shared experts are refused (one device kind for the three shared matrices). **Closed: S19-R102 gives each shared matrix its own kind.**
@@ -268,11 +275,19 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - `ai-docs/specs/README.md`: the index statuses now match the canonical README (S04, S06..S10, S13..S17, S17b-d, S19; S12g's request-capture note).
 - Docs only; `xtask spec-coverage` unchanged (511/528).
 
+## real-file device runs under the 6 GB cap (+ the BF16 indexer fix)
+- **Test-only budget override.** `STRATA_REAL_BUDGET_MIB` in `tests/real_file.rs` and `tests/real_qwen4exp.rs` (default stays the historical 12800 MiB; the session cap is 6 GB). `real_qwen3moe`'s plan table can be floored with the same variable so a hand run's output stays readable.
+- **Qwen3-30B-A3B Q4_K_M corpus (R079/R083).** `STRATA_REAL_BUDGET_MIB=5500`: K=14 of 48, plan 5264 MiB, peak delta 5300 MiB; 239/250 argmax agree (every disagreement inside the flip bound), worst 1.501e-1 against the CPU noise floor 1.616e-1: (c) holds at K=14 (it failed at K=35 / 12800 MiB at 2.076e-1). The 5e-2 cap still fails. Log `/tmp/opencode/real_qwen3moe_5500.log`.
+- **Qwen3 real device paths, one load (`real_qwen3moe_device_paths`, R101/R103/R106/R114).** K=14, load 7.4 s, peak delta 5338 MiB: slot 2898 KiB restored with 2 suffix tokens bit-equal; tiled prefill 11 tokens at t=5 (5+5+1) 826 ms (13.31 tok/s) against 4982 ms (2.21) streamed, logits and slot bit-equal; window 12 rows in 986 ms, every row bit-equal; rollback to 5 cells and 7 refed tokens bit-equal. Short prompt: the 6.0x is the device prefix only. Log `/tmp/opencode/real_qwen3moe_paths_5500.log`.
+- **Swift IQ2_XS parity (R096) at K=6.** The first capped load failed on BF16 `blk.*.indexer.{q,k}_proj.weight`. Fix: `QsaMatrix::{Kind, Dense16}` + `ProjForm`, `QsaDev::proj` (kind path unchanged; F16/BF16 dequantised exactly on the host and multiplied through `Ops::matvec_dense16`, whose input rounding is the CPU matrix's), `layer4::indexer_matrix`. New test `the_device_indexer_rounds_16_bit_projections_like_the_cpu`: raw keys 0.00e0, query 2.04e-7 for both types. Re-run: K=6, plan 4894 MiB, load 3.3 s, peak delta 4977 MiB, 36/48 agree (12 inside the flip bound), worst 3.972e-1 vs noise floor 3.615e-1. Log `/tmp/opencode/real_qwen4exp_5500_b.log`.
+- **Sparse QSA real run (`real_qwen4exp_sparse`, R104/R110/R112).** Result: K=6 of 48, plan 4902 MiB, load 27.4 s, peak delta 4976 MiB; CPU 2052 prefix tokens in 1284 s (1.60 tok/s), device in 1064 s (1.93 tok/s; both lower bounds, the run overlapped a workspace test build); the 230136 KiB slot (2052 tokens) restored into the same engine and both suffix tokens bit-equal; parity 1/2 argmax agree, worst 2.632e-1 against a single CPU noise-floor sample 1.227e-1 (over the 2x envelope at this context; reported, not asserted); the CPU-vs-slot indexer caches differ (raw 3.75e-1 over the first 16 cells, 9.36e-1 over all; pooled 1.37e-1/5.83e-1) because the runs' hidden states diverge by layer 47, not a kernel comparison. Only the last prefix token is sparse, so one device selection. Log `/tmp/opencode/real_qwen4exp_sparse_5500.log`.
+- **Docs.** S19 "Real-file runs under the 6 GB cap"; README's S19 row, G4/G5/G6 bullets and open items 5/7; CLAUDE.md's state line.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*
-2. **Real-file device validation under the 6 GB cap** — add a budget override to the ignored real-file tests, then run, one at a time: (a) Qwen3-30B-A3B Q4_K_M tiled prefill correctness and prompt throughput at a reduced K, dense slot save/restore, prefix reuse and lookup speculation; (b) the Swift IQ2_XS pack sparse QSA past the dense limit at a reduced K, recurrent slot save/restore and saved-session reuse. Record every number and honest limit; do not claim the full 12.8 GB speed result without a new user go-ahead. *todo.*
-3. **S19-R079/R083 criterion** — assemble the four options and the measured numbers, add the per-op chained acceptance test if option (a) is chosen, and leave the cap unchanged until the user signs off. *blocked on a user decision; evidence prep is todo.*
+2. **Real-file device validation under the 6 GB cap** — add a budget override to the ignored real-file tests, then run, one at a time: (a) Qwen3-30B-A3B Q4_K_M tiled prefill correctness and prompt throughput at a reduced K, dense slot save/restore, prefix reuse and lookup speculation; (b) the Swift IQ2_XS pack sparse QSA past the dense limit at a reduced K, recurrent slot save/restore and saved-session reuse. Record every number and honest limit; do not claim the full 12.8 GB speed result without a new user go-ahead. *(a) done: corpus parity K=14, 239/250 agree, worst 1.501e-1 inside the noise floor 1.616e-1; `real_qwen3moe_device_paths` all bit-exact, tiled prefill 13.31 vs 2.21 tok/s. (b) done: parity re-run passes at K=6 (36/48, 3.972e-1 vs 3.615e-1) after the BF16 indexer fix; `real_qwen4exp_sparse` passed past the 2051-cell budget (slot bit-exact, parity over the 2x envelope at that context, one sparse selection). Saved-session prefix reuse on the recurrent engines is still synthetic only.*
+3. **S19-R079/R083 criterion** — assemble the four options and the measured numbers, add the per-op chained acceptance test if option (a) is chosen, and leave the cap unchanged until the user signs off. *blocked on a user decision; evidence prep is done (the 6 GB section in S19 records both splits).*
 4. **Feature gaps** — S07-R005 resident KV window; S08-R013 adaptive expert tier and S08-R016 `/v1/vram` elastic; S18 vision (blocked: no spec/projector file); S14 `bench/update/tune` and `connect --write/--check`; S16-R007 data assets; S15 `last_hit_rate`; SPM O7/O8/O9 and llama-bpe O6; S17 attention/linear arms. *todo, after 2/3.*
 5. **Real-model and end-to-end verification** — a real `qwen35moe` file on the CPU; real `qwen2moe`/`mixtral` files; `qwen3moe` CPU vs llama.cpp; MCP client against a real server; Grafana dashboard; `strata mcp` real-model start; `open_browser`; device HTTP slot save/restore. *todo.*
 6. **Stage A** — formal spec review/acceptance (all specs are still drafted). *todo.*

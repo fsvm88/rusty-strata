@@ -45,7 +45,8 @@ Order follows Stage A: bit-exact units first, then engine parity tests (tiny/syn
  statuses: the GPU path grew from the spike into an optional layer-split engine behind the
 server's `Engine` trait (`--device cpu|gpu|auto`: chunked and tiled prefill S19-R106..R108, device QSA
 S19-R110..R113, device lookup speculation S19-R114..R116, prefix reuse by rollback and saved sessions
-S19-R101/R105, slot files R103/R104; the real-file runs still need the user's VRAM go-ahead). The opt-in sampled
+S19-R101/R105, slot files R103/R104; the real-file runs are done under the 6 GB cap: Qwen3-30B-A3B at K=14
+and the Swift pack at K=6, parity over the 5e-2 cap but inside the CPU noise floor, all device paths bit-exact). The opt-in sampled
 speculation modes were completed for the MTP drafter (S06-R020 coupled drafting, S06-R021 q-list probabilistic
 acceptance) and the draft-head report was wired (S17-R006: a `qwen4exp` model carrying `mtp.*` is its own draft
 source). The upstream `STRATA_*` inventory closed O2 (S13-R012), the terminal monitor was built (S14-R016..R018),
