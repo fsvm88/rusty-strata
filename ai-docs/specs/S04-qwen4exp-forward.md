@@ -1,6 +1,6 @@
 # S04: `qwen4exp` forward pass (reference graph)
 
-Status: **implemented and tested; reviewed**. `strata_engine::model4` (+ `qsa`, `deltanet`, `blocks`, `moe`, `ple`). **12/12** requirement ids have tests. Verified on real files: `qwen35moe` (the shared machinery) against llama.cpp layer by layer (re-run: embedding bit-exact, `l_out-0` 3.8e-7, worst layer 5.97e-2 at layer 37, `result_norm` 9.02e-2, next-token KL 6.79e-3, top-5 identical) and `qwen4exp` on the Swift IQ2_XS pack (KL 1.6e-2, inside llama.cpp's own flash-attention noise floor). QSA has no context cap once every sparse layer carries its indexer (R020/R060). **Validation tightened** (S04-R001): a file that declares `attention.compress_ratios > 0` but omits the indexer's hyperparameters is now a typed error instead of silently running dense attention, and an indexer with a zero head count or key length is refused (`tests/hp4_validate.rs`, +2 cases). Device-side work for this architecture is S19 (batched prefill, speculation, slot files: all built). Training-side numerics of upstream's own engine (BF16 HC vs this f32 reference) remain out of scope, as the header always said.
+Status: **implemented and tested; reviewed**. `strata_engine::model4` (+ `qsa`, `deltanet`, `blocks`, `moe`, `ple`). **12/12** requirement ids have tests. Verified on real files: `qwen35moe` (the shared machinery) against llama.cpp layer by layer (re-run after U12: input embedding bit-exact, `l_out-0` 3.770e-7, worst 6.941e-2 at `result_norm` (worst layer 6.124e-2 at layer 31), next-token KL 4.190e-3, top-5 set identical (the last two swap order)) and `qwen4exp` on the Swift IQ2_XS pack (KL 1.6e-2, inside llama.cpp's own flash-attention noise floor). QSA has no context cap once every sparse layer carries its indexer (R020/R060). **Validation tightened** (S04-R001): a file that declares `attention.compress_ratios > 0` but omits the indexer's hyperparameters is now a typed error instead of silently running dense attention, and an indexer with a zero head count or key length is refused (`tests/hp4_validate.rs`, +2 cases). Device-side work for this architecture is S19 (batched prefill, speculation, slot files: all built). Training-side numerics of upstream's own engine (BF16 HC vs this f32 reference) remain out of scope, as the header always said.
 
 ## Purpose
 Define, mathematically and with exact tensor shapes, what one forward pass of `general.architecture = qwen4exp`
@@ -125,8 +125,8 @@ Input `cur [E,T]` (the HC-mixed vector).
 > CPU-only llama.cpp build of the fork (`tools/oracle/README.md` section 9) dumped `model.input_embed`, `result_norm`,
 > `result_output` and all 40 `l_out-*` tensors for the five-token prompt, using llama.cpp's default context (F16 K/V,
 > flash attention auto, which is what `qwen35moe_oracle.rs` defaults to). The engine matches: embedding bit-exact,
-> `l_out-0` 3.8e-7, drift growing with depth to 5.97e-2 at layer 37 (2-bit experts), `result_norm` 9.02e-2,
-> `result_output` 8.11e-2, next-token KL 6.79e-3, top-5 set identical (`11751 264 279 799 271`, our order swapping the
+> `l_out-0` 3.77e-7, drift growing with depth to 6.124e-2 at layer 31 (2-bit experts), `result_norm` 6.941e-2,
+> `result_output` 8.11e-2, next-token KL 4.190e-3 (after U12), top-5 set identical (`11751 264 279 799 271`, our order swapping the
 > last two), top-1 ` Paris`. The `qwen4exp` real-file oracle was not re-run (its dumps would need the same harness on the
 > Swift pack, which `real_qwen4exp_parity` on the device already covers against the CPU engine).
 > `qwen3moe` is NEOX and does not read the key (llama.cpp uses no sections for it), so it is unaffected.

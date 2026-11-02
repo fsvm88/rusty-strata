@@ -651,6 +651,22 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - Gates: `scripts/ci.sh` exit 0 (282 test results); coverage 530/520; `simd_parity`, the full `strata-gpu` suite and the
   server/CLI GPU-feature tests pass.
 
+## Real-file oracles re-run after U12; device cap re-checked
+- `qwen3moe_real_oracle` (Qwen3-30B-A3B Q4_K_M, 5 tokens, 151,936 logits each): noise floor 8.309e-2, worst 5.093e-2 =
+  **0.61x** (was 4.221e-2 = 0.72x), top-1 5/5.
+- `qwen2moe_real_oracle` (Qwen1.5-MoE Q2_K): floor 9.835e-2, worst 9.511e-2 = **0.97x** (was 8.251e-2 = 0.72x), top-1
+  5/5.
+- `mixtral_real_oracle` (Mixtral-8x7B Q2_K): floor 1.804e-1, worst 5.685e-2 = **0.32x** (was 1.609e-1 = 0.94x), top-1
+  5/5.
+- `qwen35moe_oracle` (Qwen3.6-35B-A3B IQ2_M, llama dumps): input embedding bit-exact, l_out-0 3.770e-7, worst 6.941e-2 at
+  `result_norm` (worst layer 6.124e-2 at l_out-31), result_output 6.650e-2, next-token KL **4.190e-3** (was 6.79e-3),
+  top-5 set identical (last two swap order), top-1 same.
+- Device 5e-2 corpus cap re-checked: the worst case is qwen2moe IQ2_S at **5.497e-2** (identical before and after the
+  device exp port), so the synthetic cap stays 6e-2; the device cannot reproduce the CPU's f64 softmax accumulation and
+  fused dot/RoPE exactly. S19-R083's real-file 5e-2 criterion is untouched.
+- Docs updated (README, S17b/S17c/S17d, S04, stage-a-status, CLAUDE); the pre-U12 notes are gone. CI unchanged (the
+  ignored real-file tests are hand-run).
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

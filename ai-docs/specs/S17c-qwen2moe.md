@@ -1,6 +1,6 @@
 # S17c: `qwen2moe` (M3, plain GQA with QKV biases and a shared expert)
 
-Status: **implemented and tested, including a real file; reviewed**. `strata_engine::qwen2moe`. **11/11** requirement ids have tests. The "no real file" limit is **closed**: Qwen1.5-MoE-A2.7B-Chat Q2_K (5.9 GB, a quant mix of 169 F32, 145 Q2_K, 72 Q3_K, 24 IQ4_NL and 1 Q6_K tensors) loads end to end, and `tests/qwen2moe_real_oracle.rs` compares it against llama.cpp on five prompt tokens — **all 151,936 logits per row** — with **top-1 equal on every token**, worst relative error **8.251e-2 = 0.72x the file's own float-order floor** (1.149e-1, measured by the same test over 1e-7/1e-6/1e-5 nudges). Reaching it needed **Q2_K and Q3_K support**, which was added (S01-R026/R027). The synthetic **Q8_0** oracle is now **bit-identical** to llama.cpp on all eight sampled models (U12 fixed: the CPU reference follows llama.cpp's compiled Q8_0/f32 dot, RoPE, softmax and SiLU orders). **Real-file numbers:** measured arithmetic-order change (S17c-U12) and not re-run since; the synthetic Q8_0 oracle is bit-identical after it.
+Status: **implemented and tested, including a real file; reviewed**. `strata_engine::qwen2moe`. **11/11** requirement ids have tests. The "no real file" limit is **closed**: Qwen1.5-MoE-A2.7B-Chat Q2_K (5.9 GB, a quant mix of 169 F32, 145 Q2_K, 72 Q3_K, 24 IQ4_NL and 1 Q6_K tensors) loads end to end, and `tests/qwen2moe_real_oracle.rs` compares it against llama.cpp on five prompt tokens — **all 151,936 logits per row** — with **top-1 equal on every token**, worst relative error **9.511e-2 = 0.97x the file's own float-order floor** (9.835e-2, measured by the same test over 1e-7/1e-6/1e-5 nudges; re-run after U12). Reaching it needed **Q2_K and Q3_K support**, which was added (S01-R026/R027). The synthetic **Q8_0** oracle is now **bit-identical** to llama.cpp on all eight sampled models (U12 fixed: the CPU reference follows llama.cpp's compiled Q8_0/f32 dot, RoPE, softmax and SiLU orders).
 Implementation: `strata_engine::qwen2moe`. Parent: [S17](S17-multi-architecture.md) (R004, M3). Sibling: [S17b](S17b-qwen3moe.md)
 (`qwen3moe`, the template this spec follows). Test status: see "Test status" below; R010 is a committed oracle test against
 llama.cpp in the F32-KV, no-flash-attention configuration.
@@ -258,8 +258,8 @@ Reproduced with `STRATA_ORACLE_SEED` and `dump_trace`).
   therefore sees each of the three differences from qwen3moe.
 - R011 (real file): `crates/strata-engine/tests/qwen2moe_real_oracle.rs` (ignored by default; run by hand with
   `STRATA_REAL_QWEN2MOE` and `STRATA_LLAMA_LOGITS`) on `Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf`, the first real file that exercises
-  the Q2_K and Q3_K weight types: top-1 equal on all 5 prompt tokens, worst relative logit 8.251e-2 at token 4 = 0.72x the
-  model's own float-order noise floor (1.149e-1, measured by the same test), 0 top-1 mismatches; passes.
+  the Q2_K and Q3_K weight types: top-1 equal on all 5 prompt tokens, worst relative logit 9.511e-2 at token 0 = 0.97x the
+  model's own float-order noise floor (9.835e-2, measured by the same test; re-run after U12), 0 top-1 mismatches; passes.
 - Not run: speed (U10); llama.cpp's default configuration (U11).
 
 ## Open questions

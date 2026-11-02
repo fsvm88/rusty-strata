@@ -1,6 +1,6 @@
 # S17b: `qwen3moe` (M3, first plain-attention MoE)
 
-Status: **implemented and tested; reviewed**. `strata_engine::qwen3moe`. **10/10** requirement ids have tests: the synthetic llama.cpp oracle (R010) and, a **real-file comparison on Qwen3-30B-A3B Q4_K_M** (`tests/qwen3moe_real_oracle.rs`: top-1 equal on all five prompt tokens, worst logit 4.221e-2 relative = 0.72x the file's own 1e-5 float-order floor of 5.865e-2), plus the real slot round trip. Honest limits: five tokens on one prompt, one file; the tensor names/shapes were not compared against the fork loader's header reader (U2). **Real-file numbers:** measured arithmetic-order change (S17c-U12) and not re-run since; the synthetic Q8_0 oracle is bit-identical after it.
+Status: **implemented and tested; reviewed**. `strata_engine::qwen3moe`. **10/10** requirement ids have tests: the synthetic llama.cpp oracle (R010) and, a **real-file comparison on Qwen3-30B-A3B Q4_K_M** (`tests/qwen3moe_real_oracle.rs`: top-1 equal on all five prompt tokens, worst logit 5.093e-2 relative = 0.61x the file's own float-order floor of 8.309e-2 (re-run after U12)), plus the real slot round trip. Honest limits: five tokens on one prompt, one file; the tensor names/shapes were not compared against the fork loader's header reader (U2).
 Implementation: `strata_engine::qwen3moe`. Parent: [S17](S17-multi-architecture.md) (R004, M3). Test status: R001-R009
 have tests (see Test plan). R010 is a committed oracle test against llama.cpp: met at 1e-4 absolute, top-1 at every
 position, in the configuration with F32 KV cache and flash attention disabled; not met with llama.cpp's defaults (see U5).
@@ -167,9 +167,9 @@ by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, whi
 - **U2** Real `qwen3moe` GGUF files: one is on this machine (`/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf`,
   Q4_K_M). It loads and generates, its slot round trip is tested (`tests/slotfile_real.rs`), and **llama.cpp logits were
   taken on it** (`tests/qwen3moe_real_oracle.rs`, hand-run, recipe in `tools/oracle/README.md` section 9):
-  five prompt tokens, every one of 151,936 logits compared, top-1 equal on all five, worst relative error 4.221e-2
-  against a floor of 5.865e-2 — the file's own float-order sensitivity under a 1e-5 relative nudge of its layer inputs,
-  measured by the same test — i.e. **0.72x the model's own noise**. Two Q4_K implementations cannot be bit-equal
+  five prompt tokens, every one of 151,936 logits compared, top-1 equal on all five, worst relative error 5.093e-2
+  against a floor of 8.309e-2 — the file's own float-order sensitivity under a 1e-5 relative nudge of its layer inputs,
+  measured by the same test (re-run after U12) — i.e. **0.61x the model's own noise**. Two Q4_K implementations cannot be bit-equal
   (llama.cpp's `vec_dot` and the engine's AVX2 kernels accumulate in different orders), so the bound is the envelope, not
   a fixed absolute; a real bug would sit far outside it. Still not compared: the file's tensor names and shapes against
   the fork loader's header reader. Five tokens, one prompt, one file.
