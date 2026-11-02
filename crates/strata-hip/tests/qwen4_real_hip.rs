@@ -204,6 +204,7 @@ fn the_real_swift_pack_with_a_reduced_indexer_selects_the_cpu_cells() {
     );
     let mut model =
         HipQwen4::load_split(Hip::open().expect("hip"), &set, context, &mask).expect("hip model");
+    model.debug_record_selections(true);
     let mut st = cpu.new_state();
     let seed = [760u32, 6511, 314, 9338, 369];
     let mut selected = 0usize;

@@ -706,6 +706,7 @@ impl<'a> HipQwen4<'a> {
             mask: mask.to_vec(),
             index_hp,
             ratios,
+            record_selections: false,
             last_selections: Vec::new(),
             ple,
             ple_hist,
@@ -747,7 +748,16 @@ impl<'a> HipQwen4<'a> {
         self.pos
     }
 
-    /// The device QSA selections of the last token: `(layer, position, layer input, cells)` (diagnostic).
+    /// Records the QSA selections of each token (diagnostic; the inference path records nothing by default).
+    #[doc(hidden)]
+    pub fn debug_record_selections(&mut self, on: bool) {
+        self.record_selections = on;
+        if !on {
+            self.last_selections.clear();
+        }
+    }
+
+    /// The device QSA selections of the last token (empty unless [`Self::debug_record_selections`] is on).
     #[doc(hidden)]
     #[must_use]
     pub fn debug_last_selections(&self) -> &[Selection4] {
@@ -854,6 +864,7 @@ impl<'a> HipQwen4<'a> {
                     self.index_hp,
                     self.ratios.get(il).copied().unwrap_or(0),
                     &mut self.qsa_calls,
+                    self.record_selections,
                     &mut self.last_selections,
                     il,
                     pos,
@@ -892,6 +903,7 @@ fn device_layer(
     index_hp: Option<(usize, usize, usize)>,
     ratio: usize,
     qsa_calls: &mut usize,
+    record: bool,
     last_selections: &mut Vec<Selection4>,
     il: usize,
     pos: usize,
@@ -958,13 +970,15 @@ fn device_layer(
                     }
                     hip.upload(&w.cells, &bytes)?;
                     *qsa_calls += 1;
-                    last_selections.push(Selection4 {
-                        layer: il,
-                        pos,
-                        cur: hip.download_f32(&w.hc_cur, s.e)?,
-                        cells: cells.clone(),
-                        scores: scores.clone(),
-                    });
+                    if record {
+                        last_selections.push(Selection4 {
+                            layer: il,
+                            pos,
+                            cur: hip.download_f32(&w.hc_cur, s.e)?,
+                            cells: cells.clone(),
+                            scores: scores.clone(),
+                        });
+                    }
                     (Some(&w.cells), cells.len())
                 } else {
                     (None, n_cells)
@@ -1214,6 +1228,7 @@ pub struct HipQwen4<'a> {
     mask: Vec<bool>,
     index_hp: Option<(usize, usize, usize)>,
     ratios: Vec<usize>,
+    record_selections: bool,
     last_selections: Vec<Selection4>,
     ple: Option<Ple4>,
     ple_hist: Option<Buffer>,

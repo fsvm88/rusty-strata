@@ -129,6 +129,7 @@ fn qwen4exp_ple_and_qsa_run_on_the_device() {
         "all four layers fit a half-space budget"
     );
     let mut model = HipQwen4::load_split(hip, &set, 8, &mask).expect("hip qwen4");
+    model.debug_record_selections(true);
     let mut st = cpu.new_state();
     let prompt = [5u32, 17, 3, 90, 41, 41, 8, 63];
     let mut worst = 0f32;
