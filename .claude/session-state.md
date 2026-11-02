@@ -412,6 +412,17 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - A clone mistake in this pass deleted the existing `real_qwen3moe_device_paths` test; it was restored from HEAD and the
   final diff is purely additive (271 insertions, 0 deletions). Re-ran the mixtral test after the restore: same numbers.
 
+## `strata mcp` on a real model (queue point 4)
+- A hand-run MCP stdio client (`/tmp/opencode/strata_mcp_client.py`, JSON-RPC: initialize, tools/list, tools/call) drove the
+  server end to end with `Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf` (5.9 GB):
+  `strata_status` (saw the machine's `strata.service` on 8080 and the 3 files on disk) -> `strata_start` (port 18095,
+  `running`, chat page URL) -> `strata_status` (idle, context 8192) -> `strata_benchmark` (**8 tokens at 17.7 tok/s, prompt
+  9.7 tok/s, 3.5 s**) -> `strata_stop` (`engine_unloaded: true`, port closed).
+- Grafana: already covered by `docs/monitoring/grafana-strata.json` + `monitoring_assets.rs` (every queried metric is
+  served); the only unverified part needs a real Grafana instance, which this machine does not have.
+- S22's "no real model start" limit is replaced by the measurement; the remaining gaps are a real assistant client and a
+  minutes-long load through `wait_seconds`.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*
