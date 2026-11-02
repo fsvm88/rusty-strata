@@ -169,6 +169,12 @@ fn the_real_swift_pack_runs_past_the_dense_budget() {
 }
 
 // covers S11-R013
+//
+// The shard copy is made on the same btrfs volume (the original is never modified):
+//   mkdir -p /var/lib/strata/tmp-opencode-qwen4
+//   cp --reflink=always <shard 1> /var/lib/strata/tmp-opencode-qwen4/
+//   ln -s <shard 2> /var/lib/strata/tmp-opencode-qwen4/
+// then patch the 4-byte U32 value after the `qwen4exp.attention.indexer.top_k` key from 2048 to 64.
 #[test]
 #[ignore = "real pack copy with a reduced indexer budget + HIP device; hand-run"]
 fn the_real_swift_pack_with_a_reduced_indexer_selects_the_cpu_cells() {
