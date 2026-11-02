@@ -705,6 +705,215 @@ impl Hip {
         })
     }
 
+    /// Copies `n` values of `src` into `dst` starting at value `at`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the range does not fit; [`HipError::Hip`] on a launch failure.
+    pub fn copy_at(&self, src: &Buffer, dst: &Buffer, at: usize, n: usize) -> Result<(), HipError> {
+        if (at + n) * 4 > dst.bytes {
+            return Err(HipError::Invalid("copy target outside the buffer".into()));
+        }
+        // SAFETY: the checked range and the source's caller-declared length.
+        check("copy_at", unsafe {
+            ffi::strata_hip_copy_at(
+                src.ptr.cast(),
+                dst.ptr.cast(),
+                at as i32,
+                n as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Appends one QSA indexer key to the raw store at `pos`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the slot is outside the buffer; [`HipError::Hip`] on a launch failure.
+    pub fn indexer_append(
+        &self,
+        raw: &Buffer,
+        k: &Buffer,
+        pos: usize,
+        dim: usize,
+    ) -> Result<(), HipError> {
+        if (pos + 1) * dim * 4 > raw.bytes {
+            return Err(HipError::Invalid(
+                "indexer key slot outside the store".into(),
+            ));
+        }
+        // SAFETY: the checked slot holds `dim` values.
+        check("indexer_append", unsafe {
+            ffi::strata_hip_indexer_append(
+                raw.ptr.cast(),
+                k.ptr.cast(),
+                pos as i32,
+                dim as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Pools `ratio` raw keys starting at `first` into one mean key.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn indexer_pool(
+        &self,
+        raw: &Buffer,
+        first: usize,
+        ratio: usize,
+        dim: usize,
+        out: &Buffer,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller's raw store holds the block and `out` holds `dim` values.
+        check("indexer_pool", unsafe {
+            ffi::strata_hip_indexer_pool(
+                raw.ptr.cast(),
+                first as i32,
+                ratio as i32,
+                dim as i32,
+                out.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// Scores the complete indexer blocks: `sum over heads of relu(q_head . pooled_block)`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the output is too small; [`HipError::Hip`] on a launch failure.
+    pub fn indexer_scores(
+        &self,
+        qn: &Buffer,
+        pooled: &Buffer,
+        n_blocks: usize,
+        n_head: usize,
+        dim: usize,
+        scores: &Buffer,
+    ) -> Result<(), HipError> {
+        if n_blocks * 4 > scores.bytes {
+            return Err(HipError::Invalid("indexer score buffer too small".into()));
+        }
+        // SAFETY: the caller's buffers hold the shapes this launch reads and writes.
+        check("indexer_scores", unsafe {
+            ffi::strata_hip_indexer_scores(
+                qn.ptr.cast(),
+                pooled.ptr.cast(),
+                n_blocks as i32,
+                n_head as i32,
+                dim as i32,
+                scores.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// PLE per-stream gates from the key and query.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_gates(
+        &self,
+        key: &Buffer,
+        query: &Buffer,
+        e: usize,
+        h: usize,
+        scale: f32,
+        gates: &Buffer,
+    ) -> Result<(), HipError> {
+        // SAFETY: key/query hold `h * e` values and gates `h`.
+        check("ple_gates", unsafe {
+            ffi::strata_hip_ple_gates(
+                key.ptr.cast(),
+                query.ptr.cast(),
+                e as i32,
+                h as i32,
+                scale,
+                gates.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// The PLE gated value: `value` repeated per stream times the stream gate.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn ple_gated(
+        &self,
+        value: &Buffer,
+        gates: &Buffer,
+        e: usize,
+        h: usize,
+        gated: &Buffer,
+    ) -> Result<(), HipError> {
+        // SAFETY: value holds `e`, gates `h`, gated `h * e`.
+        check("ple_gated", unsafe {
+            ffi::strata_hip_ple_gated(
+                value.ptr.cast(),
+                gates.ptr.cast(),
+                e as i32,
+                h as i32,
+                gated.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// The PLE dilated causal conv, updating `hist`.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_conv(
+        &self,
+        hist: &Buffer,
+        normalized: &Buffer,
+        w: &Buffer,
+        out: &Buffer,
+        dh: usize,
+        kern: usize,
+        dil: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: hist holds `(kern - 1) * dil * dh`, normalized/out `dh`, w `dh * kern`.
+        check("ple_conv", unsafe {
+            ffi::strata_hip_ple_conv(
+                hist.ptr.cast(),
+                normalized.ptr.cast(),
+                w.ptr.cast(),
+                out.ptr.cast(),
+                dh as i32,
+                kern as i32,
+                dil as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// `res += gated + conv`.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn ple_add(
+        &self,
+        res: &Buffer,
+        gated: &Buffer,
+        conv: &Buffer,
+        dh: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: all three buffers hold `dh` values.
+        check("ple_add", unsafe {
+            ffi::strata_hip_ple_add(
+                res.ptr.cast(),
+                gated.ptr.cast(),
+                conv.ptr.cast(),
+                dh as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// Repeats `x`'s `n` values `times` times.
     ///
     /// # Errors
@@ -882,6 +1091,7 @@ impl Hip {
         kc: &Buffer,
         vc: &Buffer,
         gate: Option<&Buffer>,
+        cells: Option<&Buffer>,
         n_pos: usize,
         n_head: usize,
         nkv: usize,
@@ -904,6 +1114,7 @@ impl Hip {
                 kc.ptr.cast(),
                 vc.ptr.cast(),
                 gate.map_or(std::ptr::null(), |g| g.ptr.cast()),
+                cells.map_or(std::ptr::null(), |c| c.ptr.cast()),
                 n_pos as i32,
                 n_head as i32,
                 nkv as i32,

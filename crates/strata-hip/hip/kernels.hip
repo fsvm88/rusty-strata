@@ -212,6 +212,47 @@ __device__ float dot_f32_order_strided(const float* a, int stride, const float* 
     return sumf;
 }
 
+// The same dot over the cells a QSA selection names.
+__device__ float dot_f32_order_cells(const float* a, int stride, const float* b, const int* cells, int n) {
+    const int np = n & ~31;
+    float acc[4][8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            acc[j][l] = 0.0f;
+        }
+    }
+    for (int i = 0; i < np; i += 32) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int at = i + j * 8 + l;
+                acc[j][l] = fmaf(a[size_t(cells[at]) * size_t(stride)], b[at], acc[j][l]);
+            }
+        }
+    }
+    float r[8];
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        r[l] = fadd(fadd(acc[0][l], acc[2][l]), fadd(acc[1][l], acc[3][l]));
+    }
+    float sumf = fadd(fadd(fadd(r[0], r[4]), fadd(r[1], r[5])), fadd(fadd(r[2], r[6]), fadd(r[3], r[7])));
+    int i = np;
+    while (i + 8 <= n) {
+        for (int j = 0; j < 8; ++j) {
+            sumf = fadd(sumf, fmul(a[size_t(cells[i + j]) * size_t(stride)], b[i + j]));
+        }
+        i += 8;
+    }
+    while (i < n) {
+        sumf = fmaf(a[size_t(cells[i]) * size_t(stride)], b[i], sumf);
+        ++i;
+    }
+    return sumf;
+}
+
 // The CPU's `ops::softmax` (llama.cpp's `ggml_vec_soft_max_f32`): 8-element groups use expf_ggml and a f32 horizontal
 // sum accumulated in f64; the tail uses libm expf; scale = (1/sum in f64) as f32.
 __device__ void softmax_device(float* x, int n) {
@@ -532,6 +573,54 @@ __global__ void k_gdn_norm_gate(const float* o, const float* z, const float* nor
     }
 }
 
+// Per-layer embedding (PLE) block: the per-stream gate from key/query, the gated value, the dilated conv over the
+// carried history and the add into the stream.
+__global__ void k_ple_gates(const float* key, const float* query, int e, int h, float scale, float* gates) {
+    const int c = blockIdx.x;
+    if (threadIdx.x != 0) {
+        return;
+    }
+    const float s = fmul(dot_f32_order(key + size_t(c) * size_t(e), query + size_t(c) * size_t(e), e), scale);
+    const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+    const float sign = s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f);
+    gates[c] = sigmoid_libm(fmul(sign, mag));
+}
+
+__global__ void k_ple_gated(const float* value, const float* gates, int e, int h, float* gated) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= e * h) {
+        return;
+    }
+    gated[i] = fmul(value[i % e], gates[i / e]);
+}
+
+__global__ void k_ple_conv(float* hist, const float* normalized, const float* w, float* out, int dh, int kern, int dil) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= dh) {
+        return;
+    }
+    const int hist_cols = (kern - 1) * dil;
+    float acc = 0.0f;
+    for (int k = 0; k < kern; ++k) {
+        const int back = (kern - 1 - k) * dil;
+        const float xv = back == 0 ? normalized[ch] : hist[size_t(hist_cols - back) * size_t(dh) + size_t(ch)];
+        acc = fadd(acc, fmul(w[ch * kern + k], xv));
+    }
+    out[ch] = silu_libm(acc);
+    for (int k = 0; k < kern - 2; ++k) {
+        hist[size_t(k) * size_t(dh) + size_t(ch)] = hist[size_t(k + 1) * size_t(dh) + size_t(ch)];
+    }
+    const int tail = (hist_cols - 1) * dh;
+    hist[size_t(tail) + size_t(ch)] = normalized[ch];
+}
+
+__global__ void k_ple_add(float* res, const float* gated, const float* conv, int dh) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < dh) {
+        res[i] = fadd(res[i], fadd(gated[i], conv[i]));
+    }
+}
+
 // Hyper-connection blocks: repeat the token embedding, per-stream RMS norm, silu of the bottleneck, the gated sum and
 // the write-back, in the CPU `hc_mix`/`hc_combine` order.
 __global__ void k_repeat(const float* x, int n, int times, float* out) {
@@ -610,8 +699,8 @@ __global__ void k_split_qgate(const float* qfull, float* q, float* gate, int n_h
 
 // Decode attention: block h computes head h's scores (thread 0) then one output dimension per thread; the cell order
 // and dot order are the CPU's.
-__global__ void k_attention(const float* q, const float* kc, const float* vc, const float* gate, int n_pos, int n_head,
-                            int nkv, int hd, float* scores, float* out) {
+__global__ void k_attention(const float* q, const float* kc, const float* vc, const float* gate, const int* cells,
+                            int n_pos, int n_head, int nkv, int hd, float* scores, float* out) {
     const int h = blockIdx.x;
     const int t = threadIdx.x;
     const int group = n_head / nkv;
@@ -620,7 +709,8 @@ __global__ void k_attention(const float* q, const float* kc, const float* vc, co
     if (t == 0) {
         const float scale = 1.0f / sqrtf(float(hd));
         for (int p = 0; p < n_pos; ++p) {
-            const float* krow = kc + (size_t(p) * size_t(nkv) + size_t(kvh)) * size_t(hd);
+            const int cell = cells == nullptr ? p : cells[p];
+            const float* krow = kc + (size_t(cell) * size_t(nkv) + size_t(kvh)) * size_t(hd);
             sc[p] = fmul(dot_f32_order(q + size_t(h) * size_t(hd), krow, hd), scale);
         }
         softmax_device(sc, n_pos);
@@ -628,7 +718,8 @@ __global__ void k_attention(const float* q, const float* kc, const float* vc, co
     __syncthreads();
     for (int d = t; d < hd; d += blockDim.x) {
         const float* col = vc + size_t(kvh) * size_t(hd) + size_t(d);
-        float value = dot_f32_order_strided(col, nkv * hd, sc, n_pos);
+        float value = cells == nullptr ? dot_f32_order_strided(col, nkv * hd, sc, n_pos)
+                                       : dot_f32_order_cells(col, nkv * hd, sc, cells, n_pos);
         if (gate != nullptr) {
             value = fmul(value, sigmoid_libm(gate[size_t(h) * size_t(hd) + size_t(d)]));
         }
@@ -1477,10 +1568,10 @@ int strata_hip_kv_append(const float* k, const float* v, float* kc, float* vc, i
     return int(hipGetLastError());
 }
 
-int strata_hip_attention(const float* q, const float* kc, const float* vc, const float* gate, int n_pos, int n_head,
-                         int nkv, int hd, float* scores, float* out, void* stream) {
-    k_attention<<<n_head, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(q, kc, vc, gate, n_pos, n_head, nkv, hd,
-                                                                          scores, out);
+int strata_hip_attention(const float* q, const float* kc, const float* vc, const float* gate, const int* cells,
+                         int n_pos, int n_head, int nkv, int hd, float* scores, float* out, void* stream) {
+    k_attention<<<n_head, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(q, kc, vc, gate, cells, n_pos, n_head, nkv,
+                                                                          hd, scores, out);
     return int(hipGetLastError());
 }
 
@@ -1511,6 +1602,92 @@ int strata_hip_gdn_norm_gate(const float* o, const float* z, const float* norm, 
                              int sigmoid_gate, float* out, void* stream) {
     k_gdn_norm_gate<<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(o, z, norm, eps, n_v, hd,
                                                                             sigmoid_gate, out);
+    return int(hipGetLastError());
+}
+
+__global__ void k_copy_at(const float* src, float* dst, int at, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[size_t(at) + size_t(i)] = src[i];
+    }
+}
+
+// QSA indexer: append one key, pool a block (the CPU's `IndexCache::append` order), score the complete blocks with
+// the CPU's dot/relu/sum order.
+__global__ void k_indexer_append(float* raw, const float* k, int pos, int dim) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < dim) {
+        raw[size_t(pos) * size_t(dim) + size_t(i)] = k[i];
+    }
+}
+
+__global__ void k_indexer_pool(const float* raw, int first, int ratio, int dim, float* out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) {
+        return;
+    }
+    float sum = raw[size_t(first) * size_t(dim) + size_t(i)];
+    for (int r = 1; r < ratio; ++r) {
+        sum = fadd(sum, raw[size_t(first + r) * size_t(dim) + size_t(i)]);
+    }
+    out[i] = fmul(sum, 1.0f / float(ratio));
+}
+
+__global__ void k_indexer_scores(const float* qn, const float* pooled, int n_blocks, int n_head, int dim, float* scores) {
+    const int b = blockIdx.x;
+    if (threadIdx.x != 0 || b >= n_blocks) {
+        return;
+    }
+    const float* key = pooled + size_t(b) * size_t(dim);
+    float sum = 0.0f;
+    for (int h = 0; h < n_head; ++h) {
+        const float s = fmaxf(dot_f32_order(qn + size_t(h) * size_t(dim), key, dim), 0.0f);
+        sum = h == 0 ? s : fadd(sum, s);
+    }
+    scores[b] = sum;
+}
+
+int strata_hip_copy_at(const float* src, float* dst, int at, int n, void* stream) {
+    k_copy_at<<<(n + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(src, dst, at, n);
+    return int(hipGetLastError());
+}
+
+int strata_hip_indexer_append(float* raw, const float* k, int pos, int dim, void* stream) {
+    k_indexer_append<<<(dim + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(raw, k, pos, dim);
+    return int(hipGetLastError());
+}
+
+int strata_hip_indexer_pool(const float* raw, int first, int ratio, int dim, float* out, void* stream) {
+    k_indexer_pool<<<(dim + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(raw, first, ratio, dim, out);
+    return int(hipGetLastError());
+}
+
+int strata_hip_indexer_scores(const float* qn, const float* pooled, int n_blocks, int n_head, int dim, float* scores,
+                              void* stream) {
+    k_indexer_scores<<<n_blocks, 1, 0, reinterpret_cast<hipStream_t>(stream)>>>(qn, pooled, n_blocks, n_head, dim,
+                                                                               scores);
+    return int(hipGetLastError());
+}
+
+int strata_hip_ple_gates(const float* key, const float* query, int e, int h, float scale, float* gates, void* stream) {
+    k_ple_gates<<<h, 1, 0, reinterpret_cast<hipStream_t>(stream)>>>(key, query, e, h, scale, gates);
+    return int(hipGetLastError());
+}
+
+int strata_hip_ple_gated(const float* value, const float* gates, int e, int h, float* gated, void* stream) {
+    k_ple_gated<<<(e * h + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(value, gates, e, h, gated);
+    return int(hipGetLastError());
+}
+
+int strata_hip_ple_conv(float* hist, const float* normalized, const float* w, float* out, int dh, int kern, int dil,
+                        void* stream) {
+    k_ple_conv<<<(dh + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(hist, normalized, w, out, dh, kern,
+                                                                                    dil);
+    return int(hipGetLastError());
+}
+
+int strata_hip_ple_add(float* res, const float* gated, const float* conv, int dh, void* stream) {
+    k_ple_add<<<(dh + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(res, gated, conv, dh);
     return int(hipGetLastError());
 }
 

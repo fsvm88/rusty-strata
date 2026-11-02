@@ -751,6 +751,26 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
   architectures now have a HIP path and a real-file run; the S19 features (prefill, speculation, slots, prefix cache, KV
   window, expert cache) remain unimplemented on HIP.
 
+## HIP qwen4exp: PLE, QSA indexer and device head
+- **Bug found and fixed:** the qwen4 layer never quantised the hyper-connection read before the mixer matvecs, and never
+  quantised the mixer/attention output before a Q8_0 `o`/`out` matvec. The synthetic fixture (Q8_0 projections) read a
+  stale/zero Q8 scratch; the debug stage comparison pinned it (mixer 3.9 relative -> 0). The same missing quantise was
+  fixed in `model35.rs` (Q8_0 attn/out would have failed there too).
+- **PLE block on the device:** key/value projections, per-stream gates (`sqrt(|sum|)` sign + sigmoid), the gated value,
+  the dilated conv over the carried history and the stream add, in the CPU order. The device plan no longer skips the PLE
+  layer (the Swift run has it as layer 1).
+- **Device head:** the output hyper-connection read plus the output matvec; no `output_norm` in this architecture.
+- **QSA on the device:** key/query projections (`Mat`), raw-key append, block pooling, per-head norm + rope (pooled keys
+  with no extra-track rule, queries with the model sections), `sum(relu(q . k))` block scores. The top-k cell set is the
+  engine's new shared `qsa::selection` over the downloaded scores, so both backends choose the same cells; the device
+  attention then masks to them. The dense width is now a branch, not a refusal.
+- **Evidence:** synthetic fixture (top_k 4, ratio 4, width 7, PLE layer 2, all four layers on the device): 8 tokens,
+  top-1 8/8, worst 1.2816e-1 (native IQ4_XS tolerance), QSA fires at position 7 (2 selections). Real Swift IQ2_XS short
+  prompt: 7 of 48 layers, top-1 5/5, worst 1.1418e-1 = 0.32x the pack's 3.62e-1 floor. A 2060-token past-the-width run is
+  in progress (the 2052nd token is the first selection); its numbers go into the evidence section when it completes.
+- **Still open:** S19 device prefill/speculation/slots/prefix cache/KV window/expert cache on HIP; the QSA top-k sort is
+  host work over device scores.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

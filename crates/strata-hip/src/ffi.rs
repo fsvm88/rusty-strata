@@ -109,6 +109,7 @@ unsafe extern "C" {
         kc: *const f32,
         vc: *const f32,
         gate: *const f32,
+        cells: *const c_int,
         n_pos: c_int,
         n_head: c_int,
         nkv: c_int,
@@ -161,6 +162,71 @@ unsafe extern "C" {
         hd: c_int,
         sigmoid_gate: c_int,
         out: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_copy_at(
+        src: *const f32,
+        dst: *mut f32,
+        at: c_int,
+        n: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_indexer_append(
+        raw: *mut f32,
+        k: *const f32,
+        pos: c_int,
+        dim: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_indexer_pool(
+        raw: *const f32,
+        first: c_int,
+        ratio: c_int,
+        dim: c_int,
+        out: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_indexer_scores(
+        qn: *const f32,
+        pooled: *const f32,
+        n_blocks: c_int,
+        n_head: c_int,
+        dim: c_int,
+        scores: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_ple_gates(
+        key: *const f32,
+        query: *const f32,
+        e: c_int,
+        h: c_int,
+        scale: f32,
+        gates: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_ple_gated(
+        value: *const f32,
+        gates: *const f32,
+        e: c_int,
+        h: c_int,
+        gated: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_ple_conv(
+        hist: *mut f32,
+        normalized: *const f32,
+        w: *const f32,
+        out: *mut f32,
+        dh: c_int,
+        kern: c_int,
+        dil: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_ple_add(
+        res: *mut f32,
+        gated: *const f32,
+        conv: *const f32,
+        dh: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_repeat(

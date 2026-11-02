@@ -78,9 +78,16 @@ serialized by a mutex.
   prompt: **top-1 5/5, worst 4.999e-2**. The qwen35 model is numerically sensitive (the CPU-vs-llama layer oracle's
   worst is 6.94e-2), so no self-generated text-equality claim is made on this pack.
 - `crates/strata-hip/tests/qwen4_real_hip.rs` (ignored, hand-run): the real **Swift IQ2_XS** pack (68 GB, two shards)
-  puts **7 of 48 layers** on the device under 6144 MiB (the PLE layer stays on the CPU); teacher-forced on the five-token
-  CPU oracle prompt: **top-1 5/5, worst 8.275e-2** (the pack's own CPU float-order floor is 3.62e-1). The server loads the
-  same pack and reports `qwen4exp 7 of 48 layers`.
+  puts **7 of 48 layers** on the device under 6144 MiB, the PLE layer and the hyper-connection head among them;
+  teacher-forced on the five-token CPU oracle prompt: **top-1 5/5, worst 1.1418e-1 = 0.32x the pack's own 3.62e-1 CPU
+  float-order floor**. The same test file also has a hand-run prompt **past the indexer's dense width** (2060 tokens; the
+  width is `2048 + 4 - 1 = 2051`): the indexer's projections, pooling, norm/rope and block scores are device kernels, the
+  shared `selection` picks the cells from the downloaded scores, and the device attention masks to them. The server loads
+  the same pack and reports `qwen4exp 7 of 48 layers`.
+- `crates/strata-hip/tests/qwen4_synth_qsa.rs`: a synthetic `qwen4exp` with `top_k = 4` and `ratio = 4` (dense width 7)
+  runs all four layers, the PLE block and the device head: eight tokens, **top-1 8/8**, worst relative 1.2816e-1 (the
+  native IQ4_XS tolerance), and the QSA selection fires at position 7 (two selections). This is the device indexer test:
+  the worst is the same value the host-indexer version produced, so the selected cells agree.
 - `crates/strata-hip/tests/moe_hip.rs`: synthetic `qwen2moe` and `mixtral` (F32, Q8_0, Q2_K, tied head + biases) within
   1e-4 of the CPU engine; Q8_0 and most Q2_K cases are bit-identical. One real bug found by these runs: the device
   `f16_to_f32` mishandled **subnormal** half scales (a Q6_K super-scale), which the exact Q6_K test pinned; fixed.
@@ -91,10 +98,10 @@ serialized by a mutex.
 
 ## Limits / next slices
 
-- **`qwen4exp` slice limits:** the PLE n-gram block and the output head run on the CPU (the PLE layer is skipped by the
-  device plan), attention is dense (the context is refused past `indexer_top_k + ratio - 1`, where QSA starts), and QSA
-  itself, PLE on the device and the hyper-connection head are not ported. The context in the real run is 64, far inside
-  the dense budget.
+- **`qwen4exp` slice limits:** the QSA top-k itself still runs on the host over the downloaded block scores (the
+  projections, pooling, norm/rope and scores are device kernels, and the selection is the engine's own function so both
+  paths choose the same cells); the context is limited by the allocated cache and the server's own limit, not by the
+  dense width. Batched prefill and the S19 speculation/slot/prefix/KV-window/expert-cache features are still open.
 - **Layer split only**: the leading prefix fits VRAM and crosses the bus once per token; there is no batching, and the
   CPU tail's speed dominates. `device.vram_reserve_mib` / `device.vram_budget_mib` choose the split (the 30B run used the
   6 GB cap); the split plan is an estimate from tensor bytes plus KV and a 64 MiB scratch, and an allocation failure is

@@ -1,0 +1,160 @@
+//! A synthetic `qwen4exp` with a PLE layer and a tiny QSA dense budget, so the full device graph — hyper-connections,
+//! the sigmoid-gated delta net, gated attention, PLE, the indexer-selected masked attention and the device head — runs
+//! against the CPU reference (spec S11-R013, ADR 0019).
+#![allow(missing_docs)]
+
+pub struct Rng(u64);
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    pub fn byte(&mut self) -> u8 {
+        (self.next_u64() >> 56) as u8
+    }
+    pub fn unit(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+}
+
+pub fn kquant_rows(
+    rng: &mut Rng,
+    kind: strata_gpu::WeightKind,
+    rows: usize,
+    cols: usize,
+    scale: f32,
+) -> Vec<u8> {
+    use strata_gpu::WeightKind;
+    let bb = kind.block_bytes();
+    let scale_at: &[usize] = match kind {
+        WeightKind::F32 => &[],
+        WeightKind::Q8_0
+        | WeightKind::Q2_0
+        | WeightKind::Iq4Nl
+        | WeightKind::Iq2S
+        | WeightKind::Iq2Xxs
+        | WeightKind::Iq3Xxs
+        | WeightKind::Iq3S
+        | WeightKind::Iq4Xs => &[0],
+        WeightKind::Iq1M => &[],
+        WeightKind::Q4K | WeightKind::Q5K => &[0, 2],
+        WeightKind::Q6K => &[208],
+        WeightKind::Q2K => &[80, 82],
+        WeightKind::Q3K => &[108],
+    };
+    let blocks = rows * cols / kind.block();
+    let mut out = Vec::with_capacity(blocks * bb);
+    for _ in 0..blocks {
+        let start = out.len();
+        out.resize(start + bb, 0);
+        for b in &mut out[start..] {
+            *b = rng.byte();
+        }
+        for &at in scale_at {
+            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
+            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
+            out[start + at..start + at + 2]
+                .copy_from_slice(&strata_gguf::f32_to_f16(d).to_le_bytes());
+        }
+        if kind == WeightKind::Iq1M {
+            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
+            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
+            let bits = u32::from(strata_gguf::f32_to_f16(d));
+            for k in 0..4 {
+                let at = start + 49 + 2 * k;
+                let nib = ((bits >> (4 * k)) & 0xF) as u8;
+                out[at] = (out[at] & 0x0F) | (nib << 4);
+            }
+        }
+    }
+    out
+}
+
+#[path = "../../strata-gpu/tests/common/qwen4.rs"]
+mod qwen4;
+
+use qwen4::{Cfg4, Kinds4};
+use strata_engine::model4::Qwen4Exp;
+use strata_gguf::{GgmlType, GgufSet};
+use strata_hip::Hip;
+use strata_hip::model4::{HipQwen4, plan_layers};
+
+fn argmax(v: &[f32]) -> usize {
+    let mut b = 0;
+    for (i, &x) in v.iter().enumerate() {
+        if x > v[b] {
+            b = i;
+        }
+    }
+    b
+}
+
+// covers S11-R013
+#[test]
+fn qwen4exp_ple_and_qsa_run_on_the_device() {
+    let Some(hip) =
+        (if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+            eprintln!("SKIP: no HIP device");
+            None
+        } else {
+            Some(Hip::open().expect("hip"))
+        })
+    else {
+        return;
+    };
+    // `top_k = 4`, `ratio = 4`: the dense-equivalent width is 7 cells, so position 7 selects.
+    let cfg = Cfg4 {
+        ple_layer: Some(2),
+        ple_type: GgmlType::F32,
+        index_ratio: 4,
+        index_heads: 2,
+        index_dim: 32,
+        index_top_k: 4,
+        index_tensors: true,
+        ..Cfg4::base(81, Kinds4::a(), GgmlType::Bf16)
+    };
+    let p = std::env::temp_dir().join(format!("strata-qwen4-qsa-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen4::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let cpu = Qwen4Exp::load(&set).expect("cpu qwen4");
+    assert!(cpu.hp.ple.is_some() && cpu.hp.index.is_some());
+    let mask = plan_layers(&set, 8, u64::MAX / 2).expect("plan");
+    assert!(
+        mask.iter().all(|&b| b),
+        "all four layers fit a half-space budget"
+    );
+    let mut model = HipQwen4::load_split(hip, &set, 8, &mask).expect("hip qwen4");
+    let mut st = cpu.new_state();
+    let prompt = [5u32, 17, 3, 90, 41, 41, 8, 63];
+    let mut worst = 0f32;
+    for (pos, &tok) in prompt.iter().enumerate() {
+        let want = cpu.forward(&mut st, tok, None).expect("cpu forward");
+        let got = model.forward(tok).expect("hip forward");
+        assert_eq!(got.len(), want.len());
+        let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+        let err = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs() / scale)
+            .fold(0f32, f32::max);
+        worst = worst.max(err);
+        assert_eq!(argmax(&got), argmax(&want), "position {pos}");
+    }
+    eprintln!(
+        "HIP qwen4 full synthetic (PLE + QSA): worst relative {worst:e}, {} QSA selections",
+        model.debug_qsa_calls()
+    );
+    assert_eq!(model.device_layers(), 4);
+    assert!(
+        model.debug_qsa_calls() >= 1,
+        "the QSA selection path never ran past the dense width"
+    );
+    assert!(worst < 2e-1, "worst {worst:e}");
+    drop(set);
+    let _ = std::fs::remove_file(&p);
+}

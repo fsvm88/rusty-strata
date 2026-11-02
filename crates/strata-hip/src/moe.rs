@@ -647,6 +647,7 @@ impl<'a> HipMoe<'a> {
                 &kv[il].k,
                 &kv[il].v,
                 None,
+                None,
                 pos + 1,
                 s.n_head,
                 s.nkv,

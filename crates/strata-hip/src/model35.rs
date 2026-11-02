@@ -658,6 +658,7 @@ impl<'a> HipQwen35<'a> {
                         &cache.k,
                         &cache.v,
                         Some(&w.gate_a),
+                        None,
                         pos + 1,
                         self.hp.n_head,
                         self.hp.n_head_kv,
@@ -665,6 +666,7 @@ impl<'a> HipQwen35<'a> {
                         &w.scores,
                         &w.att,
                     )?;
+                    hip.quantize_q8_0(&w.att, &w.q8d, &w.q8s, self.hp.head_dim * self.hp.n_head)?;
                     a.o.matvec(hip, None, &w.att, q8, &w.mixed)?;
                 }
                 Mixer35::Linear(l) => {
@@ -735,6 +737,7 @@ impl<'a> HipQwen35<'a> {
                         false,
                         &w.normed,
                     )?;
+                    hip.quantize_q8_0(&w.normed, &w.q8d, &w.q8s, self.hp.value_dim())?;
                     l.out.matvec(hip, None, &w.normed, q8, &w.mixed)?;
                 }
             }

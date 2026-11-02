@@ -33,6 +33,35 @@ impl IndexHp {
     }
 }
 
+/// The cell set a query selects from `scores` (one per complete block): the incomplete tail is always visible, then
+/// the best complete blocks fill the `top_k + ratio - 1` cell budget, the last block contributing a partial slice when
+/// the budget does not end on a block boundary. Ascending. Ties keep the lower block first (ggml leaves them
+/// unspecified). Shared with the HIP engine so both select the same cells.
+#[must_use]
+pub fn selection(scores: &[f32], n_cells: usize, ratio: usize, width: usize) -> Vec<usize> {
+    let tail_start = n_cells / ratio * ratio;
+    let n_blocks = tail_start / ratio;
+    let mut order: Vec<usize> = (0..n_blocks).collect();
+    order.sort_by(|&a, &b| {
+        scores[b]
+            .partial_cmp(&scores[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    let budget = width - (n_cells - tail_start);
+    let (whole, rest) = (budget / ratio, budget % ratio);
+    let mut cells: Vec<usize> = (tail_start..n_cells).collect();
+    for &b in &order[..whole] {
+        cells.extend(b * ratio..(b + 1) * ratio);
+    }
+    if rest > 0 {
+        let b = order[whole];
+        cells.extend(b * ratio..b * ratio + rest);
+    }
+    cells.sort_unstable();
+    cells
+}
+
 /// One layer's indexer weights.
 pub struct IndexWeights<'a> {
     /// Query projection `[n_embd] -> [n_head * dim]`.
@@ -189,26 +218,6 @@ impl IndexCache {
         };
         let scores: Vec<f32> = (0..n_blocks).map(score).collect();
         trace("indexer_score", &scores);
-        let mut order: Vec<usize> = (0..n_blocks).collect();
-        // best first; equal scores keep the lower block first (ggml leaves ties unspecified)
-        order.sort_by(|&a, &b| {
-            scores[b]
-                .partial_cmp(&scores[a])
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.cmp(&b))
-        });
-        let budget = width - (n_cells - tail_start);
-        let (whole, rest) = (budget / r, budget % r);
-        let mut cells: Vec<usize> = (tail_start..n_cells).collect();
-        for &b in &order[..whole] {
-            cells.extend(b * r..(b + 1) * r);
-        }
-        if rest > 0 {
-            // the budget does not end on a block boundary: the next-best block gives its first cells
-            let b = order[whole];
-            cells.extend(b * r..b * r + rest);
-        }
-        cells.sort_unstable();
-        Some(cells)
+        Some(selection(&scores, n_cells, r, width))
     }
 }

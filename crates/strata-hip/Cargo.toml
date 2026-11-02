@@ -12,6 +12,7 @@ strata-engine = { path = "../strata-engine" }
 strata-gguf = { path = "../strata-gguf" }
 
 [dev-dependencies]
+strata-gpu = { path = "../strata-gpu" }
 strata-template = { path = "../strata-template" }
 strata-tok = { path = "../strata-tok" }
 
