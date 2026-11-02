@@ -588,6 +588,16 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - Remaining: the qwen2moe seed-12 fixture (U12 deliberately not committed: its 2.8e-3 Q8_0 head flip exceeds the 1e-4
   tolerance and needs the bit-exact llama float order; the spec records the decision), HIP and vision (blocked).
 
+## S17c-U12: the qwen2moe seed-12 known-deviation fixture
+- Generated the seed-12 Q8_0 synthetic qwen2moe (`write_oracle_gguf_q8` with `STRATA_ORACLE_SEED=12`), ran the committed
+  llama.cpp oracle harness (`oracle_qwen3moe`) on the shared prompt `5 17 3 90 41 41 8 63 2`, and committed
+  `testdata/oracle/qwen2moe_synth_q8_seed12_f32.txt` with the provenance header (gguf sha256 e98082..., 263,552 bytes).
+- `qwen2moe_oracle.rs::the_seed_12_known_deviation_fixture_reads_back` pins the U12 deviation: every logit within 5e-3
+  (measured **2.828e-3**) with top-1 equal, and it fails if the deviation disappears. The general seed-55 1e-4 bound is
+  unchanged. S17c's U12 and the README open list are updated.
+- CI exit 0 (280 test results), coverage 530/520. Remaining: HIP and vision (blocked), the seed-2 9.5e-3 model (not
+  committed), and the non-requirement measurements.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

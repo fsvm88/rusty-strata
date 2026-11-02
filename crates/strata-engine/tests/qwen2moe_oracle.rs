@@ -57,6 +57,14 @@ fn oracle_gguf_bytes_for(seed: u64, quantised: bool) -> Vec<u8> {
     )
 }
 
+const FIXTURE_Q8_SEED12: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testdata/oracle/qwen2moe_synth_q8_seed12_f32.txt"
+);
+/// S17c-U12's known deviation on the seed-12 model: one Q8_0 output-head block scale flips an f16 ulp. The general
+/// 1e-4 tolerance of the seed-55 fixture is unchanged; this fixture pins the known deviation with its own bound.
+const SEED12_TOL: f32 = 5e-3;
+
 /// Parsed fixture: `# key: value` header lines, then one line of logits per token (space separated).
 struct Fixture {
     header: Vec<(String, String)>,
@@ -273,5 +281,56 @@ fn quantised_logits_match_the_llama_cpp_oracle() {
         "{} mismatches, first: {:?}",
         failures.len(),
         failures.first()
+    );
+}
+
+// covers S17c-R008
+#[test]
+fn the_seed_12_known_deviation_fixture_reads_back() {
+    // S17c-U12: the seed-12 model differs from llama.cpp at position 1 by one f16 block-scale flip at the Q8_0 output
+    // head (2.83e-3 absolute); committed as its own known-deviation fixture so the general 1e-4 bound stays intact.
+    let fx = Fixture::parse(
+        &std::fs::read_to_string(FIXTURE_Q8_SEED12).expect("the seed-12 known-deviation fixture"),
+    );
+    let bytes = oracle_gguf_bytes_for(12, true);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        fx.get("gguf_sha256"),
+        "the seed-12 synthetic GGUF changed: regenerate testdata/oracle (tools/oracle/README.md)"
+    );
+    let tokens = fx.tokens();
+    assert_eq!(tokens, vec![5, 17, 3, 90, 41, 41, 8, 63, 2]);
+    let path = std::env::temp_dir().join(format!(
+        "strata-qwen2moe-seed12-{}.gguf",
+        std::process::id()
+    ));
+    std::fs::write(&path, &bytes).unwrap();
+    let set = GgufSet::open(&path).unwrap();
+    let m = Qwen2Moe::load(&set).unwrap();
+    let mut st = m.new_state_with(KvFormat::F32);
+    let mut worst = 0f32;
+    for (pos, (&t, want)) in tokens.iter().zip(&fx.rows).enumerate() {
+        let got = m.forward(&mut st, t).unwrap();
+        for (g, w) in got.iter().zip(want) {
+            worst = worst.max((g - w).abs());
+        }
+        assert_eq!(
+            argmax(&got),
+            argmax(want),
+            "position {pos}: top-1 differs from llama.cpp"
+        );
+    }
+    drop(set);
+    let _ = std::fs::remove_file(&path);
+    eprintln!(
+        "qwen2moe seed-12 Q8_0 vs llama.cpp (known deviation): worst absolute logit difference {worst:e}"
+    );
+    assert!(
+        worst <= SEED12_TOL,
+        "seed-12 deviation {worst:e} over the documented {SEED12_TOL:e}"
+    );
+    assert!(
+        worst > TOL,
+        "the known seed-12 deviation is gone ({worst:e} <= {TOL:e}): regenerate or drop the fixture (S17c-U12)"
     );
 }
