@@ -1495,6 +1495,47 @@ impl Stack {
     /// `trace` set.
     ///
     /// # Errors
+    /// The logits after every token of `tokens` on a **whole-model** stack (`K = N`, a head and a device embedding), one
+    /// row per token (S19-R114's whole-model window): the device runs each token through its normal per-token path and
+    /// the head's logits are read back per row. This is what lets a lookup draft be verified without a CPU tail; it
+    /// costs one readback per token, which is why it is the window's fallback and not the prefill path.
+    ///
+    /// # Errors
+    /// [`GpuError::Unsupported`] without a head or a device embedding; [`GpuError::TokenOutOfRange`] for an id outside the
+    /// vocabulary; [`GpuError::ContextFull`] when the window does not fit; the device errors.
+    pub fn window_tokens(&mut self, gpu: &Gpu, tokens: &[u32]) -> Result<Vec<f32>, GpuError> {
+        let Some((_, vocab)) = self.head else {
+            return Err(GpuError::Unsupported(
+                "a whole-model window needs a head and a device embedding".into(),
+            ));
+        };
+        let Some(em_vocab) = self.embed.as_ref().map(|e| e.vocab) else {
+            return Err(GpuError::Unsupported(
+                "a whole-model window needs a head and a device embedding".into(),
+            ));
+        };
+        if tokens.is_empty() {
+            return Err(GpuError::Shape("a window needs at least one token".into()));
+        }
+        if self.pos + tokens.len() > self.max_ctx {
+            return Err(GpuError::ContextFull {
+                pos: self.pos,
+                max: self.max_ctx,
+            });
+        }
+        let mut rows = Vec::with_capacity(tokens.len() * vocab);
+        for &t in tokens {
+            if t as usize >= em_vocab {
+                return Err(GpuError::Shape(format!(
+                    "token {t} is outside the vocabulary of {em_vocab} rows"
+                )));
+            }
+            let _ = self.forward_token(gpu, t)?;
+            rows.extend(self.logits_host(gpu)?);
+        }
+        Ok(rows)
+    }
+
     /// [`GpuError::Unsupported`] on an untraced stack; the readback errors otherwise.
     pub fn trace(&self, gpu: &Gpu) -> Result<StackTrace, GpuError> {
         if self.traces.is_empty() {

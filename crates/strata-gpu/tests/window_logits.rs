@@ -43,7 +43,9 @@ fn a_window_returns_every_row_and_leaves_the_same_state() {
     };
     let set = GgufSet::from_bytes(fixture::write(&config())).expect("fixture gguf");
     let a: Vec<u32> = (1..=6).collect();
-    for k in 0..LAYERS {
+    // K = N included: the whole model on the device has no CPU tail, and since S19-R114's whole-model window head its
+    // window is the device's own per-token path (one head readback per row), so the same equality must hold at K = N.
+    for k in 0..=LAYERS {
         // the per-token path: one row per token
         let mut one = load(&gpu, &set, k);
         let mut want = Vec::new();
@@ -69,16 +71,9 @@ fn a_window_returns_every_row_and_leaves_the_same_state() {
         );
         println!("window K={k}: 6 tokens, 6 rows bit-equal, state and slot file equal");
     }
-    // K = N: no CPU tail, so the window head is not built: a typed refusal
-    let mut full = load(&gpu, &set, LAYERS);
-    match full.window_logits(&gpu, &a) {
-        Err(EngineError::Gpu(GpuError::Unsupported(m))) => {
-            assert!(m.contains("CPU tail"), "{m}");
-        }
-        other => panic!("K=N: expected an Unsupported refusal, got {other:?}"),
-    }
-    assert_eq!(full.positions(), 0, "a refusal changes nothing");
-    println!("window K=N: refused (the whole-model window head is not built, S19-R114)");
+    println!(
+        "window K=N: the whole-model window head runs the per-token device path, rows bit-equal"
+    );
 }
 
 // covers S19-R114

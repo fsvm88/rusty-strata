@@ -319,3 +319,66 @@ fn adapting_the_expert_tier_moves_the_placement_and_keeps_the_output() {
     let err = rel_err(&ls, &la);
     assert!(err < TOL, "after the adaptation, rel err {err:.3e}");
 }
+
+// covers S19-R114
+/// The whole-model window head (S19-R114's open half): with K = N there is no CPU tail, and the window runs the device's
+/// own per-token path (head included), one logits row per token. Every row must be **bit-for-bit** the per-token
+/// `step_logits` row, and the engine must accept drafts on it (the server's gate is exercised by `staged_expert_cache`).
+#[test]
+fn a_whole_model_window_matches_the_per_token_device_path_bit_for_bit() {
+    let Some(gpu) =
+        gpu_or_skip("a_whole_model_window_matches_the_per_token_device_path_bit_for_bit")
+    else {
+        return;
+    };
+    let cfg = Cfg {
+        family: Family::Qwen3Moe,
+        n_layer: 3,
+        ..Cfg::base(Family::Qwen3Moe, 0x3C_00C4)
+    };
+    let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf");
+    let opts = || EngineOptions {
+        budget: u64::MAX,
+        kv_capacity: 16,
+    };
+    // the whole model on the device: a head, no CPU tail
+    let n_layer = 3;
+    let mut whole = HybridEngine::load(&gpu, &set, opts(), Split::Layers(n_layer)).expect("K = N");
+    assert_eq!(
+        whole.split_k(),
+        n_layer,
+        "the whole model must be on the device"
+    );
+    assert!(!whole.staged_expert_cache());
+
+    let window = [3u32, 7, 1, 9];
+    let rows = whole
+        .window_logits(&gpu, &window)
+        .expect("whole-model window");
+    let vocab = rows.len() / window.len();
+    assert_eq!(rows.len(), window.len() * vocab);
+
+    // the same tokens through the per-token path on a fresh engine
+    let mut per_token =
+        HybridEngine::load(&gpu, &set, opts(), Split::Layers(n_layer)).expect("K = N again");
+    for (i, &t) in window.iter().enumerate() {
+        let (_, want) = per_token.step_logits(&gpu, t).expect("per-token step");
+        let got = &rows[i * vocab..(i + 1) * vocab];
+        assert_eq!(
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "window row {i} is not bit-identical to the per-token row"
+        );
+    }
+    // and the window advanced the sequence like the per-token path did
+    let (a, la) = whole.step_logits(&gpu, 5).expect("whole continuation");
+    let (b, lb) = per_token
+        .step_logits(&gpu, 5)
+        .expect("per-token continuation");
+    assert_eq!(a, b);
+    assert_eq!(la, lb);
+    println!(
+        "whole-model window: {} rows bit-identical, continuation equal",
+        window.len()
+    );
+}

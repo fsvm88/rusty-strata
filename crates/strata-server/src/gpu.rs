@@ -36,7 +36,8 @@ pub struct GpuOptions {
     /// Sampled tokens by Gumbel-max, as the CPU engine's `gumbel`.
     pub gumbel: bool,
     /// Longest prompt-lookup draft verified per step (0 = off; S19-R115). Used only when the live engine can window
-    /// (a dense prefix with a CPU tail, `K < N`); a whole-model-on-device split keeps plain decoding.
+    /// (a dense prefix with a CPU tail, or the whole model on the device since S19-R114's whole-model window head); a
+    /// staged expert-cache engine keeps plain decoding.
     pub spec_draft: usize,
     /// Expert bytes the last device layer keeps resident (`device.expert_cache_mib`), `None` for all of them (ADR 0018
     /// slice 4). A correctness path with per-token readbacks, not a speed feature.
@@ -665,13 +666,14 @@ impl Engine for GpuBackedEngine {
         // per step otherwise. The text never changes (S06-R001): a draft is kept only when plain decoding would have
         // produced it.
         let drafting = match h {
-            Live::Dense(d) => self.options.spec_draft > 0 && d.split_k() < d.layers(),
+            // K = N is drafting-capable too since the whole-model window head (S19-R114's open half)
+            Live::Dense(d) => self.options.spec_draft > 0 && !d.staged_expert_cache(),
             _ => false,
         };
         if self.options.spec_draft > 0 && !drafting {
             tracing::info!(
                 target: "strata::request",
-                "lookup drafts are idle: this engine has no window head (K = N or a recurrent engine, S19-R115)"
+                "lookup drafts are idle: this engine has no window head (a staged expert-cache engine or a recurrent one, S19-R115)"
             );
         }
         let max_draft = if drafting { self.options.spec_draft } else { 0 };
@@ -808,13 +810,13 @@ impl Decoder for Run<'_> {
         self.last.clone_from(&logits);
         Ok(logits)
     }
-    /// A verify window (S19-R114/R115): the logits after **every** token, in feeding order. On a dense engine with a
-    /// CPU tail the device prefix runs the window as chunks and the CPU tail (with the head) runs per token; without
-    /// one (the whole model on the device, or a recurrent engine) the tokens are fed one by one and every row kept
-    /// (correct, no gain; the drafts are off there by construction).
+    /// A verify window (S19-R114/R115): the logits after **every** token, in feeding order. A dense device engine runs
+    /// the window head — as chunks with a CPU tail (`K < N`), or, on the whole model (`K = N`), the device's own
+    /// per-token path with a head readback per row; a staged expert-cache engine and the recurrent engines feed the
+    /// tokens one by one and keep every row (correct, no gain; the drafts are off there by construction).
     fn feed_all(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         if let Live::Dense(d) = self.h
-            && d.split_k() < d.layers()
+            && !d.staged_expert_cache()
         {
             return match d.window_logits(self.gpu, tokens) {
                 Ok(rows) => {

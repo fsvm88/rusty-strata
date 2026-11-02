@@ -477,6 +477,18 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - Remaining in ADR 0018: slice 5 (`/v1/vram`, adaptive tier). Also open: S19 window head for K=N, MTP on the device,
   speculation on the recurrent engines, S07-R005, S16-R007.
 
+## S19-R114: the whole-model window head (K = N)
+- `Stack::window_tokens`: on a whole-model stack (head + device embedding) run each token through the normal per-token
+  path and read the head's logits per row. `HybridEngine::window_run` takes it when there is no CPU tail, and
+  `window_logits` no longer refuses `K = N`.
+- Server: the drafting gate and `Run::feed_all` now use the window whenever the live engine is `Live::Dense` and not a
+  staged expert-cache engine, so a whole-model split drafts too.
+- **Evidence:** `tests/window_logits.rs` extended to `K = N` (6 rows bit-identical to `step_logits`, same position,
+  history and slot file); `tests/expert_cache.rs::a_whole_model_window_matches_the_per_token_device_path_bit_for_bit`
+  (4 rows bit-identical, continuation equal); `gpu_backed.rs::a_whole_model_on_the_device_verifies_drafts_with_its_window_head`
+  (3 drafts proposed, text equal to the CPU engine). Gates: workspace 210 binaries exit 0, GPU-feature server/CLI 66.
+- Still open: MTP drafting on the device, speculation on the recurrent engines, S07-R005, S16-R007.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

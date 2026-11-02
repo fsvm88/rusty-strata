@@ -263,25 +263,45 @@ fn lookup_drafts_do_not_change_the_device_text() {
 
 // covers S19-R115
 #[test]
-fn a_whole_model_on_the_device_keeps_drafts_idle() {
+fn a_whole_model_on_the_device_verifies_drafts_with_its_window_head() {
     if !device_or_skip("a_whole_model_on_the_device_keeps_drafts_idle") {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let path = write_model(dir.path());
-    // K = N: no CPU tail, so no window head: the draft length is set but plain decoding runs
-    let eng = device_draft(&path, 256, Split::Refuse, 4).unwrap();
-    let prompt: Vec<u32> = vec![97, 98, 99, 100, 97, 98, 99];
-    let (got, st) = generate(&eng, &request(prompt, 8, 0.0, 1));
+    // K = N: the whole model on the device. Since S19-R114's whole-model window head this split verifies drafts too, so
+    // the invariant is the one that matters (S06-R001): the text is the CPU engine's, draft or no draft.
     let cpu = CpuEngine::open_lazy(&path, "m", 256).unwrap();
-    let (want, _) = generate(&cpu, &request(vec![97, 98, 99, 100, 97, 98, 99], 8, 0.0, 1));
+    // the same fixed-point search as the K = 1 test (S06-R030): a prompt whose last pair was earlier followed by exactly
+    // the token the model produces next, so the lookup drafter has a proposal
+    let mut found = None;
+    'fixed: for prefix in [vec![1u32, 2, 3], vec![4, 5, 6, 7], vec![9, 8]] {
+        for (a, b) in [(97u32, 98u32), (65, 66), (200, 201)] {
+            for g in 0..256u32 {
+                let mut candidate = prefix.clone();
+                candidate.extend([a, b, g, a, b]);
+                let (tokens, _) = generate(&cpu, &request(candidate.clone(), 1, 0.0, 1));
+                if tokens.first() == Some(&g) {
+                    found = Some(candidate);
+                    break 'fixed;
+                }
+            }
+        }
+    }
+    let prompt = found.expect("the fixture must have a fixed point");
+    let eng = device_draft(&path, 256, Split::Refuse, 4).unwrap();
+    let (got, st) = generate(&eng, &request(prompt.clone(), 8, 0.0, 1));
+    let (want, _) = generate(&cpu, &request(prompt, 8, 0.0, 1));
     assert_eq!(got, want, "the text is the CPU engine's");
-    assert_eq!(
-        (st.draft_proposed, st.draft_accepted),
-        (0, 0),
-        "a whole-model split proposes nothing"
+    assert!(
+        st.draft_proposed > 0,
+        "the whole-model window head must feed the lookup drafter (proposed {})",
+        st.draft_proposed
     );
-    println!("whole-model split: draft length set but no window head, plain decoding, text equal");
+    println!(
+        "whole-model split: proposed {}, accepted {}, text equal to the CPU engine",
+        st.draft_proposed, st.draft_accepted
+    );
 }
 
 // covers S19-R072, S19-R074

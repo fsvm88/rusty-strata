@@ -1627,12 +1627,8 @@ impl<'a> HybridEngine<'a> {
                 max: self.kv_capacity,
             });
         }
-        if self.tail.is_none() {
-            return Err(EngineError::Gpu(GpuError::Unsupported(
-                "window logits need a CPU tail (K < N): the whole-model window head is not built (S19-R114)"
-                    .into(),
-            )));
-        }
+        // K = N: the whole model is on the device, so the window is the device's own per-token path with a head
+        // (S19-R114's whole-model half); a staged engine has no window at all (ADR 0018 option 1)
         let r = match self.window_run(gpu, tokens) {
             Err(EngineError::Gpu(GpuError::DeviceLost { reason })) if self.device.is_some() => {
                 // the device work of the window did not reach the CPU: replay and run it on the CPU (S19-R065)
@@ -1660,6 +1656,15 @@ impl<'a> HybridEngine<'a> {
     /// per token on the residuals. Without a device (`K = 0`, and after a device loss, D10) the whole window runs on
     /// the CPU tail, exactly as [`HybridEngine::step_logits`] runs one token there.
     fn window_run(&mut self, gpu: &Gpu, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
+        if self.tail.is_none() {
+            // the whole model on the device: the normal per-token path, one logits row per token (bit-for-bit its own)
+            let Some(dev) = self.device.as_mut().and_then(DeviceStacks::single_mut) else {
+                return Err(EngineError::Gpu(GpuError::Unsupported(
+                    "a window needs a device prefix".into(),
+                )));
+            };
+            return Ok(dev.window_tokens(gpu, tokens)?);
+        }
         let e = self.n_embd;
         if self.device.as_ref().is_some_and(DeviceStacks::is_staged) {
             return Err(EngineError::Gpu(GpuError::Unsupported(
@@ -2000,6 +2005,12 @@ impl<'a> HybridEngine<'a> {
         Spec::from_set(self.set)
             .map(|s| s.moe_shape(self.kv_capacity).n_expert)
             .unwrap_or(0)
+    }
+
+    /// Whether the device prefix is the staged expert-cache shape (ADR 0018 option (1)), which has no window head.
+    #[must_use]
+    pub fn staged_expert_cache(&self) -> bool {
+        self.device.as_ref().is_some_and(DeviceStacks::is_staged)
     }
 
     /// Whether the last device layer carries an expert residency (ADR 0018 slice 4).
