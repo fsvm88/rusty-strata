@@ -61,9 +61,16 @@ const FIXTURE_Q8_SEED12: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../testdata/oracle/qwen2moe_synth_q8_seed12_f32.txt"
 );
+const FIXTURE_Q8_SEED2: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testdata/oracle/qwen2moe_synth_q8_seed2_f32.txt"
+);
 /// S17c-U12's known deviation on the seed-12 model: one Q8_0 output-head block scale flips an f16 ulp. The general
 /// 1e-4 tolerance of the seed-55 fixture is unchanged; this fixture pins the known deviation with its own bound.
 const SEED12_TOL: f32 = 5e-3;
+/// The same cause on the seed-2 model (model 3), measured at 9.50e-3 absolute (1.7e-3 of the largest logit); its own
+/// bound, and the general 1e-4 tolerance is unchanged.
+const SEED2_TOL: f32 = 2e-2;
 
 /// Parsed fixture: `# key: value` header lines, then one line of logits per token (space separated).
 struct Fixture {
@@ -289,21 +296,35 @@ fn quantised_logits_match_the_llama_cpp_oracle() {
 fn the_seed_12_known_deviation_fixture_reads_back() {
     // S17c-U12: the seed-12 model differs from llama.cpp at position 1 by one f16 block-scale flip at the Q8_0 output
     // head (2.83e-3 absolute); committed as its own known-deviation fixture so the general 1e-4 bound stays intact.
+    assert_known_deviation(FIXTURE_Q8_SEED12, 12, SEED12_TOL, "seed-12");
+}
+
+// covers S17c-R008
+#[test]
+fn the_seed_2_known_deviation_fixture_reads_back() {
+    // S17c-U12's other sampled model (seed 2 = model 3; the generator uses seed | 1): 9.50e-3 at one position, the same
+    // one-flip-at-the-Q8_0-output-head cause. Its own fixture and bound; the general 1e-4 tolerance is unchanged.
+    assert_known_deviation(FIXTURE_Q8_SEED2, 2, SEED2_TOL, "seed-2");
+}
+
+/// Reads a known-deviation fixture, checks the GGUF hash matches the fixture's header, and runs the engine's row-by-row
+/// forward: every logit within `tol` of llama.cpp's, top-1 equal, and the deviation still above the general [`TOL`] (so a
+/// fix must regenerate or drop the fixture rather than silently pass).
+fn assert_known_deviation(path: &str, seed: u64, tol: f32, tag: &str) {
     let fx = Fixture::parse(
-        &std::fs::read_to_string(FIXTURE_Q8_SEED12).expect("the seed-12 known-deviation fixture"),
+        &std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("{tag}: the known-deviation fixture: {e}")),
     );
-    let bytes = oracle_gguf_bytes_for(12, true);
+    let bytes = oracle_gguf_bytes_for(seed, true);
     assert_eq!(
         format!("{:x}", Sha256::digest(&bytes)),
         fx.get("gguf_sha256"),
-        "the seed-12 synthetic GGUF changed: regenerate testdata/oracle (tools/oracle/README.md)"
+        "{tag}: the synthetic GGUF changed: regenerate testdata/oracle (tools/oracle/README.md)"
     );
     let tokens = fx.tokens();
-    assert_eq!(tokens, vec![5, 17, 3, 90, 41, 41, 8, 63, 2]);
-    let path = std::env::temp_dir().join(format!(
-        "strata-qwen2moe-seed12-{}.gguf",
-        std::process::id()
-    ));
+    assert_eq!(tokens, vec![5, 17, 3, 90, 41, 41, 8, 63, 2], "{tag}");
+    let path =
+        std::env::temp_dir().join(format!("strata-qwen2moe-{tag}-{}.gguf", std::process::id()));
     std::fs::write(&path, &bytes).unwrap();
     let set = GgufSet::open(&path).unwrap();
     let m = Qwen2Moe::load(&set).unwrap();
@@ -317,20 +338,20 @@ fn the_seed_12_known_deviation_fixture_reads_back() {
         assert_eq!(
             argmax(&got),
             argmax(want),
-            "position {pos}: top-1 differs from llama.cpp"
+            "{tag}: position {pos}: top-1 differs from llama.cpp"
         );
     }
     drop(set);
     let _ = std::fs::remove_file(&path);
     eprintln!(
-        "qwen2moe seed-12 Q8_0 vs llama.cpp (known deviation): worst absolute logit difference {worst:e}"
+        "qwen2moe {tag} Q8_0 vs llama.cpp (known deviation): worst absolute logit difference {worst:e}"
     );
     assert!(
-        worst <= SEED12_TOL,
-        "seed-12 deviation {worst:e} over the documented {SEED12_TOL:e}"
+        worst <= tol,
+        "{tag}: deviation {worst:e} over the documented {tol:e}"
     );
     assert!(
         worst > TOL,
-        "the known seed-12 deviation is gone ({worst:e} <= {TOL:e}): regenerate or drop the fixture (S17c-U12)"
+        "{tag}: the known deviation is gone ({worst:e} <= {TOL:e}): regenerate or drop the fixture (S17c-U12)"
     );
 }

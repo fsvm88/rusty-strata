@@ -229,15 +229,16 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
     reverted. A complete fix needs the attention, router and softmax/exp arithmetic of the llama.cpp CPU build as well; that changes
     every Q8_0 path and the S11 kernel contract, so it is a separate decision.
   - Ruled out as the cause: the shared gate (U9). The RMS norm: `attn_norm-0` is bit-identical, so the norm agrees.
-  - Consequence: the seed-12 model is committed as its **own known-deviation fixture**, not folded into
-    the 1e-4 claim: `testdata/oracle/qwen2moe_synth_q8_seed12_f32.txt` is llama.cpp's output on the seed-12 bytes and
-    `qwen2moe_oracle.rs::the_seed_12_known_deviation_fixture_reads_back` asserts every logit within **5e-3** (measured
-    2.828e-3) with top-1 equal, and fails if the deviation ever disappears (regenerate or drop the fixture). The general
-    1e-4 tolerance of the seed-55 test is unchanged, and removing the deviation still needs the bit-exact float order
-    described above. The qwen2moe Q8_0 claim is: agreement with llama.cpp on the committed seed 55 (4.8e-7), within
-    1.1e-6 on five of seven sampled models, and the seed-12 model at 2.828e-3 (one f16 scale flip, now pinned); the
-    seed-2 model's 9.5e-3 is not committed. The same kind of flip can occur on other inputs and is not bounded by the
-    1e-4 tolerance.
+  - Consequence: **both deviating models are committed as their own known-deviation fixtures**, not
+    folded into the 1e-4 claim: `testdata/oracle/qwen2moe_synth_q8_seed12_f32.txt` is llama.cpp's output on the seed-12
+    bytes and `qwen2moe_oracle.rs::the_seed_12_known_deviation_fixture_reads_back` asserts every logit within **5e-3**
+    (measured 2.828e-3) with top-1 equal; `testdata/oracle/qwen2moe_synth_q8_seed2_f32.txt` does the same for seed 2
+    (model 3) with a **2e-2** bound (measured 9.499e-3, top-1 equal). Each test fails if its deviation ever disappears
+    (regenerate or drop the fixture). The general 1e-4 tolerance of the seed-55 test is unchanged, and removing the
+    deviations still needs the bit-exact float order described above. The qwen2moe Q8_0 claim is: agreement with
+    llama.cpp on the committed seed 55 (4.8e-7), within 1.1e-6 on five of seven sampled models, and the two sampled
+    deviating models pinned by their own fixtures (2.828e-3 and 9.499e-3, one Q8_0 output-head flip each). The same
+    kind of flip can occur on other inputs and is not bounded by the 1e-4 tolerance.
   Mixtral and qwen3moe showed no such case in the same sweep (S17d-U6, S17b-R008).
 
 ## Test status
