@@ -598,6 +598,18 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - CI exit 0 (280 test results), coverage 530/520. Remaining: HIP and vision (blocked), the seed-2 9.5e-3 model (not
   committed), and the non-requirement measurements.
 
+## S17c-U12: the qwen2moe seed-2 known-deviation fixture
+- Generated the seed-2 (model 3) Q8_0 synthetic qwen2moe, ran the committed llama.cpp oracle harness on the shared prompt,
+  and committed `testdata/oracle/qwen2moe_synth_q8_seed2_f32.txt` (gguf sha256 3ecf0a..., 263,552 bytes).
+- `qwen2moe_oracle.rs` now shares one `assert_known_deviation` helper: seed 12 (5e-3 bound, measured 2.828e-3) and seed 2
+  (2e-2 bound, measured **9.499e-3**), both top-1 equal, both failing if the deviation disappears. The general seed-55
+  1e-4 bound is unchanged.
+- CI coverage for the switches: `crates/strata-cli/tests/spec_tuning.rs` (serve refuses `--spec-min-p` outside 0..=1 with a
+  usage error, the numeric `STRATA_SPEC_*` variables are typed errors, the launch plan reports `spec_min_p`). CI exit 0
+  (282 test results); workspace 1,050 tests / 215 binaries; coverage 530/520.
+- Remaining: the float-order fix itself (a separate decision; both deviations are now pinned), HIP and vision (blocked /
+  scope), and the non-requirement measurements.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*
