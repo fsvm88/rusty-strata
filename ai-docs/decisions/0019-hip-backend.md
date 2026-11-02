@@ -78,8 +78,11 @@ serialized by a mutex.
 
 ## Limits / next slices
 
-- **Architecture scope:** `qwen3moe`, `qwen2moe` and `mixtral` only. The recurrent `qwen4exp` and `qwen35moe` (delta-net,
-  gated attention, hyper-connections, PLE, QSA) are not ported.
+- **Architecture scope:** `qwen3moe`, `qwen2moe` and `mixtral` only. The recurrent `qwen4exp` and `qwen35moe` are not
+  ported: their real packs need IQ1_M/IQ2_S/IQ2_XXS/IQ3_XXS matvec kernels (the vendored `native_mmvq` set is
+  Q2_0/Q4_0/Q5_0/Q8_0/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS only) and their recurrent surface — GDN for `qwen35moe`;
+  delta-net, gated attention, hyper-connections, PLE and QSA for `qwen4exp` — is a separate kernel project. Adding those
+  kernels is the prerequisite for a port, not a wiring gap in this slice.
 - **Layer split only**: the leading prefix fits VRAM and crosses the bus once per token; there is no batching, and the
   CPU tail's speed dominates. `device.vram_reserve_mib` / `device.vram_budget_mib` choose the split (the 30B run used the
   6 GB cap); the split plan is an estimate from tensor bytes plus KV and a 64 MiB scratch, and an allocation failure is

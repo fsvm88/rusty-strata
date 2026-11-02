@@ -59,7 +59,7 @@ Backends declare capabilities (supported weight types, KV formats, fused ops); t
   `device.vram_reserve_mib`, capped by `device.vram_budget_mib`; the remaining layers and the head run on the CPU
   reference and the residual crosses the bus once per token. Quantised embedding kinds are gathered as one
   host-dequantised row per token. Real-file evidence: **Qwen3-30B-A3B Q4_K_M, 15 of 48 layers under 6144 MiB, 5 prompt
-  tokens, top-1 5/5, worst 5.479e-2 = 0.66x the file's own 8.309e-2 CPU float-order floor** (ignored hand-run test,
+  tokens, top-1 5/5, worst 5.656e-2 = 0.68x the file's own 8.309e-2 CPU float-order floor** (ignored hand-run test,
   7.6 s including the load). Limits of this slice: `qwen3moe`, `qwen2moe` and `mixtral` only, one sequence, f32 KV, no prefill/speculation/slots/prefix
   cache/expert cache, and no timing claim. Real files: Qwen3-30B Q4_K_M 15/48 layers, 5.656e-2 (0.68x floor); Qwen1.5-MoE
   Q2_K 24/24, 7.710e-2 (0.78x); Mixtral-8x7B Q2_K 11/32, 6.210e-2 (0.34x), all top-1 5/5 under 6144 MiB. The K-quants
