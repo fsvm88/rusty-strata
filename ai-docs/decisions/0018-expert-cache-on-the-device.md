@@ -53,7 +53,7 @@ non-resident experts for cold resident ones at most `max_swaps` times per period
 |---|---|---|
 | 1 | `strata-gpu::expert_residency::ExpertResidency` — the planner's `Placement` as a slot table, with the tests that it agrees with `plan` and never exceeds its byte budget | **built** |
 | 2 | the slot table as a device buffer + the expert kernels reading slots instead of expert ids; partial upload of a layer's expert stacks | pending |
-| 3 | the host fallback merge in the MoE step (routes out, CPU compute, weighted add) and the S08-R010 invariance test on a synthetic layer with a tiny budget | pending |
+| 3 | the host fallback merge in the MoE step (routes out, CPU compute, weighted add) and the S08-R010 invariance test on a synthetic layer with a tiny budget | **half built**: `moe::experts_contribution` computes a given set of experts and adds the weighted sum in router order, and a test asserts it reproduces the engine's routed sum bit for bit; the device's skip report and the merge are pending |
 | 4 | the engine-level wiring: `HybridEngine` chooses an expert budget when the layer split alone is not enough, and `--expert-cache` / `expert_cache_mib` config | pending |
 | 5 | `POST /v1/vram` (R016) and the adaptive tier (R013) | pending |
 
