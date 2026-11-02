@@ -28,6 +28,7 @@ mod delta;
 mod engine;
 mod engine35;
 mod engine4;
+mod expert_residency;
 mod gattn;
 mod gdn;
 mod gpu;
@@ -54,6 +55,7 @@ pub use engine::{
 };
 pub use engine4::{Hybrid4Engine, Plan4};
 pub use engine35::{Hybrid35Engine, Plan35};
+pub use expert_residency::{ExpertResidency, NOT_RESIDENT};
 pub use gattn::{GatedAttention, GattnShape, GattnWeights};
 pub use gdn::GdnStep;
 pub use gpu::{Gpu, GpuError, f32_bytes, free_vram_from};

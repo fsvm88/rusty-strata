@@ -423,6 +423,19 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - S22's "no real model start" limit is replaced by the measurement; the remaining gaps are a real assistant client and a
   minutes-long load through `wait_seconds`.
 
+## expert cache (queue point 5), slice 1: ADR + the residency table
+- **ADR 0018** (`ai-docs/decisions/0018-expert-cache-on-the-device.md`, proposed): the unit of residency is one expert's
+  three matrices; the planner decides and the engine obeys; the device keeps a `(layer, expert) -> slot` table published
+  atomically per submission (S08-R012); non-resident experts are computed on the CPU and merged in router order (S08-R010);
+  an allocation failure replans instead of aborting (R015); `POST /v1/vram` moves only the expert cache (R016); the
+  adaptive tier (R013) is off by default. Five slices, with the state of each.
+- **Slice 1 built:** `strata_gpu::expert_residency::ExpertResidency` (all-resident default, `from_placement`, dense
+  `slots()`, `slot_map_bytes()` for the storage buffer, `layer_slots`), 6 tests: planner agreement, budget respected,
+  bigger budget superset, empty placement = all host, byte layout, model order. No consumer yet (slices 2-3) - stated in
+  the ADR and the spec.
+- Not started: the partial upload, the kernels reading slots, the host-fallback merge, the engine wiring, `/v1/vram`, the
+  adaptive tier.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*
