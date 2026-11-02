@@ -718,6 +718,22 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - **Remaining:** the recurrent `qwen4exp` and `qwen35moe` (delta-net, gated attention, hyper-connections, PLE, QSA) are not
   ported; prefill/speculation/slots/prefix cache/expert cache and timing are also still open.
 
+## HIP qwen35moe and the IQ2/IQ3 matvec kernels
+- **IQ kernels:** IQ2_XXS (66-byte blocks) and IQ3_XXS (98) are on the exact Q8_K path, using the device-visible
+  `ggml-common.h` codebook tables; `Mat` routes them like Q2_K..Q6_K. Synthetic qwen2moe IQ2_XXS/IQ3_XXS whole-model
+  comparisons are 1.8e-7/2.6e-7. This is what the real Qwen3.6 pack (IQ2_XXS experts, IQ3_XXS down) needed.
+- **`model35.rs`:** qwen35moe loader/forward/layer split. New kernels: GDN causal conv+SiLU, L2 norm (f64), delta-rule
+  recurrence (the CPU `delta_step` order), gated head norm, gated-attention query split and sigmoid output gate; imrope
+  text sections (extra-track pairs unrotated); QK norm+RoPE with `n_rot < head_dim`; shared-expert MoE with renormalised
+  top-k. Reset zeroes conv/recurrent state; CPU tail is the remaining layers + head.
+- **Evidence:** real Qwen3.6-35B-A3B IQ2_M under 6144 MiB, 21 of 40 layers on the device, teacher-forced five-token CPU
+  prompt: **top-1 5/5, worst 7.122e-2** (the qwen35 CPU-vs-llama layer oracle's worst is 6.94e-2; no self-generated text
+  equality is claimed on this sensitive pack). Server: `HipEngine::open_with_budget` loads it and reports
+  "qwen35moe 21 of 40 layers". The direct real model test passes.
+- **Still not ported:** `qwen4exp` — hyper-connections, PLE, QSA, sigmoid-gated delta net; its pack also needs IQ2_S/
+  IQ1_M. This is the remaining architecture.
+- Gates: workspace 1,067 tests / 223 binaries; `scripts/ci.sh` exit 0 (366 result lines); coverage 530/520.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

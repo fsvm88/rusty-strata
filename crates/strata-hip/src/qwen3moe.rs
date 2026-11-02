@@ -32,6 +32,8 @@ pub(crate) fn exact_kind(kind: GgmlType) -> bool {
             | GgmlType::Q4K
             | GgmlType::Q5K
             | GgmlType::Q6K
+            | GgmlType::Iq2Xxs
+            | GgmlType::Iq3Xxs
     )
 }
 
@@ -109,7 +111,13 @@ impl Mat {
         };
         let q8k = if matches!(
             kind,
-            GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+            GgmlType::Q2K
+                | GgmlType::Q3K
+                | GgmlType::Q4K
+                | GgmlType::Q5K
+                | GgmlType::Q6K
+                | GgmlType::Iq2Xxs
+                | GgmlType::Iq3Xxs
         ) {
             Some((
                 hip.alloc(cols.div_ceil(256) * 4)?,
@@ -152,7 +160,13 @@ impl Mat {
                 })?;
                 hip.matvec_q8_0_at(&self.buf, offset, d, qs, y, self.cols, self.rows)
             }
-            GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => {
+            GgmlType::Q2K
+            | GgmlType::Q3K
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::Iq2Xxs
+            | GgmlType::Iq3Xxs => {
                 let (d, qs) = self.q8k.as_ref().ok_or_else(|| {
                     HipError::Invalid("K-quant matvec without Q8_K scratch".into())
                 })?;
@@ -588,9 +602,11 @@ impl<'a> HipQwen3Moe<'a> {
                 &layer.q_norm,
                 s.n_head,
                 s.hd,
+                s.hd,
                 self.cpu.hp.eps,
                 pos as u32,
                 self.theta_scale,
+                None,
                 &w.q,
             )?;
             hip.qk_norm_rope(
@@ -598,9 +614,11 @@ impl<'a> HipQwen3Moe<'a> {
                 &layer.k_norm,
                 s.nkv,
                 s.hd,
+                s.hd,
                 self.cpu.hp.eps,
                 pos as u32,
                 self.theta_scale,
+                None,
                 &w.k,
             )?;
             hip.kv_append(&w.k, &w.vraw, &kv[il].k, &kv[il].v, s.nkv, s.hd, pos)?;
@@ -608,6 +626,7 @@ impl<'a> HipQwen3Moe<'a> {
                 &w.q,
                 &kv[il].k,
                 &kv[il].v,
+                None,
                 pos + 1,
                 s.n_head,
                 s.nkv,

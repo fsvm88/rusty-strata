@@ -14,6 +14,7 @@ use strata_engine::arch::Arch;
 use strata_engine::sampler::sample_token;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
+use strata_hip::model35::HipQwen35;
 use strata_hip::moe::{HipMoe, MoeFamily};
 use strata_hip::qwen3moe::HipQwen3Moe;
 use strata_template::ChatTemplate;
@@ -42,11 +43,14 @@ pub enum HipLoadError {
 }
 
 /// A loaded model: one of the HIP architecture modules, its sequence state, and the mapping it borrows.
+#[allow(clippy::large_enum_variant)]
 enum LoadedModel {
     /// `qwen3moe`.
     Qwen3(HipQwen3Moe<'static>),
     /// `qwen2moe` or `mixtral`.
     Moe(HipMoe<'static>),
+    /// `qwen35moe`.
+    Qwen35(HipQwen35<'static>),
 }
 
 impl LoadedModel {
@@ -54,42 +58,49 @@ impl LoadedModel {
         match self {
             Self::Qwen3(m) => m.forward(token),
             Self::Moe(m) => m.forward(token),
+            Self::Qwen35(m) => m.forward(token),
         }
     }
     fn reset(&mut self) {
         match self {
             Self::Qwen3(m) => m.reset(),
             Self::Moe(m) => m.reset(),
+            Self::Qwen35(m) => m.reset(),
         }
     }
     fn position(&self) -> usize {
         match self {
             Self::Qwen3(m) => m.position(),
             Self::Moe(m) => m.position(),
+            Self::Qwen35(m) => m.position(),
         }
     }
     fn device_layers(&self) -> usize {
         match self {
             Self::Qwen3(m) => m.device_layers(),
             Self::Moe(m) => m.device_layers(),
+            Self::Qwen35(m) => m.device_layers(),
         }
     }
     fn total_layers(&self) -> usize {
         match self {
             Self::Qwen3(m) => m.total_layers(),
             Self::Moe(m) => m.total_layers(),
+            Self::Qwen35(m) => m.total_layers(),
         }
     }
     fn hip(&self) -> &Hip {
         match self {
             Self::Qwen3(m) => m.hip(),
             Self::Moe(m) => m.hip(),
+            Self::Qwen35(m) => m.hip(),
         }
     }
     fn arch(&self) -> &'static str {
         match self {
             Self::Qwen3(_) => "qwen3moe",
             Self::Moe(m) => m.family().name(),
+            Self::Qwen35(_) => "qwen35moe",
         }
     }
 }
@@ -117,9 +128,9 @@ impl Loaded {
             .map_err(|e| HipLoadError::Failed(e.to_string()))?;
         let arch = Arch::from_gguf(&set).map_err(|e| HipLoadError::Architecture(e.to_string()))?;
         let family = MoeFamily::from_arch(arch);
-        if arch != Arch::Qwen3Moe && family.is_none() {
+        if !matches!(arch, Arch::Qwen3Moe | Arch::Qwen35Moe) && family.is_none() {
             return Err(HipLoadError::Architecture(format!(
-                "the HIP engine runs qwen3moe, qwen2moe and mixtral, not {}",
+                "the HIP engine runs qwen3moe, qwen2moe, mixtral and qwen35moe, not {}",
                 arch.name()
             )));
         }
@@ -140,20 +151,29 @@ impl Loaded {
             strata_hip::HipError::Unsupported(what) => HipLoadError::Unsupported(what),
             other => HipLoadError::Failed(other.to_string()),
         };
-        let model = match family {
-            Some(family) => {
-                let split =
-                    strata_hip::moe::plan_split(&set, context, budget, family).map_err(map)?;
-                LoadedModel::Moe(
-                    HipMoe::load_split(hip, static_set, context, split, family).map_err(map)?,
+        let model = match arch {
+            Arch::Qwen35Moe => {
+                let split = strata_hip::model35::plan_split(&set, context, budget).map_err(map)?;
+                LoadedModel::Qwen35(
+                    HipQwen35::load_split(hip, static_set, context, split).map_err(map)?,
                 )
             }
-            None => {
-                let split = strata_hip::qwen3moe::plan_split(&set, context, budget).map_err(map)?;
-                LoadedModel::Qwen3(
-                    HipQwen3Moe::load_split(hip, static_set, context, split).map_err(map)?,
-                )
-            }
+            _ => match family {
+                Some(family) => {
+                    let split =
+                        strata_hip::moe::plan_split(&set, context, budget, family).map_err(map)?;
+                    LoadedModel::Moe(
+                        HipMoe::load_split(hip, static_set, context, split, family).map_err(map)?,
+                    )
+                }
+                None => {
+                    let split =
+                        strata_hip::qwen3moe::plan_split(&set, context, budget).map_err(map)?;
+                    LoadedModel::Qwen3(
+                        HipQwen3Moe::load_split(hip, static_set, context, split).map_err(map)?,
+                    )
+                }
+            },
         };
         Ok(Self {
             model: Mutex::new(model),

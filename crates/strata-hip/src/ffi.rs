@@ -75,9 +75,11 @@ unsafe extern "C" {
         gain: *const f32,
         n_head: c_int,
         hd: c_int,
+        n_rot: c_int,
         eps: f32,
         pos: c_int,
         theta_scale: f32,
+        sections: *const c_int,
         out: *mut f32,
         stream: HipStream,
     ) -> c_int;
@@ -106,12 +108,66 @@ unsafe extern "C" {
         q: *const f32,
         kc: *const f32,
         vc: *const f32,
+        gate: *const f32,
         n_pos: c_int,
         n_head: c_int,
         nkv: c_int,
         hd: c_int,
         scores: *mut f32,
         out: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_gdn_conv(
+        state: *mut f32,
+        qkv: *const f32,
+        w: *const f32,
+        out: *mut f32,
+        channels: c_int,
+        kernel: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_gdn_l2(
+        x: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        eps: f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_gdn_scale(
+        x: *mut f32,
+        n: c_int,
+        scale: f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_gdn_delta(
+        state: *mut f32,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        g: *const f32,
+        beta: *const f32,
+        out: *mut f32,
+        n_v: c_int,
+        n_k: c_int,
+        hd: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_gdn_norm_gate(
+        o: *const f32,
+        z: *const f32,
+        norm: *const f32,
+        eps: f32,
+        n_v: c_int,
+        hd: c_int,
+        out: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_split_qgate(
+        qfull: *const f32,
+        q: *mut f32,
+        gate: *mut f32,
+        n_head: c_int,
+        hd: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_router(

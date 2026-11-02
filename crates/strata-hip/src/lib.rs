@@ -12,6 +12,7 @@
 
 mod ffi;
 
+pub mod model35;
 pub mod moe;
 pub mod qwen3moe;
 
@@ -407,9 +408,11 @@ impl Hip {
         gain: &Buffer,
         n_head: usize,
         hd: usize,
+        n_rot: usize,
         eps: f32,
         pos: u32,
         theta_scale: f32,
+        sections: Option<&Buffer>,
         out: &Buffer,
     ) -> Result<(), HipError> {
         if hd > 256 {
@@ -422,9 +425,11 @@ impl Hip {
                 gain.ptr.cast(),
                 n_head as i32,
                 hd as i32,
+                n_rot as i32,
                 eps,
                 pos as i32,
                 theta_scale,
+                sections.map_or(std::ptr::null::<std::os::raw::c_int>(), |b| b.ptr.cast()),
                 out.ptr.cast(),
                 self.stream,
             )
@@ -464,6 +469,259 @@ impl Hip {
                 theta_scale,
                 i32::from(interleaved),
                 out.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// GDN causal conv + SiLU over `channels`, updating the carried state.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn gdn_conv(
+        &self,
+        state: &Buffer,
+        qkv: &Buffer,
+        w: &Buffer,
+        out: &Buffer,
+        channels: usize,
+        kernel: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller sized the state for `kernel - 1` columns, the weight for `channels * kernel`, and the
+        // input/output for `channels`.
+        check("gdn_conv", unsafe {
+            ffi::strata_hip_gdn_conv(
+                state.ptr.cast(),
+                qkv.ptr.cast(),
+                w.ptr.cast(),
+                out.ptr.cast(),
+                channels as i32,
+                kernel as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// In-place GDN L2 norm over `rows` rows of `cols` (the CPU's `ops::l2_norm`).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn gdn_l2(&self, x: &Buffer, rows: usize, cols: usize, eps: f32) -> Result<(), HipError> {
+        // SAFETY: the caller's buffer holds `rows * cols` values.
+        check("gdn_l2", unsafe {
+            ffi::strata_hip_gdn_l2(x.ptr.cast(), rows as i32, cols as i32, eps, self.stream)
+        })
+    }
+
+    /// `x *= scale`.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn gdn_scale(&self, x: &Buffer, n: usize, scale: f32) -> Result<(), HipError> {
+        // SAFETY: `x` holds `n` values.
+        check("gdn_scale", unsafe {
+            ffi::strata_hip_gdn_scale(x.ptr.cast(), n as i32, scale, self.stream)
+        })
+    }
+
+    /// [`Self::gdn_l2`] starting at a byte offset (the q or k half of the convolved QKV).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the range does not fit; [`HipError::Hip`] on a launch failure.
+    pub fn gdn_l2_at(
+        &self,
+        x: &Buffer,
+        offset: usize,
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        if offset + rows * cols * 4 > x.bytes {
+            return Err(HipError::Invalid("gdn_l2 range outside the buffer".into()));
+        }
+        // SAFETY: the checked range starts at `offset`.
+        check("gdn_l2_at", unsafe {
+            ffi::strata_hip_gdn_l2(
+                x.ptr.cast::<u8>().add(offset).cast(),
+                rows as i32,
+                cols as i32,
+                eps,
+                self.stream,
+            )
+        })
+    }
+
+    /// [`Self::gdn_scale`] starting at a byte offset.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the range does not fit; [`HipError::Hip`] on a launch failure.
+    pub fn gdn_scale_at(
+        &self,
+        x: &Buffer,
+        offset: usize,
+        n: usize,
+        scale: f32,
+    ) -> Result<(), HipError> {
+        if offset + n * 4 > x.bytes {
+            return Err(HipError::Invalid(
+                "gdn_scale range outside the buffer".into(),
+            ));
+        }
+        // SAFETY: the checked range starts at `offset`.
+        check("gdn_scale_at", unsafe {
+            ffi::strata_hip_gdn_scale(
+                x.ptr.cast::<u8>().add(offset).cast(),
+                n as i32,
+                scale,
+                self.stream,
+            )
+        })
+    }
+
+    /// [`Self::gdn_delta`] with the q, k and v views of one convolved QKV buffer at byte offsets.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when a range does not fit; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_delta_at(
+        &self,
+        state: &Buffer,
+        qkv: &Buffer,
+        q_off: usize,
+        k_off: usize,
+        v_off: usize,
+        g: &Buffer,
+        beta: &Buffer,
+        out: &Buffer,
+        n_v: usize,
+        n_k: usize,
+        hd: usize,
+    ) -> Result<(), HipError> {
+        let key = n_k * hd * 4;
+        if q_off + key > qkv.bytes || k_off + key > qkv.bytes || v_off + n_v * hd * 4 > qkv.bytes {
+            return Err(HipError::Invalid(
+                "gdn_delta views outside the QKV buffer".into(),
+            ));
+        }
+        // SAFETY: the checked views start at the offsets; the other buffers have the caller's shapes.
+        check("gdn_delta_at", unsafe {
+            ffi::strata_hip_gdn_delta(
+                state.ptr.cast(),
+                qkv.ptr.cast::<u8>().add(q_off).cast(),
+                qkv.ptr.cast::<u8>().add(k_off).cast(),
+                qkv.ptr.cast::<u8>().add(v_off).cast(),
+                g.ptr.cast(),
+                beta.ptr.cast(),
+                out.ptr.cast(),
+                n_v as i32,
+                n_k as i32,
+                hd as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// One delta-rule recurrence step for all value heads (the CPU's `delta_step`).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a head dimension over 128 or a non-multiple value-head ratio.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_delta(
+        &self,
+        state: &Buffer,
+        q: &Buffer,
+        k: &Buffer,
+        v: &Buffer,
+        g: &Buffer,
+        beta: &Buffer,
+        out: &Buffer,
+        n_v: usize,
+        n_k: usize,
+        hd: usize,
+    ) -> Result<(), HipError> {
+        if hd > 128 {
+            return Err(HipError::Invalid(format!(
+                "GDN head dimension {hd} over 128"
+            )));
+        }
+        if !n_v.is_multiple_of(n_k) {
+            return Err(HipError::Invalid(format!(
+                "{n_v} value heads are not a multiple of {n_k} key heads"
+            )));
+        }
+        // SAFETY: the caller's buffers have the shapes the launch reads and writes.
+        check("gdn_delta", unsafe {
+            ffi::strata_hip_gdn_delta(
+                state.ptr.cast(),
+                q.ptr.cast(),
+                k.ptr.cast(),
+                v.ptr.cast(),
+                g.ptr.cast(),
+                beta.ptr.cast(),
+                out.ptr.cast(),
+                n_v as i32,
+                n_k as i32,
+                hd as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The GDN output norm, per head, gated by `silu(z)`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a head dimension over 128.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_norm_gate(
+        &self,
+        o: &Buffer,
+        z: &Buffer,
+        norm: &Buffer,
+        eps: f32,
+        n_v: usize,
+        hd: usize,
+        out: &Buffer,
+    ) -> Result<(), HipError> {
+        if hd > 128 {
+            return Err(HipError::Invalid(format!(
+                "GDN head dimension {hd} over 128"
+            )));
+        }
+        // SAFETY: the caller's buffers hold `n_v * hd` values.
+        check("gdn_norm_gate", unsafe {
+            ffi::strata_hip_gdn_norm_gate(
+                o.ptr.cast(),
+                z.ptr.cast(),
+                norm.ptr.cast(),
+                eps,
+                n_v as i32,
+                hd as i32,
+                out.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// Splits a gated attention query projection into the query and gate halves.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn split_qgate(
+        &self,
+        qfull: &Buffer,
+        q: &Buffer,
+        gate: &Buffer,
+        n_head: usize,
+        hd: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller sized `qfull` for `n_head * 2 * hd` and both outputs for `n_head * hd`.
+        check("split_qgate", unsafe {
+            ffi::strata_hip_split_qgate(
+                qfull.ptr.cast(),
+                q.ptr.cast(),
+                gate.ptr.cast(),
+                n_head as i32,
+                hd as i32,
                 self.stream,
             )
         })
@@ -515,6 +773,7 @@ impl Hip {
         q: &Buffer,
         kc: &Buffer,
         vc: &Buffer,
+        gate: Option<&Buffer>,
         n_pos: usize,
         n_head: usize,
         nkv: usize,
@@ -536,6 +795,7 @@ impl Hip {
                 q.ptr.cast(),
                 kc.ptr.cast(),
                 vc.ptr.cast(),
+                gate.map_or(std::ptr::null(), |g| g.ptr.cast()),
                 n_pos as i32,
                 n_head as i32,
                 nkv as i32,
@@ -704,7 +964,7 @@ impl Hip {
         })
     }
 
-    /// Exact K-quant matvec over an already Q8_K-quantised activation (`kind` is Q2_K, Q3_K, Q4_K, Q5_K or Q6_K).
+    /// Exact K-quant/IQ matvec over an already Q8_K-quantised activation (Q2_K..Q6_K, IQ2_XXS, IQ3_XXS).
     ///
     /// # Errors
     /// [`HipError::Invalid`] for another kind.
@@ -744,6 +1004,8 @@ impl Hip {
             GgmlType::Q4K => (12, 144),
             GgmlType::Q5K => (13, 176),
             GgmlType::Q6K => (14, 210),
+            GgmlType::Iq2Xxs => (16, 66),
+            GgmlType::Iq3Xxs => (18, 98),
             other => {
                 return Err(HipError::Invalid(format!(
                     "{} has no Q8_K matvec",

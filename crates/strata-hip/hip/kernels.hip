@@ -20,6 +20,9 @@
 
 #include "strata/kernels/native_mmvq.hpp"
 
+#define GGML_COMMON_IMPL_CUDA
+#include "ggml-common.h"
+
 namespace {
 
 __device__ __forceinline__ float fadd(float a, float b) { return __fadd_rn(a, b); }
@@ -316,7 +319,7 @@ __global__ void k_rms_norm(const float* x, const float* w, int n, float eps, flo
 
 // QK norm per head + NEOX rope (the CPU's `norm_rope_heads`): one block per head.
 __global__ void k_qk_norm_rope(const float* x, const float* gain, int n_head, int hd, int n_rot, float eps, int pos,
-                               float theta_scale, float* out) {
+                               float theta_scale, const int* sections, float* out) {
     __shared__ double red[256];
     __shared__ float tmp[256];
     const int h = blockIdx.x;
@@ -347,8 +350,19 @@ __global__ void k_qk_norm_rope(const float* x, const float* gain, int n_head, in
         for (int q = 0; q < p; ++q) {
             theta = fmul(theta, theta_scale);
         }
-        const float c = cosf(theta);
-        const float sn = sinf(theta);
+        float c = cosf(theta);
+        float sn = sinf(theta);
+        if (sections != nullptr) {
+            const int total = sections[0] + sections[1] + sections[2] + sections[3];
+            const int sector = total > 0 ? p % total : 0;
+            const bool on_t = (sector % 3 == 0) && sector < 3 * sections[0];
+            const bool on_h = (sector % 3 == 1) && sector < 3 * sections[1];
+            const bool on_w = (sector % 3 == 2) && sector < 3 * sections[2];
+            if (!(on_t || on_h || on_w)) {
+                c = 1.0f;
+                sn = 0.0f;
+            }
+        }
         const float x0 = tmp[p];
         const float x1 = tmp[p + half];
         dst[p] = fmaf(x0, c, -fmul(x1, sn));
@@ -395,10 +409,137 @@ __global__ void k_kv_append(const float* k, const float* v, float* kc, float* vc
     }
 }
 
+// GDN (gated delta net) kernels, the CPU's `deltanet` orders.
+__device__ __forceinline__ float sigmoid_libm(float x) {
+    return __fdiv_rn(1.0f, fadd(1.0f, expf(-x)));
+}
+
+// Causal depthwise conv + SiLU, the CPU's `conv_step`: state rows are the previous `kernel-1` input columns, oldest
+// first; the new column lands last.
+__global__ void k_gdn_conv(float* state, const float* qkv, const float* w, float* out, int channels, int kernel) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= channels) {
+        return;
+    }
+    float acc = 0.0f;
+    for (int k = 0; k < kernel - 1; ++k) {
+        acc = fadd(acc, fmul(state[k * channels + ch], w[ch * kernel + k]));
+    }
+    acc = fadd(acc, fmul(qkv[ch], w[ch * kernel + kernel - 1]));
+    out[ch] = silu_libm(acc);
+    for (int k = 0; k < kernel - 2; ++k) {
+        state[k * channels + ch] = state[(k + 1) * channels + ch];
+    }
+    state[(kernel - 2) * channels + ch] = qkv[ch];
+}
+
+// The CPU's `ops::l2_norm` in place: x / sqrt(mean(x^2) + eps/n) * (1/sqrt(n)), the sum in f64.
+__global__ void k_gdn_l2(float* x, int cols, float eps) {
+    __shared__ double red[128];
+    const int t = threadIdx.x;
+    const int row = blockIdx.x;
+    float* v = x + size_t(row) * size_t(cols);
+    double sum = 0.0;
+    for (int i = t; i < cols; i += blockDim.x) {
+        sum += double(fmul(v[i], v[i]));
+    }
+    red[t] = sum;
+    __syncthreads();
+    for (int h = 64; h > 0; h >>= 1) {
+        if (t < h) {
+            red[t] += red[t + h];
+        }
+        __syncthreads();
+    }
+    const float n = float(cols);
+    const float mean = float(red[0] / double(cols));
+    const float s = 1.0f / sqrtf(fadd(mean, __fdiv_rn(eps, n)));
+    const float tscale = 1.0f / sqrtf(n);
+    for (int i = t; i < cols; i += blockDim.x) {
+        v[i] = fmul(fmul(v[i], s), tscale);
+    }
+}
+
+__global__ void k_gdn_scale(float* x, int n, float scale) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        x[i] = fmul(x[i], scale);
+    }
+}
+
+// One delta-rule step for all value heads, the CPU's `delta_step`: state is [h][j][i] with i contiguous.
+__global__ void k_gdn_delta(float* state, const float* q, const float* k, const float* v, const float* g,
+                            const float* beta, float* out, int n_v, int n_k, int hd) {
+    const int h = blockIdx.x;
+    const int j = threadIdx.x;
+    float* s = state + size_t(h) * size_t(hd) * size_t(hd);
+    const int n = hd * hd;
+    const float decay = expf(g[h]);
+    for (int i = j; i < n; i += blockDim.x) {
+        s[i] = fmul(s[i], decay);
+    }
+    __syncthreads();
+    if (j >= hd) {
+        return;
+    }
+    const int kh = h % n_k;
+    const float* kk = k + size_t(kh) * size_t(hd);
+    const float* qh = q + size_t(kh) * size_t(hd);
+    float* row = s + size_t(j) * size_t(hd);
+    const float sk = dot_f32_order(row, kk, hd);
+    const float d = fmul(fadd(v[size_t(h) * size_t(hd) + size_t(j)], -sk), beta[h]);
+    for (int i = 0; i < hd; ++i) {
+        row[i] = fadd(row[i], fmul(kk[i], d));
+    }
+    out[size_t(h) * size_t(hd) + size_t(j)] = dot_f32_order(row, qh, hd);
+}
+
+// The CPU's `gated_head_norm`: per-head RMS norm with `norm`, then `* silu(z)`.
+__global__ void k_gdn_norm_gate(const float* o, const float* z, const float* norm, float eps, int n_v, int hd,
+                                float* out) {
+    __shared__ double red[128];
+    const int t = threadIdx.x;
+    const int h = blockIdx.x;
+    const float* src = o + size_t(h) * size_t(hd);
+    float* dst = out + size_t(h) * size_t(hd);
+    double sum = 0.0;
+    for (int i = t; i < hd; i += blockDim.x) {
+        sum += double(fmul(src[i], src[i]));
+    }
+    red[t] = sum;
+    __syncthreads();
+    for (int sh = 64; sh > 0; sh >>= 1) {
+        if (t < sh) {
+            red[t] += red[t + sh];
+        }
+        __syncthreads();
+    }
+    const float mean = float(red[0] / double(hd));
+    const float s = 1.0f / sqrtf(fadd(mean, eps));
+    for (int i = t; i < hd; i += blockDim.x) {
+        dst[i] = fmul(fmul(src[i], s), norm[i]);
+    }
+    __syncthreads();
+    for (int i = t; i < hd; i += blockDim.x) {
+        const int at = h * hd + i;
+        dst[i] = fmul(dst[i], silu_libm(z[at]));
+    }
+}
+
+// Split a gated attention query projection: head h is [query(head_dim), gate(head_dim)].
+__global__ void k_split_qgate(const float* qfull, float* q, float* gate, int n_head, int hd) {
+    const int h = blockIdx.x;
+    const int i = threadIdx.x;
+    for (int d = i; d < hd; d += blockDim.x) {
+        q[h * hd + d] = qfull[h * 2 * hd + d];
+        gate[h * hd + d] = qfull[h * 2 * hd + hd + d];
+    }
+}
+
 // Decode attention: block h computes head h's scores (thread 0) then one output dimension per thread; the cell order
 // and dot order are the CPU's.
-__global__ void k_attention(const float* q, const float* kc, const float* vc, int n_pos, int n_head, int nkv, int hd,
-                            float* scores, float* out) {
+__global__ void k_attention(const float* q, const float* kc, const float* vc, const float* gate, int n_pos, int n_head,
+                            int nkv, int hd, float* scores, float* out) {
     const int h = blockIdx.x;
     const int t = threadIdx.x;
     const int group = n_head / nkv;
@@ -415,7 +556,11 @@ __global__ void k_attention(const float* q, const float* kc, const float* vc, in
     __syncthreads();
     for (int d = t; d < hd; d += blockDim.x) {
         const float* col = vc + size_t(kvh) * size_t(hd) + size_t(d);
-        out[size_t(h) * size_t(hd) + size_t(d)] = dot_f32_order_strided(col, nkv * hd, sc, n_pos);
+        float value = dot_f32_order_strided(col, nkv * hd, sc, n_pos);
+        if (gate != nullptr) {
+            value = fmul(value, sigmoid_libm(gate[size_t(h) * size_t(hd) + size_t(d)]));
+        }
+        out[size_t(h) * size_t(hd) + size_t(d)] = value;
     }
 }
 
@@ -707,6 +852,55 @@ __device__ __forceinline__ void q6_block(const uint8_t* b, const int8_t* y8, int
     }
 }
 
+// IQ2_XXS (66-byte blocks) and IQ3_XXS (98-byte) block sums, the CPU's `iq2_xxs_bsum_scalar` /
+// `iq3_xxs_bsum_scalar`, against Q8_K activations.
+__device__ __forceinline__ int iq2_xxs_bsum(const uint8_t* b, const int8_t* y8) {
+    int bsum = 0;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const int o = 2 + 8 * ib32;
+        const uint32_t a0 = rd_u32(b + o);
+        const uint32_t a1 = rd_u32(b + o + 4);
+        const int ls = 2 * int(a1 >> 28) + 1;
+        int sumi = 0;
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t grid = iq2xxs_grid[(a0 >> (8 * l)) & 0xFF];
+            const uint8_t signs = ksigns_iq2xs[(a1 >> (7 * l)) & 127];
+            const int8_t* y = y8 + ib32 * 32 + l * 8;
+            for (int j = 0; j < 8; ++j) {
+                const int v = int((grid >> (8 * j)) & 0xFF) * int(y[j]);
+                sumi += ((signs >> j) & 1) != 0 ? -v : v;
+            }
+        }
+        bsum += sumi * ls;
+    }
+    return bsum;
+}
+
+__device__ __forceinline__ int iq3_xxs_bsum(const uint8_t* b, const int8_t* y8) {
+    const uint8_t* q3 = b + 2;
+    const uint8_t* gas = b + 66;
+    int bsum = 0;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const uint32_t aux = rd_u32(gas + 4 * ib32);
+        const int ls = 2 * int(aux >> 28) + 1;
+        int sumi = 0;
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t g1 = iq3xxs_grid[q3[ib32 * 8 + 2 * l]];
+            const uint32_t g2 = iq3xxs_grid[q3[ib32 * 8 + 2 * l + 1]];
+            const uint8_t signs = ksigns_iq2xs[(aux >> (7 * l)) & 127];
+            const int8_t* y = y8 + ib32 * 32 + l * 8;
+            for (int j = 0; j < 4; ++j) {
+                const int v1 = int((g1 >> (8 * j)) & 0xFF) * int(y[j]);
+                const int v2 = int((g2 >> (8 * j)) & 0xFF) * int(y[j + 4]);
+                sumi += ((signs >> j) & 1) != 0 ? -v1 : v1;
+                sumi += ((signs >> (j + 4)) & 1) != 0 ? -v2 : v2;
+            }
+        }
+        bsum += sumi * ls;
+    }
+    return bsum;
+}
+
 // K-quant weights against Q8_K activations, in the CPU's `q2_k_dot_with` / `lanes_dot_with` / `k_dot_with` orders.
 __global__ void k_matvec_q8k_exact(int ty, const uint8_t* w, const float* xd, const int8_t* xq, float* y, int n_in,
                                    int n_out) {
@@ -715,8 +909,20 @@ __global__ void k_matvec_q8k_exact(int ty, const uint8_t* w, const float* xd, co
         return;
     }
     const int nb = n_in / 256;
-    const int block_bytes = ty == 10 ? 84 : ty == 11 ? 110 : ty == 12 ? 144 : ty == 13 ? 176 : 210;
+    const int block_bytes = ty == 10 ? 84 : ty == 11 ? 110 : ty == 12 ? 144 : ty == 13 ? 176
+                            : ty == 16 ? 66 : ty == 18 ? 98 : 210;
     const uint8_t* row = w + size_t(r) * size_t(nb) * size_t(block_bytes);
+    if (ty == 16 || ty == 18) {
+        float sumf = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + size_t(b) * size_t(block_bytes);
+            const float dd = f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
+            const int bs = ty == 16 ? iq2_xxs_bsum(blk, xq + b * 256) : iq3_xxs_bsum(blk, xq + b * 256);
+            sumf = fadd(sumf, fmul(fmul(dd, xd[b]), float(bs)));
+        }
+        y[r] = fmul(ty == 16 ? 0.125f : 0.25f, sumf);
+        return;
+    }
     if (ty == 11 || ty == 14) {
         // Q3_K and Q6_K: eight lanes per block, sequential lane reduction
         float sums[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -1056,10 +1262,10 @@ int strata_hip_rms_norm(const float* x, const float* w, int n, float eps, float*
     return int(hipGetLastError());
 }
 
-int strata_hip_qk_norm_rope(const float* x, const float* gain, int n_head, int hd, float eps, int pos,
-                            float theta_scale, float* out, void* stream) {
-    k_qk_norm_rope<<<n_head, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, gain, n_head, hd, hd, eps, pos,
-                                                                            theta_scale, out);
+int strata_hip_qk_norm_rope(const float* x, const float* gain, int n_head, int hd, int n_rot, float eps, int pos,
+                            float theta_scale, const int* sections, float* out, void* stream) {
+    k_qk_norm_rope<<<n_head, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, gain, n_head, hd, n_rot, eps, pos,
+                                                                            theta_scale, sections, out);
     return int(hipGetLastError());
 }
 
@@ -1076,10 +1282,44 @@ int strata_hip_kv_append(const float* k, const float* v, float* kc, float* vc, i
     return int(hipGetLastError());
 }
 
-int strata_hip_attention(const float* q, const float* kc, const float* vc, int n_pos, int n_head, int nkv, int hd,
-                         float* scores, float* out, void* stream) {
-    k_attention<<<n_head, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(q, kc, vc, n_pos, n_head, nkv, hd,
+int strata_hip_attention(const float* q, const float* kc, const float* vc, const float* gate, int n_pos, int n_head,
+                         int nkv, int hd, float* scores, float* out, void* stream) {
+    k_attention<<<n_head, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(q, kc, vc, gate, n_pos, n_head, nkv, hd,
                                                                           scores, out);
+    return int(hipGetLastError());
+}
+
+int strata_hip_gdn_conv(float* state, const float* qkv, const float* w, float* out, int channels, int kernel,
+                        void* stream) {
+    k_gdn_conv<<<(channels + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, qkv, w, out,
+                                                                                          channels, kernel);
+    return int(hipGetLastError());
+}
+
+int strata_hip_gdn_l2(float* x, int rows, int cols, float eps, void* stream) {
+    k_gdn_l2<<<rows, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, cols, eps);
+    return int(hipGetLastError());
+}
+
+int strata_hip_gdn_scale(float* x, int n, float scale, void* stream) {
+    k_gdn_scale<<<(n + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, n, scale);
+    return int(hipGetLastError());
+}
+
+int strata_hip_gdn_delta(float* state, const float* q, const float* k, const float* v, const float* g,
+                         const float* beta, float* out, int n_v, int n_k, int hd, void* stream) {
+    k_gdn_delta<<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, q, k, v, g, beta, out, n_v, n_k, hd);
+    return int(hipGetLastError());
+}
+
+int strata_hip_gdn_norm_gate(const float* o, const float* z, const float* norm, float eps, int n_v, int hd,
+                             float* out, void* stream) {
+    k_gdn_norm_gate<<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(o, z, norm, eps, n_v, hd, out);
+    return int(hipGetLastError());
+}
+
+int strata_hip_split_qgate(const float* qfull, float* q, float* gate, int n_head, int hd, void* stream) {
+    k_split_qgate<<<n_head, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(qfull, q, gate, n_head, hd);
     return int(hipGetLastError());
 }
 
