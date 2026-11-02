@@ -598,15 +598,27 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - CI exit 0 (280 test results), coverage 530/520. Remaining: HIP and vision (blocked), the seed-2 9.5e-3 model (not
   committed), and the non-requirement measurements.
 
+## S06 Part B: the upstream speculation tuning switches
+- `--spec-min-p P` / config `speculation.min_p` (`Kind::Num(0,1)`): the MTP chain ends before the first draft whose
+  probability under the draft head (the softmax of the masked draft logits at the token) is below P — upstream's serial
+  `t_rule`; `STRATA_SPEC_PROB_GATE=top` reads q's top probability in the probabilistic path instead of the drawn token's.
+- `STRATA_SPEC_MIN_TEMP` (a temperature floor for sampled drafting), `STRATA_SPEC_PROB_GATE` and `STRATA_SPEC_PROB_DT`
+  (the probabilistic drafter chain's temperature scale) are registered in `strata-config/src/env.rs` and read by
+  `strata serve`; `MtpTuning` (engine) carries them, with `CpuEngine::with_mtp_tuning`, `GpuOptions`/`DeviceRequest`
+  `mtp_tuning`, and both drafters apply them.
+- **Evidence:** unit tests (the softmax probability, the leading-prefix gate, the temperature-scale helper, the defaults);
+  `mtp_decode.rs` (min_p proposal counts monotone and 0 at 1.0 with the text unchanged; the MIN_TEMP floor makes the
+  coupled proposals equal the argmax ones; the PROB_GATE top-vs-drawn monotonicity and both DT scales in Prob mode);
+  the CPU and device server tests (min_p 1.0 -> 0 proposals, text unchanged); the config `speculation.min_p` range test;
+  and `crates/strata-cli/tests/spec_tuning.rs` (the flag's 0..=1 usage error, the env variables' typed errors, the launch
+  plan reports the floor). CI exit 0 (282 test results); workspace 1,050 tests / 215 binaries; coverage 530/520.
+
 ## S17c-U12: the qwen2moe seed-2 known-deviation fixture
 - Generated the seed-2 (model 3) Q8_0 synthetic qwen2moe, ran the committed llama.cpp oracle harness on the shared prompt,
   and committed `testdata/oracle/qwen2moe_synth_q8_seed2_f32.txt` (gguf sha256 3ecf0a..., 263,552 bytes).
 - `qwen2moe_oracle.rs` now shares one `assert_known_deviation` helper: seed 12 (5e-3 bound, measured 2.828e-3) and seed 2
   (2e-2 bound, measured **9.499e-3**), both top-1 equal, both failing if the deviation disappears. The general seed-55
   1e-4 bound is unchanged.
-- CI coverage for the switches: `crates/strata-cli/tests/spec_tuning.rs` (serve refuses `--spec-min-p` outside 0..=1 with a
-  usage error, the numeric `STRATA_SPEC_*` variables are typed errors, the launch plan reports `spec_min_p`). CI exit 0
-  (282 test results); workspace 1,050 tests / 215 binaries; coverage 530/520.
 - Remaining: the float-order fix itself (a separate decision; both deviations are now pinned), HIP and vision (blocked /
   scope), and the non-requirement measurements.
 
