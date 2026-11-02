@@ -95,6 +95,13 @@ async fn every_implemented_endpoint_is_routed_and_the_undone_ones_fall_through()
             Some(json!({"defaults": null})),
             StatusCode::OK,
         ),
+        // S08-R016: routed; the mock engine has no expert cache, so the engine's own refusal is a 400
+        (
+            "POST",
+            "/v1/vram",
+            Some(json!({"reserve_mib": 0})),
+            StatusCode::BAD_REQUEST,
+        ),
     ];
     for (method, path, body, want) in routed {
         let (st, v) = send(&a, method, path, body.as_ref()).await;
@@ -108,8 +115,6 @@ async fn every_implemented_endpoint_is_routed_and_the_undone_ones_fall_through()
     // or the monitor page and its records with `server.api_monitor` off (S21-R005, S15-R007): they answer the
     // same 404 body
     for (method, path) in [
-        ("GET", "/v1/vram"),
-        ("POST", "/v1/vram"),
         ("GET", "/config"),
         ("GET", "/api-monitor"),
         ("GET", "/api/requests"),

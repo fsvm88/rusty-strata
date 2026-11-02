@@ -213,6 +213,7 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
         .route("/slots", get(slots))
         .route("/slots/{id}", post(slot_action))
         .route("/v1/models", get(models))
+        .route("/v1/vram", post(vram))
         .route("/models", get(models))
         .route("/mcp", get(mcp_status))
         .route("/v1/chat/completions", post(chat_completions))
@@ -2794,6 +2795,43 @@ async fn mcp_status(State(s): State<Shared>, headers: HeaderMap) -> Result<Respo
         .as_ref()
         .map_or_else(|| json!({"servers": [], "tools": 0}), |hub| hub.status());
     Ok(axum::Json(body).into_response())
+}
+
+/// `POST /v1/vram {reserve_mib}` (S08-R016, ADR 0018 slice 5a): resizes the expert cache to leave `reserve_mib` of VRAM
+/// free. The reply is the table of `docs/VRAM_ELASTIC.md`; an engine without an expert cache answers 400 with its reason
+/// and stays up. `null` is the reserve the engine started with (0 here: no reserve is kept).
+async fn vram(
+    State(s): State<Shared>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    authorized(&headers, &s)?;
+    let body: Value = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
+    let reserve_mib = match body.get("reserve_mib") {
+        None | Some(Value::Null) => 0u64,
+        Some(Value::Number(n)) => {
+            let Some(v) = n.as_u64() else {
+                return Err(ApiError::invalid(
+                    "reserve_mib must be a whole number of MiB, 0 or more",
+                ));
+            };
+            v
+        }
+        Some(_) => {
+            return Err(ApiError::invalid(
+                "reserve_mib must be a whole number of MiB, 0 or more",
+            ));
+        }
+    };
+    let engine = s.engine.clone();
+    let reply = tokio::task::spawn_blocking(move || engine.resize_expert_cache(reserve_mib))
+        .await
+        .map_err(|e| ApiError::server(e.to_string()))?;
+    match reply {
+        Ok(v) => Ok(axum::Json(v).into_response()),
+        Err(message) => Err(ApiError::invalid(message)),
+    }
 }
 
 /// `POST /load`: loads the model now.

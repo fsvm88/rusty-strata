@@ -142,3 +142,107 @@ fn two_staged_split_layers_match_the_all_resident_engine() {
         tokens.len()
     );
 }
+
+// covers S08-R016
+/// Slice 5a: resizing the expert cache moves the placement (fewer/more experts resident per layer) and the sequence
+/// continues on the new placement within the S11 tolerance. The free-VRAM figure drives the budget on this machine, so
+/// the test asks for two very different reserves and checks the slot counts it reports against what it can accept.
+#[test]
+fn resizing_the_expert_cache_keeps_the_output() {
+    let Some(gpu) = gpu_or_skip("resizing_the_expert_cache_keeps_the_output") else {
+        return;
+    };
+    let cfg = Cfg {
+        family: Family::Qwen3Moe,
+        n_layer: 4,
+        ..Cfg::base(Family::Qwen3Moe, 0x3C_00C2)
+    };
+    let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf");
+    let opts = || EngineOptions {
+        budget: u64::MAX,
+        kv_capacity: 12,
+    };
+    let mut all = HybridEngine::load(&gpu, &set, opts(), Split::Layers(3)).expect("all-resident");
+    let expert_bytes = all.last_layer_expert_bytes();
+    let mut staged = HybridEngine::load_with_expert_cache(
+        &gpu,
+        &set,
+        opts(),
+        Split::Layers(3),
+        expert_bytes * 2,
+    )
+    .expect("expert cache");
+
+    // the sequence so far must survive the resize (the engine replays its history into the new placement)
+    let prompt = [3u32, 7, 1, 9];
+    let mut all_ref = HybridEngine::load(&gpu, &set, opts(), Split::Layers(3)).expect("all-ref");
+    for &t in &prompt {
+        let (ta, _) = all_ref.step_logits(&gpu, t).expect("all step");
+        let (ts, _) = staged.step_logits(&gpu, t).expect("staged step");
+        assert_eq!(ta, ts, "prompt token {t}: greedy before the resize");
+    }
+    let _ = &mut all;
+
+    // shrink hard: ask for a huge reserve, which floors the cache at one expert per layer
+    let shrunk = staged.resize_expert_cache(&gpu, 1_000_000).expect("shrink");
+    println!(
+        "shrink: slots {} of {}, cache {} of {} MiB, free {} MiB",
+        shrunk.expert_slots,
+        shrunk.expert_slots_full,
+        shrunk.expert_cache_mib,
+        shrunk.expert_cache_full_mib,
+        shrunk.vram_free_mib
+    );
+    assert_eq!(shrunk.expert_slots, 1, "a huge reserve floors the cache");
+
+    // the continuation after the resize matches an all-resident engine at the same position
+    let mut replay =
+        HybridEngine::load(&gpu, &set, opts(), Split::Layers(3)).expect("all-resident replay");
+    for &t in &prompt {
+        let _ = replay.step_logits(&gpu, t).expect("replay prompt");
+    }
+    let token = 5u32;
+    let (ta, la) = replay.step_logits(&gpu, token).expect("all continuation");
+    let (ts, ls) = staged
+        .step_logits(&gpu, token)
+        .expect("staged continuation");
+    assert_eq!(ta, ts, "the continuation's greedy token after the resize");
+    let err = rel_err(&ls, &la);
+    assert!(
+        err < TOL,
+        "the continuation after the resize differs, rel err {err:.3e}"
+    );
+
+    // grow back: no reserve at all keeps as many experts as fit
+    let grown = staged.resize_expert_cache(&gpu, 0).expect("grow");
+    println!(
+        "grow: slots {} of {}, cache {} of {} MiB, free {} MiB",
+        grown.expert_slots,
+        grown.expert_slots_full,
+        grown.expert_cache_mib,
+        grown.expert_cache_full_mib,
+        grown.vram_free_mib
+    );
+    assert!(
+        grown.expert_slots >= shrunk.expert_slots,
+        "growing must not shrink the cache ({} -> {})",
+        shrunk.expert_slots,
+        grown.expert_slots
+    );
+    // the staged engine is now at prompt + [token]; the reference must be there too
+    let mut reference =
+        HybridEngine::load(&gpu, &set, opts(), Split::Layers(3)).expect("all after grow");
+    for &t in prompt.iter().chain(std::iter::once(&token)) {
+        let _ = reference.step_logits(&gpu, t).expect("reference step");
+    }
+    let next = 6u32;
+    let (tr, lr) = reference
+        .step_logits(&gpu, next)
+        .expect("reference continuation");
+    let (tg, lg) = staged
+        .step_logits(&gpu, next)
+        .expect("staged after the grow");
+    assert_eq!(tg, tr, "the greedy token after the grow");
+    let err = rel_err(&lg, &lr);
+    assert!(err < TOL, "after the grow, rel err {err:.3e}");
+}

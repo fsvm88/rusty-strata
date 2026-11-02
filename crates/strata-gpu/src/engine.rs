@@ -374,6 +374,28 @@ fn build_staged_device(
     Ok(stacks)
 }
 
+/// The residency of one layer holding exactly `slots` of its experts, in model order (S08-R016's resize: the planner is
+/// not needed because the budget has already been turned into a slot count).
+fn last_layer_residency_slots(
+    spec: &Spec<'_>,
+    kv: usize,
+    k: usize,
+    slots: usize,
+) -> ExpertResidency {
+    let n_expert = spec.moe_shape(kv).n_expert;
+    let resident: Vec<(u16, u16)> = (0..slots.min(n_expert))
+        .map(|e| ((k - 1) as u16, e as u16))
+        .collect();
+    let placement = strata_engine::expert_plan::Placement {
+        resident,
+        resident_bytes: 0,
+        host_bytes: 0,
+        expected_hit_rate: None,
+        fits_host: true,
+    };
+    ExpertResidency::from_placement(&placement, k, n_expert)
+}
+
 /// The layers of a model as the device stack takes them (S19-R041): all share the MoE shape at `kv` cells, each with its
 /// own router type (S19-R052).
 fn stack_layers<'s>(
@@ -864,6 +886,25 @@ impl DeviceStacks {
     }
 }
 
+/// The answer of [`HybridEngine::resize_expert_cache`] (S08-R016, the `POST /v1/vram` body of `docs/VRAM_ELASTIC.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertCacheStatus {
+    /// The reserve the caller asked for, in MiB.
+    pub reserve_mib: u64,
+    /// Experts each split device layer keeps resident now.
+    pub expert_slots: usize,
+    /// Experts each split device layer has in all.
+    pub expert_slots_full: usize,
+    /// Bytes each split device layer keeps resident now, in MiB.
+    pub expert_cache_mib: u64,
+    /// Bytes all of its experts would need, in MiB.
+    pub expert_cache_full_mib: u64,
+    /// Free card memory after the resize, in MiB (0 when the driver figure is unavailable).
+    pub vram_free_mib: u64,
+    /// Tokens per prompt chunk of the prompt path (informational; ours is fixed by the KV capacity).
+    pub prompt_chunk: usize,
+}
+
 /// A model split between the device (layers `0..K`) and the CPU engine (layers `K..N`, the head), with greedy decoding
 /// and teacher forcing as [`GpuEngine`] (S19-R060). `K = N` is the device path of [`GpuEngine`]; `K = 0` is the CPU
 /// engine alone. A device loss mid-stream is replayed on the CPU and the sequence goes on with `K = 0` (S19-R065).
@@ -895,6 +936,10 @@ pub struct HybridEngine<'a> {
     device_lost: Option<DeviceLoss>,
     /// The last device layer holds a subset of its experts and the host completes them (ADR 0018 slice 4).
     expert_cache: bool,
+    /// The expert bytes each split device layer currently keeps resident, when the cache is on (S08-R016).
+    expert_cache_bytes: Option<u64>,
+    /// The expert bytes every split device layer would need to hold all of its experts.
+    expert_cache_full_bytes: u64,
 }
 
 impl<'a> HybridEngine<'a> {
@@ -1089,6 +1134,22 @@ impl<'a> HybridEngine<'a> {
         Ok(Self {
             set,
             expert_cache: expert_cache.is_some() && k > 0 && k < n,
+            expert_cache_bytes: expert_cache
+                .zip((expert_cache.is_some() && k > 0 && k < n).then_some(()))
+                .map(|(b, ())| b),
+            expert_cache_full_bytes: if k > 0 {
+                let spec = Spec::from_set(set)?;
+                let shape = spec.moe_shape(kv);
+                let (e, f) = (shape.layer.n_embd, shape.layer.ffn);
+                let kinds = spec.layers[k - 1].expert_kinds;
+                let one = |rows: usize, cols: usize, kind: WeightKind| {
+                    (rows * (cols / kind.block()) * kind.block_bytes()) as u64
+                };
+                (one(f, e, kinds[0]) + one(f, e, kinds[1]) + one(e, f, kinds[2]))
+                    * shape.n_expert as u64
+            } else {
+                0
+            },
             tail,
             device,
             arch: spec.arch,
@@ -1727,6 +1788,74 @@ impl<'a> HybridEngine<'a> {
         self.tail = Some(Tail { model, state });
         self.k = 0;
         Ok(())
+    }
+
+    /// Resizes the expert cache to leave `reserve_mib` free on the card (S08-R016, ADR 0018 slice 5a).
+    ///
+    /// Only a staged expert-cache engine (option (1), `K > 1` with `device.expert_cache_mib`) can do this: the device
+    /// prefix is rebuilt with the new per-layer expert budget and the history is replayed into it, so the sequence
+    /// continues exactly as a fresh engine would. The card's free figure picks the budget: `free - reserve`, clamped to
+    /// at least one expert and at most all of them. A staged engine refuses when it has no expert cache.
+    ///
+    /// # Errors
+    /// [`GpuError::Unsupported`] for an engine that is not staged with an expert cache; the build errors of the rebuild.
+    pub fn resize_expert_cache(
+        &mut self,
+        gpu: &Gpu,
+        reserve_mib: u64,
+    ) -> Result<ExpertCacheStatus, EngineError> {
+        if !self.expert_cache || !self.device.as_ref().is_some_and(DeviceStacks::is_staged) {
+            return Err(EngineError::Gpu(GpuError::Unsupported(
+                "VRAM needs an expert-cache engine (ADR 0018 option 1: K > 1 with device.expert_cache_mib)".into(),
+            )));
+        }
+        let expert_bytes = self.last_layer_expert_bytes().max(1);
+        let free =
+            free_vram_from(std::path::Path::new("/"), &gpu.info().device_pci_bus_id).unwrap_or(0);
+        let reserve = reserve_mib * (1 << 20);
+        // the budget is what is free beyond the reserve, in whole experts
+        let budget = free.saturating_sub(reserve);
+        let slots = (budget / expert_bytes).max(1) as usize;
+        let spec = Spec::from_set(self.set)?;
+        let n_expert = spec.moe_shape(self.kv_capacity).n_expert;
+        let slots = slots.min(n_expert);
+        let cache_bytes = slots as u64 * expert_bytes;
+
+        // rebuild the staged prefix with the new residency and replay the live sequence into it
+        let history = std::mem::take(&mut self.history);
+        let stacks = build_staged_device(
+            gpu,
+            &spec,
+            self.kv_capacity,
+            self.k,
+            Some(last_layer_residency_slots(
+                &spec,
+                self.kv_capacity,
+                self.k,
+                slots,
+            )),
+        )?;
+        self.device = Some(DeviceStacks::Staged(stacks));
+        self.pos = 0;
+        if let Some(t) = &mut self.tail {
+            t.state = t.model.new_state();
+        }
+        for &token in &history {
+            self.run(gpu, token)?;
+            self.history.push(token);
+        }
+        self.expert_cache_bytes = Some(cache_bytes);
+        let free_after =
+            free_vram_from(std::path::Path::new("/"), &gpu.info().device_pci_bus_id).unwrap_or(0);
+        Ok(ExpertCacheStatus {
+            reserve_mib,
+            expert_slots: slots,
+            expert_slots_full: n_expert,
+            expert_cache_mib: cache_bytes >> 20,
+            expert_cache_full_mib: self.expert_cache_full_bytes >> 20,
+            vram_free_mib: free_after >> 20,
+            prompt_chunk: self.kv_capacity,
+        })
     }
 
     /// Experts of one MoE layer of this model (the fixture check and the engine tests).

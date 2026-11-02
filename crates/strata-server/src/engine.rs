@@ -131,6 +131,19 @@ pub trait Engine: Send + Sync + 'static {
     fn model_path(&self) -> Option<String> {
         None
     }
+
+    /// Resizes the expert cache to leave `reserve_mib` free on the card (S08-R016, `POST /v1/vram`). The default engine
+    /// has no expert cache and refuses with the upstream's message; a device engine with one overrides this.
+    ///
+    /// # Errors
+    /// The refusal's sentence (the route answers 400 with it).
+    fn resize_expert_cache(&self, _reserve_mib: u64) -> Result<serde_json::Value, String> {
+        Err(
+            "VRAM needs an engine started with --vram-elastic (one NVIDIA GPU, --serve); this engine has no \
+             expert cache"
+                .to_owned(),
+        )
+    }
     /// Whether the weights are in memory.
     fn is_loaded(&self) -> bool {
         true

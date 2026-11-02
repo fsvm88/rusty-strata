@@ -411,6 +411,42 @@ impl Engine for GpuBackedEngine {
     fn is_loaded(&self) -> bool {
         self.slot().is_some()
     }
+    /// `POST /v1/vram` (S08-R016, ADR 0018 slice 5a): the staged expert-cache engine resizes; every other device engine
+    /// refuses with a sentence, and an unloaded one defers the reserve to the next load.
+    fn resize_expert_cache(&self, reserve_mib: u64) -> Result<serde_json::Value, String> {
+        let mut live = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(engine) = live.as_mut() else {
+            return Ok(serde_json::json!({
+                "status": "not loaded",
+                "reserve_mib": reserve_mib,
+                "note": "applied when the model loads"
+            }));
+        };
+        let gpu = self.gpu.get();
+        let out = match engine {
+            Live::Dense(d) => d.resize_expert_cache(gpu, reserve_mib),
+            _ => {
+                return Err(
+                    "VRAM: this architecture has no expert cache (ADR 0018: qwen3moe, qwen2moe and mixtral only)"
+                        .to_owned(),
+                );
+            }
+        }
+        .map_err(|e| format!("VRAM: {e}"))?;
+        Ok(serde_json::json!({
+            "status": "ok",
+            "reserve_mib": out.reserve_mib,
+            "expert_slots": out.expert_slots,
+            "expert_slots_full": out.expert_slots_full,
+            "expert_cache_mib": out.expert_cache_mib,
+            "expert_cache_full_mib": out.expert_cache_full_mib,
+            "vram_free_mib": out.vram_free_mib,
+            "prompt_chunk": out.prompt_chunk
+        }))
+    }
     fn load(&self) -> Result<(), EngineError> {
         let mut g = self.slot();
         if g.is_none() {
