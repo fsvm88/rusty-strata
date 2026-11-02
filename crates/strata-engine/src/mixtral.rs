@@ -21,7 +21,7 @@ use crate::model::{
 use crate::moe::{RoutedMoe, moe_forward_batch_routed_probed_with, moe_forward_routed_with};
 use crate::ops::rms_norm_weighted;
 use crate::qwen2moe::add_bias;
-use crate::qwen3moe::{opt_u, reject_unsupported_keys};
+use crate::qwen3moe::{LayerProbe, opt_u, reject_unsupported_keys};
 use crate::rope::{RopeScaling, read_rope_scaling, rope_text_interleaved_scaling};
 
 /// The `general.architecture` string this module loads (the dense family shares it; see [`crate::arch`]).
@@ -443,6 +443,79 @@ impl<'a> Mixtral<'a> {
         let logits = self.head(&x)?;
         st.pos += 1;
         Ok(logits)
+    }
+
+    /// One layer on the caller's own input, in the shape the device tests compare against (S19-R083 (a), the role
+    /// [`crate::qwen3moe::Qwen3Moe::layer_probe`] plays for that architecture): the attention output, the FFN input, the
+    /// router's logits, probabilities, expert ids and weights, and the layer output.
+    ///
+    /// # Errors
+    /// [`ModelError::NonFinite`] (the state must then be discarded or restored from a checkpoint).
+    ///
+    /// # Panics
+    /// If `il` is outside `0..n_layer` or `hidden` is not `n_embd` long.
+    pub fn layer_probe(
+        &self,
+        st: &mut SeqState,
+        hidden: &[f32],
+        il: usize,
+        pos: u32,
+    ) -> Result<LayerProbe, ModelError> {
+        let hp = &self.hp;
+        let (e, hd, nh, nkv) = (hp.n_embd, hp.head_dim, hp.n_head, hp.n_head_kv);
+        let layer = &self.layers[il];
+        assert_eq!(hidden.len(), e, "hidden width");
+        let mut cur = vec![0f32; e];
+        rms_norm_weighted(hidden, &layer.attn_norm, hp.eps, &mut cur);
+        let (mut qraw, mut kraw, mut vraw) = (
+            vec![0f32; nh * hd],
+            vec![0f32; nkv * hd],
+            vec![0f32; nkv * hd],
+        );
+        layer.q.matvec(&cur, &mut qraw);
+        add_bias(&mut qraw, &layer.bq);
+        layer.k.matvec(&cur, &mut kraw);
+        add_bias(&mut kraw, &layer.bk);
+        layer.v.matvec(&cur, &mut vraw);
+        add_bias(&mut vraw, &layer.bv);
+        let mut att = vec![0f32; nh * hd];
+        let LayerState::Attn(cache) = &mut st.layers[il] else {
+            unreachable!("mixtral states hold only attention caches")
+        };
+        self.attend_token(cache, pos, (&qraw, &kraw, &vraw), &mut att);
+        let mut mixed = vec![0f32; e];
+        layer.o.matvec(&att, &mut mixed);
+        for (m, &r) in mixed.iter_mut().zip(hidden) {
+            *m += r;
+        }
+        let mut h2 = vec![0f32; e];
+        rms_norm_weighted(&mixed, &layer.ffn_norm, hp.eps, &mut h2);
+        let mut ffn = vec![0f32; e];
+        let (mut logits, mut probs) = (Vec::new(), Vec::new());
+        let (ids, weights) = moe_forward_routed_with(
+            &layer.moe,
+            &h2,
+            hp.n_expert_used,
+            NORM_TOPK,
+            &mut ffn,
+            &mut |name, data| match name {
+                "ffn_moe_logits" => logits = data.to_vec(),
+                "ffn_moe_probs" => probs = data.to_vec(),
+                _ => {}
+            },
+        );
+        let out: Vec<f32> = ffn.iter().zip(&mixed).map(|(f, r)| f + r).collect();
+        ensure_finite(&out, il, "layer probe output")?;
+        Ok(LayerProbe {
+            mixed,
+            h2,
+            router_logits: logits,
+            probs,
+            ids,
+            weights,
+            out,
+            att,
+        })
     }
 
     /// [`Self::forward`] with a probe: `on_route(layer, experts, weights)` is called once per layer with the selected
