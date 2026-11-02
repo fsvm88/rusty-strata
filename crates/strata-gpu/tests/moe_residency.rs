@@ -566,3 +566,106 @@ fn a_prefix_stack_merges_its_last_layers_missing_experts() {
     );
     let _ = merged;
 }
+
+// covers S08-R010
+/// ADR 0018 option (1): **two** device layers, each with a partial residency, staged through the residual. Each layer is
+/// its own residual-input stack; the host merge happens between them, before the next layer reads the value, so the
+/// chained result must be the all-resident chain's.
+#[test]
+fn two_staged_partial_layers_match_the_all_resident_chain() {
+    let Some(gpu) = gpu_or_skip("two_staged_partial_layers_match_the_all_resident_chain") else {
+        return;
+    };
+    let ops = Ops::new(&gpu);
+    let kind = WeightKind::Q8_0;
+    let s = shape(64, 8);
+    let mut rng = Rng::new(730);
+    let a = Owned::random_kinds(&mut rng, &s, RouterMode::Random, MoeKinds::all(kind));
+    let b = Owned::random_kinds(&mut rng, &s, RouterMode::Random, MoeKinds::all(kind));
+    let spare = vec![0u8; s.layer.ffn * s.layer.n_embd * 4];
+    let host_a = host_weights(&a, &s, &spare);
+    let host_b = host_weights(&b, &s, &spare);
+    // both layers keep 3 of 8 experts, in a non-model order so the slots differ from the ids
+    // one expert each: both layers must merge on nearly every token
+    let res_a = residency_of(&[5], s.n_expert);
+    let res_b = residency_of(&[2], s.n_expert);
+
+    let mut all0 = Stack::new_host_prefix(
+        &ops,
+        &[StackLayer::Moe {
+            shape: s,
+            w: a.view(),
+            residency: None,
+        }],
+        false,
+    )
+    .expect("all a");
+    let mut all1 = Stack::new_host_prefix(
+        &ops,
+        &[StackLayer::Moe {
+            shape: s,
+            w: b.view(),
+            residency: None,
+        }],
+        false,
+    )
+    .expect("all b");
+    let mut p0 = Stack::new_host_prefix(
+        &ops,
+        &[StackLayer::Moe {
+            shape: s,
+            w: a.view(),
+            residency: Some(res_a),
+        }],
+        false,
+    )
+    .expect("partial a");
+    let mut p1 = Stack::new_host_prefix(
+        &ops,
+        &[StackLayer::Moe {
+            shape: s,
+            w: b.view(),
+            residency: Some(res_b),
+        }],
+        false,
+    )
+    .expect("partial b");
+    // the same partial first layer without the merge: it must differ on some token, or the merge went unexercised
+    let mut pb0 = Stack::new_host_prefix(
+        &ops,
+        &[StackLayer::Moe {
+            shape: s,
+            w: a.view(),
+            residency: Some(residency_of(&[5], s.n_expert)),
+        }],
+        false,
+    )
+    .expect("partial a, no host");
+
+    let tokens: Vec<Vec<f32>> = (0..8).map(|_| unit_vec(&mut rng, s.layer.n_embd)).collect();
+    let (mut worst, mut merged) = (0f64, 0usize);
+    for (i, x) in tokens.iter().enumerate() {
+        // the all-resident chain
+        let h0 = all0.forward_residual(&gpu, x).expect("all layer a");
+        let want = all1.forward_residual(&gpu, &h0).expect("all layer b");
+        let bare0 = pb0.forward_residual(&gpu, x).expect("partial a, no host");
+        if rel_err(&bare0, &h0) > 1e-6 {
+            merged += 1;
+        }
+        // the staged partial chain: merge between the layers, and after the last one
+        let g0 = p0
+            .forward_residual_with_host(&gpu, x, Some(&host_a.routed()))
+            .expect("partial layer a");
+        let got = p1
+            .forward_residual_with_host(&gpu, &g0, Some(&host_b.routed()))
+            .expect("partial layer b");
+        let err = rel_err(&got, &want);
+        worst = worst.max(err);
+        assert!(
+            err < 1e-3,
+            "token {i}: the staged chain differs from the all-resident one, rel err {err:.3e}"
+        );
+    }
+    assert!(merged > 0, "no token needed the first layer's merge");
+    println!("staged: {merged} of 8 tokens merged between the layers, worst rel err {worst:.3e}");
+}

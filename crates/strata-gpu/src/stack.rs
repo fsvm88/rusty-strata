@@ -366,6 +366,123 @@ impl Stack {
         Self::build(ops, layers, Some(embed), None, trace)
     }
 
+    /// A prefix stack over a host residual (ADR 0018 option (1)): no device embedding and no head, fed an activation by
+    /// [`Self::forward_residual`]. Staging one of these per device layer lets the host complete a partial layer between
+    /// them.
+    ///
+    /// # Errors
+    /// As [`Stack::new`].
+    pub fn new_host_prefix(
+        ops: &Ops,
+        layers: &[StackLayer],
+        trace: bool,
+    ) -> Result<Self, GpuError> {
+        Self::build(ops, layers, None, None, trace)
+    }
+
+    /// A prefix stack over a host residual: the layers take an activation instead of a token id, and the result is the
+    /// residual after their last layer.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for an input of the wrong width; [`GpuError::ContextFull`]; the device errors.
+    pub fn forward_residual(&mut self, gpu: &Gpu, x: &[f32]) -> Result<Vec<f32>, GpuError> {
+        self.forward_residual_with_host(gpu, x, None)
+    }
+
+    /// As [`Self::forward_residual`], completing this stack's **last** layer's non-resident experts on the host (ADR 0018
+    /// slices 3-4): the merge happens before the residual is returned, so the next stack reads the corrected value.
+    ///
+    /// # Errors
+    /// As [`Self::forward_residual`], plus the readback errors of the skip report, the routes and `h2`.
+    pub fn forward_residual_with_host(
+        &mut self,
+        gpu: &Gpu,
+        x: &[f32],
+        host: Option<&strata_engine::moe::RoutedMoe<'_>>,
+    ) -> Result<Vec<f32>, GpuError> {
+        gpu.check()?;
+        if self.embed.is_some() || self.head.is_some() {
+            return Err(GpuError::Unsupported(
+                "a residual-input stack has neither a device embedding nor a head".into(),
+            ));
+        }
+        let e = self.n_embd;
+        if x.len() != e {
+            return Err(GpuError::Shape(format!(
+                "input has {} values, want {e}",
+                x.len()
+            )));
+        }
+        self.check_room()?;
+        gpu.write(&self.x_in, &f32_bytes(x));
+        let words = self.run_words(gpu)?;
+        let mut hidden: Vec<f32> = words[..e].iter().map(|w| f32::from_bits(*w)).collect();
+        if let Some(host) = host {
+            self.merge_last_layer(gpu, host, &mut hidden)?;
+        }
+        Ok(hidden)
+    }
+
+    /// Merges the last layer's non-resident experts into `hidden` (ADR 0018 slice 3). A no-op without a residency on that
+    /// layer or when every routed expert is resident.
+    fn merge_last_layer(
+        &mut self,
+        gpu: &Gpu,
+        host: &strata_engine::moe::RoutedMoe<'_>,
+        hidden: &mut [f32],
+    ) -> Result<(), GpuError> {
+        let Some((Dev::Moe(dev), _, _)) = self.layers.last() else {
+            return Ok(());
+        };
+        if !dev.has_residency() {
+            return Ok(());
+        }
+        let skipped = dev.skipped(gpu)?;
+        if skipped.is_empty() {
+            return Ok(());
+        }
+        let (k, e) = (dev.shape.n_used, self.n_embd);
+        let ids: Vec<u32> = gpu
+            .download(&dev.ids, (k * 4) as u64)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let wts: Vec<f32> = gpu
+            .download(&dev.wts, (k * 4) as u64)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let h2: Vec<f32> = gpu
+            .download(&self.scratch.h2, (e * 4) as u64)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let mut host_ids = Vec::with_capacity(skipped.len());
+        let mut host_wts = Vec::with_capacity(skipped.len());
+        for &id in &skipped {
+            let slot = ids.iter().position(|&i| i == id).ok_or_else(|| {
+                GpuError::Shape(format!("skipped expert {id} is not in the router's ids"))
+            })?;
+            host_ids.push(id as usize);
+            host_wts.push(wts[slot]);
+        }
+        strata_engine::moe::experts_contribution(
+            host,
+            &h2,
+            &host_ids,
+            &host_wts,
+            hidden,
+            &mut |_, _| {},
+        );
+        Ok(())
+    }
+
     fn build(
         ops: &Ops,
         layers: &[StackLayer],
@@ -410,11 +527,8 @@ impl Stack {
                 };
             }
             let e = first.n_embd;
-            if head.is_none() && embed.is_none() {
-                return Err(GpuError::Shape(
-                    "a prefix stack gathers its tokens: it needs the embedding (S19-R062)".into(),
-                ));
-            }
+            // A headless stack without an embedding is the residual-input prefix mode of ADR 0018 option (1): it is fed an
+            // activation by `forward_residual`, not a token id.
             if let Some(head) = head {
                 if head.vocab == 0 || head.vocab > MAX_VOCAB {
                     return Err(GpuError::Shape(format!(
