@@ -140,6 +140,8 @@ fn the_chunk_gather_matches_the_one_token_gather_per_token() {
         strata_gpu::EmbedKind::F32,
         strata_gpu::EmbedKind::Q8_0,
         strata_gpu::EmbedKind::Q4K,
+        strata_gpu::EmbedKind::Q2K,
+        strata_gpu::EmbedKind::Q3K,
         strata_gpu::EmbedKind::Q2_0,
         strata_gpu::EmbedKind::Iq2S,
     ] {
@@ -179,7 +181,7 @@ fn the_chunk_gather_matches_the_one_token_gather_per_token() {
             );
         }
     }
-    println!("gather_t: bit-identical per token over five kinds");
+    println!("gather_t: bit-identical per token over seven kinds");
 }
 
 // covers S19-R108

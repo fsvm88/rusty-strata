@@ -120,6 +120,8 @@ pub fn kquant_rows(
         WeightKind::Iq1M => &[],
         WeightKind::Q4K | WeightKind::Q5K => &[0, 2],
         WeightKind::Q6K => &[208],
+        WeightKind::Q2K => &[80, 82],
+        WeightKind::Q3K => &[108],
     };
     let blocks = rows * cols / kind.block();
     let mut out = Vec::with_capacity(blocks * bb);

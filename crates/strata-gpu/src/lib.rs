@@ -3,10 +3,10 @@
 //!
 //! - [`DeviceMatrix`]: quantised matrix-vector product, Q8_0 weights with f32 activations, and IQ2_S weights with Q8_K
 //!   activations (the integer scheme of `strata_gguf::vecdot`). Spike kernels, one call per submission.
-//! - [`WeightKind`] and [`Ops::matvec_kind`] (spec S19, G2b): the integer matvec kernels of all twelve weight types with
-//!   a CPU integer kernel (Q8_0, Q2_0, IQ4_NL with Q8_0 activations; IQ2_S, IQ2_XXS, IQ3_XXS, IQ3_S, IQ1_M, IQ4_XS,
-//!   Q4_K, Q5_K, Q6_K with Q8_K activations), quantised on the device (ADR 0011). The layers take a kind per matrix
-//!   ([`LayerKinds`], [`MoeKinds`]).
+//! - [`WeightKind`] and [`Ops::matvec_kind`] (spec S19, G2b): the integer matvec kernels of all fourteen weight types
+//!   with a CPU integer kernel (Q8_0, Q2_0, IQ4_NL with Q8_0 activations; IQ2_S, IQ2_XXS, IQ3_XXS, IQ3_S, IQ1_M, IQ4_XS,
+//!   Q2_K, Q3_K, Q4_K, Q5_K, Q6_K with Q8_K activations), quantised on the device (ADR 0011). The layers take a kind per
+//!   matrix ([`LayerKinds`], [`MoeKinds`]).
 //! - [`GdnStep`]: the gated delta-net recurrence step (`strata_engine::deltanet::delta_step`), state kept on the device.
 //! - [`DeltaMixer`] (spec S19-R090, G6c): the whole gated delta-net mixer of a qwen4exp or qwen35moe linear layer, pushed
 //!   into a [`Graph`] (conv with history, gates, recurrence, gated head norm, quantised projections), state on the device.

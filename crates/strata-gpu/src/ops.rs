@@ -6,8 +6,9 @@ use crate::graph::{Graph, Step};
 use crate::kquant::{ActKind, KPipes, KQ_LANES, KQ_MAX_T, KTables, WeightKind};
 
 /// The table types the device can gather a row from (S19-R050, S19-R075, S19-R100): F32, F16, BF16, Q8_0, the K-quants
-/// Q4_K, Q5_K and Q6_K, and every remaining integer kind with a CPU row dequantiser (Q2_0, IQ4_NL, IQ4_XS, IQ2_S,
-/// IQ2_XXS, IQ3_XXS, IQ3_S, IQ1_M). Every GGML type `strata_gguf::dequant::dequantize_row` handles has a kind here.
+/// Q2_K, Q3_K, Q4_K, Q5_K and Q6_K, and every remaining integer kind with a CPU row dequantiser (Q2_0, IQ4_NL, IQ4_XS,
+/// IQ2_S, IQ2_XXS, IQ3_XXS, IQ3_S, IQ1_M). Every GGML type `strata_gguf::dequant::dequantize_row` handles has a kind
+/// here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmbedKind {
     /// Little-endian f32 values.
@@ -34,6 +35,10 @@ pub enum EmbedKind {
     Iq1M,
     /// IQ4_XS blocks of 256 values (136 bytes each).
     Iq4Xs,
+    /// Q2_K blocks of 256 values (84 bytes each).
+    Q2K,
+    /// Q3_K blocks of 256 values (110 bytes each).
+    Q3K,
     /// Q4_K blocks of 256 values (144 bytes each).
     Q4K,
     /// Q5_K blocks of 256 values (176 bytes each).
@@ -44,8 +49,7 @@ pub enum EmbedKind {
 
 impl EmbedKind {
     /// The kind a table of GGML type `ty` gathers as, or `None` when the device has no gather for it: every type
-    /// [`strata_gguf::dequant::dequantize_row`] handles has one, except Q2_K and Q3_K, which the CPU reads (S01-R026,
-    /// S01-R027) and the device does not.
+    /// [`strata_gguf::dequant::dequantize_row`] handles has one (S01-R026, S01-R027 for Q2_K and Q3_K).
     #[must_use]
     pub fn from_ggml(ty: strata_gguf::GgmlType) -> Option<Self> {
         use strata_gguf::GgmlType;
@@ -62,11 +66,11 @@ impl EmbedKind {
             GgmlType::Iq3S => Some(Self::Iq3S),
             GgmlType::Iq1M => Some(Self::Iq1M),
             GgmlType::Iq4Xs => Some(Self::Iq4Xs),
+            GgmlType::Q2K => Some(Self::Q2K),
+            GgmlType::Q3K => Some(Self::Q3K),
             GgmlType::Q4K => Some(Self::Q4K),
             GgmlType::Q5K => Some(Self::Q5K),
             GgmlType::Q6K => Some(Self::Q6K),
-            GgmlType::Q2K => None,
-            GgmlType::Q3K => None,
         }
     }
 
@@ -86,6 +90,8 @@ impl EmbedKind {
             Self::Iq3S => e / 256 * 110,
             Self::Iq1M => e / 256 * 56,
             Self::Iq4Xs => e / 256 * 136,
+            Self::Q2K => e / 256 * 84,
+            Self::Q3K => e / 256 * 110,
             Self::Q4K => e / 256 * 144,
             Self::Q5K => e / 256 * 176,
             Self::Q6K => e / 256 * 210,
@@ -107,6 +113,8 @@ impl EmbedKind {
             Self::Iq3S => Some(WeightKind::Iq3S),
             Self::Iq1M => Some(WeightKind::Iq1M),
             Self::Iq4Xs => Some(WeightKind::Iq4Xs),
+            Self::Q2K => Some(WeightKind::Q2K),
+            Self::Q3K => Some(WeightKind::Q3K),
             Self::Q4K => Some(WeightKind::Q4K),
             Self::Q5K => Some(WeightKind::Q5K),
             Self::Q6K => Some(WeightKind::Q6K),
@@ -146,6 +154,8 @@ impl EmbedKind {
             Self::Iq3S => 12,
             Self::Iq1M => 13,
             Self::Iq4Xs => 14,
+            Self::Q2K => 15,
+            Self::Q3K => 16,
         }
     }
 }
@@ -214,6 +224,8 @@ pub struct Ops<'g> {
     gather_iq3_s: wgpu::ComputePipeline,
     gather_iq1_m: wgpu::ComputePipeline,
     gather_iq4_xs: wgpu::ComputePipeline,
+    gather_q2_k: wgpu::ComputePipeline,
+    gather_q3_k: wgpu::ComputePipeline,
     gather_t_q2_0: wgpu::ComputePipeline,
     gather_t_iq4_nl: wgpu::ComputePipeline,
     gather_t_iq2_s: wgpu::ComputePipeline,
@@ -222,6 +234,8 @@ pub struct Ops<'g> {
     gather_t_iq3_s: wgpu::ComputePipeline,
     gather_t_iq1_m: wgpu::ComputePipeline,
     gather_t_iq4_xs: wgpu::ComputePipeline,
+    gather_t_q2_k: wgpu::ComputePipeline,
+    gather_t_q3_k: wgpu::ComputePipeline,
     round_act: wgpu::ComputePipeline,
     route: wgpu::ComputePipeline,
     route_t: wgpu::ComputePipeline,
@@ -492,6 +506,18 @@ impl<'g> Ops<'g> {
                 &gather_item_src(include_str!("shaders/gq_iq4_xs.wgsl")),
                 "main",
             ),
+            gather_q2_k: pipeline(
+                gpu,
+                "gather_q2_k",
+                &gather_item_src(include_str!("shaders/gq_q2_k.wgsl")),
+                "main",
+            ),
+            gather_q3_k: pipeline(
+                gpu,
+                "gather_q3_k",
+                &gather_item_src(include_str!("shaders/gq_q3_k.wgsl")),
+                "main",
+            ),
             gather_t_q2_0: pipeline(
                 gpu,
                 "gather_t_q2_0",
@@ -538,6 +564,18 @@ impl<'g> Ops<'g> {
                 gpu,
                 "gather_t_iq4_xs",
                 &gather_item_t_src(include_str!("shaders/gq_iq4_xs.wgsl")),
+                "main",
+            ),
+            gather_t_q2_k: pipeline(
+                gpu,
+                "gather_t_q2_k",
+                &gather_item_t_src(include_str!("shaders/gq_q2_k.wgsl")),
+                "main",
+            ),
+            gather_t_q3_k: pipeline(
+                gpu,
+                "gather_t_q3_k",
+                &gather_item_t_src(include_str!("shaders/gq_q3_k.wgsl")),
                 "main",
             ),
             round_act: pipeline(
@@ -694,6 +732,8 @@ impl<'g> Ops<'g> {
             EmbedKind::Iq3S => &self.gather_iq3_s,
             EmbedKind::Iq1M => &self.gather_iq1_m,
             EmbedKind::Iq4Xs => &self.gather_iq4_xs,
+            EmbedKind::Q2K => &self.gather_q2_k,
+            EmbedKind::Q3K => &self.gather_q3_k,
         };
         let mut b: Vec<(u32, &wgpu::Buffer)> = vec![(0, table), (1, tok), (2, out), (3, &p)];
         for &(binding, t) in kind.gather_tables() {
@@ -734,6 +774,8 @@ impl<'g> Ops<'g> {
             EmbedKind::Iq3S => &self.gather_t_iq3_s,
             EmbedKind::Iq1M => &self.gather_t_iq1_m,
             EmbedKind::Iq4Xs => &self.gather_t_iq4_xs,
+            EmbedKind::Q2K => &self.gather_t_q2_k,
+            EmbedKind::Q3K => &self.gather_t_q3_k,
         };
         let mut b: Vec<(u32, &wgpu::Buffer)> = vec![(0, table), (1, tok), (2, out), (3, &p)];
         for &(binding, t) in kind.gather_tables() {

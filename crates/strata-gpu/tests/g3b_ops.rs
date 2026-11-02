@@ -171,9 +171,11 @@ fn gather_is_bit_exact_against_the_engine_row() {
 
 /// A K-quant table of `vocab` rows of `e` values (`e` a multiple of 256): the `d` and `dmin` of each block are finite and
 /// normal (set by hand at their offsets), the other bytes are random, so every scale, min, high bit and 6-bit value of
-/// the blocks occurs. Q6_K has `d` at offset 208 and no `dmin`.
+/// the blocks occurs. Q6_K and Q3_K have only `d` (at 208 and 108); Q2_K has `d` at 80 and `dmin` at 82.
 fn kquant_table(rng: &mut Rng, ty: GgmlType, vocab: usize, e: usize) -> Vec<u8> {
     let bytes = match ty {
+        GgmlType::Q2K => 84,
+        GgmlType::Q3K => 110,
         GgmlType::Q4K => 144,
         GgmlType::Q5K => 176,
         GgmlType::Q6K => 210,
@@ -189,6 +191,11 @@ fn kquant_table(rng: &mut Rng, ty: GgmlType, vocab: usize, e: usize) -> Vec<u8> 
         };
         match ty {
             GgmlType::Q6K => blk[208..210].copy_from_slice(&finite().to_le_bytes()),
+            GgmlType::Q3K => blk[108..110].copy_from_slice(&finite().to_le_bytes()),
+            GgmlType::Q2K => {
+                blk[80..82].copy_from_slice(&finite().to_le_bytes());
+                blk[82..84].copy_from_slice(&finite().to_le_bytes());
+            }
             _ => {
                 blk[0..2].copy_from_slice(&finite().to_le_bytes());
                 blk[2..4].copy_from_slice(&finite().to_le_bytes());
@@ -213,6 +220,8 @@ fn kquant_gather_is_bit_exact_against_the_engine_row() {
     let usage =
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
     for (kind, ty) in [
+        (EmbedKind::Q2K, GgmlType::Q2K),
+        (EmbedKind::Q3K, GgmlType::Q3K),
         (EmbedKind::Q4K, GgmlType::Q4K),
         (EmbedKind::Q5K, GgmlType::Q5K),
         (EmbedKind::Q6K, GgmlType::Q6K),

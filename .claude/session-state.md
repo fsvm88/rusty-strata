@@ -374,6 +374,24 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
   `[1, 733, 16289, …]` — exactly one BOS. Recommendation: keep as is.
 - **Gates:** fmt, clippy `-D warnings`, `cargo test --workspace` (205 binaries) all green.
 
+## Q2_K/Q3_K on the device (queue point 1)
+- **What was missing:** the CPU learned Q2_K/Q3_K (S01-R026/R027), but `strata-gpu` still refused them, so the two
+  new real files (Qwen1.5-MoE Q2_K, Mixtral Q2_K) could only run on the CPU.
+- **Built:** `WeightKind::Q2K`/`Q3K` (256-value blocks, 84/110 bytes, Q8_K activations), the matvec item and its tiled sibling
+  (`kq_q2_k.wgsl`, `kq_q3_k.wgsl`), per-kind embedding-gather items (`gq_q2_k.wgsl`, `gq_q3_k.wgsl`), the `EmbedKind`/`from_ggml`/
+  `row_bytes`/`head_kind` wiring in `ops.rs`, and the pipelines. Q3_K's 6-bit scale unpack is documented against
+  `dequant.rs unpack_q3_k_scales`.
+- **Evidence:** matvec against the CPU scalar kernel on the device's own quants: **Q2_K 1.39e-7, Q3_K 1.48e-7** (bound 1e-5;
+  Q4_K 1.98e-7, Q6_K 6.96e-7); one-block rows 1.00e-8 / 2.64e-8 (bound 1e-6); the grouped-expert variant passes; the tiled kernels
+  are **bit-identical** to the one-token ones (dense and bucketed-expert chunks); gathers **bit-exact** against
+  `Matrix::row_into` (512x3 and 768x5 rows, and per token in the chunk gather); synthetic model parity 24/24 for both kinds,
+  untied worst 3.91e-6 / 2.30e-6 and tied worst 9.02e-7 / 9.98e-7.
+- **Real file:** `real_qwen2moe_q2_k_corpus` (new ignored test) on Qwen1.5-MoE-A2.7B Q2_K at `STRATA_REAL_BUDGET_MIB=5500`:
+  K = 23 of 24 layers, plan 5195 MiB, peak card delta 5308-5372 MiB, 63 feeds with **62 greedy tokens equal**, the one
+  disagreement inside the flip bound, worst logit 1.252e-1 (printed) against a 1.664e-1 CPU embedding-nudge response = 0.75x.
+  Limits stated in the spec: no `layer_probe` for qwen2moe, so no S19-R083 (a) per-op check on this file; no timing; no
+  mutation test for the two new kernels.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

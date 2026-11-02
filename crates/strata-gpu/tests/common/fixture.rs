@@ -231,8 +231,7 @@ fn blocks_q2k(r: &mut Rng, n: usize) -> Vec<u8> {
 }
 
 /// Random Q3_K blocks (110 bytes, 256 values): `hmask[32]`, `qs[64]`, `scales[12]`, and `d` at byte 108 as in
-/// [`blocks_q2k`]. A value is at most `4 * 32 * d` in magnitude. The device has no Q3_K kernel (the CPU reads it,
-/// S01-R027); this builder exists so a fixture of any type the CPU reads can be written.
+/// [`blocks_q2k`]. A value is at most `4 * 32 * d` in magnitude. Every type the CPU reads has a builder here.
 fn blocks_q3k(r: &mut Rng, n: usize) -> Vec<u8> {
     assert!(
         n.is_multiple_of(256),

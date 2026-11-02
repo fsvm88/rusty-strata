@@ -35,6 +35,10 @@ pub enum WeightKind {
     Iq1M,
     /// IQ4_XS: 136-byte blocks of 256, Q8_K activations (`kq_iq4_xs.wgsl`).
     Iq4Xs,
+    /// Q2_K: 84-byte blocks of 256, Q8_K activations (`kq_q2_k.wgsl`).
+    Q2K,
+    /// Q3_K: 110-byte blocks of 256, Q8_K activations (`kq_q3_k.wgsl`).
+    Q3K,
     /// Q4_K: 144-byte blocks of 256, Q8_K activations (S19-R026).
     Q4K,
     /// Q5_K: 176-byte blocks of 256, Q8_K activations (`kq_q5_k.wgsl`).
@@ -88,7 +92,7 @@ pub(crate) enum Table {
 
 impl WeightKind {
     /// Every integer kind with a device kernel, Q8_0 included (F32 is not an integer kind and is not listed).
-    pub const ALL: [WeightKind; 12] = [
+    pub const ALL: [WeightKind; 14] = [
         Self::Q8_0,
         Self::Q2_0,
         Self::Iq4Nl,
@@ -98,6 +102,8 @@ impl WeightKind {
         Self::Iq3S,
         Self::Iq1M,
         Self::Iq4Xs,
+        Self::Q2K,
+        Self::Q3K,
         Self::Q4K,
         Self::Q5K,
         Self::Q6K,
@@ -116,6 +122,8 @@ impl WeightKind {
             | Self::Iq3S
             | Self::Iq1M
             | Self::Iq4Xs
+            | Self::Q2K
+            | Self::Q3K
             | Self::Q4K
             | Self::Q5K
             | Self::Q6K => 256,
@@ -135,6 +143,8 @@ impl WeightKind {
             Self::Iq3S => 110,
             Self::Iq1M => 56,
             Self::Iq4Xs => 136,
+            Self::Q2K => 84,
+            Self::Q3K => 110,
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
@@ -155,6 +165,8 @@ impl WeightKind {
             Self::Iq3S => GgmlType::Iq3S,
             Self::Iq1M => GgmlType::Iq1M,
             Self::Iq4Xs => GgmlType::Iq4Xs,
+            Self::Q2K => GgmlType::Q2K,
+            Self::Q3K => GgmlType::Q3K,
             Self::Q4K => GgmlType::Q4K,
             Self::Q5K => GgmlType::Q5K,
             Self::Q6K => GgmlType::Q6K,
@@ -173,6 +185,8 @@ impl WeightKind {
             | Self::Iq3S
             | Self::Iq1M
             | Self::Iq4Xs
+            | Self::Q2K
+            | Self::Q3K
             | Self::Q4K
             | Self::Q5K
             | Self::Q6K => ActKind::Q8K,
@@ -183,7 +197,14 @@ impl WeightKind {
     /// rejected by the auto layout, so each kind lists only what its shader declares.
     pub(crate) fn tables(self) -> &'static [(u32, Table)] {
         match self {
-            Self::F32 | Self::Q8_0 | Self::Q2_0 | Self::Q4K | Self::Q5K | Self::Q6K => &[],
+            Self::F32
+            | Self::Q8_0
+            | Self::Q2_0
+            | Self::Q2K
+            | Self::Q3K
+            | Self::Q4K
+            | Self::Q5K
+            | Self::Q6K => &[],
             Self::Iq2S => &[(6, Table::Iq2sGrid)],
             Self::Iq2Xxs => &[(6, Table::Iq2xxsGrid), (7, Table::KSigns)],
             Self::Iq3Xxs => &[(6, Table::Iq3xxsGrid), (7, Table::KSigns)],
@@ -299,14 +320,16 @@ pub(crate) struct KPipes {
     pub iq3_s: wgpu::ComputePipeline,
     pub iq1_m: wgpu::ComputePipeline,
     pub iq4_xs: wgpu::ComputePipeline,
+    pub q2_k: wgpu::ComputePipeline,
+    pub q3_k: wgpu::ComputePipeline,
     pub q4_k: wgpu::ComputePipeline,
     pub q5_k: wgpu::ComputePipeline,
     pub q6_k: wgpu::ComputePipeline,
-    /// The tiled (chunk) siblings of the twelve matvec pipelines (S19-R107).
+    /// The tiled (chunk) siblings of the fourteen matvec pipelines (S19-R107).
     pub t: KTiled,
 }
 
-/// The tiled (chunk) matvec pipelines of the twelve K kinds (S19-R107).
+/// The tiled (chunk) matvec pipelines of the fourteen K kinds (S19-R107).
 #[derive(Clone)]
 pub(crate) struct KTiled {
     q2_0: wgpu::ComputePipeline,
@@ -317,6 +340,8 @@ pub(crate) struct KTiled {
     iq3_s: wgpu::ComputePipeline,
     iq1_m: wgpu::ComputePipeline,
     iq4_xs: wgpu::ComputePipeline,
+    q2_k: wgpu::ComputePipeline,
+    q3_k: wgpu::ComputePipeline,
     q4_k: wgpu::ComputePipeline,
     q5_k: wgpu::ComputePipeline,
     q6_k: wgpu::ComputePipeline,
@@ -337,6 +362,8 @@ impl KTiled {
             iq3_s: mk("matvec_t_iq3_s", include_str!("shaders/kq_iq3_s.wgsl")),
             iq1_m: mk("matvec_t_iq1_m", include_str!("shaders/kq_iq1_m.wgsl")),
             iq4_xs: mk("matvec_t_iq4_xs", include_str!("shaders/kq_iq4_xs.wgsl")),
+            q2_k: mk("matvec_t_q2_k", include_str!("shaders/kq_q2_k.wgsl")),
+            q3_k: mk("matvec_t_q3_k", include_str!("shaders/kq_q3_k.wgsl")),
             q4_k: mk("matvec_t_q4_k", include_str!("shaders/kq_q4_k.wgsl")),
             q5_k: mk("matvec_t_q5_k", include_str!("shaders/kq_q5_k.wgsl")),
             q6_k: mk("matvec_t_q6_k", include_str!("shaders/kq_q6_k.wgsl")),
@@ -356,6 +383,8 @@ impl KTiled {
             WeightKind::Iq3S => Some(&self.iq3_s),
             WeightKind::Iq1M => Some(&self.iq1_m),
             WeightKind::Iq4Xs => Some(&self.iq4_xs),
+            WeightKind::Q2K => Some(&self.q2_k),
+            WeightKind::Q3K => Some(&self.q3_k),
             WeightKind::Q4K => Some(&self.q4_k),
             WeightKind::Q5K => Some(&self.q5_k),
             WeightKind::Q6K => Some(&self.q6_k),
@@ -388,6 +417,8 @@ impl KPipes {
             iq3_s: mk("matvec_iq3_s", include_str!("shaders/kq_iq3_s.wgsl")),
             iq1_m: mk("matvec_iq1_m", include_str!("shaders/kq_iq1_m.wgsl")),
             iq4_xs: mk("matvec_iq4_xs", include_str!("shaders/kq_iq4_xs.wgsl")),
+            q2_k: mk("matvec_q2_k", include_str!("shaders/kq_q2_k.wgsl")),
+            q3_k: mk("matvec_q3_k", include_str!("shaders/kq_q3_k.wgsl")),
             q4_k: mk("matvec_q4_k", include_str!("shaders/kq_q4_k.wgsl")),
             q5_k: mk("matvec_q5_k", include_str!("shaders/kq_q5_k.wgsl")),
             q6_k: mk("matvec_q6_k", include_str!("shaders/kq_q6_k.wgsl")),
@@ -408,6 +439,8 @@ impl KPipes {
             WeightKind::Iq3S => Some(&self.iq3_s),
             WeightKind::Iq1M => Some(&self.iq1_m),
             WeightKind::Iq4Xs => Some(&self.iq4_xs),
+            WeightKind::Q2K => Some(&self.q2_k),
+            WeightKind::Q3K => Some(&self.q3_k),
             WeightKind::Q4K => Some(&self.q4_k),
             WeightKind::Q5K => Some(&self.q5_k),
             WeightKind::Q6K => Some(&self.q6_k),

@@ -17,6 +17,7 @@ use common::real_layer::{self, Dims, RefCache, RefLayer};
 use common::{gpu_or_skip, rel_err};
 use serde_json::json;
 use strata_engine::model::SeqState;
+use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgufSet;
 use strata_gpu::StackLayerTrace;
@@ -86,6 +87,16 @@ fn real_path(test: &str) -> Option<PathBuf> {
         Some(PathBuf::from(p))
     } else {
         eprintln!("SKIP {test}: STRATA_REAL_QWEN3MOE is not set");
+        None
+    }
+}
+
+/// The qwen2moe file of the Q2_K/Q3_K run (`STRATA_REAL_QWEN2MOE`), with the usual skip note.
+fn real_path_qwen2moe(test: &str) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("STRATA_REAL_QWEN2MOE") {
+        Some(PathBuf::from(p))
+    } else {
+        eprintln!("SKIP {test}: STRATA_REAL_QWEN2MOE is not set");
         None
     }
 }
@@ -797,6 +808,215 @@ fn real_qwen3moe_corpus() {
         t.noise_worst,
         t.max_rel / t.noise_worst
     );
+}
+
+/// The qwen2moe CPU chain of one token with an optional perturbation of the embedding, for the sensitivity figure of the
+/// Q2_K run: [`Qwen2Moe::forward`] is `embed`, `forward_layers(0..n)` and `head`, and qwen2moe has no per-layer probe, so
+/// the nudge (S19-R083 (c)'s `NOISE_EPS`, which the qwen3moe run applies at every layer input) is applied once here.
+fn cpu_chain2(
+    cpu: &Qwen2Moe<'_>,
+    st: &mut SeqState,
+    token: u32,
+    n_layer: usize,
+    mut noise: Option<(&mut Lcg, f32)>,
+) -> Vec<f32> {
+    let pos = st.pos;
+    let mut x = cpu.embed(token).expect("cpu embed");
+    if let Some((rng, eps)) = noise.as_mut() {
+        for v in x.iter_mut() {
+            *v *= 1.0 + *eps * rng.next();
+        }
+    }
+    let x = cpu
+        .forward_layers(st, x, 0..n_layer, pos)
+        .expect("cpu layers");
+    st.pos += 1;
+    cpu.head(&x).expect("cpu head")
+}
+
+/// The qwen2moe real file named by `STRATA_REAL_QWEN2MOE` (spec S19-R047, S19-R048): the Qwen1.5-MoE-A2.7B-Chat Q2_K
+/// file, the first real file whose projections are Q2_K and Q3_K (its token table is Q2_K, its head Q6_K, its experts
+/// Q3_K; S01-R026, S01-R027 are the CPU dequantisers). Loaded with `Split::Auto` under the [`budget`] (the 6 GB test cap
+/// is `STRATA_REAL_BUDGET_MIB=5500`), teacher forced against the CPU engine (`Qwen2Moe`): every feed compares the logits
+/// and the greedy token. **Asserted** as S19-R083 was revised: argmax disagreements only inside the flip
+/// bound, and the card peak inside the budget; the logit distance and the 5e-2 cap are printed, not asserted.
+// covers S19-R047, S19-R048
+#[test]
+#[ignore = "real file: set STRATA_REAL_QWEN2MOE; run by hand, release, one at a time"]
+fn real_qwen2moe_q2_k_corpus() {
+    let test = "real_qwen2moe_q2_k_corpus";
+    let Some(path) = real_path_qwen2moe(test) else {
+        return;
+    };
+    let Some(gpu) = gpu_or_skip(test) else { return };
+    let set = open(&path);
+    let tok = Tokenizer::from_gguf(&set).expect("tokenizer");
+    let bus = gpu.info().device_pci_bus_id.clone();
+    println!("adapter: {} ({:?})", gpu.info().name, gpu.info().backend);
+
+    // The tensor census: the Q2_K/Q3_K kinds this file needs, by count.
+    let mut census: BTreeMap<String, usize> = BTreeMap::new();
+    for name in set.tensor_names() {
+        let ty = set.tensor_info(name).expect("info").ty;
+        *census.entry(format!("{ty:?}")).or_default() += 1;
+    }
+    println!("tensor types: {census:?}");
+    let spec = Spec::from_set(&set).expect("spec");
+    let n = spec.layers.len();
+    println!(
+        "model: {:?}, {n} layers, vocab {}, embed {:?}, head {:?}",
+        spec.arch, spec.n_vocab, spec.embed.kind, spec.head_kind
+    );
+    println!(
+        "plan(K) in MiB (S19-R063): K=0 {} K={n} {}",
+        spec.plan_prefix(KV, 0).total() / MIB,
+        spec.plan_prefix(KV, n).total() / MIB
+    );
+
+    let cpu = Qwen2Moe::load(&set).expect("cpu engine");
+    let base = vram_used(&bus).expect("vram_used readable before the load");
+    println!("baseline card used: {} MiB", base / MIB);
+    let t0 = Instant::now();
+    let mut hy = HybridEngine::load(
+        &gpu,
+        &set,
+        EngineOptions {
+            budget: budget(),
+            kv_capacity: KV,
+        },
+        Split::Auto,
+    )
+    .expect("hybrid load");
+    let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let p = hy.placement();
+    let k = hy.split_k();
+    let loaded_used = vram_used(&bus).expect("vram_used readable after the load");
+    println!(
+        "placement: K={k} of {n} layers on the device (free {} MiB, limit {} MiB, reserve {} MiB, OOM retries {}); device plan {} MiB; load {load_ms:.0} ms; card used after load {} MiB (delta {} MiB, budget {} MiB)",
+        p.free.map_or(0, |f| f / MIB),
+        p.limit / MIB,
+        p.reserve / MIB,
+        p.retries,
+        hy.device_plan().total() / MIB,
+        loaded_used / MIB,
+        loaded_used.saturating_sub(base) / MIB,
+        budget() / MIB
+    );
+    assert!(
+        k > 0,
+        "no layer on the device: the Q2_K/Q3_K kernels were not exercised"
+    );
+    assert!(
+        loaded_used.saturating_sub(base) <= budget(),
+        "card memory after the load rose {} MiB, over the budget of {} MiB",
+        loaded_used.saturating_sub(base) / MIB,
+        budget() / MIB
+    );
+
+    let mut peak = loaded_used;
+    let (mut feeds, mut agree, mut disagreements) = (0usize, 0usize, Vec::new());
+    let mut flip_violations = Vec::new();
+    let mut worst_rel = 0f64;
+    let mut worst_rel_at = String::new();
+    let mut over_cap = 0usize;
+    let mut above_soft = 0usize;
+    // The CPU engine's own sensitivity, for the same feeds: `cpu.forward` against a chain of the same layers with the
+    // embedding multiplied once by `1 + NOISE_EPS * u` (qwen2moe has no per-layer probe, so this is one nudge at the
+    // input; the qwen3moe floor of S19-R083 (c) perturbs every layer input).
+    let mut rng = Lcg(0x5EED_2A17);
+    let mut noise_worst = 0f64;
+    let mut noise_worst_at = String::new();
+    let mut chain_vs_forward = 0f64;
+    for (pi, text) in RAW.iter().take(2).enumerate() {
+        let ids = tok.encode(text, true).expect("encode");
+        hy.reset();
+        let mut st = cpu.new_state();
+        let mut st_clean = cpu.new_state();
+        let mut st_noisy = cpu.new_state();
+        let mut feed = ids[0];
+        let mut cpu_next = 0u32;
+        for i in 0..ids.len() + GEN {
+            if i > 0 {
+                feed = if i < ids.len() { ids[i] } else { cpu_next };
+            }
+            let want = cpu.forward(&mut st, feed).expect("cpu forward");
+            let (dev_tok, got) = hy.step_logits(&gpu, feed).expect("hybrid step");
+            if let Some(v) = vram_used(&bus) {
+                peak = peak.max(v);
+            }
+            assert!(
+                got.iter().all(|v| v.is_finite()),
+                "raw {pi} feed {i}: non-finite device logits"
+            );
+            let rel = rel_err(&got, &want);
+            let at = format!("raw {pi} feed {i}");
+            if rel > worst_rel {
+                worst_rel = rel;
+                worst_rel_at = at.clone();
+            }
+            if rel > CAP {
+                over_cap += 1;
+            }
+            if rel > SOFT {
+                above_soft += 1;
+            }
+            let clean = cpu_chain2(&cpu, &mut st_clean, feed, n, None);
+            let noisy = cpu_chain2(&cpu, &mut st_noisy, feed, n, Some((&mut rng, NOISE_EPS)));
+            chain_vs_forward = chain_vs_forward.max(rel_err(&clean, &want));
+            let noise_rel = rel_err(&noisy, &clean);
+            if noise_rel > noise_worst {
+                noise_worst = noise_rel;
+                noise_worst_at = at.clone();
+            }
+            let ((cpu_tok, top), (second, second_v)) = top2(&want);
+            feeds += 1;
+            if dev_tok == cpu_tok {
+                agree += 1;
+            } else {
+                let gap = f64::from(top - second_v);
+                let bound = 2.0 * rel * max_abs(&want);
+                let line = format!(
+                    "{at}: device {dev_tok} vs CPU {cpu_tok}; CPU top-2 {cpu_tok} ({top:.4}) and {second} ({second_v:.4}), gap {gap:.4e}, flip bound {bound:.4e}; rel {rel:.3e}"
+                );
+                if gap > bound {
+                    flip_violations.push(line.clone());
+                }
+                disagreements.push(line);
+            }
+            cpu_next = cpu_tok;
+        }
+    }
+    println!(
+        "--- report: K={k}, {feeds} feeds, {agree} agree, {} disagree; worst logit rel err {worst_rel:.3e} at {worst_rel_at}; feeds above {SOFT:.0e}: {above_soft}; above the S19-R056 cap {CAP:.0e} (informational): {over_cap}",
+        disagreements.len()
+    );
+    println!(
+        "CPU sensitivity: worst {noise_worst:.3e} at {noise_worst_at} under one {NOISE_EPS:.0e} embedding nudge (the device is {:.2}x that); the clean CPU chain against cpu.forward {chain_vs_forward:.3e}",
+        worst_rel / noise_worst
+    );
+    for line in &disagreements {
+        println!("DISAGREE {line}");
+    }
+    println!(
+        "peak card used {} MiB, delta from baseline {} MiB (budget {} MiB)",
+        peak / MIB,
+        peak.saturating_sub(base) / MIB,
+        budget() / MIB
+    );
+    assert!(
+        peak.saturating_sub(base) <= budget(),
+        "card memory peak rose {} MiB over the baseline, over the budget of {} MiB",
+        peak.saturating_sub(base) / MIB,
+        budget() / MIB
+    );
+    assert!(
+        flip_violations.is_empty(),
+        "argmax disagreements outside the flip bound:\n{}",
+        flip_violations.join("\n")
+    );
+    drop(hy);
+    drop(cpu);
+    wait_released(&bus, base);
 }
 
 /// Bit patterns of a logit row (the device paths of S19-R103/R106/R114 are bit-for-bit each other's).

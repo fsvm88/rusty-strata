@@ -1,4 +1,5 @@
-//! IQ and Q2_0 embedding gathers (spec S19-R100): the op-level gather of every remaining integer kind bit for bit
+//! Embedding gathers (spec S19-R100 and the Q2_K/Q3_K extension of S19-R075): the op-level gather of every integer kind
+//! with a per-kind item (the remaining IQ kinds and Q2_0) plus the two K-quants added last (Q2_K, Q3_K) bit for bit
 //! against `dequantize_row`, and model-level parity of a synthetic qwen3moe file whose token table (and, in the tied
 //! runs, head) is one of them, in the shape and procedure of the G3d model tests (S19-R078). Every test prints SKIP and
 //! passes with no adapter or with `STRATA_TEST_GPU=0`.
@@ -11,8 +12,9 @@ use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::{GgmlType, GgufSet};
 use strata_gpu::{EmbedKind, EngineOptions, Gpu, Graph, Ops, load_on};
 
-/// The token table kinds of S19-R100, in the spec's order: Q2_0, IQ4_NL, IQ2_S, IQ2_XXS, IQ3_XXS, IQ3_S, IQ1_M, IQ4_XS.
-const KINDS: [(EmbedKind, GgmlType); 8] = [
+/// The token table kinds of S19-R100 and the Q2_K/Q3_K extension of it, in the spec's order: Q2_0, IQ4_NL, IQ2_S,
+/// IQ2_XXS, IQ3_XXS, IQ3_S, IQ1_M, IQ4_XS, Q2_K, Q3_K.
+const KINDS: [(EmbedKind, GgmlType); 10] = [
     (EmbedKind::Q2_0, GgmlType::Q2_0),
     (EmbedKind::Iq4Nl, GgmlType::Iq4Nl),
     (EmbedKind::Iq2S, GgmlType::Iq2S),
@@ -21,6 +23,8 @@ const KINDS: [(EmbedKind, GgmlType); 8] = [
     (EmbedKind::Iq3S, GgmlType::Iq3S),
     (EmbedKind::Iq1M, GgmlType::Iq1M),
     (EmbedKind::Iq4Xs, GgmlType::Iq4Xs),
+    (EmbedKind::Q2K, GgmlType::Q2K),
+    (EmbedKind::Q3K, GgmlType::Q3K),
 ];
 
 /// Reads `n` f32 values the graph's `out` buffer holds after one execution.
@@ -221,4 +225,17 @@ fn iq1_m_and_iq4_xs_embedding_models_match_the_cpu_engine() {
         return;
     };
     run_pair(&gpu, GgmlType::Iq1M, 0x3E_0107, GgmlType::Iq4Xs, 0x3E_0108);
+}
+
+/// The two K-quants added last (Q2_K, Q3_K): the op-level gather above, and the model paths (the token table gathered
+/// on the device and, tied, the kind's own matvec as the head) against the CPU engine.
+// covers S19-R050
+// covers S19-R075
+// covers S19-R100
+#[test]
+fn q2_k_and_q3_k_embedding_models_match_the_cpu_engine() {
+    let Some(gpu) = gpu_or_skip("q2_k_and_q3_k_embedding_models_match_the_cpu_engine") else {
+        return;
+    };
+    run_pair(&gpu, GgmlType::Q2K, 0x3E_0109, GgmlType::Q3K, 0x3E_010A);
 }
