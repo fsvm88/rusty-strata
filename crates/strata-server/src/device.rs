@@ -295,6 +295,11 @@ fn hip_attempt(_req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Re
 /// The HIP choice: its own checks, because the wgpu options (split, expert cache, speculation) do not apply.
 #[cfg(feature = "hip")]
 fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Refusal> {
+    // S13-R006: the configured program runs before the device is probed (as on the wgpu path)
+    if !req.before_load.is_empty() {
+        crate::hook::run(req.before_load, std::time::Duration::from_secs(120))
+            .map_err(|e| Refusal::Failed(format!("before_load: {e}")))?;
+    }
     if req.kv != KvFormat::F32 {
         return Err(Refusal::Option(format!(
             "a KV format other than f32 ({:?}) on the HIP engine",
@@ -325,7 +330,14 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
             arch.name()
         )));
     }
-    let engine = crate::hip::HipEngine::open(req.path, req.name, req.context).map_err(|e| {
+    let engine = crate::hip::HipEngine::open_with_budget(
+        req.path,
+        req.name,
+        req.context,
+        req.vram_reserve_mib << 20,
+        req.vram_budget_mib.map(|m| m << 20),
+    )
+    .map_err(|e| {
         use crate::hip::HipLoadError;
         match e {
             HipLoadError::NotBuilt => Refusal::NotBuiltHip,

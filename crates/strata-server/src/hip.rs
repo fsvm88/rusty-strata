@@ -48,7 +48,12 @@ struct Loaded {
 
 impl Loaded {
     #[allow(unsafe_code)] // the self-referential mapping; see the SAFETY comment inside
-    fn open(path: &Path, context: usize) -> Result<Self, HipLoadError> {
+    fn open(
+        path: &Path,
+        context: usize,
+        reserve_bytes: u64,
+        cap_bytes: Option<u64>,
+    ) -> Result<Self, HipLoadError> {
         let set = Box::new(
             GgufSet::open(path)
                 .map_err(|e| HipLoadError::Failed(format!("{}: {e}", path.display())))?,
@@ -66,13 +71,25 @@ impl Loaded {
             strata_hip::HipError::Missing => HipLoadError::NoDevice,
             other => HipLoadError::Failed(other.to_string()),
         })?;
+        // the largest leading-layer prefix whose weights fit the free memory minus the reserve, capped by the budget
+        let free = hip.info().free_bytes as u64;
+        let mut budget = free.saturating_sub(reserve_bytes);
+        if let Some(cap) = cap_bytes {
+            budget = budget.min(cap);
+        }
+        let split =
+            strata_hip::qwen3moe::plan_split(&set, context, budget).map_err(|e| match e {
+                strata_hip::HipError::Unsupported(what) => HipLoadError::Unsupported(what),
+                other => HipLoadError::Failed(other.to_string()),
+            })?;
         // SAFETY: `set` is heap-allocated and owned by the returned `Loaded`, which drops `model` (the only borrower)
         // before `set`; the 'static lifetime never escapes this struct's methods.
         let static_set: &'static GgufSet = unsafe { &*std::ptr::from_ref::<GgufSet>(&*set) };
-        let model = HipQwen3Moe::load(hip, static_set, context).map_err(|e| match e {
-            strata_hip::HipError::Unsupported(what) => HipLoadError::Unsupported(what),
-            other => HipLoadError::Failed(other.to_string()),
-        })?;
+        let model =
+            HipQwen3Moe::load_split(hip, static_set, context, split).map_err(|e| match e {
+                strata_hip::HipError::Unsupported(what) => HipLoadError::Unsupported(what),
+                other => HipLoadError::Failed(other.to_string()),
+            })?;
         Ok(Self {
             model: Mutex::new(model),
             set,
@@ -89,6 +106,8 @@ pub struct HipEngine {
     file: PathBuf,
     path: String,
     context: usize,
+    reserve_bytes: u64,
+    cap_bytes: Option<u64>,
     stop: Vec<u32>,
 }
 
@@ -98,6 +117,21 @@ impl HipEngine {
     /// # Errors
     /// [`HipLoadError`] for a missing device, another architecture or a tensor kind without a HIP kernel.
     pub fn open(path: &Path, name: &str, context: usize) -> Result<Self, HipLoadError> {
+        Self::open_with_budget(path, name, context, 0, None)
+    }
+
+    /// As [`Self::open`], with `reserve_bytes` kept free and an optional hard device-byte cap (the layer split is the
+    /// largest prefix that fits both).
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_with_budget(
+        path: &Path,
+        name: &str,
+        context: usize,
+        reserve_bytes: u64,
+        cap_bytes: Option<u64>,
+    ) -> Result<Self, HipLoadError> {
         let set = GgufSet::open(path)
             .map_err(|e| HipLoadError::Failed(format!("{}: {e}", path.display())))?;
         set.check_complete()
@@ -108,7 +142,7 @@ impl HipEngine {
         let special = SpecialTokens::from_gguf(&set, &tok)
             .map_err(|e| HipLoadError::Failed(e.to_string()))?;
         drop(set);
-        let loaded = Arc::new(Loaded::open(path, context)?);
+        let loaded = Arc::new(Loaded::open(path, context, reserve_bytes, cap_bytes)?);
         Ok(Self {
             tok,
             template,
@@ -117,6 +151,8 @@ impl HipEngine {
             file: path.to_owned(),
             path: path.display().to_string(),
             context,
+            reserve_bytes,
+            cap_bytes,
             stop: special.eog,
         })
     }
@@ -129,10 +165,11 @@ impl HipEngine {
                 let m = l.model.lock().expect("model mutex");
                 let info = m.hip().info();
                 format!(
-                    "HIP {} ({} MiB free): {} layers, context {}",
+                    "HIP {} ({} MiB free): {} of {} layers on the device, context {}",
                     info.name,
                     info.free_bytes >> 20,
-                    m.cpu().hp.n_layer,
+                    m.device_layers(),
+                    m.total_layers(),
                     self.context
                 )
             }
@@ -170,7 +207,7 @@ impl Engine for HipEngine {
         if self.is_loaded() {
             return Ok(());
         }
-        let loaded = Loaded::open(&self.file, self.context)
+        let loaded = Loaded::open(&self.file, self.context, self.reserve_bytes, self.cap_bytes)
             .map_err(|e| EngineError::Failed(e.to_string()))?;
         *self.model.lock().expect("model mutex") = Some(Arc::new(loaded));
         Ok(())

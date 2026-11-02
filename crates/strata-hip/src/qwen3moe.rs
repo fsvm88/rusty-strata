@@ -8,7 +8,7 @@
 //! The first milestone runs one sequence per model (one KV cache per layer, `context` cells) on device 0. Layer-split
 //! residency, batching, slot files and the server wiring are later slices.
 
-use strata_engine::model::ModelError;
+use strata_engine::model::{ModelError, SeqState};
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
@@ -232,20 +232,79 @@ struct Shape {
     q8_n: usize,
 }
 
-/// A `qwen3moe` model bound to the HIP device, with one sequence state.
+/// A `qwen3moe` model bound to the HIP device: the first `split` layers on the device, the rest and the head on the
+/// CPU when `split < n_layer`, with one sequence state. `split == n_layer` is the whole model on the device.
 pub struct HipQwen3Moe<'a> {
     cpu: Qwen3Moe<'a>,
+    cpu_state: SeqState,
     hip: Hip,
     context: usize,
+    split: usize,
     theta_scale: f32,
     tok_embd: Mat,
-    output_norm: Buffer,
+    /// The host row bytes when the embedding kind has no device gather (dequantised per token, one row).
+    embed_host: Option<&'a [u8]>,
+    output_norm: Option<Buffer>,
     output: Option<Mat>,
     layers: Vec<Layer>,
     kv: Vec<Kv>,
     work: Work,
     shape: Shape,
     pos: usize,
+}
+
+/// The number of leading layers whose weights fit `budget` bytes (the device embedding table, the per-layer KV and a
+/// 64 MiB scratch allowance included). Returns `n_layer` when the whole model fits; at least one layer, or an error when
+/// even one does not.
+///
+/// # Errors
+/// [`HipError::Unsupported`] when the first layer alone is over the budget.
+pub fn plan_split(set: &GgufSet, context: usize, budget: u64) -> Result<usize, HipError> {
+    let cpu = Qwen3Moe::load(set).map_err(model_error)?;
+    let hp = &cpu.hp;
+    if context == 0 {
+        return Err(HipError::Invalid("a zero context".into()));
+    }
+    let bytes = |name: &str| -> u64 {
+        set.tensor_info(name).map_or(0, |i| {
+            (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
+        })
+    };
+    let kv = (context * hp.n_head_kv * hp.head_dim * 4 * 2) as u64;
+    let base = bytes("token_embd.weight")
+        + bytes("output_norm.weight")
+        + bytes("output.weight")
+        + 64 * 1024 * 1024;
+    let mut used = base;
+    for il in 0..hp.n_layer {
+        let mut layer = kv;
+        for s in [
+            "attn_norm.weight",
+            "attn_q.weight",
+            "attn_k.weight",
+            "attn_v.weight",
+            "attn_output.weight",
+            "attn_q_norm.weight",
+            "attn_k_norm.weight",
+            "ffn_norm.weight",
+            "ffn_gate_inp.weight",
+            "ffn_gate_exps.weight",
+            "ffn_up_exps.weight",
+            "ffn_down_exps.weight",
+        ] {
+            layer += bytes(&format!("blk.{il}.{s}"));
+        }
+        if used + layer > budget {
+            if il == 0 {
+                return Err(HipError::Unsupported(format!(
+                    "one qwen3moe layer needs {layer} bytes and the HIP budget is {budget}"
+                )));
+            }
+            return Ok(il);
+        }
+        used += layer;
+    }
+    Ok(hp.n_layer)
 }
 
 /// Converts a one-dimensional f32/F16/BF16 tensor to host f32 (the CPU engine's `f32_tensor`).
@@ -269,16 +328,37 @@ fn f32_vec(set: &GgufSet, name: &str, n: usize) -> Result<Vec<f32>, HipError> {
 }
 
 impl<'a> HipQwen3Moe<'a> {
-    /// Loads `cpu`'s tensors onto `hip` and allocates `context` KV cells per layer.
+    /// Loads every layer onto `hip` (the whole-model slice).
     ///
     /// # Errors
-    /// [`HipError::Unsupported`] for a weight or embedding kind without a kernel; [`HipError::Invalid`] for a shape
-    /// mismatch.
+    /// As [`Self::load_split`].
     pub fn load(hip: Hip, set: &'a GgufSet, context: usize) -> Result<Self, HipError> {
+        let n = Qwen3Moe::load(set).map_err(model_error)?.hp.n_layer;
+        Self::load_split(hip, set, context, n)
+    }
+
+    /// Loads the first `split` layers onto `hip`; when `split < n_layer` the rest and the head run on the CPU. The
+    /// device still holds the embedding table (a tied head's matvec and, where supported, the gather).
+    ///
+    /// # Errors
+    /// [`HipError::Unsupported`] for a weight kind without a kernel or a split outside `1..=n_layer`; [`HipError::Invalid`]
+    /// for a shape mismatch.
+    pub fn load_split(
+        hip: Hip,
+        set: &'a GgufSet,
+        context: usize,
+        split: usize,
+    ) -> Result<Self, HipError> {
         let cpu = Qwen3Moe::load(set).map_err(model_error)?;
         let hp = &cpu.hp;
         if context == 0 {
             return Err(HipError::Invalid("a zero context".into()));
+        }
+        if split == 0 || split > hp.n_layer {
+            return Err(HipError::Invalid(format!(
+                "split {split} outside 1..={}",
+                hp.n_layer
+            )));
         }
         let scaling = cpu.rope_scaling();
         if !scaling.is_none() {
@@ -311,24 +391,31 @@ impl<'a> HipQwen3Moe<'a> {
             q8_n: e.max(nff).max(nh * hd).max(nkv * hd),
         };
         let tok_embd = Mat::load(&hip, set, "token_embd.weight", e, nv, 1)?;
-        if !matches!(
+        let embed_host = if matches!(
             tok_embd.kind,
             GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0
         ) {
-            return Err(HipError::Unsupported(format!(
-                "embedding gather for {} (F32, F16, BF16 and Q8_0 are built)",
-                tok_embd.kind.name()
-            )));
-        }
-        let output_norm = f32_buffer_of(&hip, &f32_vec(set, "output_norm.weight", e)?)?;
-        let output = if set.tensor_info("output.weight").is_some() {
-            Some(Mat::load(&hip, set, "output.weight", e, nv, 1)?)
-        } else {
-            // tied: the head is the input table
             None
+        } else {
+            Some(
+                set.tensor_data("token_embd.weight")
+                    .map_err(|e| HipError::Invalid(format!("token_embd.weight: {e}")))?,
+            )
         };
-        let mut layers = Vec::with_capacity(hp.n_layer);
-        for il in 0..hp.n_layer {
+        // the head and the final norm live on the device only when every layer does
+        let (output_norm, output) = if split == hp.n_layer {
+            let norm = f32_buffer_of(&hip, &f32_vec(set, "output_norm.weight", e)?)?;
+            let output = if set.tensor_info("output.weight").is_some() {
+                Some(Mat::load(&hip, set, "output.weight", e, nv, 1)?)
+            } else {
+                None
+            };
+            (Some(norm), output)
+        } else {
+            (None, None)
+        };
+        let mut layers = Vec::with_capacity(split);
+        for il in 0..split {
             let t = |s: &str| format!("blk.{il}.{s}");
             layers.push(Layer {
                 attn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_norm.weight"), e)?)?,
@@ -345,20 +432,24 @@ impl<'a> HipQwen3Moe<'a> {
                 down: Mat::load(&hip, set, &t("ffn_down_exps.weight"), nff, e, ne)?,
             });
         }
-        let mut kv = Vec::with_capacity(hp.n_layer);
-        for _ in 0..hp.n_layer {
+        let mut kv = Vec::with_capacity(split);
+        for _ in 0..split {
             kv.push(Kv {
                 k: f32_buffer(&hip, context * shape.kvdim)?,
                 v: f32_buffer(&hip, context * shape.kvdim)?,
             });
         }
         let work = Work::new(&hip, &shape)?;
+        let cpu_state = cpu.new_state();
         Ok(Self {
             cpu,
+            cpu_state,
             hip,
             context,
+            split,
             theta_scale,
             tok_embd,
+            embed_host,
             output_norm,
             output,
             layers,
@@ -367,6 +458,18 @@ impl<'a> HipQwen3Moe<'a> {
             shape,
             pos: 0,
         })
+    }
+
+    /// The number of layers on the device.
+    #[must_use]
+    pub fn device_layers(&self) -> usize {
+        self.split
+    }
+
+    /// The number of layers in the model.
+    #[must_use]
+    pub fn total_layers(&self) -> usize {
+        self.cpu.hp.n_layer
     }
 
     /// The underlying CPU model (hyperparameters, tokenizer-era metadata and the parity reference).
@@ -390,6 +493,7 @@ impl<'a> HipQwen3Moe<'a> {
     /// Drops the sequence state (the next token starts at position 0; the KV cells are overwritten).
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.cpu_state = self.cpu.new_state();
     }
 
     /// Runs one token at the current position and returns its logits.
@@ -414,17 +518,32 @@ impl<'a> HipQwen3Moe<'a> {
         let hip = &self.hip;
         let w = &mut self.work;
         let q8 = Some((&w.q8d, &w.q8s));
-        // a one-token upload; the gather reads it
-        let tok = i32::try_from(token).map_err(|_| HipError::Invalid("token".into()))?;
-        hip.upload(&w.token, &tok.to_le_bytes())?;
-        hip.embed(
-            self.tok_embd.kind,
-            &self.tok_embd.buf,
-            &w.token,
-            1,
-            &w.x,
-            s.e,
-        )?;
+        // the embedding row: a device gather for the supported kinds, else one host dequantised row
+        if let Some(data) = self.embed_host {
+            let rb = Mat::row_bytes(self.tok_embd.kind, s.e);
+            let at = token as usize * rb;
+            let mut row = vec![0f32; s.e];
+            dequantize_row(
+                self.tok_embd.kind,
+                data.get(at..at + rb).ok_or_else(|| {
+                    HipError::Invalid(format!("embedding row {token} outside the table"))
+                })?,
+                &mut row,
+            )
+            .map_err(|e| HipError::Invalid(format!("embedding row {token}: {e}")))?;
+            hip.upload_f32(&w.x, &row)?;
+        } else {
+            let tok = i32::try_from(token).map_err(|_| HipError::Invalid("token".into()))?;
+            hip.upload(&w.token, &tok.to_le_bytes())?;
+            hip.embed(
+                self.tok_embd.kind,
+                &self.tok_embd.buf,
+                &w.token,
+                1,
+                &w.x,
+                s.e,
+            )?;
+        }
         let layers = &self.layers;
         let kv = &mut self.kv;
         for (il, layer) in layers.iter().enumerate() {
@@ -496,7 +615,27 @@ impl<'a> HipQwen3Moe<'a> {
             hip.add_inplace(&w.mixed, &w.ffn, s.e)?;
             std::mem::swap(&mut w.x, &mut w.mixed);
         }
-        hip.rms_norm(&w.x, &self.output_norm, s.e, self.cpu.hp.eps, &w.cur)?;
+        if self.split < self.cpu.hp.n_layer {
+            // the CPU tail: the remaining layers and the head read the device's residual stream
+            let hidden = hip.download_f32(&w.x, s.e)?;
+            let hidden = self
+                .cpu
+                .forward_layers(
+                    &mut self.cpu_state,
+                    hidden,
+                    self.split..self.cpu.hp.n_layer,
+                    pos as u32,
+                )
+                .map_err(model_error)?;
+            let logits = self.cpu.head(&hidden).map_err(model_error)?;
+            self.pos += 1;
+            return Ok(logits);
+        }
+        let norm = self
+            .output_norm
+            .as_ref()
+            .ok_or_else(|| HipError::Invalid("the whole-model head has no output norm".into()))?;
+        hip.rms_norm(&w.x, norm, s.e, self.cpu.hp.eps, &w.cur)?;
         hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
         let q8 = Some((&w.q8d, &w.q8s));
         let head = self.output.as_ref().unwrap_or(&self.tok_embd);

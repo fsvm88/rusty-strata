@@ -55,9 +55,13 @@ Backends declare capabilities (supported weight types, KV formats, fused ops); t
   per-dimension attention V dots, `ggml_v_expf` softmax/SiLU. The whole-model synthetic `qwen3moe` Q8_0 comparison is
   **bit-identical** to the CPU engine (prompt + six greedy tokens); F32 is 4.6e-7 and a tied-head/F16-norm variant
   1.7e-7; the vendored quant kinds are within 6.8e-3 on a 256x256 matvec (their Q8_1 activations vs the CPU's
-  Q8_K/Q8_0). Limits of this slice: `qwen3moe` only, one sequence, whole model in VRAM (no layer split; a 30B file does
-  not fit and its Q4_K embedding gather is not built), f32 KV, no prefill/speculation/slots/prefix cache/expert cache,
-  and no timing claim. The server engine implements the `Engine` trait and reproduces the CPU engine's tokens on the
+  Q8_K/Q8_0). The layer split chooses the largest leading prefix whose weights fit the free memory minus
+  `device.vram_reserve_mib`, capped by `device.vram_budget_mib`; the remaining layers and the head run on the CPU
+  reference and the residual crosses the bus once per token. Quantised embedding kinds are gathered as one
+  host-dequantised row per token. Real-file evidence: **Qwen3-30B-A3B Q4_K_M, 15 of 48 layers under 6144 MiB, 5 prompt
+  tokens, top-1 5/5, worst 5.479e-2 = 0.66x the file's own 8.309e-2 CPU float-order floor** (ignored hand-run test,
+  7.6 s including the load). Limits of this slice: `qwen3moe` only, one sequence, f32 KV, no
+  prefill/speculation/slots/prefix cache/expert cache, and no timing claim. The server engine implements the `Engine` trait and reproduces the CPU engine's tokens on the
   synthetic file; the unsupported options are typed `--device hip` refusals. Tests: `strata-hip` unit and whole-model
   tests, `strata-server/tests/hip_backed.rs`, the `hip`-feature clippy/build gate in `scripts/ci.sh`. With no `hipcc`
   the build script compiles a stub and every device call reports `HipError::Missing`.

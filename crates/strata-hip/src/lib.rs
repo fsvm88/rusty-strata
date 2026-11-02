@@ -187,6 +187,18 @@ impl Hip {
         Ok(b)
     }
 
+    /// Uploads f32 values to the start of `dst`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `data` does not fit; [`HipError::Hip`] on a runtime failure.
+    pub fn upload_f32(&self, dst: &Buffer, data: &[f32]) -> Result<(), HipError> {
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.upload(dst, &bytes)
+    }
+
     /// Uploads bytes to the start of `dst`.
     ///
     /// # Errors

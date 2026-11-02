@@ -687,15 +687,20 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
   tied head + F16 norm/router 1.7e-7, all vendored kinds <= 6.8e-3 on a 256x256 matvec. Server: feature `hip`, `HipEngine`
   behind the `Engine` trait, `--device hip` in `DeviceKind`/config; `hip_backed.rs` reproduces the CPU engine's tokens and
   returns `ContextFull` on a too-small context.
+- **Layer split and real file (added before the commit):** `plan_split` picks the largest leading prefix that fits the
+  free memory minus `device.vram_reserve_mib`, capped by `vram_budget_mib` (embedding table + 64 MiB scratch counted);
+  the rest and the head run on the CPU reference and the residual crosses the bus once per token. Quantised embedding
+  kinds gather one host-dequantised row per token. `HipEngine::open_with_budget` uses the same plan. **Real run:**
+  `qwen3moe_real_hip.rs` (ignored) on Qwen3-30B-A3B Q4_K_M, 6144 MiB cap: **15 of 48 layers on the device, 5 prompt
+  tokens, top-1 5/5, worst 5.479e-2 = 0.66x the file's own 8.309e-2 CPU float-order floor**, 7.6 s including the load.
 - **Scope/refusals:** `strata-server/hip` and `strata-cli/hip` are opt-in; binary `--device hip` refuses for other
   architectures, non-f32 KV, rope scaling, speculation, MTP, expert cache, KV window, MTP vocab and adaptive drafting.
-  No layer split, so no real-file run (Qwen3-30B does not fit 16 GB and its Q4_K embed is not gathered); no timing claim.
 - **Policy:** ADR 0002 amended at the user's request: this optional crate vendors upstream MIT HIP/CUDA kernels (the
   "small C++ kernel crate" its invalidation clause anticipated); the default build and wgpu path stay Rust-only.
 - **Gates:** `scripts/ci.sh` exit 0 with the new HIP-feature clippy/test lines; workspace 1,059 tests / 219 binaries;
   coverage 530/520. Allowlist: `strata-hip/src/{ffi,lib}.rs` and `strata-server/src/hip.rs` (SAFETY comments).
-- **Next slices:** layer split (so a real file fits), quantised embedding gathers, the other architectures, then prefill,
-  speculation, slots/prefix reuse, and a real-file run under the 6 GB cap.
+- **Next slices:** the other architectures (qwen2moe/mixtral/qwen4exp/qwen35moe), prefill, speculation, slots/prefix
+  reuse, and timing against the CPU engine.
 
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
