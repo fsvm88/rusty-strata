@@ -305,6 +305,30 @@ pub fn moe_forward_routed_with(
     (sel, weights)
 }
 
+/// Adds the contribution of the given experts to `out` (ADR 0018 slice 3, the host fallback): `out` must already hold
+/// the experts that ran elsewhere, and this adds `w_i * expert_i(x)` **in the order given**, which is the router's order.
+///
+/// This is the routed sum of [`moe_forward_routed_with`] split from its routing, so calling it with that function's
+/// `(ids, weights)` and an empty `out` reproduces its output bit for bit. The slice-3 caller passes the experts the device
+/// did not hold, with the device's own `ffn_out` as `out`.
+pub fn experts_contribution(
+    r: &RoutedMoe,
+    x: &[f32],
+    ids: &[usize],
+    weights: &[f32],
+    out: &mut [f32],
+    tr: MoeTrace,
+) {
+    assert_eq!(ids.len(), weights.len(), "one weight per expert");
+    let mut tmp = vec![0f32; out.len()];
+    for (e, &w) in ids.iter().zip(weights) {
+        routed_expert(r, *e, x, &mut tmp, &mut *tr);
+        for (o, &t) in out.iter_mut().zip(&tmp) {
+            *o += t * w;
+        }
+    }
+}
+
 /// Batched [`moe_forward`] for `t` tokens (`xs` and `out` are `t * E`). Tokens routed to the same expert share one pass over
 /// that expert's weights; each token's result is bit-identical to calling [`moe_forward`] on it alone.
 pub fn moe_forward_batch(w: &MoeWeights, xs: &[f32], t: usize, n_used: usize, out: &mut [f32]) {
