@@ -35,7 +35,7 @@ All 16 are in the first class or are explicitly deferred with a reason:
 | S08-R013 | adaptive expert tier | **built**: `adapt_expert_tier` + `expert_profile_save` (ADR 0018 slice 5b; 2 swaps measured, output within tolerance) |
 | S08-R016 | `/v1/vram` elastic reserve | **built**: `POST /v1/vram` resizes the staged expert cache (ADR 0018 slice 5a; 1 -> 8 experts measured) |
 | S09-R007 | upstream speed targets | **informative** (the spec says it is not a requirement) |
-| S16-R007 | draft-vocab / expert-profile data assets | **deferred**: release packaging; the format is `[UNVERIFIED]` upstream |
+| S16-R007 | draft-vocab / expert-profile data assets | **deferred**: release packaging, and the draft vocab feeds an MTP subset head this engine does not build; both formats are now read from the upstream source, not guessed |
 | S19-R002 | the device design framing ("persistent device state") | **scope text** |
 | S19-R032 | the benchmark-protocol section | **tagged**: the bench asserts its protocol invariants (rotation size, every step timed, positive timings) and prints the throughput |
 | S19-R046, R058, R067 | "not in G2c/G3a", "not in G3b", "not in G3c" | **scope text** |
