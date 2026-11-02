@@ -16,7 +16,7 @@ use strata_gpu::{
 };
 
 use common::moe_ref::{Owned, RouterMode};
-use common::{Rng, gpu_or_skip, unit_vec};
+use common::{Rng, gpu_or_skip, rel_err, unit_vec};
 
 /// Tokens per layer in these tests (the KV cache holds 16 cells).
 const TOKENS: usize = 12;
@@ -380,4 +380,98 @@ fn a_non_resident_expert_is_reported_and_contributes_nothing() {
         partial.resident_experts(),
         s.n_expert
     );
+}
+
+/// Builds the same layer as the CPU's [`strata_engine::moe::MoeWeights`] (ADR 0018 slice 3's host side) from the bytes
+/// the device layer was given. `spare` supplies the (unused) shared-expert matrices of a layer with no shared expert, and
+/// must outlive the result.
+fn host_weights<'a>(
+    o: &'a Owned,
+    s: &MoeShape,
+    spare: &'a [u8],
+) -> strata_engine::moe::MoeWeights<'a> {
+    use strata_engine::linear::Matrix;
+    use strata_engine::moe::{ExpertSet, MoeWeights};
+    let (e, f) = (s.layer.n_embd, s.layer.ffn);
+    assert!(
+        o.shared.is_none(),
+        "this helper covers the no-shared-expert layer"
+    );
+    let router_ty = match s.router {
+        RouterType::F32 => strata_gguf::GgmlType::F32,
+        RouterType::Bf16 => strata_gguf::GgmlType::Bf16,
+        other => panic!("this helper covers F32/BF16 routers, not {other:?}"),
+    };
+    MoeWeights {
+        router: Matrix::new(&o.router, router_ty, s.n_expert, e).unwrap(),
+        gate: ExpertSet::new(&o.gate, o.kinds.gate.ggml(), f, e, s.n_expert).unwrap(),
+        up: ExpertSet::new(&o.up, o.kinds.up.ggml(), f, e, s.n_expert).unwrap(),
+        down: ExpertSet::new(&o.down, o.kinds.down.ggml(), e, f, s.n_expert).unwrap(),
+        sh_gate: Matrix::new(spare, WeightKind::F32.ggml(), f, e).unwrap(),
+        sh_up: Matrix::new(spare, WeightKind::F32.ggml(), f, e).unwrap(),
+        sh_down: Matrix::new(spare, WeightKind::F32.ggml(), e, f).unwrap(),
+        sh_gate_inp: Vec::new(),
+    }
+}
+
+// covers S08-R010
+/// S08-R010 placement invariance with the host fallback (ADR 0018 slice 3): a layer that holds all but one expert must
+/// produce the all-resident layer's output once the host completes the missing expert, including on the tokens that
+/// route to it. The tolerance is the layer's own device-vs-CPU bound (the merge moves one expert to the CPU and adds it
+/// after the device's residual, so the summation order differs; the arithmetic does not).
+#[test]
+fn a_partial_residency_with_the_host_merge_matches_the_all_resident_layer() {
+    let Some(gpu) =
+        gpu_or_skip("a_partial_residency_with_the_host_merge_matches_the_all_resident_layer")
+    else {
+        return;
+    };
+    let ops = Ops::new(&gpu);
+    for (kind, ffn, seed) in [
+        (WeightKind::Q8_0, 64usize, 710u64),
+        (WeightKind::Q4K, 256, 711),
+    ] {
+        let s = shape(ffn, 8);
+        let mut rng = Rng::new(seed);
+        let owned = Owned::random_kinds(&mut rng, &s, RouterMode::Random, MoeKinds::all(kind));
+        let tokens = tokens(&mut rng, s.layer.n_embd);
+        let spare = vec![0u8; s.layer.ffn * s.layer.n_embd * 4];
+        let host = host_weights(&owned, &s, &spare);
+
+        let mut plain = MoeLayer::new(&ops, s, &owned.view()).expect("all-resident layer");
+        // hold out expert 0; the seeded router must pick it on some token, or the test proves nothing
+        let residency = residency_of(&all_but(0, s.n_expert), s.n_expert);
+        let mut partial = MoeLayer::new_with_residency(&ops, s, &owned.view(), &residency, 0)
+            .expect("partial layer");
+        assert!(
+            partial.resident_experts() < s.n_expert,
+            "{kind:?}: not partial"
+        );
+
+        let mut worst = 0f64;
+        let mut merged_tokens = 0usize;
+        for (t, x) in tokens.iter().enumerate() {
+            let want = plain.forward(&gpu, x).expect("all-resident forward");
+            let got = partial
+                .forward_with_host(&gpu, &host.routed(), x)
+                .expect("partial forward with the host merge");
+            if !partial.skipped_experts(&gpu).expect("skips").is_empty() {
+                merged_tokens += 1;
+            }
+            let err = rel_err(&got, &want);
+            worst = worst.max(err);
+            assert!(
+                err < 1e-3,
+                "{kind:?} token {t}: the merged partial layer differs from the all-resident one, rel err {err:.3e}"
+            );
+        }
+        assert!(
+            merged_tokens > 0,
+            "{kind:?}: no token routed to the held-out expert, so the merge was never exercised"
+        );
+        println!(
+            "{kind:?}: {merged_tokens} of {} tokens merged on the host, worst rel err {worst:.3e}",
+            tokens.len()
+        );
+    }
 }

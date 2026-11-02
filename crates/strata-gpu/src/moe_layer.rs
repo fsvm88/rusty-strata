@@ -945,6 +945,71 @@ impl MoeLayer {
         Ok(words[1..1 + count].to_vec())
     }
 
+    /// Runs the layer and completes the experts the device does not hold on the host (ADR 0018 slice 3, S08-R010).
+    ///
+    /// The device computes its resident experts; for each expert the skip report lists, `host` — the same layer's routed
+    /// expert set on the CPU — computes `w * expert(x)` from the layer's own FFN input (read back from the device's `h2`)
+    /// and its router weight (read from the device's `ids`/`wts`), and the sum is added to the device's output in the
+    /// router's order. With every expert resident this is [`Self::forward`] plus one readback, and the result is
+    /// identical; with a partial residency the result matches the all-resident layer (S08-R010: the same output, up to
+    /// the summation order of the two devices).
+    ///
+    /// # Errors
+    /// As [`Self::forward`], plus the readback errors of the skip report, the routes and `h2`.
+    pub fn forward_with_host(
+        &mut self,
+        gpu: &Gpu,
+        host: &strata_engine::moe::RoutedMoe<'_>,
+        x: &[f32],
+    ) -> Result<Vec<f32>, GpuError> {
+        let mut out = self.forward(gpu, x)?;
+        let skipped = self.skipped_experts(gpu)?;
+        if skipped.is_empty() {
+            return Ok(out);
+        }
+        let (k, e) = (self.dev.shape.n_used, self.dev.shape.layer.n_embd);
+        let ids: Vec<u32> = gpu
+            .download(&self.dev.ids, (k * 4) as u64)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let wts: Vec<f32> = gpu
+            .download(&self.dev.wts, (k * 4) as u64)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let h2: Vec<f32> = gpu
+            .download(&self.scratch.h2, (e * 4) as u64)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        // pair each skipped id with its router weight: the report is in slot order and the ids buffer holds the same order
+        let mut host_ids = Vec::with_capacity(skipped.len());
+        let mut host_wts = Vec::with_capacity(skipped.len());
+        for &id in &skipped {
+            let slot = ids.iter().position(|&i| i == id).ok_or_else(|| {
+                GpuError::Shape(format!("skipped expert {id} is not in the router's ids"))
+            })?;
+            host_ids.push(id as usize);
+            host_wts.push(wts[slot]);
+        }
+        strata_engine::moe::experts_contribution(
+            host,
+            &h2,
+            &host_ids,
+            &host_wts,
+            &mut out,
+            &mut |_, _| {},
+        );
+        Ok(out)
+    }
+
     /// Bytes of device KV cache this layer holds (both sides, f32, full capacity).
     #[must_use]
     pub fn kv_bytes(&self) -> usize {
