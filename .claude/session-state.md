@@ -526,6 +526,7 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
   same engine without drafts. `hybrid4.rs::the_residual_step_returns_the_cpu_stream`: K=0 residual bit-for-bit the CPU's,
   K=1/2 within 2e-2, logits unchanged. Gates: workspace 210 binaries exit 0, GPU-feature server/CLI 66 exit 0.
 - Still open: S07-R005 (no memory tier) and S16-R007 (no release; formats now documented).
+- **Final gate:** `scripts/ci.sh` exit 0 (fmt, clippy, workspace tests with the adapter, GPU-feature server/CLI, spec coverage); coverage **530 defined, 518 covered** (S08 8/8, S19 107/116). The 12 uncovered ids are S07-R005 and S16-R007 (deferred with structural blockers), S09-R007 (informative) and 9 S19 scope/decision texts.
 
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
