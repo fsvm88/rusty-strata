@@ -117,6 +117,8 @@ pub struct Cfg4 {
     pub seed: u64,
     /// Metadata appended after the architecture keys (the server tests add tokenizer keys here; empty elsewhere).
     pub extra_meta: Vec<(String, Value)>,
+    /// Write the `mtp.*` tensors of a draft head (S17-R006, S19-R116): the MTP bind reads them from this same file.
+    pub mtp: bool,
 }
 
 impl Cfg4 {
@@ -157,7 +159,146 @@ impl Cfg4 {
             qscale: 0.0005,
             seed,
             extra_meta: Vec::new(),
+            mtp: false,
         }
+    }
+}
+
+/// The `mtp.*` tensors of a draft head (S17-R006): the shapes `MtpWeights::bind` checks, as F32. The gains are stored
+/// without the `+1` the bind folds in.
+fn add_mtp(c: &Cfg4, ts: &mut Vec<TensorSpec>, r: &mut Rng) {
+    let (e, dh) = (c.e as u64, (c.hc * c.e) as u64);
+    let (rank, hc) = (c.rank as u64, c.hc as u64);
+    let (nh, hd, nkv) = (c.nh as u64, c.hd as u64, c.nkv as u64);
+    let (ne, ff, ffs) = (c.ne as u64, c.ff as u64, c.shff as u64);
+    fn one(ts: &mut Vec<TensorSpec>, r: &mut Rng, name: String, dims: &[u64], amp: f32, q: f32) {
+        add(ts, r, name, dims, GgmlType::F32, (0.0, amp), q);
+    }
+    fn hyper(
+        ts: &mut Vec<TensorSpec>,
+        r: &mut Rng,
+        prefix: &str,
+        (dh, rank, hc): (u64, u64, u64),
+        inject: bool,
+        q: f32,
+    ) {
+        one(ts, r, format!("{prefix}.hc_norm.weight"), &[dh], 0.1, q);
+        one(
+            ts,
+            r,
+            format!("{prefix}.input_mix_weight_down.weight"),
+            &[dh, rank],
+            0.2,
+            q,
+        );
+        one(
+            ts,
+            r,
+            format!("{prefix}.input_mix_weight_up.weight"),
+            &[rank, dh],
+            0.2,
+            q,
+        );
+        if inject {
+            one(
+                ts,
+                r,
+                format!("{prefix}.block_inject_weight.weight"),
+                &[dh, hc],
+                0.2,
+                q,
+            );
+        }
+    }
+    let q = c.qscale;
+    one(ts, r, "mtp.fc_embedding.weight".into(), &[e, e], 0.25, q);
+    one(ts, r, "mtp.fc_hidden.weight".into(), &[e, e], 0.25, q);
+    one(
+        ts,
+        r,
+        "mtp.pre_fc_norm_embedding.weight".into(),
+        &[e],
+        0.1,
+        q,
+    );
+    one(ts, r, "mtp.pre_fc_norm_hidden.weight".into(), &[dh], 0.1, q);
+    hyper(
+        ts,
+        r,
+        "mtp.hyper_connection_mixer",
+        (dh, rank, hc),
+        false,
+        q,
+    );
+    hyper(
+        ts,
+        r,
+        "mtp.layers.0.attn_hyper_connection",
+        (dh, rank, hc),
+        true,
+        q,
+    );
+    hyper(
+        ts,
+        r,
+        "mtp.layers.0.mlp_hyper_connection",
+        (dh, rank, hc),
+        true,
+        q,
+    );
+    let l = "mtp.layers.0";
+    for (name, dims, amp) in [
+        (
+            format!("{l}.self_attn.q_proj.weight"),
+            vec![e, 2 * hd * nh],
+            0.25,
+        ),
+        (
+            format!("{l}.self_attn.k_proj.weight"),
+            vec![e, hd * nkv],
+            0.25,
+        ),
+        (
+            format!("{l}.self_attn.v_proj.weight"),
+            vec![e, hd * nkv],
+            0.25,
+        ),
+        (
+            format!("{l}.self_attn.o_proj.weight"),
+            vec![hd * nh, e],
+            0.25,
+        ),
+        (format!("{l}.self_attn.q_norm.weight"), vec![hd], 0.1),
+        (format!("{l}.self_attn.k_norm.weight"), vec![hd], 0.1),
+        (format!("{l}.mlp.gate.weight"), vec![e, ne], 0.6),
+        (
+            format!("{l}.mlp.experts.gate_up_proj"),
+            vec![e, 2 * ff, ne],
+            0.25,
+        ),
+        (format!("{l}.mlp.experts.down_proj"), vec![ff, e, ne], 0.25),
+        (
+            format!("{l}.mlp.shared_expert.gate_proj.weight"),
+            vec![e, ffs],
+            0.25,
+        ),
+        (
+            format!("{l}.mlp.shared_expert.up_proj.weight"),
+            vec![e, ffs],
+            0.25,
+        ),
+        (
+            format!("{l}.mlp.shared_expert.down_proj.weight"),
+            vec![ffs, e],
+            0.25,
+        ),
+        (
+            format!("{l}.mlp.shared_expert_gate.weight"),
+            vec![e, 1],
+            0.5,
+        ),
+    ] {
+        one(ts, r, name, &dims, amp, q);
     }
 }
 
@@ -708,6 +849,9 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
             (0.0, 0.5),
             q,
         );
+    }
+    if c.mtp {
+        add_mtp(c, &mut ts, &mut r);
     }
     meta.extend(c.extra_meta.iter().cloned());
     write_gguf(&meta, &ts, 32)

@@ -693,3 +693,61 @@ fn the_cpu_noise_floor_is_reported() {
         );
     }
 }
+
+// covers S19-R116
+/// The residual stream the MTP draft head consumes (`step_logits_residual`): on the CPU path (`K = 0`) it is bit for bit
+/// a fresh CPU engine's, and with device layers it is the CPU reference's within the corpus bound; the logits are the
+/// same bits `step_logits` returns.
+#[test]
+fn the_residual_step_returns_the_cpu_stream() {
+    let Some(gpu) = gpu_or_skip("the_residual_step_returns_the_cpu_stream") else {
+        return;
+    };
+    let cfg = Cfg4::base(7, Kinds4::a(), GgmlType::Bf16);
+    let set = set_of(&cfg);
+    // the CPU reference: its own residual rows for these tokens
+    let cpu = Qwen4Exp::load(&set).expect("cpu");
+    let mut st = cpu.new_state();
+    let tokens: Vec<u32> = (0..6).map(|i| START + i).collect();
+    let (_, want_res) = cpu
+        .forward_batch_residuals(&mut st, &tokens)
+        .expect("cpu residuals");
+    let e = want_res.len() / tokens.len();
+    for (k, bound) in [(0usize, 0f64), (1, LOGIT_BOUND), (2, LOGIT_BOUND)] {
+        let mut eng = Hybrid4Engine::load(&gpu, &set, opts(16), Split::Layers(k)).expect("load");
+        let mut resid = Vec::new();
+        let mut logits = Vec::new();
+        for &t in &tokens {
+            let (_, l, r) = eng.step_logits_residual(t).expect("step");
+            logits.extend_from_slice(&l);
+            resid.extend_from_slice(&r);
+        }
+        assert_eq!(resid.len(), want_res.len(), "K={k}: residual width");
+        if k == 0 {
+            assert_eq!(
+                bits(&resid),
+                bits(&want_res),
+                "K=0: the CPU stream, bit for bit"
+            );
+        } else {
+            let err = rel_err(&resid, &want_res);
+            assert!(
+                err < bound,
+                "K={k}: the residual stream differs from the CPU's, rel err {err:.3e}"
+            );
+        }
+        // the same stream does not change what `step_logits` returns: run a second engine and compare
+        let mut plain = Hybrid4Engine::load(&gpu, &set, opts(16), Split::Layers(k)).expect("load");
+        let mut plain_logits = Vec::new();
+        for &t in &tokens {
+            let (_, l) = plain.step_logits(t).expect("plain step");
+            plain_logits.extend_from_slice(&l);
+        }
+        assert_eq!(
+            bits(&logits),
+            bits(&plain_logits),
+            "K={k}: logits unchanged"
+        );
+        println!("K={k}: residual width {e}, {} tokens", tokens.len());
+    }
+}

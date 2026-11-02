@@ -231,7 +231,8 @@ fn fresh_tail(model: &Qwen4Exp<'_>, k: usize) -> SeqState4 {
 /// A qwen4exp model split between the device (layers `0..K`) and the CPU (layers `K..N` and the head), with greedy
 /// decoding. Test-only (S19-R058).
 pub struct Hybrid4Engine<'a> {
-    model: Qwen4Exp<'a>,
+    /// The weights (shared through an `Arc` so the MTP drafter can borrow them while the engine is stepped, S19-R116).
+    model: std::sync::Arc<Qwen4Exp<'a>>,
     /// The GGUF set, for its model id (slot files, S19-R104).
     set: &'a GgufSet,
     tail: SeqState4,
@@ -332,7 +333,7 @@ impl<'a> Hybrid4Engine<'a> {
             history: Vec::with_capacity(kv),
             placement,
             device_lost: None,
-            model,
+            model: std::sync::Arc::new(model),
         })
     }
 
@@ -340,6 +341,12 @@ impl<'a> Hybrid4Engine<'a> {
     #[must_use]
     pub fn vocab(&self) -> usize {
         self.vocab
+    }
+
+    /// A handle on the weights, for a draft head that borrows them while the engine is stepped (S19-R116).
+    #[must_use]
+    pub fn model_arc(&self) -> std::sync::Arc<Qwen4Exp<'a>> {
+        std::sync::Arc::clone(&self.model)
     }
 
     /// Layers of the model (`N`).
@@ -525,6 +532,19 @@ impl<'a> Hybrid4Engine<'a> {
     /// An error inside the run (other than a loss) leaves the sequence failed: [`EngineError::SequenceFailed`] until a
     /// reset (D7).
     pub fn step_logits(&mut self, token: u32) -> Result<(u32, Vec<f32>), EngineError> {
+        self.step_logits_residual(token)
+            .map(|(next, logits, _)| (next, logits))
+    }
+
+    /// As [`Self::step_logits`], also returning the token's residual stream (`HC * E` values): the MTP draft head's
+    /// input, which the server's `feed_traced` passes to the drafter (S06-R015, S19-R116).
+    ///
+    /// # Errors
+    /// As [`Self::step_logits`].
+    pub fn step_logits_residual(
+        &mut self,
+        token: u32,
+    ) -> Result<(u32, Vec<f32>, Vec<f32>), EngineError> {
         if self.failed {
             return Err(EngineError::SequenceFailed);
         }
@@ -540,20 +560,20 @@ impl<'a> Hybrid4Engine<'a> {
                 max: self.kv_capacity,
             });
         }
-        let r = match self.run(token) {
+        let r = match self.run_traced(token) {
             Err(EngineError::Gpu(GpuError::DeviceLost { reason })) if self.device.is_some() => {
                 // the device work of this token did not reach the CPU, so the CPU side is still at `pos`
                 match self.fall_back(reason) {
-                    Ok(()) => self.run(token),
+                    Ok(()) => self.run_traced(token),
                     Err(e) => Err(e),
                 }
             }
             other => other,
         };
         match r {
-            Ok((next, logits)) => {
+            Ok((next, logits, residual)) => {
                 self.history.push(token);
-                Ok((next, logits))
+                Ok((next, logits, residual))
             }
             Err(e) => {
                 self.failed = true;
@@ -584,8 +604,9 @@ impl<'a> Hybrid4Engine<'a> {
     }
 
     /// One token: the host embedding, the device layers `0..K` (one submission, one readback), the CPU layers `K..N`,
-    /// the head, and `advance`.
-    fn run(&mut self, token: u32) -> Result<(u32, Vec<f32>), EngineError> {
+    /// the head, and `advance`; also returns the token's residual stream (`HC * E` values, the stream the head mixes),
+    /// the MTP draft head's input (S06-R015, S19-R116).
+    fn run_traced(&mut self, token: u32) -> Result<(u32, Vec<f32>, Vec<f32>), EngineError> {
         let mut x = self
             .model
             .embed(&mut self.tail, token, None)
@@ -605,7 +626,7 @@ impl<'a> Hybrid4Engine<'a> {
         let logits = self.model.head(&x, None).map_err(EngineError::Cpu)?;
         self.model.advance(&mut self.tail, token);
         self.pos += 1;
-        Ok((greedy(&logits), logits))
+        Ok((greedy(&logits), logits, x))
     }
 }
 

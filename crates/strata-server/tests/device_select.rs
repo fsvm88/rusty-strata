@@ -40,7 +40,7 @@ fn request<'a>(kind: DeviceKind, path: &'a Path, hook: &'a [String]) -> DeviceRe
         vram_reserve_mib: 700,
         vram_budget_mib: None,
         lookup_draft: 0,
-        mtp: false,
+        mtp_path: None,
         kv: KvFormat::F32,
         rope_scaling: false,
         gumbel: false,
@@ -162,7 +162,7 @@ fn mtp_and_quantised_kv_are_refused_before_the_architecture() {
     let p = header_only(d.path(), "qwen35moe");
     let hook: Vec<String> = Vec::new();
     let mut spec = request(DeviceKind::Gpu, &p, &hook);
-    spec.mtp = true;
+    spec.mtp_path = Some(&p);
     let r = reason(choose(&spec, Probe::Real));
     assert!(matches!(r, Refusal::Option(_)), "{r:?}");
     assert!(r.to_string().contains("MTP drafting"), "{r}");

@@ -1749,7 +1749,7 @@ fn serve(
             vram_reserve_mib,
             vram_budget_mib,
             lookup_draft: draft_len,
-            mtp: mtp.is_some(),
+            mtp_path: mtp.as_deref(),
             kv,
             rope_scaling: rope_args.any(),
             gumbel,

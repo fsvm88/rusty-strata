@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use strata_engine::arch::Arch;
 use strata_engine::model::ModelError;
+use strata_engine::mtp::MtpDrafter;
 use strata_engine::sampler::SamplerParams;
 use strata_engine::speculate::{
     DecodeError, DecodeParams, Decoder, DraftAccept, Drafter, Ending, LookupDrafter, decode,
@@ -25,7 +26,7 @@ use crate::device::Refusal;
 use crate::engine::{Engine, EngineError, Finish, GenRequest, GenStats, SlotFail, SlotInfo};
 
 /// How the device engine is built (S19-R071).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct GpuOptions {
     /// `Refuse` for `gpu` (the whole model on the device), `Auto` for `auto` (the largest leading prefix that fits).
     pub split: Split,
@@ -42,6 +43,9 @@ pub struct GpuOptions {
     /// Expert bytes the last device layer keeps resident (`device.expert_cache_mib`), `None` for all of them (ADR 0018
     /// slice 4). A correctness path with per-token readbacks, not a speed feature.
     pub expert_cache_bytes: Option<u64>,
+    /// The MTP draft file (`--mtp`); `None` means the model file itself when it carries `mtp.*` tensors (S17-R006).
+    /// Only `qwen4exp` has a draft head; the device runs the head on the CPU against the same weights (S19-R116).
+    pub mtp_path: Option<std::path::PathBuf>,
 }
 
 /// A model on the device behind the server's `Engine` trait (S19-R072).
@@ -51,6 +55,8 @@ pub struct GpuBackedEngine {
     gpu: Adapter,
     /// The mapped file. Leaked once per engine, for the same reason as `gpu`.
     set: &'static GgufSet,
+    /// The MTP draft file, mapped and leaked at open (`--mtp`, S19-R116); `None` for prompt lookup only.
+    mtp: Option<&'static GgufSet>,
     arch: Arch,
     name: String,
     path: String,
@@ -232,6 +238,16 @@ impl GpuBackedEngine {
             Adapter::Owned(Box::new(gpu))
         };
         let set: &'static GgufSet = Box::leak(Box::new(set));
+        let mtp: Option<&'static GgufSet> = match &options.mtp_path {
+            Some(p) => {
+                let m = GgufSet::open(p)
+                    .map_err(|e| Refusal::Failed(format!("{}: {e}", p.display())))?;
+                m.check_complete()
+                    .map_err(|e| Refusal::Failed(format!("{}: {e}", p.display())))?;
+                Some(Box::leak(Box::new(m)))
+            }
+            None => None,
+        };
         let tok = Tokenizer::from_gguf(set).map_err(|e| Refusal::Failed(e.to_string()))?;
         let template = ChatTemplate::from_gguf(set).map_err(|e| Refusal::Failed(e.to_string()))?;
         let special =
@@ -242,6 +258,7 @@ impl GpuBackedEngine {
         let engine = Self {
             gpu,
             set,
+            mtp,
             arch,
             name: name.to_owned(),
             path: path.display().to_string(),
@@ -255,6 +272,19 @@ impl GpuBackedEngine {
             snapshots: Mutex::new(Vec::new()),
         };
         let live = engine.build()?;
+        // bind the draft head once now, so a wrong file is a load refusal and not a mid-request failure (as the CPU
+        // engine does, S06-R010). An embedded head (the model file itself) needs no path.
+        if let Live::Qwen4(h) = &live {
+            let model = h.model_arc();
+            if let Some(mtp_set) = engine.mtp {
+                strata_engine::mtp::MtpDrafter::load(mtp_set, &model)
+                    .map_err(|e| Refusal::Unsupported(e.to_string()))?;
+            } else if strata_engine::mtp::draft_head_report(set, None).embedded {
+                // the model's own mtp.* tensors are the draft source; binding is checked the same way
+                strata_engine::mtp::MtpDrafter::load(set, &model)
+                    .map_err(|e| Refusal::Unsupported(e.to_string()))?;
+            }
+        }
         *engine.slot() = Some(live);
         Ok(engine)
     }
@@ -555,64 +585,101 @@ impl Engine for GpuBackedEngine {
         let h = guard
             .as_mut()
             .ok_or_else(|| EngineError::Failed("the device engine is not loaded".into()))?;
+        // MTP drafting (S19-R116): only qwen4exp has a draft head (S17-R006), and it is the model's own `mtp.*` tensors
+        // or the `--mtp` file. The head runs on the CPU against the same weights, fed each token's residual stream.
+        let mtp_source = match h {
+            Live::Qwen4(_) => self.mtp.or_else(|| {
+                strata_engine::mtp::draft_head_report(self.set, None)
+                    .embedded
+                    .then_some(self.set)
+            }),
+            _ => None,
+        };
+        let mtp_active = self.options.spec_draft > 0 && mtp_source.is_some();
         // Prefix reuse. The dense (attention-only) engine keeps the longest common prefix of the prompt with its
         // history by rolling the position back, but always feeds the last prompt token (only a fed token has logits;
         // S19-R101). The recurrent engines (qwen4exp, qwen35moe) cannot roll back: they continue from the live history
         // when it is a strict prefix of the prompt, and otherwise restore the longest saved session that is one
         // (S19-R105). `seed` carries the logits a restored session already has when it covers the whole prompt.
-        let (reused, seed) = match h {
-            Live::Dense(d) => {
-                let common = d
-                    .history()
-                    .iter()
-                    .zip(&req.ids)
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                let reused = common.min(req.ids.len() - 1);
-                match d.truncate_to(reused) {
-                    Ok(()) => (reused, None),
-                    // a sequence failed by an earlier request starts over, as every request did before (D7)
-                    Err(DeviceError::SequenceFailed) => {
-                        d.reset();
-                        (0, None)
-                    }
-                    Err(e) => return Err(engine_error(e)),
-                }
-            }
-            Live::Qwen4(_) | Live::Qwen35(_) => {
-                let live = h.history().len();
-                let common = h
-                    .history()
-                    .iter()
-                    .zip(&req.ids)
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                if !h.is_failed() && common == live && req.ids.len() > live {
-                    (common, None) // the live state already covers the prefix: feed only the rest
-                } else if let Some(bytes) = self.best_snapshot(&req.ids) {
-                    match h.load_snapshot(&bytes) {
-                        Ok(stored) => {
-                            let len = h.history().len();
-                            if len == req.ids.len() {
-                                (len, Some(stored))
-                            } else {
-                                (len, None)
-                            }
-                        }
+        let (reused, seed) = if mtp_active {
+            // the draft head needs the residual of every prompt token (S06-R015), and the reused prefix's rows are
+            // gone: MTP turns prefix reuse off, as the CPU engine's MTP does
+            h.reset();
+            (0, None)
+        } else {
+            match h {
+                Live::Dense(d) => {
+                    let common = d
+                        .history()
+                        .iter()
+                        .zip(&req.ids)
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    let reused = common.min(req.ids.len() - 1);
+                    match d.truncate_to(reused) {
+                        Ok(()) => (reused, None),
+                        // a sequence failed by an earlier request starts over, as every request did before (D7)
                         Err(DeviceError::SequenceFailed) => {
-                            h.reset();
+                            d.reset();
                             (0, None)
                         }
                         Err(e) => return Err(engine_error(e)),
                     }
-                } else {
-                    h.reset();
-                    (0, None)
+                }
+                Live::Qwen4(_) | Live::Qwen35(_) => {
+                    let live = h.history().len();
+                    let common = h
+                        .history()
+                        .iter()
+                        .zip(&req.ids)
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    if !h.is_failed() && common == live && req.ids.len() > live {
+                        (common, None) // the live state already covers the prefix: feed only the rest
+                    } else if let Some(bytes) = self.best_snapshot(&req.ids) {
+                        match h.load_snapshot(&bytes) {
+                            Ok(stored) => {
+                                let len = h.history().len();
+                                if len == req.ids.len() {
+                                    (len, Some(stored))
+                                } else {
+                                    (len, None)
+                                }
+                            }
+                            Err(DeviceError::SequenceFailed) => {
+                                h.reset();
+                                (0, None)
+                            }
+                            Err(e) => return Err(engine_error(e)),
+                        }
+                    } else {
+                        h.reset();
+                        (0, None)
+                    }
                 }
             }
         };
         req.prefill.start(req.ids.len(), reused);
         let mut logits = seed.unwrap_or_default();
+        // the MTP drafter borrows a handle on the weights, so the engine can still be stepped while it exists
+        let mtp_model = if mtp_active {
+            match &*h {
+                Live::Qwen4(d) => Some(d.model_arc()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut mtp_drafter = match (mtp_source, &mtp_model) {
+            (Some(set), Some(model)) => {
+                let mut d =
+                    MtpDrafter::load(set, model).map_err(|e| EngineError::Failed(e.to_string()))?;
+                d.expect_prompt(&req.ids)
+                    .map_err(|e| EngineError::Failed(e.to_string()))?;
+                Some(d)
+            }
+            _ => None,
+        };
         // Chunked prefill (S19-R106): the dense engines run the whole remaining prompt but its last token in one
         // submission. Every token of the chunk is still read (the weights once per token, no batched matmul yet), so
         // this saves submissions and host round trips, not weight traffic. The last token keeps the per-token path
@@ -647,7 +714,14 @@ impl Engine for GpuBackedEngine {
                     finish: Finish::Cancelled,
                 });
             }
-            logits = h.step(self.gpu.get(), t).map_err(engine_error)?;
+            logits = match (&mut mtp_drafter, &mut *h) {
+                (Some(d), Live::Qwen4(q)) => {
+                    let (_, l, r) = q.step_logits_residual(t).map_err(engine_error)?;
+                    d.observe_residuals(&r);
+                    l
+                }
+                _ => h.step(self.gpu.get(), t).map_err(engine_error)?,
+            };
             req.progress.fetch_add(1, Ordering::Relaxed);
             req.prefill.advance(reused + fed + i + 1);
         }
@@ -665,12 +739,13 @@ impl Engine for GpuBackedEngine {
         // the server's own decode loop: lookup drafts (S19-R115) when the live engine can verify a window, one token
         // per step otherwise. The text never changes (S06-R001): a draft is kept only when plain decoding would have
         // produced it.
-        let drafting = match h {
-            // K = N is drafting-capable too since the whole-model window head (S19-R114's open half). The recurrent
-            // engines verify a window by feeding it one token at a time and restore with a state snapshot (S19-R116).
-            Live::Dense(d) => self.options.spec_draft > 0 && !d.staged_expert_cache(),
-            Live::Qwen4(_) | Live::Qwen35(_) => self.options.spec_draft > 0,
-        };
+        let drafting = mtp_active
+            || match h {
+                // K = N is drafting-capable too since the whole-model window head (S19-R114's open half). The recurrent
+                // engines verify a window by feeding it one token at a time and restore with a state snapshot (S19-R116).
+                Live::Dense(d) => self.options.spec_draft > 0 && !d.staged_expert_cache(),
+                Live::Qwen4(_) | Live::Qwen35(_) => self.options.spec_draft > 0,
+            };
         if self.options.spec_draft > 0 && !drafting {
             tracing::info!(
                 target: "strata::request",
@@ -690,6 +765,10 @@ impl Engine for GpuBackedEngine {
             accept: DraftAccept::Exact,
         };
         let mut lookup = CountedDrafter::new(max_draft);
+        let drafter: &mut dyn strata_engine::speculate::Drafter = match mtp_drafter.as_mut() {
+            Some(d) => d,
+            None => &mut lookup,
+        };
         let mut run = Run {
             gpu: self.gpu.get(),
             h,
@@ -699,7 +778,7 @@ impl Engine for GpuBackedEngine {
         };
         let res = decode(
             &mut run,
-            &mut lookup,
+            drafter,
             &req.ids,
             logits,
             &params,
@@ -735,11 +814,13 @@ impl Engine for GpuBackedEngine {
                 }
             }
         }
+        // an MTP drafter reports its own counters (S06-R016); the lookup wrapper's are zero when it is not the one used
+        let mtp_stats = mtp_drafter.as_ref().map(MtpDrafter::stats);
         Ok(GenStats {
             completion_tokens: produced,
             cached_tokens: reused,
-            draft_proposed: lookup.proposed,
-            draft_accepted: lookup.accepted,
+            draft_proposed: mtp_stats.map_or(lookup.proposed, |s| s.proposed),
+            draft_accepted: mtp_stats.map_or(lookup.accepted, |s| s.accepted),
             finish: match ending {
                 Ending::Length => Finish::Length,
                 Ending::Stop => Finish::Stop,
@@ -828,6 +909,53 @@ impl Decoder for Run<'_> {
     /// per-token path with a head readback per row; a staged expert-cache engine and the recurrent engines feed the
     /// tokens one by one and keep every row (on the recurrent engines the rollback is a state snapshot, and the
     /// per-token feed means the drafts do no batched work: correctness, not a speed claim).
+    /// The MTP path's input (S06-R015, S19-R116): a qwen4exp device engine returns the residual stream of every token
+    /// it feeds (`HC * E` values), which the drafter pairs with the token ids; the other engines have none.
+    fn feed_traced(
+        &mut self,
+        tokens: &[u32],
+        all_rows: bool,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
+        if let Some(e) = &self.err {
+            return Err(ModelError::Unsupported(e.to_string()));
+        }
+        if !matches!(self.h, Live::Qwen4(_)) {
+            let logits = if all_rows {
+                self.feed_all(tokens)?
+            } else {
+                self.feed(tokens)?
+            };
+            return Ok((logits, None));
+        }
+        let mut rows = Vec::new();
+        let mut residuals = Vec::new();
+        let mut last = Vec::new();
+        let mut failed = None;
+        if let Live::Qwen4(h) = self.h {
+            for &t in tokens {
+                match h.step_logits_residual(t) {
+                    Ok((_, l, r)) => {
+                        if all_rows {
+                            rows.extend_from_slice(&l);
+                        }
+                        last = l;
+                        residuals.extend_from_slice(&r);
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(e) = failed {
+            self.err = Some(e);
+            return Err(ModelError::Unsupported("the device step failed".into()));
+        }
+        self.last.clone_from(&last);
+        Ok((if all_rows { rows } else { last }, Some(residuals)))
+    }
+
     fn feed_all(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         if let Some(e) = &self.err {
             return Err(ModelError::Unsupported(e.to_string()));

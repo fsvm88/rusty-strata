@@ -511,6 +511,22 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
   earlier tests' fixed-point prompts accept 0, so both sides of the verifier are now exercised.
 - Gates: workspace 210 binaries exit 0, GPU-feature server/CLI 66 exit 0, fmt/clippy clean.
 
+## S19-R116: MTP drafting on the device
+- `Hybrid4Engine::step_logits_residual` returns the token's residual stream (`HC * E`) with the logits; `run` became
+  `run_traced`, and `step_logits` drops the stream. `Hybrid4Engine::model` is an `Arc<Qwen4Exp>` with `model_arc()`, so
+  the MTP head can borrow the weights while the engine is stepped.
+- Server: `GpuOptions.mtp_path` / `DeviceRequest.mtp_path` (from `--mtp`); the MTP file is mapped and its head bound at
+  open (an embedded `mtp.*` head needs no path). `Run::feed_traced` returns a qwen4exp device engine's residual rows; the
+  prompt is read through it feeding `MtpDrafter::observe_residuals`; prefix reuse is off for an MTP request (the CPU
+  engine's rule); `GpuBackedEngine::generate` uses the MTP drafter's own counters.
+- Policy: `--mtp` is allowed on qwen4exp (the only architecture with a draft head) and refused elsewhere before the KV
+  check.
+- **Evidence:** `gpu_backed.rs::mtp_drafts_on_a_qwen4exp_device_engine_do_not_change_the_text` on a synthetic qwen4exp
+  carrying `mtp.*` at K=1: **21 drafts proposed (same as the CPU engine)**, the text equal to the CPU engine's and to the
+  same engine without drafts. `hybrid4.rs::the_residual_step_returns_the_cpu_stream`: K=0 residual bit-for-bit the CPU's,
+  K=1/2 within 2e-2, logits unchanged. Gates: workspace 210 binaries exit 0, GPU-feature server/CLI 66 exit 0.
+- Still open: S07-R005 (no memory tier) and S16-R007 (no release; formats now documented).
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

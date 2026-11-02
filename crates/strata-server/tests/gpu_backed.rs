@@ -102,6 +102,20 @@ fn write_qwen4(dir: &Path) -> PathBuf {
     path
 }
 
+/// The synthetic qwen4exp file with its own `mtp.*` draft head (S17-R006, S19-R116): the device runs the draft head on
+/// the CPU against the same weights.
+fn write_qwen4_mtp(dir: &Path) -> PathBuf {
+    let cfg = qwen4::Cfg4 {
+        vocab: 256,
+        mtp: true,
+        extra_meta: tokenizer_meta(),
+        ..qwen4::Cfg4::base(QWEN4_SEED, qwen4::Kinds4::a(), strata_gguf::GgmlType::Bf16)
+    };
+    let path = dir.join("synthetic-qwen4exp-mtp.gguf");
+    std::fs::write(&path, qwen4::write(&cfg)).unwrap();
+    path
+}
+
 /// The payload seed of the qwen35moe fixture (S19-R099). The layer tests of strata-gpu use 41 for this configuration.
 const QWEN35_SEED: u64 = 41;
 
@@ -136,6 +150,7 @@ fn device(
             spec_draft: 0,
 
             expert_cache_bytes: None,
+            mtp_path: None,
         },
         &[],
     )
@@ -159,6 +174,7 @@ fn device_draft(
             gumbel: false,
             spec_draft,
             expert_cache_bytes: None,
+            mtp_path: None,
         },
         &[],
     )
@@ -926,6 +942,7 @@ fn gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits() {
             spec_draft: 0,
 
             expert_cache_bytes: None,
+            mtp_path: None,
         },
         &[],
     ) {
@@ -950,6 +967,7 @@ fn gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits() {
             spec_draft: 0,
 
             expert_cache_bytes: None,
+            mtp_path: None,
         },
         &[],
     ) {
@@ -977,7 +995,7 @@ fn auto_chooses_the_device_engine_for_a_model_that_fits() {
         vram_reserve_mib: 700,
         vram_budget_mib: None,
         lookup_draft: 0,
-        mtp: false,
+        mtp_path: None,
         kv: strata_engine::attention::KvFormat::F32,
         rope_scaling: false,
         gumbel: false,
@@ -1062,7 +1080,7 @@ fn auto_chooses_the_device_engine_for_a_qwen4exp_file_that_fits() {
         vram_reserve_mib: 700,
         vram_budget_mib: None,
         lookup_draft: 0,
-        mtp: false,
+        mtp_path: None,
         kv: strata_engine::attention::KvFormat::F32,
         rope_scaling: false,
         gumbel: false,
@@ -1147,7 +1165,7 @@ fn auto_chooses_the_device_engine_for_a_qwen35moe_file_that_fits() {
         vram_reserve_mib: 700,
         vram_budget_mib: None,
         lookup_draft: 0,
-        mtp: false,
+        mtp_path: None,
         kv: strata_engine::attention::KvFormat::F32,
         rope_scaling: false,
         gumbel: false,
@@ -1220,5 +1238,45 @@ fn drafts_are_accepted_on_a_prompt_that_repeats_a_trigram() {
     println!(
         "accepted {} of {} drafts",
         st.draft_accepted, st.draft_proposed
+    );
+}
+
+// covers S19-R116
+/// MTP drafting on the device (S19-R116): a `qwen4exp` file carrying its own `mtp.*` draft head drafts through the CPU
+/// head while the layers run on the device, fed each prompt token's residual stream (`step_logits_residual`), and the
+/// text stays the CPU engine's. This is the "no MTP drafting on the device" limit closed.
+#[test]
+fn mtp_drafts_on_a_qwen4exp_device_engine_do_not_change_the_text() {
+    if !device_or_skip("mtp_drafts_on_a_qwen4exp_device_engine_do_not_change_the_text") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_qwen4_mtp(dir.path());
+    let context = 64usize;
+    let draft = 3usize;
+    // the CPU engine drafts with the same head (S06-R016): the reference text and a proposal count to compare with
+    let cpu = CpuEngine::open_lazy(&path, "m", context)
+        .unwrap()
+        .with_speculation(draft);
+    let prompt: Vec<u32> = (9..25).collect();
+    let (want, st_cpu) = generate(&cpu, &request(prompt.clone(), 8, 0.0, 1));
+    assert!(
+        st_cpu.draft_proposed > 0,
+        "the CPU engine must draft with the embedded head"
+    );
+    let plain = device_draft(&path, context, Split::Layers(1), 0).unwrap();
+    let (off, _) = generate(&plain, &request(prompt.clone(), 8, 0.0, 1));
+    let mtp = device_draft(&path, context, Split::Layers(1), draft).unwrap();
+    let (on, st) = generate(&mtp, &request(prompt, 8, 0.0, 1));
+    assert_eq!(on, off, "MTP drafts must not change the text (S06-R001)");
+    assert_eq!(on, want, "the device text equals the CPU engine's");
+    assert!(
+        st.draft_proposed > 0,
+        "the device must propose MTP drafts (proposed {})",
+        st.draft_proposed
+    );
+    println!(
+        "MTP on the device: proposed {}, accepted {}, text equal (CPU proposed {})",
+        st.draft_proposed, st.draft_accepted, st_cpu.draft_proposed
     );
 }

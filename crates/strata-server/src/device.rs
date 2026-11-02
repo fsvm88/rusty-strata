@@ -130,8 +130,9 @@ pub struct DeviceRequest<'a> {
     /// (S19-R115/R116): the attention-only engines verify with `window_logits` and roll back by position, the recurrent
     /// ones by a state snapshot. A staged expert-cache engine keeps plain decoding.
     pub lookup_draft: usize,
-    /// An MTP draft file is configured: the device has no MTP draft layer (S19-R115), so this refuses.
-    pub mtp: bool,
+    /// The MTP draft file (`--mtp`) for a `qwen4exp` model: the device runs the draft head on the CPU against the same
+    /// weights (S19-R116). `None` means no MTP drafting (prompt lookup only).
+    pub mtp_path: Option<&'a Path>,
     /// The KV cache format asked for.
     pub kv: KvFormat,
     /// Rope scaling is configured (`--rope-*`/`--yarn-*` or config `model.rope_*`; spec S20): the device engine
@@ -182,11 +183,6 @@ pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> 
 
 /// The checks of S19-R069 in order. Refusals come before any device buffer exists.
 fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, String), Refusal> {
-    if req.mtp {
-        return Err(Refusal::Option(
-            "MTP drafting on the device (the device has no MTP draft layer, S19-R115)".into(),
-        ));
-    }
     if req.kv != KvFormat::F32 {
         return Err(Refusal::Option(format!(
             "a KV format other than f32 ({:?})",
@@ -197,6 +193,14 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
         return Err(Refusal::RopeScaling);
     }
     let arch = architecture(req.path)?;
+    // S19-R116: MTP drafting needs a draft head, which only qwen4exp has (S17-R006); the head runs on the CPU against
+    // the device engine's own weights. Refused after the architecture is read and before the KV check, as before.
+    if req.mtp_path.is_some() && arch != Arch::Qwen4Exp {
+        return Err(Refusal::Option(
+            "MTP drafting on the device needs a qwen4exp model (the only architecture with a draft head, S19-R116)"
+                .into(),
+        ));
+    }
     // S19-R116: every device architecture that serves generation verifies lookup drafts. The attention-only engines roll
     // a rejected window back by truncating their KV; the recurrent ones (qwen4exp, qwen35moe) restore a state snapshot
     // taken at the window's start, because their state has nothing to truncate.
@@ -234,6 +238,7 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
                 gumbel: req.gumbel,
                 spec_draft: req.lookup_draft,
                 expert_cache_bytes: req.expert_cache_mib.map(|m| m << 20),
+                mtp_path: req.mtp_path.map(Path::to_path_buf),
             },
             req.before_load,
         )?;
