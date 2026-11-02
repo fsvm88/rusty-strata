@@ -400,6 +400,18 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - S19-R001's "no counter or assertion checks it" note is replaced by the measurement. Gates: fmt, clippy, `strata-gpu`
   (44 binaries), workspace (205).
 
+## Mixtral on the device (queue point 3)
+- `real_mixtral_q2_k_corpus` (`tests/real_file.rs`, env `STRATA_REAL_MIXTRAL`, honours `STRATA_REAL_BUDGET_MIB`) runs
+  Mixtral-8x7B Q2_K (17.3 GB, `_exps` layout, 32 layers) with `Split::Auto` at 5500 MiB: **K = 10 of 32**, plan 5165 MiB,
+  peak card delta 5226-5244 MiB, 63 feeds with **61 greedy tokens equal**, both disagreements inside the flip bound (gaps
+  1.92e-1 and 2.08e-1 against bounds 1.33 and 2.57); worst logit 2.364e-1 against a 2.446e-1 CPU embedding-nudge response
+  = **0.97x**.
+- The same test does the **slot round trip** (S19-R103) on the real file: 5 tokens save to **1405 KiB**, the engine is
+  dropped and reloaded, the slot restores, and the continuation token (28723) and its logits are **bit-equal**.
+- Honest limit: `Mixtral` has no `layer_probe`, so no S19-R083 (a) per-op check on this file (same as qwen2moe).
+- A clone mistake in this pass deleted the existing `real_qwen3moe_device_paths` test; it was restored from HEAD and the
+  final diff is purely additive (271 insertions, 0 deletions). Re-ran the mixtral test after the restore: same numbers.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*
