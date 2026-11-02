@@ -6,8 +6,10 @@
 //! the kernels rely on: every resident expert has a distinct slot, and everything else is `-1` (read from host memory,
 //! slice 3 of ADR 0018).
 //!
-//! Slice 1 of ADR 0018 is data with no consumer yet: the partial upload and the host fallback are slices 2 and 3. Until
-//! then the all-resident table is what the engine builds, and the kernel keeps reading expert ids directly.
+//! Slice 1 of ADR 0018 was data with no consumer; since slice 2 the per-token device MoE layer consumes it:
+//! [`crate::MoeLayer::new_with_residency`] uploads a layer's slice of the table (binding 8 of the expert matvecs) and
+//! the kernels translate a routed expert id through it. The engine does not wire a plan in yet (slice 4), so the
+//! all-resident table is still what every engine path builds today.
 
 use strata_engine::expert_plan::Placement;
 
@@ -80,6 +82,28 @@ impl ExpertResidency {
     #[must_use]
     pub fn slots(&self) -> &[i32] {
         &self.slots
+    }
+
+    /// One layer's slice of the table (`n_expert` entries in expert id order), the form a device layer uploads
+    /// (ADR 0018 slice 2).
+    ///
+    /// # Panics
+    /// If `layer` is outside the table.
+    #[must_use]
+    pub fn layer_map(&self, layer: usize) -> &[i32] {
+        &self.slots[layer * self.n_expert..(layer + 1) * self.n_expert]
+    }
+
+    /// The layers the table spans.
+    #[must_use]
+    pub fn n_layers(&self) -> usize {
+        self.n_layers
+    }
+
+    /// The experts per layer the table spans.
+    #[must_use]
+    pub fn n_expert(&self) -> usize {
+        self.n_expert
     }
 
     /// The table as the bytes of an `i32` storage buffer (little endian), ready to upload.

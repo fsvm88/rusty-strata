@@ -241,6 +241,8 @@ pub struct Ops<'g> {
     route_t: wgpu::ComputePipeline,
     expert: wgpu::ComputePipeline,
     expert_t: wgpu::ComputePipeline,
+    /// The per-token non-resident expert report (ADR 0018 slice 2).
+    skips: wgpu::ComputePipeline,
     swiglu_quant: wgpu::ComputePipeline,
     combine: wgpu::ComputePipeline,
     combine_t: wgpu::ComputePipeline,
@@ -597,6 +599,12 @@ impl<'g> Ops<'g> {
                 gpu,
                 "matvec_expert_q8_t",
                 &with_common(include_str!("shaders/matvec_expert_q8_t.wgsl")),
+                "main",
+            ),
+            skips: pipeline(
+                gpu,
+                "moe_skips",
+                include_str!("shaders/moe_skips.wgsl"),
                 "main",
             ),
             swiglu_quant: pipeline(
@@ -1228,6 +1236,37 @@ impl<'g> Ops<'g> {
         )
     }
 
+    /// The slot map binding of an expert matvec (ADR 0018 slice 2): the residency map and `use_map = 1`, or one dummy
+    /// word and `use_map = 0` (the routed id is then the stack index, the pre-residency behaviour).
+    fn map_binding<'a>(&'a self, map: Option<&'a wgpu::Buffer>) -> (&'a wgpu::Buffer, u32) {
+        match map {
+            Some(m) => (m, 1),
+            None => (&self.zero_ids, 0),
+        }
+    }
+
+    /// Per-token non-resident expert report (ADR 0018 slice 2, S08-R010): the `k` routed experts in `ids`, translated
+    /// through `map` (`n_expert` i32, `-1` = not on the device), into `out` (`1 + k` u32 words). Layout: `out[0]` is the
+    /// number `c` of non-resident experts, `out[1 + j]` the id of the j-th one in slot order (`j < c`), and the tail
+    /// `out[1 + j]` for `c <= j < k` is zeroed. `moe_skips.wgsl` documents it beside the kernel.
+    #[must_use]
+    pub fn expert_skips(
+        &self,
+        ids: &wgpu::Buffer,
+        map: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        k: u32,
+        n_expert: u32,
+    ) -> Step {
+        let p = self.gpu.uniform(&[k, n_expert, 0, 0]);
+        Step::new(
+            self.gpu,
+            &self.skips,
+            &[(0, ids), (1, map), (2, out), (3, &p)],
+            [1, 1, 1],
+        )
+    }
+
     /// Grouped expert matvec (S19-R015): rows `r` of the Q8_0 expert stack `w` (`rows` x `cols` per expert, `n_expert`
     /// experts) for the `slots` experts in `ids`, against the activation `qa`/`da`: one shared activation when
     /// `per_slot` is false, slot `s`'s own (`cols / 32` blocks at `s * cols / 32`) when true. Output `y[s * rows + r]`.
@@ -1241,22 +1280,63 @@ impl<'g> Ops<'g> {
         y: &wgpu::Buffer,
         dims: ExpertDims,
     ) -> Step {
+        self.expert_matvec_map(w, qa, da, ids, y, dims, None)
+    }
+
+    /// The residency form of [`Ops::expert_matvec`] (ADR 0018 slice 2): `w` holds only this layer's resident experts,
+    /// compacted into slot order, and `map` (`n_expert` i32, `-1` = not on the device) translates each id of `ids` to
+    /// its slot. A non-resident slot writes zeros to `y`; [`Ops::expert_skips`] names its id for the host.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn expert_matvec_slots(
+        &self,
+        w: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        ids: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        dims: ExpertDims,
+        map: &wgpu::Buffer,
+    ) -> Step {
+        self.expert_matvec_map(w, qa, da, ids, y, dims, Some(map))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expert_matvec_map(
+        &self,
+        w: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        ids: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        dims: ExpertDims,
+        map: Option<&wgpu::Buffer>,
+    ) -> Step {
         let blocks = dims.cols / 32;
         let row_bytes = blocks * 34;
+        let (map_buf, use_map) = self.map_binding(map);
         let p = self.gpu.uniform(&[
             dims.rows,
             blocks,
             row_bytes,
             if dims.per_slot { blocks } else { 0 },
             dims.rows * row_bytes,
-            0,
+            use_map,
             0,
             0,
         ]);
         Step::new(
             self.gpu,
             &self.expert,
-            &[(0, w), (1, qa), (2, da), (3, ids), (4, y), (5, &p)],
+            &[
+                (0, w),
+                (1, qa),
+                (2, da),
+                (3, ids),
+                (4, y),
+                (5, &p),
+                (8, map_buf),
+            ],
             [dims.rows, dims.slots, 1],
         )
     }
@@ -1412,7 +1492,9 @@ impl<'g> Ops<'g> {
     }
 
     /// One K-kind matvec kernel call (S19-R023, S19-R024): `slots` dispatches in y, `ids` the expert of each slot
-    /// (`use_ids`), `x_slot` the weight blocks per slot whose activation is read (0 for a shared activation).
+    /// (`use_ids`), `x_slot` the weight blocks per slot whose activation is read (0 for a shared activation). With
+    /// `map` the ids are expert ids translated through the residency table (ADR 0018 slice 2), as
+    /// [`Ops::expert_matvec_slots`].
     #[allow(clippy::too_many_arguments)]
     fn kmatvec(
         &self,
@@ -1427,6 +1509,7 @@ impl<'g> Ops<'g> {
         slots: u32,
         x_slot: u32,
         use_ids: bool,
+        map: Option<&wgpu::Buffer>,
     ) -> Step {
         let pipe = self
             .kp
@@ -1434,6 +1517,7 @@ impl<'g> Ops<'g> {
             .expect("kmatvec is for the K kinds; Q8_0 has its own kernels");
         let blocks = cols / kind.block() as u32;
         let row_bytes = blocks * kind.block_bytes() as u32;
+        let (map_buf, use_map) = self.map_binding(map);
         let p = self.gpu.uniform(&[
             rows,
             blocks,
@@ -1441,11 +1525,12 @@ impl<'g> Ops<'g> {
             x_slot,
             rows * row_bytes,
             u32::from(use_ids),
-            0,
+            use_map,
             0,
         ]);
         let mut b: Vec<(u32, &wgpu::Buffer)> =
             vec![(0, w), (1, qa), (2, da), (3, ids), (4, y), (5, &p)];
+        b.push((8, map_buf));
         for &(binding, table) in kind.tables() {
             b.push((binding, self.ktables.get(table)));
         }
@@ -1476,7 +1561,20 @@ impl<'g> Ops<'g> {
             WeightKind::Q8_0 => self.matvec(w, qa, da, y, rows, cols),
             // F32: `qa` is the f32 activation itself (`da` is unused)
             WeightKind::F32 => self.matvec_f32(w, qa, y, rows, cols),
-            _ => self.kmatvec(kind, w, qa, da, &self.zero_ids, y, rows, cols, 1, 0, false),
+            _ => self.kmatvec(
+                kind,
+                w,
+                qa,
+                da,
+                &self.zero_ids,
+                y,
+                rows,
+                cols,
+                1,
+                0,
+                false,
+                None,
+            ),
         }
     }
 
@@ -1494,15 +1592,52 @@ impl<'g> Ops<'g> {
         y: &wgpu::Buffer,
         dims: ExpertDims,
     ) -> Step {
+        self.expert_matvec_kind_map(kind, w, qa, da, ids, y, dims, None)
+    }
+
+    /// The residency form of [`Ops::expert_matvec_kind`] (ADR 0018 slice 2): `w` holds only this layer's resident
+    /// experts, compacted into slot order, and `map` (`n_expert` i32, `-1` = not on the device) translates each id of
+    /// `ids` to its slot. A non-resident slot writes zeros to `y`; [`Ops::expert_skips`] names its id for the host.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn expert_matvec_kind_slots(
+        &self,
+        kind: WeightKind,
+        w: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        ids: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        dims: ExpertDims,
+        map: &wgpu::Buffer,
+    ) -> Step {
+        self.expert_matvec_kind_map(kind, w, qa, da, ids, y, dims, Some(map))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expert_matvec_kind_map(
+        &self,
+        kind: WeightKind,
+        w: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        ids: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        dims: ExpertDims,
+        map: Option<&wgpu::Buffer>,
+    ) -> Step {
         match kind {
-            WeightKind::Q8_0 => self.expert_matvec(w, qa, da, ids, y, dims),
+            WeightKind::Q8_0 => self.expert_matvec_map(w, qa, da, ids, y, dims, map),
             WeightKind::F32 => {
                 let x_slot = if dims.per_slot { dims.cols } else { 0 };
-                let p = self.gpu.uniform(&[dims.rows, dims.cols, x_slot, 0]);
+                let (map_buf, use_map) = self.map_binding(map);
+                let p = self
+                    .gpu
+                    .uniform(&[dims.rows, dims.cols, x_slot, use_map, 0, 0, 0, 0]);
                 Step::new(
                     self.gpu,
                     &self.matvec_f32_expert,
-                    &[(0, w), (1, qa), (2, ids), (3, y), (4, &p)],
+                    &[(0, w), (1, qa), (2, ids), (3, y), (4, &p), (8, map_buf)],
                     [dims.rows.div_ceil(8).max(1), dims.slots, 1],
                 )
             }
@@ -1514,7 +1649,7 @@ impl<'g> Ops<'g> {
                     0
                 };
                 self.kmatvec(
-                    kind, w, qa, da, ids, y, dims.rows, dims.cols, dims.slots, x_slot, true,
+                    kind, w, qa, da, ids, y, dims.rows, dims.cols, dims.slots, x_slot, true, map,
                 )
             }
         }

@@ -15,6 +15,8 @@
 //!   `forward_layers`. Not wired into the engine's device path yet.
 //! - [`MoeLayer`] (spec S19, G2): one MoE layer on the device (router, softmax and top-k, grouped expert matvecs with
 //!   device-side expert ids, SwiGLU, weighted combine, optional shared expert), in the same single-submission graph.
+//!   [`MoeLayer::new_with_residency`] uploads only a subset of the experts and reads slots through an
+//!   [`ExpertResidency`] map instead (ADR 0018 slice 2).
 //! - [`Ops`] and [`DenseLayer`] (spec S19, G1): a device graph of one token's work, one submission and one readback per
 //!   token. Q8_0 weights, device-side Q8_0 activation quantisation (S11-R002 contract), RMS norm, NEOX rope, a
 //!   device-resident f32 KV cache, single-token GQA attention, and one dense layer. Tested against the CPU engine's

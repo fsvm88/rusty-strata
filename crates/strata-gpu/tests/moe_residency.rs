@@ -1,0 +1,383 @@
+//! Partial expert residency of one device MoE layer (ADR 0018 slice 2, S08-R010/R012): a residency table holding only a
+//! subset of a layer's experts, the stacks compacted into slot order and the kernels translating a routed expert id
+//! through the slot map. The acceptance rule is placement invariance (S08-R010): the output must not depend on where an
+//! expert lives. Three checks:
+//!  1. an all-resident map is bit-identical to `MoeLayer::new` (every stage and the output);
+//!  2. a partial map whose resident set covers every routed expert is bit-identical to `MoeLayer::new`;
+//!  3. a routed expert that is not resident is *reported* and its contribution is exactly absent: the output equals the
+//!     all-resident layer's combine with that slot's `wts[s] * down[s]` term omitted, and the partial layer's `act` and
+//!     `down` rows for that slot are `+0.0`.
+
+mod common;
+
+use strata_engine::expert_plan::Placement;
+use strata_gpu::{
+    ExpertResidency, Gpu, LayerShape, MoeKinds, MoeLayer, MoeShape, Ops, RouterType, WeightKind,
+};
+
+use common::moe_ref::{Owned, RouterMode};
+use common::{Rng, gpu_or_skip, unit_vec};
+
+/// Tokens per layer in these tests (the KV cache holds 16 cells).
+const TOKENS: usize = 12;
+
+/// A small synthetic MoE layer: `n_embd` = `ffn`, heads of width 64 (`n_head = n_embd / 64`, half as many KV heads),
+/// `n_expert` experts top-2, F32 router, no shared expert.
+fn shape(ffn: usize, n_expert: usize) -> MoeShape {
+    let n_head = ffn / 64;
+    MoeShape {
+        layer: LayerShape {
+            n_embd: ffn,
+            n_head,
+            n_kv_head: (n_head / 2).max(1),
+            head_dim: 64,
+            ffn,
+            max_ctx: 16,
+            eps: 1e-6,
+            rope_base: 10_000.0,
+            arch: Default::default(),
+        },
+        n_expert,
+        n_used: 2,
+        norm: true,
+        shared_ffn: 0,
+        router: RouterType::F32,
+    }
+}
+
+/// A one-layer residency table holding exactly `resident`, in the order given: the planner's listing order is the slot
+/// order, so a descending list is deliberately not the model order. The byte fields of the placement are not read by
+/// [`ExpertResidency`], so they are filled with placeholder counts.
+fn residency_of(resident: &[usize], n_expert: usize) -> ExpertResidency {
+    let placement = Placement {
+        resident: resident.iter().map(|&e| (0u16, e as u16)).collect(),
+        resident_bytes: resident.len() as u64,
+        host_bytes: (n_expert - resident.len()) as u64,
+        expected_hit_rate: None,
+        fits_host: true,
+    };
+    ExpertResidency::from_placement(&placement, 1, n_expert)
+}
+
+/// Every expert except `victim`.
+fn all_but(victim: usize, n_expert: usize) -> Vec<usize> {
+    (0..n_expert).filter(|&e| e != victim).collect()
+}
+
+fn assert_bits(name: &str, got: &[f32], want: &[f32]) {
+    assert_eq!(got.len(), want.len(), "{name}: length");
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert_eq!(
+            g.to_bits(),
+            w.to_bits(),
+            "{name}[{i}]: {g:?} ({:#010x}) != {w:?} ({:#010x})",
+            g.to_bits(),
+            w.to_bits()
+        );
+    }
+}
+
+/// The combine of `moe_combine.wgsl` over the routed slots with the non-resident slots' term omitted:
+/// `out = x1 + sum over resident slots in slot order of wts[s] * down[s]`. The device's skipped slot has `down = +0.0`,
+/// so its term is `+0.0`; adding `+0.0` is exact for every f32 except `-0.0` (`x + 0.0 == x`), which is why omitting it
+/// and adding it are the same bits here.
+fn combine_without_skipped(x1: &[f32], down: &[f32], wts: &[f32], resident: &[bool]) -> Vec<f32> {
+    let e = x1.len();
+    let mut acc = vec![0f32; e];
+    let mut first = true;
+    for (slot, &keep) in resident.iter().enumerate() {
+        if !keep {
+            continue;
+        }
+        for i in 0..e {
+            let v = down[slot * e + i] * wts[slot];
+            acc[i] = if first { v } else { acc[i] + v };
+        }
+        first = false;
+    }
+    x1.iter().zip(&acc).map(|(a, b)| a + b).collect()
+}
+
+/// One layer's per-token records: the outputs and the traces of the tokens run so far.
+struct Run {
+    out: Vec<Vec<f32>>,
+    trace: Vec<strata_gpu::MoeLayerTrace>,
+}
+
+fn run_layer(layer: &mut MoeLayer, gpu: &Gpu, tokens: &[Vec<f32>]) -> Run {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut trace = Vec::with_capacity(tokens.len());
+    for x in tokens {
+        out.push(layer.forward(gpu, x).expect("forward"));
+        trace.push(layer.trace(gpu).expect("trace"));
+    }
+    Run { out, trace }
+}
+
+/// The test's [`TOKENS`] input vectors of width `e`.
+fn tokens(rng: &mut Rng, e: usize) -> Vec<Vec<f32>> {
+    (0..TOKENS).map(|_| unit_vec(rng, e)).collect()
+}
+
+// covers S08-R010
+// covers S08-R012
+/// An all-resident table must be the pre-residency path bit for bit (S08-R010): the same stack bytes in the same order
+/// and an identity map, so every stage and the output are equal. One Q8_0 case and one K-quant (Q4_K) case cover the two
+/// expert-kernel families that read the map; the other K kinds share the same template.
+#[test]
+fn an_all_resident_map_is_bit_identical() {
+    let Some(gpu) = gpu_or_skip("an_all_resident_map_is_bit_identical") else {
+        return;
+    };
+    let ops = Ops::new(&gpu);
+    for (kind, ffn, seed) in [
+        (WeightKind::Q8_0, 64usize, 700u64),
+        (WeightKind::Q4K, 256, 701),
+    ] {
+        let s = shape(ffn, 8);
+        let mut rng = Rng::new(seed);
+        let owned = Owned::random_kinds(&mut rng, &s, RouterMode::Random, MoeKinds::all(kind));
+        let tokens = tokens(&mut rng, s.layer.n_embd);
+        let mut plain = MoeLayer::new(&ops, s, &owned.view()).expect("all-resident layer");
+        let mut mapped = MoeLayer::new_with_residency(
+            &ops,
+            s,
+            &owned.view(),
+            &ExpertResidency::all(1, s.n_expert),
+            0,
+        )
+        .expect("residency layer");
+        assert_eq!(mapped.resident_experts(), s.n_expert, "{kind:?}");
+        assert_eq!(
+            mapped.weight_bytes(),
+            plain.weight_bytes(),
+            "{kind:?}: the all-resident table uploads the same bytes"
+        );
+        // one extra dispatch per token: the skip report
+        assert_eq!(mapped.dispatches(), plain.dispatches() + 1, "{kind:?}");
+
+        let a = run_layer(&mut plain, &gpu, &tokens);
+        let b = run_layer(&mut mapped, &gpu, &tokens);
+        for (pos, (ta, tb)) in a.trace.iter().zip(&b.trace).enumerate() {
+            for (name, x, y) in [
+                ("h1", &ta.h1, &tb.h1),
+                ("q_raw", &ta.q_raw, &tb.q_raw),
+                ("k_raw", &ta.k_raw, &tb.k_raw),
+                ("qn", &ta.qn, &tb.qn),
+                ("kn", &ta.kn, &tb.kn),
+                ("q_rot", &ta.q_rot, &tb.q_rot),
+                ("att", &ta.att, &tb.att),
+                ("att_o", &ta.att_o, &tb.att_o),
+                ("x1", &ta.x1, &tb.x1),
+                ("h2", &ta.h2, &tb.h2),
+                ("logits", &ta.logits, &tb.logits),
+                ("probs", &ta.probs, &tb.probs),
+                ("wts", &ta.wts, &tb.wts),
+                ("act", &ta.act, &tb.act),
+                ("down", &ta.down, &tb.down),
+            ] {
+                assert_bits(&format!("{kind:?} token {pos} {name}"), x, y);
+            }
+            assert_eq!(ta.ids, tb.ids, "{kind:?} token {pos}: routed ids");
+            assert!(tb.skipped.is_empty(), "{kind:?} token {pos}: no skip");
+        }
+        for (pos, (x, y)) in a.out.iter().zip(&b.out).enumerate() {
+            assert_bits(&format!("{kind:?} token {pos} output"), x, y);
+        }
+        eprintln!(
+            "{kind:?} all-resident vs MoeLayer::new: {} tokens bit-identical ({} dispatches, weights {} bytes)",
+            TOKENS,
+            mapped.dispatches(),
+            mapped.weight_bytes()
+        );
+    }
+}
+
+// covers S08-R010
+// covers S08-R012
+/// A partial table that still covers every expert the router picks must give the pre-residency result bit for bit
+/// (S08-R010). The resident experts are listed in descending id order, so the slots are not the ids and every expert's
+/// bytes are read through the map at a different offset. The union is collected from an all-resident run of the same
+/// tokens, so the check is not vacuous; the layer itself still takes the partial map before it sees any token.
+#[test]
+fn a_partial_map_covering_the_routed_experts_is_bit_identical() {
+    let Some(gpu) = gpu_or_skip("a_partial_map_covering_the_routed_experts_is_bit_identical")
+    else {
+        return;
+    };
+    let ops = Ops::new(&gpu);
+    let s = shape(64, 32);
+    let mut rng = Rng::new(710);
+    let owned = Owned::random(&mut rng, &s, RouterMode::Random);
+    let tokens = tokens(&mut rng, s.layer.n_embd);
+    let mut plain = MoeLayer::new(&ops, s, &owned.view()).expect("all-resident layer");
+    let a = run_layer(&mut plain, &gpu, &tokens);
+
+    // every expert the router picked over the tokens, hottest first
+    let mut picked: Vec<usize> = Vec::new();
+    for t in &a.trace {
+        for &id in &t.ids {
+            if !picked.contains(&(id as usize)) {
+                picked.push(id as usize);
+            }
+        }
+    }
+    picked.sort_unstable_by(|x, y| y.cmp(x)); // descending: slot 0 is the largest id
+    assert!(
+        picked.len() < s.n_expert,
+        "the test needs a partial set (picked {picked:?} of {})",
+        s.n_expert
+    );
+    let residency = residency_of(&picked, s.n_expert);
+    for (e, expected) in (0..s.n_expert).map(|e| (e, picked.iter().position(|&p| p == e))) {
+        assert_eq!(
+            (residency.slot(0, e) >= 0).then_some(residency.slot(0, e) as usize),
+            expected,
+            "expert {e} slot"
+        );
+    }
+    let mut partial =
+        MoeLayer::new_with_residency(&ops, s, &owned.view(), &residency, 0).expect("partial layer");
+    assert_eq!(partial.resident_experts(), picked.len());
+    assert!(partial.weight_bytes() < plain.weight_bytes());
+    let b = run_layer(&mut partial, &gpu, &tokens);
+
+    for (pos, (ta, tb)) in a.trace.iter().zip(&b.trace).enumerate() {
+        for (name, x, y) in [
+            ("x1", &ta.x1, &tb.x1),
+            ("h2", &ta.h2, &tb.h2),
+            ("probs", &ta.probs, &tb.probs),
+            ("wts", &ta.wts, &tb.wts),
+            ("act", &ta.act, &tb.act),
+            ("down", &ta.down, &tb.down),
+        ] {
+            assert_bits(&format!("token {pos} {name}"), x, y);
+        }
+        assert_eq!(ta.ids, tb.ids, "token {pos}: routed ids");
+        assert!(
+            tb.skipped.is_empty(),
+            "token {pos}: every picked expert is resident"
+        );
+    }
+    assert!(partial.skipped_experts(&gpu).expect("report").is_empty());
+    for (pos, (x, y)) in a.out.iter().zip(&b.out).enumerate() {
+        assert_bits(&format!("token {pos} output"), x, y);
+    }
+    eprintln!(
+        "partial map with {} of {} experts (slots in descending id order, routed set {picked:?}): {TOKENS} tokens bit-identical, weights {} of {} bytes",
+        picked.len(),
+        s.n_expert,
+        partial.weight_bytes(),
+        plain.weight_bytes()
+    );
+}
+
+// covers S08-R010
+// covers S08-R012
+/// A routed expert that is not resident is *reported* and its numeric contribution is absent (S08-R010). The victim is
+/// the first expert of the last all-resident token's routing, so it is certainly routed; the partial layer then runs the
+/// same tokens at the same positions, which reproduces the all-resident routing because the weights, attention and KV
+/// cache are identical. For each token:
+///  - the report is exactly the routed ids whose map entry is `-1`, in router slot order;
+///  - the partial layer's `act` and `down` rows for the skipped slot are `+0.0`;
+///  - the output is bit-equal to `x1 + sum over resident slots of wts[s] * down[s]` built from the *all-resident*
+///    trace's `x1`/`down`/`wts` with the skipped slot omitted (the device adds `wts[s] * 0 = +0.0`, which is exact).
+#[test]
+fn a_non_resident_expert_is_reported_and_contributes_nothing() {
+    let Some(gpu) = gpu_or_skip("a_non_resident_expert_is_reported_and_contributes_nothing") else {
+        return;
+    };
+    let ops = Ops::new(&gpu);
+    let s = shape(64, 8);
+    let e = s.layer.n_embd;
+    let mut rng = Rng::new(720);
+    let owned = Owned::random(&mut rng, &s, RouterMode::Random);
+    let tokens = tokens(&mut rng, e);
+    let mut plain = MoeLayer::new(&ops, s, &owned.view()).expect("all-resident layer");
+    let a = run_layer(&mut plain, &gpu, &tokens);
+
+    let victim = a.trace.last().expect("a token").ids[0] as usize;
+    let resident = all_but(victim, s.n_expert);
+    let residency = residency_of(&resident, s.n_expert);
+    assert_eq!(residency.slot(0, victim), strata_gpu::NOT_RESIDENT);
+    let mut partial =
+        MoeLayer::new_with_residency(&ops, s, &owned.view(), &residency, 0).expect("partial layer");
+    assert_eq!(partial.resident_experts(), s.n_expert - 1);
+    let b = run_layer(&mut partial, &gpu, &tokens);
+
+    let mut skips = 0;
+    for (pos, (ta, tb)) in a.trace.iter().zip(&b.trace).enumerate() {
+        assert_eq!(
+            ta.ids, tb.ids,
+            "token {pos}: routing depends only on the router"
+        );
+        assert_bits(&format!("token {pos} wts"), &ta.wts, &tb.wts);
+        let want_skipped: Vec<u32> = tb
+            .ids
+            .iter()
+            .copied()
+            .filter(|&id| residency.slot(0, id as usize) == strata_gpu::NOT_RESIDENT)
+            .collect();
+        assert_eq!(
+            tb.skipped, want_skipped,
+            "token {pos}: the report is the routed non-resident ids in slot order"
+        );
+        if !want_skipped.is_empty() {
+            assert!(want_skipped.contains(&(victim as u32)));
+            skips += 1;
+        }
+        // the skipped slot's arithmetic is absent at every stage: gate/up give 0, so the activation is silu(0) * 0,
+        // and the down projection of that zero activation is 0
+        for (slot, &id) in tb.ids.iter().enumerate() {
+            let kept = residency.slot(0, id as usize) >= 0;
+            let act = &tb.act[slot * s.layer.ffn..(slot + 1) * s.layer.ffn];
+            let down = &tb.down[slot * e..(slot + 1) * e];
+            if kept {
+                let act_ref = &ta.act[slot * s.layer.ffn..(slot + 1) * s.layer.ffn];
+                let down_ref = &ta.down[slot * e..(slot + 1) * e];
+                assert_bits(&format!("token {pos} slot {slot} act"), act, act_ref);
+                assert_bits(&format!("token {pos} slot {slot} down"), down, down_ref);
+            } else {
+                assert!(
+                    act.iter().all(|v| v.to_bits() == 0.0f32.to_bits()),
+                    "token {pos} slot {slot} (expert {id}): act must be +0"
+                );
+                assert!(
+                    down.iter().all(|v| v.to_bits() == 0.0f32.to_bits()),
+                    "token {pos} slot {slot} (expert {id}): down must be +0"
+                );
+            }
+        }
+        // the all-resident layer really does have a non-zero contribution for that expert (not a vacuous check)
+        if let Some(slot) = tb.ids.iter().position(|&id| id as usize == victim) {
+            assert!(
+                ta.down[slot * e..(slot + 1) * e]
+                    .iter()
+                    .any(|v| v.abs() > 1e-6),
+                "token {pos}: the victim's all-resident down output is zero"
+            );
+        }
+        let kept: Vec<bool> = tb
+            .ids
+            .iter()
+            .map(|&id| residency.slot(0, id as usize) >= 0)
+            .collect();
+        let want = combine_without_skipped(&ta.x1, &ta.down, &ta.wts, &kept);
+        assert_bits(
+            &format!("token {pos} output without the skipped term"),
+            &b.out[pos],
+            &want,
+        );
+    }
+    assert!(skips > 0, "no token routed the non-resident expert");
+    // the buffer read after the last token is that token's report (the traces above are per-token snapshots)
+    assert_eq!(
+        partial.skipped_experts(&gpu).expect("report"),
+        b.trace.last().expect("a token").skipped
+    );
+    eprintln!(
+        "expert {victim} not resident ({} of {} on the device): {skips} of {TOKENS} tokens skipped it; each output is bit-equal to the all-resident combine with that slot's term omitted",
+        partial.resident_experts(),
+        s.n_expert
+    );
+}

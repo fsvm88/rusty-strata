@@ -52,10 +52,26 @@ non-resident experts for cold resident ones at most `max_swaps` times per period
 | Slice | What | State |
 |---|---|---|
 | 1 | `strata-gpu::expert_residency::ExpertResidency` — the planner's `Placement` as a slot table, with the tests that it agrees with `plan` and never exceeds its byte budget | **built** |
-| 2 | the slot table as a device buffer + the expert kernels reading slots instead of expert ids; partial upload of a layer's expert stacks | pending |
-| 3 | the host fallback merge in the MoE step (routes out, CPU compute, weighted add) and the S08-R010 invariance test on a synthetic layer with a tiny budget | **half built**: `moe::experts_contribution` computes a given set of experts and adds the weighted sum in router order, and a test asserts it reproduces the engine's routed sum bit for bit; the device's skip report and the merge are pending |
+| 2 | the slot table as a device buffer + the expert kernels reading slots instead of expert ids; partial upload of a layer's expert stacks | **built** (per-token path; the chunked-prefill path refuses a residency, slice 4) |
+| 3 | the host fallback merge in the MoE step (routes out, CPU compute, weighted add) and the S08-R010 invariance test on a synthetic layer with a tiny budget | **half built**: `moe::experts_contribution` computes a given set of experts and adds the weighted sum in router order, and a test asserts it reproduces the engine's routed sum bit for bit; the device's skip report (slice 2) exists, the merge in the MoE step is pending |
 | 4 | the engine-level wiring: `HybridEngine` chooses an expert budget when the layer split alone is not enough, and `--expert-cache` / `expert_cache_mib` config | pending |
 | 5 | `POST /v1/vram` (R016) and the adaptive tier (R013) | pending |
+
+## Slice 2 state
+
+`MoeLayer::new_with_residency(ops, shape, weights, &ExpertResidency, layer)` uploads only the resident experts of
+`layer`, compacted into slot order (`ExpertResidency::layer_map` gives the layer's slice), and binds that slice as an
+`i32` storage buffer at binding 8 of the expert matvecs (Q8_0, f32 and the K kinds). A workgroup whose routed id maps
+to `-1` writes `+0.0` to its output rows, so that slot's `wts[s] * down[s]` term is exactly zero; `moe_skips.wgsl`
+writes the per-token report `[count][ids...]` (`1 + n_used` u32 words), read back by `MoeLayer::skipped_experts` and
+included in `MoeLayerTrace::skipped`. `MoeLayer::new` and the no-map expert ops bind a dummy word with `use_map = 0`
+and are bit-identical to before. The chunked-prefill path (`MoeDev::push_chunk`) refuses a residency: the tiled expert
+kernels do not read the slot map yet (slice 4). Tests (`crates/strata-gpu/tests/moe_residency.rs`, Q8_0 and Q4_K): an
+all-resident map is bit-identical to `MoeLayer::new` at every traced stage and the output; a partial map (14 of 32
+experts, slots in descending id order) that covers the routed set is bit-identical; and a routed non-resident expert is
+reported exactly, leaves `+0.0` in its `act`/`down` rows, and the output is bit-equal to the all-resident combine with
+that slot's term omitted. A partial layer is still **not servable**: a real token that routes a non-resident expert
+loses that contribution until slice 3 merges it, which is exactly what the third test measures.
 
 ## Consequences
 
@@ -65,5 +81,7 @@ non-resident experts for cold resident ones at most `max_swaps` times per period
   a decision, and will be recorded per file.
 - The acceptance rule is unchanged: the output must match the CPU engine within the S11 tolerance for **every**
   placement, and the real-file tests keep asserting only the flip bound and the VRAM budget (S19-R083).
-- Honest limit until slice 3 lands: a partial residency cannot be served at all, so `ExpertResidency` is data with no
-  consumer yet — the planner is not magic, and this ADR does not claim a speed-up.
+- Honest limit until slice 3 lands: a partial residency runs on the device but cannot be served, because a routed
+  non-resident expert contributes exactly nothing until the host merge adds it back (slice 2's third test measures
+  exactly that loss). `ExpertResidency` is no longer data without a consumer, but the planner is still not magic, and
+  this ADR does not claim a speed-up.

@@ -179,10 +179,13 @@ impl DeviceMatrix {
                 let ids = gpu.storage_zeroed(4, wgpu::BufferUsages::COPY_DST);
                 entries.push((1, gpu.upload(&qs)));
                 entries.push((2, gpu.upload(&ds)));
-                entries.push((3, ids));
+                entries.push((3, ids.clone()));
                 entries.push((4, out.clone()));
                 entries.push((5, self.params.clone()));
                 entries.push((6, self.grid.clone().expect("IQ2_S has a grid")));
+                // Binding 8 is the residency slot map declared by the shared K-kind matvec template (ADR 0018 slice 2);
+                // this dense spike has no map (`use_map` is 0 in its params), so the zero ids buffer stands in.
+                entries.push((8, ids));
             }
         }
         // binding 0 is the weights

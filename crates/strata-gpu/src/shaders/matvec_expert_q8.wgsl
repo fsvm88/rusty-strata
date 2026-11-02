@@ -4,6 +4,12 @@
 // shared activation for every slot; x_slot = blocks per slot reads slot s's own activation at block s * x_slot.
 // Per block the integer sum is exact; the combine follows matvec_q8_0_q8.wgsl (dall * sumi, blocks in order).
 // 256 threads: a pass covers 32 blocks with 8 lanes each (lane l adds the products of word l of the block).
+//
+// Residency (ADR 0018 slice 2, S08-R010..R012): with `use_map` set, w holds only this layer's resident experts,
+// compacted into slot order, and `slot_map` (binding 8: n_expert i32 entries indexed by expert id) gives the slot of a
+// routed id. A negative entry means the expert is not on the device: this workgroup writes y = 0 for that slot (the
+// combine then adds nothing) and `moe_skips.wgsl` reports the id to the host. The branch is uniform per workgroup (it
+// reads only wg.y and the map), so the workgroup barriers below stay uniform.
 
 struct Params {
     rows: u32,
@@ -11,7 +17,7 @@ struct Params {
     row_bytes: u32,    // blocks * 34
     x_slot: u32,       // activation blocks per slot, 0 for a shared activation
     expert_bytes: u32, // rows * row_bytes
-    _p0: u32,
+    use_map: u32,      // 1: ids[s] is an expert id, translated through slot_map; 0: it is the stack index
     _p1: u32,
     _p2: u32,
 }
@@ -22,6 +28,9 @@ struct Params {
 @group(0) @binding(3) var<storage, read> ids: array<u32>;
 @group(0) @binding(4) var<storage, read_write> y: array<f32>;
 @group(0) @binding(5) var<uniform> p: Params;
+// `n_expert` expert slots of this layer, `-1` = not resident (read only when p.use_map != 0; the no-map path binds one
+// dummy word).
+@group(0) @binding(8) var<storage, read> slot_map: array<i32>;
 
 var<workgroup> isum: array<i32, 256>;
 var<workgroup> partial: array<f32, 256>;
@@ -48,7 +57,17 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     let s = wg.y;
     let t = lid.x;
     let valid = r < p.rows;
-    let e = ids[s];
+    var e = ids[s];
+    if (p.use_map != 0u) {
+        let sl = slot_map[e];
+        if (sl < 0) {
+            if (t == 0u && valid) {
+                y[s * p.rows + r] = 0.0;
+            }
+            return;
+        }
+        e = u32(sl);
+    }
     let base = e * p.expert_bytes + r * p.row_bytes;
     let xb = s * p.x_slot;
     var acc = 0.0;

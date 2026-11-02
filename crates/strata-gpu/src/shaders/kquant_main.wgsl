@@ -4,6 +4,12 @@
 // of the stack, against Q8_K activation block `ab` (global block index). Extra bindings a kind reads are declared there.
 // Workgroup: 256 threads, LANES per row (ROWS = 256 / LANES rows per workgroup). Dispatch (ceil(rows / ROWS), slots, 1).
 // Output y[slot * rows + row]. The Rust side mirrors LANES as `KQ_LANES` in kquant.rs.
+//
+// Residency (ADR 0018 slice 2, S08-R010..R012): with `use_map` set, w holds only this layer's resident experts,
+// compacted into slot order, and `slot_map` (binding 8: n_expert i32 entries indexed by expert id) gives the slot of a
+// routed id. A negative entry means the expert is not on the device: this workgroup writes y = 0 for that slot (the
+// combine then adds nothing) and `moe_skips.wgsl` reports the id to the host. The branch is uniform per workgroup (it
+// reads only wg.y and the map), so the workgroup barrier below stays uniform.
 
 const LANES: u32 = 32u;
 const ROWS: u32 = 256u / LANES;
@@ -22,7 +28,7 @@ struct Params {
     x_slot: u32,        // activation blocks per slot (per-slot activation), 0 for a shared activation
     expert_bytes: u32,  // rows * row_bytes
     use_ids: u32,       // 1: the slot's expert is ids[slot]; 0: expert 0 (dense)
-    _p0: u32,
+    use_map: u32,       // 1: ids[slot] is an expert id, translated through slot_map; 0: a stack index
     _p1: u32,
 }
 
@@ -32,6 +38,9 @@ struct Params {
 @group(0) @binding(3) var<storage, read> ids: array<u32>;
 @group(0) @binding(4) var<storage, read_write> y: array<f32>;
 @group(0) @binding(5) var<uniform> p: Params;
+// `n_expert` expert slots of this layer, `-1` = not resident (read only when p.use_map != 0; the no-map path binds one
+// dummy word). Binding 8 is free in every kind file (they use 6 and 7 for their tables).
+@group(0) @binding(8) var<storage, read> slot_map: array<i32>;
 
 var<workgroup> red: array<f32, 256>;
 
@@ -61,6 +70,16 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     var e = 0u;
     if (p.use_ids != 0u) {
         e = ids[s];
+    }
+    if (p.use_map != 0u) {
+        let sl = slot_map[e];
+        if (sl < 0) {
+            if (lane == 0u && valid) {
+                y[s * p.rows + r] = 0.0;
+            }
+            return;
+        }
+        e = u32(sl);
     }
     let base = e * p.expert_bytes + r * p.row_bytes;
     let xb = s * p.x_slot;

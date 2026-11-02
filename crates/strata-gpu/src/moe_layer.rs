@@ -2,10 +2,13 @@
 //! routed feed-forward of S19-R013..R017 (router, softmax and top-k on the device, grouped expert matvecs with indirect
 //! expert ids, SwiGLU with activation quantisation, weighted combine, and an optional shared expert). One token is one
 //! graph, one submission and one readback. The CPU reference is `strata_engine::moe` (tests/common/moe_ref.rs).
+//! With an [`ExpertResidency`] (ADR 0018 slice 2) the stacks hold only the resident experts and the matvecs translate a
+//! routed id through the slot map; a non-resident expert's contribution is `+0.0` and its id is reported per token.
 
 use strata_engine::linear::Matrix;
 
 use crate::attn::{AttnDevice, KvCache, bias_buffer, push_attention, push_attention_chunk};
+use crate::expert_residency::ExpertResidency;
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Timer};
 use crate::kquant::{ActKind, MoeKinds, WeightKind};
@@ -124,6 +127,13 @@ pub struct MoeLayerWeights<'a> {
     pub shared: Option<SharedWeights<'a>>,
 }
 
+/// Bytes of one `rows` x `cols` matrix of `kind`: the stride between the row groups of an expert stack. `cols` must be a
+/// whole number of blocks of the kind.
+fn group_bytes(rows: usize, cols: usize, kind: WeightKind, name: &str) -> Result<usize, GpuError> {
+    kind.check_cols(cols, name)?;
+    Ok(rows * (cols / kind.block()) * kind.block_bytes())
+}
+
 /// Checks `n` matrices of `rows` x `cols` of `kind` (raw GGUF bytes, consecutive, as an expert stack).
 pub(crate) fn check_kind(
     name: &str,
@@ -133,8 +143,7 @@ pub(crate) fn check_kind(
     n: usize,
     kind: WeightKind,
 ) -> Result<(), GpuError> {
-    kind.check_cols(cols, name)?;
-    let per = rows * (cols / kind.block()) * kind.block_bytes();
+    let per = group_bytes(rows, cols, kind, name)?;
     if data.len() != per * n {
         return Err(GpuError::Shape(format!(
             "{name}: {} bytes, want {} ({n} matrices of {rows} x {cols} {kind:?})",
@@ -145,6 +154,41 @@ pub(crate) fn check_kind(
     Matrix::new(&data[..per], kind.ggml(), rows, cols)
         .map(|_| ())
         .map_err(|e| GpuError::Shape(format!("{name}: {e}")))
+}
+
+/// The resident experts of one stack, compacted into slot order (ADR 0018 slice 2): slot `s` receives the `per` bytes of
+/// the expert whose map entry is `s`. The table's slots must be `0..layer_slots` with no gap, which the two
+/// [`ExpertResidency`] constructors guarantee; a gap is reported rather than read as another expert.
+fn compact_stack(
+    stack: &[u8],
+    per: usize,
+    residency: &ExpertResidency,
+    layer: usize,
+    n_expert: usize,
+) -> Result<Vec<u8>, GpuError> {
+    let slots = residency.layer_slots(layer);
+    let mut out = vec![0u8; slots * per];
+    let mut filled = vec![false; slots];
+    for expert in 0..n_expert {
+        let slot = residency.slot(layer, expert);
+        if slot < 0 {
+            continue;
+        }
+        let slot = slot as usize;
+        out[slot * per..(slot + 1) * per].copy_from_slice(&stack[expert * per..(expert + 1) * per]);
+        filled[slot] = true;
+    }
+    if let Some(missing) = filled.iter().position(|&f| !f) {
+        return Err(GpuError::Shape(format!(
+            "the residency table leaves slot {missing} of layer {layer} empty (slots must be dense from 0)"
+        )));
+    }
+    Ok(out)
+}
+
+/// `values` as the little-endian bytes of an `i32` storage buffer.
+fn i32_bytes(values: &[i32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
 fn check_weights(s: &MoeShape, w: &MoeLayerWeights) -> Result<(), GpuError> {
@@ -232,6 +276,9 @@ pub struct MoeLayerTrace {
     pub sg: Vec<f32>,
     /// Shared expert output `[n_embd]` (empty without a shared expert).
     pub sh_out: Vec<f32>,
+    /// The routed expert ids that were not resident on the device, in router slot order (ADR 0018 slice 2; empty
+    /// without a residency, and for a token whose routed experts are all resident). This is the per-token skip report.
+    pub skipped: Vec<u32>,
 }
 
 /// The shared expert's device buffers (S19-R017).
@@ -240,6 +287,17 @@ struct SharedDev {
     gate: wgpu::Buffer,
     up: wgpu::Buffer,
     down: wgpu::Buffer,
+}
+
+/// The residency state of one MoE layer (ADR 0018 slice 2): the layer's slice of the slot map and the per-token skip
+/// report.
+struct ResidencyDev {
+    /// `n_expert` i32 words: the layer's slice of [`ExpertResidency`], indexed by expert id, `-1` = not on the device.
+    map: wgpu::Buffer,
+    /// The per-token skip report: `1 + n_used` u32 words, `[count][ids...]` (`moe_skips.wgsl`'s layout).
+    skips: wgpu::Buffer,
+    /// The experts uploaded to this layer (the row groups of the three stacks).
+    slots: usize,
 }
 
 /// The device state of one MoE layer: weights, KV cache, the residual input and output, the expert ids and weights of
@@ -254,6 +312,8 @@ pub(crate) struct MoeDev {
     wup: wgpu::Buffer,
     wdown: wgpu::Buffer,
     shared: Option<SharedDev>,
+    /// The expert residency of this layer (ADR 0018 slice 2); `None` holds every expert, read by expert id.
+    residency: Option<ResidencyDev>,
     pub(crate) kinds: MoeKinds,
     /// Selected experts of the token, slot order (`n_used` u32).
     pub ids: wgpu::Buffer,
@@ -280,10 +340,78 @@ impl MoeDev {
         w: &MoeLayerWeights,
         x_in: wgpu::Buffer,
     ) -> Result<Self, GpuError> {
+        Self::build(gpu, shape, w, x_in, None)
+    }
+
+    /// As [`MoeDev::new`], but the layer holds only the experts resident in `residency` (ADR 0018 slice 2, S08-R012):
+    /// the three stacks are compacted into slot order and `residency`'s slice for `layer` is uploaded as the kernels'
+    /// slot map. `w` still holds the full `shape.n_expert` stacks. The per-token skip report is allocated too.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] as [`MoeDev::new`], for a table whose `n_expert`/layers do not cover this layer, or for a
+    /// table with a gap in a layer's slots.
+    pub fn new_with_residency(
+        gpu: &Gpu,
+        shape: MoeShape,
+        w: &MoeLayerWeights,
+        x_in: wgpu::Buffer,
+        residency: &ExpertResidency,
+        layer: usize,
+    ) -> Result<Self, GpuError> {
+        Self::build(gpu, shape, w, x_in, Some((residency, layer)))
+    }
+
+    fn build(
+        gpu: &Gpu,
+        shape: MoeShape,
+        w: &MoeLayerWeights,
+        x_in: wgpu::Buffer,
+        residency: Option<(&ExpertResidency, usize)>,
+    ) -> Result<Self, GpuError> {
         shape.validate()?;
         check_weights(&shape, w)?;
-        let stacks = [w.gate.len(), w.up.len(), w.down.len()];
-        for (name, bytes) in ["gate stack", "up stack", "down stack"].iter().zip(stacks) {
+        let l = shape.layer;
+        let (e, k, ne) = (l.n_embd, shape.n_used, shape.n_expert);
+        let kd = w.kinds;
+        if let Some((r, layer)) = residency {
+            if r.n_expert() != ne {
+                return Err(GpuError::Shape(format!(
+                    "the residency table spans {} experts per layer, the shape has {ne}",
+                    r.n_expert()
+                )));
+            }
+            if layer >= r.n_layers() {
+                return Err(GpuError::Shape(format!(
+                    "layer {layer} is outside the residency table's {} layers",
+                    r.n_layers()
+                )));
+            }
+        }
+        // The resident experts, compacted into slot order. Without a table the borrowed full stacks are uploaded as they
+        // are, bit for bit (the pre-residency path).
+        let (per_gate, per_up, per_down) = (
+            group_bytes(l.ffn, e, kd.gate, "gate stack")?,
+            group_bytes(l.ffn, e, kd.up, "up stack")?,
+            group_bytes(e, l.ffn, kd.down, "down stack")?,
+        );
+        let gathered = match residency {
+            None => None,
+            Some((r, layer)) => Some((
+                compact_stack(w.gate, per_gate, r, layer, ne)?,
+                compact_stack(w.up, per_up, r, layer, ne)?,
+                compact_stack(w.down, per_down, r, layer, ne)?,
+            )),
+        };
+        let slots = residency.map_or(ne, |(r, layer)| r.layer_slots(layer));
+        let (gate, up, down): (&[u8], &[u8], &[u8]) = match &gathered {
+            Some((g, u, d)) => (g, u, d),
+            None => (w.gate, w.up, w.down),
+        };
+        for (name, bytes) in [
+            ("gate stack", gate.len()),
+            ("up stack", up.len()),
+            ("down stack", down.len()),
+        ] {
             if bytes as u64 > gpu.max_storage_binding() {
                 return Err(GpuError::Shape(format!(
                     "{name} is {bytes} bytes, above the device's storage binding limit {}",
@@ -291,8 +419,6 @@ impl MoeDev {
                 )));
             }
         }
-        let l = shape.layer;
-        let (e, k) = (l.n_embd, shape.n_used);
         let usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
@@ -315,9 +441,9 @@ impl MoeDev {
             + w.v.len()
             + w.o.len()
             + w.router.len()
-            + w.gate.len()
-            + w.up.len()
-            + w.down.len()
+            + gate.len()
+            + up.len()
+            + down.len()
             + w.shared.map_or(0, |sh| {
                 sh.gate.len() + sh.up.len() + sh.down.len() + sh.gate_inp.len() * 4
             })) as u64
@@ -328,16 +454,25 @@ impl MoeDev {
             up: gpu.upload(sh.up),
             down: gpu.upload(sh.down),
         });
+        let residency = match residency {
+            None => None,
+            Some((r, layer)) => Some(ResidencyDev {
+                map: gpu.upload(&i32_bytes(r.layer_map(layer))),
+                skips: gpu.buffer(((1 + k) * 4) as u64, usage)?,
+                slots,
+            }),
+        };
         Ok(Self {
             shape,
             attn,
             cache: KvCache::new(gpu, &l)?,
             ffn_norm: gain(w.ffn_norm),
             router: gpu.upload(w.router),
-            wgate: gpu.upload(w.gate),
-            wup: gpu.upload(w.up),
-            wdown: gpu.upload(w.down),
+            wgate: gpu.upload(gate),
+            wup: gpu.upload(up),
+            wdown: gpu.upload(down),
             shared,
+            residency,
             kinds: w.kinds,
             ids: gpu.buffer((k * 4) as u64, usage)?,
             wts: gpu.buffer((k * 4) as u64, usage)?,
@@ -380,6 +515,11 @@ impl MoeDev {
         g.push(ops.route(
             &sc.logits, &sc.probs, &self.ids, &self.wts, ne as u32, k as u32, s.norm,
         ));
+        if let Some(r) = &self.residency {
+            // The per-token report of routed experts that are not on the device (ADR 0018 slice 2; slice 3 reads it
+            // and merges the CPU contributions).
+            g.push(ops.expert_skips(&self.ids, &r.map, &r.skips, k as u32, ne as u32));
+        }
         let dims_gu = ExpertDims {
             rows: f as u32,
             cols: e as u32,
@@ -388,16 +528,8 @@ impl MoeDev {
         };
         let (qa_g, da_g) = sc.quant(Input::H2, kd.gate.act());
         let (qa_u, da_u) = sc.quant(Input::H2, kd.up.act());
-        g.push(ops.expert_matvec_kind(
-            kd.gate,
-            &self.wgate,
-            qa_g,
-            da_g,
-            &self.ids,
-            &sc.gate,
-            dims_gu,
-        ));
-        g.push(ops.expert_matvec_kind(kd.up, &self.wup, qa_u, da_u, &self.ids, &sc.up, dims_gu));
+        self.push_expert(ops, g, kd.gate, &self.wgate, qa_g, da_g, &sc.gate, dims_gu);
+        self.push_expert(ops, g, kd.up, &self.wup, qa_u, da_u, &sc.up, dims_gu);
         // The SwiGLU writes the activation and quantises it in the down kind's activation type (S19-R016, S19-R028).
         let (qa_act, da_act) = sc.quant(Input::Act, kd.down.act());
         match kd.down.act() {
@@ -414,12 +546,13 @@ impl MoeDev {
                 (k * f) as u32,
             )),
         }
-        g.push(ops.expert_matvec_kind(
+        self.push_expert(
+            ops,
+            g,
             kd.down,
             &self.wdown,
             qa_act,
             da_act,
-            &self.ids,
             &sc.ffn_o,
             ExpertDims {
                 rows: e as u32,
@@ -427,7 +560,7 @@ impl MoeDev {
                 slots: k as u32,
                 per_slot: true,
             },
-        ));
+        );
         if let Some(sh) = &self.shared {
             let m = s.shared_ffn;
             g.push(ops.matvec_f32(&sh.gate_inp, &sc.h2, &sc.sg, 1, e as u32));
@@ -457,6 +590,27 @@ impl MoeDev {
         ));
     }
 
+    /// Appends one grouped expert matvec: through this layer's residency map when it has one (ADR 0018 slice 2), else
+    /// with the routed ids as stack indices, the pre-residency path.
+    #[allow(clippy::too_many_arguments)]
+    fn push_expert(
+        &self,
+        ops: &Ops,
+        g: &mut Graph,
+        kind: WeightKind,
+        w: &wgpu::Buffer,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        dims: ExpertDims,
+    ) {
+        let step = match &self.residency {
+            None => ops.expert_matvec_kind(kind, w, qa, da, &self.ids, y, dims),
+            Some(r) => ops.expert_matvec_kind_slots(kind, w, qa, da, &self.ids, y, dims, &r.map),
+        };
+        g.push(step);
+    }
+
     /// Appends this layer's chunk dispatches (S19-R108) for `t` tokens at `run.pos0`: the attention half, then the MoE
     /// block with the router, the expert matvecs (bucketed over the chunk's `t * n_used` assignments, S19-R107), the
     /// SwiGLU, the shared expert and the combine. `x_in` and `x_out` are the chunk's `[t][n_embd]` residuals; the
@@ -465,7 +619,8 @@ impl MoeDev {
     ///
     /// # Errors
     /// [`GpuError::Shape`] from the tiled matvecs when `t` is outside `1..=KQ_MAX_T`; the allocation errors of the
-    /// routing buffers.
+    /// routing buffers; [`GpuError::Unsupported`] when this layer has a residency (the chunked expert kernels do not read
+    /// the slot map yet, ADR 0018 slice 2).
     #[allow(clippy::too_many_arguments)]
     pub fn push_chunk(
         &self,
@@ -477,6 +632,13 @@ impl MoeDev {
         run: &wgpu::Buffer,
         t: usize,
     ) -> Result<(), GpuError> {
+        if self.residency.is_some() {
+            return Err(GpuError::Unsupported(
+                "a partially resident MoE layer has no chunked prefill path yet (ADR 0018 slice 2 builds the per-token \
+                 path; the tiled expert kernels do not read the slot map)"
+                    .into(),
+            ));
+        }
         let s = &self.shape;
         let l = &s.layer;
         let (e, f, k, ne) = (l.n_embd, l.ffn, s.n_used, s.n_expert);
@@ -670,26 +832,57 @@ impl MoeLayer {
     /// [`GpuError::Shape`] for a shape or weight that does not fit, including an expert stack larger than the device's
     /// storage binding limit; the errors of the allocations and of wgpu's validation (S19-R036).
     pub fn new(ops: &Ops, shape: MoeShape, w: &MoeLayerWeights) -> Result<Self, GpuError> {
+        ops.gpu()
+            .scoped("MoeLayer::new", || Self::build(ops, shape, w, None))
+    }
+
+    /// As [`MoeLayer::new`], but holds only the experts of `layer` that `residency` marks resident (ADR 0018 slice 2,
+    /// S08-R010/R012): the expert stacks are compacted into slot order, the layer's slice of the slot map is uploaded,
+    /// and a routed expert that is not resident contributes nothing to the output and is reported by
+    /// [`MoeLayer::skipped_experts`]. `w` still holds the full `shape.n_expert` stacks. This is the per-token path;
+    /// the crate-internal chunked-prefill path refuses a residency (slice 4 wires the engine and its chunked prefill).
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] as [`MoeLayer::new`], and for a table whose `n_expert` or layers do not cover this layer.
+    pub fn new_with_residency(
+        ops: &Ops,
+        shape: MoeShape,
+        w: &MoeLayerWeights,
+        residency: &ExpertResidency,
+        layer: usize,
+    ) -> Result<Self, GpuError> {
+        ops.gpu().scoped("MoeLayer::new_with_residency", || {
+            Self::build(ops, shape, w, Some((residency, layer)))
+        })
+    }
+
+    fn build(
+        ops: &Ops,
+        shape: MoeShape,
+        w: &MoeLayerWeights,
+        residency: Option<(&ExpertResidency, usize)>,
+    ) -> Result<Self, GpuError> {
         let gpu = ops.gpu();
-        gpu.scoped("MoeLayer::new", || {
-            let usage = wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST;
-            let x_in = gpu.buffer((shape.layer.n_embd * 4) as u64, usage)?;
-            let dev = MoeDev::new(gpu, shape, w, x_in)?;
-            let scratch = Scratch::new(gpu, shape.scratch_dims())?;
-            let mut graph = Graph::new();
-            dev.push(ops, &mut graph, &scratch);
-            let staging = gpu.staging((shape.layer.n_embd * 4) as u64);
-            Ok(Self {
-                dev,
-                scratch,
-                graph,
-                timer: Timer::new(gpu),
-                staging,
-                pos: 0,
-                last_timed: None,
-            })
+        let usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST;
+        let x_in = gpu.buffer((shape.layer.n_embd * 4) as u64, usage)?;
+        let dev = match residency {
+            None => MoeDev::new(gpu, shape, w, x_in)?,
+            Some((r, layer)) => MoeDev::new_with_residency(gpu, shape, w, x_in, r, layer)?,
+        };
+        let scratch = Scratch::new(gpu, shape.scratch_dims())?;
+        let mut graph = Graph::new();
+        dev.push(ops, &mut graph, &scratch);
+        let staging = gpu.staging((shape.layer.n_embd * 4) as u64);
+        Ok(Self {
+            dev,
+            scratch,
+            graph,
+            timer: Timer::new(gpu),
+            staging,
+            pos: 0,
+            last_timed: None,
         })
     }
 
@@ -711,10 +904,45 @@ impl MoeLayer {
         self.graph.len()
     }
 
-    /// Bytes of device weights this layer holds (raw GGUF bytes and f32 gains as uploaded, padding excluded).
+    /// Bytes of device weights this layer holds (raw GGUF bytes and f32 gains as uploaded, padding excluded). With a
+    /// residency this counts the uploaded resident expert stacks only (ADR 0018 slice 2).
     #[must_use]
     pub fn weight_bytes(&self) -> usize {
         self.dev.weight_bytes as usize
+    }
+
+    /// Experts of this layer held on the device: `n_expert` without a residency, the residency table's slot count
+    /// otherwise (ADR 0018 slice 2).
+    #[must_use]
+    pub fn resident_experts(&self) -> usize {
+        self.dev
+            .residency
+            .as_ref()
+            .map_or(self.dev.shape.n_expert, |r| r.slots)
+    }
+
+    /// The expert ids the last token routed to that are not on this device layer, in router slot order (ADR 0018 slice
+    /// 2). Empty without a residency, and for a token whose routed experts are all resident. A non-resident expert the
+    /// token routed contributes zero to the output. The report is written by the same submission as
+    /// [`MoeLayer::forward`]'s output, so this can be called right after it; the call itself is one extra submission
+    /// (the report buffer's readback).
+    ///
+    /// # Errors
+    /// As [`Gpu::download`].
+    pub fn skipped_experts(&self, gpu: &Gpu) -> Result<Vec<u32>, GpuError> {
+        let Some(r) = &self.dev.residency else {
+            return Ok(Vec::new());
+        };
+        let k = self.dev.shape.n_used;
+        let words: Vec<u32> = gpu
+            .download(&r.skips, ((1 + k) * 4) as u64)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let count = (words[0] as usize).min(k);
+        Ok(words[1..1 + count].to_vec())
     }
 
     /// Bytes of device KV cache this layer holds (both sides, f32, full capacity).
@@ -824,6 +1052,7 @@ impl MoeLayer {
             down: d(&t.ffn_o, k * e)?,
             sg: if has_sh { d(&t.sg, 1)? } else { Vec::new() },
             sh_out: if has_sh { d(&t.sh_out, e)? } else { Vec::new() },
+            skipped: self.skipped_experts(gpu)?,
         })
     }
 
