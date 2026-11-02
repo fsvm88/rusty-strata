@@ -130,18 +130,25 @@ fn a_resident_window_is_bit_identical_to_the_full_cache() {
     for (i, &t) in tokens.iter().enumerate() {
         let a = full.forward_token(&gpu, t).expect("full token");
         let b = windowed.forward_token(&gpu, t).expect("windowed token");
+        // the window's host history is exactly the full cache, cell by cell
+        for layer in 0..specs.len() {
+            let (ka, va) = full.kv_host(&gpu, layer, i + 1).expect("full kv");
+            let (kb, vb) = windowed.kv_host(&gpu, layer, i + 1).expect("window kv");
+            for (name, a, b) in [("K", &ka, &kb), ("V", &va, &vb)] {
+                for (at, (x, y)) in a.iter().zip(b).enumerate() {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "token {i}, layer {layer}, {name} value {at}"
+                    );
+                }
+            }
+        }
         assert_eq!(a.token, b.token, "token {i}: the greedy token");
         assert_eq!(a.logit.to_bits(), b.logit.to_bits(), "token {i}: the logit");
         let la = full.logits_host(&gpu).expect("full logits");
         let lb = windowed.logits_host(&gpu).expect("window logits");
         assert_eq!(bits(&la), bits(&lb), "token {i}: the full logits");
-        // the window's history and ring reconstruct exactly the full cache, cell by cell
-        for layer in 0..specs.len() {
-            let (ka, va) = full.kv_host(&gpu, layer, i + 1).expect("full kv");
-            let (kb, vb) = windowed.kv_host(&gpu, layer, i + 1).expect("window kv");
-            assert_eq!(bits(&ka), bits(&kb), "token {i}, layer {layer}: K cells");
-            assert_eq!(bits(&va), bits(&vb), "token {i}, layer {layer}: V cells");
-        }
     }
     println!(
         "window {WINDOW} of {MAX_CTX}: {TOKENS} tokens bit-identical, device KV {} vs {} bytes, host history {} bytes",
@@ -319,4 +326,63 @@ fn a_windowed_rollback_matches_a_fresh_sequence() {
         "window rollback: 9 -> 5 + {} suffix tokens bit-identical",
         suffix.len()
     );
+}
+
+// covers S07-R005
+/// The streamed attention stages (score blocks, softmax, value blocks, scale) against `Ops::attention` on the same q/k/v:
+/// bit for bit, over several cells and a block boundary.
+#[test]
+fn the_streamed_attention_ops_match_the_full_kernel_bit_for_bit() {
+    let Some(gpu) = gpu_or_skip("the_streamed_attention_ops_match_the_full_kernel_bit_for_bit")
+    else {
+        return;
+    };
+    let ops = Ops::new(&gpu);
+    let mut rng = Rng::new(0x5D_0F_0A);
+    let (nh, nkv, hd, mc) = (2usize, 1usize, 8usize, 16usize);
+    let dims = strata_gpu::AttnDims {
+        n_head: nh as u32,
+        n_kv: nkv as u32,
+        hd: hd as u32,
+        max_ctx: mc as u32,
+    };
+    let n = 7usize;
+    let q: Vec<f32> = (0..nh * hd).map(|_| rng.unit()).collect();
+    let k: Vec<f32> = (0..n * nkv * hd).map(|_| rng.unit()).collect();
+    let v: Vec<f32> = (0..n * nkv * hd).map(|_| rng.unit()).collect();
+    let want = ops
+        .attention_host(&q, &k, &v, dims, n)
+        .expect("full kernel");
+    let qb = ops.buf_f32(&q);
+    let scb = ops.buf_zero((nh * mc * 4) as u64);
+    let accb = ops.buf_zero((nh * hd * 4) as u64);
+    let invb = ops.buf_zero((nh * 4) as u64);
+    let outb = ops.buf_zero((nh * hd * 4) as u64);
+    let scale = 1.0 / (hd as f32).sqrt();
+    let slots = 3usize;
+    // scores
+    for j0 in (0..n).step_by(slots) {
+        let block = (n - j0).min(slots);
+        let kb = ops.buf_f32(&k[j0 * nkv * hd..(j0 + block) * nkv * hd]);
+        let mut g = strata_gpu::Graph::new();
+        g.push(ops.kv_score_block(&qb, &kb, &scb, dims, scale, j0 as u32, block as u32));
+        g.execute(&gpu, None).expect("score");
+    }
+    let mut g = strata_gpu::Graph::new();
+    g.push(ops.kv_softmax(&scb, &invb, dims, n as u32));
+    g.execute(&gpu, None).expect("softmax");
+    // values
+    for j0 in (0..n).step_by(slots) {
+        let block = (n - j0).min(slots);
+        let vb = ops.buf_f32(&v[j0 * nkv * hd..(j0 + block) * nkv * hd]);
+        let mut g = strata_gpu::Graph::new();
+        g.push(ops.kv_value_block(&scb, &vb, &accb, dims, j0 as u32, block as u32));
+        g.execute(&gpu, None).expect("values");
+    }
+    let mut g = strata_gpu::Graph::new();
+    g.push(ops.kv_scale(&accb, &invb, &outb, dims));
+    g.execute(&gpu, None).expect("scale");
+    let got = gpu.download_f32(&outb, nh * hd).expect("read");
+    assert_eq!(bits(&got), bits(&want), "streamed vs full attention");
+    println!("streamed attention: {n} cells, {nh} heads, blocks of {slots}: bit-identical");
 }

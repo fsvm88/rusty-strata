@@ -1547,7 +1547,7 @@ impl<'a> HybridEngine<'a> {
                 self.n
             ))));
         }
-        if let Some(d) = self.device.as_ref().and_then(DeviceStacks::single) {
+        if let Some(d) = self.device.as_mut().and_then(DeviceStacks::single_mut) {
             for (l, layer) in state.layers.iter().enumerate().take(self.k) {
                 let LayerState::Attn(c) = layer else {
                     return Err(EngineError::Gpu(GpuError::Unsupported(format!(

@@ -6,7 +6,7 @@
 use crate::attn::KvCache;
 use crate::expert_residency::ExpertResidency;
 use crate::gpu::{Gpu, GpuError, f32_bytes};
-use crate::graph::{Copy, Graph, Timer};
+use crate::graph::{Copy, Graph, Step, Timer};
 use crate::kquant::{ActKind, KQ_MAX_T, WeightKind};
 use crate::layer::{DenseDev, LayerShape, LayerWeights, check_len, check_matrix, write_token};
 use crate::moe_layer::{MoeDev, MoeLayerWeights, MoeShape};
@@ -261,6 +261,29 @@ impl Dev {
         }
     }
 
+    fn cache_mut(&mut self) -> &mut KvCache {
+        match self {
+            Self::Dense(d) => &mut d.cache,
+            Self::Moe(d) => &mut d.cache,
+        }
+    }
+
+    /// The windowed `pre` graph of this layer (S07-R005).
+    fn push_windowed_pre(&self, ops: &Ops, g: &mut Graph, sc: &Scratch) {
+        match self {
+            Self::Dense(d) => d.push_windowed_pre(ops, g, sc),
+            Self::Moe(d) => d.push_windowed_pre(ops, g, sc),
+        }
+    }
+
+    /// The windowed `post` graph of this layer (S07-R005).
+    fn push_windowed_post(&self, ops: &Ops, g: &mut Graph, sc: &Scratch) {
+        match self {
+            Self::Dense(d) => d.push_windowed_post(ops, g, sc),
+            Self::Moe(d) => d.push_windowed_post(ops, g, sc),
+        }
+    }
+
     fn weight_bytes(&self) -> u64 {
         match self {
             Self::Dense(d) => d.weight_bytes,
@@ -318,8 +341,12 @@ pub struct Stack {
     embed: Option<EmbedDev>,
     /// The chunk (tiled prefill) graph of S19-R108, built by [`Stack::build_chunk`].
     chunk: Option<Chunk>,
-    /// A position rollback whose ring slots have not been rebuilt yet (S07-R005): `(old_pos, new_pos)`.
+    /// A pending position rollback (S07-R005): `(old_pos, new_pos)`; a windowed stack truncates its host history.
     rollback: Option<(usize, usize)>,
+    /// The residency window's per-layer `(pre, post)` graphs (S07-R005); empty without a window.
+    windowed: Vec<(Graph, Graph)>,
+    /// The streamed-attention pipelines, cloned for the windowed path.
+    stream: Option<crate::ops::StreamPipelines>,
 }
 
 impl Stack {
@@ -648,7 +675,6 @@ impl Stack {
                     }
                     let table = gpu.upload(em.table);
                     let tok = gpu.buffer(4, usage)?;
-                    g.push(ops.gather(&table, em.kind, &tok, &x_in, e as u32));
                     Some(EmbedDev {
                         table,
                         kind: em.kind,
@@ -702,6 +728,32 @@ impl Stack {
                 }
                 None => None,
             };
+            let windowed = kv_window.is_some();
+            if windowed && trace {
+                return Err(GpuError::Unsupported(
+                    "a KV residency window has no per-token trace (S07-R005)".into(),
+                ));
+            }
+            let mut windowed_graphs: Vec<(Graph, Graph)> = Vec::new();
+            if windowed {
+                for (i, (dev, _, _)) in devs.iter().enumerate() {
+                    let mut pre = Graph::new();
+                    if i == 0 && let Some(em) = &embed_dev {
+                        pre.push(ops.gather(&em.table, em.kind, &em.tok, &x_in, e as u32));
+                    }
+                    dev.push_windowed_pre(ops, &mut pre, &scratch);
+                    let mut post = Graph::new();
+                    dev.push_windowed_post(ops, &mut post, &scratch);
+                    windowed_graphs.push((pre, post));
+                }
+            } else {
+                if let Some(em) = &embed_dev {
+                    g.push(ops.gather(&em.table, em.kind, &em.tok, &x_in, e as u32));
+                }
+                for (dev, _, _) in &devs {
+                    dev.push(ops, &mut g, &scratch);
+                }
+            }
             let route_words: Vec<usize> = devs.iter().map(|d| d.2).collect();
             // the readback words: the token, its logit and the ids (with a head), or the residual and the ids (S19-R062)
             let head_words = if head.is_some() { 2 } else { e };
@@ -712,7 +764,6 @@ impl Stack {
 
             let mut traces = Vec::new();
             for (dev, shape, _) in &devs {
-                dev.push(ops, &mut g, &scratch);
                 if trace {
                     let (qdim, f) = (shape.n_head * shape.head_dim, shape.ffn);
                     let k_ffn = match dev {
@@ -789,10 +840,15 @@ impl Stack {
             let last = devs.last().map(|d| d.0.x_out().clone()).unwrap_or_else(|| x_in.clone());
             let mut tail = Vec::new();
             if let Some((h, head_norm, head_w, logits)) = &head_parts {
-                g.push(ops.rmsnorm(&last, head_norm, &scratch.h2, e as u32, 1, h.eps));
-                scratch.quantise(ops, &mut g, Input::Head, &[h.kind.act()], &scratch.h2, e);
+                let hg: &mut Graph = if windowed {
+                    &mut windowed_graphs.last_mut().expect("a windowed stack has layers").1
+                } else {
+                    &mut g
+                };
+                hg.push(ops.rmsnorm(&last, head_norm, &scratch.h2, e as u32, 1, h.eps));
+                scratch.quantise(ops, hg, Input::Head, &[h.kind.act()], &scratch.h2, e);
                 let (qa, da) = scratch.quant(Input::Head, h.kind.act());
-                g.push(ops.matvec_kind(
+                hg.push(ops.matvec_kind(
                     h.kind,
                     head_w,
                     qa,
@@ -801,7 +857,7 @@ impl Stack {
                     h.vocab as u32,
                     e as u32,
                 ));
-                g.push(ops.argmax(logits, &out, h.vocab as u32));
+                hg.push(ops.argmax(logits, &out, h.vocab as u32));
             } else {
                 // a prefix stack: the residual of its last layer is the first words of the readback (S19-R062)
                 tail.push(Copy::new(&last, 0, &out, 0, (e * 4) as u64));
@@ -845,6 +901,8 @@ impl Stack {
                 embed: embed_dev,
                 chunk: None,
                 rollback: None,
+                windowed: windowed_graphs,
+                stream: kv_window.map(|_| ops.stream_pipelines()),
             })
         })
     }
@@ -1281,6 +1339,25 @@ impl Stack {
         tokens: &[u32],
         out: Option<&wgpu::Buffer>,
     ) -> Result<(), GpuError> {
+        if !self.windowed.is_empty() {
+            // the windowed path is per token (the block stream): run each token's graphs and, for a prefix stack, copy
+            // its residual into the caller's staging buffer (chunk-relative offsets)
+            let e = self.n_embd;
+            for (i, &t) in tokens.iter().enumerate() {
+                if let Some(em) = &self.embed {
+                    gpu.write(&em.tok, &t.to_le_bytes());
+                }
+                let words = self.run_words(gpu)?;
+                if let Some(staging) = out {
+                    let mut bytes = Vec::with_capacity(e * 4);
+                    for w in &words[..e] {
+                        bytes.extend_from_slice(&w.to_le_bytes());
+                    }
+                    gpu.write_at(staging, (i * e * 4) as u64, &bytes);
+                }
+            }
+            return Ok(());
+        }
         let e = self.n_embd;
         let mut done = 0usize;
         while done < tokens.len() {
@@ -1399,11 +1476,13 @@ impl Stack {
         Ok(())
     }
 
-    /// Rebuilds the ring slots a position rollback invalidated (S07-R005), before the next token is written.
+    /// Applies a recorded position rollback before the next token (S07-R005): a windowed cache drops its host history
+    /// past the new position; the ring slots are never read for old cells (the host history is the source).
     fn apply_rollback(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
-        if let Some((old, new)) = self.rollback.take() {
-            for (d, _, _) in &self.layers {
-                d.cache().rebuild_window(gpu, old, new)?;
+        let _ = gpu;
+        if let Some((_old, new)) = self.rollback.take() {
+            for (d, _, _) in &mut self.layers {
+                d.cache_mut().truncate_history(new);
             }
         }
         Ok(())
@@ -1424,6 +1503,12 @@ impl Stack {
     /// `0..n_cells`, S19-R007), so the caches need no clearing.
     pub fn reset(&mut self) {
         self.pos = 0;
+        // a windowed cache's host history must start over too (the ring is written per token and never read for old
+        // cells, S07-R005)
+        for (d, _, _) in &mut self.layers {
+            d.cache_mut().truncate_history(0);
+        }
+        self.rollback = None;
     }
 
     /// Rolls the sequence back to `n` tokens (S19-R101): the position returns to `n`, so attention reads cells
@@ -1470,17 +1555,18 @@ impl Stack {
     /// # Errors
     /// [`GpuError::Shape`] for a layer index out of range, or a length that does not fit the layer.
     pub fn kv_upload(
-        &self,
+        &mut self,
         gpu: &Gpu,
         layer: usize,
         cells: usize,
         k: &[f32],
         v: &[f32],
     ) -> Result<(), GpuError> {
+        let len = self.layers.len();
         let (dev, s, _) = self
             .layers
-            .get(layer)
-            .ok_or_else(|| GpuError::Shape(format!("layer {layer} of {}", self.layers.len())))?;
+            .get_mut(layer)
+            .ok_or_else(|| GpuError::Shape(format!("layer {layer} of {len}")))?;
         let row = s.n_kv_head * s.head_dim;
         let n = cells * row;
         if k.len() != n || v.len() != n {
@@ -1493,31 +1579,14 @@ impl Stack {
         if n == 0 {
             return Ok(());
         }
-        let c = dev.cache();
+        let c = dev.cache_mut();
         if !c.windowed() {
             gpu.write(&c.kc, &f32_bytes(k));
             gpu.write(&c.vc, &f32_bytes(v));
             return Ok(());
         }
-        // the history takes every cell at its absolute index (only the cells below the window start are ever read); the
-        // window takes a ring of the last `slots` cells, slot `cell % slots`
-        let (hk, hv) = (
-            c.history_k().expect("windowed has a K history"),
-            c.history_v().expect("windowed has a V history"),
-        );
-        gpu.write(hk, &f32_bytes(k));
-        gpu.write(hv, &f32_bytes(v));
-        let ws = cells.saturating_sub(c.slots());
-        let slots = c.slots();
-        let mut kb = vec![0f32; slots * row];
-        let mut vb = vec![0f32; slots * row];
-        for cell in ws..cells {
-            let slot = cell % slots;
-            kb[slot * row..(slot + 1) * row].copy_from_slice(&k[cell * row..(cell + 1) * row]);
-            vb[slot * row..(slot + 1) * row].copy_from_slice(&v[cell * row..(cell + 1) * row]);
-        }
-        gpu.write(&c.kc, &f32_bytes(&kb));
-        gpu.write(&c.vc, &f32_bytes(&vb));
+        // the full history is the host Vec; the ring is only where the next token's own K/V is computed (and read back)
+        c.set_history(k, v, cells);
         Ok(())
     }
 
@@ -1557,7 +1626,28 @@ impl Stack {
             rope,
             self.layers.first().map_or(1, |(d, _, _)| d.cache().slots()),
         );
-        self.graph.execute_copies(gpu, &self.tail)?;
+        if self.windowed.is_empty() {
+            self.graph.execute_copies(gpu, &self.tail)?;
+        } else {
+            // the residency window (S07-R005): one pre graph per layer, the streamed attention, one post graph per
+            // layer; the layer graphs are taken out so the caches can be mutated in between, and put back at the end
+            let graphs = std::mem::take(&mut self.windowed);
+            let stream = self.stream.clone().ok_or_else(|| {
+                GpuError::Unsupported("windowed stack without stream pipelines".into())
+            })?;
+            let res = (|| -> Result<(), GpuError> {
+                for (i, (pre, post)) in graphs.iter().enumerate() {
+                    pre.execute(gpu, None)?;
+                    self.stream_layer(gpu, i, &stream)?;
+                    post.execute(gpu, None)?;
+                }
+                Ok(())
+            })();
+            self.windowed = graphs;
+            res?;
+            // the readback copies (argmax/logits/residual, the MoE ids) run after the last layer
+            self.graph.execute_copies(gpu, &self.tail)?;
+        }
         let raw = gpu.map_read(&self.staging, self.out_bytes)?;
         let words: Vec<u32> = raw
             .as_chunks::<4>()
@@ -1567,6 +1657,119 @@ impl Stack {
             .collect();
         self.pos += 1;
         Ok(words)
+    }
+
+    /// The residency window's streamed attention for layer `i` (S07-R005): the token's new K/V cell is read back into
+    /// the host history, then the history is uploaded in `slots`-cell blocks and scored; the softmax over all cells; then
+    /// the value blocks (in increasing cell order) into the persistent accumulator; then the scale into `sc.att`.
+    fn stream_layer(
+        &mut self,
+        gpu: &Gpu,
+        i: usize,
+        stream: &crate::ops::StreamPipelines,
+    ) -> Result<(), GpuError> {
+        let n = self.pos + 1;
+        let Some((dev, shape, _)) = self.layers.get_mut(i) else {
+            return Err(GpuError::Shape(format!(
+                "layer {i} of {}",
+                self.layers.len()
+            )));
+        };
+        let (nh, nkv, hd, mc) = (shape.n_head, shape.n_kv_head, shape.head_dim, shape.max_ctx);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let cache = dev.cache_mut();
+        cache.record_cell(gpu, self.pos)?;
+        let row = cache.row();
+        let slots = cache.slots();
+        let (Some(sk), Some(sv), Some(acc), Some(inv)) =
+            (&cache.sk, &cache.sv, &cache.acc, &cache.inv)
+        else {
+            return Err(GpuError::Unsupported(
+                "the streamed attention needs a windowed cache (S07-R005)".into(),
+            ));
+        };
+        let hist_k = cache.history_k();
+        let hist_v = cache.history_v();
+        // scores, one block per submission (the upload must precede its kernel)
+        let mut j0 = 0usize;
+        while j0 < n {
+            let block = (n - j0).min(slots);
+            gpu.write(sk, &f32_bytes(&hist_k[j0 * row..(j0 + block) * row]));
+            let p = gpu.uniform(&[
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                mc as u32,
+                scale.to_bits(),
+                j0 as u32,
+                block as u32,
+                0,
+            ]);
+            let step = Step::new(
+                gpu,
+                &stream.score,
+                &[
+                    (0, &self.scratch.q_rot),
+                    (1, sk),
+                    (2, &self.scratch.sc),
+                    (3, &p),
+                ],
+                [nh as u32, 1, 1],
+            );
+            let mut g = Graph::new();
+            g.push(step);
+            g.execute(gpu, None)?;
+            j0 += block;
+        }
+        // the softmax over every cell
+        let p = gpu.uniform(&[nh as u32, mc as u32, n as u32, 0]);
+        let step = Step::new(
+            gpu,
+            &stream.softmax,
+            &[(0, &self.scratch.sc), (1, inv), (2, &p)],
+            [nh as u32, 1, 1],
+        );
+        let mut g = Graph::new();
+        g.push(step);
+        g.execute(gpu, None)?;
+        // the value sum, block by block in increasing cell order (the first block starts the accumulator)
+        let mut j0 = 0usize;
+        while j0 < n {
+            let block = (n - j0).min(slots);
+            gpu.write(sv, &f32_bytes(&hist_v[j0 * row..(j0 + block) * row]));
+            let p = gpu.uniform(&[
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                mc as u32,
+                j0 as u32,
+                block as u32,
+                0,
+                0,
+            ]);
+            let step = Step::new(
+                gpu,
+                &stream.value,
+                &[(0, &self.scratch.sc), (1, sv), (2, acc), (3, &p)],
+                [nh as u32, 1, 1],
+            );
+            let mut g = Graph::new();
+            g.push(step);
+            g.execute(gpu, None)?;
+            j0 += block;
+        }
+        // out = acc * inv (a fresh graph: the softmax's graph must not run again)
+        let p = gpu.uniform(&[nh as u32, hd as u32, 0, 0]);
+        let step = Step::new(
+            gpu,
+            &stream.scale,
+            &[(0, acc), (1, inv), (2, &self.scratch.att), (3, &p)],
+            [nh as u32, 1, 1],
+        );
+        let mut g = Graph::new();
+        g.push(step);
+        g.execute(gpu, None)?;
+        Ok(())
     }
 
     fn run(&mut self, gpu: &Gpu) -> Result<TokenOut, GpuError> {
@@ -1766,27 +1969,14 @@ impl Stack {
             let n = cells * row;
             return Ok((gpu.download_f32(&c.kc, n)?, gpu.download_f32(&c.vc, n)?));
         }
-        // cells below the window start are in the host history at their absolute index; the rest are in the ring
-        let ws = cells.saturating_sub(c.slots());
-        let slots = c.slots();
-        let hist = ws * row;
-        let mut kk = if hist > 0 {
-            gpu.download_f32(c.history_k().expect("windowed has a K history"), hist)?
-        } else {
-            Vec::new()
-        };
-        let mut vv = if hist > 0 {
-            gpu.download_f32(c.history_v().expect("windowed has a V history"), hist)?
-        } else {
-            Vec::new()
-        };
-        let ring_k = gpu.download_f32(&c.kc, slots * row)?;
-        let ring_v = gpu.download_f32(&c.vc, slots * row)?;
-        for cell in ws..cells {
-            let slot = cell % slots;
-            kk.extend_from_slice(&ring_k[slot * row..(slot + 1) * row]);
-            vv.extend_from_slice(&ring_v[slot * row..(slot + 1) * row]);
+        // the host Vec is the authoritative history
+        let n = cells * row;
+        if n > c.history_k().len() {
+            return Err(GpuError::Shape(format!(
+                "layer {layer} has {} cells, not {cells}",
+                c.cells()
+            )));
         }
-        Ok((kk, vv))
+        Ok((c.history_k()[..n].to_vec(), c.history_v()[..n].to_vec()))
     }
 }

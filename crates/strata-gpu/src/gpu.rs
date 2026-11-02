@@ -407,6 +407,44 @@ impl Gpu {
         self.scoped("buffer", || Ok(self.make_buffer(bytes, usage)))
     }
 
+    /// Copies `bytes` bytes from `src` at `offset` into a fresh mappable buffer, waits and returns them; and the f32
+    /// form. `bytes` must be a multiple of 4. (A whole-buffer [`Gpu::download`] is the offset-0 case.)
+    ///
+    /// # Errors
+    /// [`GpuError::Map`], [`GpuError::DeviceLost`], or a size error.
+    pub fn download_at(
+        &self,
+        src: &wgpu::Buffer,
+        offset: u64,
+        bytes: u64,
+    ) -> Result<Vec<u8>, GpuError> {
+        self.check()?;
+        let staging = self.staging(bytes);
+        let mut enc = self.encoder();
+        enc.copy_buffer_to_buffer(src, offset, &staging, 0, bytes);
+        self.submit(enc);
+        self.map_read(&staging, bytes)
+    }
+
+    /// [`Gpu::download_at`] as f32 values.
+    ///
+    /// # Errors
+    /// As [`Gpu::download_at`].
+    pub fn download_f32_at(
+        &self,
+        src: &wgpu::Buffer,
+        offset: u64,
+        bytes: u64,
+    ) -> Result<Vec<f32>, GpuError> {
+        Ok(self
+            .download_at(src, offset, bytes)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect())
+    }
+
     /// Copies `bytes` bytes of `src` into a fresh mappable buffer, waits for the copy and returns the data.
     /// `bytes` must be a multiple of 4.
     ///
@@ -569,40 +607,14 @@ impl Gpu {
         )
     }
 
-    /// A storage buffer whose backing memory is host-visible (S07-R005): `mapped_at_creation` makes the backend pick a
-    /// mappable, system-RAM allocation, while the buffer keeps `STORAGE` so the shaders can read it. The caller unmaps it
-    /// here; later uploads go through `write`/`write_at` (`COPY_DST`).
-    ///
-    /// # Errors
-    /// [`GpuError::BufferTooBig`] over the storage binding limit.
-    pub(crate) fn buffer_host_storage(
-        &self,
-        bytes: u64,
-        usage: wgpu::BufferUsages,
-    ) -> Result<wgpu::Buffer, GpuError> {
-        self.check()?;
-        let bytes = bytes.max(4).next_multiple_of(4);
-        let limit = self.max_buffer().min(self.max_storage_binding());
-        if bytes > limit {
-            return Err(GpuError::BufferTooBig {
-                what: "host storage buffer".to_owned(),
-                bytes,
-                limit,
-            });
-        }
-        let buf = self.device().create_buffer(&wgpu::BufferDescriptor {
-            label: Some("host storage"),
-            size: bytes,
-            usage,
-            mapped_at_creation: true,
-        });
-        buf.unmap();
-        Ok(buf)
-    }
-
     /// Writes `data` (length a multiple of 4) at the start of `buf`.
     pub(crate) fn write(&self, buf: &wgpu::Buffer, data: &[u8]) {
         self.queue.write_buffer(buf, 0, data);
+    }
+
+    /// Writes `data` (length a multiple of 4) at `offset` bytes of `buf`.
+    pub(crate) fn write_at(&self, buf: &wgpu::Buffer, offset: u64, data: &[u8]) {
+        self.queue.write_buffer(buf, offset, data);
     }
 
     /// Finishes `enc` and submits it: one *graph* submission (S19-R001 counts these).

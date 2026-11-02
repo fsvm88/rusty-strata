@@ -21,6 +21,10 @@ strata assets --model /path/to/Qwen3.6-35B-A3B-UD-IQ2_M.gguf --out data --add cj
 `strata assets --help` lists `--base` (extend an existing subset, its ids keep their order), `--corpus`/`--coverage`
 (add the most frequent tokens of a text corpus until they cover the share) and `--stats`.
 
+`scripts/package.sh [VERSION]` is the release target: it builds the `strata` binary and writes
+`dist/strata-<version>-<arch>-linux.tar.gz` with the binary, both data files, `THIRD_PARTY_NOTICES.md`, a generated
+`RELEASE.md` and a `SHA256SUMS`.
+
 The tests pin both files: `strata-tok/tests/draft_vocab.rs` regenerates `draft_vocab.bin` byte for byte from the real
 tokenizer (and reads upstream's own `draft_vocab_en.bin` when the reference checkout is present), and
 `strata-engine/tests/expert_profile_asset.rs` reads and rewrites `expert-profile.bin`.

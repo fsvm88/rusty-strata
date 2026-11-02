@@ -249,14 +249,15 @@ pub struct Ops<'g> {
     rope_t: wgpu::ComputePipeline,
     attention_t: wgpu::ComputePipeline,
     attention_qsa: wgpu::ComputePipeline,
-    /// The residency window's eviction copy (S07-R005).
-    kv_evict: wgpu::ComputePipeline,
-    /// Attention over a residency-windowed cache (S07-R005).
-    attention_window: wgpu::ComputePipeline,
     /// Rope into the window's ring slot.
     rope_window: wgpu::ComputePipeline,
     /// The V append into the window's ring slot.
     copy_pos_window: wgpu::ComputePipeline,
+    /// The streamed attention's block kernels (S07-R005).
+    kv_score_block: wgpu::ComputePipeline,
+    kv_softmax: wgpu::ComputePipeline,
+    kv_value_block: wgpu::ComputePipeline,
+    kv_scale: wgpu::ComputePipeline,
     copy_pos_t: wgpu::ComputePipeline,
     argmax: wgpu::ComputePipeline,
 }
@@ -270,13 +271,6 @@ pub struct AttnBuffers<'a> {
     pub kc: &'a wgpu::Buffer,
     /// Values `[max_ctx][n_kv][head_dim]`.
     pub vc: &'a wgpu::Buffer,
-    /// The host-visible KV history of a residency window (S07-R005): cells older than the window. Without a window the
-    /// caller repeats `kc`/`vc`.
-    pub kc_hist: &'a wgpu::Buffer,
-    /// The host-visible V history.
-    pub vc_hist: &'a wgpu::Buffer,
-    /// The window size in cells (`max_ctx` without a window).
-    pub slots: u32,
     /// Score scratch `[n_head][max_ctx]`.
     pub sc: &'a wgpu::Buffer,
     /// Output `[n_head][head_dim]`.
@@ -355,6 +349,29 @@ fn groups_1d(n: u32, per_group: u32) -> [u32; 3] {
     [n.div_ceil(per_group).max(1), 1, 1]
 }
 
+/// The four pipelines of the residency window's streamed attention (S07-R005), cloned out of [`Ops`] so a windowed
+/// `Stack` can drive the per-block submissions without rebuilding the pipelines per token.
+#[derive(Clone)]
+pub(crate) struct StreamPipelines {
+    pub score: wgpu::ComputePipeline,
+    pub softmax: wgpu::ComputePipeline,
+    pub value: wgpu::ComputePipeline,
+    pub scale: wgpu::ComputePipeline,
+}
+
+impl<'g> Ops<'g> {
+    /// Clones the streamed-attention pipelines for a windowed `Stack` (S07-R005).
+    #[must_use]
+    pub(crate) fn stream_pipelines(&self) -> StreamPipelines {
+        StreamPipelines {
+            score: self.kv_score_block.clone(),
+            softmax: self.kv_softmax.clone(),
+            value: self.kv_value_block.clone(),
+            scale: self.kv_scale.clone(),
+        }
+    }
+}
+
 impl<'g> Ops<'g> {
     /// Compiles every G1 op for `gpu`.
     #[must_use]
@@ -425,16 +442,28 @@ impl<'g> Ops<'g> {
                 include_str!("shaders/kv_copy_pos_window.wgsl"),
                 "main",
             ),
-            attention_window: pipeline(
+            kv_score_block: pipeline(
                 gpu,
-                "attention_decode_window",
-                include_str!("shaders/attention_decode_window.wgsl"),
+                "kv_score_block",
+                include_str!("shaders/kv_score_block.wgsl"),
                 "main",
             ),
-            kv_evict: pipeline(
+            kv_softmax: pipeline(
                 gpu,
-                "kv_evict",
-                include_str!("shaders/kv_evict.wgsl"),
+                "kv_softmax",
+                include_str!("shaders/kv_softmax.wgsl"),
+                "main",
+            ),
+            kv_value_block: pipeline(
+                gpu,
+                "kv_value_block",
+                include_str!("shaders/kv_value_block.wgsl"),
+                "main",
+            ),
+            kv_scale: pipeline(
+                gpu,
+                "kv_scale",
+                include_str!("shaders/kv_scale.wgsl"),
                 "main",
             ),
             copy_pos_t: pipeline(
@@ -1159,6 +1188,105 @@ impl<'g> Ops<'g> {
         )
     }
 
+    /// One block of scores over the streamed K (S07-R005): `sc[h*max_ctx + j0 + jj] = q_h . k[jj] * scale`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_score_block(
+        &self,
+        q: &wgpu::Buffer,
+        k: &wgpu::Buffer,
+        sc: &wgpu::Buffer,
+        dims: AttnDims,
+        scale: f32,
+        j0: u32,
+        block: u32,
+    ) -> Step {
+        let p = self.gpu.uniform(&[
+            dims.n_head,
+            dims.n_kv,
+            dims.hd,
+            dims.max_ctx,
+            scale.to_bits(),
+            j0,
+            block,
+            0,
+        ]);
+        Step::new(
+            self.gpu,
+            &self.kv_score_block,
+            &[(0, q), (1, k), (2, sc), (3, &p)],
+            [dims.n_head, 1, 1],
+        )
+    }
+
+    /// The streamed attention's softmax (S07-R005): `inv[h] = 1 / sum` over `sc[h*max_ctx + 0..n]`, the scores replaced
+    /// by their exponentials. The reductions are `attention_decode.wgsl`'s.
+    #[must_use]
+    pub fn kv_softmax(
+        &self,
+        sc: &wgpu::Buffer,
+        inv: &wgpu::Buffer,
+        dims: AttnDims,
+        n: u32,
+    ) -> Step {
+        let p = self.gpu.uniform(&[dims.n_head, dims.max_ctx, n, 0]);
+        Step::new(
+            self.gpu,
+            &self.kv_softmax,
+            &[(0, sc), (1, inv), (2, &p)],
+            [dims.n_head, 1, 1],
+        )
+    }
+
+    /// One block of the streamed value sum (S07-R005): `acc[h*hd + d] += sum_{jj<block} sc[j0+jj] * v[jj]`, in increasing
+    /// `jj`, which continues the full kernel's `j = 0..n` loop exactly.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_value_block(
+        &self,
+        sc: &wgpu::Buffer,
+        v: &wgpu::Buffer,
+        acc: &wgpu::Buffer,
+        dims: AttnDims,
+        j0: u32,
+        block: u32,
+    ) -> Step {
+        let p = self.gpu.uniform(&[
+            dims.n_head,
+            dims.n_kv,
+            dims.hd,
+            dims.max_ctx,
+            j0,
+            block,
+            0,
+            0,
+        ]);
+        Step::new(
+            self.gpu,
+            &self.kv_value_block,
+            &[(0, sc), (1, v), (2, acc), (3, &p)],
+            [dims.n_head, 1, 1],
+        )
+    }
+
+    /// The streamed attention's final scale (S07-R005): `out = acc * inv`, per head and dimension.
+    #[must_use]
+    pub fn kv_scale(
+        &self,
+        acc: &wgpu::Buffer,
+        inv: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        dims: AttnDims,
+    ) -> Step {
+        let p = self.gpu.uniform(&[dims.n_head, dims.hd, 0, 0]);
+        Step::new(
+            self.gpu,
+            &self.kv_scale,
+            &[(0, acc), (1, inv), (2, out), (3, &p)],
+            [dims.n_head, 1, 1],
+        )
+    }
+
     /// Single-token GQA attention over the device cache, cells `0..tok.n_cells` (spec S19-R007).
     #[must_use]
     pub fn attention(&self, bufs: &AttnBuffers, tok: &wgpu::Buffer, dims: AttnDims) -> Step {
@@ -1169,30 +1297,10 @@ impl<'g> Ops<'g> {
             dims.hd,
             dims.max_ctx,
             scale.to_bits(),
-            bufs.slots,
+            0,
             0,
             0,
         ]);
-        if bufs.slots < dims.max_ctx {
-            // the windowed kernel reads the resident ring and the host history; the full-resident path below keeps its
-            // own shader unchanged, so its bits do not move (S07-R005)
-            return Step::new(
-                self.gpu,
-                &self.attention_window,
-                &[
-                    (0, bufs.q),
-                    (1, bufs.kc),
-                    (2, bufs.vc),
-                    (3, bufs.sc),
-                    (4, bufs.out),
-                    (5, &p),
-                    (6, tok),
-                    (7, bufs.kc_hist),
-                    (8, bufs.vc_hist),
-                ],
-                [dims.n_head, 1, 1],
-            );
-        }
         Step::new(
             self.gpu,
             &self.attention,
@@ -1206,28 +1314,6 @@ impl<'g> Ops<'g> {
                 (6, tok),
             ],
             [dims.n_head, 1, 1],
-        )
-    }
-
-    /// The residency window's eviction copy (S07-R005): if `tok.pos >= slots`, copies the cell leaving the window
-    /// (`pos - slots`, living in slot `pos % slots`) from the device-local window to the host-visible history at its
-    /// absolute index. One dispatch per K or V, grid `1D(row)`, `row = n_kv * head_dim`. Recorded before the token's own
-    /// K/V writes.
-    #[must_use]
-    pub fn kv_evict(
-        &self,
-        window: &wgpu::Buffer,
-        history: &wgpu::Buffer,
-        tok: &wgpu::Buffer,
-        row: u32,
-        slots: u32,
-    ) -> Step {
-        let p = self.gpu.uniform(&[row, slots, 0, 0]);
-        Step::new(
-            self.gpu,
-            &self.kv_evict,
-            &[(0, window), (1, history), (2, &p), (3, tok)],
-            groups_1d(row, 64),
         )
     }
 
@@ -2404,9 +2490,6 @@ impl<'g> Ops<'g> {
             q: &qb,
             kc: &kb,
             vc: &vb,
-            kc_hist: &kb,
-            vc_hist: &vb,
-            slots: dims.max_ctx,
             sc: &sc,
             out: &out,
         };

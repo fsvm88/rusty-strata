@@ -7,7 +7,10 @@
 
 use strata_engine::linear::Matrix;
 
-use crate::attn::{AttnDevice, KvCache, bias_buffer, push_attention, push_attention_chunk};
+use crate::attn::{
+    AttnDevice, KvCache, bias_buffer, push_attention, push_attention_chunk, push_attention_out,
+    push_attention_proj,
+};
 use crate::expert_residency::ExpertResidency;
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Timer};
@@ -487,11 +490,45 @@ impl MoeDev {
 
     /// Appends this layer's dispatches (attention, router, expert FFN, shared expert, combine) to `g`, with the arena.
     pub fn push(&self, ops: &Ops, g: &mut Graph, sc: &Scratch) {
+        push_attention(
+            ops,
+            g,
+            &self.shape.layer,
+            &self.attn,
+            sc,
+            &self.x_in,
+            &self.cache,
+        );
+        self.push_moe(ops, g, sc);
+    }
+
+    /// The residency-window `pre` graph (S07-R005): the attention projections and the token's K/V into the ring.
+    pub fn push_windowed_pre(&self, ops: &Ops, g: &mut Graph, sc: &Scratch) {
+        push_attention_proj(
+            ops,
+            g,
+            &self.shape.layer,
+            &self.attn,
+            sc,
+            &self.x_in,
+            &self.cache,
+            Some(self.cache.slots()),
+        );
+    }
+
+    /// The residency-window `post` graph (S07-R005): the output projection and residual on the `sc.att` the stream
+    /// filled, then the MoE block.
+    pub fn push_windowed_post(&self, ops: &Ops, g: &mut Graph, sc: &Scratch) {
+        push_attention_out(ops, g, &self.shape.layer, &self.attn, sc, &self.x_in);
+        self.push_moe(ops, g, sc);
+    }
+
+    /// The MoE block, on the `sc.x1` the attention left.
+    fn push_moe(&self, ops: &Ops, g: &mut Graph, sc: &Scratch) {
         let s = &self.shape;
         let l = &s.layer;
         let (e, f, k, ne) = (l.n_embd, l.ffn, s.n_used, s.n_expert);
         let kd = self.kinds;
-        push_attention(ops, g, l, &self.attn, sc, &self.x_in, &self.cache);
         g.push(ops.rmsnorm(&sc.x1, &self.ffn_norm, &sc.h2, e as u32, 1, l.eps));
         let mut h2_types = vec![kd.gate.act(), kd.up.act()];
         if s.router == RouterType::Q8_0 {

@@ -34,22 +34,30 @@ pub(crate) fn bias_buffer(gpu: &Gpu, b: &[f32]) -> Option<wgpu::Buffer> {
 /// The per-layer KV cache: keys and values `[max_ctx][n_kv][head_dim]` (f32, S19-R002). Persistent across tokens.
 ///
 /// With a **residency window** (S07-R005, `slots < max_ctx`) the device-local `kc`/`vc` hold only the newest `slots`
-/// cells as a ring (cell `c` lives at slot `c % slots`); the older cells live in the host-visible `hk`/`hv` buffers at
-/// their absolute index, so they are not in VRAM. Every cell is written once, to its ring slot; the eviction copy moves
-/// it to the history just before the slot is reused, so no cell is ever written twice. Attention reads both (the shader
-/// documents the split) and the result is the full-resident kernel's bit for bit.
+/// cells as a ring (cell `c` lives at slot `c % slots`); the full K/V history is a plain host `Vec<f32>` (system RAM, not
+/// VRAM) and the attention streams it through the `slots`-cell staging buffers `sk`/`sv` in blocks (the `Stack`'s
+/// windowed path drives those submissions). Every token's new cell is written to the ring, read back into the host
+/// history, and re-streamed with the rest; `acc`/`inv` persist one head's value sum and softmax inverse across the value
+/// blocks.
 pub(crate) struct KvCache {
     pub kc: wgpu::Buffer,
     pub vc: wgpu::Buffer,
-    /// The host-visible K/V history; `None` without a window (the buffers are never read then).
-    hk: Option<wgpu::Buffer>,
-    hv: Option<wgpu::Buffer>,
+    /// The block staging of the streamed K/V (windowed only).
+    pub sk: Option<wgpu::Buffer>,
+    pub sv: Option<wgpu::Buffer>,
+    /// The value accumulator (`n_head * head_dim` f32) and the softmax inverse (`n_head` f32), windowed only.
+    pub acc: Option<wgpu::Buffer>,
+    pub inv: Option<wgpu::Buffer>,
     /// Cells held on the device (the window size; `max_ctx` without one).
     slots: usize,
     /// The capacity in cells.
     max_ctx: usize,
     /// `n_kv * head_dim`: the f32 values one cell of one side holds.
     row: usize,
+    /// The host K/V of the cells fed so far (plain RAM, windowed only), `n * row` values each.
+    hk: Vec<f32>,
+    hv: Vec<f32>,
+    n: usize,
 }
 
 impl KvCache {
@@ -65,26 +73,34 @@ impl KvCache {
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
         let windowed = slots < s.max_ctx;
-        // the history is host-visible: MAP_READ/MAP_WRITE force a mappable, system-RAM allocation on a discrete card,
-        // which is the point of the window (the cells are not in VRAM)
-        // no MAP usage: `buffer_host_storage` maps the buffer at creation, which forces a host-visible allocation,
-        // and the buffer then keeps STORAGE (the shader reads it), COPY_DST (uploads) and COPY_SRC (read-backs)
-        let history_usage = usage;
-        let dev_bytes = (slots * row * 4) as u64;
-        let host_bytes = (s.max_ctx * row * 4) as u64;
-        Ok(Self {
-            kc: gpu.buffer(dev_bytes, usage)?,
-            vc: gpu.buffer(dev_bytes, usage)?,
-            hk: windowed
-                .then(|| gpu.buffer_host_storage(host_bytes, history_usage))
+        let ring = (slots * row * 4) as u64;
+        let cache = Self {
+            kc: gpu.buffer(ring, usage)?,
+            vc: gpu.buffer(ring, usage)?,
+            sk: windowed.then(|| gpu.buffer(ring, usage)).transpose()?,
+            sv: windowed.then(|| gpu.buffer(ring, usage)).transpose()?,
+            acc: windowed
+                .then(|| gpu.buffer((s.n_head * s.head_dim * 4) as u64, usage))
                 .transpose()?,
-            hv: windowed
-                .then(|| gpu.buffer_host_storage(host_bytes, history_usage))
+            inv: windowed
+                .then(|| gpu.buffer((s.n_head * 4) as u64, usage))
                 .transpose()?,
             slots,
             max_ctx: s.max_ctx,
             row,
-        })
+            hk: if windowed {
+                Vec::with_capacity(s.max_ctx * row)
+            } else {
+                Vec::new()
+            },
+            hv: if windowed {
+                Vec::with_capacity(s.max_ctx * row)
+            } else {
+                Vec::new()
+            },
+            n: 0,
+        };
+        Ok(cache)
     }
 
     /// The window size in cells (`max_ctx` without a window).
@@ -99,88 +115,94 @@ impl KvCache {
         self.slots < self.max_ctx
     }
 
-    /// The buffer attention reads the old K cells from: the history, or the cache itself without a window.
+    /// `n_kv * head_dim`: the values one cell of one side holds.
     #[must_use]
-    pub fn kc_history(&self) -> &wgpu::Buffer {
-        self.hk.as_ref().unwrap_or(&self.kc)
+    pub fn row(&self) -> usize {
+        self.row
     }
 
-    /// The V counterpart of [`KvCache::kc_history`].
+    /// The cells appended to the host history so far.
     #[must_use]
-    pub fn vc_history(&self) -> &wgpu::Buffer {
-        self.hv.as_ref().unwrap_or(&self.vc)
+    pub fn cells(&self) -> usize {
+        self.n
     }
 
-    /// The K history buffer itself, when windowed (the eviction copy writes it).
+    /// The host K history of the cells fed so far.
     #[must_use]
-    pub fn history_k(&self) -> Option<&wgpu::Buffer> {
-        self.hk.as_ref()
+    pub fn history_k(&self) -> &[f32] {
+        &self.hk
     }
 
-    /// The V history buffer itself, when windowed.
+    /// The host V history of the cells fed so far.
     #[must_use]
-    pub fn history_v(&self) -> Option<&wgpu::Buffer> {
-        self.hv.as_ref()
+    pub fn history_v(&self) -> &[f32] {
+        &self.hv
     }
 
-    /// Device bytes the KV cache holds (the window; `max_ctx` cells without one).
-    #[must_use]
-    pub fn device_bytes(&self) -> u64 {
-        (2 * self.slots * self.row * 4) as u64
-    }
-
-    /// Rebuilds the part of the ring that a rollback invalidated (S07-R005): cells `[new_ws, old_ws)` were evicted to the
-    /// history while the sequence was longer, and their ring slots now hold later cells. They are copied back from the
-    /// history; cells `[old_ws, new_pos)` are still in the ring, and cells below `new_ws` are read from the history.
+    /// Reads the token's new cell back from its ring slot into the host history (S07-R005): the full history lives in
+    /// `Vec`s, which is the point of the window. `pos` must be the next cell.
     ///
     /// # Errors
-    /// The submission errors of [`Gpu::submit`] (validation, device loss).
-    pub fn rebuild_window(
-        &self,
-        gpu: &Gpu,
-        old_pos: usize,
-        new_pos: usize,
-    ) -> Result<(), GpuError> {
-        if !self.windowed() {
-            return Ok(());
-        }
-        gpu.check()?;
-        let slots = self.slots;
-        let old_ws = old_pos.saturating_sub(slots);
-        let new_ws = new_pos.saturating_sub(slots);
-        let end = new_pos.min(old_ws);
-        if new_ws >= end {
-            return Ok(());
-        }
+    /// The read-back errors of [`Gpu::download_f32_at`].
+    pub fn record_cell(&mut self, gpu: &Gpu, pos: usize) -> Result<(), GpuError> {
+        debug_assert!(
+            self.windowed() && pos == self.n,
+            "cells are appended in order"
+        );
+        let offset = ((pos % self.slots) * self.row * 4) as u64;
         let bytes = (self.row * 4) as u64;
-        let mut enc = gpu.encoder();
-        for cell in new_ws..end {
-            let src = (cell * self.row * 4) as u64;
-            let dst = ((cell % slots) * self.row * 4) as u64;
-            enc.copy_buffer_to_buffer(
-                self.hk.as_ref().expect("windowed has a K history"),
-                src,
-                &self.kc,
-                dst,
-                bytes,
-            );
-            enc.copy_buffer_to_buffer(
-                self.hv.as_ref().expect("windowed has a V history"),
-                src,
-                &self.vc,
-                dst,
-                bytes,
-            );
-        }
-        gpu.submit(enc);
+        let k = gpu.download_f32_at(&self.kc, offset, bytes)?;
+        let v = gpu.download_f32_at(&self.vc, offset, bytes)?;
+        self.hk.extend_from_slice(&k);
+        self.hv.extend_from_slice(&v);
+        self.n += 1;
         Ok(())
+    }
+
+    /// Drops the host history past `cells` (a rollback; the ring is written per token and never read for old cells).
+    pub fn truncate_history(&mut self, cells: usize) {
+        if self.windowed() && cells < self.n {
+            self.hk.truncate(cells * self.row);
+            self.hv.truncate(cells * self.row);
+            self.n = cells;
+        }
+    }
+
+    /// Replaces the host history with `cells` uploaded cells (a slot restore).
+    ///
+    /// # Panics
+    /// If `k`/`v` are not `cells * row` values.
+    pub fn set_history(&mut self, k: &[f32], v: &[f32], cells: usize) {
+        assert_eq!(k.len(), cells * self.row, "K cells");
+        assert_eq!(v.len(), cells * self.row, "V cells");
+        if self.windowed() {
+            self.hk.clear();
+            self.hk.extend_from_slice(k);
+            self.hv.clear();
+            self.hv.extend_from_slice(v);
+            self.n = cells;
+        }
+    }
+
+    /// Device bytes the KV cache holds: the ring (and, windowed, the block staging and the attention accumulators).
+    #[must_use]
+    pub fn device_bytes(&self) -> u64 {
+        let ring = (2 * self.slots * self.row * 4) as u64;
+        let stream = if self.windowed() {
+            (2 * self.slots * self.row * 4) as u64
+                + self.acc.as_ref().map_or(0, |b| b.size())
+                + self.inv.as_ref().map_or(0, |b| b.size())
+        } else {
+            0
+        };
+        ring + stream
     }
 
     /// Host bytes of the history (`0` without a window).
     #[must_use]
     pub fn history_bytes(&self) -> u64 {
         if self.windowed() {
-            (2 * self.max_ctx * self.row * 4) as u64
+            ((self.hk.capacity() + self.hv.capacity()) * 4) as u64
         } else {
             0
         }
@@ -199,15 +221,44 @@ pub(crate) fn push_attention(
     x_in: &wgpu::Buffer,
     cache: &KvCache,
 ) {
+    push_attention_proj(ops, g, s, d, sc, x_in, cache, None);
+    let dims = AttnDims {
+        n_head: s.n_head as u32,
+        n_kv: s.n_kv_head as u32,
+        hd: s.head_dim as u32,
+        max_ctx: s.max_ctx as u32,
+    };
+    g.push(ops.attention(
+        &AttnBuffers {
+            q: &sc.q_rot,
+            kc: &cache.kc,
+            vc: &cache.vc,
+            sc: &sc.sc,
+            out: &sc.att,
+        },
+        &sc.tok,
+        dims,
+    ));
+    push_attention_out(ops, g, s, d, sc, x_in);
+}
+
+/// The projections of one layer's attention, up to the token's K/V write (S07-R005's `pre` graph): the attention norm,
+/// q/k/v, the biases, the QK-norm and the Q rope, then the K rope and the V append into the cache — at cell `pos` in a
+/// full cache, at the ring slot `pos % slots` with `window`. It leaves the rotated queries in `sc.q_rot`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_attention_proj(
+    ops: &Ops,
+    g: &mut Graph,
+    s: &LayerShape,
+    d: &AttnDevice,
+    sc: &Scratch,
+    x_in: &wgpu::Buffer,
+    cache: &KvCache,
+    window: Option<usize>,
+) {
     let (e, hd, nh, nkv) = (s.n_embd, s.head_dim, s.n_head, s.n_kv_head);
     let (qdim, kvdim) = (nh * hd, nkv * hd);
     let eps = s.eps;
-    let dims = AttnDims {
-        n_head: nh as u32,
-        n_kv: nkv as u32,
-        hd: hd as u32,
-        max_ctx: s.max_ctx as u32,
-    };
     g.push(ops.rmsnorm(x_in, &d.attn_norm, &sc.h1, e as u32, 1, eps));
     sc.quantise(
         ops,
@@ -266,55 +317,45 @@ pub(crate) fn push_attention(
         [nh as u32, hd as u32, 0],
         style,
     ));
-    // a windowed cache: the cell leaving the window goes to the host history before its ring slot is overwritten, and
-    // the K/V of this token go to slot `pos % slots` instead of cell `pos` (S07-R005)
-    let window = cache.windowed();
-    if let (Some(hk), Some(hv)) = (cache.history_k(), cache.history_v()) {
-        g.push(ops.kv_evict(&cache.kc, hk, &sc.tok, kvdim as u32, cache.slots() as u32));
-        g.push(ops.kv_evict(&cache.vc, hv, &sc.tok, kvdim as u32, cache.slots() as u32));
+    match window {
+        Some(slots) => {
+            g.push(ops.rope_style_window(
+                k_src,
+                &cache.kc,
+                &sc.cs,
+                &sc.tok,
+                [nkv as u32, hd as u32, kvdim as u32],
+                style,
+                slots as u32,
+            ));
+            g.push(ops.copy_pos_window(&sc.v_raw, &cache.vc, &sc.tok, kvdim as u32, slots as u32));
+        }
+        None => {
+            g.push(ops.rope_style(
+                k_src,
+                &cache.kc,
+                &sc.cs,
+                &sc.tok,
+                [nkv as u32, hd as u32, kvdim as u32],
+                style,
+            ));
+            g.push(ops.copy_pos(&sc.v_raw, &cache.vc, &sc.tok, kvdim as u32));
+        }
     }
-    if window {
-        g.push(ops.rope_style_window(
-            k_src,
-            &cache.kc,
-            &sc.cs,
-            &sc.tok,
-            [nkv as u32, hd as u32, kvdim as u32],
-            style,
-            cache.slots() as u32,
-        ));
-        g.push(ops.copy_pos_window(
-            &sc.v_raw,
-            &cache.vc,
-            &sc.tok,
-            kvdim as u32,
-            cache.slots() as u32,
-        ));
-    } else {
-        g.push(ops.rope_style(
-            k_src,
-            &cache.kc,
-            &sc.cs,
-            &sc.tok,
-            [nkv as u32, hd as u32, kvdim as u32],
-            style,
-        ));
-        g.push(ops.copy_pos(&sc.v_raw, &cache.vc, &sc.tok, kvdim as u32));
-    }
-    g.push(ops.attention(
-        &AttnBuffers {
-            q: &sc.q_rot,
-            kc: &cache.kc,
-            vc: &cache.vc,
-            kc_hist: cache.kc_history(),
-            vc_hist: cache.vc_history(),
-            slots: cache.slots() as u32,
-            sc: &sc.sc,
-            out: &sc.att,
-        },
-        &sc.tok,
-        dims,
-    ));
+}
+
+/// The output projection and residual of one layer's attention (S07-R005's `post` graph), on the `sc.att` the attention
+/// (or the windowed stream) filled.
+pub(crate) fn push_attention_out(
+    ops: &Ops,
+    g: &mut Graph,
+    s: &LayerShape,
+    d: &AttnDevice,
+    sc: &Scratch,
+    x_in: &wgpu::Buffer,
+) {
+    let (e, hd, nh) = (s.n_embd, s.head_dim, s.n_head);
+    let qdim = nh * hd;
     sc.quantise(ops, g, Input::Att, &[d.kinds.o.act()], &sc.att, qdim);
     let (qa_att, da_att) = sc.quant(Input::Att, d.kinds.o.act());
     g.push(ops.matvec_kind(
@@ -455,9 +496,6 @@ pub(crate) fn push_attention_chunk(
             q: &sc.q_rot,
             kc: &cache.kc,
             vc: &cache.vc,
-            kc_hist: cache.kc_history(),
-            vc_hist: cache.vc_history(),
-            slots: cache.slots() as u32,
             sc: &sc.sc,
             out: &sc.att,
         },
