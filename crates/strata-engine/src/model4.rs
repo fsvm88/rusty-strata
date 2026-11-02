@@ -633,7 +633,7 @@ impl<'a> Qwen4Exp<'a> {
             &cache.index.raw[cache.index.raw.len() - dim..],
         );
         tr.trace(&name("indexer_k"), &cache.index.pooled);
-        cache.index.select_with(
+        let cells = cache.index.select_with(
             w,
             &hp,
             &rope,
@@ -641,7 +641,12 @@ impl<'a> Qwen4Exp<'a> {
             pos as usize,
             self.rope_sections.as_ref(),
             &mut |n, d| tr.trace(&name(n), d),
-        )
+        );
+        if let Some(c) = &cells {
+            let as_f32: Vec<f32> = c.iter().map(|&x| x as f32).collect();
+            tr.trace(&name("indexer_cells"), &as_f32);
+        }
+        cells
     }
 
     /// Hyper-connection read: returns `(mixed [E], inject [H], normed stack [H*E])`.
@@ -691,6 +696,47 @@ impl<'a> Qwen4Exp<'a> {
                 res[c * e + i] += block_out[i] * w;
             }
         }
+    }
+
+    /// The QSA cells layer `il` selects at `pos` from the indexer store the CPU reference already filled (no append):
+    /// a device engine uses this to check its own selection against the reference on the same input. `None` means the
+    /// context is inside the dense-equivalent budget.
+    #[doc(hidden)]
+    pub fn select_cells_for(
+        &self,
+        st: &SeqState4,
+        il: usize,
+        cur: &[f32],
+        pos: u32,
+    ) -> Option<Vec<usize>> {
+        let layer = self.layers.get(il)?;
+        let LayerState::Attn(cache) = st.layers.get(il)? else {
+            return None;
+        };
+        let (w, (heads, dim, top_k)) = match (&layer.mixer, self.hp.index) {
+            (Mixer::Attn { index, .. }, Some(hp)) => (index.as_ref()?, hp),
+            _ => return None,
+        };
+        let hp = IndexHp {
+            n_head: heads,
+            dim,
+            top_k,
+            ratio: self.hp.ratios.get(il).copied().filter(|&r| r > 0)?,
+        };
+        let rope = RopeCfg {
+            n_rot: self.hp.n_rot,
+            scaling: self.rope_scaling,
+            eps: self.hp.eps,
+        };
+        cache.index.select_with(
+            w,
+            &hp,
+            &rope,
+            cur,
+            pos as usize,
+            self.rope_sections.as_ref(),
+            &mut |_, _| {},
+        )
     }
 
     /// The stream of `token` (the embedding repeated `hc` times), after layer 0's per-layer-embedding block when layer 0

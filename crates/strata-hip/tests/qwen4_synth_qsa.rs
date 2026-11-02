@@ -132,8 +132,22 @@ fn qwen4exp_ple_and_qsa_run_on_the_device() {
     let mut st = cpu.new_state();
     let prompt = [5u32, 17, 3, 90, 41, 41, 8, 63];
     let mut worst = 0f32;
+    let mut cell_checks = 0usize;
+    let mut cell_mismatches = 0usize;
+    let mut score_worst = 0f32;
+    let mut score_checks = 0usize;
     for (pos, &tok) in prompt.iter().enumerate() {
-        let want = cpu.forward(&mut st, tok, None).expect("cpu forward");
+        let mut traces: std::collections::HashMap<String, Vec<f32>> =
+            std::collections::HashMap::new();
+        let want = {
+            let mut tr = |name: &str, data: &[f32]| {
+                if name.starts_with("indexer_cells") || name.starts_with("indexer_score") {
+                    traces.insert(name.to_owned(), data.to_vec());
+                }
+            };
+            cpu.forward(&mut st, tok, Some(&mut tr))
+                .expect("cpu forward")
+        };
         let got = model.forward(tok).expect("hip forward");
         assert_eq!(got.len(), want.len());
         let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
@@ -144,7 +158,44 @@ fn qwen4exp_ple_and_qsa_run_on_the_device() {
             .fold(0f32, f32::max);
         worst = worst.max(err);
         assert_eq!(argmax(&got), argmax(&want), "position {pos}");
+        for sel in model.debug_last_selections() {
+            if sel.pos != pos {
+                continue;
+            }
+            let (il, cells, scores) = (sel.layer, &sel.cells, &sel.scores);
+            let cpu_cells = traces
+                .get(&format!("indexer_cells-{il}"))
+                .expect("the CPU traced its indexer cells");
+            let cpu_cells: Vec<usize> = cpu_cells.iter().map(|&v| v as usize).collect();
+            cell_checks += 1;
+            if &cpu_cells != cells {
+                cell_mismatches += 1;
+                eprintln!(
+                    "position {pos} layer {il}: {} vs {} cells",
+                    cpu_cells.len(),
+                    cells.len()
+                );
+            }
+            if let Some(cpu_scores) = traces.get(&format!("indexer_score-{il}"))
+                && cpu_scores.len() == scores.len()
+            {
+                let scale = cpu_scores
+                    .iter()
+                    .fold(0f32, |a, &b| a.max(b.abs()))
+                    .max(1e-30);
+                let mut worst = 0f32;
+                for (&d, &c) in scores.iter().zip(cpu_scores) {
+                    worst = worst.max((d - c).abs() / scale);
+                }
+                score_worst = score_worst.max(worst);
+                score_checks += 1;
+            }
+        }
     }
+    eprintln!(
+        "synthetic indexer cells: {cell_checks} checked, {cell_mismatches} mismatched; \
+         {score_checks} score sets, worst {score_worst:e}"
+    );
     eprintln!(
         "HIP qwen4 full synthetic (PLE + QSA): worst relative {worst:e}, {} QSA selections",
         model.debug_qsa_calls()
@@ -154,6 +205,8 @@ fn qwen4exp_ple_and_qsa_run_on_the_device() {
         model.debug_qsa_calls() >= 1,
         "the QSA selection path never ran past the dense width"
     );
+    assert!(cell_checks >= 2, "the indexer cell sets were not compared");
+    assert_eq!(cell_mismatches, 0, "device and CPU cells must agree");
     assert!(worst < 2e-1, "worst {worst:e}");
     drop(set);
     let _ = std::fs::remove_file(&p);

@@ -17,6 +17,22 @@ use crate::model35::Moe35;
 use crate::qwen3moe::{Mat, f32_vec, model_error};
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
+/// One device QSA selection, for the tests: the layer, the position, the layer input, the selected cells and the block
+/// scores.
+#[derive(Debug, Clone)]
+pub struct Selection4 {
+    /// Layer index.
+    pub layer: usize,
+    /// Token position.
+    pub pos: usize,
+    /// The layer input the indexer scored.
+    pub cur: Vec<f32>,
+    /// The selected cell indices, ascending.
+    pub cells: Vec<usize>,
+    /// One score per complete block.
+    pub scores: Vec<f32>,
+}
+
 /// A hyper-connection block on the device.
 struct Hc4 {
     norm: Buffer,
@@ -690,6 +706,7 @@ impl<'a> HipQwen4<'a> {
             mask: mask.to_vec(),
             index_hp,
             ratios,
+            last_selections: Vec::new(),
             ple,
             ple_hist,
             ple_hp,
@@ -730,6 +747,13 @@ impl<'a> HipQwen4<'a> {
         self.pos
     }
 
+    /// The device QSA selections of the last token: `(layer, position, layer input, cells)` (diagnostic).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn debug_last_selections(&self) -> &[Selection4] {
+        &self.last_selections
+    }
+
     /// The number of QSA selections this sequence has made on the device (diagnostic).
     #[doc(hidden)]
     #[must_use]
@@ -741,6 +765,7 @@ impl<'a> HipQwen4<'a> {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.qsa_calls = 0;
+        self.last_selections.clear();
         self.cpu_state = self.cpu.new_state();
         if let Some(hist) = &self.ple_hist {
             let p = self.ple_hp.as_ref().expect("PLE hp");
@@ -783,6 +808,7 @@ impl<'a> HipQwen4<'a> {
             )));
         }
         let pos = self.pos;
+        self.last_selections.clear();
         let hip = &self.hip;
         let w = &mut self.work;
         // start the stream: a device layer 0 repeats the host gather, otherwise the CPU embed runs
@@ -828,6 +854,8 @@ impl<'a> HipQwen4<'a> {
                     self.index_hp,
                     self.ratios.get(il).copied().unwrap_or(0),
                     &mut self.qsa_calls,
+                    &mut self.last_selections,
+                    il,
                     pos,
                     self.theta_scale,
                     self.sections.as_ref(),
@@ -864,6 +892,8 @@ fn device_layer(
     index_hp: Option<(usize, usize, usize)>,
     ratio: usize,
     qsa_calls: &mut usize,
+    last_selections: &mut Vec<Selection4>,
+    il: usize,
     pos: usize,
     theta_scale: f32,
     sections: Option<&Buffer>,
@@ -928,6 +958,13 @@ fn device_layer(
                     }
                     hip.upload(&w.cells, &bytes)?;
                     *qsa_calls += 1;
+                    last_selections.push(Selection4 {
+                        layer: il,
+                        pos,
+                        cur: hip.download_f32(&w.hc_cur, s.e)?,
+                        cells: cells.clone(),
+                        scores: scores.clone(),
+                    });
                     (Some(&w.cells), cells.len())
                 } else {
                     (None, n_cells)
@@ -1177,6 +1214,7 @@ pub struct HipQwen4<'a> {
     mask: Vec<bool>,
     index_hp: Option<(usize, usize, usize)>,
     ratios: Vec<usize>,
+    last_selections: Vec<Selection4>,
     ple: Option<Ple4>,
     ple_hist: Option<Buffer>,
     ple_hp: Option<PleHp>,
