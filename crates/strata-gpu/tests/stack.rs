@@ -89,6 +89,7 @@ impl Built {
             },
             Self::Moe { shape, w, .. } => StackLayer::Moe {
                 shape: *shape,
+                residency: None,
                 w: w.view(),
             },
         }

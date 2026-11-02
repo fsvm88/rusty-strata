@@ -315,6 +315,10 @@ pub struct DeviceCfg {
     /// Hard cap on the bytes the device engine may place on the device, in MiB (unset: only the free memory minus the
     /// reserve limits it; spec S19-R071).
     pub vram_budget_mib: Option<u64>,
+    /// Bytes of hot experts the **last device layer** keeps on the card, in MiB (ADR 0018 slice 4, S08-R011). Unset
+    /// holds every expert of every device layer (the default); set, that layer keeps the planner's prefix and the rest are
+    /// completed on the CPU, which costs readbacks per token.
+    pub expert_cache_mib: Option<u64>,
 }
 
 /// `[speculation]` (spec S13-R011). Config file only.

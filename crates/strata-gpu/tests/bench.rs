@@ -775,6 +775,7 @@ fn bench_stack() {
         },
         StackLayer::Moe {
             shape: moe_a,
+            residency: None,
             w: w1.view(),
         },
         StackLayer::Dense {
@@ -783,6 +784,7 @@ fn bench_stack() {
         },
         StackLayer::Moe {
             shape: moe_b,
+            residency: None,
             w: w3.view(),
         },
     ];

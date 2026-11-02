@@ -416,6 +416,13 @@ impl<'a> Qwen2Moe<'a> {
         Ok(logits)
     }
 
+    /// Layer `il`'s routed experts as the CPU's own [`crate::moe::RoutedMoe`] (ADR 0018 slice 4: the host completes the
+    /// experts a partially resident device layer does not hold).
+    #[must_use]
+    pub fn routed_moe(&self, il: usize) -> Option<crate::moe::RoutedMoe<'_>> {
+        self.layers.get(il).map(|l| l.moe.routed())
+    }
+
     /// One layer on the caller's own input, in the shape the device tests compare against (S19-R083 (a), the role
     /// [`crate::qwen3moe::Qwen3Moe::layer_probe`] plays for that architecture): the attention output, the FFN input, the
     /// router's logits, probabilities, expert ids and weights, and the layer output. The CPU cache of `il` is filled from

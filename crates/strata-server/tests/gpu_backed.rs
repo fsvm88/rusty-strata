@@ -134,6 +134,8 @@ fn device(
             cap_bytes: None,
             gumbel: false,
             spec_draft: 0,
+
+            expert_cache_bytes: None,
         },
         &[],
     )
@@ -156,6 +158,7 @@ fn device_draft(
             cap_bytes: None,
             gumbel: false,
             spec_draft,
+            expert_cache_bytes: None,
         },
         &[],
     )
@@ -839,6 +842,8 @@ fn gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits() {
             cap_bytes: None,
             gumbel: false,
             spec_draft: 0,
+
+            expert_cache_bytes: None,
         },
         &[],
     ) {
@@ -861,6 +866,8 @@ fn gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits() {
             cap_bytes: None,
             gumbel: false,
             spec_draft: 0,
+
+            expert_cache_bytes: None,
         },
         &[],
     ) {
@@ -892,6 +899,7 @@ fn auto_chooses_the_device_engine_for_a_model_that_fits() {
         kv: strata_engine::attention::KvFormat::F32,
         rope_scaling: false,
         gumbel: false,
+        expert_cache_mib: None,
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {
@@ -976,6 +984,7 @@ fn auto_chooses_the_device_engine_for_a_qwen4exp_file_that_fits() {
         kv: strata_engine::attention::KvFormat::F32,
         rope_scaling: false,
         gumbel: false,
+        expert_cache_mib: None,
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {
@@ -1060,6 +1069,7 @@ fn auto_chooses_the_device_engine_for_a_qwen35moe_file_that_fits() {
         kv: strata_engine::attention::KvFormat::F32,
         rope_scaling: false,
         gumbel: false,
+        expert_cache_mib: None,
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {

@@ -38,6 +38,9 @@ pub struct GpuOptions {
     /// Longest prompt-lookup draft verified per step (0 = off; S19-R115). Used only when the live engine can window
     /// (a dense prefix with a CPU tail, `K < N`); a whole-model-on-device split keeps plain decoding.
     pub spec_draft: usize,
+    /// Expert bytes the last device layer keeps resident (`device.expert_cache_mib`), `None` for all of them (ADR 0018
+    /// slice 4). A correctness path with per-token readbacks, not a speed feature.
+    pub expert_cache_bytes: Option<u64>,
 }
 
 /// A model on the device behind the server's `Engine` trait (S19-R072).
@@ -347,8 +350,15 @@ impl GpuBackedEngine {
         let gpu = self.gpu.get();
         let live = match self.arch {
             Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral => {
-                let mut d = HybridEngine::load_with(gpu, self.set, opts, split, gpu, reserve)
-                    .map_err(refusal)?;
+                // ADR 0018 slice 4: with `device.expert_cache_mib`, the last device layer keeps only its hottest experts
+                // and the host completes the rest (correctness path, readbacks per token)
+                let mut d = match self.options.expert_cache_bytes {
+                    Some(cache) => HybridEngine::load_with_cached(
+                        gpu, self.set, opts, split, gpu, reserve, cache,
+                    ),
+                    None => HybridEngine::load_with(gpu, self.set, opts, split, gpu, reserve),
+                }
+                .map_err(refusal)?;
                 // the tiled prefill (S19-R108): full chunks read every weight block once; on failure the S19-R106
                 // staged path stays in use
                 if let Err(e) = d.build_chunk(gpu, strata_gpu::KQ_MAX_T as usize) {

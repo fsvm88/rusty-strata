@@ -44,6 +44,7 @@ fn request<'a>(kind: DeviceKind, path: &'a Path, hook: &'a [String]) -> DeviceRe
         kv: KvFormat::F32,
         rope_scaling: false,
         gumbel: false,
+        expert_cache_mib: None,
         before_load: hook,
     }
 }

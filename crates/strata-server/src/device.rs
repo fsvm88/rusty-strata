@@ -139,6 +139,8 @@ pub struct DeviceRequest<'a> {
     pub rope_scaling: bool,
     /// Sampled tokens by Gumbel-max (the CPU engine's `gumbel`, passed to the device engine too).
     pub gumbel: bool,
+    /// `device.expert_cache_mib`: expert bytes the last device layer keeps resident (ADR 0018 slice 4), else `None`.
+    pub expert_cache_mib: Option<u64>,
     /// The `lifecycle.before_load` program, run before the device is probed (S13-R006).
     pub before_load: &'a [String],
 }
@@ -235,6 +237,7 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
                 cap_bytes: req.vram_budget_mib.map(|m| m << 20),
                 gumbel: req.gumbel,
                 spec_draft: req.lookup_draft,
+                expert_cache_bytes: req.expert_cache_mib.map(|m| m << 20),
             },
             req.before_load,
         )?;

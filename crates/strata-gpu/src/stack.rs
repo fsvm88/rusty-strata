@@ -4,6 +4,7 @@
 //! model loader yet, G3b) and reads back one small buffer: the token, its logit, and the routing of every MoE layer.
 
 use crate::attn::KvCache;
+use crate::expert_residency::ExpertResidency;
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Copy, Graph, Timer};
 use crate::kquant::{ActKind, KQ_MAX_T, WeightKind};
@@ -30,6 +31,9 @@ pub enum StackLayer<'a> {
         shape: MoeShape,
         /// Its weights.
         w: MoeLayerWeights<'a>,
+        /// Expert residency of this layer (ADR 0018): `None` holds every expert. Only the **last** layer of a prefix
+        /// stack can be completed on the host ([`Stack::forward_prefix_with_host`]).
+        residency: Option<ExpertResidency>,
     },
 }
 
@@ -490,8 +494,23 @@ impl Stack {
                         shape.validate()?;
                         (Dev::Dense(Box::new(DenseDev::new(gpu, *shape, w, cur.clone())?)), 0)
                     }
-                    StackLayer::Moe { shape, w } => {
-                        (Dev::Moe(Box::new(MoeDev::new(gpu, *shape, w, cur.clone())?)), shape.n_used)
+                    StackLayer::Moe {
+                        shape,
+                        w,
+                        residency,
+                    } => {
+                        let dev = match residency {
+                            Some(r) => Box::new(MoeDev::new_with_residency(
+                                gpu,
+                                *shape,
+                                w,
+                                cur.clone(),
+                                r,
+                                0, // the residency names one layer: this one
+                            )?),
+                            None => Box::new(MoeDev::new(gpu, *shape, w, cur.clone())?),
+                        };
+                        (Dev::Moe(dev), shape.n_used)
                     }
                 };
                 cur = dev.x_out().clone();
@@ -799,6 +818,77 @@ impl Stack {
     }
 
     /// Runs one token of a prefix stack (S19-R062) given its id: the gather, the layers, and one readback of the
+    /// As [`Self::forward_prefix`], completing the **last** layer's non-resident experts on the host (ADR 0018 slice 3,
+    /// option 2): the device prefix runs as usual, then the experts the last layer reports as missing are computed from
+    /// its own `h2` (still in the shared arena) and its router weights, and added to the returned residual in router
+    /// order. `host` is the last layer's routed set on the CPU.
+    ///
+    /// This is the engine-level merge: it costs four readbacks per token when something is missing, which is why only the
+    /// last device layer can be split. Without a residency on that layer, or when every routed expert is resident, it is
+    /// [`Self::forward_prefix`] plus one readback of an empty report.
+    ///
+    /// # Errors
+    /// As [`Self::forward_prefix`], plus the readback errors.
+    pub fn forward_prefix_with_host(
+        &mut self,
+        gpu: &Gpu,
+        token: u32,
+        host: Option<&strata_engine::moe::RoutedMoe<'_>>,
+    ) -> Result<PrefixOut, GpuError> {
+        let mut out = self.forward_prefix(gpu, token)?;
+        let Some(host) = host else { return Ok(out) };
+        let Some((Dev::Moe(dev), _, _)) = self.layers.last() else {
+            return Ok(out);
+        };
+        if !dev.has_residency() {
+            return Ok(out);
+        }
+        let skipped = dev.skipped(gpu)?;
+        if skipped.is_empty() {
+            return Ok(out);
+        }
+        let (k, e) = (dev.shape.n_used, self.n_embd);
+        let ids: Vec<u32> = gpu
+            .download(&dev.ids, (k * 4) as u64)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let wts: Vec<f32> = gpu
+            .download(&dev.wts, (k * 4) as u64)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let h2: Vec<f32> = gpu
+            .download(&self.scratch.h2, (e * 4) as u64)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let mut host_ids = Vec::with_capacity(skipped.len());
+        let mut host_wts = Vec::with_capacity(skipped.len());
+        for &id in &skipped {
+            let slot = ids.iter().position(|&i| i == id).ok_or_else(|| {
+                GpuError::Shape(format!("skipped expert {id} is not in the router's ids"))
+            })?;
+            host_ids.push(id as usize);
+            host_wts.push(wts[slot]);
+        }
+        strata_engine::moe::experts_contribution(
+            host,
+            &h2,
+            &host_ids,
+            &host_wts,
+            &mut out.hidden,
+            &mut |_, _| {},
+        );
+        Ok(out)
+    }
+
     /// residual of the last layer and of the routes. Needs a stack built with
     /// [`Stack::new_prefix_with_embedding`].
     ///

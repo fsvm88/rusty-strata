@@ -13,8 +13,9 @@ use strata_engine::qwen3moe::Qwen3Moe;
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
+use crate::expert_residency::ExpertResidency;
 use crate::gpu::{Gpu, GpuError, free_vram_from};
-use crate::kquant::{AttnKinds, MoeKinds};
+use crate::kquant::{AttnKinds, MoeKinds, WeightKind};
 use crate::layer::AttnBias;
 use crate::model::{LoadError, MemoryPlan, Spec};
 use crate::moe_layer::{MoeLayerWeights, MoeShape, SharedWeights};
@@ -186,7 +187,7 @@ pub fn load_on_traced(
             budget: opts.budget,
         });
     }
-    let stack = build_device(gpu, &spec, opts.kv_capacity, spec.layers.len(), trace)?;
+    let stack = build_device(gpu, &spec, opts.kv_capacity, spec.layers.len(), trace, None)?;
     Ok(Loaded {
         stack,
         plan,
@@ -217,7 +218,7 @@ pub fn load_prefix_traced(
             budget: opts.budget,
         });
     }
-    build_device(gpu, &spec, opts.kv_capacity, k, true)
+    build_device(gpu, &spec, opts.kv_capacity, k, true, None)
 }
 
 /// A model on the device with greedy decoding (S19-R054, S19-R055). One token is one submission: the input is the token
@@ -325,18 +326,42 @@ impl GpuEngine {
     }
 }
 
+/// The residency of the last device layer (`k - 1`) for an expert-cache budget (ADR 0018, S08-R011): the planner's
+/// prefix over a uniform profile (no routing counts are kept here), with the bytes of one expert of that layer.
+fn last_layer_residency(spec: &Spec<'_>, kv: usize, k: usize, bytes: u64) -> ExpertResidency {
+    use strata_engine::expert_plan::{Profile, plan};
+    let shape = spec.moe_shape(kv);
+    let (e, f) = (shape.layer.n_embd, shape.layer.ffn);
+    let kinds = spec.layers[k - 1].expert_kinds;
+    let one = |rows: usize, cols: usize, kind: WeightKind| -> u64 {
+        (rows * (cols / kind.block()) * kind.block_bytes()) as u64
+    };
+    let expert_bytes = one(f, e, kinds[0]) + one(f, e, kinds[1]) + one(e, f, kinds[2]);
+    let profile = Profile::from_counts(1, shape.n_expert as u32, 0, &vec![1u64; shape.n_expert]);
+    let placement = plan(bytes, u64::MAX, &profile, &|_l: u16| expert_bytes, None);
+    ExpertResidency::from_placement(&placement, 1, shape.n_expert)
+}
+
 /// The layers of a model as the device stack takes them (S19-R041): all share the MoE shape at `kv` cells, each with its
 /// own router type (S19-R052).
-fn stack_layers<'s>(spec: &'s Spec<'_>, kv: usize) -> Vec<StackLayer<'s>> {
+fn stack_layers<'s>(
+    spec: &'s Spec<'_>,
+    kv: usize,
+    k: usize,
+    residency: Option<ExpertResidency>,
+) -> Vec<StackLayer<'s>> {
     let shape = spec.moe_shape(kv);
     spec.layers
         .iter()
-        .map(|l| StackLayer::Moe {
+        .enumerate()
+        .map(|(il, l)| StackLayer::Moe {
             // each layer's own router type (S19-R052): the shape is common, the router is not
             shape: MoeShape {
                 router: l.router_type,
                 ..shape
             },
+            // only the last device layer may be split: the host merge happens after the stack returns
+            residency: if il + 1 == k { residency.clone() } else { None },
             w: MoeLayerWeights {
                 kinds: MoeKinds {
                     attn: AttnKinds {
@@ -388,9 +413,13 @@ fn build_device(
     kv: usize,
     k: usize,
     trace: bool,
+    expert_cache: Option<u64>,
 ) -> Result<Stack, EngineError> {
     let ops = Ops::new(gpu);
-    let layers = stack_layers(spec, kv);
+    // ADR 0018 slice 4 option (2): only the **last** device layer may hold a subset of its experts, because the host
+    // merge happens after the stack returns.
+    let residency = expert_cache.map(|bytes| last_layer_residency(spec, kv, k, bytes));
+    let layers = stack_layers(spec, kv, k, residency);
     let embed = Embedding {
         kind: spec.embed.kind,
         table: spec.embed.table,
@@ -657,6 +686,15 @@ enum CpuModel<'a> {
 }
 
 impl<'a> CpuModel<'a> {
+    /// Layer `il`'s routed experts (ADR 0018 slice 4: the host side of a partially resident last device layer).
+    fn routed_moe(&self, il: usize) -> Option<strata_engine::moe::RoutedMoe<'_>> {
+        match self {
+            Self::Qwen3Moe(m) => m.routed_moe(il),
+            Self::Qwen2Moe(m) => m.routed_moe(il),
+            Self::Mixtral(m) => m.routed_moe(il),
+        }
+    }
+
     fn load(set: &'a GgufSet, arch: Arch) -> Result<Self, EngineError> {
         let load = |e: ModelError| EngineError::Load(LoadError::Model(e));
         Ok(match arch {
@@ -780,6 +818,8 @@ pub struct HybridEngine<'a> {
     history: Vec<u32>,
     placement: Placement,
     device_lost: Option<DeviceLoss>,
+    /// The last device layer holds a subset of its experts and the host completes them (ADR 0018 slice 4).
+    expert_cache: bool,
 }
 
 impl<'a> HybridEngine<'a> {
@@ -796,6 +836,57 @@ impl<'a> HybridEngine<'a> {
         split: Split,
     ) -> Result<Self, EngineError> {
         Self::load_with(gpu, set, opts, split, gpu, DEFAULT_VRAM_RESERVE)
+    }
+
+    /// As [`HybridEngine::load`], with an expert cache on the **last device layer** (ADR 0018 slice 4, option 2): that
+    /// layer holds the planner's prefix of its experts that fits in `cache_bytes`, and the rest are computed on the CPU
+    /// and merged into the residual after the stack returns (S08-R010). This is a correctness path with per-token
+    /// readbacks when something is missing, not a speed feature.
+    ///
+    /// # Errors
+    /// As [`HybridEngine::load`].
+    pub fn load_with_expert_cache(
+        gpu: &Gpu,
+        set: &'a GgufSet,
+        opts: EngineOptions,
+        split: Split,
+        cache_bytes: u64,
+    ) -> Result<Self, EngineError> {
+        Self::load_inner_cached(
+            gpu,
+            set,
+            opts,
+            split,
+            gpu,
+            DEFAULT_VRAM_RESERVE,
+            false,
+            Some(cache_bytes),
+        )
+    }
+
+    /// [`HybridEngine::load_with_expert_cache`] with the device placement given (the server's path, S19-R063).
+    ///
+    /// # Errors
+    /// As [`HybridEngine::load_with`].
+    pub fn load_with_cached(
+        gpu: &Gpu,
+        set: &'a GgufSet,
+        opts: EngineOptions,
+        split: Split,
+        probe: &dyn DevicePlacement,
+        reserve: u64,
+        cache_bytes: u64,
+    ) -> Result<Self, EngineError> {
+        Self::load_inner_cached(
+            gpu,
+            set,
+            opts,
+            split,
+            probe,
+            reserve,
+            false,
+            Some(cache_bytes),
+        )
     }
 
     /// As [`HybridEngine::load`], with the device placement given (S19-R063, D12): `probe` supplies the free memory and
@@ -854,6 +945,21 @@ impl<'a> HybridEngine<'a> {
         reserve: u64,
         trace: bool,
     ) -> Result<Self, EngineError> {
+        Self::load_inner_cached(gpu, set, opts, split, probe, reserve, trace, None)
+    }
+
+    /// [`HybridEngine::load_inner`] with an expert cache on the last device layer (ADR 0018 slice 4 option 2).
+    #[allow(clippy::too_many_arguments)]
+    fn load_inner_cached(
+        gpu: &Gpu,
+        set: &'a GgufSet,
+        opts: EngineOptions,
+        split: Split,
+        probe: &dyn DevicePlacement,
+        reserve: u64,
+        trace: bool,
+        expert_cache: Option<u64>,
+    ) -> Result<Self, EngineError> {
         let spec = Spec::from_set(set)?;
         spec.check_limits(opts.kv_capacity)?;
         let n = spec.layers.len();
@@ -871,7 +977,7 @@ impl<'a> HybridEngine<'a> {
             }
             let built = match probe.fail_build(k) {
                 Some(e) => Err(EngineError::Gpu(e)),
-                None => build_device(gpu, &spec, kv, k, trace),
+                None => build_device(gpu, &spec, kv, k, trace, expert_cache),
             };
             match built {
                 Ok(stack) => break Some(stack),
@@ -892,6 +998,7 @@ impl<'a> HybridEngine<'a> {
         };
         Ok(Self {
             set,
+            expert_cache: expert_cache.is_some() && k > 0 && k < n,
             tail,
             device,
             arch: spec.arch,
@@ -1494,6 +1601,44 @@ impl<'a> HybridEngine<'a> {
         Ok(())
     }
 
+    /// Experts of one MoE layer of this model (the fixture check and the engine tests).
+    #[must_use]
+    pub fn n_expert(&self) -> usize {
+        Spec::from_set(self.set)
+            .map(|s| s.moe_shape(self.kv_capacity).n_expert)
+            .unwrap_or(0)
+    }
+
+    /// Whether the last device layer carries an expert residency (ADR 0018 slice 4).
+    #[must_use]
+    pub fn expert_cache_active(&self) -> bool {
+        self.expert_cache
+    }
+
+    /// Bytes of one expert of the last device layer (gate, up and down), for a caller sizing an expert cache.
+    #[must_use]
+    pub fn last_layer_expert_bytes(&self) -> u64 {
+        let Ok(spec) = Spec::from_set(self.set) else {
+            return 0;
+        };
+        if self.k == 0 {
+            return 0;
+        }
+        let shape = spec.moe_shape(self.kv_capacity);
+        let (e, f) = (shape.layer.n_embd, shape.layer.ffn);
+        let kinds = spec.layers[self.k - 1].expert_kinds;
+        let one = |rows: usize, cols: usize, kind: WeightKind| {
+            (rows * (cols / kind.block()) * kind.block_bytes()) as u64
+        };
+        one(f, e, kinds[0]) + one(f, e, kinds[1]) + one(e, f, kinds[2])
+    }
+
+    /// Weight bytes the device stack actually holds (with a residency, the resident expert stacks only).
+    #[must_use]
+    pub fn device_expert_bytes(&self) -> u64 {
+        self.device.as_ref().map_or(0, |s| s.memory().weights)
+    }
+
     fn run(&mut self, gpu: &Gpu, token: u32) -> Result<(u32, Vec<f32>), EngineError> {
         match (self.device.as_mut(), self.tail.as_mut()) {
             (Some(dev), None) => {
@@ -1503,8 +1648,16 @@ impl<'a> HybridEngine<'a> {
                 Ok((out.token, logits))
             }
             (device, Some(tail)) => {
+                // ADR 0018 slice 4: the last device layer's missing experts are completed on the host from the same
+                // CPU model's routed set, and merged into the residual the stack returns.
+                let host = if self.expert_cache {
+                    tail.model.routed_moe(self.k.saturating_sub(1))
+                } else {
+                    None
+                };
+                let host = host.as_ref();
                 let x = match device {
-                    Some(dev) => dev.forward_prefix(gpu, token)?.hidden,
+                    Some(dev) => dev.forward_prefix_with_host(gpu, token, host)?.hidden,
                     None => tail.model.embed(token).map_err(EngineError::Cpu)?,
                 };
                 if x.len() != self.n_embd {

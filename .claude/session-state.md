@@ -451,6 +451,19 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
   completed between layers; ADR 0018 records the staged per-layer option (~10 ms/token of readbacks at the measured 80 us
   round trip, a deliberate change to R001's shape) and the last-layer-only shortcut. Not built.
 
+## expert cache slice 4 (option 2): the engine wiring
+- `StackLayer::Moe.residency` (owned table) + `Stack::forward_prefix_with_host`: after the prefix runs, the last layer's
+  skip report, ids, weights and `h2` are read and the missing experts are merged into the returned residual.
+- `HybridEngine::load_with_expert_cache` / `load_with_cached`: the **last device layer** gets the planner's prefix for
+  `device.expert_cache_mib` (`--set device.expert_cache_mib=N`), and `run` merges with the CPU model's own `RoutedMoe`
+  (`routed_moe(il)` added to `Qwen3Moe`, `Qwen2Moe`, `Mixtral`).
+- **Bug found and fixed during the wiring:** `stack_layers` first applied the residency to *every* layer, so layer 0 also
+  lost experts and was never merged (the first token diverged by 64 logit units); it now applies only when `il + 1 == k`.
+- **Evidence:** `tests/expert_cache.rs` (2 of 8 experts resident on the last device layer): **3.7e-7** worst relative
+  error against the all-resident split over six tokens, a merge on every token, fewer device bytes. Gates: workspace 209
+  binaries exit 0, GPU-feature server/CLI 65 exit 0, clippy/fmt clean.
+- Still pending: option (1) staged per-layer execution (more than one layer), `/v1/vram`, the adaptive tier.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

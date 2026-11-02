@@ -502,6 +502,13 @@ impl<'a> Qwen3Moe<'a> {
         })
     }
 
+    /// Layer `il`'s routed experts as the CPU's own [`crate::moe::RoutedMoe`] (ADR 0018 slice 4: the host completes the
+    /// experts a partially resident device layer does not hold).
+    #[must_use]
+    pub fn routed_moe(&self, il: usize) -> Option<crate::moe::RoutedMoe<'_>> {
+        self.layers.get(il).map(|l| l.moe)
+    }
+
     /// The output norm and the output matrix on the residual `hidden` after the last layer: the logits (S19-R061).
     ///
     /// # Errors

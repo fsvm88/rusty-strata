@@ -12,7 +12,8 @@ mod common;
 
 use strata_engine::expert_plan::Placement;
 use strata_gpu::{
-    ExpertResidency, Gpu, LayerShape, MoeKinds, MoeLayer, MoeShape, Ops, RouterType, WeightKind,
+    ExpertResidency, Gpu, LayerShape, MoeKinds, MoeLayer, MoeShape, Ops, RouterType, Stack,
+    StackLayer, WeightKind,
 };
 
 use common::moe_ref::{Owned, RouterMode};
@@ -474,4 +475,94 @@ fn a_partial_residency_with_the_host_merge_matches_the_all_resident_layer() {
             tokens.len()
         );
     }
+}
+
+// covers S08-R010
+/// The engine-level merge (ADR 0018 slice 4, option 2): a **prefix stack** whose last layer holds a subset of its experts
+/// returns the all-resident residual once the host completes the missing ones. One layer (the stack's last), so the merge
+/// target is exactly the residual the stack returns.
+#[test]
+fn a_prefix_stack_merges_its_last_layers_missing_experts() {
+    let Some(gpu) = gpu_or_skip("a_prefix_stack_merges_its_last_layers_missing_experts") else {
+        return;
+    };
+    let ops = Ops::new(&gpu);
+    let kind = WeightKind::Q8_0;
+    let s = shape(64, 8);
+    let mut rng = Rng::new(720);
+    let owned = Owned::random_kinds(&mut rng, &s, RouterMode::Random, MoeKinds::all(kind));
+    let spare = vec![0u8; s.layer.ffn * s.layer.n_embd * 4];
+    let host = host_weights(&owned, &s, &spare);
+    let vocab = 16usize;
+    let table = common::kquant_rows(&mut rng, WeightKind::Q8_0, vocab, s.layer.n_embd, 0.05);
+    let embed = strata_gpu::Embedding {
+        kind: strata_gpu::EmbedKind::Q8_0,
+        table: &table,
+        vocab,
+        tied: false,
+    };
+    let tokens: Vec<u32> = (0..12).map(|i| ((i * 5 + 1) % vocab) as u32).collect();
+
+    let all = [StackLayer::Moe {
+        shape: s,
+        w: owned.view(),
+        residency: None,
+    }];
+    let residency = residency_of(&all_but(0, s.n_expert), s.n_expert);
+    let partial = [StackLayer::Moe {
+        shape: s,
+        w: owned.view(),
+        residency: Some(residency.clone()),
+    }];
+    let mut want =
+        Stack::new_prefix_with_embedding(&ops, &all, &embed, false).expect("all-resident stack");
+    let mut got =
+        Stack::new_prefix_with_embedding(&ops, &partial, &embed, false).expect("partial stack");
+    // the same partial stack without the merge: it must differ on the tokens that route to the held-out expert
+    let mut bare = Stack::new_prefix_with_embedding(&ops, &partial, &embed, false)
+        .expect("partial stack, no host");
+    assert!(
+        got.memory().weights < want.memory().weights,
+        "the partial stack must upload fewer expert bytes ({} vs {})",
+        got.memory().weights,
+        want.memory().weights
+    );
+
+    let (mut merged, mut worst, mut unmerged_differs) = (0usize, 0f64, 0usize);
+    for &t in &tokens {
+        let w = want
+            .forward_prefix(&gpu, t)
+            .expect("all-resident prefix")
+            .hidden;
+        // without the host the partial stack is missing an expert's contribution on the tokens that route to it
+        let b = bare
+            .forward_prefix(&gpu, t)
+            .expect("partial prefix, no host")
+            .hidden;
+        if rel_err(&b, &w) > 1e-6 {
+            unmerged_differs += 1;
+        }
+        let g = got
+            .forward_prefix_with_host(&gpu, t, Some(&host.routed()))
+            .expect("partial prefix with the host merge")
+            .hidden;
+        if rel_err(&g, &w) > 1e-6 {
+            merged += 1;
+        }
+        let err = rel_err(&g, &w);
+        worst = worst.max(err);
+        assert!(
+            err < 1e-3,
+            "token {t}: the merged prefix differs from the all-resident one, rel err {err:.3e}"
+        );
+    }
+    assert!(
+        unmerged_differs > 0,
+        "no token routed to the held-out expert: the merge was never exercised"
+    );
+    println!(
+        "{unmerged_differs} of {} tokens needed the host merge; worst rel err {worst:.3e}",
+        tokens.len()
+    );
+    let _ = merged;
 }

@@ -1739,6 +1739,7 @@ fn serve(
         .and_then(|c| c.device.vram_reserve_mib)
         .unwrap_or(DEFAULT_VRAM_RESERVE_MIB);
     let vram_budget_mib = cfg.and_then(|c| c.device.vram_budget_mib);
+    let expert_cache_mib = cfg.and_then(|c| c.device.expert_cache_mib);
     let choice = strata_server::device::choose(
         &strata_server::device::DeviceRequest {
             kind,
@@ -1752,6 +1753,7 @@ fn serve(
             kv,
             rope_scaling: rope_args.any(),
             gumbel,
+            expert_cache_mib,
             before_load: &hook,
         },
         strata_server::device::Probe::Real,

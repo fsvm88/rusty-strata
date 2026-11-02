@@ -825,6 +825,31 @@ pub struct MoeLayer {
     last_timed: Option<f64>,
 }
 
+impl MoeDev {
+    /// The experts the last token routed to that this layer does not hold, in router slot order (ADR 0018 slice 2), or
+    /// empty without a residency. The report is written by the token's own submission, so this is one readback.
+    /// Whether this layer carries an expert residency (ADR 0018 slice 2).
+    pub(crate) fn has_residency(&self) -> bool {
+        self.residency.is_some()
+    }
+
+    pub(crate) fn skipped(&self, gpu: &Gpu) -> Result<Vec<u32>, GpuError> {
+        let Some(r) = &self.residency else {
+            return Ok(Vec::new());
+        };
+        let k = self.shape.n_used;
+        let words: Vec<u32> = gpu
+            .download(&r.skips, ((1 + k) * 4) as u64)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let count = (words[0] as usize).min(k);
+        Ok(words[1..1 + count].to_vec())
+    }
+}
+
 impl MoeLayer {
     /// Checks the shape and every weight size (before any upload), uploads the weights and builds the token graph.
     ///
@@ -930,21 +955,10 @@ impl MoeLayer {
     /// # Errors
     /// As [`Gpu::download`].
     pub fn skipped_experts(&self, gpu: &Gpu) -> Result<Vec<u32>, GpuError> {
-        let Some(r) = &self.dev.residency else {
-            return Ok(Vec::new());
-        };
-        let k = self.dev.shape.n_used;
-        let words: Vec<u32> = gpu
-            .download(&r.skips, ((1 + k) * 4) as u64)?
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
-        let count = (words[0] as usize).min(k);
-        Ok(words[1..1 + count].to_vec())
+        self.dev.skipped(gpu)
     }
 
+    /// Bytes of device KV cache this layer holds (both sides, f32, full capacity).
     /// Runs the layer and completes the experts the device does not hold on the host (ADR 0018 slice 3, S08-R010).
     ///
     /// The device computes its resident experts; for each expert the skip report lists, `host` — the same layer's routed
