@@ -766,8 +766,11 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
   attention then masks to them. The dense width is now a branch, not a refusal.
 - **Evidence:** synthetic fixture (top_k 4, ratio 4, width 7, PLE layer 2, all four layers on the device): 8 tokens,
   top-1 8/8, worst 1.2816e-1 (native IQ4_XS tolerance), QSA fires at position 7 (2 selections). Real Swift IQ2_XS short
-  prompt: 7 of 48 layers, top-1 5/5, worst 1.1418e-1 = 0.32x the pack's 3.62e-1 floor. A 2060-token past-the-width run is
-  in progress (the 2052nd token is the first selection); its numbers go into the evidence section when it completes.
+  prompt: 7 of 48 layers, top-1 5/5, worst 1.1418e-1 = 0.32x the pack's 3.62e-1 floor. The 2060-token original-pack run
+  measured worst 6.73e-1 = 1.86x the 3.62e-1 floor (inside the 2x S19-R096 envelope) with 9 selections and 5 top-1
+  flips; the test now asserts the envelope. A copy with `top_k` patched to 64 reaches the sparse regime at token 68:
+  23 selections, top-1 0/3, 2.96e-1 = 0.82x the floor. `qsa_kernels.rs` pins the indexer on identical inputs: 17
+  selections, 0 differing cell sets, pooled keys 6.55e-9.
 - **Still open:** S19 device prefill/speculation/slots/prefix cache/KV window/expert cache on HIP; the QSA top-k sort is
   host work over device scores.
 
