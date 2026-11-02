@@ -51,13 +51,13 @@ fn tokenizer_meta(vocab: usize) -> Vec<(String, Value)> {
     ]
 }
 
-fn model_file(dir: &std::path::Path) -> std::path::PathBuf {
+fn model_file(dir: &std::path::Path, family: Family, seed: u64) -> std::path::PathBuf {
     let cfg = Cfg {
         vocab: 96,
         extra_meta: tokenizer_meta(96),
-        ..Cfg::base(Family::Qwen3Moe, 71)
+        ..Cfg::base(family, seed)
     };
-    let path = dir.join("synthetic-hip-qwen3moe.gguf");
+    let path = dir.join(format!("synthetic-hip-{family:?}.gguf"));
     std::fs::write(&path, fixture::write(&cfg)).unwrap();
     path
 }
@@ -91,7 +91,7 @@ fn the_hip_engine_generates_the_cpu_engines_text() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let path = model_file(dir.path());
+    let path = model_file(dir.path(), Family::Qwen3Moe, 71);
     let hip = HipEngine::open(&path, "hip-synthetic", 64).expect("hip engine");
     let cpu =
         strata_server::cpu::CpuEngine::open_lazy(&path, "cpu-synthetic", 64).expect("cpu engine");
@@ -118,7 +118,7 @@ fn a_context_too_small_is_the_typed_refusal() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let path = model_file(dir.path());
+    let path = model_file(dir.path(), Family::Qwen3Moe, 71);
     let engine = HipEngine::open(&path, "hip-synthetic", 4).expect("hip engine");
     let cancel = AtomicBool::new(false);
     let e = engine
@@ -128,4 +128,30 @@ fn a_context_too_small_is_the_typed_refusal() {
         matches!(e, strata_server::engine::EngineError::ContextFull { .. }),
         "{e:?}"
     );
+}
+
+// covers S11-R013
+#[test]
+fn the_hip_engine_serves_qwen2moe_and_mixtral() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (family, seed) in [(Family::Qwen2Moe, 72), (Family::Mixtral, 73)] {
+        let path = model_file(dir.path(), family, seed);
+        let hip = HipEngine::open(&path, "hip-synthetic", 64).expect("hip engine");
+        let cpu = strata_server::cpu::CpuEngine::open_lazy(&path, "cpu-synthetic", 64)
+            .expect("cpu engine");
+        let req = request(vec![5, 17, 3, 90], 5);
+        let (want, n) = run(&cpu, &req);
+        let (got, m) = run(&hip, &req);
+        assert_eq!(
+            got, want,
+            "{family:?}: HIP text differs from the CPU engine's"
+        );
+        assert_eq!(m, n);
+        assert!(!got.is_empty());
+        eprintln!("HIP {family:?}: {}", hip.describe());
+    }
 }

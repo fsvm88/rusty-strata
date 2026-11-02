@@ -40,7 +40,7 @@ __device__ __forceinline__ float f16_to_f32(uint16_t h) {
             m <<= 1;
             ++shift;
         }
-        const uint32_t mm = (m << 1) & 0x3FFu;
+        const uint32_t mm = m & 0x3FFu;
         const uint32_t e = 127u - 15u + 1u - uint32_t(shift);
         bits = sign | (e << 23) | (mm << 13);
     } else if (exp == 31) {
@@ -359,6 +359,33 @@ __global__ void k_qk_norm_rope(const float* x, const float* gain, int n_head, in
     }
 }
 
+// RoPE alone (no QK norm): NEOX pairs (i, i + half) or NORM adjacent pairs ((2i, 2i + 1)), the CPU's orders.
+__global__ void k_rope(const float* x, int n_head, int hd, int n_rot, int pos, float theta_scale, int interleaved,
+                       float* out) {
+    const int h = blockIdx.x;
+    const int t = threadIdx.x;
+    const float* src = x + size_t(h) * size_t(hd);
+    float* dst = out + size_t(h) * size_t(hd);
+    const int half = n_rot / 2;
+    for (int p = t; p < half; p += blockDim.x) {
+        float theta = float(pos);
+        for (int q = 0; q < p; ++q) {
+            theta = fmul(theta, theta_scale);
+        }
+        const float c = cosf(theta);
+        const float sn = sinf(theta);
+        const int i0 = interleaved != 0 ? 2 * p : p;
+        const int i1 = interleaved != 0 ? 2 * p + 1 : p + half;
+        const float x0 = src[i0];
+        const float x1 = src[i1];
+        dst[i0] = fmaf(x0, c, -fmul(x1, sn));
+        dst[i1] = fmaf(x0, sn, fmul(x1, c));
+    }
+    for (int i = n_rot + t; i < hd; i += blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
 __global__ void k_kv_append(const float* k, const float* v, float* kc, float* vc, int nkv, int hd, int pos) {
     const int n = nkv * hd;
     const size_t base = size_t(pos) * size_t(n);
@@ -393,7 +420,7 @@ __global__ void k_attention(const float* q, const float* kc, const float* vc, in
 }
 
 // Router: softmax over n logits, the k largest (lower index on ties), normalised to sum one with the CPU's floor.
-__global__ void k_router(const float* logits, int n, int k, float* probs, int32_t* ids, float* wts) {
+__global__ void k_router(const float* logits, int n, int k, int norm, float* probs, int32_t* ids, float* wts) {
     const int t = threadIdx.x;
     __shared__ float sel[64];
     __shared__ int32_t sel_id[64];
@@ -428,7 +455,7 @@ __global__ void k_router(const float* logits, int n, int k, float* probs, int32_
         const float d = fmaxf(sum, 6.1035156e-5f);
         for (int s = 0; s < k; ++s) {
             ids[s] = sel_id[s];
-            wts[s] = __fdiv_rn(sel[s], d);
+            wts[s] = norm != 0 ? __fdiv_rn(sel[s], d) : sel[s];
         }
     }
 }
@@ -500,6 +527,265 @@ __global__ void k_quantize_q8_0(const float* x, uint16_t* d, int8_t* qs, int n) 
     for (int j = 0; j < 32; ++j) {
         qs[b * 32 + j] = int8_t(roundf(fmul(x[b * 32 + j], id)));
     }
+}
+
+__device__ __forceinline__ int nearest_int(float x) {
+    const uint32_t v = __float_as_uint(fadd(x, 12'582'912.0f));
+    return int(v & 0x007FFFFFu) - 0x00400000;
+}
+
+// ggml's Q8_K activation quantiser (the CPU's `quantize_q8_k`), one thread per 256-value block.
+__global__ void k_quantize_q8_k(const float* x, float* d, int8_t* qs, int n) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b * 256 >= n) {
+        return;
+    }
+    const float* blk = x + b * 256;
+    float max = 0.0f;
+    float amax = 0.0f;
+    for (int j = 0; j < 256; ++j) {
+        const float v = blk[j];
+        const float a = fabsf(v);
+        if (a > amax) {
+            amax = a;
+            max = v;
+        }
+    }
+    if (amax == 0.0f) {
+        d[b] = 0.0f;
+        for (int j = 0; j < 256; ++j) {
+            qs[b * 256 + j] = 0;
+        }
+        return;
+    }
+    const float iscale = __fdiv_rn(-127.0f, max);
+    for (int j = 0; j < 256; ++j) {
+        int q = nearest_int(fmul(iscale, blk[j]));
+        if (q > 127) {
+            q = 127;
+        }
+        qs[b * 256 + j] = int8_t(q);
+    }
+    d[b] = __fdiv_rn(1.0f, iscale);
+}
+
+__device__ __forceinline__ uint32_t rd_u32(const uint8_t* p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+// ggml's 6-bit scale/min unpacking (`unpack_scales_mins`).
+__device__ __forceinline__ void unpack_scales_mins(const uint8_t* s, uint8_t* scales, uint8_t* mins) {
+    const uint32_t k1 = 0x3f3f3f3fu;
+    const uint32_t k2 = 0x0f0f0f0fu;
+    const uint32_t k3 = 0x03030303u;
+    uint32_t u0 = rd_u32(s);
+    uint32_t u1 = rd_u32(s + 4);
+    const uint32_t u2 = rd_u32(s + 8);
+    const uint32_t u3 = ((u2 >> 4) & k2) | (((u1 >> 6) & k3) << 4);
+    const uint32_t uaux = u1 & k1;
+    u1 = (u2 & k2) | (((u0 >> 6) & k3) << 4);
+    u0 &= k1;
+    for (int i = 0; i < 4; ++i) {
+        scales[i] = uint8_t((u0 >> (8 * i)) & 0xFF);
+        scales[4 + i] = uint8_t((u1 >> (8 * i)) & 0xFF);
+        mins[i] = uint8_t((uaux >> (8 * i)) & 0xFF);
+        mins[4 + i] = uint8_t((u3 >> (8 * i)) & 0xFF);
+    }
+}
+
+// ggml's 3-bit scale unpacking (`unpack_q3_k_scales`).
+__device__ __forceinline__ void unpack_q3_k_scales(const uint8_t* s, uint8_t* out) {
+    const uint32_t k1 = 0x03030303u;
+    const uint32_t k2 = 0x0f0f0f0fu;
+    uint32_t a0 = rd_u32(s);
+    uint32_t a1 = rd_u32(s + 4);
+    const uint32_t top = rd_u32(s + 8);
+    const uint32_t a2 = ((a0 >> 4) & k2) | (((top >> 4) & k1) << 4);
+    const uint32_t a3 = ((a1 >> 4) & k2) | (((top >> 6) & k1) << 4);
+    a0 = (a0 & k2) | ((top & k1) << 4);
+    a1 = (a1 & k2) | (((top >> 2) & k1) << 4);
+    const uint32_t v[4] = {a0, a1, a2, a3};
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            out[i * 4 + j] = uint8_t((v[i] >> (8 * j)) & 0xFF);
+        }
+    }
+}
+
+__device__ __forceinline__ void q3_block(const uint8_t* b, const int8_t* y8, int* lanes) {
+    const uint8_t* hm = b;
+    const uint8_t* qs = b + 32;
+    uint8_t scales[16];
+    unpack_q3_k_scales(b + 96, scales);
+    for (int l = 0; l < 8; ++l) {
+        lanes[l] = 0;
+    }
+    for (int k = 0; k < 2; ++k) {
+        for (int j = 0; j < 4; ++j) {
+            const int shift = 2 * j;
+            const uint8_t m = uint8_t(1u << (4 * k + j));
+            for (int half = 0; half < 2; ++half) {
+                const int sc = int(scales[8 * k + 2 * j + half]) - 32;
+                const int8_t* y = y8 + k * 128 + j * 32 + half * 16;
+                for (int l = 0; l < 16; ++l) {
+                    const uint8_t h = hm[half * 16 + l];
+                    const int level = int((qs[k * 32 + half * 16 + l] >> shift) & 3) - ((h & m) != 0 ? 0 : 4);
+                    lanes[l % 8] += sc * int(y[l]) * level;
+                }
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void k_block(const uint8_t* b, const int8_t* y8, bool has_qh, int* total, int* sumi) {
+    uint8_t scales[8];
+    uint8_t mins[8];
+    unpack_scales_mins(b + 4, scales, mins);
+    const uint8_t* hm = b + 16;
+    const uint8_t* ql = has_qh ? b + 48 : b + 16;
+    *total = 0;
+    *sumi = 0;
+    for (int j = 0; j < 4; ++j) {
+        const uint8_t* q = ql + j * 32;
+        const int8_t* lo_q8 = y8 + j * 64;
+        const int8_t* hi_q8 = y8 + j * 64 + 32;
+        int lo = 0;
+        int hi = 0;
+        for (int i = 0; i < 32; ++i) {
+            int lv;
+            int hv;
+            if (has_qh) {
+                const uint8_t m_lo = uint8_t(1u << (2 * j));
+                const uint8_t m_hi = uint8_t(1u << (2 * j + 1));
+                lv = int(q[i] & 0xF) + ((hm[i] & m_lo) != 0 ? 16 : 0);
+                hv = int(q[i] >> 4) + ((hm[i] & m_hi) != 0 ? 16 : 0);
+            } else {
+                lv = int(q[i] & 0xF);
+                hv = int(q[i] >> 4);
+            }
+            lo += int(lo_q8[i]) * lv;
+            hi += int(hi_q8[i]) * hv;
+        }
+        *total += int(scales[2 * j]) * lo + int(scales[2 * j + 1]) * hi;
+        int slo = 0;
+        int shi = 0;
+        for (int i = 0; i < 32; ++i) {
+            slo += int(lo_q8[i]);
+            shi += int(hi_q8[i]);
+        }
+        *sumi += int(mins[2 * j]) * slo + int(mins[2 * j + 1]) * shi;
+    }
+}
+
+__device__ __forceinline__ void q6_block(const uint8_t* b, const int8_t* y8, int* lanes) {
+    const uint8_t* ql = b;
+    const uint8_t* qh = b + 128;
+    const uint8_t* sc = b + 192;
+    int a[256];
+    for (int n = 0; n < 2; ++n) {
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t q0 = ql[n * 64 + l];
+            const uint8_t q1 = ql[n * 64 + 32 + l];
+            const uint8_t h = qh[n * 32 + l];
+            a[n * 128 + l] = ((q0 & 0xF) | ((h & 3) << 4)) - 32;
+            a[n * 128 + 32 + l] = ((q1 & 0xF) | (((h >> 2) & 3) << 4)) - 32;
+            a[n * 128 + 64 + l] = ((q0 >> 4) | (((h >> 4) & 3) << 4)) - 32;
+            a[n * 128 + 96 + l] = ((q1 >> 4) | (((h >> 6) & 3) << 4)) - 32;
+        }
+    }
+    for (int l = 0; l < 8; ++l) {
+        lanes[l] = 0;
+    }
+    for (int j = 0; j < 16; ++j) {
+        int scale = int(sc[j]);
+        if ((scale & 0x80) != 0) {
+            scale -= 256;
+        }
+        for (int l = 0; l < 16; ++l) {
+            lanes[l % 8] += scale * int(y8[j * 16 + l]) * a[j * 16 + l];
+        }
+    }
+}
+
+// K-quant weights against Q8_K activations, in the CPU's `q2_k_dot_with` / `lanes_dot_with` / `k_dot_with` orders.
+__global__ void k_matvec_q8k_exact(int ty, const uint8_t* w, const float* xd, const int8_t* xq, float* y, int n_in,
+                                   int n_out) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n_out) {
+        return;
+    }
+    const int nb = n_in / 256;
+    const int block_bytes = ty == 10 ? 84 : ty == 11 ? 110 : ty == 12 ? 144 : ty == 13 ? 176 : 210;
+    const uint8_t* row = w + size_t(r) * size_t(nb) * size_t(block_bytes);
+    if (ty == 11 || ty == 14) {
+        // Q3_K and Q6_K: eight lanes per block, sequential lane reduction
+        float sums[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + size_t(b) * size_t(block_bytes);
+            const int d_at = ty == 11 ? 108 : 208;
+            const float dd = f16_to_f32(uint16_t(blk[d_at]) | (uint16_t(blk[d_at + 1]) << 8));
+            int lanes[8];
+            if (ty == 11) {
+                q3_block(blk, xq + b * 256, lanes);
+            } else {
+                q6_block(blk, xq + b * 256, lanes);
+            }
+            const float dall = fmul(dd, xd[b]);
+            for (int l = 0; l < 8; ++l) {
+                sums[l] = fadd(sums[l], fmul(dall, float(lanes[l])));
+            }
+        }
+        float sumf = 0.0f;
+        for (int l = 0; l < 8; ++l) {
+            sumf = fadd(sumf, sums[l]);
+        }
+        y[r] = sumf;
+        return;
+    }
+    float sumf = 0.0f;
+    float neg = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = row + size_t(b) * size_t(block_bytes);
+        const int8_t* y8 = xq + b * 256;
+        if (ty == 10) {
+            const uint8_t* scales = blk;
+            const uint8_t* q = blk + 16;
+            int summs = 0;
+            for (int j = 0; j < 16; ++j) {
+                int bs = 0;
+                for (int k = 0; k < 16; ++k) {
+                    bs += int(y8[j * 16 + k]);
+                }
+                summs += bs * int(scales[j] >> 4);
+            }
+            int isum = 0;
+            for (int g = 0; g < 8; ++g) {
+                const int shift = 2 * (g % 4);
+                const uint8_t* qq = q + (g / 4) * 32;
+                const int8_t* yy = y8 + g * 32;
+                int lo = 0;
+                int hi = 0;
+                for (int k = 0; k < 16; ++k) {
+                    lo += int(yy[k]) * int((qq[k] >> shift) & 3);
+                    hi += int(yy[16 + k]) * int((qq[16 + k] >> shift) & 3);
+                }
+                isum += int(scales[2 * g] & 0xF) * lo + int(scales[2 * g + 1] & 0xF) * hi;
+            }
+            const float dd = f16_to_f32(uint16_t(blk[80]) | (uint16_t(blk[81]) << 8));
+            const float dmin = f16_to_f32(uint16_t(blk[82]) | (uint16_t(blk[83]) << 8));
+            sumf = fadd(sumf, fmul(fmul(dd, xd[b]), float(isum)));
+            neg = fadd(neg, fmul(fmul(dmin, xd[b]), float(summs)));
+        } else {
+            int total;
+            int sumi;
+            k_block(blk, y8, ty == 13, &total, &sumi);
+            const float dd = f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
+            const float dmin = f16_to_f32(uint16_t(blk[2]) | (uint16_t(blk[3]) << 8));
+            sumf = fadd(sumf, fmul(fmul(dd, xd[b]), float(total)));
+            neg = fadd(neg, fmul(fmul(dmin, xd[b]), float(sumi)));
+        }
+    }
+    y[r] = __fsub_rn(sumf, neg);
 }
 
 __global__ void k_matvec_q8_0_exact(const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y, int n_in,
@@ -777,6 +1063,13 @@ int strata_hip_qk_norm_rope(const float* x, const float* gain, int n_head, int h
     return int(hipGetLastError());
 }
 
+int strata_hip_rope(const float* x, int n_head, int hd, int n_rot, int pos, float theta_scale, int interleaved,
+                    float* out, void* stream) {
+    k_rope<<<n_head, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, n_head, hd, n_rot, pos, theta_scale,
+                                                                    interleaved, out);
+    return int(hipGetLastError());
+}
+
 int strata_hip_kv_append(const float* k, const float* v, float* kc, float* vc, int nkv, int hd, int pos,
                          void* stream) {
     k_kv_append<<<1, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(k, v, kc, vc, nkv, hd, pos);
@@ -790,8 +1083,9 @@ int strata_hip_attention(const float* q, const float* kc, const float* vc, int n
     return int(hipGetLastError());
 }
 
-int strata_hip_router(const float* logits, int n, int k, float* probs, int32_t* ids, float* wts, void* stream) {
-    k_router<<<1, 1, 0, reinterpret_cast<hipStream_t>(stream)>>>(logits, n, k, probs, ids, wts);
+int strata_hip_router(const float* logits, int n, int k, int norm, float* probs, int32_t* ids, float* wts,
+                      void* stream) {
+    k_router<<<1, 1, 0, reinterpret_cast<hipStream_t>(stream)>>>(logits, n, k, norm, probs, ids, wts);
     return int(hipGetLastError());
 }
 
@@ -824,6 +1118,19 @@ int strata_hip_argmax(const float* x, int n, int32_t* out, void* stream) {
 int strata_hip_quantize_q8_0(const float* x, uint16_t* d, int8_t* qs, int n, void* stream) {
     const int blocks = n / 32;
     k_quantize_q8_0<<<(blocks + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, d, qs, n);
+    return int(hipGetLastError());
+}
+
+int strata_hip_quantize_q8_k(const float* x, float* d, int8_t* qs, int n, void* stream) {
+    const int blocks = n / 256;
+    k_quantize_q8_k<<<(blocks + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, d, qs, n);
+    return int(hipGetLastError());
+}
+
+int strata_hip_matvec_q8k(int ty, const uint8_t* w, const float* xd, const int8_t* xq, float* y, int n_in, int n_out,
+                          void* stream) {
+    k_matvec_q8k_exact<<<(n_out + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(ty, w, xd, xq, y, n_in,
+                                                                                               n_out);
     return int(hipGetLastError());
 }
 

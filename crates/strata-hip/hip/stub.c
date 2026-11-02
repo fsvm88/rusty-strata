@@ -28,13 +28,16 @@ int strata_hip_rms_norm(const float* x, const float* w, int n, float eps, float*
 int strata_hip_qk_norm_rope(const float* x, const float* gain, int n_head, int hd, float eps, int pos, float theta_scale, float* out, void* stream) { (void)x; (void)gain; (void)n_head; (void)hd; (void)eps; (void)pos; (void)theta_scale; (void)out; (void)stream; return STUB; }
 int strata_hip_kv_append(const float* k, const float* v, float* kc, float* vc, int nkv, int hd, int pos, void* stream) { (void)k; (void)v; (void)kc; (void)vc; (void)nkv; (void)hd; (void)pos; (void)stream; return STUB; }
 int strata_hip_attention(const float* q, const float* kc, const float* vc, int n_pos, int n_head, int nkv, int hd, float* scores, float* out, void* stream) { (void)q; (void)kc; (void)vc; (void)n_pos; (void)n_head; (void)nkv; (void)hd; (void)scores; (void)out; (void)stream; return STUB; }
-int strata_hip_router(const float* logits, int n, int k, float* probs, int32_t* ids, float* wts, void* stream) { (void)logits; (void)n; (void)k; (void)probs; (void)ids; (void)wts; (void)stream; return STUB; }
+int strata_hip_router(const float* logits, int n, int k, int norm, float* probs, int32_t* ids, float* wts, void* stream) { (void)logits; (void)n; (void)k; (void)norm; (void)probs; (void)ids; (void)wts; (void)stream; return STUB; }
+int strata_hip_rope(const float* x, int n_head, int hd, int n_rot, int pos, float theta_scale, int interleaved, float* out, void* stream) { (void)x; (void)n_head; (void)hd; (void)n_rot; (void)pos; (void)theta_scale; (void)interleaved; (void)out; (void)stream; return STUB; }
 int strata_hip_silu_mul(float* gate, const float* up, int n, void* stream) { (void)gate; (void)up; (void)n; (void)stream; return STUB; }
 int strata_hip_fill_zero(float* a, int n, void* stream) { (void)a; (void)n; (void)stream; return STUB; }
 int strata_hip_add_inplace(float* a, const float* b, int n, void* stream) { (void)a; (void)b; (void)n; (void)stream; return STUB; }
 int strata_hip_axpy_weight(float* out, const float* tmp, float w, int n, void* stream) { (void)out; (void)tmp; (void)w; (void)n; (void)stream; return STUB; }
 int strata_hip_argmax(const float* x, int n, int32_t* out, void* stream) { (void)x; (void)n; (void)out; (void)stream; return STUB; }
 int strata_hip_quantize_q8_0(const float* x, uint16_t* d, int8_t* qs, int n, void* stream) { (void)x; (void)d; (void)qs; (void)n; (void)stream; return STUB; }
+int strata_hip_quantize_q8_k(const float* x, float* d, int8_t* qs, int n, void* stream) { (void)x; (void)d; (void)qs; (void)n; (void)stream; return STUB; }
+int strata_hip_matvec_q8k(int ty, const uint8_t* w, const float* xd, const int8_t* xq, float* y, int n_in, int n_out, void* stream) { (void)ty; (void)w; (void)xd; (void)xq; (void)y; (void)n_in; (void)n_out; (void)stream; return STUB; }
 int strata_hip_matvec_q8_0(const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y, int n_in, int n_out, void* stream) { (void)w; (void)xd; (void)xq; (void)y; (void)n_in; (void)n_out; (void)stream; return STUB; }
 int strata_hip_matvec_f32(const float* w, const float* x, float* y, int n_in, int n_out, void* stream) { (void)w; (void)x; (void)y; (void)n_in; (void)n_out; (void)stream; return STUB; }
 int strata_hip_matvec_f16(const uint16_t* w, const float* x, float* y, int n_in, int n_out, void* stream) { (void)w; (void)x; (void)y; (void)n_in; (void)n_out; (void)stream; return STUB; }

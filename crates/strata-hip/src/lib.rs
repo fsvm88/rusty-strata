@@ -12,6 +12,7 @@
 
 mod ffi;
 
+pub mod moe;
 pub mod qwen3moe;
 
 use std::ffi::CStr;
@@ -430,6 +431,44 @@ impl Hip {
         })
     }
 
+    /// Rotates `n_head` heads without a QK norm: NEOX pairs (`interleaved = false`) or NORM adjacent pairs.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a head length over 256 or an odd rotate length.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope(
+        &self,
+        x: &Buffer,
+        n_head: usize,
+        hd: usize,
+        n_rot: usize,
+        pos: u32,
+        theta_scale: f32,
+        interleaved: bool,
+        out: &Buffer,
+    ) -> Result<(), HipError> {
+        if hd > 256 {
+            return Err(HipError::Invalid(format!("head dimension {hd} over 256")));
+        }
+        if !n_rot.is_multiple_of(2) {
+            return Err(HipError::Invalid(format!("rotate length {n_rot} is odd")));
+        }
+        // SAFETY: each block reads `hd` values and writes `hd` values.
+        check("rope", unsafe {
+            ffi::strata_hip_rope(
+                x.ptr.cast(),
+                n_head as i32,
+                hd as i32,
+                n_rot as i32,
+                pos as i32,
+                theta_scale,
+                i32::from(interleaved),
+                out.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
     /// Appends one token's keys and values to the caches at `pos`.
     ///
     /// # Errors
@@ -512,11 +551,13 @@ impl Hip {
     ///
     /// # Errors
     /// [`HipError::Invalid`] for `k` outside 1..=64.
+    #[allow(clippy::too_many_arguments)]
     pub fn router(
         &self,
         logits: &Buffer,
         n: usize,
         k: usize,
+        norm: bool,
         probs: &Buffer,
         ids: &Buffer,
         wts: &Buffer,
@@ -530,6 +571,7 @@ impl Hip {
                 logits.ptr.cast(),
                 n as i32,
                 k as i32,
+                i32::from(norm),
                 probs.ptr.cast(),
                 ids.ptr.cast(),
                 wts.ptr.cast(),
@@ -629,6 +671,103 @@ impl Hip {
                 d.ptr.cast(),
                 qs.ptr.cast(),
                 n as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Quantises `n` f32 values to Q8_K blocks (`d` f32 per 256, `qs` i8), the CPU's `quantize_q8_k`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `n` is not a multiple of 256.
+    pub fn quantize_q8_k(
+        &self,
+        x: &Buffer,
+        d: &Buffer,
+        qs: &Buffer,
+        n: usize,
+    ) -> Result<(), HipError> {
+        if !n.is_multiple_of(256) {
+            return Err(HipError::Invalid(format!(
+                "Q8_K needs whole 256-blocks, not {n}"
+            )));
+        }
+        // SAFETY: the caller sized `d` and `qs` for `n / 256` blocks.
+        check("quantize_q8_k", unsafe {
+            ffi::strata_hip_quantize_q8_k(
+                x.ptr.cast(),
+                d.ptr.cast(),
+                qs.ptr.cast(),
+                n as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Exact K-quant matvec over an already Q8_K-quantised activation (`kind` is Q2_K, Q3_K, Q4_K, Q5_K or Q6_K).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for another kind.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_q8k(
+        &self,
+        kind: GgmlType,
+        w: &Buffer,
+        d: &Buffer,
+        qs: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), HipError> {
+        self.matvec_q8k_at(kind, w, 0, d, qs, y, n_in, n_out)
+    }
+
+    /// [`Self::matvec_q8k`] over the rows starting at `offset` bytes.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for another kind or a range that does not fit; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_q8k_at(
+        &self,
+        kind: GgmlType,
+        w: &Buffer,
+        offset: usize,
+        d: &Buffer,
+        qs: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), HipError> {
+        let (id, block_bytes) = match kind {
+            GgmlType::Q2K => (10, 84usize),
+            GgmlType::Q3K => (11, 110),
+            GgmlType::Q4K => (12, 144),
+            GgmlType::Q5K => (13, 176),
+            GgmlType::Q6K => (14, 210),
+            other => {
+                return Err(HipError::Invalid(format!(
+                    "{} has no Q8_K matvec",
+                    other.name()
+                )));
+            }
+        };
+        let need = n_out * (n_in / 256) * block_bytes;
+        if offset + need > w.bytes {
+            return Err(HipError::Invalid(format!(
+                "K-quant matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
+                w.bytes
+            )));
+        }
+        // SAFETY: the checked range starts at `offset`; the kernel reads `need` bytes from it.
+        check("matvec_q8k_at", unsafe {
+            ffi::strata_hip_matvec_q8k(
+                id,
+                w.ptr.cast::<u8>().add(offset),
+                d.ptr.cast(),
+                qs.ptr.cast(),
+                y.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
                 self.stream,
             )
         })

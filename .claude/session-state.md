@@ -702,6 +702,22 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - **Next slices:** the other architectures (qwen2moe/mixtral/qwen4exp/qwen35moe), prefill, speculation, slots/prefix
   reuse, and timing against the CPU engine.
 
+## HIP architectures: qwen2moe and mixtral (real files)
+- `crates/strata-hip/src/moe.rs`: a shared loader/forward for `qwen2moe` and `mixtral`, layer-split like qwen3moe.
+  Differences handled: qwen2moe QKV biases, shared expert (`silu(z)/z` gate computed on the host for the CPU's exact
+  value) and unnormalised top-k; mixtral NORM (adjacent-pair) rope, optional biases, renormalised top-k, tied head.
+  A rotate-only kernel (`k_rope`, NEOX/NORM) and the router's `norm` flag were added.
+- **K-quants exact:** the CPU's Q8_K activation quantiser and the Q2_K/Q3_K/Q4_K/Q5_K/Q6_K block integer sums are ported to
+  `kernels.hip`; `Mat` routes those kinds through them (per-matrix Q8_K scratch). IQ4_NL/IQ4_XS/Q2_0 stay native.
+- **Bug found and fixed:** `f16_to_f32` mishandled **subnormal** f16 scales (`mm` shifted twice); a real Q6_K
+  super-scale exposed it. Q6_K went from 0.263 relative to 0 (single block and whole head bit-identical).
+- **Evidence:** synthetic `moe_hip.rs`: qwen2moe/mixtral F32 7.5e-7, Q8_0 **0**, Q2_K 1.9e-7/3.0e-7, tied+biases 2.36e-7.
+  Server `hip_backed.rs`: HipEngine serves qwen2moe and mixtral and reproduces the CPU engine's tokens. Real, 6144 MiB:
+  Qwen1.5-MoE Q2_K **24/24 layers, top-1 5/5, worst 7.710e-2 = 0.78x the 9.835e-2 floor**; Mixtral-8x7B Q2_K **11/32,
+  5/5, 6.210e-2 = 0.34x the 1.804e-1 floor**; qwen3 Q4_K re-run 15/48, 5.656e-2 = 0.68x (was 5.479e-2).
+- **Remaining:** the recurrent `qwen4exp` and `qwen35moe` (delta-net, gated attention, hyper-connections, PLE, QSA) are not
+  ported; prefill/speculation/slots/prefix cache/expert cache and timing are also still open.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

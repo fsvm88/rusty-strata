@@ -1,0 +1,736 @@
+//! The other attention-only MoE architectures on the HIP device: `qwen2moe` and `mixtral` (spec S11-R013, ADR 0019).
+//!
+//! These share `qwen3moe`'s graph (RMS norm, GQA decode attention, softmax router + top-k, SwiGLU experts) with three
+//! differences: `qwen2moe` adds QKV biases, a shared expert with a `silu(z)/z` gate and unnormalised top-k weights, and
+//! `mixtral` uses NORM (adjacent-pair) RoPE and renormalised weights; neither has QK norm. The kernels are the same
+//! exact ones (`Mat`, attention, softmax, SiLU), plus a rotate-only kernel for the no-QK-norm path and the router's
+//! `norm` flag. The layer split, budget plan, host embedding rows and CPU tail are the same as `qwen3moe`.
+
+use std::ops::Range;
+
+use strata_engine::arch::Arch;
+use strata_engine::mixtral::Mixtral;
+use strata_engine::model::{ModelError, SeqState};
+use strata_engine::qwen2moe::Qwen2Moe;
+use strata_gguf::{GgmlType, GgufSet, dequantize_row};
+
+use crate::qwen3moe::{Mat, f32_vec, model_error};
+use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
+
+/// The two architectures this module runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoeFamily {
+    /// `qwen2moe`: QKV biases, shared expert, unnormalised routing, NEOX rope.
+    Qwen2,
+    /// `mixtral` (the `llama` architecture with experts): optional QKV biases, renormalised routing, NORM rope, tied head
+    /// when `output.weight` is absent.
+    Mixtral,
+}
+
+impl MoeFamily {
+    /// The family of `arch`, or `None` when another module owns it.
+    #[must_use]
+    pub fn from_arch(arch: Arch) -> Option<Self> {
+        match arch {
+            Arch::Qwen2Moe => Some(Self::Qwen2),
+            Arch::Mixtral => Some(Self::Mixtral),
+            _ => None,
+        }
+    }
+
+    /// The name the reports use.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Qwen2 => "qwen2moe",
+            Self::Mixtral => "mixtral",
+        }
+    }
+}
+
+/// The common hyperparameters of the two families.
+#[derive(Debug, Clone, Copy)]
+pub struct MoeHp {
+    /// Layers.
+    pub n_layer: usize,
+    /// Model width.
+    pub n_embd: usize,
+    /// Query heads.
+    pub n_head: usize,
+    /// Key/value heads.
+    pub n_head_kv: usize,
+    /// Head dimension.
+    pub head_dim: usize,
+    /// Experts per layer.
+    pub n_expert: usize,
+    /// Experts per token.
+    pub n_expert_used: usize,
+    /// Routed expert width.
+    pub n_ff: usize,
+    /// Shared expert width (0 for mixtral).
+    pub n_ff_shared: usize,
+    /// Vocabulary size.
+    pub n_vocab: usize,
+    /// RMS epsilon.
+    pub eps: f32,
+    /// Whether the weights are renormalised to sum one (mixtral) or used as the softmax probabilities (qwen2moe).
+    pub norm_topk: bool,
+}
+
+/// The CPU reference behind the loader and the tail.
+pub enum CpuMoe<'a> {
+    /// `qwen2moe`.
+    Qwen2(Qwen2Moe<'a>),
+    /// `mixtral`.
+    Mixtral(Mixtral<'a>),
+}
+
+impl<'a> CpuMoe<'a> {
+    fn family(&self) -> MoeFamily {
+        match self {
+            Self::Qwen2(_) => MoeFamily::Qwen2,
+            Self::Mixtral(_) => MoeFamily::Mixtral,
+        }
+    }
+
+    /// The common hyperparameters of the loaded model.
+    pub fn hp(&self) -> MoeHp {
+        match self {
+            Self::Qwen2(m) => MoeHp {
+                n_layer: m.hp.n_layer,
+                n_embd: m.hp.n_embd,
+                n_head: m.hp.n_head,
+                n_head_kv: m.hp.n_head_kv,
+                head_dim: m.hp.head_dim,
+                n_expert: m.hp.n_expert,
+                n_expert_used: m.hp.n_expert_used,
+                n_ff: m.hp.n_ff_exp,
+                n_ff_shared: m.hp.n_ff_shexp,
+                n_vocab: m.hp.n_vocab,
+                eps: m.hp.eps,
+                norm_topk: false,
+            },
+            Self::Mixtral(m) => MoeHp {
+                n_layer: m.hp.n_layer,
+                n_embd: m.hp.n_embd,
+                n_head: m.hp.n_head,
+                n_head_kv: m.hp.n_head_kv,
+                head_dim: m.hp.head_dim,
+                n_expert: m.hp.n_expert,
+                n_expert_used: m.hp.n_expert_used,
+                n_ff: m.hp.n_ff,
+                n_ff_shared: 0,
+                n_vocab: m.hp.n_vocab,
+                eps: m.hp.eps,
+                norm_topk: true,
+            },
+        }
+    }
+
+    /// A fresh CPU reference sequence state.
+    pub fn new_state(&self) -> SeqState {
+        match self {
+            Self::Qwen2(m) => m.new_state(),
+            Self::Mixtral(m) => m.new_state(),
+        }
+    }
+
+    /// Runs one token through the CPU reference.
+    pub fn forward(&self, st: &mut SeqState, token: u32) -> Result<Vec<f32>, ModelError> {
+        match self {
+            Self::Qwen2(m) => m.forward(st, token),
+            Self::Mixtral(m) => m.forward(st, token),
+        }
+    }
+
+    /// Runs a layer range on the CPU reference (the tail of the split).
+    pub fn forward_layers(
+        &self,
+        st: &mut SeqState,
+        hidden: Vec<f32>,
+        layers: Range<usize>,
+        pos: u32,
+    ) -> Result<Vec<f32>, ModelError> {
+        match self {
+            Self::Qwen2(m) => m.forward_layers(st, hidden, layers, pos),
+            Self::Mixtral(m) => m.forward_layers(st, hidden, layers, pos),
+        }
+    }
+
+    /// The CPU reference output norm and head.
+    pub fn head(&self, hidden: &[f32]) -> Result<Vec<f32>, ModelError> {
+        match self {
+            Self::Qwen2(m) => m.head(hidden),
+            Self::Mixtral(m) => m.head(hidden),
+        }
+    }
+
+    fn rope_scaling(&self) -> strata_engine::rope::RopeScaling {
+        match self {
+            Self::Qwen2(m) => m.rope_scaling(),
+            Self::Mixtral(m) => m.rope_scaling(),
+        }
+    }
+}
+
+/// Loads the CPU reference of `family`.
+///
+/// # Errors
+/// [`HipError::Invalid`] for the other architecture or a loader error.
+pub fn cpu_model<'a>(set: &'a GgufSet, family: MoeFamily) -> Result<CpuMoe<'a>, HipError> {
+    match family {
+        MoeFamily::Qwen2 => Qwen2Moe::load(set).map(CpuMoe::Qwen2).map_err(model_error),
+        MoeFamily::Mixtral => Mixtral::load(set).map(CpuMoe::Mixtral).map_err(model_error),
+    }
+}
+
+/// The number of leading layers whose weights fit `budget` bytes (the embedding table, the output head when present and
+/// a 64 MiB scratch allowance included). At least one layer, or an error.
+///
+/// # Errors
+/// [`HipError::Unsupported`] when the first layer alone is over the budget.
+pub fn plan_split(
+    set: &GgufSet,
+    context: usize,
+    budget: u64,
+    family: MoeFamily,
+) -> Result<usize, HipError> {
+    let cpu = cpu_model(set, family)?;
+    let hp = cpu.hp();
+    if context == 0 {
+        return Err(HipError::Invalid("a zero context".into()));
+    }
+    let bytes = |name: &str| -> u64 {
+        set.tensor_info(name).map_or(0, |i| {
+            (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
+        })
+    };
+    let kv = (context * hp.n_head_kv * hp.head_dim * 4 * 2) as u64;
+    let base = bytes("token_embd.weight")
+        + bytes("output_norm.weight")
+        + bytes("output.weight")
+        + 64 * 1024 * 1024;
+    let mut used = base;
+    for il in 0..hp.n_layer {
+        let prefix = format!("blk.{il}.");
+        let mut layer = kv;
+        for name in set.tensor_names().filter(|n| n.starts_with(&prefix)) {
+            layer += bytes(name);
+        }
+        if used + layer > budget {
+            if il == 0 {
+                return Err(HipError::Unsupported(format!(
+                    "one {} layer needs {layer} bytes and the HIP budget is {budget}",
+                    family.name()
+                )));
+            }
+            return Ok(il);
+        }
+        used += layer;
+    }
+    Ok(hp.n_layer)
+}
+
+/// The shared expert of one `qwen2moe` layer.
+struct Shared {
+    gate: Mat,
+    up: Mat,
+    down: Mat,
+    /// The scalar gate projection (`ffn_gate_inp_shexp`), one row of `n_embd`.
+    gate_inp: Mat,
+}
+
+/// One layer's device tensors.
+struct Layer {
+    attn_norm: Buffer,
+    q: Mat,
+    k: Mat,
+    v: Mat,
+    o: Mat,
+    bq: Option<Buffer>,
+    bk: Option<Buffer>,
+    bv: Option<Buffer>,
+    ffn_norm: Buffer,
+    router: Mat,
+    gate: Mat,
+    up: Mat,
+    down: Mat,
+    shared: Option<Shared>,
+}
+
+/// One layer's KV cache on the device.
+struct Kv {
+    k: Buffer,
+    v: Buffer,
+}
+
+/// Reusable activation buffers.
+struct Work {
+    token: Buffer,
+    x: Buffer,
+    cur: Buffer,
+    qraw: Buffer,
+    kraw: Buffer,
+    vraw: Buffer,
+    q: Buffer,
+    k: Buffer,
+    att: Buffer,
+    mixed: Buffer,
+    ffn: Buffer,
+    tmp: Buffer,
+    gate: Buffer,
+    up: Buffer,
+    logits: Buffer,
+    probs: Buffer,
+    ids: Buffer,
+    wts: Buffer,
+    scores: Buffer,
+    scalar: Buffer,
+    q8d: Buffer,
+    q8s: Buffer,
+}
+
+/// The shapes the buffers are sized for.
+struct Shape {
+    e: usize,
+    hd: usize,
+    n_head: usize,
+    nkv: usize,
+    qdim: usize,
+    kvdim: usize,
+    ff: usize,
+    experts: usize,
+    used: usize,
+    vocab: usize,
+    context: usize,
+    q8_n: usize,
+}
+
+impl Work {
+    fn new(hip: &Hip, w: &Shape) -> Result<Self, HipError> {
+        let f = |n: usize| f32_buffer(hip, n);
+        Ok(Self {
+            token: hip.alloc(4)?,
+            x: f(w.e)?,
+            cur: f(w.e)?,
+            qraw: f(w.qdim)?,
+            kraw: f(w.kvdim)?,
+            vraw: f(w.kvdim)?,
+            q: f(w.qdim)?,
+            k: f(w.kvdim)?,
+            att: f(w.qdim)?,
+            mixed: f(w.e)?,
+            ffn: f(w.e)?,
+            tmp: f(w.e)?,
+            gate: f(w.ff)?,
+            up: f(w.ff)?,
+            logits: f(w.vocab)?,
+            probs: f(w.experts)?,
+            ids: hip.alloc(w.used * 4)?,
+            wts: hip.alloc(w.used * 4)?,
+            scores: f(w.context * w.n_head)?,
+            scalar: f(1)?,
+            q8d: hip.alloc(w.q8_n.div_ceil(32) * 2)?,
+            q8s: hip.alloc(w.q8_n.div_ceil(32) * 32)?,
+        })
+    }
+}
+
+/// A `qwen2moe` or `mixtral` model on the HIP device, layer-split like [`crate::qwen3moe::HipQwen3Moe`].
+pub struct HipMoe<'a> {
+    cpu: CpuMoe<'a>,
+    cpu_state: SeqState,
+    hip: Hip,
+    context: usize,
+    split: usize,
+    theta_scale: f32,
+    norm_rope: bool,
+    tok_embd: Mat,
+    embed_host: Option<&'a [u8]>,
+    output_norm: Option<Buffer>,
+    output: Option<Mat>,
+    layers: Vec<Layer>,
+    kv: Vec<Kv>,
+    work: Work,
+    shape: Shape,
+    hp: MoeHp,
+    pos: usize,
+}
+
+impl<'a> HipMoe<'a> {
+    /// Loads every layer onto the device.
+    ///
+    /// # Errors
+    /// As [`Self::load_split`].
+    pub fn load(
+        hip: Hip,
+        set: &'a GgufSet,
+        context: usize,
+        family: MoeFamily,
+    ) -> Result<Self, HipError> {
+        let n = cpu_model(set, family)?.hp().n_layer;
+        Self::load_split(hip, set, context, n, family)
+    }
+
+    /// Loads the first `split` layers; the rest and the head run on the CPU when `split < n_layer`.
+    ///
+    /// # Errors
+    /// [`HipError::Unsupported`] for an unsupported kind or a split outside `1..=n_layer`; [`HipError::Invalid`] for a
+    /// shape mismatch.
+    pub fn load_split(
+        hip: Hip,
+        set: &'a GgufSet,
+        context: usize,
+        split: usize,
+        family: MoeFamily,
+    ) -> Result<Self, HipError> {
+        let cpu = cpu_model(set, family)?;
+        let hp = cpu.hp();
+        if context == 0 {
+            return Err(HipError::Invalid("a zero context".into()));
+        }
+        if split == 0 || split > hp.n_layer {
+            return Err(HipError::Invalid(format!(
+                "split {split} outside 1..={}",
+                hp.n_layer
+            )));
+        }
+        let scaling = cpu.rope_scaling();
+        if !scaling.is_none() {
+            return Err(HipError::Unsupported(
+                "rope scaling (linear/yarn) is not ported to the HIP kernel".into(),
+            ));
+        }
+        let theta_scale = (scaling.freq_base as f32).powf(-2.0 / hp.head_dim as f32);
+        let (e, hd, nh, nkv, ne, nff, nsh, nv) = (
+            hp.n_embd,
+            hp.head_dim,
+            hp.n_head,
+            hp.n_head_kv,
+            hp.n_expert,
+            hp.n_ff,
+            hp.n_ff_shared,
+            hp.n_vocab,
+        );
+        let ff = nff.max(nsh);
+        let shape = Shape {
+            e,
+            hd,
+            n_head: nh,
+            nkv,
+            qdim: nh * hd,
+            kvdim: nkv * hd,
+            ff,
+            experts: ne,
+            used: hp.n_expert_used,
+            vocab: nv,
+            context,
+            q8_n: e.max(ff).max(nh * hd).max(nkv * hd),
+        };
+        let tok_embd = Mat::load(&hip, set, "token_embd.weight", e, nv, 1)?;
+        let embed_host = if matches!(
+            tok_embd.kind,
+            GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0
+        ) {
+            None
+        } else {
+            Some(
+                set.tensor_data("token_embd.weight")
+                    .map_err(|e| HipError::Invalid(format!("token_embd.weight: {e}")))?,
+            )
+        };
+        let (output_norm, output) = if split == hp.n_layer {
+            let norm = f32_buffer_of(&hip, &f32_vec(set, "output_norm.weight", e)?)?;
+            let output = if set.tensor_info("output.weight").is_some() {
+                Some(Mat::load(&hip, set, "output.weight", e, nv, 1)?)
+            } else if family == MoeFamily::Qwen2 {
+                return Err(HipError::Invalid(
+                    "qwen2moe requires output.weight (no tied fallback)".into(),
+                ));
+            } else {
+                None
+            };
+            (Some(norm), output)
+        } else {
+            (None, None)
+        };
+        let mut layers = Vec::with_capacity(split);
+        for il in 0..split {
+            let t = |s: &str| format!("blk.{il}.{s}");
+            let bias = |name: &str, n: usize| -> Result<Option<Buffer>, HipError> {
+                if set.tensor_info(name).is_some() {
+                    Ok(Some(f32_buffer_of(&hip, &f32_vec(set, name, n)?)?))
+                } else {
+                    Ok(None)
+                }
+            };
+            let shared = if family == MoeFamily::Qwen2 {
+                Some(Shared {
+                    gate: Mat::load(&hip, set, &t("ffn_gate_shexp.weight"), e, nsh, 1)?,
+                    up: Mat::load(&hip, set, &t("ffn_up_shexp.weight"), e, nsh, 1)?,
+                    down: Mat::load(&hip, set, &t("ffn_down_shexp.weight"), nsh, e, 1)?,
+                    gate_inp: Mat::load(&hip, set, &t("ffn_gate_inp_shexp.weight"), e, 1, 1)?,
+                })
+            } else {
+                None
+            };
+            layers.push(Layer {
+                attn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_norm.weight"), e)?)?,
+                q: Mat::load(&hip, set, &t("attn_q.weight"), e, nh * hd, 1)?,
+                k: Mat::load(&hip, set, &t("attn_k.weight"), e, nkv * hd, 1)?,
+                v: Mat::load(&hip, set, &t("attn_v.weight"), e, nkv * hd, 1)?,
+                o: Mat::load(&hip, set, &t("attn_output.weight"), nh * hd, e, 1)?,
+                bq: bias(&t("attn_q.bias"), nh * hd)?,
+                bk: bias(&t("attn_k.bias"), nkv * hd)?,
+                bv: bias(&t("attn_v.bias"), nkv * hd)?,
+                ffn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("ffn_norm.weight"), e)?)?,
+                router: Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?,
+                gate: Mat::load(&hip, set, &t("ffn_gate_exps.weight"), e, nff, ne)?,
+                up: Mat::load(&hip, set, &t("ffn_up_exps.weight"), e, nff, ne)?,
+                down: Mat::load(&hip, set, &t("ffn_down_exps.weight"), nff, e, ne)?,
+                shared,
+            });
+        }
+        let mut kv = Vec::with_capacity(split);
+        for _ in 0..split {
+            kv.push(Kv {
+                k: f32_buffer(&hip, context * shape.kvdim)?,
+                v: f32_buffer(&hip, context * shape.kvdim)?,
+            });
+        }
+        let work = Work::new(&hip, &shape)?;
+        let cpu_state = cpu.new_state();
+        Ok(Self {
+            cpu,
+            cpu_state,
+            hip,
+            context,
+            split,
+            theta_scale,
+            norm_rope: family == MoeFamily::Mixtral,
+            tok_embd,
+            embed_host,
+            output_norm,
+            output,
+            layers,
+            kv,
+            work,
+            shape,
+            hp,
+            pos: 0,
+        })
+    }
+
+    /// The architecture.
+    #[must_use]
+    pub fn family(&self) -> MoeFamily {
+        self.cpu.family()
+    }
+
+    /// The number of layers on the device.
+    #[must_use]
+    pub fn device_layers(&self) -> usize {
+        self.split
+    }
+
+    /// The number of layers in the model.
+    #[must_use]
+    pub fn total_layers(&self) -> usize {
+        self.hp.n_layer
+    }
+
+    /// The device.
+    #[must_use]
+    pub fn hip(&self) -> &Hip {
+        &self.hip
+    }
+
+    /// The next position this sequence will write.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// Drops the sequence state.
+    pub fn reset(&mut self) {
+        self.pos = 0;
+        self.cpu_state = self.cpu.new_state();
+    }
+
+    /// Runs one token and returns its logits.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a token outside the vocabulary or a full context; [`HipError::Hip`] on a device fault.
+    pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, HipError> {
+        let s = &self.shape;
+        if token as usize >= s.vocab {
+            return Err(HipError::Invalid(format!(
+                "token {token} outside the vocabulary {}",
+                s.vocab
+            )));
+        }
+        if self.pos >= self.context {
+            return Err(HipError::Invalid(format!(
+                "context {} is full",
+                self.context
+            )));
+        }
+        let pos = self.pos;
+        let hip = &self.hip;
+        let w = &mut self.work;
+        let q8 = Some((&w.q8d, &w.q8s));
+        if let Some(data) = self.embed_host {
+            let rb = Mat::row_bytes(self.tok_embd.kind, s.e);
+            let at = token as usize * rb;
+            let mut row = vec![0f32; s.e];
+            dequantize_row(
+                self.tok_embd.kind,
+                data.get(at..at + rb).ok_or_else(|| {
+                    HipError::Invalid(format!("embedding row {token} outside the table"))
+                })?,
+                &mut row,
+            )
+            .map_err(|e| HipError::Invalid(format!("embedding row {token}: {e}")))?;
+            hip.upload_f32(&w.x, &row)?;
+        } else {
+            let tok = i32::try_from(token).map_err(|_| HipError::Invalid("token".into()))?;
+            hip.upload(&w.token, &tok.to_le_bytes())?;
+            hip.embed(
+                self.tok_embd.kind,
+                &self.tok_embd.buf,
+                &w.token,
+                1,
+                &w.x,
+                s.e,
+            )?;
+        }
+        let layers = &self.layers;
+        let kv = &mut self.kv;
+        for (il, layer) in layers.iter().enumerate() {
+            hip.rms_norm(&w.x, &layer.attn_norm, s.e, self.hp.eps, &w.cur)?;
+            hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
+            layer.q.matvec(hip, None, &w.cur, q8, &w.qraw)?;
+            layer.k.matvec(hip, None, &w.cur, q8, &w.kraw)?;
+            layer.v.matvec(hip, None, &w.cur, q8, &w.vraw)?;
+            if let Some(bq) = &layer.bq {
+                hip.add_inplace(&w.qraw, bq, s.qdim)?;
+            }
+            if let Some(bk) = &layer.bk {
+                hip.add_inplace(&w.kraw, bk, s.kvdim)?;
+            }
+            if let Some(bv) = &layer.bv {
+                hip.add_inplace(&w.vraw, bv, s.kvdim)?;
+            }
+            hip.rope(
+                &w.qraw,
+                s.n_head,
+                s.hd,
+                s.hd,
+                pos as u32,
+                self.theta_scale,
+                self.norm_rope,
+                &w.q,
+            )?;
+            hip.rope(
+                &w.kraw,
+                s.nkv,
+                s.hd,
+                s.hd,
+                pos as u32,
+                self.theta_scale,
+                self.norm_rope,
+                &w.k,
+            )?;
+            hip.kv_append(&w.k, &w.vraw, &kv[il].k, &kv[il].v, s.nkv, s.hd, pos)?;
+            hip.attention(
+                &w.q,
+                &kv[il].k,
+                &kv[il].v,
+                pos + 1,
+                s.n_head,
+                s.nkv,
+                s.hd,
+                &w.scores,
+                &w.att,
+            )?;
+            hip.quantize_q8_0(&w.att, &w.q8d, &w.q8s, s.qdim)?;
+            layer.o.matvec(hip, None, &w.att, q8, &w.mixed)?;
+            hip.add_inplace(&w.mixed, &w.x, s.e)?;
+            hip.rms_norm(&w.mixed, &layer.ffn_norm, s.e, self.hp.eps, &w.cur)?;
+            hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
+            layer.router.matvec(hip, None, &w.cur, q8, &w.logits)?;
+            hip.router(
+                &w.logits,
+                s.experts,
+                s.used,
+                self.hp.norm_topk,
+                &w.probs,
+                &w.ids,
+                &w.wts,
+            )?;
+            let ids = hip.download_i32(&w.ids, s.used)?;
+            let wts = hip.download_f32(&w.wts, s.used)?;
+            hip.fill_zero(&w.ffn, s.e)?;
+            for (&expert, &weight) in ids.iter().zip(&wts) {
+                let expert = usize::try_from(expert)
+                    .map_err(|_| HipError::Invalid(format!("negative expert {expert}")))?;
+                if expert >= s.experts {
+                    return Err(HipError::Invalid(format!(
+                        "expert {expert} outside {}",
+                        s.experts
+                    )));
+                }
+                hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
+                layer.gate.matvec(hip, Some(expert), &w.cur, q8, &w.gate)?;
+                layer.up.matvec(hip, Some(expert), &w.cur, q8, &w.up)?;
+                hip.silu_mul(&w.gate, &w.up, self.hp.n_ff)?;
+                hip.quantize_q8_0(&w.gate, &w.q8d, &w.q8s, self.hp.n_ff)?;
+                layer.down.matvec(hip, Some(expert), &w.gate, q8, &w.tmp)?;
+                hip.axpy_weight(&w.ffn, &w.tmp, weight, s.e)?;
+            }
+            if let Some(shared) = &layer.shared {
+                // the last expert's down matvec left its own activation in the Q8_0 scratch
+                hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
+                shared.gate.matvec(hip, None, &w.cur, q8, &w.gate)?;
+                shared.up.matvec(hip, None, &w.cur, q8, &w.up)?;
+                hip.silu_mul(&w.gate, &w.up, self.hp.n_ff_shared)?;
+                hip.quantize_q8_0(&w.gate, &w.q8d, &w.q8s, self.hp.n_ff_shared)?;
+                shared.down.matvec(hip, None, &w.gate, q8, &w.tmp)?;
+                shared.gate_inp.matvec(hip, None, &w.cur, q8, &w.scalar)?;
+                let z = hip.download_f32(&w.scalar, 1)?[0];
+                let gate = strata_engine::ops::silu(z) / z;
+                hip.axpy_weight(&w.ffn, &w.tmp, gate, s.e)?;
+                // the expert loop's last quantised activation is the shared gate's; the next layer re-quantises `cur`
+            }
+            hip.add_inplace(&w.mixed, &w.ffn, s.e)?;
+            std::mem::swap(&mut w.x, &mut w.mixed);
+        }
+        if self.split < self.hp.n_layer {
+            let hidden = hip.download_f32(&w.x, s.e)?;
+            let hidden = self
+                .cpu
+                .forward_layers(
+                    &mut self.cpu_state,
+                    hidden,
+                    self.split..self.hp.n_layer,
+                    pos as u32,
+                )
+                .map_err(model_error)?;
+            let logits = self.cpu.head(&hidden).map_err(model_error)?;
+            self.pos += 1;
+            return Ok(logits);
+        }
+        let norm = self
+            .output_norm
+            .as_ref()
+            .ok_or_else(|| HipError::Invalid("the whole-model head has no output norm".into()))?;
+        hip.rms_norm(&w.x, norm, s.e, self.hp.eps, &w.cur)?;
+        hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
+        let q8 = Some((&w.q8d, &w.q8s));
+        let head = self.output.as_ref().unwrap_or(&self.tok_embd);
+        head.matvec(hip, None, &w.cur, q8, &w.logits)?;
+        let logits = hip.download_f32(&w.logits, s.vocab)?;
+        self.pos += 1;
+        Ok(logits)
+    }
+}

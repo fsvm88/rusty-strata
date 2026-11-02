@@ -15,36 +15,46 @@ use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// The error bridge from the CPU engine's loader.
-fn model_error(e: ModelError) -> HipError {
+pub(crate) fn model_error(e: ModelError) -> HipError {
     HipError::Invalid(e.to_string())
 }
 
 /// Whether `kind` is one of the exact matvec kinds.
-fn exact_kind(kind: GgmlType) -> bool {
+pub(crate) fn exact_kind(kind: GgmlType) -> bool {
     matches!(
         kind,
-        GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0
+        GgmlType::F32
+            | GgmlType::F16
+            | GgmlType::Bf16
+            | GgmlType::Q8_0
+            | GgmlType::Q2K
+            | GgmlType::Q3K
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
     )
 }
 
 /// A weight matrix on the device: `rows` outputs of `cols` inputs, optionally `experts` fused copies.
-struct Mat {
-    kind: GgmlType,
-    buf: Buffer,
-    cols: usize,
-    rows: usize,
+pub(crate) struct Mat {
+    pub(crate) kind: GgmlType,
+    pub(crate) buf: Buffer,
+    pub(crate) cols: usize,
+    pub(crate) rows: usize,
     /// Bytes of one copy (one expert, or the whole matrix when `experts == 1`).
     per_expert: usize,
     /// One Q8_1 scratch block per input for the vendored native kernels (`None` on the exact path).
     native_scratch: Option<Buffer>,
+    /// The Q8_K activation scratch for a Q2_K matrix (`None` for the other kinds).
+    q8k: Option<(Buffer, Buffer)>,
 }
 
 impl Mat {
-    fn row_bytes(kind: GgmlType, cols: usize) -> usize {
+    pub(crate) fn row_bytes(kind: GgmlType, cols: usize) -> usize {
         (cols / kind.block_elems()) * kind.block_bytes()
     }
 
-    fn load(
+    pub(crate) fn load(
         hip: &Hip,
         set: &GgufSet,
         name: &str,
@@ -60,7 +70,9 @@ impl Mat {
         } else {
             vec![cols as u64, rows as u64]
         };
-        if info.dims != want {
+        // one-row tensors are stored as a plain vector in the GGUF (for example the shared-expert gate)
+        let vector_ok = experts == 1 && rows == 1 && info.dims == [cols as u64];
+        if info.dims != want && !vector_ok {
             return Err(HipError::Invalid(format!(
                 "{name}: dims {:?}, expected {want:?}",
                 info.dims
@@ -95,6 +107,17 @@ impl Mat {
         } else {
             Some(hip.alloc(Hip::q8_1_bytes(cols, 1))?)
         };
+        let q8k = if matches!(
+            kind,
+            GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+        ) {
+            Some((
+                hip.alloc(cols.div_ceil(256) * 4)?,
+                hip.alloc(cols.div_ceil(256) * 256)?,
+            ))
+        } else {
+            None
+        };
         Ok(Self {
             kind,
             buf,
@@ -102,11 +125,12 @@ impl Mat {
             rows,
             per_expert,
             native_scratch,
+            q8k,
         })
     }
 
     /// `y = row-block(expert) * x`; `q8` is the quantised activation (Q8_0 weights only).
-    fn matvec(
+    pub(crate) fn matvec(
         &self,
         hip: &Hip,
         expert: Option<usize>,
@@ -127,6 +151,13 @@ impl Mat {
                     HipError::Invalid("a Q8_0 matvec needs the quantised activation".into())
                 })?;
                 hip.matvec_q8_0_at(&self.buf, offset, d, qs, y, self.cols, self.rows)
+            }
+            GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => {
+                let (d, qs) = self.q8k.as_ref().ok_or_else(|| {
+                    HipError::Invalid("K-quant matvec without Q8_K scratch".into())
+                })?;
+                hip.quantize_q8_k(x, d, qs, self.cols)?;
+                hip.matvec_q8k_at(self.kind, &self.buf, offset, d, qs, y, self.cols, self.rows)
             }
             kind => {
                 let scratch = self
@@ -308,7 +339,7 @@ pub fn plan_split(set: &GgufSet, context: usize, budget: u64) -> Result<usize, H
 }
 
 /// Converts a one-dimensional f32/F16/BF16 tensor to host f32 (the CPU engine's `f32_tensor`).
-fn f32_vec(set: &GgufSet, name: &str, n: usize) -> Result<Vec<f32>, HipError> {
+pub(crate) fn f32_vec(set: &GgufSet, name: &str, n: usize) -> Result<Vec<f32>, HipError> {
     let info = set
         .tensor_info(name)
         .ok_or_else(|| HipError::Invalid(format!("missing tensor {name}")))?;
@@ -590,7 +621,7 @@ impl<'a> HipQwen3Moe<'a> {
             hip.rms_norm(&w.mixed, &layer.ffn_norm, s.e, self.cpu.hp.eps, &w.cur)?;
             hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
             layer.router.matvec(hip, None, &w.cur, q8, &w.logits)?;
-            hip.router(&w.logits, s.experts, s.used, &w.probs, &w.ids, &w.wts)?;
+            hip.router(&w.logits, s.experts, s.used, true, &w.probs, &w.ids, &w.wts)?;
             let ids = hip.download_i32(&w.ids, s.used)?;
             let wts = hip.download_f32(&w.wts, s.used)?;
             hip.fill_zero(&w.ffn, s.e)?;

@@ -1,6 +1,7 @@
-//! The HIP (ROCm) engine: a whole `qwen3moe` model on the AMD device behind the `hip` feature (spec S11-R013, ADR 0009).
+//! The HIP (ROCm) engine: `qwen3moe`, `qwen2moe` or `mixtral` on the AMD device behind the `hip` feature (spec S11-R013,
+//! ADR 0019).
 //!
-//! Scope of the first slice: one `qwen3moe` file whose tensor kinds the HIP kernels cover (F32/F16/BF16/Q8_0 exactly,
+//! Scope of the first slice: one of those files whose tensor kinds the HIP kernels cover (F32/F16/BF16/Q8_0 exactly,
 //! the vendored native quantised matvecs for Q3_K/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS/Q2_0), a f32 KV cache, greedy or sampled
 //! decoding, and no speculation, prefix cache, slot files, KV window or expert cache. Requests are serialized by a
 //! mutex (one sequence state).
@@ -13,6 +14,7 @@ use strata_engine::arch::Arch;
 use strata_engine::sampler::sample_token;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
+use strata_hip::moe::{HipMoe, MoeFamily};
 use strata_hip::qwen3moe::HipQwen3Moe;
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
@@ -28,7 +30,7 @@ pub enum HipLoadError {
     /// No AMD GPU is visible to the ROCm runtime.
     #[error("no AMD GPU visible to the ROCm runtime")]
     NoDevice,
-    /// The file is not a `qwen3moe` model.
+    /// The file is not one of the HIP architectures.
     #[error("{0}")]
     Architecture(String),
     /// A tensor kind or feature the HIP slice does not run.
@@ -39,9 +41,62 @@ pub enum HipLoadError {
     Failed(String),
 }
 
+/// A loaded model: one of the HIP architecture modules, its sequence state, and the mapping it borrows.
+enum LoadedModel {
+    /// `qwen3moe`.
+    Qwen3(HipQwen3Moe<'static>),
+    /// `qwen2moe` or `mixtral`.
+    Moe(HipMoe<'static>),
+}
+
+impl LoadedModel {
+    fn forward(&mut self, token: u32) -> Result<Vec<f32>, strata_hip::HipError> {
+        match self {
+            Self::Qwen3(m) => m.forward(token),
+            Self::Moe(m) => m.forward(token),
+        }
+    }
+    fn reset(&mut self) {
+        match self {
+            Self::Qwen3(m) => m.reset(),
+            Self::Moe(m) => m.reset(),
+        }
+    }
+    fn position(&self) -> usize {
+        match self {
+            Self::Qwen3(m) => m.position(),
+            Self::Moe(m) => m.position(),
+        }
+    }
+    fn device_layers(&self) -> usize {
+        match self {
+            Self::Qwen3(m) => m.device_layers(),
+            Self::Moe(m) => m.device_layers(),
+        }
+    }
+    fn total_layers(&self) -> usize {
+        match self {
+            Self::Qwen3(m) => m.total_layers(),
+            Self::Moe(m) => m.total_layers(),
+        }
+    }
+    fn hip(&self) -> &Hip {
+        match self {
+            Self::Qwen3(m) => m.hip(),
+            Self::Moe(m) => m.hip(),
+        }
+    }
+    fn arch(&self) -> &'static str {
+        match self {
+            Self::Qwen3(_) => "qwen3moe",
+            Self::Moe(m) => m.family().name(),
+        }
+    }
+}
+
 /// A loaded model: the HIP sequence state and the mapping it borrows.
 struct Loaded {
-    model: Mutex<HipQwen3Moe<'static>>,
+    model: Mutex<LoadedModel>,
     #[allow(dead_code)] // owned only to keep the mapping alive; drops after `model`
     set: Box<GgufSet>,
 }
@@ -61,9 +116,10 @@ impl Loaded {
         set.check_complete()
             .map_err(|e| HipLoadError::Failed(e.to_string()))?;
         let arch = Arch::from_gguf(&set).map_err(|e| HipLoadError::Architecture(e.to_string()))?;
-        if arch != Arch::Qwen3Moe {
+        let family = MoeFamily::from_arch(arch);
+        if arch != Arch::Qwen3Moe && family.is_none() {
             return Err(HipLoadError::Architecture(format!(
-                "the HIP engine runs qwen3moe only, not {}",
+                "the HIP engine runs qwen3moe, qwen2moe and mixtral, not {}",
                 arch.name()
             )));
         }
@@ -77,19 +133,28 @@ impl Loaded {
         if let Some(cap) = cap_bytes {
             budget = budget.min(cap);
         }
-        let split =
-            strata_hip::qwen3moe::plan_split(&set, context, budget).map_err(|e| match e {
-                strata_hip::HipError::Unsupported(what) => HipLoadError::Unsupported(what),
-                other => HipLoadError::Failed(other.to_string()),
-            })?;
         // SAFETY: `set` is heap-allocated and owned by the returned `Loaded`, which drops `model` (the only borrower)
         // before `set`; the 'static lifetime never escapes this struct's methods.
         let static_set: &'static GgufSet = unsafe { &*std::ptr::from_ref::<GgufSet>(&*set) };
-        let model =
-            HipQwen3Moe::load_split(hip, static_set, context, split).map_err(|e| match e {
-                strata_hip::HipError::Unsupported(what) => HipLoadError::Unsupported(what),
-                other => HipLoadError::Failed(other.to_string()),
-            })?;
+        let map = |e: strata_hip::HipError| match e {
+            strata_hip::HipError::Unsupported(what) => HipLoadError::Unsupported(what),
+            other => HipLoadError::Failed(other.to_string()),
+        };
+        let model = match family {
+            Some(family) => {
+                let split =
+                    strata_hip::moe::plan_split(&set, context, budget, family).map_err(map)?;
+                LoadedModel::Moe(
+                    HipMoe::load_split(hip, static_set, context, split, family).map_err(map)?,
+                )
+            }
+            None => {
+                let split = strata_hip::qwen3moe::plan_split(&set, context, budget).map_err(map)?;
+                LoadedModel::Qwen3(
+                    HipQwen3Moe::load_split(hip, static_set, context, split).map_err(map)?,
+                )
+            }
+        };
         Ok(Self {
             model: Mutex::new(model),
             set,
@@ -97,7 +162,7 @@ impl Loaded {
     }
 }
 
-/// A `qwen3moe` model served by the HIP backend.
+/// A `qwen3moe`, `qwen2moe` or `mixtral` model served by the HIP backend.
 pub struct HipEngine {
     tok: Tokenizer,
     template: ChatTemplate,
@@ -165,9 +230,10 @@ impl HipEngine {
                 let m = l.model.lock().expect("model mutex");
                 let info = m.hip().info();
                 format!(
-                    "HIP {} ({} MiB free): {} of {} layers on the device, context {}",
+                    "HIP {} ({} MiB free): {} {} of {} layers on the device, context {}",
                     info.name,
                     info.free_bytes >> 20,
+                    m.arch(),
                     m.device_layers(),
                     m.total_layers(),
                     self.context

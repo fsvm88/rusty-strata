@@ -81,6 +81,17 @@ unsafe extern "C" {
         out: *mut f32,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_rope(
+        x: *const f32,
+        n_head: c_int,
+        hd: c_int,
+        n_rot: c_int,
+        pos: c_int,
+        theta_scale: f32,
+        interleaved: c_int,
+        out: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_kv_append(
         k: *const f32,
         v: *const f32,
@@ -107,6 +118,7 @@ unsafe extern "C" {
         logits: *const f32,
         n: c_int,
         k: c_int,
+        norm: c_int,
         probs: *mut f32,
         ids: *mut i32,
         wts: *mut f32,
@@ -143,6 +155,23 @@ unsafe extern "C" {
         d: *mut u16,
         qs: *mut i8,
         n: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_quantize_q8_k(
+        x: *const f32,
+        d: *mut f32,
+        qs: *mut i8,
+        n: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_matvec_q8k(
+        ty: c_int,
+        w: *const u8,
+        xd: *const f32,
+        xq: *const i8,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_matvec_q8_0(
