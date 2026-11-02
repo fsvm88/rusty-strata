@@ -32,7 +32,12 @@ int strata_hip_gdn_conv(float* state, const float* qkv, const float* w, float* o
 int strata_hip_gdn_l2(float* x, int rows, int cols, float eps, void* stream) { (void)x; (void)rows; (void)cols; (void)eps; (void)stream; return STUB; }
 int strata_hip_gdn_scale(float* x, int n, float scale, void* stream) { (void)x; (void)n; (void)scale; (void)stream; return STUB; }
 int strata_hip_gdn_delta(float* state, const float* q, const float* k, const float* v, const float* g, const float* beta, float* out, int n_v, int n_k, int hd, void* stream) { (void)state; (void)q; (void)k; (void)v; (void)g; (void)beta; (void)out; (void)n_v; (void)n_k; (void)hd; (void)stream; return STUB; }
-int strata_hip_gdn_norm_gate(const float* o, const float* z, const float* norm, float eps, int n_v, int hd, float* out, void* stream) { (void)o; (void)z; (void)norm; (void)eps; (void)n_v; (void)hd; (void)out; (void)stream; return STUB; }
+int strata_hip_gdn_norm_gate(const float* o, const float* z, const float* norm, float eps, int n_v, int hd, int sigmoid_gate, float* out, void* stream) { (void)o; (void)z; (void)norm; (void)eps; (void)n_v; (void)hd; (void)sigmoid_gate; (void)out; (void)stream; return STUB; }
+int strata_hip_repeat(const float* x, int n, int times, float* out, void* stream) { (void)x; (void)n; (void)times; (void)out; (void)stream; return STUB; }
+int strata_hip_hc_norm(const float* res, const float* norm, int e, int h, float eps, float* xn, void* stream) { (void)res; (void)norm; (void)e; (void)h; (void)eps; (void)xn; (void)stream; return STUB; }
+int strata_hip_silu_scale(float* x, int n, float scale, void* stream) { (void)x; (void)n; (void)scale; (void)stream; return STUB; }
+int strata_hip_hc_sum(const float* xn, const float* gate, int e, int h, float* out, void* stream) { (void)xn; (void)gate; (void)e; (void)h; (void)out; (void)stream; return STUB; }
+int strata_hip_hc_combine(float* res, const float* block_out, const float* inject, int e, int h, void* stream) { (void)res; (void)block_out; (void)inject; (void)e; (void)h; (void)stream; return STUB; }
 int strata_hip_split_qgate(const float* qfull, float* q, float* gate, int n_head, int hd, void* stream) { (void)qfull; (void)q; (void)gate; (void)n_head; (void)hd; (void)stream; return STUB; }
 int strata_hip_router(const float* logits, int n, int k, int norm, float* probs, int32_t* ids, float* wts, void* stream) { (void)logits; (void)n; (void)k; (void)norm; (void)probs; (void)ids; (void)wts; (void)stream; return STUB; }
 int strata_hip_rope(const float* x, int n_head, int hd, int n_rot, int pos, float theta_scale, int interleaved, float* out, void* stream) { (void)x; (void)n_head; (void)hd; (void)n_rot; (void)pos; (void)theta_scale; (void)interleaved; (void)out; (void)stream; return STUB; }

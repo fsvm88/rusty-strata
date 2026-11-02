@@ -14,6 +14,7 @@ use strata_engine::arch::Arch;
 use strata_engine::sampler::sample_token;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
+use strata_hip::model4::HipQwen4;
 use strata_hip::model35::HipQwen35;
 use strata_hip::moe::{HipMoe, MoeFamily};
 use strata_hip::qwen3moe::HipQwen3Moe;
@@ -51,6 +52,8 @@ enum LoadedModel {
     Moe(HipMoe<'static>),
     /// `qwen35moe`.
     Qwen35(HipQwen35<'static>),
+    /// `qwen4exp`.
+    Qwen4(HipQwen4<'static>),
 }
 
 impl LoadedModel {
@@ -59,6 +62,7 @@ impl LoadedModel {
             Self::Qwen3(m) => m.forward(token),
             Self::Moe(m) => m.forward(token),
             Self::Qwen35(m) => m.forward(token),
+            Self::Qwen4(m) => m.forward(token),
         }
     }
     fn reset(&mut self) {
@@ -66,6 +70,7 @@ impl LoadedModel {
             Self::Qwen3(m) => m.reset(),
             Self::Moe(m) => m.reset(),
             Self::Qwen35(m) => m.reset(),
+            Self::Qwen4(m) => m.reset(),
         }
     }
     fn position(&self) -> usize {
@@ -73,6 +78,7 @@ impl LoadedModel {
             Self::Qwen3(m) => m.position(),
             Self::Moe(m) => m.position(),
             Self::Qwen35(m) => m.position(),
+            Self::Qwen4(m) => m.position(),
         }
     }
     fn device_layers(&self) -> usize {
@@ -80,6 +86,7 @@ impl LoadedModel {
             Self::Qwen3(m) => m.device_layers(),
             Self::Moe(m) => m.device_layers(),
             Self::Qwen35(m) => m.device_layers(),
+            Self::Qwen4(m) => m.device_layers(),
         }
     }
     fn total_layers(&self) -> usize {
@@ -87,6 +94,7 @@ impl LoadedModel {
             Self::Qwen3(m) => m.total_layers(),
             Self::Moe(m) => m.total_layers(),
             Self::Qwen35(m) => m.total_layers(),
+            Self::Qwen4(m) => m.total_layers(),
         }
     }
     fn hip(&self) -> &Hip {
@@ -94,6 +102,7 @@ impl LoadedModel {
             Self::Qwen3(m) => m.hip(),
             Self::Moe(m) => m.hip(),
             Self::Qwen35(m) => m.hip(),
+            Self::Qwen4(m) => m.hip(),
         }
     }
     fn arch(&self) -> &'static str {
@@ -101,6 +110,7 @@ impl LoadedModel {
             Self::Qwen3(_) => "qwen3moe",
             Self::Moe(m) => m.family().name(),
             Self::Qwen35(_) => "qwen35moe",
+            Self::Qwen4(_) => "qwen4exp",
         }
     }
 }
@@ -128,9 +138,9 @@ impl Loaded {
             .map_err(|e| HipLoadError::Failed(e.to_string()))?;
         let arch = Arch::from_gguf(&set).map_err(|e| HipLoadError::Architecture(e.to_string()))?;
         let family = MoeFamily::from_arch(arch);
-        if !matches!(arch, Arch::Qwen3Moe | Arch::Qwen35Moe) && family.is_none() {
+        if !matches!(arch, Arch::Qwen3Moe | Arch::Qwen35Moe | Arch::Qwen4Exp) && family.is_none() {
             return Err(HipLoadError::Architecture(format!(
-                "the HIP engine runs qwen3moe, qwen2moe, mixtral and qwen35moe, not {}",
+                "the HIP engine runs qwen3moe, qwen2moe, mixtral, qwen35moe and qwen4exp, not {}",
                 arch.name()
             )));
         }
@@ -152,6 +162,12 @@ impl Loaded {
             other => HipLoadError::Failed(other.to_string()),
         };
         let model = match arch {
+            Arch::Qwen4Exp => {
+                let mask = strata_hip::model4::plan_layers(&set, context, budget).map_err(map)?;
+                LoadedModel::Qwen4(
+                    HipQwen4::load_split(hip, static_set, context, &mask).map_err(map)?,
+                )
+            }
             Arch::Qwen35Moe => {
                 let split = strata_hip::model35::plan_split(&set, context, budget).map_err(map)?;
                 LoadedModel::Qwen35(

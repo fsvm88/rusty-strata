@@ -34,6 +34,9 @@ pub(crate) fn exact_kind(kind: GgmlType) -> bool {
             | GgmlType::Q6K
             | GgmlType::Iq2Xxs
             | GgmlType::Iq3Xxs
+            | GgmlType::Iq2S
+            | GgmlType::Iq3S
+            | GgmlType::Iq1M
     )
 }
 
@@ -118,6 +121,9 @@ impl Mat {
                 | GgmlType::Q6K
                 | GgmlType::Iq2Xxs
                 | GgmlType::Iq3Xxs
+                | GgmlType::Iq2S
+                | GgmlType::Iq3S
+                | GgmlType::Iq1M
         ) {
             Some((
                 hip.alloc(cols.div_ceil(256) * 4)?,
@@ -166,7 +172,10 @@ impl Mat {
             | GgmlType::Q5K
             | GgmlType::Q6K
             | GgmlType::Iq2Xxs
-            | GgmlType::Iq3Xxs => {
+            | GgmlType::Iq3Xxs
+            | GgmlType::Iq2S
+            | GgmlType::Iq3S
+            | GgmlType::Iq1M => {
                 let (d, qs) = self.q8k.as_ref().ok_or_else(|| {
                     HipError::Invalid("K-quant matvec without Q8_K scratch".into())
                 })?;

@@ -183,3 +183,30 @@ fn the_real_qwen35_engine_loads_and_reports_the_split() {
     assert!(hip.is_loaded());
     eprintln!("HIP qwen35 engine: {text}");
 }
+
+// covers S11-R013
+#[test]
+#[ignore = "real 68 GB pack + HIP device; hand-run"]
+fn the_real_qwen4_engine_loads_and_reports_the_layers() {
+    let Some(path) = std::env::var_os("STRATA_REAL_QWEN4") else {
+        eprintln!("SKIP: STRATA_REAL_QWEN4 is not set");
+        return;
+    };
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let hip = HipEngine::open_with_budget(
+        std::path::Path::new(&path),
+        "hip-qwen4",
+        64,
+        0,
+        Some(6144 << 20),
+    )
+    .expect("hip engine");
+    let text = hip.describe();
+    assert!(text.contains("qwen4exp"), "{text}");
+    assert_eq!(hip.max_context(), 64);
+    assert!(hip.is_loaded());
+    eprintln!("HIP qwen4 engine: {text}");
+}

@@ -72,15 +72,15 @@ impl Hp35 {
 }
 
 /// The MoE tensors of one layer.
-struct Moe35 {
-    router: Mat,
-    gate: Mat,
-    up: Mat,
-    down: Mat,
-    sh_gate: Mat,
-    sh_up: Mat,
-    sh_down: Mat,
-    sh_gate_inp: Mat,
+pub(crate) struct Moe35 {
+    pub(crate) router: Mat,
+    pub(crate) gate: Mat,
+    pub(crate) up: Mat,
+    pub(crate) down: Mat,
+    pub(crate) sh_gate: Mat,
+    pub(crate) sh_up: Mat,
+    pub(crate) sh_down: Mat,
+    pub(crate) sh_gate_inp: Mat,
 }
 
 /// One attention layer's device tensors.
@@ -121,15 +121,15 @@ struct Layer35 {
 }
 
 /// The KV cache of one attention layer.
-struct Kv35 {
-    k: Buffer,
-    v: Buffer,
+pub(crate) struct Kv35 {
+    pub(crate) k: Buffer,
+    pub(crate) v: Buffer,
 }
 
 /// The recurrent state of one GDN layer.
-struct Gdn35 {
-    conv: Buffer,
-    s: Buffer,
+pub(crate) struct Gdn35 {
+    pub(crate) conv: Buffer,
+    pub(crate) s: Buffer,
 }
 
 /// The activation buffers.
@@ -732,6 +732,7 @@ impl<'a> HipQwen35<'a> {
                         self.hp.eps,
                         self.hp.n_v_heads,
                         self.hp.ssm_head_dim,
+                        false,
                         &w.normed,
                     )?;
                     l.out.matvec(hip, None, &w.normed, q8, &w.mixed)?;

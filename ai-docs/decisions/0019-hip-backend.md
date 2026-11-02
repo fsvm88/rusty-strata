@@ -1,10 +1,10 @@
 # ADR 0019: the HIP (ROCm) backend
 
-Status: **implemented, first slice**. The scope is `qwen3moe`, `qwen2moe`, `mixtral` and `qwen35moe` on an AMD
-GPU (layer-split to fit a budget), with the CPU reference's arithmetic orders, strict parity tests on the synthetic
-fixtures and real-file runs on Qwen3-30B Q4_K_M, Qwen1.5-MoE Q2_K, Mixtral-8x7B Q2_K and Qwen3.6-35B IQ2_M under the 6 GB
-cap; the remaining device features of S19 (batched prefill, speculation, slots) and the `qwen4exp` architecture are not part
-of this slice.
+Status: **implemented, first slice**. The scope is all five shipped architectures — `qwen3moe`, `qwen2moe`,
+`mixtral`, `qwen35moe` and `qwen4exp` — on an AMD GPU (layer/device-layer split to fit a budget), with the CPU reference's
+arithmetic orders, strict parity tests on the synthetic fixtures and real-file runs on Qwen3-30B Q4_K_M, Qwen1.5-MoE
+Q2_K, Mixtral-8x7B Q2_K, Qwen3.6-35B IQ2_M and the Swift IQ2_XS pack under the 6 GB cap; the remaining device features of
+S19 (batched prefill, speculation, slots) are not part of this slice.
 
 ## Context
 
@@ -37,7 +37,7 @@ use the fma forms; attention is one f32 dot per output dimension; softmax/SiLU u
 8-group with a libm tail; the router is softmax + top-k with the CPU's tie order and normalisation floor. The whole-model
 synthetic Q8_0 test is therefore **bit-identical** to the CPU engine (0 differing logits).
 
-**4. The first slice is `qwen3moe`, `qwen2moe`, `mixtral` and `qwen35moe`, layer-split, one sequence.** `HipQwen3Moe` uploads every tensor of the first
+**4. The first slice is all five architectures, layer-split, one sequence.** `HipQwen3Moe` uploads every tensor of the first
 `split` layers once, allocates their KV caches at the requested context, and runs one token at a time; the remaining
 layers and the head run on the CPU reference (`forward_layers` + `head`) against the same GGUF, and the device's
 residual stream crosses the bus once per token. `plan_split` chooses the largest prefix whose weights fit the free
@@ -50,7 +50,9 @@ token for every other kind (no second full table). Other kinds, rope scaling and
 typed refusals, not silent fallbacks. The architecture differences are the engine's: `qwen2moe`'s QKV biases, shared
 expert and unnormalised top-k; `mixtral`'s NORM rope, optional biases and renormalised top-k; `qwen35moe`'s alternating
 GDN layers (causal conv, L2 norms, delta-rule recurrence, gated head norm) and gated full-attention layers (QK norm, RoPE
-on the first `n_rot` dimensions, sigmoid output gate, text imrope sections), with the renormalised shared-expert MoE.
+on the first `n_rot` dimensions, sigmoid output gate, text imrope sections), with the renormalised shared-expert MoE;
+`qwen4exp`'s hyper-connection mix/combine, sigmoid-gated delta net, gated attention, MoE and dense attention (the PLE layer
+and the head run on the CPU in this slice, and the context is refused past the indexer's dense-equivalent budget).
 
 **5. Server scope.** `HipEngine` implements the same `Engine` trait: tokenizer/template, prompt reading, greedy or
 sampled decoding with the engine sampler, stop ids, context-full errors, load/unload. It refuses speculation, MTP, prefix
@@ -75,6 +77,10 @@ serialized by a mutex.
   **21 of 40 layers** (GDN and attention mixed) on the device under 6144 MiB; teacher-forced on the five-token CPU oracle
   prompt: **top-1 5/5, worst 7.122e-2**. The qwen35 model is numerically sensitive (the CPU-vs-llama layer oracle's
   worst is 6.94e-2), so no self-generated text-equality claim is made on this pack.
+- `crates/strata-hip/tests/qwen4_real_hip.rs` (ignored, hand-run): the real **Swift IQ2_XS** pack (68 GB, two shards)
+  puts **7 of 48 layers** on the device under 6144 MiB (the PLE layer stays on the CPU); teacher-forced on the five-token
+  CPU oracle prompt: **top-1 5/5, worst 8.275e-2** (the pack's own CPU float-order floor is 3.62e-1). The server loads the
+  same pack and reports `qwen4exp 7 of 48 layers`.
 - `crates/strata-hip/tests/moe_hip.rs`: synthetic `qwen2moe` and `mixtral` (F32, Q8_0, Q2_K, tied head + biases) within
   1e-4 of the CPU engine; Q8_0 and most Q2_K cases are bit-identical. One real bug found by these runs: the device
   `f16_to_f32` mishandled **subnormal** half scales (a Q6_K super-scale), which the exact Q6_K test pinned; fixed.
@@ -85,10 +91,10 @@ serialized by a mutex.
 
 ## Limits / next slices
 
-- **Architecture scope:** `qwen3moe`, `qwen2moe`, `mixtral` and `qwen35moe`. `qwen4exp` is not ported: its pack needs
-  IQ2_S/IQ1_M matvec kernels beyond the ones now built, and its delta-net, gated attention, hyper-connections, PLE and
-  QSA surface is a separate kernel project. Adding those kernels is the prerequisite for that port, not a wiring gap in
-  this slice.
+- **`qwen4exp` slice limits:** the PLE n-gram block and the output head run on the CPU (the PLE layer is skipped by the
+  device plan), attention is dense (the context is refused past `indexer_top_k + ratio - 1`, where QSA starts), and QSA
+  itself, PLE on the device and the hyper-connection head are not ported. The context in the real run is 64, far inside
+  the dense budget.
 - **Layer split only**: the leading prefix fits VRAM and crosses the bus once per token; there is no batching, and the
   CPU tail's speed dominates. `device.vram_reserve_mib` / `device.vram_budget_mib` choose the split (the 30B run used the
   6 GB cap); the split plan is an estimate from tensor bytes plus KV and a 64 MiB scratch, and an allocation failure is

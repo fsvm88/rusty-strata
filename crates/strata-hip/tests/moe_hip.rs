@@ -171,6 +171,45 @@ fn qwen2moe_iq3_xxs_matches_the_cpu_engine() {
 
 // covers S11-R013
 #[test]
+fn qwen2moe_iq2_s_matches_the_cpu_engine() {
+    let Some(hip) = hip_or_skip("qwen2moe_iq2_s_matches_the_cpu_engine") else {
+        return;
+    };
+    let cfg = Cfg {
+        weight: GgmlType::Iq2S,
+        ..Cfg::base(Family::Qwen2Moe, 69)
+    };
+    compare(hip, MoeFamily::Qwen2, &cfg, &[5, 17, 3, 90], 5, 1e-4);
+}
+
+// covers S11-R013
+#[test]
+fn qwen2moe_iq3_s_matches_the_cpu_engine() {
+    let Some(hip) = hip_or_skip("qwen2moe_iq3_s_matches_the_cpu_engine") else {
+        return;
+    };
+    let cfg = Cfg {
+        weight: GgmlType::Iq3S,
+        ..Cfg::base(Family::Qwen2Moe, 70)
+    };
+    compare(hip, MoeFamily::Qwen2, &cfg, &[5, 17, 3, 90], 5, 1e-4);
+}
+
+// covers S11-R013
+#[test]
+fn qwen2moe_iq1_m_matches_the_cpu_engine() {
+    let Some(hip) = hip_or_skip("qwen2moe_iq1_m_matches_the_cpu_engine") else {
+        return;
+    };
+    let cfg = Cfg {
+        weight: GgmlType::Iq1M,
+        ..Cfg::base(Family::Qwen2Moe, 71)
+    };
+    compare(hip, MoeFamily::Qwen2, &cfg, &[5, 17, 3, 90], 5, 1e-4);
+}
+
+// covers S11-R013
+#[test]
 fn mixtral_q2_k_matches_the_cpu_engine() {
     let Some(hip) = hip_or_skip("mixtral_q2_k_matches_the_cpu_engine") else {
         return;

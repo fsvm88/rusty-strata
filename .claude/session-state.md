@@ -734,6 +734,23 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
   IQ1_M. This is the remaining architecture.
 - Gates: workspace 1,067 tests / 223 binaries; `scripts/ci.sh` exit 0 (366 result lines); coverage 530/520.
 
+## HIP qwen4exp: all five architectures on the device
+- **IQ2_S/IQ3_S/IQ1_M exact kernels:** the remaining Swift-pack kinds, on the CPU's Q8_K/block path (the IQ1_M block
+  scale is the assembled f16 from bytes 48..56, not a leading `d`; that was the one bug found and fixed). Synthetic
+  qwen2moe comparisons: IQ2_S 1.7e-7, IQ3_S 0, IQ1_M 0.
+- **Hyper-connection kernels:** per-stream f64 RMS norm, `silu(v/H)` bottleneck, down/up/inject matvecs, gated sum and
+  write-back in the CPU `hc_mix`/`hc_combine` order.
+- **`model4.rs`:** qwen4exp loader with **per-layer hybrid** selection (not a prefix): the PLE layer is skipped and runs on
+  the CPU; selected layers use HC + sigmoid-gated delta net (the qwen35 GDN kernels with the sigmoid output gate) or gated
+  attention + the renormalised shared MoE. The resident stream is transferred at each CPU/device boundary; the head is the
+  CPU head. Dense attention only, refused past `indexer_top_k + max_ratio - 1`.
+- **Evidence:** real Swift IQ2_XS pack (68 GB, first shard), 6144 MiB: **7 of 48 layers on the device, top-1 5/5, worst
+  8.275e-2 = 0.23x the pack's own 3.62e-1 CPU floor**. Server: `HipEngine` loads it and reports "qwen4exp 7 of 48 layers".
+  Workspace 1,070 tests / 224 binaries; `scripts/ci.sh` exit 0 (368 result lines); coverage 530/520.
+- **qwen4exp slice limits:** PLE layer and head on the CPU, dense attention only, no device QSA/PLE/HC head. All five
+  architectures now have a HIP path and a real-file run; the S19 features (prefill, speculation, slots, prefix cache, KV
+  window, expert cache) remain unimplemented on HIP.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

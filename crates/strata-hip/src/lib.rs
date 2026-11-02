@@ -13,6 +13,7 @@
 mod ffi;
 
 pub mod model35;
+pub mod model4;
 pub mod moe;
 pub mod qwen3moe;
 
@@ -680,6 +681,7 @@ impl Hip {
         eps: f32,
         n_v: usize,
         hd: usize,
+        sigmoid_gate: bool,
         out: &Buffer,
     ) -> Result<(), HipError> {
         if hd > 128 {
@@ -696,7 +698,113 @@ impl Hip {
                 eps,
                 n_v as i32,
                 hd as i32,
+                i32::from(sigmoid_gate),
                 out.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// Repeats `x`'s `n` values `times` times.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn repeat(&self, x: &Buffer, n: usize, times: usize, out: &Buffer) -> Result<(), HipError> {
+        // SAFETY: `out` has `n * times` values and `x` has `n`.
+        check("repeat", unsafe {
+            ffi::strata_hip_repeat(
+                x.ptr.cast(),
+                n as i32,
+                times as i32,
+                out.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// Per-stream RMS norm for a hyper-connection read.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn hc_norm(
+        &self,
+        res: &Buffer,
+        norm: &Buffer,
+        e: usize,
+        h: usize,
+        eps: f32,
+        xn: &Buffer,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller's buffers hold `h * e` values.
+        check("hc_norm", unsafe {
+            ffi::strata_hip_hc_norm(
+                res.ptr.cast(),
+                norm.ptr.cast(),
+                e as i32,
+                h as i32,
+                eps,
+                xn.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// `x = silu(x * scale)`.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn silu_scale(&self, x: &Buffer, n: usize, scale: f32) -> Result<(), HipError> {
+        // SAFETY: `x` holds `n` values.
+        check("silu_scale", unsafe {
+            ffi::strata_hip_silu_scale(x.ptr.cast(), n as i32, scale, self.stream)
+        })
+    }
+
+    /// The hyper-connection gated sum over `h` streams.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn hc_sum(
+        &self,
+        xn: &Buffer,
+        gate: &Buffer,
+        e: usize,
+        h: usize,
+        out: &Buffer,
+    ) -> Result<(), HipError> {
+        // SAFETY: the inputs hold `h * e` values and `out` `e`.
+        check("hc_sum", unsafe {
+            ffi::strata_hip_hc_sum(
+                xn.ptr.cast(),
+                gate.ptr.cast(),
+                e as i32,
+                h as i32,
+                out.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// The hyper-connection write-back.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn hc_combine(
+        &self,
+        res: &Buffer,
+        block_out: &Buffer,
+        inject: &Buffer,
+        e: usize,
+        h: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: `res` holds `h * e`, `block_out` `e` and `inject` `h` values.
+        check("hc_combine", unsafe {
+            ffi::strata_hip_hc_combine(
+                res.ptr.cast(),
+                block_out.ptr.cast(),
+                inject.ptr.cast(),
+                e as i32,
+                h as i32,
                 self.stream,
             )
         })
@@ -1006,6 +1114,9 @@ impl Hip {
             GgmlType::Q6K => (14, 210),
             GgmlType::Iq2Xxs => (16, 66),
             GgmlType::Iq3Xxs => (18, 98),
+            GgmlType::Iq3S => (21, 110),
+            GgmlType::Iq2S => (22, 82),
+            GgmlType::Iq1M => (29, 56),
             other => {
                 return Err(HipError::Invalid(format!(
                     "{} has no Q8_K matvec",

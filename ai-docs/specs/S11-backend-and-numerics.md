@@ -60,10 +60,12 @@ Backends declare capabilities (supported weight types, KV formats, fused ops); t
   reference and the residual crosses the bus once per token. Quantised embedding kinds are gathered as one
   host-dequantised row per token. Real-file evidence: **Qwen3-30B-A3B Q4_K_M, 15 of 48 layers under 6144 MiB, 5 prompt
   tokens, top-1 5/5, worst 5.656e-2 = 0.68x the file's own 8.309e-2 CPU float-order floor** (ignored hand-run test,
-  7.6 s including the load). Limits of this slice: `qwen3moe`, `qwen2moe`, `mixtral` and `qwen35moe` only (`qwen4exp` is not ported),
-  one sequence, f32 KV, no prefill/speculation/slots/prefix cache/expert cache, and no timing claim. Real files: Qwen3-30B Q4_K_M 15/48 layers, 5.656e-2 (0.68x floor); Qwen1.5-MoE
-  Q2_K 24/24, 7.710e-2 (0.78x); Mixtral-8x7B Q2_K 11/32, 6.210e-2 (0.34x); Qwen3.6-35B IQ2_M 21/40, 7.122e-2, all top-1
-  5/5 under 6144 MiB. IQ2_XXS/IQ3_XXS are on the exact Q8_K path too. The K-quants
+  7.6 s including the load). All five shipped architectures are covered (`qwen3moe`, `qwen2moe`, `mixtral`, `qwen35moe`, `qwen4exp`); limits:
+  one sequence, f32 KV, no prefill/speculation/slots/prefix cache/expert cache, and no timing claim. The `qwen4exp` slice
+  keeps the PLE layer and head on the CPU and uses dense attention only (context refused past the indexer's dense budget). Real files: Qwen3-30B Q4_K_M 15/48 layers, 5.656e-2 (0.68x floor); Qwen1.5-MoE
+  Q2_K 24/24, 7.710e-2 (0.78x); Mixtral-8x7B Q2_K 11/32, 6.210e-2 (0.34x); Qwen3.6-35B IQ2_M 21/40, 7.122e-2; Swift
+  IQ2_XS 7/48, 8.275e-2 (0.23x its 3.62e-1 floor), all top-1 5/5 under 6144 MiB. IQ2_XXS/IQ3_XXS/IQ2_S/IQ3_S/IQ1_M are on
+  the exact Q8_K path too. The K-quants
   (Q2_K..Q6_K) run the CPU's exact Q8_K/block-sum path; IQ4_NL/IQ4_XS/Q2_0 use the vendored Q8_1 kernels. The server engine implements the `Engine` trait and reproduces the CPU engine's tokens on the
   synthetic file; the unsupported options are typed `--device hip` refusals. Tests: `strata-hip` unit and whole-model
   tests, `strata-server/tests/hip_backed.rs`, the `hip`-feature clippy/build gate in `scripts/ci.sh`. With no `hipcc`

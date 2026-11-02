@@ -159,7 +159,46 @@ unsafe extern "C" {
         eps: f32,
         n_v: c_int,
         hd: c_int,
+        sigmoid_gate: c_int,
         out: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_repeat(
+        x: *const f32,
+        n: c_int,
+        times: c_int,
+        out: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_hc_norm(
+        res: *const f32,
+        norm: *const f32,
+        e: c_int,
+        h: c_int,
+        eps: f32,
+        xn: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_silu_scale(
+        x: *mut f32,
+        n: c_int,
+        scale: f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_hc_sum(
+        xn: *const f32,
+        gate: *const f32,
+        e: c_int,
+        h: c_int,
+        out: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_hc_combine(
+        res: *mut f32,
+        block_out: *const f32,
+        inject: *const f32,
+        e: c_int,
+        h: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_split_qgate(
