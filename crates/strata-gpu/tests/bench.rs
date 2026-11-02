@@ -491,6 +491,7 @@ fn after_upload_card(vram: &Option<std::path::PathBuf>) -> u64 {
 /// `STRATA_BENCH_KIND=Q4K cargo test -p strata-gpu --release --test bench bench_kquant -- --ignored --nocapture`
 /// (the process VRAM of one kind stays under the 1.5 GiB budget; one process with every kind does not, because wgpu
 /// does not return dropped buffers to this process's count). The "floor" line is one tiny dispatch timed the same way.
+// covers S19-R032
 #[test]
 #[ignore = "measurement, run with --ignored --nocapture"]
 fn bench_kquant() {
@@ -634,6 +635,19 @@ fn bench_kquant() {
                 per_call as f64 / cpu_ns,
                 cpu_ns / gpu_ns
             );
+            // The protocol's invariants (S19-R032), asserted so a silent harness fault cannot produce a plausible
+            // number: the rotation is cache-cold (at least two matrices, and the steps are the two rotations), every
+            // step was timed, and the derived per-call figures are finite and positive. The *measured* throughput is
+            // hardware- and load-dependent and is printed, not asserted.
+            assert_eq!(n, (WORKING_SET / per_call as u64).clamp(2, 1024) as usize); // the rotation formula
+            assert!(n >= 2, "{kind:?}: a rotation needs at least two matrices");
+            assert_eq!(spans.len(), steps.len(), "{kind:?}: a step was not timed");
+            assert!(
+                gpu_ns > 0.0 && gbs.is_finite() && gbs > 0.0,
+                "{kind:?}: bad device timing"
+            );
+            assert!(cpu_ns > 0.0, "{kind:?}: bad CPU timing");
+            assert_eq!(per_call, rows * (cols / kind.block()) * kind.block_bytes());
             drop(wbufs);
             drop(once);
             drop(steps);

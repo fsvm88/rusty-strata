@@ -7,7 +7,7 @@ pass looks for contradictions with the source, (e) it is marked accepted.
 
 ## Where the requirements stand (mechanical, `xtask spec-coverage`)
 
-**530 requirement IDs defined, 515 covered by a `// covers` tag in a test.** 1,020 test cases over 201 test binaries
+**530 requirement IDs defined, 516 covered by a `// covers` tag in a test.** 1,020 test cases over 201 test binaries
 (`cargo test --workspace`, exit 0), plus the ignored real-file suites run by hand.
 
 | Spec | IDs tested | Spec | IDs tested | Spec | IDs tested |
@@ -15,7 +15,7 @@ pass looks for contradictions with the source, (e) it is marked accepted.
 | S01 | 27/27 | S10 | 11/11 | S17b | 10/10 |
 | S02 | 45/45 | S11 | 7/7 | S17c | 11/11 |
 | S03 | 11/11 | S12 | 11/11 | S17d | 12/12 |
-| S04 | 12/12 | S12a | 15/15 | S19 | 106/116 |
+| S04 | 12/12 | S12a | 15/15 | S19 | 107/116 |
 | S05 | 12/12 | S12b | 11/11 | S20 | 9/9 |
 | S06 | 21/21 | S12c | 14/14 | S21 | 13/13 |
 | S07 | 7/8 | S12d | 16/16 | S22 | 21/21 |
@@ -37,13 +37,13 @@ All 17 are in the first class or are explicitly deferred with a reason:
 | S09-R007 | upstream speed targets | **informative** (the spec says it is not a requirement) |
 | S16-R007 | draft-vocab / expert-profile data assets | **deferred**: release packaging; the format is `[UNVERIFIED]` upstream |
 | S19-R002 | the device design framing ("persistent device state") | **scope text** |
-| S19-R032 | the benchmark-protocol section | **scope text** (a benchmark exists, but it only prints, so it is not tagged) |
+| S19-R032 | the benchmark-protocol section | **tagged**: the bench asserts its protocol invariants (rotation size, every step timed, positive timings) and prints the throughput |
 | S19-R046, R058, R067 | "not in G2c/G3a", "not in G3b", "not in G3c" | **scope text** |
 | S19-R081 | "what the timing does and does not show" | **scope text** |
 | S19-R084, R085, R086 | approval, "what the header says", the decisions that follow | **decision record** |
 | S19-R088 | which fixtures exist | **inventory** |
 
-So: **no requirement with an observable behaviour is untested.** The gap between 515 and 530 is 5 deferred features and 10
+So: **no requirement with an observable behaviour is untested.** The gap between 516 and 530 is 5 deferred features and 9
 pieces of S19 scope/decision prose. Two S19 ids moved into the tested set: R001 (the graph-submission
 counter) and R031 (the per-kind byte model, asserted by `kquant.rs`).
 
