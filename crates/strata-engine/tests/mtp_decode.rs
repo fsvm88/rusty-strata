@@ -729,6 +729,259 @@ fn a_draft_vocab_subset_restricts_proposals_and_keeps_the_text() {
     });
 }
 
+/// As [`decode_run_opts`], but records every MTP proposal (the tuning-switch tests).
+#[allow(clippy::too_many_arguments)]
+fn record_run(
+    m: &Qwen4Exp<'_>,
+    mtp: &GgufSet,
+    prompt: &[u32],
+    sampling: &SamplerParams,
+    max_new: usize,
+    max_draft: usize,
+    accept: strata_engine::speculate::DraftAccept,
+    opts: MtpOptions,
+) -> (Vec<u32>, Vec<u32>) {
+    let mut d = Run {
+        m,
+        st: m.new_state(),
+    };
+    let (logits, rows) = m.forward_batch_residuals(&mut d.st, prompt).unwrap();
+    let mut inner = MtpDrafter::load(mtp, m).unwrap().with_options(opts);
+    inner.observe_residuals(&rows);
+    let mut rec = Recording {
+        inner: &mut inner,
+        proposed: Vec::new(),
+    };
+    let mut tokens = Vec::new();
+    decode(
+        &mut d,
+        &mut rec,
+        prompt,
+        logits,
+        &DecodeParams {
+            sampling,
+            stop: &[],
+            max_new,
+            max_draft,
+            accept,
+        },
+        &|| false,
+        &mut |t| tokens.push(t),
+    )
+    .unwrap();
+    (tokens, rec.proposed)
+}
+
+// covers S06-R016
+#[test]
+fn the_min_p_gate_shortens_the_chain_and_keeps_the_text() {
+    // S06 Part B / upstream --spec-min-p: the chain ends at the first draft whose probability under the draft head is
+    // below min_p. Higher thresholds can only keep fewer drafts, 0 keeps the whole window, 1.0 (impossible for a real
+    // softmax) keeps none, and the text is plain decoding's throughout (S06-R001).
+    with_pair("min-p", &MtpFixture::default(), |m, mtp| {
+        for prompt in prompts().iter().take(2) {
+            let plain = decode_run(m, None, prompt, &greedy(), 16, 0).tokens;
+            let mut counts = Vec::new();
+            for min_p in [0.0f32, 1e-6, 0.05, 0.2, 0.5, 1.0] {
+                let opts = MtpOptions {
+                    tuning: strata_engine::mtp::MtpTuning {
+                        min_p,
+                        ..Default::default()
+                    },
+                    ..MtpOptions::default()
+                };
+                let (tokens, proposed) = record_run(
+                    m,
+                    mtp,
+                    prompt,
+                    &greedy(),
+                    16,
+                    6,
+                    strata_engine::speculate::DraftAccept::Exact,
+                    opts,
+                );
+                assert_eq!(tokens, plain, "min_p {min_p}: the text is plain decoding's");
+                counts.push((min_p, proposed.len()));
+            }
+            assert!(
+                counts.windows(2).all(|w| w[0].1 >= w[1].1),
+                "the gate must be monotone in min_p: {counts:?}"
+            );
+            assert!(
+                counts[0].1 > 0,
+                "min_p 0 keeps the whole window: {counts:?}"
+            );
+            assert_eq!(
+                counts.last().map(|c| c.1),
+                Some(0),
+                "min_p 1.0 keeps no draft: {counts:?}"
+            );
+        }
+    });
+}
+
+// covers S06-R016, S06-R020
+#[test]
+fn a_temperature_floor_falls_back_to_argmax_drafts() {
+    // STRATA_SPEC_MIN_TEMP: below the floor the sampled drafters propose their argmax, exactly as the exact-match mode
+    // does; at or above it they sample. Draft-only: the text is unchanged either way.
+    with_pair("min-temp", &MtpFixture::default(), |m, mtp| {
+        let sampling = SamplerParams {
+            temperature: 0.5,
+            top_k: 20,
+            seed: 11,
+            ..SamplerParams::default()
+        };
+        for prompt in prompts().iter().take(2) {
+            let plain = decode_run(m, None, prompt, &sampling, 16, 0).tokens;
+            let floor = MtpOptions {
+                tuning: strata_engine::mtp::MtpTuning {
+                    min_temp: 0.9,
+                    ..Default::default()
+                },
+                ..MtpOptions::default()
+            };
+            let (below_text, below) = record_run(
+                m,
+                mtp,
+                prompt,
+                &sampling,
+                16,
+                4,
+                strata_engine::speculate::DraftAccept::Coupled,
+                floor,
+            );
+            let (exact_text, exact) = record_run(
+                m,
+                mtp,
+                prompt,
+                &sampling,
+                16,
+                4,
+                strata_engine::speculate::DraftAccept::Exact,
+                floor,
+            );
+            assert_eq!(below_text, plain);
+            assert_eq!(exact_text, plain);
+            assert!(!below.is_empty(), "the drafter still proposes");
+            assert_eq!(
+                below, exact,
+                "below the floor the coupled drafter proposes the argmax, as exact match does"
+            );
+            // at temperature 0.5 >= 0.4 the coupled drafter samples; it still proposes the whole window (the values
+            // differ from the argmax, which the exact-mode proposals above are)
+            let above = MtpOptions {
+                tuning: strata_engine::mtp::MtpTuning {
+                    min_temp: 0.4,
+                    ..Default::default()
+                },
+                ..MtpOptions::default()
+            };
+            let (_, sampled) = record_run(
+                m,
+                mtp,
+                prompt,
+                &sampling,
+                16,
+                4,
+                strata_engine::speculate::DraftAccept::Coupled,
+                above,
+            );
+            assert_eq!(sampled.len(), exact.len(), "the same window is proposed");
+        }
+    });
+}
+// covers S06-R016, S06-R021
+#[test]
+fn the_probability_gate_and_temperature_scale_are_draft_only() {
+    // STRATA_SPEC_PROB_GATE=top reads q's top probability in the min_p gate (>= the drawn token's, so it can only keep
+    // at least as many drafts); STRATA_SPEC_PROB_DT scales the drafter chain's temperature. Both are draft-only.
+    with_pair("prob-tuning", &MtpFixture::default(), |m, mtp| {
+        let sampling = SamplerParams {
+            temperature: 0.8,
+            top_k: 20,
+            seed: 5,
+            ..SamplerParams::default()
+        };
+        let opts = |gate_top: bool, scale: f32| MtpOptions {
+            tuning: strata_engine::mtp::MtpTuning {
+                min_p: 0.02,
+                prob_gate_top: gate_top,
+                draft_temp_scale: scale,
+                ..Default::default()
+            },
+            ..MtpOptions::default()
+        };
+        for prompt in prompts().iter().take(3) {
+            // S06-R021: under probabilistic drafting the text is a sample of the same distribution, so the seed's text
+            // is this mode's own; the switches must not move it
+            let (reference, pick) = record_run(
+                m,
+                mtp,
+                prompt,
+                &sampling,
+                16,
+                4,
+                strata_engine::speculate::DraftAccept::Prob,
+                opts(false, 1.0),
+            );
+            let (t_pick, pick2) = record_run(
+                m,
+                mtp,
+                prompt,
+                &sampling,
+                16,
+                4,
+                strata_engine::speculate::DraftAccept::Prob,
+                opts(false, 1.0),
+            );
+            let (t_top, top) = record_run(
+                m,
+                mtp,
+                prompt,
+                &sampling,
+                16,
+                4,
+                strata_engine::speculate::DraftAccept::Prob,
+                opts(true, 1.0),
+            );
+            assert_eq!(pick2, pick, "the same settings propose the same drafts");
+            assert_eq!(t_pick, reference, "the switches must not move the text");
+            assert_eq!(t_top, reference);
+            assert!(!pick.is_empty(), "the drafter proposes");
+            assert!(
+                top.len() >= pick.len(),
+                "q's top probability can only lengthen the chain: top {} vs pick {}",
+                top.len(),
+                pick.len()
+            );
+            let (t_sharp, sharp) = record_run(
+                m,
+                mtp,
+                prompt,
+                &sampling,
+                16,
+                4,
+                strata_engine::speculate::DraftAccept::Prob,
+                opts(false, 0.05),
+            );
+            let (t_flat, flat) = record_run(
+                m,
+                mtp,
+                prompt,
+                &sampling,
+                16,
+                4,
+                strata_engine::speculate::DraftAccept::Prob,
+                opts(false, 8.0),
+            );
+            assert_eq!(t_sharp, reference);
+            assert_eq!(t_flat, reference);
+            assert!(!sharp.is_empty() && !flat.is_empty());
+        }
+    });
+}
+
 // covers S06-R016, S16-R007
 #[test]
 fn a_subset_head_proposes_the_same_tokens_as_the_masked_full_head() {

@@ -148,6 +148,8 @@ pub struct DeviceRequest<'a> {
     pub mtp_draft_vocab: Option<&'a Path>,
     /// The adaptive MTP draft length (`speculation.adaptive`, S06 Part B): draft-only.
     pub spec_adaptive: bool,
+    /// The upstream sampled/MTP tuning switches (S06 Part B): draft-only.
+    pub mtp_tuning: strata_engine::mtp::MtpTuning,
     /// The `lifecycle.before_load` program, run before the device is probed (S13-R006).
     pub before_load: &'a [String],
 }
@@ -257,6 +259,7 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
                 kv_resident: req.kv_resident,
                 mtp_draft_vocab: req.mtp_draft_vocab.map(Path::to_path_buf),
                 spec_adaptive: req.spec_adaptive,
+                mtp_tuning: req.mtp_tuning,
             },
             req.before_load,
         )?;

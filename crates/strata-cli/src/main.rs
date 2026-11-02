@@ -68,6 +68,10 @@ enum Cmd {
         /// Same text; also config `mtp.draft_vocab`.
         #[arg(long, value_name = "PATH")]
         mtp_draft_vocab: Option<PathBuf>,
+        /// Stop the MTP draft chain before the first draft whose probability is below P (0..=1; 0/unset is off).
+        /// Spec S06 Part B, upstream `--spec-min-p`; same text; also config `speculation.min_p`.
+        #[arg(long, value_name = "P")]
+        spec_min_p: Option<f64>,
         /// KV cache precision: f32 (default), f16, int8, q4_0 or k8v4 (smaller cache, slightly different numerics).
         #[arg(long)]
         kv: Option<String>,
@@ -419,6 +423,9 @@ struct LaunchArgs {
     /// The MTP draft head's token subset (S16-R007), forwarded to `serve`.
     #[arg(long, value_name = "PATH")]
     mtp_draft_vocab: Option<PathBuf>,
+    /// The MTP chain's probability floor (S06 Part B), forwarded to `serve`.
+    #[arg(long, value_name = "P")]
+    spec_min_p: Option<f64>,
     /// CPU worker threads, 1 to 256 (default: one per logical CPU; spec S13-R010).
     #[arg(long)]
     threads: Option<usize>,
@@ -641,6 +648,7 @@ fn main() -> ExitCode {
             lookup_draft,
             mtp,
             mtp_draft_vocab,
+            spec_min_p,
             threads,
             rope,
             gumbel,
@@ -661,6 +669,7 @@ fn main() -> ExitCode {
             lookup_draft,
             mtp,
             mtp_draft_vocab,
+            spec_min_p,
             threads,
             &rope,
             gumbel,
@@ -1217,6 +1226,9 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     if let Some(p) = &a.mtp_draft_vocab {
         cmd.arg("--mtp-draft-vocab").arg(p);
     }
+    if let Some(p) = a.spec_min_p {
+        cmd.arg("--spec-min-p").arg(p.to_string());
+    }
     if a.gumbel {
         cmd.arg("--gumbel");
     }
@@ -1690,6 +1702,7 @@ fn serve(
     lookup_draft: Option<usize>,
     mtp: Option<PathBuf>,
     mtp_draft_vocab: Option<PathBuf>,
+    spec_min_p: Option<f64>,
     threads: Option<usize>,
     rope: &RopeFlags,
     gumbel: bool,
@@ -1856,6 +1869,36 @@ fn serve(
     };
     // S06 Part B: the adaptive MTP draft length, config only (`speculation.adaptive`), off by default
     let spec_adaptive = cfg.and_then(|c| c.speculation.adaptive).unwrap_or(false);
+    // S06 Part B's tuning switches, ported from upstream: `--spec-min-p` (the draft-chain probability floor) and the
+    // `STRATA_SPEC_MIN_TEMP` / `STRATA_SPEC_PROB_GATE` / `STRATA_SPEC_PROB_DT` variables. All draft-only.
+    let spec_min_p = spec_min_p
+        .or_else(|| cfg.and_then(|c| c.speculation.min_p))
+        .unwrap_or(0.0);
+    if !(0.0..=1.0).contains(&spec_min_p) {
+        return Err(CliError::Usage(format!(
+            "--spec-min-p {spec_min_p}: give a probability in 0..=1 (0 turns the gate off)"
+        )));
+    }
+    let spec_number = |name: &str, default: f32| -> Result<f32, CliError> {
+        match strata_config::env::get(name, &|n| std::env::var(n).ok())? {
+            Some(v) => Ok(strata_config::env::parse_f32(name, &v)?),
+            None => Ok(default),
+        }
+    };
+    let min_temp = spec_number("STRATA_SPEC_MIN_TEMP", 0.0)?.max(0.0);
+    let draft_temp_scale = {
+        let v = spec_number("STRATA_SPEC_PROB_DT", 1.0)?;
+        if v > 0.0 { v } else { 1.0 }
+    };
+    let prob_gate_top =
+        strata_config::env::get("STRATA_SPEC_PROB_GATE", &|n| std::env::var(n).ok())?
+            .is_some_and(|v| v.trim() == "top");
+    let mtp_tuning = strata_engine::mtp::MtpTuning {
+        min_p: spec_min_p as f32,
+        min_temp,
+        prob_gate_top,
+        draft_temp_scale,
+    };
     // the engine: `--device` > config `device.kind` > cpu (spec S19-R068); the choice and its reason (S19-R069)
     let kind = match (device, cfg.and_then(|c| c.device.kind.as_deref())) {
         (Some(text), _) => strata_server::device::DeviceKind::parse(text)
@@ -1888,6 +1931,7 @@ fn serve(
             kv_resident,
             mtp_draft_vocab: mtp_draft_vocab.as_deref(),
             spec_adaptive,
+            mtp_tuning,
             before_load: &hook,
         },
         strata_server::device::Probe::Real,
@@ -1922,6 +1966,7 @@ fn serve(
                     .with_mtp_draft_vocab(p)
                     .map_err(|e| CliError::Engine(e.to_string()))?;
             }
+            engine = engine.with_mtp_tuning(mtp_tuning);
             if !lazy {
                 strata_server::engine::Engine::load(&engine)
                     .map_err(|e| CliError::Engine(e.to_string()))?;

@@ -448,3 +448,38 @@ fn the_adaptive_draft_length_does_not_change_the_text() {
     let _ = std::fs::remove_file(&main);
     let _ = std::fs::remove_file(&mtp);
 }
+
+// covers S06-R016
+#[test]
+fn the_min_p_gate_reaches_the_engine_drafter() {
+    // S06 Part B: --spec-min-p reaches the engine's MTP drafter; a floor no softmax probability can reach stops every
+    // chain, and the text stays plain decoding's either way (draft-only).
+    let main = main_fixture("minp");
+    let mtp = tiny_mtp_file("srv-minp", 5, &MtpFixture::default());
+    let plain = open(&main, 0);
+    let opened = open(&main, 4).with_mtp(&mtp).unwrap();
+    let gated =
+        open(&main, 4)
+            .with_mtp(&mtp)
+            .unwrap()
+            .with_mtp_tuning(strata_engine::mtp::MtpTuning {
+                min_p: 1.0,
+                ..Default::default()
+            });
+    for ids in [prompt(31), prompt(32)] {
+        let want = run_text(&plain, ids.clone(), greedy(), 16);
+        let a = run_text(&opened, ids.clone(), greedy(), 16);
+        let b = run_text(&gated, ids, greedy(), 16);
+        assert_eq!(a, want, "without the gate the text is plain decoding's");
+        assert_eq!(b, want, "with the gate the text is plain decoding's");
+        let open_stats = opened.last_mtp.lock().unwrap().expect("the drafter ran");
+        assert!(open_stats.proposed > 0, "non-vacuous: {open_stats:?}");
+        let gated_stats = gated.last_mtp.lock().unwrap().expect("the drafter ran");
+        assert_eq!(
+            gated_stats.proposed, 0,
+            "a min_p of 1.0 admits no draft: {gated_stats:?}"
+        );
+    }
+    let _ = std::fs::remove_file(&main);
+    let _ = std::fs::remove_file(&mtp);
+}

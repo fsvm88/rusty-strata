@@ -154,6 +154,7 @@ fn device(
             kv_resident: None,
             mtp_draft_vocab: None,
             spec_adaptive: false,
+            mtp_tuning: Default::default(),
         },
         &[],
     )
@@ -181,6 +182,7 @@ fn device_draft(
             kv_resident: None,
             mtp_draft_vocab: None,
             spec_adaptive: false,
+            mtp_tuning: Default::default(),
         },
         &[],
     )
@@ -952,6 +954,7 @@ fn gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits() {
             kv_resident: None,
             mtp_draft_vocab: None,
             spec_adaptive: false,
+            mtp_tuning: Default::default(),
         },
         &[],
     ) {
@@ -980,6 +983,7 @@ fn gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits() {
             kv_resident: None,
             mtp_draft_vocab: None,
             spec_adaptive: false,
+            mtp_tuning: Default::default(),
         },
         &[],
     ) {
@@ -1015,6 +1019,7 @@ fn auto_chooses_the_device_engine_for_a_model_that_fits() {
         kv_resident: None,
         mtp_draft_vocab: None,
         spec_adaptive: false,
+        mtp_tuning: Default::default(),
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {
@@ -1103,6 +1108,7 @@ fn auto_chooses_the_device_engine_for_a_qwen4exp_file_that_fits() {
         kv_resident: None,
         mtp_draft_vocab: None,
         spec_adaptive: false,
+        mtp_tuning: Default::default(),
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {
@@ -1191,6 +1197,7 @@ fn auto_chooses_the_device_engine_for_a_qwen35moe_file_that_fits() {
         kv_resident: None,
         mtp_draft_vocab: None,
         spec_adaptive: false,
+        mtp_tuning: Default::default(),
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {
@@ -1333,6 +1340,7 @@ fn a_kv_residency_window_does_not_change_the_device_text() {
             kv_resident: Some(4),
             mtp_draft_vocab: None,
             spec_adaptive: false,
+            mtp_tuning: Default::default(),
         },
         &[],
     )
@@ -1374,6 +1382,7 @@ fn a_draft_vocab_subset_does_not_change_the_device_mtp_text() {
             kv_resident: None,
             mtp_draft_vocab: Some(vocab_path),
             spec_adaptive: false,
+            mtp_tuning: Default::default(),
         },
         &[],
     )
@@ -1461,6 +1470,7 @@ fn the_adaptive_draft_length_does_not_change_the_device_mtp_text() {
             kv_resident: None,
             mtp_draft_vocab: None,
             spec_adaptive: true,
+            mtp_tuning: Default::default(),
         },
         &[],
     )
@@ -1479,4 +1489,50 @@ fn the_adaptive_draft_length_does_not_change_the_device_mtp_text() {
         "adaptive MTP on the device: proposed {}, accepted {}, text equal",
         st.draft_proposed, st.draft_accepted
     );
+}
+
+// covers S06-R016
+/// The min_p draft-chain gate on the device (S06 Part B): the switch reaches the device MTP drafter; a floor no softmax
+/// probability can reach stops every chain and the text stays the CPU engine's.
+#[test]
+fn the_min_p_gate_reaches_the_device_drafter() {
+    if !device_or_skip("the_min_p_gate_reaches_the_device_drafter") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_qwen4_mtp(dir.path());
+    let context = 64usize;
+    let prompt: Vec<u32> = (9..25).collect();
+    let cpu = CpuEngine::open_lazy(&path, "m", context).unwrap();
+    let (want, _) = generate(&cpu, &request(prompt.clone(), 8, 0.0, 1));
+    let gated = GpuBackedEngine::open(
+        &path,
+        "m",
+        context,
+        GpuOptions {
+            split: Split::Layers(1),
+            reserve_bytes: 0,
+            cap_bytes: None,
+            gumbel: false,
+            spec_draft: 3,
+            expert_cache_bytes: None,
+            mtp_path: None,
+            kv_resident: None,
+            mtp_draft_vocab: None,
+            spec_adaptive: false,
+            mtp_tuning: strata_engine::mtp::MtpTuning {
+                min_p: 1.0,
+                ..Default::default()
+            },
+        },
+        &[],
+    )
+    .unwrap();
+    let (got, st) = generate(&gated, &request(prompt, 8, 0.0, 1));
+    assert_eq!(got, want, "the gate must not change the device text");
+    assert_eq!(
+        st.draft_proposed, 0,
+        "a min_p of 1.0 admits no device draft: {st:?}"
+    );
+    println!("device min_p gate: 0 drafts proposed, text equal");
 }

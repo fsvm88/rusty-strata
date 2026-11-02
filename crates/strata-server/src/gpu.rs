@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use strata_engine::arch::Arch;
 use strata_engine::model::ModelError;
-use strata_engine::mtp::{MtpDrafter, MtpSubsetHead};
+use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpSubsetHead, MtpTuning};
 use strata_engine::sampler::SamplerParams;
 use strata_engine::speculate::{
     DecodeError, DecodeParams, Decoder, DraftAccept, Drafter, Ending, LookupDrafter, decode,
@@ -55,6 +55,8 @@ pub struct GpuOptions {
     /// The adaptive MTP draft length (S06 Part B, `speculation.adaptive`): the window follows the measured acceptance
     /// rate. Draft-only, so the text never changes.
     pub spec_adaptive: bool,
+    /// The upstream sampled/MTP tuning switches (S06 Part B). Draft-only.
+    pub mtp_tuning: MtpTuning,
 }
 
 /// A model on the device behind the server's `Engine` trait (S19-R072).
@@ -736,9 +738,10 @@ impl Engine for GpuBackedEngine {
             (Some(set), Some(model)) => {
                 let mut d = MtpDrafter::load(set, model)
                     .map_err(|e| EngineError::Failed(e.to_string()))?
-                    .with_options(strata_engine::mtp::MtpOptions {
+                    .with_options(MtpOptions {
                         adaptive: self.options.spec_adaptive,
-                        ..strata_engine::mtp::MtpOptions::default()
+                        tuning: self.options.mtp_tuning,
+                        ..MtpOptions::default()
                     });
                 if let Some(ids) = &self.mtp_draft_ids {
                     // the gathered rows are cached on the engine, so a request does not copy them again

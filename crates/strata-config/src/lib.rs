@@ -342,6 +342,9 @@ pub struct SpeculationCfg {
     /// The adaptive MTP draft length (S06 Part B): the window follows the measured acceptance rate instead
     /// of the configured length. Draft-only, so the text never changes; off by default.
     pub adaptive: Option<bool>,
+    /// `--spec-min-p` (S06 Part B, upstream): stop the MTP chain before the first draft whose probability under the
+    /// draft head is below this; 0/unset is off. Draft-only.
+    pub min_p: Option<f64>,
 }
 
 /// `[lifecycle]`.

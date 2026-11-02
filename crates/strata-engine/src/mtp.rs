@@ -21,7 +21,7 @@ use crate::sampler::{philox_uniform, pick_from_distribution, sample_distribution
 use crate::speculate::{Draft, DraftAccept, DraftCtx, Drafter, SPEC_CTR_DRAFT};
 
 /// Draft-only options. None of them can change the output of a verified decode (S06-R001).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MtpOptions {
     /// One RMS per residual stream on the hidden side (upstream's `--mtp-hnorm stream`) instead of one RMS over all
     /// `HC * E` values (the default, S06-R012). Not normative: it only changes drafts.
@@ -33,6 +33,37 @@ pub struct MtpOptions {
     /// acceptance and the upstream cost model ([`crate::spec_controller::Controller`]); a window that does not beat
     /// plain decoding by 5% drafts nothing. Draft-only: the emitted tokens never change (S06-R001).
     pub adaptive: bool,
+    /// The upstream sampled/speculation tuning switches (S06 Part B; `spec_prob.hpp`): draft-only.
+    pub tuning: MtpTuning,
+}
+
+/// The upstream tuning switches of MTP drafting (`include/strata/core/spec_prob.hpp`, MIT), all draft-only, so a
+/// verified decode's text never changes (S06-R001). The defaults disable every switch and are the old behaviour.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MtpTuning {
+    /// `--spec-min-p P`: stop the chain before the first draft whose probability under the draft head is below `P`
+    /// (0 = off). Upstream's serial `t_rule`: `T = 1 + the leading drafts with probability >= P`.
+    pub min_p: f32,
+    /// `STRATA_SPEC_MIN_TEMP=x`: below this request temperature the sampled drafters keep argmax drafts (0 = every
+    /// sampled request samples, upstream's default).
+    pub min_temp: f32,
+    /// `STRATA_SPEC_PROB_GATE=top`: the `min_p` gate reads q's top probability instead of the drawn token's (upstream:
+    /// longer windows, kept less often).
+    pub prob_gate_top: bool,
+    /// `STRATA_SPEC_PROB_DT=x`: the probabilistic drafter chain runs at `x` times the request's temperature (1 = the
+    /// request's; any q is valid for rejection sampling, a sharper one may be kept more often).
+    pub draft_temp_scale: f32,
+}
+
+impl Default for MtpTuning {
+    fn default() -> Self {
+        Self {
+            min_p: 0.0,
+            min_temp: 0.0,
+            prob_gate_top: false,
+            draft_temp_scale: 1.0,
+        }
+    }
 }
 
 impl Default for MtpOptions {
@@ -41,6 +72,7 @@ impl Default for MtpOptions {
             hnorm_per_stream: false,
             head_subset: true,
             adaptive: false,
+            tuning: MtpTuning::default(),
         }
     }
 }
@@ -341,6 +373,44 @@ pub struct MtpDrafter<'m, 'a> {
     controller: Option<crate::spec_controller::Controller>,
     /// The window the last round actually drafted (for the controller's observation).
     last_window: usize,
+}
+
+/// The probability of `token` under the draft head's softmax over `logits` (the `--spec-min-p` gate's measure;
+/// upstream's `row_top_prob`). Masked-out (`-inf`) ids and NaN add nothing; a token that is not finite has probability 0.
+fn draft_prob(logits: &[f32], token: u32) -> f32 {
+    let max = logits
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max.is_finite() {
+        return 0.0;
+    }
+    let sum: f64 = logits
+        .iter()
+        .filter(|v| v.is_finite())
+        .map(|&v| (f64::from(v) - f64::from(max)).exp())
+        .sum();
+    let l = logits
+        .get(token as usize)
+        .copied()
+        .unwrap_or(f32::NEG_INFINITY);
+    if !l.is_finite() || sum <= 0.0 {
+        0.0
+    } else {
+        ((f64::from(l) - f64::from(max)).exp() / sum) as f32
+    }
+}
+
+/// The probabilistic drafter chain's sampling parameters: the request's with `STRATA_SPEC_PROB_DT`'s scale on the
+/// temperature (a non-positive scale means 1, upstream's fallback).
+fn draft_sampling_params(
+    sampling: &crate::sampler::SamplerParams,
+    scale: f32,
+) -> crate::sampler::SamplerParams {
+    let mut sp = *sampling;
+    sp.temperature *= if scale > 0.0 { scale } else { 1.0 };
+    sp
 }
 
 /// Index of the largest value; the lowest index wins a tie (S06-R014, `[UNVERIFIED]` against upstream's kernel).
@@ -699,14 +769,26 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
         // count over (coupled_draft.hpp's ring: the verify row of draft j sees the committed tokens plus drafts 0..j)
         let mut prior: Vec<u32> = Vec::with_capacity(max_draft);
         let mut drafts: Vec<Draft> = Vec::with_capacity(max_draft);
-        drafts.push(self.sample_step(&first.logits, &prior, 0, ctx)?);
-        prior.push(drafts[0].token);
+        // `--spec-min-p` (upstream's serial `t_rule`): keep the leading drafts whose probability under the draft head
+        // is at least min_p; the first one below it ends the chain (that draft is not verified either)
+        let min_p = self.opts.tuning.min_p;
+        let (first_draft, first_prob) = self.sample_step(&first.logits, &prior, 0, ctx)?;
+        if min_p > 0.0 && first_prob < min_p {
+            self.truncate(n - 1);
+            return Ok(Vec::new());
+        }
+        prior.push(first_draft.token);
+        drafts.push(first_draft);
         // chain (step 4): each cell takes the previous layer output and the previous draft
         while drafts.len() < max_draft {
             let token = prior[prior.len() - 1];
             let out = self.cell(self.cells as u32, &carry, token)?;
-            drafts.push(self.sample_step(&out.logits, &prior, drafts.len(), ctx)?);
-            prior.push(drafts[drafts.len() - 1].token);
+            let (draft, prob) = self.sample_step(&out.logits, &prior, drafts.len(), ctx)?;
+            if min_p > 0.0 && prob < min_p {
+                break;
+            }
+            prior.push(draft.token);
+            drafts.push(draft);
             carry = out.residual;
         }
         // the chain's cells were computed from draft tokens: drop them (S06-R017)
@@ -726,7 +808,7 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
         prior: &[u32],
         j: usize,
         ctx: Option<&DraftCtx<'_>>,
-    ) -> Result<Draft, ModelError> {
+    ) -> Result<(Draft, f32), ModelError> {
         // the draft-vocab subset (S16-R007): everything outside it masks to minus infinity before every pick
         let masked: Vec<f32>;
         let logits = match &self.draft_mask {
@@ -740,11 +822,20 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
             }
             None => logits,
         };
-        let Some(ctx) = ctx else {
-            return Ok(Draft::point(argmax(logits)));
+        // a point-mass draft, with the probability of its token under the draft head: the `--spec-min-p` gate
+        let point = |token: u32| {
+            let p = draft_prob(logits, token);
+            (Draft::point(token), p)
         };
-        if ctx.sampling.temperature <= 0.0 || ctx.accept == DraftAccept::Exact {
-            return Ok(Draft::point(argmax(logits)));
+        // the drafter's own argmax: no context, greedy, exact match, or below STRATA_SPEC_MIN_TEMP (S06 Part B)
+        let Some(ctx) = ctx else {
+            return Ok(point(argmax(logits)));
+        };
+        if ctx.sampling.temperature <= 0.0
+            || ctx.accept == DraftAccept::Exact
+            || ctx.sampling.temperature < self.opts.tuning.min_temp
+        {
+            return Ok(point(argmax(logits)));
         }
         let mut hist: Vec<i32> = self.tokens.iter().map(|&t| t as i32).collect();
         hist.extend(prior.iter().map(|&t| t as i32));
@@ -753,20 +844,39 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
         match ctx.accept {
             DraftAccept::Coupled => {
                 let token = sample_token(logits, &hist, ctx.sampling, row).map_err(sampler)?;
-                Ok(Draft::point(token))
-            }
-            DraftAccept::Prob => {
+                // q = p here (the coupled drafter samples with the request's own chain): its probability under that
+                // chain is the gate's measure
                 let (ids, ex) =
                     sample_distribution(logits, &hist, ctx.sampling).map_err(sampler)?;
+                let prob = ids
+                    .iter()
+                    .position(|&t| t == token)
+                    .map_or(0.0, |i| ex[i] as f32);
+                Ok((Draft::point(token), prob))
+            }
+            DraftAccept::Prob => {
+                // STRATA_SPEC_PROB_DT: the drafter chain runs at a scaled temperature (upstream: any q is valid)
+                let sp = draft_sampling_params(ctx.sampling, self.opts.tuning.draft_temp_scale);
+                let (ids, ex) = sample_distribution(logits, &hist, &sp).map_err(sampler)?;
                 let draw = ctx.sampling.counter.wrapping_add(row) | SPEC_CTR_DRAFT;
                 let u = f64::from(philox_uniform(ctx.sampling.seed, draw));
                 let token = pick_from_distribution(&ids, &ex, u);
-                Ok(Draft {
-                    token,
-                    q: Some(ids.into_iter().zip(ex).collect()),
-                })
+                // STRATA_SPEC_PROB_GATE=top: q's top probability instead of the drawn token's
+                let at = ids.iter().position(|&t| t == token).unwrap_or(0);
+                let prob = if self.opts.tuning.prob_gate_top {
+                    ex.first().copied().unwrap_or(0.0) as f32
+                } else {
+                    ex[at] as f32
+                };
+                Ok((
+                    Draft {
+                        token,
+                        q: Some(ids.into_iter().zip(ex).collect()),
+                    },
+                    prob,
+                ))
             }
-            DraftAccept::Exact => Ok(Draft::point(argmax(logits))),
+            DraftAccept::Exact => Ok(point(argmax(logits))),
         }
     }
 
@@ -911,5 +1021,74 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
             residual: r,
             logits,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_draft_probability_is_the_softmax_of_the_token() {
+        // draft_prob is upstream's row_top_prob: the softmax over the (masked) draft-head logits at the token
+        let logits = [0.0f32, 1.0, 2.0, f32::NEG_INFINITY];
+        let e: Vec<f64> = [0.0f64, 1.0, 2.0].iter().map(|v| v.exp()).collect();
+        let sum: f64 = e.iter().sum();
+        for (token, want) in [(0u32, e[0] / sum), (1, e[1] / sum), (2, e[2] / sum)] {
+            let got = draft_prob(&logits, token);
+            assert!(
+                (got as f64 - want).abs() < 1e-7,
+                "token {token}: {got} vs {want}"
+            );
+        }
+        assert_eq!(draft_prob(&logits, 3), 0.0, "a masked-out token");
+        assert_eq!(
+            draft_prob(&[f32::NEG_INFINITY; 4], 1),
+            0.0,
+            "no finite logit"
+        );
+    }
+
+    #[test]
+    fn the_gate_keeps_a_leading_prefix() {
+        // the probability of an argmax falls as the row widens: a higher min_p keeps fewer drafts (upstream: T = 1 +
+        // the leading drafts with probability >= min_p)
+        let peaked = [8.0f32, 0.0, 0.0, 0.0];
+        let flat = [0.0f32; 4];
+        let p_peaked = draft_prob(&peaked, 0);
+        let p_flat = draft_prob(&flat, 0);
+        assert!(p_peaked > 0.9 && p_flat < 0.3, "{p_peaked} {p_flat}");
+        let passes = |p: f32, min_p: f32| min_p <= 0.0 || p >= min_p;
+        assert!(passes(p_peaked, 0.0) && passes(p_flat, 0.0));
+        assert!(passes(p_peaked, 0.5) && !passes(p_flat, 0.5));
+    }
+
+    #[test]
+    fn the_draft_temperature_scale_multiplies_the_request_temperature() {
+        // STRATA_SPEC_PROB_DT: the drafter chain's temperature (upstream `p.temperature *= tscale`)
+        let mut sp = crate::sampler::SamplerParams {
+            temperature: 0.8,
+            ..crate::sampler::SamplerParams::default()
+        };
+        assert_eq!(draft_sampling_params(&sp, 1.0).temperature, 0.8);
+        assert!((draft_sampling_params(&sp, 0.5).temperature - 0.4).abs() < 1e-6);
+        assert!((draft_sampling_params(&sp, 2.0).temperature - 1.6).abs() < 1e-6);
+        assert_eq!(
+            draft_sampling_params(&sp, 0.0).temperature,
+            0.8,
+            "a non-positive scale falls back to the request's"
+        );
+        sp.temperature = 0.0;
+        assert_eq!(draft_sampling_params(&sp, 4.0).temperature, 0.0);
+    }
+
+    #[test]
+    fn the_tuning_defaults_disable_every_switch() {
+        let t = MtpTuning::default();
+        assert_eq!(t.min_p, 0.0);
+        assert_eq!(t.min_temp, 0.0);
+        assert!(!t.prob_gate_top);
+        assert_eq!(t.draft_temp_scale, 1.0);
+        assert_eq!(MtpOptions::default().tuning, t);
     }
 }

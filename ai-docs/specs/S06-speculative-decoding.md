@@ -222,9 +222,16 @@ requirements below. Upstream measured neither as faster than exact-match.
   position-independent fixture): the emitted frequencies are within 0.02 of `p` at every position and the kept fraction within
   0.02 of `sum min(p, q)`; q = p accepts 100% for 8 seeds. The tiny-fixture MTP run under `Prob` keeps the cache at the
   committed tokens (S06-R017). Mutations: the residual clamp `max(0, p - q)` dropped and q ignored in the accept rule each fail
-  the statistical/vector tests. Tuning switches of upstream (`STRATA_SPEC_PROB_GATE`, `_DT`, `STRATA_SPEC_MIN_TEMP`, the
-  `--spec-min-p` draft-length gate) remain unimplemented: drafts are always `max_draft` long and q runs at the request's
-  temperature.
+  the statistical/vector tests. Upstream's tuning switches are **implemented**, all draft-only: `--spec-min-p P` / config
+  `speculation.min_p` ends the MTP chain before the first draft whose probability under the draft head is below P
+  (upstream's serial `t_rule`; the probability is `softmax(draft logits)[token]`, upstream's `row_top_prob`);
+  `STRATA_SPEC_MIN_TEMP=x` keeps argmax drafts below that request temperature; `STRATA_SPEC_PROB_GATE=top` makes the
+  gate read q's top probability instead of the drawn token's; `STRATA_SPEC_PROB_DT=x` runs the probabilistic drafter
+  chain at `x` times the request's temperature. The adaptive window of S06 Part B (`speculation.adaptive`, the
+  controller port) chooses the base length, and `min_p` can only shorten it. Tests: the probability helper and the gate
+  (leading-prefix) unit tests, monotone proposal counts over `min_p` with the text unchanged, the temperature floor's
+  argmax fallback, the gate's top-vs-drawn monotonicity, the temperature scale's parameter helper, and the CPU/device
+  engine wiring (a `min_p` of 1.0 proposes nothing, the text unchanged).
   - Draws: the verify row at position `pos` (draw `c = counter + pos`, S05-R007) uses `u_accept = philox_uniform(seed, c | 1<<62)` and,
     on reject, `u_resid = philox_uniform(seed, c | 1<<63)`, inverse-CDF over the residual weights (S05-R007 tail rule). Accept iff
     `u_accept < p(d)`. The bonus token after a full window is a plain sample (S05-R007 and the Gumbel switch as configured).

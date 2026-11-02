@@ -44,6 +44,21 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "1 turns probabilistic draft acceptance (spec S06-R021) on for every request: a draft with a distribution is kept with min(1, p/q) and a residual draw replaces a reject; 0 leaves the rule to the config. Wins over `STRATA_SPEC_COUPLED`.",
     },
     EnvVar {
+        name: "STRATA_SPEC_MIN_TEMP",
+        default: "0: every sampled request drafts from its distribution",
+        doc: "Below this temperature the sampled drafters (coupled/probabilistic, S06-R020/R021) keep argmax drafts instead (spec S06 Part B, upstream's switch). Draft-only: the emitted text never changes.",
+    },
+    EnvVar {
+        name: "STRATA_SPEC_PROB_GATE",
+        default: "unset: the drawn token's own probability gates the chain",
+        doc: "`top` makes the `--spec-min-p` length gate read the drafter distribution's top probability instead of the drawn token's (spec S06 Part B, upstream's switch). Any other value keeps the drawn token's. Draft-only.",
+    },
+    EnvVar {
+        name: "STRATA_SPEC_PROB_DT",
+        default: "1: the probability-based drafter runs at the request's temperature",
+        doc: "Scale on the probabilistic drafter chain's temperature (`0.5` = half, `2` = twice; a non-positive value means 1; spec S06 Part B, upstream's switch). Draft-only.",
+    },
+    EnvVar {
         name: "STRATA_CACHE_MESSAGE_BOUNDARY",
         default: "unset: the config file's model.cache_message_boundary decides (off by default)",
         doc: "1 saves an extra prompt-cache checkpoint at the turn boundary before a short final message, 0 keeps it off (spec S10-R011, upstream's opt-in switch). `strata serve` reads it at startup.",
@@ -195,6 +210,23 @@ pub fn get(
         )));
     }
     Ok(lookup(name).filter(|v| !v.is_empty()))
+}
+
+/// Reads a finite number, for a variable such as `STRATA_SPEC_MIN_TEMP`.
+///
+/// # Errors
+/// [`ConfigError::Invalid`] naming `name` for text that is not a finite number.
+pub fn parse_f32(name: &str, text: &str) -> Result<f32, ConfigError> {
+    let v: f32 = text
+        .trim()
+        .parse()
+        .map_err(|_| ConfigError::Invalid(format!("{name}: expected a number, not {text:?}")))?;
+    if !v.is_finite() {
+        return Err(ConfigError::Invalid(format!(
+            "{name}: expected a finite number, not {text:?}"
+        )));
+    }
+    Ok(v)
 }
 
 /// Reads a `1` or `0` switch value, for a variable such as `STRATA_SPEC_GUMBEL`.

@@ -9,7 +9,9 @@ use strata_engine::attention::KvFormat;
 use strata_engine::mixtral::Mixtral;
 use strata_engine::model::{ModelError, Qwen35Moe, SeqState};
 use strata_engine::model4::{Qwen4Exp, SeqState4};
-use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpStats, MtpSubsetHead, draft_head_report};
+use strata_engine::mtp::{
+    MtpDrafter, MtpOptions, MtpStats, MtpSubsetHead, MtpTuning, draft_head_report,
+};
 use strata_engine::prefix_cache::{PrefixCache, Role};
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
@@ -417,6 +419,9 @@ pub struct CpuEngine {
     gumbel: bool,
     /// The adaptive MTP draft length (S06 Part B): the drafter's window follows the measured acceptance rate. Draft-only.
     spec_adaptive: bool,
+    /// The upstream sampled/MTP tuning switches (S06 Part B: `--spec-min-p`, `STRATA_SPEC_MIN_TEMP`,
+    /// `STRATA_SPEC_PROB_GATE`, `STRATA_SPEC_PROB_DT`). Draft-only.
+    mtp_tuning: MtpTuning,
     /// How sampled drafts are accepted (spec S06-R021, config `speculation.accept`, S13-R011); `Exact` by default.
     accept: strata_engine::speculate::DraftAccept,
     /// Prompt tokens per prefill pass (spec S09-R002).
@@ -486,6 +491,7 @@ impl CpuEngine {
             last_mtp: std::sync::Mutex::new(None),
             gumbel: false,
             spec_adaptive: false,
+            mtp_tuning: MtpTuning::default(),
             accept: strata_engine::speculate::DraftAccept::Exact,
             prefill_chunk: DEFAULT_PREFILL_CHUNK,
             prefill_probe: None,
@@ -626,6 +632,14 @@ impl CpuEngine {
             .map_err(|e| LoadError::Other(format!("{}: {e}", path.display())))?;
         self.mtp_draft_vocab = Some(vocab.ids().to_vec());
         Ok(self)
+    }
+
+    /// Sets the upstream sampled/MTP tuning switches (S06 Part B: `--spec-min-p` and the `STRATA_SPEC_*` variables).
+    /// Draft-only: they change the window, never the emitted tokens (S06-R001).
+    #[must_use]
+    pub fn with_mtp_tuning(mut self, tuning: MtpTuning) -> Self {
+        self.mtp_tuning = tuning;
+        self
     }
 
     /// Lets the MTP draft window follow the measured acceptance rate instead of the fixed length (S06 Part B,
@@ -816,6 +830,7 @@ impl Engine for CpuEngine {
                     .map_err(|e| EngineError::Failed(e.to_string()))?
                     .with_options(MtpOptions {
                         adaptive: self.spec_adaptive,
+                        tuning: self.mtp_tuning,
                         ..MtpOptions::default()
                     });
                 if let Some(ids) = &self.mtp_draft_vocab {

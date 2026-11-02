@@ -691,6 +691,34 @@ fn speculation_adaptive_is_a_bool_off_by_default() {
     }
 }
 
+// covers S06-R016
+#[test]
+fn speculation_min_p_takes_a_probability() {
+    // S06 Part B / --spec-min-p: a probability in 0..=1, unset (off) by default
+    assert_eq!(
+        strata_config::Config::from_toml("")
+            .unwrap()
+            .speculation
+            .min_p,
+        None,
+        "unset means the gate is off"
+    );
+    for v in ["0", "0.5", "1"] {
+        let c = strata_config::Config::from_toml(&format!("[speculation]\nmin_p = {v}\n")).unwrap();
+        assert_eq!(c.speculation.min_p, Some(v.parse::<f64>().unwrap()), "{v}");
+    }
+    for text in [
+        "[speculation]\nmin_p = 1.5\n",
+        "[speculation]\nmin_p = -0.1\n",
+        "[speculation]\nmin_p = \"half\"\n",
+    ] {
+        let e = strata_config::Config::from_toml(text)
+            .expect_err(text)
+            .to_string();
+        assert!(e.contains("speculation.min_p"), "{text:?}: {e}");
+    }
+}
+
 // covers S13-R011
 #[test]
 fn speculation_accept_rejects_other_values_naming_the_key() {
