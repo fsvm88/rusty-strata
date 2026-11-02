@@ -560,6 +560,19 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - Remaining: S09-R007 (informative) and 9 S19 scope/decision prose ids; no requirement with an observable behaviour is
   untested.
 
+## S16-R007/S06-R016: the MTP draft-vocab consumer (mask)
+- `MtpDrafter::with_draft_vocab(ids)` masks every logit outside the subset to -inf before the argmax/sampler, so a
+  proposal is always in the asset (greedy and the coupled/probabilistic paths). Empty/all-out-of-range subsets keep the
+  full vocabulary.
+- Plumbing: config `[mtp] draft_vocab` (field table `mtp.draft_vocab`), CLI `--mtp-draft-vocab` on `serve` and
+  `launch`; the CPU engine checks the file against the model's vocabulary (`with_mtp_draft_vocab`), the device engine
+  reads it at open (`GpuOptions.mtp_draft_vocab`), and both apply the mask to the drafter.
+- **Evidence:** `mtp_decode.rs::a_draft_vocab_subset_restricts_proposals_and_keeps_the_text` (every recorded proposal in
+  the subset, text equal to plain decoding); `mtp.rs` (CPU engine accepts the asset, refuses an out-of-vocabulary id,
+  text unchanged); `gpu_backed.rs` (device MTP subset: 21 drafts, text equal); the config test. CI exit 0 (280 test
+  results), coverage 530/520. The subset **head** (speed) is not built: the full head still computes the logits.
+- Next: `strata_prefix` mid-prompt device checkpoints.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

@@ -358,3 +358,47 @@ fn chunked_prefill_with_mtp_holds_at_most_one_residual_row_and_keeps_the_text() 
     let _ = std::fs::remove_file(&main);
     let _ = std::fs::remove_file(&mtp);
 }
+
+// covers S06-R016, S16-R007
+#[test]
+fn a_draft_vocab_subset_does_not_change_the_mtp_text() {
+    // the asset's format (a little-endian i32 id list) and the subset masking: the text is the same with and without
+    // the subset, and the drafter still proposes
+    let main = main_fixture("dvocab");
+    let mtp = tiny_mtp_file("srv-dvocab", 5, &MtpFixture::default());
+    let subset = strata_tok::DraftVocab::from_ids((0..common::N_VOCAB as u32).step_by(2).collect());
+    let path = std::env::temp_dir().join(format!("strata-draftvocab-{}.bin", std::process::id()));
+    std::fs::write(&path, subset.to_bytes()).unwrap();
+    let plain = open(&main, 3).with_mtp(&mtp).unwrap();
+    let masked = open(&main, 3)
+        .with_mtp(&mtp)
+        .unwrap()
+        .with_mtp_draft_vocab(&path)
+        .unwrap();
+    for ids in [prompt(6), prompt(7)] {
+        let a = run_text(&plain, ids.clone(), greedy(), 16);
+        let b = run_text(&masked, ids, greedy(), 16);
+        assert_eq!(a, b, "the subset must not change the text");
+        let stats = masked.last_mtp.lock().unwrap().expect("the drafter ran");
+        assert!(stats.proposed > 0, "non-vacuous: {stats:?}");
+    }
+    // a file the model cannot express is a load error, not a broken drafter
+    let bad =
+        std::env::temp_dir().join(format!("strata-draftvocab-bad-{}.bin", std::process::id()));
+    std::fs::write(
+        &bad,
+        strata_tok::DraftVocab::from_ids(vec![i32::MAX as u32]).to_bytes(),
+    )
+    .unwrap();
+    let err = open(&main, 3)
+        .with_mtp(&mtp)
+        .unwrap()
+        .with_mtp_draft_vocab(&bad)
+        .err()
+        .expect("out-of-vocabulary id refused");
+    assert!(err.to_string().contains("outside the vocabulary"), "{err}");
+    let _ = std::fs::remove_file(&main);
+    let _ = std::fs::remove_file(&mtp);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&bad);
+}

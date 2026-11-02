@@ -406,6 +406,9 @@ pub struct CpuEngine {
     spec_draft: usize,
     /// The MTP draft layer file (spec S06-R016); when set and `spec_draft` > 0, it is the draft source (qwen4exp only).
     mtp: Option<std::path::PathBuf>,
+    /// The draft head's token subset (S16-R007's `draft_vocab.bin`): the drafter masks every logit outside it before
+    /// picking. `None` allows the whole vocabulary.
+    mtp_draft_vocab: Option<Vec<u32>>,
     /// Counters of the MTP drafter in the latest request (`None` when that request had no MTP drafter).
     pub last_mtp: std::sync::Mutex<Option<MtpStats>>,
     /// Draw sampled tokens by Gumbel-max (spec S05-R010); greedy decoding ignores it.
@@ -474,6 +477,7 @@ impl CpuEngine {
             kv: KvFormat::default(),
             spec_draft: 0,
             mtp: None,
+            mtp_draft_vocab: None,
             last_mtp: std::sync::Mutex::new(None),
             gumbel: false,
             accept: strata_engine::speculate::DraftAccept::Exact,
@@ -588,6 +592,33 @@ impl CpuEngine {
             )));
         }
         self.mtp = Some(path.to_owned());
+        Ok(self)
+    }
+
+    /// Restricts the MTP draft head to the token subset in `path` (S16-R007's `data/draft_vocab.bin`: a little-endian
+    /// `i32` id list). A proposal outside the subset is impossible; the text is unchanged (the verify loop still decides
+    /// every token). The file is checked against the model's vocabulary now, so a wrong file is a load error.
+    ///
+    /// # Errors
+    /// [`LoadError`] when the file is missing or malformed, or an id is outside the model's vocabulary.
+    pub fn with_mtp_draft_vocab(mut self, path: &Path) -> Result<Self, LoadError> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| LoadError::Other(format!("{}: {e}", path.display())))?;
+        let vocab = strata_tok::DraftVocab::from_bytes(&bytes)
+            .map_err(|e| LoadError::Other(format!("{}: {e}", path.display())))?;
+        let set = GgufSet::open(&self.file)?;
+        // the bound is the model's vocabulary (the embedding rows), which a test tokenizer may under-report
+        let n_vocab = match set
+            .tensor_info("token_embd.weight")
+            .and_then(|t| t.dims.get(1).copied())
+        {
+            Some(v) => v as usize,
+            None => Tokenizer::from_gguf(&set).map_or(0, |t| t.vocab_size()),
+        };
+        vocab
+            .check(n_vocab)
+            .map_err(|e| LoadError::Other(format!("{}: {e}", path.display())))?;
+        self.mtp_draft_vocab = Some(vocab.ids().to_vec());
         Ok(self)
     }
 
@@ -768,6 +799,9 @@ impl Engine for CpuEngine {
             (Some(set), AnyModel::Qwen4(m)) => {
                 let mut d =
                     MtpDrafter::load(set, m).map_err(|e| EngineError::Failed(e.to_string()))?;
+                if let Some(ids) = &self.mtp_draft_vocab {
+                    d = d.with_draft_vocab(ids);
+                }
                 d.expect_prompt(&req.ids)
                     .map_err(|e| EngineError::Failed(e.to_string()))?;
                 Some(d)

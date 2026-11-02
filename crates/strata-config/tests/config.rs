@@ -692,6 +692,24 @@ fn speculation_accept_is_not_in_the_settings_view() {
 
 // covers S19-R068
 #[test]
+fn the_mtp_draft_vocab_setting_is_a_text_key() {
+    // S16-R007: the draft head's token subset asset, in the `[mtp]` table
+    let c = strata_config::Config::from_toml("[mtp]\ndraft_vocab = \"data/draft_vocab.bin\"\n")
+        .unwrap();
+    assert_eq!(c.mtp.draft_vocab.as_deref(), Some("data/draft_vocab.bin"));
+    assert_eq!(
+        strata_config::Config::from_toml("")
+            .unwrap()
+            .mtp
+            .draft_vocab,
+        None,
+        "no subset by default"
+    );
+    let e = strata_config::Config::from_toml("[mtp]\nprofiles = 1\n").unwrap_err();
+    assert!(e.to_string().contains("profiles"), "{e}");
+}
+
+#[test]
 fn device_kind_defaults_to_unset_and_takes_cpu_gpu_or_auto() {
     let d = Config::from_toml("").unwrap();
     assert_eq!(d.device.kind, None, "unset: the CLI treats it as cpu");

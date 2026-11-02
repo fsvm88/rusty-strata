@@ -64,6 +64,10 @@ enum Cmd {
         /// qwen4exp model that carries `mtp.*` tensors uses them automatically when no file is given.
         #[arg(long, value_name = "PATH")]
         mtp: Option<PathBuf>,
+        /// The MTP draft head's token subset (`data/draft_vocab.bin`, S16-R007): drafts are picked only from these ids.
+        /// Same text; also config `mtp.draft_vocab`.
+        #[arg(long, value_name = "PATH")]
+        mtp_draft_vocab: Option<PathBuf>,
         /// KV cache precision: f32 (default), f16, int8, q4_0 or k8v4 (smaller cache, slightly different numerics).
         #[arg(long)]
         kv: Option<String>,
@@ -412,6 +416,9 @@ struct LaunchArgs {
     /// Longest prompt-lookup draft verified per step (0 = off).
     #[arg(long)]
     lookup_draft: Option<usize>,
+    /// The MTP draft head's token subset (S16-R007), forwarded to `serve`.
+    #[arg(long, value_name = "PATH")]
+    mtp_draft_vocab: Option<PathBuf>,
     /// CPU worker threads, 1 to 256 (default: one per logical CPU; spec S13-R010).
     #[arg(long)]
     threads: Option<usize>,
@@ -633,6 +640,7 @@ fn main() -> ExitCode {
             prefill,
             lookup_draft,
             mtp,
+            mtp_draft_vocab,
             threads,
             rope,
             gumbel,
@@ -652,6 +660,7 @@ fn main() -> ExitCode {
             prefill.as_deref(),
             lookup_draft,
             mtp,
+            mtp_draft_vocab,
             threads,
             &rope,
             gumbel,
@@ -1205,6 +1214,9 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     if let Some(p) = &mtp_path {
         cmd.arg("--mtp").arg(p);
     }
+    if let Some(p) = &a.mtp_draft_vocab {
+        cmd.arg("--mtp-draft-vocab").arg(p);
+    }
     if a.gumbel {
         cmd.arg("--gumbel");
     }
@@ -1677,6 +1689,7 @@ fn serve(
     prefill: Option<&str>,
     lookup_draft: Option<usize>,
     mtp: Option<PathBuf>,
+    mtp_draft_vocab: Option<PathBuf>,
     threads: Option<usize>,
     rope: &RopeFlags,
     gumbel: bool,
@@ -1799,6 +1812,18 @@ fn serve(
         }
     };
     let mtp = mtp.or_else(|| cfg.and_then(|c| c.model.mtp.clone()).map(PathBuf::from));
+    let mtp_draft_vocab = mtp_draft_vocab.or_else(|| {
+        cfg.and_then(|c| c.mtp.draft_vocab.clone())
+            .map(PathBuf::from)
+    });
+    if let Some(p) = &mtp_draft_vocab
+        && !p.exists()
+    {
+        return Err(CliError::Usage(format!(
+            "--mtp-draft-vocab {}: no such file (the draft vocab asset, e.g. data/draft_vocab.bin)",
+            p.display()
+        )));
+    }
     // the worker threads: the flag, else the config, else one per logical CPU (spec S13-R010). Set before any parallel
     // work, because rayon fixes its global pool at first use.
     let threads = threads.or_else(|| cfg.and_then(|c| c.model.threads).map(|n| n as usize));
@@ -1859,6 +1884,7 @@ fn serve(
             gumbel,
             expert_cache_mib,
             kv_resident,
+            mtp_draft_vocab: mtp_draft_vocab.as_deref(),
             before_load: &hook,
         },
         strata_server::device::Probe::Real,
@@ -1885,6 +1911,11 @@ fn serve(
             if let Some(p) = &mtp {
                 engine = engine
                     .with_mtp(p)
+                    .map_err(|e| CliError::Engine(e.to_string()))?;
+            }
+            if let Some(p) = &mtp_draft_vocab {
+                engine = engine
+                    .with_mtp_draft_vocab(p)
                     .map_err(|e| CliError::Engine(e.to_string()))?;
             }
             if !lazy {

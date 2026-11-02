@@ -628,3 +628,79 @@ fn expect_prompt_refuses_a_used_drafter_and_a_diverging_prompt_breaks_it() {
         );
     });
 }
+
+/// Records every proposal the MTP drafter makes (S16-R007's subset test) and forwards everything else.
+struct Recording<'d, 'm, 'a> {
+    inner: &'d mut MtpDrafter<'m, 'a>,
+    proposed: Vec<u32>,
+}
+
+impl Drafter for Recording<'_, '_, '_> {
+    fn observe(&mut self, token: u32) {
+        self.inner.observe(token);
+    }
+    fn propose(&mut self, max_draft: usize) -> Vec<u32> {
+        let v = self.inner.propose(max_draft);
+        self.proposed.extend_from_slice(&v);
+        v
+    }
+    fn on_round(&mut self, accepted: usize, committed: &[u32]) {
+        self.inner.on_round(accepted, committed);
+    }
+    fn wants_residuals(&self) -> bool {
+        self.inner.wants_residuals()
+    }
+    fn observe_residuals(&mut self, rows: &[f32]) {
+        self.inner.observe_residuals(rows);
+    }
+}
+
+// covers S06-R016, S16-R007
+#[test]
+fn a_draft_vocab_subset_restricts_proposals_and_keeps_the_text() {
+    with_pair("draft-vocab", &MtpFixture::default(), |m, mtp| {
+        // every third id: a real subset the random draft head's argmax often lies outside of
+        let subset: Vec<u32> = (0..N_VOCAB as u32).step_by(3).collect();
+        for prompt in prompts().iter().take(2) {
+            let plain = decode_run(m, None, prompt, &greedy(), 16, 0).tokens;
+            let mut d = Run {
+                m,
+                st: m.new_state(),
+            };
+            let (logits, rows) = m.forward_batch_residuals(&mut d.st, prompt).unwrap();
+            let mut inner = MtpDrafter::load(mtp, m).unwrap().with_draft_vocab(&subset);
+            inner.observe_residuals(&rows);
+            let mut rec = Recording {
+                inner: &mut inner,
+                proposed: Vec::new(),
+            };
+            let mut tokens = Vec::new();
+            decode(
+                &mut d,
+                &mut rec,
+                prompt,
+                logits,
+                &DecodeParams {
+                    sampling: &greedy(),
+                    stop: &[],
+                    max_new: 16,
+                    max_draft: 3,
+                    accept: strata_engine::speculate::DraftAccept::Exact,
+                },
+                &|| false,
+                &mut |t| tokens.push(t),
+            )
+            .unwrap();
+            assert_eq!(tokens, plain, "the subset must not change the greedy text");
+            assert!(
+                !rec.proposed.is_empty(),
+                "the drafter must still propose (non-vacuous)"
+            );
+            assert!(
+                rec.proposed.iter().all(|t| subset.contains(t)),
+                "a proposal outside the subset: {:?} (subset {subset:?})",
+                rec.proposed
+            );
+        }
+    });
+}

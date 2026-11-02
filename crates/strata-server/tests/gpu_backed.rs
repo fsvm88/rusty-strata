@@ -152,6 +152,7 @@ fn device(
             expert_cache_bytes: None,
             mtp_path: None,
             kv_resident: None,
+            mtp_draft_vocab: None,
         },
         &[],
     )
@@ -177,6 +178,7 @@ fn device_draft(
             expert_cache_bytes: None,
             mtp_path: None,
             kv_resident: None,
+            mtp_draft_vocab: None,
         },
         &[],
     )
@@ -946,6 +948,7 @@ fn gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits() {
             expert_cache_bytes: None,
             mtp_path: None,
             kv_resident: None,
+            mtp_draft_vocab: None,
         },
         &[],
     ) {
@@ -972,6 +975,7 @@ fn gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits() {
             expert_cache_bytes: None,
             mtp_path: None,
             kv_resident: None,
+            mtp_draft_vocab: None,
         },
         &[],
     ) {
@@ -1005,6 +1009,7 @@ fn auto_chooses_the_device_engine_for_a_model_that_fits() {
         gumbel: false,
         expert_cache_mib: None,
         kv_resident: None,
+        mtp_draft_vocab: None,
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {
@@ -1091,6 +1096,7 @@ fn auto_chooses_the_device_engine_for_a_qwen4exp_file_that_fits() {
         gumbel: false,
         expert_cache_mib: None,
         kv_resident: None,
+        mtp_draft_vocab: None,
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {
@@ -1177,6 +1183,7 @@ fn auto_chooses_the_device_engine_for_a_qwen35moe_file_that_fits() {
         gumbel: false,
         expert_cache_mib: None,
         kv_resident: None,
+        mtp_draft_vocab: None,
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {
@@ -1317,6 +1324,7 @@ fn a_kv_residency_window_does_not_change_the_device_text() {
             expert_cache_bytes: None,
             mtp_path: None,
             kv_resident: Some(4),
+            mtp_draft_vocab: None,
         },
         &[],
     )
@@ -1325,4 +1333,47 @@ fn a_kv_residency_window_does_not_change_the_device_text() {
     assert_eq!(on, off, "the window must not change the device text");
     assert_eq!(on, want, "the windowed device text equals the CPU engine's");
     println!("kv window 4 of 256: device text equal to the full cache and to the CPU engine");
+}
+
+// covers S16-R007
+/// The device MTP path with a draft-vocab subset (S16-R007): the file is loaded and checked against the model's
+/// vocabulary, the drafter masks to it, and the text equals the same engine without the subset.
+#[test]
+fn a_draft_vocab_subset_does_not_change_the_device_mtp_text() {
+    if !device_or_skip("a_draft_vocab_subset_does_not_change_the_device_mtp_text") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_qwen4_mtp(dir.path());
+    let subset = strata_tok::DraftVocab::from_ids((0..128u32).collect());
+    let vocab_path = dir.path().join("draft_vocab.bin");
+    std::fs::write(&vocab_path, subset.to_bytes()).unwrap();
+    let prompt: Vec<u32> = (9..25).collect();
+    let plain = device_draft(&path, 64, Split::Layers(1), 3).unwrap();
+    let (a, _) = generate(&plain, &request(prompt.clone(), 8, 0.0, 1));
+    let masked = GpuBackedEngine::open(
+        &path,
+        "m",
+        64,
+        GpuOptions {
+            split: Split::Layers(1),
+            reserve_bytes: 0,
+            cap_bytes: None,
+            gumbel: false,
+            spec_draft: 3,
+            expert_cache_bytes: None,
+            mtp_path: None,
+            kv_resident: None,
+            mtp_draft_vocab: Some(vocab_path),
+        },
+        &[],
+    )
+    .unwrap();
+    let (b, st) = generate(&masked, &request(prompt, 8, 0.0, 1));
+    assert_eq!(a, b, "the subset must not change the device MTP text");
+    assert!(st.draft_proposed > 0, "non-vacuous: {st:?}");
+    println!(
+        "device MTP subset: {} drafts proposed, text equal",
+        st.draft_proposed
+    );
 }

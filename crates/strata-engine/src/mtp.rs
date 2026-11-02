@@ -255,6 +255,9 @@ pub struct MtpDrafter<'m, 'a> {
     pending: VecDeque<Vec<f32>>,
     broken: bool,
     stats: MtpStats,
+    /// The draft head's allowed token subset (S16-R007's asset): logits outside it are masked to minus infinity before
+    /// the argmax or the sampler, so every proposal is one of the asset's ids. `None` allows the whole vocabulary.
+    draft_mask: Option<Vec<bool>>,
 }
 
 /// Index of the largest value; the lowest index wins a tie (S06-R014, `[UNVERIFIED]` against upstream's kernel).
@@ -357,6 +360,7 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
             pending: VecDeque::new(),
             broken: false,
             stats: MtpStats::default(),
+            draft_mask: None,
         })
     }
 
@@ -401,6 +405,26 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
     #[must_use]
     pub fn with_options(mut self, opts: MtpOptions) -> Self {
         self.opts = opts;
+        self
+    }
+
+    /// Restricts the draft head to the token subset `ids` (S16-R007's `draft_vocab.bin`): a draft is picked only from
+    /// these ids, all other logits masking to minus infinity. Ids outside the vocabulary are ignored; an empty (or
+    /// entirely out-of-range) subset leaves the full vocabulary in place, so a bad asset cannot make the drafter mute.
+    #[must_use]
+    pub fn with_draft_vocab(mut self, ids: &[u32]) -> Self {
+        let vocab = self.main.hp.n_vocab;
+        let mut mask = vec![false; vocab];
+        let mut any = false;
+        for &id in ids {
+            if let Some(slot) = mask.get_mut(id as usize) {
+                *slot = true;
+                any = true;
+            }
+        }
+        if any {
+            self.draft_mask = Some(mask);
+        }
         self
     }
 
@@ -580,6 +604,19 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
         j: usize,
         ctx: Option<&DraftCtx<'_>>,
     ) -> Result<Draft, ModelError> {
+        // the draft-vocab subset (S16-R007): everything outside it masks to minus infinity before every pick
+        let masked: Vec<f32>;
+        let logits = match &self.draft_mask {
+            Some(mask) => {
+                masked = logits
+                    .iter()
+                    .zip(mask)
+                    .map(|(l, ok)| if *ok { *l } else { f32::NEG_INFINITY })
+                    .collect();
+                &masked[..]
+            }
+            None => logits,
+        };
         let Some(ctx) = ctx else {
             return Ok(Draft::point(argmax(logits)));
         };

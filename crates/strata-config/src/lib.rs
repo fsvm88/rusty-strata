@@ -54,6 +54,15 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// `[mtp]` (S16-R007): the MTP draft head's data assets.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MtpCfg {
+    /// The draft head's token subset (`data/draft_vocab.bin`): the drafter masks every logit outside it before picking,
+    /// so a proposal is always one of these ids. Same text; the verify loop still decides every token.
+    pub draft_vocab: Option<String>,
+}
+
 /// `[model]`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -376,6 +385,9 @@ pub struct Config {
     /// `[mcp]` (spec S12g-R002).
     #[serde(default)]
     pub mcp: mcp::McpCfg,
+    /// `[mtp]` (S16-R007).
+    #[serde(default)]
+    pub mtp: MtpCfg,
 }
 
 impl Config {

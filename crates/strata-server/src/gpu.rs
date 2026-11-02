@@ -49,6 +49,9 @@ pub struct GpuOptions {
     /// The KV residency window in cells (`--kv-resident`, S07-R005): the device keeps only the newest `window` cells of
     /// each layer and the older cells in host-visible memory. `None` is the full cache.
     pub kv_resident: Option<usize>,
+    /// The draft head's token subset (`--mtp-draft-vocab`, S16-R007): the MTP drafter masks every logit outside it
+    /// before picking. `None` allows the whole vocabulary.
+    pub mtp_draft_vocab: Option<std::path::PathBuf>,
 }
 
 /// A model on the device behind the server's `Engine` trait (S19-R072).
@@ -60,6 +63,8 @@ pub struct GpuBackedEngine {
     set: &'static GgufSet,
     /// The MTP draft file, mapped and leaked at open (`--mtp`, S19-R116); `None` for prompt lookup only.
     mtp: Option<&'static GgufSet>,
+    /// The MTP draft head's token subset (S16-R007), when a `--mtp-draft-vocab` file was given.
+    mtp_draft_ids: Option<Vec<u32>>,
     arch: Arch,
     name: String,
     path: String,
@@ -259,6 +264,23 @@ impl GpuBackedEngine {
             None => None,
         };
         let tok = Tokenizer::from_gguf(set).map_err(|e| Refusal::Failed(e.to_string()))?;
+        let mtp_draft_ids = match &options.mtp_draft_vocab {
+            Some(path) => {
+                let bytes = std::fs::read(path)
+                    .map_err(|e| Refusal::Failed(format!("{}: {e}", path.display())))?;
+                let v = strata_tok::DraftVocab::from_bytes(&bytes)
+                    .map_err(|e| Refusal::Failed(format!("{}: {e}", path.display())))?;
+                // the model's vocabulary (the embedding rows), not the tokenizer's, bounds the ids
+                let n_vocab = set
+                    .tensor_info("token_embd.weight")
+                    .and_then(|t| t.dims.get(1).copied())
+                    .unwrap_or(tok.vocab_size() as u64) as usize;
+                v.check(n_vocab)
+                    .map_err(|e| Refusal::Failed(format!("{}: {e}", path.display())))?;
+                Some(v.ids().to_vec())
+            }
+            None => None,
+        };
         let template = ChatTemplate::from_gguf(set).map_err(|e| Refusal::Failed(e.to_string()))?;
         let special =
             SpecialTokens::from_gguf(set, &tok).map_err(|e| Refusal::Failed(e.to_string()))?;
@@ -269,6 +291,7 @@ impl GpuBackedEngine {
             gpu,
             set,
             mtp,
+            mtp_draft_ids,
             arch,
             name: name.to_owned(),
             path: path.display().to_string(),
@@ -689,6 +712,9 @@ impl Engine for GpuBackedEngine {
             (Some(set), Some(model)) => {
                 let mut d =
                     MtpDrafter::load(set, model).map_err(|e| EngineError::Failed(e.to_string()))?;
+                if let Some(ids) = &self.mtp_draft_ids {
+                    d = d.with_draft_vocab(ids);
+                }
                 d.expect_prompt(&req.ids)
                     .map_err(|e| EngineError::Failed(e.to_string()))?;
                 Some(d)
