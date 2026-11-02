@@ -85,3 +85,23 @@ loses that contribution until slice 3 merges it, which is exactly what the third
   non-resident expert contributes exactly nothing until the host merge adds it back (slice 2's third test measures
   exactly that loss). `ExpertResidency` is no longer data without a consumer, but the planner is still not magic, and
   this ADR does not claim a speed-up.
+
+### Slice 4's blocker, found
+
+Wiring the residency into `HybridEngine` is not a matter of passing a plan: the device `Stack` records **all K device
+layers into one submission per token** (S19-R001, now asserted by `Gpu::graph_submissions`), so a layer whose experts are
+split between the card and the host cannot be completed between layers. Two options, measured costs included:
+
+1. **Staged per-layer execution** — one submission per layer, the host merge between the stages. The current code already
+   has the pieces (`MoeDev::forward_with_host` is per layer); the cost is the per-layer host round trip. The
+   spike measured about 80 µs per round trip, and slice 3 needs four readbacks per staged layer (`h2`, `ids`, `wts`, the
+   skip report), so a 32-layer model would spend roughly 32 × 4 × 80 µs ≈ 10 ms per token on readbacks — acceptable
+   against this engine's 2-10 tok/s, and it turns "one submission per token" into "one per layer", which must be recorded
+   as a deliberate change of S19-R001's shape for that mode.
+2. **Residency on the last device layer only** — the missing experts' contribution is additive to the residual the CPU
+   tail consumes, so it can be merged after the stack returns, with no extra submissions. It buys at most one layer's
+   worth of experts (about 1/32 of the expert bytes on Mixtral), so it is a demonstration, not a capacity feature.
+
+Recommendation: do (1) as an opt-in mode (`--expert-cache`, `expert_cache_mib`), guarded so the default path keeps the
+one-submission-per-token shape and the existing tests; (2) is a cheap smoke test of the merge inside an engine, and can
+land first. Nothing in this slice is built yet.
