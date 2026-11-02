@@ -1377,3 +1377,46 @@ fn a_draft_vocab_subset_does_not_change_the_device_mtp_text() {
         st.draft_proposed
     );
 }
+
+// covers S10-R011, S19-R105
+/// `strata_prefix` on the device (S10-R011): the pin position's sequence is saved as a device session, so a later
+/// request that shares that prefix restores it even after the live sequence has moved on. The text equals the CPU
+/// engine's and `cached_tokens` is the pin; without the pin the same scenario has nothing to reuse.
+#[test]
+fn a_strata_prefix_pin_is_reused_on_the_device() {
+    if !device_or_skip("a_strata_prefix_pin_is_reused_on_the_device") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let prompt: Vec<u32> = (10..30u32).collect();
+    let pin = 10usize;
+    let suffix: Vec<u32> = vec![201, 202, 203, 204, 205];
+    let follow: Vec<u32> = prompt[..pin].iter().chain(suffix.iter()).copied().collect();
+    let cpu = CpuEngine::open_lazy(&path, "m", 256).unwrap();
+    let (want, _) = generate(&cpu, &request(follow.clone(), 8, 0.0, 1));
+    assert_eq!(want.len(), 8, "the fixture must produce a full reply");
+    let other: Vec<u32> = (150..170u32).collect();
+    // the pinned engine: P with the pin, then Q (which moves the live sequence past P), then the follow-up
+    let pinned = device(&path, 256, Split::Layers(1), 0).unwrap();
+    let mut first = request(prompt.clone(), 1, 0.0, 1);
+    first.pin = Some(pin);
+    let _ = generate(&pinned, &first);
+    let _ = generate(&pinned, &request(other.clone(), 1, 0.0, 1));
+    let (got, st) = generate(&pinned, &request(follow.clone(), 8, 0.0, 1));
+    assert_eq!(got, want, "the pinned device text equals the CPU engine's");
+    assert_eq!(st.cached_tokens, pin, "the pin snapshot must be reused");
+    // the control: the same scenario without the pin leaves no session to restore
+    let plain = device(&path, 256, Split::Layers(1), 0).unwrap();
+    let _ = generate(&plain, &request(prompt, 1, 0.0, 1));
+    let _ = generate(&plain, &request(other, 1, 0.0, 1));
+    let (_, st_plain) = generate(&plain, &request(follow, 8, 0.0, 1));
+    assert_eq!(
+        st_plain.cached_tokens, 0,
+        "without the pin the prefix is gone"
+    );
+    println!(
+        "strata_prefix pin on the device: cached_tokens {} (control {})",
+        st.cached_tokens, st_plain.cached_tokens
+    );
+}

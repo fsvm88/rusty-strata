@@ -377,8 +377,8 @@ impl GpuBackedEngine {
     }
 
     /// The longest saved session whose ids are a prefix of `ids` (S19-R105): two prefixes of one prompt are equal
-    /// when they are equally long, so the length picks one.
-    fn best_snapshot(&self, ids: &[u32]) -> Option<Vec<u8>> {
+    /// when they are equally long, so the length picks one. Returns its length and bytes.
+    fn best_snapshot(&self, ids: &[u32]) -> Option<(usize, Vec<u8>)> {
         let g = self
             .snapshots
             .lock()
@@ -386,7 +386,7 @@ impl GpuBackedEngine {
         g.iter()
             .filter(|s| !s.ids.is_empty() && s.ids.len() <= ids.len() && ids.starts_with(&s.ids))
             .max_by_key(|s| s.ids.len())
-            .map(|s| s.bytes.clone())
+            .map(|s| (s.ids.len(), s.bytes.clone()))
     }
 
     fn clear_snapshots(&self) {
@@ -653,16 +653,34 @@ impl Engine for GpuBackedEngine {
                         .zip(&req.ids)
                         .take_while(|(a, b)| a == b)
                         .count();
-                    let reused = common.min(req.ids.len() - 1);
-                    match d.truncate_to(reused) {
-                        Ok(()) => (reused, None),
-                        // a sequence failed by an earlier request starts over, as every request did before (D7)
-                        Err(DeviceError::SequenceFailed) => {
-                            d.reset();
-                            (0, None)
+                    let mut reused = common.min(req.ids.len() - 1);
+                    // a saved session (a `strata_prefix` pin, S10-R011) may reach farther than the live rollback
+                    let mut seed = None;
+                    if let Some((len, bytes)) = self.best_snapshot(&req.ids)
+                        && len > reused
+                    {
+                        match d.load_slot(self.gpu.get(), &bytes) {
+                            Ok((_, stored)) => {
+                                reused = len;
+                                if len == req.ids.len() {
+                                    seed = Some(stored);
+                                }
+                            }
+                            // a snapshot is a valid state; a failure here is a damaged file, not a rollback
+                            Err(e) => return Err(engine_error(e)),
                         }
-                        Err(e) => return Err(engine_error(e)),
+                    } else {
+                        match d.truncate_to(reused) {
+                            Ok(()) => {}
+                            // a sequence failed by an earlier request starts over, as every request did before (D7)
+                            Err(DeviceError::SequenceFailed) => {
+                                d.reset();
+                                reused = 0;
+                            }
+                            Err(e) => return Err(engine_error(e)),
+                        }
                     }
+                    (reused, seed)
                 }
                 Live::Qwen4(_) | Live::Qwen35(_) => {
                     let live = h.history().len();
@@ -674,7 +692,7 @@ impl Engine for GpuBackedEngine {
                         .count();
                     if !h.is_failed() && common == live && req.ids.len() > live {
                         (common, None) // the live state already covers the prefix: feed only the rest
-                    } else if let Some(bytes) = self.best_snapshot(&req.ids) {
+                    } else if let Some((_, bytes)) = self.best_snapshot(&req.ids) {
                         match h.load_snapshot(&bytes) {
                             Ok(stored) => {
                                 let len = h.history().len();
@@ -728,6 +746,7 @@ impl Engine for GpuBackedEngine {
         let mut fed = 0usize;
         if let Live::Dense(d) = h
             && req.ids.len() - reused > 1
+            && req.pin.is_none()
         {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(GenStats {
@@ -763,6 +782,28 @@ impl Engine for GpuBackedEngine {
                 }
                 _ => h.step(self.gpu.get(), t).map_err(engine_error)?,
             };
+            // a `strata_prefix` pin inside the prompt: save the sequence at that length so a later request that shares
+            // the prefix can restore it instead of reading it again (S10-R011, on the device)
+            if let Some(pin) = req.pin
+                && req.checkpoint
+                && pin < req.ids.len()
+                && pin > reused
+                && reused + fed + i + 1 == pin
+            {
+                let ids = req.ids[..pin].to_vec();
+                match h {
+                    Live::Dense(d) => {
+                        if let Ok(bytes) = d.slot_bytes(self.gpu.get(), &logits) {
+                            self.push_snapshot(ids, bytes);
+                        }
+                    }
+                    _ => {
+                        if let Some(Ok(bytes)) = h.snapshot_bytes(&logits) {
+                            self.push_snapshot(ids, bytes);
+                        }
+                    }
+                }
+            }
             req.progress.fetch_add(1, Ordering::Relaxed);
             req.prefill.advance(reused + fed + i + 1);
         }
