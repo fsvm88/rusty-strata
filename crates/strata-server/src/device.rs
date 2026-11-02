@@ -126,9 +126,9 @@ pub struct DeviceRequest<'a> {
     pub vram_reserve_mib: u64,
     /// `device.vram_budget_mib`: a hard cap on the device bytes, in MiB (`None`: no cap beyond the free memory).
     pub vram_budget_mib: Option<u64>,
-    /// The lookup draft length (`--lookup-draft` / `model.lookup_draft`; 0 = off). Allowed on the dense
-    /// attention-only architectures (S19-R115): the engine verifies drafts with `window_logits` when its split leaves
-    /// a CPU tail, and keeps plain decoding otherwise.
+    /// The lookup draft length (`--lookup-draft` / `model.lookup_draft`; 0 = off). Allowed on every device architecture
+    /// (S19-R115/R116): the attention-only engines verify with `window_logits` and roll back by position, the recurrent
+    /// ones by a state snapshot. A staged expert-cache engine keeps plain decoding.
     pub lookup_draft: usize,
     /// An MTP draft file is configured: the device has no MTP draft layer (S19-R115), so this refuses.
     pub mtp: bool,
@@ -197,13 +197,9 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
         return Err(Refusal::RopeScaling);
     }
     let arch = architecture(req.path)?;
-    // S19-R115: lookup drafts need a rollback (and a window head), which the dense attention-only engines have
-    if req.lookup_draft > 0 && !matches!(arch, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral) {
-        return Err(Refusal::Option(format!(
-            "speculative decoding on {} (no rollback on the device, S19-R115)",
-            arch.name()
-        )));
-    }
+    // S19-R116: every device architecture that serves generation verifies lookup drafts. The attention-only engines roll
+    // a rejected window back by truncating their KV; the recurrent ones (qwen4exp, qwen35moe) restore a state snapshot
+    // taken at the window's start, because their state has nothing to truncate.
     if !matches!(
         arch,
         Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral | Arch::Qwen4Exp | Arch::Qwen35Moe

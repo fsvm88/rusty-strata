@@ -666,14 +666,15 @@ impl Engine for GpuBackedEngine {
         // per step otherwise. The text never changes (S06-R001): a draft is kept only when plain decoding would have
         // produced it.
         let drafting = match h {
-            // K = N is drafting-capable too since the whole-model window head (S19-R114's open half)
+            // K = N is drafting-capable too since the whole-model window head (S19-R114's open half). The recurrent
+            // engines verify a window by feeding it one token at a time and restore with a state snapshot (S19-R116).
             Live::Dense(d) => self.options.spec_draft > 0 && !d.staged_expert_cache(),
-            _ => false,
+            Live::Qwen4(_) | Live::Qwen35(_) => self.options.spec_draft > 0,
         };
         if self.options.spec_draft > 0 && !drafting {
             tracing::info!(
                 target: "strata::request",
-                "lookup drafts are idle: this engine has no window head (a staged expert-cache engine or a recurrent one, S19-R115)"
+                "lookup drafts are idle: this engine has no window head (a staged expert-cache engine, S19-R115)"
             );
         }
         let max_draft = if drafting { self.options.spec_draft } else { 0 };
@@ -792,10 +793,22 @@ struct Run<'a> {
     last: Vec<f32>,
 }
 
+/// A verify window's starting point (S19-R115/R116): the position on the attention-only engines, where a rollback is a
+/// cache truncation, or the recurrent engine's own state snapshot, where there is nothing to truncate.
+enum RunCheckpoint {
+    /// The attention-only engines: `truncate_to` this position.
+    Position(usize),
+    /// A recurrent engine: its slot bytes at the checkpoint (`None` when they could not be taken, which fails the
+    /// request on the restore).
+    Snapshot(Option<Vec<u8>>),
+}
+
 impl Decoder for Run<'_> {
-    /// The position a verify window started at (S19-R115).
-    type Checkpoint = usize;
+    type Checkpoint = RunCheckpoint;
     fn feed(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+        if let Some(e) = &self.err {
+            return Err(ModelError::Unsupported(e.to_string()));
+        }
         let mut last = None;
         for &t in tokens {
             match self.h.step(self.gpu, t) {
@@ -810,11 +823,15 @@ impl Decoder for Run<'_> {
         self.last.clone_from(&logits);
         Ok(logits)
     }
-    /// A verify window (S19-R114/R115): the logits after **every** token, in feeding order. A dense device engine runs
-    /// the window head — as chunks with a CPU tail (`K < N`), or, on the whole model (`K = N`), the device's own
+    /// A verify window (S19-R114..R116): the logits after **every** token, in feeding order. A dense device engine
+    /// runs the window head — as chunks with a CPU tail (`K < N`), or, on the whole model (`K = N`), the device's own
     /// per-token path with a head readback per row; a staged expert-cache engine and the recurrent engines feed the
-    /// tokens one by one and keep every row (correct, no gain; the drafts are off there by construction).
+    /// tokens one by one and keep every row (on the recurrent engines the rollback is a state snapshot, and the
+    /// per-token feed means the drafts do no batched work: correctness, not a speed claim).
     fn feed_all(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+        if let Some(e) = &self.err {
+            return Err(ModelError::Unsupported(e.to_string()));
+        }
         if let Live::Dense(d) = self.h
             && !d.staged_expert_cache()
         {
@@ -848,19 +865,33 @@ impl Decoder for Run<'_> {
         self.last.clone_from(&last);
         Ok(rows)
     }
-    fn checkpoint(&self) -> usize {
+    fn checkpoint(&self) -> RunCheckpoint {
         match &*self.h {
-            Live::Dense(d) => d.positions(),
-            _ => 0,
+            Live::Dense(d) => RunCheckpoint::Position(d.positions()),
+            // the recurrent engines have no rollback (S19-R101): the checkpoint is a full state snapshot, its own slot
+            // bytes, and the restore puts them back (S19-R116)
+            Live::Qwen4(h) => RunCheckpoint::Snapshot(h.slot_bytes(&self.last).ok()),
+            Live::Qwen35(h) => RunCheckpoint::Snapshot(h.slot_bytes(&self.last).ok()),
         }
     }
-    fn restore(&mut self, ck: &usize) {
-        match self.h {
-            Live::Dense(d) => {
-                d.truncate_to(*ck)
+    fn restore(&mut self, ck: &RunCheckpoint) {
+        match (&mut *self.h, ck) {
+            (Live::Dense(d), RunCheckpoint::Position(n)) => {
+                d.truncate_to(*n)
                     .expect("a draft checkpoint is a position the engine held (S19-R115)");
             }
-            _ => unreachable!("no checkpoint is taken on an engine without a window"),
+            (Live::Qwen4(_) | Live::Qwen35(_), RunCheckpoint::Snapshot(Some(bytes))) => {
+                match Live::load_snapshot(&mut *self.h, bytes) {
+                    Ok(logits) => self.last = logits,
+                    Err(e) => self.err = Some(e),
+                }
+            }
+            (_, RunCheckpoint::Snapshot(None)) => {
+                self.err = Some(DeviceError::Gpu(GpuError::Unsupported(
+                    "a recurrent engine could not snapshot its state for the draft rollback".into(),
+                )));
+            }
+            _ => unreachable!("the checkpoint and the engine agree on the kind"),
         }
     }
 }

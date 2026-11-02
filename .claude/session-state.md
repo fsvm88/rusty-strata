@@ -489,6 +489,21 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
   (3 drafts proposed, text equal to the CPU engine). Gates: workspace 210 binaries exit 0, GPU-feature server/CLI 66.
 - Still open: MTP drafting on the device, speculation on the recurrent engines, S07-R005, S16-R007.
 
+## S19-R116: speculation on the recurrent device engines
+- `Run::checkpoint`/`restore` now carry a `RunCheckpoint`: the position on the attention-only engines (truncate), or a
+  full state snapshot (`slot_bytes`, S19-R104) on `qwen4exp`/`qwen35moe`, because their state has nothing to truncate.
+  `feed`/`feed_all` fail fast after a snapshot restore error.
+- The drafting gate and the selection policy no longer exclude the recurrent architectures: a lookup draft reaches the
+  device for every architecture with a device path (a staged expert-cache engine still keeps plain decoding).
+- **Evidence:** `gpu_backed.rs::lookup_drafts_on_a_recurrent_device_engine_do_not_change_the_text` — synthetic
+  `qwen4exp` and `qwen35moe` at K=1, the fixed-point prompt proposes 3 drafts, 0 accepted (so the snapshot restore ran
+  every round), and the text equals the CPU engine's. Policy test updated: a lookup on either recurrent arch reaches the
+  device. Gates: workspace 1,009 tests / 210 binaries exit 0, GPU-feature server/CLI 66 exit 0.
+- Honest limit: the recurrent window is fed one token at a time and a rejected round copies the whole state, so drafting
+  there is a correctness path with no speed claim (the synthetic test takes 43 s for both fixtures and 8 tokens).
+- Coverage: 530 defined, 518 covered (S08 8/8, S19 107/116). Still open: MTP drafting on the device, S07-R005 (blocked:
+  no memory tier), S16-R007 (blocked: no release; the asset would have no consumer; its formats are now documented).
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

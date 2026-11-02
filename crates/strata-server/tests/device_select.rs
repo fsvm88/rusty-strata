@@ -174,22 +174,24 @@ fn mtp_and_quantised_kv_are_refused_before_the_architecture() {
     assert!(r.to_string().contains("KV format other than f32"), "{r}");
 }
 
-// covers S19-R073, S19-R095
+// covers S19-R073, S19-R095, S19-R116
 #[test]
-fn qwen4exp_speculation_is_refused_before_the_device_like_the_cpu_path_drafts() {
-    // the CPU path drafts with `--mtp` or a lookup draft above 0; the recurrent device engines have no rollback, so
-    // they refuse a lookup draft (after the architecture check, S19-R115), before any adapter is asked for
+fn a_recurrent_lookup_draft_reaches_the_device() {
+    // the recurrent device engines verify a window by feeding it one token at a time and restore with a state snapshot
+    // (S19-R116), so a lookup draft is no longer refused: with a header-only file the reason is the load, not an option
     let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "qwen4exp");
-    let hook: Vec<String> = Vec::new();
-    let mut spec = request(DeviceKind::Gpu, &p, &hook);
-    spec.lookup_draft = 3;
-    let r = reason(choose(&spec, Probe::Real));
-    assert!(matches!(r, Refusal::Option(_)), "{r:?}");
-    assert!(
-        r.to_string().contains("speculative decoding on qwen4exp"),
-        "{r}"
-    );
+    for name in ["qwen4exp", "qwen35moe"] {
+        let p = header_only(d.path(), name);
+        let hook: Vec<String> = Vec::new();
+        let mut spec = request(DeviceKind::Gpu, &p, &hook);
+        spec.lookup_draft = 3;
+        let r = reason(choose(&spec, Probe::Real));
+        assert!(!matches!(r, Refusal::Option(_)), "{name}: {r:?}");
+        assert!(
+            !r.to_string().contains("speculative decoding"),
+            "{name}: {r}"
+        );
+    }
 }
 
 // covers S19-R115

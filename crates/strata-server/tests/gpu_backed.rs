@@ -261,6 +261,68 @@ fn lookup_drafts_do_not_change_the_device_text() {
     );
 }
 
+// covers S19-R116
+/// S19-R116 on a recurrent engine: the verify window feeds the drafts one token at a time (the engine has no rollback),
+/// and a rejected window restores the state snapshot taken at its start. The text must stay the CPU engine's.
+#[test]
+fn lookup_drafts_on_a_recurrent_device_engine_do_not_change_the_text() {
+    if !device_or_skip("lookup_drafts_on_a_recurrent_device_engine_do_not_change_the_text") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (name, write, context) in [
+        ("qwen4exp", write_qwen4 as fn(&Path) -> PathBuf, 64usize),
+        ("qwen35moe", write_qwen35, 64),
+    ] {
+        let path = write(dir.path());
+        let cpu = CpuEngine::open_lazy(&path, "m", context).unwrap();
+        // the fixed-point prompt of the dense test (S06-R030), searched on this fixture
+        let mut found = None;
+        'fixed: for prefix in [vec![1u32, 2, 3], vec![4, 5, 6, 7], vec![9, 8]] {
+            for (a, b) in [(97u32, 98u32), (65, 66), (200, 201)] {
+                for g in 0..256u32 {
+                    let mut candidate = prefix.clone();
+                    candidate.extend([a, b, g, a, b]);
+                    let (tokens, _) = generate(&cpu, &request(candidate.clone(), 1, 0.0, 1));
+                    if tokens.first() == Some(&g) {
+                        found = Some(candidate);
+                        break 'fixed;
+                    }
+                }
+            }
+        }
+        let prompt = found.unwrap_or_else(|| panic!("{name}: the fixture must have a fixed point"));
+        let (want, _) = generate(&cpu, &request(prompt.clone(), 8, 0.0, 1));
+        assert_eq!(
+            want.len(),
+            8,
+            "{name}: the fixture must produce a full reply"
+        );
+        // a layer split keeps the recurrent engine a hybrid (the CPU head is always the tail on qwen4exp)
+        let plain = device_draft(&path, context, Split::Layers(1), 0).unwrap();
+        let (off, st_off) = generate(&plain, &request(prompt.clone(), 8, 0.0, 1));
+        let drafting = device_draft(&path, context, Split::Layers(1), 4).unwrap();
+        let (on, st_on) = generate(&drafting, &request(prompt.clone(), 8, 0.0, 1));
+        assert_eq!(
+            on, off,
+            "{name}: drafts must not change the text (S06-R001)"
+        );
+        assert_eq!(on, want, "{name}: the device text equals the CPU engine's");
+        assert_eq!(
+            st_off.draft_proposed, 0,
+            "{name}: without a draft length nothing is proposed"
+        );
+        assert!(
+            st_on.draft_proposed > 0,
+            "{name}: the lookup drafter must have proposed (S06-R030)"
+        );
+        println!(
+            "{name}: proposed {}, accepted {}, text equal to the CPU engine",
+            st_on.draft_proposed, st_on.draft_accepted
+        );
+    }
+}
+
 // covers S19-R115
 #[test]
 fn a_whole_model_on_the_device_verifies_drafts_with_its_window_head() {
