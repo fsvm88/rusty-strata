@@ -504,6 +504,13 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - Coverage: 530 defined, 518 covered (S08 8/8, S19 107/116). Still open: MTP drafting on the device, S07-R005 (blocked:
   no memory tier), S16-R007 (blocked: no release; the asset would have no consumer; its formats are now documented).
 
+## S19-R116(b): the accepted side of the verifier, measured
+- `gpu_backed.rs::drafts_are_accepted_on_a_prompt_that_repeats_a_trigram`: a 1,000-token greedy run of the synthetic
+  qwen3moe fixture is searched for a trigram repeated with seven following tokens equal; the prompt cut there makes the
+  lookup drafter propose the model's own continuation, and **4 of 4 drafts are accepted** with the text unchanged. The
+  earlier tests' fixed-point prompts accept 0, so both sides of the verifier are now exercised.
+- Gates: workspace 210 binaries exit 0, GPU-feature server/CLI 66 exit 0, fmt/clippy clean.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

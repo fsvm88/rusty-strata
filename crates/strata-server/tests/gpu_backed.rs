@@ -1165,3 +1165,60 @@ fn auto_chooses_the_device_engine_for_a_qwen35moe_file_that_fits() {
         Err(r) => panic!("auto never refuses to start: {r}"),
     }
 }
+
+// covers S19-R116
+/// S19-R116 (b): the accepted side of the verifier, not only the rejected one. A prompt taken from a greedy run whose
+/// trigram repeats gives the lookup drafter a proposal the model itself followed the first time, so at least one draft
+/// is kept; the text must still be the same engine's with drafts off.
+#[test]
+fn drafts_are_accepted_on_a_prompt_that_repeats_a_trigram() {
+    if !device_or_skip("drafts_are_accepted_on_a_prompt_that_repeats_a_trigram") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let context = 1024usize;
+    let cpu = CpuEngine::open_lazy(&path, "m", context).unwrap();
+    // A long greedy run eventually repeats a trigram and then follows the same tokens for a while. A prompt that ends
+    // inside such a repeated stretch gives the lookup drafter a proposal the model itself followed, so the drafts are
+    // accepted (S19-R116 (b)); the check needs a stretch of at least the draft length + 3.
+    let mut found = None;
+    'seeds: for seed in [&[7u32, 77][..], &[1, 2, 3], &[9, 8, 7], &[42], &[100, 200]] {
+        let (tokens, _) = generate(&cpu, &request(seed.to_vec(), 1000, 0.0, 1));
+        for i in 0..tokens.len() {
+            for j in i + 1..tokens.len() {
+                if j + 10 > tokens.len() {
+                    break;
+                }
+                if tokens[i..i + 3] == tokens[j..j + 3]
+                    && tokens[i + 3..i + 10] == tokens[j + 3..j + 10]
+                    && seed.len() + j + 3 + 8 <= context
+                {
+                    let mut prompt = seed.to_vec();
+                    prompt.extend_from_slice(&tokens[..j + 3]);
+                    found = Some(prompt);
+                    break 'seeds;
+                }
+            }
+        }
+    }
+    let prompt = found
+        .expect("the fixture's greedy runs must repeat a trigram and follow it for seven tokens");
+    let plain = device_draft(&path, context, Split::Layers(1), 0).unwrap();
+    let (off, _) = generate(&plain, &request(prompt.clone(), 8, 0.0, 1));
+    let drafting = device_draft(&path, context, Split::Layers(1), 4).unwrap();
+    let (on, st) = generate(&drafting, &request(prompt, 8, 0.0, 1));
+    assert_eq!(
+        on, off,
+        "drafts must not change the text (S06-R001): the same engine with and without them"
+    );
+    assert!(
+        st.draft_accepted > 0,
+        "no draft was accepted (proposed {})",
+        st.draft_proposed
+    );
+    println!(
+        "accepted {} of {} drafts",
+        st.draft_accepted, st.draft_proposed
+    );
+}
