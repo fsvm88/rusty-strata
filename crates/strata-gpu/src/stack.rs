@@ -386,7 +386,7 @@ impl Stack {
     /// # Errors
     /// [`GpuError::Shape`] for an input of the wrong width; [`GpuError::ContextFull`]; the device errors.
     pub fn forward_residual(&mut self, gpu: &Gpu, x: &[f32]) -> Result<Vec<f32>, GpuError> {
-        self.forward_residual_with_host(gpu, x, None)
+        Ok(self.forward_residual_with_host(gpu, x, None)?.hidden)
     }
 
     /// As [`Self::forward_residual`], completing this stack's **last** layer's non-resident experts on the host (ADR 0018
@@ -399,7 +399,7 @@ impl Stack {
         gpu: &Gpu,
         x: &[f32],
         host: Option<&strata_engine::moe::RoutedMoe<'_>>,
-    ) -> Result<Vec<f32>, GpuError> {
+    ) -> Result<PrefixOut, GpuError> {
         gpu.check()?;
         if self.embed.is_some() || self.head.is_some() {
             return Err(GpuError::Unsupported(
@@ -417,10 +417,19 @@ impl Stack {
         gpu.write(&self.x_in, &f32_bytes(x));
         let words = self.run_words(gpu)?;
         let mut hidden: Vec<f32> = words[..e].iter().map(|w| f32::from_bits(*w)).collect();
+        // the routed experts of this layer, so a caller can count them (S08-R013)
+        let mut routes = Vec::new();
+        let mut at = e;
+        for &k in &self.route_words {
+            if k > 0 {
+                routes.push(words[at..at + k].to_vec());
+            }
+            at += k;
+        }
         if let Some(host) = host {
             self.merge_last_layer(gpu, host, &mut hidden)?;
         }
-        Ok(hidden)
+        Ok(PrefixOut { hidden, routes })
     }
 
     /// Merges the last layer's non-resident experts into `hidden` (ADR 0018 slice 3). A no-op without a residency on that

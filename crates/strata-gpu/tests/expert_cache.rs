@@ -246,3 +246,76 @@ fn resizing_the_expert_cache_keeps_the_output() {
     let err = rel_err(&lg, &lr);
     assert!(err < TOL, "after the grow, rel err {err:.3e}");
 }
+
+// covers S08-R013
+/// Slice 5b: the adaptive tier counts the routed experts and swaps hot non-resident ones for cold resident ones, bounded
+/// per layer, using the resize path. The output must stay the all-resident engine's within the S11 tolerance, and the
+/// profile it saves must be a readable `expert_plan::Profile`.
+#[test]
+fn adapting_the_expert_tier_moves_the_placement_and_keeps_the_output() {
+    let Some(gpu) =
+        gpu_or_skip("adapting_the_expert_tier_moves_the_placement_and_keeps_the_output")
+    else {
+        return;
+    };
+    let cfg = Cfg {
+        family: Family::Qwen3Moe,
+        n_layer: 4,
+        ..Cfg::base(Family::Qwen3Moe, 0x3C_00C3)
+    };
+    let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf");
+    let opts = || EngineOptions {
+        budget: u64::MAX,
+        kv_capacity: 16,
+    };
+    let mut all = HybridEngine::load(&gpu, &set, opts(), Split::Layers(3)).expect("all-resident");
+    let expert_bytes = all.last_layer_expert_bytes();
+    let mut staged = HybridEngine::load_with_expert_cache(
+        &gpu,
+        &set,
+        opts(),
+        Split::Layers(3),
+        expert_bytes, // one expert per layer at the start
+    )
+    .expect("expert cache");
+
+    // feed a prompt so the counts build up
+    let prompt: Vec<u32> = (0..8).map(|i| (i * 3 + 1) as u32).collect();
+    for &t in &prompt {
+        let _ = all.step_logits(&gpu, t).expect("all step");
+        let _ = staged.step_logits(&gpu, t).expect("staged step");
+    }
+
+    let adapted = staged.adapt_expert_tier(&gpu, 2).expect("adapt");
+    println!(
+        "adapt: {} swaps {:?}, resident {:?}",
+        adapted.swaps.len(),
+        adapted.swaps,
+        adapted.resident
+    );
+    assert!(
+        !adapted.swaps.is_empty(),
+        "one expert per layer of eight should swap within 8 tokens"
+    );
+    for (layer, hot, cold) in &adapted.swaps {
+        assert_ne!(hot, cold, "layer {layer}: a swap needs two experts");
+    }
+    // the saved profile reads back as the plan's own format
+    let path =
+        std::env::temp_dir().join(format!("strata-expert-profile-{}.bin", std::process::id()));
+    staged.expert_profile_save(&path).expect("profile save");
+    let bytes = std::fs::read(&path).expect("profile file");
+    let profile = strata_engine::expert_plan::Profile::from_bytes(&bytes).expect("profile parses");
+    assert_eq!(profile.n_layers, staged.split_k() as u32);
+    std::fs::remove_file(&path).ok();
+
+    // the continuation after the adaptation matches the all-resident engine
+    let token = 11u32;
+    let (ta, la) = all.step_logits(&gpu, token).expect("all continuation");
+    let (ts, ls) = staged
+        .step_logits(&gpu, token)
+        .expect("staged continuation");
+    assert_eq!(ta, ts, "the greedy token after the adaptation");
+    let err = rel_err(&ls, &la);
+    assert!(err < TOL, "after the adaptation, rel err {err:.3e}");
+}

@@ -349,10 +349,13 @@ fn build_staged_device(
     spec: &Spec<'_>,
     kv: usize,
     k: usize,
-    residency: Option<ExpertResidency>,
+    residencies: Option<Vec<ExpertResidency>>,
 ) -> Result<Vec<Stack>, EngineError> {
     let ops = Ops::new(gpu);
-    let mut layers = stack_layers(spec, kv, k, residency, true).into_iter();
+    // one table per layer: layer `i` reads `residencies[i]` (the same table repeated when the caller has one budget)
+    let n_expert = spec.moe_shape(kv).n_expert;
+    let mut layers = stack_layers(spec, kv, k, None, false).into_iter();
+    let mut tables = residencies.unwrap_or_default().into_iter();
     let embed = Embedding {
         kind: spec.embed.kind,
         table: spec.embed.table,
@@ -361,9 +364,13 @@ fn build_staged_device(
     };
     let mut stacks = Vec::with_capacity(k);
     for i in 0..k {
-        let layer = layers.next().ok_or_else(|| {
+        let mut layer = layers.next().ok_or_else(|| {
             EngineError::Gpu(GpuError::Shape("a staged device needs K layers".into()))
         })?;
+        if let StackLayer::Moe { residency, .. } = &mut layer {
+            *residency = tables.next();
+        }
+        let _ = n_expert;
         let stack = if i == 0 {
             Stack::new_prefix_with_embedding(&ops, &[layer], &embed, false)?
         } else {
@@ -374,17 +381,13 @@ fn build_staged_device(
     Ok(stacks)
 }
 
-/// The residency of one layer holding exactly `slots` of its experts, in model order (S08-R016's resize: the planner is
-/// not needed because the budget has already been turned into a slot count).
-fn last_layer_residency_slots(
-    spec: &Spec<'_>,
-    kv: usize,
-    k: usize,
-    slots: usize,
-) -> ExpertResidency {
-    let n_expert = spec.moe_shape(kv).n_expert;
-    let resident: Vec<(u16, u16)> = (0..slots.min(n_expert))
-        .map(|e| ((k - 1) as u16, e as u16))
+/// A one-layer residency table holding exactly `ids`, in slot order (ADR 0018: the shape both the resize and the
+/// adaptive tier hand to a staged layer).
+fn residency_for_layer(n_expert: usize, ids: &[u32]) -> ExpertResidency {
+    let resident: Vec<(u16, u16)> = ids
+        .iter()
+        .filter(|&&e| (e as usize) < n_expert)
+        .map(|&e| (0u16, e as u16))
         .collect();
     let placement = strata_engine::expert_plan::Placement {
         resident,
@@ -393,7 +396,21 @@ fn last_layer_residency_slots(
         expected_hit_rate: None,
         fits_host: true,
     };
-    ExpertResidency::from_placement(&placement, k, n_expert)
+    ExpertResidency::from_placement(&placement, 1, n_expert)
+}
+
+/// Bytes of one expert of layer `k - 1` (gate, up and down) for a file, without an engine.
+fn last_layer_expert_bytes_of(set: &GgufSet, kv: usize, k: usize) -> u64 {
+    let Ok(spec) = Spec::from_set(set) else {
+        return 0;
+    };
+    let shape = spec.moe_shape(kv);
+    let (e, f) = (shape.layer.n_embd, shape.layer.ffn);
+    let kinds = spec.layers[k - 1].expert_kinds;
+    let one = |rows: usize, cols: usize, kind: WeightKind| {
+        (rows * (cols / kind.block()) * kind.block_bytes()) as u64
+    };
+    one(f, e, kinds[0]) + one(f, e, kinds[1]) + one(e, f, kinds[2])
 }
 
 /// The layers of a model as the device stack takes them (S19-R041): all share the MoE shape at `kv` cells, each with its
@@ -905,6 +922,15 @@ pub struct ExpertCacheStatus {
     pub prompt_chunk: usize,
 }
 
+/// What one adaptive-tier call changed (S08-R013): the swaps, and the resident count per device layer after them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdaptReport {
+    /// `(layer, expert brought in, expert evicted)` per swap, in the order they were made.
+    pub swaps: Vec<(usize, u32, u32)>,
+    /// Resident experts of each device layer after the call.
+    pub resident: Vec<usize>,
+}
+
 /// A model split between the device (layers `0..K`) and the CPU engine (layers `K..N`, the head), with greedy decoding
 /// and teacher forcing as [`GpuEngine`] (S19-R060). `K = N` is the device path of [`GpuEngine`]; `K = 0` is the CPU
 /// engine alone. A device loss mid-stream is replayed on the CPU and the sequence goes on with `K = 0` (S19-R065).
@@ -940,6 +966,10 @@ pub struct HybridEngine<'a> {
     expert_cache_bytes: Option<u64>,
     /// The expert bytes every split device layer would need to hold all of its experts.
     expert_cache_full_bytes: u64,
+    /// Resident expert ids of each device layer, in slot order (ADR 0018 slice 5b); empty when not staged.
+    expert_resident: Vec<Vec<u32>>,
+    /// Routed-expert counts per device layer and expert since the load (S08-R013); empty when not staged.
+    expert_counts: Vec<Vec<u64>>,
 }
 
 impl<'a> HybridEngine<'a> {
@@ -1103,14 +1133,11 @@ impl<'a> HybridEngine<'a> {
             let staged = expert_cache.is_some() && k > 1;
             let built = match probe.fail_build(k) {
                 Some(e) => Err(EngineError::Gpu(e)),
-                None if staged => build_staged_device(
-                    gpu,
-                    &spec,
-                    kv,
-                    k,
-                    expert_cache.map(|bytes| last_layer_residency(&spec, kv, k, bytes)),
-                )
-                .map(DeviceStacks::Staged),
+                None if staged => {
+                    let tables = expert_cache
+                        .map(|bytes| vec![last_layer_residency(&spec, kv, k, bytes); k]);
+                    build_staged_device(gpu, &spec, kv, k, tables).map(DeviceStacks::Staged)
+                }
                 None => build_device(gpu, &spec, kv, k, trace, expert_cache)
                     .map(|s| DeviceStacks::Single(Box::new(s))),
             };
@@ -1137,6 +1164,24 @@ impl<'a> HybridEngine<'a> {
             expert_cache_bytes: expert_cache
                 .zip((expert_cache.is_some() && k > 0 && k < n).then_some(()))
                 .map(|(b, ())| b),
+            expert_resident: if expert_cache.is_some() && k > 1 {
+                // every split layer starts with the planner's prefix; the ids are the model order (slot order)
+                let n_expert = Spec::from_set(set)?.moe_shape(kv).n_expert;
+                let slots = (expert_cache.unwrap_or(0)
+                    / last_layer_expert_bytes_of(set, kv, k).max(1))
+                    as usize;
+                (0..k)
+                    .map(|_| (0..slots.min(n_expert) as u32).collect())
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            expert_counts: if expert_cache.is_some() && k > 1 {
+                let n_expert = Spec::from_set(set)?.moe_shape(kv).n_expert;
+                vec![vec![0u64; n_expert]; k]
+            } else {
+                Vec::new()
+            },
             expert_cache_full_bytes: if k > 0 {
                 let spec = Spec::from_set(set)?;
                 let shape = spec.moe_shape(kv);
@@ -1822,28 +1867,12 @@ impl<'a> HybridEngine<'a> {
         let cache_bytes = slots as u64 * expert_bytes;
 
         // rebuild the staged prefix with the new residency and replay the live sequence into it
-        let history = std::mem::take(&mut self.history);
-        let stacks = build_staged_device(
-            gpu,
-            &spec,
-            self.kv_capacity,
-            self.k,
-            Some(last_layer_residency_slots(
-                &spec,
-                self.kv_capacity,
-                self.k,
-                slots,
-            )),
-        )?;
-        self.device = Some(DeviceStacks::Staged(stacks));
-        self.pos = 0;
-        if let Some(t) = &mut self.tail {
-            t.state = t.model.new_state();
-        }
-        for &token in &history {
-            self.run(gpu, token)?;
-            self.history.push(token);
-        }
+        let ids: Vec<u32> = (0..slots as u32).collect();
+        let tables: Vec<ExpertResidency> = (0..self.k)
+            .map(|_| residency_for_layer(n_expert, &ids))
+            .collect();
+        self.rebuild_staged(gpu, &spec, tables)?;
+        self.expert_resident = (0..self.k).map(|_| ids.clone()).collect();
         self.expert_cache_bytes = Some(cache_bytes);
         let free_after =
             free_vram_from(std::path::Path::new("/"), &gpu.info().device_pci_bus_id).unwrap_or(0);
@@ -1856,6 +1885,113 @@ impl<'a> HybridEngine<'a> {
             vram_free_mib: free_after >> 20,
             prompt_chunk: self.kv_capacity,
         })
+    }
+
+    /// Swaps hot **non-resident** experts in for cold **resident** ones on every split device layer, at most
+    /// `max_swaps` swaps per layer, using the routing counts gathered since the load (S08-R013, ADR 0018 slice 5b).
+    ///
+    /// The swap is the resize path: the staged prefix is rebuilt with the new per-layer tables and the history is
+    /// replayed, so the sequence continues on the new placement (S08-R010). A layer with no count yet, or whose hot
+    /// non-resident expert is no hotter than its coldest resident one, keeps its table.
+    ///
+    /// # Errors
+    /// [`GpuError::Unsupported`] for an engine that is not staged with an expert cache; the rebuild errors.
+    pub fn adapt_expert_tier(
+        &mut self,
+        gpu: &Gpu,
+        max_swaps: usize,
+    ) -> Result<AdaptReport, EngineError> {
+        if !self.expert_cache || !self.device.as_ref().is_some_and(DeviceStacks::is_staged) {
+            return Err(EngineError::Gpu(GpuError::Unsupported(
+                "the adaptive tier needs an expert-cache engine (ADR 0018 option 1)".into(),
+            )));
+        }
+        let spec = Spec::from_set(self.set)?;
+        let n_expert = spec.moe_shape(self.kv_capacity).n_expert;
+        let mut swaps = Vec::new();
+        let mut tables = Vec::with_capacity(self.k);
+        for layer in 0..self.k {
+            let counts = self.expert_counts.get(layer).cloned().unwrap_or_default();
+            let mut resident = self.expert_resident.get(layer).cloned().unwrap_or_default();
+            for _ in 0..max_swaps {
+                let hot = (0..n_expert)
+                    .filter(|e| !resident.contains(&(*e as u32)))
+                    .max_by_key(|&e| counts.get(e).copied().unwrap_or(0));
+                let cold = resident
+                    .iter()
+                    .copied()
+                    .min_by_key(|&e| counts.get(e as usize).copied().unwrap_or(0));
+                let (Some(hot), Some(cold)) = (hot, cold) else {
+                    break;
+                };
+                let hot_n = counts.get(hot).copied().unwrap_or(0);
+                let cold_n = counts.get(cold as usize).copied().unwrap_or(0);
+                if hot_n <= cold_n {
+                    break;
+                }
+                let at = resident.iter().position(|&e| e == cold).unwrap_or(0);
+                resident[at] = hot as u32;
+                swaps.push((layer, hot as u32, cold));
+            }
+            tables.push(residency_for_layer(n_expert, &resident));
+            if let Some(slot) = self.expert_resident.get_mut(layer) {
+                *slot = resident;
+            }
+        }
+        if !swaps.is_empty() {
+            self.rebuild_staged(gpu, &spec, tables)?;
+        }
+        Ok(AdaptReport {
+            swaps,
+            resident: self.expert_resident.iter().map(Vec::len).collect(),
+        })
+    }
+
+    /// Saves the routing counts as a `strata_engine::expert_plan::Profile` file (`expert_profile_save`, S08-R013).
+    ///
+    /// # Errors
+    /// The write error, or [`GpuError::Unsupported`] when the engine has no expert cache.
+    pub fn expert_profile_save(&self, path: &std::path::Path) -> Result<(), EngineError> {
+        if self.expert_counts.is_empty() {
+            return Err(EngineError::Gpu(GpuError::Unsupported(
+                "no expert profile: the engine has no expert cache".into(),
+            )));
+        }
+        let n_expert = self.expert_counts[0].len();
+        let slots: u32 = self.expert_resident.iter().map(|v| v.len() as u32).sum();
+        let flat: Vec<u64> = self.expert_counts.iter().flatten().copied().collect();
+        let profile = strata_engine::expert_plan::Profile::from_counts(
+            self.k as u32,
+            n_expert as u32,
+            slots,
+            &flat,
+        );
+        std::fs::write(path, profile.to_bytes()).map_err(|e| {
+            EngineError::Gpu(GpuError::Unsupported(format!(
+                "writing the expert profile: {e}"
+            )))
+        })
+    }
+
+    /// Rebuilds the staged prefix with the given per-layer tables and replays the live sequence (the resize path).
+    fn rebuild_staged(
+        &mut self,
+        gpu: &Gpu,
+        spec: &Spec<'_>,
+        tables: Vec<ExpertResidency>,
+    ) -> Result<(), EngineError> {
+        let history = std::mem::take(&mut self.history);
+        let stacks = build_staged_device(gpu, spec, self.kv_capacity, self.k, Some(tables))?;
+        self.device = Some(DeviceStacks::Staged(stacks));
+        self.pos = 0;
+        if let Some(t) = &mut self.tail {
+            t.state = t.model.new_state();
+        }
+        for &token in &history {
+            self.run(gpu, token)?;
+            self.history.push(token);
+        }
+        Ok(())
     }
 
     /// Experts of one MoE layer of this model (the fixture check and the engine tests).
@@ -1910,12 +2046,22 @@ impl<'a> HybridEngine<'a> {
             let mut hidden = Vec::new();
             for (i, st) in stacks.iter_mut().enumerate() {
                 let host = tail.model.routed_moe(i);
-                hidden = if i == 0 {
+                let out = if i == 0 {
                     st.forward_prefix_with_host(gpu, token, host.as_ref())?
-                        .hidden
                 } else {
                     st.forward_residual_with_host(gpu, &hidden, host.as_ref())?
                 };
+                // S08-R013: count this layer's routed experts for the adaptive tier
+                if let Some(ids) = out.routes.first()
+                    && let Some(counts) = self.expert_counts.get_mut(i)
+                {
+                    for &e in ids {
+                        if let Some(c) = counts.get_mut(e as usize) {
+                            *c += 1;
+                        }
+                    }
+                }
+                hidden = out.hidden;
             }
             if hidden.len() != self.n_embd {
                 return Err(EngineError::Gpu(GpuError::Shape(format!(

@@ -657,8 +657,9 @@ fn two_staged_partial_layers_match_the_all_resident_chain() {
             .forward_residual_with_host(&gpu, x, Some(&host_a.routed()))
             .expect("partial layer a");
         let got = p1
-            .forward_residual_with_host(&gpu, &g0, Some(&host_b.routed()))
-            .expect("partial layer b");
+            .forward_residual_with_host(&gpu, &g0.hidden, Some(&host_b.routed()))
+            .expect("partial layer b")
+            .hidden;
         let err = rel_err(&got, &want);
         worst = worst.max(err);
         assert!(
