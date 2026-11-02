@@ -228,6 +228,32 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
     happens is a lottery in this sample. The criterion (closer to llama.cpp on all seven models) was not met, so the change was
     reverted. A complete fix needs the attention, router and softmax/exp arithmetic of the llama.cpp CPU build as well; that changes
     every Q8_0 path and the S11 kernel contract, so it is a separate decision.
+  - **Second attempt, same verdict.** The exact compiled orders of this oracle build were recovered from
+    `libggml-cpu.so` and implemented, then measured on seeds 1, 2, 4, 6, 8, 10, 12 and the committed seed 55:
+    - **Q8_0 dot** (`ggml_vec_dot_q8_0_q8_0`): per 32-value block, the 8 lane sums of four exact products
+      (`mul_sum_i8_pairs_float`'s `maddubs`+`madd` grouping), `acc = fma(d, lane, acc)` into 8 float lanes, reduced by
+      `hsum_float_8` — `((a0+a4)+(a2+a6)) + ((a1+a5)+(a3+a7))` — **not** the engine's one-exact-sum-at-a-time accumulation.
+    - **RoPE** (`rotate_pairs<float>`): GCC contracts `x0*c - x1*s` to `fma(x0, c, -(x1*s))` and `x0*s + x1*c` to
+      `fma(x0, s, x1*c)` (one `vfmaddsub` instruction for the pair).
+    - **f32 dot** (`ggml_vec_dot_f32`, `GGML_F32_STEP=32`, `GGML_F32_ARR=4`): 32 elements per step into four 8-lane
+      accumulators with `vfmadd231ps`; reduce `x0 += x2`, `x1 += x3`, `x0 += x1`, then two `vhaddps` (a different
+      grouping from the engine's). The leftovers have two compiled forms: **8 or more** remaining elements are products
+      (`vmulps`) followed by sequential non-fused adds; **fewer than 8** are a fused `vfmadd231ss` chain. The attention
+      score dot (16) and V dot (cells) hit different forms, which is why a uniform tail cannot match both.
+    - **Attention V**: one f32 dot per output dimension over the cells (`mul_mat`), not a per-cell accumulate of
+      `w * v`.
+
+    Measured: **Q8_0 order alone makes seed 55 and seed 2 bit-identical to llama.cpp** (`0` at every logit; seed 55 was
+    4.77e-7, seed 2 was 9.50e-3), and seeds 1, 4, 8, 10 improve to at most 2.4e-7. Adding the RoPE/f32/V orders makes
+    layer 0's `Qcur`, `Kcur`, `Vcur` and the F32 router logits bit-identical too, and leaves only 1-ulp differences in a
+    few attention outputs. **But seed 6 regresses to 2.79e-2** (position 4, now two f16 scale flips and int8 flips at the
+    Q8_0 output head): the engine's head input moves by ~1e-7, which is enough to cross a quantization midpoint. Seed 12
+    is unchanged at 2.828e-3. The all-seven criterion therefore still fails, and the change was reverted again; the
+    committed state keeps the engine's documented order (seed 55 4.77e-7, seed 2 9.4986e-3 and seed 12 2.8281e-3 pinned
+    by their fixtures). The useful finding is that the two "deviating" models are not a formula error: the Q8_0 order
+    alone reproduces one exactly, and whether a particular model's head flips depends on its input's distance to a
+    midpoint. A complete fix must be bit-exact in *every* op (including the softmax/exp and MoE activation rounding),
+    which remains a separate decision because it changes every Q8_0 path and the S11 kernel contract.
   - Ruled out as the cause: the shared gate (U9). The RMS norm: `attn_norm-0` is bit-identical, so the norm agrees.
   - Consequence: **both deviating models are committed as their own known-deviation fixtures**, not
     folded into the 1e-4 claim: `testdata/oracle/qwen2moe_synth_q8_seed12_f32.txt` is llama.cpp's output on the seed-12

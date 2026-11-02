@@ -622,6 +622,19 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - Remaining: the float-order fix itself (a separate decision; both deviations are now pinned), HIP and vision (blocked /
   scope), and the non-requirement measurements.
 
+## S17c-U12: the second float-order attempt (measured, reverted)
+- Recovered the oracle build's exact orders from `libggml-cpu.so`: Q8_0 `mul_sum_i8_pairs_float` (8 lane sums of 4 exact
+  products) + `fma(d, lane, acc)` + `hsum_float_8`; RoPE `vfmaddsub` (`fma(x0,c,-(x1*s))`, `fma(x0,s,x1*c)`); f32 dot
+  32/4-lane FMA with its reduce, and the two leftover forms (>=8: `vmulps` + sequential non-fused adds; <8:
+  `vfmadd231ss`); attention V as one f32 dot per output dimension.
+- **Measured, Q8_0 order alone:** seed 55 and seed 2 **bit-identical** (0 at every logit; were 4.77e-7 and 9.4986e-3),
+  seeds 1/4/8/10 improve to <=2.4e-7, seed 12 unchanged 2.828e-3, **seed 6 regresses to 2.79e-2** (two head flips).
+  Adding RoPE/f32/V makes Q/K/V and the router logits bit-identical but leaves seed 6 at 2.79e-2 and seed 12 at 2.828e-3.
+- The all-seven criterion U12 set still fails, so the code was reverted again (the repository keeps the documented order
+  and the pinned fixtures). Recorded in S17c-U12 and the README open list. CI exit 0 (282 test results), coverage 530/520.
+- The remaining option is a full bit-exact numerics overhaul (softmax/exp, activations, every op), which changes the S11
+  contract and all oracle numbers: a user decision.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*
