@@ -93,7 +93,21 @@ impl<'a> Matrix<'a> {
         })
     }
 
-    /// Dequantises row `r` into `out` (`out.len() == cols`).
+    /// The rows `ids` (in that order) as one byte buffer of the same kind, and the kind: the subset-head gather
+    /// (`MtpDrafter::with_draft_vocab`, S16-R007). `None` when an id is outside `rows`.
+    #[must_use]
+    pub fn gather_rows(&self, ids: &[usize]) -> Option<(Vec<u8>, GgmlType)> {
+        if ids.iter().any(|&r| r >= self.rows) {
+            return None;
+        }
+        let mut data = Vec::with_capacity(ids.len() * self.row_bytes);
+        for &r in ids {
+            data.extend_from_slice(self.row_bytes_of(r));
+        }
+        Some((data, self.ty))
+    }
+
+    /// Dequantises row `r` into `out` (`out.len() == cols`).    /// Dequantises row `r` into `out` (`out.len() == cols`).
     ///
     /// # Panics
     /// If `r >= rows` or `out` has the wrong length (programming errors).

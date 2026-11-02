@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use strata_engine::arch::Arch;
 use strata_engine::model::ModelError;
-use strata_engine::mtp::MtpDrafter;
+use strata_engine::mtp::{MtpDrafter, MtpSubsetHead};
 use strata_engine::sampler::SamplerParams;
 use strata_engine::speculate::{
     DecodeError, DecodeParams, Decoder, DraftAccept, Drafter, Ending, LookupDrafter, decode,
@@ -65,6 +65,8 @@ pub struct GpuBackedEngine {
     mtp: Option<&'static GgufSet>,
     /// The MTP draft head's token subset (S16-R007), when a `--mtp-draft-vocab` file was given.
     mtp_draft_ids: Option<Vec<u32>>,
+    /// The gathered subset head cached across requests (S16-R007).
+    mtp_subset: Mutex<Option<std::sync::Arc<MtpSubsetHead>>>,
     arch: Arch,
     name: String,
     path: String,
@@ -292,6 +294,7 @@ impl GpuBackedEngine {
             set,
             mtp,
             mtp_draft_ids,
+            mtp_subset: Mutex::new(None),
             arch,
             name: name.to_owned(),
             path: path.display().to_string(),
@@ -731,7 +734,24 @@ impl Engine for GpuBackedEngine {
                 let mut d =
                     MtpDrafter::load(set, model).map_err(|e| EngineError::Failed(e.to_string()))?;
                 if let Some(ids) = &self.mtp_draft_ids {
-                    d = d.with_draft_vocab(ids);
+                    // the gathered rows are cached on the engine, so a request does not copy them again
+                    let head = match &mtp_model {
+                        Some(model) => {
+                            let mut g = self
+                                .mtp_subset
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            if g.is_none() {
+                                *g = MtpSubsetHead::from_model(model, ids).map(std::sync::Arc::new);
+                            }
+                            g.clone()
+                        }
+                        None => None,
+                    };
+                    d = match head {
+                        Some(h) => d.with_subset_head(h),
+                        None => d.with_draft_vocab(ids),
+                    };
                 }
                 d.expect_prompt(&req.ids)
                     .map_err(|e| EngineError::Failed(e.to_string()))?;

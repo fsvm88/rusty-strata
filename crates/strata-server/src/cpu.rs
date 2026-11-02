@@ -9,7 +9,7 @@ use strata_engine::attention::KvFormat;
 use strata_engine::mixtral::Mixtral;
 use strata_engine::model::{ModelError, Qwen35Moe, SeqState};
 use strata_engine::model4::{Qwen4Exp, SeqState4};
-use strata_engine::mtp::{MtpDrafter, MtpStats, draft_head_report};
+use strata_engine::mtp::{MtpDrafter, MtpStats, MtpSubsetHead, draft_head_report};
 use strata_engine::prefix_cache::{PrefixCache, Role};
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
@@ -409,6 +409,8 @@ pub struct CpuEngine {
     /// The draft head's token subset (S16-R007's `draft_vocab.bin`): the drafter masks every logit outside it before
     /// picking. `None` allows the whole vocabulary.
     mtp_draft_vocab: Option<Vec<u32>>,
+    /// The gathered subset head cached across requests (S16-R007); built on the first request that has the model.
+    mtp_subset: std::sync::Mutex<Option<std::sync::Arc<MtpSubsetHead>>>,
     /// Counters of the MTP drafter in the latest request (`None` when that request had no MTP drafter).
     pub last_mtp: std::sync::Mutex<Option<MtpStats>>,
     /// Draw sampled tokens by Gumbel-max (spec S05-R010); greedy decoding ignores it.
@@ -478,6 +480,7 @@ impl CpuEngine {
             spec_draft: 0,
             mtp: None,
             mtp_draft_vocab: None,
+            mtp_subset: std::sync::Mutex::new(None),
             last_mtp: std::sync::Mutex::new(None),
             gumbel: false,
             accept: strata_engine::speculate::DraftAccept::Exact,
@@ -800,7 +803,21 @@ impl Engine for CpuEngine {
                 let mut d =
                     MtpDrafter::load(set, m).map_err(|e| EngineError::Failed(e.to_string()))?;
                 if let Some(ids) = &self.mtp_draft_vocab {
-                    d = d.with_draft_vocab(ids);
+                    // the gathered rows are cached on the engine, so a request does not copy them again
+                    let head = {
+                        let mut g = self
+                            .mtp_subset
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if g.is_none() {
+                            *g = MtpSubsetHead::from_model(m, ids).map(std::sync::Arc::new);
+                        }
+                        g.clone()
+                    };
+                    d = match head {
+                        Some(h) => d.with_subset_head(h),
+                        None => d.with_draft_vocab(ids),
+                    };
                 }
                 d.expect_prompt(&req.ids)
                     .map_err(|e| EngineError::Failed(e.to_string()))?;

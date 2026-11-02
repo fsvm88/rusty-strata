@@ -573,6 +573,21 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
   results), coverage 530/520. The subset **head** (speed) is not built: the full head still computes the logits.
 - Next: `strata_prefix` mid-prompt device checkpoints.
 
+## S16-R007/S06-R016: the MTP subset head (the speed half)
+- `MtpSubsetHead` gathers the main output matrix's rows for the draft-vocab ids (`Matrix::gather_rows`, same kind), and
+  the drafter computes its draft logits over those rows only (`MtpOptions.head_subset`, default on); the subset logits
+  are scattered into a full-vocab vector (the rest -inf) so the existing sampler and the mask are unchanged. The rows are
+  cached once per engine (`Arc<MtpSubsetHead>` in `CpuEngine`/`GpuBackedEngine`), not copied per request.
+- **Evidence:** `mtp_decode.rs::a_subset_head_proposes_the_same_tokens_as_the_masked_full_head` (the subset head's
+  proposals are bit-identical to the masked full head's, text unchanged, all in the subset). The server MTP tests (CPU
+  and device) pass with the cached head. CI exit 0 (280 test results), coverage 530/520.
+- **Real-file sampled MTP (S06-R019/R020/R021):** `mtp_real.rs::sampled_text_with_the_real_draft_keeps_the_seeded_text`
+  (ignored, release, real Swift pack + mtp-q2_0.gguf, temp 0.8/top-k 20/seed 7): coupled text equals plain sampling's
+  `[1196, 198, 760]` (2 rounds, 6 proposed, 1 accepted; 6.4 s vs 9.2 s, paging-dominated, not a speed claim); the
+  probabilistic run emits 3 tokens with 3 proposals/1 accepted.
+- Remaining: the qwen2moe seed-12 fixture (U12 deliberately not committed: its 2.8e-3 Q8_0 head flip exceeds the 1e-4
+  tolerance and needs the bit-exact llama float order; the spec records the decision), HIP and vision (blocked).
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

@@ -101,6 +101,31 @@ fn greedy_run(
     max_new: usize,
     max_draft: usize,
 ) -> (Vec<u32>, Option<strata_engine::mtp::MtpStats>, f64) {
+    decode_run(
+        m,
+        mtp,
+        prompt,
+        max_new,
+        max_draft,
+        SamplerParams {
+            temperature: 0.0,
+            ..SamplerParams::default()
+        },
+        strata_engine::speculate::DraftAccept::Exact,
+    )
+}
+
+/// One decode with the given sampling and acceptance rule; returns the tokens, the MTP counters and the seconds.
+#[allow(clippy::too_many_arguments)]
+fn decode_run(
+    m: &Qwen4Exp<'_>,
+    mtp: Option<&GgufSet>,
+    prompt: &[u32],
+    max_new: usize,
+    max_draft: usize,
+    sampling: SamplerParams,
+    accept: strata_engine::speculate::DraftAccept,
+) -> (Vec<u32>, Option<strata_engine::mtp::MtpStats>, f64) {
     let started = Instant::now();
     let mut d = Swift {
         m,
@@ -116,10 +141,6 @@ fn greedy_run(
         Some(x) => x,
         None => &mut lookup,
     };
-    let params = SamplerParams {
-        temperature: 0.0,
-        ..SamplerParams::default()
-    };
     let mut out = Vec::new();
     decode(
         &mut d,
@@ -127,11 +148,11 @@ fn greedy_run(
         prompt,
         logits,
         &DecodeParams {
-            sampling: &params,
+            sampling: &sampling,
             stop: &[],
             max_new,
             max_draft,
-            accept: strata_engine::speculate::DraftAccept::Exact,
+            accept,
         },
         &|| false,
         &mut |t| out.push(t),
@@ -188,4 +209,88 @@ fn greedy_text_with_the_real_draft_equals_plain_decoding() {
         stats.proposed > 0,
         "the drafter must have proposed (non-vacuous)"
     );
+}
+
+// covers S06-R020, S06-R021, S06-R019
+#[test]
+#[ignore = "needs the real MTP file and the Swift pack (68 GB: slow, first touch pages it in)"]
+fn sampled_text_with_the_real_draft_keeps_the_seeded_text() {
+    // S06-R020: the coupled drafter samples its chain with the verify row's own draw, so the emitted text is the seed's,
+    // exactly as plain sampling; S06-R021's probabilistic path is run too (its text is a sample of the same
+    // distribution, not of the same seed: only its proposals and termination are checked).
+    let mtp_path = path_or("STRATA_TEST_MTP", DEFAULT_MTP);
+    let swift_path = path_or("STRATA_TEST_SWIFT", DEFAULT_SWIFT);
+    if !Path::new(&mtp_path).exists() || !Path::new(&swift_path).exists() {
+        eprintln!(
+            "SKIP: {} or {} not present",
+            mtp_path.display(),
+            swift_path.display()
+        );
+        return;
+    }
+    let prompt: Vec<u32> = std::env::var("STRATA_TEST_PROMPT_IDS").map_or_else(
+        |_| vec![760, 3253, 1196, 760, 3253],
+        |v| {
+            v.split(',')
+                .map(|t| t.trim().parse().expect("a token id"))
+                .collect()
+        },
+    );
+    let sampling = SamplerParams {
+        temperature: 0.8,
+        top_k: 20,
+        seed: 7,
+        ..SamplerParams::default()
+    };
+    let main_set = GgufSet::open(&swift_path).expect("open the Swift pack");
+    let main = Qwen4Exp::load(&main_set).expect("the Swift pack loads as qwen4exp");
+    let mtp_set = GgufSet::open(&mtp_path).expect("open the draft file");
+    // coupled: the text is plain sampling's text for the same seed
+    let (plain, _, t_plain) = decode_run(
+        &main,
+        None,
+        &prompt,
+        3,
+        0,
+        sampling,
+        strata_engine::speculate::DraftAccept::Coupled,
+    );
+    let (coupled, stats, t_coupled) = decode_run(
+        &main,
+        Some(&mtp_set),
+        &prompt,
+        3,
+        3,
+        sampling,
+        strata_engine::speculate::DraftAccept::Coupled,
+    );
+    let stats = stats.expect("the MTP drafter ran");
+    eprintln!(
+        "real MTP, coupled sampling (seed 7): plain {plain:?} ({t_plain:.1} s), MTP {coupled:?} ({t_coupled:.1} s); \
+         rounds {}, proposed {}, accepted {}",
+        stats.rounds, stats.proposed, stats.accepted
+    );
+    assert_eq!(
+        coupled, plain,
+        "coupled drafts use the verify row's own draw (S06-R020)"
+    );
+    assert!(stats.proposed > 0, "the drafter must have proposed");
+    assert!(stats.accepted <= stats.proposed);
+    // probabilistic: runs, proposes, and emits the requested length (the distribution rule is the synthetic test's)
+    let (prob, stats, t_prob) = decode_run(
+        &main,
+        Some(&mtp_set),
+        &prompt,
+        3,
+        3,
+        sampling,
+        strata_engine::speculate::DraftAccept::Prob,
+    );
+    let stats = stats.expect("the MTP drafter ran");
+    eprintln!(
+        "real MTP, probabilistic: {prob:?} ({t_prob:.1} s); rounds {}, proposed {}, accepted {}",
+        stats.rounds, stats.proposed, stats.accepted
+    );
+    assert_eq!(prob.len(), 3, "the probabilistic run emits the budget");
+    assert!(stats.proposed > 0);
 }

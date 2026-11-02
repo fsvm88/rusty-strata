@@ -21,11 +21,23 @@ use crate::sampler::{philox_uniform, pick_from_distribution, sample_distribution
 use crate::speculate::{Draft, DraftAccept, DraftCtx, Drafter, SPEC_CTR_DRAFT};
 
 /// Draft-only options. None of them can change the output of a verified decode (S06-R001).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MtpOptions {
     /// One RMS per residual stream on the hidden side (upstream's `--mtp-hnorm stream`) instead of one RMS over all
     /// `HC * E` values (the default, S06-R012). Not normative: it only changes drafts.
     pub hnorm_per_stream: bool,
+    /// With a draft vocab, compute the draft logits over the subset's gathered output rows (S16-R007's head) instead of
+    /// the full head followed by a mask. The proposals are the same; the matvec is smaller.
+    pub head_subset: bool,
+}
+
+impl Default for MtpOptions {
+    fn default() -> Self {
+        Self {
+            hnorm_per_stream: false,
+            head_subset: true,
+        }
+    }
 }
 
 /// Reads a tensor with exactly the dims `dims` as f32 (any stored type the weight dequantiser supports).
@@ -225,6 +237,66 @@ pub struct MtpStats {
     pub peak_rows: usize,
 }
 
+/// The draft head's gathered output rows for a draft-vocab subset (S16-R007): the main output matrix's rows for the
+/// subset ids, in that order, so the draft logits are computed over the subset only. `ids[i]` is the global id of row
+/// `i`; `cell_body` scatters the subset logits into a full-vocab vector (the rest `-inf`) for the sampler, which keeps
+/// the same proposals as the masked full head. The rows are gathered once per engine and shared (`Arc`), so a server
+/// does not copy them per request.
+#[derive(Debug)]
+pub struct MtpSubsetHead {
+    ids: Vec<u32>,
+    data: Vec<u8>,
+    ty: strata_gguf::GgmlType,
+    cols: usize,
+}
+
+impl MtpSubsetHead {
+    /// Gathers the rows of `main`'s output matrix for `ids` (global token ids, in the subset's order). `None` when
+    /// `ids` is empty or an id is outside the vocabulary.
+    #[must_use]
+    pub fn from_model(main: &Qwen4Exp<'_>, ids: &[u32]) -> Option<Self> {
+        if ids.is_empty() {
+            return None;
+        }
+        let rows: Option<Vec<usize>> = ids
+            .iter()
+            .map(|&id| ((id as usize) < main.hp.n_vocab).then_some(id as usize))
+            .collect();
+        let (data, ty) = main.output.gather_rows(&rows?)?;
+        Some(Self {
+            ids: ids.to_vec(),
+            data,
+            ty,
+            cols: main.hp.n_embd,
+        })
+    }
+
+    /// Rows (subset tokens) gathered.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Whether no row was gathered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// The subset's global ids, in row order.
+    #[must_use]
+    pub fn ids(&self) -> &[u32] {
+        &self.ids
+    }
+
+    /// `out[i] = dot(row i, x)` over the gathered rows.
+    pub(crate) fn matvec(&self, x: &[f32], out: &mut [f32]) {
+        let w = Matrix::new(&self.data, self.ty, self.ids.len(), self.cols)
+            .expect("the gathered rows keep every row's byte length");
+        w.matvec(x, out);
+    }
+}
+
 /// The draft layer bound to a loaded main model, with its KV cache of one cell per position.
 ///
 /// Cell `c` pairs the main residual `R_c` with the token at `c + 1` and has RoPE position `c` (S06-R014). Cells are
@@ -258,6 +330,8 @@ pub struct MtpDrafter<'m, 'a> {
     /// The draft head's allowed token subset (S16-R007's asset): logits outside it are masked to minus infinity before
     /// the argmax or the sampler, so every proposal is one of the asset's ids. `None` allows the whole vocabulary.
     draft_mask: Option<Vec<bool>>,
+    /// The gathered subset head, when the asset is loaded and `opts.head_subset` (the speed path).
+    subset_head: Option<std::sync::Arc<MtpSubsetHead>>,
 }
 
 /// Index of the largest value; the lowest index wins a tie (S06-R014, `[UNVERIFIED]` against upstream's kernel).
@@ -361,6 +435,7 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
             broken: false,
             stats: MtpStats::default(),
             draft_mask: None,
+            subset_head: None,
         })
     }
 
@@ -424,7 +499,28 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
         }
         if any {
             self.draft_mask = Some(mask);
+            if self.opts.head_subset
+                && let Some(head) = MtpSubsetHead::from_model(self.main, ids)
+            {
+                self.subset_head = Some(std::sync::Arc::new(head));
+            }
         }
+        self
+    }
+
+    /// Uses an already gathered subset head (S16-R007), e.g. one cached by the engine so its rows are not copied per
+    /// request. The drafter masks every other logit; the proposals are the same as [`Self::with_draft_vocab`]'s.
+    #[must_use]
+    pub fn with_subset_head(mut self, head: std::sync::Arc<MtpSubsetHead>) -> Self {
+        let vocab = self.main.hp.n_vocab;
+        let mut mask = vec![false; vocab];
+        for &id in head.ids() {
+            if let Some(slot) = mask.get_mut(id as usize) {
+                *slot = true;
+            }
+        }
+        self.draft_mask = Some(mask);
+        self.subset_head = Some(head);
         self
     }
 
@@ -768,9 +864,22 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
         ensure_finite(&ffn, hp.n_layer, "MTP expert output")?;
         main.hc_combine(&mut r, &ffn, &inj2);
         let (fin, _) = main.hc_mix(&self.w.final_hc, &r);
-        let mut logits = vec![0f32; hp.n_vocab];
-        main.output.matvec(&fin, &mut logits);
-        ensure_finite(&logits, hp.n_layer, "MTP logits")?;
+        let logits = if let Some(h) = &self.subset_head {
+            // the gathered rows: the same dot per row as the full head, over the subset only
+            let mut sub = vec![0f32; h.len()];
+            h.matvec(&fin, &mut sub);
+            ensure_finite(&sub, hp.n_layer, "MTP logits")?;
+            let mut full = vec![f32::NEG_INFINITY; hp.n_vocab];
+            for (i, &id) in h.ids().iter().enumerate() {
+                full[id as usize] = sub[i];
+            }
+            full
+        } else {
+            let mut logits = vec![0f32; hp.n_vocab];
+            main.output.matvec(&fin, &mut logits);
+            ensure_finite(&logits, hp.n_layer, "MTP logits")?;
+            logits
+        };
         Ok(MtpCell {
             residual: r,
             logits,

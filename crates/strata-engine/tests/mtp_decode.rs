@@ -10,7 +10,7 @@ mod common;
 use common::{MtpFixture, N_VOCAB, tiny_mtp_file, tiny_qwen4_file};
 use strata_engine::model::ModelError;
 use strata_engine::model4::{Checkpoint4, Qwen4Exp, SeqState4};
-use strata_engine::mtp::{MtpDrafter, MtpStats};
+use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpStats};
 use strata_engine::sampler::SamplerParams;
 use strata_engine::speculate::{DecodeParams, Decoder, Drafter, LookupDrafter, decode};
 use strata_gguf::GgufSet;
@@ -701,6 +701,69 @@ fn a_draft_vocab_subset_restricts_proposals_and_keeps_the_text() {
                 "a proposal outside the subset: {:?} (subset {subset:?})",
                 rec.proposed
             );
+        }
+    });
+}
+
+// covers S06-R016, S16-R007
+#[test]
+fn a_subset_head_proposes_the_same_tokens_as_the_masked_full_head() {
+    with_pair("subset-head", &MtpFixture::default(), |m, mtp| {
+        let subset: Vec<u32> = (0..N_VOCAB as u32).step_by(3).collect();
+        for prompt in prompts().iter().take(2) {
+            let run = |head_subset: bool| -> (Vec<u32>, Vec<u32>) {
+                let mut d = Run {
+                    m,
+                    st: m.new_state(),
+                };
+                let (logits, rows) = m.forward_batch_residuals(&mut d.st, prompt).unwrap();
+                let opts = MtpOptions {
+                    head_subset,
+                    ..MtpOptions::default()
+                };
+                let mut inner = MtpDrafter::load(mtp, m)
+                    .unwrap()
+                    .with_options(opts)
+                    .with_draft_vocab(&subset);
+                inner.observe_residuals(&rows);
+                let mut rec = Recording {
+                    inner: &mut inner,
+                    proposed: Vec::new(),
+                };
+                let mut tokens = Vec::new();
+                decode(
+                    &mut d,
+                    &mut rec,
+                    prompt,
+                    logits,
+                    &DecodeParams {
+                        sampling: &greedy(),
+                        stop: &[],
+                        max_new: 16,
+                        max_draft: 3,
+                        accept: strata_engine::speculate::DraftAccept::Exact,
+                    },
+                    &|| false,
+                    &mut |t| tokens.push(t),
+                )
+                .unwrap();
+                (rec.proposed, tokens)
+            };
+            let (full_props, full_text) = run(false);
+            let (sub_props, sub_text) = run(true);
+            assert_eq!(
+                full_text, sub_text,
+                "the subset head must not change the text"
+            );
+            assert!(
+                !sub_props.is_empty(),
+                "the subset head must still propose (non-vacuous)"
+            );
+            assert_eq!(
+                full_props, sub_props,
+                "the subset head's proposals must equal the masked full head's"
+            );
+            assert!(sub_props.iter().all(|t| subset.contains(t)));
         }
     });
 }
