@@ -29,6 +29,10 @@ pub struct MtpOptions {
     /// With a draft vocab, compute the draft logits over the subset's gathered output rows (S16-R007's head) instead of
     /// the full head followed by a mask. The proposals are the same; the matvec is smaller.
     pub head_subset: bool,
+    /// The adaptive draft length (S06 Part B): each round's window follows the measured per-position
+    /// acceptance and the upstream cost model ([`crate::spec_controller::Controller`]); a window that does not beat
+    /// plain decoding by 5% drafts nothing. Draft-only: the emitted tokens never change (S06-R001).
+    pub adaptive: bool,
 }
 
 impl Default for MtpOptions {
@@ -36,6 +40,7 @@ impl Default for MtpOptions {
         Self {
             hnorm_per_stream: false,
             head_subset: true,
+            adaptive: false,
         }
     }
 }
@@ -332,6 +337,10 @@ pub struct MtpDrafter<'m, 'a> {
     draft_mask: Option<Vec<bool>>,
     /// The gathered subset head, when the asset is loaded and `opts.head_subset` (the speed path).
     subset_head: Option<std::sync::Arc<MtpSubsetHead>>,
+    /// The adaptive window controller (S06 Part B), when `opts.adaptive`.
+    controller: Option<crate::spec_controller::Controller>,
+    /// The window the last round actually drafted (for the controller's observation).
+    last_window: usize,
 }
 
 /// Index of the largest value; the lowest index wins a tie (S06-R014, `[UNVERIFIED]` against upstream's kernel).
@@ -389,6 +398,9 @@ impl Drafter for MtpDrafter<'_, '_> {
     fn on_round(&mut self, accepted: usize, _committed: &[u32]) {
         self.stats.rounds += 1;
         self.stats.accepted += accepted;
+        if let Some(c) = &mut self.controller {
+            c.observe(self.last_window, accepted);
+        }
     }
 
     fn wants_residuals(&self) -> bool {
@@ -436,6 +448,8 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
             stats: MtpStats::default(),
             draft_mask: None,
             subset_head: None,
+            controller: None,
+            last_window: 0,
         })
     }
 
@@ -480,6 +494,9 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
     #[must_use]
     pub fn with_options(mut self, opts: MtpOptions) -> Self {
         self.opts = opts;
+        self.controller = opts
+            .adaptive
+            .then(crate::spec_controller::Controller::default);
         self
     }
 
@@ -664,6 +681,16 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
             let next = self.tokens[self.cells + 1];
             self.front(self.cells as u32, &row, next)?;
         }
+        // the adaptive window (S06 Part B): the controller may choose fewer drafts, or none
+        let window = match &self.controller {
+            Some(c) => c.choose(max_draft),
+            None => max_draft,
+        };
+        self.last_window = window;
+        if window == 0 {
+            return Ok(Vec::new());
+        }
+        let max_draft = window;
         // full cell at n - 2: the real residual and the token at n - 1; its output is draft 0 (step 3)
         let row = self.take_row()?;
         let first = self.cell(self.cells as u32, &row, self.tokens[n - 1])?;

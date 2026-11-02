@@ -402,3 +402,49 @@ fn a_draft_vocab_subset_does_not_change_the_mtp_text() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(&bad);
 }
+
+// covers S06-R016
+#[test]
+fn the_adaptive_draft_length_does_not_change_the_text() {
+    // S06 Part B: the synthetic drafts are mostly rejected, so the adaptive window proposes fewer tokens than the fixed
+    // one while the text stays plain decoding's (draft-only policy, S06-R001).
+    let main = main_fixture("adaptive");
+    let mtp = tiny_mtp_file("srv-adaptive", 5, &MtpFixture::default());
+    let plain = open(&main, 0);
+    let fixed = open(&main, 4).with_mtp(&mtp).unwrap();
+    let adaptive = open(&main, 4)
+        .with_mtp(&mtp)
+        .unwrap()
+        .with_adaptive_draft(true);
+    for ids in [prompt(21), prompt(22)] {
+        let want = run_text(&plain, ids.clone(), greedy(), 24);
+        assert_eq!(want.len(), 24, "the plain run emits the whole budget");
+        let a = run_text(&fixed, ids.clone(), greedy(), 24);
+        let b = run_text(&adaptive, ids, greedy(), 24);
+        assert_eq!(a, want, "the fixed window's text is plain decoding's");
+        assert_eq!(b, want, "the adaptive window's text is plain decoding's");
+        let fixed_stats = fixed
+            .last_mtp
+            .lock()
+            .unwrap()
+            .expect("the fixed drafter ran");
+        let adaptive_stats = adaptive
+            .last_mtp
+            .lock()
+            .unwrap()
+            .expect("the adaptive drafter ran");
+        assert!(
+            adaptive_stats.proposed > 0,
+            "non-vacuous: {adaptive_stats:?}"
+        );
+        assert!(
+            adaptive_stats.proposed < fixed_stats.proposed,
+            "the low acceptance must shorten the window: adaptive {} vs fixed {}",
+            adaptive_stats.proposed,
+            fixed_stats.proposed
+        );
+        assert!(adaptive_stats.accepted <= adaptive_stats.proposed);
+    }
+    let _ = std::fs::remove_file(&main);
+    let _ = std::fs::remove_file(&mtp);
+}

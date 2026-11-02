@@ -146,6 +146,8 @@ pub struct DeviceRequest<'a> {
     pub kv_resident: Option<usize>,
     /// The MTP draft head's token subset (`--mtp-draft-vocab` / config `mtp.draft_vocab`, S16-R007), else `None`.
     pub mtp_draft_vocab: Option<&'a Path>,
+    /// The adaptive MTP draft length (`speculation.adaptive`, S06 Part B): draft-only.
+    pub spec_adaptive: bool,
     /// The `lifecycle.before_load` program, run before the device is probed (S13-R006).
     pub before_load: &'a [String],
 }
@@ -254,6 +256,7 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
                 mtp_path: req.mtp_path.map(Path::to_path_buf),
                 kv_resident: req.kv_resident,
                 mtp_draft_vocab: req.mtp_draft_vocab.map(Path::to_path_buf),
+                spec_adaptive: req.spec_adaptive,
             },
             req.before_load,
         )?;

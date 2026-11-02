@@ -339,6 +339,9 @@ pub struct DeviceCfg {
 pub struct SpeculationCfg {
     /// `exact` (default, spec S06-R002) or `probabilistic` (spec S06-R021, point-mass drafts only).
     pub accept: Option<String>,
+    /// The adaptive MTP draft length (S06 Part B): the window follows the measured acceptance rate instead
+    /// of the configured length. Draft-only, so the text never changes; off by default.
+    pub adaptive: Option<bool>,
 }
 
 /// `[lifecycle]`.

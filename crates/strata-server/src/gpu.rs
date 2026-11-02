@@ -52,6 +52,9 @@ pub struct GpuOptions {
     /// The draft head's token subset (`--mtp-draft-vocab`, S16-R007): the MTP drafter masks every logit outside it
     /// before picking. `None` allows the whole vocabulary.
     pub mtp_draft_vocab: Option<std::path::PathBuf>,
+    /// The adaptive MTP draft length (S06 Part B, `speculation.adaptive`): the window follows the measured acceptance
+    /// rate. Draft-only, so the text never changes.
+    pub spec_adaptive: bool,
 }
 
 /// A model on the device behind the server's `Engine` trait (S19-R072).
@@ -731,8 +734,12 @@ impl Engine for GpuBackedEngine {
         };
         let mut mtp_drafter = match (mtp_source, &mtp_model) {
             (Some(set), Some(model)) => {
-                let mut d =
-                    MtpDrafter::load(set, model).map_err(|e| EngineError::Failed(e.to_string()))?;
+                let mut d = MtpDrafter::load(set, model)
+                    .map_err(|e| EngineError::Failed(e.to_string()))?
+                    .with_options(strata_engine::mtp::MtpOptions {
+                        adaptive: self.options.spec_adaptive,
+                        ..strata_engine::mtp::MtpOptions::default()
+                    });
                 if let Some(ids) = &self.mtp_draft_ids {
                     // the gathered rows are cached on the engine, so a request does not copy them again
                     let head = match &mtp_model {

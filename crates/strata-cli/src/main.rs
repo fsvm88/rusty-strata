@@ -1854,6 +1854,8 @@ fn serve(
     } else {
         from_config
     };
+    // S06 Part B: the adaptive MTP draft length, config only (`speculation.adaptive`), off by default
+    let spec_adaptive = cfg.and_then(|c| c.speculation.adaptive).unwrap_or(false);
     // the engine: `--device` > config `device.kind` > cpu (spec S19-R068); the choice and its reason (S19-R069)
     let kind = match (device, cfg.and_then(|c| c.device.kind.as_deref())) {
         (Some(text), _) => strata_server::device::DeviceKind::parse(text)
@@ -1885,6 +1887,7 @@ fn serve(
             expert_cache_mib,
             kv_resident,
             mtp_draft_vocab: mtp_draft_vocab.as_deref(),
+            spec_adaptive,
             before_load: &hook,
         },
         strata_server::device::Probe::Real,
@@ -1907,6 +1910,7 @@ fn serve(
                 .with_speculation(draft_len)
                 .with_rope_scaling(rope_args)
                 .with_gumbel(gumbel)
+                .with_adaptive_draft(spec_adaptive)
                 .with_accept(accept);
             if let Some(p) = &mtp {
                 engine = engine

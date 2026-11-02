@@ -158,6 +158,7 @@ pub(crate) static FIELDS: &[Field] = &[
         "speculation.accept",
         Kind::Enum(&["exact", "coupled", "probabilistic"]),
     ),
+    f("speculation.adaptive", Kind::Bool),
     f("server.host", Kind::Text),
     f("server.tool_call_recovery", Kind::Bool),
     f("server.codex_thread_titles", Kind::Bool),

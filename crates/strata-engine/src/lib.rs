@@ -22,5 +22,6 @@ pub mod qwen3moe;
 pub mod rope;
 pub mod sampler;
 pub mod slotfile;
+pub mod spec_controller;
 pub mod speculate;
 pub mod threads;

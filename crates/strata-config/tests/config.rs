@@ -661,6 +661,36 @@ fn speculation_accept_defaults_to_unset_and_takes_exact_coupled_or_probabilistic
     }
 }
 
+// covers S06-R016
+#[test]
+fn speculation_adaptive_is_a_bool_off_by_default() {
+    // S06 Part B: the adaptive MTP draft length is config-file only, a bool, unset (off) by default
+    assert_eq!(
+        strata_config::Config::from_toml("")
+            .unwrap()
+            .speculation
+            .adaptive,
+        None,
+        "unset means the fixed window"
+    );
+    for (text, want) in [
+        ("[speculation]\nadaptive = true\n", Some(true)),
+        ("[speculation]\nadaptive = false\n", Some(false)),
+    ] {
+        let c = strata_config::Config::from_toml(text).unwrap();
+        assert_eq!(c.speculation.adaptive, want, "{text:?}");
+    }
+    for text in [
+        "[speculation]\nadaptive = \"yes\"\n",
+        "[speculation]\nadaptive = 1\n",
+    ] {
+        let e = strata_config::Config::from_toml(text)
+            .expect_err(text)
+            .to_string();
+        assert!(e.contains("speculation.adaptive"), "{text:?}: {e}");
+    }
+}
+
 // covers S13-R011
 #[test]
 fn speculation_accept_rejects_other_values_naming_the_key() {

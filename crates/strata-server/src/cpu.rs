@@ -9,7 +9,7 @@ use strata_engine::attention::KvFormat;
 use strata_engine::mixtral::Mixtral;
 use strata_engine::model::{ModelError, Qwen35Moe, SeqState};
 use strata_engine::model4::{Qwen4Exp, SeqState4};
-use strata_engine::mtp::{MtpDrafter, MtpStats, MtpSubsetHead, draft_head_report};
+use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpStats, MtpSubsetHead, draft_head_report};
 use strata_engine::prefix_cache::{PrefixCache, Role};
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
@@ -415,6 +415,8 @@ pub struct CpuEngine {
     pub last_mtp: std::sync::Mutex<Option<MtpStats>>,
     /// Draw sampled tokens by Gumbel-max (spec S05-R010); greedy decoding ignores it.
     gumbel: bool,
+    /// The adaptive MTP draft length (S06 Part B): the drafter's window follows the measured acceptance rate. Draft-only.
+    spec_adaptive: bool,
     /// How sampled drafts are accepted (spec S06-R021, config `speculation.accept`, S13-R011); `Exact` by default.
     accept: strata_engine::speculate::DraftAccept,
     /// Prompt tokens per prefill pass (spec S09-R002).
@@ -483,6 +485,7 @@ impl CpuEngine {
             mtp_subset: std::sync::Mutex::new(None),
             last_mtp: std::sync::Mutex::new(None),
             gumbel: false,
+            spec_adaptive: false,
             accept: strata_engine::speculate::DraftAccept::Exact,
             prefill_chunk: DEFAULT_PREFILL_CHUNK,
             prefill_probe: None,
@@ -623,6 +626,15 @@ impl CpuEngine {
             .map_err(|e| LoadError::Other(format!("{}: {e}", path.display())))?;
         self.mtp_draft_vocab = Some(vocab.ids().to_vec());
         Ok(self)
+    }
+
+    /// Lets the MTP draft window follow the measured acceptance rate instead of the fixed length (S06 Part B,
+    /// `speculation.adaptive`). It changes only how many drafts are chained: the emitted tokens are plain decoding's
+    /// (S06-R001).
+    #[must_use]
+    pub fn with_adaptive_draft(mut self, on: bool) -> Self {
+        self.spec_adaptive = on;
+        self
     }
 
     /// Draws sampled tokens by Gumbel-max instead of the Philox inverse-CDF (spec S05-R010) for every request. Greedy
@@ -800,8 +812,12 @@ impl Engine for CpuEngine {
         };
         let mut mtp = match (&mtp_set, model) {
             (Some(set), AnyModel::Qwen4(m)) => {
-                let mut d =
-                    MtpDrafter::load(set, m).map_err(|e| EngineError::Failed(e.to_string()))?;
+                let mut d = MtpDrafter::load(set, m)
+                    .map_err(|e| EngineError::Failed(e.to_string()))?
+                    .with_options(MtpOptions {
+                        adaptive: self.spec_adaptive,
+                        ..MtpOptions::default()
+                    });
                 if let Some(ids) = &self.mtp_draft_vocab {
                     // the gathered rows are cached on the engine, so a request does not copy them again
                     let head = {

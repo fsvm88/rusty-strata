@@ -133,12 +133,36 @@ fn decode_run_accept(
     max_draft: usize,
     accept: strata_engine::speculate::DraftAccept,
 ) -> Outcome {
+    decode_run_opts(
+        m,
+        mtp,
+        prompt,
+        sampling,
+        max_new,
+        max_draft,
+        accept,
+        MtpOptions::default(),
+    )
+}
+
+/// As [`decode_run_accept`], with the drafter's options (the adaptive window, S06 Part B).
+#[allow(clippy::too_many_arguments)]
+fn decode_run_opts(
+    m: &Qwen4Exp<'_>,
+    mtp: Option<&GgufSet>,
+    prompt: &[u32],
+    sampling: &SamplerParams,
+    max_new: usize,
+    max_draft: usize,
+    accept: strata_engine::speculate::DraftAccept,
+    opts: MtpOptions,
+) -> Outcome {
     let mut d = Run {
         m,
         st: m.new_state(),
     };
     let (logits, rows) = m.forward_batch_residuals(&mut d.st, prompt).unwrap();
-    let mut mine = mtp.map(|set| MtpDrafter::load(set, m).unwrap());
+    let mut mine = mtp.map(|set| MtpDrafter::load(set, m).unwrap().with_options(opts));
     if let Some(x) = mine.as_mut() {
         x.observe_residuals(&rows);
     }
@@ -764,6 +788,52 @@ fn a_subset_head_proposes_the_same_tokens_as_the_masked_full_head() {
                 "the subset head's proposals must equal the masked full head's"
             );
             assert!(sub_props.iter().all(|t| subset.contains(t)));
+        }
+    });
+}
+
+// covers S06-R016
+#[test]
+fn the_adaptive_window_follows_the_acceptance_rate() {
+    // S06 Part B: the synthetic fixture's drafts are almost all rejected, so the controller shortens the window (and
+    // eventually drafts nothing), while the text is the plain one's; the fixed window keeps proposing.
+    with_pair("adaptive", &MtpFixture::default(), |m, mtp| {
+        for prompt in prompts().iter().take(2) {
+            let plain = decode_run(m, None, prompt, &greedy(), 24, 0).tokens;
+            let fixed = decode_run_opts(
+                m,
+                Some(mtp),
+                prompt,
+                &greedy(),
+                24,
+                4,
+                strata_engine::speculate::DraftAccept::Exact,
+                MtpOptions::default(),
+            );
+            let adaptive = decode_run_opts(
+                m,
+                Some(mtp),
+                prompt,
+                &greedy(),
+                24,
+                4,
+                strata_engine::speculate::DraftAccept::Exact,
+                MtpOptions {
+                    adaptive: true,
+                    ..MtpOptions::default()
+                },
+            );
+            assert_eq!(fixed.tokens, plain);
+            assert_eq!(adaptive.tokens, plain, "the window never changes the text");
+            let fs = fixed.stats.unwrap();
+            let as_ = adaptive.stats.unwrap();
+            assert!(as_.proposed > 0, "the first rounds draft (non-vacuous)");
+            assert!(
+                as_.proposed < fs.proposed,
+                "the low acceptance must shorten the window: adaptive {} vs fixed {} proposals",
+                as_.proposed,
+                fs.proposed
+            );
         }
     });
 }

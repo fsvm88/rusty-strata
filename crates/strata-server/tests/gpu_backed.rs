@@ -153,6 +153,7 @@ fn device(
             mtp_path: None,
             kv_resident: None,
             mtp_draft_vocab: None,
+            spec_adaptive: false,
         },
         &[],
     )
@@ -179,6 +180,7 @@ fn device_draft(
             mtp_path: None,
             kv_resident: None,
             mtp_draft_vocab: None,
+            spec_adaptive: false,
         },
         &[],
     )
@@ -949,6 +951,7 @@ fn gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits() {
             mtp_path: None,
             kv_resident: None,
             mtp_draft_vocab: None,
+            spec_adaptive: false,
         },
         &[],
     ) {
@@ -976,6 +979,7 @@ fn gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits() {
             mtp_path: None,
             kv_resident: None,
             mtp_draft_vocab: None,
+            spec_adaptive: false,
         },
         &[],
     ) {
@@ -1010,6 +1014,7 @@ fn auto_chooses_the_device_engine_for_a_model_that_fits() {
         expert_cache_mib: None,
         kv_resident: None,
         mtp_draft_vocab: None,
+        spec_adaptive: false,
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {
@@ -1097,6 +1102,7 @@ fn auto_chooses_the_device_engine_for_a_qwen4exp_file_that_fits() {
         expert_cache_mib: None,
         kv_resident: None,
         mtp_draft_vocab: None,
+        spec_adaptive: false,
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {
@@ -1184,6 +1190,7 @@ fn auto_chooses_the_device_engine_for_a_qwen35moe_file_that_fits() {
         expert_cache_mib: None,
         kv_resident: None,
         mtp_draft_vocab: None,
+        spec_adaptive: false,
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {
@@ -1325,6 +1332,7 @@ fn a_kv_residency_window_does_not_change_the_device_text() {
             mtp_path: None,
             kv_resident: Some(4),
             mtp_draft_vocab: None,
+            spec_adaptive: false,
         },
         &[],
     )
@@ -1365,6 +1373,7 @@ fn a_draft_vocab_subset_does_not_change_the_device_mtp_text() {
             mtp_path: None,
             kv_resident: None,
             mtp_draft_vocab: Some(vocab_path),
+            spec_adaptive: false,
         },
         &[],
     )
@@ -1418,5 +1427,56 @@ fn a_strata_prefix_pin_is_reused_on_the_device() {
     println!(
         "strata_prefix pin on the device: cached_tokens {} (control {})",
         st.cached_tokens, st_plain.cached_tokens
+    );
+}
+
+// covers S06-R016
+/// The adaptive MTP draft length on the device (S06 Part B): the window follows the acceptance rate, the text stays
+/// the CPU engine's, and proposals happen.
+#[test]
+fn the_adaptive_draft_length_does_not_change_the_device_mtp_text() {
+    if !device_or_skip("the_adaptive_draft_length_does_not_change_the_device_mtp_text") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_qwen4_mtp(dir.path());
+    let context = 64usize;
+    let prompt: Vec<u32> = (9..25).collect();
+    let cpu = CpuEngine::open_lazy(&path, "m", context).unwrap();
+    let (want, _) = generate(&cpu, &request(prompt.clone(), 8, 0.0, 1));
+    let fixed = device_draft(&path, context, Split::Layers(1), 3).unwrap();
+    let (a, _) = generate(&fixed, &request(prompt.clone(), 8, 0.0, 1));
+    let adaptive = GpuBackedEngine::open(
+        &path,
+        "m",
+        context,
+        GpuOptions {
+            split: Split::Layers(1),
+            reserve_bytes: 0,
+            cap_bytes: None,
+            gumbel: false,
+            spec_draft: 3,
+            expert_cache_bytes: None,
+            mtp_path: None,
+            kv_resident: None,
+            mtp_draft_vocab: None,
+            spec_adaptive: true,
+        },
+        &[],
+    )
+    .unwrap();
+    let (b, st) = generate(&adaptive, &request(prompt, 8, 0.0, 1));
+    assert_eq!(
+        a, want,
+        "the fixed window's device text is the CPU engine's"
+    );
+    assert_eq!(
+        b, want,
+        "the adaptive window's device text is the CPU engine's"
+    );
+    assert!(st.draft_proposed > 0, "non-vacuous: {st:?}");
+    println!(
+        "adaptive MTP on the device: proposed {}, accepted {}, text equal",
+        st.draft_proposed, st.draft_accepted
     );
 }

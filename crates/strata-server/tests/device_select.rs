@@ -47,6 +47,7 @@ fn request<'a>(kind: DeviceKind, path: &'a Path, hook: &'a [String]) -> DeviceRe
         expert_cache_mib: None,
         kv_resident: None,
         mtp_draft_vocab: None,
+        spec_adaptive: false,
         before_load: hook,
     }
 }
