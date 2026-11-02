@@ -545,6 +545,21 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
   multi-submission streaming pipeline that wgpu's `MAP_*`/`STORAGE` restriction forces (not built).
 - Remaining queue: S16-R007 (release + subset-head consumer) and the 9 S19 prose ids.
 
+## S16-R007: the release data assets (draft vocab + expert profile)
+- Formats read from the upstream source (not guessed): draft vocab = a little-endian `i32` id list (no header); the
+  profile is S08's `Profile` (`STRP`...).
+- `strata-tok::DraftVocab`: read/write/validate, and `from_tokenizer` with upstream's script ranges plus the
+  corpus-coverage rule (frequency desc, lower id first), base ids kept in order, added ids in id order.
+- CLI `strata assets --model <gguf> --out data [--add cjk,cyrillic] [--corpus ...] [--coverage] [--base] [--stats]`,
+  which writes `data/draft_vocab.bin` (84,509 ids from the real Qwen3.6 tokenizer, 338,036 B) and
+  `data/expert-profile.bin` (40 x 256, index ranking). `data/README.md` documents both and the licence note.
+- **Evidence:** `strata-tok/tests/draft_vocab.rs` (6 tests: format round trip, malformed files, scripts, the shipped
+  file, upstream's `draft_vocab_en.bin` read, and the shipped asset regenerated **byte for byte** from the real
+  tokenizer); `strata-engine/tests/expert_profile_asset.rs` (reads and rewrites the shipped profile). `scripts/ci.sh`
+  exit 0; coverage **530/520**, S16 7/7.
+- Remaining: S09-R007 (informative) and 9 S19 scope/decision prose ids; no requirement with an observable behaviour is
+  untested.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

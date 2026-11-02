@@ -5,6 +5,7 @@
 
 mod alphabet;
 mod clean;
+mod draft_vocab;
 mod error;
 mod pretok;
 mod registry;
@@ -15,6 +16,7 @@ mod unicode;
 mod unicode_tables;
 
 pub use alphabet::{byte_to_char, char_to_byte};
+pub use draft_vocab::{DraftVocab, DraftVocabError, Script};
 pub use error::{Result, TokError};
 pub use pretok::pretokenize;
 pub use registry::{PreSpec, SUPPORTED_PRE, pretokenize_as, registry};
