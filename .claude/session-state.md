@@ -666,6 +666,11 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
   fused dot/RoPE exactly. S19-R083's real-file 5e-2 criterion is untouched.
 - Docs updated (README, S17b/S17c/S17d, S04, stage-a-status, CLAUDE); the pre-U12 notes are gone. CI unchanged (the
   ignored real-file tests are hand-run).
+- The real-file sampled MTP test was re-run too: coupled text = plain `[1196, 369, 264]` (2 rounds, 6 proposed, 1
+  accepted; 6.8 s vs 9.1 s), probabilistic `[1196, 11, 7172]` (1 round); the ids differ from the pre-U12 run because
+  sampling is sensitive to the 1e-7 logit shift. S06 says so.
+- README open list reconciled: the real-file sparse run and the G5 speed/parity exit are recorded (stale "missing"
+  entries removed); remaining there: HIP, vision, and a real-driver device-loss injection (hardware).
 
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
