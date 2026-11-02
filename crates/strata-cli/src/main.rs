@@ -1169,7 +1169,7 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
                 port,
                 if net.api_key.is_some() { "yes" } else { "no" }
             ),
-            serde_json::json!({"ok": true, "model": model, "context": context, "kv": a.kv.as_deref().unwrap_or("f32"), "prefill": a.prefill.as_deref().unwrap_or("auto"), "threads": a.threads, "lookup_draft": draft_len, "draft_source": if mtp_path.is_some() { "mtp" } else { "lookup" }, "mtp": a.mtp, "gumbel": a.gumbel, "device": device_text, "parallel": 1, "engine": if device_text == "cpu" { "cpu" } else { "chosen at start" }, "access": access.name(), "host": net.host, "port": port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
+            serde_json::json!({"ok": true, "model": model, "context": context, "kv": a.kv.as_deref().unwrap_or("f32"), "prefill": a.prefill.as_deref().unwrap_or("auto"), "threads": a.threads, "lookup_draft": draft_len, "draft_source": if mtp_path.is_some() { "mtp" } else { "lookup" }, "spec_min_p": a.spec_min_p.unwrap_or(0.0), "mtp": a.mtp, "gumbel": a.gumbel, "device": device_text, "parallel": 1, "engine": if device_text == "cpu" { "cpu" } else { "chosen at start" }, "access": access.name(), "host": net.host, "port": port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
         );
         return Ok(());
     }
