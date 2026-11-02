@@ -97,17 +97,17 @@ serialized by a mutex.
   width is 67 and the sparse regime starts at token 68: **23 selections, top-1 0/3, worst 2.96e-1 = 0.82x the pack's
   3.62e-1 floor**. The hybrid and CPU streams drift over the prompt, so 10 of 23 cell sets differ from the CPU's own
   (7 when the device's query is scored against the CPU's stored keys); the kernel test above is the exact comparison.
-- The 2060-token run of the **original** pack (top_k 2048) measured **worst 6.73e-1 = 1.86x the floor** (inside the 2x
-  envelope S19-R096 uses for this pack) with **9 QSA selections** and 5 top-1 flips inside that envelope. The test now
-  asserts the 2x envelope and reports the flips instead of requiring exact top-1 over 2000 tokens.
+- The 2060-token run of the **original** pack (top_k 2048) **passed**: **9 QSA selections**, worst **6.73e-1 = 1.86x
+  the floor** (inside the 2x envelope S19-R096 uses for this pack), 5 top-1 flips inside that envelope. The test asserts
+  the 2x envelope and reports the flips instead of requiring exact top-1 over 2000 tokens.
 
 - `crates/strata-hip/tests/moe_hip.rs`: synthetic `qwen2moe` and `mixtral` (F32, Q8_0, Q2_K, tied head + biases) within
   1e-4 of the CPU engine; Q8_0 and most Q2_K cases are bit-identical. One real bug found by these runs: the device
   `f16_to_f32` mishandled **subnormal** half scales (a Q6_K super-scale), which the exact Q6_K test pinned; fixed.
 - `crates/strata-server/tests/hip_backed.rs`: `HipEngine` produces the CPU engine's tokens on the synthetic file; a
   prompt over the context is `EngineError::ContextFull`.
-- Gates: workspace 1059 tests / 219 binaries; `scripts/ci.sh` also builds/tests the `hip` feature (stub builds without
-  ROCm).
+- Gates: `scripts/ci.sh` **exit 0**, workspace **1,072 tests / 226 binaries**, coverage **530/520**; it
+  also builds/tests the `hip` feature (a stub build without ROCm links too).
 
 ## Limits / next slices
 

@@ -7,7 +7,7 @@ pass looks for contradictions with the source, (e) it is marked accepted.
 
 ## Where the requirements stand (mechanical, `xtask spec-coverage`)
 
-**530 requirement IDs defined, 520 covered by a `// covers` tag in a test.** 1,070 test cases over 224 test binaries
+**530 requirement IDs defined, 520 covered by a `// covers` tag in a test.** 1,072 test cases over 226 test binaries
 (`cargo test --workspace`, exit 0), plus the ignored real-file suites run by hand.
 
 | Spec | IDs tested | Spec | IDs tested | Spec | IDs tested |

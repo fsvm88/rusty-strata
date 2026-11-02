@@ -68,7 +68,9 @@ Backends declare capabilities (supported weight types, KV formats, fused ops); t
   IQ2_XS 7/48, 1.1418e-1 (0.32x its 3.62e-1 floor; PLE block and device head included, and a hand-run prompt past the
   2051-cell dense width with the device QSA indexer), all top-1 5/5 under 6144 MiB. The QSA indexer kernels match the
   CPU `IndexCache` on identical activations (17 selections, 0 differing cell sets, pooled keys 6.55e-9); on a shard copy
-  with `top_k` patched to 64 the real sparse run is top-1 0/3 and 2.96e-1 = 0.82x the pack floor. IQ2_XXS/IQ3_XXS/IQ2_S/IQ3_S/IQ1_M are on
+  with `top_k` patched to 64 the real sparse run is top-1 0/3 and 2.96e-1 = 0.82x the pack floor; the 2060-token run of the
+  original pack passes with 9 selections, worst 6.73e-1 = 1.86x the floor inside the 2x envelope, and 5 top-1 flips
+  inside it. IQ2_XXS/IQ3_XXS/IQ2_S/IQ3_S/IQ1_M are on
   the exact Q8_K path too. The K-quants
   (Q2_K..Q6_K) run the CPU's exact Q8_K/block-sum path; IQ4_NL/IQ4_XS/Q2_0 use the vendored Q8_1 kernels. The server engine implements the `Engine` trait and reproduces the CPU engine's tokens on the
   synthetic file; the unsupported options are typed `--device hip` refusals. Tests: `strata-hip` unit and whole-model
