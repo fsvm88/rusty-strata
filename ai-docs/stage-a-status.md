@@ -7,7 +7,7 @@ pass looks for contradictions with the source, (e) it is marked accepted.
 
 ## Where the requirements stand (mechanical, `xtask spec-coverage`)
 
-**530 requirement IDs defined, 518 covered by a `// covers` tag in a test.** 1,009 test cases over 210 test binaries
+**530 requirement IDs defined, 519 covered by a `// covers` tag in a test.** 1,009 test cases over 210 test binaries
 (`cargo test --workspace`, exit 0), plus the ignored real-file suites run by hand.
 
 | Spec | IDs tested | Spec | IDs tested | Spec | IDs tested |
@@ -18,7 +18,7 @@ pass looks for contradictions with the source, (e) it is marked accepted.
 | S04 | 12/12 | S12a | 15/15 | S19 | 107/116 |
 | S05 | 12/12 | S12b | 11/11 | S20 | 9/9 |
 | S06 | 21/21 | S12c | 14/14 | S21 | 13/13 |
-| S07 | 7/8 | S12d | 16/16 | S22 | 21/21 |
+| S07 | 8/8 | S12d | 16/16 | S22 | 21/21 |
 | S08 | 8/8 | S12e | 13/13 | S17 | 7/7 |
 | S09 | 6/7 | S12f | 4/4 | S13 | 12/12 |
 | S16 | 6/7 | S12g | 21/21 | S14 | 18/18 |
@@ -27,11 +27,10 @@ pass looks for contradictions with the source, (e) it is marked accepted.
 ### The 17 uncovered IDs, classified
 
 A requirement that is *pure scope or decision text* has nothing to test; one that states a behaviour must have a check.
-All 16 are in the first class or are explicitly deferred with a reason:
+All 15 are in the first class or are explicitly deferred with a reason:
 
 | ID | What it says | Class |
 | --- | --- | --- |
-| S07-R005 | resident KV window (`--kv-resident N`) | **deferred**: no fast/host memory tier exists to split cells across; milestone-M4 performance feature |
 | S08-R013 | adaptive expert tier | **built**: `adapt_expert_tier` + `expert_profile_save` (ADR 0018 slice 5b; 2 swaps measured, output within tolerance) |
 | S08-R016 | `/v1/vram` elastic reserve | **built**: `POST /v1/vram` resizes the staged expert cache (ADR 0018 slice 5a; 1 -> 8 experts measured) |
 | S09-R007 | upstream speed targets | **informative** (the spec says it is not a requirement) |
@@ -43,9 +42,9 @@ All 16 are in the first class or are explicitly deferred with a reason:
 | S19-R084, R085, R086 | approval, "what the header says", the decisions that follow | **decision record** |
 | S19-R088 | which fixtures exist | **inventory** |
 
-So: **no requirement with an observable behaviour is untested.** The gap between 518 and 530 is 3 ids (S07-R005 and
-S16-R007, both deferred with a structural blocker, and S09-R007, which the spec itself calls informative) and 9 pieces of
-S19 scope/decision prose. Since the last revision S08-R013 and S08-R016 were built (ADR 0018 slices 5a/5b), S19-R001 and
+So: **no requirement with an observable behaviour is untested.** The gap between 519 and 530 is 2 ids (S16-R007,
+deferred: no release and no subset-head consumer, and S09-R007, which the spec itself calls informative) and 9 pieces of
+S19 scope/decision prose. S07-R005 moved into the tested set (device KV window, bit-identical logits). Since the last revision S08-R013 and S08-R016 were built (ADR 0018 slices 5a/5b), S19-R001 and
 R031 moved into the tested set, and S19-R114's whole-model window head and R116's recurrent speculation were added (both
 ids were already tagged; the tests grew).
 

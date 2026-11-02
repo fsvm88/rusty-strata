@@ -569,6 +569,37 @@ impl Gpu {
         )
     }
 
+    /// A storage buffer whose backing memory is host-visible (S07-R005): `mapped_at_creation` makes the backend pick a
+    /// mappable, system-RAM allocation, while the buffer keeps `STORAGE` so the shaders can read it. The caller unmaps it
+    /// here; later uploads go through `write`/`write_at` (`COPY_DST`).
+    ///
+    /// # Errors
+    /// [`GpuError::BufferTooBig`] over the storage binding limit.
+    pub(crate) fn buffer_host_storage(
+        &self,
+        bytes: u64,
+        usage: wgpu::BufferUsages,
+    ) -> Result<wgpu::Buffer, GpuError> {
+        self.check()?;
+        let bytes = bytes.max(4).next_multiple_of(4);
+        let limit = self.max_buffer().min(self.max_storage_binding());
+        if bytes > limit {
+            return Err(GpuError::BufferTooBig {
+                what: "host storage buffer".to_owned(),
+                bytes,
+                limit,
+            });
+        }
+        let buf = self.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("host storage"),
+            size: bytes,
+            usage,
+            mapped_at_creation: true,
+        });
+        buf.unmap();
+        Ok(buf)
+    }
+
     /// Writes `data` (length a multiple of 4) at the start of `buf`.
     pub(crate) fn write(&self, buf: &wgpu::Buffer, data: &[u8]) {
         self.queue.write_buffer(buf, 0, data);

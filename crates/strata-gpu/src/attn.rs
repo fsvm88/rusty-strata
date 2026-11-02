@@ -32,25 +32,158 @@ pub(crate) fn bias_buffer(gpu: &Gpu, b: &[f32]) -> Option<wgpu::Buffer> {
 }
 
 /// The per-layer KV cache: keys and values `[max_ctx][n_kv][head_dim]` (f32, S19-R002). Persistent across tokens.
+///
+/// With a **residency window** (S07-R005, `slots < max_ctx`) the device-local `kc`/`vc` hold only the newest `slots`
+/// cells as a ring (cell `c` lives at slot `c % slots`); the older cells live in the host-visible `hk`/`hv` buffers at
+/// their absolute index, so they are not in VRAM. Every cell is written once, to its ring slot; the eviction copy moves
+/// it to the history just before the slot is reused, so no cell is ever written twice. Attention reads both (the shader
+/// documents the split) and the result is the full-resident kernel's bit for bit.
 pub(crate) struct KvCache {
     pub kc: wgpu::Buffer,
     pub vc: wgpu::Buffer,
+    /// The host-visible K/V history; `None` without a window (the buffers are never read then).
+    hk: Option<wgpu::Buffer>,
+    hv: Option<wgpu::Buffer>,
+    /// Cells held on the device (the window size; `max_ctx` without one).
+    slots: usize,
+    /// The capacity in cells.
+    max_ctx: usize,
+    /// `n_kv * head_dim`: the f32 values one cell of one side holds.
+    row: usize,
 }
 
 impl KvCache {
-    /// A zeroed cache for `s`.
+    /// A zeroed cache for `s`, with a residency window of `window` cells (`None`, or a window at least `max_ctx`, is the
+    /// full-resident cache).
     ///
     /// # Errors
     /// The errors of [`Gpu::buffer`] (a size over the device limit, or a validation error).
-    pub fn new(gpu: &Gpu, s: &LayerShape) -> Result<Self, GpuError> {
-        let bytes = (s.max_ctx * s.n_kv_head * s.head_dim * 4) as u64;
+    pub fn new(gpu: &Gpu, s: &LayerShape, window: Option<usize>) -> Result<Self, GpuError> {
+        let row = s.n_kv_head * s.head_dim;
+        let slots = window.map_or(s.max_ctx, |n| n.clamp(1, s.max_ctx));
         let usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
+        let windowed = slots < s.max_ctx;
+        // the history is host-visible: MAP_READ/MAP_WRITE force a mappable, system-RAM allocation on a discrete card,
+        // which is the point of the window (the cells are not in VRAM)
+        // no MAP usage: `buffer_host_storage` maps the buffer at creation, which forces a host-visible allocation,
+        // and the buffer then keeps STORAGE (the shader reads it), COPY_DST (uploads) and COPY_SRC (read-backs)
+        let history_usage = usage;
+        let dev_bytes = (slots * row * 4) as u64;
+        let host_bytes = (s.max_ctx * row * 4) as u64;
         Ok(Self {
-            kc: gpu.buffer(bytes, usage)?,
-            vc: gpu.buffer(bytes, usage)?,
+            kc: gpu.buffer(dev_bytes, usage)?,
+            vc: gpu.buffer(dev_bytes, usage)?,
+            hk: windowed
+                .then(|| gpu.buffer_host_storage(host_bytes, history_usage))
+                .transpose()?,
+            hv: windowed
+                .then(|| gpu.buffer_host_storage(host_bytes, history_usage))
+                .transpose()?,
+            slots,
+            max_ctx: s.max_ctx,
+            row,
         })
+    }
+
+    /// The window size in cells (`max_ctx` without a window).
+    #[must_use]
+    pub fn slots(&self) -> usize {
+        self.slots
+    }
+
+    /// Whether the device holds fewer cells than the context (a residency window).
+    #[must_use]
+    pub fn windowed(&self) -> bool {
+        self.slots < self.max_ctx
+    }
+
+    /// The buffer attention reads the old K cells from: the history, or the cache itself without a window.
+    #[must_use]
+    pub fn kc_history(&self) -> &wgpu::Buffer {
+        self.hk.as_ref().unwrap_or(&self.kc)
+    }
+
+    /// The V counterpart of [`KvCache::kc_history`].
+    #[must_use]
+    pub fn vc_history(&self) -> &wgpu::Buffer {
+        self.hv.as_ref().unwrap_or(&self.vc)
+    }
+
+    /// The K history buffer itself, when windowed (the eviction copy writes it).
+    #[must_use]
+    pub fn history_k(&self) -> Option<&wgpu::Buffer> {
+        self.hk.as_ref()
+    }
+
+    /// The V history buffer itself, when windowed.
+    #[must_use]
+    pub fn history_v(&self) -> Option<&wgpu::Buffer> {
+        self.hv.as_ref()
+    }
+
+    /// Device bytes the KV cache holds (the window; `max_ctx` cells without one).
+    #[must_use]
+    pub fn device_bytes(&self) -> u64 {
+        (2 * self.slots * self.row * 4) as u64
+    }
+
+    /// Rebuilds the part of the ring that a rollback invalidated (S07-R005): cells `[new_ws, old_ws)` were evicted to the
+    /// history while the sequence was longer, and their ring slots now hold later cells. They are copied back from the
+    /// history; cells `[old_ws, new_pos)` are still in the ring, and cells below `new_ws` are read from the history.
+    ///
+    /// # Errors
+    /// The submission errors of [`Gpu::submit`] (validation, device loss).
+    pub fn rebuild_window(
+        &self,
+        gpu: &Gpu,
+        old_pos: usize,
+        new_pos: usize,
+    ) -> Result<(), GpuError> {
+        if !self.windowed() {
+            return Ok(());
+        }
+        gpu.check()?;
+        let slots = self.slots;
+        let old_ws = old_pos.saturating_sub(slots);
+        let new_ws = new_pos.saturating_sub(slots);
+        let end = new_pos.min(old_ws);
+        if new_ws >= end {
+            return Ok(());
+        }
+        let bytes = (self.row * 4) as u64;
+        let mut enc = gpu.encoder();
+        for cell in new_ws..end {
+            let src = (cell * self.row * 4) as u64;
+            let dst = ((cell % slots) * self.row * 4) as u64;
+            enc.copy_buffer_to_buffer(
+                self.hk.as_ref().expect("windowed has a K history"),
+                src,
+                &self.kc,
+                dst,
+                bytes,
+            );
+            enc.copy_buffer_to_buffer(
+                self.hv.as_ref().expect("windowed has a V history"),
+                src,
+                &self.vc,
+                dst,
+                bytes,
+            );
+        }
+        gpu.submit(enc);
+        Ok(())
+    }
+
+    /// Host bytes of the history (`0` without a window).
+    #[must_use]
+    pub fn history_bytes(&self) -> u64 {
+        if self.windowed() {
+            (2 * self.max_ctx * self.row * 4) as u64
+        } else {
+            0
+        }
     }
 }
 
@@ -133,20 +266,49 @@ pub(crate) fn push_attention(
         [nh as u32, hd as u32, 0],
         style,
     ));
-    g.push(ops.rope_style(
-        k_src,
-        &cache.kc,
-        &sc.cs,
-        &sc.tok,
-        [nkv as u32, hd as u32, kvdim as u32],
-        style,
-    ));
-    g.push(ops.copy_pos(&sc.v_raw, &cache.vc, &sc.tok, kvdim as u32));
+    // a windowed cache: the cell leaving the window goes to the host history before its ring slot is overwritten, and
+    // the K/V of this token go to slot `pos % slots` instead of cell `pos` (S07-R005)
+    let window = cache.windowed();
+    if let (Some(hk), Some(hv)) = (cache.history_k(), cache.history_v()) {
+        g.push(ops.kv_evict(&cache.kc, hk, &sc.tok, kvdim as u32, cache.slots() as u32));
+        g.push(ops.kv_evict(&cache.vc, hv, &sc.tok, kvdim as u32, cache.slots() as u32));
+    }
+    if window {
+        g.push(ops.rope_style_window(
+            k_src,
+            &cache.kc,
+            &sc.cs,
+            &sc.tok,
+            [nkv as u32, hd as u32, kvdim as u32],
+            style,
+            cache.slots() as u32,
+        ));
+        g.push(ops.copy_pos_window(
+            &sc.v_raw,
+            &cache.vc,
+            &sc.tok,
+            kvdim as u32,
+            cache.slots() as u32,
+        ));
+    } else {
+        g.push(ops.rope_style(
+            k_src,
+            &cache.kc,
+            &sc.cs,
+            &sc.tok,
+            [nkv as u32, hd as u32, kvdim as u32],
+            style,
+        ));
+        g.push(ops.copy_pos(&sc.v_raw, &cache.vc, &sc.tok, kvdim as u32));
+    }
     g.push(ops.attention(
         &AttnBuffers {
             q: &sc.q_rot,
             kc: &cache.kc,
             vc: &cache.vc,
+            kc_hist: cache.kc_history(),
+            vc_hist: cache.vc_history(),
+            slots: cache.slots() as u32,
             sc: &sc.sc,
             out: &sc.att,
         },
@@ -293,6 +455,9 @@ pub(crate) fn push_attention_chunk(
             q: &sc.q_rot,
             kc: &cache.kc,
             vc: &cache.vc,
+            kc_hist: cache.kc_history(),
+            vc_hist: cache.vc_history(),
+            slots: cache.slots() as u32,
             sc: &sc.sc,
             out: &sc.att,
         },

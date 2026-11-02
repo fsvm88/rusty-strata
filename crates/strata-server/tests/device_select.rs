@@ -45,6 +45,7 @@ fn request<'a>(kind: DeviceKind, path: &'a Path, hook: &'a [String]) -> DeviceRe
         rope_scaling: false,
         gumbel: false,
         expert_cache_mib: None,
+        kv_resident: None,
         before_load: hook,
     }
 }
@@ -239,4 +240,18 @@ fn rope_scaling_is_refused_on_the_device_and_auto_falls_back() {
     // `auto` falls back to the CPU engine with the same reason
     req.kind = DeviceKind::Auto;
     assert_eq!(reason(choose(&req, Probe::Absent)), Refusal::RopeScaling);
+}
+
+// covers S07-R005
+#[test]
+fn a_kv_window_on_a_recurrent_engine_is_refused() {
+    // the recurrent engines keep their own KV/recurrent state and have no windowed cache path
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen4exp");
+    let hook: Vec<String> = Vec::new();
+    let mut spec = request(DeviceKind::Gpu, &p, &hook);
+    spec.kv_resident = Some(4);
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(matches!(r, Refusal::Option(_)), "{r:?}");
+    assert!(r.to_string().contains("KV residency window"), "{r}");
 }

@@ -67,6 +67,10 @@ enum Cmd {
         /// KV cache precision: f32 (default), f16, int8, q4_0 or k8v4 (smaller cache, slightly different numerics).
         #[arg(long)]
         kv: Option<String>,
+        /// KV residency window in cells (S07-R005): keep only the newest N cells of each device layer on the card and
+        /// the older cells in host memory. Same text; a device-only memory option. Also config device.kv_resident.
+        #[arg(long, value_name = "N")]
+        kv_resident: Option<usize>,
         /// Prompt tokens per prefill pass: a number, or `auto` (64). Same text for any value; speed and memory differ.
         #[arg(long)]
         prefill: Option<String>,
@@ -395,6 +399,9 @@ struct LaunchArgs {
     /// KV cache precision for the server: f32 (default), f16 or int8.
     #[arg(long)]
     kv: Option<String>,
+    /// KV residency window in cells (S07-R005), forwarded to `serve`.
+    #[arg(long, value_name = "N")]
+    kv_resident: Option<usize>,
     /// Prompt tokens per prefill pass: a number, or `auto` (64).
     #[arg(long)]
     prefill: Option<String>,
@@ -533,6 +540,7 @@ fn main() -> ExitCode {
             name,
             api_key,
             kv,
+            kv_resident,
             prefill,
             lookup_draft,
             mtp,
@@ -551,6 +559,7 @@ fn main() -> ExitCode {
             name,
             api_key,
             kv.as_deref(),
+            kv_resident,
             prefill.as_deref(),
             lookup_draft,
             mtp,
@@ -1091,6 +1100,9 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     if let Some(kv) = &a.kv {
         cmd.arg("--kv").arg(kv);
     }
+    if let Some(n) = a.kv_resident {
+        cmd.arg("--kv-resident").arg(n.to_string());
+    }
     if let Some(p) = &a.prefill {
         cmd.arg("--prefill").arg(p);
     }
@@ -1571,6 +1583,7 @@ fn serve(
     name: Option<String>,
     api_key: Option<String>,
     kv: Option<&str>,
+    kv_resident: Option<usize>,
     prefill: Option<&str>,
     lookup_draft: Option<usize>,
     mtp: Option<PathBuf>,
@@ -1740,6 +1753,7 @@ fn serve(
         .unwrap_or(DEFAULT_VRAM_RESERVE_MIB);
     let vram_budget_mib = cfg.and_then(|c| c.device.vram_budget_mib);
     let expert_cache_mib = cfg.and_then(|c| c.device.expert_cache_mib);
+    let kv_resident = kv_resident.or_else(|| cfg.and_then(|c| c.device.kv_resident));
     let choice = strata_server::device::choose(
         &strata_server::device::DeviceRequest {
             kind,
@@ -1754,6 +1768,7 @@ fn serve(
             rope_scaling: rope_args.any(),
             gumbel,
             expert_cache_mib,
+            kv_resident,
             before_load: &hook,
         },
         strata_server::device::Probe::Real,

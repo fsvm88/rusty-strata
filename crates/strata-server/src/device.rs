@@ -142,6 +142,8 @@ pub struct DeviceRequest<'a> {
     pub gumbel: bool,
     /// `device.expert_cache_mib`: expert bytes the last device layer keeps resident (ADR 0018 slice 4), else `None`.
     pub expert_cache_mib: Option<u64>,
+    /// `device.kv_resident`: the KV residency window in cells (S07-R005), else `None` for the full cache.
+    pub kv_resident: Option<usize>,
     /// The `lifecycle.before_load` program, run before the device is probed (S13-R006).
     pub before_load: &'a [String],
 }
@@ -193,6 +195,15 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
         return Err(Refusal::RopeScaling);
     }
     let arch = architecture(req.path)?;
+    // S07-R005: the KV residency window is the dense attention-only engines' cache; the recurrent engines keep their
+    // own KV state and have no window path.
+    if req.kv_resident.is_some() && !matches!(arch, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral)
+    {
+        return Err(Refusal::Option(format!(
+            "a KV residency window on {} (no windowed KV path on the recurrent engines, S07-R005)",
+            arch.name()
+        )));
+    }
     // S19-R116: MTP drafting needs a draft head, which only qwen4exp has (S17-R006); the head runs on the CPU against
     // the device engine's own weights. Refused after the architecture is read and before the KV check, as before.
     if req.mtp_path.is_some() && arch != Arch::Qwen4Exp {
@@ -239,6 +250,7 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
                 spec_draft: req.lookup_draft,
                 expert_cache_bytes: req.expert_cache_mib.map(|m| m << 20),
                 mtp_path: req.mtp_path.map(Path::to_path_buf),
+                kv_resident: req.kv_resident,
             },
             req.before_load,
         )?;

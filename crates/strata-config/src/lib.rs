@@ -319,6 +319,9 @@ pub struct DeviceCfg {
     /// holds every expert of every device layer (the default); set, that layer keeps the planner's prefix and the rest are
     /// completed on the CPU, which costs readbacks per token.
     pub expert_cache_mib: Option<u64>,
+    /// The KV residency window in cells (S07-R005): the device keeps only the newest N cells of each layer and the older
+    /// cells in host-visible memory. Unset (the default) is the full cache.
+    pub kv_resident: Option<usize>,
 }
 
 /// `[speculation]` (spec S13-R011). Config file only.

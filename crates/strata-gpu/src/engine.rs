@@ -187,7 +187,15 @@ pub fn load_on_traced(
             budget: opts.budget,
         });
     }
-    let stack = build_device(gpu, &spec, opts.kv_capacity, spec.layers.len(), trace, None)?;
+    let stack = build_device(
+        gpu,
+        &spec,
+        opts.kv_capacity,
+        spec.layers.len(),
+        trace,
+        None,
+        None,
+    )?;
     Ok(Loaded {
         stack,
         plan,
@@ -218,7 +226,7 @@ pub fn load_prefix_traced(
             budget: opts.budget,
         });
     }
-    build_device(gpu, &spec, opts.kv_capacity, k, true, None)
+    build_device(gpu, &spec, opts.kv_capacity, k, true, None, None)
 }
 
 /// A model on the device with greedy decoding (S19-R054, S19-R055). One token is one submission: the input is the token
@@ -350,6 +358,7 @@ fn build_staged_device(
     kv: usize,
     k: usize,
     residencies: Option<Vec<ExpertResidency>>,
+    kv_window: Option<usize>,
 ) -> Result<Vec<Stack>, EngineError> {
     let ops = Ops::new(gpu);
     // one table per layer: layer `i` reads `residencies[i]` (the same table repeated when the caller has one budget)
@@ -371,10 +380,13 @@ fn build_staged_device(
             *residency = tables.next();
         }
         let _ = n_expert;
-        let stack = if i == 0 {
-            Stack::new_prefix_with_embedding(&ops, &[layer], &embed, false)?
-        } else {
-            Stack::new_host_prefix(&ops, &[layer], false)?
+        let stack = match (i, kv_window) {
+            (0, Some(w)) => {
+                Stack::new_prefix_with_embedding_window(&ops, &[layer], &embed, false, w)?
+            }
+            (0, None) => Stack::new_prefix_with_embedding(&ops, &[layer], &embed, false)?,
+            (_, Some(w)) => Stack::new_host_prefix_window(&ops, &[layer], false, w)?,
+            (_, None) => Stack::new_host_prefix(&ops, &[layer], false)?,
         };
         stacks.push(stack);
     }
@@ -490,6 +502,7 @@ fn build_device(
     k: usize,
     trace: bool,
     expert_cache: Option<u64>,
+    kv_window: Option<usize>,
 ) -> Result<Stack, EngineError> {
     let ops = Ops::new(gpu);
     // ADR 0018 slice 4 option (2): only the **last** device layer may hold a subset of its experts, because the host
@@ -510,16 +523,17 @@ fn build_device(
             w: spec.head_w,
             eps: spec.layer.eps,
         };
-        Ok(Stack::new_with_embedding(
-            &ops, &layers, &embed, &head, trace,
-        )?)
+        Ok(match kv_window {
+            Some(w) => Stack::new_with_embedding_window(&ops, &layers, &embed, &head, trace, w)?,
+            None => Stack::new_with_embedding(&ops, &layers, &embed, &head, trace)?,
+        })
     } else {
-        Ok(Stack::new_prefix_with_embedding(
-            &ops,
-            &layers[..k],
-            &embed,
-            trace,
-        )?)
+        Ok(match kv_window {
+            Some(w) => {
+                Stack::new_prefix_with_embedding_window(&ops, &layers[..k], &embed, trace, w)?
+            }
+            None => Stack::new_prefix_with_embedding(&ops, &layers[..k], &embed, trace)?,
+        })
     }
 }
 
@@ -1011,6 +1025,7 @@ impl<'a> HybridEngine<'a> {
             DEFAULT_VRAM_RESERVE,
             false,
             Some(cache_bytes),
+            None,
         )
     }
 
@@ -1036,6 +1051,41 @@ impl<'a> HybridEngine<'a> {
             reserve,
             false,
             Some(cache_bytes),
+            None,
+        )
+    }
+
+    /// As [`HybridEngine::load_with`], with a KV residency window (S07-R005): the device keeps the newest `window` cells
+    /// of each device layer and the older cells in host-visible memory, so the device KV is `window` cells per layer
+    /// instead of the context length. `window` is clamped to `1..=kv_capacity`; the logits are the full cache's bit for
+    /// bit. A window and an expert cache are refused together (a staged engine has no per-token window path).
+    ///
+    /// # Errors
+    /// As [`HybridEngine::load_with`], and [`GpuError::Unsupported`] for a window with an expert cache.
+    pub fn load_with_kv_window(
+        gpu: &Gpu,
+        set: &'a GgufSet,
+        opts: EngineOptions,
+        split: Split,
+        probe: &dyn DevicePlacement,
+        reserve: u64,
+        window: usize,
+    ) -> Result<Self, EngineError> {
+        if window == 0 {
+            return Err(EngineError::Gpu(GpuError::Shape(
+                "a KV residency window of 0 cells".into(),
+            )));
+        }
+        Self::load_inner_cached(
+            gpu,
+            set,
+            opts,
+            split,
+            probe,
+            reserve,
+            false,
+            None,
+            Some(window),
         )
     }
 
@@ -1100,7 +1150,7 @@ impl<'a> HybridEngine<'a> {
         reserve: u64,
         trace: bool,
     ) -> Result<Self, EngineError> {
-        Self::load_inner_cached(gpu, set, opts, split, probe, reserve, trace, None)
+        Self::load_inner_cached(gpu, set, opts, split, probe, reserve, trace, None, None)
     }
 
     /// [`HybridEngine::load_inner`] with an expert cache on the last device layer (ADR 0018 slice 4 option 2).
@@ -1114,6 +1164,7 @@ impl<'a> HybridEngine<'a> {
         reserve: u64,
         trace: bool,
         expert_cache: Option<u64>,
+        kv_window: Option<usize>,
     ) -> Result<Self, EngineError> {
         let spec = Spec::from_set(set)?;
         spec.check_limits(opts.kv_capacity)?;
@@ -1136,9 +1187,10 @@ impl<'a> HybridEngine<'a> {
                 None if staged => {
                     let tables = expert_cache
                         .map(|bytes| vec![last_layer_residency(&spec, kv, k, bytes); k]);
-                    build_staged_device(gpu, &spec, kv, k, tables).map(DeviceStacks::Staged)
+                    build_staged_device(gpu, &spec, kv, k, tables, kv_window)
+                        .map(DeviceStacks::Staged)
                 }
-                None => build_device(gpu, &spec, kv, k, trace, expert_cache)
+                None => build_device(gpu, &spec, kv, k, trace, expert_cache, kv_window)
                     .map(|s| DeviceStacks::Single(Box::new(s))),
             };
             match built {
@@ -1986,7 +2038,7 @@ impl<'a> HybridEngine<'a> {
         tables: Vec<ExpertResidency>,
     ) -> Result<(), EngineError> {
         let history = std::mem::take(&mut self.history);
-        let stacks = build_staged_device(gpu, spec, self.kv_capacity, self.k, Some(tables))?;
+        let stacks = build_staged_device(gpu, spec, self.kv_capacity, self.k, Some(tables), None)?;
         self.device = Some(DeviceStacks::Staged(stacks));
         self.pos = 0;
         if let Some(t) = &mut self.tail {

@@ -339,8 +339,9 @@ impl MoeDev {
         shape: MoeShape,
         w: &MoeLayerWeights,
         x_in: wgpu::Buffer,
+        kv_window: Option<usize>,
     ) -> Result<Self, GpuError> {
-        Self::build(gpu, shape, w, x_in, None)
+        Self::build(gpu, shape, w, x_in, None, kv_window)
     }
 
     /// As [`MoeDev::new`], but the layer holds only the experts resident in `residency` (ADR 0018 slice 2, S08-R012):
@@ -357,8 +358,9 @@ impl MoeDev {
         x_in: wgpu::Buffer,
         residency: &ExpertResidency,
         layer: usize,
+        kv_window: Option<usize>,
     ) -> Result<Self, GpuError> {
-        Self::build(gpu, shape, w, x_in, Some((residency, layer)))
+        Self::build(gpu, shape, w, x_in, Some((residency, layer)), kv_window)
     }
 
     fn build(
@@ -367,6 +369,7 @@ impl MoeDev {
         w: &MoeLayerWeights,
         x_in: wgpu::Buffer,
         residency: Option<(&ExpertResidency, usize)>,
+        kv_window: Option<usize>,
     ) -> Result<Self, GpuError> {
         shape.validate()?;
         check_weights(&shape, w)?;
@@ -465,7 +468,7 @@ impl MoeDev {
         Ok(Self {
             shape,
             attn,
-            cache: KvCache::new(gpu, &l)?,
+            cache: KvCache::new(gpu, &l, kv_window)?,
             ffn_norm: gain(w.ffn_norm),
             router: gpu.upload(w.router),
             wgate: gpu.upload(gate),
@@ -858,7 +861,7 @@ impl MoeLayer {
     /// storage binding limit; the errors of the allocations and of wgpu's validation (S19-R036).
     pub fn new(ops: &Ops, shape: MoeShape, w: &MoeLayerWeights) -> Result<Self, GpuError> {
         ops.gpu()
-            .scoped("MoeLayer::new", || Self::build(ops, shape, w, None))
+            .scoped("MoeLayer::new", || Self::build(ops, shape, w, None, None))
     }
 
     /// As [`MoeLayer::new`], but holds only the experts of `layer` that `residency` marks resident (ADR 0018 slice 2,
@@ -877,7 +880,7 @@ impl MoeLayer {
         layer: usize,
     ) -> Result<Self, GpuError> {
         ops.gpu().scoped("MoeLayer::new_with_residency", || {
-            Self::build(ops, shape, w, Some((residency, layer)))
+            Self::build(ops, shape, w, Some((residency, layer)), None)
         })
     }
 
@@ -886,6 +889,7 @@ impl MoeLayer {
         shape: MoeShape,
         w: &MoeLayerWeights,
         residency: Option<(&ExpertResidency, usize)>,
+        kv_window: Option<usize>,
     ) -> Result<Self, GpuError> {
         let gpu = ops.gpu();
         let usage = wgpu::BufferUsages::STORAGE
@@ -893,8 +897,10 @@ impl MoeLayer {
             | wgpu::BufferUsages::COPY_DST;
         let x_in = gpu.buffer((shape.layer.n_embd * 4) as u64, usage)?;
         let dev = match residency {
-            None => MoeDev::new(gpu, shape, w, x_in)?,
-            Some((r, layer)) => MoeDev::new_with_residency(gpu, shape, w, x_in, r, layer)?,
+            None => MoeDev::new(gpu, shape, w, x_in, kv_window)?,
+            Some((r, layer)) => {
+                MoeDev::new_with_residency(gpu, shape, w, x_in, r, layer, kv_window)?
+            }
         };
         let scratch = Scratch::new(gpu, shape.scratch_dims())?;
         let mut graph = Graph::new();

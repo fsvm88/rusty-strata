@@ -406,6 +406,10 @@ impl GatedAttention {
             q: &self.q_rot,
             kc: &self.kc,
             vc: &self.vc,
+            // the gated-attention cache is full-resident: every cell takes the window branch
+            kc_hist: &self.kc,
+            vc_hist: &self.vc,
+            slots: s.max_ctx as u32,
             sc: &self.sc,
             out: &self.att,
         };

@@ -528,6 +528,23 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - Still open: S07-R005 (no memory tier) and S16-R007 (no release; formats now documented).
 - **Final gate:** `scripts/ci.sh` exit 0 (fmt, clippy, workspace tests with the adapter, GPU-feature server/CLI, spec coverage); coverage **530 defined, 518 covered** (S08 8/8, S19 107/116). The 12 uncovered ids are S07-R005 and S16-R007 (deferred with structural blockers), S09-R007 (informative) and 9 S19 scope/decision texts.
 
+## S07-R005: the device KV residency window
+- Config `device.kv_resident`, CLI `--kv-resident N`; `HybridEngine::load_with_kv_window` (dense engines). A windowed
+  `KvCache` keeps the newest N cells as a device-local ring and the older cells in a host-visible buffer; an eviction
+  kernel (`kv_evict.wgsl`) copies a cell out before its slot is reused; `attention_decode_window.wgsl` reads the ring or
+  the history in absolute-cell order (the no-window kernel is untouched, so its bits do not move).
+- `truncate_to` records a rollback and the next token rebuilds the ring from history (`KvCache::rebuild_window`);
+  `kv_host`/`kv_upload` merge/upload the ring and history; chunked prefill refuses a window (the staged path is used);
+  the recurrent engines refuse one via the policy.
+- **Evidence:** `strata-gpu/tests/kv_window.rs` (4 tests): window 4 of 16 over 12 tokens **bit-identical** (device KV
+  8192 vs 32768 bytes, host history 32768), `HybridEngine` K=1/2 bit-identical, rollback 9 -> 5 + suffix bit-identical,
+  slot round trip bit-identical; server: the windowed device text equals the full-cache engine's and the CPU engine's;
+  policy: a window on qwen4exp is refused. `scripts/ci.sh` exit 0, coverage **530/519** (S07 8/8).
+- **Honest limit:** the history is a host-visible wgpu buffer and this driver places a small one in BAR, so a VRAM
+  *saving* is not demonstrated; the device KV buffers are window-sized. A guaranteed host-RAM tier needs the per-block
+  multi-submission streaming pipeline that wgpu's `MAP_*`/`STORAGE` restriction forces (not built).
+- Remaining queue: S16-R007 (release + subset-head consumer) and the 9 S19 prose ids.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

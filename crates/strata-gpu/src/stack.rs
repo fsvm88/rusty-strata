@@ -230,8 +230,10 @@ pub struct StackTrace {
 pub struct StackMemory {
     /// Raw GGUF bytes of every layer's weights, the head, and the f32 gains.
     pub weights: u64,
-    /// KV caches of all layers (f32, full capacity).
+    /// Device KV caches of all layers (f32; the residency window when one is set, S07-R005).
     pub kv: u64,
+    /// Host-visible KV history of all layers (S07-R005; 0 without a residency window).
+    pub kv_host: u64,
     /// The shared arena (S19-R039).
     pub arena: u64,
     /// The per-layer outputs, expert ids and weights, the head's logits and the readback buffers.
@@ -316,6 +318,8 @@ pub struct Stack {
     embed: Option<EmbedDev>,
     /// The chunk (tiled prefill) graph of S19-R108, built by [`Stack::build_chunk`].
     chunk: Option<Chunk>,
+    /// A position rollback whose ring slots have not been rebuilt yet (S07-R005): `(old_pos, new_pos)`.
+    rollback: Option<(usize, usize)>,
 }
 
 impl Stack {
@@ -332,7 +336,7 @@ impl Stack {
         head: &Head,
         trace: bool,
     ) -> Result<Self, GpuError> {
-        Self::build(ops, layers, None, Some(head), trace)
+        Self::build(ops, layers, None, Some(head), trace, None)
     }
 
     /// As [`Stack::new`], with the token embedding gathered on the device (S19-R050, S19-R100): the input of each token
@@ -347,7 +351,7 @@ impl Stack {
         head: &Head,
         trace: bool,
     ) -> Result<Self, GpuError> {
-        Self::build(ops, layers, Some(embed), Some(head), trace)
+        Self::build(ops, layers, Some(embed), Some(head), trace, None)
     }
 
     /// A prefix stack (S19-R062): the first layers of a model with the token embedding gathered on the device, and no
@@ -363,7 +367,51 @@ impl Stack {
         embed: &Embedding,
         trace: bool,
     ) -> Result<Self, GpuError> {
-        Self::build(ops, layers, Some(embed), None, trace)
+        Self::build(ops, layers, Some(embed), None, trace, None)
+    }
+
+    /// A residual-input prefix stack with a KV residency window (S07-R005), for the staged expert-cache executor.
+    ///
+    /// # Errors
+    /// As [`Stack::new_host_prefix`].
+    pub fn new_host_prefix_window(
+        ops: &Ops,
+        layers: &[StackLayer],
+        trace: bool,
+        window: usize,
+    ) -> Result<Self, GpuError> {
+        Self::build(ops, layers, None, None, trace, Some(window))
+    }
+
+    /// A whole-model stack with a KV residency window (S07-R005): the device keeps the newest `window` cells of each
+    /// layer and the older cells in host-visible memory, so the device KV is `window` cells per layer instead of
+    /// `max_ctx`. Attention reads both; the logits are the full cache's bit for bit.
+    ///
+    /// # Errors
+    /// As [`Stack::new_with_embedding`].
+    pub fn new_with_embedding_window(
+        ops: &Ops,
+        layers: &[StackLayer],
+        embed: &Embedding,
+        head: &Head,
+        trace: bool,
+        window: usize,
+    ) -> Result<Self, GpuError> {
+        Self::build(ops, layers, Some(embed), Some(head), trace, Some(window))
+    }
+
+    /// A prefix stack with a KV residency window (S07-R005).
+    ///
+    /// # Errors
+    /// As [`Stack::new_prefix_with_embedding`].
+    pub fn new_prefix_with_embedding_window(
+        ops: &Ops,
+        layers: &[StackLayer],
+        embed: &Embedding,
+        trace: bool,
+        window: usize,
+    ) -> Result<Self, GpuError> {
+        Self::build(ops, layers, Some(embed), None, trace, Some(window))
     }
 
     /// A prefix stack over a host residual (ADR 0018 option (1)): no device embedding and no head, fed an activation by
@@ -377,7 +425,7 @@ impl Stack {
         layers: &[StackLayer],
         trace: bool,
     ) -> Result<Self, GpuError> {
-        Self::build(ops, layers, None, None, trace)
+        Self::build(ops, layers, None, None, trace, None)
     }
 
     /// A prefix stack over a host residual: the layers take an activation instead of a token id, and the result is the
@@ -498,6 +546,7 @@ impl Stack {
         embed: Option<&Embedding>,
         head: Option<&Head>,
         trace: bool,
+        kv_window: Option<usize>,
     ) -> Result<Self, GpuError> {
         let gpu = ops.gpu();
         gpu.scoped("Stack::new", || {
@@ -615,7 +664,7 @@ impl Stack {
                 let (dev, k) = match l {
                     StackLayer::Dense { shape, w } => {
                         shape.validate()?;
-                        (Dev::Dense(Box::new(DenseDev::new(gpu, *shape, w, cur.clone())?)), 0)
+                        (Dev::Dense(Box::new(DenseDev::new(gpu, *shape, w, cur.clone(), kv_window)?)), 0)
                     }
                     StackLayer::Moe {
                         shape,
@@ -630,8 +679,9 @@ impl Stack {
                                 cur.clone(),
                                 r,
                                 0, // the residency names one layer: this one
+                                kv_window,
                             )?),
-                            None => Box::new(MoeDev::new(gpu, *shape, w, cur.clone())?),
+                            None => Box::new(MoeDev::new(gpu, *shape, w, cur.clone(), kv_window)?),
                         };
                         (Dev::Moe(dev), shape.n_used)
                     }
@@ -794,6 +844,7 @@ impl Stack {
                 last_timed: None,
                 embed: embed_dev,
                 chunk: None,
+                rollback: None,
             })
         })
     }
@@ -862,6 +913,7 @@ impl Stack {
         StackMemory {
             weights: self.weight_bytes,
             kv: self.kv_bytes(),
+            kv_host: self.kv_host_bytes(),
             arena: self.scratch.bytes()
                 + self.chunk.as_ref().map_or(0, |c| c.arena.bytes() + c.extra),
             per_layer: per_layer_outputs
@@ -876,7 +928,14 @@ impl Stack {
     fn kv_bytes(&self) -> u64 {
         self.layers
             .iter()
-            .map(|(_, s, _)| (2 * s.max_ctx * s.n_kv_head * s.head_dim * 4) as u64)
+            .map(|(d, _, _)| d.cache().device_bytes())
+            .sum()
+    }
+
+    fn kv_host_bytes(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|(d, _, _)| d.cache().history_bytes())
             .sum()
     }
 
@@ -1108,6 +1167,13 @@ impl Stack {
                     "a traced stack has no chunk graph (its taps are one token's)".into(),
                 ));
             }
+            if self.layers.iter().any(|(d, _, _)| d.cache().windowed()) {
+                return Err(GpuError::Unsupported(
+                    "a KV residency window has no chunked prefill path (S07-R005): the window's ring slots are written \
+                     per token, so the staged one-token path is used"
+                        .into(),
+                ));
+            }
             let Some(em) = &self.embed else {
                 return Err(GpuError::Unsupported(
                     "the chunk path gathers on the device: build the stack with new_with_embedding"
@@ -1160,6 +1226,9 @@ impl Stack {
     /// The chunk capacity, when the chunk graph is built (S19-R108).
     #[must_use]
     pub fn chunk_capacity(&self) -> Option<usize> {
+        if self.layers.iter().any(|(d, _, _)| d.cache().windowed()) {
+            return None;
+        }
         self.chunk.as_ref().map(|c| c.t)
     }
 
@@ -1199,6 +1268,8 @@ impl Stack {
                 )));
             }
         }
+        // a rollback recorded since the last token rebuilds the residency window's ring before the prompt is read
+        self.apply_rollback(gpu)?;
         self.prefill_run(gpu, tokens, out)
     }
 
@@ -1278,6 +1349,7 @@ impl Stack {
             .first()
             .ok_or_else(|| GpuError::Shape("a stack needs at least one layer".into()))?;
         let (hd, rope) = (s0.head_dim, s0.rope_base);
+        let slots = self.layers.first().map_or(1, |(d, _, _)| d.cache().slots());
         let e = self.n_embd;
         let n = tokens.len();
         // the per-token uniforms, staged: the id (4 bytes), the token uniform (16) and the rope table (`hd` f32)
@@ -1291,7 +1363,11 @@ impl Stack {
         for (i, &t) in tokens.iter().enumerate() {
             let pos = (self.pos + done + i) as u32;
             id_bytes.extend(t.to_le_bytes());
-            tok_bytes.extend([pos, pos + 1, 0, 0].iter().flat_map(|w| w.to_le_bytes()));
+            tok_bytes.extend(
+                [pos, pos + 1, pos % slots as u32, 0]
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes()),
+            );
             cs_bytes.extend(f32_bytes(&rope_table(hd, pos, rope)));
         }
         gpu.write(&ids, &id_bytes);
@@ -1320,6 +1396,16 @@ impl Stack {
             }
         }
         gpu.submit(enc);
+        Ok(())
+    }
+
+    /// Rebuilds the ring slots a position rollback invalidated (S07-R005), before the next token is written.
+    fn apply_rollback(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        if let Some((old, new)) = self.rollback.take() {
+            for (d, _, _) in &self.layers {
+                d.cache().rebuild_window(gpu, old, new)?;
+            }
+        }
         Ok(())
     }
 
@@ -1354,7 +1440,9 @@ impl Stack {
                 self.pos
             )));
         }
+        let old = self.pos;
         self.pos = n;
+        self.rollback = Some((old, n));
         Ok(())
     }
 
@@ -1370,7 +1458,9 @@ impl Stack {
                 "set_position({n}) is past the cache capacity of {max}"
             )));
         }
+        let old = self.pos;
         self.pos = n;
+        self.rollback = Some((old, n));
         Ok(())
     }
 
@@ -1391,7 +1481,8 @@ impl Stack {
             .layers
             .get(layer)
             .ok_or_else(|| GpuError::Shape(format!("layer {layer} of {}", self.layers.len())))?;
-        let n = cells * s.n_kv_head * s.head_dim;
+        let row = s.n_kv_head * s.head_dim;
+        let n = cells * row;
         if k.len() != n || v.len() != n {
             return Err(GpuError::Shape(format!(
                 "kv_upload has {}/{} values, want {n}",
@@ -1399,11 +1490,34 @@ impl Stack {
                 v.len()
             )));
         }
-        if n > 0 {
-            let c = dev.cache();
+        if n == 0 {
+            return Ok(());
+        }
+        let c = dev.cache();
+        if !c.windowed() {
             gpu.write(&c.kc, &f32_bytes(k));
             gpu.write(&c.vc, &f32_bytes(v));
+            return Ok(());
         }
+        // the history takes every cell at its absolute index (only the cells below the window start are ever read); the
+        // window takes a ring of the last `slots` cells, slot `cell % slots`
+        let (hk, hv) = (
+            c.history_k().expect("windowed has a K history"),
+            c.history_v().expect("windowed has a V history"),
+        );
+        gpu.write(hk, &f32_bytes(k));
+        gpu.write(hv, &f32_bytes(v));
+        let ws = cells.saturating_sub(c.slots());
+        let slots = c.slots();
+        let mut kb = vec![0f32; slots * row];
+        let mut vb = vec![0f32; slots * row];
+        for cell in ws..cells {
+            let slot = cell % slots;
+            kb[slot * row..(slot + 1) * row].copy_from_slice(&k[cell * row..(cell + 1) * row]);
+            vb[slot * row..(slot + 1) * row].copy_from_slice(&v[cell * row..(cell + 1) * row]);
+        }
+        gpu.write(&c.kc, &f32_bytes(&kb));
+        gpu.write(&c.vc, &f32_bytes(&vb));
         Ok(())
     }
 
@@ -1429,12 +1543,20 @@ impl Stack {
     /// One submission of the token at `self.pos` (the rope table and the token uniform are written first), then the
     /// readback words of the stack. Advances the position.
     fn run_words(&mut self, gpu: &Gpu) -> Result<Vec<u32>, GpuError> {
+        self.apply_rollback(gpu)?;
         let (_, s0, _) = self
             .layers
             .first()
             .ok_or_else(|| GpuError::Shape("a stack needs at least one layer".into()))?;
         let (hd, rope) = (s0.head_dim, s0.rope_base);
-        write_token(gpu, &self.scratch, self.pos, hd, rope);
+        write_token(
+            gpu,
+            &self.scratch,
+            self.pos,
+            hd,
+            rope,
+            self.layers.first().map_or(1, |(d, _, _)| d.cache().slots()),
+        );
         self.graph.execute_copies(gpu, &self.tail)?;
         let raw = gpu.map_read(&self.staging, self.out_bytes)?;
         let words: Vec<u32> = raw
@@ -1638,8 +1760,33 @@ impl Stack {
             .layers
             .get(layer)
             .ok_or_else(|| GpuError::Shape(format!("layer {layer} of {}", self.layers.len())))?;
-        let n = cells * s.n_kv_head * s.head_dim;
+        let row = s.n_kv_head * s.head_dim;
         let c = dev.cache();
-        Ok((gpu.download_f32(&c.kc, n)?, gpu.download_f32(&c.vc, n)?))
+        if !c.windowed() {
+            let n = cells * row;
+            return Ok((gpu.download_f32(&c.kc, n)?, gpu.download_f32(&c.vc, n)?));
+        }
+        // cells below the window start are in the host history at their absolute index; the rest are in the ring
+        let ws = cells.saturating_sub(c.slots());
+        let slots = c.slots();
+        let hist = ws * row;
+        let mut kk = if hist > 0 {
+            gpu.download_f32(c.history_k().expect("windowed has a K history"), hist)?
+        } else {
+            Vec::new()
+        };
+        let mut vv = if hist > 0 {
+            gpu.download_f32(c.history_v().expect("windowed has a V history"), hist)?
+        } else {
+            Vec::new()
+        };
+        let ring_k = gpu.download_f32(&c.kc, slots * row)?;
+        let ring_v = gpu.download_f32(&c.vc, slots * row)?;
+        for cell in ws..cells {
+            let slot = cell % slots;
+            kk.extend_from_slice(&ring_k[slot * row..(slot + 1) * row]);
+            vv.extend_from_slice(&ring_v[slot * row..(slot + 1) * row]);
+        }
+        Ok((kk, vv))
     }
 }

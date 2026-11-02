@@ -151,6 +151,7 @@ fn device(
 
             expert_cache_bytes: None,
             mtp_path: None,
+            kv_resident: None,
         },
         &[],
     )
@@ -175,6 +176,7 @@ fn device_draft(
             spec_draft,
             expert_cache_bytes: None,
             mtp_path: None,
+            kv_resident: None,
         },
         &[],
     )
@@ -943,6 +945,7 @@ fn gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits() {
 
             expert_cache_bytes: None,
             mtp_path: None,
+            kv_resident: None,
         },
         &[],
     ) {
@@ -968,6 +971,7 @@ fn gpu_refuses_an_over_budget_model_and_auto_refuses_when_no_layer_fits() {
 
             expert_cache_bytes: None,
             mtp_path: None,
+            kv_resident: None,
         },
         &[],
     ) {
@@ -1000,6 +1004,7 @@ fn auto_chooses_the_device_engine_for_a_model_that_fits() {
         rope_scaling: false,
         gumbel: false,
         expert_cache_mib: None,
+        kv_resident: None,
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {
@@ -1085,6 +1090,7 @@ fn auto_chooses_the_device_engine_for_a_qwen4exp_file_that_fits() {
         rope_scaling: false,
         gumbel: false,
         expert_cache_mib: None,
+        kv_resident: None,
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {
@@ -1170,6 +1176,7 @@ fn auto_chooses_the_device_engine_for_a_qwen35moe_file_that_fits() {
         rope_scaling: false,
         gumbel: false,
         expert_cache_mib: None,
+        kv_resident: None,
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {
@@ -1279,4 +1286,43 @@ fn mtp_drafts_on_a_qwen4exp_device_engine_do_not_change_the_text() {
         "MTP on the device: proposed {}, accepted {}, text equal (CPU proposed {})",
         st.draft_proposed, st.draft_accepted, st_cpu.draft_proposed
     );
+}
+
+// covers S07-R005
+/// A KV residency window (S07-R005) on a synthetic qwen3moe device engine: the text is the same as the full-cache
+/// device engine's and the CPU engine's, with only the newest cells on the card.
+#[test]
+fn a_kv_residency_window_does_not_change_the_device_text() {
+    if !device_or_skip("a_kv_residency_window_does_not_change_the_device_text") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let prompt: Vec<u32> = (1..=12).collect();
+    let cpu = CpuEngine::open_lazy(&path, "m", 256).unwrap();
+    let (want, _) = generate(&cpu, &request(prompt.clone(), 8, 0.0, 1));
+    assert_eq!(want.len(), 8, "the fixture must produce a full reply");
+    let plain = device(&path, 256, Split::Layers(1), 0).unwrap();
+    let (off, _) = generate(&plain, &request(prompt.clone(), 8, 0.0, 1));
+    let windowed = GpuBackedEngine::open(
+        &path,
+        "m",
+        256,
+        GpuOptions {
+            split: Split::Layers(1),
+            reserve_bytes: 0,
+            cap_bytes: None,
+            gumbel: false,
+            spec_draft: 0,
+            expert_cache_bytes: None,
+            mtp_path: None,
+            kv_resident: Some(4),
+        },
+        &[],
+    )
+    .unwrap();
+    let (on, _) = generate(&windowed, &request(prompt, 8, 0.0, 1));
+    assert_eq!(on, off, "the window must not change the device text");
+    assert_eq!(on, want, "the windowed device text equals the CPU engine's");
+    println!("kv window 4 of 256: device text equal to the full cache and to the CPU engine");
 }

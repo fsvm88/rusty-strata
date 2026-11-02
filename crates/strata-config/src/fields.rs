@@ -172,6 +172,7 @@ pub(crate) static FIELDS: &[Field] = &[
     f("device.vram_reserve_mib", Kind::Int(0, Some(1 << 20))),
     f("device.vram_budget_mib", Kind::Int(1, Some(1 << 20))),
     f("device.expert_cache_mib", Kind::Int(1, Some(1 << 20))),
+    f("device.kv_resident", Kind::Int(1, Some(1 << 20))),
     f("mcp.timeout_s", Kind::Num(0.0, None, true)),
     f("mcp.start_timeout_s", Kind::Num(0.0, None, true)),
     f("mcp.max_result_chars", Kind::Int(1, None)),

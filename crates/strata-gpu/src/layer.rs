@@ -218,8 +218,16 @@ pub struct LayerTrace {
 }
 
 /// Writes the per-token inputs of the arena for position `pos`: the rope table and the token uniform `{pos, n_cells}`.
-pub(crate) fn write_token(gpu: &Gpu, sc: &Scratch, pos: usize, hd: usize, rope_base: f32) {
+pub(crate) fn write_token(
+    gpu: &Gpu,
+    sc: &Scratch,
+    pos: usize,
+    hd: usize,
+    rope_base: f32,
+    slots: usize,
+) {
     let p = pos as u32;
+    let _ = slots;
     gpu.write(
         &sc.tok,
         &[p, p + 1, 0, 0]
@@ -254,7 +262,7 @@ pub(crate) fn run_token(
     let e = s.n_embd;
     gpu.check()?;
     gpu.write(io.x_in, &f32_bytes(x));
-    write_token(gpu, sc, pos, s.head_dim, s.rope_base);
+    write_token(gpu, sc, pos, s.head_dim, s.rope_base, s.max_ctx);
     graph.execute(gpu, Some((io.x_out, io.staging, (e * 4) as u64)))?;
     gpu.map_read_f32(io.staging, e)
 }
@@ -287,6 +295,7 @@ impl DenseDev {
         shape: LayerShape,
         w: &LayerWeights,
         x_in: wgpu::Buffer,
+        kv_window: Option<usize>,
     ) -> Result<Self, GpuError> {
         shape.validate()?;
         let (e, hd, nh, nkv, f) = (
@@ -342,7 +351,7 @@ impl DenseDev {
         Ok(Self {
             shape,
             attn,
-            cache: KvCache::new(gpu, &shape)?,
+            cache: KvCache::new(gpu, &shape, kv_window)?,
             ffn_norm: gain(w.ffn_norm),
             wgate: gpu.upload(w.gate),
             wup: gpu.upload(w.up),
@@ -474,7 +483,7 @@ impl DenseLayer {
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST;
             let x_in = gpu.buffer((shape.n_embd * 4) as u64, usage)?;
-            let dev = DenseDev::new(gpu, shape, w, x_in)?;
+            let dev = DenseDev::new(gpu, shape, w, x_in, None)?;
             let scratch = Scratch::new(gpu, shape.scratch_dims())?;
             let mut graph = Graph::new();
             dev.push(ops, &mut graph, &scratch);

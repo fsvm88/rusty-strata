@@ -46,6 +46,9 @@ pub struct GpuOptions {
     /// The MTP draft file (`--mtp`); `None` means the model file itself when it carries `mtp.*` tensors (S17-R006).
     /// Only `qwen4exp` has a draft head; the device runs the head on the CPU against the same weights (S19-R116).
     pub mtp_path: Option<std::path::PathBuf>,
+    /// The KV residency window in cells (`--kv-resident`, S07-R005): the device keeps only the newest `window` cells of
+    /// each layer and the older cells in host-visible memory. `None` is the full cache.
+    pub kv_resident: Option<usize>,
 }
 
 /// A model on the device behind the server's `Engine` trait (S19-R072).
@@ -217,6 +220,13 @@ impl GpuBackedEngine {
         options: GpuOptions,
         before_load: &[String],
     ) -> Result<Self, Refusal> {
+        if options.kv_resident.is_some() && options.expert_cache_bytes.is_some() {
+            return Err(Refusal::Option(
+                "a KV residency window and an expert cache together (the staged expert-cache executor has no per-token \
+                 window path, S07-R005)"
+                    .into(),
+            ));
+        }
         if !before_load.is_empty() {
             let out =
                 crate::hook::run(before_load, Duration::from_secs(120)).map_err(Refusal::Failed)?;
@@ -383,11 +393,16 @@ impl GpuBackedEngine {
             Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral => {
                 // ADR 0018 slice 4: with `device.expert_cache_mib`, the last device layer keeps only its hottest experts
                 // and the host completes the rest (correctness path, readbacks per token)
-                let mut d = match self.options.expert_cache_bytes {
-                    Some(cache) => HybridEngine::load_with_cached(
+                let mut d = match (self.options.expert_cache_bytes, self.options.kv_resident) {
+                    (Some(cache), _) => HybridEngine::load_with_cached(
                         gpu, self.set, opts, split, gpu, reserve, cache,
                     ),
-                    None => HybridEngine::load_with(gpu, self.set, opts, split, gpu, reserve),
+                    (None, Some(window)) => HybridEngine::load_with_kv_window(
+                        gpu, self.set, opts, split, gpu, reserve, window,
+                    ),
+                    (None, None) => {
+                        HybridEngine::load_with(gpu, self.set, opts, split, gpu, reserve)
+                    }
                 }
                 .map_err(refusal)?;
                 // the tiled prefill (S19-R108): full chunks read every weight block once; on failure the S19-R106

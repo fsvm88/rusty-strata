@@ -249,6 +249,14 @@ pub struct Ops<'g> {
     rope_t: wgpu::ComputePipeline,
     attention_t: wgpu::ComputePipeline,
     attention_qsa: wgpu::ComputePipeline,
+    /// The residency window's eviction copy (S07-R005).
+    kv_evict: wgpu::ComputePipeline,
+    /// Attention over a residency-windowed cache (S07-R005).
+    attention_window: wgpu::ComputePipeline,
+    /// Rope into the window's ring slot.
+    rope_window: wgpu::ComputePipeline,
+    /// The V append into the window's ring slot.
+    copy_pos_window: wgpu::ComputePipeline,
     copy_pos_t: wgpu::ComputePipeline,
     argmax: wgpu::ComputePipeline,
 }
@@ -262,6 +270,13 @@ pub struct AttnBuffers<'a> {
     pub kc: &'a wgpu::Buffer,
     /// Values `[max_ctx][n_kv][head_dim]`.
     pub vc: &'a wgpu::Buffer,
+    /// The host-visible KV history of a residency window (S07-R005): cells older than the window. Without a window the
+    /// caller repeats `kc`/`vc`.
+    pub kc_hist: &'a wgpu::Buffer,
+    /// The host-visible V history.
+    pub vc_hist: &'a wgpu::Buffer,
+    /// The window size in cells (`max_ctx` without a window).
+    pub slots: u32,
     /// Score scratch `[n_head][max_ctx]`.
     pub sc: &'a wgpu::Buffer,
     /// Output `[n_head][head_dim]`.
@@ -396,6 +411,30 @@ impl<'g> Ops<'g> {
                 gpu,
                 "attention_decode_qsa",
                 include_str!("shaders/attention_decode_qsa.wgsl"),
+                "main",
+            ),
+            rope_window: pipeline(
+                gpu,
+                "rope_neox_window",
+                include_str!("shaders/rope_neox_window.wgsl"),
+                "main",
+            ),
+            copy_pos_window: pipeline(
+                gpu,
+                "kv_copy_pos_window",
+                include_str!("shaders/kv_copy_pos_window.wgsl"),
+                "main",
+            ),
+            attention_window: pipeline(
+                gpu,
+                "attention_decode_window",
+                include_str!("shaders/attention_decode_window.wgsl"),
+                "main",
+            ),
+            kv_evict: pipeline(
+                gpu,
+                "kv_evict",
+                include_str!("shaders/kv_evict.wgsl"),
                 "main",
             ),
             copy_pos_t: pipeline(
@@ -1069,6 +1108,57 @@ impl<'g> Ops<'g> {
         )
     }
 
+    /// As [`Ops::rope_style`], into a residency window's ring slot `tok.pos % slots` (S07-R005).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_style_window(
+        &self,
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+        cs: &wgpu::Buffer,
+        tok: &wgpu::Buffer,
+        dims: [u32; 3],
+        style: RopeStyle,
+        slots: u32,
+    ) -> Step {
+        let [rows, hd, stride] = dims;
+        let p = self.gpu.uniform(&[
+            rows,
+            hd,
+            stride,
+            u32::from(style == RopeStyle::Norm),
+            slots,
+            0,
+            0,
+            0,
+        ]);
+        Step::new(
+            self.gpu,
+            &self.rope_window,
+            &[(0, src), (1, cs), (2, dst), (3, &p), (4, tok)],
+            groups_1d(rows * hd / 2, 64),
+        )
+    }
+
+    /// As [`Ops::copy_pos`], into a residency window's ring slot `tok.pos % slots` (S07-R005).
+    #[must_use]
+    pub fn copy_pos_window(
+        &self,
+        a: &wgpu::Buffer,
+        o: &wgpu::Buffer,
+        tok: &wgpu::Buffer,
+        n: u32,
+        slots: u32,
+    ) -> Step {
+        let p = self.gpu.uniform(&[n, slots, 0, 0]);
+        Step::new(
+            self.gpu,
+            &self.copy_pos_window,
+            &[(0, a), (2, o), (3, &p), (4, tok)],
+            groups_1d(n, 64),
+        )
+    }
+
     /// Single-token GQA attention over the device cache, cells `0..tok.n_cells` (spec S19-R007).
     #[must_use]
     pub fn attention(&self, bufs: &AttnBuffers, tok: &wgpu::Buffer, dims: AttnDims) -> Step {
@@ -1079,10 +1169,30 @@ impl<'g> Ops<'g> {
             dims.hd,
             dims.max_ctx,
             scale.to_bits(),
-            0,
+            bufs.slots,
             0,
             0,
         ]);
+        if bufs.slots < dims.max_ctx {
+            // the windowed kernel reads the resident ring and the host history; the full-resident path below keeps its
+            // own shader unchanged, so its bits do not move (S07-R005)
+            return Step::new(
+                self.gpu,
+                &self.attention_window,
+                &[
+                    (0, bufs.q),
+                    (1, bufs.kc),
+                    (2, bufs.vc),
+                    (3, bufs.sc),
+                    (4, bufs.out),
+                    (5, &p),
+                    (6, tok),
+                    (7, bufs.kc_hist),
+                    (8, bufs.vc_hist),
+                ],
+                [dims.n_head, 1, 1],
+            );
+        }
         Step::new(
             self.gpu,
             &self.attention,
@@ -1096,6 +1206,28 @@ impl<'g> Ops<'g> {
                 (6, tok),
             ],
             [dims.n_head, 1, 1],
+        )
+    }
+
+    /// The residency window's eviction copy (S07-R005): if `tok.pos >= slots`, copies the cell leaving the window
+    /// (`pos - slots`, living in slot `pos % slots`) from the device-local window to the host-visible history at its
+    /// absolute index. One dispatch per K or V, grid `1D(row)`, `row = n_kv * head_dim`. Recorded before the token's own
+    /// K/V writes.
+    #[must_use]
+    pub fn kv_evict(
+        &self,
+        window: &wgpu::Buffer,
+        history: &wgpu::Buffer,
+        tok: &wgpu::Buffer,
+        row: u32,
+        slots: u32,
+    ) -> Step {
+        let p = self.gpu.uniform(&[row, slots, 0, 0]);
+        Step::new(
+            self.gpu,
+            &self.kv_evict,
+            &[(0, window), (1, history), (2, &p), (3, tok)],
+            groups_1d(row, 64),
         )
     }
 
@@ -2267,11 +2399,14 @@ impl<'g> Ops<'g> {
         let out = self.buf_zero(u64::from(dims.n_head) * u64::from(dims.hd) * 4);
         let tok = self
             .gpu
-            .uniform(&[n_cells as u32 - 1, n_cells as u32, 0, 0]);
+            .uniform(&[n_cells as u32 - 1, n_cells as u32, n_cells as u32 - 1, 0]);
         let bufs = AttnBuffers {
             q: &qb,
             kc: &kb,
             vc: &vb,
+            kc_hist: &kb,
+            vc_hist: &vb,
+            slots: dims.max_ctx,
             sc: &sc,
             out: &out,
         };
