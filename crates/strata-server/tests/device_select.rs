@@ -67,13 +67,26 @@ fn reason(c: Result<Choice, Refusal>) -> Refusal {
 
 // covers S19-R068
 #[test]
-fn device_kind_has_three_spellings_cpu_is_the_default() {
+fn device_kind_has_four_spellings_cpu_is_the_default() {
     assert_eq!(DeviceKind::default(), DeviceKind::Cpu);
     assert_eq!(DeviceKind::parse("cpu"), Ok(DeviceKind::Cpu));
     assert_eq!(DeviceKind::parse(" gpu "), Ok(DeviceKind::Gpu));
     assert_eq!(DeviceKind::parse("auto"), Ok(DeviceKind::Auto));
-    let e = DeviceKind::parse("hip").unwrap_err();
-    assert!(e.contains("cpu, gpu or auto"), "{e}");
+    assert_eq!(DeviceKind::parse("hip"), Ok(DeviceKind::Hip));
+    let e = DeviceKind::parse("rocm").unwrap_err();
+    assert!(e.contains("cpu, gpu, auto or hip"), "{e}");
+}
+
+// covers S11-R013
+#[cfg(not(feature = "hip"))]
+#[test]
+fn hip_without_the_feature_refuses_by_name() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen3moe");
+    let hook: Vec<String> = Vec::new();
+    let r = reason(choose(&request(DeviceKind::Hip, &p, &hook), Probe::Real));
+    assert!(matches!(r, Refusal::NotBuiltHip), "{r:?}");
+    assert!(r.to_string().contains("--features hip"), "{r}");
 }
 
 // covers S19-R068

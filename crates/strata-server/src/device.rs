@@ -22,10 +22,12 @@ pub enum DeviceKind {
     Gpu,
     /// The device engine when it can run the model, else the CPU engine and the reason (S19-R069).
     Auto,
+    /// The HIP (ROCm) engine (spec S11-R013): a whole `qwen3moe` model on an AMD GPU.
+    Hip,
 }
 
 impl DeviceKind {
-    /// Parses `cpu`, `gpu` or `auto`.
+    /// Parses `cpu`, `gpu`, `auto` or `hip`.
     ///
     /// # Errors
     /// A message naming the valid spellings.
@@ -34,7 +36,10 @@ impl DeviceKind {
             "cpu" => Ok(Self::Cpu),
             "gpu" => Ok(Self::Gpu),
             "auto" => Ok(Self::Auto),
-            other => Err(format!("unknown device {other:?}: choose cpu, gpu or auto")),
+            "hip" => Ok(Self::Hip),
+            other => Err(format!(
+                "unknown device {other:?}: choose cpu, gpu, auto or hip"
+            )),
         }
     }
 
@@ -45,6 +50,7 @@ impl DeviceKind {
             Self::Cpu => "cpu",
             Self::Gpu => "gpu",
             Self::Auto => "auto",
+            Self::Hip => "hip",
         }
     }
 }
@@ -69,6 +75,12 @@ pub enum Refusal {
     /// This binary was built without the `gpu` feature (S19-R069).
     #[error("this build has no GPU support (rebuild strata-cli with --features gpu)")]
     NotBuilt,
+    /// This binary was built without the `hip` feature.
+    #[error("this build has no HIP support (rebuild strata-cli with --features hip)")]
+    NotBuiltHip,
+    /// No AMD GPU visible to the ROCm runtime.
+    #[error("no AMD GPU visible to the ROCm runtime")]
+    NoHipDevice,
     /// No wgpu adapter on this machine (S19-R069).
     #[error("no GPU adapter on this machine")]
     NoAdapter,
@@ -180,6 +192,12 @@ pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> 
     if req.kind == DeviceKind::Cpu {
         return Ok(Choice::Cpu { reason: None });
     }
+    if req.kind == DeviceKind::Hip {
+        return match hip_attempt(req) {
+            Ok((engine, summary)) => Ok(Choice::Device { engine, summary }),
+            Err(reason) => Err(reason),
+        };
+    }
     match attempt(req, probe) {
         Ok((engine, summary)) => Ok(Choice::Device { engine, summary }),
         Err(reason) if req.kind == DeviceKind::Auto => Ok(Choice::Cpu {
@@ -266,6 +284,59 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
         let summary = engine.describe();
         Ok((Arc::new(engine), summary))
     }
+}
+
+/// The HIP choice: its own checks, because the wgpu options (split, expert cache, speculation) do not apply.
+#[cfg(not(feature = "hip"))]
+fn hip_attempt(_req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Refusal> {
+    Err(Refusal::NotBuiltHip)
+}
+
+/// The HIP choice: its own checks, because the wgpu options (split, expert cache, speculation) do not apply.
+#[cfg(feature = "hip")]
+fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Refusal> {
+    if req.kv != KvFormat::F32 {
+        return Err(Refusal::Option(format!(
+            "a KV format other than f32 ({:?}) on the HIP engine",
+            req.kv
+        )));
+    }
+    if req.rope_scaling {
+        return Err(Refusal::RopeScaling);
+    }
+    for (set, what) in [
+        (req.lookup_draft > 0, "speculative decoding"),
+        (req.mtp_path.is_some(), "MTP drafting"),
+        (req.expert_cache_mib.is_some(), "an expert cache"),
+        (req.kv_resident.is_some(), "a KV residency window"),
+        (req.mtp_draft_vocab.is_some(), "an MTP draft-vocab subset"),
+        (req.spec_adaptive, "the adaptive draft length"),
+    ] {
+        if set {
+            return Err(Refusal::Option(format!(
+                "{what} is not on the HIP engine (first slice, S11-R013)"
+            )));
+        }
+    }
+    let arch = architecture(req.path)?;
+    if arch != Arch::Qwen3Moe {
+        return Err(Refusal::Architecture(format!(
+            "{} has no HIP path yet (qwen3moe only)",
+            arch.name()
+        )));
+    }
+    let engine = crate::hip::HipEngine::open(req.path, req.name, req.context).map_err(|e| {
+        use crate::hip::HipLoadError;
+        match e {
+            HipLoadError::NotBuilt => Refusal::NotBuiltHip,
+            HipLoadError::NoDevice => Refusal::NoHipDevice,
+            HipLoadError::Architecture(m) => Refusal::Architecture(m),
+            HipLoadError::Unsupported(m) => Refusal::Unsupported(m),
+            HipLoadError::Failed(m) => Refusal::Failed(m),
+        }
+    })?;
+    let summary = engine.describe();
+    Ok((Arc::new(engine), summary))
 }
 
 /// The architecture of the file, or the refusal that says why there is none (S19-R070). Reads only the header.

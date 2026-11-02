@@ -1,0 +1,1077 @@
+//! Optional HIP (ROCm) backend (spec S11-R013, ADR 0009).
+//!
+//! This crate is the AMD/HIP counterpart of [`strata-gpu`]'s WGSL path: a safe wrapper over the HIP runtime, the
+//! vendored quantised matvec kernels of the upstream Strata checkout (MIT; see `hip/README.md`), and our own kernels
+//! for the model graph. The first milestone runs a whole `qwen3moe` forward with the CPU reference's arithmetic
+//! orders, so its logits can be compared strictly against `strata_engine::qwen3moe`.
+//!
+//! Without ROCm's `hipcc` the build script compiles a stub (`hip/stub.c`): the API exists and returns
+//! [`HipError::Missing`], so the workspace builds on machines without a ROCm toolchain.
+
+#![allow(unsafe_code)] // the safe layer wraps the HIP runtime directly; every block carries a SAFETY comment
+
+mod ffi;
+
+pub mod qwen3moe;
+
+use std::ffi::CStr;
+use std::fmt;
+use std::os::raw::c_char;
+
+use strata_gguf::GgmlType;
+
+/// The code the stub returns when the HIP backend is not built.
+const MISSING: i32 = 1000;
+
+/// Errors of the HIP backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HipError {
+    /// The crate was built without ROCm's `hipcc` (or no AMD GPU is visible).
+    Missing,
+    /// A HIP runtime call failed.
+    Hip {
+        /// The operation that failed.
+        op: &'static str,
+        /// The HIP error code.
+        code: i32,
+        /// `hipGetErrorString`'s text.
+        message: String,
+    },
+    /// The model or kernel asked for a weight kind this milestone does not run.
+    Unsupported(String),
+    /// A buffer, shape or argument does not fit.
+    Invalid(String),
+}
+
+impl fmt::Display for HipError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => write!(
+                f,
+                "the HIP backend was not built (ROCm hipcc not found or no AMD GPU visible)"
+            ),
+            Self::Hip { op, code, message } => write!(f, "HIP {op} failed ({code}): {message}"),
+            Self::Unsupported(what) => write!(f, "HIP backend: {what}"),
+            Self::Invalid(what) => write!(f, "HIP backend: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for HipError {}
+
+/// The selected device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// `hipDeviceProp_t::name` (for example "AMD Radeon RX 9070 XT").
+    pub name: String,
+    /// Total device memory in bytes.
+    pub total_bytes: usize,
+    /// Free device memory in bytes at open time.
+    pub free_bytes: usize,
+}
+
+/// Checks a HIP result, mapping the stub's code to [`HipError::Missing`].
+fn check(op: &'static str, code: i32) -> Result<(), HipError> {
+    if code == 0 {
+        return Ok(());
+    }
+    if code == MISSING {
+        return Err(HipError::Missing);
+    }
+    Err(HipError::Hip {
+        op,
+        code,
+        message: error_string(code),
+    })
+}
+
+fn error_string(code: i32) -> String {
+    // SAFETY: the C wrapper returns a NUL-terminated static string for any code.
+    let p = unsafe { ffi::strata_hip_error_string(code) };
+    if p.is_null() {
+        return format!("error {code}");
+    }
+    // SAFETY: non-null and NUL-terminated per the C ABI above.
+    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+}
+
+/// The HIP runtime and one stream. Buffers and kernel calls borrow it.
+pub struct Hip {
+    stream: ffi::HipStream,
+    info: DeviceInfo,
+}
+
+impl fmt::Debug for Hip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hip").field("info", &self.info).finish()
+    }
+}
+
+impl Hip {
+    /// Whether an AMD GPU and the built kernels are available.
+    #[must_use]
+    pub fn is_available() -> bool {
+        // SAFETY: a plain device-count query.
+        unsafe { ffi::strata_hip_device_count() > 0 }
+    }
+
+    /// Opens device 0 and creates a stream.
+    ///
+    /// # Errors
+    /// [`HipError::Missing`] without a ROCm build/GPU; [`HipError::Hip`] when the runtime fails.
+    pub fn open() -> Result<Self, HipError> {
+        // SAFETY: queried before any other call; the count bounds device 0.
+        if unsafe { ffi::strata_hip_device_count() } <= 0 {
+            return Err(HipError::Missing);
+        }
+        let mut name = [0 as c_char; 256];
+        let (mut total, mut free_bytes) = (0usize, 0usize);
+        // SAFETY: the buffer is 256 bytes and the out-pointers are valid.
+        check("device info", unsafe {
+            ffi::strata_hip_device_info(0, name.as_mut_ptr(), 256, &mut total, &mut free_bytes)
+        })?;
+        // SAFETY: a valid NUL-terminated buffer written by the call above.
+        let name = unsafe { CStr::from_ptr(name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let mut stream = std::ptr::null_mut();
+        // SAFETY: `stream` is a valid out-pointer.
+        check("stream create", unsafe {
+            ffi::strata_hip_stream_create(&mut stream)
+        })?;
+        Ok(Self {
+            stream,
+            info: DeviceInfo {
+                name,
+                total_bytes: total,
+                free_bytes,
+            },
+        })
+    }
+
+    /// The selected device.
+    #[must_use]
+    pub fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    /// Waits for every enqueued call.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the stream reports an error.
+    pub fn sync(&self) -> Result<(), HipError> {
+        // SAFETY: the stream is owned by `self` and valid until drop.
+        check("stream sync", unsafe {
+            ffi::strata_hip_stream_sync(self.stream)
+        })
+    }
+
+    /// Allocates device memory.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the allocation fails (typically out of memory).
+    pub fn alloc(&self, bytes: usize) -> Result<Buffer, HipError> {
+        let mut p = std::ptr::null_mut();
+        // SAFETY: `p` is a valid out-pointer.
+        check("malloc", unsafe { ffi::strata_hip_malloc(&mut p, bytes) })?;
+        Ok(Buffer { ptr: p, bytes })
+    }
+
+    /// Allocates and uploads `data`.
+    ///
+    /// # Errors
+    /// As [`Self::alloc`] or [`Self::upload`].
+    pub fn buffer(&self, data: &[u8]) -> Result<Buffer, HipError> {
+        let b = self.alloc(data.len())?;
+        self.upload(&b, data)?;
+        Ok(b)
+    }
+
+    /// Uploads bytes to the start of `dst`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `data` does not fit; [`HipError::Hip`] on a runtime failure.
+    pub fn upload(&self, dst: &Buffer, data: &[u8]) -> Result<(), HipError> {
+        if data.len() > dst.bytes {
+            return Err(HipError::Invalid(format!(
+                "upload {} bytes into a {}-byte buffer",
+                data.len(),
+                dst.bytes
+            )));
+        }
+        // SAFETY: the destination is at least `data.len()` bytes and both pointers are valid for the copy.
+        check("memcpy h2d", unsafe {
+            ffi::strata_hip_memcpy_h2d(dst.ptr, data.as_ptr().cast(), data.len(), self.stream)
+        })
+    }
+
+    /// Uploads `data` to `dst` at a byte offset.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the range does not fit.
+    pub fn upload_at(&self, dst: &Buffer, offset: usize, data: &[u8]) -> Result<(), HipError> {
+        if offset + data.len() > dst.bytes {
+            return Err(HipError::Invalid(format!(
+                "upload {} bytes at {offset} into a {}-byte buffer",
+                data.len(),
+                dst.bytes
+            )));
+        }
+        // SAFETY: the checked range is inside the allocation.
+        check("memcpy h2d", unsafe {
+            ffi::strata_hip_memcpy_h2d(
+                dst.ptr.cast::<u8>().add(offset).cast(),
+                data.as_ptr().cast(),
+                data.len(),
+                self.stream,
+            )
+        })
+    }
+
+    /// Downloads `len` bytes from the start of `src` (and waits).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the range does not fit; [`HipError::Hip`] on a runtime failure.
+    pub fn download(&self, src: &Buffer, len: usize) -> Result<Vec<u8>, HipError> {
+        if len > src.bytes {
+            return Err(HipError::Invalid(format!(
+                "download {len} bytes from a {}-byte buffer",
+                src.bytes
+            )));
+        }
+        let mut out = vec![0u8; len];
+        // SAFETY: the source range is inside the allocation and the destination holds `len` bytes.
+        check("memcpy d2h", unsafe {
+            ffi::strata_hip_memcpy_d2h(out.as_mut_ptr().cast(), src.ptr, len, self.stream)
+        })?;
+        self.sync()?;
+        Ok(out)
+    }
+
+    /// Downloads `n` f32 values (and waits).
+    ///
+    /// # Errors
+    /// As [`Self::download`].
+    pub fn download_f32(&self, src: &Buffer, n: usize) -> Result<Vec<f32>, HipError> {
+        let bytes = self.download(src, n * 4)?;
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect())
+    }
+
+    /// Downloads `n` i32 values (and waits).
+    ///
+    /// # Errors
+    /// As [`Self::download`].
+    pub fn download_i32(&self, src: &Buffer, n: usize) -> Result<Vec<i32>, HipError> {
+        let bytes = self.download(src, n * 4)?;
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect())
+    }
+
+    /// Runs the vendored native matvec for a quantised weight kind (`ncols` 1..8), quantising `x` into `scratch`.
+    ///
+    /// # Errors
+    /// [`HipError::Unsupported`] for a kind without a kernel; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mmvq_f32(
+        &self,
+        kind: GgmlType,
+        weights: &Buffer,
+        x: &Buffer,
+        scratch: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+        ncols: usize,
+    ) -> Result<(), HipError> {
+        let ty = i32::try_from(kind.id()).map_err(|_| HipError::Unsupported("type id".into()))?;
+        if !(1..=8).contains(&ncols) {
+            return Err(HipError::Invalid(format!("ncols {ncols} outside 1..=8")));
+        }
+        // SAFETY: every buffer is owned and at least the size its shape implies (the caller checks the model's).
+        check("native mmvq", unsafe {
+            ffi::strata_hip_mmvq_f32(
+                ty,
+                weights.ptr,
+                x.ptr.cast(),
+                scratch.ptr,
+                y.ptr.cast(),
+                i32::try_from(n_in).map_err(|_| HipError::Invalid("n_in".into()))?,
+                i32::try_from(n_out).map_err(|_| HipError::Invalid("n_out".into()))?,
+                i32::try_from(ncols).map_err(|_| HipError::Invalid("ncols".into()))?,
+                self.stream,
+            )
+        })
+    }
+
+    /// The scratch size [`Self::mmvq_f32`] needs.
+    #[must_use]
+    pub fn q8_1_bytes(n_in: usize, ncols: usize) -> usize {
+        // SAFETY: a pure size computation.
+        unsafe { ffi::strata_hip_q8_1_bytes(n_in as i32, ncols as i32) }
+    }
+
+    /// The token embedding rows `tokens`, dequantised to f32.
+    ///
+    /// # Errors
+    /// [`HipError::Unsupported`] for a table kind without a gather.
+    pub fn embed(
+        &self,
+        kind: GgmlType,
+        table: &Buffer,
+        tokens: &Buffer,
+        n: usize,
+        out: &Buffer,
+        e: usize,
+    ) -> Result<(), HipError> {
+        let k = match kind {
+            GgmlType::F32 => 0,
+            GgmlType::F16 => 1,
+            GgmlType::Bf16 => 2,
+            GgmlType::Q8_0 => 3,
+            other => {
+                return Err(HipError::Unsupported(format!(
+                    "embedding gather for {} (F32, F16, BF16 and Q8_0 are built)",
+                    other.name()
+                )));
+            }
+        };
+        // SAFETY: the caller's table/tokens/out buffers have the shape this launch reads and writes.
+        check("embed", unsafe {
+            ffi::strata_hip_embed(
+                k,
+                table.ptr,
+                i32::try_from(e).map_err(|_| HipError::Invalid("e".into()))?,
+                tokens.ptr.cast(),
+                i32::try_from(n).map_err(|_| HipError::Invalid("n".into()))?,
+                out.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// Weighted RMS norm of one row (the CPU's `rms_norm_weighted`).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn rms_norm(
+        &self,
+        x: &Buffer,
+        w: &Buffer,
+        n: usize,
+        eps: f32,
+        out: &Buffer,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller's buffers hold `n` values.
+        check("rms_norm", unsafe {
+            ffi::strata_hip_rms_norm(
+                x.ptr.cast(),
+                w.ptr.cast(),
+                n as i32,
+                eps,
+                out.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// QK RMS norm and NEOX rope for `n_head` heads, one token at `pos`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a head length over 256 or an odd rotate length.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope(
+        &self,
+        x: &Buffer,
+        gain: &Buffer,
+        n_head: usize,
+        hd: usize,
+        eps: f32,
+        pos: u32,
+        theta_scale: f32,
+        out: &Buffer,
+    ) -> Result<(), HipError> {
+        if hd > 256 {
+            return Err(HipError::Invalid(format!("head dimension {hd} over 256")));
+        }
+        // SAFETY: each block reads `hd` values from `x`/`gain` and writes `out`.
+        check("qk_norm_rope", unsafe {
+            ffi::strata_hip_qk_norm_rope(
+                x.ptr.cast(),
+                gain.ptr.cast(),
+                n_head as i32,
+                hd as i32,
+                eps,
+                pos as i32,
+                theta_scale,
+                out.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// Appends one token's keys and values to the caches at `pos`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the cache does not hold `pos + 1` cells.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_append(
+        &self,
+        k: &Buffer,
+        v: &Buffer,
+        kc: &Buffer,
+        vc: &Buffer,
+        nkv: usize,
+        hd: usize,
+        pos: usize,
+    ) -> Result<(), HipError> {
+        let cell = nkv * hd * 4;
+        if (pos + 1) * cell > kc.bytes || (pos + 1) * cell > vc.bytes {
+            return Err(HipError::Invalid(format!(
+                "kv cache too small for position {pos} ({nkv} kv heads of {hd})"
+            )));
+        }
+        // SAFETY: the checked ranges are inside both caches.
+        check("kv_append", unsafe {
+            ffi::strata_hip_kv_append(
+                k.ptr.cast(),
+                v.ptr.cast(),
+                kc.ptr.cast(),
+                vc.ptr.cast(),
+                nkv as i32,
+                hd as i32,
+                pos as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Decode attention over `n_pos` cells; `scores` is scratch of `n_head * n_pos` f32.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `n_head` is not a multiple of `nkv` or `scores` is too small.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention(
+        &self,
+        q: &Buffer,
+        kc: &Buffer,
+        vc: &Buffer,
+        n_pos: usize,
+        n_head: usize,
+        nkv: usize,
+        hd: usize,
+        scores: &Buffer,
+        out: &Buffer,
+    ) -> Result<(), HipError> {
+        if !n_head.is_multiple_of(nkv) {
+            return Err(HipError::Invalid(format!(
+                "{n_head} query heads are not a multiple of {nkv} kv heads"
+            )));
+        }
+        if scores.bytes < n_head * n_pos * 4 || out.bytes < n_head * hd * 4 {
+            return Err(HipError::Invalid("attention scratch too small".into()));
+        }
+        // SAFETY: the caller's q/kc/vc hold the shape and `scores`/`out` are checked above.
+        check("attention", unsafe {
+            ffi::strata_hip_attention(
+                q.ptr.cast(),
+                kc.ptr.cast(),
+                vc.ptr.cast(),
+                n_pos as i32,
+                n_head as i32,
+                nkv as i32,
+                hd as i32,
+                scores.ptr.cast(),
+                out.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// Router: softmax over `n` logits, top-`k` (lower index on ties), weights normalised with the CPU's floor.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for `k` outside 1..=64.
+    pub fn router(
+        &self,
+        logits: &Buffer,
+        n: usize,
+        k: usize,
+        probs: &Buffer,
+        ids: &Buffer,
+        wts: &Buffer,
+    ) -> Result<(), HipError> {
+        if !(1..=64).contains(&k) {
+            return Err(HipError::Invalid(format!("top-k {k} outside 1..=64")));
+        }
+        // SAFETY: the caller's buffers are at least `n`/`k` entries.
+        check("router", unsafe {
+            ffi::strata_hip_router(
+                logits.ptr.cast(),
+                n as i32,
+                k as i32,
+                probs.ptr.cast(),
+                ids.ptr.cast(),
+                wts.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// `gate = silu(gate) * up` in place.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn silu_mul(&self, gate: &Buffer, up: &Buffer, n: usize) -> Result<(), HipError> {
+        // SAFETY: both buffers hold `n` values.
+        check("silu_mul", unsafe {
+            ffi::strata_hip_silu_mul(gate.ptr.cast(), up.ptr.cast(), n as i32, self.stream)
+        })
+    }
+
+    /// Sets `n` f32 values to zero.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn fill_zero(&self, a: &Buffer, n: usize) -> Result<(), HipError> {
+        // SAFETY: `a` holds `n` values.
+        check("fill_zero", unsafe {
+            ffi::strata_hip_fill_zero(a.ptr.cast(), n as i32, self.stream)
+        })
+    }
+
+    /// Whether the vendored native matvec has a kernel for `kind`.
+    #[must_use]
+    pub fn mmvq_supported(kind: GgmlType) -> bool {
+        // SAFETY: a pure capability query.
+        unsafe { ffi::strata_hip_mmvq_supported(kind.id() as i32) != 0 }
+    }
+
+    /// `a += b`.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn add_inplace(&self, a: &Buffer, b: &Buffer, n: usize) -> Result<(), HipError> {
+        // SAFETY: both buffers hold `n` values.
+        check("add_inplace", unsafe {
+            ffi::strata_hip_add_inplace(a.ptr.cast(), b.ptr.cast(), n as i32, self.stream)
+        })
+    }
+
+    /// `out += tmp * w`.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn axpy_weight(
+        &self,
+        out: &Buffer,
+        tmp: &Buffer,
+        w: f32,
+        n: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: all three buffers hold `n` values.
+        check("axpy_weight", unsafe {
+            ffi::strata_hip_axpy_weight(out.ptr.cast(), tmp.ptr.cast(), w, n as i32, self.stream)
+        })
+    }
+
+    /// Argmax over `n` values, lowest index on ties.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn argmax(&self, x: &Buffer, n: usize, out: &Buffer) -> Result<(), HipError> {
+        // SAFETY: `x` holds `n` values and `out` at least one i32.
+        check("argmax", unsafe {
+            ffi::strata_hip_argmax(x.ptr.cast(), n as i32, out.ptr.cast(), self.stream)
+        })
+    }
+
+    /// Quantises `n` f32 values to Q8_0 blocks (`d` u16, `qs` i8), the CPU's `quantize_q8_0`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `n` is not a multiple of 32.
+    pub fn quantize_q8_0(
+        &self,
+        x: &Buffer,
+        d: &Buffer,
+        qs: &Buffer,
+        n: usize,
+    ) -> Result<(), HipError> {
+        if !n.is_multiple_of(32) {
+            return Err(HipError::Invalid(format!(
+                "Q8_0 needs whole 32-blocks, not {n}"
+            )));
+        }
+        // SAFETY: the caller sized `d` and `qs` for `n / 32` blocks.
+        check("quantize_q8_0", unsafe {
+            ffi::strata_hip_quantize_q8_0(
+                x.ptr.cast(),
+                d.ptr.cast(),
+                qs.ptr.cast(),
+                n as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Exact Q8_0 matvec over an already quantised activation (the CPU's order).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn matvec_q8_0(
+        &self,
+        w: &Buffer,
+        d: &Buffer,
+        qs: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller's buffers have the shape this launch reads and writes.
+        check("matvec_q8_0", unsafe {
+            ffi::strata_hip_matvec_q8_0(
+                w.ptr.cast(),
+                d.ptr.cast(),
+                qs.ptr.cast(),
+                y.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// [`Self::matvec_q8_0`] over the rows starting at `offset` bytes (a fused expert stack).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the range does not fit; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_q8_0_at(
+        &self,
+        w: &Buffer,
+        offset: usize,
+        d: &Buffer,
+        qs: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), HipError> {
+        let need = n_out * (n_in / 32) * 34;
+        if offset + need > w.bytes {
+            return Err(HipError::Invalid(format!(
+                "q8_0 matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
+                w.bytes
+            )));
+        }
+        // SAFETY: the checked range starts at `offset`; the kernel reads `need` bytes from it.
+        check("matvec_q8_0_at", unsafe {
+            ffi::strata_hip_matvec_q8_0(
+                w.ptr.cast::<u8>().add(offset),
+                d.ptr.cast(),
+                qs.ptr.cast(),
+                y.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Exact F32 matvec (the CPU's dot order).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn matvec_f32(
+        &self,
+        w: &Buffer,
+        x: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller's buffers have the shape this launch reads and writes.
+        check("matvec_f32", unsafe {
+            ffi::strata_hip_matvec_f32(
+                w.ptr.cast(),
+                x.ptr.cast(),
+                y.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// [`Self::matvec_f32`] over the rows starting at `offset` bytes.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the range does not fit; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_f32_at(
+        &self,
+        w: &Buffer,
+        offset: usize,
+        x: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), HipError> {
+        let need = n_out * n_in * 4;
+        if offset + need > w.bytes {
+            return Err(HipError::Invalid(format!(
+                "f32 matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
+                w.bytes
+            )));
+        }
+        // SAFETY: the checked range starts at `offset` and holds `n_out * n_in` f32 values.
+        check("matvec_f32_at", unsafe {
+            ffi::strata_hip_matvec_f32(
+                w.ptr.cast::<u8>().add(offset).cast(),
+                x.ptr.cast(),
+                y.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Exact F16 matvec (the activation rounded to f16, the CPU's order).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn matvec_f16(
+        &self,
+        w: &Buffer,
+        x: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller's buffers have the shape this launch reads and writes.
+        check("matvec_f16", unsafe {
+            ffi::strata_hip_matvec_f16(
+                w.ptr.cast(),
+                x.ptr.cast(),
+                y.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// [`Self::matvec_f16`] over the rows starting at `offset` bytes.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the range does not fit; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_f16_at(
+        &self,
+        w: &Buffer,
+        offset: usize,
+        x: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), HipError> {
+        let need = n_out * n_in * 2;
+        if offset + need > w.bytes {
+            return Err(HipError::Invalid(format!(
+                "f16 matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
+                w.bytes
+            )));
+        }
+        // SAFETY: the checked range starts at `offset` and holds `n_out * n_in` u16 values.
+        check("matvec_f16_at", unsafe {
+            ffi::strata_hip_matvec_f16(
+                w.ptr.cast::<u8>().add(offset).cast(),
+                x.ptr.cast(),
+                y.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Exact BF16 matvec (the activation rounded to BF16, the CPU's order).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn matvec_bf16(
+        &self,
+        w: &Buffer,
+        x: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller's buffers have the shape this launch reads and writes.
+        check("matvec_bf16", unsafe {
+            ffi::strata_hip_matvec_bf16(
+                w.ptr.cast(),
+                x.ptr.cast(),
+                y.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// [`Self::matvec_bf16`] over the rows starting at `offset` bytes.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the range does not fit; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_bf16_at(
+        &self,
+        w: &Buffer,
+        offset: usize,
+        x: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), HipError> {
+        let need = n_out * n_in * 2;
+        if offset + need > w.bytes {
+            return Err(HipError::Invalid(format!(
+                "bf16 matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
+                w.bytes
+            )));
+        }
+        // SAFETY: the checked range starts at `offset` and holds `n_out * n_in` u16 values.
+        check("matvec_bf16_at", unsafe {
+            ffi::strata_hip_matvec_bf16(
+                w.ptr.cast::<u8>().add(offset).cast(),
+                x.ptr.cast(),
+                y.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// [`Self::mmvq_f32`] over the rows starting at `offset` bytes.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the range does not fit; [`HipError::Unsupported`] for a kind without a kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mmvq_f32_at(
+        &self,
+        kind: GgmlType,
+        weights: &Buffer,
+        offset: usize,
+        x: &Buffer,
+        scratch: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), HipError> {
+        let row = (n_in / kind.block_elems()) * kind.block_bytes();
+        let need = n_out * row;
+        if offset + need > weights.bytes {
+            return Err(HipError::Invalid(format!(
+                "native matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
+                weights.bytes
+            )));
+        }
+        // SAFETY: the checked range starts at `offset`; the kernel reads `need` bytes from it.
+        check("mmvq_f32_at", unsafe {
+            ffi::strata_hip_mmvq_f32(
+                kind.id() as i32,
+                weights.ptr.cast::<u8>().add(offset).cast(),
+                x.ptr.cast(),
+                scratch.ptr,
+                y.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                1,
+                self.stream,
+            )
+        })
+    }
+}
+
+// SAFETY: a HIP stream is an opaque runtime handle; the HIP runtime is thread-safe for calls on it, and every model
+// use in this crate is serialized (one `Hip` per model, one call at a time).
+unsafe impl Send for Hip {}
+// SAFETY: as above; `&Hip` only issues thread-safe runtime queries and kernel launches.
+unsafe impl Sync for Hip {}
+
+impl Drop for Hip {
+    fn drop(&mut self) {
+        // SAFETY: the stream was created by `open` and is not used after this drop.
+        let _ = unsafe { ffi::strata_hip_stream_destroy(self.stream) };
+    }
+}
+
+/// Device memory owned by this crate; freed on drop.
+#[derive(Debug)]
+pub struct Buffer {
+    ptr: *mut std::os::raw::c_void,
+    bytes: usize,
+}
+
+impl Buffer {
+    /// The allocation's size in bytes.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+// SAFETY: a device pointer may be moved between threads; access is serialized by the owning model, and the HIP runtime
+// allocations are host-thread neutral.
+unsafe impl Send for Buffer {}
+// SAFETY: as above; a shared `&Buffer` is only read by kernels unless the caller passes it as an output, which the safe
+// API guards by taking `&Buffer` (device memory is interior-mutable by design, and models serialize their calls).
+unsafe impl Sync for Buffer {}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` came from `strata_hip_malloc` and is freed exactly once here.
+        let _ = unsafe { ffi::strata_hip_free(self.ptr) };
+    }
+}
+
+/// A f32 buffer allocated from `hip`.
+///
+/// # Errors
+/// As [`Hip::alloc`].
+pub fn f32_buffer(hip: &Hip, n: usize) -> Result<Buffer, HipError> {
+    hip.alloc(n * 4)
+}
+
+/// Uploads f32 values into a fresh buffer.
+///
+/// # Errors
+/// As [`Hip::alloc`] or [`Hip::upload`].
+pub fn f32_buffer_of(hip: &Hip, data: &[f32]) -> Result<Buffer, HipError> {
+    let b = f32_buffer(hip, data.len())?;
+    let mut bytes = Vec::with_capacity(data.len() * 4);
+    for v in data {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    hip.upload(&b, &bytes)?;
+    Ok(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hip() -> Option<Hip> {
+        if !Hip::is_available() {
+            eprintln!("SKIP: no HIP device");
+            return None;
+        }
+        Some(Hip::open().expect("open"))
+    }
+
+    #[test]
+    fn the_device_opens_and_reports_its_name() {
+        let Some(hip) = hip() else { return };
+        let info = hip.info();
+        assert!(!info.name.is_empty(), "{info:?}");
+        assert!(info.total_bytes > 0, "{info:?}");
+        eprintln!(
+            "HIP device: {} ({} MiB total, {} MiB free)",
+            info.name,
+            info.total_bytes >> 20,
+            info.free_bytes >> 20
+        );
+    }
+
+    #[test]
+    fn buffers_round_trip() {
+        let Some(hip) = hip() else { return };
+        let b = f32_buffer_of(&hip, &[1.5, -2.25, 0.0, 7.0]).expect("upload");
+        let got = hip.download_f32(&b, 4).expect("download");
+        assert_eq!(got, vec![1.5, -2.25, 0.0, 7.0]);
+    }
+
+    #[test]
+    fn the_exact_f32_matvec_matches_the_dot_order() {
+        let Some(hip) = hip() else { return };
+        // deterministic pseudo-random values
+        let mut s = 0x1234_5678u32;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            (s as f32 / u32::MAX as f32) * 2.0 - 1.0
+        };
+        let (n_in, n_out) = (64usize, 7usize);
+        let w: Vec<f32> = (0..n_in * n_out).map(|_| next()).collect();
+        let x: Vec<f32> = (0..n_in).map(|_| next()).collect();
+        let want: Vec<f32> = (0..n_out)
+            .map(|r| strata_gguf::vecdot::dot_f32(&w[r * n_in..(r + 1) * n_in], &x))
+            .collect();
+        let wb = f32_buffer_of(&hip, &w).expect("w");
+        let xb = f32_buffer_of(&hip, &x).expect("x");
+        let yb = f32_buffer(&hip, n_out).expect("y");
+        hip.matvec_f32(&wb, &xb, &yb, n_in, n_out).expect("matvec");
+        let got = hip.download_f32(&yb, n_out).expect("download");
+        assert_eq!(got, want, "the exact f32 matvec is the CPU dot order");
+    }
+
+    #[test]
+    fn the_exact_q8_0_matvec_matches_the_cpu_kernel() {
+        use strata_engine::linear::Matrix;
+        let Some(hip) = hip() else { return };
+        let mut s = 0x9e37_79b9u32;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            (s as f32 / u32::MAX as f32) * 2.0 - 1.0
+        };
+        let (n_in, n_out) = (64usize, 9usize);
+        let weights: Vec<f32> = (0..n_in * n_out).map(|_| next()).collect();
+        // Q8_0 block layout: f16 scale then 32 i8
+        let mut bytes = Vec::new();
+        for row in weights.chunks_exact(n_in) {
+            for blk in row.as_chunks::<32>().0 {
+                let q = strata_engine::quant::quantize_q8_0(blk);
+                bytes.extend_from_slice(&q[0].d.to_le_bytes());
+                bytes.extend(q[0].qs.iter().map(|&v| v as u8));
+            }
+        }
+        let x: Vec<f32> = (0..n_in).map(|_| next()).collect();
+        let m = Matrix::new(&bytes, GgmlType::Q8_0, n_out, n_in).expect("matrix");
+        let mut want = vec![0f32; n_out];
+        m.matvec(&x, &mut want);
+        // the activation as the CPU's QAct: f16 scale + int8
+        let q = strata_engine::quant::quantize_q8_0(&x);
+        let mut d_bytes = Vec::new();
+        let mut qs = Vec::new();
+        for b in &q {
+            d_bytes.extend_from_slice(&b.d.to_le_bytes());
+            qs.extend(b.qs.iter().map(|&v| v as u8));
+        }
+        let wb = hip.buffer(&bytes).expect("w");
+        let xb = f32_buffer_of(&hip, &x).expect("x");
+        let db = hip.buffer(&d_bytes).expect("d");
+        let qb = hip.buffer(&qs).expect("qs");
+        let yb = f32_buffer(&hip, n_out).expect("y");
+        hip.quantize_q8_0(&xb, &db, &qb, n_in).expect("quantize");
+        hip.matvec_q8_0(&wb, &db, &qb, &yb, n_in, n_out)
+            .expect("matvec");
+        let got = hip.download_f32(&yb, n_out).expect("download");
+        // the GPU quantiser must equal the CPU's block for block
+        let got_d = hip.download(&db, d_bytes.len()).expect("d");
+        assert_eq!(got_d, d_bytes, "Q8_0 activation scales");
+        assert_eq!(got, want, "the exact Q8_0 matvec is the CPU kernel's");
+    }
+}

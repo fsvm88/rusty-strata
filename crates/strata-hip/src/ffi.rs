@@ -1,0 +1,181 @@
+//! Raw HIP runtime FFI and the C ABI of our kernels. Every `unsafe` block here is a direct HIP runtime call.
+//!
+//! This is the only module of the crate that may contain `unsafe` (spec S11-R011; listed in
+//! `ai-docs/unsafe-allowlist.txt`). The safe API is [`crate::Hip`].
+#![allow(unsafe_code)] // HIP runtime calls; each unsafe block carries a SAFETY comment
+
+use std::os::raw::{c_char, c_int, c_void};
+
+/// A HIP stream handle (`hipStream_t`).
+pub(crate) type HipStream = *mut c_void;
+
+// SAFETY: every declaration below is implemented by hip/kernels.hip (or hip/stub.c without ROCm); the signatures are
+// kept in step with those C definitions and every call site passes pointers it owns for the stated lengths.
+unsafe extern "C" {
+    pub(crate) fn strata_hip_device_count() -> c_int;
+    pub(crate) fn strata_hip_device_info(
+        dev: c_int,
+        name: *mut c_char,
+        name_len: c_int,
+        total: *mut usize,
+        free_bytes: *mut usize,
+    ) -> c_int;
+    pub(crate) fn strata_hip_error_string(code: c_int) -> *const c_char;
+    pub(crate) fn strata_hip_stream_create(out: *mut *mut c_void) -> c_int;
+    pub(crate) fn strata_hip_stream_destroy(stream: HipStream) -> c_int;
+    pub(crate) fn strata_hip_stream_sync(stream: HipStream) -> c_int;
+    pub(crate) fn strata_hip_malloc(p: *mut *mut c_void, bytes: usize) -> c_int;
+    pub(crate) fn strata_hip_free(p: *mut c_void) -> c_int;
+    pub(crate) fn strata_hip_memcpy_h2d(
+        dst: *mut c_void,
+        src: *const c_void,
+        bytes: usize,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_memcpy_d2h(
+        dst: *mut c_void,
+        src: *const c_void,
+        bytes: usize,
+        stream: HipStream,
+    ) -> c_int;
+
+    pub(crate) fn strata_hip_q8_1_bytes(n_in: c_int, ncols: c_int) -> usize;
+    pub(crate) fn strata_hip_mmvq_f32(
+        ty: c_int,
+        weights: *const c_void,
+        x: *const f32,
+        scratch: *mut c_void,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        ncols: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_mmvq_supported(ty: c_int) -> c_int;
+
+    pub(crate) fn strata_hip_embed(
+        kind: c_int,
+        table: *const c_void,
+        e: c_int,
+        tokens: *const i32,
+        n: c_int,
+        out: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_rms_norm(
+        x: *const f32,
+        w: *const f32,
+        n: c_int,
+        eps: f32,
+        out: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_qk_norm_rope(
+        x: *const f32,
+        gain: *const f32,
+        n_head: c_int,
+        hd: c_int,
+        eps: f32,
+        pos: c_int,
+        theta_scale: f32,
+        out: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_kv_append(
+        k: *const f32,
+        v: *const f32,
+        kc: *mut f32,
+        vc: *mut f32,
+        nkv: c_int,
+        hd: c_int,
+        pos: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_attention(
+        q: *const f32,
+        kc: *const f32,
+        vc: *const f32,
+        n_pos: c_int,
+        n_head: c_int,
+        nkv: c_int,
+        hd: c_int,
+        scores: *mut f32,
+        out: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_router(
+        logits: *const f32,
+        n: c_int,
+        k: c_int,
+        probs: *mut f32,
+        ids: *mut i32,
+        wts: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_silu_mul(
+        gate: *mut f32,
+        up: *const f32,
+        n: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_fill_zero(a: *mut f32, n: c_int, stream: HipStream) -> c_int;
+    pub(crate) fn strata_hip_add_inplace(
+        a: *mut f32,
+        b: *const f32,
+        n: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_axpy_weight(
+        out: *mut f32,
+        tmp: *const f32,
+        w: f32,
+        n: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_argmax(
+        x: *const f32,
+        n: c_int,
+        out: *mut i32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_quantize_q8_0(
+        x: *const f32,
+        d: *mut u16,
+        qs: *mut i8,
+        n: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_matvec_q8_0(
+        w: *const u8,
+        xd: *const u16,
+        xq: *const i8,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_matvec_f32(
+        w: *const f32,
+        x: *const f32,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_matvec_f16(
+        w: *const u16,
+        x: *const f32,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_matvec_bf16(
+        w: *const u16,
+        x: *const f32,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        stream: HipStream,
+    ) -> c_int;
+}

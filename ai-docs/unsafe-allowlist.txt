@@ -8,3 +8,6 @@ crates/strata-cli/src/runstate.rs       kill(2) on a validated pid
 crates/strata-cli/src/download.rs       statvfs(3), flock(2)
 crates/strata-cli/src/main.rs           pre_exec(setsid) to detach the launched server
 crates/strata-cli/tests/download.rs     flock(2) in a test
+crates/strata-hip/src/ffi.rs   HIP runtime FFI and the C ABI of our kernels
+crates/strata-hip/src/lib.rs   the safe HIP layer calls the runtime directly (every unsafe block has a SAFETY comment)
+crates/strata-server/src/hip.rs   the HIP engine keeps the model beside the mmap it borrows (drop order documented)

@@ -672,6 +672,31 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - README open list reconciled: the real-file sparse run and the G5 speed/parity exit are recorded (stale "missing"
   entries removed); remaining there: HIP, vision, and a real-driver device-loss injection (hardware).
 
+## HIP backend, first slice (ADR 0019; user: "Lets build the HIP backend")
+- **Toolchain checked:** ROCm 7.2 (`/opt/rocm/bin/hipcc`), gfx1201 (RX 9070 XT, 16 GB), `/dev/kfd`; the upstream MIT
+  `native_mmvq.cu` + `iq_kernels.cu` compile unchanged through upstream's `hip_compat` and ran on the card.
+- **New crate `crates/strata-hip`:** `build.rs` (hipcc for `--offload-arch` from `STRATA_HIP_ARCH`/rocminfo, a `cc` stub
+  without hipcc), vendored MIT kernels under `hip/` (+ README/notices), our `hip/kernels.hip` (exact Q8_0/F32/F16/BF16
+  matvecs in the CPU/llama.cpp orders, Q8_0 quantiser, embedding gathers F32/F16/BF16/Q8_0, f64 RMS norm, QK norm+NEOX
+  rope, KV append, decode attention, router softmax/top-k, SiLU, add/axpy/zero/argmax), `src/ffi.rs` (HIP runtime + C ABI),
+  `src/lib.rs` (safe device/stream/buffer API, kernel wrappers, `HipError`, stub mapping), `src/qwen3moe.rs` (whole-model
+  loader/forward; exact kinds + native matvec path for Q3_K/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS/Q2_0; F32/F16/BF16/Q8_0
+  embedding only; no rope scaling).
+- **Evidence:** `cargo test -p strata-hip`: device info, buffer round trip, exact F32/Q8_0 matvecs **bit-identical** to the
+  CPU kernels; `qwen3moe_hip.rs`: whole-model Q8_0 **0 differing logits** over the prompt + 6 greedy tokens, F32 4.6e-7,
+  tied head + F16 norm/router 1.7e-7, all vendored kinds <= 6.8e-3 on a 256x256 matvec. Server: feature `hip`, `HipEngine`
+  behind the `Engine` trait, `--device hip` in `DeviceKind`/config; `hip_backed.rs` reproduces the CPU engine's tokens and
+  returns `ContextFull` on a too-small context.
+- **Scope/refusals:** `strata-server/hip` and `strata-cli/hip` are opt-in; binary `--device hip` refuses for other
+  architectures, non-f32 KV, rope scaling, speculation, MTP, expert cache, KV window, MTP vocab and adaptive drafting.
+  No layer split, so no real-file run (Qwen3-30B does not fit 16 GB and its Q4_K embed is not gathered); no timing claim.
+- **Policy:** ADR 0002 amended at the user's request: this optional crate vendors upstream MIT HIP/CUDA kernels (the
+  "small C++ kernel crate" its invalidation clause anticipated); the default build and wgpu path stay Rust-only.
+- **Gates:** `scripts/ci.sh` exit 0 with the new HIP-feature clippy/test lines; workspace 1,059 tests / 219 binaries;
+  coverage 530/520. Allowlist: `strata-hip/src/{ffi,lib}.rs` and `strata-server/src/hip.rs` (SAFETY comments).
+- **Next slices:** layer split (so a real file fits), quantised embedding gathers, the other architectures, then prefill,
+  speculation, slots/prefix reuse, and a real-file run under the 6 GB cap.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

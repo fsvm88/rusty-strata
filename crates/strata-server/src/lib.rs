@@ -8,6 +8,8 @@ pub mod error;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod hardware;
+#[cfg(feature = "hip")]
+pub mod hip;
 pub mod hook;
 pub mod mcp;
 pub mod metrics;

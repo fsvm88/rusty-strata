@@ -14,6 +14,8 @@ path = "src/main.rs"
 [features]
 # The device engine behind `--device gpu|auto` (spec S19-R068, S19-R072). Off by default: no wgpu in the default binary.
 gpu = ["strata-server/gpu"]
+# The HIP (ROCm) engine behind `--device hip` (spec S11-R013). Off by default: no ROCm link in the default binary.
+hip = ["strata-server/hip"]
 
 [dependencies]
 clap = { version = "4.5.40", features = ["derive", "env"] }

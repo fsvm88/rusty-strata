@@ -10,6 +10,8 @@ publish.workspace = true
 [features]
 # The device engine (spec S19-R072): wgpu through strata-gpu. Off by default, so a default build does not link wgpu.
 gpu = ["dep:strata-gpu"]
+# The HIP (ROCm) engine (spec S11-R013): a whole qwen3moe model on an AMD GPU via strata-hip.
+hip = ["dep:strata-hip"]
 
 [dependencies]
 axum = { version = "0.8.4", features = ["json"] }
@@ -23,6 +25,7 @@ strata-config = { path = "../strata-config" }
 strata-engine = { path = "../strata-engine" }
 strata-gguf = { path = "../strata-gguf" }
 strata-gpu = { path = "../strata-gpu", optional = true }
+strata-hip = { path = "../strata-hip", optional = true }
 strata-template = { path = "../strata-template" }
 strata-tok = { path = "../strata-tok" }
 thiserror = "2.0.12"

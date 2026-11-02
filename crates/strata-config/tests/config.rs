@@ -768,11 +768,11 @@ fn the_mtp_draft_vocab_setting_is_a_text_key() {
 }
 
 #[test]
-fn device_kind_defaults_to_unset_and_takes_cpu_gpu_or_auto() {
+fn device_kind_defaults_to_unset_and_takes_cpu_gpu_auto_or_hip() {
     let d = Config::from_toml("").unwrap();
     assert_eq!(d.device.kind, None, "unset: the CLI treats it as cpu");
     assert_eq!(d.device.vram_reserve_mib, None, "unset: 700 MiB at use");
-    for v in ["cpu", "gpu", "auto"] {
+    for v in ["cpu", "gpu", "auto", "hip"] {
         let c = Config::from_toml(&format!("[device]\nkind = \"{v}\"\n")).unwrap();
         assert_eq!(c.device.kind.as_deref(), Some(v));
     }
@@ -782,13 +782,13 @@ fn device_kind_defaults_to_unset_and_takes_cpu_gpu_or_auto() {
 #[test]
 fn device_kind_rejects_other_values_naming_the_key() {
     for text in [
-        "[device]\nkind = \"hip\"\n",
+        "[device]\nkind = \"rocm\"\n",
         "[device]\nkind = 1\n",
         "[device]\nkind = true\n",
     ] {
         let e = Config::from_toml(text).expect_err(text).to_string();
         assert!(e.contains("device.kind"), "{text:?}: {e}");
-        assert!(e.contains("cpu, gpu, auto"), "{text:?}: {e}");
+        assert!(e.contains("cpu, gpu, auto, hip"), "{text:?}: {e}");
     }
 }
 

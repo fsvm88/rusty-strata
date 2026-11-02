@@ -2575,6 +2575,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-hip"
+version = "0.0.1"
+dependencies = [
+ "strata-engine",
+ "strata-gguf",
+ "strata-template",
+ "strata-tok",
+]
+
+[[package]]
 name = "strata-server"
 version = "0.0.1"
 dependencies = [
@@ -2590,6 +2600,7 @@ dependencies = [
  "strata-engine",
  "strata-gguf",
  "strata-gpu",
+ "strata-hip",
  "strata-template",
  "strata-tok",
  "tempfile",

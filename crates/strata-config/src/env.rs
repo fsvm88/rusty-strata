@@ -24,6 +24,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "API key the server requires (`strata serve`), or the key `strata launch` passes to the server it starts.",
     },
     EnvVar {
+        name: "STRATA_HIP_ARCH",
+        default: "the first gfx name rocminfo reports, else gfx1201",
+        doc: "Build-time only: the ROCm offload architecture the `strata-hip` kernels are compiled for (spec S11-R013).",
+    },
+    EnvVar {
         name: "STRATA_LOG",
         default: "info",
         doc: "Log filter for `strata serve` (tracing syntax: `warn`, `debug`, `strata::request=debug,info`). Logs go to stderr; requests log ids, sizes and timings, never prompts or keys.",
