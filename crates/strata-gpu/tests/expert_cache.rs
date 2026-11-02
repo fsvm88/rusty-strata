@@ -84,3 +84,61 @@ fn a_partially_resident_last_layer_matches_the_all_resident_split() {
         tokens.len()
     );
 }
+
+// covers S08-R010
+/// ADR 0018 option (1) in the engine: with `device.expert_cache_mib` and `K > 1`, every device layer is a stack of its
+/// own and both are completed on the host between layers. Two split layers must match the all-resident split.
+#[test]
+fn two_staged_split_layers_match_the_all_resident_engine() {
+    let Some(gpu) = gpu_or_skip("two_staged_split_layers_match_the_all_resident_engine") else {
+        return;
+    };
+    let cfg = Cfg {
+        family: Family::Qwen3Moe,
+        n_layer: 4,
+        ..Cfg::base(Family::Qwen3Moe, 0x3C_00C1)
+    };
+    let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf");
+    let opts = || EngineOptions {
+        budget: u64::MAX,
+        kv_capacity: 12,
+    };
+    // three layers on the device: the staged engine must split all three, not just the last
+    let mut all = HybridEngine::load(&gpu, &set, opts(), Split::Layers(3)).expect("all-resident");
+    assert_eq!(all.split_k(), 3);
+    let expert_bytes = all.last_layer_expert_bytes();
+    assert!(expert_bytes > 0);
+    let mut staged = HybridEngine::load_with_expert_cache(
+        &gpu,
+        &set,
+        opts(),
+        Split::Layers(3),
+        expert_bytes, // one expert per layer
+    )
+    .expect("staged expert cache");
+    assert!(staged.expert_cache_active());
+    assert!(
+        staged.device_expert_bytes() < all.device_expert_bytes(),
+        "the staged engine must upload fewer expert bytes ({} vs {})",
+        staged.device_expert_bytes(),
+        all.device_expert_bytes()
+    );
+
+    let tokens = [3u32, 7, 1, 9, 5, 2];
+    let mut worst = 0f64;
+    for (i, &t) in tokens.iter().enumerate() {
+        let (ta, la) = all.step_logits(&gpu, t).expect("all-resident step");
+        let (ts, ls) = staged.step_logits(&gpu, t).expect("staged step");
+        assert_eq!(ta, ts, "token {i}: the greedy token");
+        let err = rel_err(&ls, &la);
+        worst = worst.max(err);
+        assert!(
+            err < TOL,
+            "token {i}: the staged engine differs from the all-resident one, rel err {err:.3e}"
+        );
+    }
+    println!(
+        "staged engine: {worst:.3e} worst rel err over {} tokens",
+        tokens.len()
+    );
+}

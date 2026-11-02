@@ -464,6 +464,19 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
   binaries exit 0, GPU-feature server/CLI 65 exit 0, clippy/fmt clean.
 - Still pending: option (1) staged per-layer execution (more than one layer), `/v1/vram`, the adaptive tier.
 
+## expert cache: staged per-layer execution (ADR 0018 option 1)
+- `DeviceStacks { Single(Box<Stack>), Staged(Vec<Stack>) }` is the engine's device prefix. With `device.expert_cache_mib`
+  and `K > 1`, every device layer becomes its own stack (the first gathers the token, the rest take the residual), each
+  carrying the same one-layer residency; `run` chains `forward_prefix_with_host` then `forward_residual_with_host` with
+  `routed_moe(il)` per layer, and prefill runs the chain token by token.
+- Refused with a typed message on a staged engine: slot save/restore, the verify window, chunked prefill and the
+  whole-prefix trace (`build_chunk` is skipped at load with a message).
+- **Evidence:** `tests/expert_cache.rs::two_staged_split_layers_match_the_all_resident_engine` — three device layers, one
+  expert each, **1.06e-6** worst relative error over six tokens against the all-resident split, greedy equal, fewer bytes
+  on the card. Gates: workspace 209 binaries exit 0, GPU-feature server/CLI 65 exit 0, clippy/fmt clean.
+- Remaining in ADR 0018: slice 5 (`/v1/vram`, adaptive tier). Also open: S19 window head for K=N, MTP on the device,
+  speculation on the recurrent engines, S07-R005, S16-R007.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

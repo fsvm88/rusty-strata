@@ -342,6 +342,38 @@ fn last_layer_residency(spec: &Spec<'_>, kv: usize, k: usize, bytes: u64) -> Exp
     ExpertResidency::from_placement(&placement, 1, shape.n_expert)
 }
 
+/// One stack per device layer (ADR 0018 option (1)): the first gathers the token, the rest take the previous layer's
+/// residual, and each carries the same expert residency so the host can complete it between layers.
+fn build_staged_device(
+    gpu: &Gpu,
+    spec: &Spec<'_>,
+    kv: usize,
+    k: usize,
+    residency: Option<ExpertResidency>,
+) -> Result<Vec<Stack>, EngineError> {
+    let ops = Ops::new(gpu);
+    let mut layers = stack_layers(spec, kv, k, residency, true).into_iter();
+    let embed = Embedding {
+        kind: spec.embed.kind,
+        table: spec.embed.table,
+        vocab: spec.n_vocab,
+        tied: spec.embed.tied,
+    };
+    let mut stacks = Vec::with_capacity(k);
+    for i in 0..k {
+        let layer = layers.next().ok_or_else(|| {
+            EngineError::Gpu(GpuError::Shape("a staged device needs K layers".into()))
+        })?;
+        let stack = if i == 0 {
+            Stack::new_prefix_with_embedding(&ops, &[layer], &embed, false)?
+        } else {
+            Stack::new_host_prefix(&ops, &[layer], false)?
+        };
+        stacks.push(stack);
+    }
+    Ok(stacks)
+}
+
 /// The layers of a model as the device stack takes them (S19-R041): all share the MoE shape at `kv` cells, each with its
 /// own router type (S19-R052).
 fn stack_layers<'s>(
@@ -349,6 +381,7 @@ fn stack_layers<'s>(
     kv: usize,
     k: usize,
     residency: Option<ExpertResidency>,
+    staged: bool,
 ) -> Vec<StackLayer<'s>> {
     let shape = spec.moe_shape(kv);
     spec.layers
@@ -361,7 +394,11 @@ fn stack_layers<'s>(
                 ..shape
             },
             // only the last device layer may be split: the host merge happens after the stack returns
-            residency: if il + 1 == k { residency.clone() } else { None },
+            residency: if staged || il + 1 == k {
+                residency.clone()
+            } else {
+                None
+            },
             w: MoeLayerWeights {
                 kinds: MoeKinds {
                     attn: AttnKinds {
@@ -419,7 +456,7 @@ fn build_device(
     // ADR 0018 slice 4 option (2): only the **last** device layer may hold a subset of its experts, because the host
     // merge happens after the stack returns.
     let residency = expert_cache.map(|bytes| last_layer_residency(spec, kv, k, bytes));
-    let layers = stack_layers(spec, kv, k, residency);
+    let layers = stack_layers(spec, kv, k, residency, false);
     let embed = Embedding {
         kind: spec.embed.kind,
         table: spec.embed.table,
@@ -789,6 +826,44 @@ impl Tail<'_> {
     }
 }
 
+/// The device prefix: one stack for all `K` layers, or (ADR 0018 option (1)) **one stack per layer**, staged through the
+/// residual so the host completes a partial layer between them.
+pub(crate) enum DeviceStacks {
+    /// The normal shape: one submission per token over all `K` layers (S19-R001). Boxed: the staged variant is small
+    /// and every engine carries this one.
+    Single(Box<Stack>),
+    /// One stack per layer; only the expert-cache path builds this (`device.expert_cache_mib` with `K > 1`).
+    Staged(Vec<Stack>),
+}
+
+impl DeviceStacks {
+    /// The single stack, when this device is not staged (the paths that assume one submission per token).
+    fn single(&self) -> Option<&Stack> {
+        match self {
+            Self::Single(s) => Some(s),
+            Self::Staged(_) => None,
+        }
+    }
+
+    fn single_mut(&mut self) -> Option<&mut Stack> {
+        match self {
+            Self::Single(s) => Some(s),
+            Self::Staged(_) => None,
+        }
+    }
+
+    fn is_staged(&self) -> bool {
+        matches!(self, Self::Staged(_))
+    }
+
+    fn weight_bytes(&self) -> u64 {
+        match self {
+            Self::Single(s) => s.memory().weights,
+            Self::Staged(v) => v.iter().map(|s| s.memory().weights).sum(),
+        }
+    }
+}
+
 /// A model split between the device (layers `0..K`) and the CPU engine (layers `K..N`, the head), with greedy decoding
 /// and teacher forcing as [`GpuEngine`] (S19-R060). `K = N` is the device path of [`GpuEngine`]; `K = 0` is the CPU
 /// engine alone. A device loss mid-stream is replayed on the CPU and the sequence goes on with `K = 0` (S19-R065).
@@ -799,7 +874,7 @@ pub struct HybridEngine<'a> {
     /// The CPU tail: `None` while `K = N` (the device has the head) and no loss happened.
     tail: Option<Tail<'a>>,
     /// The device prefix: `None` when `K = 0`, and after a device loss (D10).
-    device: Option<Stack>,
+    device: Option<DeviceStacks>,
     arch: Arch,
     n: usize,
     k: usize,
@@ -930,7 +1005,12 @@ impl<'a> HybridEngine<'a> {
     #[doc(hidden)]
     pub fn device_trace(&self, gpu: &Gpu) -> Result<Option<crate::stack::StackTrace>, EngineError> {
         match &self.device {
-            Some(dev) => Ok(Some(dev.trace(gpu)?)),
+            Some(dev) => match dev.single() {
+                Some(s) => Ok(Some(s.trace(gpu)?)),
+                None => Err(EngineError::Gpu(GpuError::Unsupported(
+                    "a staged (expert-cache) engine has no whole-prefix trace".into(),
+                ))),
+            },
             None => Ok(None),
         }
     }
@@ -975,9 +1055,19 @@ impl<'a> HybridEngine<'a> {
             if k == 0 {
                 break None;
             }
+            let staged = expert_cache.is_some() && k > 1;
             let built = match probe.fail_build(k) {
                 Some(e) => Err(EngineError::Gpu(e)),
-                None => build_device(gpu, &spec, kv, k, trace, expert_cache),
+                None if staged => build_staged_device(
+                    gpu,
+                    &spec,
+                    kv,
+                    k,
+                    expert_cache.map(|bytes| last_layer_residency(&spec, kv, k, bytes)),
+                )
+                .map(DeviceStacks::Staged),
+                None => build_device(gpu, &spec, kv, k, trace, expert_cache)
+                    .map(|s| DeviceStacks::Single(Box::new(s))),
             };
             match built {
                 Ok(stack) => break Some(stack),
@@ -1046,7 +1136,10 @@ impl<'a> HybridEngine<'a> {
     /// [`HybridEngine::build_chunk`].
     #[must_use]
     pub fn chunk_capacity(&self) -> Option<usize> {
-        self.device.as_ref().and_then(Stack::chunk_capacity)
+        self.device
+            .as_ref()
+            .and_then(DeviceStacks::single)
+            .and_then(Stack::chunk_capacity)
     }
 
     /// Builds the chunk (tiled prefill) graph (S19-R108) on the device prefix, with a capacity of `t` tokens
@@ -1059,7 +1152,7 @@ impl<'a> HybridEngine<'a> {
     /// [`GpuError::Shape`] for a capacity outside `1..=KQ_MAX_T`; [`GpuError::Unsupported`] for a traced stack; the
     /// allocation errors of the chunk graph.
     pub fn build_chunk(&mut self, gpu: &Gpu, t: usize) -> Result<(), GpuError> {
-        match self.device.as_mut() {
+        match self.device.as_mut().and_then(DeviceStacks::single_mut) {
             Some(dev) => {
                 let ops = Ops::new(gpu);
                 dev.build_chunk(&ops, t)
@@ -1095,7 +1188,10 @@ impl<'a> HybridEngine<'a> {
     /// Device bytes by category of the device stack, `None` when `K = 0`.
     #[must_use]
     pub fn device_memory(&self) -> Option<StackMemory> {
-        self.device.as_ref().map(Stack::memory)
+        self.device
+            .as_ref()
+            .and_then(DeviceStacks::single)
+            .map(Stack::memory)
     }
 
     /// Tokens processed since the last [`HybridEngine::reset`] (the next position).
@@ -1127,8 +1223,11 @@ impl<'a> HybridEngine<'a> {
         self.pos = 0;
         self.failed = false;
         self.history.clear();
-        if let Some(d) = &mut self.device {
-            d.reset();
+        if let Some(d) = self.device.as_mut() {
+            match d {
+                DeviceStacks::Single(s) => s.reset(),
+                DeviceStacks::Staged(v) => v.iter_mut().for_each(Stack::reset),
+            }
         }
         if let Some(t) = &mut self.tail {
             t.state = t.model.new_state();
@@ -1161,7 +1260,7 @@ impl<'a> HybridEngine<'a> {
         if n > self.pos {
             return Err(EngineError::TruncateOutOfRange { n, pos: self.pos });
         }
-        if let Some(d) = &mut self.device {
+        if let Some(d) = self.device.as_mut().and_then(DeviceStacks::single_mut) {
             d.truncate_to(n)?;
         }
         if let Some(t) = &mut self.tail {
@@ -1180,6 +1279,11 @@ impl<'a> HybridEngine<'a> {
     /// # Errors
     /// [`GpuError::Unsupported`] for an architecture without a slot kind; a device readback error.
     pub fn slot_bytes(&self, gpu: &Gpu, logits: &[f32]) -> Result<Vec<u8>, EngineError> {
+        if self.device.as_ref().is_some_and(DeviceStacks::is_staged) {
+            return Err(EngineError::Gpu(GpuError::Unsupported(
+                "a staged (expert-cache) engine has no slot file (ADR 0018 option 1)".into(),
+            )));
+        }
         let state = self.slot_state(gpu)?;
         let id = self.set.model_id().to_string();
         Ok(match self.arch {
@@ -1208,6 +1312,11 @@ impl<'a> HybridEngine<'a> {
         gpu: &Gpu,
         bytes: &[u8],
     ) -> Result<(Vec<u32>, Vec<f32>), EngineError> {
+        if self.device.as_ref().is_some_and(DeviceStacks::is_staged) {
+            return Err(EngineError::Gpu(GpuError::Unsupported(
+                "a staged (expert-cache) engine takes no slot file (ADR 0018 option 1)".into(),
+            )));
+        }
         let slot = Slot::decode(bytes, &self.set.model_id().to_string()).map_err(slot_error)?;
         let ids = slot.ids.clone();
         let logits = slot.logits.clone();
@@ -1241,7 +1350,7 @@ impl<'a> HybridEngine<'a> {
         let mut layers = Vec::with_capacity(self.n);
         for l in 0..self.n {
             if l < self.k
-                && let Some(d) = &self.device
+                && let Some(d) = self.device.as_ref().and_then(DeviceStacks::single)
             {
                 let (k, v) = d.kv_host(gpu, l, self.pos)?;
                 layers.push(LayerState::Attn(KvCache {
@@ -1280,7 +1389,7 @@ impl<'a> HybridEngine<'a> {
                 self.n
             ))));
         }
-        if let Some(d) = &self.device {
+        if let Some(d) = self.device.as_ref().and_then(DeviceStacks::single) {
             for (l, layer) in state.layers.iter().enumerate().take(self.k) {
                 let LayerState::Attn(c) = layer else {
                     return Err(EngineError::Gpu(GpuError::Unsupported(format!(
@@ -1290,7 +1399,7 @@ impl<'a> HybridEngine<'a> {
                 d.kv_upload(gpu, l, state.pos as usize, &c.k.to_f32(), &c.v.to_f32())?;
             }
         }
-        if let Some(d) = &mut self.device {
+        if let Some(d) = self.device.as_mut().and_then(DeviceStacks::single_mut) {
             d.set_position(state.pos as usize)?;
         }
         if let Some(t) = &mut self.tail {
@@ -1446,7 +1555,12 @@ impl<'a> HybridEngine<'a> {
     /// the CPU tail, exactly as [`HybridEngine::step_logits`] runs one token there.
     fn window_run(&mut self, gpu: &Gpu, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
         let e = self.n_embd;
-        let residuals = match self.device.as_mut() {
+        if self.device.as_ref().is_some_and(DeviceStacks::is_staged) {
+            return Err(EngineError::Gpu(GpuError::Unsupported(
+                "a staged (expert-cache) engine has no whole-prefix verify window (ADR 0018 option 1)".into(),
+            )));
+        }
+        let residuals = match self.device.as_mut().and_then(DeviceStacks::single_mut) {
             Some(dev) => dev.prefill_prefix_host(gpu, tokens)?,
             None => Vec::new(),
         };
@@ -1491,10 +1605,24 @@ impl<'a> HybridEngine<'a> {
     /// residuals it returns. Without a device (`K = 0`, and after a device loss, D10) the whole chunk runs on the CPU
     /// tail, exactly as [`HybridEngine::step_logits`] runs one token there.
     fn prefill_run(&mut self, gpu: &Gpu, tokens: &[u32]) -> Result<(), EngineError> {
+        if self.device.as_ref().is_some_and(DeviceStacks::is_staged) {
+            // the staged chain has no chunk: the staged path is the per-token one (S19-R106), merge included
+            for &t in tokens {
+                self.run(gpu, t)?;
+                self.history.push(t);
+            }
+            return Ok(());
+        }
         match (self.device.as_mut(), self.tail.as_mut()) {
-            (Some(dev), None) => dev.prefill_tokens(gpu, tokens).map_err(EngineError::from),
+            (Some(dev), None) => match dev.single_mut() {
+                Some(s) => s.prefill_tokens(gpu, tokens).map_err(EngineError::from),
+                None => unreachable!("staged is handled above"),
+            },
             (Some(dev), Some(tail)) => {
-                let residuals = dev.prefill_prefix_host(gpu, tokens)?;
+                let residuals = match dev.single_mut() {
+                    Some(s) => s.prefill_prefix_host(gpu, tokens)?,
+                    None => unreachable!("staged is handled above"),
+                };
                 let e = self.n_embd;
                 if residuals.len() != e * tokens.len() {
                     return Err(EngineError::Gpu(GpuError::Shape(format!(
@@ -1636,12 +1764,54 @@ impl<'a> HybridEngine<'a> {
     /// Weight bytes the device stack actually holds (with a residency, the resident expert stacks only).
     #[must_use]
     pub fn device_expert_bytes(&self) -> u64 {
-        self.device.as_ref().map_or(0, |s| s.memory().weights)
+        self.device.as_ref().map_or(0, DeviceStacks::weight_bytes)
     }
 
     fn run(&mut self, gpu: &Gpu, token: u32) -> Result<(u32, Vec<f32>), EngineError> {
+        if self.device.as_ref().is_some_and(DeviceStacks::is_staged) {
+            // ADR 0018 option (1): one stack per layer, each completed on the host before the next reads its residual
+            let Some(tail) = self.tail.as_mut() else {
+                return Err(EngineError::Gpu(GpuError::Unsupported(
+                    "a staged expert-cache engine needs a CPU tail".into(),
+                )));
+            };
+            let Some(DeviceStacks::Staged(stacks)) = self.device.as_mut() else {
+                unreachable!("checked above")
+            };
+            let mut hidden = Vec::new();
+            for (i, st) in stacks.iter_mut().enumerate() {
+                let host = tail.model.routed_moe(i);
+                hidden = if i == 0 {
+                    st.forward_prefix_with_host(gpu, token, host.as_ref())?
+                        .hidden
+                } else {
+                    st.forward_residual_with_host(gpu, &hidden, host.as_ref())?
+                };
+            }
+            if hidden.len() != self.n_embd {
+                return Err(EngineError::Gpu(GpuError::Shape(format!(
+                    "residual has {} values, want {}",
+                    hidden.len(),
+                    self.n_embd
+                ))));
+            }
+            let pos = tail.state.pos;
+            let x = tail
+                .model
+                .forward_layers(&mut tail.state, hidden, self.k..self.n, pos)
+                .map_err(EngineError::Cpu)?;
+            let logits = tail.model.head(&x).map_err(EngineError::Cpu)?;
+            tail.state.pos += 1;
+            self.pos += 1;
+            return Ok((greedy(&logits), logits));
+        }
         match (self.device.as_mut(), self.tail.as_mut()) {
             (Some(dev), None) => {
+                let Some(dev) = dev.single_mut() else {
+                    return Err(EngineError::Gpu(GpuError::Unsupported(
+                        "a staged expert-cache engine needs a CPU tail".into(),
+                    )));
+                };
                 let out = dev.forward_token(gpu, token)?;
                 let logits = dev.logits_host(gpu)?;
                 self.pos += 1;
@@ -1657,7 +1827,10 @@ impl<'a> HybridEngine<'a> {
                 };
                 let host = host.as_ref();
                 let x = match device {
-                    Some(dev) => dev.forward_prefix_with_host(gpu, token, host)?.hidden,
+                    Some(dev) => match dev.single_mut() {
+                        Some(s) => s.forward_prefix_with_host(gpu, token, host)?.hidden,
+                        None => unreachable!("staged is handled above"),
+                    },
                     None => tail.model.embed(token).map_err(EngineError::Cpu)?,
                 };
                 if x.len() != self.n_embd {
