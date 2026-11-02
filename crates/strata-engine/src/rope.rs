@@ -345,8 +345,9 @@ pub fn rope_text_with_scaling(
     for head in x.chunks_exact_mut(head_dim) {
         for (i, &(c, s)) in cs.iter().enumerate() {
             let (x0, x1) = (head[i], head[i + half]);
-            head[i] = x0 * c - x1 * s;
-            head[i + half] = x0 * s + x1 * c;
+            // llama.cpp's compiled rope: one fma per output (S17c-U12)
+            head[i] = x0.mul_add(c, -(x1 * s));
+            head[i + half] = x0.mul_add(s, x1 * c);
         }
     }
 }
@@ -366,8 +367,8 @@ pub fn rope_text_interleaved_scaling(
     for head in x.chunks_exact_mut(head_dim) {
         for (i, &(c, s)) in cs.iter().enumerate() {
             let (x0, x1) = (head[2 * i], head[2 * i + 1]);
-            head[2 * i] = x0 * c - x1 * s;
-            head[2 * i + 1] = x0 * s + x1 * c;
+            head[2 * i] = x0.mul_add(c, -(x1 * s));
+            head[2 * i + 1] = x0.mul_add(s, x1 * c);
         }
     }
 }

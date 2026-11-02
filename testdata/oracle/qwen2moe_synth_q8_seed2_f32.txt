@@ -1,4 +1,4 @@
-# qwen2moe synthetic oracle output, Q8_0 weights, seed 2 (S17c-U12's known deviation; the general 1e-4 oracle test is seed 55). Regenerate with tools/oracle/README.md; do not edit by hand.
+# qwen2moe synthetic oracle output, Q8_0 weights, a third sampled model (S17c-R008; the engine matches it bit for bit with llama.cpp's arithmetic orders). Regenerate with tools/oracle/README.md; do not edit by hand.
 # model: tiny random qwen2moe (common::Qwen2Opts { quantised: true }), seed 2 (S17c-U12's model 3; the generator uses seed | 1), every large matrix Q8_0, norms and router F32, 3 layers, vocab 96, plus tokenizer.ggml.{model,pre,tokens,merges} as in the F32 fixture
 # gguf_sha256: 3ecf0a87ac03f7e26565525e0167af9baae576490c3f0fee012ab7632a7fda0c
 # gguf_bytes: 263552

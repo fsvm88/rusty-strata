@@ -41,7 +41,7 @@ fn silu_mul(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i < p.n) {
         let x = a[i];
-        o[i] = (x / (1.0 + exp(-x))) * b[i];
+        o[i] = (x / (1.0 + exp_ggml(-x))) * b[i];
     }
 }
 

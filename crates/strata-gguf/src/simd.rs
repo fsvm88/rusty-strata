@@ -28,7 +28,8 @@ fn disabled_by_env() -> bool {
 
 #[cfg(target_arch = "x86_64")]
 fn cpu_has_avx2() -> bool {
-    std::is_x86_feature_detected!("avx2")
+    // every AVX2 x86-64 CPU has FMA; the llama-order Q8_0 kernel needs it
+    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -128,10 +129,10 @@ mod x86 {
     }
 
     /// Entry point for the Q8_0-activation types: only called after `enabled()` confirmed AVX2.
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,fma")]
     pub(super) fn dispatch_q8_0(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<f32> {
         Some(match ty {
-            GgmlType::Q8_0 => q8_0_dot_with(row, d, qs, 34, |b, q8| q8_0_sum(b, q8)),
+            GgmlType::Q8_0 => q8_0_llama(row, d, qs),
             GgmlType::Iq4Nl => q8_0_dot_with(row, d, qs, 18, |b, q8| iq4_nl_sum(b, q8)),
             GgmlType::Q2_0 => q2_0_dot_with(row, d, qs, |b, q8| q2_0_sums(b, q8)),
             _ => return None,
@@ -530,10 +531,32 @@ mod x86 {
         hsum(_mm256_add_epi32(lo, hi))
     }
 
-    /// Exact integer sum of one Q8_0 block (`b[2..34]` against the 32 activations).
-    #[target_feature(enable = "avx2")]
-    fn q8_0_sum(b: &[u8], q8: &[i8]) -> i32 {
-        dot32_i8(&b[2..34], &q8[..32])
+    /// llama.cpp's AVX2 Q8_0 dot order: the 8 exact lane sums of four products, one fma per lane per block, then
+    /// `hsum_float_8`. Bit-identical to `vecdot::q8_0_dot_llama`'s scalar path.
+    #[target_feature(enable = "avx2,fma")]
+    fn q8_0_llama(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+        let order = _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
+        let mut acc = _mm256_setzero_ps();
+        for (i, b) in row.as_chunks::<34>().0.iter().enumerate() {
+            let dall = crate::f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * d[i];
+            let w = load32(&b[2..]);
+            let y = load32_i8(&qs[i * 32..(i + 1) * 32]);
+            let wlo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w));
+            let ylo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(y));
+            let whi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256::<1>(w));
+            let yhi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256::<1>(y));
+            let lo = _mm256_madd_epi16(wlo, ylo);
+            let hi = _mm256_madd_epi16(whi, yhi);
+            let q = _mm256_cvtepi32_ps(_mm256_permutevar8x32_epi32(
+                _mm256_hadd_epi32(lo, hi),
+                order,
+            ));
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(dall), q, acc);
+        }
+        let mut r = _mm_add_ps(_mm256_extractf128_ps::<1>(acc), _mm256_castps256_ps128(acc));
+        r = _mm_add_ps(r, _mm_movehl_ps(r, r));
+        r = _mm_add_ss(r, _mm_movehdup_ps(r));
+        _mm_cvtss_f32(r)
     }
 
     /// Exact integer sum of one IQ4_NL block: nibbles mapped through the IQ4_NL table with `pshufb`.
@@ -687,25 +710,44 @@ mod x86 {
         (sumi1, sumi2)
     }
 
-    /// Eight-lane f32 dot: lane `j` accumulates `a[8k+j] * b[8k+j]` as a rounded product then a rounded sum (no FMA, so
-    /// each lane is the scalar `acc[j] += x * y`), the tail goes into lanes `0..r`, then the same fixed tree.
-    #[target_feature(enable = "avx2")]
+    /// llama.cpp's AVX2 f32 dot: 32 elements per step into four fma accumulators, ggml's reduce and `vhaddps` pair,
+    /// then the two leftover forms (non-fused 8-wide, fused < 8). Bit-identical to `vecdot::dot_f32_scalar`.
+    #[target_feature(enable = "avx2,fma")]
     pub(super) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-        let (ca, ra) = a.as_chunks::<8>();
-        let (cb, rb) = b.as_chunks::<8>();
-        let mut acc = _mm256_setzero_ps();
-        for (x, y) in ca.iter().zip(cb) {
-            // SAFETY: `x` and `y` are live arrays of eight f32 (32 bytes); unaligned loads need no more alignment.
-            let (xv, yv) = unsafe { (_mm256_loadu_ps(x.as_ptr()), _mm256_loadu_ps(y.as_ptr())) };
-            acc = _mm256_add_ps(acc, _mm256_mul_ps(xv, yv));
+        let np = a.len() & !31;
+        let mut acc = [
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+        ];
+        for i in (0..np).step_by(32) {
+            for (j, acc) in acc.iter_mut().enumerate() {
+                // SAFETY: the step bounds `i + j*8 + 8` by `np <= a.len()`; unaligned loads need no alignment.
+                let (x, y) = unsafe {
+                    (
+                        _mm256_loadu_ps(a.as_ptr().add(i + j * 8)),
+                        _mm256_loadu_ps(b.as_ptr().add(i + j * 8)),
+                    )
+                };
+                *acc = _mm256_fmadd_ps(x, y, *acc);
+            }
         }
-        let mut lanes = [0f32; 8];
-        // SAFETY: `lanes` is 32 writable bytes; the store is unaligned.
-        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
-        for (j, (x, y)) in ra.iter().zip(rb).enumerate() {
-            lanes[j] += x * y;
+        let x0 = _mm256_add_ps(_mm256_add_ps(acc[0], acc[2]), _mm256_add_ps(acc[1], acc[3]));
+        let t0 = _mm_add_ps(_mm256_castps256_ps128(x0), _mm256_extractf128_ps::<1>(x0));
+        let t1 = _mm_hadd_ps(t0, t0);
+        let mut sumf = _mm_cvtss_f32(_mm_hadd_ps(t1, t1));
+        let mut i = np;
+        while i + 8 <= a.len() {
+            for j in 0..8 {
+                sumf += a[i + j] * b[i + j];
+            }
+            i += 8;
         }
-        ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
-            + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]))
+        while i < a.len() {
+            sumf = a[i].mul_add(b[i], sumf);
+            i += 1;
+        }
+        sumf
     }
 }

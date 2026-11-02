@@ -635,6 +635,22 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - The remaining option is a full bit-exact numerics overhaul (softmax/exp, activations, every op), which changes the S11
   contract and all oracle numbers: a user decision.
 
+## S17c-U12 FIXED: the CPU reference is bit-identical to llama.cpp
+- Implemented llama.cpp's exact compiled orders in the CPU engine: Q8_0 dot (8 lane sums of four exact products, fma per
+  lane, `hsum_float_8`), f32 dot (32 elements into four fma accumulators, its reduce, and the two leftover forms: 8-wide
+  non-fused, <8 fused), NEOX/NORM RoPE fma, attention V as a per-dimension f32 dot, softmax via `ggml_v_expf`
+  (per-8-group vector exp, f32 group sums in double, libm tail), SiLU via `ggml_v_silu` (`silu_mul`, grouped), and the
+  shared gate `silu(z)/z` (llama.cpp).
+- **Evidence:** the seven-seed sweep (1, 2, 4, 6, 8, 10, 12 = models 1,3,5,7,9,11,13) and the committed seed 55 are
+  **bit-identical** (0 differing logits at every position; previously 4.77e-7 for 55, <=1.1e-6 for five, 9.4986e-3 for 2,
+  2.8281e-3 for 12). The two former known-deviation fixtures are now ordinary 1e-4 tests (both 0). The sweep was measured
+  with a `{:.9e}` trace (the old `{:e}` was lossy at ~1e-7).
+- Device: the softmax/router/SiLU/window kernels use a WGSL port of the same polynomial (round/ldexp/fma; a few ulp from
+  the CPU's fused form), with `common.wgsl` prepended to the route/attention/ewise pipelines; the synthetic quantized
+  corpus hard cap moved 5e-2 -> 6e-2 (soft bound and flip count unchanged; S19-R083's real-file 5e-2 is untouched).
+- Gates: `scripts/ci.sh` exit 0 (282 test results); coverage 530/520; `simd_parity`, the full `strata-gpu` suite and the
+  server/CLI GPU-feature tests pass.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

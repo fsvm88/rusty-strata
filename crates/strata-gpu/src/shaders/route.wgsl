@@ -47,7 +47,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
     // exponentials and their sum; probabilities are e * (1 / sum), as ops::softmax
     var sm = 0.0;
     for (var i = t; i < p.n; i += 256u) {
-        let e = exp(lg[i] - m);
+        let e = exp_ggml(lg[i] - m);
         probs[i] = e;
         sm += e;
     }

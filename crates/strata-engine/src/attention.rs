@@ -371,12 +371,14 @@ fn attend_core(
                 *s = dot(qh, &kbuf[p * hd..(p + 1) * hd]) * scale;
             }
             softmax(&mut scores);
+            // one f32 dot per output dimension over the cells, as llama.cpp's V mul_mat (S17c-U12)
             let o = &mut out[h * hd..(h + 1) * hd];
-            o.iter_mut().for_each(|x| *x = 0.0);
-            for (p, &w) in scores.iter().enumerate() {
-                for (ov, &x) in o.iter_mut().zip(&vbuf[p * hd..(p + 1) * hd]) {
-                    *ov += w * x;
+            let mut col = vec![0f32; n_pos];
+            for (d, ov) in o.iter_mut().enumerate() {
+                for (p, c) in col.iter_mut().enumerate() {
+                    *c = vbuf[p * hd + d];
                 }
+                *ov = dot(&col, &scores);
             }
             if let Some(gate) = gate {
                 for (ov, &gv) in o.iter_mut().zip(&gate[h * hd..(h + 1) * hd]) {

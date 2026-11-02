@@ -24,7 +24,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     if (valid) {
         let e = b * 256u + t;
         let x = g[e];
-        v = (x / (1.0 + exp(-x))) * u[e];
+        v = (x / (1.0 + exp_ggml(-x))) * u[e];
         act[e] = v;
     }
     q8k_block(v, t, b, valid);

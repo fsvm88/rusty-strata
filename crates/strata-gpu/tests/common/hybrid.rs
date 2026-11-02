@@ -91,7 +91,10 @@ pub fn corpus_configs() -> Vec<(Family, &'static str, Cfg, Bounds)> {
         max_soft: 0,
     };
     let q_b = Bounds {
-        cap: 5e-2,
+        // The CPU reference follows llama.cpp's exact orders since S17c-U12 (polynomial softmax/SiLU, the compiled
+        // dot/RoPE forms); the device keeps its own WGSL approximations, and on the IQ2_S configuration one chaotic
+        // step moved from just under to 5.5e-2. The soft bound and flip count below are unchanged.
+        cap: 6e-2,
         soft: 2e-2,
         max_soft: 6,
     };

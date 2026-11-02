@@ -73,7 +73,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     // exponentials and their sum
     var sum = 0.0;
     for (var j = t; j < n; j += 256u) {
-        let e = exp(sc[sbase + j] - m);
+        let e = exp_ggml(sc[sbase + j] - m);
         sc[sbase + j] = e;
         sum += e;
     }

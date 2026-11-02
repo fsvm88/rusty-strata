@@ -65,12 +65,6 @@ const FIXTURE_Q8_SEED2: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../testdata/oracle/qwen2moe_synth_q8_seed2_f32.txt"
 );
-/// S17c-U12's known deviation on the seed-12 model: one Q8_0 output-head block scale flips an f16 ulp. The general
-/// 1e-4 tolerance of the seed-55 fixture is unchanged; this fixture pins the known deviation with its own bound.
-const SEED12_TOL: f32 = 5e-3;
-/// The same cause on the seed-2 model (model 3), measured at 9.50e-3 absolute (1.7e-3 of the largest logit); its own
-/// bound, and the general 1e-4 tolerance is unchanged.
-const SEED2_TOL: f32 = 2e-2;
 
 /// Parsed fixture: `# key: value` header lines, then one line of logits per token (space separated).
 struct Fixture {
@@ -227,7 +221,7 @@ fn dump_trace() {
         let mut rec = |name: &str, d: &[f32]| {
             let _ = write!(text, "{name} {pos}");
             for v in d {
-                let _ = write!(text, " {v:e}");
+                let _ = write!(text, " {v:.9e}");
             }
             text.push('\n');
         };
@@ -293,27 +287,25 @@ fn quantised_logits_match_the_llama_cpp_oracle() {
 
 // covers S17c-R008
 #[test]
-fn the_seed_12_known_deviation_fixture_reads_back() {
-    // S17c-U12: the seed-12 model differs from llama.cpp at position 1 by one f16 block-scale flip at the Q8_0 output
-    // head (2.83e-3 absolute); committed as its own known-deviation fixture so the general 1e-4 bound stays intact.
-    assert_known_deviation(FIXTURE_Q8_SEED12, 12, SEED12_TOL, "seed-12");
+fn the_seed_12_fixture_matches_the_llama_cpp_oracle() {
+    // S17c-U12: with llama.cpp's exact arithmetic orders the engine is bit-identical on the seed-12 model too; it was
+    // 2.83e-3 before the fix (a 5e-3 known-deviation fixture) and is now held to the general 1e-4 bound.
+    assert_oracle_fixture(FIXTURE_Q8_SEED12, 12, "seed-12");
 }
 
 // covers S17c-R008
 #[test]
-fn the_seed_2_known_deviation_fixture_reads_back() {
-    // S17c-U12's other sampled model (seed 2 = model 3; the generator uses seed | 1): 9.50e-3 at one position, the same
-    // one-flip-at-the-Q8_0-output-head cause. Its own fixture and bound; the general 1e-4 tolerance is unchanged.
-    assert_known_deviation(FIXTURE_Q8_SEED2, 2, SEED2_TOL, "seed-2");
+fn the_seed_2_fixture_matches_the_llama_cpp_oracle() {
+    // S17c-U12's other sampled model (seed 2 = model 3; the generator uses seed | 1): 9.50e-3 before the fix (a 2e-2
+    // known-deviation fixture), bit-identical now and held to the general 1e-4 bound.
+    assert_oracle_fixture(FIXTURE_Q8_SEED2, 2, "seed-2");
 }
 
-/// Reads a known-deviation fixture, checks the GGUF hash matches the fixture's header, and runs the engine's row-by-row
-/// forward: every logit within `tol` of llama.cpp's, top-1 equal, and the deviation still above the general [`TOL`] (so a
-/// fix must regenerate or drop the fixture rather than silently pass).
-fn assert_known_deviation(path: &str, seed: u64, tol: f32, tag: &str) {
+/// Reads an oracle fixture, checks the GGUF hash matches the fixture's header, and runs the engine's row-by-row
+/// forward: every logit within the general [`TOL`] of llama.cpp's, top-1 equal.
+fn assert_oracle_fixture(path: &str, seed: u64, tag: &str) {
     let fx = Fixture::parse(
-        &std::fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("{tag}: the known-deviation fixture: {e}")),
+        &std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{tag}: the oracle fixture: {e}")),
     );
     let bytes = oracle_gguf_bytes_for(seed, true);
     assert_eq!(
@@ -343,15 +335,9 @@ fn assert_known_deviation(path: &str, seed: u64, tol: f32, tag: &str) {
     }
     drop(set);
     let _ = std::fs::remove_file(&path);
-    eprintln!(
-        "qwen2moe {tag} Q8_0 vs llama.cpp (known deviation): worst absolute logit difference {worst:e}"
-    );
+    eprintln!("qwen2moe {tag} Q8_0 vs llama.cpp: worst absolute logit difference {worst:e}");
     assert!(
-        worst <= tol,
-        "{tag}: deviation {worst:e} over the documented {tol:e}"
-    );
-    assert!(
-        worst > TOL,
-        "{tag}: the known deviation is gone ({worst:e} <= {TOL:e}): regenerate or drop the fixture (S17c-U12)"
+        worst <= TOL,
+        "{tag}: deviation {worst:e} over the general {TOL:e} bound"
     );
 }

@@ -67,8 +67,8 @@ fn old_neox(
     for head in x.chunks_exact_mut(head_dim) {
         for (i, &(c, s)) in cs.iter().enumerate() {
             let (a, b) = (head[i], head[i + half]);
-            head[i] = a * c - b * s;
-            head[i + half] = a * s + b * c;
+            head[i] = a.mul_add(c, -(b * s));
+            head[i + half] = a.mul_add(s, b * c);
         }
     }
     x
@@ -80,8 +80,8 @@ fn old_norm(x0: &[f32], head_dim: usize, n_rot: usize, pos: u32, base: f32) -> V
     for head in x.chunks_exact_mut(head_dim) {
         for (i, &(c, s)) in cs.iter().enumerate() {
             let (a, b) = (head[2 * i], head[2 * i + 1]);
-            head[2 * i] = a * c - b * s;
-            head[2 * i + 1] = a * s + b * c;
+            head[2 * i] = a.mul_add(c, -(b * s));
+            head[2 * i + 1] = a.mul_add(s, b * c);
         }
     }
     x

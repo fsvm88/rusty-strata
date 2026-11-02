@@ -3,7 +3,7 @@
 use strata_gguf::{GgmlType, GgufError};
 
 use crate::linear::Matrix;
-use crate::ops::{dot, sigmoid, silu, softmax};
+use crate::ops::{dot, silu, silu_mul, softmax};
 
 /// A stack of per-expert matrices stored as one fused 3-D tensor `[cols, rows, n_expert]`.
 ///
@@ -168,9 +168,7 @@ fn swiglu_ffn(
     up.matvec(x, &mut u);
     tr(names[0], &g);
     tr(names[1], &u);
-    for (a, &b) in g.iter_mut().zip(&u) {
-        *a = silu(*a) * b;
-    }
+    silu_mul(&mut g, &u);
     tr(names[2], &g);
     down.matvec(&g, out);
     tr(names[3], out);
@@ -232,7 +230,9 @@ fn shared_part(w: &MoeWeights, x: &[f32], out: &mut [f32], tr: MoeTrace) -> f32 
         tr,
         ["shexp_gate", "shexp_up", "ffn_swiglu", "ffn_shexp"],
     );
-    let gate = sigmoid(dot(&w.sh_gate_inp, x));
+    // llama.cpp: `silu(z) / z` (the batch here is one token, so this is its libm tail path)
+    let z = dot(&w.sh_gate_inp, x);
+    let gate = silu(z) / z;
     tr("shared_expert_gate_sigmoid", &[gate]);
     gate
 }
@@ -420,9 +420,7 @@ pub fn moe_forward_batch_routed_probed_with(
         let mut u = vec![0f32; n * up.rows];
         gate.matmul(&gather, n, &mut g);
         up.matmul(&gather, n, &mut u);
-        for (a, &b) in g.iter_mut().zip(&u) {
-            *a = silu(*a) * b;
-        }
+        silu_mul(&mut g, &u);
         let mut d = vec![0f32; n * e];
         down.matmul(&g, n, &mut d);
         for (k, &(ti, slot)) in items.iter().enumerate() {
@@ -451,14 +449,13 @@ fn shared_batch_add(w: &MoeWeights, xs: &[f32], t: usize, out: &mut [f32]) {
     let mut su = vec![0f32; t * w.sh_up.rows];
     w.sh_gate.matmul(xs, t, &mut sg);
     w.sh_up.matmul(xs, t, &mut su);
-    for (a, &b) in sg.iter_mut().zip(&su) {
-        *a = silu(*a) * b;
-    }
+    silu_mul(&mut sg, &su);
     let mut sd = vec![0f32; t * e];
     w.sh_down.matmul(&sg, t, &mut sd);
     for ti in 0..t {
         let o = &mut out[ti * e..(ti + 1) * e];
-        let gate = sigmoid(dot(&w.sh_gate_inp, &xs[ti * e..(ti + 1) * e]));
+        let z = dot(&w.sh_gate_inp, &xs[ti * e..(ti + 1) * e]);
+        let gate = silu(z) / z;
         for (ov, &v) in o.iter_mut().zip(&sd[ti * e..(ti + 1) * e]) {
             *ov += v * gate;
         }

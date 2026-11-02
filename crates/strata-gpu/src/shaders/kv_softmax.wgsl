@@ -38,7 +38,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 
     var sum = 0.0;
     for (var j = t; j < p.n; j += 256u) {
-        let e = exp(sc[sbase + j] - m);
+        let e = exp_ggml(sc[sbase + j] - m);
         sc[sbase + j] = e;
         sum += e;
     }

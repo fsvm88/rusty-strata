@@ -29,7 +29,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var amax = 0.0;
     for (var i = 0u; i < 32u; i++) {
         let x = g[b * 32u + i];
-        let v = (x / (1.0 + exp(-x))) * u[b * 32u + i];
+        let v = (x / (1.0 + exp_ggml(-x))) * u[b * 32u + i];
         vals[i] = v;
         act[b * 32u + i] = v;
         amax = max(amax, abs(v));

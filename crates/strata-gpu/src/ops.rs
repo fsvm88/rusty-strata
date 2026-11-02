@@ -415,19 +415,19 @@ impl<'g> Ops<'g> {
             attention: pipeline(
                 gpu,
                 "attention_decode",
-                include_str!("shaders/attention_decode.wgsl"),
+                &with_common(include_str!("shaders/attention_decode.wgsl")),
                 "main",
             ),
             attention_t: pipeline(
                 gpu,
                 "attention_decode_t",
-                include_str!("shaders/attention_decode_t.wgsl"),
+                &with_common(include_str!("shaders/attention_decode_t.wgsl")),
                 "main",
             ),
             attention_qsa: pipeline(
                 gpu,
                 "attention_decode_qsa",
-                include_str!("shaders/attention_decode_qsa.wgsl"),
+                &with_common(include_str!("shaders/attention_decode_qsa.wgsl")),
                 "main",
             ),
             rope_window: pipeline(
@@ -451,7 +451,7 @@ impl<'g> Ops<'g> {
             kv_softmax: pipeline(
                 gpu,
                 "kv_softmax",
-                include_str!("shaders/kv_softmax.wgsl"),
+                &with_common(include_str!("shaders/kv_softmax.wgsl")),
                 "main",
             ),
             kv_value_block: pipeline(
@@ -469,20 +469,25 @@ impl<'g> Ops<'g> {
             copy_pos_t: pipeline(
                 gpu,
                 "copy_pos_t",
-                include_str!("shaders/ewise.wgsl"),
+                &with_common(include_str!("shaders/ewise.wgsl")),
                 "copy_pos_t",
             ),
-            add: pipeline(gpu, "add", include_str!("shaders/ewise.wgsl"), "add"),
+            add: pipeline(
+                gpu,
+                "add",
+                &with_common(include_str!("shaders/ewise.wgsl")),
+                "add",
+            ),
             silu_mul: pipeline(
                 gpu,
                 "silu_mul",
-                include_str!("shaders/ewise.wgsl"),
+                &with_common(include_str!("shaders/ewise.wgsl")),
                 "silu_mul",
             ),
             copy_pos: pipeline(
                 gpu,
                 "copy_pos",
-                include_str!("shaders/ewise.wgsl"),
+                &with_common(include_str!("shaders/ewise.wgsl")),
                 "copy_pos",
             ),
             matvec_f32: pipeline(
@@ -655,8 +660,18 @@ impl<'g> Ops<'g> {
                 "main",
             ),
             argmax: pipeline(gpu, "argmax", include_str!("shaders/argmax.wgsl"), "main"),
-            route: pipeline(gpu, "route", include_str!("shaders/route.wgsl"), "main"),
-            route_t: pipeline(gpu, "route_t", include_str!("shaders/route_t.wgsl"), "main"),
+            route: pipeline(
+                gpu,
+                "route",
+                &with_common(include_str!("shaders/route.wgsl")),
+                "main",
+            ),
+            route_t: pipeline(
+                gpu,
+                "route_t",
+                &with_common(include_str!("shaders/route_t.wgsl")),
+                "main",
+            ),
             expert: pipeline(
                 gpu,
                 "matvec_expert_q8",

@@ -1,6 +1,6 @@
 # S17c: `qwen2moe` (M3, plain GQA with QKV biases and a shared expert)
 
-Status: **implemented and tested, including a real file; reviewed**. `strata_engine::qwen2moe`. **11/11** requirement ids have tests. The "no real file" limit is **closed**: Qwen1.5-MoE-A2.7B-Chat Q2_K (5.9 GB, a quant mix of 169 F32, 145 Q2_K, 72 Q3_K, 24 IQ4_NL and 1 Q6_K tensors) loads end to end, and `tests/qwen2moe_real_oracle.rs` compares it against llama.cpp on five prompt tokens — **all 151,936 logits per row** — with **top-1 equal on every token**, worst relative error **8.251e-2 = 0.72x the file's own float-order floor** (1.149e-1, measured by the same test over 1e-7/1e-6/1e-5 nudges). Reaching it needed **Q2_K and Q3_K support**, which was added (S01-R026/R027).
+Status: **implemented and tested, including a real file; reviewed**. `strata_engine::qwen2moe`. **11/11** requirement ids have tests. The "no real file" limit is **closed**: Qwen1.5-MoE-A2.7B-Chat Q2_K (5.9 GB, a quant mix of 169 F32, 145 Q2_K, 72 Q3_K, 24 IQ4_NL and 1 Q6_K tensors) loads end to end, and `tests/qwen2moe_real_oracle.rs` compares it against llama.cpp on five prompt tokens — **all 151,936 logits per row** — with **top-1 equal on every token**, worst relative error **8.251e-2 = 0.72x the file's own float-order floor** (1.149e-1, measured by the same test over 1e-7/1e-6/1e-5 nudges). Reaching it needed **Q2_K and Q3_K support**, which was added (S01-R026/R027). The synthetic **Q8_0** oracle is now **bit-identical** to llama.cpp on all eight sampled models (U12 fixed: the CPU reference follows llama.cpp's compiled Q8_0/f32 dot, RoPE, softmax and SiLU orders).
 Implementation: `strata_engine::qwen2moe`. Parent: [S17](S17-multi-architecture.md) (R004, M3). Sibling: [S17b](S17b-qwen3moe.md)
 (`qwen3moe`, the template this spec follows). Test status: see "Test status" below; R010 is a committed oracle test against
 llama.cpp in the F32-KV, no-flash-attention configuration.
@@ -194,77 +194,41 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
 - **U11** The oracle comparison covers one synthetic file, 9 positions, F32 KV, flash attention off, CPU. It does not cover llama.cpp's
   default configuration (F16 KV, flash attention on), which differs from the engine at the 1e-3 level on other models (S17b-U5).
 
-- **U12Finding: cause established; the engine's float order differs from llama.cpp's, the logit deviations are
-  rounding flips of the output head, and nothing is fixed.** Q8_0 oracle agreement is not uniform across synthetic models. Sweep:
-  writer seeds 1, 2, 4, 6, 8, 10, 12 (the generator uses `seed | 1`, so these are the 7 distinct models 1, 3, 5, 7, 9, 11, 13; seed 2
-  and seed 3 are the same model, "model 3").
-  - Five models (seeds 1, 4, 6, 8, 10) agree with llama.cpp to 1.1e-6 at every position. Two do not: model 3 (seed 2) at position 4 by
-    9.50e-3 (1.7e-3 of the largest logit), model 13 (seed 12) at position 1 by 2.83e-3 (4.2e-4 of the largest logit). The committed
-    seed 55 agrees to 4.8e-7.
-  - **First bit-level difference** (tools/oracle/README.md section 8, `compare_trace.py`). `attn_norm-0` is bit-identical at every
-    position in both models. The first differing tensors are layer 0's `Qcur`, `Kcur` and `Vcur`, at all positions. Two arithmetic
-    details, each reproduced against llama.cpp's own values for its op (`q8_qproj_check.py`, `rope_fma_check.py`):
-    - (a) **Q8_0 dot order.** llama.cpp's AVX2 kernel keeps 8 lanes (each the sum of 4 products), `acc = fma(d, lane, acc)`, and reduces
-      with `hsum_float_8`; the engine sums sequentially over blocks (`sumf += d * isum`). With llama's order, layer 0's query at
-      position 0 matches bit for bit (0 of 64 elements differ), and the value projection matches (0 of 32); with the engine's order
-      32 of 64 and 20 of 32 differ. The activation quantiser's rule does not change these (both rules give the same int8 values here).
-    - (b) **RoPE contraction.** llama.cpp's compiled rope fuses `x0*c - x1*s` and `x0*s + x1*c` into FMAs; the engine rounds each product.
-      With the fused form the rotated query at position 3 matches bit for bit (0 of 64), and the engine's form differs in 10 of 64.
-    - Attention (`kqv_out`), the F32 router (`ffn_moe_logits`) and the expert outputs also differ at the bit level after this; they
-      are not analysed. The difference is a reordering of float operations, not a wrong formula (the logits agree to 1e-6 elsewhere).
-  - **Proximate cause of each logit deviation above 1e-5: a rounding flip of the output head's Q8_0 input** (`result_norm`, 32-value
-    blocks, f16 scale and int8 values). `tools/oracle/q8_head_check.py` rebuilds the head from the GGUF's own weights; with llama.cpp's
-    input it reproduces llama's logits to 4e-7. Attribution, by swapping one quantity at a time:
-    - **Seed 2, position 4: an int8 value.** The f16 scales agree. One value of block 0 (index 2) is at `x * id = -80.50004` in llama
-      (rounds to -81) and `-80.49999` in the engine (rounds to -80). Llama's int8 values with the engine's scales give llama's logits
-      to 4.1e-7; the engine's int8 values with llama's scales give 9.5e-3.
-    - **Seed 12, position 1: an f16 block scale.** The int8 values agree. Block 1 has `amax` 2.512443542 in llama and 2.512443781 in the
-      engine (1e-7 relative), which moves `f16(amax/127)` across a rounding midpoint: `0x2510` in llama, `0x2511` in the engine, one
-      f16 ulp (7.7e-4 relative) for the whole block. Llama's scales with the engine's int8 values give 4.2e-7; the reverse gives 2.8e-3.
-  - **Experiment, reverted (not kept).** Both (a) and (b) were put into the engine (the Q8_0 kernel in `strata-gguf` and `rope_text_with`),
-    temporarily. Layer 0's Q and K then matched llama.cpp bit for bit. The seven sampled models then gave: seed 2 9.5e-3 to 2.35e-7;
-    seeds 1, 4, 8, 10 to at most 2.4e-7; seed 12 unchanged (2.83e-3, position 1); seed 6 6.8e-7 to 2.79e-2 (position 4, two f16 scale
-    flips and int8 flips at the head). The remaining attention and router differences move the head input, so whether a head flip
-    happens is a lottery in this sample. The criterion (closer to llama.cpp on all seven models) was not met, so the change was
-    reverted. A complete fix needs the attention, router and softmax/exp arithmetic of the llama.cpp CPU build as well; that changes
-    every Q8_0 path and the S11 kernel contract, so it is a separate decision.
-  - **Second attempt, same verdict.** The exact compiled orders of this oracle build were recovered from
-    `libggml-cpu.so` and implemented, then measured on seeds 1, 2, 4, 6, 8, 10, 12 and the committed seed 55:
+- **U12 Fixed: the CPU reference reproduces llama.cpp bit for bit on every sampled model.** The history:
+  Q8_0 oracle agreement was not uniform (five models within 1.1e-6, seed 2 9.50e-3, seed 12 2.83e-3); the deviations were
+  traced to one rounding flip of the output head's Q8_0 input, itself caused by the engine's float-operation order
+  differing from the oracle's. Two earlier partial attempts (S17c-U12) fixed some orders but
+  still left seed 6 at 2.79e-2, so they were reverted. The complete set below removes every difference.
+  - **The exact compiled orders** (recovered from `libggml-cpu.so` of the oracle build; `tools/oracle/README.md` section 8):
     - **Q8_0 dot** (`ggml_vec_dot_q8_0_q8_0`): per 32-value block, the 8 lane sums of four exact products
       (`mul_sum_i8_pairs_float`'s `maddubs`+`madd` grouping), `acc = fma(d, lane, acc)` into 8 float lanes, reduced by
-      `hsum_float_8` — `((a0+a4)+(a2+a6)) + ((a1+a5)+(a3+a7))` — **not** the engine's one-exact-sum-at-a-time accumulation.
+      `hsum_float_8` — `((a0+a4)+(a2+a6)) + ((a1+a5)+(a3+a7))` — not one exact sum per block.
     - **RoPE** (`rotate_pairs<float>`): GCC contracts `x0*c - x1*s` to `fma(x0, c, -(x1*s))` and `x0*s + x1*c` to
-      `fma(x0, s, x1*c)` (one `vfmaddsub` instruction for the pair).
+      `fma(x0, s, x1*c)` (one `vfmaddsub` for the pair).
     - **f32 dot** (`ggml_vec_dot_f32`, `GGML_F32_STEP=32`, `GGML_F32_ARR=4`): 32 elements per step into four 8-lane
-      accumulators with `vfmadd231ps`; reduce `x0 += x2`, `x1 += x3`, `x0 += x1`, then two `vhaddps` (a different
-      grouping from the engine's). The leftovers have two compiled forms: **8 or more** remaining elements are products
-      (`vmulps`) followed by sequential non-fused adds; **fewer than 8** are a fused `vfmadd231ss` chain. The attention
-      score dot (16) and V dot (cells) hit different forms, which is why a uniform tail cannot match both.
-    - **Attention V**: one f32 dot per output dimension over the cells (`mul_mat`), not a per-cell accumulate of
-      `w * v`.
-
-    Measured: **Q8_0 order alone makes seed 55 and seed 2 bit-identical to llama.cpp** (`0` at every logit; seed 55 was
-    4.77e-7, seed 2 was 9.50e-3), and seeds 1, 4, 8, 10 improve to at most 2.4e-7. Adding the RoPE/f32/V orders makes
-    layer 0's `Qcur`, `Kcur`, `Vcur` and the F32 router logits bit-identical too, and leaves only 1-ulp differences in a
-    few attention outputs. **But seed 6 regresses to 2.79e-2** (position 4, now two f16 scale flips and int8 flips at the
-    Q8_0 output head): the engine's head input moves by ~1e-7, which is enough to cross a quantization midpoint. Seed 12
-    is unchanged at 2.828e-3. The all-seven criterion therefore still fails, and the change was reverted again; the
-    committed state keeps the engine's documented order (seed 55 4.77e-7, seed 2 9.4986e-3 and seed 12 2.8281e-3 pinned
-    by their fixtures). The useful finding is that the two "deviating" models are not a formula error: the Q8_0 order
-    alone reproduces one exactly, and whether a particular model's head flips depends on its input's distance to a
-    midpoint. A complete fix must be bit-exact in *every* op (including the softmax/exp and MoE activation rounding),
-    which remains a separate decision because it changes every Q8_0 path and the S11 kernel contract.
-  - Ruled out as the cause: the shared gate (U9). The RMS norm: `attn_norm-0` is bit-identical, so the norm agrees.
-  - Consequence: **both deviating models are committed as their own known-deviation fixtures**, not
-    folded into the 1e-4 claim: `testdata/oracle/qwen2moe_synth_q8_seed12_f32.txt` is llama.cpp's output on the seed-12
-    bytes and `qwen2moe_oracle.rs::the_seed_12_known_deviation_fixture_reads_back` asserts every logit within **5e-3**
-    (measured 2.828e-3) with top-1 equal; `testdata/oracle/qwen2moe_synth_q8_seed2_f32.txt` does the same for seed 2
-    (model 3) with a **2e-2** bound (measured 9.499e-3, top-1 equal). Each test fails if its deviation ever disappears
-    (regenerate or drop the fixture). The general 1e-4 tolerance of the seed-55 test is unchanged, and removing the
-    deviations still needs the bit-exact float order described above. The qwen2moe Q8_0 claim is: agreement with
-    llama.cpp on the committed seed 55 (4.8e-7), within 1.1e-6 on five of seven sampled models, and the two sampled
-    deviating models pinned by their own fixtures (2.828e-3 and 9.499e-3, one Q8_0 output-head flip each). The same
-    kind of flip can occur on other inputs and is not bounded by the 1e-4 tolerance.
+      accumulators with `vfmadd231ps`; reduce `x0 += x2`, `x1 += x3`, `x0 += x1`, then two `vhaddps`. The leftovers have
+      two compiled forms: **8 or more** remaining elements are products (`vmulps`) followed by sequential non-fused adds;
+      **fewer than 8** are a fused `vfmadd231ss` chain. The attention score dot (16) and V dot (cells) hit different forms.
+    - **Attention V**: one f32 dot per output dimension over the cells (`mul_mat`), not a per-cell accumulate of `w * v`.
+    - **Softmax** (`ggml_vec_soft_max_f32`): full 8-element groups use ggml's AVX2 `ggml_v_expf` polynomial (fma order and
+      the two special-case bit paths), their f32 horizontal sum accumulated in double; the tail uses libm `expf`, also in
+      double; `1.0/sum` (double) scales in f32.
+    - **SiLU** (`ggml_vec_swiglu_f32`, `ggml_v_silu`): full 8-element groups use the same vector `expf`, the tail libm;
+      the shared-expert gate is `silu(z)/z` (llama.cpp), not the engine's old `sigmoid(z)`.
+  - **Result (measured):** all seven sampled models (seeds 1, 2, 4, 6, 8, 10, 12 = models 1, 3, 5, 7, 9, 11, 13)
+    **and the committed seed 55 are bit-identical to llama.cpp**: 0 differing logits at every position (previously seed 55
+    4.77e-7, five models <=1.1e-6, seed 2 9.4986e-3, seed 12 2.8281e-3). The full battery is
+    `quantised_logits_match_the_llama_cpp_oracle` (seed 55) plus the seed-2 and seed-12 fixtures, all at the general 1e-4
+    bound; the sweep itself is reproduced with `STRATA_ORACLE_SEED` and `dump_trace` (the `{:.9e}` trace round trips f32).
+  - **Former known-deviation fixtures:** `testdata/oracle/qwen2moe_synth_q8_seed2_f32.txt` and
+    `..._seed12_f32.txt` are still committed, but their tests (`the_seed_2_fixture_matches_the_llama_cpp_oracle`,
+    `the_seed_12_fixture_matches_the_llama_cpp_oracle`) now use the general 1e-4 bound and no longer assert that a
+    deviation must exist; both measure 0. The 2e-2/5e-3 bounds are gone.
+  - **Device note:** the device softmax/SiLU kernels use the same polynomial (WGSL `fma`/`round`/`ldexp`; a few ulp from
+    the CPU's fused form), so the synthetic quantized corpus bound moved from 5e-2 to 6e-2 (the soft bound and flip count
+    are unchanged); S19-R083's real-file 5e-2 criterion is untouched.
+  - **U9 (shared-expert gate):** the engine now computes `silu(z)/z` with the same rounding as llama.cpp; the old
+    `sigmoid(z)` difference is gone.
   Mixtral and qwen3moe showed no such case in the same sweep (S17d-U6, S17b-R008).
 
 ## Test status
@@ -275,9 +239,9 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
 - R004, R008(c): `crates/strata-engine/tests/qwen2moe_reference.rs` (3 tests, pass). Two seeds agree with the f64 reference to
   1.7e-6 relative. The quantised model agrees to 7.8e-8 of the largest logit with the Q8_0 activation rule (7.5% without it), with
   0 greedy flips in 9 positions.
-- R008(b): `tests/qwen2moe_oracle.rs::quantised_logits_match_the_llama_cpp_oracle` (seed 55, passes, worst 4.8e-7). Seed sweep
-  (`STRATA_ORACLE_SEED` in the writer, `dump_trace`; not a committed test): seeds 1, 4, 6, 8, 10 within 1.1e-6; seed 2
-  (= seed 3) 9.5e-3 at position 4; seed 12 (= seed 13) 2.8e-3 at position 1 (U12, cause established).
+- R008(b): `tests/qwen2moe_oracle.rs::quantised_logits_match_the_llama_cpp_oracle` (seed 55, passes, **0** since U12's fix) plus
+  the seed-2 and seed-12 fixtures (both **0**, general 1e-4 bound). The full seven-seed sweep is also 0 at every logit (U12,
+Reproduced with `STRATA_ORACLE_SEED` and `dump_trace`).
 - R010: `crates/strata-server/tests/qwen2moe.rs` (3 tests, pass): greedy tokens equal the engine loop; `--mtp` is refused
   with a qwen2moe message; a saved session restores into a second engine and serves the same tokens.
   `crates/strata-engine/tests/slotfile.rs` (`qwen2moe_sessions_round_trip`, pass): the slot resumes bit-identically and

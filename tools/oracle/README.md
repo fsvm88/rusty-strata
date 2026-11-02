@@ -251,6 +251,12 @@ Putting both arithmetic details into the engine was tried and reverted (the samp
 The llama.cpp side of the trace does not change llama's output: the traced and untraced harnesses print byte-identical logits (seed 12,
 and the committed f32 fixture body for the f32 model).
 
+**Status: fixed.** The full set of compiled orders was ported into the engine (Q8_0 dot, f32 dot including its two leftover
+forms, RoPE fma, attention V, `ggml_v_expf` softmax and SiLU, `silu(z)/z`), and the seven-seed sweep plus the committed seed 55 are
+**bit-identical** to llama.cpp (0 differing logits). The two deviating models' fixtures are now ordinary 1e-4 oracle fixtures. The
+engine's trace writer uses `{:.9e}` so the trace round-trips f32 (the earlier `{:e}` was lossy at ~1e-7 and made the sweep look
+non-zero).
+
 ## 9. SentencePiece (`llama`) tokenizer goldens (S02-R041, R042)
 
 `tokenize_batch.c` takes an optional fourth argument, `ADD_SPECIAL` (default 0; the BPE goldens are unchanged). `detokenize_batch.c` is

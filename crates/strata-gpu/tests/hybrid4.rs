@@ -24,6 +24,10 @@ const START: u32 = 3;
 /// the device layers of config B at 4.5e-3, config A at K >= 3 at 1.1e-2). The bound is not a precision claim beyond
 /// that: the fixture's chain is ill-conditioned, so the per-layer tests (S19-R093) carry the tight checks.
 const LOGIT_BOUND: f64 = 2e-2;
+/// The CPU's own floor for the PLE/BF16 shape (3.2e-2, `the_cpu_noise_floor_is_reported` config D): since the CPU now
+/// uses llama.cpp's polynomial softmax/SiLU (S17c-U12) while the device keeps WGSL's `exp`, the device-vs-CPU bound for
+/// this shape is the CPU's sensitivity, not the tightest configuration's floor.
+const LOGIT_BOUND_PLE: f64 = 3.5e-2;
 /// The reserve of the placement tests: 1000 bytes, so the arithmetic is visible (the product default is 700 MiB).
 const RESERVE: u64 = 1000;
 
@@ -229,7 +233,7 @@ fn reset_reuses_the_engine_and_zeroes_the_device_state() {
             &mut eng,
             &cpu,
             START,
-            LOGIT_BOUND,
+            LOGIT_BOUND_PLE,
             TOKENS,
         );
         assert_eq!(eng.positions(), TOKENS);
@@ -242,7 +246,7 @@ fn reset_reuses_the_engine_and_zeroes_the_device_state() {
             &mut eng,
             &cpu,
             7,
-            LOGIT_BOUND,
+            LOGIT_BOUND_PLE,
             TOKENS,
         );
         println!(

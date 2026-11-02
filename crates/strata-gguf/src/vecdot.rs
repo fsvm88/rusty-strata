@@ -171,22 +171,39 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     simd::dot_f32(a, b).unwrap_or_else(|| dot_f32_scalar(a, b))
 }
 
-/// The scalar eight-lane f32 dot (the reference order for [`dot_f32`]).
+/// The scalar f32 dot in llama.cpp's AVX2 order: 32 elements per step into four 8-lane fma accumulators, the
+/// `GGML_F32x8_REDUCE`/`vhaddps` reduction, then the leftovers in the two compiled forms (S17c-U12): eight or more
+/// remaining elements are products followed by sequential non-fused adds, fewer than eight are a fused chain.
 #[must_use]
 pub fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
-    let mut acc = [0f32; 8];
-    let (ca, ra) = a.as_chunks::<8>();
-    let (cb, rb) = b.as_chunks::<8>();
-    for (x, y) in ca.iter().zip(cb) {
-        for j in 0..8 {
-            acc[j] += x[j] * y[j];
+    let np = a.len() & !31;
+    let mut acc = [[0f32; 8]; 4];
+    for i in (0..np).step_by(32) {
+        for (j, lane) in acc.iter_mut().enumerate() {
+            for (l, acc) in lane.iter_mut().enumerate() {
+                let at = i + j * 8 + l;
+                *acc = a[at].mul_add(b[at], *acc);
+            }
         }
     }
-    for (j, (x, y)) in ra.iter().zip(rb).enumerate() {
-        acc[j] += x * y;
+    let mut r = [0f32; 8];
+    for (l, r) in r.iter_mut().enumerate() {
+        *r = (acc[0][l] + acc[2][l]) + (acc[1][l] + acc[3][l]);
     }
-    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+    let mut sumf = ((r[0] + r[4]) + (r[1] + r[5])) + ((r[2] + r[6]) + (r[3] + r[7]));
+    let mut i = np;
+    while i + 8 <= a.len() {
+        for j in 0..8 {
+            sumf += a[i + j] * b[i + j];
+        }
+        i += 8;
+    }
+    while i < a.len() {
+        sumf = a[i].mul_add(b[i], sumf);
+        i += 1;
+    }
+    sumf
 }
 
 /// Sum of `q8[l] * v[l]` over one 32-value group, exact in i32 (written as a plain reduction so it vectorises).
@@ -735,15 +752,39 @@ pub(crate) fn q8_0_dot_with(
 
 /// Q8_0 weights (34-byte blocks): `sum_j w[j] * y[j]` per block.
 fn q8_0(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
-    q8_0_dot_with(row, d, qs, 34, q8_0_sum_scalar)
+    q8_0_dot_llama(row, d, qs, q8_0_lanes_scalar)
 }
 
-pub(crate) fn q8_0_sum_scalar(b: &[u8], q8: &[i8]) -> i32 {
-    b[2..34]
-        .iter()
-        .zip(q8)
-        .map(|(&w, &y)| i32::from(w as i8) * i32::from(y))
-        .sum()
+/// llama.cpp's AVX2 Q8_0 accumulation order: per block the 8 lane sums of four exact products, fused into 8 float
+/// accumulators with `acc = fma(dall, lane, acc)`, reduced by `hsum_float_8` (S17c-U12).
+pub(crate) fn q8_0_dot_llama(
+    row: &[u8],
+    d: &[f32],
+    qs: &[i8],
+    lanes: impl Fn(&[u8], &[i8]) -> [i32; 8],
+) -> f32 {
+    let mut acc = [0f32; 8];
+    for (i, b) in row.as_chunks::<34>().0.iter().enumerate() {
+        let dall = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * d[i];
+        let q = lanes(b, &qs[i * 32..(i + 1) * 32]);
+        for (a, &q) in acc.iter_mut().zip(&q) {
+            *a = dall.mul_add(q as f32, *a);
+        }
+    }
+    ((acc[0] + acc[4]) + (acc[2] + acc[6])) + ((acc[1] + acc[5]) + (acc[3] + acc[7]))
+}
+
+/// The 8 lane sums of one Q8_0 block: lane `l` is the exact sum of products `4l..4l+4`.
+pub(crate) fn q8_0_lanes_scalar(b: &[u8], q8: &[i8]) -> [i32; 8] {
+    let mut lanes = [0i32; 8];
+    for (l, lane) in lanes.iter_mut().enumerate() {
+        let mut s = 0i32;
+        for j in 0..4 {
+            s += i32::from(b[2 + 4 * l + j] as i8) * i32::from(q8[4 * l + j]);
+        }
+        *lane = s;
+    }
+    lanes
 }
 
 /// IQ4_NL weights (18-byte blocks, 16 nibbles, the IQ4_NL table): `sum_j y[j]*kv[lo_j] + y[j+16]*kv[hi_j]` per block.
