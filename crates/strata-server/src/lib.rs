@@ -14,6 +14,7 @@ pub mod metrics;
 pub mod openai;
 pub mod prompt;
 pub mod prompt_cache;
+pub mod reply;
 pub mod responses;
 pub mod security;
 pub mod slots;
@@ -859,6 +860,9 @@ fn spawn_generation(
                 &mut calls,
             );
         }
+        // SentencePiece replies start with the `▁` space; strip at most one (S02-O7) before anything reads the text, so
+        // the streamed and collected bodies agree.
+        let mut reply_start = reply::ReplyStart::new();
         // a bug in the engine ends this request with an error; it must not wedge the server (spec S13-R005)
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             engine.generate(&gen_req, &cancel, &mut |id| {
@@ -866,7 +870,7 @@ fn spawn_generation(
                 if let Ok(text) = detok.push(tok, id)
                     && !text.is_empty()
                 {
-                    let pieces = think.push(&text);
+                    let pieces = reply_start.filter(think.push(&text));
                     route(
                         pieces,
                         !think.in_reasoning(),

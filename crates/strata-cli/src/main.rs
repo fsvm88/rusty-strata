@@ -744,11 +744,14 @@ fn generate(
     };
     let cancel = AtomicBool::new(false);
     let mut produced = 0usize;
+    // the same one-space strip as the server, so `generate` prints what a client receives (S02-O7)
+    let mut reply_start = strata_server::reply::ReplyStart::new();
     let stats = engine
         .generate(&req, &cancel, &mut |id| {
             first.get_or_insert_with(|| start.elapsed());
             produced += 1;
             if let Ok(t) = detok.push(tok, id) {
+                let t = reply_start.first_text(t);
                 let _ = write!(out, "{t}");
                 let _ = out.flush();
             }

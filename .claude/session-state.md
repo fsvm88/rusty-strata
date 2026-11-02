@@ -359,6 +359,21 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - **State:** 530 requirement ids, 514 covered; 205 test binaries green; S17c/S17d status lines and README updated - every
   shipped architecture now has real-file evidence.
 
+## S02-O7: a reply strips at most one leading space
+- **Decision (user):** strip it. `crates/strata-server/src/reply.rs` (new) holds `ReplyStart`: it removes at most one U+0020
+  from the first **content** piece of a reply, and nothing else. Wired in `lib.rs` where the engine's pieces are routed, so
+  streaming, non-streaming and all three APIs see the same text; `strata generate` applies the same filter.
+- **Why unconditional:** the space is the `▁` piece, not `add_space_prefix`. Mixtral's GGUF sets that flag to **false** and
+  still starts a reply with a space, so gating on it (the first attempt) left exactly the measured model unfixed.
+- **Measured** (Mixtral-8x7B Q2_K, real weights): `generate --chat` prints `Hello can be shortened to`; over HTTP
+  `stream: false` and `stream: true` both return exactly `'Hello can be shortened to'` (deltas `Hello`, ` can`, …).
+- **Not testable through the mock engine:** `ThinkSplitter` consumes the whitespace right after `</s>` (`lead`), so a scripted
+  reply can never present a leading space at the content boundary. The mock-based test was dropped; the rule has 5 unit tests
+  in `reply.rs`, and the end-to-end evidence is the real-model run above.
+- **O8 measured too:** Mixtral's template starts with `{{- bos_token }}`, `add_bos_token = 1`, and the prompt ids are
+  `[1, 733, 16289, …]` — exactly one BOS. Recommendation: keep as is.
+- **Gates:** fmt, clippy `-D warnings`, `cargo test --workspace` (205 binaries) all green.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*
