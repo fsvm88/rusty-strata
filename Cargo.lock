@@ -2580,6 +2580,7 @@ version = "0.0.1"
 dependencies = [
  "strata-engine",
  "strata-gguf",
+ "strata-gpu",
  "strata-template",
  "strata-tok",
 ]
