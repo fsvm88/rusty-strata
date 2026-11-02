@@ -436,6 +436,21 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
 - Not started: the partial upload, the kernels reading slots, the host-fallback merge, the engine wiring, `/v1/vram`, the
   adaptive tier.
 
+## expert cache slices 3 and 4-design (queue point 5 continued)
+- **Slice 2** (`790bc9c`): the device MoE layer over a residency slot map. All-resident map `to_bits`-equal to the old
+  path on every traced stage, ids and output; a partial map covering the routed set bit-equal; a held-out expert reported
+  exactly and contributing `+0.0`.
+- **Slice 3** (`ebe27da`): `MoeLayer::forward_with_host` reads the skip report, the routes and the layer's `h2`, computes
+  the missing experts with `moe::experts_contribution` and adds them in router order. Test: 8 experts, expert 0 held out,
+  12 tokens, **5 merged (Q8_0) and 1 (Q4_K), worst rel err 8.0e-8 and 2.2e-7** (bound 1e-3). The test fails if no token
+  routes to the held-out expert.
+- **S19-R032** (`99dae3a`): the bench now asserts its protocol invariants (rotation size, every step timed, positive
+  timings, per-call bytes) and is tagged; throughput still printed only. First run with the assertions (Q2_K): 7.55x and
+  6.54x the CPU kernel. Coverage 530/516, S19 107/116.
+- **Slice 4 design** (`e27ad0f`): the device Stack records all K layers in one submission, so a split layer cannot be
+  completed between layers; ADR 0018 records the staged per-layer option (~10 ms/token of readbacks at the measured 80 us
+  round trip, a deliberate change to R001's shape) and the last-layer-only shortcut. Not built.
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*
