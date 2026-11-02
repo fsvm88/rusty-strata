@@ -687,3 +687,62 @@ enum Single {
     Dense(Box<DenseLayer>),
     Moe(Box<MoeLayer>),
 }
+
+// covers S19-R001
+#[test]
+fn one_graph_submission_per_token_and_per_chunk() {
+    let Some(gpu) = gpu_or_skip("one_graph_submission_per_token_and_per_chunk") else {
+        return;
+    };
+    let ops = Ops::new(&gpu);
+    let mut rng = Rng::new(0x5EED_0042);
+    let built = build_layers(&mut rng);
+    let head_norm: Vec<f32> = unit_vec(&mut rng, E)
+        .iter()
+        .map(|v| 1.0 + 0.2 * v)
+        .collect();
+    let head_w = kquant_rows(&mut rng, WeightKind::Q6K, VOCAB, E, 2e-3);
+    let specs: Vec<StackLayer> = built.iter().map(Built::spec).collect();
+    let head = Head {
+        kind: WeightKind::Q6K,
+        vocab: VOCAB,
+        norm: &head_norm,
+        w: &head_w,
+        eps: EPS,
+    };
+    // A device embedding, so a token id is the input (this is the path the server's dense engines take).
+    let embed_rows = kquant_rows(&mut rng, WeightKind::Q4K, VOCAB, E, 2e-3);
+    let embed = strata_gpu::Embedding {
+        kind: strata_gpu::EmbedKind::Q4K,
+        table: &embed_rows,
+        vocab: VOCAB,
+        tied: false,
+    };
+    let mut stack = Stack::new_with_embedding(&ops, &specs, &embed, &head, true).expect("stack");
+
+    // One token: the graph is recorded into one encoder and submitted once (the readback copies are not graph
+    // submissions; see `Gpu::graph_submissions`).
+    for token in 0..3u32 {
+        let before = gpu.graph_submissions();
+        stack.forward_token(&gpu, token).expect("token");
+        assert_eq!(
+            gpu.graph_submissions() - before,
+            1,
+            "token {token} must be exactly one graph submission"
+        );
+    }
+
+    // A chunk is one submission per chunk as well (S19-R106 batches the submissions, S19-R108 keeps that). A traced
+    // stack has no chunked prefill (its taps are one token's), so this uses an untraced one.
+    let mut chunked =
+        Stack::new_with_embedding(&ops, &specs, &embed, &head, false).expect("untraced stack");
+    let tokens = [3u32, 4, 5];
+    let before = gpu.graph_submissions();
+    chunked.prefill_tokens(&gpu, &tokens).expect("chunk");
+    assert_eq!(
+        gpu.graph_submissions() - before,
+        1,
+        "a chunk of {} tokens must be one graph submission",
+        tokens.len()
+    );
+}

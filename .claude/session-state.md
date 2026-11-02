@@ -392,6 +392,14 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
   Limits stated in the spec: no `layer_probe` for qwen2moe, so no S19-R083 (a) per-op check on this file; no timing; no
   mutation test for the two new kernels.
 
+## S19-R001 measured (queue point 2)
+- `Gpu::graph_submissions()` counts the graph command buffers handed to the queue; readback copies and upload flushes are
+  not counted, so it is the number of graph executions, not of queue calls.
+- New `tests/stack.rs::one_graph_submission_per_token_and_per_chunk` asserts **exactly one** per token (three tokens) and
+  exactly one for a three-token chunk; the chunk half needs an untraced stack (a traced one has no chunked prefill).
+- S19-R001's "no counter or assertion checks it" note is replaced by the measurement. Gates: fmt, clippy, `strata-gpu`
+  (44 binaries), workspace (205).
+
 ## resume queue (user: "All of them, in order")
 Status values: todo / in progress / done / blocked (needs a user decision).
 1. **Docs sync + `AGENTS.md`** — restore the tracked `AGENTS.md` symlink; bring the current-state G5/G6/G7 and "Stub, untested, or unmeasured" claims in `ai-docs/README.md` in line with S19/CLAUDE. *done (see the commit).*

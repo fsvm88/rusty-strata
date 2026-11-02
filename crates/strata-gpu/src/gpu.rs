@@ -144,6 +144,9 @@ pub struct Gpu {
     pending: Mutex<Option<GpuError>>,
     /// Bytes of every device buffer this handle has created (exact; freed buffers are not subtracted).
     created: AtomicU64,
+    /// Graph submissions so far (S19-R001): how many times a recorded command buffer was handed to the queue. Upload
+    /// flushes and readback copies are not counted, so this is the number of *graph* executions, not of queue calls.
+    graph_submissions: AtomicU64,
 }
 
 impl Gpu {
@@ -212,6 +215,7 @@ impl Gpu {
                 shared,
                 pending: Mutex::new(None),
                 created: AtomicU64::new(0),
+                graph_submissions: AtomicU64::new(0),
             }))
         })
     }
@@ -570,9 +574,17 @@ impl Gpu {
         self.queue.write_buffer(buf, 0, data);
     }
 
-    /// Finishes `enc` and submits it.
+    /// Finishes `enc` and submits it: one *graph* submission (S19-R001 counts these).
     pub(crate) fn submit(&self, enc: wgpu::CommandEncoder) {
+        self.graph_submissions.fetch_add(1, Ordering::Relaxed);
         self.queue.submit(Some(enc.finish()));
+    }
+
+    /// Graph submissions so far (S19-R001): one per recorded graph handed to the queue. A token's readback and the
+    /// upload flushes are not counted, so a token with no chunking adds exactly one.
+    #[must_use]
+    pub fn graph_submissions(&self) -> u64 {
+        self.graph_submissions.load(Ordering::Relaxed)
     }
 
     pub(crate) fn encoder(&self) -> wgpu::CommandEncoder {
