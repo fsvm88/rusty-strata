@@ -75,7 +75,7 @@ serialized by a mutex.
   Q2_K** puts **11 of 32 layers** on the device, **top-1 5/5**, worst **6.210e-2 = 0.34x the file's 1.804e-1 floor**.
 - `crates/strata-hip/tests/qwen35_real_hip.rs` (ignored, hand-run): the real **Qwen3.6-35B-A3B IQ2_M** file puts
   **21 of 40 layers** (GDN and attention mixed) on the device under 6144 MiB; teacher-forced on the five-token CPU oracle
-  prompt: **top-1 5/5, worst 7.122e-2**. The qwen35 model is numerically sensitive (the CPU-vs-llama layer oracle's
+  prompt: **top-1 5/5, worst 4.999e-2**. The qwen35 model is numerically sensitive (the CPU-vs-llama layer oracle's
   worst is 6.94e-2), so no self-generated text-equality claim is made on this pack.
 - `crates/strata-hip/tests/qwen4_real_hip.rs` (ignored, hand-run): the real **Swift IQ2_XS** pack (68 GB, two shards)
   puts **7 of 48 layers** on the device under 6144 MiB (the PLE layer stays on the CPU); teacher-forced on the five-token

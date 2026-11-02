@@ -727,7 +727,7 @@ tied head, `forward_token`, `reset`, `logits_host`), `layer.rs` (`AttnArch`, `At
   text sections (extra-track pairs unrotated); QK norm+RoPE with `n_rot < head_dim`; shared-expert MoE with renormalised
   top-k. Reset zeroes conv/recurrent state; CPU tail is the remaining layers + head.
 - **Evidence:** real Qwen3.6-35B-A3B IQ2_M under 6144 MiB, 21 of 40 layers on the device, teacher-forced five-token CPU
-  prompt: **top-1 5/5, worst 7.122e-2** (the qwen35 CPU-vs-llama layer oracle's worst is 6.94e-2; no self-generated text
+  prompt: **top-1 5/5, worst 4.999e-2** (the qwen35 CPU-vs-llama layer oracle's worst is 6.94e-2; no self-generated text
   equality is claimed on this sensitive pack). Server: `HipEngine::open_with_budget` loads it and reports
   "qwen35moe 21 of 40 layers". The direct real model test passes.
 - **Still not ported:** `qwen4exp` — hyper-connections, PLE, QSA, sigmoid-gated delta net; its pack also needs IQ2_S/
