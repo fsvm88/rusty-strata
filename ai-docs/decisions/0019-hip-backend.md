@@ -323,12 +323,17 @@ kernels, Q6_K speed, and the QSA top-k on the device.
 - *Q6_K matvec, one thread per (row, block, lane)* (`k_matvec_q6k_lanes`): the eight integer lane sums are computed by
   their own threads, and the float chain is unchanged, so the output is bit-identical (`exact_kernels_hip.rs`, the full
   suite). Interleaved A/B, release build, `rows_hip matvec_time_by_token_rows`, 6144x2048, five runs each, medians: **1 row
-  86.7 -> 26.0 us; 16 rows 466 -> 302 us**. Not tested on a real Q6_K model file in this pass.
+  86.7 -> 26.0 us; 16 rows 466 -> 302 us**. On the real Qwen3-30B file (the bench below, with and without the old kernel behind a temporary switch): the last-logits hash
+  is identical in both, and the decode gain is small: 61.8 -> 60.7 and 61.6 -> 60.7 ms/token offloaded (about 1.5%), 91.0 ->
+  88.8 ms/token with 13 layers resident (about 2.4%). Offloaded, the expert reads are bound by the bus, which hides most of the
+  kernel gain.
 - *Expert-bucketed prefill* for offloaded Q4_K/Q5_K/Q6_K experts. A chunk of n >= 2 rows routes n x used pairs; `k_bucket_build`
   groups them by expert (one block), `k_bucket_q8k_tiled4` / `k_bucket_q6k_lanes4` read each expert block once per tile of up to
   four pairs, and `k_combine_pairs` keeps the slot order. Each pair's arithmetic is the tiled kernel's, so the chunk's logits
   are bit-identical to the per-slot path (same last-logits hash on the real file in both modes; the synthetic test
-  `the_expert_bucketed_chunks_are_the_token_by_token_rows` checks chunk == token by token and fails on a one-slot break).
+  `the_expert_bucketed_chunks_are_the_token_by_token_rows` checks chunk == token by token on a 256-wide and a 512/768-wide
+  fixture, and a one-slot break in the combine fails it, re-checked on the final code). The no-ROCm stub exports the three new
+  symbols (`hip/stub.c`); a build with `ROCM_PATH` pointing at a missing root links (the test binaries, checked).
   Measured reach: on real text the 128 pairs of a 16-token chunk touch about **43 distinct experts** (Qwen3-30B), an upper
   bound of about 3x fewer expert-block reads.
 
@@ -336,8 +341,12 @@ kernels, Q6_K speed, and the QSA top-k on the device.
 
 | configuration | per-slot (before) | expert-bucketed (after) |
 | --- | --- | --- |
-| 48/48 layers, 2048 MiB of experts resident (offloaded; about 3.1 GB VRAM) | 30.09 (30.08-30.75); 29.76 (29.75-31.98) | 16.48 (16.39-18.87); 20.85 (19.33-21.62) |
-| 13/48 layers on the device (5500 MiB; experts VRAM-resident) | 134, 101, 95 (medians; the last on the final build, per-slot path) | 165, 136, 122, 97 (medians of experiments with the bucketed path forced on; not kept) |
+| 48/48 layers, 2048 MiB of experts resident (offloaded; about 3.1 GB VRAM), fixed paragraph prompt | 30.30 (30.29-31.51); 30.27 (30.26-30.82) | 16.80 (16.79-18.12); 16.10 (16.06-16.60) |
+| 13/48 layers on the device (5500 MiB; experts VRAM-resident), earlier two-document prompt | 134, 101, 95 (medians; the last on the final build, per-slot path) | 165, 136, 122, 97 (medians of experiments with the bucketed path forced on; not kept) |
+
+The first offload pairs (commit `039c591`, two-document prompt) read per-slot 30.09 and 29.76, bucketed 16.48 and 20.85; the
+fixed paragraph prompt (the bench's prompt from this pass on) is the one in the table. The resident rows are from the earlier
+prompt: that path is off there, so they were not re-measured.
 
 Decode (one token) runs the same code in both modes: 63.6 vs 60.9 ms/token (noise). Both prefill modes give the same
 last-logits hash. The two offload pairs are interleaved (per-slot, bucketed, per-slot, bucketed); the gain is about 1.4x-1.8x.
@@ -348,7 +357,9 @@ when `offloaded_bytes() > 0`; the resident path is the per-slot code unchanged. 
 kernels average about 390 us per call (Q4_K) and 690 us (Q6_K, the down projection) against about 13 us per per-slot call.
 Registers are fine (no spills; VGPRs 64 and 181). Two variants were tried (a block loops over the tiles with a grid of 16
 in y, and one block per tile); neither changed the per-call time, so the per-tile body is the cost, not the launch shape.
-Rewriting that body is the open item before the bucketed path can be enabled for resident experts.
+Rewriting that body is the open item before the bucketed path can be enabled for resident experts. The gate is model-wide
+(`offloaded_bytes() > 0`), but with 2048 MiB resident some layers' experts sit in VRAM, where bucketing measured no gain; a
+per-layer gate would be the refinement. Not built.
 
 **Measurement conditions.** During the first runs another agent's GPU tests and host builds shared the card and CPU
 (load average up to about 70 on 32 cores); those numbers are noisy and are reported as ranges. The final offload pairs were
