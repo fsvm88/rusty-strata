@@ -375,3 +375,42 @@ taken when the card was idle (load about 30). VRAM during the offload run was ab
 - *Decode* gains nothing from bucketing (one token per launch).
 - *Real-file check against the CPU engine* was not repeated for the new paths in this pass; the real-file check is HIP
   against HIP (per-slot vs bucketed, identical bits).
+
+## Addendum (third pass): KV window timing on HIP
+
+Measured what the open list had as unmeasured. Test: `crates/strata-hip/tests/kv_window_timing_hip.rs` (ignored, hand-run).
+
+**Setup.** Machine: testbox, RX 9070 XT (gfx1201), ROCm 7.2, card idle before the run (GPU 0-8% in rocm-smi). Model:
+real `Qwen3-30B-A3B-Q4_K_M.gguf`. Split K = 13 of 48 layers, fixed for all three configurations from `plan_split` at
+context 4096 and budget 5500 MiB (under the 6 GB cap). Prompt: 2048 deterministic ids, prefilled once per configuration
+(`prefill` plus one `forward` for the last token); each of five repetitions rolls back with `truncate_to(2048)` and
+decodes 32 greedy tokens; only the decode loop is timed, and the logits are hashed after the timer stops.
+
+**Result** (decode ms/token, median of 5 with min..max; prefill wall time; free-VRAM delta from one load each):
+
+| window | VRAM delta (MiB) | prefill (s) | decode ms/token | logits hash | equal to full |
+|---|---|---|---|---|---|
+| full | 5194 | 649.0 | 525.5 (523.7..529.1) | `6078d2f32361eb42` | (reference) |
+| 256 | 4998 | 552.1 | 548.8 (548.3..549.8) | `6078d2f32361eb42` | yes |
+| 1024 | 5038 | 550.2 | 537.3 (536.7..540.0) | `6078d2f32361eb42` | yes |
+
+All five repetitions inside each configuration hash equal, and the 32 greedy token ids equal across configurations.
+Test passed (`2015 s` total). `cargo clippy -D warnings` and `cargo fmt --check` clean on the new test.
+
+**What this says.** The window is bit-identical to the full cache at 2048 cells (logits and tokens), as the first pass
+claimed, and it costs decode time here: +4.4% at window 256 and +2.2% at window 1024. The VRAM column is a free-memory
+difference from one load per configuration, not a clean saving: the 256 and 1024 windows read 196 and 156 MiB less than
+the full cache in this single run, which is in the noise of the allocator, so no memory-saving figure is claimed beyond
+the earlier process-VRAM measurement (S07-R005). Only the window values are repeated; the full-vs-window
+gap is one run per configuration, not a repeated comparison.
+
+**Discrepancies, stated rather than explained.** The decode here is about 525 ms/token at split 13, while the first addendum
+above reports 112 ms/token at 13 layers resident (a shorter context and a different measurement setup). The cause is not
+established. The run overlapped other host load (load average about 5 to 11 on 32 cores during the run) and the 17 GB file
+is read through the page cache for the CPU tail; neither was isolated. Treat the absolute numbers as this run only.
+
+**The server refuses the window on HIP.** `strata serve --model Qwen3-30B-A3B-Q4_K_M.gguf --device hip --kv-resident 256`
+exits at startup with "a KV residency window is not on the HIP engine (first slice, S11-R013)". The refusal is in
+`crates/strata-server/src/device.rs` (`hip_attempt`), which runs before `HipEngine::open_full` (that call does take the
+window). This contradicts the second-pass text above, which records the attention-only window as built. Not fixed here
+(engine code is out of scope for this measurement); the window is reachable through the library only.
