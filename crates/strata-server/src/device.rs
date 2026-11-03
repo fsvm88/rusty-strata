@@ -310,7 +310,6 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
         return Err(Refusal::RopeScaling);
     }
     for (set, what) in [
-        (req.lookup_draft > 0, "speculative decoding"),
         (req.mtp_path.is_some(), "MTP drafting"),
         (req.expert_cache_mib.is_some(), "an expert cache"),
         (req.kv_resident.is_some(), "a KV residency window"),
@@ -323,13 +322,6 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
             )));
         }
     }
-    let arch = architecture(req.path)?;
-    if arch != Arch::Qwen3Moe {
-        return Err(Refusal::Architecture(format!(
-            "{} has no HIP path yet (qwen3moe only)",
-            arch.name()
-        )));
-    }
     let engine = crate::hip::HipEngine::open_with_budget(
         req.path,
         req.name,
@@ -337,6 +329,12 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
         req.vram_reserve_mib << 20,
         req.vram_budget_mib.map(|m| m << 20),
     )
+    .map(|e| {
+        e.with_options(crate::hip::HipOptions {
+            gumbel: req.gumbel,
+            spec_draft: req.lookup_draft,
+        })
+    })
     .map_err(|e| {
         use crate::hip::HipLoadError;
         match e {

@@ -8,10 +8,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use strata_engine::arch::Arch;
-use strata_engine::sampler::sample_token;
+use strata_engine::model::ModelError;
+use strata_engine::sampler::SamplerParams;
+use strata_engine::slotfile::Slot;
+use strata_engine::speculate::{DecodeError, DecodeParams, Decoder, DraftAccept, Ending, decode};
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
 use strata_hip::model4::HipQwen4;
@@ -21,7 +24,8 @@ use strata_hip::qwen3moe::HipQwen3Moe;
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
 
-use crate::engine::{Engine, EngineError, Finish, GenRequest, GenStats};
+use crate::engine::{Engine, EngineError, Finish, GenRequest, GenStats, SlotFail, SlotInfo};
+use crate::spec_support::{CountedDrafter, SnapshotCache};
 
 /// Errors opening the HIP engine.
 #[derive(Debug, thiserror::Error)]
@@ -105,6 +109,78 @@ impl LoadedModel {
             Self::Qwen4(m) => m.hip(),
         }
     }
+    /// Whether this is one of the attention-only models: position rollback and slot files exist for them.
+    fn is_dense(&self) -> bool {
+        matches!(self, Self::Qwen3(_) | Self::Moe(_))
+    }
+    /// Rolls the sequence back to `n` cells (attention-only models).
+    fn truncate_to(&mut self, n: usize) -> Result<(), strata_hip::HipError> {
+        match self {
+            Self::Qwen3(m) => m.truncate_to(n),
+            Self::Moe(m) => m.truncate_to(n),
+            _ => Err(strata_hip::HipError::Unsupported(
+                "this architecture has recurrent state that cannot be rolled back".into(),
+            )),
+        }
+    }
+    /// The sequence as slot bytes (attention-only models): the device KV read back, the CPU tail taken as it is.
+    fn slot_bytes(
+        &self,
+        id: &str,
+        ids: &[u32],
+        logits: &[f32],
+    ) -> Result<Vec<u8>, strata_hip::HipError> {
+        match self {
+            Self::Qwen3(m) => Ok(Slot::encode_qwen3(id, ids, &m.slot_state()?, logits)),
+            Self::Moe(m) => {
+                let st = m.slot_state()?;
+                Ok(match m.family() {
+                    MoeFamily::Qwen2 => Slot::encode_qwen2(id, ids, &st, logits),
+                    MoeFamily::Mixtral => Slot::encode_mixtral(id, ids, &st, logits),
+                })
+            }
+            _ => Err(strata_hip::HipError::Unsupported(format!(
+                "{} has no HIP slot kind yet",
+                self.arch()
+            ))),
+        }
+    }
+    /// Installs slot bytes; returns the session's ids and stored logits.
+    fn load_slot(
+        &mut self,
+        id: &str,
+        bytes: &[u8],
+    ) -> Result<(Vec<u32>, Vec<f32>), strata_hip::HipError> {
+        use strata_hip::HipError::Unsupported;
+        let slot = Slot::decode(bytes, id).map_err(|e| Unsupported(e.to_string()))?;
+        let (ids, logits) = (slot.ids.clone(), slot.logits.clone());
+        let n = self.total_layers();
+        match self {
+            Self::Qwen3(m) => {
+                let (nkv, hd) = m.kv_shape();
+                let st = slot
+                    .into_qwen3_shape(n, hd, nkv)
+                    .map_err(|e| Unsupported(e.to_string()))?;
+                m.install_slot_state(st)?;
+            }
+            Self::Moe(m) => {
+                let (nkv, hd) = m.kv_shape();
+                let st = match m.family() {
+                    MoeFamily::Qwen2 => slot.into_qwen2_shape(n, hd, nkv),
+                    MoeFamily::Mixtral => slot.into_mixtral_shape(n, hd, nkv),
+                }
+                .map_err(|e| Unsupported(e.to_string()))?;
+                m.install_slot_state(st)?;
+            }
+            _ => {
+                return Err(Unsupported(format!(
+                    "{} has no HIP slot kind yet",
+                    self.arch()
+                )));
+            }
+        }
+        Ok((ids, logits))
+    }
     fn arch(&self) -> &'static str {
         match self {
             Self::Qwen3(_) => "qwen3moe",
@@ -115,10 +191,45 @@ impl LoadedModel {
     }
 }
 
+/// The live sequence: the model, the tokens it has read, and the logits after the last one.
+struct Seq {
+    model: LoadedModel,
+    /// The tokens of the sequence, in order (`model.position()` of them while consistent).
+    history: Vec<u32>,
+    /// The logits after the last fed token (a slot save stores them).
+    last: Vec<f32>,
+    /// An earlier step failed: the sequence state is unknown, the next request starts over.
+    failed: bool,
+    /// The file's model id, for slot files.
+    model_id: String,
+}
+
+impl Seq {
+    /// One token through the model; the sequence is marked failed on an error.
+    fn step(&mut self, token: u32) -> Result<Vec<f32>, strata_hip::HipError> {
+        match self.model.forward(token) {
+            Ok(l) => {
+                self.history.push(token);
+                Ok(l)
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+    fn reset(&mut self) {
+        self.model.reset();
+        self.history.clear();
+        self.last.clear();
+        self.failed = false;
+    }
+}
+
 /// A loaded model: the HIP sequence state and the mapping it borrows.
 struct Loaded {
-    model: Mutex<LoadedModel>,
-    #[allow(dead_code)] // owned only to keep the mapping alive; drops after `model`
+    seq: Mutex<Seq>,
+    #[allow(dead_code)] // owned only to keep the mapping alive; drops after `seq`
     set: Box<GgufSet>,
 }
 
@@ -191,8 +302,15 @@ impl Loaded {
                 }
             },
         };
+        let model_id = set.model_id().to_string();
         Ok(Self {
-            model: Mutex::new(model),
+            seq: Mutex::new(Seq {
+                model,
+                history: Vec::new(),
+                last: Vec::new(),
+                failed: false,
+                model_id,
+            }),
             set,
         })
     }
@@ -210,9 +328,32 @@ pub struct HipEngine {
     reserve_bytes: u64,
     cap_bytes: Option<u64>,
     stop: Vec<u32>,
+    options: HipOptions,
+    /// Saved sessions (a `strata_prefix` pin, S10-R011), newest last; dropped with the model.
+    snapshots: Mutex<SnapshotCache>,
+}
+
+/// How many saved sessions the engine keeps, and their byte budget (as the wgpu engine's, S19-R105).
+const SNAPSHOT_ENTRIES: usize = 6;
+const SNAPSHOT_BYTES: usize = 1 << 30;
+
+/// Decoding options of the HIP engine.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HipOptions {
+    /// Sampled tokens by Gumbel-max, as the CPU engine's `gumbel`.
+    pub gumbel: bool,
+    /// Longest prompt-lookup draft verified per step (0 = off; S19-R115).
+    pub spec_draft: usize,
 }
 
 impl HipEngine {
+    /// Sets the decoding options (builder style, after `open`).
+    #[must_use]
+    pub fn with_options(mut self, options: HipOptions) -> Self {
+        self.options = options;
+        self
+    }
+
     /// Reads the tokenizer and template, then loads the model onto the HIP device.
     ///
     /// # Errors
@@ -255,6 +396,8 @@ impl HipEngine {
             reserve_bytes,
             cap_bytes,
             stop: special.eog,
+            options: HipOptions::default(),
+            snapshots: Mutex::new(SnapshotCache::new(SNAPSHOT_ENTRIES, SNAPSHOT_BYTES)),
         })
     }
 
@@ -263,7 +406,7 @@ impl HipEngine {
     pub fn describe(&self) -> String {
         match self.model.lock().expect("model mutex").as_ref() {
             Some(l) => {
-                let m = l.model.lock().expect("model mutex");
+                let m = &l.seq.lock().expect("model mutex").model;
                 let info = m.hip().info();
                 format!(
                     "HIP {} ({} MiB free): {} {} of {} layers on the device, context {}",
@@ -316,7 +459,65 @@ impl Engine for HipEngine {
     }
 
     fn unload(&self) -> bool {
+        self.snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.model.lock().expect("model mutex").take().is_some()
+    }
+
+    fn slot_save(&self, path: &Path) -> Result<SlotInfo, SlotFail> {
+        let Ok(loaded) = self.loaded() else {
+            return Err(SlotFail::Refused(
+                "there is no session to save: the model is not loaded".into(),
+            ));
+        };
+        let seq = loaded.seq.lock().unwrap_or_else(PoisonError::into_inner);
+        if seq.history.is_empty() || seq.failed {
+            return Err(SlotFail::Refused("there is no session to save yet".into()));
+        }
+        let bytes = seq
+            .model
+            .slot_bytes(&seq.model_id, &seq.history, &seq.last)
+            .map_err(slot_fail)?;
+        crate::slots::write_atomic(path, &bytes)
+            .map_err(|e| SlotFail::Failed(format!("{}: {e}", path.display())))?;
+        Ok(SlotInfo {
+            tokens: seq.history.len(),
+            bytes: bytes.len() as u64,
+        })
+    }
+
+    fn slot_restore(&self, path: &Path) -> Result<SlotInfo, SlotFail> {
+        let Ok(loaded) = self.loaded() else {
+            return Err(SlotFail::Refused(
+                "there is no session to restore into: the model is not loaded".into(),
+            ));
+        };
+        let bytes = std::fs::read(path)
+            .map_err(|e| SlotFail::Failed(format!("{}: {e}", path.display())))?;
+        let mut guard = loaded.seq.lock().unwrap_or_else(PoisonError::into_inner);
+        let seq = &mut *guard;
+        let id = seq.model_id.clone();
+        match seq.model.load_slot(&id, &bytes) {
+            Ok((ids, logits)) => {
+                let tokens = ids.len();
+                seq.history = ids;
+                seq.last = logits;
+                seq.failed = false;
+                Ok(SlotInfo {
+                    tokens,
+                    bytes: bytes.len() as u64,
+                })
+            }
+            Err(e) => {
+                // a refused file leaves the state as it was; a device fault leaves it unknown
+                if !matches!(e, strata_hip::HipError::Unsupported(_)) {
+                    seq.failed = true;
+                }
+                Err(slot_fail(e))
+            }
+        }
     }
 
     fn tokenizer(&self) -> &Tokenizer {
@@ -342,67 +543,227 @@ impl Engine for HipEngine {
                 max: self.context,
             });
         }
+        self.load()?;
         let loaded = self.loaded()?;
-        let mut model = loaded.model.lock().expect("model mutex");
-        model.reset();
-        req.prefill.start(req.ids.len(), 0);
-        req.prefill.total.store(req.ids.len(), Ordering::Relaxed);
-        let mut history: Vec<i32> = req.ids.iter().map(|&i| i as i32).collect();
-        let mut logits = Vec::new();
-        for (i, &token) in req.ids.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                req.prefill.finished.store(true, Ordering::Relaxed);
-                return Ok(GenStats {
-                    completion_tokens: 0,
-                    finish: Finish::Cancelled,
-                    cached_tokens: 0,
-                    draft_proposed: 0,
-                    draft_accepted: 0,
-                });
-            }
-            logits = model.forward(token).map_err(map_step)?;
-            req.prefill.processed.store(i + 1, Ordering::Relaxed);
-            req.progress.fetch_add(1, Ordering::Relaxed);
+        let mut guard = loaded.seq.lock().unwrap_or_else(PoisonError::into_inner);
+        let seq = &mut *guard;
+        if seq.failed {
+            seq.reset(); // an earlier failure left the state unknown: start over
         }
-        let mut produced = 0usize;
-        let mut finish = Finish::Length;
-        while produced < req.max_new {
-            if cancel.load(Ordering::Relaxed) {
-                finish = Finish::Cancelled;
-                break;
-            }
-            let next = sample_token(&logits, &history, &req.sampling, produced as u64)
-                .map_err(|e| EngineError::Failed(e.to_string()))?;
-            if self.stop.contains(&next) {
-                finish = Finish::Stop;
-                break;
-            }
-            on_token(next);
-            produced += 1;
-            history.push(next as i32);
-            req.progress.fetch_add(1, Ordering::Relaxed);
-            if produced >= req.max_new {
-                break;
-            }
-            match model.forward(next) {
-                Ok(l) => logits = l,
-                Err(strata_hip::HipError::Invalid(msg)) if msg.contains("context") => {
-                    return Err(EngineError::ContextFull {
-                        pos: model.position(),
-                        max: self.context,
-                    });
-                }
-                Err(e) => return Err(map_step(e)),
-            }
-        }
-        req.prefill.finished.store(true, Ordering::Relaxed);
-        Ok(GenStats {
-            completion_tokens: produced,
-            finish,
+        let cancelled = || GenStats {
+            completion_tokens: 0,
             cached_tokens: 0,
             draft_proposed: 0,
             draft_accepted: 0,
+            finish: Finish::Cancelled,
+        };
+        // Prefix reuse. The attention-only models keep the longest common prefix of the prompt with their history by
+        // rolling the position back (always feeding the last prompt token: only a fed token has logits, S19-R101); a
+        // saved session (a `strata_prefix` pin) may reach farther. The recurrent models cannot roll back: they continue
+        // when the live history is a strict prefix of the prompt, and start over otherwise.
+        let common = seq
+            .history
+            .iter()
+            .zip(&req.ids)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut seed = None;
+        let reused = if seq.model.is_dense() {
+            let mut reused = common.min(req.ids.len() - 1);
+            let saved = self
+                .snapshots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .best(&req.ids);
+            match saved {
+                Some((len, bytes)) if len > reused => {
+                    let id = seq.model_id.clone();
+                    match seq.model.load_slot(&id, &bytes) {
+                        Ok((_, stored)) => {
+                            seq.history = req.ids[..len].to_vec();
+                            reused = len;
+                            if len == req.ids.len() {
+                                seed = Some(stored);
+                            }
+                        }
+                        Err(e) => {
+                            seq.failed = true;
+                            return Err(map_step(e));
+                        }
+                    }
+                }
+                _ => match seq.model.truncate_to(reused) {
+                    Ok(()) => seq.history.truncate(reused),
+                    Err(_) => {
+                        seq.reset();
+                        reused = 0;
+                    }
+                },
+            }
+            reused
+        } else if common == seq.history.len() && req.ids.len() > common {
+            common
+        } else {
+            seq.reset();
+            0
+        };
+        req.prefill.start(req.ids.len(), reused);
+        let mut logits = seed.unwrap_or_default();
+        for (i, &token) in req.ids[reused..].iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(cancelled());
+            }
+            logits = seq.step(token).map_err(map_step)?;
+            // a `strata_prefix` pin inside the prompt: save the sequence at that length so a later request that shares
+            // the prefix can restore it instead of reading it again (S10-R011)
+            if let Some(pin) = req.pin
+                && req.checkpoint
+                && pin < req.ids.len()
+                && pin > reused
+                && seq.history.len() == pin
+                && seq.model.is_dense()
+                && let Ok(bytes) = seq.model.slot_bytes(&seq.model_id, &seq.history, &logits)
+            {
+                self.snapshots
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(req.ids[..pin].to_vec(), bytes);
+            }
+            req.progress.fetch_add(1, Ordering::Relaxed);
+            req.prefill.advance(reused + i + 1);
+        }
+        seq.last.clone_from(&logits);
+        // Lookup drafts (S19-R115) need a rollback to the verify window's start: the attention-only models have one.
+        let max_draft = if seq.model.is_dense() {
+            self.options.spec_draft
+        } else {
+            0
+        };
+        let sampling = SamplerParams {
+            gumbel: self.options.gumbel,
+            ..req.sampling
+        };
+        let params = DecodeParams {
+            sampling: &sampling,
+            stop: &self.stop,
+            max_new: req.max_new,
+            max_draft,
+            accept: DraftAccept::Exact,
+        };
+        let mut lookup = CountedDrafter::new(max_draft);
+        let mut run = Run { seq, err: None };
+        let res = decode(
+            &mut run,
+            &mut lookup,
+            &req.ids,
+            logits,
+            &params,
+            &|| cancel.load(Ordering::Relaxed),
+            &mut |id| {
+                on_token(id);
+                req.progress.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        let (produced, ending) = match res {
+            Ok(v) => v,
+            Err(DecodeError::Model(m)) => {
+                return Err(run.err.map_or_else(
+                    || EngineError::Failed(m.to_string()),
+                    |e| match e {
+                        strata_hip::HipError::Invalid(msg) if msg.contains("context") => {
+                            EngineError::ContextFull {
+                                pos: run.seq.model.position(),
+                                max: self.context,
+                            }
+                        }
+                        other => map_step(other),
+                    },
+                ));
+            }
+            Err(DecodeError::Sampler(s)) => return Err(EngineError::Failed(s.to_string())),
+        };
+        Ok(GenStats {
+            completion_tokens: produced,
+            cached_tokens: reused,
+            draft_proposed: lookup.proposed,
+            draft_accepted: lookup.accepted,
+            finish: match ending {
+                Ending::Length => Finish::Length,
+                Ending::Stop => Finish::Stop,
+                Ending::Cancelled => Finish::Cancelled,
+            },
         })
+    }
+}
+
+/// The decode loop's view of the sequence: one token per step, a window as a run of steps. A device error is kept in
+/// `err` (the loop only sees a model error), and `generate` returns the device error itself.
+struct Run<'a> {
+    seq: &'a mut Seq,
+    err: Option<strata_hip::HipError>,
+}
+
+impl Run<'_> {
+    fn fail(&mut self, e: strata_hip::HipError) -> ModelError {
+        self.err = Some(e);
+        ModelError::Unsupported("the device step failed".into())
+    }
+}
+
+impl Decoder for Run<'_> {
+    /// The window's start: a position (the attention-only models roll back by truncation).
+    type Checkpoint = usize;
+
+    fn feed(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+        let mut last = None;
+        for &t in tokens {
+            match self.seq.step(t) {
+                Ok(l) => last = Some(l),
+                Err(e) => return Err(self.fail(e)),
+            }
+        }
+        let logits = last.ok_or_else(|| ModelError::Unsupported("no token to feed".into()))?;
+        self.seq.last.clone_from(&logits);
+        Ok(logits)
+    }
+
+    /// A verify window: the logits after **every** token, row after row. The head runs per token on this backend
+    /// (the CPU tail's or the device's own), so a window is a run of steps that keeps every row: correctness, not a
+    /// batched-matmul speed claim.
+    fn feed_all(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+        let mut rows = Vec::new();
+        for &t in tokens {
+            match self.seq.step(t) {
+                Ok(l) => {
+                    rows.extend_from_slice(&l);
+                    self.seq.last = l;
+                }
+                Err(e) => return Err(self.fail(e)),
+            }
+        }
+        Ok(rows)
+    }
+
+    fn checkpoint(&self) -> usize {
+        self.seq.history.len()
+    }
+
+    fn restore(&mut self, ck: &usize) {
+        match self.seq.model.truncate_to(*ck) {
+            Ok(()) => self.seq.history.truncate(*ck),
+            Err(e) => self.err = Some(e),
+        }
+    }
+}
+
+/// A slot error as a failure: a foreign or damaged file or one longer than the context is a refusal (400), anything
+/// else a failure (500).
+fn slot_fail(e: strata_hip::HipError) -> SlotFail {
+    match e {
+        strata_hip::HipError::Unsupported(m) | strata_hip::HipError::Invalid(m) => {
+            SlotFail::Refused(m)
+        }
+        other => SlotFail::Failed(other.to_string()),
     }
 }
 

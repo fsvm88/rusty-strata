@@ -12,7 +12,7 @@ use strata_engine::model::ModelError;
 use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpSubsetHead, MtpTuning};
 use strata_engine::sampler::SamplerParams;
 use strata_engine::speculate::{
-    DecodeError, DecodeParams, Decoder, DraftAccept, Drafter, Ending, LookupDrafter, decode,
+    DecodeError, DecodeParams, Decoder, DraftAccept, Drafter, Ending, decode,
 };
 use strata_gguf::GgufSet;
 use strata_gpu::{
@@ -24,6 +24,7 @@ use strata_tok::{SpecialTokens, Tokenizer};
 
 use crate::device::Refusal;
 use crate::engine::{Engine, EngineError, Finish, GenRequest, GenStats, SlotFail, SlotInfo};
+use crate::spec_support::CountedDrafter;
 
 /// How the device engine is built (S19-R071).
 #[derive(Debug, Clone)]
@@ -939,40 +940,6 @@ impl Engine for GpuBackedEngine {
                 Ending::Cancelled => Finish::Cancelled,
             },
         })
-    }
-}
-
-/// The prompt-lookup drafter with counters (S19-R115): how many tokens it proposed and how many the loop kept. The
-/// reply's `draft_proposed`/`draft_accepted` are these numbers (the CPU engine's own counters are MTP-only, S06-R016).
-struct CountedDrafter {
-    inner: LookupDrafter,
-    /// Draft tokens proposed so far.
-    proposed: usize,
-    /// Draft tokens the decode loop kept (verified equal to the sampled token, S06-R001).
-    accepted: usize,
-}
-
-impl CountedDrafter {
-    fn new(max_draft: usize) -> Self {
-        Self {
-            inner: LookupDrafter::new(max_draft),
-            proposed: 0,
-            accepted: 0,
-        }
-    }
-}
-
-impl Drafter for CountedDrafter {
-    fn observe(&mut self, token: u32) {
-        self.inner.observe(token);
-    }
-    fn propose(&mut self, max_draft: usize) -> Vec<u32> {
-        let drafts = self.inner.propose(max_draft);
-        self.proposed += drafts.len();
-        drafts
-    }
-    fn on_round(&mut self, accepted: usize, _committed: &[u32]) {
-        self.accepted += accepted;
     }
 }
 

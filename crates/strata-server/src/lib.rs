@@ -20,6 +20,7 @@ pub mod reply;
 pub mod responses;
 pub mod security;
 pub mod slots;
+pub mod spec_support;
 pub mod stop;
 pub mod structured;
 pub mod think;

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use strata_engine::sampler::SamplerParams;
 use strata_gguf::Value;
 use strata_server::engine::{Engine, GenRequest};
-use strata_server::hip::HipEngine;
+use strata_server::hip::{HipEngine, HipOptions};
 
 /// xorshift64*: the fixture writer's generator.
 pub struct Rng(u64);
@@ -209,4 +209,168 @@ fn the_real_qwen4_engine_loads_and_reports_the_layers() {
     assert_eq!(hip.max_context(), 64);
     assert!(hip.is_loaded());
     eprintln!("HIP qwen4 engine: {text}");
+}
+
+fn gen_stats(engine: &dyn Engine, req: &GenRequest) -> (Vec<u32>, strata_server::engine::GenStats) {
+    let cancel = AtomicBool::new(false);
+    let mut out = Vec::new();
+    let stats = engine
+        .generate(req, &cancel, &mut |t| out.push(t))
+        .expect("generate");
+    (out, stats)
+}
+
+fn fresh(path: &std::path::Path, opts: HipOptions) -> HipEngine {
+    HipEngine::open(path, "hip-synthetic", 64)
+        .expect("hip engine")
+        .with_options(opts)
+}
+
+// covers S19-R101
+#[test]
+fn a_follow_up_reuses_the_live_prefix_and_keeps_the_text() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for family in [Family::Qwen3Moe, Family::Qwen2Moe, Family::Mixtral] {
+        let path = model_file(dir.path(), family, 71);
+        let engine = fresh(&path, HipOptions::default());
+        let first = request(vec![5, 17, 3, 90], 5);
+        let (g1, s1) = gen_stats(&engine, &first);
+        assert_eq!(s1.cached_tokens, 0);
+        // the follow-up repeats the prompt, the reply and a new tail
+        let mut ids = vec![5, 17, 3, 90];
+        ids.extend(&g1);
+        ids.extend([7, 11]);
+        let second = request(ids, 5);
+        let (got, s2) = gen_stats(&engine, &second);
+        let (want, s3) = gen_stats(&fresh(&path, HipOptions::default()), &second);
+        assert_eq!(s3.cached_tokens, 0);
+        assert!(
+            s2.cached_tokens >= 4,
+            "{family:?}: cached {}",
+            s2.cached_tokens
+        );
+        assert_eq!(got, want, "{family:?}: reuse changed the text");
+        // an identical repeat still feeds the last token
+        let (again, s4) = gen_stats(&engine, &second);
+        assert_eq!(again, want);
+        assert!(s4.cached_tokens < second.ids.len());
+    }
+}
+
+// covers S19-R115
+#[test]
+fn lookup_drafts_never_change_the_text() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut proposed = 0;
+    for family in [Family::Qwen3Moe, Family::Qwen2Moe, Family::Mixtral] {
+        let path = model_file(dir.path(), family, 71);
+        let plain = fresh(&path, HipOptions::default());
+        let spec = fresh(
+            &path,
+            HipOptions {
+                spec_draft: 4,
+                ..HipOptions::default()
+            },
+        );
+        // A prompt that makes the lookup drafter propose (S06-R030): its key is the last three tokens including the one
+        // just sampled, so search for a fixed point `g = next([p.., a, b, g, a, b])`.
+        let mut found = None;
+        'fixed: for prefix in [vec![1u32, 2, 3], vec![4, 5, 6, 7], vec![9, 8]] {
+            for (a, b) in [(50u32, 51u32), (65, 66), (90, 91)] {
+                for g in 0..96u32 {
+                    let mut candidate = prefix.clone();
+                    candidate.extend([a, b, g, a, b]);
+                    let (t, _) = gen_stats(&plain, &request(candidate.clone(), 1));
+                    if t.first() == Some(&g) {
+                        found = Some(candidate);
+                        break 'fixed;
+                    }
+                }
+            }
+        }
+        let found = found.expect("the fixture has a fixed point");
+        for ids in [found, vec![5, 17, 3, 90]] {
+            let req = request(ids, 12);
+            let (want, _) = gen_stats(&plain, &req);
+            let (got, stats) = gen_stats(&spec, &req);
+            assert_eq!(got, want, "{family:?}: drafts changed the text");
+            assert!(stats.draft_accepted <= stats.draft_proposed);
+            proposed += stats.draft_proposed;
+        }
+    }
+    eprintln!("lookup drafts proposed {proposed} tokens in total");
+    assert!(proposed > 0, "non-vacuous: some draft was proposed");
+}
+
+// covers S19-R103
+#[test]
+fn a_slot_round_trips_through_a_fresh_engine() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for family in [Family::Qwen3Moe, Family::Qwen2Moe, Family::Mixtral] {
+        let path = model_file(dir.path(), family, 71);
+        let a = fresh(&path, HipOptions::default());
+        let (g1, _) = gen_stats(&a, &request(vec![5, 17, 3, 90], 6));
+        let slot = dir.path().join(format!("{family:?}.slot"));
+        let info = a.slot_save(&slot).expect("slot save");
+        assert!(info.tokens >= 4 && info.bytes > 0);
+        let mut ids = vec![5, 17, 3, 90];
+        ids.extend(&g1);
+        ids.extend([21, 33]);
+        let follow = request(ids, 6);
+        let (want, _) = gen_stats(&a, &follow);
+        let b = fresh(&path, HipOptions::default());
+        let back = b.slot_restore(&slot).expect("slot restore");
+        assert_eq!(back.tokens, info.tokens);
+        let (got, stats) = gen_stats(&b, &follow);
+        assert_eq!(
+            stats.cached_tokens, info.tokens,
+            "{family:?}: the restored prefix is served"
+        );
+        assert_eq!(got, want, "{family:?}: restored session changed the text");
+        // a file of another model is refused, and nothing is saved before a request
+        let empty = fresh(&path, HipOptions::default());
+        assert!(empty.slot_save(&dir.path().join("none.slot")).is_err());
+    }
+}
+
+// covers S10-R011
+#[test]
+fn a_pinned_prefix_survives_an_unrelated_request() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), Family::Qwen3Moe, 71);
+    let engine = fresh(&path, HipOptions::default());
+    let mut one = request(vec![5, 17, 3, 90, 41], 3);
+    one.pin = Some(3);
+    gen_stats(&engine, &one);
+    gen_stats(&engine, &request(vec![60, 61, 62, 63], 3)); // overwrites the live sequence
+    let three = request(vec![5, 17, 3, 8, 9, 10], 4);
+    let (got, stats) = gen_stats(&engine, &three);
+    assert_eq!(stats.cached_tokens, 3, "the pin is restored");
+    let (want, _) = gen_stats(&fresh(&path, HipOptions::default()), &three);
+    assert_eq!(got, want);
+    // checkpoint: false leaves nothing behind
+    let engine = fresh(&path, HipOptions::default());
+    let mut one = request(vec![5, 17, 3, 90, 41], 3);
+    one.pin = Some(3);
+    one.checkpoint = false;
+    gen_stats(&engine, &one);
+    gen_stats(&engine, &request(vec![60, 61, 62, 63], 3));
+    let (_, stats) = gen_stats(&engine, &three);
+    assert_eq!(stats.cached_tokens, 0);
 }
