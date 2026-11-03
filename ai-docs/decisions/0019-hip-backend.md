@@ -216,9 +216,37 @@ once or twice; treat them as ratios, not benchmarks. Real-file parity (13000 MiB
 4.864e-2 (0.59x its floor); Qwen3.6-35B-A3B IQ2_M **40/40 layers** top-1 5/5 worst 6.897e-2; the offload run's last prompt
 row 3.787e-2 against the CPU engine.
 
-**Still open** (not built): a compute-tiled batched matmul that reads each weight sub-block once per chunk (S19-R107/R108);
-batched prefill for the recurrent `qwen35moe`/`qwen4exp` (they step one token at a time; the GDN recurrence is serial per
-token); KV formats other than f32; rope scaling (the wgpu path refuses both too); the router's 1-2 ulp probability
-deviation from the CPU (3 of 18,000 entries) and the device `expf` in the shared-expert gate; the vendored native kernels
-(IQ4_NL/IQ4_XS/Q2_0) are tolerance-bounded, not CPU-exact; the offload and window numbers above are single runs on a
-shared machine.
+**Built in the third pass (same day)**
+- *IQ4_XS, IQ4_NL and Q2_0 are CPU-exact* (an IQ4_XS contribution in the block-parallel K-quant kernel, a Q8_0-activation
+  kernel for IQ4_NL/Q2_0; `tests/exact_kernels_hip.rs`, bit-identical to `Matrix::matvec` at 1..36 blocks per row). The
+  vendored upstream native matvec kernels are no longer used by any model (they remain in the crate and one tolerance
+  test); every weight kind the loader accepts now runs the exact path, so the token-batched path, expert offload and the
+  KV window apply to all of them. The synthetic `qwen4exp` fixture (IQ kinds) now produces the CPU engine's text with MTP
+  drafting.
+- *`--kv f16|int8|q4_0|k8v4`* (S07-R004): appended cells are rounded to exactly what the CPU engine's quantised cache
+  stores and returns (per-head-row scale, `round` half away from zero), so attention is the CPU's arithmetic at that
+  format: **bit-identical to the CPU engine** at every format, with and without the window (`dense_seq_hip.rs`), and the
+  server text equals the CPU engine's (`hip_backed.rs`). **The device cache itself stays f32**, so the format gives the
+  CPU's numbers, not a memory saving; the window and expert offload are the memory levers.
+- *RoPE scaling (linear/YaRN, S20)* on every rope kernel (`qk_norm_rope`, `rope`, the rows forms, the QSA indexer): the
+  host computes the f32 constants with the engine's own functions and the kernels apply the CPU's per-pair formula
+  (`rope_pair_cos_sin`); **bit-identical to the CPU engine** for `qwen3moe`, `qwen2moe` and `mixtral` (NEOX and NORM
+  pairings), the flags resolved against the file as on the CPU engine. `qwen35moe`/`qwen4exp` use the same kernels and no
+  longer refuse scaling, but are **not tested** under it.
+
+**Measured: the KV window** (`tests/bench_hip.rs`, real Qwen3-30B, 6 layers on the device, context 16384, window 256):
+video memory 2924 MiB -> 2546 MiB (**378 MiB saved**, the 64 MiB per layer the full cache needs), decode 229 vs 231
+ms/token at 600 cached cells (the 344 cells beyond the window are read over the bus; the cost grows with the history
+outside the window and is not measured at long context).
+
+**Decided not to build / limits that remain**
+- *A compute-tiled batched matmul (S19-R107/R108)*: not built. The chunked kernels already launch one grid for all token
+  rows and the weights come from L2 after the first row; the K-quant matvec's cost is the integer decode of each block,
+  which tiling does not remove, so the expected gain is small and I did not measure or build it. Prefill gains over
+  token-by-token are the measured ones in the table above.
+- *Batched prefill for `qwen35moe`/`qwen4exp`*: not built; their GDN state is a serial recurrence per token. The wgpu
+  engine does not batch them either (its recurrent engines go token by token).
+- *The device KV cache is f32 for every `--kv` format* (above).
+- Deviations kept and documented: the router's softmax probabilities differ from the CPU's by 1-2 ulps on about 3 of
+  18,000 entries; the shared-expert gate uses the device `expf`; offload and window timings are single runs on a shared
+  machine; MTP on `qwen4exp` and RoPE scaling on the recurrent models have synthetic or no evidence.
