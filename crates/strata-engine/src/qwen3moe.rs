@@ -15,7 +15,8 @@ use crate::attention::{AttnShape, KvCache, KvFormat};
 use crate::blocks::{AttnDims, AttnLayer, UngatedQk, attn_token_layers, attn_ungated_token};
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, ensure_finite, experts, f32_tensor, key_f, key_u, matrix,
+    LayerState, ModelError, NoTrace, SeqState, ensure_finite, experts, f32_tensor, key_f, key_u,
+    matrix,
 };
 use crate::moe::{RoutedMoe, moe_forward_batch_routed_probed, moe_forward_routed};
 use crate::ops::rms_norm_weighted;
@@ -432,8 +433,8 @@ impl<'a> Qwen3Moe<'a> {
             hidden,
             layers,
             pos,
-            |il, cache, pos, qkv, att| self.attend_token(&self.layers[il], cache, pos, qkv, att),
-            |il, cur, ffn| {
+            |il, cache, pos, qkv, att, _| self.attend_token(&self.layers[il], cache, pos, qkv, att),
+            |il, cur, ffn, _| {
                 moe_forward_routed(
                     &self.layers[il].moe,
                     cur,
@@ -442,6 +443,7 @@ impl<'a> Qwen3Moe<'a> {
                     &mut |_, _| {},
                 );
             },
+            &mut NoTrace,
         )
     }
 

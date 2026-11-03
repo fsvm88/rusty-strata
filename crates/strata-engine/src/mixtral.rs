@@ -17,7 +17,8 @@ use crate::attention::{AttnShape, KvCache, KvFormat};
 use crate::blocks::{AttnDims, AttnLayer, UngatedQk, attn_token_layers, attn_ungated_token};
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, ensure_finite, experts, f32_tensor, key_f, key_u, matrix,
+    LayerState, ModelError, NoTrace, SeqState, ensure_finite, experts, f32_tensor, key_f, key_u,
+    matrix,
 };
 use crate::moe::{RoutedMoe, moe_forward_batch_routed_probed_with, moe_forward_routed_with};
 use crate::ops::rms_norm_weighted;
@@ -615,8 +616,8 @@ impl<'a> Mixtral<'a> {
             hidden,
             layers,
             pos,
-            |_, cache, pos, qkv, att| self.attend_token(cache, pos, qkv, att),
-            |il, cur, ffn| {
+            |_, cache, pos, qkv, att, _| self.attend_token(cache, pos, qkv, att),
+            |il, cur, ffn, _| {
                 let (sel, weights) = moe_forward_routed_with(
                     &self.layers[il].moe,
                     cur,
@@ -627,6 +628,7 @@ impl<'a> Mixtral<'a> {
                 );
                 on_route(il, &sel, &weights);
             },
+            &mut NoTrace,
         )
     }
 

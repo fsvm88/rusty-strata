@@ -414,26 +414,7 @@ impl<'a> Qwen2Moe<'a> {
         layers: Range<usize>,
         pos: u32,
     ) -> Result<Vec<f32>, ModelError> {
-        attn_token_layers(
-            &self.layer_plan(),
-            self.attn_dims(),
-            |il| self.attn_layer(il),
-            &mut st.layers,
-            hidden,
-            layers,
-            pos,
-            |il, cache, pos, qkv, att| self.attend_token(cache, pos, qkv, att, (il, &mut NoTrace)),
-            |il, cur, ffn| {
-                moe_forward_with(
-                    &self.layers[il].moe,
-                    cur,
-                    self.hp.n_expert_used,
-                    NORM_TOPK,
-                    ffn,
-                    &mut |_, _| {},
-                );
-            },
-        )
+        self.run_layers(st, hidden, layers, pos, &mut NoTrace)
     }
 
     /// The sizes [`attn_token_layers`] reads (S17-R002, pass 6).
@@ -597,7 +578,9 @@ impl<'a> Qwen2Moe<'a> {
         Ok(logits)
     }
 
-    /// The traced layer loop of [`Self::forward_traced`] (the untraced one is [`attn_token_layers`]).
+    /// The layer loop of [`Self::forward_layers`] (with [`NoTrace`]) and [`Self::forward_traced`]: [`attn_token_layers`]
+    /// with the trace points of the qwen2moe graph (`attn_norm`, `Vcur`, `Qcur`/`Kcur`, `kqv_out`, `ffn_inp`, `ffn_norm`,
+    /// `ffn_shexp_gate_inp`, the router and shared expert, `ffn_out`, `l_out`) in the order the inline loop emitted them.
     fn run_layers(
         &self,
         st: &mut SeqState,
@@ -606,97 +589,53 @@ impl<'a> Qwen2Moe<'a> {
         pos: u32,
         tr: &mut dyn Tracer,
     ) -> Result<Vec<f32>, ModelError> {
-        let hp = &self.hp;
-        assert!(
-            layers.start <= layers.end && layers.end <= hp.n_layer,
-            "layer range {layers:?} outside 0..{}",
-            hp.n_layer
-        );
-        assert_eq!(hidden.len(), hp.n_embd, "hidden width");
-        let (e, hd, nh, nkv) = (hp.n_embd, hp.head_dim, hp.n_head, hp.n_head_kv);
-        let mut x = hidden;
-        let (mut cur, mut mixed, mut ffn) = (vec![0f32; e], vec![0f32; e], vec![0f32; e]);
-        for il in layers {
-            let layer = &self.layers[il];
-            rms_norm_weighted(&x, &layer.attn_norm, hp.eps, &mut cur);
-            if tr.enabled() {
-                tr.trace(&format!("attn_norm-{il}"), &cur);
-            }
-            let (mut qraw, mut kraw, mut vraw) = (
-                vec![0f32; nh * hd],
-                vec![0f32; nkv * hd],
-                vec![0f32; nkv * hd],
-            );
-            layer.q.matvec(&cur, &mut qraw);
-            add_bias(&mut qraw, &layer.bq);
-            layer.k.matvec(&cur, &mut kraw);
-            add_bias(&mut kraw, &layer.bk);
-            layer.v.matvec(&cur, &mut vraw);
-            add_bias(&mut vraw, &layer.bv);
-            if tr.enabled() {
-                tr.trace(&format!("Vcur-{il}"), &vraw);
-            }
-            let mut att = vec![0f32; nh * hd];
-            let LayerState::Attn(cache) = &mut st.layers[il] else {
-                unreachable!("qwen2moe states hold only attention caches")
-            };
-            self.attend_token(cache, pos, (&qraw, &kraw, &vraw), &mut att, (il, tr));
-            if tr.enabled() {
-                tr.trace(&format!("kqv_out-{il}"), &att);
-            }
-            layer.o.matvec(&att, &mut mixed);
-            for (m, &r) in mixed.iter_mut().zip(&x) {
-                *m += r;
-            }
-            ensure_finite(&mixed, il, "attention output")?;
-            if tr.enabled() {
-                tr.trace(&format!("ffn_inp-{il}"), &mixed);
-            }
-            rms_norm_weighted(&mixed, &layer.ffn_norm, hp.eps, &mut cur);
-            if tr.enabled() {
-                tr.trace(&format!("ffn_norm-{il}"), &cur);
-                tr.trace(
-                    &format!("ffn_shexp_gate_inp-{il}"),
-                    &[dot(&layer.moe.sh_gate_inp, &cur)],
+        attn_token_layers(
+            &self.layer_plan(),
+            self.attn_dims(),
+            |il| self.attn_layer(il),
+            &mut st.layers,
+            hidden,
+            layers,
+            pos,
+            |il, cache, pos, qkv, att, tr| self.attend_token(cache, pos, qkv, att, (il, tr)),
+            |il, cur, ffn, tr| {
+                let layer = &self.layers[il];
+                if tr.enabled() {
+                    tr.trace(
+                        &format!("ffn_shexp_gate_inp-{il}"),
+                        &[dot(&layer.moe.sh_gate_inp, cur)],
+                    );
+                }
+                moe_forward_with(
+                    &layer.moe,
+                    cur,
+                    self.hp.n_expert_used,
+                    NORM_TOPK,
+                    ffn,
+                    &mut |n, d| {
+                        if !tr.enabled() {
+                            return;
+                        }
+                        match n {
+                            "ffn_moe_logits" | "ffn_moe_probs" => {
+                                tr.trace(&format!("{n}-{il}"), d);
+                            }
+                            "ffn_moe_weights_norm" => {
+                                tr.trace(&format!("ffn_moe_weights-{il}"), d);
+                            }
+                            "ffn_moe_routed" => tr.trace(&format!("ffn_moe_out-{il}"), d),
+                            "shared_expert_gate_sigmoid" => {
+                                tr.trace(&format!("ffn_shexp_gate-{il}"), d);
+                            }
+                            "ffn_shexp" => tr.trace(&format!("ffn_shexp-{il}"), d),
+                            // per-expert gate, up, swiglu and down outputs: not compared with llama.cpp
+                            _ => {}
+                        }
+                    },
                 );
-            }
-            moe_forward_with(
-                &layer.moe,
-                &cur,
-                hp.n_expert_used,
-                NORM_TOPK,
-                &mut ffn,
-                &mut |n, d| {
-                    if !tr.enabled() {
-                        return;
-                    }
-                    match n {
-                        "ffn_moe_logits" | "ffn_moe_probs" => {
-                            tr.trace(&format!("{n}-{il}"), d);
-                        }
-                        "ffn_moe_weights_norm" => tr.trace(&format!("ffn_moe_weights-{il}"), d),
-                        "ffn_moe_routed" => tr.trace(&format!("ffn_moe_out-{il}"), d),
-                        "shared_expert_gate_sigmoid" => {
-                            tr.trace(&format!("ffn_shexp_gate-{il}"), d);
-                        }
-                        "ffn_shexp" => tr.trace(&format!("ffn_shexp-{il}"), d),
-                        // per-expert gate, up, swiglu and down outputs: not compared with llama.cpp
-                        _ => {}
-                    }
-                },
-            );
-            ensure_finite(&ffn, il, "expert output")?;
-            if tr.enabled() {
-                tr.trace(&format!("ffn_out-{il}"), &ffn);
-            }
-            for ((xo, &f), &r) in x.iter_mut().zip(&ffn).zip(&mixed) {
-                *xo = f + r;
-            }
-            if tr.enabled() {
-                tr.trace(&format!("l_out-{il}"), &x);
-            }
-        }
-        Ok(x)
+            },
+            tr,
+        )
     }
 
     /// The head shared by [`Self::head`] and [`Self::forward_traced`].

@@ -9,7 +9,7 @@ use crate::attention::{AttnShape, KvCache, attend, attend_ungated};
 use crate::deltanet::{conv_step, delta_step};
 use crate::layer_plan::{LayerPlan, Mixer, Residual};
 use crate::linear::Matrix;
-use crate::model::{LayerState, ModelError, ensure_finite};
+use crate::model::{LayerState, ModelError, Tracer, ensure_finite};
 use crate::ops::{rms_norm_weighted, sigmoid, silu, softplus};
 use crate::rope::{
     RopeScaling, Sections, rope_text_interleaved_scaling, rope_text_scaling, rope_text_with_scaling,
@@ -477,8 +477,16 @@ pub(crate) fn attn_token_layers<'a>(
     hidden: Vec<f32>,
     layers: Range<usize>,
     pos: u32,
-    mut attend: impl FnMut(usize, &mut KvCache, u32, (&[f32], &[f32], &[f32]), &mut [f32]),
-    mut ffn: impl FnMut(usize, &[f32], &mut [f32]),
+    mut attend: impl FnMut(
+        usize,
+        &mut KvCache,
+        u32,
+        (&[f32], &[f32], &[f32]),
+        &mut [f32],
+        &mut dyn Tracer,
+    ),
+    mut ffn: impl FnMut(usize, &[f32], &mut [f32], &mut dyn Tracer),
+    tr: &mut dyn Tracer,
 ) -> Result<Vec<f32>, ModelError> {
     assert!(
         layers.start <= layers.end && layers.end <= plan.layers.len(),
@@ -505,6 +513,9 @@ pub(crate) fn attn_token_layers<'a>(
         );
         let l = layer(il);
         rms_norm_weighted(&x, l.attn_norm, dims.eps, &mut cur);
+        if tr.enabled() {
+            tr.trace(&format!("attn_norm-{il}"), &cur);
+        }
         let (mut qraw, mut kraw, mut vraw) = (
             vec![0f32; nh * hd],
             vec![0f32; nkv * hd],
@@ -516,21 +527,39 @@ pub(crate) fn attn_token_layers<'a>(
         add_bias_slice(&mut kraw, l.bk);
         l.v.matvec(&cur, &mut vraw);
         add_bias_slice(&mut vraw, l.bv);
+        if tr.enabled() {
+            tr.trace(&format!("Vcur-{il}"), &vraw);
+        }
         let mut att = vec![0f32; nh * hd];
         let LayerState::Attn(cache) = &mut states[il] else {
             unreachable!("attention-only states hold only attention caches")
         };
-        attend(il, cache, pos, (&qraw, &kraw, &vraw), &mut att);
+        attend(il, cache, pos, (&qraw, &kraw, &vraw), &mut att, tr);
+        if tr.enabled() {
+            tr.trace(&format!("kqv_out-{il}"), &att);
+        }
         l.o.matvec(&att, &mut mixed);
         for (m, &r) in mixed.iter_mut().zip(&x) {
             *m += r;
         }
         ensure_finite(&mixed, il, "attention output")?;
+        if tr.enabled() {
+            tr.trace(&format!("ffn_inp-{il}"), &mixed);
+        }
         rms_norm_weighted(&mixed, l.ffn_norm, dims.eps, &mut cur);
-        ffn(il, &cur, &mut moe_out);
+        if tr.enabled() {
+            tr.trace(&format!("ffn_norm-{il}"), &cur);
+        }
+        ffn(il, &cur, &mut moe_out, tr);
         ensure_finite(&moe_out, il, "expert output")?;
+        if tr.enabled() {
+            tr.trace(&format!("ffn_out-{il}"), &moe_out);
+        }
         for ((xo, &f), &r) in x.iter_mut().zip(&moe_out).zip(&mixed) {
             *xo = f + r;
+        }
+        if tr.enabled() {
+            tr.trace(&format!("l_out-{il}"), &x);
         }
     }
     Ok(x)
