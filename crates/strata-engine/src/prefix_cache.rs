@@ -125,6 +125,8 @@ struct Entry<S> {
     tick: u64,
     /// The retention rules that apply to this snapshot (S10-R010).
     role: Role,
+    /// A checkpoint of the prompt-cache schedule (S10-R011) rather than the prompt's own end (S23-R014).
+    checkpoint: bool,
 }
 
 /// What a lookup returns: a copy of the snapshot to continue from.
@@ -136,6 +138,9 @@ pub struct Hit<S> {
     pub state: S,
     /// Logits after the last of them, if they were stored (needed only when the whole prompt matched).
     pub logits: Option<Vec<f32>>,
+    /// The snapshot is a schedule checkpoint (stored with [`PrefixCache::insert_checkpoint`]), not the end of a prompt
+    /// (S23-R014).
+    pub checkpoint: bool,
 }
 
 /// LRU prefix cache with the upstream conversation-cache retention policy (S10-R010).
@@ -220,6 +225,7 @@ impl<S: Clone> PrefixCache<S> {
             len: best.ids.len(),
             state: best.state.clone(),
             logits: best.logits.clone(),
+            checkpoint: best.checkpoint,
         })
     }
 
@@ -239,7 +245,32 @@ impl<S: Clone> PrefixCache<S> {
         state: S,
         logits: Option<Vec<f32>>,
         bytes: usize,
+        role: Role,
+    ) {
+        self.store(ids, state, logits, bytes, role, false);
+    }
+
+    /// Stores a checkpoint of the prompt-cache schedule with its [`Role`] (S10-R011): the same retention as
+    /// [`PrefixCache::insert_with`], and a lookup that mounts it reports [`Hit::checkpoint`] (S23-R014).
+    pub fn insert_checkpoint(
+        &mut self,
+        ids: Vec<u32>,
+        state: S,
+        logits: Option<Vec<f32>>,
+        bytes: usize,
+        role: Role,
+    ) {
+        self.store(ids, state, logits, bytes, role, true);
+    }
+
+    fn store(
+        &mut self,
+        ids: Vec<u32>,
+        state: S,
+        logits: Option<Vec<f32>>,
+        bytes: usize,
         mut role: Role,
+        checkpoint: bool,
     ) {
         if bytes > self.budget || ids.is_empty() {
             return;
@@ -278,6 +309,7 @@ impl<S: Clone> PrefixCache<S> {
             bytes,
             tick: self.clock,
             role,
+            checkpoint,
         });
         self.bytes += bytes;
         while self.bytes > self.budget || self.entries.len() > self.max_entries {

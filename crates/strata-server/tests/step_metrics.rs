@@ -258,6 +258,36 @@ async fn engine_steps_reach_the_step_counters() {
     );
 }
 
+// covers S15-R002, S23-R012
+/// `strata:last_hit_rate` is the expert-cache hit rate of the last request (hits / (hits + misses)); it is absent for an
+/// engine that counted no routed expert (the CPU server, or a request whose counters were not reported).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_hit_rate_follows_the_expert_cache_counters() {
+    let s = StepStats {
+        expert_cache_hits: Some(3),
+        expert_cache_misses: Some(1),
+        ..StepStats::default()
+    };
+    let a = router(
+        Arc::new(MockEngine::new(&["ok"]).with_steps(s)),
+        ServerConfig::default(),
+    );
+    chat(&a, "one").await;
+    let t = prom(&a).await;
+    assert_valid_exposition(&t);
+    let m = r#"model_name="mock-model""#;
+    assert_eq!(
+        value(&t, &format!("strata:last_hit_rate{{{m}}}")),
+        Some(0.75)
+    );
+    let b = router(Arc::new(MockEngine::new(&["ok"])), ServerConfig::default());
+    chat(&b, "one").await;
+    let t = prom(&b).await;
+    assert_valid_exposition(&t);
+    assert!(!t.contains("strata:last_hit_rate"), "{t}");
+    assert!(!t.contains("strata:expert_cache_"), "{t}");
+}
+
 // covers S23-R014
 #[test]
 fn slot_ops_and_reused_tokens_count() {
@@ -295,10 +325,39 @@ fn slot_ops_and_reused_tokens_count() {
         ),
         Some(7.0)
     );
-    assert!(
-        !t.contains(r#"kind="checkpoint""#),
-        "checkpoint reuse is not wired"
+    // no backend reported a checkpoint split: the kind is absent, not zero (S23-R018)
+    assert!(!t.contains(r#"kind="checkpoint""#), "{t}");
+}
+
+// covers S23-R014
+#[test]
+fn the_checkpoint_kind_splits_the_reuse_and_the_kinds_sum_to_it() {
+    let m = Metrics::new("m", 128);
+    m.extras(
+        0,
+        strata_server::metrics::Extras {
+            reused: 10,
+            ..Default::default()
+        },
     );
+    m.steps(&StepStats {
+        reused_checkpoint: Some(4),
+        ..StepStats::default()
+    });
+    let t = m.prometheus();
+    assert_valid_exposition(&t);
+    let kind = |k: &str| {
+        value(
+            &t,
+            &format!(r#"strata:prompt_cache_reused_tokens_total{{model_name="m",kind="{k}"}}"#),
+        )
+    };
+    assert_eq!(
+        kind("prefix"),
+        Some(6.0),
+        "the reuse minus its checkpoint part"
+    );
+    assert_eq!(kind("checkpoint"), Some(4.0));
 }
 
 // covers S23-R015
@@ -373,6 +432,27 @@ fn q3_fixture(tag: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("strata-stepm-{tag}-{}.gguf", std::process::id()));
     std::fs::write(&path, bytes).unwrap();
     path
+}
+
+// covers S23-R018
+/// `strata:kv_bytes{place="host"}` is the attention KV the last request's sequence held at its end: positive on the CPU
+/// engine, and larger after a longer request (the cells written so far grow with the sequence).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cpu_engine_reports_the_kv_bytes_of_its_last_sequence() {
+    let path = q3_fixture("kv");
+    let e = Arc::new(CpuEngine::open_lazy(&path, "m", 1024).unwrap());
+    let a = router(e, ServerConfig::default());
+    let kv = |t: &str| value(t, r#"strata:kv_bytes{model_name="m",place="host"}"#);
+    assert_eq!(chat(&a, "a").await, StatusCode::OK);
+    let short = kv(&prom(&a).await).expect("kv bytes after a request");
+    // the fixture's vocabulary has no space: the longer prompt is a run of `ab` tokens
+    assert_eq!(chat(&a, "abababababab").await, StatusCode::OK);
+    let t = prom(&a).await;
+    std::fs::remove_file(&path).unwrap();
+    assert_valid_exposition(&t);
+    let long = kv(&t).expect("kv bytes");
+    assert!(short > 0.0, "{short}");
+    assert!(long > short, "{long} <= {short}");
 }
 
 // covers S23-R012, S23-R017
@@ -565,21 +645,21 @@ fn a_split_decoder_never_double_counts_phases_and_forward() {
 }
 
 /// Series the CPU synthetic engine must expose, and ones it cannot supply (S23-R018).
-const CPU_WIRED: [&str; 5] = [
+const CPU_WIRED: [&str; 7] = [
     r#"phase="forward""#,
     r#"phase="sample""#,
     "strata:model_info",
     "strata:load_seconds",
     "strata:http_requests_total",
+    r#"kind="checkpoint""#,
+    "strata:kv_bytes",
 ];
-const CPU_NOT_WIRED: [&str; 8] = [
+const CPU_NOT_WIRED: [&str; 6] = [
     r#"phase="embed""#,
     r#"phase="layers_device""#,
     r#"phase="layers_cpu""#,
     r#"phase="head""#,
     "strata:expert_cache_hits_total",
-    "strata:kv_bytes",
-    r#"kind="checkpoint""#,
     "strata:oom_retries_total",
 ];
 

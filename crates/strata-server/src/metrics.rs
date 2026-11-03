@@ -147,7 +147,10 @@ struct Strata {
     prefill_rate: Hist,
     decode_rate: Hist,
     phase: [Option<f64>; 6],
+    /// Every prompt token the engines' prefix caches served (checkpoints included).
     reused_prefix: u64,
+    /// The part of `reused_prefix` served from a schedule checkpoint; `None` until a backend reports it (S23-R014).
+    reused_checkpoint: Option<u64>,
     reused_slot: u64,
     /// `[op][result]`: op save/restore, result ok/error.
     slot_ops: [[u64; 2]; 2],
@@ -155,6 +158,8 @@ struct Strata {
     errors: BTreeMap<&'static str, u64>,
     mcp: BTreeMap<(String, &'static str), u64>,
     layers_on_device: Option<u64>,
+    /// Attention KV bytes of the last request's sequence at its end, on the host (S23-R018 `kv_bytes{place=host}`).
+    kv_host_bytes: Option<u64>,
     device_lost: Option<u64>,
     lost_now: bool,
     oom_retries: Option<u64>,
@@ -182,12 +187,14 @@ impl Default for Strata {
             decode_rate: Hist::new(&RATE_BUCKETS),
             phase: [None; 6],
             reused_prefix: 0,
+            reused_checkpoint: None,
             reused_slot: 0,
             slot_ops: [[0; 2]; 2],
             http: BTreeMap::new(),
             errors: BTreeMap::new(),
             mcp: BTreeMap::new(),
             layers_on_device: None,
+            kv_host_bytes: None,
             device_lost: None,
             lost_now: false,
             oom_retries: None,
@@ -217,6 +224,15 @@ struct Record {
     finished_at: u64,
     /// (output tokens - 1) / decode seconds, once finished with two or more tokens (spec S15-R002).
     decode_tok_s: Option<f64>,
+    /// Expert-cache hits / (hits + misses) of the request, once it counted a routed expert (spec S15 `last_hit_rate`).
+    hit_rate: Option<f64>,
+}
+
+/// The expert-cache hit rate of a request's steps (S15 `last_hit_rate`, S23-R012): hits / (hits + misses), `None`
+/// unless the request counted at least one routed expert.
+fn expert_hit_rate(s: &StepStats) -> Option<f64> {
+    let (hits, misses) = (s.expert_cache_hits?, s.expert_cache_misses?);
+    (hits + misses > 0).then(|| hits as f64 / (hits + misses) as f64)
 }
 
 /// One request record of the monitor ring (spec S15-R007): the `/metrics` [`Record`] plus the bounded request and
@@ -626,12 +642,23 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
         out,
         lab,
         "prompt_cache_reused_tokens_total",
-        "Prompt tokens served without recomputing, by source (prefix = the engine's prefix cache, slot = restored slot files).",
+        "Prompt tokens served without recomputing, by source (prefix = the engine's prefix cache, checkpoint = a schedule \
+         checkpoint of it, slot = restored slot files). prefix excludes the checkpoint tokens; the kinds sum to the reuse.",
         "counter",
         &[
-            (",kind=\"prefix\"".to_owned(), m.reused_prefix as f64),
+            (
+                ",kind=\"prefix\"".to_owned(),
+                m.reused_prefix
+                    .saturating_sub(m.reused_checkpoint.unwrap_or(0)) as f64,
+            ),
             (",kind=\"slot\"".to_owned(), m.reused_slot as f64),
-        ],
+        ]
+        .into_iter()
+        .chain(
+            m.reused_checkpoint
+                .map(|c| (",kind=\"checkpoint\"".to_owned(), c as f64)),
+        )
+        .collect::<Vec<_>>(),
     );
     let ops: Vec<(String, f64)> = [("save", 0), ("restore", 1)]
         .iter()
@@ -700,6 +727,17 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
         "Layers the device engine keeps on the device (the split point).",
         "gauge",
         &one(m.layers_on_device.map(|v| v as f64)),
+    );
+    family(
+        out,
+        lab,
+        "kv_bytes",
+        "Attention KV bytes of the last request's sequence at its end, by place (host = the CPU engine's cells; the device engines report none).",
+        "gauge",
+        &m.kv_host_bytes
+            .map(|b| (",place=\"host\"".to_owned(), b as f64))
+            .into_iter()
+            .collect::<Vec<_>>(),
     );
     for (name, help, v) in [
         (
@@ -927,6 +965,7 @@ impl Metrics {
             wall_s: 0.0,
             finished_at: 0,
             decode_tok_s: None,
+            hit_rate: None,
         });
         i.ring.truncate(RING);
         // ids, sizes and timings only: never prompts, answers or credentials (spec S15-R006)
@@ -1286,6 +1325,7 @@ impl Metrics {
         let prompt = i.prompt_tokens;
         let decode_tok_s = (completion_tokens > 1 && decode > 0.0)
             .then(|| round1((completion_tokens - 1) as f64 / decode));
+        let hit_rate = expert_hit_rate(&i.req.steps);
         if let Some(r) = i.ring.iter_mut().find(|r| r.id == id) {
             *r = Record {
                 id,
@@ -1299,6 +1339,7 @@ impl Metrics {
                 wall_s: wall,
                 finished_at: at,
                 decode_tok_s,
+                hit_rate,
             };
         }
         // the per-request record (spec S23-R019..R020), built here and handed to the writer after the lock is released
@@ -1369,12 +1410,16 @@ impl Metrics {
                 *slot = Some(slot.unwrap_or(0) + v);
             }
         };
+        add(&mut m.reused_checkpoint, s.reused_checkpoint);
         add(&mut m.expert_hits, s.expert_cache_hits);
         add(&mut m.expert_misses, s.expert_cache_misses);
         add(&mut m.expert_read_bytes, s.expert_cache_read_bytes);
         add(&mut m.oom_retries, s.oom_retries);
         if let Some(k) = s.layers_on_device {
             m.layers_on_device = Some(k);
+        }
+        if let Some(b) = s.kv_host_bytes {
+            m.kv_host_bytes = Some(b);
         }
         if let Some(lost) = s.device_lost {
             // a count of loss events: the device stays lost once it is, so only the change counts
@@ -1484,7 +1529,7 @@ impl Metrics {
     pub fn json(&self, all: bool) -> Value {
         let i = self.lock();
         let n = if all { RING } else { 12 };
-        let reqs: Vec<Value> = i.ring.iter().take(n).map(|r| json!({"id": r.id, "path": r.path, "state": r.state, "prompt_tokens": r.prompt_tokens, "output_tokens": r.output_tokens, "finish": r.finish, "ttft_ms": r.ttft_ms.round(), "decode_ms": r.decode_ms.round(), "wallclock_s": (r.wall_s * 1000.0).round() / 1000.0, "finished_at": r.finished_at, "decode_tok_s": r.decode_tok_s})).collect();
+        let reqs: Vec<Value> = i.ring.iter().take(n).map(|r| json!({"id": r.id, "path": r.path, "state": r.state, "prompt_tokens": r.prompt_tokens, "output_tokens": r.output_tokens, "finish": r.finish, "ttft_ms": r.ttft_ms.round(), "decode_ms": r.decode_ms.round(), "wallclock_s": (r.wall_s * 1000.0).round() / 1000.0, "finished_at": r.finished_at, "decode_tok_s": r.decode_tok_s, "hit_rate": r.hit_rate})).collect();
         json!({
             "engine": {"model": self.model, "max_context": self.max_context},
             "live": Self::live(&i),
@@ -1752,6 +1797,22 @@ impl Metrics {
             "The last request's decode rate (requests[0].decode_tok_s).",
             "gauge",
             &last,
+        );
+        // the expert-cache hit rate of the last request (requests[0].hit_rate); absent when it counted no routed expert
+        let last_hit: Vec<(String, f64)> = i
+            .ring
+            .front()
+            .and_then(|r| r.hit_rate)
+            .map(|v| (String::new(), v))
+            .into_iter()
+            .collect();
+        family(
+            &mut out,
+            &lab,
+            "last_hit_rate",
+            "The expert-cache hit rate of the last request (requests[0].hit_rate): hits / (hits + misses).",
+            "gauge",
+            &last_hit,
         );
         hardware_families(&mut out, &lab, hardware);
         strata_families(&mut out, &lab, &i, hardware);

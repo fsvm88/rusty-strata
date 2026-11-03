@@ -181,6 +181,9 @@ pub struct Hybrid35Engine<'a> {
     history: Vec<u32>,
     placement: Placement,
     device_lost: Option<DeviceLoss>,
+    /// Nanoseconds the per-token path spent in `[embed, device layers, CPU layers, head]` since the last
+    /// [`Hybrid35Engine::take_phase_secs`] (S23-R010); read-only profiling, no numeric effect.
+    phase_ns: [u64; 4],
 }
 
 impl<'a> Hybrid35Engine<'a> {
@@ -261,6 +264,7 @@ impl<'a> Hybrid35Engine<'a> {
             history: Vec::with_capacity(kv),
             placement: placed.placement,
             device_lost: None,
+            phase_ns: [0; 4],
             model,
         })
     }
@@ -506,17 +510,36 @@ impl<'a> Hybrid35Engine<'a> {
     /// One token: the host embedding, the device layers `0..K` (one submission, one readback), the CPU layers `K..N`,
     /// the head, and `advance`.
     fn run(&mut self, token: u32) -> Result<(u32, Vec<f32>), EngineError> {
+        let t0 = std::time::Instant::now();
         let mut x = self.model.embed(token, None).map_err(EngineError::Cpu)?;
+        let on_device = self.device.is_some();
+        let t_dev = std::time::Instant::now();
         if let Some(d) = &self.device {
             x = device_token(d, &x, self.pos, self.n_embd)?;
         }
+        let t_cpu = std::time::Instant::now();
         self.model
             .forward_layers(&mut self.tail, &mut x, self.k..self.n, None)
             .map_err(EngineError::Cpu)?;
+        let t_head = std::time::Instant::now();
         let logits = self.model.head(&x, None).map_err(EngineError::Cpu)?;
         self.model.advance(&mut self.tail);
         self.pos += 1;
+        // the phases (S23-R010), as on the qwen4exp engine: the device phase is the submission and its readback
+        self.phase_ns[0] += (t_dev - t0).as_nanos() as u64;
+        if on_device {
+            self.phase_ns[1] += (t_cpu - t_dev).as_nanos() as u64;
+        }
+        self.phase_ns[2] += (t_head - t_cpu).as_nanos() as u64;
+        self.phase_ns[3] += t_head.elapsed().as_nanos() as u64;
         Ok((greedy(&logits), logits))
+    }
+
+    /// The seconds the per-token path spent in `[embed, layers_device, layers_cpu, head]` since the last call, then zero
+    /// (S23-R010). Every token of this engine runs this path, so the server's decode timer sees each step's split; the
+    /// prompt read runs before that timer, which discards it.
+    pub fn take_phase_secs(&mut self) -> [f64; 4] {
+        std::mem::take(&mut self.phase_ns).map(|ns| ns as f64 / 1e9)
     }
 }
 

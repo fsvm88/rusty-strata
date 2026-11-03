@@ -5,6 +5,10 @@
 - O9 was NOT resolved by the first note (the overlap argument was wrong); the oracle showed the sort order is observable and the port matches it on 168 overlap checks and 173 std::sort cases.
 - S17-R002 pass 5 (per-token delta-net arm, `blocks::linear_token` with a stage callback): bit-identical on 324 hashes (traced stream, batch, chunked; qwen35moe and qwen4exp). Pass 4 (ungated attention): untraced per-token logits only were hashed (qwen2moe's traced Qcur/Kcur and the batched callers were not); the claim is limited to that.
 - Open: S17 `LayerPlan` end state; O7 server divergence kept on purpose; shipped `data/draft_vocab.bin` has no English tokens (upstream default is en + cjk).
+## S23 step 5: the remaining R018 items (branch worktree-agent-a346039a5c3d91d65)
+- Commits: expert-cache counters and `last_hit_rate` (wgpu expert-cache engine); checkpoint reuse kind (CPU); `kv_bytes{place=host}` (CPU, dense families and qwen35moe); the phase split on wgpu qwen4exp/qwen35moe and on the HIP dense families (HIP qwen3moe and moe tests ran on the RX 9070 XT); then the docs (S23 R018, S15, ADR 0020 addendum, README).
+- Still not wired, with reasons in S23 R018 and ADR 0020's addendum: CPU embed/layers/head split (reference stays untimed), HIP expert counters (default HIP decode reads no ids back), HIP qwen4exp/qwen35moe phases (not instrumented), device-engine `kv_bytes`, device checkpoint kind, HIP `device_lost`, `oom_retries` on CPU/HIP.
+- Gate: `scripts/ci.sh` exit 0 on the final tree; spec coverage S23 25/25.
 
 ## S19-R079 investigation (uncommitted, do not commit without review)
 - Cause of the real-file failure: not a device fault; the file is numerically sensitive (CPU alone, 1e-7 input perturbation gives 0.18 logit error via top-8 route changes). Spec: S19 "Cause of the S19-R079 failure". Bound unchanged; S19-R079 still FAILS; criterion is an open user decision (options listed in the spec).

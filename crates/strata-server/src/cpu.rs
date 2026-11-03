@@ -203,6 +203,17 @@ impl AnyState {
             Self::Mixtral(s) => s.bytes(),
         }
     }
+
+    /// The attention KV bytes of the sequence (S23-R018): `None` for `qwen4exp`, whose state keeps its KV inside a
+    /// state type that does not split the KV out.
+    fn kv_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Qwen35(s) | Self::Qwen3(s) | Self::Qwen2(s) | Self::Mixtral(s) => {
+                Some(s.kv_bytes())
+            }
+            Self::Qwen4(_) => None,
+        }
+    }
 }
 
 impl AnyModel {
@@ -914,6 +925,7 @@ impl Engine for CpuEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .lookup(&req.ids)
         };
+        let from_checkpoint = hit.as_ref().is_some_and(|h| h.checkpoint);
         let (mut st, start, mut logits) = match hit {
             Some(h) => (h.state, h.len, h.logits.unwrap_or_default()),
             None => (model.new_state(self.kv), 0, Vec::new()),
@@ -922,21 +934,32 @@ impl Engine for CpuEngine {
         tracing::debug!(target: "strata::cache", reused_tokens = start, prompt_tokens = req.ids.len(),
             mtp = mtp.is_some(), "prefix lookup");
         req.prefill.start(req.ids.len(), start);
-        let snapshot = |st: &AnyState, upto: usize, logits: Option<Vec<f32>>, role: Role| {
-            if !req.checkpoint {
-                return; // `strata_checkpoint: false`: this request leaves no checkpoint behind (spec S10-R011)
-            }
-            cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert_with(
-                    req.ids[..upto].to_vec(),
-                    st.clone(),
-                    logits,
-                    st.bytes(),
-                    role,
-                );
-        };
+        let snapshot =
+            |st: &AnyState, upto: usize, logits: Option<Vec<f32>>, role: Role, checkpoint: bool| {
+                if !req.checkpoint {
+                    return; // `strata_checkpoint: false`: this request leaves no checkpoint behind (spec S10-R011)
+                }
+                let mut c = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if checkpoint {
+                    c.insert_checkpoint(
+                        req.ids[..upto].to_vec(),
+                        st.clone(),
+                        logits,
+                        st.bytes(),
+                        role,
+                    );
+                } else {
+                    c.insert_with(
+                        req.ids[..upto].to_vec(),
+                        st.clone(),
+                        logits,
+                        st.bytes(),
+                        role,
+                    );
+                }
+            };
         // The checkpoint schedule (spec S10-R011): the root before the system prompt ends, the periodic points, the
         // opt-in message boundary and tail, and the last turn boundary - a snapshot before that one survives the next
         // request re-rendering the reply; the prompt's own end serves an identical or extended prompt.
@@ -976,7 +999,10 @@ impl Engine for CpuEngine {
             self.prefill_chunk,
             pin.filter(|&p| p > start),
         );
-        let mut steps = StepStats::default();
+        let mut steps = StepStats {
+            reused_checkpoint: Some(if from_checkpoint { start as u64 } else { 0 }),
+            ..StepStats::default()
+        };
         let mut at = start;
         // the chunk size in effect; a pass that runs out of memory halves it for the rest of the prompt (S09-R006)
         let mut size = self.prefill_chunk;
@@ -1023,8 +1049,8 @@ impl Engine for CpuEngine {
                 at = to;
             }
             match role {
-                Some(role) => snapshot(&st, end, None, role),
-                None => snapshot(&st, end, Some(logits.clone()), Role::PLAIN),
+                Some(role) => snapshot(&st, end, None, role, true),
+                None => snapshot(&st, end, Some(logits.clone()), Role::PLAIN, false),
             }
         }
         drop(prefill_span);
@@ -1105,6 +1131,7 @@ impl Engine for CpuEngine {
                 draft_accepted = drafts.accepted, draft_rounds = drafts.rounds,
                 draft_ms = (drafts.draft_ns as f64 / 1e6 * 10.0).round() / 10.0, "mtp draft time");
         }
+        steps.kv_host_bytes = st.kv_bytes().map(|b| b as u64);
         Ok(GenStats {
             completion_tokens: produced,
             cached_tokens: start,

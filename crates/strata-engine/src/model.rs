@@ -1004,4 +1004,17 @@ impl SeqState {
     pub fn bytes(&self) -> usize {
         self.layers.iter().map(LayerState::bytes).sum()
     }
+
+    /// Heap bytes of the attention KV the sequence holds (keys, values and indexer keys of its attention layers, the
+    /// cells written so far); the recurrent state of linear layers is not counted (S23-R018 `kv_bytes`).
+    #[must_use]
+    pub fn kv_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|l| match l {
+                LayerState::Attn(k) => k.bytes(),
+                LayerState::Linear(_) => 0,
+            })
+            .sum()
+    }
 }

@@ -382,3 +382,107 @@ fn a_whole_model_window_matches_the_per_token_device_path_bit_for_bit() {
         window.len()
     );
 }
+
+// covers S23-R012
+/// The counters (S23-R012) on the single last-layer path, exact on both ends: with no expert resident every routed
+/// expert is a miss (read by the host, one expert's stored bytes each); with every expert resident every routed
+/// expert is a hit and nothing is read. The counters are taken once per request, so a second take is empty.
+#[test]
+fn the_expert_cache_counts_every_routed_expert_as_a_hit_or_a_miss() {
+    let Some(gpu) = gpu_or_skip("the_expert_cache_counts_every_routed_expert_as_a_hit_or_a_miss")
+    else {
+        return;
+    };
+    let cfg = Cfg {
+        family: Family::Qwen3Moe,
+        n_layer: 3,
+        ..Cfg::base(Family::Qwen3Moe, 0x3C_00C2)
+    };
+    let top_k = cfg.k;
+    let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf");
+    let opts = || EngineOptions {
+        budget: u64::MAX,
+        kv_capacity: 12,
+    };
+    let all = HybridEngine::load(&gpu, &set, opts(), Split::Layers(1)).expect("all-resident");
+    let expert_bytes = all.last_layer_expert_bytes();
+    let n_expert = all.n_expert() as u64;
+    assert!(expert_bytes > 0 && n_expert > 0);
+    let tokens = [3u32, 7, 1, 9, 5, 2];
+    let routed = tokens.len() as u64 * top_k as u64;
+
+    // one device layer (`K = 1`, so not staged): the last layer is the only one with a residency
+    // nothing resident: all misses, the host reads each missed expert once
+    let mut none = HybridEngine::load_with_expert_cache(&gpu, &set, opts(), Split::Layers(1), 0)
+        .expect("empty expert cache");
+    assert!(none.expert_cache_active());
+    assert_eq!(
+        none.take_expert_stats(),
+        None,
+        "nothing is counted before a token"
+    );
+    for &t in &tokens {
+        none.step_logits(&gpu, t).expect("step");
+    }
+    let s = none.take_expert_stats().expect("the residency was used");
+    assert_eq!(s.hits, 0);
+    assert_eq!(s.misses, routed, "every routed expert of every token");
+    assert_eq!(s.read_bytes, routed * expert_bytes);
+    assert_eq!(none.take_expert_stats(), None, "the take clears the counts");
+
+    // every expert resident: all hits, nothing read
+    let mut full = HybridEngine::load_with_expert_cache(
+        &gpu,
+        &set,
+        opts(),
+        Split::Layers(1),
+        expert_bytes * n_expert,
+    )
+    .expect("full expert cache");
+    for &t in &tokens {
+        full.step_logits(&gpu, t).expect("step");
+    }
+    let s = full.take_expert_stats().expect("the residency was used");
+    assert_eq!(s.hits, routed);
+    assert_eq!(s.misses, 0);
+    assert_eq!(s.read_bytes, 0);
+}
+
+// covers S23-R012
+/// Staged (ADR 0018 option 1): every device layer is a residency, so the counts cover all of them. With no expert
+/// resident, three layers give three routes per token.
+#[test]
+fn a_staged_engine_counts_every_device_layer() {
+    let Some(gpu) = gpu_or_skip("a_staged_engine_counts_every_device_layer") else {
+        return;
+    };
+    let cfg = Cfg {
+        family: Family::Qwen3Moe,
+        n_layer: 4,
+        ..Cfg::base(Family::Qwen3Moe, 0x3C_00C3)
+    };
+    let top_k = cfg.k;
+    let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf");
+    let opts = || EngineOptions {
+        budget: u64::MAX,
+        kv_capacity: 12,
+    };
+    let all = HybridEngine::load(&gpu, &set, opts(), Split::Layers(3)).expect("all-resident");
+    let expert_bytes = all.last_layer_expert_bytes();
+    let mut staged = HybridEngine::load_with_expert_cache(&gpu, &set, opts(), Split::Layers(3), 0)
+        .expect("staged, nothing resident");
+    assert!(staged.expert_cache_active());
+    let tokens = [3u32, 7, 1, 9];
+    for &t in &tokens {
+        staged.step_logits(&gpu, t).expect("step");
+    }
+    let s = staged.take_expert_stats().expect("counted");
+    let routed = tokens.len() as u64 * top_k as u64 * 3;
+    assert_eq!(s.hits, 0);
+    assert_eq!(s.misses, routed);
+    assert_eq!(
+        s.read_bytes,
+        routed * expert_bytes,
+        "the fixture's layers share one expert shape"
+    );
+}

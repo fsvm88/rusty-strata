@@ -79,7 +79,8 @@ async fn the_dashboard_queries_only_metrics_the_server_exposes() {
     assert!(names.len() >= 20, "the dashboard parse found {names:?}");
     // hardware gauges need a hardware root (S15-R005): checked against the source, not this default server
     let hardware = |n: &str| n.starts_with("strata:gpu_") || n.starts_with("strata:ram_");
-    // known gap: the expert-cache hit rate has no source in this engine (S15-R002)
+    // the expert-cache hit rate (S15-R002, S23-R012) needs a device expert cache: the default CPU server has none, so the
+    // series is absent here and checked against the source above
     let gap = "strata:last_hit_rate";
     for n in &names {
         if n == gap {

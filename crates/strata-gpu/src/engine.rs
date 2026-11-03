@@ -20,7 +20,7 @@ use crate::layer::AttnBias;
 use crate::model::{LoadError, MemoryPlan, Spec};
 use crate::moe_layer::{MoeLayerWeights, MoeShape, SharedWeights};
 use crate::ops::Ops;
-use crate::stack::{Embedding, Head, Stack, StackLayer, StackMemory};
+use crate::stack::{Embedding, ExpertUse, Head, Stack, StackLayer, StackMemory};
 
 /// How many leading layers run on the device (S19-R060, S19-R063, D4). The default is [`Split::Refuse`]: today's
 /// behaviour, the whole model or a refusal.
@@ -988,6 +988,43 @@ pub struct HybridEngine<'a> {
     /// Nanoseconds the per-token path (`step_logits`) spent in `[embed, device layers, CPU layers, head]` since the
     /// last [`HybridEngine::take_phase_secs`] (S23-R010); read-only profiling, no numeric effect.
     phase_ns: [u64; 4],
+    /// Expert-cache use of the device's residencies since the last [`HybridEngine::take_expert_stats`] (S23-R012);
+    /// `None` until one was used.
+    expert_use: Option<ExpertStats>,
+    /// Stored bytes of one routed expert of each layer (gate, up and down); zero for a layer without experts.
+    expert_layer_bytes: Vec<u64>,
+}
+
+/// Expert-cache counters of the device's residencies (S23-R012, ADR 0018): the routed experts that were resident
+/// (`hits`) and not (`misses`, computed on the host), and the stored bytes of the missed experts (gate, up and down)
+/// that the host compute reads from host memory. Nothing crosses the bus for a miss on this path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExpertStats {
+    /// Routed experts served from the device's resident set.
+    pub hits: u64,
+    /// Routed experts not resident, completed on the host.
+    pub misses: u64,
+    /// Stored bytes of the missed experts' matrices, read by the host compute.
+    pub read_bytes: u64,
+}
+
+/// Stored bytes of one routed expert of `layer` (gate, up and down, ADR 0018 slice 4).
+fn expert_bytes_of_layer(spec: &Spec, kv: usize, layer: usize) -> u64 {
+    let shape = spec.moe_shape(kv);
+    let (e, f) = (shape.layer.n_embd, shape.layer.ffn);
+    let kinds = spec.layers[layer].expert_kinds;
+    let one = |rows: usize, cols: usize, kind: WeightKind| {
+        (rows * (cols / kind.block()) * kind.block_bytes()) as u64
+    };
+    one(f, e, kinds[0]) + one(f, e, kinds[1]) + one(e, f, kinds[2])
+}
+
+/// Adds one token's expert-cache use of a layer to `total` (S23-R012).
+fn add_expert_use(total: &mut Option<ExpertStats>, u: ExpertUse, layer_expert_bytes: u64) {
+    let t = total.get_or_insert_with(ExpertStats::default);
+    t.hits += u.routed.saturating_sub(u.missed) as u64;
+    t.misses += u.missed as u64;
+    t.read_bytes += u.missed as u64 * layer_expert_bytes;
 }
 
 impl<'a> HybridEngine<'a> {
@@ -1275,6 +1312,10 @@ impl<'a> HybridEngine<'a> {
             },
             device_lost: None,
             phase_ns: [0; 4],
+            expert_use: None,
+            expert_layer_bytes: (0..n)
+                .map(|i| expert_bytes_of_layer(&spec, kv, i))
+                .collect(),
         })
     }
 
@@ -1284,6 +1325,14 @@ impl<'a> HybridEngine<'a> {
     /// `layers_device`. The verify-window and prompt paths are not split: their time is in no phase.
     pub fn take_phase_secs(&mut self) -> [f64; 4] {
         std::mem::take(&mut self.phase_ns).map(|ns| ns as f64 / 1e9)
+    }
+
+    /// The expert-cache counters since the last call, then cleared (S23-R012). `None` when no residency was used since
+    /// then (no expert cache, or a model without routed experts). The counts cover the per-token steps since then. On the
+    /// single-layer path the chunked prompt read (`prefill_prefix_host`) is not counted, so only the last prompt token of
+    /// the prompt is; the staged path feeds its prompt per token and counts all of it.
+    pub fn take_expert_stats(&mut self) -> Option<ExpertStats> {
+        self.expert_use.take()
     }
 
     /// The family.
@@ -2131,6 +2180,13 @@ impl<'a> HybridEngine<'a> {
                 } else {
                     st.forward_residual_with_host(gpu, &hidden, host.as_ref())?
                 };
+                if let Some(u) = out.expert {
+                    add_expert_use(
+                        &mut self.expert_use,
+                        u,
+                        self.expert_layer_bytes.get(i).copied().unwrap_or(0),
+                    );
+                }
                 // S08-R013: count this layer's routed experts for the adaptive tier
                 if let Some(ids) = out.routes.first()
                     && let Some(counts) = self.expert_counts.get_mut(i)
@@ -2192,7 +2248,14 @@ impl<'a> HybridEngine<'a> {
                 let on_device = device.is_some();
                 let x = match device {
                     Some(dev) => match dev.single_mut() {
-                        Some(s) => s.forward_prefix_with_host(gpu, token, host)?.hidden,
+                        Some(s) => {
+                            let out = s.forward_prefix_with_host(gpu, token, host)?;
+                            if let Some(u) = out.expert {
+                                let bytes = self.expert_layer_bytes.get(self.k - 1).copied();
+                                add_expert_use(&mut self.expert_use, u, bytes.unwrap_or(0));
+                            }
+                            out.hidden
+                        }
                         None => unreachable!("staged is handled above"),
                     },
                     None => tail.model.embed(token).map_err(EngineError::Cpu)?,
