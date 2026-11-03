@@ -1,10 +1,11 @@
 //! The per-layer structure of a loaded model as data (spec S17-R002, pass 6): which mixer, residual and FFN kinds each
 //! layer runs, read from the loaded weights by each model's `layer_plan`.
 //!
-//! The untraced per-token layer loop of `qwen3moe`, `qwen2moe` and `mixtral` runs over the plan (spec S17-R002, pass 6:
-//! [`crate::blocks::attn_token_layers`] iterates `plan.layers` and asserts the kinds it implements). The traced and
-//! batched loops, and the other architectures' loops, are still written out per model (the arithmetic lives in the
-//! shared blocks). A test checks each plan against the tensor names of the file it was built from, so it cannot drift
+//! The layer loops of `qwen3moe`, `qwen2moe` and `mixtral` run over the plan (spec S17-R002, pass 6): the per-token loops
+//! ([`crate::blocks::attn_token_layers`]) and the chunked loop ([`crate::blocks::attn_batch_layers`]) iterate
+//! `plan.layers` and assert the kinds they implement. The models supply the parts that differ (rope style, MoE call,
+//! trace points) as closures. The `qwen35moe` and `qwen4exp` loops (hyper-connections, delta nets, PLE) are still written
+//! out per model. A test checks each plan against the tensor names of the file it was built from, so it cannot drift
 //! silently.
 
 /// One layer's kinds.

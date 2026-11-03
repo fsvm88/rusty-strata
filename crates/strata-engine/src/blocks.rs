@@ -565,6 +565,98 @@ pub(crate) fn attn_token_layers<'a>(
     Ok(x)
 }
 
+/// The chunked layer loop of the attention-only models (S17-R002, pass 6): [`attn_token_layers`] for `t` rows at once.
+/// The projections and the output projection run once for the chunk (`matmul`), attention runs row by row in order (each
+/// row sees the cells appended before it; `attend` gets the row's position), the norms run per row, and `ffn` gets the
+/// whole normalised chunk (`t` rows) and writes the chunk's FFN output. `x` holds the `t` input rows and is returned
+/// with the layer outputs. Every layer of the plan runs. The operation order is that of the three models' former
+/// inline chunk loops.
+///
+/// # Errors
+/// [`ModelError::NonFinite`] from the attention output or the FFN output (the state must then be discarded).
+///
+/// # Panics
+/// If `x` is not `t * n_embd` long, a planned layer is not one of the kinds [`attn_token_layers`] runs, or a state is
+/// not an attention cache.
+#[allow(clippy::too_many_arguments)] // the loop: plan, dims, weights, states, chunk, rows, base position, two closures
+pub(crate) fn attn_batch_layers<'a>(
+    plan: &LayerPlan,
+    dims: AttnDims,
+    layer: impl Fn(usize) -> AttnLayer<'a>,
+    states: &mut [LayerState],
+    mut x: Vec<f32>,
+    t: usize,
+    base: u32,
+    mut attend: impl FnMut(usize, &mut KvCache, u32, (&[f32], &[f32], &[f32]), &mut [f32]),
+    mut ffn: impl FnMut(usize, &[f32], usize, &mut [f32]),
+) -> Result<Vec<f32>, ModelError> {
+    let (e, hd, nh, nkv) = (dims.n_embd, dims.head_dim, dims.n_head, dims.n_head_kv);
+    assert_eq!(x.len(), t * e, "chunk width");
+    let (mut cur, mut mixed) = (vec![0f32; t * e], vec![0f32; t * e]);
+    for (il, &kind) in plan.layers.iter().enumerate() {
+        assert!(
+            matches!(
+                kind.mixer,
+                Mixer::Attention {
+                    gated: false,
+                    sparse: false,
+                    ..
+                }
+            ) && kind.residual == Residual::Plain
+                && !kind.ple,
+            "layer {il}: the attention-only loop runs ungated, dense attention with plain residuals"
+        );
+        let l = layer(il);
+        for (c, xi) in cur.chunks_mut(e).zip(x.chunks(e)) {
+            rms_norm_weighted(xi, l.attn_norm, dims.eps, c);
+        }
+        let (mut qraw, mut kraw, mut vraw) = (
+            vec![0f32; t * nh * hd],
+            vec![0f32; t * nkv * hd],
+            vec![0f32; t * nkv * hd],
+        );
+        l.q.matmul(&cur, t, &mut qraw);
+        add_bias_slice(&mut qraw, l.bq);
+        l.k.matmul(&cur, t, &mut kraw);
+        add_bias_slice(&mut kraw, l.bk);
+        l.v.matmul(&cur, t, &mut vraw);
+        add_bias_slice(&mut vraw, l.bv);
+        let mut att = vec![0f32; t * nh * hd];
+        let LayerState::Attn(cache) = &mut states[il] else {
+            unreachable!("attention-only states hold only attention caches")
+        };
+        // attention is sequential: each token sees the cells appended before it
+        for ti in 0..t {
+            attend(
+                il,
+                cache,
+                base + ti as u32,
+                (
+                    &qraw[ti * nh * hd..(ti + 1) * nh * hd],
+                    &kraw[ti * nkv * hd..(ti + 1) * nkv * hd],
+                    &vraw[ti * nkv * hd..(ti + 1) * nkv * hd],
+                ),
+                &mut att[ti * nh * hd..(ti + 1) * nh * hd],
+            );
+        }
+        l.o.matmul(&att, t, &mut mixed);
+        for (m, &r) in mixed.iter_mut().zip(&x) {
+            *m += r;
+        }
+        ensure_finite(&mixed, il, "attention output")?;
+        for (c, mi) in cur.chunks_mut(e).zip(mixed.chunks(e)) {
+            rms_norm_weighted(mi, l.ffn_norm, dims.eps, c);
+        }
+        let mut moe_out = vec![0f32; t * e];
+        ffn(il, &cur, t, &mut moe_out);
+        ensure_finite(&moe_out, il, "expert output")?;
+        for ((xo, &f), &r) in x.iter_mut().zip(&moe_out).zip(&mixed) {
+            *xo = f + r;
+        }
+    }
+    Ok(x)
+}
+
 /// Adds `b` to every `b.len()`-long row of `x` when there is a bias. The same loop as `qwen2moe::add_bias`, on a slice.
 fn add_bias_slice(x: &mut [f32], b: Option<&[f32]>) {
     if let Some(b) = b {

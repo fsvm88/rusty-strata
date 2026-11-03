@@ -14,7 +14,9 @@ use std::ops::Range;
 use strata_gguf::GgufSet;
 
 use crate::attention::{AttnShape, KvCache, KvFormat};
-use crate::blocks::{AttnDims, AttnLayer, UngatedQk, attn_token_layers, attn_ungated_token};
+use crate::blocks::{
+    AttnDims, AttnLayer, UngatedQk, attn_batch_layers, attn_token_layers, attn_ungated_token,
+};
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, NoTrace, SeqState, ensure_finite, experts, f32_tensor, key_f, key_u,
@@ -667,75 +669,33 @@ impl<'a> Mixtral<'a> {
         if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= hp.n_vocab) {
             return Err(ModelError::BadToken(bad));
         }
-        let (t, e, hd, nh, nkv) = (
-            tokens.len(),
-            hp.n_embd,
-            hp.head_dim,
-            hp.n_head,
-            hp.n_head_kv,
-        );
+        let (t, e) = (tokens.len(), hp.n_embd);
         let base = st.pos;
         let mut x = vec![0f32; t * e];
         for (xi, &tok) in x.chunks_mut(e).zip(tokens) {
             self.tok_embd.row_into(tok as usize, xi);
         }
-        let mut cur = vec![0f32; t * e];
-        let mut mixed = vec![0f32; t * e];
-        for (il, layer) in self.layers.iter().enumerate() {
-            for (c, xi) in cur.chunks_mut(e).zip(x.chunks(e)) {
-                rms_norm_weighted(xi, &layer.attn_norm, hp.eps, c);
-            }
-            let (mut qraw, mut kraw, mut vraw) = (
-                vec![0f32; t * nh * hd],
-                vec![0f32; t * nkv * hd],
-                vec![0f32; t * nkv * hd],
-            );
-            layer.q.matmul(&cur, t, &mut qraw);
-            add_bias(&mut qraw, &layer.bq);
-            layer.k.matmul(&cur, t, &mut kraw);
-            add_bias(&mut kraw, &layer.bk);
-            layer.v.matmul(&cur, t, &mut vraw);
-            add_bias(&mut vraw, &layer.bv);
-            let mut att = vec![0f32; t * nh * hd];
-            let LayerState::Attn(cache) = &mut st.layers[il] else {
-                unreachable!("mixtral states hold only attention caches")
-            };
-            // attention is sequential: each token sees the cells appended before it
-            for ti in 0..t {
-                self.attend_token(
-                    cache,
-                    base + ti as u32,
-                    (
-                        &qraw[ti * nh * hd..(ti + 1) * nh * hd],
-                        &kraw[ti * nkv * hd..(ti + 1) * nkv * hd],
-                        &vraw[ti * nkv * hd..(ti + 1) * nkv * hd],
-                    ),
-                    &mut att[ti * nh * hd..(ti + 1) * nh * hd],
+        let x = attn_batch_layers(
+            &self.layer_plan(),
+            self.attn_dims(),
+            |il| self.attn_layer(il),
+            &mut st.layers,
+            x,
+            t,
+            base,
+            |_, cache, pos, qkv, att| self.attend_token(cache, pos, qkv, att),
+            |il, cur, t, ffn| {
+                moe_forward_batch_routed_probed_with(
+                    &self.layers[il].moe,
+                    cur,
+                    t,
+                    self.hp.n_expert_used,
+                    NORM_TOPK,
+                    ffn,
+                    &mut |_, _| {},
                 );
-            }
-            layer.o.matmul(&att, t, &mut mixed);
-            for (m, &r) in mixed.iter_mut().zip(&x) {
-                *m += r;
-            }
-            ensure_finite(&mixed, il, "attention output")?;
-            for (c, mi) in cur.chunks_mut(e).zip(mixed.chunks(e)) {
-                rms_norm_weighted(mi, &layer.ffn_norm, hp.eps, c);
-            }
-            let mut ffn = vec![0f32; t * e];
-            moe_forward_batch_routed_probed_with(
-                &layer.moe,
-                &cur,
-                t,
-                hp.n_expert_used,
-                NORM_TOPK,
-                &mut ffn,
-                &mut |_, _| {},
-            );
-            ensure_finite(&ffn, il, "expert output")?;
-            for ((xo, &f), &r) in x.iter_mut().zip(&ffn).zip(&mixed) {
-                *xo = f + r;
-            }
-        }
+            },
+        )?;
         let first = if all_rows { 0 } else { t - 1 };
         let rows = t - first;
         let mut normed = vec![0f32; rows * e];
