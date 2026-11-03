@@ -246,7 +246,7 @@ mod tests {
         assert_eq!(ids, (0..50u32).collect::<Vec<_>>());
     }
 
-    // covers S02-O9
+    // covers S02-R007
     #[test]
     fn matches_the_std_sort_permutation_on_the_golden_cases() {
         // tools/oracle/gen_std_sort.py: GNU libstdc++'s std::sort permutation of 0..n on length keys (138 cases)

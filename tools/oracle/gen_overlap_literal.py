@@ -37,6 +37,8 @@ TEXTS = [
     "abcde",
     "xabcdey",
     "ababcde",
+    "a<unk>PQRSTUVW",
+    "<unk>",
 ]
 
 
@@ -104,14 +106,18 @@ def write_gguf_spm(path, tokens, types):
 
 
 def cases():
-    """(name, specials in id order after the 256 byte tokens)."""
-    fill = lambda n: [f"Z{k:04d}" for k in range(n)]  # 5 characters, no letter in common with the pair
+    """(name, specials in id order after the 256 byte tokens), each special a (text, token type) pair. CONTROL (3)
+    unless stated; UNKNOWN (2) is included for the case that checks llama.cpp's cache (S02-R007)."""
+    fill = lambda n: [(f"Z{k:04d}", 3) for k in range(n)]  # 5 characters, no letter in common with the pair
+    ctl = lambda lst: [(s, 3) for s in lst]
     out = []
     for n in (3, 16, 17, 30, 64):
-        out.append((f"pair_ab_f{n}", fill(n) + ["PQRST", "STUVW"]))
-        out.append((f"pair_ba_f{n}", fill(n) + ["STUVW", "PQRST"]))
-    out.append(("mixed_len", ["ab", "bcde"]))
-    out.append(("mixed_len_rev", ["bcde", "ab"]))
+        out.append((f"pair_ab_f{n}", fill(n) + ctl(["PQRST", "STUVW"])))
+        out.append((f"pair_ba_f{n}", fill(n) + ctl(["STUVW", "PQRST"])))
+    out.append(("mixed_len", ctl(["ab", "bcde"])))
+    out.append(("mixed_len_rev", ctl(["bcde", "ab"])))
+    # an UNKNOWN literal is in llama.cpp's special cache and matches with parse_special (llama-vocab.cpp:3029, 3256)
+    out.append(("unknown_pair", [("<unk>", 2)] + ctl(["PQRST", "STUVW"])))
     return out
 
 
@@ -138,8 +144,8 @@ def main():
         for t in TEXTS:
             f.write(t.encode("utf-8").hex() + "\n")
     for name, specials in cases():
-        tokens = base + specials
-        types = base_types + [3] * len(specials)
+        tokens = base + [s for s, _ in specials]
+        types = base_types + [ty for _, ty in specials]
         gguf = os.path.join(out_dir, f"{name}.gguf")
         (write_gguf_spm if spm else write_gguf)(gguf, tokens, types)
         out = subprocess.run([binary, gguf, "1", hexin], capture_output=True, text=True, check=True).stdout
@@ -147,7 +153,7 @@ def main():
         assert lines[-1] == "" and len(lines) == len(TEXTS) + 1
         doc["cases"].append({
             "file": f"{name}.gguf",
-            "specials": specials,
+            "specials": [s for s, _ in specials],
             "texts": [
                 {"text": t, "ids": [int(x) for x in line.split()]}
                 for t, line in zip(TEXTS, lines[:-1])

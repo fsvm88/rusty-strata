@@ -174,8 +174,9 @@ Changed (`crates/strata-engine/src/blocks.rs`): `UngatedQk` (the query/key prep:
 `trace` closure with them (only `qwen2moe` traces `Qcur`/`Kcur`), appends the key and value and calls `attend_ungated`.
 The three models keep their projections and their `attend_token` wrappers, so the batched callers are unchanged.
 
-Evidence: a temporary per-token logit snapshot (3 seeds, F32 and Q8_0 weights, KV F32/F16/Int8, 8 tokens, 432 hashes over
-`qwen3moe`, `qwen2moe` and `mixtral`) was identical before and after the change; the snapshot test was deleted, not kept (its
+Evidence: a temporary snapshot of the untraced per-token logits (3 seeds, F32 and Q8_0 weights, KV F32/F16/Int8, 8 tokens,
+432 hashes over `qwen3moe`, `qwen2moe` and `mixtral`) was identical before and after the change. Not hashed: `qwen2moe`'s traced
+`Qcur`/`Kcur` (it now goes through the closure) and the batched callers; those rest on the model suites only; the snapshot test was deleted, not kept (its
 hashes depend on the platform's `exp`/`sin`/`cos`). The `qwen3moe`, `qwen2moe` and `mixtral` suites (oracle, reference and
 real-file-gated tests included; the real-file ones skip here) pass, and clippy with `-D warnings` is clean.
 

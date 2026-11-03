@@ -3,7 +3,7 @@
 ## worktree agent-ac681ad6f3ac2b78c (tokenizer O7-O9, S16-R007, S17 pass 4)
 - Commits on this branch: S16-R007 data variants (fd043e0), S02-O8/O9 decisions (11d1614), S17-R002 pass 4 ungated arm (eab0b09), then the O9 port (split.rs, stdsort.rs, overlap goldens, std_sort golden, BPE now uses the shared llama.cpp split) (see `git log`).
 - O9 was NOT resolved by the first note (the overlap argument was wrong); the oracle showed the sort order is observable and the port matches it on 168 overlap checks and 173 std::sort cases.
-- S17-R002 pass 5 (per-token delta-net arm, `blocks::linear_token` with a stage callback): bit-identical on 324 hashes (traced stream, batch, chunked; qwen35moe and qwen4exp). Pass 4 (ungated attention) also bit-identical.
+- S17-R002 pass 5 (per-token delta-net arm, `blocks::linear_token` with a stage callback): bit-identical on 324 hashes (traced stream, batch, chunked; qwen35moe and qwen4exp). Pass 4 (ungated attention): untraced per-token logits only were hashed (qwen2moe's traced Qcur/Kcur and the batched callers were not); the claim is limited to that.
 - Open: S17 `LayerPlan` end state; O7 server divergence kept on purpose; shipped `data/draft_vocab.bin` has no English tokens (upstream default is en + cjk).
 
 ## S19-R079 investigation (uncommitted, do not commit without review)

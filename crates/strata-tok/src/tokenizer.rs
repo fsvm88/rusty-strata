@@ -98,7 +98,12 @@ impl Tokenizer {
     ) -> Result<Self> {
         let spec = registry::lookup(pre).ok_or_else(|| TokError::UnknownPre(pre.to_owned()))?;
         let types = padded_types(&tokens, token_types, false)?;
-        let vocab = build_vocab(&tokens, types, &[TYPE_CONTROL, TYPE_USER_DEFINED])?;
+        // UNKNOWN literals join the special cache as in llama.cpp, for every vocabulary type (S02-R007, S02-O9)
+        let vocab = build_vocab(
+            &tokens,
+            types,
+            &[TYPE_UNKNOWN, TYPE_CONTROL, TYPE_USER_DEFINED],
+        )?;
         let mut byte_ids = [NONE; 256];
         for b in 0..=255u8 {
             let mut buf = [0u8; 4];
