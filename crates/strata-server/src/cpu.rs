@@ -27,7 +27,10 @@ use strata_tok::{SpecialTokens, TokError, Tokenizer};
 
 use crate::prompt_cache::Schedule;
 
-use crate::engine::{Engine, EngineError, Finish, GenRequest, GenStats, SlotFail, SlotInfo};
+use crate::engine::{
+    Engine, EngineError, Finish, GenRequest, GenStats, LoadInfo, Phase, SlotFail, SlotInfo,
+    StepStats, Timed,
+};
 
 /// The probe user text the turn derivation looks for in the rendered template (spec S10-R008).
 const TURN_PROBE_USER: &str = "strata-turn-probe-user";
@@ -438,6 +441,8 @@ pub struct CpuEngine {
     prompt_cache_bytes: usize,
     /// Prompt tokens served from the cache by the latest request (for tests and diagnostics).
     pub last_reused: std::sync::atomic::AtomicUsize,
+    /// Architecture and load time of the loaded model (S23-R017).
+    load_info: Mutex<Option<LoadInfo>>,
 }
 
 impl CpuEngine {
@@ -500,6 +505,7 @@ impl CpuEngine {
             prompt_cache_entries: DEFAULT_PROMPT_CACHE,
             prompt_cache_bytes: DEFAULT_PROMPT_CACHE_MIB << 20,
             last_reused: std::sync::atomic::AtomicUsize::new(0),
+            load_info: Mutex::new(None),
         })
     }
 
@@ -709,6 +715,16 @@ impl CpuEngine {
             arch = Arch::from_gguf(&m.set).map_or("unknown", Arch::name),
             file_bytes = std::fs::metadata(&self.file).map_or(0, |md| md.len()),
             seconds = (began.elapsed().as_secs_f64() * 1e3).round() / 1e3, "model loaded");
+        *self
+            .load_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LoadInfo {
+            arch: Arch::from_gguf(&m.set)
+                .map_or("unknown", Arch::name)
+                .to_owned(),
+            device: "cpu",
+            seconds: began.elapsed().as_secs_f64(),
+        });
         *slot = Some(m.clone());
         Ok(m)
     }
@@ -726,6 +742,12 @@ impl Engine for CpuEngine {
     }
     fn is_loaded(&self) -> bool {
         self.slot().is_some()
+    }
+    fn load_info(&self) -> Option<LoadInfo> {
+        self.load_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
     fn load(&self) -> Result<(), EngineError> {
         self.weights().map(|_| ())
@@ -807,6 +829,7 @@ impl Engine for CpuEngine {
             cached_tokens: 0,
             draft_proposed: 0,
             draft_accepted: 0,
+            steps: StepStats::default(),
             finish: Finish::Cancelled,
         };
         let cache = &weights.cache;
@@ -946,6 +969,7 @@ impl Engine for CpuEngine {
             self.prefill_chunk,
             pin.filter(|&p| p > start),
         );
+        let mut steps = StepStats::default();
         let mut at = start;
         // the chunk size in effect; a pass that runs out of memory halves it for the rest of the prompt (S09-R006)
         let mut size = self.prefill_chunk;
@@ -984,6 +1008,7 @@ impl Engine for CpuEngine {
                     }
                     None => model.feed(&mut st, &req.ids[at..to]).map_err(fail)?,
                 };
+                steps.add_phase(Phase::Forward, chunk_start.elapsed().as_secs_f64());
                 tracing::debug!(target: "strata::engine", tokens = to - at, at,
                     ms = (chunk_start.elapsed().as_secs_f64() * 1e4).round() / 10.0, "prefill chunk");
                 req.progress.fetch_add(1, Ordering::Relaxed);
@@ -1043,8 +1068,9 @@ impl Engine for CpuEngine {
             Some(d) => d,
             None => &mut lookup,
         };
+        let mut run = Run { model, st: &mut st };
         let (produced, ending) = decode(
-            &mut Run { model, st: &mut st },
+            &mut Timed::new(&mut run, &mut steps),
             drafter,
             &req.ids,
             logits,
@@ -1075,6 +1101,7 @@ impl Engine for CpuEngine {
             cached_tokens: start,
             draft_proposed: drafts.proposed,
             draft_accepted: drafts.accepted,
+            steps,
             finish: match ending {
                 Ending::Length => Finish::Length,
                 Ending::Stop => Finish::Stop,

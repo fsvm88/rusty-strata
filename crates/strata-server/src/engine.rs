@@ -4,7 +4,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use strata_engine::model::ModelError;
 use strata_engine::sampler::SamplerParams;
+use strata_engine::speculate::Decoder;
 use strata_template::ChatTemplate;
 use strata_tok::Tokenizer;
 
@@ -33,6 +35,169 @@ pub struct GenStats {
     pub draft_proposed: usize,
     /// Draft tokens the decode loop kept (verified equal to the sampled token, S06-R001).
     pub draft_accepted: usize,
+    /// Per-request step accounting (S23-R010); all-`None` where the backend measured nothing.
+    pub steps: StepStats,
+}
+
+/// A step phase of a forward pass (S23-R010). The label values of `strata:step_seconds_total{phase}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Token embedding lookup.
+    Embed,
+    /// The layers that ran on the device (the prefix of a layer split).
+    LayersDevice,
+    /// The layers that ran on the CPU.
+    LayersCpu,
+    /// The output norm and head.
+    Head,
+    /// Sampling from the logits.
+    Sample,
+    /// A whole forward pass (embed, layers and head) measured as one, by a backend that cannot split it.
+    Forward,
+}
+
+impl Phase {
+    /// Every phase, in rendering order.
+    pub const ALL: [Phase; 6] = [
+        Self::Embed,
+        Self::LayersDevice,
+        Self::LayersCpu,
+        Self::Head,
+        Self::Sample,
+        Self::Forward,
+    ];
+
+    /// The `phase` label value.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Embed => "embed",
+            Self::LayersDevice => "layers_device",
+            Self::LayersCpu => "layers_cpu",
+            Self::Head => "head",
+            Self::Sample => "sample",
+            Self::Forward => "forward",
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// What the engine measured while serving one request (S23-R010): plain data the server records; the engines never
+/// touch global metrics. A phase or counter the backend cannot supply stays `None` and is not rendered (never a fake
+/// zero). Merging adds the two sides (`None` + `None` stays `None`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StepStats {
+    /// Seconds per [`Phase`], `None` when not measured.
+    pub phase_seconds: [Option<f64>; 6],
+    /// Expert-cache hits (a backend with an expert cache).
+    pub expert_cache_hits: Option<u64>,
+    /// Expert-cache misses.
+    pub expert_cache_misses: Option<u64>,
+    /// Bytes read for the missed experts.
+    pub expert_cache_read_bytes: Option<u64>,
+    /// Layers on the device (the split point `K`); a level, not a sum: the last value wins on merge.
+    pub layers_on_device: Option<u64>,
+    /// Allocation retries with fewer layers.
+    pub oom_retries: Option<u64>,
+    /// The device was lost (and the request replayed on the CPU); `None` = the backend cannot report it.
+    pub device_lost: Option<bool>,
+}
+
+impl StepStats {
+    /// Adds `secs` to `phase`.
+    pub fn add_phase(&mut self, phase: Phase, secs: f64) {
+        let slot = &mut self.phase_seconds[phase.index()];
+        *slot = Some(slot.unwrap_or(0.0) + secs);
+    }
+
+    /// Seconds of `phase`, `None` when not measured.
+    #[must_use]
+    pub fn phase(&self, phase: Phase) -> Option<f64> {
+        self.phase_seconds[phase.index()]
+    }
+
+    /// Adds `other` to `self`: times and counters sum, `layers_on_device` takes `other`'s when it has one, and
+    /// `device_lost` is true when either side saw a loss.
+    pub fn merge(&mut self, other: &Self) {
+        fn sum<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
+            match (a, b) {
+                (Some(a), Some(b)) => Some(a + b),
+                (a, b) => a.or(b),
+            }
+        }
+        for (a, b) in self.phase_seconds.iter_mut().zip(other.phase_seconds) {
+            *a = sum(*a, b);
+        }
+        self.expert_cache_hits = sum(self.expert_cache_hits, other.expert_cache_hits);
+        self.expert_cache_misses = sum(self.expert_cache_misses, other.expert_cache_misses);
+        self.expert_cache_read_bytes =
+            sum(self.expert_cache_read_bytes, other.expert_cache_read_bytes);
+        self.oom_retries = sum(self.oom_retries, other.oom_retries);
+        self.layers_on_device = other.layers_on_device.or(self.layers_on_device);
+        self.device_lost = match (self.device_lost, other.device_lost) {
+            (Some(a), Some(b)) => Some(a || b),
+            (a, b) => a.or(b),
+        };
+    }
+}
+
+/// Times the forward calls of a [`Decoder`] into a [`StepStats`] (`Phase::Forward`): `Instant::now` twice per call,
+/// no change to what the inner decoder computes.
+pub struct Timed<'a, D: Decoder> {
+    inner: &'a mut D,
+    stats: &'a mut StepStats,
+}
+
+impl<'a, D: Decoder> Timed<'a, D> {
+    /// Wraps `inner`; the time of each feed goes into `stats`.
+    pub fn new(inner: &'a mut D, stats: &'a mut StepStats) -> Self {
+        Self { inner, stats }
+    }
+
+    fn time<T>(&mut self, f: impl FnOnce(&mut D) -> T) -> T {
+        let t = std::time::Instant::now();
+        let out = f(self.inner);
+        self.stats
+            .add_phase(Phase::Forward, t.elapsed().as_secs_f64());
+        out
+    }
+}
+
+impl<D: Decoder> Decoder for Timed<'_, D> {
+    type Checkpoint = D::Checkpoint;
+    fn feed(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+        self.time(|d| d.feed(tokens))
+    }
+    fn feed_all(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+        self.time(|d| d.feed_all(tokens))
+    }
+    fn feed_traced(
+        &mut self,
+        tokens: &[u32],
+        all_rows: bool,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
+        self.time(|d| d.feed_traced(tokens, all_rows))
+    }
+    fn checkpoint(&self) -> D::Checkpoint {
+        self.inner.checkpoint()
+    }
+    fn restore(&mut self, ck: &D::Checkpoint) {
+        self.inner.restore(ck);
+    }
+}
+
+/// What a loaded engine reports about itself (S23-R017).
+#[derive(Debug, Clone)]
+pub struct LoadInfo {
+    /// Architecture name.
+    pub arch: String,
+    /// `cpu`, `gpu` or `hip`.
+    pub device: &'static str,
+    /// Seconds the load took.
+    pub seconds: f64,
 }
 
 /// Engine failures.
@@ -144,6 +309,11 @@ pub trait Engine: Send + Sync + 'static {
                 .to_owned(),
         )
     }
+    /// Architecture, device and load seconds once the weights are loaded (S23-R017); `None` when the engine has
+    /// not recorded them.
+    fn load_info(&self) -> Option<LoadInfo> {
+        None
+    }
     /// Whether the weights are in memory.
     fn is_loaded(&self) -> bool {
         true
@@ -216,6 +386,7 @@ pub struct MockEngine {
     panic_next: AtomicBool,
     prefill_steps: Mutex<(usize, Duration)>,
     slot: Mutex<Option<usize>>,
+    steps: StepStats,
     /// How many times the weights were loaded.
     pub loads: std::sync::atomic::AtomicUsize,
 }
@@ -263,6 +434,7 @@ impl MockEngine {
             panic_next: AtomicBool::new(false),
             prefill_steps: Mutex::new((0, Duration::ZERO)),
             slot: Mutex::new(None),
+            steps: StepStats::default(),
             loads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -314,6 +486,13 @@ impl MockEngine {
     #[must_use]
     pub fn with_prefill_steps(self, steps: usize, pause: Duration) -> Self {
         *self.prefill_steps.lock().expect("lock") = (steps, pause);
+        self
+    }
+
+    /// Makes every generation report `steps` (a test double for an engine that measures its phases).
+    #[must_use]
+    pub fn with_steps(mut self, steps: StepStats) -> Self {
+        self.steps = steps;
         self
     }
 
@@ -450,6 +629,7 @@ impl MockEngine {
                     cached_tokens: cached,
                     draft_proposed: 0,
                     draft_accepted: 0,
+                    steps: self.steps,
                     finish: Finish::Cancelled,
                 });
             }
@@ -462,6 +642,7 @@ impl MockEngine {
                     cached_tokens: cached,
                     draft_proposed: 0,
                     draft_accepted: 0,
+                    steps: self.steps,
                     finish: Finish::Stop,
                 });
             }
@@ -471,6 +652,7 @@ impl MockEngine {
                     cached_tokens: cached,
                     draft_proposed: 0,
                     draft_accepted: 0,
+                    steps: self.steps,
                     finish: Finish::Length,
                 });
             }
@@ -492,6 +674,7 @@ impl MockEngine {
                     cached_tokens: cached,
                     draft_proposed: 0,
                     draft_accepted: 0,
+                    steps: self.steps,
                     finish: Finish::Cancelled,
                 });
             }
@@ -504,7 +687,58 @@ impl MockEngine {
             cached_tokens: cached,
             draft_proposed: 0,
             draft_accepted: 0,
+            steps: self.steps,
             finish: Finish::Stop,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_adds_times_and_counters_and_keeps_absence() {
+        let mut a = StepStats::default();
+        a.add_phase(Phase::Forward, 0.5);
+        a.expert_cache_hits = Some(3);
+        a.layers_on_device = Some(10);
+        let mut b = StepStats::default();
+        b.add_phase(Phase::Forward, 0.25);
+        b.add_phase(Phase::Head, 0.1);
+        b.expert_cache_hits = Some(4);
+        b.layers_on_device = Some(12);
+        b.device_lost = Some(true);
+        a.merge(&b);
+        assert_eq!(a.phase(Phase::Forward), Some(0.75));
+        assert_eq!(a.phase(Phase::Head), Some(0.1));
+        assert_eq!(a.phase(Phase::Embed), None, "unmeasured stays absent");
+        assert_eq!(a.expert_cache_hits, Some(7));
+        assert_eq!(a.expert_cache_misses, None);
+        assert_eq!(
+            a.layers_on_device,
+            Some(12),
+            "a level: the later value wins"
+        );
+        assert_eq!(a.device_lost, Some(true));
+    }
+
+    #[test]
+    fn merging_the_default_changes_nothing() {
+        let mut a = StepStats::default();
+        a.add_phase(Phase::Sample, 1.0);
+        a.oom_retries = Some(2);
+        let before = a;
+        a.merge(&StepStats::default());
+        assert_eq!(a, before);
+        let mut z = StepStats::default();
+        z.merge(&StepStats::default());
+        assert_eq!(z, StepStats::default());
+    }
+
+    #[test]
+    fn phase_names_are_distinct_and_cover_all() {
+        let names: std::collections::BTreeSet<_> = Phase::ALL.iter().map(|p| p.name()).collect();
+        assert_eq!(names.len(), Phase::ALL.len());
     }
 }

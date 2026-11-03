@@ -1,19 +1,26 @@
 //! Request accounting and the Prometheus/JSON renderings (spec S15).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::engine::Prefill;
+use crate::engine::{LoadInfo, Phase, Prefill, StepStats};
 
 /// vLLM's histogram buckets (seconds).
 pub const BUCKETS: [f64; 22] = [
     0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
     20.0, 40.0, 80.0, 160.0, 640.0, 2560.0,
 ];
+/// Buckets of the `strata:*_tokens_per_second` histograms (S23-R011): tokens per second from a slow CPU decode (1) to a
+/// fast batched prefill (20000).
+pub const RATE_BUCKETS: [f64; 14] = [
+    1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0,
+];
+/// Distinct MCP server names kept as a label value (S23-R015); further ones count under `other`.
+const MCP_SERVERS: usize = 32;
 /// Requests kept in the monitor ring (spec S15-R007: a count bound).
 pub const RING: usize = 100;
 /// Characters captured per request field (spec S15-R007: prompt, answer, reasoning and response capture truncate
@@ -65,6 +72,127 @@ impl Histogram {
         }
         self.sum += v * times as f64;
         self.n += times;
+    }
+}
+
+/// A histogram over a caller-chosen bucket list (the `strata:` families, S23-R011).
+#[derive(Clone)]
+struct Hist {
+    bounds: &'static [f64],
+    counts: Vec<u64>,
+    sum: f64,
+    n: u64,
+}
+
+impl Hist {
+    fn new(bounds: &'static [f64]) -> Self {
+        Self {
+            bounds,
+            counts: vec![0; bounds.len()],
+            sum: 0.0,
+            n: 0,
+        }
+    }
+
+    fn observe(&mut self, v: f64) {
+        if !v.is_finite() || v < 0.0 {
+            return;
+        }
+        for (c, b) in self.counts.iter_mut().zip(self.bounds) {
+            if v <= *b {
+                *c += 1;
+            }
+        }
+        self.sum += v;
+        self.n += 1;
+    }
+
+    fn render(&self, out: &mut String, lab: &str, name: &str, help: &str) {
+        out.push_str(&format!(
+            "# HELP strata:{name} {help}\n# TYPE strata:{name} histogram\n"
+        ));
+        for (b, c) in self.bounds.iter().zip(&self.counts) {
+            out.push_str(&format!("strata:{name}_bucket{{{lab},le=\"{b}\"}} {c}\n"));
+        }
+        out.push_str(&format!(
+            "strata:{name}_bucket{{{lab},le=\"+Inf\"}} {}\nstrata:{name}_sum{{{lab}}} {:.6}\nstrata:{name}_count{{{lab}}} {}\n",
+            self.n, self.sum, self.n
+        ));
+    }
+}
+
+/// The `api` label of `strata:http_requests_total` for a request path (S23-R015).
+fn api_of(path: &str) -> &'static str {
+    match path {
+        "/v1/chat/completions"
+        | "/v1/completions"
+        | "/v1/embeddings"
+        | "/v1/models"
+        | "/chat/completions"
+        | "/completions" => "openai",
+        "/v1/messages" | "/v1/messages/count_tokens" => "anthropic",
+        "/v1/responses" => "responses",
+        _ => "other",
+    }
+}
+
+/// The accounting of S23 (step 3): histograms, step phases, cache, slot, HTTP, error and MCP counters. Everything here
+/// is fed by the server from what the engines return ([`StepStats`], `GenStats`); an `Option` stays `None` until its
+/// source reported, and a `None` is not rendered.
+struct Strata {
+    duration: Hist,
+    queue: Hist,
+    prefill: Hist,
+    prefill_rate: Hist,
+    decode_rate: Hist,
+    phase: [Option<f64>; 6],
+    reused_prefix: u64,
+    reused_slot: u64,
+    /// `[op][result]`: op save/restore, result ok/error.
+    slot_ops: [[u64; 2]; 2],
+    http: BTreeMap<(&'static str, &'static str), u64>,
+    errors: BTreeMap<&'static str, u64>,
+    mcp: BTreeMap<(String, &'static str), u64>,
+    layers_on_device: Option<u64>,
+    device_lost: Option<u64>,
+    lost_now: bool,
+    oom_retries: Option<u64>,
+    expert_hits: Option<u64>,
+    expert_misses: Option<u64>,
+    expert_read_bytes: Option<u64>,
+    /// Queue wait of the request that just started (set by the ticket, read by `end`).
+    queue_s: f64,
+    /// Prompt tokens the prefix cache served for the running request.
+    reused_now: usize,
+    load: Option<LoadInfo>,
+}
+
+impl Default for Strata {
+    fn default() -> Self {
+        Self {
+            duration: Hist::new(&BUCKETS),
+            queue: Hist::new(&BUCKETS),
+            prefill: Hist::new(&BUCKETS),
+            prefill_rate: Hist::new(&RATE_BUCKETS),
+            decode_rate: Hist::new(&RATE_BUCKETS),
+            phase: [None; 6],
+            reused_prefix: 0,
+            reused_slot: 0,
+            slot_ops: [[0; 2]; 2],
+            http: BTreeMap::new(),
+            errors: BTreeMap::new(),
+            mcp: BTreeMap::new(),
+            layers_on_device: None,
+            device_lost: None,
+            lost_now: false,
+            oom_retries: None,
+            expert_hits: None,
+            expert_misses: None,
+            expert_read_bytes: None,
+            queue_s: 0.0,
+            reused_now: 0,
+            load: None,
+        }
     }
 }
 
@@ -266,6 +394,8 @@ struct Inner {
     e2e: Histogram,
     /// The running request's prompt progress, once attached (spec S15-R002 `prompt_read`).
     prefill: Option<Arc<Prefill>>,
+    /// The S23 families.
+    strata: Strata,
 }
 
 /// One decimal, as the JSON reports rates.
@@ -408,6 +538,242 @@ fn hardware_families(out: &mut String, lab: &str, hw: &Value) {
     }
 }
 
+/// The S23 families (step 3): everything the engine or the server measured, nothing it did not.
+fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
+    let m = &i.strata;
+    for (name, help, h) in [
+        (
+            "request_duration_seconds",
+            "A request from joining the queue to its end.",
+            &m.duration,
+        ),
+        (
+            "queue_wait_seconds",
+            "Time a request waited for the engine.",
+            &m.queue,
+        ),
+        (
+            "prefill_seconds",
+            "Time from the engine start to the first token.",
+            &m.prefill,
+        ),
+        (
+            "prefill_tokens_per_second",
+            "Prompt tokens read (cached ones excluded) per prefill second, per request.",
+            &m.prefill_rate,
+        ),
+        (
+            "decode_tokens_per_second",
+            "Generated tokens (after the first) per decode second, per request.",
+            &m.decode_rate,
+        ),
+    ] {
+        h.render(out, lab, name, help);
+    }
+    let one = |v: Option<f64>| -> Vec<(String, f64)> {
+        v.map(|v| (String::new(), v)).into_iter().collect()
+    };
+    let phases: Vec<(String, f64)> = Phase::ALL
+        .iter()
+        .filter_map(|p| Some((format!(",phase=\"{}\"", p.name()), m.phase[*p as usize]?)))
+        .collect();
+    family(
+        out,
+        lab,
+        "step_seconds_total",
+        "Engine seconds per forward-pass phase; a backend reports only the phases it can split (forward = whole pass).",
+        "counter",
+        &phases,
+    );
+    family(
+        out,
+        lab,
+        "prompt_cache_reused_tokens_total",
+        "Prompt tokens served without recomputing, by source (prefix = the engine's prefix cache, slot = restored slot files).",
+        "counter",
+        &[
+            (",kind=\"prefix\"".to_owned(), m.reused_prefix as f64),
+            (",kind=\"slot\"".to_owned(), m.reused_slot as f64),
+        ],
+    );
+    let ops: Vec<(String, f64)> = [("save", 0), ("restore", 1)]
+        .iter()
+        .flat_map(|(op, a)| {
+            [("ok", 0), ("error", 1)].iter().map(move |(res, b)| {
+                (
+                    format!(",op=\"{op}\",result=\"{res}\""),
+                    m.slot_ops[*a][*b] as f64,
+                )
+            })
+        })
+        .collect();
+    family(
+        out,
+        lab,
+        "slot_ops_total",
+        "Slot save and restore calls by result.",
+        "counter",
+        &ops,
+    );
+    if i.totals.draft_tokens > 0 {
+        family(
+            out,
+            lab,
+            "spec_accept_ratio",
+            "Accepted over offered draft tokens, all drafters together.",
+            "gauge",
+            &one(Some(
+                i.totals.accepted_tokens as f64 / i.totals.draft_tokens as f64,
+            )),
+        );
+    }
+    family(
+        out,
+        lab,
+        "layers_on_device",
+        "Layers the device engine keeps on the device (the split point).",
+        "gauge",
+        &one(m.layers_on_device.map(|v| v as f64)),
+    );
+    for (name, help, v) in [
+        (
+            "device_lost_total",
+            "Times the device was lost (the sequence then ran on the CPU).",
+            m.device_lost,
+        ),
+        (
+            "oom_retries_total",
+            "Allocation retries with fewer device layers.",
+            m.oom_retries,
+        ),
+        (
+            "expert_cache_hits_total",
+            "Expert-cache hits.",
+            m.expert_hits,
+        ),
+        (
+            "expert_cache_misses_total",
+            "Expert-cache misses.",
+            m.expert_misses,
+        ),
+        (
+            "expert_cache_read_bytes_total",
+            "Bytes read for expert-cache misses.",
+            m.expert_read_bytes,
+        ),
+    ] {
+        family(out, lab, name, help, "counter", &one(v.map(|v| v as f64)));
+    }
+    let http: Vec<(String, f64)> = m
+        .http
+        .iter()
+        .map(|((api, st), n)| (format!(",api=\"{api}\",status=\"{st}\""), *n as f64))
+        .collect();
+    family(
+        out,
+        lab,
+        "http_requests_total",
+        "HTTP responses by API family and status class.",
+        "counter",
+        &http,
+    );
+    let errors: Vec<(String, f64)> = m
+        .errors
+        .iter()
+        .map(|(k, n)| (format!(",kind=\"{k}\""), *n as f64))
+        .collect();
+    family(
+        out,
+        lab,
+        "errors_total",
+        "Requests that ended in an engine error or a client disconnect.",
+        "counter",
+        &errors,
+    );
+    family(
+        out,
+        lab,
+        "tool_calls_total",
+        "Tool calls delivered to clients.",
+        "counter",
+        &one(Some(i.totals.tool_calls as f64)),
+    );
+    let mcp: Vec<(String, f64)> = m
+        .mcp
+        .iter()
+        .map(|((server, res), n)| {
+            (
+                format!(",server=\"{}\",result=\"{res}\"", escape(server)),
+                *n as f64,
+            )
+        })
+        .collect();
+    family(
+        out,
+        lab,
+        "mcp_calls_total",
+        "MCP tool calls by configured server and result.",
+        "counter",
+        &mcp,
+    );
+    if let Some(l) = &m.load {
+        family(
+            out,
+            lab,
+            "model_info",
+            "The loaded model (1 = loaded).",
+            "gauge",
+            &[(
+                format!(",arch=\"{}\",device=\"{}\"", escape(&l.arch), l.device),
+                1.0,
+            )],
+        );
+        family(
+            out,
+            lab,
+            "load_seconds",
+            "Seconds the last model load took.",
+            "gauge",
+            &one(Some(l.seconds)),
+        );
+    }
+    let gpus = hardware["gpus"].as_array().map_or(&[][..], Vec::as_slice);
+    let vram = |f: &dyn Fn(f64, f64) -> f64| -> Vec<(String, f64)> {
+        gpus.iter()
+            .enumerate()
+            .filter_map(|(idx, g)| {
+                let (used, total) = (
+                    g["vram_used_bytes"].as_f64()?,
+                    g["vram_total_bytes"].as_f64()?,
+                );
+                Some((format!(",gpu=\"{idx}\""), f(used, total)))
+            })
+            .collect()
+    };
+    family(
+        out,
+        lab,
+        "vram_used_bytes",
+        "Device memory in use (hardware reading; absent without one).",
+        "gauge",
+        &vram(&|u, _| u),
+    );
+    family(
+        out,
+        lab,
+        "vram_free_bytes",
+        "Device memory free (total - used; absent without a hardware reading).",
+        "gauge",
+        &vram(&|u, t| (t - u).max(0.0)),
+    );
+}
+
+fn escape(v: &str) -> String {
+    v.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
 /// Thread-safe request accounting.
 pub struct Metrics {
     inner: Mutex<Inner>,
@@ -457,6 +823,7 @@ impl Metrics {
         i.started = Some(Instant::now());
         i.first_token = None;
         i.prefill = None;
+        i.strata.reused_now = 0;
         i.next_id += 1;
         let id = i.next_id;
         i.ring.push_front(Record {
@@ -522,6 +889,8 @@ impl Metrics {
     /// Cache, tool-call and forcing counts of request `id` (spec S15-R023, S15-R024); call before [`Metrics::end`].
     pub fn extras(&self, id: u64, e: Extras) {
         let mut i = self.lock();
+        i.strata.reused_prefix += e.reused as u64;
+        i.strata.reused_now = e.reused;
         let t = &mut i.totals;
         t.reused += e.reused as u64;
         t.tool_calls += e.tool_calls as u64;
@@ -785,6 +1154,25 @@ impl Metrics {
             );
         }
         i.e2e.observe(wall, 1);
+        let queued = i.strata.queue_s;
+        i.strata.duration.observe(queued + wall);
+        if i.first_token.is_some() {
+            i.strata.prefill.observe(ttft);
+            let computed = i.prompt_tokens.saturating_sub(i.strata.reused_now);
+            if computed > 0 && ttft > 0.0 {
+                i.strata.prefill_rate.observe(computed as f64 / ttft);
+            }
+        }
+        if completion_tokens > 1 && decode > 0.0 {
+            i.strata
+                .decode_rate
+                .observe((completion_tokens - 1) as f64 / decode);
+        }
+        match outcome {
+            Outcome::Error => *i.strata.errors.entry("engine").or_default() += 1,
+            Outcome::Disconnected => *i.strata.errors.entry("client_disconnect").or_default() += 1,
+            Outcome::Completed => {}
+        }
         match outcome {
             Outcome::Completed => {
                 tracing::info!(target: "strata::request", request_id = id, finish, completion_tokens,
@@ -820,6 +1208,94 @@ impl Metrics {
                 decode_tok_s,
             };
         }
+    }
+
+    /// The request that is about to run waited `seconds` for the FIFO (S23-R011).
+    pub fn queue_wait(&self, seconds: f64) {
+        let mut i = self.lock();
+        i.strata.queue_s = seconds;
+        i.strata.queue.observe(seconds);
+    }
+
+    /// Records what the engine measured for one generation (S23-R010): phase times and counters add up; an unmeasured
+    /// field stays absent from the output.
+    pub fn steps(&self, s: &StepStats) {
+        let mut i = self.lock();
+        let m = &mut i.strata;
+        for (slot, v) in m.phase.iter_mut().zip(s.phase_seconds) {
+            if let Some(v) = v {
+                *slot = Some(slot.unwrap_or(0.0) + v);
+            }
+        }
+        let add = |slot: &mut Option<u64>, v: Option<u64>| {
+            if let Some(v) = v {
+                *slot = Some(slot.unwrap_or(0) + v);
+            }
+        };
+        add(&mut m.expert_hits, s.expert_cache_hits);
+        add(&mut m.expert_misses, s.expert_cache_misses);
+        add(&mut m.expert_read_bytes, s.expert_cache_read_bytes);
+        add(&mut m.oom_retries, s.oom_retries);
+        if let Some(k) = s.layers_on_device {
+            m.layers_on_device = Some(k);
+        }
+        if let Some(lost) = s.device_lost {
+            // a count of loss events: the device stays lost once it is, so only the change counts
+            let count = m.device_lost.get_or_insert(0);
+            if lost && !m.lost_now {
+                *count += 1;
+            }
+            m.lost_now = lost;
+        }
+    }
+
+    /// One slot save or restore finished (S23-R014); `tokens` are the restored prompt tokens on success.
+    pub fn slot_op(&self, save: bool, ok: bool, tokens: usize) {
+        let mut i = self.lock();
+        i.strata.slot_ops[usize::from(!save)][usize::from(!ok)] += 1;
+        if !save && ok {
+            i.strata.reused_slot += tokens as u64;
+        }
+    }
+
+    /// One HTTP response (S23-R015): the `api` of the path and the status class.
+    pub fn http(&self, path: &str, status: u16) {
+        let class = match status / 100 {
+            1 => "1xx",
+            2 => "2xx",
+            3 => "3xx",
+            4 => "4xx",
+            _ => "5xx",
+        };
+        let mut i = self.lock();
+        *i.strata.http.entry((api_of(path), class)).or_default() += 1;
+    }
+
+    /// One MCP tool call (S23-R015); `server` is a configured server name (`unknown` for an unrouted tool).
+    pub fn mcp_call(&self, server: &str, ok: bool) {
+        let mut i = self.lock();
+        let known = i.strata.mcp.keys().any(|(s, _)| s == server);
+        let distinct = i
+            .strata
+            .mcp
+            .keys()
+            .map(|(s, _)| s.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let server = if known || distinct < MCP_SERVERS {
+            server.to_owned()
+        } else {
+            "other".to_owned()
+        };
+        *i.strata
+            .mcp
+            .entry((server, if ok { "ok" } else { "error" }))
+            .or_default() += 1;
+    }
+
+    /// The loaded engine's description (S23-R017), as `Engine::load_info` reports it.
+    pub fn set_load_info(&self, info: Option<LoadInfo>) {
+        self.lock().strata.load = info;
     }
 
     /// Time since the last request arrived or finished (since start if none).
@@ -1126,6 +1602,7 @@ impl Metrics {
             &last,
         );
         hardware_families(&mut out, &lab, hardware);
+        strata_families(&mut out, &lab, &i, hardware);
         out
     }
 }

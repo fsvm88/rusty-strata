@@ -29,7 +29,9 @@ use strata_hip::qwen3moe::HipQwen3Moe;
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
 
-use crate::engine::{Engine, EngineError, Finish, GenRequest, GenStats, SlotFail, SlotInfo};
+use crate::engine::{
+    Engine, EngineError, Finish, GenRequest, GenStats, SlotFail, SlotInfo, StepStats, Timed,
+};
 use crate::spec_support::{CountedDrafter, SnapshotCache};
 
 /// Errors opening the HIP engine.
@@ -826,6 +828,7 @@ impl Engine for HipEngine {
             cached_tokens: 0,
             draft_proposed: 0,
             draft_accepted: 0,
+            steps: StepStats::default(),
             finish: Finish::Cancelled,
         };
         // Prefix reuse. The attention-only models keep the longest common prefix of the prompt with their history by
@@ -1036,8 +1039,9 @@ impl Engine for HipEngine {
             None => &mut lookup,
         };
         let mut run = Run { seq, err: None };
+        let mut steps = StepStats::default();
         let res = decode(
-            &mut run,
+            &mut Timed::new(&mut run, &mut steps),
             drafter,
             &req.ids,
             logits,
@@ -1088,6 +1092,7 @@ impl Engine for HipEngine {
             cached_tokens: reused,
             draft_proposed: mtp_stats.map_or(lookup.proposed, |s| s.proposed),
             draft_accepted: mtp_stats.map_or(lookup.accepted, |s| s.accepted),
+            steps,
             finish: match ending {
                 Ending::Length => Finish::Length,
                 Ending::Stop => Finish::Stop,

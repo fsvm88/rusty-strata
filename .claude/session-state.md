@@ -795,3 +795,7 @@ Status values: todo / in progress / done / blocked (needs a user decision).
 
 ## S23 step 2 (logging plan)
 - eprintln -> tracing in server/gpu/hip lib code and `strata serve` lifecycle lines; spans `load`, `request{request_id,path,model}` (worker thread), `prefill`/`decode` in the cpu/gpu/hip server engines; `strata::http` debug event in the router guard; device OOM-retry/loss events in strata-gpu. Spec S23-R006..R009, tests `logging_events.rs`, `no_eprintln.rs`. Next: steps 3-5 of the plan (metrics).
+
+## S23 step 3 (committed)
+- `StepStats`/`Phase`/`Timed`/`LoadInfo` in `strata-server/src/engine.rs` (GenStats.steps), `Metrics::steps|queue_wait|http|slot_op|mcp_call`, `strata_families` in metrics.rs; spec S23-R010..R018 (R018 = wired/not-wired table). `scripts/ci.sh` exit 0.
+- Not wired: embed/head/sample splits, oom/expert counters, kv_bytes, spec_rounds, checkpoint reuse, quant label. Steps 4-5 of the plan remain.

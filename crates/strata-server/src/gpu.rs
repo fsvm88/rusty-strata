@@ -23,7 +23,9 @@ use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
 
 use crate::device::Refusal;
-use crate::engine::{Engine, EngineError, Finish, GenRequest, GenStats, SlotFail, SlotInfo};
+use crate::engine::{
+    Engine, EngineError, Finish, GenRequest, GenStats, SlotFail, SlotInfo, StepStats, Timed,
+};
 use crate::spec_support::CountedDrafter;
 
 /// How the device engine is built (S19-R071).
@@ -155,6 +157,15 @@ impl Live {
             Self::Dense(h) => h.layers(),
             Self::Qwen4(h) => h.layers(),
             Self::Qwen35(h) => h.layers(),
+        }
+    }
+
+    /// Whether the device was lost (the sequence then runs on the CPU, S19-R065).
+    fn lost(&self) -> bool {
+        match self {
+            Self::Dense(h) => h.device_lost().is_some(),
+            Self::Qwen4(h) => h.device_lost().is_some(),
+            Self::Qwen35(h) => h.device_lost().is_some(),
         }
     }
 
@@ -796,6 +807,7 @@ impl Engine for GpuBackedEngine {
                     cached_tokens: 0,
                     draft_proposed: 0,
                     draft_accepted: 0,
+                    steps: StepStats::default(),
                     finish: Finish::Cancelled,
                 });
             }
@@ -816,6 +828,7 @@ impl Engine for GpuBackedEngine {
                     cached_tokens: 0,
                     draft_proposed: 0,
                     draft_accepted: 0,
+                    steps: StepStats::default(),
                     finish: Finish::Cancelled,
                 });
             }
@@ -907,8 +920,9 @@ impl Engine for GpuBackedEngine {
             // the logits after the last fed token: the prompt's until a token is fed, for a later slot save (S19-R103)
             last: logits.clone(),
         };
+        let mut steps = StepStats::default();
         let res = decode(
-            &mut run,
+            &mut Timed::new(&mut run, &mut steps),
             drafter,
             &req.ids,
             logits,
@@ -928,6 +942,8 @@ impl Engine for GpuBackedEngine {
             }
             Err(DecodeError::Sampler(s)) => return Err(EngineError::Failed(s.to_string())),
         };
+        steps.layers_on_device = Some(run.h.split_k() as u64);
+        steps.device_lost = Some(run.h.lost());
         // the live sequence's last logits, for a later slot save (S19-R103)
         let last = run.last.clone();
         self.set_session(Some(last.clone()));
@@ -952,6 +968,7 @@ impl Engine for GpuBackedEngine {
             cached_tokens: reused,
             draft_proposed: mtp_stats.map_or(lookup.proposed, |s| s.proposed),
             draft_accepted: mtp_stats.map_or(lookup.accepted, |s| s.accepted),
+            steps,
             finish: match ending {
                 Ending::Length => Finish::Length,
                 Ending::Stop => Finish::Stop,

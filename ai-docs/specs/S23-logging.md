@@ -1,6 +1,6 @@
 # S23 Logging (step 1 of the logging and metrics plan)
 
-Status: implemented (`strata_server::logging`, `[log]` in `strata-config`). The metrics half of the plan is not part of this file yet.
+Status: logging implemented (`strata_server::logging`, `[log]` in `strata-config`); step 3 (step stats and the new `strata:` series) is at the end of this file.
 
 - **S23-R001 Config keys:** `[log]` has `level` (tracing filter, default `info`), `format` (`text` default, or `json`) and `file` (path; unset or empty = off). They are not editable in the settings view.
 - **S23-R002 Validation:** `log.format` outside `text|json` and non-text values are config errors naming the key; an empty `log.file` is accepted and means no file. `log.level` is checked as a filter when the logger starts (a bad one warns and falls back to `info`), not by the config parser.
@@ -20,3 +20,29 @@ Targets: `strata::load`, `::request`, `::engine`, `::device`, `::cache`, `::http
 - **S23-R009 Privacy at every level:** with a trace-level subscriber, a request's log text contains no prompt text, answer text, tool arguments or API key (extends S15-R006).
 
 Not done in step 2: the `request` span is not entered on the slot-restore path or the MCP loop's own accounting beyond `spawn_generation`; no `strata::mcp` events; no per-token trace events; `strata-hip` itself has no events (its device work is logged from the server engine). Tests: `crates/strata-server/tests/logging_events.rs`, `no_eprintln.rs`.
+
+## Step 3: step stats and `strata:` series
+
+The engines do not touch global metrics. `strata_server::engine::StepStats` (plain, `Copy`, `Default`, additive through `merge`) travels in `GenStats.steps`; the server records it with `Metrics::steps` once per generation round. Every `Option` field stays `None` until a backend measured it, and a `None` is never rendered (no fake zeros).
+
+- **S23-R010 StepStats:** `phase_seconds` per `Phase` (`embed`, `layers_device`, `layers_cpu`, `head`, `sample`, plus `forward` = a whole pass measured as one), `expert_cache_hits|misses|read_bytes`, `layers_on_device` (a level: the later value wins on merge), `oom_retries`, `device_lost`. `merge` sums times and counters (`None + None` stays `None`), ORs `device_lost`. `Timed` wraps any `Decoder` and adds `Instant` timing per feed call to `Phase::Forward`; it changes no result (the CPU engine's greedy-token tests run through it). The CPU engine times the prefill feeds directly. Never per layer.
+- **S23-R011 Histograms** (`model_name` label): `strata:request_duration_seconds` (queue entry to end), `strata:queue_wait_seconds` (ticket to engine), `strata:prefill_seconds` (engine start to first token; requests with a first token only), `strata:prefill_tokens_per_second` (uncached prompt tokens / prefill seconds), `strata:decode_tokens_per_second` ((tokens-1) / decode seconds, two or more tokens). Seconds use vLLM's 22 buckets (`BUCKETS`, 1 ms to 2560 s); the two rate histograms use `RATE_BUCKETS` = 1,2,5,10,20,50,100,200,500,1000,2000,5000,10000,20000 tokens/s.
+- **S23-R012 Step counters:** `strata:step_seconds_total{phase}`, `strata:layers_on_device`, `strata:device_lost_total` (loss events, not requests), `strata:oom_retries_total`, `strata:expert_cache_{hits,misses,read_bytes}_total`, each emitted only once a backend reported it.
+- **S23-R013 Requests:** `strata:http_requests_total{api=openai|anthropic|responses|other,status=1xx..5xx}` from the router guard (every response), `strata:errors_total{kind=engine|client_disconnect}`, `strata:tool_calls_total` (same source as `totals_tool_calls_total`).
+- **S23-R014 Reuse and slots:** `strata:prompt_cache_reused_tokens_total{kind=prefix|slot}` (prefix = the engine's cache report, slot = tokens of ok restores), `strata:slot_ops_total{op,result}`.
+- **S23-R015 MCP:** `strata:mcp_calls_total{server,result=ok|error}` from the chat tool loop; `server` is a configured name (`unknown` for an unrouted tool), at most 32 distinct values, then `other`. Label values are escaped (`\`, `"`, newline).
+- **S23-R016 Device memory:** `strata:vram_used_bytes{gpu}` and `strata:vram_free_bytes{gpu}` (total - used) from the existing hardware reading (S15-R005); absent without one.
+- **S23-R017 Model:** `strata:model_info{arch,device} 1` and `strata:load_seconds` from `Engine::load_info`, once loaded.
+- **S23-R018 Wired / not wired:**
+
+| Series | State |
+|---|---|
+| histograms R011, `http_requests_total`, `errors_total`, `tool_calls_total`, `mcp_calls_total`, `slot_ops_total`, reused `prefix` and `slot` | wired (all backends) |
+| `step_seconds_total{phase=forward}` | wired on the CPU, GPU and HIP engines (whole feed calls, prefill and decode) |
+| `step_seconds_total{phase=embed|layers_device|layers_cpu|head|sample}` | not wired (needs a split inside the hybrid engines and a sampler timer; the enum and renderer exist) |
+| `layers_on_device`, `device_lost_total` | wired on the wgpu engines (`split_k`, `device_lost`); not on HIP |
+| `oom_retries_total`, `expert_cache_*_total` | not wired (the retry count is a load-time value on `Placement`; the expert-cache counters are not exposed by the engines) |
+| `prompt_cache_reused_tokens_total{kind=checkpoint}`, `spec_rounds_total{drafter}`, `spec_accept_ratio{drafter}`, `kv_bytes{place}` | not wired; `strata:spec_accept_ratio` is emitted without a `drafter` label (all drafters together, from the draft totals) |
+| `model_info` `quant` label | not wired; `model_info`/`load_seconds` only on the CPU engine |
+
+Tests: `crates/strata-server/tests/step_metrics.rs` and the unit tests in `src/engine.rs` (exposition validity, label escaping, merge, absence, a mock engine with steps, the CPU engine on the synthetic qwen3moe file). The existing `vllm:*` series and tests are unchanged; `docs/monitoring` dashboards query only `vllm:` and the old `strata:` names.

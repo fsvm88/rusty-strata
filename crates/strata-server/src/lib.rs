@@ -563,6 +563,8 @@ fn render_head_ids(
 pub(crate) struct Ticket {
     metrics: Arc<metrics::Metrics>,
     armed: bool,
+    /// When the request joined the queue (the queue-wait histogram, S23-R011).
+    queued_at: std::time::Instant,
 }
 
 impl Ticket {
@@ -571,6 +573,7 @@ impl Ticket {
         Self {
             metrics: metrics.clone(),
             armed: true,
+            queued_at: std::time::Instant::now(),
         }
     }
 }
@@ -579,6 +582,8 @@ impl Ticket {
     /// Hands the metrics over once the request runs (`begin` takes it out of the queue itself).
     fn start(mut self) -> Arc<metrics::Metrics> {
         self.armed = false;
+        self.metrics
+            .queue_wait(self.queued_at.elapsed().as_secs_f64());
         self.metrics.clone()
     }
 }
@@ -973,6 +978,8 @@ fn spawn_generation(
                 } else {
                     metrics::Outcome::Completed
                 };
+                // per generation round, so the MCP loop's rounds (not `own`) count too
+                metrics.steps(&stats.steps);
                 if own {
                     metrics.drafts(mid, stats.draft_proposed, stats.draft_accepted);
                     metrics.extras(
@@ -1902,6 +1909,7 @@ async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
                 .await
             {
                 Ok(r) => {
+                    metrics.mcp_call(r.server.as_deref().unwrap_or("unknown"), !r.is_error);
                     let ev = json!({"event": "result", "id": cid, "ok": !r.is_error, "text": r.text,
                         "chars": r.chars, "truncated": r.truncated, "ms": r.ms});
                     results.push(r.text);
@@ -2162,6 +2170,7 @@ async fn metrics_endpoint(
             .hardware
             .as_ref()
             .map_or(Value::Null, hardware::Sampler::latest);
+        s.metrics.set_load_info(s.engine.load_info());
         return Ok((
             [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
             s.metrics.prometheus_with(&hardware),
@@ -2895,7 +2904,9 @@ async fn guard(
 ) -> Response {
     let (method, path) = (req.method().clone(), req.uri().path().to_owned());
     let began = std::time::Instant::now();
+    let metrics = s.metrics.clone();
     let res = guard_checks(State(s), req, next).await;
+    metrics.http(&path, res.status().as_u16());
     tracing::debug!(target: "strata::http", %method, path, status = res.status().as_u16(),
         seconds = (began.elapsed().as_secs_f64() * 1e3).round() / 1e3, "http request");
     res
@@ -3087,6 +3098,8 @@ async fn slot_action(
     .await
     .map_err(|e| ApiError::server(e.to_string()))?;
     let ms = started.elapsed().as_secs_f64() * 1000.0;
+    s.metrics
+        .slot_op(save, res.is_ok(), res.as_ref().map_or(0, |i| i.tokens));
     Ok(match res {
         Ok(info) if save => axum::Json(json!({"id_slot": 0, "filename": name, "n_saved": info.tokens, "n_written": info.bytes, "timings": {"save_ms": ms}})).into_response(),
         Ok(info) => axum::Json(json!({"id_slot": 0, "filename": name, "n_restored": info.tokens, "n_read": info.bytes, "timings": {"restore_ms": ms}})).into_response(),
