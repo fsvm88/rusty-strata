@@ -706,6 +706,9 @@ impl Engine for HipEngine {
         if self.is_loaded() {
             return Ok(());
         }
+        let _load =
+            tracing::info_span!(target: "strata::load", "load", model = %self.name).entered();
+        let began = std::time::Instant::now();
         let loaded = Loaded::open(
             &self.file,
             self.context,
@@ -720,6 +723,8 @@ impl Engine for HipEngine {
             self.rope,
         )
         .map_err(|e| EngineError::Failed(e.to_string()))?;
+        tracing::info!(target: "strata::load", model = %self.name, device = "hip",
+            seconds = (began.elapsed().as_secs_f64() * 1e3).round() / 1e3, "model loaded");
         *self.model.lock().expect("model mutex") = Some(Arc::new(loaded));
         Ok(())
     }
@@ -908,6 +913,12 @@ impl Engine for HipEngine {
             }
         };
         req.prefill.start(req.ids.len(), reused);
+        tracing::debug!(target: "strata::cache", reused_tokens = reused, prompt_tokens = req.ids.len(),
+            "prefix / session decision");
+        // child spans of the request span entered by the caller on this worker thread (S23-R008)
+        let prefill_span = tracing::debug_span!(target: "strata::engine", "prefill",
+            prompt_tokens = req.ids.len())
+        .entered();
         let mut logits = seed.unwrap_or_default();
         let main_cpu = match mtp_set {
             Some(_) => {
@@ -1002,6 +1013,10 @@ impl Engine for HipEngine {
         }
         // Lookup drafts (S19-R115/R116): a verify window rolls back by truncation (attention-only models) or by a state
         // snapshot (the recurrent two: correctness, not speed).
+        drop(prefill_span);
+        let _decode_span =
+            tracing::debug_span!(target: "strata::engine", "decode", max_new = req.max_new)
+                .entered();
         let max_draft = self.options.spec_draft;
         let _ = mtp_active;
         let sampling = SamplerParams {

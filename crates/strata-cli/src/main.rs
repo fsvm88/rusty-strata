@@ -1764,7 +1764,7 @@ fn serve(
         path.file_stem()
             .map_or_else(|| "model".to_owned(), |s| s.to_string_lossy().into_owned())
     });
-    eprintln!("loading {} ...", path.display());
+    tracing::info!(target: "strata::load", path = %path.display(), "loading model");
     let lazy = cfg.is_some_and(|c| c.lifecycle.lazy_load);
     let hook = cfg
         .map(|c| c.lifecycle.before_load.clone())
@@ -1932,12 +1932,12 @@ fn serve(
     .map_err(|r| CliError::Engine(format!("--device {}: {r}", kind.name())))?;
     let engine: std::sync::Arc<dyn strata_server::engine::Engine> = match choice {
         strata_server::device::Choice::Device { engine, summary } => {
-            eprintln!("device {}: {summary}", kind.name());
+            tracing::info!(target: "strata::device", device = kind.name(), "{summary}");
             engine
         }
         strata_server::device::Choice::Cpu { reason } => {
             if let Some(r) = reason {
-                eprintln!("device auto: using the CPU engine: {r}");
+                tracing::info!(target: "strata::device", "device auto: using the CPU engine: {r}");
             }
             let mut engine = strata_server::cpu::CpuEngine::open_lazy(path, &name, context)?
                 .with_before_load(hook)
@@ -1968,8 +1968,9 @@ fn serve(
         }
     };
     if api_key.is_none() && host != "127.0.0.1" && host != "localhost" {
-        eprintln!(
-            "warning: serving on {host} without an API key: anyone who can reach the port can use the model"
+        tracing::warn!(
+            target: "strata::http",
+            "serving on {host} without an API key: anyone who can reach the port can use the model"
         );
     }
     let open_browser = cfg.is_some_and(|c| c.server.open_browser);
@@ -2047,7 +2048,7 @@ fn serve(
         let app = strata_server::router(engine, server_cfg);
         let listener = tokio::net::TcpListener::bind((host, port)).await?;
         let addr = listener.local_addr()?;
-        eprintln!("serving {name} on http://{addr}");
+        tracing::info!(target: "strata::http", model = %name, "serving on http://{addr}");
         if open_browser {
             open_in_browser(&format!("http://{addr}/"));
         }
@@ -2077,7 +2078,7 @@ fn open_in_browser(url: &str) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     if let Err(e) = cmd.spawn() {
-        eprintln!("open_browser: could not start the opener ({e}); open {url} yourself");
+        tracing::warn!(target: "strata::http", "open_browser: could not start the opener ({e}); open {url} yourself");
     }
 }
 

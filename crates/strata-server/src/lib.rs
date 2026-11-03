@@ -715,6 +715,11 @@ fn spawn_generation(
         } = run;
         let _guard = guard;
         let _finished = FinishOnDrop(p.prefill.clone());
+        // The request span lives on this worker thread for the whole generation (S23-R008); the engines' `prefill` and
+        // `decode` spans are its children. It is created here, not inherited from the HTTP task.
+        let request_span = tracing::info_span!(target: "strata::request", "request",
+            request_id = tracing::field::Empty, path, model = %engine.model_name());
+        let _request = request_span.enter();
         let (metrics, mid, own) = match accounting {
             Accounting::Own(ticket) => {
                 let metrics = ticket.start();
@@ -723,6 +728,7 @@ fn spawn_generation(
             }
             Accounting::Shared { metrics, id } => (metrics, id, false),
         };
+        request_span.record("request_id", mid);
         metrics.monitor_running(monitor);
         metrics.attach_prefill(mid, p.prefill.clone());
         let cancel = shared_cancel.unwrap_or_default();
@@ -2880,7 +2886,22 @@ fn is_control(path: &str) -> bool {
 }
 
 /// Request guard (spec S12h-R006..R008): Host check, Origin and content-type rules, CORS.
+/// The one place every request passes (S23-R007): the debug event carries the method, path, status and seconds to the
+/// response head (a stream's body continues after it). Never headers, bodies, prompts or keys.
 async fn guard(
+    State(s): State<Shared>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let (method, path) = (req.method().clone(), req.uri().path().to_owned());
+    let began = std::time::Instant::now();
+    let res = guard_checks(State(s), req, next).await;
+    tracing::debug!(target: "strata::http", %method, path, status = res.status().as_u16(),
+        seconds = (began.elapsed().as_secs_f64() * 1e3).round() / 1e3, "http request");
+    res
+}
+
+async fn guard_checks(
     State(s): State<Shared>,
     req: axum::extract::Request,
     next: axum::middleware::Next,

@@ -597,6 +597,8 @@ impl<'a> Hybrid4Engine<'a> {
                 .map_err(EngineError::Cpu)?;
             self.model.advance(&mut st, t);
         }
+        tracing::debug!(target: "strata::device", reason = %reason, at_position = self.pos,
+            replayed = self.history.len(), "device lost: history replayed on the CPU");
         self.device_lost = Some(DeviceLoss::new(reason, self.pos, self.history.len()));
         self.tail = st;
         self.k = 0;

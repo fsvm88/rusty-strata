@@ -2533,6 +2533,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml_edit",
+ "tracing",
  "ureq",
 ]
 
@@ -2579,6 +2580,7 @@ dependencies = [
  "strata-gguf",
  "strata-template",
  "strata-tok",
+ "tracing",
  "wgpu",
 ]
 

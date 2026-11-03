@@ -244,7 +244,7 @@ impl GpuBackedEngine {
             let out =
                 crate::hook::run(before_load, Duration::from_secs(120)).map_err(Refusal::Failed)?;
             if !out.trim().is_empty() {
-                eprintln!("before_load: {}", out.trim());
+                tracing::info!(target: "strata::load", "before_load hook output: {}", out.trim());
             }
         }
         let gpu = Gpu::new(false)
@@ -528,10 +528,15 @@ impl Engine for GpuBackedEngine {
     fn load(&self) -> Result<(), EngineError> {
         let mut g = self.slot();
         if g.is_none() {
+            let _load =
+                tracing::info_span!(target: "strata::load", "load", model = %self.name).entered();
+            let began = std::time::Instant::now();
             *g = Some(
                 self.build()
                     .map_err(|r| EngineError::Failed(r.to_string()))?,
             );
+            tracing::info!(target: "strata::load", model = %self.name, device = "gpu",
+                seconds = (began.elapsed().as_secs_f64() * 1e3).round() / 1e3, "model loaded");
             self.set_session(None);
         }
         Ok(())
@@ -725,6 +730,12 @@ impl Engine for GpuBackedEngine {
             }
         };
         req.prefill.start(req.ids.len(), reused);
+        tracing::debug!(target: "strata::cache", reused_tokens = reused, prompt_tokens = req.ids.len(),
+            "prefix / session decision");
+        // child spans of the request span entered by the caller on this worker thread (S23-R008)
+        let prefill_span = tracing::debug_span!(target: "strata::engine", "prefill",
+            prompt_tokens = req.ids.len())
+        .entered();
         let mut logits = seed.unwrap_or_default();
         // the MTP drafter borrows a handle on the weights, so the engine can still be stepped while it exists
         let mtp_model = if mtp_active {
@@ -789,9 +800,12 @@ impl Engine for GpuBackedEngine {
                 });
             }
             let chunk = &req.ids[reused..req.ids.len() - 1];
+            let chunk_start = std::time::Instant::now();
             d.prefill_prefix(self.gpu.get(), chunk)
                 .map_err(engine_error)?;
             fed = chunk.len();
+            tracing::debug!(target: "strata::engine", tokens = fed,
+                ms = (chunk_start.elapsed().as_secs_f64() * 1e4).round() / 10.0, "prefill chunk");
             req.progress.fetch_add(fed as u64, Ordering::Relaxed);
             req.prefill.advance(reused + fed);
         }
@@ -852,6 +866,10 @@ impl Engine for GpuBackedEngine {
         // the server's own decode loop: lookup drafts (S19-R115) when the live engine can verify a window, one token
         // per step otherwise. The text never changes (S06-R001): a draft is kept only when plain decoding would have
         // produced it.
+        drop(prefill_span);
+        let _decode_span =
+            tracing::debug_span!(target: "strata::engine", "decode", max_new = req.max_new)
+                .entered();
         let drafting = mtp_active
             || match h {
                 // K = N is drafting-capable too since the whole-model window head (S19-R114's open half). The recurrent

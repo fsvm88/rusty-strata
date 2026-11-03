@@ -26,6 +26,7 @@ strata-config = { path = "../strata-config" }
 strata-engine = { path = "../strata-engine" }
 strata-gguf = { path = "../strata-gguf" }
 strata-server = { path = "../strata-server" }
+tracing = "0.1"
 tokio = { version = "1.45.1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 strata-template = { path = "../strata-template" }
 strata-tok = { path = "../strata-tok" }

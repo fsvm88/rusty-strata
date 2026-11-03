@@ -792,3 +792,6 @@ Status values: todo / in progress / done / blocked (needs a user decision).
 
 ## logging plan step 1 (of 5) done
 - `strata_server::logging` (init/build/LogConfig/LogGuard), `[log]` config (level/format/file), JSON stderr + daily-rotated JSON-lines file via tracing-appender, spec `ai-docs/specs/S23-logging.md` (R001..R005). CLI `serve`/`launch` init from the loaded config. Notes for the step-5 ADR: alternative flexi_logger rejected (we already use tracing); file naming is `<file>.<date>`; no retention/size rotation.
+
+## S23 step 2 (logging plan)
+- eprintln -> tracing in server/gpu/hip lib code and `strata serve` lifecycle lines; spans `load`, `request{request_id,path,model}` (worker thread), `prefill`/`decode` in the cpu/gpu/hip server engines; `strata::http` debug event in the router guard; device OOM-retry/loss events in strata-gpu. Spec S23-R006..R009, tests `logging_events.rs`, `no_eprintln.rs`. Next: steps 3-5 of the plan (metrics).

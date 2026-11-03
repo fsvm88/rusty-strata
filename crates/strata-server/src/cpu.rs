@@ -689,9 +689,12 @@ impl CpuEngine {
             let out = crate::hook::run(&self.before_load, std::time::Duration::from_secs(120))
                 .map_err(EngineError::Failed)?;
             if !out.trim().is_empty() {
-                eprintln!("before_load: {}", out.trim());
+                tracing::info!(target: "strata::load", "before_load hook output: {}", out.trim());
             }
         }
+        let _load =
+            tracing::info_span!(target: "strata::load", "load", model = %self.name).entered();
+        let began = std::time::Instant::now();
         let m = Arc::new(
             Loaded::open(
                 &self.file,
@@ -702,6 +705,10 @@ impl CpuEngine {
             )
             .map_err(|e| EngineError::Failed(e.to_string()))?,
         );
+        tracing::info!(target: "strata::load", model = %self.name, device = "cpu",
+            arch = Arch::from_gguf(&m.set).map_or("unknown", Arch::name),
+            file_bytes = std::fs::metadata(&self.file).map_or(0, |md| md.len()),
+            seconds = (began.elapsed().as_secs_f64() * 1e3).round() / 1e3, "model loaded");
         *slot = Some(m.clone());
         Ok(m)
     }
@@ -865,6 +872,10 @@ impl Engine for CpuEngine {
             }
             (None, _) => None,
         };
+        // child spans of the request span entered by the caller on this worker thread (S23-R008)
+        let prefill_span = tracing::debug_span!(target: "strata::engine", "prefill",
+            prompt_tokens = req.ids.len())
+        .entered();
         let hit = if mtp.is_some() {
             None
         } else {
@@ -878,6 +889,8 @@ impl Engine for CpuEngine {
             None => (model.new_state(self.kv), 0, Vec::new()),
         };
         self.last_reused.store(start, Ordering::Relaxed);
+        tracing::debug!(target: "strata::cache", reused_tokens = start, prompt_tokens = req.ids.len(),
+            mtp = mtp.is_some(), "prefix lookup");
         req.prefill.start(req.ids.len(), start);
         let snapshot = |st: &AnyState, upto: usize, logits: Option<Vec<f32>>, role: Role| {
             if !req.checkpoint {
@@ -950,12 +963,15 @@ impl Engine for CpuEngine {
                     if to - at > 1 {
                         // the failed pass ran nothing: the state is as before it, so retry the same tokens smaller
                         size = ((to - at) / 2).max(1);
+                        tracing::debug!(target: "strata::engine", chunk_tokens = size,
+                            "prefill pass out of memory: retrying with a smaller chunk");
                         continue;
                     }
                     return Err(EngineError::Failed(
                         "out of memory while reading the prompt, even one token per pass".into(),
                     ));
                 }
+                let chunk_start = std::time::Instant::now();
                 logits = match mtp.as_mut() {
                     Some(d) => {
                         let (l, res) = model
@@ -968,6 +984,8 @@ impl Engine for CpuEngine {
                     }
                     None => model.feed(&mut st, &req.ids[at..to]).map_err(fail)?,
                 };
+                tracing::debug!(target: "strata::engine", tokens = to - at, at,
+                    ms = (chunk_start.elapsed().as_secs_f64() * 1e4).round() / 10.0, "prefill chunk");
                 req.progress.fetch_add(1, Ordering::Relaxed);
                 req.prefill.advance(to);
                 at = to;
@@ -977,6 +995,10 @@ impl Engine for CpuEngine {
                 None => snapshot(&st, end, Some(logits.clone()), Role::PLAIN),
             }
         }
+        drop(prefill_span);
+        let _decode_span =
+            tracing::debug_span!(target: "strata::engine", "decode", max_new = req.max_new)
+                .entered();
         struct Run<'a> {
             model: &'a AnyModel,
             st: &'a mut AnyState,

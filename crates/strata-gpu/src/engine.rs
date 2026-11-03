@@ -751,6 +751,7 @@ pub(crate) fn place<D>(
             Err(EngineError::Gpu(GpuError::OutOfMemory { .. })) if split == Split::Auto => {
                 k -= 1;
                 retries += 1;
+                tracing::debug!(target: "strata::device", layers = k, "device build out of memory: retrying with fewer layers");
             }
             Err(e) => return Err(e),
         }
@@ -1198,6 +1199,7 @@ impl<'a> HybridEngine<'a> {
                 Err(EngineError::Gpu(GpuError::OutOfMemory { .. })) if split == Split::Auto => {
                     k -= 1;
                     retries += 1;
+                    tracing::debug!(target: "strata::device", layers = k, "device build out of memory: retrying with fewer layers");
                 }
                 Err(e) => return Err(e),
             }
@@ -1882,6 +1884,8 @@ impl<'a> HybridEngine<'a> {
                 .map_err(EngineError::Cpu)?;
             state.pos += 1;
         }
+        tracing::debug!(target: "strata::device", reason = %reason, at_position = self.pos,
+            replayed = self.history.len(), "device lost: history replayed on the CPU");
         self.device_lost = Some(DeviceLoss {
             reason,
             at_position: self.pos,

@@ -11,6 +11,7 @@ publish.workspace = true
 pollster = "0.4.0"
 strata-engine = { path = "../strata-engine" }
 strata-gguf = { path = "../strata-gguf" }
+tracing = "0.1"
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "vulkan", "wgsl"] }
 
 [dev-dependencies]
