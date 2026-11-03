@@ -149,6 +149,7 @@ impl Hip {
                     )
                 })
             }
+            // SAFETY: as above; the kernel reads `n_in` quants and their scales per row.
             (GgmlType::Q8_0, RowsAct::Q8_0(d, qs)) => check("matvec_q8_0_rows", unsafe {
                 ffi::strata_hip_matvec_q8_0_rows(
                     wp,
