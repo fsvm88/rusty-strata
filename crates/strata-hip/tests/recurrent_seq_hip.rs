@@ -221,6 +221,33 @@ fn qwen4exp_state_round_trips_through_a_slot() {
     let _ = std::fs::remove_file(&p);
 }
 
+// covers S23-R010
+/// The per-token phases of the split `qwen35moe` step (S23-R010): one device layer and the CPU tail give a timed device
+/// phase, a timed CPU-layer phase and a timed head; the take clears them. Timing has no numeric effect.
+#[test]
+fn qwen35moe_split_step_reports_its_device_and_cpu_phases() {
+    if hip_or_skip().is_none() {
+        return;
+    }
+    let cfg = Cfg35::base(41, Kinds4::a(), GgmlType::Bf16);
+    let p = std::env::temp_dir().join(format!("strata-hip-phase35-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen35::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let mut m = HipQwen35::load_split(Hip::open().unwrap(), &set, 16, 1).unwrap();
+    assert!(m.device_layers() == 1 && m.device_layers() < cfg.n_layer);
+    for &t in &SEQ[..4] {
+        m.forward(t).unwrap();
+    }
+    let ph = m.take_phase_secs();
+    assert_eq!(
+        ph[0], 0.0,
+        "the embedding is inside the device phase: {ph:?}"
+    );
+    assert!(ph[1] > 0.0 && ph[2] > 0.0 && ph[3] > 0.0, "{ph:?}");
+    assert_eq!(m.take_phase_secs(), [0.0; 4], "the take clears the phases");
+    let _ = std::fs::remove_file(&p);
+}
+
 // covers S11-R013
 #[test]
 fn qwen35moe_cpu_tail_layers_see_the_right_positions() {

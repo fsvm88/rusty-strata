@@ -3,8 +3,9 @@
 //!
 //! Scope of the first slice: one of those files whose tensor kinds the HIP kernels cover (F32/F16/BF16/Q8_0 exactly,
 //! the vendored native quantised matvecs for Q3_K/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS/Q2_0), a f32 KV cache, greedy or sampled
-//! decoding, and no speculation, prefix cache, slot files, KV window or expert cache. Requests are serialized by a
-//! mutex (one sequence state).
+//! decoding. This first-slice note predates the later additions (ADR 0019 addendum). The expert offload
+//! (`Hip::set_expert_vram_budget`) reads its pinned experts over the bus and has no hit or miss counters (S23-R018).
+//! Requests are serialized by a mutex (one sequence state).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -109,13 +110,16 @@ impl LoadedModel {
             Self::Qwen4(m) => m.device_layers(),
         }
     }
-    /// The per-token phase split since the last call (S23-R010): the two dense families only; their step ends each
-    /// device part at a readback, so the host timer sees the device work. `qwen35moe` and `qwen4exp` report none.
+    /// The per-token phase split since the last call (S23-R010): `qwen3moe`, `qwen2moe`, `mixtral` and `qwen35moe`. Their
+    /// step ends the device part at a readback, so the host timer sees the device work. `qwen4exp` reports none: its
+    /// CPU layers interleave with the device layers (a readback and an upload per CPU layer), so a split would charge
+    /// the device work to the CPU phase.
     fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
         match self {
             Self::Qwen3(m) => Some(m.take_phase_secs()),
             Self::Moe(m) => Some(m.take_phase_secs()),
-            Self::Qwen35(_) | Self::Qwen4(_) => None,
+            Self::Qwen35(m) => Some(m.take_phase_secs()),
+            Self::Qwen4(_) => None,
         }
     }
     fn total_layers(&self) -> usize {

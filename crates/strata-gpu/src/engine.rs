@@ -1328,8 +1328,9 @@ impl<'a> HybridEngine<'a> {
     }
 
     /// The expert-cache counters since the last call, then cleared (S23-R012). `None` when no residency was used since
-    /// then (no expert cache, or a model without routed experts). The counts cover every token the device ran on the
-    /// per-token path since then: the prompt and the decode (the chunked prefill refuses a residency, so it adds none).
+    /// then (no expert cache, or a model without routed experts). The counts cover the per-token steps since then. On the
+    /// single-layer path the chunked prompt read (`prefill_prefix_host`) is not counted, so only the last prompt token of
+    /// the prompt is; the staged path feeds its prompt per token and counts all of it.
     pub fn take_expert_stats(&mut self) -> Option<ExpertStats> {
         self.expert_use.take()
     }

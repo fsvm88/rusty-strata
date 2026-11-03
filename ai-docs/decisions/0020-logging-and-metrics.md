@@ -44,8 +44,8 @@ were replaced by events; a test (`no_eprintln.rs`) keeps them out.
 
 **4. Timing without touching the reference engine (S23-R010).** Engines return a plain `StepStats` (`Copy`, `Default`,
 additive through `merge`) in `GenStats.steps`; the server records it once per generation round. It holds seconds per
-`Phase` (`embed`, `layers_device`, `layers_cpu`, `head`, `sample`, `forward`), expert-cache counters (not wired, see
-below), `layers_on_device`, `oom_retries`, `device_lost` and the drafter name. Every field is `None` until a backend
+`Phase` (`embed`, `layers_device`, `layers_cpu`, `head`, `sample`, `forward`), expert-cache counters (wired on the wgpu
+expert-cache engine, see the addendum below), `layers_on_device`, `oom_retries`, `device_lost` and the drafter name. Every field is `None` until a backend
 measured it, and `None` is never rendered as zero. The `Timed` wrapper adds `Instant` timing around each feed call and
 the sampler call from outside the decoder; the CPU reference engine is timed only as a whole call (`forward`), because
 its batched call fuses embed, layers and head and splitting it would put timers in the reference. Timers are never per
@@ -105,11 +105,43 @@ argument, and no API key in a log line, a span field, a record or a metric label
   privacy at trace level), `step_metrics.rs` (merge and absence, the mock and CPU engines, the R018 table against what
   the CPU engine serves), `request_records.rs` and the unit tests in `request_log.rs` (shape, omissions, size rotation,
   `keep` 0 and 2, the full-queue drop count, a bad path, a panic recorded as `error`). `scripts/ci.sh` exit 0.
-- **Not wired** (S23-R018): `strata:expert_cache_{hits,misses,read_bytes}_total` (the engines keep per-expert routing
-  counts, and the HIP expert cache has no counters); `prompt_cache_reused_tokens_total{kind=checkpoint}` and
-  `kv_bytes{place}`; the `embed|layers_device|layers_cpu|head` split on the CPU engine (not timed inside, by design),
-  `qwen4exp`, `qwen35moe` and HIP (only `forward` and `sample` there); `device_lost_total` on HIP;
-  `oom_retries_total` on the CPU and HIP engines (no retry exists there).
+- **Not wired** (S23-R018, as of the addendum below): `expert_cache_*` on the CPU and HIP engines (HIP's expert
+  offload has no id readback on its default path); the `embed|layers_device|layers_cpu|head` split on the CPU engine
+  (not timed inside, by design) and on HIP `qwen4exp` (its layers interleave; see the addendum); `device_lost_total` on
+  HIP; `oom_retries_total` on the CPU and HIP engines (no retry exists there); `kv_bytes` on the device engines and on
+  `qwen4exp`; `prompt_cache_reused_tokens_total{kind=checkpoint}` on the device engines (they report one count).
+
+### Addendum (the remaining R018 items)
+
+Wired with synthetic evidence only (no real-file or real-hardware run of these counters or timers was made):
+
+- **Expert cache counters and `strata:last_hit_rate`** on the wgpu expert-cache engine (S23-R012, S15-R002). The
+  device's residency reports each token's routed experts that were resident and not; the host completes the missed ones
+  and the counters record that. Tests: `crates/strata-gpu/tests/expert_cache.rs` (exact counts with no expert and with
+  every expert resident; a staged engine counts every layer), `strata-server/tests/gpu_expert_counts.rs` (the server
+  path: per-request counts that reset between requests; the single-layer path counts the last prompt token and the
+  decode, not the chunked prompt read) and `strata-server/tests/step_metrics.rs` (the gauge).
+- **`prompt_cache_reused_tokens_total{kind=checkpoint}`** on the CPU engine. A prefix-cache entry records whether it is a
+  schedule checkpoint (S10-R011). The `prefix` kind now excludes checkpoint tokens, so the kinds sum to the reuse.
+  Tests: `strata-server/tests/prompt_cache.rs` (a checkpoint hit against a prompt-end hit) and `step_metrics.rs`.
+- **`strata:kv_bytes{place=host}`** on the CPU engine for the families whose state splits the attention KV out
+  (`qwen3moe`, `qwen2moe`, `mixtral`, `qwen35moe`): the used KV cells at the request's end, not a reserved capacity.
+  Not on `qwen4exp` (its state type does not split the KV out) and not on the device engines (their KV is a reserved
+  ring; a capacity figure would be a different quantity). `place=device` is not emitted.
+- **The per-token phase split** on the wgpu `qwen4exp` and `qwen35moe` engines (`Hybrid4Engine`, `Hybrid35Engine`), on
+  the HIP `qwen3moe`, `qwen2moe`, `mixtral` and `qwen35moe` steps. Each device part ends at a readback (a sync), so the
+  host timers see the device work. Tests: `crates/strata-gpu/tests/hybrid_phases.rs` (synthetic, skips without an
+  adapter), `crates/strata-hip/tests/moe_phases_hip.rs`, `qwen3moe_phases_hip.rs` and `recurrent_seq_hip.rs`
+  (`qwen35moe_split_step_reports...`; these skip without a HIP device; they ran on the RX 9070 XT here).
+
+Still not wired, with the reason in each case. **Policy:** the CPU engine's embed/layers/head split (ADR decision 4
+keeps the reference engine untimed inside; the server would have to replace the fused decode call, which is a change
+to the reference path made for metrics; the user can override this). **Measurement:** HIP expert counters (the default
+HIP decode routes on the device and reads no routed ids back; counting needs a readback per MoE layer, a sync the
+decode does not do); HIP `qwen4exp` phases (its CPU layers interleave with the device layers, one readback and upload
+per CPU layer, so the device work would be charged to the CPU phases unless each device layer were synced).
+**Not built:** `device_lost_total` on HIP (no replay path there); `oom_retries_total` on the CPU and HIP engines (no
+retry exists there). **Unmeasured by design:** `kv_bytes` on the device engines and on `qwen4exp` (see above).
 - **Not in the events** (S23 step 2): no `request` span on the slot-restore path; no `strata::mcp` events beyond the
   existing ones; no per-token trace events; `strata-hip` has no events of its own.
 - **Not tested** (S23-R025 notes): the MCP loop's own record through HTTP (it shares `Metrics::end`), a client

@@ -1,5 +1,10 @@
 # Session state (crash-resume journal)
 
+## S23 step 5: the remaining R018 items (branch worktree-agent-a346039a5c3d91d65)
+- Commits: expert-cache counters and `last_hit_rate` (wgpu expert-cache engine); checkpoint reuse kind (CPU); `kv_bytes{place=host}` (CPU, dense families and qwen35moe); the phase split on wgpu qwen4exp/qwen35moe and on the HIP dense families (HIP qwen3moe and moe tests ran on the RX 9070 XT); then the docs (S23 R018, S15, ADR 0020 addendum, README).
+- Still not wired, with reasons in S23 R018 and ADR 0020's addendum: CPU embed/layers/head split (reference stays untimed), HIP expert counters (default HIP decode reads no ids back), HIP qwen4exp/qwen35moe phases (not instrumented), device-engine `kv_bytes`, device checkpoint kind, HIP `device_lost`, `oom_retries` on CPU/HIP.
+- Gate: `scripts/ci.sh` exit 0 on the final tree; spec coverage S23 25/25.
+
 ## S19-R079 investigation (uncommitted, do not commit without review)
 - Cause of the real-file failure: not a device fault; the file is numerically sensitive (CPU alone, 1e-7 input perturbation gives 0.18 logit error via top-8 route changes). Spec: S19 "Cause of the S19-R079 failure". Bound unchanged; S19-R079 still FAILS; criterion is an open user decision (options listed in the spec).
 - Changed: `crates/strata-gpu/src/stack.rs` (prefix stacks may be traced; `trace()` tolerates no head), `src/engine.rs` + `src/lib.rs` (`load_prefix_traced`, doc hidden), `crates/strata-engine/src/qwen3moe.rs` (`LayerProbe`, `layer_probe`, doc hidden), `tests/common/fixture.rs` (`attention.value_length`), `tests/gpu_model.rs` (two real-dims parity tests), new diagnostic `tests/real_bisect.rs` (ignored, not in CI), spec S19 (R062 amended, R079 cause), README and CLAUDE.md state lines.

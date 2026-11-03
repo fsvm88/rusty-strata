@@ -542,6 +542,7 @@ impl<'a> HipQwen35<'a> {
             hip,
             context,
             split,
+            phase_ns: [0; 4],
             theta_scale,
             sections,
             tok_embd,
@@ -566,6 +567,13 @@ impl<'a> HipQwen35<'a> {
     #[must_use]
     pub fn token_batched(&self) -> bool {
         self.chunk.is_some()
+    }
+
+    /// The seconds the per-token step spent in `[embed, layers_device, layers_cpu, head]` since the last call, then zero
+    /// (S23-R010). `layers_device` covers the host embedding (when the table is read on the host), the device layers
+    /// and, at `K = N`, the device head, each up to a readback; the prompt prefill is not reported by the server's timer.
+    pub fn take_phase_secs(&mut self) -> [f64; 4] {
+        std::mem::take(&mut self.phase_ns).map(|ns| ns as f64 / 1e9)
     }
 
     /// The number of layers on the device.
@@ -656,6 +664,7 @@ impl<'a> HipQwen35<'a> {
 
     fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
         let s = &self.shape;
+        let t0 = std::time::Instant::now();
         if token as usize >= s.vocab {
             return Err(HipError::Invalid(format!(
                 "token {token} outside the vocabulary {}",
@@ -848,6 +857,7 @@ impl<'a> HipQwen35<'a> {
         }
         if self.split < self.hp.n_layer {
             let mut hidden = hip.download_f32(&w.x, s.e)?;
+            let t_dev = std::time::Instant::now();
             self.cpu
                 .forward_layers(
                     &mut self.cpu_state,
@@ -856,6 +866,7 @@ impl<'a> HipQwen35<'a> {
                     None,
                 )
                 .map_err(model_error)?;
+            let t_cpu = std::time::Instant::now();
             let logits = if want_logits {
                 self.cpu.head(&hidden, None).map_err(model_error)?
             } else {
@@ -863,6 +874,10 @@ impl<'a> HipQwen35<'a> {
             };
             // the tail's layers read the token's position from the CPU state: advance it once per token
             self.cpu.advance(&mut self.cpu_state);
+            let t_end = std::time::Instant::now();
+            self.phase_ns[1] += (t_dev - t0).as_nanos() as u64;
+            self.phase_ns[2] += (t_cpu - t_dev).as_nanos() as u64;
+            self.phase_ns[3] += (t_end - t_cpu).as_nanos() as u64;
             self.pos += 1;
             return Ok(logits);
         }
@@ -880,6 +895,7 @@ impl<'a> HipQwen35<'a> {
         let head = self.output.as_ref().unwrap_or(&self.tok_embd);
         head.matvec(hip, None, &w.cur, q8, &w.logits)?;
         let logits = hip.download_f32(&w.logits, s.vocab)?;
+        self.phase_ns[1] += t0.elapsed().as_nanos() as u64;
         self.pos += 1;
         Ok(logits)
     }
@@ -935,6 +951,9 @@ fn moe_forward(
 pub struct HipQwen35<'a> {
     cpu: Qwen35Moe<'a>,
     cpu_state: SeqState,
+    /// Nanoseconds the per-token step spent in `[embed, device, CPU layers, head]` since the last
+    /// [`take_phase_secs`](Self::take_phase_secs) (S23-R010); read-only profiling, no numeric effect.
+    phase_ns: [u64; 4],
     hip: Hip,
     context: usize,
     split: usize,
@@ -1170,6 +1189,7 @@ impl HipQwen35<'_> {
     /// per layer per chunk) so they are the CPU's. Equal to `tokens.len()` calls of the one-token path.
     fn step_rows(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, HipError> {
         let s = &self.shape;
+        let t0 = std::time::Instant::now();
         let c = self
             .chunk
             .as_ref()
@@ -1426,6 +1446,8 @@ impl HipQwen35<'_> {
         }
         if self.split < hp.n_layer {
             let hidden_all = hip.download_f32(x, n * s.e)?;
+            let t_dev = std::time::Instant::now();
+            let mut head_ns: u128 = 0;
             let mut logits = Vec::new();
             for t in 0..n {
                 let mut hidden = hidden_all[t * s.e..(t + 1) * s.e].to_vec();
@@ -1438,10 +1460,17 @@ impl HipQwen35<'_> {
                     )
                     .map_err(model_error)?;
                 if want_logits && t + 1 == n {
+                    let th = std::time::Instant::now();
                     logits = self.cpu.head(&hidden, None).map_err(model_error)?;
+                    head_ns = th.elapsed().as_nanos();
                 }
                 self.cpu.advance(&mut self.cpu_state);
             }
+            let t_end = std::time::Instant::now();
+            let cpu_ns = (t_end - t_dev).as_nanos().saturating_sub(head_ns);
+            self.phase_ns[1] += (t_dev - t0).as_nanos() as u64;
+            self.phase_ns[2] += cpu_ns as u64;
+            self.phase_ns[3] += head_ns as u64;
             self.pos += n;
             return Ok(logits);
         }
@@ -1461,6 +1490,7 @@ impl HipQwen35<'_> {
         let head = self.output.as_ref().unwrap_or(&self.tok_embd);
         head.matvec(hip, None, &w.cur, q8, &w.logits)?;
         let logits = hip.download_f32(&w.logits, s.vocab)?;
+        self.phase_ns[1] += t0.elapsed().as_nanos() as u64;
         self.pos += n;
         Ok(logits)
     }
