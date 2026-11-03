@@ -412,4 +412,57 @@ impl Hip {
             )
         })
     }
+
+    /// `silu(gate) * up` over the `n` values starting at element `at` of both buffers.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the range is outside a buffer.
+    pub fn silu_mul_at(
+        &self,
+        gate: &Buffer,
+        up: &Buffer,
+        at: usize,
+        n: usize,
+    ) -> Result<(), HipError> {
+        if (at + n) * 4 > gate.bytes || (at + n) * 4 > up.bytes {
+            return Err(HipError::Invalid(
+                "silu_mul range outside the buffers".into(),
+            ));
+        }
+        // SAFETY: the checked range is inside both buffers.
+        check("silu_mul_at", unsafe {
+            ffi::strata_hip_silu_mul(
+                gate.ptr.cast::<f32>().add(at),
+                up.ptr.cast::<f32>().add(at),
+                n as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Copies `n` values from element `src_at` of `src` to the start of `dst`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when a range is outside its buffer.
+    pub fn copy_range(
+        &self,
+        src: &Buffer,
+        src_at: usize,
+        dst: &Buffer,
+        n: usize,
+    ) -> Result<(), HipError> {
+        if (src_at + n) * 4 > src.bytes || n * 4 > dst.bytes {
+            return Err(HipError::Invalid("copy range outside the buffers".into()));
+        }
+        // SAFETY: the checked ranges are inside the buffers.
+        check("copy_range", unsafe {
+            ffi::strata_hip_copy_at(
+                src.ptr.cast::<f32>().add(src_at),
+                dst.ptr.cast(),
+                0,
+                n as i32,
+                self.stream,
+            )
+        })
+    }
 }

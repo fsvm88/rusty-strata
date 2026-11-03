@@ -12,7 +12,7 @@ use strata_engine::model::{ModelError, SeqState};
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
-use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
+use crate::{Buffer, Hip, HipError, RowSel, RowsAct, f32_buffer, f32_buffer_of};
 
 /// The error bridge from the CPU engine's loader.
 pub(crate) fn model_error(e: ModelError) -> HipError {
@@ -126,8 +126,8 @@ impl Mat {
                 | GgmlType::Iq1M
         ) {
             Some((
-                hip.alloc(cols.div_ceil(256) * 4)?,
-                hip.alloc(cols.div_ceil(256) * 256)?,
+                hip.alloc(cols.div_ceil(256) * 4 * CHUNK_ROWS)?,
+                hip.alloc(cols.div_ceil(256) * 256 * CHUNK_ROWS)?,
             ))
         } else {
             None
@@ -141,6 +141,85 @@ impl Mat {
             native_scratch,
             q8k,
         })
+    }
+
+    /// Whether this matrix has an exact (CPU-order) kernel, which the token-batched launches need.
+    pub(crate) fn exact(&self) -> bool {
+        exact_kind(self.kind)
+    }
+
+    /// `ntok` token rows at once: `y[t] = W(expert of row t) * x[t]`, the expert of row `t` read on the device from
+    /// `experts = (ids, slot, id_stride)` (expert `ids[t * id_stride + slot]`), or the one matrix when `None`. `q8` is the
+    /// Q8_0 quantisation of the `ntok` rows (Q8_0 weights only); the K-quants quantise the rows themselves.
+    ///
+    /// # Errors
+    /// [`HipError::Unsupported`] for a kind without an exact kernel; [`HipError::Invalid`] for too many rows.
+    pub(crate) fn matvec_rows(
+        &self,
+        hip: &Hip,
+        experts: Option<(&Buffer, usize, usize)>,
+        x: &Buffer,
+        q8: Option<(&Buffer, &Buffer)>,
+        y: &Buffer,
+        ntok: usize,
+    ) -> Result<(), HipError> {
+        if ntok == 0 || ntok > CHUNK_ROWS {
+            return Err(HipError::Invalid(format!(
+                "{ntok} token rows outside 1..={CHUNK_ROWS}"
+            )));
+        }
+        let sel = |xd_stride: usize| {
+            let s = RowSel::rows(ntok, self.cols, xd_stride, self.rows);
+            match experts {
+                Some((ids, slot, stride)) => s.with_experts(ids, slot, stride, self.per_expert),
+                None => s,
+            }
+        };
+        match self.kind {
+            GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 => hip.matvec_rows(
+                self.kind,
+                &self.buf,
+                0,
+                RowsAct::F32(x),
+                y,
+                self.cols,
+                self.rows,
+                &sel(0),
+            ),
+            GgmlType::Q8_0 => {
+                let (d, qs) = q8.ok_or_else(|| {
+                    HipError::Invalid("a Q8_0 matvec needs the quantised activation".into())
+                })?;
+                hip.matvec_rows(
+                    self.kind,
+                    &self.buf,
+                    0,
+                    RowsAct::Q8_0(d, qs),
+                    y,
+                    self.cols,
+                    self.rows,
+                    &sel(self.cols / 32),
+                )
+            }
+            kind if self.q8k.is_some() => {
+                let (d, qs) = self.q8k.as_ref().expect("checked");
+                hip.quantize_q8_k(x, d, qs, ntok * self.cols)?;
+                hip.matvec_rows(
+                    kind,
+                    &self.buf,
+                    0,
+                    RowsAct::Q8K(d, qs),
+                    y,
+                    self.cols,
+                    self.rows,
+                    &sel(self.cols / 256),
+                )
+            }
+            kind => Err(HipError::Unsupported(format!(
+                "{} has no token-batched kernel",
+                kind.name()
+            ))),
+        }
     }
 
     /// `y = row-block(expert) * x`; `q8` is the quantised activation (Q8_0 weights only).
@@ -208,6 +287,9 @@ struct Layer {
     up: Mat,
     down: Mat,
 }
+
+/// The most tokens one chunk launch carries (the Q8 activation scratch of a matrix holds this many rows).
+pub(crate) const CHUNK_ROWS: usize = 16;
 
 /// One layer's KV cache on the device.
 struct Kv {
@@ -303,6 +385,8 @@ pub struct HipQwen3Moe<'a> {
     layers: Vec<Layer>,
     kv: Vec<Kv>,
     work: Work,
+    /// Buffers of the token-batched path; `None` when some matrix has no exact kernel (the one-token path runs).
+    chunk: Option<ChunkWork>,
     shape: Shape,
     pos: usize,
 }
@@ -494,6 +578,19 @@ impl<'a> HipQwen3Moe<'a> {
             });
         }
         let work = Work::new(&hip, &shape)?;
+        // the token-batched path needs an exact kernel for every matrix it touches
+        let exact = tok_embd.exact()
+            && output.as_ref().is_none_or(Mat::exact)
+            && layers.iter().all(|l| {
+                [&l.q, &l.k, &l.v, &l.o, &l.router, &l.gate, &l.up, &l.down]
+                    .iter()
+                    .all(|m| m.exact())
+            });
+        let chunk = if exact {
+            Some(ChunkWork::new(&hip, &shape)?)
+        } else {
+            None
+        };
         let cpu_state = cpu.new_state();
         Ok(Self {
             cpu,
@@ -509,6 +606,7 @@ impl<'a> HipQwen3Moe<'a> {
             layers,
             kv,
             work,
+            chunk,
             shape,
             pos: 0,
         })
@@ -555,6 +653,9 @@ impl<'a> HipQwen3Moe<'a> {
     /// # Errors
     /// [`HipError::Invalid`] for a token outside the vocabulary or a full context; [`HipError::Hip`] on a device fault.
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, HipError> {
+        if self.chunk.is_some() {
+            return self.step_rows(&[token], true);
+        }
         self.step(token, true)
     }
 
@@ -577,6 +678,12 @@ impl<'a> HipQwen3Moe<'a> {
                 "token {t} outside the vocabulary {}",
                 self.shape_vocab()
             )));
+        }
+        if self.chunk.is_some() {
+            for piece in tokens.chunks(self.chunk.as_ref().map_or(1, |c| c.cap)) {
+                self.step_rows(piece, false)?;
+            }
+            return Ok(());
         }
         for &t in tokens {
             self.step(t, false)?;
@@ -815,4 +922,290 @@ impl HipQwen3Moe<'_> {
     pub fn kv_shape(&self) -> (usize, usize) {
         (self.shape.kvdim / self.shape.hd, self.shape.hd)
     }
+}
+
+/// Buffers of the token-batched path: `cap` token rows of every activation.
+struct ChunkWork {
+    /// Token rows one launch carries (at most [`CHUNK_ROWS`], fewer when the attention scores would be large).
+    cap: usize,
+    tokens: Buffer,
+    x: Buffer,
+    cur: Buffer,
+    qraw: Buffer,
+    kraw: Buffer,
+    vraw: Buffer,
+    q: Buffer,
+    k: Buffer,
+    att: Buffer,
+    mixed: Buffer,
+    ffn: Buffer,
+    tmp: Buffer,
+    gate: Buffer,
+    up: Buffer,
+    logits: Buffer,
+    probs: Buffer,
+    ids: Buffer,
+    wts: Buffer,
+    scores: Buffer,
+    /// Q8_0 activations of the `e`-wide rows (the normed input of the router and the experts) and of the other widths
+    /// (attention output, expert activation).
+    q8a_d: Buffer,
+    q8a_s: Buffer,
+    q8b_d: Buffer,
+    q8b_s: Buffer,
+}
+
+impl ChunkWork {
+    fn new(hip: &Hip, w: &Shape) -> Result<Self, HipError> {
+        // the attention scores of a chunk: rows x heads x (context + rows) values; keep them under 128 MiB
+        let per_row = (w.context + CHUNK_ROWS) * w.n_head * 4;
+        let cap = ((128usize << 20) / per_row.max(1)).clamp(1, CHUNK_ROWS);
+        let f = |n: usize| f32_buffer(hip, n * cap);
+        Ok(Self {
+            cap,
+            tokens: hip.alloc(4 * cap)?,
+            x: f(w.e)?,
+            cur: f(w.e)?,
+            qraw: f(w.qdim)?,
+            kraw: f(w.kvdim)?,
+            vraw: f(w.kvdim)?,
+            q: f(w.qdim)?,
+            k: f(w.kvdim)?,
+            att: f(w.qdim)?,
+            mixed: f(w.e)?,
+            ffn: f(w.e)?,
+            tmp: f(w.e)?,
+            gate: f(w.ff)?,
+            up: f(w.ff)?,
+            logits: f(w.experts)?,
+            probs: f(w.experts)?,
+            ids: hip.alloc(w.used * 4 * cap)?,
+            wts: hip.alloc(w.used * 4 * cap)?,
+            scores: f_scores(hip, w, cap)?,
+            q8a_d: hip.alloc(w.e.div_ceil(32) * 2 * cap)?,
+            q8a_s: hip.alloc(w.e.div_ceil(32) * 32 * cap)?,
+            q8b_d: hip.alloc(w.q8_n.div_ceil(32) * 2 * cap)?,
+            q8b_s: hip.alloc(w.q8_n.div_ceil(32) * 32 * cap)?,
+        })
+    }
+}
+
+fn f_scores(hip: &Hip, w: &Shape, cap: usize) -> Result<Buffer, HipError> {
+    f32_buffer(hip, cap * w.n_head * (w.context + cap))
+}
+
+impl HipQwen3Moe<'_> {
+    /// The token-batched step: `tokens.len()` consecutive tokens (at most the chunk capacity) through the device layers
+    /// in one launch per kernel, the routed experts chosen on the device. Every output element is computed by the
+    /// single-token kernel's arithmetic, so the result equals `tokens.len()` calls of [`Self::forward`]. With
+    /// `want_logits` the logits of the **last** token are returned (empty otherwise); on a split model the CPU tail
+    /// then runs layer by layer for each token of the chunk, from the residual the device layers produced.
+    fn step_rows(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, HipError> {
+        let s = &self.shape;
+        let c = self
+            .chunk
+            .as_ref()
+            .ok_or_else(|| HipError::Unsupported("no token-batched path for this model".into()))?;
+        let n = tokens.len();
+        if n == 0 || n > c.cap {
+            return Err(HipError::Invalid(format!(
+                "{n} tokens outside the chunk capacity 1..={}",
+                c.cap
+            )));
+        }
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= s.vocab) {
+            return Err(HipError::Invalid(format!(
+                "token {t} outside the vocabulary {}",
+                s.vocab
+            )));
+        }
+        if self.pos + n > self.context {
+            return Err(HipError::Invalid(format!(
+                "context {} is full",
+                self.context
+            )));
+        }
+        let pos0 = self.pos;
+        let hip = &self.hip;
+        let hp = &self.cpu.hp;
+        // embeddings: a device gather for the supported kinds, else one host-dequantised row per token
+        if let Some(data) = self.embed_host {
+            let rb = Mat::row_bytes(self.tok_embd.kind, s.e);
+            let mut rows = vec![0f32; n * s.e];
+            for (i, &token) in tokens.iter().enumerate() {
+                let at = token as usize * rb;
+                dequantize_row(
+                    self.tok_embd.kind,
+                    data.get(at..at + rb).ok_or_else(|| {
+                        HipError::Invalid(format!("embedding row {token} outside the table"))
+                    })?,
+                    &mut rows[i * s.e..(i + 1) * s.e],
+                )
+                .map_err(|e| HipError::Invalid(format!("embedding row {token}: {e}")))?;
+            }
+            hip.upload_f32(&c.x, &rows)?;
+        } else {
+            let ids: Vec<u8> = tokens
+                .iter()
+                .flat_map(|&t| (t as i32).to_le_bytes())
+                .collect();
+            hip.upload(&c.tokens, &ids)?;
+            hip.embed(
+                self.tok_embd.kind,
+                &self.tok_embd.buf,
+                &c.tokens,
+                n,
+                &c.x,
+                s.e,
+            )?;
+        }
+        let (x, mixed) = (&c.x, &c.mixed);
+        // `x` and `mixed` swap roles every layer; keep them as locals
+        let (mut x, mut mixed) = (x, mixed);
+        let stride = pos0 + n;
+        for (il, layer) in self.layers.iter().enumerate() {
+            hip.rms_norm_rows(x, &layer.attn_norm, s.e, hp.eps, &c.cur, n)?;
+            hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            let q8a = Some((&c.q8a_d, &c.q8a_s));
+            layer.q.matvec_rows(hip, None, &c.cur, q8a, &c.qraw, n)?;
+            layer.k.matvec_rows(hip, None, &c.cur, q8a, &c.kraw, n)?;
+            layer.v.matvec_rows(hip, None, &c.cur, q8a, &c.vraw, n)?;
+            hip.qk_norm_rope_rows(
+                &c.qraw,
+                &layer.q_norm,
+                s.n_head,
+                s.hd,
+                s.hd,
+                hp.eps,
+                pos0,
+                self.theta_scale,
+                None,
+                &c.q,
+                n,
+            )?;
+            hip.qk_norm_rope_rows(
+                &c.kraw,
+                &layer.k_norm,
+                s.nkv,
+                s.hd,
+                s.hd,
+                hp.eps,
+                pos0,
+                self.theta_scale,
+                None,
+                &c.k,
+                n,
+            )?;
+            let kv = &self.kv[il];
+            hip.kv_append_rows(&c.k, &c.vraw, &kv.k, &kv.v, s.nkv, s.hd, pos0, n)?;
+            hip.attention_rows(
+                &c.q,
+                &kv.k,
+                &kv.v,
+                pos0 + 1,
+                s.n_head,
+                s.nkv,
+                s.hd,
+                &c.scores,
+                stride,
+                &c.att,
+                n,
+            )?;
+            hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * s.qdim)?;
+            layer
+                .o
+                .matvec_rows(hip, None, &c.att, Some((&c.q8b_d, &c.q8b_s)), mixed, n)?;
+            hip.add_inplace(mixed, x, n * s.e)?;
+            hip.rms_norm_rows(mixed, &layer.ffn_norm, s.e, hp.eps, &c.cur, n)?;
+            hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            let q8a = Some((&c.q8a_d, &c.q8a_s));
+            layer
+                .router
+                .matvec_rows(hip, None, &c.cur, q8a, &c.logits, n)?;
+            hip.router_rows(
+                &c.logits, s.experts, s.used, true, &c.probs, &c.ids, &c.wts, n,
+            )?;
+            hip.fill_zero(&c.ffn, n * s.e)?;
+            for slot in 0..s.used {
+                let route = Some((&c.ids, slot, s.used));
+                layer
+                    .gate
+                    .matvec_rows(hip, route, &c.cur, q8a, &c.gate, n)?;
+                layer.up.matvec_rows(hip, route, &c.cur, q8a, &c.up, n)?;
+                silu_mul_rows(hip, &c.gate, &c.up, s.ff, n)?;
+                hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * s.ff)?;
+                layer.down.matvec_rows(
+                    hip,
+                    route,
+                    &c.gate,
+                    Some((&c.q8b_d, &c.q8b_s)),
+                    &c.tmp,
+                    n,
+                )?;
+                hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.wts, slot, s.used, s.e, n)?;
+            }
+            hip.add_inplace(mixed, &c.ffn, n * s.e)?;
+            std::mem::swap(&mut x, &mut mixed);
+        }
+        if self.split < hp.n_layer {
+            // the CPU tail: each token's residual from the device layers, in order, through layers split..n and the head
+            let hidden_all = hip.download_f32(x, n * s.e)?;
+            let mut logits = Vec::new();
+            for t in 0..n {
+                let hidden = hidden_all[t * s.e..(t + 1) * s.e].to_vec();
+                let hidden = self
+                    .cpu
+                    .forward_layers(
+                        &mut self.cpu_state,
+                        hidden,
+                        self.split..hp.n_layer,
+                        (pos0 + t) as u32,
+                    )
+                    .map_err(model_error)?;
+                if want_logits && t + 1 == n {
+                    logits = self.cpu.head(&hidden).map_err(model_error)?;
+                }
+            }
+            self.pos += n;
+            return Ok(logits);
+        }
+        if !want_logits {
+            self.pos += n;
+            return Ok(Vec::new());
+        }
+        // whole model on the device: the head of the last row
+        let norm = self
+            .output_norm
+            .as_ref()
+            .ok_or_else(|| HipError::Invalid("the whole-model head has no output norm".into()))?;
+        let w = &self.work;
+        // the last row of `x` into the single-token work buffers
+        hip.copy_range(x, (n - 1) * s.e, &w.x, s.e)?;
+        hip.rms_norm(&w.x, norm, s.e, hp.eps, &w.cur)?;
+        hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
+        let q8 = Some((&w.q8d, &w.q8s));
+        let head = self.output.as_ref().unwrap_or(&self.tok_embd);
+        head.matvec(hip, None, &w.cur, q8, &w.logits)?;
+        let logits = hip.download_f32(&w.logits, s.vocab)?;
+        self.pos += n;
+        Ok(logits)
+    }
+}
+
+/// `silu(gate) * up` over `n` token rows of width `ff`. The vector `expf` covers full groups of eight within a row, so
+/// the rows go through one flat launch when the width is a multiple of eight and one launch per row otherwise.
+fn silu_mul_rows(
+    hip: &Hip,
+    gate: &Buffer,
+    up: &Buffer,
+    ff: usize,
+    n: usize,
+) -> Result<(), HipError> {
+    if ff.is_multiple_of(8) {
+        return hip.silu_mul(gate, up, ff * n);
+    }
+    for r in 0..n {
+        hip.silu_mul_at(gate, up, r * ff, ff)?;
+    }
+    Ok(())
 }

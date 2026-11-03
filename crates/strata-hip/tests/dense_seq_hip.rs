@@ -47,13 +47,17 @@ fn hip_or_skip(test: &str) -> Option<Hip> {
 
 const SEQ: [u32; 7] = [5, 17, 3, 90, 41, 8, 63];
 
-fn file(family: Family, seed: u64, tag: &str) -> (std::path::PathBuf, Cfg) {
+fn file(family: Family, seed: u64, tag: &str, weight: GgmlType) -> (std::path::PathBuf, Cfg) {
     let cfg = Cfg {
-        weight: GgmlType::Q8_0,
+        weight,
         n_layer: 3,
         ..Cfg::base(family, seed)
     };
-    let p = std::env::temp_dir().join(format!("strata-hip-seq-{tag}-{}.gguf", std::process::id()));
+    let p = std::env::temp_dir().join(format!(
+        "strata-hip-seq-{tag}-{}-{}.gguf",
+        weight.name(),
+        std::process::id()
+    ));
     std::fs::write(&p, fixture::write(&cfg)).expect("write fixture");
     (p, cfg)
 }
@@ -77,65 +81,68 @@ macro_rules! seq_tests {
             let Some(_) = hip_or_skip(stringify!($name)) else {
                 return;
             };
-            let (path, _cfg) = file($family, $seed, stringify!($name));
-            let set = GgufSet::open(&path).expect("open");
-            for split in [1usize, 3] {
-                let mut a = $load(Hip::open().unwrap(), &set, split);
-                let mut rows = Vec::new();
-                for &t in &SEQ {
-                    rows.push(a.forward(t).expect("forward"));
-                }
-                // rollback: back to 3 cells, feed the same tokens again -> the same rows, bit for bit
-                a.truncate_to(3).expect("truncate");
-                assert_eq!(a.position(), 3);
-                for (i, &t) in SEQ[3..].iter().enumerate() {
+            // Q8_0 (the exact path), Q2_K (the K-quant Q8_K path) and F32: every kind the token-batched launches serve
+            for weight in [GgmlType::Q8_0, GgmlType::Q2K, GgmlType::F32] {
+                let (path, _cfg) = file($family, $seed, stringify!($name), weight);
+                let set = GgufSet::open(&path).expect("open");
+                for split in [1usize, 3] {
+                    let mut a = $load(Hip::open().unwrap(), &set, split);
+                    let mut rows = Vec::new();
+                    for &t in &SEQ {
+                        rows.push(a.forward(t).expect("forward"));
+                    }
+                    // rollback: back to 3 cells, feed the same tokens again -> the same rows, bit for bit
+                    a.truncate_to(3).expect("truncate");
+                    assert_eq!(a.position(), 3);
+                    for (i, &t) in SEQ[3..].iter().enumerate() {
+                        assert_eq!(
+                            a.forward(t).unwrap(),
+                            rows[3 + i],
+                            "split {split}: rollback row {}",
+                            3 + i
+                        );
+                    }
+                    assert!(a.truncate_to(SEQ.len() + 1).is_err());
+                    // prefill: the prompt without logits, then the last token: the same row, bit for bit
+                    let mut p = $load(Hip::open().unwrap(), &set, split);
+                    p.prefill(&SEQ[..SEQ.len() - 1]).expect("prefill");
+                    assert_eq!(p.position(), SEQ.len() - 1);
                     assert_eq!(
-                        a.forward(t).unwrap(),
-                        rows[3 + i],
-                        "split {split}: rollback row {}",
-                        3 + i
+                        p.forward(SEQ[SEQ.len() - 1]).unwrap(),
+                        rows[SEQ.len() - 1],
+                        "split {split}: prefill"
                     );
+                    // a chunk past the context or with a bad token writes nothing
+                    assert!(p.prefill(&[1; 100]).is_err());
+                    assert!(p.prefill(&[100_000]).is_err());
+                    assert_eq!(p.position(), SEQ.len());
+                    // state round trip through slot bytes into a fresh model
+                    let mut b = $load(Hip::open().unwrap(), &set, split);
+                    for &t in &SEQ[..4] {
+                        b.forward(t).unwrap();
+                    }
+                    let state = b.slot_state().expect("state");
+                    let id = set.model_id().to_string();
+                    let bytes = $encode(&id, &SEQ[..4], &state, &rows[3]);
+                    let slot = Slot::decode(&bytes, &id).expect("decode");
+                    assert_eq!(slot.logits, rows[3]);
+                    let (nkv, hd) = b.kv_shape();
+                    let restored = slot.$shape(3, hd, nkv).expect("shape");
+                    let mut c = $load(Hip::open().unwrap(), &set, split);
+                    c.install_slot_state(restored).expect("install");
+                    assert_eq!(c.position(), 4);
+                    for (i, &t) in SEQ[4..].iter().enumerate() {
+                        assert_eq!(
+                            c.forward(t).unwrap(),
+                            rows[4 + i],
+                            "split {split}: restored row {}",
+                            4 + i
+                        );
+                    }
                 }
-                assert!(a.truncate_to(SEQ.len() + 1).is_err());
-                // prefill: the prompt without logits, then the last token: the same row, bit for bit
-                let mut p = $load(Hip::open().unwrap(), &set, split);
-                p.prefill(&SEQ[..SEQ.len() - 1]).expect("prefill");
-                assert_eq!(p.position(), SEQ.len() - 1);
-                assert_eq!(
-                    p.forward(SEQ[SEQ.len() - 1]).unwrap(),
-                    rows[SEQ.len() - 1],
-                    "split {split}: prefill"
-                );
-                // a chunk past the context or with a bad token writes nothing
-                assert!(p.prefill(&[1; 100]).is_err());
-                assert!(p.prefill(&[100_000]).is_err());
-                assert_eq!(p.position(), SEQ.len());
-                // state round trip through slot bytes into a fresh model
-                let mut b = $load(Hip::open().unwrap(), &set, split);
-                for &t in &SEQ[..4] {
-                    b.forward(t).unwrap();
-                }
-                let state = b.slot_state().expect("state");
-                let id = set.model_id().to_string();
-                let bytes = $encode(&id, &SEQ[..4], &state, &rows[3]);
-                let slot = Slot::decode(&bytes, &id).expect("decode");
-                assert_eq!(slot.logits, rows[3]);
-                let (nkv, hd) = b.kv_shape();
-                let restored = slot.$shape(3, hd, nkv).expect("shape");
-                let mut c = $load(Hip::open().unwrap(), &set, split);
-                c.install_slot_state(restored).expect("install");
-                assert_eq!(c.position(), 4);
-                for (i, &t) in SEQ[4..].iter().enumerate() {
-                    assert_eq!(
-                        c.forward(t).unwrap(),
-                        rows[4 + i],
-                        "split {split}: restored row {}",
-                        4 + i
-                    );
-                }
+                drop(set);
+                let _ = std::fs::remove_file(&path);
             }
-            drop(set);
-            let _ = std::fs::remove_file(&path);
         }
     };
 }
