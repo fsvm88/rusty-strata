@@ -15,6 +15,7 @@ use crate::blocks::{
     linear_token,
 };
 use crate::deltanet::LinearShape;
+use crate::layer_plan as lp;
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, NoTrace, Tracer, ensure_finite, experts, f32_tensor, key_f, key_u,
@@ -548,6 +549,35 @@ impl<'a> Qwen4Exp<'a> {
             rope_sections,
             rope_scaling,
         })
+    }
+
+    /// The per-layer structure as data (S17-R002, pass 6; see [`crate::layer_plan`]): sigmoid-gated delta net or gated
+    /// attention (sparse where the layer has indexer weights), hyper-connection residuals, a routed MoE with a shared
+    /// expert and its gate, and the PLE block where the layer has one.
+    #[must_use]
+    pub fn layer_plan(&self) -> lp::LayerPlan {
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| lp::LayerKind {
+                mixer: match &l.mixer {
+                    Mixer::Linear { .. } => lp::Mixer::Linear { silu_out: false },
+                    Mixer::Attn { index, .. } => lp::Mixer::Attention {
+                        gated: true,
+                        qk_norm: true,
+                        bias: false,
+                        sparse: index.is_some(),
+                    },
+                },
+                residual: lp::Residual::HyperConnection,
+                ffn: lp::Ffn {
+                    shared_expert: true,
+                    shared_gate: true,
+                },
+                ple: l.ple.is_some(),
+            })
+            .collect();
+        lp::LayerPlan { layers }
     }
 
     /// A fresh sequence state.
