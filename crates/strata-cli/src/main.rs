@@ -218,9 +218,14 @@ struct BenchArgs {
     /// KV cache precision: f32 (default), f16, int8, q4_0 or k8v4.
     #[arg(long)]
     kv: Option<String>,
-    /// Refused: the KV residency window is device-only (S07-R005); the CPU engine has none to time.
-    #[arg(long, value_name = "N", hide = true)]
+    /// KV residency window in cells (S07-R005): device engines only, so it needs --device gpu, hip or auto. The CPU
+    /// engine has no window and refuses it.
+    #[arg(long, value_name = "N")]
     kv_resident: Option<usize>,
+    /// Engine to time: cpu (default), gpu, hip or auto (the device engine when it can run the model, else the CPU
+    /// engine with the reason in the report), as `serve --device`. Needs a build with the matching feature.
+    #[arg(long, value_name = "cpu|gpu|hip|auto")]
+    device: Option<String>,
     /// Prompt-lookup draft length (0 = off; with --mtp the MTP draft length, default 3).
     #[arg(long)]
     lookup_draft: Option<usize>,
@@ -994,12 +999,22 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
     use strata_cli::bench::{Plan, Settings};
     use strata_engine::attention::KvFormat;
     use strata_server::cpu::{CpuEngine, parse_prefill};
+    use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe};
     use strata_server::engine::Engine;
     let json = wants_json(&a.output)?;
-    if a.kv_resident.is_some() {
+    let device = match a.device.as_deref() {
+        Some(t) => DeviceKind::parse(t).map_err(|e| CliError::Usage(format!("--device: {e}")))?,
+        None => DeviceKind::Cpu,
+    };
+    if a.kv_resident == Some(0) {
+        return Err(CliError::Usage(
+            "--kv-resident must be at least 1 cell".into(),
+        ));
+    }
+    if a.kv_resident.is_some() && device == DeviceKind::Cpu {
         return Err(CliError::Usage(
             "--kv-resident: the KV residency window is device-only (S07-R005); the CPU reference engine has none, \
-             so bench cannot time it"
+             so bench cannot time it on the CPU. Pass --device gpu, hip or auto"
                 .into(),
         ));
     }
@@ -1032,18 +1047,82 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
         0
     });
     let started = Instant::now();
-    let mut engine = CpuEngine::open_lazy(&a.model, "bench", ctx)?
-        .with_kv(kv)
-        .with_prefill(prefill)
-        .with_prompt_cache(0, 0, strata_server::prompt_cache::Schedule::default())
-        .with_speculation(draft_len);
-    if let Some(m) = &a.mtp {
-        engine = engine.with_mtp(m)?;
-    }
-    if let Some(v) = &a.mtp_draft_vocab {
-        engine = engine.with_mtp_draft_vocab(v)?;
-    }
-    Engine::load(&engine).map_err(|e| CliError::Engine(e.to_string()))?;
+    // the device engine first when one was asked for (S19-R068/R069, as `serve`); its load is part of load_s
+    let choice = if device == DeviceKind::Cpu {
+        None
+    } else {
+        let req = DeviceRequest {
+            kind: device,
+            path: &a.model,
+            name: "bench",
+            context: ctx,
+            vram_reserve_mib: DEFAULT_VRAM_RESERVE_MIB,
+            vram_budget_mib: None,
+            lookup_draft: draft_len,
+            mtp_path: a.mtp.as_deref(),
+            kv,
+            rope_scaling: false,
+            rope_args: Default::default(),
+            gumbel: false,
+            expert_cache_mib: None,
+            kv_resident: a.kv_resident,
+            mtp_draft_vocab: a.mtp_draft_vocab.as_deref(),
+            spec_adaptive: false,
+            mtp_tuning: Default::default(),
+            before_load: &[],
+        };
+        Some(
+            strata_server::device::choose(&req, Probe::Real)
+                .map_err(|r| CliError::Engine(format!("--device {}: {r}", device.name())))?,
+        )
+    };
+    let prefill_note = (a.prefill.is_some() || a.threads.is_some())
+        .then_some("--threads and --prefill apply to the CPU engine (and the CPU part of a split); a device engine runs its own prompt pass");
+    let (engine, engine_name, kv_resident, note): (
+        std::sync::Arc<dyn Engine>,
+        String,
+        Option<usize>,
+        Option<String>,
+    ) = match choice {
+        Some(Choice::Device { engine, summary }) => (
+            engine,
+            device.name().to_owned(),
+            a.kv_resident,
+            Some(
+                [
+                    Some(format!("device engine: {summary}")),
+                    prefill_note.map(str::to_owned),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("; "),
+            ),
+        ),
+        fallback => {
+            // the CPU engine: asked for, or `--device auto` fell back (its reason is reported, and no window ran)
+            let mut engine = CpuEngine::open_lazy(&a.model, "bench", ctx)?
+                .with_kv(kv)
+                .with_prefill(prefill)
+                .with_prompt_cache(0, 0, strata_server::prompt_cache::Schedule::default())
+                .with_speculation(draft_len);
+            if let Some(m) = &a.mtp {
+                engine = engine.with_mtp(m)?;
+            }
+            if let Some(v) = &a.mtp_draft_vocab {
+                engine = engine.with_mtp_draft_vocab(v)?;
+            }
+            Engine::load(&engine).map_err(|e| CliError::Engine(e.to_string()))?;
+            let note = match fallback {
+                Some(Choice::Cpu { reason: Some(r) }) => Some(format!(
+                    "--device {} used the CPU engine: {r}; the KV window was not applied",
+                    device.name()
+                )),
+                _ => None,
+            };
+            (std::sync::Arc::new(engine), "cpu".to_owned(), None, note)
+        }
+    };
     let settings = Settings {
         model: a.model.display().to_string(),
         threads: a.threads,
@@ -1051,8 +1130,11 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
         kv: kv_text,
         draft_len,
         load_s: started.elapsed().as_secs_f64(),
+        engine: engine_name,
+        kv_resident,
+        note,
     };
-    let report = strata_cli::bench::run(&engine, &plan, settings).map_err(CliError::Engine)?;
+    let report = strata_cli::bench::run(&*engine, &plan, settings).map_err(CliError::Engine)?;
     if json {
         println!("{}", report.to_json());
     } else {
