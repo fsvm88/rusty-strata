@@ -186,7 +186,8 @@ enum Cmd {
     },
     /// Time the reference CPU engine: prefill and decode tok/s, draft acceptance (spec S14-R019..R023).
     Bench(Box<BenchArgs>),
-    /// Measure thread and prefill settings on this machine and recommend one (spec S14-R024). Writes nothing.
+    /// Measure thread, prefill and device settings on this machine and recommend one (spec S14-R024). Writes nothing
+    /// unless --write and --config are given (then a timestamped backup of the config is kept).
     Tune(Box<TuneArgs>),
     /// Install a local release tarball (spec S14-R025); with no tarball, report status only.
     Update(Box<UpdateArgs>),
@@ -266,6 +267,20 @@ struct TuneArgs {
     /// Repetitions per candidate (default 2).
     #[arg(long, default_value_t = strata_cli::tune::DEFAULT_REPS)]
     reps: usize,
+    /// Engines to try, comma-separated: cpu (default), gpu, hip, auto. A device the build lacks is a usage error.
+    #[arg(long)]
+    device: Option<String>,
+    /// KV residency windows to try, comma-separated: off (the full cache, default) or a number of cells. A window is
+    /// only tried with a device other than cpu.
+    #[arg(long, value_name = "off|N,...")]
+    kv_resident: Option<String>,
+    /// Write the recommendation into --config (threads, prefill, device.kind, device.kv_resident). A timestamped backup
+    /// of the config is kept first. Without it nothing is written.
+    #[arg(long)]
+    write: bool,
+    /// The config file --write edits (it must exist and validate before the measuring starts).
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
     /// `human` (default) or `json`.
     #[arg(long, default_value = "human")]
     output: String,
@@ -1220,6 +1235,19 @@ fn tune_cmd(a: &TuneArgs) -> Result<(), CliError> {
     };
     let prefill = tune::parse_prefill_list(a.prefill.as_deref().unwrap_or("auto"))
         .map_err(CliError::Usage)?;
+    let devices = tune::parse_devices(
+        a.device.as_deref().unwrap_or("cpu"),
+        cfg!(feature = "gpu"),
+        cfg!(feature = "hip"),
+    )
+    .map_err(CliError::Usage)?;
+    let kv = tune::parse_kv_resident_list(a.kv_resident.as_deref().unwrap_or("off"))
+        .map_err(CliError::Usage)?;
+    if a.write && a.config.is_none() {
+        return Err(CliError::Usage(
+            "--write needs --config PATH: the config file to edit".into(),
+        ));
+    }
     strata_cli::bench::Plan {
         prompt_tokens: a.prompt_tokens,
         gen_tokens: a.gen_tokens,
@@ -1233,9 +1261,19 @@ fn tune_cmd(a: &TuneArgs) -> Result<(), CliError> {
             a.model.display()
         )));
     }
+    if let Some(config) = a.config.as_deref().filter(|_| a.write) {
+        // refuse a bad config before any measuring (S14-R024)
+        tune::check_config(config).map_err(CliError::Usage)?;
+    }
     let model = a.model.display().to_string();
     let exe = std::env::current_exe()?;
-    let cands = tune::candidates(&threads, &prefill);
+    let cands = tune::candidates(&threads, &prefill, &devices, &kv);
+    if cands.is_empty() {
+        return Err(CliError::Usage(
+            "--kv-resident needs a device other than cpu: pass --device gpu, hip or auto with it"
+                .into(),
+        ));
+    }
     let mut run_one = |c: &Candidate| -> Result<String, String> {
         let out = Command::new(&exe)
             .args(tune::bench_args(
@@ -1260,15 +1298,29 @@ fn tune_cmd(a: &TuneArgs) -> Result<(), CliError> {
     };
     let outcomes = tune::sweep(&cands, &mut run_one);
     if tune::best(&outcomes).is_none() {
-        eprint!("{}", tune::render_human(&model, &outcomes));
+        eprint!("{}", tune::render_human(&model, &outcomes, None));
         return Err(CliError::Engine(
             "no candidate produced a decode rate (the table above says why)".into(),
         ));
     }
+    let written = match (a.write, a.config.as_deref(), tune::best(&outcomes)) {
+        (true, Some(config), Some(rec)) => Some(
+            tune::write_config(
+                config,
+                &tune::config_edits(&rec.candidate),
+                std::time::SystemTime::now(),
+            )
+            .map_err(CliError::Engine)?,
+        ),
+        _ => None,
+    };
     if json {
-        println!("{}", tune::to_json(&model, &outcomes));
+        println!("{}", tune::to_json(&model, &outcomes, written.as_ref()));
     } else {
-        print!("{}", tune::render_human(&model, &outcomes));
+        print!(
+            "{}",
+            tune::render_human(&model, &outcomes, written.as_ref())
+        );
     }
     Ok(())
 }

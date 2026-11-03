@@ -1,9 +1,14 @@
-//! `strata tune` (spec S14-R024): measures a few thread and prefill settings on this machine and recommends the one with
-//! the best decode rate. Each candidate is a child `strata bench` process, because the thread pool is process-global.
+//! `strata tune` (spec S14-R024): measures thread, prefill and (optionally) device settings on this machine and recommends
+//! the one with the best decode rate. Each candidate is a child `strata bench` process, because the thread pool is
+//! process-global. `--write` (S14-R024) puts the recommendation into a config file, after a timestamped backup.
 
 use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+use toml_edit::{DocumentMut, Item, Table, value};
 
 /// Default prompt length for each candidate (S14-R024).
 pub const DEFAULT_PROMPT_TOKENS: usize = 256;
@@ -19,6 +24,10 @@ pub struct Candidate {
     pub threads: usize,
     /// `--prefill` as the user wrote it (`auto` or a number).
     pub prefill: String,
+    /// `--device`: `cpu`, `gpu`, `hip` or `auto` (S14-R024).
+    pub device: String,
+    /// `--kv-resident` in cells, or `None` for the full cache. Only ever set with a device other than `cpu`.
+    pub kv_resident: Option<usize>,
 }
 
 /// The default thread counts: 1, half the logical CPUs and all of them, sorted and without repeats (S14-R024).
@@ -76,18 +85,106 @@ pub fn parse_prefill_list(text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Every combination of `threads` and `prefill`, threads outer (S14-R024).
+/// Parses `--device cpu,gpu`: each name is a `--device` kind, and each must be one this build can run (S14-R024).
+/// `gpu_built` and `hip_built` say whether the build has the `gpu` and `hip` features.
+///
+/// # Errors
+/// An unknown name, or a device kind this build does not have, as a sentence naming the feature to build with.
+pub fn parse_devices(text: &str, gpu_built: bool, hip_built: bool) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let name = part.to_ascii_lowercase();
+        strata_server::device::DeviceKind::parse(&name).map_err(|e| format!("--device: {e}"))?;
+        device_built(&name, gpu_built, hip_built)?;
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    if out.is_empty() {
+        return Err("--device: give at least one of cpu, gpu, hip, auto".into());
+    }
+    Ok(out)
+}
+
+/// Whether this build can run the device kind (S14-R024): `cpu` always, `gpu` with the `gpu` feature, `hip` with the
+/// `hip` feature, `auto` with either.
+///
+/// # Errors
+/// A sentence naming the feature to build with.
+pub fn device_built(kind: &str, gpu_built: bool, hip_built: bool) -> Result<(), String> {
+    let ok = match kind {
+        "gpu" => gpu_built,
+        "hip" => hip_built,
+        "auto" => gpu_built || hip_built,
+        _ => true,
+    };
+    if ok {
+        return Ok(());
+    }
+    Err(match kind {
+        "gpu" => "--device gpu: this build has no gpu feature (build the CLI with --features gpu)".into(),
+        "hip" => "--device hip: this build has no hip feature (build the CLI with --features hip)".into(),
+        _ => "--device auto: this build has neither the gpu nor the hip feature, so auto could only be the CPU engine"
+            .into(),
+    })
+}
+
+/// Parses `--kv-resident off,512`: `off` (the full cache) or a window of at least one cell.
+///
+/// # Errors
+/// A sentence naming the bad value.
+pub fn parse_kv_resident_list(text: &str) -> Result<Vec<Option<usize>>, String> {
+    let mut out: Vec<Option<usize>> = Vec::new();
+    for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let v = if part.eq_ignore_ascii_case("off") {
+            None
+        } else {
+            let n: usize = part
+                .parse()
+                .map_err(|_| format!("--kv-resident: {part:?} is not off or a number of cells"))?;
+            if n == 0 {
+                return Err("--kv-resident: a window must be at least 1 cell (or off)".into());
+            }
+            Some(n)
+        };
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    if out.is_empty() {
+        return Err("--kv-resident: give off or a number of cells".into());
+    }
+    Ok(out)
+}
+
+/// Every combination of `threads`, `prefill`, `devices` and `kv`, in that order (S14-R024). A window is only paired
+/// with a device other than `cpu` (the CPU engine has no window), so those pairs are not made.
 #[must_use]
-pub fn candidates(threads: &[usize], prefill: &[String]) -> Vec<Candidate> {
-    threads
-        .iter()
-        .flat_map(|&t| {
-            prefill.iter().map(move |p| Candidate {
-                threads: t,
-                prefill: p.clone(),
-            })
-        })
-        .collect()
+pub fn candidates(
+    threads: &[usize],
+    prefill: &[String],
+    devices: &[String],
+    kv: &[Option<usize>],
+) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    for &t in threads {
+        for p in prefill {
+            for d in devices {
+                for &k in kv {
+                    if k.is_some() && d == "cpu" {
+                        continue;
+                    }
+                    out.push(Candidate {
+                        threads: t,
+                        prefill: p.clone(),
+                        device: d.clone(),
+                        kv_resident: k,
+                    });
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The `strata bench` arguments that measure one candidate, as JSON output.
@@ -99,7 +196,7 @@ pub fn bench_args(
     gen_tokens: usize,
     reps: usize,
 ) -> Vec<String> {
-    vec![
+    let mut args: Vec<String> = vec![
         "bench".into(),
         "--model".into(),
         model.into(),
@@ -107,6 +204,14 @@ pub fn bench_args(
         c.threads.to_string(),
         "--prefill".into(),
         c.prefill.clone(),
+        "--device".into(),
+        c.device.clone(),
+    ];
+    if let Some(n) = c.kv_resident {
+        args.push("--kv-resident".into());
+        args.push(n.to_string());
+    }
+    args.extend([
         "--prompt-tokens".into(),
         prompt_tokens.to_string(),
         "--gen".into(),
@@ -115,7 +220,8 @@ pub fn bench_args(
         reps.to_string(),
         "--output".into(),
         "json".into(),
-    ]
+    ]);
+    args
 }
 
 /// What one candidate measured (or why it did not).
@@ -201,9 +307,177 @@ pub fn best(outcomes: &[Outcome]) -> Option<&Outcome> {
     best
 }
 
-/// The JSON object of the command (S14-R024).
+/// One config edit `--write` makes (S14-R024). The keys are the strata-config field names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Edit {
+    /// A whole number.
+    Int(&'static str, i64),
+    /// A string.
+    Str(&'static str, String),
+    /// Remove the key (the setting goes back to its default).
+    Unset(&'static str),
+}
+
+impl Edit {
+    fn key(&self) -> &'static str {
+        match self {
+            Self::Int(k, _) | Self::Str(k, _) | Self::Unset(k) => k,
+        }
+    }
+}
+
+/// The edits that put a candidate's settings into the config: `model.threads`, `model.prefill`, `device.kind` and
+/// `device.kv_resident` (removed for the full cache).
 #[must_use]
-pub fn to_json(model: &str, outcomes: &[Outcome]) -> Value {
+pub fn config_edits(c: &Candidate) -> Vec<Edit> {
+    vec![
+        Edit::Int("model.threads", c.threads as i64),
+        // a number is written bare; the word auto is quoted (the field table takes either, S14-R024)
+        match c.prefill.parse::<i64>() {
+            Ok(n) => Edit::Int("model.prefill", n),
+            Err(_) => Edit::Str("model.prefill", "auto".into()),
+        },
+        Edit::Str("device.kind", c.device.clone()),
+        match c.kv_resident {
+            Some(n) => Edit::Int("device.kv_resident", n as i64),
+            None => Edit::Unset("device.kv_resident"),
+        },
+    ]
+}
+
+/// What `--write` did (S14-R024).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    /// The config file.
+    pub config: PathBuf,
+    /// The timestamped copy of the config as it was before the write (`None` when nothing had to change).
+    pub backup: Option<PathBuf>,
+    /// Whether the file changed (false when it already held these values).
+    pub changed: bool,
+}
+
+/// Checks that the config file exists and parses and validates (S14-R024), before any measuring starts.
+///
+/// # Errors
+/// The file cannot be read, or the config does not validate; the sentence names the file.
+pub fn check_config(path: &Path) -> Result<(), String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("--config {}: {e}", path.display()))?;
+    strata_config::Config::from_toml(&text)
+        .map(|_| ())
+        .map_err(|e| format!("--config {}: {e}", path.display()))
+}
+
+/// `YYYYMMDD-HHMMSS` in UTC, for backup names (S14-R024).
+#[must_use]
+pub fn utc_stamp(now: SystemTime) -> String {
+    let secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// The civil date of a day count since 1970-01-01 (H. Hinnant's algorithm).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097); // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d)
+}
+
+/// The first backup name that is free: `<config>.bak-<stamp>`, then `.1`, `.2`, ... when that name is taken.
+fn backup_path(config: &Path, stamp: &str) -> PathBuf {
+    let base = format!("{}.bak-{stamp}", config.display());
+    let mut candidate = PathBuf::from(&base);
+    let mut n = 1;
+    while candidate.exists() {
+        candidate = PathBuf::from(format!("{base}.{n}"));
+        n += 1;
+    }
+    candidate
+}
+
+/// Returns the table `name` of `doc`, created when missing.
+fn table_mut<'a>(doc: &'a mut DocumentMut, name: &str) -> Result<&'a mut Table, String> {
+    doc.entry(name)
+        .or_insert(Item::Table(Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| format!("[{name}] is not a plain table in this config; set it by hand"))
+}
+
+/// Applies `edits` to the config at `path` (S14-R024). The edited text is validated with the config parser before
+/// anything is written. A changed file is first copied to `<path>.bak-<UTC stamp>` (the stamp is `now`), then
+/// replaced through a temporary file and a rename, keeping its permissions. Comments and the other keys are kept.
+///
+/// # Errors
+/// A file that cannot be read or parsed, a table that is not a plain table, a value the config parser refuses (nothing
+/// is written then), or a filesystem error; each names the path.
+pub fn write_config(path: &Path, edits: &[Edit], now: SystemTime) -> Result<Written, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    for edit in edits {
+        let key = edit.key();
+        let (table, name) = key.split_once('.').unwrap_or(("", key));
+        let t = table_mut(&mut doc, table)?;
+        match edit {
+            Edit::Int(_, n) => {
+                t.insert(name, value(*n));
+            }
+            Edit::Str(_, s) => {
+                t.insert(name, value(s.as_str()));
+            }
+            Edit::Unset(_) => {
+                t.remove(name);
+            }
+        }
+    }
+    let new = doc.to_string();
+    strata_config::Config::from_toml(&new).map_err(|e| {
+        format!(
+            "{}: the edited config does not validate ({e}); nothing was written",
+            path.display()
+        )
+    })?;
+    if new == text {
+        return Ok(Written {
+            config: path.to_path_buf(),
+            backup: None,
+            changed: false,
+        });
+    }
+    let backup = backup_path(path, &utc_stamp(now));
+    fs::copy(path, &backup).map_err(|e| format!("cannot back up to {}: {e}", backup.display()))?;
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(".tune-tmp");
+    let tmp = PathBuf::from(tmp_name);
+    fs::write(&tmp, &new).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    let mode = fs::metadata(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .permissions();
+    fs::set_permissions(&tmp, mode).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+    Ok(Written {
+        config: path.to_path_buf(),
+        backup: Some(backup),
+        changed: true,
+    })
+}
+
+/// The JSON object of the command (S14-R024). `written` is the `--write` result, or `None` when nothing was asked.
+#[must_use]
+pub fn to_json(model: &str, outcomes: &[Outcome], written: Option<&Written>) -> Value {
     let rec = best(outcomes);
     json!({
         "ok": rec.is_some(),
@@ -211,6 +485,8 @@ pub fn to_json(model: &str, outcomes: &[Outcome]) -> Value {
         "candidates": outcomes.iter().map(|o| json!({
             "threads": o.candidate.threads,
             "prefill": o.candidate.prefill,
+            "device": o.candidate.device,
+            "kv_resident": o.candidate.kv_resident,
             "decode_tok_s": o.decode_tok_s,
             "prefill_tok_s": o.prefill_tok_s,
             "error": o.error,
@@ -218,49 +494,91 @@ pub fn to_json(model: &str, outcomes: &[Outcome]) -> Value {
         "recommended": rec.map(|o| json!({
             "threads": o.candidate.threads,
             "prefill": o.candidate.prefill,
+            "device": o.candidate.device,
+            "kv_resident": o.candidate.kv_resident,
             "decode_tok_s": o.decode_tok_s,
         })),
-        "written": false,
+        "written": written.is_some_and(|w| w.changed),
+        "config": written.map(|w| w.config.display().to_string()),
+        "backup": written.and_then(|w| w.backup.as_ref()).map(|p| p.display().to_string()),
     })
 }
 
-/// The human table and the recommendation (S14-R024). Nothing is written to any config file.
+/// The human table and the recommendation (S14-R024). Without `written`, nothing is written to any config file.
 #[must_use]
-pub fn render_human(model: &str, outcomes: &[Outcome]) -> String {
+pub fn render_human(model: &str, outcomes: &[Outcome], written: Option<&Written>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "strata tune: {model}");
-    let _ = writeln!(out, "threads  prefill   decode tok/s  prefill tok/s  note");
+    let _ = writeln!(
+        out,
+        "threads  prefill   device  window     decode tok/s  prefill tok/s  note"
+    );
     for o in outcomes {
         let fmt = |v: Option<f64>| v.map_or("-".to_owned(), |x| format!("{x:.2}"));
         let note = o.error.as_deref().unwrap_or("");
+        let window = o
+            .candidate
+            .kv_resident
+            .map_or("full".to_owned(), |n| n.to_string());
         let _ = writeln!(
             out,
-            "{:<8} {:<9} {:>12}  {:>13}  {note}",
+            "{:<8} {:<9} {:<7} {:<10} {:>12}  {:>13}  {note}",
             o.candidate.threads,
             o.candidate.prefill,
+            o.candidate.device,
+            window,
             fmt(o.decode_tok_s),
             fmt(o.prefill_tok_s),
         );
     }
     match best(outcomes) {
         Some(o) => {
+            let c = &o.candidate;
+            let window = c
+                .kv_resident
+                .map_or(String::new(), |n| format!(" --kv-resident {n}"));
             let _ = writeln!(
                 out,
-                "recommended: --threads {} --prefill {}",
-                o.candidate.threads, o.candidate.prefill
+                "recommended: --threads {} --prefill {} --device {}{window}",
+                c.threads, c.prefill, c.device
             );
-            let _ = writeln!(out, "config:      model.threads = {}", o.candidate.threads);
+            let _ = writeln!(out, "config:      model.threads = {}", c.threads);
             // the field table takes a whole number or the quoted word "auto" (strata_config::fields)
-            let prefill = if o.candidate.prefill == "auto" {
+            let prefill = if c.prefill == "auto" {
                 "\"auto\"".to_owned()
             } else {
-                o.candidate.prefill.clone()
+                c.prefill.clone()
             };
             let _ = writeln!(out, "             model.prefill = {prefill}");
-            let _ = writeln!(
-                out,
-                "nothing was written; put these lines in your config yourself"
-            );
+            let _ = writeln!(out, "             device.kind = \"{}\"", c.device);
+            if let Some(n) = c.kv_resident {
+                let _ = writeln!(out, "             device.kv_resident = {n}");
+            }
+            match written {
+                Some(w) if w.changed => {
+                    let _ = writeln!(
+                        out,
+                        "written: {} (the previous file is kept as {})",
+                        w.config.display(),
+                        w.backup
+                            .as_ref()
+                            .map_or("(none)".into(), |b| b.display().to_string())
+                    );
+                }
+                Some(w) => {
+                    let _ = writeln!(
+                        out,
+                        "not written: {} already holds these values",
+                        w.config.display()
+                    );
+                }
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "nothing was written; put these lines in your config yourself (or pass --write --config PATH)"
+                    );
+                }
+            }
         }
         None => {
             let _ = writeln!(
