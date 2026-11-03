@@ -31,7 +31,7 @@ pub static REGISTRY: &[EnvVar] = &[
     EnvVar {
         name: "STRATA_LOG",
         default: "info",
-        doc: "Log filter for `strata serve` (tracing syntax: `warn`, `debug`, `strata::request=debug,info`). Logs go to stderr; requests log ids, sizes and timings, never prompts or keys.",
+        doc: "Log filter for `strata serve` (tracing syntax: `warn`, `debug`, `strata::request=debug,info`); overrides the config's `log.level`. Logs go to stderr (`log.format` text or json) and, with `log.file`, to a daily-rotated JSON-lines file; requests log ids, sizes and timings, never prompts or keys.",
     },
     EnvVar {
         name: "STRATA_SPEC_GUMBEL",

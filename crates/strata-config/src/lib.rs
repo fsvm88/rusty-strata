@@ -363,6 +363,18 @@ pub struct LifecycleCfg {
     pub before_load: Vec<String>,
 }
 
+/// `[log]` (spec S23-R001..R003): the process log, shared by `strata serve` and `strata launch`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogCfg {
+    /// Filter in `tracing` syntax (`warn`, `strata::request=debug,info`); unset = `info`. `STRATA_LOG` overrides it.
+    pub level: Option<String>,
+    /// Stderr format: `text` (default) or `json`.
+    pub format: Option<String>,
+    /// Log file (JSON lines, daily rotation, the date is appended to the file name); unset or empty = no file.
+    pub file: Option<String>,
+}
+
 /// The whole configuration.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -394,6 +406,9 @@ pub struct Config {
     /// `[mtp]` (S16-R007).
     #[serde(default)]
     pub mtp: MtpCfg,
+    /// `[log]` (spec S23-R001).
+    #[serde(default)]
+    pub log: LogCfg,
 }
 
 impl Config {

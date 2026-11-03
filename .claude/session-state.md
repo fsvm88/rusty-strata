@@ -789,3 +789,6 @@ Status values: todo / in progress / done / blocked (needs a user decision).
 - Later: IQ4/Q2_0 exact, --kv formats and rope scaling bit-identical to the CPU, KV window measured, dot4/tiled K-quant kernels, recurrent batched prefill (qwen35moe always, qwen4exp whole-on-device+dense). Fifth pass: packed KV, exact exp/router, PLE bug, repeated timings, real MTP. Left (ADR addendum): real-file qwen4exp batched prefill (cannot fit), expert-bucketed kernels, Q6_K speed.
 - Gate: `scripts/ci.sh` passed (exit 0) before the batched/offload/window work; re-run it before the next push.
 - Test budget: the user allows up to 14 GB of VRAM on this card.
+
+## logging plan step 1 (of 5) done
+- `strata_server::logging` (init/build/LogConfig/LogGuard), `[log]` config (level/format/file), JSON stderr + daily-rotated JSON-lines file via tracing-appender, spec `ai-docs/specs/S23-logging.md` (R001..R005). CLI `serve`/`launch` init from the loaded config. Notes for the step-5 ADR: alternative flexi_logger rejected (we already use tracing); file naming is `<file>.<date>`; no retention/size rotation.

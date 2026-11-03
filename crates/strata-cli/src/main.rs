@@ -798,17 +798,6 @@ fn main() -> ExitCode {
     }
 }
 
-/// Request and lifecycle logs on stderr, filtered by `STRATA_LOG` (spec S15-R006).
-fn init_logging() {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("STRATA_LOG")
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    // a second call (tests) or a bad environment must not stop the server
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .try_init();
-}
-
 /// True when the command line asks for `--output json` (errors then are `{"ok": false, "error": ...}`).
 fn json_errors_requested(args: impl Iterator<Item = String>) -> bool {
     let args: Vec<String> = args.collect();
@@ -1714,7 +1703,6 @@ fn serve(
         eprintln!("{line}");
     }
 
-    init_logging();
     let mut file = config.map(strata_config::ConfigFile::open).transpose()?;
     for w in file.iter().flat_map(strata_config::ConfigFile::warnings) {
         eprintln!("warning: {w}");
@@ -1735,6 +1723,10 @@ fn serve(
         file = None; // an edit through the settings page would otherwise save the overrides
         Some(&overridden)
     };
+    // the process log (spec S23): from the config's [log], STRATA_LOG over its level; held until `serve` returns
+    let _log = strata_server::logging::init(&strata_server::logging::LogConfig::from_config(
+        &cfg.cloned().unwrap_or_default(),
+    ));
     // the rope scaling: the flags over the config over the model file over the defaults (spec S20). Validated
     // here so a bad knob dies at startup rather than inside the first rotation.
     let rope_args = rope.args(cfg)?;

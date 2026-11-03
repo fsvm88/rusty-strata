@@ -1016,3 +1016,32 @@ fn mcp_config_file_merges_over_the_toml_and_is_validated() {
     let e = c.mcp.resolved(Some(&missing)).unwrap_err().to_string();
     assert!(e.contains(&missing.display().to_string()), "{e}");
 }
+
+// covers S23-R001
+#[test]
+fn log_section_parses_and_defaults_to_unset() {
+    let c = Config::from_toml(
+        "[log]\nlevel = \"strata::request=debug,info\"\nformat = \"json\"\nfile = \"/tmp/s.log\"\n",
+    )
+    .unwrap();
+    assert_eq!(c.log.level.as_deref(), Some("strata::request=debug,info"));
+    assert_eq!(c.log.format.as_deref(), Some("json"));
+    assert_eq!(c.log.file.as_deref(), Some("/tmp/s.log"));
+    let d = Config::from_toml("").unwrap();
+    assert!(d.log.level.is_none() && d.log.format.is_none() && d.log.file.is_none());
+}
+
+// covers S23-R002
+#[test]
+fn log_keys_are_validated() {
+    for (text, key) in [
+        ("[log]\nformat = \"yaml\"\n", "log.format"),
+        ("[log]\nlevel = 3\n", "log.level"),
+        ("[log]\nfile = true\n", "log.file"),
+    ] {
+        let err = Config::from_toml(text).unwrap_err().to_string();
+        assert!(err.contains(key), "{text}: {err}");
+    }
+    assert!(Config::from_toml("[log]\nfile = \"\"\n").is_ok());
+    assert!(Config::from_toml("[log]\nbogus = 1\n").is_err());
+}

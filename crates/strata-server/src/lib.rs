@@ -11,6 +11,7 @@ pub mod hardware;
 #[cfg(feature = "hip")]
 pub mod hip;
 pub mod hook;
+pub mod logging;
 pub mod mcp;
 pub mod metrics;
 pub mod openai;
