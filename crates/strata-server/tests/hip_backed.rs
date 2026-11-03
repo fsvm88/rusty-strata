@@ -586,3 +586,31 @@ fn offloaded_experts_give_the_same_text_on_every_architecture() {
         assert!(!a.is_empty());
     }
 }
+
+// covers S08-R016
+#[test]
+fn resizing_the_expert_cache_moves_experts_without_changing_the_text() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), Family::Qwen3Moe, 71);
+    let req = request(vec![5, 17, 3, 90], 6);
+    let engine = HipEngine::open(&path, "hip", 64).unwrap();
+    let (before, _) = gen_stats(&engine, &req);
+    // a reserve larger than the card leaves no room for experts: all of them go to host memory
+    let out = engine.resize_expert_cache(1 << 20).expect("resize");
+    assert_eq!(out["expert_cache_mib"], 0);
+    assert!(
+        engine.describe().contains("of experts in host memory")
+            || out["expert_cache_full_mib"] == 0
+    );
+    let (after, _) = gen_stats(&engine, &req);
+    assert_eq!(before, after);
+    // a small reserve brings them back
+    let out = engine.resize_expert_cache(0).expect("resize");
+    assert!(out["status"] == "ok");
+    let (again, _) = gen_stats(&engine, &req);
+    assert_eq!(before, again);
+}

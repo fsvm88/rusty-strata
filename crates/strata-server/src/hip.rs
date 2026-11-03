@@ -391,7 +391,7 @@ pub struct HipEngine {
     context: usize,
     reserve_bytes: u64,
     cap_bytes: Option<u64>,
-    expert_vram: Option<u64>,
+    expert_vram: Mutex<Option<u64>>,
     stop: Vec<u32>,
     options: HipOptions,
     /// The mapped `--mtp` file, opened on first use and kept for the engine's life.
@@ -498,7 +498,7 @@ impl HipEngine {
             context,
             reserve_bytes,
             cap_bytes,
-            expert_vram,
+            expert_vram: Mutex::new(expert_vram),
             stop: special.eog,
             options: HipOptions::default(),
             mtp_set: Mutex::new(None),
@@ -599,6 +599,45 @@ impl Engine for HipEngine {
         self.model.lock().expect("model mutex").is_some()
     }
 
+    /// `POST /v1/vram` (S08-R016): leave `reserve_mib` free on the card by moving routed experts between video memory and
+    /// pinned host memory. The model is reloaded with the new expert budget (every layer on the device); the budget is
+    /// the free memory with the model unloaded, minus the reserve, the non-expert weights and a 128 MiB allowance for
+    /// the KV cache and scratch. An unloaded engine keeps the new budget for its next load.
+    fn resize_expert_cache(&self, reserve_mib: u64) -> Result<serde_json::Value, String> {
+        let _ = self.unload();
+        let hip = Hip::open().map_err(|e| format!("VRAM: {e}"))?;
+        let free = hip.info().free_bytes as u64;
+        drop(hip);
+        let set = GgufSet::open(&self.file).map_err(|e| format!("VRAM: {e}"))?;
+        let (mut non_expert, mut expert) = (0u64, 0u64);
+        for name in set.tensor_names() {
+            let bytes = set.tensor_data(name).map_or(0, |d| d.len() as u64);
+            if name.contains("_exps.") {
+                expert += bytes;
+            } else {
+                non_expert += bytes;
+            }
+        }
+        let budget = free
+            .saturating_sub(reserve_mib << 20)
+            .saturating_sub(non_expert)
+            .saturating_sub(128 << 20)
+            .min(expert);
+        *self
+            .expert_vram
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(budget);
+        self.load().map_err(|e| format!("VRAM: {e}"))?;
+        let hip = Hip::open().map_err(|e| format!("VRAM: {e}"))?;
+        Ok(serde_json::json!({
+            "status": "ok",
+            "reserve_mib": reserve_mib,
+            "expert_cache_mib": budget >> 20,
+            "expert_cache_full_mib": expert >> 20,
+            "vram_free_mib": hip.info().free_bytes >> 20,
+        }))
+    }
+
     fn load(&self) -> Result<(), EngineError> {
         if self.is_loaded() {
             return Ok(());
@@ -608,7 +647,10 @@ impl Engine for HipEngine {
             self.context,
             self.reserve_bytes,
             self.cap_bytes,
-            self.expert_vram,
+            *self
+                .expert_vram
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
         )
         .map_err(|e| EngineError::Failed(e.to_string()))?;
         *self.model.lock().expect("model mutex") = Some(Arc::new(loaded));
