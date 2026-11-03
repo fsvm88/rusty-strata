@@ -12,6 +12,8 @@
 
 mod ffi;
 
+mod batch;
+pub use batch::{RowSel, RowsAct};
 pub(crate) mod dense_seq;
 pub mod model35;
 pub mod model4;

@@ -6,6 +6,8 @@
 
 use std::os::raw::{c_char, c_int, c_void};
 
+use crate::RowSel;
+
 /// A HIP stream handle (`hipStream_t`).
 pub(crate) type HipStream = *mut c_void;
 
@@ -283,6 +285,125 @@ unsafe extern "C" {
         probs: *mut f32,
         ids: *mut i32,
         wts: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_matvec_q8k_rows(
+        ty: c_int,
+        w: *const u8,
+        xd: *const f32,
+        xq: *const i8,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        sel: *const RowSel,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_matvec_q8_0_rows(
+        w: *const u8,
+        xd: *const u16,
+        xq: *const i8,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        sel: *const RowSel,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_matvec_f32_rows(
+        w: *const f32,
+        x: *const f32,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        sel: *const RowSel,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_matvec_f16_rows(
+        w: *const u16,
+        x: *const f32,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        sel: *const RowSel,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_matvec_bf16_rows(
+        w: *const u16,
+        x: *const f32,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        sel: *const RowSel,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_attention_rows(
+        q: *const f32,
+        kc: *const f32,
+        vc: *const f32,
+        gate: *const f32,
+        cells: *const c_int,
+        n_pos0: c_int,
+        n_head: c_int,
+        nkv: c_int,
+        hd: c_int,
+        scores: *mut f32,
+        score_stride: c_int,
+        out: *mut f32,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_rms_norm_rows(
+        x: *const f32,
+        w: *const f32,
+        n: c_int,
+        eps: f32,
+        out: *mut f32,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_qk_norm_rope_rows(
+        x: *const f32,
+        gain: *const f32,
+        n_head: c_int,
+        hd: c_int,
+        n_rot: c_int,
+        eps: f32,
+        pos0: c_int,
+        theta_scale: f32,
+        sections: *const c_int,
+        out: *mut f32,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_kv_append_rows(
+        k: *const f32,
+        v: *const f32,
+        kc: *mut f32,
+        vc: *mut f32,
+        nkv: c_int,
+        hd: c_int,
+        pos0: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_router_rows(
+        logits: *const f32,
+        n: c_int,
+        k: c_int,
+        norm: c_int,
+        probs: *mut f32,
+        ids: *mut i32,
+        wts: *mut f32,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_axpy_weight_dev(
+        out: *mut f32,
+        tmp: *const f32,
+        wts: *const f32,
+        slot: c_int,
+        wts_stride: c_int,
+        n: c_int,
+        rows: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_silu_mul(

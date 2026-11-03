@@ -1,0 +1,433 @@
+//! Token-batched, expert-indexed launches equal the single-token launches bit for bit (ADR 0019 addendum): a matvec of
+//! `rows` tokens whose experts are chosen on the device, the row-batched norm, rope, KV append, attention, router and
+//! weighted accumulation.
+#![allow(missing_docs, dead_code)]
+
+pub struct Rng(u64);
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    pub fn byte(&mut self) -> u8 {
+        (self.next_u64() >> 56) as u8
+    }
+    pub fn unit(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+}
+
+pub fn kquant_rows(
+    rng: &mut Rng,
+    kind: strata_gpu::WeightKind,
+    rows: usize,
+    cols: usize,
+    scale: f32,
+) -> Vec<u8> {
+    use strata_gpu::WeightKind;
+    let bb = kind.block_bytes();
+    let scale_at: &[usize] = match kind {
+        WeightKind::F32 => &[],
+        WeightKind::Q8_0
+        | WeightKind::Q2_0
+        | WeightKind::Iq4Nl
+        | WeightKind::Iq2S
+        | WeightKind::Iq2Xxs
+        | WeightKind::Iq3Xxs
+        | WeightKind::Iq3S
+        | WeightKind::Iq4Xs => &[0],
+        WeightKind::Iq1M => &[],
+        WeightKind::Q4K | WeightKind::Q5K => &[0, 2],
+        WeightKind::Q6K => &[208],
+        WeightKind::Q2K => &[80, 82],
+        WeightKind::Q3K => &[108],
+    };
+    let blocks = rows * cols / kind.block();
+    let mut out = Vec::with_capacity(blocks * bb);
+    for _ in 0..blocks {
+        let start = out.len();
+        out.resize(start + bb, 0);
+        for b in &mut out[start..] {
+            *b = rng.byte();
+        }
+        for &at in scale_at {
+            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
+            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
+            out[start + at..start + at + 2]
+                .copy_from_slice(&strata_gguf::f32_to_f16(d).to_le_bytes());
+        }
+        if kind == WeightKind::Iq1M {
+            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
+            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
+            let bits = u32::from(strata_gguf::f32_to_f16(d));
+            for k in 0..4 {
+                let at = start + 49 + 2 * k;
+                let nib = ((bits >> (4 * k)) & 0xF) as u8;
+                out[at] = (out[at] & 0x0F) | (nib << 4);
+            }
+        }
+    }
+    out
+}
+
+use strata_gguf::GgmlType;
+use strata_gpu::WeightKind;
+use strata_hip::{Buffer, Hip, RowSel, RowsAct};
+
+fn hip_or_skip() -> Option<Hip> {
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return None;
+    }
+    Some(Hip::open().expect("hip"))
+}
+
+fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn i32_bytes(v: &[i32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn dl(hip: &Hip, b: &Buffer, n: usize) -> Vec<u8> {
+    hip.download(b, n * 4).unwrap()
+}
+
+// covers S11-R013
+#[test]
+fn a_token_batched_expert_indexed_matvec_equals_one_token_launches() {
+    let Some(hip) = hip_or_skip() else { return };
+    let mut rng = Rng::new(0xBA7C);
+    let (experts, rows) = (4usize, 6usize);
+    let cases: [(GgmlType, Option<WeightKind>, usize, usize); 9] = [
+        (GgmlType::F32, None, 96, 40),
+        (GgmlType::F16, None, 96, 40),
+        (GgmlType::Bf16, None, 96, 40),
+        (GgmlType::Q8_0, Some(WeightKind::Q8_0), 128, 40),
+        (GgmlType::Q2K, Some(WeightKind::Q2K), 512, 37),
+        (GgmlType::Q4K, Some(WeightKind::Q4K), 768, 33),
+        (GgmlType::Q6K, Some(WeightKind::Q6K), 1024, 29),
+        (GgmlType::Iq2Xxs, Some(WeightKind::Iq2Xxs), 512, 21),
+        (GgmlType::Iq1M, Some(WeightKind::Iq1M), 256, 17),
+    ];
+    for (ty, wk, n_in, n_out) in cases {
+        // the weights of `experts` experts, back to back
+        let w: Vec<u8> = match (ty, wk) {
+            (GgmlType::F32, _) => f32_bytes(
+                &(0..experts * n_out * n_in)
+                    .map(|_| rng.unit() * 0.1)
+                    .collect::<Vec<_>>(),
+            ),
+            (GgmlType::F16, _) => (0..experts * n_out * n_in)
+                .flat_map(|_| strata_gguf::f32_to_f16(rng.unit() * 0.1).to_le_bytes())
+                .collect(),
+            (GgmlType::Bf16, _) => (0..experts * n_out * n_in)
+                .flat_map(|_| strata_gguf::f32_to_bf16(rng.unit() * 0.1).to_le_bytes())
+                .collect(),
+            (_, Some(k)) => kquant_rows(&mut rng, k, experts * n_out, n_in, 0.05),
+            _ => unreachable!(),
+        };
+        let per_expert = w.len() / experts;
+        let wbuf = hip.buffer(&w).unwrap();
+        let x: Vec<f32> = (0..rows * n_in).map(|_| rng.unit() * 2.0).collect();
+        let xbuf = hip.buffer(&f32_bytes(&x)).unwrap();
+        // routes: row r takes expert ids[r * 3 + 1] (an id array with a stride of 3 and a slot of 1)
+        let ids: Vec<i32> = (0..rows * 3)
+            .map(|i| ((i * 7 + 2) % experts) as i32)
+            .collect();
+        let idbuf = hip.buffer(&i32_bytes(&ids)).unwrap();
+        // activations in the form the kind wants
+        let (nb0, nb8) = (n_in / 32, n_in / 256);
+        let (d0, q0) = (
+            hip.alloc(rows * nb0 * 2).unwrap(),
+            hip.alloc(rows * n_in).unwrap(),
+        );
+        let (d8, q8) = (
+            hip.alloc(rows * nb8.max(1) * 4).unwrap(),
+            hip.alloc(rows * n_in).unwrap(),
+        );
+        let y_all = hip.alloc(rows * n_out * 4).unwrap();
+        let is_k = wk.is_some() && ty != GgmlType::Q8_0;
+        let (act, xd_stride) = match ty {
+            GgmlType::Q8_0 => {
+                hip.quantize_q8_0(&xbuf, &d0, &q0, rows * n_in).unwrap();
+                (RowsAct::Q8_0(&d0, &q0), nb0)
+            }
+            _ if is_k => {
+                hip.quantize_q8_k(&xbuf, &d8, &q8, rows * n_in).unwrap();
+                (RowsAct::Q8K(&d8, &q8), nb8)
+            }
+            _ => (RowsAct::F32(&xbuf), 0),
+        };
+        let sel = RowSel::rows(rows, n_in, xd_stride, n_out).with_experts(&idbuf, 1, 3, per_expert);
+        hip.matvec_rows(ty, &wbuf, 0, act, &y_all, n_in, n_out, &sel)
+            .unwrap();
+        let got = dl(&hip, &y_all, rows * n_out);
+        // one token at a time, the expert known on the host
+        for r in 0..rows {
+            let e = ids[r * 3 + 1] as usize;
+            let off = e * per_expert;
+            let xr = hip
+                .buffer(&f32_bytes(&x[r * n_in..(r + 1) * n_in]))
+                .unwrap();
+            let yr = hip.alloc(n_out * 4).unwrap();
+            match ty {
+                GgmlType::F32 => hip
+                    .matvec_f32_at(&wbuf, off, &xr, &yr, n_in, n_out)
+                    .unwrap(),
+                GgmlType::F16 => hip
+                    .matvec_f16_at(&wbuf, off, &xr, &yr, n_in, n_out)
+                    .unwrap(),
+                GgmlType::Bf16 => hip
+                    .matvec_bf16_at(&wbuf, off, &xr, &yr, n_in, n_out)
+                    .unwrap(),
+                GgmlType::Q8_0 => {
+                    let (d, q) = (hip.alloc(nb0 * 2).unwrap(), hip.alloc(n_in).unwrap());
+                    hip.quantize_q8_0(&xr, &d, &q, n_in).unwrap();
+                    hip.matvec_q8_0_at(&wbuf, off, &d, &q, &yr, n_in, n_out)
+                        .unwrap();
+                }
+                _ => {
+                    let (d, q) = (hip.alloc(nb8 * 4).unwrap(), hip.alloc(n_in).unwrap());
+                    hip.quantize_q8_k(&xr, &d, &q, n_in).unwrap();
+                    hip.matvec_q8k_at(ty, &wbuf, off, &d, &q, &yr, n_in, n_out)
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                &got[r * n_out * 4..(r + 1) * n_out * 4],
+                &dl(&hip, &yr, n_out)[..],
+                "{ty:?} row {r} (expert {e})"
+            );
+        }
+    }
+}
+
+// covers S11-R013
+#[test]
+fn the_row_batched_graph_kernels_equal_one_token_launches() {
+    let Some(hip) = hip_or_skip() else { return };
+    let mut rng = Rng::new(0x6A7);
+    let (rows, e, n_head, nkv, hd, n_rot) = (4usize, 96usize, 4usize, 2usize, 32usize, 32usize);
+    let (pos0, theta_scale, eps) = (5usize, 0.8f32, 1e-6f32);
+    let rnd =
+        |rng: &mut Rng, n: usize, s: f32| (0..n).map(|_| rng.unit() * s).collect::<Vec<f32>>();
+
+    // rms norm
+    let x = rnd(&mut rng, rows * e, 2.0);
+    let gain = rnd(&mut rng, e, 1.0);
+    let (xb, gb) = (
+        hip.buffer(&f32_bytes(&x)).unwrap(),
+        hip.buffer(&f32_bytes(&gain)).unwrap(),
+    );
+    let out = hip.alloc(rows * e * 4).unwrap();
+    hip.rms_norm_rows(&xb, &gb, e, eps, &out, rows).unwrap();
+    let got = dl(&hip, &out, rows * e);
+    for r in 0..rows {
+        let xr = hip.buffer(&f32_bytes(&x[r * e..(r + 1) * e])).unwrap();
+        let o = hip.alloc(e * 4).unwrap();
+        hip.rms_norm(&xr, &gb, e, eps, &o).unwrap();
+        assert_eq!(
+            &got[r * e * 4..(r + 1) * e * 4],
+            &dl(&hip, &o, e)[..],
+            "rms_norm row {r}"
+        );
+    }
+
+    // qk norm + rope at consecutive positions
+    let q = rnd(&mut rng, rows * n_head * hd, 2.0);
+    let qgain = rnd(&mut rng, hd, 1.0);
+    let (qb, qgb) = (
+        hip.buffer(&f32_bytes(&q)).unwrap(),
+        hip.buffer(&f32_bytes(&qgain)).unwrap(),
+    );
+    let qout = hip.alloc(rows * n_head * hd * 4).unwrap();
+    hip.qk_norm_rope_rows(
+        &qb,
+        &qgb,
+        n_head,
+        hd,
+        n_rot,
+        eps,
+        pos0,
+        theta_scale,
+        None,
+        &qout,
+        rows,
+    )
+    .unwrap();
+    let got_q = dl(&hip, &qout, rows * n_head * hd);
+    let w = n_head * hd;
+    for r in 0..rows {
+        let qr = hip.buffer(&f32_bytes(&q[r * w..(r + 1) * w])).unwrap();
+        let o = hip.alloc(w * 4).unwrap();
+        hip.qk_norm_rope(
+            &qr,
+            &qgb,
+            n_head,
+            hd,
+            n_rot,
+            eps,
+            (pos0 + r) as u32,
+            theta_scale,
+            None,
+            &o,
+        )
+        .unwrap();
+        assert_eq!(
+            &got_q[r * w * 4..(r + 1) * w * 4],
+            &dl(&hip, &o, w)[..],
+            "rope row {r}"
+        );
+    }
+
+    // kv append of the rows, then causal attention over them
+    let cells = 16usize;
+    let kw = nkv * hd;
+    let k = rnd(&mut rng, rows * kw, 1.0);
+    let v = rnd(&mut rng, rows * kw, 1.0);
+    let (kb, vb) = (
+        hip.buffer(&f32_bytes(&k)).unwrap(),
+        hip.buffer(&f32_bytes(&v)).unwrap(),
+    );
+    // the cache already holds `pos0` random cells; two copies receive the new cells by the two routes
+    let prior_k = rnd(&mut rng, pos0 * kw, 1.0);
+    let prior_v = rnd(&mut rng, pos0 * kw, 1.0);
+    let mk = |data: &[f32]| {
+        let b = hip.alloc(cells * kw * 4).unwrap();
+        hip.upload_at(&b, 0, &f32_bytes(data)).unwrap();
+        b
+    };
+    let (kc_rows, vc_rows) = (mk(&prior_k), mk(&prior_v));
+    let (kc_one, vc_one) = (mk(&prior_k), mk(&prior_v));
+    hip.kv_append_rows(&kb, &vb, &kc_rows, &vc_rows, nkv, hd, pos0, rows)
+        .unwrap();
+    for r in 0..rows {
+        let kr = hip.buffer(&f32_bytes(&k[r * kw..(r + 1) * kw])).unwrap();
+        let vr = hip.buffer(&f32_bytes(&v[r * kw..(r + 1) * kw])).unwrap();
+        hip.kv_append(&kr, &vr, &kc_one, &vc_one, nkv, hd, pos0 + r)
+            .unwrap();
+    }
+    assert_eq!(
+        dl(&hip, &kc_rows, cells * kw),
+        dl(&hip, &kc_one, cells * kw),
+        "keys"
+    );
+    assert_eq!(
+        dl(&hip, &vc_rows, cells * kw),
+        dl(&hip, &vc_one, cells * kw),
+        "values"
+    );
+    let stride = pos0 + rows; // >= n_pos0 + rows - 1
+    let scores = hip.alloc(rows * n_head * stride * 4).unwrap();
+    let att = hip.alloc(rows * w * 4).unwrap();
+    // `n_pos0` is the first row's cell count: it sees its own cell, so pos0 + 1
+    hip.attention_rows(
+        &qout,
+        &kc_rows,
+        &vc_rows,
+        pos0 + 1,
+        n_head,
+        nkv,
+        hd,
+        &scores,
+        stride,
+        &att,
+        rows,
+    )
+    .unwrap();
+    let got_a = dl(&hip, &att, rows * w);
+    for r in 0..rows {
+        let qr = hip
+            .buffer(&dl(&hip, &qout, rows * w)[r * w * 4..(r + 1) * w * 4])
+            .unwrap();
+        let sc = hip.alloc(n_head * (pos0 + rows) * 4).unwrap();
+        let o = hip.alloc(w * 4).unwrap();
+        hip.attention(
+            &qr,
+            &kc_one,
+            &vc_one,
+            None,
+            None,
+            pos0 + r + 1,
+            n_head,
+            nkv,
+            hd,
+            &sc,
+            &o,
+        )
+        .unwrap();
+        assert_eq!(
+            &got_a[r * w * 4..(r + 1) * w * 4],
+            &dl(&hip, &o, w)[..],
+            "attention row {r}"
+        );
+    }
+
+    // router rows and the device-weighted accumulation
+    let (n_exp, k_used) = (64usize, 8usize);
+    let logits = rnd(&mut rng, rows * n_exp, 4.0);
+    let lb = hip.buffer(&f32_bytes(&logits)).unwrap();
+    let (probs, ids, wts) = (
+        hip.alloc(rows * n_exp * 4).unwrap(),
+        hip.alloc(rows * k_used * 4).unwrap(),
+        hip.alloc(rows * k_used * 4).unwrap(),
+    );
+    hip.router_rows(&lb, n_exp, k_used, true, &probs, &ids, &wts, rows)
+        .unwrap();
+    let (got_ids, got_w) = (
+        hip.download_i32(&ids, rows * k_used).unwrap(),
+        dl(&hip, &wts, rows * k_used),
+    );
+    for r in 0..rows {
+        let lr = hip
+            .buffer(&f32_bytes(&logits[r * n_exp..(r + 1) * n_exp]))
+            .unwrap();
+        let (p1, i1, w1) = (
+            hip.alloc(n_exp * 4).unwrap(),
+            hip.alloc(k_used * 4).unwrap(),
+            hip.alloc(k_used * 4).unwrap(),
+        );
+        hip.router(&lr, n_exp, k_used, true, &p1, &i1, &w1).unwrap();
+        assert_eq!(
+            &got_ids[r * k_used..(r + 1) * k_used],
+            &hip.download_i32(&i1, k_used).unwrap()[..],
+            "ids row {r}"
+        );
+        assert_eq!(
+            &got_w[r * k_used * 4..(r + 1) * k_used * 4],
+            &dl(&hip, &w1, k_used)[..],
+            "weights row {r}"
+        );
+    }
+    let tmp = rnd(&mut rng, rows * e, 1.0);
+    let base = rnd(&mut rng, rows * e, 1.0);
+    let (tb, ob) = (
+        hip.buffer(&f32_bytes(&tmp)).unwrap(),
+        hip.buffer(&f32_bytes(&base)).unwrap(),
+    );
+    hip.axpy_weight_dev(&ob, &tb, &wts, 3, k_used, e, rows)
+        .unwrap();
+    let got_o = dl(&hip, &ob, rows * e);
+    for r in 0..rows {
+        let wr = f32::from_le_bytes(
+            got_w[(r * k_used + 3) * 4..(r * k_used + 4) * 4]
+                .try_into()
+                .unwrap(),
+        );
+        let ob1 = hip.buffer(&f32_bytes(&base[r * e..(r + 1) * e])).unwrap();
+        let tb1 = hip.buffer(&f32_bytes(&tmp[r * e..(r + 1) * e])).unwrap();
+        hip.axpy_weight(&ob1, &tb1, wr, e).unwrap();
+        assert_eq!(
+            &got_o[r * e * 4..(r + 1) * e * 4],
+            &dl(&hip, &ob1, e)[..],
+            "axpy row {r}"
+        );
+    }
+}

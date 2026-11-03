@@ -33,6 +33,26 @@ namespace {
 __device__ __forceinline__ float fadd(float a, float b) { return __fadd_rn(a, b); }
 __device__ __forceinline__ float fmul(float a, float b) { return __fmul_rn(a, b); }
 
+// Token-batched launches (prefill chunks, and the decode step with device-chosen experts): `blockIdx.y` is the token
+// row. A row reads its activation at `row * stride` and writes its output at `row * y_stride`; with `eids` set, the
+// weight rows are expert `eids[row * eid_stride + eslot]` of a stack of experts `per_expert` bytes apart, so the
+// routing never leaves the device. `rows = 1` with no `eids` is the plain single-token launch.
+struct RowSel {
+    int rows;
+    int x_stride;   // activation elements (f32 values, or Q8 quants) per row
+    int xd_stride;  // activation scales per row (Q8_0: one f16 per 32, Q8_K: one f32 per 256)
+    int y_stride;   // outputs per row
+    const int32_t* eids;
+    int eslot;
+    int eid_stride;
+    size_t per_expert;
+};
+
+__device__ __forceinline__ const uint8_t* sel_weights(const void* w, const RowSel& s) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(w);
+    return s.eids == nullptr ? p : p + size_t(s.eids[size_t(blockIdx.y) * size_t(s.eid_stride) + size_t(s.eslot)]) * s.per_expert;
+}
+
 __device__ __forceinline__ float f16_to_f32(uint16_t h) {
     const uint32_t sign = uint32_t(h >> 15) << 31;
     const uint32_t exp = (h >> 10) & 0x1Fu;
@@ -341,9 +361,11 @@ __global__ void k_embed_q8_0(const uint8_t* table, int e, const int32_t* tokens,
 }
 
 // out = (x * 1/sqrt(mean(x^2) + eps)) * w, the sum of squares in f64 (the CPU's `rms_norm_weighted`).
-__global__ void k_rms_norm(const float* x, const float* w, int n, float eps, float* out) {
+__global__ void k_rms_norm(const float* x_all, const float* w, int n, float eps, float* out_all) {
     __shared__ double red[256];
     const int t = threadIdx.x;
+    const float* x = x_all + size_t(blockIdx.y) * size_t(n);  // row `blockIdx.y` of a token-batched launch
+    float* out = out_all + size_t(blockIdx.y) * size_t(n);
     double s = 0.0;
     for (int i = t; i < n; i += blockDim.x) {
         s += double(fmul(x[i], x[i]));
@@ -364,14 +386,17 @@ __global__ void k_rms_norm(const float* x, const float* w, int n, float eps, flo
 }
 
 // QK norm per head + NEOX rope (the CPU's `norm_rope_heads`): one block per head.
-__global__ void k_qk_norm_rope(const float* x, const float* gain, int n_head, int hd, int n_rot, float eps, int pos,
+__global__ void k_qk_norm_rope(const float* x, const float* gain, int n_head, int hd, int n_rot, float eps, int pos0,
                                float theta_scale, const int* sections, float* out) {
     __shared__ double red[256];
     __shared__ float tmp[256];
     const int h = blockIdx.x;
     const int t = threadIdx.x;
-    const float* src = x + size_t(h) * size_t(hd);
-    float* dst = out + size_t(h) * size_t(hd);
+    // token row `blockIdx.y` of a chunk: its activations are `n_head * hd` further on and its position one more
+    const int pos = pos0 + int(blockIdx.y);
+    const size_t row = size_t(blockIdx.y) * size_t(n_head) * size_t(hd);
+    const float* src = x + row + size_t(h) * size_t(hd);
+    float* dst = out + row + size_t(h) * size_t(hd);
     double s = 0.0;
     for (int i = t; i < hd; i += blockDim.x) {
         s += double(fmul(src[i], src[i]));
@@ -452,6 +477,27 @@ __global__ void k_kv_append(const float* k, const float* v, float* kc, float* vc
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         kc[base + i] = k[i];
         vc[base + i] = v[i];
+    }
+}
+
+// Appends the keys/values of `rows` tokens (row `r` goes to cell `pos0 + r`).
+__global__ void k_kv_append_rows(const float* k, const float* v, float* kc, float* vc, int nkv, int hd, int pos0) {
+    const int n = nkv * hd;
+    const size_t src = size_t(blockIdx.x) * size_t(n);
+    const size_t base = size_t(pos0 + int(blockIdx.x)) * size_t(n);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        kc[base + i] = k[src + i];
+        vc[base + i] = v[src + i];
+    }
+}
+
+// out[row] += tmp[row] * wts[row * wts_stride + slot]: the routed-expert accumulation with the weights left on the
+// device (row = blockIdx.y), in the same `fadd(out, fmul(tmp, w))` form as `k_axpy_weight`.
+__global__ void k_axpy_weight_dev(float* out, const float* tmp, const float* wts, int slot, int wts_stride, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const size_t at = size_t(blockIdx.y) * size_t(n) + size_t(i);
+        out[at] = fadd(out[at], fmul(tmp[at], wts[size_t(blockIdx.y) * size_t(wts_stride) + size_t(slot)]));
     }
 }
 
@@ -699,13 +745,17 @@ __global__ void k_split_qgate(const float* qfull, float* q, float* gate, int n_h
 
 // Decode attention: block h computes head h's scores (thread 0) then one output dimension per thread; the cell order
 // and dot order are the CPU's.
-__global__ void k_attention(const float* q, const float* kc, const float* vc, const float* gate, const int* cells,
-                            int n_pos, int n_head, int nkv, int hd, float* scores, float* out) {
+__global__ void k_attention(const float* q_all, const float* kc, const float* vc, const float* gate, const int* cells,
+                            int n_pos0, int n_head, int nkv, int hd, float* scores, float* out_all, int score_stride) {
     const int h = blockIdx.x;
     const int t = threadIdx.x;
     const int group = n_head / nkv;
     const int kvh = h / group;
-    float* sc = scores + size_t(h) * size_t(n_pos);
+    // token row `blockIdx.y` of a chunk attends to one more cell than the row before it
+    const int n_pos = n_pos0 + int(blockIdx.y);
+    const float* q = q_all + size_t(blockIdx.y) * size_t(n_head) * size_t(hd);
+    float* out = out_all + size_t(blockIdx.y) * size_t(n_head) * size_t(hd);
+    float* sc = scores + (size_t(blockIdx.y) * size_t(n_head) + size_t(h)) * size_t(score_stride);
     if (t == 0) {
         const float scale = 1.0f / sqrtf(float(hd));
         for (int p = 0; p < n_pos; ++p) {
@@ -731,8 +781,13 @@ __global__ void k_attention(const float* q, const float* kc, const float* vc, co
 // Router: the CPU's softmax (llama.cpp's `ggml_vec_soft_max_f32`) with the exponentials computed in parallel and the
 // f64 group sum kept sequential, then k rounds of a parallel arg-max (lowest index on ties), normalised to sum one with the CPU's floor.
 // One 256-thread workgroup; `probs` holds the softmax (n entries).
-__global__ void k_router(const float* logits, int n, int k, int norm, float* probs, int32_t* ids, float* wts) {
+__global__ void k_router(const float* logits_all, int n, int k, int norm, float* probs_all, int32_t* ids_all,
+                         float* wts_all) {
     const int t = threadIdx.x;
+    const float* logits = logits_all + size_t(blockIdx.y) * size_t(n);  // token row `blockIdx.y`
+    float* probs = probs_all + size_t(blockIdx.y) * size_t(n);
+    int32_t* ids = ids_all + size_t(blockIdx.y) * size_t(k);
+    float* wts = wts_all + size_t(blockIdx.y) * size_t(k);
     __shared__ float red[256];
     __shared__ int redi[256];
     __shared__ float sel[64];
@@ -1324,9 +1379,13 @@ __device__ __forceinline__ void q8k_block_contrib(int ty, const uint8_t* blk, fl
 // Each thread computes its block's contributions (exact integer sums, then the block's float terms); the thread of
 // block 0 then runs the row's float chain in block order, which is the only order-sensitive step. A workgroup is
 // `blockDim.x / nb` rows; dynamic shared memory holds eight floats per thread.
-__global__ void k_matvec_q8k_exact(int ty, const uint8_t* w, const float* xd, const int8_t* xq, float* y, int n_in,
-                                   int n_out) {
+__global__ void k_matvec_q8k_exact(int ty, const uint8_t* w_all, const float* xd_all, const int8_t* xq_all,
+                                   float* y_all, int n_in, int n_out, RowSel sel) {
     extern __shared__ float contrib[];
+    const uint8_t* w = sel_weights(w_all, sel);
+    const float* xd = xd_all + size_t(blockIdx.y) * size_t(sel.xd_stride);
+    const int8_t* xq = xq_all + size_t(blockIdx.y) * size_t(sel.x_stride);
+    float* y = y_all + size_t(blockIdx.y) * size_t(sel.y_stride);
     const int nb = n_in / 256;
     const int rows = blockDim.x / nb;
     const int tid = threadIdx.x;
@@ -1379,12 +1438,16 @@ __global__ void k_matvec_q8k_exact(int ty, const uint8_t* w, const float* xd, co
     }
 }
 
-__global__ void k_matvec_q8_0_exact(const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y, int n_in,
-                                    int n_out) {
+__global__ void k_matvec_q8_0_exact(const uint8_t* w_all, const uint16_t* xd_all, const int8_t* xq_all, float* y_all,
+                                    int n_in, int n_out, RowSel sel) {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= n_out) {
         return;
     }
+    const uint8_t* w = sel_weights(w_all, sel);
+    const uint16_t* xd = xd_all + size_t(blockIdx.y) * size_t(sel.xd_stride);
+    const int8_t* xq = xq_all + size_t(blockIdx.y) * size_t(sel.x_stride);
+    float* y = y_all + size_t(blockIdx.y) * size_t(sel.y_stride);
     const int nb = n_in / 32;
     const uint8_t* row = w + size_t(r) * size_t(nb) * 34u;
     float acc[8];
@@ -1410,19 +1473,25 @@ __global__ void k_matvec_q8_0_exact(const uint8_t* w, const uint16_t* xd, const 
 }
 
 // F32 weights: exact dot order, one row per thread.
-__global__ void k_matvec_f32_exact(const float* w, const float* x, float* y, int n_in, int n_out) {
+__global__ void k_matvec_f32_exact(const float* w, const float* x, float* y, int n_in, int n_out, RowSel sel) {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r < n_out) {
-        y[r] = dot_f32_order(w + size_t(r) * size_t(n_in), x, n_in);
+        const float* wr = reinterpret_cast<const float*>(sel_weights(w, sel));
+        const float* xr = x + size_t(blockIdx.y) * size_t(sel.x_stride);
+        y[size_t(blockIdx.y) * size_t(sel.y_stride) + r] = dot_f32_order(wr + size_t(r) * size_t(n_in), xr, n_in);
     }
 }
 
 // F16/BF16 weights: the activation is rounded to the weight's precision first (the CPU's ActQuant), then the same dot.
-__global__ void k_matvec_f16_exact(const uint16_t* w, const float* x, float* y, int n_in, int n_out) {
+__global__ void k_matvec_f16_exact(const uint16_t* w_all, const float* x_all, float* y_all, int n_in, int n_out,
+                                    RowSel sel) {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= n_out) {
         return;
     }
+    const uint16_t* w = reinterpret_cast<const uint16_t*>(sel_weights(w_all, sel));
+    const float* x = x_all + size_t(blockIdx.y) * size_t(sel.x_stride);
+    float* y = y_all + size_t(blockIdx.y) * size_t(sel.y_stride);
     const size_t base = size_t(r) * size_t(n_in);
     const int np = n_in & ~31;
     float acc[4][8];
@@ -1470,11 +1539,15 @@ __global__ void k_matvec_f16_exact(const uint16_t* w, const float* x, float* y, 
     y[r] = sumf;
 }
 
-__global__ void k_matvec_bf16_exact(const uint16_t* w, const float* x, float* y, int n_in, int n_out) {
+__global__ void k_matvec_bf16_exact(const uint16_t* w_all, const float* x_all, float* y_all, int n_in, int n_out,
+                                    RowSel sel) {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= n_out) {
         return;
     }
+    const uint16_t* w = reinterpret_cast<const uint16_t*>(sel_weights(w_all, sel));
+    const float* x = x_all + size_t(blockIdx.y) * size_t(sel.x_stride);
+    float* y = y_all + size_t(blockIdx.y) * size_t(sel.y_stride);
     const size_t base = size_t(r) * size_t(n_in);
     const int np = n_in & ~31;
     float acc[4][8];
@@ -1670,7 +1743,51 @@ int strata_hip_kv_append(const float* k, const float* v, float* kc, float* vc, i
 int strata_hip_attention(const float* q, const float* kc, const float* vc, const float* gate, const int* cells,
                          int n_pos, int n_head, int nkv, int hd, float* scores, float* out, void* stream) {
     k_attention<<<n_head, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(q, kc, vc, gate, cells, n_pos, n_head, nkv,
-                                                                          hd, scores, out);
+                                                                          hd, scores, out, n_pos);
+    return int(hipGetLastError());
+}
+
+// Token-batched forms: `rows` tokens (blockIdx.y), see `RowSel`. Row r attends to `n_pos0 + r` cells; `scores` holds
+// `rows * n_head * score_stride` values with `score_stride >= n_pos0 + rows - 1`.
+int strata_hip_attention_rows(const float* q, const float* kc, const float* vc, const float* gate, const int* cells,
+                              int n_pos0, int n_head, int nkv, int hd, float* scores, int score_stride, float* out,
+                              int rows, void* stream) {
+    if (rows < 1 || score_stride < n_pos0 + rows - 1) {
+        return int(hipErrorInvalidValue);
+    }
+    k_attention<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        q, kc, vc, gate, cells, n_pos0, n_head, nkv, hd, scores, out, score_stride);
+    return int(hipGetLastError());
+}
+
+int strata_hip_rms_norm_rows(const float* x, const float* w, int n, float eps, float* out, int rows, void* stream) {
+    k_rms_norm<<<dim3(1, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, w, n, eps, out);
+    return int(hipGetLastError());
+}
+
+int strata_hip_qk_norm_rope_rows(const float* x, const float* gain, int n_head, int hd, int n_rot, float eps, int pos0,
+                                 float theta_scale, const int* sections, float* out, int rows, void* stream) {
+    k_qk_norm_rope<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        x, gain, n_head, hd, n_rot, eps, pos0, theta_scale, sections, out);
+    return int(hipGetLastError());
+}
+
+int strata_hip_kv_append_rows(const float* k, const float* v, float* kc, float* vc, int nkv, int hd, int pos0, int rows,
+                              void* stream) {
+    k_kv_append_rows<<<rows, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(k, v, kc, vc, nkv, hd, pos0);
+    return int(hipGetLastError());
+}
+
+int strata_hip_router_rows(const float* logits, int n, int k, int norm, float* probs, int32_t* ids, float* wts,
+                           int rows, void* stream) {
+    k_router<<<dim3(1, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(logits, n, k, norm, probs, ids, wts);
+    return int(hipGetLastError());
+}
+
+int strata_hip_axpy_weight_dev(float* out, const float* tmp, const float* wts, int slot, int wts_stride, int n,
+                               int rows, void* stream) {
+    k_axpy_weight_dev<<<dim3((n + 255) / 256, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        out, tmp, wts, slot, wts_stride, n);
     return int(hipGetLastError());
 }
 
@@ -1864,40 +1981,118 @@ int strata_hip_quantize_q8_k(const float* x, float* d, int8_t* qs, int n, void* 
     return int(hipGetLastError());
 }
 
-int strata_hip_matvec_q8k(int ty, const uint8_t* w, const float* xd, const int8_t* xq, float* y, int n_in, int n_out,
-                          void* stream) {
+namespace {
+RowSel plain_sel(int n_in, int n_out, int xd_stride) {
+    RowSel s;
+    s.rows = 1;
+    s.x_stride = n_in;
+    s.xd_stride = xd_stride;
+    s.y_stride = n_out;
+    s.eids = nullptr;
+    s.eslot = 0;
+    s.eid_stride = 0;
+    s.per_expert = 0;
+    return s;
+}
+
+int launch_q8k(int ty, const uint8_t* w, const float* xd, const int8_t* xq, float* y, int n_in, int n_out,
+               const RowSel& sel, void* stream) {
     const int nb = n_in / 256;
-    if (nb < 1 || nb > 256) {
+    if (nb < 1 || nb > 256 || sel.rows < 1) {
         return int(hipErrorInvalidValue);
     }
     const int threads = 256;
     const int rows = threads / nb;
     const int groups = (n_out + rows - 1) / rows;
-    k_matvec_q8k_exact<<<groups, threads, size_t(threads) * 8 * sizeof(float), reinterpret_cast<hipStream_t>(stream)>>>(
-        ty, w, xd, xq, y, n_in, n_out);
+    k_matvec_q8k_exact<<<dim3(groups, sel.rows), threads, size_t(threads) * 8 * sizeof(float),
+                         reinterpret_cast<hipStream_t>(stream)>>>(ty, w, xd, xq, y, n_in, n_out, sel);
     return int(hipGetLastError());
+}
+
+int launch_q8_0(const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y, int n_in, int n_out, const RowSel& sel,
+                void* stream) {
+    if (sel.rows < 1) {
+        return int(hipErrorInvalidValue);
+    }
+    k_matvec_q8_0_exact<<<dim3((n_out + 127) / 128, sel.rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        w, xd, xq, y, n_in, n_out, sel);
+    return int(hipGetLastError());
+}
+
+int launch_f32(const float* w, const float* x, float* y, int n_in, int n_out, const RowSel& sel, void* stream) {
+    if (sel.rows < 1) {
+        return int(hipErrorInvalidValue);
+    }
+    k_matvec_f32_exact<<<dim3((n_out + 127) / 128, sel.rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        w, x, y, n_in, n_out, sel);
+    return int(hipGetLastError());
+}
+
+int launch_f16(const uint16_t* w, const float* x, float* y, int n_in, int n_out, const RowSel& sel, void* stream) {
+    if (sel.rows < 1) {
+        return int(hipErrorInvalidValue);
+    }
+    k_matvec_f16_exact<<<dim3((n_out + 127) / 128, sel.rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        w, x, y, n_in, n_out, sel);
+    return int(hipGetLastError());
+}
+
+int launch_bf16(const uint16_t* w, const float* x, float* y, int n_in, int n_out, const RowSel& sel, void* stream) {
+    if (sel.rows < 1) {
+        return int(hipErrorInvalidValue);
+    }
+    k_matvec_bf16_exact<<<dim3((n_out + 127) / 128, sel.rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        w, x, y, n_in, n_out, sel);
+    return int(hipGetLastError());
+}
+}  // namespace
+
+int strata_hip_matvec_q8k(int ty, const uint8_t* w, const float* xd, const int8_t* xq, float* y, int n_in, int n_out,
+                          void* stream) {
+    return launch_q8k(ty, w, xd, xq, y, n_in, n_out, plain_sel(n_in, n_out, n_in / 256), stream);
 }
 
 int strata_hip_matvec_q8_0(const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y, int n_in, int n_out,
                            void* stream) {
-    k_matvec_q8_0_exact<<<(n_out + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, xd, xq, y, n_in,
-                                                                                               n_out);
-    return int(hipGetLastError());
+    return launch_q8_0(w, xd, xq, y, n_in, n_out, plain_sel(n_in, n_out, n_in / 32), stream);
 }
 
 int strata_hip_matvec_f32(const float* w, const float* x, float* y, int n_in, int n_out, void* stream) {
-    k_matvec_f32_exact<<<(n_out + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, x, y, n_in, n_out);
-    return int(hipGetLastError());
+    return launch_f32(w, x, y, n_in, n_out, plain_sel(n_in, n_out, 0), stream);
 }
 
 int strata_hip_matvec_f16(const uint16_t* w, const float* x, float* y, int n_in, int n_out, void* stream) {
-    k_matvec_f16_exact<<<(n_out + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, x, y, n_in, n_out);
-    return int(hipGetLastError());
+    return launch_f16(w, x, y, n_in, n_out, plain_sel(n_in, n_out, 0), stream);
 }
 
 int strata_hip_matvec_bf16(const uint16_t* w, const float* x, float* y, int n_in, int n_out, void* stream) {
-    k_matvec_bf16_exact<<<(n_out + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, x, y, n_in, n_out);
-    return int(hipGetLastError());
+    return launch_bf16(w, x, y, n_in, n_out, plain_sel(n_in, n_out, 0), stream);
+}
+
+// Token-batched / expert-indexed forms (see `RowSel`).
+int strata_hip_matvec_q8k_rows(int ty, const uint8_t* w, const float* xd, const int8_t* xq, float* y, int n_in,
+                               int n_out, const RowSel* sel, void* stream) {
+    return launch_q8k(ty, w, xd, xq, y, n_in, n_out, *sel, stream);
+}
+
+int strata_hip_matvec_q8_0_rows(const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y, int n_in, int n_out,
+                                const RowSel* sel, void* stream) {
+    return launch_q8_0(w, xd, xq, y, n_in, n_out, *sel, stream);
+}
+
+int strata_hip_matvec_f32_rows(const float* w, const float* x, float* y, int n_in, int n_out, const RowSel* sel,
+                               void* stream) {
+    return launch_f32(w, x, y, n_in, n_out, *sel, stream);
+}
+
+int strata_hip_matvec_f16_rows(const uint16_t* w, const float* x, float* y, int n_in, int n_out, const RowSel* sel,
+                               void* stream) {
+    return launch_f16(w, x, y, n_in, n_out, *sel, stream);
+}
+
+int strata_hip_matvec_bf16_rows(const uint16_t* w, const float* x, float* y, int n_in, int n_out, const RowSel* sel,
+                                void* stream) {
+    return launch_bf16(w, x, y, n_in, n_out, *sel, stream);
 }
 
 }  // extern "C"

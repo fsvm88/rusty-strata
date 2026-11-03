@@ -1,0 +1,415 @@
+//! Token-batched and expert-indexed launches of the exact kernels (ADR 0019 addendum): `rows` tokens in one launch, and
+//! the routed expert of each token chosen on the device from an id array, so a layer's MoE block needs no host round
+//! trip. The arithmetic of every output element is the single-token kernel's (the row index only moves the pointers),
+//! so a chunk's results equal the token-by-token path's bit for bit.
+
+use strata_gguf::GgmlType;
+
+use crate::{Buffer, Hip, HipError, check, ffi};
+
+/// Which rows of a token-batched launch read which data (see `RowSel` in `kernels.hip`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RowSel {
+    rows: i32,
+    x_stride: i32,
+    xd_stride: i32,
+    y_stride: i32,
+    eids: *const i32,
+    eslot: i32,
+    eid_stride: i32,
+    per_expert: usize,
+}
+
+impl RowSel {
+    /// `rows` tokens whose activations are `x_stride` values apart (and `xd_stride` quantisation scales apart) and whose
+    /// outputs are `y_stride` values apart. The weights are the same for every row.
+    #[must_use]
+    pub fn rows(rows: usize, x_stride: usize, xd_stride: usize, y_stride: usize) -> Self {
+        Self {
+            rows: rows as i32,
+            x_stride: x_stride as i32,
+            xd_stride: xd_stride as i32,
+            y_stride: y_stride as i32,
+            eids: std::ptr::null(),
+            eslot: 0,
+            eid_stride: 0,
+            per_expert: 0,
+        }
+    }
+
+    /// Row `r` reads expert `ids[r * id_stride + slot]` of a stack whose experts are `per_expert` bytes apart.
+    #[must_use]
+    pub fn with_experts(
+        mut self,
+        ids: &Buffer,
+        slot: usize,
+        id_stride: usize,
+        per_expert: usize,
+    ) -> Self {
+        self.eids = ids.ptr.cast();
+        self.eslot = slot as i32;
+        self.eid_stride = id_stride as i32;
+        self.per_expert = per_expert;
+        self
+    }
+}
+
+/// A token-batched activation for a matvec: f32 values (F32/F16/BF16 weights) or a quantised copy.
+#[derive(Clone, Copy, Debug)]
+pub enum RowsAct<'a> {
+    /// Rows of f32 values.
+    F32(&'a Buffer),
+    /// Q8_0 quantised rows: f16 scales, int8 quants.
+    Q8_0(&'a Buffer, &'a Buffer),
+    /// Q8_K quantised rows: f32 scales, int8 quants.
+    Q8K(&'a Buffer, &'a Buffer),
+}
+
+impl Hip {
+    /// A token-batched exact matvec: `y[r] = W(expert of row r) * x[r]` for every row of `sel`, over the weights at
+    /// `offset` bytes of `w`. The kind picks the kernel and the activation form it needs.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a kind without an exact kernel or an activation of the wrong form;
+    /// [`HipError::Hip`] on a launch failure. The caller sizes `x`, `y` and the expert ids for `sel`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_rows(
+        &self,
+        kind: GgmlType,
+        w: &Buffer,
+        offset: usize,
+        act: RowsAct<'_>,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+        sel: &RowSel,
+    ) -> Result<(), HipError> {
+        if offset > w.bytes {
+            return Err(HipError::Invalid(format!(
+                "matvec at {offset} in a {}-byte weight buffer",
+                w.bytes
+            )));
+        }
+        // SAFETY (all arms): `offset` is inside the buffer; the caller sized the activation, output and expert ids for
+        // `sel`, as for the single-token launches.
+        let wp = unsafe { w.ptr.cast::<u8>().add(offset) };
+        let bad = |what: &str| HipError::Invalid(format!("{} matvec needs {what}", kind.name()));
+        match (kind, act) {
+            (GgmlType::F32, RowsAct::F32(x)) => check("matvec_f32_rows", unsafe {
+                ffi::strata_hip_matvec_f32_rows(
+                    wp.cast(),
+                    x.ptr.cast(),
+                    y.ptr.cast(),
+                    n_in as i32,
+                    n_out as i32,
+                    sel,
+                    self.stream,
+                )
+            }),
+            (GgmlType::F16, RowsAct::F32(x)) => check("matvec_f16_rows", unsafe {
+                ffi::strata_hip_matvec_f16_rows(
+                    wp.cast(),
+                    x.ptr.cast(),
+                    y.ptr.cast(),
+                    n_in as i32,
+                    n_out as i32,
+                    sel,
+                    self.stream,
+                )
+            }),
+            (GgmlType::Bf16, RowsAct::F32(x)) => check("matvec_bf16_rows", unsafe {
+                ffi::strata_hip_matvec_bf16_rows(
+                    wp.cast(),
+                    x.ptr.cast(),
+                    y.ptr.cast(),
+                    n_in as i32,
+                    n_out as i32,
+                    sel,
+                    self.stream,
+                )
+            }),
+            (GgmlType::Q8_0, RowsAct::Q8_0(d, qs)) => check("matvec_q8_0_rows", unsafe {
+                ffi::strata_hip_matvec_q8_0_rows(
+                    wp,
+                    d.ptr.cast(),
+                    qs.ptr.cast(),
+                    y.ptr.cast(),
+                    n_in as i32,
+                    n_out as i32,
+                    sel,
+                    self.stream,
+                )
+            }),
+            (
+                GgmlType::Q2K
+                | GgmlType::Q3K
+                | GgmlType::Q4K
+                | GgmlType::Q5K
+                | GgmlType::Q6K
+                | GgmlType::Iq2Xxs
+                | GgmlType::Iq3Xxs
+                | GgmlType::Iq2S
+                | GgmlType::Iq3S
+                | GgmlType::Iq1M,
+                RowsAct::Q8K(d, qs),
+            ) => {
+                let id = match kind {
+                    GgmlType::Q2K => 10,
+                    GgmlType::Q3K => 11,
+                    GgmlType::Q4K => 12,
+                    GgmlType::Q5K => 13,
+                    GgmlType::Q6K => 14,
+                    GgmlType::Iq2Xxs => 16,
+                    GgmlType::Iq3Xxs => 18,
+                    GgmlType::Iq3S => 21,
+                    GgmlType::Iq2S => 22,
+                    _ => 29,
+                };
+                check("matvec_q8k_rows", unsafe {
+                    ffi::strata_hip_matvec_q8k_rows(
+                        id,
+                        wp,
+                        d.ptr.cast(),
+                        qs.ptr.cast(),
+                        y.ptr.cast(),
+                        n_in as i32,
+                        n_out as i32,
+                        sel,
+                        self.stream,
+                    )
+                })
+            }
+            (GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16, _) => Err(bad("f32 activations")),
+            (GgmlType::Q8_0, _) => Err(bad("a Q8_0 activation")),
+            _ => Err(bad("a Q8_K activation (or has no exact kernel)")),
+        }
+    }
+
+    /// RMS norm of `rows` consecutive rows of `n` values.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn rms_norm_rows(
+        &self,
+        x: &Buffer,
+        w: &Buffer,
+        n: usize,
+        eps: f32,
+        out: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller's buffers hold `rows * n` values.
+        check("rms_norm_rows", unsafe {
+            ffi::strata_hip_rms_norm_rows(
+                x.ptr.cast(),
+                w.ptr.cast(),
+                n as i32,
+                eps,
+                out.ptr.cast(),
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// QK RMS norm and NEOX rope for the `n_head` heads of `rows` tokens at positions `pos0..pos0 + rows`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a head length over 256; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope_rows(
+        &self,
+        x: &Buffer,
+        gain: &Buffer,
+        n_head: usize,
+        hd: usize,
+        n_rot: usize,
+        eps: f32,
+        pos0: usize,
+        theta_scale: f32,
+        sections: Option<&Buffer>,
+        out: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        if hd > 256 {
+            return Err(HipError::Invalid(format!("head length {hd} over 256")));
+        }
+        // SAFETY: the caller's buffers hold `rows * n_head * hd` values.
+        check("qk_norm_rope_rows", unsafe {
+            ffi::strata_hip_qk_norm_rope_rows(
+                x.ptr.cast(),
+                gain.ptr.cast(),
+                n_head as i32,
+                hd as i32,
+                n_rot as i32,
+                eps,
+                pos0 as i32,
+                theta_scale,
+                sections.map_or(std::ptr::null(), |b| b.ptr.cast()),
+                out.ptr.cast(),
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Appends the keys and values of `rows` tokens to the cache at cells `pos0..pos0 + rows`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the cache does not hold the cells.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_append_rows(
+        &self,
+        k: &Buffer,
+        v: &Buffer,
+        kc: &Buffer,
+        vc: &Buffer,
+        nkv: usize,
+        hd: usize,
+        pos0: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        let cell = nkv * hd * 4;
+        if (pos0 + rows) * cell > kc.bytes || (pos0 + rows) * cell > vc.bytes {
+            return Err(HipError::Invalid(format!(
+                "kv cache too small for cells {pos0}..{} ({nkv} kv heads of {hd})",
+                pos0 + rows
+            )));
+        }
+        // SAFETY: the checked range is inside both caches.
+        check("kv_append_rows", unsafe {
+            ffi::strata_hip_kv_append_rows(
+                k.ptr.cast(),
+                v.ptr.cast(),
+                kc.ptr.cast(),
+                vc.ptr.cast(),
+                nkv as i32,
+                hd as i32,
+                pos0 as i32,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Causal attention for `rows` tokens: row `r` attends to the first `n_pos0 + r` cells. `scores` is scratch of
+    /// `rows * n_head * score_stride` values with `score_stride >= n_pos0 + rows - 1`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a score stride that is too small or heads that do not divide into groups.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_rows(
+        &self,
+        q: &Buffer,
+        kc: &Buffer,
+        vc: &Buffer,
+        n_pos0: usize,
+        n_head: usize,
+        nkv: usize,
+        hd: usize,
+        scores: &Buffer,
+        score_stride: usize,
+        out: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        if nkv == 0 || !n_head.is_multiple_of(nkv) {
+            return Err(HipError::Invalid(format!(
+                "{n_head} heads over {nkv} kv heads"
+            )));
+        }
+        if rows == 0 || score_stride + 1 < n_pos0 + rows {
+            return Err(HipError::Invalid(format!(
+                "score stride {score_stride} for {rows} rows from {n_pos0} cells"
+            )));
+        }
+        if scores.bytes < rows * n_head * score_stride * 4 {
+            return Err(HipError::Invalid("score scratch too small".into()));
+        }
+        // SAFETY: the checked scratch holds the scores; the caller sized the rest as for the single-token launch.
+        check("attention_rows", unsafe {
+            ffi::strata_hip_attention_rows(
+                q.ptr.cast(),
+                kc.ptr.cast(),
+                vc.ptr.cast(),
+                std::ptr::null(),
+                std::ptr::null(),
+                n_pos0 as i32,
+                n_head as i32,
+                nkv as i32,
+                hd as i32,
+                scores.ptr.cast(),
+                score_stride as i32,
+                out.ptr.cast(),
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The router for `rows` tokens: `n` logits each, `k` experts each (`ids`/`wts` hold `rows * k`).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a top-k outside `1..=64`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn router_rows(
+        &self,
+        logits: &Buffer,
+        n: usize,
+        k: usize,
+        norm: bool,
+        probs: &Buffer,
+        ids: &Buffer,
+        wts: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        if !(1..=64).contains(&k) {
+            return Err(HipError::Invalid(format!("top-k {k} outside 1..=64")));
+        }
+        // SAFETY: the caller's buffers hold `rows` rows of `n`/`k` entries.
+        check("router_rows", unsafe {
+            ffi::strata_hip_router_rows(
+                logits.ptr.cast(),
+                n as i32,
+                k as i32,
+                i32::from(norm),
+                probs.ptr.cast(),
+                ids.ptr.cast(),
+                wts.ptr.cast(),
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// `out[r] += tmp[r] * wts[r * wts_stride + slot]` for `rows` rows of `n` values: the routed-expert accumulation
+    /// with the weights left on the device.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn axpy_weight_dev(
+        &self,
+        out: &Buffer,
+        tmp: &Buffer,
+        wts: &Buffer,
+        slot: usize,
+        wts_stride: usize,
+        n: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller's buffers hold `rows * n` values and the weight array.
+        check("axpy_weight_dev", unsafe {
+            ffi::strata_hip_axpy_weight_dev(
+                out.ptr.cast(),
+                tmp.ptr.cast(),
+                wts.ptr.cast(),
+                slot as i32,
+                wts_stride as i32,
+                n as i32,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+}
