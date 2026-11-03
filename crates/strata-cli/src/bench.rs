@@ -1,0 +1,446 @@
+//! `strata bench` (spec S14-R019..R023): times the reference CPU engine in-process and reports prefill and decode
+//! rates, the drafter's acceptance and the engine's own phase split. Generic over [`Engine`] so the measurement logic
+//! is testable with `MockEngine` and needs no model file.
+
+use std::fmt::Write as _;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use serde_json::{Value, json};
+use strata_engine::sampler::SamplerParams;
+use strata_server::engine::{Engine, Finish, GenRequest, GenStats, Phase};
+
+/// Default prompt length in tokens (S14-R019).
+pub const DEFAULT_PROMPT_TOKENS: usize = 512;
+/// Default number of generated tokens (S14-R019).
+pub const DEFAULT_GEN_TOKENS: usize = 128;
+/// Default number of timed repetitions (S14-R019).
+pub const DEFAULT_REPS: usize = 3;
+/// Most repetitions allowed (S14-R019).
+pub const MAX_REPS: usize = 20;
+
+/// The text the bench prompts are cut from. Ordinary English so that the tokenizer makes a realistic mix of words.
+const BENCH_TEXT: &str = "Strata is a local language model engine. It reads a model file, runs every transformer \
+layer on the processor, and streams the answer one token at a time. A benchmark should measure the same work on every \
+run, so the prompt here is fixed text, and each repetition starts it at a different place so that no two runs share \
+a cached prefix. The reader of the timing report wants two numbers: how fast the prompt is read, and how fast the \
+answer is written. Both depend on the machine, the model, the quantisation and the settings, and nothing else. ";
+
+/// What to measure (S14-R019).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// Prompt length in tokens (exactly this many ids are sent).
+    pub prompt_tokens: usize,
+    /// Tokens to generate per repetition.
+    pub gen_tokens: usize,
+    /// Timed repetitions.
+    pub reps: usize,
+}
+
+impl Plan {
+    /// Checks the ranges of S14-R019.
+    ///
+    /// # Errors
+    /// A sentence naming the value that is out of range.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.prompt_tokens < 1 {
+            return Err("--prompt-tokens must be at least 1".into());
+        }
+        if self.gen_tokens < 2 {
+            return Err(
+                "--gen must be at least 2 (a decode rate needs a second token to time)".into(),
+            );
+        }
+        if !(1..=MAX_REPS).contains(&self.reps) {
+            return Err(format!("--reps must be between 1 and {MAX_REPS}"));
+        }
+        Ok(())
+    }
+}
+
+/// The settings the report prints next to the numbers (they are not applied here; the caller applies them).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    /// The model file as given.
+    pub model: String,
+    /// `--threads`, or `None` for one per logical CPU.
+    pub threads: Option<usize>,
+    /// The prefill setting as the user wrote it (`auto` or a number).
+    pub prefill: String,
+    /// The KV precision name.
+    pub kv: String,
+    /// The draft length the engine was given (0 = no drafter).
+    pub draft_len: usize,
+    /// Seconds the model load took (outside the timed repetitions).
+    pub load_s: f64,
+}
+
+/// One timed repetition.
+#[derive(Debug, Clone, Copy)]
+pub struct Rep {
+    /// Prompt ids sent.
+    pub prompt_tokens: usize,
+    /// Seconds from the request to the first generated token (the whole call when none was produced).
+    pub ttft_s: f64,
+    /// Seconds for the whole call.
+    pub total_s: f64,
+    /// What the engine reported for the request.
+    pub stats: GenStats,
+}
+
+/// Median, min and max over the repetitions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Summary {
+    /// Median (the mean of the two middle values for an even count).
+    pub median: f64,
+    /// Smallest value.
+    pub min: f64,
+    /// Largest value.
+    pub max: f64,
+}
+
+/// Median, min and max of `xs`; `None` for an empty list.
+#[must_use]
+pub fn summarize(xs: &[f64]) -> Option<Summary> {
+    if xs.is_empty() {
+        return None;
+    }
+    let mut v = xs.to_vec();
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    let median = if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    };
+    Some(Summary {
+        median,
+        min: v[0],
+        max: v[n - 1],
+    })
+}
+
+/// Prompt tokens read per second: `read` tokens over the time to the first token (S14-R020). `None` when either is zero.
+#[must_use]
+pub fn prefill_tok_s(read: usize, ttft_s: f64) -> Option<f64> {
+    (read > 0 && ttft_s > 0.0).then(|| read as f64 / ttft_s)
+}
+
+/// Tokens written per second after the first: `(produced - 1)` over `total - ttft` (S14-R020). `None` when fewer than
+/// two tokens were produced or the clock did not move.
+#[must_use]
+pub fn decode_tok_s(produced: usize, ttft_s: f64, total_s: f64) -> Option<f64> {
+    (produced >= 2 && total_s > ttft_s).then(|| (produced - 1) as f64 / (total_s - ttft_s))
+}
+
+/// The ids of one repetition's prompt: the bench text's ids, rotated by the repetition index so that the first id
+/// differs between repetitions, then repeated or cut to exactly `n` ids.
+///
+/// # Errors
+/// The tokenizer's error text.
+pub fn prompt_ids(engine: &dyn Engine, rep: usize, n: usize) -> Result<Vec<u32>, String> {
+    let body = strata_server::encode_prompt(engine.tokenizer(), BENCH_TEXT, &[])
+        .map_err(|e| e.to_string())?;
+    if body.is_empty() {
+        return Err("the tokenizer produced no ids for the bench text".into());
+    }
+    let k = rep % body.len();
+    Ok(body[k..]
+        .iter()
+        .chain(body[..k].iter())
+        .copied()
+        .cycle()
+        .take(n)
+        .collect())
+}
+
+/// What one run reports (S14-R023).
+#[derive(Debug, Clone)]
+pub struct Report {
+    /// The settings the run used.
+    pub settings: Settings,
+    /// The plan that was measured.
+    pub plan: Plan,
+    /// Each repetition.
+    pub reps: Vec<Rep>,
+}
+
+impl Report {
+    /// Prefill rates, one per repetition that has one, with prompt tokens read net of the engine's cache.
+    #[must_use]
+    pub fn prefill(&self) -> Option<Summary> {
+        summarize(&self.prefill_values())
+    }
+
+    fn prefill_values(&self) -> Vec<f64> {
+        self.reps
+            .iter()
+            .filter_map(|r| {
+                let read = r.prompt_tokens.saturating_sub(r.stats.cached_tokens);
+                prefill_tok_s(read, r.ttft_s)
+            })
+            .collect()
+    }
+
+    /// Decode rates, one per repetition that has one.
+    #[must_use]
+    pub fn decode(&self) -> Option<Summary> {
+        summarize(&self.decode_values())
+    }
+
+    fn decode_values(&self) -> Vec<f64> {
+        self.reps
+            .iter()
+            .filter_map(|r| decode_tok_s(r.stats.completion_tokens, r.ttft_s, r.total_s))
+            .collect()
+    }
+
+    /// Time to first token, seconds.
+    #[must_use]
+    pub fn ttft(&self) -> Option<Summary> {
+        let v: Vec<f64> = self.reps.iter().map(|r| r.ttft_s).collect();
+        summarize(&v)
+    }
+
+    /// The drafter's counts summed over the repetitions: `(drafter, proposed, accepted, verify windows)`.
+    #[must_use]
+    pub fn drafts(&self) -> (Option<&'static str>, usize, usize, Option<u64>) {
+        let drafter = self.reps.iter().rev().find_map(|r| r.stats.steps.drafter);
+        let proposed = self.reps.iter().map(|r| r.stats.draft_proposed).sum();
+        let accepted = self.reps.iter().map(|r| r.stats.draft_accepted).sum();
+        let windows = self
+            .reps
+            .iter()
+            .filter_map(|r| r.stats.steps.spec_rounds)
+            .reduce(|a, b| a + b);
+        (drafter, proposed, accepted, windows)
+    }
+
+    /// Accepted over proposed; `None` when nothing was proposed (S14-R021).
+    #[must_use]
+    pub fn acceptance(&self) -> Option<f64> {
+        let (_, proposed, accepted, _) = self.drafts();
+        (proposed > 0).then(|| accepted as f64 / proposed as f64)
+    }
+
+    /// The engine's phase split, summed over the repetitions; only phases some repetition measured (S14-R022).
+    #[must_use]
+    pub fn phases(&self) -> Vec<(Phase, f64)> {
+        Phase::ALL
+            .into_iter()
+            .filter_map(|p| {
+                let mut sum = None;
+                for r in &self.reps {
+                    if let Some(s) = r.stats.steps.phase(p) {
+                        sum = Some(sum.unwrap_or(0.0) + s);
+                    }
+                }
+                sum.map(|s| (p, s))
+            })
+            .collect()
+    }
+
+    /// Prompt tokens the engine served from its cache, summed (S14-R020).
+    #[must_use]
+    pub fn cached_tokens(&self) -> usize {
+        self.reps.iter().map(|r| r.stats.cached_tokens).sum()
+    }
+
+    /// The caveats that apply to this run, in plain words (S14-R020..R022).
+    #[must_use]
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        for (i, r) in self.reps.iter().enumerate() {
+            if r.stats.cached_tokens > 0 {
+                notes.push(format!(
+                    "repetition {}: {} prompt tokens came from the cache; prefill is over the rest",
+                    i + 1,
+                    r.stats.cached_tokens
+                ));
+            }
+            if r.stats.completion_tokens < self.plan.gen_tokens {
+                notes.push(format!(
+                    "repetition {}: stopped after {} of {} tokens ({})",
+                    i + 1,
+                    r.stats.completion_tokens,
+                    self.plan.gen_tokens,
+                    finish_name(r.stats.finish)
+                ));
+            }
+        }
+        if self.settings.draft_len > 0 && self.acceptance().is_some() {
+            notes.push(
+                "draft acceptance is on the bench's own repeated text, not on a workload".into(),
+            );
+        }
+        notes.push(
+            "KV window: not measured (the CPU reference engine has no window; device-only, S07-R005)"
+                .into(),
+        );
+        notes
+    }
+
+    /// The JSON object of S14-R023.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let summary = |s: Option<Summary>| match s {
+            Some(s) => json!({"median": s.median, "min": s.min, "max": s.max}),
+            None => Value::Null,
+        };
+        let (drafter, proposed, accepted, windows) = self.drafts();
+        let phases: serde_json::Map<String, Value> = self
+            .phases()
+            .into_iter()
+            .map(|(p, s)| (p.name().to_owned(), json!(s)))
+            .collect();
+        json!({
+            "ok": true,
+            "model": self.settings.model,
+            "engine": "cpu",
+            "prompt_tokens": self.plan.prompt_tokens,
+            "gen_tokens": self.plan.gen_tokens,
+            "reps": self.reps.len(),
+            "load_s": self.settings.load_s,
+            "threads": self.settings.threads,
+            "prefill": self.settings.prefill,
+            "kv": self.settings.kv,
+            "prefill_tok_s": summary(self.prefill()),
+            "decode_tok_s": summary(self.decode()),
+            "ttft_s": summary(self.ttft()),
+            "draft": {
+                "drafter": drafter,
+                "proposed": proposed,
+                "accepted": accepted,
+                "acceptance": self.acceptance(),
+                "spec_rounds": windows,
+            },
+            "kv_window": null,
+            "phases": phases,
+            "cached_tokens": self.cached_tokens(),
+            "notes": self.notes(),
+            "rep_details": self.reps.iter().map(|r| json!({
+                "prompt_tokens": r.prompt_tokens,
+                "ttft_s": r.ttft_s,
+                "total_s": r.total_s,
+                "produced": r.stats.completion_tokens,
+                "finish": finish_name(r.stats.finish),
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// The human report (S14-R023).
+    #[must_use]
+    pub fn render_human(&self) -> String {
+        let mut out = String::new();
+        let s = &self.settings;
+        let threads = s
+            .threads
+            .map_or("default (one per CPU)".to_owned(), |n| n.to_string());
+        let _ = writeln!(out, "strata bench: {}", s.model);
+        let _ = writeln!(
+            out,
+            "engine cpu, threads {threads}, prefill {}, kv {}, load {:.2} s",
+            s.prefill, s.kv, s.load_s
+        );
+        let _ = writeln!(
+            out,
+            "prompt {} tokens, generate {}, {} repetition(s)",
+            self.plan.prompt_tokens,
+            self.plan.gen_tokens,
+            self.reps.len()
+        );
+        let line = |label: &str, sum: Option<Summary>, unit: &str| match sum {
+            Some(v) => format!(
+                "{label} {:.2} {unit} (min {:.2}, max {:.2})",
+                v.median, v.min, v.max
+            ),
+            None => format!("{label} n/a"),
+        };
+        let _ = writeln!(out, "{}", line("prefill", self.prefill(), "tok/s"));
+        let _ = writeln!(out, "{}", line("decode ", self.decode(), "tok/s"));
+        let _ = writeln!(out, "{}", line("ttft   ", self.ttft(), "s"));
+        let (drafter, proposed, accepted, windows) = self.drafts();
+        match (drafter, proposed) {
+            (Some(name), p) if p > 0 => {
+                let acc = self.acceptance().map_or(String::new(), |a| {
+                    format!(" ({:.1}% acceptance)", a * 100.0)
+                });
+                let w = windows.map_or(String::new(), |w| format!(", {w} verify windows"));
+                let _ = writeln!(
+                    out,
+                    "draft    {name}: proposed {p}, accepted {accepted}{acc}{w}"
+                );
+            }
+            _ => {
+                let _ = writeln!(out, "draft    none (no drafter)");
+            }
+        }
+        let phases = self.phases();
+        if !phases.is_empty() {
+            let parts: Vec<String> = phases
+                .iter()
+                .map(|(p, secs)| format!("{} {secs:.3} s", p.name()))
+                .collect();
+            let _ = writeln!(out, "phases   {}", parts.join(", "));
+        }
+        for note in self.notes() {
+            let _ = writeln!(out, "note     {note}");
+        }
+        out
+    }
+}
+
+/// The word the JSON and the notes use for a finish reason.
+#[must_use]
+pub fn finish_name(f: Finish) -> &'static str {
+    match f {
+        Finish::Stop => "stop token",
+        Finish::Length => "length",
+        Finish::Cancelled => "cancelled",
+    }
+}
+
+/// Runs the plan on `engine`, which must already be loaded (S14-R020). Each repetition is one `generate` call with
+/// greedy sampling, the prompt cache checkpoints off, and the time to the first token measured in the callback.
+///
+/// # Errors
+/// An invalid plan, a tokenizer failure, or the engine's own error.
+pub fn run(engine: &dyn Engine, plan: &Plan, settings: Settings) -> Result<Report, String> {
+    plan.validate()?;
+    let mut reps = Vec::with_capacity(plan.reps);
+    for rep in 0..plan.reps {
+        let ids = prompt_ids(engine, rep, plan.prompt_tokens)?;
+        let req = GenRequest {
+            ids,
+            max_new: plan.gen_tokens,
+            sampling: SamplerParams {
+                temperature: 0.0,
+                ..SamplerParams::default()
+            },
+            progress: Default::default(),
+            prefill: Default::default(),
+            pin: None,
+            checkpoint: false,
+        };
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        let mut first: Option<f64> = None;
+        let stats = engine
+            .generate(&req, &cancel, &mut |_| {
+                first.get_or_insert_with(|| start.elapsed().as_secs_f64());
+            })
+            .map_err(|e| e.to_string())?;
+        let total_s = start.elapsed().as_secs_f64();
+        reps.push(Rep {
+            prompt_tokens: plan.prompt_tokens,
+            ttft_s: first.unwrap_or(total_s),
+            total_s,
+            stats,
+        });
+    }
+    Ok(Report {
+        settings,
+        plan: plan.clone(),
+        reps,
+    })
+}

@@ -184,6 +184,99 @@ enum Cmd {
         #[arg(long)]
         catalog: Option<PathBuf>,
     },
+    /// Time the reference CPU engine: prefill and decode tok/s, draft acceptance (spec S14-R019..R023).
+    Bench(Box<BenchArgs>),
+    /// Measure thread and prefill settings on this machine and recommend one (spec S14-R024). Writes nothing.
+    Tune(Box<TuneArgs>),
+    /// Install a local release tarball (spec S14-R025); with no tarball, report status only.
+    Update(Box<UpdateArgs>),
+}
+
+#[derive(clap::Args)]
+struct BenchArgs {
+    /// GGUF model (first shard of a split model).
+    #[arg(long)]
+    model: PathBuf,
+    /// Prompt length in tokens (default 512).
+    #[arg(long, default_value_t = strata_cli::bench::DEFAULT_PROMPT_TOKENS)]
+    prompt_tokens: usize,
+    /// Tokens generated per repetition (default 128, at least 2).
+    #[arg(long = "gen", default_value_t = strata_cli::bench::DEFAULT_GEN_TOKENS)]
+    gen_tokens: usize,
+    /// Timed repetitions (default 3, 1 to 20).
+    #[arg(long, default_value_t = strata_cli::bench::DEFAULT_REPS)]
+    reps: usize,
+    /// Context length (default: prompt + gen + 16).
+    #[arg(long)]
+    context: Option<usize>,
+    /// CPU worker threads (default: one per logical CPU). Process-wide, set once.
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Prompt tokens per prefill pass: a number, or `auto` (default).
+    #[arg(long)]
+    prefill: Option<String>,
+    /// KV cache precision: f32 (default), f16, int8, q4_0 or k8v4.
+    #[arg(long)]
+    kv: Option<String>,
+    /// Refused: the KV residency window is device-only (S07-R005); the CPU engine has none to time.
+    #[arg(long, value_name = "N", hide = true)]
+    kv_resident: Option<usize>,
+    /// Prompt-lookup draft length (0 = off; with --mtp the MTP draft length, default 3).
+    #[arg(long)]
+    lookup_draft: Option<usize>,
+    /// MTP draft layer file (qwen4exp models), as `serve --mtp`.
+    #[arg(long, value_name = "PATH")]
+    mtp: Option<PathBuf>,
+    /// The MTP draft head's token subset, as `serve --mtp-draft-vocab`.
+    #[arg(long, value_name = "PATH")]
+    mtp_draft_vocab: Option<PathBuf>,
+    /// `human` (default) or `json`.
+    #[arg(long, default_value = "human")]
+    output: String,
+}
+
+#[derive(clap::Args)]
+struct TuneArgs {
+    /// GGUF model (first shard of a split model).
+    #[arg(long)]
+    model: PathBuf,
+    /// Thread counts to try, comma-separated (default: 1, half the CPUs, all CPUs).
+    #[arg(long)]
+    threads: Option<String>,
+    /// Prefill settings to try, comma-separated: `auto` and/or token counts (default: auto).
+    #[arg(long)]
+    prefill: Option<String>,
+    /// Prompt length for each candidate (default 256).
+    #[arg(long, default_value_t = strata_cli::tune::DEFAULT_PROMPT_TOKENS)]
+    prompt_tokens: usize,
+    /// Tokens generated per repetition (default 64).
+    #[arg(long = "gen", default_value_t = strata_cli::tune::DEFAULT_GEN_TOKENS)]
+    gen_tokens: usize,
+    /// Repetitions per candidate (default 2).
+    #[arg(long, default_value_t = strata_cli::tune::DEFAULT_REPS)]
+    reps: usize,
+    /// `human` (default) or `json`.
+    #[arg(long, default_value = "human")]
+    output: String,
+}
+
+#[derive(clap::Args)]
+struct UpdateArgs {
+    /// Install this release tarball (`strata-<version>-<arch>-linux.tar.gz`).
+    #[arg(long, value_name = "PATH", conflicts_with = "dist")]
+    from: Option<PathBuf>,
+    /// Install the newest release tarball in this directory.
+    #[arg(long, value_name = "DIR")]
+    dist: Option<PathBuf>,
+    /// Install prefix (default: the parent of the running binary's directory).
+    #[arg(long, value_name = "DIR")]
+    prefix: Option<PathBuf>,
+    /// Do the install; without it the plan is printed and nothing changes.
+    #[arg(long)]
+    yes: bool,
+    /// `human` (default) or `json`.
+    #[arg(long, default_value = "human")]
+    output: String,
 }
 
 /// The rope-scaling flags (spec S20), flattened into `serve` and `generate`. The contextual-extension knobs
@@ -776,6 +869,9 @@ fn main() -> ExitCode {
             models_dir,
             catalog,
         } => mcp(state_dir, models_dir, catalog),
+        Cmd::Bench(a) => bench_cmd(&a),
+        Cmd::Tune(a) => tune_cmd(&a),
+        Cmd::Update(a) => update_cmd(&a),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -876,6 +972,264 @@ fn generate(
             "{} prompt tokens, first token after {ttft:.2?}, {produced} generated ({:?}), {rate:.2} tok/s after the first",
             ids.len(),
             stats.finish
+        );
+    }
+    Ok(())
+}
+
+/// `human` or `json` (the `--output` values of the S14 commands that have both).
+fn wants_json(text: &str) -> Result<bool, CliError> {
+    match text {
+        "human" => Ok(false),
+        "json" => Ok(true),
+        _ => Err(CliError::Usage("--output must be human or json".into())),
+    }
+}
+
+/// `strata bench` (spec S14-R019..R023): times the reference CPU engine in-process.
+fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
+    use strata_cli::bench::{Plan, Settings};
+    use strata_engine::attention::KvFormat;
+    use strata_server::cpu::{CpuEngine, parse_prefill};
+    use strata_server::engine::Engine;
+    let json = wants_json(&a.output)?;
+    if a.kv_resident.is_some() {
+        return Err(CliError::Usage(
+            "--kv-resident: the KV residency window is device-only (S07-R005); the CPU reference engine has none, \
+             so bench cannot time it"
+                .into(),
+        ));
+    }
+    let plan = Plan {
+        prompt_tokens: a.prompt_tokens,
+        gen_tokens: a.gen_tokens,
+        reps: a.reps,
+    };
+    plan.validate().map_err(CliError::Usage)?;
+    let ctx = a
+        .context
+        .unwrap_or(plan.prompt_tokens + plan.gen_tokens + 16);
+    if ctx < plan.prompt_tokens + plan.gen_tokens {
+        return Err(CliError::Usage(format!(
+            "--context {ctx} is shorter than the prompt and the generation together ({} tokens)",
+            plan.prompt_tokens + plan.gen_tokens
+        )));
+    }
+    let prefill_text = a.prefill.clone().unwrap_or_else(|| "auto".into());
+    let prefill =
+        parse_prefill(&prefill_text).map_err(|e| CliError::Usage(format!("--prefill: {e}")))?;
+    let kv_text = a.kv.clone().unwrap_or_else(|| "f32".into());
+    let kv = KvFormat::parse(&kv_text).map_err(|e| CliError::Usage(format!("--kv: {e}")))?;
+    if let Some(n) = a.threads {
+        strata_engine::threads::init_global_pool(n).map_err(CliError::Usage)?;
+    }
+    let draft_len = a.lookup_draft.unwrap_or(if a.mtp.is_some() {
+        DEFAULT_MTP_DRAFT
+    } else {
+        0
+    });
+    let started = Instant::now();
+    let mut engine = CpuEngine::open_lazy(&a.model, "bench", ctx)?
+        .with_kv(kv)
+        .with_prefill(prefill)
+        .with_prompt_cache(0, 0, strata_server::prompt_cache::Schedule::default())
+        .with_speculation(draft_len);
+    if let Some(m) = &a.mtp {
+        engine = engine.with_mtp(m)?;
+    }
+    if let Some(v) = &a.mtp_draft_vocab {
+        engine = engine.with_mtp_draft_vocab(v)?;
+    }
+    Engine::load(&engine).map_err(|e| CliError::Engine(e.to_string()))?;
+    let settings = Settings {
+        model: a.model.display().to_string(),
+        threads: a.threads,
+        prefill: prefill_text,
+        kv: kv_text,
+        draft_len,
+        load_s: started.elapsed().as_secs_f64(),
+    };
+    let report = strata_cli::bench::run(&engine, &plan, settings).map_err(CliError::Engine)?;
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.render_human());
+    }
+    Ok(())
+}
+
+/// `strata tune` (spec S14-R024): one child `strata bench` per candidate; nothing is written.
+fn tune_cmd(a: &TuneArgs) -> Result<(), CliError> {
+    use std::process::{Command, Stdio};
+    use strata_cli::tune::{self, Candidate};
+    let json = wants_json(&a.output)?;
+    let threads = match &a.threads {
+        Some(t) => tune::parse_threads(t).map_err(CliError::Usage)?,
+        None => tune::default_threads(std::thread::available_parallelism().map_or(1, |n| n.get())),
+    };
+    let prefill = tune::parse_prefill_list(a.prefill.as_deref().unwrap_or("auto"))
+        .map_err(CliError::Usage)?;
+    strata_cli::bench::Plan {
+        prompt_tokens: a.prompt_tokens,
+        gen_tokens: a.gen_tokens,
+        reps: a.reps,
+    }
+    .validate()
+    .map_err(CliError::Usage)?;
+    if !a.model.is_file() {
+        return Err(CliError::Usage(format!(
+            "--model {}: no such file",
+            a.model.display()
+        )));
+    }
+    let model = a.model.display().to_string();
+    let exe = std::env::current_exe()?;
+    let cands = tune::candidates(&threads, &prefill);
+    let mut run_one = |c: &Candidate| -> Result<String, String> {
+        let out = Command::new(&exe)
+            .args(tune::bench_args(
+                &model,
+                c,
+                a.prompt_tokens,
+                a.gen_tokens,
+                a.reps,
+            ))
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot start the bench: {e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        if out.status.success() {
+            return Ok(stdout);
+        }
+        // the child's own sentence when it printed one (`--output json`), else its stderr
+        let own = serde_json::from_str::<serde_json::Value>(stdout.trim())
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned));
+        Err(own.unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_owned()))
+    };
+    let outcomes = tune::sweep(&cands, &mut run_one);
+    if tune::best(&outcomes).is_none() {
+        eprint!("{}", tune::render_human(&model, &outcomes));
+        return Err(CliError::Engine(
+            "no candidate produced a decode rate (the table above says why)".into(),
+        ));
+    }
+    if json {
+        println!("{}", tune::to_json(&model, &outcomes));
+    } else {
+        print!("{}", tune::render_human(&model, &outcomes));
+    }
+    Ok(())
+}
+
+/// Removes its directory when dropped (the unpacked release of `strata update`).
+struct ScratchDir(PathBuf);
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `strata update` (spec S14-R025): status only without a tarball; otherwise the checked plan, and with `--yes` the
+/// install (refused while a launch runs).
+fn update_cmd(a: &UpdateArgs) -> Result<(), CliError> {
+    use strata_cli::update;
+    let json = wants_json(&a.output)?;
+    let exe = std::env::current_exe()?;
+    let prefix = a
+        .prefix
+        .clone()
+        .or_else(|| update::default_prefix(&exe))
+        .ok_or_else(|| CliError::Usage("cannot tell the install prefix: pass --prefix".into()))?;
+    let state_dir = strata_cli::launch::default_state_dir(&|k| std::env::var(k).ok());
+    let live = update::live_launches(&state_dir);
+    let tarball = match (&a.from, &a.dist) {
+        (Some(p), _) => Some(p.clone()),
+        (None, Some(d)) => Some(
+            update::newest_tarball(d)
+                .map_err(CliError::Engine)?
+                .ok_or_else(|| {
+                    CliError::Engine(format!("no strata-*-linux.tar.gz in {}", d.display()))
+                })?,
+        ),
+        (None, None) => None,
+    };
+    let Some(tarball) = tarball else {
+        let v = serde_json::json!({
+            "ok": true,
+            "running": env!("CARGO_PKG_VERSION"),
+            "binary": exe.display().to_string(),
+            "prefix": prefix.display().to_string(),
+            "live_launches": live,
+            "release": null,
+            "applied": false,
+        });
+        if json {
+            println!("{v}");
+        } else {
+            println!(
+                "strata {} at {}\ninstall prefix {}\nlive launches: {}\nno release given: pass --dist DIR or --from PATH \
+                 (this build has no network release feed)",
+                env!("CARGO_PKG_VERSION"),
+                exe.display(),
+                prefix.display(),
+                if live.is_empty() {
+                    "none".into()
+                } else {
+                    live.join(", ")
+                }
+            );
+        }
+        return Ok(());
+    };
+    let scratch =
+        ScratchDir(std::env::temp_dir().join(format!("strata-update-{}", std::process::id())));
+    std::fs::create_dir_all(&scratch.0)?;
+    let release = update::extract(&tarball, &scratch.0).map_err(CliError::Engine)?;
+    let checked = update::verify_sums(&release).map_err(CliError::Engine)?;
+    let name = update::release_name(&release);
+    let steps = update::plan(&release, &prefix);
+    let targets: Vec<String> = steps.iter().map(|s| s.dst.display().to_string()).collect();
+    if !a.yes {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"ok": true, "release": name, "checked": checked, "prefix": prefix.display().to_string(), "targets": targets, "live_launches": live, "applied": false})
+            );
+        } else {
+            println!(
+                "release {name}: {checked} files match SHA256SUMS\nwould install into {}:\n  {}\nlive launches: {}\nnot installed: run again with --yes",
+                prefix.display(),
+                targets.join("\n  "),
+                if live.is_empty() {
+                    "none".into()
+                } else {
+                    live.join(", ")
+                }
+            );
+        }
+        return Ok(());
+    }
+    if !live.is_empty() {
+        return Err(CliError::Engine(format!(
+            "refusing to install: a strata launch is running ({}); stop it first with `strata launch --stop`",
+            live.join(", ")
+        )));
+    }
+    for step in &steps {
+        update::apply_step(step, step.dst.ends_with("bin/strata")).map_err(CliError::Engine)?;
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"ok": true, "release": name, "checked": checked, "installed": targets, "applied": true})
+        );
+    } else {
+        println!(
+            "installed release {name} ({checked} files checked):\n  {}\nthe previous binary is kept as {}.bak; a running server keeps the old binary until it restarts",
+            targets.join("\n  "),
+            prefix.join("bin/strata").display()
         );
     }
     Ok(())

@@ -1,5 +1,6 @@
 //! Library half of the `strata` command line (spec S14): pieces that are testable without a terminal.
 
+pub mod bench;
 pub mod catalog;
 pub mod connect;
 pub mod doctor;
@@ -10,3 +11,5 @@ pub mod models;
 pub mod monitor;
 pub mod presets;
 pub mod runstate;
+pub mod tune;
+pub mod update;
