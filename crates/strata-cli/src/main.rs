@@ -184,7 +184,8 @@ enum Cmd {
         #[arg(long)]
         catalog: Option<PathBuf>,
     },
-    /// Time the reference CPU engine: prefill and decode tok/s, draft acceptance (spec S14-R019..R023).
+    /// Time the engine: in-process (`--model`, the CPU engine or a device with `--device`), or a running server over
+    /// HTTP (`--url`). Prefill and decode tok/s, draft acceptance (spec S14-R019..R023, R026).
     Bench(Box<BenchArgs>),
     /// Measure thread, prefill and device settings on this machine and recommend one (spec S14-R024). Writes nothing
     /// unless --write and --config are given (then a timestamped backup of the config is kept).
