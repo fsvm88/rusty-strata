@@ -7,6 +7,14 @@ use strata_gguf::GgmlType;
 
 use crate::{Buffer, Hip, HipError, check, ffi};
 
+/// The tile table of one expert-bucketed chunk: `expert[k]` is tile `k`'s expert, `pairs[4k..4k+4]` its pairs (-1
+/// unused) and `ntiles[0]` the number of tiles (written on the device by [`Hip::bucket_build`]).
+pub struct ExpertTiles {
+    pub(crate) expert: Buffer,
+    pub(crate) pairs: Buffer,
+    pub(crate) ntiles: Buffer,
+}
+
 /// Which rows of a token-batched launch read which data (see `RowSel` in `kernels.hip`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -668,6 +676,139 @@ impl Hip {
                 wts_stride as i32,
                 n as i32,
                 rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Allocates the tile table of an expert-bucketed chunk (up to 256 tiles of four pairs, see [`Self::bucket_build`]).
+    ///
+    /// # Errors
+    /// A device fault when the allocation fails.
+    pub fn expert_tiles(&self) -> Result<ExpertTiles, HipError> {
+        Ok(ExpertTiles {
+            expert: self.alloc(256 * 4)?,
+            pairs: self.alloc(256 * 4 * 4)?,
+            ntiles: self.alloc(4)?,
+        })
+    }
+
+    /// Groups the `np` pairs of a token-batched chunk by expert (`ids[p]` is the expert of pair `p`, `n_exp` experts)
+    /// into the tile table: one device launch, no host round trip.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] outside `1..=256` pairs or experts; a device fault otherwise.
+    pub fn bucket_build(
+        &self,
+        ids: &Buffer,
+        np: usize,
+        n_exp: usize,
+        tiles: &ExpertTiles,
+    ) -> Result<(), HipError> {
+        if !(1..=256).contains(&np) || !(1..=256).contains(&n_exp) {
+            return Err(HipError::Invalid(format!(
+                "{np} pairs over {n_exp} experts outside 1..=256"
+            )));
+        }
+        // SAFETY: `ids` holds `np` i32 values; the tile table is the buffers `expert_tiles` allocated.
+        check("bucket_build", unsafe {
+            ffi::strata_hip_bucket_build(
+                ids.ptr.cast(),
+                np as i32,
+                n_exp as i32,
+                tiles.expert.ptr.cast(),
+                tiles.pairs.ptr.cast(),
+                tiles.ntiles.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// `y[p] = W(expert of tile) * x[p / pair_div]` for every pair of the tile table, the expert block decoded once per
+    /// tile. `kind` is Q4_K, Q5_K or Q6_K; `xd`/`xq` are the Q8_K rows of the activations (one row per `pair_div` pairs
+    /// or per pair when `pair_div` is 1). Output rows are the pairs, `n_out` values each; `np` bounds the tile count.
+    ///
+    /// # Errors
+    /// [`HipError::Unsupported`] for another kind; [`HipError::Invalid`] for a width that is not a multiple of 256.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bucket_matvec(
+        &self,
+        kind: GgmlType,
+        w: &Buffer,
+        per_expert: usize,
+        xd: &Buffer,
+        xq: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+        pair_div: usize,
+        np: usize,
+        tiles: &ExpertTiles,
+    ) -> Result<(), HipError> {
+        let ty = match kind {
+            GgmlType::Q4K => 12,
+            GgmlType::Q5K => 13,
+            GgmlType::Q6K => 14,
+            other => {
+                return Err(HipError::Unsupported(format!(
+                    "{} has no expert-bucketed kernel",
+                    other.name()
+                )));
+            }
+        };
+        if n_in < 256 || !n_in.is_multiple_of(256) || pair_div == 0 {
+            return Err(HipError::Invalid(format!(
+                "bucketed matvec over {n_in} inputs"
+            )));
+        }
+        // SAFETY: the caller sized `xd`/`xq` for the activation rows, `y` for `np` rows of `n_out`, and `w` for the
+        // experts of `per_expert` bytes; the tile table is the buffers `expert_tiles` allocated.
+        check("bucket_matvec", unsafe {
+            ffi::strata_hip_bucket_matvec(
+                ty,
+                w.ptr.cast(),
+                per_expert,
+                xd.ptr.cast(),
+                xq.ptr.cast(),
+                y.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                pair_div as i32,
+                np as i32,
+                tiles.expert.ptr.cast(),
+                tiles.pairs.ptr.cast(),
+                tiles.ntiles.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// `out[t] = sum over slots s of tmp[t * used + s] * wts[t * used + s]` (added in slot order from zero) for the `n`
+    /// token rows of `e` values: the routed-expert combine of a bucketed chunk.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for an empty shape; a device fault otherwise.
+    pub fn combine_pairs(
+        &self,
+        out: &Buffer,
+        tmp: &Buffer,
+        wts: &Buffer,
+        used: usize,
+        e: usize,
+        n: usize,
+    ) -> Result<(), HipError> {
+        if used == 0 || e == 0 || n == 0 {
+            return Err(HipError::Invalid("empty combine".into()));
+        }
+        // SAFETY: `out` holds `n * e` values, `tmp` `n * used * e`, `wts` `n * used` (the caller's chunk buffers).
+        check("combine_pairs", unsafe {
+            ffi::strata_hip_combine_pairs(
+                out.ptr.cast(),
+                tmp.ptr.cast(),
+                wts.ptr.cast(),
+                used as i32,
+                e as i32,
+                n as i32,
                 self.stream,
             )
         })
