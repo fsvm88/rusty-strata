@@ -1,0 +1,96 @@
+//! Wall-clock timing of the HIP backend on the real Qwen3-30B-A3B Q4_K_M file against the CPU engine (hand-run; ignored).
+//!
+//! ```text
+//! STRATA_REAL_QWEN3MOE=/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf STRATA_HIP_BUDGET_MIB=5500 \
+//!     cargo test --release -p strata-hip --test bench_hip -- --ignored --nocapture
+//! ```
+//! A measurement, not an assertion: it prints ms/token for the CPU engine and for the HIP split at the budget, over a
+//! 48-token prompt fed token by token (prompt throughput without batching) and 16 more tokens (decode).
+#![allow(missing_docs)]
+
+use std::time::Instant;
+
+use strata_engine::qwen3moe::Qwen3Moe;
+use strata_gguf::GgufSet;
+use strata_hip::Hip;
+use strata_hip::qwen3moe::{HipQwen3Moe, plan_split};
+
+fn argmax(v: &[f32]) -> u32 {
+    let mut best = 0;
+    for (i, &x) in v.iter().enumerate() {
+        if x > v[best] {
+            best = i;
+        }
+    }
+    best as u32
+}
+
+// covers S19-R082 (timing on HIP)
+#[test]
+#[ignore = "real 17 GB file + HIP device; hand-run"]
+fn the_real_qwen3_file_timing_on_hip_and_cpu() {
+    let Some(path) = std::env::var_os("STRATA_REAL_QWEN3MOE") else {
+        eprintln!("SKIP: STRATA_REAL_QWEN3MOE is not set");
+        return;
+    };
+    let budget_mib: u64 = std::env::var("STRATA_HIP_BUDGET_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5500);
+    let set = GgufSet::open(std::path::Path::new(&path)).expect("open");
+    let prompt: Vec<u32> = (0..48u32).map(|i| 100 + (i * 37) % 5000).collect();
+    let decode = 16usize;
+
+    let cpu = Qwen3Moe::load(&set).expect("cpu");
+    let mut st = cpu.new_state();
+    let t = Instant::now();
+    let mut last = Vec::new();
+    for &tok in &prompt {
+        last = cpu.forward(&mut st, tok).expect("cpu forward");
+    }
+    let cpu_prompt = t.elapsed();
+    let t = Instant::now();
+    let mut cpu_tokens = Vec::new();
+    for _ in 0..decode {
+        let next = argmax(&last);
+        cpu_tokens.push(next);
+        last = cpu.forward(&mut st, next).expect("cpu forward");
+    }
+    let cpu_decode = t.elapsed();
+
+    let hip = Hip::open().expect("HIP");
+    let split = plan_split(&set, 128, budget_mib << 20).expect("split");
+    let mut model = HipQwen3Moe::load_split(hip, &set, 128, split).expect("hip");
+    let t = Instant::now();
+    let mut last = Vec::new();
+    for &tok in &prompt {
+        last = model.forward(tok).expect("hip forward");
+    }
+    let hip_prompt = t.elapsed();
+    let t = Instant::now();
+    let mut hip_tokens = Vec::new();
+    for _ in 0..decode {
+        let next = argmax(&last);
+        hip_tokens.push(next);
+        last = model.forward(next).expect("hip forward");
+    }
+    let hip_decode = t.elapsed();
+
+    let ms = |d: std::time::Duration, n: usize| d.as_secs_f64() * 1000.0 / n as f64;
+    eprintln!(
+        "split {split} of {} layers under {budget_mib} MiB\n\
+         CPU  prompt {:.1} ms/token ({:.2} tok/s), decode {:.1} ms/token ({:.2} tok/s)\n\
+         HIP  prompt {:.1} ms/token ({:.2} tok/s), decode {:.1} ms/token ({:.2} tok/s)\n\
+         greedy continuations equal: {}",
+        model.total_layers(),
+        ms(cpu_prompt, prompt.len()),
+        1000.0 / ms(cpu_prompt, prompt.len()),
+        ms(cpu_decode, decode),
+        1000.0 / ms(cpu_decode, decode),
+        ms(hip_prompt, prompt.len()),
+        1000.0 / ms(hip_prompt, prompt.len()),
+        ms(hip_decode, decode),
+        1000.0 / ms(hip_decode, decode),
+        cpu_tokens == hip_tokens
+    );
+}
