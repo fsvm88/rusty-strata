@@ -91,6 +91,69 @@ fn the_shipped_draft_vocab_is_a_valid_subset() {
     );
 }
 
+fn data(name: &str) -> Vec<u8> {
+    std::fs::read(shipped(&format!("data/{name}"))).expect("the data asset is in the repository")
+}
+
+// covers S16-R007
+#[test]
+fn the_shipped_variants_are_valid_and_nested() {
+    // upstream's English, French and Cyrillic subsets (copied, MIT; see THIRD_PARTY_NOTICES.md and data/README.md)
+    let en = DraftVocab::from_bytes(&data("draft_vocab_en.bin")).expect("int32 format");
+    let fr = DraftVocab::from_bytes(&data("draft_vocab_fr.bin")).expect("int32 format");
+    let cy = DraftVocab::from_bytes(&data("draft_vocab_cyrillic.bin")).expect("int32 format");
+    assert_eq!(en.len(), 40_525);
+    assert_eq!(fr.len(), 46_211);
+    assert_eq!(cy.len(), 58_963);
+    for v in [&en, &fr, &cy] {
+        v.check(248_320).expect("ids inside the Qwen3.6 vocabulary");
+        let distinct: std::collections::HashSet<u32> = v.ids().iter().copied().collect();
+        assert_eq!(distinct.len(), v.len(), "no id twice");
+    }
+    // the base keeps its order and the added ids follow it (generator rule), so only the English base is ascending
+    assert!(en.ids().windows(2).all(|w| w[0] < w[1]));
+    // each language subset is the English base plus its own tokens
+    assert!(en.ids().iter().all(|&i| fr.contains(i) && cy.contains(i)));
+}
+
+// covers S16-R007
+#[test]
+fn the_cyrillic_variant_is_the_en_base_plus_the_cyrillic_script() {
+    if !Path::new(QWEN36).exists() {
+        return;
+    }
+    let set = GgufSet::open(Path::new(QWEN36)).expect("the Qwen3.6 file");
+    let tok = Tokenizer::from_gguf(&set).expect("its tokenizer");
+    let en = DraftVocab::from_bytes(&data("draft_vocab_en.bin")).expect("int32 format");
+    let v = DraftVocab::from_tokenizer(&tok, &en, &Script::parse("cyrillic").unwrap(), &[], 0.99)
+        .expect("generated");
+    assert_eq!(
+        v.to_bytes(),
+        data("draft_vocab_cyrillic.bin"),
+        "the copied Cyrillic subset is what `strata assets --base draft_vocab_en.bin --add cyrillic` produces"
+    );
+}
+
+// covers S16-R007
+#[test]
+fn upstream_default_subset_is_the_en_base_plus_cjk() {
+    // upstream's own default `draft_vocab.bin` (en + cjk), when the reference checkout is present; the repository's
+    // shipped `draft_vocab.bin` is a different selection (cjk + cyrillic, no English) and is pinned separately above
+    let Ok(upstream) = std::fs::read("/var/lib/strata/strata/data/draft_vocab.bin") else {
+        return;
+    };
+    if !Path::new(QWEN36).exists() {
+        return;
+    }
+    let set = GgufSet::open(Path::new(QWEN36)).expect("the Qwen3.6 file");
+    let tok = Tokenizer::from_gguf(&set).expect("its tokenizer");
+    let en = DraftVocab::from_bytes(&data("draft_vocab_en.bin")).expect("int32 format");
+    let v = DraftVocab::from_tokenizer(&tok, &en, &Script::parse("cjk").unwrap(), &[], 0.99)
+        .expect("generated");
+    assert_eq!(v.len(), 106_299);
+    assert_eq!(v.to_bytes(), upstream);
+}
+
 // covers S16-R007
 #[test]
 fn the_upstream_file_reads_back() {
