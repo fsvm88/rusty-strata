@@ -807,6 +807,36 @@ impl<'a> HipQwen4<'a> {
     /// # Errors
     /// [`HipError::Invalid`] for a token outside the vocabulary or a full context; [`HipError::Hip`] on a fault.
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, HipError> {
+        self.step(token, true)
+    }
+
+    /// Reads `tokens` into the sequence without computing logits (prompt prefill: the hyper-connection head and the
+    /// output matvec are skipped; the state ends exactly as after [`Self::forward`] on each token).
+    ///
+    /// The chunk is checked before anything is written.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a token outside the vocabulary or a chunk that does not fit the context; a device fault.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
+        if self.pos + tokens.len() > self.context {
+            return Err(HipError::Invalid(format!(
+                "context {} is full",
+                self.context
+            )));
+        }
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.shape.vocab) {
+            return Err(HipError::Invalid(format!(
+                "token {t} outside the vocabulary {}",
+                self.shape.vocab
+            )));
+        }
+        for &t in tokens {
+            self.step(t, false)?;
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
         let s = &self.shape;
         if token as usize >= s.vocab {
             return Err(HipError::Invalid(format!(
@@ -881,6 +911,11 @@ impl<'a> HipQwen4<'a> {
                     .map_err(model_error)?;
                 hip.upload_f32(&w.res, &res)?;
             }
+        }
+        if !want_logits {
+            self.cpu.advance(&mut self.cpu_state, token);
+            self.pos += 1;
+            return Ok(Vec::new());
         }
         // the hyper-connection head on the device
         hc_mix(hip, &self.head_hc, w, s, self.hp.eps)?;

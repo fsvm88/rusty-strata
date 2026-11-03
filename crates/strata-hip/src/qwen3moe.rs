@@ -555,6 +555,40 @@ impl<'a> HipQwen3Moe<'a> {
     /// # Errors
     /// [`HipError::Invalid`] for a token outside the vocabulary or a full context; [`HipError::Hip`] on a device fault.
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, HipError> {
+        self.step(token, true)
+    }
+
+    /// Reads `tokens` into the sequence without computing logits (prompt prefill: the head, and on a split model the
+    /// CPU tail's head matvec, are skipped; the state ends exactly as after [`Self::forward`] on each token).
+    ///
+    /// The chunk is checked before anything is written.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a token outside the vocabulary or a chunk that does not fit the context; a device fault.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
+        if self.pos + tokens.len() > self.context {
+            return Err(HipError::Invalid(format!(
+                "context {} is full",
+                self.context
+            )));
+        }
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.shape_vocab()) {
+            return Err(HipError::Invalid(format!(
+                "token {t} outside the vocabulary {}",
+                self.shape_vocab()
+            )));
+        }
+        for &t in tokens {
+            self.step(t, false)?;
+        }
+        Ok(())
+    }
+
+    fn shape_vocab(&self) -> usize {
+        self.shape.vocab
+    }
+
+    fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
         let s = &self.shape;
         if token as usize >= s.vocab {
             return Err(HipError::Invalid(format!(
@@ -687,9 +721,17 @@ impl<'a> HipQwen3Moe<'a> {
                     pos as u32,
                 )
                 .map_err(model_error)?;
-            let logits = self.cpu.head(&hidden).map_err(model_error)?;
+            let logits = if want_logits {
+                self.cpu.head(&hidden).map_err(model_error)?
+            } else {
+                Vec::new()
+            };
             self.pos += 1;
             return Ok(logits);
+        }
+        if !want_logits {
+            self.pos += 1;
+            return Ok(Vec::new());
         }
         let norm = self
             .output_norm

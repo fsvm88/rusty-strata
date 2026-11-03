@@ -112,6 +112,14 @@ fn qwen35moe_state_round_trips_through_a_slot() {
     for split in [1usize, n] {
         let mut a = HipQwen35::load_split(Hip::open().unwrap(), &set, 16, split).unwrap();
         let rows: Vec<Vec<f32>> = SEQ.iter().map(|&t| a.forward(t).unwrap()).collect();
+        let mut pf = HipQwen35::load_split(Hip::open().unwrap(), &set, 16, split).unwrap();
+        pf.prefill(&SEQ[..8]).unwrap();
+        assert_eq!(
+            pf.forward(SEQ[8]).unwrap(),
+            rows[8],
+            "split {split}: prefill"
+        );
+        assert!(pf.prefill(&[1; 100]).is_err());
         let mut b = HipQwen35::load_split(Hip::open().unwrap(), &set, 16, split).unwrap();
         for &t in &SEQ[..5] {
             b.forward(t).unwrap();
@@ -171,6 +179,10 @@ fn qwen4exp_state_round_trips_through_a_slot() {
     for (name, mask) in [("all", full), ("first two", partial)] {
         let mut a = HipQwen4::load_split(Hip::open().unwrap(), &set, 16, &mask).unwrap();
         let rows: Vec<Vec<f32>> = SEQ.iter().map(|&t| a.forward(t).unwrap()).collect();
+        let mut pf = HipQwen4::load_split(Hip::open().unwrap(), &set, 16, &mask).unwrap();
+        pf.prefill(&SEQ[..8]).unwrap();
+        assert_eq!(pf.forward(SEQ[8]).unwrap(), rows[8], "{name}: prefill");
+        assert!(pf.prefill(&[1; 100]).is_err());
         let mut b = HipQwen4::load_split(Hip::open().unwrap(), &set, 16, &mask).unwrap();
         for (i, &t) in SEQ[..5].iter().enumerate() {
             assert_eq!(

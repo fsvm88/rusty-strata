@@ -67,6 +67,16 @@ fn the_real_qwen3_file_timing_on_hip_and_cpu() {
         last = model.forward(tok).expect("hip forward");
     }
     let hip_prompt = t.elapsed();
+    // the same prompt through `prefill` (no logits: the head is skipped)
+    model.reset();
+    let t = Instant::now();
+    model.prefill(&prompt[..prompt.len() - 1]).expect("prefill");
+    model.forward(prompt[prompt.len() - 1]).expect("last");
+    let hip_prefill = t.elapsed();
+    model.reset();
+    for &tok in &prompt {
+        last = model.forward(tok).expect("hip forward");
+    }
     let t = Instant::now();
     let mut hip_tokens = Vec::new();
     for _ in 0..decode {
@@ -80,6 +90,7 @@ fn the_real_qwen3_file_timing_on_hip_and_cpu() {
     eprintln!(
         "split {split} of {} layers under {budget_mib} MiB\n\
          CPU  prompt {:.1} ms/token ({:.2} tok/s), decode {:.1} ms/token ({:.2} tok/s)\n\
+         HIP  prefill (no head) {:.1} ms/token ({:.2} tok/s)\n\
          HIP  prompt {:.1} ms/token ({:.2} tok/s), decode {:.1} ms/token ({:.2} tok/s)\n\
          greedy continuations equal: {}",
         model.total_layers(),
@@ -87,6 +98,8 @@ fn the_real_qwen3_file_timing_on_hip_and_cpu() {
         1000.0 / ms(cpu_prompt, prompt.len()),
         ms(cpu_decode, decode),
         1000.0 / ms(cpu_decode, decode),
+        ms(hip_prefill, prompt.len()),
+        1000.0 / ms(hip_prefill, prompt.len()),
         ms(hip_prompt, prompt.len()),
         1000.0 / ms(hip_prompt, prompt.len()),
         ms(hip_decode, decode),

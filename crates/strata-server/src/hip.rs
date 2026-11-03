@@ -69,6 +69,14 @@ impl LoadedModel {
             Self::Qwen4(m) => m.forward(token),
         }
     }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<(), strata_hip::HipError> {
+        match self {
+            Self::Qwen3(m) => m.prefill(tokens),
+            Self::Moe(m) => m.prefill(tokens),
+            Self::Qwen35(m) => m.prefill(tokens),
+            Self::Qwen4(m) => m.prefill(tokens),
+        }
+    }
     fn reset(&mut self) {
         match self {
             Self::Qwen3(m) => m.reset(),
@@ -222,6 +230,19 @@ impl Seq {
             }
         }
     }
+    /// Reads `tokens` without logits; the sequence is marked failed on an error.
+    fn prefill(&mut self, tokens: &[u32]) -> Result<(), strata_hip::HipError> {
+        match self.model.prefill(tokens) {
+            Ok(()) => {
+                self.history.extend_from_slice(tokens);
+                Ok(())
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
     fn reset(&mut self) {
         self.model.reset();
         self.history.clear();
@@ -340,6 +361,8 @@ pub struct HipEngine {
 /// How many saved sessions the engine keeps, and their byte budget (as the wgpu engine's, S19-R105).
 const SNAPSHOT_ENTRIES: usize = 6;
 const SNAPSHOT_BYTES: usize = 1 << 30;
+/// Prompt tokens read per `prefill` call, so a cancel is seen between pieces.
+const PREFILL_PIECE: usize = 64;
 
 /// Decoding options of the HIP engine.
 #[derive(Debug, Clone, Copy, Default)]
@@ -637,27 +660,41 @@ impl Engine for HipEngine {
         };
         req.prefill.start(req.ids.len(), reused);
         let mut logits = seed.unwrap_or_default();
-        for (i, &token) in req.ids[reused..].iter().enumerate() {
+        // Chunked prefill: only a token whose logits are used goes through the full path (the prompt's last token, and
+        // the token that ends a `strata_prefix` pin, whose slot file stores its logits). The rest are read without the
+        // head (`prefill`), in pieces so a cancel is seen between them.
+        let n = req.ids.len();
+        let pin = req.pin.filter(|&p| req.checkpoint && p < n && p > reused);
+        let mut at = reused;
+        while at < n {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(cancelled());
             }
-            logits = seq.step(token).map_err(map_step)?;
+            let needs_logits = |j: usize| j == n - 1 || pin == Some(j + 1);
+            let end = (at..n).find(|&j| needs_logits(j)).unwrap_or(n - 1);
+            let stop = end.min(at + PREFILL_PIECE);
+            if stop > at {
+                seq.prefill(&req.ids[at..stop]).map_err(map_step)?;
+                req.progress
+                    .fetch_add((stop - at) as u64, Ordering::Relaxed);
+                req.prefill.advance(stop);
+                at = stop;
+                continue;
+            }
+            logits = seq.step(req.ids[at]).map_err(map_step)?;
+            at += 1;
             // a `strata_prefix` pin inside the prompt: save the sequence at that length so a later request that shares
             // the prefix can restore it instead of reading it again (S10-R011)
-            if let Some(pin) = req.pin
-                && req.checkpoint
-                && pin < req.ids.len()
-                && pin > reused
-                && seq.history.len() == pin
+            if pin == Some(at)
                 && let Ok(bytes) = seq.model.slot_bytes(&seq.model_id, &seq.history, &logits)
             {
                 self.snapshots
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push(req.ids[..pin].to_vec(), bytes);
+                    .push(req.ids[..at].to_vec(), bytes);
             }
             req.progress.fetch_add(1, Ordering::Relaxed);
-            req.prefill.advance(reused + i + 1);
+            req.prefill.advance(at);
         }
         seq.last.clone_from(&logits);
         // The state at the prompt's end is a saved session too (S19-R105): an identical repeat or a shorter follow-up

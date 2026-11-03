@@ -97,6 +97,19 @@ macro_rules! seq_tests {
                     );
                 }
                 assert!(a.truncate_to(SEQ.len() + 1).is_err());
+                // prefill: the prompt without logits, then the last token: the same row, bit for bit
+                let mut p = $load(Hip::open().unwrap(), &set, split);
+                p.prefill(&SEQ[..SEQ.len() - 1]).expect("prefill");
+                assert_eq!(p.position(), SEQ.len() - 1);
+                assert_eq!(
+                    p.forward(SEQ[SEQ.len() - 1]).unwrap(),
+                    rows[SEQ.len() - 1],
+                    "split {split}: prefill"
+                );
+                // a chunk past the context or with a bad token writes nothing
+                assert!(p.prefill(&[1; 100]).is_err());
+                assert!(p.prefill(&[100_000]).is_err());
+                assert_eq!(p.position(), SEQ.len());
                 // state round trip through slot bytes into a fresh model
                 let mut b = $load(Hip::open().unwrap(), &set, split);
                 for &t in &SEQ[..4] {
