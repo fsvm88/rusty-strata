@@ -10,6 +10,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use crate::error::{Result, TokError};
+use crate::split::{Frag, partition};
 use crate::tokenizer::Tokenizer;
 
 /// U+2581, the space marker of SentencePiece (S02-R027, L3385-3387).
@@ -50,54 +51,6 @@ pub(crate) fn byte_fallback_ids(lookup: impl Fn(&str) -> Option<u32>) -> [u32; 2
             .unwrap_or(NONE);
     }
     out
-}
-
-/// A piece of the input after the special-literal split (S02-R029).
-enum Frag {
-    /// Raw text: the byte range `[start, end)` of the input.
-    Raw(usize, usize),
-    /// A special token that matched a literal.
-    Tok(u32),
-}
-
-/// Splits `text` on the literals `lits` (longest first, as the tokenizer keeps them), one literal at a time over all raw
-/// fragments (S02-R029, L3250-L3300). A literal whose first byte lies inside a `plain` span is skipped and the search goes
-/// on after it (S02-R045, a server extension).
-fn partition(text: &str, lits: &[(Box<str>, u32)], plain: &[(usize, usize)]) -> Vec<Frag> {
-    let mut frags = if text.is_empty() {
-        Vec::new()
-    } else {
-        vec![Frag::Raw(0, text.len())]
-    };
-    for (lit, id) in lits {
-        let mut next = Vec::with_capacity(frags.len() + 2);
-        for f in frags {
-            match f {
-                Frag::Tok(_) => next.push(f),
-                Frag::Raw(s, e) => {
-                    let (mut start, mut scan) = (s, s);
-                    while let Some(off) = text[scan..e].find(&**lit) {
-                        let m = scan + off;
-                        if plain.iter().any(|&(a, b)| a <= m && m < b) {
-                            scan = m + lit.len();
-                            continue;
-                        }
-                        if m > start {
-                            next.push(Frag::Raw(start, m));
-                        }
-                        next.push(Frag::Tok(*id));
-                        start = m + lit.len();
-                        scan = start;
-                    }
-                    if start < e {
-                        next.push(Frag::Raw(start, e));
-                    }
-                }
-            }
-        }
-        frags = next;
-    }
-    frags
 }
 
 /// Encodes `text` (S02-R027..R031, R033). BOS is not added here.
