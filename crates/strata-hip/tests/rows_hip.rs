@@ -315,13 +315,13 @@ fn the_row_batched_graph_kernels_equal_one_token_launches() {
             .unwrap();
     }
     assert_eq!(
-        dl(&hip, &kc_rows, cells * kw),
-        dl(&hip, &kc_one, cells * kw),
+        dl(&hip, &kc_rows, (pos0 + rows) * kw),
+        dl(&hip, &kc_one, (pos0 + rows) * kw),
         "keys"
     );
     assert_eq!(
-        dl(&hip, &vc_rows, cells * kw),
-        dl(&hip, &vc_one, cells * kw),
+        dl(&hip, &vc_rows, (pos0 + rows) * kw),
+        dl(&hip, &vc_one, (pos0 + rows) * kw),
         "values"
     );
     let stride = pos0 + rows; // >= n_pos0 + rows - 1

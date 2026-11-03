@@ -91,11 +91,12 @@ impl Hip {
                 w.bytes
             )));
         }
-        // SAFETY (all arms): `offset` is inside the buffer; the caller sized the activation, output and expert ids for
+        // SAFETY: `offset` is inside the buffer; the caller sized the activation, output and expert ids for
         // `sel`, as for the single-token launches.
         let wp = unsafe { w.ptr.cast::<u8>().add(offset) };
         let bad = |what: &str| HipError::Invalid(format!("{} matvec needs {what}", kind.name()));
         match (kind, act) {
+            // SAFETY: as above; the kernel reads `n_in` inputs per row and writes `n_out` outputs per row.
             (GgmlType::F32, RowsAct::F32(x)) => check("matvec_f32_rows", unsafe {
                 ffi::strata_hip_matvec_f32_rows(
                     wp.cast(),
@@ -107,6 +108,7 @@ impl Hip {
                     self.stream,
                 )
             }),
+            // SAFETY: as above; the kernel reads `n_in` inputs per row and writes `n_out` outputs per row.
             (GgmlType::F16, RowsAct::F32(x)) => check("matvec_f16_rows", unsafe {
                 ffi::strata_hip_matvec_f16_rows(
                     wp.cast(),
@@ -118,6 +120,7 @@ impl Hip {
                     self.stream,
                 )
             }),
+            // SAFETY: as above; the kernel reads `n_in` inputs per row and writes `n_out` outputs per row.
             (GgmlType::Bf16, RowsAct::F32(x)) => check("matvec_bf16_rows", unsafe {
                 ffi::strata_hip_matvec_bf16_rows(
                     wp.cast(),
@@ -129,6 +132,7 @@ impl Hip {
                     self.stream,
                 )
             }),
+            // SAFETY: as above; the kernel reads `n_in` inputs per row and writes `n_out` outputs per row.
             (GgmlType::Q8_0, RowsAct::Q8_0(d, qs)) => check("matvec_q8_0_rows", unsafe {
                 ffi::strata_hip_matvec_q8_0_rows(
                     wp,
@@ -166,6 +170,7 @@ impl Hip {
                     GgmlType::Iq2S => 22,
                     _ => 29,
                 };
+                // SAFETY: as above; the kernel reads `n_in` inputs per row and writes `n_out` outputs per row.
                 check("matvec_q8k_rows", unsafe {
                     ffi::strata_hip_matvec_q8k_rows(
                         id,
