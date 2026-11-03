@@ -243,3 +243,96 @@ fn qwen35moe_cpu_tail_layers_see_the_right_positions() {
     assert!(worst < 5e-2, "worst relative {worst:e}");
     let _ = std::fs::remove_file(&p);
 }
+
+// covers S20
+#[test]
+fn rope_scaling_on_the_recurrent_models_matches_the_cpu_engine() {
+    use strata_engine::rope::{RopeScalingArgs, RopeScalingType};
+    if hip_or_skip().is_none() {
+        return;
+    }
+    let args = RopeScalingArgs {
+        kind: Some(RopeScalingType::Yarn),
+        factor: Some(8.0),
+        orig_ctx: Some(8.0),
+        ..RopeScalingArgs::default()
+    };
+    // qwen35moe, with and without the imrope sections
+    for sections in [None, Some([2u32, 1, 1, 0])] {
+        let mut cfg = Cfg35::base(41, Kinds4::a(), GgmlType::Bf16);
+        cfg.sections = sections;
+        let p = std::env::temp_dir().join(format!(
+            "strata-hip-rope35-{}-{}.gguf",
+            sections.is_some(),
+            std::process::id()
+        ));
+        std::fs::write(&p, qwen35::write(&cfg)).unwrap();
+        let set = GgufSet::open(&p).unwrap();
+        let mut cpu = strata_engine::model::Qwen35Moe::load(&set).unwrap();
+        cpu.set_rope_scaling(args.resolve(&cpu.rope_scaling()).unwrap())
+            .unwrap();
+        let mut st = cpu.new_state();
+        let hip = Hip::open().unwrap();
+        hip.set_rope_args(Some(args));
+        let mut m = HipQwen35::load_split(hip, &set, 16, cfg.n_layer).unwrap();
+        let mut worst = 0f32;
+        for &t in &SEQ {
+            let want = cpu.forward(&mut st, t, None).unwrap();
+            let got = m.forward(t).unwrap();
+            let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+            for (&g, &w) in got.iter().zip(&want) {
+                worst = worst.max((g - w).abs() / scale);
+            }
+        }
+        eprintln!("qwen35moe yarn, sections {sections:?}: worst relative {worst:e}");
+        assert!(
+            worst < 1e-3,
+            "qwen35moe yarn sections {sections:?}: {worst:e}"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+    // qwen4exp (its own imrope sections come from the fixture), unscaled and scaled: the unscaled gap is the model's own
+    // (BF16 hyper-connections, libm in the gates), so the scaled gap must not exceed it by more than noise
+    let cfg = Cfg4::base(81, Kinds4::a(), GgmlType::Bf16);
+    let p = std::env::temp_dir().join(format!("strata-hip-rope4-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen4::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let mut gaps = Vec::new();
+    let mut hip_last = Vec::new();
+    for scaled in [false, true] {
+        let mut cpu = strata_engine::model4::Qwen4Exp::load(&set).unwrap();
+        let hip = Hip::open().unwrap();
+        if scaled {
+            cpu.set_rope_scaling(args.resolve(&cpu.rope_scaling()).unwrap())
+                .unwrap();
+            hip.set_rope_args(Some(args));
+        }
+        let mut st = cpu.new_state();
+        let mask = plan_layers(&set, 16, u64::MAX / 2).unwrap();
+        let mut m = HipQwen4::load_split(hip, &set, 16, &mask).unwrap();
+        let mut worst = 0f32;
+        let mut last = Vec::new();
+        for &t in &SEQ {
+            let want = cpu.forward(&mut st, t, None).unwrap();
+            let got = m.forward(t).unwrap();
+            let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+            for (&g, &w) in got.iter().zip(&want) {
+                worst = worst.max((g - w).abs() / scale);
+            }
+            last = got;
+        }
+        gaps.push(worst);
+        hip_last.push(last);
+    }
+    eprintln!(
+        "qwen4exp worst relative: unscaled {:e}, yarn {:e}",
+        gaps[0], gaps[1]
+    );
+    assert!(
+        gaps[1] < 1e-3 && gaps[1] < gaps[0] * 4.0 + 1e-5,
+        "qwen4exp yarn {:e} vs unscaled {:e}",
+        gaps[1],
+        gaps[0]
+    );
+    let _ = std::fs::remove_file(&p);
+}
