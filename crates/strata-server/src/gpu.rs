@@ -24,7 +24,8 @@ use strata_tok::{SpecialTokens, Tokenizer};
 
 use crate::device::Refusal;
 use crate::engine::{
-    Engine, EngineError, Finish, GenRequest, GenStats, SlotFail, SlotInfo, StepStats, Timed,
+    Engine, EngineError, Finish, GenRequest, GenStats, LoadInfo, SlotFail, SlotInfo, StepStats,
+    Timed,
 };
 use crate::spec_support::CountedDrafter;
 
@@ -92,6 +93,8 @@ pub struct GpuBackedEngine {
     /// rolled back, so a request that shares a prefix with one of them restores it rather than reading the prefix
     /// again. Bounded by [`SNAPSHOT_ENTRIES`] and [`SNAPSHOT_BYTES`]; dropped with the model.
     snapshots: Mutex<Vec<Snapshot>>,
+    /// What the last build reported about itself (S23-R017).
+    load_info: Mutex<Option<LoadInfo>>,
 }
 
 /// How many saved sessions the recurrent device engines keep (S19-R105), as the CPU engine's snapshot count
@@ -166,6 +169,14 @@ impl Live {
             Self::Dense(h) => h.device_lost().is_some(),
             Self::Qwen4(h) => h.device_lost().is_some(),
             Self::Qwen35(h) => h.device_lost().is_some(),
+        }
+    }
+
+    /// The phase split of the per-token path since the last call (S23-R010); only the dense engines measure it.
+    fn take_phases(&mut self) -> Option<[f64; 4]> {
+        match self {
+            Self::Dense(h) => Some(h.take_phase_secs()),
+            Self::Qwen4(_) | Self::Qwen35(_) => None,
         }
     }
 
@@ -244,6 +255,7 @@ impl GpuBackedEngine {
         options: GpuOptions,
         before_load: &[String],
     ) -> Result<Self, Refusal> {
+        let began = std::time::Instant::now();
         if options.kv_resident.is_some() && options.expert_cache_bytes.is_some() {
             return Err(Refusal::Option(
                 "a KV residency window and an expert cache together (the staged expert-cache executor has no per-token \
@@ -323,8 +335,10 @@ impl GpuBackedEngine {
             live: Mutex::new(None),
             session: Mutex::new(None),
             snapshots: Mutex::new(Vec::new()),
+            load_info: Mutex::new(None),
         };
         let live = engine.build()?;
+        engine.record_load(&live, began.elapsed().as_secs_f64());
         // bind the draft head once now, so a wrong file is a load refusal and not a mid-request failure (as the CPU
         // engine does, S06-R010). An embedded head (the model file itself) needs no path.
         if let Live::Qwen4(h) = &live {
@@ -359,6 +373,21 @@ impl GpuBackedEngine {
             }
             None => "not loaded".to_owned(),
         }
+    }
+
+    /// Notes the load for `load_info` (S23-R017): the architecture, the dominant quantisation and the placement's
+    /// out-of-memory retries.
+    fn record_load(&self, live: &Live, seconds: f64) {
+        *self
+            .load_info
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(LoadInfo {
+            arch: self.arch.name().to_owned(),
+            device: "gpu",
+            seconds,
+            quant: crate::engine::dominant_quant(self.set),
+            oom_retries: Some(live.placement().retries as u64),
+        });
     }
 
     fn slot(&self) -> MutexGuard<'_, Option<Live>> {
@@ -536,16 +565,23 @@ impl Engine for GpuBackedEngine {
             "prompt_chunk": out.prompt_chunk
         }))
     }
+    fn load_info(&self) -> Option<LoadInfo> {
+        self.load_info
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
     fn load(&self) -> Result<(), EngineError> {
         let mut g = self.slot();
         if g.is_none() {
             let _load =
                 tracing::info_span!(target: "strata::load", "load", model = %self.name).entered();
             let began = std::time::Instant::now();
-            *g = Some(
-                self.build()
-                    .map_err(|r| EngineError::Failed(r.to_string()))?,
-            );
+            let live = self
+                .build()
+                .map_err(|r| EngineError::Failed(r.to_string()))?;
+            self.record_load(&live, began.elapsed().as_secs_f64());
+            *g = Some(live);
             tracing::info!(target: "strata::load", model = %self.name, device = "gpu",
                 seconds = (began.elapsed().as_secs_f64() * 1e3).round() / 1e3, "model loaded");
             self.set_session(None);
@@ -942,6 +978,11 @@ impl Engine for GpuBackedEngine {
             }
             Err(DecodeError::Sampler(s)) => return Err(EngineError::Failed(s.to_string())),
         };
+        steps.drafter = (max_draft > 0).then_some(if mtp_drafter.is_some() {
+            "mtp"
+        } else {
+            "lookup"
+        });
         steps.layers_on_device = Some(run.h.split_k() as u64);
         steps.device_lost = Some(run.h.lost());
         // the live sequence's last logits, for a later slot save (S19-R103)
@@ -1000,6 +1041,9 @@ enum RunCheckpoint {
 
 impl Decoder for Run<'_> {
     type Checkpoint = RunCheckpoint;
+    fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
+        self.h.take_phases()
+    }
     fn feed(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         if let Some(e) = &self.err {
             return Err(ModelError::Unsupported(e.to_string()));

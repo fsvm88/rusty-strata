@@ -980,6 +980,7 @@ fn spawn_generation(
                 };
                 // per generation round, so the MCP loop's rounds (not `own`) count too
                 metrics.steps(&stats.steps);
+                metrics.spec(&stats.steps, stats.draft_proposed, stats.draft_accepted);
                 if own {
                     metrics.drafts(mid, stats.draft_proposed, stats.draft_accepted);
                     metrics.extras(

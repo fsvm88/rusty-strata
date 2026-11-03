@@ -160,6 +160,8 @@ struct Strata {
     expert_hits: Option<u64>,
     expert_misses: Option<u64>,
     expert_read_bytes: Option<u64>,
+    /// Per drafter (`lookup`, `mtp`): verify windows, draft tokens proposed and kept.
+    spec: BTreeMap<&'static str, [u64; 3]>,
     /// Queue wait of the request that just started (set by the ticket, read by `end`).
     queue_s: f64,
     /// Prompt tokens the prefix cache served for the running request.
@@ -189,6 +191,7 @@ impl Default for Strata {
             expert_hits: None,
             expert_misses: None,
             expert_read_bytes: None,
+            spec: BTreeMap::new(),
             queue_s: 0.0,
             reused_now: 0,
             load: None,
@@ -615,12 +618,41 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
         "counter",
         &ops,
     );
-    if i.totals.draft_tokens > 0 {
+    let rounds: Vec<(String, f64)> = m
+        .spec
+        .iter()
+        .map(|(d, v)| (format!(",drafter=\"{d}\""), v[0] as f64))
+        .collect();
+    family(
+        out,
+        lab,
+        "spec_rounds_total",
+        "Speculation verify windows run, by drafter.",
+        "counter",
+        &rounds,
+    );
+    // a drafter that proposes nothing countable (the CPU lookup drafter) has no ratio
+    let ratios: Vec<(String, f64)> = m
+        .spec
+        .iter()
+        .filter(|(_, v)| v[1] > 0)
+        .map(|(d, v)| (format!(",drafter=\"{d}\""), v[2] as f64 / v[1] as f64))
+        .collect();
+    if !ratios.is_empty() {
         family(
             out,
             lab,
             "spec_accept_ratio",
-            "Accepted over offered draft tokens, all drafters together.",
+            "Accepted over offered draft tokens, by drafter.",
+            "gauge",
+            &ratios,
+        );
+    } else if m.spec.is_empty() && i.totals.draft_tokens > 0 {
+        family(
+            out,
+            lab,
+            "spec_accept_ratio",
+            "Accepted over offered draft tokens, all drafters together (no drafter was reported).",
             "gauge",
             &one(Some(
                 i.totals.accepted_tokens as f64 / i.totals.draft_tokens as f64,
@@ -643,8 +675,11 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
         ),
         (
             "oom_retries_total",
-            "Allocation retries with fewer device layers.",
-            m.oom_retries,
+            "Allocation retries with fewer device layers (steps plus the load-time placement).",
+            match (m.oom_retries, m.load.as_ref().and_then(|l| l.oom_retries)) {
+                (Some(a), Some(b)) => Some(a + b),
+                (a, b) => a.or(b),
+            },
         ),
         (
             "expert_cache_hits_total",
@@ -724,7 +759,14 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
             "The loaded model (1 = loaded).",
             "gauge",
             &[(
-                format!(",arch=\"{}\",device=\"{}\"", escape(&l.arch), l.device),
+                format!(
+                    ",arch=\"{}\",device=\"{}\"{}",
+                    escape(&l.arch),
+                    l.device,
+                    l.quant
+                        .as_ref()
+                        .map_or_else(String::new, |q| format!(",quant=\"{}\"", escape(q)))
+                ),
                 1.0,
             )],
         );
@@ -1247,6 +1289,17 @@ impl Metrics {
             }
             m.lost_now = lost;
         }
+    }
+
+    /// Speculation of one generation (S23-R012): the drafter's verify windows and its draft counts; nothing is
+    /// recorded for a request that did not draft.
+    pub fn spec(&self, steps: &StepStats, proposed: usize, accepted: usize) {
+        let Some(d) = steps.drafter else { return };
+        let mut i = self.lock();
+        let e = i.strata.spec.entry(d).or_default();
+        e[0] += steps.spec_rounds.unwrap_or(0);
+        e[1] += proposed as u64;
+        e[2] += accepted as u64;
     }
 
     /// One slot save or restore finished (S23-R014); `tokens` are the restored prompt tokens on success.

@@ -230,6 +230,17 @@ pub trait Decoder {
     fn checkpoint(&self) -> Self::Checkpoint;
     /// Returns to a point noted earlier.
     fn restore(&mut self, ck: &Self::Checkpoint);
+    /// Profiling hook (S23-R010): [`decode`] reports the seconds one sampler call took. The default ignores it; it
+    /// changes no result.
+    fn note_sample(&mut self, secs: f64) {
+        let _ = secs;
+    }
+    /// Profiling hook (S23-R010): the seconds spent since the last call in the pass phases the decoder can split
+    /// (`[embed, layers_device, layers_cpu, head]`, `0.0` = not separately measured), reset by the call. `None` (the
+    /// default) = the decoder cannot split a pass. Read-only: it changes no result.
+    fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
+        None
+    }
 }
 
 /// Why decoding ended.
@@ -430,7 +441,12 @@ pub fn decode<D: Decoder>(
         }
         let next = match pending.take() {
             Some(t) => t,
-            None => sample_token(&logits, &history, p.sampling, produced as u64)?,
+            None => {
+                let t = std::time::Instant::now();
+                let tok = sample_token(&logits, &history, p.sampling, produced as u64)?;
+                d.note_sample(t.elapsed().as_secs_f64());
+                tok
+            }
         };
         if p.stop.contains(&next) {
             return Ok((produced, Ending::Stop));
@@ -490,7 +506,9 @@ pub fn decode<D: Decoder>(
                     break;
                 }
                 let draw = p.sampling.counter.wrapping_add(produced as u64);
+                let t = std::time::Instant::now();
                 let (ids, ex) = sample_distribution(row, &history, p.sampling)?;
+                d.note_sample(t.elapsed().as_secs_f64());
                 let plist: Vec<(u32, f64)> = ids.into_iter().zip(ex).collect();
                 let u_accept = philox_uniform(p.sampling.seed, draw | SPEC_CTR_ACCEPT);
                 let u_resid = philox_uniform(p.sampling.seed, draw | SPEC_CTR_RESID);
@@ -511,7 +529,9 @@ pub fn decode<D: Decoder>(
                 pending = Some(token);
                 break;
             }
+            let t = std::time::Instant::now();
             let pick = sample_token(row, &history, p.sampling, produced as u64)?;
+            d.note_sample(t.elapsed().as_secs_f64());
             if pick != draft || p.stop.contains(&pick) {
                 break;
             }

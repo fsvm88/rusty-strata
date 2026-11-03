@@ -104,6 +104,10 @@ pub struct StepStats {
     pub oom_retries: Option<u64>,
     /// The device was lost (and the request replayed on the CPU); `None` = the backend cannot report it.
     pub device_lost: Option<bool>,
+    /// Verify windows run (speculation rounds); `None` when the request did not draft.
+    pub spec_rounds: Option<u64>,
+    /// The drafter of the request (`lookup` or `mtp`); `None` when it did not draft. The later value wins on merge.
+    pub drafter: Option<&'static str>,
 }
 
 impl StepStats {
@@ -136,6 +140,8 @@ impl StepStats {
         self.expert_cache_read_bytes =
             sum(self.expert_cache_read_bytes, other.expert_cache_read_bytes);
         self.oom_retries = sum(self.oom_retries, other.oom_retries);
+        self.spec_rounds = sum(self.spec_rounds, other.spec_rounds);
+        self.drafter = other.drafter.or(self.drafter);
         self.layers_on_device = other.layers_on_device.or(self.layers_on_device);
         self.device_lost = match (self.device_lost, other.device_lost) {
             (Some(a), Some(b)) => Some(a || b),
@@ -144,8 +150,13 @@ impl StepStats {
     }
 }
 
-/// Times the forward calls of a [`Decoder`] into a [`StepStats`] (`Phase::Forward`): `Instant::now` twice per call,
-/// no change to what the inner decoder computes.
+/// Times the forward calls of a [`Decoder`] into a [`StepStats`]: `Instant::now` twice per call, no change to what the
+/// inner decoder computes (S23-R010).
+///
+/// A decoder that cannot split a pass (the CPU engine) gets the whole call as `Phase::Forward`. A decoder that
+/// reports a split through [`Decoder::take_phase_secs`] (the hybrid device engines) gets those phases, and
+/// `Phase::Forward` holds only the rest of the call, the time no phase accounts for, so the two never cover the same
+/// seconds. The sampler's time arrives through [`Decoder::note_sample`] as `Phase::Sample`, outside the feed calls.
 pub struct Timed<'a, D: Decoder> {
     inner: &'a mut D,
     stats: &'a mut StepStats,
@@ -154,14 +165,41 @@ pub struct Timed<'a, D: Decoder> {
 impl<'a, D: Decoder> Timed<'a, D> {
     /// Wraps `inner`; the time of each feed goes into `stats`.
     pub fn new(inner: &'a mut D, stats: &'a mut StepStats) -> Self {
+        // phase time the inner decoder gathered before this wrapper (the prompt read) is not this call's
+        let _ = inner.take_phase_secs();
         Self { inner, stats }
     }
 
-    fn time<T>(&mut self, f: impl FnOnce(&mut D) -> T) -> T {
+    fn time<T>(&mut self, windows: bool, f: impl FnOnce(&mut D) -> T) -> T {
         let t = std::time::Instant::now();
         let out = f(self.inner);
-        self.stats
-            .add_phase(Phase::Forward, t.elapsed().as_secs_f64());
+        let wall = t.elapsed().as_secs_f64();
+        if windows {
+            self.stats.spec_rounds = Some(self.stats.spec_rounds.unwrap_or(0) + 1);
+        }
+        match self.inner.take_phase_secs() {
+            Some(split) => {
+                let mut covered = 0.0;
+                for (phase, secs) in [
+                    Phase::Embed,
+                    Phase::LayersDevice,
+                    Phase::LayersCpu,
+                    Phase::Head,
+                ]
+                .into_iter()
+                .zip(split)
+                {
+                    if secs > 0.0 {
+                        self.stats.add_phase(phase, secs);
+                        covered += secs;
+                    }
+                }
+                if wall > covered {
+                    self.stats.add_phase(Phase::Forward, wall - covered);
+                }
+            }
+            None => self.stats.add_phase(Phase::Forward, wall),
+        }
         out
     }
 }
@@ -169,23 +207,30 @@ impl<'a, D: Decoder> Timed<'a, D> {
 impl<D: Decoder> Decoder for Timed<'_, D> {
     type Checkpoint = D::Checkpoint;
     fn feed(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
-        self.time(|d| d.feed(tokens))
+        self.time(false, |d| d.feed(tokens))
     }
     fn feed_all(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
-        self.time(|d| d.feed_all(tokens))
+        self.time(true, |d| d.feed_all(tokens))
     }
     fn feed_traced(
         &mut self,
         tokens: &[u32],
         all_rows: bool,
     ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
-        self.time(|d| d.feed_traced(tokens, all_rows))
+        self.time(all_rows, |d| d.feed_traced(tokens, all_rows))
     }
     fn checkpoint(&self) -> D::Checkpoint {
         self.inner.checkpoint()
     }
     fn restore(&mut self, ck: &D::Checkpoint) {
         self.inner.restore(ck);
+    }
+    fn note_sample(&mut self, secs: f64) {
+        self.stats.add_phase(Phase::Sample, secs);
+        self.inner.note_sample(secs);
+    }
+    fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
+        None
     }
 }
 
@@ -198,6 +243,24 @@ pub struct LoadInfo {
     pub device: &'static str,
     /// Seconds the load took.
     pub seconds: f64,
+    /// The quantisation that holds most of the file's tensor bytes (lower-case GGML type name), when known.
+    pub quant: Option<String>,
+    /// Device builds retried with fewer layers at load (`Placement::retries`); `None` where the backend has none.
+    pub oom_retries: Option<u64>,
+}
+
+/// The GGML type that holds most tensor bytes of `set` (the `quant` label of `strata:model_info`, S23-R017).
+#[must_use]
+pub fn dominant_quant(set: &strata_gguf::GgufSet) -> Option<String> {
+    let mut bytes: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for name in set.tensor_names() {
+        if let Some(t) = set.tensor_info(name) {
+            *bytes
+                .entry(format!("{:?}", t.ty).to_lowercase())
+                .or_default() += t.n_bytes().unwrap_or(0);
+        }
+    }
+    bytes.into_iter().max_by_key(|(_, b)| *b).map(|(t, _)| t)
 }
 
 /// Engine failures.

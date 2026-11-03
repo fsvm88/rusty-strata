@@ -392,13 +392,24 @@ async fn the_cpu_engine_reports_the_forward_phase_and_its_load() {
     )
     .unwrap_or_else(|| panic!("forward phase missing:\n{t}"));
     assert!(fwd > 0.0, "{fwd}");
-    // the CPU wrapper cannot split a pass: no other phase, no device series
-    for p in ["embed", "layers_device", "layers_cpu", "head", "sample"] {
+    // the CPU engine cannot split a pass without timers inside the reference engine: forward plus the sampler's time
+    let smp = value(
+        &t,
+        r#"strata:step_seconds_total{model_name="m",phase="sample"}"#,
+    )
+    .unwrap_or_else(|| panic!("sample phase missing:\n{t}"));
+    assert!(smp > 0.0, "{smp}");
+    for p in ["embed", "layers_device", "layers_cpu", "head"] {
         assert!(!t.contains(&format!("phase=\"{p}\"")), "{p}");
     }
     assert!(!t.contains("strata:layers_on_device"));
+    // phases never exceed the request's wall time (the one request ran alone)
+    let wall = value(&t, r#"strata:request_duration_seconds_sum{model_name="m"}"#).unwrap();
+    assert!(fwd + smp <= wall + 1e-6, "{fwd} + {smp} > {wall}");
     assert!(
-        t.contains(r#"strata:model_info{model_name="m",arch="qwen3moe",device="cpu"} 1"#),
+        t.lines().any(|l| l.starts_with(
+            r#"strata:model_info{model_name="m",arch="qwen3moe",device="cpu",quant=""#
+        ) && l.ends_with("} 1")),
         "{t}"
     );
     assert!(value(&t, r#"strata:load_seconds{model_name="m"}"#).unwrap() > 0.0);
@@ -409,4 +420,190 @@ async fn the_cpu_engine_reports_the_forward_phase_and_its_load() {
         ),
         Some(1.0)
     );
+}
+
+/// A decoder that reports a split: a stand-in for the hybrid device engines.
+struct Splitting {
+    secs: [f64; 4],
+}
+
+impl strata_engine::speculate::Decoder for Splitting {
+    type Checkpoint = ();
+    fn feed(&mut self, _t: &[u32]) -> Result<Vec<f32>, strata_engine::model::ModelError> {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        self.secs = [0.0, 0.004, 0.006, 0.002];
+        Ok(vec![0.0])
+    }
+    fn feed_all(&mut self, t: &[u32]) -> Result<Vec<f32>, strata_engine::model::ModelError> {
+        self.feed(t)
+    }
+    fn checkpoint(&self) {}
+    fn restore(&mut self, (): &()) {}
+    fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
+        Some(std::mem::take(&mut self.secs))
+    }
+}
+
+// covers S23-R010
+#[test]
+fn a_split_decoder_never_double_counts_phases_and_forward() {
+    use strata_engine::speculate::Decoder;
+    let mut inner = Splitting {
+        secs: [9.0; 4], // gathered before the wrapper: discarded
+    };
+    let mut steps = StepStats::default();
+    let t = std::time::Instant::now();
+    {
+        let mut timed = strata_server::engine::Timed::new(&mut inner, &mut steps);
+        timed.feed(&[1]).unwrap();
+        timed.feed_all(&[1, 2]).unwrap();
+        timed.note_sample(0.001);
+    }
+    let wall = t.elapsed().as_secs_f64();
+    assert_eq!(
+        steps.phase(Phase::Embed),
+        None,
+        "a zero phase is not measured"
+    );
+    assert!((steps.phase(Phase::LayersDevice).unwrap() - 0.008).abs() < 1e-9);
+    assert!((steps.phase(Phase::LayersCpu).unwrap() - 0.012).abs() < 1e-9);
+    assert!((steps.phase(Phase::Head).unwrap() - 0.004).abs() < 1e-9);
+    assert_eq!(steps.phase(Phase::Sample), Some(0.001));
+    assert_eq!(steps.spec_rounds, Some(1), "one verify window");
+    let feeds: f64 = [
+        Phase::Embed,
+        Phase::LayersDevice,
+        Phase::LayersCpu,
+        Phase::Head,
+        Phase::Forward,
+    ]
+    .iter()
+    .filter_map(|p| steps.phase(*p))
+    .sum();
+    // the split plus the unattributed rest is the feed time: no second is counted twice
+    assert!(feeds <= wall + 1e-6, "{feeds} > {wall}");
+    assert!(feeds >= 0.039, "two 20 ms feeds: {feeds}");
+    assert!(steps.phase(Phase::Forward).unwrap() > 0.0);
+}
+
+/// Series the CPU synthetic engine must expose, and ones it cannot supply (S23-R018).
+const CPU_WIRED: [&str; 5] = [
+    r#"phase="forward""#,
+    r#"phase="sample""#,
+    "strata:model_info",
+    "strata:load_seconds",
+    "strata:http_requests_total",
+];
+const CPU_NOT_WIRED: [&str; 8] = [
+    r#"phase="embed""#,
+    r#"phase="layers_device""#,
+    r#"phase="layers_cpu""#,
+    r#"phase="head""#,
+    "strata:expert_cache_hits_total",
+    "strata:kv_bytes",
+    r#"kind="checkpoint""#,
+    "strata:oom_retries_total",
+];
+
+// covers S23-R018
+#[tokio::test(flavor = "multi_thread")]
+async fn the_r018_table_matches_what_the_cpu_engine_serves() {
+    let path = q3_fixture("table");
+    let e = Arc::new(CpuEngine::open_lazy(&path, "m", 1024).unwrap());
+    let a = router(e, ServerConfig::default());
+    assert_eq!(chat(&a, "ab").await, StatusCode::OK);
+    let t = prom(&a).await;
+    std::fs::remove_file(&path).unwrap();
+    assert_valid_exposition(&t);
+    let spec = include_str!("../../../ai-docs/specs/S23-logging.md");
+    let table: Vec<&str> = spec.lines().filter(|l| l.starts_with("| ")).collect();
+    for w in CPU_WIRED {
+        assert!(t.contains(w), "{w} must be served:\n{t}");
+    }
+    // a request that does not draft has no drafter series
+    assert!(!t.contains("strata:spec_rounds_total"), "{t}");
+    for n in CPU_NOT_WIRED {
+        assert!(!t.contains(n), "{n} must not be served:\n{t}");
+    }
+    // the table names each of them on a row that says so (a row may mix states per backend)
+    let names = |s: &str| {
+        s.trim_start_matches("phase=")
+            .trim_matches('"')
+            .trim_start_matches("kind=")
+            .trim_matches('"')
+            .trim_start_matches("strata:")
+            .to_owned()
+    };
+    for w in CPU_WIRED {
+        let n = names(w);
+        assert!(
+            table.iter().any(|r| r.contains(&n) && r.contains("wired")),
+            "the S23-R018 table has no wired row for {n}"
+        );
+    }
+    for n in CPU_NOT_WIRED {
+        // the table writes the three expert-cache counters as one row
+        let n = names(n)
+            .trim_end_matches("_total")
+            .replace("expert_cache_hits", "expert_cache");
+        assert!(
+            table.iter().any(|r| r.contains(&n) && r.contains("not")),
+            "the S23-R018 table has no not-wired row for {n}"
+        );
+    }
+}
+
+// covers S23-R012, S23-R018
+#[test]
+fn speculation_is_counted_per_drafter_and_load_retries_show() {
+    let m = Metrics::new("m", 128);
+    let mtp = StepStats {
+        drafter: Some("mtp"),
+        spec_rounds: Some(3),
+        ..StepStats::default()
+    };
+    m.spec(&mtp, 9, 6);
+    let lookup = StepStats {
+        drafter: Some("lookup"),
+        spec_rounds: Some(2),
+        ..StepStats::default()
+    };
+    m.spec(&lookup, 0, 0);
+    m.spec(&StepStats::default(), 5, 5); // no drafter: nothing recorded
+    m.set_load_info(Some(strata_server::engine::LoadInfo {
+        arch: "qwen3moe".into(),
+        device: "gpu",
+        seconds: 1.5,
+        quant: Some("q4k".into()),
+        oom_retries: Some(2),
+    }));
+    let t = m.prometheus();
+    assert_valid_exposition(&t);
+    assert_eq!(
+        value(
+            &t,
+            r#"strata:spec_rounds_total{model_name="m",drafter="mtp"}"#
+        ),
+        Some(3.0)
+    );
+    assert_eq!(
+        value(
+            &t,
+            r#"strata:spec_rounds_total{model_name="m",drafter="lookup"}"#
+        ),
+        Some(2.0)
+    );
+    assert_eq!(
+        value(
+            &t,
+            r#"strata:spec_accept_ratio{model_name="m",drafter="mtp"}"#
+        ),
+        Some(6.0 / 9.0)
+    );
+    assert!(!t.contains(r#"spec_accept_ratio{model_name="m",drafter="lookup""#));
+    assert_eq!(
+        value(&t, r#"strata:oom_retries_total{model_name="m"}"#),
+        Some(2.0)
+    );
+    assert!(t.contains(r#"device="gpu",quant="q4k"} 1"#), "{t}");
 }

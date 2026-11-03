@@ -724,6 +724,8 @@ impl CpuEngine {
                 .to_owned(),
             device: "cpu",
             seconds: began.elapsed().as_secs_f64(),
+            quant: crate::engine::dominant_quant(&m.set),
+            oom_retries: None,
         });
         *slot = Some(m.clone());
         Ok(m)
@@ -1091,6 +1093,8 @@ impl Engine for CpuEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             mtp.as_ref().map(MtpDrafter::stats);
         let drafts = mtp.as_ref().map(MtpDrafter::stats).unwrap_or_default();
+        steps.drafter =
+            (self.spec_draft > 0).then_some(if mtp.is_some() { "mtp" } else { "lookup" });
         if mtp.is_some() {
             tracing::info!(target: "strata::request", draft_proposed = drafts.proposed,
                 draft_accepted = drafts.accepted, draft_rounds = drafts.rounds,

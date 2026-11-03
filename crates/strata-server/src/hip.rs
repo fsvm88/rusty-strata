@@ -30,7 +30,8 @@ use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
 
 use crate::engine::{
-    Engine, EngineError, Finish, GenRequest, GenStats, SlotFail, SlotInfo, StepStats, Timed,
+    Engine, EngineError, Finish, GenRequest, GenStats, LoadInfo, SlotFail, SlotInfo, StepStats,
+    Timed,
 };
 use crate::spec_support::{CountedDrafter, SnapshotCache};
 
@@ -428,6 +429,8 @@ pub struct HipEngine {
     mtp_ids: Mutex<Option<Vec<u32>>>,
     /// Saved sessions (a `strata_prefix` pin, S10-R011), newest last; dropped with the model.
     snapshots: Mutex<SnapshotCache>,
+    /// What the last load reported about itself (S23-R017).
+    load_info: Mutex<Option<LoadInfo>>,
 }
 
 /// How many saved sessions the engine keeps, and their byte budget (as the wgpu engine's, S19-R105).
@@ -570,6 +573,7 @@ impl HipEngine {
             mtp_set: Mutex::new(None),
             mtp_ids: Mutex::new(None),
             snapshots: Mutex::new(SnapshotCache::new(SNAPSHOT_ENTRIES, SNAPSHOT_BYTES)),
+            load_info: Mutex::new(None),
         })
     }
 
@@ -727,8 +731,27 @@ impl Engine for HipEngine {
         .map_err(|e| EngineError::Failed(e.to_string()))?;
         tracing::info!(target: "strata::load", model = %self.name, device = "hip",
             seconds = (began.elapsed().as_secs_f64() * 1e3).round() / 1e3, "model loaded");
+        *self
+            .load_info
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(LoadInfo {
+            arch: Arch::from_gguf(loaded.view)
+                .map_or("unknown", Arch::name)
+                .to_owned(),
+            device: "hip",
+            seconds: began.elapsed().as_secs_f64(),
+            quant: crate::engine::dominant_quant(loaded.view),
+            // the HIP layer split has no allocation retry
+            oom_retries: None,
+        });
         *self.model.lock().expect("model mutex") = Some(Arc::new(loaded));
         Ok(())
+    }
+    fn load_info(&self) -> Option<LoadInfo> {
+        self.load_info
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn unload(&self) -> bool {
@@ -1087,6 +1110,12 @@ impl Engine for HipEngine {
                 .push(seq.history.clone(), bytes);
         }
         let mtp_stats = mtp_drafter.as_ref().map(MtpDrafter::stats);
+        steps.layers_on_device = Some(seq.model.device_layers() as u64);
+        steps.drafter = (max_draft > 0).then_some(if mtp_drafter.is_some() {
+            "mtp"
+        } else {
+            "lookup"
+        });
         Ok(GenStats {
             completion_tokens: produced,
             cached_tokens: reused,

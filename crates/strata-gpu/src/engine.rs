@@ -985,6 +985,9 @@ pub struct HybridEngine<'a> {
     expert_resident: Vec<Vec<u32>>,
     /// Routed-expert counts per device layer and expert since the load (S08-R013); empty when not staged.
     expert_counts: Vec<Vec<u64>>,
+    /// Nanoseconds the per-token path (`step_logits`) spent in `[embed, device layers, CPU layers, head]` since the
+    /// last [`HybridEngine::take_phase_secs`] (S23-R010); read-only profiling, no numeric effect.
+    phase_ns: [u64; 4],
 }
 
 impl<'a> HybridEngine<'a> {
@@ -1271,7 +1274,16 @@ impl<'a> HybridEngine<'a> {
                 retries,
             },
             device_lost: None,
+            phase_ns: [0; 4],
         })
+    }
+
+    /// The seconds the per-token path (`step_logits`) spent in `[embed, layers_device, layers_cpu, head]` since the
+    /// last call, then zero (S23-R010). The device prefix embeds on the device, so `embed` is only the CPU lookup of
+    /// an engine with no device layers (`K = 0`), and a whole-model device engine (`K = N`) has its head in
+    /// `layers_device`. The verify-window and prompt paths are not split: their time is in no phase.
+    pub fn take_phase_secs(&mut self) -> [f64; 4] {
+        std::mem::take(&mut self.phase_ns).map(|ns| ns as f64 / 1e9)
     }
 
     /// The family.
@@ -2111,6 +2123,7 @@ impl<'a> HybridEngine<'a> {
                 unreachable!("checked above")
             };
             let mut hidden = Vec::new();
+            let t_dev = std::time::Instant::now();
             for (i, st) in stacks.iter_mut().enumerate() {
                 let host = tail.model.routed_moe(i);
                 let out = if i == 0 {
@@ -2137,12 +2150,17 @@ impl<'a> HybridEngine<'a> {
                     self.n_embd
                 ))));
             }
+            let t_cpu = std::time::Instant::now();
             let pos = tail.state.pos;
             let x = tail
                 .model
                 .forward_layers(&mut tail.state, hidden, self.k..self.n, pos)
                 .map_err(EngineError::Cpu)?;
+            let t_head = std::time::Instant::now();
             let logits = tail.model.head(&x).map_err(EngineError::Cpu)?;
+            self.phase_ns[1] += (t_cpu - t_dev).as_nanos() as u64;
+            self.phase_ns[2] += (t_head - t_cpu).as_nanos() as u64;
+            self.phase_ns[3] += t_head.elapsed().as_nanos() as u64;
             tail.state.pos += 1;
             self.pos += 1;
             return Ok((greedy(&logits), logits));
@@ -2154,8 +2172,10 @@ impl<'a> HybridEngine<'a> {
                         "a staged expert-cache engine needs a CPU tail".into(),
                     )));
                 };
+                let t = std::time::Instant::now();
                 let out = dev.forward_token(gpu, token)?;
                 let logits = dev.logits_host(gpu)?;
+                self.phase_ns[1] += t.elapsed().as_nanos() as u64;
                 self.pos += 1;
                 Ok((out.token, logits))
             }
@@ -2168,6 +2188,8 @@ impl<'a> HybridEngine<'a> {
                     None
                 };
                 let host = host.as_ref();
+                let t0 = std::time::Instant::now();
+                let on_device = device.is_some();
                 let x = match device {
                     Some(dev) => match dev.single_mut() {
                         Some(s) => s.forward_prefix_with_host(gpu, token, host)?.hidden,
@@ -2182,12 +2204,17 @@ impl<'a> HybridEngine<'a> {
                         self.n_embd
                     ))));
                 }
+                let t1 = std::time::Instant::now();
                 let pos = tail.state.pos;
                 let x = tail
                     .model
                     .forward_layers(&mut tail.state, x, self.k..self.n, pos)
                     .map_err(EngineError::Cpu)?;
+                let t2 = std::time::Instant::now();
                 let logits = tail.model.head(&x).map_err(EngineError::Cpu)?;
+                self.phase_ns[usize::from(on_device)] += (t1 - t0).as_nanos() as u64;
+                self.phase_ns[2] += (t2 - t1).as_nanos() as u64;
+                self.phase_ns[3] += t2.elapsed().as_nanos() as u64;
                 tail.state.pos += 1;
                 self.pos += 1;
                 Ok((greedy(&logits), logits))
