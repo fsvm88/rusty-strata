@@ -158,7 +158,8 @@ __device__ __forceinline__ uint16_t f32_to_bf16(float x) {
 // ggml_v_expf for one lane (llama.cpp's AVX2 kernel; S17c-U12). fma order and the special-case bit paths match.
 __device__ __forceinline__ float expf_ggml(float x) {
     const float r = 12'582'912.0f;  // 0x1.8p23
-    const float z = fmaf(x, 1.4426950216293335f, r);
+    // the engine's literals as Rust rounds them (log2e is 0x3fb8aa3c, not the nearest float 0x3fb8aa3b)
+    const float z = fmaf(x, __uint_as_float(0x3fb8aa3cu), r);
     const float n = fadd(z, -r);
     const float inner = fmaf(-n, 0.693145751953125f, x);
     const float b = fmaf(-n, 1.428606765330187e-06f, inner);
@@ -166,7 +167,7 @@ __device__ __forceinline__ float expf_ggml(float x) {
     const float k = __uint_as_float(e + 0x3f80'0000u);
     const bool c = fabsf(n) > 126.0f;
     const float u = fmul(b, b);
-    const float t1 = fmaf(0.008247390389442444f, b, 0.04189976677298546f);
+    const float t1 = fmaf(0.008247390389442444f, b, __uint_as_float(0x3d2b9f18u));
     const float t2 = fmaf(0.16668395698070526f, b, 0.4999912679195404f);
     const float j = fmaf(fmaf(t1, u, t2), u, fmul(0.9999994039535522f, b));
     if (!c) {
@@ -355,6 +356,38 @@ __device__ float dot_f32_order_cells(const float* a, int stride, const float* b,
     return sumf;
 }
 
+
+// The host C library's `expf` (glibc/musl `expf.c`: a 32-entry table of 2^(i/32) and one polynomial in double), ported so
+// the scalar `exp` that the CPU engine calls (softmax tails, gates) is the CPU's bit for bit. Checked against the host's
+// `f32::exp` on 60 million random inputs in [-80, 10]: one float in that run differs. |x| >= 88 (overflow, underflow,
+// NaN) falls back to the device's `expf`. The scalings by 32 are exact powers of two.
+__device__ const unsigned long long exp2f_table[32] = {0x3ff0000000000000ull, 0x3fefd9b0d3158574ull, 0x3fefb5586cf9890full, 0x3fef9301d0125b51ull, 0x3fef72b83c7d517bull, 0x3fef54873168b9aaull, 0x3fef387a6e756238ull, 0x3fef1e9df51fdee1ull, 0x3fef06fe0a31b715ull, 0x3feef1a7373aa9cbull, 0x3feedea64c123422ull, 0x3feece086061892dull, 0x3feebfdad5362a27ull, 0x3feeb42b569d4f82ull, 0x3feeab07dd485429ull, 0x3feea47eb03a5585ull, 0x3feea09e667f3bcdull, 0x3fee9f75e8ec5f74ull, 0x3feea11473eb0187ull, 0x3feea589994cce13ull, 0x3feeace5422aa0dbull, 0x3feeb737b0cdc5e5ull, 0x3feec49182a3f090ull, 0x3feed503b23e255dull, 0x3feee89f995ad3adull, 0x3feeff76f2fb5e47ull, 0x3fef199bdd85529cull, 0x3fef3720dcef9069ull, 0x3fef5818dcfba487ull, 0x3fef7c97337b9b5full, 0x3fefa4afa2a490daull, 0x3fefd0765b6e4540ull};
+
+__device__ float expf_libm(float x) {
+    if (!(fabsf(x) < 88.0f)) {
+        return expf(x);
+    }
+    const double inv_ln2_n = __longlong_as_double(0x3ff71547652b82feLL) * 32.0;
+    const double c0 = __longlong_as_double(0x3fac6af84b912394LL) * (1.0 / 32768.0);
+    const double c1 = __longlong_as_double(0x3fcebfce50fac4f3LL) * (1.0 / 1024.0);
+    const double c2 = __longlong_as_double(0x3fe62e42ff0c52d6LL) * (1.0 / 32.0);
+    const double shift = __longlong_as_double(0x4338000000000000LL);  // 0x1.8p52
+    const double z = inv_ln2_n * double(x);
+    double kd = z + shift;
+    const unsigned long long ki = __double_as_longlong(kd);
+    kd -= shift;
+    const double r = z - kd;
+    unsigned long long t = exp2f_table[ki % 32ull];
+    t += ki << 47;
+    const double s = __longlong_as_double((long long)t);
+    const double zz = c0 * r + c1;
+    const double r2 = r * r;
+    double y = c2 * r + 1.0;
+    y = zz * r2 + y;
+    y *= s;
+    return float(y);
+}
+
 // The CPU's `ops::softmax` (llama.cpp's `ggml_vec_soft_max_f32`): 8-element groups use expf_ggml and a f32 horizontal
 // sum accumulated in f64; the tail uses libm expf; scale = (1/sum in f64) as f32.
 __device__ void softmax_device(float* x, int n) {
@@ -374,7 +407,7 @@ __device__ void softmax_device(float* x, int n) {
         sum += double(g);
     }
     for (; i < n; ++i) {
-        const float v = expf(fadd(x[i], -max));
+        const float v = expf_libm(fadd(x[i], -max));
         x[i] = v;
         sum += double(v);
     }
@@ -385,7 +418,7 @@ __device__ void softmax_device(float* x, int n) {
 }
 
 __device__ __forceinline__ float silu_libm(float x) {
-    return __fdiv_rn(x, fadd(1.0f, expf(-x)));
+    return __fdiv_rn(x, fadd(1.0f, expf_libm(-x)));
 }
 
 __device__ __forceinline__ float silu_ggml(float x) {
@@ -668,7 +701,7 @@ __global__ void k_axpy_weight_dev(float* out, const float* tmp, const float* wts
 
 // GDN (gated delta net) kernels, the CPU's `deltanet` orders.
 __device__ __forceinline__ float sigmoid_libm(float x) {
-    return __fdiv_rn(1.0f, fadd(1.0f, expf(-x)));
+    return __fdiv_rn(1.0f, fadd(1.0f, expf_libm(-x)));
 }
 
 // Causal depthwise conv + SiLU, the CPU's `conv_step`: state rows are the previous `kernel-1` input columns, oldest
@@ -731,7 +764,7 @@ __global__ void k_gdn_delta(float* state, const float* q, const float* k, const 
     const int j = threadIdx.x;
     float* s = state + size_t(h) * size_t(hd) * size_t(hd);
     const int n = hd * hd;
-    const float decay = expf(g[h]);
+    const float decay = expf_libm(g[h]);
     for (int i = j; i < n; i += blockDim.x) {
         s[i] = fmul(s[i], decay);
     }
@@ -824,7 +857,7 @@ __global__ void k_gdn_delta_rows(float* state, const float* conv, int q_off, int
         const float* kk = cr + k_off + size_t(kh) * size_t(hd);
         const float* qh = cr + q_off + size_t(kh) * size_t(hd);
         const float* vv = cr + v_off;
-        const float decay = expf(g[size_t(r) * size_t(n_v) + h]);
+        const float decay = expf_libm(g[size_t(r) * size_t(n_v) + h]);
         for (int i = j; i < n; i += blockDim.x) {
             s[i] = fmul(s[i], decay);
         }
@@ -1133,7 +1166,7 @@ __global__ void k_router(const float* logits_all, int n, int k, int norm, float*
     const int n8 = n / 8 * 8;
     for (int i = t; i < n; i += 256) {
         const float xv = fadd(logits[i], -max);
-        probs[i] = i < n8 ? expf_ggml(xv) : expf(xv);
+        probs[i] = i < n8 ? expf_ggml(xv) : expf_libm(xv);
     }
     __syncthreads();
     if (t == 0) {

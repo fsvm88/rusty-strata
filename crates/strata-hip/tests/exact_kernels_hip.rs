@@ -239,18 +239,10 @@ fn the_parallel_router_is_the_cpu_softmax_and_top_k() {
             hip.router(&lb, n, k, norm, &p, &i, &w).unwrap();
             let mut probs = logits.clone();
             strata_engine::ops::softmax(&mut probs);
-            // The probabilities: a handful of entries (about 3 in 18000 random ones) differ from the host's by 1-2 units
-            // in the last place, in the vector `expf` too (not only a libm tail); that deviation predates the parallel
-            // kernel and is bounded here. Everything after the probabilities is exact: the selection and the weights
-            // are checked against the CPU's `top_k` and normalisation applied to the device's own probabilities.
+            // The probabilities are the CPU's bit for bit: the vector `expf` has the engine's own constants and the tail
+            // of fewer than 8 entries uses a port of the host C library's `expf`.
             let got_p = hip.download_f32(&p, n).unwrap();
-            for (e, (&g, &c)) in got_p.iter().zip(&probs).enumerate() {
-                let ulps = (i64::from(g.to_bits()) - i64::from(c.to_bits())).abs();
-                assert!(
-                    ulps <= 2,
-                    "n={n} round {round}: probability {e}: {g} vs {c}"
-                );
-            }
+            assert_eq!(got_p, probs, "n={n} round {round}: probabilities");
             let ids = strata_engine::moe::top_k(&got_p, k);
             let mut sum = 0f32;
             for &e in &ids {
