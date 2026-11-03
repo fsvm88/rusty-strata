@@ -26,7 +26,7 @@ Built with \`scripts/package.sh\` (\`cargo build --release -p strata-cli --featu
 
 - \`strata\`: the CLI and server (\`strata serve\`, \`launch\`, \`monitor\`, \`assets\`, ...).
 - \`data/draft_vocab.bin\`: the MTP draft vocabulary (S16-R007; a little-endian i32 id list) generated from the
-  Qwen3.6-35B-A3B tokenizer; 84,509 ids.
+  Qwen3.6-35B-A3B tokenizer; 106,299 ids (English + CJK).
 - \`data/expert-profile.bin\`: the expert-cache skeleton in the S08 profile format (40 layers x 256 experts).
 - \`data/draft_vocab_en.bin\`, \`draft_vocab_fr.bin\`, \`draft_vocab_cyrillic.bin\`, \`expert-profile-coder.bin\`: upstream
   Strata's data assets, copied unchanged (MIT); see \`data/README.md\` for what each is and what was checked.

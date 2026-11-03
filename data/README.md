@@ -15,8 +15,8 @@ unchanged (MIT, see the last section of this file and `THIRD_PARTY_NOTICES.md`):
 Generated here:
 
 - `draft_vocab.bin` — the MTP draft head's token subset: a little-endian `i32` list of token ids, no header (the format
-  upstream `include/strata/core/mtp.hpp` reads, `n = size / 4`). Generated from the **Qwen3.6-35B-A3B** tokenizer
-  (248,320 rows) with every Han, kana, hangul, CJK-punctuation and Cyrillic token: 84,509 ids (338,036 bytes). The ids
+  upstream `include/strata/core/mtp.hpp` reads, `n = size / 4`). Built from the **Qwen3.6-35B-A3B** tokenizer
+  (248,320 rows) as upstream's English subset (`draft_vocab_en.bin`) plus every Han, kana, hangul and CJK-punctuation token: 106,299 ids (425,196 bytes, byte-identical in size to upstream's default; changed, it was CJK + Cyrillic only, 84,509 ids, which left English undraftable). The ids
   are model-specific; a token outside the subset can never be drafted: `strata serve --mtp ... --mtp-draft-vocab
   data/draft_vocab.bin` (or config `mtp.draft_vocab`) masks the MTP drafter's logits to these ids before the argmax or
   the sampler, and the drafter gathers the main output's rows for these ids once per engine and computes the draft
@@ -30,7 +30,7 @@ Regenerate them with the CLI (the model path is the one this machine has; any GG
 works):
 
 ```
-strata assets --model /path/to/Qwen3.6-35B-A3B-UD-IQ2_M.gguf --out data --add cjk,cyrillic
+strata assets --model /path/to/Qwen3.6-35B-A3B-UD-IQ2_M.gguf --out data --base data/draft_vocab_en.bin --add cjk
 ```
 
 `strata assets --help` lists `--base` (extend an existing subset, its ids keep their order), `--corpus`/`--coverage`

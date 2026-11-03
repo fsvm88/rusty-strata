@@ -85,9 +85,11 @@ fn the_shipped_draft_vocab_is_a_valid_subset() {
     // the Qwen3.6 vocabulary has 248,320 rows; the shipped subset is generated from it
     v.check(248_320).expect("ids inside the vocabulary");
     assert!(!v.is_empty(), "the shipped subset is not empty");
+    // base ids keep their order and the added ones follow, so the list is not globally ascending; ids are unique
+    let mut seen = std::collections::HashSet::new();
     assert!(
-        v.ids().windows(2).all(|w| w[0] < w[1]),
-        "the shipped ids are strictly ascending"
+        v.ids().iter().all(|i| seen.insert(*i)),
+        "the shipped ids are unique"
     );
 }
 
@@ -178,12 +180,11 @@ fn the_shipped_asset_regenerates_byte_for_byte() {
     let set = GgufSet::open(Path::new(QWEN36)).expect("the Qwen3.6 file");
     let tok = Tokenizer::from_gguf(&set).expect("its tokenizer");
     assert_eq!(tok.vocab_size(), 248_320);
-    // the same selection the asset was generated with: every Han, kana, hangul, CJK-punctuation and Cyrillic token
-    let mut scripts = Script::parse("cjk").unwrap();
-    scripts.extend(Script::parse("cyrillic").unwrap());
-    let v = DraftVocab::from_tokenizer(&tok, &DraftVocab::default(), &scripts, &[], 0.99)
+    // the same selection the asset was generated with: upstream's English subset plus the CJK tokens
+    let en = DraftVocab::from_bytes(&data("draft_vocab_en.bin")).expect("int32 format");
+    let v = DraftVocab::from_tokenizer(&tok, &en, &Script::parse("cjk").unwrap(), &[], 0.99)
         .expect("generated");
-    assert_eq!(v.len(), 84_509, "the shipped subset's id count");
+    assert_eq!(v.len(), 106_299, "the shipped subset's id count");
     let shipped = std::fs::read(shipped("data/draft_vocab.bin")).expect("the shipped file");
     assert_eq!(
         v.to_bytes(),
