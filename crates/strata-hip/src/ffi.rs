@@ -542,6 +542,80 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_repeat_rows(
+        x: *const f32,
+        n: c_int,
+        times: c_int,
+        out: *mut f32,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_hc_norm_rows(
+        res: *const f32,
+        norm: *const f32,
+        e: c_int,
+        h: c_int,
+        eps: f32,
+        xn: *mut f32,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_hc_sum_rows(
+        xn: *const f32,
+        gate: *const f32,
+        e: c_int,
+        h: c_int,
+        out: *mut f32,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_hc_combine_rows(
+        res: *mut f32,
+        block_out: *const f32,
+        inject: *const f32,
+        e: c_int,
+        h: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_ple_gates_rows(
+        key: *const f32,
+        query: *const f32,
+        e: c_int,
+        h: c_int,
+        scale: f32,
+        gates: *mut f32,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_ple_gated_rows(
+        value: *const f32,
+        gates: *const f32,
+        e: c_int,
+        h: c_int,
+        gated: *mut f32,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_ple_conv_rows(
+        hist: *mut f32,
+        normalized: *const f32,
+        w: *const f32,
+        out: *mut f32,
+        dh: c_int,
+        kern: c_int,
+        dil: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_indexer_append_rows(
+        raw: *mut f32,
+        k: *const f32,
+        pos0: c_int,
+        dim: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_silu_mul(
         gate: *mut f32,
         up: *const f32,

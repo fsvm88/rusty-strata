@@ -113,6 +113,10 @@ fn qwen35moe_state_round_trips_through_a_slot() {
         let mut a = HipQwen35::load_split(Hip::open().unwrap(), &set, 16, split).unwrap();
         let rows: Vec<Vec<f32>> = SEQ.iter().map(|&t| a.forward(t).unwrap()).collect();
         let mut pf = HipQwen35::load_split(Hip::open().unwrap(), &set, 16, split).unwrap();
+        assert!(
+            pf.token_batched(),
+            "the fixture must take the token-batched path"
+        );
         pf.prefill(&SEQ[..8]).unwrap();
         assert_eq!(
             pf.forward(SEQ[8]).unwrap(),
@@ -334,5 +338,65 @@ fn rope_scaling_on_the_recurrent_models_matches_the_cpu_engine() {
         gaps[1],
         gaps[0]
     );
+    let _ = std::fs::remove_file(&p);
+}
+
+// covers S19-R107
+#[test]
+fn qwen4exp_token_batched_chunks_equal_the_one_token_path() {
+    if hip_or_skip().is_none() {
+        return;
+    }
+    // PLE layer, a QSA indexer whose dense range (19 cells) covers the whole run, hyper-connections, delta-net and
+    // gated attention: every part of the chunk path. `forward_residual` is the one-token path (the reference here).
+    let cfg = Cfg4 {
+        ple_layer: Some(2),
+        ple_type: GgmlType::F32,
+        index_ratio: 4,
+        index_heads: 2,
+        index_dim: 32,
+        index_top_k: 16,
+        index_tensors: true,
+        ..Cfg4::base(81, Kinds4::a(), GgmlType::Bf16)
+    };
+    let p = std::env::temp_dir().join(format!("strata-hip-chunk4-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen4::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let mask = plan_layers(&set, 24, u64::MAX / 2).unwrap();
+    let toks: [u32; 12] = [5, 17, 3, 90, 41, 41, 8, 63, 12, 77, 20, 33];
+    let mut one = HipQwen4::load_split(Hip::open().unwrap(), &set, 24, &mask).unwrap();
+    assert!(
+        one.token_batched(),
+        "the fixture must take the token-batched path"
+    );
+    let rows: Vec<Vec<f32>> = toks
+        .iter()
+        .map(|&t| one.forward_residual(t).unwrap().0)
+        .collect();
+    for chunk in [1usize, 3, 5, 11] {
+        let mut m = HipQwen4::load_split(Hip::open().unwrap(), &set, 24, &mask).unwrap();
+        let mut at = 0;
+        while at + chunk < toks.len() {
+            m.prefill(&toks[at..at + chunk]).unwrap();
+            at += chunk;
+        }
+        for (i, &t) in toks[at..].iter().enumerate() {
+            assert_eq!(
+                m.forward(t).unwrap(),
+                rows[at + i],
+                "chunk {chunk}: row {}",
+                at + i
+            );
+        }
+    }
+    // a slot taken mid-chunk-run restores to the same continuation
+    let mut a = HipQwen4::load_split(Hip::open().unwrap(), &set, 24, &mask).unwrap();
+    a.prefill(&toks[..7]).unwrap();
+    let st = a.slot_state().unwrap();
+    let mut b = HipQwen4::load_split(Hip::open().unwrap(), &set, 24, &mask).unwrap();
+    b.install_slot_state(st).unwrap();
+    for (i, &t) in toks[7..].iter().enumerate() {
+        assert_eq!(b.forward(t).unwrap(), rows[7 + i], "restored row {}", 7 + i);
+    }
     let _ = std::fs::remove_file(&p);
 }

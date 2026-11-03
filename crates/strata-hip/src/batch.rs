@@ -996,4 +996,232 @@ impl Hip {
             )
         })
     }
+
+    /// Repeats each of `rows` token rows of `n` values `times` times (the stream copies of an embedding).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn repeat_rows(
+        &self,
+        x: &Buffer,
+        n: usize,
+        times: usize,
+        out: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
+        check("repeat_rows", unsafe {
+            ffi::strata_hip_repeat_rows(
+                x.ptr.cast(),
+                n as i32,
+                times as i32,
+                out.ptr.cast(),
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The per-stream RMS norm of `rows` token rows of `h` streams of `e` values.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_norm_rows(
+        &self,
+        res: &Buffer,
+        norm: &Buffer,
+        e: usize,
+        h: usize,
+        eps: f32,
+        xn: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
+        check("hc_norm_rows", unsafe {
+            ffi::strata_hip_hc_norm_rows(
+                res.ptr.cast(),
+                norm.ptr.cast(),
+                e as i32,
+                h as i32,
+                eps,
+                xn.ptr.cast(),
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The gated stream sum of `rows` token rows.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_sum_rows(
+        &self,
+        xn: &Buffer,
+        gate: &Buffer,
+        e: usize,
+        h: usize,
+        out: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
+        check("hc_sum_rows", unsafe {
+            ffi::strata_hip_hc_sum_rows(
+                xn.ptr.cast(),
+                gate.ptr.cast(),
+                e as i32,
+                h as i32,
+                out.ptr.cast(),
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The write-back of a block's output into the streams of `rows` token rows.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_rows(
+        &self,
+        res: &Buffer,
+        block_out: &Buffer,
+        inject: &Buffer,
+        e: usize,
+        h: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
+        check("hc_combine_rows", unsafe {
+            ffi::strata_hip_hc_combine_rows(
+                res.ptr.cast(),
+                block_out.ptr.cast(),
+                inject.ptr.cast(),
+                e as i32,
+                h as i32,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The PLE per-stream gates of `rows` token rows.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_gates_rows(
+        &self,
+        key: &Buffer,
+        query: &Buffer,
+        e: usize,
+        h: usize,
+        scale: f32,
+        gates: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
+        check("ple_gates_rows", unsafe {
+            ffi::strata_hip_ple_gates_rows(
+                key.ptr.cast(),
+                query.ptr.cast(),
+                e as i32,
+                h as i32,
+                scale,
+                gates.ptr.cast(),
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The PLE gated value of `rows` token rows.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_gated_rows(
+        &self,
+        value: &Buffer,
+        gates: &Buffer,
+        e: usize,
+        h: usize,
+        gated: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
+        check("ple_gated_rows", unsafe {
+            ffi::strata_hip_ple_gated_rows(
+                value.ptr.cast(),
+                gates.ptr.cast(),
+                e as i32,
+                h as i32,
+                gated.ptr.cast(),
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The PLE dilated conv over `rows` tokens in order (the history carries between them).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_conv_rows(
+        &self,
+        hist: &Buffer,
+        normalized: &Buffer,
+        w: &Buffer,
+        out: &Buffer,
+        dh: usize,
+        kern: usize,
+        dil: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
+        check("ple_conv_rows", unsafe {
+            ffi::strata_hip_ple_conv_rows(
+                hist.ptr.cast(),
+                normalized.ptr.cast(),
+                w.ptr.cast(),
+                out.ptr.cast(),
+                dh as i32,
+                kern as i32,
+                dil as i32,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Appends `rows` indexer keys at cells `pos0..`.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexer_append_rows(
+        &self,
+        raw: &Buffer,
+        k: &Buffer,
+        pos0: usize,
+        dim: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
+        check("indexer_append_rows", unsafe {
+            ffi::strata_hip_indexer_append_rows(
+                raw.ptr.cast(),
+                k.ptr.cast(),
+                pos0 as i32,
+                dim as i32,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
 }

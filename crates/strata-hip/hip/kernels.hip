@@ -880,8 +880,11 @@ __global__ void k_gdn_norm_gate(const float* o, const float* z_in, const float* 
 
 // Per-layer embedding (PLE) block: the per-stream gate from key/query, the gated value, the dilated conv over the
 // carried history and the add into the stream.
-__global__ void k_ple_gates(const float* key, const float* query, int e, int h, float scale, float* gates) {
+__global__ void k_ple_gates(const float* key_all, const float* query_all, int e, int h, float scale, float* gates_all) {
     const int c = blockIdx.x;
+    const float* key = key_all + size_t(blockIdx.y) * size_t(h) * size_t(e);  // token row of a chunk
+    const float* query = query_all + size_t(blockIdx.y) * size_t(h) * size_t(e);
+    float* gates = gates_all + size_t(blockIdx.y) * size_t(h);
     if (threadIdx.x != 0) {
         return;
     }
@@ -891,11 +894,14 @@ __global__ void k_ple_gates(const float* key, const float* query, int e, int h, 
     gates[c] = sigmoid_libm(fmul(sign, mag));
 }
 
-__global__ void k_ple_gated(const float* value, const float* gates, int e, int h, float* gated) {
+__global__ void k_ple_gated(const float* value_all, const float* gates_all, int e, int h, float* gated_all) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= e * h) {
         return;
     }
+    const float* value = value_all + size_t(blockIdx.y) * size_t(e);  // token row of a chunk
+    const float* gates = gates_all + size_t(blockIdx.y) * size_t(h);
+    float* gated = gated_all + size_t(blockIdx.y) * size_t(h) * size_t(e);
     gated[i] = fmul(value[i % e], gates[i / e]);
 }
 
@@ -919,6 +925,40 @@ __global__ void k_ple_conv(float* hist, const float* normalized, const float* w,
     hist[size_t(tail) + size_t(ch)] = normalized[ch];
 }
 
+
+// The PLE dilated conv over a whole chunk: channel `ch` runs the `rows` tokens in order, each step `k_ple_conv`'s.
+__global__ void k_ple_conv_rows(float* hist, const float* normalized, const float* w, float* out, int dh, int kern,
+                                int dil, int rows) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= dh) {
+        return;
+    }
+    const int hist_cols = (kern - 1) * dil;
+    for (int r = 0; r < rows; ++r) {
+        const float* nx = normalized + size_t(r) * size_t(dh);
+        float acc = 0.0f;
+        for (int k = 0; k < kern; ++k) {
+            const int back = (kern - 1 - k) * dil;
+            const float xv = back == 0 ? nx[ch] : hist[size_t(hist_cols - back) * size_t(dh) + size_t(ch)];
+            acc = fadd(acc, fmul(w[ch * kern + k], xv));
+        }
+        out[size_t(r) * size_t(dh) + ch] = silu_libm(acc);
+        for (int k = 0; k < kern - 2; ++k) {
+            hist[size_t(k) * size_t(dh) + size_t(ch)] = hist[size_t(k + 1) * size_t(dh) + size_t(ch)];
+        }
+        const int tail = (hist_cols - 1) * dh;
+        hist[size_t(tail) + size_t(ch)] = nx[ch];
+    }
+}
+
+// Appends `rows` indexer keys at cells `pos0 ..`.
+__global__ void k_indexer_append_rows(float* raw, const float* k, int pos0, int dim) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < dim) {
+        raw[size_t(pos0 + int(blockIdx.y)) * size_t(dim) + size_t(i)] = k[size_t(blockIdx.y) * size_t(dim) + size_t(i)];
+    }
+}
+
 __global__ void k_ple_add(float* res, const float* gated, const float* conv, int dh) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < dh) {
@@ -931,7 +971,8 @@ __global__ void k_ple_add(float* res, const float* gated, const float* conv, int
 __global__ void k_repeat(const float* x, int n, int times, float* out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n * times) {
-        out[i] = x[i % n];
+        // token row `blockIdx.y`: `n` values in, `n * times` out
+        out[size_t(blockIdx.y) * size_t(n) * size_t(times) + i] = x[size_t(blockIdx.y) * size_t(n) + i % n];
     }
 }
 
@@ -939,8 +980,9 @@ __global__ void k_hc_norm(const float* res, const float* norm, int e, int h, flo
     __shared__ double red[256];
     const int c = blockIdx.x;
     const int t = threadIdx.x;
-    const float* src = res + size_t(c) * size_t(e);
-    float* dst = xn + size_t(c) * size_t(e);
+    const size_t row = size_t(blockIdx.y) * size_t(h) * size_t(e);  // token row of a chunk
+    const float* src = res + row + size_t(c) * size_t(e);
+    float* dst = xn + row + size_t(c) * size_t(e);
     double sum = 0.0;
     for (int i = t; i < e; i += blockDim.x) {
         sum += double(fmul(src[i], src[i]));
@@ -967,11 +1009,14 @@ __global__ void k_silu_scale(float* x, int n, float scale) {
     }
 }
 
-__global__ void k_hc_sum(const float* xn, const float* gate, int e, int h, float* out) {
+__global__ void k_hc_sum(const float* xn_all, const float* gate_all, int e, int h, float* out_all) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= e) {
         return;
     }
+    const float* xn = xn_all + size_t(blockIdx.y) * size_t(h) * size_t(e);  // token row of a chunk
+    const float* gate = gate_all + size_t(blockIdx.y) * size_t(h) * size_t(e);
+    float* out = out_all + size_t(blockIdx.y) * size_t(e);
     float mixed = 0.0f;
     for (int c = 0; c < h; ++c) {
         const float g = fmul(xn[size_t(c) * size_t(e) + size_t(i)],
@@ -981,11 +1026,14 @@ __global__ void k_hc_sum(const float* xn, const float* gate, int e, int h, float
     out[i] = fmul(mixed, 1.0f / float(h));
 }
 
-__global__ void k_hc_combine(float* res, const float* block_out, const float* inject, int e, int h) {
+__global__ void k_hc_combine(float* res_all, const float* block_all, const float* inject_all, int e, int h) {
     const int at = blockIdx.x * blockDim.x + threadIdx.x;
     if (at >= e * h) {
         return;
     }
+    float* res = res_all + size_t(blockIdx.y) * size_t(e) * size_t(h);  // token row of a chunk
+    const float* block_out = block_all + size_t(blockIdx.y) * size_t(e);
+    const float* inject = inject_all + size_t(blockIdx.y) * size_t(h);
     const int c = at / e;
     const int i = at % e;
     const float w = fmul(sigmoid_libm(fmul(inject[c], 1.0f / float(h))), 2.0f);
@@ -2261,6 +2309,55 @@ int strata_hip_gdn_scale(float* x, int n, float scale, void* stream) {
 int strata_hip_gdn_delta(float* state, const float* q, const float* k, const float* v, const float* g,
                          const float* beta, float* out, int n_v, int n_k, int hd, void* stream) {
     k_gdn_delta<<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, q, k, v, g, beta, out, n_v, n_k, hd);
+    return int(hipGetLastError());
+}
+
+int strata_hip_repeat_rows(const float* x, int n, int times, float* out, int rows, void* stream) {
+    k_repeat<<<dim3((n * times + 255) / 256, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, n, times, out);
+    return int(hipGetLastError());
+}
+
+int strata_hip_hc_norm_rows(const float* res, const float* norm, int e, int h, float eps, float* xn, int rows,
+                            void* stream) {
+    k_hc_norm<<<dim3(h, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(res, norm, e, h, eps, xn);
+    return int(hipGetLastError());
+}
+
+int strata_hip_hc_sum_rows(const float* xn, const float* gate, int e, int h, float* out, int rows, void* stream) {
+    k_hc_sum<<<dim3((e + 255) / 256, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(xn, gate, e, h, out);
+    return int(hipGetLastError());
+}
+
+int strata_hip_hc_combine_rows(float* res, const float* block_out, const float* inject, int e, int h, int rows,
+                               void* stream) {
+    k_hc_combine<<<dim3((e * h + 255) / 256, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(res, block_out,
+                                                                                                      inject, e, h);
+    return int(hipGetLastError());
+}
+
+int strata_hip_ple_gates_rows(const float* key, const float* query, int e, int h, float scale, float* gates, int rows,
+                              void* stream) {
+    k_ple_gates<<<dim3(h, rows), 1, 0, reinterpret_cast<hipStream_t>(stream)>>>(key, query, e, h, scale, gates);
+    return int(hipGetLastError());
+}
+
+int strata_hip_ple_gated_rows(const float* value, const float* gates, int e, int h, float* gated, int rows,
+                              void* stream) {
+    k_ple_gated<<<dim3((e * h + 255) / 256, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(value, gates, e, h,
+                                                                                                    gated);
+    return int(hipGetLastError());
+}
+
+int strata_hip_ple_conv_rows(float* hist, const float* normalized, const float* w, float* out, int dh, int kern,
+                             int dil, int rows, void* stream) {
+    k_ple_conv_rows<<<(dh + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(hist, normalized, w, out, dh,
+                                                                                         kern, dil, rows);
+    return int(hipGetLastError());
+}
+
+int strata_hip_indexer_append_rows(float* raw, const float* k, int pos0, int dim, int rows, void* stream) {
+    k_indexer_append_rows<<<dim3((dim + 255) / 256, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(raw, k,
+                                                                                                            pos0, dim);
     return int(hipGetLastError());
 }
 

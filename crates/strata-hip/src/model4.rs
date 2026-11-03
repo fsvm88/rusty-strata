@@ -14,7 +14,7 @@ use strata_engine::model4::{PleHp, Qwen4Exp};
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::model35::Moe35;
-use crate::qwen3moe::{Mat, f32_vec, model_error};
+use crate::qwen3moe::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// One device QSA selection, for the tests: the layer, the position, the layer input, the selected cells and the block
@@ -685,6 +685,7 @@ impl<'a> HipQwen4<'a> {
             up: Mat::load(&hip, set, "output_hc_up.weight", h.rank, h.hc * h.n_embd, 1)?,
             inject: None,
         };
+        let tok_kind_exact = crate::qwen3moe::exact_kind(tok_kind);
         let output = if set.tensor_info("output.weight").is_some() {
             Mat::load(&hip, set, "output.weight", h.n_embd, h.n_vocab, 1)?
         } else {
@@ -696,6 +697,48 @@ impl<'a> HipQwen4<'a> {
         let work = Work4::new(&hip, &shape)?;
         let cpu_state = cpu.new_state();
         // device allocations are not zeroed: the recurrent and PLE state starts from zeros, as after `reset`
+        let exact = mask.iter().all(|&m| m)
+            && tok_kind_exact
+            && output.exact()
+            && [&head_hc].iter().all(|h| {
+                h.down.exact() && h.up.exact() && h.inject.as_ref().is_none_or(Mat::exact)
+            })
+            && ple
+                .as_ref()
+                .is_none_or(|p| p.key.exact() && p.value.exact())
+            && layers.iter().flatten().all(|l| {
+                let mixer = match &l.mixer {
+                    Mixer4::Attn(a) => {
+                        [&a.q, &a.k, &a.v, &a.o].iter().all(|m| m.exact())
+                            && a.index.as_ref().is_none_or(|i| i.k_proj.exact())
+                    }
+                    Mixer4::Linear(x) => [&x.qkv, &x.gate, &x.beta, &x.alpha, &x.out]
+                        .iter()
+                        .all(|m| m.exact()),
+                };
+                let m = &l.moe;
+                mixer
+                    && [&l.hc_attn, &l.hc_ffn].iter().all(|h| {
+                        h.down.exact() && h.up.exact() && h.inject.as_ref().is_none_or(Mat::exact)
+                    })
+                    && [
+                        &m.router,
+                        &m.gate,
+                        &m.up,
+                        &m.down,
+                        &m.sh_gate,
+                        &m.sh_up,
+                        &m.sh_down,
+                        &m.sh_gate_inp,
+                    ]
+                    .iter()
+                    .all(|m| m.exact())
+            });
+        let chunk = if exact {
+            Some(Chunk4::new(&hip, &shape)?)
+        } else {
+            None
+        };
         let mut model = Self {
             cpu,
             cpu_state,
@@ -719,6 +762,7 @@ impl<'a> HipQwen4<'a> {
             states,
             qsa_calls: 0,
             work,
+            chunk,
             shape,
             hp: h,
             pos: 0,
@@ -727,6 +771,13 @@ impl<'a> HipQwen4<'a> {
         };
         model.reset();
         Ok(model)
+    }
+
+    /// Whether prompts and tokens take the token-batched device path (every matrix has an exact kernel, and for
+    /// `qwen4exp` the whole model is on the device).
+    #[must_use]
+    pub fn token_batched(&self) -> bool {
+        self.chunk.is_some()
     }
 
     /// Number of layers on the device.
@@ -806,6 +857,9 @@ impl<'a> HipQwen4<'a> {
     /// # Errors
     /// [`HipError::Invalid`] for a token outside the vocabulary or a full context; [`HipError::Hip`] on a fault.
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, HipError> {
+        if self.chunk_ok(1) {
+            return self.step_rows(&[token], true);
+        }
         self.step(token, true)
     }
 
@@ -842,8 +896,17 @@ impl<'a> HipQwen4<'a> {
                 self.shape.vocab
             )));
         }
-        for &t in tokens {
-            self.step(t, false)?;
+        let mut rest = tokens;
+        while !rest.is_empty() {
+            let cap = self.chunk.as_ref().map_or(1, |c| c.cap);
+            let take = rest.len().min(cap);
+            if take > 1 && self.chunk_ok(take) {
+                self.step_rows(&rest[..take], false)?;
+                rest = &rest[take..];
+            } else {
+                self.step(rest[0], false)?;
+                rest = &rest[1..];
+            }
         }
         Ok(())
     }
@@ -1296,6 +1359,8 @@ pub struct HipQwen4<'a> {
     states: Vec<Option<State4>>,
     qsa_calls: usize,
     work: Work4,
+    /// Buffers of the token-batched path (the whole model on the device, dense attention); `None` otherwise.
+    chunk: Option<Chunk4>,
     shape: Shape4,
     hp: Hp4,
     pos: usize,
@@ -1469,5 +1534,505 @@ impl HipQwen4<'_> {
     #[must_use]
     pub fn cpu(&self) -> &strata_engine::model4::Qwen4Exp<'_> {
         &self.cpu
+    }
+}
+
+/// Buffers of the token-batched path: `cap` token rows of every activation.
+struct Chunk4 {
+    cap: usize,
+    x: Buffer,
+    res: Buffer,
+    xn: Buffer,
+    hc_gate: Buffer,
+    hc_lo: Buffer,
+    hc_cur: Buffer,
+    hc_inject: Buffer,
+    block: Buffer,
+    ffn: Buffer,
+    tmp: Buffer,
+    gate: Buffer,
+    up: Buffer,
+    qfull: Buffer,
+    q: Buffer,
+    gate_a: Buffer,
+    kraw: Buffer,
+    vraw: Buffer,
+    k: Buffer,
+    att: Buffer,
+    scores: Buffer,
+    qkv: Buffer,
+    z: Buffer,
+    beta_raw: Buffer,
+    alpha_raw: Buffer,
+    beta: Buffer,
+    g: Buffer,
+    conv_out: Buffer,
+    delta: Buffer,
+    normed: Buffer,
+    logits: Buffer,
+    probs: Buffer,
+    ids: Buffer,
+    wts: Buffer,
+    scalar: Buffer,
+    sgate: Buffer,
+    ple_x: Buffer,
+    ple_key: Buffer,
+    ple_query: Buffer,
+    ple_value: Buffer,
+    ple_gated: Buffer,
+    ple_norm: Buffer,
+    ple_conv: Buffer,
+    ple_gates: Buffer,
+    idx_k: Buffer,
+    idx_mean: Buffer,
+    idx_pooled: Buffer,
+    /// Q8_0 scratch: `a` for the `e`-wide layer input (kept across the expert loop), `b` for every other width.
+    q8a_d: Buffer,
+    q8a_s: Buffer,
+    q8b_d: Buffer,
+    q8b_s: Buffer,
+}
+
+impl Chunk4 {
+    fn new(hip: &Hip, s: &Shape4) -> Result<Self, HipError> {
+        let per_row = (s.context + CHUNK_ROWS) * s.n_head * 4;
+        let cap = ((128usize << 20) / per_row.max(1)).clamp(1, CHUNK_ROWS);
+        let f = |n: usize| f32_buffer(hip, n * cap);
+        let wide = s.q8_n.max(s.hc * s.e).max(s.qdim).max(s.rank);
+        Ok(Self {
+            cap,
+            x: f(s.e)?,
+            res: f(s.hc * s.e)?,
+            xn: f(s.hc * s.e)?,
+            hc_gate: f(s.hc * s.e)?,
+            hc_lo: f(s.rank)?,
+            hc_cur: f(s.e)?,
+            hc_inject: f(s.hc)?,
+            block: f(s.e)?,
+            ffn: f(s.e)?,
+            tmp: f(s.e)?,
+            gate: f(s.ff)?,
+            up: f(s.ff)?,
+            qfull: f(s.qdim)?,
+            q: f(s.qdim / 2)?,
+            gate_a: f(s.qdim / 2)?,
+            kraw: f(s.kvdim)?,
+            vraw: f(s.kvdim)?,
+            k: f(s.kvdim)?,
+            att: f(s.qdim / 2)?,
+            scores: f32_buffer(hip, cap * s.n_head * (s.context + cap))?,
+            qkv: f(s.conv_dim)?,
+            z: f(s.vdim)?,
+            beta_raw: f(s.n_v)?,
+            alpha_raw: f(s.n_v)?,
+            beta: f(s.n_v)?,
+            g: f(s.n_v)?,
+            conv_out: f(s.conv_dim)?,
+            delta: f(s.vdim)?,
+            normed: f(s.vdim)?,
+            logits: f(s.experts)?,
+            probs: f(s.experts)?,
+            ids: hip.alloc(s.used * 4 * cap)?,
+            wts: hip.alloc(s.used * 4 * cap)?,
+            scalar: f(1)?,
+            sgate: f(1)?,
+            ple_x: f(s.e)?,
+            ple_key: f(s.hc * s.e)?,
+            ple_query: f(s.hc * s.e)?,
+            ple_value: f(s.e)?,
+            ple_gated: f(s.hc * s.e)?,
+            ple_norm: f(s.hc * s.e)?,
+            ple_conv: f(s.hc * s.e)?,
+            ple_gates: f(s.hc)?,
+            idx_k: f(s.index_dim.max(1))?,
+            idx_mean: f32_buffer(hip, s.index_dim.max(1))?,
+            idx_pooled: f32_buffer(hip, s.index_dim.max(1))?,
+            q8a_d: hip.alloc(s.e.div_ceil(32) * 2 * cap)?,
+            q8a_s: hip.alloc(s.e.div_ceil(32) * 32 * cap)?,
+            q8b_d: hip.alloc(wide.div_ceil(32) * 2 * cap)?,
+            q8b_s: hip.alloc(wide.div_ceil(32) * 32 * cap)?,
+        })
+    }
+}
+
+/// The hyper-connection read of `n` token rows (see [`hc_mix`]).
+fn hc_mix_rows(
+    hip: &Hip,
+    hc: &Hc4,
+    c: &Chunk4,
+    s: &Shape4,
+    eps: f32,
+    n: usize,
+) -> Result<(), HipError> {
+    let b = Some((&c.q8b_d, &c.q8b_s));
+    hip.hc_norm_rows(&c.res, &hc.norm, s.e, s.hc, eps, &c.xn, n)?;
+    hip.quantize_q8_0(&c.xn, &c.q8b_d, &c.q8b_s, n * s.hc * s.e)?;
+    hc.down.matvec_rows(hip, None, &c.xn, b, &c.hc_lo, n)?;
+    hip.silu_scale(&c.hc_lo, n * s.rank, 1.0 / s.hc as f32)?;
+    if s.rank.is_multiple_of(32) {
+        hip.quantize_q8_0(&c.hc_lo, &c.q8b_d, &c.q8b_s, n * s.rank)?;
+    }
+    hc.up.matvec_rows(hip, None, &c.hc_lo, b, &c.hc_gate, n)?;
+    hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
+    if let Some(inj) = &hc.inject {
+        hip.quantize_q8_0(&c.xn, &c.q8b_d, &c.q8b_s, n * s.hc * s.e)?;
+        inj.matvec_rows(hip, None, &c.xn, b, &c.hc_inject, n)?;
+    } else {
+        hip.fill_zero(&c.hc_inject, n * s.hc)?;
+    }
+    Ok(())
+}
+
+impl HipQwen4<'_> {
+    /// Whether `n` tokens can take the token-batched path: the whole model on the device with exact kernels, and every
+    /// token in the dense attention range (the sparse selection is chosen on the host per token).
+    fn chunk_ok(&self, n: usize) -> bool {
+        let Some(c) = &self.chunk else { return false };
+        if n == 0 || n > c.cap {
+            return false;
+        }
+        match self.index_hp {
+            Some((_, _, top_k)) => {
+                let narrowest = self
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| {
+                        matches!(l.as_ref().map(|x| &x.mixer), Some(Mixer4::Attn(a)) if a.index.is_some())
+                    })
+                    .map(|(il, _)| top_k + self.ratios.get(il).copied().unwrap_or(0).max(1) - 1)
+                    .min();
+                narrowest.is_none_or(|w| self.pos + n <= w)
+            }
+            None => true,
+        }
+    }
+
+    /// The token-batched step (see `HipQwen35::step_rows`) for the hyper-connected model: matvecs, norms, rope,
+    /// attention and the MoE across the token rows; the delta-net, PLE conv and indexer pooling run the tokens in order;
+    /// the exact host gates are one download per layer per chunk.
+    fn step_rows(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, HipError> {
+        let n = tokens.len();
+        if !self.chunk_ok(n) {
+            return Err(HipError::Unsupported(
+                "this chunk needs the one-token path (CPU layers, or sparse attention)".into(),
+            ));
+        }
+        let s = &self.shape;
+        let c = self.chunk.as_ref().expect("checked");
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= s.vocab) {
+            return Err(HipError::Invalid(format!(
+                "token {t} outside the vocabulary {}",
+                s.vocab
+            )));
+        }
+        if self.pos + n > self.context {
+            return Err(HipError::Invalid(format!(
+                "context {} is full",
+                self.context
+            )));
+        }
+        let pos0 = self.pos;
+        let hip = &self.hip;
+        let hp = &self.hp;
+        // the embeddings, one host-dequantised row per token, repeated into the hyper-connection streams
+        let rb = Mat::row_bytes(self.tok_kind, s.e);
+        let mut rows = vec![0f32; n * s.e];
+        for (i, &token) in tokens.iter().enumerate() {
+            let at = token as usize * rb;
+            dequantize_row(
+                self.tok_kind,
+                self.tok.get(at..at + rb).ok_or_else(|| {
+                    HipError::Invalid(format!("embedding row {token} outside the table"))
+                })?,
+                &mut rows[i * s.e..(i + 1) * s.e],
+            )
+            .map_err(|e| HipError::Invalid(format!("embedding row {token}: {e}")))?;
+        }
+        hip.upload_f32(&c.x, &rows)?;
+        hip.repeat_rows(&c.x, s.e, s.hc, &c.res, n)?;
+        // the PLE layer's per-token embeddings and the CPU-side token history advance in token order
+        let mut ple_rows = Vec::new();
+        for (i, &token) in tokens.iter().enumerate() {
+            self.cpu_state.pos = (pos0 + i) as u32;
+            if self.ple.is_some()
+                && let Some(emb) = self.cpu.ple_embedding_for(&self.cpu_state, token)
+            {
+                ple_rows.extend_from_slice(&emb);
+            }
+            self.cpu.advance(&mut self.cpu_state, token);
+        }
+        for il in 0..hp.n_layer {
+            if let (Some(ple), Some(hist), Some(ph)) = (&self.ple, &self.ple_hist, &self.ple_hp)
+                && ph.layer == il
+                && ple_rows.len() == n * s.e
+            {
+                hip.upload_f32(&c.ple_x, &ple_rows)?;
+                hip.quantize_q8_0(&c.ple_x, &c.q8a_d, &c.q8a_s, n * s.e)?;
+                let a = Some((&c.q8a_d, &c.q8a_s));
+                ple.key.matvec_rows(hip, None, &c.ple_x, a, &c.ple_key, n)?;
+                ple.value
+                    .matvec_rows(hip, None, &c.ple_x, a, &c.ple_value, n)?;
+                hip.hc_norm_rows(
+                    &c.ple_key,
+                    &ple.norm_key,
+                    s.e,
+                    s.hc,
+                    hp.eps,
+                    &c.ple_gated,
+                    n,
+                )?;
+                hip.hc_norm_rows(&c.res, &ple.norm_query, s.e, s.hc, hp.eps, &c.ple_query, n)?;
+                let scale = 1.0 / (s.e as f32).sqrt();
+                hip.ple_gates_rows(
+                    &c.ple_gated,
+                    &c.ple_query,
+                    s.e,
+                    s.hc,
+                    scale,
+                    &c.ple_gates,
+                    n,
+                )?;
+                hip.ple_gated_rows(&c.ple_value, &c.ple_gates, s.e, s.hc, &c.ple_gated, n)?;
+                hip.hc_norm_rows(
+                    &c.ple_gated,
+                    &ple.norm_conv,
+                    s.e,
+                    s.hc,
+                    hp.eps,
+                    &c.ple_norm,
+                    n,
+                )?;
+                hip.ple_conv_rows(
+                    hist,
+                    &c.ple_norm,
+                    &ple.conv_w,
+                    &c.ple_conv,
+                    s.hc * s.e,
+                    ph.conv_kernel,
+                    ph.ngram,
+                    n,
+                )?;
+                hip.ple_add(&c.res, &c.ple_gated, &c.ple_conv, n * s.hc * s.e)?;
+            }
+            let layer = self.layers[il].as_ref().expect("device layer weights");
+            hc_mix_rows(hip, &layer.hc_attn, c, s, hp.eps, n)?;
+            hip.quantize_q8_0(&c.hc_cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            let a8 = Some((&c.q8a_d, &c.q8a_s));
+            let b8 = Some((&c.q8b_d, &c.q8b_s));
+            match &layer.mixer {
+                Mixer4::Attn(a) => {
+                    // the indexer's keys and pooled blocks (the dense range needs no selection)
+                    if let Some(idx) = &a.index {
+                        let dim = s.index_dim;
+                        let ratio = self.ratios.get(il).copied().unwrap_or(0).max(1);
+                        idx.k_proj
+                            .matvec_rows(hip, None, &c.hc_cur, a8, &c.idx_k, n)?;
+                        hip.indexer_append_rows(&idx.raw, &c.idx_k, pos0, dim, n)?;
+                        for t in 0..n {
+                            let cells = pos0 + t + 1;
+                            if cells.is_multiple_of(ratio) {
+                                let block = cells / ratio - 1;
+                                let first = block * ratio;
+                                hip.indexer_pool(&idx.raw, first, ratio, dim, &c.idx_mean)?;
+                                hip.qk_norm_rope(
+                                    &c.idx_mean,
+                                    &idx.k_norm,
+                                    1,
+                                    dim,
+                                    hp.n_rot,
+                                    hp.eps,
+                                    first as u32,
+                                    self.theta_scale,
+                                    None,
+                                    &c.idx_pooled,
+                                )?;
+                                hip.copy_at(&c.idx_pooled, &idx.pooled, block * dim, dim)?;
+                            }
+                        }
+                    }
+                    a.q.matvec_rows(hip, None, &c.hc_cur, a8, &c.qfull, n)?;
+                    a.k.matvec_rows(hip, None, &c.hc_cur, a8, &c.kraw, n)?;
+                    a.v.matvec_rows(hip, None, &c.hc_cur, a8, &c.vraw, n)?;
+                    hip.split_qgate_rows(&c.qfull, &c.q, &c.gate_a, hp.n_head, hp.head_dim, n)?;
+                    hip.qk_norm_rope_rows(
+                        &c.q,
+                        &a.q_norm,
+                        hp.n_head,
+                        hp.head_dim,
+                        hp.n_rot,
+                        hp.eps,
+                        pos0,
+                        self.theta_scale,
+                        self.sections.as_ref(),
+                        &c.q,
+                        n,
+                    )?;
+                    hip.qk_norm_rope_rows(
+                        &c.kraw,
+                        &a.k_norm,
+                        hp.n_head_kv,
+                        hp.head_dim,
+                        hp.n_rot,
+                        hp.eps,
+                        pos0,
+                        self.theta_scale,
+                        self.sections.as_ref(),
+                        &c.k,
+                        n,
+                    )?;
+                    let State4::Attn(cache) = self.states[il].as_ref().expect("attention state")
+                    else {
+                        return Err(HipError::Invalid("attention state kind".into()));
+                    };
+                    hip.kv_append_rows(
+                        &c.k,
+                        &c.vraw,
+                        &cache.k,
+                        &cache.v,
+                        hp.n_head_kv,
+                        hp.head_dim,
+                        pos0,
+                        n,
+                    )?;
+                    hip.attention_rows_gated(
+                        &c.q,
+                        &cache.k,
+                        &cache.v,
+                        &c.gate_a,
+                        pos0 + 1,
+                        hp.n_head,
+                        hp.n_head_kv,
+                        hp.head_dim,
+                        &c.scores,
+                        pos0 + n,
+                        &c.att,
+                        n,
+                    )?;
+                    hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * s.qdim / 2)?;
+                    a.o.matvec_rows(hip, None, &c.att, b8, &c.block, n)?;
+                }
+                Mixer4::Linear(l) => {
+                    l.qkv.matvec_rows(hip, None, &c.hc_cur, a8, &c.qkv, n)?;
+                    l.gate.matvec_rows(hip, None, &c.hc_cur, a8, &c.z, n)?;
+                    l.beta
+                        .matvec_rows(hip, None, &c.hc_cur, a8, &c.beta_raw, n)?;
+                    l.alpha
+                        .matvec_rows(hip, None, &c.hc_cur, a8, &c.alpha_raw, n)?;
+                    let nv = hp.n_v;
+                    let braw = hip.download_f32(&c.beta_raw, n * nv)?;
+                    let araw = hip.download_f32(&c.alpha_raw, n * nv)?;
+                    let dt = hip.download_f32(&l.dt_bias, nv)?;
+                    let aa = hip.download_f32(&l.a, nv)?;
+                    let (mut beta, mut g) = (vec![0f32; n * nv], vec![0f32; n * nv]);
+                    for r in 0..n {
+                        for h in 0..nv {
+                            let at = r * nv + h;
+                            beta[at] = 1.0 / (1.0 + (-braw[at]).exp());
+                            let xx = araw[at] + dt[h];
+                            let sp = if xx > 20.0 { xx } else { (1.0 + xx.exp()).ln() };
+                            g[at] = sp * aa[h];
+                        }
+                    }
+                    hip.upload_f32(&c.beta, &beta)?;
+                    hip.upload_f32(&c.g, &g)?;
+                    let State4::Linear(st) = self.states[il].as_ref().expect("linear state") else {
+                        return Err(HipError::Invalid("linear state kind".into()));
+                    };
+                    hip.gdn_conv_rows(
+                        &st.conv,
+                        &c.qkv,
+                        &l.conv_w,
+                        &c.conv_out,
+                        s.conv_dim,
+                        hp.conv_kernel,
+                        n,
+                    )?;
+                    let key = hp.n_k * hp.ssm_head;
+                    hip.gdn_l2_rows(&c.conv_out, 0, hp.n_k, hp.ssm_head, hp.eps, s.conv_dim, n)?;
+                    hip.gdn_l2_rows(&c.conv_out, key, hp.n_k, hp.ssm_head, hp.eps, s.conv_dim, n)?;
+                    let scale = 1.0 / (hp.ssm_head as f32).sqrt();
+                    hip.gdn_scale_rows(&c.conv_out, 0, key, scale, s.conv_dim, n)?;
+                    hip.gdn_delta_rows(
+                        &st.s,
+                        &c.conv_out,
+                        (0, key, 2 * key),
+                        s.conv_dim,
+                        &c.g,
+                        &c.beta,
+                        &c.delta,
+                        nv,
+                        hp.n_k,
+                        hp.ssm_head,
+                        n,
+                    )?;
+                    hip.gdn_norm_gate_rows(
+                        &c.delta,
+                        &c.z,
+                        &l.norm,
+                        hp.eps,
+                        nv,
+                        hp.ssm_head,
+                        true,
+                        &c.normed,
+                        n,
+                    )?;
+                    hip.quantize_q8_0(&c.normed, &c.q8b_d, &c.q8b_s, n * s.vdim)?;
+                    l.out.matvec_rows(hip, None, &c.normed, b8, &c.block, n)?;
+                }
+            }
+            hip.hc_combine_rows(&c.res, &c.block, &c.hc_inject, s.e, s.hc, n)?;
+            // the FFN half
+            hc_mix_rows(hip, &layer.hc_ffn, c, s, hp.eps, n)?;
+            hip.quantize_q8_0(&c.hc_cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            let a8 = Some((&c.q8a_d, &c.q8a_s));
+            let b8 = Some((&c.q8b_d, &c.q8b_s));
+            let moe = &layer.moe;
+            moe.router
+                .matvec_rows(hip, None, &c.hc_cur, a8, &c.logits, n)?;
+            hip.router_rows(
+                &c.logits, s.experts, s.used, true, &c.probs, &c.ids, &c.wts, n,
+            )?;
+            hip.fill_zero(&c.ffn, n * s.e)?;
+            for slot in 0..s.used {
+                let route = Some((&c.ids, slot, s.used));
+                moe.gate
+                    .matvec_rows(hip, route, &c.hc_cur, a8, &c.gate, n)?;
+                moe.up.matvec_rows(hip, route, &c.hc_cur, a8, &c.up, n)?;
+                silu_mul_rows(hip, &c.gate, &c.up, hp.n_ff, n)?;
+                hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_ff)?;
+                moe.down.matvec_rows(hip, route, &c.gate, b8, &c.tmp, n)?;
+                hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.wts, slot, s.used, s.e, n)?;
+            }
+            moe.sh_gate
+                .matvec_rows(hip, None, &c.hc_cur, a8, &c.gate, n)?;
+            moe.sh_up.matvec_rows(hip, None, &c.hc_cur, a8, &c.up, n)?;
+            silu_mul_rows(hip, &c.gate, &c.up, hp.n_sh, n)?;
+            hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_sh)?;
+            moe.sh_down.matvec_rows(hip, None, &c.gate, b8, &c.tmp, n)?;
+            moe.sh_gate_inp
+                .matvec_rows(hip, None, &c.hc_cur, a8, &c.scalar, n)?;
+            let zs = hip.download_f32(&c.scalar, n)?;
+            let gates: Vec<f32> = zs
+                .iter()
+                .map(|&z| strata_engine::ops::silu(z) / z)
+                .collect();
+            hip.upload_f32(&c.sgate, &gates)?;
+            hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.sgate, 0, 1, s.e, n)?;
+            hip.hc_combine_rows(&c.res, &c.ffn, &c.hc_inject, s.e, s.hc, n)?;
+        }
+        self.last_selections.clear();
+        self.pos += n;
+        if !want_logits {
+            return Ok(Vec::new());
+        }
+        // the head of the last row, with the single-token work buffers
+        let w = &mut self.work;
+        hip.copy_range(&c.res, (n - 1) * s.hc * s.e, &w.res, s.hc * s.e)?;
+        hc_mix(hip, &self.head_hc, w, s, hp.eps)?;
+        hip.quantize_q8_0(&w.hc_cur, &w.q8d, &w.q8s, s.e)?;
+        let q8 = Some((&w.q8d, &w.q8s));
+        self.output.matvec(hip, None, &w.hc_cur, q8, &w.logits)?;
+        hip.download_f32(&w.logits, s.vocab)
     }
 }

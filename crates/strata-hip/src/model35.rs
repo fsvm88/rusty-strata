@@ -551,6 +551,13 @@ impl<'a> HipQwen35<'a> {
         Ok(model)
     }
 
+    /// Whether prompts and tokens take the token-batched device path (every matrix has an exact kernel, and for
+    /// `qwen4exp` the whole model is on the device).
+    #[must_use]
+    pub fn token_batched(&self) -> bool {
+        self.chunk.is_some()
+    }
+
     /// The number of layers on the device.
     #[must_use]
     pub fn device_layers(&self) -> usize {
