@@ -736,3 +736,72 @@ impl<'a> HipMoe<'a> {
         Ok(logits)
     }
 }
+
+impl HipMoe<'_> {
+    fn kv_refs(&self) -> Vec<crate::dense_seq::KvRef<'_>> {
+        self.kv
+            .iter()
+            .map(|c| crate::dense_seq::KvRef { k: &c.k, v: &c.v })
+            .collect()
+    }
+
+    /// Rolls the sequence back to its first `n` positions (rejected drafts, prefix reuse; S19-R101 on HIP). The device
+    /// cells past `n` stay dead (attention reads `pos + 1` cells) and the CPU tail's caches are truncated.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `n` is past the current position.
+    pub fn truncate_to(&mut self, n: usize) -> Result<(), HipError> {
+        if n > self.pos {
+            return Err(HipError::Invalid(format!(
+                "cannot roll back to {n}: the position is {}",
+                self.pos
+            )));
+        }
+        crate::dense_seq::truncate_cpu(&mut self.cpu_state, n, self.shape.kvdim);
+        self.pos = n;
+        Ok(())
+    }
+
+    /// The sequence as one host state over all layers (device KV read back, the tail taken as it is), for a slot file
+    /// or a saved session (S19-R103 on HIP).
+    ///
+    /// # Errors
+    /// A device readback error.
+    pub fn slot_state(&self) -> Result<SeqState, HipError> {
+        crate::dense_seq::read_state(
+            &self.hip,
+            &self.kv_refs(),
+            self.split,
+            self.shape.kvdim,
+            self.pos,
+            &self.cpu_state,
+        )
+    }
+
+    /// Installs a state from [`Self::slot_state`] or a decoded slot: uploads the device layers and replaces the tail's.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
+    pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
+        let pos = state.pos as usize;
+        let mut tail = self.cpu.new_state();
+        crate::dense_seq::install_state(
+            &self.hip,
+            &self.kv_refs(),
+            self.split,
+            self.shape.kvdim,
+            self.context,
+            state,
+            &mut tail,
+        )?;
+        self.cpu_state = tail;
+        self.pos = pos;
+        Ok(())
+    }
+
+    /// The KV heads and head dimension, for binding a decoded slot to this model.
+    #[must_use]
+    pub fn kv_shape(&self) -> (usize, usize) {
+        (self.shape.kvdim / self.shape.hd, self.shape.hd)
+    }
+}

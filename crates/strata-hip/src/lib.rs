@@ -12,6 +12,7 @@
 
 mod ffi;
 
+pub(crate) mod dense_seq;
 pub mod model35;
 pub mod model4;
 pub mod moe;

@@ -1,0 +1,153 @@
+//! Sequence-state features of the attention-only HIP models: position rollback, the host state round trip and slot-file
+//! bytes (S19-R101/R103 on the HIP path). Every comparison is bit-exact: the same model, the same arithmetic.
+#![allow(missing_docs)]
+
+/// xorshift64*: the GPU fixture suite's generator.
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    pub fn byte(&mut self) -> u8 {
+        (self.next_u64() >> 56) as u8
+    }
+    pub fn unit(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+}
+
+#[path = "../../strata-gpu/tests/common/fixture.rs"]
+mod fixture;
+
+use fixture::{Cfg, Family};
+use strata_engine::slotfile::Slot;
+use strata_gguf::{GgmlType, GgufSet};
+use strata_hip::Hip;
+use strata_hip::moe::{HipMoe, MoeFamily};
+use strata_hip::qwen3moe::HipQwen3Moe;
+
+fn hip_or_skip(test: &str) -> Option<Hip> {
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") {
+        eprintln!("SKIP {test}: STRATA_TEST_HIP=0");
+        return None;
+    }
+    if !Hip::is_available() {
+        eprintln!("SKIP {test}: no HIP device");
+        return None;
+    }
+    Some(Hip::open().expect("HIP device opens"))
+}
+
+const SEQ: [u32; 7] = [5, 17, 3, 90, 41, 8, 63];
+
+fn file(family: Family, seed: u64, tag: &str) -> (std::path::PathBuf, Cfg) {
+    let cfg = Cfg {
+        weight: GgmlType::Q8_0,
+        n_layer: 3,
+        ..Cfg::base(family, seed)
+    };
+    let p = std::env::temp_dir().join(format!("strata-hip-seq-{tag}-{}.gguf", std::process::id()));
+    std::fs::write(&p, fixture::write(&cfg)).expect("write fixture");
+    (p, cfg)
+}
+
+fn load_q3(h: Hip, set: &GgufSet, split: usize) -> HipQwen3Moe<'_> {
+    HipQwen3Moe::load_split(h, set, 64, split).expect("model")
+}
+fn load_q2(h: Hip, set: &GgufSet, split: usize) -> HipMoe<'_> {
+    HipMoe::load_split(h, set, 64, split, MoeFamily::Qwen2).expect("model")
+}
+fn load_mx(h: Hip, set: &GgufSet, split: usize) -> HipMoe<'_> {
+    HipMoe::load_split(h, set, 64, split, MoeFamily::Mixtral).expect("model")
+}
+
+/// The two model types share these calls; a macro keeps one body.
+macro_rules! seq_tests {
+    ($name:ident, $family:expr, $seed:expr, $load:expr, $encode:path, $shape:ident) => {
+        // covers S19-R101
+        #[test]
+        fn $name() {
+            let Some(_) = hip_or_skip(stringify!($name)) else {
+                return;
+            };
+            let (path, _cfg) = file($family, $seed, stringify!($name));
+            let set = GgufSet::open(&path).expect("open");
+            for split in [1usize, 3] {
+                let mut a = $load(Hip::open().unwrap(), &set, split);
+                let mut rows = Vec::new();
+                for &t in &SEQ {
+                    rows.push(a.forward(t).expect("forward"));
+                }
+                // rollback: back to 3 cells, feed the same tokens again -> the same rows, bit for bit
+                a.truncate_to(3).expect("truncate");
+                assert_eq!(a.position(), 3);
+                for (i, &t) in SEQ[3..].iter().enumerate() {
+                    assert_eq!(
+                        a.forward(t).unwrap(),
+                        rows[3 + i],
+                        "split {split}: rollback row {}",
+                        3 + i
+                    );
+                }
+                assert!(a.truncate_to(SEQ.len() + 1).is_err());
+                // state round trip through slot bytes into a fresh model
+                let mut b = $load(Hip::open().unwrap(), &set, split);
+                for &t in &SEQ[..4] {
+                    b.forward(t).unwrap();
+                }
+                let state = b.slot_state().expect("state");
+                let id = set.model_id().to_string();
+                let bytes = $encode(&id, &SEQ[..4], &state, &rows[3]);
+                let slot = Slot::decode(&bytes, &id).expect("decode");
+                assert_eq!(slot.logits, rows[3]);
+                let (nkv, hd) = b.kv_shape();
+                let restored = slot.$shape(3, hd, nkv).expect("shape");
+                let mut c = $load(Hip::open().unwrap(), &set, split);
+                c.install_slot_state(restored).expect("install");
+                assert_eq!(c.position(), 4);
+                for (i, &t) in SEQ[4..].iter().enumerate() {
+                    assert_eq!(
+                        c.forward(t).unwrap(),
+                        rows[4 + i],
+                        "split {split}: restored row {}",
+                        4 + i
+                    );
+                }
+            }
+            drop(set);
+            let _ = std::fs::remove_file(&path);
+        }
+    };
+}
+
+seq_tests!(
+    qwen3moe_rolls_back_and_round_trips_a_slot,
+    Family::Qwen3Moe,
+    71,
+    load_q3,
+    Slot::encode_qwen3,
+    into_qwen3_shape
+);
+seq_tests!(
+    qwen2moe_rolls_back_and_round_trips_a_slot,
+    Family::Qwen2Moe,
+    72,
+    load_q2,
+    Slot::encode_qwen2,
+    into_qwen2_shape
+);
+seq_tests!(
+    mixtral_rolls_back_and_round_trips_a_slot,
+    Family::Mixtral,
+    73,
+    load_mx,
+    Slot::encode_mixtral,
+    into_mixtral_shape
+);
