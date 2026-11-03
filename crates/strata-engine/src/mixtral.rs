@@ -14,7 +14,7 @@ use std::ops::Range;
 use strata_gguf::GgufSet;
 
 use crate::attention::{AttnShape, KvCache, KvFormat};
-use crate::blocks::{UngatedQk, attn_ungated_token};
+use crate::blocks::{AttnDims, AttnLayer, UngatedQk, attn_token_layers, attn_ungated_token};
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, SeqState, ensure_finite, experts, f32_tensor, key_f, key_u, matrix,
@@ -437,7 +437,54 @@ impl<'a> Mixtral<'a> {
         layers: Range<usize>,
         pos: u32,
     ) -> Result<Vec<f32>, ModelError> {
-        self.run_layers(st, hidden, layers, pos, &mut |_, _, _| {})
+        attn_token_layers(
+            &self.layer_plan(),
+            self.attn_dims(),
+            |il| self.attn_layer(il),
+            &mut st.layers,
+            hidden,
+            layers,
+            pos,
+            |_, cache, pos, qkv, att| self.attend_token(cache, pos, qkv, att),
+            |il, cur, ffn| {
+                let _ = moe_forward_routed_with(
+                    &self.layers[il].moe,
+                    cur,
+                    self.hp.n_expert_used,
+                    NORM_TOPK,
+                    ffn,
+                    &mut |_, _| {},
+                );
+            },
+        )
+    }
+
+    /// The sizes [`attn_token_layers`] reads (S17-R002, pass 6).
+    fn attn_dims(&self) -> AttnDims {
+        let hp = &self.hp;
+        AttnDims {
+            n_embd: hp.n_embd,
+            n_head: hp.n_head,
+            n_head_kv: hp.n_head_kv,
+            head_dim: hp.head_dim,
+            eps: hp.eps,
+        }
+    }
+
+    /// Layer `il`'s weights as [`attn_token_layers`] reads them.
+    fn attn_layer(&self, il: usize) -> AttnLayer<'_> {
+        let l = &self.layers[il];
+        AttnLayer {
+            attn_norm: &l.attn_norm,
+            q: &l.q,
+            k: &l.k,
+            v: &l.v,
+            o: &l.o,
+            bq: l.bq.as_deref(),
+            bk: l.bk.as_deref(),
+            bv: l.bv.as_deref(),
+            ffn_norm: &l.ffn_norm,
+        }
     }
 
     /// The output norm and the output matrix on the residual `hidden` after the last layer: the logits (S19-R061).
@@ -569,7 +616,7 @@ impl<'a> Mixtral<'a> {
         Ok(logits)
     }
 
-    /// The layer loop shared by [`Self::forward_layers`] and [`Self::forward_traced`].
+    /// The traced layer loop of [`Self::forward_traced`] (the untraced one is [`attn_token_layers`]).
     fn run_layers(
         &self,
         st: &mut SeqState,

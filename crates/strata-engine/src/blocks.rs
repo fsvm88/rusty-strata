@@ -3,9 +3,13 @@
 //! the models keep their own projections, their tracer calls and their residual handling, and only the shared
 //! arithmetic lives here. The operation order is unchanged from the original inline code: results are bit-identical.
 
+use std::ops::Range;
+
 use crate::attention::{AttnShape, KvCache, attend, attend_ungated};
 use crate::deltanet::{conv_step, delta_step};
+use crate::layer_plan::{LayerPlan, Mixer, Residual};
 use crate::linear::Matrix;
+use crate::model::{LayerState, ModelError, ensure_finite};
 use crate::ops::{rms_norm_weighted, sigmoid, silu, softplus};
 use crate::rope::{
     RopeScaling, Sections, rope_text_interleaved_scaling, rope_text_scaling, rope_text_with_scaling,
@@ -408,6 +412,139 @@ pub(crate) fn attn_ungated_token(
     };
     trace(&q, &k);
     attend_ungated(shape, cache, &q, &k, vraw, None, att);
+}
+
+/// The sizes the attention-only token loop reads from a model's hyperparameters (S17-R002, pass 6).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AttnDims {
+    /// Model width.
+    pub n_embd: usize,
+    /// Query heads.
+    pub n_head: usize,
+    /// Key/value heads.
+    pub n_head_kv: usize,
+    /// Width of one head.
+    pub head_dim: usize,
+    /// The RMS epsilon.
+    pub eps: f32,
+}
+
+/// One attention-only layer's weights as [`attn_token_layers`] reads them. `bq`/`bk`/`bv` are added to the projections
+/// when present (`qwen2moe` and `mixtral` may carry them; `qwen3moe` never does).
+pub(crate) struct AttnLayer<'a> {
+    /// `attn_norm.weight`.
+    pub attn_norm: &'a [f32],
+    /// The query, key, value and output projections.
+    pub q: &'a Matrix<'a>,
+    /// See `q`.
+    pub k: &'a Matrix<'a>,
+    /// See `q`.
+    pub v: &'a Matrix<'a>,
+    /// See `q`.
+    pub o: &'a Matrix<'a>,
+    /// Query projection bias, if the file has one.
+    pub bq: Option<&'a [f32]>,
+    /// Key projection bias, if the file has one.
+    pub bk: Option<&'a [f32]>,
+    /// Value projection bias, if the file has one.
+    pub bv: Option<&'a [f32]>,
+    /// `ffn_norm.weight`.
+    pub ffn_norm: &'a [f32],
+}
+
+/// The per-token loop of the attention-only models (`qwen3moe`, `qwen2moe`, `mixtral`), driven by their
+/// [`LayerPlan`](crate::layer_plan::LayerPlan) (S17-R002, pass 6): for each layer of `layers` the plan's kinds are
+/// checked (softmax attention, plain residuals, no PLE, no QSA), then the norm, the three projections with their biases,
+/// `attend` (the model's rope style and output), the output projection and the attention residual, then the norm and
+/// `ffn` (the model's MoE call, writing the FFN output), and the FFN residual. The arithmetic and its order are those
+/// of the three models' former inline loops; the models differ only in the closures.
+///
+/// `attend` gets the layer index, its KV cache, the token position, `(q, k, v)` raw projections (biases added) and the
+/// attention output to fill. `ffn` gets the layer index, the normalised FFN input and the output to fill.
+///
+/// # Errors
+/// [`ModelError::NonFinite`] from the attention output or the FFN output (the state must then be discarded).
+///
+/// # Panics
+/// If `layers` is not inside `0..plan.layers.len()`, `hidden` is not `n_embd` long, a planned layer is not one of the
+/// kinds above, or a state is not an attention cache.
+#[allow(clippy::too_many_arguments)] // the loop: plan, dims, weights, states, input, range, position, two closures
+pub(crate) fn attn_token_layers<'a>(
+    plan: &LayerPlan,
+    dims: AttnDims,
+    layer: impl Fn(usize) -> AttnLayer<'a>,
+    states: &mut [LayerState],
+    hidden: Vec<f32>,
+    layers: Range<usize>,
+    pos: u32,
+    mut attend: impl FnMut(usize, &mut KvCache, u32, (&[f32], &[f32], &[f32]), &mut [f32]),
+    mut ffn: impl FnMut(usize, &[f32], &mut [f32]),
+) -> Result<Vec<f32>, ModelError> {
+    assert!(
+        layers.start <= layers.end && layers.end <= plan.layers.len(),
+        "layer range {layers:?} outside 0..{}",
+        plan.layers.len()
+    );
+    assert_eq!(hidden.len(), dims.n_embd, "hidden width");
+    let (e, hd, nh, nkv) = (dims.n_embd, dims.head_dim, dims.n_head, dims.n_head_kv);
+    let mut x = hidden;
+    let (mut cur, mut mixed, mut moe_out) = (vec![0f32; e], vec![0f32; e], vec![0f32; e]);
+    for il in layers {
+        let kind = plan.layers[il];
+        assert!(
+            matches!(
+                kind.mixer,
+                Mixer::Attention {
+                    gated: false,
+                    sparse: false,
+                    ..
+                }
+            ) && kind.residual == Residual::Plain
+                && !kind.ple,
+            "layer {il}: the attention-only loop runs ungated, dense attention with plain residuals"
+        );
+        let l = layer(il);
+        rms_norm_weighted(&x, l.attn_norm, dims.eps, &mut cur);
+        let (mut qraw, mut kraw, mut vraw) = (
+            vec![0f32; nh * hd],
+            vec![0f32; nkv * hd],
+            vec![0f32; nkv * hd],
+        );
+        l.q.matvec(&cur, &mut qraw);
+        add_bias_slice(&mut qraw, l.bq);
+        l.k.matvec(&cur, &mut kraw);
+        add_bias_slice(&mut kraw, l.bk);
+        l.v.matvec(&cur, &mut vraw);
+        add_bias_slice(&mut vraw, l.bv);
+        let mut att = vec![0f32; nh * hd];
+        let LayerState::Attn(cache) = &mut states[il] else {
+            unreachable!("attention-only states hold only attention caches")
+        };
+        attend(il, cache, pos, (&qraw, &kraw, &vraw), &mut att);
+        l.o.matvec(&att, &mut mixed);
+        for (m, &r) in mixed.iter_mut().zip(&x) {
+            *m += r;
+        }
+        ensure_finite(&mixed, il, "attention output")?;
+        rms_norm_weighted(&mixed, l.ffn_norm, dims.eps, &mut cur);
+        ffn(il, &cur, &mut moe_out);
+        ensure_finite(&moe_out, il, "expert output")?;
+        for ((xo, &f), &r) in x.iter_mut().zip(&moe_out).zip(&mixed) {
+            *xo = f + r;
+        }
+    }
+    Ok(x)
+}
+
+/// Adds `b` to every `b.len()`-long row of `x` when there is a bias. The same loop as `qwen2moe::add_bias`, on a slice.
+fn add_bias_slice(x: &mut [f32], b: Option<&[f32]>) {
+    if let Some(b) = b {
+        for row in x.chunks_mut(b.len()) {
+            for (v, &bv) in row.iter_mut().zip(b) {
+                *v += bv;
+            }
+        }
+    }
 }
 
 /// [`attn_token`] for a chunk of `t` rows of `x`: the projections run once for the whole chunk (each weight row is

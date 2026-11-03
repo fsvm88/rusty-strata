@@ -12,7 +12,7 @@ use std::ops::Range;
 use strata_gguf::{GgufSet, Value};
 
 use crate::attention::{AttnShape, KvCache, KvFormat};
-use crate::blocks::{UngatedQk, attn_ungated_token};
+use crate::blocks::{AttnDims, AttnLayer, UngatedQk, attn_token_layers, attn_ungated_token};
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, SeqState, ensure_finite, experts, f32_tensor, key_f, key_u, matrix,
@@ -424,44 +424,53 @@ impl<'a> Qwen3Moe<'a> {
         pos: u32,
     ) -> Result<Vec<f32>, ModelError> {
         let hp = &self.hp;
-        assert!(
-            layers.start <= layers.end && layers.end <= hp.n_layer,
-            "layer range {layers:?} outside 0..{}",
-            hp.n_layer
-        );
-        assert_eq!(hidden.len(), hp.n_embd, "hidden width");
-        let (e, hd, nh, nkv) = (hp.n_embd, hp.head_dim, hp.n_head, hp.n_head_kv);
-        let mut x = hidden;
-        let (mut cur, mut mixed, mut ffn) = (vec![0f32; e], vec![0f32; e], vec![0f32; e]);
-        for il in layers {
-            let layer = &self.layers[il];
-            rms_norm_weighted(&x, &layer.attn_norm, hp.eps, &mut cur);
-            let (mut qraw, mut kraw, mut vraw) = (
-                vec![0f32; nh * hd],
-                vec![0f32; nkv * hd],
-                vec![0f32; nkv * hd],
-            );
-            layer.q.matvec(&cur, &mut qraw);
-            layer.k.matvec(&cur, &mut kraw);
-            layer.v.matvec(&cur, &mut vraw);
-            let mut att = vec![0f32; nh * hd];
-            let LayerState::Attn(cache) = &mut st.layers[il] else {
-                unreachable!("qwen3moe states hold only attention caches")
-            };
-            self.attend_token(layer, cache, pos, (&qraw, &kraw, &vraw), &mut att);
-            layer.o.matvec(&att, &mut mixed);
-            for (m, &r) in mixed.iter_mut().zip(&x) {
-                *m += r;
-            }
-            ensure_finite(&mixed, il, "attention output")?;
-            rms_norm_weighted(&mixed, &layer.ffn_norm, hp.eps, &mut cur);
-            moe_forward_routed(&layer.moe, &cur, hp.n_expert_used, &mut ffn, &mut |_, _| {});
-            ensure_finite(&ffn, il, "expert output")?;
-            for ((xo, &f), &r) in x.iter_mut().zip(&ffn).zip(&mixed) {
-                *xo = f + r;
-            }
+        attn_token_layers(
+            &self.layer_plan(),
+            self.attn_dims(),
+            |il| self.attn_layer(il),
+            &mut st.layers,
+            hidden,
+            layers,
+            pos,
+            |il, cache, pos, qkv, att| self.attend_token(&self.layers[il], cache, pos, qkv, att),
+            |il, cur, ffn| {
+                moe_forward_routed(
+                    &self.layers[il].moe,
+                    cur,
+                    hp.n_expert_used,
+                    ffn,
+                    &mut |_, _| {},
+                );
+            },
+        )
+    }
+
+    /// The sizes [`attn_token_layers`] reads (S17-R002, pass 6).
+    fn attn_dims(&self) -> AttnDims {
+        let hp = &self.hp;
+        AttnDims {
+            n_embd: hp.n_embd,
+            n_head: hp.n_head,
+            n_head_kv: hp.n_head_kv,
+            head_dim: hp.head_dim,
+            eps: hp.eps,
         }
-        Ok(x)
+    }
+
+    /// Layer `il`'s weights as [`attn_token_layers`] reads them: no projection biases.
+    fn attn_layer(&self, il: usize) -> AttnLayer<'_> {
+        let l = &self.layers[il];
+        AttnLayer {
+            attn_norm: &l.attn_norm,
+            q: &l.q,
+            k: &l.k,
+            v: &l.v,
+            o: &l.o,
+            bq: None,
+            bk: None,
+            bv: None,
+            ffn_norm: &l.ffn_norm,
+        }
     }
 
     /// Diagnostic (S19-R079 bisect, `doc(hidden)`, not a path): layer `il` at `pos` on `hidden`, with the cache of `st`
