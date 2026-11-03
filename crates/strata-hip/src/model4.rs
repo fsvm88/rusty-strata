@@ -81,6 +81,7 @@ struct Linear4 {
 }
 
 /// One mixer.
+#[allow(clippy::large_enum_variant)] // the attention variant carries its optional indexer; layers are held in a Vec
 enum Mixer4 {
     Attn(Attn4),
     Linear(Linear4),

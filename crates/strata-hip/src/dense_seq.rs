@@ -127,6 +127,7 @@ pub(crate) fn read_state(
 
 /// Installs `state` (from [`read_state`] or a decoded slot): uploads the device layers' cells and replaces the tail's
 /// layers. `tail` is a fresh state of the model on entry; the device layers stay empty in it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn install_state(
     hip: &Hip,
     kv: &[KvRef<'_>],
