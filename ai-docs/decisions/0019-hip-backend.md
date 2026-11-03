@@ -239,14 +239,33 @@ video memory 2924 MiB -> 2546 MiB (**378 MiB saved**, the 64 MiB per layer the f
 ms/token at 600 cached cells (the 344 cells beyond the window are read over the bus; the cost grows with the history
 outside the window and is not measured at long context).
 
-**Decided not to build / limits that remain**
-- *A compute-tiled batched matmul (S19-R107/R108)*: not built. The chunked kernels already launch one grid for all token
-  rows and the weights come from L2 after the first row; the K-quant matvec's cost is the integer decode of each block,
-  which tiling does not remove, so the expected gain is small and I did not measure or build it. Prefill gains over
-  token-by-token are the measured ones in the table above.
-- *Batched prefill for `qwen35moe`/`qwen4exp`*: not built; their GDN state is a serial recurrence per token. The wgpu
-  engine does not batch them either (its recurrent engines go token by token).
-- *The device KV cache is f32 for every `--kv` format* (above).
+**Fourth pass (same day): the items the third pass had left out**
+- *Packed int8 dot products*: the Q4_K/Q5_K block sums use `v_dot4` (`__builtin_amdgcn_sudot4`, exact integer math), and the
+  Q6_K block no longer builds a 256-int local array. Single-row matvec of 6144x2048: Q4_K 186 -> 34 us, Q6_K 116 -> 38 us;
+  still bit-identical to the CPU engine. Real Qwen3-30B at 13000 MiB (35/48 layers): decode 88 -> 61-69 ms/token (CPU
+  engine 111-117), prefill 57 -> 32 ms/token. (Measured: before the change a Q4_K matvec cost about 128 us per token row
+  whatever the row count, i.e. it was compute-bound, not memory-bound.)
+- *Compute-tiled matvec* (S19-R107/R108's idea) for matrices every token shares (attention, shared expert, dense): Q4_K and
+  Q5_K decode each weight block once per four token rows (`k_matvec_q8k_tiled4`): 4 rows 25.5 -> 12.5 us/row, 16 rows 20.4
+  -> 15.2 us/row, bit-identical to single-row launches (`rows_hip.rs`). Not tiled: routed experts (each token reads a
+  different expert, so there is no weight to share without bucketing tokens by expert), and the other kinds. Prefill on the
+  real Qwen3 file did not move (32 ms/token), since its time is the experts and the CPU tail.
+- *Batched prefill on the recurrent models*: `qwen35moe` always (GDN conv and delta rule run the chunk's tokens in order
+  inside one kernel launch; the gates that use `exp`/`ln` and the shared expert's `silu(z)/z` are computed on the host,
+  one download per layer per chunk, so they are the CPU's): bit-identical to the CPU engine and chunk == token-by-token.
+  Real Qwen3.6-35B-A3B IQ2_M, 40/40 layers: **41 ms/token one at a time, 9.3 ms/token in chunks**. `qwen4exp` for the
+  **whole model on the device in the dense attention range** (hyper-connections, PLE, indexer keys and pooling, delta-net,
+  gated attention, MoE): bit-identical to its own one-token path at chunk sizes 1/3/5/11 on a synthetic file with PLE and a
+  QSA indexer. A `qwen4exp` with any CPU layer (the real Swift pack never fits) or a chunk past the sparse threshold uses
+  the one-token path: **no real-file batched-prefill evidence for `qwen4exp`**. `token_batched()` on every model lets tests
+  assert which path ran.
+- *RoPE scaling on the recurrent models*: `qwen35moe` under YaRN bit-identical to the CPU engine, with and without imrope
+  sections; `qwen4exp` tracks the CPU within its own unscaled gap (6.7e-4) while its logits demonstrably move under scaling.
+
+**Limits that remain**
+- *The device KV cache is f32 for every `--kv` format* (the format gives the CPU's numbers, not a memory saving).
+- Routed experts are not weight-shared across tokens (no expert-bucketed kernel), and Q2_K/Q3_K/IQ kinds are not tiled or
+  dot4-accelerated (still the slower scalar block sums).
 - Deviations kept and documented: the router's softmax probabilities differ from the CPU's by 1-2 ulps on about 3 of
-  18,000 entries; the shared-expert gate uses the device `expf`; offload and window timings are single runs on a shared
-  machine; MTP on `qwen4exp` and RoPE scaling on the recurrent models have synthetic or no evidence.
+  18,000 entries; the shared-expert gate in the dense-family chunk path uses the device `expf` (the recurrent chunk paths use
+  the host's); offload and window timings are single runs on a shared machine; MTP on `qwen4exp` has synthetic evidence only.
