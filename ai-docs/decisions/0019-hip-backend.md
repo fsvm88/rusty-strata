@@ -414,3 +414,51 @@ exits at startup with "a KV residency window is not on the HIP engine (first sli
 `crates/strata-server/src/device.rs` (`hip_attempt`), which runs before `HipEngine::open_full` (that call does take the
 window). This contradicts the second-pass text above, which records the attention-only window as built. Not fixed here
 (engine code is out of scope for this measurement); the window is reachable through the library only.
+
+## Addendum (fourth pass): MTP acceptance and speed on real English text (Swift IQ2_XS pack)
+
+Driver (not in the repo; scratch): one `strata serve` per (device, config) on port 8093, greedy chat completions with
+`chat_template_kwargs.enable_thinking = false`, `max_tokens` 144, `server.api_monitor` on, `model.prompt_cache = 0`.
+Three prompts (a bill-to-law explainer, a 300-word lighthouse story, a houseplant repotting guide), 3 reps each, one
+discarded warm-up. Every measured request produced the full 144 tokens (finish `length`). Pack: Swift IQ2_XS first shard;
+draft file `mtp-q2_0.gguf`; draft vocab `data/draft_vocab.bin` (English + CJK, 106,299 ids), and without it.
+
+Decode rate per request = 143 / (wall - time to first token), from `/api/requests`. Acceptance = `drafts` log lines
+(accepted / proposed, summed over the nine measured requests). Machine: testbox, 62 GB RAM with a 68 GB pack, so the
+CPU runs page the pack; load average 17 to 20 on 32 cores during the MTP runs (our server, not foreign work).
+
+**CPU (no GPU), 144 tokens, 3 prompts x 3 reps**
+
+| config | decode tok/s, pooled median (min..max) | draft proposed / accepted | acceptance | text equal to plain |
+|---|---|---|---|---|
+| plain | 1.96 (1.81..1.96) | - | - | (reference) |
+| `--mtp` | 0.98 (0.74..1.07) | 1521 / 786 | 51.7% (38.3% to 66.7% by prompt) | yes, all nine |
+| `--mtp --mtp-draft-vocab` | **3 requests only** (rep 0, prompts 0 to 2) | 516 / 259 | 50.2% | not checked (no saved text) |
+
+The vocab config was stopped by the coordinator after three requests; rep 1 prompt 0 was cut off by the stop and is
+excluded. Its wall-clock rates (144 tokens over the whole request, prefill included) were 0.82, 0.69 and 0.87 tok/s, so
+these are not comparable to the decode-only figures above; they show no visible speed change against `--mtp`.
+
+**HIP (RX 9070 XT), 144 tokens, 3 prompts x 3 reps, split 6 of 48 layers under a 5500 MiB plan budget**
+
+Device VRAM for the whole process was 6.98 GB (`rocm-smi`, one server; the card had about 1.3 GB of other use). That is
+over the 6 GB default but inside the 12 GB allowance the user gave for these runs, so the HIP results use that allowance.
+
+| config | decode tok/s, pooled median (min..max) | draft proposed / accepted | acceptance | text equal to plain |
+|---|---|---|---|---|
+| plain | 1.92 (1.86..1.96) | - | - | (reference) |
+| `--mtp` | 0.84 (0.54..0.94) | 1608 / 758 | 47.1% (36.4% to 55.3% by prompt) | yes, all nine |
+| `--mtp --mtp-draft-vocab` | not run (stopped at the start of the config, per the coordinator's direction) | - | - | - |
+
+**Protocol corrections (stated, not hidden).** The first HIP plain attempt repeated the warm-up prompt and the device
+reused the whole prompt (`cached_tokens` 54 on that repeat), so its numbers were discarded. The runs above add a
+per-request leading system line ("Request rep<r>-prompt<p>.") so no request shares a live prefix; every measured request
+then shows `cached_tokens` 0. The CPU runs were made before that change and had `cached_tokens` 0 without it. The CPU
+and HIP texts therefore differ (different leading line), so text equality is checked within a device only.
+
+**What this says.** On this pack and these prompts, MTP drafting gives about 47 to 52% acceptance but roughly halves
+decode speed on both the CPU and HIP (1.96 to 0.98 tok/s; 1.92 to 0.84 tok/s), and the draft vocabulary changes neither
+the speed nor the greedy text in the three requests measured. The accepted fraction on the English prompts is about the
+same as the earlier server runs on prose and code. The CPU and HIP plain rates are equal within the run-to-run spread.
+Limits: three prompts; medians over three reps of each prompt; one server start per config; the MTP runs overlapped a
+load average of about 17; the vocab HIP config was not run; no timing for a longer context.
