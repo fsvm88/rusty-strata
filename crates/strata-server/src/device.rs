@@ -300,12 +300,6 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
         crate::hook::run(req.before_load, std::time::Duration::from_secs(120))
             .map_err(|e| Refusal::Failed(format!("before_load: {e}")))?;
     }
-    if req.kv != KvFormat::F32 {
-        return Err(Refusal::Option(format!(
-            "a KV format other than f32 ({:?}) on the HIP engine",
-            req.kv
-        )));
-    }
     if req.rope_scaling {
         return Err(Refusal::RopeScaling);
     }
@@ -324,6 +318,7 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
         req.vram_budget_mib.map(|m| m << 20),
         req.expert_cache_mib.map(|m| m << 20),
         req.kv_resident,
+        req.kv,
     )
     .map(|e| {
         e.with_options(crate::hip::HipOptions {

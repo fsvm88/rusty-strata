@@ -311,6 +311,8 @@ impl Hip {
                 hd as i32,
                 pos0 as i32,
                 rows as i32,
+                self.kv_format_codes().0,
+                self.kv_format_codes().1,
                 self.stream,
             )
         })
@@ -494,6 +496,8 @@ impl Hip {
                 pos0 as i32,
                 rows as i32,
                 ring as i32,
+                self.kv_format_codes().0,
+                self.kv_format_codes().1,
                 self.stream,
             )
         })

@@ -110,6 +110,8 @@ unsafe extern "C" {
         nkv: c_int,
         hd: c_int,
         pos: c_int,
+        kfmt: c_int,
+        vfmt: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_attention(
@@ -384,6 +386,8 @@ unsafe extern "C" {
         pos0: c_int,
         rows: c_int,
         ring: c_int,
+        kfmt: c_int,
+        vfmt: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_rms_norm_rows(
@@ -418,6 +422,8 @@ unsafe extern "C" {
         hd: c_int,
         pos0: c_int,
         rows: c_int,
+        kfmt: c_int,
+        vfmt: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_router_rows(

@@ -276,3 +276,51 @@ window_test!(
     Slot::encode_mixtral,
     into_mixtral_shape
 );
+
+// covers S07-R004
+#[test]
+fn quantised_kv_formats_are_the_cpu_engines_bit_for_bit() {
+    use strata_engine::attention::KvFormat;
+    use strata_engine::qwen3moe::Qwen3Moe;
+    let Some(_) = hip_or_skip("quantised_kv_formats") else {
+        return;
+    };
+    let (path, _cfg) = file(Family::Qwen3Moe, 91, "kvfmt", GgmlType::Q8_0);
+    let set = GgufSet::open(&path).expect("open");
+    let cpu = Qwen3Moe::load(&set).expect("cpu");
+    for (fmt, codes) in [
+        (KvFormat::F16, (1, 1)),
+        (KvFormat::Int8, (2, 2)),
+        (KvFormat::Q4, (3, 3)),
+        (KvFormat::K8V4, (2, 3)),
+    ] {
+        let mut st;
+        for window in [None, Some(3usize)] {
+            let hip = Hip::open().unwrap();
+            hip.set_kv_format(codes.0, codes.1);
+            hip.set_kv_window(window);
+            let mut m = HipQwen3Moe::load_split(hip, &set, 64, 3).expect("model");
+            st = cpu.new_state_with(fmt);
+            // token by token, then a chunk, against the CPU engine at the same format
+            for (i, &t) in LONG.iter().enumerate().take(9) {
+                let want = cpu.forward(&mut st, t).unwrap();
+                assert_eq!(
+                    m.forward(t).unwrap(),
+                    want,
+                    "{fmt:?} window {window:?}: row {i}"
+                );
+            }
+            m.prefill(&LONG[9..13]).unwrap();
+            for &t in &LONG[9..13] {
+                cpu.forward(&mut st, t).unwrap();
+            }
+            let want = cpu.forward(&mut st, LONG[13]).unwrap();
+            assert_eq!(
+                m.forward(LONG[13]).unwrap(),
+                want,
+                "{fmt:?} window {window:?}: after a chunk"
+            );
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}

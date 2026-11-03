@@ -111,6 +111,9 @@ pub struct Hip {
     offloaded: std::sync::atomic::AtomicU64,
     /// Cells of the device-resident KV ring (the dense models' `--kv-resident`); 0 = the full cache on the device.
     kv_window: std::sync::atomic::AtomicUsize,
+    /// Storage format of the keys and of the values (0 f32, 1 f16, 2 int8, 3 q4): appended cells are rounded to what the
+    /// CPU engine's quantised cache would return.
+    kv_formats: [std::sync::atomic::AtomicI32; 2],
 }
 
 impl fmt::Debug for Hip {
@@ -156,6 +159,10 @@ impl Hip {
             expert_budget: std::sync::atomic::AtomicU64::new(u64::MAX),
             offloaded: std::sync::atomic::AtomicU64::new(0),
             kv_window: std::sync::atomic::AtomicUsize::new(0),
+            kv_formats: [
+                std::sync::atomic::AtomicI32::new(0),
+                std::sync::atomic::AtomicI32::new(0),
+            ],
             info: DeviceInfo {
                 name,
                 total_bytes: total,
@@ -211,6 +218,22 @@ impl Hip {
     pub fn set_kv_window(&self, cells: Option<usize>) {
         self.kv_window
             .store(cells.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Sets the KV storage format codes (0 f32, 1 f16, 2 int8, 3 q4) of the keys and the values. Cells appended from now
+    /// on are rounded exactly as the CPU engine's quantised cache stores and returns them, so attention over them is the
+    /// CPU's arithmetic at that format. The device cache itself stays f32: the format changes the numbers, not the memory.
+    pub fn set_kv_format(&self, keys: i32, values: i32) {
+        self.kv_formats[0].store(keys, std::sync::atomic::Ordering::Relaxed);
+        self.kv_formats[1].store(values, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn kv_format_codes(&self) -> (i32, i32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.kv_formats[0].load(Relaxed),
+            self.kv_formats[1].load(Relaxed),
+        )
     }
 
     /// The KV ring size set by [`Self::set_kv_window`], if any.
@@ -1161,6 +1184,8 @@ impl Hip {
                 nkv as i32,
                 hd as i32,
                 pos as i32,
+                self.kv_format_codes().0,
+                self.kv_format_codes().1,
                 self.stream,
             )
         })

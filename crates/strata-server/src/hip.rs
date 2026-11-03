@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use strata_engine::arch::Arch;
+use strata_engine::attention::KvFormat;
 use strata_engine::model::ModelError;
 use strata_engine::model4::Qwen4Exp;
 use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpSubsetHead, MtpTuning};
@@ -298,6 +299,7 @@ impl Loaded {
         cap_bytes: Option<u64>,
         expert_vram: Option<u64>,
         kv_resident: Option<usize>,
+        kv_format: KvFormat,
     ) -> Result<Self, HipLoadError> {
         let set = Box::new(
             GgufSet::open(path)
@@ -323,6 +325,14 @@ impl Loaded {
         if let Some(cap) = cap_bytes {
             budget = budget.min(cap);
         }
+        let (kf, vf) = match kv_format {
+            KvFormat::F32 => (0, 0),
+            KvFormat::F16 => (1, 1),
+            KvFormat::Int8 => (2, 2),
+            KvFormat::Q4 => (3, 3),
+            KvFormat::K8V4 => (2, 3),
+        };
+        hip.set_kv_format(kf, vf);
         if let Some(window) = kv_resident {
             if !matches!(arch, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral) {
                 return Err(HipLoadError::Unsupported(format!(
@@ -403,6 +413,7 @@ pub struct HipEngine {
     cap_bytes: Option<u64>,
     expert_vram: Mutex<Option<u64>>,
     kv_resident: Option<usize>,
+    kv_format: KvFormat,
     stop: Vec<u32>,
     options: HipOptions,
     /// The mapped `--mtp` file, opened on first use and kept for the engine's life.
@@ -490,15 +501,18 @@ impl HipEngine {
             cap_bytes,
             expert_vram,
             None,
+            KvFormat::F32,
         )
     }
 
-    /// As [`Self::open_with_offload`]; with `kv_resident` the attention-only models keep only the newest that many KV
+    /// As [`Self::open_with_offload`]; `kv_format` rounds the cached keys and values as the CPU engine's `--kv` does.
+    /// With `kv_resident` the attention-only models keep only the newest that many KV
     /// cells of each layer in video memory (a ring) and mirror the history in pinned host memory (`--kv-resident`,
     /// S07-R005): the text is unchanged, the saving is device memory.
     ///
     /// # Errors
     /// As [`Self::open`]; a window on a recurrent architecture is [`HipLoadError::Unsupported`].
+    #[allow(clippy::too_many_arguments)]
     pub fn open_full(
         path: &Path,
         name: &str,
@@ -507,6 +521,7 @@ impl HipEngine {
         cap_bytes: Option<u64>,
         expert_vram: Option<u64>,
         kv_resident: Option<usize>,
+        kv_format: KvFormat,
     ) -> Result<Self, HipLoadError> {
         let set = GgufSet::open(path)
             .map_err(|e| HipLoadError::Failed(format!("{}: {e}", path.display())))?;
@@ -525,6 +540,7 @@ impl HipEngine {
             cap_bytes,
             expert_vram,
             kv_resident,
+            kv_format,
         )?);
         Ok(Self {
             tok,
@@ -538,6 +554,7 @@ impl HipEngine {
             cap_bytes,
             expert_vram: Mutex::new(expert_vram),
             kv_resident,
+            kv_format,
             stop: special.eog,
             options: HipOptions::default(),
             mtp_set: Mutex::new(None),
@@ -691,6 +708,7 @@ impl Engine for HipEngine {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
             self.kv_resident,
+            self.kv_format,
         )
         .map_err(|e| EngineError::Failed(e.to_string()))?;
         *self.model.lock().expect("model mutex") = Some(Arc::new(loaded));

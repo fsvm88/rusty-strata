@@ -521,13 +521,54 @@ __global__ void k_rope(const float* x, int n_head, int hd, int n_rot, int pos0, 
     }
 }
 
-__global__ void k_kv_append(const float* k, const float* v, float* kc, float* vc, int nkv, int hd, int pos) {
-    const int n = nkv * hd;
-    const size_t base = size_t(pos) * size_t(n);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        kc[base + i] = k[i];
-        vc[base + i] = v[i];
+
+// The CPU's quantised KV storage, as a round trip: the cache keeps the f32 value the CPU's `KvStore::read` returns for what
+// `KvStore::push` stored, so attention over it is the CPU's arithmetic. `fmt`: 0 f32, 1 f16, 2 int8, 3 q4 (one scale per
+// head row, `max/127` or `max/7`, `round` half away from zero).
+__device__ void kv_store_row(const float* src, float* dst, int hd, int fmt) {
+    if (fmt == 0) {
+        for (int i = 0; i < hd; ++i) {
+            dst[i] = src[i];
+        }
+    } else if (fmt == 1) {
+        for (int i = 0; i < hd; ++i) {
+            dst[i] = f16_to_f32(f32_to_f16(src[i]));
+        }
+    } else {
+        const float lim = fmt == 2 ? 127.0f : 7.0f;
+        float mx = 0.0f;
+        for (int i = 0; i < hd; ++i) {
+            mx = fmaxf(mx, fabsf(src[i]));
+        }
+        const float scale = __fdiv_rn(mx, lim);
+        const float inv = scale > 0.0f ? __fdiv_rn(1.0f, scale) : 0.0f;
+        for (int i = 0; i < hd; ++i) {
+            const float q = fminf(fmaxf(roundf(fmul(src[i], inv)), -lim), lim);
+            dst[i] = fmul(q, scale);
+        }
     }
+}
+
+// Appends one cell (`nkv` rows of `hd`) with the cache's formats.
+__device__ void kv_store_cell(const float* k, const float* v, float* kc, float* vc, int nkv, int hd, int kfmt, int vfmt) {
+    if (kfmt == 0 && vfmt == 0) {
+        const int n = nkv * hd;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            kc[i] = k[i];
+            vc[i] = v[i];
+        }
+        return;
+    }
+    for (int h = threadIdx.x; h < nkv; h += blockDim.x) {
+        kv_store_row(k + size_t(h) * size_t(hd), kc + size_t(h) * size_t(hd), hd, kfmt);
+        kv_store_row(v + size_t(h) * size_t(hd), vc + size_t(h) * size_t(hd), hd, vfmt);
+    }
+}
+
+__global__ void k_kv_append(const float* k, const float* v, float* kc, float* vc, int nkv, int hd, int pos, int kfmt,
+                            int vfmt) {
+    const size_t base = size_t(pos) * size_t(nkv) * size_t(hd);
+    kv_store_cell(k, v, kc + base, vc + base, nkv, hd, kfmt, vfmt);
 }
 
 // a[row][i] += b[i] for `rows` token rows of width n (a per-channel bias).
@@ -551,35 +592,33 @@ __global__ void k_axpy_silu_gate(float* out, const float* tmp, const float* z, i
 }
 
 // Appends the keys/values of `rows` tokens (row `r` goes to cell `pos0 + r`).
-__global__ void k_kv_append_rows(const float* k, const float* v, float* kc, float* vc, int nkv, int hd, int pos0) {
-    const int n = nkv * hd;
-    const size_t src = size_t(blockIdx.x) * size_t(n);
-    const size_t base = size_t(pos0 + int(blockIdx.x)) * size_t(n);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        kc[base + i] = k[src + i];
-        vc[base + i] = v[src + i];
-    }
+__global__ void k_kv_append_rows(const float* k, const float* v, float* kc, float* vc, int nkv, int hd, int pos0,
+                                 int kfmt, int vfmt) {
+    const size_t n = size_t(nkv) * size_t(hd);
+    const size_t src = size_t(blockIdx.x) * n;
+    const size_t base = size_t(pos0 + int(blockIdx.x)) * n;
+    kv_store_cell(k + src, v + src, kc + base, vc + base, nkv, hd, kfmt, vfmt);
 }
 
 // As `k_kv_append_rows` for a windowed cache: row `r` goes to ring slot `(pos0 + r) % ring` and to cell `pos0 + r` of the
 // host mirror (written over the bus).
 __global__ void k_kv_append_rows_win(const float* k, const float* v, float* kring, float* vring, float* khost,
-                                     float* vhost, int nkv, int hd, int pos0, int ring) {
-    const int n = nkv * hd;
-    const size_t src = size_t(blockIdx.x) * size_t(n);
+                                     float* vhost, int nkv, int hd, int pos0, int ring, int kfmt, int vfmt) {
+    const size_t n = size_t(nkv) * size_t(hd);
+    const size_t src = size_t(blockIdx.x) * n;
     const int cell = pos0 + int(blockIdx.x);
-    const size_t slot = size_t(cell % ring) * size_t(n);
-    const size_t full = size_t(cell) * size_t(n);
     // rows are separate blocks that run in any order: only the newest `ring` cells of the chunk own a ring slot (older
     // cells of the chunk would race with the cell `ring` later for the same slot)
     const bool in_ring = cell >= pos0 + int(gridDim.x) - ring;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        if (in_ring) {
-            kring[slot + i] = k[src + i];
-            vring[slot + i] = v[src + i];
+    // the host mirror is written first, then the ring copy is taken from the stored (quantised) values
+    kv_store_cell(k + src, v + src, khost + size_t(cell) * n, vhost + size_t(cell) * n, nkv, hd, kfmt, vfmt);
+    if (in_ring) {
+        __syncthreads();
+        const size_t slot = size_t(cell % ring) * n;
+        for (size_t i = threadIdx.x; i < n; i += blockDim.x) {
+            kring[slot + i] = khost[size_t(cell) * n + i];
+            vring[slot + i] = vhost[size_t(cell) * n + i];
         }
-        khost[full + i] = k[src + i];
-        vhost[full + i] = v[src + i];
     }
 }
 
@@ -1934,9 +1973,9 @@ int strata_hip_rope(const float* x, int n_head, int hd, int n_rot, int pos, floa
     return int(hipGetLastError());
 }
 
-int strata_hip_kv_append(const float* k, const float* v, float* kc, float* vc, int nkv, int hd, int pos,
-                         void* stream) {
-    k_kv_append<<<1, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(k, v, kc, vc, nkv, hd, pos);
+int strata_hip_kv_append(const float* k, const float* v, float* kc, float* vc, int nkv, int hd, int pos, int kfmt,
+                         int vfmt, void* stream) {
+    k_kv_append<<<1, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(k, v, kc, vc, nkv, hd, pos, kfmt, vfmt);
     return int(hipGetLastError());
 }
 
@@ -1990,15 +2029,16 @@ int strata_hip_qk_norm_rope_rows(const float* x, const float* gain, int n_head, 
 }
 
 int strata_hip_kv_append_rows(const float* k, const float* v, float* kc, float* vc, int nkv, int hd, int pos0, int rows,
-                              void* stream) {
-    k_kv_append_rows<<<rows, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(k, v, kc, vc, nkv, hd, pos0);
+                              int kfmt, int vfmt, void* stream) {
+    k_kv_append_rows<<<rows, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(k, v, kc, vc, nkv, hd, pos0, kfmt, vfmt);
     return int(hipGetLastError());
 }
 
 int strata_hip_kv_append_rows_win(const float* k, const float* v, float* kring, float* vring, float* khost,
-                                  float* vhost, int nkv, int hd, int pos0, int rows, int ring, void* stream) {
+                                  float* vhost, int nkv, int hd, int pos0, int rows, int ring, int kfmt, int vfmt,
+                                  void* stream) {
     k_kv_append_rows_win<<<rows, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(k, v, kring, vring, khost, vhost, nkv,
-                                                                                  hd, pos0, ring);
+                                                                                  hd, pos0, ring, kfmt, vfmt);
     return int(hipGetLastError());
 }
 

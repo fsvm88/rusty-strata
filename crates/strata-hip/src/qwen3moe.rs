@@ -52,8 +52,6 @@ pub(crate) struct Mat {
     pub(crate) rows: usize,
     /// Bytes of one copy (one expert, or the whole matrix when `experts == 1`).
     per_expert: usize,
-    /// One Q8_1 scratch block per input for the vendored native kernels (`None` on the exact path).
-    native_scratch: Option<Buffer>,
     /// The Q8_K activation scratch for a Q2_K matrix (`None` for the other kinds).
     q8k: Option<(Buffer, Buffer)>,
 }
@@ -117,7 +115,7 @@ impl Mat {
             )));
         }
         let kind = info.ty;
-        if !exact_kind(kind) && !Hip::mmvq_supported(kind) {
+        if !exact_kind(kind) {
             return Err(HipError::Unsupported(format!(
                 "{name}: weight kind {} has no HIP kernel",
                 kind.name()
@@ -143,11 +141,6 @@ impl Mat {
             hip.buffer_host(data)?
         } else {
             hip.buffer(data)?
-        };
-        let native_scratch = if exact_kind(kind) {
-            None
-        } else {
-            Some(hip.alloc(Hip::q8_1_bytes(cols, 1))?)
         };
         let q8k = if matches!(
             kind,
@@ -176,7 +169,6 @@ impl Mat {
             cols,
             rows,
             per_expert,
-            native_scratch,
             q8k,
         })
     }
@@ -317,13 +309,6 @@ impl Mat {
                 })?;
                 hip.quantize_q8_k(x, d, qs, self.cols)?;
                 hip.matvec_q8k_at(self.kind, &self.buf, offset, d, qs, y, self.cols, self.rows)
-            }
-            kind => {
-                let scratch = self
-                    .native_scratch
-                    .as_ref()
-                    .ok_or_else(|| HipError::Invalid("native matvec without scratch".into()))?;
-                hip.mmvq_f32_at(kind, &self.buf, offset, x, scratch, y, self.cols, self.rows)
             }
         }
     }
