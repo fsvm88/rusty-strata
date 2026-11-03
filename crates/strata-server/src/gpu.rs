@@ -174,6 +174,14 @@ impl Live {
         }
     }
 
+    /// The expert-cache counters since the last call (S23-R012); only the dense engines have an expert cache.
+    fn take_expert_stats(&mut self) -> Option<strata_gpu::ExpertStats> {
+        match self {
+            Self::Dense(h) => h.take_expert_stats(),
+            Self::Qwen4(_) | Self::Qwen35(_) => None,
+        }
+    }
+
     /// The phase split of the per-token path since the last call (S23-R010); only the dense engines measure it.
     fn take_phases(&mut self) -> Option<[f64; 4]> {
         match self {
@@ -695,6 +703,8 @@ impl Engine for GpuBackedEngine {
         let h = guard
             .as_mut()
             .ok_or_else(|| EngineError::Failed("the device engine is not loaded".into()))?;
+        // the expert-cache counters of this request start from zero: a resize or a replay between requests adds none
+        let _ = h.take_expert_stats();
         // MTP drafting (S19-R116): only qwen4exp has a draft head (S17-R006), and it is the model's own `mtp.*` tensors
         // or the `--mtp` file. The head runs on the CPU against the same weights, fed each token's residual stream.
         let mtp_source = match h {
@@ -996,6 +1006,11 @@ impl Engine for GpuBackedEngine {
         });
         steps.layers_on_device = Some(run.h.split_k() as u64);
         steps.device_lost = Some(run.h.lost());
+        if let Some(e) = run.h.take_expert_stats() {
+            steps.expert_cache_hits = Some(e.hits);
+            steps.expert_cache_misses = Some(e.misses);
+            steps.expert_cache_read_bytes = Some(e.read_bytes);
+        }
         // the live sequence's last logits, for a later slot save (S19-R103)
         let last = run.last.clone();
         self.set_session(Some(last.clone()));

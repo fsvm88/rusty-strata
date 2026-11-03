@@ -109,6 +109,19 @@ pub struct PrefixOut {
     pub hidden: Vec<f32>,
     /// Per MoE layer: the selected expert ids.
     pub routes: Vec<Vec<u32>>,
+    /// The expert-cache use of the last layer for this token; `None` without a residency on that layer or without a
+    /// host path (S23-R012).
+    pub expert: Option<ExpertUse>,
+}
+
+/// The expert-cache use of one MoE layer for one token (ADR 0018, S23-R012): how many routed experts the token selected
+/// and how many of them were not resident, so the host completed them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExpertUse {
+    /// Routed experts of the token (the layer's `n_used`).
+    pub routed: usize,
+    /// Routed experts the device skipped (not resident); each is computed on the host.
+    pub missed: usize,
 }
 
 /// One traced buffer: a device copy of an arena buffer of one layer, and its byte count.
@@ -501,29 +514,38 @@ impl Stack {
             }
             at += k;
         }
-        if let Some(host) = host {
-            self.merge_last_layer(gpu, host, &mut hidden)?;
-        }
-        Ok(PrefixOut { hidden, routes })
+        let expert = match host {
+            Some(host) => self.merge_last_layer(gpu, host, &mut hidden)?,
+            None => None,
+        };
+        Ok(PrefixOut {
+            hidden,
+            routes,
+            expert,
+        })
     }
 
     /// Merges the last layer's non-resident experts into `hidden` (ADR 0018 slice 3). A no-op without a residency on that
-    /// layer or when every routed expert is resident.
+    /// layer or when every routed expert is resident. Returns the layer's expert-cache use when it has a residency.
     fn merge_last_layer(
         &mut self,
         gpu: &Gpu,
         host: &strata_engine::moe::RoutedMoe<'_>,
         hidden: &mut [f32],
-    ) -> Result<(), GpuError> {
+    ) -> Result<Option<ExpertUse>, GpuError> {
         let Some((Dev::Moe(dev), _, _)) = self.layers.last() else {
-            return Ok(());
+            return Ok(None);
         };
         if !dev.has_residency() {
-            return Ok(());
+            return Ok(None);
         }
         let skipped = dev.skipped(gpu)?;
+        let usage = ExpertUse {
+            routed: dev.shape.n_used,
+            missed: skipped.len(),
+        };
         if skipped.is_empty() {
-            return Ok(());
+            return Ok(Some(usage));
         }
         let (k, e) = (dev.shape.n_used, self.n_embd);
         let ids: Vec<u32> = gpu
@@ -564,7 +586,7 @@ impl Stack {
             hidden,
             &mut |_, _| {},
         );
-        Ok(())
+        Ok(Some(usage))
     }
 
     fn build(
@@ -1084,6 +1106,10 @@ impl Stack {
             return Ok(out);
         }
         let skipped = dev.skipped(gpu)?;
+        out.expert = Some(ExpertUse {
+            routed: dev.shape.n_used,
+            missed: skipped.len(),
+        });
         if skipped.is_empty() {
             return Ok(out);
         }
@@ -1166,7 +1192,11 @@ impl Stack {
             }
             at += k;
         }
-        Ok(PrefixOut { hidden, routes })
+        Ok(PrefixOut {
+            hidden,
+            routes,
+            expert: None,
+        })
     }
 
     /// Feeds a chunk of tokens (S19-R106, and S19-R108 when the chunk graph is built): with the chunk graph, full

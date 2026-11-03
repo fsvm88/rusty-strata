@@ -52,8 +52,8 @@ mod stack;
 
 pub use delta::{DeltaMixer, DeltaOps, MixerMatrix, MixerWeights, OutGate};
 pub use engine::{
-    DEFAULT_VRAM_RESERVE, DeviceLoss, DevicePlacement, EngineError, EngineOptions, GpuEngine,
-    HybridEngine, Loaded, Placement, Split, load_on, load_on_traced, load_prefix_traced,
+    DEFAULT_VRAM_RESERVE, DeviceLoss, DevicePlacement, EngineError, EngineOptions, ExpertStats,
+    GpuEngine, HybridEngine, Loaded, Placement, Split, load_on, load_on_traced, load_prefix_traced,
 };
 pub use engine4::{Hybrid4Engine, Plan4};
 pub use engine35::{Hybrid35Engine, Plan35};
@@ -79,6 +79,6 @@ pub use ops::{AttnBuffers, AttnDims, EmbedKind, ExpertDims, Ops, RopeStyle, rope
 pub use ple::{PleBlock, PleForm, PleShape, PleStages, PleWeights};
 pub use qsa::{QsaDev, QsaMatrix, QsaSelect, QsaShape, QsaWeights};
 pub use stack::{
-    ActQuantTrace, Embedding, Head, MAX_VOCAB, PrefixOut, Stack, StackLayer, StackLayerTrace,
-    StackMemory, StackTrace, TokenOut,
+    ActQuantTrace, Embedding, ExpertUse, Head, MAX_VOCAB, PrefixOut, Stack, StackLayer,
+    StackLayerTrace, StackMemory, StackTrace, TokenOut,
 };

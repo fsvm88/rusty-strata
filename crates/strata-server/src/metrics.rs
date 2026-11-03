@@ -217,6 +217,15 @@ struct Record {
     finished_at: u64,
     /// (output tokens - 1) / decode seconds, once finished with two or more tokens (spec S15-R002).
     decode_tok_s: Option<f64>,
+    /// Expert-cache hits / (hits + misses) of the request, once it counted a routed expert (spec S15 `last_hit_rate`).
+    hit_rate: Option<f64>,
+}
+
+/// The expert-cache hit rate of a request's steps (S15 `last_hit_rate`, S23-R012): hits / (hits + misses), `None`
+/// unless the request counted at least one routed expert.
+fn expert_hit_rate(s: &StepStats) -> Option<f64> {
+    let (hits, misses) = (s.expert_cache_hits?, s.expert_cache_misses?);
+    (hits + misses > 0).then(|| hits as f64 / (hits + misses) as f64)
 }
 
 /// One request record of the monitor ring (spec S15-R007): the `/metrics` [`Record`] plus the bounded request and
@@ -927,6 +936,7 @@ impl Metrics {
             wall_s: 0.0,
             finished_at: 0,
             decode_tok_s: None,
+            hit_rate: None,
         });
         i.ring.truncate(RING);
         // ids, sizes and timings only: never prompts, answers or credentials (spec S15-R006)
@@ -1286,6 +1296,7 @@ impl Metrics {
         let prompt = i.prompt_tokens;
         let decode_tok_s = (completion_tokens > 1 && decode > 0.0)
             .then(|| round1((completion_tokens - 1) as f64 / decode));
+        let hit_rate = expert_hit_rate(&i.req.steps);
         if let Some(r) = i.ring.iter_mut().find(|r| r.id == id) {
             *r = Record {
                 id,
@@ -1299,6 +1310,7 @@ impl Metrics {
                 wall_s: wall,
                 finished_at: at,
                 decode_tok_s,
+                hit_rate,
             };
         }
         // the per-request record (spec S23-R019..R020), built here and handed to the writer after the lock is released
@@ -1484,7 +1496,7 @@ impl Metrics {
     pub fn json(&self, all: bool) -> Value {
         let i = self.lock();
         let n = if all { RING } else { 12 };
-        let reqs: Vec<Value> = i.ring.iter().take(n).map(|r| json!({"id": r.id, "path": r.path, "state": r.state, "prompt_tokens": r.prompt_tokens, "output_tokens": r.output_tokens, "finish": r.finish, "ttft_ms": r.ttft_ms.round(), "decode_ms": r.decode_ms.round(), "wallclock_s": (r.wall_s * 1000.0).round() / 1000.0, "finished_at": r.finished_at, "decode_tok_s": r.decode_tok_s})).collect();
+        let reqs: Vec<Value> = i.ring.iter().take(n).map(|r| json!({"id": r.id, "path": r.path, "state": r.state, "prompt_tokens": r.prompt_tokens, "output_tokens": r.output_tokens, "finish": r.finish, "ttft_ms": r.ttft_ms.round(), "decode_ms": r.decode_ms.round(), "wallclock_s": (r.wall_s * 1000.0).round() / 1000.0, "finished_at": r.finished_at, "decode_tok_s": r.decode_tok_s, "hit_rate": r.hit_rate})).collect();
         json!({
             "engine": {"model": self.model, "max_context": self.max_context},
             "live": Self::live(&i),
@@ -1752,6 +1764,22 @@ impl Metrics {
             "The last request's decode rate (requests[0].decode_tok_s).",
             "gauge",
             &last,
+        );
+        // the expert-cache hit rate of the last request (requests[0].hit_rate); absent when it counted no routed expert
+        let last_hit: Vec<(String, f64)> = i
+            .ring
+            .front()
+            .and_then(|r| r.hit_rate)
+            .map(|v| (String::new(), v))
+            .into_iter()
+            .collect();
+        family(
+            &mut out,
+            &lab,
+            "last_hit_rate",
+            "The expert-cache hit rate of the last request (requests[0].hit_rate): hits / (hits + misses).",
+            "gauge",
+            &last_hit,
         );
         hardware_families(&mut out, &lab, hardware);
         strata_families(&mut out, &lab, &i, hardware);

@@ -258,6 +258,36 @@ async fn engine_steps_reach_the_step_counters() {
     );
 }
 
+// covers S15-R002, S23-R012
+/// `strata:last_hit_rate` is the expert-cache hit rate of the last request (hits / (hits + misses)); it is absent for an
+/// engine that counted no routed expert (the CPU server, or a request whose counters were not reported).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_hit_rate_follows_the_expert_cache_counters() {
+    let s = StepStats {
+        expert_cache_hits: Some(3),
+        expert_cache_misses: Some(1),
+        ..StepStats::default()
+    };
+    let a = router(
+        Arc::new(MockEngine::new(&["ok"]).with_steps(s)),
+        ServerConfig::default(),
+    );
+    chat(&a, "one").await;
+    let t = prom(&a).await;
+    assert_valid_exposition(&t);
+    let m = r#"model_name="mock-model""#;
+    assert_eq!(
+        value(&t, &format!("strata:last_hit_rate{{{m}}}")),
+        Some(0.75)
+    );
+    let b = router(Arc::new(MockEngine::new(&["ok"])), ServerConfig::default());
+    chat(&b, "one").await;
+    let t = prom(&b).await;
+    assert_valid_exposition(&t);
+    assert!(!t.contains("strata:last_hit_rate"), "{t}");
+    assert!(!t.contains("strata:expert_cache_"), "{t}");
+}
+
 // covers S23-R014
 #[test]
 fn slot_ops_and_reused_tokens_count() {
