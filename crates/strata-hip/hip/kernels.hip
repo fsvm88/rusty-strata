@@ -2018,6 +2018,80 @@ __global__ void k_matvec_q8k_exact(int ty, const uint8_t* w_all, const float* xd
 
 
 
+// Q6_K integer lane k (the CPU's `lanes[k]` in `q6_block`): elements k and k+8 of each 16-element group, each with the
+// group's scale. Integer sums, so one thread per lane gives the same value as `q6_block`'s whole-block loop.
+__device__ __forceinline__ int q6_lane(const uint8_t* b, const int8_t* y8, int k) {
+    const uint8_t* ql = b;
+    const uint8_t* qh = b + 128;
+    const uint8_t* sc = b + 192;
+    int sum = 0;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        int scale = int(sc[j]);
+        if ((scale & 0x80) != 0) {
+            scale -= 256;
+        }
+        const int n = j >> 3;
+        const int quad = (j >> 1) & 3;
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int l = h * 8 + k;
+            const int l32 = (j & 1) * 16 + l;
+            const uint8_t q = ql[n * 64 + ((quad & 1) != 0 ? 32 : 0) + l32];
+            const int low = quad < 2 ? (q & 0xF) : (q >> 4);
+            const int hi2 = (qh[n * 32 + l32] >> (2 * quad)) & 3;
+            const int a = (low | (hi2 << 4)) - 32;
+            sum += scale * int(y8[j * 16 + l]) * a;
+        }
+    }
+    return sum;
+}
+
+// Q6_K against Q8_K activations with one thread per (row, block, lane) instead of one per (row, block): the same lane
+// sums, the same per-lane float terms `fmul(fmul(d, xd), lane)`, and the same row chain as `k_matvec_q8k_exact`
+// (lane sums over blocks in order, then the lanes in order). Threads of a row are contiguous: `blockDim.x` must be a
+// multiple of `8 * nb`, and `contrib` holds one float per thread.
+__global__ void k_matvec_q6k_lanes(const uint8_t* w_all, const float* xd_all, const int8_t* xq_all, float* y_all,
+                                   int n_in, int n_out, RowSel sel) {
+    extern __shared__ float contrib[];
+    const uint8_t* w = sel_weights(w_all, sel);
+    const float* xd = xd_all + size_t(blockIdx.y) * size_t(sel.xd_stride);
+    const int8_t* xq = xq_all + size_t(blockIdx.y) * size_t(sel.x_stride);
+    float* y = y_all + size_t(blockIdx.y) * size_t(sel.y_stride);
+    const int nb = n_in / 256;
+    const int per_row = nb * 8;
+    const int rows = blockDim.x / per_row;
+    const int tid = threadIdx.x;
+    const int local = tid / per_row;
+    const int rem = tid % per_row;
+    const int b = rem / 8;
+    const int k = rem % 8;
+    const int r = blockIdx.x * rows + local;
+    const bool live = local < rows && r < n_out;
+    contrib[tid] = 0.0f;
+    if (live) {
+        const uint8_t* blk = w + (size_t(r) * size_t(nb) + size_t(b)) * size_t(210);
+        const float dd = f16_to_f32(uint16_t(blk[208]) | (uint16_t(blk[209]) << 8));
+        contrib[tid] = fmul(fmul(dd, xd[b]), float(q6_lane(blk, xq + b * 256, k)));
+    }
+    __syncthreads();
+    if (!live || b != 0 || k != 0) {
+        return;
+    }
+    const float* row_c = contrib + size_t(local) * size_t(per_row);  // block j, lane l at row_c[j * 8 + l]
+    float sums[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int j = 0; j < nb; ++j) {
+        for (int l = 0; l < 8; ++l) {
+            sums[l] = fadd(sums[l], row_c[j * 8 + l]);
+        }
+    }
+    float sumf = 0.0f;
+    for (int l = 0; l < 8; ++l) {
+        sumf = fadd(sumf, sums[l]);
+    }
+    y[r] = sumf;
+}
+
 // Q4_K / Q5_K matvec tiled over four token rows: one thread per (row, block) decodes the block's weight words once and
 // dots them with the four tokens' activations, so a chunk reads and unpacks each weight once per four tokens. The
 // per-token integer sums and the block-ordered float chain are `k_block_fast`'s and `k_matvec_q8k_exact`'s, so each
@@ -2861,6 +2935,13 @@ int launch_q8k(int ty, const uint8_t* w, const float* xd, const int8_t* xq, floa
         return int(hipErrorInvalidValue);
     }
     const int threads = 256;
+    if (ty == 14 && nb * 8 <= threads) {
+        const int lrows = threads / (nb * 8);
+        const int lgroups = (n_out + lrows - 1) / lrows;
+        k_matvec_q6k_lanes<<<dim3(lgroups, sel.rows), threads, size_t(threads) * sizeof(float),
+                             reinterpret_cast<hipStream_t>(stream)>>>(w, xd, xq, y, n_in, n_out, sel);
+        return int(hipGetLastError());
+    }
     const int rows = threads / nb;
     const int groups = (n_out + rows - 1) / rows;
     if ((ty == 12 || ty == 13) && sel.eids == nullptr && sel.rows >= 2) {
