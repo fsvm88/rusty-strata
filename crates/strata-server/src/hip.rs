@@ -759,6 +759,10 @@ impl Engine for HipEngine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        *self
+            .load_info
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         self.model.lock().expect("model mutex").take().is_some()
     }
 

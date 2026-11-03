@@ -809,7 +809,12 @@ impl Engine for CpuEngine {
     }
     fn unload(&self) -> bool {
         // a running generation keeps its own Arc, so the memory goes when that one ends
-        self.slot().take().is_some()
+        let freed = self.slot().take().is_some();
+        *self
+            .load_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        freed
     }
     fn tokenizer(&self) -> &Tokenizer {
         &self.tok

@@ -596,6 +596,12 @@ impl Ticket {
             .queue_wait(self.queued_at.elapsed().as_secs_f64());
         self.metrics.clone()
     }
+
+    /// Like [`Ticket::start`] for work that is not a generation request (slot operations): the wait is not observed,
+    /// so `queue_wait_seconds` counts the same requests as `request_duration_seconds`.
+    fn start_unobserved(mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for Ticket {
@@ -998,6 +1004,7 @@ fn spawn_generation(
                         mid,
                         metrics::Extras {
                             reused: stats.cached_tokens,
+                            first_reused: None,
                             tool_calls: calls,
                             rescued: reason.rescued,
                             refused: reason.refused,
@@ -1676,7 +1683,10 @@ async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
     let mut total_completion = 0usize;
     let mut last_prompt = prepared.ids.len();
     let mut last_cached = 0usize;
-    let mut last_drafts = (0usize, 0usize);
+    // summed over the rounds, like the step times, so one record is consistent (S23-R024)
+    let mut sum_cached = 0usize;
+    let mut first_cached: Option<usize> = None;
+    let mut sum_drafts = (0usize, 0usize);
     let mut tool_calls = 0usize;
     let mut rescued = 0usize;
     let mut refused = 0usize;
@@ -1870,7 +1880,10 @@ async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
         total_completion += round.completion_tokens;
         last_prompt = round.prompt_tokens;
         last_cached = round.cached_tokens;
-        last_drafts = (round.draft_proposed, round.draft_accepted);
+        sum_cached += round.cached_tokens;
+        first_cached.get_or_insert(round.cached_tokens);
+        sum_drafts.0 += round.draft_proposed;
+        sum_drafts.1 += round.draft_accepted;
         tool_calls += round.calls;
         rescued += round.rescued;
         refused += round.refused;
@@ -1962,11 +1975,12 @@ async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
             }
         };
     }
-    metrics.drafts(mid, last_drafts.0, last_drafts.1);
+    metrics.drafts(mid, sum_drafts.0, sum_drafts.1);
     metrics.extras(
         mid,
         metrics::Extras {
-            reused: last_cached,
+            reused: sum_cached,
+            first_reused: first_cached,
             tool_calls,
             rescued,
             refused,
@@ -2041,16 +2055,31 @@ fn async_stream_events(
     head.chain(body)
 }
 
-/// Serves `app` on `listener` until the process receives Ctrl-C.
+/// Serves `app` on `listener` until the process receives Ctrl-C or, on Unix, SIGTERM (what `strata stop` sends), so
+/// the process returns normally and the log guard and the record writer flush.
 ///
 /// # Errors
 /// I/O errors from the listener.
 pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await
+}
+
+/// Resolves on Ctrl-C or (Unix) SIGTERM.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn new_msg_id(state: &AppState) -> String {
@@ -3098,7 +3127,7 @@ async fn slot_action(
     // wait for a running request, like any other generation
     let ticket = Ticket::new(&s.metrics);
     let guard = s.fifo.clone().lock_owned().await;
-    let _ = ticket.start();
+    ticket.start_unobserved();
     let engine = s.engine.clone();
     let started = std::time::Instant::now();
     let save = action == "save";

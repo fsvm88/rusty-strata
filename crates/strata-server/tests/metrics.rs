@@ -546,6 +546,7 @@ fn tool_and_cache_counters_reach_json_and_prometheus() {
         id,
         Extras {
             reused: 4,
+            first_reused: None,
             tool_calls: 2,
             rescued: 1,
             refused: 3,

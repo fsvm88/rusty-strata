@@ -168,6 +168,8 @@ struct Strata {
     /// Prompt tokens the prefix cache served for the running request.
     reused_now: usize,
     load: Option<LoadInfo>,
+    /// Highest cumulative load-time OOM retry count any `LoadInfo` reported; survives an unload.
+    oom_loads: Option<u64>,
 }
 
 impl Default for Strata {
@@ -189,6 +191,7 @@ impl Default for Strata {
             device_lost: None,
             lost_now: false,
             oom_retries: None,
+            oom_loads: None,
             expert_hits: None,
             expert_misses: None,
             expert_read_bytes: None,
@@ -338,6 +341,10 @@ fn append_capped(
 pub struct Extras {
     /// Prompt tokens the engine's prefix cache served (its cache report).
     pub reused: usize,
+    /// The first round's share of `reused` when a request ran several rounds (the MCP loop sums `reused` over its
+    /// rounds); the prefill rate divides the first round's computed tokens by the first round's time. `None` = all
+    /// of `reused`.
+    pub first_reused: Option<usize>,
     /// Calls delivered to the client, rescued ones included.
     pub tool_calls: usize,
     /// Calls rescued from the reasoning (S12d-R014).
@@ -703,7 +710,7 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
         (
             "oom_retries_total",
             "Allocation retries with fewer device layers (steps plus the load-time placement).",
-            match (m.oom_retries, m.load.as_ref().and_then(|l| l.oom_retries)) {
+            match (m.oom_retries, m.oom_loads) {
                 (Some(a), Some(b)) => Some(a + b),
                 (a, b) => a.or(b),
             },
@@ -976,7 +983,7 @@ impl Metrics {
         i.req.cached = e.reused;
         i.req.tool_calls = e.tool_calls;
         i.strata.reused_prefix += e.reused as u64;
-        i.strata.reused_now = e.reused;
+        i.strata.reused_now = e.first_reused.unwrap_or(e.reused);
         let t = &mut i.totals;
         t.reused += e.reused as u64;
         t.tool_calls += e.tool_calls as u64;
@@ -1298,7 +1305,7 @@ impl Metrics {
         let record = self.request_log.get().map(|_| {
             let r = &i.req;
             let has_token = i.first_token.is_some();
-            let computed = i.prompt_tokens.saturating_sub(r.cached);
+            let computed = i.prompt_tokens.saturating_sub(i.strata.reused_now);
             RequestRecord {
                 ts: epoch_ms(),
                 request_id: id,
@@ -1436,7 +1443,11 @@ impl Metrics {
 
     /// The loaded engine's description (S23-R017), as `Engine::load_info` reports it.
     pub fn set_load_info(&self, info: Option<LoadInfo>) {
-        self.lock().strata.load = info;
+        let mut i = self.lock();
+        if let Some(r) = info.as_ref().and_then(|l| l.oom_retries) {
+            i.strata.oom_loads = Some(i.strata.oom_loads.map_or(r, |o| o.max(r)));
+        }
+        i.strata.load = info;
     }
 
     /// Time since the last request arrived or finished (since start if none).

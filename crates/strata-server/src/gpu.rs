@@ -95,6 +95,8 @@ pub struct GpuBackedEngine {
     snapshots: Mutex<Vec<Snapshot>>,
     /// What the last build reported about itself (S23-R017).
     load_info: Mutex<Option<LoadInfo>>,
+    /// Placement retries summed over every load of this engine, so the metric stays monotonic across reloads.
+    oom_total: std::sync::atomic::AtomicU64,
 }
 
 /// How many saved sessions the recurrent device engines keep (S19-R105), as the CPU engine's snapshot count
@@ -336,6 +338,7 @@ impl GpuBackedEngine {
             session: Mutex::new(None),
             snapshots: Mutex::new(Vec::new()),
             load_info: Mutex::new(None),
+            oom_total: std::sync::atomic::AtomicU64::new(0),
         };
         let live = engine.build()?;
         engine.record_load(&live, began.elapsed().as_secs_f64());
@@ -378,6 +381,10 @@ impl GpuBackedEngine {
     /// Notes the load for `load_info` (S23-R017): the architecture, the dominant quantisation and the placement's
     /// out-of-memory retries.
     fn record_load(&self, live: &Live, seconds: f64) {
+        let oom_total = self.oom_total.fetch_add(
+            live.placement().retries as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        ) + live.placement().retries as u64;
         *self
             .load_info
             .lock()
@@ -386,7 +393,7 @@ impl GpuBackedEngine {
             device: "gpu",
             seconds,
             quant: crate::engine::dominant_quant(self.set),
-            oom_retries: Some(live.placement().retries as u64),
+            oom_retries: Some(oom_total),
         });
     }
 
@@ -595,6 +602,10 @@ impl Engine for GpuBackedEngine {
             self.set_session(None);
             self.clear_snapshots();
         }
+        *self
+            .load_info
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         freed
     }
     /// Saves the live sequence as a slot file (S19-R103 for the attention-only engines, S19-R104 for the recurrent

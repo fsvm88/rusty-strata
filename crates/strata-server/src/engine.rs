@@ -245,7 +245,8 @@ pub struct LoadInfo {
     pub seconds: f64,
     /// The quantisation that holds most of the file's tensor bytes (lower-case GGML type name), when known.
     pub quant: Option<String>,
-    /// Device builds retried with fewer layers at load (`Placement::retries`); `None` where the backend has none.
+    /// Device builds retried with fewer layers at load (`Placement::retries`), summed over every load of the engine
+    /// (monotonic across unload and reload); `None` where the backend has none.
     pub oom_retries: Option<u64>,
 }
 

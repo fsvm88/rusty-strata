@@ -807,3 +807,4 @@ Status values: todo / in progress / done / blocked (needs a user decision).
 
 ## S23 step 5 (docs)
 - ADR 0020 (logging and metrics) written; README index (decision, S23 row, Current state, not-wired list), architecture.md observability section, S23 "How to inspect performance" added. No code changed.
+- S23 review fixes (SIGTERM graceful serve, RequestLog drain on drop, load_info cleared on unload + monotonic oom, MCP record sums, slot ops skip queue_wait, doc corrections). CI exit 0.

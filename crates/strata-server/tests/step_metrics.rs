@@ -422,6 +422,84 @@ async fn the_cpu_engine_reports_the_forward_phase_and_its_load() {
     );
 }
 
+// covers S23-R017: an idle unload drops the model description
+#[tokio::test(flavor = "multi_thread")]
+async fn unloading_clears_model_info() {
+    let path = q3_fixture("cpu_unload");
+    let e = Arc::new(CpuEngine::open_lazy(&path, "m", 1024).unwrap());
+    let a = router(e.clone(), ServerConfig::default());
+    assert_eq!(chat(&a, "ab").await, StatusCode::OK);
+    assert!(prom(&a).await.contains("strata:model_info"));
+    assert!(e.unload());
+    std::fs::remove_file(&path).unwrap();
+    assert!(e.load_info().is_none());
+    let t = prom(&a).await;
+    assert!(
+        !t.contains("strata:model_info") && !t.contains("strata:load_seconds"),
+        "{t}"
+    );
+}
+
+// covers S23-R012, S23-R017: the load-time retry count never goes down, across an unload
+#[test]
+fn oom_retries_stay_monotonic_across_unload_and_reload() {
+    let info = |n| strata_server::engine::LoadInfo {
+        arch: "qwen3moe".into(),
+        device: "gpu",
+        seconds: 1.0,
+        quant: None,
+        oom_retries: Some(n),
+    };
+    let m = Metrics::new("m", 128);
+    let oom = |m: &Metrics| {
+        value(
+            &m.prometheus(),
+            r#"strata:oom_retries_total{model_name="m"}"#,
+        )
+    };
+    m.set_load_info(Some(info(2)));
+    assert_eq!(oom(&m), Some(2.0));
+    m.set_load_info(None);
+    let t = m.prometheus();
+    assert_eq!(oom(&m), Some(2.0), "{t}");
+    assert!(!t.contains("strata:model_info"), "{t}");
+    // the engine's own total is cumulative over its loads
+    m.set_load_info(Some(info(3)));
+    assert_eq!(oom(&m), Some(3.0));
+}
+
+// covers S23-R011: slot operations wait in the FIFO but are not requests
+#[tokio::test(flavor = "multi_thread")]
+async fn slot_operations_do_not_count_in_the_queue_wait_histogram() {
+    let d = tempfile::tempdir().unwrap();
+    let a = router(
+        Arc::new(MockEngine::new(&["</think>ok"])),
+        ServerConfig {
+            slot_save_path: Some(d.path().to_path_buf()),
+            ..ServerConfig::default()
+        },
+    );
+    assert_eq!(chat(&a, "hi").await, StatusCode::OK);
+    let (st, b) = call(
+        &a,
+        Request::post("/slots/0?action=save")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"filename": "a.bin"}).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let t = prom(&a).await;
+    let lab = r#"{model_name="mock-model"}"#;
+    for h in ["queue_wait_seconds", "request_duration_seconds"] {
+        assert_eq!(
+            value(&t, &format!("strata:{h}_count{lab}")),
+            Some(1.0),
+            "{h}\n{t}"
+        );
+    }
+}
+
 /// A decoder that reports a split: a stand-in for the hybrid device engines.
 struct Splitting {
     secs: [f64; 4],

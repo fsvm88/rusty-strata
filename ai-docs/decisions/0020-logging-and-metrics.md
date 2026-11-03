@@ -10,7 +10,8 @@ vLLM-named series, and nothing recorded where the time of one request went (queu
 speculation). A performance question ("why is decode slower on this card?") had no answer on disk. The constraints were:
 
 - the engines (`strata-engine`, the reference CPU engine) must stay the arithmetic reference and carry no logging or
-  timing code of their own;
+  timing code of their own beyond one exception: `speculate.rs` calls `Instant::now` around each sampler call in
+  decode (per token, never per layer; no result changes) to feed `Phase::Sample`;
 - the request path must never wait on I/O, and a failed log or metrics write must never stop the server;
 - no prompt, answer, reasoning, tool argument or key may reach any log, record or metric (S15-R006, S23-R009, S23-R025);
 - the project is a solo repo with no log shipper, so files on disk and a `/metrics` scrape are the only sinks.
@@ -28,7 +29,7 @@ the file sink.
 valid, wins over it. `format` is `text` (default) or `json` for stderr. `file` adds a non-blocking JSON-lines sink with
 **daily rotation** (the date is appended: `strata.log` becomes `strata.log`). There is **no size rotation and
 no retention**: old dated files stay until someone removes them. The file is flushed only while the guard lives, so a
-hard kill can lose the last buffered lines. Every logging failure (bad level, unwritable file, second initialisation)
+hard kill (SIGKILL, a crash) can lose the last buffered lines; `serve` shuts down on SIGTERM (`strata stop`) as well as Ctrl-C, so a normal stop flushes. Every logging failure (bad level, unwritable file, second initialisation)
 warns and the process continues.
 
 **3. Targets, spans and levels (S23-R006..R008).** Targets: `strata::load`, `::request`, `::engine`, `::device`,
@@ -116,7 +117,8 @@ argument, and no API key in a log line, a span field, a record or a metric label
 - **GPU and HIP phase timers have no real-hardware measurement.** They are compile-checked under the `gpu` and `hip`
   features and covered only by the generic `Timed` tests with stand-in decoders. No number taken from them is a
   performance claim. The CPU engine's `forward` timing is the only one exercised by a real engine in tests.
-- The file sink's caveat (the last lines can be lost on a hard kill) is not tested.
+- The file sink's caveat (the last lines can be lost on a hard kill) is not tested. The record writer's drain on drop is tested; the SIGTERM path of `serve` is not (it needs a child process).
+- K = N verify windows run `HybridEngine::run` per row, so their time is in `layers_device`; batched verify windows and the prompt read are not split.
 
 ## What would invalidate this decision
 

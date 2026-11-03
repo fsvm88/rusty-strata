@@ -125,7 +125,8 @@ pub struct Record {
 
 /// The writer handle the server keeps: [`RequestLog::submit`] never blocks.
 pub struct RequestLog {
-    tx: SyncSender<Record>,
+    tx: Option<SyncSender<Record>>,
+    writer: Option<std::thread::JoinHandle<()>>,
     dropped: AtomicU64,
     warned: AtomicBool,
 }
@@ -139,7 +140,7 @@ impl RequestLog {
     pub fn start(cfg: &RequestLogConfig) -> Result<Self, String> {
         let sink = Sink::open(cfg)?;
         let (tx, rx) = sync_channel(QUEUE);
-        std::thread::Builder::new()
+        let writer = std::thread::Builder::new()
             .name("strata-request-log".into())
             .spawn(move || write_records(&rx, sink))
             .map_err(|e| {
@@ -148,12 +149,15 @@ impl RequestLog {
                     cfg.path.display()
                 )
             })?;
-        Ok(Self::with_sender(tx))
+        let mut log = Self::with_sender(tx);
+        log.writer = Some(writer);
+        Ok(log)
     }
 
     fn with_sender(tx: SyncSender<Record>) -> Self {
         Self {
-            tx,
+            tx: Some(tx),
+            writer: None,
             dropped: AtomicU64::new(0),
             warned: AtomicBool::new(false),
         }
@@ -162,7 +166,7 @@ impl RequestLog {
     /// Hands a finished record to the writer. A full queue (or a stopped writer) drops it and counts the drop; the
     /// first drop warns (spec S23-R021).
     pub fn submit(&self, rec: Record) {
-        if self.tx.try_send(rec).is_err() {
+        if self.tx.as_ref().is_none_or(|tx| tx.try_send(rec).is_err()) {
             let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if !self.warned.swap(true, Ordering::Relaxed) {
                 tracing::warn!(target: "strata::request", dropped = n,
@@ -175,6 +179,26 @@ impl RequestLog {
     #[must_use]
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// How long dropping the handle waits for the writer to drain the queue.
+const DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+impl Drop for RequestLog {
+    /// Closes the queue and waits (bounded) for the writer to write what is queued, so a normal shutdown loses no
+    /// record. A writer that does not finish in time is left behind.
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(h) = self.writer.take() {
+            let deadline = std::time::Instant::now() + DRAIN_WAIT;
+            while !h.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
     }
 }
 
@@ -454,6 +478,25 @@ mod tests {
         // the record that fit is the one the writer gets
         assert_eq!(rx.try_recv().unwrap().request_id, 1);
         assert!(rx.try_recv().is_err());
+    }
+
+    // covers S23-R021
+    #[test]
+    fn dropping_the_handle_drains_the_queue() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("metrics.jsonl");
+        let cfg = RequestLogConfig {
+            path: path.clone(),
+            max_bytes: 1 << 20,
+            keep: 1,
+        };
+        let log = RequestLog::start(&cfg).unwrap();
+        for i in 0..200 {
+            log.submit(record(i));
+        }
+        assert_eq!(log.dropped(), 0);
+        drop(log);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 200);
     }
 
     // covers S23-R023

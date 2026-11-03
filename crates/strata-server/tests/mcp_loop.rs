@@ -493,6 +493,56 @@ async fn max_rounds_limits_the_executed_rounds() {
     hub.close().await;
 }
 
+// covers S23-R024: the rounds of one MCP request merge into one record whose cached tokens are summed
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_record_sums_the_cached_tokens_of_every_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("fake.jsonl");
+    let hub = loop_hub(&[], &log).await;
+    let e = engine(&[&call_script("fake__echo", &[("text", "again")])]);
+    let rec = dir.path().join("metrics.jsonl");
+    let a = router(
+        e.clone(),
+        ServerConfig {
+            mcp: Some(hub.clone()),
+            request_log: Some(strata_server::request_log::RequestLogConfig {
+                path: rec.clone(),
+                max_bytes: 1 << 20,
+                keep: 1,
+            }),
+            ..ServerConfig::default()
+        },
+    );
+    let (st, text) = post(&a, &chat(true), "application/json", &[]).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    let (n0, shared) = {
+        let seen = e.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        let lcp = |x: usize| {
+            seen[x]
+                .ids
+                .iter()
+                .zip(&seen[x + 1].ids)
+                .take_while(|(p, q)| p == q)
+                .count()
+        };
+        (seen[0].ids.len(), lcp(0) + lcp(1))
+    };
+    assert!(shared > 0);
+    let mut lines = String::new();
+    for _ in 0..500 {
+        lines = std::fs::read_to_string(&rec).unwrap_or_default();
+        if lines.lines().count() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let r: Value = serde_json::from_str(lines.lines().next().expect("one record")).unwrap();
+    assert_eq!(r["cached_tokens"], shared, "{r}");
+    assert_eq!(r["prompt_tokens"], n0, "{r}");
+    hub.close().await;
+}
+
 // covers S12g-R018 (upstream test 22)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_during_a_tool() {
