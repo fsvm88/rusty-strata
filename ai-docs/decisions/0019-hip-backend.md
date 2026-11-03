@@ -1,6 +1,6 @@
 # ADR 0019: the HIP (ROCm) backend
 
-Status: **implemented, first slice**. The scope is all five shipped architectures — `qwen3moe`, `qwen2moe`,
+Status: **implemented, first slice**; **server features and kernel speed added** (see "Addendum" at the end). The scope is all five shipped architectures — `qwen3moe`, `qwen2moe`,
 `mixtral`, `qwen35moe` and `qwen4exp` — on an AMD GPU (layer/device-layer split to fit a budget), with the CPU reference's
 arithmetic orders, strict parity tests on the synthetic fixtures and real-file runs on Qwen3-30B Q4_K_M, Qwen1.5-MoE
 Q2_K, Mixtral-8x7B Q2_K, Qwen3.6-35B IQ2_M and the Swift IQ2_XS pack under the 6 GB cap; the remaining device features of
@@ -126,3 +126,58 @@ serialized by a mutex.
   Q8_1, not the CPU's Q8_0/Q8_K. The exact path is bit-identical only for F32/F16/BF16/Q8_0 weights.
 - Hosts without `hipcc` get the stub and `--device hip` refuses with `NotBuiltHip`; a host with the runtime but no visible
   AMD GPU refuses with `NoHipDevice`.
+
+## Addendum: server features, the exactness finding and kernel speed
+
+Goal set by the maintainer: make the HIP backend feature-complete. Done so far on this machine (gfx1201, 6 GB cap
+where a real file is named); everything not listed here is still open and is listed under "Still open" below.
+
+**Built**
+- *Position rollback, prefix reuse, `strata_prefix` pins, lookup speculation, slot files* on `qwen3moe`/`qwen2moe`/`mixtral`
+  (`truncate_to`, `slot_state`/`install_slot_state` in `dense_seq.rs`; the server's decode loop is the shared
+  `speculate::decode`; window rows are per-token steps with a position rollback, so the text never changes; correctness,
+  not a batching speedup). Tests: `tests/dense_seq_hip.rs` (bit-exact rollback and a slot round trip through
+  `Slot::encode_*`/`decode` at splits 1 and 3 of 3), `crates/strata-server/tests/hip_backed.rs` (reuse, drafts, slots,
+  pins; a mutation of the rollback fails the speculation test).
+- *Slot files, saved sessions and draft rollback* on the recurrent `qwen35moe`/`qwen4exp` (GDN conv/recurrent state, KV,
+  indexer raw and pooled keys, PLE history, n-gram ring read back and uploaded; the verify window rolls back with a state
+  snapshot, as the wgpu engine does). Tests: `tests/recurrent_seq_hip.rs` (bit-exact continuation after a restore into a
+  dirtied model, split and whole), the server test with a fixed-point prompt so drafts are proposed and rejected.
+- *Prefill without logits* on all five models (`prefill`): the head and, on a split model, the CPU tail's head matvec
+  are skipped for prompt tokens; the server reads prompts in pieces of 64 and takes logits only where used (the last
+  token, a pin's end). Bit-identical state to token-by-token `forward` (tested). This is **not** batched-matmul prefill.
+- `--device hip` now accepts all five architectures and `--lookup-draft`/gumbel (the old "qwen3moe only" refusal in
+  `device.rs` was stale).
+
+**Findings fixed (found by the new tests; the earlier real-file numbers predate them)**
+1. `HipQwen35` never advanced the CPU tail's position, so the tail's attention layers rotated every token at position
+   0. Synthetic split 1: worst 1.9e-1 -> 4.99e-2 against the CPU engine; the real Qwen3.6-35B IQ2_M run (21/40 layers, 6144
+   MiB) is now top-1 5/5 with worst **4.479e-2** (was 4.999e-2).
+2. Device allocations are not zeroed, and the GDN/PLE state started from whatever the allocation held (the old server
+   called `reset()` before every request and hid it). Both recurrent models now `reset()` at load.
+3. **The serial K-quant matvec was not the CPU engine's for rows of more than one block**: hipcc's default
+   `-ffp-contract=fast` fuses `a * b + c` even through `__fmul_rn`/`__fadd_rn`, so the per-block float chain differed
+   from the CPU's plain f32 operations in the last bits (and the Q8_K quantiser differed on near-tie values). The ADR text
+   above ("bit-identical for F32/F16/BF16/Q8_0 and the K-quants") held for one-block rows only. `kernels.hip` is now
+   built with `-ffp-contract=off`, and the new K-quant/IQ matvec is **bit-identical to the CPU engine for every kind at
+   1..40 blocks per row** (`tests/exact_kernels_hip.rs`, 60 kind/shape pairs, plus the Q8_K quantiser on 3 stress inputs).
+   The vendored upstream kernels (`native_mmvq.cu`, `iq_kernels.cu`) keep their own flags and stay tolerance-bounded.
+   Known remaining deviation: the router's softmax probabilities differ from the CPU's by 1-2 ulps on about 3 of 18,000
+   random entries (the vector `expf` too, not only the libm tail; independent of this change); selection and
+   normalisation are exact on the device's own probabilities.
+
+**Speed (real Qwen3-30B-A3B Q4_K_M, 5500 MiB cap, 13 of 48 layers on the device; `tests/bench_hip.rs`, hand-run, the
+machine was shared so the CPU row moves between runs)**
+- Before the kernel work the device layers cost about 6.6 ms each and HIP was slower than the CPU engine (decode 167 vs
+  112 ms/token). rocprofv3 showed three serial kernels (the K-quant matvec, the Q8_K quantiser, the router) at 85% of
+  the device time.
+- After: block-parallel K-quant matvec (one thread per row and block, the order-sensitive float chain done by one thread
+  per row in block order), one workgroup per block for the quantiser, a parallel router: **decode 112 ms/token (8.9
+  tok/s) vs the CPU engine's 114 ms (8.8 tok/s); prompt without the head 93 ms/token vs the CPU's 111**. About 2.3 ms per
+  device layer; the K-quant matvec is still 62% of the device kernel time (30 us average), and the CPU tail of 35 layers
+  is now the larger cost. No claim is made about the full model on the device (it does not fit the 6 GB cap).
+
+**Still open** (not built; each is a typed refusal or absent): batched-matmul prefill (the chunk kernels of S19-R107/R108);
+a KV residency window (`--kv-resident`, S07-R005); an expert cache (S08); KV formats other than f32; rope scaling; MTP
+drafting on `qwen4exp` and `--mtp-draft-vocab`; the device-side expert dispatch that would remove the per-layer host
+sync; the vendored native kernels (IQ4_NL/IQ4_XS/Q2_0) are not CPU-exact.
