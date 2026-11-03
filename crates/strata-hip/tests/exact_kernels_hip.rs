@@ -276,3 +276,58 @@ fn the_parallel_router_is_the_cpu_softmax_and_top_k() {
         }
     }
 }
+
+// covers S11-R013
+#[test]
+fn iq4_xs_iq4_nl_and_q2_0_matvecs_are_the_cpu_engines_bit_for_bit() {
+    use strata_hip::{RowSel, RowsAct};
+    let Some(hip) = hip_or_skip() else { return };
+    let mut rng = Rng::new(0x1A4);
+    for (ty, wk) in [
+        (GgmlType::Iq4Xs, WeightKind::Iq4Xs),
+        (GgmlType::Iq4Nl, WeightKind::Iq4Nl),
+        (GgmlType::Q2_0, WeightKind::Q2_0),
+    ] {
+        // columns: one block to many; rows that do not divide the workgroup
+        for (cols, rows) in [
+            (256usize, 5usize),
+            (512, 33),
+            (768, 77),
+            (2048, 40),
+            (9216, 9),
+        ] {
+            let w = kquant_rows(&mut rng, wk, rows, cols, 0.05);
+            let x: Vec<f32> = (0..cols).map(|_| rng.unit() * 3.0).collect();
+            let mut want = vec![0f32; rows];
+            Matrix::new(&w, ty, rows, cols)
+                .unwrap()
+                .matvec(&x, &mut want);
+            let wbuf = hip.buffer(&w).unwrap();
+            let xbuf = hip.buffer(&bytes_of(&x)).unwrap();
+            let y = hip.alloc(rows * 4).unwrap();
+            if ty == GgmlType::Iq4Xs {
+                let nb = cols / 256;
+                let (d, q) = (hip.alloc(nb * 4).unwrap(), hip.alloc(cols).unwrap());
+                hip.quantize_q8_k(&xbuf, &d, &q, cols).unwrap();
+                let sel = RowSel::rows(1, cols, nb, rows);
+                hip.matvec_rows(ty, &wbuf, 0, RowsAct::Q8K(&d, &q), &y, cols, rows, &sel)
+                    .unwrap();
+            } else {
+                let nb = cols / 32;
+                let (d, q) = (hip.alloc(nb * 2).unwrap(), hip.alloc(cols).unwrap());
+                hip.quantize_q8_0(&xbuf, &d, &q, cols).unwrap();
+                let sel = RowSel::rows(1, cols, nb, rows);
+                hip.matvec_rows(ty, &wbuf, 0, RowsAct::Q8_0(&d, &q), &y, cols, rows, &sel)
+                    .unwrap();
+            }
+            let got = hip.download_f32(&y, rows).unwrap();
+            let bad = (0..rows)
+                .filter(|&i| got[i].to_bits() != want[i].to_bits())
+                .count();
+            assert_eq!(
+                bad, 0,
+                "{ty:?} {rows}x{cols}: {bad} rows differ from the CPU engine"
+            );
+        }
+    }
+}

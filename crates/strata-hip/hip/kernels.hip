@@ -1393,6 +1393,7 @@ __device__ __forceinline__ void iq1_m_sums(const uint8_t* b, const int8_t* y8, i
 }
 
 // K-quant weights against Q8_K activations, in the CPU's `q2_k_dot_with` / `lanes_dot_with` / `k_dot_with` orders.
+
 // One block's contribution to a row of a K-quant/IQ matvec, in the CPU engine's arithmetic (`k_dot_with`, `lanes_dot_with`
 // and the IQ forms): up to eight floats that the row's block-ordered chain adds into its running sums. Each product is
 // rounded before the add (no fused multiply-add), as the CPU's plain f32 operations are. Integer block sums are exact whatever the thread
@@ -1421,6 +1422,31 @@ __device__ __forceinline__ void q8k_block_contrib(int ty, const uint8_t* blk, fl
             bs = iq3_s_bsum(blk, y8);
         }
         c[0] = fmul(fmul(dd, xd_b), float(bs));
+    } else if (ty == 30) {
+        // IQ4_XS: eight half-group terms per block, added to the row sum one after the other (the CPU's
+        // `iq4_xs_dot_with`): (d * xd) * (ls - 32) * s, each product rounded
+        const float d4d8 = fmul(f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8)), xd_b);
+        uint16_t h = uint16_t(blk[2]) | (uint16_t(blk[3]) << 8);
+        const uint8_t* scales_l = blk + 4;
+        const uint8_t* q4 = blk + 8;
+        for (int ib = 0; ib < 8; ib += 2) {
+            const int ls1 = int((scales_l[ib / 2] & 0xF) | (uint8_t(h << 4) & 0x30));
+            const int ls2 = int((scales_l[ib / 2] >> 4) | (uint8_t(h << 2) & 0x30));
+            h >>= 4;
+            for (int half = 0; half < 2; ++half) {
+                const int kk = ib + half;
+                const uint8_t* q = q4 + kk * 16;
+                const int8_t* y = y8 + kk * 32;
+                int s1 = 0;
+                int s2 = 0;
+                for (int j = 0; j < 16; ++j) {
+                    s1 += int(y[j]) * int(kvalues_iq4nl[q[j] & 0xF]);
+                    s2 += int(y[j + 16]) * int(kvalues_iq4nl[q[j] >> 4]);
+                }
+                const int ls = half == 0 ? ls1 : ls2;
+                c[kk] = fmul(fmul(d4d8, float(ls - 32)), float(s1 + s2));
+            }
+        }
     } else if (ty == 11 || ty == 14) {
         const int d_at = ty == 11 ? 108 : 208;
         const float dd = f16_to_f32(uint16_t(blk[d_at]) | (uint16_t(blk[d_at + 1]) << 8));
@@ -1493,7 +1519,7 @@ __global__ void k_matvec_q8k_exact(int ty, const uint8_t* w_all, const float* xd
     const bool live = local < rows && r < n_out;
     const int block_bytes = ty == 10 ? 84 : ty == 11 ? 110 : ty == 12 ? 144 : ty == 13 ? 176
                             : ty == 16 ? 66 : ty == 18 ? 98 : ty == 21 ? 110 : ty == 22 ? 82
-                            : ty == 29 ? 56 : 210;
+                            : ty == 29 ? 56 : ty == 30 ? 136 : 210;
     float* c = contrib + size_t(tid) * 8;
     for (int l = 0; l < 8; ++l) {
         c[l] = 0.0f;
@@ -1513,6 +1539,14 @@ __global__ void k_matvec_q8k_exact(int ty, const uint8_t* w_all, const float* xd
             sumf = fadd(sumf, row_c[j * 8]);
         }
         y[r] = fmul(ty == 16 || ty == 22 ? 0.125f : ty == 18 ? 0.25f : 1.0f, sumf);
+    } else if (ty == 30) {
+        float sumf = 0.0f;
+        for (int j = 0; j < nb; ++j) {
+            for (int t = 0; t < 8; ++t) {
+                sumf = fadd(sumf, row_c[j * 8 + t]);
+            }
+        }
+        y[r] = sumf;
     } else if (ty == 11 || ty == 14) {
         float sums[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         for (int j = 0; j < nb; ++j) {
@@ -1533,6 +1567,65 @@ __global__ void k_matvec_q8k_exact(int ty, const uint8_t* w_all, const float* xd
             neg = fadd(neg, row_c[j * 8 + 1]);
         }
         y[r] = __fsub_rn(sumf, neg);
+    }
+}
+
+
+// IQ4_NL (32 values per 18-byte block) and Q2_0 (64 values per 18-byte block) against Q8_0 activations, in the CPU's
+// `q8_0_dot_with` / `q2_0_dot_with` arithmetic: one thread per (row, block) computes the block's term, the block-0 thread
+// adds the terms to the row sum in block order. One float of shared memory per thread; `blockDim.x >= nb`.
+__global__ void k_matvec_q80act_exact(int ty, const uint8_t* w_all, const uint16_t* xd_all, const int8_t* xq_all,
+                                      float* y_all, int n_in, int n_out, RowSel sel) {
+    extern __shared__ float term[];
+    const uint8_t* w = sel_weights(w_all, sel);
+    const uint16_t* xd = xd_all + size_t(blockIdx.y) * size_t(sel.xd_stride);
+    const int8_t* xq = xq_all + size_t(blockIdx.y) * size_t(sel.x_stride);
+    float* y = y_all + size_t(blockIdx.y) * size_t(sel.y_stride);
+    const int per = ty == 40 ? 32 : 64;  // 40 = IQ4_NL, 41 = Q2_0
+    const int nb = n_in / per;
+    const int rows = blockDim.x / nb;
+    const int tid = threadIdx.x;
+    const int local = tid / nb;
+    const int b = tid % nb;
+    const int r = blockIdx.x * rows + local;
+    const bool live = local < rows && r < n_out;
+    float t = 0.0f;
+    if (live) {
+        const uint8_t* blk = w + (size_t(r) * size_t(nb) + size_t(b)) * 18u;
+        const float d0 = f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
+        if (ty == 40) {
+            const int8_t* q8 = xq + b * 32;
+            int sum = 0;
+            for (int j = 0; j < 16; ++j) {
+                sum += int(q8[j]) * int(kvalues_iq4nl[blk[2 + j] & 0xF]);
+                sum += int(q8[j + 16]) * int(kvalues_iq4nl[blk[2 + j] >> 4]);
+            }
+            const float dall = fmul(d0, f16_to_f32(xd[b]));
+            t = fmul(dall, float(sum));
+        } else {
+            float sumi = 0.0f;
+            for (int k = 0; k < 2; ++k) {
+                const uint8_t* q = blk + 2 + k * 8;
+                const int8_t* yy = xq + b * 64 + k * 32;
+                int block = 0;
+                for (int bi = 0; bi < 8; ++bi) {
+                    for (int p = 0; p < 4; ++p) {
+                        block += (int((q[bi] >> (2 * p)) & 3) - 1) * int(yy[bi * 4 + p]);
+                    }
+                }
+                sumi = fadd(sumi, fmul(f16_to_f32(xd[b * 2 + k]), float(block)));
+            }
+            t = fmul(d0, sumi);
+        }
+    }
+    term[tid] = t;
+    __syncthreads();
+    if (live && b == 0) {
+        float sumf = 0.0f;
+        for (int j = 0; j < nb; ++j) {
+            sumf = fadd(sumf, term[tid + j]);
+        }
+        y[r] = sumf;
     }
 }
 
@@ -2140,6 +2233,21 @@ int launch_q8k(int ty, const uint8_t* w, const float* xd, const int8_t* xq, floa
     return int(hipGetLastError());
 }
 
+int launch_q80act(int ty, const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y, int n_in, int n_out,
+                  const RowSel& sel, void* stream) {
+    const int per = ty == 40 ? 32 : 64;
+    const int nb = n_in / per;
+    if (nb < 1 || nb > 1024 || sel.rows < 1) {
+        return int(hipErrorInvalidValue);
+    }
+    const int threads = nb > 256 ? ((nb + 31) / 32) * 32 : 256;
+    const int rows = threads / nb;
+    const int groups = (n_out + rows - 1) / rows;
+    k_matvec_q80act_exact<<<dim3(groups, sel.rows), threads, size_t(threads) * sizeof(float),
+                            reinterpret_cast<hipStream_t>(stream)>>>(ty, w, xd, xq, y, n_in, n_out, sel);
+    return int(hipGetLastError());
+}
+
 int launch_q8_0(const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y, int n_in, int n_out, const RowSel& sel,
                 void* stream) {
     if (sel.rows < 1) {
@@ -2204,6 +2312,11 @@ int strata_hip_matvec_bf16(const uint16_t* w, const float* x, float* y, int n_in
 int strata_hip_matvec_q8k_rows(int ty, const uint8_t* w, const float* xd, const int8_t* xq, float* y, int n_in,
                                int n_out, const RowSel* sel, void* stream) {
     return launch_q8k(ty, w, xd, xq, y, n_in, n_out, *sel, stream);
+}
+
+int strata_hip_matvec_q80act_rows(int ty, const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y, int n_in,
+                                  int n_out, const RowSel* sel, void* stream) {
+    return launch_q80act(ty, w, xd, xq, y, n_in, n_out, *sel, stream);
 }
 
 int strata_hip_matvec_q8_0_rows(const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y, int n_in, int n_out,

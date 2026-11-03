@@ -79,3 +79,4 @@ int strata_hip_axpy_silu_gate(float* out, const float* tmp, const float* z, int 
 int strata_hip_host_alloc(void** p, size_t bytes, int coherent) { (void)p; (void)bytes; (void)coherent; return STUB; }
 int strata_hip_host_free(void* p) { (void)p; return STUB; }
 int strata_hip_kv_append_rows_win(const float* k, const float* v, float* kring, float* vring, float* khost, float* vhost, int nkv, int hd, int pos0, int rows, int ring, void* stream) { (void)k; (void)v; (void)kring; (void)vring; (void)khost; (void)vhost; (void)nkv; (void)hd; (void)pos0; (void)rows; (void)ring; (void)stream; return STUB; }
+int strata_hip_matvec_q80act_rows(int ty, const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y, int n_in, int n_out, const RowSel* sel, void* stream) { (void)ty; (void)w; (void)xd; (void)xq; (void)y; (void)n_in; (void)n_out; (void)sel; (void)stream; return STUB; }

@@ -304,6 +304,17 @@ unsafe extern "C" {
         sel: *const RowSel,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_matvec_q80act_rows(
+        ty: c_int,
+        w: *const u8,
+        xd: *const u16,
+        xq: *const i8,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        sel: *const RowSel,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_matvec_q8_0_rows(
         w: *const u8,
         xd: *const u16,

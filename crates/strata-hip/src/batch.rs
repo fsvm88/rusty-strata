@@ -133,6 +133,22 @@ impl Hip {
                 )
             }),
             // SAFETY: as above; the kernel reads `n_in` inputs per row and writes `n_out` outputs per row.
+            (GgmlType::Iq4Nl | GgmlType::Q2_0, RowsAct::Q8_0(d, qs)) => {
+                // SAFETY: as above; the kernel reads `n_in` quants and their scales per row.
+                check("matvec_q80act_rows", unsafe {
+                    ffi::strata_hip_matvec_q80act_rows(
+                        if kind == GgmlType::Iq4Nl { 40 } else { 41 },
+                        wp,
+                        d.ptr.cast(),
+                        qs.ptr.cast(),
+                        y.ptr.cast(),
+                        n_in as i32,
+                        n_out as i32,
+                        sel,
+                        self.stream,
+                    )
+                })
+            }
             (GgmlType::Q8_0, RowsAct::Q8_0(d, qs)) => check("matvec_q8_0_rows", unsafe {
                 ffi::strata_hip_matvec_q8_0_rows(
                     wp,
@@ -155,7 +171,8 @@ impl Hip {
                 | GgmlType::Iq3Xxs
                 | GgmlType::Iq2S
                 | GgmlType::Iq3S
-                | GgmlType::Iq1M,
+                | GgmlType::Iq1M
+                | GgmlType::Iq4Xs,
                 RowsAct::Q8K(d, qs),
             ) => {
                 let id = match kind {
@@ -168,6 +185,7 @@ impl Hip {
                     GgmlType::Iq3Xxs => 18,
                     GgmlType::Iq3S => 21,
                     GgmlType::Iq2S => 22,
+                    GgmlType::Iq4Xs => 30,
                     _ => 29,
                 };
                 // SAFETY: as above; the kernel reads `n_in` inputs per row and writes `n_out` outputs per row.
@@ -186,7 +204,7 @@ impl Hip {
                 })
             }
             (GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16, _) => Err(bad("f32 activations")),
-            (GgmlType::Q8_0, _) => Err(bad("a Q8_0 activation")),
+            (GgmlType::Q8_0 | GgmlType::Iq4Nl | GgmlType::Q2_0, _) => Err(bad("a Q8_0 activation")),
             _ => Err(bad("a Q8_K activation (or has no exact kernel)")),
         }
     }

@@ -541,8 +541,7 @@ fn mtp_drafts_on_a_hip_qwen4exp_engine_do_not_change_the_text() {
     let (off, _) = gen_stats(&mk(0), &req);
     let (on, st) = gen_stats(&mk(draft), &req);
     assert_eq!(on, off, "MTP drafts must not change the text (S06-R001)");
-    // not compared with the CPU text: the fixture's IQ kinds run on the tolerance-bounded vendored kernels
-    let _ = want;
+    assert_eq!(on, want, "the HIP text equals the CPU engine's");
     assert!(
         st.draft_proposed > 0,
         "MTP drafts proposed: {}",

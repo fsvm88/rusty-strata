@@ -1414,6 +1414,7 @@ impl Hip {
             GgmlType::Iq3S => (21, 110),
             GgmlType::Iq2S => (22, 82),
             GgmlType::Iq1M => (29, 56),
+            GgmlType::Iq4Xs => (30, 136),
             other => {
                 return Err(HipError::Invalid(format!(
                     "{} has no Q8_K matvec",

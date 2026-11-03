@@ -38,6 +38,9 @@ pub(crate) fn exact_kind(kind: GgmlType) -> bool {
             | GgmlType::Iq2S
             | GgmlType::Iq3S
             | GgmlType::Iq1M
+            | GgmlType::Iq4Xs
+            | GgmlType::Iq4Nl
+            | GgmlType::Q2_0
     )
 }
 
@@ -158,6 +161,7 @@ impl Mat {
                 | GgmlType::Iq2S
                 | GgmlType::Iq3S
                 | GgmlType::Iq1M
+                | GgmlType::Iq4Xs
         ) {
             Some((
                 hip.alloc(cols.div_ceil(256) * 4 * CHUNK_ROWS)?,
@@ -220,7 +224,7 @@ impl Mat {
                 self.rows,
                 &sel(0),
             ),
-            GgmlType::Q8_0 => {
+            GgmlType::Q8_0 | GgmlType::Iq4Nl | GgmlType::Q2_0 => {
                 let (d, qs) = q8.ok_or_else(|| {
                     HipError::Invalid("a Q8_0 matvec needs the quantised activation".into())
                 })?;
@@ -279,6 +283,24 @@ impl Mat {
                 })?;
                 hip.matvec_q8_0_at(&self.buf, offset, d, qs, y, self.cols, self.rows)
             }
+            GgmlType::Iq4Nl | GgmlType::Q2_0 => {
+                let (d, qs) = q8.ok_or_else(|| {
+                    HipError::Invalid(
+                        "a Q8_0-activation matvec needs the quantised activation".into(),
+                    )
+                })?;
+                let sel = RowSel::rows(1, self.cols, self.cols / 32, self.rows);
+                hip.matvec_rows(
+                    self.kind,
+                    &self.buf,
+                    offset,
+                    RowsAct::Q8_0(d, qs),
+                    y,
+                    self.cols,
+                    self.rows,
+                    &sel,
+                )
+            }
             GgmlType::Q2K
             | GgmlType::Q3K
             | GgmlType::Q4K
@@ -288,7 +310,8 @@ impl Mat {
             | GgmlType::Iq3Xxs
             | GgmlType::Iq2S
             | GgmlType::Iq3S
-            | GgmlType::Iq1M => {
+            | GgmlType::Iq1M
+            | GgmlType::Iq4Xs => {
                 let (d, qs) = self.q8k.as_ref().ok_or_else(|| {
                     HipError::Invalid("K-quant matvec without Q8_K scratch".into())
                 })?;
