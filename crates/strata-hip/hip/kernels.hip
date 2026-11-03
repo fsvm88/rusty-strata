@@ -445,12 +445,14 @@ __global__ void k_qk_norm_rope(const float* x, const float* gain, int n_head, in
 }
 
 // RoPE alone (no QK norm): NEOX pairs (i, i + half) or NORM adjacent pairs ((2i, 2i + 1)), the CPU's orders.
-__global__ void k_rope(const float* x, int n_head, int hd, int n_rot, int pos, float theta_scale, int interleaved,
+__global__ void k_rope(const float* x, int n_head, int hd, int n_rot, int pos0, float theta_scale, int interleaved,
                        float* out) {
     const int h = blockIdx.x;
     const int t = threadIdx.x;
-    const float* src = x + size_t(h) * size_t(hd);
-    float* dst = out + size_t(h) * size_t(hd);
+    const int pos = pos0 + int(blockIdx.y);  // token row `blockIdx.y` of a chunk
+    const size_t row = size_t(blockIdx.y) * size_t(n_head) * size_t(hd);
+    const float* src = x + row + size_t(h) * size_t(hd);
+    float* dst = out + row + size_t(h) * size_t(hd);
     const int half = n_rot / 2;
     for (int p = t; p < half; p += blockDim.x) {
         float theta = float(pos);
@@ -477,6 +479,26 @@ __global__ void k_kv_append(const float* k, const float* v, float* kc, float* vc
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         kc[base + i] = k[i];
         vc[base + i] = v[i];
+    }
+}
+
+// a[row][i] += b[i] for `rows` token rows of width n (a per-channel bias).
+__global__ void k_add_bias_rows(float* a, const float* b, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const size_t at = size_t(blockIdx.y) * size_t(n) + size_t(i);
+        a[at] = fadd(a[at], b[i]);
+    }
+}
+
+// out[row] += tmp[row] * (silu(z[row]) / z[row]): the shared expert's sigmoid-style gate left on the device.
+__global__ void k_axpy_silu_gate(float* out, const float* tmp, const float* z, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float zr = z[blockIdx.y];
+        const float g = __fdiv_rn(silu_libm(zr), zr);
+        const size_t at = size_t(blockIdx.y) * size_t(n) + size_t(i);
+        out[at] = fadd(out[at], fmul(tmp[at], g));
     }
 }
 
@@ -1757,6 +1779,23 @@ int strata_hip_attention_rows(const float* q, const float* kc, const float* vc, 
     }
     k_attention<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
         q, kc, vc, gate, cells, n_pos0, n_head, nkv, hd, scores, out, score_stride);
+    return int(hipGetLastError());
+}
+
+int strata_hip_rope_rows(const float* x, int n_head, int hd, int n_rot, int pos0, float theta_scale, int interleaved,
+                         float* out, int rows, void* stream) {
+    k_rope<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, n_head, hd, n_rot, pos0,
+                                                                                theta_scale, interleaved, out);
+    return int(hipGetLastError());
+}
+
+int strata_hip_add_bias_rows(float* a, const float* b, int n, int rows, void* stream) {
+    k_add_bias_rows<<<dim3((n + 255) / 256, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(a, b, n);
+    return int(hipGetLastError());
+}
+
+int strata_hip_axpy_silu_gate(float* out, const float* tmp, const float* z, int n, int rows, void* stream) {
+    k_axpy_silu_gate<<<dim3((n + 255) / 256, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(out, tmp, z, n);
     return int(hipGetLastError());
 }
 

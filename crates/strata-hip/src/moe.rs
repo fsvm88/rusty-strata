@@ -14,7 +14,7 @@ use strata_engine::model::{ModelError, SeqState};
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
-use crate::qwen3moe::{Mat, f32_vec, model_error};
+use crate::qwen3moe::{ChunkDims, ChunkWork, Mat, f32_vec, model_error, silu_mul_rows};
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// The two architectures this module runs.
@@ -352,6 +352,8 @@ pub struct HipMoe<'a> {
     layers: Vec<Layer>,
     kv: Vec<Kv>,
     work: Work,
+    /// Buffers of the token-batched path; `None` when some matrix has no exact kernel.
+    chunk: Option<ChunkWork>,
     shape: Shape,
     hp: MoeHp,
     pos: usize,
@@ -499,6 +501,36 @@ impl<'a> HipMoe<'a> {
             });
         }
         let work = Work::new(&hip, &shape)?;
+        let exact = tok_embd.exact()
+            && output.as_ref().is_none_or(Mat::exact)
+            && layers.iter().all(|l| {
+                [&l.q, &l.k, &l.v, &l.o, &l.router, &l.gate, &l.up, &l.down]
+                    .iter()
+                    .all(|m| m.exact())
+                    && l.shared.as_ref().is_none_or(|sh| {
+                        [&sh.gate, &sh.up, &sh.down, &sh.gate_inp]
+                            .iter()
+                            .all(|m| m.exact())
+                    })
+            });
+        let chunk = if exact {
+            Some(ChunkWork::new(
+                &hip,
+                &ChunkDims {
+                    e: shape.e,
+                    qdim: shape.qdim,
+                    kvdim: shape.kvdim,
+                    ff: shape.ff,
+                    experts: shape.experts,
+                    used: shape.used,
+                    n_head: shape.n_head,
+                    context: shape.context,
+                    q8_n: shape.q8_n,
+                },
+            )?)
+        } else {
+            None
+        };
         let cpu_state = cpu.new_state();
         Ok(Self {
             cpu,
@@ -515,6 +547,7 @@ impl<'a> HipMoe<'a> {
             layers,
             kv,
             work,
+            chunk,
             shape,
             hp,
             pos: 0,
@@ -562,6 +595,9 @@ impl<'a> HipMoe<'a> {
     /// # Errors
     /// [`HipError::Invalid`] for a token outside the vocabulary or a full context; [`HipError::Hip`] on a device fault.
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, HipError> {
+        if self.chunk.is_some() {
+            return self.step_rows(&[token], true);
+        }
         self.step(token, true)
     }
 
@@ -584,6 +620,12 @@ impl<'a> HipMoe<'a> {
                 "token {t} outside the vocabulary {}",
                 self.shape_vocab()
             )));
+        }
+        if let Some(cap) = self.chunk.as_ref().map(|c| c.cap) {
+            for piece in tokens.chunks(cap) {
+                self.step_rows(piece, false)?;
+            }
+            return Ok(());
         }
         for &t in tokens {
             self.step(t, false)?;
@@ -845,5 +887,227 @@ impl HipMoe<'_> {
     #[must_use]
     pub fn kv_shape(&self) -> (usize, usize) {
         (self.shape.kvdim / self.shape.hd, self.shape.hd)
+    }
+}
+
+impl HipMoe<'_> {
+    /// The token-batched step (see `HipQwen3Moe::step_rows`): `tokens.len()` consecutive tokens in one launch per
+    /// kernel, the routed experts chosen on the device, the shared expert's gate left on the device. Bit-identical to
+    /// the one-token path's arithmetic except that the shared gate's `silu(z)/z` uses the device's `expf`.
+    fn step_rows(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, HipError> {
+        let s = &self.shape;
+        let c = self
+            .chunk
+            .as_ref()
+            .ok_or_else(|| HipError::Unsupported("no token-batched path for this model".into()))?;
+        let n = tokens.len();
+        if n == 0 || n > c.cap {
+            return Err(HipError::Invalid(format!(
+                "{n} tokens outside the chunk capacity 1..={}",
+                c.cap
+            )));
+        }
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= s.vocab) {
+            return Err(HipError::Invalid(format!(
+                "token {t} outside the vocabulary {}",
+                s.vocab
+            )));
+        }
+        if self.pos + n > self.context {
+            return Err(HipError::Invalid(format!(
+                "context {} is full",
+                self.context
+            )));
+        }
+        let pos0 = self.pos;
+        let hip = &self.hip;
+        let hp = &self.hp;
+        if let Some(data) = self.embed_host {
+            let rb = Mat::row_bytes(self.tok_embd.kind, s.e);
+            let mut rows = vec![0f32; n * s.e];
+            for (i, &token) in tokens.iter().enumerate() {
+                let at = token as usize * rb;
+                dequantize_row(
+                    self.tok_embd.kind,
+                    data.get(at..at + rb).ok_or_else(|| {
+                        HipError::Invalid(format!("embedding row {token} outside the table"))
+                    })?,
+                    &mut rows[i * s.e..(i + 1) * s.e],
+                )
+                .map_err(|e| HipError::Invalid(format!("embedding row {token}: {e}")))?;
+            }
+            hip.upload_f32(&c.x, &rows)?;
+        } else {
+            let ids: Vec<u8> = tokens
+                .iter()
+                .flat_map(|&t| (t as i32).to_le_bytes())
+                .collect();
+            hip.upload(&c.tokens, &ids)?;
+            hip.embed(
+                self.tok_embd.kind,
+                &self.tok_embd.buf,
+                &c.tokens,
+                n,
+                &c.x,
+                s.e,
+            )?;
+        }
+        let (mut x, mut mixed) = (&c.x, &c.mixed);
+        let stride = pos0 + n;
+        for (il, layer) in self.layers.iter().enumerate() {
+            hip.rms_norm_rows(x, &layer.attn_norm, s.e, hp.eps, &c.cur, n)?;
+            hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            let q8a = Some((&c.q8a_d, &c.q8a_s));
+            layer.q.matvec_rows(hip, None, &c.cur, q8a, &c.qraw, n)?;
+            layer.k.matvec_rows(hip, None, &c.cur, q8a, &c.kraw, n)?;
+            layer.v.matvec_rows(hip, None, &c.cur, q8a, &c.vraw, n)?;
+            if let Some(bq) = &layer.bq {
+                hip.add_bias_rows(&c.qraw, bq, s.qdim, n)?;
+            }
+            if let Some(bk) = &layer.bk {
+                hip.add_bias_rows(&c.kraw, bk, s.kvdim, n)?;
+            }
+            if let Some(bv) = &layer.bv {
+                hip.add_bias_rows(&c.vraw, bv, s.kvdim, n)?;
+            }
+            hip.rope_rows(
+                &c.qraw,
+                s.n_head,
+                s.hd,
+                s.hd,
+                pos0,
+                self.theta_scale,
+                self.norm_rope,
+                &c.q,
+                n,
+            )?;
+            hip.rope_rows(
+                &c.kraw,
+                s.nkv,
+                s.hd,
+                s.hd,
+                pos0,
+                self.theta_scale,
+                self.norm_rope,
+                &c.k,
+                n,
+            )?;
+            let kv = &self.kv[il];
+            hip.kv_append_rows(&c.k, &c.vraw, &kv.k, &kv.v, s.nkv, s.hd, pos0, n)?;
+            hip.attention_rows(
+                &c.q,
+                &kv.k,
+                &kv.v,
+                pos0 + 1,
+                s.n_head,
+                s.nkv,
+                s.hd,
+                &c.scores,
+                stride,
+                &c.att,
+                n,
+            )?;
+            hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * s.qdim)?;
+            layer
+                .o
+                .matvec_rows(hip, None, &c.att, Some((&c.q8b_d, &c.q8b_s)), mixed, n)?;
+            hip.add_inplace(mixed, x, n * s.e)?;
+            hip.rms_norm_rows(mixed, &layer.ffn_norm, s.e, hp.eps, &c.cur, n)?;
+            hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            let q8a = Some((&c.q8a_d, &c.q8a_s));
+            layer
+                .router
+                .matvec_rows(hip, None, &c.cur, q8a, &c.logits, n)?;
+            hip.router_rows(
+                &c.logits,
+                s.experts,
+                s.used,
+                hp.norm_topk,
+                &c.probs,
+                &c.ids,
+                &c.wts,
+                n,
+            )?;
+            hip.fill_zero(&c.ffn, n * s.e)?;
+            for slot in 0..s.used {
+                let route = Some((&c.ids, slot, s.used));
+                layer
+                    .gate
+                    .matvec_rows(hip, route, &c.cur, q8a, &c.gate, n)?;
+                layer.up.matvec_rows(hip, route, &c.cur, q8a, &c.up, n)?;
+                silu_mul_rows(hip, &c.gate, &c.up, hp.n_ff, n)?;
+                hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_ff)?;
+                layer.down.matvec_rows(
+                    hip,
+                    route,
+                    &c.gate,
+                    Some((&c.q8b_d, &c.q8b_s)),
+                    &c.tmp,
+                    n,
+                )?;
+                hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.wts, slot, s.used, s.e, n)?;
+            }
+            if let Some(shared) = &layer.shared {
+                shared
+                    .gate
+                    .matvec_rows(hip, None, &c.cur, q8a, &c.gate, n)?;
+                shared.up.matvec_rows(hip, None, &c.cur, q8a, &c.up, n)?;
+                silu_mul_rows(hip, &c.gate, &c.up, hp.n_ff_shared, n)?;
+                hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_ff_shared)?;
+                shared.down.matvec_rows(
+                    hip,
+                    None,
+                    &c.gate,
+                    Some((&c.q8b_d, &c.q8b_s)),
+                    &c.tmp,
+                    n,
+                )?;
+                shared
+                    .gate_inp
+                    .matvec_rows(hip, None, &c.cur, q8a, &c.scalar, n)?;
+                hip.axpy_silu_gate(&c.ffn, &c.tmp, &c.scalar, s.e, n)?;
+            }
+            hip.add_inplace(mixed, &c.ffn, n * s.e)?;
+            std::mem::swap(&mut x, &mut mixed);
+        }
+        if self.split < hp.n_layer {
+            let hidden_all = hip.download_f32(x, n * s.e)?;
+            let mut logits = Vec::new();
+            for t in 0..n {
+                let hidden = hidden_all[t * s.e..(t + 1) * s.e].to_vec();
+                let hidden = self
+                    .cpu
+                    .forward_layers(
+                        &mut self.cpu_state,
+                        hidden,
+                        self.split..hp.n_layer,
+                        (pos0 + t) as u32,
+                    )
+                    .map_err(model_error)?;
+                if want_logits && t + 1 == n {
+                    logits = self.cpu.head(&hidden).map_err(model_error)?;
+                }
+            }
+            self.pos += n;
+            return Ok(logits);
+        }
+        if !want_logits {
+            self.pos += n;
+            return Ok(Vec::new());
+        }
+        let norm = self
+            .output_norm
+            .as_ref()
+            .ok_or_else(|| HipError::Invalid("the whole-model head has no output norm".into()))?;
+        let w = &self.work;
+        hip.copy_range(x, (n - 1) * s.e, &w.x, s.e)?;
+        hip.rms_norm(&w.x, norm, s.e, hp.eps, &w.cur)?;
+        hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
+        let q8 = Some((&w.q8d, &w.q8s));
+        let head = self.output.as_ref().unwrap_or(&self.tok_embd);
+        head.matvec(hip, None, &w.cur, q8, &w.logits)?;
+        let logits = hip.download_f32(&w.logits, s.vocab)?;
+        self.pos += n;
+        Ok(logits)
     }
 }

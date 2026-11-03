@@ -406,6 +406,33 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_rope_rows(
+        x: *const f32,
+        n_head: c_int,
+        hd: c_int,
+        n_rot: c_int,
+        pos0: c_int,
+        theta_scale: f32,
+        interleaved: c_int,
+        out: *mut f32,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_add_bias_rows(
+        a: *mut f32,
+        b: *const f32,
+        n: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_axpy_silu_gate(
+        out: *mut f32,
+        tmp: *const f32,
+        z: *const f32,
+        n: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_silu_mul(
         gate: *mut f32,
         up: *const f32,

@@ -587,7 +587,20 @@ impl<'a> HipQwen3Moe<'a> {
                     .all(|m| m.exact())
             });
         let chunk = if exact {
-            Some(ChunkWork::new(&hip, &shape)?)
+            Some(ChunkWork::new(
+                &hip,
+                &ChunkDims {
+                    e: shape.e,
+                    qdim: shape.qdim,
+                    kvdim: shape.kvdim,
+                    ff: shape.ff,
+                    experts: shape.experts,
+                    used: shape.used,
+                    n_head: shape.n_head,
+                    context: shape.context,
+                    q8_n: shape.q8_n,
+                },
+            )?)
         } else {
             None
         };
@@ -925,38 +938,54 @@ impl HipQwen3Moe<'_> {
 }
 
 /// Buffers of the token-batched path: `cap` token rows of every activation.
-struct ChunkWork {
+pub(crate) struct ChunkWork {
     /// Token rows one launch carries (at most [`CHUNK_ROWS`], fewer when the attention scores would be large).
-    cap: usize,
-    tokens: Buffer,
-    x: Buffer,
-    cur: Buffer,
-    qraw: Buffer,
-    kraw: Buffer,
-    vraw: Buffer,
-    q: Buffer,
-    k: Buffer,
-    att: Buffer,
-    mixed: Buffer,
-    ffn: Buffer,
-    tmp: Buffer,
-    gate: Buffer,
-    up: Buffer,
-    logits: Buffer,
-    probs: Buffer,
-    ids: Buffer,
-    wts: Buffer,
-    scores: Buffer,
+    pub(crate) cap: usize,
+    pub(crate) tokens: Buffer,
+    pub(crate) x: Buffer,
+    pub(crate) cur: Buffer,
+    pub(crate) qraw: Buffer,
+    pub(crate) kraw: Buffer,
+    pub(crate) vraw: Buffer,
+    pub(crate) q: Buffer,
+    pub(crate) k: Buffer,
+    pub(crate) att: Buffer,
+    pub(crate) mixed: Buffer,
+    pub(crate) ffn: Buffer,
+    pub(crate) tmp: Buffer,
+    pub(crate) gate: Buffer,
+    pub(crate) up: Buffer,
+    pub(crate) logits: Buffer,
+    pub(crate) probs: Buffer,
+    pub(crate) ids: Buffer,
+    pub(crate) wts: Buffer,
+    pub(crate) scores: Buffer,
     /// Q8_0 activations of the `e`-wide rows (the normed input of the router and the experts) and of the other widths
     /// (attention output, expert activation).
-    q8a_d: Buffer,
-    q8a_s: Buffer,
-    q8b_d: Buffer,
-    q8b_s: Buffer,
+    pub(crate) q8a_d: Buffer,
+    pub(crate) q8a_s: Buffer,
+    pub(crate) q8b_d: Buffer,
+    pub(crate) q8b_s: Buffer,
+    /// One scalar per row (the shared expert's gate projection).
+    pub(crate) scalar: Buffer,
+}
+
+/// The widths a [`ChunkWork`] is sized for.
+pub(crate) struct ChunkDims {
+    pub(crate) e: usize,
+    pub(crate) qdim: usize,
+    pub(crate) kvdim: usize,
+    /// The widest expert activation (routed or shared).
+    pub(crate) ff: usize,
+    pub(crate) experts: usize,
+    pub(crate) used: usize,
+    pub(crate) n_head: usize,
+    pub(crate) context: usize,
+    pub(crate) q8_n: usize,
 }
 
 impl ChunkWork {
-    fn new(hip: &Hip, w: &Shape) -> Result<Self, HipError> {
+    pub(crate) fn new(hip: &Hip, w: &ChunkDims) -> Result<Self, HipError> {
         // the attention scores of a chunk: rows x heads x (context + rows) values; keep them under 128 MiB
         let per_row = (w.context + CHUNK_ROWS) * w.n_head * 4;
         let cap = ((128usize << 20) / per_row.max(1)).clamp(1, CHUNK_ROWS);
@@ -981,17 +1010,14 @@ impl ChunkWork {
             probs: f(w.experts)?,
             ids: hip.alloc(w.used * 4 * cap)?,
             wts: hip.alloc(w.used * 4 * cap)?,
-            scores: f_scores(hip, w, cap)?,
+            scores: f32_buffer(hip, cap * w.n_head * (w.context + cap))?,
             q8a_d: hip.alloc(w.e.div_ceil(32) * 2 * cap)?,
             q8a_s: hip.alloc(w.e.div_ceil(32) * 32 * cap)?,
             q8b_d: hip.alloc(w.q8_n.div_ceil(32) * 2 * cap)?,
             q8b_s: hip.alloc(w.q8_n.div_ceil(32) * 32 * cap)?,
+            scalar: f32_buffer(hip, cap)?,
         })
     }
-}
-
-fn f_scores(hip: &Hip, w: &Shape, cap: usize) -> Result<Buffer, HipError> {
-    f32_buffer(hip, cap * w.n_head * (w.context + cap))
 }
 
 impl HipQwen3Moe<'_> {
@@ -1194,7 +1220,7 @@ impl HipQwen3Moe<'_> {
 
 /// `silu(gate) * up` over `n` token rows of width `ff`. The vector `expf` covers full groups of eight within a row, so
 /// the rows go through one flat launch when the width is a multiple of eight and one launch per row otherwise.
-fn silu_mul_rows(
+pub(crate) fn silu_mul_rows(
     hip: &Hip,
     gate: &Buffer,
     up: &Buffer,

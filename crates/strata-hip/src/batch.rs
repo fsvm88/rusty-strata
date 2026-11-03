@@ -465,4 +465,87 @@ impl Hip {
             )
         })
     }
+
+    /// RoPE alone (no QK norm) for the `n_head` heads of `rows` tokens at positions `pos0..pos0 + rows`.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_rows(
+        &self,
+        x: &Buffer,
+        n_head: usize,
+        hd: usize,
+        n_rot: usize,
+        pos0: usize,
+        theta_scale: f32,
+        interleaved: bool,
+        out: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller's buffers hold `rows * n_head * hd` values.
+        check("rope_rows", unsafe {
+            ffi::strata_hip_rope_rows(
+                x.ptr.cast(),
+                n_head as i32,
+                hd as i32,
+                n_rot as i32,
+                pos0 as i32,
+                theta_scale,
+                i32::from(interleaved),
+                out.ptr.cast(),
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// `a[row] += b` for `rows` rows of width `n` (a per-channel bias).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn add_bias_rows(
+        &self,
+        a: &Buffer,
+        b: &Buffer,
+        n: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: `a` holds `rows * n` values and `b` holds `n`.
+        check("add_bias_rows", unsafe {
+            ffi::strata_hip_add_bias_rows(
+                a.ptr.cast(),
+                b.ptr.cast(),
+                n as i32,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// `out[row] += tmp[row] * (silu(z[row]) / z[row])` for `rows` rows of width `n`: the shared expert's gate with the
+    /// scalar left on the device.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn axpy_silu_gate(
+        &self,
+        out: &Buffer,
+        tmp: &Buffer,
+        z: &Buffer,
+        n: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the buffers hold `rows * n` values and `rows` scalars.
+        check("axpy_silu_gate", unsafe {
+            ffi::strata_hip_axpy_silu_gate(
+                out.ptr.cast(),
+                tmp.ptr.cast(),
+                z.ptr.cast(),
+                n as i32,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
 }
