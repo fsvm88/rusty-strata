@@ -20,7 +20,7 @@ pub const DEFAULT_REPS: usize = 3;
 pub const MAX_REPS: usize = 20;
 
 /// The text the bench prompts are cut from. Ordinary English so that the tokenizer makes a realistic mix of words.
-const BENCH_TEXT: &str = "Strata is a local language model engine. It reads a model file, runs every transformer \
+pub(crate) const BENCH_TEXT: &str = "Strata is a local language model engine. It reads a model file, runs every transformer \
 layer on the processor, and streams the answer one token at a time. A benchmark should measure the same work on every \
 run, so the prompt here is fixed text, and each repetition starts it at a different place so that no two runs share \
 a cached prefix. The reader of the timing report wants two numbers: how fast the prompt is read, and how fast the \

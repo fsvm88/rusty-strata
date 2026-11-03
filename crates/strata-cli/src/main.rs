@@ -194,9 +194,15 @@ enum Cmd {
 
 #[derive(clap::Args)]
 struct BenchArgs {
-    /// GGUF model (first shard of a split model).
-    #[arg(long)]
-    model: PathBuf,
+    /// GGUF model (first shard of a split model): times the engine in-process. One of --model or --url.
+    #[arg(long, conflicts_with = "url")]
+    model: Option<PathBuf>,
+    /// Time a running server over HTTP instead (S14-R026), e.g. http://127.0.0.1:8080. One of --model or --url.
+    #[arg(long, value_name = "URL")]
+    url: Option<String>,
+    /// The server's API key, when it has one (--url mode only).
+    #[arg(long, value_name = "KEY")]
+    api_key: Option<String>,
     /// Prompt length in tokens (default 512).
     #[arg(long, default_value_t = strata_cli::bench::DEFAULT_PROMPT_TOKENS)]
     prompt_tokens: usize,
@@ -1002,6 +1008,20 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
     use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe};
     use strata_server::engine::Engine;
     let json = wants_json(&a.output)?;
+    let Some(model_path) = a.model.as_deref() else {
+        return match a.url.as_deref() {
+            Some(url) => bench_url_cmd(a, url, json),
+            None => Err(CliError::Usage(
+                "give --model PATH (time the engine in-process) or --url URL (time a running server)".into(),
+            )),
+        };
+    };
+    if a.api_key.is_some() {
+        return Err(CliError::Usage(
+            "--api-key is for --url mode (a running server); the in-process engine takes no key"
+                .into(),
+        ));
+    }
     let device = match a.device.as_deref() {
         Some(t) => DeviceKind::parse(t).map_err(|e| CliError::Usage(format!("--device: {e}")))?,
         None => DeviceKind::Cpu,
@@ -1053,7 +1073,7 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
     } else {
         let req = DeviceRequest {
             kind: device,
-            path: &a.model,
+            path: model_path,
             name: "bench",
             context: ctx,
             vram_reserve_mib: DEFAULT_VRAM_RESERVE_MIB,
@@ -1101,7 +1121,7 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
         ),
         fallback => {
             // the CPU engine: asked for, or `--device auto` fell back (its reason is reported, and no window ran)
-            let mut engine = CpuEngine::open_lazy(&a.model, "bench", ctx)?
+            let mut engine = CpuEngine::open_lazy(model_path, "bench", ctx)?
                 .with_kv(kv)
                 .with_prefill(prefill)
                 .with_prompt_cache(0, 0, strata_server::prompt_cache::Schedule::default())
@@ -1124,7 +1144,7 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
         }
     };
     let settings = Settings {
-        model: a.model.display().to_string(),
+        model: model_path.display().to_string(),
         threads: a.threads,
         prefill: prefill_text,
         kv: kv_text,
@@ -1135,6 +1155,52 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
         note,
     };
     let report = strata_cli::bench::run(&*engine, &plan, settings).map_err(CliError::Engine)?;
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.render_human());
+    }
+    Ok(())
+}
+
+/// `strata bench --url` (spec S14-R026): times a running server over HTTP. The in-process engine flags have no meaning
+/// against a server, whose own settings decide them, so they are refused rather than ignored.
+fn bench_url_cmd(a: &BenchArgs, url: &str, json: bool) -> Result<(), CliError> {
+    use strata_cli::bench::Plan;
+    let given: Vec<&str> = [
+        ("--context", a.context.is_some()),
+        ("--threads", a.threads.is_some()),
+        ("--prefill", a.prefill.is_some()),
+        ("--kv", a.kv.is_some()),
+        ("--kv-resident", a.kv_resident.is_some()),
+        ("--device", a.device.is_some()),
+        ("--lookup-draft", a.lookup_draft.is_some()),
+        ("--mtp", a.mtp.is_some()),
+        ("--mtp-draft-vocab", a.mtp_draft_vocab.is_some()),
+    ]
+    .into_iter()
+    .filter(|(_, given)| *given)
+    .map(|(name, _)| name)
+    .collect();
+    if !given.is_empty() {
+        return Err(CliError::Usage(format!(
+            "{} set the in-process engine; with --url the server's own settings decide, so set them on the server",
+            given.join(", ")
+        )));
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(CliError::Usage(format!(
+            "--url {url}: give an http:// or https:// base address"
+        )));
+    }
+    let plan = Plan {
+        prompt_tokens: a.prompt_tokens,
+        gen_tokens: a.gen_tokens,
+        reps: a.reps,
+    };
+    plan.validate().map_err(CliError::Usage)?;
+    let client = strata_cli::bench_url::Client::new(url, a.api_key.clone());
+    let report = strata_cli::bench_url::run(&client, url, &plan).map_err(CliError::Engine)?;
     if json {
         println!("{}", report.to_json());
     } else {
