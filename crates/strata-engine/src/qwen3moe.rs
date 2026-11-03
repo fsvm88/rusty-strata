@@ -318,6 +318,32 @@ impl<'a> Qwen3Moe<'a> {
         Ok(())
     }
 
+    /// The per-layer structure as data (S17-R002, pass 6; see [`crate::layer_plan`]): ungated attention with QK-norm on
+    /// every layer, plain residuals, and a routed MoE with no shared expert.
+    #[must_use]
+    pub fn layer_plan(&self) -> crate::layer_plan::LayerPlan {
+        use crate::layer_plan::{Ffn, LayerKind, LayerPlan, Mixer, Residual};
+        let layers = self
+            .layers
+            .iter()
+            .map(|_| LayerKind {
+                mixer: Mixer::Attention {
+                    gated: false,
+                    qk_norm: true,
+                    bias: false,
+                    sparse: false,
+                },
+                residual: Residual::Plain,
+                ffn: Ffn {
+                    shared_expert: false,
+                    shared_gate: false,
+                },
+                ple: false,
+            })
+            .collect();
+        LayerPlan { layers }
+    }
+
     /// A fresh sequence state (every layer a KV cache) with the given storage format.
     #[must_use]
     pub fn new_state_with(&self, kv: KvFormat) -> SeqState {

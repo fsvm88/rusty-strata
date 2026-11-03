@@ -10,6 +10,7 @@ use crate::blocks::{
     AttnWeights, LinearWeights, OutGate, attn_batch, attn_token, linear_batch, linear_token,
 };
 use crate::deltanet::{LinearShape, LinearState};
+use crate::layer_plan as lp;
 use crate::linear::Matrix;
 use crate::moe::{ExpertSet, MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::rms_norm_weighted;
@@ -597,6 +598,34 @@ impl<'a> Qwen35Moe<'a> {
     #[must_use]
     pub fn is_attention_layer(&self, il: usize) -> bool {
         matches!(self.layers[il].mixer, Mixer::Attn { .. })
+    }
+
+    /// The per-layer structure as data (S17-R002, pass 6; see [`crate::layer_plan`]): gated delta net or gated
+    /// attention, plain residuals, and a routed MoE with a shared expert and its sigmoid gate on every layer.
+    #[must_use]
+    pub fn layer_plan(&self) -> lp::LayerPlan {
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| lp::LayerKind {
+                mixer: match l.mixer {
+                    Mixer::Linear { .. } => lp::Mixer::Linear { silu_out: true },
+                    Mixer::Attn { .. } => lp::Mixer::Attention {
+                        gated: true,
+                        qk_norm: true,
+                        bias: false,
+                        sparse: false,
+                    },
+                },
+                residual: lp::Residual::Plain,
+                ffn: lp::Ffn {
+                    shared_expert: true,
+                    shared_gate: true,
+                },
+                ple: false,
+            })
+            .collect();
+        lp::LayerPlan { layers }
     }
 
     /// A fresh sequence state with the given KV storage format.
