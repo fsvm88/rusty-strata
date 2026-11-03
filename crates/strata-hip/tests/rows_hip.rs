@@ -431,3 +431,58 @@ fn the_row_batched_graph_kernels_equal_one_token_launches() {
         );
     }
 }
+
+/// Wall-clock cost of a K-quant matvec as the token rows grow (hand-run): if 16 rows cost 16 times one row, the weights
+/// are not being reused across rows and a tiled kernel would pay.
+#[test]
+#[ignore = "timing; hand-run"]
+fn matvec_time_by_token_rows() {
+    let Some(hip) = hip_or_skip() else { return };
+    let mut rng = Rng::new(3);
+    for (ty, wk, n_in, n_out) in [
+        (GgmlType::Q4K, WeightKind::Q4K, 2048usize, 6144usize),
+        (GgmlType::Q6K, WeightKind::Q6K, 2048, 6144),
+        (GgmlType::Q8_0, WeightKind::Q8_0, 2048, 6144),
+    ] {
+        let w = kquant_rows(&mut rng, wk, n_out, n_in, 0.05);
+        let wbuf = hip.buffer(&w).unwrap();
+        for rows in [1usize, 4, 16] {
+            let x: Vec<f32> = (0..rows * n_in).map(|_| rng.unit()).collect();
+            let xbuf = hip.buffer(&f32_bytes(&x)).unwrap();
+            let y = hip.alloc(rows * n_out * 4).unwrap();
+            let (d8, q8) = (
+                hip.alloc(rows * n_in / 256 * 4).unwrap(),
+                hip.alloc(rows * n_in).unwrap(),
+            );
+            let (d0, q0) = (
+                hip.alloc(rows * n_in / 32 * 2).unwrap(),
+                hip.alloc(rows * n_in).unwrap(),
+            );
+            hip.quantize_q8_k(&xbuf, &d8, &q8, rows * n_in).unwrap();
+            hip.quantize_q8_0(&xbuf, &d0, &q0, rows * n_in).unwrap();
+            let run = |hip: &Hip| {
+                if ty == GgmlType::Q8_0 {
+                    let sel = RowSel::rows(rows, n_in, n_in / 32, n_out);
+                    hip.matvec_rows(ty, &wbuf, 0, RowsAct::Q8_0(&d0, &q0), &y, n_in, n_out, &sel)
+                        .unwrap();
+                } else {
+                    let sel = RowSel::rows(rows, n_in, n_in / 256, n_out);
+                    hip.matvec_rows(ty, &wbuf, 0, RowsAct::Q8K(&d8, &q8), &y, n_in, n_out, &sel)
+                        .unwrap();
+                }
+            };
+            run(&hip);
+            hip.sync().unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..200 {
+                run(&hip);
+            }
+            hip.sync().unwrap();
+            let us = t.elapsed().as_secs_f64() * 1e6 / 200.0;
+            eprintln!(
+                "{ty:?} {n_out}x{n_in}: {rows:2} rows {us:8.1} us ({:.1} us/row)",
+                us / rows as f64
+            );
+        }
+    }
+}

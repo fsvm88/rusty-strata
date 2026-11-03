@@ -1288,32 +1288,85 @@ __device__ __forceinline__ void k_block(const uint8_t* b, const int8_t* y8, bool
     }
 }
 
+
+// Packed int8 dot product: four signed byte products summed into `c` (v_dot4_i32). Exact integer arithmetic, so the block
+// sums below equal `k_block`'s whatever the evaluation order.
+__device__ __forceinline__ int dot4s(int a, int b, int c) { return __builtin_amdgcn_sudot4(true, a, true, b, c, false); }
+
+__device__ __forceinline__ int ld32(const void* p) {
+    int w;
+    __builtin_memcpy(&w, p, 4);
+    return w;
+}
+
+// `k_block` with packed dot products: the low/high nibble (and for Q5_K the fifth bit) of 4 weights per word against 4
+// quantised activations per word.
+__device__ __forceinline__ void k_block_fast(const uint8_t* b, const int8_t* y8, bool has_qh, int* total, int* sumi) {
+    uint8_t scales[8];
+    uint8_t mins[8];
+    unpack_scales_mins(b + 4, scales, mins);
+    const uint8_t* hm = b + 16;
+    const uint8_t* ql = has_qh ? b + 48 : b + 16;
+    int tot = 0;
+    int smin = 0;
+    for (int j = 0; j < 4; ++j) {
+        const uint8_t* q = ql + j * 32;
+        const int8_t* ylo = y8 + j * 64;
+        const int8_t* yhi = ylo + 32;
+        int lo = 0;
+        int hi = 0;
+        int slo = 0;
+        int shi = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const uint32_t qw = uint32_t(ld32(q + 4 * w));
+            uint32_t lw = qw & 0x0F0F0F0Fu;
+            uint32_t hw = (qw >> 4) & 0x0F0F0F0Fu;
+            if (has_qh) {
+                const uint32_t hmw = uint32_t(ld32(hm + 4 * w));
+                lw |= ((hmw >> (2 * j)) & 0x01010101u) << 4;
+                hw |= ((hmw >> (2 * j + 1)) & 0x01010101u) << 4;
+            }
+            const int yl = ld32(ylo + 4 * w);
+            const int yh = ld32(yhi + 4 * w);
+            lo = dot4s(int(lw), yl, lo);
+            hi = dot4s(int(hw), yh, hi);
+            slo = dot4s(0x01010101, yl, slo);
+            shi = dot4s(0x01010101, yh, shi);
+        }
+        tot += int(scales[2 * j]) * lo + int(scales[2 * j + 1]) * hi;
+        smin += int(mins[2 * j]) * slo + int(mins[2 * j + 1]) * shi;
+    }
+    *total = tot;
+    *sumi = smin;
+}
+
 __device__ __forceinline__ void q6_block(const uint8_t* b, const int8_t* y8, int* lanes) {
     const uint8_t* ql = b;
     const uint8_t* qh = b + 128;
     const uint8_t* sc = b + 192;
-    int a[256];
-    for (int n = 0; n < 2; ++n) {
-        for (int l = 0; l < 32; ++l) {
-            const uint8_t q0 = ql[n * 64 + l];
-            const uint8_t q1 = ql[n * 64 + 32 + l];
-            const uint8_t h = qh[n * 32 + l];
-            a[n * 128 + l] = ((q0 & 0xF) | ((h & 3) << 4)) - 32;
-            a[n * 128 + 32 + l] = ((q1 & 0xF) | (((h >> 2) & 3) << 4)) - 32;
-            a[n * 128 + 64 + l] = ((q0 >> 4) | (((h >> 4) & 3) << 4)) - 32;
-            a[n * 128 + 96 + l] = ((q1 >> 4) | (((h >> 6) & 3) << 4)) - 32;
-        }
-    }
+    #pragma unroll
     for (int l = 0; l < 8; ++l) {
         lanes[l] = 0;
     }
+    // group j covers elements j*16 .. j*16+15; element e sits in half n = e/128, quarter quad = (e%128)/32, column
+    // l32 = e%32 of the 6-bit layout. Integer sums, so the grouping by lane `l % 8` is the only order that matters.
     for (int j = 0; j < 16; ++j) {
         int scale = int(sc[j]);
         if ((scale & 0x80) != 0) {
             scale -= 256;
         }
+        const int n = j >> 3;
+        const int quad = (j >> 1) & 3;
+        const int l0 = (j & 1) * 16;
+        #pragma unroll
         for (int l = 0; l < 16; ++l) {
-            lanes[l % 8] += scale * int(y8[j * 16 + l]) * a[j * 16 + l];
+            const int l32 = l0 + l;
+            const uint8_t q = ql[n * 64 + ((quad & 1) != 0 ? 32 : 0) + l32];
+            const int low = quad < 2 ? (q & 0xF) : (q >> 4);
+            const int hi2 = (qh[n * 32 + l32] >> (2 * quad)) & 3;
+            const int a = (low | (hi2 << 4)) - 32;
+            lanes[l % 8] += scale * int(y8[j * 16 + l]) * a;
         }
     }
 }
@@ -1564,7 +1617,7 @@ __device__ __forceinline__ void q8k_block_contrib(int ty, const uint8_t* blk, fl
     } else {
         int total;
         int sumi;
-        k_block(blk, y8, ty == 13, &total, &sumi);
+        k_block_fast(blk, y8, ty == 13, &total, &sumi);
         const float dd = f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
         const float dmin = f16_to_f32(uint16_t(blk[2]) | (uint16_t(blk[3]) << 8));
         c[0] = fmul(fmul(dd, xd_b), float(total));
