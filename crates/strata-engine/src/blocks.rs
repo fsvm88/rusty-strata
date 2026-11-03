@@ -3,11 +3,13 @@
 //! the models keep their own projections, their tracer calls and their residual handling, and only the shared
 //! arithmetic lives here. The operation order is unchanged from the original inline code: results are bit-identical.
 
-use crate::attention::{AttnShape, KvCache, attend};
+use crate::attention::{AttnShape, KvCache, attend, attend_ungated};
 use crate::deltanet::{conv_step, delta_step};
 use crate::linear::Matrix;
 use crate::ops::{rms_norm_weighted, sigmoid, silu, softplus};
-use crate::rope::{RopeScaling, Sections, rope_text_with_scaling};
+use crate::rope::{
+    RopeScaling, Sections, rope_text_interleaved_scaling, rope_text_scaling, rope_text_with_scaling,
+};
 
 /// The activation that gates the gated delta net output per value channel. This is the one difference between the
 /// two delta nets: `qwen35moe` uses SiLU, `qwen4exp` a sigmoid.
@@ -182,6 +184,114 @@ pub(crate) fn gated_head_norm(
     }
 }
 
+/// The stages of the per-token delta-net arm that a model may trace, with the names `qwen35moe` has always traced them
+/// under (the layer suffix is the caller's). The last four are trace-only values: `qwen35moe` traces them, `qwen4exp`
+/// does not, so its callback ignores them (S17-R002).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinearStage {
+    /// The mixed query/key/value projection.
+    QkvMixed,
+    /// The output gate projection.
+    Z,
+    /// The raw alpha projection.
+    Alpha,
+    /// The sigmoid of beta.
+    BetaSigmoid,
+    /// Trace only: `softplus(alpha + dt_bias)` (the stage `delta_gates` folds into the gate).
+    AlphaSoftplus,
+    /// The decay gate `g`.
+    Gate,
+    /// The convolution output after SiLU.
+    ConvOutput,
+    /// Trace only: the query after its L2 norm, before the delta rule.
+    QPredelta,
+    /// Trace only: the key after its L2 norm, before the delta rule.
+    KPredelta,
+    /// Trace only: the value slice of the convolution output.
+    VPredelta,
+    /// The gated per-head norm output.
+    FinalOutput,
+    /// The output projection (the arm's result).
+    LinearOut,
+}
+
+impl LinearStage {
+    /// The tensor name this stage is traced under, before the layer suffix.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::QkvMixed => "linear_attn_qkv_mixed",
+            Self::Z => "z",
+            Self::Alpha => "alpha",
+            Self::BetaSigmoid => "beta_sigmoid",
+            Self::AlphaSoftplus => "a_softplus",
+            Self::Gate => "gate",
+            Self::ConvOutput => "conv_output_silu",
+            Self::QPredelta => "q_conv_predelta",
+            Self::KPredelta => "k_conv_predelta",
+            Self::VPredelta => "v_conv_predelta",
+            Self::FinalOutput => "final_output",
+            Self::LinearOut => "linear_attn_out",
+        }
+    }
+}
+
+/// The per-token gated delta-net arm of one token (S17-R002): the four projections, the gates, the convolution, the
+/// delta rule and the gated per-head norm, then the output projection into `out` (`n_embd` values). `trace` receives
+/// every stage in the order `qwen35moe` has always traced them; the trace-only stages are computed here, as they were
+/// there, and do not feed the arithmetic.
+#[allow(clippy::too_many_arguments)] // the arm: shape, state, weights, input, eps, gate, trace, output
+pub(crate) fn linear_token(
+    sh: &crate::deltanet::LinearShape,
+    ls: &mut crate::deltanet::LinearState,
+    w: &LinearWeights<'_>,
+    x: &[f32],
+    eps: f32,
+    act: OutGate,
+    trace: &mut dyn FnMut(LinearStage, &[f32]),
+    out: &mut [f32],
+) {
+    let mut qkv_v = vec![0f32; sh.conv_dim()];
+    let mut z = vec![0f32; sh.value_dim()];
+    let mut beta_v = vec![0f32; sh.n_v_heads];
+    let mut alpha_v = vec![0f32; sh.n_v_heads];
+    w.qkv.matvec(x, &mut qkv_v);
+    w.gate.matvec(x, &mut z);
+    w.beta.matvec(x, &mut beta_v);
+    w.alpha.matvec(x, &mut alpha_v);
+    trace(LinearStage::QkvMixed, &qkv_v);
+    trace(LinearStage::Z, &z);
+    trace(LinearStage::Alpha, &alpha_v);
+    let (bv, g) = delta_gates(&beta_v, &alpha_v, w.dt_bias, w.a);
+    trace(LinearStage::BetaSigmoid, &bv);
+    let sp: Vec<f32> = (0..sh.n_v_heads)
+        .map(|h| softplus(alpha_v[h] + w.dt_bias[h]))
+        .collect();
+    trace(LinearStage::AlphaSoftplus, &sp);
+    trace(LinearStage::Gate, &g);
+    let mut conv_out = vec![0f32; sh.conv_dim()];
+    conv_step(sh, ls, &qkv_v, w.conv_w, &mut conv_out);
+    trace(LinearStage::ConvOutput, &conv_out);
+    {
+        let kd = sh.key_dim();
+        let mut qn = conv_out[..kd].to_vec();
+        let mut kn = conv_out[kd..2 * kd].to_vec();
+        for h in 0..sh.n_k_heads {
+            crate::ops::l2_norm(&mut qn[h * sh.head_dim..(h + 1) * sh.head_dim], eps);
+            crate::ops::l2_norm(&mut kn[h * sh.head_dim..(h + 1) * sh.head_dim], eps);
+        }
+        trace(LinearStage::QPredelta, &qn);
+        trace(LinearStage::KPredelta, &kn);
+        trace(LinearStage::VPredelta, &conv_out[2 * kd..]);
+    }
+    let mut o = vec![0f32; sh.value_dim()];
+    delta_step(sh, ls, &conv_out, &g, &bv, eps, &mut o);
+    let mut normed = vec![0f32; sh.value_dim()];
+    gated_head_norm(&o, &z, w.norm, eps, sh.head_dim, act, &mut normed);
+    trace(LinearStage::FinalOutput, &normed);
+    w.out.matvec(&normed, out);
+    trace(LinearStage::LinearOut, out);
+}
+
 /// The projections and the norm gains of one gated-attention layer (S17-R002): the query projection yields
 /// `n_head` heads of `2 * head_dim` values (the query, then the output gate).
 pub(crate) struct AttnWeights<'a> {
@@ -236,6 +346,68 @@ pub(crate) fn attn_token(
     };
     let (qv, gate, kv) = qk.apply_with(&qfull, &kraw, pos, sections);
     attend(shape, cache, &qv, &gate, &kv, &vv, select, att);
+}
+
+/// The query/key prep of an ungated attention layer (S17-R002): the rotation pairing, and for `qwen3moe` the per-head
+/// RMS norm that runs before it. `qwen2moe` and `mixtral` have no query/key norm.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum UngatedQk<'a> {
+    /// RoPE only, NEOX pairs (`qwen2moe`, llama.cpp `LLM_ARCH_QWEN2MOE`).
+    Neox,
+    /// RoPE only, NORM pairs (`mixtral`, llama.cpp `LLAMA_ROPE_TYPE_NORM`).
+    Norm,
+    /// Per-head RMS norm, then NEOX pairs (`qwen3moe`, llama.cpp `LLM_ARCH_QWEN3MOE`).
+    NormNeox {
+        /// `attn_q_norm.weight`.
+        q_norm: &'a [f32],
+        /// `attn_k_norm.weight`.
+        k_norm: &'a [f32],
+        /// The RMS epsilon.
+        eps: f32,
+    },
+}
+
+/// The ungated-attention arm of one token (S17-R002; `qwen3moe`, `qwen2moe`, `mixtral`): normalises and rotates the
+/// raw query and key projections under `qk` at the text position (every pair, no extra track), passes them to `trace`
+/// (the models that trace their query and key pass a closure; the others pass a no-op), appends the key and value to
+/// `cache`, and writes `n_head * head_dim` values to `att` through [`attend_ungated`]. The projections stay with the
+/// caller, as in [`attn_token`]; the output projection follows.
+#[allow(clippy::too_many_arguments)] // the arm: shape, cache, prep, rope, position, the three projections, trace, output
+pub(crate) fn attn_ungated_token(
+    shape: &AttnShape,
+    cache: &mut KvCache,
+    qk: UngatedQk<'_>,
+    rope: &RopeScaling,
+    pos: u32,
+    (qraw, kraw, vraw): (&[f32], &[f32], &[f32]),
+    trace: impl FnOnce(&[f32], &[f32]),
+    att: &mut [f32],
+) {
+    let hd = shape.head_dim;
+    let (q, k) = match qk {
+        UngatedQk::Neox => {
+            let (mut q, mut k) = (qraw.to_vec(), kraw.to_vec());
+            rope_text_scaling(&mut q, hd, hd, pos, rope);
+            rope_text_scaling(&mut k, hd, hd, pos, rope);
+            (q, k)
+        }
+        UngatedQk::Norm => {
+            let (mut q, mut k) = (qraw.to_vec(), kraw.to_vec());
+            rope_text_interleaved_scaling(&mut q, hd, hd, pos, rope);
+            rope_text_interleaved_scaling(&mut k, hd, hd, pos, rope);
+            (q, k)
+        }
+        UngatedQk::NormNeox {
+            q_norm,
+            k_norm,
+            eps,
+        } => (
+            norm_rope_heads(qraw, q_norm, eps, hd, hd, pos, rope, None),
+            norm_rope_heads(kraw, k_norm, eps, hd, hd, pos, rope, None),
+        ),
+    };
+    trace(&q, &k);
+    attend_ungated(shape, cache, &q, &k, vraw, None, att);
 }
 
 /// [`attn_token`] for a chunk of `t` rows of `x`: the projections run once for the whole chunk (each weight row is

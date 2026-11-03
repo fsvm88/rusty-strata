@@ -11,8 +11,8 @@ use std::ops::Range;
 
 use strata_gguf::{GgufSet, Value};
 
-use crate::attention::{AttnShape, KvCache, KvFormat, attend_ungated};
-use crate::blocks::norm_rope_heads;
+use crate::attention::{AttnShape, KvCache, KvFormat};
+use crate::blocks::{UngatedQk, attn_ungated_token};
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, SeqState, ensure_finite, experts, f32_tensor, key_f, key_u, matrix,
@@ -345,22 +345,24 @@ impl<'a> Qwen3Moe<'a> {
         (qraw, kraw, vraw): (&[f32], &[f32], &[f32]),
         att: &mut [f32],
     ) {
+        // QK-norm, then NEOX rope (llama.cpp `LLM_ARCH_QWEN3MOE`), in the shared arm (S17-R002)
         let hp = &self.hp;
-        let (hd, rope) = (hp.head_dim, self.rope_scaling);
-        // NEOX rope (llama.cpp `LLM_ARCH_QWEN3MOE`): no imrope sections, so every pair is at the text position.
-        let q = norm_rope_heads(qraw, &layer.q_norm, hp.eps, hd, hd, pos, &rope, None);
-        let k = norm_rope_heads(kraw, &layer.k_norm, hp.eps, hd, hd, pos, &rope, None);
-        attend_ungated(
+        attn_ungated_token(
             &AttnShape {
                 n_head: hp.n_head,
                 n_kv_head: hp.n_head_kv,
-                head_dim: hd,
+                head_dim: hp.head_dim,
             },
             cache,
-            &q,
-            &k,
-            vraw,
-            None,
+            UngatedQk::NormNeox {
+                q_norm: &layer.q_norm,
+                k_norm: &layer.k_norm,
+                eps: hp.eps,
+            },
+            &self.rope_scaling,
+            pos,
+            (qraw, kraw, vraw),
+            |_, _| {},
             att,
         );
     }

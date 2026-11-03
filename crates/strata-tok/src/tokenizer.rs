@@ -10,7 +10,7 @@ use strata_gguf::{GgufSet, Value};
 use crate::alphabet::{byte_to_char, char_to_byte};
 use crate::error::{Result, TokError};
 use crate::pretok::{self, Variant};
-use crate::{registry, spm};
+use crate::{registry, split, spm, stdsort};
 
 const NONE: u32 = u32::MAX;
 const TYPE_NORMAL: i32 = 1;
@@ -98,7 +98,12 @@ impl Tokenizer {
     ) -> Result<Self> {
         let spec = registry::lookup(pre).ok_or_else(|| TokError::UnknownPre(pre.to_owned()))?;
         let types = padded_types(&tokens, token_types, false)?;
-        let vocab = build_vocab(&tokens, types, &[TYPE_CONTROL, TYPE_USER_DEFINED])?;
+        // UNKNOWN literals join the special cache as in llama.cpp, for every vocabulary type (S02-R007, S02-O9)
+        let vocab = build_vocab(
+            &tokens,
+            types,
+            &[TYPE_UNKNOWN, TYPE_CONTROL, TYPE_USER_DEFINED],
+        )?;
         let mut byte_ids = [NONE; 256];
         for b in 0..=255u8 {
             let mut buf = [0u8; 4];
@@ -489,30 +494,14 @@ impl Tokenizer {
             self.encode_plain(b, text, &mut out)?;
             return Ok(out);
         }
-        let mut first = [false; 256];
-        for (l, _) in lits {
-            first[usize::from(l.as_bytes()[0])] = true;
-        }
-        let bytes = text.as_bytes();
-        let (mut done, mut i) = (0usize, 0usize);
-        while i < bytes.len() {
-            if first[usize::from(bytes[i])]
-                && let Some((lit, id)) = lits
-                    .iter()
-                    .find(|(l, _)| bytes[i..].starts_with(l.as_bytes()))
-            {
-                let end = i + lit.len();
-                if !plain.iter().any(|&(a, e)| a <= i && i < e) {
-                    self.encode_plain(b, &text[done..i], &mut out)?;
-                    out.push(*id);
-                    done = end;
-                }
-                i = end; // a skipped match is still consumed, as a regex scan would
-                continue;
+        // llama.cpp's split, the same for every type (S02-O9): the literals in cache order, each claiming its occurrences
+        // in the raw fragments left by the ones before it; each raw fragment is pre-tokenised on its own
+        for f in split::partition(text, lits, plain) {
+            match f {
+                split::Frag::Raw(s, e) => self.encode_plain(b, &text[s..e], &mut out)?,
+                split::Frag::Tok(id) => out.push(id),
             }
-            i += 1;
         }
-        self.encode_plain(b, &text[done..], &mut out)?;
         Ok(out)
     }
 
@@ -714,19 +703,26 @@ fn build_vocab(tokens: &[String], types: Vec<i32>, specials: &[i32]) -> Result<V
         }
     }
     offsets.push(text.len() as u32);
-    let (mut always, mut all_special) = (Vec::new(), Vec::new());
-    for (i, &ty) in types.iter().enumerate() {
-        if specials.contains(&ty) {
-            let lit: Box<str> = tokens[i].as_str().into();
-            all_special.push((lit.clone(), i as u32));
-            if ty == TYPE_USER_DEFINED {
-                always.push((lit, i as u32));
-            }
+    // llama.cpp's special cache (S02-O9): every special id in id order, sorted by text length, longest first, with the
+    // same unstable sort (`stdsort`), so equal-length literals end up in llama.cpp's order. Empty texts are in the sort
+    // input (as in llama.cpp) and are dropped after it.
+    let mut cache: Vec<u32> = (0..tokens.len() as u32)
+        .filter(|&i| specials.contains(&types[i as usize]))
+        .collect();
+    stdsort::sort(&mut cache, |&a, &b| {
+        tokens[a as usize].len() > tokens[b as usize].len()
+    });
+    let mut all_special: Vec<(Box<str>, u32)> = Vec::with_capacity(cache.len());
+    let mut always: Vec<(Box<str>, u32)> = Vec::new();
+    for &i in &cache {
+        let lit: Box<str> = tokens[i as usize].as_str().into();
+        if lit.is_empty() {
+            continue;
         }
-    }
-    for v in [&mut always, &mut all_special] {
-        v.retain(|(l, _)| !l.is_empty());
-        v.sort_by_key(|(l, _)| Reverse(l.len()));
+        if types[i as usize] == TYPE_USER_DEFINED {
+            always.push((lit.clone(), i));
+        }
+        all_special.push((lit, i));
     }
     Ok(Vocab {
         text,
