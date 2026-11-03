@@ -2,12 +2,13 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 use crate::engine::{LoadInfo, Phase, Prefill, StepStats};
+use crate::request_log::{Record as RequestRecord, RequestLog};
 
 /// vLLM's histogram buckets (seconds).
 pub const BUCKETS: [f64; 22] = [
@@ -399,6 +400,32 @@ struct Inner {
     prefill: Option<Arc<Prefill>>,
     /// The S23 families.
     strata: Strata,
+    /// What the running request has reported for its record (spec S23-R020); reset by `begin`.
+    req: ReqAcc,
+}
+
+/// What a request has reported so far for its record (spec S23-R020). Each field is set by one call per request
+/// (`extras`, `drafts`) or summed over the generation rounds (`steps`), as the totals count them.
+#[derive(Default)]
+struct ReqAcc {
+    path: String,
+    cached: usize,
+    tool_calls: usize,
+    proposed: usize,
+    accepted: usize,
+    steps: StepStats,
+}
+
+/// Seconds rounded to microseconds, as the records write them.
+fn secs(v: f64) -> f64 {
+    (v * 1e6).round() / 1e6
+}
+
+/// Epoch milliseconds (UTC), the `ts` of a record.
+fn epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// One decimal, as the JSON reports rates.
@@ -822,6 +849,8 @@ pub struct Metrics {
     created: Instant,
     model: String,
     max_context: usize,
+    /// The per-request records file (spec S23-R019); set once, only with `[metrics] file`.
+    request_log: OnceLock<RequestLog>,
 }
 
 impl Metrics {
@@ -836,7 +865,14 @@ impl Metrics {
             created: Instant::now(),
             model: model.to_owned(),
             max_context,
+            request_log: OnceLock::new(),
         }
+    }
+
+    /// Starts writing a record per finished request to `log` (spec S23-R019); the router calls this from
+    /// `[metrics] file`. A second call keeps the first writer.
+    pub fn enable_request_log(&self, log: RequestLog) {
+        let _ = self.request_log.set(log);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -866,6 +902,10 @@ impl Metrics {
         i.first_token = None;
         i.prefill = None;
         i.strata.reused_now = 0;
+        i.req = ReqAcc {
+            path: path.to_owned(),
+            ..ReqAcc::default()
+        };
         i.next_id += 1;
         let id = i.next_id;
         i.ring.push_front(Record {
@@ -920,6 +960,8 @@ impl Metrics {
     /// Draft counts of request `id` (MTP drafter, S06-R016); call before [`Metrics::end`] for that request.
     pub fn drafts(&self, id: u64, proposed: usize, accepted: usize) {
         let mut i = self.lock();
+        i.req.proposed = proposed;
+        i.req.accepted = accepted;
         i.totals.draft_tokens += proposed as u64;
         i.totals.accepted_tokens += accepted as u64;
         if proposed > 0 {
@@ -931,6 +973,8 @@ impl Metrics {
     /// Cache, tool-call and forcing counts of request `id` (spec S15-R023, S15-R024); call before [`Metrics::end`].
     pub fn extras(&self, id: u64, e: Extras) {
         let mut i = self.lock();
+        i.req.cached = e.reused;
+        i.req.tool_calls = e.tool_calls;
         i.strata.reused_prefix += e.reused as u64;
         i.strata.reused_now = e.reused;
         let t = &mut i.totals;
@@ -1250,6 +1294,49 @@ impl Metrics {
                 decode_tok_s,
             };
         }
+        // the per-request record (spec S23-R019..R020), built here and handed to the writer after the lock is released
+        let record = self.request_log.get().map(|_| {
+            let r = &i.req;
+            let has_token = i.first_token.is_some();
+            let computed = i.prompt_tokens.saturating_sub(r.cached);
+            RequestRecord {
+                ts: epoch_ms(),
+                request_id: id,
+                api: api_of(&r.path),
+                path: r.path.clone(),
+                model: self.model.clone(),
+                device: i.strata.load.as_ref().map(|l| l.device),
+                layers_on_device: r.steps.layers_on_device,
+                prompt_tokens: i.prompt_tokens,
+                completion_tokens,
+                cached_tokens: r.cached,
+                queue_seconds: secs(queued),
+                prefill_seconds: has_token.then(|| secs(ttft)),
+                decode_seconds: has_token.then(|| secs(decode)),
+                total_seconds: secs(queued + wall),
+                ttft_seconds: has_token.then(|| secs(queued + ttft)),
+                prefill_tok_s: (has_token && computed > 0 && ttft > 0.0)
+                    .then(|| round1(computed as f64 / ttft)),
+                decode_tok_s,
+                draft_proposed: r.proposed,
+                draft_accepted: r.accepted,
+                tool_calls: r.tool_calls,
+                finish_reason: finish.to_owned(),
+                outcome: match outcome {
+                    Outcome::Completed => "ok",
+                    Outcome::Disconnected => "cancelled",
+                    Outcome::Error => "error",
+                },
+                step_seconds: Phase::ALL
+                    .iter()
+                    .filter_map(|p| r.steps.phase(*p).map(|v| (p.name(), secs(v))))
+                    .collect(),
+            }
+        });
+        drop(i);
+        if let (Some(log), Some(rec)) = (self.request_log.get(), record) {
+            log.submit(rec);
+        }
     }
 
     /// The request that is about to run waited `seconds` for the FIFO (S23-R011).
@@ -1263,6 +1350,7 @@ impl Metrics {
     /// field stays absent from the output.
     pub fn steps(&self, s: &StepStats) {
         let mut i = self.lock();
+        i.req.steps.merge(s);
         let m = &mut i.strata;
         for (slot, v) in m.phase.iter_mut().zip(s.phase_seconds) {
             if let Some(v) = v {

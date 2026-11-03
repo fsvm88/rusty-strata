@@ -375,6 +375,18 @@ pub struct LogCfg {
     pub file: Option<String>,
 }
 
+/// `[metrics]` (spec S23-R019..R024): the per-request performance records, one JSON line per finished request.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsCfg {
+    /// Records file (JSON lines, usually `metrics.jsonl`); unset or empty = no records (the default).
+    pub file: Option<String>,
+    /// Rotate the file once it would exceed this many MiB; unset = 100. At least 1.
+    pub max_size_mib: Option<u64>,
+    /// Rotated copies kept (`metrics.jsonl.1` up to `.keep`); unset = 5, 0 keeps none.
+    pub keep: Option<u64>,
+}
+
 /// The whole configuration.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -409,6 +421,9 @@ pub struct Config {
     /// `[log]` (spec S23-R001).
     #[serde(default)]
     pub log: LogCfg,
+    /// `[metrics]` (spec S23-R019).
+    #[serde(default)]
+    pub metrics: MetricsCfg,
 }
 
 impl Config {

@@ -2027,6 +2027,7 @@ fn serve(
         server_cfg.tool_call_recovery = c.server.tool_call_recovery;
         server_cfg.codex_thread_titles = c.server.codex_thread_titles;
         server_cfg.api_monitor = c.server.api_monitor;
+        server_cfg.request_log = strata_server::request_log::RequestLogConfig::from_config(c);
         server_cfg.idle_unload = c
             .lifecycle
             .idle_unload_s

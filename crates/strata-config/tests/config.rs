@@ -1045,3 +1045,32 @@ fn log_keys_are_validated() {
     assert!(Config::from_toml("[log]\nfile = \"\"\n").is_ok());
     assert!(Config::from_toml("[log]\nbogus = 1\n").is_err());
 }
+
+// covers S23-R019
+#[test]
+fn metrics_section_parses_defaults_to_unset_and_is_validated() {
+    let c = Config::from_toml(
+        "[metrics]\nfile = \"/var/log/strata/metrics.jsonl\"\nmax_size_mib = 10\nkeep = 0\n",
+    )
+    .unwrap();
+    assert_eq!(
+        c.metrics.file.as_deref(),
+        Some("/var/log/strata/metrics.jsonl")
+    );
+    assert_eq!(c.metrics.max_size_mib, Some(10));
+    assert_eq!(c.metrics.keep, Some(0));
+    let d = Config::from_toml("").unwrap();
+    assert!(
+        d.metrics.file.is_none() && d.metrics.max_size_mib.is_none() && d.metrics.keep.is_none()
+    );
+    assert!(Config::from_toml("[metrics]\nfile = \"\"\n").is_ok());
+    for (text, key) in [
+        ("[metrics]\nmax_size_mib = 0\n", "metrics.max_size_mib"),
+        ("[metrics]\nkeep = -1\n", "metrics.keep"),
+        ("[metrics]\nfile = true\n", "metrics.file"),
+    ] {
+        let err = Config::from_toml(text).unwrap_err().to_string();
+        assert!(err.contains(key), "{text}: {err}");
+    }
+    assert!(Config::from_toml("[metrics]\nbogus = 1\n").is_err());
+}

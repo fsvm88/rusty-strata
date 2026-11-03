@@ -18,6 +18,7 @@ pub mod openai;
 pub mod prompt;
 pub mod prompt_cache;
 pub mod reply;
+pub mod request_log;
 pub mod responses;
 pub mod security;
 pub mod slots;
@@ -83,6 +84,8 @@ pub struct ServerConfig {
     pub slot_save_path: Option<std::path::PathBuf>,
     /// Serve the API monitor page at `/api-monitor` (spec S21-R005; the records it shows exist anyway, S15-R007).
     pub api_monitor: bool,
+    /// The per-request records file (spec S23-R019); `None` = no records (the default).
+    pub request_log: Option<request_log::RequestLogConfig>,
     /// The config file the `/config` endpoints edit (none: they answer 404).
     pub config_file: Option<Arc<std::sync::Mutex<strata_config::ConfigFile>>>,
     /// Report CPU, memory and GPU readings in `/metrics`, reading files under this root (`/` on a real machine;
@@ -178,6 +181,13 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
     // the monitor ring and its request capture exist only with `server.api_monitor` (spec S15-R007, S21-R005)
     if config.api_monitor {
         metrics.enable_monitor(metrics::MONITOR_BUDGET);
+    }
+    // the records file exists only with `[metrics] file`; a bad path warns and the server runs without it (S23-R023)
+    if let Some(cfg) = &config.request_log {
+        match request_log::RequestLog::start(cfg) {
+            Ok(log) => metrics.enable_request_log(log),
+            Err(e) => tracing::warn!(target: "strata::request", "{e}"),
+        }
     }
     let state = Arc::new(AppState {
         metrics,
@@ -925,6 +935,7 @@ fn spawn_generation(
                         ..Default::default()
                     },
                 );
+                metrics.set_load_info(engine.load_info());
                 metrics.end(mid, "error", 0, metrics::Outcome::Error);
                 metrics.monitor_http(monitor, 503, &ApiError::server(m.clone()).body());
                 metrics.monitor_finish(monitor, "error");
@@ -993,6 +1004,7 @@ fn spawn_generation(
                             forced,
                         },
                     );
+                    metrics.set_load_info(engine.load_info());
                     metrics.end(mid, finish, stats.completion_tokens, outcome);
                     metrics.monitor_usage(
                         monitor,
@@ -1028,6 +1040,7 @@ fn spawn_generation(
                             ..Default::default()
                         },
                     );
+                    metrics.set_load_info(engine.load_info());
                     metrics.end(mid, "error", 0, metrics::Outcome::Error);
                     metrics.monitor_http(monitor, 503, &ApiError::server(e.to_string()).body());
                     metrics.monitor_finish(monitor, "error");
@@ -1974,6 +1987,7 @@ async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
     } else {
         metrics::Outcome::Completed
     };
+    metrics.set_load_info(engine.load_info());
     metrics.end(mid, finish, total_completion, outcome);
     metrics.monitor_usage(monitor, last_prompt, total_completion, last_cached);
     metrics.monitor_finish(monitor, outcome.as_str());
