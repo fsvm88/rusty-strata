@@ -1543,6 +1543,7 @@ __device__ __forceinline__ void q3_block(const uint8_t* b, const int8_t* y8, int
     const uint8_t* qs = b + 32;
     uint8_t scales[16];
     unpack_q3_k_scales(b + 96, scales);
+    #pragma unroll
     for (int l = 0; l < 8; ++l) {
         lanes[l] = 0;
     }
@@ -1553,6 +1554,7 @@ __device__ __forceinline__ void q3_block(const uint8_t* b, const int8_t* y8, int
             for (int half = 0; half < 2; ++half) {
                 const int sc = int(scales[8 * k + 2 * j + half]) - 32;
                 const int8_t* y = y8 + k * 128 + j * 32 + half * 16;
+                #pragma unroll
                 for (int l = 0; l < 16; ++l) {
                     const uint8_t h = hm[half * 16 + l];
                     const int level = int((qs[k * 32 + half * 16 + l] >> shift) & 3) - ((h & m) != 0 ? 0 : 4);
@@ -1902,13 +1904,15 @@ __device__ __forceinline__ void q8k_block_contrib(int ty, const uint8_t* blk, fl
             c[l] = fmul(dall, float(lanes[l]));
         }
     } else if (ty == 10) {
+        // Q2_K with packed dot products: the 2-bit fields of 4 weights per word against 4 activations per word
         const uint8_t* scales = blk;
         const uint8_t* q = blk + 16;
         int summs = 0;
         for (int j = 0; j < 16; ++j) {
             int bs = 0;
-            for (int k = 0; k < 16; ++k) {
-                bs += int(y8[j * 16 + k]);
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                bs = dot4s(0x01010101, ld32(y8 + j * 16 + 4 * w), bs);
             }
             summs += bs * int(scales[j] >> 4);
         }
@@ -1919,9 +1923,10 @@ __device__ __forceinline__ void q8k_block_contrib(int ty, const uint8_t* blk, fl
             const int8_t* yy = y8 + g * 32;
             int lo = 0;
             int hi = 0;
-            for (int k = 0; k < 16; ++k) {
-                lo += int(yy[k]) * int((qq[k] >> shift) & 3);
-                hi += int(yy[16 + k]) * int((qq[16 + k] >> shift) & 3);
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                lo = dot4s(int((uint32_t(ld32(qq + 4 * w)) >> shift) & 0x03030303u), ld32(yy + 4 * w), lo);
+                hi = dot4s(int((uint32_t(ld32(qq + 16 + 4 * w)) >> shift) & 0x03030303u), ld32(yy + 16 + 4 * w), hi);
             }
             isum += int(scales[2 * g] & 0xF) * lo + int(scales[2 * g + 1] & 0xF) * hi;
         }

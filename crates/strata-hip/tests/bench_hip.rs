@@ -191,3 +191,96 @@ fn the_kv_window_saves_video_memory_and_costs_decode_time() {
         );
     }
 }
+
+/// Median and range of repeated timings.
+fn stats(mut v: Vec<f64>) -> String {
+    v.sort_by(|a, b| a.total_cmp(b));
+    format!(
+        "median {:.1} (min {:.1}, max {:.1}) over {} runs",
+        v[v.len() / 2],
+        v[0],
+        v[v.len() - 1],
+        v.len()
+    )
+}
+
+/// Five repetitions of prompt and decode timing on one loaded model per configuration, with the machine's load average
+/// printed first (hand-run). Prompt = 48 tokens through `prefill`, decode = 16 greedy tokens after it.
+#[test]
+#[ignore = "real 17 GB file + HIP device; hand-run"]
+fn the_real_qwen3_file_repeated_timing() {
+    let Some(path) = std::env::var_os("STRATA_REAL_QWEN3MOE") else {
+        eprintln!("SKIP: STRATA_REAL_QWEN3MOE is not set");
+        return;
+    };
+    eprintln!(
+        "load average: {}",
+        std::fs::read_to_string("/proc/loadavg")
+            .unwrap_or_default()
+            .trim()
+    );
+    let set = GgufSet::open(std::path::Path::new(&path)).expect("open");
+    let prompt: Vec<u32> = (0..48u32).map(|i| 100 + (i * 37) % 5000).collect();
+    let reps = 5usize;
+    // the CPU engine
+    let cpu = Qwen3Moe::load(&set).expect("cpu");
+    let (mut cp, mut cd) = (Vec::new(), Vec::new());
+    for _ in 0..reps {
+        let mut st = cpu.new_state();
+        let t = Instant::now();
+        let mut last = Vec::new();
+        for &tok in &prompt {
+            last = cpu.forward(&mut st, tok).expect("cpu");
+        }
+        cp.push(t.elapsed().as_secs_f64() * 1000.0 / prompt.len() as f64);
+        let t = Instant::now();
+        for _ in 0..16 {
+            last = cpu.forward(&mut st, argmax(&last)).expect("cpu");
+        }
+        cd.push(t.elapsed().as_secs_f64() * 1000.0 / 16.0);
+    }
+    eprintln!(
+        "CPU engine      prompt ms/token {}; decode ms/token {}",
+        stats(cp),
+        stats(cd)
+    );
+    let configs: [(&str, Option<u64>, u64); 3] = [
+        ("13/48 layers (5500 MiB)", None, 5500),
+        ("35/48 layers (13000 MiB)", None, 13000),
+        ("48/48, 8192 MiB experts", Some(8192), 0),
+    ];
+    for (name, offload, budget) in configs {
+        let hip = Hip::open().expect("HIP");
+        let mut m = match offload {
+            Some(mib) => HipQwen3Moe::load_offload(hip, &set, 256, mib << 20).expect("offload"),
+            None => {
+                let split = plan_split(&set, 256, budget << 20).expect("split");
+                HipQwen3Moe::load_split(hip, &set, 256, split).expect("hip")
+            }
+        };
+        let (mut pp, mut dd) = (Vec::new(), Vec::new());
+        for _ in 0..reps {
+            m.reset();
+            let t = Instant::now();
+            m.prefill(&prompt[..prompt.len() - 1]).expect("prefill");
+            let mut last = m.forward(prompt[prompt.len() - 1]).expect("last");
+            pp.push(t.elapsed().as_secs_f64() * 1000.0 / prompt.len() as f64);
+            let t = Instant::now();
+            for _ in 0..16 {
+                last = m.forward(argmax(&last)).expect("forward");
+            }
+            dd.push(t.elapsed().as_secs_f64() * 1000.0 / 16.0);
+        }
+        eprintln!(
+            "HIP {name:26} prompt ms/token {}; decode ms/token {}",
+            stats(pp),
+            stats(dd)
+        );
+    }
+    eprintln!(
+        "load average after: {}",
+        std::fs::read_to_string("/proc/loadavg")
+            .unwrap_or_default()
+            .trim()
+    );
+}

@@ -705,3 +705,45 @@ fn a_scaled_rope_and_a_quantised_kv_give_the_cpu_engines_text() {
         assert!(!got.is_empty());
     }
 }
+
+// covers S19-R116
+#[test]
+#[ignore = "real 68 GB pack + HIP device; hand-run"]
+fn the_real_swift_pack_drafts_with_its_own_mtp_head_on_hip() {
+    let Some(path) = std::env::var_os("STRATA_REAL_QWEN4") else {
+        eprintln!("SKIP: STRATA_REAL_QWEN4 is not set");
+        return;
+    };
+    let path = std::path::PathBuf::from(path);
+    let set = strata_gguf::GgufSet::open(&path).expect("open");
+    let mtp = std::env::var_os("STRATA_REAL_MTP").map(std::path::PathBuf::from);
+    eprintln!(
+        "draft head embedded in the pack: {}; separate head file: {mtp:?}",
+        strata_engine::mtp::draft_head_report(&set, None).embedded
+    );
+    drop(set);
+    let budget: u64 = std::env::var("STRATA_HIP_BUDGET_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(13000);
+    let mk = |spec_draft| {
+        HipEngine::open_with_budget(&path, "swift", 256, 0, Some(budget << 20))
+            .expect("engine")
+            .with_options(HipOptions {
+                spec_draft,
+                mtp_path: mtp.clone(),
+                ..HipOptions::default()
+            })
+    };
+    let prompt: Vec<u32> = (0..24u32).map(|i| 200 + (i * 41) % 3000).collect();
+    let req = request(prompt, 12);
+    let (plain, _) = gen_stats(&mk(0), &req);
+    let (drafted, st) = gen_stats(&mk(3), &req);
+    eprintln!(
+        "MTP on the real pack: proposed {}, accepted {}; text equal: {}",
+        st.draft_proposed,
+        st.draft_accepted,
+        plain == drafted
+    );
+    assert_eq!(plain, drafted, "MTP drafts must not change the text");
+}

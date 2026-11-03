@@ -336,11 +336,10 @@ fn rope_scaling_on_the_recurrent_models_matches_the_cpu_engine() {
         "qwen4exp worst relative: unscaled {:e}, yarn {:e}",
         gaps[0], gaps[1]
     );
-    assert!(
-        gaps[1] < 1e-3 && gaps[1] < gaps[0] * 4.0 + 1e-5,
-        "qwen4exp yarn {:e} vs unscaled {:e}",
-        gaps[1],
-        gaps[0]
+    assert_eq!(
+        gaps,
+        [0.0, 0.0],
+        "qwen4exp is bit-identical to the CPU engine, unscaled and under YaRN"
     );
     let _ = std::fs::remove_file(&p);
 }
