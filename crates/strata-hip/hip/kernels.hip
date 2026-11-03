@@ -1683,6 +1683,14 @@ int strata_hip_malloc(void** p, size_t bytes) {
 
 int strata_hip_free(void* p) { return int(hipFree(p)); }
 
+// Pinned host memory the device can read directly (zero copy): `*p` is a pointer valid on the host and, on this unified
+// address space, on the device. Used for expert weights that do not fit the card.
+int strata_hip_host_alloc(void** p, size_t bytes) {
+    return int(hipHostMalloc(p, bytes == 0 ? 1 : bytes, hipHostMallocMapped));
+}
+
+int strata_hip_host_free(void* p) { return int(hipHostFree(p)); }
+
 int strata_hip_memcpy_h2d(void* dst, const void* src, size_t bytes, void* stream) {
     return int(hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, reinterpret_cast<hipStream_t>(stream)));
 }

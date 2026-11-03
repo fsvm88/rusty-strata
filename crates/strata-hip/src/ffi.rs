@@ -27,6 +27,8 @@ unsafe extern "C" {
     pub(crate) fn strata_hip_stream_destroy(stream: HipStream) -> c_int;
     pub(crate) fn strata_hip_stream_sync(stream: HipStream) -> c_int;
     pub(crate) fn strata_hip_malloc(p: *mut *mut c_void, bytes: usize) -> c_int;
+    pub(crate) fn strata_hip_host_alloc(p: *mut *mut c_void, bytes: usize) -> c_int;
+    pub(crate) fn strata_hip_host_free(p: *mut c_void) -> c_int;
     pub(crate) fn strata_hip_free(p: *mut c_void) -> c_int;
     pub(crate) fn strata_hip_memcpy_h2d(
         dst: *mut c_void,

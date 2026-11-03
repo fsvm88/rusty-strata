@@ -296,6 +296,7 @@ impl Loaded {
         context: usize,
         reserve_bytes: u64,
         cap_bytes: Option<u64>,
+        expert_vram: Option<u64>,
     ) -> Result<Self, HipLoadError> {
         let set = Box::new(
             GgufSet::open(path)
@@ -320,6 +321,12 @@ impl Loaded {
         let mut budget = free.saturating_sub(reserve_bytes);
         if let Some(cap) = cap_bytes {
             budget = budget.min(cap);
+        }
+        if let Some(experts) = expert_vram {
+            // expert offload: every layer goes to the device, with at most `experts` bytes of routed experts in video
+            // memory and the rest in pinned host memory
+            hip.set_expert_vram_budget(experts);
+            budget = u64::MAX / 4;
         }
         // SAFETY: `set` is heap-allocated and owned by the returned `Loaded`, which drops `model` (the only borrower)
         // before `set`; the 'static lifetime never escapes this struct's methods.
@@ -384,6 +391,7 @@ pub struct HipEngine {
     context: usize,
     reserve_bytes: u64,
     cap_bytes: Option<u64>,
+    expert_vram: Option<u64>,
     stop: Vec<u32>,
     options: HipOptions,
     /// The mapped `--mtp` file, opened on first use and kept for the engine's life.
@@ -446,6 +454,23 @@ impl HipEngine {
         reserve_bytes: u64,
         cap_bytes: Option<u64>,
     ) -> Result<Self, HipLoadError> {
+        Self::open_with_offload(path, name, context, reserve_bytes, cap_bytes, None)
+    }
+
+    /// As [`Self::open_with_budget`]; with `expert_vram` every layer runs on the device with at most that many bytes of
+    /// routed experts in video memory and the rest in pinned host memory, read over the bus by the same kernels (expert
+    /// offload, S08). Without it the largest leading-layer prefix that fits runs on the device and the rest on the CPU.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_with_offload(
+        path: &Path,
+        name: &str,
+        context: usize,
+        reserve_bytes: u64,
+        cap_bytes: Option<u64>,
+        expert_vram: Option<u64>,
+    ) -> Result<Self, HipLoadError> {
         let set = GgufSet::open(path)
             .map_err(|e| HipLoadError::Failed(format!("{}: {e}", path.display())))?;
         set.check_complete()
@@ -456,7 +481,13 @@ impl HipEngine {
         let special = SpecialTokens::from_gguf(&set, &tok)
             .map_err(|e| HipLoadError::Failed(e.to_string()))?;
         drop(set);
-        let loaded = Arc::new(Loaded::open(path, context, reserve_bytes, cap_bytes)?);
+        let loaded = Arc::new(Loaded::open(
+            path,
+            context,
+            reserve_bytes,
+            cap_bytes,
+            expert_vram,
+        )?);
         Ok(Self {
             tok,
             template,
@@ -467,6 +498,7 @@ impl HipEngine {
             context,
             reserve_bytes,
             cap_bytes,
+            expert_vram,
             stop: special.eog,
             options: HipOptions::default(),
             mtp_set: Mutex::new(None),
@@ -483,13 +515,17 @@ impl HipEngine {
                 let m = &l.seq.lock().expect("model mutex").model;
                 let info = m.hip().info();
                 format!(
-                    "HIP {} ({} MiB free): {} {} of {} layers on the device, context {}",
+                    "HIP {} ({} MiB free): {} {} of {} layers on the device, context {}{}",
                     info.name,
                     info.free_bytes >> 20,
                     m.arch(),
                     m.device_layers(),
                     m.total_layers(),
-                    self.context
+                    self.context,
+                    match m.hip().offloaded_expert_bytes() {
+                        0 => String::new(),
+                        b => format!(", {} MiB of experts in host memory", b >> 20),
+                    }
                 )
             }
             None => "HIP (unloaded)".to_owned(),
@@ -567,8 +603,14 @@ impl Engine for HipEngine {
         if self.is_loaded() {
             return Ok(());
         }
-        let loaded = Loaded::open(&self.file, self.context, self.reserve_bytes, self.cap_bytes)
-            .map_err(|e| EngineError::Failed(e.to_string()))?;
+        let loaded = Loaded::open(
+            &self.file,
+            self.context,
+            self.reserve_bytes,
+            self.cap_bytes,
+            self.expert_vram,
+        )
+        .map_err(|e| EngineError::Failed(e.to_string()))?;
         *self.model.lock().expect("model mutex") = Some(Arc::new(loaded));
         Ok(())
     }

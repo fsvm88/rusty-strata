@@ -107,3 +107,54 @@ fn the_real_qwen3_file_timing_on_hip_and_cpu() {
         cpu_tokens == hip_tokens
     );
 }
+
+// covers S08-R010 (expert offload on HIP)
+#[test]
+#[ignore = "real 17 GB file + HIP device; hand-run"]
+fn the_real_qwen3_file_with_offloaded_experts() {
+    let Some(path) = std::env::var_os("STRATA_REAL_QWEN3MOE") else {
+        eprintln!("SKIP: STRATA_REAL_QWEN3MOE is not set");
+        return;
+    };
+    let expert_mib: u64 = std::env::var("STRATA_HIP_EXPERT_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2048);
+    let set = GgufSet::open(std::path::Path::new(&path)).expect("open");
+    let prompt: Vec<u32> = (0..48u32).map(|i| 100 + (i * 37) % 5000).collect();
+    let cpu = Qwen3Moe::load(&set).expect("cpu");
+    let mut st = cpu.new_state();
+    let mut want = Vec::new();
+    for &tok in &prompt {
+        want = cpu.forward(&mut st, tok).expect("cpu forward");
+    }
+    let hip = Hip::open().expect("HIP");
+    let t = Instant::now();
+    let mut model = HipQwen3Moe::load_offload(hip, &set, 128, expert_mib << 20).expect("offload");
+    let load = t.elapsed();
+    let t = Instant::now();
+    model.prefill(&prompt[..prompt.len() - 1]).expect("prefill");
+    let mut last = model.forward(prompt[prompt.len() - 1]).expect("last");
+    let prefill = t.elapsed();
+    let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs()));
+    let worst = last
+        .iter()
+        .zip(&want)
+        .fold(0f32, |a, (&g, &w)| a.max((g - w).abs() / scale));
+    let t = Instant::now();
+    for _ in 0..16 {
+        let next = argmax(&last);
+        last = model.forward(next).expect("forward");
+    }
+    let decode = t.elapsed();
+    eprintln!(
+        "offload: {} MiB of experts in host memory, {expert_mib} MiB resident; load {:.1}s\n\
+         prompt {:.1} ms/token, decode {:.1} ms/token ({:.2} tok/s); last prompt row worst relative vs CPU {worst:e}, top-1 equal {}",
+        model.offloaded_bytes() >> 20,
+        load.as_secs_f64(),
+        prefill.as_secs_f64() * 1000.0 / prompt.len() as f64,
+        decode.as_secs_f64() * 1000.0 / 16.0,
+        16.0 / decode.as_secs_f64(),
+        argmax(&want) == argmax(&last)
+    );
+}

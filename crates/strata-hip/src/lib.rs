@@ -105,6 +105,10 @@ fn error_string(code: i32) -> String {
 pub struct Hip {
     stream: ffi::HipStream,
     info: DeviceInfo,
+    /// Routed-expert bytes still allowed in video memory (expert offload); `u64::MAX` = no limit.
+    expert_budget: std::sync::atomic::AtomicU64,
+    /// Routed-expert bytes placed in pinned host memory so far.
+    offloaded: std::sync::atomic::AtomicU64,
 }
 
 impl fmt::Debug for Hip {
@@ -147,6 +151,8 @@ impl Hip {
         })?;
         Ok(Self {
             stream,
+            expert_budget: std::sync::atomic::AtomicU64::new(u64::MAX),
+            offloaded: std::sync::atomic::AtomicU64::new(0),
             info: DeviceInfo {
                 name,
                 total_bytes: total,
@@ -180,7 +186,63 @@ impl Hip {
         let mut p = std::ptr::null_mut();
         // SAFETY: `p` is a valid out-pointer.
         check("malloc", unsafe { ffi::strata_hip_malloc(&mut p, bytes) })?;
-        Ok(Buffer { ptr: p, bytes })
+        Ok(Buffer {
+            ptr: p,
+            bytes,
+            host: false,
+        })
+    }
+
+    /// Limits the routed-expert weights loaded from now on to `bytes` of video memory: experts are placed in load order
+    /// (the first layers stay resident) and the rest go to pinned host memory that the kernels read over the bus.
+    pub fn set_expert_vram_budget(&self, bytes: u64) {
+        self.expert_budget
+            .store(bytes, std::sync::atomic::Ordering::Relaxed);
+        self.offloaded.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Routed-expert bytes placed in pinned host memory since [`Self::set_expert_vram_budget`].
+    #[must_use]
+    pub fn offloaded_expert_bytes(&self) -> u64 {
+        self.offloaded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether `bytes` of one expert tensor still fit the video-memory budget (and takes them); `false` places the
+    /// tensor in host memory and counts it as offloaded.
+    pub(crate) fn claim_expert_bytes(&self, bytes: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let left = self.expert_budget.load(Relaxed);
+        if left == u64::MAX {
+            return true;
+        }
+        if bytes <= left {
+            self.expert_budget.store(left - bytes, Relaxed);
+            true
+        } else {
+            self.offloaded.fetch_add(bytes, Relaxed);
+            false
+        }
+    }
+
+    /// Copies `data` into pinned host memory that kernels read directly over the bus (zero copy): the weights that do
+    /// not fit the card's memory (expert offload). Reads from it run at bus speed, not memory speed.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the pinned allocation fails.
+    pub fn buffer_host(&self, data: &[u8]) -> Result<Buffer, HipError> {
+        let mut p = std::ptr::null_mut();
+        // SAFETY: `p` is a valid out-pointer.
+        check("host_alloc", unsafe {
+            ffi::strata_hip_host_alloc(&mut p, data.len())
+        })?;
+        let b = Buffer {
+            ptr: p,
+            bytes: data.len(),
+            host: true,
+        };
+        // SAFETY: the allocation holds `data.len()` bytes and nothing else aliases it yet.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), p.cast::<u8>(), data.len()) };
+        Ok(b)
     }
 
     /// Allocates and uploads `data`.
@@ -1659,6 +1721,8 @@ impl Drop for Hip {
 pub struct Buffer {
     ptr: *mut std::os::raw::c_void,
     bytes: usize,
+    /// Pinned host memory the device reads over the bus (zero copy), freed with `hipHostFree`.
+    host: bool,
 }
 
 impl Buffer {
@@ -1678,8 +1742,15 @@ unsafe impl Sync for Buffer {}
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // SAFETY: `ptr` came from `strata_hip_malloc` and is freed exactly once here.
-        let _ = unsafe { ffi::strata_hip_free(self.ptr) };
+        // SAFETY: `ptr` came from `strata_hip_malloc` or `strata_hip_host_alloc` (as `host` says) and is freed exactly
+        // once here.
+        let _ = unsafe {
+            if self.host {
+                ffi::strata_hip_host_free(self.ptr)
+            } else {
+                ffi::strata_hip_free(self.ptr)
+            }
+        };
     }
 }
 

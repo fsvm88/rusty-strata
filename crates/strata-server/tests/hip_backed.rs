@@ -553,3 +553,36 @@ fn mtp_drafts_on_a_hip_qwen4exp_engine_do_not_change_the_text() {
         st.draft_proposed, st.draft_accepted
     );
 }
+
+// covers S08-R010
+#[test]
+fn offloaded_experts_give_the_same_text_on_every_architecture() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut files: Vec<(String, std::path::PathBuf)> =
+        [Family::Qwen3Moe, Family::Qwen2Moe, Family::Mixtral]
+            .into_iter()
+            .map(|f| (format!("{f:?}"), model_file(dir.path(), f, 71)))
+            .collect();
+    for (n, p) in recurrent_files(dir.path()) {
+        files.push((n.to_string(), p));
+    }
+    for (name, path) in files {
+        let req = request(vec![5, 17, 3, 90], 6);
+        let resident = HipEngine::open(&path, &name, 64).expect("resident");
+        let offloaded =
+            HipEngine::open_with_offload(&path, &name, 64, 0, None, Some(0)).expect("offloaded");
+        assert!(
+            offloaded.describe().contains("of experts in host memory"),
+            "{name}: {}",
+            offloaded.describe()
+        );
+        let (a, _) = gen_stats(&resident, &req);
+        let (b, _) = gen_stats(&offloaded, &req);
+        assert_eq!(a, b, "{name}: the offloaded experts changed the text");
+        assert!(!a.is_empty());
+    }
+}

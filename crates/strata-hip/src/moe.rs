@@ -487,9 +487,9 @@ impl<'a> HipMoe<'a> {
                 bv: bias(&t("attn_v.bias"), nkv * hd)?,
                 ffn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("ffn_norm.weight"), e)?)?,
                 router: Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?,
-                gate: Mat::load(&hip, set, &t("ffn_gate_exps.weight"), e, nff, ne)?,
-                up: Mat::load(&hip, set, &t("ffn_up_exps.weight"), e, nff, ne)?,
-                down: Mat::load(&hip, set, &t("ffn_down_exps.weight"), nff, e, ne)?,
+                gate: Mat::load_expert(&hip, set, &t("ffn_gate_exps.weight"), e, nff, ne)?,
+                up: Mat::load_expert(&hip, set, &t("ffn_up_exps.weight"), e, nff, ne)?,
+                down: Mat::load_expert(&hip, set, &t("ffn_down_exps.weight"), nff, e, ne)?,
                 shared,
             });
         }

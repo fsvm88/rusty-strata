@@ -76,3 +76,5 @@ int strata_hip_axpy_weight_dev(float* out, const float* tmp, const float* wts, i
 int strata_hip_rope_rows(const float* x, int n_head, int hd, int n_rot, int pos0, float theta_scale, int interleaved, float* out, int rows, void* stream) { (void)x; (void)n_head; (void)hd; (void)n_rot; (void)pos0; (void)theta_scale; (void)interleaved; (void)out; (void)rows; (void)stream; return STUB; }
 int strata_hip_add_bias_rows(float* a, const float* b, int n, int rows, void* stream) { (void)a; (void)b; (void)n; (void)rows; (void)stream; return STUB; }
 int strata_hip_axpy_silu_gate(float* out, const float* tmp, const float* z, int n, int rows, void* stream) { (void)out; (void)tmp; (void)z; (void)n; (void)rows; (void)stream; return STUB; }
+int strata_hip_host_alloc(void** p, size_t bytes) { (void)p; (void)bytes; return STUB; }
+int strata_hip_host_free(void* p) { (void)p; return STUB; }

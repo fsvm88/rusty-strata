@@ -602,7 +602,7 @@ impl<'a> HipQwen4<'a> {
                     h.n_expert,
                     1,
                 )?,
-                gate: Mat::load(
+                gate: Mat::load_expert(
                     &hip,
                     set,
                     &t("ffn_gate_exps.weight"),
@@ -610,7 +610,7 @@ impl<'a> HipQwen4<'a> {
                     h.n_ff,
                     h.n_expert,
                 )?,
-                up: Mat::load(
+                up: Mat::load_expert(
                     &hip,
                     set,
                     &t("ffn_up_exps.weight"),
@@ -618,7 +618,7 @@ impl<'a> HipQwen4<'a> {
                     h.n_ff,
                     h.n_expert,
                 )?,
-                down: Mat::load(
+                down: Mat::load_expert(
                     &hip,
                     set,
                     &t("ffn_down_exps.weight"),

@@ -309,22 +309,20 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
     if req.rope_scaling {
         return Err(Refusal::RopeScaling);
     }
-    for (set, what) in [
-        (req.expert_cache_mib.is_some(), "an expert cache"),
-        (req.kv_resident.is_some(), "a KV residency window"),
-    ] {
+    for (set, what) in [(req.kv_resident.is_some(), "a KV residency window")] {
         if set {
             return Err(Refusal::Option(format!(
                 "{what} is not on the HIP engine (first slice, S11-R013)"
             )));
         }
     }
-    let engine = crate::hip::HipEngine::open_with_budget(
+    let engine = crate::hip::HipEngine::open_with_offload(
         req.path,
         req.name,
         req.context,
         req.vram_reserve_mib << 20,
         req.vram_budget_mib.map(|m| m << 20),
+        req.expert_cache_mib.map(|m| m << 20),
     )
     .map(|e| {
         e.with_options(crate::hip::HipOptions {

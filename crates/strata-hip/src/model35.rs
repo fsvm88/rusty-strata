@@ -479,9 +479,9 @@ impl<'a> HipQwen35<'a> {
             };
             let moe = Moe35 {
                 router: Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?,
-                gate: Mat::load(&hip, set, &t("ffn_gate_exps.weight"), e, nff, ne)?,
-                up: Mat::load(&hip, set, &t("ffn_up_exps.weight"), e, nff, ne)?,
-                down: Mat::load(&hip, set, &t("ffn_down_exps.weight"), nff, e, ne)?,
+                gate: Mat::load_expert(&hip, set, &t("ffn_gate_exps.weight"), e, nff, ne)?,
+                up: Mat::load_expert(&hip, set, &t("ffn_up_exps.weight"), e, nff, ne)?,
+                down: Mat::load_expert(&hip, set, &t("ffn_down_exps.weight"), nff, e, ne)?,
                 sh_gate: Mat::load(&hip, set, &t("ffn_gate_shexp.weight"), e, nsh, 1)?,
                 sh_up: Mat::load(&hip, set, &t("ffn_up_shexp.weight"), e, nsh, 1)?,
                 sh_down: Mat::load(&hip, set, &t("ffn_down_shexp.weight"), nsh, e, 1)?,

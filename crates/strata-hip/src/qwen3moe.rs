@@ -67,6 +67,35 @@ impl Mat {
         rows: usize,
         experts: usize,
     ) -> Result<Self, HipError> {
+        Self::load_in(hip, set, name, cols, rows, experts, false)
+    }
+
+    /// A routed-expert tensor: in video memory while the expert budget lasts (see [`Hip::set_expert_vram_budget`]), else
+    /// in pinned host memory.
+    pub(crate) fn load_expert(
+        hip: &Hip,
+        set: &GgufSet,
+        name: &str,
+        cols: usize,
+        rows: usize,
+        experts: usize,
+    ) -> Result<Self, HipError> {
+        let bytes = set.tensor_data(name).map_or(0, |d| d.len() as u64);
+        let host = !hip.claim_expert_bytes(bytes);
+        Self::load_in(hip, set, name, cols, rows, experts, host)
+    }
+
+    /// As [`Self::load`]; with `host` the weights stay in pinned host memory that the kernels read over the bus (expert
+    /// offload).
+    pub(crate) fn load_in(
+        hip: &Hip,
+        set: &GgufSet,
+        name: &str,
+        cols: usize,
+        rows: usize,
+        experts: usize,
+        host: bool,
+    ) -> Result<Self, HipError> {
         let info = set
             .tensor_info(name)
             .ok_or_else(|| HipError::Invalid(format!("missing tensor {name}")))?;
@@ -106,7 +135,11 @@ impl Mat {
                 data.len()
             )));
         }
-        let buf = hip.buffer(data)?;
+        let buf = if host {
+            hip.buffer_host(data)?
+        } else {
+            hip.buffer(data)?
+        };
         let native_scratch = if exact_kind(kind) {
             None
         } else {
@@ -387,6 +420,8 @@ pub struct HipQwen3Moe<'a> {
     work: Work,
     /// Buffers of the token-batched path; `None` when some matrix has no exact kernel (the one-token path runs).
     chunk: Option<ChunkWork>,
+    /// Routed-expert bytes in pinned host memory (expert offload), 0 when every expert is resident.
+    offloaded: u64,
     shape: Shape,
     pos: usize,
 }
@@ -487,6 +522,34 @@ impl<'a> HipQwen3Moe<'a> {
         context: usize,
         split: usize,
     ) -> Result<Self, HipError> {
+        Self::load_impl(hip, set, context, split)
+    }
+
+    /// Loads every layer onto the device with at most `expert_vram_bytes` of routed-expert weights in video memory: the
+    /// experts of the first layers stay resident, the rest sit in pinned host memory and are read over the bus by the
+    /// same kernels (expert offload; the attention, router and head weights are always resident). The token-batched
+    /// path runs the whole model, so there is no CPU tail.
+    ///
+    /// # Errors
+    /// As [`Self::load_split`]; [`HipError::Unsupported`] when a matrix has no exact kernel (the offload needs the
+    /// device-side routing).
+    pub fn load_offload(
+        hip: Hip,
+        set: &'a GgufSet,
+        context: usize,
+        expert_vram_bytes: u64,
+    ) -> Result<Self, HipError> {
+        let n = Qwen3Moe::load(set).map_err(model_error)?.hp.n_layer;
+        hip.set_expert_vram_budget(expert_vram_bytes);
+        Self::load_impl(hip, set, context, n)
+    }
+
+    fn load_impl(
+        hip: Hip,
+        set: &'a GgufSet,
+        context: usize,
+        split: usize,
+    ) -> Result<Self, HipError> {
         let cpu = Qwen3Moe::load(set).map_err(model_error)?;
         let hp = &cpu.hp;
         if context == 0 {
@@ -565,9 +628,9 @@ impl<'a> HipQwen3Moe<'a> {
                 k_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_k_norm.weight"), hd)?)?,
                 ffn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("ffn_norm.weight"), e)?)?,
                 router: Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?,
-                gate: Mat::load(&hip, set, &t("ffn_gate_exps.weight"), e, nff, ne)?,
-                up: Mat::load(&hip, set, &t("ffn_up_exps.weight"), e, nff, ne)?,
-                down: Mat::load(&hip, set, &t("ffn_down_exps.weight"), nff, e, ne)?,
+                gate: Mat::load_expert(&hip, set, &t("ffn_gate_exps.weight"), e, nff, ne)?,
+                up: Mat::load_expert(&hip, set, &t("ffn_up_exps.weight"), e, nff, ne)?,
+                down: Mat::load_expert(&hip, set, &t("ffn_down_exps.weight"), nff, e, ne)?,
             });
         }
         let mut kv = Vec::with_capacity(split);
@@ -586,6 +649,7 @@ impl<'a> HipQwen3Moe<'a> {
                     .iter()
                     .all(|m| m.exact())
             });
+        let offloaded = hip.offloaded_expert_bytes();
         let chunk = if exact {
             Some(ChunkWork::new(
                 &hip,
@@ -620,9 +684,16 @@ impl<'a> HipQwen3Moe<'a> {
             kv,
             work,
             chunk,
+            offloaded,
             shape,
             pos: 0,
         })
+    }
+
+    /// Routed-expert bytes held in pinned host memory (expert offload).
+    #[must_use]
+    pub fn offloaded_bytes(&self) -> u64 {
+        self.offloaded
     }
 
     /// The number of layers on the device.
