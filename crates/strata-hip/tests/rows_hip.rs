@@ -486,3 +486,49 @@ fn matvec_time_by_token_rows() {
         }
     }
 }
+
+// covers S19-R107
+#[test]
+fn the_tiled_q4_k_q5_k_matvec_equals_one_row_launches() {
+    let Some(hip) = hip_or_skip() else { return };
+    let mut rng = Rng::new(0x71ED);
+    for (ty, wk) in [
+        (GgmlType::Q4K, WeightKind::Q4K),
+        (GgmlType::Q5K, WeightKind::Q5K),
+    ] {
+        for (n_in, n_out) in [(256usize, 7usize), (768, 77), (2048, 130)] {
+            let w = kquant_rows(&mut rng, wk, n_out, n_in, 0.05);
+            let wbuf = hip.buffer(&w).unwrap();
+            for rows in [2usize, 3, 4, 5, 8, 9, 16] {
+                let x: Vec<f32> = (0..rows * n_in).map(|_| rng.unit() * 2.0).collect();
+                let xbuf = hip.buffer(&f32_bytes(&x)).unwrap();
+                let nb = n_in / 256;
+                let (d, q) = (
+                    hip.alloc(rows * nb * 4).unwrap(),
+                    hip.alloc(rows * n_in).unwrap(),
+                );
+                hip.quantize_q8_k(&xbuf, &d, &q, rows * n_in).unwrap();
+                let y = hip.alloc(rows * n_out * 4).unwrap();
+                let sel = RowSel::rows(rows, n_in, nb, n_out);
+                hip.matvec_rows(ty, &wbuf, 0, RowsAct::Q8K(&d, &q), &y, n_in, n_out, &sel)
+                    .unwrap();
+                let got = dl(&hip, &y, rows * n_out);
+                for r in 0..rows {
+                    let one = hip.alloc(n_out * 4).unwrap();
+                    let (d1, q1) = (hip.alloc(nb * 4).unwrap(), hip.alloc(n_in).unwrap());
+                    let xr = hip
+                        .buffer(&f32_bytes(&x[r * n_in..(r + 1) * n_in]))
+                        .unwrap();
+                    hip.quantize_q8_k(&xr, &d1, &q1, n_in).unwrap();
+                    hip.matvec_q8k(ty, &wbuf, &d1, &q1, &one, n_in, n_out)
+                        .unwrap();
+                    assert_eq!(
+                        &got[r * n_out * 4..(r + 1) * n_out * 4],
+                        &dl(&hip, &one, n_out)[..],
+                        "{ty:?} {n_out}x{n_in}, {rows} rows, row {r}"
+                    );
+                }
+            }
+        }
+    }
+}

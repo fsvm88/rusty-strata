@@ -1843,6 +1843,101 @@ __global__ void k_matvec_q8k_exact(int ty, const uint8_t* w_all, const float* xd
 }
 
 
+
+// Q4_K / Q5_K matvec tiled over four token rows: one thread per (row, block) decodes the block's weight words once and
+// dots them with the four tokens' activations, so a chunk reads and unpacks each weight once per four tokens. The
+// per-token integer sums and the block-ordered float chain are `k_block_fast`'s and `k_matvec_q8k_exact`'s, so each
+// output is the single-token result bit for bit. Only for matrices every token shares (no per-token experts).
+#define TILE_TOKENS 4
+__global__ void k_matvec_q8k_tiled4(int ty, const uint8_t* w, const float* xd_all, const int8_t* xq_all, float* y_all,
+                                    int n_in, int n_out, RowSel sel) {
+    extern __shared__ float contrib[];  // [thread][token][2]
+    const int nb = n_in / 256;
+    const int rows = blockDim.x / nb;
+    const int tid = threadIdx.x;
+    const int local = tid / nb;
+    const int b = tid % nb;
+    const int r = blockIdx.x * rows + local;
+    const bool live = local < rows && r < n_out;
+    const int t0 = int(blockIdx.y) * TILE_TOKENS;
+    const int nt = min(TILE_TOKENS, sel.rows - t0);
+    const bool has_qh = ty == 13;
+    const int block_bytes = has_qh ? 176 : 144;
+    float* c = contrib + size_t(tid) * TILE_TOKENS * 2;
+    for (int i = 0; i < TILE_TOKENS * 2; ++i) {
+        c[i] = 0.0f;
+    }
+    if (live) {
+        const uint8_t* blk = w + (size_t(r) * size_t(nb) + size_t(b)) * size_t(block_bytes);
+        uint8_t scales[8];
+        uint8_t mins[8];
+        unpack_scales_mins(blk + 4, scales, mins);
+        const uint8_t* hm = blk + 16;
+        const uint8_t* ql = has_qh ? blk + 48 : blk + 16;
+        int tot[TILE_TOKENS] = {0, 0, 0, 0};
+        int smin[TILE_TOKENS] = {0, 0, 0, 0};
+        for (int j = 0; j < 4; ++j) {
+            const uint8_t* q = ql + j * 32;
+            int lo[TILE_TOKENS] = {0, 0, 0, 0};
+            int hi[TILE_TOKENS] = {0, 0, 0, 0};
+            int slo[TILE_TOKENS] = {0, 0, 0, 0};
+            int shi[TILE_TOKENS] = {0, 0, 0, 0};
+            #pragma unroll
+            for (int wd = 0; wd < 8; ++wd) {
+                const uint32_t qw = uint32_t(ld32(q + 4 * wd));
+                uint32_t lw = qw & 0x0F0F0F0Fu;
+                uint32_t hw = (qw >> 4) & 0x0F0F0F0Fu;
+                if (has_qh) {
+                    const uint32_t hmw = uint32_t(ld32(hm + 4 * wd));
+                    lw |= ((hmw >> (2 * j)) & 0x01010101u) << 4;
+                    hw |= ((hmw >> (2 * j + 1)) & 0x01010101u) << 4;
+                }
+                #pragma unroll
+                for (int tt = 0; tt < TILE_TOKENS; ++tt) {
+                    if (tt < nt) {
+                        const int8_t* y8 = xq_all + size_t(t0 + tt) * size_t(sel.x_stride) + b * 256 + j * 64;
+                        const int yl = ld32(y8 + 4 * wd);
+                        const int yh = ld32(y8 + 32 + 4 * wd);
+                        lo[tt] = dot4s(int(lw), yl, lo[tt]);
+                        hi[tt] = dot4s(int(hw), yh, hi[tt]);
+                        slo[tt] = dot4s(0x01010101, yl, slo[tt]);
+                        shi[tt] = dot4s(0x01010101, yh, shi[tt]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int tt = 0; tt < TILE_TOKENS; ++tt) {
+                tot[tt] += int(scales[2 * j]) * lo[tt] + int(scales[2 * j + 1]) * hi[tt];
+                smin[tt] += int(mins[2 * j]) * slo[tt] + int(mins[2 * j + 1]) * shi[tt];
+            }
+        }
+        const float dd = f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
+        const float dmin = f16_to_f32(uint16_t(blk[2]) | (uint16_t(blk[3]) << 8));
+        #pragma unroll
+        for (int tt = 0; tt < TILE_TOKENS; ++tt) {
+            if (tt < nt) {
+                const float xdb = xd_all[size_t(t0 + tt) * size_t(sel.xd_stride) + b];
+                c[tt * 2] = fmul(fmul(dd, xdb), float(tot[tt]));
+                c[tt * 2 + 1] = fmul(fmul(dmin, xdb), float(smin[tt]));
+            }
+        }
+    }
+    __syncthreads();
+    if (!live || b != 0) {
+        return;
+    }
+    const float* row_c = contrib + size_t(tid) * TILE_TOKENS * 2;  // block j of this row is at + j * TILE_TOKENS * 2
+    for (int tt = 0; tt < nt; ++tt) {
+        float sumf = 0.0f;
+        float neg = 0.0f;
+        for (int j = 0; j < nb; ++j) {
+            sumf = fadd(sumf, row_c[j * TILE_TOKENS * 2 + tt * 2]);
+            neg = fadd(neg, row_c[j * TILE_TOKENS * 2 + tt * 2 + 1]);
+        }
+        y_all[size_t(t0 + tt) * size_t(sel.y_stride) + r] = __fsub_rn(sumf, neg);
+    }
+}
+
 // IQ4_NL (32 values per 18-byte block) and Q2_0 (64 values per 18-byte block) against Q8_0 activations, in the CPU's
 // `q8_0_dot_with` / `q2_0_dot_with` arithmetic: one thread per (row, block) computes the block's term, the block-0 thread
 // adds the terms to the row sum in block order. One float of shared memory per thread; `blockDim.x >= nb`.
@@ -2590,6 +2685,13 @@ int launch_q8k(int ty, const uint8_t* w, const float* xd, const int8_t* xq, floa
     const int threads = 256;
     const int rows = threads / nb;
     const int groups = (n_out + rows - 1) / rows;
+    if ((ty == 12 || ty == 13) && sel.eids == nullptr && sel.rows >= 2) {
+        // every token reads the same weights: decode each block once per four tokens
+        k_matvec_q8k_tiled4<<<dim3(groups, (sel.rows + TILE_TOKENS - 1) / TILE_TOKENS), threads,
+                              size_t(threads) * TILE_TOKENS * 2 * sizeof(float),
+                              reinterpret_cast<hipStream_t>(stream)>>>(ty, w, xd, xq, y, n_in, n_out, sel);
+        return int(hipGetLastError());
+    }
     k_matvec_q8k_exact<<<dim3(groups, sel.rows), threads, size_t(threads) * 8 * sizeof(float),
                          reinterpret_cast<hipStream_t>(stream)>>>(ty, w, xd, xq, y, n_in, n_out, sel);
     return int(hipGetLastError());
