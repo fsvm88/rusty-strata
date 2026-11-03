@@ -786,6 +786,6 @@ Status values: todo / in progress / done / blocked (needs a user decision).
 
 ## HIP feature-completion (goal: "implement HIP completely"; all committed on main)
 - Built: dense rollback/slots/prefix/pins/speculation; recurrent slots + snapshot rollback; prefill without logits; CPU-exact block-parallel K-quant kernels (`-ffp-contract=off`); token-batched device-routed path (qwen3moe/qwen2moe/mixtral, `step_rows`, `RowSel` kernels); expert offload (pinned host memory, `--expert-cache-mib`, `/v1/vram`); KV window (`--kv-resident`); MTP on qwen4exp. Numbers and the full list of fixed bugs are in the ADR 0019 addendum.
-- Later: IQ4/Q2_0 exact, --kv formats and rope scaling bit-identical to the CPU, KV window measured, dot4/tiled K-quant kernels, recurrent batched prefill (qwen35moe always, qwen4exp whole-on-device+dense). Left (see the ADR addendum): compressed device KV, expert-bucketed kernels.
+- Later: IQ4/Q2_0 exact, --kv formats and rope scaling bit-identical to the CPU, KV window measured, dot4/tiled K-quant kernels, recurrent batched prefill (qwen35moe always, qwen4exp whole-on-device+dense). Fifth pass: packed KV, exact exp/router, PLE bug, repeated timings, real MTP. Left (ADR addendum): real-file qwen4exp batched prefill (cannot fit), expert-bucketed kernels, Q6_K speed.
 - Gate: `scripts/ci.sh` passed (exit 0) before the batched/offload/window work; re-run it before the next push.
 - Test budget: the user allows up to 14 GB of VRAM on this card.

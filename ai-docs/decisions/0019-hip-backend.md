@@ -262,10 +262,53 @@ outside the window and is not measured at long context).
 - *RoPE scaling on the recurrent models*: `qwen35moe` under YaRN bit-identical to the CPU engine, with and without imrope
   sections; `qwen4exp` tracks the CPU within its own unscaled gap (6.7e-4) while its logits demonstrably move under scaling.
 
+**Fifth pass (same day): the remaining gaps the third and fourth passes listed**
+- *Exact `exp`*: two constants of the vector `expf` differed from the CPU engine's by one f32 ulp (`log2e` 0x3fb8aa3b vs
+  0x3fb8aa3c, one polynomial coefficient), and the scalar `exp` used by the softmax tails, the SiLU/sigmoid gates and the
+  delta rule was the device's. The vector constants are now the engine's bit patterns, and the scalar `exp` is a port of the
+  host C library's `expf` (32-entry table + one double polynomial), checked against `f32::exp` on 60 million random inputs
+  in [-80, 10] (one float differs). The router is bit-identical to the CPU for every length, tails included
+  (`exact_kernels_hip.rs`); the 3-in-18,000 deviation is gone. `cos`/`sin` for RoPE are still the device's (exact in every
+  test run; not proven beyond them).
+- *Packed KV storage* (`--kv f16|int8|q4_0|k8v4`): the device cache holds the CPU's quantised representation (f16 bit
+  patterns, or int8/4-bit values with an f32 scale per head row); the append kernels pack as `KvStore::push` does and the
+  attention kernels dequantise on read as `KvStore::read` does. **2x (f16), 3.9x (int8), 7.5x (q4) smaller than f32** at 4096
+  cells, 4 kv heads of 128 (`dense_seq_hip.rs`). Bit-identical to the CPU engine at every format on `qwen3moe`/`qwen2moe`/
+  `mixtral` (with a CPU tail, windowed and not), `qwen35moe` and `qwen4exp` (`recurrent_seq_hip.rs`). The CPU tail of a split
+  model now uses the configured format too (it used f32 before). A KV window with a format keeps f32 ring/mirror storage
+  rounded to the format (numerics exact, no ring saving beyond the window's own).
+- *A real bug found by the new exactness tests: the PLE conv shifted only `kernel - 2` history columns* (the CPU shifts all
+  `(kernel - 1) * ngram`). `qwen4exp` with a PLE layer diverged from the CPU engine from position 3 (up to 1e-1 on the
+  synthetic file) and the earlier real-pack numbers carried it. Fixed: with PLE the synthetic `qwen4exp` is **bit-identical**
+  to the CPU engine at every token, every KV format and under YaRN. Real Swift IQ2_XS pack, 16/48 layers (13000 MiB): top-1
+  5/5, the first three tokens bit-identical, the last two 5.5e-2 and 8.5e-2 against the pack's own 3.62e-1 CPU noise
+  floor (the earlier 7/48 run had 1.14e-1).
+- *Real-file MTP on HIP*: the Swift pack with its real draft head (`Strata-data/mtp/mtp-q2_0.gguf`, whose Q2_0 weights are
+  an exact kind now) at 16/48 layers: 27 drafts proposed, 2 accepted, text identical to plain decoding (12 tokens, greedy).
+  A small sample: the acceptance rate (7%) says nothing about speed.
+- *Q2_K with packed dots; Q3_K unrolled.* Single-row times for 6144x2048 (RX 9070 XT, stable across runs), 1 row / 16 rows:
+  Q2_K 8 / 3.7 us per row, Q3_K 28 / 16.7, Q4_K 35-70 / 14.5, Q5_K 67 / 13.7, Q6_K 86 / 29, IQ2_XXS 15 / 9.2, IQ3_XXS 19 /
+  10, IQ2_S 16 / 10, IQ3_S 21 / 11, IQ1_M 11 / 6.7, IQ4_XS 24 / 10.8, Q8_0 30 / 12.8. The IQ kinds were not rewritten; they
+  are already in the same range as the packed-dot K-quants. **Q6_K is the slowest left** (29 us/row at 16 rows).
+- *Repeated timings* (`tests/bench_hip.rs::the_real_qwen3_file_repeated_timing`, five runs per configuration on one loaded
+  model, machine idle at the start: load average 0.76), real Qwen3-30B-A3B Q4_K_M, 48-token prompt through `prefill` and 16
+  decoded tokens, medians (min-max):
+
+| configuration | prompt ms/token | decode ms/token |
+| --- | --- | --- |
+| CPU engine | 102.4 (101.8-112.1) | 107.9 (107.1-114.7) |
+| HIP 13/48 layers (5500 MiB) | 72.7 (72.2-75.4) | 89.7 (89.4-95.8) |
+| HIP 35/48 layers (13000 MiB) | 32.0 (32.0-32.2) | 58.3 (58.1-61.3) |
+| HIP 48/48, 8192 MiB of experts resident | 20.9 (20.9-22.1) | 48.2 (48.2-48.9) |
+
+  (so the decode rate is 20.7 tok/s with every layer on the device and 8 GiB of the experts in VRAM, against the CPU
+  engine's 9.3 tok/s; prompt reading 48 tok/s against 9.8.)
+
 **Limits that remain**
-- *The device KV cache is f32 for every `--kv` format* (the format gives the CPU's numbers, not a memory saving).
-- Routed experts are not weight-shared across tokens (no expert-bucketed kernel), and Q2_K/Q3_K/IQ kinds are not tiled or
-  dot4-accelerated (still the slower scalar block sums).
-- Deviations kept and documented: the router's softmax probabilities differ from the CPU's by 1-2 ulps on about 3 of
-  18,000 entries; the shared-expert gate in the dense-family chunk path uses the device `expf` (the recurrent chunk paths use
-  the host's); offload and window timings are single runs on a shared machine; MTP on `qwen4exp` has synthetic evidence only.
+- *No real-file batched-prefill evidence for `qwen4exp`*: its token-batched path needs the whole model on the device, and the
+  68 GB Swift pack cannot fit (16 GB card, 62 GB of RAM; routed experts are 60 GB). The batched path is tested against the
+  one-token path on a synthetic file only (PLE, indexer, delta-net, gated attention, MoE). A third real model on this
+  machine (`Qwen3.8-35B-A3B-Distill-Q6_K.gguf`) is an incomplete download and could not be used.
+- Routed experts are not weight-shared across tokens (no expert-bucketed kernel); Q6_K and Q3_K are the slowest kernels.
+- The window and offload numbers elsewhere in this ADR are single runs; only the table above has repetitions.
+- MTP evidence: one real run (above) and synthetic runs; no speed claim.
