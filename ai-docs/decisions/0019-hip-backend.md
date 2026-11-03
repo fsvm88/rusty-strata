@@ -348,8 +348,9 @@ The first offload pairs (commit `039c591`, two-document prompt) read per-slot 30
 fixed paragraph prompt (the bench's prompt from this pass on) is the one in the table. The resident rows are from the earlier
 prompt: that path is off there, so they were not re-measured.
 
-Decode (one token) runs the same code in both modes: 63.6 vs 60.9 ms/token (noise). Both prefill modes give the same
-last-logits hash. The two offload pairs are interleaved (per-slot, bucketed, per-slot, bucketed); the gain is about 1.4x-1.8x.
+Decode (one token) runs the same code in both modes: 60.8 vs 60.8 ms/token on the fixed prompt (63.6 vs 60.9 in the earlier
+pair, noise). Both prefill modes give the same last-logits hash. The two fixed-prompt offload pairs are interleaved
+(per-slot, bucketed, bucketed, per-slot): about 1.8x. The earlier two-document pairs gave 1.4x-1.8x, partly under contention.
 
 **Not kept, and why.** With VRAM-resident experts the bucketed kernels were not faster (97-165 ms/token against 95-134 for
 the per-slot path, medians of five, noisy), so the path runs only
