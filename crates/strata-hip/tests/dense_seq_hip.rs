@@ -381,3 +381,51 @@ fn rope_scaling_is_the_cpu_engines_bit_for_bit() {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+// covers S07-R004
+#[test]
+fn packed_kv_caches_are_smaller_by_the_formats_ratio() {
+    use strata_hip::KvSide;
+    let Some(hip) = hip_or_skip("packed_kv_sizes") else {
+        return;
+    };
+    let (cells, nkv, hd) = (4096usize, 4usize, 128usize);
+    let f32_bytes = cells * nkv * hd * 4;
+    for (codes, k_total, v_total) in [
+        ((0, 0), f32_bytes, f32_bytes),
+        ((1, 1), f32_bytes / 2, f32_bytes / 2),
+        // int8: one byte per value plus an f32 scale per head row
+        (
+            (2, 2),
+            cells * nkv * hd + cells * nkv * 4,
+            cells * nkv * hd + cells * nkv * 4,
+        ),
+        // q4: half a byte per value plus the scale; k8v4 keeps int8 keys
+        (
+            (3, 3),
+            cells * nkv * hd / 2 + cells * nkv * 4,
+            cells * nkv * hd / 2 + cells * nkv * 4,
+        ),
+        (
+            (2, 3),
+            cells * nkv * hd + cells * nkv * 4,
+            cells * nkv * hd / 2 + cells * nkv * 4,
+        ),
+    ] {
+        hip.set_kv_format(codes.0, codes.1);
+        let k = hip.kv_cache_buffer(cells, nkv, hd, KvSide::Keys).unwrap();
+        let v = hip.kv_cache_buffer(cells, nkv, hd, KvSide::Values).unwrap();
+        let total = |b: &strata_hip::Buffer| b.bytes() + b.aux_bytes();
+        assert_eq!(
+            (total(&k), total(&v)),
+            (k_total, v_total),
+            "codes {codes:?}"
+        );
+    }
+    eprintln!(
+        "f32 cache {} MiB per side per layer at 4096 cells; f16 half, int8 {:.2}x, q4 {:.2}x smaller",
+        f32_bytes >> 20,
+        f32_bytes as f64 / (cells * nkv * hd + cells * nkv * 4) as f64,
+        f32_bytes as f64 / (cells * nkv * hd / 2 + cells * nkv * 4) as f64
+    );
+}

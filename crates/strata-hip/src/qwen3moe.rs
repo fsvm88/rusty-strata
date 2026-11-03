@@ -634,7 +634,7 @@ impl<'a> HipQwen3Moe<'a> {
         }
         let mut kv = Vec::with_capacity(split);
         for _ in 0..split {
-            kv.push(Kv::new(&hip, context, shape.kvdim)?);
+            kv.push(Kv::new(&hip, context, shape.nkv, shape.hd)?);
         }
         let work = Work::new(&hip, &shape)?;
         // the token-batched path needs an exact kernel for every matrix it touches
@@ -996,6 +996,7 @@ impl HipQwen3Moe<'_> {
             &self.kv_refs(),
             self.split,
             self.shape.kvdim,
+            self.shape.hd,
             self.pos,
             &self.cpu_state,
         )
@@ -1013,6 +1014,7 @@ impl HipQwen3Moe<'_> {
             &self.kv_refs(),
             self.split,
             self.shape.kvdim,
+            self.shape.hd,
             self.context,
             state,
             &mut tail,

@@ -13,7 +13,9 @@
 mod ffi;
 
 mod batch;
+mod kvfmt;
 pub use batch::{RowSel, RowsAct};
+pub use kvfmt::KvSide;
 pub(crate) mod dense_seq;
 pub mod model35;
 pub mod model4;
@@ -254,6 +256,9 @@ impl Hip {
             ptr: p,
             bytes,
             host: false,
+            packed: false,
+            pack_code: 0,
+            aux: None,
         })
     }
 
@@ -406,6 +411,9 @@ impl Hip {
             ptr: p,
             bytes: data.len(),
             host: true,
+            packed: false,
+            pack_code: 0,
+            aux: None,
         };
         // SAFETY: the allocation holds `data.len()` bytes and nothing else aliases it yet.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), p.cast::<u8>(), data.len()) };
@@ -1293,8 +1301,9 @@ impl Hip {
         hd: usize,
         pos: usize,
     ) -> Result<(), HipError> {
-        let cell = nkv * hd * 4;
-        if (pos + 1) * cell > kc.bytes || (pos + 1) * cell > vc.bytes {
+        if (pos + 1) * kc.cell_bytes(nkv, hd) > kc.bytes
+            || (pos + 1) * vc.cell_bytes(nkv, hd) > vc.bytes
+        {
             return Err(HipError::Invalid(format!(
                 "kv cache too small for position {pos} ({nkv} kv heads of {hd})"
             )));
@@ -1306,11 +1315,13 @@ impl Hip {
                 v.ptr.cast(),
                 kc.ptr.cast(),
                 vc.ptr.cast(),
+                kc.scale_ptr(),
+                vc.scale_ptr(),
                 nkv as i32,
                 hd as i32,
                 pos as i32,
-                self.kv_format_codes().0,
-                self.kv_format_codes().1,
+                kc.store_mode(self.kv_format_codes().0),
+                vc.store_mode(self.kv_format_codes().1),
                 self.stream,
             )
         })
@@ -1357,6 +1368,10 @@ impl Hip {
                 hd as i32,
                 scores.ptr.cast(),
                 out.ptr.cast(),
+                kc.read_mode(),
+                vc.read_mode(),
+                kc.scale_ptr(),
+                vc.scale_ptr(),
                 self.stream,
             )
         })
@@ -1895,9 +1910,19 @@ pub struct Buffer {
     bytes: usize,
     /// Pinned host memory the device reads over the bus (zero copy), freed with `hipHostFree`.
     host: bool,
+    /// A packed KV cache buffer (see `kvfmt`): its format code, and the per-row scales of int8/q4.
+    packed: bool,
+    pack_code: i32,
+    aux: Option<Box<Buffer>>,
 }
 
 impl Buffer {
+    /// Bytes of the per-row scales of a packed KV cache buffer (0 otherwise).
+    #[must_use]
+    pub fn aux_bytes(&self) -> usize {
+        self.aux.as_ref().map_or(0, |a| a.bytes)
+    }
+
     /// The allocation's size in bytes.
     #[must_use]
     pub fn bytes(&self) -> usize {

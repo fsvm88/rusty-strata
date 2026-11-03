@@ -295,8 +295,9 @@ impl Hip {
         pos0: usize,
         rows: usize,
     ) -> Result<(), HipError> {
-        let cell = nkv * hd * 4;
-        if (pos0 + rows) * cell > kc.bytes || (pos0 + rows) * cell > vc.bytes {
+        if (pos0 + rows) * kc.cell_bytes(nkv, hd) > kc.bytes
+            || (pos0 + rows) * vc.cell_bytes(nkv, hd) > vc.bytes
+        {
             return Err(HipError::Invalid(format!(
                 "kv cache too small for cells {pos0}..{} ({nkv} kv heads of {hd})",
                 pos0 + rows
@@ -309,12 +310,14 @@ impl Hip {
                 v.ptr.cast(),
                 kc.ptr.cast(),
                 vc.ptr.cast(),
+                kc.scale_ptr(),
+                vc.scale_ptr(),
                 nkv as i32,
                 hd as i32,
                 pos0 as i32,
                 rows as i32,
-                self.kv_format_codes().0,
-                self.kv_format_codes().1,
+                kc.store_mode(self.kv_format_codes().0),
+                vc.store_mode(self.kv_format_codes().1),
                 self.stream,
             )
         })
@@ -494,6 +497,10 @@ impl Hip {
                 vh,
                 ring,
                 win_start,
+                kc.read_mode(),
+                vc.read_mode(),
+                kc.scale_ptr(),
+                vc.scale_ptr(),
                 self.stream,
             )
         })
@@ -561,6 +568,9 @@ impl Hip {
             ptr: p,
             bytes,
             host: true,
+            packed: false,
+            pack_code: 0,
+            aux: None,
         };
         // SAFETY: the allocation holds `bytes` bytes.
         unsafe { std::ptr::write_bytes(p.cast::<u8>(), 0, bytes) };

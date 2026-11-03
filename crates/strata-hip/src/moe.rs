@@ -505,7 +505,7 @@ impl<'a> HipMoe<'a> {
         }
         let mut kv = Vec::with_capacity(split);
         for _ in 0..split {
-            kv.push(Kv::new(&hip, context, shape.kvdim)?);
+            kv.push(Kv::new(&hip, context, shape.nkv, shape.hd)?);
         }
         let work = Work::new(&hip, &shape)?;
         let exact = tok_embd.exact()
@@ -889,6 +889,7 @@ impl HipMoe<'_> {
             &self.kv_refs(),
             self.split,
             self.shape.kvdim,
+            self.shape.hd,
             self.pos,
             &self.cpu_state,
         )
@@ -906,6 +907,7 @@ impl HipMoe<'_> {
             &self.kv_refs(),
             self.split,
             self.shape.kvdim,
+            self.shape.hd,
             self.context,
             state,
             &mut tail,

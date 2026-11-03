@@ -526,8 +526,18 @@ impl<'a> HipQwen4<'a> {
                 })
             } else {
                 states[il] = Some(State4::Attn(crate::model35::Kv35 {
-                    k: f32_buffer(&hip, context * shape.kvdim)?,
-                    v: f32_buffer(&hip, context * shape.kvdim)?,
+                    k: hip.kv_cache_buffer(
+                        context,
+                        h.n_head_kv,
+                        h.head_dim,
+                        crate::KvSide::Keys,
+                    )?,
+                    v: hip.kv_cache_buffer(
+                        context,
+                        h.n_head_kv,
+                        h.head_dim,
+                        crate::KvSide::Values,
+                    )?,
                 }));
                 let ratio = hp.ratios.get(il).copied().unwrap_or(0);
                 let index = match (hp.index, ratio) {
@@ -1391,8 +1401,12 @@ impl HipQwen4<'_> {
             }
             match &self.states[l] {
                 Some(State4::Attn(kv)) => {
-                    let k = self.hip.download_f32(&kv.k, self.pos * width)?;
-                    let v = self.hip.download_f32(&kv.v, self.pos * width)?;
+                    let k =
+                        self.hip
+                            .kv_read(&kv.k, self.pos, self.hp.n_head_kv, self.hp.head_dim)?;
+                    let v =
+                        self.hip
+                            .kv_read(&kv.v, self.pos, self.hp.n_head_kv, self.hp.head_dim)?;
                     let mut index = strata_engine::qsa::IndexCache::default();
                     if let (Some(Mixer4::Attn(a)), Some((_, dim, _))) =
                         (self.layers[l].as_ref().map(|x| &x.mixer), self.index_hp)
@@ -1480,11 +1494,10 @@ impl HipQwen4<'_> {
                             pos * width
                         )));
                     }
-                    for (buf, data) in [(&kv.k, &k), (&kv.v, &v)] {
-                        if !data.is_empty() {
-                            self.hip.upload_at(buf, 0, &f32_bytes(data))?;
-                        }
-                    }
+                    self.hip
+                        .kv_write(&kv.k, crate::KvSide::Keys, &k, self.hp.head_dim)?;
+                    self.hip
+                        .kv_write(&kv.v, crate::KvSide::Values, &v, self.hp.head_dim)?;
                     if let Some(Mixer4::Attn(a)) = self.layers[l].as_ref().map(|x| &x.mixer)
                         && let Some(idx) = &a.index
                     {

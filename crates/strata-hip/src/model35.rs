@@ -404,8 +404,18 @@ impl<'a> HipQwen35<'a> {
             let t = |name: &str| format!("blk.{il}.{name}");
             let mixer = if h.is_attention(il) {
                 kv.push(Some(Kv35 {
-                    k: f32_buffer(&hip, context * shape.kvdim)?,
-                    v: f32_buffer(&hip, context * shape.kvdim)?,
+                    k: hip.kv_cache_buffer(
+                        context,
+                        h.n_head_kv,
+                        h.head_dim,
+                        crate::KvSide::Keys,
+                    )?,
+                    v: hip.kv_cache_buffer(
+                        context,
+                        h.n_head_kv,
+                        h.head_dim,
+                        crate::KvSide::Values,
+                    )?,
                 }));
                 gdn.push(None);
                 Mixer35::Attn(Attn35 {
@@ -964,8 +974,12 @@ impl HipQwen35<'_> {
             if l >= self.split {
                 layers.push(tail.clone());
             } else if let Some(kv) = &self.kv[l] {
-                let k = self.hip.download_f32(&kv.k, self.pos * width)?;
-                let v = self.hip.download_f32(&kv.v, self.pos * width)?;
+                let k = self
+                    .hip
+                    .kv_read(&kv.k, self.pos, self.hp.n_head_kv, self.hp.head_dim)?;
+                let v = self
+                    .hip
+                    .kv_read(&kv.v, self.pos, self.hp.n_head_kv, self.hp.head_dim)?;
                 layers.push(LayerState::Attn(KvCache {
                     format: KvFormat::F32,
                     k: KvStore::from_f32(KvFormat::F32, &k, width),
@@ -1026,13 +1040,10 @@ impl HipQwen35<'_> {
                             pos * width
                         )));
                     }
-                    for (buf, data) in [(&kv.k, &k), (&kv.v, &v)] {
-                        if !data.is_empty() {
-                            let bytes: Vec<u8> =
-                                data.iter().flat_map(|x| x.to_le_bytes()).collect();
-                            self.hip.upload_at(buf, 0, &bytes)?;
-                        }
-                    }
+                    self.hip
+                        .kv_write(&kv.k, crate::KvSide::Keys, &k, self.hp.head_dim)?;
+                    self.hip
+                        .kv_write(&kv.v, crate::KvSide::Values, &v, self.hp.head_dim)?;
                 }
                 (LayerState::Linear(ls), _, Some(g)) => {
                     if ls.conv.len() != conv_len || ls.s.len() != s_len {

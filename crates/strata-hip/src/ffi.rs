@@ -109,6 +109,8 @@ unsafe extern "C" {
         v: *const f32,
         kc: *mut f32,
         vc: *mut f32,
+        ks: *mut f32,
+        vs: *mut f32,
         nkv: c_int,
         hd: c_int,
         pos: c_int,
@@ -128,6 +130,10 @@ unsafe extern "C" {
         hd: c_int,
         scores: *mut f32,
         out: *mut f32,
+        kmode: c_int,
+        vmode: c_int,
+        kscale: *const f32,
+        vscale: *const f32,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_gdn_conv(
@@ -374,6 +380,10 @@ unsafe extern "C" {
         vh: *const f32,
         ring: c_int,
         win_start: c_int,
+        kmode: c_int,
+        vmode: c_int,
+        kscale: *const f32,
+        vscale: *const f32,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_kv_append_rows_win(
@@ -421,6 +431,8 @@ unsafe extern "C" {
         v: *const f32,
         kc: *mut f32,
         vc: *mut f32,
+        ks: *mut f32,
+        vs: *mut f32,
         nkv: c_int,
         hd: c_int,
         pos0: c_int,
