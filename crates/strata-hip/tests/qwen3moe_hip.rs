@@ -246,38 +246,45 @@ fn the_expert_bucketed_chunks_are_the_token_by_token_rows() {
         5, 17, 3, 90, 41, 8, 63, 2, 11, 70, 33, 4, 58, 26, 9, 81, 14, 47, 22,
     ];
     let last = TOKENS.len() - 1;
-    for weight in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q2K] {
-        let cfg = Cfg {
-            n_layer: 3,
-            weight,
-            ..Cfg::base(Family::Qwen3Moe, 77)
-        };
-        let path = model_file(&cfg);
-        let set = GgufSet::open(&path).expect("open");
-        // every expert in host memory (budget 0): the bucketed path runs only when the experts are offloaded
-        let mut a =
-            HipQwen3Moe::load_offload(Hip::open().expect("HIP"), &set, 64, 0).expect("model");
-        let rows: Vec<Vec<f32>> = TOKENS
-            .iter()
-            .map(|&t| a.forward(t).expect("forward"))
-            .collect();
-        let mut p =
-            HipQwen3Moe::load_offload(Hip::open().expect("HIP"), &set, 64, 0).expect("model");
-        assert!(p.offloaded_bytes() > 0, "the experts are in host memory");
-        assert_eq!(
-            p.expert_bucketed(),
-            weight != GgmlType::Q2K,
-            "{}: the path the test is about",
-            weight.name()
-        );
-        p.prefill(&TOKENS[..last]).expect("prefill");
-        assert_eq!(
-            p.forward(TOKENS[last]).expect("last"),
-            rows[last],
-            "{}: chunked rows differ from token by token",
-            weight.name()
-        );
-        drop(set);
-        let _ = std::fs::remove_file(&path);
+    // the 256-wide fixture (one block per row) and a wider one (gate/up 2 blocks per row, down 3 blocks, so the per-block
+    // float chain, the activation offsets and the lanes kernel's partial rows are all exercised)
+    let shapes = [(256usize, 256usize, 77u64), (512, 768, 78)];
+    for (e, nff, seed) in shapes {
+        for weight in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q2K] {
+            let cfg = Cfg {
+                n_layer: 3,
+                weight,
+                e,
+                nff,
+                ..Cfg::base(Family::Qwen3Moe, seed)
+            };
+            let path = model_file(&cfg);
+            let set = GgufSet::open(&path).expect("open");
+            // every expert in host memory (budget 0): the bucketed path runs only when the experts are offloaded
+            let mut a =
+                HipQwen3Moe::load_offload(Hip::open().expect("HIP"), &set, 64, 0).expect("model");
+            let rows: Vec<Vec<f32>> = TOKENS
+                .iter()
+                .map(|&t| a.forward(t).expect("forward"))
+                .collect();
+            let mut p =
+                HipQwen3Moe::load_offload(Hip::open().expect("HIP"), &set, 64, 0).expect("model");
+            assert!(p.offloaded_bytes() > 0, "the experts are in host memory");
+            assert_eq!(
+                p.expert_bucketed(),
+                weight != GgmlType::Q2K,
+                "{}: the path the test is about",
+                weight.name()
+            );
+            p.prefill(&TOKENS[..last]).expect("prefill");
+            assert_eq!(
+                p.forward(TOKENS[last]).expect("last"),
+                rows[last],
+                "{}: chunked rows differ from token by token",
+                weight.name()
+            );
+            drop(set);
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

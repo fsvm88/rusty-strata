@@ -47,12 +47,15 @@ fn the_bucketed_prefill_timing() {
     };
     let set = GgufSet::open(std::path::Path::new(&path)).expect("open");
     let tok = strata_tok::Tokenizer::from_gguf(&set).expect("tokenizer");
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ai-docs/");
-    let mut text = String::new();
-    for f in ["architecture.md", "vision.md"] {
-        text.push_str(&std::fs::read_to_string(format!("{root}{f}")).expect("read"));
-    }
-    let ids = tok.encode(&text, false).expect("encode");
+    // a fixed paragraph, so the routing (and the recorded numbers) do not move with the docs
+    let text = "A local language model server runs one forward pass per token. The prompt is read in chunks, \
+        and every chunk routes each token to a few experts of the mixture. Tokens that share an expert can share \
+        its weights when they are batched together, so a chunk reads each expert once instead of once per token. \
+        The server keeps the answer identical: the same logits, the same tokens, the same cache state. Only the \
+        time changes, and the time is measured on the same machine, in the same order, with the same prompt, over \
+        five repetitions. Median and range are reported, and nothing is claimed beyond them. A model that does not \
+        fit in video memory keeps its experts in host memory, and the kernels read them over the bus.";
+    let ids = tok.encode(text, false).expect("encode");
     let prompt: Vec<u32> = ids[..48].to_vec();
     let offload: Option<u64> = std::env::var("STRATA_HIP_EXPERT_MIB")
         .ok()
