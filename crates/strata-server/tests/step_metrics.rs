@@ -325,10 +325,39 @@ fn slot_ops_and_reused_tokens_count() {
         ),
         Some(7.0)
     );
-    assert!(
-        !t.contains(r#"kind="checkpoint""#),
-        "checkpoint reuse is not wired"
+    // no backend reported a checkpoint split: the kind is absent, not zero (S23-R018)
+    assert!(!t.contains(r#"kind="checkpoint""#), "{t}");
+}
+
+// covers S23-R014
+#[test]
+fn the_checkpoint_kind_splits_the_reuse_and_the_kinds_sum_to_it() {
+    let m = Metrics::new("m", 128);
+    m.extras(
+        0,
+        strata_server::metrics::Extras {
+            reused: 10,
+            ..Default::default()
+        },
     );
+    m.steps(&StepStats {
+        reused_checkpoint: Some(4),
+        ..StepStats::default()
+    });
+    let t = m.prometheus();
+    assert_valid_exposition(&t);
+    let kind = |k: &str| {
+        value(
+            &t,
+            &format!(r#"strata:prompt_cache_reused_tokens_total{{model_name="m",kind="{k}"}}"#),
+        )
+    };
+    assert_eq!(
+        kind("prefix"),
+        Some(6.0),
+        "the reuse minus its checkpoint part"
+    );
+    assert_eq!(kind("checkpoint"), Some(4.0));
 }
 
 // covers S23-R015
@@ -595,21 +624,21 @@ fn a_split_decoder_never_double_counts_phases_and_forward() {
 }
 
 /// Series the CPU synthetic engine must expose, and ones it cannot supply (S23-R018).
-const CPU_WIRED: [&str; 5] = [
+const CPU_WIRED: [&str; 6] = [
     r#"phase="forward""#,
     r#"phase="sample""#,
     "strata:model_info",
     "strata:load_seconds",
     "strata:http_requests_total",
+    r#"kind="checkpoint""#,
 ];
-const CPU_NOT_WIRED: [&str; 8] = [
+const CPU_NOT_WIRED: [&str; 7] = [
     r#"phase="embed""#,
     r#"phase="layers_device""#,
     r#"phase="layers_cpu""#,
     r#"phase="head""#,
     "strata:expert_cache_hits_total",
     "strata:kv_bytes",
-    r#"kind="checkpoint""#,
     "strata:oom_retries_total",
 ];
 

@@ -353,6 +353,50 @@ fn the_root_checkpoint_survives_the_snapshot_rotation() {
     );
 }
 
+// covers S10-R011, S23-R014
+/// A reuse that mounts a schedule checkpoint is reported as such (`StepStats::reused_checkpoint`); an identical repeat
+/// that mounts the prompt's own end is the prefix kind (`Some(0)`).
+#[test]
+fn a_checkpoint_hit_is_reported_apart_from_a_prompt_end_hit() {
+    let path = fixture("ckind");
+    let mut p1 = vec![10u32, 11, 12, 13, 14, 15, 16, 17];
+    p1.extend([TURN, 20, 21, TURN, 22, 23]);
+    let mut p2 = p1[..8].to_vec(); // the checkpoint before the final message, then an edited final message
+    p2.extend([TURN, 30, 31, TURN, 22, 23]);
+    let e = engine_at(
+        &path,
+        6,
+        Schedule {
+            every: 0,
+            root: 0,
+            message_boundary: true,
+            message_min_prefix: 8,
+            message_max_tail: 4,
+            ..Schedule::default()
+        },
+    );
+    run(&e, p1.clone());
+    let (_, edited) = run(&e, p2.clone());
+    let (_, repeat) = run(&e, p1.clone());
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(edited.cached_tokens, 8);
+    assert_eq!(
+        edited.steps.reused_checkpoint,
+        Some(8),
+        "the reuse came from the checkpoint"
+    );
+    assert_eq!(
+        repeat.cached_tokens,
+        p1.len(),
+        "the identical prompt mounts its own end"
+    );
+    assert_eq!(
+        repeat.steps.reused_checkpoint,
+        Some(0),
+        "a prompt-end snapshot is the prefix kind, reported as zero checkpoint tokens"
+    );
+}
+
 // covers S10-R011
 #[test]
 fn the_message_boundary_checkpoint_serves_an_edited_last_message() {

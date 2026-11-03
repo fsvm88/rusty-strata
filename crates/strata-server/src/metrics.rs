@@ -147,7 +147,10 @@ struct Strata {
     prefill_rate: Hist,
     decode_rate: Hist,
     phase: [Option<f64>; 6],
+    /// Every prompt token the engines' prefix caches served (checkpoints included).
     reused_prefix: u64,
+    /// The part of `reused_prefix` served from a schedule checkpoint; `None` until a backend reports it (S23-R014).
+    reused_checkpoint: Option<u64>,
     reused_slot: u64,
     /// `[op][result]`: op save/restore, result ok/error.
     slot_ops: [[u64; 2]; 2],
@@ -182,6 +185,7 @@ impl Default for Strata {
             decode_rate: Hist::new(&RATE_BUCKETS),
             phase: [None; 6],
             reused_prefix: 0,
+            reused_checkpoint: None,
             reused_slot: 0,
             slot_ops: [[0; 2]; 2],
             http: BTreeMap::new(),
@@ -635,12 +639,23 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
         out,
         lab,
         "prompt_cache_reused_tokens_total",
-        "Prompt tokens served without recomputing, by source (prefix = the engine's prefix cache, slot = restored slot files).",
+        "Prompt tokens served without recomputing, by source (prefix = the engine's prefix cache, checkpoint = a schedule \
+         checkpoint of it, slot = restored slot files). prefix excludes the checkpoint tokens; the kinds sum to the reuse.",
         "counter",
         &[
-            (",kind=\"prefix\"".to_owned(), m.reused_prefix as f64),
+            (
+                ",kind=\"prefix\"".to_owned(),
+                m.reused_prefix
+                    .saturating_sub(m.reused_checkpoint.unwrap_or(0)) as f64,
+            ),
             (",kind=\"slot\"".to_owned(), m.reused_slot as f64),
-        ],
+        ]
+        .into_iter()
+        .chain(
+            m.reused_checkpoint
+                .map(|c| (",kind=\"checkpoint\"".to_owned(), c as f64)),
+        )
+        .collect::<Vec<_>>(),
     );
     let ops: Vec<(String, f64)> = [("save", 0), ("restore", 1)]
         .iter()
@@ -1381,6 +1396,7 @@ impl Metrics {
                 *slot = Some(slot.unwrap_or(0) + v);
             }
         };
+        add(&mut m.reused_checkpoint, s.reused_checkpoint);
         add(&mut m.expert_hits, s.expert_cache_hits);
         add(&mut m.expert_misses, s.expert_cache_misses);
         add(&mut m.expert_read_bytes, s.expert_cache_read_bytes);
