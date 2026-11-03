@@ -7,13 +7,12 @@ use strata_gguf::{GgufError, GgufSet, dequantize_row};
 
 use crate::attention::{AttnShape, KvCache, KvFormat};
 use crate::blocks::{
-    AttnWeights, LinearWeights, OutGate, attn_batch, attn_token, delta_gates, gated_head_norm,
-    linear_batch,
+    AttnWeights, LinearWeights, OutGate, attn_batch, attn_token, linear_batch, linear_token,
 };
-use crate::deltanet::{LinearShape, LinearState, conv_step, delta_step};
+use crate::deltanet::{LinearShape, LinearState};
 use crate::linear::Matrix;
 use crate::moe::{ExpertSet, MoeWeights, moe_forward, moe_forward_batch};
-use crate::ops::{rms_norm_weighted, softplus};
+use crate::ops::rms_norm_weighted;
 use crate::rope::{RopeScaling, Sections, read_rope_scaling};
 
 /// Engine errors.
@@ -853,63 +852,28 @@ impl<'a> Qwen35Moe<'a> {
                     },
                     LayerState::Linear(ls),
                 ) => {
-                    let sh = &hp.linear;
-                    let mut qkv_v = vec![0f32; sh.conv_dim()];
-                    let mut z = vec![0f32; sh.value_dim()];
-                    let mut beta_v = vec![0f32; sh.n_v_heads];
-                    let mut alpha_v = vec![0f32; sh.n_v_heads];
-                    qkv.matvec(&cur, &mut qkv_v);
-                    gate.matvec(&cur, &mut z);
-                    beta.matvec(&cur, &mut beta_v);
-                    alpha.matvec(&cur, &mut alpha_v);
-                    tr.trace(&sfx("linear_attn_qkv_mixed"), &qkv_v);
-                    tr.trace(&sfx("z"), &z);
-                    tr.trace(&sfx("alpha"), &alpha_v);
-                    let (bv, g) = delta_gates(&beta_v, &alpha_v, dt_bias, a);
-                    tr.trace(&sfx("beta_sigmoid"), &bv);
-                    // trace only: the softplus stage that delta_gates folds into g
-                    let sp: Vec<f32> = (0..sh.n_v_heads)
-                        .map(|h| softplus(alpha_v[h] + dt_bias[h]))
-                        .collect();
-                    tr.trace(&sfx("a_softplus"), &sp);
-                    tr.trace(&sfx("gate"), &g);
-                    let mut conv_out = vec![0f32; sh.conv_dim()];
-                    conv_step(sh, ls, &qkv_v, conv_w, &mut conv_out);
-                    tr.trace(&sfx("conv_output_silu"), &conv_out);
-                    {
-                        let kd = sh.key_dim();
-                        let mut qn = conv_out[..kd].to_vec();
-                        let mut kn = conv_out[kd..2 * kd].to_vec();
-                        for h in 0..sh.n_k_heads {
-                            crate::ops::l2_norm(
-                                &mut qn[h * sh.head_dim..(h + 1) * sh.head_dim],
-                                hp.eps,
-                            );
-                            crate::ops::l2_norm(
-                                &mut kn[h * sh.head_dim..(h + 1) * sh.head_dim],
-                                hp.eps,
-                            );
-                        }
-                        tr.trace(&sfx("q_conv_predelta"), &qn);
-                        tr.trace(&sfx("k_conv_predelta"), &kn);
-                        tr.trace(&sfx("v_conv_predelta"), &conv_out[2 * kd..]);
-                    }
-                    let mut o = vec![0f32; sh.value_dim()];
-                    delta_step(sh, ls, &conv_out, &g, &bv, hp.eps, &mut o);
-                    // per-head RMS norm, gated by SiLU(z) (qwen4exp uses a sigmoid: the one difference between the two delta nets)
-                    let mut normed = vec![0f32; sh.value_dim()];
-                    gated_head_norm(
-                        &o,
-                        &z,
+                    // the shared delta-net arm (S17-R002); `qwen35moe` traces every stage, under its layer suffix
+                    let w = LinearWeights {
+                        qkv,
+                        gate,
+                        conv_w,
+                        dt_bias,
+                        a,
+                        beta,
+                        alpha,
                         norm,
+                        out,
+                    };
+                    linear_token(
+                        &hp.linear,
+                        ls,
+                        &w,
+                        &cur,
                         hp.eps,
-                        sh.head_dim,
                         OutGate::Silu,
-                        &mut normed,
+                        &mut |stage, data| tr.trace(&sfx(stage.name()), data),
+                        &mut mixed,
                     );
-                    tr.trace(&sfx("final_output"), &normed);
-                    out.matvec(&normed, &mut mixed);
-                    tr.trace(&sfx("linear_attn_out"), &mixed);
                 }
                 (
                     Mixer::Attn {

@@ -184,6 +184,114 @@ pub(crate) fn gated_head_norm(
     }
 }
 
+/// The stages of the per-token delta-net arm that a model may trace, with the names `qwen35moe` has always traced them
+/// under (the layer suffix is the caller's). The last four are trace-only values: `qwen35moe` traces them, `qwen4exp`
+/// does not, so its callback ignores them (S17-R002).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinearStage {
+    /// The mixed query/key/value projection.
+    QkvMixed,
+    /// The output gate projection.
+    Z,
+    /// The raw alpha projection.
+    Alpha,
+    /// The sigmoid of beta.
+    BetaSigmoid,
+    /// Trace only: `softplus(alpha + dt_bias)` (the stage `delta_gates` folds into the gate).
+    AlphaSoftplus,
+    /// The decay gate `g`.
+    Gate,
+    /// The convolution output after SiLU.
+    ConvOutput,
+    /// Trace only: the query after its L2 norm, before the delta rule.
+    QPredelta,
+    /// Trace only: the key after its L2 norm, before the delta rule.
+    KPredelta,
+    /// Trace only: the value slice of the convolution output.
+    VPredelta,
+    /// The gated per-head norm output.
+    FinalOutput,
+    /// The output projection (the arm's result).
+    LinearOut,
+}
+
+impl LinearStage {
+    /// The tensor name this stage is traced under, before the layer suffix.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::QkvMixed => "linear_attn_qkv_mixed",
+            Self::Z => "z",
+            Self::Alpha => "alpha",
+            Self::BetaSigmoid => "beta_sigmoid",
+            Self::AlphaSoftplus => "a_softplus",
+            Self::Gate => "gate",
+            Self::ConvOutput => "conv_output_silu",
+            Self::QPredelta => "q_conv_predelta",
+            Self::KPredelta => "k_conv_predelta",
+            Self::VPredelta => "v_conv_predelta",
+            Self::FinalOutput => "final_output",
+            Self::LinearOut => "linear_attn_out",
+        }
+    }
+}
+
+/// The per-token gated delta-net arm of one token (S17-R002): the four projections, the gates, the convolution, the
+/// delta rule and the gated per-head norm, then the output projection into `out` (`n_embd` values). `trace` receives
+/// every stage in the order `qwen35moe` has always traced them; the trace-only stages are computed here, as they were
+/// there, and do not feed the arithmetic.
+#[allow(clippy::too_many_arguments)] // the arm: shape, state, weights, input, eps, gate, trace, output
+pub(crate) fn linear_token(
+    sh: &crate::deltanet::LinearShape,
+    ls: &mut crate::deltanet::LinearState,
+    w: &LinearWeights<'_>,
+    x: &[f32],
+    eps: f32,
+    act: OutGate,
+    trace: &mut dyn FnMut(LinearStage, &[f32]),
+    out: &mut [f32],
+) {
+    let mut qkv_v = vec![0f32; sh.conv_dim()];
+    let mut z = vec![0f32; sh.value_dim()];
+    let mut beta_v = vec![0f32; sh.n_v_heads];
+    let mut alpha_v = vec![0f32; sh.n_v_heads];
+    w.qkv.matvec(x, &mut qkv_v);
+    w.gate.matvec(x, &mut z);
+    w.beta.matvec(x, &mut beta_v);
+    w.alpha.matvec(x, &mut alpha_v);
+    trace(LinearStage::QkvMixed, &qkv_v);
+    trace(LinearStage::Z, &z);
+    trace(LinearStage::Alpha, &alpha_v);
+    let (bv, g) = delta_gates(&beta_v, &alpha_v, w.dt_bias, w.a);
+    trace(LinearStage::BetaSigmoid, &bv);
+    let sp: Vec<f32> = (0..sh.n_v_heads)
+        .map(|h| softplus(alpha_v[h] + w.dt_bias[h]))
+        .collect();
+    trace(LinearStage::AlphaSoftplus, &sp);
+    trace(LinearStage::Gate, &g);
+    let mut conv_out = vec![0f32; sh.conv_dim()];
+    conv_step(sh, ls, &qkv_v, w.conv_w, &mut conv_out);
+    trace(LinearStage::ConvOutput, &conv_out);
+    {
+        let kd = sh.key_dim();
+        let mut qn = conv_out[..kd].to_vec();
+        let mut kn = conv_out[kd..2 * kd].to_vec();
+        for h in 0..sh.n_k_heads {
+            crate::ops::l2_norm(&mut qn[h * sh.head_dim..(h + 1) * sh.head_dim], eps);
+            crate::ops::l2_norm(&mut kn[h * sh.head_dim..(h + 1) * sh.head_dim], eps);
+        }
+        trace(LinearStage::QPredelta, &qn);
+        trace(LinearStage::KPredelta, &kn);
+        trace(LinearStage::VPredelta, &conv_out[2 * kd..]);
+    }
+    let mut o = vec![0f32; sh.value_dim()];
+    delta_step(sh, ls, &conv_out, &g, &bv, eps, &mut o);
+    let mut normed = vec![0f32; sh.value_dim()];
+    gated_head_norm(&o, &z, w.norm, eps, sh.head_dim, act, &mut normed);
+    trace(LinearStage::FinalOutput, &normed);
+    w.out.matvec(&normed, out);
+    trace(LinearStage::LinearOut, out);
+}
+
 /// The projections and the norm gains of one gated-attention layer (S17-R002): the query projection yields
 /// `n_head` heads of `2 * head_dim` values (the query, then the output gate).
 pub(crate) struct AttnWeights<'a> {

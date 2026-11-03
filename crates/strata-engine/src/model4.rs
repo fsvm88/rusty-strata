@@ -11,10 +11,10 @@ use strata_gguf::{GgufSet, Value};
 
 use crate::attention::{AttnShape, KvCache, KvFormat};
 use crate::blocks::{
-    AttnWeights, LinearWeights, OutGate, attn_batch, attn_token, delta_gates, gated_head_norm,
-    linear_batch,
+    AttnWeights, LinearStage, LinearWeights, OutGate, attn_batch, attn_token, linear_batch,
+    linear_token,
 };
-use crate::deltanet::{LinearShape, conv_step, delta_step};
+use crate::deltanet::LinearShape;
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, NoTrace, Tracer, ensure_finite, experts, f32_tensor, key_f, key_u,
@@ -847,39 +847,35 @@ impl<'a> Qwen4Exp<'a> {
                     },
                     LayerState::Linear(ls),
                 ) => {
-                    let sh = &hp.linear;
-                    let (mut qkv_v, mut z) =
-                        (vec![0f32; sh.conv_dim()], vec![0f32; sh.value_dim()]);
-                    let (mut beta_v, mut alpha_v) =
-                        (vec![0f32; sh.n_v_heads], vec![0f32; sh.n_v_heads]);
-                    qkv.matvec(&cur, &mut qkv_v);
-                    gate.matvec(&cur, &mut z);
-                    beta.matvec(&cur, &mut beta_v);
-                    alpha.matvec(&cur, &mut alpha_v);
-                    tr.trace(&sfx("linear_attn_qkv_mixed"), &qkv_v);
-                    tr.trace(&sfx("z"), &z);
-                    tr.trace(&sfx("alpha"), &alpha_v);
-                    let (bv, g) = delta_gates(&beta_v, &alpha_v, dt_bias, a);
-                    tr.trace(&sfx("beta_sigmoid"), &bv);
-                    tr.trace(&sfx("gate"), &g);
-                    let mut conv_out = vec![0f32; sh.conv_dim()];
-                    conv_step(sh, ls, &qkv_v, conv_w, &mut conv_out);
-                    tr.trace(&sfx("conv_output_silu"), &conv_out);
-                    let mut o = vec![0f32; sh.value_dim()];
-                    delta_step(sh, ls, &conv_out, &g, &bv, hp.eps, &mut o);
-                    let mut normed = vec![0f32; sh.value_dim()];
-                    gated_head_norm(
-                        &o,
-                        &z,
+                    // the shared delta-net arm (S17-R002) with the sigmoid output gate; the trace-only stages that
+                    // `qwen4exp` never traced are dropped here, so its trace names are unchanged
+                    let w = LinearWeights {
+                        qkv,
+                        gate,
+                        conv_w,
+                        dt_bias,
+                        a,
+                        beta,
+                        alpha,
                         norm,
+                        out,
+                    };
+                    linear_token(
+                        &hp.linear,
+                        ls,
+                        &w,
+                        &cur,
                         hp.eps,
-                        sh.head_dim,
                         OutGate::Sigmoid,
-                        &mut normed,
+                        &mut |stage, data| match stage {
+                            LinearStage::AlphaSoftplus
+                            | LinearStage::QPredelta
+                            | LinearStage::KPredelta
+                            | LinearStage::VPredelta => {}
+                            _ => tr.trace(&sfx(stage.name()), data),
+                        },
+                        &mut mixed,
                     );
-                    tr.trace(&sfx("final_output"), &normed);
-                    out.matvec(&normed, &mut mixed);
-                    tr.trace(&sfx("linear_attn_out"), &mixed);
                 }
                 (
                     Mixer::Attn {

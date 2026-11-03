@@ -15,7 +15,7 @@ Support more than `qwen4exp` without turning the engine into a pile of special c
 
 ## Requirements
 - **S17-R001 Arch registry:** `general.architecture` string → `ArchSpec { hparams_loader, tensor_map, graph_builder, tokenizer_pre, chat_template_hints }`. Unknown architecture ⇒ clear error listing supported ones (no silent fallback).
-- **S17-R002 Shared building blocks** (**partly**: three blocks are shared by both models and tested, the attention arm (one token and chunk) and the chunk delta-net arm are shared since pass 3, the ungated attention arm of `qwen3moe`/`qwen2moe`/`mixtral` since pass 4, the query/key rope is also used by the MTP draft layer and the QSA indexer, the MoE router and expert pieces are single-sourced; the per-token delta-net arm and the other blocks are still per model or not started, see the status below) (each specified once, tested once, reused): `rms_norm`, `rope(kind: normal|neox|mrope|imrope, yarn params)`, `attention(gqa, qk_norm, gate, sliding_window? Sinks?)`, `mla` (later), `gated_delta_net`, `moe(router: softmax|sigmoid|sqrt_softplus, bias, groups, norm_topk, scale; experts: swiglu|…; shared expert (+gate))`, `hyper_connection`, `qsa_indexer`, `ple`, `ffn_dense`. An architecture = a list of layer kinds wired from these blocks by data (`LayerPlan`), not bespoke code, as far as possible.
+- **S17-R002 Shared building blocks** (**partly**: three blocks are shared by both models and tested, the attention arm (one token and chunk) and the chunk delta-net arm are shared since pass 3, the ungated attention arm of `qwen3moe`/`qwen2moe`/`mixtral` since pass 4, the query/key rope is also used by the MTP draft layer and the QSA indexer, the MoE router and expert pieces are single-sourced; the per-token delta-net arm since pass 5; the other pieces are per model or not started, see the status below) (each specified once, tested once, reused): `rms_norm`, `rope(kind: normal|neox|mrope|imrope, yarn params)`, `attention(gqa, qk_norm, gate, sliding_window? Sinks?)`, `mla` (later), `gated_delta_net`, `moe(router: softmax|sigmoid|sqrt_softplus, bias, groups, norm_topk, scale; experts: swiglu|…; shared expert (+gate))`, `hyper_connection`, `qsa_indexer`, `ple`, `ffn_dense`. An architecture = a list of layer kinds wired from these blocks by data (`LayerPlan`), not bespoke code, as far as possible.
 - **S17-R003 Tensor naming/shape contract** per arch derived from the fork's `load_arch_tensors` (as done in S04 for qwen4exp), with validation: missing required tensor ⇒ error naming it; shape mismatch ⇒ error; unexpected extra tensors ⇒ warning. **Partly implemented:** missing-tensor/shape errors and `Hparams::validate` (zero/inconsistent hyperparameters are errors, not panics; qwen35moe and qwen4exp; extra-tensor warning not done).
 - **S17-R004 Order of arrival (decision, ADR 0004):** M0 synthetic tiny models for every block; M1 `qwen35moe` (real model: Qwen3.6-35B-A3B IQ2_M, on disk); M2 `qwen4exp` (target); M3 `qwen3moe`/`qwen2moe`/`mixtral` (plain attention + MoE, high user value, little new code); M4 `deepseek2/3` (MLA) and `gpt-oss`; then by demand. Each new arch requires: a spec delta (graph, tensors, hparams), op-level and model-level oracle vectors, and a GGUF fixture (real small model or synthetic). **Status (synthetic only):** model-level oracle against llama.cpp (CPU, F32 K/V, flash attention off, 9 positions, 96-token synthetic vocabulary, fixtures with provenance in `testdata/oracle/`) for `qwen35moe` (`tests/qwen35moe_synth_oracle.rs`) and for `qwen4exp`, dense and with a PLE block (`tests/qwen4exp_synth_oracle.rs`), tolerance 1e-4 absolute and top-1 agreement at every position: met on the committed fixtures (worst 3.1e-5 for qwen35moe, 1.9e-6 for qwen4exp dense and PLE). Met for imrope sections `1,1,1,1` as well since the S04-R021 fix: the two reproductions are no longer `#[ignore]`d; before the fix they differed by 1.58e-3 (qwen35moe) and 4.3e-4 (qwen4exp). The real-file layer tests (`qwen35moe_oracle.rs`, `qwen4exp_oracle.rs`) were not run in this session. No numbered S04 requirement covers the model-level oracle; the tests are tagged `covers S17-R004` (and `S04-R070` for the qwen4exp logits).
 - **S17-R005 Tokenizers:Partly implemented:** the registry (S02-R016) accepts `gpt2` with `pre` `qwen35`, `qwen2`, `llama-bpe` (and the listed aliases); `Tokenizer::from_gguf` rejects any other `model` or `pre` with a typed error naming it and listing the supported names (tests: `strata-tok/tests/registry.rs`; server load error: `strata-server/tests/tokenizer_pre_error.rs`). Not started: SPM (`model=llama`, Mixtral-style) and any other `pre` (deepseek, gpt-oss, ...). Spec text: registry by `tokenizer.ggml.model` + `pre`: `gpt2/qwen35`, `gpt2/qwen2`, `gpt2/llama-bpe` (S02); then other `pre` values, then SPM/`llama` (Mixtral). Chat templates are data (S03) — no per-arch code except probe-able capabilities.
@@ -179,7 +179,32 @@ Evidence: a temporary per-token logit snapshot (3 seeds, F32 and Q8_0 weights, K
 hashes depend on the platform's `exp`/`sin`/`cos`). The `qwen3moe`, `qwen2moe` and `mixtral` suites (oracle, reference and
 real-file-gated tests included; the real-file ones skip here) pass, and clippy with `-D warnings` is clean.
 
-Still per model, by design: the per-token linear arm (pass 3's reason), and the `LayerPlan`-as-data end state.
+The per-token linear arm was still per model after this pass; pass 5 shares it.
+
+### R002 status (pass 5)
+
+Scope: the per-token delta-net arm that pass 3 left per model (its trace stages differed: `qwen35moe` traces `a_softplus`
+and the three pre-delta values, `qwen4exp` does not).
+
+Changed (`crates/strata-engine/src/blocks.rs`): `LinearStage` (the stages, with the names `qwen35moe` has always traced
+them under) and `blocks::linear_token`, which runs the four projections, the gates, the convolution, the delta rule and the
+gated head norm, and calls `trace` with every stage in `qwen35moe`'s order. The trace-only stages are computed in the arm
+(softplus of alpha plus dt_bias, and the L2-normed query/key slices) and passed to the callback; they do not feed the
+arithmetic. `model.rs` traces every stage under its layer suffix with `OutGate::Silu`; `model4.rs` passes `OutGate::Sigmoid`
+and drops the four stages it never traced, so its trace names are unchanged. This is the closure hook pass 3 said was
+missing; it replaces the flag, so the arm does not need to know which model is tracing.
+
+Cost, stated: the trace-only values are computed on every token, also when no tracer is attached (`qwen4exp` included): one
+softplus per value head and one L2 norm over the query and key widths, a small fraction of the arm's projections. Not timed.
+
+Evidence: a temporary bit-level snapshot over both models, KV F32/F16/Int8, two seeds, F32 and Q8_0 weights for `qwen35moe`
+(`qwen4exp` F32 only, as its file is F32 in the fixture): 324 hashes of untraced per-token logits, traced per-token logits
+and the whole traced stream (every name and value, in order, and the count), `forward_batch_all` and a two-chunk
+`forward_batch` run. All 324 were identical before and after the change; the snapshot was deleted, not kept (its hashes
+depend on the platform's `exp`/`sin`/`cos`). The `qwen35moe` and `qwen4exp` oracle, synthetic and QSA suites pass (the llama.cpp
+trace oracles that need external files skip here, as before). Clippy with `-D warnings` is clean for `strata-engine`.
+
+Still open: the `LayerPlan`-as-data end state (R002's "as far as possible"); the other architectures on R004's list.
 
 ## Test plan
 Per-arch conformance: hparams parse golden; tensor-map validation (good and broken GGUFs, synthetic); graph build smoke; model-level oracle (llama.cpp-fork CPU build in scratch, same GGUF) top-1 agreement; sampling of `LayerPlan` property tests (shapes consistent for random valid hparams).
