@@ -32,10 +32,10 @@ impl Rng {
     }
 }
 
-#[path = "../../strata-gpu/tests/common/fixture.rs"]
-mod fixture;
+#[path = "../../strata-gpu/tests/common/mod.rs"]
+mod gpu_common;
 
-use fixture::{Cfg, Family};
+use gpu_common::fixture::{self, Cfg, Family};
 
 fn tokenizer_meta(vocab: usize) -> Vec<(String, Value)> {
     let tokens: Vec<Value> = (0..vocab).map(|i| Value::Str(format!("t{i}"))).collect();
@@ -373,4 +373,131 @@ fn a_pinned_prefix_survives_an_unrelated_request() {
     gen_stats(&engine, &request(vec![60, 61, 62, 63], 3));
     let (_, stats) = gen_stats(&engine, &three);
     assert_eq!(stats.cached_tokens, 0);
+}
+
+/// The byte-level tokenizer keys: one token per byte, vocabulary 256.
+fn byte_tokenizer_meta() -> Vec<(String, Value)> {
+    let tokens: Vec<Value> = (0..=255u8)
+        .map(|b| Value::Str(strata_tok::byte_to_char(b).to_string()))
+        .collect();
+    vec![
+        ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
+        ("tokenizer.ggml.pre".into(), Value::Str("qwen35".into())),
+        ("tokenizer.ggml.tokens".into(), Value::Array(tokens)),
+        ("tokenizer.ggml.merges".into(), Value::Array(Vec::new())),
+        (
+            "tokenizer.chat_template".into(),
+            Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
+        ),
+    ]
+}
+
+fn recurrent_files(dir: &std::path::Path) -> Vec<(&'static str, std::path::PathBuf)> {
+    use gpu_common::{qwen4, qwen35};
+    let q4 = qwen4::Cfg4 {
+        vocab: 256,
+        extra_meta: byte_tokenizer_meta(),
+        ..qwen4::Cfg4::base(7, qwen4::Kinds4::a(), strata_gguf::GgmlType::Bf16)
+    };
+    let q35 = qwen35::Cfg35 {
+        vocab: 256,
+        extra_meta: byte_tokenizer_meta(),
+        ..qwen35::Cfg35::base(41, qwen4::Kinds4::a(), strata_gguf::GgmlType::Bf16)
+    };
+    let (p4, p35) = (dir.join("q4.gguf"), dir.join("q35.gguf"));
+    std::fs::write(&p4, qwen4::write(&q4)).unwrap();
+    std::fs::write(&p35, qwen35::write(&q35)).unwrap();
+    vec![("qwen4exp", p4), ("qwen35moe", p35)]
+}
+
+// covers S19-R104, S19-R105, S19-R116
+#[test]
+fn the_recurrent_models_reuse_sessions_roll_back_drafts_and_keep_slots() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (name, path) in recurrent_files(dir.path()) {
+        let mk = |opts| {
+            HipEngine::open(&path, name, 64)
+                .expect("hip engine")
+                .with_options(opts)
+        };
+        let engine = mk(HipOptions::default());
+        // a follow-up continues from the live state
+        let (g1, s1) = gen_stats(&engine, &request(vec![5, 17, 3, 90], 5));
+        assert_eq!(s1.cached_tokens, 0, "{name}");
+        let mut ids = vec![5, 17, 3, 90];
+        ids.extend(&g1);
+        ids.extend([7, 11]);
+        let follow = request(ids, 5);
+        let (got, s2) = gen_stats(&engine, &follow);
+        let (want, _) = gen_stats(&mk(HipOptions::default()), &follow);
+        assert!(s2.cached_tokens >= 4, "{name}: cached {}", s2.cached_tokens);
+        assert_eq!(got, want, "{name}: reuse changed the text");
+        // an unrelated request overwrites the live state; the saved session still serves the prefix
+        gen_stats(&engine, &request(vec![200, 201, 202], 3));
+        let (again, s3) = gen_stats(&engine, &follow);
+        assert!(
+            s3.cached_tokens >= 4,
+            "{name}: restored {}",
+            s3.cached_tokens
+        );
+        assert_eq!(again, want, "{name}: a restored session changed the text");
+        // slot file round trip
+        let slot = dir.path().join(format!("{name}.slot"));
+        let info = engine.slot_save(&slot).expect("save");
+        let fresh = mk(HipOptions::default());
+        assert_eq!(
+            fresh.slot_restore(&slot).expect("restore").tokens,
+            info.tokens
+        );
+        let mut more = follow.ids.clone();
+        more.extend(&got);
+        more.extend([33]);
+        let tail = request(more, 4);
+        let (a, _) = gen_stats(&engine, &tail);
+        let (b, sb) = gen_stats(&fresh, &tail);
+        assert_eq!(a, b, "{name}: a restored slot continues differently");
+        assert!(sb.cached_tokens > 0);
+        // lookup drafts never change the text; the window rolls back by a state snapshot
+        let spec = mk(HipOptions {
+            spec_draft: 4,
+            ..HipOptions::default()
+        });
+        let plain = mk(HipOptions::default());
+        // a prompt whose last pair was earlier followed by exactly the token the model produces next (S06-R030)
+        let mut found = None;
+        'fixed: for prefix in [vec![1u32, 2, 3], vec![4, 5, 6, 7], vec![9, 8]] {
+            for (a, b) in [(97u32, 98u32), (65, 66), (200, 201)] {
+                for g in 0..256u32 {
+                    let mut candidate = prefix.clone();
+                    candidate.extend([a, b, g, a, b]);
+                    let (t, _) = gen_stats(&plain, &request(candidate.clone(), 1));
+                    if t.first() == Some(&g) {
+                        found = Some(candidate);
+                        break 'fixed;
+                    }
+                }
+            }
+        }
+        let found = found.expect("the fixture has a fixed point");
+        let mut proposed = 0;
+        for ids in [found, vec![9, 8, 9, 8, 9, 8, 9]] {
+            let req = request(ids, 10);
+            let (p, _) = gen_stats(&plain, &req);
+            let (q, st) = gen_stats(&spec, &req);
+            assert_eq!(q, p, "{name}: drafts changed the text");
+            eprintln!(
+                "{name}: proposed {} accepted {}",
+                st.draft_proposed, st.draft_accepted
+            );
+            proposed += st.draft_proposed;
+        }
+        assert!(
+            proposed > 0,
+            "{name}: a draft was proposed, so the snapshot rollback ran"
+        );
+    }
 }

@@ -698,7 +698,8 @@ impl<'a> HipQwen4<'a> {
         let ratios = hp.ratios.clone();
         let work = Work4::new(&hip, &shape)?;
         let cpu_state = cpu.new_state();
-        Ok(Self {
+        // device allocations are not zeroed: the recurrent and PLE state starts from zeros, as after `reset`
+        let mut model = Self {
             cpu,
             cpu_state,
             hip,
@@ -724,7 +725,9 @@ impl<'a> HipQwen4<'a> {
             shape,
             hp: h,
             pos: 0,
-        })
+        };
+        model.reset();
+        Ok(model)
     }
 
     /// Number of layers on the device.
@@ -1246,4 +1249,172 @@ pub struct HipQwen4<'a> {
     shape: Shape4,
     hp: Hp4,
     pos: usize,
+}
+
+impl HipQwen4<'_> {
+    /// The sequence as one host state over all layers: device layers read back (attention KV cells with the indexer's
+    /// raw and pooled keys, delta-net conv/recurrent state, the PLE history when its block is on the device), the
+    /// others taken from the CPU tail. For slot files and saved sessions (S19-R104 on HIP).
+    ///
+    /// # Errors
+    /// A device readback error.
+    pub fn slot_state(&self) -> Result<strata_engine::model4::SeqState4, HipError> {
+        use strata_engine::attention::{KvCache, KvFormat, KvStore};
+        use strata_engine::deltanet::LinearState;
+        use strata_engine::model::LayerState;
+        let width = self.shape.kvdim;
+        let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
+        let s_len = self.hp.n_v * self.hp.ssm_head * self.hp.ssm_head;
+        let mut layers = Vec::with_capacity(self.cpu_state.layers.len());
+        for (l, tail) in self.cpu_state.layers.iter().enumerate() {
+            if !self.mask[l] {
+                layers.push(tail.clone());
+                continue;
+            }
+            match &self.states[l] {
+                Some(State4::Attn(kv)) => {
+                    let k = self.hip.download_f32(&kv.k, self.pos * width)?;
+                    let v = self.hip.download_f32(&kv.v, self.pos * width)?;
+                    let mut index = strata_engine::qsa::IndexCache::default();
+                    if let (Some(Mixer4::Attn(a)), Some((_, dim, _))) =
+                        (self.layers[l].as_ref().map(|x| &x.mixer), self.index_hp)
+                        && let Some(idx) = &a.index
+                        && self.pos > 0
+                    {
+                        let ratio = self.ratios.get(l).copied().unwrap_or(0).max(1);
+                        index.dim = dim;
+                        index.ratio = ratio;
+                        index.raw = self.hip.download_f32(&idx.raw, self.pos * dim)?;
+                        index.pooled =
+                            self.hip.download_f32(&idx.pooled, self.pos / ratio * dim)?;
+                    }
+                    layers.push(LayerState::Attn(KvCache {
+                        format: KvFormat::F32,
+                        k: KvStore::from_f32(KvFormat::F32, &k, width),
+                        v: KvStore::values_from_f32(KvFormat::F32, &v, width),
+                        index,
+                    }));
+                }
+                Some(State4::Linear(g)) => layers.push(LayerState::Linear(LinearState {
+                    conv: self.hip.download_f32(&g.conv, conv_len)?,
+                    s: self.hip.download_f32(&g.s, s_len)?,
+                })),
+                None => {
+                    return Err(HipError::Invalid(format!("layer {l} has no device state")));
+                }
+            }
+        }
+        let ple_hist = match (&self.ple_hist, &self.ple_hp) {
+            (Some(h), Some(p)) => self.hip.download_f32(
+                h,
+                (p.conv_kernel - 1) * p.ngram * self.shape.hc * self.shape.e,
+            )?,
+            _ => self.cpu_state.ple_hist.clone(),
+        };
+        Ok(strata_engine::model4::SeqState4 {
+            pos: self.pos as u32,
+            layers,
+            ple_hist,
+            prev: self.cpu_state.prev.clone(),
+        })
+    }
+
+    /// Installs a state from [`Self::slot_state`] or a decoded slot.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
+    pub fn install_slot_state(
+        &mut self,
+        state: strata_engine::model4::SeqState4,
+    ) -> Result<(), HipError> {
+        use strata_engine::model::LayerState;
+        let pos = state.pos as usize;
+        if state.layers.len() != self.cpu_state.layers.len() {
+            return Err(HipError::Invalid(format!(
+                "the slot has {} layers, the model {}",
+                state.layers.len(),
+                self.cpu_state.layers.len()
+            )));
+        }
+        if pos > self.context {
+            return Err(HipError::Invalid(format!(
+                "the slot holds {pos} cells, the context is {}",
+                self.context
+            )));
+        }
+        let width = self.shape.kvdim;
+        let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
+        let s_len = self.hp.n_v * self.hp.ssm_head * self.hp.ssm_head;
+        let f32_bytes = |d: &[f32]| -> Vec<u8> { d.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let mut tail = self.cpu.new_state();
+        for (l, layer) in state.layers.into_iter().enumerate() {
+            if !self.mask[l] {
+                tail.layers[l] = layer;
+                continue;
+            }
+            match (layer, &self.states[l]) {
+                (LayerState::Attn(c), Some(State4::Attn(kv))) => {
+                    let (k, v) = (c.k.to_f32(), c.v.to_f32());
+                    if k.len() != pos * width || v.len() != pos * width {
+                        return Err(HipError::Invalid(format!(
+                            "layer {l} of the slot holds {} values, expected {}",
+                            k.len(),
+                            pos * width
+                        )));
+                    }
+                    for (buf, data) in [(&kv.k, &k), (&kv.v, &v)] {
+                        if !data.is_empty() {
+                            self.hip.upload_at(buf, 0, &f32_bytes(data))?;
+                        }
+                    }
+                    if let Some(Mixer4::Attn(a)) = self.layers[l].as_ref().map(|x| &x.mixer)
+                        && let Some(idx) = &a.index
+                    {
+                        if !c.index.raw.is_empty() {
+                            self.hip.upload_at(&idx.raw, 0, &f32_bytes(&c.index.raw))?;
+                        }
+                        if !c.index.pooled.is_empty() {
+                            self.hip
+                                .upload_at(&idx.pooled, 0, &f32_bytes(&c.index.pooled))?;
+                        }
+                    }
+                }
+                (LayerState::Linear(ls), Some(State4::Linear(g))) => {
+                    if ls.conv.len() != conv_len || ls.s.len() != s_len {
+                        return Err(HipError::Invalid(format!(
+                            "layer {l} of the slot has a recurrent state of another shape"
+                        )));
+                    }
+                    self.hip.upload_f32(&g.conv, &ls.conv)?;
+                    self.hip.upload_f32(&g.s, &ls.s)?;
+                }
+                _ => {
+                    return Err(HipError::Invalid(format!(
+                        "layer {l} of the slot is of the wrong kind"
+                    )));
+                }
+            }
+        }
+        if let (Some(h), Some(p)) = (&self.ple_hist, &self.ple_hp) {
+            let want = (p.conv_kernel - 1) * p.ngram * self.shape.hc * self.shape.e;
+            if state.ple_hist.len() != want {
+                return Err(HipError::Invalid(
+                    "the slot's PLE history is of another shape".into(),
+                ));
+            }
+            self.hip.upload_f32(h, &state.ple_hist)?;
+        }
+        tail.pos = state.pos;
+        tail.ple_hist = state.ple_hist;
+        tail.prev = state.prev;
+        self.cpu_state = tail;
+        self.pos = pos;
+        Ok(())
+    }
+
+    /// The model, for binding a decoded slot to it.
+    #[must_use]
+    pub fn cpu(&self) -> &strata_engine::model4::Qwen4Exp<'_> {
+        &self.cpu
+    }
 }

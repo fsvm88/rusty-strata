@@ -1,0 +1,233 @@
+//! Sequence-state round trips of the recurrent HIP models (`qwen35moe`, `qwen4exp`): the state read back from the
+//! device, encoded as a slot file, decoded and installed into a fresh model continues bit-for-bit (S19-R104 on HIP).
+#![allow(missing_docs, dead_code)]
+
+pub struct Rng(u64);
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    pub fn byte(&mut self) -> u8 {
+        (self.next_u64() >> 56) as u8
+    }
+    pub fn unit(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+}
+
+pub fn kquant_rows(
+    rng: &mut Rng,
+    kind: strata_gpu::WeightKind,
+    rows: usize,
+    cols: usize,
+    scale: f32,
+) -> Vec<u8> {
+    use strata_gpu::WeightKind;
+    let bb = kind.block_bytes();
+    let scale_at: &[usize] = match kind {
+        WeightKind::F32 => &[],
+        WeightKind::Q8_0
+        | WeightKind::Q2_0
+        | WeightKind::Iq4Nl
+        | WeightKind::Iq2S
+        | WeightKind::Iq2Xxs
+        | WeightKind::Iq3Xxs
+        | WeightKind::Iq3S
+        | WeightKind::Iq4Xs => &[0],
+        WeightKind::Iq1M => &[],
+        WeightKind::Q4K | WeightKind::Q5K => &[0, 2],
+        WeightKind::Q6K => &[208],
+        WeightKind::Q2K => &[80, 82],
+        WeightKind::Q3K => &[108],
+    };
+    let blocks = rows * cols / kind.block();
+    let mut out = Vec::with_capacity(blocks * bb);
+    for _ in 0..blocks {
+        let start = out.len();
+        out.resize(start + bb, 0);
+        for b in &mut out[start..] {
+            *b = rng.byte();
+        }
+        for &at in scale_at {
+            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
+            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
+            out[start + at..start + at + 2]
+                .copy_from_slice(&strata_gguf::f32_to_f16(d).to_le_bytes());
+        }
+        if kind == WeightKind::Iq1M {
+            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
+            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
+            let bits = u32::from(strata_gguf::f32_to_f16(d));
+            for k in 0..4 {
+                let at = start + 49 + 2 * k;
+                let nib = ((bits >> (4 * k)) & 0xF) as u8;
+                out[at] = (out[at] & 0x0F) | (nib << 4);
+            }
+        }
+    }
+    out
+}
+
+#[path = "../../strata-gpu/tests/common/qwen35.rs"]
+mod qwen35;
+#[path = "../../strata-gpu/tests/common/qwen4.rs"]
+mod qwen4;
+
+use qwen4::{Cfg4, Kinds4};
+use qwen35::Cfg35;
+use strata_engine::slotfile::Slot;
+use strata_gguf::{GgmlType, GgufSet};
+use strata_hip::Hip;
+use strata_hip::model4::{HipQwen4, plan_layers};
+use strata_hip::model35::HipQwen35;
+
+fn hip_or_skip() -> Option<Hip> {
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return None;
+    }
+    Some(Hip::open().expect("hip"))
+}
+
+const SEQ: [u32; 9] = [5, 17, 3, 90, 41, 41, 8, 63, 12];
+
+// covers S19-R104
+#[test]
+fn qwen35moe_state_round_trips_through_a_slot() {
+    if hip_or_skip().is_none() {
+        return;
+    }
+    let cfg = Cfg35::base(41, Kinds4::a(), GgmlType::Bf16);
+    let p = std::env::temp_dir().join(format!("strata-hip-seq35-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen35::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let id = set.model_id().to_string();
+    let n = cfg.n_layer;
+    for split in [1usize, n] {
+        let mut a = HipQwen35::load_split(Hip::open().unwrap(), &set, 16, split).unwrap();
+        let rows: Vec<Vec<f32>> = SEQ.iter().map(|&t| a.forward(t).unwrap()).collect();
+        let mut b = HipQwen35::load_split(Hip::open().unwrap(), &set, 16, split).unwrap();
+        for &t in &SEQ[..5] {
+            b.forward(t).unwrap();
+        }
+        let st = b.slot_state().unwrap();
+        let bytes = Slot::encode_qwen35(&id, &SEQ[..5], &st, &rows[4]);
+        let slot = Slot::decode(&bytes, &id).unwrap();
+        assert_eq!(slot.logits, rows[4]);
+        let restored = slot.into_qwen35(b.cpu()).expect("shape");
+        let mut c = HipQwen35::load_split(Hip::open().unwrap(), &set, 16, split).unwrap();
+        // dirty the target first: the install must replace the whole state
+        for &t in &SEQ[..3] {
+            c.forward(t + 1).unwrap();
+        }
+        c.install_slot_state(restored).unwrap();
+        assert_eq!(c.position(), 5);
+        for (i, &t) in SEQ[5..].iter().enumerate() {
+            assert_eq!(
+                c.forward(t).unwrap(),
+                rows[5 + i],
+                "split {split}: row {}",
+                5 + i
+            );
+        }
+    }
+    let _ = std::fs::remove_file(&p);
+}
+
+// covers S19-R104
+#[test]
+fn qwen4exp_state_round_trips_through_a_slot() {
+    if hip_or_skip().is_none() {
+        return;
+    }
+    // PLE layer and a QSA indexer with a 7-cell dense width: the slot carries PLE history and indexer keys, and the
+    // continuation crosses the first sparse selection
+    let cfg = Cfg4 {
+        ple_layer: Some(2),
+        ple_type: GgmlType::F32,
+        index_ratio: 4,
+        index_heads: 2,
+        index_dim: 32,
+        index_top_k: 4,
+        index_tensors: true,
+        ..Cfg4::base(81, Kinds4::a(), GgmlType::Bf16)
+    };
+    let p = std::env::temp_dir().join(format!("strata-hip-seq4-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen4::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let id = set.model_id().to_string();
+    let full = plan_layers(&set, 16, u64::MAX / 2).unwrap();
+    assert!(full.iter().all(|&b| b));
+    let mut partial = full.clone();
+    for m in partial.iter_mut().skip(2) {
+        *m = false;
+    }
+    for (name, mask) in [("all", full), ("first two", partial)] {
+        let mut a = HipQwen4::load_split(Hip::open().unwrap(), &set, 16, &mask).unwrap();
+        let rows: Vec<Vec<f32>> = SEQ.iter().map(|&t| a.forward(t).unwrap()).collect();
+        let mut b = HipQwen4::load_split(Hip::open().unwrap(), &set, 16, &mask).unwrap();
+        for (i, &t) in SEQ[..5].iter().enumerate() {
+            assert_eq!(
+                b.forward(t).unwrap(),
+                rows[i],
+                "{name}: a second run is deterministic (row {i})"
+            );
+        }
+        b.reset();
+        for &t in &SEQ[..5] {
+            b.forward(t).unwrap();
+        }
+        let st = b.slot_state().unwrap();
+        let bytes = Slot::encode_qwen4(&id, &SEQ[..5], &st, &rows[4]);
+        let slot = Slot::decode(&bytes, &id).unwrap();
+        assert_eq!(slot.logits, rows[4]);
+        let restored = slot.into_qwen4(b.cpu()).expect("shape");
+        let mut c = HipQwen4::load_split(Hip::open().unwrap(), &set, 16, &mask).unwrap();
+        for &t in &SEQ[..3] {
+            c.forward(t + 1).unwrap();
+        }
+        c.install_slot_state(restored).unwrap();
+        assert_eq!(c.position(), 5);
+        for (i, &t) in SEQ[5..].iter().enumerate() {
+            assert_eq!(c.forward(t).unwrap(), rows[5 + i], "{name}: row {}", 5 + i);
+        }
+    }
+    let _ = std::fs::remove_file(&p);
+}
+
+// covers S11-R013
+#[test]
+fn qwen35moe_cpu_tail_layers_see_the_right_positions() {
+    if hip_or_skip().is_none() {
+        return;
+    }
+    let cfg = Cfg35::base(41, Kinds4::a(), GgmlType::Bf16);
+    let p = std::env::temp_dir().join(format!("strata-hip-pos35-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen35::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let cpu = strata_engine::model::Qwen35Moe::load(&set).expect("cpu qwen35");
+    let mut st = cpu.new_state();
+    let want: Vec<Vec<f32>> = SEQ
+        .iter()
+        .map(|&t| cpu.forward(&mut st, t, None).unwrap())
+        .collect();
+    // a CPU tail from layer 1: its attention layer rotates by the position the HIP model must advance
+    let mut m = HipQwen35::load_split(Hip::open().unwrap(), &set, 16, 1).unwrap();
+    let mut worst = 0f32;
+    for (i, &t) in SEQ.iter().enumerate() {
+        let got = m.forward(t).unwrap();
+        let scale = want[i].iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+        for (&g, &w) in got.iter().zip(&want[i]) {
+            worst = worst.max((g - w).abs() / scale);
+        }
+    }
+    eprintln!("qwen35moe split 1, worst relative {worst:e}");
+    assert!(worst < 5e-2, "worst relative {worst:e}");
+    let _ = std::fs::remove_file(&p);
+}

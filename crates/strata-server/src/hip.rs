@@ -123,7 +123,7 @@ impl LoadedModel {
             )),
         }
     }
-    /// The sequence as slot bytes (attention-only models): the device KV read back, the CPU tail taken as it is.
+    /// The sequence as slot bytes: the device state read back, the CPU tail taken as it is.
     fn slot_bytes(
         &self,
         id: &str,
@@ -139,10 +139,8 @@ impl LoadedModel {
                     MoeFamily::Mixtral => Slot::encode_mixtral(id, ids, &st, logits),
                 })
             }
-            _ => Err(strata_hip::HipError::Unsupported(format!(
-                "{} has no HIP slot kind yet",
-                self.arch()
-            ))),
+            Self::Qwen35(m) => Ok(Slot::encode_qwen35(id, ids, &m.slot_state()?, logits)),
+            Self::Qwen4(m) => Ok(Slot::encode_qwen4(id, ids, &m.slot_state()?, logits)),
         }
     }
     /// Installs slot bytes; returns the session's ids and stored logits.
@@ -172,11 +170,17 @@ impl LoadedModel {
                 .map_err(|e| Unsupported(e.to_string()))?;
                 m.install_slot_state(st)?;
             }
-            _ => {
-                return Err(Unsupported(format!(
-                    "{} has no HIP slot kind yet",
-                    self.arch()
-                )));
+            Self::Qwen35(m) => {
+                let st = slot
+                    .into_qwen35(m.cpu())
+                    .map_err(|e| Unsupported(e.to_string()))?;
+                m.install_slot_state(st)?;
+            }
+            Self::Qwen4(m) => {
+                let st = slot
+                    .into_qwen4(m.cpu())
+                    .map_err(|e| Unsupported(e.to_string()))?;
+                m.install_slot_state(st)?;
             }
         }
         Ok((ids, logits))
@@ -601,11 +605,35 @@ impl Engine for HipEngine {
                 },
             }
             reused
-        } else if common == seq.history.len() && req.ids.len() > common {
-            common
+        } else if !seq.history.is_empty() && common == seq.history.len() && req.ids.len() > common {
+            common // the live state already covers the prefix: feed only the rest
         } else {
+            // the state cannot be rolled back: restore the longest saved session that is a prefix, else start over
+            let saved = self
+                .snapshots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .best(&req.ids);
             seq.reset();
-            0
+            match saved {
+                Some((len, bytes)) => {
+                    let id = seq.model_id.clone();
+                    match seq.model.load_slot(&id, &bytes) {
+                        Ok((ids, stored)) => {
+                            seq.history = ids;
+                            if len == req.ids.len() {
+                                seed = Some(stored);
+                            }
+                            len
+                        }
+                        Err(e) => {
+                            seq.failed = true;
+                            return Err(map_step(e));
+                        }
+                    }
+                }
+                None => 0,
+            }
         };
         req.prefill.start(req.ids.len(), reused);
         let mut logits = seed.unwrap_or_default();
@@ -621,7 +649,6 @@ impl Engine for HipEngine {
                 && pin < req.ids.len()
                 && pin > reused
                 && seq.history.len() == pin
-                && seq.model.is_dense()
                 && let Ok(bytes) = seq.model.slot_bytes(&seq.model_id, &seq.history, &logits)
             {
                 self.snapshots
@@ -633,12 +660,21 @@ impl Engine for HipEngine {
             req.prefill.advance(reused + i + 1);
         }
         seq.last.clone_from(&logits);
-        // Lookup drafts (S19-R115) need a rollback to the verify window's start: the attention-only models have one.
-        let max_draft = if seq.model.is_dense() {
-            self.options.spec_draft
-        } else {
-            0
-        };
+        // The state at the prompt's end is a saved session too (S19-R105): an identical repeat or a shorter follow-up
+        // reuses it. `logits` is empty only when nothing was fed (a restored session covering the whole prompt).
+        if !seq.model.is_dense()
+            && req.checkpoint
+            && !logits.is_empty()
+            && let Ok(bytes) = seq.model.slot_bytes(&seq.model_id, &seq.history, &logits)
+        {
+            self.snapshots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(req.ids.clone(), bytes);
+        }
+        // Lookup drafts (S19-R115/R116): a verify window rolls back by truncation (attention-only models) or by a state
+        // snapshot (the recurrent two: correctness, not speed).
+        let max_draft = self.options.spec_draft;
         let sampling = SamplerParams {
             gumbel: self.options.gumbel,
             ..req.sampling
@@ -682,6 +718,22 @@ impl Engine for HipEngine {
             }
             Err(DecodeError::Sampler(s)) => return Err(EngineError::Failed(s.to_string())),
         };
+        if let Some(e) = run.err.take() {
+            run.seq.failed = true; // a rollback failed after the last window
+            return Err(map_step(e));
+        }
+        // keep the recurrent models' new state as a saved session: the next request of the same chat restores it
+        let seq = run.seq;
+        if !seq.model.is_dense()
+            && req.checkpoint
+            && !seq.failed
+            && let Ok(bytes) = seq.model.slot_bytes(&seq.model_id, &seq.history, &seq.last)
+        {
+            self.snapshots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(seq.history.clone(), bytes);
+        }
         Ok(GenStats {
             completion_tokens: produced,
             cached_tokens: reused,
@@ -710,11 +762,25 @@ impl Run<'_> {
     }
 }
 
+/// A verify window's starting point: a position where a rollback is a cache truncation, or the recurrent model's own
+/// state snapshot, where there is nothing to truncate.
+enum RunCheckpoint {
+    /// The attention-only models: `truncate_to` this position.
+    Position(usize),
+    /// A recurrent model: its slot bytes at the checkpoint (`None` when they could not be taken, which fails the
+    /// request on the restore).
+    Snapshot(Option<Vec<u8>>),
+}
+
 impl Decoder for Run<'_> {
-    /// The window's start: a position (the attention-only models roll back by truncation).
-    type Checkpoint = usize;
+    type Checkpoint = RunCheckpoint;
 
     fn feed(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+        if self.err.is_some() {
+            return Err(ModelError::Unsupported(
+                "an earlier device step failed".into(),
+            ));
+        }
         let mut last = None;
         for &t in tokens {
             match self.seq.step(t) {
@@ -731,6 +797,11 @@ impl Decoder for Run<'_> {
     /// (the CPU tail's or the device's own), so a window is a run of steps that keeps every row: correctness, not a
     /// batched-matmul speed claim.
     fn feed_all(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+        if self.err.is_some() {
+            return Err(ModelError::Unsupported(
+                "an earlier device step failed".into(),
+            ));
+        }
         let mut rows = Vec::new();
         for &t in tokens {
             match self.seq.step(t) {
@@ -744,14 +815,40 @@ impl Decoder for Run<'_> {
         Ok(rows)
     }
 
-    fn checkpoint(&self) -> usize {
-        self.seq.history.len()
+    fn checkpoint(&self) -> RunCheckpoint {
+        if self.seq.model.is_dense() {
+            RunCheckpoint::Position(self.seq.history.len())
+        } else {
+            RunCheckpoint::Snapshot(
+                self.seq
+                    .model
+                    .slot_bytes(&self.seq.model_id, &self.seq.history, &self.seq.last)
+                    .ok(),
+            )
+        }
     }
 
-    fn restore(&mut self, ck: &usize) {
-        match self.seq.model.truncate_to(*ck) {
-            Ok(()) => self.seq.history.truncate(*ck),
-            Err(e) => self.err = Some(e),
+    fn restore(&mut self, ck: &RunCheckpoint) {
+        match ck {
+            RunCheckpoint::Position(n) => match self.seq.model.truncate_to(*n) {
+                Ok(()) => self.seq.history.truncate(*n),
+                Err(e) => self.err = Some(e),
+            },
+            RunCheckpoint::Snapshot(Some(bytes)) => {
+                let id = self.seq.model_id.clone();
+                match self.seq.model.load_slot(&id, bytes) {
+                    Ok((ids, logits)) => {
+                        self.seq.history = ids;
+                        self.seq.last = logits;
+                    }
+                    Err(e) => self.err = Some(e),
+                }
+            }
+            RunCheckpoint::Snapshot(None) => {
+                self.err = Some(strata_hip::HipError::Unsupported(
+                    "a recurrent model could not snapshot its state for the draft rollback".into(),
+                ));
+            }
         }
     }
 }
