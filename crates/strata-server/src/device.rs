@@ -310,11 +310,8 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
         return Err(Refusal::RopeScaling);
     }
     for (set, what) in [
-        (req.mtp_path.is_some(), "MTP drafting"),
         (req.expert_cache_mib.is_some(), "an expert cache"),
         (req.kv_resident.is_some(), "a KV residency window"),
-        (req.mtp_draft_vocab.is_some(), "an MTP draft-vocab subset"),
-        (req.spec_adaptive, "the adaptive draft length"),
     ] {
         if set {
             return Err(Refusal::Option(format!(
@@ -333,6 +330,10 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
         e.with_options(crate::hip::HipOptions {
             gumbel: req.gumbel,
             spec_draft: req.lookup_draft,
+            spec_adaptive: req.spec_adaptive,
+            mtp_tuning: req.mtp_tuning,
+            mtp_path: req.mtp_path.map(Path::to_path_buf),
+            mtp_draft_vocab: req.mtp_draft_vocab.map(Path::to_path_buf),
         })
     })
     .map_err(|e| {

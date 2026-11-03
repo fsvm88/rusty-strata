@@ -12,9 +12,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use strata_engine::arch::Arch;
 use strata_engine::model::ModelError;
+use strata_engine::model4::Qwen4Exp;
+use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpSubsetHead, MtpTuning};
 use strata_engine::sampler::SamplerParams;
 use strata_engine::slotfile::Slot;
-use strata_engine::speculate::{DecodeError, DecodeParams, Decoder, DraftAccept, Ending, decode};
+use strata_engine::speculate::{
+    DecodeError, DecodeParams, Decoder, DraftAccept, Drafter, Ending, decode,
+};
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
 use strata_hip::model4::HipQwen4;
@@ -115,6 +119,18 @@ impl LoadedModel {
             Self::Moe(m) => m.hip(),
             Self::Qwen35(m) => m.hip(),
             Self::Qwen4(m) => m.hip(),
+        }
+    }
+    /// One token with its residual stream (`qwen4exp` only).
+    fn forward_residual(
+        &mut self,
+        token: u32,
+    ) -> Result<(Vec<f32>, Vec<f32>), strata_hip::HipError> {
+        match self {
+            Self::Qwen4(m) => m.forward_residual(token),
+            _ => Err(strata_hip::HipError::Unsupported(
+                "only qwen4exp has a residual stream for the MTP draft head".into(),
+            )),
         }
     }
     /// Whether this is one of the attention-only models: position rollback and slot files exist for them.
@@ -230,6 +246,19 @@ impl Seq {
             }
         }
     }
+    /// One token with its residual stream; the sequence is marked failed on an error.
+    fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), strata_hip::HipError> {
+        match self.model.forward_residual(token) {
+            Ok(r) => {
+                self.history.push(token);
+                Ok(r)
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
     /// Reads `tokens` without logits; the sequence is marked failed on an error.
     fn prefill(&mut self, tokens: &[u32]) -> Result<(), strata_hip::HipError> {
         match self.model.prefill(tokens) {
@@ -254,6 +283,8 @@ impl Seq {
 /// A loaded model: the HIP sequence state and the mapping it borrows.
 struct Loaded {
     seq: Mutex<Seq>,
+    /// The mapping as `'static` for the CPU-side draft head; valid while this `Loaded` lives (it owns `set`).
+    view: &'static GgufSet,
     #[allow(dead_code)] // owned only to keep the mapping alive; drops after `seq`
     set: Box<GgufSet>,
 }
@@ -336,6 +367,7 @@ impl Loaded {
                 failed: false,
                 model_id,
             }),
+            view: static_set,
             set,
         })
     }
@@ -354,6 +386,10 @@ pub struct HipEngine {
     cap_bytes: Option<u64>,
     stop: Vec<u32>,
     options: HipOptions,
+    /// The mapped `--mtp` file, opened on first use and kept for the engine's life.
+    mtp_set: Mutex<Option<&'static GgufSet>>,
+    /// The draft head's token subset, read on first use.
+    mtp_ids: Mutex<Option<Vec<u32>>>,
     /// Saved sessions (a `strata_prefix` pin, S10-R011), newest last; dropped with the model.
     snapshots: Mutex<SnapshotCache>,
 }
@@ -365,12 +401,21 @@ const SNAPSHOT_BYTES: usize = 1 << 30;
 const PREFILL_PIECE: usize = 64;
 
 /// Decoding options of the HIP engine.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct HipOptions {
     /// Sampled tokens by Gumbel-max, as the CPU engine's `gumbel`.
     pub gumbel: bool,
     /// Longest prompt-lookup draft verified per step (0 = off; S19-R115).
     pub spec_draft: usize,
+    /// The adaptive MTP draft length (S06 Part B). Draft-only, so the text never changes.
+    pub spec_adaptive: bool,
+    /// The upstream sampled/MTP tuning switches (S06 Part B). Draft-only.
+    pub mtp_tuning: MtpTuning,
+    /// The MTP draft file (`--mtp`); `None` means the model file itself when it carries `mtp.*` tensors (S17-R006).
+    /// Only `qwen4exp` has a draft head; it runs on the CPU against the same weights, fed each token's residual stream.
+    pub mtp_path: Option<PathBuf>,
+    /// The draft head's token subset file (`--mtp-draft-vocab`, S16-R007).
+    pub mtp_draft_vocab: Option<PathBuf>,
 }
 
 impl HipEngine {
@@ -424,6 +469,8 @@ impl HipEngine {
             cap_bytes,
             stop: special.eog,
             options: HipOptions::default(),
+            mtp_set: Mutex::new(None),
+            mtp_ids: Mutex::new(None),
             snapshots: Mutex::new(SnapshotCache::new(SNAPSHOT_ENTRIES, SNAPSHOT_BYTES)),
         })
     }
@@ -447,6 +494,47 @@ impl HipEngine {
             }
             None => "HIP (unloaded)".to_owned(),
         }
+    }
+
+    /// The file the MTP draft head is bound from: `--mtp` (mapped once), else the model file when it carries its own
+    /// `mtp.*` tensors. `None` when there is no head or this model has none (only `qwen4exp` does).
+    fn mtp_source(&self, loaded: &Loaded) -> Result<Option<&'static GgufSet>, EngineError> {
+        if let Some(path) = &self.options.mtp_path {
+            let mut g = self.mtp_set.lock().unwrap_or_else(PoisonError::into_inner);
+            if g.is_none() {
+                let m = GgufSet::open(path)
+                    .and_then(|m| m.check_complete().map(|()| m))
+                    .map_err(|e| EngineError::Failed(format!("{}: {e}", path.display())))?;
+                *g = Some(Box::leak(Box::new(m)));
+            }
+            return Ok(*g);
+        }
+        Ok(strata_engine::mtp::draft_head_report(loaded.view, None)
+            .embedded
+            .then_some(loaded.view))
+    }
+
+    /// The draft head's token subset (`--mtp-draft-vocab`), read and checked once.
+    fn mtp_subset_ids(&self, loaded: &Loaded) -> Result<Option<Vec<u32>>, EngineError> {
+        let Some(path) = &self.options.mtp_draft_vocab else {
+            return Ok(None);
+        };
+        let mut g = self.mtp_ids.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.is_none() {
+            let bytes = std::fs::read(path)
+                .map_err(|e| EngineError::Failed(format!("{}: {e}", path.display())))?;
+            let v = strata_tok::DraftVocab::from_bytes(&bytes)
+                .map_err(|e| EngineError::Failed(format!("{}: {e}", path.display())))?;
+            let n_vocab = loaded
+                .view
+                .tensor_info("token_embd.weight")
+                .and_then(|t| t.dims.get(1).copied())
+                .unwrap_or(self.tok.vocab_size() as u64) as usize;
+            v.check(n_vocab)
+                .map_err(|e| EngineError::Failed(format!("{}: {e}", path.display())))?;
+            *g = Some(v.ids().to_vec());
+        }
+        Ok(g.clone())
     }
 
     fn loaded(&self) -> Result<Arc<Loaded>, EngineError> {
@@ -594,8 +682,18 @@ impl Engine for HipEngine {
             .zip(&req.ids)
             .take_while(|(a, b)| a == b)
             .count();
+        // MTP drafting (S19-R116): only qwen4exp has a draft head; the head needs the residual of every prompt token
+        // (S06-R015) and a reused prefix has none, so MTP turns prefix reuse off, as the CPU engine's MTP does.
+        let mtp_set = if matches!(seq.model, LoadedModel::Qwen4(_)) && self.options.spec_draft > 0 {
+            self.mtp_source(&loaded)?
+        } else {
+            None
+        };
         let mut seed = None;
-        let reused = if seq.model.is_dense() {
+        let reused = if mtp_set.is_some() {
+            seq.reset();
+            0
+        } else if seq.model.is_dense() {
             let mut reused = common.min(req.ids.len() - 1);
             let saved = self
                 .snapshots
@@ -660,12 +758,54 @@ impl Engine for HipEngine {
         };
         req.prefill.start(req.ids.len(), reused);
         let mut logits = seed.unwrap_or_default();
+        let main_cpu = match mtp_set {
+            Some(_) => {
+                Some(Qwen4Exp::load(loaded.view).map_err(|e| EngineError::Failed(e.to_string()))?)
+            }
+            None => None,
+        };
+        let mut mtp_drafter = match (mtp_set, &main_cpu) {
+            (Some(set), Some(main)) => {
+                let mut d = MtpDrafter::load(set, main)
+                    .map_err(|e| EngineError::Failed(e.to_string()))?
+                    .with_options(MtpOptions {
+                        adaptive: self.options.spec_adaptive,
+                        tuning: self.options.mtp_tuning,
+                        ..MtpOptions::default()
+                    });
+                if let Some(ids) = self.mtp_subset_ids(&loaded)? {
+                    d = match MtpSubsetHead::from_model(main, &ids) {
+                        Some(h) => d.with_subset_head(Arc::new(h)),
+                        None => d.with_draft_vocab(&ids),
+                    };
+                }
+                d.expect_prompt(&req.ids)
+                    .map_err(|e| EngineError::Failed(e.to_string()))?;
+                Some(d)
+            }
+            _ => None,
+        };
+        let mtp_active = mtp_drafter.is_some();
         // Chunked prefill: only a token whose logits are used goes through the full path (the prompt's last token, and
         // the token that ends a `strata_prefix` pin, whose slot file stores its logits). The rest are read without the
         // head (`prefill`), in pieces so a cancel is seen between them.
         let n = req.ids.len();
         let pin = req.pin.filter(|&p| req.checkpoint && p < n && p > reused);
         let mut at = reused;
+        if let Some(d) = mtp_drafter.as_mut() {
+            // the draft head sees every prompt token's residual stream: one token at a time with the residual
+            for &t in &req.ids {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(cancelled());
+                }
+                let (l, r) = seq.step_residual(t).map_err(map_step)?;
+                d.observe_residuals(&r);
+                logits = l;
+                req.progress.fetch_add(1, Ordering::Relaxed);
+                at += 1;
+                req.prefill.advance(at);
+            }
+        }
         while at < n {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(cancelled());
@@ -712,6 +852,7 @@ impl Engine for HipEngine {
         // Lookup drafts (S19-R115/R116): a verify window rolls back by truncation (attention-only models) or by a state
         // snapshot (the recurrent two: correctness, not speed).
         let max_draft = self.options.spec_draft;
+        let _ = mtp_active;
         let sampling = SamplerParams {
             gumbel: self.options.gumbel,
             ..req.sampling
@@ -724,10 +865,14 @@ impl Engine for HipEngine {
             accept: DraftAccept::Exact,
         };
         let mut lookup = CountedDrafter::new(max_draft);
+        let drafter: &mut dyn Drafter = match mtp_drafter.as_mut() {
+            Some(d) => d,
+            None => &mut lookup,
+        };
         let mut run = Run { seq, err: None };
         let res = decode(
             &mut run,
-            &mut lookup,
+            drafter,
             &req.ids,
             logits,
             &params,
@@ -771,11 +916,12 @@ impl Engine for HipEngine {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(seq.history.clone(), bytes);
         }
+        let mtp_stats = mtp_drafter.as_ref().map(MtpDrafter::stats);
         Ok(GenStats {
             completion_tokens: produced,
             cached_tokens: reused,
-            draft_proposed: lookup.proposed,
-            draft_accepted: lookup.accepted,
+            draft_proposed: mtp_stats.map_or(lookup.proposed, |s| s.proposed),
+            draft_accepted: mtp_stats.map_or(lookup.accepted, |s| s.accepted),
             finish: match ending {
                 Ending::Length => Finish::Length,
                 Ending::Stop => Finish::Stop,
@@ -850,6 +996,42 @@ impl Decoder for Run<'_> {
             }
         }
         Ok(rows)
+    }
+
+    /// The MTP head's input: a qwen4exp sequence returns the residual stream of every token it feeds.
+    fn feed_traced(
+        &mut self,
+        tokens: &[u32],
+        all_rows: bool,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
+        if self.err.is_some() {
+            return Err(ModelError::Unsupported(
+                "an earlier device step failed".into(),
+            ));
+        }
+        if !matches!(self.seq.model, LoadedModel::Qwen4(_)) {
+            let logits = if all_rows {
+                self.feed_all(tokens)?
+            } else {
+                self.feed(tokens)?
+            };
+            return Ok((logits, None));
+        }
+        let (mut rows, mut residuals, mut last) = (Vec::new(), Vec::new(), Vec::new());
+        for &t in tokens {
+            match self.seq.step_residual(t) {
+                Ok((l, r)) => {
+                    if all_rows {
+                        rows.extend_from_slice(&l);
+                    }
+                    residuals.extend_from_slice(&r);
+                    last = l;
+                }
+                Err(e) => return Err(self.fail(e)),
+            }
+        }
+        self.seq.last.clone_from(&last);
+        Ok((if all_rows { rows } else { last }, Some(residuals)))
     }
 
     fn checkpoint(&self) -> RunCheckpoint {

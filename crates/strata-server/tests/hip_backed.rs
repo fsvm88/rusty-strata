@@ -501,3 +501,55 @@ fn the_recurrent_models_reuse_sessions_roll_back_drafts_and_keep_slots() {
         );
     }
 }
+
+// covers S19-R116
+#[test]
+fn mtp_drafts_on_a_hip_qwen4exp_engine_do_not_change_the_text() {
+    use gpu_common::qwen4;
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = qwen4::Cfg4 {
+        vocab: 256,
+        mtp: true,
+        extra_meta: byte_tokenizer_meta(),
+        ..qwen4::Cfg4::base(7, qwen4::Kinds4::a(), strata_gguf::GgmlType::Bf16)
+    };
+    let path = dir.path().join("q4mtp.gguf");
+    std::fs::write(&path, qwen4::write(&cfg)).unwrap();
+    let draft = 3usize;
+    let cpu = strata_server::cpu::CpuEngine::open_lazy(&path, "cpu", 64)
+        .unwrap()
+        .with_speculation(draft);
+    let prompt: Vec<u32> = (9..25).collect();
+    let req = request(prompt, 8);
+    let (want, st_cpu) = gen_stats(&cpu, &req);
+    assert!(
+        st_cpu.draft_proposed > 0,
+        "the CPU engine drafts with the embedded head"
+    );
+    let mk = |spec_draft| {
+        HipEngine::open(&path, "hip", 64)
+            .unwrap()
+            .with_options(HipOptions {
+                spec_draft,
+                ..HipOptions::default()
+            })
+    };
+    let (off, _) = gen_stats(&mk(0), &req);
+    let (on, st) = gen_stats(&mk(draft), &req);
+    assert_eq!(on, off, "MTP drafts must not change the text (S06-R001)");
+    // not compared with the CPU text: the fixture's IQ kinds run on the tolerance-bounded vendored kernels
+    let _ = want;
+    assert!(
+        st.draft_proposed > 0,
+        "MTP drafts proposed: {}",
+        st.draft_proposed
+    );
+    eprintln!(
+        "HIP MTP: proposed {}, accepted {}",
+        st.draft_proposed, st.draft_accepted
+    );
+}

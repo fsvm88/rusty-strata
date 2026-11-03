@@ -725,6 +725,8 @@ impl<'a> HipQwen4<'a> {
             shape,
             hp: h,
             pos: 0,
+            residual: None,
+            keep_residual: false,
         };
         model.reset();
         Ok(model)
@@ -808,6 +810,19 @@ impl<'a> HipQwen4<'a> {
     /// [`HipError::Invalid`] for a token outside the vocabulary or a full context; [`HipError::Hip`] on a fault.
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, HipError> {
         self.step(token, true)
+    }
+
+    /// Runs one token and returns its logits with the residual stream after the last layer (`hc * e` values), which an
+    /// MTP draft head pairs with the token ids (S06-R015).
+    ///
+    /// # Errors
+    /// As [`Self::forward`].
+    pub fn forward_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), HipError> {
+        self.keep_residual = true;
+        let r = self.step(token, true);
+        self.keep_residual = false;
+        let logits = r?;
+        Ok((logits, self.residual.take().unwrap_or_default()))
     }
 
     /// Reads `tokens` into the sequence without computing logits (prompt prefill: the hyper-connection head and the
@@ -916,6 +931,9 @@ impl<'a> HipQwen4<'a> {
             self.cpu.advance(&mut self.cpu_state, token);
             self.pos += 1;
             return Ok(Vec::new());
+        }
+        if self.keep_residual {
+            self.residual = Some(hip.download_f32(&w.res, s.hc * s.e)?);
         }
         // the hyper-connection head on the device
         hc_mix(hip, &self.head_hc, w, s, self.hp.eps)?;
@@ -1284,6 +1302,9 @@ pub struct HipQwen4<'a> {
     shape: Shape4,
     hp: Hp4,
     pos: usize,
+    /// The residual stream (`hc * e` values) of the token just run, kept for an MTP draft head when requested.
+    residual: Option<Vec<f32>>,
+    keep_residual: bool,
 }
 
 impl HipQwen4<'_> {
