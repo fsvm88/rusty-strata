@@ -375,3 +375,90 @@ taken when the card was idle (load about 30). VRAM during the offload run was ab
 - *Decode* gains nothing from bucketing (one token per launch).
 - *Real-file check against the CPU engine* was not repeated for the new paths in this pass; the real-file check is HIP
   against HIP (per-slot vs bucketed, identical bits).
+
+## Addendum (third pass): KV window timing on HIP
+
+Measured what the open list had as unmeasured. Test: `crates/strata-hip/tests/kv_window_timing_hip.rs` (ignored, hand-run).
+
+**Setup.** Machine: testbox, RX 9070 XT (gfx1201), ROCm 7.2, card idle before the run (GPU 0-8% in rocm-smi). Model:
+real `Qwen3-30B-A3B-Q4_K_M.gguf`. Split K = 13 of 48 layers, fixed for all three configurations from `plan_split` at
+context 4096 and budget 5500 MiB (under the 6 GB cap). Prompt: 2048 deterministic ids, prefilled once per configuration
+(`prefill` plus one `forward` for the last token); each of five repetitions rolls back with `truncate_to(2048)` and
+decodes 32 greedy tokens; only the decode loop is timed, and the logits are hashed after the timer stops.
+
+**Result** (decode ms/token, median of 5 with min..max; prefill wall time; free-VRAM delta from one load each):
+
+| window | VRAM delta (MiB) | prefill (s) | decode ms/token | logits hash | equal to full |
+|---|---|---|---|---|---|
+| full | 5194 | 649.0 | 525.5 (523.7..529.1) | `6078d2f32361eb42` | (reference) |
+| 256 | 4998 | 552.1 | 548.8 (548.3..549.8) | `6078d2f32361eb42` | yes |
+| 1024 | 5038 | 550.2 | 537.3 (536.7..540.0) | `6078d2f32361eb42` | yes |
+
+All five repetitions inside each configuration hash equal, and the 32 greedy token ids equal across configurations.
+Test passed (`2015 s` total). `cargo clippy -D warnings` and `cargo fmt --check` clean on the new test.
+
+**What this says.** The window is bit-identical to the full cache at 2048 cells (logits and tokens), as the first pass
+claimed, and it costs decode time here: +4.4% at window 256 and +2.2% at window 1024. The VRAM column is a free-memory
+difference from one load per configuration, not a clean saving: the 256 and 1024 windows read 196 and 156 MiB less than
+the full cache in this single run, which is in the noise of the allocator, so no memory-saving figure is claimed beyond
+the earlier process-VRAM measurement (S07-R005). Only the window values are repeated; the full-vs-window
+gap is one run per configuration, not a repeated comparison.
+
+**Discrepancies, stated rather than explained.** The decode here is about 525 ms/token at split 13, while the first addendum
+above reports 112 ms/token at 13 layers resident (a shorter context and a different measurement setup). The cause is not
+established. The run overlapped other host load (load average about 5 to 11 on 32 cores during the run) and the 17 GB file
+is read through the page cache for the CPU tail; neither was isolated. Treat the absolute numbers as this run only.
+
+**The server refuses the window on HIP.** `strata serve --model Qwen3-30B-A3B-Q4_K_M.gguf --device hip --kv-resident 256`
+exits at startup with "a KV residency window is not on the HIP engine (first slice, S11-R013)". The refusal is in
+`crates/strata-server/src/device.rs` (`hip_attempt`), which runs before `HipEngine::open_full` (that call does take the
+window). This contradicts the second-pass text above, which records the attention-only window as built. Not fixed here
+(engine code is out of scope for this measurement); the window is reachable through the library only.
+
+## Addendum (fourth pass): MTP acceptance and speed on real English text (Swift IQ2_XS pack)
+
+Driver (not in the repo; scratch): one `strata serve` per (device, config) on port 8093, greedy chat completions with
+`chat_template_kwargs.enable_thinking = false`, `max_tokens` 144, `server.api_monitor` on, `model.prompt_cache = 0`.
+Three prompts (a bill-to-law explainer, a 300-word lighthouse story, a houseplant repotting guide), 3 reps each, one
+discarded warm-up. Every measured request produced the full 144 tokens (finish `length`). Pack: Swift IQ2_XS first shard;
+draft file `mtp-q2_0.gguf`; draft vocab `data/draft_vocab.bin` (English + CJK, 106,299 ids), and without it.
+
+Decode rate per request = 143 / (wall - time to first token), from `/api/requests`. Acceptance = `drafts` log lines
+(accepted / proposed, summed over the nine measured requests). Machine: testbox, 62 GB RAM with a 68 GB pack, so the
+CPU runs page the pack; load average 17 to 20 on 32 cores during the MTP runs (our server, not foreign work).
+
+**CPU (no GPU), 144 tokens, 3 prompts x 3 reps**
+
+| config | decode tok/s, pooled median (min..max) | draft proposed / accepted | acceptance | text equal to plain |
+|---|---|---|---|---|
+| plain | 1.96 (1.81..1.96) | - | - | (reference) |
+| `--mtp` | 0.98 (0.74..1.07) | 1521 / 786 | 51.7% (38.3% to 66.7% by prompt) | yes, all nine |
+| `--mtp --mtp-draft-vocab` | **3 requests only** (rep 0, prompts 0 to 2) | 516 / 259 | 50.2% | not checked (no saved text) |
+
+The vocab config was stopped by the coordinator after three requests; rep 1 prompt 0 was cut off by the stop and is
+excluded. Its wall-clock rates (144 tokens over the whole request, prefill included) were 0.82, 0.69 and 0.87 tok/s, so
+these are not comparable to the decode-only figures above; they show no visible speed change against `--mtp`.
+
+**HIP (RX 9070 XT), 144 tokens, 3 prompts x 3 reps, split 6 of 48 layers under a 5500 MiB plan budget**
+
+Device VRAM for the whole process was 6.98 GB (`rocm-smi`, one server; the card had about 1.3 GB of other use). That is
+over the 6 GB default but inside the 12 GB allowance the user gave for these runs, so the HIP results use that allowance.
+
+| config | decode tok/s, pooled median (min..max) | draft proposed / accepted | acceptance | text equal to plain |
+|---|---|---|---|---|
+| plain | 1.92 (1.86..1.96) | - | - | (reference) |
+| `--mtp` | 0.84 (0.54..0.94) | 1608 / 758 | 47.1% (36.4% to 55.3% by prompt) | yes, all nine |
+| `--mtp --mtp-draft-vocab` | not run (stopped at the start of the config, per the coordinator's direction) | - | - | - |
+
+**Protocol corrections (stated, not hidden).** The first HIP plain attempt repeated the warm-up prompt and the device
+reused the whole prompt (`cached_tokens` 54 on that repeat), so its numbers were discarded. The runs above add a
+per-request leading system line ("Request rep<r>-prompt<p>.") so no request shares a live prefix; every measured request
+then shows `cached_tokens` 0. The CPU runs were made before that change and had `cached_tokens` 0 without it. The CPU
+and HIP texts therefore differ (different leading line), so text equality is checked within a device only.
+
+**What this says.** On this pack and these prompts, MTP drafting gives about 47 to 52% acceptance but roughly halves
+decode speed on both the CPU and HIP (1.96 to 0.98 tok/s; 1.92 to 0.84 tok/s), and the draft vocabulary changes neither
+the speed nor the greedy text in the three requests measured. The accepted fraction on the English prompts is about the
+same as the earlier server runs on prose and code. The CPU and HIP plain rates are equal within the run-to-run spread.
+Limits: three prompts; medians over three reps of each prompt; one server start per config; the MTP runs overlapped a
+load average of about 17; the vocab HIP config was not run; no timing for a longer context.
