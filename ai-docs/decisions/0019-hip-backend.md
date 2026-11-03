@@ -1,6 +1,6 @@
 # ADR 0019: the HIP (ROCm) backend
 
-Status: **implemented, first slice**; **server features and kernel speed added** (see "Addendum" at the end). The scope is all five shipped architectures — `qwen3moe`, `qwen2moe`,
+Status: **implemented** (first slice; server features, batched/offload/window paths and kernel speed: see the Addendum at the end for what is built and what is still open). The scope is all five shipped architectures — `qwen3moe`, `qwen2moe`,
 `mixtral`, `qwen35moe` and `qwen4exp` — on an AMD GPU (layer/device-layer split to fit a budget), with the CPU reference's
 arithmetic orders, strict parity tests on the synthetic fixtures and real-file runs on Qwen3-30B Q4_K_M, Qwen1.5-MoE
 Q2_K, Mixtral-8x7B Q2_K, Qwen3.6-35B IQ2_M and the Swift IQ2_XS pack under the 6 GB cap; the remaining device features of
@@ -177,7 +177,48 @@ machine was shared so the CPU row moves between runs)**
   device layer; the K-quant matvec is still 62% of the device kernel time (30 us average), and the CPU tail of 35 layers
   is now the larger cost. No claim is made about the full model on the device (it does not fit the 6 GB cap).
 
-**Still open** (not built; each is a typed refusal or absent): batched-matmul prefill (the chunk kernels of S19-R107/R108);
-a KV residency window (`--kv-resident`, S07-R005); an expert cache (S08); KV formats other than f32; rope scaling; MTP
-drafting on `qwen4exp` and `--mtp-draft-vocab`; the device-side expert dispatch that would remove the per-layer host
-sync; the vendored native kernels (IQ4_NL/IQ4_XS/Q2_0) are not CPU-exact.
+**Built after the first addendum text (same day)**
+- *Token-batched, device-routed path* for `qwen3moe`, `qwen2moe`, `mixtral` (`step_rows`): up to 16 token rows per launch
+  (`blockIdx.y` is the token), the routed expert of each token chosen **on the device** from the router's ids (no
+  per-layer host sync), causal attention per row, shared-expert gate on the device. Every output element is the
+  single-token kernel's arithmetic, so a chunk equals token-by-token **bit for bit** (`tests/rows_hip.rs`: 9 weight
+  kinds with indirect experts, norm/rope/KV/attention/router/accumulate against one-token launches; `dense_seq_hip.rs`:
+  prefill chunks at Q8_0, Q2_K and F32). Falls back to the one-token path when a matrix has only a vendored native
+  kernel (IQ4_NL/IQ4_XS/Q2_0). The recurrent models still step one token at a time.
+- *Expert offload* (the HIP form of the expert cache, S08): `--expert-cache-mib N` / `device.expert_cache_mib` keeps N MiB
+  of routed experts in video memory and puts the rest in **pinned host memory the kernels read over the bus** (zero copy),
+  so **every layer runs on the device** with no CPU tail. Works on all five architectures (placement is by load order;
+  `Hip::set_expert_vram_budget`). `POST /v1/vram` resizes by reloading with the new split of experts. Synthetic tests: the
+  text is identical with all experts in host memory on every architecture, and across a resize.
+- *KV residency window* (`--kv-resident N`, S07-R005) on the attention-only models: a ring of N cells per layer on the
+  device plus the full history in coherent pinned host memory that the attention kernel reads for the older cells;
+  bit-identical to the full cache (windows 1/4/7, token by token, prefill chunks longer than the window, rollbacks inside
+  and past it, slot round trips: `dense_seq_hip.rs`). A bug found on the way: chunk rows write the ring from separate
+  blocks, so cells that a later cell of the chunk overwrites must not be written (they raced). The recurrent engines refuse
+  a window (typed). Not measured: process VRAM saved, and the PCIe cost of long windows.
+- *MTP drafting on `qwen4exp`* (the model's own `mtp.*` head or `--mtp`, `--mtp-draft-vocab`, adaptive length): the head
+  runs on the CPU against a second view of the same mapped weights, fed each token's residual stream from the device;
+  prefix reuse is off while MTP is on (as on the CPU and wgpu engines). Synthetic evidence only (21 drafts proposed, text
+  unchanged; the verify window rolls back by a state snapshot).
+
+**Speed, real Qwen3-30B-A3B Q4_K_M (`tests/bench_hip.rs`; the card was free, up to 13 GiB used)**
+| configuration | prompt (no logits) | decode |
+| --- | --- | --- |
+| CPU engine | 111 ms/token (9.0 tok/s) | 113 ms/token (8.9 tok/s) |
+| 13/48 layers on the device (5500 MiB) | 83 ms/token | 105 ms/token (9.5 tok/s) |
+| 35/48 layers on the device (13000 MiB) | 57 ms/token (17.5 tok/s) | 88 ms/token (11.3 tok/s) |
+| 48/48 layers, 2048 MiB of experts resident, rest over the bus | 61 ms/token | **76 ms/token (13.1 tok/s)** |
+| 48/48 layers, 8192 MiB of experts resident | 47 ms/token | **63 ms/token (16.0 tok/s)** |
+The prompt column is the sustained rate of 16-token chunks; the batched kernels are not compute-tiled (a weight is still
+read once per token row from L2, not once per chunk), so prefill gains less than the wgpu path's tiled kernels. The
+K-quant matvec is still the largest device kernel (about 40 us per call). All rows were measured on a shared machine
+once or twice; treat them as ratios, not benchmarks. Real-file parity (13000 MiB): Qwen3-30B 35/48 layers top-1 5/5 worst
+4.864e-2 (0.59x its floor); Qwen3.6-35B-A3B IQ2_M **40/40 layers** top-1 5/5 worst 6.897e-2; the offload run's last prompt
+row 3.787e-2 against the CPU engine.
+
+**Still open** (not built): a compute-tiled batched matmul that reads each weight sub-block once per chunk (S19-R107/R108);
+batched prefill for the recurrent `qwen35moe`/`qwen4exp` (they step one token at a time; the GDN recurrence is serial per
+token); KV formats other than f32; rope scaling (the wgpu path refuses both too); the router's 1-2 ulp probability
+deviation from the CPU (3 of 18,000 entries) and the device `expf` in the shared-expert gate; the vendored native kernels
+(IQ4_NL/IQ4_XS/Q2_0) are tolerance-bounded, not CPU-exact; the offload and window numbers above are single runs on a
+shared machine.
