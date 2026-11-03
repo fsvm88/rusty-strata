@@ -111,6 +111,9 @@ pub struct StepStats {
     /// Prompt tokens reused from a prompt-cache checkpoint (spec S23-R014, S10-R011); `None` = the backend does not tell
     /// the checkpoints apart. The other reused tokens are the `prefix` kind.
     pub reused_checkpoint: Option<u64>,
+    /// Bytes of attention KV the request's sequence held at its end, on the host (spec S23-R018 `kv_bytes{place=host}`);
+    /// `None` = the backend does not report it. A level: the later value wins on merge.
+    pub kv_host_bytes: Option<u64>,
 }
 
 impl StepStats {
@@ -145,6 +148,7 @@ impl StepStats {
         self.oom_retries = sum(self.oom_retries, other.oom_retries);
         self.spec_rounds = sum(self.spec_rounds, other.spec_rounds);
         self.reused_checkpoint = sum(self.reused_checkpoint, other.reused_checkpoint);
+        self.kv_host_bytes = other.kv_host_bytes.or(self.kv_host_bytes);
         self.drafter = other.drafter.or(self.drafter);
         self.layers_on_device = other.layers_on_device.or(self.layers_on_device);
         self.device_lost = match (self.device_lost, other.device_lost) {

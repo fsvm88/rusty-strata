@@ -109,6 +109,15 @@ impl LoadedModel {
             Self::Qwen4(m) => m.device_layers(),
         }
     }
+    /// The per-token phase split since the last call (S23-R010): the two dense families only; their step ends each
+    /// device part at a readback, so the host timer sees the device work. `qwen35moe` and `qwen4exp` report none.
+    fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
+        match self {
+            Self::Qwen3(m) => Some(m.take_phase_secs()),
+            Self::Moe(m) => Some(m.take_phase_secs()),
+            Self::Qwen35(_) | Self::Qwen4(_) => None,
+        }
+    }
     fn total_layers(&self) -> usize {
         match self {
             Self::Qwen3(m) => m.total_layers(),
@@ -1161,6 +1170,10 @@ enum RunCheckpoint {
 
 impl Decoder for Run<'_> {
     type Checkpoint = RunCheckpoint;
+
+    fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
+        self.seq.model.take_phase_secs()
+    }
 
     fn feed(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         if self.err.is_some() {

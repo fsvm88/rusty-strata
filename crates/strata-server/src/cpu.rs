@@ -203,6 +203,17 @@ impl AnyState {
             Self::Mixtral(s) => s.bytes(),
         }
     }
+
+    /// The attention KV bytes of the sequence (S23-R018): `None` for `qwen4exp`, whose state keeps its KV inside a
+    /// state type that does not split the KV out.
+    fn kv_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Qwen35(s) | Self::Qwen3(s) | Self::Qwen2(s) | Self::Mixtral(s) => {
+                Some(s.kv_bytes())
+            }
+            Self::Qwen4(_) => None,
+        }
+    }
 }
 
 impl AnyModel {
@@ -1120,6 +1131,7 @@ impl Engine for CpuEngine {
                 draft_accepted = drafts.accepted, draft_rounds = drafts.rounds,
                 draft_ms = (drafts.draft_ns as f64 / 1e6 * 10.0).round() / 10.0, "mtp draft time");
         }
+        steps.kv_host_bytes = st.kv_bytes().map(|b| b as u64);
         Ok(GenStats {
             completion_tokens: produced,
             cached_tokens: start,

@@ -182,11 +182,13 @@ impl Live {
         }
     }
 
-    /// The phase split of the per-token path since the last call (S23-R010); only the dense engines measure it.
+    /// The phase split of the per-token path since the last call (S23-R010). Every device engine times its per-token
+    /// path (the dense, `qwen4exp` and `qwen35moe` engines); the server's decode timer reads it.
     fn take_phases(&mut self) -> Option<[f64; 4]> {
         match self {
             Self::Dense(h) => Some(h.take_phase_secs()),
-            Self::Qwen4(_) | Self::Qwen35(_) => None,
+            Self::Qwen4(h) => Some(h.take_phase_secs()),
+            Self::Qwen35(h) => Some(h.take_phase_secs()),
         }
     }
 

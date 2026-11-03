@@ -158,6 +158,8 @@ struct Strata {
     errors: BTreeMap<&'static str, u64>,
     mcp: BTreeMap<(String, &'static str), u64>,
     layers_on_device: Option<u64>,
+    /// Attention KV bytes of the last request's sequence at its end, on the host (S23-R018 `kv_bytes{place=host}`).
+    kv_host_bytes: Option<u64>,
     device_lost: Option<u64>,
     lost_now: bool,
     oom_retries: Option<u64>,
@@ -192,6 +194,7 @@ impl Default for Strata {
             errors: BTreeMap::new(),
             mcp: BTreeMap::new(),
             layers_on_device: None,
+            kv_host_bytes: None,
             device_lost: None,
             lost_now: false,
             oom_retries: None,
@@ -724,6 +727,17 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
         "Layers the device engine keeps on the device (the split point).",
         "gauge",
         &one(m.layers_on_device.map(|v| v as f64)),
+    );
+    family(
+        out,
+        lab,
+        "kv_bytes",
+        "Attention KV bytes of the last request's sequence at its end, by place (host = the CPU engine's cells; the device engines report none).",
+        "gauge",
+        &m.kv_host_bytes
+            .map(|b| (",place=\"host\"".to_owned(), b as f64))
+            .into_iter()
+            .collect::<Vec<_>>(),
     );
     for (name, help, v) in [
         (
@@ -1403,6 +1417,9 @@ impl Metrics {
         add(&mut m.oom_retries, s.oom_retries);
         if let Some(k) = s.layers_on_device {
             m.layers_on_device = Some(k);
+        }
+        if let Some(b) = s.kv_host_bytes {
+            m.kv_host_bytes = Some(b);
         }
         if let Some(lost) = s.device_lost {
             // a count of loss events: the device stays lost once it is, so only the change counts

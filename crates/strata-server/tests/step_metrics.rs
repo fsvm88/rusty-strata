@@ -434,6 +434,27 @@ fn q3_fixture(tag: &str) -> std::path::PathBuf {
     path
 }
 
+// covers S23-R018
+/// `strata:kv_bytes{place="host"}` is the attention KV the last request's sequence held at its end: positive on the CPU
+/// engine, and larger after a longer request (the cells written so far grow with the sequence).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cpu_engine_reports_the_kv_bytes_of_its_last_sequence() {
+    let path = q3_fixture("kv");
+    let e = Arc::new(CpuEngine::open_lazy(&path, "m", 1024).unwrap());
+    let a = router(e, ServerConfig::default());
+    let kv = |t: &str| value(t, r#"strata:kv_bytes{model_name="m",place="host"}"#);
+    assert_eq!(chat(&a, "a").await, StatusCode::OK);
+    let short = kv(&prom(&a).await).expect("kv bytes after a request");
+    // the fixture's vocabulary has no space: the longer prompt is a run of `ab` tokens
+    assert_eq!(chat(&a, "abababababab").await, StatusCode::OK);
+    let t = prom(&a).await;
+    std::fs::remove_file(&path).unwrap();
+    assert_valid_exposition(&t);
+    let long = kv(&t).expect("kv bytes");
+    assert!(short > 0.0, "{short}");
+    assert!(long > short, "{long} <= {short}");
+}
+
 // covers S23-R012, S23-R017
 #[tokio::test(flavor = "multi_thread")]
 async fn the_cpu_engine_reports_the_forward_phase_and_its_load() {
@@ -624,21 +645,21 @@ fn a_split_decoder_never_double_counts_phases_and_forward() {
 }
 
 /// Series the CPU synthetic engine must expose, and ones it cannot supply (S23-R018).
-const CPU_WIRED: [&str; 6] = [
+const CPU_WIRED: [&str; 7] = [
     r#"phase="forward""#,
     r#"phase="sample""#,
     "strata:model_info",
     "strata:load_seconds",
     "strata:http_requests_total",
     r#"kind="checkpoint""#,
+    "strata:kv_bytes",
 ];
-const CPU_NOT_WIRED: [&str; 7] = [
+const CPU_NOT_WIRED: [&str; 6] = [
     r#"phase="embed""#,
     r#"phase="layers_device""#,
     r#"phase="layers_cpu""#,
     r#"phase="head""#,
     "strata:expert_cache_hits_total",
-    "strata:kv_bytes",
     "strata:oom_retries_total",
 ];
 
