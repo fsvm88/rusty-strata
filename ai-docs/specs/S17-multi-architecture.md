@@ -1,6 +1,6 @@
 # S17: Multi-architecture strategy ("any MoE")
 
-Status: **implemented in part; reviewed**. **7/7** requirement ids have tests. Built: the arch registry (R001/R003), the shared blocks (R002, passes 1-3: norms/RoPE, MoE, hyper-connections, the attention arm and the chunk delta-net arm), per-arch conformance for `qwen35moe`, `qwen4exp`, `qwen3moe`, `qwen2moe` and Mixtral (R004), and the draft-head report (R006, wired). Pass 6 built the `LayerPlan` description (`layer_plan.rs`, one accessor per model, checked against the fixtures' tensors); not built: the `LayerPlan`-as-data genericity R002 asks for as the end state (the forward passes are still hand-wired per model and do not read the plan), and the other architectures on R004's list (deepseek2/3, gpt-oss, ...) which are demand-driven, not required for parity with the upstream engine's shipped set.
+Status: **implemented in part; reviewed**. **7/7** requirement ids have tests. Built: the arch registry (R001/R003), the shared blocks (R002, passes 1-3: norms/RoPE, MoE, hyper-connections, the attention arm and the chunk delta-net arm), per-arch conformance for `qwen35moe`, `qwen4exp`, `qwen3moe`, `qwen2moe` and Mixtral (R004), and the draft-head report (R006, wired). Pass 6 built the `LayerPlan` description (`layer_plan.rs`, one accessor per model, checked against the fixtures' tensors); pass 7 made the per-token and chunked layer loops of `qwen3moe`, `qwen2moe` and `mixtral` run over that plan (see "R002 status (pass 7)"). Not built: the `LayerPlan`-as-data genericity R002 asks for as the end state (the `qwen35moe` and `qwen4exp` loops are still hand-wired per model and do not read the plan), and the other architectures on R004's list (deepseek2/3, gpt-oss, ...) which are demand-driven, not required for parity with the upstream engine's shipped set.
 
 ## Purpose
 Support more than `qwen4exp` without turning the engine into a pile of special cases, and pick the order in which architectures arrive.
@@ -223,6 +223,61 @@ Evidence, bit-identity (the claim this pass rests on):
 - Sensitivity, one-ulp-scale perturbations (each reverted): the ungated attention output moved `qwen3moe`, `qwen2moe` and `mixtral` (30, 48, 42 lines) and no gated model; the gated attention output moved `qwen35moe` and `qwen4exp` (48, 144) and the MTP cells (4); the routed-MoE weights after the normalisation branch moved all five (the normalisation branch alone does not reach `qwen2moe`, which does not normalise its top-k weights); the delta-net convolution output moved `qwen35moe` and `qwen4exp` (48, 144). So every architecture's arithmetic is reached by at least one perturbation.
 - The snapshot covers the one-token, traced, batched and chunked paths of all five models on synthetic files only; no real file was run. The traced streams include `qwen2moe`'s `Qcur`/`Kcur`. The hashes depend on the platform's `exp`/`sin`/`cos` and were not kept as a regression test (same limitation as passes 2-5).
 - The pass adds code without touching any forward path, so the snapshot equality is the evidence that the forward passes did not change.
+
+### R002 status (pass 7): the attention-only loops run over the LayerPlan (pass 6 step 2, three of five architectures)
+
+Scope: the pass 6 "step 2" for `qwen3moe`, `qwen2moe` and `mixtral` only (the attention-only models, which share the norm,
+ungated attention, residual and MoE skeleton). Behaviour-preserving. Four commits on the worktree branch: step 1 (untraced
+per-token), step 2a (mixtral's route-probed loop), step 2b (qwen2moe's traced loop), step 3 (the chunked loops).
+
+Built (`blocks.rs`): `AttnDims` (the sizes), `AttnLayer` (one layer's weights: norms, projections, optional biases), `attn_token_layers`
+(per token; plan iteration, the norm, projections with biases, `attend`, output and residual, `ffn`, residual; the tracer
+is a parameter and the trace points that qwen2moe emits are in the driver, each under `enabled()`), and `attn_batch_layers`
+(the chunk: `matmul` projections over the chunk, attention row by row, per-row norms, a chunk `ffn`). Each model has
+`layer_plan()` (unchanged, read per forward call), `attn_dims()` and `attn_layer()`; `forward_layers`, `forward_traced`
+(`run_layers`) and `run_batch` call the drivers. The per-model closures keep what differs: the rope style (`attend_token`:
+NormNeox for qwen3moe, Neox for qwen2moe, Norm for mixtral), the MoE call (routed with the norm flag, `moe_forward_with`
+with the shared expert, routed with `NORM_TOPK`), the qwen2moe trace names of `Qcur`/`Kcur` and the shared-expert gate, and
+mixtral's route probe. The drivers assert the plan kinds they implement (softmax attention, ungated, dense, plain residual,
+no PLE); they do not gate the biases on `Mixer::Attention { bias }`: `add_bias` runs on each `Option` as before (a no-op on
+`None`), so a plan and a file that disagreed about a bias could not change the arithmetic. The head (logits) and the
+embedding stay per model. `layer_plan.rs`'s module doc says so.
+
+Evidence (bit identity): the snapshot harness of pass 6 (592 lines: untraced per-token logits, traced logits and the full trace
+stream, `forward_batch_all`, two-chunk and whole-prompt `forward_batch`, an 8-token greedy run; `qwen3moe`, `qwen2moe`,
+`mixtral` F32 and Q8_0 weights, KV F32/F16/Int8, seeds 1 and 2; the other three architectures in the same file). The
+baseline was recorded on the unchanged tree and was deterministic (two runs). After steps 1, 2a, 2b and 3 (and again after a
+clippy-driven loop rewrite inside step 3) the output was byte-identical (`cmp`). One caveat: `cargo fmt -p` reformatted the
+harness's copy in the worktree once (step 1), so that single comparison used the formatted copy; the later runs used the
+original bytes again.
+Gate after each commit: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and
+`VK_ICD_FILENAMES=/dev/null STRATA_TEST_GPU=0 cargo test -q --workspace` (249 `test result: ok` lines, no failure). The
+harness is not committed (its hashes depend on the platform's `exp`/`sin`/`cos`, as in passes 2-6).
+
+Sensitivity (one-ulp perturbation, reverted each time, cmp-verified after the revert):
+- In the per-token driver (`mixed[0]` +1 ulp after the attention residual, measured at step 1): 30 snapshot lines changed,
+  the `step` lines of `qwen3moe`, `qwen2moe` and `mixtral` (F32 weights, all KV formats) and qwen2moe's
+  `traced_logits_eq_untraced`, which was still on the old traced loop at that step. The `greedy` lines did not change (the
+  argmax tokens absorbed the perturbation). After step 2b the qwen2moe `traced_logits` and `trace_stream` moved too (2b),
+  and after step 2a mixtral's traced logits and trace stream did (2a).
+- In the chunked driver (the same perturbation, batch-only, at step 3): 53 of the 72 `batch_all`/`chunk2`/`chunk4`/`chunk_all`
+  lines of the three models with F32 weights moved (all 24 at F32 KV, 6 of 24 at F16 KV, which moved only `batch_all`, and
+  23 of 24 at Int8 KV); no per-token `step` line moved, so the probe reached only the chunked loop. Which lines a one-ulp
+  change reaches depends on the KV format's rounding; the F16 chunk lines did not move under this probe, and this pass did
+  not investigate why.
+- Q8_0 weights: one ulp in the driver does not move their lines (the int8 activation quantisation absorbs it). A larger
+  probe (`mixed[0] *= 1.001`) moved 31 Q8_0 lines, so those paths are reached. The Q8_0 lines are sensitive only to larger
+  perturbations, which is a property of the quantised dot product, not of the harness.
+
+Not done, with the reason:
+- The `qwen35moe` and `qwen4exp` loops (pass 6's step 3): not started in this pass (the task named three models). Their
+  residual streams (hyper-connections, `qwen4exp`) and trace sets (`qwen35moe`'s stages) differ, and the pass 5 stage callback
+  already shares their arms; the plan does not replace those loops yet.
+- Caching the plan in the struct: not done. `layer_plan()` builds a small `Vec` of `LayerKind` (Copy) on each forward call,
+  O(n_layer) per token. Not timed; expected to be negligible against the matvecs, but this is an assumption, not a measurement.
+- The output head (`head`/the logits rows) is still written out in each model; the three copies are identical text, so
+  sharing them would change nothing numerically and was left for a later pass.
+- Nothing in this pass ran on a real file or on a GPU. The snapshot is synthetic only.
 
 ## Test plan
 Per-arch conformance: hparams parse golden; tensor-map validation (good and broken GGUFs, synthetic); graph build smoke; model-level oracle (llama.cpp-fork CPU build in scratch, same GGUF) top-1 agreement; sampling of `LayerPlan` property tests (shapes consistent for random valid hparams).
