@@ -297,6 +297,7 @@ impl Loaded {
         reserve_bytes: u64,
         cap_bytes: Option<u64>,
         expert_vram: Option<u64>,
+        kv_resident: Option<usize>,
     ) -> Result<Self, HipLoadError> {
         let set = Box::new(
             GgufSet::open(path)
@@ -321,6 +322,15 @@ impl Loaded {
         let mut budget = free.saturating_sub(reserve_bytes);
         if let Some(cap) = cap_bytes {
             budget = budget.min(cap);
+        }
+        if let Some(window) = kv_resident {
+            if !matches!(arch, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral) {
+                return Err(HipLoadError::Unsupported(format!(
+                    "a KV residency window is for the attention-only engines, not {}",
+                    arch.name()
+                )));
+            }
+            hip.set_kv_window(Some(window));
         }
         if let Some(experts) = expert_vram {
             // expert offload: every layer goes to the device, with at most `experts` bytes of routed experts in video
@@ -392,6 +402,7 @@ pub struct HipEngine {
     reserve_bytes: u64,
     cap_bytes: Option<u64>,
     expert_vram: Mutex<Option<u64>>,
+    kv_resident: Option<usize>,
     stop: Vec<u32>,
     options: HipOptions,
     /// The mapped `--mtp` file, opened on first use and kept for the engine's life.
@@ -471,6 +482,32 @@ impl HipEngine {
         cap_bytes: Option<u64>,
         expert_vram: Option<u64>,
     ) -> Result<Self, HipLoadError> {
+        Self::open_full(
+            path,
+            name,
+            context,
+            reserve_bytes,
+            cap_bytes,
+            expert_vram,
+            None,
+        )
+    }
+
+    /// As [`Self::open_with_offload`]; with `kv_resident` the attention-only models keep only the newest that many KV
+    /// cells of each layer in video memory (a ring) and mirror the history in pinned host memory (`--kv-resident`,
+    /// S07-R005): the text is unchanged, the saving is device memory.
+    ///
+    /// # Errors
+    /// As [`Self::open`]; a window on a recurrent architecture is [`HipLoadError::Unsupported`].
+    pub fn open_full(
+        path: &Path,
+        name: &str,
+        context: usize,
+        reserve_bytes: u64,
+        cap_bytes: Option<u64>,
+        expert_vram: Option<u64>,
+        kv_resident: Option<usize>,
+    ) -> Result<Self, HipLoadError> {
         let set = GgufSet::open(path)
             .map_err(|e| HipLoadError::Failed(format!("{}: {e}", path.display())))?;
         set.check_complete()
@@ -487,6 +524,7 @@ impl HipEngine {
             reserve_bytes,
             cap_bytes,
             expert_vram,
+            kv_resident,
         )?);
         Ok(Self {
             tok,
@@ -499,6 +537,7 @@ impl HipEngine {
             reserve_bytes,
             cap_bytes,
             expert_vram: Mutex::new(expert_vram),
+            kv_resident,
             stop: special.eog,
             options: HipOptions::default(),
             mtp_set: Mutex::new(None),
@@ -651,6 +690,7 @@ impl Engine for HipEngine {
                 .expert_vram
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
+            self.kv_resident,
         )
         .map_err(|e| EngineError::Failed(e.to_string()))?;
         *self.model.lock().expect("model mutex") = Some(Arc::new(loaded));

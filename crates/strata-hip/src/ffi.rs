@@ -27,7 +27,11 @@ unsafe extern "C" {
     pub(crate) fn strata_hip_stream_destroy(stream: HipStream) -> c_int;
     pub(crate) fn strata_hip_stream_sync(stream: HipStream) -> c_int;
     pub(crate) fn strata_hip_malloc(p: *mut *mut c_void, bytes: usize) -> c_int;
-    pub(crate) fn strata_hip_host_alloc(p: *mut *mut c_void, bytes: usize) -> c_int;
+    pub(crate) fn strata_hip_host_alloc(
+        p: *mut *mut c_void,
+        bytes: usize,
+        coherent: c_int,
+    ) -> c_int;
     pub(crate) fn strata_hip_host_free(p: *mut c_void) -> c_int;
     pub(crate) fn strata_hip_free(p: *mut c_void) -> c_int;
     pub(crate) fn strata_hip_memcpy_h2d(
@@ -351,6 +355,24 @@ unsafe extern "C" {
         score_stride: c_int,
         out: *mut f32,
         rows: c_int,
+        kh: *const f32,
+        vh: *const f32,
+        ring: c_int,
+        win_start: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_kv_append_rows_win(
+        k: *const f32,
+        v: *const f32,
+        kring: *mut f32,
+        vring: *mut f32,
+        khost: *mut f32,
+        vhost: *mut f32,
+        nkv: c_int,
+        hd: c_int,
+        pos0: c_int,
+        rows: c_int,
+        ring: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_rms_norm_rows(

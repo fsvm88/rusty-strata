@@ -6,12 +6,72 @@
 use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::model::{LayerState, SeqState};
 
-use crate::{Buffer, Hip, HipError};
+use crate::{Buffer, Hip, HipError, f32_buffer};
+
+/// One layer's KV cache on the device: the full cache, or (a window) a ring of the newest `ring` cells with the full
+/// history mirrored in pinned host memory (`--kv-resident`, S07-R005 on HIP).
+pub(crate) struct Kv {
+    pub k: Buffer,
+    pub v: Buffer,
+    /// The host mirror (keys, values) of a windowed cache.
+    pub host: Option<(Buffer, Buffer)>,
+    /// Ring size in cells; 0 for a full cache.
+    pub ring: usize,
+}
+
+impl Kv {
+    /// A cache for `context` cells of `width` values, windowed when the device has a KV window set.
+    pub(crate) fn new(hip: &Hip, context: usize, width: usize) -> Result<Self, HipError> {
+        match hip.kv_window() {
+            Some(n) if n < context => Ok(Self {
+                k: f32_buffer(hip, n * width)?,
+                v: f32_buffer(hip, n * width)?,
+                host: Some((
+                    hip.buffer_host_coherent(context * width * 4)?,
+                    hip.buffer_host_coherent(context * width * 4)?,
+                )),
+                ring: n,
+            }),
+            _ => Ok(Self {
+                k: f32_buffer(hip, context * width)?,
+                v: f32_buffer(hip, context * width)?,
+                host: None,
+                ring: 0,
+            }),
+        }
+    }
+}
+
+/// After the position moved back (or a state was installed), the ring must hold the newest `ring` cells before `pos`:
+/// the cells come from the host mirror.
+pub(crate) fn refill_rings(
+    hip: &Hip,
+    kv: &[KvRef<'_>],
+    split: usize,
+    width: usize,
+    pos: usize,
+) -> Result<(), HipError> {
+    for r in kv.iter().take(split) {
+        let Some((hk, hv)) = r.host else { continue };
+        let from = pos.saturating_sub(r.ring);
+        for c in from..pos {
+            let at = (c % r.ring) * width;
+            for (host, ring) in [(hk, r.k), (hv, r.v)] {
+                let cell = hip.host_read_f32(host, c * width, width)?;
+                let bytes: Vec<u8> = cell.iter().flat_map(|x| x.to_le_bytes()).collect();
+                hip.upload_at(ring, at * 4, &bytes)?;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// One layer's device KV buffers.
 pub(crate) struct KvRef<'a> {
     pub k: &'a Buffer,
     pub v: &'a Buffer,
+    pub host: Option<(&'a Buffer, &'a Buffer)>,
+    pub ring: usize,
 }
 
 /// Rolls the CPU tail's caches back to `n` cells. The device cells past `n` stay dead: attention reads `pos + 1` cells.
@@ -37,8 +97,16 @@ pub(crate) fn read_state(
     let mut layers = Vec::with_capacity(tail.layers.len());
     for (l, t) in tail.layers.iter().enumerate() {
         if l < split {
-            let k = hip.download_f32(kv[l].k, pos * width)?;
-            let v = hip.download_f32(kv[l].v, pos * width)?;
+            let (k, v) = match kv[l].host {
+                Some((hk, hv)) => (
+                    hip.host_read_f32(hk, 0, pos * width)?,
+                    hip.host_read_f32(hv, 0, pos * width)?,
+                ),
+                None => (
+                    hip.download_f32(kv[l].k, pos * width)?,
+                    hip.download_f32(kv[l].v, pos * width)?,
+                ),
+            };
             layers.push(LayerState::Attn(KvCache {
                 format: KvFormat::F32,
                 k: KvStore::from_f32(KvFormat::F32, &k, width),
@@ -93,6 +161,11 @@ pub(crate) fn install_state(
                 pos * width
             )));
         }
+        if let Some((hk, hv)) = kv[l].host {
+            hip.host_write_f32(hk, 0, &k)?;
+            hip.host_write_f32(hv, 0, &v)?;
+            continue;
+        }
         for (buf, data) in [(kv[l].k, &k), (kv[l].v, &v)] {
             let mut bytes = Vec::with_capacity(data.len() * 4);
             for x in data {
@@ -103,6 +176,7 @@ pub(crate) fn install_state(
             }
         }
     }
+    refill_rings(hip, kv, split, width, pos)?;
     for (l, layer) in state.layers.into_iter().enumerate() {
         if l >= split {
             tail.layers[l] = layer;

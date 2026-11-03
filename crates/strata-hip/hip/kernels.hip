@@ -190,6 +190,54 @@ __device__ float dot_f32_order(const float* a, const float* b, int n) {
     return sumf;
 }
 
+// The V-column dot over a windowed cache: cell `at` is read from the ring when `at >= win_start` (slot `at % ring`) and
+// from the host mirror otherwise; the arithmetic is `dot_f32_order_strided`'s.
+__device__ float dot_f32_order_win(const float* vring, const float* vhost, int ring, int win_start, int kw, int off,
+                                   const float* b, int n) {
+    auto a = [&](int at) -> float {
+        return at >= win_start ? vring[size_t(at % ring) * size_t(kw) + size_t(off)]
+                               : vhost[size_t(at) * size_t(kw) + size_t(off)];
+    };
+    const int np = n & ~31;
+    float acc[4][8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            acc[j][l] = 0.0f;
+        }
+    }
+    for (int i = 0; i < np; i += 32) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int at = i + j * 8 + l;
+                acc[j][l] = fmaf(a(at), b[at], acc[j][l]);
+            }
+        }
+    }
+    float r[8];
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        r[l] = fadd(fadd(acc[0][l], acc[2][l]), fadd(acc[1][l], acc[3][l]));
+    }
+    float sumf = fadd(fadd(fadd(r[0], r[4]), fadd(r[1], r[5])),
+                      fadd(fadd(r[2], r[6]), fadd(r[3], r[7])));
+    int i = np;
+    while (i + 8 <= n) {
+        for (int j = 0; j < 8; ++j) {
+            sumf = fadd(sumf, fmul(a(i + j), b[i + j]));
+        }
+        i += 8;
+    }
+    while (i < n) {
+        sumf = fmaf(a(i), b[i], sumf);
+        ++i;
+    }
+    return sumf;
+}
+
 // The same dot with a stride on `a` (the attention V columns over the KV cache).
 __device__ float dot_f32_order_strided(const float* a, int stride, const float* b, int n) {
     const int np = n & ~31;
@@ -513,6 +561,28 @@ __global__ void k_kv_append_rows(const float* k, const float* v, float* kc, floa
     }
 }
 
+// As `k_kv_append_rows` for a windowed cache: row `r` goes to ring slot `(pos0 + r) % ring` and to cell `pos0 + r` of the
+// host mirror (written over the bus).
+__global__ void k_kv_append_rows_win(const float* k, const float* v, float* kring, float* vring, float* khost,
+                                     float* vhost, int nkv, int hd, int pos0, int ring) {
+    const int n = nkv * hd;
+    const size_t src = size_t(blockIdx.x) * size_t(n);
+    const int cell = pos0 + int(blockIdx.x);
+    const size_t slot = size_t(cell % ring) * size_t(n);
+    const size_t full = size_t(cell) * size_t(n);
+    // rows are separate blocks that run in any order: only the newest `ring` cells of the chunk own a ring slot (older
+    // cells of the chunk would race with the cell `ring` later for the same slot)
+    const bool in_ring = cell >= pos0 + int(gridDim.x) - ring;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        if (in_ring) {
+            kring[slot + i] = k[src + i];
+            vring[slot + i] = v[src + i];
+        }
+        khost[full + i] = k[src + i];
+        vhost[full + i] = v[src + i];
+    }
+}
+
 // out[row] += tmp[row] * wts[row * wts_stride + slot]: the routed-expert accumulation with the weights left on the
 // device (row = blockIdx.y), in the same `fadd(out, fmul(tmp, w))` form as `k_axpy_weight`.
 __global__ void k_axpy_weight_dev(float* out, const float* tmp, const float* wts, int slot, int wts_stride, int n) {
@@ -768,7 +838,8 @@ __global__ void k_split_qgate(const float* qfull, float* q, float* gate, int n_h
 // Decode attention: block h computes head h's scores (thread 0) then one output dimension per thread; the cell order
 // and dot order are the CPU's.
 __global__ void k_attention(const float* q_all, const float* kc, const float* vc, const float* gate, const int* cells,
-                            int n_pos0, int n_head, int nkv, int hd, float* scores, float* out_all, int score_stride) {
+                            int n_pos0, int n_head, int nkv, int hd, float* scores, float* out_all, int score_stride,
+                            const float* kh, const float* vh, int ring, int win_start) {
     const int h = blockIdx.x;
     const int t = threadIdx.x;
     const int group = n_head / nkv;
@@ -782,7 +853,11 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
         const float scale = 1.0f / sqrtf(float(hd));
         for (int p = 0; p < n_pos; ++p) {
             const int cell = cells == nullptr ? p : cells[p];
-            const float* krow = kc + (size_t(cell) * size_t(nkv) + size_t(kvh)) * size_t(hd);
+            // a windowed cache: the newest cells are in the ring, the older ones in the host mirror
+            const float* krow =
+                ring == 0 ? kc + (size_t(cell) * size_t(nkv) + size_t(kvh)) * size_t(hd)
+                          : (cell >= win_start ? kc + (size_t(cell % ring) * size_t(nkv) + size_t(kvh)) * size_t(hd)
+                                               : kh + (size_t(cell) * size_t(nkv) + size_t(kvh)) * size_t(hd));
             sc[p] = fmul(dot_f32_order(q + size_t(h) * size_t(hd), krow, hd), scale);
         }
         softmax_device(sc, n_pos);
@@ -790,8 +865,9 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
     __syncthreads();
     for (int d = t; d < hd; d += blockDim.x) {
         const float* col = vc + size_t(kvh) * size_t(hd) + size_t(d);
-        float value = cells == nullptr ? dot_f32_order_strided(col, nkv * hd, sc, n_pos)
-                                       : dot_f32_order_cells(col, nkv * hd, sc, cells, n_pos);
+        float value = ring != 0 ? dot_f32_order_win(vc, vh, ring, win_start, nkv * hd, kvh * hd + d, sc, n_pos)
+                      : cells == nullptr ? dot_f32_order_strided(col, nkv * hd, sc, n_pos)
+                                         : dot_f32_order_cells(col, nkv * hd, sc, cells, n_pos);
         if (gate != nullptr) {
             value = fmul(value, sigmoid_libm(gate[size_t(h) * size_t(hd) + size_t(d)]));
         }
@@ -1685,8 +1761,9 @@ int strata_hip_free(void* p) { return int(hipFree(p)); }
 
 // Pinned host memory the device can read directly (zero copy): `*p` is a pointer valid on the host and, on this unified
 // address space, on the device. Used for expert weights that do not fit the card.
-int strata_hip_host_alloc(void** p, size_t bytes) {
-    return int(hipHostMalloc(p, bytes == 0 ? 1 : bytes, hipHostMallocMapped));
+int strata_hip_host_alloc(void** p, size_t bytes, int coherent) {
+    return int(hipHostMalloc(p, bytes == 0 ? 1 : bytes,
+                             coherent != 0 ? (hipHostMallocMapped | hipHostMallocCoherent) : hipHostMallocMapped));
 }
 
 int strata_hip_host_free(void* p) { return int(hipHostFree(p)); }
@@ -1773,7 +1850,7 @@ int strata_hip_kv_append(const float* k, const float* v, float* kc, float* vc, i
 int strata_hip_attention(const float* q, const float* kc, const float* vc, const float* gate, const int* cells,
                          int n_pos, int n_head, int nkv, int hd, float* scores, float* out, void* stream) {
     k_attention<<<n_head, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(q, kc, vc, gate, cells, n_pos, n_head, nkv,
-                                                                          hd, scores, out, n_pos);
+                                                                          hd, scores, out, n_pos, nullptr, nullptr, 0, 0);
     return int(hipGetLastError());
 }
 
@@ -1781,12 +1858,12 @@ int strata_hip_attention(const float* q, const float* kc, const float* vc, const
 // `rows * n_head * score_stride` values with `score_stride >= n_pos0 + rows - 1`.
 int strata_hip_attention_rows(const float* q, const float* kc, const float* vc, const float* gate, const int* cells,
                               int n_pos0, int n_head, int nkv, int hd, float* scores, int score_stride, float* out,
-                              int rows, void* stream) {
+                              int rows, const float* kh, const float* vh, int ring, int win_start, void* stream) {
     if (rows < 1 || score_stride < n_pos0 + rows - 1) {
         return int(hipErrorInvalidValue);
     }
     k_attention<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
-        q, kc, vc, gate, cells, n_pos0, n_head, nkv, hd, scores, out, score_stride);
+        q, kc, vc, gate, cells, n_pos0, n_head, nkv, hd, scores, out, score_stride, kh, vh, ring, win_start);
     return int(hipGetLastError());
 }
 
@@ -1822,6 +1899,13 @@ int strata_hip_qk_norm_rope_rows(const float* x, const float* gain, int n_head, 
 int strata_hip_kv_append_rows(const float* k, const float* v, float* kc, float* vc, int nkv, int hd, int pos0, int rows,
                               void* stream) {
     k_kv_append_rows<<<rows, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(k, v, kc, vc, nkv, hd, pos0);
+    return int(hipGetLastError());
+}
+
+int strata_hip_kv_append_rows_win(const float* k, const float* v, float* kring, float* vring, float* khost,
+                                  float* vhost, int nkv, int hd, int pos0, int rows, int ring, void* stream) {
+    k_kv_append_rows_win<<<rows, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(k, v, kring, vring, khost, vhost, nkv,
+                                                                                  hd, pos0, ring);
     return int(hipGetLastError());
 }
 

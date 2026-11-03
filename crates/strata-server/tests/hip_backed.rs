@@ -614,3 +614,38 @@ fn resizing_the_expert_cache_moves_experts_without_changing_the_text() {
     let (again, _) = gen_stats(&engine, &req);
     assert_eq!(before, again);
 }
+
+// covers S07-R005
+#[test]
+fn a_kv_window_keeps_the_text_and_is_refused_on_recurrent_models() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for family in [Family::Qwen3Moe, Family::Qwen2Moe, Family::Mixtral] {
+        let path = model_file(dir.path(), family, 71);
+        let req = request(vec![5, 17, 3, 90, 41, 8, 63, 12, 77, 20], 8);
+        let full = HipEngine::open(&path, "hip", 64).unwrap();
+        let windowed = HipEngine::open_full(&path, "hip", 64, 0, None, None, Some(4)).unwrap();
+        let (a, _) = gen_stats(&full, &req);
+        let (b, _) = gen_stats(&windowed, &req);
+        assert_eq!(a, b, "{family:?}: the window changed the text");
+        // a follow-up reuses the prefix through a rollback and a ring refill
+        let mut more = req.ids.clone();
+        more.extend(&a);
+        more.extend([7, 9]);
+        let follow = request(more, 5);
+        let (c, s) = gen_stats(&windowed, &follow);
+        let (d, _) = gen_stats(&full, &follow);
+        assert_eq!(c, d, "{family:?}: follow-up with a window");
+        assert!(s.cached_tokens > 0);
+    }
+    for (_, path) in recurrent_files(dir.path()) {
+        let e = HipEngine::open_full(&path, "hip", 64, 0, None, None, Some(4)).err();
+        assert!(
+            matches!(e, Some(strata_server::hip::HipLoadError::Unsupported(_))),
+            "{e:?}"
+        );
+    }
+}

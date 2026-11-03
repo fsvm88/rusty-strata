@@ -109,6 +109,8 @@ pub struct Hip {
     expert_budget: std::sync::atomic::AtomicU64,
     /// Routed-expert bytes placed in pinned host memory so far.
     offloaded: std::sync::atomic::AtomicU64,
+    /// Cells of the device-resident KV ring (the dense models' `--kv-resident`); 0 = the full cache on the device.
+    kv_window: std::sync::atomic::AtomicUsize,
 }
 
 impl fmt::Debug for Hip {
@@ -153,6 +155,7 @@ impl Hip {
             stream,
             expert_budget: std::sync::atomic::AtomicU64::new(u64::MAX),
             offloaded: std::sync::atomic::AtomicU64::new(0),
+            kv_window: std::sync::atomic::AtomicUsize::new(0),
             info: DeviceInfo {
                 name,
                 total_bytes: total,
@@ -198,7 +201,25 @@ impl Hip {
     pub fn set_expert_vram_budget(&self, bytes: u64) {
         self.expert_budget
             .store(bytes, std::sync::atomic::Ordering::Relaxed);
-        self.offloaded.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.offloaded
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Keeps only the newest `cells` KV cells of each layer in video memory from now on (a ring), with the full history
+    /// mirrored in pinned host memory that the attention kernel reads over the bus for the older cells. `None` or 0 is the
+    /// full cache on the device. Applies to the dense models loaded after this call.
+    pub fn set_kv_window(&self, cells: Option<usize>) {
+        self.kv_window
+            .store(cells.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The KV ring size set by [`Self::set_kv_window`], if any.
+    #[must_use]
+    pub fn kv_window(&self) -> Option<usize> {
+        match self.kv_window.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            n => Some(n),
+        }
     }
 
     /// Routed-expert bytes placed in pinned host memory since [`Self::set_expert_vram_budget`].
@@ -233,7 +254,7 @@ impl Hip {
         let mut p = std::ptr::null_mut();
         // SAFETY: `p` is a valid out-pointer.
         check("host_alloc", unsafe {
-            ffi::strata_hip_host_alloc(&mut p, data.len())
+            ffi::strata_hip_host_alloc(&mut p, data.len(), 0)
         })?;
         let b = Buffer {
             ptr: p,

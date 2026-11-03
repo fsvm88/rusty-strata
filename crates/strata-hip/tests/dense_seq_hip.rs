@@ -171,3 +171,108 @@ seq_tests!(
     Slot::encode_mixtral,
     into_mixtral_shape
 );
+
+const LONG: [u32; 14] = [5, 17, 3, 90, 41, 8, 63, 12, 77, 20, 33, 61, 4, 29];
+
+/// A windowed KV cache (the newest 4 cells on the device, the rest read from the host mirror) gives the full cache's
+/// rows bit for bit: token by token, as one prefill chunk, after a rollback and after a slot round trip.
+macro_rules! window_test {
+    ($name:ident, $family:expr, $seed:expr, $load:ident, $encode:path, $shape:ident) => {
+        // covers S07-R005
+        #[test]
+        fn $name() {
+            let Some(_) = hip_or_skip(stringify!($name)) else {
+                return;
+            };
+            let (path, _cfg) = file($family, $seed, stringify!($name), GgmlType::Q8_0);
+            let set = GgufSet::open(&path).expect("open");
+            for split in [1usize, 3] {
+                let mut full = $load(Hip::open().unwrap(), &set, split);
+                let rows: Vec<Vec<f32>> = LONG.iter().map(|&t| full.forward(t).unwrap()).collect();
+                let windowed = |window| {
+                    let hip = Hip::open().unwrap();
+                    hip.set_kv_window(Some(window));
+                    $load(hip, &set, split)
+                };
+                for window in [4usize, 1, 7] {
+                    let mut w = windowed(window);
+                    for (i, &t) in LONG.iter().enumerate() {
+                        assert_eq!(
+                            w.forward(t).unwrap(),
+                            rows[i],
+                            "split {split} window {window}: row {i}"
+                        );
+                    }
+                    // a rollback inside and past the window, then the same tokens again
+                    for back in [11usize, 3] {
+                        w.truncate_to(back).unwrap();
+                        for (i, &t) in LONG[back..].iter().enumerate() {
+                            assert_eq!(
+                                w.forward(t).unwrap(),
+                                rows[back + i],
+                                "split {split} window {window}: rollback to {back}, row {}",
+                                back + i
+                            );
+                        }
+                    }
+                    // a prefill chunk longer than the window
+                    let mut p = windowed(window);
+                    p.prefill(&LONG[..13]).unwrap();
+                    assert_eq!(
+                        p.forward(LONG[13]).unwrap(),
+                        rows[13],
+                        "split {split} window {window}: prefill"
+                    );
+                    // slot round trip into another windowed model
+                    let mut a = windowed(window);
+                    for &t in &LONG[..9] {
+                        a.forward(t).unwrap();
+                    }
+                    let st = a.slot_state().unwrap();
+                    let id = set.model_id().to_string();
+                    let bytes = $encode(&id, &LONG[..9], &st, &rows[8]);
+                    let slot = Slot::decode(&bytes, &id).unwrap();
+                    let (nkv, hd) = a.kv_shape();
+                    let restored = slot.$shape(3, hd, nkv).unwrap();
+                    let mut b = windowed(window);
+                    b.install_slot_state(restored).unwrap();
+                    for (i, &t) in LONG[9..].iter().enumerate() {
+                        assert_eq!(
+                            b.forward(t).unwrap(),
+                            rows[9 + i],
+                            "split {split} window {window}: restored row {}",
+                            9 + i
+                        );
+                    }
+                }
+            }
+            drop(set);
+            let _ = std::fs::remove_file(&path);
+        }
+    };
+}
+
+window_test!(
+    qwen3moe_window_equals_the_full_cache,
+    Family::Qwen3Moe,
+    81,
+    load_q3,
+    Slot::encode_qwen3,
+    into_qwen3_shape
+);
+window_test!(
+    qwen2moe_window_equals_the_full_cache,
+    Family::Qwen2Moe,
+    82,
+    load_q2,
+    Slot::encode_qwen2,
+    into_qwen2_shape
+);
+window_test!(
+    mixtral_window_equals_the_full_cache,
+    Family::Mixtral,
+    83,
+    load_mx,
+    Slot::encode_mixtral,
+    into_mixtral_shape
+);

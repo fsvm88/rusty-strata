@@ -313,6 +313,77 @@ impl Hip {
         out: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        self.attention_rows_impl(
+            q,
+            kc,
+            vc,
+            None,
+            n_pos0,
+            n_head,
+            nkv,
+            hd,
+            scores,
+            score_stride,
+            out,
+            rows,
+        )
+    }
+
+    /// As [`Self::attention_rows`] over a windowed cache: `kc`/`vc` are rings of `ring` cells holding the cells
+    /// `win_start..` (cell `c` in slot `c % ring`), and `host` is the full mirror (keys, values) for the older cells.
+    ///
+    /// # Errors
+    /// As [`Self::attention_rows`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_rows_win(
+        &self,
+        q: &Buffer,
+        kc: &Buffer,
+        vc: &Buffer,
+        host: (&Buffer, &Buffer),
+        ring: usize,
+        win_start: usize,
+        n_pos0: usize,
+        n_head: usize,
+        nkv: usize,
+        hd: usize,
+        scores: &Buffer,
+        score_stride: usize,
+        out: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        self.attention_rows_impl(
+            q,
+            kc,
+            vc,
+            Some((host.0, host.1, ring, win_start)),
+            n_pos0,
+            n_head,
+            nkv,
+            hd,
+            scores,
+            score_stride,
+            out,
+            rows,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_rows_impl(
+        &self,
+        q: &Buffer,
+        kc: &Buffer,
+        vc: &Buffer,
+        win: Option<(&Buffer, &Buffer, usize, usize)>,
+        n_pos0: usize,
+        n_head: usize,
+        nkv: usize,
+        hd: usize,
+        scores: &Buffer,
+        score_stride: usize,
+        out: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
         if nkv == 0 || !n_head.is_multiple_of(nkv) {
             return Err(HipError::Invalid(format!(
                 "{n_head} heads over {nkv} kv heads"
@@ -326,6 +397,15 @@ impl Hip {
         if scores.bytes < rows * n_head * score_stride * 4 {
             return Err(HipError::Invalid("score scratch too small".into()));
         }
+        let (kh, vh, ring, win_start) = match win {
+            Some((k, v, r, w)) => (
+                k.ptr.cast_const().cast(),
+                v.ptr.cast_const().cast(),
+                r as i32,
+                w as i32,
+            ),
+            None => (std::ptr::null(), std::ptr::null(), 0, 0),
+        };
         // SAFETY: the checked scratch holds the scores; the caller sized the rest as for the single-token launch.
         check("attention_rows", unsafe {
             ffi::strata_hip_attention_rows(
@@ -342,9 +422,109 @@ impl Hip {
                 score_stride as i32,
                 out.ptr.cast(),
                 rows as i32,
+                kh,
+                vh,
+                ring,
+                win_start,
                 self.stream,
             )
         })
+    }
+
+    /// Appends `rows` tokens' keys and values to a windowed cache: ring slot `cell % ring` and the host mirror.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the mirror does not hold the cells.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_append_rows_win(
+        &self,
+        k: &Buffer,
+        v: &Buffer,
+        ring_kv: (&Buffer, &Buffer),
+        host: (&Buffer, &Buffer),
+        nkv: usize,
+        hd: usize,
+        pos0: usize,
+        rows: usize,
+        ring: usize,
+    ) -> Result<(), HipError> {
+        let cell = nkv * hd * 4;
+        if (pos0 + rows) * cell > host.0.bytes
+            || (pos0 + rows) * cell > host.1.bytes
+            || ring * cell > ring_kv.0.bytes
+            || ring * cell > ring_kv.1.bytes
+            || ring == 0
+        {
+            return Err(HipError::Invalid("windowed kv cache too small".into()));
+        }
+        // SAFETY: the checked ranges are inside the ring and the mirror.
+        check("kv_append_rows_win", unsafe {
+            ffi::strata_hip_kv_append_rows_win(
+                k.ptr.cast(),
+                v.ptr.cast(),
+                ring_kv.0.ptr.cast(),
+                ring_kv.1.ptr.cast(),
+                host.0.ptr.cast(),
+                host.1.ptr.cast(),
+                nkv as i32,
+                hd as i32,
+                pos0 as i32,
+                rows as i32,
+                ring as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Pinned host memory of `bytes` the kernels write and read over the bus, with coherent visibility (the windowed
+    /// KV mirror). Zero-filled.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the pinned allocation fails.
+    pub fn buffer_host_coherent(&self, bytes: usize) -> Result<Buffer, HipError> {
+        let mut p = std::ptr::null_mut();
+        // SAFETY: `p` is a valid out-pointer.
+        check("host_alloc", unsafe {
+            ffi::strata_hip_host_alloc(&mut p, bytes, 1)
+        })?;
+        let b = Buffer {
+            ptr: p,
+            bytes,
+            host: true,
+        };
+        // SAFETY: the allocation holds `bytes` bytes.
+        unsafe { std::ptr::write_bytes(p.cast::<u8>(), 0, bytes) };
+        Ok(b)
+    }
+
+    /// Reads `n` f32 values from element `at` of a host buffer (after the stream has finished its work).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the buffer is not host memory or the range is outside it.
+    pub fn host_read_f32(&self, b: &Buffer, at: usize, n: usize) -> Result<Vec<f32>, HipError> {
+        if !b.host || (at + n) * 4 > b.bytes {
+            return Err(HipError::Invalid("host read outside a host buffer".into()));
+        }
+        self.sync()?;
+        // SAFETY: the checked range is inside the pinned allocation and the stream is idle.
+        let src = unsafe { std::slice::from_raw_parts(b.ptr.cast::<f32>().add(at), n) };
+        Ok(src.to_vec())
+    }
+
+    /// Writes f32 values at element `at` of a host buffer (after the stream has finished its work).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the buffer is not host memory or the range is outside it.
+    pub fn host_write_f32(&self, b: &Buffer, at: usize, data: &[f32]) -> Result<(), HipError> {
+        if !b.host || (at + data.len()) * 4 > b.bytes {
+            return Err(HipError::Invalid("host write outside a host buffer".into()));
+        }
+        self.sync()?;
+        // SAFETY: the checked range is inside the pinned allocation and the stream is idle.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), b.ptr.cast::<f32>().add(at), data.len())
+        };
+        Ok(())
     }
 
     /// The router for `rows` tokens: `n` logits each, `k` experts each (`ids`/`wts` hold `rows * k`).

@@ -316,13 +316,14 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
             )));
         }
     }
-    let engine = crate::hip::HipEngine::open_with_offload(
+    let engine = crate::hip::HipEngine::open_full(
         req.path,
         req.name,
         req.context,
         req.vram_reserve_mib << 20,
         req.vram_budget_mib.map(|m| m << 20),
         req.expert_cache_mib.map(|m| m << 20),
+        req.kv_resident,
     )
     .map(|e| {
         e.with_options(crate::hip::HipOptions {

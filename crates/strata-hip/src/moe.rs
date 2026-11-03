@@ -14,6 +14,7 @@ use strata_engine::model::{ModelError, SeqState};
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
+use crate::dense_seq::Kv;
 use crate::qwen3moe::{ChunkDims, ChunkWork, Mat, f32_vec, model_error, silu_mul_rows};
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
@@ -258,12 +259,6 @@ struct Layer {
     shared: Option<Shared>,
 }
 
-/// One layer's KV cache on the device.
-struct Kv {
-    k: Buffer,
-    v: Buffer,
-}
-
 /// Reusable activation buffers.
 struct Work {
     token: Buffer,
@@ -495,10 +490,7 @@ impl<'a> HipMoe<'a> {
         }
         let mut kv = Vec::with_capacity(split);
         for _ in 0..split {
-            kv.push(Kv {
-                k: f32_buffer(&hip, context * shape.kvdim)?,
-                v: f32_buffer(&hip, context * shape.kvdim)?,
-            });
+            kv.push(Kv::new(&hip, context, shape.kvdim)?);
         }
         let work = Work::new(&hip, &shape)?;
         let exact = tok_embd.exact()
@@ -531,6 +523,12 @@ impl<'a> HipMoe<'a> {
         } else {
             None
         };
+        if hip.kv_window().is_some() && chunk.is_none() {
+            return Err(HipError::Unsupported(
+                "a KV window needs an exact kernel for every matrix (the token-batched path)"
+                    .into(),
+            ));
+        }
         let cpu_state = cpu.new_state();
         Ok(Self {
             cpu,
@@ -825,7 +823,12 @@ impl HipMoe<'_> {
     fn kv_refs(&self) -> Vec<crate::dense_seq::KvRef<'_>> {
         self.kv
             .iter()
-            .map(|c| crate::dense_seq::KvRef { k: &c.k, v: &c.v })
+            .map(|c| crate::dense_seq::KvRef {
+                k: &c.k,
+                v: &c.v,
+                host: c.host.as_ref().map(|(a, b)| (a, b)),
+                ring: c.ring,
+            })
             .collect()
     }
 
@@ -842,6 +845,13 @@ impl HipMoe<'_> {
             )));
         }
         crate::dense_seq::truncate_cpu(&mut self.cpu_state, n, self.shape.kvdim);
+        crate::dense_seq::refill_rings(
+            &self.hip,
+            &self.kv_refs(),
+            self.split,
+            self.shape.kvdim,
+            n,
+        )?;
         self.pos = n;
         Ok(())
     }
@@ -993,20 +1003,51 @@ impl HipMoe<'_> {
                 n,
             )?;
             let kv = &self.kv[il];
-            hip.kv_append_rows(&c.k, &c.vraw, &kv.k, &kv.v, s.nkv, s.hd, pos0, n)?;
-            hip.attention_rows(
-                &c.q,
-                &kv.k,
-                &kv.v,
-                pos0 + 1,
-                s.n_head,
-                s.nkv,
-                s.hd,
-                &c.scores,
-                stride,
-                &c.att,
-                n,
-            )?;
+            if let Some((hk, hv)) = &kv.host {
+                // a windowed cache: the ring takes the newest cells, the mirror all of them
+                hip.kv_append_rows_win(
+                    &c.k,
+                    &c.vraw,
+                    (&kv.k, &kv.v),
+                    (hk, hv),
+                    s.nkv,
+                    s.hd,
+                    pos0,
+                    n,
+                    kv.ring,
+                )?;
+                hip.attention_rows_win(
+                    &c.q,
+                    &kv.k,
+                    &kv.v,
+                    (hk, hv),
+                    kv.ring,
+                    (pos0 + n).saturating_sub(kv.ring),
+                    pos0 + 1,
+                    s.n_head,
+                    s.nkv,
+                    s.hd,
+                    &c.scores,
+                    stride,
+                    &c.att,
+                    n,
+                )?;
+            } else {
+                hip.kv_append_rows(&c.k, &c.vraw, &kv.k, &kv.v, s.nkv, s.hd, pos0, n)?;
+                hip.attention_rows(
+                    &c.q,
+                    &kv.k,
+                    &kv.v,
+                    pos0 + 1,
+                    s.n_head,
+                    s.nkv,
+                    s.hd,
+                    &c.scores,
+                    stride,
+                    &c.att,
+                    n,
+                )?;
+            }
             hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * s.qdim)?;
             layer
                 .o
