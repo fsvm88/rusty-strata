@@ -232,3 +232,52 @@ fn the_vendored_quantised_matvecs_run_every_supported_kind() {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+// covers S19-R107
+/// The expert-bucketed chunk path (K-quant experts: one expert block read per tile of pairs) against the token-by-token
+/// rows, bit for bit, over a 19-token prompt (a 16-row chunk and a 3-row chunk). Q2_K experts are the control: they take
+/// the per-slot path and must match too.
+#[test]
+fn the_expert_bucketed_chunks_are_the_token_by_token_rows() {
+    let Some(_) = hip_or_skip("the_expert_bucketed_chunks_are_the_token_by_token_rows") else {
+        return;
+    };
+    const TOKENS: [u32; 19] = [
+        5, 17, 3, 90, 41, 8, 63, 2, 11, 70, 33, 4, 58, 26, 9, 81, 14, 47, 22,
+    ];
+    let last = TOKENS.len() - 1;
+    for weight in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q2K] {
+        let cfg = Cfg {
+            n_layer: 3,
+            weight,
+            ..Cfg::base(Family::Qwen3Moe, 77)
+        };
+        let path = model_file(&cfg);
+        let set = GgufSet::open(&path).expect("open");
+        // every expert in host memory (budget 0): the bucketed path runs only when the experts are offloaded
+        let mut a =
+            HipQwen3Moe::load_offload(Hip::open().expect("HIP"), &set, 64, 0).expect("model");
+        let rows: Vec<Vec<f32>> = TOKENS
+            .iter()
+            .map(|&t| a.forward(t).expect("forward"))
+            .collect();
+        let mut p =
+            HipQwen3Moe::load_offload(Hip::open().expect("HIP"), &set, 64, 0).expect("model");
+        assert!(p.offloaded_bytes() > 0, "the experts are in host memory");
+        assert_eq!(
+            p.expert_bucketed(),
+            weight != GgmlType::Q2K,
+            "{}: the path the test is about",
+            weight.name()
+        );
+        p.prefill(&TOKENS[..last]).expect("prefill");
+        assert_eq!(
+            p.forward(TOKENS[last]).expect("last"),
+            rows[last],
+            "{}: chunked rows differ from token by token",
+            weight.name()
+        );
+        drop(set);
+        let _ = std::fs::remove_file(&path);
+    }
+}

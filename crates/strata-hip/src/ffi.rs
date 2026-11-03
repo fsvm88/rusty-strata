@@ -462,6 +462,41 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_bucket_build(
+        ids: *const i32,
+        np: c_int,
+        n_exp: c_int,
+        tile_expert: *mut i32,
+        tile_pairs: *mut i32,
+        ntiles: *mut i32,
+        stream: HipStream,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn strata_hip_bucket_matvec(
+        ty: c_int,
+        w_base: *const u8,
+        per_expert: usize,
+        xd: *const f32,
+        xq: *const i8,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        pair_div: c_int,
+        np: c_int,
+        tile_expert: *const i32,
+        tile_pairs: *const i32,
+        ntiles: *const i32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_combine_pairs(
+        out: *mut f32,
+        tmp: *const f32,
+        wts: *const f32,
+        used: c_int,
+        e: c_int,
+        n: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_rope_rows(
         x: *const f32,
         n_head: c_int,

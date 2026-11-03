@@ -12,6 +12,7 @@ use strata_engine::model::{ModelError, SeqState};
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
+use crate::batch::ExpertTiles;
 use crate::dense_seq::Kv;
 use crate::{Buffer, Hip, HipError, RowSel, RowsAct, f32_buffer, f32_buffer_of};
 
@@ -176,6 +177,39 @@ impl Mat {
     /// Whether this matrix has an exact (CPU-order) kernel, which the token-batched launches need.
     pub(crate) fn exact(&self) -> bool {
         exact_kind(self.kind)
+    }
+
+    /// Whether this expert matrix has an expert-bucketed kernel (Q4_K, Q5_K, Q6_K).
+    pub(crate) fn bucketable(&self) -> bool {
+        self.per_expert > 0 && matches!(self.kind, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
+    }
+
+    /// The expert-bucketed matvec over the chunk's tile table: `y[p] = W(expert of p) * x[p / pair_div]` for the `np`
+    /// pairs, the activation rows Q8_K (`xd`, `xq`) quantised by the caller.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matvec_bucketed(
+        &self,
+        hip: &Hip,
+        tiles: &ExpertTiles,
+        xd: &Buffer,
+        xq: &Buffer,
+        pair_div: usize,
+        y: &Buffer,
+        np: usize,
+    ) -> Result<(), HipError> {
+        hip.bucket_matvec(
+            self.kind,
+            &self.buf,
+            self.per_expert,
+            xd,
+            xq,
+            y,
+            self.cols,
+            self.rows,
+            pair_div,
+            np,
+            tiles,
+        )
     }
 
     /// `ntok` token rows at once: `y[t] = W(expert of row t) * x[t]`, the expert of row `t` read on the device from
@@ -705,6 +739,21 @@ impl<'a> HipQwen3Moe<'a> {
         self.chunk.is_some()
     }
 
+    /// Whether the routed experts of every device layer are eligible for the expert-bucketed path (Q4_K, Q5_K or Q6_K
+    /// expert matrices and widths that are multiples of 256; see `bucket_ok`). The path itself runs in chunks of two or
+    /// more rows and only when the experts are offloaded (`offloaded_bytes() > 0`): the measured gain is there, and on
+    /// VRAM-resident experts it was not (ADR 0019 addendum).
+    #[must_use]
+    pub fn expert_bucketed(&self) -> bool {
+        let s = &self.shape;
+        self.layers
+            .iter()
+            .all(|l| [&l.gate, &l.up, &l.down].iter().all(|m| m.bucketable()))
+            && s.e.is_multiple_of(256)
+            && s.ff.is_multiple_of(256)
+            && s.experts <= 256
+    }
+
     /// The number of layers on the device.
     #[must_use]
     pub fn device_layers(&self) -> usize {
@@ -1062,6 +1111,17 @@ pub(crate) struct ChunkWork {
     pub(crate) q8b_s: Buffer,
     /// One scalar per row (the shared expert's gate projection).
     pub(crate) scalar: Buffer,
+    /// The expert-bucketed path (`step_rows`): the tile table of the chunk's pairs (token x slot, pair-major rows).
+    pub(crate) tiles: ExpertTiles,
+    /// Q8_K rows of the token activations (`e` wide) and of the expert activations (`ff` wide, one row per pair).
+    pub(crate) tq_d: Buffer,
+    pub(crate) tq_qs: Buffer,
+    pub(crate) pq_d: Buffer,
+    pub(crate) pq_qs: Buffer,
+    /// Gate, up and down rows of each pair (`ff`, `ff` and `e` values per pair).
+    pub(crate) pgate: Buffer,
+    pub(crate) pup: Buffer,
+    pub(crate) pout: Buffer,
 }
 
 /// The widths a [`ChunkWork`] is sized for.
@@ -1084,6 +1144,7 @@ impl ChunkWork {
         let per_row = (w.context + CHUNK_ROWS) * w.n_head * 4;
         let cap = ((128usize << 20) / per_row.max(1)).clamp(1, CHUNK_ROWS);
         let f = |n: usize| f32_buffer(hip, n * cap);
+        let pairs = w.used * cap;
         Ok(Self {
             cap,
             tokens: hip.alloc(4 * cap)?,
@@ -1110,8 +1171,30 @@ impl ChunkWork {
             q8b_d: hip.alloc(w.q8_n.div_ceil(32) * 2 * cap)?,
             q8b_s: hip.alloc(w.q8_n.div_ceil(32) * 32 * cap)?,
             scalar: f32_buffer(hip, cap)?,
+            tiles: hip.expert_tiles()?,
+            tq_d: hip.alloc(w.e.div_ceil(256) * 4 * cap)?,
+            tq_qs: hip.alloc(w.e.div_ceil(256) * 256 * cap)?,
+            pq_d: hip.alloc(w.ff.div_ceil(256) * 4 * pairs)?,
+            pq_qs: hip.alloc(w.ff.div_ceil(256) * 256 * pairs)?,
+            pgate: f32_buffer(hip, w.ff * pairs)?,
+            pup: f32_buffer(hip, w.ff * pairs)?,
+            pout: f32_buffer(hip, w.e * pairs)?,
         })
     }
+}
+
+/// Whether a token-batched chunk of `n` rows takes the expert-bucketed path: at least two rows (one row has no other pair
+/// to share an expert block with), every routed matrix a K-quant the tiled kernels cover, and the widths and counts they
+/// support (`bucket_build`'s 256 pairs and experts).
+fn bucket_ok(n: usize, s: &Shape, layer: &Layer) -> bool {
+    n >= 2
+        && s.e.is_multiple_of(256)
+        && s.ff.is_multiple_of(256)
+        && s.experts <= 256
+        && n * s.used <= 256
+        && [&layer.gate, &layer.up, &layer.down]
+            .iter()
+            .all(|m| m.bucketable())
 }
 
 impl HipQwen3Moe<'_> {
@@ -1276,24 +1359,44 @@ impl HipQwen3Moe<'_> {
             hip.router_rows(
                 &c.logits, s.experts, s.used, true, &c.probs, &c.ids, &c.wts, n,
             )?;
-            hip.fill_zero(&c.ffn, n * s.e)?;
-            for slot in 0..s.used {
-                let route = Some((&c.ids, slot, s.used));
+            let np = n * s.used;
+            let bucketed = self.offloaded > 0 && bucket_ok(n, s, layer);
+            if bucketed {
+                // the expert-bucketed path: each expert's block is read once per tile of up to four pairs
+                hip.bucket_build(&c.ids, np, s.experts, &c.tiles)?;
+                hip.quantize_q8_k(&c.cur, &c.tq_d, &c.tq_qs, n * s.e)?;
                 layer
                     .gate
-                    .matvec_rows(hip, route, &c.cur, q8a, &c.gate, n)?;
-                layer.up.matvec_rows(hip, route, &c.cur, q8a, &c.up, n)?;
-                silu_mul_rows(hip, &c.gate, &c.up, s.ff, n)?;
-                hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * s.ff)?;
-                layer.down.matvec_rows(
-                    hip,
-                    route,
-                    &c.gate,
-                    Some((&c.q8b_d, &c.q8b_s)),
-                    &c.tmp,
-                    n,
-                )?;
-                hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.wts, slot, s.used, s.e, n)?;
+                    .matvec_bucketed(hip, &c.tiles, &c.tq_d, &c.tq_qs, s.used, &c.pgate, np)?;
+                layer
+                    .up
+                    .matvec_bucketed(hip, &c.tiles, &c.tq_d, &c.tq_qs, s.used, &c.pup, np)?;
+                silu_mul_rows(hip, &c.pgate, &c.pup, s.ff, np)?;
+                hip.quantize_q8_k(&c.pgate, &c.pq_d, &c.pq_qs, np * s.ff)?;
+                layer
+                    .down
+                    .matvec_bucketed(hip, &c.tiles, &c.pq_d, &c.pq_qs, 1, &c.pout, np)?;
+                hip.combine_pairs(&c.ffn, &c.pout, &c.wts, s.used, s.e, n)?;
+            } else {
+                hip.fill_zero(&c.ffn, n * s.e)?;
+                for slot in 0..s.used {
+                    let route = Some((&c.ids, slot, s.used));
+                    layer
+                        .gate
+                        .matvec_rows(hip, route, &c.cur, q8a, &c.gate, n)?;
+                    layer.up.matvec_rows(hip, route, &c.cur, q8a, &c.up, n)?;
+                    silu_mul_rows(hip, &c.gate, &c.up, s.ff, n)?;
+                    hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * s.ff)?;
+                    layer.down.matvec_rows(
+                        hip,
+                        route,
+                        &c.gate,
+                        Some((&c.q8b_d, &c.q8b_s)),
+                        &c.tmp,
+                        n,
+                    )?;
+                    hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.wts, slot, s.used, s.e, n)?;
+                }
             }
             hip.add_inplace(mixed, &c.ffn, n * s.e)?;
             std::mem::swap(&mut x, &mut mixed);
