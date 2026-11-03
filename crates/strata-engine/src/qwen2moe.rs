@@ -11,7 +11,8 @@ use std::ops::Range;
 
 use strata_gguf::GgufSet;
 
-use crate::attention::{AttnShape, KvCache, KvFormat, attend_ungated};
+use crate::attention::{AttnShape, KvCache, KvFormat};
+use crate::blocks::{UngatedQk, attn_ungated_token};
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, NoTrace, SeqState, Tracer, ensure_finite, experts, f32_tensor, key_f,
@@ -20,7 +21,7 @@ use crate::model::{
 use crate::moe::{MoeWeights, moe_forward_batch_probed_with, moe_forward_with};
 use crate::ops::{dot, rms_norm_weighted};
 use crate::qwen3moe::{LayerProbe, opt_u, reject_unsupported_keys};
-use crate::rope::{RopeScaling, read_rope_scaling, rope_text_scaling};
+use crate::rope::{RopeScaling, read_rope_scaling};
 
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "qwen2moe";
@@ -334,28 +335,25 @@ impl<'a> Qwen2Moe<'a> {
         att: &mut [f32],
         (il, tr): (usize, &mut dyn Tracer),
     ) {
+        // NEOX rope (llama.cpp `LLM_ARCH_QWEN2MOE`) in the shared arm (S17-R002); the rotated query and key are traced
         let hp = &self.hp;
-        let hd = hp.head_dim;
-        // NEOX rope (llama.cpp `LLM_ARCH_QWEN2MOE`): no imrope sections, so every pair is at the text position.
-        let mut q = qraw.to_vec();
-        rope_text_scaling(&mut q, hd, hd, pos, &self.rope_scaling);
-        let mut k = kraw.to_vec();
-        rope_text_scaling(&mut k, hd, hd, pos, &self.rope_scaling);
-        if tr.enabled() {
-            tr.trace(&format!("Qcur-{il}"), &q);
-            tr.trace(&format!("Kcur-{il}"), &k);
-        }
-        attend_ungated(
+        attn_ungated_token(
             &AttnShape {
                 n_head: hp.n_head,
                 n_kv_head: hp.n_head_kv,
-                head_dim: hd,
+                head_dim: hp.head_dim,
             },
             cache,
-            &q,
-            &k,
-            vraw,
-            None,
+            UngatedQk::Neox,
+            &self.rope_scaling,
+            pos,
+            (qraw, kraw, vraw),
+            |q, k| {
+                if tr.enabled() {
+                    tr.trace(&format!("Qcur-{il}"), q);
+                    tr.trace(&format!("Kcur-{il}"), k);
+                }
+            },
             att,
         );
     }

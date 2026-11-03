@@ -13,7 +13,8 @@ use std::ops::Range;
 
 use strata_gguf::GgufSet;
 
-use crate::attention::{AttnShape, KvCache, KvFormat, attend_ungated};
+use crate::attention::{AttnShape, KvCache, KvFormat};
+use crate::blocks::{UngatedQk, attn_ungated_token};
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, SeqState, ensure_finite, experts, f32_tensor, key_f, key_u, matrix,
@@ -22,7 +23,7 @@ use crate::moe::{RoutedMoe, moe_forward_batch_routed_probed_with, moe_forward_ro
 use crate::ops::rms_norm_weighted;
 use crate::qwen2moe::add_bias;
 use crate::qwen3moe::{LayerProbe, opt_u, reject_unsupported_keys};
-use crate::rope::{RopeScaling, read_rope_scaling, rope_text_interleaved_scaling};
+use crate::rope::{RopeScaling, read_rope_scaling};
 
 /// The `general.architecture` string this module loads (the dense family shares it; see [`crate::arch`]).
 pub const ARCH: &str = "llama";
@@ -362,23 +363,20 @@ impl<'a> Mixtral<'a> {
         (qraw, kraw, vraw): (&[f32], &[f32], &[f32]),
         att: &mut [f32],
     ) {
+        // NORM rope (llama.cpp `LLAMA_ROPE_TYPE_NORM`) in the shared arm (S17-R002)
         let hp = &self.hp;
-        let hd = hp.head_dim;
-        let mut q = qraw.to_vec();
-        rope_text_interleaved_scaling(&mut q, hd, hd, pos, &self.rope_scaling);
-        let mut k = kraw.to_vec();
-        rope_text_interleaved_scaling(&mut k, hd, hd, pos, &self.rope_scaling);
-        attend_ungated(
+        attn_ungated_token(
             &AttnShape {
                 n_head: hp.n_head,
                 n_kv_head: hp.n_head_kv,
-                head_dim: hd,
+                head_dim: hp.head_dim,
             },
             cache,
-            &q,
-            &k,
-            vraw,
-            None,
+            UngatedQk::Norm,
+            &self.rope_scaling,
+            pos,
+            (qraw, kraw, vraw),
+            |_, _| {},
             att,
         );
     }

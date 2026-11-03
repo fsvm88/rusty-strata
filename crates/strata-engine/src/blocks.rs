@@ -3,11 +3,13 @@
 //! the models keep their own projections, their tracer calls and their residual handling, and only the shared
 //! arithmetic lives here. The operation order is unchanged from the original inline code: results are bit-identical.
 
-use crate::attention::{AttnShape, KvCache, attend};
+use crate::attention::{AttnShape, KvCache, attend, attend_ungated};
 use crate::deltanet::{conv_step, delta_step};
 use crate::linear::Matrix;
 use crate::ops::{rms_norm_weighted, sigmoid, silu, softplus};
-use crate::rope::{RopeScaling, Sections, rope_text_with_scaling};
+use crate::rope::{
+    RopeScaling, Sections, rope_text_interleaved_scaling, rope_text_scaling, rope_text_with_scaling,
+};
 
 /// The activation that gates the gated delta net output per value channel. This is the one difference between the
 /// two delta nets: `qwen35moe` uses SiLU, `qwen4exp` a sigmoid.
@@ -236,6 +238,68 @@ pub(crate) fn attn_token(
     };
     let (qv, gate, kv) = qk.apply_with(&qfull, &kraw, pos, sections);
     attend(shape, cache, &qv, &gate, &kv, &vv, select, att);
+}
+
+/// The query/key prep of an ungated attention layer (S17-R002): the rotation pairing, and for `qwen3moe` the per-head
+/// RMS norm that runs before it. `qwen2moe` and `mixtral` have no query/key norm.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum UngatedQk<'a> {
+    /// RoPE only, NEOX pairs (`qwen2moe`, llama.cpp `LLM_ARCH_QWEN2MOE`).
+    Neox,
+    /// RoPE only, NORM pairs (`mixtral`, llama.cpp `LLAMA_ROPE_TYPE_NORM`).
+    Norm,
+    /// Per-head RMS norm, then NEOX pairs (`qwen3moe`, llama.cpp `LLM_ARCH_QWEN3MOE`).
+    NormNeox {
+        /// `attn_q_norm.weight`.
+        q_norm: &'a [f32],
+        /// `attn_k_norm.weight`.
+        k_norm: &'a [f32],
+        /// The RMS epsilon.
+        eps: f32,
+    },
+}
+
+/// The ungated-attention arm of one token (S17-R002; `qwen3moe`, `qwen2moe`, `mixtral`): normalises and rotates the
+/// raw query and key projections under `qk` at the text position (every pair, no extra track), passes them to `trace`
+/// (the models that trace their query and key pass a closure; the others pass a no-op), appends the key and value to
+/// `cache`, and writes `n_head * head_dim` values to `att` through [`attend_ungated`]. The projections stay with the
+/// caller, as in [`attn_token`]; the output projection follows.
+#[allow(clippy::too_many_arguments)] // the arm: shape, cache, prep, rope, position, the three projections, trace, output
+pub(crate) fn attn_ungated_token(
+    shape: &AttnShape,
+    cache: &mut KvCache,
+    qk: UngatedQk<'_>,
+    rope: &RopeScaling,
+    pos: u32,
+    (qraw, kraw, vraw): (&[f32], &[f32], &[f32]),
+    trace: impl FnOnce(&[f32], &[f32]),
+    att: &mut [f32],
+) {
+    let hd = shape.head_dim;
+    let (q, k) = match qk {
+        UngatedQk::Neox => {
+            let (mut q, mut k) = (qraw.to_vec(), kraw.to_vec());
+            rope_text_scaling(&mut q, hd, hd, pos, rope);
+            rope_text_scaling(&mut k, hd, hd, pos, rope);
+            (q, k)
+        }
+        UngatedQk::Norm => {
+            let (mut q, mut k) = (qraw.to_vec(), kraw.to_vec());
+            rope_text_interleaved_scaling(&mut q, hd, hd, pos, rope);
+            rope_text_interleaved_scaling(&mut k, hd, hd, pos, rope);
+            (q, k)
+        }
+        UngatedQk::NormNeox {
+            q_norm,
+            k_norm,
+            eps,
+        } => (
+            norm_rope_heads(qraw, q_norm, eps, hd, hd, pos, rope, None),
+            norm_rope_heads(kraw, k_norm, eps, hd, hd, pos, rope, None),
+        ),
+    };
+    trace(&q, &k);
+    attend_ungated(shape, cache, &q, &k, vraw, None, att);
 }
 
 /// [`attn_token`] for a chunk of `t` rows of `x`: the projections run once for the whole chunk (each weight row is
