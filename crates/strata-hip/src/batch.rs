@@ -345,6 +345,45 @@ impl Hip {
             kc,
             vc,
             None,
+            None,
+            n_pos0,
+            n_head,
+            nkv,
+            hd,
+            scores,
+            score_stride,
+            out,
+            rows,
+        )
+    }
+
+    /// As [`Self::attention_rows`] with the sigmoid output gate of a gated-attention layer (`gate` holds `rows * n_head *
+    /// hd` values).
+    ///
+    /// # Errors
+    /// As [`Self::attention_rows`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_rows_gated(
+        &self,
+        q: &Buffer,
+        kc: &Buffer,
+        vc: &Buffer,
+        gate: &Buffer,
+        n_pos0: usize,
+        n_head: usize,
+        nkv: usize,
+        hd: usize,
+        scores: &Buffer,
+        score_stride: usize,
+        out: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        self.attention_rows_impl(
+            q,
+            kc,
+            vc,
+            None,
+            Some(gate),
             n_pos0,
             n_head,
             nkv,
@@ -384,6 +423,7 @@ impl Hip {
             kc,
             vc,
             Some((host.0, host.1, ring, win_start)),
+            None,
             n_pos0,
             n_head,
             nkv,
@@ -402,6 +442,7 @@ impl Hip {
         kc: &Buffer,
         vc: &Buffer,
         win: Option<(&Buffer, &Buffer, usize, usize)>,
+        gate: Option<&Buffer>,
         n_pos0: usize,
         n_head: usize,
         nkv: usize,
@@ -439,7 +480,7 @@ impl Hip {
                 q.ptr.cast(),
                 kc.ptr.cast(),
                 vc.ptr.cast(),
-                std::ptr::null(),
+                gate.map_or(std::ptr::null(), |g| g.ptr.cast_const().cast()),
                 std::ptr::null(),
                 n_pos0 as i32,
                 n_head as i32,
@@ -753,6 +794,203 @@ impl Hip {
                 tmp.ptr.cast(),
                 z.ptr.cast(),
                 n as i32,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The GDN causal conv of `rows` tokens in order (the state carries between them): `qkv`/`out` hold `rows` rows of
+    /// `channels` values.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_conv_rows(
+        &self,
+        state: &Buffer,
+        qkv: &Buffer,
+        w: &Buffer,
+        out: &Buffer,
+        channels: usize,
+        kernel: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the buffers hold the state, `rows * channels` inputs/outputs and the weights.
+        check("gdn_conv_rows", unsafe {
+            ffi::strata_hip_gdn_conv_rows(
+                state.ptr.cast(),
+                qkv.ptr.cast(),
+                w.ptr.cast(),
+                out.ptr.cast(),
+                channels as i32,
+                kernel as i32,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// L2-normalises `heads` groups of `cols` values at element `at + row * stride + head * cols` of every token row.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a range outside the buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_l2_rows(
+        &self,
+        x: &Buffer,
+        at: usize,
+        heads: usize,
+        cols: usize,
+        eps: f32,
+        stride: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        if (at + (rows - 1) * stride + heads * cols) * 4 > x.bytes {
+            return Err(HipError::Invalid("gdn l2 rows outside the buffer".into()));
+        }
+        // SAFETY: the checked range is inside `x`.
+        check("gdn_l2_rows", unsafe {
+            ffi::strata_hip_gdn_l2_rows(
+                x.ptr.cast::<f32>().add(at),
+                heads as i32,
+                cols as i32,
+                eps,
+                stride as i32,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Scales `n` values at element `at` of every token row by `scale`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a range outside the buffer.
+    pub fn gdn_scale_rows(
+        &self,
+        x: &Buffer,
+        at: usize,
+        n: usize,
+        scale: f32,
+        stride: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        if (at + (rows - 1) * stride + n) * 4 > x.bytes {
+            return Err(HipError::Invalid(
+                "gdn scale rows outside the buffer".into(),
+            ));
+        }
+        // SAFETY: the checked range is inside `x`.
+        check("gdn_scale_rows", unsafe {
+            ffi::strata_hip_gdn_scale_rows(
+                x.ptr.cast::<f32>().add(at),
+                n as i32,
+                scale,
+                stride as i32,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The delta rule over `rows` tokens in order. `conv` holds the rows' conv outputs `stride` values apart with the q,
+    /// k and v parts at element offsets `q_off`, `k_off`, `v_off`; `g` and `beta` hold `rows * n_v` values; `out` gets
+    /// `rows * n_v * hd`.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_delta_rows(
+        &self,
+        state: &Buffer,
+        conv: &Buffer,
+        offs: (usize, usize, usize),
+        stride: usize,
+        g: &Buffer,
+        beta: &Buffer,
+        out: &Buffer,
+        n_v: usize,
+        n_k: usize,
+        hd: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
+        check("gdn_delta_rows", unsafe {
+            ffi::strata_hip_gdn_delta_rows(
+                state.ptr.cast(),
+                conv.ptr.cast(),
+                offs.0 as i32,
+                offs.1 as i32,
+                offs.2 as i32,
+                stride as i32,
+                g.ptr.cast(),
+                beta.ptr.cast(),
+                out.ptr.cast(),
+                n_v as i32,
+                n_k as i32,
+                hd as i32,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The gated per-head RMS norm of `rows` tokens (`n_v * hd` values each).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_norm_gate_rows(
+        &self,
+        o: &Buffer,
+        z: &Buffer,
+        norm: &Buffer,
+        eps: f32,
+        n_v: usize,
+        hd: usize,
+        sigmoid_gate: bool,
+        out: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the buffers hold `rows * n_v * hd` values.
+        check("gdn_norm_gate_rows", unsafe {
+            ffi::strata_hip_gdn_norm_gate_rows(
+                o.ptr.cast(),
+                z.ptr.cast(),
+                norm.ptr.cast(),
+                eps,
+                n_v as i32,
+                hd as i32,
+                i32::from(sigmoid_gate),
+                out.ptr.cast(),
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Splits a gated-attention query projection into the query and the gate for `rows` tokens.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn split_qgate_rows(
+        &self,
+        qfull: &Buffer,
+        q: &Buffer,
+        gate: &Buffer,
+        n_head: usize,
+        hd: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the buffers hold `rows` rows of the widths above.
+        check("split_qgate_rows", unsafe {
+            ffi::strata_hip_split_qgate_rows(
+                qfull.ptr.cast(),
+                q.ptr.cast(),
+                gate.ptr.cast(),
+                n_head as i32,
+                hd as i32,
                 rows as i32,
                 self.stream,
             )

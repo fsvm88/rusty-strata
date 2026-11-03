@@ -478,6 +478,70 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_gdn_conv_rows(
+        state: *mut f32,
+        qkv: *const f32,
+        w: *const f32,
+        out: *mut f32,
+        channels: c_int,
+        kernel: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_gdn_l2_rows(
+        x: *mut f32,
+        heads: c_int,
+        cols: c_int,
+        eps: f32,
+        stride: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_gdn_scale_rows(
+        x: *mut f32,
+        n: c_int,
+        scale: f32,
+        stride: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_gdn_delta_rows(
+        state: *mut f32,
+        conv: *const f32,
+        q_off: c_int,
+        k_off: c_int,
+        v_off: c_int,
+        stride: c_int,
+        g: *const f32,
+        beta: *const f32,
+        out: *mut f32,
+        n_v: c_int,
+        n_k: c_int,
+        hd: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_gdn_norm_gate_rows(
+        o: *const f32,
+        z: *const f32,
+        norm: *const f32,
+        eps: f32,
+        n_v: c_int,
+        hd: c_int,
+        sigmoid_gate: c_int,
+        out: *mut f32,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_split_qgate_rows(
+        qfull: *const f32,
+        q: *mut f32,
+        gate: *mut f32,
+        n_head: c_int,
+        hd: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_silu_mul(
         gate: *mut f32,
         up: *const f32,

@@ -61,3 +61,32 @@ fn the_real_qwen35_file_runs_whole_on_hip() {
     assert_eq!(top1, 0, "top-1 must agree");
     assert!(worst < 1e-1, "worst {worst:e} over 0.1");
 }
+
+// covers S19-R107 (token-batched prompt reading on HIP, recurrent model)
+#[test]
+#[ignore = "real file + HIP device; hand-run"]
+fn the_real_qwen35_file_prompt_rate_by_chunk() {
+    let Some(path) = std::env::var_os("STRATA_REAL_QWEN35") else {
+        eprintln!("SKIP: STRATA_REAL_QWEN35 is not set");
+        return;
+    };
+    let set = strata_gguf::GgufSet::open(std::path::Path::new(&path)).expect("open");
+    let hip = strata_hip::Hip::open().expect("HIP");
+    let split = strata_hip::model35::plan_split(&set, 256, 13000 << 20).expect("split");
+    let mut m = strata_hip::model35::HipQwen35::load_split(hip, &set, 256, split).expect("model");
+    let prompt: Vec<u32> = (0..64u32).map(|i| 100 + (i * 37) % 5000).collect();
+    let t = std::time::Instant::now();
+    for &tok in &prompt {
+        m.forward(tok).expect("forward");
+    }
+    let one = t.elapsed();
+    m.reset();
+    let t = std::time::Instant::now();
+    m.prefill(&prompt).expect("prefill");
+    let chunked = t.elapsed();
+    eprintln!(
+        "qwen35moe {split} of 40 layers: one token at a time {:.1} ms/token, prefill chunks {:.1} ms/token",
+        one.as_secs_f64() * 1000.0 / 64.0,
+        chunked.as_secs_f64() * 1000.0 / 64.0
+    );
+}

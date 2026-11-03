@@ -11,7 +11,7 @@
 use strata_engine::model::{Qwen35Moe, SeqState};
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
-use crate::qwen3moe::{Mat, f32_vec, model_error};
+use crate::qwen3moe::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// The common hyperparameters and the GDN shape.
@@ -497,6 +497,35 @@ impl<'a> HipQwen35<'a> {
         let work = Work35::new(&hip, &shape)?;
         let cpu_state = cpu.new_state();
         // device allocations are not zeroed: the recurrent and PLE state starts from zeros, as after `reset`
+        let exact = tok_embd.exact()
+            && output.as_ref().is_none_or(Mat::exact)
+            && layers.iter().all(|l| {
+                let mixer = match &l.mixer {
+                    Mixer35::Attn(a) => [&a.q, &a.k, &a.v, &a.o].iter().all(|m| m.exact()),
+                    Mixer35::Linear(x) => [&x.qkv, &x.gate, &x.beta, &x.alpha, &x.out]
+                        .iter()
+                        .all(|m| m.exact()),
+                };
+                let m = &l.moe;
+                mixer
+                    && [
+                        &m.router,
+                        &m.gate,
+                        &m.up,
+                        &m.down,
+                        &m.sh_gate,
+                        &m.sh_up,
+                        &m.sh_down,
+                        &m.sh_gate_inp,
+                    ]
+                    .iter()
+                    .all(|m| m.exact())
+            });
+        let chunk = if exact {
+            Some(Chunk35::new(&hip, &shape, &h)?)
+        } else {
+            None
+        };
         let mut model = Self {
             cpu,
             cpu_state,
@@ -513,6 +542,7 @@ impl<'a> HipQwen35<'a> {
             kv,
             gdn,
             work,
+            chunk,
             shape,
             hp: h,
             pos: 0,
@@ -565,6 +595,9 @@ impl<'a> HipQwen35<'a> {
     /// # Errors
     /// [`HipError::Invalid`] for a token outside the vocabulary or a full context; [`HipError::Hip`] on a device fault.
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, HipError> {
+        if self.chunk.is_some() {
+            return self.step_rows(&[token], true);
+        }
         self.step(token, true)
     }
 
@@ -587,6 +620,12 @@ impl<'a> HipQwen35<'a> {
                 "token {t} outside the vocabulary {}",
                 self.shape_vocab()
             )));
+        }
+        if let Some(cap) = self.chunk.as_ref().map(|c| c.cap) {
+            for piece in tokens.chunks(cap) {
+                self.step_rows(piece, false)?;
+            }
+            return Ok(());
         }
         for &t in tokens {
             self.step(t, false)?;
@@ -892,6 +931,8 @@ pub struct HipQwen35<'a> {
     kv: Vec<Option<Kv35>>,
     gdn: Vec<Option<Gdn35>>,
     work: Work35,
+    /// Buffers of the token-batched path; `None` when some matrix has no exact kernel.
+    chunk: Option<Chunk35>,
     shape: Shape35,
     hp: Hp35,
     pos: usize,
@@ -1012,5 +1053,397 @@ impl HipQwen35<'_> {
     #[must_use]
     pub fn cpu(&self) -> &Qwen35Moe<'_> {
         &self.cpu
+    }
+}
+
+/// Buffers of the token-batched path: `cap` token rows of every activation.
+struct Chunk35 {
+    cap: usize,
+    tokens: Buffer,
+    x: Buffer,
+    cur: Buffer,
+    mixed: Buffer,
+    ffn: Buffer,
+    tmp: Buffer,
+    gate: Buffer,
+    up: Buffer,
+    qfull: Buffer,
+    q: Buffer,
+    gate_a: Buffer,
+    kraw: Buffer,
+    vraw: Buffer,
+    k: Buffer,
+    att: Buffer,
+    scores: Buffer,
+    qkv: Buffer,
+    z: Buffer,
+    beta_raw: Buffer,
+    alpha_raw: Buffer,
+    beta: Buffer,
+    g: Buffer,
+    conv_out: Buffer,
+    delta: Buffer,
+    normed: Buffer,
+    logits: Buffer,
+    probs: Buffer,
+    ids: Buffer,
+    wts: Buffer,
+    /// The shared expert's gate projection and its `silu(z)/z`, one value per row.
+    scalar: Buffer,
+    sgate: Buffer,
+    q8a_d: Buffer,
+    q8a_s: Buffer,
+    q8b_d: Buffer,
+    q8b_s: Buffer,
+}
+
+impl Chunk35 {
+    fn new(hip: &Hip, s: &Shape35, hp: &Hp35) -> Result<Self, HipError> {
+        let per_row = (s.context + CHUNK_ROWS) * s.n_head * 4;
+        let cap = ((128usize << 20) / per_row.max(1)).clamp(1, CHUNK_ROWS);
+        let f = |n: usize| f32_buffer(hip, n * cap);
+        let ff = hp.n_ff_exp.max(hp.n_ff_shexp);
+        let wide = s.q8_n.max(s.qdim * 2);
+        Ok(Self {
+            cap,
+            tokens: hip.alloc(4 * cap)?,
+            x: f(s.e)?,
+            cur: f(s.e)?,
+            mixed: f(s.e)?,
+            ffn: f(s.e)?,
+            tmp: f(s.e)?,
+            gate: f(ff)?,
+            up: f(ff)?,
+            qfull: f(s.qdim * 2)?,
+            q: f(s.qdim)?,
+            gate_a: f(s.qdim)?,
+            kraw: f(s.kvdim)?,
+            vraw: f(s.kvdim)?,
+            k: f(s.kvdim)?,
+            att: f(s.qdim)?,
+            scores: f32_buffer(hip, cap * s.n_head * (s.context + cap))?,
+            qkv: f(s.conv_dim)?,
+            z: f(s.vdim)?,
+            beta_raw: f(s.n_v)?,
+            alpha_raw: f(s.n_v)?,
+            beta: f(s.n_v)?,
+            g: f(s.n_v)?,
+            conv_out: f(s.conv_dim)?,
+            delta: f(s.vdim)?,
+            normed: f(s.vdim)?,
+            logits: f(s.experts)?,
+            probs: f(s.experts)?,
+            ids: hip.alloc(s.used * 4 * cap)?,
+            wts: hip.alloc(s.used * 4 * cap)?,
+            scalar: f(1)?,
+            sgate: f(1)?,
+            q8a_d: hip.alloc(s.e.div_ceil(32) * 2 * cap)?,
+            q8a_s: hip.alloc(s.e.div_ceil(32) * 32 * cap)?,
+            q8b_d: hip.alloc(wide.div_ceil(32) * 2 * cap)?,
+            q8b_s: hip.alloc(wide.div_ceil(32) * 32 * cap)?,
+        })
+    }
+}
+
+impl HipQwen35<'_> {
+    /// The token-batched step (see `HipQwen3Moe::step_rows`) for the gated-attention and GDN layers: the matvecs, norms,
+    /// rope, attention and MoE run across the token rows; the GDN recurrence runs the tokens in order inside its
+    /// kernels; the gates that use `exp`/`ln` and the shared expert's `silu(z)/z` are computed on the host (one download
+    /// per layer per chunk) so they are the CPU's. Equal to `tokens.len()` calls of the one-token path.
+    fn step_rows(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, HipError> {
+        let s = &self.shape;
+        let c = self
+            .chunk
+            .as_ref()
+            .ok_or_else(|| HipError::Unsupported("no token-batched path for this model".into()))?;
+        let n = tokens.len();
+        if n == 0 || n > c.cap {
+            return Err(HipError::Invalid(format!(
+                "{n} tokens outside the chunk capacity 1..={}",
+                c.cap
+            )));
+        }
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= s.vocab) {
+            return Err(HipError::Invalid(format!(
+                "token {t} outside the vocabulary {}",
+                s.vocab
+            )));
+        }
+        if self.pos + n > self.context {
+            return Err(HipError::Invalid(format!(
+                "context {} is full",
+                self.context
+            )));
+        }
+        let pos0 = self.pos;
+        let hip = &self.hip;
+        let hp = &self.hp;
+        if let Some(data) = self.embed_host {
+            let rb = Mat::row_bytes(self.tok_embd.kind, s.e);
+            let mut rows = vec![0f32; n * s.e];
+            for (i, &token) in tokens.iter().enumerate() {
+                let at = token as usize * rb;
+                dequantize_row(
+                    self.tok_embd.kind,
+                    data.get(at..at + rb).ok_or_else(|| {
+                        HipError::Invalid(format!("embedding row {token} outside the table"))
+                    })?,
+                    &mut rows[i * s.e..(i + 1) * s.e],
+                )
+                .map_err(|e| HipError::Invalid(format!("embedding row {token}: {e}")))?;
+            }
+            hip.upload_f32(&c.x, &rows)?;
+        } else {
+            let ids: Vec<u8> = tokens
+                .iter()
+                .flat_map(|&t| (t as i32).to_le_bytes())
+                .collect();
+            hip.upload(&c.tokens, &ids)?;
+            hip.embed(
+                self.tok_embd.kind,
+                &self.tok_embd.buf,
+                &c.tokens,
+                n,
+                &c.x,
+                s.e,
+            )?;
+        }
+        let (mut x, mut mixed) = (&c.x, &c.mixed);
+        let stride = pos0 + n;
+        let hd = hp.head_dim;
+        for (il, layer) in self.layers.iter().enumerate() {
+            hip.rms_norm_rows(x, &layer.attn_norm, s.e, hp.eps, &c.cur, n)?;
+            hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            let q8a = Some((&c.q8a_d, &c.q8a_s));
+            match &layer.mixer {
+                Mixer35::Attn(a) => {
+                    a.q.matvec_rows(hip, None, &c.cur, q8a, &c.qfull, n)?;
+                    a.k.matvec_rows(hip, None, &c.cur, q8a, &c.kraw, n)?;
+                    a.v.matvec_rows(hip, None, &c.cur, q8a, &c.vraw, n)?;
+                    hip.split_qgate_rows(&c.qfull, &c.q, &c.gate_a, hp.n_head, hd, n)?;
+                    hip.qk_norm_rope_rows(
+                        &c.q,
+                        &a.q_norm,
+                        hp.n_head,
+                        hd,
+                        hp.n_rot,
+                        hp.eps,
+                        pos0,
+                        self.theta_scale,
+                        self.sections.as_ref(),
+                        &c.q,
+                        n,
+                    )?;
+                    hip.qk_norm_rope_rows(
+                        &c.kraw,
+                        &a.k_norm,
+                        hp.n_head_kv,
+                        hd,
+                        hp.n_rot,
+                        hp.eps,
+                        pos0,
+                        self.theta_scale,
+                        self.sections.as_ref(),
+                        &c.k,
+                        n,
+                    )?;
+                    let cache = self.kv[il].as_ref().expect("attention layer cache");
+                    hip.kv_append_rows(
+                        &c.k,
+                        &c.vraw,
+                        &cache.k,
+                        &cache.v,
+                        hp.n_head_kv,
+                        hd,
+                        pos0,
+                        n,
+                    )?;
+                    hip.attention_rows_gated(
+                        &c.q,
+                        &cache.k,
+                        &cache.v,
+                        &c.gate_a,
+                        pos0 + 1,
+                        hp.n_head,
+                        hp.n_head_kv,
+                        hd,
+                        &c.scores,
+                        stride,
+                        &c.att,
+                        n,
+                    )?;
+                    hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * hd * hp.n_head)?;
+                    a.o.matvec_rows(hip, None, &c.att, Some((&c.q8b_d, &c.q8b_s)), mixed, n)?;
+                }
+                Mixer35::Linear(l) => {
+                    l.qkv.matvec_rows(hip, None, &c.cur, q8a, &c.qkv, n)?;
+                    l.gate.matvec_rows(hip, None, &c.cur, q8a, &c.z, n)?;
+                    l.beta.matvec_rows(hip, None, &c.cur, q8a, &c.beta_raw, n)?;
+                    l.alpha
+                        .matvec_rows(hip, None, &c.cur, q8a, &c.alpha_raw, n)?;
+                    // the gates use the host's `exp`/`ln`: one download and one upload per layer per chunk
+                    let nv = hp.n_v_heads;
+                    let braw = hip.download_f32(&c.beta_raw, n * nv)?;
+                    let araw = hip.download_f32(&c.alpha_raw, n * nv)?;
+                    let dt = hip.download_f32(&l.dt_bias, nv)?;
+                    let aa = hip.download_f32(&l.a, nv)?;
+                    let (mut beta, mut g) = (vec![0f32; n * nv], vec![0f32; n * nv]);
+                    for r in 0..n {
+                        for h in 0..nv {
+                            let at = r * nv + h;
+                            beta[at] = 1.0 / (1.0 + (-braw[at]).exp());
+                            let xx = araw[at] + dt[h];
+                            let sp = if xx > 20.0 { xx } else { (1.0 + xx.exp()).ln() };
+                            g[at] = sp * aa[h];
+                        }
+                    }
+                    hip.upload_f32(&c.beta, &beta)?;
+                    hip.upload_f32(&c.g, &g)?;
+                    let state = self.gdn[il].as_ref().expect("GDN layer state");
+                    hip.gdn_conv_rows(
+                        &state.conv,
+                        &c.qkv,
+                        &l.conv_w,
+                        &c.conv_out,
+                        s.conv_dim,
+                        hp.conv_kernel,
+                        n,
+                    )?;
+                    let key = hp.n_k_heads * hp.ssm_head_dim;
+                    hip.gdn_l2_rows(
+                        &c.conv_out,
+                        0,
+                        hp.n_k_heads,
+                        hp.ssm_head_dim,
+                        hp.eps,
+                        s.conv_dim,
+                        n,
+                    )?;
+                    hip.gdn_l2_rows(
+                        &c.conv_out,
+                        key,
+                        hp.n_k_heads,
+                        hp.ssm_head_dim,
+                        hp.eps,
+                        s.conv_dim,
+                        n,
+                    )?;
+                    let scale = 1.0 / (hp.ssm_head_dim as f32).sqrt();
+                    hip.gdn_scale_rows(&c.conv_out, 0, key, scale, s.conv_dim, n)?;
+                    hip.gdn_delta_rows(
+                        &state.s,
+                        &c.conv_out,
+                        (0, key, 2 * key),
+                        s.conv_dim,
+                        &c.g,
+                        &c.beta,
+                        &c.delta,
+                        nv,
+                        hp.n_k_heads,
+                        hp.ssm_head_dim,
+                        n,
+                    )?;
+                    hip.gdn_norm_gate_rows(
+                        &c.delta,
+                        &c.z,
+                        &l.norm,
+                        hp.eps,
+                        nv,
+                        hp.ssm_head_dim,
+                        false,
+                        &c.normed,
+                        n,
+                    )?;
+                    hip.quantize_q8_0(&c.normed, &c.q8b_d, &c.q8b_s, n * hp.value_dim())?;
+                    l.out.matvec_rows(
+                        hip,
+                        None,
+                        &c.normed,
+                        Some((&c.q8b_d, &c.q8b_s)),
+                        mixed,
+                        n,
+                    )?;
+                }
+            }
+            hip.add_inplace(mixed, x, n * s.e)?;
+            hip.rms_norm_rows(mixed, &layer.post_norm, s.e, hp.eps, &c.cur, n)?;
+            hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            let q8a = Some((&c.q8a_d, &c.q8a_s));
+            let moe = &layer.moe;
+            moe.router
+                .matvec_rows(hip, None, &c.cur, q8a, &c.logits, n)?;
+            hip.router_rows(
+                &c.logits, s.experts, s.used, true, &c.probs, &c.ids, &c.wts, n,
+            )?;
+            hip.fill_zero(&c.ffn, n * s.e)?;
+            for slot in 0..s.used {
+                let route = Some((&c.ids, slot, s.used));
+                moe.gate.matvec_rows(hip, route, &c.cur, q8a, &c.gate, n)?;
+                moe.up.matvec_rows(hip, route, &c.cur, q8a, &c.up, n)?;
+                silu_mul_rows(hip, &c.gate, &c.up, hp.n_ff_exp, n)?;
+                hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_ff_exp)?;
+                moe.down
+                    .matvec_rows(hip, route, &c.gate, Some((&c.q8b_d, &c.q8b_s)), &c.tmp, n)?;
+                hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.wts, slot, s.used, s.e, n)?;
+            }
+            moe.sh_gate
+                .matvec_rows(hip, None, &c.cur, q8a, &c.gate, n)?;
+            moe.sh_up.matvec_rows(hip, None, &c.cur, q8a, &c.up, n)?;
+            silu_mul_rows(hip, &c.gate, &c.up, hp.n_ff_shexp, n)?;
+            hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_ff_shexp)?;
+            moe.sh_down
+                .matvec_rows(hip, None, &c.gate, Some((&c.q8b_d, &c.q8b_s)), &c.tmp, n)?;
+            moe.sh_gate_inp
+                .matvec_rows(hip, None, &c.cur, q8a, &c.scalar, n)?;
+            // the shared expert's gate `silu(z)/z` on the host (the CPU's `exp`), one value per row
+            let zs = hip.download_f32(&c.scalar, n)?;
+            let gates: Vec<f32> = zs
+                .iter()
+                .map(|&z| strata_engine::ops::silu(z) / z)
+                .collect();
+            hip.upload_f32(&c.sgate, &gates)?;
+            hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.sgate, 0, 1, s.e, n)?;
+            hip.add_inplace(mixed, &c.ffn, n * s.e)?;
+            std::mem::swap(&mut x, &mut mixed);
+        }
+        if self.split < hp.n_layer {
+            let hidden_all = hip.download_f32(x, n * s.e)?;
+            let mut logits = Vec::new();
+            for t in 0..n {
+                let mut hidden = hidden_all[t * s.e..(t + 1) * s.e].to_vec();
+                self.cpu
+                    .forward_layers(
+                        &mut self.cpu_state,
+                        &mut hidden,
+                        self.split..hp.n_layer,
+                        None,
+                    )
+                    .map_err(model_error)?;
+                if want_logits && t + 1 == n {
+                    logits = self.cpu.head(&hidden, None).map_err(model_error)?;
+                }
+                self.cpu.advance(&mut self.cpu_state);
+            }
+            self.pos += n;
+            return Ok(logits);
+        }
+        if !want_logits {
+            self.pos += n;
+            return Ok(Vec::new());
+        }
+        let norm = self
+            .output_norm
+            .as_ref()
+            .ok_or_else(|| HipError::Invalid("the whole-model head has no output norm".into()))?;
+        let w = &self.work;
+        hip.copy_range(x, (n - 1) * s.e, &w.x, s.e)?;
+        hip.rms_norm(&w.x, norm, s.e, hp.eps, &w.cur)?;
+        hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
+        let q8 = Some((&w.q8d, &w.q8s));
+        let head = self.output.as_ref().unwrap_or(&self.tok_embd);
+        head.matvec(hip, None, &w.cur, q8, &w.logits)?;
+        let logits = hip.download_f32(&w.logits, s.vocab)?;
+        self.pos += n;
+        Ok(logits)
     }
 }

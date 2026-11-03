@@ -751,14 +751,108 @@ __global__ void k_gdn_delta(float* state, const float* q, const float* k, const 
     out[size_t(h) * size_t(hd) + size_t(j)] = dot_f32_order(row, qh, hd);
 }
 
+
+// The causal conv of a whole chunk: channel `ch` runs the `rows` tokens in order (the state carries between them), each
+// step the arithmetic of `k_gdn_conv`.
+__global__ void k_gdn_conv_rows(float* state, const float* qkv, const float* w, float* out, int channels, int kernel,
+                                int rows) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= channels) {
+        return;
+    }
+    for (int r = 0; r < rows; ++r) {
+        const float xin = qkv[size_t(r) * size_t(channels) + ch];
+        float acc = 0.0f;
+        for (int k = 0; k < kernel - 1; ++k) {
+            acc = fadd(acc, fmul(state[k * channels + ch], w[ch * kernel + k]));
+        }
+        acc = fadd(acc, fmul(xin, w[ch * kernel + kernel - 1]));
+        out[size_t(r) * size_t(channels) + ch] = silu_libm(acc);
+        for (int k = 0; k < kernel - 2; ++k) {
+            state[k * channels + ch] = state[(k + 1) * channels + ch];
+        }
+        state[(kernel - 2) * channels + ch] = xin;
+    }
+}
+
+// `k_gdn_l2` over the heads of every token row: block (head, row) normalises `cols` values at
+// `x + row * stride + head * cols` (the q or the k part of the conv output).
+__global__ void k_gdn_l2_rows(float* x, int cols, float eps, int stride) {
+    __shared__ double red[128];
+    const int t = threadIdx.x;
+    float* v = x + size_t(blockIdx.y) * size_t(stride) + size_t(blockIdx.x) * size_t(cols);
+    double sum = 0.0;
+    for (int i = t; i < cols; i += blockDim.x) {
+        sum += double(fmul(v[i], v[i]));
+    }
+    red[t] = sum;
+    __syncthreads();
+    for (int h = 64; h > 0; h >>= 1) {
+        if (t < h) {
+            red[t] += red[t + h];
+        }
+        __syncthreads();
+    }
+    const float n = float(cols);
+    const float mean = float(red[0] / double(cols));
+    const float s = 1.0f / sqrtf(fadd(mean, __fdiv_rn(eps, n)));
+    const float tscale = 1.0f / sqrtf(n);
+    for (int i = t; i < cols; i += blockDim.x) {
+        v[i] = fmul(fmul(v[i], s), tscale);
+    }
+}
+
+__global__ void k_gdn_scale_rows(float* x, int n, float scale, int stride) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float* v = x + size_t(blockIdx.y) * size_t(stride);
+        v[i] = fmul(v[i], scale);
+    }
+}
+
+// The delta rule over a whole chunk: block `h` keeps its state and runs the `rows` tokens in order, each step the
+// arithmetic of `k_gdn_delta`. `conv` holds the rows' conv outputs `stride` apart, with q, k and v at the given offsets.
+__global__ void k_gdn_delta_rows(float* state, const float* conv, int q_off, int k_off, int v_off, int stride,
+                                 const float* g, const float* beta, float* out, int n_v, int n_k, int hd, int rows) {
+    const int h = blockIdx.x;
+    const int j = threadIdx.x;
+    float* s = state + size_t(h) * size_t(hd) * size_t(hd);
+    const int n = hd * hd;
+    const int kh = h % n_k;
+    for (int r = 0; r < rows; ++r) {
+        const float* cr = conv + size_t(r) * size_t(stride);
+        const float* kk = cr + k_off + size_t(kh) * size_t(hd);
+        const float* qh = cr + q_off + size_t(kh) * size_t(hd);
+        const float* vv = cr + v_off;
+        const float decay = expf(g[size_t(r) * size_t(n_v) + h]);
+        for (int i = j; i < n; i += blockDim.x) {
+            s[i] = fmul(s[i], decay);
+        }
+        __syncthreads();
+        if (j < hd) {
+            float* row = s + size_t(j) * size_t(hd);
+            const float sk = dot_f32_order(row, kk, hd);
+            const float d = fmul(fadd(vv[size_t(h) * size_t(hd) + size_t(j)], -sk), beta[size_t(r) * size_t(n_v) + h]);
+            for (int i = 0; i < hd; ++i) {
+                row[i] = fadd(row[i], fmul(kk[i], d));
+            }
+            out[(size_t(r) * size_t(n_v) + size_t(h)) * size_t(hd) + size_t(j)] = dot_f32_order(row, qh, hd);
+        }
+        __syncthreads();
+    }
+}
+
 // The CPU's `gated_head_norm`: per-head RMS norm with `norm`, then `* silu(z)`.
-__global__ void k_gdn_norm_gate(const float* o, const float* z, const float* norm, float eps, int n_v, int hd,
+__global__ void k_gdn_norm_gate(const float* o, const float* z_in, const float* norm, float eps, int n_v, int hd,
                                 int sigmoid_gate, float* out) {
     __shared__ double red[128];
     const int t = threadIdx.x;
     const int h = blockIdx.x;
-    const float* src = o + size_t(h) * size_t(hd);
-    float* dst = out + size_t(h) * size_t(hd);
+    // token row `blockIdx.y` of a chunk: the rows of `o`, `z` and `out` are `n_v * hd` apart
+    const size_t row = size_t(blockIdx.y) * size_t(n_v) * size_t(hd);
+    const float* z = z_in + row;
+    const float* src = o + row + size_t(h) * size_t(hd);
+    float* dst = out + row + size_t(h) * size_t(hd);
     double sum = 0.0;
     for (int i = t; i < hd; i += blockDim.x) {
         sum += double(fmul(src[i], src[i]));
@@ -899,9 +993,13 @@ __global__ void k_hc_combine(float* res, const float* block_out, const float* in
 }
 
 // Split a gated attention query projection: head h is [query(head_dim), gate(head_dim)].
-__global__ void k_split_qgate(const float* qfull, float* q, float* gate, int n_head, int hd) {
+__global__ void k_split_qgate(const float* qfull_all, float* q_all, float* gate_all, int n_head, int hd) {
     const int h = blockIdx.x;
     const int i = threadIdx.x;
+    // token row `blockIdx.y` of a chunk
+    const float* qfull = qfull_all + size_t(blockIdx.y) * size_t(n_head) * size_t(2 * hd);
+    float* q = q_all + size_t(blockIdx.y) * size_t(n_head) * size_t(hd);
+    float* gate = gate_all + size_t(blockIdx.y) * size_t(n_head) * size_t(hd);
     for (int d = i; d < hd; d += blockDim.x) {
         q[h * hd + d] = qfull[h * 2 * hd + d];
         gate[h * hd + d] = qfull[h * 2 * hd + hd + d];
@@ -942,7 +1040,7 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
                       : cells == nullptr ? dot_f32_order_strided(col, nkv * hd, sc, n_pos)
                                          : dot_f32_order_cells(col, nkv * hd, sc, cells, n_pos);
         if (gate != nullptr) {
-            value = fmul(value, sigmoid_libm(gate[size_t(h) * size_t(hd) + size_t(d)]));
+            value = fmul(value, sigmoid_libm(gate[(size_t(blockIdx.y) * size_t(n_head) + size_t(h)) * size_t(hd) + size_t(d)]));
         }
         out[size_t(h) * size_t(hd) + size_t(d)] = value;
     }
@@ -2163,6 +2261,45 @@ int strata_hip_gdn_scale(float* x, int n, float scale, void* stream) {
 int strata_hip_gdn_delta(float* state, const float* q, const float* k, const float* v, const float* g,
                          const float* beta, float* out, int n_v, int n_k, int hd, void* stream) {
     k_gdn_delta<<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, q, k, v, g, beta, out, n_v, n_k, hd);
+    return int(hipGetLastError());
+}
+
+int strata_hip_gdn_conv_rows(float* state, const float* qkv, const float* w, float* out, int channels, int kernel,
+                            int rows, void* stream) {
+    k_gdn_conv_rows<<<(channels + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, qkv, w, out,
+                                                                                               channels, kernel, rows);
+    return int(hipGetLastError());
+}
+
+int strata_hip_gdn_l2_rows(float* x, int heads, int cols, float eps, int stride, int rows, void* stream) {
+    k_gdn_l2_rows<<<dim3(heads, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, cols, eps, stride);
+    return int(hipGetLastError());
+}
+
+int strata_hip_gdn_scale_rows(float* x, int n, float scale, int stride, int rows, void* stream) {
+    k_gdn_scale_rows<<<dim3((n + 255) / 256, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, n, scale,
+                                                                                                      stride);
+    return int(hipGetLastError());
+}
+
+int strata_hip_gdn_delta_rows(float* state, const float* conv, int q_off, int k_off, int v_off, int stride,
+                              const float* g, const float* beta, float* out, int n_v, int n_k, int hd, int rows,
+                              void* stream) {
+    k_gdn_delta_rows<<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride,
+                                                                             g, beta, out, n_v, n_k, hd, rows);
+    return int(hipGetLastError());
+}
+
+int strata_hip_gdn_norm_gate_rows(const float* o, const float* z, const float* norm, float eps, int n_v, int hd,
+                                  int sigmoid_gate, float* out, int rows, void* stream) {
+    k_gdn_norm_gate<<<dim3(n_v, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(o, z, norm, eps, n_v, hd,
+                                                                                        sigmoid_gate, out);
+    return int(hipGetLastError());
+}
+
+int strata_hip_split_qgate_rows(const float* qfull, float* q, float* gate, int n_head, int hd, int rows,
+                                void* stream) {
+    k_split_qgate<<<dim3(n_head, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(qfull, q, gate, n_head, hd);
     return int(hipGetLastError());
 }
 
