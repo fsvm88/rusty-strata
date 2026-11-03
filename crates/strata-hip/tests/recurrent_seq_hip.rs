@@ -117,6 +117,10 @@ fn qwen35moe_state_round_trips_through_a_slot() {
             pf.token_batched(),
             "the fixture must take the token-batched path"
         );
+        assert!(
+            pf.token_batched(),
+            "the fixture must take the token-batched path"
+        );
         pf.prefill(&SEQ[..8]).unwrap();
         assert_eq!(
             pf.forward(SEQ[8]).unwrap(),
@@ -279,17 +283,192 @@ fn rope_scaling_on_the_recurrent_models_matches_the_cpu_engine() {
         let hip = Hip::open().unwrap();
         hip.set_rope_args(Some(args));
         let mut m = HipQwen35::load_split(hip, &set, 16, cfg.n_layer).unwrap();
+        let mut worst = 0f32;
+        for &t in &SEQ {
+            let want = cpu.forward(&mut st, t, None).unwrap();
+            let got = m.forward(t).unwrap();
+            let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+            for (&g, &w) in got.iter().zip(&want) {
+                worst = worst.max((g - w).abs() / scale);
+            }
+        }
+        eprintln!("qwen35moe yarn, sections {sections:?}: worst relative {worst:e}");
+        assert!(
+            worst < 1e-3,
+            "qwen35moe yarn sections {sections:?}: {worst:e}"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+    // qwen4exp (its own imrope sections come from the fixture), unscaled and scaled: the unscaled gap is the model's own
+    // (BF16 hyper-connections, libm in the gates), so the scaled gap must not exceed it by more than noise
+    let cfg = Cfg4::base(81, Kinds4::a(), GgmlType::Bf16);
+    let p = std::env::temp_dir().join(format!("strata-hip-rope4-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen4::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let mut gaps = Vec::new();
+    let mut hip_last = Vec::new();
+    for scaled in [false, true] {
+        let mut cpu = strata_engine::model4::Qwen4Exp::load(&set).unwrap();
+        let hip = Hip::open().unwrap();
+        if scaled {
+            cpu.set_rope_scaling(args.resolve(&cpu.rope_scaling()).unwrap())
+                .unwrap();
+            hip.set_rope_args(Some(args));
+        }
+        let mut st = cpu.new_state();
+        let mask = plan_layers(&set, 16, u64::MAX / 2).unwrap();
+        let mut m = HipQwen4::load_split(hip, &set, 16, &mask).unwrap();
+        let mut worst = 0f32;
+        let mut last = Vec::new();
+        for &t in &SEQ {
+            let want = cpu.forward(&mut st, t, None).unwrap();
+            let got = m.forward(t).unwrap();
+            let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+            for (&g, &w) in got.iter().zip(&want) {
+                worst = worst.max((g - w).abs() / scale);
+            }
+            last = got;
+        }
+        gaps.push(worst);
+        hip_last.push(last);
+    }
+    eprintln!(
+        "qwen4exp worst relative: unscaled {:e}, yarn {:e}",
+        gaps[0], gaps[1]
+    );
+    assert!(
+        gaps[1] < 1e-3 && gaps[1] < gaps[0] * 4.0 + 1e-5,
+        "qwen4exp yarn {:e} vs unscaled {:e}",
+        gaps[1],
+        gaps[0]
+    );
+    let _ = std::fs::remove_file(&p);
+}
+
+// covers S19-R107
+#[test]
+fn qwen4exp_token_batched_chunks_equal_the_one_token_path() {
+    if hip_or_skip().is_none() {
+        return;
+    }
+    // PLE layer, a QSA indexer whose dense range (19 cells) covers the whole run, hyper-connections, delta-net and
+    // gated attention: every part of the chunk path. `forward_residual` is the one-token path (the reference here).
+    let cfg = Cfg4 {
+        ple_layer: Some(2),
+        ple_type: GgmlType::F32,
+        index_ratio: 4,
+        index_heads: 2,
+        index_dim: 32,
+        index_top_k: 16,
+        index_tensors: true,
+        ..Cfg4::base(81, Kinds4::a(), GgmlType::Bf16)
+    };
+    let p = std::env::temp_dir().join(format!("strata-hip-chunk4-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen4::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let mask = plan_layers(&set, 24, u64::MAX / 2).unwrap();
+    let toks: [u32; 12] = [5, 17, 3, 90, 41, 41, 8, 63, 12, 77, 20, 33];
+    let mut one = HipQwen4::load_split(Hip::open().unwrap(), &set, 24, &mask).unwrap();
+    assert!(
+        one.token_batched(),
+        "the fixture must take the token-batched path"
+    );
+    let rows: Vec<Vec<f32>> = toks
+        .iter()
+        .map(|&t| one.forward_residual(t).unwrap().0)
+        .collect();
+    for chunk in [1usize, 3, 5, 11] {
+        let mut m = HipQwen4::load_split(Hip::open().unwrap(), &set, 24, &mask).unwrap();
+        let mut at = 0;
+        while at + chunk < toks.len() {
+            m.prefill(&toks[at..at + chunk]).unwrap();
+            at += chunk;
+        }
+        for (i, &t) in toks[at..].iter().enumerate() {
+            assert_eq!(
+                m.forward(t).unwrap(),
+                rows[at + i],
+                "chunk {chunk}: row {}",
+                at + i
+            );
+        }
+    }
+    // a slot taken mid-chunk-run restores to the same continuation
+    let mut a = HipQwen4::load_split(Hip::open().unwrap(), &set, 24, &mask).unwrap();
+    a.prefill(&toks[..7]).unwrap();
+    let st = a.slot_state().unwrap();
+    let mut b = HipQwen4::load_split(Hip::open().unwrap(), &set, 24, &mask).unwrap();
+    b.install_slot_state(st).unwrap();
+    for (i, &t) in toks[7..].iter().enumerate() {
+        assert_eq!(b.forward(t).unwrap(), rows[7 + i], "restored row {}", 7 + i);
+    }
+    let _ = std::fs::remove_file(&p);
+}
+
+// covers S07-R004
+#[test]
+fn the_recurrent_models_at_every_kv_format_match_the_cpu_engine() {
+    use strata_engine::attention::KvFormat;
+    if hip_or_skip().is_none() {
+        return;
+    }
+    let cfg35 = Cfg35::base(41, Kinds4::a(), GgmlType::Bf16);
+    let p35 = std::env::temp_dir().join(format!("strata-hip-kv35-{}.gguf", std::process::id()));
+    std::fs::write(&p35, qwen35::write(&cfg35)).unwrap();
+    let set35 = GgufSet::open(&p35).unwrap();
+    // PLE layer and an indexer whose dense range covers the run: the format is what is compared, not the sparse selection
+    let cfg4 = Cfg4 {
+        ple_layer: Some(2),
+        ple_type: GgmlType::F32,
+        index_ratio: 4,
+        index_heads: 2,
+        index_dim: 32,
+        index_top_k: 16,
+        index_tensors: true,
+        ..Cfg4::base(81, Kinds4::a(), GgmlType::Bf16)
+    };
+    let p4 = std::env::temp_dir().join(format!("strata-hip-kv4-{}.gguf", std::process::id()));
+    std::fs::write(&p4, qwen4::write(&cfg4)).unwrap();
+    let set4 = GgufSet::open(&p4).unwrap();
+    for (fmt, codes) in [
+        (KvFormat::F32, (0, 0)),
+        (KvFormat::F16, (1, 1)),
+        (KvFormat::Int8, (2, 2)),
+        (KvFormat::Q4, (3, 3)),
+        (KvFormat::K8V4, (2, 3)),
+    ] {
+        // qwen35moe: split 1 (a CPU tail on the same format) and whole
+        for split in [1usize, cfg35.n_layer] {
+            let cpu = strata_engine::model::Qwen35Moe::load(&set35).unwrap();
+            let mut st = cpu.new_state_with(fmt);
+            let hip = Hip::open().unwrap();
+            hip.set_kv_format(codes.0, codes.1);
+            let mut m = HipQwen35::load_split(hip, &set35, 16, split).unwrap();
+            for (i, &t) in SEQ.iter().enumerate() {
+                let want = cpu.forward(&mut st, t, None).unwrap();
+                assert_eq!(
+                    m.forward(t).unwrap(),
+                    want,
+                    "qwen35moe {fmt:?} split {split}: row {i}"
+                );
+            }
+        }
+        // qwen4exp: the whole model, bit for bit against the CPU engine
+        let cpu = strata_engine::model4::Qwen4Exp::load(&set4).unwrap();
+        let mut st = cpu.new_state_with(fmt);
+        let mask = plan_layers(&set4, 16, u64::MAX / 2).unwrap();
+        let mk = || {
+            let hip = Hip::open().unwrap();
+            hip.set_kv_format(codes.0, codes.1);
+            HipQwen4::load_split(hip, &set4, 16, &mask).unwrap()
+        };
+        let mut m = mk();
         for (i, &t) in SEQ.iter().enumerate() {
             let want = cpu.forward(&mut st, t, None).unwrap();
             assert_eq!(m.forward(t).unwrap(), want, "qwen4exp {fmt:?}: row {i}");
         }
-        // one-token and token-batched agree at this format too
-        let hip = Hip::open().unwrap();
-        hip.set_kv_format(codes.0, codes.1);
-        let mut a = HipQwen4::load_split(hip, &set4, 16, &mask).unwrap();
-        let hip = Hip::open().unwrap();
-        hip.set_kv_format(codes.0, codes.1);
-        let mut b = HipQwen4::load_split(hip, &set4, 16, &mask).unwrap();
+        // the token-batched path agrees with the one-token path at this format too
+        let (mut a, mut b) = (mk(), mk());
         let rows: Vec<Vec<f32>> = SEQ
             .iter()
             .map(|&t| a.forward_residual(t).unwrap().0)
