@@ -84,6 +84,15 @@ fn main() {
             ),
             "-O3",
             "-std=c++20",
+            // The exact kernels (kernels.hip) reproduce the CPU's operation by operation: a product is rounded before
+            // the add that follows it unless the code asks for `fmaf`. hipcc's default contracts `a * b + c` into an
+            // fma even through `__fmul_rn`/`__fadd_rn`, which changes the last bit (the vendored upstream kernels keep
+            // their own flags: they are tolerance-bounded).
+            if src == "kernels.hip" {
+                "-ffp-contract=off"
+            } else {
+                "-O3"
+            },
             &format!("--offload-arch={arch}"),
             "-fPIC",
             "-DSTRATA_USE_HIP=1",

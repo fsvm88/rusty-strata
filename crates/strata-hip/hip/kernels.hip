@@ -728,42 +728,105 @@ __global__ void k_attention(const float* q, const float* kc, const float* vc, co
 }
 
 // Router: softmax over n logits, the k largest (lower index on ties), normalised to sum one with the CPU's floor.
+// Router: the CPU's softmax (llama.cpp's `ggml_vec_soft_max_f32`) with the exponentials computed in parallel and the
+// f64 group sum kept sequential, then k rounds of a parallel arg-max (lowest index on ties), normalised to sum one with the CPU's floor.
+// One 256-thread workgroup; `probs` holds the softmax (n entries).
 __global__ void k_router(const float* logits, int n, int k, int norm, float* probs, int32_t* ids, float* wts) {
     const int t = threadIdx.x;
+    __shared__ float red[256];
+    __shared__ int redi[256];
     __shared__ float sel[64];
     __shared__ int32_t sel_id[64];
-    if (t == 0) {
-        for (int i = 0; i < n; ++i) {
-            probs[i] = logits[i];
+    __shared__ float shared_max;
+    __shared__ float shared_scale;
+    // max
+    float m = -INFINITY;
+    for (int i = t; i < n; i += 256) {
+        m = fmaxf(m, logits[i]);
+    }
+    red[t] = m;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (t < s) {
+            red[t] = fmaxf(red[t], red[t + s]);
         }
-        softmax_device(probs, n);
-        for (int s = 0; s < k; ++s) {
-            int best = -1;
-            float bp = 0.0f;
-            for (int i = 0; i < n; ++i) {
-                bool used = false;
-                for (int j = 0; j < s; ++j) {
-                    used = used || (sel_id[j] == i);
-                }
-                if (used) {
-                    continue;
-                }
-                if (best < 0 || probs[i] > bp) {
-                    best = i;
-                    bp = probs[i];
+        __syncthreads();
+    }
+    if (t == 0) {
+        shared_max = red[0];
+    }
+    __syncthreads();
+    const float max = shared_max;
+    // exponentials: full 8-groups use the ggml polynomial, the tail libm
+    const int n8 = n / 8 * 8;
+    for (int i = t; i < n; i += 256) {
+        const float xv = fadd(logits[i], -max);
+        probs[i] = i < n8 ? expf_ggml(xv) : expf(xv);
+    }
+    __syncthreads();
+    if (t == 0) {
+        double sum = 0.0;
+        int i = 0;
+        for (; i + 8 <= n; i += 8) {
+            const float* v = probs + i;
+            const float g = fadd(fadd(fadd(v[0], v[4]), fadd(v[2], v[6])), fadd(fadd(v[1], v[5]), fadd(v[3], v[7])));
+            sum += double(g);
+        }
+        for (; i < n; ++i) {
+            sum += double(probs[i]);
+        }
+        shared_scale = float(1.0 / sum);
+    }
+    __syncthreads();
+    const float scale = shared_scale;
+    for (int i = t; i < n; i += 256) {
+        probs[i] = fmul(probs[i], scale);
+    }
+    __syncthreads();
+    // k rounds of arg-max over the entries not yet selected
+    for (int s = 0; s < k; ++s) {
+        float bp = -INFINITY;
+        int bi = -1;
+        for (int i = t; i < n; i += 256) {
+            bool used = false;
+            for (int j = 0; j < s; ++j) {
+                used = used || (sel_id[j] == i);
+            }
+            if (!used && (bi < 0 || probs[i] > bp)) {
+                bp = probs[i];
+                bi = i;
+            }
+        }
+        red[t] = bp;
+        redi[t] = bi;
+        __syncthreads();
+        for (int w = 128; w > 0; w >>= 1) {
+            if (t < w) {
+                const float v1 = red[t + w];
+                const int i1 = redi[t + w];
+                const int i0 = redi[t];
+                if (i1 >= 0 && (i0 < 0 || v1 > red[t] || (v1 == red[t] && i1 < i0))) {
+                    red[t] = v1;
+                    redi[t] = i1;
                 }
             }
-            sel_id[s] = best;
-            sel[s] = probs[best];
+            __syncthreads();
         }
+        if (t == 0) {
+            sel_id[s] = redi[0];
+            sel[s] = probs[redi[0]];
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
         float sum = 0.0f;
         for (int s = 0; s < k; ++s) {
             sum = fadd(sum, sel[s]);
         }
-        const float d = fmaxf(sum, 6.1035156e-5f);
+        const float dv = fmaxf(sum, 6.1035156e-5f);
         for (int s = 0; s < k; ++s) {
             ids[s] = sel_id[s];
-            wts[s] = norm != 0 ? __fdiv_rn(sel[s], d) : sel[s];
+            wts[s] = norm != 0 ? __fdiv_rn(sel[s], dv) : sel[s];
         }
     }
 }
@@ -843,38 +906,52 @@ __device__ __forceinline__ int nearest_int(float x) {
 }
 
 // ggml's Q8_K activation quantiser (the CPU's `quantize_q8_k`), one thread per 256-value block.
+// ggml's Q8_K activation quantiser, one 256-thread workgroup per 256-value block. The block's `max` is the signed value
+// of the *first* element of largest magnitude (the reference scans ascending with a strict `>`), found by a
+// (magnitude, lowest index) reduction; every quantised value is then independent.
 __global__ void k_quantize_q8_k(const float* x, float* d, int8_t* qs, int n) {
-    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    const int b = blockIdx.x;
+    const int t = threadIdx.x;  // 256 threads
     if (b * 256 >= n) {
         return;
     }
-    const float* blk = x + b * 256;
-    float max = 0.0f;
-    float amax = 0.0f;
-    for (int j = 0; j < 256; ++j) {
-        const float v = blk[j];
-        const float a = fabsf(v);
-        if (a > amax) {
-            amax = a;
-            max = v;
+    __shared__ float sa[256];
+    __shared__ int si[256];
+    const float v = x[b * 256 + t];
+    sa[t] = fabsf(v);
+    si[t] = t;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (t < s) {
+            const float a0 = sa[t];
+            const float a1 = sa[t + s];
+            const int i1 = si[t + s];
+            if (a1 > a0 || (a1 == a0 && i1 < si[t])) {
+                sa[t] = a1;
+                si[t] = i1;
+            }
         }
+        __syncthreads();
     }
+    const float amax = sa[0];
+    const int at = si[0];
     if (amax == 0.0f) {
-        d[b] = 0.0f;
-        for (int j = 0; j < 256; ++j) {
-            qs[b * 256 + j] = 0;
+        qs[b * 256 + t] = 0;
+        if (t == 0) {
+            d[b] = 0.0f;
         }
         return;
     }
+    const float max = x[b * 256 + at];
     const float iscale = __fdiv_rn(-127.0f, max);
-    for (int j = 0; j < 256; ++j) {
-        int q = nearest_int(fmul(iscale, blk[j]));
-        if (q > 127) {
-            q = 127;
-        }
-        qs[b * 256 + j] = int8_t(q);
+    int q = nearest_int(fmul(iscale, v));
+    if (q > 127) {
+        q = 127;
     }
-    d[b] = __fdiv_rn(1.0f, iscale);
+    qs[b * 256 + t] = int8_t(q);
+    if (t == 0) {
+        d[b] = __fdiv_rn(1.0f, iscale);
+    }
 }
 
 __device__ __forceinline__ uint32_t rd_u32(const uint8_t* p) {
@@ -1163,68 +1240,127 @@ __device__ __forceinline__ void iq1_m_sums(const uint8_t* b, const int8_t* y8, i
 }
 
 // K-quant weights against Q8_K activations, in the CPU's `q2_k_dot_with` / `lanes_dot_with` / `k_dot_with` orders.
+// One block's contribution to a row of a K-quant/IQ matvec, in the CPU engine's arithmetic (`k_dot_with`, `lanes_dot_with`
+// and the IQ forms): up to eight floats that the row's block-ordered chain adds into its running sums. Each product is
+// rounded before the add (no fused multiply-add), as the CPU's plain f32 operations are. Integer block sums are exact whatever the thread
+// layout, so only the float chain below has a fixed order.
+__device__ __forceinline__ void q8k_block_contrib(int ty, const uint8_t* blk, float xd_b, const int8_t* y8, float* c) {
+    if (ty == 29) {
+        const uint16_t s0 = uint16_t(blk[48]) | (uint16_t(blk[49]) << 8);
+        const uint16_t s1w = uint16_t(blk[50]) | (uint16_t(blk[51]) << 8);
+        const uint16_t s2w = uint16_t(blk[52]) | (uint16_t(blk[53]) << 8);
+        const uint16_t s3w = uint16_t(blk[54]) | (uint16_t(blk[55]) << 8);
+        const uint16_t scale = (s0 >> 12) | ((s1w >> 8) & 0x00F0) | ((s2w >> 4) & 0x0F00) | (s3w & 0xF000);
+        int s1;
+        int s2;
+        iq1_m_sums(blk, y8, &s1, &s2);
+        c[0] = fmul(fmul(f16_to_f32(scale), xd_b), fadd(float(s1), fmul(0.125f, float(s2))));
+    } else if (ty == 16 || ty == 18 || ty == 21 || ty == 22) {
+        const float dd = f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
+        int bs;
+        if (ty == 16) {
+            bs = iq2_xxs_bsum(blk, y8);
+        } else if (ty == 18) {
+            bs = iq3_xxs_bsum(blk, y8);
+        } else if (ty == 22) {
+            bs = iq2_s_bsum(blk, y8);
+        } else {
+            bs = iq3_s_bsum(blk, y8);
+        }
+        c[0] = fmul(fmul(dd, xd_b), float(bs));
+    } else if (ty == 11 || ty == 14) {
+        const int d_at = ty == 11 ? 108 : 208;
+        const float dd = f16_to_f32(uint16_t(blk[d_at]) | (uint16_t(blk[d_at + 1]) << 8));
+        int lanes[8];
+        if (ty == 11) {
+            q3_block(blk, y8, lanes);
+        } else {
+            q6_block(blk, y8, lanes);
+        }
+        const float dall = fmul(dd, xd_b);
+        for (int l = 0; l < 8; ++l) {
+            c[l] = fmul(dall, float(lanes[l]));
+        }
+    } else if (ty == 10) {
+        const uint8_t* scales = blk;
+        const uint8_t* q = blk + 16;
+        int summs = 0;
+        for (int j = 0; j < 16; ++j) {
+            int bs = 0;
+            for (int k = 0; k < 16; ++k) {
+                bs += int(y8[j * 16 + k]);
+            }
+            summs += bs * int(scales[j] >> 4);
+        }
+        int isum = 0;
+        for (int g = 0; g < 8; ++g) {
+            const int shift = 2 * (g % 4);
+            const uint8_t* qq = q + (g / 4) * 32;
+            const int8_t* yy = y8 + g * 32;
+            int lo = 0;
+            int hi = 0;
+            for (int k = 0; k < 16; ++k) {
+                lo += int(yy[k]) * int((qq[k] >> shift) & 3);
+                hi += int(yy[16 + k]) * int((qq[16 + k] >> shift) & 3);
+            }
+            isum += int(scales[2 * g] & 0xF) * lo + int(scales[2 * g + 1] & 0xF) * hi;
+        }
+        const float dd = f16_to_f32(uint16_t(blk[80]) | (uint16_t(blk[81]) << 8));
+        const float dmin = f16_to_f32(uint16_t(blk[82]) | (uint16_t(blk[83]) << 8));
+        c[0] = fmul(fmul(dd, xd_b), float(isum));
+        c[1] = fmul(fmul(dmin, xd_b), float(summs));
+    } else {
+        int total;
+        int sumi;
+        k_block(blk, y8, ty == 13, &total, &sumi);
+        const float dd = f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
+        const float dmin = f16_to_f32(uint16_t(blk[2]) | (uint16_t(blk[3]) << 8));
+        c[0] = fmul(fmul(dd, xd_b), float(total));
+        c[1] = fmul(fmul(dmin, xd_b), float(sumi));
+    }
+}
+
+// K-quant/IQ matvec against Q8_K activations, bit-identical to the CPU engine's kernels: one thread per (row, block).
+// Each thread computes its block's contributions (exact integer sums, then the block's float terms); the thread of
+// block 0 then runs the row's float chain in block order, which is the only order-sensitive step. A workgroup is
+// `blockDim.x / nb` rows; dynamic shared memory holds eight floats per thread.
 __global__ void k_matvec_q8k_exact(int ty, const uint8_t* w, const float* xd, const int8_t* xq, float* y, int n_in,
                                    int n_out) {
-    const int r = blockIdx.x * blockDim.x + threadIdx.x;
-    if (r >= n_out) {
-        return;
-    }
+    extern __shared__ float contrib[];
     const int nb = n_in / 256;
+    const int rows = blockDim.x / nb;
+    const int tid = threadIdx.x;
+    const int local = tid / nb;
+    const int b = tid % nb;
+    const int r = blockIdx.x * rows + local;
+    const bool live = local < rows && r < n_out;
     const int block_bytes = ty == 10 ? 84 : ty == 11 ? 110 : ty == 12 ? 144 : ty == 13 ? 176
                             : ty == 16 ? 66 : ty == 18 ? 98 : ty == 21 ? 110 : ty == 22 ? 82
                             : ty == 29 ? 56 : 210;
-    const uint8_t* row = w + size_t(r) * size_t(nb) * size_t(block_bytes);
-    if (ty == 16 || ty == 18 || ty == 21 || ty == 22 || ty == 29) {
-        float sumf = 0.0f;
-        for (int b = 0; b < nb; ++b) {
-            const uint8_t* blk = row + size_t(b) * size_t(block_bytes);
-            if (ty == 29) {
-                const uint16_t s0 = uint16_t(blk[48]) | (uint16_t(blk[49]) << 8);
-                const uint16_t s1w = uint16_t(blk[50]) | (uint16_t(blk[51]) << 8);
-                const uint16_t s2w = uint16_t(blk[52]) | (uint16_t(blk[53]) << 8);
-                const uint16_t s3w = uint16_t(blk[54]) | (uint16_t(blk[55]) << 8);
-                const uint16_t scale =
-                    (s0 >> 12) | ((s1w >> 8) & 0x00F0) | ((s2w >> 4) & 0x0F00) | (s3w & 0xF000);
-                int s1;
-                int s2;
-                iq1_m_sums(blk, xq + b * 256, &s1, &s2);
-                sumf = fadd(
-                    sumf,
-                    fmul(fmul(f16_to_f32(scale), xd[b]), fadd(float(s1), fmul(0.125f, float(s2)))));
-            } else {
-                const float dd = f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
-                int bs;
-                if (ty == 16) {
-                    bs = iq2_xxs_bsum(blk, xq + b * 256);
-                } else if (ty == 18) {
-                    bs = iq3_xxs_bsum(blk, xq + b * 256);
-                } else if (ty == 22) {
-                    bs = iq2_s_bsum(blk, xq + b * 256);
-                } else {
-                    bs = iq3_s_bsum(blk, xq + b * 256);
-                }
-                sumf = fadd(sumf, fmul(fmul(dd, xd[b]), float(bs)));
-            }
-        }
-        y[r] = fmul(ty == 16 || ty == 22 ? 0.125f : ty == 18 ? 0.25f : 1.0f, sumf);
+    float* c = contrib + size_t(tid) * 8;
+    for (int l = 0; l < 8; ++l) {
+        c[l] = 0.0f;
+    }
+    if (live) {
+        const uint8_t* blk = w + (size_t(r) * size_t(nb) + size_t(b)) * size_t(block_bytes);
+        q8k_block_contrib(ty, blk, xd[b], xq + b * 256, c);
+    }
+    __syncthreads();
+    if (!live || b != 0) {
         return;
     }
-    if (ty == 11 || ty == 14) {
-        // Q3_K and Q6_K: eight lanes per block, sequential lane reduction
+    const float* row_c = contrib + size_t(tid) * 8;  // block 0 of this row; block j is at + j * 8
+    if (ty == 16 || ty == 18 || ty == 21 || ty == 22 || ty == 29) {
+        float sumf = 0.0f;
+        for (int j = 0; j < nb; ++j) {
+            sumf = fadd(sumf, row_c[j * 8]);
+        }
+        y[r] = fmul(ty == 16 || ty == 22 ? 0.125f : ty == 18 ? 0.25f : 1.0f, sumf);
+    } else if (ty == 11 || ty == 14) {
         float sums[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        for (int b = 0; b < nb; ++b) {
-            const uint8_t* blk = row + size_t(b) * size_t(block_bytes);
-            const int d_at = ty == 11 ? 108 : 208;
-            const float dd = f16_to_f32(uint16_t(blk[d_at]) | (uint16_t(blk[d_at + 1]) << 8));
-            int lanes[8];
-            if (ty == 11) {
-                q3_block(blk, xq + b * 256, lanes);
-            } else {
-                q6_block(blk, xq + b * 256, lanes);
-            }
-            const float dall = fmul(dd, xd[b]);
+        for (int j = 0; j < nb; ++j) {
             for (int l = 0; l < 8; ++l) {
-                sums[l] = fadd(sums[l], fmul(dall, float(lanes[l])));
+                sums[l] = fadd(sums[l], row_c[j * 8 + l]);
             }
         }
         float sumf = 0.0f;
@@ -1232,52 +1368,15 @@ __global__ void k_matvec_q8k_exact(int ty, const uint8_t* w, const float* xd, co
             sumf = fadd(sumf, sums[l]);
         }
         y[r] = sumf;
-        return;
-    }
-    float sumf = 0.0f;
-    float neg = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        const uint8_t* blk = row + size_t(b) * size_t(block_bytes);
-        const int8_t* y8 = xq + b * 256;
-        if (ty == 10) {
-            const uint8_t* scales = blk;
-            const uint8_t* q = blk + 16;
-            int summs = 0;
-            for (int j = 0; j < 16; ++j) {
-                int bs = 0;
-                for (int k = 0; k < 16; ++k) {
-                    bs += int(y8[j * 16 + k]);
-                }
-                summs += bs * int(scales[j] >> 4);
-            }
-            int isum = 0;
-            for (int g = 0; g < 8; ++g) {
-                const int shift = 2 * (g % 4);
-                const uint8_t* qq = q + (g / 4) * 32;
-                const int8_t* yy = y8 + g * 32;
-                int lo = 0;
-                int hi = 0;
-                for (int k = 0; k < 16; ++k) {
-                    lo += int(yy[k]) * int((qq[k] >> shift) & 3);
-                    hi += int(yy[16 + k]) * int((qq[16 + k] >> shift) & 3);
-                }
-                isum += int(scales[2 * g] & 0xF) * lo + int(scales[2 * g + 1] & 0xF) * hi;
-            }
-            const float dd = f16_to_f32(uint16_t(blk[80]) | (uint16_t(blk[81]) << 8));
-            const float dmin = f16_to_f32(uint16_t(blk[82]) | (uint16_t(blk[83]) << 8));
-            sumf = fadd(sumf, fmul(fmul(dd, xd[b]), float(isum)));
-            neg = fadd(neg, fmul(fmul(dmin, xd[b]), float(summs)));
-        } else {
-            int total;
-            int sumi;
-            k_block(blk, y8, ty == 13, &total, &sumi);
-            const float dd = f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
-            const float dmin = f16_to_f32(uint16_t(blk[2]) | (uint16_t(blk[3]) << 8));
-            sumf = fadd(sumf, fmul(fmul(dd, xd[b]), float(total)));
-            neg = fadd(neg, fmul(fmul(dmin, xd[b]), float(sumi)));
+    } else {
+        float sumf = 0.0f;
+        float neg = 0.0f;
+        for (int j = 0; j < nb; ++j) {
+            sumf = fadd(sumf, row_c[j * 8]);
+            neg = fadd(neg, row_c[j * 8 + 1]);
         }
+        y[r] = __fsub_rn(sumf, neg);
     }
-    y[r] = __fsub_rn(sumf, neg);
 }
 
 __global__ void k_matvec_q8_0_exact(const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y, int n_in,
@@ -1723,7 +1822,7 @@ int strata_hip_split_qgate(const float* qfull, float* q, float* gate, int n_head
 
 int strata_hip_router(const float* logits, int n, int k, int norm, float* probs, int32_t* ids, float* wts,
                       void* stream) {
-    k_router<<<1, 1, 0, reinterpret_cast<hipStream_t>(stream)>>>(logits, n, k, norm, probs, ids, wts);
+    k_router<<<1, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(logits, n, k, norm, probs, ids, wts);
     return int(hipGetLastError());
 }
 
@@ -1761,14 +1860,21 @@ int strata_hip_quantize_q8_0(const float* x, uint16_t* d, int8_t* qs, int n, voi
 
 int strata_hip_quantize_q8_k(const float* x, float* d, int8_t* qs, int n, void* stream) {
     const int blocks = n / 256;
-    k_quantize_q8_k<<<(blocks + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, d, qs, n);
+    k_quantize_q8_k<<<blocks, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, d, qs, n);
     return int(hipGetLastError());
 }
 
 int strata_hip_matvec_q8k(int ty, const uint8_t* w, const float* xd, const int8_t* xq, float* y, int n_in, int n_out,
                           void* stream) {
-    k_matvec_q8k_exact<<<(n_out + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(ty, w, xd, xq, y, n_in,
-                                                                                               n_out);
+    const int nb = n_in / 256;
+    if (nb < 1 || nb > 256) {
+        return int(hipErrorInvalidValue);
+    }
+    const int threads = 256;
+    const int rows = threads / nb;
+    const int groups = (n_out + rows - 1) / rows;
+    k_matvec_q8k_exact<<<groups, threads, size_t(threads) * 8 * sizeof(float), reinterpret_cast<hipStream_t>(stream)>>>(
+        ty, w, xd, xq, y, n_in, n_out);
     return int(hipGetLastError());
 }
 
