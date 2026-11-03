@@ -409,11 +409,12 @@ above reports 112 ms/token at 13 layers resident (a shorter context and a differ
 established. The run overlapped other host load (load average about 5 to 11 on 32 cores during the run) and the 17 GB file
 is read through the page cache for the CPU tail; neither was isolated. Treat the absolute numbers as this run only.
 
-**The server refuses the window on HIP.** `strata serve --model Qwen3-30B-A3B-Q4_K_M.gguf --device hip --kv-resident 256`
-exits at startup with "a KV residency window is not on the HIP engine (first slice, S11-R013)". The refusal is in
-`crates/strata-server/src/device.rs` (`hip_attempt`), which runs before `HipEngine::open_full` (that call does take the
-window). This contradicts the second-pass text above, which records the attention-only window as built. Not fixed here
-(engine code is out of scope for this measurement); the window is reachable through the library only.
+**The server refused the window on HIP (fixed).** `strata serve --device hip --kv-resident 256` used to exit at
+startup with "a KV residency window is not on the HIP engine (first slice, S11-R013)": a stale check in
+`crates/strata-server/src/device.rs` (`hip_attempt`) that ran before `HipEngine::open_full`, which does take the window
+(and itself refuses the recurrent models). The check is removed and `device_select.rs` pins that the window is no longer
+refused up front. Untested: a real `serve --device hip --kv-resident` run on the large file (the timings above went through
+the library).
 
 ## Addendum (fourth pass): MTP acceptance and speed on real English text (Swift IQ2_XS pack)
 

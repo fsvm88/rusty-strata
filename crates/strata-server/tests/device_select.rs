@@ -272,3 +272,21 @@ fn a_kv_window_on_a_recurrent_engine_is_refused() {
     assert!(matches!(r, Refusal::Option(_)), "{r:?}");
     assert!(r.to_string().contains("KV residency window"), "{r}");
 }
+
+// covers S07-R005
+#[cfg(feature = "hip")]
+#[test]
+fn a_kv_window_reaches_the_hip_engine() {
+    // the HIP engine takes the window itself (dense models; the recurrent ones refuse it at load), so the server's
+    // device choice no longer turns it away as an option: with a header-only file the reason is the load
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen3moe");
+    let hook: Vec<String> = Vec::new();
+    let mut spec = request(DeviceKind::Hip, &p, &hook);
+    spec.kv_resident = Some(64);
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(
+        !r.to_string().contains("KV residency window"),
+        "the window is not refused up front: {r}"
+    );
+}

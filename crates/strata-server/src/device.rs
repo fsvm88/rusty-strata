@@ -302,13 +302,6 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
         crate::hook::run(req.before_load, std::time::Duration::from_secs(120))
             .map_err(|e| Refusal::Failed(format!("before_load: {e}")))?;
     }
-    for (set, what) in [(req.kv_resident.is_some(), "a KV residency window")] {
-        if set {
-            return Err(Refusal::Option(format!(
-                "{what} is not on the HIP engine (first slice, S11-R013)"
-            )));
-        }
-    }
     let engine = crate::hip::HipEngine::open_full(
         req.path,
         req.name,
