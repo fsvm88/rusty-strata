@@ -257,6 +257,20 @@ impl Hip {
         })
     }
 
+    /// Free video memory right now, in bytes (the device query, not the snapshot taken at open).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the query fails.
+    pub fn free_bytes_now(&self) -> Result<usize, HipError> {
+        let mut name = [0 as c_char; 256];
+        let (mut total, mut free_bytes) = (0usize, 0usize);
+        // SAFETY: the buffer is 256 bytes and the out-pointers are valid.
+        check("device info", unsafe {
+            ffi::strata_hip_device_info(0, name.as_mut_ptr(), 256, &mut total, &mut free_bytes)
+        })?;
+        Ok(free_bytes)
+    }
+
     /// Limits the routed-expert weights loaded from now on to `bytes` of video memory: experts are placed in load order
     /// (the first layers stay resident) and the rest go to pinned host memory that the kernels read over the bus.
     pub fn set_expert_vram_budget(&self, bytes: u64) {

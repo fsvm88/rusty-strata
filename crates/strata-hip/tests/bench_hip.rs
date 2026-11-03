@@ -174,9 +174,9 @@ fn the_kv_window_saves_video_memory_and_costs_decode_time() {
     for window in [None, Some(256usize)] {
         let hip = Hip::open().expect("HIP");
         hip.set_kv_window(window);
-        let before = hip.info().free_bytes;
+        let before = hip.free_bytes_now().unwrap();
         let mut m = HipQwen3Moe::load_split(hip, &set, context, 6).expect("model");
-        let after = m.hip().info().free_bytes;
+        let after = m.hip().free_bytes_now().unwrap();
         m.prefill(&prompt).expect("prefill");
         let t = Instant::now();
         for i in 0..8u32 {
