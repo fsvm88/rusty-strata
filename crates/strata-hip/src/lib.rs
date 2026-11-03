@@ -338,6 +338,19 @@ impl Hip {
         self.kv_formats[1].store(values, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The KV format the keys and values are stored in (the codes of [`Self::set_kv_format`] as the engine's enum).
+    #[must_use]
+    pub fn kv_format(&self) -> strata_engine::attention::KvFormat {
+        use strata_engine::attention::KvFormat;
+        match self.kv_format_codes() {
+            (1, 1) => KvFormat::F16,
+            (2, 2) => KvFormat::Int8,
+            (3, 3) => KvFormat::Q4,
+            (2, 3) => KvFormat::K8V4,
+            _ => KvFormat::F32,
+        }
+    }
+
     pub(crate) fn kv_format_codes(&self) -> (i32, i32) {
         use std::sync::atomic::Ordering::Relaxed;
         (

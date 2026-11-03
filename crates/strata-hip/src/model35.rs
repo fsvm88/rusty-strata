@@ -495,7 +495,7 @@ impl<'a> HipQwen35<'a> {
             });
         }
         let work = Work35::new(&hip, &shape)?;
-        let cpu_state = cpu.new_state();
+        let cpu_state = cpu.new_state_with(hip.kv_format());
         // device allocations are not zeroed: the recurrent and PLE state starts from zeros, as after `reset`
         let exact = tok_embd.exact()
             && output.as_ref().is_none_or(Mat::exact)
@@ -585,7 +585,7 @@ impl<'a> HipQwen35<'a> {
     /// Drops the sequence state (KV cells are overwritten; the GDN conv and recurrent state are zeroed).
     pub fn reset(&mut self) {
         self.pos = 0;
-        self.cpu_state = self.cpu.new_state();
+        self.cpu_state = self.cpu.new_state_with(self.hip.kv_format());
         for s in self.gdn.iter().flatten() {
             let _ = self
                 .hip
@@ -1010,7 +1010,7 @@ impl HipQwen35<'_> {
         let width = self.shape.kvdim;
         let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
         let s_len = self.hp.n_v_heads * self.hp.ssm_head_dim * self.hp.ssm_head_dim;
-        let mut tail = self.cpu.new_state();
+        let mut tail = self.cpu.new_state_with(self.hip.kv_format());
         for (l, layer) in state.layers.into_iter().enumerate() {
             if l >= self.split {
                 tail.layers[l] = layer;

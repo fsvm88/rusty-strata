@@ -695,7 +695,7 @@ impl<'a> HipQwen4<'a> {
         let index_hp = hp.index;
         let ratios = hp.ratios.clone();
         let work = Work4::new(&hip, &shape)?;
-        let cpu_state = cpu.new_state();
+        let cpu_state = cpu.new_state_with(hip.kv_format());
         // device allocations are not zeroed: the recurrent and PLE state starts from zeros, as after `reset`
         let exact = mask.iter().all(|&m| m)
             && tok_kind_exact
@@ -829,7 +829,7 @@ impl<'a> HipQwen4<'a> {
         self.pos = 0;
         self.qsa_calls = 0;
         self.last_selections.clear();
-        self.cpu_state = self.cpu.new_state();
+        self.cpu_state = self.cpu.new_state_with(self.hip.kv_format());
         if let Some(hist) = &self.ple_hist {
             let p = self.ple_hp.as_ref().expect("PLE hp");
             let _ = self.hip.fill_zero(
@@ -1464,7 +1464,7 @@ impl HipQwen4<'_> {
         let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
         let s_len = self.hp.n_v * self.hp.ssm_head * self.hp.ssm_head;
         let f32_bytes = |d: &[f32]| -> Vec<u8> { d.iter().flat_map(|x| x.to_le_bytes()).collect() };
-        let mut tail = self.cpu.new_state();
+        let mut tail = self.cpu.new_state_with(self.hip.kv_format());
         for (l, layer) in state.layers.into_iter().enumerate() {
             if !self.mask[l] {
                 tail.layers[l] = layer;

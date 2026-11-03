@@ -670,7 +670,7 @@ impl<'a> HipQwen3Moe<'a> {
                     .into(),
             ));
         }
-        let cpu_state = cpu.new_state();
+        let cpu_state = cpu.new_state_with(hip.kv_format());
         Ok(Self {
             cpu,
             cpu_state,
@@ -738,7 +738,7 @@ impl<'a> HipQwen3Moe<'a> {
     /// Drops the sequence state (the next token starts at position 0; the KV cells are overwritten).
     pub fn reset(&mut self) {
         self.pos = 0;
-        self.cpu_state = self.cpu.new_state();
+        self.cpu_state = self.cpu.new_state_with(self.hip.kv_format());
     }
 
     /// Runs one token at the current position and returns its logits.
@@ -1007,7 +1007,7 @@ impl HipQwen3Moe<'_> {
     /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
     pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
         let pos = state.pos as usize;
-        let mut tail = self.cpu.new_state();
+        let mut tail = self.cpu.new_state_with(self.hip.kv_format());
         crate::dense_seq::install_state(
             &self.hip,
             &self.kv_refs(),

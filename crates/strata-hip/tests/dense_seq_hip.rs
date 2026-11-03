@@ -295,11 +295,11 @@ fn quantised_kv_formats_are_the_cpu_engines_bit_for_bit() {
         (KvFormat::K8V4, (2, 3)),
     ] {
         let mut st;
-        for window in [None, Some(3usize)] {
+        for (window, split) in [(None, 3usize), (Some(3usize), 3), (None, 1)] {
             let hip = Hip::open().unwrap();
             hip.set_kv_format(codes.0, codes.1);
             hip.set_kv_window(window);
-            let mut m = HipQwen3Moe::load_split(hip, &set, 64, 3).expect("model");
+            let mut m = HipQwen3Moe::load_split(hip, &set, 64, split).expect("model");
             st = cpu.new_state_with(fmt);
             // token by token, then a chunk, against the CPU engine at the same format
             for (i, &t) in LONG.iter().enumerate().take(9) {
@@ -307,7 +307,7 @@ fn quantised_kv_formats_are_the_cpu_engines_bit_for_bit() {
                 assert_eq!(
                     m.forward(t).unwrap(),
                     want,
-                    "{fmt:?} window {window:?}: row {i}"
+                    "{fmt:?} window {window:?} split {split}: row {i}"
                 );
             }
             m.prefill(&LONG[9..13]).unwrap();
@@ -318,7 +318,7 @@ fn quantised_kv_formats_are_the_cpu_engines_bit_for_bit() {
             assert_eq!(
                 m.forward(LONG[13]).unwrap(),
                 want,
-                "{fmt:?} window {window:?}: after a chunk"
+                "{fmt:?} window {window:?} split {split}: after a chunk"
             );
         }
     }
