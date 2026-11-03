@@ -326,23 +326,38 @@ impl Edit {
     }
 }
 
-/// The edits that put a candidate's settings into the config: `model.threads`, `model.prefill`, `device.kind` and
-/// `device.kv_resident` (removed for the full cache).
+/// Which settings the command swept, so that `--write` touches only those (S14-R024). A threads-only tune must not
+/// turn a config's `device.kind` or its window back to the defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Asked {
+    /// `--device` was given: `device.kind` is part of the recommendation.
+    pub device: bool,
+    /// `--kv-resident` was given: `device.kv_resident` is part of the recommendation.
+    pub window: bool,
+}
+
+/// The edits that put a candidate's settings into the config: `model.threads` and `model.prefill` always, then
+/// `device.kind` when a device was asked for and `device.kv_resident` (removed for the full cache) when a window was.
 #[must_use]
-pub fn config_edits(c: &Candidate) -> Vec<Edit> {
-    vec![
+pub fn config_edits(c: &Candidate, asked: Asked) -> Vec<Edit> {
+    let mut out = vec![
         Edit::Int("model.threads", c.threads as i64),
         // a number is written bare; the word auto is quoted (the field table takes either, S14-R024)
         match c.prefill.parse::<i64>() {
             Ok(n) => Edit::Int("model.prefill", n),
             Err(_) => Edit::Str("model.prefill", "auto".into()),
         },
-        Edit::Str("device.kind", c.device.clone()),
-        match c.kv_resident {
+    ];
+    if asked.device {
+        out.push(Edit::Str("device.kind", c.device.clone()));
+    }
+    if asked.window {
+        out.push(match c.kv_resident {
             Some(n) => Edit::Int("device.kv_resident", n as i64),
             None => Edit::Unset("device.kv_resident"),
-        },
-    ]
+        });
+    }
+    out
 }
 
 /// What `--write` did (S14-R024).
@@ -506,7 +521,12 @@ pub fn to_json(model: &str, outcomes: &[Outcome], written: Option<&Written>) -> 
 
 /// The human table and the recommendation (S14-R024). Without `written`, nothing is written to any config file.
 #[must_use]
-pub fn render_human(model: &str, outcomes: &[Outcome], written: Option<&Written>) -> String {
+pub fn render_human(
+    model: &str,
+    outcomes: &[Outcome],
+    written: Option<&Written>,
+    asked: Asked,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "strata tune: {model}");
     let _ = writeln!(
@@ -550,9 +570,21 @@ pub fn render_human(model: &str, outcomes: &[Outcome], written: Option<&Written>
                 c.prefill.clone()
             };
             let _ = writeln!(out, "             model.prefill = {prefill}");
-            let _ = writeln!(out, "             device.kind = \"{}\"", c.device);
-            if let Some(n) = c.kv_resident {
-                let _ = writeln!(out, "             device.kv_resident = {n}");
+            if asked.device {
+                let _ = writeln!(out, "             device.kind = \"{}\"", c.device);
+            }
+            if asked.window {
+                match c.kv_resident {
+                    Some(n) => {
+                        let _ = writeln!(out, "             device.kv_resident = {n}");
+                    }
+                    None => {
+                        let _ = writeln!(
+                            out,
+                            "             device.kv_resident: remove the line (the full cache)"
+                        );
+                    }
+                }
             }
             match written {
                 Some(w) if w.changed => {

@@ -7,9 +7,15 @@ mod support;
 use std::process::Command;
 
 use strata_cli::tune::{
-    self, Candidate, Edit, Outcome, best, candidates, check_config, config_edits, default_threads,
-    device_built, parse_child, parse_devices, parse_kv_resident_list, parse_prefill_list,
-    parse_threads, sweep, utc_stamp, write_config,
+    self, Asked, Candidate, Edit, Outcome, best, candidates, check_config, config_edits,
+    default_threads, device_built, parse_child, parse_devices, parse_kv_resident_list,
+    parse_prefill_list, parse_threads, sweep, utc_stamp, write_config,
+};
+
+/// Both keys asked for: the write may touch `device.kind` and the window.
+const ALL: Asked = Asked {
+    device: true,
+    window: true,
 };
 
 fn cand(threads: usize, prefill: &str) -> Candidate {
@@ -142,8 +148,8 @@ fn a_sweep_records_a_failing_candidate_and_goes_on() {
     assert_eq!(v["recommended"]["device"], "cpu");
     assert!(v["recommended"]["kv_resident"].is_null());
     assert_eq!(v["candidates"][1]["error"], "child exited 1");
-    let text = tune::render_human("m.gguf", &outcomes, None);
-    assert!(text.contains("recommended: --threads 4 --prefill auto"));
+    let text = tune::render_human("m.gguf", &outcomes, None, Asked::default());
+    assert!(text.contains("recommended: --threads 4 --prefill auto --device cpu"));
     assert!(text.contains("nothing was written"));
     assert!(text.contains("model.threads = 4"));
     assert!(text.contains("model.prefill = \"auto\""));
@@ -159,7 +165,7 @@ fn the_printed_config_lines_are_accepted_by_the_config_parser() {
         prefill_tok_s: Some(1.0),
         error: None,
     }];
-    let text = tune::render_human("m.gguf", &outcomes, None);
+    let text = tune::render_human("m.gguf", &outcomes, None, Asked::default());
     let config: String = text
         .lines()
         .filter_map(|l| {
@@ -358,7 +364,7 @@ fn write_keeps_a_timestamped_backup_and_the_comments_and_other_keys() {
     std::fs::write(&path, CONFIG).unwrap();
     check_config(&path).unwrap();
     let now = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-    let edits = config_edits(&dev(4, "gpu", None));
+    let edits = config_edits(&dev(4, "gpu", None), ALL);
     let w = write_config(&path, &edits, now).unwrap();
     assert!(w.changed);
     let backup = w.backup.clone().unwrap();
@@ -395,7 +401,7 @@ fn write_keeps_a_timestamped_backup_and_the_comments_and_other_keys() {
     // a window is written, and a backup name that is taken gets a numbered suffix
     std::fs::write(dir.path().join("config.toml.bak-20010909-014641"), b"taken").unwrap();
     let later = UNIX_EPOCH + Duration::from_secs(1_000_000_001);
-    let w = write_config(&path, &config_edits(&dev(4, "gpu", Some(512))), later).unwrap();
+    let w = write_config(&path, &config_edits(&dev(4, "gpu", Some(512)), ALL), later).unwrap();
     assert!(
         w.backup
             .unwrap()
@@ -454,12 +460,16 @@ fn the_real_command_refuses_the_device_and_write_flags_before_any_child() {
             .output()
             .unwrap()
     };
-    let cases: [(&[&str], &str); 4] = [
+    let mut cases: Vec<(&[&str], &str)> = vec![
         (&["--write"], "--write needs --config"),
-        (&["--device", "gpu"], "--features gpu"),
         (&["--kv-resident", "256"], "needs a device other than cpu"),
         (&["--device", "tpu"], "--device"),
     ];
+    // without the gpu feature `--device gpu` is refused up front; `scripts/ci.sh` also runs with it, where the
+    // device kind is built in and the case does not apply (the child would then fail at the GGUF open instead)
+    if !cfg!(feature = "gpu") {
+        cases.push((&["--device", "gpu"], "--features gpu"));
+    }
     for (args, want) in cases {
         let o = run(args);
         assert_eq!(o.status.code(), Some(2), "{args:?}");
@@ -516,6 +526,55 @@ fn the_real_command_writes_the_recommendation_with_a_backup() {
     let text = std::fs::read_to_string(&cfg).unwrap();
     let parsed = strata_config::Config::from_toml(&text).unwrap();
     assert_eq!(parsed.model.threads, Some(1));
-    assert_eq!(parsed.device.kind.as_deref(), Some("cpu"));
+    // no --device was given, so the config's device.kind (absent in CONFIG) is not written
+    assert!(parsed.device.kind.is_none(), "{text}");
     assert!(text.contains("keep this comment"));
+}
+
+// covers S14-R024
+#[test]
+fn a_threads_only_write_keeps_the_device_kind_and_the_window_of_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = support::tiny_model(dir.path(), "tiny.gguf", 13);
+    let cfg = dir.path().join("config.toml");
+    let gpu_config = "[model]\nthreads = 2\n\n[device]\nkind = \"gpu\"\nkv_resident = 512\n";
+    std::fs::write(&cfg, gpu_config).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_strata"))
+        .args([
+            "tune",
+            "--model",
+            model.to_str().unwrap(),
+            "--threads",
+            "1",
+            "--prefill",
+            "auto",
+            "--prompt-tokens",
+            "8",
+            "--gen",
+            "4",
+            "--reps",
+            "1",
+            "--write",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--output",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let parsed = strata_config::Config::from_toml(&text).unwrap();
+    assert_eq!(
+        parsed.model.threads,
+        Some(1),
+        "the swept setting is written"
+    );
+    assert_eq!(parsed.device.kind.as_deref(), Some("gpu"), "{text}");
+    assert_eq!(parsed.device.kv_resident, Some(512), "{text}");
 }

@@ -1149,10 +1149,17 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
             }
             Engine::load(&engine).map_err(|e| CliError::Engine(e.to_string()))?;
             let note = match fallback {
-                Some(Choice::Cpu { reason: Some(r) }) => Some(format!(
-                    "--device {} used the CPU engine: {r}; the KV window was not applied",
-                    device.name()
-                )),
+                Some(Choice::Cpu { reason: Some(r) }) => {
+                    let window = if a.kv_resident.is_some() {
+                        "; the KV window was not applied"
+                    } else {
+                        ""
+                    };
+                    Some(format!(
+                        "--device {} used the CPU engine: {r}{window}",
+                        device.name()
+                    ))
+                }
                 _ => None,
             };
             (std::sync::Arc::new(engine), "cpu".to_owned(), None, note)
@@ -1297,8 +1304,16 @@ fn tune_cmd(a: &TuneArgs) -> Result<(), CliError> {
         Err(own.unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_owned()))
     };
     let outcomes = tune::sweep(&cands, &mut run_one);
+    // --write touches only the settings this run swept: a threads-only tune leaves device.kind and the window alone
+    let asked = tune::Asked {
+        device: a.device.is_some(),
+        window: a.kv_resident.is_some(),
+    };
     if tune::best(&outcomes).is_none() {
-        eprint!("{}", tune::render_human(&model, &outcomes, None));
+        eprint!(
+            "{}",
+            tune::render_human(&model, &outcomes, None, tune::Asked::default())
+        );
         return Err(CliError::Engine(
             "no candidate produced a decode rate (the table above says why)".into(),
         ));
@@ -1307,7 +1322,7 @@ fn tune_cmd(a: &TuneArgs) -> Result<(), CliError> {
         (true, Some(config), Some(rec)) => Some(
             tune::write_config(
                 config,
-                &tune::config_edits(&rec.candidate),
+                &tune::config_edits(&rec.candidate, asked),
                 std::time::SystemTime::now(),
             )
             .map_err(CliError::Engine)?,
@@ -1319,7 +1334,7 @@ fn tune_cmd(a: &TuneArgs) -> Result<(), CliError> {
     } else {
         print!(
             "{}",
-            tune::render_human(&model, &outcomes, written.as_ref())
+            tune::render_human(&model, &outcomes, written.as_ref(), asked)
         );
     }
     Ok(())
