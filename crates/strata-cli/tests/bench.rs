@@ -22,6 +22,9 @@ fn settings(draft_len: usize) -> Settings {
         kv: "f32".into(),
         draft_len,
         load_s: 0.0,
+        engine: "cpu".into(),
+        kv_resident: None,
+        note: None,
     }
 }
 
@@ -224,6 +227,86 @@ fn the_kv_window_is_null_and_the_engine_phases_are_summed() {
             .iter()
             .any(|n| n.starts_with("KV window: not measured"))
     );
+}
+
+// covers S14-R022
+#[test]
+fn a_device_run_with_a_window_names_the_engine_and_the_window() {
+    let plan = Plan {
+        prompt_tokens: 8,
+        gen_tokens: 4,
+        reps: 2,
+    };
+    let s = Settings {
+        engine: "gpu".into(),
+        kv_resident: Some(256),
+        note: Some("device engine: 12 layers on the device".into()),
+        ..settings(0)
+    };
+    let rep = bench::run(&scripted(0, 0, None), &plan, s).unwrap();
+    let v = rep.to_json();
+    assert_eq!(v["engine"], "gpu");
+    assert_eq!(v["kv_window"]["cells"], 256);
+    let notes = rep.notes();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("KV window: 256 cells on the gpu engine")),
+        "{notes:?}"
+    );
+    assert!(notes.iter().any(|n| n.contains("12 layers on the device")));
+    assert!(
+        !notes
+            .iter()
+            .any(|n| n.starts_with("KV window: not measured"))
+    );
+    // a device run without a window keeps the full cache and says so
+    let full = bench::run(
+        &scripted(0, 0, None),
+        &plan,
+        Settings {
+            engine: "hip".into(),
+            ..settings(0)
+        },
+    )
+    .unwrap();
+    assert!(full.to_json()["kv_window"].is_null());
+    assert!(
+        full.notes()
+            .iter()
+            .any(|n| n == "KV window: none (the hip engine keeps its full cache)")
+    );
+}
+
+// covers S14-R019
+#[test]
+fn the_device_flags_are_checked_before_any_engine_is_built() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = support::tiny_model(dir.path(), "tiny.gguf", 7);
+    let m = model.to_str().unwrap();
+    let run = |extra: &[&str]| {
+        let mut args = vec!["bench", "--model", m];
+        args.extend_from_slice(extra);
+        Command::new(env!("CARGO_BIN_EXE_strata"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let cases: [(&[&str], &str); 4] = [
+        (&["--device", "tpu"], "--device"),
+        (&["--device", "cpu", "--kv-resident", "4"], "device-only"),
+        (&["--kv-resident", "4"], "--device gpu, hip or auto"),
+        (
+            &["--device", "gpu", "--kv-resident", "0"],
+            "at least 1 cell",
+        ),
+    ];
+    for (args, want) in cases {
+        let o = run(args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains(want), "{args:?}: {err}");
+    }
 }
 
 // covers S14-R020

@@ -320,6 +320,89 @@ fn a_running_launch_refuses_the_install() {
 
 // covers S14-R025
 #[test]
+fn a_downgrade_is_refused_unless_forced_and_an_upgrade_goes_ahead() {
+    let work = tempfile::tempdir().unwrap();
+    let prefix = work.path().join("prefix");
+    let newer = make_release(work.path(), "v0.3.0-x86_64-linux", b"binary v3", None);
+    let older = make_release(work.path(), "v0.2.0-x86_64-linux", b"binary v2", None);
+    let run = |t: &Path, extra: &[&str]| {
+        let mut args = vec![
+            "update",
+            "--from",
+            t.to_str().unwrap(),
+            "--prefix",
+            prefix.to_str().unwrap(),
+            "--yes",
+        ];
+        args.extend_from_slice(extra);
+        strata(&args, &[])
+    };
+    assert_eq!(run(&newer, &[]).status.code(), Some(0));
+    // the install now records v0.3.0 (the release's RELEASE.md is replaced by a headed one)
+    let bin = prefix.join("bin/strata");
+    std::fs::write(
+        prefix.join("share/strata/RELEASE.md"),
+        "# strata v0.3.0 (x86_64, linux)\n",
+    )
+    .unwrap();
+
+    let o = run(&older, &[]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("refusing to downgrade v0.3.0 to v0.2.0"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read(&bin).unwrap(),
+        b"binary v3",
+        "nothing changed"
+    );
+
+    // the plan form refuses the same way
+    let o = strata(
+        &[
+            "update",
+            "--from",
+            older.to_str().unwrap(),
+            "--prefix",
+            prefix.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(o.status.code(), Some(1));
+
+    let o = run(&older, &["--force"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(std::fs::read(&bin).unwrap(), b"binary v2");
+
+    // the forced install copied the test release's header-less RELEASE.md; record v0.2.0 again, then upgrade
+    std::fs::write(
+        prefix.join("share/strata/RELEASE.md"),
+        "# strata v0.2.0 (x86_64, linux)\n",
+    )
+    .unwrap();
+    // an upgrade over the headed install goes ahead without --force
+    let o = run(&newer, &["--output", "json"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["release_version"], "v0.3.0");
+    assert_eq!(v["previous"], "v0.2.0");
+    assert_eq!(std::fs::read(&bin).unwrap(), b"binary v3");
+}
+
+// covers S14-R025
+#[test]
 fn dist_installs_the_newest_tarball_in_the_directory() {
     let work = tempfile::tempdir().unwrap();
     let dist = work.path().join("dist");

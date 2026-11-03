@@ -7,14 +7,32 @@ mod support;
 use std::process::Command;
 
 use strata_cli::tune::{
-    self, Candidate, Outcome, best, candidates, default_threads, parse_child, parse_prefill_list,
-    parse_threads, sweep,
+    self, Asked, Candidate, Edit, Outcome, best, candidates, check_config, config_edits,
+    default_threads, device_built, parse_child, parse_devices, parse_kv_resident_list,
+    parse_prefill_list, parse_threads, sweep, utc_stamp, write_config,
+};
+
+/// Both keys asked for: the write may touch `device.kind` and the window.
+const ALL: Asked = Asked {
+    device: true,
+    window: true,
 };
 
 fn cand(threads: usize, prefill: &str) -> Candidate {
     Candidate {
         threads,
         prefill: prefill.into(),
+        device: "cpu".into(),
+        kv_resident: None,
+    }
+}
+
+fn dev(threads: usize, device: &str, kv: Option<usize>) -> Candidate {
+    Candidate {
+        threads,
+        prefill: "auto".into(),
+        device: device.into(),
+        kv_resident: kv,
     }
 }
 
@@ -52,7 +70,12 @@ fn the_thread_and_prefill_lists_are_parsed_and_checked() {
 // covers S14-R024
 #[test]
 fn every_thread_and_prefill_pair_is_a_candidate_in_order() {
-    let c = candidates(&[1, 2], &["auto".into(), "64".into()]);
+    let c = candidates(
+        &[1, 2],
+        &["auto".into(), "64".into()],
+        &["cpu".into()],
+        &[None],
+    );
     assert_eq!(
         c,
         vec![
@@ -118,13 +141,15 @@ fn a_sweep_records_a_failing_candidate_and_goes_on() {
     assert_eq!(seen, vec![1, 2, 4], "every candidate is measured");
     assert_eq!(outcomes[1].error.as_deref(), Some("child exited 1"));
     assert_eq!(best(&outcomes).unwrap().candidate.threads, 4);
-    let v = tune::to_json("m.gguf", &outcomes);
+    let v = tune::to_json("m.gguf", &outcomes, None);
     assert_eq!(v["ok"], true);
     assert_eq!(v["written"], false);
     assert_eq!(v["recommended"]["threads"], 4);
+    assert_eq!(v["recommended"]["device"], "cpu");
+    assert!(v["recommended"]["kv_resident"].is_null());
     assert_eq!(v["candidates"][1]["error"], "child exited 1");
-    let text = tune::render_human("m.gguf", &outcomes);
-    assert!(text.contains("recommended: --threads 4 --prefill auto"));
+    let text = tune::render_human("m.gguf", &outcomes, None, Asked::default());
+    assert!(text.contains("recommended: --threads 4 --prefill auto --device cpu"));
     assert!(text.contains("nothing was written"));
     assert!(text.contains("model.threads = 4"));
     assert!(text.contains("model.prefill = \"auto\""));
@@ -140,7 +165,7 @@ fn the_printed_config_lines_are_accepted_by_the_config_parser() {
         prefill_tok_s: Some(1.0),
         error: None,
     }];
-    let text = tune::render_human("m.gguf", &outcomes);
+    let text = tune::render_human("m.gguf", &outcomes, None, Asked::default());
     let config: String = text
         .lines()
         .filter_map(|l| {
@@ -246,4 +271,310 @@ fn the_real_command_refuses_a_missing_model_as_a_usage_error() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("no such file"));
+}
+
+// covers S14-R024
+#[test]
+fn devices_and_windows_are_parsed_and_only_built_kinds_are_offered() {
+    assert_eq!(
+        parse_devices("cpu,hip,CPU", false, true).unwrap(),
+        vec!["cpu".to_owned(), "hip".to_owned()]
+    );
+    // a device this build lacks is refused with the feature to build with, not skipped silently
+    let e = parse_devices("cpu,gpu", false, true).unwrap_err();
+    assert!(e.contains("--features gpu"), "{e}");
+    assert!(
+        device_built("auto", false, false)
+            .unwrap_err()
+            .contains("neither")
+    );
+    assert!(device_built("auto", true, false).is_ok());
+    assert!(
+        parse_devices("tpu", true, true)
+            .unwrap_err()
+            .contains("--device")
+    );
+    assert_eq!(
+        parse_kv_resident_list("off, 512,512").unwrap(),
+        vec![None, Some(512)]
+    );
+    assert!(
+        parse_kv_resident_list("0")
+            .unwrap_err()
+            .contains("at least 1 cell")
+    );
+    assert!(
+        parse_kv_resident_list("many")
+            .unwrap_err()
+            .contains("off or a number")
+    );
+}
+
+// covers S14-R024
+#[test]
+fn a_window_is_only_paired_with_a_device_and_the_bench_gets_the_flags() {
+    let c = candidates(
+        &[1],
+        &["auto".into()],
+        &["cpu".into(), "gpu".into()],
+        &[None, Some(256)],
+    );
+    assert_eq!(
+        c,
+        vec![
+            cand(1, "auto"),
+            dev(1, "gpu", None),
+            dev(1, "gpu", Some(256))
+        ]
+    );
+    let args = tune::bench_args("m.gguf", &dev(2, "gpu", Some(256)), 8, 4, 1).join(" ");
+    assert!(args.contains("--device gpu"), "{args}");
+    assert!(args.contains("--kv-resident 256"), "{args}");
+    let plain = tune::bench_args("m.gguf", &cand(2, "auto"), 8, 4, 1).join(" ");
+    assert!(
+        plain.contains("--device cpu") && !plain.contains("--kv-resident"),
+        "{plain}"
+    );
+}
+
+// covers S14-R024
+#[test]
+fn the_backup_stamp_is_utc_and_calendar_correct() {
+    use std::time::{Duration, UNIX_EPOCH};
+    assert_eq!(
+        utc_stamp(UNIX_EPOCH + Duration::from_secs(1_000_000_000)),
+        "20010909-014640"
+    );
+    // 2024-02-29 00:00:00 UTC, a leap day
+    assert_eq!(
+        utc_stamp(UNIX_EPOCH + Duration::from_secs(1_709_164_800)),
+        "20240229-000000"
+    );
+    assert_eq!(utc_stamp(UNIX_EPOCH), "19700101-000000");
+}
+
+const CONFIG: &str = "# my strata settings: keep this comment\n[model]\nthreads = 2\n\n[device]\nvram_reserve_mib = 700\n";
+
+// covers S14-R024
+#[test]
+fn write_keeps_a_timestamped_backup_and_the_comments_and_other_keys() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, CONFIG).unwrap();
+    check_config(&path).unwrap();
+    let now = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let edits = config_edits(&dev(4, "gpu", None), ALL);
+    let w = write_config(&path, &edits, now).unwrap();
+    assert!(w.changed);
+    let backup = w.backup.clone().unwrap();
+    assert!(
+        backup.ends_with("config.toml.bak-20010909-014640"),
+        "{backup:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&backup).unwrap(),
+        CONFIG,
+        "the backup is the old file"
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("# my strata settings: keep this comment"),
+        "{text}"
+    );
+    assert!(text.contains("vram_reserve_mib = 700"), "{text}");
+    let cfg = strata_config::Config::from_toml(&text).unwrap();
+    assert_eq!(cfg.model.threads, Some(4));
+    assert_eq!(cfg.device.kind.as_deref(), Some("gpu"));
+    assert_eq!(
+        cfg.model.prefill.as_ref().map(|p| p.spelling()),
+        Some("auto".to_owned())
+    );
+    assert!(cfg.device.kv_resident.is_none());
+
+    // a second write of the same values changes nothing and keeps no second backup
+    let again = write_config(&path, &edits, now).unwrap();
+    assert!(!again.changed);
+    assert!(again.backup.is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+    // a window is written, and a backup name that is taken gets a numbered suffix
+    std::fs::write(dir.path().join("config.toml.bak-20010909-014641"), b"taken").unwrap();
+    let later = UNIX_EPOCH + Duration::from_secs(1_000_000_001);
+    let w = write_config(&path, &config_edits(&dev(4, "gpu", Some(512)), ALL), later).unwrap();
+    assert!(
+        w.backup
+            .unwrap()
+            .ends_with("config.toml.bak-20010909-014641.1")
+    );
+    let cfg = strata_config::Config::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(cfg.device.kv_resident, Some(512));
+}
+
+// covers S14-R024
+#[test]
+fn a_config_the_parser_refuses_is_not_written_and_gets_no_backup() {
+    use std::time::SystemTime;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, CONFIG).unwrap();
+    let bad = vec![Edit::Str("device.kind", "tpu".into())];
+    let e = write_config(&path, &bad, SystemTime::now()).unwrap_err();
+    assert!(
+        e.contains("does not validate") && e.contains("nothing was written"),
+        "{e}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), CONFIG);
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .map(|d| d.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["config.toml".to_owned()],
+        "no backup and no temp file"
+    );
+    // a missing or broken file is named before any measuring
+    assert!(
+        check_config(&dir.path().join("none.toml"))
+            .unwrap_err()
+            .contains("--config")
+    );
+    std::fs::write(dir.path().join("broken.toml"), "model = [").unwrap();
+    assert!(check_config(&dir.path().join("broken.toml")).is_err());
+}
+
+// covers S14-R024
+#[test]
+fn the_real_command_refuses_the_device_and_write_flags_before_any_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    std::fs::write(&model, b"not read").unwrap();
+    let m = model.to_str().unwrap();
+    let run = |extra: &[&str]| {
+        let mut args = vec!["tune", "--model", m];
+        args.extend_from_slice(extra);
+        Command::new(env!("CARGO_BIN_EXE_strata"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let mut cases: Vec<(&[&str], &str)> = vec![
+        (&["--write"], "--write needs --config"),
+        (&["--kv-resident", "256"], "needs a device other than cpu"),
+        (&["--device", "tpu"], "--device"),
+    ];
+    // without the gpu feature `--device gpu` is refused up front; `scripts/ci.sh` also runs with it, where the
+    // device kind is built in and the case does not apply (the child would then fail at the GGUF open instead)
+    if !cfg!(feature = "gpu") {
+        cases.push((&["--device", "gpu"], "--features gpu"));
+    }
+    for (args, want) in cases {
+        let o = run(args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains(want), "{args:?}: {err}");
+    }
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, "model = [").unwrap();
+    let o = run(&["--write", "--config", cfg.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(2));
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "model = [");
+}
+
+// covers S14-R024
+#[test]
+fn the_real_command_writes_the_recommendation_with_a_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = support::tiny_model(dir.path(), "tiny.gguf", 11);
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, CONFIG).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_strata"))
+        .args([
+            "tune",
+            "--model",
+            model.to_str().unwrap(),
+            "--threads",
+            "1",
+            "--prefill",
+            "auto",
+            "--prompt-tokens",
+            "8",
+            "--gen",
+            "4",
+            "--reps",
+            "1",
+            "--write",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--output",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is only JSON");
+    assert_eq!(v["written"], true);
+    let backup = v["backup"].as_str().unwrap();
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), CONFIG);
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let parsed = strata_config::Config::from_toml(&text).unwrap();
+    assert_eq!(parsed.model.threads, Some(1));
+    // no --device was given, so the config's device.kind (absent in CONFIG) is not written
+    assert!(parsed.device.kind.is_none(), "{text}");
+    assert!(text.contains("keep this comment"));
+}
+
+// covers S14-R024
+#[test]
+fn a_threads_only_write_keeps_the_device_kind_and_the_window_of_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = support::tiny_model(dir.path(), "tiny.gguf", 13);
+    let cfg = dir.path().join("config.toml");
+    let gpu_config = "[model]\nthreads = 2\n\n[device]\nkind = \"gpu\"\nkv_resident = 512\n";
+    std::fs::write(&cfg, gpu_config).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_strata"))
+        .args([
+            "tune",
+            "--model",
+            model.to_str().unwrap(),
+            "--threads",
+            "1",
+            "--prefill",
+            "auto",
+            "--prompt-tokens",
+            "8",
+            "--gen",
+            "4",
+            "--reps",
+            "1",
+            "--write",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--output",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let parsed = strata_config::Config::from_toml(&text).unwrap();
+    assert_eq!(
+        parsed.model.threads,
+        Some(1),
+        "the swept setting is written"
+    );
+    assert_eq!(parsed.device.kind.as_deref(), Some("gpu"), "{text}");
+    assert_eq!(parsed.device.kv_resident, Some(512), "{text}");
 }

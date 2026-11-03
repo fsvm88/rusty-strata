@@ -1,0 +1,590 @@
+//! `strata bench --url` (spec S14-R026): times a running server over HTTP. Each repetition sends one streamed chat
+//! request and reads the server's own per-request record from `/metrics` (`requests[0]`: `ttft_ms`, `decode_ms`,
+//! `prompt_tokens`, `output_tokens`), so the server's clock decides the rates. The client's time to the first text
+//! delta is reported beside it. Nothing here loads a model.
+
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::bench::{BENCH_TEXT, Plan, Summary, decode_tok_s, prefill_tok_s, summarize};
+
+/// How the record of one request was matched to it (S14-R026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attribution {
+    /// The completed-request count rose by exactly one and the newest record is a chat request: it is this one.
+    Ours,
+    /// Other requests finished meanwhile, or the newest record is not a chat request: the server was shared.
+    Contended,
+    /// No new record appeared (an old server, or the monitor ring is empty): nothing to attribute.
+    NoRecord,
+}
+
+/// Decides [`Attribution`] from the completed-request counts before and after the request and the newest record's path.
+#[must_use]
+pub fn attribution(before: u64, after: u64, newest_path: Option<&str>) -> Attribution {
+    if after == before {
+        Attribution::NoRecord
+    } else if after == before + 1 && newest_path.is_some_and(|p| p.ends_with("/chat/completions")) {
+        Attribution::Ours
+    } else {
+        Attribution::Contended
+    }
+}
+
+/// The text of one repetition: the bench text's words, started at a different word per repetition, about
+/// `prompt_tokens` tokens long (English is about 4 tokens per 3 words; the server's own count is what is reported).
+#[must_use]
+pub fn prompt_text(rep: usize, prompt_tokens: usize) -> String {
+    let words: Vec<&str> = BENCH_TEXT.split_whitespace().collect();
+    let want = (prompt_tokens * 3 / 4).max(1);
+    (0..want)
+        .map(|i| words[(rep + i) % words.len()])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One repetition as the server and the client saw it.
+#[derive(Debug, Clone)]
+pub struct UrlRep {
+    /// Prompt tokens the server counted for the request (cached ones included).
+    pub prompt_tokens: usize,
+    /// Prompt tokens the server reused from its cache for this request (the change of `totals.reused`).
+    pub cached_tokens: usize,
+    /// Tokens the server generated.
+    pub output_tokens: usize,
+    /// The server's finish reason (`stop`, `length`, ...).
+    pub finish: String,
+    /// The server's time to the first token, seconds (`ttft_ms`).
+    pub ttft_s: f64,
+    /// The server's time from the first token to the end, seconds (`decode_ms`).
+    pub decode_s: f64,
+    /// The client's time to the first text delta, seconds (`None` when no text arrived).
+    pub client_ttft_s: Option<f64>,
+    /// The client's time for the whole request, seconds.
+    pub client_total_s: f64,
+    /// How the server record was matched to this request.
+    pub attribution: Attribution,
+}
+
+/// The `strata bench --url` report (S14-R026).
+#[derive(Debug, Clone)]
+pub struct UrlReport {
+    /// The base URL as given.
+    pub url: String,
+    /// The model name the server reports (`/metrics` `engine.model`), empty when unknown.
+    pub model: String,
+    /// The plan: `prompt_tokens` is the approximate length the text was built to.
+    pub plan: Plan,
+    /// Each repetition.
+    pub reps: Vec<UrlRep>,
+}
+
+impl UrlReport {
+    fn attributed(&self) -> impl Iterator<Item = &UrlRep> {
+        self.reps
+            .iter()
+            .filter(|r| r.attribution == Attribution::Ours)
+    }
+
+    /// Prefill rate over the attributed repetitions: the server's uncached prompt tokens over its time to the first token.
+    #[must_use]
+    pub fn prefill(&self) -> Option<Summary> {
+        summarize(
+            &self
+                .attributed()
+                .filter_map(|r| {
+                    prefill_tok_s(r.prompt_tokens.saturating_sub(r.cached_tokens), r.ttft_s)
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Decode rate over the attributed repetitions, from the server's clock (S14-R020's definition).
+    #[must_use]
+    pub fn decode(&self) -> Option<Summary> {
+        summarize(
+            &self
+                .attributed()
+                .filter_map(|r| decode_tok_s(r.output_tokens, r.ttft_s, r.ttft_s + r.decode_s))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// The server's time to the first token, seconds, over the attributed repetitions.
+    #[must_use]
+    pub fn ttft(&self) -> Option<Summary> {
+        summarize(&self.attributed().map(|r| r.ttft_s).collect::<Vec<_>>())
+    }
+
+    /// The client's time to the first text delta over every repetition that had one.
+    #[must_use]
+    pub fn client_ttft(&self) -> Option<Summary> {
+        summarize(
+            &self
+                .reps
+                .iter()
+                .filter_map(|r| r.client_ttft_s)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// The number of repetitions whose record was attributed to them.
+    #[must_use]
+    pub fn attributed_count(&self) -> usize {
+        self.attributed().count()
+    }
+
+    /// The caveats of this run, in plain words (S14-R026).
+    #[must_use]
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        let mut counted: Vec<usize> = self.reps.iter().map(|r| r.prompt_tokens).collect();
+        counted.sort_unstable();
+        if let Some(&mid) = counted.get(counted.len() / 2) {
+            notes.push(format!(
+                "prompt length is approximate over HTTP: built to about {} tokens, the server counted a median of {mid}",
+                self.plan.prompt_tokens
+            ));
+        }
+        let contended = self
+            .reps
+            .iter()
+            .filter(|r| r.attribution == Attribution::Contended)
+            .count();
+        let no_record = self
+            .reps
+            .iter()
+            .filter(|r| r.attribution == Attribution::NoRecord)
+            .count();
+        if contended > 0 {
+            notes.push(format!(
+                "{contended} repetition(s) shared the server with other requests: their server numbers are left out"
+            ));
+        }
+        if no_record > 0 {
+            notes.push(format!(
+                "{no_record} repetition(s) had no record in /metrics: their server numbers are left out"
+            ));
+        }
+        for (i, r) in self.reps.iter().enumerate() {
+            if r.cached_tokens > 0 {
+                notes.push(format!(
+                    "repetition {}: {} prompt tokens came from the server's cache; prefill is over the rest",
+                    i + 1,
+                    r.cached_tokens
+                ));
+            }
+        }
+        notes.push(
+            "rates and ttft are the server's own clock (/metrics, whole milliseconds); client_ttft_s includes the HTTP round trip"
+                .into(),
+        );
+        notes.push(
+            "KV window: not reported over HTTP (kv_window null); the server's own settings decide it".into(),
+        );
+        notes.push(
+            "draft acceptance is not in the server's request record, so it is not reported here"
+                .into(),
+        );
+        notes
+    }
+
+    /// The JSON object of `--url` mode.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let summary = |s: Option<Summary>| match s {
+            Some(s) => json!({"median": s.median, "min": s.min, "max": s.max}),
+            None => Value::Null,
+        };
+        json!({
+            "ok": true,
+            "mode": "url",
+            "url": self.url,
+            "model": self.model,
+            "prompt_tokens_requested": self.plan.prompt_tokens,
+            "gen_tokens": self.plan.gen_tokens,
+            "reps": self.reps.len(),
+            "attributed_reps": self.attributed_count(),
+            "prefill_tok_s": summary(self.prefill()),
+            "decode_tok_s": summary(self.decode()),
+            "ttft_s": summary(self.ttft()),
+            "client_ttft_s": summary(self.client_ttft()),
+            "kv_window": null,
+            "notes": self.notes(),
+            "rep_details": self.reps.iter().map(|r| json!({
+                "prompt_tokens": r.prompt_tokens,
+                "cached_tokens": r.cached_tokens,
+                "output_tokens": r.output_tokens,
+                "finish": r.finish,
+                "ttft_s": r.ttft_s,
+                "decode_s": r.decode_s,
+                "client_ttft_s": r.client_ttft_s,
+                "client_total_s": r.client_total_s,
+                "attribution": match r.attribution {
+                    Attribution::Ours => "ours",
+                    Attribution::Contended => "contended",
+                    Attribution::NoRecord => "no_record",
+                },
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// The human report of `--url` mode.
+    #[must_use]
+    pub fn render_human(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "strata bench: {} (over HTTP)", self.url);
+        let _ = writeln!(
+            out,
+            "model {}",
+            if self.model.is_empty() {
+                "(unknown)"
+            } else {
+                &self.model
+            }
+        );
+        let _ = writeln!(
+            out,
+            "prompt about {} tokens (server-counted in the detail), generate {}, {} repetition(s), {} attributed",
+            self.plan.prompt_tokens,
+            self.plan.gen_tokens,
+            self.reps.len(),
+            self.attributed_count()
+        );
+        let line = |label: &str, sum: Option<Summary>, unit: &str| match sum {
+            Some(v) => format!(
+                "{label} {:.2} {unit} (min {:.2}, max {:.2})",
+                v.median, v.min, v.max
+            ),
+            None => format!("{label} n/a"),
+        };
+        let _ = writeln!(out, "{}", line("prefill", self.prefill(), "tok/s"));
+        let _ = writeln!(out, "{}", line("decode ", self.decode(), "tok/s"));
+        let _ = writeln!(out, "{}", line("ttft   ", self.ttft(), "s"));
+        let _ = writeln!(
+            out,
+            "{}",
+            line("client ", self.client_ttft(), "s (first text delta)")
+        );
+        for note in self.notes() {
+            let _ = writeln!(out, "note     {note}");
+        }
+        out
+    }
+}
+
+/// The HTTP side: one agent, the base URL and the optional API key (`Authorization: Bearer`). Unlike the monitor's
+/// client there is no short global timeout: a long streamed answer is what is being timed.
+pub struct Client {
+    agent: ureq::Agent,
+    base: String,
+    key: Option<String>,
+}
+
+/// One streamed chat request as the client saw it.
+#[derive(Debug, Clone, Copy)]
+pub struct Streamed {
+    /// Seconds to the first text delta (`None` when none arrived).
+    pub first_text_s: Option<f64>,
+    /// Seconds for the whole stream.
+    pub total_s: f64,
+}
+
+impl Client {
+    /// A client for `base`, sending the key when one is given.
+    #[must_use]
+    pub fn new(base: &str, key: Option<String>) -> Self {
+        Self {
+            agent: ureq::Agent::config_builder()
+                .timeout_recv_response(Some(Duration::from_secs(600)))
+                .build()
+                .into(),
+            base: base.trim_end_matches('/').to_string(),
+            key,
+        }
+    }
+
+    /// `GET /metrics` (the JSON body).
+    ///
+    /// # Errors
+    /// A plain sentence: the connection failed, the status was not 2xx, or the body is not JSON.
+    pub fn metrics(&self) -> Result<Value, String> {
+        let url = format!("{}/metrics", self.base);
+        let mut req = self.agent.get(&url);
+        if let Some(key) = &self.key {
+            req = req.header("authorization", format!("Bearer {key}"));
+        }
+        let mut body = match req.call() {
+            Ok(res) => res.into_body(),
+            Err(ureq::Error::StatusCode(code)) => {
+                return Err(format!("GET {url} answered HTTP {code}"));
+            }
+            Err(e) => return Err(format!("GET {url} failed: {e}")),
+        };
+        let text = body
+            .read_to_string()
+            .map_err(|e| format!("GET {url}: {e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("GET {url}: unparsable JSON: {e}"))
+    }
+
+    /// One streamed `POST /v1/chat/completions` at temperature 0 with `max_tokens = gen`, read to `[DONE]`.
+    ///
+    /// # Errors
+    /// A plain sentence: the connection failed, the status was not 2xx, or the stream carried an error.
+    pub fn chat(&self, model: &str, text: &str, gen_tokens: usize) -> Result<Streamed, String> {
+        let url = format!("{}/v1/chat/completions", self.base);
+        let body = json!({
+            "model": model,
+            "messages": [{"role": "user", "content": text}],
+            "max_tokens": gen_tokens,
+            "temperature": 0,
+            "stream": true,
+        });
+        let mut req = self
+            .agent
+            .post(&url)
+            .header("content-type", "application/json");
+        if let Some(key) = &self.key {
+            req = req.header("authorization", format!("Bearer {key}"));
+        }
+        let start = Instant::now();
+        let res = req.send(body.to_string()).map_err(|e| match e {
+            ureq::Error::StatusCode(code) => format!("POST {url} answered HTTP {code}"),
+            e => format!("POST {url} failed: {e}"),
+        })?;
+        let reader = BufReader::new(res.into_body().into_reader());
+        let mut first: Option<f64> = None;
+        for line in reader.lines() {
+            let line = line.map_err(|e| format!("POST {url}: the stream broke: {e}"))?;
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                break;
+            }
+            let v: Value = serde_json::from_str(data)
+                .map_err(|e| format!("POST {url}: a stream event is not JSON: {e}"))?;
+            if let Some(err) = v.get("error") {
+                return Err(format!("POST {url}: the server reported an error: {err}"));
+            }
+            let delta = &v["choices"][0]["delta"];
+            let has_text = ["content", "reasoning_content"].iter().any(|k| {
+                delta
+                    .get(*k)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            });
+            if has_text && first.is_none() {
+                first = Some(start.elapsed().as_secs_f64());
+            }
+        }
+        Ok(Streamed {
+            first_text_s: first,
+            total_s: start.elapsed().as_secs_f64(),
+        })
+    }
+}
+
+/// The unsigned number at `path` in `v`, or 0 when any step is missing.
+fn count(v: &Value, path: &[&str]) -> u64 {
+    let mut cur = v;
+    for k in path {
+        match cur.get(*k) {
+            Some(next) => cur = next,
+            None => return 0,
+        }
+    }
+    cur.as_u64().unwrap_or(0)
+}
+
+/// Waits until the completed-request count passes `before` (the server writes its record when a request ends, which
+/// can be a moment after the stream closes), then returns the metrics. Gives up after about three seconds.
+fn await_record(client: &Client, before: u64) -> Result<Value, String> {
+    let mut last = client.metrics()?;
+    for _ in 0..30 {
+        if count(&last, &["totals", "requests"]) > before {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        last = client.metrics()?;
+    }
+    Ok(last)
+}
+
+/// Runs the plan against the server at `client` (S14-R026). Repetitions are sequential.
+///
+/// # Errors
+/// An invalid plan, or a request or `/metrics` read that failed (the sentence names it).
+pub fn run(client: &Client, url: &str, plan: &Plan) -> Result<UrlReport, String> {
+    plan.validate()?;
+    let mut reps = Vec::with_capacity(plan.reps);
+    let mut model = String::new();
+    for rep in 0..plan.reps {
+        let before = client.metrics()?;
+        if model.is_empty() {
+            model = before["engine"]["model"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+        }
+        let before_n = count(&before, &["totals", "requests"]);
+        let before_reused = count(&before, &["totals", "reused"]);
+        let streamed = client.chat(
+            &model,
+            &prompt_text(rep, plan.prompt_tokens),
+            plan.gen_tokens,
+        )?;
+        let after = await_record(client, before_n)?;
+        let after_n = count(&after, &["totals", "requests"]);
+        let newest = after["requests"].get(0);
+        let path = newest.and_then(|r| r["path"].as_str());
+        let attribution = attribution(before_n, after_n, path);
+        let (prompt_tokens, output_tokens, ttft_s, decode_s, finish, cached) =
+            match (attribution, newest) {
+                (Attribution::Ours, Some(r)) => (
+                    count(r, &["prompt_tokens"]) as usize,
+                    count(r, &["output_tokens"]) as usize,
+                    r["ttft_ms"].as_f64().unwrap_or(0.0) / 1000.0,
+                    r["decode_ms"].as_f64().unwrap_or(0.0) / 1000.0,
+                    r["finish"].as_str().unwrap_or_default().to_owned(),
+                    count(&after, &["totals", "reused"]).saturating_sub(before_reused) as usize,
+                ),
+                _ => (0, 0, 0.0, 0.0, String::new(), 0),
+            };
+        reps.push(UrlRep {
+            prompt_tokens,
+            cached_tokens: cached,
+            output_tokens,
+            finish,
+            ttft_s,
+            decode_s,
+            client_ttft_s: streamed.first_text_s,
+            client_total_s: streamed.total_s,
+            attribution,
+        });
+    }
+    Ok(UrlReport {
+        url: url.trim_end_matches('/').to_owned(),
+        model,
+        plan: plan.clone(),
+        reps,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rep(
+        attr: Attribution,
+        prompt: usize,
+        cached: usize,
+        out: usize,
+        ttft: f64,
+        decode: f64,
+    ) -> UrlRep {
+        UrlRep {
+            prompt_tokens: prompt,
+            cached_tokens: cached,
+            output_tokens: out,
+            finish: "length".into(),
+            ttft_s: ttft,
+            decode_s: decode,
+            client_ttft_s: Some(ttft + 0.01),
+            client_total_s: ttft + decode + 0.02,
+            attribution: attr,
+        }
+    }
+
+    #[test]
+    fn a_record_is_ours_only_when_exactly_one_chat_request_finished() {
+        assert_eq!(
+            attribution(4, 5, Some("/v1/chat/completions")),
+            Attribution::Ours
+        );
+        assert_eq!(
+            attribution(4, 6, Some("/v1/chat/completions")),
+            Attribution::Contended
+        );
+        assert_eq!(
+            attribution(4, 5, Some("/v1/messages")),
+            Attribution::Contended
+        );
+        assert_eq!(attribution(4, 4, None), Attribution::NoRecord);
+        assert_eq!(attribution(0, 1, None), Attribution::Contended);
+    }
+
+    #[test]
+    fn the_prompt_text_is_rotated_per_repetition_and_sized_by_words() {
+        let a = prompt_text(0, 40);
+        let b = prompt_text(1, 40);
+        assert_ne!(a.split_whitespace().next(), b.split_whitespace().next());
+        assert_eq!(a.split_whitespace().count(), 30);
+        assert_eq!(prompt_text(0, 1).split_whitespace().count(), 1);
+    }
+
+    #[test]
+    fn only_attributed_reps_feed_the_server_rates_and_the_client_ttft_covers_all() {
+        let report = UrlReport {
+            url: "http://x".into(),
+            model: "m".into(),
+            plan: Plan {
+                prompt_tokens: 40,
+                gen_tokens: 5,
+                reps: 3,
+            },
+            reps: vec![
+                rep(Attribution::Ours, 40, 0, 5, 0.5, 1.0),
+                rep(Attribution::Contended, 9000, 0, 5, 9.0, 9.0),
+                rep(Attribution::Ours, 40, 10, 5, 0.25, 1.0),
+            ],
+        };
+        assert_eq!(report.attributed_count(), 2);
+        // prefill: (40 - 0) / 0.5 = 80 and (40 - 10) / 0.25 = 120; the contended rep is left out
+        let p = report.prefill().unwrap();
+        assert!(
+            (p.median - 100.0).abs() < 1e-9 && p.min == 80.0 && p.max == 120.0,
+            "{p:?}"
+        );
+        // decode: (5 - 1) / 1.0 = 4 for both attributed reps
+        assert_eq!(report.decode().unwrap().median, 4.0);
+        assert!((report.client_ttft().unwrap().max - 9.01).abs() < 1e-9);
+        let notes = report.notes();
+        assert!(
+            notes.iter().any(|n| n.contains("shared the server")),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with("KV window: not reported"))
+        );
+        let v = report.to_json();
+        assert_eq!(v["mode"], "url");
+        assert_eq!(v["attributed_reps"], 2);
+        assert!(v["kv_window"].is_null());
+        assert_eq!(v["rep_details"][1]["attribution"], "contended");
+        assert!(report.render_human().contains("2 attributed"));
+    }
+
+    #[test]
+    fn a_run_with_no_attributed_rep_reports_n_a_not_zero() {
+        let report = UrlReport {
+            url: "http://x".into(),
+            model: String::new(),
+            plan: Plan {
+                prompt_tokens: 8,
+                gen_tokens: 2,
+                reps: 1,
+            },
+            reps: vec![rep(Attribution::NoRecord, 0, 0, 0, 0.0, 0.0)],
+        };
+        assert!(report.prefill().is_none());
+        assert!(report.to_json()["decode_tok_s"].is_null());
+        assert!(report.render_human().contains("decode  n/a"));
+    }
+}

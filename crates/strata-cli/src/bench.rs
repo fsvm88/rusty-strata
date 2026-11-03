@@ -20,7 +20,7 @@ pub const DEFAULT_REPS: usize = 3;
 pub const MAX_REPS: usize = 20;
 
 /// The text the bench prompts are cut from. Ordinary English so that the tokenizer makes a realistic mix of words.
-const BENCH_TEXT: &str = "Strata is a local language model engine. It reads a model file, runs every transformer \
+pub(crate) const BENCH_TEXT: &str = "Strata is a local language model engine. It reads a model file, runs every transformer \
 layer on the processor, and streams the answer one token at a time. A benchmark should measure the same work on every \
 run, so the prompt here is fixed text, and each repetition starts it at a different place so that no two runs share \
 a cached prefix. The reader of the timing report wants two numbers: how fast the prompt is read, and how fast the \
@@ -73,6 +73,13 @@ pub struct Settings {
     pub draft_len: usize,
     /// Seconds the model load took (outside the timed repetitions).
     pub load_s: f64,
+    /// The engine that ran: `cpu`, or the `--device` kind (`gpu`, `hip`, `auto`) when a device engine was built.
+    pub engine: String,
+    /// The KV residency window the device engine ran with, in cells (S07-R005); `None` for the full cache or the CPU
+    /// engine (which has no window).
+    pub kv_resident: Option<usize>,
+    /// One plain sentence about how the run was set up (why a device was not used, what a device engine ignores).
+    pub note: Option<String>,
 }
 
 /// One timed repetition.
@@ -273,11 +280,32 @@ impl Report {
                 "draft acceptance is on the bench's own repeated text, not on a workload".into(),
             );
         }
-        notes.push(
-            "KV window: not measured (the CPU reference engine has no window; device-only, S07-R005)"
-                .into(),
-        );
+        match (self.settings.engine.as_str(), self.settings.kv_resident) {
+            ("cpu", _) => notes.push(
+                "KV window: not measured (the CPU reference engine has no window; device-only, S07-R005)"
+                    .into(),
+            ),
+            (engine, Some(n)) => notes.push(format!(
+                "KV window: {n} cells on the {engine} engine; the rates are with the window on. This run has no \
+                 window-off twin, so the window's own cost is not separated: run again without --kv-resident to compare"
+            )),
+            (engine, None) => {
+                notes.push(format!("KV window: none (the {engine} engine keeps its full cache)"));
+            }
+        }
+        if let Some(n) = &self.settings.note {
+            notes.push(n.clone());
+        }
         notes
+    }
+
+    /// The window as the JSON `kv_window` field: `{"cells": N}` for a device run with a window, else `null` (S14-R022).
+    #[must_use]
+    pub fn kv_window_json(&self) -> Value {
+        match self.settings.kv_resident {
+            Some(n) if self.settings.engine != "cpu" => json!({"cells": n}),
+            _ => Value::Null,
+        }
     }
 
     /// The JSON object of S14-R023.
@@ -296,7 +324,7 @@ impl Report {
         json!({
             "ok": true,
             "model": self.settings.model,
-            "engine": "cpu",
+            "engine": self.settings.engine,
             "prompt_tokens": self.plan.prompt_tokens,
             "gen_tokens": self.plan.gen_tokens,
             "reps": self.reps.len(),
@@ -314,7 +342,7 @@ impl Report {
                 "acceptance": self.acceptance(),
                 "spec_rounds": windows,
             },
-            "kv_window": null,
+            "kv_window": self.kv_window_json(),
             "phases": phases,
             "cached_tokens": self.cached_tokens(),
             "notes": self.notes(),
@@ -339,8 +367,8 @@ impl Report {
         let _ = writeln!(out, "strata bench: {}", s.model);
         let _ = writeln!(
             out,
-            "engine cpu, threads {threads}, prefill {}, kv {}, load {:.2} s",
-            s.prefill, s.kv, s.load_s
+            "engine {}, threads {threads}, prefill {}, kv {}, load {:.2} s",
+            s.engine, s.prefill, s.kv, s.load_s
         );
         let _ = writeln!(
             out,

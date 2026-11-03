@@ -184,9 +184,11 @@ enum Cmd {
         #[arg(long)]
         catalog: Option<PathBuf>,
     },
-    /// Time the reference CPU engine: prefill and decode tok/s, draft acceptance (spec S14-R019..R023).
+    /// Time the engine: in-process (`--model`, the CPU engine or a device with `--device`), or a running server over
+    /// HTTP (`--url`). Prefill and decode tok/s, draft acceptance (spec S14-R019..R023, R026).
     Bench(Box<BenchArgs>),
-    /// Measure thread and prefill settings on this machine and recommend one (spec S14-R024). Writes nothing.
+    /// Measure thread, prefill and device settings on this machine and recommend one (spec S14-R024). Writes nothing
+    /// unless --write and --config are given (then a timestamped backup of the config is kept).
     Tune(Box<TuneArgs>),
     /// Install a local release tarball (spec S14-R025); with no tarball, report status only.
     Update(Box<UpdateArgs>),
@@ -194,9 +196,15 @@ enum Cmd {
 
 #[derive(clap::Args)]
 struct BenchArgs {
-    /// GGUF model (first shard of a split model).
-    #[arg(long)]
-    model: PathBuf,
+    /// GGUF model (first shard of a split model): times the engine in-process. One of --model or --url.
+    #[arg(long, conflicts_with = "url")]
+    model: Option<PathBuf>,
+    /// Time a running server over HTTP instead (S14-R026), e.g. http://127.0.0.1:8080. One of --model or --url.
+    #[arg(long, value_name = "URL")]
+    url: Option<String>,
+    /// The server's API key, when it has one (--url mode only).
+    #[arg(long, value_name = "KEY")]
+    api_key: Option<String>,
     /// Prompt length in tokens (default 512).
     #[arg(long, default_value_t = strata_cli::bench::DEFAULT_PROMPT_TOKENS)]
     prompt_tokens: usize,
@@ -218,9 +226,14 @@ struct BenchArgs {
     /// KV cache precision: f32 (default), f16, int8, q4_0 or k8v4.
     #[arg(long)]
     kv: Option<String>,
-    /// Refused: the KV residency window is device-only (S07-R005); the CPU engine has none to time.
-    #[arg(long, value_name = "N", hide = true)]
+    /// KV residency window in cells (S07-R005): device engines only, so it needs --device gpu, hip or auto. The CPU
+    /// engine has no window and refuses it.
+    #[arg(long, value_name = "N")]
     kv_resident: Option<usize>,
+    /// Engine to time: cpu (default), gpu, hip or auto (the device engine when it can run the model, else the CPU
+    /// engine with the reason in the report), as `serve --device`. Needs a build with the matching feature.
+    #[arg(long, value_name = "cpu|gpu|hip|auto")]
+    device: Option<String>,
     /// Prompt-lookup draft length (0 = off; with --mtp the MTP draft length, default 3).
     #[arg(long)]
     lookup_draft: Option<usize>,
@@ -255,6 +268,20 @@ struct TuneArgs {
     /// Repetitions per candidate (default 2).
     #[arg(long, default_value_t = strata_cli::tune::DEFAULT_REPS)]
     reps: usize,
+    /// Engines to try, comma-separated: cpu (default), gpu, hip, auto. A device the build lacks is a usage error.
+    #[arg(long)]
+    device: Option<String>,
+    /// KV residency windows to try, comma-separated: off (the full cache, default) or a number of cells. A window is
+    /// only tried with a device other than cpu.
+    #[arg(long, value_name = "off|N,...")]
+    kv_resident: Option<String>,
+    /// Write the recommendation into --config (threads, prefill, device.kind, device.kv_resident). A timestamped backup
+    /// of the config is kept first. Without it nothing is written.
+    #[arg(long)]
+    write: bool,
+    /// The config file --write edits (it must exist and validate before the measuring starts).
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
     /// `human` (default) or `json`.
     #[arg(long, default_value = "human")]
     output: String,
@@ -274,6 +301,9 @@ struct UpdateArgs {
     /// Do the install; without it the plan is printed and nothing changes.
     #[arg(long)]
     yes: bool,
+    /// Install over a newer or unorderable installed version (a downgrade is otherwise refused; S14-R025).
+    #[arg(long)]
+    force: bool,
     /// `human` (default) or `json`.
     #[arg(long, default_value = "human")]
     output: String,
@@ -991,12 +1021,36 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
     use strata_cli::bench::{Plan, Settings};
     use strata_engine::attention::KvFormat;
     use strata_server::cpu::{CpuEngine, parse_prefill};
+    use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe};
     use strata_server::engine::Engine;
     let json = wants_json(&a.output)?;
-    if a.kv_resident.is_some() {
+    let Some(model_path) = a.model.as_deref() else {
+        return match a.url.as_deref() {
+            Some(url) => bench_url_cmd(a, url, json),
+            None => Err(CliError::Usage(
+                "give --model PATH (time the engine in-process) or --url URL (time a running server)".into(),
+            )),
+        };
+    };
+    if a.api_key.is_some() {
+        return Err(CliError::Usage(
+            "--api-key is for --url mode (a running server); the in-process engine takes no key"
+                .into(),
+        ));
+    }
+    let device = match a.device.as_deref() {
+        Some(t) => DeviceKind::parse(t).map_err(|e| CliError::Usage(format!("--device: {e}")))?,
+        None => DeviceKind::Cpu,
+    };
+    if a.kv_resident == Some(0) {
+        return Err(CliError::Usage(
+            "--kv-resident must be at least 1 cell".into(),
+        ));
+    }
+    if a.kv_resident.is_some() && device == DeviceKind::Cpu {
         return Err(CliError::Usage(
             "--kv-resident: the KV residency window is device-only (S07-R005); the CPU reference engine has none, \
-             so bench cannot time it"
+             so bench cannot time it on the CPU. Pass --device gpu, hip or auto"
                 .into(),
         ));
     }
@@ -1029,27 +1083,147 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
         0
     });
     let started = Instant::now();
-    let mut engine = CpuEngine::open_lazy(&a.model, "bench", ctx)?
-        .with_kv(kv)
-        .with_prefill(prefill)
-        .with_prompt_cache(0, 0, strata_server::prompt_cache::Schedule::default())
-        .with_speculation(draft_len);
-    if let Some(m) = &a.mtp {
-        engine = engine.with_mtp(m)?;
-    }
-    if let Some(v) = &a.mtp_draft_vocab {
-        engine = engine.with_mtp_draft_vocab(v)?;
-    }
-    Engine::load(&engine).map_err(|e| CliError::Engine(e.to_string()))?;
+    // the device engine first when one was asked for (S19-R068/R069, as `serve`); its load is part of load_s
+    let choice = if device == DeviceKind::Cpu {
+        None
+    } else {
+        let req = DeviceRequest {
+            kind: device,
+            path: model_path,
+            name: "bench",
+            context: ctx,
+            vram_reserve_mib: DEFAULT_VRAM_RESERVE_MIB,
+            vram_budget_mib: None,
+            lookup_draft: draft_len,
+            mtp_path: a.mtp.as_deref(),
+            kv,
+            rope_scaling: false,
+            rope_args: Default::default(),
+            gumbel: false,
+            expert_cache_mib: None,
+            kv_resident: a.kv_resident,
+            mtp_draft_vocab: a.mtp_draft_vocab.as_deref(),
+            spec_adaptive: false,
+            mtp_tuning: Default::default(),
+            before_load: &[],
+        };
+        Some(
+            strata_server::device::choose(&req, Probe::Real)
+                .map_err(|r| CliError::Engine(format!("--device {}: {r}", device.name())))?,
+        )
+    };
+    let prefill_note = (a.prefill.is_some() || a.threads.is_some())
+        .then_some("--threads and --prefill apply to the CPU engine (and the CPU part of a split); a device engine runs its own prompt pass");
+    let (engine, engine_name, kv_resident, note): (
+        std::sync::Arc<dyn Engine>,
+        String,
+        Option<usize>,
+        Option<String>,
+    ) = match choice {
+        Some(Choice::Device { engine, summary }) => (
+            engine,
+            device.name().to_owned(),
+            a.kv_resident,
+            Some(
+                [
+                    Some(format!("device engine: {summary}")),
+                    prefill_note.map(str::to_owned),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("; "),
+            ),
+        ),
+        fallback => {
+            // the CPU engine: asked for, or `--device auto` fell back (its reason is reported, and no window ran)
+            let mut engine = CpuEngine::open_lazy(model_path, "bench", ctx)?
+                .with_kv(kv)
+                .with_prefill(prefill)
+                .with_prompt_cache(0, 0, strata_server::prompt_cache::Schedule::default())
+                .with_speculation(draft_len);
+            if let Some(m) = &a.mtp {
+                engine = engine.with_mtp(m)?;
+            }
+            if let Some(v) = &a.mtp_draft_vocab {
+                engine = engine.with_mtp_draft_vocab(v)?;
+            }
+            Engine::load(&engine).map_err(|e| CliError::Engine(e.to_string()))?;
+            let note = match fallback {
+                Some(Choice::Cpu { reason: Some(r) }) => {
+                    let window = if a.kv_resident.is_some() {
+                        "; the KV window was not applied"
+                    } else {
+                        ""
+                    };
+                    Some(format!(
+                        "--device {} used the CPU engine: {r}{window}",
+                        device.name()
+                    ))
+                }
+                _ => None,
+            };
+            (std::sync::Arc::new(engine), "cpu".to_owned(), None, note)
+        }
+    };
     let settings = Settings {
-        model: a.model.display().to_string(),
+        model: model_path.display().to_string(),
         threads: a.threads,
         prefill: prefill_text,
         kv: kv_text,
         draft_len,
         load_s: started.elapsed().as_secs_f64(),
+        engine: engine_name,
+        kv_resident,
+        note,
     };
-    let report = strata_cli::bench::run(&engine, &plan, settings).map_err(CliError::Engine)?;
+    let report = strata_cli::bench::run(&*engine, &plan, settings).map_err(CliError::Engine)?;
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.render_human());
+    }
+    Ok(())
+}
+
+/// `strata bench --url` (spec S14-R026): times a running server over HTTP. The in-process engine flags have no meaning
+/// against a server, whose own settings decide them, so they are refused rather than ignored.
+fn bench_url_cmd(a: &BenchArgs, url: &str, json: bool) -> Result<(), CliError> {
+    use strata_cli::bench::Plan;
+    let given: Vec<&str> = [
+        ("--context", a.context.is_some()),
+        ("--threads", a.threads.is_some()),
+        ("--prefill", a.prefill.is_some()),
+        ("--kv", a.kv.is_some()),
+        ("--kv-resident", a.kv_resident.is_some()),
+        ("--device", a.device.is_some()),
+        ("--lookup-draft", a.lookup_draft.is_some()),
+        ("--mtp", a.mtp.is_some()),
+        ("--mtp-draft-vocab", a.mtp_draft_vocab.is_some()),
+    ]
+    .into_iter()
+    .filter(|(_, given)| *given)
+    .map(|(name, _)| name)
+    .collect();
+    if !given.is_empty() {
+        return Err(CliError::Usage(format!(
+            "{} set the in-process engine; with --url the server's own settings decide, so set them on the server",
+            given.join(", ")
+        )));
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(CliError::Usage(format!(
+            "--url {url}: give an http:// or https:// base address"
+        )));
+    }
+    let plan = Plan {
+        prompt_tokens: a.prompt_tokens,
+        gen_tokens: a.gen_tokens,
+        reps: a.reps,
+    };
+    plan.validate().map_err(CliError::Usage)?;
+    let client = strata_cli::bench_url::Client::new(url, a.api_key.clone());
+    let report = strata_cli::bench_url::run(&client, url, &plan).map_err(CliError::Engine)?;
     if json {
         println!("{}", report.to_json());
     } else {
@@ -1069,6 +1243,19 @@ fn tune_cmd(a: &TuneArgs) -> Result<(), CliError> {
     };
     let prefill = tune::parse_prefill_list(a.prefill.as_deref().unwrap_or("auto"))
         .map_err(CliError::Usage)?;
+    let devices = tune::parse_devices(
+        a.device.as_deref().unwrap_or("cpu"),
+        cfg!(feature = "gpu"),
+        cfg!(feature = "hip"),
+    )
+    .map_err(CliError::Usage)?;
+    let kv = tune::parse_kv_resident_list(a.kv_resident.as_deref().unwrap_or("off"))
+        .map_err(CliError::Usage)?;
+    if a.write && a.config.is_none() {
+        return Err(CliError::Usage(
+            "--write needs --config PATH: the config file to edit".into(),
+        ));
+    }
     strata_cli::bench::Plan {
         prompt_tokens: a.prompt_tokens,
         gen_tokens: a.gen_tokens,
@@ -1082,9 +1269,19 @@ fn tune_cmd(a: &TuneArgs) -> Result<(), CliError> {
             a.model.display()
         )));
     }
+    if let Some(config) = a.config.as_deref().filter(|_| a.write) {
+        // refuse a bad config before any measuring (S14-R024)
+        tune::check_config(config).map_err(CliError::Usage)?;
+    }
     let model = a.model.display().to_string();
     let exe = std::env::current_exe()?;
-    let cands = tune::candidates(&threads, &prefill);
+    let cands = tune::candidates(&threads, &prefill, &devices, &kv);
+    if cands.is_empty() {
+        return Err(CliError::Usage(
+            "--kv-resident needs a device other than cpu: pass --device gpu, hip or auto with it"
+                .into(),
+        ));
+    }
     let mut run_one = |c: &Candidate| -> Result<String, String> {
         let out = Command::new(&exe)
             .args(tune::bench_args(
@@ -1108,16 +1305,38 @@ fn tune_cmd(a: &TuneArgs) -> Result<(), CliError> {
         Err(own.unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_owned()))
     };
     let outcomes = tune::sweep(&cands, &mut run_one);
+    // --write touches only the settings this run swept: a threads-only tune leaves device.kind and the window alone
+    let asked = tune::Asked {
+        device: a.device.is_some(),
+        window: a.kv_resident.is_some(),
+    };
     if tune::best(&outcomes).is_none() {
-        eprint!("{}", tune::render_human(&model, &outcomes));
+        eprint!(
+            "{}",
+            tune::render_human(&model, &outcomes, None, tune::Asked::default())
+        );
         return Err(CliError::Engine(
             "no candidate produced a decode rate (the table above says why)".into(),
         ));
     }
+    let written = match (a.write, a.config.as_deref(), tune::best(&outcomes)) {
+        (true, Some(config), Some(rec)) => Some(
+            tune::write_config(
+                config,
+                &tune::config_edits(&rec.candidate, asked),
+                std::time::SystemTime::now(),
+            )
+            .map_err(CliError::Engine)?,
+        ),
+        _ => None,
+    };
     if json {
-        println!("{}", tune::to_json(&model, &outcomes));
+        println!("{}", tune::to_json(&model, &outcomes, written.as_ref()));
     } else {
-        print!("{}", tune::render_human(&model, &outcomes));
+        print!(
+            "{}",
+            tune::render_human(&model, &outcomes, written.as_ref(), asked)
+        );
     }
     Ok(())
 }
@@ -1156,9 +1375,11 @@ fn update_cmd(a: &UpdateArgs) -> Result<(), CliError> {
         (None, None) => None,
     };
     let Some(tarball) = tarball else {
+        let installed = update::installed_version(&prefix);
         let v = serde_json::json!({
             "ok": true,
             "running": env!("CARGO_PKG_VERSION"),
+            "installed": installed,
             "binary": exe.display().to_string(),
             "prefix": prefix.display().to_string(),
             "live_launches": live,
@@ -1169,10 +1390,13 @@ fn update_cmd(a: &UpdateArgs) -> Result<(), CliError> {
             println!("{v}");
         } else {
             println!(
-                "strata {} at {}\ninstall prefix {}\nlive launches: {}\nno release given: pass --dist DIR or --from PATH \
+                "strata {} at {} (crate version; the release version is in its RELEASE.md)\ninstalled release at {}: {}\n\
+                 install prefix {}\nlive launches: {}\nno release given: pass --dist DIR or --from PATH \
                  (this build has no network release feed)",
                 env!("CARGO_PKG_VERSION"),
                 exe.display(),
+                prefix.display(),
+                installed.as_deref().unwrap_or("none recorded"),
                 prefix.display(),
                 if live.is_empty() {
                     "none".into()
@@ -1189,17 +1413,26 @@ fn update_cmd(a: &UpdateArgs) -> Result<(), CliError> {
     let release = update::extract(&tarball, &scratch.0).map_err(CliError::Engine)?;
     let checked = update::verify_sums(&release).map_err(CliError::Engine)?;
     let name = update::release_name(&release);
+    let release_v = update::release_version(&release).map_err(CliError::Engine)?;
+    let installed = update::installed_version(&prefix);
+    let note = update::check_change(installed.as_deref(), &release_v, a.force)
+        .map_err(CliError::Engine)?;
     let steps = update::plan(&release, &prefix);
     let targets: Vec<String> = steps.iter().map(|s| s.dst.display().to_string()).collect();
+    let version_text = format!(
+        "installed {} -> release {release_v}{}",
+        installed.as_deref().unwrap_or("(none recorded)"),
+        note.as_ref().map_or(String::new(), |n| format!(" ({n})"))
+    );
     if !a.yes {
         if json {
             println!(
                 "{}",
-                serde_json::json!({"ok": true, "release": name, "checked": checked, "prefix": prefix.display().to_string(), "targets": targets, "live_launches": live, "applied": false})
+                serde_json::json!({"ok": true, "release": name, "release_version": release_v, "installed": installed, "note": note, "checked": checked, "prefix": prefix.display().to_string(), "targets": targets, "live_launches": live, "applied": false})
             );
         } else {
             println!(
-                "release {name}: {checked} files match SHA256SUMS\nwould install into {}:\n  {}\nlive launches: {}\nnot installed: run again with --yes",
+                "release {name}: {checked} files match SHA256SUMS\n{version_text}\nwould install into {}:\n  {}\nlive launches: {}\nnot installed: run again with --yes",
                 prefix.display(),
                 targets.join("\n  "),
                 if live.is_empty() {
@@ -1223,11 +1456,11 @@ fn update_cmd(a: &UpdateArgs) -> Result<(), CliError> {
     if json {
         println!(
             "{}",
-            serde_json::json!({"ok": true, "release": name, "checked": checked, "installed": targets, "applied": true})
+            serde_json::json!({"ok": true, "release": name, "release_version": release_v, "previous": installed, "note": note, "checked": checked, "installed": targets, "applied": true})
         );
     } else {
         println!(
-            "installed release {name} ({checked} files checked):\n  {}\nthe previous binary is kept as {}.bak; a running server keeps the old binary until it restarts",
+            "installed release {name} ({checked} files checked; {version_text}):\n  {}\nthe previous binary is kept as {}.bak; a running server keeps the old binary until it restarts",
             targets.join("\n  "),
             prefix.join("bin/strata").display()
         );
