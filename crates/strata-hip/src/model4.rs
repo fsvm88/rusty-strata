@@ -384,15 +384,12 @@ impl<'a> HipQwen4<'a> {
         context: usize,
         mask: &[bool],
     ) -> Result<Self, HipError> {
-        let cpu = Qwen4Exp::load(set).map_err(model_error)?;
+        let mut cpu = Qwen4Exp::load(set).map_err(model_error)?;
+        let scaling = hip.resolve_rope(&cpu.rope_scaling())?;
+        cpu.set_rope_scaling(scaling).map_err(model_error)?;
         let hp = &cpu.hp;
         if context == 0 || mask.len() != hp.n_layer {
             return Err(HipError::Invalid("bad qwen4exp context/mask".into()));
-        }
-        if !cpu.rope_scaling().is_none() {
-            return Err(HipError::Unsupported(
-                "rope scaling is not ported to the HIP qwen4exp kernels".into(),
-            ));
         }
         let h = Hp4 {
             n_layer: hp.n_layer,

@@ -6,7 +6,7 @@
 
 use std::os::raw::{c_char, c_int, c_void};
 
-use crate::RowSel;
+use crate::{RopeCfg, RowSel};
 
 /// A HIP stream handle (`hipStream_t`).
 pub(crate) type HipStream = *mut c_void;
@@ -89,6 +89,7 @@ unsafe extern "C" {
         theta_scale: f32,
         sections: *const c_int,
         out: *mut f32,
+        rc: *const RopeCfg,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_rope(
@@ -100,6 +101,7 @@ unsafe extern "C" {
         theta_scale: f32,
         interleaved: c_int,
         out: *mut f32,
+        rc: *const RopeCfg,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_kv_append(
@@ -411,6 +413,7 @@ unsafe extern "C" {
         sections: *const c_int,
         out: *mut f32,
         rows: c_int,
+        rc: *const RopeCfg,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_kv_append_rows(
@@ -457,6 +460,7 @@ unsafe extern "C" {
         interleaved: c_int,
         out: *mut f32,
         rows: c_int,
+        rc: *const RopeCfg,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_add_bias_rows(

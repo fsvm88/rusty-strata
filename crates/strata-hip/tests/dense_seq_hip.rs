@@ -324,3 +324,60 @@ fn quantised_kv_formats_are_the_cpu_engines_bit_for_bit() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+// covers S20
+#[test]
+fn rope_scaling_is_the_cpu_engines_bit_for_bit() {
+    use strata_engine::rope::{RopeScalingArgs, RopeScalingType};
+    let Some(_) = hip_or_skip("rope_scaling") else {
+        return;
+    };
+    for (family, seed) in [
+        (Family::Qwen3Moe, 95u64),
+        (Family::Mixtral, 96),
+        (Family::Qwen2Moe, 97),
+    ] {
+        let (path, _cfg) = file(family, seed, "rope", GgmlType::Q8_0);
+        let set = GgufSet::open(&path).expect("open");
+        for args in [
+            RopeScalingArgs {
+                kind: Some(RopeScalingType::Linear),
+                factor: Some(4.0),
+                ..RopeScalingArgs::default()
+            },
+            RopeScalingArgs {
+                kind: Some(RopeScalingType::Yarn),
+                factor: Some(8.0),
+                orig_ctx: Some(16.0),
+                ..RopeScalingArgs::default()
+            },
+        ] {
+            // the CPU reference under the same flags
+            macro_rules! run {
+                ($cpu_ty:ty, $hip_model:expr) => {{
+                    let mut cpu = <$cpu_ty>::load(&set).expect("cpu");
+                    let resolved = args.resolve(&cpu.rope_scaling()).expect("resolve");
+                    cpu.set_rope_scaling(resolved).expect("set");
+                    let mut st = cpu.new_state();
+                    let hip = Hip::open().unwrap();
+                    hip.set_rope_args(Some(args));
+                    let mut m = $hip_model(hip);
+                    for (i, &t) in LONG.iter().enumerate() {
+                        let want = cpu.forward(&mut st, t).unwrap();
+                        assert_eq!(m.forward(t).unwrap(), want, "{family:?} {args:?}: row {i}");
+                    }
+                }};
+            }
+            match family {
+                Family::Qwen3Moe => {
+                    run!(strata_engine::qwen3moe::Qwen3Moe, |h| load_q3(h, &set, 3))
+                }
+                Family::Qwen2Moe => {
+                    run!(strata_engine::qwen2moe::Qwen2Moe, |h| load_q2(h, &set, 3))
+                }
+                Family::Mixtral => run!(strata_engine::mixtral::Mixtral, |h| load_mx(h, &set, 3)),
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}

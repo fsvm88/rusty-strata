@@ -158,3 +158,36 @@ fn the_real_qwen3_file_with_offloaded_experts() {
         argmax(&want) == argmax(&last)
     );
 }
+
+// covers S07-R005 (measured saving on HIP)
+#[test]
+#[ignore = "real 17 GB file + HIP device; hand-run"]
+fn the_kv_window_saves_video_memory_and_costs_decode_time() {
+    let Some(path) = std::env::var_os("STRATA_REAL_QWEN3MOE") else {
+        eprintln!("SKIP: STRATA_REAL_QWEN3MOE is not set");
+        return;
+    };
+    let set = GgufSet::open(std::path::Path::new(&path)).expect("open");
+    let context = 16384usize;
+    let prompt: Vec<u32> = (0..600u32).map(|i| 100 + (i * 37) % 5000).collect();
+    let mut rows = Vec::new();
+    for window in [None, Some(256usize)] {
+        let hip = Hip::open().expect("HIP");
+        hip.set_kv_window(window);
+        let before = hip.info().free_bytes;
+        let mut m = HipQwen3Moe::load_split(hip, &set, context, 6).expect("model");
+        let after = m.hip().info().free_bytes;
+        m.prefill(&prompt).expect("prefill");
+        let t = Instant::now();
+        for i in 0..8u32 {
+            m.forward(prompt[i as usize] % 1000).expect("forward");
+        }
+        let ms = t.elapsed().as_secs_f64() * 1000.0 / 8.0;
+        rows.push((window, (before - after) >> 20, ms));
+    }
+    for (w, mib, ms) in rows {
+        eprintln!(
+            "window {w:?}: model + KV for 6 layers at context {context}: {mib} MiB of video memory; decode at 600 cached cells {ms:.1} ms/token"
+        );
+    }
+}

@@ -635,6 +635,7 @@ fn a_kv_window_keeps_the_text_and_is_refused_on_recurrent_models() {
             None,
             Some(4),
             strata_engine::attention::KvFormat::F32,
+            None,
         )
         .unwrap();
         let (a, _) = gen_stats(&full, &req);
@@ -660,11 +661,47 @@ fn a_kv_window_keeps_the_text_and_is_refused_on_recurrent_models() {
             None,
             Some(4),
             strata_engine::attention::KvFormat::F32,
+            None,
         )
         .err();
         assert!(
             matches!(e, Some(strata_server::hip::HipLoadError::Unsupported(_))),
             "{e:?}"
         );
+    }
+}
+
+// covers S20
+#[test]
+fn a_scaled_rope_and_a_quantised_kv_give_the_cpu_engines_text() {
+    use strata_engine::attention::KvFormat;
+    use strata_engine::rope::{RopeScalingArgs, RopeScalingType};
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), Family::Qwen3Moe, 71);
+    let rope = RopeScalingArgs {
+        kind: Some(RopeScalingType::Yarn),
+        factor: Some(8.0),
+        orig_ctx: Some(16.0),
+        ..RopeScalingArgs::default()
+    };
+    for kv in [KvFormat::F32, KvFormat::Int8, KvFormat::K8V4] {
+        let req = request(vec![5, 17, 3, 90, 41, 8, 63, 12, 77, 20, 33], 10);
+        let cpu = strata_server::cpu::CpuEngine::open_lazy(&path, "cpu", 64)
+            .unwrap()
+            .with_rope_scaling(rope)
+            .with_kv(kv);
+        let hip =
+            HipEngine::open_full(&path, "hip", 64, 0, None, None, None, kv, Some(rope)).unwrap();
+        let (want, _) = gen_stats(&cpu, &req);
+        let (got, _) = gen_stats(&hip, &req);
+        assert_eq!(
+            got, want,
+            "{kv:?}: scaled rope + kv format text differs from the CPU engine"
+        );
+        assert!(!got.is_empty());
     }
 }

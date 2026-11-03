@@ -43,6 +43,7 @@ fn request<'a>(kind: DeviceKind, path: &'a Path, hook: &'a [String]) -> DeviceRe
         mtp_path: None,
         kv: KvFormat::F32,
         rope_scaling: false,
+        rope_args: Default::default(),
         gumbel: false,
         expert_cache_mib: None,
         kv_resident: None,

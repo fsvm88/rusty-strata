@@ -101,6 +101,54 @@ fn error_string(code: i32) -> String {
     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
 
+/// RoPE scaling constants for the kernels (see `RopeCfg` in `kernels.hip`): computed on the host by the engine's own
+/// functions so the device applies exactly the CPU's per-pair formula.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RopeCfg {
+    scaled: i32,
+    freq_scale: f32,
+    ext_factor: f32,
+    mscale: f32,
+    corr_low: f32,
+    corr_high: f32,
+}
+
+impl RopeCfg {
+    /// The plain rotation.
+    pub const NONE: Self = Self {
+        scaled: 0,
+        freq_scale: 1.0,
+        ext_factor: 0.0,
+        mscale: 1.0,
+        corr_low: 0.0,
+        corr_high: 0.0,
+    };
+
+    /// The constants of `scaling` for `n_rot` rotated dimensions, as `rope_pair_cos_sin` derives them.
+    #[must_use]
+    pub fn of(scaling: &strata_engine::rope::RopeScaling, n_rot: usize) -> Self {
+        if scaling.is_none() {
+            return Self::NONE;
+        }
+        let (low, high) = scaling.corr_dims(n_rot);
+        let freq_scale = scaling.freq_scale() as f32;
+        let mut mscale = scaling.attn_factor as f32;
+        let ext_factor = scaling.ext_factor as f32;
+        if ext_factor != 0.0 {
+            mscale *= 1.0 + 0.1 * (1.0 / freq_scale).ln();
+        }
+        Self {
+            scaled: 1,
+            freq_scale,
+            ext_factor,
+            mscale,
+            corr_low: low as f32,
+            corr_high: high as f32,
+        }
+    }
+}
+
 /// The HIP runtime and one stream. Buffers and kernel calls borrow it.
 pub struct Hip {
     stream: ffi::HipStream,
@@ -114,6 +162,10 @@ pub struct Hip {
     /// Storage format of the keys and of the values (0 f32, 1 f16, 2 int8, 3 q4): appended cells are rounded to what the
     /// CPU engine's quantised cache would return.
     kv_formats: [std::sync::atomic::AtomicI32; 2],
+    /// Flag/config overrides of the file's RoPE scaling (resolved against the file at model load) and the scaling in
+    /// force for this device's models.
+    rope_args: std::sync::Mutex<Option<strata_engine::rope::RopeScalingArgs>>,
+    rope: std::sync::Mutex<strata_engine::rope::RopeScaling>,
 }
 
 impl fmt::Debug for Hip {
@@ -163,6 +215,8 @@ impl Hip {
                 std::sync::atomic::AtomicI32::new(0),
                 std::sync::atomic::AtomicI32::new(0),
             ],
+            rope_args: std::sync::Mutex::new(None),
+            rope: std::sync::Mutex::new(strata_engine::rope::RopeScaling::none()),
             info: DeviceInfo {
                 name,
                 total_bytes: total,
@@ -218,6 +272,48 @@ impl Hip {
     pub fn set_kv_window(&self, cells: Option<usize>) {
         self.kv_window
             .store(cells.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// RoPE scaling flags to resolve against each model's own metadata at load (`--rope-scaling` and friends).
+    pub fn set_rope_args(&self, args: Option<strata_engine::rope::RopeScalingArgs>) {
+        *self
+            .rope_args
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = args;
+    }
+
+    /// The scaling a model with the file's `file` scaling runs under: the flags resolved against it, or the file's own.
+    /// Also makes it the scaling of every rope launch on this device.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] with the resolver's message for an invalid combination.
+    pub fn resolve_rope(
+        &self,
+        file: &strata_engine::rope::RopeScaling,
+    ) -> Result<strata_engine::rope::RopeScaling, HipError> {
+        let args = *self
+            .rope_args
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scaling = match args {
+            Some(a) if a.any() => a.resolve(file).map_err(HipError::Invalid)?,
+            _ => *file,
+        };
+        *self
+            .rope
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = scaling;
+        Ok(scaling)
+    }
+
+    pub(crate) fn rope_cfg(&self, n_rot: usize) -> RopeCfg {
+        RopeCfg::of(
+            &self
+                .rope
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            n_rot,
+        )
     }
 
     /// Sets the KV storage format codes (0 f32, 1 f16, 2 int8, 3 q4) of the keys and the values. Cells appended from now
@@ -541,6 +637,7 @@ impl Hip {
                 theta_scale,
                 sections.map_or(std::ptr::null::<std::os::raw::c_int>(), |b| b.ptr.cast()),
                 out.ptr.cast(),
+                &self.rope_cfg(n_rot),
                 self.stream,
             )
         })
@@ -579,6 +676,7 @@ impl Hip {
                 theta_scale,
                 i32::from(interleaved),
                 out.ptr.cast(),
+                &self.rope_cfg(n_rot),
                 self.stream,
             )
         })

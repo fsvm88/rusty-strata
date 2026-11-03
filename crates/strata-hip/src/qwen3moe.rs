@@ -553,7 +553,9 @@ impl<'a> HipQwen3Moe<'a> {
         context: usize,
         split: usize,
     ) -> Result<Self, HipError> {
-        let cpu = Qwen3Moe::load(set).map_err(model_error)?;
+        let mut cpu = Qwen3Moe::load(set).map_err(model_error)?;
+        let scaling = hip.resolve_rope(&cpu.rope_scaling())?;
+        cpu.set_rope_scaling(scaling).map_err(model_error)?;
         let hp = &cpu.hp;
         if context == 0 {
             return Err(HipError::Invalid("a zero context".into()));
@@ -563,12 +565,6 @@ impl<'a> HipQwen3Moe<'a> {
                 "split {split} outside 1..={}",
                 hp.n_layer
             )));
-        }
-        let scaling = cpu.rope_scaling();
-        if !scaling.is_none() {
-            return Err(HipError::Unsupported(
-                "rope scaling (linear/yarn) is not ported to the HIP kernel".into(),
-            ));
         }
         let theta_scale = (scaling.freq_base as f32).powf(-2.0 / hp.head_dim as f32);
         let (e, hd, nh, nkv, ne, nff, nv) = (

@@ -292,6 +292,7 @@ struct Loaded {
 
 impl Loaded {
     #[allow(unsafe_code)] // the self-referential mapping; see the SAFETY comment inside
+    #[allow(clippy::too_many_arguments)]
     fn open(
         path: &Path,
         context: usize,
@@ -300,6 +301,7 @@ impl Loaded {
         expert_vram: Option<u64>,
         kv_resident: Option<usize>,
         kv_format: KvFormat,
+        rope: Option<strata_engine::rope::RopeScalingArgs>,
     ) -> Result<Self, HipLoadError> {
         let set = Box::new(
             GgufSet::open(path)
@@ -333,6 +335,7 @@ impl Loaded {
             KvFormat::K8V4 => (2, 3),
         };
         hip.set_kv_format(kf, vf);
+        hip.set_rope_args(rope);
         if let Some(window) = kv_resident {
             if !matches!(arch, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral) {
                 return Err(HipLoadError::Unsupported(format!(
@@ -414,6 +417,7 @@ pub struct HipEngine {
     expert_vram: Mutex<Option<u64>>,
     kv_resident: Option<usize>,
     kv_format: KvFormat,
+    rope: Option<strata_engine::rope::RopeScalingArgs>,
     stop: Vec<u32>,
     options: HipOptions,
     /// The mapped `--mtp` file, opened on first use and kept for the engine's life.
@@ -502,6 +506,7 @@ impl HipEngine {
             expert_vram,
             None,
             KvFormat::F32,
+            None,
         )
     }
 
@@ -522,6 +527,7 @@ impl HipEngine {
         expert_vram: Option<u64>,
         kv_resident: Option<usize>,
         kv_format: KvFormat,
+        rope: Option<strata_engine::rope::RopeScalingArgs>,
     ) -> Result<Self, HipLoadError> {
         let set = GgufSet::open(path)
             .map_err(|e| HipLoadError::Failed(format!("{}: {e}", path.display())))?;
@@ -541,6 +547,7 @@ impl HipEngine {
             expert_vram,
             kv_resident,
             kv_format,
+            rope,
         )?);
         Ok(Self {
             tok,
@@ -555,6 +562,7 @@ impl HipEngine {
             expert_vram: Mutex::new(expert_vram),
             kv_resident,
             kv_format,
+            rope,
             stop: special.eog,
             options: HipOptions::default(),
             mtp_set: Mutex::new(None),
@@ -709,6 +717,7 @@ impl Engine for HipEngine {
                 .unwrap_or_else(PoisonError::into_inner),
             self.kv_resident,
             self.kv_format,
+            self.rope,
         )
         .map_err(|e| EngineError::Failed(e.to_string()))?;
         *self.model.lock().expect("model mutex") = Some(Arc::new(loaded));

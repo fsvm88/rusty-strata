@@ -310,7 +310,9 @@ impl<'a> HipQwen35<'a> {
         context: usize,
         split: usize,
     ) -> Result<Self, HipError> {
-        let cpu = Qwen35Moe::load(set).map_err(model_error)?;
+        let mut cpu = Qwen35Moe::load(set).map_err(model_error)?;
+        let scaling = hip.resolve_rope(&cpu.rope_scaling())?;
+        cpu.set_rope_scaling(scaling).map_err(model_error)?;
         let hp = &cpu.hp;
         if context == 0 {
             return Err(HipError::Invalid("a zero context".into()));
@@ -320,11 +322,6 @@ impl<'a> HipQwen35<'a> {
                 "split {split} outside 1..={}",
                 hp.n_layer
             )));
-        }
-        if !cpu.rope_scaling().is_none() {
-            return Err(HipError::Unsupported(
-                "rope scaling (linear/yarn) is not ported to the HIP qwen35moe kernels".into(),
-            ));
         }
         let h = Hp35 {
             n_layer: hp.n_layer,

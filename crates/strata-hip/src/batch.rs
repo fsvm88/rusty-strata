@@ -272,6 +272,7 @@ impl Hip {
                 sections.map_or(std::ptr::null(), |b| b.ptr.cast()),
                 out.ptr.cast(),
                 rows as i32,
+                &self.rope_cfg(n_rot),
                 self.stream,
             )
         })
@@ -702,6 +703,7 @@ impl Hip {
                 i32::from(interleaved),
                 out.ptr.cast(),
                 rows as i32,
+                &self.rope_cfg(n_rot),
                 self.stream,
             )
         })

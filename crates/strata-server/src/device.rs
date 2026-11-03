@@ -150,6 +150,8 @@ pub struct DeviceRequest<'a> {
     /// Rope scaling is configured (`--rope-*`/`--yarn-*` or config `model.rope_*`; spec S20): the device engine
     /// has no scaled-rope kernels and refuses.
     pub rope_scaling: bool,
+    /// The scaling flags themselves, for the engines that implement scaling (the HIP engine; the wgpu engine refuses).
+    pub rope_args: strata_engine::rope::RopeScalingArgs,
     /// Sampled tokens by Gumbel-max (the CPU engine's `gumbel`, passed to the device engine too).
     pub gumbel: bool,
     /// `device.expert_cache_mib`: expert bytes the last device layer keeps resident (ADR 0018 slice 4), else `None`.
@@ -300,9 +302,6 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
         crate::hook::run(req.before_load, std::time::Duration::from_secs(120))
             .map_err(|e| Refusal::Failed(format!("before_load: {e}")))?;
     }
-    if req.rope_scaling {
-        return Err(Refusal::RopeScaling);
-    }
     for (set, what) in [(req.kv_resident.is_some(), "a KV residency window")] {
         if set {
             return Err(Refusal::Option(format!(
@@ -319,6 +318,7 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
         req.expert_cache_mib.map(|m| m << 20),
         req.kv_resident,
         req.kv,
+        req.rope_scaling.then_some(req.rope_args),
     )
     .map(|e| {
         e.with_options(crate::hip::HipOptions {

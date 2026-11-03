@@ -128,6 +128,17 @@ impl<'a> CpuMoe<'a> {
         }
     }
 
+    /// Replaces the file's RoPE scaling (the flags resolved against it).
+    pub fn set_rope_scaling(
+        &mut self,
+        scaling: strata_engine::rope::RopeScaling,
+    ) -> Result<(), ModelError> {
+        match self {
+            Self::Qwen2(m) => m.set_rope_scaling(scaling),
+            Self::Mixtral(m) => m.set_rope_scaling(scaling),
+        }
+    }
+
     /// A fresh CPU reference sequence state.
     pub fn new_state(&self) -> SeqState {
         match self {
@@ -381,7 +392,9 @@ impl<'a> HipMoe<'a> {
         split: usize,
         family: MoeFamily,
     ) -> Result<Self, HipError> {
-        let cpu = cpu_model(set, family)?;
+        let mut cpu = cpu_model(set, family)?;
+        let scaling = hip.resolve_rope(&cpu.rope_scaling())?;
+        cpu.set_rope_scaling(scaling).map_err(model_error)?;
         let hp = cpu.hp();
         if context == 0 {
             return Err(HipError::Invalid("a zero context".into()));
@@ -391,12 +404,6 @@ impl<'a> HipMoe<'a> {
                 "split {split} outside 1..={}",
                 hp.n_layer
             )));
-        }
-        let scaling = cpu.rope_scaling();
-        if !scaling.is_none() {
-            return Err(HipError::Unsupported(
-                "rope scaling (linear/yarn) is not ported to the HIP kernel".into(),
-            ));
         }
         let theta_scale = (scaling.freq_base as f32).powf(-2.0 / hp.head_dim as f32);
         let (e, hd, nh, nkv, ne, nff, nsh, nv) = (

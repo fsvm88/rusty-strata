@@ -1926,6 +1926,7 @@ fn serve(
             mtp_path: mtp.as_deref(),
             kv,
             rope_scaling: rope_args.any(),
+            rope_args,
             gumbel,
             expert_cache_mib,
             kv_resident,

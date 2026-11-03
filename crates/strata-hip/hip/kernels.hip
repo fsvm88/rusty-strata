@@ -48,6 +48,40 @@ struct RowSel {
     size_t per_expert;
 };
 
+// RoPE scaling (linear / YaRN), the constants of `rope_pair_cos_sin` computed on the host with the engine's own code:
+// `scaled == 0` is the plain rotation.
+struct RopeCfg {
+    int scaled;
+    float freq_scale;
+    float ext_factor;
+    float mscale;  // attn_factor, times 1 + 0.1 ln(1/freq_scale) when ext_factor != 0
+    float corr_low;
+    float corr_high;
+};
+
+// ggml's `rope_yarn_ramp` at pair index `pair` (the engine's `rope_yarn_ramp`).
+__device__ __forceinline__ float rope_ramp(float low, float high, int pair) {
+    const float span = high - low > 0.001f ? high - low : 0.001f;
+    const float y = __fdiv_rn(float(pair) - low, span);
+    return 1.0f - fminf(fmaxf(y, 0.0f), 1.0f);
+}
+
+// cos/sin of one rotary pair from the pair's unscaled angle `te`, as the engine's `rope_pair_cos_sin`.
+__device__ __forceinline__ void rope_cos_sin(const RopeCfg& rc, float te, int pair, float* c, float* sn) {
+    if (rc.scaled == 0) {
+        *c = cosf(te);
+        *sn = sinf(te);
+        return;
+    }
+    float angle = fmul(rc.freq_scale, te);
+    if (rc.ext_factor != 0.0f) {
+        const float mix = fmul(rope_ramp(rc.corr_low, rc.corr_high, pair), rc.ext_factor);
+        angle = fadd(fmul(angle, 1.0f - mix), fmul(te, mix));
+    }
+    *c = fmul(cosf(angle), rc.mscale);
+    *sn = fmul(sinf(angle), rc.mscale);
+}
+
 __device__ __forceinline__ const uint8_t* sel_weights(const void* w, const RowSel& s) {
     const uint8_t* p = reinterpret_cast<const uint8_t*>(w);
     return s.eids == nullptr ? p : p + size_t(s.eids[size_t(blockIdx.y) * size_t(s.eid_stride) + size_t(s.eslot)]) * s.per_expert;
@@ -435,7 +469,7 @@ __global__ void k_rms_norm(const float* x_all, const float* w, int n, float eps,
 
 // QK norm per head + NEOX rope (the CPU's `norm_rope_heads`): one block per head.
 __global__ void k_qk_norm_rope(const float* x, const float* gain, int n_head, int hd, int n_rot, float eps, int pos0,
-                               float theta_scale, const int* sections, float* out) {
+                               float theta_scale, const int* sections, float* out, RopeCfg rc) {
     __shared__ double red[256];
     __shared__ float tmp[256];
     const int h = blockIdx.x;
@@ -469,19 +503,18 @@ __global__ void k_qk_norm_rope(const float* x, const float* gain, int n_head, in
         for (int q = 0; q < p; ++q) {
             theta = fmul(theta, theta_scale);
         }
-        float c = cosf(theta);
-        float sn = sinf(theta);
+        bool extra = false;
         if (sections != nullptr) {
             const int total = sections[0] + sections[1] + sections[2] + sections[3];
             const int sector = total > 0 ? p % total : 0;
             const bool on_t = (sector % 3 == 0) && sector < 3 * sections[0];
             const bool on_h = (sector % 3 == 1) && sector < 3 * sections[1];
             const bool on_w = (sector % 3 == 2) && sector < 3 * sections[2];
-            if (!(on_t || on_h || on_w)) {
-                c = 1.0f;
-                sn = 0.0f;
-            }
+            extra = !(on_t || on_h || on_w);  // the extra imrope track rotates by angle 0
         }
+        float c;
+        float sn;
+        rope_cos_sin(rc, extra ? 0.0f : theta, p, &c, &sn);
         const float x0 = tmp[p];
         const float x1 = tmp[p + half];
         dst[p] = fmaf(x0, c, -fmul(x1, sn));
@@ -494,7 +527,7 @@ __global__ void k_qk_norm_rope(const float* x, const float* gain, int n_head, in
 
 // RoPE alone (no QK norm): NEOX pairs (i, i + half) or NORM adjacent pairs ((2i, 2i + 1)), the CPU's orders.
 __global__ void k_rope(const float* x, int n_head, int hd, int n_rot, int pos0, float theta_scale, int interleaved,
-                       float* out) {
+                       float* out, RopeCfg rc) {
     const int h = blockIdx.x;
     const int t = threadIdx.x;
     const int pos = pos0 + int(blockIdx.y);  // token row `blockIdx.y` of a chunk
@@ -507,8 +540,9 @@ __global__ void k_rope(const float* x, int n_head, int hd, int n_rot, int pos0, 
         for (int q = 0; q < p; ++q) {
             theta = fmul(theta, theta_scale);
         }
-        const float c = cosf(theta);
-        const float sn = sinf(theta);
+        float c;
+        float sn;
+        rope_cos_sin(rc, theta, p, &c, &sn);
         const int i0 = interleaved != 0 ? 2 * p : p;
         const int i1 = interleaved != 0 ? 2 * p + 1 : p + half;
         const float x0 = src[i0];
@@ -1960,16 +1994,16 @@ int strata_hip_rms_norm(const float* x, const float* w, int n, float eps, float*
 }
 
 int strata_hip_qk_norm_rope(const float* x, const float* gain, int n_head, int hd, int n_rot, float eps, int pos,
-                            float theta_scale, const int* sections, float* out, void* stream) {
+                            float theta_scale, const int* sections, float* out, const RopeCfg* rc, void* stream) {
     k_qk_norm_rope<<<n_head, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, gain, n_head, hd, n_rot, eps, pos,
-                                                                            theta_scale, sections, out);
+                                                                            theta_scale, sections, out, *rc);
     return int(hipGetLastError());
 }
 
 int strata_hip_rope(const float* x, int n_head, int hd, int n_rot, int pos, float theta_scale, int interleaved,
-                    float* out, void* stream) {
+                    float* out, const RopeCfg* rc, void* stream) {
     k_rope<<<n_head, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, n_head, hd, n_rot, pos, theta_scale,
-                                                                    interleaved, out);
+                                                                    interleaved, out, *rc);
     return int(hipGetLastError());
 }
 
@@ -2000,9 +2034,9 @@ int strata_hip_attention_rows(const float* q, const float* kc, const float* vc, 
 }
 
 int strata_hip_rope_rows(const float* x, int n_head, int hd, int n_rot, int pos0, float theta_scale, int interleaved,
-                         float* out, int rows, void* stream) {
+                         float* out, int rows, const RopeCfg* rc, void* stream) {
     k_rope<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, n_head, hd, n_rot, pos0,
-                                                                                theta_scale, interleaved, out);
+                                                                                theta_scale, interleaved, out, *rc);
     return int(hipGetLastError());
 }
 
@@ -2022,9 +2056,10 @@ int strata_hip_rms_norm_rows(const float* x, const float* w, int n, float eps, f
 }
 
 int strata_hip_qk_norm_rope_rows(const float* x, const float* gain, int n_head, int hd, int n_rot, float eps, int pos0,
-                                 float theta_scale, const int* sections, float* out, int rows, void* stream) {
+                                 float theta_scale, const int* sections, float* out, int rows, const RopeCfg* rc,
+                                 void* stream) {
     k_qk_norm_rope<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
-        x, gain, n_head, hd, n_rot, eps, pos0, theta_scale, sections, out);
+        x, gain, n_head, hd, n_rot, eps, pos0, theta_scale, sections, out, *rc);
     return int(hipGetLastError());
 }
 
