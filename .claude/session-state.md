@@ -804,3 +804,6 @@ Status values: todo / in progress / done / blocked (needs a user decision).
 - Wired: `sample` phase (all backends, `Decoder::note_sample`), wgpu dense decode split embed/layers_device/layers_cpu/head (`HybridEngine::take_phase_secs`, forward = unattributed rest), `spec_rounds_total`/`spec_accept_ratio{drafter}`, `oom_retries_total` + `quant` + `load_info` on GPU/HIP, `layers_on_device` on HIP. Still not wired (S23-R018 table): expert_cache_*, kv_bytes, checkpoint reuse, split on CPU/qwen4exp/qwen35moe/HIP.
 ## S23 step 4 (per-request records)
 - `[metrics] file/max_size_mib/keep`, `strata_server::request_log` (bounded queue + writer thread, size rotation, one JSON line per finished request), S23-R019..R025, tests `request_log` unit + `tests/request_records.rs`.
+
+## S23 step 5 (docs)
+- ADR 0020 (logging and metrics) written; README index (decision, S23 row, Current state, not-wired list), architecture.md observability section, S23 "How to inspect performance" added. No code changed.

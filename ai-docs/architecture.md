@@ -23,6 +23,15 @@ Dependency edges (from the `Cargo.toml` files): `strata-gguf` depends on nothing
 
 Engine boundary: the server talks to the `Engine` trait, so tests run against `MockEngine` and the real model runs through `CpuEngine`. With `--device gpu|auto` the server can run `GpuBackedEngine` instead, for `qwen3moe`, `qwen2moe`, `mixtral`, `qwen4exp` and `qwen35moe` (S19-R070, R095, R099); the choice is made once at start (`device::choose`, ADR 0015). There is no separate backend trait; the CPU kernels live inside `strata-engine` and `strata-gguf`.
 
+## Observability (as built, ADR 0020, S23)
+
+- **Logging init:** `strata-server/src/logging.rs` (`build`/`init`, `LogConfig::from_config`, `LogGuard`), called by `strata serve` and `strata launch` in `strata-cli`. The only `tracing-subscriber` user; the `tracing` facade is in `strata-server`, `strata-gpu` and `strata-cli`.
+- **Spans and events:** `load{model}` (`strata::load`), `request{request_id,path,model}` (`strata::request`, entered on the generation worker in `strata-server/src/lib.rs`), `prefill`/`decode` (`strata::engine`) in `cpu.rs`, `gpu.rs` and `hip.rs`; `strata::http` in the router guard; `strata::device` and `strata::cache` in the device and cache paths.
+- **Step stats:** `StepStats`, `Phase`, `Timed` and `LoadInfo` in `strata-server/src/engine.rs`, carried in `GenStats.steps`. The engine crates (`strata-engine`, `strata-gguf`, `strata-tok`) have no tracing and no timers; the CPU engine is timed only as a whole call.
+- **Metrics:** `strata-server/src/metrics.rs` renders `/metrics` by hand (the vLLM-named series and the `strata:` families, with the histogram buckets); the state lives in its `Metrics` struct.
+- **Per-request records:** `strata-server/src/request_log.rs` (`[metrics] file`): a bounded queue and one writer thread, off the request path; `Metrics::end` submits the record.
+- **Config:** `[log]` and `[metrics]` in `strata-config/src/lib.rs`. Series that are not wired yet are listed in S23-R018.
+
 ## Upstream (surveyed, local checkout at /var/lib/strata/strata, see research/upstream-survey.md)
 
 | Part | Upstream location | Lang | Size |

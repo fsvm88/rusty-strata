@@ -1,6 +1,6 @@
 # S23 Logging (steps 1-4 of the logging and metrics plan)
 
-Status: logging implemented (`strata_server::logging`, `[log]` in `strata-config`); step 3 (step stats and the new `strata:` series) and step 4 (`[metrics] file`, the per-request records) are at the end of this file.
+Status: logging implemented (`strata_server::logging`, `[log]` in `strata-config`); step 3 (step stats and the new `strata:` series) and step 4 (`[metrics] file`, the per-request records) are at the end of this file. The decision record is [ADR 0020](../decisions/0020-logging-and-metrics.md).
 
 - **S23-R001 Config keys:** `[log]` has `level` (tracing filter, default `info`), `format` (`text` default, or `json`) and `file` (path; unset or empty = off). They are not editable in the settings view.
 - **S23-R002 Validation:** `log.format` outside `text|json` and non-text values are config errors naming the key; an empty `log.file` is accepted and means no file. `log.level` is checked as a filter when the logger starts (a bad one warns and falls back to `info`), not by the config parser.
@@ -65,3 +65,47 @@ Off by default. With `[metrics] file`, every finished request appends one JSON l
 - **S23-R025 Privacy:** a record holds identifiers, sizes, timings, counts and the finish and outcome names only. No prompt, answer, reasoning, tool name or argument, and no key. The model name and the path are the only strings besides the finish reason.
 
 Tests: unit tests in `src/request_log.rs` (shape and omissions, size rotation with `keep` 2, `keep` 0, the full-queue drop count, the bad-path error) and `tests/request_records.rs` (the default-off mapping and the 100 MiB and 5 defaults; a CPU synthetic engine run through the router writing two lines that parse as JSON with the expected fields, the phases and the device; the privacy check with a prompt, an answer and a tool name; an engine panic recorded as `error`; a `cancelled` record from `Metrics::end` directly; a bad path that still answers). Not tested: the MCP loop's own record through HTTP (it shares `end`), a client disconnect through HTTP (only `Metrics::end` with `Disconnected`), and the file's behaviour under a real full disk.
+
+## How to inspect performance
+
+The design and the not-wired list are in [ADR 0020](../decisions/0020-logging-and-metrics.md). The GPU and HIP phase
+timers have no real-hardware measurement yet, so the phase series from those engines are not performance evidence.
+
+Config (the server's config file):
+
+```toml
+[log]
+level = "info"                            # "strata::engine=debug,info" adds the prefill/decode spans
+format = "json"                           # stderr as JSON lines
+file = "/var/log/strata/strata.log"       # daily: strata.log.YYYY-MM-DD; no size limit or retention
+
+[metrics]
+file = "/var/log/strata/metrics.jsonl"    # one JSON line per finished request
+max_size_mib = 100
+keep = 5                                  # metrics.jsonl.1 .. metrics.jsonl.5
+```
+
+Mean decode speed over the current records file (lines without a decode rate are skipped; rotated copies are separate
+files, so pass them too if needed):
+
+```sh
+jq -s '[.[].decode_tok_s | select(. != null)] | if length == 0 then null else add / length end' /var/log/strata/metrics.jsonl
+```
+
+This is an unweighted mean of per-request rates (`decode_tok_s` = (completion tokens - 1) / decode seconds). Per
+request: `jq -c '{request_id, device, prefill_tok_s, decode_tok_s, outcome}' /var/log/strata/metrics.jsonl`.
+
+Scraping `/metrics` (Prometheus text; the colon is part of the name):
+
+- `strata:decode_tokens_per_second_{bucket,sum,count}` and `strata:prefill_tokens_per_second_*` (label `model_name`).
+  A mean over a window: `rate(strata:decode_tokens_per_second_sum[10m]) / rate(strata:decode_tokens_per_second_count[10m])`.
+  That is a mean of per-request rates, the same as the `jq` line.
+- `strata:request_duration_seconds_*`, `strata:queue_wait_seconds_*`, `strata:prefill_seconds_*`.
+- `strata:step_seconds_total{phase}`: seconds per phase, only for the phases a backend reports (R018).
+- `strata:layers_on_device`, `strata:vram_used_bytes{gpu}`, `strata:vram_free_bytes{gpu}`, `strata:model_info{arch,device,quant}`, `strata:load_seconds`.
+- `strata:spec_rounds_total{drafter}` and `strata:spec_accept_ratio{drafter}` (gauge).
+- `strata:device_lost_total`, `strata:oom_retries_total`, `strata:http_requests_total{api,status}`, `strata:errors_total{kind}`,
+  `strata:prompt_cache_reused_tokens_total{kind}`.
+
+The `vllm:*` series are unchanged. Series absent from the scrape are unmeasured, not zero (R018 lists the ones never
+wired).
