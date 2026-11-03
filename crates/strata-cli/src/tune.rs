@@ -250,11 +250,13 @@ pub fn render_human(model: &str, outcomes: &[Outcome]) -> String {
                 o.candidate.threads, o.candidate.prefill
             );
             let _ = writeln!(out, "config:      model.threads = {}", o.candidate.threads);
-            let _ = writeln!(
-                out,
-                "             model.prefill = \"{}\"",
-                o.candidate.prefill
-            );
+            // the field table takes a whole number or the quoted word "auto" (strata_config::fields)
+            let prefill = if o.candidate.prefill == "auto" {
+                "\"auto\"".to_owned()
+            } else {
+                o.candidate.prefill.clone()
+            };
+            let _ = writeln!(out, "             model.prefill = {prefill}");
             let _ = writeln!(
                 out,
                 "nothing was written; put these lines in your config yourself"

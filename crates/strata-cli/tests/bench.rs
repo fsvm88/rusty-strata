@@ -335,6 +335,8 @@ fn the_real_binary_runs_bench_on_a_tiny_synthetic_model() {
     assert_eq!(v["ok"], true);
     assert_eq!(v["engine"], "cpu");
     assert_eq!(v["reps"], 2);
+    // the prompt cache is off for the bench, so the real engine reuses nothing (S14-R020)
+    assert_eq!(v["cached_tokens"], 0);
     assert!(v["kv_window"].is_null());
     assert!(v["load_s"].as_f64().unwrap() >= 0.0);
 }

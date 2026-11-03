@@ -808,3 +808,8 @@ Status values: todo / in progress / done / blocked (needs a user decision).
 ## S23 step 5 (docs)
 - ADR 0020 (logging and metrics) written; README index (decision, S23 row, Current state, not-wired list), architecture.md observability section, S23 "How to inspect performance" added. No code changed.
 - S23 review fixes (SIGTERM graceful serve, RequestLog drain on drop, load_info cleared on unload + monotonic oom, MCP record sums, slot ops skip queue_wait, doc corrections). CI exit 0.
+
+## S14 bench, tune, update (branch worktree-agent-a04d0055226db6590)
+- Built: `strata bench` (R019..R023), `strata tune` (R024), `strata update` (R025); spec S14 section, README/architecture/CLAUDE.md updated; xtask S14 25/25, total 552/562.
+- Open (in ai-docs/README.md "Current state"): no `--url` mode, KV window not measured, no real-model run, tune print-only, update has no feed or signature.
+- Gate: fmt, clippy workspace, workspace tests run before commit; feature-gated tests not run (GPU/HIP).

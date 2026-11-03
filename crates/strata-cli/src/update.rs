@@ -153,7 +153,7 @@ pub fn verify_sums(release: &Path) -> Result<usize, String> {
             .map_err(|e| format!("cannot read {path} from the release: {e}"))?;
         if !actual.eq_ignore_ascii_case(hash) {
             return Err(format!(
-                "checksum mismatch for {path}: the tarball is damaged or altered"
+                "checksum mismatch for {path}: it does not match SHA256SUMS in the same tarball (corruption or an edit; no signature)"
             ));
         }
         listed.push(path);

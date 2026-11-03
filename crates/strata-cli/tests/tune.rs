@@ -127,6 +127,40 @@ fn a_sweep_records_a_failing_candidate_and_goes_on() {
     assert!(text.contains("recommended: --threads 4 --prefill auto"));
     assert!(text.contains("nothing was written"));
     assert!(text.contains("model.threads = 4"));
+    assert!(text.contains("model.prefill = \"auto\""));
+}
+
+// covers S14-R024
+#[test]
+fn the_printed_config_lines_are_accepted_by_the_config_parser() {
+    // a numeric prefill is printed bare: the field table refuses a quoted number
+    let outcomes = vec![Outcome {
+        candidate: cand(2, "256"),
+        decode_tok_s: Some(9.0),
+        prefill_tok_s: Some(1.0),
+        error: None,
+    }];
+    let text = tune::render_human("m.gguf", &outcomes);
+    let config: String = text
+        .lines()
+        .filter_map(|l| {
+            let t = l
+                .trim_start()
+                .strip_prefix("config:")
+                .unwrap_or(l.trim_start())
+                .trim();
+            (t.starts_with("model.threads =") || t.starts_with("model.prefill ="))
+                .then(|| format!("{t}\n"))
+        })
+        .collect();
+    // the printed lines are root-level dotted keys: valid TOML as they stand
+    let toml = config;
+    let cfg = strata_config::Config::from_toml(&toml).unwrap_or_else(|e| panic!("{toml}: {e}"));
+    assert_eq!(cfg.model.threads, Some(2));
+    assert_eq!(
+        cfg.model.prefill.as_ref().map(|p| p.spelling()),
+        Some("256".to_owned())
+    );
 }
 
 // covers S14-R024
