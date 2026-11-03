@@ -241,10 +241,258 @@ pub fn live_launches(state_dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The release directory's name, as the identity of the release (no ordering is claimed; S14-R025).
+/// The release directory's name, as the identity of the release (S14-R025).
 #[must_use]
 pub fn release_name(release: &Path) -> String {
     release
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
+/// The version a release directory carries: the `# strata <version> (...)` header of its `RELEASE.md` (written by
+/// `scripts/package.sh`), else the part of the directory name between `strata-` and `-<arch>-linux`.
+///
+/// # Errors
+/// The header and the directory name disagree, or the name has no version part.
+pub fn release_version(release: &Path) -> Result<String, String> {
+    let name = release_name(release);
+    let from_name = name
+        .strip_prefix("strata-")
+        .and_then(|s| s.strip_suffix("-linux"))
+        .and_then(|s| s.rsplit_once('-'))
+        .map(|(v, _arch)| v.to_owned())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            format!("{name:?} does not name a version (strata-<version>-<arch>-linux)")
+        })?;
+    match fs::read_to_string(release.join("RELEASE.md"))
+        .ok()
+        .and_then(|t| version_header(&t))
+    {
+        Some(h) if h != from_name => Err(format!(
+            "RELEASE.md says version {h} but the directory is named {from_name}: not a consistent release"
+        )),
+        _ => Ok(from_name),
+    }
+}
+
+/// The version in a `RELEASE.md` header line `# strata <version> (<arch>, linux)`, if the text starts with one.
+#[must_use]
+pub fn version_header(text: &str) -> Option<String> {
+    let first = text.lines().next()?;
+    let rest = first.strip_prefix("# strata ")?;
+    let v = rest.split(" (").next()?.trim();
+    (!v.is_empty()).then(|| v.to_owned())
+}
+
+/// The version an install at `prefix` carries, from its `share/strata/RELEASE.md`; `None` for an install without one.
+#[must_use]
+pub fn installed_version(prefix: &Path) -> Option<String> {
+    let text = fs::read_to_string(prefix.join("share/strata/RELEASE.md")).ok()?;
+    version_header(&text)
+}
+
+/// A `git describe` version (S14-R025): `[v]X.Y.Z`, `[v]X.Y.Z-N-gHASH` and an optional `-dirty` suffix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Described {
+    core: (u64, u64, u64),
+    /// Commits after the tag (0 when the version is the tag itself).
+    ahead: u64,
+    /// The abbreviated hash after the commit count, when `git describe` wrote one.
+    hash: Option<String>,
+}
+
+/// Parses a `git describe` version. A bare hash, a prerelease or any other shape gives `None` and cannot be ordered.
+#[must_use]
+pub fn parse_described(text: &str) -> Option<Described> {
+    let t = text.trim();
+    let t = t.strip_suffix("-dirty").unwrap_or(t);
+    let t = t.strip_prefix('v').unwrap_or(t);
+    let (core, rest) = match t.split_once('-') {
+        Some((c, r)) => (c, Some(r)),
+        None => (t, None),
+    };
+    let nums: Vec<u64> = core
+        .split('.')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    let [major, minor, patch] = nums[..] else {
+        return None;
+    };
+    let (ahead, hash) = match rest {
+        None => (0, None),
+        Some(r) => {
+            let (n, h) = r.split_once('-')?;
+            let h = h.strip_prefix('g').filter(|h| !h.is_empty())?;
+            (n.parse().ok()?, Some(h.to_owned()))
+        }
+    };
+    Some(Described {
+        core: (major, minor, patch),
+        ahead,
+        hash,
+    })
+}
+
+/// How a release compares with the installed version (S14-R025).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// The release is newer.
+    Upgrade,
+    /// The same version.
+    Same,
+    /// The release is older: refused unless `--force`.
+    Downgrade,
+    /// The two cannot be put in order (a bare hash, a prerelease, or the same tag and count with different commits):
+    /// refused unless `--force`.
+    Unordered,
+}
+
+/// Compares the release version with the installed one, both as `git describe` writes them.
+#[must_use]
+pub fn classify(installed: &str, release: &str) -> Change {
+    let (Some(a), Some(b)) = (parse_described(installed), parse_described(release)) else {
+        return if installed.trim() == release.trim() {
+            Change::Same
+        } else {
+            Change::Unordered
+        };
+    };
+    match (b.core, b.ahead).cmp(&(a.core, a.ahead)) {
+        std::cmp::Ordering::Greater => Change::Upgrade,
+        std::cmp::Ordering::Less => Change::Downgrade,
+        std::cmp::Ordering::Equal if a.hash == b.hash => Change::Same,
+        std::cmp::Ordering::Equal => Change::Unordered,
+    }
+}
+
+/// Whether an install of `release` over `installed` may go ahead (S14-R025). An upgrade and the same version go ahead.
+/// A downgrade or an unordered pair is refused unless `force`. With no installed version recorded there is nothing to
+/// compare: the install goes ahead and the returned note says so. The note is `None` for a plain upgrade.
+///
+/// # Errors
+/// The refusal sentence, which names the flag that allows it.
+pub fn check_change(
+    installed: Option<&str>,
+    release: &str,
+    force: bool,
+) -> Result<Option<String>, String> {
+    let Some(i) = installed else {
+        return Ok(Some(
+            "no installed version recorded at the prefix (no share/strata/RELEASE.md): nothing to compare".into(),
+        ));
+    };
+    match classify(i, release) {
+        Change::Upgrade => Ok(None),
+        Change::Same => Ok(Some(format!("{release} is already installed"))),
+        Change::Downgrade if force => Ok(Some(format!("forced: downgrading {i} to {release}"))),
+        Change::Downgrade => Err(format!(
+            "refusing to downgrade {i} to {release}; pass --force to install the older release"
+        )),
+        Change::Unordered if force => Ok(Some(format!(
+            "forced: {i} and {release} cannot be put in order"
+        ))),
+        Change::Unordered => Err(format!(
+            "cannot put the installed {i} and the release {release} in order (a bare hash, a prerelease, or different \
+             commits at the same tag); pass --force to install it anyway"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_downgrade_or_an_unordered_pair_needs_force() {
+        assert_eq!(check_change(Some("v0.2.0"), "v0.3.0", false), Ok(None));
+        assert!(
+            check_change(Some("v0.3.0"), "v0.2.0", false)
+                .unwrap_err()
+                .contains("--force")
+        );
+        assert!(
+            check_change(Some("v0.3.0"), "v0.2.0", true)
+                .unwrap()
+                .is_some()
+        );
+        assert!(check_change(Some("v0.3.0"), "abc1234", false).is_err());
+        assert!(check_change(Some("v0.3.0"), "abc1234", true).is_ok());
+        assert!(check_change(None, "v0.1.0", false).unwrap().is_some());
+        assert!(
+            check_change(Some("v0.3.0"), "v0.3.0", false)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn git_describe_versions_are_ordered_by_tag_then_commit_count() {
+        assert_eq!(classify("v0.2.0", "v0.3.0"), Change::Upgrade);
+        assert_eq!(classify("v0.3.0", "v0.2.0"), Change::Downgrade);
+        assert_eq!(
+            classify("v0.10.0", "v0.9.0"),
+            Change::Downgrade,
+            "numeric, not text"
+        );
+        assert_eq!(classify("v0.3.0", "v0.3.0-4-gabc1234"), Change::Upgrade);
+        assert_eq!(classify("v0.3.0-4-gabc1234", "v0.3.0"), Change::Downgrade);
+        assert_eq!(
+            classify("v0.3.0-4-gabc1234", "v0.3.0-9-gdef5678"),
+            Change::Upgrade
+        );
+        assert_eq!(classify("0.0.1", "v0.0.1"), Change::Same);
+    }
+
+    #[test]
+    fn a_dirty_mark_does_not_change_the_order_of_a_clean_tag() {
+        assert_eq!(classify("v0.3.0-dirty", "v0.3.0"), Change::Same);
+        assert_eq!(classify("v0.3.0", "v0.4.0-dirty"), Change::Upgrade);
+    }
+
+    #[test]
+    fn versions_that_cannot_be_ordered_are_unordered_unless_identical() {
+        assert_eq!(classify("v0.3.0", "abc1234"), Change::Unordered);
+        assert_eq!(classify("abc1234", "def5678"), Change::Unordered);
+        assert_eq!(classify("abc1234", "abc1234"), Change::Same);
+        assert_eq!(classify("v0.3.0-rc1", "v0.3.0"), Change::Unordered);
+        // same tag and commit count, different commits: cannot say which is newer
+        assert_eq!(
+            classify("v0.3.0-4-gabc1234", "v0.3.0-4-gdef5678"),
+            Change::Unordered
+        );
+    }
+
+    #[test]
+    fn the_release_version_comes_from_the_name_or_the_checked_header() {
+        let d = tempfile::tempdir().unwrap();
+        let rel = d.path().join("strata-v0.4.0-2-gabc1234-x86_64-linux");
+        std::fs::create_dir_all(&rel).unwrap();
+        assert_eq!(release_version(&rel).unwrap(), "v0.4.0-2-gabc1234");
+        std::fs::write(
+            rel.join("RELEASE.md"),
+            "# strata v0.4.0-2-gabc1234 (x86_64, linux)\n",
+        )
+        .unwrap();
+        assert_eq!(release_version(&rel).unwrap(), "v0.4.0-2-gabc1234");
+        std::fs::write(rel.join("RELEASE.md"), "# strata v0.5.0 (x86_64, linux)\n").unwrap();
+        assert!(
+            release_version(&rel)
+                .unwrap_err()
+                .contains("not a consistent release")
+        );
+        let bare = d.path().join("strata-linux");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert!(release_version(&bare).is_err());
+    }
+
+    #[test]
+    fn the_header_is_read_from_the_first_line_only() {
+        assert_eq!(
+            version_header("# strata v0.2.0 (x86_64, linux)\n\nbody").as_deref(),
+            Some("v0.2.0")
+        );
+        assert_eq!(version_header("release"), None);
+        assert_eq!(version_header("\n# strata v0.2.0 (x)"), None);
+    }
 }
