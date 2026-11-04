@@ -8,7 +8,7 @@ use strata_gguf::{GgufError, GgufSet, dequantize_row};
 use crate::attention::{AttnShape, KvCache, KvFormat};
 use crate::blocks::{
     AttnWeights, LinearWeights, OutGate, attn_batch, attn_token, linear_batch, linear_token,
-    plain_token_layers,
+    plain_batch_layers, plain_token_layers,
 };
 use crate::deltanet::{LinearShape, LinearState};
 use crate::layer_plan as lp;
@@ -700,13 +700,23 @@ impl<'a> Qwen35Moe<'a> {
         for (xi, &tok) in x.chunks_mut(e).zip(tokens) {
             self.tok_embd.row_into(tok as usize, xi);
         }
-        let mut cur = vec![0f32; t * e];
-        let mut mixed = vec![0f32; t * e];
-        for (il, layer) in self.layers.iter().enumerate() {
-            for (c, xi) in cur.chunks_mut(e).zip(x.chunks(e)) {
-                rms_norm_weighted(xi, &layer.attn_norm, hp.eps, c);
-            }
-            match (&layer.mixer, &mut st.layers[il]) {
+        // the layer loop runs over the plan (S17-R002, pass 8): the chunk's norms and residuals are the driver's, the
+        // delta-net and attention arms and the MoE chunk call are the model's own, as before
+        let base = st.pos;
+        plain_batch_layers(
+            &self.plan,
+            hp.eps,
+            |il| {
+                (
+                    &self.layers[il].attn_norm[..],
+                    &self.layers[il].post_norm[..],
+                )
+            },
+            &mut st.layers,
+            &mut x,
+            e,
+            t,
+            |il, state, cur, rows, mixed| match (&self.layers[il].mixer, state) {
                 (
                     Mixer::Linear {
                         qkv,
@@ -721,26 +731,18 @@ impl<'a> Qwen35Moe<'a> {
                     },
                     LayerState::Linear(ls),
                 ) => {
-                    linear_batch(
-                        &hp.linear,
-                        ls,
-                        &LinearWeights {
-                            qkv,
-                            gate,
-                            conv_w,
-                            dt_bias,
-                            a,
-                            beta,
-                            alpha,
-                            norm,
-                            out,
-                        },
-                        &cur,
-                        t,
-                        hp.eps,
-                        OutGate::Silu,
-                        &mut mixed,
-                    );
+                    let w = LinearWeights {
+                        qkv,
+                        gate,
+                        conv_w,
+                        dt_bias,
+                        a,
+                        beta,
+                        alpha,
+                        norm,
+                        out,
+                    };
+                    linear_batch(&hp.linear, ls, &w, cur, rows, hp.eps, OutGate::Silu, mixed);
                 }
                 (
                     Mixer::Attn {
@@ -759,7 +761,7 @@ impl<'a> Qwen35Moe<'a> {
                         n_kv_head: nkv,
                         head_dim: hd,
                     };
-                    let mut att = vec![0f32; t * hd * nh];
+                    let mut att = vec![0f32; rows * hd * nh];
                     attn_batch(
                         &AttnWeights {
                             q,
@@ -773,31 +775,21 @@ impl<'a> Qwen35Moe<'a> {
                         hp.eps,
                         hp.n_rot,
                         self.rope_scaling,
-                        &cur,
-                        t,
-                        st.pos,
+                        cur,
+                        rows,
+                        base,
                         self.rope_sections.as_ref(),
                         |_, _, _| None,
                         &mut att,
                     );
-                    o.matmul(&att, t, &mut mixed);
+                    o.matmul(&att, rows, mixed);
                 }
                 _ => unreachable!("state kind always matches the layer kind"),
-            }
-            for (m, &r) in mixed.iter_mut().zip(&x) {
-                *m += r;
-            }
-            ensure_finite(&mixed, il, "attention output")?;
-            for (c, mi) in cur.chunks_mut(e).zip(mixed.chunks(e)) {
-                rms_norm_weighted(mi, &layer.post_norm, hp.eps, c);
-            }
-            let mut ffn = vec![0f32; t * e];
-            moe_forward_batch(&layer.moe, &cur, t, hp.n_expert_used, &mut ffn);
-            ensure_finite(&ffn, il, "expert output")?;
-            for ((xo, &f), &r) in x.iter_mut().zip(&ffn).zip(&mixed) {
-                *xo = f + r;
-            }
-        }
+            },
+            |il, cur, rows, out| {
+                moe_forward_batch(&self.layers[il].moe, cur, rows, hp.n_expert_used, out);
+            },
+        )?;
         let first = if all_rows { 0 } else { t - 1 };
         let rows = t - first;
         let mut normed = vec![0f32; rows * e];

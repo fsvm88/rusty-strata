@@ -744,6 +744,68 @@ pub(crate) fn plain_token_layers<'a>(
     Ok(())
 }
 
+/// The chunked loop of a plain-residual model (`qwen35moe`), driven by its [`LayerPlan`] (S17-R002, pass 8): the per-token
+/// loop of [`plain_token_layers`] for `t` rows at once. `x` holds the `t` input rows (`e` values each) on entry and the
+/// layer outputs on return. `mixer` gets the normalised chunk and fills the mixer output for the chunk (the model's
+/// projections and attention, which runs row by row inside the model). `ffn` gets the normalised chunk and fills the
+/// chunk's FFN output. Every layer of the plan runs. The operation order is that of the model's former inline chunk loop.
+///
+/// # Errors
+/// [`ModelError::NonFinite`] from the attention output or the expert output (the state must then be discarded).
+///
+/// # Panics
+/// If `x` is not `t * e` long, or a planned layer is not one of the kinds [`plain_token_layers`] runs.
+#[allow(clippy::too_many_arguments)] // the loop: plan, eps, norms, states, chunk, width, rows, two closures
+pub(crate) fn plain_batch_layers<'a>(
+    plan: &LayerPlan,
+    eps: f32,
+    norms: impl Fn(usize) -> (&'a [f32], &'a [f32]),
+    states: &mut [LayerState],
+    x: &mut [f32],
+    e: usize,
+    t: usize,
+    mut mixer: impl FnMut(usize, &mut LayerState, &[f32], usize, &mut [f32]),
+    mut ffn: impl FnMut(usize, &[f32], usize, &mut [f32]),
+) -> Result<(), ModelError> {
+    assert_eq!(x.len(), t * e, "chunk width");
+    let (mut cur, mut mixed) = (vec![0f32; t * e], vec![0f32; t * e]);
+    for (il, &kind) in plan.layers.iter().enumerate() {
+        assert!(
+            matches!(
+                kind.mixer,
+                Mixer::Linear { silu_out: true }
+                    | Mixer::Attention {
+                        gated: true,
+                        qk_norm: true,
+                        bias: false,
+                        sparse: false,
+                    }
+            ) && kind.residual == Residual::Plain
+                && !kind.ple,
+            "layer {il}: the plain-residual loop runs a SiLU-gated delta net or gated dense attention with plain residuals"
+        );
+        let (attn_norm, post_norm) = norms(il);
+        for (c, xi) in cur.chunks_mut(e).zip(x.chunks(e)) {
+            rms_norm_weighted(xi, attn_norm, eps, c);
+        }
+        mixer(il, &mut states[il], &cur, t, &mut mixed);
+        for (m, &r) in mixed.iter_mut().zip(x.iter()) {
+            *m += r;
+        }
+        ensure_finite(&mixed, il, "attention output")?;
+        for (c, mi) in cur.chunks_mut(e).zip(mixed.chunks(e)) {
+            rms_norm_weighted(mi, post_norm, eps, c);
+        }
+        let mut moe_out = vec![0f32; t * e];
+        ffn(il, &cur, t, &mut moe_out);
+        ensure_finite(&moe_out, il, "expert output")?;
+        for ((xo, &f), &r) in x.iter_mut().zip(&moe_out).zip(&mixed) {
+            *xo = f + r;
+        }
+    }
+    Ok(())
+}
+
 /// Adds `b` to every `b.len()`-long row of `x` when there is a bias. The same loop as `qwen2moe::add_bias`, on a slice.
 fn add_bias_slice(x: &mut [f32], b: Option<&[f32]>) {
     if let Some(b) = b {
