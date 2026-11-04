@@ -5,7 +5,7 @@
 use super::Rng;
 use super::fixture::{Cfg, Family};
 use strata_engine::mixtral::Mixtral;
-use strata_engine::model::SeqState;
+use strata_engine::model::{LayerState, SeqState};
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::{GgmlType, GgufSet};
@@ -50,6 +50,20 @@ impl<'a> Cpu<'a> {
 }
 
 /// The greedy token (lowest index on ties, as `strata_engine::sampler`) and the top-two logits.
+/// The CPU engine's attention KV bytes of a sequence, split at layer `k`: `(layers 0..k, layers k..)`, by the rule of
+/// `SeqState::kv_bytes` and `SeqState4::kv_bytes` (keys, values and indexer keys of the attention layers; the delta-net
+/// state and the PLE history are not counted).
+pub fn cpu_attn_split(layers: &[LayerState], k: usize) -> (u64, u64) {
+    let per: Vec<u64> = layers
+        .iter()
+        .map(|l| match l {
+            LayerState::Attn(c) => c.bytes() as u64,
+            LayerState::Linear(_) => 0,
+        })
+        .collect();
+    (per[..k].iter().sum(), per[k..].iter().sum())
+}
+
 pub fn argmax2(x: &[f32]) -> (u32, f32, f32) {
     let (mut best, mut bv, mut second) = (0usize, f32::NEG_INFINITY, f32::NEG_INFINITY);
     for (i, &v) in x.iter().enumerate() {

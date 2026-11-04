@@ -4,7 +4,7 @@
 //! skips with no adapter or with `STRATA_TEST_GPU=0`; the planner and the refusals of `Split` need no adapter.
 mod common;
 
-use common::hybrid::argmax2;
+use common::hybrid::{argmax2, cpu_attn_split};
 use common::qwen4::{Cfg4, Kinds4, set_of};
 use common::{gpu_or_skip, rel_err};
 use strata_engine::model4::Qwen4Exp;
@@ -754,4 +754,95 @@ fn the_residual_step_returns_the_cpu_stream() {
         );
         println!("K={k}: residual width {e}, {} tokens", tokens.len());
     }
+}
+
+/// The tokens of the KV-bytes stream (below the fixtures' vocabulary of 96).
+const KV_STREAM: [u32; TOKENS] = [3, 7, 11, 2, 19, 5, 40, 8, 1, 60, 9, 22];
+
+// covers S23-R018
+/// `kv_usage` on the device is the CPU engine's attention KV split by layer: after every position of the stream, the
+/// device half is the cells of the device layers `0..K` (f32 keys and values, and the indexer keys of a sparse layer) and
+/// the host half the cells of layers `K..N`. `K = 0` has no device and `K = N` no host. The fixtures cover a PLE block
+/// (its history must stay out of the count) and a sparse file with ratio 4, where the pooled blocks at positions 5 and 9
+/// (`pos / ratio` complete blocks, not `ceil`) are what the check tells apart.
+#[test]
+fn the_kv_bytes_by_place_are_the_cpu_attention_cells_split_by_layer() {
+    let Some(gpu) = gpu_or_skip("the_kv_bytes_by_place_are_the_cpu_attention_cells_split_by_layer")
+    else {
+        return;
+    };
+    let mut cases = configs();
+    cases.push((
+        "E sparse ratio 4",
+        Cfg4 {
+            index_ratio: 4,
+            index_heads: 2,
+            index_dim: 32,
+            index_top_k: 16,
+            ..Cfg4::base(19, Kinds4::a(), GgmlType::Bf16)
+        },
+    ));
+    for (label, cfg) in cases {
+        let set = set_of(&cfg);
+        let cpu = Qwen4Exp::load(&set).expect("cpu");
+        let n = cfg.n_layer;
+        for k in 0..=n {
+            let mut eng =
+                Hybrid4Engine::load(&gpu, &set, opts(TOKENS), Split::Layers(k)).expect("load");
+            let mut st = cpu.new_state();
+            for (step, &tok) in KV_STREAM.iter().enumerate() {
+                cpu.forward(&mut st, tok, None).expect("cpu forward");
+                eng.step_logits(tok)
+                    .unwrap_or_else(|e| panic!("{label} K={k} step {step}: {e}"));
+                let (dev, host) = cpu_attn_split(&st.layers, k);
+                assert_eq!(
+                    dev + host,
+                    st.kv_bytes() as u64,
+                    "{label}: the split covers every layer"
+                );
+                let got = eng.kv_usage();
+                let at = format!("{label} K={k} pos {}", step + 1);
+                assert_eq!(got.device, (k > 0).then_some(dev), "{at}: device half");
+                assert_eq!(
+                    got.host,
+                    (k < n || k == 0).then_some(host),
+                    "{at}: host half"
+                );
+            }
+        }
+    }
+}
+
+// covers S23-R018
+/// After a device loss the sequence is replayed on the CPU (S19-R065): `kv_usage` then has no device half, and the host
+/// half is every layer's attention KV, the CPU engine's total.
+#[test]
+fn kv_bytes_after_a_device_loss_are_the_cpu_total_on_the_host() {
+    let Some(gpu) = gpu_or_skip("kv_bytes_after_a_device_loss_are_the_cpu_total_on_the_host")
+    else {
+        return;
+    };
+    let cfg = Cfg4::base(7, Kinds4::a(), GgmlType::Bf16);
+    let set = set_of(&cfg);
+    let cpu = Qwen4Exp::load(&set).expect("cpu");
+    let mut eng = Hybrid4Engine::load(&gpu, &set, opts(TOKENS), Split::Layers(2)).expect("load");
+    let mut st = cpu.new_state();
+    for &tok in &KV_STREAM[..5] {
+        cpu.forward(&mut st, tok, None).expect("cpu forward");
+        eng.step_logits(tok).expect("step");
+    }
+    gpu.destroy();
+    for &tok in &KV_STREAM[5..8] {
+        cpu.forward(&mut st, tok, None).expect("cpu forward");
+        eng.step_logits(tok)
+            .expect("the stream continues on the CPU");
+    }
+    assert!(eng.device_lost().is_some(), "the loss is recorded");
+    let got = eng.kv_usage();
+    assert_eq!(got.device, None, "no device after the loss");
+    assert_eq!(
+        got.host,
+        Some(st.kv_bytes() as u64),
+        "every cell is on the host"
+    );
 }
