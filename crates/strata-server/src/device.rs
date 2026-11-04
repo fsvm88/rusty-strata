@@ -273,12 +273,12 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
             DeviceKind::Auto => strata_gpu::Split::Auto,
             _ => strata_gpu::Split::Refuse,
         };
-        // S08-R013: minutes to a duration. Zero is off; a value that is not a finite, non-negative number of minutes is
-        // a refusal (a `Duration` cannot hold it), not a panic.
+        // S08-R013: minutes to a duration. The engine refuses the key without a path and treats zero as off; a value
+        // that is not a finite, non-negative number of minutes is a refusal here (a `Duration` cannot hold it).
         let profile_every = match req.expert_profile_save_every {
             None => None,
             Some(m) => match std::time::Duration::try_from_secs_f64(m * 60.0) {
-                Ok(d) => Some(d).filter(|d| !d.is_zero()),
+                Ok(d) => Some(d),
                 Err(_) => {
                     return Err(Refusal::Option(format!(
                         "device.expert_profile_save_every must be a finite number of minutes, got {m}"
@@ -328,7 +328,7 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
     // S08-R013: the HIP expert offload has no swap path, so an adaptive tier cannot be honoured; refuse rather than ignore
     if req.expert_adapt_every.is_some()
         || req.expert_profile_save.is_some()
-        || req.expert_profile_save_every.is_some_and(|m| m > 0.0)
+        || req.expert_profile_save_every.is_some()
     {
         return Err(Refusal::Option(
             "device.expert_adapt_every / device.expert_profile_save / device.expert_profile_save_every: the HIP engine \

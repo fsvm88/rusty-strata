@@ -51,11 +51,12 @@ the sequence), the VRAM effect, the swaps a real workload makes, the default of 
 only on unload and drop). At a request's start, with the adaptation pass and never mid-token, the profile is written once
 the interval has passed since the last save or since the engine opened. Every save, periodic or on unload or drop, goes
 through `expert_plan::write_atomic` (a temporary file in the same directory, fsync, rename), so a kill during a save
-keeps the previous profile and never leaves a torn one. Refused at load without `device.expert_profile_save`, and when
+keeps the previous profile and never leaves a torn one. Refused at load when the key is set (zero included) without `device.expert_profile_save`, and when
 there is no expert cache; the HIP engine refuses the key. Evidence: synthetic only (`gpu_expert_tier.rs`: the file appears
 after the interval with no unload and ranks the counts of the earlier request; an existing file is replaced whole with
 no temp file left; off when unset and at zero; the refusal. Engine unit tests in `expert_plan.rs`: a replace leaves no
-temp file, and a failed write leaves the old profile intact). Each test was mutation-checked once. Not measured: any real
+temp file, and a failed write leaves the old profile intact; `config.rs`: the key is typed in minutes). Each new test was
+mutation-checked once. Not measured: any real
 file, and the cost of a save. A process killed between saves loses what was counted after the last one.*
 - **S08-R014 CPU expert compute** must handle all quant types in S01 (IQ2_S, IQ2_XXS, IQ1_M, Q2_0 experts) and run multi-threaded with a bounded pool; token-batch grouping (several tokens routed to the same expert read it once) is an optimisation (implemented, S09-R005).
   *Note (not implemented as a pool):* the CPU path dequantises or dot-products all 17 S01 types (`strata-gguf` dequant table; `quant_types.rs` checks geometry and zero-block products only, not numerics per type). Expert matrices use the global rayon pool row-wise (`linear.rs`), not a bounded expert pool. Token grouping exists in `moe_forward_batch`. Non-zero per-type numerics for experts are untested here.

@@ -865,3 +865,7 @@ Status values: todo / in progress / done / blocked (needs a user decision).
   (wgpu qwen4exp/qwen35moe device + host halves, tests), cd0c798 + c07ab80 (HIP, tests in five KV formats).
 - Tested (synthetic only): wgpu `hybrid4`/`hybrid35` (every K and position; loss case), HIP `recurrent_seq_hip`. Mutations: 4 wgpu qwen4exp, 2 wgpu qwen35moe, 5 HIP, all caught and restored (`git checkout` + clean diff).
 - Docs: S23 R018 row, ADR 0020 decision 5 (and decision 4 reworded), README not-wired line. No real-file run. wgpu recurrent device KV is f32 whatever `--kv` is (differs from the CPU under packed `--kv`).
+## S08-R013 periodic profile save (branch worktree-agent-af255cd89ec9d4005)
+- Commits: 29f54c1 (strata-engine `write_atomic`; the unload/drop save uses it), 412b4e5 (config `device.expert_profile_save_every`, minutes, off unset and at 0; HIP refuses), 1adc5fb (wgpu periodic save at request start, refusal without a path, `expert_counts` accessor, 4 synthetic tests, mutation-checked), b595699 (docs: S08, S13, ADR 0018 slice 5d, README).
+- Tested (synthetic only): gpu_expert_tier 9/9 on the GPU, gpu_backed 34/34, device_select, gpu_expert_counts, strata-config, strata-engine expert_plan unit tests. Clippy clean with default, gpu and hip. Not measured: any real file, the cost of a save.
+- Open: HIP adaptive tier (next task, another agent); no kill-during-save test on a real run.

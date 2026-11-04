@@ -71,8 +71,8 @@ pub struct GpuOptions {
     /// (`device.expert_profile_save`, S08-R013); `None` saves nothing. Needs `expert_cache_bytes`.
     pub expert_profile_save: Option<std::path::PathBuf>,
     /// Time between periodic saves of the learned profile to `expert_profile_save` (`device.expert_profile_save_every`,
-    /// S08-R013). Checked at a request's start, like the adaptation pass; `None` and zero are off (the profile is then
-    /// saved only on unload and drop). Needs `expert_profile_save`.
+    /// S08-R013). Checked at a request's start, like the adaptation pass. `None` is off; zero is off too (the profile is
+    /// then saved only on unload and drop). Setting it at all needs `expert_profile_save` (refused at load otherwise).
     pub expert_profile_save_every: Option<std::time::Duration>,
 }
 
@@ -327,11 +327,7 @@ impl GpuBackedEngine {
                     .into(),
             ));
         }
-        if options
-            .expert_profile_save_every
-            .is_some_and(|d| !d.is_zero())
-            && options.expert_profile_save.is_none()
-        {
+        if options.expert_profile_save_every.is_some() && options.expert_profile_save.is_none() {
             // the periodic save writes to the file `device.expert_profile_save` names; without that path there is
             // nowhere to write, so refuse rather than save nothing silently (S08-R013)
             return Err(Refusal::Option(

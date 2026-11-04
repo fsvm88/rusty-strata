@@ -392,22 +392,29 @@ fn the_periodic_save_is_off_when_unset_and_at_zero() {
 }
 
 // covers S08-R013
-/// The periodic save needs a profile path: without `device.expert_profile_save` the load refuses, and names both keys.
+/// The periodic save needs a profile path: with the key set (zero included) and no `device.expert_profile_save`, the
+/// load refuses and names the pair.
 #[test]
 fn the_periodic_save_without_a_profile_path_is_refused_at_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = write_model(dir.path());
-    let mut opts = options(None, None);
-    opts.expert_profile_save_every = Some(Duration::from_secs(60));
-    let refusal = match open(&path, opts) {
-        Err(r) => r,
-        Ok(_) => panic!("a periodic save without a profile path must refuse"),
-    };
-    match refusal {
-        Refusal::Option(m) => {
-            assert!(m.contains("device.expert_profile_save_every"), "{m}");
-            assert!(m.contains("device.expert_profile_save"), "{m}");
+    for every in [Duration::from_secs(60), Duration::ZERO] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_model(dir.path());
+        let mut opts = options(None, None);
+        opts.expert_profile_save_every = Some(every);
+        let refusal = match open(&path, opts) {
+            Err(r) => r,
+            Ok(_) => panic!("{every:?}: a periodic save without a profile path must refuse"),
+        };
+        match refusal {
+            Refusal::Option(m) => {
+                assert!(
+                    m.contains(
+                        "device.expert_profile_save_every needs device.expert_profile_save:"
+                    ),
+                    "{every:?}: {m}"
+                );
+            }
+            other => panic!("{every:?}: expected an option refusal, got {other:?}"),
         }
-        other => panic!("expected an option refusal, got {other:?}"),
     }
 }

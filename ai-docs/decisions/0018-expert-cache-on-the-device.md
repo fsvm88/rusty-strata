@@ -108,14 +108,16 @@ loses that contribution until slice 3 merges it, which is exactly what the third
 - Every profile write now goes through `expert_plan::write_atomic`: a temporary file in the same directory (created
   exclusively), fsync, rename over the target. Before this slice the unload and drop save used `fs::write`, which a kill
   could leave torn. Both paths are on the same write now.
-- Refused at load: the key without `device.expert_profile_save` (there is no file to write; the message says so), and
-  the key without `device.expert_cache_mib`. HIP refuses the key with the other tier keys; its swap path is the next task.
+- Refused at load: the key, zero included, without `device.expert_profile_save` (there is no file to write; the message
+  says so), and the key without `device.expert_cache_mib`. HIP refuses the key with the other tier keys; its swap path is the next task.
 - **Evidence:** synthetic only. `gpu_expert_tier.rs` (four tests): the file appears after the interval with no unload and
   ranks the counts the earlier request left; an existing file is replaced whole with no temp file beside it; off when
   unset and at zero (the unload save still writes); the refusal without a path. `expert_plan.rs` (two unit tests): the
   replace leaves no temp file; a failed write (a read-only directory, so the temp file cannot be created) leaves the old
   profile byte-for-byte. Each test was mutation-checked once (the request-start call, the existence skip, the unset-as-zero
-  mutation, the missing refusal, and a direct `fs::write` in `write_atomic`); the source was restored each time.
+  mutation, the missing refusal, a direct `fs::write` in `write_atomic`, `write_atomic` copying instead of renaming and
+  keeping the temporary file (caught by the stray-entry check of the replace test), and the integer kind for the key
+  (caught by the config test); the source was restored each time, and the diff was checked clean.
 - **Not measured:** the cost of a save; any real file. **Not covered:** a kill during a real run (the atomicity test is a
   failed create, not a kill); the saved profile is only as recent as the last request boundary, so counts from a request
   that never ends are lost.
