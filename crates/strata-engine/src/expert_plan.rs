@@ -211,6 +211,43 @@ impl Profile {
     }
 }
 
+/// Writes `bytes` to `path` atomically (S08-R013): a temporary file in the same directory is created exclusively,
+/// written and fsynced, then renamed over `path`. A failure or a kill before the rename leaves the old file as it was
+/// (at most a stray `.tmp` beside it); the rename replaces an existing file.
+///
+/// # Errors
+/// I/O errors. The temporary file is removed when it was created and the write failed.
+pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => std::path::Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    // `create_new`: an existing entry at the temporary name is an error, never written through
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let res = f
+        .write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 /// The result of [`plan`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Placement {
@@ -411,5 +448,82 @@ impl ResidencyTable {
     pub fn publish(&self, map: ResidencyMap) -> Arc<ResidencyMap> {
         let mut guard = self.current.write().unwrap_or_else(PoisonError::into_inner);
         std::mem::replace(&mut *guard, Arc::new(map))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh directory under the system temp dir, removed on drop (the engine crate has no `tempfile`).
+    struct Scratch(std::path::PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = std::env::temp_dir().join(format!(
+                "strata-expert-plan-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            // a read-only test directory is made writable again before it is removed
+            let _ = std::fs::set_permissions(&self.0, {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::Permissions::from_mode(0o755)
+            });
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn only_entries(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    // covers S08-R013
+    /// An existing profile is replaced by the complete new bytes, and no temporary file is left beside it.
+    #[test]
+    fn write_atomic_replaces_an_existing_profile_and_leaves_no_temp_file() {
+        let scratch = Scratch::new("replace");
+        let dir = scratch.0.as_path();
+        let path = dir.join("learned.bin");
+        std::fs::write(&path, b"old profile").unwrap();
+        write_atomic(&path, b"new profile bytes").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new profile bytes");
+        assert_eq!(only_entries(dir), vec!["learned.bin".to_owned()]);
+    }
+
+    // covers S08-R013
+    /// A write that cannot create its temporary file fails and leaves the old profile byte-for-byte. Files in a
+    /// read-only directory stay writable, so a direct write to the target would replace it: this test then fails.
+    /// Root ignores the permission, so the test is skipped there.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_leaves_the_old_profile_intact() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new("readonly");
+        let dir = scratch.0.as_path();
+        let path = dir.join("learned.bin");
+        std::fs::write(&path, b"old profile").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::File::create(dir.join("probe")).is_ok() {
+            eprintln!(
+                "SKIP a_failed_write_leaves_the_old_profile_intact: the directory is writable (root?)"
+            );
+            return;
+        }
+        assert!(write_atomic(&path, b"new profile bytes").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old profile");
     }
 }

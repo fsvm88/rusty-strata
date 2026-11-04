@@ -2152,7 +2152,8 @@ impl<'a> HybridEngine<'a> {
             slots,
             &flat,
         );
-        std::fs::write(path, profile.to_bytes()).map_err(|e| {
+        // atomic (S08-R013): a kill mid-write leaves the previous profile, never a torn one
+        strata_engine::expert_plan::write_atomic(path, &profile.to_bytes()).map_err(|e| {
             EngineError::Gpu(GpuError::Unsupported(format!(
                 "writing the expert profile: {e}"
             )))
