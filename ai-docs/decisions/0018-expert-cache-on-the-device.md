@@ -97,6 +97,29 @@ loses that contribution until slice 3 merges it, which is exactly what the third
 - **Not measured or built:** any real file; the cost of a pass (a rebuild and a replay of the whole sequence); VRAM
   effect; the swaps a real workload makes; upstream's periodic `expert_profile_save_every`; the HIP path.
 
+## Slice 5d: the periodic profile save
+
+- Added `device.expert_profile_save_every`, upstream's `expert_profile_save_every` (in minutes; upstream's default is 10
+  and its `0` means quit only). Here it is off when unset, and `0` is off too. Off by default, because the profile file
+  is a side effect the user should choose.
+- The save runs at a request's start, after the adaptation pass, in the same idle slot: never mid-token. The interval
+  is counted from the engine's open, and restarts at each due point, whether or not something was written. Nothing is
+  written before an expert was counted.
+- Every profile write now goes through `expert_plan::write_atomic`: a temporary file in the same directory (created
+  exclusively), fsync, rename over the target. Before this slice the unload and drop save used `fs::write`, which a kill
+  could leave torn. Both paths are on the same write now.
+- Refused at load: the key without `device.expert_profile_save` (there is no file to write; the message says so), and
+  the key without `device.expert_cache_mib`. HIP refuses the key with the other tier keys; its swap path is the next task.
+- **Evidence:** synthetic only. `gpu_expert_tier.rs` (four tests): the file appears after the interval with no unload and
+  ranks the counts the earlier request left; an existing file is replaced whole with no temp file beside it; off when
+  unset and at zero (the unload save still writes); the refusal without a path. `expert_plan.rs` (two unit tests): the
+  replace leaves no temp file; a failed write (a read-only directory, so the temp file cannot be created) leaves the old
+  profile byte-for-byte. Each test was mutation-checked once (the request-start call, the existence skip, the unset-as-zero
+  mutation, the missing refusal, and a direct `fs::write` in `write_atomic`); the source was restored each time.
+- **Not measured:** the cost of a save; any real file. **Not covered:** a kill during a real run (the atomicity test is a
+  failed create, not a kill); the saved profile is only as recent as the last request boundary, so counts from a request
+  that never ends are lost.
+
 ## Consequences
 
 - The layer split stays the default. The expert cache is an addition, not a replacement: it needs the device MoE layer

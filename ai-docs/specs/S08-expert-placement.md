@@ -46,8 +46,17 @@ has no swap path). Tests: `crates/strata-server/tests/gpu_expert_tier.rs` (synth
 layer): off gives the CPU engine's text and no swap; the pass waits for the next request and the text after the swaps still
 equals the CPU engine's; the profile is saved on unload only, and the counts carry a reload; a drop saves; the refusal. Each
 test was mutation-checked once. Not measured: any real file, the cost of a pass (it rebuilds the staged device and replays
-the sequence), the VRAM effect, the swaps a real workload makes, the default of 8. Not built: upstream's periodic save
-(`expert_profile_save_every`); a process killed without a clean drop saves nothing.*
+the sequence), the VRAM effect, the swaps a real workload makes, the default of 8. *Periodic save built (ADR 0018 slice 5d): `device.expert_profile_save_every` is upstream's key in minutes
+(upstream defaults to 10 and reads `0` as quit only; ours is off unset, and `0` is off too, so the profile is then saved
+only on unload and drop). At a request's start, with the adaptation pass and never mid-token, the profile is written once
+the interval has passed since the last save or since the engine opened. Every save, periodic or on unload or drop, goes
+through `expert_plan::write_atomic` (a temporary file in the same directory, fsync, rename), so a kill during a save
+keeps the previous profile and never leaves a torn one. Refused at load without `device.expert_profile_save`, and when
+there is no expert cache; the HIP engine refuses the key. Evidence: synthetic only (`gpu_expert_tier.rs`: the file appears
+after the interval with no unload and ranks the counts of the earlier request; an existing file is replaced whole with
+no temp file left; off when unset and at zero; the refusal. Engine unit tests in `expert_plan.rs`: a replace leaves no
+temp file, and a failed write leaves the old profile intact). Each test was mutation-checked once. Not measured: any real
+file, and the cost of a save. A process killed between saves loses what was counted after the last one.*
 - **S08-R014 CPU expert compute** must handle all quant types in S01 (IQ2_S, IQ2_XXS, IQ1_M, Q2_0 experts) and run multi-threaded with a bounded pool; token-batch grouping (several tokens routed to the same expert read it once) is an optimisation (implemented, S09-R005).
   *Note (not implemented as a pool):* the CPU path dequantises or dot-products all 17 S01 types (`strata-gguf` dequant table; `quant_types.rs` checks geometry and zero-block products only, not numerics per type). Expert matrices use the global rayon pool row-wise (`linear.rs`), not a bounded expert pool. Token grouping exists in `moe_forward_batch`. Non-zero per-type numerics for experts are untested here.
 - **S08-R015 Failure modes are typed:** VRAM allocation failure => replan with fewer slots (log), not abort; pinned-memory failure => fall back to pageable with a warning; file read errors on mmap'd experts => request error, engine stays alive.
