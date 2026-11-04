@@ -633,3 +633,140 @@ fn the_recurrent_models_at_every_kv_format_match_the_cpu_engine() {
     let _ = std::fs::remove_file(&p35);
     let _ = std::fs::remove_file(&p4);
 }
+
+/// The expected KV halves from the CPU engine's own per-layer bytes (the rule of `SeqState4::kv_bytes`): the device
+/// layers (`mask[l]`) and the CPU layers, each present only when such a layer exists.
+fn cpu_halves(
+    layers: &[strata_engine::model::LayerState],
+    mask: &[bool],
+) -> (Option<u64>, Option<u64>) {
+    use strata_engine::model::LayerState;
+    let per = |l: &LayerState| match l {
+        LayerState::Attn(c) => c.bytes() as u64,
+        LayerState::Linear(_) => 0,
+    };
+    let (mut dev, mut host) = (0u64, 0u64);
+    for (l, &on_device) in layers.iter().zip(mask) {
+        if on_device {
+            dev += per(l);
+        } else {
+            host += per(l);
+        }
+    }
+    let n_dev = mask.iter().filter(|&&m| m).count();
+    (
+        (n_dev > 0).then_some(dev),
+        (n_dev < mask.len()).then_some(host),
+    )
+}
+
+// covers S23-R018
+/// `kv_usage` on HIP is the CPU engine's attention KV split by the device layers, at every position of a 9-token run and
+/// in all five KV formats. The qwen35moe split runs `1..=4`; the qwen4exp masks are interleaved, one attention layer on
+/// each side, both attention layers on the device, and the whole model. The qwen4exp file is sparse (ratio 4, so
+/// positions 5 and 9 separate `pos / ratio` complete blocks from a rounded-up count) and carries a PLE block. The
+/// whole-model prefill (the token-batched path) gives the same count as the one-token run.
+#[test]
+fn the_hip_recurrent_kv_bytes_by_place_are_the_cpu_cells_split_by_layer() {
+    use strata_engine::attention::KvFormat;
+    use strata_engine::model::Qwen35Moe;
+    use strata_engine::model4::Qwen4Exp;
+    if hip_or_skip().is_none() {
+        return;
+    }
+    let cfg35 = Cfg35::base(41, Kinds4::a(), GgmlType::Bf16);
+    let p35 = std::env::temp_dir().join(format!("strata-hip-kvb35-{}.gguf", std::process::id()));
+    std::fs::write(&p35, qwen35::write(&cfg35)).unwrap();
+    let set35 = GgufSet::open(&p35).unwrap();
+    let cfg4 = Cfg4 {
+        ple_layer: Some(2),
+        ple_type: GgmlType::F32,
+        index_ratio: 4,
+        index_heads: 2,
+        index_dim: 32,
+        index_top_k: 16,
+        index_tensors: true,
+        ..Cfg4::base(81, Kinds4::a(), GgmlType::Bf16)
+    };
+    let p4 = std::env::temp_dir().join(format!("strata-hip-kvb4-{}.gguf", std::process::id()));
+    std::fs::write(&p4, qwen4::write(&cfg4)).unwrap();
+    let set4 = GgufSet::open(&p4).unwrap();
+    let masks4: [[bool; 4]; 5] = [
+        [true, false, true, false],
+        [false, true, false, true],
+        [true, true, false, false],
+        [false, false, true, true],
+        [true, true, true, true],
+    ];
+    for (fmt, codes) in [
+        (KvFormat::F32, (0, 0)),
+        (KvFormat::F16, (1, 1)),
+        (KvFormat::Int8, (2, 2)),
+        (KvFormat::Q4, (3, 3)),
+        (KvFormat::K8V4, (2, 3)),
+    ] {
+        for split in 1..=cfg35.n_layer {
+            let cpu = Qwen35Moe::load(&set35).unwrap();
+            let mut st = cpu.new_state_with(fmt);
+            let hip = Hip::open().unwrap();
+            hip.set_kv_format(codes.0, codes.1);
+            let mut m = HipQwen35::load_split(hip, &set35, 16, split).unwrap();
+            let mask: Vec<bool> = (0..cfg35.n_layer).map(|l| l < split).collect();
+            for (i, &t) in SEQ.iter().enumerate() {
+                cpu.forward(&mut st, t, None).unwrap();
+                m.forward(t).unwrap();
+                let (dev, host) = cpu_halves(&st.layers, &mask);
+                let got = m.kv_usage();
+                assert_eq!(
+                    got.device, dev,
+                    "qwen35moe {fmt:?} split {split} row {i}: device"
+                );
+                assert_eq!(
+                    got.host, host,
+                    "qwen35moe {fmt:?} split {split} row {i}: host"
+                );
+            }
+        }
+        let cpu = Qwen4Exp::load(&set4).unwrap();
+        for mask in masks4 {
+            let mk = || {
+                let hip = Hip::open().unwrap();
+                hip.set_kv_format(codes.0, codes.1);
+                HipQwen4::load_split(hip, &set4, 16, &mask).unwrap()
+            };
+            let mut m = mk();
+            let mut st = cpu.new_state_with(fmt);
+            for (i, &t) in SEQ.iter().enumerate() {
+                cpu.forward(&mut st, t, None).unwrap();
+                m.forward(t).unwrap();
+                let (dev, host) = cpu_halves(&st.layers, &mask);
+                let got = m.kv_usage();
+                assert_eq!(
+                    got.device, dev,
+                    "qwen4exp {fmt:?} mask {mask:?} row {i}: device"
+                );
+                assert_eq!(
+                    got.host, host,
+                    "qwen4exp {fmt:?} mask {mask:?} row {i}: host"
+                );
+            }
+        }
+        // the whole model through the token-batched prefill: the same cells as the one-token run after 8 tokens
+        let all = [true; 4];
+        let mut d = {
+            let hip = Hip::open().unwrap();
+            hip.set_kv_format(codes.0, codes.1);
+            HipQwen4::load_split(hip, &set4, 16, &all).unwrap()
+        };
+        d.prefill(&SEQ[..8]).unwrap();
+        let mut st = cpu.new_state_with(fmt);
+        for &t in &SEQ[..8] {
+            cpu.forward(&mut st, t, None).unwrap();
+        }
+        let (dev, host) = cpu_halves(&st.layers, &all);
+        assert_eq!(d.kv_usage().device, dev, "qwen4exp {fmt:?} prefill: device");
+        assert_eq!(d.kv_usage().host, host, "qwen4exp {fmt:?} prefill: host");
+    }
+    let _ = std::fs::remove_file(&p35);
+    let _ = std::fs::remove_file(&p4);
+}
