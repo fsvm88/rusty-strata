@@ -890,6 +890,39 @@ impl<'a> HipQwen4<'a> {
         self.chunk.is_some()
     }
 
+    /// One expert swap pass between requests (ADR 0021 stage 3); see `HipQwen3Moe::expert_swap_pass`. The layers off the
+    /// device are `None` and are skipped.
+    ///
+    /// # Errors
+    /// As `HipQwen3Moe::expert_swap_pass`.
+    pub fn expert_swap_pass(
+        &mut self,
+        counts: &[u64],
+        max_swaps: usize,
+    ) -> Result<expert_place::SwapReport, HipError> {
+        let mats = self
+            .layers
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(l, layer)| {
+                layer.as_mut().map(|layer| {
+                    (
+                        l,
+                        [&mut layer.moe.gate, &mut layer.moe.up, &mut layer.moe.down],
+                    )
+                })
+            })
+            .collect();
+        expert_place::swap_pass(
+            &self.hip,
+            self.placed.as_mut(),
+            self.routes.as_ref(),
+            mats,
+            counts,
+            max_swaps,
+        )
+    }
+
     /// Number of layers on the device.
     #[must_use]
     pub fn device_layers(&self) -> usize {

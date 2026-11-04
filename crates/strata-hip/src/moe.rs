@@ -680,6 +680,31 @@ impl<'a> HipMoe<'a> {
         }
     }
 
+    /// One expert swap pass between requests (ADR 0021 stage 3); see `HipQwen3Moe::expert_swap_pass`.
+    ///
+    /// # Errors
+    /// As `HipQwen3Moe::expert_swap_pass`.
+    pub fn expert_swap_pass(
+        &mut self,
+        counts: &[u64],
+        max_swaps: usize,
+    ) -> Result<expert_place::SwapReport, HipError> {
+        let mats = self
+            .layers
+            .iter_mut()
+            .enumerate()
+            .map(|(l, layer)| (l, [&mut layer.gate, &mut layer.up, &mut layer.down]))
+            .collect();
+        expert_place::swap_pass(
+            &self.hip,
+            self.placed.as_mut(),
+            self.routes.as_ref(),
+            mats,
+            counts,
+            max_swaps,
+        )
+    }
+
     /// The number of layers on the device.
     #[must_use]
     pub fn device_layers(&self) -> usize {

@@ -51,6 +51,8 @@ pub enum HipError {
     Unsupported(String),
     /// A buffer, shape or argument does not fit.
     Invalid(String),
+    /// The call must run between requests, and a request is open ([`Hip::begin_request`], ADR 0021 D7).
+    RequestOpen(String),
 }
 
 impl fmt::Display for HipError {
@@ -63,6 +65,7 @@ impl fmt::Display for HipError {
             Self::Hip { op, code, message } => write!(f, "HIP {op} failed ({code}): {message}"),
             Self::Unsupported(what) => write!(f, "HIP backend: {what}"),
             Self::Invalid(what) => write!(f, "HIP backend: {what}"),
+            Self::RequestOpen(what) => write!(f, "HIP backend: {what} (a request is open)"),
         }
     }
 }
@@ -197,6 +200,8 @@ pub struct Hip {
     segment_allocs: std::sync::atomic::AtomicU64,
     /// Bytes of the segment allocation that failed in the current placement attempt; the replan takes it.
     segment_failure: std::sync::Mutex<Option<u64>>,
+    /// Requests open on this handle ([`Self::begin_request`]); a swap pass is refused while any is (ADR 0021 D7).
+    requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 thread_local! {
@@ -293,6 +298,7 @@ impl Hip {
             segment_fault_persistent: std::sync::atomic::AtomicBool::new(false),
             segment_allocs: std::sync::atomic::AtomicU64::new(0),
             segment_failure: std::sync::Mutex::new(None),
+            requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             info: DeviceInfo {
                 name,
                 total_bytes: total,
@@ -667,6 +673,82 @@ impl Hip {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         over.or_else(expert_place::host_mem_available)
+    }
+
+    /// Opens a request on this handle (ADR 0021 D7). While the returned guard lives, an expert swap pass
+    /// ([`crate::qwen3moe::HipQwen3Moe::expert_swap_pass`] and its siblings) is refused with
+    /// [`HipError::RequestOpen`]. The engine has no request notion of its own: a server holds one around each
+    /// generation (ADR 0021 stage 4). The guard owns its counter, so it does not borrow the model.
+    #[must_use = "the request is open only while the guard lives"]
+    pub fn begin_request(&self) -> RequestScope {
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        RequestScope {
+            open: std::sync::Arc::clone(&self.requests),
+        }
+    }
+
+    /// Whether a request is open on this handle ([`Self::begin_request`]).
+    pub(crate) fn in_request(&self) -> bool {
+        self.requests.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    /// Test support (ADR 0021 stage 3): reads `len` bytes at `addr` back to the host, from video or pinned host memory.
+    /// The expert tables' device contents are read this way.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the copy fails.
+    #[doc(hidden)]
+    pub fn read_address(&self, addr: usize, len: usize) -> Result<Vec<u8>, HipError> {
+        let view = Buffer::borrowed(addr as *mut std::os::raw::c_void, len, false);
+        self.download(&view, len)
+    }
+
+    /// Test support (ADR 0021 stage 3): writes `data` at `addr`, in video or pinned host memory (the poisoned slots of
+    /// the swap tests).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the copy fails.
+    #[doc(hidden)]
+    pub fn write_address(&self, addr: usize, data: &[u8]) -> Result<(), HipError> {
+        let view = Buffer::borrowed(addr as *mut std::os::raw::c_void, data.len(), false);
+        self.upload(&view, data)
+    }
+
+    /// Publishes a swap pass (ADR 0021 stage 3): the resident set (each cold expert replaced by its hot one), the
+    /// offloaded bytes, and the tables of the matrices the pass touched, so the placement report follows the placement.
+    pub(crate) fn expert_placement_swapped(
+        &self,
+        swaps: &[(usize, usize, usize)],
+        offloaded: u64,
+        tables: Vec<expert_place::MatTable>,
+    ) {
+        self.offloaded
+            .store(offloaded, std::sync::atomic::Ordering::Relaxed);
+        let mut r = self
+            .placement_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &(layer, hot, cold) in swaps {
+            if let Some(p) = r
+                .resident
+                .iter_mut()
+                .find(|p| **p == (layer as u16, cold as u16))
+            {
+                *p = (layer as u16, hot as u16);
+            }
+        }
+        r.offloaded_bytes = offloaded;
+        for t in tables {
+            if let Some(m) = r
+                .mats
+                .iter_mut()
+                .find(|m| m.layer == t.layer && m.matrix == t.matrix)
+            {
+                m.table = t.table;
+                m.table_on_host = t.on_host;
+            }
+        }
     }
 
     /// Starts one placement attempt: forgets the previous attempt's published matrices and any failure record. A
@@ -2545,6 +2627,19 @@ impl Drop for Buffer {
                 ffi::strata_hip_free(self.ptr)
             }
         };
+    }
+}
+
+/// An open request on a [`Hip`] handle (ADR 0021 D7): expert swap passes are refused while it lives. Dropping it closes
+/// the request. See [`Hip::begin_request`].
+#[derive(Debug)]
+pub struct RequestScope {
+    open: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for RequestScope {
+    fn drop(&mut self) {
+        self.open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

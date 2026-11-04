@@ -313,6 +313,7 @@ impl Mat {
             home: homes.address(),
             table: addrs.clone(),
             table_on_host: on_host.clone(),
+            table_dev: dev.address(),
             segments: seg_slots,
             segment_bytes: segs.iter().map(Buffer::bytes).collect(),
         });
@@ -484,6 +485,83 @@ impl Mat {
     /// Whether the matrix sits in pinned host memory (expert offload), and the bytes of one expert's copy (S23-R018).
     pub(crate) fn placement(&self) -> (bool, u64) {
         (self.buf.is_host(), self.per_expert as u64)
+    }
+
+    /// The table's host map (ADR 0021 stage 3): each expert's address, and whether it is its pinned home. `None` for a
+    /// matrix without a table.
+    pub(crate) fn table_entries(&self) -> Option<(Vec<usize>, Vec<bool>)> {
+        let t = self.table.as_ref()?;
+        Some(t.host.iter().copied().unzip())
+    }
+
+    /// Copies the home bytes of expert `hot` (outside, read from the pinned home) into the slot of expert `cold` (inside),
+    /// host-to-device on the stream, and updates the host map: `hot` now points at the slot, `cold` at its home (ADR 0021
+    /// stage 3, D6). The device table is not touched here: [`Self::upload_table`] publishes it.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `hot` is resident, `cold` is not, an index is out of range, the matrix has no table,
+    /// or its home is not pinned host memory; [`HipError::Hip`] when the copy fails.
+    pub(crate) fn swap_into_slot(
+        &mut self,
+        hip: &Hip,
+        hot: usize,
+        cold: usize,
+    ) -> Result<(), HipError> {
+        if !self.buf.is_host() {
+            return Err(HipError::Invalid(
+                "a placed matrix's home is not pinned host memory".into(),
+            ));
+        }
+        let per = self.per_expert;
+        let home = self.buf.address();
+        let t = self
+            .table
+            .as_mut()
+            .ok_or_else(|| HipError::Invalid("a placed matrix has no expert table".into()))?;
+        let (slot, cold_home) = match t.host.get(cold) {
+            Some(&(slot, on_host)) => (slot, on_host),
+            None => {
+                return Err(HipError::Invalid(format!(
+                    "expert {cold} outside its table"
+                )));
+            }
+        };
+        if cold_home {
+            return Err(HipError::Invalid(format!("expert {cold} is not resident")));
+        }
+        match t.host.get(hot) {
+            Some(&(_, true)) => {}
+            Some(_) => return Err(HipError::Invalid(format!("expert {hot} is resident"))),
+            None => {
+                return Err(HipError::Invalid(format!("expert {hot} outside its table")));
+            }
+        }
+        // SAFETY: `home` is the pinned host allocation of the whole tensor, `hot < n_expert` (the table lookup above) and
+        // each expert is `per` bytes, so the range is inside it. Only read here: homes are never written after load, and
+        // the copy below reads them on the stream.
+        let src = unsafe { std::slice::from_raw_parts((home + hot * per) as *const u8, per) };
+        let dst = Buffer::borrowed(slot as *mut std::os::raw::c_void, per, false);
+        hip.upload_at(&dst, 0, src)?;
+        t.host[hot] = (slot, false);
+        t.host[cold] = (home + cold * per, true);
+        Ok(())
+    }
+
+    /// Uploads the host map to the device table the kernels read (ADR 0021 stage 3), on the stream after the copies.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the matrix has no table; [`HipError::Hip`] when the upload fails.
+    pub(crate) fn upload_table(&self, hip: &Hip) -> Result<(), HipError> {
+        let t = self
+            .table
+            .as_ref()
+            .ok_or_else(|| HipError::Invalid("a placed matrix has no expert table".into()))?;
+        let bytes: Vec<u8> = t
+            .host
+            .iter()
+            .flat_map(|&(addr, _)| (addr as u64).to_le_bytes())
+            .collect();
+        hip.upload(&t.dev, &bytes)
     }
 
     /// Whether this expert matrix has an expert-bucketed kernel (Q4_K, Q5_K, Q6_K).
@@ -1181,6 +1259,36 @@ impl<'a> HipQwen3Moe<'a> {
             && s.e.is_multiple_of(256)
             && s.ff.is_multiple_of(256)
             && s.experts <= 256
+    }
+
+    /// One expert swap pass, run between requests (ADR 0021 stage 3, D6, D7): plans the swaps for `counts` (the route
+    /// counts, layer-major, as [`Self::take_route_counts`] returns them) with at most `max_swaps` per layer, and applies
+    /// them to the device placement. The output does not change (D8); the sequence state is untouched.
+    ///
+    /// # Errors
+    /// [`HipError::RequestOpen`] while a request is open on the handle ([`Hip::begin_request`]); [`HipError::Invalid`]
+    /// when the model was not placed per expert or the counts do not fit; see `expert_place::swap_pass` for the rest.
+    pub fn expert_swap_pass(
+        &mut self,
+        counts: &[u64],
+        max_swaps: usize,
+    ) -> Result<expert_place::SwapReport, HipError> {
+        let mats = self
+            .layers
+            .iter_mut()
+            .enumerate()
+            .map(|(l, layer)| (l, [&mut layer.gate, &mut layer.up, &mut layer.down]))
+            .collect();
+        let report = expert_place::swap_pass(
+            &self.hip,
+            self.placed.as_mut(),
+            self.routes.as_ref(),
+            mats,
+            counts,
+            max_swaps,
+        )?;
+        self.offloaded = report.offloaded;
+        Ok(report)
     }
 
     /// The number of layers on the device.

@@ -21,6 +21,7 @@ use std::sync::Mutex;
 use strata_engine::expert_plan::{self, Profile};
 use strata_gguf::GgufSet;
 
+use crate::qwen3moe::Mat;
 use crate::{ExpertStats, Hip, HipError, RouteCounts};
 
 /// The segment size of the per-expert placement by default (S08-R016, ADR 0021 Q9).
@@ -237,6 +238,8 @@ pub struct MatPlacement {
     pub table: Vec<usize>,
     /// Whether each table entry is pinned host memory (a home row) rather than a device slot.
     pub table_on_host: Vec<bool>,
+    /// The address of the device table the kernels read (8 bytes per expert), for the readback tests (ADR 0021 stage 3).
+    pub table_dev: usize,
     /// The slots of each device segment, in order.
     pub segments: Vec<usize>,
     /// The bytes allocated for each device segment.
@@ -417,8 +420,10 @@ pub struct Account {
 struct Pending {
     /// The counts not yet handed to the profile fold (`take_route_counts`).
     counts: Vec<u64>,
-    /// The counts since the last stats read (`take_stats`).
+    /// The counts since the last stats read (`take_stats`), classified by the placement at the next read.
     since_stats: Vec<u64>,
+    /// The stats of the uses banked at a placement change ([`Account::settle`]), classified by the old placement.
+    carried: ExpertStats,
 }
 
 impl Account {
@@ -445,6 +450,7 @@ impl Account {
             pending: Mutex::new(Pending {
                 counts: vec![0; n_layer * n],
                 since_stats: vec![0; n_layer * n],
+                carried: ExpertStats::default(),
             }),
         }
     }
@@ -473,7 +479,8 @@ impl Account {
     }
 
     /// The hits and misses of the routed uses since the last call (D9): a use of a resident expert is a hit, a use of
-    /// any other expert is a miss that reads its stored bytes over the bus. `None` when the counters are off.
+    /// any other expert is a miss that reads its stored bytes over the bus. `None` when the counters are off. A use
+    /// banked at a placement change keeps the placement it was made under ([`Self::settle`]).
     ///
     /// # Errors
     /// [`HipError`] when the counter readback fails.
@@ -485,17 +492,45 @@ impl Account {
         if !self.drain(hip, routes)? {
             return Ok(None);
         }
-        let counts = {
+        let mut p = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.bank(&mut p);
+        Ok(Some(std::mem::take(&mut p.carried)))
+    }
+
+    /// Banks the uses counted so far under the current placement (ADR 0021 D9), before a swap changes it. Without this,
+    /// the next [`Self::take_stats`] would classify them under the new resident set. Nothing changes without counters.
+    ///
+    /// # Errors
+    /// [`HipError`] when the counter readback fails.
+    pub(crate) fn settle(&self, hip: &Hip, routes: Option<&RouteCounts>) -> Result<(), HipError> {
+        if self.drain(hip, routes)? {
             let mut p = self
                 .pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut p.since_stats)
-        };
+            self.bank(&mut p);
+        }
+        Ok(())
+    }
+
+    /// Moves the counts since the last read into `carried`, classified by the current resident set, and zeroes them.
+    fn bank(&self, p: &mut Pending) {
+        let len = p.since_stats.len();
+        let since = std::mem::replace(&mut p.since_stats, vec![0; len]);
+        let s = self.stats_of(&since);
+        p.carried.hits += s.hits;
+        p.carried.misses += s.misses;
+        p.carried.read_bytes += s.read_bytes;
+    }
+
+    /// The hits, misses and stored bytes read for `counts` (layer-major) under the current resident set.
+    fn stats_of(&self, counts: &[u64]) -> ExpertStats {
         let n = self.n_expert;
-        let n_layer = self.host_bytes.len();
         let mut stats = ExpertStats::default();
-        for (i, &c) in counts.iter().enumerate().take(n_layer * n) {
+        for (i, &c) in counts.iter().enumerate() {
             if c == 0 {
                 continue;
             }
@@ -506,13 +541,36 @@ impl Account {
                 stats.read_bytes += c * self.host_bytes[i / n];
             }
         }
-        // the accumulator restarts at zero for the next read
-        let mut p = self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        p.since_stats = vec![0; n_layer * n];
-        Ok(Some(stats))
+        stats
+    }
+
+    /// The residency of every (layer, expert), layer-major: `true` for a device slot. Non-device layers are all `false`.
+    pub(crate) fn resident_mask(&self) -> &[bool] {
+        &self.resident
+    }
+
+    /// Experts per layer.
+    pub(crate) fn n_expert(&self) -> usize {
+        self.n_expert
+    }
+
+    /// Stored bytes of the non-resident experts of the device layers: the bucket gate and the offload's byte count (D8).
+    /// Recomputed from the residency, so it is the value a fresh load of the same placement would report.
+    pub(crate) fn offloaded_bytes(&self) -> u64 {
+        let n = self.n_expert;
+        self.resident
+            .iter()
+            .enumerate()
+            .filter(|&(_, &r)| !r)
+            .map(|(i, _)| self.host_bytes[i / n])
+            .sum()
+    }
+
+    /// Records one swap of a pass (ADR 0021 D6): `hot` is resident in `layer` from now on, `cold` is not.
+    pub(crate) fn swap(&mut self, layer: usize, hot: usize, cold: usize) {
+        let n = self.n_expert;
+        self.resident[layer * n + cold] = false;
+        self.resident[layer * n + hot] = true;
     }
 
     /// The route counts (layer-major, `layers * n_expert`) not yet handed out, then zeroed; `None` when counting is off.
@@ -534,6 +592,136 @@ impl Account {
         let n = p.counts.len();
         Ok(Some(std::mem::replace(&mut p.counts, vec![0; n])))
     }
+}
+
+/// The result of one swap pass (ADR 0021 stage 3).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SwapReport {
+    /// The swaps made, `(layer, hot, cold)`, in order (see [`strata_engine::expert_plan::plan_swaps`]).
+    pub swaps: Vec<(usize, usize, usize)>,
+    /// Stored bytes of the non-resident experts after the pass. A one-for-one swap within a layer keeps this constant,
+    /// so it equals the value before the pass; it is recomputed anyway.
+    pub offloaded: u64,
+}
+
+/// One matrix's table after a swap pass, for the placement report.
+pub(crate) struct MatTable {
+    pub(crate) layer: usize,
+    pub(crate) matrix: usize,
+    pub(crate) table: Vec<usize>,
+    pub(crate) on_host: Vec<bool>,
+}
+
+/// One swap pass between requests (ADR 0021 D6, D7; stage 3).
+///
+/// The planner's swaps for `counts` are applied in order. Each swap copies the hot expert's bytes from its pinned home
+/// into the cold expert's slot, for each of the layer's gate, up and down matrices (host-to-device, on the engine's one
+/// stream), and updates the host map: hot now points at the slot, cold at its home. A later swap of the same pass can
+/// evict an expert that an earlier one brought in; the in-order host map handles that. Then every touched table is
+/// uploaded, the stream is synchronised, and the residency, the bytes and the report are updated. The sequence state
+/// is untouched (D7), and the output does not depend on the placement (D8).
+///
+/// `mats` gives each device layer's `[gate, up, down]` by global layer. `counts` is layer-major route counts
+/// (`layers * n_expert`). Counts made before the pass are banked under the old placement first (D9).
+///
+/// A failed copy after the first one leaves the slots and the tables out of step: the model must then be reloaded. That
+/// is not handled here (stage 3 has no recovery for it).
+///
+/// # Errors
+/// [`HipError::RequestOpen`] while a request is open; [`HipError::Invalid`] for a model not placed per expert, counts of
+/// the wrong length, a planned layer without matrices, or a matrix without a table. These are checked before any copy.
+pub(crate) fn swap_pass(
+    hip: &Hip,
+    placed: Option<&mut Account>,
+    routes: Option<&RouteCounts>,
+    mats: Vec<(usize, [&mut Mat; 3])>,
+    counts: &[u64],
+    max_swaps: usize,
+) -> Result<SwapReport, HipError> {
+    if hip.in_request() {
+        return Err(HipError::RequestOpen(
+            "an expert swap pass runs between requests (ADR 0021 D7)".into(),
+        ));
+    }
+    let Some(placed) = placed else {
+        return Err(HipError::Invalid(
+            "the model is not placed per expert (device.expert_profile): there is nothing to swap"
+                .into(),
+        ));
+    };
+    let n = placed.n_expert();
+    let pairs = placed.resident_mask().len();
+    if n == 0 || counts.len() != pairs {
+        return Err(HipError::Invalid(format!(
+            "{} route counts for {pairs} (layer, expert) pairs",
+            counts.len()
+        )));
+    }
+    let mut by_layer: Vec<Option<[&mut Mat; 3]>> = (0..pairs / n).map(|_| None).collect();
+    for (layer, ms) in mats {
+        if let Some(slot) = by_layer.get_mut(layer) {
+            *slot = Some(ms);
+        }
+    }
+    let swaps = expert_plan::plan_swaps(counts, placed.resident_mask(), n, max_swaps);
+    if swaps.is_empty() {
+        return Ok(SwapReport {
+            swaps,
+            offloaded: placed.offloaded_bytes(),
+        });
+    }
+    // every check before the first copy: a refusal here changes nothing
+    for &(layer, _, _) in &swaps {
+        let ms = by_layer
+            .get(layer)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| {
+                HipError::Invalid(format!("layer {layer} has no matrices in the pass"))
+            })?;
+        for m in ms {
+            if m.table_entries().is_none() {
+                return Err(HipError::Invalid(format!(
+                    "layer {layer} has a matrix without an expert table"
+                )));
+            }
+        }
+    }
+    // D9: the uses counted so far keep the placement they were made under
+    placed.settle(hip, routes)?;
+    let mut touched: Vec<(usize, usize)> = Vec::new();
+    for &(layer, hot, cold) in &swaps {
+        let ms = by_layer[layer].as_mut().expect("checked above");
+        for (matrix, m) in ms.iter_mut().enumerate() {
+            m.swap_into_slot(hip, hot, cold)?;
+            if !touched.contains(&(layer, matrix)) {
+                touched.push((layer, matrix));
+            }
+        }
+    }
+    for &(layer, matrix) in &touched {
+        by_layer[layer].as_ref().expect("touched")[matrix].upload_table(hip)?;
+    }
+    hip.sync()?;
+    for &(layer, hot, cold) in &swaps {
+        placed.swap(layer, hot, cold);
+    }
+    let offloaded = placed.offloaded_bytes();
+    let tables = touched
+        .iter()
+        .map(|&(layer, matrix)| {
+            let (table, on_host) = by_layer[layer].as_ref().expect("touched")[matrix]
+                .table_entries()
+                .expect("checked above");
+            MatTable {
+                layer,
+                matrix,
+                table,
+                on_host,
+            }
+        })
+        .collect();
+    hip.expert_placement_swapped(&swaps, offloaded, tables);
+    Ok(SwapReport { swaps, offloaded })
 }
 
 #[cfg(test)]
