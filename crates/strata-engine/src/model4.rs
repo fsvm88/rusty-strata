@@ -1454,4 +1454,19 @@ impl SeqState4 {
             + self.ple_hist.len() * 4
             + self.prev.len() * 8
     }
+
+    /// Heap bytes of the attention KV the sequence holds (keys, values and indexer keys of its attention layers, the
+    /// cells written so far), by the same rule as `SeqState::kv_bytes` (S23-R018 `kv_bytes`). The delta-net state, the
+    /// PLE history and the n-gram ring are not counted. A layer the sequence does not hold (a device layer's empty
+    /// placeholder in a split tail) counts 0.
+    #[must_use]
+    pub fn kv_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|l| match l {
+                LayerState::Attn(k) => k.bytes(),
+                LayerState::Linear(_) => 0,
+            })
+            .sum()
+    }
 }
