@@ -372,3 +372,48 @@ fn the_tier_keys_without_their_prerequisites_are_refused_at_open() {
     }
     assert!(!prof.exists(), "a refusal writes nothing");
 }
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// The tier's cost on the synthetic file: medians of repeated requests, tier off against on (not a claim about a real
+/// model). Run by hand: `cargo test -p strata-server --features hip --test hip_expert_tier -- --ignored --nocapture`.
+/// The repeats share a prompt, so the prefix is reused after the first run in both engines alike.
+#[test]
+#[ignore = "timing measurement, run by hand"]
+fn measure_the_tier_cost_on_the_synthetic_file() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), 91);
+    let off = offloaded(&path, HipTier::default());
+    let on = offloaded(&path, counting(&dir.path().join("measure.strp")));
+    let long = request(vec![5, 17, 3, 90], 40);
+    let short = request(vec![5, 17, 3, 90], 1);
+    let _ = gen_stats(&off, &long);
+    let _ = gen_stats(&on, &long);
+    for (name, engine) in [("off", &off), ("on", &on)] {
+        let mut per_token = Vec::new();
+        for _ in 0..7 {
+            let t = std::time::Instant::now();
+            let (out, _) = gen_stats(engine, &long);
+            per_token.push(t.elapsed().as_secs_f64() * 1e3 / out.len().max(1) as f64);
+        }
+        let mut per_request = Vec::new();
+        for _ in 0..25 {
+            let t = std::time::Instant::now();
+            let _ = gen_stats(engine, &short);
+            per_request.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        println!(
+            "tier {name}: decode {:.3} ms/token (median of 7 runs of 64 tokens); \
+             one-token request {:.3} ms (median of 25)",
+            median(per_token),
+            median(per_request)
+        );
+    }
+}
