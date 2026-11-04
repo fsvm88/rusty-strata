@@ -143,11 +143,10 @@ fn bench_url_sends_the_key_and_a_wrong_key_is_one_plain_error() {
 // covers S14-R026
 #[test]
 fn an_unreachable_server_is_one_sentence_and_exit_1() {
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let url = format!("http://127.0.0.1:{port}");
+    // Port 1 is privileged: the sibling tests' servers (ephemeral ports, unprivileged) cannot take it, so the connect is
+    // refused deterministically. (Binding port 0 and dropping the listener raced with them: the freed port could be
+    // reused by another test's server, which answered 401.)
+    let url = "http://127.0.0.1:1".to_string();
     let o = bench(&["--url", &url, "--reps", "1", "--output", "json"]);
     assert_eq!(o.status.code(), Some(1));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
