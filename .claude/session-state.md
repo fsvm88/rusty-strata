@@ -860,3 +860,8 @@ Status values: todo / in progress / done / blocked (needs a user decision).
 - Found: a second request on a staged expert-cache engine was wrong before the fix (pre-existing).
 - Open: no real-file run of the tier; no measured pass cost; default swaps 8 unmeasured; no periodic profile save
   (`expert_profile_save_every`); HIP refuses the keys (no swap path).
+## S23-R018 recurrent kv_bytes (branch worktree-agent-a40afc5c74d971d08)
+- Commits: 59c5701 (`SeqState4::kv_bytes`, the CPU rule), 6b12e99 (CPU server reports it for qwen4exp), 8a6015b + b11901f
+  (wgpu qwen4exp/qwen35moe device + host halves, tests), cd0c798 + c07ab80 (HIP, tests in five KV formats).
+- Tested (synthetic only): wgpu `hybrid4`/`hybrid35` (every K and position; loss case), HIP `recurrent_seq_hip`. Mutations: 4 wgpu qwen4exp, 2 wgpu qwen35moe, 5 HIP, all caught and restored (`git checkout` + clean diff).
+- Docs: S23 R018 row, ADR 0020 decision 5 (and decision 4 reworded), README not-wired line. No real-file run. wgpu recurrent device KV is f32 whatever `--kv` is (differs from the CPU under packed `--kv`).

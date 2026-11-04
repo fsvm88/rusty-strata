@@ -107,8 +107,8 @@ argument, and no API key in a log line, a span field, a record or a metric label
   `keep` 0 and 2, the full-queue drop count, a bad path, a panic recorded as `error`). `scripts/ci.sh` exit 0.
 - **Not wired** (S23-R018, as of the addendum below): `expert_cache_*` on the CPU engine (HIP is wired, see the
   addendum); the `embed|layers_device|layers_cpu|head` split on the CPU engine (not timed inside, by design);
-  `device_lost_total` on HIP; `oom_retries_total` on the CPU and HIP engines (no retry exists there); `kv_bytes` on
-  `qwen4exp` and on the recurrent device engines (the dense device engines report it addendum);
+  `device_lost_total` on HIP; `oom_retries_total` on the CPU and HIP engines (no retry exists there); `kv_bytes` (every
+  device engine and the CPU engine report it addenda, decision 5 for the recurrent ones);
   `prompt_cache_reused_tokens_total{kind=checkpoint}` on the device engines (they report one count).
 
 ### Addendum (the remaining R018 items)
@@ -139,8 +139,8 @@ keeps the reference engine untimed inside; the server would have to replace the 
 to the reference path made for metrics; the user can override this). **Measurement:** none open on HIP (the expert
 counts and the `qwen4exp` split are wired, see the HIP bullet above).
 **Not built:** `device_lost_total` on HIP (no replay path there); `oom_retries_total` on the CPU and HIP engines (no
-retry exists there). **Unmeasured:** `kv_bytes` on `qwen4exp` (its state does not split the KV out; see above) and on the
-recurrent device engines (see the addendum).
+retry exists there). **Unmeasured:** the recurrent device engines' `kv_bytes` (closed addenda, decision
+5; `qwen4exp` on the CPU was closed, its state does split the attention layers out).
 - **HIP expert counters and the HIP `qwen4exp` phase split.** Synthetic evidence only; no real-file HIP run
   of either. (a) *Expert counters.* Under an expert budget (`--expert-cache-mib`), each device layer's routed uses are
   counted from the placement fixed at load and the router's `used` distinct experts per row: a use is a **hit** when the
@@ -209,8 +209,30 @@ Decisions, with the reason for each:
    CPU layer exists. The brief said "host where a residency window exists"; a CPU layer holds host KV in the same sense
    the CPU engine counts it, so it is included. A device engine with every layer on the device and no window emits no
    host series. The value is `None` (not zero) there, because nothing is held on the host, as on the other engines.
-4. **Limits.** The recurrent device engines (`qwen4exp`, `qwen35moe`) report neither place: their attention caches are not
-   counted yet. On HIP, a windowed ring is f32 whatever `--kv` is set, so its device bytes are f32 bytes. The wgpu device
-   value is absent after a device loss (the replay holds the state on the CPU). Every number here comes from the
-   synthetic fixtures (qwen3moe, qwen35moe, qwen4exp); no real-file run was made for these series.
+4. **Limits.** On HIP, a windowed ring is f32 whatever `--kv` is set, so its device bytes are f32 bytes. The wgpu device
+   value is absent after a device loss (the replay holds the state on the CPU). The recurrent engines had no count here;
+   decision 5 adds it. Every number here comes from the synthetic fixtures (qwen3moe, qwen35moe, qwen4exp); no real-file
+   run was made for these series.
+5. **The recurrent device engines (`qwen4exp`, `qwen35moe`) report both places, over their attention layers only**
+   (the recurrent pass). The rule is the CPU's (`SeqState4::kv_bytes`, which is new, and `SeqState::kv_bytes`):
+   keys, values and, on a sparse `qwen4exp` layer, the indexer keys of the cells written, and nothing else. The delta-net
+   state, the conv state, the PLE history and the n-gram ring are not counted. The device half is the device attention
+   layers (wgpu: `Layer4::kv_written` and `Layer35::kv_written`, f32; HIP: `HipQwen4::kv_usage` and `HipQwen35::kv_usage`,
+   the stored format as the dense families count it, the indexer f32). The host half is the CPU layers' attention KV, and
+   it is present when a CPU layer exists (`K < N` on wgpu, a split below the layer count on HIP), not when the tail
+   exists: the recurrent tail always exists, holding empty placeholders for the device layers, so the dense rule ("host
+   when a tail exists") would report `Some(0)` at `K = N`. A device with only delta-net layers reports `Some(0)`
+   (measured zero), a device with no layers reports `None`. The CPU server now reports `kv_bytes` for `qwen4exp` too: its
+   arm returned `None` on the premise that the state does not split the KV out, which is not so (the layers are
+   `LayerState::Attn`). **Known difference:** the wgpu recurrent device KV is f32 whatever `--kv` is, so under a packed
+   `--kv` the device and CPU numbers differ; the HIP recurrent KV uses the stored format, so they agree there. Invalidated
+   if a recurrent device engine gains a window (the host half then needs the window history, as the dense engines count
+   it), or if the wgpu recurrent device KV gains a packed format (its bytes then follow the stored format). Evidence:
+   synthetic only. wgpu (RADV): `hybrid4.rs` and `hybrid35.rs`, `the_kv_bytes_by_place_are_the_cpu_attention_cells_split_by_layer`
+   (every K, every position of a 12-token run; qwen4exp with PLE and a sparse ratio-4 fixture) and
+   `kv_bytes_after_a_device_loss_are_the_cpu_total_on_the_host`; HIP (RX 9070 XT): `recurrent_seq_hip.rs`,
+   `the_hip_recurrent_kv_bytes_by_place_are_the_cpu_cells_split_by_layer` (five KV formats, qwen35moe splits 1..4,
+   four qwen4exp masks, the whole-model prefill). Mutation-checked: the index term, ceil for the pooled blocks, delta
+   layers counted, host at `K = N`, a device half at no device, f32 bytes for a packed format, and host at all-device
+   (each caught by the test named above). No real-file run.
 
