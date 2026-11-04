@@ -2069,6 +2069,31 @@ impl<'a> HybridEngine<'a> {
         })
     }
 
+    /// The routing counts per device layer since the engine was built (S08-R013): `[layer][expert]`, empty without an
+    /// expert cache (`expert_counts` is only kept for a staged engine with a residency).
+    #[must_use]
+    pub fn expert_counts(&self) -> Vec<Vec<u64>> {
+        self.expert_counts.clone()
+    }
+
+    /// Adds routing counts carried from an earlier build of the same model (the server's unload and reload keep one
+    /// learned tier). Ignored unless the shape matches this engine's counts.
+    pub fn seed_expert_counts(&mut self, counts: &[Vec<u64>]) {
+        let same = counts.len() == self.expert_counts.len()
+            && counts
+                .iter()
+                .zip(&self.expert_counts)
+                .all(|(a, b)| a.len() == b.len());
+        if !same {
+            return;
+        }
+        for (mine, carried) in self.expert_counts.iter_mut().zip(counts) {
+            for (m, c) in mine.iter_mut().zip(carried) {
+                *m += c;
+            }
+        }
+    }
+
     /// Saves the routing counts as a `strata_engine::expert_plan::Profile` file (`expert_profile_save`, S08-R013).
     ///
     /// # Errors
@@ -2103,7 +2128,15 @@ impl<'a> HybridEngine<'a> {
         tables: Vec<ExpertResidency>,
     ) -> Result<(), EngineError> {
         let history = std::mem::take(&mut self.history);
-        let stacks = build_staged_device(gpu, spec, self.kv_capacity, self.k, Some(tables), None)?;
+        // a failed build leaves the old device and its sequence in place: the history goes back with them
+        let stacks =
+            match build_staged_device(gpu, spec, self.kv_capacity, self.k, Some(tables), None) {
+                Ok(stacks) => stacks,
+                Err(e) => {
+                    self.history = history;
+                    return Err(e);
+                }
+            };
         self.device = Some(DeviceStacks::Staged(stacks));
         self.pos = 0;
         if let Some(t) = &mut self.tail {
