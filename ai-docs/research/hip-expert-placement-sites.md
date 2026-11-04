@@ -61,6 +61,7 @@ The host either knows the expert (per-token path) or passes the device's id arra
 | `model35.rs:961-978` (per-token) | host ids downloaded at `:961` | `matvec(Some(expert))` at `:974-978` |
 | `model35.rs:1497-1503` (chunk) | device ids | `matvec_rows(route)` |
 | `model4.rs:1407-1440` `moe4` (per token) | host ids downloaded at `:1423` | `matvec(Some(expert))` at `:1436-1440` |
+| `model4.rs:2157-2193` (chunk, whole model on the device) | device ids | `matvec_rows(route)` at `:2179-2183` (added, see the correction above) |
 
 Shared experts are excluded by construction: they are loaded with `Mat::load` (not `load_expert`), so `eids` is null and the
 kernel uses the base pointer: `moe.rs:490-492`, `model35.rs:494-496`, `model4.rs:644-646` *(qwen3moe has none)*. They are
@@ -70,10 +71,13 @@ also always resident (no `claim_expert_bytes`).
 - `qwen3moe`, `moe` (`qwen2moe`, `mixtral`) and `qwen35moe`: `forward` calls `step_rows(&[token])` whenever a chunk
   is built (`qwen3moe.rs:852-857`, `moe.rs:665-670`, `model35.rs:659-664`). That is the device-routed `RowSel` path with
   one row. No host readback of ids. The bucketed kernels are not used at one row (`bucket_ok` needs `n >= 2`).
-- `qwen4exp`: `forward` calls `step_rows` only when `chunk_ok(1)` (`model4.rs:929-934`). Its MoE is `moe4` in both the
-  per-token and the chunk path (`model4.rs:1334`, `:1407`), and `moe4` downloads ids to the host (`:1423`). So its routed
-  matvecs are host-indexed `Mat::matvec(Some(e))` calls, not `RowSel`. The chunk path for `qwen4exp` has no routed
-  `matvec_rows` call (no hit for a route argument in `model4.rs`).
+- `qwen4exp`: `forward` calls `step_rows` only when `chunk_ok(1)` (`model4.rs:929-934`); otherwise it runs `step`, whose
+  MoE is `moe4` (`model4.rs:1334`, `:1407`). `moe4` downloads ids to the host (`:1423`), so its routed matvecs are
+  host-indexed `Mat::matvec(Some(e))` calls, not `RowSel`. **Correction (ADR 0021 stage 1):** the chunk path
+  does use `RowSel`. Its MoE (`model4.rs:2157-2193`, the device-routed block of the token-batched chunk) calls
+  `moe.gate/up/down.matvec_rows(hip, route, ...)` with `route = Some((&c.ids, slot, s.used))` (`:2177-2183`), so the
+  whole-model device prefill of `qwen4exp` reads routed experts through `sel_weights`, and the table covers it. The
+  earlier statement ("no routed `matvec_rows` call") was wrong; the grep that missed it used the wrong argument name.
 
 ## 4. Where the bytes come from (non-resident experts today)
 

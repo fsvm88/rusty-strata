@@ -886,3 +886,9 @@ Status values: todo / in progress / done / blocked (needs a user decision).
 - Added: ADR 0021 (proposed; device pointer table per layer and matrix, all-pinned host homes as the default pending Q1, pool stride padded to 256 B, request-boundary swap, staged plan 0-5) and ai-docs/research/hip-expert-placement-sites.md (every routed read site, file:line, verified in source; not run). README index row added.
 - Open for the user: Q1 host RAM policy, Q2 no-profile default, Q3 keys, Q4 in-place resize, Q5 shared plan_swaps, Q6 real profile run, Q7 cost threshold, Q8 stage order.
 - No profile is read at load on either backend today; stage 2 adds `device.expert_profile`.
+## ADR 0021 stage 1 (branch worktree-agent-aa84ee65a8ccca40f)
+- Commits: 4a7a5ce (baseline timing test), d68384d (kernels, FFI, Mat table, test switch, tests), b9fb929 (RowSel::with_table keeps the stride), then the docs commit.
+- Built: `eptrs` in RowSel and the bucketed kernels; host map in `Mat::matvec`; test-only `Hip::set_expert_table_layout` (Identity/Permuted/Mixed), `expert_tables_built()`. Default path unchanged (no table).
+- Tested (synthetic, RX 9070 XT): `expert_table_hip.rs` 6 active tests (17 exact kinds; 5 archs x full/partial split x offload; permuted; mixed; qwen3moe bucketed prefill; no table by default). Ten mutants caught and restored (M8 compile-time, M8c hipcc); the tiled-guard mutant is equivalent here.
+- Cost: default decode +0.1% (10 alternating pairs, synthetic 8-layer qwen3moe, card idle; under 1%, so no template specialisation). Real file not measured.
+- Open: stages 2-5; real-file run; offloaded-decode cost; resource-usage diff; appendix corrected (qwen4exp chunk path does use RowSel).
