@@ -2593,6 +2593,7 @@ dependencies = [
  "strata-gpu",
  "strata-template",
  "strata-tok",
+ "tracing",
 ]
 
 [[package]]
