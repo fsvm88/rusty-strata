@@ -66,29 +66,59 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
 /// A cache of `cells` cells filled by one batched append of random keys and values in the current KV format.
 fn filled_cache(hip: &Hip, rng: &mut Rng, cells: usize, nkv: usize, hd: usize) -> (Buffer, Buffer) {
     let kw = nkv * hd;
-    let kb = hip.buffer(&f32_bytes(&rng.floats(cells * kw))).expect("k rows");
-    let vb = hip.buffer(&f32_bytes(&rng.floats(cells * kw))).expect("v rows");
-    let kc = hip.kv_cache_buffer(cells, nkv, hd, KvSide::Keys).expect("k cache");
-    let vc = hip.kv_cache_buffer(cells, nkv, hd, KvSide::Values).expect("v cache");
-    hip.kv_append_rows(&kb, &vb, &kc, &vc, nkv, hd, 0, cells).expect("append");
+    let kb = hip
+        .buffer(&f32_bytes(&rng.floats(cells * kw)))
+        .expect("k rows");
+    let vb = hip
+        .buffer(&f32_bytes(&rng.floats(cells * kw)))
+        .expect("v rows");
+    let kc = hip
+        .kv_cache_buffer(cells, nkv, hd, KvSide::Keys)
+        .expect("k cache");
+    let vc = hip
+        .kv_cache_buffer(cells, nkv, hd, KvSide::Values)
+        .expect("v cache");
+    hip.kv_append_rows(&kb, &vb, &kc, &vc, nkv, hd, 0, cells)
+        .expect("append");
     (kc, vc)
 }
 
 /// Decode attention for one token over `n` cells (or over the cell list `cells` when given).
-fn single(hip: &Hip, rng: &mut Rng, shape: (usize, usize, usize), n: usize, gated: bool, listed: bool) -> Vec<u8> {
+fn single(
+    hip: &Hip,
+    rng: &mut Rng,
+    shape: (usize, usize, usize),
+    n: usize,
+    gated: bool,
+    listed: bool,
+) -> Vec<u8> {
     let (nh, nkv, hd) = shape;
     let total = if listed { 2 * n + 1 } else { n };
     let (kc, vc) = filled_cache(hip, rng, total, nkv, hd);
     let q = hip.buffer(&f32_bytes(&rng.floats(nh * hd))).expect("q");
     let gate = gated.then(|| hip.buffer(&f32_bytes(&rng.floats(nh * hd))).expect("gate"));
     let cells = listed.then(|| {
-        let idx: Vec<u8> = (0..n).flat_map(|p| ((2 * p + 1) as i32).to_le_bytes()).collect();
+        let idx: Vec<u8> = (0..n)
+            .flat_map(|p| ((2 * p + 1) as i32).to_le_bytes())
+            .collect();
         hip.buffer(&idx).expect("cells")
     });
     let sc = hip.alloc(nh * n.max(1) * 4).expect("scores");
     let out = hip.alloc(nh * hd * 4).expect("out");
-    hip.attention(&q, &kc, &vc, gate.as_ref(), cells.as_ref(), n, nh, nkv, hd, &sc, &out)
-        .expect("attention");
+    hip.attention(
+        &q,
+        &kc,
+        &vc,
+        gate.as_ref(),
+        cells.as_ref(),
+        n,
+        nh,
+        nkv,
+        hd,
+        &sc,
+        &out,
+    )
+    .expect("attention");
     hip.download(&out, nh * hd * 4).expect("download")
 }
 
@@ -99,7 +129,10 @@ fn rows(hip: &Hip, rng: &mut Rng, shape: (usize, usize, usize), n: usize, gated:
     let total = n + r;
     let (kc, vc) = filled_cache(hip, rng, total, nkv, hd);
     let q = hip.buffer(&f32_bytes(&rng.floats(r * nh * hd))).expect("q");
-    let gate = gated.then(|| hip.buffer(&f32_bytes(&rng.floats(r * nh * hd))).expect("gate"));
+    let gate = gated.then(|| {
+        hip.buffer(&f32_bytes(&rng.floats(r * nh * hd)))
+            .expect("gate")
+    });
     let stride = total;
     let sc = hip.alloc(r * nh * stride * 4).expect("scores");
     let out = hip.alloc(r * nh * hd * 4).expect("out");
@@ -116,14 +149,28 @@ fn windowed(hip: &Hip, rng: &mut Rng, shape: (usize, usize, usize), n: usize, r:
     let (nh, nkv, hd) = shape;
     let kw = nkv * hd;
     let total = n + r;
-    let k_all = hip.buffer(&f32_bytes(&rng.floats(total * kw))).expect("k rows");
-    let v_all = hip.buffer(&f32_bytes(&rng.floats(total * kw))).expect("v rows");
+    let k_all = hip
+        .buffer(&f32_bytes(&rng.floats(total * kw)))
+        .expect("k rows");
+    let v_all = hip
+        .buffer(&f32_bytes(&rng.floats(total * kw)))
+        .expect("v rows");
     let kring = hip.alloc(RING * kw * 4).expect("k ring");
     let vring = hip.alloc(RING * kw * 4).expect("v ring");
     let khost = hip.alloc(total * kw * 4).expect("k host");
     let vhost = hip.alloc(total * kw * 4).expect("v host");
-    hip.kv_append_rows_win(&k_all, &v_all, (&kring, &vring), (&khost, &vhost), nkv, hd, 0, total, RING)
-        .expect("window append");
+    hip.kv_append_rows_win(
+        &k_all,
+        &v_all,
+        (&kring, &vring),
+        (&khost, &vhost),
+        nkv,
+        hd,
+        0,
+        total,
+        RING,
+    )
+    .expect("window append");
     let q = hip.buffer(&f32_bytes(&rng.floats(r * nh * hd))).expect("q");
     let stride = total;
     let sc = hip.alloc(r * nh * stride * 4).expect("scores");
