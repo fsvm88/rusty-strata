@@ -165,6 +165,8 @@ pub struct Qwen2Moe<'a> {
     output_norm: Vec<f32>,
     output: Matrix<'a>,
     layers: Vec<Layer<'a>>,
+    /// The per-layer plan (S17-R002), built once at load from `layers`; nothing changes the layer kinds after load.
+    plan: crate::layer_plan::LayerPlan,
     /// The rope scaling the file carries (spec S20); flags/config replace it before any token runs.
     rope_scaling: RopeScaling,
 }
@@ -280,12 +282,14 @@ impl<'a> Qwen2Moe<'a> {
                 },
             });
         }
+        let plan = Self::build_plan(&layers);
         Ok(Self {
             output_norm: f32_tensor(set, "output_norm.weight", e)?,
             hp,
             tok_embd,
             output,
             layers,
+            plan,
             rope_scaling,
         })
     }
@@ -313,9 +317,13 @@ impl<'a> Qwen2Moe<'a> {
     /// the QKV biases where the layer has them, plain residuals, and a routed MoE with a sigmoid-gated shared expert.
     #[must_use]
     pub fn layer_plan(&self) -> crate::layer_plan::LayerPlan {
+        self.plan.clone()
+    }
+
+    /// Builds the plan from the loaded layers (called once, by `load`).
+    fn build_plan(layers: &[Layer<'_>]) -> crate::layer_plan::LayerPlan {
         use crate::layer_plan::{Ffn, LayerKind, LayerPlan, Mixer, Residual};
-        let layers = self
-            .layers
+        let layers = layers
             .iter()
             .map(|l| LayerKind {
                 mixer: Mixer::Attention {
@@ -592,7 +600,7 @@ impl<'a> Qwen2Moe<'a> {
         tr: &mut dyn Tracer,
     ) -> Result<Vec<f32>, ModelError> {
         attn_token_layers(
-            &self.layer_plan(),
+            &self.plan,
             self.attn_dims(),
             |il| self.attn_layer(il),
             &mut st.layers,
@@ -695,7 +703,7 @@ impl<'a> Qwen2Moe<'a> {
             self.tok_embd.row_into(tok as usize, xi);
         }
         let x = attn_batch_layers(
-            &self.layer_plan(),
+            &self.plan,
             self.attn_dims(),
             |il| self.attn_layer(il),
             &mut st.layers,

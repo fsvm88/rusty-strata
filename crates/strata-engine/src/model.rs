@@ -252,6 +252,8 @@ pub struct Qwen35Moe<'a> {
     output_norm: Vec<f32>,
     output: Matrix<'a>,
     layers: Vec<Layer<'a>>,
+    /// The per-layer plan (S17-R002), built once at load from `layers`; nothing changes the layer kinds after load.
+    plan: crate::layer_plan::LayerPlan,
     /// imrope sections (`rope.dimension_sections`), `None` when the key is absent (see [`read_rope_sections`]).
     pub(crate) rope_sections: Option<Sections>,
     /// The rope scaling the file carries (spec S20); flags/config replace it before any token runs.
@@ -555,12 +557,14 @@ impl<'a> Qwen35Moe<'a> {
         }
         let rope_sections = read_rope_sections(set, &p("rope.dimension_sections"), hp.head_dim)?;
         let rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
+        let plan = Self::build_plan(&layers);
         Ok(Self {
             output_norm: f32_tensor(set, "output_norm.weight", n_embd)?,
             hp,
             tok_embd,
             output,
             layers,
+            plan,
             rope_sections,
             rope_scaling,
         })
@@ -604,8 +608,12 @@ impl<'a> Qwen35Moe<'a> {
     /// attention, plain residuals, and a routed MoE with a shared expert and its sigmoid gate on every layer.
     #[must_use]
     pub fn layer_plan(&self) -> lp::LayerPlan {
-        let layers = self
-            .layers
+        self.plan.clone()
+    }
+
+    /// Builds the plan from the loaded layers (called once, by `load`).
+    fn build_plan(layers: &[Layer<'_>]) -> lp::LayerPlan {
+        let layers = layers
             .iter()
             .map(|l| lp::LayerKind {
                 mixer: match l.mixer {

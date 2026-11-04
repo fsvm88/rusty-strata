@@ -241,6 +241,8 @@ pub struct Qwen4Exp<'a> {
     head: Hc<'a>,
     pub(crate) output: Matrix<'a>,
     layers: Vec<Layer<'a>>,
+    /// The per-layer plan (S17-R002), built once at load from `layers`; nothing changes the layer kinds after load.
+    plan: crate::layer_plan::LayerPlan,
     /// imrope sections (`rope.dimension_sections`), `None` when the key is absent (see [`read_rope_sections`]).
     pub(crate) rope_sections: Option<Sections>,
     /// The rope scaling the file carries (spec S20); flags/config replace it before any token runs.
@@ -539,6 +541,7 @@ impl<'a> Qwen4Exp<'a> {
             }
         }
         let rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
+        let plan = Self::build_plan(&layers);
         Ok(Self {
             head: hc_weights(set, "output_hc", dh, hc_rank, hc, false)?,
             hp,
@@ -546,6 +549,7 @@ impl<'a> Qwen4Exp<'a> {
             ple_table,
             output,
             layers,
+            plan,
             rope_sections,
             rope_scaling,
         })
@@ -556,8 +560,12 @@ impl<'a> Qwen4Exp<'a> {
     /// expert and its gate, and the PLE block where the layer has one.
     #[must_use]
     pub fn layer_plan(&self) -> lp::LayerPlan {
-        let layers = self
-            .layers
+        self.plan.clone()
+    }
+
+    /// Builds the plan from the loaded layers (called once, by `load`).
+    fn build_plan(layers: &[Layer<'_>]) -> lp::LayerPlan {
+        let layers = layers
             .iter()
             .map(|l| lp::LayerKind {
                 mixer: match &l.mixer {
