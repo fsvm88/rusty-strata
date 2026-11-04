@@ -15,7 +15,8 @@ use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 use crate::batch::ExpertTiles;
 use crate::dense_seq::Kv;
 use crate::{
-    Buffer, ExpertCount, ExpertStats, Hip, HipError, RowSel, RowsAct, f32_buffer, f32_buffer_of,
+    Buffer, ExpertCount, ExpertStats, Hip, HipError, RouteCounts, RowSel, RowsAct, f32_buffer,
+    f32_buffer_of,
 };
 
 /// The error bridge from the CPU engine's loader.
@@ -471,6 +472,8 @@ pub struct HipQwen3Moe<'a> {
     offloaded: u64,
     /// The routed-expert counts of the expert offload (S23-R018); counts nothing without an expert budget.
     experts: ExpertCount,
+    /// The device routed-expert counters (S08-R013); `None` unless counting is on.
+    routes: Option<RouteCounts>,
     shape: Shape,
     pos: usize,
 }
@@ -700,6 +703,7 @@ impl<'a> HipQwen3Moe<'a> {
                 [l.gate.placement(), l.up.placement(), l.down.placement()],
             );
         }
+        let routes = RouteCounts::new(&hip, hp.n_layer, ne)?;
         let chunk = if exact {
             Some(ChunkWork::new(
                 &hip,
@@ -743,6 +747,7 @@ impl<'a> HipQwen3Moe<'a> {
             chunk,
             offloaded,
             experts,
+            routes,
             shape,
             pos: 0,
         })
@@ -772,6 +777,21 @@ impl<'a> HipQwen3Moe<'a> {
     /// expert budget. Counts every token row the device layers route, prompt rows included; no device readback.
     pub fn take_expert_stats(&mut self) -> Option<ExpertStats> {
         self.experts.take()
+    }
+
+    /// The routed-expert counts of every layer, layer-major, since the last call (S08-R013); `None` unless counting is on
+    /// (`HipEngine` enables it with the tier). Reads and zeroes the device counters (one download).
+    pub fn take_route_counts(&self) -> Result<Option<Vec<u64>>, HipError> {
+        self.routes.as_ref().map(|r| r.take(&self.hip)).transpose()
+    }
+
+    /// The expert slots of the profile: device layers whose experts are all in video memory, times the experts per
+    /// layer. Zero unless counting is on.
+    #[must_use]
+    pub fn expert_slots(&self) -> u64 {
+        self.routes
+            .as_ref()
+            .map_or(0, |r| self.experts.resident_layers() * r.n_expert() as u64)
     }
 
     /// Whether the routed experts of every device layer are eligible for the expert-bucketed path (Q4_K, Q5_K or Q6_K
@@ -971,6 +991,9 @@ impl<'a> HipQwen3Moe<'a> {
             hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
             layer.router.matvec(hip, None, &w.cur, q8, &w.logits)?;
             hip.router(&w.logits, s.experts, s.used, true, &w.probs, &w.ids, &w.wts)?;
+            if let Some(r) = &self.routes {
+                r.note(hip, il, &w.ids, 1, s.used)?;
+            }
             let ids = hip.download_i32(&w.ids, s.used)?;
             let wts = hip.download_f32(&w.wts, s.used)?;
             hip.fill_zero(&w.ffn, s.e)?;
@@ -1419,6 +1442,9 @@ impl HipQwen3Moe<'_> {
             hip.router_rows(
                 &c.logits, s.experts, s.used, true, &c.probs, &c.ids, &c.wts, n,
             )?;
+            if let Some(r) = &self.routes {
+                r.note(hip, il, &c.ids, n, s.used)?;
+            }
             let np = n * s.used;
             let bucketed = self.offloaded > 0 && bucket_ok(n, s, layer);
             if bucketed {

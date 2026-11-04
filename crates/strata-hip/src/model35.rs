@@ -12,7 +12,9 @@ use strata_engine::model::{Qwen35Moe, SeqState};
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::qwen3moe::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
-use crate::{Buffer, ExpertCount, ExpertStats, Hip, HipError, f32_buffer, f32_buffer_of};
+use crate::{
+    Buffer, ExpertCount, ExpertStats, Hip, HipError, RouteCounts, f32_buffer, f32_buffer_of,
+};
 
 /// The common hyperparameters and the GDN shape.
 #[derive(Debug, Clone, Copy)]
@@ -543,6 +545,7 @@ impl<'a> HipQwen35<'a> {
                 ],
             );
         }
+        let routes = RouteCounts::new(&hip, h.n_layer, ne)?;
         let chunk = if exact {
             Some(Chunk35::new(&hip, &shape, &h)?)
         } else {
@@ -556,6 +559,7 @@ impl<'a> HipQwen35<'a> {
             split,
             phase_ns: [0; 4],
             experts,
+            routes,
             theta_scale,
             sections,
             tok_embd,
@@ -592,6 +596,21 @@ impl<'a> HipQwen35<'a> {
     /// The routed-expert counts since the last call, then zero (S23-R018); `None` without an expert budget.
     pub fn take_expert_stats(&mut self) -> Option<ExpertStats> {
         self.experts.take()
+    }
+
+    /// The routed-expert counts of every layer, layer-major, since the last call (S08-R013); `None` unless counting is on
+    /// (`HipEngine` enables it with the tier). Reads and zeroes the device counters (one download).
+    pub fn take_route_counts(&self) -> Result<Option<Vec<u64>>, HipError> {
+        self.routes.as_ref().map(|r| r.take(&self.hip)).transpose()
+    }
+
+    /// The expert slots of the profile: device layers whose experts are all in video memory, times the experts per
+    /// layer. Zero unless counting is on.
+    #[must_use]
+    pub fn expert_slots(&self) -> u64 {
+        self.routes
+            .as_ref()
+            .map_or(0, |r| self.experts.resident_layers() * r.n_expert() as u64)
     }
 
     /// The number of layers on the device.
@@ -870,6 +889,7 @@ impl<'a> HipQwen35<'a> {
                 self.hp.n_ff_exp,
                 self.hp.n_ff_shexp,
                 self.hp.n_expert_used,
+                self.routes.as_ref().map(|r| (r, il)),
             )?;
             hip.add_inplace(&w.mixed, &w.ffn, s.e)?;
             std::mem::swap(&mut w.x, &mut w.mixed);
@@ -921,6 +941,7 @@ impl<'a> HipQwen35<'a> {
 }
 
 /// The MoE half of one layer (renormalised top-k + shared expert with `silu(z)/z`).
+#[allow(clippy::too_many_arguments)]
 fn moe_forward(
     hip: &Hip,
     moe: &Moe35,
@@ -929,10 +950,14 @@ fn moe_forward(
     n_ff: usize,
     n_sh: usize,
     used: usize,
+    route: Option<(&RouteCounts, usize)>,
 ) -> Result<(), HipError> {
     let q8 = Some((&w.q8d, &w.q8s));
     moe.router.matvec(hip, None, &w.cur, q8, &w.logits)?;
     hip.router(&w.logits, s.experts, used, true, &w.probs, &w.ids, &w.wts)?;
+    if let Some((r, il)) = route {
+        r.note(hip, il, &w.ids, 1, used)?;
+    }
     let ids = hip.download_i32(&w.ids, used)?;
     let wts = hip.download_f32(&w.wts, used)?;
     hip.fill_zero(&w.ffn, s.e)?;
@@ -985,6 +1010,8 @@ pub struct HipQwen35<'a> {
     layers: Vec<Layer35>,
     /// The routed-expert counts of the expert offload (S23-R018); counts nothing without an expert budget.
     experts: ExpertCount,
+    /// The device routed-expert counters (S08-R013); `None` unless counting is on.
+    routes: Option<RouteCounts>,
     kv: Vec<Option<Kv35>>,
     gdn: Vec<Option<Gdn35>>,
     work: Work35,
@@ -1462,6 +1489,9 @@ impl HipQwen35<'_> {
             hip.router_rows(
                 &c.logits, s.experts, s.used, true, &c.probs, &c.ids, &c.wts, n,
             )?;
+            if let Some(r) = &self.routes {
+                r.note(hip, il, &c.ids, n, s.used)?;
+            }
             hip.fill_zero(&c.ffn, n * s.e)?;
             for slot in 0..s.used {
                 let route = Some((&c.ids, slot, s.used));

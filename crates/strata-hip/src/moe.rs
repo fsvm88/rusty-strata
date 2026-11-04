@@ -16,7 +16,9 @@ use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::dense_seq::Kv;
 use crate::qwen3moe::{ChunkDims, ChunkWork, Mat, f32_vec, model_error, silu_mul_rows};
-use crate::{Buffer, ExpertCount, ExpertStats, Hip, HipError, f32_buffer, f32_buffer_of};
+use crate::{
+    Buffer, ExpertCount, ExpertStats, Hip, HipError, RouteCounts, f32_buffer, f32_buffer_of,
+};
 
 /// The two architectures this module runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,6 +373,8 @@ pub struct HipMoe<'a> {
     work: Work,
     /// The routed-expert counts of the expert offload (S23-R018); counts nothing without an expert budget.
     experts: ExpertCount,
+    /// The device routed-expert counters (S08-R013); `None` unless counting is on.
+    routes: Option<RouteCounts>,
     /// Buffers of the token-batched path; `None` when some matrix has no exact kernel.
     chunk: Option<ChunkWork>,
     shape: Shape,
@@ -533,6 +537,7 @@ impl<'a> HipMoe<'a> {
                 [l.gate.placement(), l.up.placement(), l.down.placement()],
             );
         }
+        let routes = RouteCounts::new(&hip, hp.n_layer, ne)?;
         let chunk = if exact {
             Some(ChunkWork::new(
                 &hip,
@@ -565,6 +570,7 @@ impl<'a> HipMoe<'a> {
             context,
             phase_ns: [0; 4],
             experts,
+            routes,
             split,
             theta_scale,
             norm_rope: family == MoeFamily::Mixtral,
@@ -605,6 +611,21 @@ impl<'a> HipMoe<'a> {
     /// The routed-expert counts since the last call, then zero (S23-R018); `None` without an expert budget.
     pub fn take_expert_stats(&mut self) -> Option<ExpertStats> {
         self.experts.take()
+    }
+
+    /// The routed-expert counts of every layer, layer-major, since the last call (S08-R013); `None` unless counting is on
+    /// (`HipEngine` enables it with the tier). Reads and zeroes the device counters (one download).
+    pub fn take_route_counts(&self) -> Result<Option<Vec<u64>>, HipError> {
+        self.routes.as_ref().map(|r| r.take(&self.hip)).transpose()
+    }
+
+    /// The expert slots of the profile: device layers whose experts are all in video memory, times the experts per
+    /// layer. Zero unless counting is on.
+    #[must_use]
+    pub fn expert_slots(&self) -> u64 {
+        self.routes
+            .as_ref()
+            .map_or(0, |r| self.experts.resident_layers() * r.n_expert() as u64)
     }
 
     /// The number of layers on the device.
@@ -795,6 +816,9 @@ impl<'a> HipMoe<'a> {
                 &w.ids,
                 &w.wts,
             )?;
+            if let Some(r) = &self.routes {
+                r.note(hip, il, &w.ids, 1, s.used)?;
+            }
             let ids = hip.download_i32(&w.ids, s.used)?;
             let wts = hip.download_f32(&w.wts, s.used)?;
             hip.fill_zero(&w.ffn, s.e)?;
@@ -1145,6 +1169,9 @@ impl HipMoe<'_> {
                 &c.wts,
                 n,
             )?;
+            if let Some(r) = &self.routes {
+                r.note(hip, il, &c.ids, n, s.used)?;
+            }
             hip.fill_zero(&c.ffn, n * s.e)?;
             for slot in 0..s.used {
                 let route = Some((&c.ids, slot, s.used));

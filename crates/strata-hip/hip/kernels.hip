@@ -2960,6 +2960,25 @@ int strata_hip_router_rows(const float* logits, int n, int k, int norm, float* p
     return int(hipGetLastError());
 }
 
+// Routed-expert counts (S08-R013, opt-in; only launched when the counters are enabled): one atomic increment per routed
+// (row, slot) at `counts[layer_off + expert]`. Each row routes `k` distinct experts, so the total is exact whatever the
+// router picked, and the counters stay on the device until the caller reads them at a request boundary.
+__global__ void k_count_routes(const int32_t* ids_all, int k, int n_expert, uint32_t* counts, int layer_off) {
+    const int32_t id = ids_all[size_t(blockIdx.x) * size_t(k) + size_t(threadIdx.x)];
+    if (id >= 0 && id < n_expert) {
+        atomicAdd(counts + layer_off + id, 1u);
+    }
+}
+
+int strata_hip_count_routes(const int32_t* ids, int rows, int k, int n_expert, uint32_t* counts, int layer_off,
+                            void* stream) {
+    if (rows <= 0 || k <= 0 || k > 64) {
+        return 0;
+    }
+    k_count_routes<<<rows, k, 0, reinterpret_cast<hipStream_t>(stream)>>>(ids, k, n_expert, counts, layer_off);
+    return int(hipGetLastError());
+}
+
 int strata_hip_axpy_weight_dev(float* out, const float* tmp, const float* wts, int slot, int wts_stride, int n,
                                int rows, void* stream) {
     k_axpy_weight_dev<<<dim3((n + 255) / 256, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(

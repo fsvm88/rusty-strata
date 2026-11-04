@@ -161,6 +161,9 @@ pub struct Hip {
     offloaded: std::sync::atomic::AtomicU64,
     /// Whether [`Self::set_expert_vram_budget`] was called: the models then count their routed uses (S23-R018).
     expert_offload: std::sync::atomic::AtomicBool,
+    /// Whether the models loaded from now on count their routed experts on the device (S08-R013, opt-in; see
+    /// [`RouteCounts`]). Off: no counter buffer is allocated and no counting kernel is launched.
+    route_counting: std::sync::atomic::AtomicBool,
     /// Cells of the device-resident KV ring (the dense models' `--kv-resident`); 0 = the full cache on the device.
     kv_window: std::sync::atomic::AtomicUsize,
     /// Storage format of the keys and of the values (0 f32, 1 f16, 2 int8, 3 q4): appended cells are rounded to what the
@@ -215,6 +218,7 @@ impl Hip {
             expert_budget: std::sync::atomic::AtomicU64::new(u64::MAX),
             offloaded: std::sync::atomic::AtomicU64::new(0),
             expert_offload: std::sync::atomic::AtomicBool::new(false),
+            route_counting: std::sync::atomic::AtomicBool::new(false),
             kv_window: std::sync::atomic::AtomicUsize::new(0),
             kv_formats: [
                 std::sync::atomic::AtomicI32::new(0),
@@ -295,6 +299,21 @@ impl Hip {
     #[must_use]
     pub fn expert_offload_set(&self) -> bool {
         self.expert_offload
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Makes the models loaded from now on count their routed experts on the device (S08-R013). Set it before the load:
+    /// a model reads the flag once, when it is built. Counting launches one small kernel per router call and reads
+    /// nothing back until [`RouteCounts::take`].
+    pub fn set_route_counting(&self, on: bool) {
+        self.route_counting
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the models loaded from now on count their routed experts (see [`Self::set_route_counting`]).
+    #[must_use]
+    pub fn route_counting(&self) -> bool {
+        self.route_counting
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -1973,6 +1992,8 @@ pub(crate) struct ExpertCount {
     enabled: bool,
     per_row: ExpertStats,
     total: ExpertStats,
+    /// Device layers whose gate, up and down experts are all in video memory (the placement at load).
+    resident_layers: u64,
 }
 
 impl ExpertCount {
@@ -1996,7 +2017,13 @@ impl ExpertCount {
             self.per_row.read_bytes += used * host_bytes;
         } else {
             self.per_row.hits += used;
+            self.resident_layers += 1;
         }
+    }
+
+    /// The device layers whose experts are all in video memory (the expert slots of a profile, S08-R013).
+    pub(crate) fn resident_layers(&self) -> u64 {
+        self.resident_layers
     }
 
     /// Counts `rows` token rows through the device layers.
@@ -2011,6 +2038,89 @@ impl ExpertCount {
     /// The counts since the last call, then zero; `None` when the model was loaded without an expert budget.
     pub(crate) fn take(&mut self) -> Option<ExpertStats> {
         self.enabled.then(|| std::mem::take(&mut self.total))
+    }
+}
+
+/// Routed-expert counts on the device (S08-R013, opt-in): `layers * n_expert` u32 counters, one per (layer, expert).
+///
+/// Each router call of a device layer adds one count per routed (row, slot) with a counting kernel, so the counters
+/// never leave the device during a token. [`Self::take`] reads them and zeroes them, and the caller adds them into a
+/// host `u64` total, so a `u32` counter only has to hold one request. The counts are exact: the router picks `used`
+/// distinct experts per row, and the kernel counts exactly those ids.
+pub struct RouteCounts {
+    buf: Buffer,
+    layers: usize,
+    n_expert: usize,
+}
+
+impl RouteCounts {
+    /// The counters for `layers` layers of `n_expert` experts, zeroed; `None` when counting is off on `hip`
+    /// ([`Hip::set_route_counting`]), in which case nothing is allocated.
+    pub fn new(hip: &Hip, layers: usize, n_expert: usize) -> Result<Option<Self>, HipError> {
+        if !hip.route_counting() {
+            return Ok(None);
+        }
+        let bytes = layers * n_expert * 4;
+        let buf = hip.alloc(bytes)?;
+        hip.upload(&buf, &vec![0u8; bytes])?;
+        Ok(Some(Self {
+            buf,
+            layers,
+            n_expert,
+        }))
+    }
+
+    /// Counts the `rows` routed rows of `layer`: `ids` holds `rows * k` expert ids (row-major, as the router writes them).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn note(
+        &self,
+        hip: &Hip,
+        layer: usize,
+        ids: &Buffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<(), HipError> {
+        debug_assert!(layer < self.layers, "layer {layer} outside {}", self.layers);
+        if rows == 0 {
+            return Ok(());
+        }
+        // SAFETY: `ids` holds `rows * k` entries (the router's output for these rows) and the counters hold
+        // `layers * n_expert` entries; the kernel only increments in-range ids (`0 <= id < n_expert`).
+        check("count_routes", unsafe {
+            ffi::strata_hip_count_routes(
+                ids.ptr.cast(),
+                rows as i32,
+                k as i32,
+                self.n_expert as i32,
+                self.buf.ptr.cast(),
+                (layer * self.n_expert) as i32,
+                hip.stream,
+            )
+        })
+    }
+
+    /// Experts per layer covered by the counters.
+    #[must_use]
+    pub fn n_expert(&self) -> usize {
+        self.n_expert
+    }
+
+    /// Reads the counters (one download, which waits for the device) and zeroes them. Returns `layers * n_expert`
+    /// counts, layer-major.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the download or the reset fails; the counters may then hold a partial count.
+    pub fn take(&self, hip: &Hip) -> Result<Vec<u64>, HipError> {
+        let bytes = self.layers * self.n_expert * 4;
+        let raw = hip.download(&self.buf, bytes)?;
+        hip.upload(&self.buf, &vec![0u8; bytes])?;
+        let (words, _) = raw.as_chunks::<4>();
+        Ok(words
+            .iter()
+            .map(|c| u64::from(u32::from_le_bytes(*c)))
+            .collect())
     }
 }
 

@@ -441,6 +441,15 @@ unsafe extern "C" {
         vfmt: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_count_routes(
+        ids: *const i32,
+        rows: c_int,
+        k: c_int,
+        n_expert: c_int,
+        counts: *mut u32,
+        layer_off: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_router_rows(
         logits: *const f32,
         n: c_int,

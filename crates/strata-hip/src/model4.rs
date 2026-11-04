@@ -15,7 +15,9 @@ use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::model35::Moe35;
 use crate::qwen3moe::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
-use crate::{Buffer, ExpertCount, ExpertStats, Hip, HipError, f32_buffer, f32_buffer_of};
+use crate::{
+    Buffer, ExpertCount, ExpertStats, Hip, HipError, RouteCounts, f32_buffer, f32_buffer_of,
+};
 
 /// One device QSA selection, for the tests: the layer, the position, the layer input, the selected cells and the block
 /// scores.
@@ -757,6 +759,7 @@ impl<'a> HipQwen4<'a> {
                 ],
             );
         }
+        let routes = RouteCounts::new(&hip, h.n_layer, h.n_expert)?;
         let chunk = if exact {
             Some(Chunk4::new(&hip, &shape)?)
         } else {
@@ -793,6 +796,7 @@ impl<'a> HipQwen4<'a> {
             keep_residual: false,
             phase_ns: [0; 4],
             experts,
+            routes,
         };
         model.reset();
         Ok(model)
@@ -822,6 +826,21 @@ impl<'a> HipQwen4<'a> {
     /// The routed-expert counts since the last call, then zero (S23-R018); `None` without an expert budget.
     pub fn take_expert_stats(&mut self) -> Option<ExpertStats> {
         self.experts.take()
+    }
+
+    /// The routed-expert counts of every layer, layer-major, since the last call (S08-R013); `None` unless counting is on
+    /// (`HipEngine` enables it with the tier). Reads and zeroes the device counters (one download).
+    pub fn take_route_counts(&self) -> Result<Option<Vec<u64>>, HipError> {
+        self.routes.as_ref().map(|r| r.take(&self.hip)).transpose()
+    }
+
+    /// The expert slots of the profile: device layers whose experts are all in video memory, times the experts per
+    /// layer. Zero unless counting is on.
+    #[must_use]
+    pub fn expert_slots(&self) -> u64 {
+        self.routes
+            .as_ref()
+            .map_or(0, |r| self.experts.resident_layers() * r.n_expert() as u64)
     }
     /// The model's layer count.
     #[must_use]
@@ -1020,6 +1039,7 @@ impl<'a> HipQwen4<'a> {
                     pos,
                     self.theta_scale,
                     self.sections.as_ref(),
+                    self.routes.as_ref(),
                 )?;
             } else {
                 // the download waits for the queued device work: up to here is the device run
@@ -1078,6 +1098,7 @@ fn device_layer(
     pos: usize,
     theta_scale: f32,
     sections: Option<&Buffer>,
+    routes: Option<&RouteCounts>,
 ) -> Result<(), HipError> {
     // hyper-connection read
     hc_mix(hip, &layer.hc_attn, w, s, hp.eps)?;
@@ -1279,7 +1300,16 @@ fn device_layer(
     // FFN half
     hc_mix(hip, &layer.hc_ffn, w, s, hp.eps)?;
     hip.quantize_q8_0(&w.hc_cur, &w.q8d, &w.q8s, s.e)?;
-    moe4(hip, &layer.moe, w, s, hp.n_ff, hp.n_sh, hp.n_used)?;
+    moe4(
+        hip,
+        &layer.moe,
+        w,
+        s,
+        hp.n_ff,
+        hp.n_sh,
+        hp.n_used,
+        routes.map(|r| (r, il)),
+    )?;
     hip.hc_combine(&w.res, &w.ffn, &w.hc_inject, s.e, s.hc)?;
     Ok(())
 }
@@ -1342,6 +1372,7 @@ fn hc_mix(hip: &Hip, hc: &Hc4, w: &mut Work4, s: &Shape4, eps: f32) -> Result<()
 }
 
 /// The MoE half, duplicated from `model35`'s shape (the work buffers are structurally identical).
+#[allow(clippy::too_many_arguments)]
 fn moe4(
     hip: &Hip,
     moe: &Moe35,
@@ -1350,10 +1381,14 @@ fn moe4(
     n_ff: usize,
     n_sh: usize,
     used: usize,
+    route: Option<(&RouteCounts, usize)>,
 ) -> Result<(), HipError> {
     let q8 = Some((&w.q8d, &w.q8s));
     moe.router.matvec(hip, None, &w.hc_cur, q8, &w.logits)?;
     hip.router(&w.logits, s.experts, used, true, &w.probs, &w.ids, &w.wts)?;
+    if let Some((r, il)) = route {
+        r.note(hip, il, &w.ids, 1, used)?;
+    }
     let ids = hip.download_i32(&w.ids, used)?;
     let wts = hip.download_f32(&w.wts, used)?;
     hip.fill_zero(&w.ffn, s.e)?;
@@ -1427,6 +1462,8 @@ pub struct HipQwen4<'a> {
     phase_ns: [u64; 4],
     /// The routed-expert counts of the expert offload (S23-R018); counts nothing without an expert budget.
     experts: ExpertCount,
+    /// The device routed-expert counters (S08-R013); `None` unless counting is on.
+    routes: Option<RouteCounts>,
 }
 
 impl HipQwen4<'_> {
@@ -2099,6 +2136,9 @@ impl HipQwen4<'_> {
             hip.router_rows(
                 &c.logits, s.experts, s.used, true, &c.probs, &c.ids, &c.wts, n,
             )?;
+            if let Some(r) = &self.routes {
+                r.note(hip, il, &c.ids, n, s.used)?;
+            }
             hip.fill_zero(&c.ffn, n * s.e)?;
             for slot in 0..s.used {
                 let route = Some((&c.ids, slot, s.used));
