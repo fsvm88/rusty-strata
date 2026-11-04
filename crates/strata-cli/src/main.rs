@@ -1105,6 +1105,7 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
             expert_adapt_every: None,
             expert_adapt_max_swaps: None,
             expert_profile_save: None,
+            expert_profile_save_every: None,
             mtp_draft_vocab: a.mtp_draft_vocab.as_deref(),
             spec_adaptive: false,
             mtp_tuning: Default::default(),
@@ -2499,6 +2500,7 @@ fn serve(
     let expert_adapt_every = cfg.and_then(|c| c.device.expert_adapt_every);
     let expert_adapt_max_swaps = cfg.and_then(|c| c.device.expert_adapt_max_swaps);
     let expert_profile_save = cfg.and_then(|c| c.device.expert_profile_save.as_deref());
+    let expert_profile_save_every = cfg.and_then(|c| c.device.expert_profile_save_every);
     let choice = strata_server::device::choose(
         &strata_server::device::DeviceRequest {
             kind,
@@ -2518,6 +2520,7 @@ fn serve(
             expert_adapt_every,
             expert_adapt_max_swaps,
             expert_profile_save: expert_profile_save.map(std::path::Path::new),
+            expert_profile_save_every,
             mtp_draft_vocab: mtp_draft_vocab.as_deref(),
             spec_adaptive,
             mtp_tuning,

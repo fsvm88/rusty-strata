@@ -164,6 +164,9 @@ pub struct DeviceRequest<'a> {
     pub expert_adapt_max_swaps: Option<u64>,
     /// `device.expert_profile_save`: where the learned routing profile is saved on unload or drop (S08-R013).
     pub expert_profile_save: Option<&'a Path>,
+    /// `device.expert_profile_save_every`: minutes between periodic saves of the profile (S08-R013), else `None`.
+    /// `0` is off, as upstream's (quit only).
+    pub expert_profile_save_every: Option<f64>,
     /// The MTP draft head's token subset (`--mtp-draft-vocab` / config `mtp.draft_vocab`, S16-R007), else `None`.
     pub mtp_draft_vocab: Option<&'a Path>,
     /// The adaptive MTP draft length (`speculation.adaptive`, S06 Part B): draft-only.
@@ -309,10 +312,14 @@ fn hip_attempt(_req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Re
 #[cfg(feature = "hip")]
 fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Refusal> {
     // S08-R013: the HIP expert offload has no swap path, so an adaptive tier cannot be honoured; refuse rather than ignore
-    if req.expert_adapt_every.is_some() || req.expert_profile_save.is_some() {
+    if req.expert_adapt_every.is_some()
+        || req.expert_profile_save.is_some()
+        || req.expert_profile_save_every.is_some_and(|m| m > 0.0)
+    {
         return Err(Refusal::Option(
-            "device.expert_adapt_every / device.expert_profile_save: the HIP engine has no adaptive expert tier (its \
-             expert offload has no swap path, ADR 0018 is wgpu-only); use the wgpu device engine or remove the keys"
+            "device.expert_adapt_every / device.expert_profile_save / device.expert_profile_save_every: the HIP engine \
+             has no adaptive expert tier (its expert offload has no swap path, ADR 0018 is wgpu-only); use the wgpu \
+             device engine or remove the keys"
                 .into(),
         ));
     }

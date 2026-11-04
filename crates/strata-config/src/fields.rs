@@ -185,6 +185,10 @@ pub(crate) static FIELDS: &[Field] = &[
     f("device.expert_adapt_every", Kind::Int(1, Some(1 << 40))),
     f("device.expert_adapt_max_swaps", Kind::Int(1, Some(1 << 20))),
     f("device.expert_profile_save", Kind::Text),
+    f(
+        "device.expert_profile_save_every",
+        Kind::Num(0.0, None, false),
+    ),
     f("mcp.timeout_s", Kind::Num(0.0, None, true)),
     f("mcp.start_timeout_s", Kind::Num(0.0, None, true)),
     f("mcp.max_result_chars", Kind::Int(1, None)),

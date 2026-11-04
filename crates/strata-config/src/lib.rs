@@ -339,6 +339,10 @@ pub struct DeviceCfg {
     /// File the learned routing profile is saved to (`expert_profile_save`, S08-R013) when the model unloads or the
     /// engine is dropped; read back as an `expert_plan::Profile`. Needs `expert_cache_mib`. Unset: nothing is saved.
     pub expert_profile_save: Option<String>,
+    /// Minutes between periodic saves of the learned profile to `expert_profile_save` (S08-R013), as upstream's
+    /// `expert_profile_save_every` (which defaults to 10 there). Unset and `0` are off: the profile is then saved only on
+    /// unload and drop. Needs `expert_profile_save`; checked at load.
+    pub expert_profile_save_every: Option<f64>,
 }
 
 /// `[speculation]` (spec S13-R011). Config file only.

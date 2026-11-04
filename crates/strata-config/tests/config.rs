@@ -1120,3 +1120,33 @@ fn metrics_section_parses_defaults_to_unset_and_is_validated() {
     }
     assert!(Config::from_toml("[metrics]\nbogus = 1\n").is_err());
 }
+
+// covers S08-R013
+/// The periodic profile save (`device.expert_profile_save_every`, minutes, as upstream's key): a number of minutes, `0`
+/// and unset both off, a negative or a non-number refused with the key named.
+#[test]
+fn expert_profile_save_every_is_typed_in_minutes() {
+    let off = Config::from_toml("[device]\nkind = \"gpu\"\n").unwrap();
+    assert_eq!(off.device.expert_profile_save_every, None, "unset: off");
+    let c = Config::from_toml(
+        "[device]\nexpert_profile_save = \"learned.bin\"\nexpert_profile_save_every = 2.5\n",
+    )
+    .unwrap();
+    assert_eq!(c.device.expert_profile_save_every, Some(2.5));
+    let zero = Config::from_toml("[device]\nexpert_profile_save_every = 0\n").unwrap();
+    assert_eq!(
+        zero.device.expert_profile_save_every,
+        Some(0.0),
+        "0: quit only, as upstream"
+    );
+    for text in [
+        "[device]\nexpert_profile_save_every = -1\n",
+        "[device]\nexpert_profile_save_every = \"10\"\n",
+    ] {
+        let e = Config::from_toml(text).expect_err(text).to_string();
+        assert!(
+            e.contains("device.expert_profile_save_every"),
+            "{text:?}: {e}"
+        );
+    }
+}
