@@ -1,12 +1,14 @@
 //! The per-layer structure of a loaded model as data (spec S17-R002, pass 6): which mixer, residual and FFN kinds each
 //! layer runs, read from the loaded weights by each model's `layer_plan`.
 //!
-//! The layer loops of `qwen3moe`, `qwen2moe` and `mixtral` run over the plan (spec S17-R002, pass 6): the per-token loops
-//! ([`crate::blocks::attn_token_layers`]) and the chunked loop ([`crate::blocks::attn_batch_layers`]) iterate
-//! `plan.layers` and assert the kinds they implement. The models supply the parts that differ (rope style, MoE call,
-//! trace points) as closures. The `qwen35moe` and `qwen4exp` loops (hyper-connections, delta nets, PLE) are still written
-//! out per model. A test checks each plan against the tensor names of the file it was built from, so it cannot drift
-//! silently.
+//! The layer loops of all five models run over the plan (spec S17-R002, passes 6-8): `qwen3moe`, `qwen2moe` and `mixtral`
+//! use [`crate::blocks::attn_token_layers`] and [`crate::blocks::attn_batch_layers`]; `qwen35moe` uses
+//! [`crate::blocks::plain_token_layers`] and [`crate::blocks::plain_batch_layers`]; `qwen4exp` uses
+//! [`crate::blocks::hyper_token_layers`] and [`crate::blocks::hyper_batch_layers`]. Each iterates `plan.layers` and asserts
+//! the kinds it implements. The models supply the parts that differ (the delta-net and attention arms, rope style, MoE call,
+//! trace points, the PLE hook, the hyper-connection stream operations) as closures or through `HyperStreams`. Each model
+//! builds its plan once at load and reads that. A test checks each plan against the tensor names of the file it was built
+//! from, so it cannot drift silently.
 
 /// One layer's kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

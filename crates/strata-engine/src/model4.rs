@@ -14,6 +14,7 @@ use crate::blocks::{
     AttnWeights, LinearStage, LinearWeights, OutGate, attn_batch, attn_token, linear_batch,
     linear_token,
 };
+use crate::blocks::{HyperStreams, hyper_batch_layers, hyper_token_layers};
 use crate::deltanet::LinearShape;
 use crate::layer_plan as lp;
 use crate::linear::Matrix;
@@ -241,10 +242,27 @@ pub struct Qwen4Exp<'a> {
     head: Hc<'a>,
     pub(crate) output: Matrix<'a>,
     layers: Vec<Layer<'a>>,
+    /// The per-layer plan (S17-R002), built once at load from `layers`; nothing changes the layer kinds after load.
+    plan: crate::layer_plan::LayerPlan,
     /// imrope sections (`rope.dimension_sections`), `None` when the key is absent (see [`read_rope_sections`]).
     pub(crate) rope_sections: Option<Sections>,
     /// The rope scaling the file carries (spec S20); flags/config replace it before any token runs.
     pub(crate) rope_scaling: RopeScaling,
+}
+
+impl HyperStreams for Qwen4Exp<'_> {
+    fn mix(&self, il: usize, ffn: bool, res: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let site = if ffn {
+            &self.layers[il].hc_ffn
+        } else {
+            &self.layers[il].hc_attn
+        };
+        self.hc_mix(site, res)
+    }
+
+    fn combine(&self, res: &mut [f32], block_out: &[f32], inject: &[f32]) {
+        self.hc_combine(res, block_out, inject);
+    }
 }
 
 fn u64_array(set: &GgufSet, k: &str) -> Result<Vec<u64>, ModelError> {
@@ -539,6 +557,7 @@ impl<'a> Qwen4Exp<'a> {
             }
         }
         let rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
+        let plan = Self::build_plan(&layers);
         Ok(Self {
             head: hc_weights(set, "output_hc", dh, hc_rank, hc, false)?,
             hp,
@@ -546,6 +565,7 @@ impl<'a> Qwen4Exp<'a> {
             ple_table,
             output,
             layers,
+            plan,
             rope_sections,
             rope_scaling,
         })
@@ -556,8 +576,12 @@ impl<'a> Qwen4Exp<'a> {
     /// expert and its gate, and the PLE block where the layer has one.
     #[must_use]
     pub fn layer_plan(&self) -> lp::LayerPlan {
-        let layers = self
-            .layers
+        self.plan.clone()
+    }
+
+    /// Builds the plan from the loaded layers (called once, by `load`).
+    fn build_plan(layers: &[Layer<'_>]) -> lp::LayerPlan {
+        let layers = layers
             .iter()
             .map(|l| lp::LayerKind {
                 mixer: match &l.mixer {
@@ -802,7 +826,7 @@ impl<'a> Qwen4Exp<'a> {
         tr.trace("model.input_embed", &x);
         let mut res: Vec<f32> = x.iter().copied().cycle().take(h * e).collect();
         if !self.layers.is_empty() {
-            self.ple_for_layer(0, st, token, &mut res, tr);
+            self.ple_for_layer(0, &st.prev, &mut st.ple_hist, token, &mut res, tr);
         }
         Ok(res)
     }
@@ -812,15 +836,16 @@ impl<'a> Qwen4Exp<'a> {
     fn ple_for_layer(
         &self,
         il: usize,
-        st: &mut SeqState4,
+        prev: &[i64],
+        hist: &mut [f32],
         token: u32,
         res: &mut [f32],
         tr: &mut dyn Tracer,
     ) {
         if let (Some(w), Some(ph)) = (&self.layers[il].ple, &self.hp.ple)
-            && let Some(emb) = self.ple_embedding(st, token)
+            && let Some(emb) = self.ple_embedding_after(prev, token)
         {
-            self.ple_block(w, ph, st, &emb, res, tr, il);
+            self.ple_block(w, ph, hist, &emb, res, tr, il);
         }
     }
 
@@ -853,16 +878,24 @@ impl<'a> Qwen4Exp<'a> {
             hp.n_layer
         );
         assert_eq!(res.len(), hp.hc * hp.n_embd, "stream width");
+        let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
         let e = hp.n_embd;
-        for il in range {
-            let layer = &self.layers[il];
-            let sfx = |n: &str| format!("{n}-{il}");
-            if il > 0 {
-                self.ple_for_layer(il, st, token, res, tr);
-            }
-            let (cur, inject) = self.hc_mix(&layer.hc_attn, res);
-            let mut mixed = vec![0f32; e];
-            match (&layer.mixer, &mut st.layers[il]) {
+        let pos = st.pos;
+        // the loop runs over the plan (S17-R002, pass 8); layer 0's per-layer embedding is applied by `embed`, so the
+        // PLE hook applies the others (S19-R087 G6a)
+        hyper_token_layers(
+            &self.plan,
+            self,
+            e,
+            |il, res, tr| {
+                if il > 0 {
+                    self.ple_for_layer(il, &st.prev, &mut st.ple_hist, token, res, tr);
+                }
+            },
+            &mut st.layers,
+            res,
+            range,
+            |il, state, cur, mixed, tr| match (&self.layers[il].mixer, state) {
                 (
                     Mixer::Linear {
                         qkv,
@@ -894,7 +927,7 @@ impl<'a> Qwen4Exp<'a> {
                         &hp.linear,
                         ls,
                         &w,
-                        &cur,
+                        cur,
                         hp.eps,
                         OutGate::Sigmoid,
                         &mut |stage, data| match stage {
@@ -902,9 +935,9 @@ impl<'a> Qwen4Exp<'a> {
                             | LinearStage::QPredelta
                             | LinearStage::KPredelta
                             | LinearStage::VPredelta => {}
-                            _ => tr.trace(&sfx(stage.name()), data),
+                            _ => tr.trace(&format!("{}-{il}", stage.name()), data),
                         },
-                        &mut mixed,
+                        mixed,
                     );
                 }
                 (
@@ -919,10 +952,9 @@ impl<'a> Qwen4Exp<'a> {
                     },
                     LayerState::Attn(cache),
                 ) => {
-                    let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
                     // the indexer selection first: `apply_with` does not touch the cache and the indexer store is
                     // separate from the key/value store, so its order against the projections is free (S04-R060).
-                    let selected = self.sparse_cells(il, index.as_ref(), cache, &cur, st.pos, tr);
+                    let selected = self.sparse_cells(il, index.as_ref(), cache, cur, pos, tr);
                     let mut att = vec![0f32; hd * nh];
                     attn_token(
                         &AttnWeights {
@@ -941,28 +973,28 @@ impl<'a> Qwen4Exp<'a> {
                         hp.eps,
                         hp.n_rot,
                         self.rope_scaling,
-                        &cur,
-                        st.pos,
+                        cur,
+                        pos,
                         self.rope_sections.as_ref(),
                         selected.as_deref(),
                         &mut att,
                     );
-                    o.matvec(&att, &mut mixed);
-                    tr.trace(&sfx("attn_output"), &mixed);
+                    o.matvec(&att, mixed);
+                    tr.trace(&format!("attn_output-{il}"), mixed);
                 }
                 _ => unreachable!("state kind always matches the layer kind"),
-            }
-            ensure_finite(&mixed, il, "mixer output")?;
-            self.hc_combine(res, &mixed, &inject);
-            let (cur, inject) = self.hc_mix(&layer.hc_ffn, res);
-            let mut ffn = vec![0f32; e];
-            moe_forward(&layer.moe, &cur, hp.n_expert_used, &mut ffn, &mut |_, _| {});
-            ensure_finite(&ffn, il, "expert output")?;
-            tr.trace(&sfx("ffn_out"), &ffn);
-            self.hc_combine(res, &ffn, &inject);
-            tr.trace(&sfx("l_last"), res);
-        }
-        Ok(())
+            },
+            |il, cur, out| {
+                moe_forward(
+                    &self.layers[il].moe,
+                    cur,
+                    hp.n_expert_used,
+                    out,
+                    &mut |_, _| {},
+                );
+            },
+            tr,
+        )
     }
 
     /// The output norm and the output matrix on the stream after the last layer: the logits (S19-R087 G6a).
@@ -1127,32 +1159,35 @@ impl<'a> Qwen4Exp<'a> {
                 }
             }
         }
+        // the layer loop runs over the plan (S17-R002, pass 8); the per-layer embedding of each row, the stream reads and
+        // writes and the chunk calls are the model's own, as before
+        let base = st.pos;
         let mut no = NoTrace;
-        for (il, layer) in self.layers.iter().enumerate() {
-            if let (Some(w), Some(ph)) = (&layer.ple, &hp.ple) {
-                for (ti, emb) in ple_embs.iter().enumerate() {
-                    if let Some(emb) = emb {
-                        self.ple_block(
-                            w,
-                            ph,
-                            st,
-                            emb,
-                            &mut res[ti * dh..(ti + 1) * dh],
-                            &mut no,
-                            il,
-                        );
+        hyper_batch_layers(
+            &self.plan,
+            self,
+            e,
+            t,
+            |il, res| {
+                if let (Some(w), Some(ph)) = (&self.layers[il].ple, &hp.ple) {
+                    for (ti, emb) in ple_embs.iter().enumerate() {
+                        if let Some(emb) = emb {
+                            self.ple_block(
+                                w,
+                                ph,
+                                &mut st.ple_hist,
+                                emb,
+                                &mut res[ti * dh..(ti + 1) * dh],
+                                &mut no,
+                                il,
+                            );
+                        }
                     }
                 }
-            }
-            let mut cur = vec![0f32; t * e];
-            let mut inject = vec![vec![]; t];
-            for ti in 0..t {
-                let (c, inj) = self.hc_mix(&layer.hc_attn, &res[ti * dh..(ti + 1) * dh]);
-                cur[ti * e..(ti + 1) * e].copy_from_slice(&c);
-                inject[ti] = inj;
-            }
-            let mut mixed = vec![0f32; t * e];
-            match (&layer.mixer, &mut st.layers[il]) {
+            },
+            &mut st.layers,
+            &mut res,
+            |il, state, cur, rows, mixed| match (&self.layers[il].mixer, state) {
                 (
                     Mixer::Linear {
                         qkv,
@@ -1167,25 +1202,26 @@ impl<'a> Qwen4Exp<'a> {
                     },
                     LayerState::Linear(ls),
                 ) => {
+                    let w = LinearWeights {
+                        qkv,
+                        gate,
+                        conv_w,
+                        dt_bias,
+                        a,
+                        beta,
+                        alpha,
+                        norm,
+                        out,
+                    };
                     linear_batch(
                         &hp.linear,
                         ls,
-                        &LinearWeights {
-                            qkv,
-                            gate,
-                            conv_w,
-                            dt_bias,
-                            a,
-                            beta,
-                            alpha,
-                            norm,
-                            out,
-                        },
-                        &cur,
-                        t,
+                        &w,
+                        cur,
+                        rows,
                         hp.eps,
                         OutGate::Sigmoid,
-                        &mut mixed,
+                        mixed,
                     );
                 }
                 (
@@ -1201,7 +1237,7 @@ impl<'a> Qwen4Exp<'a> {
                     LayerState::Attn(cache),
                 ) => {
                     let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
-                    let mut att = vec![0f32; t * hd * nh];
+                    let mut att = vec![0f32; rows * hd * nh];
                     attn_batch(
                         &AttnWeights {
                             q,
@@ -1219,44 +1255,23 @@ impl<'a> Qwen4Exp<'a> {
                         hp.eps,
                         hp.n_rot,
                         self.rope_scaling,
-                        &cur,
-                        t,
-                        st.pos,
+                        cur,
+                        rows,
+                        base,
                         self.rope_sections.as_ref(),
                         |cache, x, pos| {
                             self.sparse_cells(il, index.as_ref(), cache, x, pos, &mut NoTrace)
                         },
                         &mut att,
                     );
-                    o.matmul(&att, t, &mut mixed);
+                    o.matmul(&att, rows, mixed);
                 }
                 _ => unreachable!("state kind always matches the layer kind"),
-            }
-            ensure_finite(&mixed, il, "mixer output")?;
-            for ti in 0..t {
-                self.hc_combine(
-                    &mut res[ti * dh..(ti + 1) * dh],
-                    &mixed[ti * e..(ti + 1) * e],
-                    &inject[ti],
-                );
-            }
-            let mut cur = vec![0f32; t * e];
-            for ti in 0..t {
-                let (c, inj) = self.hc_mix(&layer.hc_ffn, &res[ti * dh..(ti + 1) * dh]);
-                cur[ti * e..(ti + 1) * e].copy_from_slice(&c);
-                inject[ti] = inj;
-            }
-            let mut ffn = vec![0f32; t * e];
-            moe_forward_batch(&layer.moe, &cur, t, hp.n_expert_used, &mut ffn);
-            ensure_finite(&ffn, il, "expert output")?;
-            for ti in 0..t {
-                self.hc_combine(
-                    &mut res[ti * dh..(ti + 1) * dh],
-                    &ffn[ti * e..(ti + 1) * e],
-                    &inject[ti],
-                );
-            }
-        }
+            },
+            |il, cur, rows, out| {
+                moe_forward_batch(&self.layers[il].moe, cur, rows, hp.n_expert_used, out);
+            },
+        )?;
         let first = if all_rows { 0 } else { t - 1 };
         let rows = t - first;
         let mut fin = vec![0f32; rows * e];
@@ -1326,7 +1341,7 @@ impl<'a> Qwen4Exp<'a> {
         &self,
         w: &PleWeights,
         p: &PleHp,
-        st: &mut SeqState4,
+        hist: &mut [f32],
         emb: &[f32],
         res: &mut [f32],
         tr: &mut dyn Tracer,
@@ -1383,16 +1398,16 @@ impl<'a> Qwen4Exp<'a> {
                 let xv = if back == 0 {
                     normalized[ch]
                 } else {
-                    st.ple_hist[(hist_cols - back) * dh + ch]
+                    hist[(hist_cols - back) * dh + ch]
                 };
                 // weights are stored [kernel][channel]-major: ple_conv1d dims [kernel, dh] -> index ch*kernel + k
                 conv[ch] += w.conv_w[ch * kern + k] * xv;
             }
         }
         // shift the history and append the current column
-        st.ple_hist.copy_within(dh.., 0);
+        hist.copy_within(dh.., 0);
         let tail = (hist_cols - 1) * dh;
-        st.ple_hist[tail..tail + dh].copy_from_slice(&normalized);
+        hist[tail..tail + dh].copy_from_slice(&normalized);
         conv.iter_mut().for_each(|v| *v = silu(*v));
         tr.trace(&format!("ple_conv_out-{il}"), &conv);
         for i in 0..dh {

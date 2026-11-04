@@ -657,6 +657,320 @@ pub(crate) fn attn_batch_layers<'a>(
     Ok(x)
 }
 
+/// The per-token loop of a plain-residual model (`qwen35moe`), driven by its [`LayerPlan`] (S17-R002, pass 8): for each
+/// layer of `layers` the plan's kinds are checked (a SiLU-gated delta net or gated dense attention with QK-norm, plain
+/// residuals, no PLE), then the input norm, `mixer` (the model's delta-net or attention arm; it writes the mixer output
+/// and traces its own stages), the residual add, the post-mixer norm, `ffn` (the model's routed MoE with its shared
+/// expert; it writes the FFN output and traces its own stages), and the FFN residual. `x` holds the layer input on entry
+/// and the layer output on return.
+///
+/// `norms(il)` returns the input norm and the post-mixer norm of layer `il`. The driver traces `attn_norm`,
+/// `attn_residual`, `attn_post_norm`, `ffn_out` and `l_out` (each with the layer suffix), each guarded by
+/// [`Tracer::enabled`]. The attention output is checked after its trace point, the expert output after `ffn_out`, as the
+/// model's former inline loop did.
+///
+/// # Errors
+/// [`ModelError::NonFinite`] from the attention output or the expert output (the state must then be discarded).
+///
+/// # Panics
+/// If `layers` is not inside `0..plan.layers.len()`, or a planned layer is not one of the kinds above. The mixer closure
+/// checks that its state is the kind its layer's weights need.
+#[allow(clippy::too_many_arguments)] // the loop: plan, eps, norms, states, input, range, two closures, tracer
+pub(crate) fn plain_token_layers<'a>(
+    plan: &LayerPlan,
+    eps: f32,
+    norms: impl Fn(usize) -> (&'a [f32], &'a [f32]),
+    states: &mut [LayerState],
+    x: &mut [f32],
+    layers: Range<usize>,
+    mut mixer: impl FnMut(usize, &mut LayerState, &[f32], &mut [f32], &mut dyn Tracer),
+    mut ffn: impl FnMut(usize, &[f32], &mut [f32], &mut dyn Tracer),
+    tr: &mut dyn Tracer,
+) -> Result<(), ModelError> {
+    assert!(
+        layers.start <= layers.end && layers.end <= plan.layers.len(),
+        "layer range {layers:?} outside 0..{}",
+        plan.layers.len()
+    );
+    let e = x.len();
+    let mut cur = vec![0f32; e];
+    for il in layers {
+        let kind = plan.layers[il];
+        assert!(
+            matches!(
+                kind.mixer,
+                Mixer::Linear { silu_out: true }
+                    | Mixer::Attention {
+                        gated: true,
+                        qk_norm: true,
+                        bias: false,
+                        sparse: false,
+                    }
+            ) && kind.residual == Residual::Plain
+                && !kind.ple,
+            "layer {il}: the plain-residual loop runs a SiLU-gated delta net or gated dense attention with plain residuals"
+        );
+        let (attn_norm, post_norm) = norms(il);
+        rms_norm_weighted(x, attn_norm, eps, &mut cur);
+        if tr.enabled() {
+            tr.trace(&format!("attn_norm-{il}"), &cur);
+        }
+        let mut mixed = vec![0f32; e];
+        mixer(il, &mut states[il], &cur, &mut mixed, tr);
+        for (m, &r) in mixed.iter_mut().zip(x.iter()) {
+            *m += r;
+        }
+        if tr.enabled() {
+            tr.trace(&format!("attn_residual-{il}"), &mixed);
+        }
+        ensure_finite(&mixed, il, "attention output")?;
+        rms_norm_weighted(&mixed, post_norm, eps, &mut cur);
+        if tr.enabled() {
+            tr.trace(&format!("attn_post_norm-{il}"), &cur);
+        }
+        let mut moe_out = vec![0f32; e];
+        ffn(il, &cur, &mut moe_out, tr);
+        if tr.enabled() {
+            tr.trace(&format!("ffn_out-{il}"), &moe_out);
+        }
+        ensure_finite(&moe_out, il, "expert output")?;
+        for ((xo, &f), &r) in x.iter_mut().zip(&moe_out).zip(&mixed) {
+            *xo = f + r;
+        }
+        if tr.enabled() {
+            tr.trace(&format!("l_out-{il}"), x);
+        }
+    }
+    Ok(())
+}
+
+/// The chunked loop of a plain-residual model (`qwen35moe`), driven by its [`LayerPlan`] (S17-R002, pass 8): the per-token
+/// loop of [`plain_token_layers`] for `t` rows at once. `x` holds the `t` input rows (`e` values each) on entry and the
+/// layer outputs on return. `mixer` gets the normalised chunk and fills the mixer output for the chunk (the model's
+/// projections and attention, which runs row by row inside the model). `ffn` gets the normalised chunk and fills the
+/// chunk's FFN output. Every layer of the plan runs. The operation order is that of the model's former inline chunk loop.
+///
+/// # Errors
+/// [`ModelError::NonFinite`] from the attention output or the expert output (the state must then be discarded).
+///
+/// # Panics
+/// If `x` is not `t * e` long, or a planned layer is not one of the kinds [`plain_token_layers`] runs.
+#[allow(clippy::too_many_arguments)] // the loop: plan, eps, norms, states, chunk, width, rows, two closures
+pub(crate) fn plain_batch_layers<'a>(
+    plan: &LayerPlan,
+    eps: f32,
+    norms: impl Fn(usize) -> (&'a [f32], &'a [f32]),
+    states: &mut [LayerState],
+    x: &mut [f32],
+    e: usize,
+    t: usize,
+    mut mixer: impl FnMut(usize, &mut LayerState, &[f32], usize, &mut [f32]),
+    mut ffn: impl FnMut(usize, &[f32], usize, &mut [f32]),
+) -> Result<(), ModelError> {
+    assert_eq!(x.len(), t * e, "chunk width");
+    let (mut cur, mut mixed) = (vec![0f32; t * e], vec![0f32; t * e]);
+    for (il, &kind) in plan.layers.iter().enumerate() {
+        assert!(
+            matches!(
+                kind.mixer,
+                Mixer::Linear { silu_out: true }
+                    | Mixer::Attention {
+                        gated: true,
+                        qk_norm: true,
+                        bias: false,
+                        sparse: false,
+                    }
+            ) && kind.residual == Residual::Plain
+                && !kind.ple,
+            "layer {il}: the plain-residual loop runs a SiLU-gated delta net or gated dense attention with plain residuals"
+        );
+        let (attn_norm, post_norm) = norms(il);
+        for (c, xi) in cur.chunks_mut(e).zip(x.chunks(e)) {
+            rms_norm_weighted(xi, attn_norm, eps, c);
+        }
+        mixer(il, &mut states[il], &cur, t, &mut mixed);
+        for (m, &r) in mixed.iter_mut().zip(x.iter()) {
+            *m += r;
+        }
+        ensure_finite(&mixed, il, "attention output")?;
+        for (c, mi) in cur.chunks_mut(e).zip(mixed.chunks(e)) {
+            rms_norm_weighted(mi, post_norm, eps, c);
+        }
+        let mut moe_out = vec![0f32; t * e];
+        ffn(il, &cur, t, &mut moe_out);
+        ensure_finite(&moe_out, il, "expert output")?;
+        for ((xo, &f), &r) in x.iter_mut().zip(&moe_out).zip(&mixed) {
+            *xo = f + r;
+        }
+    }
+    Ok(())
+}
+
+/// The hyper-connection stream operations of a model (`qwen4exp`), as the hyper-connection drivers call them (S17-R002,
+/// pass 8): `mix` reads a layer's attention (`ffn = false`) or FFN (`ffn = true`) site from the streams and returns the
+/// mixed input and the per-stream inject weights; `combine` writes a block's output back into the streams.
+pub(crate) trait HyperStreams {
+    /// The mixed `e`-value input and the `h` inject weights of layer `il`'s attention or FFN site, read from `res`.
+    fn mix(&self, il: usize, ffn: bool, res: &[f32]) -> (Vec<f32>, Vec<f32>);
+    /// Adds `block_out` to every stream of `res`, weighted by `inject`.
+    fn combine(&self, res: &mut [f32], block_out: &[f32], inject: &[f32]);
+}
+
+/// The per-token loop of a hyper-connection model (`qwen4exp`), driven by its [`LayerPlan`] (S17-R002, pass 8): for each
+/// layer of `layers` the plan's kinds are checked (a sigmoid-gated delta net or gated dense attention with QK-norm, hyper-
+/// connection residuals), then the per-layer embedding `ple` if the plan has one there, the attention-site read, `mixer`
+/// (the model's delta-net or attention arm; it writes the mixer output and traces its own stages), the check on the mixer
+/// output, the attention-site write, the FFN-site read, `ffn` (the model's routed MoE; it writes the FFN output), the check
+/// on the expert output, the `ffn_out` trace, and the FFN-site write. `res` holds the `h` streams (`e` values each) on entry
+/// and the layer output on return.
+///
+/// The driver traces `ffn_out` and `l_last` (each with the layer suffix), guarded by [`Tracer::enabled`]. `ple` gets the
+/// layer index, the streams and the tracer; the model decides which layers it applies it to (the first layer's is applied
+/// by the embedding, not by this loop).
+///
+/// # Errors
+/// [`ModelError::NonFinite`] from the mixer output or the expert output (the state must then be discarded).
+///
+/// # Panics
+/// If `layers` is not inside `0..plan.layers.len()`, `res` is not a whole number of `e`-wide streams, or a planned layer is
+/// not one of the kinds above.
+#[allow(clippy::too_many_arguments)] // the loop: plan, streams, width, PLE hook, states, streams, range, two closures, tracer
+pub(crate) fn hyper_token_layers<H: HyperStreams>(
+    plan: &LayerPlan,
+    hc: &H,
+    e: usize,
+    mut ple: impl FnMut(usize, &mut [f32], &mut dyn Tracer),
+    states: &mut [LayerState],
+    res: &mut [f32],
+    layers: Range<usize>,
+    mut mixer: impl FnMut(usize, &mut LayerState, &[f32], &mut [f32], &mut dyn Tracer),
+    mut ffn: impl FnMut(usize, &[f32], &mut [f32]),
+    tr: &mut dyn Tracer,
+) -> Result<(), ModelError> {
+    assert!(
+        layers.start <= layers.end && layers.end <= plan.layers.len(),
+        "layer range {layers:?} outside 0..{}",
+        plan.layers.len()
+    );
+    assert!(e > 0 && res.len().is_multiple_of(e), "stream width");
+    for il in layers {
+        let kind = plan.layers[il];
+        assert!(
+            matches!(
+                kind.mixer,
+                Mixer::Linear { silu_out: false }
+                    | Mixer::Attention {
+                        gated: true,
+                        qk_norm: true,
+                        bias: false,
+                        ..
+                    }
+            ) && kind.residual == Residual::HyperConnection,
+            "layer {il}: the hyper-connection loop runs a sigmoid-gated delta net or gated attention with hyper-connection residuals"
+        );
+        if kind.ple {
+            ple(il, res, tr);
+        }
+        let (cur, inject) = hc.mix(il, false, res);
+        let mut mixed = vec![0f32; e];
+        mixer(il, &mut states[il], &cur, &mut mixed, tr);
+        ensure_finite(&mixed, il, "mixer output")?;
+        hc.combine(res, &mixed, &inject);
+        let (cur, inject) = hc.mix(il, true, res);
+        let mut moe_out = vec![0f32; e];
+        ffn(il, &cur, &mut moe_out);
+        ensure_finite(&moe_out, il, "expert output")?;
+        if tr.enabled() {
+            tr.trace(&format!("ffn_out-{il}"), &moe_out);
+        }
+        hc.combine(res, &moe_out, &inject);
+        if tr.enabled() {
+            tr.trace(&format!("l_last-{il}"), res);
+        }
+    }
+    Ok(())
+}
+
+/// The chunked loop of a hyper-connection model (`qwen4exp`): [`hyper_token_layers`] for `t` token streams at once. `res`
+/// holds the `t` stream sets (`h * e` values each) on entry and the layer outputs on return. `ple` gets the layer index and
+/// the whole chunk's streams and applies the layer's per-layer embedding to each row (the model keeps the embeddings'
+/// per-row history). `mixer` gets the normalised chunk and fills the mixer output for the chunk; `ffn` likewise for the
+/// FFN output. The per-row stream reads and writes and the chunk's operations are those of the model's former inline loop.
+///
+/// # Errors
+/// [`ModelError::NonFinite`] from the mixer output or the expert output (the state must then be discarded).
+///
+/// # Panics
+/// If `res` is not `t` stream sets of `h * e` values, or a planned layer is not one of the kinds [`hyper_token_layers`] runs.
+#[allow(clippy::too_many_arguments)] // the loop: plan, streams, widths, PLE hook, states, chunk, two closures
+pub(crate) fn hyper_batch_layers<H: HyperStreams>(
+    plan: &LayerPlan,
+    hc: &H,
+    e: usize,
+    t: usize,
+    mut ple: impl FnMut(usize, &mut [f32]),
+    states: &mut [LayerState],
+    res: &mut [f32],
+    mut mixer: impl FnMut(usize, &mut LayerState, &[f32], usize, &mut [f32]),
+    mut ffn: impl FnMut(usize, &[f32], usize, &mut [f32]),
+) -> Result<(), ModelError> {
+    assert!(t > 0 && res.len().is_multiple_of(t), "chunk streams");
+    let dh = res.len() / t;
+    assert!(e > 0 && dh.is_multiple_of(e), "stream width");
+    for (il, &kind) in plan.layers.iter().enumerate() {
+        assert!(
+            matches!(
+                kind.mixer,
+                Mixer::Linear { silu_out: false }
+                    | Mixer::Attention {
+                        gated: true,
+                        qk_norm: true,
+                        bias: false,
+                        ..
+                    }
+            ) && kind.residual == Residual::HyperConnection,
+            "layer {il}: the hyper-connection loop runs a sigmoid-gated delta net or gated attention with hyper-connection residuals"
+        );
+        if kind.ple {
+            ple(il, res);
+        }
+        let mut cur = vec![0f32; t * e];
+        let mut inject = vec![vec![]; t];
+        for ti in 0..t {
+            let (c, inj) = hc.mix(il, false, &res[ti * dh..(ti + 1) * dh]);
+            cur[ti * e..(ti + 1) * e].copy_from_slice(&c);
+            inject[ti] = inj;
+        }
+        let mut mixed = vec![0f32; t * e];
+        mixer(il, &mut states[il], &cur, t, &mut mixed);
+        ensure_finite(&mixed, il, "mixer output")?;
+        for ti in 0..t {
+            hc.combine(
+                &mut res[ti * dh..(ti + 1) * dh],
+                &mixed[ti * e..(ti + 1) * e],
+                &inject[ti],
+            );
+        }
+        let mut cur = vec![0f32; t * e];
+        for ti in 0..t {
+            let (c, inj) = hc.mix(il, true, &res[ti * dh..(ti + 1) * dh]);
+            cur[ti * e..(ti + 1) * e].copy_from_slice(&c);
+            inject[ti] = inj;
+        }
+        let mut moe_out = vec![0f32; t * e];
+        ffn(il, &cur, t, &mut moe_out);
+        ensure_finite(&moe_out, il, "expert output")?;
+        for ti in 0..t {
+            hc.combine(
+                &mut res[ti * dh..(ti + 1) * dh],
+                &moe_out[ti * e..(ti + 1) * e],
+                &inject[ti],
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Adds `b` to every `b.len()`-long row of `x` when there is a bias. The same loop as `qwen2moe::add_bias`, on a slice.
 fn add_bias_slice(x: &mut [f32], b: Option<&[f32]>) {
     if let Some(b) = b {

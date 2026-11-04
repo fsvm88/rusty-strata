@@ -832,3 +832,8 @@ Status values: todo / in progress / done / blocked (needs a user decision).
 ## S17 pass 7 (branch worktree-agent-a1c6a85d53913f437; Sonnet-directed, behaviour-preserving)
 - Built: the per-token and chunked loops of qwen3moe, qwen2moe, mixtral run over `LayerPlan` via `blocks::attn_token_layers` / `attn_batch_layers` (commits 37cbd07, f43628d, 09f9084, f0b32d8). Snapshot harness (592 lines) byte-identical after each step; one-ulp probes moved the expected lines; gate green.
 - Not done: the qwen35moe/qwen4exp loops (hand-wired, not started in this pass); plan not cached in the struct (per-call Vec, not timed). Spec S17 "R002 status (pass 7)" and ai-docs/README.md updated.
+
+## S17 pass 8 (branch worktree-agent-a562d620c3c0a699f; Sonnet-directed, behaviour-preserving)
+- Built: every model's `LayerPlan` is built once at load (field `plan`, commit 26d1550); the `qwen35moe` per-token and chunked loops run over the plan through `blocks::plain_token_layers` / `plain_batch_layers` (158ea51, 8a41ea5); the `qwen4exp` per-token and chunked loops through `blocks::hyper_token_layers` / `hyper_batch_layers` with the `HyperStreams` trait (f704d5c, 37a131c). Snapshot harness (592 lines) byte-identical after each step; one-ulp probes moved exactly the expected lines (spec S17, R002 status pass 8).
+- Not done / blocked: none blocked. The `LayerPlan`-as-data end state is partial (the drivers take each model's closures). No real-model run, no GPU.
+- Gate: fmt, clippy workspace, workspace tests (249 ok) after each commit; the harness is kept outside the tree and not committed.
