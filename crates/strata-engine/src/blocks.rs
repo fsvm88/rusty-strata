@@ -891,6 +891,86 @@ pub(crate) fn hyper_token_layers<H: HyperStreams>(
     Ok(())
 }
 
+/// The chunked loop of a hyper-connection model (`qwen4exp`): [`hyper_token_layers`] for `t` token streams at once. `res`
+/// holds the `t` stream sets (`h * e` values each) on entry and the layer outputs on return. `ple` gets the layer index and
+/// the whole chunk's streams and applies the layer's per-layer embedding to each row (the model keeps the embeddings'
+/// per-row history). `mixer` gets the normalised chunk and fills the mixer output for the chunk; `ffn` likewise for the
+/// FFN output. The per-row stream reads and writes and the chunk's operations are those of the model's former inline loop.
+///
+/// # Errors
+/// [`ModelError::NonFinite`] from the mixer output or the expert output (the state must then be discarded).
+///
+/// # Panics
+/// If `res` is not `t` stream sets of `h * e` values, or a planned layer is not one of the kinds [`hyper_token_layers`] runs.
+#[allow(clippy::too_many_arguments)] // the loop: plan, streams, widths, PLE hook, states, chunk, two closures
+pub(crate) fn hyper_batch_layers<H: HyperStreams>(
+    plan: &LayerPlan,
+    hc: &H,
+    e: usize,
+    t: usize,
+    mut ple: impl FnMut(usize, &mut [f32]),
+    states: &mut [LayerState],
+    res: &mut [f32],
+    mut mixer: impl FnMut(usize, &mut LayerState, &[f32], usize, &mut [f32]),
+    mut ffn: impl FnMut(usize, &[f32], usize, &mut [f32]),
+) -> Result<(), ModelError> {
+    assert!(t > 0 && res.len().is_multiple_of(t), "chunk streams");
+    let dh = res.len() / t;
+    assert!(e > 0 && dh.is_multiple_of(e), "stream width");
+    for (il, &kind) in plan.layers.iter().enumerate() {
+        assert!(
+            matches!(
+                kind.mixer,
+                Mixer::Linear { silu_out: false }
+                    | Mixer::Attention {
+                        gated: true,
+                        qk_norm: true,
+                        bias: false,
+                        ..
+                    }
+            ) && kind.residual == Residual::HyperConnection,
+            "layer {il}: the hyper-connection loop runs a sigmoid-gated delta net or gated attention with hyper-connection residuals"
+        );
+        if kind.ple {
+            ple(il, res);
+        }
+        let mut cur = vec![0f32; t * e];
+        let mut inject = vec![vec![]; t];
+        for ti in 0..t {
+            let (c, inj) = hc.mix(il, false, &res[ti * dh..(ti + 1) * dh]);
+            cur[ti * e..(ti + 1) * e].copy_from_slice(&c);
+            inject[ti] = inj;
+        }
+        let mut mixed = vec![0f32; t * e];
+        mixer(il, &mut states[il], &cur, t, &mut mixed);
+        ensure_finite(&mixed, il, "mixer output")?;
+        for ti in 0..t {
+            hc.combine(
+                &mut res[ti * dh..(ti + 1) * dh],
+                &mixed[ti * e..(ti + 1) * e],
+                &inject[ti],
+            );
+        }
+        let mut cur = vec![0f32; t * e];
+        for ti in 0..t {
+            let (c, inj) = hc.mix(il, true, &res[ti * dh..(ti + 1) * dh]);
+            cur[ti * e..(ti + 1) * e].copy_from_slice(&c);
+            inject[ti] = inj;
+        }
+        let mut moe_out = vec![0f32; t * e];
+        ffn(il, &cur, t, &mut moe_out);
+        ensure_finite(&moe_out, il, "expert output")?;
+        for ti in 0..t {
+            hc.combine(
+                &mut res[ti * dh..(ti + 1) * dh],
+                &moe_out[ti * e..(ti + 1) * e],
+                &inject[ti],
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Adds `b` to every `b.len()`-long row of `x` when there is a bias. The same loop as `qwen2moe::add_bias`, on a slice.
 fn add_bias_slice(x: &mut [f32], b: Option<&[f32]>) {
     if let Some(b) = b {
