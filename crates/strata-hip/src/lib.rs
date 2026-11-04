@@ -1082,6 +1082,68 @@ impl Hip {
         })
     }
 
+    /// Selects the QSA cells of one query on the device, in the order of `strata_engine::qsa::selection` (S04-R060,
+    /// S19-R111): the ranks of the complete blocks (`scores`, one per block) are computed, then the ascending cell list
+    /// is written to `cells` (`i32`, `width` values). Nothing is read back: the count is `width` (returned), because
+    /// with `n_cells > width` the budget always ends inside the blocks (`whole < n_blocks`).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `n_cells <= width` (the dense case selects nothing), the ratio is zero, the budget
+    /// does not fit, or a buffer is too small; [`HipError::Hip`] on a launch failure.
+    pub fn qsa_select(
+        &self,
+        scores: &Buffer,
+        rank: &Buffer,
+        cells: &Buffer,
+        n_cells: usize,
+        ratio: usize,
+        width: usize,
+    ) -> Result<usize, HipError> {
+        if ratio == 0 || n_cells <= width {
+            return Err(HipError::Invalid(
+                "QSA selection needs a ratio and more cells than the width".into(),
+            ));
+        }
+        let tail = n_cells % ratio;
+        let n_blocks = (n_cells - tail) / ratio;
+        let Some(budget) = width.checked_sub(tail) else {
+            return Err(HipError::Invalid("QSA width below the tail".into()));
+        };
+        let (whole, rest) = (budget / ratio, budget % ratio);
+        if whole >= n_blocks {
+            return Err(HipError::Invalid(
+                "QSA budget reaches past the blocks".into(),
+            ));
+        }
+        if n_blocks * 4 > scores.bytes || n_blocks * 4 > rank.bytes || width * 4 > cells.bytes {
+            return Err(HipError::Invalid("QSA buffers too small".into()));
+        }
+        // SAFETY: the checked buffers hold `n_blocks` scores and ranks and `width` cells; the kernels index only those.
+        check("qsa_rank", unsafe {
+            ffi::strata_hip_qsa_rank(
+                scores.ptr.cast(),
+                n_blocks as i32,
+                rank.ptr.cast(),
+                self.stream,
+            )
+        })?;
+        // SAFETY: as above; the items are the blocks and the `tail` cells, the cell writes stay below `width`.
+        check("qsa_cells", unsafe {
+            ffi::strata_hip_qsa_cells(
+                rank.ptr.cast(),
+                n_blocks as i32,
+                ratio as i32,
+                whole as i32,
+                rest as i32,
+                tail as i32,
+                budget as i32,
+                cells.ptr.cast(),
+                self.stream,
+            )
+        })?;
+        Ok(width)
+    }
+
     /// PLE per-stream gates from the key and query.
     ///
     /// # Errors

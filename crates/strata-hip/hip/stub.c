@@ -37,6 +37,8 @@ int strata_hip_copy_at(const float* src, float* dst, int at, int n, void* stream
 int strata_hip_indexer_append(float* raw, const float* k, int pos, int dim, void* stream) { (void)raw; (void)k; (void)pos; (void)dim; (void)stream; return STUB; }
 int strata_hip_indexer_pool(const float* raw, int first, int ratio, int dim, float* out, void* stream) { (void)raw; (void)first; (void)ratio; (void)dim; (void)out; (void)stream; return STUB; }
 int strata_hip_indexer_scores(const float* qn, const float* pooled, int n_blocks, int n_head, int dim, float* scores, void* stream) { (void)qn; (void)pooled; (void)n_blocks; (void)n_head; (void)dim; (void)scores; (void)stream; return STUB; }
+int strata_hip_qsa_rank(const float* scores, int n_blocks, int* rank, void* stream) { (void)scores; (void)n_blocks; (void)rank; (void)stream; return STUB; }
+int strata_hip_qsa_cells(const int* rank, int n_blocks, int ratio, int whole, int rest, int rem, int budget, int* cells, void* stream) { (void)rank; (void)n_blocks; (void)ratio; (void)whole; (void)rest; (void)rem; (void)budget; (void)cells; (void)stream; return STUB; }
 int strata_hip_ple_gates(const float* key, const float* query, int e, int h, float scale, float* gates, void* stream) { (void)key; (void)query; (void)e; (void)h; (void)scale; (void)gates; (void)stream; return STUB; }
 int strata_hip_ple_gated(const float* value, const float* gates, int e, int h, float* gated, void* stream) { (void)value; (void)gates; (void)e; (void)h; (void)gated; (void)stream; return STUB; }
 int strata_hip_ple_conv(float* hist, const float* normalized, const float* w, float* out, int dh, int kern, int dil, void* stream) { (void)hist; (void)normalized; (void)w; (void)out; (void)dh; (void)kern; (void)dil; (void)stream; return STUB; }

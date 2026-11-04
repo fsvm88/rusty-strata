@@ -3218,6 +3218,85 @@ int strata_hip_indexer_scores(const float* qn, const float* pooled, int n_blocks
     return int(hipGetLastError());
 }
 
+// QSA cell selection on the device (S04-R060, S19-R111): the order of `strata_engine::qsa::selection`.
+// rank[b] = #{c : s_c > s_b} + #{c < b : s_c == s_b} is the block's position in the CPU's sort (score descending, equal
+// scores by lower block index). The scores are never NaN (every term is max(dot, 0)), so this is a total order and the
+// ranks are a permutation of 0 .. n_blocks-1. One thread per block; the scores go through a 256-entry LDS tile.
+__global__ void k_qsa_rank(const float* scores, int n_blocks, int* rank) {
+    __shared__ float tile[256];
+    const int b = blockIdx.x * 256 + threadIdx.x;
+    const bool live = b < n_blocks;
+    const float sb = live ? scores[b] : 0.0f;
+    int r = 0;
+    for (int base = 0; base < n_blocks; base += 256) {
+        const int c = base + int(threadIdx.x);
+        tile[threadIdx.x] = c < n_blocks ? scores[c] : 0.0f;
+        __syncthreads();
+        if (live) {
+            const int m = min(256, n_blocks - base);
+            for (int j = 0; j < m; ++j) {
+                const float sc = tile[j];
+                r += (sc > sb || (sc == sb && base + j < b)) ? 1 : 0;
+            }
+        }
+        __syncthreads();
+    }
+    if (live) {
+        rank[b] = r;
+    }
+}
+
+// The selected cells, ascending, as the CPU lists them. A block with rank < whole contributes its `ratio` cells, the
+// block with rank == whole its first `rest` cells; the blocks land in block order (the offset of block g is the sum of
+// the counts of the blocks before it, one tile loop per thread), then the tail cells (n_blocks * ratio ..) at `budget`.
+// Items: thread g < n_blocks is block g, thread n_blocks + i is tail cell i (rem = the incomplete tail's length).
+__global__ void k_qsa_cells(const int* rank, int n_blocks, int ratio, int whole, int rest, int rem, int budget,
+                            int* cells) {
+    __shared__ int tile[256];
+    const int g = blockIdx.x * 256 + int(threadIdx.x);
+    const bool block_item = g < n_blocks;
+    int pre = 0;
+    for (int base = 0; base < n_blocks; base += 256) {
+        const int b = base + int(threadIdx.x);
+        int v = 0;
+        if (b < n_blocks) {
+            const int r = rank[b];
+            v = r < whole ? ratio : (r == whole ? rest : 0);
+        }
+        tile[threadIdx.x] = v;
+        __syncthreads();
+        if (block_item) {
+            const int m = min(256, max(0, g - base));
+            for (int j = 0; j < m; ++j) {
+                pre += tile[j];
+            }
+        }
+        __syncthreads();
+    }
+    if (block_item) {
+        const int r = rank[g];
+        const int cnt = r < whole ? ratio : (r == whole ? rest : 0);
+        for (int j = 0; j < cnt; ++j) {
+            cells[pre + j] = g * ratio + j;
+        }
+    } else if (g < n_blocks + rem) {
+        const int i = g - n_blocks;
+        cells[budget + i] = n_blocks * ratio + i;
+    }
+}
+
+int strata_hip_qsa_rank(const float* scores, int n_blocks, int* rank, void* stream) {
+    k_qsa_rank<<<(n_blocks + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(scores, n_blocks, rank);
+    return int(hipGetLastError());
+}
+
+int strata_hip_qsa_cells(const int* rank, int n_blocks, int ratio, int whole, int rest, int rem, int budget, int* cells,
+                         void* stream) {
+    k_qsa_cells<<<(n_blocks + rem + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        rank, n_blocks, ratio, whole, rest, rem, budget, cells);
+    return int(hipGetLastError());
+}
+
 int strata_hip_ple_gates(const float* key, const float* query, int e, int h, float scale, float* gates, void* stream) {
     k_ple_gates<<<h, 1, 0, reinterpret_cast<hipStream_t>(stream)>>>(key, query, e, h, scale, gates);
     return int(hipGetLastError());

@@ -213,6 +213,23 @@ unsafe extern "C" {
         scores: *mut f32,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_qsa_rank(
+        scores: *const f32,
+        n_blocks: c_int,
+        rank: *mut c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_qsa_cells(
+        rank: *const c_int,
+        n_blocks: c_int,
+        ratio: c_int,
+        whole: c_int,
+        rest: c_int,
+        rem: c_int,
+        budget: c_int,
+        cells: *mut c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_ple_gates(
         key: *const f32,
         query: *const f32,
