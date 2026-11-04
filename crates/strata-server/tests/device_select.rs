@@ -341,3 +341,53 @@ fn the_hip_engine_takes_the_profile_keys_with_a_budget_and_needs_a_path_for_the_
         "the keys are accepted: {r}"
     );
 }
+
+// covers ADR 0021 (device.expert_profile): the wgpu engine refuses the key rather than ignoring it, on every build
+#[test]
+fn the_wgpu_engine_refuses_the_expert_profile_key_by_name() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen3moe");
+    let hook: Vec<String> = Vec::new();
+    let prof = d.path().join("p.strp");
+    let mut spec = request(DeviceKind::Gpu, &p, &hook);
+    spec.expert_profile = Some(prof.as_path());
+    spec.expert_cache_mib = Some(64);
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(
+        r.to_string().contains("device.expert_profile")
+            && r.to_string().contains("HIP engine only"),
+        "{r}"
+    );
+}
+
+// covers ADR 0021 (device.expert_profile): the HIP engine needs the budget, and reads the profile file at the choice
+#[cfg(feature = "hip")]
+#[test]
+fn the_hip_engine_refuses_an_expert_profile_without_a_budget_or_a_bad_file() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen3moe");
+    let hook: Vec<String> = Vec::new();
+    let prof = d.path().join("p.strp");
+    std::fs::write(&prof, b"not a profile at all, just bytes").unwrap();
+    let missing = d.path().join("missing.strp");
+    // no budget: refused by name
+    let mut spec = request(DeviceKind::Hip, &p, &hook);
+    spec.expert_profile = Some(prof.as_path());
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(
+        r.to_string()
+            .contains("device.expert_profile needs device.expert_cache_mib"),
+        "{r}"
+    );
+    // a budget, but the file is not a profile: refused at the choice, with the reader's message
+    spec.expert_cache_mib = Some(64);
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(
+        r.to_string().contains("device.expert_profile") && r.to_string().contains("bad magic"),
+        "{r}"
+    );
+    // a file that does not exist: refused at the choice, naming the path
+    spec.expert_profile = Some(missing.as_path());
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(r.to_string().contains("missing.strp"), "{r}");
+}

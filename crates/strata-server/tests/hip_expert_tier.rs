@@ -377,6 +377,64 @@ fn the_tier_keys_without_their_prerequisites_are_refused_at_open() {
     assert!(!prof.exists(), "a refusal writes nothing");
 }
 
+// covers ADR 0021 stage 2: a profile places the experts one by one and the text does not change; the hit rate is measured
+#[test]
+fn a_profile_places_the_experts_and_the_text_is_the_same() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), 81);
+    let reqs = [request(vec![5, 17, 3, 90], 6), request(vec![40, 41], 4)];
+    // every expert of the two layers ranked, the first ones hottest; two slots of ~768 KiB fit a 2 MiB budget
+    let counts: Vec<u64> = (0..16).map(|i| 100 - i as u64).collect();
+    let profile = Profile::from_counts(2, 8, 2, &counts);
+    let resident = HipEngine::open(&path, "hip", 64).expect("resident");
+    let placed = HipEngine::open_tiered(
+        &path,
+        "hip-placed",
+        64,
+        0,
+        None,
+        Some(2 << 20),
+        None,
+        KvFormat::F32,
+        None,
+        HipTier {
+            profile: Some(Arc::new(profile)),
+            profile_save: None,
+            profile_save_every: None,
+        },
+    )
+    .expect("open with a profile");
+    for req in &reqs {
+        let (want, want_stats) = gen_stats(&resident, req);
+        let (got, got_stats) = gen_stats(&placed, req);
+        assert_eq!(got, want, "the placed text equals the resident text");
+        assert_eq!(
+            want_stats.steps.expert_cache_hits, None,
+            "no budget: nothing counted"
+        );
+        // measured from the device counters, not derived from the placement: the rate is published
+        assert!(
+            !got_stats.steps.expert_counts_derived,
+            "per-expert counts are measured"
+        );
+        let uses = got_stats.steps.expert_cache_hits.unwrap_or(0)
+            + got_stats.steps.expert_cache_misses.unwrap_or(0);
+        assert!(uses > 0, "the routed uses are counted");
+        assert!(
+            got_stats.steps.expert_cache_misses.unwrap_or(0) > 0,
+            "some experts are not resident, so some uses miss"
+        );
+    }
+    assert!(
+        placed.counting_enabled(),
+        "a profile turns the route counters on"
+    );
+}
+
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]

@@ -1150,3 +1150,19 @@ fn expert_profile_save_every_is_typed_in_minutes() {
         );
     }
 }
+
+// covers ADR 0021 (device.expert_profile): a path string, unset by default, a typed error for a non-text value
+#[test]
+fn expert_profile_is_a_path_text_unset_by_default() {
+    let off = Config::from_toml("").unwrap();
+    assert_eq!(
+        off.device.expert_profile, None,
+        "unset: the per-tensor placement"
+    );
+    let c = Config::from_toml("[device]\nexpert_profile = \"learned.strp\"\n").unwrap();
+    assert_eq!(c.device.expert_profile.as_deref(), Some("learned.strp"));
+    let e = Config::from_toml("[device]\nexpert_profile = 3\n")
+        .expect_err("a number is not a path")
+        .to_string();
+    assert!(e.contains("device.expert_profile"), "{e}");
+}
