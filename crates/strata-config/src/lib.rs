@@ -347,6 +347,10 @@ pub struct DeviceCfg {
     /// one: the planner keeps the ranking's prefix that fits `expert_cache_mib`, and the rest stay in pinned host memory.
     /// HIP only, and it needs `expert_cache_mib`. Unset (the default) keeps the per-tensor placement.
     pub expert_profile: Option<String>,
+    /// The device segment size of the per-expert placement, in MiB (`expert_segment_mib`, S08-R016, ADR 0021 D5): each
+    /// segment holds the whole experts that fit in it. Unset is 512. At least 64 (the spec's minimum). Needs
+    /// `expert_profile`; the server refuses it without one.
+    pub expert_segment_mib: Option<u64>,
 }
 
 /// `[speculation]` (spec S13-R011). Config file only.

@@ -1,5 +1,10 @@
 # Session state (crash-resume journal)
 
+## ADR 0021 stage 2 follow-ups 1-3 (worktree agent-a8254ea1a3826befe, branch worktree-agent-a8254ea1a3826befe)
+- Done, one commit each (see `git log`): (1) S08-R015 a failed segment allocation replans (`expert_place::load_placed`, `Hip::alloc_segment`, hidden fault switches, `live_device_buffers` leak check; bf5ae66); (2) homes must fit `MemAvailable` (`mem_available_of`; d47a45a); (3) `device.expert_segment_mib` with the 64 MiB minimum (config, server, engine, CLI from config).
+- Evidence is synthetic only; ADR 0021 "Follow-up 1/2/3" sections have the tests and the mutation results (M1 replan removed, M2 partials forgotten, the MemTotal and minimum mutants). The first M2 run survived (three-slot segments leave no partial); fixed by one-slot segments.
+- Not done: real-file run; the 512 MiB default's VRAM and timing; wgpu untouched; no replan timing. Stages 3-5 still not started.
+
 ## ADR 0021 stage 2 (worktree agent-a8b8f1d5eb197a972, branch worktree-agent-a8b8f1d5eb197a972)
 - Built: per-expert HIP placement from `device.expert_profile` (planner `strata-hip/src/expert_place.rs`, pinned homes, segments, the stage 1 table, D9 counters, refusals), the config and server plumbing. Commits from `17c12be` on (see `git log`); the ADR 0021 "Stage 2 built" section has the evidence.
 - Gates run: `cargo fmt --all -- --check`, `clippy --workspace --all-targets -D warnings` (default and `gpu,strata-server/hip,strata-cli/hip`), stub `cargo check` (`ROCM_PATH=/nonexistent`). Device tests run serially: `expert_place_hip` (9 pass, 1 hand-run), stage 1 and the counter, qwen3moe, moe, rows and server tier suites. `scripts/ci.sh` NOT run (the user runs it).

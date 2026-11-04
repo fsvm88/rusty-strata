@@ -1107,6 +1107,7 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
             expert_profile_save: None,
             expert_profile_save_every: None,
             expert_profile: None,
+            expert_segment_mib: None,
             mtp_draft_vocab: a.mtp_draft_vocab.as_deref(),
             spec_adaptive: false,
             mtp_tuning: Default::default(),
@@ -2503,6 +2504,7 @@ fn serve(
     let expert_profile_save = cfg.and_then(|c| c.device.expert_profile_save.as_deref());
     let expert_profile_save_every = cfg.and_then(|c| c.device.expert_profile_save_every);
     let expert_profile = cfg.and_then(|c| c.device.expert_profile.as_deref());
+    let expert_segment_mib = cfg.and_then(|c| c.device.expert_segment_mib);
     let choice = strata_server::device::choose(
         &strata_server::device::DeviceRequest {
             kind,
@@ -2524,6 +2526,7 @@ fn serve(
             expert_profile_save: expert_profile_save.map(std::path::Path::new),
             expert_profile_save_every,
             expert_profile: expert_profile.map(std::path::Path::new),
+            expert_segment_mib,
             mtp_draft_vocab: mtp_draft_vocab.as_deref(),
             spec_adaptive,
             mtp_tuning,

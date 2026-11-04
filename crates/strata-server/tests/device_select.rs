@@ -54,6 +54,7 @@ fn request<'a>(kind: DeviceKind, path: &'a Path, hook: &'a [String]) -> DeviceRe
         expert_profile_save: None,
         expert_profile_save_every: None,
         expert_profile: None,
+        expert_segment_mib: None,
         mtp_tuning: Default::default(),
         before_load: hook,
     }
@@ -390,4 +391,31 @@ fn the_hip_engine_refuses_an_expert_profile_without_a_budget_or_a_bad_file() {
     spec.expert_profile = Some(missing.as_path());
     let r = reason(choose(&spec, Probe::Real));
     assert!(r.to_string().contains("missing.strp"), "{r}");
+}
+
+// covers S08-R016 (device.expert_segment_mib): the segment size needs the profile, and at least 64 MiB, by name
+#[cfg(feature = "hip")]
+#[test]
+fn the_segment_size_key_needs_the_profile_and_the_minimum() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen3moe");
+    let hook: Vec<String> = Vec::new();
+    let prof = d.path().join("p.strp");
+    let mut spec = request(DeviceKind::Hip, &p, &hook);
+    spec.expert_cache_mib = Some(64);
+    spec.expert_segment_mib = Some(512);
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(
+        r.to_string()
+            .contains("device.expert_segment_mib needs device.expert_profile"),
+        "without a profile: {r}"
+    );
+    spec.expert_profile = Some(prof.as_path());
+    spec.expert_segment_mib = Some(63);
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(
+        r.to_string()
+            .contains("device.expert_segment_mib 63 is below the minimum of 64 MiB"),
+        "below the minimum: {r}"
+    );
 }

@@ -123,6 +123,9 @@ pub enum Probe {
     Absent,
 }
 
+/// The smallest `device.expert_segment_mib` (S08-R016): the engine's `MIN_SEGMENT_BYTES`, in MiB.
+pub const MIN_EXPERT_SEGMENT_MIB: u64 = 64;
+
 /// The settings the choice depends on.
 #[derive(Debug, Clone, Copy)]
 pub struct DeviceRequest<'a> {
@@ -170,6 +173,9 @@ pub struct DeviceRequest<'a> {
     /// `device.expert_profile` (ADR 0021 stage 2): a learned profile that places the HIP model's experts one by one,
     /// else `None` (the per-tensor placement). HIP only; the wgpu engine refuses it.
     pub expert_profile: Option<&'a Path>,
+    /// `device.expert_segment_mib` (S08-R016, ADR 0021 D5): the device segment size of the per-expert placement, in MiB,
+    /// else `None` (512). Needs `expert_profile`; at least [`MIN_EXPERT_SEGMENT_MIB`].
+    pub expert_segment_mib: Option<u64>,
     /// The MTP draft head's token subset (`--mtp-draft-vocab` / config `mtp.draft_vocab`, S16-R007), else `None`.
     pub mtp_draft_vocab: Option<&'a Path>,
     /// The adaptive MTP draft length (`speculation.adaptive`, S06 Part B): draft-only.
@@ -378,6 +384,22 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
             }
         },
     };
+    // S08-R016: the segment size is the per-expert placement's, so it needs the profile, and the minimum is enforced here
+    // as well as in the engine (`Hip::set_expert_segment_mib`) and the config table
+    if let Some(mib) = req.expert_segment_mib {
+        if mib < MIN_EXPERT_SEGMENT_MIB {
+            return Err(Refusal::Option(format!(
+                "device.expert_segment_mib {mib} is below the minimum of {MIN_EXPERT_SEGMENT_MIB} MiB (S08-R016)"
+            )));
+        }
+        if req.expert_profile.is_none() {
+            return Err(Refusal::Option(
+                "device.expert_segment_mib needs device.expert_profile: the segments hold the experts of the per-expert \
+                 placement, and without a profile the experts stay one tensor each (ADR 0021)"
+                    .into(),
+            ));
+        }
+    }
     // ADR 0021 stage 2: the per-expert placement needs the expert budget, and the profile is read here, so a missing or
     // malformed file is refused before any device buffer exists (the dimensions are checked at load, against the model)
     if req.expert_profile.is_some() && req.expert_cache_mib.is_none() {
@@ -403,6 +425,7 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
         profile_save: req.expert_profile_save.map(Path::to_path_buf),
         profile_save_every: profile_every,
         profile,
+        segment_mib: req.expert_segment_mib,
     };
     // S13-R006: the configured program runs before the device is probed (as on the wgpu path)
     if !req.before_load.is_empty() {

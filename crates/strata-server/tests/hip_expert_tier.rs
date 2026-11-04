@@ -107,6 +107,7 @@ fn offloaded(path: &std::path::Path, tier: HipTier) -> HipEngine {
 
 fn counting(path: &std::path::Path) -> HipTier {
     HipTier {
+        segment_mib: None,
         profile: None,
         profile_save: Some(path.to_path_buf()),
         profile_save_every: None,
@@ -261,6 +262,7 @@ fn the_periodic_save_is_written_while_loaded_once_the_interval_has_passed() {
     let engine = offloaded(
         &path,
         HipTier {
+            segment_mib: None,
             profile: None,
             profile_save: Some(prof.clone()),
             profile_save_every: Some(Duration::from_millis(1)),
@@ -287,6 +289,7 @@ fn a_periodic_save_that_is_not_due_waits_for_the_unload() {
     let engine = offloaded(
         &path,
         HipTier {
+            segment_mib: None,
             profile: None,
             profile_save: Some(prof.clone()),
             profile_save_every: Some(Duration::from_secs(3600)),
@@ -363,6 +366,7 @@ fn the_tier_keys_without_their_prerequisites_are_refused_at_open() {
         KvFormat::F32,
         None,
         HipTier {
+            segment_mib: None,
             profile: None,
             profile_save: None,
             profile_save_every: Some(Duration::from_secs(60)),
@@ -402,6 +406,7 @@ fn a_profile_places_the_experts_and_the_text_is_the_same() {
         KvFormat::F32,
         None,
         HipTier {
+            segment_mib: None,
             profile: Some(Arc::new(profile)),
             profile_save: None,
             profile_save_every: None,

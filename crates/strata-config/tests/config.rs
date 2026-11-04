@@ -1166,3 +1166,33 @@ fn expert_profile_is_a_path_text_unset_by_default() {
         .to_string();
     assert!(e.contains("device.expert_profile"), "{e}");
 }
+
+// covers S08-R016 (device.expert_segment_mib): unset by default (512 MiB in the engine), a whole number of MiB, and at
+// least 64 (the spec's minimum), so 63 is refused by name and the minimum itself is accepted
+#[test]
+fn expert_segment_mib_is_a_whole_number_of_at_least_64_mib() {
+    let off = Config::from_toml("").unwrap();
+    assert_eq!(
+        off.device.expert_segment_mib, None,
+        "unset: the engine's 512 MiB"
+    );
+    for mib in [64, 512, 4096] {
+        let c = Config::from_toml(&format!("[device]\nexpert_segment_mib = {mib}\n")).unwrap();
+        assert_eq!(
+            c.device.expert_segment_mib,
+            Some(mib),
+            "{mib} MiB is accepted"
+        );
+    }
+    let e = Config::from_toml("[device]\nexpert_segment_mib = 63\n")
+        .expect_err("below the minimum")
+        .to_string();
+    assert!(
+        e.contains("device.expert_segment_mib") && e.contains("at least 64"),
+        "the refusal names the key and the minimum: {e}"
+    );
+    let e = Config::from_toml("[device]\nexpert_segment_mib = 0.5\n")
+        .expect_err("not a whole number")
+        .to_string();
+    assert!(e.contains("device.expert_segment_mib"), "{e}");
+}

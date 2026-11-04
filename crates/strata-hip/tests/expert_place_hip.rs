@@ -1158,3 +1158,62 @@ fn a_placement_that_cannot_allocate_loads_every_expert_on_its_home() {
         );
     }
 }
+
+// covers S08-R016 (device.expert_segment_mib on the public path): below 64 MiB is refused by the setter, 64 and a larger
+// size are accepted, and the size reaches the placement: a 9 MiB slot (3 MiB per matrix) puts 7 experts in a 64 MiB
+// segment and 56 in a 512 MiB one, so an eight-expert layer is segmented [7, 1] and [8]
+#[test]
+fn the_segment_size_public_path_refuses_below_the_minimum_and_reaches_the_placement() {
+    let name = "the_segment_size_public_path_refuses_below_the_minimum_and_reaches_the_placement";
+    if !hip_or_skip(name) {
+        return;
+    }
+    let hip = Hip::open().expect("HIP opens");
+    for mib in [0u64, 1, 63] {
+        let e = hip
+            .set_expert_segment_mib(mib)
+            .expect_err("below the minimum");
+        assert!(
+            matches!(e, HipError::Invalid(_))
+                && e.to_string().contains("below the minimum of 64 MiB"),
+            "{mib} MiB: a typed refusal naming the minimum: {e}"
+        );
+    }
+    hip.set_expert_segment_mib(64)
+        .expect("the minimum is accepted");
+    hip.set_expert_segment_mib(512)
+        .expect("a larger size is accepted");
+    // F32 experts of 3 MiB per matrix: e 512, nff 1536, eight experts, two layers, all resident (the budget is large)
+    let cfg = Cfg {
+        weight: GgmlType::F32,
+        n_layer: 2,
+        e: 512,
+        nff: 1536,
+        ..Cfg::base(Family::Qwen3Moe, 11)
+    };
+    let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf");
+    let ne = cfg.ne;
+    assert_eq!(slot_bytes(&set, 0), 9 << 20, "the premise: a 9 MiB slot");
+    for (mib, want) in [(64u64, vec![7usize, 1]), (512, vec![8])] {
+        let hip = Hip::open().expect("HIP opens");
+        hip.set_expert_vram_budget(u64::MAX / 4);
+        hip.set_expert_profile(Some(random_profile(cfg.n_layer, ne, 51)));
+        hip.set_expert_segment_mib(mib).expect("accepted");
+        let m = HipQwen3Moe::load_split(hip, &set, CTX, cfg.n_layer).expect("load");
+        let report = m.hip().expert_placement_report();
+        assert_eq!(
+            report.resident.len(),
+            cfg.n_layer * ne,
+            "{mib} MiB: every expert is resident"
+        );
+        assert_eq!(report.mats.len(), 3 * cfg.n_layer);
+        for mat in &report.mats {
+            assert_eq!(
+                mat.segments, want,
+                "{mib} MiB: layer {} matrix {} segments",
+                mat.layer, mat.matrix
+            );
+        }
+        drop(m);
+    }
+}

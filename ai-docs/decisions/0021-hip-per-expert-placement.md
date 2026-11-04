@@ -295,7 +295,7 @@ after it):
   device layer's resident experts take slots in rank order, the same in gate, up and down. Segments: `K_l = max(1,
   floor(segment / slot))` slots per segment, `ceil(S_l / K_l)` segments, the last one shorter. The stride is the
   per-expert bytes rounded up to 256 (D5). `DEFAULT_SEGMENT_BYTES` = 512 MiB (Q9); `MIN_SEGMENT_BYTES` = 64 MiB is
-  defined but not enforced (only the synthetic override goes below it).
+  enforced since follow-up 3 (only the synthetic override goes below it).
 - **Loader (`Mat::load_planned` in `qwen3moe.rs`; `Mat::load_routed` dispatches).** The whole fused tensor is one pinned
   home (all-pinned, D4; the host copy is never written). Resident experts are uploaded into one device allocation per
   segment and matrix. The table is the stage 1 `ExpertTable`: the device array of addresses, the host map, and the
@@ -372,7 +372,6 @@ Not done, and what is uncertain:
   qwen3moe fixture has that shape. The other architectures' fixtures are all multiples of 256.
 - **The CPU engine comparison is bit-equal on qwen3moe Q8_0 only.** The other four architectures are compared with their
   default device path (bit-exact) and not with the CPU engine here.
-- **`MIN_SEGMENT_BYTES` is not enforced,** because no config key sets the segment size.
 - **The planner's `fits_host` is conservative:** it charges the padded slot bytes of the device layers' homes, so up to
   3 x 255 bytes per expert more than the homes hold.
 
@@ -429,6 +428,26 @@ Not done, and what is uncertain:
 - The test override is `Hip::set_host_mem_available_bytes` (hidden). The refusal test fakes 1 MiB and checks the message
   names `MemAvailable`; a second half fakes a large value and checks the homes are not refused for memory.
 - Mutation: the parser reads `MemTotal` instead: the unit test `the_host_memory_is_mem_available_not_mem_total` fails.
+
+### Follow-up 3: `device.expert_segment_mib` and the 64 MiB minimum (S08-R016; synthetic evidence only)
+
+- **The key.** `device.expert_segment_mib` (integer MiB; unset is the engine's 512 MiB). The config table refuses below 64
+  with the range message ("at least 64"); the server refuses below 64 and refuses the key without `device.expert_profile`;
+  the engine's `Hip::set_expert_segment_mib` refuses below `MIN_SEGMENT_BYTES` with a typed error naming the minimum. The
+  CLI reads it from the config file, as it reads `expert_profile` (the config keys have no env mapping and no flag).
+- **Where it travels.** In `HipTier.segment_mib` into `Loaded::open`, not in `HipOptions`: `HipOptions` is applied after
+  `open_tiered` has loaded the model (the first load happens inside `open`), so a size there would arrive after the plan
+  was made. It is applied at every load, so a reload keeps it.
+- **The bypass.** `Hip::set_expert_segment_bytes` (hidden) still sets any size, for the KiB-sized synthetic experts.
+- **Evidence (synthetic).** `the_segment_size_public_path_refuses_below_the_minimum_and_reaches_the_placement`: 0, 1 and
+  63 MiB refused, 64 and 512 accepted; then, with an F32 fixture whose slot is 9 MiB (3 MiB per matrix, e 512, nff 1536,
+  eight experts, all resident), the segments of each matrix are [7, 1] at 64 MiB and [8] at 512 MiB. The count changes
+  because the value reaches the planner. Config: `expert_segment_mib_is_a_whole_number_of_at_least_64_mib`. Server:
+  `the_segment_size_key_needs_the_profile_and_the_minimum` (`device_select`); `hip_expert_tier` passes with the new field.
+- **Mutations** (each applied once, the tests run, the file restored): the engine minimum removed (the public-path test
+  fails at the first refusal); the config minimum removed (`Kind::Int(1, ..)`; the config test fails at 63).
+- **Not done.** No real-file run, so the 512 MiB default and the segment size's effect on VRAM and timing are not measured.
+  The segment size is not a CLI flag and not in `HipOptions`.
 
 ## Cost (not measured)
 

@@ -611,9 +611,27 @@ impl Hip {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Test switch (ADR 0021 stage 2): the device segment size of the per-expert placement. Production keeps
-    /// [`DEFAULT_SEGMENT_BYTES`]; the synthetic fixtures are a few KiB per expert, so they set a smaller size to exercise
-    /// several segments per layer. The spec's minimum ([`MIN_SEGMENT_BYTES`]) is not enforced here.
+    /// Sets the device segment size of the per-expert placement, in MiB (`device.expert_segment_mib`, S08-R016, ADR 0021
+    /// D5). Each segment holds `floor(segment / slot)` experts. Refused below [`MIN_SEGMENT_BYTES`], the spec's minimum.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `mib` is below the minimum or its byte count does not fit.
+    pub fn set_expert_segment_mib(&self, mib: u64) -> Result<(), HipError> {
+        let bytes = mib.checked_mul(1 << 20).filter(|&b| b >= MIN_SEGMENT_BYTES);
+        let Some(bytes) = bytes else {
+            return Err(HipError::Invalid(format!(
+                "device.expert_segment_mib {mib} is below the minimum of {} MiB (S08-R016)",
+                MIN_SEGMENT_BYTES >> 20
+            )));
+        };
+        self.expert_segment
+            .store(bytes, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Test switch (ADR 0021 stage 2): the device segment size of the per-expert placement, in bytes, with no minimum.
+    /// The synthetic fixtures are a few KiB per expert, so they set a smaller size than the spec allows to exercise
+    /// several segments per layer. Production sets the size through [`Self::set_expert_segment_mib`] only.
     #[doc(hidden)]
     pub fn set_expert_segment_bytes(&self, bytes: u64) {
         self.expert_segment

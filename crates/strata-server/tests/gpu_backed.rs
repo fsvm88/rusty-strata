@@ -1041,6 +1041,7 @@ fn auto_chooses_the_device_engine_for_a_model_that_fits() {
         expert_profile_save: None,
         expert_profile_save_every: None,
         expert_profile: None,
+        expert_segment_mib: None,
         mtp_tuning: Default::default(),
         before_load: &hook,
     };
@@ -1136,6 +1137,7 @@ fn auto_chooses_the_device_engine_for_a_qwen4exp_file_that_fits() {
         expert_profile_save: None,
         expert_profile_save_every: None,
         expert_profile: None,
+        expert_segment_mib: None,
         mtp_tuning: Default::default(),
         before_load: &hook,
     };
@@ -1231,6 +1233,7 @@ fn auto_chooses_the_device_engine_for_a_qwen35moe_file_that_fits() {
         expert_profile_save: None,
         expert_profile_save_every: None,
         expert_profile: None,
+        expert_segment_mib: None,
         mtp_tuning: Default::default(),
         before_load: &hook,
     };

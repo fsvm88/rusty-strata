@@ -360,6 +360,7 @@ impl Loaded {
         rope: Option<strata_engine::rope::RopeScalingArgs>,
         route_counts: bool,
         profile: Option<Arc<strata_engine::expert_plan::Profile>>,
+        segment_mib: Option<u64>,
     ) -> Result<Self, HipLoadError> {
         let set = Box::new(
             GgufSet::open(path)
@@ -414,6 +415,11 @@ impl Loaded {
             // ADR 0021 stage 2: each expert placed by the profile's ranking within the budget (the loaders plan it); this
             // also turns the route counters on, so the placement's hit counts come from them
             hip.set_expert_profile(Some((*profile).clone()));
+        }
+        if let Some(mib) = segment_mib {
+            // S08-R016: the minimum is checked here too; the server refuses a smaller size before this
+            hip.set_expert_segment_mib(mib)
+                .map_err(|e| HipLoadError::Unsupported(e.to_string()))?;
         }
         // SAFETY: `set` is heap-allocated and owned by the returned `Loaded`, which drops `model` (the only borrower)
         // before `set`; the 'static lifetime never escapes this struct's methods.
@@ -540,6 +546,9 @@ pub struct HipTier {
     /// The learned profile of `device.expert_profile` (ADR 0021 stage 2): the model is loaded with each expert placed by
     /// its ranking, and the counts are taken for it (the device routes them). `None` keeps the per-tensor placement.
     pub profile: Option<Arc<strata_engine::expert_plan::Profile>>,
+    /// `device.expert_segment_mib` (S08-R016): the device segment size of the per-expert placement, in MiB. Needs
+    /// `profile`; `None` is the engine's 512 MiB. Applied at every load, so a reload keeps it.
+    pub segment_mib: Option<u64>,
 }
 
 impl HipTier {
@@ -680,6 +689,13 @@ impl HipEngine {
                     .into(),
             ));
         }
+        if tier.segment_mib.is_some() && tier.profile.is_none() {
+            return Err(HipLoadError::Unsupported(
+                "device.expert_segment_mib needs device.expert_profile: the segments hold the experts of the per-expert \
+                 placement (S08-R016)"
+                    .into(),
+            ));
+        }
         if tier.counts() && expert_vram.is_none() {
             return Err(HipLoadError::Unsupported(
                 "device.expert_profile_save needs device.expert_cache_mib: the profile ranks the experts of an expert \
@@ -708,6 +724,7 @@ impl HipEngine {
             rope,
             tier.counts(),
             tier.profile.clone(),
+            tier.segment_mib,
         )?);
         Ok(Self {
             tok,
@@ -1040,6 +1057,7 @@ impl Engine for HipEngine {
             self.rope,
             self.tier.counts(),
             self.tier.profile.clone(),
+            self.tier.segment_mib,
         )
         .map_err(|e| EngineError::Failed(e.to_string()))?;
         tracing::info!(target: "strata::load", model = %self.name, device = "hip",
