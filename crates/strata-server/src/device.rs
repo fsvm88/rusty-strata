@@ -273,6 +273,19 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
             DeviceKind::Auto => strata_gpu::Split::Auto,
             _ => strata_gpu::Split::Refuse,
         };
+        // S08-R013: minutes to a duration. Zero is off; a value that is not a finite, non-negative number of minutes is
+        // a refusal (a `Duration` cannot hold it), not a panic.
+        let profile_every = match req.expert_profile_save_every {
+            None => None,
+            Some(m) => match std::time::Duration::try_from_secs_f64(m * 60.0) {
+                Ok(d) => Some(d).filter(|d| !d.is_zero()),
+                Err(_) => {
+                    return Err(Refusal::Option(format!(
+                        "device.expert_profile_save_every must be a finite number of minutes, got {m}"
+                    )));
+                }
+            },
+        };
         let engine = crate::gpu::GpuBackedEngine::open(
             req.path,
             req.name,
@@ -294,6 +307,7 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
                     .expert_adapt_max_swaps
                     .map_or(crate::gpu::DEFAULT_EXPERT_ADAPT_MAX_SWAPS, |n| n as usize),
                 expert_profile_save: req.expert_profile_save.map(Path::to_path_buf),
+                expert_profile_save_every: profile_every,
             },
             req.before_load,
         )?;

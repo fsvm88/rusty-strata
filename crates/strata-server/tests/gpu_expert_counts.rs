@@ -115,6 +115,7 @@ fn the_expert_cache_counts_per_request_and_resets_between_them() {
             expert_adapt_every: None,
             expert_adapt_max_swaps: 8,
             expert_profile_save: None,
+            expert_profile_save_every: None,
             mtp_tuning: Default::default(),
         },
         &[],

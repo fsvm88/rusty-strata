@@ -12,6 +12,7 @@ mod gpu_common;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::time::Duration;
 
 use gpu_common::fixture::{self, Cfg, Family};
 use strata_engine::expert_plan::Profile;
@@ -99,6 +100,7 @@ fn options(adapt_every: Option<u64>, profile: Option<&Path>) -> GpuOptions {
         expert_adapt_every: adapt_every,
         expert_adapt_max_swaps: 2,
         expert_profile_save: profile.map(Path::to_path_buf),
+        expert_profile_save_every: None,
     }
 }
 
@@ -275,6 +277,137 @@ fn the_tier_without_an_expert_cache_is_refused_at_open() {
     };
     match refusal {
         Refusal::Option(m) => assert!(m.contains("expert_cache_mib"), "{m}"),
+        other => panic!("expected an option refusal, got {other:?}"),
+    }
+}
+
+/// The ranking a save of `counts` must write (the slot count is informative only, so it is not compared).
+fn profile_of(counts: &[Vec<u64>]) -> Profile {
+    let flat: Vec<u64> = counts.iter().flatten().copied().collect();
+    Profile::from_counts(counts.len() as u32, counts[0].len() as u32, 0, &flat)
+}
+
+/// The tier with the profile path and the periodic save `every` (`None` off).
+fn open_periodic(path: &Path, profile: &Path, every: Option<Duration>) -> GpuBackedEngine {
+    let mut opts = options(None, Some(profile));
+    opts.expert_profile_save_every = every;
+    open(path, opts).expect("device engine with the periodic save")
+}
+
+/// Two requests with a pause before the second. The periodic save runs at the second request's start, so the counts it
+/// saves are the ones the first request left; those are returned.
+fn two_requests_with_a_pause(e: &GpuBackedEngine) -> Vec<Vec<u64>> {
+    let _ = generate(e, &P1, 6);
+    std::thread::sleep(Duration::from_millis(60));
+    let counted = e.expert_counts();
+    let _ = generate(e, &P2, 6);
+    counted
+}
+
+// covers S08-R013
+/// The periodic save (`device.expert_profile_save_every`) writes the counts at the first request start after the
+/// interval, with no unload: the file holds the ranking of the counts the earlier request left.
+#[test]
+fn the_periodic_save_writes_the_counts_without_an_unload() {
+    let name = "the_periodic_save_writes_the_counts_without_an_unload";
+    if !device_or_skip(name) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let profile = dir.path().join("periodic-profile.bin");
+    let e = open_periodic(&path, &profile, Some(Duration::from_millis(20)));
+    let counted = two_requests_with_a_pause(&e);
+    assert!(
+        counted.iter().flatten().any(|&c| c > 0),
+        "request 1 routed experts"
+    );
+    assert!(
+        profile.exists(),
+        "the interval passed: the file exists before any unload"
+    );
+    let saved = read_profile(&profile);
+    let expected = profile_of(&counted);
+    assert_eq!(
+        (saved.n_layers, saved.n_expert),
+        (expected.n_layers, expected.n_expert)
+    );
+    assert_eq!(
+        saved.ranked, expected.ranked,
+        "the file ranks the counts of request 1"
+    );
+}
+
+// covers S08-R013
+/// A save replaces a file that is already there, whole: the stale bytes never survive, and no temporary file is left
+/// beside the profile (the rename is the last step of the atomic write).
+#[test]
+fn the_periodic_save_replaces_an_existing_profile_whole() {
+    let name = "the_periodic_save_replaces_an_existing_profile_whole";
+    if !device_or_skip(name) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let profile = dir.path().join("stale-profile.bin");
+    std::fs::write(&profile, b"stale bytes, not a profile").unwrap();
+    let e = open_periodic(&path, &profile, Some(Duration::from_millis(20)));
+    let counted = two_requests_with_a_pause(&e);
+    let saved = read_profile(&profile);
+    assert_eq!(
+        saved.ranked,
+        profile_of(&counted).ranked,
+        "the stale file was replaced by the whole profile"
+    );
+    let stray = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|d| d.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .count();
+    assert_eq!(stray, 0, "no temporary file is left beside the profile");
+}
+
+// covers S08-R013
+/// Off (unset, and zero as upstream's quit-only value): no request writes the profile, and the file appears only at
+/// unload, as before the periodic save existed.
+#[test]
+fn the_periodic_save_is_off_when_unset_and_at_zero() {
+    let name = "the_periodic_save_is_off_when_unset_and_at_zero";
+    if !device_or_skip(name) {
+        return;
+    }
+    for every in [None, Some(Duration::ZERO)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_model(dir.path());
+        let profile = dir.path().join("off-profile.bin");
+        let e = open_periodic(&path, &profile, every);
+        let _ = two_requests_with_a_pause(&e);
+        assert!(
+            !profile.exists(),
+            "{every:?}: no periodic write during requests"
+        );
+        assert!(e.unload(), "the model was loaded");
+        assert!(profile.exists(), "{every:?}: the unload save still writes");
+    }
+}
+
+// covers S08-R013
+/// The periodic save needs a profile path: without `device.expert_profile_save` the load refuses, and names both keys.
+#[test]
+fn the_periodic_save_without_a_profile_path_is_refused_at_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let mut opts = options(None, None);
+    opts.expert_profile_save_every = Some(Duration::from_secs(60));
+    let refusal = match open(&path, opts) {
+        Err(r) => r,
+        Ok(_) => panic!("a periodic save without a profile path must refuse"),
+    };
+    match refusal {
+        Refusal::Option(m) => {
+            assert!(m.contains("device.expert_profile_save_every"), "{m}");
+            assert!(m.contains("device.expert_profile_save"), "{m}");
+        }
         other => panic!("expected an option refusal, got {other:?}"),
     }
 }

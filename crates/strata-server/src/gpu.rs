@@ -70,6 +70,10 @@ pub struct GpuOptions {
     /// Where the learned routing profile is saved when the model unloads or the engine is dropped
     /// (`device.expert_profile_save`, S08-R013); `None` saves nothing. Needs `expert_cache_bytes`.
     pub expert_profile_save: Option<std::path::PathBuf>,
+    /// Time between periodic saves of the learned profile to `expert_profile_save` (`device.expert_profile_save_every`,
+    /// S08-R013). Checked at a request's start, like the adaptation pass; `None` and zero are off (the profile is then
+    /// saved only on unload and drop). Needs `expert_profile_save`.
+    pub expert_profile_save_every: Option<std::time::Duration>,
 }
 
 /// The default swaps per layer and adaptive pass (S08-R013). Not measured: upstream's default is 96 per pass for its
@@ -115,6 +119,9 @@ pub struct GpuBackedEngine {
     adapt_tokens: AtomicU64,
     /// Expert swaps the adaptive tier has made since the engine was opened (S08-R013).
     expert_swaps: AtomicU64,
+    /// When the learned profile was last saved, or when the engine was opened (S08-R013): the periodic save of
+    /// `device.expert_profile_save_every` is due one interval after it.
+    last_profile_save: Mutex<std::time::Instant>,
     /// The routing counts of the last device engine that was unloaded, seeded into the next build so one learned
     /// tier spans the unloads and reloads of the model (S08-R013). Empty until the first unload.
     carried_counts: Mutex<Vec<Vec<u64>>>,
@@ -310,11 +317,26 @@ impl GpuBackedEngine {
             ));
         }
         if options.expert_cache_bytes.is_none()
-            && (options.expert_adapt_every.is_some() || options.expert_profile_save.is_some())
+            && (options.expert_adapt_every.is_some()
+                || options.expert_profile_save.is_some()
+                || options.expert_profile_save_every.is_some())
         {
             return Err(Refusal::Option(
-                "device.expert_adapt_every and device.expert_profile_save need device.expert_cache_mib: the adaptive \
-                 tier swaps the experts of an expert cache (S08-R013)"
+                "device.expert_adapt_every, device.expert_profile_save and device.expert_profile_save_every need \
+                 device.expert_cache_mib: the adaptive tier swaps the experts of an expert cache (S08-R013)"
+                    .into(),
+            ));
+        }
+        if options
+            .expert_profile_save_every
+            .is_some_and(|d| !d.is_zero())
+            && options.expert_profile_save.is_none()
+        {
+            // the periodic save writes to the file `device.expert_profile_save` names; without that path there is
+            // nowhere to write, so refuse rather than save nothing silently (S08-R013)
+            return Err(Refusal::Option(
+                "device.expert_profile_save_every needs device.expert_profile_save: the periodic save writes the \
+                 profile file that key names, and without a path there is nowhere to write it (S08-R013)"
                     .into(),
             ));
         }
@@ -394,6 +416,7 @@ impl GpuBackedEngine {
             oom_total: std::sync::atomic::AtomicU64::new(0),
             adapt_tokens: AtomicU64::new(0),
             expert_swaps: AtomicU64::new(0),
+            last_profile_save: Mutex::new(std::time::Instant::now()),
             carried_counts: Mutex::new(Vec::new()),
         };
         let live = engine.build()?;
@@ -470,18 +493,53 @@ impl GpuBackedEngine {
         *self
             .carried_counts
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = counts.clone();
-        let Some(path) = &self.options.expert_profile_save else {
-            return;
-        };
-        if counts.iter().flatten().all(|&c| c == 0) {
+            .unwrap_or_else(PoisonError::into_inner) = counts;
+        if let Some(path) = &self.options.expert_profile_save {
+            self.save_profile(d, path, "unload");
+        }
+    }
+
+    /// Writes the learned routing profile of `d` to `path`, atomically (S08-R013). Nothing is written before any
+    /// expert was counted, so an empty run never overwrites a profile an earlier one wrote. `why` names the trigger in
+    /// the log.
+    fn save_profile(&self, d: &HybridEngine<'static>, path: &std::path::Path, why: &str) {
+        if d.expert_counts().iter().flatten().all(|&c| c == 0) {
             return;
         }
         match d.expert_profile_save(path) {
-            Ok(()) => tracing::info!(target: "strata::engine", path = %path.display(),
+            Ok(()) => tracing::info!(target: "strata::engine", path = %path.display(), why,
                 "expert profile saved"),
-            Err(e) => tracing::warn!(target: "strata::engine", path = %path.display(),
+            Err(e) => tracing::warn!(target: "strata::engine", path = %path.display(), why,
                 "expert profile not saved: {e}"),
+        }
+    }
+
+    /// Saves the learned profile when `device.expert_profile_save_every` has passed since the last save (S08-R013).
+    /// It runs at a request's start, with the adaptation pass, so the engine is idle and no token is in flight. The
+    /// clock restarts at each due point whether or not anything was written.
+    fn save_profile_if_due(&self, h: &Live) {
+        let Some(every) = self
+            .options
+            .expert_profile_save_every
+            .filter(|d| !d.is_zero())
+        else {
+            return;
+        };
+        let Some(path) = &self.options.expert_profile_save else {
+            return;
+        };
+        {
+            let mut last = self
+                .last_profile_save
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if last.elapsed() < every {
+                return;
+            }
+            *last = std::time::Instant::now();
+        }
+        if let Live::Dense(d) = h {
+            self.save_profile(d, path, "periodic");
         }
     }
 
@@ -520,6 +578,20 @@ impl GpuBackedEngine {
     #[must_use]
     pub fn expert_swaps_total(&self) -> u64 {
         self.expert_swaps.load(Ordering::Relaxed)
+    }
+
+    /// The routing counts per device layer and expert (S08-R013): the loaded engine's, else the carried ones. Empty
+    /// without an expert cache.
+    #[must_use]
+    pub fn expert_counts(&self) -> Vec<Vec<u64>> {
+        match self.slot().as_ref() {
+            Some(Live::Dense(d)) => d.expert_counts(),
+            _ => self
+                .carried_counts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        }
     }
 
     /// Routed experts counted by the adaptive tier, summed over the device layers (S08-R013). While a device engine is
@@ -864,6 +936,7 @@ impl Engine for GpuBackedEngine {
         // the adaptive tier's pass is due at a request boundary only (S08-R013): this is the idle point before the
         // prefix decision, so the replay of the adaptation never mixes with this request's tokens
         self.adapt_expert_tier_if_due(h);
+        self.save_profile_if_due(h);
         // the expert-cache counters of this request start from zero: a resize or a replay between requests adds none
         let _ = h.take_expert_stats();
         // MTP drafting (S19-R116): only qwen4exp has a draft head (S17-R006), and it is the model's own `mtp.*` tensors
