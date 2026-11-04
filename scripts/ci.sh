@@ -25,7 +25,8 @@ step clippy-device cargo clippy -p strata-hip -p strata-server -p strata-cli --a
 # each feature must still build alone (features unify above, so a missing `cfg` or dependency would hide there)
 step check-gpu-alone cargo check -q -p strata-server -p strata-cli --features gpu
 step check-hip-alone cargo check -q -p strata-server -p strata-cli --features strata-server/hip,strata-cli/hip
-step test-device cargo test -p strata-hip -p strata-server -p strata-cli --features "$DEV"
+# strata-hip has no features, so its tests already ran in test-default: not repeated here
+step test-device cargo test -p strata-server -p strata-cli --features "$DEV"
 
 step spec-coverage cargo run -q -p xtask -- spec-coverage
 echo "ci: total: $(($(date +%s) - T0))s"
