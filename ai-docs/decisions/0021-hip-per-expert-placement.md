@@ -1,7 +1,7 @@
 # ADR 0021: HIP per-expert placement, device-side expert table, and swaps
 
 Status: **proposed (design draft); stage 1 built (the indirection with the identity placement, test
-switch only; synthetic evidence; see "Stage 1 built" below); stage 2 built (planner-driven per-expert placement from `device.expert_profile`, no swaps; synthetic evidence only; see "Stage 2 built" below). Stages 3-5 not started.** Refines the seventh addendum of
+switch only; synthetic evidence; see "Stage 1 built" below); stage 2 built (planner-driven per-expert placement from `device.expert_profile`, no swaps; synthetic evidence only; see "Stage 2 built" below). Stage 3 built (the swap pass, engine API only; synthetic evidence only; see "Stage 3 built" below). Stages 4-5 not started.** Refines the seventh addendum of
 ADR 0019 (which says there is no HIP swap) and ports S08-R011/R012/R013/R016 to the HIP backend. Evidence and the site
 inventory are in `ai-docs/research/hip-expert-placement-sites.md` (line references there). Numbers below are estimates
 unless marked measured.
@@ -90,7 +90,12 @@ into `ceil(S_l / K_l)` segments, and the last one may be shorter, so the allocat
 **D6. Swap rule: a pure function in `expert_plan`.** `plan_swaps(counts, resident, max_swaps) -> Vec<(layer, hot,
 cold)>` follows the wgpu rule (`engine.rs:2060-2100`): per layer, at most `max_swaps` times, take the hottest
 non-resident expert and the coldest resident one, and swap only if the hot count is strictly greater. It is a pure
-function and unit-tested. Sharing it with wgpu is a follow-up (it changes `strata-gpu`, not this ADR).
+function and unit-tested. Sharing it with wgpu is a follow-up (it changes `strata-gpu`, not this ADR). Built (stage 3) as
+`strata_engine::expert_plan::plan_swaps(counts, resident, n_expert, max_swaps)` over layer-major slices. Its tie-break
+differs from wgpu's on purpose: the hot expert is the lowest id among the hottest, the cold one the lowest id among the
+coldest. wgpu's `max_by_key`/`min_by_key` pick the last maximum and the first minimum of its own resident list. The
+strict rule is the same, so a tie never swaps on either. A wgpu migration would change only which expert is picked among
+ties.
 - Counts: the rule needs routing counts, and today the device counters are enabled only when
   `device.expert_profile_save` is set (`HipTier::counts`, `hip.rs:539-541`, passed to `set_route_counting` at load,
   `hip.rs:396`). **Adaptive mode enables route counting
@@ -574,6 +579,97 @@ Run 3's test took 69 s.
 - Not measured: the 512 MiB segment size's effect (estimated, not measured: about 340 MiB of experts per layer, so one
   segment per layer), the resize, the swap, and any other model.
 
+## Stage 3 built (synthetic evidence only)
+
+What is in the tree (commits `316d6bb` the planner, `38f2c03` the pass, `c452c83` its tests):
+- `strata_engine::expert_plan::plan_swaps(counts, resident, n_expert, max_swaps) -> Vec<(layer, hot, cold)>` (D6, pure,
+  layer-major slices, the tie-break above). Panics on a length mismatch: the HIP side checks the counts first and returns
+  a typed error.
+- `expert_place::swap_pass` (one shared function, D6/D7) and `expert_swap_pass(counts, max_swaps) -> SwapReport` on
+  `HipQwen3Moe`, `HipMoe` (qwen2moe and mixtral), `HipQwen35` and `HipQwen4`. Each model's method only collects its
+  layers' `[gate, up, down]` and calls the shared function, so the logic is not repeated per architecture.
+- Per swap, for each of the layer's three matrices: a host-to-device copy of the hot expert's `per_expert` home bytes
+  into the cold expert's slot (`Mat::swap_into_slot`), and the host map updated in order (hot to the slot, cold to its
+  home). After all swaps: one table upload per touched matrix (`Mat::upload_table`, in place into the existing device
+  buffer), one stream sync, then the `Account` residency, the report and the offloaded bytes are updated.
+- D9: `Account::settle` banks the counts made so far under the old residency before the mask changes, so `take_stats`
+  classifies each request under its own placement. Without this, the first request's counts would be read as hits and
+  misses of the new placement.
+- A pass while a request is open is refused with `HipError::RequestOpen` (new variant). `Hip::begin_request` returns an
+  owned `RequestScope` (it borrows nothing, so the model stays usable). The engine has no request notion of its own, so
+  the guard only means something once the server holds one around a generation (stage 4). Nothing holds one in
+  production yet.
+- Hidden test helpers: `Hip::read_address` and `Hip::write_address` (device or pinned host memory), and
+  `MatPlacement::table_dev`, the address of the device table, so the tests can read the table the kernels read back.
+  No new FFI: the stub build is unchanged.
+
+Deviations from the plan, decided while building:
+- **The pass takes the counts from its caller.** It does not choose them. Stage 4 chooses (the cumulative counts, or
+  the counts since the last pass).
+- **The bucket gate and `offloaded` cannot change under a pass.** A one-for-one swap within a layer keeps the layer's
+  count of non-resident experts, and every expert of a layer has the same stored bytes. The value is recomputed from the
+  residency and asserted equal in the tests, but no test claims that the gate changes. The gate changes only under a
+  resize (stage 5), where the resident count changes.
+- **The poison test poisons only the slots the pass overwrites.** Poisoning a whole segment would corrupt the residents
+  that stay, and nothing would restore them. Stage 3 frees no segment, so the ADR's wording "a segment freed after the
+  pass" belongs to stage 5, where a shrink frees one.
+- **Refusal semantics.** The refusal is enforced by the guard, not by the model's own calls: Rust's `&mut self` already
+  stops a pass from running inside a model call.
+- **A failed copy mid-pass is not recovered.** After the first copy the slots and the tables can disagree, and the
+  model must then be reloaded. Stage 3 does not handle this.
+
+Verified (synthetic fixtures, RX 9070 XT; each binary run once with `--test-threads=1`; all passing):
+- `strata-engine` `expert_plan` (7 pass, 5 new): the hand-worked case with literal swaps (`plan_swaps_worked_example`);
+  flat counts and a hot expert tied with the cold one never swap; the per-layer bound; none or all resident; and seeded
+  properties over 400 cases (the resident mass never falls and rises with each swap; no expert enters or leaves twice in
+  one call; each swap is hot over cold; the bound holds; deterministic; an unbounded pass's result is a fixed point). The
+  full `strata-engine` library suite passes (30).
+- `crates/strata-hip/tests/expert_swap_hip.rs` (new, 9 pass). Each test runs the five architectures, the Plain or the
+  Q4_K fixture as stated:
+  - `one_pass_matches_a_fresh_load_{plain,mixed}`: the pass makes exactly the planned swaps. The swapped experts are routed
+    by the second request, which the test asserts from that request's own route counts. Afterwards the placement is a
+    fresh load's: the same residency, the same host/device split of every entry, every entry's bytes read back equal the
+    file's, the device table equal to the host map, and every home entry at `home + e * per_expert`. The logits are
+    bit-equal to the run with no pass and to a fresh load of the post-swap residency. The route counts and the offloaded
+    bytes do not change.
+  - `a_poisoned_slot_is_restored_by_the_copy_{plain,mixed}`: the cold slots are poisoned and read back first; the copy
+    restores them, and the logits are unchanged.
+  - `a_pass_inside_a_request_is_refused_and_changes_nothing`: `RequestOpen`, the report unchanged; the next pass works.
+  - `a_pass_is_refused_without_a_placement_and_on_wrong_counts` (qwen3moe): no placement, and a counts vector one short,
+    are `Invalid`; a zero bound makes no swap.
+  - `the_stats_after_a_pass_use_the_placement_of_each_request` (all five): the total equals the first request counted under
+    the old residency plus the second under the new one. The alternative (both under the new) is asserted to differ.
+  - `flat_counts_make_no_swap_and_leave_the_table_alone`: flat counts, `max` 4, make no swap; the tables are intact.
+  - `a_sequence_of_passes_ends_at_the_expected_resident_set`: three passes with seeded counts, bound 2, and requests in
+    between. Every pass's swaps equal the pure rule iterated on the test's own residency; the final placement is a fresh
+    load's and the logits equal a run with no pass.
+- Regressions, serially: `expert_place_hip` (12 pass, 1 hand-run ignored), `expert_table_hip` (6 pass, 1 timing test
+  ignored), `strata-hip` library (13 pass). `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D
+  warnings` and the same with `--features gpu,strata-server/hip,strata-cli/hip`, the stub build
+  (`ROCM_PATH=/nonexistent cargo check --workspace --all-targets --features gpu,strata-server/hip,strata-cli/hip`), and
+  `strata-server`'s `no_eprintln` test: all clean or passing.
+
+Mutation checks (each applied once, its tests run, the file restored from git; the tree was clean after each):
+
+| Mutant | Caught by |
+|---|---|
+| M1 the host-to-device copy skipped (`Mat::swap_into_slot`) | `one_pass_matches_a_fresh_load_plain` at the swapped-slot readback (`swap_bytes_ok`), which runs first. With that one check disabled, the logits catch it: Qwen3 Plain, step 4, 96 logits differ. |
+| M2 the table upload skipped (`swap_pass`) | The logits, on all five architectures, at step 4 (Plain): Qwen3, Qwen2, Mixtral, Qwen35 and Qwen4 each have 96 logits that differ. The sequence test also catches the device table not being the host map. Qwen4exp is caught on logits too. By elimination, the difference comes from a device-table read in its prefill, since its decode reads the host map (inferred, not traced). |
+| M3 the strict rule dropped (`<=` becomes `<`, so ties swap) | Engine: `plan_swaps_never_swaps_on_a_tie`, `plan_swaps_worked_example`, `plan_swaps_properties_hold_over_seeded_cases`. HIP: `flat_counts_make_no_swap_and_leave_the_table_alone` (Qwen3: "a tie makes no swap"). |
+| M4 D9 settle skipped | `the_stats_after_a_pass_use_the_placement_of_each_request` (Qwen3: 57 hits against the expected 60). |
+| M5 the request guard disabled | `a_pass_inside_a_request_is_refused_and_changes_nothing` (the refused call returned `Ok`). |
+
+Not done, and what is uncertain:
+- **No real-file run.** The pass cost (ms and bytes per pass) is unmeasured; the bus rate and the copy sizes are estimates
+  (the Cost section). The effect of swaps on the real file's hit rate is unmeasured too.
+- **Stage 4 (server).** Nothing chooses the counts, holds the request scope, or runs the pass at a request start.
+- **Stage 5 (resize).** The poisoned-segment-freed test and the shrink's zero-allocation count belong there.
+- **wgpu is not migrated** to `plan_swaps` (Q5 says later).
+- **Counters-off branch of D9** is still unreachable and untested (carried over from stage 2).
+- **A host-map-only mutant is untested.** qwen4exp's decode reads routed experts through the host map (`Mat::matvec`),
+  and the mutants above break the device side (M2) or the copy (M1). A pass that updates the device table but leaves a
+  host entry wrong is not a mutant I ran.
+
 ## Cost (not measured)
 
 - Default decode (no expert cache): the `eptrs == nullptr` branch is taken uniformly per block, and nothing else changes.
@@ -615,13 +711,17 @@ Run 3's test took 69 s.
   (pinned RAM equals today's, a device-to-host copy per swap)? Under option B the no-peak property of a shrink holds for
   VRAM only: a demoted expert has no pinned home, so the shrink must allocate pinned rows and copy device to host. That
   is a further argument for all-pinned.
+  **ANSWERED: all-pinned homes (D4).**
 - **Q2. No-profile default.** Layer-major per-expert ranking (closest to today's load order, decided per expert), or
   keep today's per-tensor placement unless a profile is given?
 - **Q3. Keys.** `device.expert_adapt_every` switches on per-expert mode (it needs `device.expert_cache_mib`). Is the
   default of 8 swaps per layer (`device.expert_adapt_max_swaps`) acceptable before it is measured?
+  **ANSWERED: yes, 8 swaps per layer is acceptable as the default; it is still unmeasured.**
 - **Q4. In-place resize.** Per-expert mode resizes without unload and reload (D10). That changes behaviour: the
   sequence and the prefix cache survive `POST /v1/vram`. Acceptable?
+  **ANSWERED: yes, in-place resize, as stage 5 (not now).**
 - **Q5. Shared rule.** Move `plan_swaps` into `expert_plan` now (shared with wgpu, D6), and migrate the wgpu engine later?
+  **ANSWERED: `plan_swaps` goes into `strata_engine::expert_plan` now (built, stage 3); the wgpu migration later (not now).**
 - **Q6. Real run.** Stage 2 needs a learned profile from Qwen3-30B Q4_K_M under the 6 GB cap, which is GPU time. OK to
   run it?
 - **Q7. Acceptance threshold.** What counts as "no cost" on the default path before stage 1 merges (for example at most
@@ -630,6 +730,7 @@ Run 3's test took 69 s.
   after its mutation checks and the default-path measurement?
 - **Q9. Segment size.** S08-R016's default is 512 MiB (minimum 64 MiB). At 512 MiB a 128-expert layer of the Qwen3-30B
   shape is one segment, so a shrink frees a layer's worth at once. Use 64 MiB for finer shrinks (more allocations)?
+  **ANSWERED: 512 MiB.**
 
 ## Alternatives considered
 

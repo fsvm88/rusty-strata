@@ -1,5 +1,10 @@
 # Session state (crash-resume journal)
 
+## ADR 0021 stage 3, the expert swap pass (worktree agent-a8cecd52a7135d23f, branch worktree-agent-a8cecd52a7135d23f)
+- Done, three commits (see `git log`): `316d6bb` `plan_swaps` in `strata_engine::expert_plan`; `38f2c03` the pass (`expert_place::swap_pass`, `expert_swap_pass` on the four HIP families, D9 settle, `Hip::begin_request` guard, `HipError::RequestOpen`); `c452c83` `tests/expert_swap_hip.rs` (9 tests). ADR 0021 "Stage 3 built" has the evidence and the mutants (M1-M5, all caught, all restored).
+- Gates run: fmt, clippy (default and `gpu,strata-server/hip,strata-cli/hip`), stub check, `no_eprintln`; stage 1 and 2 suites serially; engine `expert_plan` and full engine lib. `scripts/ci.sh` NOT run.
+- Open: the server does not pick counts or hold the request scope (stage 4); in-place resize (stage 5); no real-file timing of a pass; a failed copy mid-pass is not recovered (reload needed); wgpu not migrated to `plan_swaps`.
+
 ## ADR 0021 stage 2 real-file run, 12 GB cap (worktree agent-a286e6f637c12c721)
 - Done: `crates/strata-hip/tests/expert_place_real.rs` (one hand-run test: learn a profile, then per-tensor vs per-expert layer-major vs per-expert learned at 7168 MiB of experts). Tables and commands in ADR 0021 "Stage 2 real-file run".
 - Result (run 3, final): learned placement 54.7% hits vs 41.7% per-tensor, decode 48.6 vs 51.9 ms/token (reproduced within 0.7 ms over three runs); logits bit-equal across placements. Free-running greedy diverges from the CPU at step 4 on a near tie (CPU margin 1.3e-3 of max |logit|). Teacher-forced top-1 14/16 (both flips near ties), worst relative diff 0.62x the cited floor. Test passes (exit 0).
