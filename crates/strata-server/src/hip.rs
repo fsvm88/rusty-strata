@@ -359,6 +359,7 @@ impl Loaded {
         kv_format: KvFormat,
         rope: Option<strata_engine::rope::RopeScalingArgs>,
         route_counts: bool,
+        profile: Option<Arc<strata_engine::expert_plan::Profile>>,
     ) -> Result<Self, HipLoadError> {
         let set = Box::new(
             GgufSet::open(path)
@@ -408,6 +409,11 @@ impl Loaded {
             // memory and the rest in pinned host memory
             hip.set_expert_vram_budget(experts);
             budget = u64::MAX / 4;
+        }
+        if let Some(profile) = profile {
+            // ADR 0021 stage 2: each expert placed by the profile's ranking within the budget (the loaders plan it); this
+            // also turns the route counters on, so the placement's hit counts come from them
+            hip.set_expert_profile(Some((*profile).clone()));
         }
         // SAFETY: `set` is heap-allocated and owned by the returned `Loaded`, which drops `model` (the only borrower)
         // before `set`; the 'static lifetime never escapes this struct's methods.
@@ -531,6 +537,9 @@ pub struct HipTier {
     pub profile_save: Option<PathBuf>,
     /// Time between periodic saves (`device.expert_profile_save_every`); `None` or zero is off. Needs `profile_save`.
     pub profile_save_every: Option<Duration>,
+    /// The learned profile of `device.expert_profile` (ADR 0021 stage 2): the model is loaded with each expert placed by
+    /// its ranking, and the counts are taken for it (the device routes them). `None` keeps the per-tensor placement.
+    pub profile: Option<Arc<strata_engine::expert_plan::Profile>>,
 }
 
 impl HipTier {
@@ -698,6 +707,7 @@ impl HipEngine {
             kv_format,
             rope,
             tier.counts(),
+            tier.profile.clone(),
         )?);
         Ok(Self {
             tok,
@@ -1029,6 +1039,7 @@ impl Engine for HipEngine {
             self.kv_format,
             self.rope,
             self.tier.counts(),
+            self.tier.profile.clone(),
         )
         .map_err(|e| EngineError::Failed(e.to_string()))?;
         tracing::info!(target: "strata::load", model = %self.name, device = "hip",
@@ -1431,8 +1442,9 @@ impl Engine for HipEngine {
             steps.expert_cache_hits = Some(e.hits);
             steps.expert_cache_misses = Some(e.misses);
             steps.expert_cache_read_bytes = Some(e.read_bytes);
-            // derived from the placement, so no `last_hit_rate` is published from them (S23-R018)
-            steps.expert_counts_derived = true;
+            // derived from the placement (S23-R018): no `last_hit_rate` is published from them. Per-expert placement
+            // (ADR 0021 D9) counts the routed uses on the device, so its rate is measured and is published.
+            steps.expert_counts_derived = !seq.model.hip().expert_placed();
         }
         let usage = seq.model.kv_usage();
         steps.kv_device_bytes = usage.device;

@@ -53,6 +53,7 @@ fn request<'a>(kind: DeviceKind, path: &'a Path, hook: &'a [String]) -> DeviceRe
         expert_adapt_max_swaps: None,
         expert_profile_save: None,
         expert_profile_save_every: None,
+        expert_profile: None,
         mtp_tuning: Default::default(),
         before_load: hook,
     }

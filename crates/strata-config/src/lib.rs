@@ -343,6 +343,10 @@ pub struct DeviceCfg {
     /// `expert_profile_save_every` (which defaults to 10 there). Unset and `0` are off: the profile is then saved only on
     /// unload and drop. Needs `expert_profile_save`; checked at load.
     pub expert_profile_save_every: Option<f64>,
+    /// A learned routing profile file (`expert_profile`, ADR 0021 stage 2) that places the experts of a HIP model one by
+    /// one: the planner keeps the ranking's prefix that fits `expert_cache_mib`, and the rest stay in pinned host memory.
+    /// HIP only, and it needs `expert_cache_mib`. Unset (the default) keeps the per-tensor placement.
+    pub expert_profile: Option<String>,
 }
 
 /// `[speculation]` (spec S13-R011). Config file only.

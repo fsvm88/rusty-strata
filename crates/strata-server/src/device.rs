@@ -167,6 +167,9 @@ pub struct DeviceRequest<'a> {
     /// `device.expert_profile_save_every`: minutes between periodic saves of the profile (S08-R013), else `None`.
     /// `0` is off, as upstream's (quit only).
     pub expert_profile_save_every: Option<f64>,
+    /// `device.expert_profile` (ADR 0021 stage 2): a learned profile that places the HIP model's experts one by one,
+    /// else `None` (the per-tensor placement). HIP only; the wgpu engine refuses it.
+    pub expert_profile: Option<&'a Path>,
     /// The MTP draft head's token subset (`--mtp-draft-vocab` / config `mtp.draft_vocab`, S16-R007), else `None`.
     pub mtp_draft_vocab: Option<&'a Path>,
     /// The adaptive MTP draft length (`speculation.adaptive`, S06 Part B): draft-only.
@@ -228,6 +231,14 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
     }
     if req.rope_scaling {
         return Err(Refusal::RopeScaling);
+    }
+    if req.expert_profile.is_some() {
+        // ADR 0021: the per-expert placement is the HIP engine's; refused here rather than ignored
+        return Err(Refusal::Option(
+            "device.expert_profile applies to the HIP engine only (device.kind = \"hip\"): the wgpu engine places its \
+             experts with its own planner (S08-R011)"
+                .into(),
+        ));
     }
     let arch = architecture(req.path)?;
     // S07-R005: the KV residency window is the dense attention-only engines' cache; the recurrent engines keep their
@@ -367,9 +378,31 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
             }
         },
     };
+    // ADR 0021 stage 2: the per-expert placement needs the expert budget, and the profile is read here, so a missing or
+    // malformed file is refused before any device buffer exists (the dimensions are checked at load, against the model)
+    if req.expert_profile.is_some() && req.expert_cache_mib.is_none() {
+        return Err(Refusal::Option(
+            "device.expert_profile needs device.expert_cache_mib: the per-expert placement fills the expert budget, and \
+             without one every expert of the device layers is already on the card (ADR 0021)"
+                .into(),
+        ));
+    }
+    let profile = match req.expert_profile {
+        None => None,
+        Some(path) => {
+            let bytes = std::fs::read(path).map_err(|e| {
+                Refusal::Failed(format!("device.expert_profile {}: {e}", path.display()))
+            })?;
+            let profile = strata_engine::expert_plan::Profile::from_bytes(&bytes).map_err(|e| {
+                Refusal::Option(format!("device.expert_profile {}: {e}", path.display()))
+            })?;
+            Some(Arc::new(profile))
+        }
+    };
     let tier = crate::hip::HipTier {
         profile_save: req.expert_profile_save.map(Path::to_path_buf),
         profile_save_every: profile_every,
+        profile,
     };
     // S13-R006: the configured program runs before the device is probed (as on the wgpu path)
     if !req.before_load.is_empty() {
