@@ -145,14 +145,16 @@ retry exists there). **Unmeasured by design:** `kv_bytes` on the device engines 
   layer's gate, up and down are all in video memory, else a **miss** that reads the host matrices' expert slices
   (`read_bytes`). So this counts routed uses by placement; it does not observe which experts were routed. The default
   decode reads no routed ids back and adds no sync. On HIP the unit is the layer's fused tensor, so the hit rate follows
-  the budget and the layer order, not routing locality, and it is not comparable with the wgpu option-2 cache (per
-  expert). Tests: `strata-hip/tests/expert_counts_hip.rs`, `recurrent_seq_hip.rs`
+  the budget and the layer order, not routing locality. It is also a **constant for a given load**: every row adds the
+  same counts, so `last_hit_rate` = H/(H+M) is fixed until a reload or a `/v1/vram` resize. The hit, miss and read-byte
+  counts do scale with tokens and carry the bus-traffic information; the rate does not. The rate is not comparable with
+  the wgpu option-2 cache (per expert). The user may prefer to drop the rate on HIP and keep only the counts. Tests: `strata-hip/tests/expert_counts_hip.rs`, `recurrent_seq_hip.rs`
   (`qwen4exp_and_qwen35moe_count_...`), `strata-server/tests/hip_backed.rs`
   (`the_hip_offload_counts_per_request_...`); each mutation-checked. (b) *`qwen4exp` phases.* The one-token step times
   each device run up to the download that already bounds it (`layers_device`) and each CPU layer's run from that
   download to the following upload (`layers_cpu`); the token-batched whole-model step times its call. The host
-  embedding and the device head are inside `layers_device`, so `embed` and `head` stay zero on HIP, as on the other HIP
-  families. **This is an exception to decision 4's "timers are never per layer":** here a timer is one clock read per CPU
+  embedding and the device head are inside `layers_device`: `embed` stays zero on every HIP family, and `head` is zero
+  on `qwen4exp` only (the other HIP families time their CPU head as `head`). **This is an exception to decision 4's "timers are never per layer":** here a timer is one clock read per CPU
   layer at a sync that already exists; no timer sits in a device-only layer or inside a kernel, and the cost is two
   `Instant::now()` calls per CPU layer per token. The user should confirm the exception. Test:
   `recurrent_seq_hip.rs` (`qwen4exp_split_step_reports...`), mutation-checked. Not measured: any real-file HIP number

@@ -1422,7 +1422,8 @@ pub struct HipQwen4<'a> {
     keep_residual: bool,
     /// Nanoseconds the step spent in `[embed, layers_device, layers_cpu, head]` since the last
     /// [`take_phase_secs`](Self::take_phase_secs) (S23-R010); read-only profiling, no numeric effect. As on the other
-    /// HIP families the embedding and the device head are inside `layers_device`, and `embed` and `head` stay zero.
+    /// HIP families the host embedding is inside `layers_device` (`embed` stays zero); the device head is inside it too
+    /// (this family's `head` stays zero).
     phase_ns: [u64; 4],
     /// The routed-expert counts of the expert offload (S23-R018); counts nothing without an expert budget.
     experts: ExpertCount,
