@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
+use strata_engine::attention::KvFormat;
 use strata_engine::sampler::SamplerParams;
 use strata_gguf::Value;
 use strata_server::engine::{Engine, GenRequest};
@@ -746,4 +747,112 @@ fn the_real_swift_pack_drafts_with_its_own_mtp_head_on_hip() {
         plain == drafted
     );
     assert_eq!(plain, drafted, "MTP drafts must not change the text");
+}
+
+/// The f32 KV bytes one cell takes on the synthetic qwen3moe file: 2 layers, 2 KV heads of 64 values, keys and values.
+const HIP_CELL_F32: u64 = 2 * 2 * 2 * 64 * 4;
+
+// covers S23-R018
+/// `kv_bytes` on HIP: with every layer on the device the device holds the CPU engine's cells in every KV format (the
+/// bytes per cell the CPU store counts), and a window of 4 cells keeps the newest 4 on the device and every cell in the
+/// host mirror.
+#[test]
+fn the_hip_kv_bytes_are_the_cpu_cells_in_each_format_and_split_by_place() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), Family::Qwen3Moe, 71);
+    let ids = vec![5, 17, 3, 90];
+    let mut f32_pos = None;
+    for fmt in [
+        KvFormat::F32,
+        KvFormat::F16,
+        KvFormat::Int8,
+        KvFormat::Q4,
+        KvFormat::K8V4,
+    ] {
+        let cpu = strata_server::cpu::CpuEngine::open_lazy(&path, "cpu", 64)
+            .expect("cpu engine")
+            .with_kv(fmt);
+        let (_, want) = gen_stats(&cpu, &request(ids.clone(), 5));
+        let cpu_bytes = want.steps.kv_host_bytes.expect("the CPU engine's cells");
+        if fmt == KvFormat::F32 {
+            assert_eq!(cpu_bytes % HIP_CELL_F32, 0, "whole f32 cells");
+            f32_pos = Some(cpu_bytes / HIP_CELL_F32);
+        }
+        let hip = HipEngine::open_full(&path, "hip", 64, 0, None, None, None, fmt, None)
+            .expect("hip engine")
+            .with_options(HipOptions::default());
+        let (_, s) = gen_stats(&hip, &request(ids.clone(), 5));
+        assert_eq!(
+            s.steps.kv_device_bytes,
+            Some(cpu_bytes),
+            "{fmt:?}: every cell on the device"
+        );
+        assert_eq!(
+            s.steps.kv_host_bytes, None,
+            "{fmt:?}: no window, no CPU layer"
+        );
+    }
+    let pos = f32_pos.expect("the f32 run");
+    let hip = HipEngine::open_full(
+        &path,
+        "hip",
+        64,
+        0,
+        None,
+        None,
+        Some(4),
+        KvFormat::F32,
+        None,
+    )
+    .expect("hip engine")
+    .with_options(HipOptions::default());
+    let (_, s) = gen_stats(&hip, &request(ids, 5));
+    assert_eq!(
+        s.steps.kv_device_bytes,
+        Some(pos.min(4) * HIP_CELL_F32),
+        "the ring holds the newest 4 cells"
+    );
+    assert_eq!(
+        s.steps.kv_host_bytes,
+        Some(pos * HIP_CELL_F32),
+        "the host mirror holds every cell"
+    );
+}
+
+// covers S23-R014
+/// A HIP reuse from a `strata_prefix` pin's saved session reports the `checkpoint` kind, on the dense family and on the
+/// recurrent ones; a reuse of the live sequence does not.
+#[test]
+fn the_hip_checkpoint_kind_follows_the_snapshot_that_served_the_reuse() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let dense = model_file(dir.path(), Family::Qwen3Moe, 71);
+    let mut files = vec![("qwen3moe", dense)];
+    files.extend(recurrent_files(dir.path()));
+    for (name, path) in files {
+        let engine = fresh(&path, HipOptions::default());
+        let mut pinned = request(vec![5, 17, 3, 90, 41], 3);
+        pinned.pin = Some(3);
+        let (_, s) = gen_stats(&engine, &pinned);
+        assert_eq!(
+            s.steps.reused_checkpoint,
+            Some(0),
+            "{name}: nothing to reuse yet"
+        );
+        gen_stats(&engine, &request(vec![60, 61, 62, 63], 3)); // replaces the live sequence
+        let (_, s) = gen_stats(&engine, &request(vec![5, 17, 3, 8, 9, 10], 4));
+        assert_eq!(s.cached_tokens, 3, "{name}: the pin is restored");
+        assert_eq!(
+            s.steps.reused_checkpoint,
+            Some(3),
+            "{name}: a pin is a checkpoint"
+        );
+    }
 }

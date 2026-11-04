@@ -56,6 +56,16 @@ impl Buffer {
     }
 }
 
+/// Bytes one cell of one side takes in the storage [`Hip::kv_cache_buffer`] gives a cache of format `code` (`0` = f32)
+/// with `nkv` heads of `hd` values: the packed rows, plus one f32 scale per head row for int8 and q4 (S23-R018).
+#[must_use]
+pub(crate) fn cell_side_bytes(code: i32, nkv: usize, hd: usize) -> u64 {
+    if code == 0 {
+        return (nkv * hd * 4) as u64;
+    }
+    (nkv * row_bytes(code, hd) + if code >= 2 { nkv * 4 } else { 0 }) as u64
+}
+
 impl Hip {
     /// A KV cache buffer for `cells` cells of `nkv` heads of `hd` values on `side`: plain f32 for the f32 format, else
     /// the packed storage of the configured format (with a scale per head row for int8 and q4).

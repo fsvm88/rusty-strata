@@ -45,6 +45,8 @@ pub struct Snapshot {
     pub ids: Vec<u32>,
     /// The slot file bytes.
     pub bytes: Vec<u8>,
+    /// A schedule checkpoint (a `strata_prefix` pin, S10-R011) rather than a prompt-end or reply-end session (S23-R014).
+    pub checkpoint: bool,
 }
 
 /// Bounded saved sessions, newest last: evicts oldest-first past `entries` or `budget` bytes.
@@ -66,12 +68,16 @@ impl SnapshotCache {
     }
 
     /// Keeps `bytes` as the saved session of `ids`. A session bigger than the whole budget is not kept.
-    pub fn push(&mut self, ids: Vec<u32>, bytes: Vec<u8>) {
+    pub fn push(&mut self, ids: Vec<u32>, bytes: Vec<u8>, checkpoint: bool) {
         if ids.is_empty() || bytes.len() > self.budget {
             return;
         }
         self.items.retain(|s| s.ids != ids);
-        self.items.push(Snapshot { ids, bytes });
+        self.items.push(Snapshot {
+            ids,
+            bytes,
+            checkpoint,
+        });
         while self.items.len() > self.entries
             || self.items.iter().map(|s| s.bytes.len()).sum::<usize>() > self.budget
         {
@@ -79,14 +85,14 @@ impl SnapshotCache {
         }
     }
 
-    /// The longest saved session whose ids are a prefix of `ids`: its length and bytes.
+    /// The longest saved session whose ids are a prefix of `ids`: its length, whether it is a checkpoint, and its bytes.
     #[must_use]
-    pub fn best(&self, ids: &[u32]) -> Option<(usize, Vec<u8>)> {
+    pub fn best(&self, ids: &[u32]) -> Option<(usize, bool, Vec<u8>)> {
         self.items
             .iter()
             .filter(|s| !s.ids.is_empty() && s.ids.len() <= ids.len() && ids.starts_with(&s.ids))
             .max_by_key(|s| s.ids.len())
-            .map(|s| (s.ids.len(), s.bytes.clone()))
+            .map(|s| (s.ids.len(), s.checkpoint, s.bytes.clone()))
     }
 
     /// Drops every session.

@@ -1097,6 +1097,20 @@ impl HipQwen3Moe<'_> {
     pub fn kv_shape(&self) -> (usize, usize) {
         (self.shape.kvdim / self.shape.hd, self.shape.hd)
     }
+
+    /// The KV bytes the sequence holds now, by place (S23-R018 `kv_bytes`); see [`crate::dense_seq::kv_usage`].
+    #[must_use]
+    pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
+        crate::dense_seq::kv_usage(
+            &self.kv_refs(),
+            self.split,
+            self.pos,
+            self.kv_shape(),
+            self.hip.kv_format_codes(),
+            &self.cpu_state,
+            self.split < self.layers.len(),
+        )
+    }
 }
 
 /// Buffers of the token-batched path: `cap` token rows of every activation.
