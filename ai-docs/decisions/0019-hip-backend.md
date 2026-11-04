@@ -463,3 +463,55 @@ the speed nor the greedy text in the three requests measured. The accepted fract
 same as the earlier server runs on prose and code. The CPU and HIP plain rates are equal within the run-to-run spread.
 Limits: three prompts; medians over three reps of each prompt; one server start per config; the MTP runs overlapped a
 load average of about 17; the vocab HIP config was not run; no timing for a longer context.
+
+## Addendum (fifth pass): the 525 ms/token decode is prompt length, not a regression
+
+Question: the third-pass window run measured decode at about 525 ms/token at split 13 of 48 (context 4096, 2048-token
+prompt), against 112 ms/token recorded earlier at the same split. Regression in our code, or a measurement difference?
+
+**Answer: a measurement difference, and the cost is position-dependent in the device attention.** No code change was
+needed for it. Decode time per token grows with the number of cached cells, and the earlier 112 ms was measured at a
+short context.
+
+Setup: testbox, RX 9070 XT (gfx1201), ROCm 7.2; no KFD process on the card before each run (rocm-smi). Real
+`Qwen3-30B-A3B-Q4_K_M.gguf`, budget 5500 MiB, split 13 of 48 from `plan_split`, full device KV only, one GPU process at a
+time. `tests/kv_window_timing_hip.rs` now takes `STRATA_KV_TIMING_PROMPT`, `_REPS` and `_WINDOWS` (defaults unchanged),
+so the same test runs the prompt-length sweep. Context 4096 in all rows. Logs are hand-run, not in the repo.
+
+| prompt (tokens) | reps | prefill (s) | decode ms/token median (min..max) | logits hash |
+|---|---|---|---|---|
+| 16 | 3 | 5.3 | 99.5 (98.7..167.7) | `3e91395aa6c602ce` |
+| 48 | 5 | 4.9 | 143.2 (108.3..146.3) | `c8528ac7ff19f2fb` |
+| 2048 | 3 | 759.2 | 643.0 (610.5..701.0) | `6078d2f32361eb42` |
+
+(The 2048-token hash equals the third-pass run's; the 525.5 ms median of that run, five reps, is the same configuration.)
+
+Reading the table:
+- At 16 tokens the decode is 99.5 ms/token, the same level as the earlier 112 ms (the first rep, 167.7 ms, is warm-up).
+- At 48 tokens the five reps were 145.8, 143.2, 146.3, 113.5 and 108.3 ms/token: the later two match the 112 level, the
+  first three are a slower plateau. The host was shared with other load, so the 48-token row is noisy; it is not claimed
+  as a clean reproduction of 112.
+- At 2048 tokens every rep is 610 to 701 ms/token: about 6.5 times the 16-token rate, for 128 times the cached cells.
+  The prefill shows the same trend (759 s for 2048 tokens, about 371 ms/token, against 5.3 s for 16).
+
+Where the position cost sits (not isolated; a hypothesis with the code read, not a profile): `k_attention`
+(`crates/strata-hip/hip/kernels.hip`) runs the score pass on thread 0 of each head's block over all `n_pos` cells
+(a dot product of `hd` = 128 per cell, then a serial softmax), and each output dimension of the V pass is a serial dot
+over `n_pos`. Its cost is therefore linear in the cell count with one thread per head doing the walk. This loop comes
+from the first HIP slice (e4e1846), so it is not a recent change. The CPU tail (35 layers) also attends over
+the cached cells on the host, and was not separated out. The device share can be confirmed with a kernel trace (rocprofv3)
+at two prompt lengths; not done here.
+
+**Not a regression.** No commit between the 112 ms run and now changed the decode path in a way that the prompt-length
+sweep cannot explain: the 16-token run at context 4096 gives the same level as the earlier number. The bisect (step 3)
+was not triggered, because the short-context run did not stay slow.
+
+**Consequences for the record.** The "112 ms/token" figure is a short-context number (48-token prompt, 16 decode tokens
+in `tests/bench_hip.rs::the_real_qwen3_file_repeated_timing`); it is not a 2048-cell figure and should not be quoted as
+one. The 525 ms figure is the 2048-cell figure. The window's one-run result in the third pass (window 256 and 1024
+against full) stands as measured at 2048 cells: the window was not faster there.
+
+**Limits.** Three to five reps per row; a shared host (load average 2 to 11 on 32 cores during these runs); one split;
+the bench test's own 35/48 config at 13000 MiB was not re-run because it exceeds the 12 GB VRAM limit for these runs.
+The 48-token row used the window test (context 4096, five reps), not the bench test (context 256); the bench test itself
+was not run as-is for that reason.

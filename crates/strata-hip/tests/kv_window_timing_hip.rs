@@ -20,9 +20,16 @@ use strata_hip::Hip;
 use strata_hip::qwen3moe::{HipQwen3Moe, plan_split};
 
 const CONTEXT: usize = 4096;
-const PROMPT: usize = 2048;
 const DECODE: usize = 32;
-const REPS: usize = 5;
+
+/// Optional overrides for hand-run diagnosis: `STRATA_KV_TIMING_PROMPT` (tokens), `STRATA_KV_TIMING_REPS`,
+/// `STRATA_KV_TIMING_WINDOWS` (comma-separated window sizes; `full` is always included as the reference).
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
 
 fn argmax(v: &[f32]) -> u32 {
     let mut best = 0;
@@ -83,10 +90,20 @@ fn kv_window_decode_timing_on_hip_medians_of_five() {
         .unwrap_or(5500);
     let set = GgufSet::open(std::path::Path::new(&path)).expect("open the real file");
     let split = plan_split(&set, CONTEXT, budget_mib << 20).expect("a layer fits the budget");
-    let prompt: Vec<u32> = (0..PROMPT as u32).map(|i| 100 + (i * 37) % 5000).collect();
+    let prompt_len = env_usize("STRATA_KV_TIMING_PROMPT", 2048);
+    let reps = env_usize("STRATA_KV_TIMING_REPS", 5);
+    let windows: Vec<Option<usize>> = match std::env::var("STRATA_KV_TIMING_WINDOWS") {
+        Ok(v) => std::iter::once(None)
+            .chain(v.split(',').filter_map(|w| w.trim().parse().ok().map(Some)))
+            .collect(),
+        Err(_) => vec![None, Some(256), Some(1024)],
+    };
+    let prompt: Vec<u32> = (0..prompt_len as u32)
+        .map(|i| 100 + (i * 37) % 5000)
+        .collect();
 
     let mut rows = Vec::new();
-    for window in [None, Some(256usize), Some(1024usize)] {
+    for window in windows {
         let hip = Hip::open().expect("HIP device");
         hip.set_kv_window(window);
         let before = hip.free_bytes_now().expect("free VRAM");
@@ -94,8 +111,10 @@ fn kv_window_decode_timing_on_hip_medians_of_five() {
         let after = m.hip().free_bytes_now().expect("free VRAM");
         let vram_mib = (before.saturating_sub(after) >> 20) as u64;
         let t = Instant::now();
-        m.prefill(&prompt[..PROMPT - 1]).expect("prefill");
-        let logits0 = m.forward(prompt[PROMPT - 1]).expect("last prompt token");
+        m.prefill(&prompt[..prompt_len - 1]).expect("prefill");
+        let logits0 = m
+            .forward(prompt[prompt_len - 1])
+            .expect("last prompt token");
         let prefill_s = t.elapsed().as_secs_f64();
 
         let mut row = Row {
@@ -106,8 +125,9 @@ fn kv_window_decode_timing_on_hip_medians_of_five() {
             hashes: Vec::new(),
             tokens: Vec::new(),
         };
-        for rep in 0..REPS {
-            m.truncate_to(PROMPT).expect("roll back to the prompt end");
+        for rep in 0..reps {
+            m.truncate_to(prompt_len)
+                .expect("roll back to the prompt end");
             let mut cur = logits0.clone();
             let mut rows_out: Vec<Vec<f32>> = Vec::with_capacity(DECODE);
             let mut toks = Vec::with_capacity(DECODE);
@@ -145,7 +165,7 @@ fn kv_window_decode_timing_on_hip_medians_of_five() {
     let full_hash = rows[0].hashes[0];
     let full_tokens = rows[0].tokens.clone();
     eprintln!(
-        "KV window timing on HIP, real Qwen3-30B-A3B Q4_K_M, split {split} (budget {budget_mib} MiB), context {CONTEXT}, prompt {PROMPT}, decode {DECODE}, reps {REPS}"
+        "KV window timing on HIP, real Qwen3-30B-A3B Q4_K_M, split {split} (budget {budget_mib} MiB), context {CONTEXT}, prompt {prompt_len}, decode {DECODE}, reps {reps}"
     );
     eprintln!(
         "| window | VRAM (MiB) | prefill (s) | decode ms/token median (min..max) | logits hash (rep 1) | reps equal | equal to full |"
