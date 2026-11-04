@@ -45,7 +45,7 @@ were replaced by events; a test (`no_eprintln.rs`) keeps them out.
 **4. Timing without touching the reference engine (S23-R010).** Engines return a plain `StepStats` (`Copy`, `Default`,
 additive through `merge`) in `GenStats.steps`; the server records it once per generation round. It holds seconds per
 `Phase` (`embed`, `layers_device`, `layers_cpu`, `head`, `sample`, `forward`), expert-cache counters (wired on the wgpu
-expert-cache engine, see the addendum below), `layers_on_device`, `oom_retries`, `device_lost` and the drafter name. Every field is `None` until a backend
+expert-cache engine and, under an expert budget, on HIP; see the addendum below), `layers_on_device`, `oom_retries`, `device_lost` and the drafter name. Every field is `None` until a backend
 measured it, and `None` is never rendered as zero. The `Timed` wrapper adds `Instant` timing around each feed call and
 the sampler call from outside the decoder; the CPU reference engine is timed only as a whole call (`forward`), because
 its batched call fuses embed, layers and head and splitting it would put timers in the reference. Timers are never per
@@ -105,9 +105,8 @@ argument, and no API key in a log line, a span field, a record or a metric label
   privacy at trace level), `step_metrics.rs` (merge and absence, the mock and CPU engines, the R018 table against what
   the CPU engine serves), `request_records.rs` and the unit tests in `request_log.rs` (shape, omissions, size rotation,
   `keep` 0 and 2, the full-queue drop count, a bad path, a panic recorded as `error`). `scripts/ci.sh` exit 0.
-- **Not wired** (S23-R018, as of the addendum below): `expert_cache_*` on the CPU and HIP engines (HIP's expert
-  offload has no id readback on its default path); the `embed|layers_device|layers_cpu|head` split on the CPU engine
-  (not timed inside, by design) and on HIP `qwen4exp` (its layers interleave; see the addendum); `device_lost_total` on
+- **Not wired** (S23-R018, as of the addendum below): `expert_cache_*` on the CPU engine (HIP is wired, see the
+  addendum); the `embed|layers_device|layers_cpu|head` split on the CPU engine (not timed inside, by design); `device_lost_total` on
   HIP; `oom_retries_total` on the CPU and HIP engines (no retry exists there); `kv_bytes` on the device engines and on
   `qwen4exp`; `prompt_cache_reused_tokens_total{kind=checkpoint}` on the device engines (they report one count).
 
@@ -136,18 +135,35 @@ Wired with synthetic evidence only (no real-file or real-hardware run of these c
 
 Still not wired, with the reason in each case. **Policy:** the CPU engine's embed/layers/head split (ADR decision 4
 keeps the reference engine untimed inside; the server would have to replace the fused decode call, which is a change
-to the reference path made for metrics; the user can override this). **Measurement:** HIP expert counters (the default
-HIP decode routes on the device and reads no routed ids back; counting needs a readback per MoE layer, a sync the
-decode does not do); HIP `qwen4exp` phases (its CPU layers interleave with the device layers, one readback and upload
-per CPU layer, so the device work would be charged to the CPU phases unless each device layer were synced).
+to the reference path made for metrics; the user can override this). **Measurement:** none open on HIP (the expert
+counts and the `qwen4exp` split are wired, see the HIP bullet above).
 **Not built:** `device_lost_total` on HIP (no replay path there); `oom_retries_total` on the CPU and HIP engines (no
 retry exists there). **Unmeasured by design:** `kv_bytes` on the device engines and on `qwen4exp` (see above).
+- **HIP expert counters and the HIP `qwen4exp` phase split.** Synthetic evidence only; no real-file HIP run
+  of either. (a) *Expert counters.* Under an expert budget (`--expert-cache-mib`), each device layer's routed uses are
+  counted from the placement fixed at load and the router's `used` distinct experts per row: a use is a **hit** when the
+  layer's gate, up and down are all in video memory, else a **miss** that reads the host matrices' expert slices
+  (`read_bytes`). So this counts routed uses by placement; it does not observe which experts were routed. The default
+  decode reads no routed ids back and adds no sync. On HIP the unit is the layer's fused tensor, so the hit rate follows
+  the budget and the layer order, not routing locality, and it is not comparable with the wgpu option-2 cache (per
+  expert). Tests: `strata-hip/tests/expert_counts_hip.rs`, `recurrent_seq_hip.rs`
+  (`qwen4exp_and_qwen35moe_count_...`), `strata-server/tests/hip_backed.rs`
+  (`the_hip_offload_counts_per_request_...`); each mutation-checked. (b) *`qwen4exp` phases.* The one-token step times
+  each device run up to the download that already bounds it (`layers_device`) and each CPU layer's run from that
+  download to the following upload (`layers_cpu`); the token-batched whole-model step times its call. The host
+  embedding and the device head are inside `layers_device`, so `embed` and `head` stay zero on HIP, as on the other HIP
+  families. **This is an exception to decision 4's "timers are never per layer":** here a timer is one clock read per CPU
+  layer at a sync that already exists; no timer sits in a device-only layer or inside a kernel, and the cost is two
+  `Instant::now()` calls per CPU layer per token. The user should confirm the exception. Test:
+  `recurrent_seq_hip.rs` (`qwen4exp_split_step_reports...`), mutation-checked. Not measured: any real-file HIP number
+  from either, and any performance claim.
 - **Not in the events** (S23 step 2): no `request` span on the slot-restore path; no `strata::mcp` events beyond the
   existing ones; no per-token trace events; `strata-hip` has no events of its own.
 - **Not tested** (S23-R025 notes): the MCP loop's own record through HTTP (it shares `Metrics::end`), a client
   disconnect through HTTP (only `Metrics::end` with `Disconnected` is tested), and behaviour on a real full disk.
 - **GPU and HIP phase timers have no real-hardware measurement.** They are compile-checked under the `gpu` and `hip`
-  features and covered only by the generic `Timed` tests with stand-in decoders. No number taken from them is a
+  features. The HIP phase tests run on the RX 9070 XT, but on synthetic files; the wgpu ones are covered by the generic
+  `Timed` tests and the synthetic `hybrid_phases.rs`. No number taken from them is a
   performance claim. The CPU engine's `forward` timing is the only one exercised by a real engine in tests.
 - The file sink's caveat (the last lines can be lost on a hard kill) is not tested. The record writer's drain on drop is tested; the SIGTERM path of `serve` is not (it needs a child process).
 - K = N verify windows run `HybridEngine::run` per row, so their time is in `layers_device`; batched verify windows and the prompt read are not split.
@@ -165,3 +181,6 @@ retry exists there). **Unmeasured by design:** `kv_bytes` on the device engines 
   `strata-server` would move to a shared crate.
 - Prompt or answer text is wanted in a log for debugging: this contradicts S15-R006 and S23-R025 and needs a new,
   explicit decision with its own privacy rules.
+- The HIP router can return fewer than `used` distinct experts for a row, or the experts of a layer become cacheable
+  one by one (a per-expert residency on HIP): the HIP counts stop being exact and need an observed mode, which reads the
+  routed ids back, opt-in.
