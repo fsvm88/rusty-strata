@@ -483,6 +483,23 @@ impl GatedAttention {
         }
     }
 
+    /// The device bytes of this layer's attention KV after `cells` cells (S23-R018 `kv_bytes`): the keys and values of
+    /// the written cells (f32), and with an indexer the raw keys of the written cells and the pooled keys of the complete
+    /// blocks (f32), by the CPU `IndexCache` rule (`cells / ratio` complete blocks). Arithmetic on the shape only: the
+    /// capacity is not counted, and nothing is read back.
+    #[must_use]
+    pub(crate) fn kv_written(&self, cells: usize) -> u64 {
+        let row = (self.shape.n_kv_head * self.shape.head_dim) as u64;
+        let mut bytes = 2 * cells as u64 * row * 4;
+        if let Some(q) = &self.qsa {
+            let s = q.shape();
+            let dim = s.dim as u64;
+            let blocks = (cells / s.ratio) as u64;
+            bytes += 4 * dim * (cells as u64 + blocks);
+        }
+        bytes
+    }
+
     /// The indexer's state after `cells` cells as the engine's [`IndexCache`] (S19-R112, S19-R104): the raw keys and
     /// the pooled keys of the complete blocks, in the CPU layouts. `None` when the layer has no indexer. Waits for the
     /// device.

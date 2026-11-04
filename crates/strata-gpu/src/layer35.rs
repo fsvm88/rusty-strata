@@ -64,6 +64,13 @@ impl Layer35 {
         self.mixer.is_attention()
     }
 
+    /// The device KV bytes of this layer after `cells` cells (S23-R018 `kv_bytes`); 0 for a delta-net layer. Arithmetic
+    /// on the shape: no readback.
+    #[must_use]
+    pub fn kv_written(&self, cells: usize) -> u64 {
+        self.mixer.kv_written(cells)
+    }
+
     /// The bytes of the layer's weights on the device, for budgeting: the GGUF payload of every projection, expert and
     /// router tensor, and 4 bytes per value of every tensor held as f32 (the SSM tensors that are BF16 or F16 in the
     /// file, the norms, and the shared-expert gate). Excludes the KV cache, the recurrent and conv state, the scratch

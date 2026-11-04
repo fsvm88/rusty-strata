@@ -15,7 +15,7 @@
 //!
 //! Test-only, like [`HybridEngine`](crate::HybridEngine): nothing is wired into the server or the CLI (S19-R058).
 
-use strata_engine::attention::{KvCache, KvFormat, KvStore};
+use strata_engine::attention::{KvCache, KvFormat, KvStore, KvUsage};
 use strata_engine::deltanet::LinearState;
 use strata_engine::model::{LayerState, ModelError};
 use strata_engine::model4::{Hp4, Qwen4Exp, SeqState4};
@@ -393,6 +393,21 @@ impl<'a> Hybrid4Engine<'a> {
     #[must_use]
     pub fn positions(&self) -> usize {
         self.pos
+    }
+
+    /// The KV bytes the sequence holds now, by place (S23-R018 `kv_bytes`). The device half is the attention caches of
+    /// the device layers (the written cells, f32, the indexer keys included; a delta-net layer holds none), `None` when
+    /// there is no device (`K = 0`, or after a device loss). The host half is the CPU layers' attention KV, present when a
+    /// CPU layer exists (`K < N`) or the device is gone; it is 0 when those layers are all delta-net. Arithmetic on the
+    /// position and the shapes: no readback, no sync.
+    #[must_use]
+    pub fn kv_usage(&self) -> KvUsage {
+        let device = self
+            .device
+            .as_ref()
+            .map(|d| d.layers.iter().map(|l| l.kv_written(self.pos)).sum::<u64>());
+        let host = (self.device.is_none() || self.k < self.n).then(|| self.tail.kv_bytes() as u64);
+        KvUsage { device, host }
     }
 
     /// The tokens of this sequence, in order.

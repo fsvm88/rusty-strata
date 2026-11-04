@@ -230,12 +230,13 @@ impl Live {
         }
     }
 
-    /// The KV bytes the sequence holds now, by place (S23-R018). The dense engine reports both places; the recurrent
-    /// engines report none yet (their attention caches are not counted), so their fields stay absent.
+    /// The KV bytes the sequence holds now, by place (S23-R018). Every device engine reports both places (the recurrent
+    /// ones count their attention layers only).
     fn kv_usage(&self) -> KvUsage {
         match self {
             Self::Dense(h) => h.kv_usage(),
-            Self::Qwen4(_) | Self::Qwen35(_) => KvUsage::default(),
+            Self::Qwen4(h) => h.kv_usage(),
+            Self::Qwen35(h) => h.kv_usage(),
         }
     }
 

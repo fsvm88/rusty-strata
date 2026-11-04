@@ -101,6 +101,14 @@ impl Mixer4 {
         matches!(self, Self::Attn(_))
     }
 
+    /// The device KV bytes after `cells` cells (S23-R018): an attention mixer's cache, nothing for the delta-net.
+    pub(crate) fn kv_written(&self, cells: usize) -> u64 {
+        match self {
+            Self::Delta(_) => 0,
+            Self::Attn(a) => a.kv_written(cells),
+        }
+    }
+
     /// Zeroes the mixer's state (conv history, recurrent state, KV cache contents).
     pub(crate) fn reset(&self, ops: &Ops) {
         match self {
@@ -200,6 +208,13 @@ impl Layer4 {
     #[must_use]
     pub fn is_attention(&self) -> bool {
         self.mixer.is_attention()
+    }
+
+    /// The device KV bytes of this layer after `cells` cells (S23-R018 `kv_bytes`); 0 for a delta-net layer. Arithmetic
+    /// on the shape: no readback.
+    #[must_use]
+    pub fn kv_written(&self, cells: usize) -> u64 {
+        self.mixer.kv_written(cells)
     }
 
     /// Whether the device runs this layer's per-layer-embedding block (S19-R097): the rule of [`ple_on_device`]. When
