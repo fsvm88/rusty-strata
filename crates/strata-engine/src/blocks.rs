@@ -806,6 +806,91 @@ pub(crate) fn plain_batch_layers<'a>(
     Ok(())
 }
 
+/// The hyper-connection stream operations of a model (`qwen4exp`), as the hyper-connection drivers call them (S17-R002,
+/// pass 8): `mix` reads a layer's attention (`ffn = false`) or FFN (`ffn = true`) site from the streams and returns the
+/// mixed input and the per-stream inject weights; `combine` writes a block's output back into the streams.
+pub(crate) trait HyperStreams {
+    /// The mixed `e`-value input and the `h` inject weights of layer `il`'s attention or FFN site, read from `res`.
+    fn mix(&self, il: usize, ffn: bool, res: &[f32]) -> (Vec<f32>, Vec<f32>);
+    /// Adds `block_out` to every stream of `res`, weighted by `inject`.
+    fn combine(&self, res: &mut [f32], block_out: &[f32], inject: &[f32]);
+}
+
+/// The per-token loop of a hyper-connection model (`qwen4exp`), driven by its [`LayerPlan`] (S17-R002, pass 8): for each
+/// layer of `layers` the plan's kinds are checked (a sigmoid-gated delta net or gated dense attention with QK-norm, hyper-
+/// connection residuals), then the per-layer embedding `ple` if the plan has one there, the attention-site read, `mixer`
+/// (the model's delta-net or attention arm; it writes the mixer output and traces its own stages), the check on the mixer
+/// output, the attention-site write, the FFN-site read, `ffn` (the model's routed MoE; it writes the FFN output), the check
+/// on the expert output, the `ffn_out` trace, and the FFN-site write. `res` holds the `h` streams (`e` values each) on entry
+/// and the layer output on return.
+///
+/// The driver traces `ffn_out` and `l_last` (each with the layer suffix), guarded by [`Tracer::enabled`]. `ple` gets the
+/// layer index, the streams and the tracer; the model decides which layers it applies it to (the first layer's is applied
+/// by the embedding, not by this loop).
+///
+/// # Errors
+/// [`ModelError::NonFinite`] from the mixer output or the expert output (the state must then be discarded).
+///
+/// # Panics
+/// If `layers` is not inside `0..plan.layers.len()`, `res` is not a whole number of `e`-wide streams, or a planned layer is
+/// not one of the kinds above.
+#[allow(clippy::too_many_arguments)] // the loop: plan, streams, width, PLE hook, states, streams, range, two closures, tracer
+pub(crate) fn hyper_token_layers<H: HyperStreams>(
+    plan: &LayerPlan,
+    hc: &H,
+    e: usize,
+    mut ple: impl FnMut(usize, &mut [f32], &mut dyn Tracer),
+    states: &mut [LayerState],
+    res: &mut [f32],
+    layers: Range<usize>,
+    mut mixer: impl FnMut(usize, &mut LayerState, &[f32], &mut [f32], &mut dyn Tracer),
+    mut ffn: impl FnMut(usize, &[f32], &mut [f32]),
+    tr: &mut dyn Tracer,
+) -> Result<(), ModelError> {
+    assert!(
+        layers.start <= layers.end && layers.end <= plan.layers.len(),
+        "layer range {layers:?} outside 0..{}",
+        plan.layers.len()
+    );
+    assert!(e > 0 && res.len().is_multiple_of(e), "stream width");
+    for il in layers {
+        let kind = plan.layers[il];
+        assert!(
+            matches!(
+                kind.mixer,
+                Mixer::Linear { silu_out: false }
+                    | Mixer::Attention {
+                        gated: true,
+                        qk_norm: true,
+                        bias: false,
+                        ..
+                    }
+            ) && kind.residual == Residual::HyperConnection,
+            "layer {il}: the hyper-connection loop runs a sigmoid-gated delta net or gated attention with hyper-connection residuals"
+        );
+        if kind.ple {
+            ple(il, res, tr);
+        }
+        let (cur, inject) = hc.mix(il, false, res);
+        let mut mixed = vec![0f32; e];
+        mixer(il, &mut states[il], &cur, &mut mixed, tr);
+        ensure_finite(&mixed, il, "mixer output")?;
+        hc.combine(res, &mixed, &inject);
+        let (cur, inject) = hc.mix(il, true, res);
+        let mut moe_out = vec![0f32; e];
+        ffn(il, &cur, &mut moe_out);
+        ensure_finite(&moe_out, il, "expert output")?;
+        if tr.enabled() {
+            tr.trace(&format!("ffn_out-{il}"), &moe_out);
+        }
+        hc.combine(res, &moe_out, &inject);
+        if tr.enabled() {
+            tr.trace(&format!("l_last-{il}"), res);
+        }
+    }
+    Ok(())
+}
+
 /// Adds `b` to every `b.len()`-long row of `x` when there is a bias. The same loop as `qwen2moe::add_bias`, on a slice.
 fn add_bias_slice(x: &mut [f32], b: Option<&[f32]>) {
     if let Some(b) = b {
