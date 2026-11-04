@@ -1430,6 +1430,47 @@ pub struct HipQwen4<'a> {
 }
 
 impl HipQwen4<'_> {
+    /// The KV bytes the sequence holds now, by place (S23-R018 `kv_bytes`): the device's attention layers (their written
+    /// cells in the stored format, plus the indexer's raw keys of the written cells and pooled keys of the complete blocks
+    /// for a sparse layer, f32) and the CPU layers' attention KV (the same rule as `SeqState4::kv_bytes`). Each half is
+    /// present when such a layer exists. Arithmetic on the position and the shapes: no readback.
+    #[must_use]
+    pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
+        let codes = self.hip.kv_format_codes();
+        let (nkv, hd) = (self.hp.n_head_kv, self.hp.head_dim);
+        let index_dim = self.index_hp.map_or(0, |(_, dim, _)| dim) as u64;
+        let (mut device, mut host) = (0u64, 0u64);
+        let (mut n_device, mut n_cpu) = (0usize, 0usize);
+        for l in 0..self.mask.len() {
+            if self.mask[l] {
+                n_device += 1;
+                if let Some(State4::Attn(_)) = &self.states[l] {
+                    device += crate::dense_seq::kv_cells_bytes(self.pos, codes, nkv, hd);
+                    if let Some(Layer4 {
+                        mixer: Mixer4::Attn(a),
+                        ..
+                    }) = self.layers[l].as_ref()
+                        && a.index.is_some()
+                    {
+                        let ratio = self.ratios.get(l).copied().unwrap_or(0).max(1) as u64;
+                        let pos = self.pos as u64;
+                        device += 4 * index_dim * (pos + pos / ratio);
+                    }
+                }
+            } else {
+                n_cpu += 1;
+                host += match &self.cpu_state.layers[l] {
+                    strata_engine::model::LayerState::Attn(c) => c.bytes() as u64,
+                    strata_engine::model::LayerState::Linear(_) => 0,
+                };
+            }
+        }
+        strata_engine::attention::KvUsage {
+            device: (n_device > 0).then_some(device),
+            host: (n_cpu > 0).then_some(host),
+        }
+    }
+
     /// The sequence as one host state over all layers: device layers read back (attention KV cells with the indexer's
     /// raw and pooled keys, delta-net conv/recurrent state, the PLE history when its block is on the device), the
     /// others taken from the CPU tail. For slot files and saved sessions (S19-R104 on HIP).

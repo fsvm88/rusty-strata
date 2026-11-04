@@ -996,6 +996,33 @@ pub struct HipQwen35<'a> {
 }
 
 impl HipQwen35<'_> {
+    /// The KV bytes the sequence holds now, by place (S23-R018 `kv_bytes`): the device's attention layers (their written
+    /// cells in the stored format, as [`crate::dense_seq::kv_usage`] counts a dense cache) and the CPU layers' attention
+    /// KV, each present when such a layer exists (a delta-net layer holds no KV, so a device of delta-net layers reports
+    /// 0). Arithmetic on the position and the shapes: no readback.
+    #[must_use]
+    pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
+        let codes = self.hip.kv_format_codes();
+        let (nkv, hd) = (self.hp.n_head_kv, self.hp.head_dim);
+        let device: u64 = self
+            .kv
+            .iter()
+            .flatten()
+            .map(|_| crate::dense_seq::kv_cells_bytes(self.pos, codes, nkv, hd))
+            .sum();
+        let host: u64 = self.cpu_state.layers[self.split..]
+            .iter()
+            .map(|l| match l {
+                strata_engine::model::LayerState::Attn(c) => c.bytes() as u64,
+                strata_engine::model::LayerState::Linear(_) => 0,
+            })
+            .sum();
+        strata_engine::attention::KvUsage {
+            device: (self.split > 0).then_some(device),
+            host: (self.split < self.hp.n_layer).then_some(host),
+        }
+    }
+
     /// The sequence as one host state over all layers: device layers `0..split` read back (attention KV cells and the
     /// GDN conv/recurrent state), the others taken from the CPU tail. For slot files and saved sessions (S19-R104 on
     /// HIP); the recurrent state cannot be rolled back, so a session is restored rather than truncated.

@@ -111,6 +111,13 @@ pub(crate) fn kv_usage(
     }
 }
 
+/// The device bytes of one attention layer's keys and values after `pos` cells, in the stored format `codes` (as
+/// [`crate::Hip::kv_cache_buffer`] allocates it). The recurrent families count their attention layers with it too
+/// (S23-R018 `kv_bytes`).
+pub(crate) fn kv_cells_bytes(pos: usize, codes: (i32, i32), nkv: usize, hd: usize) -> u64 {
+    pos as u64 * (cell_side_bytes(codes.0, nkv, hd) + cell_side_bytes(codes.1, nkv, hd))
+}
+
 /// Rolls the CPU tail's caches back to `n` cells. The device cells past `n` stay dead: attention reads `pos + 1` cells.
 pub(crate) fn truncate_cpu(state: &mut SeqState, n: usize, width: usize) {
     for l in &mut state.layers {

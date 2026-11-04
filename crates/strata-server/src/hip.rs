@@ -71,13 +71,14 @@ enum LoadedModel {
 }
 
 impl LoadedModel {
-    /// The KV bytes the sequence holds now, by place (S23-R018). The two dense families report both places; the recurrent
-    /// two report none yet (their attention caches are not counted), so their fields stay absent.
+    /// The KV bytes the sequence holds now, by place (S23-R018). Every family reports both places (the recurrent two
+    /// count their attention layers only).
     fn kv_usage(&self) -> strata_engine::attention::KvUsage {
         match self {
             Self::Qwen3(m) => m.kv_usage(),
             Self::Moe(m) => m.kv_usage(),
-            Self::Qwen35(_) | Self::Qwen4(_) => strata_engine::attention::KvUsage::default(),
+            Self::Qwen35(m) => m.kv_usage(),
+            Self::Qwen4(m) => m.kv_usage(),
         }
     }
 
