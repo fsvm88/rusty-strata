@@ -480,74 +480,76 @@ impl<'a> HipMoe<'a> {
         };
         // ADR 0021 stage 2: with a profile, the device layers' experts are placed one by one (None: as before)
         let device: Vec<bool> = (0..hp.n_layer).map(|il| il < split).collect();
-        let planned = expert_place::plan_model(&hip, set, &device, ne)?;
-        let mut layers = Vec::with_capacity(split);
-        for il in 0..split {
-            let t = |s: &str| format!("blk.{il}.{s}");
-            let bias = |name: &str, n: usize| -> Result<Option<Buffer>, HipError> {
-                if set.tensor_info(name).is_some() {
-                    Ok(Some(f32_buffer_of(&hip, &f32_vec(set, name, n)?)?))
+        let (layers, planned) = expert_place::load_placed(&hip, set, &device, ne, |planned| {
+            let mut layers = Vec::with_capacity(split);
+            for il in 0..split {
+                let t = |s: &str| format!("blk.{il}.{s}");
+                let bias = |name: &str, n: usize| -> Result<Option<Buffer>, HipError> {
+                    if set.tensor_info(name).is_some() {
+                        Ok(Some(f32_buffer_of(&hip, &f32_vec(set, name, n)?)?))
+                    } else {
+                        Ok(None)
+                    }
+                };
+                let shared = if family == MoeFamily::Qwen2 {
+                    Some(Shared {
+                        gate: Mat::load(&hip, set, &t("ffn_gate_shexp.weight"), e, nsh, 1)?,
+                        up: Mat::load(&hip, set, &t("ffn_up_shexp.weight"), e, nsh, 1)?,
+                        down: Mat::load(&hip, set, &t("ffn_down_shexp.weight"), nsh, e, 1)?,
+                        gate_inp: Mat::load(&hip, set, &t("ffn_gate_inp_shexp.weight"), e, 1, 1)?,
+                    })
                 } else {
-                    Ok(None)
-                }
-            };
-            let shared = if family == MoeFamily::Qwen2 {
-                Some(Shared {
-                    gate: Mat::load(&hip, set, &t("ffn_gate_shexp.weight"), e, nsh, 1)?,
-                    up: Mat::load(&hip, set, &t("ffn_up_shexp.weight"), e, nsh, 1)?,
-                    down: Mat::load(&hip, set, &t("ffn_down_shexp.weight"), nsh, e, 1)?,
-                    gate_inp: Mat::load(&hip, set, &t("ffn_gate_inp_shexp.weight"), e, 1, 1)?,
-                })
-            } else {
-                None
-            };
-            layers.push(Layer {
-                attn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_norm.weight"), e)?)?,
-                q: Mat::load(&hip, set, &t("attn_q.weight"), e, nh * hd, 1)?,
-                k: Mat::load(&hip, set, &t("attn_k.weight"), e, nkv * hd, 1)?,
-                v: Mat::load(&hip, set, &t("attn_v.weight"), e, nkv * hd, 1)?,
-                o: Mat::load(&hip, set, &t("attn_output.weight"), nh * hd, e, 1)?,
-                bq: bias(&t("attn_q.bias"), nh * hd)?,
-                bk: bias(&t("attn_k.bias"), nkv * hd)?,
-                bv: bias(&t("attn_v.bias"), nkv * hd)?,
-                ffn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("ffn_norm.weight"), e)?)?,
-                router: Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?,
-                gate: Mat::load_routed(
-                    &hip,
-                    set,
-                    planned.as_ref(),
-                    &t("ffn_gate_exps.weight"),
-                    e,
-                    nff,
-                    ne,
-                    il,
-                    0,
-                )?,
-                up: Mat::load_routed(
-                    &hip,
-                    set,
-                    planned.as_ref(),
-                    &t("ffn_up_exps.weight"),
-                    e,
-                    nff,
-                    ne,
-                    il,
-                    1,
-                )?,
-                down: Mat::load_routed(
-                    &hip,
-                    set,
-                    planned.as_ref(),
-                    &t("ffn_down_exps.weight"),
-                    nff,
-                    e,
-                    ne,
-                    il,
-                    2,
-                )?,
-                shared,
-            });
-        }
+                    None
+                };
+                layers.push(Layer {
+                    attn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_norm.weight"), e)?)?,
+                    q: Mat::load(&hip, set, &t("attn_q.weight"), e, nh * hd, 1)?,
+                    k: Mat::load(&hip, set, &t("attn_k.weight"), e, nkv * hd, 1)?,
+                    v: Mat::load(&hip, set, &t("attn_v.weight"), e, nkv * hd, 1)?,
+                    o: Mat::load(&hip, set, &t("attn_output.weight"), nh * hd, e, 1)?,
+                    bq: bias(&t("attn_q.bias"), nh * hd)?,
+                    bk: bias(&t("attn_k.bias"), nkv * hd)?,
+                    bv: bias(&t("attn_v.bias"), nkv * hd)?,
+                    ffn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("ffn_norm.weight"), e)?)?,
+                    router: Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?,
+                    gate: Mat::load_routed(
+                        &hip,
+                        set,
+                        planned,
+                        &t("ffn_gate_exps.weight"),
+                        e,
+                        nff,
+                        ne,
+                        il,
+                        0,
+                    )?,
+                    up: Mat::load_routed(
+                        &hip,
+                        set,
+                        planned,
+                        &t("ffn_up_exps.weight"),
+                        e,
+                        nff,
+                        ne,
+                        il,
+                        1,
+                    )?,
+                    down: Mat::load_routed(
+                        &hip,
+                        set,
+                        planned,
+                        &t("ffn_down_exps.weight"),
+                        nff,
+                        e,
+                        ne,
+                        il,
+                        2,
+                    )?,
+                    shared,
+                });
+            }
+            Ok(layers)
+        })?;
         let mut kv = Vec::with_capacity(split);
         for _ in 0..split {
             kv.push(Kv::new(&hip, context, shape.nkv, shape.hd)?);

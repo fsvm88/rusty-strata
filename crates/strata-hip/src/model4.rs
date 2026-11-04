@@ -468,203 +468,263 @@ impl<'a> HipQwen4<'a> {
                 .max(h.rank),
         };
         // ADR 0021 stage 2: with a profile, the device layers' experts are placed one by one (None: as before)
-        let planned = expert_place::plan_model(&hip, set, mask, h.n_expert)?;
-        let mut layers: Vec<Option<Layer4>> = (0..h.n_layer).map(|_| None).collect();
-        let mut states: Vec<Option<State4>> = (0..h.n_layer).map(|_| None).collect();
-        for il in 0..h.n_layer {
-            if !mask[il] {
-                continue;
-            }
-            let t = |name: &str| format!("blk.{il}.{name}");
-            let hc = |prefix: &str| -> Result<Hc4, HipError> {
-                Ok(Hc4 {
-                    norm: f32_buffer_of(
-                        &hip,
-                        &f32_vec(set, &format!("{prefix}_norm.weight"), h.hc * h.n_embd)?,
-                    )?,
-                    down: Mat::load(
-                        &hip,
-                        set,
-                        &format!("{prefix}_down.weight"),
-                        h.hc * h.n_embd,
-                        h.rank,
-                        1,
-                    )?,
-                    up: Mat::load(
-                        &hip,
-                        set,
-                        &format!("{prefix}_up.weight"),
-                        h.rank,
-                        h.hc * h.n_embd,
-                        1,
-                    )?,
-                    inject: Some(Mat::load(
-                        &hip,
-                        set,
-                        &format!("{prefix}_inject.weight"),
-                        h.hc * h.n_embd,
-                        h.hc,
-                        1,
-                    )?),
-                })
-            };
-            let mixer = if hp.recurrent[il] {
-                states[il] = Some(State4::Linear(crate::model35::Gdn35 {
-                    conv: f32_buffer(&hip, (h.conv_kernel - 1) * shape.conv_dim)?,
-                    s: f32_buffer(&hip, h.n_v * h.ssm_head * h.ssm_head)?,
-                }));
-                Mixer4::Linear(Linear4 {
-                    qkv: Mat::load(
-                        &hip,
-                        set,
-                        &t("attn_qkv.weight"),
-                        h.n_embd,
-                        shape.conv_dim,
-                        1,
-                    )?,
-                    gate: Mat::load(&hip, set, &t("attn_gate.weight"), h.n_embd, shape.vdim, 1)?,
-                    conv_w: f32_buffer_of(
-                        &hip,
-                        &f32_vec(set, &t("ssm_conv1d.weight"), h.conv_kernel * shape.conv_dim)?,
-                    )?,
-                    dt_bias: f32_buffer_of(&hip, &f32_vec(set, &t("ssm_dt.bias"), h.n_v)?)?,
-                    a: f32_buffer_of(&hip, &f32_vec(set, &t("ssm_a"), h.n_v)?)?,
-                    beta: Mat::load(&hip, set, &t("ssm_beta.weight"), h.n_embd, h.n_v, 1)?,
-                    alpha: Mat::load(&hip, set, &t("ssm_alpha.weight"), h.n_embd, h.n_v, 1)?,
-                    norm: f32_buffer_of(&hip, &f32_vec(set, &t("ssm_norm.weight"), h.ssm_head)?)?,
-                    out: Mat::load(&hip, set, &t("ssm_out.weight"), shape.vdim, h.n_embd, 1)?,
-                })
-            } else {
-                states[il] = Some(State4::Attn(crate::model35::Kv35 {
-                    k: hip.kv_cache_buffer(
-                        context,
-                        h.n_head_kv,
-                        h.head_dim,
-                        crate::KvSide::Keys,
-                    )?,
-                    v: hip.kv_cache_buffer(
-                        context,
-                        h.n_head_kv,
-                        h.head_dim,
-                        crate::KvSide::Values,
-                    )?,
-                }));
-                let ratio = hp.ratios.get(il).copied().unwrap_or(0);
-                let index = match (hp.index, ratio) {
-                    (Some((heads, dim, _)), r)
-                        if r > 0 && set.tensor_info(&t("indexer.q_proj.weight")).is_some() =>
-                    {
-                        let blocks = context / r + 1;
-                        Some(Index4 {
-                            q_proj: Mat::load(
+        let ((layers, states), planned) =
+            expert_place::load_placed(&hip, set, mask, h.n_expert, |planned| {
+                let mut layers: Vec<Option<Layer4>> = (0..h.n_layer).map(|_| None).collect();
+                let mut states: Vec<Option<State4>> = (0..h.n_layer).map(|_| None).collect();
+                for il in 0..h.n_layer {
+                    if !mask[il] {
+                        continue;
+                    }
+                    let t = |name: &str| format!("blk.{il}.{name}");
+                    let hc = |prefix: &str| -> Result<Hc4, HipError> {
+                        Ok(Hc4 {
+                            norm: f32_buffer_of(
+                                &hip,
+                                &f32_vec(set, &format!("{prefix}_norm.weight"), h.hc * h.n_embd)?,
+                            )?,
+                            down: Mat::load(
                                 &hip,
                                 set,
-                                &t("indexer.q_proj.weight"),
-                                h.n_embd,
-                                heads * dim,
+                                &format!("{prefix}_down.weight"),
+                                h.hc * h.n_embd,
+                                h.rank,
                                 1,
                             )?,
-                            k_proj: Mat::load(
+                            up: Mat::load(
                                 &hip,
                                 set,
-                                &t("indexer.k_proj.weight"),
+                                &format!("{prefix}_up.weight"),
+                                h.rank,
+                                h.hc * h.n_embd,
+                                1,
+                            )?,
+                            inject: Some(Mat::load(
+                                &hip,
+                                set,
+                                &format!("{prefix}_inject.weight"),
+                                h.hc * h.n_embd,
+                                h.hc,
+                                1,
+                            )?),
+                        })
+                    };
+                    let mixer = if hp.recurrent[il] {
+                        states[il] = Some(State4::Linear(crate::model35::Gdn35 {
+                            conv: f32_buffer(&hip, (h.conv_kernel - 1) * shape.conv_dim)?,
+                            s: f32_buffer(&hip, h.n_v * h.ssm_head * h.ssm_head)?,
+                        }));
+                        Mixer4::Linear(Linear4 {
+                            qkv: Mat::load(
+                                &hip,
+                                set,
+                                &t("attn_qkv.weight"),
                                 h.n_embd,
-                                dim,
+                                shape.conv_dim,
+                                1,
+                            )?,
+                            gate: Mat::load(
+                                &hip,
+                                set,
+                                &t("attn_gate.weight"),
+                                h.n_embd,
+                                shape.vdim,
+                                1,
+                            )?,
+                            conv_w: f32_buffer_of(
+                                &hip,
+                                &f32_vec(
+                                    set,
+                                    &t("ssm_conv1d.weight"),
+                                    h.conv_kernel * shape.conv_dim,
+                                )?,
+                            )?,
+                            dt_bias: f32_buffer_of(&hip, &f32_vec(set, &t("ssm_dt.bias"), h.n_v)?)?,
+                            a: f32_buffer_of(&hip, &f32_vec(set, &t("ssm_a"), h.n_v)?)?,
+                            beta: Mat::load(&hip, set, &t("ssm_beta.weight"), h.n_embd, h.n_v, 1)?,
+                            alpha: Mat::load(
+                                &hip,
+                                set,
+                                &t("ssm_alpha.weight"),
+                                h.n_embd,
+                                h.n_v,
+                                1,
+                            )?,
+                            norm: f32_buffer_of(
+                                &hip,
+                                &f32_vec(set, &t("ssm_norm.weight"), h.ssm_head)?,
+                            )?,
+                            out: Mat::load(
+                                &hip,
+                                set,
+                                &t("ssm_out.weight"),
+                                shape.vdim,
+                                h.n_embd,
+                                1,
+                            )?,
+                        })
+                    } else {
+                        states[il] = Some(State4::Attn(crate::model35::Kv35 {
+                            k: hip.kv_cache_buffer(
+                                context,
+                                h.n_head_kv,
+                                h.head_dim,
+                                crate::KvSide::Keys,
+                            )?,
+                            v: hip.kv_cache_buffer(
+                                context,
+                                h.n_head_kv,
+                                h.head_dim,
+                                crate::KvSide::Values,
+                            )?,
+                        }));
+                        let ratio = hp.ratios.get(il).copied().unwrap_or(0);
+                        let index = match (hp.index, ratio) {
+                            (Some((heads, dim, _)), r)
+                                if r > 0
+                                    && set.tensor_info(&t("indexer.q_proj.weight")).is_some() =>
+                            {
+                                let blocks = context / r + 1;
+                                Some(Index4 {
+                                    q_proj: Mat::load(
+                                        &hip,
+                                        set,
+                                        &t("indexer.q_proj.weight"),
+                                        h.n_embd,
+                                        heads * dim,
+                                        1,
+                                    )?,
+                                    k_proj: Mat::load(
+                                        &hip,
+                                        set,
+                                        &t("indexer.k_proj.weight"),
+                                        h.n_embd,
+                                        dim,
+                                        1,
+                                    )?,
+                                    q_norm: f32_buffer_of(
+                                        &hip,
+                                        &f32_vec(set, &t("indexer.q_norm.weight"), dim)?,
+                                    )?,
+                                    k_norm: f32_buffer_of(
+                                        &hip,
+                                        &f32_vec(set, &t("indexer.k_norm.weight"), dim)?,
+                                    )?,
+                                    raw: f32_buffer(&hip, context * dim)?,
+                                    pooled: f32_buffer(&hip, blocks * dim)?,
+                                    scores: f32_buffer(&hip, blocks)?,
+                                    rank: hip.alloc(blocks * 4)?,
+                                })
+                            }
+                            _ => None,
+                        };
+                        Mixer4::Attn(Attn4 {
+                            q: Mat::load(&hip, set, &t("attn_q.weight"), h.n_embd, shape.qdim, 1)?,
+                            k: Mat::load(&hip, set, &t("attn_k.weight"), h.n_embd, shape.kvdim, 1)?,
+                            v: Mat::load(&hip, set, &t("attn_v.weight"), h.n_embd, shape.kvdim, 1)?,
+                            o: Mat::load(
+                                &hip,
+                                set,
+                                &t("attn_output.weight"),
+                                shape.qdim / 2,
+                                h.n_embd,
                                 1,
                             )?,
                             q_norm: f32_buffer_of(
                                 &hip,
-                                &f32_vec(set, &t("indexer.q_norm.weight"), dim)?,
+                                &f32_vec(set, &t("attn_q_norm.weight"), h.head_dim)?,
                             )?,
                             k_norm: f32_buffer_of(
                                 &hip,
-                                &f32_vec(set, &t("indexer.k_norm.weight"), dim)?,
+                                &f32_vec(set, &t("attn_k_norm.weight"), h.head_dim)?,
                             )?,
-                            raw: f32_buffer(&hip, context * dim)?,
-                            pooled: f32_buffer(&hip, blocks * dim)?,
-                            scores: f32_buffer(&hip, blocks)?,
-                            rank: hip.alloc(blocks * 4)?,
+                            index,
                         })
-                    }
-                    _ => None,
-                };
-                Mixer4::Attn(Attn4 {
-                    q: Mat::load(&hip, set, &t("attn_q.weight"), h.n_embd, shape.qdim, 1)?,
-                    k: Mat::load(&hip, set, &t("attn_k.weight"), h.n_embd, shape.kvdim, 1)?,
-                    v: Mat::load(&hip, set, &t("attn_v.weight"), h.n_embd, shape.kvdim, 1)?,
-                    o: Mat::load(
-                        &hip,
-                        set,
-                        &t("attn_output.weight"),
-                        shape.qdim / 2,
-                        h.n_embd,
-                        1,
-                    )?,
-                    q_norm: f32_buffer_of(
-                        &hip,
-                        &f32_vec(set, &t("attn_q_norm.weight"), h.head_dim)?,
-                    )?,
-                    k_norm: f32_buffer_of(
-                        &hip,
-                        &f32_vec(set, &t("attn_k_norm.weight"), h.head_dim)?,
-                    )?,
-                    index,
-                })
-            };
-            let moe = Moe35 {
-                router: Mat::load(
-                    &hip,
-                    set,
-                    &t("ffn_gate_inp.weight"),
-                    h.n_embd,
-                    h.n_expert,
-                    1,
-                )?,
-                gate: Mat::load_routed(
-                    &hip,
-                    set,
-                    planned.as_ref(),
-                    &t("ffn_gate_exps.weight"),
-                    h.n_embd,
-                    h.n_ff,
-                    h.n_expert,
-                    il,
-                    0,
-                )?,
-                up: Mat::load_routed(
-                    &hip,
-                    set,
-                    planned.as_ref(),
-                    &t("ffn_up_exps.weight"),
-                    h.n_embd,
-                    h.n_ff,
-                    h.n_expert,
-                    il,
-                    1,
-                )?,
-                down: Mat::load_routed(
-                    &hip,
-                    set,
-                    planned.as_ref(),
-                    &t("ffn_down_exps.weight"),
-                    h.n_ff,
-                    h.n_embd,
-                    h.n_expert,
-                    il,
-                    2,
-                )?,
-                sh_gate: Mat::load(&hip, set, &t("ffn_gate_shexp.weight"), h.n_embd, h.n_sh, 1)?,
-                sh_up: Mat::load(&hip, set, &t("ffn_up_shexp.weight"), h.n_embd, h.n_sh, 1)?,
-                sh_down: Mat::load(&hip, set, &t("ffn_down_shexp.weight"), h.n_sh, h.n_embd, 1)?,
-                sh_gate_inp: Mat::load(&hip, set, &t("ffn_gate_inp_shexp.weight"), h.n_embd, 1, 1)?,
-            };
-            layers[il] = Some(Layer4 {
-                hc_attn: hc(&t("hc_attn"))?,
-                hc_ffn: hc(&t("hc_ffn"))?,
-                mixer,
-                moe,
-            });
-        }
+                    };
+                    let moe = Moe35 {
+                        router: Mat::load(
+                            &hip,
+                            set,
+                            &t("ffn_gate_inp.weight"),
+                            h.n_embd,
+                            h.n_expert,
+                            1,
+                        )?,
+                        gate: Mat::load_routed(
+                            &hip,
+                            set,
+                            planned,
+                            &t("ffn_gate_exps.weight"),
+                            h.n_embd,
+                            h.n_ff,
+                            h.n_expert,
+                            il,
+                            0,
+                        )?,
+                        up: Mat::load_routed(
+                            &hip,
+                            set,
+                            planned,
+                            &t("ffn_up_exps.weight"),
+                            h.n_embd,
+                            h.n_ff,
+                            h.n_expert,
+                            il,
+                            1,
+                        )?,
+                        down: Mat::load_routed(
+                            &hip,
+                            set,
+                            planned,
+                            &t("ffn_down_exps.weight"),
+                            h.n_ff,
+                            h.n_embd,
+                            h.n_expert,
+                            il,
+                            2,
+                        )?,
+                        sh_gate: Mat::load(
+                            &hip,
+                            set,
+                            &t("ffn_gate_shexp.weight"),
+                            h.n_embd,
+                            h.n_sh,
+                            1,
+                        )?,
+                        sh_up: Mat::load(
+                            &hip,
+                            set,
+                            &t("ffn_up_shexp.weight"),
+                            h.n_embd,
+                            h.n_sh,
+                            1,
+                        )?,
+                        sh_down: Mat::load(
+                            &hip,
+                            set,
+                            &t("ffn_down_shexp.weight"),
+                            h.n_sh,
+                            h.n_embd,
+                            1,
+                        )?,
+                        sh_gate_inp: Mat::load(
+                            &hip,
+                            set,
+                            &t("ffn_gate_inp_shexp.weight"),
+                            h.n_embd,
+                            1,
+                            1,
+                        )?,
+                    };
+                    layers[il] = Some(Layer4 {
+                        hc_attn: hc(&t("hc_attn"))?,
+                        hc_ffn: hc(&t("hc_ffn"))?,
+                        mixer,
+                        moe,
+                    });
+                }
+                Ok((layers, states))
+            })?;
         let ple = match (
             &hp.ple,
             hp.ple.as_ref().map(|p| mask[p.layer]).unwrap_or(false),

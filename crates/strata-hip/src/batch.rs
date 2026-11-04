@@ -589,6 +589,7 @@ impl Hip {
         check("host_alloc", unsafe {
             ffi::strata_hip_host_alloc(&mut p, bytes, 1)
         })?;
+        crate::count_buffer(1);
         let b = Buffer {
             ptr: p,
             bytes,

@@ -365,8 +365,6 @@ Not done, and what is uncertain:
   hit-rate measurement, and no comparison of placements. The synthetic tests say nothing about VRAM pressure.
 - **Stages 3 to 5 not started:** the swap pass, the server's adaptive keys, and the in-place resize. `POST /v1/vram` still
   unloads and reloads, and each load re-plans at the new budget.
-- **S08-R015 (a failed segment allocation).** At load a failed allocation is a typed error, and the earlier allocations of
-  that load are freed by `Drop`; there is no replan to half the slots. Not tested.
 - **The device table is checked through its host map,** the addresses that were uploaded. There is no device readback.
 - **The counters-off branch of D9** (`Account::take_stats` returns `None`) is not reachable in production, because a
   profile turns the counters on. It is untested.
@@ -378,6 +376,49 @@ Not done, and what is uncertain:
 - **`MIN_SEGMENT_BYTES` is not enforced,** because no config key sets the segment size.
 - **The planner's `fits_host` is conservative:** it charges the padded slot bytes of the device layers' homes, so up to
   3 x 255 bytes per expert more than the homes hold.
+
+### Follow-up 1: a failed segment allocation replans (S08-R015; synthetic evidence only)
+
+- **What.** A failed expert segment allocation no longer aborts the load. `expert_place::load_placed` runs the whole layer
+  loop of each of the four loaders as a closure (dense weights are rebuilt on each attempt, which is accepted). A segment
+  allocation goes through `Hip::alloc_segment`, which records the failed size; only a recorded segment failure replans.
+  Any other error passes through unchanged. The failed attempt's partial buffers are freed when the closure's values
+  drop. The planner then runs again at the new budget.
+- **The rule.** `next = min(budget, plan.resident_bytes) - failed_segment_bytes` (saturating). Subtracting from the raw
+  budget would not progress: the tests and the server use budgets far above the resident bytes, so the plan would not
+  change. Subtracting from the plan's resident bytes drops at least one resident expert each time, so the loop ends. With
+  no resident expert left no segment is allocated, and the load uses every pinned home. This is not S08-R015's halving of
+  slots (`expert_plan::replan_after_alloc_failure`, pure, unused by the HIP path): that rule keeps a fixed fraction of the
+  ranking whatever the failed size, and the budget here is in bytes. The wgpu engine's retry (`strata-gpu/src/engine.rs`)
+  drops a layer instead. Each replan writes one `eprintln!` line (the crate has no logging dependency).
+- **Publish once.** The side effects moved to the successful attempt: `Hip::expert_placement_published` stores the
+  offloaded bytes (it was an `fetch_add` per call), and `begin_placement_attempt` clears the matrices published by an
+  earlier attempt. `PlacementReport` gained `budget` and `replans`. `Hip::expert_tables_built` still counts every table
+  uploaded, including those of a failed attempt (documented, not reset).
+- **Fault switches (test only, hidden).** `Hip::fail_segment_alloc_after(n)` fails the nth segment allocation once;
+  `Hip::fail_segment_allocs_from(n)` fails every one from n on; `Hip::clear_segment_alloc_faults`. Off, the cost is one
+  relaxed load per segment allocation.
+- **Leak check.** `strata_hip::live_device_buffers()` (hidden) counts the owned device and pinned buffers alive on the
+  calling thread (thread-local, so parallel tests do not see each other; borrowed views are not counted).
+- **Evidence (synthetic, RX 9070 XT, `expert_place_hip`, `--test-threads=1`).**
+  - `a_failed_segment_allocation_replans_to_a_plan_that_fits`: the Qwen3 Q4_K fixture with one-slot segments; every
+    segment allocation of the clean run is failed once in turn. Each run's logits are bit-equal to the default path; the
+    budget equals the clean plan's resident bytes less the failed segment (computed in the test), and the published
+    placement passes `check_placement` at that budget (the planner's resident set, the tables, the segment bytes); the
+    live-buffer count returns to its baseline. The premises assert that a matrix has two segments (so a partial exists)
+    and that there are at least three segment allocations.
+  - `a_placement_that_cannot_allocate_loads_every_expert_on_its_home`: every segment allocation from k on fails, for every
+    k. At k = 1 the resident set is empty, no segment exists, every table entry is a home, and the logits are bit-equal.
+    For every k the resident set equals the planner's at the final budget and nothing outlives the load.
+  - The other `expert_place_hip` tests pass (11 pass, 1 hand-run ignored); the regression binaries `expert_table_hip`,
+    `expert_counts_hip`, `route_counts_hip`, `qwen3moe_hip`, `moe_hip` and `rows_hip` pass.
+  - Mutations (each applied once, the tests run, the file restored): **M1** the replan removed (the `take_segment_failure`
+    check always fails): both tests fail at the load. **M2** the partial segments forgotten on a failed allocation
+    (`std::mem::forget`): caught by the live-buffer count, once the failing matrix has a partial. With three-slot
+    segments the fixture has one segment per matrix, so M2 survived; the first run of the tests did not catch it, and
+    that is why the tests use one-slot segments.
+- **Not done.** No real-file or VRAM-pressure run (the synthetic card is not under a cap); no timing of a replan; the
+  wgpu engine is untouched; the failed attempt's dense rebuild is not measured.
 
 ## Cost (not measured)
 

@@ -265,7 +265,7 @@ impl Mat {
         let mut seg_slots = Vec::new();
         let mut first = 0usize;
         for n in expert_place::segment_slots(lp.resident.len(), k) {
-            let seg = hip.alloc(n * geom.stride)?;
+            let seg = hip.alloc_segment(n * geom.stride)?;
             for j in 0..n {
                 let e = lp.resident[first + j];
                 hip.upload_at(
@@ -990,55 +990,57 @@ impl<'a> HipQwen3Moe<'a> {
         };
         // ADR 0021 stage 2: with a profile, the device layers' experts are placed one by one (None: as before)
         let device: Vec<bool> = (0..hp.n_layer).map(|il| il < split).collect();
-        let planned = expert_place::plan_model(&hip, set, &device, ne)?;
-        let mut layers = Vec::with_capacity(split);
-        for il in 0..split {
-            let t = |s: &str| format!("blk.{il}.{s}");
-            layers.push(Layer {
-                attn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_norm.weight"), e)?)?,
-                q: Mat::load(&hip, set, &t("attn_q.weight"), e, nh * hd, 1)?,
-                k: Mat::load(&hip, set, &t("attn_k.weight"), e, nkv * hd, 1)?,
-                v: Mat::load(&hip, set, &t("attn_v.weight"), e, nkv * hd, 1)?,
-                o: Mat::load(&hip, set, &t("attn_output.weight"), nh * hd, e, 1)?,
-                q_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_q_norm.weight"), hd)?)?,
-                k_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_k_norm.weight"), hd)?)?,
-                ffn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("ffn_norm.weight"), e)?)?,
-                router: Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?,
-                gate: Mat::load_routed(
-                    &hip,
-                    set,
-                    planned.as_ref(),
-                    &t("ffn_gate_exps.weight"),
-                    e,
-                    nff,
-                    ne,
-                    il,
-                    0,
-                )?,
-                up: Mat::load_routed(
-                    &hip,
-                    set,
-                    planned.as_ref(),
-                    &t("ffn_up_exps.weight"),
-                    e,
-                    nff,
-                    ne,
-                    il,
-                    1,
-                )?,
-                down: Mat::load_routed(
-                    &hip,
-                    set,
-                    planned.as_ref(),
-                    &t("ffn_down_exps.weight"),
-                    nff,
-                    e,
-                    ne,
-                    il,
-                    2,
-                )?,
-            });
-        }
+        let (layers, planned) = expert_place::load_placed(&hip, set, &device, ne, |planned| {
+            let mut layers = Vec::with_capacity(split);
+            for il in 0..split {
+                let t = |s: &str| format!("blk.{il}.{s}");
+                layers.push(Layer {
+                    attn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_norm.weight"), e)?)?,
+                    q: Mat::load(&hip, set, &t("attn_q.weight"), e, nh * hd, 1)?,
+                    k: Mat::load(&hip, set, &t("attn_k.weight"), e, nkv * hd, 1)?,
+                    v: Mat::load(&hip, set, &t("attn_v.weight"), e, nkv * hd, 1)?,
+                    o: Mat::load(&hip, set, &t("attn_output.weight"), nh * hd, e, 1)?,
+                    q_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_q_norm.weight"), hd)?)?,
+                    k_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_k_norm.weight"), hd)?)?,
+                    ffn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("ffn_norm.weight"), e)?)?,
+                    router: Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?,
+                    gate: Mat::load_routed(
+                        &hip,
+                        set,
+                        planned,
+                        &t("ffn_gate_exps.weight"),
+                        e,
+                        nff,
+                        ne,
+                        il,
+                        0,
+                    )?,
+                    up: Mat::load_routed(
+                        &hip,
+                        set,
+                        planned,
+                        &t("ffn_up_exps.weight"),
+                        e,
+                        nff,
+                        ne,
+                        il,
+                        1,
+                    )?,
+                    down: Mat::load_routed(
+                        &hip,
+                        set,
+                        planned,
+                        &t("ffn_down_exps.weight"),
+                        nff,
+                        e,
+                        ne,
+                        il,
+                        2,
+                    )?,
+                });
+            }
+            Ok(layers)
+        })?;
         let mut kv = Vec::with_capacity(split);
         for _ in 0..split {
             kv.push(Kv::new(&hip, context, shape.nkv, shape.hd)?);

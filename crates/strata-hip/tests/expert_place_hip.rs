@@ -324,7 +324,11 @@ struct Run {
 
 /// Loads `set` on a fresh device with `spec`, feeds the tokens, and reports.
 fn run(arch: Arch, set: &GgufSet, n_layer: usize, spec: &Spec) -> Run {
-    let hip = load_hip(spec);
+    run_on(arch, set, n_layer, load_hip(spec))
+}
+
+/// As [`run`], on a handle the caller has prepared (the fault switches of S08-R015 are armed on it before the load).
+fn run_on(arch: Arch, set: &GgufSet, n_layer: usize, hip: Hip) -> Run {
     let mut steps = Vec::new();
     match arch {
         Arch::Qwen3 => {
@@ -994,4 +998,148 @@ fn with_no_resident_expert_every_entry_is_a_home() {
         r.report.offloaded_bytes > 0,
         "the non-resident bytes are offloaded"
     );
+}
+
+/// The device segment allocations of a run, in load order: the k-th one is `sizes[k - 1]` bytes (S08-R015).
+fn segment_sizes(r: &Run) -> Vec<u64> {
+    r.report
+        .mats
+        .iter()
+        .flat_map(|m| m.segment_bytes.iter().map(|&b| b as u64))
+        .collect()
+}
+
+// covers S08-R015: a failed segment allocation frees the attempt's partials, replans with a smaller budget and loads.
+// Every segment allocation of the clean run is failed once, in turn (first, middle, last and all between): the logits are
+// bit-equal to the default path, the published plan is the planner's at the reduced budget (the budget is computed here
+// from the clean run's resident bytes and the failed segment's bytes), and no device or pinned buffer outlives the load.
+#[test]
+fn a_failed_segment_allocation_replans_to_a_plan_that_fits() {
+    let name = "a_failed_segment_allocation_replans_to_a_plan_that_fits";
+    if !hip_or_skip(name) {
+        return;
+    }
+    let (set, n) = fixture_set(Arch::Qwen3, Quant::Mixed);
+    let ne = 8;
+    let budget = all_slot_bytes(&set, n, ne) / 3;
+    let profile = random_profile(n, ne, 41);
+    // one slot per segment: a matrix with two residents has a second segment whose failure leaves a partial behind
+    let segment = segment_for(&set, 1);
+    let spec = Spec::Placed {
+        budget,
+        profile: profile.clone(),
+        segment,
+    };
+    let reference = run(Arch::Qwen3, &set, n, &Spec::Default);
+    let before = strata_hip::live_device_buffers();
+    let clean = run(Arch::Qwen3, &set, n, &spec);
+    assert_eq!(clean.report.replans, 0, "premise: no failure, no replan");
+    assert_eq!(
+        strata_hip::live_device_buffers(),
+        before,
+        "the clean run frees everything it allocated"
+    );
+    assert!(
+        clean.report.mats.iter().any(|m| m.segments.len() >= 2),
+        "premise: a matrix has a second segment, so a failure can strand a partial one"
+    );
+    let sizes = segment_sizes(&clean);
+    assert!(
+        sizes.len() >= 3,
+        "premise: at least three segment allocations, so first, middle and last differ ({})",
+        sizes.len()
+    );
+    for k in 1..=sizes.len() {
+        let label = format!("one-shot failure of segment {k} of {}", sizes.len());
+        let hip = load_hip(&spec);
+        hip.fail_segment_alloc_after(k as u64);
+        let r = run_on(Arch::Qwen3, &set, n, hip);
+        same(&reference, &r, &label);
+        // the budget: the clean plan's resident bytes, less the failed segment, at least (S08-R015)
+        let reduced = clean
+            .report
+            .resident_bytes
+            .min(budget)
+            .saturating_sub(sizes[k - 1]);
+        assert_eq!(r.report.replans, 1, "{label}: one replan");
+        assert_eq!(r.report.budget, reduced, "{label}: the reduced budget");
+        assert!(
+            r.report.resident.len() < clean.report.resident.len(),
+            "{label}: a smaller budget keeps fewer experts"
+        );
+        // the published placement is the planner's at the reduced budget, and its bytes are the planner's
+        let reduced_spec = Spec::Placed {
+            budget: reduced,
+            profile: profile.clone(),
+            segment,
+        };
+        check_placement(&set, n, ne, &reduced_spec, &r.report);
+        assert_eq!(
+            strata_hip::live_device_buffers(),
+            before,
+            "{label}: no buffer of the failed attempt or of the load outlives it"
+        );
+    }
+}
+
+// covers S08-R015: every segment allocation from some point on fails, so the replans run down to zero resident experts,
+// and the load then succeeds with every expert read from its pinned home (valid: the output is placement-invariant).
+#[test]
+fn a_placement_that_cannot_allocate_loads_every_expert_on_its_home() {
+    let name = "a_placement_that_cannot_allocate_loads_every_expert_on_its_home";
+    if !hip_or_skip(name) {
+        return;
+    }
+    let (set, n) = fixture_set(Arch::Qwen3, Quant::Mixed);
+    let ne = 8;
+    let budget = all_slot_bytes(&set, n, ne) / 3;
+    let profile = random_profile(n, ne, 43);
+    let segment = segment_for(&set, 1);
+    let spec = Spec::Placed {
+        budget,
+        profile,
+        segment,
+    };
+    let reference = run(Arch::Qwen3, &set, n, &Spec::Default);
+    let total = segment_sizes(&run(Arch::Qwen3, &set, n, &spec)).len();
+    for k in 1..=total {
+        let label = format!("every segment allocation from {k} on fails");
+        let before = strata_hip::live_device_buffers();
+        let hip = load_hip(&spec);
+        hip.fail_segment_allocs_from(k as u64);
+        let r = run_on(Arch::Qwen3, &set, n, hip);
+        same(&reference, &r, &label);
+        assert!(r.report.replans >= 1, "{label}: replanned");
+        assert!(
+            r.report.budget <= budget,
+            "{label}: the budget only shrinks"
+        );
+        if k == 1 {
+            assert!(
+                r.report.resident.is_empty(),
+                "{label}: no segment, so no resident expert"
+            );
+            assert!(
+                r.report.mats.iter().all(|m| m.segments.is_empty()),
+                "{label}: no segment allocated"
+            );
+            assert!(
+                r.report
+                    .mats
+                    .iter()
+                    .all(|m| m.table_on_host.iter().all(|&h| h)),
+                "{label}: every table entry is a pinned home"
+            );
+        }
+        assert_eq!(
+            r.report.resident,
+            expected_resident(&set, &random_profile(n, ne, 43), r.report.budget),
+            "{label}: the resident set is the planner's at the final budget"
+        );
+        assert_eq!(
+            strata_hip::live_device_buffers(),
+            before,
+            "{label}: no buffer outlives the load"
+        );
+    }
 }

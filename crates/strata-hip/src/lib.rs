@@ -189,6 +189,32 @@ pub struct Hip {
     expert_placed: std::sync::atomic::AtomicBool,
     /// The published placement of the planned model (test support; see [`expert_place::PlacementReport`]).
     placement_report: std::sync::Mutex<expert_place::PlacementReport>,
+    /// Test switch (ADR 0021 stage 2, S08-R015): the 1-based segment allocation that fails, `0` when off.
+    segment_fault_at: std::sync::atomic::AtomicU64,
+    /// Whether the injected failure repeats for every segment allocation from `segment_fault_at` on.
+    segment_fault_persistent: std::sync::atomic::AtomicBool,
+    /// Segment allocations counted since the switch was armed.
+    segment_allocs: std::sync::atomic::AtomicU64,
+    /// Bytes of the segment allocation that failed in the current placement attempt; the replan takes it.
+    segment_failure: std::sync::Mutex<Option<u64>>,
+}
+
+thread_local! {
+    /// Device and pinned buffers owned by this thread and not yet dropped (test support, [`live_device_buffers`]).
+    static LIVE_BUFFERS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of owned device and pinned buffers that are alive on the calling thread (test support: a leak check).
+/// A borrowed view is not counted, because it never frees its memory.
+#[doc(hidden)]
+#[must_use]
+pub fn live_device_buffers() -> i64 {
+    LIVE_BUFFERS.with(std::cell::Cell::get)
+}
+
+/// Counts one owned buffer on this thread.
+fn count_buffer(delta: i64) {
+    LIVE_BUFFERS.with(|c| c.set(c.get() + delta));
 }
 
 /// How the test switch [`Hip::set_expert_table_layout`] lays out a routed expert tensor (ADR 0021 stage 1). Test only:
@@ -263,6 +289,10 @@ impl Hip {
             host_ram_override: std::sync::Mutex::new(None),
             expert_placed: std::sync::atomic::AtomicBool::new(false),
             placement_report: std::sync::Mutex::new(expert_place::PlacementReport::default()),
+            segment_fault_at: std::sync::atomic::AtomicU64::new(0),
+            segment_fault_persistent: std::sync::atomic::AtomicBool::new(false),
+            segment_allocs: std::sync::atomic::AtomicU64::new(0),
+            segment_failure: std::sync::Mutex::new(None),
             info: DeviceInfo {
                 name,
                 total_bytes: total,
@@ -296,6 +326,7 @@ impl Hip {
         let mut p = std::ptr::null_mut();
         // SAFETY: `p` is a valid out-pointer.
         check("malloc", unsafe { ffi::strata_hip_malloc(&mut p, bytes) })?;
+        count_buffer(1);
         Ok(Buffer {
             ptr: p,
             bytes,
@@ -304,6 +335,75 @@ impl Hip {
             pack_code: 0,
             aux: None,
         })
+    }
+
+    /// Allocates one segment of the per-expert placement (ADR 0021 D5, S08-R015). A failure is recorded for the replan
+    /// ([`expert_place::load_placed`]). The test switch [`Self::fail_segment_alloc_after`] fails one on purpose; with the
+    /// switch off this is one relaxed load and then [`Self::alloc`].
+    pub(crate) fn alloc_segment(&self, bytes: usize) -> Result<Buffer, HipError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let at = self.segment_fault_at.load(Relaxed);
+        let injected = at != 0 && {
+            let n = self.segment_allocs.fetch_add(1, Relaxed) + 1;
+            n == at || (n >= at && self.segment_fault_persistent.load(Relaxed))
+        };
+        let result = if injected {
+            Err(HipError::Hip {
+                op: "malloc (expert segment)",
+                code: 2,
+                message: "injected by Hip::fail_segment_alloc_after (test switch)".into(),
+            })
+        } else {
+            self.alloc(bytes)
+        };
+        if result.is_err() {
+            *self
+                .segment_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bytes as u64);
+        }
+        result
+    }
+
+    /// Test switch (ADR 0021 stage 2, S08-R015): the `n`th (1-based) expert segment allocation from now fails, once. The
+    /// replan then retries with the segments that follow. Hidden from the docs; off unless armed.
+    #[doc(hidden)]
+    pub fn fail_segment_alloc_after(&self, n: u64) {
+        self.arm_segment_fault(n, false);
+    }
+
+    /// Test switch (ADR 0021 stage 2, S08-R015): every expert segment allocation from the `n`th (1-based) on fails. With
+    /// `n = 1` no segment can be allocated, so the replan runs down to zero resident experts. Hidden from the docs.
+    #[doc(hidden)]
+    pub fn fail_segment_allocs_from(&self, n: u64) {
+        self.arm_segment_fault(n, true);
+    }
+
+    /// Test switch: turns the segment fault off.
+    #[doc(hidden)]
+    pub fn clear_segment_alloc_faults(&self) {
+        self.segment_fault_at
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn arm_segment_fault(&self, n: u64, persistent: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.segment_allocs.store(0, Relaxed);
+        self.segment_fault_persistent.store(persistent, Relaxed);
+        self.segment_fault_at.store(n.max(1), Relaxed);
+    }
+
+    /// Takes the bytes of the segment allocation that failed in this attempt, if one did.
+    pub(crate) fn take_segment_failure(&self) -> Option<u64> {
+        self.segment_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Clears the failure record at the start of a placement attempt.
+    pub(crate) fn clear_segment_failure(&self) {
+        let _ = self.take_segment_failure();
     }
 
     /// Free video memory right now, in bytes (the device query, not the snapshot taken at open).
@@ -551,23 +651,40 @@ impl Hip {
         over.or_else(expert_place::host_ram_total)
     }
 
-    /// Records a planned per-expert placement: marks the handle, counts the non-resident bytes as offloaded (the bucket
-    /// gate and the offload's byte count, ADR 0021 D8), and keeps the resident set for the test report.
-    pub(crate) fn expert_placement_planned(&self, plan: &expert_place::Plan) {
+    /// Starts one placement attempt: forgets the previous attempt's published matrices and any failure record. A
+    /// replanned load runs this once per attempt, so only the attempt that succeeds is published.
+    pub(crate) fn begin_placement_attempt(&self) {
+        self.clear_segment_failure();
+        self.placement_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mats
+            .clear();
+    }
+
+    /// Publishes the placement of a model that loaded (ADR 0021 D8, S08-R015): marks the handle, sets the non-resident
+    /// bytes as offloaded (the bucket gate and the offload's byte count), and keeps the resident set, the budget the
+    /// plan was made at and the number of replans for the test report. Called once, on success, so a failed attempt
+    /// changes none of these.
+    pub(crate) fn expert_placement_published(
+        &self,
+        plan: &expert_place::Plan,
+        budget: u64,
+        replans: u32,
+    ) {
         self.expert_placed
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.offloaded
-            .fetch_add(plan.offloaded, std::sync::atomic::Ordering::Relaxed);
+            .store(plan.offloaded, std::sync::atomic::Ordering::Relaxed);
         let mut r = self
             .placement_report
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *r = expert_place::PlacementReport {
-            resident: plan.resident.clone(),
-            resident_bytes: plan.resident_bytes,
-            offloaded_bytes: plan.offloaded,
-            mats: Vec::new(),
-        };
+        r.resident = plan.resident.clone();
+        r.resident_bytes = plan.resident_bytes;
+        r.offloaded_bytes = plan.offloaded;
+        r.budget = budget;
+        r.replans = replans;
     }
 
     /// Records one routed matrix's published placement (test support, ADR 0021 stage 2).
@@ -618,6 +735,7 @@ impl Hip {
         check("host_alloc", unsafe {
             ffi::strata_hip_host_alloc(&mut p, data.len(), 0)
         })?;
+        count_buffer(1);
         let b = Buffer {
             ptr: p,
             bytes: data.len(),
@@ -2399,6 +2517,7 @@ unsafe impl Sync for Buffer {}
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        count_buffer(-1);
         // SAFETY: `ptr` came from `strata_hip_malloc` or `strata_hip_host_alloc` (as `host` says) and is freed exactly
         // once here.
         let _ = unsafe {

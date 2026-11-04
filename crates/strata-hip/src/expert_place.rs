@@ -211,6 +211,10 @@ pub struct PlacementReport {
     pub resident_bytes: u64,
     /// The stored bytes of the non-resident experts.
     pub offloaded_bytes: u64,
+    /// The expert budget the published plan was made at (below the configured one after a replan, S08-R015).
+    pub budget: u64,
+    /// How many times the load was replanned after a failed segment allocation (S08-R015).
+    pub replans: u32,
     /// Every routed matrix published, in load order.
     pub mats: Vec<MatPlacement>,
 }
@@ -248,29 +252,41 @@ pub fn host_ram_total() -> Option<u64> {
     Some(kib << 10)
 }
 
-/// Plans the device layers of a model with `hip`'s profile (ADR 0021 stage 2). `None` when no profile is set: the
-/// per-tensor placement then stands, unchanged.
+/// Runs a model load with the per-expert placement of its device layers (ADR 0021 stage 2, S08-R011, S08-R015). Returns
+/// the value `load` made and the plan it was made against. With no profile, `load(None)` runs once with the per-tensor
+/// placement, as before, and the plan is `None`.
+///
+/// `load` loads the whole model against the plan it is given, and allocates only through `hip`. A failed segment
+/// allocation (S08-R015) is not an error here: `load` returns, its partial allocations are freed as its values drop, and
+/// the planner runs again with a budget below the failed plan's resident bytes by at least the failed segment's bytes.
+/// Each replan drops at least one resident expert, so the loop ends. With no resident expert left, no segment is
+/// allocated and every expert is read from its pinned home, which is valid: the output does not depend on the placement
+/// (D8). Any other error from `load` passes through unchanged. The reduction rule is not S08-R015's halving of slots
+/// (`expert_plan::replan_after_alloc_failure`), because the budget here is in bytes and that rule keeps a fixed
+/// fraction of the ranking whatever the failed size was; the wgpu engine's retry drops a layer instead (ADR 0021).
 ///
 /// # Errors
 /// [`HipError::Invalid`] when the test switch of stage 1 is also set, when no expert budget is set, when the profile
 /// does not match the model, when the homes do not fit host memory, or when a routed tensor has an unexpected shape;
-/// [`HipError::Unsupported`] for a kind without an exact kernel.
-pub fn plan_model(
+/// [`HipError::Unsupported`] for a kind without an exact kernel; and whatever `load` returns that is not a segment
+/// allocation failure.
+pub fn load_placed<T>(
     hip: &Hip,
     set: &GgufSet,
     device: &[bool],
     n_expert: usize,
-) -> Result<Option<Plan>, HipError> {
+    mut load: impl FnMut(Option<&Plan>) -> Result<T, HipError>,
+) -> Result<(T, Option<Plan>), HipError> {
     let Some(profile) = hip.expert_profile() else {
-        return Ok(None);
+        return Ok((load(None)?, None));
     };
     if hip.expert_table_layout().is_some() {
         return Err(HipError::Invalid(
             "a per-expert placement and the expert-table test switch are exclusive".into(),
         ));
     }
-    let budget = hip.expert_budget_now();
-    if budget == u64::MAX {
+    let budget0 = hip.expert_budget_now();
+    if budget0 == u64::MAX {
         return Err(HipError::Invalid(
             "a per-expert placement needs the expert budget (device.expert_cache_mib): without one every expert of \
              the device layers is already on the card"
@@ -300,17 +316,31 @@ pub fn plan_model(
         }
     }
     let geom = |l: usize| geoms[l].expect("only device layers are planned");
-    let plan = build(
-        budget,
-        host_ram,
-        &profile,
-        device,
-        n_expert,
-        hip.expert_segment_bytes(),
-        &geom,
-    )?;
-    hip.expert_placement_planned(&plan);
-    Ok(Some(plan))
+    let segment = hip.expert_segment_bytes();
+    let mut budget = budget0;
+    let mut replans = 0u32;
+    loop {
+        let plan = build(budget, host_ram, &profile, device, n_expert, segment, &geom)?;
+        hip.begin_placement_attempt();
+        match load(Some(&plan)) {
+            Ok(value) => {
+                hip.expert_placement_published(&plan, budget, replans);
+                return Ok((value, Some(plan)));
+            }
+            Err(e) => {
+                let Some(failed) = hip.take_segment_failure() else {
+                    return Err(e);
+                };
+                let next = plan.resident_bytes.min(budget).saturating_sub(failed);
+                replans += 1;
+                eprintln!(
+                    "strata-hip: a {failed}-byte expert segment did not allocate; replan {replans} with a \
+                     {next}-byte expert budget (was {budget})"
+                );
+                budget = next;
+            }
+        }
+    }
 }
 
 /// The geometry of one routed tensor `name` of `n_expert` experts: dims `[cols, rows, experts]`, an exact kernel.

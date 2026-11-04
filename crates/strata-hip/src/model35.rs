@@ -402,144 +402,161 @@ impl<'a> HipQwen35<'a> {
         };
         // ADR 0021 stage 2: with a profile, the device layers' experts are placed one by one (None: as before)
         let device: Vec<bool> = (0..h.n_layer).map(|il| il < split).collect();
-        let planned = expert_place::plan_model(&hip, set, &device, ne)?;
-        let mut layers = Vec::with_capacity(split);
-        let mut kv = Vec::with_capacity(split);
-        let mut gdn = Vec::with_capacity(split);
-        for il in 0..split {
-            let t = |name: &str| format!("blk.{il}.{name}");
-            let mixer = if h.is_attention(il) {
-                kv.push(Some(Kv35 {
-                    k: hip.kv_cache_buffer(
-                        context,
-                        h.n_head_kv,
-                        h.head_dim,
-                        crate::KvSide::Keys,
-                    )?,
-                    v: hip.kv_cache_buffer(
-                        context,
-                        h.n_head_kv,
-                        h.head_dim,
-                        crate::KvSide::Values,
-                    )?,
-                }));
-                gdn.push(None);
-                Mixer35::Attn(Attn35 {
-                    q: Mat::load(
-                        &hip,
-                        set,
-                        &t("attn_q.weight"),
-                        e,
-                        2 * h.head_dim * h.n_head,
-                        1,
-                    )?,
-                    k: Mat::load(
-                        &hip,
-                        set,
-                        &t("attn_k.weight"),
-                        e,
-                        h.head_dim * h.n_head_kv,
-                        1,
-                    )?,
-                    v: Mat::load(
-                        &hip,
-                        set,
-                        &t("attn_v.weight"),
-                        e,
-                        h.head_dim * h.n_head_kv,
-                        1,
-                    )?,
-                    o: Mat::load(
-                        &hip,
-                        set,
-                        &t("attn_output.weight"),
-                        h.head_dim * h.n_head,
-                        e,
-                        1,
-                    )?,
-                    q_norm: f32_buffer_of(
-                        &hip,
-                        &f32_vec(set, &t("attn_q_norm.weight"), h.head_dim)?,
-                    )?,
-                    k_norm: f32_buffer_of(
-                        &hip,
-                        &f32_vec(set, &t("attn_k_norm.weight"), h.head_dim)?,
-                    )?,
-                })
-            } else {
-                kv.push(None);
-                gdn.push(Some(Gdn35 {
-                    conv: f32_buffer(&hip, (h.conv_kernel - 1) * shape.conv_dim)?,
-                    s: f32_buffer(&hip, h.n_v_heads * h.ssm_head_dim * h.ssm_head_dim)?,
-                }));
-                Mixer35::Linear(Linear35 {
-                    qkv: Mat::load(&hip, set, &t("attn_qkv.weight"), e, shape.conv_dim, 1)?,
-                    gate: Mat::load(&hip, set, &t("attn_gate.weight"), e, shape.vdim, 1)?,
-                    conv_w: f32_buffer_of(
-                        &hip,
-                        &f32_vec(set, &t("ssm_conv1d.weight"), h.conv_kernel * shape.conv_dim)?,
-                    )?,
-                    dt_bias: f32_buffer_of(&hip, &f32_vec(set, &t("ssm_dt.bias"), h.n_v_heads)?)?,
-                    a: f32_buffer_of(&hip, &f32_vec(set, &t("ssm_a"), h.n_v_heads)?)?,
-                    beta: Mat::load(&hip, set, &t("ssm_beta.weight"), e, h.n_v_heads, 1)?,
-                    alpha: Mat::load(&hip, set, &t("ssm_alpha.weight"), e, h.n_v_heads, 1)?,
-                    norm: f32_buffer_of(
-                        &hip,
-                        &f32_vec(set, &t("ssm_norm.weight"), h.ssm_head_dim)?,
-                    )?,
-                    out: Mat::load(&hip, set, &t("ssm_out.weight"), shape.vdim, e, 1)?,
-                })
-            };
-            let moe = Moe35 {
-                router: Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?,
-                gate: Mat::load_routed(
-                    &hip,
-                    set,
-                    planned.as_ref(),
-                    &t("ffn_gate_exps.weight"),
-                    e,
-                    nff,
-                    ne,
-                    il,
-                    0,
-                )?,
-                up: Mat::load_routed(
-                    &hip,
-                    set,
-                    planned.as_ref(),
-                    &t("ffn_up_exps.weight"),
-                    e,
-                    nff,
-                    ne,
-                    il,
-                    1,
-                )?,
-                down: Mat::load_routed(
-                    &hip,
-                    set,
-                    planned.as_ref(),
-                    &t("ffn_down_exps.weight"),
-                    nff,
-                    e,
-                    ne,
-                    il,
-                    2,
-                )?,
-                sh_gate: Mat::load(&hip, set, &t("ffn_gate_shexp.weight"), e, nsh, 1)?,
-                sh_up: Mat::load(&hip, set, &t("ffn_up_shexp.weight"), e, nsh, 1)?,
-                sh_down: Mat::load(&hip, set, &t("ffn_down_shexp.weight"), nsh, e, 1)?,
-                sh_gate_inp: Mat::load(&hip, set, &t("ffn_gate_inp_shexp.weight"), e, 1, 1)?,
-            };
-            layers.push(Layer35 {
-                attn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_norm.weight"), e)?)?,
-                post_norm: f32_buffer_of(
-                    &hip,
-                    &f32_vec(set, &t("post_attention_norm.weight"), e)?,
-                )?,
-                mixer,
-                moe,
-            });
-        }
+        let ((layers, kv, gdn), planned) =
+            expert_place::load_placed(&hip, set, &device, ne, |planned| {
+                let mut layers = Vec::with_capacity(split);
+                let mut kv = Vec::with_capacity(split);
+                let mut gdn = Vec::with_capacity(split);
+                for il in 0..split {
+                    let t = |name: &str| format!("blk.{il}.{name}");
+                    let mixer = if h.is_attention(il) {
+                        kv.push(Some(Kv35 {
+                            k: hip.kv_cache_buffer(
+                                context,
+                                h.n_head_kv,
+                                h.head_dim,
+                                crate::KvSide::Keys,
+                            )?,
+                            v: hip.kv_cache_buffer(
+                                context,
+                                h.n_head_kv,
+                                h.head_dim,
+                                crate::KvSide::Values,
+                            )?,
+                        }));
+                        gdn.push(None);
+                        Mixer35::Attn(Attn35 {
+                            q: Mat::load(
+                                &hip,
+                                set,
+                                &t("attn_q.weight"),
+                                e,
+                                2 * h.head_dim * h.n_head,
+                                1,
+                            )?,
+                            k: Mat::load(
+                                &hip,
+                                set,
+                                &t("attn_k.weight"),
+                                e,
+                                h.head_dim * h.n_head_kv,
+                                1,
+                            )?,
+                            v: Mat::load(
+                                &hip,
+                                set,
+                                &t("attn_v.weight"),
+                                e,
+                                h.head_dim * h.n_head_kv,
+                                1,
+                            )?,
+                            o: Mat::load(
+                                &hip,
+                                set,
+                                &t("attn_output.weight"),
+                                h.head_dim * h.n_head,
+                                e,
+                                1,
+                            )?,
+                            q_norm: f32_buffer_of(
+                                &hip,
+                                &f32_vec(set, &t("attn_q_norm.weight"), h.head_dim)?,
+                            )?,
+                            k_norm: f32_buffer_of(
+                                &hip,
+                                &f32_vec(set, &t("attn_k_norm.weight"), h.head_dim)?,
+                            )?,
+                        })
+                    } else {
+                        kv.push(None);
+                        gdn.push(Some(Gdn35 {
+                            conv: f32_buffer(&hip, (h.conv_kernel - 1) * shape.conv_dim)?,
+                            s: f32_buffer(&hip, h.n_v_heads * h.ssm_head_dim * h.ssm_head_dim)?,
+                        }));
+                        Mixer35::Linear(Linear35 {
+                            qkv: Mat::load(&hip, set, &t("attn_qkv.weight"), e, shape.conv_dim, 1)?,
+                            gate: Mat::load(&hip, set, &t("attn_gate.weight"), e, shape.vdim, 1)?,
+                            conv_w: f32_buffer_of(
+                                &hip,
+                                &f32_vec(
+                                    set,
+                                    &t("ssm_conv1d.weight"),
+                                    h.conv_kernel * shape.conv_dim,
+                                )?,
+                            )?,
+                            dt_bias: f32_buffer_of(
+                                &hip,
+                                &f32_vec(set, &t("ssm_dt.bias"), h.n_v_heads)?,
+                            )?,
+                            a: f32_buffer_of(&hip, &f32_vec(set, &t("ssm_a"), h.n_v_heads)?)?,
+                            beta: Mat::load(&hip, set, &t("ssm_beta.weight"), e, h.n_v_heads, 1)?,
+                            alpha: Mat::load(&hip, set, &t("ssm_alpha.weight"), e, h.n_v_heads, 1)?,
+                            norm: f32_buffer_of(
+                                &hip,
+                                &f32_vec(set, &t("ssm_norm.weight"), h.ssm_head_dim)?,
+                            )?,
+                            out: Mat::load(&hip, set, &t("ssm_out.weight"), shape.vdim, e, 1)?,
+                        })
+                    };
+                    let moe = Moe35 {
+                        router: Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?,
+                        gate: Mat::load_routed(
+                            &hip,
+                            set,
+                            planned,
+                            &t("ffn_gate_exps.weight"),
+                            e,
+                            nff,
+                            ne,
+                            il,
+                            0,
+                        )?,
+                        up: Mat::load_routed(
+                            &hip,
+                            set,
+                            planned,
+                            &t("ffn_up_exps.weight"),
+                            e,
+                            nff,
+                            ne,
+                            il,
+                            1,
+                        )?,
+                        down: Mat::load_routed(
+                            &hip,
+                            set,
+                            planned,
+                            &t("ffn_down_exps.weight"),
+                            nff,
+                            e,
+                            ne,
+                            il,
+                            2,
+                        )?,
+                        sh_gate: Mat::load(&hip, set, &t("ffn_gate_shexp.weight"), e, nsh, 1)?,
+                        sh_up: Mat::load(&hip, set, &t("ffn_up_shexp.weight"), e, nsh, 1)?,
+                        sh_down: Mat::load(&hip, set, &t("ffn_down_shexp.weight"), nsh, e, 1)?,
+                        sh_gate_inp: Mat::load(
+                            &hip,
+                            set,
+                            &t("ffn_gate_inp_shexp.weight"),
+                            e,
+                            1,
+                            1,
+                        )?,
+                    };
+                    layers.push(Layer35 {
+                        attn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_norm.weight"), e)?)?,
+                        post_norm: f32_buffer_of(
+                            &hip,
+                            &f32_vec(set, &t("post_attention_norm.weight"), e)?,
+                        )?,
+                        mixer,
+                        moe,
+                    });
+                }
+                Ok((layers, kv, gdn))
+            })?;
         let work = Work35::new(&hip, &shape)?;
         let cpu_state = cpu.new_state_with(hip.kv_format());
         // device allocations are not zeroed: the recurrent and PLE state starts from zeros, as after `reset`
