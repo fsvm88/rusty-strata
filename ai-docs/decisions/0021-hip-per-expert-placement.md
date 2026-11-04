@@ -91,7 +91,8 @@ cold)>` follows the wgpu rule (`engine.rs:2060-2100`): per layer, at most `max_s
 non-resident expert and the coldest resident one, and swap only if the hot count is strictly greater. It is a pure
 function and unit-tested. Sharing it with wgpu is a follow-up (it changes `strata-gpu`, not this ADR).
 - Counts: the rule needs routing counts, and today the device counters are enabled only when
-  `device.expert_profile_save` is set (`HipTier` at open, `hip.rs:537`, `:650-677`). **Adaptive mode enables route counting
+  `device.expert_profile_save` is set (`HipTier::counts`, `hip.rs:539-541`, passed to `set_route_counting` at load,
+  `hip.rs:396`). **Adaptive mode enables route counting
   at load whenever `device.expert_adapt_every` is set, with or without a save path** (Stage 4 changes that condition).
 - Execution: the hot expert's three matrices are copied from its home into the cold expert's slot (the slot is reused,
   so no free slot is needed). The table entries are then set: hot to slot, cold to home. In option B the cold expert
@@ -118,6 +119,15 @@ the hit metrics are available in every adaptive run.
 **D10. Resize in place (per-expert mode only).** `POST /v1/vram` shrinks and grows by whole segments (D5), with no
 unload and no reload, and keeps the sequence. The shrink needs no new VRAM; the grow needs one segment. The budget
 formula (`hip.rs:977-1000`) is unchanged. The non-per-expert mode keeps today's unload and reload.
+- **The resulting placement is not the planner's output for the new budget.** A shrink removes the victim segment's
+  experts, so the resident set afterwards is the old set minus those experts. The planner's prefix is global across
+  layers, and nothing re-plans on a shrink. With adaptation off, the placement stays that way until the next full load,
+  so the Stage 2 invariant "table equals the plan's prefix" stops holding after the first shrink. With adaptation on, later
+  swap passes move the set back toward the counts. To keep the victim useful, fill segments in rank order within each
+  layer, so a segment holds that layer's coldest experts (an optional refinement).
+- Tests for the resulting placement (see Stage 5): after a shrink the resident set equals the old set minus the victim's
+  experts; after a grow it equals the old set plus the copied experts. Output equality alone cannot show this, because
+  D8 makes the output placement-invariant.
 
 ## Staged plan
 
@@ -172,14 +182,16 @@ Each stage can be tested on its own, and the default behaviour is unchanged unti
 
 **Stage 4. Server wiring.** Remove the HIP refusals for `device.expert_adapt_every` and
 `device.expert_adapt_max_swaps` (`device.rs:330`). Enable route counting at load whenever `device.expert_adapt_every` is
-set, with or without `device.expert_profile_save` (D6; today's condition is at `hip.rs:674`). Run the pass at request
+set, with or without `device.expert_profile_save` (D6). Today's gate is `HipTier::counts` (`hip.rs:539-541`); the refusal
+at `hip.rs:674` (counts without `expert_vram`) stays, and the adaptive keys need `expert_vram` for the same reason. Run the pass at request
 start, as `gpu.rs:546` does. Use the D9 metrics.
 - Tests: extend `crates/strata-server/tests/hip_expert_tier.rs` (the pass waits for the next request; the text equals
   the CPU engine's; the profile is saved; the refusals). Mutation-check each new test once.
 
 **Stage 5. In-place resize (D10).**
 - Tests (synthetic): a conversation with a resize between turns keeps the sequence, so the next logits equal an
-  uninterrupted run. Grow and shrink give the fresh-load logits. A shrink under memory pressure (the test holds a
+  uninterrupted run. Grow and shrink give the fresh-load logits for the same placement, and the resident set after each
+  is checked as in D10 (old set minus the victim's experts; old set plus the copied experts). A shrink under memory pressure (the test holds a
   reserve that leaves no room for one more segment) frees the victim segment's bytes and allocates nothing: the test
   counts the device allocations made during the shrink, which must be zero, and checks the freed byte count equals the
   segment's. A grow adds exactly one segment (one allocation per matrix, counted), and its logits equal a fresh load
@@ -235,7 +247,9 @@ start, as `gpu.rs:546` does. Use the D9 metrics.
 ## Open questions for the user
 
 - **Q1. Host RAM policy.** All-pinned (D4, recommended: the host never writes, a shrink is a table edit) or option B
-  (pinned RAM equals today's, a device-to-host copy per swap)?
+  (pinned RAM equals today's, a device-to-host copy per swap)? Under option B the no-peak property of a shrink holds for
+  VRAM only: a demoted expert has no pinned home, so the shrink must allocate pinned rows and copy device to host. That
+  is a further argument for all-pinned.
 - **Q2. No-profile default.** Layer-major per-expert ranking (closest to today's load order, decided per expert), or
   keep today's per-tensor placement unless a profile is given?
 - **Q3. Keys.** `device.expert_adapt_every` switches on per-expert mode (it needs `device.expert_cache_mib`). Is the
