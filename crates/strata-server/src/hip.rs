@@ -71,6 +71,16 @@ enum LoadedModel {
 }
 
 impl LoadedModel {
+    /// The KV bytes the sequence holds now, by place (S23-R018). The two dense families report both places; the recurrent
+    /// two report none yet (their attention caches are not counted), so their fields stay absent.
+    fn kv_usage(&self) -> strata_engine::attention::KvUsage {
+        match self {
+            Self::Qwen3(m) => m.kv_usage(),
+            Self::Moe(m) => m.kv_usage(),
+            Self::Qwen35(_) | Self::Qwen4(_) => strata_engine::attention::KvUsage::default(),
+        }
+    }
+
     fn forward(&mut self, token: u32) -> Result<Vec<f32>, strata_hip::HipError> {
         match self {
             Self::Qwen3(m) => m.forward(token),
@@ -901,6 +911,7 @@ impl Engine for HipEngine {
             None
         };
         let mut seed = None;
+        let mut from_checkpoint = false;
         let reused = if mtp_set.is_some() {
             seq.reset();
             0
@@ -912,12 +923,13 @@ impl Engine for HipEngine {
                 .unwrap_or_else(PoisonError::into_inner)
                 .best(&req.ids);
             match saved {
-                Some((len, bytes)) if len > reused => {
+                Some((len, checkpoint, bytes)) if len > reused => {
                     let id = seq.model_id.clone();
                     match seq.model.load_slot(&id, &bytes) {
                         Ok((_, stored)) => {
                             seq.history = req.ids[..len].to_vec();
                             reused = len;
+                            from_checkpoint = checkpoint;
                             if len == req.ids.len() {
                                 seed = Some(stored);
                             }
@@ -948,11 +960,12 @@ impl Engine for HipEngine {
                 .best(&req.ids);
             seq.reset();
             match saved {
-                Some((len, bytes)) => {
+                Some((len, checkpoint, bytes)) => {
                     let id = seq.model_id.clone();
                     match seq.model.load_slot(&id, &bytes) {
                         Ok((ids, stored)) => {
                             seq.history = ids;
+                            from_checkpoint = checkpoint;
                             if len == req.ids.len() {
                                 seed = Some(stored);
                             }
@@ -1048,7 +1061,7 @@ impl Engine for HipEngine {
                 self.snapshots
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push(req.ids[..at].to_vec(), bytes);
+                    .push(req.ids[..at].to_vec(), bytes, true);
             }
             req.progress.fetch_add(1, Ordering::Relaxed);
             req.prefill.advance(at);
@@ -1064,7 +1077,7 @@ impl Engine for HipEngine {
             self.snapshots
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(req.ids.clone(), bytes);
+                .push(req.ids.clone(), bytes, false);
         }
         // Lookup drafts (S19-R115/R116): a verify window rolls back by truncation (attention-only models) or by a state
         // snapshot (the recurrent two: correctness, not speed).
@@ -1091,7 +1104,10 @@ impl Engine for HipEngine {
             None => &mut lookup,
         };
         let mut run = Run { seq, err: None };
-        let mut steps = StepStats::default();
+        let mut steps = StepStats {
+            reused_checkpoint: Some(if from_checkpoint { reused as u64 } else { 0 }),
+            ..StepStats::default()
+        };
         let res = decode(
             &mut Timed::new(&mut run, &mut steps),
             drafter,
@@ -1136,7 +1152,7 @@ impl Engine for HipEngine {
             self.snapshots
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(seq.history.clone(), bytes);
+                .push(seq.history.clone(), bytes, false);
         }
         let mtp_stats = mtp_drafter.as_ref().map(MtpDrafter::stats);
         steps.layers_on_device = Some(seq.model.device_layers() as u64);
@@ -1144,7 +1160,12 @@ impl Engine for HipEngine {
             steps.expert_cache_hits = Some(e.hits);
             steps.expert_cache_misses = Some(e.misses);
             steps.expert_cache_read_bytes = Some(e.read_bytes);
+            // derived from the placement, so no `last_hit_rate` is published from them (S23-R018)
+            steps.expert_counts_derived = true;
         }
+        let usage = seq.model.kv_usage();
+        steps.kv_device_bytes = usage.device;
+        steps.kv_host_bytes = usage.host;
         steps.drafter = (max_draft > 0).then_some(if mtp_drafter.is_some() {
             "mtp"
         } else {

@@ -844,7 +844,19 @@ Status values: todo / in progress / done / blocked (needs a user decision).
 - The user asked for the machine to be shut down after this commit.
 
 ## S23-R018 HIP leftovers (worktree branch worktree-agent-ac4ae1aad229ee781; not merged)
-- Commits: `83cf742` qwen4exp phase split (one-token and token-batched steps, `take_phase_secs` on `HipQwen4`, server `Qwen4` arm); `1a88742` HIP routed-expert counters (derived from placement and `used`, no readback; qwen3moe, qwen2moe, mixtral, qwen35moe, qwen4exp; server glue and per-request reset). Docs commit follows (S23 R018, ADR 0020 addendum, README).
+- Commits: `83cf742` qwen4exp phase split; `1a88742` HIP routed-expert counters (derived from placement and `used`, no readback); docs `09872fe`, `ad9f14b`; then the merge of main (7afae5f) and the follow-up that drops the HIP `last_hit_rate` (counts only).
+- Decisions from the user: the qwen4exp per-CPU-layer timers are an accepted exception to ADR 0020 decision 4; HIP emits no `last_hit_rate` (a measured one needs an opt-in router-id readback, not built).
 - qwen35moe HIP phases were already wired (`HipQwen35::take_phase_secs`); verified by the existing test, not rebuilt.
-- Gate: `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, the HIP-feature clippy, `cargo test -p strata-hip` and `cargo test -p strata-server --features hip` all green (strata-server 386 passed, 0 failed). Every HIP test was run on the RX 9070 XT (no SKIP line); mutation checks done for each new test.
-- Open: the ADR 0020 exception to "timers are never per layer" (qwen4exp CPU-layer timers) needs the user's confirmation; no real-file HIP numbers for either counter or split.
+- Gate: see the commit message of the final follow-up; no real-file HIP numbers for either counter or split.
+## S23-R018 leftovers (branch worktree-agent-a9d32ecaf1b9d97f4)
+- Commits: d377e3f (place=device plumbing), f3676de (wgpu kv_bytes by place + checkpoint kind), 146b899 (HIP kv_bytes by place + checkpoint kind). Docs: S23 R018 rows, ADR 0020 addendum, README not-wired list.
+- Tested: step_metrics (exposition/merge), gpu_backed (2 new tests, GPU), hip_backed (2 new tests, HIP; full file green). Mutations: 3 wgpu + 3 HIP, all caught and restored.
+- Not wired: recurrent device engines (qwen4exp, qwen35moe) kv_bytes; no real-file run; device schedule checkpoints (root/periodic/tail/turn) not built on the device.
+## S08-R013 wiring (branch worktree-agent-a258ff21f7b55b010, Haiku worker)
+- Commits: 71b89e2 (strata-gpu: expert counts carry over, failed rebuild keeps the history), 944ef09 (config keys
+  `device.expert_adapt_every` / `expert_adapt_max_swaps` / `expert_profile_save`), e354c7c (strata-gpu: staged
+  `truncate_to` rolls back every layer's stack; test fails without it), d20bd70 (server: pass at request start,
+  profile save on unload and drop, counts carry over, `gpu_expert_tier.rs`, five tests, each mutation-checked).
+- Found: a second request on a staged expert-cache engine was wrong before the fix (pre-existing).
+- Open: no real-file run of the tier; no measured pass cost; default swaps 8 unmeasured; no periodic profile save
+  (`expert_profile_save_every`); HIP refuses the keys (no swap path).

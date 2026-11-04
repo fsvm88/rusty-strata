@@ -49,6 +49,9 @@ fn request<'a>(kind: DeviceKind, path: &'a Path, hook: &'a [String]) -> DeviceRe
         kv_resident: None,
         mtp_draft_vocab: None,
         spec_adaptive: false,
+        expert_adapt_every: None,
+        expert_adapt_max_swaps: None,
+        expert_profile_save: None,
         mtp_tuning: Default::default(),
         before_load: hook,
     }

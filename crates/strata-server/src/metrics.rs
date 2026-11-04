@@ -160,6 +160,8 @@ struct Strata {
     layers_on_device: Option<u64>,
     /// Attention KV bytes of the last request's sequence at its end, on the host (S23-R018 `kv_bytes{place=host}`).
     kv_host_bytes: Option<u64>,
+    /// Attention KV bytes of the last request's sequence at its end, on the device (S23-R018 `kv_bytes{place=device}`).
+    kv_device_bytes: Option<u64>,
     device_lost: Option<u64>,
     lost_now: bool,
     oom_retries: Option<u64>,
@@ -195,6 +197,7 @@ impl Default for Strata {
             mcp: BTreeMap::new(),
             layers_on_device: None,
             kv_host_bytes: None,
+            kv_device_bytes: None,
             device_lost: None,
             lost_now: false,
             oom_retries: None,
@@ -229,8 +232,12 @@ struct Record {
 }
 
 /// The expert-cache hit rate of a request's steps (S15 `last_hit_rate`, S23-R012): hits / (hits + misses), `None`
-/// unless the request counted at least one routed expert.
+/// unless the request counted at least one routed expert. `None` as well for derived counts (HIP, S23-R018): a rate
+/// over placement-derived counts is a constant per load, so none is published.
 fn expert_hit_rate(s: &StepStats) -> Option<f64> {
+    if s.expert_counts_derived {
+        return None;
+    }
     let (hits, misses) = (s.expert_cache_hits?, s.expert_cache_misses?);
     (hits + misses > 0).then(|| hits as f64 / (hits + misses) as f64)
 }
@@ -732,11 +739,15 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
         out,
         lab,
         "kv_bytes",
-        "Attention KV bytes of the last request's sequence at its end, by place (host = the CPU engine's cells; the device engines report none).",
+        "Attention KV bytes of the last request's sequence at its end, by place (host = the CPU engine's cells and a device engine's host-side cells: its window history and CPU layers; device = the device caches' written cells). Absent when the backend does not report it.",
         "gauge",
         &m.kv_host_bytes
             .map(|b| (",place=\"host\"".to_owned(), b as f64))
             .into_iter()
+            .chain(
+                m.kv_device_bytes
+                    .map(|b| (",place=\"device\"".to_owned(), b as f64)),
+            )
             .collect::<Vec<_>>(),
     );
     for (name, help, v) in [
@@ -1421,6 +1432,9 @@ impl Metrics {
         if let Some(b) = s.kv_host_bytes {
             m.kv_host_bytes = Some(b);
         }
+        if let Some(b) = s.kv_device_bytes {
+            m.kv_device_bytes = Some(b);
+        }
         if let Some(lost) = s.device_lost {
             // a count of loss events: the device stays lost once it is, so only the change counts
             let count = m.device_lost.get_or_insert(0);
@@ -1817,5 +1831,41 @@ impl Metrics {
         hardware_families(&mut out, &lab, hardware);
         strata_families(&mut out, &lab, &i, hardware);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expert_hit_rate;
+    use crate::engine::StepStats;
+
+    // covers S23-R018
+    #[test]
+    fn a_derived_expert_count_publishes_no_hit_rate() {
+        let measured = StepStats {
+            expert_cache_hits: Some(3),
+            expert_cache_misses: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            expert_hit_rate(&measured),
+            Some(0.75),
+            "the wgpu rate is unchanged"
+        );
+        let derived = StepStats {
+            expert_counts_derived: true,
+            ..measured
+        };
+        assert_eq!(
+            expert_hit_rate(&derived),
+            None,
+            "HIP counts publish no rate"
+        );
+        let none = StepStats {
+            expert_cache_hits: Some(0),
+            expert_cache_misses: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(expert_hit_rate(&none), None, "no routed expert, no rate");
     }
 }

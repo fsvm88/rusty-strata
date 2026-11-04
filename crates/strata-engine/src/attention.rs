@@ -292,6 +292,16 @@ impl KvCache {
     }
 }
 
+/// The KV bytes a device engine's sequence holds now, by place (S23-R018 `kv_bytes`). `None` = not held in that place:
+/// no device cache (a lost device, `K = 0`), or no host-side cell (no window and no CPU layer).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KvUsage {
+    /// Cells written to the device caches, in bytes (in the device's stored format).
+    pub device: Option<u64>,
+    /// Window history plus the CPU layers' cells, in bytes.
+    pub host: Option<u64>,
+}
+
 /// Attention shape.
 #[derive(Clone, Copy, Debug)]
 pub struct AttnShape {

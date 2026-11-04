@@ -331,6 +331,14 @@ pub struct DeviceCfg {
     /// The KV residency window in cells (S07-R005): the device keeps only the newest N cells of each layer and the older
     /// cells in host-visible memory. Unset (the default) is the full cache.
     pub kv_resident: Option<usize>,
+    /// The adaptive expert tier (S08-R013): tokens the device steps between two passes that swap hot non-resident
+    /// experts for cold resident ones. Unset (the default) is off; needs `expert_cache_mib`. Checked between requests.
+    pub expert_adapt_every: Option<u64>,
+    /// Swaps per device layer and pass (S08-R013). Unset is 8. Used only with `expert_adapt_every`.
+    pub expert_adapt_max_swaps: Option<u64>,
+    /// File the learned routing profile is saved to (`expert_profile_save`, S08-R013) when the model unloads or the
+    /// engine is dropped; read back as an `expert_plan::Profile`. Needs `expert_cache_mib`. Unset: nothing is saved.
+    pub expert_profile_save: Option<String>,
 }
 
 /// `[speculation]` (spec S13-R011). Config file only.

@@ -3,9 +3,10 @@
 //! files and saved sessions (S19-R101/R103 on the HIP path, ADR 0019). The device KV layout is `[cell][n_kv * head_dim]`
 //! f32 for keys and for values, the same width the CPU engine's f32 cache uses, so a state round trip is bit-exact.
 
-use strata_engine::attention::{KvCache, KvFormat, KvStore};
+use strata_engine::attention::{KvCache, KvFormat, KvStore, KvUsage};
 use strata_engine::model::{LayerState, SeqState};
 
+use crate::kvfmt::cell_side_bytes;
 use crate::{Buffer, Hip, HipError, KvSide, f32_buffer};
 
 /// One layer's KV cache on the device: the full cache, or (a window) a ring of the newest `ring` cells with the full
@@ -73,6 +74,41 @@ pub(crate) struct KvRef<'a> {
     pub v: &'a Buffer,
     pub host: Option<(&'a Buffer, &'a Buffer)>,
     pub ring: usize,
+}
+
+/// The KV bytes a dense device sequence holds after `pos` tokens, by place (S23-R018 `kv_bytes`). The device half counts
+/// the written cells of each device layer: a full cache in its stored format (`codes`, as [`crate::Hip::kv_cache_buffer`]
+/// allocates it), a windowed ring as f32 (as [`Kv::new`] allocates it). The host half is the window's host mirror (every
+/// written cell, f32) plus the CPU tail's attention KV. `host` is present when a window or a CPU tail exists; `device`
+/// is always present (the device caches exist for a dense sequence).
+pub(crate) fn kv_usage(
+    kv: &[KvRef<'_>],
+    split: usize,
+    pos: usize,
+    shape: (usize, usize),
+    codes: (i32, i32),
+    tail: &SeqState,
+    has_tail: bool,
+) -> KvUsage {
+    let (nkv, hd) = shape;
+    let f32_side = (nkv * hd * 4) as u64;
+    let mut device = 0u64;
+    let mut mirror = 0u64;
+    let mut windowed = false;
+    for r in kv.iter().take(split) {
+        if r.ring > 0 {
+            windowed = true;
+            device += pos.min(r.ring) as u64 * 2 * f32_side;
+            mirror += pos as u64 * 2 * f32_side;
+        } else {
+            device += pos as u64
+                * (cell_side_bytes(codes.0, nkv, hd) + cell_side_bytes(codes.1, nkv, hd));
+        }
+    }
+    KvUsage {
+        device: Some(device),
+        host: (windowed || has_tail).then(|| mirror + tail.kv_bytes() as u64),
+    }
 }
 
 /// Rolls the CPU tail's caches back to `n` cells. The device cells past `n` stay dead: attention reads `pos + 1` cells.

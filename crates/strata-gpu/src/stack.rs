@@ -1012,6 +1012,26 @@ impl Stack {
             .sum()
     }
 
+    /// The KV bytes the caches hold after `pos` tokens, as `(device, host, windowed)` (S23-R018 `kv_bytes`): the cells
+    /// written to the device caches (f32 keys and values; a ring holds the newest `slots`), the host history of the
+    /// windowed caches, and whether any cache is windowed. Arithmetic on the cache shapes: no readback, no sync.
+    pub(crate) fn kv_written(&self, pos: usize) -> (u64, u64, bool) {
+        self.layers
+            .iter()
+            .fold((0, 0, false), |(dev, host, win), (d, _, _)| {
+                let c = d.cache();
+                let per_cell = (2 * c.row() * 4) as u64;
+                let windowed = c.windowed();
+                let on_device = if windowed { pos.min(c.slots()) } else { pos };
+                let on_host = if windowed { c.cells() } else { 0 };
+                (
+                    dev + on_device as u64 * per_cell,
+                    host + on_host as u64 * per_cell,
+                    win || windowed,
+                )
+            })
+    }
+
     fn kv_host_bytes(&self) -> u64 {
         self.layers
             .iter()

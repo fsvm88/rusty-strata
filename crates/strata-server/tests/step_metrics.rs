@@ -360,6 +360,66 @@ fn the_checkpoint_kind_splits_the_reuse_and_the_kinds_sum_to_it() {
     assert_eq!(kind("checkpoint"), Some(4.0));
 }
 
+// covers S23-R018
+/// `kv_bytes` splits by place: host and device are separate series, a device value alone emits no host series, and a
+/// backend that reports neither emits no `kv_bytes` at all (absent, not zero).
+#[test]
+fn the_kv_bytes_series_splits_by_place_and_is_absent_when_unreported() {
+    let kv = |t: &str, place: &str| {
+        value(
+            t,
+            &format!(r#"strata:kv_bytes{{model_name="m",place="{place}"}}"#),
+        )
+    };
+    let m = Metrics::new("m", 128);
+    m.steps(&StepStats {
+        kv_host_bytes: Some(10),
+        kv_device_bytes: Some(20),
+        ..StepStats::default()
+    });
+    let t = m.prometheus();
+    assert_valid_exposition(&t);
+    assert_eq!(kv(&t, "host"), Some(10.0), "{t}");
+    assert_eq!(kv(&t, "device"), Some(20.0), "{t}");
+
+    // a later request that reports only the device half replaces it and drops no host value it did not report
+    let m = Metrics::new("m", 128);
+    m.steps(&StepStats {
+        kv_device_bytes: Some(7),
+        ..StepStats::default()
+    });
+    let t = m.prometheus();
+    assert_valid_exposition(&t);
+    assert_eq!(kv(&t, "device"), Some(7.0), "{t}");
+    assert_eq!(kv(&t, "host"), None, "no host value was reported: {t}");
+
+    let m = Metrics::new("m", 128);
+    m.steps(&StepStats::default());
+    let t = m.prometheus();
+    assert_valid_exposition(&t);
+    assert!(
+        !t.contains("strata:kv_bytes{"),
+        "nothing reported, nothing emitted: {t}"
+    );
+
+    // a level, not a sum: the merge keeps the later device value
+    let mut a = StepStats {
+        kv_device_bytes: Some(5),
+        ..StepStats::default()
+    };
+    a.merge(&StepStats {
+        kv_device_bytes: Some(9),
+        ..StepStats::default()
+    });
+    assert_eq!(a.kv_device_bytes, Some(9));
+    a.merge(&StepStats::default());
+    assert_eq!(
+        a.kv_device_bytes,
+        Some(9),
+        "an unreported value keeps the last one"
+    );
+}
+
 // covers S23-R015
 #[test]
 fn mcp_calls_escape_labels_and_bound_the_servers() {

@@ -106,9 +106,10 @@ argument, and no API key in a log line, a span field, a record or a metric label
   the CPU engine serves), `request_records.rs` and the unit tests in `request_log.rs` (shape, omissions, size rotation,
   `keep` 0 and 2, the full-queue drop count, a bad path, a panic recorded as `error`). `scripts/ci.sh` exit 0.
 - **Not wired** (S23-R018, as of the addendum below): `expert_cache_*` on the CPU engine (HIP is wired, see the
-  addendum); the `embed|layers_device|layers_cpu|head` split on the CPU engine (not timed inside, by design); `device_lost_total` on
-  HIP; `oom_retries_total` on the CPU and HIP engines (no retry exists there); `kv_bytes` on the device engines and on
-  `qwen4exp`; `prompt_cache_reused_tokens_total{kind=checkpoint}` on the device engines (they report one count).
+  addendum); the `embed|layers_device|layers_cpu|head` split on the CPU engine (not timed inside, by design);
+  `device_lost_total` on HIP; `oom_retries_total` on the CPU and HIP engines (no retry exists there); `kv_bytes` on
+  `qwen4exp` and on the recurrent device engines (the dense device engines report it addendum);
+  `prompt_cache_reused_tokens_total{kind=checkpoint}` on the device engines (they report one count).
 
 ### Addendum (the remaining R018 items)
 
@@ -138,27 +139,29 @@ keeps the reference engine untimed inside; the server would have to replace the 
 to the reference path made for metrics; the user can override this). **Measurement:** none open on HIP (the expert
 counts and the `qwen4exp` split are wired, see the HIP bullet above).
 **Not built:** `device_lost_total` on HIP (no replay path there); `oom_retries_total` on the CPU and HIP engines (no
-retry exists there). **Unmeasured by design:** `kv_bytes` on the device engines and on `qwen4exp` (see above).
+retry exists there). **Unmeasured:** `kv_bytes` on `qwen4exp` (its state does not split the KV out; see above) and on the
+recurrent device engines (see the addendum).
 - **HIP expert counters and the HIP `qwen4exp` phase split.** Synthetic evidence only; no real-file HIP run
   of either. (a) *Expert counters.* Under an expert budget (`--expert-cache-mib`), each device layer's routed uses are
   counted from the placement fixed at load and the router's `used` distinct experts per row: a use is a **hit** when the
   layer's gate, up and down are all in video memory, else a **miss** that reads the host matrices' expert slices
-  (`read_bytes`). So this counts routed uses by placement; it does not observe which experts were routed. The default
-  decode reads no routed ids back and adds no sync. On HIP the unit is the layer's fused tensor, so the hit rate follows
-  the budget and the layer order, not routing locality. It is also a **constant for a given load**: every row adds the
-  same counts, so `last_hit_rate` = H/(H+M) is fixed until a reload or a `/v1/vram` resize. The hit, miss and read-byte
-  counts do scale with tokens and carry the bus-traffic information; the rate does not. The rate is not comparable with
-  the wgpu option-2 cache (per expert). The user may prefer to drop the rate on HIP and keep only the counts. Tests: `strata-hip/tests/expert_counts_hip.rs`, `recurrent_seq_hip.rs`
+  (`read_bytes`). This counts routed uses by placement; it does not observe which experts were routed. The default
+  decode reads no routed ids back and adds no sync. The counts are emitted as `expert_cache_hits/misses/read_bytes`
+  only. **HIP emits no `last_hit_rate`, and per-request `hit_rate` is absent there:** on HIP the unit is the layer's
+  fused tensor, so a rate would follow the budget and the layer order, not routing, and it is a constant for a given
+  load (every row adds the same counts). A measured HIP rate would need an opt-in router-id readback, not built. The
+  wgpu rate is unchanged. Tests: `strata-hip/tests/expert_counts_hip.rs`, `recurrent_seq_hip.rs`
   (`qwen4exp_and_qwen35moe_count_...`), `strata-server/tests/hip_backed.rs`
-  (`the_hip_offload_counts_per_request_...`); each mutation-checked. (b) *`qwen4exp` phases.* The one-token step times
-  each device run up to the download that already bounds it (`layers_device`) and each CPU layer's run from that
-  download to the following upload (`layers_cpu`); the token-batched whole-model step times its call. The host
-  embedding and the device head are inside `layers_device`: `embed` stays zero on every HIP family, and `head` is zero
-  on `qwen4exp` only (the other HIP families time their CPU head as `head`). **This is an exception to decision 4's "timers are never per layer":** here a timer is one clock read per CPU
-  layer at a sync that already exists; no timer sits in a device-only layer or inside a kernel, and the cost is two
-  `Instant::now()` calls per CPU layer per token. The user should confirm the exception. Test:
-  `recurrent_seq_hip.rs` (`qwen4exp_split_step_reports...`), mutation-checked. Not measured: any real-file HIP number
-  from either, and any performance claim.
+  (`the_hip_offload_counts_per_request_...`), and the metrics unit test for the rate; each mutation-checked.
+  (b) *`qwen4exp` phases.* The one-token step times each device run up to the download that already bounds it
+  (`layers_device`) and each CPU layer's run from that download to the following upload (`layers_cpu`); the
+  token-batched whole-model step times its call. The host embedding and the device head are inside `layers_device`:
+  `embed` stays zero on every HIP family, and `head` is zero on `qwen4exp` only (the other HIP families time their CPU
+  head as `head`). **Decision 4 exception (user-approved):** decision 4 says timers are never per layer.
+  Here a timer is one clock read per CPU layer, placed only at a download/upload pair that already syncs; no extra sync
+  is added, and nothing is timed inside a device-only layer or a kernel. The cost is two `Instant::now()` calls per CPU
+  layer per token. Test: `recurrent_seq_hip.rs` (`qwen4exp_split_step_reports...`), mutation-checked. Not measured: any
+  real-file HIP number from either, and any performance claim.
 - **Not in the events** (S23 step 2): no `request` span on the slot-restore path; no `strata::mcp` events beyond the
   existing ones; no per-token trace events; `strata-hip` has no events of its own.
 - **Not tested** (S23-R025 notes): the MCP loop's own record through HTTP (it shares `Metrics::end`), a client
@@ -185,4 +188,29 @@ retry exists there). **Unmeasured by design:** `kv_bytes` on the device engines 
   explicit decision with its own privacy rules.
 - The HIP router can return fewer than `used` distinct experts for a row, or the experts of a layer become cacheable
   one by one (a per-expert residency on HIP): the HIP counts stop being exact and need an observed mode, which reads the
-  routed ids back, opt-in.
+  routed ids back, opt-in. A measured HIP `last_hit_rate` also needs that mode.
+
+### Addendum (device `kv_bytes` and the device checkpoint kind)
+
+Decisions, with the reason for each:
+
+1. **Device `kv_bytes` is the used-cell quantity, the CPU engine's, not a capacity.** It is computed from the position and
+   the cache shapes (`Stack::kv_written`, `HybridEngine::kv_usage`, `dense_seq::kv_usage`), with no readback and no sync,
+   because a dense cache appends exactly one cell per layer per token. Alternatives: the reserved capacity
+   (`StackMemory.kv`, `history_bytes()`'s `Vec` capacity), rejected because it is a different quantity and would hide a
+   window's saving; a readback of the ring to count cells, rejected because it would add a sync per request. Invalidated
+   if a cache stops appending one cell per token, or if the HIP packed per-cell bytes stop matching the CPU store (the
+   HIP test checks them against the CPU engine's `kv_bytes` in five formats).
+2. **The device checkpoint kind follows the CPU's rule per saved session:** a schedule checkpoint or pin is `checkpoint`,
+   a prompt-end session is `prefix`. The device engines build only pins as schedule checkpoints; a reply-end session is
+   `prefix` (the CPU reuse path has no reply-end snapshot to compare with). Invalidated if the device builds the root,
+   periodic, tail or turn checkpoints: those must then be tagged `checkpoint`.
+3. **`place=host` on a device engine is the window history plus the CPU layers' cells,** emitted only when a window or a
+   CPU layer exists. The brief said "host where a residency window exists"; a CPU layer holds host KV in the same sense
+   the CPU engine counts it, so it is included. A device engine with every layer on the device and no window emits no
+   host series. The value is `None` (not zero) there, because nothing is held on the host, as on the other engines.
+4. **Limits.** The recurrent device engines (`qwen4exp`, `qwen35moe`) report neither place: their attention caches are not
+   counted yet. On HIP, a windowed ring is f32 whatever `--kv` is set, so its device bytes are f32 bytes. The wgpu device
+   value is absent after a device loss (the replay holds the state on the CPU). Every number here comes from the
+   synthetic fixtures (qwen3moe, qwen35moe, qwen4exp); no real-file run was made for these series.
+

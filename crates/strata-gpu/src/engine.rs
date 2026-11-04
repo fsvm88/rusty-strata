@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use strata_engine::arch::Arch;
-use strata_engine::attention::{KvCache, KvFormat, KvStore};
+use strata_engine::attention::{KvCache, KvFormat, KvStore, KvUsage};
 use strata_engine::mixtral::Mixtral;
 use strata_engine::model::{LayerState, ModelError, SeqState};
 use strata_engine::qwen2moe::Qwen2Moe;
@@ -891,6 +891,18 @@ pub(crate) enum DeviceStacks {
 }
 
 impl DeviceStacks {
+    /// The KV bytes after `pos` tokens over every stack: `(device, host, windowed)` (see `Stack::kv_written`).
+    fn kv_written(&self, pos: usize) -> (u64, u64, bool) {
+        let stacks: &[Stack] = match self {
+            Self::Single(s) => std::slice::from_ref(s.as_ref()),
+            Self::Staged(v) => v,
+        };
+        stacks
+            .iter()
+            .map(|s| s.kv_written(pos))
+            .fold((0, 0, false), |a, b| (a.0 + b.0, a.1 + b.1, a.2 || b.2))
+    }
+
     /// The single stack, when this device is not staged (the paths that assume one submission per token).
     fn single(&self) -> Option<&Stack> {
         match self {
@@ -1421,6 +1433,25 @@ impl<'a> HybridEngine<'a> {
         self.pos
     }
 
+    /// The KV bytes the sequence holds now, by place (S23-R018 `kv_bytes`). Arithmetic on the position and the cache
+    /// shapes: no readback. The device half is absent after a device loss (the replay holds the whole state on the CPU).
+    #[must_use]
+    pub fn kv_usage(&self) -> KvUsage {
+        let (device, windowed) = match &self.device {
+            Some(d) => {
+                let (dev, host, win) = d.kv_written(self.pos);
+                (Some((dev, host)), win)
+            }
+            None => (None, false),
+        };
+        let cpu = self.tail.as_ref().map(|t| t.state.kv_bytes() as u64);
+        let host_window = device.map_or(0, |(_, h)| h);
+        KvUsage {
+            device: device.map(|(d, _)| d),
+            host: (cpu.is_some() || windowed).then(|| cpu.unwrap_or(0) + host_window),
+        }
+    }
+
     /// The tokens of this sequence, in order (one per successful step; its length is [`HybridEngine::positions`]).
     /// [`HybridEngine::reset`] clears it and [`HybridEngine::truncate_to`] shortens it.
     #[must_use]
@@ -1481,8 +1512,16 @@ impl<'a> HybridEngine<'a> {
         if n > self.pos {
             return Err(EngineError::TruncateOutOfRange { n, pos: self.pos });
         }
-        if let Some(d) = self.device.as_mut().and_then(DeviceStacks::single_mut) {
-            d.truncate_to(n)?;
+        match self.device.as_mut() {
+            Some(DeviceStacks::Single(d)) => d.truncate_to(n)?,
+            // the staged engine (ADR 0018 option 1) has one stack per device layer, and each keeps its own position:
+            // every one rolls back, or the next sequence attends over the cells of the one before it
+            Some(DeviceStacks::Staged(stacks)) => {
+                for s in stacks.iter_mut() {
+                    s.truncate_to(n)?;
+                }
+            }
+            None => {}
         }
         if let Some(t) = &mut self.tail {
             t.truncate_to(n)?;
@@ -2069,6 +2108,31 @@ impl<'a> HybridEngine<'a> {
         })
     }
 
+    /// The routing counts per device layer since the engine was built (S08-R013): `[layer][expert]`, empty without an
+    /// expert cache (`expert_counts` is only kept for a staged engine with a residency).
+    #[must_use]
+    pub fn expert_counts(&self) -> Vec<Vec<u64>> {
+        self.expert_counts.clone()
+    }
+
+    /// Adds routing counts carried from an earlier build of the same model (the server's unload and reload keep one
+    /// learned tier). Ignored unless the shape matches this engine's counts.
+    pub fn seed_expert_counts(&mut self, counts: &[Vec<u64>]) {
+        let same = counts.len() == self.expert_counts.len()
+            && counts
+                .iter()
+                .zip(&self.expert_counts)
+                .all(|(a, b)| a.len() == b.len());
+        if !same {
+            return;
+        }
+        for (mine, carried) in self.expert_counts.iter_mut().zip(counts) {
+            for (m, c) in mine.iter_mut().zip(carried) {
+                *m += c;
+            }
+        }
+    }
+
     /// Saves the routing counts as a `strata_engine::expert_plan::Profile` file (`expert_profile_save`, S08-R013).
     ///
     /// # Errors
@@ -2103,7 +2167,15 @@ impl<'a> HybridEngine<'a> {
         tables: Vec<ExpertResidency>,
     ) -> Result<(), EngineError> {
         let history = std::mem::take(&mut self.history);
-        let stacks = build_staged_device(gpu, spec, self.kv_capacity, self.k, Some(tables), None)?;
+        // a failed build leaves the old device and its sequence in place: the history goes back with them
+        let stacks =
+            match build_staged_device(gpu, spec, self.kv_capacity, self.k, Some(tables), None) {
+                Ok(stacks) => stacks,
+                Err(e) => {
+                    self.history = history;
+                    return Err(e);
+                }
+            };
         self.device = Some(DeviceStacks::Staged(stacks));
         self.pos = 0;
         if let Some(t) = &mut self.tail {

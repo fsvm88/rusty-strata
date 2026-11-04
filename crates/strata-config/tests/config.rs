@@ -807,6 +807,52 @@ fn device_vram_reserve_is_a_whole_number_and_names_its_key() {
     }
 }
 
+// covers S08-R013
+/// The adaptive expert tier keys (S08-R013): whole numbers of at least 1 for the pass interval and the swaps, a path
+/// for the profile, each refusal naming its key; unset is off.
+#[test]
+fn expert_adaptation_keys_are_typed_and_name_their_key() {
+    let off = Config::from_toml("[device]\nkind = \"gpu\"\n").unwrap();
+    assert_eq!(
+        off.device.expert_adapt_every, None,
+        "unset: the tier is off"
+    );
+    assert_eq!(off.device.expert_adapt_max_swaps, None);
+    assert_eq!(off.device.expert_profile_save, None);
+    let c = Config::from_toml(
+        "[device]\nexpert_adapt_every = 256\nexpert_adapt_max_swaps = 4\nexpert_profile_save = \"learned.bin\"\n",
+    )
+    .unwrap();
+    assert_eq!(c.device.expert_adapt_every, Some(256));
+    assert_eq!(c.device.expert_adapt_max_swaps, Some(4));
+    assert_eq!(c.device.expert_profile_save.as_deref(), Some("learned.bin"));
+    for (key, text) in [
+        (
+            "device.expert_adapt_every",
+            "[device]\nexpert_adapt_every = 0\n",
+        ),
+        (
+            "device.expert_adapt_every",
+            "[device]\nexpert_adapt_every = 1.5\n",
+        ),
+        (
+            "device.expert_adapt_max_swaps",
+            "[device]\nexpert_adapt_max_swaps = 0\n",
+        ),
+        (
+            "device.expert_adapt_max_swaps",
+            "[device]\nexpert_adapt_max_swaps = \"8\"\n",
+        ),
+        (
+            "device.expert_profile_save",
+            "[device]\nexpert_profile_save = 3\n",
+        ),
+    ] {
+        let e = Config::from_toml(text).expect_err(text).to_string();
+        assert!(e.contains(key), "{text:?}: {e}");
+    }
+}
+
 // covers S19-R068
 #[test]
 fn device_keys_are_config_file_only_and_unknown_device_keys_are_refused() {
