@@ -1,0 +1,9 @@
+# cargo-nextest settings (scripts/ci.sh). nextest runs every test as its own process; the device tests (wgpu / HIP)
+# each open a device context, so they share one group. Measured on the synthetic suite: 8 threads peaked at 4.1 GB of VRAM
+# (65 s), 16 at 5.7 GB (59 s), 32 at 8.1 GB; the user's cap is 6 GB, so 8.
+[test-groups]
+device = { max-threads = 8 }
+
+[[profile.default.overrides]]
+filter = 'package(strata-gpu) | package(strata-hip) | binary(hip_expert_tier) | binary(hip_backed) | binary(device_select) | binary(gpu_expert_counts) | binary(gpu_backed) | binary(gpu_expert_tier)'
+test-group = 'device'

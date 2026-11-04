@@ -168,7 +168,9 @@ async fn metrics_carry_a_hardware_section_that_stays_fresh() {
     );
     write(d.path(), "proc/stat", "cpu  600 0 0 2900 0 0 0 0\n");
     let mut seen = None;
-    for _ in 0..100 {
+    // The refresh is 20 ms; the ceiling is generous (20 s) because a loaded machine (many test processes at once under
+    // nextest) can starve the reader thread for seconds. The loop leaves as soon as it sees the change.
+    for _ in 0..1000 {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let m = metrics(&a).await;
         if m["hardware"]["gpus"][0]["busy_percent"] == 88
