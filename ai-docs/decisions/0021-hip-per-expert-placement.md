@@ -2,7 +2,7 @@
 
 Status: **proposed (design draft); stage 1 built (the indirection with the identity placement, test
 switch only; synthetic evidence; see "Stage 1 built" below); stage 2 built (planner-driven per-expert placement from `device.expert_profile`, no swaps; synthetic evidence only; see "Stage 2 built" below). Stage 3 built (the swap pass, engine API only; synthetic evidence only; see "Stage 3 built" below). Stages 4-5 not started.** Refines the seventh addendum of
-ADR 0019 (which says there is no HIP swap) and ports S08-R011/R012/R013/R016 to the HIP backend. Evidence and the site
+ADR 0019 (which said, when written, that there is no HIP swap; stage 3 supersedes that) and ports S08-R011/R012/R013/R016 to the HIP backend. Evidence and the site
 inventory are in `ai-docs/research/hip-expert-placement-sites.md` (line references there). Numbers below are estimates
 unless marked measured.
 
@@ -615,6 +615,9 @@ Deviations from the plan, decided while building:
   pass" belongs to stage 5, where a shrink frees one.
 - **Refusal semantics.** The refusal is enforced by the guard, not by the model's own calls: Rust's `&mut self` already
   stops a pass from running inside a model call.
+- **No `ResidencyMap` on HIP.** The stage 3 text says "updates the host map/ResidencyMap". The HIP path keeps the residency
+  in `Account`'s mask and in each matrix's host map. `ResidencyMap` is `strata_engine::expert_plan`'s table, which the HIP
+  path does not use.
 - **A failed copy mid-pass is not recovered.** After the first copy the slots and the tables can disagree, and the
   model must then be reloaded. Stage 3 does not handle this.
 
@@ -655,7 +658,7 @@ Mutation checks (each applied once, its tests run, the file restored from git; t
 |---|---|
 | M1 the host-to-device copy skipped (`Mat::swap_into_slot`) | `one_pass_matches_a_fresh_load_plain` at the swapped-slot readback (`swap_bytes_ok`), which runs first. With that one check disabled, the logits catch it: Qwen3 Plain, step 4, 96 logits differ. |
 | M2 the table upload skipped (`swap_pass`) | The logits, on all five architectures, at step 4 (Plain): Qwen3, Qwen2, Mixtral, Qwen35 and Qwen4 each have 96 logits that differ. The sequence test also catches the device table not being the host map. Qwen4exp is caught on logits too. By elimination, the difference comes from a device-table read in its prefill, since its decode reads the host map (inferred, not traced). |
-| M3 the strict rule dropped (`<=` becomes `<`, so ties swap) | Engine: `plan_swaps_never_swaps_on_a_tie`, `plan_swaps_worked_example`, `plan_swaps_properties_hold_over_seeded_cases`. HIP: `flat_counts_make_no_swap_and_leave_the_table_alone` (Qwen3: "a tie makes no swap"). |
+| M3 the strict rule dropped (`<=` becomes `<`, so ties swap) | Engine: `plan_swaps_never_swaps_on_a_tie`, `plan_swaps_worked_example`, `plan_swaps_properties_hold_over_seeded_cases`. HIP: `flat_counts_make_no_swap_and_leave_the_table_alone` (Qwen3: "a tie makes no swap, but the pass made …"). The churn, on the balanced start with flat counts and a bound of 4, is eight swaps in two layers: `(0,4,0), (0,0,1), (0,1,0), (0,0,1)` and the same in layer 1. Experts 0 and 1 trade places back and forth within one call. |
 | M4 D9 settle skipped | `the_stats_after_a_pass_use_the_placement_of_each_request` (Qwen3: 57 hits against the expected 60). |
 | M5 the request guard disabled | `a_pass_inside_a_request_is_refused_and_changes_nothing` (the refused call returned `Ok`). |
 
@@ -666,6 +669,11 @@ Not done, and what is uncertain:
 - **Stage 5 (resize).** The poisoned-segment-freed test and the shrink's zero-allocation count belong there.
 - **wgpu is not migrated** to `plan_swaps` (Q5 says later).
 - **Counters-off branch of D9** is still unreachable and untested (carried over from stage 2).
+- **The bucketed prefill is not shown to read a swapped entry.** The Q4_K (Mixed) qwen3moe fixture is eligible for the
+  bucketed path, but no test asserts that the bucketed prefill ran after a pass. Under M2 the Mixed run failed at step 10
+  and the Plain run at step 4; which path read the stale entry was not traced.
+- **The `<4 GB` test limit is not measured.** The fixtures are KiB-sized, so the limit holds by construction, but no VRAM
+  reading was taken for these tests.
 - **A host-map-only mutant is untested.** qwen4exp's decode reads routed experts through the host map (`Mat::matvec`),
   and the mutants above break the device side (M2) or the copy (M1). A pass that updates the device table but leaves a
   host entry wrong is not a mutant I ran.

@@ -1059,7 +1059,8 @@ fn flat_counts_make_no_swap_and_leave_the_table_alone() {
         );
         assert!(
             a.passes[0].swaps.is_empty(),
-            "{arch:?}: a tie makes no swap"
+            "{arch:?}: a tie makes no swap, but the pass made {:?}",
+            a.passes[0].swaps
         );
         assert_eq!(
             a.mask_table, s.mask0,
