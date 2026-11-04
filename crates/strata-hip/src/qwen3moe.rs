@@ -400,11 +400,12 @@ impl Mat {
         let sel = |xd_stride: usize| {
             let s = RowSel::rows(ntok, self.cols, xd_stride, self.rows);
             match (experts, &self.table) {
-                (Some((ids, slot, stride)), Some(t)) => {
-                    s.with_expert_table(ids, slot, stride, &t.dev)
-                }
-                (Some((ids, slot, stride)), None) => {
-                    s.with_experts(ids, slot, stride, self.per_expert)
+                (Some((ids, slot, stride)), table) => {
+                    let s = s.with_experts(ids, slot, stride, self.per_expert);
+                    match table {
+                        Some(t) => s.with_table(&t.dev),
+                        None => s,
+                    }
                 }
                 (None, _) => s,
             }

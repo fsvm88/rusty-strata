@@ -652,7 +652,8 @@ fn the_table_kernels_read_each_expert_from_its_entry_for_every_exact_kind() {
             hip.matvec_rows(ty, &w_ref, 0, act, &y_ref, cols, rows, &sel_ref)
                 .expect("stride path");
             let sel_tab = RowSel::rows(ntok, cols, xd_stride, rows)
-                .with_expert_table(&ids_buf, 1, used, &table);
+                .with_experts(&ids_buf, 1, used, per_expert)
+                .with_table(&table);
             hip.matvec_rows(ty, &w_tab, 0, act, &y_tab, cols, rows, &sel_tab)
                 .expect("table path");
             let want = hip.download_f32(&y_ref, out).expect("download");

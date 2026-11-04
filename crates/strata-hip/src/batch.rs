@@ -70,19 +70,11 @@ impl RowSel {
         self
     }
 
-    /// As [`Self::with_experts`], but the expert's bytes are read through `table`: `table` holds one device address
-    /// (8 bytes) per expert, and expert `e` is at the address in entry `e` (ADR 0021 stage 1). The stride is unused.
+    /// Reads the experts through `table` (ADR 0021 stage 1) instead of the stride of [`Self::with_experts`]: `table`
+    /// holds one device address (8 bytes) per expert, and expert `e`'s bytes are at the address in entry `e`. The stride
+    /// stays set, so a launch that ignored the table would read the stride layout.
     #[must_use]
-    pub fn with_expert_table(
-        mut self,
-        ids: &Buffer,
-        slot: usize,
-        id_stride: usize,
-        table: &Buffer,
-    ) -> Self {
-        self.eids = ids.ptr.cast();
-        self.eslot = slot as i32;
-        self.eid_stride = id_stride as i32;
+    pub fn with_table(mut self, table: &Buffer) -> Self {
         self.eptrs = table.ptr.cast();
         self
     }
