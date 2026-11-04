@@ -1,15 +1,31 @@
 #!/bin/sh
 # Single CI entry point (global convention): fmt, clippy, tests, spec coverage.
+# Each step prints its wall time; the total is printed at the end.
 set -eu
 cd "$(dirname "$0")/.."
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-# the optional device path (S19-R068..R074); skips cleanly without an adapter or with STRATA_TEST_GPU=0
-cargo clippy -p strata-server -p strata-cli --all-targets --features gpu -- -D warnings
-cargo test -p strata-server -p strata-cli --features gpu
-# the native AMD path (S11-R013, ADR 0019); builds a stub without ROCm's hipcc and skips without a device
-cargo clippy -p strata-hip -p strata-server -p strata-cli --all-targets --features strata-server/hip,strata-cli/hip -- -D warnings
-cargo test -p strata-hip
-cargo test -p strata-server -p strata-cli --features hip
-cargo run -q -p xtask -- spec-coverage
+
+T0=$(date +%s)
+step() {
+    name=$1
+    shift
+    s=$(date +%s)
+    "$@"
+    echo "ci: ${name}: $(($(date +%s) - s))s"
+}
+
+step fmt cargo fmt --all -- --check
+step clippy-default cargo clippy --workspace --all-targets -- -D warnings
+step test-default cargo test --workspace
+
+# The optional device paths. Both features are exercised in ONE build and ONE test pass (they unify), instead of one
+# pass per feature: the optional wgpu path (S19-R068..R074; skips cleanly without an adapter or with STRATA_TEST_GPU=0)
+# and the native AMD path (S11-R013, ADR 0019; builds a stub without ROCm's hipcc and skips without a device).
+DEV="gpu,strata-server/hip,strata-cli/hip"
+step clippy-device cargo clippy -p strata-hip -p strata-server -p strata-cli --all-targets --features "$DEV" -- -D warnings
+# each feature must still build alone (features unify above, so a missing `cfg` or dependency would hide there)
+step check-gpu-alone cargo check -q -p strata-server -p strata-cli --features gpu
+step check-hip-alone cargo check -q -p strata-server -p strata-cli --features strata-server/hip,strata-cli/hip
+step test-device cargo test -p strata-hip -p strata-server -p strata-cli --features "$DEV"
+
+step spec-coverage cargo run -q -p xtask -- spec-coverage
+echo "ci: total: $(($(date +%s) - T0))s"

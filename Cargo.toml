@@ -16,3 +16,14 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
+
+# Line tables keep backtraces and panic locations; full debuginfo is the bulk of the link time and of target/ (348 GB).
+[profile.dev]
+debug = "line-tables-only"
+# The tests are the CI cost (the CPU reference engine and the synthetic-model fixtures run inside them). Rust has no
+# fast-math, so float results do not depend on the optimization level; overflow checks and debug assertions stay on.
+opt-level = 1
+
+[profile.dev.package."*"]
+# third-party crates (wgpu/naga shader compilation, serde, ...): built once and cached
+opt-level = 2
