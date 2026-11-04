@@ -36,7 +36,8 @@ __device__ __forceinline__ float fmul(float a, float b) { return __fmul_rn(a, b)
 // Token-batched launches (prefill chunks, and the decode step with device-chosen experts): `blockIdx.y` is the token
 // row. A row reads its activation at `row * stride` and writes its output at `row * y_stride`; with `eids` set, the
 // weight rows are expert `eids[row * eid_stride + eslot]` of a stack of experts `per_expert` bytes apart, so the
-// routing never leaves the device. `rows = 1` with no `eids` is the plain single-token launch.
+// routing never leaves the device. `rows = 1` with no `eids` is the plain single-token launch. With `eids` and `eptrs`
+// set (ADR 0021 stage 1), the expert's bytes are at `eptrs[eid]` instead: the device pointer table of the placement.
 struct RowSel {
     int rows;
     int x_stride;   // activation elements (f32 values, or Q8 quants) per row
@@ -46,7 +47,12 @@ struct RowSel {
     int eslot;
     int eid_stride;
     size_t per_expert;
+    const uint8_t* const* eptrs;  // per expert: its bytes (nullptr = the stride arithmetic above)
 };
+
+// The host (`RowSel::with_experts`, `with_expert_table`) and the device layouts must agree.
+static_assert(sizeof(RowSel) == 48, "RowSel layout (ADR 0021): mirrored in batch.rs");
+static_assert(__builtin_offsetof(RowSel, eptrs) == 40, "RowSel layout (ADR 0021): mirrored in batch.rs");
 
 // RoPE scaling (linear / YaRN), the constants of `rope_pair_cos_sin` computed on the host with the engine's own code:
 // `scaled == 0` is the plain rotation.
@@ -84,7 +90,15 @@ __device__ __forceinline__ void rope_cos_sin(const RopeCfg& rc, float te, int pa
 
 __device__ __forceinline__ const uint8_t* sel_weights(const void* w, const RowSel& s) {
     const uint8_t* p = reinterpret_cast<const uint8_t*>(w);
-    return s.eids == nullptr ? p : p + size_t(s.eids[size_t(blockIdx.y) * size_t(s.eid_stride) + size_t(s.eslot)]) * s.per_expert;
+    if (s.eids == nullptr) {
+        return p;
+    }
+    const int32_t eid = s.eids[size_t(blockIdx.y) * size_t(s.eid_stride) + size_t(s.eslot)];
+    // the table is uniform per launch (kernel argument), so this branch is uniform across the block
+    if (s.eptrs != nullptr) {
+        return s.eptrs[eid];
+    }
+    return p + size_t(eid) * s.per_expert;
 }
 
 __device__ __forceinline__ float f16_to_f32(uint16_t h) {
@@ -2294,10 +2308,10 @@ __global__ void k_bucket_build(const int32_t* ids, int np, int n_exp, int32_t* t
 // Q4_K / Q5_K over the expert tiles: block (row group, tile) decodes the tile's expert block once and dots it with each of
 // the tile's (up to four) pairs. Pair p reads activation row p / pair_div (Q8_K) and writes output row p. The per-pair
 // arithmetic is `k_matvec_q8k_tiled4`'s, so each output is the single-row result bit for bit.
-__global__ void k_bucket_q8k_tiled4(int ty, const uint8_t* w_base, size_t per_expert, const float* xd_all,
-                                    const int8_t* xq_all, float* y_all, int n_in, int n_out, int pair_div, int xd_stride,
-                                    int x_stride, int y_stride, const int32_t* tile_expert, const int32_t* tile_pairs,
-                                    const int32_t* ntiles) {
+__global__ void k_bucket_q8k_tiled4(int ty, const uint8_t* w_base, size_t per_expert, const uint8_t* const* eptrs,
+                                    const float* xd_all, const int8_t* xq_all, float* y_all, int n_in, int n_out,
+                                    int pair_div, int xd_stride, int x_stride, int y_stride,
+                                    const int32_t* tile_expert, const int32_t* tile_pairs, const int32_t* ntiles) {
     extern __shared__ float contrib[];  // [thread][pair][2]
     const int nb = n_in / 256;
     const int rows = blockDim.x / nb;
@@ -2312,7 +2326,7 @@ __global__ void k_bucket_q8k_tiled4(int ty, const uint8_t* w_base, size_t per_ex
     // the block's tiles: blockIdx.y, blockIdx.y + gridDim.y, ... (uniform across the block)
     for (int tile = blockIdx.y; tile < ntiles[0]; tile += gridDim.y) {
         __syncthreads();  // the previous tile's chain has read `contrib`
-        const uint8_t* w = w_base + size_t(tile_expert[tile]) * per_expert;
+        const uint8_t* w = eptrs != nullptr ? eptrs[tile_expert[tile]] : w_base + size_t(tile_expert[tile]) * per_expert;
         int pr[TILE_TOKENS];
         const int8_t* yb[TILE_TOKENS];
         const float* xdp[TILE_TOKENS];
@@ -2434,10 +2448,10 @@ __device__ __forceinline__ void q6_lane4(const uint8_t* b, const int8_t* const* 
     }
 }
 
-__global__ void k_bucket_q6k_lanes4(const uint8_t* w_base, size_t per_expert, const float* xd_all, const int8_t* xq_all,
-                                    float* y_all, int n_in, int n_out, int pair_div, int xd_stride, int x_stride,
-                                    int y_stride, const int32_t* tile_expert, const int32_t* tile_pairs,
-                                    const int32_t* ntiles) {
+__global__ void k_bucket_q6k_lanes4(const uint8_t* w_base, size_t per_expert, const uint8_t* const* eptrs,
+                                    const float* xd_all, const int8_t* xq_all, float* y_all, int n_in, int n_out,
+                                    int pair_div, int xd_stride, int x_stride, int y_stride,
+                                    const int32_t* tile_expert, const int32_t* tile_pairs, const int32_t* ntiles) {
     extern __shared__ float contrib[];  // [thread][pair]
     const int nb = n_in / 256;
     const int per_row = nb * 8;
@@ -2453,7 +2467,7 @@ __global__ void k_bucket_q6k_lanes4(const uint8_t* w_base, size_t per_expert, co
     // the block's tiles: blockIdx.y, blockIdx.y + gridDim.y, ... (uniform across the block)
     for (int tile = blockIdx.y; tile < ntiles[0]; tile += gridDim.y) {
         __syncthreads();  // the previous tile's chain has read `contrib`
-        const uint8_t* w = w_base + size_t(tile_expert[tile]) * per_expert;
+        const uint8_t* w = eptrs != nullptr ? eptrs[tile_expert[tile]] : w_base + size_t(tile_expert[tile]) * per_expert;
         int pr[TILE_TOKENS];
         const int8_t* y[TILE_TOKENS];
         for (int tt = 0; tt < TILE_TOKENS; ++tt) {
@@ -2997,9 +3011,9 @@ int strata_hip_bucket_build(const int32_t* ids, int np, int n_exp, int32_t* tile
     return int(hipGetLastError());
 }
 
-int strata_hip_bucket_matvec(int ty, const uint8_t* w_base, size_t per_expert, const float* xd, const int8_t* xq,
-                             float* y, int n_in, int n_out, int pair_div, int np, const int32_t* tile_expert,
-                             const int32_t* tile_pairs, const int32_t* ntiles, void* stream) {
+int strata_hip_bucket_matvec(int ty, const uint8_t* w_base, size_t per_expert, const uint8_t* const* eptrs,
+                             const float* xd, const int8_t* xq, float* y, int n_in, int n_out, int pair_div, int np,
+                             const int32_t* tile_expert, const int32_t* tile_pairs, const int32_t* ntiles, void* stream) {
     const int threads = 256;
     if (n_in < 256 || n_in % 256 != 0 || n_out < 1 || pair_div < 1 || np < 1) {
         return int(hipErrorInvalidValue);
@@ -3013,14 +3027,16 @@ int strata_hip_bucket_matvec(int ty, const uint8_t* w_base, size_t per_expert, c
         const int rows = threads / nb;
         const int groups = (n_out + rows - 1) / rows;
         k_bucket_q8k_tiled4<<<dim3(groups, grid_y), threads, size_t(threads) * TILE_TOKENS * 2 * sizeof(float), s>>>(
-            ty, w_base, per_expert, xd, xq, y, n_in, n_out, pair_div, nb, n_in, n_out, tile_expert, tile_pairs, ntiles);
+            ty, w_base, per_expert, eptrs, xd, xq, y, n_in, n_out, pair_div, nb, n_in, n_out, tile_expert, tile_pairs,
+            ntiles);
         return int(hipGetLastError());
     }
     if (ty == 14 && nb * 8 <= threads) {
         const int rows = threads / (nb * 8);
         const int groups = (n_out + rows - 1) / rows;
         k_bucket_q6k_lanes4<<<dim3(groups, grid_y), threads, size_t(threads) * TILE_TOKENS * sizeof(float), s>>>(
-            w_base, per_expert, xd, xq, y, n_in, n_out, pair_div, nb, n_in, n_out, tile_expert, tile_pairs, ntiles);
+            w_base, per_expert, eptrs, xd, xq, y, n_in, n_out, pair_div, nb, n_in, n_out, tile_expert, tile_pairs,
+            ntiles);
         return int(hipGetLastError());
     }
     return int(hipErrorInvalidValue);
@@ -3404,6 +3420,7 @@ RowSel plain_sel(int n_in, int n_out, int xd_stride) {
     s.eslot = 0;
     s.eid_stride = 0;
     s.per_expert = 0;
+    s.eptrs = nullptr;
     return s;
 }
 
@@ -3423,7 +3440,9 @@ int launch_q8k(int ty, const uint8_t* w, const float* xd, const int8_t* xq, floa
     }
     const int rows = threads / nb;
     const int groups = (n_out + rows - 1) / rows;
-    if ((ty == 12 || ty == 13) && sel.eids == nullptr && sel.rows >= 2) {
+    // the shared-weight path reads one weight block for every row: only for weights that no row picks (no `eids`, no
+    // table)
+    if ((ty == 12 || ty == 13) && sel.eids == nullptr && sel.eptrs == nullptr && sel.rows >= 2) {
         // every token reads the same weights: decode each block once per four tokens
         k_matvec_q8k_tiled4<<<dim3(groups, (sel.rows + TILE_TOKENS - 1) / TILE_TOKENS), threads,
                               size_t(threads) * TILE_TOKENS * 2 * sizeof(float),

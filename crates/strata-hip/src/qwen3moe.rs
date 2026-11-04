@@ -15,8 +15,8 @@ use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 use crate::batch::ExpertTiles;
 use crate::dense_seq::Kv;
 use crate::{
-    Buffer, ExpertCount, ExpertStats, Hip, HipError, RouteCounts, RowSel, RowsAct, f32_buffer,
-    f32_buffer_of,
+    Buffer, ExpertCount, ExpertStats, ExpertTableLayout, Hip, HipError, RouteCounts, RowSel,
+    RowsAct, f32_buffer, f32_buffer_of,
 };
 
 /// The error bridge from the CPU engine's loader.
@@ -58,6 +58,72 @@ pub(crate) struct Mat {
     per_expert: usize,
     /// The Q8_K activation scratch for a Q2_K matrix (`None` for the other kinds).
     q8k: Option<(Buffer, Buffer)>,
+    /// The expert pointer table of a routed matrix (ADR 0021 stage 1). Only the test switch builds one; `None` in
+    /// production, where the kernels compute `base + eid * per_expert`. Boxed: a table is absent in every production
+    /// matrix, and inline it would grow every `Mat` (and the `Mixer35` variants, which clippy then flags).
+    table: Option<Box<ExpertTable>>,
+}
+
+/// The device pointer table of one routed matrix (ADR 0021 D1): entry `e` is the address of expert `e`'s bytes, 8 bytes
+/// per expert. The kernels read it in place of the stride arithmetic, and the host path reads the same addresses.
+pub(crate) struct ExpertTable {
+    /// `n_expert` device addresses (`const uint8_t*`), indexed by expert id.
+    dev: Buffer,
+    /// The same addresses on the host, and whether each is pinned host memory (the host path's map).
+    host: Vec<(usize, bool)>,
+    /// Device copies the table points into (the mixed layout), kept alive with the table.
+    _copies: Vec<Buffer>,
+}
+
+impl ExpertTable {
+    /// The bytes of expert `e` as a non-owning view, for the host path (`Mat::matvec`).
+    fn view(
+        &self,
+        e: usize,
+        per_expert: usize,
+    ) -> Result<std::mem::ManuallyDrop<Buffer>, HipError> {
+        let &(addr, host) = self
+            .host
+            .get(e)
+            .ok_or_else(|| HipError::Invalid(format!("expert {e} outside its table")))?;
+        Ok(Buffer::borrowed(
+            addr as *mut std::ffi::c_void,
+            per_expert,
+            host,
+        ))
+    }
+}
+
+/// The slot of each expert under a test layout: expert `e`'s bytes are stored at `perm[e]`. `Permuted` is one cycle
+/// through a seeded order, so every expert moves (no fixed point, which would let a kernel that ignores the table pass).
+fn slot_order(layout: ExpertTableLayout, name: &str, experts: usize) -> Vec<usize> {
+    match layout {
+        ExpertTableLayout::Identity | ExpertTableLayout::Mixed(_) => (0..experts).collect(),
+        ExpertTableLayout::Permuted(seed) => {
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            for b in name.bytes() {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+            let mut state = seed ^ h;
+            let mut next = move || {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            };
+            let mut order: Vec<usize> = (0..experts).collect();
+            for i in (1..experts).rev() {
+                let j = (next() % (i as u64 + 1)) as usize;
+                order.swap(i, j);
+            }
+            let mut perm = vec![0; experts];
+            for i in 0..experts {
+                perm[order[i]] = order[(i + 1) % experts];
+            }
+            perm
+        }
+    }
 }
 
 impl Mat {
@@ -73,7 +139,7 @@ impl Mat {
         rows: usize,
         experts: usize,
     ) -> Result<Self, HipError> {
-        Self::load_in(hip, set, name, cols, rows, experts, false)
+        Self::load_in(hip, set, name, cols, rows, experts, false, None)
     }
 
     /// A routed-expert tensor: in video memory while the expert budget lasts (see [`Hip::set_expert_vram_budget`]), else
@@ -88,11 +154,18 @@ impl Mat {
     ) -> Result<Self, HipError> {
         let bytes = set.tensor_data(name).map_or(0, |d| d.len() as u64);
         let host = !hip.claim_expert_bytes(bytes);
-        Self::load_in(hip, set, name, cols, rows, experts, host)
+        // only a routed tensor (more than one expert) can carry a table; the shared expert is always `load`ed
+        let layout = if experts > 1 {
+            hip.expert_table_layout()
+        } else {
+            None
+        };
+        Self::load_in(hip, set, name, cols, rows, experts, host, layout)
     }
 
     /// As [`Self::load`]; with `host` the weights stay in pinned host memory that the kernels read over the bus (expert
-    /// offload).
+    /// offload). With a `layout` (the test switch) the routed experts are published with a pointer table.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_in(
         hip: &Hip,
         set: &GgufSet,
@@ -101,6 +174,7 @@ impl Mat {
         rows: usize,
         experts: usize,
         host: bool,
+        layout: Option<ExpertTableLayout>,
     ) -> Result<Self, HipError> {
         let info = set
             .tensor_info(name)
@@ -141,10 +215,20 @@ impl Mat {
                 data.len()
             )));
         }
-        let buf = if host {
-            hip.buffer_host(data)?
-        } else {
-            hip.buffer(data)?
+        let (buf, table) = match layout {
+            None => {
+                let buf = if host {
+                    hip.buffer_host(data)?
+                } else {
+                    hip.buffer(data)?
+                };
+                (buf, None)
+            }
+            Some(layout) => {
+                let (buf, table) =
+                    Self::publish_table(hip, name, data, host, experts, per_expert, layout)?;
+                (buf, Some(table))
+            }
         };
         let q8k = if matches!(
             kind,
@@ -174,7 +258,73 @@ impl Mat {
             rows,
             per_expert,
             q8k,
+            table,
         })
+    }
+
+    /// Stores the experts in the layout's slots and publishes the pointer table (ADR 0021 stage 1, test only). The
+    /// tensor's own buffer holds expert `e` at `perm[e]`; the table entry of `e` is its bytes' address, which for
+    /// `Mixed` may be a device copy instead. Returns the tensor's buffer and the table.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_table(
+        hip: &Hip,
+        name: &str,
+        data: &[u8],
+        host: bool,
+        experts: usize,
+        per_expert: usize,
+        layout: ExpertTableLayout,
+    ) -> Result<(Buffer, Box<ExpertTable>), HipError> {
+        let perm = slot_order(layout, name, experts);
+        let mut stored = vec![0u8; data.len()];
+        for (e, &slot) in perm.iter().enumerate() {
+            stored[slot * per_expert..(slot + 1) * per_expert]
+                .copy_from_slice(&data[e * per_expert..(e + 1) * per_expert]);
+        }
+        let buf = if host {
+            hip.buffer_host(&stored)?
+        } else {
+            hip.buffer(&stored)?
+        };
+        // Mixed: the even (or, by seed, odd) experts also get a device copy, packed in expert order
+        let copied = |e: usize| matches!(layout, ExpertTableLayout::Mixed(seed) if (e as u64 ^ seed) & 1 == 0);
+        let n_copy = (0..experts).filter(|&e| copied(e)).count();
+        let vram = if n_copy > 0 {
+            Some(hip.alloc(n_copy * per_expert)?)
+        } else {
+            None
+        };
+        let mut host_map = Vec::with_capacity(experts);
+        let mut next = 0usize;
+        for e in 0..experts {
+            match (copied(e), &vram) {
+                (true, Some(v)) => {
+                    hip.upload_at(
+                        v,
+                        next * per_expert,
+                        &data[e * per_expert..(e + 1) * per_expert],
+                    )?;
+                    host_map.push((v.ptr as usize + next * per_expert, false));
+                    next += 1;
+                }
+                _ => host_map.push((buf.ptr as usize + perm[e] * per_expert, buf.host)),
+            }
+        }
+        let dev_bytes: Vec<u8> = host_map
+            .iter()
+            .flat_map(|&(addr, _)| (addr as u64).to_le_bytes())
+            .collect();
+        let dev = hip.buffer(&dev_bytes)?;
+        hip.note_expert_table();
+        let copies = vram.into_iter().collect();
+        Ok((
+            buf,
+            Box::new(ExpertTable {
+                dev,
+                host: host_map,
+                _copies: copies,
+            }),
+        ))
     }
 
     /// Whether this matrix has an exact (CPU-order) kernel, which the token-batched launches need.
@@ -217,6 +367,7 @@ impl Mat {
             pair_div,
             np,
             tiles,
+            self.table.as_ref().map(|t| &t.dev),
         )
     }
 
@@ -240,11 +391,22 @@ impl Mat {
                 "{ntok} token rows outside 1..={CHUNK_ROWS}"
             )));
         }
+        if experts.is_none() && self.table.is_some() {
+            // a tabled matrix is routed: without the ids the rows would read the tensor's slots, not the experts
+            return Err(HipError::Invalid(
+                "a routed matrix with an expert table needs its expert ids".into(),
+            ));
+        }
         let sel = |xd_stride: usize| {
             let s = RowSel::rows(ntok, self.cols, xd_stride, self.rows);
-            match experts {
-                Some((ids, slot, stride)) => s.with_experts(ids, slot, stride, self.per_expert),
-                None => s,
+            match (experts, &self.table) {
+                (Some((ids, slot, stride)), Some(t)) => {
+                    s.with_expert_table(ids, slot, stride, &t.dev)
+                }
+                (Some((ids, slot, stride)), None) => {
+                    s.with_experts(ids, slot, stride, self.per_expert)
+                }
+                (None, _) => s,
             }
         };
         match self.kind {
@@ -304,18 +466,29 @@ impl Mat {
         y: &Buffer,
     ) -> Result<(), HipError> {
         let e = expert.unwrap_or(0);
-        let offset = e
-            .checked_mul(self.per_expert)
-            .ok_or_else(|| HipError::Invalid("expert offset overflow".into()))?;
+        // the bytes of expert `e`: the stride into the tensor's buffer, or the table's entry (ADR 0021 stage 1)
+        let view;
+        let (w, offset): (&Buffer, usize) = match &self.table {
+            None => {
+                let offset = e
+                    .checked_mul(self.per_expert)
+                    .ok_or_else(|| HipError::Invalid("expert offset overflow".into()))?;
+                (&self.buf, offset)
+            }
+            Some(t) => {
+                view = t.view(e, self.per_expert)?;
+                (&*view, 0)
+            }
+        };
         match self.kind {
-            GgmlType::F32 => hip.matvec_f32_at(&self.buf, offset, x, y, self.cols, self.rows),
-            GgmlType::F16 => hip.matvec_f16_at(&self.buf, offset, x, y, self.cols, self.rows),
-            GgmlType::Bf16 => hip.matvec_bf16_at(&self.buf, offset, x, y, self.cols, self.rows),
+            GgmlType::F32 => hip.matvec_f32_at(w, offset, x, y, self.cols, self.rows),
+            GgmlType::F16 => hip.matvec_f16_at(w, offset, x, y, self.cols, self.rows),
+            GgmlType::Bf16 => hip.matvec_bf16_at(w, offset, x, y, self.cols, self.rows),
             GgmlType::Q8_0 => {
                 let (d, qs) = q8.ok_or_else(|| {
                     HipError::Invalid("a Q8_0 matvec needs the quantised activation".into())
                 })?;
-                hip.matvec_q8_0_at(&self.buf, offset, d, qs, y, self.cols, self.rows)
+                hip.matvec_q8_0_at(w, offset, d, qs, y, self.cols, self.rows)
             }
             GgmlType::Iq4Nl | GgmlType::Q2_0 => {
                 let (d, qs) = q8.ok_or_else(|| {
@@ -326,7 +499,7 @@ impl Mat {
                 let sel = RowSel::rows(1, self.cols, self.cols / 32, self.rows);
                 hip.matvec_rows(
                     self.kind,
-                    &self.buf,
+                    w,
                     offset,
                     RowsAct::Q8_0(d, qs),
                     y,
@@ -350,7 +523,7 @@ impl Mat {
                     HipError::Invalid("K-quant matvec without Q8_K scratch".into())
                 })?;
                 hip.quantize_q8_k(x, d, qs, self.cols)?;
-                hip.matvec_q8k_at(self.kind, &self.buf, offset, d, qs, y, self.cols, self.rows)
+                hip.matvec_q8k_at(self.kind, w, offset, d, qs, y, self.cols, self.rows)
             }
         }
     }
