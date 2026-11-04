@@ -486,3 +486,63 @@ fn a_staged_engine_counts_every_device_layer() {
         "the fixture's layers share one expert shape"
     );
 }
+
+// covers S19-R101
+/// The server starts a sequence that shares no prefix with the live one by `truncate_to(0)`. On a staged engine that
+/// rolled back only the single-stack engine: each layer's stack kept its position, so the new sequence attended over the
+/// old one. Now every stack rolls back, and the logits of the new sequence are the fresh engine's, bit for bit.
+#[test]
+fn a_staged_engine_starts_a_new_sequence_after_truncate_to_zero() {
+    let Some(gpu) = gpu_or_skip("a_staged_engine_starts_a_new_sequence_after_truncate_to_zero")
+    else {
+        return;
+    };
+    let cfg = Cfg {
+        family: Family::Qwen3Moe,
+        n_layer: 4,
+        ..Cfg::base(Family::Qwen3Moe, 0x3C_00C4)
+    };
+    let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf");
+    let opts = || EngineOptions {
+        budget: u64::MAX,
+        kv_capacity: 16,
+    };
+    let expert_bytes = HybridEngine::load(&gpu, &set, opts(), Split::Layers(3))
+        .expect("probe")
+        .last_layer_expert_bytes();
+    let load = || {
+        HybridEngine::load_with_expert_cache(&gpu, &set, opts(), Split::Layers(3), expert_bytes)
+            .expect("staged expert cache")
+    };
+    let first: Vec<u32> = (0..6).map(|i| (i * 5 + 1) as u32).collect();
+    let second: Vec<u32> = (0..6).map(|i| (i * 7 + 30) as u32).collect();
+
+    let mut fresh = load();
+    let mut want = Vec::new();
+    for &t in &second {
+        want = fresh.step_logits(&gpu, t).expect("fresh step").1;
+    }
+
+    let mut reused = load();
+    for &t in &first {
+        let _ = reused.step_logits(&gpu, t).expect("first sequence");
+    }
+    reused
+        .truncate_to(0)
+        .expect("roll back to the empty sequence");
+    assert_eq!(reused.positions(), 0, "the sequence is empty");
+    let mut got = Vec::new();
+    for &t in &second {
+        got = reused.step_logits(&gpu, t).expect("second sequence").1;
+    }
+    assert_eq!(got.len(), want.len());
+    let same = got
+        .iter()
+        .zip(&want)
+        .all(|(a, b)| a.to_bits() == b.to_bits());
+    assert!(
+        same,
+        "the second sequence after a rollback to zero must equal a fresh engine's logits bit for bit (rel err {:.3e})",
+        rel_err(&got, &want)
+    );
+}

@@ -1481,8 +1481,16 @@ impl<'a> HybridEngine<'a> {
         if n > self.pos {
             return Err(EngineError::TruncateOutOfRange { n, pos: self.pos });
         }
-        if let Some(d) = self.device.as_mut().and_then(DeviceStacks::single_mut) {
-            d.truncate_to(n)?;
+        match self.device.as_mut() {
+            Some(DeviceStacks::Single(d)) => d.truncate_to(n)?,
+            // the staged engine (ADR 0018 option 1) has one stack per device layer, and each keeps its own position:
+            // every one rolls back, or the next sequence attends over the cells of the one before it
+            Some(DeviceStacks::Staged(stacks)) => {
+                for s in stacks.iter_mut() {
+                    s.truncate_to(n)?;
+                }
+            }
+            None => {}
         }
         if let Some(t) = &mut self.tail {
             t.truncate_to(n)?;
