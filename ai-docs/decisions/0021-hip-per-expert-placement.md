@@ -1,0 +1,231 @@
+# ADR 0021: HIP per-expert placement, device-side expert table, and swaps
+
+Status: **proposed (design draft, nothing built)**. Refines the seventh addendum of ADR 0019 (which
+says there is no HIP swap) and ports S08-R011/R012/R013/R016 to the HIP backend. Evidence and the site inventory are in
+`ai-docs/research/hip-expert-placement-sites.md` (line references there; verified in source, not run). Numbers below are
+estimates unless marked measured.
+
+## Context
+
+- The HIP expert offload places each fused `ffn_{gate,up,down}_exps` tensor whole, in VRAM or pinned host memory, in
+  load order (`qwen3moe.rs:81-90` via `Hip::claim_expert_bytes`, `lib.rs:416`). The expert kernels index one buffer
+  by expert id: `base + eid * per_expert` in one helper, `sel_weights` (`kernels.hip:85-88`), plus the two bucketed
+  kernels (`kernels.hip:2315`, `:2456`) and the host offset in `Mat::matvec` (`qwen3moe.rs:307`).
+- So there is no per-expert location, no slot, and no way to move one expert. `POST /v1/vram` on HIP is a full
+  unload and reload (`hip.rs:977-1030`).
+- The wgpu engine already has per-expert residency (ADR 0018) with a planner (`strata_engine::expert_plan::plan`),
+  a `(layer, expert) -> slot` table, and a swap rule (`strata-gpu/src/engine.rs:2060-2100`). Its swap rebuilds the
+  staged device and replays the sequence, because its non-resident experts are served by a CPU fallback.
+- HIP has an advantage: non-resident experts are read by the GPU over the bus (zero copy), so a miss needs no CPU
+  fallback and no replay. The sequence state (KV, slot files, prefix pins) does not depend on placement.
+- Decode for `qwen3moe`, `qwen2moe`, `mixtral` and `qwen35moe` is `step_rows(&[token])` with device-routed ids
+  (`qwen3moe.rs:852-857`, `moe.rs:665-670`, `model35.rs:659-664`), so the default decode runs the `RowSel` path. For
+  `qwen4exp` the MoE is `moe4` with host ids on every token (`model4.rs:1334`, `:1407`, `:1423`), so its routed
+  matvecs are host-indexed.
+
+## Decision
+
+**D1. Indirection: a per-(layer, matrix) device pointer table.** Each routed matrix (gate, up, down) of a layer gets
+a device array `ptrs[n_expert]` of `const uint8_t*`, 8 bytes per expert. An entry is the address of that expert's
+bytes: a slot in the device pool, or the expert's pinned home row. The host keeps the placement as `ResidencyMap`
+(`expert_plan.rs:363`) and converts it to pointers when it publishes the table.
+- `sel_weights` reads `eptrs[eid]` instead of computing `base + eid * per_expert`. The bucketed kernels read
+  `ptrs[tile_expert[tile]]` instead of `w_base + tile_expert[tile] * per_expert`.
+- The host path (`Mat::matvec(Some(e))`) resolves `(buffer, offset)` from its own map. Its kernels do not change.
+- Rejected: slot index plus two bases (device slot slab and host region, one `int32` per expert). It needs a single
+  contiguous slab per matrix, so resizing copies, and it adds a branch to every load. It is also tied to a fixed
+  host layout that the pointer table does not need.
+- Cost: a block-uniform address (`eid` depends only on `blockIdx.y`), so the load may compile to a scalar load. This is
+  **inferred, not checked** (no `--save-temps` or resource-usage output was taken).
+
+**D2. The table is only used in per-expert mode, and the default path is unchanged.** When the kernels are given
+`eptrs == nullptr`, they keep today's arithmetic (`base + eid * per_expert`). A default decode (no expert cache) does
+not set the table, so its code path is the same, apart from one uniform branch in `sel_weights`. The branch's cost is
+**unmeasured** (see Cost).
+
+**D3. When per-expert mode is on.** Today's per-tensor placement stays for an offload with no profile. Per-expert mode
+is on when a profile is given or when adaptation is on (`device.expert_adapt_every`, D6). Without a profile, per-expert
+mode ranks experts in layer-major order (Q2). **No profile is read at load today, on either backend:**
+`Profile::from_bytes` (`expert_plan.rs:75`) exists but no server code calls it, and the wgpu last-layer residency uses a
+uniform profile (`strata-gpu/src/engine.rs:340-350`). The load-time input is therefore a new key, `device.expert_profile`
+(stage 2). The save side exists (`device.expert_profile_save`, `config/src/lib.rs:341`).
+
+**D4. Host homes: every expert of a device layer has a pinned home row (all-pinned, the recommended default).** Pinned
+host memory is `hipHostMallocMapped` (`kernels.hip:2803-2806`), the same memory today's offload uses. In all-pinned
+mode the host copy is read-only: a swap is one host-to-device copy, and a shrink is a table edit plus a free.
+- Cost: pinned RAM equals the bytes of all routed experts of the device layers, resident ones included. About 15.6 GiB
+  for a Qwen3-30B-shaped Q4_K file (estimate, appendix section 6). Today's offload pins only the non-resident part.
+- Alternative (option B, Q1): pin only the non-resident experts, and on a swap copy the cold expert back into the freed
+  host row (one device-to-host copy). Pinned RAM then equals today's. The cost is a device-to-host copy per swap and
+  more bookkeeping.
+- The Swift pack (about 60 GB of routed experts against 62 GB of RAM) cannot be placed per expert under either option.
+  Per-expert mode is refused when the homes do not fit host RAM (`expert_plan::Placement::fits_host`).
+
+**D5. Pools and budget.** Each (layer, matrix) has one device pool of `S_l` slots. The slot stride is
+`round_up(per_expert, 256)`, so every slot base is 256-byte aligned (kernels already address experts at byte offsets, so
+this only adds alignment). The planner's per-layer size is the sum of the three padded strides, and `plan()` already
+takes a per-layer size (`expert_plan.rs:271`). Padding costs at most 3 x 255 bytes per slot (about 0.03% of a 2.53 MiB
+expert). The budget counts the padded bytes actually allocated.
+- A resize rebuilds the pools: allocate the new pool, copy the kept slots device-to-device, upload the new table, sync,
+  free the old pool. The peak VRAM is old plus new, so a resize is refused with a typed error when the peak does not fit
+  free VRAM, and the placement stays as it was (S08-R015).
+
+**D6. Swap rule: a pure function in `expert_plan`.** `plan_swaps(counts, resident, max_swaps) -> Vec<(layer, hot,
+cold)>` follows the wgpu rule (`engine.rs:2060-2100`): per layer, at most `max_swaps` times, take the hottest
+non-resident expert and the coldest resident one, and swap only if the hot count is strictly greater. It is a pure
+function and unit-tested. Sharing it with wgpu is a follow-up (it changes `strata-gpu`, not this ADR).
+- Execution: the hot expert's three matrices are copied from its home into the cold expert's slot (the slot is reused,
+  so no free slot is needed). The table entries are then set: hot to slot, cold to home. In option B the cold expert
+  is first copied back to the freed home row.
+
+**D7. Synchronisation: one stream, and the boundary is the request.** Copies, table uploads and kernel launches all
+run on the engine's single stream, so a launch can never read a half-updated table (S08-R012 holds by construction).
+A pass runs at a request's start, after `hip.sync()`. A pool is freed only after a sync. No reader exists outside the
+stream. Unlike wgpu, there is no rebuild or replay: the sequence state is untouched.
+
+**D8. Numerics do not depend on placement.** The kernels read the same bytes from a different address, and the
+accumulation order follows the `used` slot loop (`moe.rs:1177`, `qwen3moe.rs:1469`), not where an expert lives. So
+placement cannot change the output. The bucketed and rows paths are already bit-equal (ADR 0019 second pass;
+`the_expert_bucketed_chunks_are_the_token_by_token_rows`), so the bucket gate can change with placement without changing
+output. The gate (`qwen3moe.rs:1449`, `self.offloaded > 0`, cached at load) is recomputed whenever the placement changes.
+
+**D9. Metrics.** The routed-expert hit and miss counts (`ExpertStats`, `lib.rs:2050`ff) and `expert_slots()`
+(`qwen3moe.rs:791`) are derived from whole-tensor placement, so they are wrong once one layer is mixed. In per-expert
+mode they are derived from the device counters, which are exact per request: hits = sum over experts of
+`counts[layer][e]` times `resident(layer, e)`, using the placement at that request (constant within a request). If the
+counters are off, nothing is reported, and `expert_counts_derived` is set to false for the mode.
+
+**D10. Resize in place (per-expert mode only).** `POST /v1/vram` rebuilds the pools (D5) and keeps the sequence. The
+budget formula (`hip.rs:977-1000`) is unchanged. The non-per-expert mode keeps today's unload and reload.
+
+## Staged plan
+
+Each stage can be tested on its own, and the default behaviour is unchanged until stage 2 is switched on.
+
+**Stage 0 (this ADR).** Docs only.
+
+**Stage 1. The indirection, placement unchanged.**
+- Changes: `RowSel` gains `eptrs` (`kernels.hip:40-49`, mirrored in `batch.rs:21-30`); `sel_weights`; the bucketed
+  kernels; the tiled guard in `launch_q8k` (`kernels.hip:3426`) must test `eptrs == nullptr` as well as `eids`; the
+  host map in `Mat`. A test-only switch sets the table. Production never sets it.
+- Tests (`crates/strata-hip/tests/expert_table_hip.rs`, new): (a) for each exact kind, the table result equals the
+  formula result bit for bit, on a **permuted** pool (experts copied in a shuffled order, the table pointing at the
+  shuffle), for one row, several rows and the bucketed path (n >= 2); (b) the whole model on the synthetic files for
+  `qwen3moe`, `qwen2moe`, `mixtral`, `qwen35moe` and `qwen4exp`, with permuted pools, against the CPU engine.
+  The identity table cannot prove the indirection, because a kernel that ignores the table still passes it.
+- Mutation checks: a kernel that ignores `eptrs` (must fail (a) and (b)); an entry off by one expert; a bucketed
+  kernel that uses the wrong layer's table; a shared expert wrongly routed through the table; the tiled guard removed
+  (routed rows then take the shared-weight path). A struct-layout mismatch fails the `static_assert`s on both sides
+  (`offsetof` and `sizeof` for `RowSel`).
+- Also recorded (not claimed): the resource usage of the changed kernels before and after (`hipcc
+  -Rpass-analysis=kernel-resource-usage`).
+- Default: unchanged, because the table is never set.
+
+**Stage 2. Planner-driven placement, no swaps.**
+- Changes: a new load-time key `device.expert_profile` (read with `Profile::from_bytes`, mismatched dimensions refused).
+  The loader computes `slot_bytes(layer)` (padded, D5), calls `plan()` with the profile's ranking (or the layer-major
+  default, Q2), builds pools for the resident experts, pins homes for all (D4), and builds the table.
+  Derived counters per D9, and the bucket gate per D8. Per-expert mode is refused when the homes do not fit host RAM.
+- Tests (synthetic): placement invariance. For seeded random resident sets (all resident, none resident, random masks,
+  profile-driven), logits are bit-equal to the CPU engine and to each other. Planner determinism and monotonicity (unit).
+  The table entries equal the plan's resident prefix (a test that compares them). Padded bytes allocated equal the
+  planner's `resident_bytes` (a free-memory delta on the card, with a stated tolerance).
+- Mutation checks: the ranking reversed (table and plan must disagree and the test must fail); a home row missing for a
+  non-resident expert (must fail on logits); the stride unpadded (alignment assertion).
+- Real file (6 GB cap, Qwen3-30B Q4_K_M, the only file with a measured baseline): **first, learn a profile** with the
+  existing counters (`device.expert_profile_save` with `device.expert_cache_mib`, ADR 0019 seventh addendum). Then
+  compare, at the same budget: today's per-tensor placement, per-expert with the default ranking, per-expert with the
+  learned profile. Report decode ms per token (`bench_hip.rs`, repeated, as ADR 0019's tables do), the measured hit rate,
+  and whether the argmax matches the CPU engine.
+
+**Stage 3. The swap pass (engine API, not the server).**
+- Changes: `plan_swaps` (D6); a model method that runs one pass between requests (D7); the copy, the table upload and
+  the sync order as in D6 and D7.
+- Tests (synthetic): `plan_swaps` unit tests (strict `>`, the bound, ties give no swap, all resident, none resident).
+  After a pass, the table equals a fresh load with the same placement, and the logits are bit-equal to that fresh load.
+  A swapped slot's bytes equal its home's bytes (read back and compared). A poisoned pool (test-only fill) freed after
+  the pass leaves the output unchanged. A pass inside a request is refused with a typed error.
+- Mutation checks: skip the host-to-device copy (a stale slot; must fail on logits); skip the table upload (must fail);
+  drop the strict `>` (a tie-swap test shows churn in the swap count).
+- Real file: pass cost in milliseconds and bytes, measured. No claim until measured.
+
+**Stage 4. Server wiring.** Remove the HIP refusals for `device.expert_adapt_every` and
+`device.expert_adapt_max_swaps` (`device.rs:330`). Run the pass at request start, as `gpu.rs:546` does. Use the D9
+metrics.
+- Tests: extend `crates/strata-server/tests/hip_expert_tier.rs` (the pass waits for the next request; the text equals
+  the CPU engine's; the profile is saved; the refusals). Mutation-check each new test once.
+
+**Stage 5. In-place resize (D10).**
+- Tests (synthetic): a conversation with a resize between turns keeps the sequence, so the next logits equal an
+  uninterrupted run. Grow and shrink give the fresh-load logits. A resize that does not fit free VRAM is refused with
+  the placement unchanged. A layer switching between the rows path and the bucketed path after a resize gives equal
+  output.
+- Real file: resize timing against unload and reload, measured.
+
+**What is verified where.**
+- Synthetic files (`tests/*hip*.rs`, `hip_expert_tier.rs`): kernel and table correctness, the permuted layout, the
+  planner integration, the swap and resize logic, the refusals, and the mutations. They do not cover VRAM limits, timing,
+  the real quant mixes (Q4_K_M sets some layers' `ffn_down` to Q6_K), or real hit rates.
+- Real file under the 6 GB cap (Qwen3-30B Q4_K_M): the profile, the timings, the hit rates and the memory. Swift is out
+  of scope for per-expert placement (D4); Qwen3.6 and Mixtral are optional checks.
+
+## Cost (not measured)
+
+- Default decode (no expert cache): the `eptrs == nullptr` branch is taken uniformly per block, and nothing else changes.
+  Measured: no. A claim needs the `measure_the_tier_cost_on_the_synthetic_file` pattern (`strata-server/tests/hip_expert_tier.rs:386`)
+  and a repeated `bench_hip.rs` run, both before stage 1 merges. The acceptance threshold is Q8.
+- Offloaded decode: the table adds one load per routed block. The larger effect is the bus traffic of the misses, which
+  depends on the hit rate the profile reaches. Not measured.
+- Swap pass: bytes per pass at most `max_swaps` times the layers times the slot bytes. For a uniform Q4_K 2.53 MiB
+  expert and the default 8 swaps per layer over 48 layers that is about 0.95 GiB, which at an unmeasured bus rate may cost
+  tens of milliseconds, paid at the start of a request. Not measured.
+- Memory: pinned RAM as in D4. VRAM is the pools (D5) plus the table: 8 bytes per entry, 48 x 128 x 3 entries, about
+  0.14 MiB (estimate for a Qwen3-30B shape).
+
+## Risks, and what would invalidate the design
+
+1. **Pinned RAM (D4).** All-pinned needs the routed bytes of the device layers in pinned RAM. Invalidated if the target
+   machine cannot hold that. Then option B (Q1) is the fallback.
+2. **Unified addressing.** The table stores host addresses that the device reads. The engine already assumes this
+   (`buffer_host` returns the pointer the kernels use, `kernels.hip:2803`), so the precondition is not new. Invalidated
+   if a platform does not map pinned memory at the same address; then offload already fails.
+3. **Stale pointers.** A pool freed before the stream drains is a use-after-free. Mitigated by D7 (sync before free) and
+   the poison test. Invalidated by any second stream or a host reader.
+4. **Hit-rate bias and churn.** Counts include verify rows and rejected drafts (ADR 0019 seventh addendum), and a
+   profile from one prompt can mislead (ADR 0018). Non-stationary routing causes swaps that cost bytes without helping.
+   The strict rule and the bound limit the cost, not the accuracy.
+5. **Allocator at the 6 GB cap.** Per-(layer, matrix) pools and a resize's peak (D5). Measured with the free-memory
+   delta; a resize that does not fit is refused.
+6. **Kernel cost.** The extra load per routed block and the register effect are unmeasured. Invalidated if the
+   offloaded path cannot repay it through hit rate.
+7. **Mixed-placement metrics (D9).** Until D9 is in, the derived counters are wrong for a mixed layer. Stage 2 is not
+   done until D9 is.
+8. **Missed read sites.** The inventory is complete for the expert strides (one stride, `qwen3moe.rs:137`, consumed at
+   the listed sites). Invalidated by any new routed read found later: re-grep `per_expert` and `_exps` at each stage.
+
+## Open questions for the user
+
+- **Q1. Host RAM policy.** All-pinned (D4, recommended: the host never writes, a shrink is a table edit) or option B
+  (pinned RAM equals today's, a device-to-host copy per swap)?
+- **Q2. No-profile default.** Layer-major per-expert ranking (closest to today's load order, decided per expert), or
+  keep today's per-tensor placement unless a profile is given?
+- **Q3. Keys.** `device.expert_adapt_every` switches on per-expert mode (it needs `device.expert_cache_mib`). Is the
+  default of 8 swaps per layer (`device.expert_adapt_max_swaps`) acceptable before it is measured?
+- **Q4. In-place resize.** Per-expert mode resizes without unload and reload (D10). That changes behaviour: the
+  sequence and the prefix cache survive `POST /v1/vram`. Acceptable?
+- **Q5. Shared rule.** Move `plan_swaps` into `expert_plan` now (shared with wgpu, D6), and migrate the wgpu engine later?
+- **Q6. Real run.** Stage 2 needs a learned profile from Qwen3-30B Q4_K_M under the 6 GB cap, which is GPU time. OK to
+  run it?
+- **Q7. Acceptance threshold.** What counts as "no cost" on the default path before stage 1 merges (for example at most
+  1% on `bench_hip.rs` at the same settings)?
+- **Q8. Staging.** Stages 1 and 2 touch the kernels of four families. Should stage 1 go first alone, and be merged only
+  after its mutation checks and the default-path measurement?
+
+## Alternatives considered
+
+- Slot index plus two bases (rejected, D1).
+- A per-expert `cudaMalloc` for every slot (no pools): simpler resize, but about 3 allocations per slot (up to 18k for
+  Qwen3-30B fully resident), and the allocator cost is unmeasured. Pools (D5) were chosen to keep the allocation count low.
+- A device-side swap kernel instead of host-driven copies: unneeded, since the swap is copies and a table upload between
+  requests.
+- Keeping the rebuild-and-replay of wgpu: not needed on HIP, because the sequence does not depend on placement.

@@ -881,3 +881,8 @@ Status values: todo / in progress / done / blocked (needs a user decision).
 - Measured (synthetic 2-layer): decode 0.47 -> 0.48 ms/token with the tier on; one-token request 0.47 -> 0.52 ms.
 - Tests: route_counts_hip (2), hip_expert_tier (7 + 1 ignored timing), device_select (+2, hip); hip_backed 16/16; strata-hip all green. Ten mutations caught; the unload fold survived (documented).
 - Premise correction: qwen4exp's per-token step downloads router ids per layer (moe4); the batched path does not.
+
+## HIP per-expert placement design (branch worktree-agent-a2498a6b9dd298559; design only, no Rust changed)
+- Added: ADR 0021 (proposed; device pointer table per layer and matrix, all-pinned host homes as the default pending Q1, pool stride padded to 256 B, request-boundary swap, staged plan 0-5) and ai-docs/research/hip-expert-placement-sites.md (every routed read site, file:line, verified in source; not run). README index row added.
+- Open for the user: Q1 host RAM policy, Q2 no-profile default, Q3 keys, Q4 in-place resize, Q5 shared plan_swaps, Q6 real profile run, Q7 cost threshold, Q8 stage order.
+- No profile is read at load on either backend today; stage 2 adds `device.expert_profile`.

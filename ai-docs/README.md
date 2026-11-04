@@ -77,6 +77,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S22) w
 - [0014](decisions/0014-residency-layer-split-with-cpu-fallback.md) Residency with a CPU fallback by layer split (K device layers, the rest and the head on the CPU), not expert streaming; accepted, G3c built as a test-only harness (steps 1 to 3: split, loss replay, free-VRAM retry; no timing)
 - [0017](decisions/0017-embedded-web-app-assets.md) Embedded web app assets: unmodified upstream HTML/CSS/JS/SVG/fonts compiled into the binary (accepted; ADR 0002 is not broken by third-party assets; alternatives: own Rust/WASM page, serve from disk)
 - [0020](decisions/0020-logging-and-metrics.md) logging and metrics: one `tracing` facade and subscriber in `strata-server`, `[log]` (text or JSON, daily file, no retention), spans and level policy, `StepStats` from the engines (the CPU reference stays untimed inside), the hand-rendered `/metrics`, the `[metrics] file` per-request records (implemented, S23)
+- [0021](decisions/0021-hip-per-expert-placement.md) HIP per-expert placement (proposed, nothing built): a device pointer table per (layer, matrix) so the expert kernels read one address per expert from VRAM or pinned host memory, a planner-driven resident set, and a request-boundary swap pass; the staged plan with its tests and the open questions (Q1 host RAM policy first).
 
 ## Research (`research/`)
 
