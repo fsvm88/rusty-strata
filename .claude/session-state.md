@@ -1,5 +1,11 @@
 # Session state (crash-resume journal)
 
+## ADR 0021 stage 2 (worktree agent-a8b8f1d5eb197a972, branch worktree-agent-a8b8f1d5eb197a972)
+- Built: per-expert HIP placement from `device.expert_profile` (planner `strata-hip/src/expert_place.rs`, pinned homes, segments, the stage 1 table, D9 counters, refusals), the config and server plumbing. Commits from `17c12be` on (see `git log`); the ADR 0021 "Stage 2 built" section has the evidence.
+- Gates run: `cargo fmt --all -- --check`, `clippy --workspace --all-targets -D warnings` (default and `gpu,strata-server/hip,strata-cli/hip`), stub `cargo check` (`ROCM_PATH=/nonexistent`). Device tests run serially: `expert_place_hip` (9 pass, 1 hand-run), stage 1 and the counter, qwen3moe, moe, rows and server tier suites. `scripts/ci.sh` NOT run (the user runs it).
+- Mutants M1 (reversed ranking, caught by the table-versus-plan check), M2 (non-resident homes zeroed, caught by logits), M3 (unpadded stride, caught by the alignment check on the unaligned fixture): each applied, failed, restored.
+- Open: real-file run (Q6, no profile learned yet); stages 3-5 (swap pass, server adaptive keys, in-place resize); S08-R015 replan on a failed segment allocation (typed error, untested); the counters-off branch of D9 is unreachable and untested.
+
 ## worktree agent-ac681ad6f3ac2b78c (tokenizer O7-O9, S16-R007, S17 pass 4)
 - Commits on this branch: S16-R007 data variants (fd043e0), S02-O8/O9 decisions (11d1614), S17-R002 pass 4 ungated arm (eab0b09), then the O9 port (split.rs, stdsort.rs, overlap goldens, std_sort golden, BPE now uses the shared llama.cpp split) (see `git log`).
 - O9 was NOT resolved by the first note (the overlap argument was wrong); the oracle showed the sort order is observable and the port matches it on 168 overlap checks and 173 std::sort cases.

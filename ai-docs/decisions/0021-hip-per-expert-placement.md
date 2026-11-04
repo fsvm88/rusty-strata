@@ -1,7 +1,7 @@
 # ADR 0021: HIP per-expert placement, device-side expert table, and swaps
 
 Status: **proposed (design draft); stage 1 built (the indirection with the identity placement, test
-switch only; synthetic evidence; see "Stage 1 built" below). Stages 2-5 not started.** Refines the seventh addendum of
+switch only; synthetic evidence; see "Stage 1 built" below); stage 2 built (planner-driven per-expert placement from `device.expert_profile`, no swaps; synthetic evidence only; see "Stage 2 built" below). Stages 3-5 not started.** Refines the seventh addendum of
 ADR 0019 (which says there is no HIP swap) and ports S08-R011/R012/R013/R016 to the HIP backend. Evidence and the site
 inventory are in `ai-docs/research/hip-expert-placement-sites.md` (line references there). Numbers below are estimates
 unless marked measured.
@@ -281,6 +281,103 @@ Not done (stage 1 is open on these): no resource-usage comparison of the changed
 measurement of the offloaded decode with a table; no real-file run; the bucketed path is covered only in qwen3moe (the
 only family with a bucketed kernel); the `qwen4exp` decode through `moe4` is covered by the partial split only when the
 device layers take the per-token path (the test asserts the tables and the output, not which host route ran).
+
+## Stage 2 built (synthetic evidence only)
+
+What is in the tree (commits `17c12be` planner and loaders, `5d07eb1` config and server, `38187a1` and the test commits
+after it):
+- **Config.** `device.expert_profile` (a path; unset keeps the per-tensor placement). The server reads and parses the file
+  at HIP engine open (a refusal names the path and the reader's message), refuses it without `device.expert_cache_mib`,
+  and refuses it on the wgpu engine by name. The loader checks the profile's dimensions against the model (typed
+  `Invalid`, no panic).
+- **Planner (`crates/strata-hip/src/expert_place.rs`).** `build` takes the profile's ranking restricted to the device
+  layers and calls `expert_plan::plan` with the padded slot bytes (the sum of the three matrices' strides, D5). Each
+  device layer's resident experts take slots in rank order, the same in gate, up and down. Segments: `K_l = max(1,
+  floor(segment / slot))` slots per segment, `ceil(S_l / K_l)` segments, the last one shorter. The stride is the
+  per-expert bytes rounded up to 256 (D5). `DEFAULT_SEGMENT_BYTES` = 512 MiB (Q9); `MIN_SEGMENT_BYTES` = 64 MiB is
+  defined but not enforced (only the synthetic override goes below it).
+- **Loader (`Mat::load_planned` in `qwen3moe.rs`; `Mat::load_routed` dispatches).** The whole fused tensor is one pinned
+  home (all-pinned, D4; the host copy is never written). Resident experts are uploaded into one device allocation per
+  segment and matrix. The table is the stage 1 `ExpertTable`: the device array of addresses, the host map, and the
+  segments, which the `Mat` owns (`Buffer` drops them). A slot address that is not 256-aligned is a typed error at load.
+  The four loaders (qwen3moe, `moe` for qwen2moe and mixtral, qwen35moe, qwen4exp) call `plan_model` before their layer
+  loop. With no profile it returns `None` and each call takes `Mat::load_expert` as before; the only other default-path
+  change is that the Q8_K scratch allocation moved into a helper (`q8k_scratch`) with the same code.
+- **Refusals (typed `HipError::Invalid`).** The stage 1 test switch with a profile; no expert budget (the message names
+  `device.expert_cache_mib`); the homes do not fit host memory (`MemTotal`, or a test override); a profile of other
+  dimensions. The budget is never claimed per tensor in this mode (`claim_expert_bytes` is not called).
+- **Bucket gate (D8).** The non-resident stored bytes are added to `offloaded` at load, so `offloaded > 0 && eligible`
+  follows the placement.
+- **Metrics (D9).** `expert_place::Account` drains the device counters once and feeds two host accumulators: the route
+  counts (the profile fold reads them, and they keep their meaning across requests) and the stats (cleared on each read).
+  Hits are the counts of resident experts, misses the rest, and `read_bytes` the misses times the stored bytes of one
+  expert's three matrices. Per-tensor `ExpertCount` is off in this mode. `expert_slots` is the resident count. The server
+  sets `expert_counts_derived` to false in this mode, so the hit rate is measured and published. A profile turns the
+  route counters on (`Hip::set_expert_profile`).
+
+Verified (synthetic fixtures, RX 9070 XT; each binary run once with `--test-threads=1`, one device test at a time):
+- `crates/strata-hip/tests/expert_place_hip.rs` (new), 10 tests: 9 pass, 1 hand-run (ignored by default).
+  - `placement_does_not_change_the_logits_on_any_architecture`: five architectures, Plain (F32) and Mixed (K-quant)
+    weights, six placements each (all resident; none resident; three seeded random profile and budget pairs; a skewed
+    profile at a third of the bytes). Every step's logits are bit-equal to the default per-tensor path. Each published
+    resident set equals the test's own `expert_plan::plan` on its own inputs; every non-resident entry is its home; the
+    resident slots are aligned and a stride apart within a segment; the segments hold exactly the residents. On the qwen3moe
+    Q4_K file the bucket gate is seen both off (all resident) and on (none resident).
+  - `the_placed_logits_equal_the_cpu_engine_on_the_q8_0_file`: bit-equal to the CPU engine, on a width-96 Q8_0 qwen3moe
+    file (34-byte blocks, so the stored bytes per expert are not 256-aligned), under three placements.
+  - `the_unaligned_experts_are_padded_in_their_slots` (the same file, the premise asserted), and
+    `a_partial_split_places_only_the_device_layers` (last layer on the CPU; bit-equal to the default partial split).
+  - `the_hits_and_misses_follow_the_placement_on_a_mixed_layer`: the stats equal the route counts times the placement,
+    exactly (hits, misses, read bytes); each routed use is counted once (six tokens, two experts, two layers); both
+    readers are drained afterwards; the order in which the two readers are called does not change the stats.
+  - Refusals: wrong dimensions (layers, then experts), no budget, homes that do not fit host memory, the test switch with a
+    profile (`a_profile_of_the_wrong_dimensions_is_refused_at_load`, `a_per_expert_placement_is_refused_without_a_budget_or_when_the_homes_do_not_fit`).
+  - `the_default_path_builds_no_placement` (five architectures: nothing published, no table uploaded) and
+    `with_no_resident_expert_every_entry_is_a_home`.
+  - Hand-run `the_segments_take_the_planned_bytes_of_free_memory` (`--ignored`): two qwen3moe loads that differ only in the
+    resident set. The free-memory delta is 6,291,456 bytes, equal to the planner's padded bytes, within a 1 MiB tolerance.
+    The first attempt used Q4_K experts (0.84 MiB planned) and read a delta of 0, below the driver's reporting granularity;
+    that is why the fixture is F32.
+- Pure unit tests in `expert_place` (8, no device): the stride padding, the segment arithmetic, the prefix and padding,
+  the off-device layers, determinism and monotonicity in the budget (over `build`, which calls `expert_plan::plan`), the
+  wrong dimensions, and the homes refusal.
+- Server (`strata-server`): `hip_expert_tier::a_profile_places_the_experts_and_the_text_is_the_same` (the text equals the
+  resident engine's; the hit rate is measured, not derived; misses occur); `device_select`:
+  `the_wgpu_engine_refuses_the_expert_profile_key_by_name` and `the_hip_engine_refuses_an_expert_profile_without_a_budget_or_a_bad_file`.
+  Config (`strata-config`): `expert_profile_is_a_path_text_unset_by_default`; the full config suite passes.
+- Regressions, run serially on the card: `expert_table_hip` (stage 1: 6 pass, 1 ignored), `expert_counts_hip`,
+  `route_counts_hip`, `qwen3moe_hip`, `moe_hip`, `rows_hip`, and the server's `hip_expert_tier` (8 pass, 1 timing test ignored)
+  and `device_select`.
+- Gates: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings`; the same with
+  `--features gpu,strata-server/hip,strata-cli/hip`; and the stub build (`ROCM_PATH=/nonexistent`, a separate target dir)
+  `cargo check --workspace --all-targets --features gpu,strata-server/hip,strata-cli/hip`, which has no warnings.
+
+Mutation checks (each applied once, its test run, then restored with `git checkout`; the tree was clean after each):
+
+| Mutant | Caught by |
+|---|---|
+| M1 the planner's ranking reversed (`expert_place::build`) | `placement_does_not_change…`, at the resident-set comparison (the table and the plan disagree). The logits do not change (D8). `the_hits_and_misses…` still passes: it compares the counts with the placement the loader published, so it cannot see a wrong plan. |
+| M2 every non-resident home row zeroed (`load_planned`) | `placement_does_not_change…` on the logits: Qwen3 Plain, none resident, step 0 has 96 logits that differ. |
+| M3 the stride left unpadded (`padded_stride` is the identity) | `the_unaligned_experts_are_padded_in_their_slots`, at load: "expert 0 is at …, not 256-byte aligned". Equivalent on the aligned fixtures (every other test passes under it), because the stride is observable only when the per-expert bytes are not a multiple of 256. |
+
+Not done, and what is uncertain:
+- **No real-file run (Q6).** No profile has been learned on Qwen3-30B Q4_K_M, and there is no decode timing, no
+  hit-rate measurement, and no comparison of placements. The synthetic tests say nothing about VRAM pressure.
+- **Stages 3 to 5 not started:** the swap pass, the server's adaptive keys, and the in-place resize. `POST /v1/vram` still
+  unloads and reloads, and each load re-plans at the new budget.
+- **S08-R015 (a failed segment allocation).** At load a failed allocation is a typed error, and the earlier allocations of
+  that load are freed by `Drop`; there is no replan to half the slots. Not tested.
+- **The device table is checked through its host map,** the addresses that were uploaded. There is no device readback.
+- **The counters-off branch of D9** (`Account::take_stats` returns `None`) is not reachable in production, because a
+  profile turns the counters on. It is untested.
+- **The host RAM refusal uses `MemTotal`,** not `MemAvailable`, and its test uses an override.
+- **The alignment mutant is observable only for per-expert bytes that are not a multiple of 256.** Only the width-96 Q8_0
+  qwen3moe fixture has that shape. The other architectures' fixtures are all multiples of 256.
+- **The CPU engine comparison is bit-equal on qwen3moe Q8_0 only.** The other four architectures are compared with their
+  default device path (bit-exact) and not with the CPU engine here.
+- **`MIN_SEGMENT_BYTES` is not enforced,** because no config key sets the segment size.
+- **The planner's `fits_host` is conservative:** it charges the padded slot bytes of the device layers' homes, so up to
+  3 x 255 bytes per expert more than the homes hold.
 
 ## Cost (not measured)
 
