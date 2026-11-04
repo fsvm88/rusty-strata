@@ -1204,14 +1204,27 @@ __global__ void k_split_qgate(const float* qfull_all, float* q_all, float* gate_
     }
 }
 
-// Decode attention: block h computes head h's scores (thread 0) then one output dimension per thread; the cell order
-// and dot order are the CPU's.
+// Decode and token-batched attention: block (h, row) computes head h's scores, the softmax, then one output dimension
+// per thread. Every float operation keeps the CPU's order, so the output bits do not depend on the thread count:
+//  - score p is the same serial head-dim dot as before, on whichever thread owns cell p (cells are independent);
+//  - the softmax exponentials are computed in parallel (per 8-cell group and per tail cell); the sum is the CPU's
+//    sequential f64 sum, the group sums in cell order and then the tail in cell order, on thread 0;
+//  - each V output dimension is the same serial cell sum, in cell order, on its own thread.
+// The maximum is the one tree reduction: fmaxf returns the same value in any order, and a zero maximum can differ only in
+// sign, which changes no exponential (exp(+-0) = 1 either way), so no output bit changes.
+#define K_ATTN_GROUPS 512  // group sums kept in shared memory; beyond this thread 0 recomputes them from the scores
+
+__device__ __forceinline__ float softmax_group8(const float* v) {
+    return fadd(fadd(fadd(v[0], v[4]), fadd(v[2], v[6])), fadd(fadd(v[1], v[5]), fadd(v[3], v[7])));
+}
+
 __global__ void k_attention(const float* q_all, const float* kc, const float* vc, const float* gate, const int* cells,
                             int n_pos0, int n_head, int nkv, int hd, float* scores, float* out_all, int score_stride,
                             const float* kh, const float* vh, int ring, int win_start, int kmode, int vmode,
                             const float* kscale, const float* vscale) {
     const int h = blockIdx.x;
     const int t = threadIdx.x;
+    const int nt = blockDim.x;
     const int group = n_head / nkv;
     const int kvh = h / group;
     // token row `blockIdx.y` of a chunk attends to one more cell than the row before it
@@ -1219,31 +1232,84 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
     const float* q = q_all + size_t(blockIdx.y) * size_t(n_head) * size_t(hd);
     float* out = out_all + size_t(blockIdx.y) * size_t(n_head) * size_t(hd);
     float* sc = scores + (size_t(blockIdx.y) * size_t(n_head) + size_t(h)) * size_t(score_stride);
-    if (t == 0) {
-        const float scale = 1.0f / sqrtf(float(hd));
-        for (int p = 0; p < n_pos; ++p) {
-            const int cell = cells == nullptr ? p : cells[p];
-            // a windowed cache: the newest cells are in the ring, the older ones in the host mirror
-            float kf[256];
-            const float* krow;
-            if (kmode >= 10) {
-                // a packed cache: dequantise the head row as the CPU's `KvStore::read` does, then the usual dot
-                for (int i = 0; i < hd; ++i) {
-                    kf[i] = kv_get(reinterpret_cast<const unsigned char*>(kc), kscale, size_t(cell) * size_t(nkv) + size_t(kvh), i, hd,
-                                   kmode - 10);
-                }
-                krow = kf;
-            } else
-            krow =
-                ring == 0 ? kc + (size_t(cell) * size_t(nkv) + size_t(kvh)) * size_t(hd)
-                          : (cell >= win_start ? kc + (size_t(cell % ring) * size_t(nkv) + size_t(kvh)) * size_t(hd)
-                                               : kh + (size_t(cell) * size_t(nkv) + size_t(kvh)) * size_t(hd));
-            sc[p] = fmul(dot_f32_order(q + size_t(h) * size_t(hd), krow, hd), scale);
-        }
-        softmax_device(sc, n_pos);
+    __shared__ float red[256];
+    __shared__ float gsum[K_ATTN_GROUPS];
+    __shared__ float inv_sum;
+    const float scale = 1.0f / sqrtf(float(hd));
+
+    // 1. scores, one cell per thread
+    for (int p = t; p < n_pos; p += nt) {
+        const int cell = cells == nullptr ? p : cells[p];
+        // a windowed cache: the newest cells are in the ring, the older ones in the host mirror
+        float kf[256];
+        const float* krow;
+        if (kmode >= 10) {
+            // a packed cache: dequantise the head row as the CPU's `KvStore::read` does, then the usual dot
+            for (int i = 0; i < hd; ++i) {
+                kf[i] = kv_get(reinterpret_cast<const unsigned char*>(kc), kscale, size_t(cell) * size_t(nkv) + size_t(kvh), i, hd,
+                               kmode - 10);
+            }
+            krow = kf;
+        } else
+        krow =
+            ring == 0 ? kc + (size_t(cell) * size_t(nkv) + size_t(kvh)) * size_t(hd)
+                      : (cell >= win_start ? kc + (size_t(cell % ring) * size_t(nkv) + size_t(kvh)) * size_t(hd)
+                                           : kh + (size_t(cell) * size_t(nkv) + size_t(kvh)) * size_t(hd));
+        sc[p] = fmul(dot_f32_order(q + size_t(h) * size_t(hd), krow, hd), scale);
     }
     __syncthreads();
-    for (int d = t; d < hd; d += blockDim.x) {
+
+    // 2. maximum: a tree of fmaxf (order-free, see above)
+    float m = -INFINITY;
+    for (int p = t; p < n_pos; p += nt) {
+        m = fmaxf(m, sc[p]);
+    }
+    red[t] = m;
+    __syncthreads();
+    for (int s = nt / 2; s > 0; s /= 2) {
+        if (t < s) {
+            red[t] = fmaxf(red[t], red[t + s]);
+        }
+        __syncthreads();
+    }
+    const float mx = red[0];
+
+    // 3. exponentials: each full 8-cell group on one thread (the CPU's expf_ggml), then the tail cells (libm expf)
+    const int ng = n_pos / 8;
+    for (int k = t; k < ng; k += nt) {
+        float* x = sc + 8 * k;
+        for (int j = 0; j < 8; ++j) {
+            x[j] = expf_ggml(fadd(x[j], -mx));
+        }
+        if (k < K_ATTN_GROUPS) {
+            gsum[k] = softmax_group8(x);
+        }
+    }
+    for (int i = 8 * ng + t; i < n_pos; i += nt) {
+        sc[i] = expf_libm(fadd(sc[i], -mx));
+    }
+    __syncthreads();
+
+    // 4. the CPU's sum: group sums in cell order, then the tail in cell order, in f64; the reciprocal as f32
+    if (t == 0) {
+        double sum = 0.0;
+        for (int k = 0; k < ng; ++k) {
+            const float g = k < K_ATTN_GROUPS ? gsum[k] : softmax_group8(sc + 8 * k);
+            sum += double(g);
+        }
+        for (int i = 8 * ng; i < n_pos; ++i) {
+            sum += double(sc[i]);
+        }
+        inv_sum = float(1.0 / sum);
+    }
+    __syncthreads();
+    for (int k = t; k < n_pos; k += nt) {
+        sc[k] = fmul(sc[k], inv_sum);
+    }
+    __syncthreads();
+
+    // 5. V: one output dimension per thread, the serial cell sum in cell order
+    for (int d = t; d < hd; d += nt) {
         const float* col = vc + size_t(kvh) * size_t(hd) + size_t(d);
         float value = vmode >= 10
                           ? dot_f32_order_fn(
