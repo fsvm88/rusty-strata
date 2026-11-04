@@ -84,8 +84,8 @@ loses that contribution until slice 3 merges it, which is exactly what the third
   so an empty run never overwrites a learned profile. The counts carry over an unload and a reload
   (`HybridEngine::expert_counts` and `seed_expert_counts`): without the carry an idle unload would overwrite a learned
   profile with the counts of the last load alone.
-- Refused at load: the keys without `device.expert_cache_mib`. The HIP engine refuses them too (its expert offload has no
-  swap path and no counters).
+- Refused at load: the keys without `device.expert_cache_mib`. The HIP engine refuses the adaptive keys (no swap path) and
+  takes the profile keys with the budget (slice 5e; its counters are device-side, the wgpu tier's are host-side).
 - Found while wiring, and fixed in the same slice: a staged engine's `truncate_to` rolled back only the single-stack engine.
   A second request with no shared prefix returned other tokens than the CPU engine even with every expert resident (the
   per-layer stacks kept their positions). `a_staged_engine_starts_a_new_sequence_after_truncate_to_zero` fails without the
@@ -95,7 +95,36 @@ loses that contribution until slice 3 merges it, which is exactly what the third
   after the swaps equals the CPU engine's; the profile on unload and on drop; the carry across a reload; the refusal.
   Mutation checks: each test failed once with its mutation, and the source was restored.
 - **Not measured or built:** any real file; the cost of a pass (a rebuild and a replay of the whole sequence); VRAM
-  effect; the swaps a real workload makes; upstream's periodic `expert_profile_save_every`; the HIP path.
+  effect; the swaps a real workload makes; the HIP path (the swap: see slice 5e; the profile: built there).
+
+## Slice 5e: the HIP profile, and why HIP has no swap
+
+- **No swap on HIP.** The HIP expert offload (ADR 0019) places each layer's fused expert tensor
+  (`ffn_{gate,up,down}_exps`) in video memory or in pinned host memory, one tensor at a time in load order
+  (`Mat::load_expert` → `Hip::claim_expert_bytes`). Its kernels index one buffer by expert id, and there is no per-expert
+  slot map. `/v1/vram` on HIP is an unload and a reload with a new byte budget, not a rebuild-and-replay. Each row routes
+  exactly `used` experts in every device layer, so every layer is equally hot and a whole-tensor move has no signal to act
+  on; only per-expert residency would. So `device.expert_adapt_every` is refused on HIP, not faked.
+- **What a real HIP swap would need** (designed, not built): every fused tensor split into video-memory slots plus a host
+  remainder; a per-layer slot map buffer; every expert kernel reading that map (the per-token matvec, the `RowSel` rows
+  path, the bucketed path, and the quantised variants); a move between the two memories between requests. That is new
+  device-memory management and kernel work across four model families, so it is the next task if the user wants it.
+- **What is built:** exact device-side counts of the routed experts (one counting kernel after each router call, only
+  while the tier counts; counters zeroed and read once per request end, on unload and on drop; host `u64` totals that
+  carry across unloads, reloads and resizes), and the profile from those counts (`Profile::from_counts`, `write_atomic`),
+  saved on unload, drop and at the periodic due point, after the request, never inside a token. Refused without
+  `device.expert_cache_mib`: without a budget every expert of the device layers is on the card, so there is no
+  placement the profile would inform.
+- **Why the counters are not read per token:** a per-token readback would sync the stream once per token; the device
+  counters cost one launch per device layer per token and one download per request end. Measured on the synthetic file
+  (ADR 0019 addendum): about 0.01 ms per token on a 2-layer model, which is launch overhead, not a readback.
+- **Evidence:** synthetic only. `route_counts_hip.rs` (the kernel against a host histogram of the router's ids),
+  `hip_expert_tier.rs` (seven tests; the counts equal the placement-derived uses; the profile on unload, carried across a
+  reload, saved on drop; periodic while loaded; not-due waits; resize keeps counts and text; the open-time refusals), and
+  `device_select.rs` (the HIP refusals by name). Mutation checks: ten (one in strata-hip, the kernel's layer offset;
+  nine in the server), each caught and restored; one survived (the unload-time fold: the request-end fold has already
+  read the counts, so it only matters after a failed end-of-request read, a case no test forces).
+- **Not measured:** any real file; the readback at a real layer count; what a real workload ranks.
 
 ## Slice 5d: the periodic profile save
 
@@ -109,7 +138,8 @@ loses that contribution until slice 3 merges it, which is exactly what the third
   exclusively), fsync, rename over the target. Before this slice the unload and drop save used `fs::write`, which a kill
   could leave torn. Both paths are on the same write now.
 - Refused at load: the key, zero included, without `device.expert_profile_save` (there is no file to write; the message
-  says so), and the key without `device.expert_cache_mib`. HIP refuses the key with the other tier keys; its swap path is the next task.
+  says so), and the key without `device.expert_cache_mib`. HIP refused the key with the other tier keys in this slice; slice 5e
+  (below) takes the profile keys on HIP.
 - **Evidence:** synthetic only. `gpu_expert_tier.rs` (four tests): the file appears after the interval with no unload and
   ranks the counts the earlier request left; an existing file is replaced whole with no temp file beside it; off when
   unset and at zero (the unload save still writes); the refusal without a path. `expert_plan.rs` (two unit tests): the

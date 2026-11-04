@@ -1,6 +1,6 @@
 # S08: Expert placement, caching and offload
 
-Status: **implemented (device cache); adaptive tier wired into the server (opt-in) / reviewed**. **8/8** requirement ids have tests. The pure
+Status: **implemented (device cache); adaptive tier wired into the server (opt-in, wgpu); HIP profile counts (no HIP swap: see R013) / reviewed**. **8/8** requirement ids have tests. The pure
 planner side was built earlier: the profile format (R001), the planner and its residency table (R011/R012), the CPU
 expert path (R014/R015) and the typed failure modes (R015). ADR 0018 built the device side end to end: the
 residency table (slice 1), partial uploads over the slot map with the per-token skip report (slice 2), the host fallback
@@ -41,8 +41,8 @@ Routing trace (`--dump-routing`): repeated records `i32 layer, i32 k, k × i32 e
 `device.expert_adapt_every` device tokens have been stepped since the last pass; a pass never runs inside a request. It swaps at
 most `device.expert_adapt_max_swaps` experts per device layer (default 8, not measured). `device.expert_profile_save` writes
 the learned profile when the model unloads and when the engine is dropped; the counts carry over an unload and a reload. Off
-by default; needs `device.expert_cache_mib` (refused at load otherwise); the HIP engine refuses the keys (its expert offload
-has no swap path). Tests: `crates/strata-server/tests/gpu_expert_tier.rs` (synthetic qwen3moe, one expert resident per device
+by default; needs `device.expert_cache_mib` (refused at load otherwise); on HIP the adaptive keys are refused and the profile
+keys are taken (see the HIP paragraph at the end of R013). Tests: `crates/strata-server/tests/gpu_expert_tier.rs` (synthetic qwen3moe, one expert resident per device
 layer): off gives the CPU engine's text and no swap; the pass waits for the next request and the text after the swaps still
 equals the CPU engine's; the profile is saved on unload only, and the counts carry a reload; a drop saves; the refusal. Each
 test was mutation-checked once. Not measured: any real file, the cost of a pass (it rebuilds the staged device and replays
@@ -52,12 +52,13 @@ only on unload and drop). At a request's start, with the adaptation pass and nev
 the interval has passed since the last save or since the engine opened. Every save, periodic or on unload or drop, goes
 through `expert_plan::write_atomic` (a temporary file in the same directory, fsync, rename), so a kill during a save
 keeps the previous profile and never leaves a torn one. Refused at load when the key is set (zero included) without `device.expert_profile_save`, and when
-there is no expert cache; the HIP engine refuses the key. Evidence: synthetic only (`gpu_expert_tier.rs`: the file appears
+there is no expert cache; on HIP the key is taken with the budget (see the HIP paragraph). Evidence: synthetic only (`gpu_expert_tier.rs`: the file appears
 after the interval with no unload and ranks the counts of the earlier request; an existing file is replaced whole with
 no temp file left; off when unset and at zero; the refusal. Engine unit tests in `expert_plan.rs`: a replace leaves no
 temp file, and a failed write leaves the old profile intact; `config.rs`: the key is typed in minutes). Each new test was
 mutation-checked once. Not measured: any real
 file, and the cost of a save. A process killed between saves loses what was counted after the last one.*
+  *HIP (built, ADR 0019 addendum): `device.expert_profile_save` and `device.expert_profile_save_every` are taken on `--device hip` when `device.expert_cache_mib` is set, and refused without it. The HIP expert offload places each layer's fused expert tensor (`ffn_{gate,up,down}_exps`) in video memory or in pinned host memory, not single experts, and its kernels index one buffer by expert id, so there is no per-expert slot to move: `device.expert_adapt_every` is refused on HIP. A real HIP swap needs per-expert device buffers (or a slot per expert inside each tensor), a slot map read by every expert kernel (the per-token matvec, the token-batched rows path and the bucketed path), and a move between the two memories between requests; that is new device-memory work and is not built. The counters are device-side: one counting kernel after each router call, only while the tier counts, one readback per request end, on unload and on drop (folded into host `u64` totals that carry across unloads, reloads and resizes). The hit and miss figures stay placement-derived (`expert_counts_derived`). Evidence: synthetic only (`hip_expert_tier.rs`: seven tests; `route_counts_hip.rs`: the counts against a host histogram of the router's ids; `device_select.rs`: the refusals). Cost on the synthetic two-layer, eight-expert qwen3moe (`measure_the_tier_cost_on_the_synthetic_file`, medians, tier off then on): decode 0.47 then 0.48 ms/token; a one-token request 0.47 then 0.52 ms. The 0.01 ms/token is two launches per token (one per device layer), about 5 µs each, so a 48-layer model would pay about 48 launches per token (an estimate, not measured). Not measured: any real file, the readback at a real layer count, and what a real workload's counts would rank.*
 - **S08-R014 CPU expert compute** must handle all quant types in S01 (IQ2_S, IQ2_XXS, IQ1_M, Q2_0 experts) and run multi-threaded with a bounded pool; token-batch grouping (several tokens routed to the same expert read it once) is an optimisation (implemented, S09-R005).
   *Note (not implemented as a pool):* the CPU path dequantises or dot-products all 17 S01 types (`strata-gguf` dequant table; `quant_types.rs` checks geometry and zero-block products only, not numerics per type). Expert matrices use the global rayon pool row-wise (`linear.rs`), not a bounded expert pool. Token grouping exists in `moe_forward_batch`. Non-zero per-type numerics for experts are untested here.
 - **S08-R015 Failure modes are typed:** VRAM allocation failure => replan with fewer slots (log), not abort; pinned-memory failure => fall back to pageable with a warning; file read errors on mmap'd experts => request error, engine stays alive.

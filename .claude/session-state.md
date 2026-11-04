@@ -869,3 +869,10 @@ Status values: todo / in progress / done / blocked (needs a user decision).
 - Commits: 29f54c1 (strata-engine `write_atomic`; the unload/drop save uses it), 412b4e5 (config `device.expert_profile_save_every`, minutes, off unset and at 0; HIP refuses), 1adc5fb (wgpu periodic save at request start, refusal without a path, `expert_counts` accessor, 4 synthetic tests, mutation-checked), b595699 (docs: S08, S13, ADR 0018 slice 5d, README).
 - Tested (synthetic only): gpu_expert_tier 9/9 on the GPU, gpu_backed 34/34, device_select, gpu_expert_counts, strata-config, strata-engine expert_plan unit tests. Clippy clean with default, gpu and hip. Not measured: any real file, the cost of a save.
 - Open: HIP adaptive tier (next task, another agent); no kill-during-save test on a real run.
+
+## S08-R013 HIP expert tier (branch worktree-agent-aea48f4cb1b61b3ae)
+- Commits: b92cf32 (strata-hip device routed-expert counters, opt-in), fb580c3 (server: HIP profile keys with the budget, periodic/unload/drop save, refusals), f5c4164 (ignored timing test); docs in the next commit.
+- No HIP swap: the offload places whole fused tensors, the kernels index one buffer by expert id; designed in ADR 0019 addendum (seventh pass), not built.
+- Measured (synthetic 2-layer): decode 0.47 -> 0.48 ms/token with the tier on; one-token request 0.47 -> 0.52 ms.
+- Tests: route_counts_hip (2), hip_expert_tier (7 + 1 ignored timing), device_select (+2, hip); hip_backed 16/16; strata-hip all green. Ten mutations caught; the unload fold survived (documented).
+- Premise correction: qwen4exp's per-token step downloads router ids per layer (moe4); the batched path does not.

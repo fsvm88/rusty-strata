@@ -580,3 +580,71 @@ hashes above. The QSA indexer kernels (`k_indexer_*`) were not touched and not c
 2048-cell decode token, and the larger part is elsewhere (the CPU tail is the next suspect; a host-side split is the next
 measurement, not done here). This change is a real but bounded gain (about 7% at 1024 cells), and the golden hash is the proof
 of exactness for it.
+
+## Addendum (seventh pass): the HIP expert tier, counts and profile, and why there is no HIP swap (S08-R013)
+
+**Why HIP has no adaptive swap (verified in the source, not assumed).** The expert offload's unit is the fused tensor.
+`Mat::load_expert` decides per `ffn_{gate,up,down}_exps` tensor, in load order, whether it fits the budget
+(`Hip::claim_expert_bytes`) or goes to pinned host memory (`Hip::buffer_host`). The expert kernels index one buffer by
+expert id, so there is no per-expert location and no slot map. `POST /v1/vram` on HIP reloads the model with a new byte
+budget (`resize_expert_cache` → `unload` → `load`), so it moves whole tensors and drops the sequence's device state; it is
+not a per-expert rebuild-and-replay. Every row routes exactly `used` distinct experts in each device layer, so the layers
+are equally hot, and a whole-tensor move has no per-expert signal to act on.
+
+**What a real swap would need (not built; new device-memory management).** Each fused tensor split into video-memory slots
+plus a host remainder; a per-layer slot map (`expert id -> slot | host`) uploaded as a device buffer; every expert kernel
+reading that map: the per-token matvec (`matvec` with `Some(expert)`), the token-batched `RowSel` rows path, the
+expert-bucketed prefill kernels (`k_bucket_*`), and the quantised variants of each; a move between the two memories
+between requests, with the sequence state untouched. That is a change in four model families' kernels and buffers, so it
+is the next task if wanted.
+
+**What is built.** Exact routed-expert counts on the device, opt-in:
+- `strata-hip`: a counting kernel (`k_count_routes`) launched after each router call (the per-token and the token-batched
+  router in all four families: `qwen3moe`, `moe` (`qwen2moe`, `mixtral`), `model35`, `model4`) when the model loaded with
+  counting on (`Hip::set_route_counting`, read once at load). One atomic increment per routed (row, slot) at
+  `counts[layer * n_expert + expert]`, u32, on the device. `RouteCounts::take` reads and zeroes them (one download); the
+  server keeps host `u64` totals. Off: no buffer, no launch.
+- The readback question. The counters need no per-token readback, which was the design constraint. Two facts about the
+  default decode, measured in the source: the token-batched path (`step_rows`) that `qwen3moe`, `qwen2moe`, `mixtral` and
+  `qwen35moe` take for loadable files never downloads the router ids; but `qwen4exp`'s per-token step (`moe4`, taken when
+  the batched path is not allowed, for example past the QSA window, `chunk_ok`) already downloads the ids and weights of
+  every layer to drive the routed matvecs from the host loop. That readback predates the tier and is unchanged; the
+  counters add no readback to it (the kernel runs on the device ids). The `qwen3moe`/`moe` per-token `step` also downloads
+  ids, but for loadable files it is not reached (`chunk` is always built, since `exact_kind` covers every kind `Mat::load`
+  accepts). The earlier statement "the default decode never reads router ids back" is therefore true for the batched
+  paths and not for `qwen4exp`'s per-token step.
+- `strata-server` (`hip.rs`): `HipTier` (fixed at open: the counters are enabled when the model loads, so it cannot come
+  through `HipOptions`), host totals folded at each request end, on unload and on drop; the profile written from them with
+  `Profile::from_counts` and `write_atomic`; the periodic save at the request end once the interval has passed. The counts
+  carry across unloads, reloads and `/v1/vram` resizes. The profile's `slots` is the number of device layers whose three
+  expert tensors are all in video memory, times the experts per layer, at the last fold.
+- `device.rs`: `device.expert_adapt_every` is refused on HIP (no swap path, the message says why); the profile keys are
+  accepted with `device.expert_cache_mib` and refused without it, the periodic one also without a path.
+
+**Hit and miss on HIP.** With per-expert counts measured, a hit rate could be computed from them. It would equal the
+placement-derived rate by construction, because each layer's hit or miss is decided by its tensors' placement and each
+row routes exactly `used` experts. So the S23-R018 derived flag stays **true**, and no HIP rate is published. The per-expert
+counts are the new measured thing; a per-expert hit rate becomes meaningful only with a per-expert placement (above).
+
+**Evidence (synthetic only; RX 9070 XT, gfx1201).** `strata-hip/tests/route_counts_hip.rs` (2 tests): the kernel's
+per-layer counts against a host histogram of the router's own ids for a token batch and a per-token call, and the
+off-by-default. `strata-server/tests/hip_expert_tier.rs` (7 tests on a synthetic two-layer, eight-expert qwen3moe with a
+zero budget, every expert in host memory): the text is identical with the tier off and on (and against the resident
+engine); the tier off reads no counters (`route_count_reads() == 0`, the counters are not enabled); the counts sum to the
+placement-derived uses of the request; the profile is written on unload, carried across a reload and written on drop,
+and it parses with `Profile::from_bytes` and ranks the counts hottest first with no temp file left; the periodic save
+writes while loaded once due and waits for the unload otherwise; a resize keeps the counts and the text; the open-time
+refusals. `device_select.rs` (two HIP tests): the refusals by name. Mutation checks: ten (one in the kernel, nine in the
+server), each caught and restored; the unload-time fold survived (the request-end fold has already read the counts).
+
+**Cost (synthetic, medians, `measure_the_tier_cost_on_the_synthetic_file`, run by hand).** Decode with the tier off:
+0.466, 0.472 and 0.470 ms/token; with the tier on: 0.475, 0.481 and 0.479 ms/token. A one-token request: 0.470, 0.475 and
+0.474 ms off and 0.511, 0.526 and 0.515 ms on. The per-token difference (about 0.01 ms) is two launches per token (one per
+device layer) at about 5 µs each on this tiny model, where launch overhead dominates; a 48-layer model would pay about 48
+launches per token (an estimate, not measured). The one-token difference (about 0.04 ms) is the request-end readback
+plus the launches for one token; it is not separated. Not measured: any real file, the readback at a real layer count,
+and a real workload's counts.
+
+**Limits.** Counts include every routed row the device computes: prompt rows, verify windows of rejected drafts, and rows
+recomputed after a rollback, so they are the device's routed work, not the accepted tokens' routing. The counters are u32
+per request (folded at each request end). No swap, no per-expert placement, no HIP rate, and no real-file run.

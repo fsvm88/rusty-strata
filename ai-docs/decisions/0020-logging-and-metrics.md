@@ -145,8 +145,11 @@ retry exists there). **Unmeasured:** the recurrent device engines' `kv_bytes` (c
   of either. (a) *Expert counters.* Under an expert budget (`--expert-cache-mib`), each device layer's routed uses are
   counted from the placement fixed at load and the router's `used` distinct experts per row: a use is a **hit** when the
   layer's gate, up and down are all in video memory, else a **miss** that reads the host matrices' expert slices
-  (`read_bytes`). This counts routed uses by placement; it does not observe which experts were routed. The default
-  decode reads no routed ids back and adds no sync. The counts are emitted as `expert_cache_hits/misses/read_bytes`
+  (`read_bytes`). This counts routed uses by placement; it does not observe which experts were routed. The counters add
+  no routed-id readback and no sync. (Correction: the batched device path reads no ids back, but `qwen4exp`'s
+  per-token step downloads each layer's ids, a readback that predates these counters.) The S08 tier (ADR 0019 addendum,
+  seventh pass) now counts the routed experts per expert on the device, with one readback per request end; the figures
+  above are unchanged. The counts are emitted as `expert_cache_hits/misses/read_bytes`
   only. **HIP emits no `last_hit_rate`, and per-request `hit_rate` is absent there:** on HIP the unit is the layer's
   fused tensor, so a rate would follow the budget and the layer order, not routing, and it is a constant for a given
   load (every row adds the same counts). A measured HIP rate would need an opt-in router-id readback, not built. The

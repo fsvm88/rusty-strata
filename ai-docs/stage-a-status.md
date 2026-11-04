@@ -31,7 +31,7 @@ All 14 are in the first class or are explicitly deferred with a reason:
 
 | ID | What it says | Class |
 | --- | --- | --- |
-| S08-R013 | adaptive expert tier | **built**: `adapt_expert_tier` + `expert_profile_save` (ADR 0018 slice 5b; 2 swaps measured, output within tolerance); **wired** into the server as opt-in `device.expert_adapt_every` (slice 5c; synthetic tests only, HIP refuses); periodic save `device.expert_profile_save_every` built (slice 5d; synthetic only, atomic writes) |
+| S08-R013 | adaptive expert tier | **built**: `adapt_expert_tier` + `expert_profile_save` (ADR 0018 slice 5b; 2 swaps measured, output within tolerance); **wired** into the server as opt-in `device.expert_adapt_every` (slice 5c; synthetic tests only, HIP refuses the swap: its offload places whole tensors, no per-expert swap path); periodic save `device.expert_profile_save_every` built (slice 5d; synthetic only, atomic writes); HIP profile counts built (slice 5e; device-side, synthetic only) |
 | S08-R016 | `/v1/vram` elastic reserve | **built**: `POST /v1/vram` resizes the staged expert cache (ADR 0018 slice 5a; 1 -> 8 experts measured) |
 | S09-R007 | upstream speed targets | **informative** (the spec says it is not a requirement) |
 | S19-R002 | the device design framing ("persistent device state") | **scope text** |
