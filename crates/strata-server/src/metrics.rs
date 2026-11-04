@@ -160,6 +160,8 @@ struct Strata {
     layers_on_device: Option<u64>,
     /// Attention KV bytes of the last request's sequence at its end, on the host (S23-R018 `kv_bytes{place=host}`).
     kv_host_bytes: Option<u64>,
+    /// Attention KV bytes of the last request's sequence at its end, on the device (S23-R018 `kv_bytes{place=device}`).
+    kv_device_bytes: Option<u64>,
     device_lost: Option<u64>,
     lost_now: bool,
     oom_retries: Option<u64>,
@@ -195,6 +197,7 @@ impl Default for Strata {
             mcp: BTreeMap::new(),
             layers_on_device: None,
             kv_host_bytes: None,
+            kv_device_bytes: None,
             device_lost: None,
             lost_now: false,
             oom_retries: None,
@@ -732,11 +735,15 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
         out,
         lab,
         "kv_bytes",
-        "Attention KV bytes of the last request's sequence at its end, by place (host = the CPU engine's cells; the device engines report none).",
+        "Attention KV bytes of the last request's sequence at its end, by place (host = the CPU engine's cells and a device engine's host-side cells: its window history and CPU layers; device = the device caches' written cells). Absent when the backend does not report it.",
         "gauge",
         &m.kv_host_bytes
             .map(|b| (",place=\"host\"".to_owned(), b as f64))
             .into_iter()
+            .chain(
+                m.kv_device_bytes
+                    .map(|b| (",place=\"device\"".to_owned(), b as f64)),
+            )
             .collect::<Vec<_>>(),
     );
     for (name, help, v) in [
@@ -1420,6 +1427,9 @@ impl Metrics {
         }
         if let Some(b) = s.kv_host_bytes {
             m.kv_host_bytes = Some(b);
+        }
+        if let Some(b) = s.kv_device_bytes {
+            m.kv_device_bytes = Some(b);
         }
         if let Some(lost) = s.device_lost {
             // a count of loss events: the device stays lost once it is, so only the change counts
