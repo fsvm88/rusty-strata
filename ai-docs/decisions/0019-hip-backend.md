@@ -515,3 +515,59 @@ against full) stands as measured at 2048 cells: the window was not faster there.
 the bench test's own 35/48 config at 13000 MiB was not re-run because it exceeds the 12 GB VRAM limit for these runs.
 The 48-token row used the window test (context 4096, five reps), not the bench test (context 256); the bench test itself
 was not run as-is for that reason.
+
+## Addendum (sixth pass): the decode attention kernel, parallel score and softmax, bit-identical
+
+Question: the fifth pass named `k_attention` (thread 0 ran the score pass and the softmax over all cells) as the cause of the
+position cost. Does parallelising those passes speed decode without changing one output bit?
+
+**Measured first: the device attention is a small part of a decode token.** A rocprofv3 kernel trace of the baseline
+(prompt 1024, one rep, real Qwen3-30B-A3B Q4_K_M, split 13 of 48, budget 5500 MiB) gives 429 decode-shaped `k_attention`
+launches (13 layers x 32 tokens, plus the last prefill token), 860.6 ms in total, 2.0 ms per call, **26.9 ms per decode token**
+against a profiled decode token of 418 ms (about 6%). Prefill attention is 2.5 s of a 238 s prefill. The rest of the position
+cost is outside the device kernel (the 35 CPU layers, which attend on the host, were not separated out). So even a free device
+attention kernel would bound the decode gain at about 6% at this context. This is a trace, not a time split of the host.
+
+**Change (`crates/strata-hip/hip/kernels.hip`, `k_attention`, shared by the single-token and token-batched launches):**
+- the score of cell p is the same serial head-dim dot, now on thread p mod 256 (cells are independent);
+- the softmax keeps the CPU's order: the exponentials are computed in parallel (`expf_ggml` per full 8-cell group, `expf_libm`
+  per tail cell); the f64 sum is sequential on thread 0, the group sums in cell order then the tail in cell order (group sums
+  live in shared memory for up to 512 groups, beyond that thread 0 recomputes them from the scores); the reciprocal is `float(1/sum)`;
+- each V output dimension is unchanged (one thread per dimension, serial cell sum in order);
+- **one deviation from the brief**: the maximum is a block tree of `fmaxf`, not a serial scan. `fmaxf` returns the same value in
+  any order; the only difference possible is the sign of a zero maximum, and `exp(+-0) = 1` either way, so no output bit changes.
+  The max feeds only `x - max`, so this is the one place a reduction order is not literally the CPU's; it is argued above, not
+  separately tested beyond the golden hashes below.
+- `-ffp-contract=off` is unchanged; no atomics and no tree reduction over cells.
+
+**Bit identity.** A new golden test, `crates/strata-hip/tests/attention_golden_hip.rs` (committed before the kernel change,
+`e64eb0a`), runs 768 cases: head shapes (32/4/128, 8/2/64, 4/4/80), cell counts 1 to 2053 (1024 and above included), KV
+formats f32, f16, int8, q4 and the mixed k8v4, gate on and off, a cell list, token-batched rows (3), and the windowed ring plus
+host mirror. Its FNV-1a total over the output bits is `9a0b67c9f381ff0b` before and after the change. On the real file the
+logits hash matches at every length measured (below), and the full strata-hip suite passes serially.
+
+**Timing (real file, full cache, `tests/kv_window_timing_hip.rs`, medians of three reps, one GPU process at a time, no foreign
+KFD process on the card):**
+
+| prompt | kernel | prefill (s) | decode ms/token median (min..max) | logits hash |
+|---|---|---|---|---|
+| 16 | before (`652497d`) | 1.5 | 99.1 (96.9..102.5) | `3e91395aa6c602ce` |
+| 16 | after | 1.5 | 98.0 (97.6..136.5) | `3e91395aa6c602ce` |
+| 1024 | before | 178.7 | 316.2 (315.5..327.6) | `a126d34817da2d54` |
+| 1024 | after | 179.8 | 294.7 (292.1..320.6) | `a126d34817da2d54` |
+| 2048 | after, one rep only | 571.5 | 517.5 (one rep) | `6078d2f32361eb42` |
+
+Reading the table: at 1024 cells decode is about 7% faster (316.2 to 294.7 ms/token); at 16 cells there is no measurable change,
+as expected. The 2048 row is one rep and has no same-session baseline (the 643 ms of the fifth pass is the earlier median,
+and its prefill, 571 s against the 759 s of the fifth pass, was not compared under the same conditions), so it is a hash check,
+not a timing claim. The kernel was not re-profiled after the change, so its per-call time before and after is not measured;
+the 7% is the end-to-end decode median only. Logs are hand-run, not in the repo.
+
+**Not changed.** Only `k_attention` is an attention kernel in the file; the KV window and the chunk paths reach it through
+`strata_hip_attention` and `strata_hip_attention_rows`, so they are covered by the same rewrite and the window and chunk
+hashes above. The QSA indexer kernels (`k_indexer_*`) were not touched and not checked for the same pattern.
+
+**Consequences.** The fifth pass's "the cost is in the device attention" was only partly right: that kernel is a few percent of a
+2048-cell decode token, and the larger part is elsewhere (the CPU tail is the next suspect; a host-side split is the next
+measurement, not done here). This change is a real but bounded gain (about 7% at 1024 cells), and the golden hash is the proof
+of exactness for it.
