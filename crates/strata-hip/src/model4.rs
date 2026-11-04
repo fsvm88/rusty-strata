@@ -3,10 +3,12 @@
 //!
 //! The device plan is per layer (not a prefix): every layer that fits the budget runs on the device, including the
 //! per-layer-embedding (PLE) layer and the hyper-connection head. QSA runs on the device too: the indexer key/query
-//! projections, the block pooling, the per-head norm + rope and the `sum(relu(q . k))` block scores are device kernels;
-//! the cell set is the engine's own `selection` over the downloaded scores (the top-k itself is a few hundred floats of
-//! host work), and the masked attention over those cells is the device attention kernel. Before the cache passes the
-//! indexer's `top_k + ratio - 1` width the layer is plain dense attention, as on the CPU. The tensor kinds the Swift pack
+//! projections, the block pooling, the per-head norm + rope, the `sum(relu(q . k))` block scores and the cell selection
+//! (ranks, then the ascending cell list, `Hip::qsa_select`, S19-R111) are device kernels, with no readback; the masked
+//! attention over those cells is the device attention kernel. The host reference path (`debug_host_selection`) downloads
+//! the scores and runs the engine's own `strata_engine::qsa::selection`; the two are tested to give the same cells and
+//! logits. Before the cache passes the indexer's `top_k + ratio - 1` width the layer is plain dense attention, as on the
+//! CPU. The tensor kinds the Swift pack
 //! uses (BF16/F16/F32, Q2_0, Q6_K, Q8_0, IQ1_M, IQ2_XXS, IQ2_S, IQ3_S, IQ4_NL, IQ4_XS) are all on the exact or native
 //! path.
 
@@ -67,6 +69,8 @@ struct Index4 {
     pooled: Buffer,
     /// One score per complete block.
     scores: Buffer,
+    /// The CPU's sort position of each complete block (`i32`, one per block; S19-R111).
+    rank: Buffer,
 }
 
 /// One delta-net layer.
@@ -576,6 +580,7 @@ impl<'a> HipQwen4<'a> {
                             raw: f32_buffer(&hip, context * dim)?,
                             pooled: f32_buffer(&hip, blocks * dim)?,
                             scores: f32_buffer(&hip, blocks)?,
+                            rank: hip.alloc(blocks * 4)?,
                         })
                     }
                     _ => None,
@@ -797,6 +802,7 @@ impl<'a> HipQwen4<'a> {
             phase_ns: [0; 4],
             experts,
             routes,
+            host_select: false,
         };
         model.reset();
         Ok(model)
@@ -856,6 +862,13 @@ impl<'a> HipQwen4<'a> {
     #[must_use]
     pub fn position(&self) -> usize {
         self.pos
+    }
+
+    /// Selects the QSA cells on the host (downloads the block scores, the reference path) instead of on the device
+    /// (S19-R111). Diagnostic: the two must give the same cells, so the same logits.
+    #[doc(hidden)]
+    pub fn debug_host_selection(&mut self, on: bool) {
+        self.host_select = on;
     }
 
     /// Records the QSA selections of each token (diagnostic; the inference path records nothing by default).
@@ -1034,6 +1047,7 @@ impl<'a> HipQwen4<'a> {
                     self.ratios.get(il).copied().unwrap_or(0),
                     &mut self.qsa_calls,
                     self.record_selections,
+                    self.host_select,
                     &mut self.last_selections,
                     il,
                     pos,
@@ -1093,6 +1107,7 @@ fn device_layer(
     ratio: usize,
     qsa_calls: &mut usize,
     record: bool,
+    host_select: bool,
     last_selections: &mut Vec<Selection4>,
     il: usize,
     pos: usize,
@@ -1105,8 +1120,9 @@ fn device_layer(
     hip.quantize_q8_0(&w.hc_cur, &w.q8d, &w.q8s, s.e)?;
     match &layer.mixer {
         Mixer4::Attn(a) => {
-            // QSA: the indexer projections, pooling, norm/rope and block scores run on the device; the cell set is the
-            // engine's own `selection` over the downloaded scores, so the device and the CPU reference select alike.
+            // QSA: the indexer projections, pooling, norm/rope and block scores run on the device, and the cell set is
+            // chosen there too (`Hip::qsa_select`, S19-R111: the CPU's order, no readback). The host reference path
+            // (`host_select`) downloads the scores and runs `strata_engine::qsa::selection` over them instead.
             let (heads, dim, top_k) = index_hp.unwrap_or((0, 0, 0));
             let n_cells = pos + 1;
             let (cells_arg, n_sel) = if let Some(idx) = &a.index {
@@ -1149,27 +1165,42 @@ fn device_layer(
                     )?;
                     let n_blocks = n_cells / ratio;
                     hip.indexer_scores(&w.idx_qn, &idx.pooled, n_blocks, heads, dim, &idx.scores)?;
-                    let scores = hip.download_f32(&idx.scores, n_blocks)?;
-                    let cells = strata_engine::qsa::selection(&scores, n_cells, ratio, width);
-                    if cells.len() * 4 > w.cells.bytes {
-                        return Err(HipError::Invalid("QSA cell set outside the buffer".into()));
-                    }
-                    let mut bytes = Vec::with_capacity(cells.len() * 4);
-                    for &cell in &cells {
-                        bytes.extend_from_slice(&(cell as i32).to_le_bytes());
-                    }
-                    hip.upload(&w.cells, &bytes)?;
+                    let n_sel = if host_select {
+                        let scores = hip.download_f32(&idx.scores, n_blocks)?;
+                        let cells = strata_engine::qsa::selection(&scores, n_cells, ratio, width);
+                        if cells.len() * 4 > w.cells.bytes {
+                            return Err(HipError::Invalid(
+                                "QSA cell set outside the buffer".into(),
+                            ));
+                        }
+                        let mut bytes = Vec::with_capacity(cells.len() * 4);
+                        for &cell in &cells {
+                            bytes.extend_from_slice(&(cell as i32).to_le_bytes());
+                        }
+                        hip.upload(&w.cells, &bytes)?;
+                        cells.len()
+                    } else {
+                        hip.qsa_select(&idx.scores, &idx.rank, &w.cells, n_cells, ratio, width)?
+                    };
                     *qsa_calls += 1;
                     if record {
+                        let scores = hip.download_f32(&idx.scores, n_blocks)?;
+                        let bytes = hip.download(&w.cells, n_sel * 4)?;
+                        let cells: Vec<usize> = bytes
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize)
+                            .collect();
                         last_selections.push(Selection4 {
                             layer: il,
                             pos,
                             cur: hip.download_f32(&w.hc_cur, s.e)?,
-                            cells: cells.clone(),
-                            scores: scores.clone(),
+                            cells,
+                            scores,
                         });
                     }
-                    (Some(&w.cells), cells.len())
+                    (Some(&w.cells), n_sel)
                 } else {
                     (None, n_cells)
                 }
@@ -1462,6 +1493,8 @@ pub struct HipQwen4<'a> {
     phase_ns: [u64; 4],
     /// The routed-expert counts of the expert offload (S23-R018); counts nothing without an expert budget.
     experts: ExpertCount,
+    /// Selects the QSA cells on the host (the reference path, diagnostic); the default is the device selection.
+    host_select: bool,
     /// The device routed-expert counters (S08-R013); `None` unless counting is on.
     routes: Option<RouteCounts>,
 }
@@ -1826,7 +1859,7 @@ fn hc_mix_rows(
 
 impl HipQwen4<'_> {
     /// Whether `n` tokens can take the token-batched path: the whole model on the device with exact kernels, and every
-    /// token in the dense attention range (the sparse selection is chosen on the host per token).
+    /// token in the dense attention range (the sparse selection runs per token on the device, S19-R111).
     fn chunk_ok(&self, n: usize) -> bool {
         let Some(c) = &self.chunk else { return false };
         if n == 0 || n > c.cap {

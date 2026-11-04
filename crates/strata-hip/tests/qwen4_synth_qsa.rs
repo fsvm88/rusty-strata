@@ -80,6 +80,7 @@ mod qwen4;
 
 use qwen4::{Cfg4, Kinds4};
 use strata_engine::model4::Qwen4Exp;
+use strata_engine::qsa::selection;
 use strata_gguf::{GgmlType, GgufSet};
 use strata_hip::Hip;
 use strata_hip::model4::{HipQwen4, plan_layers};
@@ -209,6 +210,181 @@ fn qwen4exp_ple_and_qsa_run_on_the_device() {
     assert!(cell_checks >= 2, "the indexer cell sets were not compared");
     assert_eq!(cell_mismatches, 0, "device and CPU cells must agree");
     assert!(worst < 2e-1, "worst {worst:e}");
+    drop(set);
+    let _ = std::fs::remove_file(&p);
+}
+
+fn hip_or_skip() -> bool {
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return false;
+    }
+    true
+}
+
+/// Runs `tokens` through one model and returns the logits of every position and the recorded QSA selections.
+fn run(
+    set: &GgufSet,
+    context: usize,
+    host: bool,
+    tokens: &[u32],
+) -> (Vec<Vec<f32>>, Vec<strata_hip::model4::Selection4>, usize) {
+    let hip = Hip::open().expect("hip");
+    let mask = plan_layers(set, context, u64::MAX / 2).expect("plan");
+    let mut model = HipQwen4::load_split(hip, set, context, &mask).expect("hip qwen4");
+    model.debug_host_selection(host);
+    model.debug_record_selections(true);
+    let mut logits = Vec::with_capacity(tokens.len());
+    let mut selections = Vec::new();
+    for &tok in tokens {
+        logits.push(model.forward(tok).expect("hip forward"));
+        // keep the recorded selections of the sparse positions only (the dense ones record nothing)
+        selections.extend(model.debug_last_selections().iter().cloned());
+    }
+    (logits, selections, model.debug_qsa_calls())
+}
+
+fn compare(
+    label: &str,
+    (ratio, width): (usize, usize),
+    dev: (&[Vec<f32>], &[strata_hip::model4::Selection4], usize),
+    host: (&[Vec<f32>], &[strata_hip::model4::Selection4], usize),
+) {
+    let (dl, ds, dcalls) = dev;
+    let (hl, hs, hcalls) = host;
+    assert_eq!(dl.len(), hl.len());
+    let mut logit_diff = 0usize;
+    for (a, b) in dl.iter().zip(hl) {
+        assert_eq!(a.len(), b.len());
+        logit_diff += a
+            .iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+    }
+    assert_eq!(dcalls, hcalls, "{label}: the same number of selections");
+    assert_eq!(ds.len(), hs.len(), "{label}: recorded selections");
+    let mut cell_diff = 0usize;
+    let mut score_diff = 0usize;
+    let mut cpu_diff = 0usize;
+    for (d, h) in ds.iter().zip(hs) {
+        assert_eq!((d.layer, d.pos), (h.layer, h.pos));
+        if d.cells != h.cells {
+            cell_diff += 1;
+        }
+        if d.scores
+            .iter()
+            .zip(&h.scores)
+            .any(|(x, y)| x.to_bits() != y.to_bits())
+            || d.scores.len() != h.scores.len()
+        {
+            score_diff += 1;
+        }
+        // the device cells are the CPU's selection over the same scores (the reference function, not a re-run)
+        if d.cells != selection(&d.scores, d.pos + 1, ratio, width) {
+            cpu_diff += 1;
+        }
+    }
+    eprintln!(
+        "{label}: {} positions, {} selections; logits differing elements {logit_diff}, cell sets differing {cell_diff}, \
+         score sets differing {score_diff}, device cells differing from the CPU function {cpu_diff}",
+        dl.len(),
+        ds.len()
+    );
+    assert_eq!(
+        logit_diff, 0,
+        "{label}: device and host selection must give bit-identical logits"
+    );
+    assert_eq!(cell_diff, 0, "{label}: the cell sets must be identical");
+    assert_eq!(score_diff, 0, "{label}: the block scores must be identical");
+    assert_eq!(
+        cpu_diff, 0,
+        "{label}: the device cells must be the CPU's selection"
+    );
+}
+
+// Both tests use `ratio = 4`; the width is `top_k + ratio - 1`.
+const RATIO: usize = 4;
+
+fn cfg(top_k: usize) -> Cfg4 {
+    Cfg4 {
+        ple_layer: Some(2),
+        ple_type: GgmlType::F32,
+        index_ratio: RATIO,
+        index_heads: 2,
+        index_dim: 32,
+        index_top_k: top_k,
+        index_tensors: true,
+        ..Cfg4::base(81, Kinds4::a(), GgmlType::Bf16)
+    }
+}
+
+fn write_model(c: &Cfg4, tag: &str) -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!(
+        "strata-qwen4-device-select-{tag}-{}.gguf",
+        std::process::id()
+    ));
+    std::fs::write(&p, qwen4::write(c)).unwrap();
+    p
+}
+
+// covers S19-R111
+#[test]
+fn the_device_selection_gives_the_host_selection_logits_in_the_dense_and_sparse_range() {
+    if !hip_or_skip() {
+        return;
+    }
+    // `top_k = 4`, `ratio = 4`: width 7; from position 7 on the layers select
+    let c = cfg(4);
+    let p = write_model(&c, "small");
+    let set = GgufSet::open(&p).unwrap();
+    let tokens: Vec<u32> = (0..40u32).map(|i| (i * 37 + 11) % 90).collect();
+    let (dl, ds, dc) = run(&set, 64, false, &tokens);
+    let (hl, hs, hc) = run(&set, 64, true, &tokens);
+    assert!(
+        dc >= 8,
+        "the selection path must run past the width: {dc} selections"
+    );
+    assert!(
+        ds.iter().all(|s| s.cells.len() == 7),
+        "every selection is the width"
+    );
+    compare("top_k 4", (RATIO, 7), (&dl, &ds, dc), (&hl, &hs, hc));
+    drop(set);
+    let _ = std::fs::remove_file(&p);
+}
+
+// covers S19-R111
+#[test]
+fn the_device_selection_gives_the_host_selection_logits_past_the_2051_cell_budget() {
+    if !hip_or_skip() {
+        return;
+    }
+    // `top_k = 2048`, `ratio = 4`: width 2051. Positions 0..2050 are dense; 2051 is the first position with 2052 cells.
+    let c = cfg(2048);
+    let p = write_model(&c, "budget");
+    let set = GgufSet::open(&p).unwrap();
+    let tokens: Vec<u32> = (0..2060u32).map(|i| (i * 37 + 11) % 90).collect();
+    let (dl, ds, dc) = run(&set, 2064, false, &tokens);
+    let (hl, hs, hc) = run(&set, 2064, true, &tokens);
+    assert!(
+        dc >= 9,
+        "the sparse layers select at the positions past the budget: {dc}"
+    );
+    assert!(
+        ds.iter().all(|s| s.cells.len() == 2051),
+        "every selection is the 2051-cell width"
+    );
+    assert!(
+        ds.iter().any(|s| s.pos >= 2051),
+        "a selection past the budget ran"
+    );
+    compare(
+        "top_k 2048 (2060 tokens)",
+        (RATIO, 2051),
+        (&dl, &ds, dc),
+        (&hl, &hs, hc),
+    );
     drop(set);
     let _ = std::fs::remove_file(&p);
 }

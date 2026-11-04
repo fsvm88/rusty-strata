@@ -103,12 +103,16 @@ fn run(
     assert_eq!(n, width, "the device count is the width");
     let cell_bytes = hip.download(&cells, width * 4).expect("download cells");
     let cells: Vec<usize> = cell_bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize)
         .collect();
     let rank_bytes = hip.download(&rank, n_blocks * 4).expect("download rank");
     let ranks: Vec<i32> = rank_bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     (cells, ranks)
