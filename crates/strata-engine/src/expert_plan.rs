@@ -354,6 +354,75 @@ pub fn replan_after_alloc_failure(
     )
 }
 
+/// The swaps of one pass (ADR 0021 D6): per layer, at most `max_swaps` times, the hottest non-resident expert trades
+/// places with the coldest resident one, and only when the hot count is strictly greater. Returns `(layer, hot, cold)`
+/// in the order they are made; a later swap of the same pass sees the earlier ones.
+///
+/// `counts` and `resident` are layer-major, `n_expert` per layer (the layout of [`Profile::from_counts`] and of the HIP
+/// placement's route counts). Ties go to the lowest expert id on both sides. This differs from the wgpu rule
+/// (`strata-gpu`'s `adapt_expert_tier`, which picks with `max_by_key`/`min_by_key` over its own resident list); the
+/// strict comparison is the same, so a tie never swaps there either. A layer with no residents or no non-residents
+/// gives no swap, so layers off the device are harmless.
+///
+/// Churn is bounded by the strict rule: an expert that leaves in a pass cannot re-enter it (the coldest resident only
+/// rises as swaps are made), so no expert enters twice or leaves twice in one call.
+///
+/// # Panics
+/// If `n_expert` is zero, or the slices do not have the same length, a whole number of layers.
+#[must_use]
+pub fn plan_swaps(
+    counts: &[u64],
+    resident: &[bool],
+    n_expert: usize,
+    max_swaps: usize,
+) -> Vec<(usize, usize, usize)> {
+    assert!(
+        n_expert > 0 && counts.len() == resident.len() && counts.len().is_multiple_of(n_expert),
+        "one count and one residency flag per expert of whole layers"
+    );
+    let mut swaps = Vec::new();
+    for (layer, (c, r)) in counts
+        .chunks(n_expert)
+        .zip(resident.chunks(n_expert))
+        .enumerate()
+    {
+        let mut res = r.to_vec();
+        for _ in 0..max_swaps {
+            let hot = pick(n_expert, |e| !res[e], |e| c[e], true);
+            let cold = pick(n_expert, |e| res[e], |e| c[e], false);
+            let (Some(hot), Some(cold)) = (hot, cold) else {
+                break;
+            };
+            if c[hot] <= c[cold] {
+                // the hottest outside is no hotter than the coldest inside, and that does not change within a layer
+                break;
+            }
+            res[hot] = true;
+            res[cold] = false;
+            swaps.push((layer, hot, cold));
+        }
+    }
+    swaps
+}
+
+/// The expert of `pool` with the highest (`hottest`) or lowest count; the lowest id on a tie.
+fn pick(
+    n_expert: usize,
+    pool: impl Fn(usize) -> bool,
+    count: impl Fn(usize) -> u64,
+    hottest: bool,
+) -> Option<usize> {
+    let mut best: Option<(usize, u64)> = None;
+    for e in (0..n_expert).filter(|&e| pool(e)) {
+        let v = count(e);
+        best = match best {
+            Some((_, bv)) if (hottest && v <= bv) || (!hottest && v >= bv) => best,
+            _ => Some((e, v)),
+        };
+    }
+    best.map(|(e, _)| e)
+}
+
 /// Sentinel for "not resident" in a residency table, as in upstream's `kNotResident` (spec S08-R012).
 pub const NOT_RESIDENT: i32 = -1;
 
@@ -454,6 +523,7 @@ impl ResidencyTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     /// A fresh directory under the system temp dir, removed on drop (the engine crate has no `tempfile`).
     struct Scratch(std::path::PathBuf);
@@ -525,5 +595,169 @@ mod tests {
         }
         assert!(write_atomic(&path, b"new profile bytes").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"old profile");
+    }
+
+    // covers S08-R013 (ADR 0021 D6)
+    /// Literal expected swaps, worked by hand: layer 0 swaps once and then stops (the hottest outside, 4, is no hotter
+    /// than the coldest inside, 4); layer 1 is flat (no swap); layer 2 makes two swaps, the second evicting the expert
+    /// the first one brought in.
+    #[test]
+    fn plan_swaps_worked_example() {
+        let counts = [
+            1, 9, 4, 4, // layer 0: resident 0 and 2
+            0, 0, 0, 0, // layer 1: flat
+            5, 2, 7, 1, // layer 2: resident 1 and 3
+        ];
+        let resident = [
+            true, false, true, false, //
+            true, true, false, false, //
+            false, true, false, true,
+        ];
+        assert_eq!(
+            plan_swaps(&counts, &resident, 4, 8),
+            vec![(0, 1, 0), (2, 2, 3), (2, 0, 1)]
+        );
+        assert_eq!(
+            plan_swaps(&counts, &resident, 4, 1),
+            vec![(0, 1, 0), (2, 2, 3)],
+            "a bound of one per layer"
+        );
+        assert_eq!(plan_swaps(&counts, &resident, 4, 0), Vec::new());
+    }
+
+    /// A tie never swaps (the rule is strict), whatever the bound: flat counts, and a hot expert no hotter than the cold.
+    #[test]
+    fn plan_swaps_never_swaps_on_a_tie() {
+        let flat = [3u64; 8];
+        let resident = [true, false, true, false, true, false, true, false];
+        assert_eq!(plan_swaps(&flat, &resident, 8, 4), Vec::new());
+        // the one resident (expert 0, count 5) and the hottest outside (expert 1, count 5): a tie, no swap
+        assert_eq!(
+            plan_swaps(&[5, 5, 1, 0], &[true, false, false, false], 4, 4),
+            Vec::new()
+        );
+        // one more and it swaps: the same resident at 4 against the outside 5
+        assert_eq!(
+            plan_swaps(&[4, 5, 1, 0], &[true, false, false, false], 4, 4),
+            vec![(0, 1, 0)]
+        );
+    }
+
+    /// No more than `max_swaps` swaps per layer, however many experts are hotter; a layer with no residents or no
+    /// outside experts is skipped without touching the others.
+    #[test]
+    fn plan_swaps_is_bounded_per_layer() {
+        // layer 0: residents 0..4 (count 1), outside 4..8 (count 9): four swaps possible
+        // layer 1: no residents at all; layer 2: all resident
+        let mut counts = vec![1u64; 4];
+        counts.extend([9u64; 4]);
+        counts.extend([7u64; 8]);
+        counts.extend([3u64; 8]);
+        let mut resident = vec![true; 4];
+        resident.extend([false; 4]);
+        resident.extend([false; 8]);
+        resident.extend([true; 8]);
+        let at = |bound: usize| plan_swaps(&counts, &resident, 8, bound);
+        assert_eq!(at(1).len(), 1);
+        assert_eq!(at(2).len(), 2);
+        assert_eq!(at(3).len(), 3);
+        assert_eq!(at(8).len(), 4, "only four outside experts exist in layer 0");
+        assert!(
+            at(8).iter().all(|&(l, _, _)| l == 0),
+            "layers 1 and 2 never swap"
+        );
+        assert_eq!(at(8), vec![(0, 4, 0), (0, 5, 1), (0, 6, 2), (0, 7, 3)]);
+    }
+
+    /// With no residents or no outside experts, nothing is swapped.
+    #[test]
+    fn plan_swaps_none_or_all_resident_gives_nothing() {
+        let counts = [1u64, 9, 4, 4];
+        assert_eq!(plan_swaps(&counts, &[false; 4], 4, 4), Vec::new());
+        assert_eq!(plan_swaps(&counts, &[true; 4], 4, 4), Vec::new());
+    }
+
+    /// The properties of the rule over seeded random cases: the resident mass rises strictly with each swap; no expert
+    /// enters twice or leaves twice in one call; each layer's swaps are hot-over-cold; the bound holds; the call is
+    /// deterministic; and a call on its own unbounded output finds nothing more (a fixed point).
+    #[test]
+    fn plan_swaps_properties_hold_over_seeded_cases() {
+        let mut s = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % n
+        };
+        for case in 0..400u64 {
+            let n_layer = 1 + next(3) as usize;
+            let n_expert = 2 + next(8) as usize;
+            let max = next(5) as usize;
+            // small counts, so ties are common
+            let counts: Vec<u64> = (0..n_layer * n_expert).map(|_| next(6)).collect();
+            let resident: Vec<bool> = (0..n_layer * n_expert).map(|_| next(2) == 0).collect();
+            let swaps = plan_swaps(&counts, &resident, n_expert, max);
+            assert_eq!(
+                swaps,
+                plan_swaps(&counts, &resident, n_expert, max),
+                "case {case}: deterministic"
+            );
+            // apply them, checking the mass and the per-layer invariants on the way
+            let mut after = resident.clone();
+            for layer in 0..n_layer {
+                let mine: Vec<&(usize, usize, usize)> =
+                    swaps.iter().filter(|s| s.0 == layer).collect();
+                assert!(mine.len() <= max, "case {case}: bound");
+                let mut hots = HashSet::new();
+                let mut colds = HashSet::new();
+                for &&(_, hot, cold) in &mine {
+                    let i = layer * n_expert;
+                    assert!(counts[i + hot] > counts[i + cold], "case {case}: strict");
+                    assert!(
+                        hots.insert(hot) && colds.insert(cold),
+                        "case {case}: no expert enters or leaves twice"
+                    );
+                }
+            }
+            let mass = |r: &[bool]| -> u64 {
+                r.iter()
+                    .zip(&counts)
+                    .filter(|(x, _)| **x)
+                    .map(|(_, c)| *c)
+                    .sum()
+            };
+            let before = mass(&resident);
+            for &(layer, hot, cold) in &swaps {
+                let i = layer * n_expert;
+                assert!(
+                    !after[i + hot] && after[i + cold],
+                    "case {case}: hot is outside, cold is inside"
+                );
+                after[i + hot] = true;
+                after[i + cold] = false;
+            }
+            let rises = mass(&after);
+            assert!(
+                rises >= before,
+                "case {case}: the resident mass never falls"
+            );
+            if !swaps.is_empty() {
+                assert!(rises > before, "case {case}: a swap raises the mass");
+            }
+            // the fixed point: applying an unbounded pass leaves nothing for another unbounded pass to do
+            let full = plan_swaps(&counts, &resident, n_expert, n_expert + 1);
+            let mut converged = resident.clone();
+            for &(layer, hot, cold) in &full {
+                let i = layer * n_expert;
+                converged[i + hot] = true;
+                converged[i + cold] = false;
+            }
+            let again = plan_swaps(&counts, &converged, n_expert, n_expert + 1);
+            assert_eq!(
+                again,
+                Vec::new(),
+                "case {case}: the result is a fixed point"
+            );
+        }
     }
 }
