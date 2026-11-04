@@ -4,8 +4,9 @@
 //! Scope of the first slice: one of those files whose tensor kinds the HIP kernels cover (F32/F16/BF16/Q8_0 exactly,
 //! the vendored native quantised matvecs for Q3_K/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS/Q2_0), a f32 KV cache, greedy or sampled
 //! decoding. This first-slice note predates the later additions (ADR 0019 addendum). The expert offload
-//! (`Hip::set_expert_vram_budget`) reads its pinned experts over the bus and has no hit or miss counters (S23-R018).
-//! Requests are serialized by a mutex (one sequence state).
+//! (`Hip::set_expert_vram_budget`) reads its pinned experts over the bus; its hit and miss counts are per routed use of
+//! a device layer's expert, derived from the placement at load and the top-k count (S23-R018, no readback). Requests
+//! are serialized by a mutex (one sequence state).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,11 +23,11 @@ use strata_engine::speculate::{
     DecodeError, DecodeParams, Decoder, DraftAccept, Drafter, Ending, decode,
 };
 use strata_gguf::GgufSet;
-use strata_hip::Hip;
 use strata_hip::model4::HipQwen4;
 use strata_hip::model35::HipQwen35;
 use strata_hip::moe::{HipMoe, MoeFamily};
 use strata_hip::qwen3moe::HipQwen3Moe;
+use strata_hip::{ExpertStats, Hip};
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
 
@@ -120,6 +121,15 @@ impl LoadedModel {
             Self::Moe(m) => Some(m.take_phase_secs()),
             Self::Qwen35(m) => Some(m.take_phase_secs()),
             Self::Qwen4(m) => Some(m.take_phase_secs()),
+        }
+    }
+    /// The routed-expert counts since the last call (S23-R018): `None` without an expert budget (`--expert-cache-mib`).
+    fn take_expert_stats(&mut self) -> Option<ExpertStats> {
+        match self {
+            Self::Qwen3(m) => m.take_expert_stats(),
+            Self::Moe(m) => m.take_expert_stats(),
+            Self::Qwen35(m) => m.take_expert_stats(),
+            Self::Qwen4(m) => m.take_expert_stats(),
         }
     }
     fn total_layers(&self) -> usize {
@@ -860,6 +870,8 @@ impl Engine for HipEngine {
         let loaded = self.loaded()?;
         let mut guard = loaded.seq.lock().unwrap_or_else(PoisonError::into_inner);
         let seq = &mut *guard;
+        // the expert counts of this request start from zero: an earlier request's (or a failed one's) are dropped
+        let _ = seq.model.take_expert_stats();
         if seq.failed {
             seq.reset(); // an earlier failure left the state unknown: start over
         }
@@ -1128,6 +1140,11 @@ impl Engine for HipEngine {
         }
         let mtp_stats = mtp_drafter.as_ref().map(MtpDrafter::stats);
         steps.layers_on_device = Some(seq.model.device_layers() as u64);
+        if let Some(e) = seq.model.take_expert_stats() {
+            steps.expert_cache_hits = Some(e.hits);
+            steps.expert_cache_misses = Some(e.misses);
+            steps.expert_cache_read_bytes = Some(e.read_bytes);
+        }
         steps.drafter = (max_draft > 0).then_some(if mtp_drafter.is_some() {
             "mtp"
         } else {

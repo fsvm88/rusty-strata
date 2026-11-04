@@ -586,6 +586,52 @@ fn offloaded_experts_give_the_same_text_on_every_architecture() {
     }
 }
 
+// covers S23-R018
+/// The HIP expert-offload counters of a request (S23-R018) through the server engine: with a zero budget every device
+/// layer's experts sit in host memory, so no routed use is a hit and every one is a miss that reads its expert slices.
+/// The counts are per request: a request on a reused engine reports what a fresh engine reports for it. Without an
+/// expert budget nothing is reported.
+#[test]
+fn the_hip_offload_counts_per_request_and_reports_none_without_a_budget() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), Family::Qwen3Moe, 77);
+    let req1 = request(vec![5, 17, 3, 90], 6);
+    let req2 = request(vec![40, 41, 42], 4);
+    let offloaded = HipEngine::open_with_offload(&path, "hip", 64, 0, None, Some(0)).unwrap();
+    let (_, s1) = gen_stats(&offloaded, &req1);
+    let (_, s2) = gen_stats(&offloaded, &req2);
+    let fresh = HipEngine::open_with_offload(&path, "hip", 64, 0, None, Some(0)).unwrap();
+    let (_, f2) = gen_stats(&fresh, &req2);
+    assert_eq!(
+        s1.steps.expert_cache_hits,
+        Some(0),
+        "no resident expert: no hit"
+    );
+    assert!(s1.steps.expert_cache_misses.is_some_and(|m| m > 0));
+    assert!(s1.steps.expert_cache_read_bytes.is_some_and(|b| b > 0));
+    assert_eq!(s2.steps.expert_cache_hits, Some(0));
+    assert_eq!(
+        s2.steps.expert_cache_misses, f2.steps.expert_cache_misses,
+        "the second request counts its own rows, not the sum"
+    );
+    assert_eq!(
+        s2.steps.expert_cache_read_bytes, f2.steps.expert_cache_read_bytes,
+        "the bytes too"
+    );
+    let plain = HipEngine::open(&path, "hip", 64).unwrap();
+    let (_, p1) = gen_stats(&plain, &req1);
+    assert_eq!(
+        p1.steps.expert_cache_hits, None,
+        "no expert budget: not counted"
+    );
+    assert_eq!(p1.steps.expert_cache_misses, None);
+    assert_eq!(p1.steps.expert_cache_read_bytes, None);
+}
+
 // covers S08-R016
 #[test]
 fn resizing_the_expert_cache_moves_experts_without_changing_the_text() {

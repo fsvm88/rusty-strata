@@ -12,7 +12,7 @@ use strata_engine::model::{Qwen35Moe, SeqState};
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::qwen3moe::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
-use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
+use crate::{Buffer, ExpertCount, ExpertStats, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// The common hyperparameters and the GDN shape.
 #[derive(Debug, Clone, Copy)]
@@ -531,6 +531,18 @@ impl<'a> HipQwen35<'a> {
                     .iter()
                     .all(|m| m.exact())
             });
+        // the placement of every device layer's routed experts (S23-R018): fixed at load
+        let mut experts = ExpertCount::new(hip.expert_offload_set());
+        for l in &layers {
+            experts.add_layer(
+                h.n_expert_used as u64,
+                [
+                    l.moe.gate.placement(),
+                    l.moe.up.placement(),
+                    l.moe.down.placement(),
+                ],
+            );
+        }
         let chunk = if exact {
             Some(Chunk35::new(&hip, &shape, &h)?)
         } else {
@@ -543,6 +555,7 @@ impl<'a> HipQwen35<'a> {
             context,
             split,
             phase_ns: [0; 4],
+            experts,
             theta_scale,
             sections,
             tok_embd,
@@ -574,6 +587,11 @@ impl<'a> HipQwen35<'a> {
     /// and, at `K = N`, the device head, each up to a readback; the prompt prefill is not reported by the server's timer.
     pub fn take_phase_secs(&mut self) -> [f64; 4] {
         std::mem::take(&mut self.phase_ns).map(|ns| ns as f64 / 1e9)
+    }
+
+    /// The routed-expert counts since the last call, then zero (S23-R018); `None` without an expert budget.
+    pub fn take_expert_stats(&mut self) -> Option<ExpertStats> {
+        self.experts.take()
     }
 
     /// The number of layers on the device.
@@ -677,6 +695,7 @@ impl<'a> HipQwen35<'a> {
                 self.context
             )));
         }
+        self.experts.note_rows(1);
         let pos = self.pos;
         let hip = &self.hip;
         let w = &mut self.work;
@@ -964,6 +983,8 @@ pub struct HipQwen35<'a> {
     output_norm: Option<Buffer>,
     output: Option<Mat>,
     layers: Vec<Layer35>,
+    /// The routed-expert counts of the expert offload (S23-R018); counts nothing without an expert budget.
+    experts: ExpertCount,
     kv: Vec<Option<Kv35>>,
     gdn: Vec<Option<Gdn35>>,
     work: Work35,
@@ -1213,6 +1234,7 @@ impl HipQwen35<'_> {
                 self.context
             )));
         }
+        self.experts.note_rows(n as u64);
         let pos0 = self.pos;
         let hip = &self.hip;
         let hp = &self.hp;

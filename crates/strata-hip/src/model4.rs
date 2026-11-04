@@ -15,7 +15,7 @@ use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::model35::Moe35;
 use crate::qwen3moe::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
-use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
+use crate::{Buffer, ExpertCount, ExpertStats, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// One device QSA selection, for the tests: the layer, the position, the layer input, the selected cells and the block
 /// scores.
@@ -745,6 +745,18 @@ impl<'a> HipQwen4<'a> {
                     .iter()
                     .all(|m| m.exact())
             });
+        // the placement of every device layer's routed experts (S23-R018): fixed at load
+        let mut experts = ExpertCount::new(hip.expert_offload_set());
+        for l in layers.iter().flatten() {
+            experts.add_layer(
+                h.n_used as u64,
+                [
+                    l.moe.gate.placement(),
+                    l.moe.up.placement(),
+                    l.moe.down.placement(),
+                ],
+            );
+        }
         let chunk = if exact {
             Some(Chunk4::new(&hip, &shape)?)
         } else {
@@ -780,6 +792,7 @@ impl<'a> HipQwen4<'a> {
             residual: None,
             keep_residual: false,
             phase_ns: [0; 4],
+            experts,
         };
         model.reset();
         Ok(model)
@@ -804,6 +817,11 @@ impl<'a> HipQwen4<'a> {
     /// embedding, the PLE and QSA host steps and the device head. `embed` and `head` stay zero on this family.
     pub fn take_phase_secs(&mut self) -> [f64; 4] {
         std::mem::take(&mut self.phase_ns).map(|ns| ns as f64 / 1e9)
+    }
+
+    /// The routed-expert counts since the last call, then zero (S23-R018); `None` without an expert budget.
+    pub fn take_expert_stats(&mut self) -> Option<ExpertStats> {
+        self.experts.take()
     }
     /// The model's layer count.
     #[must_use]
@@ -945,6 +963,7 @@ impl<'a> HipQwen4<'a> {
                 self.context
             )));
         }
+        self.experts.note_rows(1);
         let pos = self.pos;
         self.last_selections.clear();
         // the start of the current device run (S23-R010): it ends at the next readback
@@ -1405,6 +1424,8 @@ pub struct HipQwen4<'a> {
     /// [`take_phase_secs`](Self::take_phase_secs) (S23-R010); read-only profiling, no numeric effect. As on the other
     /// HIP families the embedding and the device head are inside `layers_device`, and `embed` and `head` stay zero.
     phase_ns: [u64; 4],
+    /// The routed-expert counts of the expert offload (S23-R018); counts nothing without an expert budget.
+    experts: ExpertCount,
 }
 
 impl HipQwen4<'_> {
@@ -1773,6 +1794,7 @@ impl HipQwen4<'_> {
                 self.context
             )));
         }
+        self.experts.note_rows(n as u64);
         let pos0 = self.pos;
         let t0 = std::time::Instant::now();
         let hip = &self.hip;

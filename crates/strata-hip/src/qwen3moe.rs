@@ -14,7 +14,9 @@ use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::batch::ExpertTiles;
 use crate::dense_seq::Kv;
-use crate::{Buffer, Hip, HipError, RowSel, RowsAct, f32_buffer, f32_buffer_of};
+use crate::{
+    Buffer, ExpertCount, ExpertStats, Hip, HipError, RowSel, RowsAct, f32_buffer, f32_buffer_of,
+};
 
 /// The error bridge from the CPU engine's loader.
 pub(crate) fn model_error(e: ModelError) -> HipError {
@@ -177,6 +179,11 @@ impl Mat {
     /// Whether this matrix has an exact (CPU-order) kernel, which the token-batched launches need.
     pub(crate) fn exact(&self) -> bool {
         exact_kind(self.kind)
+    }
+
+    /// Whether the matrix sits in pinned host memory (expert offload), and the bytes of one expert's copy (S23-R018).
+    pub(crate) fn placement(&self) -> (bool, u64) {
+        (self.buf.is_host(), self.per_expert as u64)
     }
 
     /// Whether this expert matrix has an expert-bucketed kernel (Q4_K, Q5_K, Q6_K).
@@ -462,6 +469,8 @@ pub struct HipQwen3Moe<'a> {
     chunk: Option<ChunkWork>,
     /// Routed-expert bytes in pinned host memory (expert offload), 0 when every expert is resident.
     offloaded: u64,
+    /// The routed-expert counts of the expert offload (S23-R018); counts nothing without an expert budget.
+    experts: ExpertCount,
     shape: Shape,
     pos: usize,
 }
@@ -683,6 +692,14 @@ impl<'a> HipQwen3Moe<'a> {
                     .all(|m| m.exact())
             });
         let offloaded = hip.offloaded_expert_bytes();
+        // the placement of every device layer's routed experts (S23-R018): fixed at load
+        let mut experts = ExpertCount::new(hip.expert_offload_set());
+        for l in &layers {
+            experts.add_layer(
+                shape.used as u64,
+                [l.gate.placement(), l.up.placement(), l.down.placement()],
+            );
+        }
         let chunk = if exact {
             Some(ChunkWork::new(
                 &hip,
@@ -725,6 +742,7 @@ impl<'a> HipQwen3Moe<'a> {
             work,
             chunk,
             offloaded,
+            experts,
             shape,
             pos: 0,
         })
@@ -748,6 +766,12 @@ impl<'a> HipQwen3Moe<'a> {
     /// and, at `K = N`, the device head, each up to a readback; the prompt prefill is not reported by the server's timer.
     pub fn take_phase_secs(&mut self) -> [f64; 4] {
         std::mem::take(&mut self.phase_ns).map(|ns| ns as f64 / 1e9)
+    }
+
+    /// The routed-expert counts since the last call, then zero (S23-R018). `None` when the model was loaded without an
+    /// expert budget. Counts every token row the device layers route, prompt rows included; no device readback.
+    pub fn take_expert_stats(&mut self) -> Option<ExpertStats> {
+        self.experts.take()
     }
 
     /// Whether the routed experts of every device layer are eligible for the expert-bucketed path (Q4_K, Q5_K or Q6_K
@@ -863,6 +887,7 @@ impl<'a> HipQwen3Moe<'a> {
                 self.context
             )));
         }
+        self.experts.note_rows(1);
         let pos = self.pos;
         let hip = &self.hip;
         let w = &mut self.work;
@@ -1248,6 +1273,7 @@ impl HipQwen3Moe<'_> {
                 self.context
             )));
         }
+        self.experts.note_rows(n as u64);
         let pos0 = self.pos;
         let hip = &self.hip;
         let hp = &self.cpu.hp;

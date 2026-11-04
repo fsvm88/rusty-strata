@@ -16,7 +16,7 @@ use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::dense_seq::Kv;
 use crate::qwen3moe::{ChunkDims, ChunkWork, Mat, f32_vec, model_error, silu_mul_rows};
-use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
+use crate::{Buffer, ExpertCount, ExpertStats, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// The two architectures this module runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,6 +369,8 @@ pub struct HipMoe<'a> {
     layers: Vec<Layer>,
     kv: Vec<Kv>,
     work: Work,
+    /// The routed-expert counts of the expert offload (S23-R018); counts nothing without an expert budget.
+    experts: ExpertCount,
     /// Buffers of the token-batched path; `None` when some matrix has no exact kernel.
     chunk: Option<ChunkWork>,
     shape: Shape,
@@ -523,6 +525,14 @@ impl<'a> HipMoe<'a> {
                             .all(|m| m.exact())
                     })
             });
+        // the placement of every device layer's routed experts (S23-R018): fixed at load
+        let mut experts = ExpertCount::new(hip.expert_offload_set());
+        for l in &layers {
+            experts.add_layer(
+                shape.used as u64,
+                [l.gate.placement(), l.up.placement(), l.down.placement()],
+            );
+        }
         let chunk = if exact {
             Some(ChunkWork::new(
                 &hip,
@@ -554,6 +564,7 @@ impl<'a> HipMoe<'a> {
             hip,
             context,
             phase_ns: [0; 4],
+            experts,
             split,
             theta_scale,
             norm_rope: family == MoeFamily::Mixtral,
@@ -589,6 +600,11 @@ impl<'a> HipMoe<'a> {
     /// and, at `K = N`, the device head, each up to a readback; the prompt prefill is not reported by the server's timer.
     pub fn take_phase_secs(&mut self) -> [f64; 4] {
         std::mem::take(&mut self.phase_ns).map(|ns| ns as f64 / 1e9)
+    }
+
+    /// The routed-expert counts since the last call, then zero (S23-R018); `None` without an expert budget.
+    pub fn take_expert_stats(&mut self) -> Option<ExpertStats> {
+        self.experts.take()
     }
 
     /// The number of layers on the device.
@@ -683,6 +699,7 @@ impl<'a> HipMoe<'a> {
                 self.context
             )));
         }
+        self.experts.note_rows(1);
         let pos = self.pos;
         let hip = &self.hip;
         let w = &mut self.work;
@@ -973,6 +990,7 @@ impl HipMoe<'_> {
                 self.context
             )));
         }
+        self.experts.note_rows(n as u64);
         let pos0 = self.pos;
         let hip = &self.hip;
         let hp = &self.hp;

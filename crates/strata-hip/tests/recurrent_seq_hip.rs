@@ -293,6 +293,85 @@ fn qwen4exp_split_step_reports_its_device_and_cpu_phases() {
     let _ = std::fs::remove_file(&p);
 }
 
+// covers S23-R018
+/// The routed-expert counts of the two recurrent families under an expert budget (S23-R018): every layer on the device,
+/// layer 0's gate and up resident and the rest in host memory, so layer 0 is a miss (a mixed layer) and every later
+/// layer is a miss. The expected counts come from the file's tensor sizes; the prompt and the decode rows both count.
+#[test]
+fn qwen4exp_and_qwen35moe_count_their_routed_uses_under_an_expert_budget() {
+    if hip_or_skip().is_none() {
+        return;
+    }
+    let rows_of = |tokens: &[u32]| tokens.len() as u64;
+    let tensor = |set: &GgufSet, il: usize| -> [u64; 3] {
+        ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"].map(|t| {
+            set.tensor_data(&format!("blk.{il}.{t}.weight"))
+                .expect("expert tensor")
+                .len() as u64
+        })
+    };
+    // misses: every row, every layer, `used` uses; read bytes: the host matrices' expert slices (all three per layer
+    // but layer 0's gate and up)
+    let want = |bytes: &[[u64; 3]], ne: u64, used: u64, rows: u64| {
+        let mut read = 0u64;
+        for (il, b) in bytes.iter().enumerate() {
+            let host: [bool; 3] = if il == 0 {
+                [false, false, true]
+            } else {
+                [true; 3]
+            };
+            for i in 0..3 {
+                if host[i] {
+                    read += rows * used * (b[i] / ne);
+                }
+            }
+        }
+        strata_hip::ExpertStats {
+            hits: 0,
+            misses: rows * used * bytes.len() as u64,
+            read_bytes: read,
+        }
+    };
+    // qwen4exp: the whole model on the device
+    let cfg = Cfg4::base(44, Kinds4::a(), GgmlType::Bf16);
+    let p = std::env::temp_dir().join(format!("strata-hip-experts4-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen4::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let bytes: Vec<[u64; 3]> = (0..cfg.n_layer).map(|il| tensor(&set, il)).collect();
+    let hip = Hip::open().unwrap();
+    hip.set_expert_vram_budget(bytes[0][0] + bytes[0][1]);
+    let all = plan_layers(&set, 16, u64::MAX / 2).unwrap();
+    let mut a = HipQwen4::load_split(hip, &set, 16, &all).unwrap();
+    a.prefill(&SEQ[..3]).unwrap();
+    a.forward(SEQ[3]).unwrap();
+    let rows = rows_of(&SEQ[..4]);
+    assert_eq!(
+        a.take_expert_stats(),
+        Some(want(&bytes, cfg.ne as u64, cfg.k as u64, rows)),
+        "qwen4exp"
+    );
+    assert_eq!(a.take_expert_stats(), Some(Default::default()));
+    let _ = std::fs::remove_file(&p);
+
+    // qwen35moe: the whole model on the device, the same placement
+    let cfg = Cfg35::base(45, Kinds4::a(), GgmlType::Bf16);
+    let p = std::env::temp_dir().join(format!("strata-hip-experts35-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen35::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let bytes: Vec<[u64; 3]> = (0..cfg.n_layer).map(|il| tensor(&set, il)).collect();
+    let hip = Hip::open().unwrap();
+    hip.set_expert_vram_budget(bytes[0][0] + bytes[0][1]);
+    let mut b = HipQwen35::load_split(hip, &set, 16, cfg.n_layer).unwrap();
+    b.prefill(&SEQ[..3]).unwrap();
+    b.forward(SEQ[3]).unwrap();
+    assert_eq!(
+        b.take_expert_stats(),
+        Some(want(&bytes, cfg.ne as u64, cfg.k as u64, rows)),
+        "qwen35moe"
+    );
+    let _ = std::fs::remove_file(&p);
+}
+
 // covers S11-R013
 #[test]
 fn qwen35moe_cpu_tail_layers_see_the_right_positions() {

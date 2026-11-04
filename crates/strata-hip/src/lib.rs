@@ -159,6 +159,8 @@ pub struct Hip {
     expert_budget: std::sync::atomic::AtomicU64,
     /// Routed-expert bytes placed in pinned host memory so far.
     offloaded: std::sync::atomic::AtomicU64,
+    /// Whether [`Self::set_expert_vram_budget`] was called: the models then count their routed uses (S23-R018).
+    expert_offload: std::sync::atomic::AtomicBool,
     /// Cells of the device-resident KV ring (the dense models' `--kv-resident`); 0 = the full cache on the device.
     kv_window: std::sync::atomic::AtomicUsize,
     /// Storage format of the keys and of the values (0 f32, 1 f16, 2 int8, 3 q4): appended cells are rounded to what the
@@ -212,6 +214,7 @@ impl Hip {
             stream,
             expert_budget: std::sync::atomic::AtomicU64::new(u64::MAX),
             offloaded: std::sync::atomic::AtomicU64::new(0),
+            expert_offload: std::sync::atomic::AtomicBool::new(false),
             kv_window: std::sync::atomic::AtomicUsize::new(0),
             kv_formats: [
                 std::sync::atomic::AtomicI32::new(0),
@@ -283,6 +286,16 @@ impl Hip {
             .store(bytes, std::sync::atomic::Ordering::Relaxed);
         self.offloaded
             .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.expert_offload
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the routed experts of the models loaded from now on are under an expert budget (the server's
+    /// `--expert-cache-mib`): only then do the models count routed uses (S23-R018).
+    #[must_use]
+    pub fn expert_offload_set(&self) -> bool {
+        self.expert_offload
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Keeps only the newest `cells` KV cells of each layer in video memory from now on (a ring), with the full history
@@ -1927,6 +1940,77 @@ impl Buffer {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Whether the allocation is pinned host memory read over the bus (expert offload) rather than video memory.
+    #[must_use]
+    pub fn is_host(&self) -> bool {
+        self.host
+    }
+}
+
+/// Routed-expert counts of the expert offload (S23-R018): one count per routed use of an expert of a device layer.
+///
+/// On HIP the placement unit is the layer's fused expert tensor (`ffn_{gate,up,down}_exps`), not one expert, so a
+/// routed use is a **hit** when its gate, up and down matrices are all in video memory and a **miss** when any of them
+/// is in pinned host memory, which the kernel reads over the bus. `read_bytes` is the stored bytes of the host matrices
+/// of each missed use (one expert's slice of each); the bucketed prefill reads a shared block once per chunk, so the
+/// real bus traffic is at most this.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExpertStats {
+    /// Routed uses whose matrices are all in video memory.
+    pub hits: u64,
+    /// Routed uses with a matrix in pinned host memory.
+    pub misses: u64,
+    /// Stored bytes read from pinned host memory for the misses.
+    pub read_bytes: u64,
+}
+
+/// The per-model counter: the counts of one routed row are fixed by the placement at load (the router picks exactly
+/// `used` distinct experts per layer, whatever the ids are), so a step adds `rows` times them. No device readback.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ExpertCount {
+    enabled: bool,
+    per_row: ExpertStats,
+    total: ExpertStats,
+}
+
+impl ExpertCount {
+    /// A counter for a model loaded under an expert budget (`enabled`); without one it counts nothing and reports none.
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ..Self::default()
+        }
+    }
+
+    /// Adds one device MoE layer: `used` routed experts per row, and for each of its gate, up and down matrices whether
+    /// it is in host memory and the bytes of one expert's slice of it.
+    pub(crate) fn add_layer(&mut self, used: u64, mats: [(bool, u64); 3]) {
+        if !self.enabled {
+            return;
+        }
+        let host_bytes: u64 = mats.iter().filter(|m| m.0).map(|m| m.1).sum();
+        if mats.iter().any(|m| m.0) {
+            self.per_row.misses += used;
+            self.per_row.read_bytes += used * host_bytes;
+        } else {
+            self.per_row.hits += used;
+        }
+    }
+
+    /// Counts `rows` token rows through the device layers.
+    pub(crate) fn note_rows(&mut self, rows: u64) {
+        if self.enabled {
+            self.total.hits += rows * self.per_row.hits;
+            self.total.misses += rows * self.per_row.misses;
+            self.total.read_bytes += rows * self.per_row.read_bytes;
+        }
+    }
+
+    /// The counts since the last call, then zero; `None` when the model was loaded without an expert budget.
+    pub(crate) fn take(&mut self) -> Option<ExpertStats> {
+        self.enabled.then(|| std::mem::take(&mut self.total))
     }
 }
 
