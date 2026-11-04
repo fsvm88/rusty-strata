@@ -842,3 +842,12 @@ Status values: todo / in progress / done / blocked (needs a user decision).
 - Added since the entry above: server passes `--kv-resident` to the HIP engine (stale refusal removed); S17 `LayerPlan` built once at load and driving the layer loops of all five architectures (byte-identical on the synthetic snapshot); HIP decode attention kernel parallelised bit-identically (golden test, ~7% at 1024 cells; the position cost is mostly elsewhere, CPU-tail layers not yet separated); the 525 vs 112 ms/token decode gap is prompt length, not a regression; real-file MTP (acceptance 45-52%, ~half the plain speed on CPU and HIP, text equal) and `--kv-resident` timings recorded in ADR 0019.
 - Still open: CPU-tail attention cost at long context (profile it), bucketed tile kernel slow per call, Mixtral/Qwen2 bucketed path, `serve --device hip --kv-resident` untested on the large file, MTP/vocab tested on 3 prompts only. Blocked/needs the user: WGSL vs ADR 0002, omp/pi/Hermes/OpenClaw config formats, deepseek2/3 and gpt-oss, S18 vision (skipped by the user), CPU phase split (ADR 0020 policy), HIP expert counters.
 - The user asked for the machine to be shut down after this commit.
+
+## S08-R013 wiring (branch worktree-agent-a258ff21f7b55b010, Haiku worker)
+- Commits: 71b89e2 (strata-gpu: expert counts carry over, failed rebuild keeps the history), 944ef09 (config keys
+  `device.expert_adapt_every` / `expert_adapt_max_swaps` / `expert_profile_save`), e354c7c (strata-gpu: staged
+  `truncate_to` rolls back every layer's stack; test fails without it), d20bd70 (server: pass at request start,
+  profile save on unload and drop, counts carry over, `gpu_expert_tier.rs`, five tests, each mutation-checked).
+- Found: a second request on a staged expert-cache engine was wrong before the fix (pre-existing).
+- Open: no real-file run of the tier; no measured pass cost; default swaps 8 unmeasured; no periodic profile save
+  (`expert_profile_save_every`); HIP refuses the keys (no swap path).
