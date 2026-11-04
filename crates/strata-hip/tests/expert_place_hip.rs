@@ -661,6 +661,55 @@ fn the_unaligned_experts_are_padded_in_their_slots() {
     }
 }
 
+// covers ADR 0021 (partial split): the device layers are planned and the CPU tail is untouched, bit for bit
+#[test]
+fn a_partial_split_places_only_the_device_layers() {
+    let name = "a_partial_split_places_only_the_device_layers";
+    if !hip_or_skip(name) {
+        return;
+    }
+    let (set, n) = fixture_set(Arch::Qwen3, Quant::Mixed);
+    let split = n - 1;
+    let feed = |hip: Hip| -> (Vec<Vec<f32>>, PlacementReport) {
+        let mut m = HipQwen3Moe::load_split(hip, &set, CTX, split).expect("load");
+        m.prefill(&TOKENS[..PREFILL]).expect("prefill");
+        let steps: Vec<Vec<f32>> = TOKENS[PREFILL..]
+            .iter()
+            .map(|&t| m.forward(t).expect("forward"))
+            .collect();
+        (steps, m.hip().expert_placement_report())
+    };
+    let (want, _) = feed(Hip::open().expect("HIP opens"));
+    let total = all_slot_bytes(&set, split, 8);
+    let spec = Spec::Placed {
+        budget: total / 2,
+        profile: random_profile(n, 8, 31),
+        segment: segment_for(&set, 3),
+    };
+    let (got, report) = feed(load_hip(&spec));
+    for (i, (x, y)) in got.iter().zip(&want).enumerate() {
+        let bad = x
+            .iter()
+            .zip(y)
+            .filter(|(p, q)| p.to_bits() != q.to_bits())
+            .count();
+        assert_eq!(bad, 0, "partial split, step {i}: {bad} logits differ");
+    }
+    assert_eq!(
+        report.mats.len(),
+        3 * split,
+        "only the device layers are published"
+    );
+    assert!(
+        report.resident.iter().all(|&(l, _)| (l as usize) < split),
+        "the resident experts are on the device layers"
+    );
+    assert!(
+        !report.resident.is_empty(),
+        "some device-layer expert is resident"
+    );
+}
+
 // covers ADR 0021 D8: the placed logits are the CPU engine's, bit for bit, on the Q8_0 file (exact kernels)
 #[test]
 fn the_placed_logits_equal_the_cpu_engine_on_the_q8_0_file() {
