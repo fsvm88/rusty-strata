@@ -449,7 +449,13 @@ over the 6 GB default but inside the 12 GB allowance the user gave for these run
 |---|---|---|---|---|
 | plain | 1.92 (1.86..1.96) | - | - | (reference) |
 | `--mtp` | 0.84 (0.54..0.94) | 1608 / 758 | 47.1% (36.4% to 55.3% by prompt) | yes, all nine |
-| `--mtp --mtp-draft-vocab` | not run (stopped at the start of the config, per the coordinator's direction) | - | - | - |
+| `--mtp --mtp-draft-vocab` (`data/draft_vocab.bin`, English + CJK, 106,299 ids) | 0.82 (0.56..0.97) | 1653 / 742 | 44.9% (34.1% to 54.8% by prompt) | yes, all nine |
+
+The vocab row is a later run with the same pack, prompts, nonce, split and budget, the same `strata` build
+as the `--mtp` row above (binary md5 d210d22e, copied to scratch), so the vocab flag is the only change. Its plain
+comparison is the plain row above; the text comparison is against the plain run of the same prompts. Stated as measured:
+the pooled median is 0.82 against 0.84 for `--mtp` (within the spread: 0.56..0.97 against 0.54..0.94), and acceptance
+is 44.9% against 47.1%. Per-prompt acceptance: 48.8%, 34.1%, 54.8% (no-vocab: 52.4%, 36.4%, 55.3%).
 
 **Protocol corrections (stated, not hidden).** The first HIP plain attempt repeated the warm-up prompt and the device
 reused the whole prompt (`cached_tokens` 54 on that repeat), so its numbers were discarded. The runs above add a
@@ -459,10 +465,13 @@ and HIP texts therefore differ (different leading line), so text equality is che
 
 **What this says.** On this pack and these prompts, MTP drafting gives about 47 to 52% acceptance but roughly halves
 decode speed on both the CPU and HIP (1.96 to 0.98 tok/s; 1.92 to 0.84 tok/s), and the draft vocabulary changes neither
-the speed nor the greedy text in the three requests measured. The accepted fraction on the English prompts is about the
+the speed nor the greedy text in the three CPU requests measured, and on HIP (nine requests, below) the vocab config
+gives the same text and no visible speed change either. The accepted fraction on the English prompts is about the
 same as the earlier server runs on prose and code. The CPU and HIP plain rates are equal within the run-to-run spread.
 Limits: three prompts; medians over three reps of each prompt; one server start per config; the MTP runs overlapped a
-load average of about 17; the vocab HIP config was not run; no timing for a longer context.
+load average of about 17 (the HIP vocab run had no foreign KFD process; VRAM about 5.7 GB for the process at the plan
+budget); the vocab HIP config is three prompts x three reps like the others (nine measured requests), but not repeated
+with a second server start; no timing for a longer context.
 
 ## Addendum (fifth pass): the 525 ms/token decode is prompt length, not a regression
 
