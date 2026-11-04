@@ -50,7 +50,7 @@ struct RowSel {
     const uint8_t* const* eptrs;  // per expert: its bytes (nullptr = the stride arithmetic above)
 };
 
-// The host (`RowSel::with_experts`, `with_expert_table`) and the device layouts must agree.
+// The host (`RowSel::with_experts`, `RowSel::with_table`) and the device layouts must agree.
 static_assert(sizeof(RowSel) == 48, "RowSel layout (ADR 0021): mirrored in batch.rs");
 static_assert(__builtin_offsetof(RowSel, eptrs) == 40, "RowSel layout (ADR 0021): mirrored in batch.rs");
 

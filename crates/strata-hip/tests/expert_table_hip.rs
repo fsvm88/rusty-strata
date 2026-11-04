@@ -424,7 +424,7 @@ fn a_mixed_table_of_device_copies_and_pinned_rows_is_bit_identical_to_the_offloa
     }
 }
 
-// covers S19-R102 (the bucketed prefill is qwen3moe's)
+// covers S08-R012 (the bucketed prefill is qwen3moe's)
 #[test]
 fn the_expert_bucketed_prefill_reads_the_table_too() {
     let name = "the_expert_bucketed_prefill_reads_the_table_too";
