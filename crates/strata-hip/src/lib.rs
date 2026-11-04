@@ -173,6 +173,24 @@ pub struct Hip {
     /// force for this device's models.
     rope_args: std::sync::Mutex<Option<strata_engine::rope::RopeScalingArgs>>,
     rope: std::sync::Mutex<strata_engine::rope::RopeScaling>,
+    /// The test-only expert-table layout (ADR 0021 stage 1): `None` in production, so no table is built.
+    expert_table: std::sync::Mutex<Option<ExpertTableLayout>>,
+    /// Expert tables uploaded to the device so far.
+    expert_tables: std::sync::atomic::AtomicU64,
+}
+
+/// How the test switch [`Hip::set_expert_table_layout`] lays out a routed expert tensor (ADR 0021 stage 1). Test only:
+/// production never sets it, and the default path builds no table.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertTableLayout {
+    /// Expert `e` stored at slot `e`, with the table pointing at it (the table's identity).
+    Identity,
+    /// Expert `e` stored at a seeded cyclic permutation of the slots (every expert moves; the table maps it back).
+    Permuted(u64),
+    /// Expert `e` stored at slot `e`, and every other expert also copied to device memory: the table points at the device
+    /// copy for those and at the tensor's own (possibly pinned host) bytes for the rest.
+    Mixed(u64),
 }
 
 impl fmt::Debug for Hip {
@@ -226,6 +244,8 @@ impl Hip {
             ],
             rope_args: std::sync::Mutex::new(None),
             rope: std::sync::Mutex::new(strata_engine::rope::RopeScaling::none()),
+            expert_table: std::sync::Mutex::new(None),
+            expert_tables: std::sync::atomic::AtomicU64::new(0),
             info: DeviceInfo {
                 name,
                 total_bytes: total,
@@ -409,6 +429,38 @@ impl Hip {
     #[must_use]
     pub fn offloaded_expert_bytes(&self) -> u64 {
         self.offloaded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test switch (ADR 0021 stage 1): the routed expert tensors loaded from now on are published with a device pointer
+    /// table in `layout`; `None` (the default, and production) loads them as before, with no table.
+    #[doc(hidden)]
+    pub fn set_expert_table_layout(&self, layout: Option<ExpertTableLayout>) {
+        *self
+            .expert_table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = layout;
+    }
+
+    /// Expert tables uploaded to the device on this handle (ADR 0021 stage 1): zero unless the test switch was set.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn expert_tables_built(&self) -> u64 {
+        self.expert_tables
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The layout the test switch asks for, if any.
+    pub(crate) fn expert_table_layout(&self) -> Option<ExpertTableLayout> {
+        *self
+            .expert_table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Counts one uploaded expert table.
+    pub(crate) fn note_expert_table(&self) {
+        self.expert_tables
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether `bytes` of one expert tensor still fit the video-memory budget (and takes them); `false` places the
@@ -2027,6 +2079,31 @@ impl Buffer {
     #[must_use]
     pub fn is_host(&self) -> bool {
         self.host
+    }
+
+    /// The address the kernels read the allocation at (video or pinned host memory). Test support for the expert table
+    /// (ADR 0021 stage 1): the table entries are such addresses.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn address(&self) -> usize {
+        self.ptr as usize
+    }
+
+    /// A non-owning view of `bytes` bytes at `ptr`, in video memory or pinned host memory (`host`): the host path of a
+    /// tabled expert (ADR 0021 stage 1) passes it to the `_at` kernels. The view frees nothing when dropped.
+    pub(crate) fn borrowed(
+        ptr: *mut std::os::raw::c_void,
+        bytes: usize,
+        host: bool,
+    ) -> std::mem::ManuallyDrop<Self> {
+        std::mem::ManuallyDrop::new(Self {
+            ptr,
+            bytes,
+            host,
+            packed: false,
+            pack_code: 0,
+            aux: None,
+        })
     }
 }
 

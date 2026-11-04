@@ -27,7 +27,14 @@ pub struct RowSel {
     eslot: i32,
     eid_stride: i32,
     per_expert: usize,
+    /// The expert table (ADR 0021 stage 1): with `eids` set, expert `e`'s bytes are at `eptrs[e]`. Null: the stride.
+    eptrs: *const *const u8,
 }
+
+// The kernel's `RowSel` (`kernels.hip`) has the same layout: four ints, the id pointer, two ints, the stride, then the
+// table pointer at byte 40 (both sides assert it).
+const _: () = assert!(std::mem::size_of::<RowSel>() == 48);
+const _: () = assert!(std::mem::offset_of!(RowSel, eptrs) == 40);
 
 impl RowSel {
     /// `rows` tokens whose activations are `x_stride` values apart (and `xd_stride` quantisation scales apart) and whose
@@ -43,6 +50,7 @@ impl RowSel {
             eslot: 0,
             eid_stride: 0,
             per_expert: 0,
+            eptrs: std::ptr::null(),
         }
     }
 
@@ -59,6 +67,15 @@ impl RowSel {
         self.eslot = slot as i32;
         self.eid_stride = id_stride as i32;
         self.per_expert = per_expert;
+        self
+    }
+
+    /// Reads the experts through `table` (ADR 0021 stage 1) instead of the stride of [`Self::with_experts`]: `table`
+    /// holds one device address (8 bytes) per expert, and expert `e`'s bytes are at the address in entry `e`. The stride
+    /// stays set, so a launch that ignored the table would read the stride layout.
+    #[must_use]
+    pub fn with_table(mut self, table: &Buffer) -> Self {
+        self.eptrs = table.ptr.cast();
         self
     }
 }
@@ -744,6 +761,7 @@ impl Hip {
         pair_div: usize,
         np: usize,
         tiles: &ExpertTiles,
+        table: Option<&Buffer>,
     ) -> Result<(), HipError> {
         let ty = match kind {
             GgmlType::Q4K => 12,
@@ -763,11 +781,15 @@ impl Hip {
         }
         // SAFETY: the caller sized `xd`/`xq` for the activation rows, `y` for `np` rows of `n_out`, and `w` for the
         // experts of `per_expert` bytes; the tile table is the buffers `expert_tiles` allocated.
+        // the expert table (ADR 0021 stage 1) when given: the kernels read each tile's expert bytes through it
+        let eptrs: *const *const u8 =
+            table.map_or(std::ptr::null(), |t| t.ptr.cast::<*const u8>().cast_const());
         check("bucket_matvec", unsafe {
             ffi::strata_hip_bucket_matvec(
                 ty,
                 w.ptr.cast(),
                 per_expert,
+                eptrs,
                 xd.ptr.cast(),
                 xq.ptr.cast(),
                 y.ptr.cast(),

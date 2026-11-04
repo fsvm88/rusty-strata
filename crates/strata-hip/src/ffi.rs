@@ -502,6 +502,7 @@ unsafe extern "C" {
         ty: c_int,
         w_base: *const u8,
         per_expert: usize,
+        eptrs: *const *const u8,
         xd: *const f32,
         xq: *const i8,
         y: *mut f32,

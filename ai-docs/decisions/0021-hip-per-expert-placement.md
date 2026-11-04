@@ -1,9 +1,10 @@
 # ADR 0021: HIP per-expert placement, device-side expert table, and swaps
 
-Status: **proposed (design draft, nothing built)**. Refines the seventh addendum of ADR 0019 (which
-says there is no HIP swap) and ports S08-R011/R012/R013/R016 to the HIP backend. Evidence and the site inventory are in
-`ai-docs/research/hip-expert-placement-sites.md` (line references there; verified in source, not run). Numbers below are
-estimates unless marked measured.
+Status: **proposed (design draft); stage 1 built (the indirection with the identity placement, test
+switch only; synthetic evidence; see "Stage 1 built" below). Stages 2-5 not started.** Refines the seventh addendum of
+ADR 0019 (which says there is no HIP swap) and ports S08-R011/R012/R013/R016 to the HIP backend. Evidence and the site
+inventory are in `ai-docs/research/hip-expert-placement-sites.md` (line references there). Numbers below are estimates
+unless marked measured.
 
 ## Context
 
@@ -209,11 +210,83 @@ start, as `gpu.rs:546` does. Use the D9 metrics.
 - Real file under the 6 GB cap (Qwen3-30B Q4_K_M): the profile, the timings, the hit rates and the memory. Swift is out
   of scope for per-expert placement (D4); Qwen3.6 and Mixtral are optional checks.
 
+## Stage 1 built (synthetic evidence only)
+
+What is in the tree (commits `4a7a5ce`, `d68384d`, `b9fb929`, and the docs commit):
+- The kernels read the table. `RowSel` has `eptrs` after `per_expert` (48 bytes; `static_assert`s in `kernels.hip` and a
+  `const` assert in `batch.rs`). `sel_weights` returns `eptrs[eid]` when the table is set and the stride otherwise. The
+  two bucketed kernels read `eptrs[tile_expert[tile]]` the same way. `plain_sel` sets `eptrs = nullptr`. The tiled
+  guard in `launch_q8k` also requires `eptrs == nullptr`. `RowSel::with_table` sits on top of `with_experts`, so the
+  table path keeps the stride too.
+- The host path: `Mat::matvec(Some(e))` resolves the expert's bytes from its own host map (address and pinned flag per
+  expert) and passes a non-owning `Buffer` view (`Buffer::borrowed`, which frees nothing) to the unchanged `_at` kernels.
+  The Iq4Nl/Q2_0 branch takes the same view.
+- Only routed tensors get a table (`load_expert` with more than one expert); the shared expert is loaded with `load` and
+  never has one. A table is built only when the test switch `Hip::set_expert_table_layout` is set (`#[doc(hidden)]`,
+  production never sets it). `Hip::expert_tables_built()` counts the uploads. A tabled matrix refuses a rows call without
+  ids (`matvec_rows` with `experts = None`).
+- Layouts for the test switch: `Identity` (the table of today's placement), `Permuted(seed)` (every expert stored in
+  another slot, one seeded cycle, so no fixed point), `Mixed(seed)` (the even or odd experts also copied to device
+  memory, and the table points at the copy for those and at the tensor's own bytes for the rest).
+- The table is 8 bytes per expert on the device (`Mat::table`, boxed so the production `Mat` does not grow).
+
+Verified (`crates/strata-hip/tests/expert_table_hip.rs`, synthetic fixtures, RX 9070 XT; each run once with
+`--test-threads=1`, all passing):
+- The 17 exact kinds (F32, F16, BF16, Q8_0, Q2_0, IQ4_NL, Q2_K..Q6_K, IQ2_XXS, IQ3_XXS, IQ2_S, IQ3_S, IQ1_M, IQ4_XS)
+  through `Hip::matvec_rows`, one row and three rows, the table on a derangement of the experts against the stride path
+  on the unpermuted tensor, bit for bit.
+- Whole models, five architectures, full split and partial split (the last layer on the CPU, which sends the device
+  layers down the per-token path), offload off and on (`AllHost`, and `FirstResident`, where layer 0's gate and up are
+  resident): the identity, permuted and mixed tables give the stride path's logits (every step) and slot file, bit for
+  bit. The table count is three per device layer, so the shared expert has none.
+- qwen3moe with Q4_K experts offloaded: the bucketed prefill (8 rows, enabled and offloaded per the model's own reports)
+  with the identity, permuted and mixed tables, bit for bit.
+- No table without the switch (`the_default_path_builds_no_expert_table`).
+
+Mutation checks (each applied once, its test run, then restored from the committed file; all restored, `git status` clean):
+
+| Mutant | Caught by |
+|---|---|
+| M1 `sel_weights` ignores the table | permuted, bucketed, kernel test (identity and mixed pass: their storage is the stride order, as the design says) |
+| M2 the bucketed Q8_K kernel ignores the table | permuted, bucketed |
+| M3 table entry off by one expert (device and host map) | identity, permuted, mixed, bucketed |
+| M4 host path reads entry 0 | identity, permuted, mixed (the host path is reached in the partial split; the test does not say which device layers took it) |
+| M5 shared expert gets a table | identity, permuted, mixed, bucketed (refused with an error on its first matvec) |
+| M6 default load builds an identity table | the default-path test |
+| M7 a device copy holds another expert's bytes | mixed, bucketed |
+| M8 Rust `offset_of!(RowSel, eptrs)` wrong | compile error (E0080) |
+| M8c C `static_assert` wrong | hipcc error |
+| M10 the `up` table takes the `gate` slot order | permuted, bucketed |
+
+Not mutated: the tiled-guard change (`eptrs == nullptr` in `launch_q8k`). It is an equivalent mutant on every path built
+here, because a table is only ever set together with `eids` (`with_table` requires `with_experts`), so the guard's value
+does not change; it guards a call shape nothing builds yet. The "wrong matrix's table" case is M10 (a table built from
+another matrix's layout), not a call site that swaps two matrices' tables: a table belongs to its `Mat`, and no code
+path hands one matrix another's table.
+
+Default-path cost (`the_default_decode_ms_per_token_on_the_synthetic_file`, release, synthetic qwen3moe with Q4_K experts,
+8 layers, 64 experts, 8 used, width 512, 100-token decode after a 4-token prompt, the median of 5 runs of 100 tokens per
+process; the card idle, `rocm-smi` 0%): the baseline binary (before this stage) and the stage 1 binary, alternated,
+10 process pairs each. Baseline medians of the process medians: 3.466 ms/token (range 3.464 to 3.535); with the table
+code: 3.470 ms/token (range 3.468 to 3.476). Difference about +0.1%, under the 1% threshold (Q7). The earlier pairs,
+run while another session had the card busy (76% GPU use), spread from 3.5 to 20 ms/token and showed nothing, and were
+discarded. The timing is of a launch-bound 8-layer synthetic model; a real Qwen3-30B file is not measured.
+Because the cost is under the threshold, the uniform branch in `sel_weights` and the bucketed kernels is kept, and no
+separate kernel specialisation is compiled.
+
+Built with the stub too: `ROCM_PATH=/nonexistent cargo test -p strata-hip --no-run` (a separate target dir) exits 0 with
+no warnings.
+
+Not done (stage 1 is open on these): no resource-usage comparison of the changed kernels (`-Rpass-analysis`); no
+measurement of the offloaded decode with a table; no real-file run; the bucketed path is covered only in qwen3moe (the
+only family with a bucketed kernel); the `qwen4exp` decode through `moe4` is covered by the partial split only when the
+device layers take the per-token path (the test asserts the tables and the output, not which host route ran).
+
 ## Cost (not measured)
 
 - Default decode (no expert cache): the `eptrs == nullptr` branch is taken uniformly per block, and nothing else changes.
-  Measured: no. A claim needs the `measure_the_tier_cost_on_the_synthetic_file` pattern (`strata-server/tests/hip_expert_tier.rs:386`)
-  and a repeated `bench_hip.rs` run, both before stage 1 merges. The acceptance threshold is Q8.
+  **Measured (stage 1, synthetic, not the real file):** +0.1% (see "Stage 1 built"), under the 1% threshold,
+  so the branch stays and no separate specialisation was compiled. The real-file `bench_hip.rs` run is not done.
 - Offloaded decode: the table adds one load per routed block. The larger effect is the bus traffic of the misses, which
   depends on the hit rate the profile reaches. Not measured.
 - Swap pass: bytes per pass at most `max_swaps` times the layers times the slot bytes. For a uniform Q4_K 2.53 MiB
