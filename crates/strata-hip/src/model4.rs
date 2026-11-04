@@ -15,6 +15,7 @@
 use strata_engine::model4::{PleHp, Qwen4Exp};
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
+use crate::expert_place;
 use crate::model35::Moe35;
 use crate::qwen3moe::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
 use crate::{
@@ -466,6 +467,8 @@ impl<'a> HipQwen4<'a> {
                 .max(h.hc * h.n_embd)
                 .max(h.rank),
         };
+        // ADR 0021 stage 2: with a profile, the device layers' experts are placed one by one (None: as before)
+        let planned = expert_place::plan_model(&hip, set, mask, h.n_expert)?;
         let mut layers: Vec<Option<Layer4>> = (0..h.n_layer).map(|_| None).collect();
         let mut states: Vec<Option<State4>> = (0..h.n_layer).map(|_| None).collect();
         for il in 0..h.n_layer {
@@ -617,29 +620,38 @@ impl<'a> HipQwen4<'a> {
                     h.n_expert,
                     1,
                 )?,
-                gate: Mat::load_expert(
+                gate: Mat::load_routed(
                     &hip,
                     set,
+                    planned.as_ref(),
                     &t("ffn_gate_exps.weight"),
                     h.n_embd,
                     h.n_ff,
                     h.n_expert,
+                    il,
+                    0,
                 )?,
-                up: Mat::load_expert(
+                up: Mat::load_routed(
                     &hip,
                     set,
+                    planned.as_ref(),
                     &t("ffn_up_exps.weight"),
                     h.n_embd,
                     h.n_ff,
                     h.n_expert,
+                    il,
+                    1,
                 )?,
-                down: Mat::load_expert(
+                down: Mat::load_routed(
                     &hip,
                     set,
+                    planned.as_ref(),
                     &t("ffn_down_exps.weight"),
                     h.n_ff,
                     h.n_embd,
                     h.n_expert,
+                    il,
+                    2,
                 )?,
                 sh_gate: Mat::load(&hip, set, &t("ffn_gate_shexp.weight"), h.n_embd, h.n_sh, 1)?,
                 sh_up: Mat::load(&hip, set, &t("ffn_up_shexp.weight"), h.n_embd, h.n_sh, 1)?,
@@ -753,7 +765,8 @@ impl<'a> HipQwen4<'a> {
                     .all(|m| m.exact())
             });
         // the placement of every device layer's routed experts (S23-R018): fixed at load
-        let mut experts = ExpertCount::new(hip.expert_offload_set());
+        // a per-expert placement counts its uses on the device (ADR 0021 D9): the per-tensor count stays off
+        let mut experts = ExpertCount::new(hip.expert_offload_set() && planned.is_none());
         for l in layers.iter().flatten() {
             experts.add_layer(
                 h.n_used as u64,
@@ -764,6 +777,7 @@ impl<'a> HipQwen4<'a> {
                 ],
             );
         }
+        let placed = planned.as_ref().map(expert_place::Account::new);
         let routes = RouteCounts::new(&hip, h.n_layer, h.n_expert)?;
         let chunk = if exact {
             Some(Chunk4::new(&hip, &shape)?)
@@ -802,6 +816,7 @@ impl<'a> HipQwen4<'a> {
             phase_ns: [0; 4],
             experts,
             routes,
+            placed,
             host_select: false,
         };
         model.reset();
@@ -831,22 +846,33 @@ impl<'a> HipQwen4<'a> {
 
     /// The routed-expert counts since the last call, then zero (S23-R018); `None` without an expert budget.
     pub fn take_expert_stats(&mut self) -> Option<ExpertStats> {
-        self.experts.take()
+        match &self.placed {
+            // a failed counter readback reports nothing for the request (ADR 0021 D9)
+            Some(a) => a.take_stats(&self.hip, self.routes.as_ref()).ok().flatten(),
+            None => self.experts.take(),
+        }
     }
 
     /// The routed-expert counts of every layer, layer-major, since the last call (S08-R013); `None` unless counting is on
     /// (`HipEngine` enables it with the tier). Reads and zeroes the device counters (one download).
     pub fn take_route_counts(&self) -> Result<Option<Vec<u64>>, HipError> {
-        self.routes.as_ref().map(|r| r.take(&self.hip)).transpose()
+        match &self.placed {
+            Some(a) => a.take_counts(&self.hip, self.routes.as_ref()),
+            None => self.routes.as_ref().map(|r| r.take(&self.hip)).transpose(),
+        }
     }
 
     /// The expert slots of the profile: device layers whose experts are all in video memory, times the experts per
     /// layer. Zero unless counting is on.
     #[must_use]
     pub fn expert_slots(&self) -> u64 {
-        self.routes
-            .as_ref()
-            .map_or(0, |r| self.experts.resident_layers() * r.n_expert() as u64)
+        match &self.placed {
+            Some(a) => self.routes.as_ref().map_or(0, |_| a.slots()),
+            None => self
+                .routes
+                .as_ref()
+                .map_or(0, |r| self.experts.resident_layers() * r.n_expert() as u64),
+        }
     }
     /// The model's layer count.
     #[must_use]
@@ -1497,6 +1523,8 @@ pub struct HipQwen4<'a> {
     host_select: bool,
     /// The device routed-expert counters (S08-R013); `None` unless counting is on.
     routes: Option<RouteCounts>,
+    /// The per-expert placement's accounting (ADR 0021 D9); `None` for the per-tensor placement.
+    placed: Option<expert_place::Account>,
 }
 
 impl HipQwen4<'_> {

@@ -13,8 +13,10 @@
 mod ffi;
 
 mod batch;
+pub mod expert_place;
 mod kvfmt;
 pub use batch::{RowSel, RowsAct};
+pub use expert_place::{DEFAULT_SEGMENT_BYTES, MIN_SEGMENT_BYTES};
 pub use kvfmt::KvSide;
 pub(crate) mod dense_seq;
 pub mod model35;
@@ -177,6 +179,16 @@ pub struct Hip {
     expert_table: std::sync::Mutex<Option<ExpertTableLayout>>,
     /// Expert tables uploaded to the device so far.
     expert_tables: std::sync::atomic::AtomicU64,
+    /// The learned profile of the per-expert placement (ADR 0021 stage 2); `None` keeps the per-tensor placement.
+    expert_profile: std::sync::Mutex<Option<std::sync::Arc<strata_engine::expert_plan::Profile>>>,
+    /// The device segment size of the per-expert placement, bytes (ADR 0021 D5).
+    expert_segment: std::sync::atomic::AtomicU64,
+    /// Host memory the pinned homes must fit in, when set (test override; `None` reads `MemTotal`).
+    host_ram_override: std::sync::Mutex<Option<u64>>,
+    /// Whether a model loaded on this handle was planned per expert.
+    expert_placed: std::sync::atomic::AtomicBool,
+    /// The published placement of the planned model (test support; see [`expert_place::PlacementReport`]).
+    placement_report: std::sync::Mutex<expert_place::PlacementReport>,
 }
 
 /// How the test switch [`Hip::set_expert_table_layout`] lays out a routed expert tensor (ADR 0021 stage 1). Test only:
@@ -246,6 +258,11 @@ impl Hip {
             rope: std::sync::Mutex::new(strata_engine::rope::RopeScaling::none()),
             expert_table: std::sync::Mutex::new(None),
             expert_tables: std::sync::atomic::AtomicU64::new(0),
+            expert_profile: std::sync::Mutex::new(None),
+            expert_segment: std::sync::atomic::AtomicU64::new(expert_place::DEFAULT_SEGMENT_BYTES),
+            host_ram_override: std::sync::Mutex::new(None),
+            expert_placed: std::sync::atomic::AtomicBool::new(false),
+            placement_report: std::sync::Mutex::new(expert_place::PlacementReport::default()),
             info: DeviceInfo {
                 name,
                 total_bytes: total,
@@ -461,6 +478,116 @@ impl Hip {
     pub(crate) fn note_expert_table(&self) {
         self.expert_tables
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Sets the learned profile of the per-expert placement (ADR 0021 stage 2) for the models loaded from now on, or
+    /// clears it (`None`: the per-tensor placement, as before). A profile turns the route counters on: the placement's
+    /// hit and miss counts come from them. It needs the expert budget ([`Self::set_expert_vram_budget`]) at load.
+    pub fn set_expert_profile(&self, profile: Option<strata_engine::expert_plan::Profile>) {
+        let on = profile.is_some();
+        *self
+            .expert_profile
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = profile.map(std::sync::Arc::new);
+        if on {
+            self.set_route_counting(true);
+        }
+    }
+
+    /// The profile set by [`Self::set_expert_profile`].
+    pub(crate) fn expert_profile(
+        &self,
+    ) -> Option<std::sync::Arc<strata_engine::expert_plan::Profile>> {
+        self.expert_profile
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether a model loaded on this handle was placed per expert (the profile was given and planned).
+    #[must_use]
+    pub fn expert_placed(&self) -> bool {
+        self.expert_placed
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test switch (ADR 0021 stage 2): the device segment size of the per-expert placement. Production keeps
+    /// [`DEFAULT_SEGMENT_BYTES`]; the synthetic fixtures are a few KiB per expert, so they set a smaller size to exercise
+    /// several segments per layer. The spec's minimum ([`MIN_SEGMENT_BYTES`]) is not enforced here.
+    #[doc(hidden)]
+    pub fn set_expert_segment_bytes(&self, bytes: u64) {
+        self.expert_segment
+            .store(bytes.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The device segment size of the per-expert placement.
+    pub(crate) fn expert_segment_bytes(&self) -> u64 {
+        self.expert_segment
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The expert budget still unclaimed: `u64::MAX` when none was set.
+    pub(crate) fn expert_budget_now(&self) -> u64 {
+        self.expert_budget
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test switch (ADR 0021 stage 2): the host memory the pinned homes must fit in. `None` restores the default, the
+    /// machine's `MemTotal`.
+    #[doc(hidden)]
+    pub fn set_host_ram_bytes(&self, bytes: Option<u64>) {
+        *self
+            .host_ram_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = bytes;
+    }
+
+    /// The host memory the pinned homes must fit in (the test override, else `MemTotal`), or `None` when unknown.
+    pub(crate) fn host_ram_bytes(&self) -> Option<u64> {
+        let over = *self
+            .host_ram_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        over.or_else(expert_place::host_ram_total)
+    }
+
+    /// Records a planned per-expert placement: marks the handle, counts the non-resident bytes as offloaded (the bucket
+    /// gate and the offload's byte count, ADR 0021 D8), and keeps the resident set for the test report.
+    pub(crate) fn expert_placement_planned(&self, plan: &expert_place::Plan) {
+        self.expert_placed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.offloaded
+            .fetch_add(plan.offloaded, std::sync::atomic::Ordering::Relaxed);
+        let mut r = self
+            .placement_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *r = expert_place::PlacementReport {
+            resident: plan.resident.clone(),
+            resident_bytes: plan.resident_bytes,
+            offloaded_bytes: plan.offloaded,
+            mats: Vec::new(),
+        };
+    }
+
+    /// Records one routed matrix's published placement (test support, ADR 0021 stage 2).
+    pub(crate) fn note_mat_placement(&self, m: expert_place::MatPlacement) {
+        self.placement_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mats
+            .push(m);
+    }
+
+    /// The published placement of the planned model (test support, ADR 0021 stage 2): the resident set the planner chose,
+    /// and each routed matrix's home, table and segments. Empty when no model was planned on this handle.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn expert_placement_report(&self) -> expert_place::PlacementReport {
+        self.placement_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Whether `bytes` of one expert tensor still fit the video-memory budget (and takes them); `false` places the

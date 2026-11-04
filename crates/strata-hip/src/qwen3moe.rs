@@ -14,6 +14,7 @@ use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::batch::ExpertTiles;
 use crate::dense_seq::Kv;
+use crate::expert_place;
 use crate::{
     Buffer, ExpertCount, ExpertStats, ExpertTableLayout, Hip, HipError, RouteCounts, RowSel,
     RowsAct, f32_buffer, f32_buffer_of,
@@ -94,6 +95,35 @@ impl ExpertTable {
     }
 }
 
+/// The Q8_K activation scratch of a K-quant or IQ matrix of `cols` inputs (`None` for the other kinds).
+fn q8k_scratch(
+    hip: &Hip,
+    kind: GgmlType,
+    cols: usize,
+) -> Result<Option<(Buffer, Buffer)>, HipError> {
+    if matches!(
+        kind,
+        GgmlType::Q2K
+            | GgmlType::Q3K
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::Iq2Xxs
+            | GgmlType::Iq3Xxs
+            | GgmlType::Iq2S
+            | GgmlType::Iq3S
+            | GgmlType::Iq1M
+            | GgmlType::Iq4Xs
+    ) {
+        Ok(Some((
+            hip.alloc(cols.div_ceil(256) * 4 * CHUNK_ROWS)?,
+            hip.alloc(cols.div_ceil(256) * 256 * CHUNK_ROWS)?,
+        )))
+    } else {
+        Ok(None)
+    }
+}
+
 /// The slot of each expert under a test layout: expert `e`'s bytes are stored at `perm[e]`. `Permuted` is one cycle
 /// through a seeded order, so every expert moves (no fixed point, which would let a kernel that ignores the table pass).
 fn slot_order(layout: ExpertTableLayout, name: &str, experts: usize) -> Vec<usize> {
@@ -163,6 +193,145 @@ impl Mat {
         Self::load_in(hip, set, name, cols, rows, experts, host, layout)
     }
 
+    /// A routed-expert tensor of `layer` (`matrix` 0 gate, 1 up, 2 down): placed one expert at a time when the model was
+    /// planned per expert (ADR 0021 stage 2), else as [`Self::load_expert`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_routed(
+        hip: &Hip,
+        set: &GgufSet,
+        planned: Option<&expert_place::Plan>,
+        name: &str,
+        cols: usize,
+        rows: usize,
+        experts: usize,
+        layer: usize,
+        matrix: usize,
+    ) -> Result<Self, HipError> {
+        match planned {
+            Some(plan) => {
+                Self::load_planned(hip, set, name, cols, rows, experts, plan, layer, matrix)
+            }
+            None => Self::load_expert(hip, set, name, cols, rows, experts),
+        }
+    }
+
+    /// A routed-expert tensor placed one expert at a time (ADR 0021 stage 2, D1/D4/D5). The pinned home holds the whole
+    /// tensor (read-only from here on, so every expert has a home row). The experts the plan keeps resident are copied,
+    /// in rank order, into the layer's device segments, one allocation per segment. The table publishes each expert's
+    /// address: its slot, or its home row.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_planned(
+        hip: &Hip,
+        set: &GgufSet,
+        name: &str,
+        cols: usize,
+        rows: usize,
+        experts: usize,
+        plan: &expert_place::Plan,
+        layer: usize,
+        matrix: usize,
+    ) -> Result<Self, HipError> {
+        let info = set
+            .tensor_info(name)
+            .ok_or_else(|| HipError::Invalid(format!("missing tensor {name}")))?;
+        let kind = info.ty;
+        let per_expert = rows * Self::row_bytes(kind, cols);
+        let data = set
+            .tensor_data(name)
+            .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
+        if data.len() != per_expert * experts || plan.n_expert != experts {
+            return Err(HipError::Invalid(format!(
+                "{name}: {} bytes for {experts} experts, the placement has {} per layer",
+                data.len(),
+                plan.n_expert
+            )));
+        }
+        let lp = plan
+            .layers
+            .get(layer)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| HipError::Invalid(format!("layer {layer} has no expert placement")))?;
+        let geom = lp.geom[matrix];
+        if geom.per_expert != per_expert {
+            return Err(HipError::Invalid(format!(
+                "{name}: {per_expert} bytes per expert, the placement planned {}",
+                geom.per_expert
+            )));
+        }
+        // the home: the whole tensor in pinned host memory, read over the bus by any expert the table points at it
+        let homes = hip.buffer_host(data)?;
+        let k = lp.per_segment.max(1);
+        let mut segs: Vec<Buffer> = Vec::new();
+        let mut seg_slots = Vec::new();
+        let mut first = 0usize;
+        for n in expert_place::segment_slots(lp.resident.len(), k) {
+            let seg = hip.alloc(n * geom.stride)?;
+            for j in 0..n {
+                let e = lp.resident[first + j];
+                hip.upload_at(
+                    &seg,
+                    j * geom.stride,
+                    &data[e * per_expert..(e + 1) * per_expert],
+                )?;
+            }
+            seg_slots.push(n);
+            first += n;
+            segs.push(seg);
+        }
+        let mut addrs = Vec::with_capacity(experts);
+        let mut on_host = Vec::with_capacity(experts);
+        for e in 0..experts {
+            match lp.slot_of[e] {
+                Some(i) => {
+                    let addr = segs[i / k].address() + (i % k) * geom.stride;
+                    if !addr.is_multiple_of(expert_place::SLOT_ALIGN) {
+                        return Err(HipError::Invalid(format!(
+                            "{name}: expert {e} is at {addr:#x}, not {}-byte aligned",
+                            expert_place::SLOT_ALIGN
+                        )));
+                    }
+                    addrs.push(addr);
+                    on_host.push(false);
+                }
+                None => {
+                    addrs.push(homes.address() + e * per_expert);
+                    on_host.push(true);
+                }
+            }
+        }
+        let bytes: Vec<u8> = addrs
+            .iter()
+            .flat_map(|&a| (a as u64).to_le_bytes())
+            .collect();
+        let dev = hip.buffer(&bytes)?;
+        hip.note_expert_table();
+        hip.note_mat_placement(expert_place::MatPlacement {
+            layer,
+            matrix,
+            per_expert,
+            stride: geom.stride,
+            home: homes.address(),
+            table: addrs.clone(),
+            table_on_host: on_host.clone(),
+            segments: seg_slots,
+            segment_bytes: segs.iter().map(Buffer::bytes).collect(),
+        });
+        let q8k = q8k_scratch(hip, kind, cols)?;
+        Ok(Self {
+            kind,
+            buf: homes,
+            cols,
+            rows,
+            per_expert,
+            q8k,
+            table: Some(Box::new(ExpertTable {
+                dev,
+                host: addrs.into_iter().zip(on_host).collect(),
+                _copies: segs,
+            })),
+        })
+    }
+
     /// As [`Self::load`]; with `host` the weights stay in pinned host memory that the kernels read over the bus (expert
     /// offload). With a `layout` (the test switch) the routed experts are published with a pointer table.
     #[allow(clippy::too_many_arguments)]
@@ -230,27 +399,7 @@ impl Mat {
                 (buf, Some(table))
             }
         };
-        let q8k = if matches!(
-            kind,
-            GgmlType::Q2K
-                | GgmlType::Q3K
-                | GgmlType::Q4K
-                | GgmlType::Q5K
-                | GgmlType::Q6K
-                | GgmlType::Iq2Xxs
-                | GgmlType::Iq3Xxs
-                | GgmlType::Iq2S
-                | GgmlType::Iq3S
-                | GgmlType::Iq1M
-                | GgmlType::Iq4Xs
-        ) {
-            Some((
-                hip.alloc(cols.div_ceil(256) * 4 * CHUNK_ROWS)?,
-                hip.alloc(cols.div_ceil(256) * 256 * CHUNK_ROWS)?,
-            ))
-        } else {
-            None
-        };
+        let q8k = q8k_scratch(hip, kind, cols)?;
         Ok(Self {
             kind,
             buf,
@@ -648,6 +797,8 @@ pub struct HipQwen3Moe<'a> {
     experts: ExpertCount,
     /// The device routed-expert counters (S08-R013); `None` unless counting is on.
     routes: Option<RouteCounts>,
+    /// The per-expert placement's accounting (ADR 0021 D9); `None` for the per-tensor placement.
+    placed: Option<expert_place::Account>,
     shape: Shape,
     pos: usize,
 }
@@ -837,6 +988,9 @@ impl<'a> HipQwen3Moe<'a> {
         } else {
             (None, None)
         };
+        // ADR 0021 stage 2: with a profile, the device layers' experts are placed one by one (None: as before)
+        let device: Vec<bool> = (0..hp.n_layer).map(|il| il < split).collect();
+        let planned = expert_place::plan_model(&hip, set, &device, ne)?;
         let mut layers = Vec::with_capacity(split);
         for il in 0..split {
             let t = |s: &str| format!("blk.{il}.{s}");
@@ -850,9 +1004,39 @@ impl<'a> HipQwen3Moe<'a> {
                 k_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_k_norm.weight"), hd)?)?,
                 ffn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("ffn_norm.weight"), e)?)?,
                 router: Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?,
-                gate: Mat::load_expert(&hip, set, &t("ffn_gate_exps.weight"), e, nff, ne)?,
-                up: Mat::load_expert(&hip, set, &t("ffn_up_exps.weight"), e, nff, ne)?,
-                down: Mat::load_expert(&hip, set, &t("ffn_down_exps.weight"), nff, e, ne)?,
+                gate: Mat::load_routed(
+                    &hip,
+                    set,
+                    planned.as_ref(),
+                    &t("ffn_gate_exps.weight"),
+                    e,
+                    nff,
+                    ne,
+                    il,
+                    0,
+                )?,
+                up: Mat::load_routed(
+                    &hip,
+                    set,
+                    planned.as_ref(),
+                    &t("ffn_up_exps.weight"),
+                    e,
+                    nff,
+                    ne,
+                    il,
+                    1,
+                )?,
+                down: Mat::load_routed(
+                    &hip,
+                    set,
+                    planned.as_ref(),
+                    &t("ffn_down_exps.weight"),
+                    nff,
+                    e,
+                    ne,
+                    il,
+                    2,
+                )?,
             });
         }
         let mut kv = Vec::with_capacity(split);
@@ -869,14 +1053,16 @@ impl<'a> HipQwen3Moe<'a> {
                     .all(|m| m.exact())
             });
         let offloaded = hip.offloaded_expert_bytes();
-        // the placement of every device layer's routed experts (S23-R018): fixed at load
-        let mut experts = ExpertCount::new(hip.expert_offload_set());
+        // the placement of every device layer's routed experts (S23-R018): fixed at load. A per-expert placement counts
+        // its uses on the device instead (ADR 0021 D9), so the per-tensor count stays off for it.
+        let mut experts = ExpertCount::new(hip.expert_offload_set() && planned.is_none());
         for l in &layers {
             experts.add_layer(
                 shape.used as u64,
                 [l.gate.placement(), l.up.placement(), l.down.placement()],
             );
         }
+        let placed = planned.as_ref().map(expert_place::Account::new);
         let routes = RouteCounts::new(&hip, hp.n_layer, ne)?;
         let chunk = if exact {
             Some(ChunkWork::new(
@@ -922,6 +1108,7 @@ impl<'a> HipQwen3Moe<'a> {
             offloaded,
             experts,
             routes,
+            placed,
             shape,
             pos: 0,
         })
@@ -950,22 +1137,33 @@ impl<'a> HipQwen3Moe<'a> {
     /// The routed-expert counts since the last call, then zero (S23-R018). `None` when the model was loaded without an
     /// expert budget. Counts every token row the device layers route, prompt rows included; no device readback.
     pub fn take_expert_stats(&mut self) -> Option<ExpertStats> {
-        self.experts.take()
+        match &self.placed {
+            // a failed counter readback reports nothing for the request (ADR 0021 D9)
+            Some(a) => a.take_stats(&self.hip, self.routes.as_ref()).ok().flatten(),
+            None => self.experts.take(),
+        }
     }
 
     /// The routed-expert counts of every layer, layer-major, since the last call (S08-R013); `None` unless counting is on
     /// (`HipEngine` enables it with the tier). Reads and zeroes the device counters (one download).
     pub fn take_route_counts(&self) -> Result<Option<Vec<u64>>, HipError> {
-        self.routes.as_ref().map(|r| r.take(&self.hip)).transpose()
+        match &self.placed {
+            Some(a) => a.take_counts(&self.hip, self.routes.as_ref()),
+            None => self.routes.as_ref().map(|r| r.take(&self.hip)).transpose(),
+        }
     }
 
     /// The expert slots of the profile: device layers whose experts are all in video memory, times the experts per
-    /// layer. Zero unless counting is on.
+    /// layer. Zero unless counting is on. Under a per-expert placement, the experts placed in video memory.
     #[must_use]
     pub fn expert_slots(&self) -> u64 {
-        self.routes
-            .as_ref()
-            .map_or(0, |r| self.experts.resident_layers() * r.n_expert() as u64)
+        match &self.placed {
+            Some(a) => self.routes.as_ref().map_or(0, |_| a.slots()),
+            None => self
+                .routes
+                .as_ref()
+                .map_or(0, |r| self.experts.resident_layers() * r.n_expert() as u64),
+        }
     }
 
     /// Whether the routed experts of every device layer are eligible for the expert-bucketed path (Q4_K, Q5_K or Q6_K
