@@ -668,15 +668,17 @@ softmax groups, so the device list is ascending, exactly as `selection` sorts it
   and random in range, scores from continuous, few-level, all-zero, all-equal, `+inf`/`-0.0` mixes, 332 with ties): 0 differing
   cell sets and 0 differing rank vectors against `selection` and a CPU sort; the 2051 budget edge (dense refusal at 2051,
   identical selections at 2052..2200); the ascending order under full ties.
-- `crates/strata-hip/tests/qwen4_synth_qsa.rs`: the same synthetic `qwen4exp` run on the device and on the host switch:
-  bit-identical logits at every position (40 tokens, width 7: 0 differing elements; 2060 tokens past the 2051 budget,
-  `top_k = 2048`, 18 selections: 0 differing elements), identical recorded cell sets and scores, and the device cells equal
-  `selection` over the recorded scores.
+- `crates/strata-hip/tests/qwen4_synth_qsa.rs`: the same synthetic `qwen4exp` run on the device and on the host switch, in two
+  configurations: every layer on the device, and layer 0 on the CPU (the layer split the real pack runs under the 6 GB cap;
+  there the per-token path serves every position). Logits are bit-identical at every position with recording off (the shipped
+  default) and on (40 tokens, width 7; 2060 tokens past the 2051 budget, `top_k = 2048`, 18 selections): 0 differing elements
+  in all four runs. The recorded cell sets and scores are identical and the device cells equal `selection` over the scores.
 - Mutations (one each, restored, diff clean): tie-break flipped (kernel tests fail: 318 differing sets), partial block
-  from its end (258 differing sets), tail dropped (kernel and both engine tests fail; logits differ), offset off by one
-  (kernel tests fail). Survived: the per-token dense guard `>` changed to `>=`. The engine tests never reach that comparison
-  with `n_cells == width` on the per-token path, because positions up to the width run through the token-batched path
-  (`chunk_ok`); the kernel-level refusal at `n_cells == width` is tested directly.
+  from its end (258 differing sets), tail dropped (kernel and engine tests fail; logits differ, 3072 elements on the
+  40-token run), offset off by one (kernel tests fail), and the per-token dense guard `>` changed to `>=` (caught on the
+  layer-split run: the device refuses the 7-cell selection, `hip forward: Invalid(...)` at position 6). The first engine
+  test version ran only the all-device model, where positions up to the width go through the token-batched path, so the
+  guard was not reached there; the split configuration closes that gap.
 
 **Readback avoided (exact arithmetic, per sparse layer per token).** The block-score download was `4 * floor(n_cells / ratio)`
 bytes and the cell-list upload `4 * width` bytes. At the 2060-token example (`ratio` 4, 515 blocks, width 2051): 2060 bytes

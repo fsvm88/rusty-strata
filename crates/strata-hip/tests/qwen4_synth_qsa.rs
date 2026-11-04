@@ -222,87 +222,6 @@ fn hip_or_skip() -> bool {
     true
 }
 
-/// Runs `tokens` through one model and returns the logits of every position and the recorded QSA selections.
-fn run(
-    set: &GgufSet,
-    context: usize,
-    host: bool,
-    tokens: &[u32],
-) -> (Vec<Vec<f32>>, Vec<strata_hip::model4::Selection4>, usize) {
-    let hip = Hip::open().expect("hip");
-    let mask = plan_layers(set, context, u64::MAX / 2).expect("plan");
-    let mut model = HipQwen4::load_split(hip, set, context, &mask).expect("hip qwen4");
-    model.debug_host_selection(host);
-    model.debug_record_selections(true);
-    let mut logits = Vec::with_capacity(tokens.len());
-    let mut selections = Vec::new();
-    for &tok in tokens {
-        logits.push(model.forward(tok).expect("hip forward"));
-        // keep the recorded selections of the sparse positions only (the dense ones record nothing)
-        selections.extend(model.debug_last_selections().iter().cloned());
-    }
-    (logits, selections, model.debug_qsa_calls())
-}
-
-fn compare(
-    label: &str,
-    (ratio, width): (usize, usize),
-    dev: (&[Vec<f32>], &[strata_hip::model4::Selection4], usize),
-    host: (&[Vec<f32>], &[strata_hip::model4::Selection4], usize),
-) {
-    let (dl, ds, dcalls) = dev;
-    let (hl, hs, hcalls) = host;
-    assert_eq!(dl.len(), hl.len());
-    let mut logit_diff = 0usize;
-    for (a, b) in dl.iter().zip(hl) {
-        assert_eq!(a.len(), b.len());
-        logit_diff += a
-            .iter()
-            .zip(b)
-            .filter(|(x, y)| x.to_bits() != y.to_bits())
-            .count();
-    }
-    assert_eq!(dcalls, hcalls, "{label}: the same number of selections");
-    assert_eq!(ds.len(), hs.len(), "{label}: recorded selections");
-    let mut cell_diff = 0usize;
-    let mut score_diff = 0usize;
-    let mut cpu_diff = 0usize;
-    for (d, h) in ds.iter().zip(hs) {
-        assert_eq!((d.layer, d.pos), (h.layer, h.pos));
-        if d.cells != h.cells {
-            cell_diff += 1;
-        }
-        if d.scores
-            .iter()
-            .zip(&h.scores)
-            .any(|(x, y)| x.to_bits() != y.to_bits())
-            || d.scores.len() != h.scores.len()
-        {
-            score_diff += 1;
-        }
-        // the device cells are the CPU's selection over the same scores (the reference function, not a re-run)
-        if d.cells != selection(&d.scores, d.pos + 1, ratio, width) {
-            cpu_diff += 1;
-        }
-    }
-    eprintln!(
-        "{label}: {} positions, {} selections; logits differing elements {logit_diff}, cell sets differing {cell_diff}, \
-         score sets differing {score_diff}, device cells differing from the CPU function {cpu_diff}",
-        dl.len(),
-        ds.len()
-    );
-    assert_eq!(
-        logit_diff, 0,
-        "{label}: device and host selection must give bit-identical logits"
-    );
-    assert_eq!(cell_diff, 0, "{label}: the cell sets must be identical");
-    assert_eq!(score_diff, 0, "{label}: the block scores must be identical");
-    assert_eq!(
-        cpu_diff, 0,
-        "{label}: the device cells must be the CPU's selection"
-    );
-}
-
 // Both tests use `ratio = 4`; the width is `top_k + ratio - 1`.
 const RATIO: usize = 4;
 
@@ -328,28 +247,141 @@ fn write_model(c: &Cfg4, tag: &str) -> std::path::PathBuf {
     p
 }
 
+/// One run of the synthetic model: the logits of every position, the recorded QSA selections (when `record` is on) and
+/// the number of QSA selections. `split` puts layer 0 on the CPU, the layer split the real pack runs under the 6 GB cap:
+/// then the per-token path serves every position (the token-batched path needs every layer on the device), including
+/// the positions at the width.
+struct Run {
+    logits: Vec<Vec<f32>>,
+    selections: Vec<strata_hip::model4::Selection4>,
+    calls: usize,
+}
+
+fn run(
+    set: &GgufSet,
+    context: usize,
+    host: bool,
+    record: bool,
+    split: bool,
+    tokens: &[u32],
+) -> Run {
+    let hip = Hip::open().expect("hip");
+    let mut mask = plan_layers(set, context, u64::MAX / 2).expect("plan");
+    if split {
+        mask[0] = false;
+    }
+    let mut model = HipQwen4::load_split(hip, set, context, &mask).expect("hip qwen4");
+    assert_eq!(
+        model.device_layers(),
+        mask.iter().filter(|&&m| m).count(),
+        "the device runs the layers the mask names"
+    );
+    model.debug_host_selection(host);
+    model.debug_record_selections(record);
+    let mut logits = Vec::with_capacity(tokens.len());
+    let mut selections = Vec::new();
+    for &tok in tokens {
+        logits.push(model.forward(tok).expect("hip forward"));
+        if record {
+            selections.extend(model.debug_last_selections().iter().cloned());
+        }
+    }
+    Run {
+        logits,
+        selections,
+        calls: model.debug_qsa_calls(),
+    }
+}
+
+/// The logits of two runs are the same bits at every position and element; returns the count of differing elements.
+fn logit_diffs(dev: &Run, host: &Run) -> usize {
+    assert_eq!(dev.logits.len(), host.logits.len());
+    let mut diff = 0usize;
+    for (a, b) in dev.logits.iter().zip(&host.logits) {
+        assert_eq!(a.len(), b.len());
+        diff += a
+            .iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+    }
+    diff
+}
+
+/// The device and host selections agree: the same cells and scores, and the device cells are the CPU's selection over
+/// the same scores (`strata_engine::qsa::selection`, the reference function). Returns the mismatch counts.
+fn selection_diffs(ratio: usize, width: usize, dev: &Run, host: &Run) -> (usize, usize, usize) {
+    assert_eq!(dev.calls, host.calls, "the same number of selections");
+    assert_eq!(dev.selections.len(), host.selections.len());
+    let (mut cells, mut scores, mut cpu) = (0usize, 0usize, 0usize);
+    for (d, h) in dev.selections.iter().zip(&host.selections) {
+        assert_eq!((d.layer, d.pos), (h.layer, h.pos));
+        if d.cells != h.cells {
+            cells += 1;
+        }
+        if d.scores.len() != h.scores.len()
+            || d.scores
+                .iter()
+                .zip(&h.scores)
+                .any(|(x, y)| x.to_bits() != y.to_bits())
+        {
+            scores += 1;
+        }
+        if d.cells != selection(&d.scores, d.pos + 1, ratio, width) {
+            cpu += 1;
+        }
+    }
+    (cells, scores, cpu)
+}
+
 // covers S19-R111
 #[test]
 fn the_device_selection_gives_the_host_selection_logits_in_the_dense_and_sparse_range() {
     if !hip_or_skip() {
         return;
     }
-    // `top_k = 4`, `ratio = 4`: width 7; from position 7 on the layers select
+    // `top_k = 4`, `ratio = 4`: width 7; from position 7 on the sparse layers select
     let c = cfg(4);
     let p = write_model(&c, "small");
     let set = GgufSet::open(&p).unwrap();
     let tokens: Vec<u32> = (0..40u32).map(|i| (i * 37 + 11) % 90).collect();
-    let (dl, ds, dc) = run(&set, 64, false, &tokens);
-    let (hl, hs, hc) = run(&set, 64, true, &tokens);
-    assert!(
-        dc >= 8,
-        "the selection path must run past the width: {dc} selections"
-    );
-    assert!(
-        ds.iter().all(|s| s.cells.len() == 7),
-        "every selection is the width"
-    );
-    compare("top_k 4", (RATIO, 7), (&dl, &ds, dc), (&hl, &hs, hc));
+    for split in [false, true] {
+        // the shipped default (recording off) must give the host's logits
+        let dev = run(&set, 64, false, false, split, &tokens);
+        let host = run(&set, 64, true, false, split, &tokens);
+        let diff = logit_diffs(&dev, &host);
+        // and the recorded pass checks the cells and scores
+        let dev_r = run(&set, 64, false, true, split, &tokens);
+        let host_r = run(&set, 64, true, true, split, &tokens);
+        let diff_r = logit_diffs(&dev_r, &host_r);
+        let (cells, scores, cpu) = selection_diffs(RATIO, 7, &dev_r, &host_r);
+        eprintln!(
+            "top_k 4 split {split}: {} positions; logits differing elements {diff} (recording off), {diff_r} (recording on); \
+             selections {} (calls {}), differing cell sets {cells}, score sets {scores}, device cells differing from the CPU {cpu}",
+            tokens.len(),
+            dev_r.selections.len(),
+            dev_r.calls
+        );
+        assert!(
+            dev_r.calls >= 8,
+            "the selection path must run past the width: {}",
+            dev_r.calls
+        );
+        assert!(
+            dev_r.selections.iter().all(|s| s.cells.len() == 7),
+            "every selection is the width"
+        );
+        assert_eq!(
+            diff, 0,
+            "split {split}: device and host selection give bit-identical logits"
+        );
+        assert_eq!(diff_r, 0, "split {split}: and with recording on");
+        assert_eq!(
+            (cells, scores, cpu),
+            (0, 0, 0),
+            "split {split}: cells and scores agree with the host and the CPU"
+        );
+    }
     drop(set);
     let _ = std::fs::remove_file(&p);
 }
@@ -360,31 +392,51 @@ fn the_device_selection_gives_the_host_selection_logits_past_the_2051_cell_budge
     if !hip_or_skip() {
         return;
     }
-    // `top_k = 2048`, `ratio = 4`: width 2051. Positions 0..2050 are dense; 2051 is the first position with 2052 cells.
+    // `top_k = 2048`, `ratio = 4`: width 2051. Position 2050 has 2051 cells (dense, not selected); 2051 is the first
+    // position with 2052 cells, and the split run reaches position 2050 on the per-token path too.
     let c = cfg(2048);
     let p = write_model(&c, "budget");
     let set = GgufSet::open(&p).unwrap();
     let tokens: Vec<u32> = (0..2060u32).map(|i| (i * 37 + 11) % 90).collect();
-    let (dl, ds, dc) = run(&set, 2064, false, &tokens);
-    let (hl, hs, hc) = run(&set, 2064, true, &tokens);
-    assert!(
-        dc >= 9,
-        "the sparse layers select at the positions past the budget: {dc}"
-    );
-    assert!(
-        ds.iter().all(|s| s.cells.len() == 2051),
-        "every selection is the 2051-cell width"
-    );
-    assert!(
-        ds.iter().any(|s| s.pos >= 2051),
-        "a selection past the budget ran"
-    );
-    compare(
-        "top_k 2048 (2060 tokens)",
-        (RATIO, 2051),
-        (&dl, &ds, dc),
-        (&hl, &hs, hc),
-    );
+    for split in [true, false] {
+        let dev = run(&set, 2064, false, false, split, &tokens);
+        let host = run(&set, 2064, true, false, split, &tokens);
+        let diff = logit_diffs(&dev, &host);
+        let dev_r = run(&set, 2064, false, true, split, &tokens);
+        let host_r = run(&set, 2064, true, true, split, &tokens);
+        let diff_r = logit_diffs(&dev_r, &host_r);
+        let (cells, scores, cpu) = selection_diffs(RATIO, 2051, &dev_r, &host_r);
+        eprintln!(
+            "top_k 2048 split {split}: {} tokens; logits differing elements {diff} (recording off), {diff_r} (recording on); \
+             selections {} (calls {}), differing cell sets {cells}, score sets {scores}, device cells differing from the CPU {cpu}",
+            tokens.len(),
+            dev_r.selections.len(),
+            dev_r.calls
+        );
+        assert!(
+            dev_r.calls >= 9,
+            "the sparse layers select past the budget: {}",
+            dev_r.calls
+        );
+        assert!(
+            dev_r.selections.iter().all(|s| s.cells.len() == 2051),
+            "every selection is the 2051-cell width"
+        );
+        assert!(
+            dev_r.selections.iter().any(|s| s.pos >= 2051),
+            "a selection past the budget ran"
+        );
+        assert_eq!(
+            diff, 0,
+            "split {split}: device and host selection give bit-identical logits"
+        );
+        assert_eq!(diff_r, 0, "split {split}: and with recording on");
+        assert_eq!(
+            (cells, scores, cpu),
+            (0, 0, 0),
+            "split {split}: cells and scores agree with the host and the CPU"
+        );
+    }
     drop(set);
     let _ = std::fs::remove_file(&p);
 }
