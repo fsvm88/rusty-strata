@@ -895,11 +895,26 @@ fn a_per_expert_placement_is_refused_without_a_budget_or_when_the_homes_do_not_f
     let hip = Hip::open().expect("HIP opens");
     hip.set_expert_vram_budget(u64::MAX / 4);
     hip.set_expert_profile(Some(random_profile(n, 8, 1)));
-    hip.set_host_ram_bytes(Some(1 << 20));
+    // a faked small MemAvailable (1 MiB; the real machine is not read): the refusal names MemAvailable
+    hip.set_host_mem_available_bytes(Some(1 << 20));
     let e = load_error(Arch::Qwen3, hip, &set, n).expect("refused");
     assert!(
-        matches!(e, HipError::Invalid(_)) && e.to_string().contains("do not fit host memory"),
-        "homes that do not fit: {e}"
+        matches!(e, HipError::Invalid(_))
+            && e.to_string()
+                .contains("do not fit the available host memory")
+            && e.to_string().contains("MemAvailable"),
+        "homes that do not fit a faked MemAvailable are refused, and the message names it: {e}"
+    );
+    // the same profile with a faked MemAvailable just above the homes is not refused for memory
+    let hip = Hip::open().expect("HIP opens");
+    hip.set_expert_vram_budget(u64::MAX / 4);
+    hip.set_expert_profile(Some(random_profile(n, 8, 1)));
+    hip.set_host_mem_available_bytes(Some(u64::MAX / 4));
+    let r = load_error(Arch::Qwen3, hip, &set, n);
+    assert!(
+        r.as_ref()
+            .is_none_or(|e| !e.to_string().contains("available host memory")),
+        "a large faked MemAvailable does not refuse the homes: {r:?}"
     );
     // the stage 1 test switch and a profile are exclusive
     let hip = Hip::open().expect("HIP opens");

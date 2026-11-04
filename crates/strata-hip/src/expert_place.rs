@@ -112,13 +112,13 @@ pub struct Plan {
 
 /// Builds the placement of `device`'s layers from `profile` within `budget` bytes of padded slots.
 ///
-/// `geom(layer)` gives the three matrices' geometry of a device layer. `host_ram` is what the pinned homes must fit in.
+/// `geom(layer)` gives the three matrices' geometry of a device layer. `host_avail` is what the pinned homes must fit in.
 ///
 /// # Errors
-/// [`HipError::Invalid`] when the profile's dimensions differ from the model's, or the homes do not fit `host_ram`.
+/// [`HipError::Invalid`] when the profile's dimensions differ from the model's, or the homes do not fit `host_avail`.
 pub fn build(
     budget: u64,
-    host_ram: u64,
+    host_avail: u64,
     profile: &Profile,
     device: &[bool],
     n_expert: usize,
@@ -155,13 +155,13 @@ pub fn build(
         ranked,
     };
     let expert_bytes = |l: u16| slot_bytes[l as usize];
-    let placement = expert_plan::plan(budget, host_ram, &filtered, &expert_bytes, None);
+    let placement = expert_plan::plan(budget, host_avail, &filtered, &expert_bytes, None);
     if !placement.fits_host {
         return Err(HipError::Invalid(format!(
-            "per-expert placement: the pinned homes of the device layers ({} MiB) do not fit host memory ({} MiB); \
+            "per-expert placement: the pinned homes of the device layers ({} MiB) do not fit the available host memory ({} MiB, MemAvailable); \
              ADR 0021 D4",
             placement.host_bytes >> 20,
-            host_ram >> 20
+            host_avail >> 20
         )));
     }
     let mut layers: Vec<Option<LayerPlan>> = (0..n_layer)
@@ -243,11 +243,20 @@ pub struct MatPlacement {
     pub segment_bytes: Vec<usize>,
 }
 
-/// The host RAM the homes must fit in: `MemTotal` from `/proc/meminfo`, else `None`.
+/// The host memory the pinned homes must fit in: `MemAvailable` from `/proc/meminfo`, else `None` (ADR 0021 D4).
+///
+/// `MemAvailable`, not `MemTotal`: the homes are allocated at load, and what the kernel can give now is the bound that
+/// matters (`MemTotal` would accept a host that other processes already fill).
 #[must_use]
-pub fn host_ram_total() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
+pub fn host_mem_available() -> Option<u64> {
+    mem_available_of(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+/// The `MemAvailable` value of a `/proc/meminfo` text, in bytes: `None` when the line is absent or its value is not a
+/// number (pure, so it is tested on sample texts).
+#[must_use]
+pub fn mem_available_of(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|l| l.starts_with("MemAvailable:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kib << 10)
 }
@@ -267,7 +276,7 @@ pub fn host_ram_total() -> Option<u64> {
 ///
 /// # Errors
 /// [`HipError::Invalid`] when the test switch of stage 1 is also set, when no expert budget is set, when the profile
-/// does not match the model, when the homes do not fit host memory, or when a routed tensor has an unexpected shape;
+/// does not match the model, when the homes do not fit the available host memory, or when a routed tensor has an unexpected shape;
 /// [`HipError::Unsupported`] for a kind without an exact kernel; and whatever `load` returns that is not a segment
 /// allocation failure.
 pub fn load_placed<T>(
@@ -293,11 +302,12 @@ pub fn load_placed<T>(
                 .into(),
         ));
     }
-    let host_ram = match hip.host_ram_bytes() {
+    let host_avail = match hip.host_mem_available_bytes() {
         Some(bytes) => bytes,
         None => {
             return Err(HipError::Invalid(
-                "a per-expert placement needs the host memory size (/proc/meminfo MemTotal)".into(),
+                "a per-expert placement needs the host memory size (/proc/meminfo MemAvailable)"
+                    .into(),
             ));
         }
     };
@@ -320,7 +330,9 @@ pub fn load_placed<T>(
     let mut budget = budget0;
     let mut replans = 0u32;
     loop {
-        let plan = build(budget, host_ram, &profile, device, n_expert, segment, &geom)?;
+        let plan = build(
+            budget, host_avail, &profile, device, n_expert, segment, &geom,
+        )?;
         hip.begin_placement_attempt();
         match load(Some(&plan)) {
             Ok(value) => {
@@ -699,7 +711,41 @@ mod tests {
         // 4 experts x 3 matrices x 300 stored bytes -> the padded slots make it 4 x 3 x 512 = 6144 bytes of homes
         let e = build(u64::MAX, 6000, &p, &[true], 4, 64 << 20, &geom_of(300))
             .expect_err("a 6000-byte host cannot hold 6144 bytes of homes");
-        assert!(e.to_string().contains("do not fit host memory"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("do not fit the available host memory"),
+            "{e}"
+        );
         build(u64::MAX, 6144, &p, &[true], 4, 64 << 20, &geom_of(300)).expect("exactly enough");
+    }
+
+    // covers S08-R011 (the host memory the homes must fit in is MemAvailable, ADR 0021 D4)
+    #[test]
+    fn the_host_memory_is_mem_available_not_mem_total() {
+        let sample = "MemTotal:       65848100 kB\nMemFree:         1200000 kB\nMemAvailable:   40000000 kB\n";
+        assert_eq!(
+            mem_available_of(sample),
+            Some(40_000_000 << 10),
+            "the MemAvailable value, in bytes"
+        );
+        assert_ne!(
+            mem_available_of(sample),
+            Some(65_848_100 << 10),
+            "not the MemTotal value"
+        );
+        // MemAvailable is the second column of its own line, whatever the spacing
+        assert_eq!(
+            mem_available_of("MemAvailable:\t 2048 kB\n"),
+            Some(2048 << 10)
+        );
+        // no MemAvailable line (a kernel before 3.14): None, so the load refuses with the typed error
+        assert_eq!(
+            mem_available_of("MemTotal: 2048 kB\nMemFree: 1024 kB\n"),
+            None
+        );
+        // a line that is not a number is None too; a longer key name is not the key
+        assert_eq!(mem_available_of("MemAvailable: lots kB\n"), None);
+        assert_eq!(mem_available_of("MemAvailableX: 9 kB\n"), None);
+        assert_eq!(mem_available_of(""), None);
     }
 }

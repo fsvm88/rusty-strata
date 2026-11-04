@@ -183,8 +183,8 @@ pub struct Hip {
     expert_profile: std::sync::Mutex<Option<std::sync::Arc<strata_engine::expert_plan::Profile>>>,
     /// The device segment size of the per-expert placement, bytes (ADR 0021 D5).
     expert_segment: std::sync::atomic::AtomicU64,
-    /// Host memory the pinned homes must fit in, when set (test override; `None` reads `MemTotal`).
-    host_ram_override: std::sync::Mutex<Option<u64>>,
+    /// Host memory the pinned homes must fit in, when set (test override; `None` reads `MemAvailable`).
+    host_mem_available_override: std::sync::Mutex<Option<u64>>,
     /// Whether a model loaded on this handle was planned per expert.
     expert_placed: std::sync::atomic::AtomicBool,
     /// The published placement of the planned model (test support; see [`expert_place::PlacementReport`]).
@@ -286,7 +286,7 @@ impl Hip {
             expert_tables: std::sync::atomic::AtomicU64::new(0),
             expert_profile: std::sync::Mutex::new(None),
             expert_segment: std::sync::atomic::AtomicU64::new(expert_place::DEFAULT_SEGMENT_BYTES),
-            host_ram_override: std::sync::Mutex::new(None),
+            host_mem_available_override: std::sync::Mutex::new(None),
             expert_placed: std::sync::atomic::AtomicBool::new(false),
             placement_report: std::sync::Mutex::new(expert_place::PlacementReport::default()),
             segment_fault_at: std::sync::atomic::AtomicU64::new(0),
@@ -632,23 +632,23 @@ impl Hip {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Test switch (ADR 0021 stage 2): the host memory the pinned homes must fit in. `None` restores the default, the
-    /// machine's `MemTotal`.
+    /// Test switch (ADR 0021 stage 2): the host memory the pinned homes must fit in, in place of the machine's
+    /// `MemAvailable`. `None` restores the default.
     #[doc(hidden)]
-    pub fn set_host_ram_bytes(&self, bytes: Option<u64>) {
+    pub fn set_host_mem_available_bytes(&self, bytes: Option<u64>) {
         *self
-            .host_ram_override
+            .host_mem_available_override
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = bytes;
     }
 
-    /// The host memory the pinned homes must fit in (the test override, else `MemTotal`), or `None` when unknown.
-    pub(crate) fn host_ram_bytes(&self) -> Option<u64> {
+    /// The host memory the pinned homes must fit in (the test override, else `MemAvailable`), or `None` when unknown.
+    pub(crate) fn host_mem_available_bytes(&self) -> Option<u64> {
         let over = *self
-            .host_ram_override
+            .host_mem_available_override
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        over.or_else(expert_place::host_ram_total)
+        over.or_else(expert_place::host_mem_available)
     }
 
     /// Starts one placement attempt: forgets the previous attempt's published matrices and any failure record. A

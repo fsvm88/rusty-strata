@@ -304,7 +304,7 @@ after it):
   loop. With no profile it returns `None` and each call takes `Mat::load_expert` as before; the only other default-path
   change is that the Q8_K scratch allocation moved into a helper (`q8k_scratch`) with the same code.
 - **Refusals (typed `HipError::Invalid`).** The stage 1 test switch with a profile; no expert budget (the message names
-  `device.expert_cache_mib`); the homes do not fit host memory (`MemTotal`, or a test override); a profile of other
+  `device.expert_cache_mib`); the homes do not fit host memory (`MemAvailable` since follow-up 2, or a test override); a profile of other
   dimensions. The budget is never claimed per tensor in this mode (`claim_expert_bytes` is not called).
 - **Bucket gate (D8).** The non-resident stored bytes are added to `offloaded` at load, so `offloaded > 0 && eligible`
   follows the placement.
@@ -368,7 +368,6 @@ Not done, and what is uncertain:
 - **The device table is checked through its host map,** the addresses that were uploaded. There is no device readback.
 - **The counters-off branch of D9** (`Account::take_stats` returns `None`) is not reachable in production, because a
   profile turns the counters on. It is untested.
-- **The host RAM refusal uses `MemTotal`,** not `MemAvailable`, and its test uses an override.
 - **The alignment mutant is observable only for per-expert bytes that are not a multiple of 256.** Only the width-96 Q8_0
   qwen3moe fixture has that shape. The other architectures' fixtures are all multiples of 256.
 - **The CPU engine comparison is bit-equal on qwen3moe Q8_0 only.** The other four architectures are compared with their
@@ -419,6 +418,17 @@ Not done, and what is uncertain:
     that is why the tests use one-slot segments.
 - **Not done.** No real-file or VRAM-pressure run (the synthetic card is not under a cap); no timing of a replan; the
   wgpu engine is untouched; the failed attempt's dense rebuild is not measured.
+
+### Follow-up 2: the homes must fit MemAvailable (synthetic evidence only)
+
+- The host-memory bound of the homes is `MemAvailable` from `/proc/meminfo` (`expert_place::host_mem_available`), not
+  `MemTotal`: the homes are allocated at load, so what the kernel can give now is the bound that matters. The parser is
+  pure (`expert_place::mem_available_of`, unit-tested on sample texts: the value, the absent line, a non-number, a longer
+  key). With no `MemAvailable` the load refuses with the typed error that names it. `strata-server`'s hardware probe
+  already reads `MemAvailable`, but `strata-hip` cannot depend on the server, so the parser is duplicated.
+- The test override is `Hip::set_host_mem_available_bytes` (hidden). The refusal test fakes 1 MiB and checks the message
+  names `MemAvailable`; a second half fakes a large value and checks the homes are not refused for memory.
+- Mutation: the parser reads `MemTotal` instead: the unit test `the_host_memory_is_mem_available_not_mem_total` fails.
 
 ## Cost (not measured)
 
