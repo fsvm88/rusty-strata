@@ -111,9 +111,8 @@ serialized by a mutex.
 
 ## Limits / next slices
 
-- **`qwen4exp` slice limits:** the QSA top-k itself still runs on the host over the downloaded block scores (the
-  projections, pooling, norm/rope and scores are device kernels, and the selection is the engine's own function so both
-  paths choose the same cells); the context is limited by the allocated cache and the server's own limit, not by the
+- **`qwen4exp` slice limits:** the QSA top-k is on the device (eighth pass below; the host path is kept as a
+  reference switch); the context is limited by the allocated cache and the server's own limit, not by the
   dense width. Batched prefill and the S19 speculation/slot/prefix/KV-window/expert-cache features are still open.
 - **Layer split only**: the leading prefix fits VRAM and crosses the bus once per token; there is no batching, and the
   CPU tail's speed dominates. `device.vram_reserve_mib` / `device.vram_budget_mib` choose the split (the 30B run used the
@@ -648,3 +647,43 @@ and a real workload's counts.
 **Limits.** Counts include every routed row the device computes: prompt rows, verify windows of rejected drafts, and rows
 recomputed after a rollback, so they are the device's routed work, not the accepted tokens' routing. The counters are u32
 per request (folded at each request end). No swap, no per-expert placement, no HIP rate, and no real-file run.
+
+## Addendum (eighth pass): the QSA cell selection on the device (S19-R111)
+
+**Built.** The per-token `qwen4exp` indexer path chooses its cells on the device: `k_qsa_rank` (the CPU's sort position of
+every complete block, one thread per block over a 256-entry LDS tile, O(blocks^2) comparisons) and `k_qsa_cells` (the
+ascending cell list: the full blocks in block order, the rank-`whole` block's first `rest` cells, then the incomplete tail
+at the budget offset), launched by `Hip::qsa_select` with no readback. The cell count is the width (with `n_cells > width`
+the budget always ends inside the blocks, so the count needs no readback). The per-layer download of the block scores and
+the upload of the cell list are gone from the default path. The host reference path (`HipQwen4::debug_host_selection`)
+keeps the old download, `strata_engine::qsa::selection` and upload unchanged.
+
+**Why the order is the CPU's.** Every score is a sum of `max(dot, 0)` terms, so no score is NaN (the CPU's `f32::max` and
+HIP's `fmaxf` both return the non-NaN operand), and the CPU's comparator (score descending, equal scores by lower index,
+`-0.0 == 0.0`) is a total order whose ranks are a permutation. The attention kernel walks the list in order with 8-cell
+softmax groups, so the device list is ascending, exactly as `selection` sorts it.
+
+**Tested (synthetic only; `hip` build, RX 9070 XT).**
+- `crates/strata-hip/tests/qsa_select_device.rs`: 400 seeds (ratios 1..16, ragged tails, widths both `top_k + ratio - 1`
+  and random in range, scores from continuous, few-level, all-zero, all-equal, `+inf`/`-0.0` mixes, 332 with ties): 0 differing
+  cell sets and 0 differing rank vectors against `selection` and a CPU sort; the 2051 budget edge (dense refusal at 2051,
+  identical selections at 2052..2200); the ascending order under full ties.
+- `crates/strata-hip/tests/qwen4_synth_qsa.rs`: the same synthetic `qwen4exp` run on the device and on the host switch:
+  bit-identical logits at every position (40 tokens, width 7: 0 differing elements; 2060 tokens past the 2051 budget,
+  `top_k = 2048`, 18 selections: 0 differing elements), identical recorded cell sets and scores, and the device cells equal
+  `selection` over the recorded scores.
+- Mutations (one each, restored, diff clean): tie-break flipped (kernel tests fail: 318 differing sets), partial block
+  from its end (258 differing sets), tail dropped (kernel and both engine tests fail; logits differ), offset off by one
+  (kernel tests fail). Survived: the per-token dense guard `>` changed to `>=`. The engine tests never reach that comparison
+  with `n_cells == width` on the per-token path, because positions up to the width run through the token-batched path
+  (`chunk_ok`); the kernel-level refusal at `n_cells == width` is tested directly.
+
+**Readback avoided (exact arithmetic, per sparse layer per token).** The block-score download was `4 * floor(n_cells / ratio)`
+bytes and the cell-list upload `4 * width` bytes. At the 2060-token example (`ratio` 4, 515 blocks, width 2051): 2060 bytes
+down and 8204 bytes up per sparse layer per token. The default path has no QSA readback at all.
+
+**Not claimed.** No speedup: no timing was taken (the Swift pack cannot run whole under the 6 GB cap on this machine, and the
+synthetic model is too small to time the selection). The rank kernel is O(blocks^2); at 8192 blocks (32k cells at ratio 4)
+that is 67 M comparisons per sparse layer per token, not measured. The delta-net layers still download `beta_raw`/`alpha_raw`
+per token, and the MoE router ids are still read back per layer on the per-token path, so the token still has host syncs.
+No real-file run of the device selection.

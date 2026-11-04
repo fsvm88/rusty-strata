@@ -202,6 +202,9 @@ Conv history is part of recurrent state (`(K-1)*dil = 9` columns × Dh channels)
 > - **Not verified:** which cells of a tied block llama.cpp keeps when the budget ends mid-block (ggml `top_k` is a `std::partial_sort` with unspecified tie order; we keep the lowest cells); the exact selected-cell sets (the fork's `indexer_top_k` is an int tensor the dump tool skips); multi-sequence caches and 2-D image positions (out of scope). Stage and logit comparisons: `STRATA_TEST_SWIFT=... STRATA_QSA_DUMPS=... STRATA_QSA_IDS=... [STRATA_QSA_STAGES=1|STRATA_QSA_ALSO_DENSE=1] cargo test --release -p strata-engine --test qwen4exp_qsa_oracle -- --nocapture` (each run is 20-45 minutes of CPU prefill).
 
 ### QSA: sparse attention block selection (attention layers with `r > 0`) (**S04-R060**)
+
+**Status.** The CPU engine (`strata_engine::qsa`) is the contract. The HIP device selects the same cells on the device (`Hip::qsa_select`, ranks plus the ascending list; S19-R111, ADR 0019 eighth pass), tested on synthetic files only (400-seed tie-heavy kernel test; whole-model logit bit-equality with the host reference path, 2060 tokens past the 2051 budget).
+
 Indexer keys are cached **raw** (per cell): `k_raw = Wik · cur [128]`. Blocks = groups of `r=4` consecutive positions (position index `idx`; block `b = idx / r`); only **complete** blocks (all r slots present) are pooled; cells in the incomplete tail are never pooled and always visible to the current query.
 ```
 pooled_b = mean over the r raw keys of block b;  pooled_b = rms(pooled_b)*g_ik;  then IMRoPE at the block's position ( = block start index b*r on all four tracks for text, as llama.cpp's `set_input_qsa`; so no extra-track rule for keys ).

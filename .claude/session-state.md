@@ -870,6 +870,11 @@ Status values: todo / in progress / done / blocked (needs a user decision).
 - Tested (synthetic only): gpu_expert_tier 9/9 on the GPU, gpu_backed 34/34, device_select, gpu_expert_counts, strata-config, strata-engine expert_plan unit tests. Clippy clean with default, gpu and hip. Not measured: any real file, the cost of a save.
 - Open: HIP adaptive tier (next task, another agent); no kill-during-save test on a real run.
 
+## HIP QSA selection on the device (branch worktree-agent-a07f2c02984d4f93d)
+- Commits: 77f1295 (kernels k_qsa_rank / k_qsa_cells, Hip::qsa_select, qsa_select_device tests), 645e4fc (model4 device selection, debug_host_selection switch, whole-model tests in qwen4_synth_qsa), then the docs commit.
+- Tested (synthetic only): qsa_select_device 3/3 (400 seeds, 0 differing sets or ranks), qwen4_synth_qsa 3/3 (logits bit-identical on both paths, 40 and 2060 tokens). Mutations: 4 caught, 1 survived (per-token dense guard, unreachable there).
+- Not done: no real-file run, no timing (no speedup claimed); the per-token token still syncs for the MoE router and delta-net gates.
+
 ## S08-R013 HIP expert tier (branch worktree-agent-aea48f4cb1b61b3ae)
 - Commits: b92cf32 (strata-hip device routed-expert counters, opt-in), fb580c3 (server: HIP profile keys with the budget, periodic/unload/drop save, refusals), f5c4164 (ignored timing test); docs in the next commit.
 - No HIP swap: the offload places whole fused tensors, the kernels index one buffer by expert id; designed in ADR 0019 addendum (seventh pass), not built.

@@ -63,7 +63,7 @@ Backends declare capabilities (supported weight types, KV formats, fused ops); t
   7.6 s including the load). All five shipped architectures are covered (`qwen3moe`, `qwen2moe`, `mixtral`, `qwen35moe`, `qwen4exp`); limits:
   one sequence, f32 KV, no prefill/speculation/slots/prefix cache/expert cache, and no timing claim. `qwen4exp` runs its
   PLE block, hyper-connection head, QSA indexer kernels (projections, pooling, norm/rope, block scores) and masked
-  attention on the device; the top-k cell choice is the engine's shared `selection` over the downloaded block scores. Real files: Qwen3-30B Q4_K_M 15/48 layers, 5.656e-2 (0.68x floor); Qwen1.5-MoE
+  attention on the device; the top-k cell choice runs on the device (S19-R111: ranks and the ascending cell list, bit-identical to the host reference path and to the engine's shared `selection` on synthetic files; ADR 0019 eighth pass). Real files: Qwen3-30B Q4_K_M 15/48 layers, 5.656e-2 (0.68x floor); Qwen1.5-MoE
   Q2_K 24/24, 7.710e-2 (0.78x); Mixtral-8x7B Q2_K 11/32, 6.210e-2 (0.34x); Qwen3.6-35B IQ2_M 21/40, 4.999e-2; Swift
   IQ2_XS 7/48, 1.1418e-1 (0.32x its 3.62e-1 floor; PLE block and device head included, and a hand-run prompt past the
   2051-cell dense width with the device QSA indexer), all top-1 5/5 under 6144 MiB. The QSA indexer kernels match the
