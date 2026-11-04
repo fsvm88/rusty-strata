@@ -325,24 +325,58 @@ fn hip_attempt(_req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Re
 /// The HIP choice: its own checks, because the wgpu options (split, expert cache, speculation) do not apply.
 #[cfg(feature = "hip")]
 fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Refusal> {
-    // S08-R013: the HIP expert offload has no swap path, so an adaptive tier cannot be honoured; refuse rather than ignore
-    if req.expert_adapt_every.is_some()
-        || req.expert_profile_save.is_some()
-        || req.expert_profile_save_every.is_some()
-    {
+    // S08-R013: the HIP expert offload places whole layer tensors, not single experts, so there is no expert slot to
+    // move and no adaptive swap. Refused rather than ignored (ADR 0019 addendum). The profile keys are accepted below.
+    if req.expert_adapt_every.is_some() {
         return Err(Refusal::Option(
-            "device.expert_adapt_every / device.expert_profile_save / device.expert_profile_save_every: the HIP engine \
-             has no adaptive expert tier (its expert offload has no swap path, ADR 0018 is wgpu-only); use the wgpu \
-             device engine or remove the keys"
+            "device.expert_adapt_every: the HIP engine has no adaptive swap (its expert offload places each layer's whole \
+             expert tensor in video memory or in host memory, not single experts, so there is no expert slot to move; \
+             ADR 0019 addendum); remove the key or use the wgpu device engine"
                 .into(),
         ));
     }
+    let wants_profile =
+        req.expert_profile_save.is_some() || req.expert_profile_save_every.is_some();
+    if wants_profile && req.expert_cache_mib.is_none() {
+        // without a budget every expert of the device layers is on the card: the profile would rank a placement that
+        // does not exist, and the counters would cost a launch per routed layer for nothing (S08-R013)
+        return Err(Refusal::Option(
+            "device.expert_profile_save and device.expert_profile_save_every need device.expert_cache_mib: the profile \
+             ranks the experts of an expert cache, and without a budget every expert of the device layers is already on \
+             the card (S08-R013)"
+                .into(),
+        ));
+    }
+    if req.expert_profile_save_every.is_some() && req.expert_profile_save.is_none() {
+        return Err(Refusal::Option(
+            "device.expert_profile_save_every needs device.expert_profile_save: the periodic save writes the profile file \
+             that key names, and without a path there is nowhere to write it (S08-R013)"
+                .into(),
+        ));
+    }
+    // minutes to a duration, as the wgpu path does: a value that is not a finite, non-negative number of minutes is a
+    // refusal here (a `Duration` cannot hold it); zero is off in the engine
+    let profile_every = match req.expert_profile_save_every {
+        None => None,
+        Some(m) => match std::time::Duration::try_from_secs_f64(m * 60.0) {
+            Ok(d) => Some(d),
+            Err(_) => {
+                return Err(Refusal::Option(format!(
+                    "device.expert_profile_save_every must be a finite number of minutes, got {m}"
+                )));
+            }
+        },
+    };
+    let tier = crate::hip::HipTier {
+        profile_save: req.expert_profile_save.map(Path::to_path_buf),
+        profile_save_every: profile_every,
+    };
     // S13-R006: the configured program runs before the device is probed (as on the wgpu path)
     if !req.before_load.is_empty() {
         crate::hook::run(req.before_load, std::time::Duration::from_secs(120))
             .map_err(|e| Refusal::Failed(format!("before_load: {e}")))?;
     }
-    let engine = crate::hip::HipEngine::open_full(
+    let engine = crate::hip::HipEngine::open_tiered(
         req.path,
         req.name,
         req.context,
@@ -352,6 +386,7 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
         req.kv_resident,
         req.kv,
         req.rope_scaling.then_some(req.rope_args),
+        tier,
     )
     .map(|e| {
         e.with_options(crate::hip::HipOptions {

@@ -294,3 +294,49 @@ fn a_kv_window_reaches_the_hip_engine() {
         "the window is not refused up front: {r}"
     );
 }
+
+// covers S08-R013
+#[cfg(feature = "hip")]
+#[test]
+fn the_hip_engine_refuses_the_adaptive_swap_and_a_profile_without_a_budget_by_name() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen3moe");
+    let hook: Vec<String> = Vec::new();
+    // the swap: the HIP offload has no per-expert slot to move
+    let mut spec = request(DeviceKind::Hip, &p, &hook);
+    spec.expert_adapt_every = Some(8);
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(r.to_string().contains("device.expert_adapt_every"), "{r}");
+    assert!(r.to_string().contains("no adaptive swap"), "{r}");
+    // the profile needs the expert budget: without it every expert is already on the card
+    let mut spec = request(DeviceKind::Hip, &p, &hook);
+    spec.expert_profile_save = Some(d.path());
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(r.to_string().contains("device.expert_cache_mib"), "{r}");
+}
+
+// covers S08-R013
+#[cfg(feature = "hip")]
+#[test]
+fn the_hip_engine_takes_the_profile_keys_with_a_budget_and_needs_a_path_for_the_periodic_save() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen3moe");
+    let hook: Vec<String> = Vec::new();
+    let mut spec = request(DeviceKind::Hip, &p, &hook);
+    spec.expert_cache_mib = Some(64);
+    spec.expert_profile_save_every = Some(5.0);
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(
+        r.to_string()
+            .contains("device.expert_profile_save_every needs device.expert_profile_save"),
+        "{r}"
+    );
+    // with a path the keys pass the choice; the header-only file then fails at the load, not as an option
+    let prof = d.path().join("p.strp");
+    spec.expert_profile_save = Some(prof.as_path());
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(
+        !r.to_string().contains("device.expert_"),
+        "the keys are accepted: {r}"
+    );
+}

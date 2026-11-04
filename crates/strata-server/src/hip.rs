@@ -9,8 +9,9 @@
 //! are serialized by a mutex (one sequence state).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use strata_engine::arch::Arch;
 use strata_engine::attention::KvFormat;
@@ -247,6 +248,24 @@ impl LoadedModel {
         }
         Ok((ids, logits))
     }
+    /// The routed-expert counts since the last call (S08-R013); `None` when the model counts nothing.
+    fn take_route_counts(&self) -> Result<Option<Vec<u64>>, strata_hip::HipError> {
+        match self {
+            Self::Qwen3(m) => m.take_route_counts(),
+            Self::Moe(m) => m.take_route_counts(),
+            Self::Qwen35(m) => m.take_route_counts(),
+            Self::Qwen4(m) => m.take_route_counts(),
+        }
+    }
+    /// The profile's expert slots of the model's placement (S08-R013); zero unless it counts.
+    fn expert_slots(&self) -> u64 {
+        match self {
+            Self::Qwen3(m) => m.expert_slots(),
+            Self::Moe(m) => m.expert_slots(),
+            Self::Qwen35(m) => m.expert_slots(),
+            Self::Qwen4(m) => m.expert_slots(),
+        }
+    }
     fn arch(&self) -> &'static str {
         match self {
             Self::Qwen3(_) => "qwen3moe",
@@ -339,6 +358,7 @@ impl Loaded {
         kv_resident: Option<usize>,
         kv_format: KvFormat,
         rope: Option<strata_engine::rope::RopeScalingArgs>,
+        route_counts: bool,
     ) -> Result<Self, HipLoadError> {
         let set = Box::new(
             GgufSet::open(path)
@@ -373,6 +393,7 @@ impl Loaded {
         };
         hip.set_kv_format(kf, vf);
         hip.set_rope_args(rope);
+        hip.set_route_counting(route_counts);
         if let Some(window) = kv_resident {
             if !matches!(arch, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral) {
                 return Err(HipLoadError::Unsupported(format!(
@@ -465,6 +486,14 @@ pub struct HipEngine {
     snapshots: Mutex<SnapshotCache>,
     /// What the last load reported about itself (S23-R017).
     load_info: Mutex<Option<LoadInfo>>,
+    /// The expert tier's profile settings (S08-R013); fixed at open.
+    tier: HipTier,
+    /// The host totals of the routed-expert counters (S08-R013).
+    routes: Mutex<RouteTotals>,
+    /// Readbacks of the device counters attempted so far (S08-R013): zero while the tier is off.
+    route_reads: AtomicU64,
+    /// When the profile was last saved, or the engine opened (S08-R013): the periodic save is due one interval later.
+    last_profile_save: Mutex<Instant>,
 }
 
 /// How many saved sessions the engine keeps, and their byte budget (as the wgpu engine's, S19-R105).
@@ -489,6 +518,40 @@ pub struct HipOptions {
     pub mtp_path: Option<PathBuf>,
     /// The draft head's token subset file (`--mtp-draft-vocab`, S16-R007).
     pub mtp_draft_vocab: Option<PathBuf>,
+}
+
+/// The expert tier's profile settings of a HIP engine (S08-R013). They are fixed at open, not through `HipOptions`: the
+/// routed-expert counters are enabled when the model loads, and the first load happens inside `open`.
+///
+/// The HIP expert offload places whole layer tensors, not single experts, so it has no adaptive swap; this tier only
+/// counts the routed experts and saves the learned profile (ADR 0019 addendum). It needs `device.expert_cache_mib`.
+#[derive(Debug, Clone, Default)]
+pub struct HipTier {
+    /// Where the learned profile is saved on unload and on drop (`device.expert_profile_save`); `None` counts nothing.
+    pub profile_save: Option<PathBuf>,
+    /// Time between periodic saves (`device.expert_profile_save_every`); `None` or zero is off. Needs `profile_save`.
+    pub profile_save_every: Option<Duration>,
+}
+
+impl HipTier {
+    /// Whether the routed experts are counted on the device (the profile is made of the counts).
+    #[must_use]
+    pub fn counts(&self) -> bool {
+        self.profile_save.is_some()
+    }
+}
+
+/// The host totals of the device counters, summed over every load of the engine (S08-R013).
+#[derive(Debug, Default)]
+struct RouteTotals {
+    /// Layers of the model (the profile's `n_layers`).
+    n_layers: usize,
+    /// Experts per layer.
+    n_expert: usize,
+    /// Expert slots the placement held at the last fold (the profile's `slots`, informative).
+    slots: u64,
+    /// `n_layers * n_expert` counts, layer-major; empty until the first fold that read a model.
+    counts: Vec<u64>,
 }
 
 impl HipEngine {
@@ -568,6 +631,53 @@ impl HipEngine {
         kv_format: KvFormat,
         rope: Option<strata_engine::rope::RopeScalingArgs>,
     ) -> Result<Self, HipLoadError> {
+        Self::open_tiered(
+            path,
+            name,
+            context,
+            reserve_bytes,
+            cap_bytes,
+            expert_vram,
+            kv_resident,
+            kv_format,
+            rope,
+            HipTier::default(),
+        )
+    }
+
+    /// As [`Self::open_full`], with the expert tier's profile settings (S08-R013). With `tier.profile_save` the routed
+    /// experts are counted on the device from the first load on; that needs `expert_vram` (the expert budget), since
+    /// without one every expert of the device layers is already on the card and there is no placement to inform.
+    ///
+    /// # Errors
+    /// As [`Self::open_full`]; the tier keys without their prerequisites are [`HipLoadError::Unsupported`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_tiered(
+        path: &Path,
+        name: &str,
+        context: usize,
+        reserve_bytes: u64,
+        cap_bytes: Option<u64>,
+        expert_vram: Option<u64>,
+        kv_resident: Option<usize>,
+        kv_format: KvFormat,
+        rope: Option<strata_engine::rope::RopeScalingArgs>,
+        tier: HipTier,
+    ) -> Result<Self, HipLoadError> {
+        if tier.profile_save_every.is_some() && tier.profile_save.is_none() {
+            return Err(HipLoadError::Unsupported(
+                "device.expert_profile_save_every needs device.expert_profile_save: the periodic save writes the \
+                 profile file that key names (S08-R013)"
+                    .into(),
+            ));
+        }
+        if tier.counts() && expert_vram.is_none() {
+            return Err(HipLoadError::Unsupported(
+                "device.expert_profile_save needs device.expert_cache_mib: the profile ranks the experts of an expert \
+                 cache, and without a budget every expert of the device layers is already on the card (S08-R013)"
+                    .into(),
+            ));
+        }
         let set = GgufSet::open(path)
             .map_err(|e| HipLoadError::Failed(format!("{}: {e}", path.display())))?;
         set.check_complete()
@@ -587,6 +697,7 @@ impl HipEngine {
             kv_resident,
             kv_format,
             rope,
+            tier.counts(),
         )?);
         Ok(Self {
             tok,
@@ -608,6 +719,10 @@ impl HipEngine {
             mtp_ids: Mutex::new(None),
             snapshots: Mutex::new(SnapshotCache::new(SNAPSHOT_ENTRIES, SNAPSHOT_BYTES)),
             load_info: Mutex::new(None),
+            routes: Mutex::new(RouteTotals::default()),
+            route_reads: AtomicU64::new(0),
+            last_profile_save: Mutex::new(Instant::now()),
+            tier,
         })
     }
 
@@ -686,6 +801,158 @@ impl HipEngine {
     }
 }
 
+/// Runs [`HipEngine::end_request`] when a generation returns, on every path (S08-R013).
+struct RequestEnd<'a>(&'a HipEngine);
+
+impl Drop for RequestEnd<'_> {
+    fn drop(&mut self) {
+        self.0.end_request();
+    }
+}
+
+impl Drop for HipEngine {
+    fn drop(&mut self) {
+        // the profile of a model that is still loaded is saved before its device memory goes
+        let _ = self.take_model("drop");
+    }
+}
+
+/// The expert tier of the HIP engine (S08-R013): the device counters are folded into the host totals at each request
+/// end, on unload and on drop, and the profile is saved from the totals. Nothing here runs while the tier is off.
+impl HipEngine {
+    /// Removes the loaded model and, while the tier counts, folds its counters and saves the profile (`why` names the
+    /// trigger in the log). Returns whether a model was loaded.
+    fn take_model(&self, why: &str) -> bool {
+        let taken = self
+            .model
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(loaded) = taken.as_ref().filter(|_| self.tier.counts()) {
+            self.fold_routes(loaded);
+            self.save_profile(why);
+        }
+        taken.is_some()
+    }
+
+    /// Adds the device counters since the last fold to the host totals and zeroes them. Every call is one readback
+    /// attempt, which the tests count (`route_count_reads`).
+    fn fold_routes(&self, loaded: &Loaded) {
+        let mut guard = loaded.seq.lock().unwrap_or_else(PoisonError::into_inner);
+        let seq = &mut *guard;
+        self.route_reads.fetch_add(1, Ordering::Relaxed);
+        let flat = match seq.model.take_route_counts() {
+            Ok(Some(flat)) => flat,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(target: "strata::device", "expert counts not read: {e}");
+                return;
+            }
+        };
+        let n_layers = seq.model.total_layers();
+        let slots = seq.model.expert_slots();
+        drop(guard);
+        let mut t = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+        if t.counts.is_empty() {
+            t.n_layers = n_layers;
+            t.n_expert = flat.len() / n_layers.max(1);
+            t.counts = vec![0; flat.len()];
+        }
+        for (total, add) in t.counts.iter_mut().zip(&flat) {
+            *total += add;
+        }
+        t.slots = slots;
+    }
+
+    /// Writes the learned profile to `device.expert_profile_save` atomically (S08-R013). Nothing is written before an
+    /// expert was counted, so an empty run never overwrites a profile an earlier run wrote.
+    fn save_profile(&self, why: &str) {
+        let Some(path) = &self.tier.profile_save else {
+            return;
+        };
+        let t = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+        if t.counts.iter().all(|&c| c == 0) {
+            return;
+        }
+        let profile = strata_engine::expert_plan::Profile::from_counts(
+            t.n_layers as u32,
+            t.n_expert as u32,
+            t.slots as u32,
+            &t.counts,
+        );
+        drop(t);
+        match strata_engine::expert_plan::write_atomic(path, &profile.to_bytes()) {
+            Ok(()) => tracing::info!(target: "strata::engine", path = %path.display(), why,
+                "expert profile saved"),
+            Err(e) => tracing::warn!(target: "strata::engine", path = %path.display(), why,
+                "expert profile not saved: {e}"),
+        }
+    }
+
+    /// The request boundary (S08-R013): folds the counts of the request that just ended and, when
+    /// `device.expert_profile_save_every` has passed since the last save, writes the profile. Called after the
+    /// generation's lock is released, never inside a token.
+    fn end_request(&self) {
+        if !self.tier.counts() {
+            return;
+        }
+        let loaded = self
+            .model
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(loaded) = loaded else {
+            return;
+        };
+        self.fold_routes(&loaded);
+        let Some(every) = self.tier.profile_save_every.filter(|d| !d.is_zero()) else {
+            return;
+        };
+        {
+            let mut last = self
+                .last_profile_save
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if last.elapsed() < every {
+                return;
+            }
+            *last = Instant::now();
+        }
+        self.save_profile("periodic");
+    }
+
+    /// The routing counts per layer and expert folded in so far (S08-R013): `n_layers` rows of `n_expert`, and empty
+    /// without the tier or before a routed token. Counts carry across unloads and reloads.
+    #[must_use]
+    pub fn expert_counts(&self) -> Vec<Vec<u64>> {
+        let t = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+        if t.n_expert == 0 {
+            return Vec::new();
+        }
+        t.counts.chunks(t.n_expert).map(<[u64]>::to_vec).collect()
+    }
+
+    /// Readback attempts of the device counters so far (S08-R013): one per request end, unload and drop while the tier
+    /// counts, and zero while it is off.
+    #[must_use]
+    pub fn route_count_reads(&self) -> u64 {
+        self.route_reads.load(Ordering::Relaxed)
+    }
+
+    /// Whether the loaded model counts its routed experts on the device (S08-R013). `false` when unloaded.
+    #[must_use]
+    pub fn counting_enabled(&self) -> bool {
+        self.loaded().is_ok_and(|l| {
+            l.seq
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .model
+                .hip()
+                .route_counting()
+        })
+    }
+}
+
 impl Engine for HipEngine {
     fn model_name(&self) -> &str {
         &self.name
@@ -761,6 +1028,7 @@ impl Engine for HipEngine {
             self.kv_resident,
             self.kv_format,
             self.rope,
+            self.tier.counts(),
         )
         .map_err(|e| EngineError::Failed(e.to_string()))?;
         tracing::info!(target: "strata::load", model = %self.name, device = "hip",
@@ -797,7 +1065,7 @@ impl Engine for HipEngine {
             .load_info
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
-        self.model.lock().expect("model mutex").take().is_some()
+        self.take_model("unload")
     }
 
     fn slot_save(&self, path: &Path) -> Result<SlotInfo, SlotFail> {
@@ -868,6 +1136,8 @@ impl Engine for HipEngine {
         cancel: &AtomicBool,
         on_token: &mut dyn FnMut(u32),
     ) -> Result<GenStats, EngineError> {
+        // the expert tier's request-end work runs when this returns, on every path, after the generation's lock is gone
+        let _end = RequestEnd(self);
         if req.ids.is_empty() {
             return Err(EngineError::Failed("the prompt has no tokens".into()));
         }
