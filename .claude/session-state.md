@@ -2,8 +2,9 @@
 
 ## ADR 0021 stage 2 real-file run, 12 GB cap (worktree agent-a286e6f637c12c721)
 - Done: `crates/strata-hip/tests/expert_place_real.rs` (one hand-run test: learn a profile, then per-tensor vs per-expert layer-major vs per-expert learned at 7168 MiB of experts). Tables and commands in ADR 0021 "Stage 2 real-file run".
-- Result: learned placement 54.7% hits vs 41.7% per-tensor, decode 48.3 vs 51.2 ms/token; logits bit-equal across placements. The test FAILS its final assertion: HIP greedy tokens differ from the CPU engine at step 4 (not investigated; near-tie not measured). Card-wide peak 11.04 GB by rocm-smi, under the 12.3 GB ceiling; baseline 1.84 GB.
-- Not done: the CPU top-2 margin at the diverging step; a second held-out prompt; order randomisation.
+- Result (run 3, final): learned placement 54.7% hits vs 41.7% per-tensor, decode 48.6 vs 51.9 ms/token (reproduced within 0.7 ms over three runs); logits bit-equal across placements. Free-running greedy diverges from the CPU at step 4 on a near tie (CPU margin 1.3e-3 of max |logit|). Teacher-forced top-1 14/16 (both flips near ties), worst relative diff 0.62x the cited floor. Test passes (exit 0).
+- Memory: rocm-smi is authoritative. Peak 12.11 GB in run 3 (margin 0.19 GB under 12.3 GB); baseline rose to 2.9 GB, above the 2 GB threshold. The in-test readings (9.2 GB) are lower by a not-yet-explained, baseline-dependent gap.
+- Not done: a second held-out prompt; order randomisation; a smaller budget test at the higher baseline.
 
 ## ADR 0021 stage 2 follow-ups 1-3 (worktree agent-a8254ea1a3826befe, branch worktree-agent-a8254ea1a3826befe)
 - Done, one commit each (see `git log`): (1) S08-R015 a failed segment allocation replans (`expert_place::load_placed`, `Hip::alloc_segment`, hidden fault switches, `live_device_buffers` leak check; bf5ae66); (2) homes must fit `MemAvailable` (`mem_available_of`; d47a45a); (3) `device.expert_segment_mib` with the 64 MiB minimum (config, server, engine, CLI from config).

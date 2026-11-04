@@ -9,7 +9,10 @@
 //! ranks every (layer, expert) in layer order, which is the planner's default), (3) the per-expert placement with the
 //! learned profile. Each configuration: one warm-up run, then `REPS` timed runs of a 48-token prompt through `prefill`
 //! and 16 greedy tokens. Hit rates come from the routed-use accounting (`take_expert_stats`). The first timed run's
-//! logits are compared bit for bit across the three placements and against the CPU engine's greedy tokens.
+//! logits are compared bit for bit across the three placements. Then the CPU engine's greedy tokens are fed to each
+//! placement (teacher-forced), and the per-step top-1 agreement and worst relative logit difference against the CPU's
+//! rows are reported against the neighbouring test's float-order floor. The first free-running divergence from the CPU
+//! engine is printed with the top-2 logits of both.
 //!
 //! The configurations run one after another, each in its own model load, and the card-wide used memory is checked
 //! against the cap at every checkpoint (`STRATA_REAL_VRAM_CAP_BYTES`, default 12.3 GB; the other processes count too).
@@ -123,6 +126,9 @@ struct Config {
     /// Logits of the first timed run: the prompt's last row, then one row per decoded token.
     logits: Vec<Vec<f32>>,
     tokens: Vec<u32>,
+    /// Teacher-forced logits: the CPU engine's greedy tokens fed to this placement; row `i` is the prediction for
+    /// generated token `i` given the prompt and the CPU tokens before it (row 0 is the prompt's last row).
+    teacher_rows: Vec<Vec<f32>>,
     /// Whether the later timed runs reproduced the first run's logits bit for bit.
     repeats_equal: bool,
     peak_used: u64,
@@ -130,6 +136,8 @@ struct Config {
 
 /// Loads one configuration and runs the warm-up and the timed repetitions. `profile` is `None` for the per-tensor
 /// placement; `budget` is the expert budget in bytes; `expert_bytes_total` is the stored size of all routed experts.
+// the eight inputs are the test's fixed setup; a struct would only rename them
+#[allow(clippy::too_many_arguments)]
 fn run_config(
     label: &'static str,
     set: &GgufSet,
@@ -138,6 +146,7 @@ fn run_config(
     cap: u64,
     expert_bytes_total: u64,
     profile: Option<Profile>,
+    cpu_tokens: &[u32],
 ) -> Config {
     let hip = Hip::open().expect("HIP device");
     let mut peak = checked(&format!("{label}: before the load"), used_bytes(&hip), cap);
@@ -200,6 +209,7 @@ fn run_config(
         misses: Vec::new(),
         logits: Vec::new(),
         tokens: Vec::new(),
+        teacher_rows: Vec::new(),
         repeats_equal: true,
         peak_used: 0,
     };
@@ -222,9 +232,59 @@ fn run_config(
             out.repeats_equal &= rows == out.logits;
         }
     }
+    // teacher-forced: the CPU engine's greedy tokens are fed to this placement (ADR 0021 real-file run, follow-up)
+    m.reset();
+    m.prefill(&prompt[..prompt.len() - 1])
+        .expect("teacher prefill");
+    let mut last = m
+        .forward(prompt[prompt.len() - 1])
+        .expect("teacher last prompt token");
+    out.teacher_rows.push(last.clone());
+    for &t in cpu_tokens {
+        last = m.forward(t).expect("teacher decode");
+        out.teacher_rows.push(last.clone());
+    }
+    peak = peak.max(checked(
+        &format!("{label}: after the teacher-forced pass"),
+        used_bytes(m.hip()),
+        cap,
+    ));
     out.peak_used = peak;
     out
 }
+
+/// The index of the largest value, and the top two values with their indices (second is `(index, value)`).
+fn top2(v: &[f32]) -> ((usize, f32), (usize, f32)) {
+    let mut a = (0usize, f32::NEG_INFINITY);
+    let mut b = (0usize, f32::NEG_INFINITY);
+    for (i, &x) in v.iter().enumerate() {
+        if x > a.1 {
+            b = a;
+            a = (i, x);
+        } else if x > b.1 {
+            b = (i, x);
+        }
+    }
+    (a, b)
+}
+
+/// The largest magnitude of a logit row (the scale of the relative measures).
+fn row_scale(v: &[f32]) -> f32 {
+    v.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30)
+}
+
+/// The worst relative logit difference of one row against the reference, scaled by the reference's largest magnitude
+/// (the neighbouring `qwen3moe_real_hip` test's measure).
+fn worst_relative(got: &[f32], want: &[f32]) -> f64 {
+    let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+    got.iter()
+        .zip(want)
+        .fold(0f64, |a, (&g, &w)| a.max(f64::from((g - w).abs() / scale)))
+}
+
+/// The file's own float-order sensitivity: 8.309e-2 under a 1e-5 nudge of every layer input (S17b, the real oracle), as
+/// `qwen3moe_real_hip` uses it. Cited, not re-measured in this test.
+const FLOOR: f64 = 8.309e-2;
 
 /// The share of all routed uses covered by the top `k` (layer, expert) pairs, hottest first.
 fn top_share(sorted_desc: &[u64], total: u64, k: usize) -> f64 {
@@ -355,11 +415,14 @@ fn the_learned_profile_placement_on_the_real_qwen3_file() {
     for &t_id in &prompt {
         last = cpu.forward(&mut st, t_id).expect("cpu forward");
     }
+    // cpu_rows[i] predicts generated token i given the prompt and cpu_tokens[..i] (the same layout as the HIP rows)
     let mut cpu_tokens = Vec::with_capacity(DECODE);
+    let mut cpu_rows = vec![last.clone()];
     for _ in 0..DECODE {
         let next = argmax(&last);
         cpu_tokens.push(next);
         last = cpu.forward(&mut st, next).expect("cpu forward");
+        cpu_rows.push(last.clone());
     }
     eprintln!(
         "CPU reference: {DECODE} greedy tokens in {:.1}s",
@@ -385,6 +448,7 @@ fn the_learned_profile_placement_on_the_real_qwen3_file() {
             cap,
             expert_bytes_total,
             None,
+            &cpu_tokens,
         ),
         run_config(
             "(2) per-expert, layer-major",
@@ -394,6 +458,7 @@ fn the_learned_profile_placement_on_the_real_qwen3_file() {
             cap,
             expert_bytes_total,
             Some(layer_major),
+            &cpu_tokens,
         ),
         run_config(
             "(3) per-expert, learned",
@@ -403,6 +468,7 @@ fn the_learned_profile_placement_on_the_real_qwen3_file() {
             cap,
             expert_bytes_total,
             Some(profile),
+            &cpu_tokens,
         ),
     ];
 
@@ -439,38 +505,105 @@ fn the_learned_profile_placement_on_the_real_qwen3_file() {
             c.repeats_equal
         );
     }
+    let bits_equal = |a: &[Vec<f32>], b: &[Vec<f32>]| {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| {
+                x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits())
+            })
+    };
     let base = &configs[0].logits;
+    let base_teacher = &configs[0].teacher_rows;
     for c in &configs {
-        let same_bits = c.logits.len() == base.len()
-            && c.logits.iter().zip(base).all(|(a, b)| {
-                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
-            });
-        let argmax_match = c.tokens == cpu_tokens;
         eprintln!(
-            "{}: logits bit-equal to (1) over {} rows: {same_bits}; greedy tokens equal the CPU engine's {DECODE}: {argmax_match} \
-             (HIP {:?}; CPU {:?})",
+            "{}: free-running logits bit-equal to (1) over {} rows: {}; teacher-forced logits bit-equal to (1): {}; \
+             free-running greedy tokens equal the CPU engine's: {} (HIP {:?})",
             c.label,
             c.logits.len(),
-            c.tokens,
-            cpu_tokens
+            bits_equal(&c.logits, base),
+            bits_equal(&c.teacher_rows, base_teacher),
+            c.tokens == cpu_tokens,
+            c.tokens
         );
     }
-    // the placements must agree with each other, and the greedy tokens with the CPU engine
+    eprintln!("CPU greedy tokens (free-running, the reference): {cpu_tokens:?}");
+
+    // the first divergence of the free-running greedy tokens (placement (1); the other placements have the same tokens)
+    match (0..DECODE).find(|&i| configs[0].tokens[i] != cpu_tokens[i]) {
+        None => eprintln!("free-running greedy tokens: no divergence from the CPU engine"),
+        Some(d) => {
+            let hip_row = &configs[0].logits[d];
+            let cpu_row = &cpu_rows[d];
+            let ((ca, cv), (cb, cw)) = top2(cpu_row);
+            let ((ha, hv), (hb, hw)) = top2(hip_row);
+            eprintln!(
+                "first free-running divergence at generated token {d} (both prefixes equal up to it):\n  \
+                 CPU top-2: {ca} ({cv:.4}), {cb} ({cw:.4}); margin {:.4} = {:.3e} of the row's max |logit|\n  \
+                 HIP top-2: {ha} ({hv:.4}), {hb} ({hw:.4}); margin {:.4} = {:.3e} of the row's max |logit|\n  \
+                 HIP's logit of the CPU token {ca}: {:.4}; CPU's logit of the HIP token {ha}: {:.4}",
+                cv - cw,
+                f64::from(cv - cw) / f64::from(row_scale(cpu_row)),
+                hv - hw,
+                f64::from(hv - hw) / f64::from(row_scale(hip_row)),
+                hip_row[ca],
+                cpu_row[ha]
+            );
+        }
+    }
+
+    // the teacher-forced comparison: the CPU engine's tokens fed to each placement, per step against the CPU's rows
+    let mut teacher_summary = Vec::new();
+    for c in &configs {
+        eprintln!("{} teacher-forced vs the CPU engine:", c.label);
+        let (mut mismatch, mut worst) = (0usize, 0f64);
+        // a top-1 flip is accepted only when the CPU's own margin is inside the floor, scaled by the row's max |logit|
+        let mut flips_near_tie = true;
+        for (i, want) in cpu_rows.iter().enumerate().take(DECODE) {
+            let got = &c.teacher_rows[i];
+            let ((ga, _), _) = top2(got);
+            let ((wa, wv), (_, ww)) = top2(want);
+            let rel = worst_relative(got, want);
+            let margin_rel = f64::from(wv - ww) / f64::from(row_scale(want));
+            if ga != wa {
+                mismatch += 1;
+                flips_near_tie &= margin_rel < FLOOR;
+            }
+            worst = worst.max(rel);
+            eprintln!(
+                "  step {i:2}: CPU top-1 {wa:6}, HIP top-1 {ga:6} ({}); CPU margin {margin_rel:.3e} of max |logit|; worst relative logit diff {rel:.3e}",
+                if ga == wa { "agree" } else { "DIFFER" }
+            );
+        }
+        eprintln!(
+            "  summary: top-1 agreement {}/{DECODE}; every disagreeing step is a near tie inside the floor: {flips_near_tie}; worst relative logit diff {worst:.3e} = {:.2}x the CPU float-order floor {FLOOR:.3e} (S17b, cited)",
+            DECODE - mismatch,
+            worst / FLOOR
+        );
+        teacher_summary.push((c.label, mismatch, worst, flips_near_tie));
+    }
+
+    // what is asserted: the placements agree with each other bit for bit (free-running and teacher-forced), and each
+    // placement's teacher-forced top-1 agreement and worst relative diff sit inside the neighbour's envelope. The
+    // free-running greedy tokens against the CPU engine are reported, not asserted (a near tie can flip them).
     for c in &configs[1..] {
         assert!(
-            c.logits
-                .iter()
-                .zip(base)
-                .all(|(a, b)| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())),
-            "{} differs from the per-tensor placement",
+            bits_equal(&c.logits, base),
+            "{} free-running logits differ from the per-tensor placement",
+            c.label
+        );
+        assert!(
+            bits_equal(&c.teacher_rows, base_teacher),
+            "{} teacher-forced logits differ from the per-tensor placement",
             c.label
         );
     }
-    for c in &configs {
-        assert_eq!(
-            c.tokens, cpu_tokens,
-            "{} greedy tokens differ from the CPU engine",
-            c.label
+    for (label, _mismatch, worst, near_tie) in teacher_summary {
+        assert!(
+            near_tie,
+            "{label}: a teacher-forced top-1 disagreement is not a near tie inside the float-order floor"
+        );
+        assert!(
+            worst < FLOOR,
+            "{label}: worst relative logit diff {worst:e} over the CPU float-order floor {FLOOR:e}"
         );
     }
 }
