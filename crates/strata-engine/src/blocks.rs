@@ -657,6 +657,93 @@ pub(crate) fn attn_batch_layers<'a>(
     Ok(x)
 }
 
+/// The per-token loop of a plain-residual model (`qwen35moe`), driven by its [`LayerPlan`] (S17-R002, pass 8): for each
+/// layer of `layers` the plan's kinds are checked (a SiLU-gated delta net or gated dense attention with QK-norm, plain
+/// residuals, no PLE), then the input norm, `mixer` (the model's delta-net or attention arm; it writes the mixer output
+/// and traces its own stages), the residual add, the post-mixer norm, `ffn` (the model's routed MoE with its shared
+/// expert; it writes the FFN output and traces its own stages), and the FFN residual. `x` holds the layer input on entry
+/// and the layer output on return.
+///
+/// `norms(il)` returns the input norm and the post-mixer norm of layer `il`. The driver traces `attn_norm`,
+/// `attn_residual`, `attn_post_norm`, `ffn_out` and `l_out` (each with the layer suffix), each guarded by
+/// [`Tracer::enabled`]. The attention output is checked after its trace point, the expert output after `ffn_out`, as the
+/// model's former inline loop did.
+///
+/// # Errors
+/// [`ModelError::NonFinite`] from the attention output or the expert output (the state must then be discarded).
+///
+/// # Panics
+/// If `layers` is not inside `0..plan.layers.len()`, or a planned layer is not one of the kinds above. The mixer closure
+/// checks that its state is the kind its layer's weights need.
+#[allow(clippy::too_many_arguments)] // the loop: plan, eps, norms, states, input, range, two closures, tracer
+pub(crate) fn plain_token_layers<'a>(
+    plan: &LayerPlan,
+    eps: f32,
+    norms: impl Fn(usize) -> (&'a [f32], &'a [f32]),
+    states: &mut [LayerState],
+    x: &mut [f32],
+    layers: Range<usize>,
+    mut mixer: impl FnMut(usize, &mut LayerState, &[f32], &mut [f32], &mut dyn Tracer),
+    mut ffn: impl FnMut(usize, &[f32], &mut [f32], &mut dyn Tracer),
+    tr: &mut dyn Tracer,
+) -> Result<(), ModelError> {
+    assert!(
+        layers.start <= layers.end && layers.end <= plan.layers.len(),
+        "layer range {layers:?} outside 0..{}",
+        plan.layers.len()
+    );
+    let e = x.len();
+    let mut cur = vec![0f32; e];
+    for il in layers {
+        let kind = plan.layers[il];
+        assert!(
+            matches!(
+                kind.mixer,
+                Mixer::Linear { silu_out: true }
+                    | Mixer::Attention {
+                        gated: true,
+                        qk_norm: true,
+                        bias: false,
+                        sparse: false,
+                    }
+            ) && kind.residual == Residual::Plain
+                && !kind.ple,
+            "layer {il}: the plain-residual loop runs a SiLU-gated delta net or gated dense attention with plain residuals"
+        );
+        let (attn_norm, post_norm) = norms(il);
+        rms_norm_weighted(x, attn_norm, eps, &mut cur);
+        if tr.enabled() {
+            tr.trace(&format!("attn_norm-{il}"), &cur);
+        }
+        let mut mixed = vec![0f32; e];
+        mixer(il, &mut states[il], &cur, &mut mixed, tr);
+        for (m, &r) in mixed.iter_mut().zip(x.iter()) {
+            *m += r;
+        }
+        if tr.enabled() {
+            tr.trace(&format!("attn_residual-{il}"), &mixed);
+        }
+        ensure_finite(&mixed, il, "attention output")?;
+        rms_norm_weighted(&mixed, post_norm, eps, &mut cur);
+        if tr.enabled() {
+            tr.trace(&format!("attn_post_norm-{il}"), &cur);
+        }
+        let mut moe_out = vec![0f32; e];
+        ffn(il, &cur, &mut moe_out, tr);
+        if tr.enabled() {
+            tr.trace(&format!("ffn_out-{il}"), &moe_out);
+        }
+        ensure_finite(&moe_out, il, "expert output")?;
+        for ((xo, &f), &r) in x.iter_mut().zip(&moe_out).zip(&mixed) {
+            *xo = f + r;
+        }
+        if tr.enabled() {
+            tr.trace(&format!("l_out-{il}"), x);
+        }
+    }
+    Ok(())
+}
+
 /// Adds `b` to every `b.len()`-long row of `x` when there is a bias. The same loop as `qwen2moe::add_bias`, on a slice.
 fn add_bias_slice(x: &mut [f32], b: Option<&[f32]>) {
     if let Some(b) = b {
