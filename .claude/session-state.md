@@ -1,5 +1,10 @@
 # Session state (crash-resume journal)
 
+## ADR 0021 stage 2 real-file run, 12 GB cap (worktree agent-a286e6f637c12c721)
+- Done: `crates/strata-hip/tests/expert_place_real.rs` (one hand-run test: learn a profile, then per-tensor vs per-expert layer-major vs per-expert learned at 7168 MiB of experts). Tables and commands in ADR 0021 "Stage 2 real-file run".
+- Result: learned placement 54.7% hits vs 41.7% per-tensor, decode 48.3 vs 51.2 ms/token; logits bit-equal across placements. The test FAILS its final assertion: HIP greedy tokens differ from the CPU engine at step 4 (not investigated; near-tie not measured). Card-wide peak 11.04 GB by rocm-smi, under the 12.3 GB ceiling; baseline 1.84 GB.
+- Not done: the CPU top-2 margin at the diverging step; a second held-out prompt; order randomisation.
+
 ## ADR 0021 stage 2 follow-ups 1-3 (worktree agent-a8254ea1a3826befe, branch worktree-agent-a8254ea1a3826befe)
 - Done, one commit each (see `git log`): (1) S08-R015 a failed segment allocation replans (`expert_place::load_placed`, `Hip::alloc_segment`, hidden fault switches, `live_device_buffers` leak check; bf5ae66); (2) homes must fit `MemAvailable` (`mem_available_of`; d47a45a); (3) `device.expert_segment_mib` with the 64 MiB minimum (config, server, engine, CLI from config).
 - Evidence is synthetic only; ADR 0021 "Follow-up 1/2/3" sections have the tests and the mutation results (M1 replan removed, M2 partials forgotten, the MemTotal and minimum mutants). The first M2 run survived (three-slot segments leave no partial); fixed by one-slot segments.

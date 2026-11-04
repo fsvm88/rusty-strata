@@ -449,6 +449,97 @@ Not done, and what is uncertain:
 - **Not done.** No real-file run, so the 512 MiB default and the segment size's effect on VRAM and timing are not measured.
   The segment size is not a CLI flag and not in `HipOptions`.
 
+## Stage 2 real-file run (12 GB cap)
+
+The stage 2 evidence on the real file, the first real-file run of the per-expert placement. Test:
+`crates/strata-hip/tests/expert_place_real.rs` (one `#[ignore]` test, hand-run). One model, one machine (RX 9070 XT,
+gfx1201), one learned profile, one held-out prompt. Numbers are measured unless marked.
+
+**Cap and baseline.** The card is shared, so the cap is 12 GB for the process, with a 12.3 GB ceiling for the card-wide
+used memory (`rocm-smi --showmeminfo vram`, which counts the other processes too). Baseline before the run: 1.84 to
+1.90 GB used by the desktop (no KFD process). That is under the 2 GB you set, so no action was needed, but it is not
+zero. The earlier ADR 0019 real-file numbers used 6 GB and 5.5 GB caps and are **not directly comparable** to these.
+
+**Budget.** `device.expert_cache_mib` = 7168 MiB (7 GiB) of routed experts in video memory, out of 16740 MiB of routed
+expert bytes in the file (43%). The budget was chosen so that the process stays under the cap with margin; no other
+budget was tried.
+
+**Phase A: the learned profile.** Per-tensor offload at the same budget, route counting on, four learning prompts
+(prose, Python, chat, JSON), each prefilled and then decoded 48 greedy tokens (501 tokens in all, 192,384 routed uses).
+The counts were folded with `Profile::from_counts`, written with `expert_plan::write_atomic` (47,400 bytes) and read back
+with `Profile::from_bytes` before use.
+
+| share of (layer, expert) pairs, hottest first | pairs | share of routed uses |
+|---|---|---|
+| top 10% | 614 | 31.4% |
+| top 25% | 1536 | 56.0% |
+| top 50% | 3072 | 83.3% |
+
+5700 of the 6144 pairs were used at least once while learning; the other 444 are never ranked and so never resident.
+
+**Phase B: three placements, same budget, held-out prompt.** The held-out prompt is a 48-token timed prompt (of 86 tokens,
+a fiction passage, not used for learning), then 16 greedy tokens. Each configuration: one warm-up run (excluded), then
+five timed runs. The per-expert resident count is the planner's count; for the per-tensor placement it is the experts of
+the layers whose three tensors are all resident.
+
+| configuration | resident experts (of 6144) | resident stored MiB | prompt ms/token median (min, max) | decode ms/token median (min, max) | hit rate % (every run) |
+|---|---|---|---|---|---|
+| (1) per-tensor, no profile | 2560 (20 layers) | 7083 | 11.0 (11.0, 11.3) | 51.2 (50.8, 52.5) | 41.7 |
+| (2) per-expert, layer-major ranking | 2626 | 7167 | 11.4 (10.9, 11.6) | 51.8 (51.0, 52.2) | 43.0 |
+| (3) per-expert, learned profile | 2626 | 7165 | 8.6 (8.6, 8.9) | 48.3 (47.8, 48.6) | 54.7 |
+
+- Hit and miss counts per timed run (identical in all five runs of each configuration, since the routing is
+  deterministic): (1) 10240 hits, 14336 misses; (2) 10565 and 14011; (3) 13433 and 11143. Each run has 24576 routed uses
+  (64 rows x 8 used x 48 layers), so the counters add up.
+- The hit rate of (1) is the placement-derived counter (`ExpertCount`, the per-tensor path, no per-expert counts). The
+  hit rates of (2) and (3) come from the device route counts times the placement (D9).
+- Logits: the 17 logit rows (prompt's last row and 16 decode rows) of (2) and (3) are **bit-equal** to (1), as D8
+  predicts. Each configuration's five timed runs reproduced its first run's logits bit for bit.
+- The "no profile" per-expert mode (2) is a `Profile` built in the test that ranks every (layer, expert) in layer order.
+  That is the planner's default ranking (Q2); there is no separate no-profile per-expert switch.
+- Load times, not a measurement target: (1) 2.1 s, (2) 15.5 s, (3) 3.2 s; the learning load took 37.3 s. The spread is
+  not explained.
+- Memory, card-wide. In-test (`hipMemGetInfo`): before each load 0.29 to 0.36 GB, peak 9.02 GB (1), 9.11 GB (2),
+  9.24 GB (3). `rocm-smi` sampled once a second over the whole run: minimum 1.84 GB, **maximum 11.04 GB**. The two
+  readers disagree by about 1.5 GB at the baseline, which is not resolved; by either reader the peak is under 12.3 GB.
+
+**CPU agreement: the run failed its final assertion.** The three HIP placements produced the same 16 greedy tokens, and
+the CPU engine produced different ones:
+
+- HIP (all three): 5426 572 2238 2480 315 1251 323 2238 17361 13 2932 1030 264 10723 3143 279
+- CPU engine:      5426 572 2238 17361 323 279 10723 2238 2588 13 2932 1030 902 4522 1128 279
+
+The first three tokens agree, the first divergence is at step 4 (HIP 2480, CPU 17361), and 8 of 16 positions agree in
+total. The test asserts equality and failed on the per-tensor configuration first. **Not investigated.** Whether the
+step-4 choice is a near tie in the CPU logits (so the difference is the device's float noise) was not measured; the
+logit-level comparison against the CPU engine was not part of this run. This does not change the placement result
+(the three HIP placements agree with each other bit for bit), but it means the greedy-token claim for the HIP backend on
+this prompt is **false** as measured.
+
+**Commands.**
+
+```text
+STRATA_REAL_QWEN3MOE=/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf STRATA_REAL_EXPERT_MIB=7168 \
+    cargo test --release -p strata-hip --test expert_place_real -- --ignored --nocapture --test-threads=1
+```
+
+The sampler ran beside it: `while true; do echo "$(date +%s.%N) $(rocm-smi --showmeminfo vram | awk -F': ' '/VRAM Total Used/{print $NF}')"; sleep 1; done`.
+The learned profile is at `target/tmp/expert_place_real.strp` in the worktree (gitignored; `STRATA_REAL_PROFILE` moves it).
+Test binary built with `cargo test --release ... --no-run`; the run took 107 s.
+
+**Caveats.**
+- One held-out prompt, a fiction passage. The learning prompts were science, Python, chat and JSON, so the profile is
+  not tuned to this prompt's genre. The hit-rate gain of (3) may partly reflect the learning-to-held-out match, and a
+  second held-out text would tell.
+- One learned profile, one budget, one file, one machine. The order of the configurations was fixed (1, 2, 3) in one
+  process; no order randomisation, no ABBA.
+- Timing spread: the (1) and (2) decode ranges overlap; the (3) decode range (47.8 to 48.6) does not overlap (1) (50.8 to
+  52.5). The prompt-time ranges of (2) and (1) overlap; (3) is faster on the prompt. Five runs each, no more.
+- The per-tensor hit rate is derived from the placement, not counted per expert.
+- Not measured: the 512 MiB segment size's effect (estimated, not measured: about 340 MiB of experts per layer, so one
+  segment per layer), the
+  resize, the swap, and any other model.
+
 ## Cost (not measured)
 
 - Default decode (no expert cache): the `eptrs == nullptr` branch is taken uniformly per block, and nothing else changes.
