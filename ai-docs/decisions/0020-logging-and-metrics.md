@@ -108,8 +108,8 @@ argument, and no API key in a log line, a span field, a record or a metric label
 - **Not wired** (S23-R018, as of the addendum below): `expert_cache_*` on the CPU and HIP engines (HIP's expert
   offload has no id readback on its default path); the `embed|layers_device|layers_cpu|head` split on the CPU engine
   (not timed inside, by design) and on HIP `qwen4exp` (its layers interleave; see the addendum); `device_lost_total` on
-  HIP; `oom_retries_total` on the CPU and HIP engines (no retry exists there); `kv_bytes` on the device engines and on
-  `qwen4exp`; `prompt_cache_reused_tokens_total{kind=checkpoint}` on the device engines (they report one count).
+  HIP; `oom_retries_total` on the CPU and HIP engines (no retry exists there); `kv_bytes` on `qwen4exp` and on the
+  recurrent device engines (the dense device engines report it addendum).
 
 ### Addendum (the remaining R018 items)
 
@@ -141,7 +141,8 @@ HIP decode routes on the device and reads no routed ids back; counting needs a r
 decode does not do); HIP `qwen4exp` phases (its CPU layers interleave with the device layers, one readback and upload
 per CPU layer, so the device work would be charged to the CPU phases unless each device layer were synced).
 **Not built:** `device_lost_total` on HIP (no replay path there); `oom_retries_total` on the CPU and HIP engines (no
-retry exists there). **Unmeasured by design:** `kv_bytes` on the device engines and on `qwen4exp` (see above).
+retry exists there). **Unmeasured:** `kv_bytes` on `qwen4exp` (its state does not split the KV out; see above) and on the
+recurrent device engines (see the addendum).
 - **Not in the events** (S23 step 2): no `request` span on the slot-restore path; no `strata::mcp` events beyond the
   existing ones; no per-token trace events; `strata-hip` has no events of its own.
 - **Not tested** (S23-R025 notes): the MCP loop's own record through HTTP (it shares `Metrics::end`), a client
@@ -165,3 +166,28 @@ retry exists there). **Unmeasured by design:** `kv_bytes` on the device engines 
   `strata-server` would move to a shared crate.
 - Prompt or answer text is wanted in a log for debugging: this contradicts S15-R006 and S23-R025 and needs a new,
   explicit decision with its own privacy rules.
+
+### Addendum (device `kv_bytes` and the device checkpoint kind)
+
+Decisions, with the reason for each:
+
+1. **Device `kv_bytes` is the used-cell quantity, the CPU engine's, not a capacity.** It is computed from the position and
+   the cache shapes (`Stack::kv_written`, `HybridEngine::kv_usage`, `dense_seq::kv_usage`), with no readback and no sync,
+   because a dense cache appends exactly one cell per layer per token. Alternatives: the reserved capacity
+   (`StackMemory.kv`, `history_bytes()`'s `Vec` capacity), rejected because it is a different quantity and would hide a
+   window's saving; a readback of the ring to count cells, rejected because it would add a sync per request. Invalidated
+   if a cache stops appending one cell per token, or if the HIP packed per-cell bytes stop matching the CPU store (the
+   HIP test checks them against the CPU engine's `kv_bytes` in five formats).
+2. **The device checkpoint kind follows the CPU's rule per saved session:** a schedule checkpoint or pin is `checkpoint`,
+   a prompt-end session is `prefix`. The device engines build only pins as schedule checkpoints; a reply-end session is
+   `prefix` (the CPU reuse path has no reply-end snapshot to compare with). Invalidated if the device builds the root,
+   periodic, tail or turn checkpoints: those must then be tagged `checkpoint`.
+3. **`place=host` on a device engine is the window history plus the CPU layers' cells,** emitted only when a window or a
+   CPU layer exists. The brief said "host where a residency window exists"; a CPU layer holds host KV in the same sense
+   the CPU engine counts it, so it is included. A device engine with every layer on the device and no window emits no
+   host series. The value is `None` (not zero) there, because nothing is held on the host, as on the other engines.
+4. **Limits.** The recurrent device engines (`qwen4exp`, `qwen35moe`) report neither place: their attention caches are not
+   counted yet. On HIP, a windowed ring is f32 whatever `--kv` is set, so its device bytes are f32 bytes. The wgpu device
+   value is absent after a device loss (the replay holds the state on the CPU). Every number here comes from the
+   synthetic fixtures (qwen3moe, qwen35moe, qwen4exp); no real-file run was made for these series.
+
