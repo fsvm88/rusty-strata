@@ -204,14 +204,14 @@ impl AnyState {
         }
     }
 
-    /// The attention KV bytes of the sequence (S23-R018): `None` for `qwen4exp`, whose state keeps its KV inside a
-    /// state type that does not split the KV out.
+    /// The attention KV bytes of the sequence (S23-R018): every family reports them, `qwen4exp` through its own
+    /// `SeqState4::kv_bytes` (the same rule as the other families).
     fn kv_bytes(&self) -> Option<usize> {
         match self {
             Self::Qwen35(s) | Self::Qwen3(s) | Self::Qwen2(s) | Self::Mixtral(s) => {
                 Some(s.kv_bytes())
             }
-            Self::Qwen4(_) => None,
+            Self::Qwen4(s) => Some(s.kv_bytes()),
         }
     }
 }
