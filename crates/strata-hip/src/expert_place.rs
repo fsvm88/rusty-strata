@@ -345,9 +345,13 @@ pub fn load_placed<T>(
                 };
                 let next = plan.resident_bytes.min(budget).saturating_sub(failed);
                 replans += 1;
-                eprintln!(
-                    "strata-hip: a {failed}-byte expert segment did not allocate; replan {replans} with a \
-                     {next}-byte expert budget (was {budget})"
+                tracing::warn!(
+                    target: "strata::device",
+                    failed,
+                    replans,
+                    next,
+                    budget,
+                    "an expert segment did not allocate: replanning with a smaller expert budget"
                 );
                 budget = next;
             }
