@@ -8,6 +8,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use strata_engine::arch::Arch;
+use strata_engine::attention::KvUsage;
 use strata_engine::model::ModelError;
 use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpSubsetHead, MtpTuning};
 use strata_engine::sampler::SamplerParams;
@@ -209,6 +210,15 @@ impl Live {
         }
     }
 
+    /// The KV bytes the sequence holds now, by place (S23-R018). The dense engine reports both places; the recurrent
+    /// engines report none yet (their attention caches are not counted), so their fields stay absent.
+    fn kv_usage(&self) -> KvUsage {
+        match self {
+            Self::Dense(h) => h.kv_usage(),
+            Self::Qwen4(_) | Self::Qwen35(_) => KvUsage::default(),
+        }
+    }
+
     /// Whether this engine is one of the recurrent two (`qwen4exp`, `qwen35moe`): no `truncate_to`, so a prefix is
     /// reused from a snapshot instead (S19-R105).
     fn is_recurrent(&self) -> bool {
@@ -251,6 +261,9 @@ impl Live {
 struct Snapshot {
     ids: Vec<u32>,
     bytes: Vec<u8>,
+    /// A schedule checkpoint (a `strata_prefix` pin, S10-R011) rather than a prompt-end or reply-end session; reuse
+    /// from one reports the `checkpoint` kind (S23-R014), as the CPU engine's checkpoints do.
+    checkpoint: bool,
 }
 
 impl GpuBackedEngine {
@@ -425,7 +438,7 @@ impl GpuBackedEngine {
 
     /// Keeps `bytes` as the saved session of `ids` (S19-R105), newest last, evicting oldest-first once the entries or
     /// the byte budget are over. A session bigger than the whole budget is not kept.
-    fn push_snapshot(&self, ids: Vec<u32>, bytes: Vec<u8>) {
+    fn push_snapshot(&self, ids: Vec<u32>, bytes: Vec<u8>, checkpoint: bool) {
         if ids.is_empty() || bytes.len() > SNAPSHOT_BYTES {
             return;
         }
@@ -434,7 +447,11 @@ impl GpuBackedEngine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         g.retain(|s| s.ids != ids);
-        g.push(Snapshot { ids, bytes });
+        g.push(Snapshot {
+            ids,
+            bytes,
+            checkpoint,
+        });
         while g.len() > SNAPSHOT_ENTRIES
             || g.iter().map(|s| s.bytes.len()).sum::<usize>() > SNAPSHOT_BYTES
         {
@@ -444,7 +461,7 @@ impl GpuBackedEngine {
 
     /// The longest saved session whose ids are a prefix of `ids` (S19-R105): two prefixes of one prompt are equal
     /// when they are equally long, so the length picks one. Returns its length and bytes.
-    fn best_snapshot(&self, ids: &[u32]) -> Option<(usize, Vec<u8>)> {
+    fn best_snapshot(&self, ids: &[u32]) -> Option<(usize, bool, Vec<u8>)> {
         let g = self
             .snapshots
             .lock()
@@ -452,7 +469,7 @@ impl GpuBackedEngine {
         g.iter()
             .filter(|s| !s.ids.is_empty() && s.ids.len() <= ids.len() && ids.starts_with(&s.ids))
             .max_by_key(|s| s.ids.len())
-            .map(|s| (s.ids.len(), s.bytes.clone()))
+            .map(|s| (s.ids.len(), s.checkpoint, s.bytes.clone()))
     }
 
     fn clear_snapshots(&self) {
@@ -678,7 +695,7 @@ impl Engine for GpuBackedEngine {
         self.set_session(Some(logits));
         // the restored session is a saved session too (S19-R105): an immediate repeat or follow-up reuses it
         if h.is_recurrent() {
-            self.push_snapshot(ids.clone(), bytes.clone());
+            self.push_snapshot(ids.clone(), bytes.clone(), false);
         }
         Ok(SlotInfo {
             tokens: ids.len(),
@@ -723,11 +740,11 @@ impl Engine for GpuBackedEngine {
         // S19-R101). The recurrent engines (qwen4exp, qwen35moe) cannot roll back: they continue from the live history
         // when it is a strict prefix of the prompt, and otherwise restore the longest saved session that is one
         // (S19-R105). `seed` carries the logits a restored session already has when it covers the whole prompt.
-        let (reused, seed) = if mtp_active {
+        let (reused, seed, from_checkpoint) = if mtp_active {
             // the draft head needs the residual of every prompt token (S06-R015), and the reused prefix's rows are
             // gone: MTP turns prefix reuse off, as the CPU engine's MTP does
             h.reset();
-            (0, None)
+            (0, None, false)
         } else {
             match h {
                 Live::Dense(d) => {
@@ -740,12 +757,14 @@ impl Engine for GpuBackedEngine {
                     let mut reused = common.min(req.ids.len() - 1);
                     // a saved session (a `strata_prefix` pin, S10-R011) may reach farther than the live rollback
                     let mut seed = None;
-                    if let Some((len, bytes)) = self.best_snapshot(&req.ids)
+                    let mut from_checkpoint = false;
+                    if let Some((len, checkpoint, bytes)) = self.best_snapshot(&req.ids)
                         && len > reused
                     {
                         match d.load_slot(self.gpu.get(), &bytes) {
                             Ok((_, stored)) => {
                                 reused = len;
+                                from_checkpoint = checkpoint;
                                 if len == req.ids.len() {
                                     seed = Some(stored);
                                 }
@@ -764,7 +783,7 @@ impl Engine for GpuBackedEngine {
                             Err(e) => return Err(engine_error(e)),
                         }
                     }
-                    (reused, seed)
+                    (reused, seed, from_checkpoint)
                 }
                 Live::Qwen4(_) | Live::Qwen35(_) => {
                     let live = h.history().len();
@@ -775,26 +794,26 @@ impl Engine for GpuBackedEngine {
                         .take_while(|(a, b)| a == b)
                         .count();
                     if !h.is_failed() && common == live && req.ids.len() > live {
-                        (common, None) // the live state already covers the prefix: feed only the rest
-                    } else if let Some((_, bytes)) = self.best_snapshot(&req.ids) {
+                        (common, None, false) // the live state already covers the prefix: feed only the rest
+                    } else if let Some((_, checkpoint, bytes)) = self.best_snapshot(&req.ids) {
                         match h.load_snapshot(&bytes) {
                             Ok(stored) => {
                                 let len = h.history().len();
                                 if len == req.ids.len() {
-                                    (len, Some(stored))
+                                    (len, Some(stored), checkpoint)
                                 } else {
-                                    (len, None)
+                                    (len, None, checkpoint)
                                 }
                             }
                             Err(DeviceError::SequenceFailed) => {
                                 h.reset();
-                                (0, None)
+                                (0, None, false)
                             }
                             Err(e) => return Err(engine_error(e)),
                         }
                     } else {
                         h.reset();
-                        (0, None)
+                        (0, None, false)
                     }
                 }
             }
@@ -911,12 +930,12 @@ impl Engine for GpuBackedEngine {
                 match h {
                     Live::Dense(d) => {
                         if let Ok(bytes) = d.slot_bytes(self.gpu.get(), &logits) {
-                            self.push_snapshot(ids, bytes);
+                            self.push_snapshot(ids, bytes, true);
                         }
                     }
                     _ => {
                         if let Some(Ok(bytes)) = h.snapshot_bytes(&logits) {
-                            self.push_snapshot(ids, bytes);
+                            self.push_snapshot(ids, bytes, true);
                         }
                     }
                 }
@@ -933,7 +952,7 @@ impl Engine for GpuBackedEngine {
             && !logits.is_empty()
             && let Some(Ok(bytes)) = h.snapshot_bytes(&logits)
         {
-            self.push_snapshot(req.ids.clone(), bytes);
+            self.push_snapshot(req.ids.clone(), bytes, false);
         }
         // the server's own decode loop: lookup drafts (S19-R115) when the live engine can verify a window, one token
         // per step otherwise. The text never changes (S06-R001): a draft is kept only when plain decoding would have
@@ -979,7 +998,10 @@ impl Engine for GpuBackedEngine {
             // the logits after the last fed token: the prompt's until a token is fed, for a later slot save (S19-R103)
             last: logits.clone(),
         };
-        let mut steps = StepStats::default();
+        let mut steps = StepStats {
+            reused_checkpoint: Some(if from_checkpoint { reused as u64 } else { 0 }),
+            ..StepStats::default()
+        };
         let res = decode(
             &mut Timed::new(&mut run, &mut steps),
             drafter,
@@ -1007,6 +1029,9 @@ impl Engine for GpuBackedEngine {
             "lookup"
         });
         steps.layers_on_device = Some(run.h.split_k() as u64);
+        let usage = run.h.kv_usage();
+        steps.kv_device_bytes = usage.device;
+        steps.kv_host_bytes = usage.host;
         steps.device_lost = Some(run.h.lost());
         if let Some(e) = run.h.take_expert_stats() {
             steps.expert_cache_hits = Some(e.hits);
@@ -1024,7 +1049,7 @@ impl Engine for GpuBackedEngine {
             && let Some(bytes) = h.snapshot_bytes(&last)
         {
             match bytes {
-                Ok(bytes) => self.push_snapshot(h.history().to_vec(), bytes),
+                Ok(bytes) => self.push_snapshot(h.history().to_vec(), bytes, false),
                 Err(e) => {
                     tracing::info!(target: "strata::request", "session snapshot skipped: {e}");
                 }

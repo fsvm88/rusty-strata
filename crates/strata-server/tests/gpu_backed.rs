@@ -1539,3 +1539,155 @@ fn the_min_p_gate_reaches_the_device_drafter() {
     );
     println!("device min_p gate: 0 drafts proposed, text equal");
 }
+
+/// As [`device`], with a KV window of `kv_resident` cells (S07-R005).
+fn device_with_window(
+    path: &Path,
+    context: usize,
+    split: Split,
+    kv_resident: Option<usize>,
+) -> Result<GpuBackedEngine, Refusal> {
+    GpuBackedEngine::open(
+        path,
+        "m",
+        context,
+        GpuOptions {
+            split,
+            reserve_bytes: 0,
+            cap_bytes: None,
+            gumbel: false,
+            spec_draft: 0,
+            expert_cache_bytes: None,
+            mtp_path: None,
+            kv_resident,
+            mtp_draft_vocab: None,
+            spec_adaptive: false,
+            mtp_tuning: Default::default(),
+        },
+        &[],
+    )
+}
+
+/// The f32 KV bytes one cell takes on the synthetic qwen3moe file: 2 layers, 2 KV heads of 64 values, keys and values.
+const CELL_BYTES: u64 = 2 * 2 * 2 * 64 * 4;
+
+// covers S23-R018
+/// `kv_bytes` on the device is the CPU engine's cells split by place: every layer on the device holds all of them, one
+/// layer on the device leaves the other layer's cells on the host, and a window of 4 cells holds the newest 4 on the
+/// device and every cell on the host.
+#[test]
+fn the_device_kv_bytes_are_the_cpu_cells_split_by_place() {
+    if !device_or_skip("the_device_kv_bytes_are_the_cpu_cells_split_by_place") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let cpu = strata_server::cpu::CpuEngine::open_lazy(&path, "cpu", 64).expect("cpu engine");
+    let (_, want) = generate(&cpu, &request(PROMPT.to_vec(), 3, 0.0, 1));
+    let cpu_bytes = want
+        .steps
+        .kv_host_bytes
+        .expect("the CPU engine reports its cells");
+    assert_eq!(cpu_bytes % CELL_BYTES, 0, "whole cells only");
+    let pos = cpu_bytes / CELL_BYTES;
+
+    let all = device_with_window(&path, 64, Split::Layers(2), None).unwrap();
+    let (_, s) = generate(&all, &request(PROMPT.to_vec(), 3, 0.0, 1));
+    assert_eq!(
+        s.steps.kv_device_bytes,
+        Some(cpu_bytes),
+        "every cell is on the device"
+    );
+    assert_eq!(
+        s.steps.kv_host_bytes, None,
+        "no window and no CPU layer: nothing on the host"
+    );
+
+    let one = device_with_window(&path, 64, Split::Layers(1), None).unwrap();
+    let (_, s) = generate(&one, &request(PROMPT.to_vec(), 3, 0.0, 1));
+    assert_eq!(
+        s.steps.kv_device_bytes,
+        Some(pos * CELL_BYTES / 2),
+        "the device layer"
+    );
+    assert_eq!(
+        s.steps.kv_host_bytes,
+        Some(pos * CELL_BYTES / 2),
+        "the CPU layer"
+    );
+
+    let window = device_with_window(&path, 64, Split::Layers(2), Some(4)).unwrap();
+    let (_, s) = generate(&window, &request(PROMPT.to_vec(), 3, 0.0, 1));
+    assert_eq!(
+        s.steps.kv_device_bytes,
+        Some(pos.min(4) * CELL_BYTES),
+        "the ring holds the newest cells"
+    );
+    assert_eq!(
+        s.steps.kv_host_bytes,
+        Some(pos * CELL_BYTES),
+        "the host holds every cell of the window"
+    );
+}
+
+// covers S23-R014
+/// A reuse from a `strata_prefix` pin's saved session reports the `checkpoint` kind; a reuse of the live sequence does
+/// not. On the recurrent engine a prompt-end session is not a checkpoint either.
+#[test]
+fn the_device_checkpoint_kind_follows_the_snapshot_that_served_the_reuse() {
+    if !device_or_skip("the_device_checkpoint_kind_follows_the_snapshot_that_served_the_reuse") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // dense: the pin at 3 is saved; an unrelated request replaces the live sequence; a request sharing the 3 tokens
+    // restores the pin, which is a checkpoint
+    let path = write_model(dir.path());
+    let gpu = device(&path, 256, Split::Refuse, 0).unwrap();
+    let mut pinned = request(PROMPT.to_vec(), 2, 0.0, 1);
+    pinned.pin = Some(3);
+    let (_, s) = generate(&gpu, &pinned);
+    assert_eq!(s.steps.reused_checkpoint, Some(0), "nothing to reuse yet");
+    generate(&gpu, &request(vec![60, 61, 62, 63], 2, 0.0, 1));
+    let (_, s) = generate(&gpu, &request(vec![97, 98, 99, 8, 9, 10], 2, 0.0, 1));
+    assert_eq!(s.cached_tokens, 3, "the pin is restored");
+    assert_eq!(s.steps.reused_checkpoint, Some(3), "a pin is a checkpoint");
+    // the same prompt again reuses the live sequence (a rollback, not a snapshot): no checkpoint
+    let (_, s) = generate(&gpu, &request(vec![97, 98, 99, 8, 9, 10], 2, 0.0, 1));
+    assert_eq!(s.cached_tokens, 5, "the live sequence serves the repeat");
+    assert_eq!(
+        s.steps.reused_checkpoint,
+        Some(0),
+        "a live rollback is not a checkpoint"
+    );
+
+    // recurrent: the pin is a checkpoint; a prompt-end session (no pin) is the prefix kind
+    let path = write_qwen35(dir.path());
+    let gpu = device(&path, 64, Split::Layers(2), 0).expect("device engine");
+    let mut pinned = request(PROMPT.to_vec(), 2, 0.0, 1);
+    pinned.pin = Some(3);
+    generate(&gpu, &pinned);
+    generate(&gpu, &request(vec![60, 61, 62, 63], 2, 0.0, 1));
+    let (_, s) = generate(&gpu, &request(vec![97, 98, 99, 8, 9, 10], 2, 0.0, 1));
+    assert_eq!(s.cached_tokens, 3, "the pin is restored");
+    assert_eq!(
+        s.steps.reused_checkpoint,
+        Some(3),
+        "a recurrent pin is a checkpoint"
+    );
+
+    let prompt_end = vec![70, 71, 72, 73];
+    generate(&gpu, &request(prompt_end.clone(), 2, 0.0, 1));
+    generate(&gpu, &request(vec![60, 61, 62, 63], 2, 0.0, 1));
+    let mut follow = prompt_end;
+    follow.push(74);
+    let (_, s) = generate(&gpu, &request(follow, 2, 0.0, 1));
+    assert_eq!(
+        s.cached_tokens, 4,
+        "the prompt-end session serves the follow-up"
+    );
+    assert_eq!(
+        s.steps.reused_checkpoint,
+        Some(0),
+        "a prompt-end session is not a checkpoint"
+    );
+}

@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use strata_engine::arch::Arch;
-use strata_engine::attention::{KvCache, KvFormat, KvStore};
+use strata_engine::attention::{KvCache, KvFormat, KvStore, KvUsage};
 use strata_engine::mixtral::Mixtral;
 use strata_engine::model::{LayerState, ModelError, SeqState};
 use strata_engine::qwen2moe::Qwen2Moe;
@@ -891,6 +891,18 @@ pub(crate) enum DeviceStacks {
 }
 
 impl DeviceStacks {
+    /// The KV bytes after `pos` tokens over every stack: `(device, host, windowed)` (see `Stack::kv_written`).
+    fn kv_written(&self, pos: usize) -> (u64, u64, bool) {
+        let stacks: &[Stack] = match self {
+            Self::Single(s) => std::slice::from_ref(s.as_ref()),
+            Self::Staged(v) => v,
+        };
+        stacks
+            .iter()
+            .map(|s| s.kv_written(pos))
+            .fold((0, 0, false), |a, b| (a.0 + b.0, a.1 + b.1, a.2 || b.2))
+    }
+
     /// The single stack, when this device is not staged (the paths that assume one submission per token).
     fn single(&self) -> Option<&Stack> {
         match self {
@@ -1419,6 +1431,25 @@ impl<'a> HybridEngine<'a> {
     #[must_use]
     pub fn positions(&self) -> usize {
         self.pos
+    }
+
+    /// The KV bytes the sequence holds now, by place (S23-R018 `kv_bytes`). Arithmetic on the position and the cache
+    /// shapes: no readback. The device half is absent after a device loss (the replay holds the whole state on the CPU).
+    #[must_use]
+    pub fn kv_usage(&self) -> KvUsage {
+        let (device, windowed) = match &self.device {
+            Some(d) => {
+                let (dev, host, win) = d.kv_written(self.pos);
+                (Some((dev, host)), win)
+            }
+            None => (None, false),
+        };
+        let cpu = self.tail.as_ref().map(|t| t.state.kv_bytes() as u64);
+        let host_window = device.map_or(0, |(_, h)| h);
+        KvUsage {
+            device: device.map(|(d, _)| d),
+            host: (cpu.is_some() || windowed).then(|| cpu.unwrap_or(0) + host_window),
+        }
     }
 
     /// The tokens of this sequence, in order (one per successful step; its length is [`HybridEngine::positions`]).
