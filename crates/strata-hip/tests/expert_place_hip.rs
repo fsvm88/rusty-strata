@@ -317,6 +317,9 @@ struct Run {
     report: PlacementReport,
     placed: bool,
     tables: u64,
+    /// qwen3moe only: whether its expert-bucketed prefill is eligible, and the offloaded bytes (its gate is
+    /// `offloaded > 0 && eligible`, ADR 0021 D8).
+    bucket: Option<(bool, u64)>,
 }
 
 /// Loads `set` on a fresh device with `spec`, feeds the tokens, and reports.
@@ -335,6 +338,7 @@ fn run(arch: Arch, set: &GgufSet, n_layer: usize, spec: &Spec) -> Run {
                 report: m.hip().expert_placement_report(),
                 placed: m.hip().expert_placed(),
                 tables: m.hip().expert_tables_built(),
+                bucket: Some((m.expert_bucketed(), m.offloaded_bytes())),
             }
         }
         Arch::Qwen2 | Arch::Mixtral => {
@@ -353,6 +357,7 @@ fn run(arch: Arch, set: &GgufSet, n_layer: usize, spec: &Spec) -> Run {
                 report: m.hip().expert_placement_report(),
                 placed: m.hip().expert_placed(),
                 tables: m.hip().expert_tables_built(),
+                bucket: None,
             }
         }
         Arch::Qwen35 => {
@@ -366,6 +371,7 @@ fn run(arch: Arch, set: &GgufSet, n_layer: usize, spec: &Spec) -> Run {
                 report: m.hip().expert_placement_report(),
                 placed: m.hip().expert_placed(),
                 tables: m.hip().expert_tables_built(),
+                bucket: None,
             }
         }
         Arch::Qwen4 => {
@@ -380,6 +386,7 @@ fn run(arch: Arch, set: &GgufSet, n_layer: usize, spec: &Spec) -> Run {
                 report: m.hip().expert_placement_report(),
                 placed: m.hip().expert_placed(),
                 tables: m.hip().expert_tables_built(),
+                bucket: None,
             }
         }
     }
@@ -594,12 +601,26 @@ fn placement_does_not_change_the_logits_on_any_architecture() {
             let ne = 8;
             let reference = run(arch, &set, n, &Spec::Default);
             let mut partial = false;
+            // qwen3moe Q4_K: the bucket gate is `offloaded > 0 && eligible` (D8); both of its sides must be reached
+            let (mut gate_on, mut gate_off) = (false, false);
             for (what, spec) in specs_for(&set, n, ne) {
                 let r = run(arch, &set, n, &spec);
                 let label = format!("{arch:?} {quant:?} {what}");
                 assert!(r.placed, "{label}: the placement was planned");
                 check_placement(&set, n, ne, &spec, &r.report);
                 same(&reference, &r, &label);
+                // the Q4_K experts (Mixed) are the bucket-eligible ones; the F32 fixture has no bucketed path
+                if let Some((eligible, offloaded)) = r.bucket.filter(|_| quant == Quant::Mixed) {
+                    assert!(eligible, "{label}: the Q4_K experts are bucket-eligible");
+                    if r.report.resident.len() == n * ne {
+                        assert_eq!(offloaded, 0, "{label}: all resident, the gate is off");
+                        gate_off = true;
+                    }
+                    if r.report.resident.is_empty() {
+                        assert!(offloaded > 0, "{label}: none resident, the gate is on");
+                        gate_on = true;
+                    }
+                }
                 if !r.report.resident.is_empty() && r.report.resident.len() < n * ne {
                     partial = true;
                 }
@@ -608,6 +629,12 @@ fn placement_does_not_change_the_logits_on_any_architecture() {
                 partial,
                 "{arch:?} {quant:?}: a partial residency was exercised"
             );
+            if arch == Arch::Qwen3 && quant == Quant::Mixed {
+                assert!(
+                    gate_on && gate_off,
+                    "the bucket gate was seen both on and off"
+                );
+            }
         }
     }
 }
@@ -631,6 +658,49 @@ fn the_unaligned_experts_are_padded_in_their_slots() {
         let r = run(Arch::Qwen3, &set, n, &spec);
         check_placement(&set, n, 8, &spec, &r.report);
         same(&reference, &r, &format!("unaligned {what}"));
+    }
+}
+
+// covers ADR 0021 D8: the placed logits are the CPU engine's, bit for bit, on the Q8_0 file (exact kernels)
+#[test]
+fn the_placed_logits_equal_the_cpu_engine_on_the_q8_0_file() {
+    let name = "the_placed_logits_equal_the_cpu_engine_on_the_q8_0_file";
+    if !hip_or_skip(name) {
+        return;
+    }
+    let (set, n) = unaligned_set();
+    let cpu = strata_engine::qwen3moe::Qwen3Moe::load(&set).expect("cpu model");
+    let mut st = cpu.new_state();
+    let want: Vec<Vec<f32>> = TOKENS
+        .iter()
+        .map(|&t| cpu.forward(&mut st, t).expect("cpu forward"))
+        .collect();
+    let total = all_slot_bytes(&set, n, 8);
+    let specs = [
+        Spec::Default,
+        Spec::Placed {
+            budget: total / 3,
+            profile: skewed_profile(n, 8, 7),
+            segment: segment_for(&set, 3),
+        },
+        Spec::Placed {
+            budget: 0,
+            profile: random_profile(n, 8, 8),
+            segment: segment_for(&set, 3),
+        },
+    ];
+    for spec in specs {
+        let r = run(Arch::Qwen3, &set, n, &spec);
+        assert_eq!(r.steps.len(), TOKENS.len() - PREFILL);
+        for (i, step) in r.steps.iter().enumerate() {
+            let w = &want[PREFILL + i];
+            let bad = step
+                .iter()
+                .zip(w)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(bad, 0, "step {i}: {bad} logits differ from the CPU engine");
+        }
     }
 }
 
