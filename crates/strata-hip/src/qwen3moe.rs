@@ -536,12 +536,10 @@ impl Mat {
                 return Err(HipError::Invalid(format!("expert {hot} outside its table")));
             }
         }
-        // SAFETY: `home` is the pinned host allocation of the whole tensor, `hot < n_expert` (the table lookup above) and
-        // each expert is `per` bytes, so the range is inside it. Only read here: homes are never written after load, and
-        // the copy below reads them on the stream.
-        let src = unsafe { std::slice::from_raw_parts((home + hot * per) as *const u8, per) };
+        // `home` is the pinned allocation of the whole tensor, `hot < n_expert` (the table lookup above) and each expert
+        // is `per` bytes, so the range is inside it; homes are never written after load.
         let dst = Buffer::borrowed(slot as *mut std::os::raw::c_void, per, false);
-        hip.upload_at(&dst, 0, src)?;
+        hip.upload_from_pinned(&dst, home + hot * per, per)?;
         t.host[hot] = (slot, false);
         t.host[cold] = (home + cold * per, true);
         Ok(())

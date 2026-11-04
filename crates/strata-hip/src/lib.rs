@@ -715,6 +715,26 @@ impl Hip {
         self.upload(&view, data)
     }
 
+    /// Copies `len` bytes from the pinned host range at `src` into the device buffer `dst` (a swap's host-to-device
+    /// copy, ADR 0021 stage 3), on the stream.
+    ///
+    /// # Safety contract
+    /// `src..src + len` must lie inside one live pinned host allocation that is not written during the call. The
+    /// expert homes are such allocations (read-only after load).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the copy fails.
+    pub(crate) fn upload_from_pinned(
+        &self,
+        dst: &Buffer,
+        src: usize,
+        len: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller's contract above: a live, read-only pinned range of `len` bytes.
+        let data = unsafe { std::slice::from_raw_parts(src as *const u8, len) };
+        self.upload_at(dst, 0, data)
+    }
+
     /// Publishes a swap pass (ADR 0021 stage 3): the resident set (each cold expert replaced by its hot one), the
     /// offloaded bytes, and the tables of the matrices the pass touched, so the placement report follows the placement.
     pub(crate) fn expert_placement_swapped(
