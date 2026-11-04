@@ -779,6 +779,7 @@ impl<'a> HipQwen4<'a> {
             pos: 0,
             residual: None,
             keep_residual: false,
+            phase_ns: [0; 4],
         };
         model.reset();
         Ok(model)
@@ -795,6 +796,14 @@ impl<'a> HipQwen4<'a> {
     #[must_use]
     pub fn device_layers(&self) -> usize {
         self.mask.iter().filter(|&&b| b).count()
+    }
+
+    /// The seconds the per-token step spent in `[embed, layers_device, layers_cpu, head]` since the last call, then zero
+    /// (S23-R010). `layers_cpu` is each CPU layer's run between the download that waits for the device work before it
+    /// and the upload after it; `layers_device` is everything else up to the next readback, including the host
+    /// embedding, the PLE and QSA host steps and the device head. `embed` and `head` stay zero on this family.
+    pub fn take_phase_secs(&mut self) -> [f64; 4] {
+        std::mem::take(&mut self.phase_ns).map(|ns| ns as f64 / 1e9)
     }
     /// The model's layer count.
     #[must_use]
@@ -938,6 +947,9 @@ impl<'a> HipQwen4<'a> {
         }
         let pos = self.pos;
         self.last_selections.clear();
+        // the start of the current device run (S23-R010): it ends at the next readback
+        let t0 = std::time::Instant::now();
+        let mut seg = t0;
         let hip = &self.hip;
         let w = &mut self.work;
         // start the stream: a device layer 0 repeats the host gather, otherwise the CPU embed runs
@@ -991,11 +1003,17 @@ impl<'a> HipQwen4<'a> {
                     self.sections.as_ref(),
                 )?;
             } else {
+                // the download waits for the queued device work: up to here is the device run
                 let mut res = hip.download_f32(&w.res, s.hc * s.e)?;
+                let t_dev = std::time::Instant::now();
                 self.cpu
                     .forward_layers(&mut self.cpu_state, &mut res, il..il + 1, token, None)
                     .map_err(model_error)?;
                 hip.upload_f32(&w.res, &res)?;
+                let t_cpu = std::time::Instant::now();
+                self.phase_ns[1] += (t_dev - seg).as_nanos() as u64;
+                self.phase_ns[2] += (t_cpu - t_dev).as_nanos() as u64;
+                seg = t_cpu;
             }
         }
         if !want_logits {
@@ -1005,6 +1023,9 @@ impl<'a> HipQwen4<'a> {
         }
         if self.keep_residual {
             self.residual = Some(hip.download_f32(&w.res, s.hc * s.e)?);
+            let now = std::time::Instant::now();
+            self.phase_ns[1] += (now - seg).as_nanos() as u64;
+            seg = now;
         }
         // the hyper-connection head on the device
         hc_mix(hip, &self.head_hc, w, s, self.hp.eps)?;
@@ -1012,6 +1033,8 @@ impl<'a> HipQwen4<'a> {
         let q8 = Some((&w.q8d, &w.q8s));
         self.output.matvec(hip, None, &w.hc_cur, q8, &w.logits)?;
         let logits = hip.download_f32(&w.logits, s.vocab)?;
+        // the device head and the trailing device layers end at this readback
+        self.phase_ns[1] += seg.elapsed().as_nanos() as u64;
         self.cpu.advance(&mut self.cpu_state, token);
         self.pos += 1;
         Ok(logits)
@@ -1378,6 +1401,10 @@ pub struct HipQwen4<'a> {
     /// The residual stream (`hc * e` values) of the token just run, kept for an MTP draft head when requested.
     residual: Option<Vec<f32>>,
     keep_residual: bool,
+    /// Nanoseconds the step spent in `[embed, layers_device, layers_cpu, head]` since the last
+    /// [`take_phase_secs`](Self::take_phase_secs) (S23-R010); read-only profiling, no numeric effect. As on the other
+    /// HIP families the embedding and the device head are inside `layers_device`, and `embed` and `head` stay zero.
+    phase_ns: [u64; 4],
 }
 
 impl HipQwen4<'_> {
@@ -1747,6 +1774,7 @@ impl HipQwen4<'_> {
             )));
         }
         let pos0 = self.pos;
+        let t0 = std::time::Instant::now();
         let hip = &self.hip;
         let hp = &self.hp;
         // the embeddings, one host-dequantised row per token, repeated into the hyper-connection streams
@@ -2047,6 +2075,9 @@ impl HipQwen4<'_> {
         hip.quantize_q8_0(&w.hc_cur, &w.q8d, &w.q8s, s.e)?;
         let q8 = Some((&w.q8d, &w.q8s));
         self.output.matvec(hip, None, &w.hc_cur, q8, &w.logits)?;
-        hip.download_f32(&w.logits, s.vocab)
+        let logits = hip.download_f32(&w.logits, s.vocab)?;
+        // the whole model is on the device: the embedding, the layers and the head end at this readback (S23-R010)
+        self.phase_ns[1] += t0.elapsed().as_nanos() as u64;
+        Ok(logits)
     }
 }

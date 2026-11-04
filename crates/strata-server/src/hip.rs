@@ -110,16 +110,16 @@ impl LoadedModel {
             Self::Qwen4(m) => m.device_layers(),
         }
     }
-    /// The per-token phase split since the last call (S23-R010): `qwen3moe`, `qwen2moe`, `mixtral` and `qwen35moe`. Their
-    /// step ends the device part at a readback, so the host timer sees the device work. `qwen4exp` reports none: its
-    /// CPU layers interleave with the device layers (a readback and an upload per CPU layer), so a split would charge
-    /// the device work to the CPU phase.
+    /// The per-token phase split since the last call (S23-R010), for every HIP family. Each device run ends at a readback
+    /// (a sync), so the host timer sees the device work. `qwen4exp` interleaves CPU layers with device layers (a
+    /// readback and an upload per CPU layer); its model times each run between those syncs, so the device work before a
+    /// CPU layer is charged to `layers_device`, not to the CPU phase.
     fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
         match self {
             Self::Qwen3(m) => Some(m.take_phase_secs()),
             Self::Moe(m) => Some(m.take_phase_secs()),
             Self::Qwen35(m) => Some(m.take_phase_secs()),
-            Self::Qwen4(_) => None,
+            Self::Qwen4(m) => Some(m.take_phase_secs()),
         }
     }
     fn total_layers(&self) -> usize {

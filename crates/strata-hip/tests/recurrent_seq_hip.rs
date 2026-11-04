@@ -248,6 +248,51 @@ fn qwen35moe_split_step_reports_its_device_and_cpu_phases() {
     let _ = std::fs::remove_file(&p);
 }
 
+// covers S23-R010
+/// The per-token phases of `qwen4exp` on HIP (S23-R010): an interleaved mask (device, CPU, device, CPU) times its CPU
+/// runs and its device runs, the device head sits in `layers_device`, and a whole-model device step (the token-batched
+/// path) times `layers_device` alone. The take clears them. Timing has no numeric effect.
+#[test]
+fn qwen4exp_split_step_reports_its_device_and_cpu_phases() {
+    if hip_or_skip().is_none() {
+        return;
+    }
+    let cfg = Cfg4::base(43, Kinds4::a(), GgmlType::Bf16);
+    let p = std::env::temp_dir().join(format!("strata-hip-phase4-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen4::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let interleaved = [true, false, true, false];
+    let mut m = HipQwen4::load_split(Hip::open().unwrap(), &set, 16, &interleaved).unwrap();
+    assert_eq!(m.device_layers(), 2, "the mask is the device plan");
+    assert!(!m.token_batched(), "CPU layers take the one-token path");
+    for &t in &SEQ[..4] {
+        m.forward(t).unwrap();
+    }
+    let ph = m.take_phase_secs();
+    assert_eq!(
+        ph[0], 0.0,
+        "the embedding is inside the device phase: {ph:?}"
+    );
+    assert!(ph[1] > 0.0 && ph[2] > 0.0, "{ph:?}");
+    assert_eq!(ph[3], 0.0, "the head is on the device: {ph:?}");
+    assert_eq!(m.take_phase_secs(), [0.0; 4], "the take clears the phases");
+
+    let all = plan_layers(&set, 16, u64::MAX / 2).unwrap();
+    let mut d = HipQwen4::load_split(Hip::open().unwrap(), &set, 16, &all).unwrap();
+    assert!(
+        d.token_batched(),
+        "the whole model on the device takes the token-batched path"
+    );
+    for &t in &SEQ[..4] {
+        d.forward(t).unwrap();
+    }
+    let ph = d.take_phase_secs();
+    assert!(ph[1] > 0.0, "{ph:?}");
+    assert_eq!(ph[2], 0.0, "no CPU layer ran: {ph:?}");
+    assert_eq!(ph[3], 0.0, "{ph:?}");
+    let _ = std::fs::remove_file(&p);
+}
+
 // covers S11-R013
 #[test]
 fn qwen35moe_cpu_tail_layers_see_the_right_positions() {
