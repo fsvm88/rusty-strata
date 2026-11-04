@@ -847,3 +847,11 @@ Status values: todo / in progress / done / blocked (needs a user decision).
 - Commits: d377e3f (place=device plumbing), f3676de (wgpu kv_bytes by place + checkpoint kind), 146b899 (HIP kv_bytes by place + checkpoint kind). Docs: S23 R018 rows, ADR 0020 addendum, README not-wired list.
 - Tested: step_metrics (exposition/merge), gpu_backed (2 new tests, GPU), hip_backed (2 new tests, HIP; full file green). Mutations: 3 wgpu + 3 HIP, all caught and restored.
 - Not wired: recurrent device engines (qwen4exp, qwen35moe) kv_bytes; no real-file run; device schedule checkpoints (root/periodic/tail/turn) not built on the device.
+## S08-R013 wiring (branch worktree-agent-a258ff21f7b55b010, Haiku worker)
+- Commits: 71b89e2 (strata-gpu: expert counts carry over, failed rebuild keeps the history), 944ef09 (config keys
+  `device.expert_adapt_every` / `expert_adapt_max_swaps` / `expert_profile_save`), e354c7c (strata-gpu: staged
+  `truncate_to` rolls back every layer's stack; test fails without it), d20bd70 (server: pass at request start,
+  profile save on unload and drop, counts carry over, `gpu_expert_tier.rs`, five tests, each mutation-checked).
+- Found: a second request on a staged expert-cache engine was wrong before the fix (pre-existing).
+- Open: no real-file run of the tier; no measured pass cost; default swaps 8 unmeasured; no periodic profile save
+  (`expert_profile_save_every`); HIP refuses the keys (no swap path).

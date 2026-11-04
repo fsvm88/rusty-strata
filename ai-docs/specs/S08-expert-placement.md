@@ -1,17 +1,18 @@
 # S08: Expert placement, caching and offload
 
-Status: **implemented (device cache) / reviewed**. **8/8** requirement ids have tests. The pure
+Status: **implemented (device cache); adaptive tier wired into the server (opt-in) / reviewed**. **8/8** requirement ids have tests. The pure
 planner side was built earlier: the profile format (R001), the planner and its residency table (R011/R012), the CPU
 expert path (R014/R015) and the typed failure modes (R015). ADR 0018 built the device side end to end: the
 residency table (slice 1), partial uploads over the slot map with the per-token skip report (slice 2), the host fallback
 merge (slice 3), the engine wiring — the last device layer first, then one `Stack` per device layer under
 `device.expert_cache_mib` (slice 4, both options) — and `POST /v1/vram` (R016) plus the adaptive tier (R013,
-`adapt_expert_tier` + `expert_profile_save`). Measured: a held-out expert completed to 2.2e-7 of the all-resident layer;
+`adapt_expert_tier` + `expert_profile_save`; wired into the server, see R013). Measured: a held-out expert completed to 2.2e-7 of the all-resident layer;
 three staged split layers to 1.06e-6 of the all-resident split; a resize from 1 to 8 resident experts; two adaptation
 swaps. Limits, stated rather than hidden: only a staged expert-cache engine splits more than one layer, and it refuses
 slot files, the verify window and chunked prefill; the residency is per-token with host readbacks (a correctness path,
 not a speed claim); the CPU fallback computes the missing experts, it does not hold their weights in a host memory tier,
-so the memory-offload half of the upstream feature is still absent.
+so the memory-offload half of the upstream feature is still absent. A second request on a staged engine was wrong before
+ (its `truncate_to` rolled back one of the per-layer stacks; fixed, with a test that fails without the fix).
 **Implemented (pure, CPU-only, tested; not wired into any engine):** R010 at single-layer `moe` level only (R014: see the R014 status below) (`route`, `expert_ffn_add`, `shared_expert_add` in `strata_engine::moe`; the test splits one token's routed experts between two in-process fake devices, F32 weights, all A/B masks plus random ones; not the full model, not a real device); R012 `ResidencyMap` + `ResidencyTable` (whole-map `Arc` snapshots behind `RwLock`; isolation and multi-threaded stress tests). R012 is only the table semantics: no slot memory exists, so the clause "an expert is never read while being overwritten" is **not** tested and not implemented. R015 only the pure `replan_after_alloc_failure` (halves the failed slot request, down to all-host; never panics). Untested: the log, the pinned-memory fallback and mmap read-error handling of R015. R013 and R016 are deferred (need the GPU backend). **R014 tested:** the expert FFN path (`moe::expert_ffn_add`) runs for all 17 S01 types (Q2_K and Q3_K added) and is compared with an f64 reference over the dequantised weights and the activation as the type quantises it: worst relative error 6e-7 measured (bound 1e-5; `strata-engine/tests/quant_types.rs`, `covers S08-R014`). The expert batch, matvec and matmul give identical bits on a 1-worker and a 4-worker pool (`strata-engine/tests/expert_threads.rs`). The pool is bounded by `model.threads` / `serve --threads` (S13-R010), set once at serve start. Limits: CPU only (no GPU backend); the 1-vs-N check covers the expert batch and the matrix products, not a whole-model forward; the bound is the number of workers, not a memory bound. Crate target: `strata-engine` (experts module) + backends.
 
 ## Purpose
@@ -36,7 +37,17 @@ Routing trace (`--dump-routing`): repeated records `i32 layer, i32 k, k × i32 e
 - **S08-R010 Placement invariance:** for any placement (all-CPU, all-GPU, any mix, any adaptation history), the model output is the same up to S11 tolerance; a given expert is computed by one device per token (no double counting), its contribution weighted by the router weight (**S04-R040**).
 - **S08-R011 Plan:** `plan(budget, profile, model) -> Placement` is a pure function (deterministic, testable without a GPU): fills VRAM slots in profile order up to `floor(free_bytes / expert_bytes)`; reports slots, expected hit rate from the profile, host RAM needed, whether it fits. Expert bytes derive from tensor types per layer (types differ per layer in the Swift pack: gate/up IQ2_S/IQ2_XXS/IQ1_M, down Q2_0 => expert size varies by layer).
 - **S08-R012 Residency table** is updated atomically relative to the compute that consumes it (a compute pass sees a consistent snapshot); an expert is never read while being overwritten.
-- **S08-R013 Adaptive tier (optional M4):** counts routed experts since start, periodically swaps in hot non-resident experts for cold resident ones, bounded swaps per period; saves a learned profile on request (`expert_profile_save`). Disabled by default in the reference engine. *Built (ADR 0018 slice 5b): `HybridEngine::adapt_expert_tier(max_swaps)` counts the routed experts per layer, swaps hot non-resident ones for cold resident ones through the same rebuild-and-replay path as `/v1/vram`, and `expert_profile_save(path)` writes the counts as an `expert_plan::Profile`. Still off by default: nothing calls it on a timer — the caller decides when to adapt.*
+- **S08-R013 Adaptive tier (optional M4):** counts routed experts since start, periodically swaps in hot non-resident experts for cold resident ones, bounded swaps per period; saves a learned profile on request (`expert_profile_save`). Disabled by default in the reference engine. *Built (ADR 0018 slice 5b): `HybridEngine::adapt_expert_tier(max_swaps)` counts the routed experts per layer, swaps hot non-resident ones for cold resident ones through the same rebuild-and-replay path as `/v1/vram`, and `expert_profile_save(path)` writes the counts as an `expert_plan::Profile`. *Wired (ADR 0018 slice 5c): the server's device engine runs one pass at the start of a request once
+`device.expert_adapt_every` device tokens have been stepped since the last pass; a pass never runs inside a request. It swaps at
+most `device.expert_adapt_max_swaps` experts per device layer (default 8, not measured). `device.expert_profile_save` writes
+the learned profile when the model unloads and when the engine is dropped; the counts carry over an unload and a reload. Off
+by default; needs `device.expert_cache_mib` (refused at load otherwise); the HIP engine refuses the keys (its expert offload
+has no swap path). Tests: `crates/strata-server/tests/gpu_expert_tier.rs` (synthetic qwen3moe, one expert resident per device
+layer): off gives the CPU engine's text and no swap; the pass waits for the next request and the text after the swaps still
+equals the CPU engine's; the profile is saved on unload only, and the counts carry a reload; a drop saves; the refusal. Each
+test was mutation-checked once. Not measured: any real file, the cost of a pass (it rebuilds the staged device and replays
+the sequence), the VRAM effect, the swaps a real workload makes, the default of 8. Not built: upstream's periodic save
+(`expert_profile_save_every`); a process killed without a clean drop saves nothing.*
 - **S08-R014 CPU expert compute** must handle all quant types in S01 (IQ2_S, IQ2_XXS, IQ1_M, Q2_0 experts) and run multi-threaded with a bounded pool; token-batch grouping (several tokens routed to the same expert read it once) is an optimisation (implemented, S09-R005).
   *Note (not implemented as a pool):* the CPU path dequantises or dot-products all 17 S01 types (`strata-gguf` dequant table; `quant_types.rs` checks geometry and zero-block products only, not numerics per type). Expert matrices use the global rayon pool row-wise (`linear.rs`), not a bounded expert pool. Token grouping exists in `moe_forward_batch`. Non-zero per-type numerics for experts are untested here.
 - **S08-R015 Failure modes are typed:** VRAM allocation failure => replan with fewer slots (log), not abort; pinned-memory failure => fall back to pageable with a warning; file read errors on mmap'd experts => request error, engine stays alive.

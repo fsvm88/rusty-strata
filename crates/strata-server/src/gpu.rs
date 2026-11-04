@@ -3,7 +3,7 @@
 //! `gpu` feature. Plain generation only; what it refuses is in S19-R073. The policy that chooses it is `device.rs`.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -62,7 +62,19 @@ pub struct GpuOptions {
     pub spec_adaptive: bool,
     /// The upstream sampled/MTP tuning switches (S06 Part B). Draft-only.
     pub mtp_tuning: MtpTuning,
+    /// Device tokens between two adaptive expert-tier passes (`device.expert_adapt_every`, S08-R013); `None` is off.
+    /// Needs `expert_cache_bytes`. A pass runs between requests, never inside one.
+    pub expert_adapt_every: Option<u64>,
+    /// Swaps per device layer and pass (`device.expert_adapt_max_swaps`, S08-R013).
+    pub expert_adapt_max_swaps: usize,
+    /// Where the learned routing profile is saved when the model unloads or the engine is dropped
+    /// (`device.expert_profile_save`, S08-R013); `None` saves nothing. Needs `expert_cache_bytes`.
+    pub expert_profile_save: Option<std::path::PathBuf>,
 }
+
+/// The default swaps per layer and adaptive pass (S08-R013). Not measured: upstream's default is 96 per pass for its
+/// own cache sizes, and a synthetic test cache has 8 experts per layer.
+pub const DEFAULT_EXPERT_ADAPT_MAX_SWAPS: usize = 8;
 
 /// A model on the device behind the server's `Engine` trait (S19-R072).
 pub struct GpuBackedEngine {
@@ -98,6 +110,14 @@ pub struct GpuBackedEngine {
     load_info: Mutex<Option<LoadInfo>>,
     /// Placement retries summed over every load of this engine, so the metric stays monotonic across reloads.
     oom_total: std::sync::atomic::AtomicU64,
+    /// Device tokens stepped since the last adaptive expert-tier pass (S08-R013); a pass runs at a request's start
+    /// once this reaches `expert_adapt_every`.
+    adapt_tokens: AtomicU64,
+    /// Expert swaps the adaptive tier has made since the engine was opened (S08-R013).
+    expert_swaps: AtomicU64,
+    /// The routing counts of the last device engine that was unloaded, seeded into the next build so one learned
+    /// tier spans the unloads and reloads of the model (S08-R013). Empty until the first unload.
+    carried_counts: Mutex<Vec<Vec<u64>>>,
 }
 
 /// How many saved sessions the recurrent device engines keep (S19-R105), as the CPU engine's snapshot count
@@ -288,6 +308,15 @@ impl GpuBackedEngine {
                     .into(),
             ));
         }
+        if options.expert_cache_bytes.is_none()
+            && (options.expert_adapt_every.is_some() || options.expert_profile_save.is_some())
+        {
+            return Err(Refusal::Option(
+                "device.expert_adapt_every and device.expert_profile_save need device.expert_cache_mib: the adaptive \
+                 tier swaps the experts of an expert cache (S08-R013)"
+                    .into(),
+            ));
+        }
         if !before_load.is_empty() {
             let out =
                 crate::hook::run(before_load, Duration::from_secs(120)).map_err(Refusal::Failed)?;
@@ -362,9 +391,18 @@ impl GpuBackedEngine {
             snapshots: Mutex::new(Vec::new()),
             load_info: Mutex::new(None),
             oom_total: std::sync::atomic::AtomicU64::new(0),
+            adapt_tokens: AtomicU64::new(0),
+            expert_swaps: AtomicU64::new(0),
+            carried_counts: Mutex::new(Vec::new()),
         };
         let live = engine.build()?;
         engine.record_load(&live, began.elapsed().as_secs_f64());
+        if engine.options.expert_adapt_every.is_some()
+            && !matches!(&live, Live::Dense(d) if d.staged_expert_cache() && d.expert_cache_active())
+        {
+            tracing::info!(target: "strata::load",
+                "expert tier inactive: the device engine has no staged expert cache (one device layer, or the cache covers every layer)");
+        }
         // bind the draft head once now, so a wrong file is a load refusal and not a mid-request failure (as the CPU
         // engine does, S06-R010). An embedded head (the model file itself) needs no path.
         if let Live::Qwen4(h) = &live {
@@ -418,6 +456,84 @@ impl GpuBackedEngine {
             quant: crate::engine::dominant_quant(self.set),
             oom_retries: Some(oom_total),
         });
+    }
+
+    /// Keeps the routing counts of a device engine that is leaving (S08-R013) and saves its learned profile when
+    /// `device.expert_profile_save` is set. Nothing is saved before any expert was counted, so an empty run never
+    /// overwrites a profile an earlier one wrote.
+    fn retire_dense(&self, d: &HybridEngine<'static>) {
+        let counts = d.expert_counts();
+        if counts.is_empty() {
+            return; // no staged expert cache: nothing was learned
+        }
+        *self
+            .carried_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = counts.clone();
+        let Some(path) = &self.options.expert_profile_save else {
+            return;
+        };
+        if counts.iter().flatten().all(|&c| c == 0) {
+            return;
+        }
+        match d.expert_profile_save(path) {
+            Ok(()) => tracing::info!(target: "strata::engine", path = %path.display(),
+                "expert profile saved"),
+            Err(e) => tracing::warn!(target: "strata::engine", path = %path.display(),
+                "expert profile not saved: {e}"),
+        }
+    }
+
+    /// Runs an adaptive expert-tier pass (S08-R013) when `device.expert_adapt_every` device tokens have been stepped
+    /// since the last one. It is called at the start of a request, before any prefix decision, so the engine is idle
+    /// and a swap never lands inside a token or a request. A failed pass is logged and the count restarts, so a
+    /// broken pass is not retried on every token.
+    fn adapt_expert_tier_if_due(&self, h: &mut Live) {
+        let Some(every) = self.options.expert_adapt_every else {
+            return;
+        };
+        if self.adapt_tokens.load(Ordering::Relaxed) < every {
+            return;
+        }
+        self.adapt_tokens.store(0, Ordering::Relaxed);
+        let Live::Dense(d) = h else {
+            return;
+        };
+        if !(d.staged_expert_cache() && d.expert_cache_active()) {
+            return;
+        }
+        match d.adapt_expert_tier(self.gpu.get(), self.options.expert_adapt_max_swaps) {
+            Ok(report) => {
+                self.expert_swaps
+                    .fetch_add(report.swaps.len() as u64, Ordering::Relaxed);
+                if !report.swaps.is_empty() {
+                    tracing::info!(target: "strata::engine", swaps = report.swaps.len(),
+                        "expert tier adapted");
+                }
+            }
+            Err(e) => tracing::warn!(target: "strata::engine", "expert tier not adapted: {e}"),
+        }
+    }
+
+    /// Expert swaps the adaptive tier has made since the engine was opened (S08-R013). Monotonic.
+    #[must_use]
+    pub fn expert_swaps_total(&self) -> u64 {
+        self.expert_swaps.load(Ordering::Relaxed)
+    }
+
+    /// Routed experts counted by the adaptive tier, summed over the device layers (S08-R013). While a device engine is
+    /// loaded this is its counts, which already include the carried ones; while unloaded, the carried counts.
+    #[must_use]
+    pub fn expert_routes_total(&self) -> u64 {
+        let g = self.slot();
+        let sum = |c: &[Vec<u64>]| c.iter().flatten().sum::<u64>();
+        match g.as_ref() {
+            Some(Live::Dense(d)) => sum(&d.expert_counts()),
+            _ => sum(&self
+                .carried_counts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)),
+        }
     }
 
     fn slot(&self) -> MutexGuard<'_, Option<Live>> {
@@ -516,6 +632,13 @@ impl GpuBackedEngine {
                 if let Err(e) = d.build_chunk(gpu, strata_gpu::KQ_MAX_T as usize) {
                     tracing::info!(target: "strata::request", "chunk prefill not built: {e}");
                 }
+                // the learned tier of the earlier loads of this model carries over (S08-R013)
+                let carried = self
+                    .carried_counts
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                d.seed_expert_counts(&carried);
                 Live::Dense(Box::new(d))
             }
             Arch::Qwen4Exp => {
@@ -547,6 +670,15 @@ impl GpuBackedEngine {
             return Err(Refusal::NoLayerFits { free, reserve });
         }
         Ok(live)
+    }
+}
+
+impl Drop for GpuBackedEngine {
+    fn drop(&mut self) {
+        let g = self.slot();
+        if let Some(Live::Dense(d)) = g.as_ref() {
+            self.retire_dense(d);
+        }
     }
 }
 
@@ -624,7 +756,13 @@ impl Engine for GpuBackedEngine {
     }
     fn unload(&self) -> bool {
         // the device stack is dropped; a generation in progress holds the lock, so `unload` waits for it
-        let freed = self.slot().take().is_some();
+        let freed = {
+            let mut g = self.slot();
+            if let Some(Live::Dense(d)) = g.as_ref() {
+                self.retire_dense(d);
+            }
+            g.take().is_some()
+        };
         if freed {
             self.set_session(None);
             self.clear_snapshots();
@@ -722,6 +860,9 @@ impl Engine for GpuBackedEngine {
         let h = guard
             .as_mut()
             .ok_or_else(|| EngineError::Failed("the device engine is not loaded".into()))?;
+        // the adaptive tier's pass is due at a request boundary only (S08-R013): this is the idle point before the
+        // prefix decision, so the replay of the adaptation never mixes with this request's tokens
+        self.adapt_expert_tier_if_due(h);
         // the expert-cache counters of this request start from zero: a resize or a replay between requests adds none
         let _ = h.take_expert_stats();
         // MTP drafting (S19-R116): only qwen4exp has a draft head (S17-R006), and it is the model's own `mtp.*` tensors
@@ -818,6 +959,8 @@ impl Engine for GpuBackedEngine {
                 }
             }
         };
+        // the device steps of this request are the history growth after this point (S08-R013)
+        let base = h.history().len();
         req.prefill.start(req.ids.len(), reused);
         tracing::debug!(target: "strata::cache", reused_tokens = reused, prompt_tokens = req.ids.len(),
             "prefix / session decision");
@@ -1013,6 +1156,10 @@ impl Engine for GpuBackedEngine {
                 on_token(id);
                 req.progress.fetch_add(1, Ordering::Relaxed);
             },
+        );
+        self.adapt_tokens.fetch_add(
+            run.h.history().len().saturating_sub(base) as u64,
+            Ordering::Relaxed,
         );
         let (produced, ending) = match res {
             Ok(v) => v,

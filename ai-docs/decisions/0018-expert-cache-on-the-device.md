@@ -73,6 +73,30 @@ reported exactly, leaves `+0.0` in its `act`/`down` rows, and the output is bit-
 that slot's term omitted. A partial layer is still **not servable**: a real token that routes a non-resident expert
 loses that contribution until slice 3 merges it, which is exactly what the third test measures.
 
+## Slice 5c: the tier is wired into the server
+
+- `device.expert_adapt_every` (device tokens) runs `HybridEngine::adapt_expert_tier(max_swaps)` at the start of a request,
+  before the prefix decision: the engine is idle there, so a swap never lands inside a token or a request. A pass can
+  only come after the interval is crossed, so a long request can overrun it; the tier never adapts mid-request.
+- `device.expert_adapt_max_swaps` bounds the swaps per device layer and pass (default 8, not measured; upstream's default
+  is 96 for its own cache sizes).
+- `device.expert_profile_save` writes `expert_profile_save` on unload and on drop, and only when some expert was counted,
+  so an empty run never overwrites a learned profile. The counts carry over an unload and a reload
+  (`HybridEngine::expert_counts` and `seed_expert_counts`): without the carry an idle unload would overwrite a learned
+  profile with the counts of the last load alone.
+- Refused at load: the keys without `device.expert_cache_mib`. The HIP engine refuses them too (its expert offload has no
+  swap path and no counters).
+- Found while wiring, and fixed in the same slice: a staged engine's `truncate_to` rolled back only the single-stack engine.
+  A second request with no shared prefix returned other tokens than the CPU engine even with every expert resident (the
+  per-layer stacks kept their positions). `a_staged_engine_starts_a_new_sequence_after_truncate_to_zero` fails without the
+  fix (relative error 1.1) and passes with it. The same slice keeps the sequence when a rebuild fails (it was dropped).
+- **Evidence:** synthetic only. `gpu_expert_tier.rs` (five tests, one expert resident per device layer, four layers, three
+  on the device): the tier off gives the CPU engine's text and no swap; a pass waits for the next request and the text
+  after the swaps equals the CPU engine's; the profile on unload and on drop; the carry across a reload; the refusal.
+  Mutation checks: each test failed once with its mutation, and the source was restored.
+- **Not measured or built:** any real file; the cost of a pass (a rebuild and a replay of the whole sequence); VRAM
+  effect; the swaps a real workload makes; upstream's periodic `expert_profile_save_every`; the HIP path.
+
 ## Consequences
 
 - The layer split stays the default. The expert cache is an addition, not a replacement: it needs the device MoE layer

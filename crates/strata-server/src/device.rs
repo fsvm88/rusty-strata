@@ -158,6 +158,12 @@ pub struct DeviceRequest<'a> {
     pub expert_cache_mib: Option<u64>,
     /// `device.kv_resident`: the KV residency window in cells (S07-R005), else `None` for the full cache.
     pub kv_resident: Option<usize>,
+    /// `device.expert_adapt_every`: device tokens between two adaptive expert-tier passes (S08-R013), else `None`.
+    pub expert_adapt_every: Option<u64>,
+    /// `device.expert_adapt_max_swaps`: swaps per layer and pass (S08-R013), else the engine's default.
+    pub expert_adapt_max_swaps: Option<u64>,
+    /// `device.expert_profile_save`: where the learned routing profile is saved on unload or drop (S08-R013).
+    pub expert_profile_save: Option<&'a Path>,
     /// The MTP draft head's token subset (`--mtp-draft-vocab` / config `mtp.draft_vocab`, S16-R007), else `None`.
     pub mtp_draft_vocab: Option<&'a Path>,
     /// The adaptive MTP draft length (`speculation.adaptive`, S06 Part B): draft-only.
@@ -280,6 +286,11 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
                 mtp_draft_vocab: req.mtp_draft_vocab.map(Path::to_path_buf),
                 spec_adaptive: req.spec_adaptive,
                 mtp_tuning: req.mtp_tuning,
+                expert_adapt_every: req.expert_adapt_every,
+                expert_adapt_max_swaps: req
+                    .expert_adapt_max_swaps
+                    .map_or(crate::gpu::DEFAULT_EXPERT_ADAPT_MAX_SWAPS, |n| n as usize),
+                expert_profile_save: req.expert_profile_save.map(Path::to_path_buf),
             },
             req.before_load,
         )?;
@@ -297,6 +308,14 @@ fn hip_attempt(_req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Re
 /// The HIP choice: its own checks, because the wgpu options (split, expert cache, speculation) do not apply.
 #[cfg(feature = "hip")]
 fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Refusal> {
+    // S08-R013: the HIP expert offload has no swap path, so an adaptive tier cannot be honoured; refuse rather than ignore
+    if req.expert_adapt_every.is_some() || req.expert_profile_save.is_some() {
+        return Err(Refusal::Option(
+            "device.expert_adapt_every / device.expert_profile_save: the HIP engine has no adaptive expert tier (its \
+             expert offload has no swap path, ADR 0018 is wgpu-only); use the wgpu device engine or remove the keys"
+                .into(),
+        ));
+    }
     // S13-R006: the configured program runs before the device is probed (as on the wgpu path)
     if !req.before_load.is_empty() {
         crate::hook::run(req.before_load, std::time::Duration::from_secs(120))
