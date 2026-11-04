@@ -1102,6 +1102,9 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
             gumbel: false,
             expert_cache_mib: None,
             kv_resident: a.kv_resident,
+            expert_adapt_every: None,
+            expert_adapt_max_swaps: None,
+            expert_profile_save: None,
             mtp_draft_vocab: a.mtp_draft_vocab.as_deref(),
             spec_adaptive: false,
             mtp_tuning: Default::default(),
@@ -2493,6 +2496,9 @@ fn serve(
     let vram_budget_mib = cfg.and_then(|c| c.device.vram_budget_mib);
     let expert_cache_mib = cfg.and_then(|c| c.device.expert_cache_mib);
     let kv_resident = kv_resident.or_else(|| cfg.and_then(|c| c.device.kv_resident));
+    let expert_adapt_every = cfg.and_then(|c| c.device.expert_adapt_every);
+    let expert_adapt_max_swaps = cfg.and_then(|c| c.device.expert_adapt_max_swaps);
+    let expert_profile_save = cfg.and_then(|c| c.device.expert_profile_save.as_deref());
     let choice = strata_server::device::choose(
         &strata_server::device::DeviceRequest {
             kind,
@@ -2509,6 +2515,9 @@ fn serve(
             gumbel,
             expert_cache_mib,
             kv_resident,
+            expert_adapt_every,
+            expert_adapt_max_swaps,
+            expert_profile_save: expert_profile_save.map(std::path::Path::new),
             mtp_draft_vocab: mtp_draft_vocab.as_deref(),
             spec_adaptive,
             mtp_tuning,

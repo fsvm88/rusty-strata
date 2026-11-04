@@ -61,7 +61,19 @@ pub struct GpuOptions {
     pub spec_adaptive: bool,
     /// The upstream sampled/MTP tuning switches (S06 Part B). Draft-only.
     pub mtp_tuning: MtpTuning,
+    /// Device tokens between two adaptive expert-tier passes (`device.expert_adapt_every`, S08-R013); `None` is off.
+    /// Needs `expert_cache_bytes`. A pass runs between requests, never inside one.
+    pub expert_adapt_every: Option<u64>,
+    /// Swaps per device layer and pass (`device.expert_adapt_max_swaps`, S08-R013).
+    pub expert_adapt_max_swaps: usize,
+    /// Where the learned routing profile is saved when the model unloads or the engine is dropped
+    /// (`device.expert_profile_save`, S08-R013); `None` saves nothing. Needs `expert_cache_bytes`.
+    pub expert_profile_save: Option<std::path::PathBuf>,
 }
+
+/// The default swaps per layer and adaptive pass (S08-R013). Not measured: upstream's default is 96 per pass for its
+/// own cache sizes, and a synthetic test cache has 8 experts per layer.
+pub const DEFAULT_EXPERT_ADAPT_MAX_SWAPS: usize = 8;
 
 /// A model on the device behind the server's `Engine` trait (S19-R072).
 pub struct GpuBackedEngine {
