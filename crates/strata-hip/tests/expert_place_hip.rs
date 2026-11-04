@@ -600,7 +600,7 @@ fn placement_does_not_change_the_logits_on_any_architecture() {
                 assert!(r.placed, "{label}: the placement was planned");
                 check_placement(&set, n, ne, &spec, &r.report);
                 same(&reference, &r, &label);
-                if r.report.resident.len() > 0 && r.report.resident.len() < n * ne {
+                if !r.report.resident.is_empty() && r.report.resident.len() < n * ne {
                     partial = true;
                 }
             }
