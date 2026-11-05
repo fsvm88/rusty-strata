@@ -53,6 +53,10 @@ source). The upstream `STRATA_*` inventory closed O2 (S13-R012), the terminal mo
 and the conversation-cache retention and checkpoint kinds landed (S10-R010/R011). Current state and the open
 list stay canonical in [README.md](README.md#current-state).
 
+## Update
+
+: the HIP backend exists (`strata-hip`, ADR 0019; all five architectures on gfx1201, a layer split with the CPU, and the S19 feature set: prefix reuse, slot files, lookup and MTP speculation, a KV residency window, expert offload, token-batched prefill); the wgpu device expert cache and adaptive tier (ADR 0018, S08-R013/R016 built) and, on HIP, per-expert placement with a swap pass at request starts (ADR 0021 stages 1-4; stage 5, in-place `/v1/vram` resize, is not built). Also built: the `qwen2moe` Q8_0 CPU reference is bit-identical to llama.cpp (S17c-U12), Q2_K/Q3_K and every shipped architecture have real-file evidence, logging and metrics (S23, ADR 0020), `strata bench|tune|update` (S14-R019..R026), the MTP draft-vocab assets and subset head (S16-R007), and the S17 `LayerPlan` drives every architecture's layer loops. Not done and not planned here: vision (S18, no projector file), most of the 522 upstream `STRATA_*` names, which are inventoried and reported but not honoured (S13-R012). Most HIP and expert-placement evidence is synthetic; the real-file numbers are in the README "Current state" and the ADRs. The README stays canonical.
+
 ## Risks
 - S04 is derived from ~100k lines of undocumented kernels; if the paper/code are insufficient, differential black-box probing against the oracle is the fallback.
 - 64 GB pack vs 50 GB RAM budget: CPU reference engine needs mmap/streaming and may be impractically slow; small-arch fixtures needed for fast loops.
@@ -67,7 +71,7 @@ Milestones: M0 synthetic + shared blocks; M1 `qwen35moe` real model on CPU + ser
 - M0 (synthetic + shared blocks): done.
 - M1 (`qwen35moe` on CPU, server, minimal `launch`): done. Real Qwen3.6-35B-A3B verified against llama.cpp.
 - M2 (`qwen4exp` incl. the Swift pack): mostly done. HC, PLE, QSA verified; MTP implemented (output-identical, not faster). Swift pack runs, slowly (about 0.9 decode tok/s on this machine).
-- M3 (HIP backend, offload, speculation, caches): **not reached.** No HIP backend; no expert offload; speculation and caches partly done on CPU (updated: device lookup speculation and the opt-in coupled/probabilistic MTP modes are built, S19-R114..R116 and S06-R020/R021; the conversation-cache retention and checkpoint kinds are built, S10-R010/R011; the wgpu device path is an optional engine, not HIP). The three M3 MoE architectures (`qwen3moe`, `qwen2moe`, `mixtral`) were implemented as M3 items in the specs and are done on synthetic fixtures.
+- M3 (HIP backend, offload, speculation, caches): **reached on the optional device paths (see "Update "); the line below is the status.** Then: no HIP backend; no expert offload; speculation and caches partly done on CPU (updated: device lookup speculation and the opt-in coupled/probabilistic MTP modes are built, S19-R114..R116 and S06-R020/R021; the conversation-cache retention and checkpoint kinds are built, S10-R010/R011; the wgpu device path is an optional engine, not HIP). The three M3 MoE architectures (`qwen3moe`, `qwen2moe`, `mixtral`) were implemented as M3 items in the specs and are done on synthetic fixtures.
 - M4 (more MoE archs, CLI niceties): partly done (the M3 architectures above; no adaptive expert tier). The `strata monitor` TUI was built (S14-R016..R018).
 
 Stage A exit (accepted specs) is still open; see the specs table in [specs/README.md](specs/README.md).
