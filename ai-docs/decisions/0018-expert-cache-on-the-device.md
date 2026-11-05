@@ -84,7 +84,7 @@ loses that contribution until slice 3 merges it, which is exactly what the third
   so an empty run never overwrites a learned profile. The counts carry over an unload and a reload
   (`HybridEngine::expert_counts` and `seed_expert_counts`): without the carry an idle unload would overwrite a learned
   profile with the counts of the last load alone.
-- Refused at load: the keys without `device.expert_cache_mib`. The HIP engine refuses the adaptive keys (no swap path) and
+- Refused at load: the keys without `device.expert_cache_mib`. The HIP engine refused the adaptive keys (no swap path; *superseded, ADR 0021 stage 4*) and
   takes the profile keys with the budget (slice 5e; its counters are device-side, the wgpu tier's are host-side).
 - Found while wiring, and fixed in the same slice: a staged engine's `truncate_to` rolled back only the single-stack engine.
   A second request with no shared prefix returned other tokens than the CPU engine even with every expert resident (the
@@ -104,7 +104,7 @@ loses that contribution until slice 3 merges it, which is exactly what the third
   (`Mat::load_expert` → `Hip::claim_expert_bytes`). Its kernels index one buffer by expert id, and there is no per-expert
   slot map. `/v1/vram` on HIP is an unload and a reload with a new byte budget, not a rebuild-and-replay. Each row routes
   exactly `used` experts in every device layer, so every layer is equally hot and a whole-tensor move has no signal to act
-  on; only per-expert residency would. So `device.expert_adapt_every` is refused on HIP, not faked.
+  on; only per-expert residency would. So `device.expert_adapt_every` is refused on HIP, not faked. *(Superseded by ADR 0021 stage 4: the HIP engine takes the key with the expert budget, on the per-expert placement.)*
 - **What a real HIP swap would need** (designed, not built): every fused tensor split into video-memory slots plus a host
   remainder; a per-layer slot map buffer; every expert kernel reading that map (the per-token matvec, the `RowSel` rows
   path, the bucketed path, and the quantised variants); a move between the two memories between requests. That is new

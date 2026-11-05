@@ -1,5 +1,11 @@
 # Session state (crash-resume journal)
 
+## ADR 0021 stage 4, the HIP adaptive pass in the server (worktree agent-aa2e34312dc57da4b, branch worktree-agent-aa2e34312dc57da4b)
+- Commits: `b364603` (strata-hip `RequestProbe`, the swap-copy fault switch), `ae7c930` (server: the keys, the cumulative counts, the cold-start layer-major profile, the pass at request starts, the held scope, the failed-pass unload), `79538de` (`hip_expert_tier.rs`: six new tests; `device_select` updated), then the docs commit. ADR 0021 "Stage 4 built" has the evidence and the seven mutants (all caught, all restored).
+- Gates run: fmt, clippy (default; `gpu,strata-server/hip,strata-cli/hip`; `strata-server --features hip` alone), stub check (`ROCM_PATH=/nonexistent`, its own target dir), `expert_table_hip`, `expert_place_hip`, `expert_swap_hip`, `hip_expert_tier` (14 pass), `device_select`, `gpu_expert_tier`, `unsafe_policy`, `no_eprintln`. `scripts/ci.sh` NOT run.
+- Decisions: the interval counts device tokens (the key's documented unit and wgpu's), not requests as the task text said; the cumulative counts feed the rule; a failed pass unloads the model and disables passes for the process.
+- Open: no real-file run; only the qwen3moe fixture runs the server path; one injected failure shape; a reload replans from the initial ranking; stage 5 (in-place resize) not started.
+
 ## ADR 0021 stage 3, the expert swap pass (worktree agent-a8cecd52a7135d23f, branch worktree-agent-a8cecd52a7135d23f)
 - Done, three commits (see `git log`): `316d6bb` `plan_swaps` in `strata_engine::expert_plan`; `38f2c03` the pass (`expert_place::swap_pass`, `expert_swap_pass` on the four HIP families, D9 settle, `Hip::begin_request` guard, `HipError::RequestOpen`); `c452c83` `tests/expert_swap_hip.rs` (9 tests). ADR 0021 "Stage 3 built" has the evidence and the mutants (M1-M5, all caught, all restored).
 - Gates run: fmt, clippy (default and `gpu,strata-server/hip,strata-cli/hip`), stub check, `no_eprintln`; stage 1 and 2 suites serially; engine `expert_plan` and full engine lib. `scripts/ci.sh` NOT run.

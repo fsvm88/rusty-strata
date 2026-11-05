@@ -617,7 +617,7 @@ is the next task if wanted.
   `Profile::from_counts` and `write_atomic`; the periodic save at the request end once the interval has passed. The counts
   carry across unloads, reloads and `/v1/vram` resizes. The profile's `slots` is the number of device layers whose three
   expert tensors are all in video memory, times the experts per layer, at the last fold.
-- `device.rs`: `device.expert_adapt_every` is refused on HIP (no swap path, the message says why); the profile keys are
+- *(Superseded by ADR 0021 stage 4: `device.expert_adapt_every` is taken on HIP with the budget.)* `device.rs` at this point: `device.expert_adapt_every` was refused on HIP (no swap path, the message said why); the profile keys are
   accepted with `device.expert_cache_mib` and refused without it, the periodic one also without a path.
 
 **Hit and miss on HIP.** With per-expert counts measured, a hit rate could be computed from them. It would equal the

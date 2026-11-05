@@ -1,7 +1,7 @@
 # ADR 0021: HIP per-expert placement, device-side expert table, and swaps
 
 Status: **proposed (design draft); stage 1 built (the indirection with the identity placement, test
-switch only; synthetic evidence; see "Stage 1 built" below); stage 2 built (planner-driven per-expert placement from `device.expert_profile`, no swaps; synthetic evidence only; see "Stage 2 built" below). Stage 3 built (the swap pass, engine API only; synthetic evidence only; see "Stage 3 built" below). Stages 4-5 not started.** Refines the seventh addendum of
+switch only; synthetic evidence; see "Stage 1 built" below); stage 2 built (planner-driven per-expert placement from `device.expert_profile`, no swaps; synthetic evidence only; see "Stage 2 built" below). Stage 3 built (the swap pass, engine API only; synthetic evidence only; see "Stage 3 built" below). Stage 4 built (the server's adaptive keys and the pass at request starts; synthetic evidence only; see "Stage 4 built" below). Stage 5 not started.** Refines the seventh addendum of
 ADR 0019 (which said, when written, that there is no HIP swap; stage 3 supersedes that) and ports S08-R011/R012/R013/R016 to the HIP backend. Evidence and the site
 inventory are in `ai-docs/research/hip-expert-placement-sites.md` (line references there). Numbers below are estimates
 unless marked measured.
@@ -677,6 +677,96 @@ Not done, and what is uncertain:
 - **A host-map-only mutant is untested.** qwen4exp's decode reads routed experts through the host map (`Mat::matvec`),
   and the mutants above break the device side (M2) or the copy (M1). A pass that updates the device table but leaves a
   host entry wrong is not a mutant I ran.
+
+## Stage 4 built (synthetic evidence only)
+
+What is in the tree (commits `b364603` the request probe and the swap-copy fault switch, `ae7c930` the server wiring,
+`79538de` the tests, then the docs commit):
+- **Keys.** `device.expert_adapt_every` and `device.expert_adapt_max_swaps` are taken on `--device hip`; the refusal in
+  `device.rs` is gone. The adaptive pass needs `device.expert_cache_mib`, refused by name in
+  `device.rs` and again in `HipEngine::open_tiered`. `device.expert_adapt_max_swaps` without `device.expert_adapt_every`
+  is ignored, as the wgpu path ignores it. `device.expert_segment_mib` is accepted with `device.expert_adapt_every` too,
+  since the adaptive pass also runs the per-expert placement.
+- **Counting (D6).** `HipTier::counts()` is true when a save path or `adapt_every` is set, so route counting is on at load
+  with or without `device.expert_profile_save`. The counts are the engine's `RouteTotals`: cumulative since the engine
+  opened, carried across unloads, reloads and resizes, folded at each request end. The wgpu pass uses the same cumulative
+  counts (its `expert_counts()` includes the carried ones), so the rule is the same on both engines.
+- **Cold start.** With `device.expert_adapt_every` and no `device.expert_profile`, `open_tiered` builds a layer-major
+  profile (every (layer, expert) ranked, layer by layer) from `<general.architecture>.block_count` and `.expert_count`.
+  The loader checks its dimensions against the model as for a file, so a disagreeing key is a load refusal. No planner
+  default existed, so this stage added it. The profile is kept in `HipTier`: a reload or `POST /v1/vram` replans from it.
+  The learned counts carry across the reload, the placement does not, and the next pass moves it back toward the counts.
+- **Cadence.** `device.expert_adapt_every` counts **device tokens** (prompt tokens fed and tokens stepped, rejected drafts
+  included), not requests. That is the key's documented meaning (S08-R013, `device.rs`) and the wgpu counter's
+  (`adapt_tokens`). The task wording said "requests"; this stage keeps the documented unit, so the two engines agree. The
+  counter is `Seq::adapt_tokens`. A due point resets it whatever the outcome, so a broken pass is not retried per token.
+- **Boundary and guard (D7).** The pass runs at the start of `generate`, before the request's `load` and before the request
+  holds the handle. The request then holds `let _scope = seq.model.hip().begin_request()` until it returns, so the stage 3
+  guard is in force for every request. A token callback reads the guard lock-free through `Hip::request_probe()`
+  (`RequestProbe::is_open`) and `HipEngine::requests_open()`. The pass calls `hip.sync()` first.
+- **Failure.** Any error from the pass, not only the partial copy, is logged at error level (tracing, no `eprintln!`), sets
+  `adapt_disabled` for the life of the process, and unloads the model. The unload folds the counts and saves the profile
+  when a save path is set. The same request then calls `load()`, which replans from the initial ranking, and serves. The
+  unload is needed: a mutant that keeps the half-changed model serves different text (measured below). The variant of the
+  error does not tell a partial pass from a refused one (`swap_into_slot` returns `Invalid` mid-pass, "not resident"), so
+  no class of error is exempted. **Deviation from wgpu:** the wgpu pass logs and continues. Its swap rebuilds the staged device and
+  replays the sequence (ADR 0018), a different failure path that I did not analyse here; the HIP pass edits slots and
+  tables in place, so a failure part way is possible, and the HIP path unloads instead of continuing.
+- **Metrics (D9).** A profile or the adaptive pass makes the placement per-expert, so `expert_counts_derived` is false and
+  the hits and misses are measured, as stage 2 built. `HipEngine::expert_swaps_total()` and `expert_routes_total()`
+  mirror the wgpu engine's accessors of the same names. Neither engine publishes a swap count on `/metrics` or `/v1/status`
+  (checked: the names are not in `metrics.rs`), so none was added.
+- **Tests.** `crates/strata-server/tests/hip_expert_tier.rs` (synthetic qwen3moe, 14 pass, one timing test ignored), with
+  `device_select.rs` (the refusal by name, the accepted keys) and `gpu_expert_tier.rs` unchanged in result:
+  - `the_pass_waits_for_the_next_request_and_swaps_toward_the_counts_without_a_profile`: no pass inside the request that
+    crosses the interval (swap count read in every token callback); the pass before request 2's first token makes exactly
+    the pure rule's swaps on the cumulative counts (premise: at least one); the placement equals `after(start, expected)`;
+    layer 0 keeps its two hottest experts; the texts equal the resident engine's; the metrics are measured; the cumulative
+    counts equal the uses.
+  - `the_pass_makes_at_most_max_swaps_per_layer`: bound 1, premise: the unbounded rule makes two swaps in layer 0; one
+    swap in layer 0 only, the placement the bounded rule's.
+  - `the_request_holds_the_handle_for_its_whole_run`: open in every token callback, closed after the return.
+  - `the_profile_is_saved_with_the_adaptive_tier_on`: nothing written during a request; the unload writes the counts' ranking.
+  - `a_failed_pass_reloads_the_model_and_no_later_pass_runs`: the second copy of the first swap fails (one matrix copied);
+    the request's text equals the resident engine's; no swap counted; the placement is the cold start's; a later due point
+    runs no pass.
+  - `the_adaptive_keys_refusals_and_the_ignored_bound`: no budget refused by name; a bound alone counts nothing and swaps
+    nothing; a segment size with the pass opens.
+  - `device_select.rs`: `the_hip_engine_refuses_the_adaptive_pass_without_a_budget_and_a_profile_without_a_budget_by_name`.
+- **Mutation checks** (each applied once, its tests run, the file restored from git; the tree was clean after each):
+
+| Mutant | Caught by |
+|---|---|
+| M1 the pass never runs (`adapt_expert_tier_if_due` returns first) | `the_pass_waits…`, `the_pass_makes_at_most…`, `the_profile_is_saved_with…`. `a_failed_pass…` passes vacuously: with no pass, nothing fails. |
+| M2 the pass runs inside the held request (the start call removed; `expert_swap_pass` called after `begin_request`, its error ignored) | `the_pass_waits…` and `the_pass_makes_at_most…` (the in-request call is refused by the guard, so no swap). |
+| M3 counting off without a save path (`HipTier::counts` ignores `adapt_every`) | `the_pass_waits…` (no counts, no swap) and `the_pass_makes_at_most…`. |
+| M4 the bound ignored (usize::MAX per layer) | `the_pass_makes_at_most_max_swaps_per_layer`. |
+| M5 the scope dropped at once (`let _ = begin_request()`) | `the_request_holds_the_handle_for_its_whole_run`, and `the_pass_waits…` (the guard reads closed inside the request). |
+| M6 a failed pass does not disable later passes | `a_failed_pass_reloads_the_model_and_no_later_pass_runs` (a second swap, `left: 2`). |
+| M7 a failed pass does not unload (an extra mutant, not in the list the task named) | `a_failed_pass_reloads_the_model_and_no_later_pass_runs`: the text differs from the resident engine's. |
+
+- **Gates.** `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings`; the same with
+  `--features gpu,strata-server/hip,strata-cli/hip`; `cargo clippy -p strata-server --features hip --all-targets` (without
+  `gpu`); the stub build `ROCM_PATH=/nonexistent cargo check --workspace --all-targets --features gpu,strata-server/hip,strata-cli/hip`
+  (its own target directory). Serially: `expert_table_hip` (6 pass, 1 ignored), `expert_place_hip` (12 pass, 1 ignored),
+  `expert_swap_hip` (9 pass), `hip_expert_tier` (14 pass, 1 ignored), `device_select` (19 pass), `gpu_expert_tier`
+  (9 pass), and the policy tests `unsafe_policy` (strata-engine, 2 pass) and `no_eprintln` (strata-server, 2 pass).
+  `scripts/ci.sh` was not run.
+
+Not done, and what is uncertain:
+- **No real-file run.** The pass cost (ms and bytes per pass), the swap count a real workload makes, the effect on the
+  hit rate, and the default of 8 swaps per layer are unmeasured.
+- **One family through the server.** The server tests run the synthetic qwen3moe file. The engine's pass is tested on
+  the five architectures (stage 3). The cold-start dimensions of qwen2moe, mixtral, qwen35moe and qwen4exp are read from
+  their `<architecture>.block_count` and `.expert_count` keys (checked by grep of their loaders), but not run through
+  the server.
+- **One failure shape.** The injected failure is the second expert copy of the first swap. The failure paths of the
+  sync, the table upload and the segment allocation are not injected.
+- **`adapt_disabled` is permanent for the process**, across reloads, until the server restarts. That is the conservative
+  choice; a re-enable after a successful reload is not built.
+- **A reload replans from the initial ranking.** The learned placement is not restored on a reload or a resize; the
+  counts are. The next pass moves the placement back, after `device.expert_adapt_every` device tokens.
+- **Stage 5 (in-place resize)** is not started: `POST /v1/vram` still unloads and reloads.
 
 ## Cost (not measured)
 
