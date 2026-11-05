@@ -300,16 +300,28 @@ fn a_kv_window_reaches_the_hip_engine() {
 // covers S08-R013
 #[cfg(feature = "hip")]
 #[test]
-fn the_hip_engine_refuses_the_adaptive_swap_and_a_profile_without_a_budget_by_name() {
+fn the_hip_engine_refuses_the_adaptive_pass_without_a_budget_and_a_profile_without_a_budget_by_name()
+ {
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "qwen3moe");
     let hook: Vec<String> = Vec::new();
-    // the swap: the HIP offload has no per-expert slot to move
+    // the adaptive pass swaps the experts of the expert budget: without `device.expert_cache_mib` it is refused by name
+    // (ADR 0021 stage 4; the HIP engine no longer refuses the key itself)
     let mut spec = request(DeviceKind::Hip, &p, &hook);
     spec.expert_adapt_every = Some(8);
     let r = reason(choose(&spec, Probe::Real));
-    assert!(r.to_string().contains("device.expert_adapt_every"), "{r}");
-    assert!(r.to_string().contains("no adaptive swap"), "{r}");
+    assert!(
+        r.to_string()
+            .contains("device.expert_adapt_every needs device.expert_cache_mib"),
+        "{r}"
+    );
+    assert!(!r.to_string().contains("no adaptive swap"), "{r}");
+    // with a budget the key is no longer a refusal of its own (the load may still refuse the header-only file)
+    let mut spec = request(DeviceKind::Hip, &p, &hook);
+    spec.expert_adapt_every = Some(8);
+    spec.expert_cache_mib = Some(64);
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(!r.to_string().contains("device.expert_adapt_every"), "{r}");
     // the profile needs the expert budget: without it every expert is already on the card
     let mut spec = request(DeviceKind::Hip, &p, &hook);
     spec.expert_profile_save = Some(d.path());

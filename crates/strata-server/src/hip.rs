@@ -257,6 +257,20 @@ impl LoadedModel {
             Self::Qwen4(m) => m.take_route_counts(),
         }
     }
+    /// One adaptive swap pass on the model's per-expert placement (ADR 0021 stage 3/4): the number of swaps made.
+    fn expert_swap_pass(
+        &mut self,
+        counts: &[u64],
+        max_swaps: usize,
+    ) -> Result<usize, strata_hip::HipError> {
+        let swaps = match self {
+            Self::Qwen3(m) => m.expert_swap_pass(counts, max_swaps)?.swaps.len(),
+            Self::Moe(m) => m.expert_swap_pass(counts, max_swaps)?.swaps.len(),
+            Self::Qwen35(m) => m.expert_swap_pass(counts, max_swaps)?.swaps.len(),
+            Self::Qwen4(m) => m.expert_swap_pass(counts, max_swaps)?.swaps.len(),
+        };
+        Ok(swaps)
+    }
     /// The profile's expert slots of the model's placement (S08-R013); zero unless it counts.
     fn expert_slots(&self) -> u64 {
         match self {
@@ -287,6 +301,9 @@ struct Seq {
     failed: bool,
     /// The file's model id, for slot files.
     model_id: String,
+    /// Device tokens stepped since the last adaptive expert-tier pass (`device.expert_adapt_every`, S08-R013). Not reset
+    /// by [`Seq::reset`]: the interval counts tokens, not requests' prefixes, as the wgpu engine's counter does.
+    adapt_tokens: u64,
 }
 
 impl Seq {
@@ -295,6 +312,7 @@ impl Seq {
         match self.model.forward(token) {
             Ok(l) => {
                 self.history.push(token);
+                self.adapt_tokens += 1;
                 Ok(l)
             }
             Err(e) => {
@@ -308,6 +326,7 @@ impl Seq {
         match self.model.forward_residual(token) {
             Ok(r) => {
                 self.history.push(token);
+                self.adapt_tokens += 1;
                 Ok(r)
             }
             Err(e) => {
@@ -321,6 +340,7 @@ impl Seq {
         match self.model.prefill(tokens) {
             Ok(()) => {
                 self.history.extend_from_slice(tokens);
+                self.adapt_tokens += tokens.len() as u64;
                 Ok(())
             }
             Err(e) => {
@@ -340,6 +360,8 @@ impl Seq {
 /// A loaded model: the HIP sequence state and the mapping it borrows.
 struct Loaded {
     seq: Mutex<Seq>,
+    /// Whether a request holds the model's handle open (ADR 0021 D7), readable without `seq`.
+    probe: strata_hip::RequestProbe,
     /// The mapping as `'static` for the CPU-side draft head; valid while this `Loaded` lives (it owns `set`).
     view: &'static GgufSet,
     #[allow(dead_code)] // owned only to keep the mapping alive; drops after `seq`
@@ -396,6 +418,8 @@ impl Loaded {
         hip.set_kv_format(kf, vf);
         hip.set_rope_args(rope);
         hip.set_route_counting(route_counts);
+        // a view of the open requests that outlives the move of `hip` into the model (the token callback reads it)
+        let probe = hip.request_probe();
         if let Some(window) = kv_resident {
             if !matches!(arch, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral) {
                 return Err(HipLoadError::Unsupported(format!(
@@ -466,7 +490,9 @@ impl Loaded {
                 last: Vec::new(),
                 failed: false,
                 model_id,
+                adapt_tokens: 0,
             }),
+            probe,
             view: static_set,
             set,
         })
@@ -506,6 +532,10 @@ pub struct HipEngine {
     route_reads: AtomicU64,
     /// When the profile was last saved, or the engine opened (S08-R013): the periodic save is due one interval later.
     last_profile_save: Mutex<Instant>,
+    /// Adaptive passes made since the engine opened (S08-R013; the wgpu engine's `expert_swaps_total`).
+    expert_swaps: AtomicU64,
+    /// Set once a pass failed: no further pass runs on this engine (the model is reloaded fresh after the failure).
+    adapt_disabled: AtomicBool,
 }
 
 /// How many saved sessions the engine keeps, and their byte budget (as the wgpu engine's, S19-R105).
@@ -532,30 +562,43 @@ pub struct HipOptions {
     pub mtp_draft_vocab: Option<PathBuf>,
 }
 
-/// The expert tier's profile settings of a HIP engine (S08-R013). They are fixed at open, not through `HipOptions`: the
+/// The default swaps per layer and adaptive pass (S08-R013), as the wgpu engine's (`crate::gpu`). Not measured.
+pub const DEFAULT_EXPERT_ADAPT_MAX_SWAPS: usize = 8;
+
+/// The expert tier's settings of a HIP engine (S08-R013, ADR 0021). They are fixed at open, not through `HipOptions`: the
 /// routed-expert counters are enabled when the model loads, and the first load happens inside `open`.
 ///
-/// The HIP expert offload places whole layer tensors, not single experts, so it has no adaptive swap; this tier only
-/// counts the routed experts and saves the learned profile (ADR 0019 addendum). It needs `device.expert_cache_mib`.
+/// The per-expert placement (ADR 0021 stage 2) is on when `profile` is set, and the adaptive pass (stage 4) needs it: with
+/// `adapt_every` and no `profile`, `open` sets a layer-major profile (every expert ranked, layer by layer), so the engine
+/// adapts from a cold start. That profile is rebuilt from the file's dimensions and kept in this struct, so a reload
+/// places from the same initial ranking (the learned counts carry, the placement does not).
 #[derive(Debug, Clone, Default)]
 pub struct HipTier {
-    /// Where the learned profile is saved on unload and on drop (`device.expert_profile_save`); `None` counts nothing.
+    /// Where the learned profile is saved on unload and on drop (`device.expert_profile_save`); `None` saves nothing.
     pub profile_save: Option<PathBuf>,
     /// Time between periodic saves (`device.expert_profile_save_every`); `None` or zero is off. Needs `profile_save`.
     pub profile_save_every: Option<Duration>,
     /// The learned profile of `device.expert_profile` (ADR 0021 stage 2): the model is loaded with each expert placed by
-    /// its ranking, and the counts are taken for it (the device routes them). `None` keeps the per-tensor placement.
+    /// its ranking, and the counts are taken for it (the device routes them). `None` keeps the per-tensor placement,
+    /// unless `adapt_every` is set (then `open` sets the layer-major profile).
     pub profile: Option<Arc<strata_engine::expert_plan::Profile>>,
     /// `device.expert_segment_mib` (S08-R016): the device segment size of the per-expert placement, in MiB. Needs
-    /// `profile`; `None` is the engine's 512 MiB. Applied at every load, so a reload keeps it.
+    /// `profile` (or `adapt_every`); `None` is the engine's 512 MiB. Applied at every load, so a reload keeps it.
     pub segment_mib: Option<u64>,
+    /// `device.expert_adapt_every` (S08-R013): device tokens between two adaptive passes, run at a request's start (never
+    /// inside a request). `None` is off. Needs the expert budget (`device.expert_cache_mib`).
+    pub adapt_every: Option<u64>,
+    /// `device.expert_adapt_max_swaps`: swaps per layer and pass; `None` is [`DEFAULT_EXPERT_ADAPT_MAX_SWAPS`]. Ignored
+    /// without `adapt_every`, as the wgpu engine ignores it.
+    pub adapt_max_swaps: Option<usize>,
 }
 
 impl HipTier {
-    /// Whether the routed experts are counted on the device (the profile is made of the counts).
+    /// Whether the routed experts are counted on the device: the profile is made of the counts, and the adaptive pass
+    /// ranks the same counts. Without a counting tier the device counters stay off.
     #[must_use]
     pub fn counts(&self) -> bool {
-        self.profile_save.is_some()
+        self.profile_save.is_some() || self.adapt_every.is_some()
     }
 }
 
@@ -689,14 +732,21 @@ impl HipEngine {
                     .into(),
             ));
         }
-        if tier.segment_mib.is_some() && tier.profile.is_none() {
+        if tier.segment_mib.is_some() && tier.profile.is_none() && tier.adapt_every.is_none() {
             return Err(HipLoadError::Unsupported(
-                "device.expert_segment_mib needs device.expert_profile: the segments hold the experts of the per-expert \
-                 placement (S08-R016)"
+                "device.expert_segment_mib needs device.expert_profile or device.expert_adapt_every: the segments hold the \
+                 experts of the per-expert placement (S08-R016)"
                     .into(),
             ));
         }
-        if tier.counts() && expert_vram.is_none() {
+        if tier.adapt_every.is_some() && expert_vram.is_none() {
+            return Err(HipLoadError::Unsupported(
+                "device.expert_adapt_every needs device.expert_cache_mib: the adaptive pass swaps the experts of an expert \
+                 budget, and without one every expert of the device layers is already on the card (S08-R013)"
+                    .into(),
+            ));
+        }
+        if tier.profile_save.is_some() && expert_vram.is_none() {
             return Err(HipLoadError::Unsupported(
                 "device.expert_profile_save needs device.expert_cache_mib: the profile ranks the experts of an expert \
                  cache, and without a budget every expert of the device layers is already on the card (S08-R013)"
@@ -707,6 +757,11 @@ impl HipEngine {
             .map_err(|e| HipLoadError::Failed(format!("{}: {e}", path.display())))?;
         set.check_complete()
             .map_err(|e| HipLoadError::Failed(e.to_string()))?;
+        let mut tier = tier;
+        if tier.adapt_every.is_some() && tier.profile.is_none() {
+            // a cold start: every expert ranked layer by layer, so the first placement is the planner's prefix of it
+            tier.profile = Some(Arc::new(layer_major_profile(&set)?));
+        }
         let tok = Tokenizer::from_gguf(&set).map_err(|e| HipLoadError::Failed(e.to_string()))?;
         let template =
             ChatTemplate::from_gguf(&set).map_err(|e| HipLoadError::Failed(e.to_string()))?;
@@ -749,6 +804,8 @@ impl HipEngine {
             routes: Mutex::new(RouteTotals::default()),
             route_reads: AtomicU64::new(0),
             last_profile_save: Mutex::new(Instant::now()),
+            expert_swaps: AtomicU64::new(0),
+            adapt_disabled: AtomicBool::new(false),
             tier,
         })
     }
@@ -966,6 +1023,136 @@ impl HipEngine {
         self.route_reads.load(Ordering::Relaxed)
     }
 
+    /// Expert swaps the adaptive pass has made since the engine opened (S08-R013). Monotonic; the wgpu engine's name.
+    #[must_use]
+    pub fn expert_swaps_total(&self) -> u64 {
+        self.expert_swaps.load(Ordering::Relaxed)
+    }
+
+    /// Routed-expert uses folded into the cumulative counts (S08-R013): the sum of [`Self::expert_counts`]; the wgpu
+    /// engine's name.
+    #[must_use]
+    pub fn expert_routes_total(&self) -> u64 {
+        self.routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .counts
+            .iter()
+            .sum()
+    }
+
+    /// Whether a request is open on the loaded model's handle (ADR 0021 D7); `false` when unloaded. It reads the probe
+    /// without the sequence lock, so it can be asked from a token callback.
+    #[must_use]
+    pub fn requests_open(&self) -> bool {
+        self.model
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|l| l.probe.is_open())
+    }
+
+    /// The published per-expert placement of the loaded model (test support; ADR 0021 stages 2 and 3): `None` when
+    /// unloaded. It takes the sequence lock, so it is not for a token callback.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn expert_placement_report(&self) -> Option<strata_hip::expert_place::PlacementReport> {
+        let loaded = self
+            .model
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let guard = loaded.seq.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(guard.model.hip().expert_placement_report())
+    }
+
+    /// Test switch (ADR 0021 stage 4): the `n`th expert-swap copy of the loaded model's next pass fails, once. Arms the
+    /// current load only (a reload is a new handle). Not for a token callback. Hidden from the docs.
+    #[doc(hidden)]
+    pub fn fail_swap_copy_after(&self, n: u64) {
+        if let Some(loaded) = self
+            .model
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            let guard = loaded.seq.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.model.hip().fail_swap_copy_after(n);
+        }
+    }
+
+    /// The adaptive pass (S08-R013, ADR 0021 stage 4), run at a request's start. Once `device.expert_adapt_every` device
+    /// tokens have been stepped since the last pass, it swaps the hottest non-resident experts in for the coldest resident
+    /// ones, ranked by the cumulative counts (the wgpu engine's rule). It runs before the request holds the handle; an
+    /// empty count, an unplaced model or a due point not yet reached makes it a no-op.
+    ///
+    /// A failed pass may have copied some experts without updating their table entries (see `swap_pass`), so the model
+    /// is unloaded, which drops its device state. The counts fold into the engine's totals, and the request's own `load`
+    /// rebuilds the placement from the initial ranking. No further pass runs on this engine (`adapt_disabled`).
+    fn adapt_expert_tier_if_due(&self) {
+        let Some(every) = self.tier.adapt_every else {
+            return;
+        };
+        if self.adapt_disabled.load(Ordering::Relaxed) {
+            return;
+        }
+        // unloaded: nothing to adapt, and the due point waits for the next load
+        let Some(loaded) = self
+            .model
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        let max = self
+            .tier
+            .adapt_max_swaps
+            .unwrap_or(DEFAULT_EXPERT_ADAPT_MAX_SWAPS);
+        let counts = self
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .counts
+            .clone();
+        let mut guard = loaded.seq.lock().unwrap_or_else(PoisonError::into_inner);
+        let seq = &mut *guard;
+        if seq.adapt_tokens < every {
+            return;
+        }
+        // the interval restarts whatever the outcome, so a refused or broken pass is not retried on every token
+        seq.adapt_tokens = 0;
+        if counts.is_empty() || !seq.model.hip().expert_placed() {
+            return;
+        }
+        let outcome = seq
+            .model
+            .hip()
+            .sync()
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                seq.model
+                    .expert_swap_pass(&counts, max)
+                    .map_err(|e| e.to_string())
+            });
+        drop(guard);
+        match outcome {
+            Ok(swaps) => {
+                self.expert_swaps.fetch_add(swaps as u64, Ordering::Relaxed);
+                if swaps > 0 {
+                    tracing::info!(target: "strata::engine", swaps, "expert tier adapted");
+                }
+            }
+            Err(e) => {
+                self.adapt_disabled.store(true, Ordering::Relaxed);
+                tracing::error!(target: "strata::engine",
+                    "expert tier pass failed; the model is reloaded and no further pass runs: {e}");
+                // unloads (the counts fold and the profile saves, as on any unload); the request's load replans
+                self.take_model("expert swap failed");
+            }
+        }
+    }
+
     /// Whether the loaded model counts its routed experts on the device (S08-R013). `false` when unloaded.
     #[must_use]
     pub fn counting_enabled(&self) -> bool {
@@ -1176,10 +1363,14 @@ impl Engine for HipEngine {
                 max: self.context,
             });
         }
+        // the adaptive pass is due at a request boundary only (ADR 0021 D7): before this request holds the handle
+        self.adapt_expert_tier_if_due();
         self.load()?;
         let loaded = self.loaded()?;
         let mut guard = loaded.seq.lock().unwrap_or_else(PoisonError::into_inner);
         let seq = &mut *guard;
+        // the request holds the handle open until it returns, so an expert swap pass is refused while it runs (D7)
+        let _scope = seq.model.hip().begin_request();
         // the expert counts of this request start from zero: an earlier request's (or a failed one's) are dropped
         let _ = seq.model.take_expert_stats();
         if seq.failed {
@@ -1630,6 +1821,37 @@ impl Decoder for Run<'_> {
             }
         }
     }
+}
+
+/// The cold-start profile of the adaptive tier (ADR 0021 stage 4): every expert of every layer, ranked layer by layer. The
+/// dimensions are the file's `<architecture>.block_count` and `<architecture>.expert_count`; the loader checks them against
+/// the model again, so a file whose keys disagree is refused at load and not run with a wrong placement.
+fn layer_major_profile(set: &GgufSet) -> Result<strata_engine::expert_plan::Profile, HipLoadError> {
+    let arch = set
+        .get_str("general.architecture")
+        .ok_or_else(|| HipLoadError::Failed("general.architecture is missing".into()))?;
+    let key = |k: &str| {
+        set.get_u64(&format!("{arch}.{k}")).ok_or_else(|| {
+            HipLoadError::Failed(format!(
+                "{arch}.{k} is missing: the adaptive tier needs the layer and expert counts"
+            ))
+        })
+    };
+    let (n_layers, n_expert) = (key("block_count")?, key("expert_count")?);
+    if u16::try_from(n_layers).is_err() || u16::try_from(n_expert).is_err() {
+        return Err(HipLoadError::Unsupported(format!(
+            "{n_layers} layers of {n_expert} experts: the profile's (layer, expert) ids are 16-bit"
+        )));
+    }
+    let ranked = (0..n_layers as u16)
+        .flat_map(|l| (0..n_expert as u16).map(move |e| (l, e)))
+        .collect();
+    Ok(strata_engine::expert_plan::Profile {
+        n_layers: n_layers as u32,
+        n_expert: n_expert as u32,
+        slots: 0,
+        ranked,
+    })
 }
 
 /// A slot error as a failure: a foreign or damaged file or one longer than the context is a refusal (400), anything

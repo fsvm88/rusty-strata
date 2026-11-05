@@ -342,13 +342,12 @@ fn hip_attempt(_req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Re
 /// The HIP choice: its own checks, because the wgpu options (split, expert cache, speculation) do not apply.
 #[cfg(feature = "hip")]
 fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Refusal> {
-    // S08-R013: the HIP expert offload places whole layer tensors, not single experts, so there is no expert slot to
-    // move and no adaptive swap. Refused rather than ignored (ADR 0019 addendum). The profile keys are accepted below.
-    if req.expert_adapt_every.is_some() {
+    // S08-R013 / ADR 0021 stage 4: the adaptive pass swaps the experts of the expert budget, so it needs the budget. Its
+    // own refusal, named by key, before any device buffer exists (the engine checks it again at open).
+    if req.expert_adapt_every.is_some() && req.expert_cache_mib.is_none() {
         return Err(Refusal::Option(
-            "device.expert_adapt_every: the HIP engine has no adaptive swap (its expert offload places each layer's whole \
-             expert tensor in video memory or in host memory, not single experts, so there is no expert slot to move; \
-             ADR 0019 addendum); remove the key or use the wgpu device engine"
+            "device.expert_adapt_every needs device.expert_cache_mib: the adaptive pass swaps the experts of an expert \
+             budget, and without one every expert of the device layers is already on the card (S08-R013)"
                 .into(),
         ));
     }
@@ -392,10 +391,10 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
                 "device.expert_segment_mib {mib} is below the minimum of {MIN_EXPERT_SEGMENT_MIB} MiB (S08-R016)"
             )));
         }
-        if req.expert_profile.is_none() {
+        if req.expert_profile.is_none() && req.expert_adapt_every.is_none() {
             return Err(Refusal::Option(
-                "device.expert_segment_mib needs device.expert_profile: the segments hold the experts of the per-expert \
-                 placement, and without a profile the experts stay one tensor each (ADR 0021)"
+                "device.expert_segment_mib needs device.expert_profile or device.expert_adapt_every: the segments hold the \
+                 experts of the per-expert placement, and without either the experts stay one tensor each (ADR 0021)"
                     .into(),
             ));
         }
@@ -426,6 +425,9 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
         profile_save_every: profile_every,
         profile,
         segment_mib: req.expert_segment_mib,
+        adapt_every: req.expert_adapt_every,
+        // without `device.expert_adapt_every` the swaps are never read: ignored, as the wgpu engine ignores it
+        adapt_max_swaps: req.expert_adapt_max_swaps.map(|n| n as usize),
     };
     // S13-R006: the configured program runs before the device is probed (as on the wgpu path)
     if !req.before_load.is_empty() {
