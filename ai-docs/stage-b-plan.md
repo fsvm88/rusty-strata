@@ -1,6 +1,6 @@
 # Stage B plan: test infrastructure and the first failing tests
 
-Gate 2 per `process.md`. Nothing here is implemented yet; this is the plan to execute next.
+Gate 2 per `process.md`. **Historical.** The workspace, `scripts/ci.sh` and `xtask spec-coverage` now exist and the oracle harnesses live in `tools/oracle/` (see its README). Only `xtask spec-coverage` was built of the xtask commands below (`fixtures`, `oracle-build`, `oracle-run` were not; `tools/oracle/build.sh` was not written, the recipe is in `tools/README.md`). Unchecked items below are the plan, not current gaps.
 
 ## Workspace (created when Stage B starts; crates added only when their first test lands)
 ```

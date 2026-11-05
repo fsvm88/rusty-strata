@@ -95,7 +95,7 @@ enum Cmd {
         /// Where the model runs: cpu (default), gpu (the device engine, or a refusal to start with the reason) or auto
         /// (the device engine when it can run the model, else the CPU engine, with the reason on stderr). Also config
         /// device.kind (spec S19-R068). Needs a build with the gpu feature for gpu and auto, and the hip feature for hip.
-        #[arg(long, value_name = "cpu|gpu|auto")]
+        #[arg(long, value_name = "cpu|gpu|hip|auto")]
         device: Option<String>,
         /// Override a config setting for this run, e.g. `--set server.port=9000` (repeatable; not saved, and the
         /// settings page becomes read-only).
@@ -556,7 +556,7 @@ struct LaunchArgs {
     #[arg(long)]
     gumbel: bool,
     /// Where the model runs: cpu (default), gpu or auto (spec S19-R068; passed to `serve`).
-    #[arg(long, value_name = "cpu|gpu|auto")]
+    #[arg(long, value_name = "cpu|gpu|hip|auto")]
     device: Option<String>,
     /// Override a config setting for this server, e.g. `--set server.slot_save_path=/tmp/slots` (repeatable).
     #[arg(long = "set", value_name = "KEY=VALUE")]

@@ -13,7 +13,7 @@ every open question is resolved or explicitly deferred. Unverified statements ar
 ## Gate 2: Tests (`crates/*/tests`, `testdata/`)
 Every requirement ID maps to >=1 test (`// covers S04-R012`). Expected values come from the oracle or from a hand-checkable
 construction, with provenance recorded next to the vector (command, upstream commit, pack hash). Tests are written and
-seen **failing for the right reason** before implementation. A `scripts/spec-coverage` check lists requirement IDs with no test.
+seen **failing for the right reason** before implementation. A spec-coverage check (`cargo run -q -p xtask -- spec-coverage`) lists requirement IDs with no test.
 
 ## Gate 3: Code
 Implement until tests pass; `cargo fmt`, `clippy -D warnings`, `cargo test` (single `scripts/ci.sh`). No behavior without a

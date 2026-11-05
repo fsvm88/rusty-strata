@@ -16,7 +16,7 @@ Exit: all non-deferred specs `accepted`; oracle capture tooling designed (what t
 *Status:* all specs S01-S17d exist (plus the S12a-S12h sub-specs). None is formally `accepted`; most are `drafted`. The spec-coverage check reports 319 of 327 requirement IDs with tests. Oracle capture tooling exists (`tools/oracle/`, see its README). Exit criterion not met: no spec has been reviewed and accepted.
 
 ## Stage B: Tests
-Cargo workspace skeleton; `scripts/ci.sh`; `scripts/spec-coverage`; `testdata/` with oracle-captured vectors; failing tests per requirement.
+Cargo workspace skeleton; `scripts/ci.sh`; `xtask spec-coverage` (`cargo run -q -p xtask -- spec-coverage`); `testdata/` with oracle-captured vectors; failing tests per requirement.
 Order follows Stage A: bit-exact units first, then engine parity tests (tiny/synthetic model first), then server conformance
 (ported from upstream `serve/test_*.py`), then CLI tests.
 
