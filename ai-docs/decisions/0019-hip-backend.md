@@ -689,3 +689,49 @@ synthetic model is too small to time the selection). The rank kernel is O(blocks
 that is 67 M comparisons per sparse layer per token, not measured. The delta-net layers still download `beta_raw`/`alpha_raw`
 per token, and the MoE router ids are still read back per layer on the per-token path, so the token still has host syncs.
 No real-file run of the device selection.
+
+## Addendum (ninth pass): where decode time goes on a layer split at long context (CPU-tail attention)
+
+The open item was "profile the CPU-tail attention at long context: its cost is not separated from the HIP layers". Measured with the
+engine's own phase accounting (S23-R018 `layers_device`, `layers_cpu`, `head`, `embed`, `sample`; no timer was added to the CPU
+engine, ADR 0020) and `perf record` on the real file. Hand-run test: `crates/strata-server/tests/hip_cpu_tail_profile.rs`
+(ignored; `STRATA_REAL_QWEN3MOE=... STRATA_REAL_CAP_MIB=6144 cargo test --release -p strata-server --features hip --test
+hip_cpu_tail_profile -- --ignored --nocapture`; `STRATA_REAL_PERF=<file>` runs `perf record -p` around the last length's decode).
+
+**Setup.** Qwen3-30B-A3B Q4_K_M, `HipEngine::open_with_budget` with a 6144 MiB cap: 15 of 48 layers on the device, 33 layers and the
+head on the CPU (32 hardware threads available, default thread pool). For each context length L the prompt prefix is read by a
+request (this also measures the prompt read), then the same prompt is decoded for 24 tokens; the prefix cache serves the prompt, so the
+timed request is decode at context about L. Milliseconds per generated token, one run per length (the phase seconds sum
+over the 24 tokens), card idle, `strata.service` unloaded, no build running:
+
+| context L | device layers | CPU layers | head | other (wall minus the named phases) | total | prompt read (new tokens) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 64 | 13.8 | 70.7 | 5.5 | 3.8 | 94.0 | 4.8 s (64) |
+| 256 | 13.8 | 106.4 | 5.6 | 5.4 | 131.3 | 17.9 s |
+| 512 | 14.2 | 147.9 | 5.5 | 7.3 | 175.1 | 33.3 s |
+| 1024 | 14.9 | 245.8 | 5.5 | 11.4 | 277.8 | 100.9 s |
+| 2048 | 13.1 | 433.3 | 5.4 | 19.4 | 471.4 | 357.9 s |
+
+**Finding 1: the CPU layers are the whole growth.** The device layers (about 14 ms) and the head (5.5 ms) do not move with context. The
+CPU layers grow linearly, about 0.18 ms per context token (0.16 to 0.19 between the steps), from a floor of about 59 ms (the 33
+layers' MoE, projections and norms at L near 0). At 2048 tokens the attention part is about 374 ms: 86% of the CPU layers and 79% of
+the decode step. The unattributed "other" time also grows (3.8 to 19.4 ms); its cause was not isolated (4% of the step at 2048).
+The prompt read on the CPU tail is slow at long context for the same reason (358 s for the last 1024 tokens at about 0.35 s each).
+
+**Finding 2: it is serial attention.** `perf record -F 199 -g` on the decode of 40 tokens at context 1024 (a separate run, 10.7 s
+window, all 32 threads, CPU layers 244 ms/token, as in the table): the calling thread is the busiest (1526 samples of about
+16,300 in all; each of the 31 rayon workers about 470), and about 85% of its samples are `strata_engine::attention::attend_core`
+with its `dot_f32`, `softmax` and `fmaf`. `attend_core` alone is 7.7% of all samples, which is one thread busy for about 60% of
+the window. So the attention of a token runs on one thread, in `attend_core`, while the pool's workers wait; the waiting shows
+as rayon's `crossbeam_epoch`/`Stealer::steal`/`sched_yield` and kernel scheduling (about 30% of all samples). The K-quant
+matvec (`simd::x86::k_block`, `dispatch`, `unpack_scales_mins`) is about 33% of all samples and is spread over the workers.
+
+**What this does not say.** One model, one split (15 of 48), one run per length; the 1024 row differs by about 4% between the two
+runs (277.8 and 267.0 ms/token), so read the table to that precision. The perf run's function shares are over all threads and a
+single decode window. Nothing was changed in the engines.
+
+**Option, not built (a decision for later).** Run `attend_core` across the heads on the rayon pool. The heads are independent and each
+head's arithmetic would stay as it is, so the logits would stay bit-identical (the S17 snapshot harness and the llama.cpp oracle
+tests would be the check); the reference CPU engine's `attend_core` is shared by every architecture. If the 31 idle workers could
+take the attention of a token, the 374 ms at 2048 tokens could drop toward the floor of the MoE part; not estimated further.
+Alternatively, run more layers on the device (a larger cap) or the HIP attention for the tail (not built).
