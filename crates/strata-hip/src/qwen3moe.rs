@@ -539,6 +539,7 @@ impl Mat {
         // `home` is the pinned allocation of the whole tensor, `hot < n_expert` (the table lookup above) and each expert
         // is `per` bytes, so the range is inside it; homes are never written after load.
         let dst = Buffer::borrowed(slot as *mut std::os::raw::c_void, per, false);
+        hip.swap_copy_check()?;
         hip.upload_from_pinned(&dst, home + hot * per, per)?;
         t.host[hot] = (slot, false);
         t.host[cold] = (home + cold * per, true);

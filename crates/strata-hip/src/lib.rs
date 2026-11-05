@@ -202,6 +202,10 @@ pub struct Hip {
     segment_failure: std::sync::Mutex<Option<u64>>,
     /// Requests open on this handle ([`Self::begin_request`]); a swap pass is refused while any is (ADR 0021 D7).
     requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Test switch (ADR 0021 stage 4): the swap copy that fails once, counted from the arming (0 is off).
+    swap_fault_at: std::sync::atomic::AtomicU64,
+    /// Swap copies made since the switch was armed.
+    swap_copies: std::sync::atomic::AtomicU64,
 }
 
 thread_local! {
@@ -299,6 +303,8 @@ impl Hip {
             segment_allocs: std::sync::atomic::AtomicU64::new(0),
             segment_failure: std::sync::Mutex::new(None),
             requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            swap_fault_at: std::sync::atomic::AtomicU64::new(0),
+            swap_copies: std::sync::atomic::AtomicU64::new(0),
             info: DeviceInfo {
                 name,
                 total_bytes: total,
@@ -376,6 +382,33 @@ impl Hip {
     #[doc(hidden)]
     pub fn fail_segment_alloc_after(&self, n: u64) {
         self.arm_segment_fault(n, false);
+    }
+
+    /// Test switch (ADR 0021 stage 4): the `n`th (1-based) host-to-device copy of an expert swap from now fails, once. The
+    /// copies before it have already been made, so the pass is cut short: the case the server's reload exists for. Hidden.
+    #[doc(hidden)]
+    pub fn fail_swap_copy_after(&self, n: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.swap_copies.store(0, Relaxed);
+        self.swap_fault_at.store(n, Relaxed);
+    }
+
+    /// One expert swap copy is about to be made (ADR 0021 stage 4): fails when the test switch names this copy.
+    pub(crate) fn swap_copy_check(&self) -> Result<(), HipError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let at = self.swap_fault_at.load(Relaxed);
+        if at == 0 {
+            return Ok(());
+        }
+        if self.swap_copies.fetch_add(1, Relaxed) + 1 == at {
+            self.swap_fault_at.store(0, Relaxed);
+            return Err(HipError::Hip {
+                op: "memcpy (expert swap)",
+                code: 2,
+                message: "injected by Hip::fail_swap_copy_after (test switch)".into(),
+            });
+        }
+        Ok(())
     }
 
     /// Test switch (ADR 0021 stage 2, S08-R015): every expert segment allocation from the `n`th (1-based) on fails. With
@@ -2660,6 +2693,31 @@ pub struct RequestScope {
 impl Drop for RequestScope {
     fn drop(&mut self) {
         self.open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A read-only view of a handle's open requests (ADR 0021 D7), for a caller that cannot take the model's lock while a
+/// request holds it (the server's token callback). It reads the count and nothing else. See [`Hip::request_probe`].
+#[derive(Debug, Clone)]
+pub struct RequestProbe {
+    open: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl RequestProbe {
+    /// Whether a [`RequestScope`] of this handle is alive.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.open.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+}
+
+impl Hip {
+    /// A probe of this handle's open requests (see [`RequestProbe`]).
+    #[must_use]
+    pub fn request_probe(&self) -> RequestProbe {
+        RequestProbe {
+            open: std::sync::Arc::clone(&self.requests),
+        }
     }
 }
 
