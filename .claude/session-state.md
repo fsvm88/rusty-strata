@@ -1,5 +1,11 @@
 # Session state (crash-resume journal)
 
+## summary: ADR 0021 stages 1-4 on main (HEAD 75cb231, ci.sh exit 0, 130 s)
+- Built: stage 1 pointer table, stage 2 planner placement (+ replan on failed allocation, MemAvailable, `device.expert_segment_mib`), stage 3 swap pass, stage 4 server adaptive keys. One real-file comparison (12 GB cap, learned profile 48.3 vs 51.2 ms/token); everything else synthetic.
+- Decisions made: Q1 all-pinned, Q4 in-place resize (stage 5, not built), Q5 `plan_swaps` in expert_plan, Q3 8 swaps, Q9 512 MiB; test VRAM cap is now 12 GB (memory file `vram-cap`).
+- Next candidates: stage 5 in-place resize; real-file adaptive cold-start run (does it reach the learned-profile numbers?); CPU-tail attention profiling; open: bucketed tile kernel speed, QSA rank O(blocks^2), qwen4exp per-token syncs.
+- CI: `scripts/ci.sh` uses nextest (device group capped at 8 threads); the unsafe allowlist and no-eprintln tests bite on new HIP code.
+
 ## ADR 0021 stage 4, the HIP adaptive pass in the server (worktree agent-aa2e34312dc57da4b, branch worktree-agent-aa2e34312dc57da4b)
 - Commits: `b364603` (strata-hip `RequestProbe`, the swap-copy fault switch), `ae7c930` (server: the keys, the cumulative counts, the cold-start layer-major profile, the pass at request starts, the held scope, the failed-pass unload), `79538de` (`hip_expert_tier.rs`: six new tests; `device_select` updated), then the docs commit. ADR 0021 "Stage 4 built" has the evidence and the seven mutants (all caught, all restored).
 - Gates run: fmt, clippy (default; `gpu,strata-server/hip,strata-cli/hip`; `strata-server --features hip` alone), stub check (`ROCM_PATH=/nonexistent`, its own target dir), `expert_table_hip`, `expert_place_hip`, `expert_swap_hip`, `hip_expert_tier` (14 pass), `device_select`, `gpu_expert_tier`, `unsafe_policy`, `no_eprintln`. `scripts/ci.sh` NOT run.
