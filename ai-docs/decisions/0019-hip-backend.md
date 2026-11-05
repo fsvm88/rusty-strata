@@ -730,8 +730,41 @@ matvec (`simd::x86::k_block`, `dispatch`, `unpack_scales_mins`) is about 33% of 
 runs (277.8 and 267.0 ms/token), so read the table to that precision. The perf run's function shares are over all threads and a
 single decode window. Nothing was changed in the engines.
 
-**Option, not built (a decision for later).** Run `attend_core` across the heads on the rayon pool. The heads are independent and each
+**Option, built in the tenth pass below.** Run `attend_core` across the heads on the rayon pool. The heads are independent and each
 head's arithmetic would stay as it is, so the logits would stay bit-identical (the S17 snapshot harness and the llama.cpp oracle
 tests would be the check); the reference CPU engine's `attend_core` is shared by every architecture. If the 31 idle workers could
 take the attention of a token, the 374 ms at 2048 tokens could drop toward the floor of the MoE part; not estimated further.
 Alternatively, run more layers on the device (a larger cap) or the HIP attention for the tail (not built).
+
+## Addendum (tenth pass): `attend_core` spreads the query heads over the rayon pool
+
+The option of the ninth pass, built. `strata_engine::attention::attend_core` (shared by every CPU architecture, the reference
+engine and the CPU tail of every device layer split) now runs its query heads on the rayon pool from 64 attended cells on
+(`PAR_MIN_CELLS`; below it the pool's wake-up costs more than a head's work). The keys and values are dequantised in parallel
+into one buffer per kv head, then each query head computes its own scores, softmax and value sums into its own slice of the output.
+Every head's arithmetic is the same instructions in the same order as before, with no reduction across heads, so the output is
+bit-identical. The one-thread path stays as it was and is the path below the threshold.
+
+**Evidence.** `attention::tests::the_parallel_heads_give_the_single_thread_bits`: parallel and one-thread bits equal for the five
+cache formats (F32, F16, Int8, Q4, K8V4), with and without the output gate and the QSA selection, grouped heads (8 query over
+2 kv), cell counts 1, 5, 63, 64 and 200; a mutant (the kv head taken as `h % nkv`) fails it. `scripts/ci.sh` exit 0 (1303 + 572
+tests), which includes the llama.cpp bit-identity oracles on the synthetic models, the real-file ones are hand-run and were not
+re-run. Clippy `-D warnings` clean.
+
+**Real file** (the ninth pass's setup and test, ms per generated token, one run per length, before in brackets):
+
+| context L | device layers | CPU layers | total | prompt read of the new tokens |
+| --- | --- | --- | --- | --- |
+| 64 | 13.5 | 70.7 (70.7) | 93.8 (94.0) | 5.1 s (4.8) |
+| 256 | 13.7 | 75.7 (106.4) | 99.2 (131.3) | 15.0 s (17.9) |
+| 512 | 13.8 | 88.8 (147.9) | 112.9 (175.1) | 21.1 s (33.3) |
+| 1024 | 15.5 | 133.3 (245.8) | 161.4 (277.8) | 57.2 s (100.9) |
+| 2048 | 16.8 | 208.2 (433.3) | 240.3 (471.4) | 172.2 s (357.9) |
+
+At 2048 tokens a decode step takes 240 ms instead of 471 (1.96x) and the prompt read 172 s instead of 358. The CPU layers still
+grow with context, now about 0.073 ms per context token (0.18 before), from the same floor of about 59 ms, so attention is still the
+growth driver and still the larger part of the CPU layers at 2048 (about 149 of 208 ms). Not done: where the rest of the
+attention time goes (the per-head gather of the value column, `col`, is a strided pass over the values and runs once per output
+dimension per head; the dequantisation is cheap for f32 and f16 caches), no `perf` run after the change, one run per length
+(about 4% run-to-run, as before), one model and one split. The decode tokens were not compared against the old build; the
+bit-identity rests on the unit test and the oracles above.
