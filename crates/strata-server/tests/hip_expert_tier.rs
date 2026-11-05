@@ -537,19 +537,19 @@ fn the_pass_waits_for_the_next_request_and_swaps_toward_the_counts_without_a_pro
     let dir = tempfile::tempdir().unwrap();
     let path = model_file(dir.path(), 101);
     let resident = HipEngine::open(&path, "hip", 64).expect("resident");
-    let engine = adaptive(&path, 2 << 20, 8, None, None).expect("open with the adaptive tier");
+    let engine = adaptive(&path, 7 << 19, 8, None, None).expect("open with the adaptive tier");
     let (r1, r2) = (request(vec![5, 17, 3, 90], 6), request(vec![40, 41, 42], 6));
-    // the cold start: the planner's prefix of the layer-major ranking, so layer 0's first two experts
+    // the cold start: the planner's prefix of the expert-by-expert ranking (four slots), so experts 0 and 1 of each layer
     let n_expert = 8;
     let start = resident_mask(&engine, 2, n_expert);
     assert_eq!(
         start,
         [
             vec![true, true, false, false, false, false, false, false],
-            vec![false; 8]
+            vec![true, true, false, false, false, false, false, false]
         ]
         .concat(),
-        "the cold start places the first two experts of layer 0"
+        "the cold start places the first two experts of every layer"
     );
     // request 1 steps past the interval: the pass must not run inside it
     let (got1, s1, seen1) = probed(&engine, &r1);
@@ -639,7 +639,7 @@ fn the_pass_makes_at_most_max_swaps_per_layer() {
     }
     let dir = tempfile::tempdir().unwrap();
     let path = model_file(dir.path(), 101);
-    let engine = adaptive(&path, 2 << 20, 8, Some(1), None).expect("open with a bound of one");
+    let engine = adaptive(&path, 7 << 19, 8, Some(1), None).expect("open with a bound of one");
     let n_expert = 8;
     // this prompt routes two experts of layer 0 above its two residents (the premise below checks it)
     let (r1, r2) = (

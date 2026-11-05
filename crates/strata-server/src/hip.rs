@@ -569,7 +569,7 @@ pub const DEFAULT_EXPERT_ADAPT_MAX_SWAPS: usize = 8;
 /// routed-expert counters are enabled when the model loads, and the first load happens inside `open`.
 ///
 /// The per-expert placement (ADR 0021 stage 2) is on when `profile` is set, and the adaptive pass (stage 4) needs it: with
-/// `adapt_every` and no `profile`, `open` sets a layer-major profile (every expert ranked, layer by layer), so the engine
+/// `adapt_every` and no `profile`, `open` sets the cold-start profile (every expert ranked expert by expert, so every layer gets slots), so the engine
 /// adapts from a cold start. That profile is rebuilt from the file's dimensions and kept in this struct, so a reload
 /// places from the same initial ranking (the learned counts carry, the placement does not).
 #[derive(Debug, Clone, Default)]
@@ -580,7 +580,7 @@ pub struct HipTier {
     pub profile_save_every: Option<Duration>,
     /// The learned profile of `device.expert_profile` (ADR 0021 stage 2): the model is loaded with each expert placed by
     /// its ranking, and the counts are taken for it (the device routes them). `None` keeps the per-tensor placement,
-    /// unless `adapt_every` is set (then `open` sets the layer-major profile).
+    /// unless `adapt_every` is set (then `open` sets the cold-start profile).
     pub profile: Option<Arc<strata_engine::expert_plan::Profile>>,
     /// `device.expert_segment_mib` (S08-R016): the device segment size of the per-expert placement, in MiB. Needs
     /// `profile` (or `adapt_every`); `None` is the engine's 512 MiB. Applied at every load, so a reload keeps it.
@@ -759,8 +759,8 @@ impl HipEngine {
             .map_err(|e| HipLoadError::Failed(e.to_string()))?;
         let mut tier = tier;
         if tier.adapt_every.is_some() && tier.profile.is_none() {
-            // a cold start: every expert ranked layer by layer, so the first placement is the planner's prefix of it
-            tier.profile = Some(Arc::new(layer_major_profile(&set)?));
+            // a cold start: every expert ranked expert by expert, so every layer starts with about the same number of slots
+            tier.profile = Some(Arc::new(cold_start_profile(&set)?));
         }
         let tok = Tokenizer::from_gguf(&set).map_err(|e| HipLoadError::Failed(e.to_string()))?;
         let template =
@@ -1823,10 +1823,15 @@ impl Decoder for Run<'_> {
     }
 }
 
-/// The cold-start profile of the adaptive tier (ADR 0021 stage 4): every expert of every layer, ranked layer by layer. The
-/// dimensions are the file's `<architecture>.block_count` and `<architecture>.expert_count`; the loader checks them against
-/// the model again, so a file whose keys disagree is refused at load and not run with a wrong placement.
-fn layer_major_profile(set: &GgufSet) -> Result<strata_engine::expert_plan::Profile, HipLoadError> {
+/// The cold-start profile of the adaptive tier (ADR 0021 stage 4): every expert of every layer, ranked expert by expert
+/// (expert 0 of every layer, then expert 1 of every layer, ...), so the planner's prefix gives every layer the same number
+/// of slots (plus one for the first layers). A swap reuses a slot of its own layer, so a layer with no slot can never
+/// gain one: the layer-major ranking, which fills whole layers first, left the adaptive tier able to adapt only the layer
+/// at the boundary (measured on Qwen3-30B-A3B Q4_K_M: 39 swaps in twelve requests, hit rate 42.5% against 41.7% per
+/// tensor and 54.7% for a learned profile). The dimensions are the file's `<architecture>.block_count` and
+/// `<architecture>.expert_count`; the loader checks them against the model again, so a file whose keys disagree is
+/// refused at load and not run with a wrong placement.
+fn cold_start_profile(set: &GgufSet) -> Result<strata_engine::expert_plan::Profile, HipLoadError> {
     let arch = set
         .get_str("general.architecture")
         .ok_or_else(|| HipLoadError::Failed("general.architecture is missing".into()))?;
@@ -1843,8 +1848,8 @@ fn layer_major_profile(set: &GgufSet) -> Result<strata_engine::expert_plan::Prof
             "{n_layers} layers of {n_expert} experts: the profile's (layer, expert) ids are 16-bit"
         )));
     }
-    let ranked = (0..n_layers as u16)
-        .flat_map(|l| (0..n_expert as u16).map(move |e| (l, e)))
+    let ranked = (0..n_expert as u16)
+        .flat_map(|e| (0..n_layers as u16).map(move |l| (l, e)))
         .collect();
     Ok(strata_engine::expert_plan::Profile {
         n_layers: n_layers as u32,

@@ -691,7 +691,7 @@ What is in the tree (commits `b364603` the request probe and the swap-copy fault
   with or without `device.expert_profile_save`. The counts are the engine's `RouteTotals`: cumulative since the engine
   opened, carried across unloads, reloads and resizes, folded at each request end. The wgpu pass uses the same cumulative
   counts (its `expert_counts()` includes the carried ones), so the rule is the same on both engines.
-- **Cold start.** With `device.expert_adapt_every` and no `device.expert_profile`, `open_tiered` builds a layer-major
+- **Cold start.** *(Changed, see "Stage 4 real-file run": the ranking is now expert by expert, not layer by layer.)* With `device.expert_adapt_every` and no `device.expert_profile`, `open_tiered` builds a layer-major
   profile (every (layer, expert) ranked, layer by layer) from `<general.architecture>.block_count` and `.expert_count`.
   The loader checks its dimensions against the model as for a file, so a disagreeing key is a load refusal. No planner
   default existed, so this stage added it. The profile is kept in `HipTier`: a reload or `POST /v1/vram` replans from it.
@@ -767,6 +767,51 @@ Not done, and what is uncertain:
 - **A reload replans from the initial ranking.** The learned placement is not restored on a reload or a resize; the
   counts are. The next pass moves the placement back, after `device.expert_adapt_every` device tokens.
 - **Stage 5 (in-place resize)** is not started: `POST /v1/vram` still unloads and reloads.
+
+## Stage 4 real-file run (cold start, 12 GB cap)
+
+`crates/strata-server/tests/hip_adaptive_real.rs` (ignored, hand-run). It opens the shipped `HipEngine` the way `strata serve`
+does with `device.expert_adapt_every` and no profile, at the stage 2 budget (7168 MiB of experts, Qwen3-30B-A3B Q4_K_M), feeds the
+four learning prompts of the stage 2 run as separate requests three times round (12 requests, 48 generated tokens each, a pass
+every 128 device tokens), and times the held-out prompt (never a learning prompt; a warm-up and five runs of a 48-token prompt
+and 16 greedy tokens). A per-tensor engine at the same budget is measured first, in the same process. Command:
+`STRATA_REAL_QWEN3MOE=... STRATA_REAL_EXPERT_MIB=7168 STRATA_REAL_ADAPT_EVERY=128 STRATA_REAL_MAX_SWAPS=8 cargo test --release
+-p strata-server --features hip --test hip_adaptive_real -- --ignored --nocapture`.
+
+**Finding 1: the layer-major cold start could not adapt.** A swap reuses a slot of its own layer (D6), and the layer-major ranking
+fills whole layers first, so every layer was either fully resident or had no slot. Only the layer at the boundary could swap:
+39 swaps in twelve requests, held-out hit rate 42.5% and 51.2 ms/token, against 41.7% and 51.8 for the per-tensor placement
+(run 1). The adaptive tier did nothing useful from a cold start.
+
+**Fix:** the cold-start profile ranks expert by expert (expert 0 of every layer, then expert 1, ...), so every layer starts with
+the same number of slots (`cold_start_profile`, `hip.rs`). The explicit no-profile per-expert ranking of stage 2 (Q2,
+layer-major) is unchanged; only the adaptive cold start changed. `hip_expert_tier.rs`: the two tests that assumed layer 0 holds the
+slots now use a budget of four slots (two per layer); 14 pass.
+
+**Result with the fix** (run 2: 8 swaps per layer and pass; run 3: 32), same budget, held-out prompt, medians of five:
+
+| configuration | decode ms/token | hit rate | swaps |
+| --- | --- | --- | --- |
+| per-tensor (this process) | 51.0 / 51.7 | 41.7% | 0 |
+| adaptive, cold start, 8 swaps, after 12 requests | 48.1 (47.7..48.5) | 50.6% | 1811 in total |
+| adaptive, cold start, 32 swaps, after 12 requests | 46.8 | 50.6% | 2950 in total |
+| learned profile, stage 2 (4 prompts, offline) | 48.3 | 54.7% | n/a |
+
+In-sample (the learning prompts themselves) the hit rate went from 42.9% before the first pass to 79% for prompt 0 in round 1 and
+stayed between 65% and 79% (in-sample, so inflated by repeating the same four prompts); decode 37.5 to 43 ms/token there. The
+held-out text of the adaptive engine equals the per-tensor engine's (asserted; swaps do not change a token). Pass cost: the swaps
+at a request start are copies from pinned homes; the first request after a pass showed no visible start delay at the
+test's resolution (`first token` 0.05 s everywhere, prefix-cache hits included), but the pass duration itself is **not timed**.
+Peak card-wide use (100 ms sampling, plus rocm-smi once a second): 11.51 GB (8 swaps) and 11.61 GB (32 swaps), under the 12.3 GB
+limit; the baseline was 2.1 to 2.2 GB (`strata.service` idle, `loaded: false` before and after).
+
+**What the numbers do and do not say.** From a cold start the tier reaches the learned profile's speed on a held-out prompt after
+about 1400 tokens of traffic, with a lower hit rate (50.6% against 54.7%: a per-layer slot count that stays at the cold start's
+uniform share, where the learned profile can give a busy layer more). The 46.8 against 48.3 ms/token is within the run-to-run
+spread of the harness (about 1 ms between repeats) and across the three runs' per-tensor baselines (51.0 to 51.8), so it is
+not a claim that 32 swaps beat the learned profile. One model, one prompt set, one held-out prompt; a pass's duration and the
+quality after a topic change are not measured. Slots cannot move between layers: a cross-layer rebalance needs segments to
+move (stage 5's segment machinery could provide it; not designed).
 
 ## Cost (not measured)
 
