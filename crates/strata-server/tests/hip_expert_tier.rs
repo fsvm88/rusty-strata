@@ -1,6 +1,7 @@
-//! The HIP expert tier's profile (S08-R013): the device counters of the routed experts, read at each request end, on
-//! unload and on drop, and the profile saved from them (atomically, periodically). The adaptive swap is refused on HIP
-//! (no per-expert swap path, ADR 0019 addendum). Synthetic qwen3moe files only; skips without a HIP device.
+//! The HIP expert tier (S08-R013): the device counters of the routed experts, read at each request end, on unload and on
+//! drop, and the profile saved from them (atomically, periodically). The adaptive pass (ADR 0021 stage 4) runs at a
+//! request's start on the per-expert placement, from the cumulative counts. Synthetic qwen3moe files only; skips without
+//! a HIP device.
 #![cfg(feature = "hip")]
 #![allow(missing_docs)]
 
@@ -9,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Duration;
 
 use strata_engine::attention::KvFormat;
-use strata_engine::expert_plan::Profile;
+use strata_engine::expert_plan::{Profile, plan_swaps};
 use strata_engine::sampler::SamplerParams;
 use strata_gguf::Value;
 use strata_server::engine::{Engine, GenRequest, GenStats};
@@ -108,6 +109,8 @@ fn offloaded(path: &std::path::Path, tier: HipTier) -> HipEngine {
 fn counting(path: &std::path::Path) -> HipTier {
     HipTier {
         segment_mib: None,
+        adapt_every: None,
+        adapt_max_swaps: None,
         profile: None,
         profile_save: Some(path.to_path_buf()),
         profile_save_every: None,
@@ -263,6 +266,8 @@ fn the_periodic_save_is_written_while_loaded_once_the_interval_has_passed() {
         &path,
         HipTier {
             segment_mib: None,
+            adapt_every: None,
+            adapt_max_swaps: None,
             profile: None,
             profile_save: Some(prof.clone()),
             profile_save_every: Some(Duration::from_millis(1)),
@@ -290,6 +295,8 @@ fn a_periodic_save_that_is_not_due_waits_for_the_unload() {
         &path,
         HipTier {
             segment_mib: None,
+            adapt_every: None,
+            adapt_max_swaps: None,
             profile: None,
             profile_save: Some(prof.clone()),
             profile_save_every: Some(Duration::from_secs(3600)),
@@ -367,6 +374,8 @@ fn the_tier_keys_without_their_prerequisites_are_refused_at_open() {
         None,
         HipTier {
             segment_mib: None,
+            adapt_every: None,
+            adapt_max_swaps: None,
             profile: None,
             profile_save: None,
             profile_save_every: Some(Duration::from_secs(60)),
@@ -407,6 +416,8 @@ fn a_profile_places_the_experts_and_the_text_is_the_same() {
         None,
         HipTier {
             segment_mib: None,
+            adapt_every: None,
+            adapt_max_swaps: None,
             profile: Some(Arc::new(profile)),
             profile_save: None,
             profile_save_every: None,
@@ -437,6 +448,432 @@ fn a_profile_places_the_experts_and_the_text_is_the_same() {
     assert!(
         placed.counting_enabled(),
         "a profile turns the route counters on"
+    );
+}
+
+/// The adaptive tier on the synthetic file (ADR 0021 stage 4): an expert budget of `budget` bytes (two slots of this
+/// fixture), a pass every `every` device tokens, at most `max` swaps per layer (`None` is the engine's default).
+fn adaptive(
+    path: &std::path::Path,
+    budget: u64,
+    every: u64,
+    max: Option<usize>,
+    save: Option<std::path::PathBuf>,
+) -> Result<HipEngine, HipLoadError> {
+    HipEngine::open_tiered(
+        path,
+        "hip-adapt",
+        64,
+        0,
+        None,
+        Some(budget),
+        None,
+        KvFormat::F32,
+        None,
+        HipTier {
+            segment_mib: None,
+            profile: None,
+            profile_save: save,
+            profile_save_every: None,
+            adapt_every: Some(every),
+            adapt_max_swaps: max,
+        },
+    )
+}
+
+/// One request with the probes the tests need: the handle's open state and the swap count, read in every token callback
+/// (both are lock-free, so the callback may ask them while the request runs).
+fn probed(engine: &HipEngine, req: &GenRequest) -> (Vec<u32>, GenStats, Vec<(bool, u64)>) {
+    let cancel = AtomicBool::new(false);
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    let stats = engine
+        .generate(req, &cancel, &mut |t| {
+            out.push(t);
+            seen.push((engine.requests_open(), engine.expert_swaps_total()));
+        })
+        .expect("generate");
+    (out, stats, seen)
+}
+
+/// The residency of every (layer, expert), layer-major, as the published placement says it is now.
+fn resident_mask(engine: &HipEngine, n_layer: usize, n_expert: usize) -> Vec<bool> {
+    let report = engine.expert_placement_report().expect("a loaded model");
+    let mut mask = vec![false; n_layer * n_expert];
+    for &(l, e) in &report.resident {
+        mask[l as usize * n_expert + e as usize] = true;
+    }
+    mask
+}
+
+/// `mask` after `swaps` (each `(layer, hot, cold)`: hot comes in, cold goes out).
+fn after(mask: &[bool], swaps: &[(usize, usize, usize)], n_expert: usize) -> Vec<bool> {
+    let mut m = mask.to_vec();
+    for &(l, hot, cold) in swaps {
+        m[l * n_expert + cold] = false;
+        m[l * n_expert + hot] = true;
+    }
+    m
+}
+
+/// The experts of one layer's counts, hottest first (ties to the lower id, as the swap rule breaks them).
+fn hottest(row: &[u64]) -> Vec<usize> {
+    let mut ids: Vec<usize> = (0..row.len()).collect();
+    ids.sort_by(|&a, &b| row[b].cmp(&row[a]).then(a.cmp(&b)));
+    ids
+}
+
+// covers S08-R013
+/// ADR 0021 stage 4, the cold start: no profile and no save path. The first request crosses the interval, so the pass
+/// waits for the second request's start. That pass makes exactly the swaps the pure rule gives on the cumulative counts,
+/// and afterwards the layer's residents are its two hottest experts. Every text equals the resident engine's, and the
+/// metrics are the measured per-expert counts.
+#[test]
+fn the_pass_waits_for_the_next_request_and_swaps_toward_the_counts_without_a_profile() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), 101);
+    let resident = HipEngine::open(&path, "hip", 64).expect("resident");
+    let engine = adaptive(&path, 2 << 20, 8, None, None).expect("open with the adaptive tier");
+    let (r1, r2) = (request(vec![5, 17, 3, 90], 6), request(vec![40, 41, 42], 6));
+    // the cold start: the planner's prefix of the layer-major ranking, so layer 0's first two experts
+    let n_expert = 8;
+    let start = resident_mask(&engine, 2, n_expert);
+    assert_eq!(
+        start,
+        [
+            vec![true, true, false, false, false, false, false, false],
+            vec![false; 8]
+        ]
+        .concat(),
+        "the cold start places the first two experts of layer 0"
+    );
+    // request 1 steps past the interval: the pass must not run inside it
+    let (got1, s1, seen1) = probed(&engine, &r1);
+    assert_eq!(
+        got1,
+        gen_stats(&resident, &r1).0,
+        "request 1 text equals the resident engine's"
+    );
+    assert!(
+        seen1.iter().all(|&(open, swaps)| open && swaps == 0),
+        "a request holds the handle, and no swap ran in it"
+    );
+    assert_eq!(
+        engine.expert_swaps_total(),
+        0,
+        "the pass waits for the next request"
+    );
+    // the counts the pass will rank, and the swaps the pure rule makes on them
+    let counts = engine.expert_counts();
+    let expected = plan_swaps(
+        &counts.iter().flatten().copied().collect::<Vec<u64>>(),
+        &start,
+        n_expert,
+        8,
+    );
+    assert!(
+        !expected.is_empty(),
+        "premise: the routed experts make at least one swap"
+    );
+    // request 2 starts with the pass
+    let (got2, s2, seen2) = probed(&engine, &r2);
+    assert_eq!(
+        got2,
+        gen_stats(&resident, &r2).0,
+        "request 2 text equals the resident engine's, after the swaps"
+    );
+    assert!(
+        seen2
+            .iter()
+            .all(|&(open, swaps)| open && swaps == expected.len() as u64),
+        "the pass ran before request 2's first token: {seen2:?}"
+    );
+    let now = resident_mask(&engine, 2, n_expert);
+    assert_eq!(
+        now,
+        after(&start, &expected, n_expert),
+        "the placement is the pure rule's result"
+    );
+    // layer 0 ends with its two hottest experts resident (the bound is not reached: at most two swaps fit a layer of two)
+    let row0 = &counts[0];
+    let mut want0 = hottest(row0)[..2].to_vec();
+    want0.sort_unstable();
+    let got0: Vec<usize> = (0..n_expert).filter(|&e| now[e]).collect();
+    assert_eq!(got0, want0, "layer 0 keeps its two hottest experts");
+    // the metrics: measured per expert, so the rate is published
+    assert!(
+        !s2.steps.expert_counts_derived,
+        "the per-expert counts are measured"
+    );
+    let uses = s1.steps.expert_cache_hits.unwrap_or(0)
+        + s1.steps.expert_cache_misses.unwrap_or(0)
+        + s2.steps.expert_cache_hits.unwrap_or(0)
+        + s2.steps.expert_cache_misses.unwrap_or(0);
+    assert_eq!(
+        engine.expert_routes_total(),
+        uses,
+        "every routed use is in the cumulative counts"
+    );
+    assert!(
+        !resident.counting_enabled(),
+        "the resident engine counts nothing"
+    );
+    assert!(
+        engine.counting_enabled(),
+        "the adaptive tier counts without a save path"
+    );
+}
+
+// covers S08-R013
+/// `device.expert_adapt_max_swaps` bounds each layer's swaps in a pass. With a bound of one, the pass makes the pure
+/// rule's first swap of each layer, and the rest of the placement is left as it was.
+#[test]
+fn the_pass_makes_at_most_max_swaps_per_layer() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), 101);
+    let engine = adaptive(&path, 2 << 20, 8, Some(1), None).expect("open with a bound of one");
+    let n_expert = 8;
+    // this prompt routes two experts of layer 0 above its two residents (the premise below checks it)
+    let (r1, r2) = (
+        request(vec![60, 61, 62, 63, 64, 65], 6),
+        request(vec![40, 41, 42], 6),
+    );
+    let _ = probed(&engine, &r1);
+    let counts = engine.expert_counts();
+    let flat: Vec<u64> = counts.iter().flatten().copied().collect();
+    let start = resident_mask(&engine, 2, n_expert);
+    let unbounded = plan_swaps(&flat, &start, n_expert, usize::MAX);
+    let bounded = plan_swaps(&flat, &start, n_expert, 1);
+    assert!(
+        unbounded.iter().filter(|s| s.0 == 0).count() > 1,
+        "premise: the unbounded rule makes more than one swap in layer 0"
+    );
+    let _ = probed(&engine, &r2);
+    assert_eq!(
+        engine.expert_swaps_total(),
+        bounded.len() as u64,
+        "the bound's swaps, no more"
+    );
+    assert_eq!(
+        resident_mask(&engine, 2, n_expert),
+        after(&start, &bounded, n_expert),
+        "one swap per layer; the other residents stay"
+    );
+}
+
+// covers S08-R013
+/// The request holds the handle open for its whole run and releases it when it returns, so an expert swap pass cannot run
+/// inside a request (ADR 0021 D7). Asked in the token callback, the guard reads open; after the return it reads closed.
+#[test]
+fn the_request_holds_the_handle_for_its_whole_run() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), 105);
+    let engine = adaptive(&path, 2 << 20, 8, None, None).expect("open");
+    assert!(!engine.requests_open(), "no request before the first");
+    let (_, _, seen) = probed(&engine, &request(vec![5, 17, 3, 90], 6));
+    assert!(!seen.is_empty(), "the callback ran");
+    assert!(
+        seen.iter().all(|&(open, _)| open),
+        "open for every token of the request"
+    );
+    assert!(!engine.requests_open(), "closed when the request returns");
+}
+
+// covers S08-R013
+/// The profile is saved on unload with the adaptive tier on, and the pass does not depend on it: the same two requests
+/// swap as without a save path, and the saved ranking is the counts.
+#[test]
+fn the_profile_is_saved_with_the_adaptive_tier_on() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), 101);
+    let prof = dir.path().join("adaptive.strp");
+    let engine = adaptive(&path, 2 << 20, 8, None, Some(prof.clone())).expect("open");
+    let (r1, r2) = (request(vec![5, 17, 3, 90], 6), request(vec![40, 41, 42], 6));
+    let _ = probed(&engine, &r1);
+    assert!(!prof.exists(), "nothing is saved during a request");
+    let _ = probed(&engine, &r2);
+    assert!(engine.expert_swaps_total() > 0, "premise: the pass swapped");
+    assert!(engine.unload());
+    let p = read_profile(&prof);
+    assert_ranked_as_counted(&p, &engine.expert_counts());
+    no_temp_files(dir.path());
+}
+
+// covers S08-R013
+/// A pass that fails part way (the second expert copy of the first swap, after one matrix has been copied) must not
+/// serve from the half-changed placement: the model is unloaded and the request is served by a fresh load, with the
+/// resident engine's text. No later pass runs on this engine, even when one falls due again.
+#[test]
+fn a_failed_pass_reloads_the_model_and_no_later_pass_runs() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), 109);
+    let resident = HipEngine::open(&path, "hip", 64).expect("resident");
+    let engine = adaptive(&path, 2 << 20, 8, None, None).expect("open");
+    let (r1, r2, r3) = (
+        request(vec![5, 17, 3, 90], 6),
+        request(vec![40, 41, 42], 6),
+        request(vec![60, 61, 62], 6),
+    );
+    let start = resident_mask(&engine, 2, 8);
+    let _ = probed(&engine, &r1);
+    let expected = plan_swaps(
+        &engine
+            .expert_counts()
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<u64>>(),
+        &start,
+        8,
+        8,
+    );
+    assert!(
+        expected.len() >= 2,
+        "premise: the pass copies at least two experts (six copies)"
+    );
+    engine.fail_swap_copy_after(2);
+    let (got2, _, _) = probed(&engine, &r2);
+    assert_eq!(
+        got2,
+        gen_stats(&resident, &r2).0,
+        "the failed pass does not change the text"
+    );
+    assert_eq!(
+        engine.expert_swaps_total(),
+        0,
+        "a failed pass counts no swap"
+    );
+    assert_eq!(
+        resident_mask(&engine, 2, 8),
+        start,
+        "the fresh load has the cold start's placement"
+    );
+    // the failed pass unloaded the model, and the request loaded it again; a later due point must not pass
+    assert!(engine.is_loaded(), "the request reloaded the model");
+    let (got3, _, _) = probed(&engine, &r3);
+    assert_eq!(
+        got3,
+        gen_stats(&resident, &r3).0,
+        "a later request is served correctly"
+    );
+    assert_eq!(
+        engine.expert_swaps_total(),
+        0,
+        "no pass runs after a failure"
+    );
+    assert_eq!(
+        resident_mask(&engine, 2, 8),
+        start,
+        "the placement is still the cold start's"
+    );
+}
+
+// covers S08-R013
+/// The adaptive keys' refusals and the bound's silence: the adaptive pass needs the expert budget (named), a bound without
+/// the pass is ignored (no counting, no swap), and a segment size is accepted with the pass.
+#[test]
+fn the_adaptive_keys_refusals_and_the_ignored_bound() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), 111);
+    match HipEngine::open_tiered(
+        &path,
+        "x",
+        64,
+        0,
+        None,
+        None,
+        None,
+        KvFormat::F32,
+        None,
+        HipTier {
+            segment_mib: None,
+            profile: None,
+            profile_save: None,
+            profile_save_every: None,
+            adapt_every: Some(8),
+            adapt_max_swaps: None,
+        },
+    ) {
+        Err(HipLoadError::Unsupported(m)) => {
+            assert!(
+                m.contains("device.expert_adapt_every needs device.expert_cache_mib"),
+                "{m}"
+            );
+        }
+        Err(e) => panic!("the wrong refusal: {e}"),
+        Ok(_) => panic!("the adaptive pass without a budget must be refused"),
+    }
+    // a bound without the pass: nothing counts and nothing swaps
+    let off = HipEngine::open_tiered(
+        &path,
+        "off",
+        64,
+        0,
+        None,
+        Some(2 << 20),
+        None,
+        KvFormat::F32,
+        None,
+        HipTier {
+            segment_mib: None,
+            profile: None,
+            profile_save: None,
+            profile_save_every: None,
+            adapt_every: None,
+            adapt_max_swaps: Some(3),
+        },
+    )
+    .expect("open with a bound and no pass");
+    assert!(!off.counting_enabled(), "a bound alone counts nothing");
+    let _ = gen_stats(&off, &request(vec![5, 17, 3, 90], 6));
+    assert_eq!(off.expert_swaps_total(), 0, "a bound alone swaps nothing");
+    // the segment size is the per-expert placement's: accepted with the pass, as with a profile
+    let seg = HipEngine::open_tiered(
+        &path,
+        "seg",
+        64,
+        0,
+        None,
+        Some(2 << 20),
+        None,
+        KvFormat::F32,
+        None,
+        HipTier {
+            segment_mib: Some(64),
+            profile: None,
+            profile_save: None,
+            profile_save_every: None,
+            adapt_every: Some(8),
+            adapt_max_swaps: None,
+        },
+    );
+    assert!(
+        seg.is_ok(),
+        "a segment size with the adaptive pass is accepted"
     );
 }
 
