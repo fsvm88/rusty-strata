@@ -766,5 +766,13 @@ grow with context, now about 0.073 ms per context token (0.18 before), from the 
 growth driver and still the larger part of the CPU layers at 2048 (about 149 of 208 ms). Not done: where the rest of the
 attention time goes (the per-head gather of the value column, `col`, is a strided pass over the values and runs once per output
 dimension per head; the dequantisation is cheap for f32 and f16 caches), no `perf` run after the change, one run per length
-(about 4% run-to-run, as before), one model and one split. The decode tokens were not compared against the old build; the
-bit-identity rests on the unit test and the oracles above.
+(about 4% run-to-run, as before), one model and one split.
+
+**Real-file bit-identity (checked afterwards).** The real-file llama.cpp oracles read 5-token prompts, below the threshold, so
+they exercise only the one-thread path (they reproduce their documented numbers exactly after the change: Qwen3-30B 5.093e-2 = 0.61x,
+Qwen1.5-MoE 9.511e-2 = 0.97x, Mixtral 5.685e-2 = 0.32x, Qwen3.6 worst 6.941e-2 and KL 4.190e-3, which shows nothing else moved).
+The parallel path is checked by `crates/strata-engine/tests/long_context_real.rs` (ignored): a 300-token prompt read as one batch
+plus eight greedy decode steps, all logits hashed (FNV-1a over the f32 bits). Built at the commit before the change and at the
+change, on the real Qwen1.5-MoE Q2_K and Qwen3-30B Q4_K_M files: the prompt-row hashes (`82160df9286c1573`, `cc269c0b163ede36`), the
+decode hashes (`c9abc5d8457e94b9`, `d9d45648cdfea9ff`) and the greedy tokens are identical. Not covered: the other three
+architectures at long context, and quantised KV formats on a real file (the unit test covers every format on synthetic data).
