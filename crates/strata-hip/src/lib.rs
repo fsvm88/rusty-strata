@@ -72,6 +72,34 @@ impl fmt::Display for HipError {
 
 impl std::error::Error for HipError {}
 
+/// The card's free memory as `rocm-smi` and the kernel driver see it, in bytes: the total minus `mem_info_vram_used` of the
+/// DRM device whose `mem_info_vram_total` equals `total` (the first match when two cards are identical). `None` without such
+/// a device (not Linux, no amdgpu sysfs).
+fn sysfs_card_free(total: usize) -> Option<usize> {
+    for entry in std::fs::read_dir("/sys/class/drm").ok()?.flatten() {
+        let dir = entry.path().join("device");
+        let read = |name: &str| -> Option<usize> {
+            std::fs::read_to_string(dir.join(name))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        };
+        if read("mem_info_vram_total") == Some(total) {
+            return read("mem_info_vram_used").map(|used| total.saturating_sub(used));
+        }
+    }
+    None
+}
+
+/// The free memory every size decision uses: the smaller of what `hipMemGetInfo` reports and what the driver's own counter
+/// says. On the development card (RX 9070 XT, ROCm 7.2) `hipMemGetInfo` reports about 17.0 of 17.1 GB free while the
+/// desktop and another service already hold 2.7 GB (`mem_info_vram_used`, the figure `rocm-smi` shows), so a plan made from it
+/// alone leaves other programs less than the reserve it was asked to keep (measured, ADR 0021 "Stage 5 built").
+fn card_free(total: usize, hip_free: usize) -> usize {
+    sysfs_card_free(total).map_or(hip_free, |sys| sys.min(hip_free))
+}
+
 /// The selected device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInfo {
@@ -308,7 +336,7 @@ impl Hip {
             info: DeviceInfo {
                 name,
                 total_bytes: total,
-                free_bytes,
+                free_bytes: card_free(total, free_bytes),
             },
         })
     }
@@ -456,7 +484,7 @@ impl Hip {
         check("device info", unsafe {
             ffi::strata_hip_device_info(0, name.as_mut_ptr(), 256, &mut total, &mut free_bytes)
         })?;
-        Ok(free_bytes)
+        Ok(card_free(total, free_bytes))
     }
 
     /// Limits the routed-expert weights loaded from now on to `bytes` of video memory: experts are placed in load order
@@ -800,6 +828,40 @@ impl Hip {
             {
                 m.table = t.table;
                 m.table_on_host = t.on_host;
+            }
+        }
+    }
+
+    /// Publishes a resize (ADR 0021 stage 5): the experts that left or entered video memory, the non-resident bytes, and
+    /// each touched matrix's table and segments.
+    pub(crate) fn expert_placement_resized(
+        &self,
+        demoted: &[(usize, usize)],
+        promoted: &[(usize, usize)],
+        offloaded: u64,
+        mats: Vec<expert_place::MatResized>,
+    ) {
+        self.offloaded
+            .store(offloaded, std::sync::atomic::Ordering::Relaxed);
+        let mut r = self
+            .placement_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        r.resident
+            .retain(|p| !demoted.contains(&(p.0 as usize, p.1 as usize)));
+        r.resident
+            .extend(promoted.iter().map(|&(l, e)| (l as u16, e as u16)));
+        r.offloaded_bytes = offloaded;
+        for t in mats {
+            if let Some(m) = r
+                .mats
+                .iter_mut()
+                .find(|m| m.layer == t.layer && m.matrix == t.matrix)
+            {
+                m.table = t.table;
+                m.table_on_host = t.on_host;
+                m.segments = t.segments;
+                m.segment_bytes = t.segment_bytes;
             }
         }
     }

@@ -708,6 +708,70 @@ impl<'a> HipQwen35<'a> {
         )
     }
 
+    /// Frees the coldest device segments, at least `need` bytes (ADR 0021 stage 5, D10 shrink); see
+    /// `expert_place::shrink_pass`. Between requests; the output does not change.
+    ///
+    /// # Errors
+    /// As `expert_place::shrink_pass`.
+    pub fn expert_shrink_pass(
+        &mut self,
+        counts: &[u64],
+        need: u64,
+    ) -> Result<expert_place::ResizeReport, HipError> {
+        let mats = self
+            .layers
+            .iter_mut()
+            .enumerate()
+            .map(|(l, layer)| {
+                (
+                    l,
+                    [&mut layer.moe.gate, &mut layer.moe.up, &mut layer.moe.down],
+                )
+            })
+            .collect();
+        let report = expert_place::shrink_pass(
+            &self.hip,
+            self.placed.as_mut(),
+            self.routes.as_ref(),
+            mats,
+            counts,
+            need,
+        )?;
+        Ok(report)
+    }
+
+    /// Adds segments of the hottest non-resident experts within `max_bytes` of video memory (ADR 0021 stage 5, D10
+    /// grow); see `expert_place::grow_pass`. Between requests; the output does not change.
+    ///
+    /// # Errors
+    /// As `expert_place::grow_pass`.
+    pub fn expert_grow_pass(
+        &mut self,
+        counts: &[u64],
+        max_bytes: u64,
+    ) -> Result<expert_place::ResizeReport, HipError> {
+        let mats = self
+            .layers
+            .iter_mut()
+            .enumerate()
+            .map(|(l, layer)| {
+                (
+                    l,
+                    [&mut layer.moe.gate, &mut layer.moe.up, &mut layer.moe.down],
+                )
+            })
+            .collect();
+        let report = expert_place::grow_pass(
+            &self.hip,
+            self.placed.as_mut(),
+            self.routes.as_ref(),
+            mats,
+            counts,
+            max_bytes,
+        )?;
+        Ok(report)
+    }
+
     /// The number of layers on the device.
     #[must_use]
     pub fn device_layers(&self) -> usize {

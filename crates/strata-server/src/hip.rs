@@ -271,6 +271,25 @@ impl LoadedModel {
         };
         Ok(swaps)
     }
+    /// One in-place expert resize (ADR 0021 stage 5): a shrink frees at least `bytes` of the coldest segments, a grow adds
+    /// segments within `bytes` of video memory.
+    fn expert_resize(
+        &mut self,
+        counts: &[u64],
+        bytes: u64,
+        grow: bool,
+    ) -> Result<strata_hip::expert_place::ResizeReport, strata_hip::HipError> {
+        match (self, grow) {
+            (Self::Qwen3(m), false) => m.expert_shrink_pass(counts, bytes),
+            (Self::Qwen3(m), true) => m.expert_grow_pass(counts, bytes),
+            (Self::Moe(m), false) => m.expert_shrink_pass(counts, bytes),
+            (Self::Moe(m), true) => m.expert_grow_pass(counts, bytes),
+            (Self::Qwen35(m), false) => m.expert_shrink_pass(counts, bytes),
+            (Self::Qwen35(m), true) => m.expert_grow_pass(counts, bytes),
+            (Self::Qwen4(m), false) => m.expert_shrink_pass(counts, bytes),
+            (Self::Qwen4(m), true) => m.expert_grow_pass(counts, bytes),
+        }
+    }
     /// The profile's expert slots of the model's placement (S08-R013); zero unless it counts.
     fn expert_slots(&self) -> u64 {
         match self {
@@ -1081,6 +1100,105 @@ impl HipEngine {
         }
     }
 
+    /// The in-place half of `POST /v1/vram` (ADR 0021 stage 5, D10): for a loaded model placed per expert, frees the
+    /// coldest device segments when the card has less than `reserve_mib` free (a shrink needs no new video memory) and adds
+    /// segments of the hottest non-resident experts when it has more, without unloading: the sequence, the prefix cache and
+    /// the saved sessions survive, and so do the learned counts and the current placement. `Ok(None)` when the model is not
+    /// loaded or not placed per expert, so the caller reloads as before.
+    ///
+    /// A resize waits for a running request (it takes the sequence lock the request holds) and runs before the next one,
+    /// like the adaptive pass. A grow that cannot allocate its first segment is an error and leaves the placement as it was
+    /// (S08-R015); a later segment that does not allocate ends the grow with what was added. A failed resize unloads the
+    /// model (its tables may be out of step, see `shrink_pass`); the next request reloads it. The engine's expert budget is
+    /// set to the device bytes the experts hold afterwards, so a later reload keeps the size.
+    ///
+    /// # Errors
+    /// The message of a failed resize.
+    fn resize_in_place(&self, reserve_mib: u64) -> Result<Option<serde_json::Value>, String> {
+        let Some(loaded) = self
+            .model
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(None);
+        };
+        let counts = self
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .counts
+            .clone();
+        let mut guard = loaded.seq.lock().unwrap_or_else(PoisonError::into_inner);
+        let seq = &mut *guard;
+        if !seq.model.hip().expert_placed() {
+            return Ok(None);
+        }
+        let hip = Hip::open().map_err(|e| format!("VRAM: {e}"))?;
+        let free = hip.info().free_bytes as u64;
+        drop(hip);
+        let reserve = reserve_mib << 20;
+        let (grow, bytes) = if free >= reserve {
+            (true, free - reserve)
+        } else {
+            (false, reserve - free)
+        };
+        let began = std::time::Instant::now();
+        let outcome = seq
+            .model
+            .hip()
+            .sync()
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                seq.model
+                    .expert_resize(&counts, bytes, grow)
+                    .map_err(|e| e.to_string())
+            });
+        drop(guard);
+        let report = match outcome {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(target: "strata::engine",
+                    "in-place VRAM resize failed; the model is unloaded: {e}");
+                if !grow || !e.contains("expert segment") {
+                    self.take_model("vram resize failed");
+                }
+                return Err(format!("VRAM: {e}"));
+            }
+        };
+        *self
+            .expert_vram
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(report.resident_bytes);
+        let hip = Hip::open().map_err(|e| format!("VRAM: {e}"))?;
+        if report.freed_bytes > 0 {
+            // the driver hands freed video memory back a few seconds after `hipFree` (measured: 559 of 2097 MiB visible
+            // at once, all of it 3 s later), so wait until the card shows most of it before answering with the free figure
+            let target = free.saturating_add(report.freed_bytes / 10 * 9);
+            for _ in 0..60 {
+                if hip.free_bytes_now().is_ok_and(|f| f as u64 >= target) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        tracing::info!(target: "strata::engine", grow, freed = report.freed_bytes, added = report.added_bytes,
+            seconds = began.elapsed().as_secs_f64(), "expert cache resized in place");
+        Ok(Some(serde_json::json!({
+            "status": "ok",
+            "in_place": true,
+            "reserve_mib": reserve_mib,
+            "expert_cache_mib": report.resident_bytes >> 20,
+            "freed_mib": report.freed_bytes >> 20,
+            "added_mib": report.added_bytes >> 20,
+            "segments_freed": report.segments_freed,
+            "segments_added": report.segments_added,
+            "stopped": report.stopped,
+            "vram_free_mib": hip.free_bytes_now().map_or(0, |f| f >> 20),
+            "seconds": began.elapsed().as_secs_f64(),
+        })))
+    }
+
     /// The adaptive pass (S08-R013, ADR 0021 stage 4), run at a request's start. Once `device.expert_adapt_every` device
     /// tokens have been stepped since the last pass, it swaps the hottest non-resident experts in for the coldest resident
     /// ones, ranked by the cumulative counts (the wgpu engine's rule). It runs before the request holds the handle; an
@@ -1185,10 +1303,14 @@ impl Engine for HipEngine {
     }
 
     /// `POST /v1/vram` (S08-R016): leave `reserve_mib` free on the card by moving routed experts between video memory and
-    /// pinned host memory. The model is reloaded with the new expert budget (every layer on the device); the budget is
+    /// pinned host memory. A model placed per expert (ADR 0021) is resized in place ([`Self::resize_in_place`]); any other
+    /// model is reloaded. The model is reloaded with the new expert budget (every layer on the device); the budget is
     /// the free memory with the model unloaded, minus the reserve, the non-expert weights and a 128 MiB allowance for
     /// the KV cache and scratch. An unloaded engine keeps the new budget for its next load.
     fn resize_expert_cache(&self, reserve_mib: u64) -> Result<serde_json::Value, String> {
+        if let Some(done) = self.resize_in_place(reserve_mib)? {
+            return Ok(done);
+        }
         let _ = self.unload();
         let hip = Hip::open().map_err(|e| format!("VRAM: {e}"))?;
         let free = hip.info().free_bytes as u64;

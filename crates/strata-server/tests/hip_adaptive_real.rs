@@ -340,3 +340,90 @@ fn the_adaptive_tier_from_a_cold_start_on_the_real_qwen3_file() {
     );
     assert!(sampler.peak() < cap, "peak card-wide use reached the cap");
 }
+
+/// ADR 0021 stage 5 on the real file: `POST /v1/vram` on a placed model resizes in place. The model is opened as in the cold
+/// start (7168 MiB of experts, expert-by-expert placement), warmed with the learning prompts so the counts rank something,
+/// then the card is asked to leave 2 GiB more free than it has (a shrink), then the original amount (a grow). Printed: the
+/// time of each resize, the card-wide memory before and after, what moved, and the held-out tokens (they must not change,
+/// and the prefix cache must still serve the prompt). For scale, the unload-and-reload route's time is measured last.
+#[test]
+#[ignore = "real 17 GB file + HIP device; hand-run, GPU tests one at a time"]
+fn an_in_place_resize_on_the_real_qwen3_file() {
+    let Some(path) = std::env::var_os("STRATA_REAL_QWEN3MOE") else {
+        eprintln!("SKIP: STRATA_REAL_QWEN3MOE is not set");
+        return;
+    };
+    let path = PathBuf::from(path);
+    let budget = env_u64("STRATA_REAL_EXPERT_MIB", 7168) << 20;
+    let cap = env_u64("STRATA_REAL_VRAM_CAP_BYTES", 12_300_000_000);
+    let sampler = Sampler::start();
+    let eng = open(
+        &path,
+        budget,
+        HipTier {
+            adapt_every: Some(128),
+            adapt_max_swaps: Some(8),
+            ..HipTier::default()
+        },
+    );
+    let tok = eng.tokenizer();
+    let held: Vec<u32> = tok.encode(HELD_OUT, false).expect("encode");
+    let held = held[..PROMPT.min(held.len())].to_vec();
+    let learn: Vec<Vec<u32>> = LEARN
+        .iter()
+        .map(|s| tok.encode(s, false).expect("encode"))
+        .collect();
+    for ids in learn.iter().chain(learn.iter()) {
+        let _ = run(&eng, ids.clone(), LEARN_GEN);
+    }
+    let base = run(&eng, held.clone(), DECODE);
+    let used0 = card_used();
+    eprintln!(
+        "before: card {:.3} GB, decode {:.1} ms/token, hit {:.1}%",
+        used0 as f64 / 1e9,
+        base.decode_ms,
+        hit_rate(&base.stats) * 100.0
+    );
+    let free_mib = |c: u64| (17_095_983_104u64.saturating_sub(c)) >> 20;
+    for (label, reserve_mib) in [
+        ("shrink (reserve = free + 2048 MiB)", free_mib(used0) + 2048),
+        ("grow back (reserve = original free)", free_mib(used0)),
+    ] {
+        let t = Instant::now();
+        let ans = eng.resize_expert_cache(reserve_mib).expect("resize");
+        let secs = t.elapsed().as_secs_f64();
+        let used = card_used();
+        std::thread::sleep(Duration::from_secs(3));
+        eprintln!(
+            "  card-wide use right after: {:.3} GB, 3 s later: {:.3} GB",
+            used as f64 / 1e9,
+            card_used() as f64 / 1e9
+        );
+        let r = run(&eng, held.clone(), DECODE);
+        eprintln!(
+            "{label}: {secs:.3}s, card {:.3} GB (delta {:+.0} MiB); answer {ans}; next request: decode {:.1} ms/token, hit {:.1}%, cached {} tokens, tokens equal: {}",
+            used as f64 / 1e9,
+            (used as f64 - used0 as f64) / 1048576.0,
+            r.decode_ms,
+            hit_rate(&r.stats) * 100.0,
+            r.stats.cached_tokens,
+            r.tokens == base.tokens
+        );
+        assert_eq!(r.tokens, base.tokens, "the text does not change");
+        assert!(
+            r.stats.cached_tokens > 0,
+            "the loaded model and its prefix cache survive"
+        );
+        assert!(card_used() < cap && sampler.peak() < cap);
+    }
+    // the unload-and-reload route, for scale: a model that is not placed per expert takes it, so time the load itself
+    drop(eng);
+    let t = Instant::now();
+    let again = open(&path, budget, HipTier::default());
+    eprintln!(
+        "for scale: a fresh load of the same file takes {:.1}s (an unload and reload resize pays this and drops the sequence and the prefix cache)",
+        t.elapsed().as_secs_f64()
+    );
+    drop(again);
+    eprintln!("peak card-wide use: {:.3} GB", sampler.peak() as f64 / 1e9);
+}

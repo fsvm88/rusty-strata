@@ -74,6 +74,17 @@ pub(crate) struct ExpertTable {
     host: Vec<(usize, bool)>,
     /// Device copies the table points into (the mixed layout), kept alive with the table.
     _copies: Vec<Buffer>,
+    /// The device segments of a per-expert placement (ADR 0021 D5), in slot order; empty for the other layouts. A resize
+    /// (stage 5, D10) removes or appends whole segments.
+    segs: Vec<Segment>,
+    /// The padded bytes of one slot of this matrix (0 for the other layouts).
+    stride: usize,
+}
+
+/// One device segment of a placed matrix: one allocation holding `slots` expert slots of the matrix's stride.
+pub(crate) struct Segment {
+    pub(crate) buf: Buffer,
+    pub(crate) slots: usize,
 }
 
 impl ExpertTable {
@@ -314,7 +325,7 @@ impl Mat {
             table: addrs.clone(),
             table_on_host: on_host.clone(),
             table_dev: dev.address(),
-            segments: seg_slots,
+            segments: seg_slots.clone(),
             segment_bytes: segs.iter().map(Buffer::bytes).collect(),
         });
         let q8k = q8k_scratch(hip, kind, cols)?;
@@ -328,7 +339,13 @@ impl Mat {
             table: Some(Box::new(ExpertTable {
                 dev,
                 host: addrs.into_iter().zip(on_host).collect(),
-                _copies: segs,
+                _copies: Vec::new(),
+                segs: segs
+                    .into_iter()
+                    .zip(seg_slots)
+                    .map(|(buf, slots)| Segment { buf, slots })
+                    .collect(),
+                stride: geom.stride,
             })),
         })
     }
@@ -473,6 +490,8 @@ impl Mat {
                 dev,
                 host: host_map,
                 _copies: copies,
+                segs: Vec::new(),
+                stride: 0,
             }),
         ))
     }
@@ -544,6 +563,138 @@ impl Mat {
         t.host[hot] = (slot, false);
         t.host[cold] = (home + cold * per, true);
         Ok(())
+    }
+
+    /// The device segments of a placed matrix (ADR 0021 stage 5): for each, its allocated bytes and the experts whose
+    /// table entry points into it. `None` for a matrix that was not placed per expert.
+    pub(crate) fn segment_residents(&self) -> Option<Vec<(usize, Vec<usize>)>> {
+        let t = self.table.as_ref()?;
+        if t.stride == 0 {
+            return None;
+        }
+        Some(
+            t.segs
+                .iter()
+                .map(|seg| {
+                    let (lo, hi) = (seg.buf.address(), seg.buf.address() + seg.buf.bytes());
+                    let experts = t
+                        .host
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &(addr, on_host))| !on_host && addr >= lo && addr < hi)
+                        .map(|(e, _)| e)
+                        .collect();
+                    (seg.buf.bytes(), experts)
+                })
+                .collect(),
+        )
+    }
+
+    /// The slots of each device segment of a placed matrix, in order (empty for any other).
+    pub(crate) fn segment_slots(&self) -> Vec<usize> {
+        self.table
+            .as_ref()
+            .map_or_else(Vec::new, |t| t.segs.iter().map(|s| s.slots).collect())
+    }
+
+    /// The padded bytes of one slot of a placed matrix (0 for any other).
+    pub(crate) fn slot_stride(&self) -> usize {
+        self.table.as_ref().map_or(0, |t| t.stride)
+    }
+
+    /// Takes device segment `index` out of a placed matrix (ADR 0021 stage 5, D10 shrink): every expert that lives in it
+    /// points at its pinned home in the host map from now on. Returns the segment's buffer, still allocated, and the
+    /// demoted experts. The caller uploads the table and synchronises the stream before dropping the buffer, so no kernel
+    /// can read a freed slot. No allocation happens here, so a shrink never needs more video memory than it had.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a matrix that was not placed per expert, a home that is not pinned host memory, or a
+    /// segment index out of range; nothing is changed then.
+    pub(crate) fn detach_segment(
+        &mut self,
+        index: usize,
+    ) -> Result<(Buffer, Vec<usize>), HipError> {
+        if !self.buf.is_host() {
+            return Err(HipError::Invalid(
+                "a placed matrix's home is not pinned host memory".into(),
+            ));
+        }
+        let home = self.buf.address();
+        let per = self.per_expert;
+        let t = self
+            .table
+            .as_mut()
+            .filter(|t| t.stride != 0)
+            .ok_or_else(|| HipError::Invalid("a matrix without a per-expert placement".into()))?;
+        if index >= t.segs.len() {
+            return Err(HipError::Invalid(format!(
+                "segment {index} of {} does not exist",
+                t.segs.len()
+            )));
+        }
+        let (lo, hi) = {
+            let b = &t.segs[index].buf;
+            (b.address(), b.address() + b.bytes())
+        };
+        let mut demoted = Vec::new();
+        for (e, entry) in t.host.iter_mut().enumerate() {
+            if !entry.1 && entry.0 >= lo && entry.0 < hi {
+                *entry = (home + e * per, true);
+                demoted.push(e);
+            }
+        }
+        Ok((t.segs.remove(index).buf, demoted))
+    }
+
+    /// Allocates a device segment for `experts` of a placed matrix and fills it from the pinned homes (ADR 0021 stage 5,
+    /// D10 grow). Nothing is published: the table and the segment list are untouched until [`Self::publish_segment`], so a
+    /// failed allocation or copy leaves the matrix exactly as it was (the buffer is freed as it drops).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a matrix that was not placed per expert, an expert that is resident or out of range, or an
+    /// empty list; [`HipError::Hip`] when the allocation or a copy fails.
+    pub(crate) fn prepare_segment(&self, hip: &Hip, experts: &[usize]) -> Result<Buffer, HipError> {
+        let t = self
+            .table
+            .as_ref()
+            .filter(|t| t.stride != 0)
+            .ok_or_else(|| HipError::Invalid("a matrix without a per-expert placement".into()))?;
+        if experts.is_empty() {
+            return Err(HipError::Invalid("a segment of no experts".into()));
+        }
+        for &e in experts {
+            match t.host.get(e) {
+                Some(&(_, true)) => {}
+                Some(_) => return Err(HipError::Invalid(format!("expert {e} is resident"))),
+                None => return Err(HipError::Invalid(format!("expert {e} outside its table"))),
+            }
+        }
+        let (per, stride, home) = (self.per_expert, t.stride, self.buf.address());
+        let seg = hip.alloc_segment(experts.len() * stride)?;
+        for (j, &e) in experts.iter().enumerate() {
+            hip.swap_copy_check()?;
+            // `home` is the pinned allocation of the whole tensor and `e < n_expert` (checked above)
+            let dst = Buffer::borrowed(
+                (seg.address() + j * stride) as *mut std::os::raw::c_void,
+                per,
+                false,
+            );
+            hip.upload_from_pinned(&dst, home + e * per, per)?;
+        }
+        Ok(seg)
+    }
+
+    /// Publishes a segment made by [`Self::prepare_segment`]: `experts[j]` now points at slot `j` of it, and the segment
+    /// joins the list. The device table is uploaded by [`Self::upload_table`], on the stream after the copies.
+    pub(crate) fn publish_segment(&mut self, seg: Buffer, experts: &[usize]) {
+        let t = self.table.as_mut().expect("prepared on a placed matrix");
+        for (j, &e) in experts.iter().enumerate() {
+            t.host[e] = (seg.address() + j * t.stride, false);
+        }
+        t.segs.push(Segment {
+            buf: seg,
+            slots: experts.len(),
+        });
     }
 
     /// Uploads the host map to the device table the kernels read (ADR 0021 stage 3), on the stream after the copies.
@@ -1285,6 +1436,62 @@ impl<'a> HipQwen3Moe<'a> {
             mats,
             counts,
             max_swaps,
+        )?;
+        self.offloaded = report.offloaded;
+        Ok(report)
+    }
+
+    /// Frees the coldest device segments, at least `need` bytes (ADR 0021 stage 5, D10 shrink); see
+    /// `expert_place::shrink_pass`. Between requests; the output does not change.
+    ///
+    /// # Errors
+    /// As `expert_place::shrink_pass`.
+    pub fn expert_shrink_pass(
+        &mut self,
+        counts: &[u64],
+        need: u64,
+    ) -> Result<expert_place::ResizeReport, HipError> {
+        let mats = self
+            .layers
+            .iter_mut()
+            .enumerate()
+            .map(|(l, layer)| (l, [&mut layer.gate, &mut layer.up, &mut layer.down]))
+            .collect();
+        let report = expert_place::shrink_pass(
+            &self.hip,
+            self.placed.as_mut(),
+            self.routes.as_ref(),
+            mats,
+            counts,
+            need,
+        )?;
+        self.offloaded = report.offloaded;
+        Ok(report)
+    }
+
+    /// Adds segments of the hottest non-resident experts within `max_bytes` of video memory (ADR 0021 stage 5, D10
+    /// grow); see `expert_place::grow_pass`. Between requests; the output does not change.
+    ///
+    /// # Errors
+    /// As `expert_place::grow_pass`.
+    pub fn expert_grow_pass(
+        &mut self,
+        counts: &[u64],
+        max_bytes: u64,
+    ) -> Result<expert_place::ResizeReport, HipError> {
+        let mats = self
+            .layers
+            .iter_mut()
+            .enumerate()
+            .map(|(l, layer)| (l, [&mut layer.gate, &mut layer.up, &mut layer.down]))
+            .collect();
+        let report = expert_place::grow_pass(
+            &self.hip,
+            self.placed.as_mut(),
+            self.routes.as_ref(),
+            mats,
+            counts,
+            max_bytes,
         )?;
         self.offloaded = report.offloaded;
         Ok(report)

@@ -22,7 +22,7 @@ use strata_engine::expert_plan::{self, Profile};
 use strata_gguf::GgufSet;
 
 use crate::qwen3moe::Mat;
-use crate::{ExpertStats, Hip, HipError, RouteCounts};
+use crate::{Buffer, ExpertStats, Hip, HipError, RouteCounts};
 
 /// The segment size of the per-expert placement by default (S08-R016, ADR 0021 Q9).
 pub const DEFAULT_SEGMENT_BYTES: u64 = 512 << 20;
@@ -573,6 +573,19 @@ impl Account {
         self.resident[layer * n + hot] = true;
     }
 
+    /// Records a resize (ADR 0021 stage 5): `(layer, expert)` is resident from now on (`on`) or not. Keeps the slot count.
+    pub(crate) fn set_resident(&mut self, layer: usize, expert: usize, on: bool) {
+        let i = layer * self.n_expert + expert;
+        if self.resident[i] != on {
+            self.resident[i] = on;
+            if on {
+                self.slots += 1;
+            } else {
+                self.slots -= 1;
+            }
+        }
+    }
+
     /// The route counts (layer-major, `layers * n_expert`) not yet handed out, then zeroed; `None` when counting is off.
     ///
     /// # Errors
@@ -722,6 +735,441 @@ pub(crate) fn swap_pass(
         .collect();
     hip.expert_placement_swapped(&swaps, offloaded, tables);
     Ok(SwapReport { swaps, offloaded })
+}
+
+/// One device segment as the resize rules see it (ADR 0021 stage 5). The gate, up and down matrices of a layer have the same
+/// segments, so one record stands for the three: `bytes` is the three allocations together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegInfo {
+    /// The global layer.
+    pub layer: usize,
+    /// The segment's index in the layer's list.
+    pub index: usize,
+    /// The bytes the segment holds on the device, over the three matrices.
+    pub bytes: u64,
+    /// The experts that live in it.
+    pub experts: Vec<usize>,
+}
+
+/// The segments a shrink frees to release at least `need` bytes (ADR 0021 D10), as `(layer, index)` in choice order.
+///
+/// The coldest segment goes first: the lowest route count per resident expert (compared exactly, with no division); a tie
+/// goes to the higher layer, then the higher index. A segment with no resident expert counts as the coldest (it frees
+/// bytes and costs nothing). When all the segments together hold fewer than `need` bytes, all are returned.
+#[must_use]
+pub fn plan_shrink(
+    counts: &[u64],
+    n_expert: usize,
+    segs: &[SegInfo],
+    need: u64,
+) -> Vec<(usize, usize)> {
+    if need == 0 {
+        return Vec::new();
+    }
+    let heat = |s: &SegInfo| -> u128 {
+        s.experts
+            .iter()
+            .map(|&e| u128::from(counts.get(s.layer * n_expert + e).copied().unwrap_or(0)))
+            .sum()
+    };
+    let mut order: Vec<&SegInfo> = segs.iter().collect();
+    order.sort_by(|a, b| {
+        // heat(a) / len(a) < heat(b) / len(b), an empty segment first
+        let (la, lb) = (a.experts.len() as u128, b.experts.len() as u128);
+        match (la, lb) {
+            (0, 0) => std::cmp::Ordering::Equal,
+            (0, _) => std::cmp::Ordering::Less,
+            (_, 0) => std::cmp::Ordering::Greater,
+            _ => (heat(a) * lb).cmp(&(heat(b) * la)),
+        }
+        .then(b.layer.cmp(&a.layer))
+        .then(b.index.cmp(&a.index))
+    });
+    let mut freed = 0u64;
+    let mut out = Vec::new();
+    for s in order {
+        if freed >= need {
+            break;
+        }
+        freed += s.bytes;
+        out.push((s.layer, s.index));
+    }
+    out
+}
+
+/// One device layer as the grow rule sees it (ADR 0021 stage 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrowLayer {
+    /// The global layer.
+    pub layer: usize,
+    /// The padded bytes of one slot (the three matrices' strides).
+    pub slot_bytes: u64,
+    /// The most slots one segment holds ([`slots_per_segment`]).
+    pub per_segment: usize,
+    /// The experts of the layer that are not resident.
+    pub non_resident: Vec<usize>,
+}
+
+/// The next segment a grow adds within `max_bytes` (ADR 0021 D10): the layer and the experts, or `None` when no layer can
+/// take one more slot. Each layer offers its hottest non-resident experts (count descending, the lower id first), at most
+/// one segment's worth and at most what `max_bytes` pays for; the layer whose offer has the highest total count wins (a tie
+/// goes to the lower layer). With no counts at all the offer is the lowest expert ids.
+#[must_use]
+pub fn plan_grow(
+    counts: &[u64],
+    n_expert: usize,
+    layers: &[GrowLayer],
+    max_bytes: u64,
+) -> Option<(usize, Vec<usize>)> {
+    let mut best: Option<(u128, usize, Vec<usize>)> = None;
+    for l in layers {
+        if l.slot_bytes == 0 {
+            continue;
+        }
+        let afford = usize::try_from(max_bytes / l.slot_bytes).unwrap_or(usize::MAX);
+        let take = l.per_segment.min(l.non_resident.len()).min(afford);
+        if take == 0 {
+            continue;
+        }
+        let count = |e: usize| counts.get(l.layer * n_expert + e).copied().unwrap_or(0);
+        let mut cand = l.non_resident.clone();
+        cand.sort_by(|&a, &b| count(b).cmp(&count(a)).then(a.cmp(&b)));
+        cand.truncate(take);
+        let gain: u128 = cand.iter().map(|&e| u128::from(count(e))).sum();
+        if best.as_ref().is_none_or(|(g, ..)| gain > *g) {
+            best = Some((gain, l.layer, cand));
+        }
+    }
+    best.map(|(_, layer, experts)| (layer, experts))
+}
+
+/// The result of a shrink or a grow (ADR 0021 stage 5).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResizeReport {
+    /// Device bytes released (the segments' allocations, over the three matrices).
+    pub freed_bytes: u64,
+    /// Device bytes allocated.
+    pub added_bytes: u64,
+    /// The experts that left video memory, `(layer, expert)`.
+    pub demoted: Vec<(usize, usize)>,
+    /// The experts that entered it.
+    pub promoted: Vec<(usize, usize)>,
+    /// Device segments freed (counted per layer, not per matrix).
+    pub segments_freed: usize,
+    /// Device segments added (counted per layer, not per matrix).
+    pub segments_added: usize,
+    /// The device bytes the experts hold after the resize (the segments' allocations, over the three matrices).
+    pub resident_bytes: u64,
+    /// Stored bytes of the non-resident experts after the resize.
+    pub offloaded: u64,
+    /// Why a grow stopped before it used all of `max_bytes`, when it did (a segment did not allocate).
+    pub stopped: Option<String>,
+}
+
+/// The matrices of a resize indexed by global layer (`None` off the device).
+type LayerMats<'a> = Vec<Option<[&'a mut Mat; 3]>>;
+
+/// The matrices of a resize, by global layer, with the checks every resize shares: no request is open, the model is placed
+/// per expert, the counts fit (empty counts are all zero).
+fn resize_setup<'a>(
+    hip: &Hip,
+    placed: Option<&Account>,
+    counts: &[u64],
+    mats: Vec<(usize, [&'a mut Mat; 3])>,
+    what: &str,
+) -> Result<(usize, Vec<u64>, LayerMats<'a>), HipError> {
+    if hip.in_request() {
+        return Err(HipError::RequestOpen(format!(
+            "an expert {what} runs between requests (ADR 0021 D7, D10)"
+        )));
+    }
+    let Some(placed) = placed else {
+        return Err(HipError::Invalid(format!(
+            "the model is not placed per expert (device.expert_profile): there is nothing to {what}"
+        )));
+    };
+    let n = placed.n_expert();
+    let pairs = placed.resident_mask().len();
+    if n == 0 || (!counts.is_empty() && counts.len() != pairs) {
+        return Err(HipError::Invalid(format!(
+            "{} route counts for {pairs} (layer, expert) pairs",
+            counts.len()
+        )));
+    }
+    let counts = if counts.is_empty() {
+        vec![0; pairs]
+    } else {
+        counts.to_vec()
+    };
+    let mut by_layer: Vec<Option<[&mut Mat; 3]>> = (0..pairs / n).map(|_| None).collect();
+    for (layer, ms) in mats {
+        if let Some(slot) = by_layer.get_mut(layer) {
+            *slot = Some(ms);
+        }
+    }
+    Ok((n, counts, by_layer))
+}
+
+/// The device bytes held by the segments of every placed matrix (padded allocations).
+fn resident_device_bytes(by_layer: &[Option<[&mut Mat; 3]>]) -> u64 {
+    by_layer
+        .iter()
+        .flatten()
+        .flat_map(|ms| ms.iter())
+        .filter_map(|m| m.segment_residents())
+        .flatten()
+        .map(|(bytes, _)| bytes as u64)
+        .sum()
+}
+
+/// The device table of a matrix as the placement report publishes it after a resize.
+fn mat_resized(layer: usize, matrix: usize, m: &Mat) -> MatResized {
+    let (table, on_host) = m.table_entries().expect("a placed matrix");
+    let segs = m.segment_residents().expect("a placed matrix");
+    MatResized {
+        layer,
+        matrix,
+        table,
+        on_host,
+        segments: m.segment_slots(),
+        segment_bytes: segs.iter().map(|(b, _)| *b).collect(),
+    }
+}
+
+/// Frees the segments of the coldest residents, at least `need` device bytes (ADR 0021 stage 5, D10 shrink), between
+/// requests. The shrink allocates nothing, so it needs no free video memory. The experts of a freed segment are read from
+/// their pinned homes from then on; the output does not change (D8) and the sequence state is untouched (D7).
+///
+/// Order: the counters are settled (D9), every victim is detached (the host maps change), the tables are uploaded, the
+/// stream is synchronised, and only then are the segments freed, so no kernel reads a freed slot. `counts` is layer-major
+/// (`layers * n_expert`, empty for all zero); `need` of 0 frees nothing.
+///
+/// A failed table upload after the first detach leaves the host maps and the device tables out of step. The detached
+/// segments are then leaked on purpose (a table may still point into them) and the model must be reloaded, as after a failed
+/// swap pass.
+///
+/// # Errors
+/// [`HipError::RequestOpen`] while a request is open; [`HipError::Invalid`] for a model not placed per expert, counts of the
+/// wrong length, a layer without matrices or without a per-expert table (checked before any change).
+pub(crate) fn shrink_pass(
+    hip: &Hip,
+    placed: Option<&mut Account>,
+    routes: Option<&RouteCounts>,
+    mats: Vec<(usize, [&mut Mat; 3])>,
+    counts: &[u64],
+    need: u64,
+) -> Result<ResizeReport, HipError> {
+    let (n, counts, mut by_layer) = resize_setup(hip, placed.as_deref(), counts, mats, "shrink")?;
+    let placed = placed.expect("checked by resize_setup");
+    let mut infos = Vec::new();
+    for (layer, ms) in by_layer.iter().enumerate() {
+        let Some(ms) = ms else { continue };
+        let gate = ms[0].segment_residents().ok_or_else(|| {
+            HipError::Invalid(format!("layer {layer} has no per-expert placement"))
+        })?;
+        let others: Vec<_> = ms[1..]
+            .iter()
+            .map(|m| m.segment_residents())
+            .collect::<Option<_>>()
+            .ok_or_else(|| {
+                HipError::Invalid(format!("layer {layer} has a matrix without a placement"))
+            })?;
+        for (i, (_, experts)) in gate.iter().enumerate() {
+            let mut bytes = gate[i].0 as u64;
+            for o in &others {
+                match o.get(i) {
+                    Some((b, e)) if e == experts => bytes += *b as u64,
+                    _ => {
+                        return Err(HipError::Invalid(format!(
+                            "layer {layer}: the three matrices disagree on segment {i}"
+                        )));
+                    }
+                }
+            }
+            infos.push(SegInfo {
+                layer,
+                index: i,
+                bytes,
+                experts: experts.clone(),
+            });
+        }
+    }
+    let victims = plan_shrink(&counts, n, &infos, need);
+    if victims.is_empty() {
+        return Ok(ResizeReport {
+            resident_bytes: resident_device_bytes(&by_layer),
+            offloaded: placed.offloaded_bytes(),
+            ..ResizeReport::default()
+        });
+    }
+    placed.settle(hip, routes)?;
+    let mut report = ResizeReport::default();
+    let mut detached: Vec<Buffer> = Vec::new();
+    let mut touched: Vec<usize> = Vec::new();
+    // within a layer the highest index first, so the indexes still to detach keep their meaning
+    let mut ordered = victims;
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    for (layer, index) in ordered {
+        let ms = by_layer[layer].as_mut().expect("a victim has matrices");
+        for (matrix, m) in ms.iter_mut().enumerate() {
+            let (buf, demoted) = m.detach_segment(index)?;
+            report.freed_bytes += buf.bytes() as u64;
+            detached.push(buf);
+            if matrix == 0 {
+                report
+                    .demoted
+                    .extend(demoted.into_iter().map(|e| (layer, e)));
+                report.segments_freed += 1;
+            }
+        }
+        if !touched.contains(&layer) {
+            touched.push(layer);
+        }
+    }
+    let published = touched.iter().try_for_each(|&layer| {
+        by_layer[layer]
+            .as_ref()
+            .expect("touched")
+            .iter()
+            .try_for_each(|m| m.upload_table(hip))
+    });
+    if let Err(e) = published.and_then(|()| hip.sync()) {
+        std::mem::forget(detached);
+        return Err(e);
+    }
+    drop(detached);
+    for &(layer, e) in &report.demoted {
+        placed.set_resident(layer, e, false);
+    }
+    report.offloaded = placed.offloaded_bytes();
+    report.resident_bytes = resident_device_bytes(&by_layer);
+    let tables = touched
+        .iter()
+        .flat_map(|&layer| {
+            let ms = by_layer[layer].as_ref().expect("touched");
+            (0..3).map(move |k| mat_resized(layer, k, &*ms[k]))
+        })
+        .collect();
+    hip.expert_placement_resized(&report.demoted, &[], report.offloaded, tables);
+    Ok(report)
+}
+
+/// Adds segments of the hottest non-resident experts, using at most `max_bytes` of video memory (ADR 0021 stage 5, D10
+/// grow), between requests. Each segment is allocated, filled from the pinned homes and published before its experts are
+/// used; one that does not allocate stops the grow. The output does not change (D8).
+///
+/// The first segment failing is an error and the placement is as it was (S08-R015); a later failure stops the grow and is
+/// recorded in [`ResizeReport::stopped`], keeping the segments already added. `counts` is layer-major (empty for all
+/// zero, which offers the lowest expert ids).
+///
+/// # Errors
+/// [`HipError::RequestOpen`] while a request is open; [`HipError::Invalid`] for a model not placed per expert, counts of
+/// the wrong length, or a layer without a per-expert table (checked before any change); [`HipError::Hip`] when the first
+/// segment does not allocate or copy.
+pub(crate) fn grow_pass(
+    hip: &Hip,
+    placed: Option<&mut Account>,
+    routes: Option<&RouteCounts>,
+    mats: Vec<(usize, [&mut Mat; 3])>,
+    counts: &[u64],
+    max_bytes: u64,
+) -> Result<ResizeReport, HipError> {
+    let (n, counts, mut by_layer) = resize_setup(hip, placed.as_deref(), counts, mats, "grow")?;
+    let placed = placed.expect("checked by resize_setup");
+    for (layer, ms) in by_layer.iter().enumerate() {
+        if let Some(ms) = ms {
+            for m in ms.iter() {
+                if m.segment_residents().is_none() {
+                    return Err(HipError::Invalid(format!(
+                        "layer {layer} has a matrix without a per-expert placement"
+                    )));
+                }
+            }
+        }
+    }
+    placed.settle(hip, routes)?;
+    let seg_bytes = hip.expert_segment_bytes();
+    let mut report = ResizeReport::default();
+    let mut touched: Vec<usize> = Vec::new();
+    let mut left = max_bytes;
+    loop {
+        let layers: Vec<GrowLayer> = by_layer
+            .iter()
+            .enumerate()
+            .filter_map(|(layer, ms)| {
+                let ms = ms.as_ref()?;
+                let slot_bytes: u64 = ms.iter().map(|m| m.slot_stride() as u64).sum();
+                let (_, on_host) = ms[0].table_entries()?;
+                Some(GrowLayer {
+                    layer,
+                    slot_bytes,
+                    per_segment: slots_per_segment(seg_bytes, slot_bytes),
+                    non_resident: (0..n).filter(|&e| on_host[e]).collect(),
+                })
+            })
+            .collect();
+        let Some((layer, experts)) = plan_grow(&counts, n, &layers, left) else {
+            break;
+        };
+        let ms = by_layer[layer]
+            .as_mut()
+            .expect("planned on a layer with matrices");
+        let prepared: Result<Vec<Buffer>, HipError> = ms
+            .iter()
+            .map(|m| m.prepare_segment(hip, &experts))
+            .collect();
+        let prepared = match prepared {
+            Ok(p) => p,
+            Err(e) if report.segments_added == 0 => return Err(e),
+            Err(e) => {
+                report.stopped = Some(e.to_string());
+                break;
+            }
+        };
+        let bytes: u64 = prepared.iter().map(|b| b.bytes() as u64).sum();
+        for (m, seg) in ms.iter_mut().zip(prepared) {
+            m.publish_segment(seg, &experts);
+        }
+        // the copies and the table uploads are stream-ordered; the sync makes the experts usable before the next request
+        let uploaded = ms
+            .iter()
+            .try_for_each(|m| m.upload_table(hip))
+            .and_then(|()| hip.sync());
+        uploaded?;
+        for &e in &experts {
+            placed.set_resident(layer, e, true);
+            report.promoted.push((layer, e));
+        }
+        report.added_bytes += bytes;
+        report.segments_added += 1;
+        left = left.saturating_sub(bytes);
+        if !touched.contains(&layer) {
+            touched.push(layer);
+        }
+    }
+    report.offloaded = placed.offloaded_bytes();
+    report.resident_bytes = resident_device_bytes(&by_layer);
+    if !touched.is_empty() {
+        let tables = touched
+            .iter()
+            .flat_map(|&layer| {
+                let ms = by_layer[layer].as_ref().expect("touched");
+                (0..3).map(move |k| mat_resized(layer, k, &*ms[k]))
+            })
+            .collect();
+        hip.expert_placement_resized(&[], &report.promoted, report.offloaded, tables);
+    }
+    Ok(report)
+}
+
+/// One matrix's table and segments after a resize, for the placement report.
+pub(crate) struct MatResized {
+    pub(crate) layer: usize,
+    pub(crate) matrix: usize,
+    pub(crate) table: Vec<usize>,
+    pub(crate) on_host: Vec<bool>,
+    pub(crate) segments: Vec<usize>,
+    pub(crate) segment_bytes: Vec<usize>,
 }
 
 #[cfg(test)]
@@ -939,5 +1387,101 @@ mod tests {
         assert_eq!(mem_available_of("MemAvailable: lots kB\n"), None);
         assert_eq!(mem_available_of("MemAvailableX: 9 kB\n"), None);
         assert_eq!(mem_available_of(""), None);
+    }
+
+    fn seg(layer: usize, index: usize, bytes: u64, experts: &[usize]) -> SegInfo {
+        SegInfo {
+            layer,
+            index,
+            bytes,
+            experts: experts.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_shrink_frees_the_coldest_segments_first_until_enough_bytes_are_freed() {
+        // 2 layers x 4 experts; counts layer-major
+        let counts = [9, 9, 0, 0, 1, 1, 5, 5];
+        let segs = [
+            seg(0, 0, 100, &[0, 1]), // 18 over 2 = 9 per expert
+            seg(1, 0, 100, &[0, 1]), // 2 over 2 = 1 per expert
+            seg(1, 1, 100, &[2, 3]), // 10 over 2 = 5 per expert
+        ];
+        assert_eq!(plan_shrink(&counts, 4, &segs, 1), vec![(1, 0)]);
+        assert_eq!(plan_shrink(&counts, 4, &segs, 100), vec![(1, 0)]);
+        assert_eq!(
+            plan_shrink(&counts, 4, &segs, 101),
+            vec![(1, 0), (1, 1)],
+            "more bytes than one segment holds takes the next coldest"
+        );
+        assert_eq!(
+            plan_shrink(&counts, 4, &segs, 10_000),
+            vec![(1, 0), (1, 1), (0, 0)],
+            "all of them when the segments hold less than asked"
+        );
+        assert!(plan_shrink(&counts, 4, &segs, 0).is_empty());
+    }
+
+    #[test]
+    fn a_shrink_compares_heat_per_expert_not_the_total() {
+        // segment A: two experts, 10 uses in all (5 each); segment B: one expert, 7 uses. B is hotter per expert
+        let counts = [5, 5, 7, 0];
+        let segs = [seg(0, 0, 10, &[0, 1]), seg(0, 1, 10, &[2])];
+        assert_eq!(plan_shrink(&counts, 4, &segs, 1), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn a_shrink_breaks_ties_toward_the_later_layer_and_segment_and_frees_an_empty_segment_first() {
+        let counts = [0u64; 8];
+        let segs = [
+            seg(0, 0, 10, &[0]),
+            seg(1, 0, 10, &[0]),
+            seg(1, 1, 10, &[1]),
+        ];
+        assert_eq!(plan_shrink(&counts, 4, &segs, 1), vec![(1, 1)]);
+        let segs = [seg(0, 0, 10, &[0]), seg(1, 0, 10, &[])];
+        let counts = [1, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(plan_shrink(&counts, 4, &segs, 1), vec![(1, 0)]);
+    }
+
+    fn room(
+        layer: usize,
+        slot_bytes: u64,
+        per_segment: usize,
+        non_resident: &[usize],
+    ) -> GrowLayer {
+        GrowLayer {
+            layer,
+            slot_bytes,
+            per_segment,
+            non_resident: non_resident.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_grow_offers_the_hottest_non_resident_experts_of_the_layer_with_the_most_uses() {
+        // layer 0: experts 2, 3 are out with 4 and 1 uses; layer 1: experts 0, 1 are out with 6 and 6
+        let counts = [9, 9, 4, 1, 6, 6, 9, 9];
+        let layers = [room(0, 10, 2, &[2, 3]), room(1, 10, 2, &[0, 1])];
+        assert_eq!(plan_grow(&counts, 4, &layers, 1000), Some((1, vec![0, 1])));
+        // a one-slot segment offers only the hottest
+        let layers = [room(0, 10, 1, &[2, 3]), room(1, 10, 1, &[0, 1])];
+        assert_eq!(plan_grow(&counts, 4, &layers, 1000), Some((1, vec![0])));
+    }
+
+    #[test]
+    fn a_grow_is_bounded_by_the_bytes_it_may_use_and_by_what_is_left_to_place() {
+        let counts = [3, 2, 1, 0];
+        let layers = [room(0, 10, 4, &[0, 1, 2, 3])];
+        assert_eq!(plan_grow(&counts, 4, &layers, 25), Some((0, vec![0, 1])));
+        assert_eq!(plan_grow(&counts, 4, &layers, 9), None, "not one slot fits");
+        assert_eq!(plan_grow(&counts, 4, &[room(0, 10, 4, &[])], 1000), None);
+        assert_eq!(plan_grow(&counts, 4, &[], 1000), None);
+    }
+
+    #[test]
+    fn a_grow_with_no_counts_offers_the_lowest_ids_and_a_tie_goes_to_the_lower_layer() {
+        let layers = [room(0, 10, 2, &[3, 1, 2]), room(1, 10, 2, &[0, 1])];
+        assert_eq!(plan_grow(&[], 4, &layers, 1000), Some((0, vec![1, 2])));
     }
 }

@@ -1,7 +1,7 @@
 # ADR 0021: HIP per-expert placement, device-side expert table, and swaps
 
 Status: **proposed (design draft); stage 1 built (the indirection with the identity placement, test
-switch only; synthetic evidence; see "Stage 1 built" below); stage 2 built (planner-driven per-expert placement from `device.expert_profile`, no swaps; synthetic evidence only; see "Stage 2 built" below). Stage 3 built (the swap pass, engine API only; synthetic evidence only; see "Stage 3 built" below). Stage 4 built (the server's adaptive keys and the pass at request starts; synthetic evidence only; see "Stage 4 built" below). Stage 5 not started.** Refines the seventh addendum of
+switch only; synthetic evidence; see "Stage 1 built" below); stage 2 built (planner-driven per-expert placement from `device.expert_profile`, no swaps; synthetic evidence only; see "Stage 2 built" below). Stage 3 built (the swap pass, engine API only; synthetic evidence only; see "Stage 3 built" below). Stage 4 built (the server's adaptive keys and the pass at request starts; synthetic evidence only; see "Stage 4 built" below). Stage 5 built (in-place `/v1/vram` resize; synthetic tests and one real-file run; see "Stage 5 built" below).** Refines the seventh addendum of
 ADR 0019 (which said, when written, that there is no HIP swap; stage 3 supersedes that) and ports S08-R011/R012/R013/R016 to the HIP backend. Evidence and the site
 inventory are in `ai-docs/research/hip-expert-placement-sites.md` (line references there). Numbers below are estimates
 unless marked measured.
@@ -766,7 +766,7 @@ Not done, and what is uncertain:
   choice; a re-enable after a successful reload is not built.
 - **A reload replans from the initial ranking.** The learned placement is not restored on a reload or a resize; the
   counts are. The next pass moves the placement back, after `device.expert_adapt_every` device tokens.
-- **Stage 5 (in-place resize)** is not started: `POST /v1/vram` still unloads and reloads.
+- **Stage 5 (in-place resize)** was not started at this point; it is built, see "Stage 5 built".
 
 ## Stage 4 real-file run (cold start, 12 GB cap)
 
@@ -812,6 +812,78 @@ spread of the harness (about 1 ms between repeats) and across the three runs' pe
 not a claim that 32 swaps beat the learned profile. One model, one prompt set, one held-out prompt; a pass's duration and the
 quality after a topic change are not measured. Slots cannot move between layers: a cross-layer rebalance needs segments to
 move (stage 5's segment machinery could provide it; not designed).
+
+## Stage 5 built (synthetic tests and one real-file run)
+
+`POST /v1/vram` on a model placed per expert (`device.expert_adapt_every` or `device.expert_profile`) now resizes in place: no unload,
+no reload. The sequence, the prefix cache, the saved sessions, the learned counts and the current placement survive. A model
+that is not placed per expert still unloads and reloads, as before.
+
+**Engine** (`strata-hip`). `expert_place::shrink_pass` and `grow_pass`, with `expert_shrink_pass` / `expert_grow_pass` on the four
+model types. The pure rules are `plan_shrink` (the coldest segment first: lowest route count per resident expert, an empty segment
+first, ties to the later layer and segment; whole segments until at least the asked bytes are freed) and `plan_grow` (the layer
+whose hottest non-resident experts have the highest total count offers up to one segment, within the bytes allowed; no counts
+means the lowest ids). A placed matrix now records its device segments (`ExpertTable.segs`).
+- *Shrink (D10):* settle the counters (D9), point every expert of the victim segments at its pinned home (host map), upload the tables,
+  synchronise the stream, and only then free the segments. Nothing is allocated. If the table upload or the sync fails after the
+  first detach, the detached segments are leaked on purpose (a device table may still point into them) and the model must be
+  reloaded; the server unloads it.
+- *Grow (D10):* one segment at a time: allocate the three matrices' segments, fill them from the homes, publish the table entries,
+  upload and synchronise. The first segment failing to allocate or copy is an error with the placement untouched (S08-R015); a
+  later failure stops the grow and is returned in `ResizeReport::stopped` with the segments already added kept.
+- Both refuse while a request is open (`HipError::RequestOpen`) and on a model not placed per expert (`HipError::Invalid`).
+
+**Server** (`HipEngine::resize_in_place`). The reserve is the free memory the caller wants left: a card with less free than the
+reserve shrinks by the difference (a shrink needs no new video memory), a card with more free grows by up to the difference. The
+decisions the plan left open: a resize *waits* for a running request (it takes the sequence lock the request holds) and runs
+before the next, like the adaptive pass, instead of refusing; the placement after a resize is not re-planned (it is the old set
+minus the victims, or plus the new segments; later adaptive passes move it toward the counts); the engine's expert budget is set
+to the device bytes the experts hold afterwards, so a later reload keeps the size (it re-places from the initial ranking, as
+every reload does); a failed shrink or a failed later step unloads the model, a grow whose first segment does not allocate
+leaves it loaded and unchanged. The answer carries `in_place`, `freed_mib`, `added_mib`, `segments_freed`, `segments_added`,
+`stopped` and `vram_free_mib`. After a shrink the call waits (at most 6 s) until the card shows 90% of the freed bytes, because the
+driver returns video memory lazily (below).
+
+**Finding: `hipMemGetInfo` does not see other programs' video memory.** On this card it reported 17.0 of 17.1 GB free while the
+driver's own counter (`mem_info_vram_used`, what `rocm-smi` shows) said 2.7 GB were in use by other processes. The first real run
+therefore *grew* when asked to leave 2 GiB more free: the engine believed it had slack. `strata_hip::Hip` now takes the smaller of
+`hipMemGetInfo` and the total minus `mem_info_vram_used` of the DRM device with the same total size (`card_free`; the first match
+when two identical cards are present; `hipMemGetInfo` alone without amdgpu sysfs). Every size decision uses it: the layer split's
+free memory at load, the reload route of `/v1/vram` and the in-place route. This is also the likely cause of the unexplained gap
+between the stage 2 in-test readings and `rocm-smi` (9.2 against 12.1 GB). The reload route's behaviour changes with it
+(it now leaves other programs the reserve it was asked to), which is a fix, not measured separately.
+
+**Tests.** `crates/strata-hip/tests/expert_resize_hip.rs` (7 tests, written by a Haiku agent and checked here: all five
+architectures on plain and K-quant fixtures, two-slot segments): a shrink frees exactly the segment `plan_shrink` picks for the
+request's own counts (`segments_freed`, `freed_bytes`, `demoted`, residents minus the demoted, every table read back from the
+device equals the host map and every entry's bytes equal the file's, `live_device_buffers` drops by three and never rises, the next
+request's logits are bit-equal to a run without the resize); a grow adds the segments `plan_grow` simulates (buffers rise by
+three per segment, the promoted experts' bytes equal the file's, logits bit-equal); shrink then grow; a resize with a request open
+is refused and changes nothing; a grow whose first segment fails (`fail_segment_alloc_after`) changes nothing; a model not placed per
+expert refuses; a shrink of `u64::MAX` demotes everything and the model still runs. `expert_place.rs` unit tests (7) for the two
+rules. `hip_expert_tier.rs::a_placed_model_is_resized_in_place_and_keeps_its_prefix_cache`: through `resize_expert_cache`, a
+shrink and a grow keep the text and the prefix cache (`cached_tokens > 0`, which an unload would drop).
+**Mutants** (applied, caught, restored with `cmp`): the grow copying nothing (2 device tests fail); the detach not pointing the
+experts at their homes (3 fail); the shrink choosing the hottest segment first (the 3 shrink unit tests fail; the device tests do
+not, because they take their expectation from `plan_shrink` itself). Not done: the ADR's "shrink as rebuild" and "free before sync"
+mutants and a poisoned-segment test (the device tests count live buffers net, before and after, so a shrink that allocated and freed
+in between would pass; the sync-before-free order is by construction, not tested).
+
+**Real file** (`hip_adaptive_real.rs::an_in_place_resize_on_the_real_qwen3_file`, Qwen3-30B-A3B Q4_K_M, 7168 MiB of experts,
+placement warmed by the learning prompts, peak card use 11.73 GB under the cap, `strata.service` unloaded):
+
+| step | time | card-wide memory | what moved | next request |
+| --- | --- | --- | --- | --- |
+| before | | 11.722 GB | | 44.3 ms/token, hit 55.1% |
+| shrink: leave 2 GiB more free (reserve 7172 MiB) | 0.107 s (3.5 ms of it the shrink, the rest the wait for the driver) | 9.492 GB (-2127 MiB), free 7251 MiB | 14 segments, 2097 MiB, expert cache 7196 -> 5069 MiB | 49.7 ms/token, hit 38.0%, tokens equal, prefix cache served 47 tokens |
+| grow back (reserve 5124 MiB) | 0.092 s | 11.728 GB (+5 MiB against before) | 6 segments, 2126 MiB | 45.0 ms/token, hit 50.5%, tokens equal, cache served 47 tokens |
+
+For scale, a fresh load of the same file takes 2.1 s (the reload route pays that and drops the sequence and the prefix cache).
+Before the `card_free` fix the same run grew instead of shrinking (card 11.72 -> 12.09 GB) and its grow overshot the cap (14.2 GB):
+the fix is what made the resize honour the reserve. Right after the shrink the driver showed only 559 of the 2097 MiB as free; 3 s later all
+of it (hence the wait). One model, one prompt, one run: the ms/token figures are single runs (the held-out run varies by about 1 ms).
+The grow brought back fewer hits than before (50.5% against 55.1%) because the new segments hold the hottest *non-resident*
+experts by the cumulative counts, not the same experts that were freed; the placement is not restored, as decided above.
 
 ## Cost (not measured)
 

@@ -101,16 +101,16 @@ fn where_decode_time_goes_on_a_layer_split_at_long_context() {
             .expect("prefill");
         let prefill_s = t.elapsed().as_secs_f64();
         let mut perf = None;
-        if n + 1 == lengths.len() {
-            if let Some(out) = &perf_out {
-                perf = std::process::Command::new("perf")
-                    .args(["record", "-F", "199", "-g", "-o", out, "-p"])
-                    .arg(std::process::id().to_string())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .ok();
-                std::thread::sleep(std::time::Duration::from_secs(2));
-            }
+        if n + 1 == lengths.len()
+            && let Some(out) = &perf_out
+        {
+            perf = std::process::Command::new("perf")
+                .args(["record", "-F", "199", "-g", "-o", out, "-p"])
+                .arg(std::process::id().to_string())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok();
+            std::thread::sleep(std::time::Duration::from_secs(2));
         }
         let t = Instant::now();
         let mut got = 0usize;

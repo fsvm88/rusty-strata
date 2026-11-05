@@ -308,6 +308,65 @@ fn a_periodic_save_that_is_not_due_waits_for_the_unload() {
     assert!(prof.exists(), "the unload save writes it");
 }
 
+// covers S08-R016
+/// ADR 0021 stage 5 through `POST /v1/vram`: a model placed per expert is resized in place. A reserve above the free memory
+/// shrinks (every expert ends up read from its home), a reserve of zero grows back; the text never changes, the loaded
+/// model survives (the prefix cache still serves the prompt after each resize, which an unload and reload would drop), the
+/// counts carry, and the answer says what moved.
+#[test]
+fn a_placed_model_is_resized_in_place_and_keeps_its_prefix_cache() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), 101);
+    let resident = HipEngine::open(&path, "hip", 64).expect("resident");
+    let engine =
+        adaptive(&path, 7 << 19, 1_000_000, None, None).expect("open with the adaptive tier");
+    let req = request(vec![5, 17, 3, 90, 41, 41, 8], 6);
+    let want = gen_stats(&resident, &req).0;
+    let (got, _) = gen_stats(&engine, &req);
+    assert_eq!(got, want);
+    let before = resident_mask(&engine, 2, 8);
+    assert!(
+        before.iter().any(|&r| r) && before.iter().any(|&r| !r),
+        "premise: a partial placement"
+    );
+    let counts = total(&engine.expert_counts());
+    // shrink: a reserve far above what is free
+    let shrunk = engine
+        .resize_expert_cache(1 << 30)
+        .expect("shrink in place");
+    assert_eq!(shrunk["in_place"], true);
+    assert!(shrunk["segments_freed"].as_u64().unwrap() > 0, "{shrunk}");
+    assert!(shrunk["freed_mib"].as_u64().is_some());
+    assert!(
+        resident_mask(&engine, 2, 8).iter().all(|&r| !r),
+        "everything demoted: the reserve exceeds the card"
+    );
+    assert!(engine.is_loaded(), "the model stays loaded");
+    let (again, s2) = gen_stats(&engine, &req);
+    assert_eq!(again, want, "the text does not change after the shrink");
+    assert!(
+        s2.cached_tokens > 0,
+        "the prefix cache survived: {}",
+        s2.cached_tokens
+    );
+    // grow back: nothing to keep free
+    let grown = engine.resize_expert_cache(0).expect("grow in place");
+    assert_eq!(grown["in_place"], true);
+    assert!(grown["segments_added"].as_u64().unwrap() > 0, "{grown}");
+    assert!(
+        resident_mask(&engine, 2, 8).iter().any(|&r| r),
+        "the grow placed experts again"
+    );
+    let (last, s3) = gen_stats(&engine, &req);
+    assert_eq!(last, want, "the text does not change after the grow");
+    assert!(s3.cached_tokens > 0, "the prefix cache survived the grow");
+    assert!(total(&engine.expert_counts()) >= counts, "the counts carry");
+}
+
 // covers S08-R013
 #[test]
 fn a_resize_keeps_the_counts_and_the_text() {
