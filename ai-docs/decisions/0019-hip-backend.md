@@ -801,3 +801,24 @@ arithmetic in the same order.
 (about 6%), but the host load average was 7-12 during the run and the run-to-run noise is about 4%, so the gain is real only in direction.
 The profile suggests more than 6% was available from the gather, so the remaining cost is probably the memory traffic of `fill` (dequantise
 the whole cache every token) rather than the gather. Not measured: a profile after the change.
+
+## Addendum (twelfth pass): a device-side kernel trace of one decode token
+
+**Setup (one run, no repeats).** `rocprofv3 --kernel-trace --memory-copy-trace` around `where_decode_time_goes_on_a_layer_split_at_long_context`,
+Qwen3-30B-A3B Q4_K_M, 6144 MiB cap, 15 device layers, 256-token prompt, 16 decode tokens. Test totals: device 12.5, CPU layers 74.1, head 5.5,
+total 98.3 ms/token. Per token: kernel time 7.1 ms, gaps between kernels 5.8 ms (about 1416 dispatches, about 4 us each, about 94 per layer).
+
+**Kernel shares (of kernel time).** `k_matvec_q8k_exact` 38.4% (340 calls, 8 us), `k_quantize_q8_0` 13.9% (165 calls), `k_quantize_q8_k` 13.7%
+(421 calls), `k_matvec_q6k_lanes` 7.6%, `k_silu_mul` 5.1%, `k_attention` 5.0% (15 calls, 24 us), router matvec 3.9%, `k_router` 3.1%,
+`k_rms_norm` 2.8%, `k_axpy_weight_dev` 2.7%, the rest under 2% each. The expert matvecs are launch-bound (8 us average).
+
+**Candidates (estimates from the trace, none implemented or measured).**
+1. Quantise the layer input to Q8_K once instead of per matvec (`qwen3moe.rs` `Mat::matvec`/`matvec_rows`): about 270 launches per token.
+2. The 165 `quantize_q8_0` launches per token have no consumer on this file (no `k_matvec_q8_0` in the trace); verify before skipping, since it needs a per-model flag.
+3. One launch per layer for the 8 experts' gate and up matvecs (about 240 launches per token).
+4. Fuse `silu_mul` with the following quantise; fold `fill_zero` into the first axpy.
+5. A HIP graph per device-layer block, against the 5.8 ms of gaps (unverified whether enqueue or the GPU is the limit).
+
+**Why none is scheduled.** The whole device section is 12.9 ms of a 98 ms token at 256 tokens (17 of 212 ms at 2048): even removing all of it
+leaves the CPU tail, which is where the time is. The realistic gain of candidates 1-3 together is a few ms per token (a few percent), for changes
+in the largest HIP file. Do them if the device share grows (a model with more device layers, or a faster CPU tail); the trace is the starting point.
