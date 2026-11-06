@@ -1936,6 +1936,10 @@ struct Chunk4 {
     wts: Buffer,
     scalar: Buffer,
     sgate: Buffer,
+    /// One token's routed experts as rows (`used` rows of the expert width, and of the model width for the outputs).
+    pgate: Buffer,
+    pup: Buffer,
+    pout: Buffer,
     ple_x: Buffer,
     ple_key: Buffer,
     ple_query: Buffer,
@@ -1997,6 +2001,9 @@ impl Chunk4 {
             wts: hip.alloc(s.used * 4 * cap)?,
             scalar: f(1)?,
             sgate: f(1)?,
+            pgate: f32_buffer(hip, s.ff * s.used)?,
+            pup: f32_buffer(hip, s.ff * s.used)?,
+            pout: f32_buffer(hip, s.e * s.used)?,
             ple_x: f(s.e)?,
             ple_key: f(s.hc * s.e)?,
             ple_query: f(s.hc * s.e)?,
@@ -2359,16 +2366,40 @@ impl HipQwen4<'_> {
             if let Some(r) = &self.routes {
                 r.note(hip, il, &c.ids, n, s.used)?;
             }
-            hip.fill_zero(&c.ffn, n * s.e)?;
-            for slot in 0..s.used {
-                let route = Some((&c.ids, slot, s.used));
+            if n == 1 && s.used <= CHUNK_ROWS {
+                // one token: the routed experts as `used` rows of one launch per matrix, instead of one launch per slot and
+                // matrix; `combine_pairs` adds the slots in order from 0.0, as fill-zero and the per-slot axpy do
                 moe.gate
-                    .matvec_rows(hip, route, &c.hc_cur, a8, &c.gate, n)?;
-                moe.up.matvec_rows(hip, route, &c.hc_cur, a8, &c.up, n)?;
-                silu_mul_rows(hip, &c.gate, &c.up, hp.n_ff, n)?;
-                hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_ff)?;
-                moe.down.matvec_rows(hip, route, &c.gate, b8, &c.tmp, n)?;
-                hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.wts, slot, s.used, s.e, n)?;
+                    .matvec_slots(hip, &c.ids, &c.hc_cur, a8, None, &c.pgate, s.used)?;
+                moe.up
+                    .matvec_slots(hip, &c.ids, &c.hc_cur, a8, None, &c.pup, s.used)?;
+                silu_mul_rows(hip, &c.pgate, &c.pup, hp.n_ff, s.used)?;
+                if moe.down.wants_q8_0() {
+                    hip.quantize_q8_0(&c.pgate, &c.q8b_d, &c.q8b_s, s.used * hp.n_ff)?;
+                }
+                // row r of `pgate` is slot r's activation (not a broadcast); the expert of row r is `ids[r]`
+                moe.down.matvec_rows_pre(
+                    hip,
+                    Some((&c.ids, 0, 1)),
+                    &c.pgate,
+                    b8,
+                    None,
+                    &c.pout,
+                    s.used,
+                )?;
+                hip.combine_pairs(&c.ffn, &c.pout, &c.wts, s.used, s.e, n)?;
+            } else {
+                hip.fill_zero(&c.ffn, n * s.e)?;
+                for slot in 0..s.used {
+                    let route = Some((&c.ids, slot, s.used));
+                    moe.gate
+                        .matvec_rows(hip, route, &c.hc_cur, a8, &c.gate, n)?;
+                    moe.up.matvec_rows(hip, route, &c.hc_cur, a8, &c.up, n)?;
+                    silu_mul_rows(hip, &c.gate, &c.up, hp.n_ff, n)?;
+                    hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_ff)?;
+                    moe.down.matvec_rows(hip, route, &c.gate, b8, &c.tmp, n)?;
+                    hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.wts, slot, s.used, s.e, n)?;
+                }
             }
             moe.sh_gate
                 .matvec_rows(hip, None, &c.hc_cur, a8, &c.gate, n)?;

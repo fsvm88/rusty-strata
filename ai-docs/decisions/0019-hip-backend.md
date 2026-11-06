@@ -895,3 +895,21 @@ one token at a time and row-batched chunks of 2, 3 and 16 at six start positions
 change); with the table disabled it fails at position 1. `tests/attention_vs_cpu_hip.rs`: the decode attention equals the CPU engine's `attend_ungated` bit for
 bit (three head shapes, 1 to 200 cells; passes). The three real-file parity tests (`moe_real_hip.rs`, `qwen3moe_real_hip.rs`) now assert logit equality to the CPU
 engine instead of a noise floor, and `STRATA_HIP_SPLIT=n` selects the split.
+
+## Addendum (seventeenth pass): the other three architectures take the fifteenth pass's grouped launches
+
+**Change.** For a single token (`n == 1`, `used <= 16`) the routed experts run as `used` rows of one launch per matrix, then `combine_pairs`, in `moe.rs` (Qwen2-MoE,
+Mixtral), `model35.rs` (Qwen3.6) and `model4.rs` (`qwen4exp`); a chunk of two or more tokens keeps the per-slot path. `moe.rs` also takes the thirteenth pass's
+shared Q8_K quantisation of the layer inputs (attention input, and the FFN input shared by the router, the routed gate and up, and the shared expert) and skips
+`quantize_q8_0` calls no matrix reads. `model35.rs` and `model4.rs` got three buffers each (`pgate`, `pup`, `pout`) in their chunk work; their down matrices use their
+own Q8_K scratch (it holds 16 rows) for the `used` rows, and their attention/GDN halves and shared-expert path are unchanged.
+
+**Evidence.**
+- Real files, Mixtral Q2_K (11 of 32 layers) and Qwen1.5-MoE Q2_K (24 of 24): the hand-run parity tests assert the logits equal the CPU engine's bit for bit (sixteenth pass) and pass.
+- strata-hip and strata-server hip suites pass; `scripts/ci.sh` exit 0.
+- The qwen4exp test `qwen4exp_token_batched_chunks_equal_the_one_token_path` (hyper-connections, delta-net, gated attention, a QSA indexer, PLE) compares chunks of 1, 3, 5 and 11 tokens (the one-token chunks now take the grouped path)
+  with the unchanged one-token `forward_residual` path, bit for bit, and passes. The recurrent Qwen3.6 fixtures pass likewise.
+
+**Not covered.** No real Qwen3.6 or `qwen4exp` file here, so those two are checked on synthetic fixtures only. **No timing was taken** for any of the three: the gain is estimated from the launch count
+(about 40 fewer launches per layer at 8 used experts) and measured only for Qwen3 (fifteenth pass). The Qwen3.6 and `qwen4exp` shared-expert gate still downloads one value per row per layer
+to the host (the CPU's `exp`); that round trip is a separate cost not touched here.
