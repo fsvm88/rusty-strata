@@ -870,5 +870,5 @@ read an expert id per row. A chunk of two or more tokens keeps the old per-slot 
 
 **Evidence.** strata-hip 111 passed, strata-server hip 410 passed (as before). The per-token 'worst relative' lines of the three real-file HIP tests (Qwen1.5-MoE, Mixtral,
 Qwen3-30B) are identical to the previous commit's. Device ms/token at 256 tokens, 15 of 48 layers, three alternating runs each: 8.5, 8.5, 8.4 against 10.3, 10.6, 10.5
-(about 19%); a traced run gave 347 dispatches per token. **Not covered:** the other four architectures' `step_rows` (Qwen2/Mixtral share this file's chunk path only
-where it applies; the Qwen3.6 and `qwen4exp` models have their own and are unchanged), the bucketed branch, no HIP fingerprint test exists for a long context.
+(about 19%); a traced run gave 347 dispatches per token. **Not covered:** only `qwen3moe`'s `step_rows` changed. `moe.rs` (Qwen2/Mixtral, which reuse `Mat` and the chunk
+buffers), `model35.rs` and `model4.rs` each have their own `step_rows` and still run one launch per slot, so the same grouping is open there; the bucketed branch is unchanged; no HIP fingerprint test exists for a long context.
