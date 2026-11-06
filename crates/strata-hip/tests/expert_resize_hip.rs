@@ -498,6 +498,8 @@ struct Resized {
     after: PlacementReport,
     /// `live_device_buffers()` right before and right after the call.
     live: (i64, i64),
+    /// `device_buffers_made()` right before and right after the call: the gross count of allocations.
+    made: (u64, u64),
     /// The Hip-level offloaded bytes right after the call.
     offloaded: u64,
 }
@@ -705,6 +707,7 @@ fn drive(
                     m.hip().fail_segment_alloc_after(1);
                 }
                 let live0 = strata_hip::live_device_buffers();
+                let made0 = strata_hip::device_buffers_made();
                 let scope = if *hold {
                     Some(m.hip().begin_request())
                 } else {
@@ -716,12 +719,14 @@ fn drive(
                 };
                 drop(scope);
                 let live1 = strata_hip::live_device_buffers();
+                let made1 = strata_hip::device_buffers_made();
                 let after = m.hip().expert_placement_report();
                 t.resizes.push(Resized {
                     result,
                     before,
                     after,
                     live: (live0, live1),
+                    made: (made0, made1),
                     offloaded: m.hip().offloaded_expert_bytes(),
                 });
             }
@@ -913,6 +918,12 @@ fn shrink_frees_one_segment(arch: Arch, quant: Quant) {
         "{what}: the report agrees with itself"
     );
 
+    // a shrink allocates nothing at any moment: the gross count of buffers made does not move (the net count alone would not
+    // see an allocation that is freed again inside the call)
+    assert_eq!(
+        r.made.0, r.made.1,
+        "{what}: a shrink allocated a device buffer"
+    );
     // the device allocations: three matrices per segment, freed (never allocated), and never a rise
     assert!(
         r.live.1 <= r.live.0,

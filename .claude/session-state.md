@@ -11,7 +11,7 @@ Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/R
 
 ## Next candidates
 1. Attention is still the growth driver on a CPU tail (0.073 ms per context token after the head-parallel `attend_core`, ADR 0019 tenth pass): `perf` it again (the strided value-column gather per head is the first suspect), or run more layers on the device.
-2. Not measured: the duration of one adaptive swap pass; the quality of the adaptive tier after a topic change; stage 5 on a non-qwen3moe real file; a test that a shrink allocates nothing at any moment and that the sync precedes the free.
+2. Not measured: the duration of one adaptive swap pass; the quality of the adaptive tier after a topic change; stage 5 on the `qwen4exp` Swift pack (its homes do not fit in RAM); a test that the sync precedes the free. Verified: `/v1/vram` over real HTTP, stage 5 on Mixtral/Qwen1.5-MoE/Qwen3.6, head-parallel attention bit-identical on two real files (ADR 0021, ADR 0019).
 3. HIP/device perf items, unscheduled: bucketed tile kernel slow per call, Mixtral/Qwen2 bucketed path, QSA rank O(blocks^2), `qwen4exp` per-token syncs.
 4. Cross-layer slot rebalancing (a swap stays inside its layer; the cold start now gives every layer equal slots, so a layer that needs more cannot get them): not designed.
 5. Decisions that need the user: WGSL vs ADR 0002; `connect --write/--check` formats (omp/pi/Hermes/OpenClaw); deepseek2/3 and gpt-oss; S18 vision; CPU phase split (ADR 0020 policy).

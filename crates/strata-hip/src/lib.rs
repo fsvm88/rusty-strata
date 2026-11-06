@@ -239,6 +239,16 @@ pub struct Hip {
 thread_local! {
     /// Device and pinned buffers owned by this thread and not yet dropped (test support, [`live_device_buffers`]).
     static LIVE_BUFFERS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    /// Owned buffers this thread ever made (test support, [`device_buffers_made`]): the gross count, which a free does not lower.
+    static BUFFERS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of owned device and pinned buffers the calling thread has made so far (test support: a gross allocation count;
+/// [`live_device_buffers`] is the net one, so an allocation that is freed again before the call is invisible to it).
+#[doc(hidden)]
+#[must_use]
+pub fn device_buffers_made() -> u64 {
+    BUFFERS_MADE.with(std::cell::Cell::get)
 }
 
 /// The number of owned device and pinned buffers that are alive on the calling thread (test support: a leak check).
@@ -252,6 +262,9 @@ pub fn live_device_buffers() -> i64 {
 /// Counts one owned buffer on this thread.
 fn count_buffer(delta: i64) {
     LIVE_BUFFERS.with(|c| c.set(c.get() + delta));
+    if delta > 0 {
+        BUFFERS_MADE.with(|c| c.set(c.get() + delta as u64));
+    }
 }
 
 /// How the test switch [`Hip::set_expert_table_layout`] lays out a routed expert tensor (ADR 0021 stage 1). Test only:

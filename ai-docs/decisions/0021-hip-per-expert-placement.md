@@ -865,9 +865,10 @@ rules. `hip_expert_tier.rs::a_placed_model_is_resized_in_place_and_keeps_its_pre
 shrink and a grow keep the text and the prefix cache (`cached_tokens > 0`, which an unload would drop).
 **Mutants** (applied, caught, restored with `cmp`): the grow copying nothing (2 device tests fail); the detach not pointing the
 experts at their homes (3 fail); the shrink choosing the hottest segment first (the 3 shrink unit tests fail; the device tests do
-not, because they take their expectation from `plan_shrink` itself). Not done: the ADR's "shrink as rebuild" and "free before sync"
-mutants and a poisoned-segment test (the device tests count live buffers net, before and after, so a shrink that allocated and freed
-in between would pass; the sync-before-free order is by construction, not tested).
+not, because they take their expectation from `plan_shrink` itself). *Added:* the shrink test also asserts the gross count of buffers made (`strata_hip::device_buffers_made`, a new thread-local
+counter next to `live_device_buffers`) does not move, and the "shrink as rebuild" mutant (a segment allocated and freed inside the
+shrink) is caught by it; the net count alone could not see it. Not done: the "free before sync" mutant and a poisoned-segment test (the
+sync-before-free order is by construction, not tested).
 
 **Real file** (`hip_adaptive_real.rs::an_in_place_resize_on_the_real_qwen3_file`, Qwen3-30B-A3B Q4_K_M, 7168 MiB of experts,
 placement warmed by the learning prompts, peak card use 11.73 GB under the cap, `strata.service` unloaded):
@@ -884,6 +885,31 @@ the fix is what made the resize honour the reserve. Right after the shrink the d
 of it (hence the wait). One model, one prompt, one run: the ms/token figures are single runs (the held-out run varies by about 1 ms).
 The grow brought back fewer hits than before (50.5% against 55.1%) because the new segments hold the hottest *non-resident*
 experts by the cumulative counts, not the same experts that were freed; the placement is not restored, as decided above.
+
+**Verification after the first write-up.**
+- *Over real HTTP* (`strata serve --device hip --set device.expert_cache_mib=7168 --set device.expert_adapt_every=128`, Qwen3-30B Q4_K_M,
+  context 1024, port 8099, `curl`; the chat model thinks, so the text compared is `reasoning_content` of a 24-token greedy request): a shrink
+  asking for 2048 MiB more free freed 2092 MiB in 0.11 s (card free 4764 -> 6892 MiB against a request of 6812); the same request
+  returned the same text with `cached_tokens` 15 (the prefix cache survived); a grow back took 0.10 s (free 4758 against a request of 4764),
+  same text; a shrink sent while a 200-token request was running waited 8.1 s for it (it finished after 9.5 s) and then took 0.10 s; a
+  request afterwards was normal, the status said `loaded: true`, the server log held no error. (An earlier script run compared two empty
+  `content` fields because of the thinking output; the numbers above are from the corrected run.)
+- *Other real files* (the same hand-run test with `STRATA_REAL_RESIZE_FILE`, warmed by the learning prompts, shrink to leave 2 GiB more free
+  then grow back, one run each, tokens equal and the prefix cache serving the prompt in every step):
+
+| file (architecture) | expert budget | shrink | grow back | card at start / peak | for scale, a fresh load |
+| --- | --- | --- | --- | --- | --- |
+| Qwen1.5-MoE-A2.7B Q2_K (`qwen2moe`) | 2048 MiB | 24 segments, 2047 MiB, 0.108 s | 11 segments, 2104 MiB, 0.093 s | 7.08 / 7.14 GB | 0.7 s |
+| Qwen3.6-35B-A3B IQ2_M (`qwen35moe`) | 5120 MiB | 17 segments, 2153 MiB, 0.111 s | 10 segments, 2180 MiB, 0.130 s | 11.28 / 11.29 GB | 1.7 s |
+| Mixtral-8x7B Q2_K (`mixtral`) | 4608 MiB | 15 segments, 2128 MiB, 0.107 s | 5 segments, 2128 MiB, 0.079 s | 10.05 / 10.14 GB | 3.6 s |
+| Qwen3-30B-A3B Q4_K_M (`qwen3moe`, above) | 7168 MiB | 14 segments, 2097 MiB, 0.107 s | 6 segments, 2126 MiB, 0.092 s | 11.72 / 11.73 GB | 2.1 s |
+
+  `qwen4exp` (Swift) was not run: its pinned homes (68 GB) do not fit in host memory, so the placement is refused at load. A shrink
+  leaves fewer hits (Mixtral 31% -> 14%, Qwen3.6 62% -> 35%) and decode slows with it, as expected; the grow restores most of it
+  (Mixtral 28% against 31%; Qwen3.6 59% against 62%).
+- **A mistake on the way, for the record:** the first Mixtral run used a 7168 MiB expert budget and the card was at 12.62 GB before the first
+  resize, over the 12 GB test cap (Mixtral's non-expert weights and KV are larger than Qwen3's). The test only checked the cap after each resize,
+  so the overshoot was noticed after the fact. The test now asserts the cap right after the model loads and the run was repeated at 4608 MiB.
 
 ## Cost (not measured)
 

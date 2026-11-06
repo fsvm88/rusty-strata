@@ -349,8 +349,11 @@ fn the_adaptive_tier_from_a_cold_start_on_the_real_qwen3_file() {
 #[test]
 #[ignore = "real 17 GB file + HIP device; hand-run, GPU tests one at a time"]
 fn an_in_place_resize_on_the_real_qwen3_file() {
-    let Some(path) = std::env::var_os("STRATA_REAL_QWEN3MOE") else {
-        eprintln!("SKIP: STRATA_REAL_QWEN3MOE is not set");
+    // any architecture: STRATA_REAL_RESIZE_FILE, else the Qwen3 file
+    let Some(path) = std::env::var_os("STRATA_REAL_RESIZE_FILE")
+        .or_else(|| std::env::var_os("STRATA_REAL_QWEN3MOE"))
+    else {
+        eprintln!("SKIP: STRATA_REAL_RESIZE_FILE / STRATA_REAL_QWEN3MOE is not set");
         return;
     };
     let path = PathBuf::from(path);
@@ -378,6 +381,10 @@ fn an_in_place_resize_on_the_real_qwen3_file() {
     }
     let base = run(&eng, held.clone(), DECODE);
     let used0 = card_used();
+    assert!(
+        used0 < cap,
+        "the card is at {used0} bytes before the resize: lower STRATA_REAL_EXPERT_MIB"
+    );
     eprintln!(
         "before: card {:.3} GB, decode {:.1} ms/token, hit {:.1}%",
         used0 as f64 / 1e9,
