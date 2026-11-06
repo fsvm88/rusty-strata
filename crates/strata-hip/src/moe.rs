@@ -16,7 +16,7 @@ use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::dense_seq::Kv;
 use crate::expert_place;
-use crate::qwen3moe::{ChunkDims, ChunkWork, Mat, f32_vec, model_error, silu_mul_rows};
+use crate::qwen3moe::{CHUNK_ROWS, ChunkDims, ChunkWork, Mat, f32_vec, model_error, silu_mul_rows};
 use crate::{
     Buffer, ExpertCount, ExpertStats, Hip, HipError, RouteCounts, f32_buffer, f32_buffer_of,
 };
@@ -1197,11 +1197,27 @@ impl HipMoe<'_> {
         let stride = pos0 + n;
         for (il, layer) in self.layers.iter().enumerate() {
             hip.rms_norm_rows(x, &layer.attn_norm, s.e, hp.eps, &c.cur, n)?;
-            hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            // each quantisation of the layer input is made once, and only when a matrix reads it
+            let qkv = [&layer.q, &layer.k, &layer.v];
+            if qkv.iter().any(|m| m.wants_q8_0()) {
+                hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            }
+            let pre = if qkv.iter().any(|m| m.wants_q8_k()) {
+                hip.quantize_q8_k(&c.cur, &c.tq_d, &c.tq_qs, n * s.e)?;
+                Some((&c.tq_d, &c.tq_qs))
+            } else {
+                None
+            };
             let q8a = Some((&c.q8a_d, &c.q8a_s));
-            layer.q.matvec_rows(hip, None, &c.cur, q8a, &c.qraw, n)?;
-            layer.k.matvec_rows(hip, None, &c.cur, q8a, &c.kraw, n)?;
-            layer.v.matvec_rows(hip, None, &c.cur, q8a, &c.vraw, n)?;
+            layer
+                .q
+                .matvec_rows_pre(hip, None, &c.cur, q8a, pre, &c.qraw, n)?;
+            layer
+                .k
+                .matvec_rows_pre(hip, None, &c.cur, q8a, pre, &c.kraw, n)?;
+            layer
+                .v
+                .matvec_rows_pre(hip, None, &c.cur, q8a, pre, &c.vraw, n)?;
             if let Some(bq) = &layer.bq {
                 hip.add_bias_rows(&c.qraw, bq, s.qdim, n)?;
             }
@@ -1279,17 +1295,32 @@ impl HipMoe<'_> {
                     n,
                 )?;
             }
-            hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * s.qdim)?;
+            if layer.o.wants_q8_0() {
+                hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * s.qdim)?;
+            }
             layer
                 .o
                 .matvec_rows(hip, None, &c.att, Some((&c.q8b_d, &c.q8b_s)), mixed, n)?;
             hip.add_inplace(mixed, x, n * s.e)?;
             hip.rms_norm_rows(mixed, &layer.ffn_norm, s.e, hp.eps, &c.cur, n)?;
-            hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            // the router, every slot's gate and up and the shared expert read the same input
+            let mut ffn_in = vec![&layer.router, &layer.gate, &layer.up];
+            if let Some(sh) = &layer.shared {
+                ffn_in.extend([&sh.gate, &sh.up, &sh.gate_inp]);
+            }
+            if ffn_in.iter().any(|m| m.wants_q8_0()) {
+                hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            }
+            let pre = if ffn_in.iter().any(|m| m.wants_q8_k()) {
+                hip.quantize_q8_k(&c.cur, &c.tq_d, &c.tq_qs, n * s.e)?;
+                Some((&c.tq_d, &c.tq_qs))
+            } else {
+                None
+            };
             let q8a = Some((&c.q8a_d, &c.q8a_s));
             layer
                 .router
-                .matvec_rows(hip, None, &c.cur, q8a, &c.logits, n)?;
+                .matvec_rows_pre(hip, None, &c.cur, q8a, pre, &c.logits, n)?;
             hip.router_rows(
                 &c.logits,
                 s.experts,
@@ -1303,32 +1334,72 @@ impl HipMoe<'_> {
             if let Some(r) = &self.routes {
                 r.note(hip, il, &c.ids, n, s.used)?;
             }
-            hip.fill_zero(&c.ffn, n * s.e)?;
-            for slot in 0..s.used {
-                let route = Some((&c.ids, slot, s.used));
+            if n == 1 && s.used <= CHUNK_ROWS {
+                // one token: the routed experts as `used` rows of one launch per matrix, instead of one launch per slot and
+                // matrix; `combine_pairs` adds the slots in order from 0.0, as fill-zero and the per-slot axpy do
                 layer
                     .gate
-                    .matvec_rows(hip, route, &c.cur, q8a, &c.gate, n)?;
-                layer.up.matvec_rows(hip, route, &c.cur, q8a, &c.up, n)?;
-                silu_mul_rows(hip, &c.gate, &c.up, hp.n_ff, n)?;
-                hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_ff)?;
-                layer.down.matvec_rows(
+                    .matvec_slots(hip, &c.ids, &c.cur, q8a, pre, &c.pgate, s.used)?;
+                layer
+                    .up
+                    .matvec_slots(hip, &c.ids, &c.cur, q8a, pre, &c.pup, s.used)?;
+                silu_mul_rows(hip, &c.pgate, &c.pup, hp.n_ff, s.used)?;
+                if layer.down.wants_q8_0() {
+                    hip.quantize_q8_0(&c.pgate, &c.q8b_d, &c.q8b_s, s.used * hp.n_ff)?;
+                }
+                let down_pre = if layer.down.wants_q8_k() {
+                    hip.quantize_q8_k(&c.pgate, &c.pq_d, &c.pq_qs, s.used * hp.n_ff)?;
+                    Some((&c.pq_d, &c.pq_qs))
+                } else {
+                    None
+                };
+                // row r of `pgate` is slot r's activation (not a broadcast); the expert of row r is `ids[r]`
+                layer.down.matvec_rows_pre(
                     hip,
-                    route,
-                    &c.gate,
+                    Some((&c.ids, 0, 1)),
+                    &c.pgate,
                     Some((&c.q8b_d, &c.q8b_s)),
-                    &c.tmp,
-                    n,
+                    down_pre,
+                    &c.pout,
+                    s.used,
                 )?;
-                hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.wts, slot, s.used, s.e, n)?;
+                hip.combine_pairs(&c.ffn, &c.pout, &c.wts, s.used, s.e, n)?;
+            } else {
+                hip.fill_zero(&c.ffn, n * s.e)?;
+                for slot in 0..s.used {
+                    let route = Some((&c.ids, slot, s.used));
+                    layer
+                        .gate
+                        .matvec_rows_pre(hip, route, &c.cur, q8a, pre, &c.gate, n)?;
+                    layer
+                        .up
+                        .matvec_rows_pre(hip, route, &c.cur, q8a, pre, &c.up, n)?;
+                    silu_mul_rows(hip, &c.gate, &c.up, hp.n_ff, n)?;
+                    if layer.down.wants_q8_0() {
+                        hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_ff)?;
+                    }
+                    layer.down.matvec_rows(
+                        hip,
+                        route,
+                        &c.gate,
+                        Some((&c.q8b_d, &c.q8b_s)),
+                        &c.tmp,
+                        n,
+                    )?;
+                    hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.wts, slot, s.used, s.e, n)?;
+                }
             }
             if let Some(shared) = &layer.shared {
                 shared
                     .gate
-                    .matvec_rows(hip, None, &c.cur, q8a, &c.gate, n)?;
-                shared.up.matvec_rows(hip, None, &c.cur, q8a, &c.up, n)?;
+                    .matvec_rows_pre(hip, None, &c.cur, q8a, pre, &c.gate, n)?;
+                shared
+                    .up
+                    .matvec_rows_pre(hip, None, &c.cur, q8a, pre, &c.up, n)?;
                 silu_mul_rows(hip, &c.gate, &c.up, hp.n_ff_shared, n)?;
-                hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_ff_shared)?;
+                if shared.down.wants_q8_0() {
+                    hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_ff_shared)?;
+                }
                 shared.down.matvec_rows(
                     hip,
                     None,
@@ -1339,7 +1410,7 @@ impl HipMoe<'_> {
                 )?;
                 shared
                     .gate_inp
-                    .matvec_rows(hip, None, &c.cur, q8a, &c.scalar, n)?;
+                    .matvec_rows_pre(hip, None, &c.cur, q8a, pre, &c.scalar, n)?;
                 hip.axpy_silu_gate(&c.ffn, &c.tmp, &c.scalar, s.e, n)?;
             }
             hip.add_inplace(mixed, &c.ffn, n * s.e)?;
