@@ -434,3 +434,103 @@ fn an_in_place_resize_on_the_real_qwen3_file() {
     drop(again);
     eprintln!("peak card-wide use: {:.3} GB", sampler.peak() as f64 / 1e9);
 }
+
+/// Topic B: prompts far from the English prose, code, chat and data of `LEARN` (Italian, Chinese, SQL, a shell session).
+const TOPIC_B: [&str; 4] = [
+    "La mattina presto il mercato di Porta Palazzo si riempie di voci: i venditori di frutta gridano i prezzi, le massaie \
+     contrattano sui pomodori e un vecchio ambulante offre castagne calde a chiunque passi. Più in là, all'ombra del \
+     portico, due ragazzi suonano la fisarmonica per qualche moneta.",
+    "清晨的菜市场格外热闹，摊贩们大声吆喝着新鲜的蔬菜和水果。一位老奶奶仔细挑选着番茄，一边和卖菜的年轻人聊起今年的天气。\
+     远处传来自行车的铃声，空气里混合着豆浆和油条的香味。",
+    "SELECT c.name, COUNT(o.id) AS orders, SUM(o.total) AS revenue FROM customers c LEFT JOIN orders o ON o.customer_id = c.id \
+     WHERE o.created_at >= DATE '2026-01-01' GROUP BY c.name HAVING SUM(o.total) > 1000 ORDER BY revenue DESC LIMIT 20;",
+    "$ ls -la /var/log | head -5\ntotal 4120\ndrwxr-xr-x 12 root root 4096 Nov  5 06:25 .\n$ grep -c error /var/log/syslog\n17\n$ \
+     journalctl -u nginx --since yesterday | tail -3\nNov 05 06:21:14 web1 nginx[812]: worker process 4417 exited",
+];
+
+/// Topic-B held-out prompt (Italian again, but a text of its own).
+const HELD_OUT_B: &str = "Il treno per Torino partì con dieci minuti di ritardo, e Marta si sistemò vicino al finestrino con un libro \
+    che non avrebbe letto. Fuori scorrevano le risaie allagate, grigie sotto un cielo basso, e ogni tanto una garzetta \
+    si alzava in volo lungo il canale.";
+
+/// ADR 0021 stage 4 after a topic change, and the duration of a pass, on the real file: the adaptive tier from a cold start
+/// learns topic A (the `LEARN` prompts, three rounds), then the traffic switches to topic B (four prompts in other
+/// languages and formats, four rounds). Printed per request: the in-sample hit rate, the swaps made at the request's start and
+/// the seconds that pass took (`expert_pass_seconds_total`); then the held-out prompts of both topics.
+#[test]
+#[ignore = "real 17 GB file + HIP device; hand-run, GPU tests one at a time"]
+fn the_adaptive_tier_after_a_topic_change_and_the_cost_of_a_pass() {
+    let Some(path) = std::env::var_os("STRATA_REAL_QWEN3MOE") else {
+        eprintln!("SKIP: STRATA_REAL_QWEN3MOE is not set");
+        return;
+    };
+    let path = PathBuf::from(path);
+    let budget = env_u64("STRATA_REAL_EXPERT_MIB", 7168) << 20;
+    let max_swaps = env_u64("STRATA_REAL_MAX_SWAPS", 8) as usize;
+    let cap = env_u64("STRATA_REAL_VRAM_CAP_BYTES", 12_300_000_000);
+    let sampler = Sampler::start();
+    let eng = open(
+        &path,
+        budget,
+        HipTier {
+            adapt_every: Some(128),
+            adapt_max_swaps: Some(max_swaps),
+            ..HipTier::default()
+        },
+    );
+    assert!(card_used() < cap, "the card is over the cap after the load");
+    let tok = eng.tokenizer();
+    let enc = |s: &str| tok.encode(s, false).expect("encode");
+    let a: Vec<Vec<u32>> = LEARN.iter().map(|s| enc(s)).collect();
+    let b: Vec<Vec<u32>> = TOPIC_B.iter().map(|s| enc(s)).collect();
+    let held_a = enc(HELD_OUT)[..PROMPT].to_vec();
+    let held_b = enc(HELD_OUT_B);
+    let held_b = held_b[..PROMPT.min(held_b.len())].to_vec();
+    let mut n = 0;
+    let mut phase = |label: &str, prompts: &[Vec<u32>], rounds: usize| {
+        for round in 0..rounds {
+            for (i, ids) in prompts.iter().enumerate() {
+                let (swaps0, secs0) = (eng.expert_swaps_total(), eng.expert_pass_seconds_total());
+                let r = run(&eng, ids.clone(), LEARN_GEN);
+                n += 1;
+                eprintln!(
+                    "  {label} request {n:2} (round {round}, prompt {i}): {} prompt tokens, hit {:.1}%, decode {:.1} ms/token, swaps at start {}, pass {:.0} ms",
+                    ids.len(),
+                    hit_rate(&r.stats) * 100.0,
+                    r.decode_ms,
+                    eng.expert_swaps_total() - swaps0,
+                    (eng.expert_pass_seconds_total() - secs0) * 1e3
+                );
+                assert!(card_used() < cap, "the card reached the cap");
+            }
+        }
+    };
+    eprintln!("topic A, cold start:");
+    phase("A", &a, 3);
+    let _ = run(&eng, held_a[..2].to_vec(), 1);
+    let (da, _, ha, _, _) = held_out(&eng, &held_a, "held-out A after A");
+    let (db0, _, hb0, _, _) = held_out(&eng, &held_b, "held-out B after A");
+    eprintln!(
+        "after topic A: held-out A {da:.1} ms/token hit {:.1}%; held-out B {db0:.1} ms/token hit {:.1}%",
+        ha * 100.0,
+        hb0 * 100.0
+    );
+    eprintln!("traffic switches to topic B:");
+    phase("B", &b, 4);
+    let _ = run(&eng, held_b[..2].to_vec(), 1);
+    let (db1, _, hb1, _, _) = held_out(&eng, &held_b, "held-out B after B");
+    let (da1, _, ha1, _, _) = held_out(&eng, &held_a, "held-out A after B");
+    eprintln!(
+        "after topic B: held-out B {db1:.1} ms/token hit {:.1}%; held-out A {da1:.1} ms/token hit {:.1}%",
+        hb1 * 100.0,
+        ha1 * 100.0
+    );
+    let passes = eng.expert_swaps_total();
+    eprintln!(
+        "all passes: {} swaps in {:.3} s in total (max {max_swaps} per layer and pass); peak card {:.3} GB",
+        passes,
+        eng.expert_pass_seconds_total(),
+        sampler.peak() as f64 / 1e9
+    );
+    assert!(sampler.peak() < cap);
+}

@@ -553,6 +553,8 @@ pub struct HipEngine {
     last_profile_save: Mutex<Instant>,
     /// Adaptive passes made since the engine opened (S08-R013; the wgpu engine's `expert_swaps_total`).
     expert_swaps: AtomicU64,
+    /// Microseconds the adaptive passes took since the engine opened, the sync before each one included (S08-R013).
+    expert_pass_micros: AtomicU64,
     /// Set once a pass failed: no further pass runs on this engine (the model is reloaded fresh after the failure).
     adapt_disabled: AtomicBool,
 }
@@ -824,6 +826,7 @@ impl HipEngine {
             route_reads: AtomicU64::new(0),
             last_profile_save: Mutex::new(Instant::now()),
             expert_swaps: AtomicU64::new(0),
+            expert_pass_micros: AtomicU64::new(0),
             adapt_disabled: AtomicBool::new(false),
             tier,
         })
@@ -1048,6 +1051,13 @@ impl HipEngine {
         self.expert_swaps.load(Ordering::Relaxed)
     }
 
+    /// Seconds the adaptive passes have taken since the engine opened, each pass from the stream sync before it to its end
+    /// (S08-R013). Monotonic; the passes run at request starts, so this is the delay they added to those requests.
+    #[must_use]
+    pub fn expert_pass_seconds_total(&self) -> f64 {
+        self.expert_pass_micros.load(Ordering::Relaxed) as f64 / 1e6
+    }
+
     /// Routed-expert uses folded into the cumulative counts (S08-R013): the sum of [`Self::expert_counts`]; the wgpu
     /// engine's name.
     #[must_use]
@@ -1243,6 +1253,7 @@ impl HipEngine {
         if counts.is_empty() || !seq.model.hip().expert_placed() {
             return;
         }
+        let began = std::time::Instant::now();
         let outcome = seq
             .model
             .hip()
@@ -1253,12 +1264,15 @@ impl HipEngine {
                     .expert_swap_pass(&counts, max)
                     .map_err(|e| e.to_string())
             });
+        let took = began.elapsed();
         drop(guard);
         match outcome {
             Ok(swaps) => {
                 self.expert_swaps.fetch_add(swaps as u64, Ordering::Relaxed);
                 if swaps > 0 {
-                    tracing::info!(target: "strata::engine", swaps, "expert tier adapted");
+                    self.expert_pass_micros
+                        .fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+                    tracing::info!(target: "strata::engine", swaps, seconds = took.as_secs_f64(), "expert tier adapted");
                 }
             }
             Err(e) => {

@@ -867,8 +867,10 @@ shrink and a grow keep the text and the prefix cache (`cached_tokens > 0`, which
 experts at their homes (3 fail); the shrink choosing the hottest segment first (the 3 shrink unit tests fail; the device tests do
 not, because they take their expectation from `plan_shrink` itself). *Added:* the shrink test also asserts the gross count of buffers made (`strata_hip::device_buffers_made`, a new thread-local
 counter next to `live_device_buffers`) does not move, and the "shrink as rebuild" mutant (a segment allocated and freed inside the
-shrink) is caught by it; the net count alone could not see it. Not done: the "free before sync" mutant and a poisoned-segment test (the
-sync-before-free order is by construction, not tested).
+shrink) is caught by it; the net count alone could not see it. *Then the order too:* `record_device_events` / `take_device_events` (a thread-local log of `upload`, `sync`
+and `free` events in `strata-hip`, test support) let the shrink test assert that the last table upload comes before a stream sync, which
+comes before the first free, and that there are three frees per freed segment. Two mutants are caught: freeing before the upload and
+freeing after the upload but before the sync. Not done: a poisoned-segment test (reading a freed segment is not possible).
 
 **Real file** (`hip_adaptive_real.rs::an_in_place_resize_on_the_real_qwen3_file`, Qwen3-30B-A3B Q4_K_M, 7168 MiB of experts,
 placement warmed by the learning prompts, peak card use 11.73 GB under the cap, `strata.service` unloaded):
@@ -910,6 +912,44 @@ experts by the cumulative counts, not the same experts that were freed; the plac
 - **A mistake on the way, for the record:** the first Mixtral run used a 7168 MiB expert budget and the card was at 12.62 GB before the first
   resize, over the 12 GB test cap (Mixtral's non-expert weights and KV are larger than Qwen3's). The test only checked the cap after each resize,
   so the overshoot was noticed after the fact. The test now asserts the cap right after the model loads and the run was repeated at 4608 MiB.
+
+## Stage 4: the cost of a pass and a topic change (real file)
+
+`hip_adaptive_real.rs::the_adaptive_tier_after_a_topic_change_and_the_cost_of_a_pass` (ignored, hand-run) and a new counter,
+`HipEngine::expert_pass_seconds_total` (the time of each adaptive pass from the stream sync before it to its end, summed; the log line
+`expert tier adapted` carries it too). Qwen3-30B-A3B Q4_K_M, cold start (expert-by-expert placement), a pass every 128 device tokens.
+The budget is 6144 MiB of experts, not the 7168 MiB of the earlier runs: another program on the machine now holds 3.5 GB of video memory
+at idle (it was 2.1 to 2.7 GB), and the test cap is 12 GB. So the figures are not comparable with the 7168 MiB tables above (the starting
+hit rate is lower, 35% against 42%). Topic A is the four `LEARN` prompts, three rounds; topic B is four prompts in other languages and
+formats (Italian prose, Chinese prose, SQL, a shell session), four rounds. Peak card use 11.58 GB (8 swaps) and 11.56 GB (32).
+
+**Cost of a pass.** A pass is the swap copies from the pinned homes plus the table uploads and one sync, run before the request's first
+token: 384 swaps (8 per layer in 48 layers) took 46 ms, 342 took 40 ms, 159 took 19 ms: about 0.12 ms per swap, i.e. roughly 20 GB/s for
+the 2.5 MiB slot of this file, a host-to-device copy at bus speed. With 32 swaps per layer, 1435 swaps took 166 ms and 700 took 82 ms. All
+28 requests of the run spent 0.418 s in passes (3460 swaps, 8 per layer) or 0.544 s (4579 swaps, 32 per layer): about 15 to 20 ms per request
+on average, against 2 s or more of decode for the 48 generated tokens. The cost is real but small; it is paid once, at the start of the request
+that follows the interval.
+
+**Convergence on topic A** (8 swaps, in-sample hit rate of the same four prompts): 35 to 39% before the first pass; 58 to 68% after the
+second; 62 to 73% after the third; decode from 56 to 40-45 ms/token. 32 swaps per layer converged one pass earlier (60 to 73% after the
+second pass) and ended the same.
+
+**After the switch to topic B** (8 swaps, in-sample hit rate, rounds 0 to 3): Italian 69.8, 75.3, 78.2, 79.3%; Chinese 44.0, 45.6, 48.3, 56.6%;
+SQL 50.4, 58.9, 63.1, 64.1%; shell 36.7, 51.2, 62.1, 66.7%. The first topic-B request already hit 69.8% (the experts of topic A cover most
+of the Italian prose) and the others climbed over four rounds (about 1000 device tokens); decode went from 53.9 to 48.4 ms/token for the
+Chinese prompt and from 54.2 to 43.2 for the shell prompt. 32 swaps per layer gave the same curve within a point or two. The Chinese
+prompt, the farthest from topic A, adapted slowest.
+
+**Held-out prompts** (one per topic, 48-token prompt prefix, 16 tokens, median of five): after topic A, held-out A 50.8 ms/token with 43.8% hits and
+held-out B 46.3 ms/token with 53.8%; after topic B, held-out B 35.9 ms/token with 80.5% and held-out A 39.8 ms/token with 72.2% (32 swaps:
+35.7 / 80.5% and 38.9 / 72.2%). **These held-out figures are contaminated**: each held-out measurement is six requests that feed the same
+counters, so by the second measurement the engine has seen the prompt's own tokens (about 380 tokens) before. Read the in-sample curves
+above as the evidence of adaptation, and the held-out figures only as "no worse". They do show the tier did not forget topic A while it
+adapted to B: the counts are cumulative and never decay, so the old topic's experts stay resident while they are still used.
+
+**What this does not say.** One model, one split of topics, one run per setting. The cumulative counts have no decay, so a topic that is
+far from everything seen earlier, or a long history (millions of tokens) that dilutes new traffic, would adapt more slowly than here;
+that was not measured. The pass time is from the engine's clock around the pass (the sync included), not from a device profile.
 
 ## Cost (not measured)
 

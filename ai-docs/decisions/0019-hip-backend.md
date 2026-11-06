@@ -774,5 +774,10 @@ Qwen1.5-MoE 9.511e-2 = 0.97x, Mixtral 5.685e-2 = 0.32x, Qwen3.6 worst 6.941e-2 a
 The parallel path is checked by `crates/strata-engine/tests/long_context_real.rs` (ignored): a 300-token prompt read as one batch
 plus eight greedy decode steps, all logits hashed (FNV-1a over the f32 bits). Built at the commit before the change and at the
 change, on the real Qwen1.5-MoE Q2_K and Qwen3-30B Q4_K_M files: the prompt-row hashes (`82160df9286c1573`, `cc269c0b163ede36`), the
-decode hashes (`c9abc5d8457e94b9`, `d9d45648cdfea9ff`) and the greedy tokens are identical. Not covered: the other three
-architectures at long context, and quantised KV formats on a real file (the unit test covers every format on synthetic data).
+decode hashes (`c9abc5d8457e94b9`, `d9d45648cdfea9ff`) and the greedy tokens are identical. The other three architectures were
+checked the same way afterwards (same two builds; `STRATA_REAL_MIXTRAL`, `STRATA_REAL_QWEN35`, `STRATA_REAL_QWEN4EXP`): Mixtral-8x7B Q2_K
+(300 prompt tokens, 8 decode steps: prompt `4fac130f4e618901`, decode `1b8f3fb4afc0937e`), Qwen3.6-35B-A3B IQ2_M (`e674dd3259457105`,
+`a5c9d598beeacd68`) and the Swift IQ2_XS pack, `qwen4exp` with its gated attention (100 prompt tokens, 4 decode steps because the pack reads
+about two tokens a second: `47d2f5107b7ea1ec`, `20e6714706fd0e3c`): identical on both builds, tokens included. So all five architectures
+are bit-identical across the change at a context that reaches the parallel path. Not covered: quantised KV formats and the QSA selection
+on a real file (the unit test covers every format and a selection on synthetic data), and prompts past the Swift pack's dense range.

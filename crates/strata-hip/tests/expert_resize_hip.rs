@@ -500,6 +500,8 @@ struct Resized {
     live: (i64, i64),
     /// `device_buffers_made()` right before and right after the call: the gross count of allocations.
     made: (u64, u64),
+    /// The uploads, syncs and frees the call made, in order (`record_device_events`).
+    events: Vec<&'static str>,
     /// The Hip-level offloaded bytes right after the call.
     offloaded: u64,
 }
@@ -708,6 +710,7 @@ fn drive(
                 }
                 let live0 = strata_hip::live_device_buffers();
                 let made0 = strata_hip::device_buffers_made();
+                strata_hip::record_device_events(true);
                 let scope = if *hold {
                     Some(m.hip().begin_request())
                 } else {
@@ -720,6 +723,8 @@ fn drive(
                 drop(scope);
                 let live1 = strata_hip::live_device_buffers();
                 let made1 = strata_hip::device_buffers_made();
+                let events = strata_hip::take_device_events();
+                strata_hip::record_device_events(false);
                 let after = m.hip().expert_placement_report();
                 t.resizes.push(Resized {
                     result,
@@ -727,6 +732,7 @@ fn drive(
                     after,
                     live: (live0, live1),
                     made: (made0, made1),
+                    events,
                     offloaded: m.hip().offloaded_expert_bytes(),
                 });
             }
@@ -918,6 +924,32 @@ fn shrink_frees_one_segment(arch: Arch, quant: Quant) {
         "{what}: the report agrees with itself"
     );
 
+    // the order of a shrink (ADR 0021 D7): every table upload, then a stream sync, and only then the first free, so no kernel
+    // can read a freed slot. A shrink that frees before the upload or before the sync fails here.
+    let last_upload = r.events.iter().rposition(|&e| e == "upload");
+    let first_free = r.events.iter().position(|&e| e == "free");
+    let (Some(last_upload), Some(first_free)) = (last_upload, first_free) else {
+        panic!(
+            "{what}: a shrink with a victim records an upload and a free: {:?}",
+            r.events
+        );
+    };
+    assert!(
+        first_free > last_upload,
+        "{what}: a segment was freed before the last table upload: {:?}",
+        r.events
+    );
+    assert!(
+        r.events[last_upload..first_free].contains(&"sync"),
+        "{what}: no stream sync between the last upload and the first free: {:?}",
+        r.events
+    );
+    assert_eq!(
+        r.events.iter().filter(|&&e| e == "free").count(),
+        3 * rep.segments_freed,
+        "{what}: three frees per freed segment: {:?}",
+        r.events
+    );
     // a shrink allocates nothing at any moment: the gross count of buffers made does not move (the net count alone would not
     // see an allocation that is freed again inside the call)
     assert_eq!(

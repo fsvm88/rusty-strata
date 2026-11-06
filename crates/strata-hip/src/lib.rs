@@ -241,6 +241,36 @@ thread_local! {
     static LIVE_BUFFERS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     /// Owned buffers this thread ever made (test support, [`device_buffers_made`]): the gross count, which a free does not lower.
     static BUFFERS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The order of uploads, stream syncs and buffer frees on this thread while recording (test support, [`record_device_events`]).
+    static EVENTS: std::cell::RefCell<Option<Vec<&'static str>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Starts (`true`, with an empty log) or stops (`false`, discarding it) recording the order of `"upload"`, `"sync"` and
+/// `"free"` events on the calling thread (test support: the order a shrink frees its segments in relative to the table upload
+/// and the stream sync, ADR 0021 D7).
+#[doc(hidden)]
+pub fn record_device_events(on: bool) {
+    EVENTS.with(|e| *e.borrow_mut() = on.then(Vec::new));
+}
+
+/// The events recorded since [`record_device_events`] started, leaving the log empty and recording on.
+#[doc(hidden)]
+#[must_use]
+pub fn take_device_events() -> Vec<&'static str> {
+    EVENTS.with(|e| {
+        e.borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    })
+}
+
+fn note_event(what: &'static str) {
+    EVENTS.with(|e| {
+        if let Some(v) = e.borrow_mut().as_mut() {
+            v.push(what);
+        }
+    });
 }
 
 /// The number of owned device and pinned buffers the calling thread has made so far (test support: a gross allocation count;
@@ -262,6 +292,9 @@ pub fn live_device_buffers() -> i64 {
 /// Counts one owned buffer on this thread.
 fn count_buffer(delta: i64) {
     LIVE_BUFFERS.with(|c| c.set(c.get() + delta));
+    if delta < 0 {
+        note_event("free");
+    }
     if delta > 0 {
         BUFFERS_MADE.with(|c| c.set(c.get() + delta as u64));
     }
@@ -365,6 +398,7 @@ impl Hip {
     /// # Errors
     /// [`HipError::Hip`] when the stream reports an error.
     pub fn sync(&self) -> Result<(), HipError> {
+        note_event("sync");
         // SAFETY: the stream is owned by `self` and valid until drop.
         check("stream sync", unsafe {
             ffi::strata_hip_stream_sync(self.stream)
@@ -1004,6 +1038,7 @@ impl Hip {
     /// # Errors
     /// [`HipError::Invalid`] when `data` does not fit; [`HipError::Hip`] on a runtime failure.
     pub fn upload(&self, dst: &Buffer, data: &[u8]) -> Result<(), HipError> {
+        note_event("upload");
         if data.len() > dst.bytes {
             return Err(HipError::Invalid(format!(
                 "upload {} bytes into a {}-byte buffer",
@@ -1022,6 +1057,7 @@ impl Hip {
     /// # Errors
     /// [`HipError::Invalid`] when the range does not fit.
     pub fn upload_at(&self, dst: &Buffer, offset: usize, data: &[u8]) -> Result<(), HipError> {
+        note_event("upload");
         if offset + data.len() > dst.bytes {
             return Err(HipError::Invalid(format!(
                 "upload {} bytes at {offset} into a {}-byte buffer",

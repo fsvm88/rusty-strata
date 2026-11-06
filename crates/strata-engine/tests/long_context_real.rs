@@ -10,10 +10,14 @@
 //! STRATA_REAL_QWEN2MOE=/data/rusty-strata-models/Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf \
 //!   cargo test --release -p strata-engine --test long_context_real -- --ignored --nocapture
 //! ```
-//! `STRATA_REAL_QWEN3MOE` does the same for the Qwen3 file.
+//! `STRATA_REAL_QWEN3MOE`, `STRATA_REAL_MIXTRAL`, `STRATA_REAL_QWEN35` (Qwen3.6) and `STRATA_REAL_QWEN4EXP` (the first shard of the
+//! Swift pack) do the same for the other files.
 #![allow(missing_docs)]
 
 use strata_engine::attention::KvFormat;
+use strata_engine::mixtral::Mixtral;
+use strata_engine::model::Qwen35Moe;
+use strata_engine::model4::Qwen4Exp;
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgufSet;
@@ -23,8 +27,14 @@ const TEXT: &str = "The night train left the station just after nine, and by mid
     to sleep, though the carriage smelled of coffee and wet wool. In the morning the sea would be waiting at the end of \
     the line, grey and loud, and she intended to be the first off the platform. Photosynthesis converts light energy into \
     chemical energy; chlorophyll absorbs mostly blue and red light, which is why leaves look green. ";
-const PROMPT: usize = 300;
-const DECODE: usize = 8;
+/// Prompt tokens (default 300) and decode steps (default 8); `STRATA_LC_PROMPT` / `STRATA_LC_DECODE` override them (the 68 GB
+/// pack reads about two tokens a second on this machine).
+fn env_n(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
 
 fn fnv(h: &mut u64, v: &[f32]) {
     for x in v {
@@ -47,10 +57,11 @@ fn argmax(v: &[f32]) -> u32 {
 fn prompt(set: &GgufSet) -> Vec<u32> {
     let tok = strata_tok::Tokenizer::from_gguf(set).expect("tokenizer");
     let mut ids = Vec::new();
-    while ids.len() < PROMPT {
+    let n = env_n("STRATA_LC_PROMPT", 300);
+    while ids.len() < n {
         ids.extend(tok.encode(TEXT, false).expect("encode"));
     }
-    ids.truncate(PROMPT);
+    ids.truncate(n);
     ids
 }
 
@@ -74,16 +85,17 @@ macro_rules! fingerprint {
             fnv(&mut h_prompt, &rows);
             let mut next = argmax(&rows[(ids.len() - 1) * n_vocab..]);
             let mut toks = vec![next];
-            for _ in 0..DECODE {
+            for _ in 0..env_n("STRATA_LC_DECODE", 8) {
                 let r = m.forward_batch_all(&mut st, &[next]).expect("decode");
                 fnv(&mut h_decode, &r);
                 next = argmax(&r);
                 toks.push(next);
             }
             println!(
-                "{}: {} prompt tokens, prompt rows hash {h_prompt:016x}, {DECODE} decode steps hash {h_decode:016x}, greedy {toks:?} ({:.1}s)",
+                "{}: {} prompt tokens, prompt rows hash {h_prompt:016x}, {} decode steps hash {h_decode:016x}, greedy {toks:?} ({:.1}s)",
                 stringify!($name),
                 ids.len(),
+                toks.len() - 1,
                 t.elapsed().as_secs_f64()
             );
         }
@@ -92,3 +104,6 @@ macro_rules! fingerprint {
 
 fingerprint!(qwen2moe_long_context, "STRATA_REAL_QWEN2MOE", Qwen2Moe);
 fingerprint!(qwen3moe_long_context, "STRATA_REAL_QWEN3MOE", Qwen3Moe);
+fingerprint!(mixtral_long_context, "STRATA_REAL_MIXTRAL", Mixtral);
+fingerprint!(qwen35moe_long_context, "STRATA_REAL_QWEN35", Qwen35Moe);
+fingerprint!(qwen4exp_long_context, "STRATA_REAL_QWEN4EXP", Qwen4Exp);
