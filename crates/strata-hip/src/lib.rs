@@ -147,6 +147,18 @@ pub struct RopeCfg {
     mscale: f32,
     corr_low: f32,
     corr_high: f32,
+    /// The device address of the (cos, sin) table of this launch (`kernels.hip` `RopeCfg::tab`); 0 = none.
+    tab: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<RopeCfg>() == 32);
+
+/// A device table of the (cos, sin) pairs of `rows` consecutive positions starting at `pos0`, for `n_rot` rotated dimensions.
+struct RopeTable {
+    n_rot: usize,
+    rows: usize,
+    pos0: usize,
+    buf: Buffer,
 }
 
 impl RopeCfg {
@@ -158,6 +170,7 @@ impl RopeCfg {
         mscale: 1.0,
         corr_low: 0.0,
         corr_high: 0.0,
+        tab: 0,
     };
 
     /// The constants of `scaling` for `n_rot` rotated dimensions, as `rope_pair_cos_sin` derives them.
@@ -180,6 +193,7 @@ impl RopeCfg {
             mscale,
             corr_low: low as f32,
             corr_high: high as f32,
+            tab: 0,
         }
     }
 }
@@ -206,6 +220,9 @@ pub struct Hip {
     /// force for this device's models.
     rope_args: std::sync::Mutex<Option<strata_engine::rope::RopeScalingArgs>>,
     rope: std::sync::Mutex<strata_engine::rope::RopeScaling>,
+    /// Device tables of the CPU engine's (cos, sin) values, one per (rotated dimensions, rows), refilled when the first
+    /// position changes (so one small upload per token, not one per layer).
+    rope_tables: std::sync::Mutex<Vec<RopeTable>>,
     /// The test-only expert-table layout (ADR 0021 stage 1): `None` in production, so no table is built.
     expert_table: std::sync::Mutex<Option<ExpertTableLayout>>,
     /// Expert tables uploaded to the device so far.
@@ -365,6 +382,7 @@ impl Hip {
             ],
             rope_args: std::sync::Mutex::new(None),
             rope: std::sync::Mutex::new(strata_engine::rope::RopeScaling::none()),
+            rope_tables: std::sync::Mutex::new(Vec::new()),
             expert_table: std::sync::Mutex::new(None),
             expert_tables: std::sync::atomic::AtomicU64::new(0),
             expert_profile: std::sync::Mutex::new(None),
@@ -605,17 +623,83 @@ impl Hip {
             .rope
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = scaling;
+        // the tables were made under the previous scaling
+        self.rope_tables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         Ok(scaling)
     }
 
-    pub(crate) fn rope_cfg(&self, n_rot: usize) -> RopeCfg {
-        RopeCfg::of(
-            &self
-                .rope
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            n_rot,
-        )
+    /// The rope constants of a launch for `rows` tokens at positions `pos0..pos0 + rows`, with the device table of the CPU
+    /// engine's (cos, sin) of those positions. The kernels read the table instead of computing `cos`/`sin` on the device,
+    /// whose results differ from the host libm's in the last bit. A `theta_scale` that is not the one the engine derives
+    /// from the scaling (`freq_base ^ (-2 / n_rot)`) gets no table.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the table cannot be allocated or uploaded.
+    pub(crate) fn rope_cfg(
+        &self,
+        n_rot: usize,
+        pos0: usize,
+        rows: usize,
+        theta_scale: f32,
+    ) -> Result<RopeCfg, HipError> {
+        let scaling = *self
+            .rope
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cfg = RopeCfg::of(&scaling, n_rot);
+        let want = (scaling.freq_base as f32).powf(-2.0 / n_rot as f32);
+        if want.to_bits() != theta_scale.to_bits() {
+            // not the engine's angles (a hand-made `theta_scale`, as some kernel tests use): no table, the kernel computes
+            // the angles itself. Every model derives its `theta_scale` from the scaling this way, and the real-file tests
+            // hold them to the CPU engine bit for bit.
+            return Ok(cfg);
+        }
+        let half = n_rot / 2;
+        let mut tables = self
+            .rope_tables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = tables
+            .iter()
+            .position(|t| t.n_rot == n_rot && t.rows == rows);
+        if let Some(i) = at
+            && tables[i].pos0 == pos0
+        {
+            cfg.tab = tables[i].buf.ptr as u64;
+            return Ok(cfg);
+        }
+        let mut bytes = Vec::with_capacity(rows * half * 8);
+        for r in 0..rows {
+            for (c, s) in
+                strata_engine::rope::rope_pair_cos_sin(n_rot, (pos0 + r) as u32, &scaling, None)
+            {
+                bytes.extend_from_slice(&c.to_le_bytes());
+                bytes.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        let i = match at {
+            Some(i) => i,
+            None => {
+                // bounded: a long run with many chunk sizes starts over rather than grow
+                if tables.len() >= 64 {
+                    tables.clear();
+                }
+                tables.push(RopeTable {
+                    n_rot,
+                    rows,
+                    pos0,
+                    buf: self.alloc(bytes.len().max(8))?,
+                });
+                tables.len() - 1
+            }
+        };
+        self.upload(&tables[i].buf, &bytes)?;
+        tables[i].pos0 = pos0;
+        cfg.tab = tables[i].buf.ptr as u64;
+        Ok(cfg)
     }
 
     /// Sets the KV storage format codes (0 f32, 1 f16, 2 int8, 3 q4) of the keys and the values. Cells appended from now
@@ -1253,6 +1337,7 @@ impl Hip {
             return Err(HipError::Invalid(format!("head dimension {hd} over 256")));
         }
         // SAFETY: each block reads `hd` values from `x`/`gain` and writes `out`.
+        let rc = self.rope_cfg(n_rot, pos as usize, 1, theta_scale)?;
         check("qk_norm_rope", unsafe {
             ffi::strata_hip_qk_norm_rope(
                 x.ptr.cast(),
@@ -1265,7 +1350,7 @@ impl Hip {
                 theta_scale,
                 sections.map_or(std::ptr::null::<std::os::raw::c_int>(), |b| b.ptr.cast()),
                 out.ptr.cast(),
-                &self.rope_cfg(n_rot),
+                &rc,
                 self.stream,
             )
         })
@@ -1294,6 +1379,7 @@ impl Hip {
             return Err(HipError::Invalid(format!("rotate length {n_rot} is odd")));
         }
         // SAFETY: each block reads `hd` values and writes `hd` values.
+        let rc = self.rope_cfg(n_rot, pos as usize, 1, theta_scale)?;
         check("rope", unsafe {
             ffi::strata_hip_rope(
                 x.ptr.cast(),
@@ -1304,7 +1390,7 @@ impl Hip {
                 theta_scale,
                 i32::from(interleaved),
                 out.ptr.cast(),
-                &self.rope_cfg(n_rot),
+                &rc,
                 self.stream,
             )
         })

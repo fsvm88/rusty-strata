@@ -39,7 +39,13 @@ fn the_real_qwen3_file_runs_layer_split_on_the_hip_device() {
         .unwrap_or(6144);
     let set = GgufSet::open(std::path::Path::new(&path)).expect("open the real file");
     let hip = Hip::open().expect("HIP device");
-    let split = plan_split(&set, 64, budget_mib << 20).expect("a layer fits the budget");
+    // `STRATA_HIP_SPLIT=n` puts exactly the first n layers on the device (to find the first layer that differs)
+    let split = std::env::var("STRATA_HIP_SPLIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| {
+            plan_split(&set, 64, budget_mib << 20).expect("a layer fits the budget")
+        });
     eprintln!(
         "HIP plan: {split} of {} layers under {budget_mib} MiB",
         Qwen3Moe::load(&set).expect("cpu hp").hp.n_layer
@@ -70,10 +76,12 @@ fn the_real_qwen3_file_runs_layer_split_on_the_hip_device() {
     eprintln!(
         "HIP real qwen3moe Q4_K_M (split {split}): worst relative {worst:e}, top-1 mismatches {top1}"
     );
-    // the file's own float-order sensitivity: 8.309e-2 under a 1e-5 nudge of every layer input (S17b, the real oracle)
+    // the device is the CPU engine's arithmetic bit for bit (since the rope table), so the logits are equal; the
+    // file's own float-order sensitivity (8.309e-2 under a 1e-5 nudge of every layer input, S17b) is why a noise floor
+    // would hide a one-bit difference
     assert_eq!(top1, 0, "top-1 must agree with the CPU engine");
-    assert!(
-        worst < 8.309e-2,
-        "worst relative {worst:e} over the file's 8.309e-2 CPU noise floor"
+    assert_eq!(
+        worst, 0.0,
+        "the logits are not the CPU engine's bit for bit"
     );
 }

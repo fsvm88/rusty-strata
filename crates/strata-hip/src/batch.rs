@@ -285,6 +285,7 @@ impl Hip {
             return Err(HipError::Invalid(format!("head length {hd} over 256")));
         }
         // SAFETY: the caller's buffers hold `rows * n_head * hd` values.
+        let rc = self.rope_cfg(n_rot, pos0, rows, theta_scale)?;
         check("qk_norm_rope_rows", unsafe {
             ffi::strata_hip_qk_norm_rope_rows(
                 x.ptr.cast(),
@@ -298,7 +299,7 @@ impl Hip {
                 sections.map_or(std::ptr::null(), |b| b.ptr.cast()),
                 out.ptr.cast(),
                 rows as i32,
-                &self.rope_cfg(n_rot),
+                &rc,
                 self.stream,
             )
         })
@@ -908,6 +909,7 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         // SAFETY: the caller's buffers hold `rows * n_head * hd` values.
+        let rc = self.rope_cfg(n_rot, pos0, rows, theta_scale)?;
         check("rope_rows", unsafe {
             ffi::strata_hip_rope_rows(
                 x.ptr.cast(),
@@ -919,7 +921,7 @@ impl Hip {
                 i32::from(interleaved),
                 out.ptr.cast(),
                 rows as i32,
-                &self.rope_cfg(n_rot),
+                &rc,
                 self.stream,
             )
         })

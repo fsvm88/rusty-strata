@@ -19,7 +19,7 @@ fn argmax(v: &[f32]) -> usize {
     b
 }
 
-fn run(family: MoeFamily, path: &std::path::Path, floor: f64) {
+fn run(family: MoeFamily, path: &std::path::Path) {
     let budget_mib: u64 = std::env::var("STRATA_HIP_BUDGET_MIB")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -61,9 +61,11 @@ fn run(family: MoeFamily, path: &std::path::Path, floor: f64) {
         family.name()
     );
     assert_eq!(top1, 0, "top-1 must agree with the CPU engine");
-    assert!(
-        worst < floor,
-        "worst {worst:e} over the file's {floor:e} CPU noise floor"
+    // the device is the CPU engine's arithmetic bit for bit (since the rope table), so the logits are equal; a
+    // noise floor would hide a one-bit difference, which this model's router and softmax amplify (ADR 0019, 14th pass)
+    assert_eq!(
+        worst, 0.0,
+        "the logits are not the CPU engine's bit for bit"
     );
 }
 
@@ -75,8 +77,7 @@ fn the_real_qwen2moe_file_runs_on_hip() {
         eprintln!("SKIP: STRATA_REAL_QWEN2MOE is not set");
         return;
     };
-    // the file's own CPU float-order floor (S17c real oracle, 1e-6 nudge)
-    run(MoeFamily::Qwen2, std::path::Path::new(&path), 9.835e-2);
+    run(MoeFamily::Qwen2, std::path::Path::new(&path));
 }
 
 // covers S11-R013
@@ -87,6 +88,5 @@ fn the_real_mixtral_file_runs_on_hip() {
         eprintln!("SKIP: STRATA_REAL_MIXTRAL is not set");
         return;
     };
-    // the file's own CPU float-order floor (S17d real oracle, 1e-6 nudge)
-    run(MoeFamily::Mixtral, std::path::Path::new(&path), 1.804e-1);
+    run(MoeFamily::Mixtral, std::path::Path::new(&path));
 }

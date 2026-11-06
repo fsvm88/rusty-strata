@@ -851,14 +851,11 @@ top-1 agrees on all five tokens. Qwen1.5-MoE passes (7.306e-2). These tests are 
 (HIP 220, CPU 262); `4f8af657` ("exact expf") makes it 1.147e-1 and removes that flip (tokens 2-4 move closer to the CPU: token 4 from 3.97e-2 to 2.63e-2). Every later commit
 up to HEAD gives the same 1.147e-1. Neither commit touched the CPU engine or the test.
 
-**What this does and does not say.** Both commits made the device arithmetic closer to the CPU engine's, and the documented numbers predate them (the
-addendum says so for the real-file numbers). The jump is a single constant value, which suggests one discrete difference (for example a router selection or a
-near-tie) rather than drift. A candidate cause, **not verified**: token 1 is the first token where attention covers more than one cell, and the device
-attention kernel's float order is not the CPU's (`attend_cells` / `dot`), so a small difference there can flip a selection and move one logit a lot.
-Not done: per-layer instrumentation, a revert of only the `expf_libm` call sites, a check that the CPU's tail `exp` equals the host libm `expf` on these inputs.
+**What this does and does not say.** Both commits made the device arithmetic closer to the CPU engine's, and the documented numbers predate them. The jump is a
+single constant value, which suggested one discrete difference. A first candidate, the device attention kernel's float order, was **tested and is wrong**
+(`tests/attention_vs_cpu_hip.rs`: 33 shape/length cases, device equals the CPU engine bit for bit). The cause is in the sixteenth pass below.
 
-**Status.** The floors and the documented figures for these two files are stale, and the two tests fail. They were not loosened, because the cause is not shown.
-Device changes since are checked for bit-identity against the previous tree on the real files instead (as in the thirteenth pass).
+**Status (superseded by the sixteenth pass).** At the time of this entry the two tests failed and were not loosened, because the cause was not shown.
 
 ## Addendum (fifteenth pass): one launch per matrix for the routed experts of a single token
 
@@ -872,3 +869,29 @@ read an expert id per row. A chunk of two or more tokens keeps the old per-slot 
 Qwen3-30B) are identical to the previous commit's. Device ms/token at 256 tokens, 15 of 48 layers, three alternating runs each: 8.5, 8.5, 8.4 against 10.3, 10.6, 10.5
 (about 19%); a traced run gave 347 dispatches per token. **Not covered:** only `qwen3moe`'s `step_rows` changed. `moe.rs` (Qwen2/Mixtral, which reuse `Mat` and the chunk
 buffers), `model35.rs` and `model4.rs` each have their own `step_rows` and still run one launch per slot, so the same grouping is open there; the bucketed branch is unchanged; no HIP fingerprint test exists for a long context.
+
+## Addendum (sixteenth pass): the device `cosf`/`sinf` were not the host's; the rotary angles now come from a host table, and the HIP logits equal the CPU engine's bit for bit
+
+**Cause.** The rotary kernels computed `cos` and `sin` of each pair's angle with the device math library. The CPU engine uses the host libm. They differ in
+the last bit for 77,143 of 537,600 values (14%) over the angles Qwen3 uses (`tests/rope_vs_cpu_hip.rs`, before the fix). Position 0 has angle 0 for every
+pair, where both give 1 and 0 exactly, which is why token 0 was exact and token 1 was not; the first layer alone (`STRATA_HIP_SPLIT=1`) already differed at
+token 1. One last-bit difference in a rotation then moves the logits by up to 1e-1 relative to the largest (the file's own sensitivity, 8.309e-2 under a 1e-5
+nudge, S17b). This was not a regression of the "exact expf" and "-ffp-contract=off" commits (`4f8af657`, `cd4036a`): they made the other kernels exact, which
+made the remaining difference stand out; the documented numbers (5.656e-2 and 6.210e-2) were never exactness.
+
+**Fix.** `Hip::rope_cfg` builds, for each launch, a device table of the (cos, sin) pairs of the launch's positions with the engine's own
+`rope_pair_cos_sin` (so the values are the CPU's by construction, whatever libm the host has, and the linear and YaRN scalings are covered), and
+`RopeCfg::tab` carries its address to `k_qk_norm_rope` and `k_rope`. The tables are cached per (rotate length, rows) and refilled only when the first position
+changes, so a token costs one small upload, not one per layer; a change of scaling clears them. The pairs on the imrope extra track (angle 0) and a
+`theta_scale` that is not the scaling's (a hand-made value in kernel tests) keep the device computation. No FFI signature changed.
+
+**Evidence.** Hand-run real files, logits equal to the CPU engine on all five prompt tokens (worst relative 0e0, top-1 agrees): Qwen3-30B Q4_K_M at
+`STRATA_HIP_SPLIT` 1 and at the default 15 of 48 layers, Mixtral Q2_K 11 of 32, Qwen1.5-MoE Q2_K 24 of 24. `scripts/ci.sh` exit 0 (1306 + 572 tests);
+strata-hip and strata-server hip suites pass. **Not run:** Qwen3.6 and the `qwen4exp` pack (no files here), which use the same rope kernels with the
+extra track; their real-file floors in `qwen35_real_hip.rs` / `qwen4_real_hip.rs` are unchanged and unverified against this change.
+
+**Tests added.** `tests/rope_vs_cpu_hip.rs`: device (cos, sin) equal the CPU's for base 1e6 and 1e4, linear x4 and YaRN x8, rotate lengths 128 and 64, positions 0..2100
+one token at a time and row-batched chunks of 2, 3 and 16 at six start positions, plus a cache test (two rotate lengths alternating at one position, then a scaling
+change); with the table disabled it fails at position 1. `tests/attention_vs_cpu_hip.rs`: the decode attention equals the CPU engine's `attend_ungated` bit for
+bit (three head shapes, 1 to 200 cells; passes). The three real-file parity tests (`moe_real_hip.rs`, `qwen3moe_real_hip.rs`) now assert logit equality to the CPU
+engine instead of a noise floor, and `STRATA_HIP_SPLIT=n` selects the split.

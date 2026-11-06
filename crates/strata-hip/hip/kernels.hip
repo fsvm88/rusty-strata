@@ -63,7 +63,12 @@ struct RopeCfg {
     float mscale;  // attn_factor, times 1 + 0.1 ln(1/freq_scale) when ext_factor != 0
     float corr_low;
     float corr_high;
+    // Device pointer to the host-made table of (cos, sin) pairs, `half` pairs per token row, or null. The host computes the
+    // values with the engine's own `rope_pair_cos_sin`, so they are the CPU engine's bit for bit (the device `cosf`/`sinf`
+    // differ from the host libm in the last bit for about one value in seven).
+    const float* tab;
 };
+static_assert(sizeof(RopeCfg) == 32, "RopeCfg layout: mirrored in lib.rs");
 
 // ggml's `rope_yarn_ramp` at pair index `pair` (the engine's `rope_yarn_ramp`).
 __device__ __forceinline__ float rope_ramp(float low, float high, int pair) {
@@ -604,10 +609,6 @@ __global__ void k_qk_norm_rope(const float* x, const float* gain, int n_head, in
     __syncthreads();
     const int half = n_rot / 2;
     for (int p = t; p < half; p += blockDim.x) {
-        float theta = float(pos);
-        for (int q = 0; q < p; ++q) {
-            theta = fmul(theta, theta_scale);
-        }
         bool extra = false;
         if (sections != nullptr) {
             const int total = sections[0] + sections[1] + sections[2] + sections[3];
@@ -619,7 +620,16 @@ __global__ void k_qk_norm_rope(const float* x, const float* gain, int n_head, in
         }
         float c;
         float sn;
-        rope_cos_sin(rc, extra ? 0.0f : theta, p, &c, &sn);
+        if (rc.tab != nullptr && !extra) {
+            c = rc.tab[(size_t(blockIdx.y) * size_t(half) + size_t(p)) * 2];
+            sn = rc.tab[(size_t(blockIdx.y) * size_t(half) + size_t(p)) * 2 + 1];
+        } else {
+            float theta = float(pos);
+            for (int q = 0; q < p; ++q) {
+                theta = fmul(theta, theta_scale);
+            }
+            rope_cos_sin(rc, extra ? 0.0f : theta, p, &c, &sn);
+        }
         const float x0 = tmp[p];
         const float x1 = tmp[p + half];
         dst[p] = fmaf(x0, c, -fmul(x1, sn));
@@ -641,13 +651,18 @@ __global__ void k_rope(const float* x, int n_head, int hd, int n_rot, int pos0, 
     float* dst = out + row + size_t(h) * size_t(hd);
     const int half = n_rot / 2;
     for (int p = t; p < half; p += blockDim.x) {
-        float theta = float(pos);
-        for (int q = 0; q < p; ++q) {
-            theta = fmul(theta, theta_scale);
-        }
         float c;
         float sn;
-        rope_cos_sin(rc, theta, p, &c, &sn);
+        if (rc.tab != nullptr) {
+            c = rc.tab[(size_t(blockIdx.y) * size_t(half) + size_t(p)) * 2];
+            sn = rc.tab[(size_t(blockIdx.y) * size_t(half) + size_t(p)) * 2 + 1];
+        } else {
+            float theta = float(pos);
+            for (int q = 0; q < p; ++q) {
+                theta = fmul(theta, theta_scale);
+            }
+            rope_cos_sin(rc, theta, p, &c, &sn);
+        }
         const int i0 = interleaved != 0 ? 2 * p : p;
         const int i1 = interleaved != 0 ? 2 * p + 1 : p + half;
         const float x0 = src[i0];
