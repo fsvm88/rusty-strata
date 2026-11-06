@@ -839,3 +839,23 @@ so only the launch counts are comparable, not the kernel times. One control run 
 
 **Not covered.** Qwen3.6 and the `qwen4exp` pack (no files here). The Mixtral and Qwen3 HIP-vs-CPU parity tests fail at the commit before this change
 (see the next addendum, if present): their documented numbers do not reproduce.
+
+## Addendum (fourteenth pass): the Qwen3-30B and Mixtral HIP-vs-CPU real-file parity numbers moved; bisected, not explained
+
+**Observation.** On this machine at `b7d9303` the hand-run real-file parity tests (`tests/moe_real_hip.rs` for Mixtral and the Qwen3-30B test, 6144 MiB, 15 of 48
+and 11 of 32 layers) fail: Qwen3-30B worst relative 1.147e-1 against the 8.309e-2 floor (documented 5.656e-2), Mixtral 2.105e-1 against 1.804e-1 (documented 6.210e-2);
+top-1 agrees on all five tokens. Qwen1.5-MoE passes (7.306e-2). These tests are `#[ignore]` and not in `scripts/ci.sh`, so nothing flagged it.
+
+**Bisect (Qwen3-30B, 205 candidate commits, each built in its own worktree).** Token-1 worst relative: 5.656e-2 up to `7e29566` (the documented value);
+`cd4036a` ("block-parallel K-quant/IQ matvec ... `-ffp-contract=off`") makes it 5.939e-2, makes token 0 exactly 0 (from 6.3e-3) and adds a top-1 flip at token 3
+(HIP 220, CPU 262); `4f8af657` ("exact expf") makes it 1.147e-1 and removes that flip (tokens 2-4 move closer to the CPU: token 4 from 3.97e-2 to 2.63e-2). Every later commit
+up to HEAD gives the same 1.147e-1. Neither commit touched the CPU engine or the test.
+
+**What this does and does not say.** Both commits made the device arithmetic closer to the CPU engine's, and the documented numbers predate them (the
+addendum says so for the real-file numbers). The jump is a single constant value, which suggests one discrete difference (for example a router selection or a
+near-tie) rather than drift. A candidate cause, **not verified**: token 1 is the first token where attention covers more than one cell, and the device
+attention kernel's float order is not the CPU's (`attend_cells` / `dot`), so a small difference there can flip a selection and move one logit a lot.
+Not done: per-layer instrumentation, a revert of only the `expf_libm` call sites, a check that the CPU's tail `exp` equals the host libm `expf` on these inputs.
+
+**Status.** The floors and the documented figures for these two files are stale, and the two tests fail. They were not loosened, because the cause is not shown.
+Device changes since are checked for bit-identity against the previous tree on the real files instead (as in the thirteenth pass).
