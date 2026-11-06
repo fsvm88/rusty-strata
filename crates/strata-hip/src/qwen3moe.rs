@@ -800,6 +800,41 @@ impl Mat {
         y: &Buffer,
         ntok: usize,
     ) -> Result<(), HipError> {
+        self.matvec_rows_impl(hip, experts, x, q8, q8k, y, ntok, false)
+    }
+
+    /// The routed experts of one token at once: row `r` of `y` is `W(expert ids[r]) * x`, for `ntok` slots that all read
+    /// the single activation row `x` (its quantisation `q8` / `q8k` is the one row too). One launch for what
+    /// [`Self::matvec_rows`] does per slot with `experts = (ids, slot, used)` at one token; the arithmetic per row is the same.
+    ///
+    /// # Errors
+    /// As [`Self::matvec_rows`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matvec_slots(
+        &self,
+        hip: &Hip,
+        ids: &Buffer,
+        x: &Buffer,
+        q8: Option<(&Buffer, &Buffer)>,
+        q8k: Option<(&Buffer, &Buffer)>,
+        y: &Buffer,
+        ntok: usize,
+    ) -> Result<(), HipError> {
+        self.matvec_rows_impl(hip, Some((ids, 0, 1)), x, q8, q8k, y, ntok, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_rows_impl(
+        &self,
+        hip: &Hip,
+        experts: Option<(&Buffer, usize, usize)>,
+        x: &Buffer,
+        q8: Option<(&Buffer, &Buffer)>,
+        q8k: Option<(&Buffer, &Buffer)>,
+        y: &Buffer,
+        ntok: usize,
+        broadcast: bool,
+    ) -> Result<(), HipError> {
         if ntok == 0 || ntok > CHUNK_ROWS {
             return Err(HipError::Invalid(format!(
                 "{ntok} token rows outside 1..={CHUNK_ROWS}"
@@ -812,7 +847,13 @@ impl Mat {
             ));
         }
         let sel = |xd_stride: usize| {
-            let s = RowSel::rows(ntok, self.cols, xd_stride, self.rows);
+            // a broadcast activation is one row every output row reads (strides 0)
+            let (x_stride, xd_stride) = if broadcast {
+                (0, 0)
+            } else {
+                (self.cols, xd_stride)
+            };
+            let s = RowSel::rows(ntok, x_stride, xd_stride, self.rows);
             match (experts, &self.table) {
                 (Some((ids, slot, stride)), table) => {
                     let s = s.with_experts(ids, slot, stride, self.per_expert);
@@ -855,7 +896,8 @@ impl Mat {
                     Some(pre) => pre,
                     None => {
                         let (d, qs) = self.q8k.as_ref().expect("checked");
-                        hip.quantize_q8_k(x, d, qs, ntok * self.cols)?;
+                        let rows = if broadcast { 1 } else { ntok };
+                        hip.quantize_q8_k(x, d, qs, rows * self.cols)?;
                         (d, qs)
                     }
                 };
@@ -2221,6 +2263,36 @@ impl HipQwen3Moe<'_> {
                 layer
                     .down
                     .matvec_bucketed(hip, &c.tiles, &c.pq_d, &c.pq_qs, 1, &c.pout, np)?;
+                hip.combine_pairs(&c.ffn, &c.pout, &c.wts, s.used, s.e, n)?;
+            } else if n == 1 && s.used <= CHUNK_ROWS {
+                // one token: the routed experts as `used` rows of one launch per matrix, instead of one launch per slot
+                // and matrix; `combine_pairs` adds the slots in order, as the per-slot axpy does
+                layer
+                    .gate
+                    .matvec_slots(hip, &c.ids, &c.cur, q8a, pre, &c.pgate, s.used)?;
+                layer
+                    .up
+                    .matvec_slots(hip, &c.ids, &c.cur, q8a, pre, &c.pup, s.used)?;
+                silu_mul_rows(hip, &c.pgate, &c.pup, s.ff, s.used)?;
+                if layer.down.wants_q8_0() {
+                    hip.quantize_q8_0(&c.pgate, &c.q8b_d, &c.q8b_s, s.used * s.ff)?;
+                }
+                let down_pre = if layer.down.wants_q8_k() {
+                    hip.quantize_q8_k(&c.pgate, &c.pq_d, &c.pq_qs, s.used * s.ff)?;
+                    Some((&c.pq_d, &c.pq_qs))
+                } else {
+                    None
+                };
+                // row r of `pgate` is slot r's activation: not a broadcast, the expert of row r is `ids[r]`
+                layer.down.matvec_rows_pre(
+                    hip,
+                    Some((&c.ids, 0, 1)),
+                    &c.pgate,
+                    Some((&c.q8b_d, &c.q8b_s)),
+                    down_pre,
+                    &c.pout,
+                    s.used,
+                )?;
                 hip.combine_pairs(&c.ffn, &c.pout, &c.wts, s.used, s.e, n)?;
             } else {
                 hip.fill_zero(&c.ffn, n * s.e)?;
