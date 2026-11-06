@@ -748,6 +748,24 @@ impl Mat {
         )
     }
 
+    /// Whether the matrix reads the Q8_0 quantisation of its input (Q8_0, IQ4_NL and Q2_0 weights).
+    pub(crate) fn wants_q8_0(&self) -> bool {
+        matches!(self.kind, GgmlType::Q8_0 | GgmlType::Iq4Nl | GgmlType::Q2_0)
+    }
+
+    /// Whether the batched matvec quantises its input to Q8_K (the K-quant and IQ kinds with scratch).
+    pub(crate) fn wants_q8_k(&self) -> bool {
+        !matches!(
+            self.kind,
+            GgmlType::F32
+                | GgmlType::F16
+                | GgmlType::Bf16
+                | GgmlType::Q8_0
+                | GgmlType::Iq4Nl
+                | GgmlType::Q2_0
+        ) && self.q8k.is_some()
+    }
+
     /// `ntok` token rows at once: `y[t] = W(expert of row t) * x[t]`, the expert of row `t` read on the device from
     /// `experts = (ids, slot, id_stride)` (expert `ids[t * id_stride + slot]`), or the one matrix when `None`. `q8` is the
     /// Q8_0 quantisation of the `ntok` rows (Q8_0 weights only); the K-quants quantise the rows themselves.
@@ -760,6 +778,25 @@ impl Mat {
         experts: Option<(&Buffer, usize, usize)>,
         x: &Buffer,
         q8: Option<(&Buffer, &Buffer)>,
+        y: &Buffer,
+        ntok: usize,
+    ) -> Result<(), HipError> {
+        self.matvec_rows_pre(hip, experts, x, q8, None, y, ntok)
+    }
+
+    /// [`Self::matvec_rows`] with the Q8_K quantisation of the `ntok` rows of `x` already made by the caller (`q8k`, the
+    /// same bytes the matrix would make itself), which the K-quant kinds read instead of quantising `x` again.
+    ///
+    /// # Errors
+    /// As [`Self::matvec_rows`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matvec_rows_pre(
+        &self,
+        hip: &Hip,
+        experts: Option<(&Buffer, usize, usize)>,
+        x: &Buffer,
+        q8: Option<(&Buffer, &Buffer)>,
+        q8k: Option<(&Buffer, &Buffer)>,
         y: &Buffer,
         ntok: usize,
     ) -> Result<(), HipError> {
@@ -814,8 +851,14 @@ impl Mat {
                 )
             }
             kind if self.q8k.is_some() => {
-                let (d, qs) = self.q8k.as_ref().expect("checked");
-                hip.quantize_q8_k(x, d, qs, ntok * self.cols)?;
+                let (d, qs) = match q8k {
+                    Some(pre) => pre,
+                    None => {
+                        let (d, qs) = self.q8k.as_ref().expect("checked");
+                        hip.quantize_q8_k(x, d, qs, ntok * self.cols)?;
+                        (d, qs)
+                    }
+                };
                 hip.matvec_rows(
                     kind,
                     &self.buf,
@@ -2039,11 +2082,27 @@ impl HipQwen3Moe<'_> {
         let stride = pos0 + n;
         for (il, layer) in self.layers.iter().enumerate() {
             hip.rms_norm_rows(x, &layer.attn_norm, s.e, hp.eps, &c.cur, n)?;
-            hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            // each quantisation of the layer input is made once, and only when a matrix reads it
+            let qkv = [&layer.q, &layer.k, &layer.v];
+            if qkv.iter().any(|m| m.wants_q8_0()) {
+                hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            }
+            let pre = if qkv.iter().any(|m| m.wants_q8_k()) {
+                hip.quantize_q8_k(&c.cur, &c.tq_d, &c.tq_qs, n * s.e)?;
+                Some((&c.tq_d, &c.tq_qs))
+            } else {
+                None
+            };
             let q8a = Some((&c.q8a_d, &c.q8a_s));
-            layer.q.matvec_rows(hip, None, &c.cur, q8a, &c.qraw, n)?;
-            layer.k.matvec_rows(hip, None, &c.cur, q8a, &c.kraw, n)?;
-            layer.v.matvec_rows(hip, None, &c.cur, q8a, &c.vraw, n)?;
+            layer
+                .q
+                .matvec_rows_pre(hip, None, &c.cur, q8a, pre, &c.qraw, n)?;
+            layer
+                .k
+                .matvec_rows_pre(hip, None, &c.cur, q8a, pre, &c.kraw, n)?;
+            layer
+                .v
+                .matvec_rows_pre(hip, None, &c.cur, q8a, pre, &c.vraw, n)?;
             hip.qk_norm_rope_rows(
                 &c.qraw,
                 &layer.q_norm,
@@ -2116,29 +2175,41 @@ impl HipQwen3Moe<'_> {
                     n,
                 )?;
             }
-            hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * s.qdim)?;
+            if layer.o.wants_q8_0() {
+                hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * s.qdim)?;
+            }
             layer
                 .o
                 .matvec_rows(hip, None, &c.att, Some((&c.q8b_d, &c.q8b_s)), mixed, n)?;
             hip.add_inplace(mixed, x, n * s.e)?;
             hip.rms_norm_rows(mixed, &layer.ffn_norm, s.e, hp.eps, &c.cur, n)?;
-            hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            let np = n * s.used;
+            let bucketed = self.offloaded > 0 && bucket_ok(n, s, layer);
+            // the router and (unless bucketed) every slot's gate and up read the same input
+            let ffn_in = [&layer.router, &layer.gate, &layer.up];
+            if ffn_in.iter().any(|m| m.wants_q8_0()) {
+                hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            }
+            let pre = if bucketed || ffn_in.iter().any(|m| m.wants_q8_k()) {
+                hip.quantize_q8_k(&c.cur, &c.tq_d, &c.tq_qs, n * s.e)?;
+                Some((&c.tq_d, &c.tq_qs))
+            } else {
+                None
+            };
             let q8a = Some((&c.q8a_d, &c.q8a_s));
             layer
                 .router
-                .matvec_rows(hip, None, &c.cur, q8a, &c.logits, n)?;
+                .matvec_rows_pre(hip, None, &c.cur, q8a, pre, &c.logits, n)?;
             hip.router_rows(
                 &c.logits, s.experts, s.used, true, &c.probs, &c.ids, &c.wts, n,
             )?;
             if let Some(r) = &self.routes {
                 r.note(hip, il, &c.ids, n, s.used)?;
             }
-            let np = n * s.used;
-            let bucketed = self.offloaded > 0 && bucket_ok(n, s, layer);
             if bucketed {
-                // the expert-bucketed path: each expert's block is read once per tile of up to four pairs
+                // the expert-bucketed path: each expert's block is read once per tile of up to four pairs; `tq` holds the
+                // Q8_K rows of `cur` made above
                 hip.bucket_build(&c.ids, np, s.experts, &c.tiles)?;
-                hip.quantize_q8_k(&c.cur, &c.tq_d, &c.tq_qs, n * s.e)?;
                 layer
                     .gate
                     .matvec_bucketed(hip, &c.tiles, &c.tq_d, &c.tq_qs, s.used, &c.pgate, np)?;
@@ -2157,10 +2228,14 @@ impl HipQwen3Moe<'_> {
                     let route = Some((&c.ids, slot, s.used));
                     layer
                         .gate
-                        .matvec_rows(hip, route, &c.cur, q8a, &c.gate, n)?;
-                    layer.up.matvec_rows(hip, route, &c.cur, q8a, &c.up, n)?;
+                        .matvec_rows_pre(hip, route, &c.cur, q8a, pre, &c.gate, n)?;
+                    layer
+                        .up
+                        .matvec_rows_pre(hip, route, &c.cur, q8a, pre, &c.up, n)?;
                     silu_mul_rows(hip, &c.gate, &c.up, s.ff, n)?;
-                    hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * s.ff)?;
+                    if layer.down.wants_q8_0() {
+                        hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * s.ff)?;
+                    }
                     layer.down.matvec_rows(
                         hip,
                         route,

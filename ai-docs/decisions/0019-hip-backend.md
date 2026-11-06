@@ -822,3 +822,20 @@ total 98.3 ms/token. Per token: kernel time 7.1 ms, gaps between kernels 5.8 ms 
 **Why none is scheduled.** The whole device section is 12.9 ms of a 98 ms token at 256 tokens (17 of 212 ms at 2048): even removing all of it
 leaves the CPU tail, which is where the time is. The realistic gain of candidates 1-3 together is a few ms per token (a few percent), for changes
 in the largest HIP file. Do them if the device share grows (a model with more device layers, or a faster CPU tail); the trace is the starting point.
+
+## Addendum (thirteenth pass): the layer input is quantised once, and dead Q8_0 quantisations are skipped
+
+**Change** (`crates/strata-hip/src/qwen3moe.rs`, the chunk path `step_rows` only; the single-token `step` path is unchanged). The Q8_K rows of a layer
+input are made once into `tq_d/tq_qs` and read by q, k, v (attention input) and by the router, gate and up of every slot (FFN input), through
+`Mat::matvec_rows_pre`; before, each matrix quantised the same input into its own scratch (19 times per layer at 8 used experts). `quantize_q8_0` now runs
+only when a consuming matrix is Q8_0, IQ4_NL or Q2_0 (`Mat::wants_q8_0`); on the Qwen3-30B Q4_K_M file nothing consumed it (it was 165 launches per token).
+The bucketed branch reuses the same `tq` rows instead of quantising again.
+
+**Evidence.** Bit-identical to the commit before it on the three real files that were run (Qwen3-30B Q4_K_M 15 of 48 layers, Qwen1.5-MoE Q2_K 24 of 24,
+Mixtral Q2_K 11 of 32): the same worst-case numbers, run against the old tree. strata-hip 111 passed, strata-server hip 410 passed. Decode, device
+section at 256 tokens: 10.3 and 10.3 ms/token in two plain runs against 13.3 in one plain run of the old tree (and 12.5 in the earlier traced runs);
+traced, it is 992 dispatches per token against about 1416 and 0 `quantize_q8_0` launches against 165, but the trace windows were segmented differently,
+so only the launch counts are comparable, not the kernel times. One control run is thin: treat about 3 ms as the estimate, not a measurement.
+
+**Not covered.** Qwen3.6 and the `qwen4exp` pack (no files here). The Mixtral and Qwen3 HIP-vs-CPU parity tests fail at the commit before this change
+(see the next addendum, if present): their documented numbers do not reproduce.
