@@ -416,12 +416,9 @@ fn attend_cells(
         }
         softmax(&mut scores);
         // one f32 dot per output dimension over the cells, as llama.cpp's V mul_mat (S17c-U12)
-        let mut col = vec![0f32; n_pos];
+        // `vbuf` is the kv head's values transposed (`vbuf[d * n_pos + p]`), so each column is one contiguous slice
         for (d, ov) in o.iter_mut().enumerate() {
-            for (p, c) in col.iter_mut().enumerate() {
-                *c = vbuf[p * hd + d];
-            }
-            *ov = dot(&col, &scores);
+            *ov = dot(&vbuf[d * n_pos..(d + 1) * n_pos], &scores);
         }
         if let Some(gate) = gate {
             for (ov, &gv) in o.iter_mut().zip(&gate[h * hd..(h + 1) * hd]) {
@@ -437,18 +434,28 @@ fn attend_cells(
             .enumerate()
             .with_min_len(32)
             .for_each(|(i, (kb, vb))| fill(i / n_pos, i % n_pos, kb, vb));
+        // transpose once per kv head (not once per query head): column `d` of kv head `kvh` becomes one contiguous run
+        let mut vt = vec![0f32; nkv * hd * n_pos];
+        vt.par_chunks_mut(n_pos).enumerate().for_each(|(i, col)| {
+            let (kvh, d) = (i / hd, i % hd);
+            let base = kvh * n_pos * hd;
+            for (p, c) in col.iter_mut().enumerate() {
+                *c = vbuf[base + p * hd + d];
+            }
+        });
         out.par_chunks_mut(hd).enumerate().for_each(|(h, o)| {
             let kvh = h / group;
             let base = kvh * n_pos * hd;
             head(
                 h,
                 &kbuf[base..base + n_pos * hd],
-                &vbuf[base..base + n_pos * hd],
+                &vt[base..base + n_pos * hd],
                 o,
             );
         });
     } else {
         let (mut kbuf, mut vbuf) = (vec![0f32; n_pos * hd], vec![0f32; n_pos * hd]);
+        let mut vt = vec![0f32; n_pos * hd];
         for kvh in 0..nkv {
             for p in 0..n_pos {
                 let (kb, vb) = (
@@ -457,8 +464,13 @@ fn attend_cells(
                 );
                 fill(kvh, p, kb, vb);
             }
+            for d in 0..hd {
+                for p in 0..n_pos {
+                    vt[d * n_pos + p] = vbuf[p * hd + d];
+                }
+            }
             for h in kvh * group..(kvh + 1) * group {
-                head(h, &kbuf, &vbuf, &mut out[h * hd..(h + 1) * hd]);
+                head(h, &kbuf, &vt, &mut out[h * hd..(h + 1) * hd]);
             }
         }
     }

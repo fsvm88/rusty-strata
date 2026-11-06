@@ -781,3 +781,23 @@ checked the same way afterwards (same two builds; `STRATA_REAL_MIXTRAL`, `STRATA
 about two tokens a second: `47d2f5107b7ea1ec`, `20e6714706fd0e3c`): identical on both builds, tokens included. So all five architectures
 are bit-identical across the change at a context that reaches the parallel path. Not covered: quantised KV formats and the QSA selection
 on a real file (the unit test covers every format and a selection on synthetic data), and prompts past the Swift pack's dense range.
+
+## Addendum (eleventh pass): the value columns are transposed once per kv head
+
+**Profile (`perf`, Qwen3-30B Q4_K_M, 2048 tokens, 24 decode steps, 6144 MiB cap, one run).** In `attend_cells` the per-head closure was
+40.2% of self time, nearly all of it the scalar strided gather `col[p] = vbuf[p * hd + d]` that fed each value dot. The Q4_K matvec
+(`k_block` and dispatch) was about 13.7%, `dot_f32` 4.4%, rayon steal and spin about 10-12%, `KvStore::read` 1.4%. The gather ran once
+per query head, so each kv head's values were gathered `group` times (8 for Qwen3).
+
+**Change.** The values of each kv head are transposed once (`vt[d * n_pos + p]`, parallel over `(kv head, d)`), and each query head dots
+a contiguous column. The dot order is unchanged. The one-thread path transposes once per kv head the same way.
+
+**Evidence.** The parallel-equals-serial unit test passes. The real-file long-context fingerprints (`long_context_real`) are identical to the
+recorded hashes on Qwen1.5-MoE Q2_K, Qwen3-30B Q4_K_M and Mixtral Q2_K (hashes above). Qwen3.6 and the Swift `qwen4exp` pack were NOT
+re-run (the files are not in `/data/rusty-strata-models`); their recorded hashes rest on the tenth pass, and the change is the same
+arithmetic in the same order.
+
+**Speed: modest and not cleanly measured.** One run at 2048 tokens: CPU layers 180.8 ms against 193.1, total 212.2 against 225.8 ms/token
+(about 6%), but the host load average was 7-12 during the run and the run-to-run noise is about 4%, so the gain is real only in direction.
+The profile suggests more than 6% was available from the gather, so the remaining cost is probably the memory traffic of `fill` (dequantise
+the whole cache every token) rather than the gather. Not measured: a profile after the change.
