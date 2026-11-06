@@ -506,7 +506,7 @@ fn the_adaptive_tier_after_a_topic_change_and_the_cost_of_a_pass() {
         }
     };
     eprintln!("topic A, cold start:");
-    phase("A", &a, 3);
+    phase("A", &a, env_u64("STRATA_REAL_TOPIC_A_ROUNDS", 3) as usize);
     let _ = run(&eng, held_a[..2].to_vec(), 1);
     let (da, _, ha, _, _) = held_out(&eng, &held_a, "held-out A after A");
     let (db0, _, hb0, _, _) = held_out(&eng, &held_b, "held-out B after A");

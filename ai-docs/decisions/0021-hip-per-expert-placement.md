@@ -1024,3 +1024,29 @@ that was not measured. The pass time is from the engine's clock around the pass 
 - A device-side swap kernel instead of host-driven copies: unneeded, since the swap is copies and a table upload between
   requests.
 - Keeping the rebuild-and-replay of wgpu: not needed on HIP, because the sequence does not depend on placement.
+
+## Addendum: count decay in the adaptive pass (HIP)
+
+**Measured problem.** The route totals that rank the swap pass were cumulative. On Qwen3-30B Q4_K_M (default budget, adapt every 128 device
+tokens, 8 swaps per layer, one run per setting, about 3 ms/token noise), a 24-round topic-A history made topic B adapt visibly slower than a
+3-round one: first topic-B request 44.8% hits / 46.6 ms/token against 76.1% / 34.5 ms, and it had not caught up after 16 topic-B requests
+(about 2,060 device tokens; the recovery point itself was not measured).
+
+**Change.** At each due pass the HIP engine multiplies the host route totals by 7/8 (`ADAPT_DECAY_NUM/DEN` in `strata-server/src/hip.rs`;
+a use's weight halves after about five passes, roughly 650 device tokens). The pass and the saved profile both see the decayed totals, so
+a saved profile is recency-weighted and its absolute magnitudes are smaller than the raw count of uses. The wgpu engine is unchanged
+(cumulative). The output does not depend on the placement (D8), so this moves speed only.
+
+**After (same harness, `STRATA_REAL_TOPIC_A_ROUNDS` = 3 and 24).**
+
+| | 3 rounds before -> after | 24 rounds before -> after |
+|---|---|---|
+| first topic-B request, hits / ms per token | 76.1% / 34.5 -> 81.6% / 32.4 | 44.8% / 46.6 -> 75.9% / 34.6 |
+| last topic-B round, ms per token | 31-43 -> 31-39 | 39-49 -> 31-40 |
+| held-out B after B, hits / ms per token | 85.5% / 31.3 -> 83.7% / 32.0 | 58.1% / 41.3 -> 82.9% / 32.3 |
+| total swaps | 3421 -> 4644 | 3343 -> 8267 |
+
+**Costs and limits.** The short case is neutral to slightly worse on the held-out metrics (about 2 points of hits, 1-2 ms, inside the
+noise). Swaps rise 36% and 2.5x: more copies, but the passes stay small (total pass time about 1 s over a 287 s run). The 7/8 factor is one
+untuned value on one file; no sweep was run. The `qwen4exp` pack, the stage 5 paths and the wgpu engine were not measured with it. What would
+invalidate this: a workload that alternates topics faster than the half-life would churn more than it gains.

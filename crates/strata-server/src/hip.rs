@@ -923,6 +923,11 @@ impl Drop for HipEngine {
     }
 }
 
+/// The route totals are multiplied by `ADAPT_DECAY_NUM / ADAPT_DECAY_DEN` at each adaptive pass that is due (7/8: the
+/// weight of a use halves after about five passes). Unmeasured as a tuning: one value, one file (ADR 0021 count decay).
+const ADAPT_DECAY_NUM: u64 = 7;
+const ADAPT_DECAY_DEN: u64 = 8;
+
 /// The expert tier of the HIP engine (S08-R013): the device counters are folded into the host totals at each request
 /// end, on unload and on drop, and the profile is saved from the totals. Nothing here runs while the tier is off.
 impl HipEngine {
@@ -1211,7 +1216,7 @@ impl HipEngine {
 
     /// The adaptive pass (S08-R013, ADR 0021 stage 4), run at a request's start. Once `device.expert_adapt_every` device
     /// tokens have been stepped since the last pass, it swaps the hottest non-resident experts in for the coldest resident
-    /// ones, ranked by the cumulative counts (the wgpu engine's rule). It runs before the request holds the handle; an
+    /// ones, ranked by the route totals, which decay by 7/8 at each due pass (the wgpu engine ranks cumulative counts). It runs before the request holds the handle; an
     /// empty count, an unplaced model or a due point not yet reached makes it a no-op.
     ///
     /// A failed pass may have copied some experts without updating their table entries (see `swap_pass`), so the model
@@ -1237,12 +1242,6 @@ impl HipEngine {
             .tier
             .adapt_max_swaps
             .unwrap_or(DEFAULT_EXPERT_ADAPT_MAX_SWAPS);
-        let counts = self
-            .routes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .counts
-            .clone();
         let mut guard = loaded.seq.lock().unwrap_or_else(PoisonError::into_inner);
         let seq = &mut *guard;
         if seq.adapt_tokens < every {
@@ -1250,6 +1249,16 @@ impl HipEngine {
         }
         // the interval restarts whatever the outcome, so a refused or broken pass is not retried on every token
         seq.adapt_tokens = 0;
+        // the totals decay at each due pass (ADR 0021 count decay), so a long history of one topic does not hold the
+        // placement against the next; the pass ranks the decayed counts, and so does the saved profile
+        let counts = {
+            let mut t = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+            for c in &mut t.counts {
+                *c = *c / ADAPT_DECAY_DEN * ADAPT_DECAY_NUM
+                    + *c % ADAPT_DECAY_DEN * ADAPT_DECAY_NUM / ADAPT_DECAY_DEN;
+            }
+            t.counts.clone()
+        };
         if counts.is_empty() || !seq.model.hip().expert_placed() {
             return;
         }

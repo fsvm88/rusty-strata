@@ -672,10 +672,11 @@ fn the_pass_waits_for_the_next_request_and_swaps_toward_the_counts_without_a_pro
         + s1.steps.expert_cache_misses.unwrap_or(0)
         + s2.steps.expert_cache_hits.unwrap_or(0)
         + s2.steps.expert_cache_misses.unwrap_or(0);
-    assert_eq!(
-        engine.expert_routes_total(),
-        uses,
-        "every routed use is in the cumulative counts"
+    // one pass ran, and the totals decay by 7/8 at each due pass (ADR 0021 count decay): fewer than every use, more than half
+    let total = engine.expert_routes_total();
+    assert!(
+        total < uses && total * 2 > uses,
+        "the totals hold the routed uses, decayed once: {total} of {uses}"
     );
     assert!(
         !resident.counting_enabled(),
