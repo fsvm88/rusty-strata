@@ -147,6 +147,33 @@ impl<'a> Matrix<'a> {
         );
     }
 
+    /// [`Self::matvec`] on the calling thread, with no parallel region: every `out[r]` is the same value, bit for bit
+    /// (the same activation quantisation, the same kernel or fallback per row). For callers that already run one task per
+    /// expert, where a region per matrix would cost more than the matrix.
+    pub fn matvec_seq(&self, x: &[f32], out: &mut [f32]) {
+        assert_eq!(x.len(), self.cols);
+        assert_eq!(out.len(), self.rows);
+        if let Some(act) = QAct::for_type(self.ty, x) {
+            for (r, o) in out.iter_mut().enumerate() {
+                *o = act.dot(self.ty, self.row_bytes_of(r));
+            }
+            return;
+        }
+        let quantised = ActQuant::for_type(self.ty).apply(x);
+        let x = quantised.as_slice();
+        let mut scratch = vec![0f32; self.cols];
+        for (r, o) in out.iter_mut().enumerate() {
+            self.row_into(r, &mut scratch);
+            *o = dot(&scratch, x);
+        }
+    }
+
+    /// The stored bytes of all rows.
+    #[must_use]
+    pub fn stored_bytes(&self) -> usize {
+        self.rows * self.row_bytes
+    }
+
     /// `out[t][r] = dot(row r, x[t])` for `t` activation rows (`x` is `t * cols`, `out` is `t * rows`).
     ///
     /// Each weight row is read once for all `t` activations (integer-kernel types: one row decode per output row;

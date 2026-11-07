@@ -200,6 +200,78 @@ fn route_traced(
     (sel, weights)
 }
 
+/// One routed expert's SwiGLU intermediates for one token: what [`routed_expert`] traces, kept for the replay.
+struct ExpertRun {
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    swiglu: Vec<f32>,
+    down: Vec<f32>,
+}
+
+/// The experts whose three matrices together are at most this many bytes run one per task (see [`run_experts`]).
+const EXPERT_TASK_MAX_BYTES: usize = 8 << 20;
+
+/// The SwiGLU FFN of expert `e` on the calling thread: [`routed_expert`]'s arithmetic with [`Matrix::matvec_seq`].
+fn run_expert_seq(r: &RoutedMoe, e: usize, x: &[f32]) -> ExpertRun {
+    let (gate, up, down) = (r.gate.get(e), r.up.get(e), r.down.get(e));
+    let mut g = vec![0f32; gate.rows];
+    let mut u = vec![0f32; up.rows];
+    gate.matvec_seq(x, &mut g);
+    up.matvec_seq(x, &mut u);
+    let gate_out = g.clone();
+    silu_mul(&mut g, &u);
+    let mut out = vec![0f32; down.rows];
+    down.matvec_seq(&g, &mut out);
+    ExpertRun {
+        gate: gate_out,
+        up: u,
+        swiglu: g,
+        down: out,
+    }
+}
+
+/// The selected experts' FFNs for one token, in the order of `ids`. Small experts (a few MB: Qwen3-30B, Qwen1.5-MoE,
+/// Qwen3.6) run one per rayon task with single-threaded matvecs: the 24 or so parallel regions a token would otherwise
+/// open per layer (a matvec each) cost more in wake-ups and stealing than the arithmetic. Big experts (Mixtral) keep the
+/// per-matrix parallelism, where one thread per expert would be the bottleneck. Every output value is the same either
+/// way (`matvec_seq` is `matvec` without the region).
+fn run_experts(r: &RoutedMoe, ids: &[usize], x: &[f32]) -> Vec<ExpertRun> {
+    use rayon::prelude::*;
+    let bytes =
+        r.gate.get(0).stored_bytes() + r.up.get(0).stored_bytes() + r.down.get(0).stored_bytes();
+    if ids.len() >= 2 && bytes <= EXPERT_TASK_MAX_BYTES {
+        return ids.par_iter().map(|&e| run_expert_seq(r, e, x)).collect();
+    }
+    // the per-matrix path: the matrices parallelise, the trace is replayed from the same intermediates
+    ids.iter()
+        .map(|&e| {
+            let mut run = ExpertRun {
+                gate: Vec::new(),
+                up: Vec::new(),
+                swiglu: Vec::new(),
+                down: Vec::new(),
+            };
+            let mut keep = |name: &str, d: &[f32]| match name {
+                "ffn_moe_gate" => run.gate = d.to_vec(),
+                "ffn_moe_up" => run.up = d.to_vec(),
+                "ffn_moe_swiglu" => run.swiglu = d.to_vec(),
+                _ => run.down = d.to_vec(),
+            };
+            let mut out = vec![0f32; r.down.get(e).rows];
+            routed_expert(r, e, x, &mut out, &mut keep);
+            run
+        })
+        .collect()
+}
+
+/// Replays an expert's trace calls, in the order [`routed_expert`] makes them.
+fn replay(run: &ExpertRun, tr: MoeTrace) {
+    tr("ffn_moe_gate", &run.gate);
+    tr("ffn_moe_up", &run.up);
+    tr("ffn_moe_swiglu", &run.swiglu);
+    tr("ffn_moe_down", &run.down);
+}
+
 /// Routed expert `e`'s SwiGLU FFN for one token, written to `out` (no weight applied).
 fn routed_expert(r: &RoutedMoe, e: usize, x: &[f32], out: &mut [f32], tr: MoeTrace) {
     swiglu_ffn(
@@ -291,10 +363,10 @@ pub fn moe_forward_routed_with(
 ) -> (Vec<usize>, Vec<f32>) {
     let (sel, weights) = route_traced(&r.router, x, n_used, norm, &mut *tr);
     out.iter_mut().for_each(|v| *v = 0.0);
-    let mut tmp = vec![0f32; out.len()];
-    for (slot, &e) in sel.iter().enumerate() {
-        routed_expert(r, e, x, &mut tmp, &mut *tr);
-        for (o, &t) in out.iter_mut().zip(&tmp) {
+    let runs = run_experts(r, &sel, x);
+    for (slot, run) in runs.iter().enumerate() {
+        replay(run, &mut *tr);
+        for (o, &t) in out.iter_mut().zip(&run.down) {
             if slot == 0 {
                 *o = t * weights[slot];
             } else {
@@ -320,10 +392,10 @@ pub fn experts_contribution(
     tr: MoeTrace,
 ) {
     assert_eq!(ids.len(), weights.len(), "one weight per expert");
-    let mut tmp = vec![0f32; out.len()];
-    for (e, &w) in ids.iter().zip(weights) {
-        routed_expert(r, *e, x, &mut tmp, &mut *tr);
-        for (o, &t) in out.iter_mut().zip(&tmp) {
+    let runs = run_experts(r, ids, x);
+    for (run, &w) in runs.iter().zip(weights) {
+        replay(run, &mut *tr);
+        for (o, &t) in out.iter_mut().zip(&run.down) {
             *o += t * w;
         }
     }
