@@ -1,0 +1,36 @@
+# 0022: CPU decode: fewer parallel regions, cheaper kernels, and the thread count
+
+Status: built. Measured on one machine (Ryzen 9 5950X, 16 cores / 32 threads, dual-channel DDR4) with one model (Qwen3-30B-A3B Q4_K_M, 15 of 48 layers on the HIP device, the other 33 and the head on the CPU), 256-token context, 16 decoded tokens, a loaded workstation; a few percent of noise. All changes are bit-identical (below).
+
+## Where the time went
+
+The CPU tail was 84-88 of 105-109 ms/token (device 8.5, head 5.5). `perf` showed about a third of it in rayon (epoch pinning, work stealing, wake-up syscalls, the scheduler) on top of the K-quant kernels, because a one-token layer opened about 25 parallel regions (a matvec each: q, k, v, o, the router, and gate, up, down for each of 8 routed experts).
+
+## What changed
+
+| Step | CPU layers, ms/token (32 threads) | Total |
+|---|---|---|
+| start | 84-88 | 105-109 |
+| routed experts one per rayon task, single-threaded matvecs inside (`moe.rs` `run_experts`, `Matrix::matvec_seq`) | 62 | 81 |
+| q, k, v in one `rayon::scope` (`Matrix::matvec_group`) | 61.3 | 80 |
+| Q4_K/Q5_K block sums accumulated in vector lanes, one horizontal sum per block (`simd.rs` `k_block`) | 55.4 | 74 |
+| F32/BF16 rows dequantised in a tight loop (the F32 router matrix, 128 rows x 2048 on every layer, went through a `match` per element); `unpack_scales_mins` inlined | 45.3 | 60 |
+
+About 44% off the token end to end at the default thread count. The expert path keeps the per-matrix parallelism when an expert's three matrices exceed 8 MiB (Mixtral): one thread per expert would be the bottleneck there. Trace callbacks are replayed after the experts finish, in the order the one-at-a-time loop made them.
+
+**Tried and dropped:** capping each matvec region at 8 rayon jobs (worse: 64-69 ms against 61); precomputing the activation sums for the Q4_K/Q5_K mins (bit-identical, no measurable gain: 44.7 against 45.3 ms, so the kernel was bandwidth-bound there).
+
+## The thread count (not changed)
+
+`model.threads` defaults to one worker per logical CPU (S13-R010). On this machine that is not the fastest: CPU layers at the first step above, 32 / 24 / 16 / 12 / 10 / 8 / 7 / 6 / 4 threads gave 61 / 56 / 52 / 50 / 46 / 42 / 51 / 52 / 55 ms, and after all the changes 32 threads give 45 ms against 35 ms at 8. Decode streams about 1 GB of weights a token and a few cores saturate the memory bus; extra workers add wake-ups and share cores with SMT siblings. 8 is also the number of routed experts of this model (one per worker); 7 is much worse. **The default was left as the spec says; `--threads 8` or `model.threads = 8` is about 20% faster here.** `strata tune --threads ...` measures it, but its default sweep is 1, half and all of the logical CPUs and would not find 8.
+
+## Evidence
+
+- CPU fingerprints (`crates/strata-engine/tests/long_context_real.rs`, 300-token prompt plus 8 decode steps) are identical to the recorded hashes on Qwen1.5-MoE, Qwen3-30B and Mixtral after every step.
+- HIP-vs-CPU real-file parity (`moe_real_hip.rs`, `qwen3moe_real_hip.rs`) still asserts logits equal to the CPU engine's bit for bit and passes.
+- New tests: `strata-engine/tests/cpu_decode_paths.rs` (`matvec_seq` and `matvec_group` against `matvec` for every weight type; the routed experts equal on 1, 2, 4 and 8 workers, with the trace order), `strata-gguf/tests/float_rows.rs`. The Q4_K/Q5_K lane-accumulated kernel is covered by the existing `simd_parity.rs`.
+- `scripts/ci.sh` exit 0.
+
+## Not covered
+
+One machine, one model, one context length. Qwen3.6 and `qwen4exp` CPU paths were not timed (no files here). The CPU head (5.5 ms, a 255 MB Q6_K matvec) is at the memory-bandwidth limit and was not changed. A remaining gap to the bandwidth floor (about 1 GB a token, roughly 20 ms at the head's 47 GB/s against 35-45 ms now) is not explained; the attention projections and the router still each open a region.
