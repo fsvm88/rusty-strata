@@ -147,6 +147,18 @@ impl<'a> Matrix<'a> {
         );
     }
 
+    /// Several matrices on the same activation `x` at once: each `jobs[i].1` gets what `jobs[i].0.matvec(x, ..)` would give,
+    /// bit for bit. The matrices are issued inside one `rayon` scope, so the pool wakes once and the small ones (the key and
+    /// value projections) fill the threads the big one leaves idle, instead of three regions one after another.
+    pub fn matvec_group(jobs: &mut [(&Matrix<'_>, &mut [f32])], x: &[f32]) {
+        rayon::scope(|s| {
+            for (m, out) in jobs.iter_mut() {
+                let (m, out): (&Matrix<'_>, &mut [f32]) = (m, out);
+                s.spawn(move |_| m.matvec(x, out));
+            }
+        });
+    }
+
     /// [`Self::matvec`] on the calling thread, with no parallel region: every `out[r]` is the same value, bit for bit
     /// (the same activation quantisation, the same kernel or fallback per row). For callers that already run one task per
     /// expert, where a region per matrix would cost more than the matrix.

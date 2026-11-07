@@ -192,8 +192,11 @@ mod x86 {
         };
         let m4 = _mm256_set1_epi8(0x0F);
         let ones8 = _mm256_set1_epi8(1);
-        let ones16 = _mm256_set1_epi16(1);
-        let (mut total, mut sumi) = (0i32, 0i32);
+        // The sums are exact integers, so they accumulate in vector lanes and are reduced once at the end: the scale
+        // (at most 63) multiplies the i16 pair sums inside `madd_epi16`, which cannot overflow (a pair sum is at most
+        // 31 * 127 * 2, and its product with a scale at most 63 fits an i32 many times over). Integer addition is
+        // associative, so the totals equal the per-product horizontal sums of the scalar kernel exactly.
+        let (mut total, mut sumi) = (_mm256_setzero_si256(), _mm256_setzero_si256());
         for j in 0..4 {
             let q = load32(&ql[j * 32..]);
             let mut lo = _mm256_and_si256(q, m4);
@@ -213,14 +216,32 @@ mod x86 {
             }
             let y_lo = load32_i8(&q8[j * 64..]);
             let y_hi = load32_i8(&q8[j * 64 + 32..]);
-            let lo_s = hsum(_mm256_madd_epi16(_mm256_maddubs_epi16(lo, y_lo), ones16));
-            let hi_s = hsum(_mm256_madd_epi16(_mm256_maddubs_epi16(hi, y_hi), ones16));
-            let s_lo = hsum(_mm256_madd_epi16(_mm256_maddubs_epi16(ones8, y_lo), ones16));
-            let s_hi = hsum(_mm256_madd_epi16(_mm256_maddubs_epi16(ones8, y_hi), ones16));
-            total += i32::from(scales[2 * j]) * lo_s + i32::from(scales[2 * j + 1]) * hi_s;
-            sumi += i32::from(mins[2 * j]) * s_lo + i32::from(mins[2 * j + 1]) * s_hi;
+            let (sc_lo, sc_hi) = (
+                _mm256_set1_epi16(i16::from(scales[2 * j])),
+                _mm256_set1_epi16(i16::from(scales[2 * j + 1])),
+            );
+            let (mn_lo, mn_hi) = (
+                _mm256_set1_epi16(i16::from(mins[2 * j])),
+                _mm256_set1_epi16(i16::from(mins[2 * j + 1])),
+            );
+            total = _mm256_add_epi32(
+                total,
+                _mm256_madd_epi16(_mm256_maddubs_epi16(lo, y_lo), sc_lo),
+            );
+            total = _mm256_add_epi32(
+                total,
+                _mm256_madd_epi16(_mm256_maddubs_epi16(hi, y_hi), sc_hi),
+            );
+            sumi = _mm256_add_epi32(
+                sumi,
+                _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, y_lo), mn_lo),
+            );
+            sumi = _mm256_add_epi32(
+                sumi,
+                _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, y_hi), mn_hi),
+            );
         }
-        (total, sumi)
+        (hsum(total), hsum(sumi))
     }
 
     /// Per-lane sums `lanes[k]` of one Q6_K block, as the scalar `vecdot::q6_block_scalar` (exact i32).

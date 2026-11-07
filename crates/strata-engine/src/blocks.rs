@@ -521,11 +521,13 @@ pub(crate) fn attn_token_layers<'a>(
             vec![0f32; nkv * hd],
             vec![0f32; nkv * hd],
         );
-        l.q.matvec(&cur, &mut qraw);
+        // the three projections read the same activation: one parallel region, not three
+        Matrix::matvec_group(
+            &mut [(l.q, &mut qraw), (l.k, &mut kraw), (l.v, &mut vraw)],
+            &cur,
+        );
         add_bias_slice(&mut qraw, l.bq);
-        l.k.matvec(&cur, &mut kraw);
         add_bias_slice(&mut kraw, l.bk);
-        l.v.matvec(&cur, &mut vraw);
         add_bias_slice(&mut vraw, l.bv);
         if tr.enabled() {
             tr.trace(&format!("Vcur-{il}"), &vraw);
