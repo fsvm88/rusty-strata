@@ -145,6 +145,7 @@ pub fn simd_enabled() -> bool {
 }
 
 /// ggml's six-bit scales and mins of a K-quant, unpacked from 12 bytes (`utmp` shuffling of the C reference).
+#[inline(always)]
 pub(crate) fn unpack_scales_mins(s: &[u8]) -> ([u8; 8], [u8; 8]) {
     let (mut utmp0, mut utmp1, utmp2) = (u32_at(s, 0), u32_at(s, 4), u32_at(s, 8));
     const K1: u32 = 0x3f3f_3f3f;

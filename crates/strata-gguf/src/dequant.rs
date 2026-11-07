@@ -65,6 +65,22 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
             dst: dst.len(),
         });
     }
+    // the plain float types: one tight loop, not a `match` per element (the F32 router matrix is read this way on every layer)
+    match ty {
+        GgmlType::F32 => {
+            for (b, y) in src.as_chunks::<4>().0.iter().zip(dst.iter_mut()) {
+                *y = f32::from_le_bytes(*b);
+            }
+            return Ok(());
+        }
+        GgmlType::Bf16 => {
+            for (b, y) in src.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
+                *y = f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16);
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
     for (b, y) in src.chunks_exact(bb).zip(dst.chunks_exact_mut(be)) {
         match ty {
             GgmlType::F32 => y[0] = f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
