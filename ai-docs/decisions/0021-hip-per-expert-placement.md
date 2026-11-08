@@ -1050,3 +1050,26 @@ a saved profile is recency-weighted and its absolute magnitudes are smaller than
 noise). Swaps rise 36% and 2.5x: more copies, but the passes stay small (total pass time about 1 s over a 287 s run). The 7/8 factor is one
 untuned value on one file; no sweep was run. The `qwen4exp` pack, the stage 5 paths and the wgpu engine were not measured with it. What would
 invalidate this: a workload that alternates topics faster than the half-life would churn more than it gains.
+
+## Addendum: decay sweep (HIP, measured once per setting)
+
+**What was run.** `the_adaptive_tier_after_a_topic_change_and_the_cost_of_a_pass` on the real Qwen3-30B-A3B Q4_K_M file, 7168 MiB of experts, adapt
+every 128 device tokens, at most 8 swaps per layer and pass, one run per setting, 12 GB cap, peak card 10.6 GB. The decay factor was
+varied through a throwaway env hook in a scratch worktree (not in `main`): n/16 for n = 8, 12, 14 (= 7/8, the shipped value), 15, 16 (no decay),
+with 24 and 3 rounds of topic A before the switch.
+
+| decay | A rounds | held-out B after B: hit | held-out A after B: hit (old topic kept) |
+|---|---|---|---|
+| 1/2 | 24 / 3 | 76.4% / 76.4% | 82.2% / 82.2% |
+| 3/4 | 24 / 3 | 81.8% / 81.8% | 82.0% / 81.9% |
+| **7/8** | 24 / 3 | **84.8% / 85.8%** | 83.3% / 83.5% |
+| 15/16 | 24 / 3 | 81.8% / 86.8% | 83.8% / 84.3% |
+| none | 24 / 3 | 60.8% / 86.6% | 73.1% / 85.5% |
+
+**Reading.** 7/8 is the best or within 1 point of the best on both metrics at both lengths; faster decay (1/2, 3/4) forgets too much (-8 / -3 points on B);
+no decay fails after a long topic A (60.8%) as the earlier addendum predicted. 15/16 is a close second. The 7/8 value stays. Hit rate is the
+signal: ms/token moves by up to 5 ms between runs at equal hit rates (the same setting ranged 18-24 ms in held-out B), so it is not used here.
+
+**Limits.** One run per cell, one file, two topics, Qwen3 only; differences of 1-3 points are inside what a second run could change. Not
+measured: `qwen4exp`, Qwen3.6, the wgpu engine, topics that alternate faster than the half-life. Cause desktop VRAM exhaustion:
+the first attempt at this sweep ran the file's three ignored tests in parallel (no `--exact`), about 21 GB against a 16 GB card.
