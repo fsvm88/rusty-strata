@@ -463,6 +463,7 @@ fn the_real_command_refuses_the_device_and_write_flags_before_any_child() {
     let mut cases: Vec<(&[&str], &str)> = vec![
         (&["--write"], "--write needs --config"),
         (&["--kv-resident", "256"], "needs a device other than cpu"),
+        (&["--vram-budget-mib", "4096"], "needs a device other than cpu"),
         (&["--device", "tpu"], "--device"),
     ];
     // without the gpu feature `--device gpu` is refused up front; `scripts/ci.sh` also runs with it, where the

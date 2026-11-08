@@ -279,6 +279,10 @@ struct TuneArgs {
     /// only tried with a device other than cpu.
     #[arg(long, value_name = "off|N,...")]
     kv_resident: Option<String>,
+    /// Device VRAM budget in MiB passed to every device candidate's bench (as `strata bench --vram-budget-mib`). Without
+    /// it a device candidate plans up to the free VRAM minus a 700 MiB reserve.
+    #[arg(long, value_name = "MIB")]
+    vram_budget_mib: Option<u64>,
     /// Write the recommendation into --config (threads, prefill, device.kind, device.kv_resident). A timestamped backup
     /// of the config is kept first. Without it nothing is written.
     #[arg(long)]
@@ -1291,6 +1295,11 @@ fn tune_cmd(a: &TuneArgs) -> Result<(), CliError> {
     }
     let model = a.model.display().to_string();
     let exe = std::env::current_exe()?;
+    if a.vram_budget_mib.is_some() && devices.iter().all(|d| d == "cpu") {
+        return Err(CliError::Usage(
+            "--vram-budget-mib needs a device other than cpu: pass --device gpu, hip or auto with it".into(),
+        ));
+    }
     let cands = tune::candidates(&threads, &prefill, &devices, &kv);
     if cands.is_empty() {
         return Err(CliError::Usage(
@@ -1307,6 +1316,12 @@ fn tune_cmd(a: &TuneArgs) -> Result<(), CliError> {
                 a.gen_tokens,
                 a.reps,
             ))
+            .args(
+                a.vram_budget_mib
+                    .filter(|_| c.device != "cpu")
+                    .into_iter()
+                    .flat_map(|n| ["--vram-budget-mib".to_owned(), n.to_string()]),
+            )
             .stdin(Stdio::null())
             .output()
             .map_err(|e| format!("cannot start the bench: {e}"))?;
