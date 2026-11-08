@@ -932,3 +932,27 @@ Checked against the twelfth-pass trace and the current numbers, for the items th
 - **Expert-bucketed path for Mixtral / Qwen2-MoE: not scheduled.** The Qwen3 gain (prefill about 1.8x) is measured only on the 48/48 offload configuration and only for offloaded experts; with VRAM-resident experts it was not faster. Mixtral Q2_K runs 11 of 32 layers here and Qwen2-MoE 24 of 24 (resident), so neither real file exercises the offloaded-expert prefill. Nothing measured says a user of either file waits on it.
 - **MTP re-measurements (longer or more prompts, sampling modes): not run.** The Swift pack is 68 GB on a 62 GB machine and MTP decodes at about half the plain rate (0.84 against 1.92 tok/s on HIP, fourth pass), so each configuration is tens of minutes per nine requests for a conclusion that more prompts would only refine. Open if wanted.
 - Cross-layer slot rebalancing: designed (ADR 0021 addendum), small expected gain on the one file measured.
+
+## Addendum: MTP on four new prompts, a long prompt and seeded sampling (HIP, Swift IQ2_XS)
+
+**Setup.** `strata serve --device hip --mtp mtp-q2_0.gguf` against plain `strata serve --device hip`, same pack, `device.vram_budget_mib = 5500` (6 of 48 layers on the device, 8192 context), VRAM
+guarded at 12.8 GB (never tripped; the card idled at 2.2 GB afterwards). Four prompts not used before (a hash-map explainer, the fall of Rome, a pasta recipe, and a
+1063-token prompt: a design note to summarise), each greedy and sampled (temperature 0.8, top_p 0.95, seed 7), 144 tokens each, one request per cell, one warm-up. Decode rate = output
+tokens / the server's own decode time; drafts from the `/metrics` totals. Driver: scratch, not in the repo.
+
+| | plain | `--mtp` |
+|---|---|---|
+| greedy decode tok/s, median (min..max) of 4 | 4.78 (4.29..4.87) | 1.88 (1.67..2.17) |
+| sampled decode tok/s, median (min..max) of 4 | 4.58 (4.37..4.76) | 1.74 (1.45..1.89) |
+| greedy acceptance | - | 357 / 651 = 54.8% (by prompt 60%, 50%, 54%, 56%) |
+| sampled acceptance | - | 330 / 735 = 44.9% (by prompt 51%, 43%, 47%, 39%) |
+| text equal to plain | (reference) | **8 of 8**, sampled included (same seed) |
+
+**Reading.** Acceptance is about 55% greedy and 45% sampled, in line with the 47-52% of the earlier runs; the long prompt did not change greedy acceptance (56%) and lowered
+sampled (39%). MTP decodes at about 0.4x the plain rate here, so the finding stands and is stronger than before: the plain rate on this run (4.6-4.8 tok/s) is much higher than
+the 1.92 run (the pack is now cached and the CPU decode fast paths of ADR 0022 landed in between), while the MTP path did not speed up with it. Text equality holds in
+both modes.
+
+**Limits.** One request per cell (no repeats), one pack, one split (6 of 48 layers), 144 tokens. The vocab config (`--mtp-draft-vocab`) was not re-run. The plain sampled requests show a
+first-token time of 0.2-0.3 s on a prompt just served greedy (prefix reuse although `model.prompt_cache = 0` was set), while the MTP runs paid the full prefill each time (227 s for the long one);
+this asymmetry affects first-token times only, not the decode rates above, and is not investigated.
