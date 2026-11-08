@@ -292,8 +292,9 @@ fn the_device_flags_are_checked_before_any_engine_is_built() {
             .output()
             .unwrap()
     };
-    let cases: [(&[&str], &str); 4] = [
+    let cases: [(&[&str], &str); 5] = [
         (&["--device", "tpu"], "--device"),
+        (&["--vram-budget-mib", "4096"], "uses no VRAM"),
         (&["--device", "cpu", "--kv-resident", "4"], "device-only"),
         (&["--kv-resident", "4"], "--device gpu, hip or auto"),
         (

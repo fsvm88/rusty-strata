@@ -230,6 +230,10 @@ struct BenchArgs {
     /// engine has no window and refuses it.
     #[arg(long, value_name = "N")]
     kv_resident: Option<usize>,
+    /// Device VRAM budget in MiB (as config `device.vram_budget_mib`): device engines only. Without it the device
+    /// engine plans up to the free VRAM minus a 700 MiB reserve, which leaves a desktop session little room.
+    #[arg(long, value_name = "MIB")]
+    vram_budget_mib: Option<u64>,
     /// Engine to time: cpu (default), gpu, hip or auto (the device engine when it can run the model, else the CPU
     /// engine with the reason in the report), as `serve --device`. Needs a build with the matching feature.
     #[arg(long, value_name = "cpu|gpu|hip|auto")]
@@ -1047,6 +1051,12 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
             "--kv-resident must be at least 1 cell".into(),
         ));
     }
+    if a.vram_budget_mib.is_some() && device == DeviceKind::Cpu {
+        return Err(CliError::Usage(
+            "--vram-budget-mib: a device budget; the CPU reference engine uses no VRAM. Pass --device gpu, hip or auto"
+                .into(),
+        ));
+    }
     if a.kv_resident.is_some() && device == DeviceKind::Cpu {
         return Err(CliError::Usage(
             "--kv-resident: the KV residency window is device-only (S07-R005); the CPU reference engine has none, \
@@ -1093,7 +1103,7 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
             name: "bench",
             context: ctx,
             vram_reserve_mib: DEFAULT_VRAM_RESERVE_MIB,
-            vram_budget_mib: None,
+            vram_budget_mib: a.vram_budget_mib,
             lookup_draft: draft_len,
             mtp_path: a.mtp.as_deref(),
             kv,
