@@ -913,3 +913,11 @@ own Q8_K scratch (it holds 16 rows) for the `used` rows, and their attention/GDN
 **Not covered.** No real Qwen3.6 or `qwen4exp` file here, so those two are checked on synthetic fixtures only. **No timing was taken** for any of the three: the gain is estimated from the launch count
 (about 40 fewer launches per layer at 8 used experts) and measured only for Qwen3 (fifteenth pass). The Qwen3.6 and `qwen4exp` shared-expert gate still downloads one value per row per layer
 to the host (the CPU's `exp`); that round trip is a separate cost not touched here.
+
+## Eighteenth pass: real-file re-runs after the rope fix and grouped launches
+
+Hand-run, one at a time, under the 12 GB cap, on `b8f6193` (`scripts/ci.sh` exit 0, 87 s):
+- **Qwen3.6-35B-A3B UD-IQ2_M** (`~/src/strata-eval/baseline/`, 11.5 GB; the earlier "no files here" note was stale): `qwen35_real_hip`, budget 6144 MiB (21 of 40 layers) and 11000 MiB (39 of 40): worst relative **0e0**, top-1 5/5 (was 4.479e-2 before the host-made rope table). HIP logits equal the CPU engine bit for bit on this file too. Grouped expert launches (17th) are exercised on a real recurrent file by this run.
+- **`expert_place_real`** (Qwen3-30B Q4_K_M, three placement configs): top-1 16/16, worst 0.000e0 (0.00x the 8.309e-2 floor) in all three.
+- The `Qwen3.8-...-Distill-Q6_K.gguf` in the same directory is a truncated download (515 MB file, tensor data ends at 845 MB): unusable.
+- Still not covered: `qwen4exp` (no pack that fits), Qwen3.6 grouped-launch *timing*.
