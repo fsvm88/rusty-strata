@@ -1073,3 +1073,40 @@ signal: ms/token moves by up to 5 ms between runs at equal hit rates (the same s
 **Limits.** One run per cell, one file, two topics, Qwen3 only; differences of 1-3 points are inside what a second run could change. Not
 measured: `qwen4exp`, Qwen3.6, the wgpu engine, topics that alternate faster than the half-life. Cause desktop VRAM exhaustion:
 the first attempt at this sweep ran the file's three ignored tests in parallel (no `--exact`), about 21 GB against a 16 GB card.
+
+## Addendum: cross-layer slot rebalancing (DESIGN ONLY, not built, not measured)
+
+**Problem.** The cold start gives every layer the same share of slots, and a swap pass only exchanges experts inside a layer
+(`plan_swaps`). A layer whose traffic concentrates on few experts holds slots it does not use; a layer with a flat distribution
+misses. The only real-file evidence is the 4.1-point hit gap between the cold-started tier and a learned profile (50.6% against
+54.7%, "Stage 4 real-file run") and about 1.5 ms/token (46.8 against 48.3), which sits inside the harness spread. **The ceiling of
+this feature on the one file measured is therefore small**; build it only if a second file or a workload shows a larger gap.
+
+**Mechanism (uses only stage 5's segments, D5/D10).** A segment is the unit that moves. A rebalance step is one shrink of layer A
+by its last segment plus one grow of layer B by one segment of the same byte size, so net VRAM is zero and no peak is needed:
+(1) shrink A first (its victim segment's residents are demoted to their pinned homes, then the segment is freed after `hip.sync()`),
+(2) grow B (allocate one segment, copy its chosen experts from their homes, publish the table entries, only then use them).
+This needs `segment_bytes` small enough to be a fraction of a layer: at the 512 MiB default one segment is a whole layer, so
+the step would zero a layer; use 64 MiB (about 25 slots, estimate, Qwen3-30B). A layer keeps at least one segment (K_l >= 1, D5).
+Layers of different slot size (qwen35moe's shared or dense layers) need the bytes, not the count, to match: pick B's grow size
+as the largest whole number of B-segments that is not larger than the bytes freed.
+
+**Rule.** With the decayed route counts (7/8 per pass) sorted per layer, the value of a layer holding s slots is the sum of its top-s
+counts, `V_l(s)`. Loss of A = `V_A(S_A) - V_A(S_A - k_A)`; gain of B = `V_B(S_B + k_B) - V_B(S_B)`, both in routed tokens
+per pass window, with `k` the slots in the segment. Take the pair with the largest `gain - loss` and perform the step only when
+`gain > (1 + h) * loss` with a hysteresis `h` (starting value 0.25, untuned) and at most one step per layer pair per pass; stop at
+the first pass where no pair qualifies. V is concave (counts are sorted), so greedy by marginal value is optimal for the
+byte-equal case and the hysteresis stops oscillation between near-equal layers.
+
+**Cost estimate (not measured).** A swap copy cost about 0.12 ms (384 swaps in 46 ms); a 25-slot segment is then about 3 ms plus
+the allocation and `hip.sync()`, once per qualifying step at a request start, bounded by the same per-pass cap as swaps.
+
+**Tests required before it counts as built.** A synthetic fixture with two layers whose routes are concentrated in one and flat in
+the other (uniform shares must lose on hit rate; the rebalanced placement must reach the learned profile's hit count); logits
+bit-equal across every step (placement never changes a token, as for swaps); net device bytes unchanged within one segment at
+every moment (counted allocations); a shrink-after-grow mutant must fail the peak check; a no-hysteresis mutant must fail an
+oscillation test with two equal layers. Then one real-file run next to the adaptive cold start.
+
+**What would invalidate it.** Evidence that the gap to a learned profile stays within the harness spread on other files; routes that
+change faster than the decay half-life (the rebalance would chase noise, the hysteresis then needs to rise); VRAM budgets so small
+that a layer keeps one segment anyway.
