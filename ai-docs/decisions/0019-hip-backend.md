@@ -921,3 +921,5 @@ Hand-run, one at a time, under the 12 GB cap, on `b8f6193` (`scripts/ci.sh` exit
 - **`expert_place_real`** (Qwen3-30B Q4_K_M, three placement configs): top-1 16/16, worst 0.000e0 (0.00x the 8.309e-2 floor) in all three.
 - The `Qwen3.8-...-Distill-Q6_K.gguf` in the same directory is a truncated download (515 MB file, tensor data ends at 845 MB): unusable.
 - Still not covered: `qwen4exp` (no pack that fits), Qwen3.6 grouped-launch *timing*.
+
+**Shared-expert gate left on the device (same pass).** `model35.rs` and `model4.rs` (one-token and chunk paths) no longer download the gate input, run `silu(z)/z` on the host and upload it: they call the existing `axpy_silu_gate` kernel (glibc `expf` port, the one `moe.rs` already uses). Evidence: `cargo clippy -D warnings` clean, `cargo test -p strata-hip` all pass, the real Qwen3.6 IQ2_M file stays at worst 0e0 through the one-token path. The chunk paths are covered by synthetic tests only, and **no timing was taken** (it removes one sync per layer per chunk; the size of the gain is unmeasured). The `sgate` buffers are gone.

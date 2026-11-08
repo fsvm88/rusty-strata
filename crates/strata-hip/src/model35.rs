@@ -1144,9 +1144,7 @@ fn moe_forward(
     hip.quantize_q8_0(&w.gate, &w.q8d, &w.q8s, n_sh)?;
     moe.sh_down.matvec(hip, None, &w.gate, q8, &w.tmp)?;
     moe.sh_gate_inp.matvec(hip, None, &w.cur, q8, &w.scalar)?;
-    let z = hip.download_f32(&w.scalar, 1)?[0];
-    let gate = strata_engine::ops::silu(z) / z;
-    hip.axpy_weight(&w.ffn, &w.tmp, gate, s.e)?;
+    hip.axpy_silu_gate(&w.ffn, &w.tmp, &w.scalar, s.e, 1)?;
     Ok(())
 }
 
@@ -1363,7 +1361,6 @@ struct Chunk35 {
     wts: Buffer,
     /// The shared expert's gate projection and its `silu(z)/z`, one value per row.
     scalar: Buffer,
-    sgate: Buffer,
     /// One token's routed experts as rows (`used` rows of the expert width, and of the model width for the outputs).
     pgate: Buffer,
     pup: Buffer,
@@ -1413,7 +1410,6 @@ impl Chunk35 {
             ids: hip.alloc(s.used * 4 * cap)?,
             wts: hip.alloc(s.used * 4 * cap)?,
             scalar: f(1)?,
-            sgate: f(1)?,
             pgate: f32_buffer(hip, ff * s.used)?,
             pup: f32_buffer(hip, ff * s.used)?,
             pout: f32_buffer(hip, s.e * s.used)?,
@@ -1428,7 +1424,7 @@ impl Chunk35 {
 impl HipQwen35<'_> {
     /// The token-batched step (see `HipQwen3Moe::step_rows`) for the gated-attention and GDN layers: the matvecs, norms,
     /// rope, attention and MoE run across the token rows; the GDN recurrence runs the tokens in order inside its
-    /// kernels; the gates that use `exp`/`ln` and the shared expert's `silu(z)/z` are computed on the host (one download
+    /// kernels; the gates that use `exp`/`ln` are computed on the host (one download
     /// per layer per chunk) so they are the CPU's. Equal to `tokens.len()` calls of the one-token path.
     fn step_rows(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, HipError> {
         let s = &self.shape;
@@ -1710,14 +1706,8 @@ impl HipQwen35<'_> {
                 .matvec_rows(hip, None, &c.gate, Some((&c.q8b_d, &c.q8b_s)), &c.tmp, n)?;
             moe.sh_gate_inp
                 .matvec_rows(hip, None, &c.cur, q8a, &c.scalar, n)?;
-            // the shared expert's gate `silu(z)/z` on the host (the CPU's `exp`), one value per row
-            let zs = hip.download_f32(&c.scalar, n)?;
-            let gates: Vec<f32> = zs
-                .iter()
-                .map(|&z| strata_engine::ops::silu(z) / z)
-                .collect();
-            hip.upload_f32(&c.sgate, &gates)?;
-            hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.sgate, 0, 1, s.e, n)?;
+            // the shared expert's gate `silu(z)/z` stays on the device (the glibc `expf` port)
+            hip.axpy_silu_gate(&c.ffn, &c.tmp, &c.scalar, s.e, n)?;
             hip.add_inplace(mixed, &c.ffn, n * s.e)?;
             std::mem::swap(&mut x, &mut mixed);
         }

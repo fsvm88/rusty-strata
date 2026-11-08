@@ -1633,9 +1633,7 @@ fn moe4(
     moe.sh_down.matvec(hip, None, &w.gate, q8, &w.tmp)?;
     moe.sh_gate_inp
         .matvec(hip, None, &w.hc_cur, q8, &w.scalar)?;
-    let z = hip.download_f32(&w.scalar, 1)?[0];
-    let gate = strata_engine::ops::silu(z) / z;
-    hip.axpy_weight(&w.ffn, &w.tmp, gate, s.e)?;
+    hip.axpy_silu_gate(&w.ffn, &w.tmp, &w.scalar, s.e, 1)?;
     Ok(())
 }
 
@@ -1935,7 +1933,6 @@ struct Chunk4 {
     ids: Buffer,
     wts: Buffer,
     scalar: Buffer,
-    sgate: Buffer,
     /// One token's routed experts as rows (`used` rows of the expert width, and of the model width for the outputs).
     pgate: Buffer,
     pup: Buffer,
@@ -2000,7 +1997,6 @@ impl Chunk4 {
             ids: hip.alloc(s.used * 4 * cap)?,
             wts: hip.alloc(s.used * 4 * cap)?,
             scalar: f(1)?,
-            sgate: f(1)?,
             pgate: f32_buffer(hip, s.ff * s.used)?,
             pup: f32_buffer(hip, s.ff * s.used)?,
             pout: f32_buffer(hip, s.e * s.used)?,
@@ -2409,13 +2405,8 @@ impl HipQwen4<'_> {
             moe.sh_down.matvec_rows(hip, None, &c.gate, b8, &c.tmp, n)?;
             moe.sh_gate_inp
                 .matvec_rows(hip, None, &c.hc_cur, a8, &c.scalar, n)?;
-            let zs = hip.download_f32(&c.scalar, n)?;
-            let gates: Vec<f32> = zs
-                .iter()
-                .map(|&z| strata_engine::ops::silu(z) / z)
-                .collect();
-            hip.upload_f32(&c.sgate, &gates)?;
-            hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.sgate, 0, 1, s.e, n)?;
+            // the shared expert's gate `silu(z)/z` stays on the device (the glibc `expf` port)
+            hip.axpy_silu_gate(&c.ffn, &c.tmp, &c.scalar, s.e, n)?;
             hip.hc_combine_rows(&c.res, &c.ffn, &c.hc_inject, s.e, s.hc, n)?;
         }
         self.last_selections.clear();
