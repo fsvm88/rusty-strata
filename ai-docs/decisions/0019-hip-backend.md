@@ -923,3 +923,12 @@ Hand-run, one at a time, under the 12 GB cap, on `b8f6193` (`scripts/ci.sh` exit
 - Still not covered: `qwen4exp` (no pack that fits), Qwen3.6 grouped-launch *timing*.
 
 **Shared-expert gate left on the device (same pass).** `model35.rs` and `model4.rs` (one-token and chunk paths) no longer download the gate input, run `silu(z)/z` on the host and upload it: they call the existing `axpy_silu_gate` kernel (glibc `expf` port, the one `moe.rs` already uses). Evidence: `cargo clippy -D warnings` clean, `cargo test -p strata-hip` all pass, the real Qwen3.6 IQ2_M file stays at worst 0e0 through the one-token path. The chunk paths are covered by synthetic tests only, and **no timing was taken** (it removes one sync per layer per chunk; the size of the gain is unmeasured). The `sgate` buffers are gone.
+
+## Addendum: open-list triage (nothing built; reasons recorded)
+
+Checked against the twelfth-pass trace and the current numbers, for the items the README open list still carried:
+
+- **Faster Q6_K kernel: not scheduled.** `k_matvec_q6k_lanes` is 7.6% of 7.1 ms kernel time per token (about 0.5 ms) in a 98 ms token on Qwen3-30B; even a 2x kernel gains about 0.3 ms (0.3%), and it would have to stay bit-identical to the CPU engine. Revisit only if a model puts many more Q6_K layers on the device or the CPU tail shrinks.
+- **Expert-bucketed path for Mixtral / Qwen2-MoE: not scheduled.** The Qwen3 gain (prefill about 1.8x) is measured only on the 48/48 offload configuration and only for offloaded experts; with VRAM-resident experts it was not faster. Mixtral Q2_K runs 11 of 32 layers here and Qwen2-MoE 24 of 24 (resident), so neither real file exercises the offloaded-expert prefill. Nothing measured says a user of either file waits on it.
+- **MTP re-measurements (longer or more prompts, sampling modes): not run.** The Swift pack is 68 GB on a 62 GB machine and MTP decodes at about half the plain rate (0.84 against 1.92 tok/s on HIP, fourth pass), so each configuration is tens of minutes per nine requests for a conclusion that more prompts would only refine. Open if wanted.
+- Cross-layer slot rebalancing: designed (ADR 0021 addendum), small expected gain on the one file measured.
