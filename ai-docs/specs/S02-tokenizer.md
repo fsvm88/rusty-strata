@@ -169,6 +169,14 @@ unchanged. Each requirement's status line says what has been run.
 - **S02-R045 `plain` spans (server extension, not llama.cpp).** `encode_with_plain` (R008) applies to SPM with the same meaning:
   a literal whose first byte lies in a `plain` span is not split, and the search goes on after the literal's end, as for BPE.
   Status: verified (`a_literal_inside_a_plain_span_stays_text`).
+- **S02-R046 Real llama.cpp vocabularies, BPE (gated).** llama.cpp ships `models/ggml-vocab-llama-bpe.gguf` (the Llama-3
+  vocabulary, vocabulary only) with `<file>.inp` (cases split by a `__ggml_vocab_test__` line) and `<file>.out` (one line of
+  ids per case, made by llama.cpp itself with no special parsing and no BOS). `tests/bpe_llama_real.rs` is gated on
+  `STRATA_TEST_LLAMA_BPE_GGUF` (the file is not committed; without the variable it skips) and compares our ids to the `.out` lines.
+  Status: verified on the upstream checkout's files: `ggml-vocab-llama-bpe.gguf` 47 of 47 cases equal; the same test
+  on `ggml-vocab-qwen2.gguf` (47/47) and `ggml-vocab-qwen35.gguf` (51/51) also equal (pre-tokenizers `qwen2`, `qwen35`); a golden with one line altered fails
+  (1 of 47), so the comparison is not vacuous. `gpt-2` and `deepseek-llm` vocabularies are refused (no such pre-tokenizer
+  is shipped). The cases are llama.cpp's short test strings (47), not a corpus: the claim is those cases, not every input.
 
 **Deviations and not implemented (SPM):** no `clean_spaces` (R036); no per-token LSTRIP/RSTRIP attributes and no name-based
 attribute fixups (L3088-3115 match names such as phi-3 and jina, not the llama family) [UNVERIFIED that no llama-family name
