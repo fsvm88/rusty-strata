@@ -166,11 +166,22 @@ async fn metrics_carry_a_hardware_section_that_stays_fresh() {
         "sys/class/drm/card0/device/gpu_busy_percent",
         "88\n",
     );
-    write(d.path(), "proc/stat", "cpu  600 0 0 2900 0 0 0 0\n");
+    // A real /proc/stat advances all the time and `cpu_percent` is a delta between two ticks, so it is a number only on a
+    // tick that saw the counters move. Advance the fake counters on every poll (busy +50, idle +50 per step, 50%) so the
+    // test does not depend on landing its poll inside the one 20 ms tick that saw a single change.
     let mut seen = None;
     // The refresh is 20 ms; the ceiling is generous (20 s) because a loaded machine (many test processes at once under
     // nextest) can starve the reader thread for seconds. The loop leaves as soon as it sees the change.
-    for _ in 0..1000 {
+    for step in 0..1000_u64 {
+        write(
+            d.path(),
+            "proc/stat",
+            &format!(
+                "cpu  {} 0 0 {} 0 0 0 0\n",
+                600 + 50 * step,
+                2900 + 50 * step
+            ),
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
         let m = metrics(&a).await;
         if m["hardware"]["gpus"][0]["busy_percent"] == 88
