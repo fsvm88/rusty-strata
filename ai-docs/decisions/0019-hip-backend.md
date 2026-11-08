@@ -954,5 +954,5 @@ the 1.92 run (the pack is now cached and the CPU decode fast paths of ADR 0022 l
 both modes.
 
 **Limits.** One request per cell (no repeats), one pack, one split (6 of 48 layers), 144 tokens. The vocab config (`--mtp-draft-vocab`) was not re-run. The plain sampled requests show a
-first-token time of 0.2-0.3 s on a prompt just served greedy (prefix reuse although `model.prompt_cache = 0` was set), while the MTP runs paid the full prefill each time (227 s for the long one);
-this asymmetry affects first-token times only, not the decode rates above, and is not investigated.
+first-token time of 0.2-0.3 s on a prompt just served greedy (probably the engine's own prefix reuse, which is separate from `model.prompt_cache`; not verified), while the MTP runs paid the full prefill each time (227 s for the long one);
+this asymmetry affects first-token times only, not the decode rates above, and was not checked further.
