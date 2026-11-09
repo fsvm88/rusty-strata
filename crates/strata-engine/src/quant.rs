@@ -117,6 +117,7 @@ impl ActQuant {
             | GgmlType::Iq3S
             | GgmlType::Iq2S
             | GgmlType::Iq4Xs
+            | GgmlType::Iq1S
             | GgmlType::Iq1M => Self::Q8K,
             GgmlType::Q8_0
             | GgmlType::Q4_0

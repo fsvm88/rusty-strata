@@ -959,7 +959,7 @@ impl Mat {
             GgmlType::I32 => Err(HipError::Invalid(
                 "an integer index table is not a weight matrix".into(),
             )),
-            GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 => {
+            GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Iq1S => {
                 Err(HipError::Invalid(
                     "the legacy Q4_0/Q4_1/Q5_0/Q5_1 blocks have no HIP kernel (S01-R030, CPU engine only)".into(),
                 ))

@@ -89,6 +89,7 @@ pub fn has_kernel(ty: GgmlType) -> bool {
             | GgmlType::Iq4Xs
             | GgmlType::Iq2S
             | GgmlType::Iq3S
+            | GgmlType::Iq1S
             | GgmlType::Iq1M
     )
 }
@@ -156,6 +157,7 @@ pub fn vec_dot_scalar(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<
         GgmlType::Iq4Xs => iq4_xs(row, d, qs),
         GgmlType::Iq2S => iq2_s(row, d, qs),
         GgmlType::Iq3S => iq3_s(row, d, qs),
+        GgmlType::Iq1S => iq1_s(row, d, qs),
         GgmlType::Iq1M => iq1_m(row, d, qs),
         _ => return None,
     })
@@ -714,6 +716,37 @@ pub(crate) fn iq1_m_dot_with(
             (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
         let (sumi1, sumi2) = sums(b, &qs[i * QK_K..(i + 1) * QK_K]);
         sumf += f16_to_f32(scale) * d[i] * (sumi1 as f32 + DELTA * sumi2 as f32);
+    }
+    sumf
+}
+
+/// IQ1_S weights (50-byte blocks) against Q8_K activations, as ggml's `ggml_vec_dot_iq1_s_q8_K` generic kernel: per 32-value
+/// sub-block `ls = 2*scale3 + 1`, the exact integer sums of grid x activation (`sumi`) and of the activations signed by the
+/// sub-block's delta (`sumi1`); the block gives `d * y.d * (sumi + 0.125 * sumi1)`.
+fn iq1_s(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+    let mut sumf = 0f32;
+    for (i, b) in row.as_chunks::<50>().0.iter().enumerate() {
+        let q8 = &qs[i * QK_K..(i + 1) * QK_K];
+        let (mut sumi, mut sumi1) = (0i32, 0i32);
+        for ib in 0..8 {
+            let qh = u16::from_le_bytes([b[34 + 2 * ib], b[35 + 2 * ib]]);
+            let ls = 2 * i32::from((qh >> 12) & 7) + 1;
+            let delta = if qh & 0x8000 != 0 { -1i32 } else { 1 };
+            let (mut l1, mut l2) = (0i32, 0i32);
+            for l in 0..4 {
+                let idx = usize::from(b[2 + ib * 4 + l]) | (usize::from((qh >> (3 * l)) & 7) << 8);
+                let grid = IQ1S_GRID[idx].to_le_bytes();
+                let y = &q8[ib * 32 + l * 8..][..8];
+                for j in 0..8 {
+                    l1 += i32::from(y[j]) * i32::from(grid[j] as i8);
+                    l2 += i32::from(y[j]);
+                }
+            }
+            sumi += ls * l1;
+            sumi1 += ls * l2 * delta;
+        }
+        let dw = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        sumf += dw * d[i] * (sumi as f32 + 0.125 * sumi1 as f32);
     }
     sumf
 }

@@ -13,7 +13,7 @@ use strata_gguf::vecdot::has_kernel;
 use strata_gguf::{GgmlType, GgufError, dequantize_row};
 
 /// (id, type, elems per block, bytes per block) as written in S01's block-format table and R021-R023, R026, R027.
-const S01_TYPES: [(u32, GgmlType, usize, usize); 23] = [
+const S01_TYPES: [(u32, GgmlType, usize, usize); 24] = [
     (0, GgmlType::F32, 1, 4),
     (1, GgmlType::F16, 1, 2),
     (30, GgmlType::Bf16, 1, 2),
@@ -31,6 +31,7 @@ const S01_TYPES: [(u32, GgmlType, usize, usize); 23] = [
     (14, GgmlType::Q6K, 256, 210),
     (16, GgmlType::Iq2Xxs, 256, 66),
     (18, GgmlType::Iq3Xxs, 256, 98),
+    (19, GgmlType::Iq1S, 256, 50),
     (20, GgmlType::Iq4Nl, 32, 18),
     (21, GgmlType::Iq3S, 256, 110),
     (22, GgmlType::Iq2S, 256, 82),

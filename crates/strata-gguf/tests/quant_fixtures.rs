@@ -347,3 +347,32 @@ fn q4_0_and_q5_0_kernels_agree_with_the_dequantised_dot() {
         );
     }
 }
+
+// covers S01-R031
+#[test]
+fn iq1_s() {
+    check("iq1_s.bin");
+}
+
+// covers S01-R031
+/// The IQ1_S integer kernel against the dequantised row dotted with the dequantised Q8_K activation.
+#[test]
+fn iq1_s_kernel_agrees_with_the_dequantised_dot() {
+    use strata_gguf::vecdot::{has_kernel, vec_dot_scalar};
+    let (ty, be, bb, inp, w) = load("iq1_s.bin");
+    let t = GgmlType::from_id(ty).unwrap();
+    assert!(has_kernel(t));
+    let nb = inp.len() / bb;
+    let d: Vec<f32> = (0..nb).map(|i| 0.01 + 0.002 * (i % 7) as f32).collect();
+    let qs: Vec<i8> = (0..nb * be)
+        .map(|i| ((i * 37 + 11) % 255) as i32 as i8)
+        .collect();
+    let got = vec_dot_scalar(t, &inp, &d, &qs).unwrap();
+    let term = |i: usize| f64::from(w[i]) * f64::from(d[i / be]) * f64::from(qs[i]);
+    let want: f64 = (0..nb * be).map(term).sum();
+    let scale: f64 = (0..nb * be).map(|i| term(i).abs()).sum();
+    assert!(
+        (f64::from(got) - want).abs() <= 1e-5 * scale,
+        "kernel {got} vs dequantised dot {want}"
+    );
+}

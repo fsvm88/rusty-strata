@@ -41,6 +41,8 @@ pub enum GgmlType {
     Iq2S,
     /// 4-bit non-linear, 256 per block (id 23).
     Iq4Xs,
+    /// i-quant 1.56 bpw (id 19).
+    Iq1S,
     /// i-quant 1.75 bpw (id 29).
     Iq1M,
     /// bfloat16 (id 30).
@@ -74,6 +76,7 @@ impl GgmlType {
             14 => Self::Q6K,
             16 => Self::Iq2Xxs,
             18 => Self::Iq3Xxs,
+            19 => Self::Iq1S,
             20 => Self::Iq4Nl,
             21 => Self::Iq3S,
             22 => Self::Iq2S,
@@ -105,6 +108,7 @@ impl GgmlType {
             Self::Q6K => 14,
             Self::Iq2Xxs => 16,
             Self::Iq3Xxs => 18,
+            Self::Iq1S => 19,
             Self::Iq4Nl => 20,
             Self::Iq3S => 21,
             Self::Iq2S => 22,
@@ -140,6 +144,7 @@ impl GgmlType {
             | Self::Iq3S
             | Self::Iq2S
             | Self::Iq4Xs
+            | Self::Iq1S
             | Self::Iq1M => 256,
         }
     }
@@ -166,6 +171,7 @@ impl GgmlType {
             Self::Iq3S => 110,
             Self::Iq2S => 82,
             Self::Iq4Xs => 136,
+            Self::Iq1S => 50,
             Self::Iq1M => 56,
         }
     }
@@ -192,6 +198,7 @@ impl GgmlType {
             Self::Iq3S => "IQ3_S",
             Self::Iq2S => "IQ2_S",
             Self::Iq4Xs => "IQ4_XS",
+            Self::Iq1S => "IQ1_S",
             Self::Iq1M => "IQ1_M",
             Self::Bf16 => "BF16",
             Self::Mxfp4 => "MXFP4",

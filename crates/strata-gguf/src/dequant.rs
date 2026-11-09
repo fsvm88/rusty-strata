@@ -113,6 +113,7 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
             GgmlType::Iq2S => iq2_s(b, y),
             GgmlType::Iq3S => iq3_s(b, y),
             GgmlType::Iq3Xxs => iq3_xxs(b, y),
+            GgmlType::Iq1S => iq1_s(b, y),
             GgmlType::Iq1M => iq1_m(b, y),
         }
     }
@@ -302,6 +303,22 @@ fn iq3_s(b: &[u8], y: &mut [f32]) {
             }
             qo += 8;
             so += 4;
+        }
+    }
+}
+
+fn iq1_s(b: &[u8], y: &mut [f32]) {
+    let d = rd_f16(b, 0);
+    for ib in 0..8 {
+        let qh = rd_u16(b, 34 + 2 * ib);
+        let dl = d * (2 * ((qh >> 12) & 7) + 1) as f32;
+        let delta = if qh & 0x8000 != 0 { -0.125f32 } else { 0.125 };
+        for l in 0..4 {
+            let idx = usize::from(b[2 + ib * 4 + l]) | (usize::from((qh >> (3 * l)) & 7) << 8);
+            let grid = IQ1S_GRID[idx].to_le_bytes();
+            for j in 0..8 {
+                y[ib * 32 + l * 8 + j] = dl * (f32::from(grid[j] as i8) + delta);
+            }
         }
     }
 }
