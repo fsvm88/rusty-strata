@@ -22,6 +22,8 @@ pub const DEFAULT_REPS: usize = 2;
 pub struct Candidate {
     /// `--threads`.
     pub threads: usize,
+    /// `--cpu-set` (`ccd` or `ccd-smt`), or `None` for no pinning.
+    pub cpu_set: Option<String>,
     /// `--prefill` as the user wrote it (`auto` or a number).
     pub prefill: String,
     /// `--device`: `cpu`, `gpu`, `hip` or `auto` (S14-R024).
@@ -47,26 +49,6 @@ pub fn physical_cores() -> Option<usize> {
         }
     }
     (!seen.is_empty()).then_some(seen.len())
-}
-
-/// The default thread counts: 1, a quarter and half of the logical CPUs, the physical cores (when known) and all the
-/// logical CPUs, sorted and without repeats (S14-R024). The quarter and the physical count matter on chips whose L3 is
-/// split per core complex, where fewer threads can beat all of them; SMT siblings often add little to a
-/// memory-bound decode.
-#[must_use]
-pub fn default_threads(logical: usize, physical: Option<usize>) -> Vec<usize> {
-    let mut v = vec![
-        1,
-        (logical / 4).max(1),
-        (logical / 2).max(1),
-        logical.max(1),
-    ];
-    if let Some(p) = physical.filter(|&p| p >= 1 && p <= logical) {
-        v.push(p);
-    }
-    v.sort_unstable();
-    v.dedup();
-    v
 }
 
 /// Parses `--threads 1,4,8`: each value 1 to 256.
@@ -191,13 +173,13 @@ pub fn parse_kv_resident_list(text: &str) -> Result<Vec<Option<usize>>, String> 
 /// with a device other than `cpu` (the CPU engine has no window), so those pairs are not made.
 #[must_use]
 pub fn candidates(
-    threads: &[usize],
+    threads: &[(usize, Option<String>)],
     prefill: &[String],
     devices: &[String],
     kv: &[Option<usize>],
 ) -> Vec<Candidate> {
     let mut out = Vec::new();
-    for &t in threads {
+    for (t, set) in threads {
         for p in prefill {
             for d in devices {
                 for &k in kv {
@@ -205,7 +187,8 @@ pub fn candidates(
                         continue;
                     }
                     out.push(Candidate {
-                        threads: t,
+                        threads: *t,
+                        cpu_set: set.clone(),
                         prefill: p.clone(),
                         device: d.clone(),
                         kv_resident: k,
@@ -237,6 +220,10 @@ pub fn bench_args(
         "--device".into(),
         c.device.clone(),
     ];
+    if let Some(s) = &c.cpu_set {
+        args.push("--cpu-set".into());
+        args.push(s.clone());
+    }
     if let Some(n) = c.kv_resident {
         args.push("--kv-resident".into());
         args.push(n.to_string());
@@ -372,6 +359,10 @@ pub struct Asked {
 pub fn config_edits(c: &Candidate, asked: Asked) -> Vec<Edit> {
     let mut out = vec![
         Edit::Int("model.threads", c.threads as i64),
+        match &c.cpu_set {
+            Some(s) => Edit::Str("model.cpu_set", s.clone()),
+            None => Edit::Unset("model.cpu_set"),
+        },
         // a number is written bare; the word auto is quoted (the field table takes either, S14-R024)
         match c.prefill.parse::<i64>() {
             Ok(n) => Edit::Int("model.prefill", n),
@@ -529,6 +520,7 @@ pub fn to_json(model: &str, outcomes: &[Outcome], written: Option<&Written>) -> 
         "model": model,
         "candidates": outcomes.iter().map(|o| json!({
             "threads": o.candidate.threads,
+            "cpu_set": o.candidate.cpu_set,
             "prefill": o.candidate.prefill,
             "device": o.candidate.device,
             "kv_resident": o.candidate.kv_resident,
@@ -538,6 +530,7 @@ pub fn to_json(model: &str, outcomes: &[Outcome], written: Option<&Written>) -> 
         })).collect::<Vec<_>>(),
         "recommended": rec.map(|o| json!({
             "threads": o.candidate.threads,
+            "cpu_set": o.candidate.cpu_set,
             "prefill": o.candidate.prefill,
             "device": o.candidate.device,
             "kv_resident": o.candidate.kv_resident,
@@ -561,7 +554,7 @@ pub fn render_human(
     let _ = writeln!(out, "strata tune: {model}");
     let _ = writeln!(
         out,
-        "threads  prefill   device  window     decode tok/s  prefill tok/s  note"
+        "threads  cpu-set  prefill   device  window     decode tok/s  prefill tok/s  note"
     );
     for o in outcomes {
         let fmt = |v: Option<f64>| v.map_or("-".to_owned(), |x| format!("{x:.2}"));
@@ -572,8 +565,9 @@ pub fn render_human(
             .map_or("full".to_owned(), |n| n.to_string());
         let _ = writeln!(
             out,
-            "{:<8} {:<9} {:<7} {:<10} {:>12}  {:>13}  {note}",
+            "{:<8} {:<8} {:<9} {:<7} {:<10} {:>12}  {:>13}  {note}",
             o.candidate.threads,
+            o.candidate.cpu_set.as_deref().unwrap_or("-"),
             o.candidate.prefill,
             o.candidate.device,
             window,
@@ -589,10 +583,18 @@ pub fn render_human(
                 .map_or(String::new(), |n| format!(" --kv-resident {n}"));
             let _ = writeln!(
                 out,
-                "recommended: --threads {} --prefill {} --device {}{window}",
-                c.threads, c.prefill, c.device
+                "recommended: --threads {} {}--prefill {} --device {}{window}",
+                c.threads,
+                c.cpu_set
+                    .as_ref()
+                    .map_or(String::new(), |s| format!("--cpu-set {s} ")),
+                c.prefill,
+                c.device
             );
             let _ = writeln!(out, "config:      model.threads = {}", c.threads);
+            if let Some(s) = &c.cpu_set {
+                let _ = writeln!(out, "             model.cpu_set = \"{s}\"");
+            }
             // the field table takes a whole number or the quoted word "auto" (strata_config::fields)
             let prefill = if c.prefill == "auto" {
                 "\"auto\"".to_owned()

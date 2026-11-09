@@ -86,6 +86,10 @@ enum Cmd {
         /// Also config model.threads.
         #[arg(long)]
         threads: Option<usize>,
+        /// Pin the worker threads to one L3 cache domain: `ccd` (one thread per core) or `ccd-smt` (every logical CPU
+        /// of it). Same text. Also config model.cpu_set. See `strata tune`.
+        #[arg(long, value_name = "SET")]
+        cpu_set: Option<String>,
         #[command(flatten)]
         rope: RopeFlags,
         /// Draw sampled tokens by Gumbel-max (spec S05-R010) instead of the Philox draw. Greedy is unchanged.
@@ -220,6 +224,9 @@ struct BenchArgs {
     /// CPU worker threads (default: one per logical CPU). Process-wide, set once.
     #[arg(long)]
     threads: Option<usize>,
+    /// Pin the worker threads to one L3 cache domain: `ccd` or `ccd-smt` (see `strata tune`).
+    #[arg(long, value_name = "SET")]
+    cpu_set: Option<String>,
     /// Prompt tokens per prefill pass: a number, or `auto` (default).
     #[arg(long)]
     prefill: Option<String>,
@@ -257,7 +264,7 @@ struct TuneArgs {
     /// GGUF model (first shard of a split model).
     #[arg(long)]
     model: PathBuf,
-    /// Thread counts to try, comma-separated (default: 1, a quarter and half of the CPUs, the physical cores, all CPUs).
+    /// Thread counts to try, comma-separated (default: one cache domain with one thread per core, the same domain with all its threads, all physical cores, all CPUs; the first two only on a machine with several L3 domains).
     #[arg(long)]
     threads: Option<String>,
     /// Prefill settings to try, comma-separated: `auto` and/or token counts (default: auto).
@@ -560,6 +567,9 @@ struct LaunchArgs {
     /// CPU worker threads, 1 to 256 (default: one per logical CPU; spec S13-R010).
     #[arg(long)]
     threads: Option<usize>,
+    /// Pin the worker threads to one L3 cache domain: `ccd` or `ccd-smt`, forwarded to `serve`.
+    #[arg(long, value_name = "SET")]
+    cpu_set: Option<String>,
     /// Draw sampled tokens by Gumbel-max (spec S05-R010). Greedy is unchanged.
     #[arg(long)]
     gumbel: bool,
@@ -781,6 +791,7 @@ fn main() -> ExitCode {
             mtp_draft_vocab,
             spec_min_p,
             threads,
+            cpu_set,
             rope,
             gumbel,
             device,
@@ -802,6 +813,7 @@ fn main() -> ExitCode {
             mtp_draft_vocab,
             spec_min_p,
             threads,
+            cpu_set.as_deref(),
             &rope,
             gumbel,
             device.as_deref(),
@@ -1088,7 +1100,9 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
         parse_prefill(&prefill_text).map_err(|e| CliError::Usage(format!("--prefill: {e}")))?;
     let kv_text = a.kv.clone().unwrap_or_else(|| "f32".into());
     let kv = KvFormat::parse(&kv_text).map_err(|e| CliError::Usage(format!("--kv: {e}")))?;
-    if let Some(n) = a.threads {
+    let threads =
+        strata_cli::cpuset::apply(a.cpu_set.as_deref(), a.threads).map_err(CliError::Usage)?;
+    if let Some(n) = threads {
         strata_engine::threads::init_global_pool(n).map_err(CliError::Usage)?;
     }
     let draft_len = a.lookup_draft.unwrap_or(if a.mtp.is_some() {
@@ -1188,7 +1202,7 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
     };
     let settings = Settings {
         model: model_path.display().to_string(),
-        threads: a.threads,
+        threads,
         prefill: prefill_text,
         kv: kv_text,
         draft_len,
@@ -1258,8 +1272,13 @@ fn tune_cmd(a: &TuneArgs) -> Result<(), CliError> {
     use strata_cli::tune::{self, Candidate};
     let json = wants_json(&a.output)?;
     let threads = match &a.threads {
-        Some(t) => tune::parse_threads(t).map_err(CliError::Usage)?,
-        None => tune::default_threads(
+        Some(t) => tune::parse_threads(t)
+            .map_err(CliError::Usage)?
+            .into_iter()
+            .map(|n| (n, None))
+            .collect(),
+        None => strata_cli::cpuset::default_layouts(
+            &strata_cli::cpuset::detect(),
             std::thread::available_parallelism().map_or(1, |n| n.get()),
             tune::physical_cores(),
         ),
@@ -1830,6 +1849,9 @@ fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     if let Some(n) = a.threads {
         cmd.arg("--threads").arg(n.to_string());
     }
+    if let Some(s) = &a.cpu_set {
+        cmd.arg("--cpu-set").arg(s);
+    }
     if let Some(p) = &mtp_path {
         cmd.arg("--mtp").arg(p);
     }
@@ -2314,6 +2336,7 @@ fn serve(
     mtp_draft_vocab: Option<PathBuf>,
     spec_min_p: Option<f64>,
     threads: Option<usize>,
+    cpu_set: Option<&str>,
     rope: &RopeFlags,
     gumbel: bool,
     device: Option<&str>,
@@ -2453,6 +2476,11 @@ fn serve(
     // the worker threads: the flag, else the config, else one per logical CPU (spec S13-R010). Set before any parallel
     // work, because rayon fixes its global pool at first use.
     let threads = threads.or_else(|| cfg.and_then(|c| c.model.threads).map(|n| n as usize));
+    let cpu_set = cpu_set
+        .map(str::to_owned)
+        .or_else(|| cfg.and_then(|c| c.model.cpu_set.clone()));
+    let threads =
+        strata_cli::cpuset::apply(cpu_set.as_deref(), threads).map_err(CliError::Usage)?;
     if let Some(n) = threads {
         strata_engine::threads::init_global_pool(n).map_err(CliError::Usage)?;
     }

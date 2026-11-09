@@ -148,6 +148,7 @@ pub(crate) static FIELDS: &[Field] = &[
     f("model.prompt_cache_tail", Kind::Bool),
     f("model.cache_message_boundary", Kind::Bool),
     f("model.threads", Kind::Int(1, Some(256))),
+    f("model.cpu_set", Kind::Enum(&["ccd", "ccd-smt"])),
     f(
         "model.rope_scaling",
         Kind::Enum(&["none", "linear", "yarn"]),

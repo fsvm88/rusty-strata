@@ -105,6 +105,8 @@ pub struct ModelCfg {
     pub cache_message_boundary: Option<bool>,
     /// CPU worker threads, 1 to 256 (spec S13-R010). Unset = one per logical CPU. Never changes the text.
     pub threads: Option<u64>,
+    /// Pin the worker threads to one L3 cache domain: `ccd` or `ccd-smt` (spec S13-R010). Never changes the text.
+    pub cpu_set: Option<String>,
     /// Rope scaling type: `none`, `linear` or `yarn` (spec S20).
     pub rope_scaling: Option<String>,
     /// The extension factor for `linear`/`yarn` (>= 1).

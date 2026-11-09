@@ -4,6 +4,7 @@ pub mod bench;
 pub mod bench_url;
 pub mod catalog;
 pub mod connect;
+pub mod cpuset;
 pub mod doctor;
 pub mod download;
 pub mod launch;

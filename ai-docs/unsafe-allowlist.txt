@@ -5,6 +5,7 @@ crates/strata-gguf/src/simd.rs          AVX2 intrinsics for the integer dot kern
 crates/strata-server/src/cpu.rs         weights borrow the mapping owned next to them (drop order documented)
 crates/strata-server/src/mcp.rs         killpg(2) to end a stdio server's process group
 crates/strata-cli/src/runstate.rs       kill(2) on a validated pid
+crates/strata-cli/src/cpuset.rs          sched_setaffinity(2) to pin the process to one cache domain (ADR 0022 addendum)
 crates/strata-cli/src/download.rs       statvfs(3), flock(2)
 crates/strata-cli/src/main.rs           pre_exec(setsid) to detach the launched server
 crates/strata-cli/tests/download.rs     flock(2) in a test

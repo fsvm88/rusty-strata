@@ -8,8 +8,8 @@ use std::process::Command;
 
 use strata_cli::tune::{
     self, Asked, Candidate, Edit, Outcome, best, candidates, check_config, config_edits,
-    default_threads, device_built, parse_child, parse_devices, parse_kv_resident_list,
-    parse_prefill_list, parse_threads, physical_cores, sweep, utc_stamp, write_config,
+    device_built, parse_child, parse_devices, parse_kv_resident_list, parse_prefill_list,
+    parse_threads, physical_cores, sweep, utc_stamp, write_config,
 };
 
 /// Both keys asked for: the write may touch `device.kind` and the window.
@@ -21,6 +21,7 @@ const ALL: Asked = Asked {
 fn cand(threads: usize, prefill: &str) -> Candidate {
     Candidate {
         threads,
+        cpu_set: None,
         prefill: prefill.into(),
         device: "cpu".into(),
         kv_resident: None,
@@ -30,6 +31,7 @@ fn cand(threads: usize, prefill: &str) -> Candidate {
 fn dev(threads: usize, device: &str, kv: Option<usize>) -> Candidate {
     Candidate {
         threads,
+        cpu_set: None,
         prefill: "auto".into(),
         device: device.into(),
         kv_resident: kv,
@@ -62,19 +64,13 @@ fn the_thread_and_prefill_lists_are_parsed_and_checked() {
         vec!["auto".to_owned(), "256".to_owned()]
     );
     assert!(parse_prefill_list("0").unwrap_err().contains("--prefill"));
-    assert_eq!(default_threads(8, None), vec![1, 2, 4, 8]);
-    assert_eq!(default_threads(1, None), vec![1]);
-    assert_eq!(default_threads(3, None), vec![1, 3]);
-    assert_eq!(default_threads(32, Some(16)), vec![1, 8, 16, 32]);
-    assert_eq!(default_threads(32, Some(99)), vec![1, 8, 16, 32]);
-    assert_eq!(default_threads(16, Some(12)), vec![1, 4, 8, 12, 16]);
 }
 
 // covers S14-R024
 #[test]
 fn every_thread_and_prefill_pair_is_a_candidate_in_order() {
     let c = candidates(
-        &[1, 2],
+        &[(1, None), (2, None)],
         &["auto".into(), "64".into()],
         &["cpu".into()],
         &[None],
@@ -317,7 +313,7 @@ fn devices_and_windows_are_parsed_and_only_built_kinds_are_offered() {
 #[test]
 fn a_window_is_only_paired_with_a_device_and_the_bench_gets_the_flags() {
     let c = candidates(
-        &[1],
+        &[(1, None)],
         &["auto".into()],
         &["cpu".into(), "gpu".into()],
         &[None, Some(256)],
