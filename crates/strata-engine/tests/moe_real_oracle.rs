@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use strata_engine::attention::KvFormat;
 use strata_engine::deepseek2::Deepseek2;
 use strata_engine::deepseek4::Deepseek4;
+use strata_engine::deepseek41::Deepseek41;
 use strata_engine::gptoss::GptOss;
 use strata_engine::model::SeqState;
 use strata_gguf::GgufSet;
@@ -74,6 +75,18 @@ real!(GptOss<'_>, KvFormat::F32);
 real!(Deepseek2<'_>, KvFormat::F32);
 
 impl Real for Deepseek4<'_> {
+    fn state(&self) -> SeqState {
+        self.new_state_with(KvFormat::F32)
+    }
+    fn batch_all(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32> {
+        self.forward_batch_all(st, toks).expect("prompt")
+    }
+    fn nudged(&self, st: &mut SeqState, tok: u32, nudge: &mut dyn FnMut(&mut [f32])) -> Vec<f32> {
+        self.forward_nudged(st, tok, nudge).expect("token")
+    }
+}
+
+impl Real for Deepseek41<'_> {
     fn state(&self) -> SeqState {
         self.new_state_with(KvFormat::F32)
     }
@@ -242,4 +255,228 @@ fn real_deepseek4_logits_match_llama_cpp() {
     let set = GgufSet::open(&model).unwrap();
     set.check_complete().unwrap();
     compare("deepseek4", &Deepseek4::load(&set).unwrap(), &logits);
+}
+
+// covers S17i-R010
+#[test]
+#[ignore = "real file + llama.cpp oracle: set STRATA_REAL_DEEPSEEK41 and STRATA_LLAMA_LOGITS; run by hand, release"]
+fn real_deepseek41_logits_match_llama_cpp() {
+    let Some((model, logits)) = paths("STRATA_REAL_DEEPSEEK41") else {
+        return;
+    };
+    let set = GgufSet::open(&model).unwrap();
+    set.check_complete().unwrap();
+    compare("deepseek41", &Deepseek41::load(&set).unwrap(), &logits);
+}
+
+/// Writes the engine's per-layer trace of a real V4.1 file in the format of `tools/oracle/oracle_trace41.c`
+/// (`name-layer token v0 v1 ...`), for `tools/oracle/compare_trace41.py`.
+#[test]
+#[ignore = "real file: set STRATA_REAL_DEEPSEEK41 and STRATA_ENGINE_TRACE; run by hand, release"]
+fn dump_deepseek41_trace() {
+    use std::io::Write;
+    let (Some(model), Some(out)) = (
+        std::env::var_os("STRATA_REAL_DEEPSEEK41"),
+        std::env::var_os("STRATA_ENGINE_TRACE"),
+    ) else {
+        eprintln!("SKIP: STRATA_REAL_DEEPSEEK41 / STRATA_ENGINE_TRACE not set");
+        return;
+    };
+    let set = GgufSet::open(&PathBuf::from(model)).unwrap();
+    let m = Deepseek41::load(&set).unwrap();
+    let mut st = m.new_state_with(KvFormat::F32);
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out).unwrap());
+    for (tok_i, &tok) in PROMPT.iter().enumerate() {
+        m.forward_trace(&mut st, tok, &mut |name, il, v| {
+            let label = if il == usize::MAX {
+                name.to_owned()
+            } else {
+                format!("{name}-{il}")
+            };
+            write!(w, "{label} {tok_i}").unwrap();
+            for x in v {
+                write!(w, " {x:.9e}").unwrap();
+            }
+            writeln!(w).unwrap();
+        })
+        .unwrap();
+    }
+}
+
+/// Feeds llama.cpp's own `ffn_norm-0` (position 0) into the engine's layer-0 FFN and compares the routed and shared outputs
+/// with llama.cpp's `ffn_moe_out-0` and `ffn_shexp-0`: errors left are the FFN's own, not the layers before it.
+#[test]
+#[ignore = "real file + llama.cpp trace: set STRATA_REAL_DEEPSEEK41 and STRATA_LLAMA_TRACE; run by hand, release"]
+fn isolate_deepseek41_layer0_ffn() {
+    let (Some(model), Some(trace)) = (
+        std::env::var_os("STRATA_REAL_DEEPSEEK41"),
+        std::env::var_os("STRATA_LLAMA_TRACE"),
+    ) else {
+        eprintln!("SKIP: STRATA_REAL_DEEPSEEK41 / STRATA_LLAMA_TRACE not set");
+        return;
+    };
+    let want = |name: &str| -> Vec<f32> {
+        let text = std::fs::read_to_string(&trace).unwrap();
+        let prefix = format!("{name} 0 ");
+        let line = text.lines().find(|l| l.starts_with(&prefix)).unwrap();
+        line[prefix.len()..]
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect()
+    };
+    let rel = |a: &[f32], b: &[f32]| {
+        let scale = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+        a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs())) / scale
+    };
+    let set = GgufSet::open(&PathBuf::from(model)).unwrap();
+    let m = Deepseek41::load(&set).unwrap();
+    let x = want("ffn_norm-0");
+    let (moe, shexp, sel, weights) = m.ffn_isolated(0, &x);
+    println!(
+        "layer 0, llama.cpp's own ffn_norm: routed output relative difference {:.3e}, shared expert {:.3e}",
+        rel(&moe, &want("ffn_moe_out-0")),
+        rel(&shexp, &want("ffn_shexp-0"))
+    );
+    let mut ours: Vec<f32> = weights.clone();
+    ours.sort_by(f32::total_cmp);
+    let mut theirs = want("ffn_moe_weights-0");
+    theirs.sort_by(f32::total_cmp);
+    println!(
+        "selected experts {sel:?}; sorted routing weights relative difference {:.3e}",
+        rel(&ours, &theirs)
+    );
+}
+
+/// As `isolate_deepseek41_layer0_ffn`, for layer 0's attention at position 0 (`attn_norm-0` in, `attn_out-0` out).
+#[test]
+#[ignore = "real file + llama.cpp trace: set STRATA_REAL_DEEPSEEK41 and STRATA_LLAMA_TRACE; run by hand, release"]
+fn isolate_deepseek41_layer0_attention() {
+    let (Some(model), Some(trace)) = (
+        std::env::var_os("STRATA_REAL_DEEPSEEK41"),
+        std::env::var_os("STRATA_LLAMA_TRACE"),
+    ) else {
+        eprintln!("SKIP: STRATA_REAL_DEEPSEEK41 / STRATA_LLAMA_TRACE not set");
+        return;
+    };
+    let want = |name: &str| -> Vec<f32> {
+        let text = std::fs::read_to_string(&trace).unwrap();
+        let prefix = format!("{name} 0 ");
+        let line = text.lines().find(|l| l.starts_with(&prefix)).unwrap();
+        line[prefix.len()..]
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect()
+    };
+    let set = GgufSet::open(&PathBuf::from(model)).unwrap();
+    let m = Deepseek41::load(&set).unwrap();
+    let mut parts: Vec<(String, Vec<f32>)> = Vec::new();
+    let got = m.attention_isolated(0, &want("attn_norm-0"), &mut |n, _, v| {
+        parts.push((n.to_owned(), v.to_vec()));
+    });
+    for (n, v) in &parts {
+        if n == "attn_wo_a" {
+            // llama.cpp's node is [lora, tokens, groups]; its trace lines run over the groups, each line holding the tokens' rows
+            let text = std::fs::read_to_string(&trace).unwrap();
+            let (ol, og) = (m.hp.o_lora, m.hp.o_groups);
+            let mut worst = 0f32;
+            let mut scale = 0f32;
+            for g in 0..og {
+                let prefix = format!("attn_wo_a-0 {g} ");
+                let line = text.lines().find(|l| l.starts_with(&prefix)).unwrap();
+                let w: Vec<f32> = line[prefix.len()..]
+                    .split_whitespace()
+                    .take(ol)
+                    .map(|x| x.parse().unwrap())
+                    .collect();
+                for (x, y) in v[g * ol..(g + 1) * ol].iter().zip(&w) {
+                    worst = worst.max((x - y).abs());
+                    scale = scale.max(y.abs());
+                }
+            }
+            println!("layer 0, {n}: relative difference {:.3e}", worst / scale);
+            continue;
+        }
+        let w = want(&format!("{n}-0"));
+        let scale = w.iter().fold(0f32, |a, v| a.max(v.abs()));
+        let diff = v
+            .iter()
+            .zip(&w)
+            .fold(0f32, |a, (x, y)| a.max((x - y).abs()))
+            / scale;
+        println!("layer 0, {n}: relative difference {diff:.3e}");
+    }
+    let w = want("attn_out-0");
+    let scale = w.iter().fold(0f32, |a, v| a.max(v.abs()));
+    let diff = got
+        .iter()
+        .zip(&w)
+        .fold(0f32, |a, (x, y)| a.max((x - y).abs()))
+        / scale;
+    println!(
+        "layer 0 attention at position 0 from llama.cpp's own attn_norm: relative difference {diff:.3e}"
+    );
+}
+
+/// Teacher forcing on the real V4.1 file: every layer of every token is fed llama.cpp's own input (the previous layer's
+/// `l_out`, the previous FFN's pre-mix from llama.cpp's `hc_attn_post`) and its output is compared with llama.cpp's `l_out`.
+/// Errors do not accumulate across layers, so the first layer that is wrong shows; set `STRATA_LLAMA_TRACE` to the file of
+/// `tools/oracle/oracle_trace41.c`.
+#[test]
+#[ignore = "real file + llama.cpp trace: set STRATA_REAL_DEEPSEEK41 and STRATA_LLAMA_TRACE; run by hand, release"]
+fn teacher_forced_deepseek41_layers() {
+    use std::collections::HashMap;
+    let (Some(model), Some(trace)) = (
+        std::env::var_os("STRATA_REAL_DEEPSEEK41"),
+        std::env::var_os("STRATA_LLAMA_TRACE"),
+    ) else {
+        eprintln!("SKIP: STRATA_REAL_DEEPSEEK41 / STRATA_LLAMA_TRACE not set");
+        return;
+    };
+    let mut want: HashMap<(String, usize), Vec<f32>> = HashMap::new();
+    for line in std::fs::read_to_string(&trace).unwrap().lines() {
+        let mut it = line.splitn(3, ' ');
+        let (name, tok) = (it.next().unwrap(), it.next().unwrap());
+        if name.starts_with("l_out-") || name.starts_with("hc_attn_post-") {
+            let vals = it
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .map(|v| v.parse().unwrap())
+                .collect();
+            want.insert((name.to_owned(), tok.parse().unwrap()), vals);
+        }
+    }
+    let set = GgufSet::open(&PathBuf::from(model)).unwrap();
+    let m = Deepseek41::load(&set).unwrap();
+    let mut st = m.new_state_with(KvFormat::F32);
+    let mut worst: Vec<f32> = vec![0.0; m.hp.n_layer];
+    for (t, &tok) in PROMPT.iter().enumerate() {
+        let mut feed = |m: &Deepseek41, il: usize| {
+            if il == 0 {
+                (m.embed(tok).unwrap(), None)
+            } else {
+                let x = want[&(format!("l_out-{}", il - 1), t)].clone();
+                let mid = &want[&(format!("hc_attn_post-{}", il - 1), t)];
+                (x, Some(m.ffn_pre(il - 1, mid)))
+            }
+        };
+        let mut got = |il: usize, out: &[f32]| {
+            let w = &want[&(format!("l_out-{il}"), t)];
+            let scale = w.iter().fold(0f32, |a, v| a.max(v.abs()));
+            let d = out
+                .iter()
+                .zip(w)
+                .fold(0f32, |a, (x, y)| a.max((x - y).abs()))
+                / scale;
+            worst[il] = worst[il].max(d);
+        };
+        m.forward_teacher_forced(&mut st, tok, &mut feed, &mut got)
+            .unwrap();
+    }
+    for (il, w) in worst.iter().enumerate() {
+        println!(
+            "layer {il:2} (ratio {}): worst relative difference over the 5 tokens {w:.3e}",
+            m.hp.ratios[il]
+        );
+    }
 }

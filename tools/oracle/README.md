@@ -403,3 +403,44 @@ output de-rotation, one fewer Sinkhorn iteration, clamps ignored, no sinks, no `
 at position 0, the wrong channel half of the current window, one block too few visible, a changed `pre` epsilon, the wrong `wo_a` group, selection
 bias dropped.
 
+## 13. deepseek41 fixtures and the real V4.1 trace (S17i-R010)
+
+DeepSeek V4.1 needs a newer libllama than the vendored fork: **ggml-org/llama.cpp master, commit `0a94a3f289687883617b9a2abbc7e0ade2d6b6c4`**.
+Build it in its own directory so `.oracle-build` is untouched:
+
+```sh
+git clone --depth 1 https://github.com/ggml-org/llama.cpp "$SCRATCH/o2/src"   # then check out the commit above
+cmake -S "$SCRATCH/o2/src" -B "$SCRATCH/o2/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON \
+  -DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_METAL=OFF -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF \
+  -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_COMMON=OFF
+cmake --build "$SCRATCH/o2/build" --target llama -j"$(nproc)"
+for h in oracle_qwen3moe oracle_rows oracle_trace41; do
+  gcc -O2 -Wall -I"$SCRATCH/o2/src/include" -I"$SCRATCH/o2/src/ggml/include" tools/oracle/$h.c -o "$SCRATCH/o2/$h" \
+    -L"$SCRATCH/o2/build/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$SCRATCH/o2/build/bin"
+done
+mkdir -p "$SCRATCH/o2/ds41"
+STRATA_ORACLE_GGUF_DIR="$SCRATCH/o2/ds41" \
+  cargo test -q -p strata-engine --test deepseek41_oracle -- --exact write_oracle_inputs --ignored
+for c in base yarn; do
+  "$SCRATCH/o2/oracle_rows" "$SCRATCH/o2/ds41/deepseek41_synth_$c.gguf" "$SCRATCH/o2/ds41/tokens.txt" \
+    "$SCRATCH/o2/ds41/positions.txt" > "$SCRATCH/o2/ds41/$c.body"
+  python3 tools/oracle/mk_ds41_fixture.py $c "$SCRATCH/o2/ds41/deepseek41_synth_$c.gguf" "$SCRATCH/o2/ds41/tokens.txt" \
+    "$SCRATCH/o2/ds41/positions.txt" "$SCRATCH/o2/ds41/$c.body" testdata/oracle/deepseek41_synth_${c}_f32.txt <commit> <date>
+done
+```
+
+The fixtures hold 49 positions of a 200-token decode (the compressed blocks appear after 1 and 2 positions, the selections bite from about
+position 8, the window edge is at 16). Measured worst absolute logit differences: base 6.8e-6, yarn 6.9e-6. Mutants (run and reverted,
+; 19 of 20 fail both cases): the FFN reading its own pre-mix, the attention reading its own pre-mix, a per-head query norm, no
+n-gram embedding, a positive-only Engram gate, unblocked longer n-gram shifts, reversed previous tokens, block rope at the token position,
+the index key from the rotated latent, no index-key norm, pooling the first row only, no second-level candidate restriction, no pin on the
+newest group, `top_k + 1`, a window one row short, no selection for consumer layers, no sinks, no de-rotation, one block too many visible.
+The 20th, layer 0 collapsing the streams instead of reading stream 0, survives: all four streams are identical there, so the fixture cannot
+tell the two apart.
+
+Real V4.1 (the `UD-IQ1_S` pack): `STRATA_REAL_DEEPSEEK41=<shard 1> STRATA_LLAMA_LOGITS=<oracle_qwen3moe output> cargo test --release -p
+strata-engine --test moe_real_oracle -- --ignored real_deepseek41_logits_match_llama_cpp`. The sharper checks use `oracle_trace41` (per-layer
+tensors of the graph, written to a trace file) with `STRATA_LLAMA_TRACE`: `teacher_forced_deepseek41_layers` (each layer fed llama.cpp's
+input), `isolate_deepseek41_layer0_ffn` and `isolate_deepseek41_layer0_attention`; `dump_deepseek41_trace` plus `compare_trace41.py`
+compares the free-running traces.
+

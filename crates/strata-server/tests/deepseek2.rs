@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use strata_engine::deepseek2::Deepseek2;
 use strata_engine::deepseek4::Deepseek4;
+use strata_engine::deepseek41::Deepseek41;
 use strata_engine::sampler::SamplerParams;
 use strata_gguf::{GgufSet, Value};
 use strata_server::cpu::CpuEngine;
@@ -372,5 +373,92 @@ fn v4_session_files_round_trip_across_a_block_boundary() {
     // 100 tokens saved (no 128-ratio block yet); the continuation closes the first block after the restored prefix
     let path = fixture_v4("slotrt");
     session_round_trip(&path, 100, 40);
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// The tiny deepseek41 model with the same tokenizer and template as [`fixture`].
+fn fixture_v41(tag: &str) -> PathBuf {
+    let tokens: Vec<Value> = ["a", "b", "ab", "<unused>"]
+        .iter()
+        .map(|t| Value::Str((*t).into()))
+        .collect();
+    let bytes = common::tiny_deepseek41_opts(
+        13,
+        &common::Deepseek41Opts {
+            meta: vec![
+                ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
+                ("tokenizer.ggml.pre".into(), Value::Str("qwen35".into())),
+                ("tokenizer.ggml.tokens".into(), Value::Array(tokens)),
+                (
+                    "tokenizer.ggml.merges".into(),
+                    Value::Array(vec![Value::Str("a b".into())]),
+                ),
+                (
+                    "tokenizer.chat_template".into(),
+                    Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
+                ),
+            ],
+            ..common::Deepseek41Opts::default()
+        },
+    );
+    let path =
+        std::env::temp_dir().join(format!("strata-ds41srv-{tag}-{}.gguf", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+// covers S17i-R011
+#[test]
+fn v41_serves_the_engine_greedy_tokens_and_refuses_mtp() {
+    let path = fixture_v41("gen");
+    let prompt: Vec<u32> = (0..90u32).map(|i| (i * 7 + 3) % 90).collect();
+    let e = CpuEngine::open_lazy(&path, "m", 1024).unwrap();
+    let mut out = Vec::new();
+    e.generate(
+        &greedy(5, prompt.clone()),
+        &AtomicBool::new(false),
+        &mut |t| out.push(t),
+    )
+    .unwrap();
+    let set = GgufSet::open(&path).unwrap();
+    let m = Deepseek41::load(&set).unwrap();
+    let mut st = m.new_state();
+    let mut logits = m.forward_batch(&mut st, &prompt).unwrap();
+    let mut want = Vec::new();
+    for _ in 0..5 {
+        let mut best = 0usize;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > logits[best] {
+                best = i;
+            }
+        }
+        want.push(best as u32);
+        logits = m.forward(&mut st, best as u32).unwrap();
+    }
+    assert_eq!(out, want);
+    assert!(e.with_mtp(&path).is_err(), "--mtp is refused");
+    drop(set);
+    std::fs::remove_file(&path).unwrap();
+}
+
+// covers S17i-R011
+#[test]
+fn v41_second_turn_through_the_prefix_cache_equals_a_fresh_run() {
+    // the cached prefix carries the window, the open and closed blocks and the n-gram history of the checkpoint
+    let path = fixture_v41("turns");
+    {
+        let set = GgufSet::open(&path).unwrap();
+        let m = Deepseek41::load(&set).unwrap();
+        let mut st = m.new_state();
+        two_turns(&path, 61, 40, |t| m.forward_batch(&mut st, t).unwrap());
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+// covers S17i-R012
+#[test]
+fn v41_session_files_round_trip_with_the_history_and_the_blocks() {
+    let path = fixture_v41("slotrt");
+    session_round_trip(&path, 61, 40);
     std::fs::remove_file(&path).unwrap();
 }

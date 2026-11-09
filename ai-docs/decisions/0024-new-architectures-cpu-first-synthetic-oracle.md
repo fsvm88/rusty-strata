@@ -33,3 +33,24 @@ Hadamard rotations around the sparse attention are mathematically inert, so they
 for the `gpt-4o` and `deepseek-llm|coder|v3` pre-tokenizers (checked against libllama's own splitter over every code point) and for the
 gpt-oss and DeepSeek chat templates (against the Python reference). Still true: no real file of any of these architectures has been run here;
 speed is unmeasured (no batched prefill; heads run as rayon tasks); device paths refuse by name; session files exist for all of them (S17f-R012, S17h-R012).
+
+**Addendum (night): real files, and a second reference.** Real model files were then fetched from Hugging Face and run on the
+CPU engine: gpt-oss-20b and -120b (MXFP4), DeepSeek-Coder-V2-Lite (Q4_K_M), DeepSeek-V4-Flash-0731 (UD-Q4_K_XL, 155 GB), an unsloth V3.2 pack
+(UD-TQ1_0, 161 GB) and DeepSeek-V4.1-Flash-1017 (UD-IQ1_S, 233 GB). Each generated sensible text and was compared with llama.cpp on five
+positions (`crates/strata-engine/tests/moe_real_oracle.rs`). The comparison is weak by construction: with 1.6-bit weights and int8
+activation quantisation a ~1e-7 input difference already flips a rounding or an expert choice and moves the logits by 3e-2 (V4) to 8e-1
+(V4.1) of the row maximum, so the test bounds the error by the model's own measured sensitivity and counts a top-1 difference only when
+llama.cpp's own gap exceeds it. For V4.1 the sharper evidence is teacher forcing (`teacher_forced_deepseek41_layers`: every layer is fed
+llama.cpp's own input and its output compared; errors do not accumulate) and the isolation tests, which agree to 1e-7 where nothing flips.
+
+**Second reference.** DeepSeek V4.1 (`deepseek41`, S17i) does not exist in the llama.cpp fork vendored by upstream Strata that every earlier
+fixture came from (`.oracle-build`, ggml 0.24.0). Its oracle is **ggml-org/llama.cpp master at commit
+`0a94a3f289687883617b9a2abbc7e0ade2d6b6c4` (+0100)**, built the same way (CPU, `GGML_NATIVE`, target `llama`), with the harnesses
+of `tools/oracle` rebuilt against it in a separate directory. Master's `deepseek4` was checked against the committed V4 fixtures first: the
+base case agrees (9.5e-6), the YaRN case differs by up to 1.8e-4 at a handful of positions around block boundaries (probably near-tie
+rounding in the top-k selection; not proven), so the V4 fixtures stay as they are and V4.1 is built on its own fixtures. **One local patch
+to master is needed for the V4 synthetic files only:** `llama-kv-cache.cpp` forces a rotation for `deepseek4` when the head width equals the
+indexer width and then divides by zero for a cache with no layers (the synthetic V4 files have both widths 64; real files and the V4.1
+synthetic files do not). The fixtures `deepseek41_synth_*` need no patch. The gpt-oss, deepseek2 and deepseek32 fixtures were not re-checked
+against master; their real-file runs used the old build.
+

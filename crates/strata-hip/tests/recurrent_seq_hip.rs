@@ -643,7 +643,7 @@ fn cpu_halves(
     use strata_engine::model::LayerState;
     let per = |l: &LayerState| match l {
         LayerState::Attn(c) => c.bytes() as u64,
-        LayerState::Linear(_) | LayerState::Dsv4(_) => 0,
+        LayerState::Linear(_) | LayerState::Dsv4(_) | LayerState::Dsv41(_) => 0,
     };
     let (mut dev, mut host) = (0u64, 0u64);
     for (l, &on_device) in layers.iter().zip(mask) {
