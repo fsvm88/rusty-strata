@@ -65,7 +65,7 @@ mode the host copy is read-only: a swap is one host-to-device copy, and a shrink
 - Alternative (option B, Q1): pin only the non-resident experts, and on a swap copy the cold expert back into the freed
   host row (one device-to-host copy). Pinned RAM then equals today's. The cost is a device-to-host copy per swap and
   more bookkeeping.
-- The Swift pack (about 60 GB of routed experts against 62 GB of RAM) cannot be placed per expert under either option.
+- The Swift pack (stated here as about 60 GB of routed experts against 62 GB of RAM) cannot be placed per expert under either option. **Wrong, corrected:** the routed experts are 35.5 GB (measured from the GGUF tensor offsets), the 28.8 GB `per_layer_token_embd` table is what makes the file large, and the pack does load with per-expert placement (see the addendum below).
   Per-expert mode is refused when the homes do not fit host RAM (`expert_plan::Placement::fits_host`).
 
 **D5. Segments and budget.** The device slots of a layer are held in **segments**: each segment is one allocation per
@@ -1110,3 +1110,14 @@ oscillation test with two equal layers. Then one real-file run next to the adapt
 **What would invalidate it.** Evidence that the gap to a learned profile stays within the harness spread on other files; routes that
 change faster than the decay half-life (the rebalance would chase noise, the hysteresis then needs to rise); VRAM budgets so small
 that a layer keeps one segment anyway.
+
+## Addendum: stage 5 and the adaptive tier on the real qwen4exp pack; the ceiling of cross-layer rebalancing, measured
+
+**Stage 5 on the Swift pack (previously "cannot run here"; it can, see the ADR 0019 addendum of the same date).** 48 of 48 layers, 29.7 GB of experts in host memory, `device.expert_adapt_every = 128`.
+`POST /v1/vram` cycle on the live model: `reserve_mib` 9000 freed 3649 MiB (43 segments) in 0.11 s; 5500 added 3494 MiB (7 segments) in 0.19 s; 9000 again freed 3762 MiB in 0.10 s; VRAM 10.8 -> 7.2 -> 10.8 -> 7.3 GB.
+After **every** step a greedy and a seeded-sampled request returned the same text as the plain 6-of-48 run (6 of 6 checks), and no unload happened. The adaptive pass ran at request starts (swaps 40, 40, 16, 16 in 1.5-3.5 ms each).
+One real pack, one prompt for the checks, text equality rather than logits.
+
+**Ceiling of cross-layer rebalancing (design addendum above).** Re-run of `the_adaptive_tier_from_a_cold_start_on_the_real_qwen3_file` (7168 MiB of experts, peak card 11.68 GB under the 12.3 GB cap):
+adaptive after 12 learning requests hit **52.8%** at **35.0 ms/token** (per-tensor 41.7% at 40.4 ms/token in the same run); the learned profile, which gives each layer its best share and is therefore the most any slot reallocation across layers can reach, hit 54.7% (the harness's recorded reference from the earlier run, not re-run today).
+So the headroom for rebalancing is about **1.9 points of hit rate** on this file (roughly 1-2% of decode time at the slope seen here), against a mechanism that moves segments between layers. That is the measurement behind not building it now; a file with a larger gap would change this.

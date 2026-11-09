@@ -305,7 +305,7 @@ outside the window and is not measured at long context).
 
 **Limits that remain**
 - *No real-file batched-prefill evidence for `qwen4exp`*: its token-batched path needs the whole model on the device, and the
-  68 GB Swift pack cannot fit (16 GB card, 62 GB of RAM; routed experts are 60 GB). The batched path is tested against the
+  68 GB Swift pack cannot fit (16 GB card, 62 GB of RAM; routed experts are 60 GB). **Corrected (last addendum): the routed experts are 35.5 GB and the pack runs 48 of 48 layers on the device with its experts in host memory.** The batched path is tested against the
   one-token path on a synthetic file only (PLE, indexer, delta-net, gated attention, MoE). A third real model on this
   machine (`Qwen3.8-35B-A3B-Distill-Q6_K.gguf`) is an incomplete download and could not be used.
 - Routed experts are not weight-shared across tokens (no expert-bucketed kernel); Q6_K and Q3_K are the slowest kernels.
@@ -976,3 +976,29 @@ Three more passes of the same eight requests (4 prompts x greedy/seeded-sampled,
 - **Prefix reuse (answered).** The plain server reported `cached_tokens` of 38, 33, 33 and 1063 on the four sampled requests, each the full prompt of the greedy request just before it (and 0 on the greedy ones), with `model.prompt_cache = 0`. Both MTP passes reported 0 everywhere. So the plain device engine reuses the previous sequence's prefix on its own (the S19-R101/R105 prefix reuse, separate from the saved-prompt cache), and the MTP path does not: a repeated prompt pays its whole prefill again (227-241 s for the 1063-token one). That is a behaviour difference of the MTP path, measured here, not a fix; whether the MTP path should reuse prefixes is open.
 
 **Limits.** One request per cell per pass; three passes of the same eight requests; one pack and split; the draft vocab is the shipped English + CJK one.
+
+## Addendum: the Swift pack runs whole on the device with its experts in host memory (correction of an earlier claim)
+
+**Correction.** This ADR (limits of the third pass) and ADR 0021 said the 68 GB Swift pack "cannot fit" because its routed experts are 60 GB. Measured from the GGUF tensor offsets
+(both shards, 68.1 GB): routed experts `ffn_gate/up/down_exps` = **35.5 GB** (12.1 + 12.1 + 11.3), the single largest tensor is `per_layer_token_embd.weight` at **28.8 GB** (a lookup table, one
+row gathered per token, it stays on the host), attention/dense/head about 3 GB. With 58 GB of `MemAvailable`, pinning 29.7 GB of experts fits. The earlier "can't run here" notes were wrong and
+nothing had been tried.
+
+**What ran** (`strata serve --device hip` with `device.vram_budget_mib = 6144`, `device.expert_cache_mib = 4096`, `device.expert_adapt_every = 128`, guarded at 12.3-12.8 GB VRAM and 6 GB of free RAM):
+`qwen4exp 48 of 48 layers on the device, 29716 MiB of experts in host memory`; VRAM 10.8-11.0 GB, MemAvailable about 21-23 GB afterwards.
+
+| | 6 of 48 layers (plain) | 48 of 48, experts in host memory |
+|---|---|---|
+| decode, 38-token prompt, greedy | 4.73 tok/s | 6.44 tok/s |
+| decode, 1063-token prompt | 4.29 | 6.76 |
+| first token, 1063-token prompt (batched prefill) | 241 s | 40.2 s (6.0x) |
+| text, greedy, both prompts | (reference) | equal |
+
+This is the first real-file evidence for `qwen4exp`'s token-batched path (the whole model on the device was the stated requirement). The CPU engine on this pack decodes at about 1.9 tok/s.
+
+**Parity (the open "real-file floor after the rope change").** `qwen4_real_hip::the_real_swift_pack_runs_on_hip` at 5500 MiB (6 of 48 layers, the test's own split), five teacher-forced tokens:
+worst relative difference **0e0** on every token, top-1 equal on all five: the HIP logits are bit-identical to the CPU engine on the real pack (the numbers were 1.1e-1 against a 3.6e-1 floor; the rope table fixed in the 16th pass made them exact).
+The 48/48 placement is checked by text only (greedy and seeded-sampled equal to the 6 of 48 run), not by logits.
+
+**Caveats.** One pack, five tokens for the logit check, two prompts for the 48/48 text check; the 48/48 numbers include the host-memory expert reads (the placement decides the hit rate). A `POST /v1/vram` grow of 7144 MiB I issued first took the
+card to 14.3 GB, over the 12 GB test cap; the guard killed the server there (my error: the reserve I asked for was too small), nothing else was affected.
