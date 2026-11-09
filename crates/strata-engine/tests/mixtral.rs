@@ -703,3 +703,32 @@ fn a_malformed_expert_count_is_the_moe_family_and_its_load_names_the_key() {
         assert!(e.contains("llama.expert_count"), "{e}");
     });
 }
+
+// covers S23-R010
+#[test]
+fn a_batch_pass_notes_its_embed_layers_and_head_time_and_a_refused_pass_notes_none() {
+    let bytes = common::tiny_mixtral_bytes(5);
+    with_model(&bytes, |m| {
+        let _ = strata_engine::phases::take();
+        let mut st = m.new_state();
+        assert!(m.forward_batch(&mut st, &[N_VOCAB as u32]).is_err());
+        assert_eq!(
+            strata_engine::phases::take(),
+            [0.0; 3],
+            "a refused pass notes nothing"
+        );
+        m.forward_batch(&mut st, &PROMPT).unwrap();
+        let [embed, layers, head] = strata_engine::phases::take();
+        assert!(
+            embed > 0.0 && layers > 0.0 && head > 0.0,
+            "{embed} {layers} {head}"
+        );
+        assert_eq!(strata_engine::phases::take(), [0.0; 3], "take clears");
+        // the hooks change no number: the same pass on a fresh state gives the same logits
+        let mut a = m.new_state();
+        let x = m.forward_batch(&mut a, &PROMPT).unwrap();
+        let mut b = m.new_state();
+        let y = m.forward_batch(&mut b, &PROMPT).unwrap();
+        assert_eq!(bits(&x), bits(&y));
+    });
+}
