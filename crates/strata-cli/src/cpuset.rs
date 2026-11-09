@@ -2,7 +2,7 @@
 //!
 //! Decode is memory-bound, and on chips whose L3 is split per core complex (AMD CCDs) one complex's cores can beat all
 //! of them (ADR 0022 addendum). A cache domain is a set of logical CPUs that share one L3. Two named sets exist:
-//! `ccd` is one thread per core of the first domain, `ccd-smt` is every logical CPU of the first domain, `none` is no pinning. With no setting at all the default is `ccd` on a machine with several domains (and nothing elsewhere), unless `--threads` asks for more threads than the domain has cores. The process
+//! `ccd` is one thread per core of the first domain, `ccd-smt` is every logical CPU of the first domain, `none` is no pinning. With no setting at all the default is `ccd` (one thread per physical core), unless `--threads` asks for more threads than the domain has cores. The process
 //! is pinned with `sched_setaffinity` before the worker pool is built, so the workers inherit the mask. The output
 //! never depends on placement (S11-R010).
 
@@ -116,9 +116,10 @@ pub fn resolve(name: &str, domains: &[Domain]) -> Result<Vec<usize>, String> {
     }
 }
 
-/// The tune layouts `(threads, cpu_set)`: one cache domain with one thread per core, the same domain with all its
-/// threads, then no pinning with one thread per physical core and with every logical CPU. Layouts that would repeat
-/// another (one domain only, no SMT) are dropped. Without domain information only the two unpinned ones remain.
+/// The tune layouts `(threads, cpu_set)`: the first cache domain with one thread per core, with several domains the
+/// same domain with all its threads and no pinning with one thread per physical core, and always no pinning with
+/// every logical CPU. A one-domain machine is therefore measured as `ccd` against all threads. Without domain
+/// information the unpinned physical-core and all-threads layouts remain.
 #[must_use]
 pub fn default_layouts(
     domains: &[Domain],
@@ -126,14 +127,16 @@ pub fn default_layouts(
     physical: Option<usize>,
 ) -> Vec<(usize, Option<String>)> {
     let mut v: Vec<(usize, Option<String>)> = Vec::new();
-    if domains.len() > 1 {
-        let d = &domains[0];
+    if let Some(d) = domains.first() {
         v.push((d.cores.len(), Some("ccd".into())));
-        if d.cpus.len() != d.cores.len() {
+        // with one domain the all-threads set is the whole machine, which the unpinned layout below measures
+        if domains.len() > 1 && d.cpus.len() != d.cores.len() {
             v.push((d.cpus.len(), Some("ccd-smt".into())));
         }
     }
-    if let Some(p) = physical.filter(|&p| p >= 1 && p < logical) {
+    if (domains.len() > 1 || domains.is_empty())
+        && let Some(p) = physical.filter(|&p| p >= 1 && p < logical)
+    {
         v.push((p, None));
     }
     v.push((logical.max(1), None));
@@ -170,9 +173,10 @@ pub fn pin(cpus: &[usize]) -> Result<(), String> {
 }
 
 /// Applies `--cpu-set` (a name from [`NAMES`]) before the worker pool exists, and returns the thread count to use:
-/// the explicit one, else the set's size. With no setting the default is `ccd` on a machine with several cache
-/// domains, skipped when `threads` asks for more than the domain's cores or the machine has one domain or none. An
-/// explicit count above an explicitly named set's size is an error.
+/// the explicit one, else the set's size. With no setting the default is `ccd` (the first cache domain, one thread per
+/// core; the whole machine when it has one domain), skipped when `threads` asks for more than the domain's cores. A
+/// machine that reports no domains gets one unpinned thread per physical core when that is known. An explicit count
+/// above an explicitly named set's size is an error.
 ///
 /// # Errors
 /// An unknown name, no topology, a count above the set, or the kernel refusing the mask.

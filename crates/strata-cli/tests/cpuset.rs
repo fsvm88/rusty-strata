@@ -53,12 +53,13 @@ fn tune_layouts_are_the_four_asked_for_and_degrade_without_domains() {
             (16, None)
         ]
     );
-    // one domain: pinning would repeat the unpinned layouts
+    // one domain: its cores pinned against every thread unpinned
     assert_eq!(
         default_layouts(&d[..1], 16, Some(8)),
-        vec![(8, None), (16, None)]
+        vec![(4, Some("ccd".to_owned())), (16, None)]
     );
-    // no SMT, no topology
+    // no topology
+    assert_eq!(default_layouts(&[], 8, Some(4)), vec![(4, None), (8, None)]);
     assert_eq!(default_layouts(&[], 8, Some(8)), vec![(8, None)]);
     assert_eq!(default_layouts(&[], 8, None), vec![(8, None)]);
 }

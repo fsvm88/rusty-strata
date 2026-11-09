@@ -87,7 +87,7 @@ enum Cmd {
         #[arg(long)]
         threads: Option<usize>,
         /// Pin the worker threads to one L3 cache domain: `ccd` (one thread per core) or `ccd-smt` (every logical CPU
-        /// of it) or `none`. Default: `ccd` on a machine with several L3 domains. Same text. Also config model.cpu_set.
+        /// of it) or `none`. Default: `ccd`, one thread per physical core. Same text. Also config model.cpu_set.
         #[arg(long, value_name = "SET")]
         cpu_set: Option<String>,
         #[command(flatten)]
@@ -224,7 +224,7 @@ struct BenchArgs {
     /// CPU worker threads (default: one per logical CPU). Process-wide, set once.
     #[arg(long)]
     threads: Option<usize>,
-    /// Pin the worker threads to one L3 cache domain: `ccd`, `ccd-smt` or `none` (default `ccd` with several L3 domains; see `strata tune`).
+    /// Pin the worker threads to one L3 cache domain: `ccd`, `ccd-smt` or `none` (default `ccd`; see `strata tune`).
     #[arg(long, value_name = "SET")]
     cpu_set: Option<String>,
     /// Prompt tokens per prefill pass: a number, or `auto` (default).
