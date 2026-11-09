@@ -39,3 +39,14 @@ One machine, one model, one context length. Qwen3.6 and `qwen4exp` CPU paths wer
 
 **Addendum (later): pinning to one cache domain, built and measured.** `--cpu-set ccd|ccd-smt` (config `model.cpu_set`, `strata tune` layouts; S14-R024, `crates/strata-cli/src/cpuset.rs`) pins the process to the first L3 domain before the worker pool exists. Same file and machine, 64 prompt tokens, 32 generated, 3 reps, one sweep: decode tok/s: ccd (8 threads, one per core) **14.99**, ccd-smt (16 threads) 12.48, unpinned 16 threads 12.10, unpinned 32 threads (the default) 10.10; prefill 25.4, 24.9, 26.8, 26.4. Pinning to one complex is 48% faster than the default on decode, with prefill about equal (the unpinned runs are 4% ahead on prefill). The unpinned 8-thread run of the earlier sweep gave 13.5, so the pin adds ~10% over merely using 8 threads (different sweeps, not a controlled pair). Not measured: other models, the other complex, and whether the pin helps `serve` under concurrent requests.
 **Default changed (user decision): one cache domain, one thread per core.** With no `--cpu-set`/`model.cpu_set`, `serve`, `launch` and `bench` pin to `ccd` and use that many threads on every machine that reports its L3 domains (a one-domain machine gets all its cores, one thread each, pinned; amended at the user's request), and a machine that reports none gets one unpinned thread per physical core. `--cpu-set none` opts out; an explicit `--threads` above the domain's core count skips the default pin (an explicitly named set with too many threads is an error). Tune's unpinned candidates pass `--cpu-set none`, and `--write` records `none`. This amends S13-R010's "one per logical CPU" default. Second model, same machine (Qwen1.5-MoE Q2_K, 64/32 tokens, 3 reps): default (now pinned, 8 threads) 20.26 decode tok/s against 17.39 with `--cpu-set none`.
+
+**Addendum (later still): the default pin on the device engines.** `strata bench --device ... --vram-budget-mib B`, 64 prompt / 32 generated tokens, 3 reps, default (pinned `ccd`, 8 threads) against `--cpu-set none` (32 threads), decode / prefill tok/s:
+
+| engine, model, budget | pinned (default) | `--cpu-set none` |
+|---|---|---|
+| HIP, Qwen3-30B Q4_K_M, 12288 MiB | 28.93, 30.21 / 49.5, 49.8 | 26.29, 26.22 / 43.2, 43.2 |
+| wgpu `--device auto`, Qwen3-30B Q4_K_M, 12288 MiB | 29.00, 29.40 / 42.2, 42.8 | 26.15, 25.54 / 37.9, 37.5 |
+| HIP, Qwen3.6 IQ2_M, 6144 MiB (21 of 40 layers) | 19.58 / 30.8 | 15.85 / 23.1 |
+| HIP, Qwen3.6 IQ2_M, 11000 MiB (39 of 40) | 28.82 / 124.2 | 29.00 / 116.6 |
+
+The pin helps wherever the CPU still runs part of the model (+10-15% decode, +15-30% prefill on the splits) and is neutral when almost everything is on the device. It never lost. One to two runs per cell, no confidence interval.

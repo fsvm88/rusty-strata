@@ -1004,3 +1004,14 @@ The 48/48 placement is checked by text only (greedy and seeded-sampled equal to 
 card to 14.3 GB, over the 12 GB test cap; the guard killed the server there (my error: the reserve I asked for was too small), nothing else was affected.
 
 **MTP on the 48 of 48 placement (same eight requests, same day).** Plain: greedy 7.05 tok/s (6.96..7.31), sampled 7.36 (6.67..7.57); the 1063-token prompt's first token 39 s (greedy; 0.6 s on the sampled repeat, prefix reuse). `--mtp`: greedy 1.71 (1.61..1.92), sampled 1.61 (1.34..1.75); first token of the long prompt 157-169 s (no prefix reuse, and a slower prefill than the plain 48/48 path); acceptance identical to the 6-of-48 runs (357/651 and 330/735); text equal to the 6-of-48 plain run on 16 of 16 requests. So putting the whole model on the device speeds plain decoding (4.8 -> 7.1 tok/s) but not MTP (1.9 -> 1.7): MTP is now about 0.23x plain. One request per cell; the MTP head runs on the CPU (S19-R116), which is the likely limit, not measured here.
+
+## Nineteenth pass: Qwen3.6 grouped-launch timing, measured
+
+Hand-run under the 12 GB cap (budgets 11000 and 6144 MiB), one run at a time, `strata bench --device hip --threads 8 --prompt-tokens 64 --gen 32 --reps 3`, Qwen3.6-35B-A3B UD-IQ2_M, two runs per row, decode tok/s (min-to-max inside a run was under 1 tok/s). Three builds, each with only the `bench --vram-budget-mib` flag backported (452146f) so the cap holds: **before** = `9062cbf~1`, **grouped** = `9062cbf` (the seventeenth pass's Qwen3.6/qwen4exp grouped launches), **head** = this tree run with `--cpu-set none` so none of the three pins.
+
+| budget | before | grouped | head |
+|---|---|---|---|
+| 11000 MiB (39 of 40 layers) | 20.60, 20.54 | 27.61, 27.05 | 28.96, 29.51 |
+| 6144 MiB (21 of 40 layers) | 13.22, 13.47 | 14.65, 14.86 | 18.24, 19.24 |
+
+The grouped launches alone are worth +33% decode at 39 of 40 layers and +11% at 21 of 40 (where the CPU share is larger and unchanged). The step from `grouped` to `head` is every later change together (the device shared-expert gate, the rope table, the expert-cache work, the CPU decode speedups of ADR 0022), not attributable to one. Prefill: 106-114 -> 111-114 -> 120-122 tok/s at 11000, about 20 -> 20 -> 29.5 at 6144. One machine, one model, no concurrent load; the `before` and `grouped` builds are not the shipped tree. Closes "Qwen3.6 grouped-launch timing" in the eighteenth pass's open list. `qwen4exp` (no pack that fits) is still untimed.
