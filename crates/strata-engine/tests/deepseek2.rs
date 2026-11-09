@@ -205,9 +205,36 @@ fn tensor_missing_and_shape_errors_name_the_tensor() {
 
 // covers S17f-R003
 #[test]
+fn legacy_unsplit_kv_projection_gives_the_split_models_logits() {
+    let toks = [3u32, 9, 1, 14, 6, 2, 11];
+    let run = |legacy: bool| {
+        let bytes = common::tiny_deepseek2_opts(
+            12,
+            &Deepseek2Opts {
+                legacy_kv_b: legacy,
+                ..Deepseek2Opts::default()
+            },
+        );
+        with_model(&bytes, |m| {
+            let mut st = m.new_state();
+            token_by_token(m, &mut st, &toks)
+        })
+    };
+    let (split, legacy) = (run(false), run(true));
+    for (a, b) in split.iter().zip(&legacy) {
+        let worst = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        assert!(worst < 1e-4, "legacy vs split worst difference {worst}");
+    }
+}
+
+// covers S17f-R003
+#[test]
 fn unsupported_features_are_refused_not_ignored() {
     for name in [
-        "blk.1.attn_kv_b.weight",
         "blk.2.ffn_gate_up_exps.weight",
         "blk.1.ffn_gate_inp.bias",
         "blk.0.attn_q.bias",

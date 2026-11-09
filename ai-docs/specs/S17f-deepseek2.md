@@ -1,6 +1,6 @@
 # S17f: DeepSeek V2 / V3 (`general.architecture = deepseek2`)
 
-Status: **built for the CPU engine; oracle-tested on synthetic files only; no real file has been run**. `strata_engine::deepseek2`.
+Status: **built for the CPU engine; oracle-tested on synthetic files; one real file run (DeepSeek-Coder-V2-Lite Q4_K_M, U4)**. `strata_engine::deepseek2`.
 Parent: [S17](S17-multi-architecture.md) (R004, "M4"). Siblings: [S17e](S17e-gptoss.md) and the attention-only MoEs. Decision record:
 [ADR 0024](../decisions/0024-new-architectures-cpu-first-synthetic-oracle.md). Reference (read-only, MIT, the llama.cpp fork vendored by
 upstream Strata): `src/models/deepseek2.cpp` (`llama_model_deepseek2`, the `is_mla` branch of `graph`), `src/llama-graph.cpp`
@@ -41,7 +41,7 @@ DeepSeek V3 uses this same architecture name; V3.2 (`deepseek32`) is [S17g](S17g
   `attn_q_a` + `attn_q_a_norm` + `attn_q_b` or `attn_q`, `attn_kv_a_mqa`, `attn_kv_a_norm`, `attn_k_b` (`[nope, kv_lora, n_head]`), `attn_v_b`
   (`[kv_lora, v_dim, n_head]`), `attn_output`, `ffn_norm`; dense layers `ffn_gate/up/down`; MoE layers `ffn_gate_inp`, optional
   `exp_probs_b.bias`, `ffn_{gate,up,down}_exps`, `ffn_{gate,up,down}_shexp`. A missing tensor or a wrong shape names the tensor.
-- **S17f-R003 Refused, not ignored:** the unsplit `attn_kv_b.weight`, a fused `ffn_gate_up_exps`, biases on the router, experts, query or output
+- **S17f-R003 Refused, not ignored:** a fused `ffn_gate_up_exps`, biases on the router, experts, query or output
   projection, `rope_freqs.weight`, `.scale` tensors, a next-token-prediction block past the last layer, per-layer array widths, and a file that
   mixes the plain and the low-rank query across layers are `ModelError::Unsupported`.
 - **S17f-R004 Attention and cache:** as above. The KV cache holds one row `[c, k_pe]` per position on the key side and nothing on the value side
@@ -76,7 +76,7 @@ DeepSeek V3 uses this same architecture name; V3.2 (`deepseek32`) is [S17g](S17g
   is unmeasured and will be poor.
 - **U3 Session files** (built, R012): the slot file stores the key rows (`kv_lora + rope` values per cell, one more indexer key on V3.2) and an empty value side. Not
   run against a real model; the file size is the whole cache, f32.
-- **U4 Legacy non-MLA files** (the unsplit `attn_kv_b.weight`, no `_mla` keys) are refused; llama.cpp runs them through a non-absorbed path.
+- **U4 Legacy files and the one real run.** Older conversions (the real `bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF` `Q4_K_M`, 10.4 GB: unsplit `attn_kv_b.weight`, no `*_mla` keys, `attention.key_length` 192 / `value_length` 128, Q5_0 expert tensors) are accepted: the loader splits `attn_kv_b` per head (key rows dequantised once to f32 and applied absorbed, value rows read in place), the same values as llama.cpp's non-absorbed path with different rounding; a synthetic legacy file gives the split model's logits within 1e-4. The real file generates coherent code (`strata generate --chat`, 80 tokens, 9 s wall including load; no speed claim) and `tests/moe_real_oracle.rs` (`real_deepseek2_logits_match_llama_cpp`, ignored, by hand) compares five prompt positions with llama.cpp: worst relative logit error 4.4e-2 of the row maximum, 0.83x the model's own float-order sensitivity (5.4e-2; even a 1e-7 nudge moves the logits by 3.5e-2 here, probably routing flips); top-1 agrees at four positions and differs at one where llama.cpp's own gap between the two picks (0.11) is inside that noise. Weak evidence by construction. Not run: V2 (236B), V3, V3.2 and V4 real files, a q-LoRA model (V2-Lite has the plain query), long contexts, speed.
 - **U5 `deepseek2-ocr`, GLM-4.7 Lite (a sigmoid default chosen by layer count and vocabulary in llama.cpp), Kimi and Mistral-large attention
   temperature scaling** (`attention.temperature_scale`) are not implemented. A file relying on them is refused only where a key or tensor says so;
   the GLM default (sigmoid when `expert_gating_func` is absent) is *not* applied here, so such a file would run with softmax: write the key.

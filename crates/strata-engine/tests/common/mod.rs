@@ -1271,6 +1271,9 @@ pub struct Deepseek2Opts {
     /// V3.2 (`deepseek32`, spec S17g): V3's sigmoid routing with a bias, no expert groups, and a lightning indexer of 2 heads of
     /// width 64 (the width llama.cpp's Hadamard rotation needs) keeping 3 positions. Implies the low-rank query.
     pub dsa: bool,
+    /// The legacy layout of older conversions (spec S17f-R003): no `*_mla` keys (the head widths under `key_length` /
+    /// `value_length`) and one `attn_kv_b.weight` per layer holding the same values the split `attn_k_b` / `attn_v_b` would.
+    pub legacy_kv_b: bool,
 }
 
 /// A tiny random DeepSeek V2/V3 model (spec S17f): width 64, 4 query heads with `nope` 16 + `rope` 8 and value width 16, a latent
@@ -1344,6 +1347,13 @@ pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
         meta.push((key, v.clone()));
     }
     meta.retain(|(k, _)| !o.drop_meta.contains(k));
+    if o.legacy_kv_b {
+        meta.retain(|(k, _)| !k.ends_with("_mla"));
+        for (k, w) in [("attention.key_length", 24), ("attention.value_length", 16)] {
+            meta.retain(|(have, _)| have != &p(k));
+            meta.push((p(k), Value::U32(w)));
+        }
+    }
     meta.sort_by(|a, b| a.0.cmp(&b.0));
 
     // (name, dims innermost first, scale, offset)
@@ -1410,6 +1420,42 @@ pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
             ty: GgmlType::F32,
             data: f32_bytes(&mut r, n, scale, offset),
         });
+    }
+    if o.legacy_kv_b {
+        // per head: 16 key rows then 16 value rows of 24 latent columns, from the split tensors' values
+        let f = |b: &[u8]| -> Vec<f32> {
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        };
+        for il in 0..n_layer {
+            let kn = format!("blk.{il}.attn_k_b.weight");
+            let vn = format!("blk.{il}.attn_v_b.weight");
+            let kb = f(&ts.iter().find(|t| t.name == kn).unwrap().data);
+            let vb = f(&ts.iter().find(|t| t.name == vn).unwrap().data);
+            let mut kvb = vec![0f32; 4 * 32 * 24];
+            for h in 0..4 {
+                for c in 0..16 {
+                    for rr in 0..24 {
+                        kvb[(h * 32 + c) * 24 + rr] = kb[h * 24 * 16 + rr * 16 + c];
+                    }
+                }
+                for rr in 0..16 {
+                    for c in 0..24 {
+                        kvb[(h * 32 + 16 + rr) * 24 + c] = vb[h * 16 * 24 + rr * 24 + c];
+                    }
+                }
+            }
+            ts.retain(|t| t.name != kn && t.name != vn);
+            ts.push(TensorSpec {
+                name: format!("blk.{il}.attn_kv_b.weight"),
+                dims: vec![24, 128],
+                ty: GgmlType::F32,
+                data: kvb.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            });
+        }
     }
     write_gguf(&meta, &ts, 32)
 }

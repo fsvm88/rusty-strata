@@ -14,7 +14,11 @@
 //! side and nothing on the value side: the values are the latent half of the key row (as in llama.cpp's K-only MLA cache). The
 //! checkpoint and truncate of [`crate::model::SeqState`] count the key side only, which is why the value side stays empty.
 //!
-//! The legacy unsplit `attn_kv_b.weight` (no `attn_k_b` / `attn_v_b`) is refused (S17f-R003).
+//! The legacy unsplit `attn_kv_b.weight` (older conversions: no `attn_k_b` / `attn_v_b`, no `*_mla` keys; the head widths come
+//! from `attention.key_length` / `value_length`) is accepted by splitting it at load (S17f-R003): per head, its first `nope`
+//! rows are the key projection (dequantised once to f32 and used as `q_nope^T . W`, the absorbed form) and the next `v_dim`
+//! rows are the value projection (read in place, in the stored type). Same values as llama.cpp's non-absorbed path; rounding
+//! differs.
 //!
 //! `general.architecture = deepseek32` (V3.2, spec S17g) is the same graph plus DeepSeek Sparse Attention: a "lightning indexer"
 //! picks, per token, the `top_k` cached positions the MLA attention may read. Per layer: `iq = indexer.attn_q_b . rms(wq_a . x)`
@@ -249,6 +253,31 @@ struct Indexer<'a> {
     k_norm_b: Vec<f32>,
 }
 
+/// The per-head key expansion in the absorbed form: `out = W_h^T . x` mapping `nope` to `kv_lora`.
+enum KeyB<'a> {
+    /// `attn_k_b.weight`: stored transposed, one matrix per head.
+    Split(ExpertSet<'a>),
+    /// Rows of the legacy `attn_kv_b.weight`, dequantised: `[head][nope][kv_lora]`.
+    Legacy(Vec<f32>),
+}
+
+impl KeyB<'_> {
+    fn apply(&self, h: usize, nope: usize, kl: usize, x: &[f32], out: &mut [f32]) {
+        match self {
+            Self::Split(set) => set.get(h).matvec_seq(x, out),
+            Self::Legacy(w) => {
+                out.fill(0.0);
+                for (c, &xc) in x.iter().enumerate().take(nope) {
+                    let row = &w[(h * nope + c) * kl..][..kl];
+                    for (o, &r) in out.iter_mut().zip(row) {
+                        *o += xc * r;
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct Layer<'a> {
     attn_norm: Vec<f32>,
     indexer: Option<Indexer<'a>>,
@@ -258,7 +287,7 @@ struct Layer<'a> {
     wkv_a: Matrix<'a>,
     kv_a_norm: Vec<f32>,
     /// `[nope -> kv_lora]` per head.
-    wk_b: ExpertSet<'a>,
+    wk_b: KeyB<'a>,
     /// `[kv_lora -> v_dim]` per head.
     wv_b: ExpertSet<'a>,
     wo: Matrix<'a>,
@@ -289,11 +318,43 @@ fn get_mscale(scale: f32, mscale: f32) -> f32 {
     }
 }
 
+/// Splits the legacy `attn_kv_b.weight` (`[kv_lora -> n_head * (nope + v_dim)]`, per head `nope` key rows then `v_dim` value
+/// rows) into the absorbed key expansion (dequantised) and the value expansion (a view of the stored rows).
+fn legacy_kv_b<'a>(
+    set: &'a GgufSet,
+    name: &str,
+    nope: usize,
+    vd: usize,
+    kl: usize,
+    nh: usize,
+) -> Result<(KeyB<'a>, ExpertSet<'a>), ModelError> {
+    let per = nope + vd;
+    let info = set
+        .tensor_info(name)
+        .ok_or_else(|| ModelError::Tensor(name.to_owned()))?;
+    let expected = vec![kl as u64, (nh * per) as u64];
+    if info.dims != expected {
+        return Err(ModelError::Shape {
+            name: name.to_owned(),
+            expected,
+            found: info.dims.clone(),
+        });
+    }
+    let all = ExpertSet::new(set.tensor_data(name)?, info.ty, per, kl, nh)?;
+    let mut w = vec![0f32; nh * nope * kl];
+    for h in 0..nh {
+        let m = all.rows_view(0, nope).get(h);
+        for c in 0..nope {
+            m.row_into(c, &mut w[(h * nope + c) * kl..][..kl]);
+        }
+    }
+    Ok((KeyB::Legacy(w), all.rows_view(nope, vd)))
+}
+
 /// Tensors that change the arithmetic and that this engine does not implement (S17f-R003). Their presence is an error.
 fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), ModelError> {
     for il in 0..n_layer {
         for s in [
-            "attn_kv_b.weight",
             "ffn_gate_up_exps.weight",
             "ffn_gate_inp.bias",
             "ffn_gate_exps.bias",
@@ -354,8 +415,15 @@ impl<'a> Deepseek2<'a> {
         let n_head = key_u(set, &p("attention.head_count"))?;
         let rope = key_u(set, &p("rope.dimension_count"))?;
         // the MLA key lengths are what the graph uses; without them the file is the legacy non-MLA layout
-        let k_mla = opt_u(set, &p("attention.key_length_mla"))?;
-        let v_dim = opt_u(set, &p("attention.value_length_mla"))?;
+        let mut k_mla = opt_u(set, &p("attention.key_length_mla"))?;
+        let mut v_dim = opt_u(set, &p("attention.value_length_mla"))?;
+        // the legacy layout (unsplit `attn_kv_b`) carries the head widths under the plain names
+        let legacy = set.tensor_info("blk.0.attn_kv_b.weight").is_some()
+            && set.tensor_info("blk.0.attn_k_b.weight").is_none();
+        if legacy && k_mla.is_none() {
+            k_mla = opt_u(set, &p("attention.key_length"))?;
+            v_dim = opt_u(set, &p("attention.value_length"))?;
+        }
         let (Some(k_mla), Some(v_dim)) = (k_mla, v_dim) else {
             return Err(ModelError::Unsupported(
                 "attention.key_length_mla / value_length_mla are absent: only the MLA (absorbed) layout is implemented"
@@ -540,6 +608,14 @@ impl<'a> Deepseek2<'a> {
                 }),
                 None => None,
             };
+            let (wk_b, wv_b) = if legacy {
+                legacy_kv_b(set, &t("attn_kv_b.weight"), nope, vd, kl, nh)?
+            } else {
+                (
+                    KeyB::Split(experts(set, &t("attn_k_b.weight"), nope, kl, nh)?),
+                    experts(set, &t("attn_v_b.weight"), kl, vd, nh)?,
+                )
+            };
             layers.push(Layer {
                 indexer,
                 attn_norm: f32_tensor(set, &t("attn_norm.weight"), e)?,
@@ -547,8 +623,8 @@ impl<'a> Deepseek2<'a> {
                 wq,
                 wkv_a: matrix(set, &t("attn_kv_a_mqa.weight"), e, kl + rp)?,
                 kv_a_norm: f32_tensor(set, &t("attn_kv_a_norm.weight"), kl)?,
-                wk_b: experts(set, &t("attn_k_b.weight"), nope, kl, nh)?,
-                wv_b: experts(set, &t("attn_v_b.weight"), kl, vd, nh)?,
+                wk_b,
+                wv_b,
                 wo: matrix(set, &t("attn_output.weight"), nh * vd, e)?,
                 ffn_norm: f32_tensor(set, &t("ffn_norm.weight"), e)?,
                 ffn,
@@ -697,7 +773,7 @@ impl<'a> Deepseek2<'a> {
             let qh = &mut q[h * kd..(h + 1) * kd];
             rope_text_interleaved_scaling(&mut qh[nope..], rp, rp, pos, &self.rope_scaling);
             let out = &mut qa[h * (kl + rp)..(h + 1) * (kl + rp)];
-            layer.wk_b.get(h).matvec_seq(&qh[..nope], &mut out[..kl]);
+            layer.wk_b.apply(h, nope, kl, &qh[..nope], &mut out[..kl]);
             out[kl..].copy_from_slice(&qh[nope..]);
         }
         // the cache row of keys is [latent, rotated k_pe, indexer key]; values are the latent

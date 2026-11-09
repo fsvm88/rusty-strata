@@ -1,6 +1,6 @@
 # S17e: `gpt-oss` (`general.architecture = gpt-oss`)
 
-Status: **built for the CPU engine; oracle-tested on synthetic files only; no real file has been run**. `strata_engine::gptoss`.
+Status: **built for the CPU engine; oracle-tested on synthetic files; one real file run (gpt-oss-20b MXFP4, U1)**. `strata_engine::gptoss`.
 Parent: [S17](S17-multi-architecture.md) (R004, "M4"). Siblings: [S17b](S17b-qwen3moe.md), [S17c](S17c-qwen2moe.md), [S17d](S17d-mixtral.md).
 Decision record: [ADR 0024](../decisions/0024-new-architectures-cpu-first-synthetic-oracle.md). Reference (read-only, MIT, the llama.cpp fork vendored by upstream Strata): `src/models/openai-moe.cpp`
 (`llama_model_openai_moe`), `src/llama-graph.cpp` (`build_moe_ffn`, `LLM_FFN_SWIGLU_OAI_MOE`, `LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT`),
@@ -60,9 +60,7 @@ Plain grouped-query attention plus a routed MoE, like `qwen3moe` and Mixtral, wi
   engines refuse it with the unsupported-architecture error (MXFP4 has no device kernel).
 
 ## Unknowns and limits (honest state)
-- **U1 No real file.** Every number above is a synthetic 4-layer model. The real model (gpt-oss-20b: 24 layers, 32 experts with 4 used,
-  2880 wide, MXFP4 experts, YaRN factor 32 over 4096) has not been run: no file is on this machine. First real-file work: the loader on the real
-  tensor shapes and types, the tokenizer (R012) and a logits comparison against llama.cpp.
+- **U1 One real file, 20b only.** `ggml-org/gpt-oss-20b-GGUF` `gpt-oss-20b-MXFP4.gguf` (12.1 GB) loads, `strata generate --chat` answers "What is the capital of France?" with the Harmony analysis channel and then "Paris" (47 s wall including load, 40 tokens; no speed claim), and `tests/moe_real_oracle.rs` (`real_gptoss_logits_match_llama_cpp`, ignored, by hand) compares five prompt positions with llama.cpp: top-1 identical at all five, worst relative logit error 1.2e-2 of the row maximum, 0.32x the model's own float-order sensitivity (3.7e-2, measured by nudging every layer input; the bound is loose because the model is sensitive, so this is weaker evidence than the synthetic 1e-5). Not run: gpt-oss-120b (63 GB download in progress at the time of writing), long contexts (the window and YaRN beyond a few tokens), speed.
 - **U2 No batched prefill.** A chunk runs token by token. Prefill speed on a real file is unmeasured and will be slow next to the models with
   an expert-bucketed batch path (`moe_forward_batch_routed_probed_with`).
 - **U3 Full KV on windowed layers.** Memory a window-sized cache would save; the arithmetic is the same.
