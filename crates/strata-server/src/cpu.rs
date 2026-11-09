@@ -1082,6 +1082,12 @@ impl Engine for CpuEngine {
             fn restore(&mut self, ck: &AnyCheckpoint) {
                 self.st.restore(ck);
             }
+            // the engine notes embed/layers/head per pass for the architectures that do (qwen3moe so far); the
+            // others leave zeros and `Timed` books the whole call as `forward`
+            fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
+                let [embed, layers, head] = strata_engine::phases::take();
+                (embed + layers + head > 0.0).then_some([embed, 0.0, layers, head])
+            }
         }
         let sampling = SamplerParams {
             gumbel: self.gumbel,

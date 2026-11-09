@@ -532,20 +532,31 @@ async fn the_cpu_engine_reports_the_forward_phase_and_its_load() {
     )
     .unwrap_or_else(|| panic!("forward phase missing:\n{t}"));
     assert!(fwd > 0.0, "{fwd}");
-    // the CPU engine cannot split a pass without timers inside the reference engine: forward plus the sampler's time
+    // the sampler's time is booked apart from the feed calls
     let smp = value(
         &t,
         r#"strata:step_seconds_total{model_name="m",phase="sample"}"#,
     )
     .unwrap_or_else(|| panic!("sample phase missing:\n{t}"));
     assert!(smp > 0.0, "{smp}");
-    for p in ["embed", "layers_device", "layers_cpu", "head"] {
-        assert!(!t.contains(&format!("phase=\"{p}\"")), "{p}");
+    // qwen3moe notes embed/layers/head per pass (strata_engine::phases); the device layers stay unreported
+    let mut split = 0.0;
+    for p in ["embed", "layers_cpu", "head"] {
+        split += value(
+            &t,
+            &format!(r#"strata:step_seconds_total{{model_name="m",phase="{p}"}}"#),
+        )
+        .unwrap_or_else(|| panic!("{p} phase missing:\n{t}"));
     }
+    assert!(split > 0.0);
+    assert!(!t.contains("phase=\"layers_device\""));
     assert!(!t.contains("strata:layers_on_device"));
-    // phases never exceed the request's wall time (the one request ran alone)
+    // phases never exceed the request's wall time (the one request ran alone); forward holds only the unattributed rest
     let wall = value(&t, r#"strata:request_duration_seconds_sum{model_name="m"}"#).unwrap();
-    assert!(fwd + smp <= wall + 1e-6, "{fwd} + {smp} > {wall}");
+    assert!(
+        fwd + split + smp <= wall + 1e-6,
+        "{fwd} + {split} + {smp} > {wall}"
+    );
     assert!(
         t.lines().any(|l| l.starts_with(
             r#"strata:model_info{model_name="m",arch="qwen3moe",device="cpu",quant=""#
@@ -705,8 +716,12 @@ fn a_split_decoder_never_double_counts_phases_and_forward() {
 }
 
 /// Series the CPU synthetic engine must expose, and ones it cannot supply (S23-R018).
-const CPU_WIRED: [&str; 7] = [
+const CPU_WIRED: [&str; 10] = [
     r#"phase="forward""#,
+    // the qwen3moe fixture: the engine notes embed/layers/head per pass (strata_engine::phases)
+    r#"phase="embed""#,
+    r#"phase="layers_cpu""#,
+    r#"phase="head""#,
     r#"phase="sample""#,
     "strata:model_info",
     "strata:load_seconds",
@@ -714,11 +729,8 @@ const CPU_WIRED: [&str; 7] = [
     r#"kind="checkpoint""#,
     "strata:kv_bytes",
 ];
-const CPU_NOT_WIRED: [&str; 6] = [
-    r#"phase="embed""#,
+const CPU_NOT_WIRED: [&str; 3] = [
     r#"phase="layers_device""#,
-    r#"phase="layers_cpu""#,
-    r#"phase="head""#,
     "strata:expert_cache_hits_total",
     "strata:oom_retries_total",
 ];
