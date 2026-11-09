@@ -2,7 +2,7 @@
 
 Status: **accepted for the test-only G2b harness** (spec S19 G2b, S19-R021..R034). Amended: all
 twelve weight types with a CPU integer kernel are on the device (the first three were IQ2_S, Q4_K, Q6_K). Not a backend;
-no engine path uses it. ADR 0009 still governs the WGSL question (open for the maintainer).
+no engine path uses it. The WGSL question is ruled (ADR 0002 amendment).
 
 ## Context
 

@@ -1,7 +1,7 @@
 # 0012: Multi-layer device graph, typed errors and device-loss state, shared arena, teacher-forced comparison
 
 Status: **accepted for the test-only G2c and G3a harness** (spec S19 R035..R046). Not a backend; no engine path
-uses it. ADR 0009 still governs the WGSL question (open for the maintainer).
+uses it. The WGSL question is ruled (ADR 0002 amendment).
 
 ## Context
 

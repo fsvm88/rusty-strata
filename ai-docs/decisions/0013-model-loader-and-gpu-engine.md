@@ -1,7 +1,7 @@
 # 0013: Model loader and GpuEngine on the device (no new crate; the engine's loaders validate)
 
 Status: **accepted for the test-only G3b harness** (spec S19 R047..R058). Not a backend; not wired into the
-server or the CLI; synthetic files only. ADR 0009 still governs the WGSL question (open for the maintainer).
+server or the CLI; synthetic files only. The WGSL question is ruled (ADR 0002 amendment).
 
 ## Context
 

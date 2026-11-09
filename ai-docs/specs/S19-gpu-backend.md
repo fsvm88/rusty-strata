@@ -730,7 +730,7 @@ prefill, window, rollback), so the remaining question is only which end-to-end c
 
 ## Open questions
 
-1. ADR 0002 purity: WGSL shaders are non-Rust source text of our own. The maintainer has not ruled on this (ADR 0009). G1 proceeds under the reading that ADR 0009 records; a backend cannot be accepted until the maintainer confirms it.
+1. ADR 0002 purity: WGSL shaders are non-Rust source text of our own. **Ruled (user):** WGSL is accepted in optional device crates, see the ADR 0002 amendment; a Rust-kernel port is deferred to a later experiment.
 2. Subnormal f16 scales: the device decodes weight scales (`f16_to_f32`) and rounds activation scales (`f16_round`) including subnormals, in integer-exact ops. No test uses subnormal scales yet.
 3. Whether the per-token host rope table (S19-R006) stays acceptable at long contexts. It is a 64-to-128-float upload per token, so it should; G4 measures it.
 4. Attention is one workgroup per head and reads the cache once per head. Long contexts will need a split-KV kernel. Not in G1; measured only at the context lengths the tests use.

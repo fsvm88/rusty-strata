@@ -78,6 +78,8 @@ weights rotated over 256 MiB so they come from memory, see the bench's module do
 - The GPU numerics, f32 in WGSL, shift a full-model greedy decode away from the CPU reference beyond the S11 tolerance policy.
   Not tested here: the spike does not run a model.
 
+**Purity ruled:** the user accepted WGSL in optional device crates (ADR 0002 amendment). The notes below that call it open are historical.
+
 **Follow-up (spec S19, G1; the decision above stands, status still spike).**
 - *Q8_0 contract.* The G1 device graph follows S11-R002 for Q8_0: activations are quantised on the device (S19-R003), so the "f32 activations" caveat above no longer applies to the layer path. The spike's `DeviceMatrix` Q8_0 kernel still takes f32 activations; it is kept as the spike bench, not used by the layer.
 - *Whole-token graph, measured for one layer.* A 50.1 MB dense layer (2048 wide, FFN 6144, 22 dispatches) runs in 246 us of GPU pass time, and 438 us of wall time per token including host writes, submission, wait and readback (release build, RX 9070 XT, medians over 30 tokens). The CPU reference takes 1141 us for the same layer on 32 threads. That is 2.6x faster in wall time and 4.6x in pass time, for one cache-warm-optimistic layer. It is not a model measurement, so the invalidation condition (a whole-token graph slower than the CPU) is not met for one layer and remains open for a full model.
