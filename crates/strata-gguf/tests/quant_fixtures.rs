@@ -294,3 +294,56 @@ fn rejects_bad_buffers() {
     assert!(GgmlType::from_id(31).is_err(), "removed ggml type id");
     assert!(GgmlType::from_id(9999).is_err());
 }
+
+// covers S01-R030
+#[test]
+fn q4_0() {
+    check("q4_0.bin");
+}
+
+// covers S01-R030
+#[test]
+fn q4_1() {
+    check("q4_1.bin");
+}
+
+// covers S01-R030
+#[test]
+fn q5_0() {
+    check("q5_0.bin");
+}
+
+// covers S01-R030
+#[test]
+fn q5_1() {
+    check("q5_1.bin");
+}
+
+// covers S01-R030
+/// The integer kernels of Q4_0 and Q5_0 against the dequantised row dotted with the dequantised Q8_0 activation (ggml's
+/// vec_dot is exactly this, up to float summation order).
+#[test]
+fn q4_0_and_q5_0_kernels_agree_with_the_dequantised_dot() {
+    use strata_gguf::vecdot::{has_kernel_q8_0, vec_dot_q8_0_scalar};
+    for file in ["q4_0.bin", "q5_0.bin"] {
+        let (ty, be, bb, inp, w) = load(file);
+        let t = GgmlType::from_id(ty).unwrap();
+        assert!(has_kernel_q8_0(t));
+        let nb = inp.len() / bb;
+        let d: Vec<f32> = (0..nb).map(|i| 0.01 + 0.002 * (i % 7) as f32).collect();
+        let qs: Vec<i8> = (0..nb * be)
+            .map(|i| ((i * 37 + 11) % 255) as i32 as i8)
+            .collect();
+        let got = vec_dot_q8_0_scalar(t, &inp, &d, &qs).unwrap();
+        let want: f64 = (0..nb * be)
+            .map(|i| f64::from(w[i]) * f64::from(d[i / be]) * f64::from(qs[i]))
+            .sum();
+        let scale: f64 = (0..nb * be)
+            .map(|i| (f64::from(w[i]) * f64::from(d[i / be]) * f64::from(qs[i])).abs())
+            .sum();
+        assert!(
+            (f64::from(got) - want).abs() <= 1e-5 * scale,
+            "{file}: kernel {got} vs dequantised dot {want}"
+        );
+    }
+}

@@ -95,6 +95,10 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
             GgmlType::I32 => y[0] = i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32,
             GgmlType::F16 => y[0] = rd_f16(b, 0),
             GgmlType::Bf16 => y[0] = f32::from_bits(u32::from(rd_u16(b, 0)) << 16),
+            GgmlType::Q4_0 => q4_0(b, y),
+            GgmlType::Q4_1 => q4_1(b, y),
+            GgmlType::Q5_0 => q5_0(b, y),
+            GgmlType::Q5_1 => q5_1(b, y),
             GgmlType::Q8_0 => q8_0(b, y),
             GgmlType::Q2_0 => q2_0(b, y),
             GgmlType::Q2K => q2_k(b, y),
@@ -113,6 +117,47 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn q4_0(b: &[u8], y: &mut [f32]) {
+    let d = rd_f16(b, 0);
+    for j in 0..16 {
+        y[j] = f32::from(i16::from(b[2 + j] & 0xF) - 8) * d;
+        y[j + 16] = f32::from(i16::from(b[2 + j] >> 4) - 8) * d;
+    }
+}
+
+fn q4_1(b: &[u8], y: &mut [f32]) {
+    let (d, m) = (rd_f16(b, 0), rd_f16(b, 2));
+    for j in 0..16 {
+        y[j] = f32::from(b[4 + j] & 0xF) * d + m;
+        y[j + 16] = f32::from(b[4 + j] >> 4) * d + m;
+    }
+}
+
+/// The 5th bits of a Q5_0 / Q5_1 block's 32 weights, `qh` little-endian at `at`: element `j` of the low half is bit `j`,
+/// of the high half bit `j + 16`.
+fn q5_high(b: &[u8], at: usize, j: usize) -> (u8, u8) {
+    let qh = u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+    (((qh >> j) & 1) as u8, ((qh >> (j + 16)) & 1) as u8)
+}
+
+fn q5_0(b: &[u8], y: &mut [f32]) {
+    let d = rd_f16(b, 0);
+    for j in 0..16 {
+        let (h0, h1) = q5_high(b, 2, j);
+        y[j] = f32::from(i16::from((b[6 + j] & 0xF) | (h0 << 4)) - 16) * d;
+        y[j + 16] = f32::from(i16::from((b[6 + j] >> 4) | (h1 << 4)) - 16) * d;
+    }
+}
+
+fn q5_1(b: &[u8], y: &mut [f32]) {
+    let (d, m) = (rd_f16(b, 0), rd_f16(b, 2));
+    for j in 0..16 {
+        let (h0, h1) = q5_high(b, 4, j);
+        y[j] = f32::from((b[8 + j] & 0xF) | (h0 << 4)) * d + m;
+        y[j + 16] = f32::from((b[8 + j] >> 4) | (h1 << 4)) * d + m;
+    }
 }
 
 fn q8_0(b: &[u8], y: &mut [f32]) {

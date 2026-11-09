@@ -9,6 +9,14 @@ pub enum GgmlType {
     F32,
     /// IEEE half (id 1).
     F16,
+    /// 4-bit blocks of 32 with a scale (id 2).
+    Q4_0,
+    /// 4-bit blocks of 32 with a scale and a minimum (id 3).
+    Q4_1,
+    /// 5-bit blocks of 32 with a scale (id 6).
+    Q5_0,
+    /// 5-bit blocks of 32 with a scale and a minimum (id 7).
+    Q5_1,
     /// 8-bit blocks of 32 (id 8).
     Q8_0,
     /// 2-bit k-quant with min, 256 per block (id 10).
@@ -54,6 +62,10 @@ impl GgmlType {
         Ok(match id {
             0 => Self::F32,
             1 => Self::F16,
+            2 => Self::Q4_0,
+            3 => Self::Q4_1,
+            6 => Self::Q5_0,
+            7 => Self::Q5_1,
             8 => Self::Q8_0,
             10 => Self::Q2K,
             11 => Self::Q3K,
@@ -81,6 +93,10 @@ impl GgmlType {
         match self {
             Self::F32 => 0,
             Self::F16 => 1,
+            Self::Q4_0 => 2,
+            Self::Q4_1 => 3,
+            Self::Q5_0 => 6,
+            Self::Q5_1 => 7,
             Self::Q8_0 => 8,
             Self::Q2K => 10,
             Self::Q3K => 11,
@@ -106,7 +122,13 @@ impl GgmlType {
     pub fn block_elems(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::Bf16 | Self::I32 => 1,
-            Self::Q8_0 | Self::Iq4Nl | Self::Mxfp4 => 32,
+            Self::Q8_0
+            | Self::Q4_0
+            | Self::Q4_1
+            | Self::Q5_0
+            | Self::Q5_1
+            | Self::Iq4Nl
+            | Self::Mxfp4 => 32,
             Self::Q2_0 => 64,
             Self::Q2K
             | Self::Q3K
@@ -129,7 +151,10 @@ impl GgmlType {
             Self::F32 | Self::I32 => 4,
             Self::F16 | Self::Bf16 => 2,
             Self::Q8_0 => 34,
-            Self::Iq4Nl | Self::Q2_0 => 18,
+            Self::Q4_1 => 20,
+            Self::Q5_0 => 22,
+            Self::Q5_1 => 24,
+            Self::Iq4Nl | Self::Q2_0 | Self::Q4_0 => 18,
             Self::Mxfp4 => 17,
             Self::Q2K => 84,
             Self::Q3K => 110,
@@ -151,6 +176,10 @@ impl GgmlType {
         match self {
             Self::F32 => "F32",
             Self::F16 => "F16",
+            Self::Q4_0 => "Q4_0",
+            Self::Q4_1 => "Q4_1",
+            Self::Q5_0 => "Q5_0",
+            Self::Q5_1 => "Q5_1",
             Self::Q8_0 => "Q8_0",
             Self::Q2K => "Q2_K",
             Self::Q3K => "Q3_K",

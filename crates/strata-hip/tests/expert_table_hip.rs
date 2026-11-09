@@ -487,6 +487,9 @@ fn weight_bytes(rng: &mut Rng, ty: GgmlType, rows: usize, cols: usize) -> Vec<u8
         GgmlType::Iq1M => WeightKind::Iq1M,
         GgmlType::Mxfp4 => unreachable!("MXFP4 has no HIP kernel"),
         GgmlType::I32 => unreachable!("an integer table has no HIP kernel"),
+        GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 => {
+            unreachable!("the legacy blocks have no HIP kernel (S01-R030)")
+        }
     };
     kquant_rows(rng, wk, rows, cols, 0.05)
 }

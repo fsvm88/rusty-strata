@@ -98,7 +98,12 @@ pub fn has_kernel(ty: GgmlType) -> bool {
 pub fn has_kernel_q8_0(ty: GgmlType) -> bool {
     matches!(
         ty,
-        GgmlType::Q2_0 | GgmlType::Q8_0 | GgmlType::Iq4Nl | GgmlType::Mxfp4
+        GgmlType::Q2_0
+            | GgmlType::Q8_0
+            | GgmlType::Q4_0
+            | GgmlType::Q5_0
+            | GgmlType::Iq4Nl
+            | GgmlType::Mxfp4
     )
 }
 
@@ -118,6 +123,8 @@ pub fn vec_dot_q8_0_scalar(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Op
     Some(match ty {
         GgmlType::Q2_0 => q2_0(row, d, qs),
         GgmlType::Q8_0 => q8_0(row, d, qs),
+        GgmlType::Q4_0 => q8_0_dot_with(row, d, qs, 18, q4_0_sum),
+        GgmlType::Q5_0 => q8_0_dot_with(row, d, qs, 22, q5_0_sum),
         GgmlType::Iq4Nl => iq4_nl(row, d, qs),
         GgmlType::Mxfp4 => mxfp4(row, d, qs),
         _ => return None,
@@ -820,6 +827,29 @@ fn mxfp4(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
         sumf += (d[i] * e8m0_to_f32_half(b[0])) * (s1 + s2) as f32;
     }
     sumf
+}
+
+/// Q4_0 block (18 bytes) against 32 Q8_0 quants: the exact integer sum of `(nibble - 8) * y` (ggml's generic kernel).
+fn q4_0_sum(b: &[u8], q8: &[i8]) -> i32 {
+    let mut s = 0i32;
+    for j in 0..16 {
+        s += i32::from(q8[j]) * (i32::from(b[2 + j] & 0xF) - 8);
+        s += i32::from(q8[j + 16]) * (i32::from(b[2 + j] >> 4) - 8);
+    }
+    s
+}
+
+/// Q5_0 block (22 bytes: scale, 32 high bits, 16 nibble bytes) against 32 Q8_0 quants: the exact integer sum of
+/// `(5-bit - 16) * y`.
+fn q5_0_sum(b: &[u8], q8: &[i8]) -> i32 {
+    let qh = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+    let mut s = 0i32;
+    for j in 0..16 {
+        let x0 = i32::from(b[6 + j] & 0xF) | (((qh >> j) & 1) << 4) as i32;
+        let x1 = i32::from(b[6 + j] >> 4) | (((qh >> (j + 16)) & 1) << 4) as i32;
+        s += i32::from(q8[j]) * (x0 - 16) + i32::from(q8[j + 16]) * (x1 - 16);
+    }
+    s
 }
 
 fn iq4_nl(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {

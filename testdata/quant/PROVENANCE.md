@@ -10,3 +10,5 @@ before `q2_K.bin` was copied in, so all fixtures come from one reference impleme
 
 `q3_K.bin` (Q3_K, id 11) was added 2026-11-01 the same way (Q3_K appended to the generator's type list, same oracle
 build); regenerating every type again reproduced all thirteen committed files byte for byte, `q2_K.bin` included.
+
+`q4_0.bin`, `q4_1.bin`, `q5_0.bin` and `q5_1.bin` (ids 2, 3, 6, 7; S01-R030) were added 2026-11-09 the same way (the four types appended to the generator's type list, same oracle build `.oracle-build`, ggml 0.24.0); regenerating all fifteen older files reproduced them byte for byte.

@@ -71,8 +71,14 @@ impl EmbedKind {
             GgmlType::Q4K => Some(Self::Q4K),
             GgmlType::Q5K => Some(Self::Q5K),
             GgmlType::Q6K => Some(Self::Q6K),
-            // no device kernel for MXFP4 (gpt-oss runs on the CPU engine only, S17e)
-            GgmlType::Mxfp4 | GgmlType::I32 => None,
+            // no device kernel for MXFP4 (gpt-oss runs on the CPU engine only, S17e), the legacy Q4_0/Q4_1/Q5_0/Q5_1
+            // blocks (S01-R030, CPU only) or the I32 index tables
+            GgmlType::Mxfp4
+            | GgmlType::I32
+            | GgmlType::Q4_0
+            | GgmlType::Q4_1
+            | GgmlType::Q5_0
+            | GgmlType::Q5_1 => None,
         }
     }
 
