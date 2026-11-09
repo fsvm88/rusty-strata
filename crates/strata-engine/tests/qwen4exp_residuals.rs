@@ -120,3 +120,26 @@ fn a_rejected_chunk_returns_nothing_and_leaves_the_state_alone() {
         assert_eq!(st.bytes(), before.bytes());
     });
 }
+
+// covers S23-R010
+#[test]
+fn a_batch_pass_notes_its_embed_layers_and_head_time_and_a_refused_pass_notes_none() {
+    for ple in [false, true] {
+        with_model(ple, |m| {
+            let _ = strata_engine::phases::take();
+            let mut st = m.new_state();
+            assert!(m.forward_batch(&mut st, &[m.hp.n_vocab as u32]).is_err());
+            assert_eq!(
+                strata_engine::phases::take(),
+                [0.0; 3],
+                "a refused pass notes nothing"
+            );
+            m.forward_batch(&mut st, &PROMPT).unwrap();
+            let [embed, layers, head] = strata_engine::phases::take();
+            assert!(
+                embed > 0.0 && layers > 0.0 && head > 0.0,
+                "{embed} {layers} {head}"
+            );
+        });
+    }
+}

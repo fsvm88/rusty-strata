@@ -1139,6 +1139,7 @@ impl<'a> Qwen4Exp<'a> {
         }
         let (t, e, h) = (tokens.len(), hp.n_embd, hp.hc);
         let dh = h * e;
+        let t0 = std::time::Instant::now();
         let mut res = vec![0f32; t * dh];
         let mut x = vec![0f32; e];
         for (row, &tok) in res.chunks_mut(dh).zip(tokens) {
@@ -1163,6 +1164,7 @@ impl<'a> Qwen4Exp<'a> {
         // writes and the chunk calls are the model's own, as before
         let base = st.pos;
         let mut no = NoTrace;
+        let t1 = std::time::Instant::now();
         hyper_batch_layers(
             &self.plan,
             self,
@@ -1272,6 +1274,7 @@ impl<'a> Qwen4Exp<'a> {
                 moe_forward_batch(&self.layers[il].moe, cur, rows, hp.n_expert_used, out);
             },
         )?;
+        let t2 = std::time::Instant::now();
         let first = if all_rows { 0 } else { t - 1 };
         let rows = t - first;
         let mut fin = vec![0f32; rows * e];
@@ -1284,6 +1287,9 @@ impl<'a> Qwen4Exp<'a> {
         } else {
             self.output.matmul(&fin, rows, &mut logits);
         }
+        crate::phases::record(crate::phases::CpuPhase::Embed, (t1 - t0).as_secs_f64());
+        crate::phases::record(crate::phases::CpuPhase::Layers, (t2 - t1).as_secs_f64());
+        crate::phases::record(crate::phases::CpuPhase::Head, t2.elapsed().as_secs_f64());
         ensure_finite(&logits, hp.n_layer, "logits")?;
         if let Some(out) = res_out {
             *out = res;
