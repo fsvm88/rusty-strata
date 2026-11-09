@@ -61,16 +61,21 @@ DeepSeek V3 uses this same architecture name; V3.2 (`deepseek32`) is [S17g](S17g
 : 4.1e-6, 4.7e-6, 2.6e-5, 3.8e-6. Seven mutants die: no group masking, no selection bias, weights from the biased scores, no
   log multiplier in the score scale (yarn case only), NEOX instead of NORM for `k_pe`, no shared expert, the wrong head's `wk_b`.
 - **S17f-R011 Registry and server:** `general.architecture = deepseek2` resolves to `Arch::Deepseek2`; the CPU server engine runs it; the device
-  engines refuse it by name; session save and restore are refused with a sentence (U3).
+  engines refuse it by name.
+- **S17f-R012 Session files:** a `deepseek2` / `deepseek32` session saves as slot kind 7 (the attention-only state: per layer the key rows and an empty value side)
+  and restores bit-exactly (the continuation of the restored state equals the continuation of the live one); a file whose rows are not `pos` rows of the
+  model's row width, a file of another model or architecture, a position that disagrees with the prompt, and a damaged file are refused with a sentence
+  (S10 slot rules). The server test saves on one engine, restores on another and checks the continuation against a third that never saw the first request.
 
 ## Unknowns and limits (honest state)
-- **U1 No real file.** Every number above is a synthetic model (width 64, 4 heads, latent 24). Real V2-Lite (27 layers, 64 routed experts, 2 shared,
-  softmax, no groups), V3 (61 layers, 256 experts, 1 shared, sigmoid, 8 groups with 4 kept, 128 heads, latent 512) and their quantisation mixes
-  (the converter quantises `attn_k_b` and `attn_v_b` specially) have not been run. No such file is on this machine.
+- **U1 No real file.** Every number above is a synthetic model (width 64, 4 heads, latent 24). The real models' sizes are **[UNVERIFIED, recalled, not in this repository]**
+  (V2-Lite around 27 layers with 64 routed experts and softmax routing, V3 around 61 layers with 256 experts, sigmoid routing, expert groups and 128
+  heads; only the layer counts 61 and 27 appear in the llama.cpp loader's `switch`) and so are their quantisation mixes. None of them has been run.
+  No such file is on this machine.
 - **U2 No batched prefill.** A chunk runs token by token; the heads of a token run as rayon tasks (results independent of the schedule, also in gpt-oss and `deepseek4`); speed
   is unmeasured and will be poor.
-- **U3 No session files.** The slot format stores keys and values of one width and rebuilds them with a single `head_dim`; the MLA cache has one
-  row of `kv_lora + rope` per cell and no value side. Save and restore are refused (a typed refusal, not a wrong file).
+- **U3 Session files** (built, R012): the slot file stores the key rows (`kv_lora + rope` values per cell, one more indexer key on V3.2) and an empty value side. Not
+  run against a real model; the file size is the whole cache, f32.
 - **U4 Legacy non-MLA files** (the unsplit `attn_kv_b.weight`, no `_mla` keys) are refused; llama.cpp runs them through a non-absorbed path.
 - **U5 `deepseek2-ocr`, GLM-4.7 Lite (a sigmoid default chosen by layer count and vocabulary in llama.cpp), Kimi and Mistral-large attention
   temperature scaling** (`attention.temperature_scale`) are not implemented. A file relying on them is refused only where a key or tensor says so;

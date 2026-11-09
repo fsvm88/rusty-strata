@@ -306,6 +306,129 @@ impl Dsv4Layer {
     }
 }
 
+/// The widths a layer's state rows have (what a session file needs to cut its flat vectors back into rows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dsv4Shape {
+    /// Width of a raw key row (`head_dim`).
+    pub raw: usize,
+    /// Compression ratio of the layer (0: none).
+    pub ratio: usize,
+    /// Width of an attention-compressor pooling row (`coff * head_dim`) and of its block (`head_dim`); 0 without compression.
+    pub comp: (usize, usize),
+    /// The same for the indexer's compressor; 0 on layers without an indexer.
+    pub lid: (usize, usize),
+}
+
+/// One compressor's state as flat vectors (session files).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CompFlat {
+    /// Position of the oldest pooling row.
+    pub first_pos: u32,
+    /// Pooling values, row after row.
+    pub kv: Vec<f32>,
+    /// Pooling scores, row after row.
+    pub score: Vec<f32>,
+    /// Closed blocks, block after block.
+    pub blocks: Vec<f32>,
+}
+
+/// A layer's state as flat vectors (session files, S17h-R012).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Dsv4Flat {
+    /// The raw window, row after row.
+    pub raw: Vec<f32>,
+    /// The attention compressor.
+    pub comp: CompFlat,
+    /// The indexer's compressor.
+    pub lid: CompFlat,
+}
+
+impl CompState {
+    fn to_flat(&self) -> CompFlat {
+        let cat = |d: &VecDeque<Vec<f32>>| d.iter().flatten().copied().collect();
+        CompFlat {
+            first_pos: self.first_pos,
+            kv: cat(&self.kv),
+            score: cat(&self.score),
+            blocks: self.blocks.iter().flatten().copied().collect(),
+        }
+    }
+
+    /// Rebuilds a compressor from flat vectors, checking that they are what a sequence of `pos` positions leaves: the last
+    /// `min(pos, 2 * ratio)` pooling rows, ending at `pos - 1`, and `pos / ratio` blocks.
+    fn from_flat(
+        f: &CompFlat,
+        row: usize,
+        block: usize,
+        ratio: usize,
+        pos: u32,
+    ) -> Result<Self, String> {
+        if row == 0 {
+            return if f == &CompFlat::default() {
+                Ok(Self::default())
+            } else {
+                Err("state for a compressor the layer does not have".into())
+            };
+        }
+        let rows = (pos as usize).min(2 * ratio);
+        if f.kv.len() != rows * row || f.score.len() != rows * row {
+            return Err(format!("expected {rows} pooling rows of {row} values"));
+        }
+        if rows > 0 && f.first_pos as usize != pos as usize - rows {
+            return Err("the pooling rows do not end at the sequence position".into());
+        }
+        let blocks = pos as usize / ratio;
+        if f.blocks.len() != blocks * block {
+            return Err(format!("expected {blocks} blocks of {block} values"));
+        }
+        let rows_of = |v: &[f32]| v.chunks_exact(row).map(<[f32]>::to_vec).collect();
+        Ok(Self {
+            first_pos: f.first_pos,
+            kv: rows_of(&f.kv),
+            score: rows_of(&f.score),
+            blocks: f.blocks.chunks_exact(block).map(<[f32]>::to_vec).collect(),
+        })
+    }
+}
+
+impl Dsv4Layer {
+    /// The state as flat vectors.
+    #[must_use]
+    pub fn to_flat(&self) -> Dsv4Flat {
+        Dsv4Flat {
+            raw: self.raw.iter().flatten().copied().collect(),
+            comp: self.comp.to_flat(),
+            lid: self.lid.to_flat(),
+        }
+    }
+
+    /// Rebuilds a layer's state after `pos` positions from flat vectors, refusing anything a real run could not have left.
+    ///
+    /// # Errors
+    /// A sentence naming what does not add up.
+    pub fn from_flat(
+        f: &Dsv4Flat,
+        shape: Dsv4Shape,
+        n_swa: usize,
+        pos: u32,
+    ) -> Result<Self, String> {
+        let raw_rows = (pos as usize).min(n_swa);
+        if f.raw.len() != raw_rows * shape.raw {
+            return Err(format!(
+                "expected {raw_rows} window rows of {} values",
+                shape.raw
+            ));
+        }
+        let (comp_row, comp_block) = shape.comp;
+        let (lid_row, lid_block) = shape.lid;
+        Ok(Self {
+            raw: f.raw.chunks_exact(shape.raw).map(<[f32]>::to_vec).collect(),
+            comp: CompState::from_flat(&f.comp, comp_row, comp_block, shape.ratio, pos)?,
+            lid: CompState::from_flat(&f.lid, lid_row, lid_block, shape.ratio, pos)?,
+        })
+    }
+}
+
 /// The routing probe of [`Deepseek4::forward_traced`]: called with `(layer, selected experts, their weights)`.
 pub type RouteProbe<'a> = dyn FnMut(usize, &[usize], &[f32]) + 'a;
 
@@ -654,6 +777,28 @@ impl<'a> Deepseek4<'a> {
             layers,
             rope_scaling,
         })
+    }
+
+    /// The widths of layer `il`'s state rows (what a session file needs, S17h-R012).
+    #[must_use]
+    pub fn layer_shape(&self, il: usize) -> Dsv4Shape {
+        let hp = &self.hp;
+        let ratio = hp.ratios[il];
+        let coff = if ratio == CSA_RATIO { 2 } else { 1 };
+        Dsv4Shape {
+            raw: hp.head_dim,
+            ratio,
+            comp: if ratio == 0 {
+                (0, 0)
+            } else {
+                (coff * hp.head_dim, hp.head_dim)
+            },
+            lid: if ratio == CSA_RATIO {
+                (2 * hp.indexer.head_dim, hp.indexer.head_dim)
+            } else {
+                (0, 0)
+            },
+        }
     }
 
     /// The rope scaling the file carries (spec S20), before any flag/config override.

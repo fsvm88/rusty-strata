@@ -7,6 +7,7 @@ use common::{Deepseek2Opts, N_VOCAB};
 use strata_engine::attention::KvFormat;
 use strata_engine::deepseek2::{Deepseek2, Gating};
 use strata_engine::model::{LayerState, ModelError, SeqState};
+use strata_engine::slotfile::{Slot, SlotError};
 use strata_gguf::{GgufSet, Value};
 
 const PROMPT: [u32; 11] = [5, 17, 3, 90, 41, 41, 8, 63, 2, 30, 7];
@@ -548,4 +549,69 @@ fn v32_reads_only_the_best_positions_once_the_context_exceeds_top_k() {
     assert_eq!(run(&tight, 3), run(&wide, 3));
     // past it the sparse model reads fewer positions and differs
     assert_ne!(run(&tight, 8), run(&wide, 8));
+}
+
+// covers S17f-R012
+// covers S17g-R006
+#[test]
+fn session_files_restore_mla_state_bit_exactly_and_refuse_a_wrong_shape() {
+    for (name, opts) in [
+        (
+            "v3",
+            Deepseek2Opts {
+                v3: true,
+                ..Deepseek2Opts::default()
+            },
+        ),
+        ("v32", dsa(Deepseek2Opts::default())),
+    ] {
+        let bytes = common::tiny_deepseek2_opts(8, &opts);
+        with_model(&bytes, |m| {
+            let toks = &PROMPT[..];
+            let mut st = m.new_state_with(KvFormat::F32);
+            let logits = m.forward_batch(&mut st, &toks[..8]).unwrap();
+            let file = Slot::encode_deepseek2("id", &toks[..8], &st, &logits);
+            let mut back = Slot::decode(&file, "id")
+                .unwrap()
+                .into_deepseek2(m)
+                .unwrap();
+            for &t in &toks[8..] {
+                let a = m.forward(&mut st, t).unwrap();
+                let b = m.forward(&mut back, t).unwrap();
+                assert_eq!(bits(&a), bits(&b), "{name}");
+            }
+            // 8 key rows of the right width were saved; claiming 9 positions makes the rows the wrong size
+            let mut s9 = m.new_state_with(KvFormat::F32);
+            m.forward_batch(&mut s9, &toks[..8]).unwrap();
+            s9.pos = 9;
+            let file = Slot::encode_deepseek2("id", &toks[..9], &s9, &logits);
+            assert!(
+                matches!(
+                    Slot::decode(&file, "id").unwrap().into_deepseek2(m),
+                    Err(SlotError::Mismatch(_))
+                ),
+                "{name}"
+            );
+        });
+    }
+    // a V3 file cannot be bound to a V3.2 model: the key rows have another width
+    let v3 = common::tiny_deepseek2_opts(
+        8,
+        &Deepseek2Opts {
+            v3: true,
+            ..Deepseek2Opts::default()
+        },
+    );
+    let file = with_model(&v3, |m| {
+        let mut st = m.new_state_with(KvFormat::F32);
+        let l = m.forward_batch(&mut st, &PROMPT[..4]).unwrap();
+        Slot::encode_deepseek2("id", &PROMPT[..4], &st, &l)
+    });
+    let v32 = common::tiny_deepseek2_opts(8, &dsa(Deepseek2Opts::default()));
+    with_model(&v32, |m| {
+        assert!(matches!(
+            Slot::decode(&file, "id").unwrap().into_deepseek2(m),
+            Err(SlotError::Mismatch(_))
+        ));
+    });
 }

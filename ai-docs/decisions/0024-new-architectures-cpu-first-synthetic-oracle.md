@@ -32,4 +32,4 @@ ties follow libstdc++'s `std::partial_sort` (a ReLU makes exact-zero ties common
 Hadamard rotations around the sparse attention are mathematically inert, so they are not applied. The tokenizer and template step was done
 for the `gpt-4o` and `deepseek-llm|coder|v3` pre-tokenizers (checked against libllama's own splitter over every code point) and for the
 gpt-oss and DeepSeek chat templates (against the Python reference). Still true: no real file of any of these architectures has been run here;
-speed is unmeasured (no batched prefill; heads run as rayon tasks); device paths and session files refuse by name.
+speed is unmeasured (no batched prefill; heads run as rayon tasks); device paths refuse by name; session files exist for all of them (S17f-R012, S17h-R012).

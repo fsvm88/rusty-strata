@@ -858,19 +858,8 @@ impl Engine for CpuEngine {
             AnyState::Qwen2(s) => Slot::encode_qwen2(&w.model_id, &ids, s, &logits),
             AnyState::Mixtral(s) => Slot::encode_mixtral(&w.model_id, &ids, s, &logits),
             AnyState::GptOss(s) => Slot::encode_gptoss(&w.model_id, &ids, s, &logits),
-            // the slot format stores keys and values of one width (S17f-U3)
-            AnyState::Deepseek2(_) => {
-                return Err(SlotFail::Refused(
-                    "sessions of deepseek2 models cannot be saved yet: the slot file has no MLA cache layout (S17f-U3)"
-                        .into(),
-                ));
-            }
-            AnyState::Deepseek4(_) => {
-                return Err(SlotFail::Refused(
-                    "sessions of deepseek4 models cannot be saved yet: the slot file has no window or compressor layout (S17h-U3)"
-                        .into(),
-                ));
-            }
+            AnyState::Deepseek2(s) => Slot::encode_deepseek2(&w.model_id, &ids, s, &logits),
+            AnyState::Deepseek4(s) => Slot::encode_deepseek4(&w.model_id, &ids, s, &logits),
         };
         crate::slots::write_atomic(path, &bytes)
             .map_err(|e| SlotFail::Failed(format!("{}: {e}", path.display())))?;
@@ -895,18 +884,8 @@ impl Engine for CpuEngine {
             AnyModel::Qwen2(m) => slot.into_qwen2(m).map(AnyState::Qwen2),
             AnyModel::Mixtral(m) => slot.into_mixtral(m).map(AnyState::Mixtral),
             AnyModel::GptOss(m) => slot.into_gptoss(m).map(AnyState::GptOss),
-            AnyModel::Deepseek2(_) => {
-                return Err(SlotFail::Refused(
-                    "sessions of deepseek2 models cannot be restored yet: the slot file has no MLA cache layout (S17f-U3)"
-                        .into(),
-                ));
-            }
-            AnyModel::Deepseek4(_) => {
-                return Err(SlotFail::Refused(
-                    "sessions of deepseek4 models cannot be restored yet: the slot file has no window or compressor layout (S17h-U3)"
-                        .into(),
-                ));
-            }
+            AnyModel::Deepseek2(m) => slot.into_deepseek2(m).map(AnyState::Deepseek2),
+            AnyModel::Deepseek4(m) => slot.into_deepseek4(m).map(AnyState::Deepseek4),
         }
         .map_err(|e| SlotFail::Refused(e.to_string()))?;
         let size = state.bytes();

@@ -45,11 +45,13 @@ MIT, the llama.cpp fork vendored by upstream Strata): `src/models/deepseek32.cpp
   rope on the indexer key (483 and 580), no LayerNorm bias (194). **Not detected:** dropping the `1/sqrt(indexer_dim * indexer_heads)` weight
   scale (it cannot change a ranking, so it cannot change a result).
 - **S17g-R011 Registry and server:** `general.architecture = deepseek32` resolves to `Arch::Deepseek32`; the CPU server engine runs it; the
-  device engines refuse it by name; session files are refused with the same sentence as `deepseek2`.
+  device engines refuse it by name.
+- **S17g-R006 Session files:** as S17f-R012; the key row is `kv_lora + rope + indexer_dim` wide, so a V3 file cannot be bound to a V3.2 model.
 
 ## Unknowns and limits (honest state)
-- **U1 No real file.** The synthetic model is width 64 with an indexer of 2 heads of 64 keeping 3 positions; the real V3.2 (61 layers, 256
-  experts, 128 heads, indexer of 64 heads of 128 keeping 2048 positions) is not on this machine and has not been run.
+- **U1 No real file.** The synthetic model is width 64 with an indexer of 2 heads of 64 keeping 3 positions; the real V3.2's shapes are **[UNVERIFIED,
+  recalled, not in this repository]** (the llama.cpp loader's `switch` names 61 layers for it; the expert, head and indexer sizes are not in the
+  source read) and it is not on this machine and has not been run.
 - **U2 Speed.** The indexer scores every cached position against every indexer head for every token and layer, token by token, with no
   batching or parallelism: quadratic in the context and unmeasured.
 - **U3 Ties on real data.** The tie rule is exact for libstdc++'s `std::partial_sort`; llama.cpp built with another standard library, or
@@ -58,4 +60,4 @@ MIT, the llama.cpp fork vendored by upstream Strata): `src/models/deepseek32.cpp
   is the engine's KV format), `deepseek32` variants with a different rope type for the indexer, GLM-DSA (`glm-dsa`, not built).
 - **U5 Tokenizer:** V3.2 uses the `deepseek-v3` pre-tokenizer (S02-R048), checked by split only; no V3.2 vocabulary is on this machine and
   its chat template has not been run (S17g does not cover templates).
-- **U6 No device path** and **no session files**, as S17f-U7 and U3.
+- **U6 No device path** (S17f-U7). Session files exist (R006).

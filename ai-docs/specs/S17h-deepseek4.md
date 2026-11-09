@@ -65,9 +65,11 @@ by upstream Strata): `src/models/deepseek4.cpp`, `src/llama-kv-cache-dsv4.cpp` (
   `0..n_expert` is a typed error naming the tensor and the id.
 - **S17h-R005 Chunks and tokens:** `forward_batch` and `forward_batch_all` are bit-identical to feeding the tokens one by one (no batched
   kernel); a refused token or an empty chunk consumes nothing.
-- **S17h-R006 State:** `LayerState::Dsv4` per layer (the raw window, the pooling rows of the last `2r` positions, the closed blocks, and the same
+- **S17h-R006 State (and the byte count):** `LayerState::Dsv4` per layer (the raw window, the pooling rows of the last `2r` positions, the closed blocks, and the same
   for the indexer); a checkpoint clones it whole and a restore puts it back (like the recurrent state of the hybrid models); the KV format
-  argument is ignored (always f32).
+  argument is ignored (always f32); `kv_bytes` (the server's `kv_host_bytes`) counts the whole layer state (window, pooling rows, blocks). A
+  second request that continues the first is served from the cached prefix by this checkpoint (test: a 100-token prompt, then 40 more tokens
+  crossing the first 128-ratio block, equals a fresh run).
 - **S17h-R007 Window and blocks:** the raw window holds at most `sliding_window` rows; a compressor keeps the last `2r` pooling rows and one
   block per `r` positions (the test counts the bytes at known positions).
 - **S17h-R008 Rope:** as above (the YaRN case of the oracle exercises the compress layers' attention factor).
@@ -82,17 +84,21 @@ by upstream Strata): `src/models/deepseek4.cpp`, `src/llama-kv-cache-dsv4.cpp` (
   the wrong channel half for the current window, one block too few visible, a changed `pre` epsilon, the wrong output group, the selection bias
   dropped.
 - **S17h-R011 Registry and server:** `general.architecture = deepseek4` resolves to `Arch::Deepseek4`; the CPU server engine runs it (greedy
-  tokens equal the engine's loop over a 150-token prompt); the device engines refuse it by name; `--mtp` and session save/restore are refused
-  with a sentence.
+  tokens equal the engine's loop over a 150-token prompt); the device engines refuse it by name; `--mtp` is refused with a sentence.
+- **S17h-R012 Session files:** a `deepseek4` session saves as slot kind 8 (per layer the raw window, and each compressor's first pooling position,
+  pooling rows, scores and blocks, as f32) and restores bit-exactly; every layer is checked against what `pos` positions leave (the window has
+  `min(pos, sliding_window)` rows, a compressor `min(pos, 2r)` pooling rows ending at `pos - 1` and `pos / r` blocks, state only on layers that have
+  the compressor), and a file that is not is refused naming the layer and the reason. The server test saves 100 positions on one engine, restores on
+  another and continues across the first 128-ratio block boundary, equal to a third engine's fresh run.
 
 ## Unknowns and limits (honest state)
-- **U1 No real file.** The synthetic model has width 64, 4 heads of 64, a window of 16, six layers. The real V4 (the converter's shapes: 43
-  layers by the loader's switch, an indexer of 64 heads of 128 keeping 2048 blocks, a window of 128, hash routing on the first layers, ...) has
+- **U1 No real file.** The synthetic model has width 64, 4 heads of 64, a window of 16, six layers. The real V4's shapes are **[UNVERIFIED]**: the loader's
+  `switch` lists 43 layers and maps it to an unknown model type; the head, window, indexer and expert sizes are not in the source read. It has
   not been run; no such file is on this machine. The tensor names and dimension orders follow the loader source and have been checked only
   against files this repository's generator wrote (and that libllama loaded).
 - **U2 Speed and memory.** One token at a time, no batching, no head or layer parallelism beyond the routed experts; a layer's state holds
   every closed block and pooling rows as f32 (V4's own cache is far leaner); a checkpoint clones the whole state. All unmeasured.
-- **U3 No session files** (the slot format has no layout for the window and compressor state) and **no device path**.
+- **U3 Session files** exist (R012) but are the whole state in f32, so a long context writes a large file; and **no device path**.
 - **U4 KV formats:** `--kv-type` is ignored (f32).
 - **U5 Not implemented:** the next-token-prediction block (refused), image-token routing (`exp_probs_b_vl`, refused), `hyper_connection.count` other
   than 4, compression ratios other than 0, 4, 128, Kimi-style or other attention temperature, the `DFLASH` and `HY_V4` variants that reuse parts

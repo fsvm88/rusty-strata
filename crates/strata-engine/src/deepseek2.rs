@@ -571,6 +571,13 @@ impl<'a> Deepseek2<'a> {
         })
     }
 
+    /// The width of one cached key row: `kv_lora + rope`, plus the indexer key on a V3.2 model (S17f-R004, S17g-R003). The
+    /// value side of the cache is empty.
+    #[must_use]
+    pub fn cache_row_width(&self) -> usize {
+        self.hp.kv_lora + self.hp.rope + self.hp.indexer.map_or(0, |i| i.head_dim)
+    }
+
     /// The rope scaling the file carries (spec S20), before any flag/config override.
     #[must_use]
     pub fn rope_scaling(&self) -> RopeScaling {

@@ -2,11 +2,13 @@
 //! after its last token, in a versioned, checksummed, model-bound format.
 //!
 //! Layout (little endian): magic `STRATASLOT`, version u8, model id (u32 length + text), kind u8 (1 = qwen35moe,
-//! 2 = qwen4exp), ids (u32 count + u32s), logits (u32 count + f32s), state, SHA-256 of everything before.
+//! 2 = qwen4exp, 3 to 6 the attention-only MoEs, 7 = deepseek2/deepseek32, 8 = deepseek4), ids (u32 count + u32s), logits (u32 count + f32s), state, SHA-256 of everything before.
 
 use sha2::{Digest, Sha256};
 
 use crate::attention::{KvCache, KvFormat, KvStore};
+use crate::deepseek2::Deepseek2;
+use crate::deepseek4::{Deepseek4, Dsv4Flat, Dsv4Layer};
 use crate::deltanet::LinearState;
 use crate::gptoss::GptOss;
 use crate::mixtral::Mixtral;
@@ -26,6 +28,11 @@ const KIND_QWEN3MOE: u8 = 3;
 const KIND_QWEN2MOE: u8 = 4;
 const KIND_MIXTRAL: u8 = 5;
 const KIND_GPTOSS: u8 = 6;
+/// `deepseek2` and `deepseek32`: attention layers with a key row of `kv_lora + rope` (+ the indexer key) values per cell and no value
+/// side (S17f-R012, S17g-R006).
+const KIND_DEEPSEEK2: u8 = 7;
+/// `deepseek4`: per layer the raw window and the compressors' pooling rows and blocks (S17h-R012).
+const KIND_DEEPSEEK4: u8 = 8;
 
 /// Why a session file cannot be used.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -299,6 +306,34 @@ impl Slot {
         Self::encode_seq(model_id, KIND_GPTOSS, ids, st, logits)
     }
 
+    /// Encodes a `deepseek2` / `deepseek32` session (S17f-R012): its state is the attention-only [`SeqState`] with key rows only.
+    #[must_use]
+    pub fn encode_deepseek2(model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8> {
+        Self::encode_seq(model_id, KIND_DEEPSEEK2, ids, st, logits)
+    }
+
+    /// Encodes a `deepseek4` session (S17h-R012): per layer the raw window, the pooling rows and the closed blocks.
+    #[must_use]
+    pub fn encode_deepseek4(model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8> {
+        let mut w = header(model_id, KIND_DEEPSEEK4, ids, logits);
+        w.u32(st.pos);
+        w.u32(st.layers.len() as u32);
+        for l in &st.layers {
+            let LayerState::Dsv4(l) = l else {
+                unreachable!("a deepseek4 state holds only Dsv4 layers")
+            };
+            let f = l.to_flat();
+            w.f32s(&f.raw);
+            for c in [&f.comp, &f.lid] {
+                w.u32(c.first_pos);
+                w.f32s(&c.kv);
+                w.f32s(&c.score);
+                w.f32s(&c.blocks);
+            }
+        }
+        seal(w)
+    }
+
     /// Encodes a `qwen4exp` session.
     #[must_use]
     pub fn encode_qwen4(model_id: &str, ids: &[u32], st: &SeqState4, logits: &[f32]) -> Vec<u8> {
@@ -494,6 +529,95 @@ impl Slot {
             return Err(SlotError::Mismatch(
                 "position and prompt length differ".into(),
             ));
+        }
+        Ok(SeqState { pos, layers })
+    }
+
+    /// Binds the state to a `deepseek2` / `deepseek32` model: every layer a cache of `pos` key rows of the model's row width and an
+    /// empty value side.
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
+    pub fn into_deepseek2(self, m: &Deepseek2) -> Result<SeqState, SlotError> {
+        if self.kind != KIND_DEEPSEEK2 {
+            return Err(SlotError::Mismatch(
+                "it holds another architecture's state".into(),
+            ));
+        }
+        let width = m.cache_row_width();
+        let mut r = R(&self.state);
+        let pos = r.u32()?;
+        let layers = layers_from(&mut r, width)?;
+        if layers.len() != m.hp.n_layer {
+            return Err(SlotError::Mismatch(format!(
+                "{} layers, the model has {}",
+                layers.len(),
+                m.hp.n_layer
+            )));
+        }
+        for (i, l) in layers.iter().enumerate() {
+            match l {
+                LayerState::Attn(a)
+                    if a.k.len() == pos as usize * width && a.v.is_empty() && a.index.dim == 0 => {}
+                _ => {
+                    return Err(SlotError::Mismatch(format!(
+                        "layer {i} has the wrong kind or size"
+                    )));
+                }
+            }
+        }
+        if pos as usize != self.ids.len() {
+            return Err(SlotError::Mismatch(
+                "position and prompt length differ".into(),
+            ));
+        }
+        Ok(SeqState { pos, layers })
+    }
+
+    /// Binds the state to a `deepseek4` model, checking every layer's rows against what `pos` positions leave.
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
+    pub fn into_deepseek4(self, m: &Deepseek4) -> Result<SeqState, SlotError> {
+        if self.kind != KIND_DEEPSEEK4 {
+            return Err(SlotError::Mismatch(
+                "it holds another architecture's state".into(),
+            ));
+        }
+        let mut r = R(&self.state);
+        let pos = r.u32()?;
+        if pos as usize != self.ids.len() {
+            return Err(SlotError::Mismatch(
+                "position and prompt length differ".into(),
+            ));
+        }
+        let n = r.u32()? as usize;
+        if n != m.hp.n_layer {
+            return Err(SlotError::Mismatch(format!(
+                "{n} layers, the model has {}",
+                m.hp.n_layer
+            )));
+        }
+        let mut layers = Vec::with_capacity(n);
+        for il in 0..n {
+            let raw = r.f32s()?;
+            let comp = |r: &mut R| -> Result<_, SlotError> {
+                Ok(crate::deepseek4::CompFlat {
+                    first_pos: r.u32()?,
+                    kv: r.f32s()?,
+                    score: r.f32s()?,
+                    blocks: r.f32s()?,
+                })
+            };
+            let (c, l) = (comp(&mut r)?, comp(&mut r)?);
+            let flat = Dsv4Flat {
+                raw,
+                comp: c,
+                lid: l,
+            };
+            let layer = Dsv4Layer::from_flat(&flat, m.layer_shape(il), m.hp.n_swa, pos)
+                .map_err(|e| SlotError::Mismatch(format!("layer {il}: {e}")))?;
+            layers.push(LayerState::Dsv4(layer));
         }
         Ok(SeqState { pos, layers })
     }

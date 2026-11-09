@@ -7,6 +7,7 @@ use common::{Deepseek4Opts, N_VOCAB};
 use strata_engine::attention::KvFormat;
 use strata_engine::deepseek4::Deepseek4;
 use strata_engine::model::{LayerState, ModelError, SeqState};
+use strata_engine::slotfile::{Slot, SlotError};
 use strata_gguf::{GgufSet, Value};
 
 fn bits(v: &[f32]) -> Vec<u32> {
@@ -341,5 +342,62 @@ fn a_bad_token_consumes_nothing() {
             Err(ModelError::EmptyBatch)
         ));
         assert_eq!(st.pos, 0);
+    });
+}
+
+// covers S17h-R012
+#[test]
+fn a_session_file_restores_the_state_bit_exactly_and_inconsistent_state_is_refused() {
+    let bytes = common::tiny_deepseek4_opts(6, &Deepseek4Opts::default());
+    with_model(&bytes, |m| {
+        let toks = tokens(160);
+        let mut st = m.new_state_with(KvFormat::F32);
+        let logits = m.forward_batch(&mut st, &toks[..140]).unwrap(); // past the first 128-ratio block
+        let file = Slot::encode_deepseek4("id", &toks[..140], &st, &logits);
+        let slot = Slot::decode(&file, "id").unwrap();
+        assert_eq!((slot.ids.len(), bits(&slot.logits)), (140, bits(&logits)));
+        let mut back = slot.into_deepseek4(m).unwrap();
+        assert_eq!((back.pos, back.bytes()), (st.pos, st.bytes()));
+        for &t in &toks[140..] {
+            let a = m.forward(&mut st, t).unwrap();
+            let b = m.forward(&mut back, t).unwrap();
+            assert_eq!(bits(&a), bits(&b));
+        }
+        // a state that is not what `pos` positions leave (here: 30 claimed, 20 run) is refused with the layer and the reason
+        let mut short = m.new_state_with(KvFormat::F32);
+        m.forward_batch(&mut short, &toks[..20]).unwrap();
+        short.pos = 30;
+        let file = Slot::encode_deepseek4("id", &toks[..30], &short, &logits);
+        let Err(e) = Slot::decode(&file, "id").unwrap().into_deepseek4(m) else {
+            panic!("an inconsistent state must be refused")
+        };
+        assert!(
+            matches!(&e, SlotError::Mismatch(t) if t.contains("layer 1") && t.contains("pooling rows")),
+            "{e}"
+        );
+        // another architecture's file, another model's id, and a position that disagrees with the prompt
+        let file = Slot::encode_deepseek4("id", &toks[..140], &st, &logits);
+        assert!(matches!(
+            Slot::decode(&file, "other"),
+            Err(SlotError::WrongModel { .. })
+        ));
+        let gpt = Slot::encode_gptoss(
+            "id",
+            &[],
+            &SeqState {
+                pos: 0,
+                layers: vec![],
+            },
+            &[],
+        );
+        assert!(matches!(
+            Slot::decode(&gpt, "id").unwrap().into_deepseek4(m),
+            Err(SlotError::Mismatch(_))
+        ));
+        let file = Slot::encode_deepseek4("id", &toks[..139], &st, &logits);
+        assert!(matches!(
+            Slot::decode(&file, "id").unwrap().into_deepseek4(m),
+            Err(SlotError::Mismatch(_))
+        ));
     });
 }
