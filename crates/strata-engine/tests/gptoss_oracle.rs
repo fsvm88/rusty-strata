@@ -221,6 +221,7 @@ fn check(c: Case, tol: f32) {
     );
 }
 
+// covers S17e-R007
 // covers S17e-R010
 #[test]
 fn f32_logits_and_top1_match_the_llama_cpp_oracle() {
