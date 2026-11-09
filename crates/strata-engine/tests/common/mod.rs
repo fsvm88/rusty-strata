@@ -1251,3 +1251,142 @@ pub fn tiny_gptoss_opts(seed: u64, o: &GptOssOpts) -> Vec<u8> {
     }
     write_gguf(&meta, &ts, 32)
 }
+
+/// Options of [`tiny_deepseek2_opts`].
+#[derive(Clone, Default)]
+pub struct Deepseek2Opts {
+    /// Metadata to add or replace: `tokenizer.*` keys as they are, other keys get the `deepseek2.` prefix.
+    pub meta: Vec<(String, Value)>,
+    /// Metadata keys (full names) to leave out of the file.
+    pub drop_meta: Vec<String>,
+    /// Tensors (full names) to leave out.
+    pub omit: Vec<String>,
+    /// Extra F32 tensors (full name, dims) to write.
+    pub extra: Vec<(String, Vec<u64>)>,
+    /// The "lite" variant: 27 layers, a plain `attn_q.weight` instead of the low-rank query.
+    pub lite: bool,
+    /// The V3 routing: sigmoid gating, a selection bias tensor, four expert groups with two kept, normalised and scaled weights.
+    /// Without it, V2's softmax gating with a scale and no normalisation.
+    pub v3: bool,
+}
+
+/// A tiny random DeepSeek V2/V3 model (spec S17f): width 64, 4 query heads with `nope` 16 + `rope` 8 and value width 16, a latent
+/// of 24 and (unless lite) a query latent of 32, one leading dense layer of width 48, then MoE layers of 8 experts (2 used,
+/// width 32) with one shared expert; 4 layers (27 when lite); vocabulary [`N_VOCAB`], output untied, all weights F32.
+pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
+    let mut r = Rng(seed | 1);
+    let kv = |k: &str, v: Value| (k.to_owned(), v);
+    let p = |s: &str| format!("deepseek2.{s}");
+    let n_layer = if o.lite { 27 } else { 4 };
+    let mut meta = vec![
+        kv("general.architecture", Value::Str("deepseek2".into())),
+        kv(&p("block_count"), Value::U32(n_layer)),
+        kv(&p("context_length"), Value::U32(256)),
+        kv(&p("embedding_length"), Value::U32(64)),
+        kv(&p("feed_forward_length"), Value::U32(48)),
+        kv(&p("expert_feed_forward_length"), Value::U32(32)),
+        kv(&p("attention.head_count"), Value::U32(4)),
+        kv(&p("attention.head_count_kv"), Value::U32(1)),
+        kv(&p("attention.key_length"), Value::U32(32)),
+        kv(&p("attention.value_length"), Value::U32(24)),
+        kv(&p("attention.key_length_mla"), Value::U32(24)),
+        kv(&p("attention.value_length_mla"), Value::U32(16)),
+        kv(&p("attention.kv_lora_rank"), Value::U32(24)),
+        kv(&p("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
+        kv(&p("leading_dense_block_count"), Value::U32(1)),
+        kv(&p("expert_count"), Value::U32(8)),
+        kv(&p("expert_used_count"), Value::U32(2)),
+        kv(&p("expert_shared_count"), Value::U32(1)),
+        kv(&p("rope.freq_base"), Value::F32(10000.0)),
+        kv(&p("rope.dimension_count"), Value::U32(8)),
+    ];
+    if !o.lite {
+        meta.push(kv(&p("attention.q_lora_rank"), Value::U32(32)));
+    }
+    if o.v3 {
+        meta.extend([
+            kv(&p("expert_gating_func"), Value::U32(2)),
+            kv(&p("expert_group_count"), Value::U32(4)),
+            kv(&p("expert_group_used_count"), Value::U32(2)),
+            kv(&p("expert_weights_norm"), Value::Bool(true)),
+            kv(&p("expert_weights_scale"), Value::F32(2.5)),
+        ]);
+    } else {
+        meta.extend([
+            kv(&p("expert_gating_func"), Value::U32(1)),
+            kv(&p("expert_weights_norm"), Value::Bool(false)),
+            kv(&p("expert_weights_scale"), Value::F32(1.5)),
+        ]);
+    }
+    for (k, v) in &o.meta {
+        let key = if k.starts_with("tokenizer.") {
+            k.clone()
+        } else {
+            p(k)
+        };
+        meta.retain(|(have, _)| have != &key);
+        meta.push((key, v.clone()));
+    }
+    meta.retain(|(k, _)| !o.drop_meta.contains(k));
+    meta.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // (name, dims innermost first, scale, offset)
+    let mut specs: Vec<(String, Vec<u64>, f32, f32)> = Vec::new();
+    let mut push = |name: &str, dims: &[u64], scale: f32, offset: f32| {
+        specs.push((name.to_owned(), dims.to_vec(), scale, offset));
+    };
+    let (e, v) = (64u64, N_VOCAB as u64);
+    push("token_embd.weight", &[e, v], 0.5, 0.0);
+    push("output_norm.weight", &[e], 0.1, 1.0);
+    push("output.weight", &[e, v], 0.3, 0.0);
+    for il in 0..n_layer {
+        let t = |s: &str| format!("blk.{il}.{s}");
+        push(&t("attn_norm.weight"), &[e], 0.1, 1.0);
+        if o.lite {
+            push(&t("attn_q.weight"), &[e, 4 * 24], 0.25, 0.0);
+        } else {
+            push(&t("attn_q_a.weight"), &[e, 32], 0.25, 0.0);
+            push(&t("attn_q_a_norm.weight"), &[32], 0.1, 1.0);
+            push(&t("attn_q_b.weight"), &[32, 4 * 24], 0.25, 0.0);
+        }
+        push(&t("attn_kv_a_mqa.weight"), &[e, 24 + 8], 0.25, 0.0);
+        push(&t("attn_kv_a_norm.weight"), &[24], 0.1, 1.0);
+        push(&t("attn_k_b.weight"), &[16, 24, 4], 0.25, 0.0);
+        push(&t("attn_v_b.weight"), &[24, 16, 4], 0.25, 0.0);
+        push(&t("attn_output.weight"), &[4 * 16, e], 0.25, 0.0);
+        push(&t("ffn_norm.weight"), &[e], 0.1, 1.0);
+        if il < 1 {
+            push(&t("ffn_gate.weight"), &[e, 48], 0.25, 0.0);
+            push(&t("ffn_up.weight"), &[e, 48], 0.25, 0.0);
+            push(&t("ffn_down.weight"), &[48, e], 0.25, 0.0);
+        } else {
+            push(&t("ffn_gate_inp.weight"), &[e, 8], 0.6, 0.0);
+            if o.v3 {
+                push(&t("exp_probs_b.bias"), &[8], 0.3, 0.0);
+            }
+            push(&t("ffn_gate_exps.weight"), &[e, 32, 8], 0.25, 0.0);
+            push(&t("ffn_up_exps.weight"), &[e, 32, 8], 0.25, 0.0);
+            push(&t("ffn_down_exps.weight"), &[32, e, 8], 0.25, 0.0);
+            push(&t("ffn_gate_shexp.weight"), &[e, 32], 0.25, 0.0);
+            push(&t("ffn_up_shexp.weight"), &[e, 32], 0.25, 0.0);
+            push(&t("ffn_down_shexp.weight"), &[32, e], 0.25, 0.0);
+        }
+    }
+    for (name, dims) in &o.extra {
+        specs.push((name.clone(), dims.clone(), 0.2, 0.0));
+    }
+    let mut ts: Vec<TensorSpec> = Vec::new();
+    for (name, dims, scale, offset) in specs {
+        if o.omit.contains(&name) {
+            continue;
+        }
+        let n: usize = dims.iter().product::<u64>() as usize;
+        ts.push(TensorSpec {
+            name,
+            dims,
+            ty: GgmlType::F32,
+            data: f32_bytes(&mut r, n, scale, offset),
+        });
+    }
+    write_gguf(&meta, &ts, 32)
+}

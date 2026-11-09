@@ -23,11 +23,14 @@ pub enum Arch {
     /// `gpt-oss`: sink attention with a window on every other layer, biased router and experts, `swiglu_oai`,
     /// MXFP4 experts (spec S17e). CPU engine only.
     GptOss,
+    /// `deepseek2` (DeepSeek V2/V3): MLA attention, grouped biased routing, a shared expert, leading dense layers (spec S17f).
+    /// CPU engine only.
+    Deepseek2,
 }
 
 /// The families [`Arch::from_name`] resolves, as listed in the errors.
 const SUPPORTED: &str =
-    "qwen35moe, qwen4exp, qwen3moe, qwen2moe, gpt-oss, llama (mixture of experts)";
+    "qwen35moe, qwen4exp, qwen3moe, qwen2moe, gpt-oss, deepseek2, llama (mixture of experts)";
 
 /// Why an architecture cannot be used.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -48,7 +51,7 @@ pub enum ArchError {
     #[error(
         "dense llama not supported yet: architecture \"llama\" with no llama.expert_count > 0 is a dense model, \
          which this engine does not run; this engine runs: qwen35moe, qwen4exp, qwen3moe, qwen2moe, \
-         gpt-oss, llama (mixture of experts)"
+         gpt-oss, deepseek2, llama (mixture of experts)"
     )]
     DenseLlama,
 }
@@ -62,6 +65,7 @@ impl Arch {
         Arch::Qwen3Moe,
         Arch::Qwen2Moe,
         Arch::GptOss,
+        Arch::Deepseek2,
     ];
 
     /// The `general.architecture` string.
@@ -74,6 +78,7 @@ impl Arch {
             Self::Qwen2Moe => "qwen2moe",
             Self::Mixtral => "llama",
             Self::GptOss => "gpt-oss",
+            Self::Deepseek2 => "deepseek2",
         }
     }
 

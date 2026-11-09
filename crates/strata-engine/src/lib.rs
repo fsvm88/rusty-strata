@@ -5,6 +5,7 @@ pub mod arch;
 pub mod attention;
 mod blocks;
 pub mod coupled;
+pub mod deepseek2;
 pub mod deltanet;
 pub mod expert_plan;
 pub mod gptoss;

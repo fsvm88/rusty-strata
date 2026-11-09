@@ -735,10 +735,11 @@ impl GpuBackedEngine {
                 ))
             }
             // `choose` refuses gpt-oss before this point (S17e-R011); this arm keeps the match exhaustive
-            Arch::GptOss => {
-                return Err(Refusal::Architecture(
-                    "gpt-oss has no device path yet".into(),
-                ));
+            Arch::GptOss | Arch::Deepseek2 => {
+                return Err(Refusal::Architecture(format!(
+                    "{} has no device path yet",
+                    self.arch.name()
+                )));
             }
         };
         if self.options.split == Split::Auto && live.split_k() == 0 {

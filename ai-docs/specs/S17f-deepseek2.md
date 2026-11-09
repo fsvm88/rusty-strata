@@ -1,0 +1,80 @@
+# S17f: DeepSeek V2 / V3 (`general.architecture = deepseek2`)
+
+Status: **built for the CPU engine; oracle-tested on synthetic files only; no real file has been run**. `strata_engine::deepseek2`.
+Parent: [S17](S17-multi-architecture.md) (R004, "M4"). Siblings: [S17e](S17e-gptoss.md) and the attention-only MoEs. Decision record:
+[ADR 0024](../decisions/0024-new-architectures-cpu-first-synthetic-oracle.md). Reference (read-only, MIT, the llama.cpp fork vendored by
+upstream Strata): `src/models/deepseek2.cpp` (`llama_model_deepseek2`, the `is_mla` branch of `graph`), `src/llama-graph.cpp`
+(`build_moe_ffn`), `src/llama-context.cpp` (the YaRN `attn_factor` set-up), `src/llama-model.cpp` (`llama_model_rope_type`: NORM).
+DeepSeek V3 uses this same architecture name; V3.2 (`deepseek32`) and V4 (`deepseek4`) are different architectures, not built.
+
+## Purpose and what differs from the other MoEs
+- **Multi-head latent attention, absorbed form** (the layout of current GGUF converters: `attn_k_b` and `attn_v_b` present, `key_length_mla`
+  set). Per token: the query is `wq_b . rms(wq_a . x)` (`wq . x` in the lite variant), `nope + rope` wide per head. The key/value input is
+  `kv = wkv_a_mqa . x`: the first `kv_lora` values are the latent `c` (RMS normed with `attn_kv_a_norm`), the last `rope` the rotary key `k_pe`.
+  RoPE is **NORM** (adjacent pairs) over the `rope` values only: `k_pe` and each head's query `rope` part. The query's `nope` part is absorbed:
+  `q_abs[h] = wk_b[h] . q_nope[h]` (`kv_lora` wide). Every head scores `[q_abs[h], q_pe[h]]` against the cached rows `[c, k_pe]` (one kv head),
+  softmax, weights the cached latents, then `wv_b[h]` expands to `v_dim` per head, and `wo` projects the concatenation.
+- **Score scale** `mscale^2 / sqrt(nope + rope)` with llama.cpp's YaRN pre-scaling: `attn_factor_org = attn_factor * (1 + 0.1 ln(1/freq_scale))`,
+  `mscale = attn_factor_org * (1 + 0.1 * yarn_log_mul * ln(1/freq_scale))`, where `yarn_log_mul` is the key `rope.scaling.yarn_log_multiplier`
+  divided by 0.1 (the converter writes `mscale_all_dim * 0.1`). With no scaling this is `1 / sqrt(nope + rope)`.
+- **YaRN attention factor for the RoPE** (llama-context.cpp): with `ext_factor != 0` and `f = 1/freq_scale`, the factor handed to RoPE is
+  `get_mscale(f, m) / get_mscale(f, log_mul) / (1 + 0.1 ln f)` (`m = 1`, or `log_mul` when that differs from 1 and is non-zero; plain
+  `get_mscale(f, 1) / (1 + 0.1 ln f)` when `log_mul` is 0), times `rope.scaling.attn_factor` when present; `get_mscale(s, m)` is 1 for `s <= 1`
+  and `0.1 m ln s + 1` otherwise.
+- **FFN:** the first `leading_dense_block_count` layers are a dense SwiGLU of `feed_forward_length`; the others are a routed MoE plus a shared
+  expert (`expert_shared_count * expert_feed_forward_length` wide), outputs added.
+- **Router:** logits `ffn_gate_inp . x`; probabilities by `expert_gating_func` (absent or 1: softmax, 2: sigmoid); a selection bias
+  (`exp_probs_b.bias`, V3) is added for the selection only; with `expert_group_count > 1` each group scores the sum of its two best selection
+  scores, the best `expert_group_used_count` groups stay and the other experts are masked out; the top `expert_used_count` of the selection
+  scores are chosen; the weights are the *unbiased* probabilities of those experts, divided by their sum (floor `6.1035e-5`) when
+  `expert_weights_norm` is true, then multiplied by `expert_weights_scale` when that is neither 0 nor 1.
+
+## Requirements
+- **S17f-R001 Hyperparameters:** keys under `deepseek2.`: `block_count`, `embedding_length`, `attention.head_count`, `rope.dimension_count`,
+  `attention.kv_lora_rank`, `attention.layer_norm_rms_epsilon`, `attention.key_length_mla`, `attention.value_length_mla` are required (a
+  missing one is a typed error naming it; the two `_mla` keys' absence is "only the MLA layout is implemented"); `attention.q_lora_rank` is
+  required when the file has `attn_q_a.weight`; the others default as in llama.cpp (dense layers 0, `expert_gating_func` softmax, scale 0, norm
+  false, base 10000). Invalid values (zero sizes, an odd `rope`, `key_length_mla <= rope`, dense layers beyond the block count, `expert_used_count`
+  above `expert_count`, a group count that does not divide the experts, kept groups outside `1..groups`, kept groups that cannot hold
+  `expert_used_count` experts, a missing shared expert, a gating function other than 1 or 2) are `ModelError::Hparam` or `Unsupported`.
+- **S17f-R002 Tensors:** `token_embd.weight`, `output_norm.weight`, `output.weight` (absent: the input table), and per layer `attn_norm`,
+  `attn_q_a` + `attn_q_a_norm` + `attn_q_b` or `attn_q`, `attn_kv_a_mqa`, `attn_kv_a_norm`, `attn_k_b` (`[nope, kv_lora, n_head]`), `attn_v_b`
+  (`[kv_lora, v_dim, n_head]`), `attn_output`, `ffn_norm`; dense layers `ffn_gate/up/down`; MoE layers `ffn_gate_inp`, optional
+  `exp_probs_b.bias`, `ffn_{gate,up,down}_exps`, `ffn_{gate,up,down}_shexp`. A missing tensor or a wrong shape names the tensor.
+- **S17f-R003 Refused, not ignored:** the unsplit `attn_kv_b.weight`, a fused `ffn_gate_up_exps`, biases on the router, experts, query or output
+  projection, `rope_freqs.weight`, `.scale` tensors, a next-token-prediction block past the last layer, per-layer array widths, and a file that
+  mixes the plain and the low-rank query across layers are `ModelError::Unsupported`.
+- **S17f-R004 Attention and cache:** as above. The KV cache holds one row `[c, k_pe]` per position on the key side and nothing on the value side
+  (the values are the latent half of the key row); `forward_batch` positions are consecutive.
+- **S17f-R005 Rope:** NORM pairing over the `rope` values; the scaling is the file's (S20) with the attention factor above; flags and config
+  replace it (`set_rope_scaling`).
+- **S17f-R006 Routing and FFN:** as above; experts run in parallel, one task each, accumulated in the router's order; the shared expert is added
+  after the routed sum.
+- **S17f-R007 Layer and head:** `x_out = ffn(norm(attn(norm(x)) + x)) + (attn(norm(x)) + x)`; head = output RMS norm and output matrix; a
+  non-finite value is `ModelError::NonFinite`.
+- **S17f-R008 Chunks:** `forward_batch` and `forward_batch_all` are bit-identical to feeding the tokens one by one (literally: no batched kernel).
+- **S17f-R009 State:** attention-only `SeqState`; checkpoint, restore, truncation and every KV format work; a refused token or an empty chunk
+  consumes nothing.
+- **S17f-R010 llama.cpp oracle:** logits and top-1 agree with llama.cpp (CPU, one thread, F32 KV, flash attention off) at nine positions of a
+  synthetic model within 1e-4 absolute, for four cases: V2 routing (`deepseek2_synth_v2`), V3 routing with sigmoid, bias, groups, normalisation
+  and scale (`_v3`), the lite variant with 27 layers (`_lite`) and V3 with YaRN and a log multiplier (`_yarn`). Measured worst differences,
+: 4.1e-6, 4.7e-6, 2.6e-5, 3.8e-6. Seven mutants die: no group masking, no selection bias, weights from the biased scores, no
+  log multiplier in the score scale (yarn case only), NEOX instead of NORM for `k_pe`, no shared expert, the wrong head's `wk_b`.
+- **S17f-R011 Registry and server:** `general.architecture = deepseek2` resolves to `Arch::Deepseek2`; the CPU server engine runs it; the device
+  engines refuse it by name; session save and restore are refused with a sentence (U3).
+
+## Unknowns and limits (honest state)
+- **U1 No real file.** Every number above is a synthetic model (width 64, 4 heads, latent 24). Real V2-Lite (27 layers, 64 routed experts, 2 shared,
+  softmax, no groups), V3 (61 layers, 256 experts, 1 shared, sigmoid, 8 groups with 4 kept, 128 heads, latent 512) and their quantisation mixes
+  (the converter quantises `attn_k_b` and `attn_v_b` specially) have not been run. No such file is on this machine.
+- **U2 No batched prefill and no head parallelism.** A chunk runs token by token and the 128 heads of V3 run one after another per cell; speed
+  is unmeasured and will be poor.
+- **U3 No session files.** The slot format stores keys and values of one width and rebuilds them with a single `head_dim`; the MLA cache has one
+  row of `kv_lora + rope` per cell and no value side. Save and restore are refused (a typed refusal, not a wrong file).
+- **U4 Legacy non-MLA files** (the unsplit `attn_kv_b.weight`, no `_mla` keys) are refused; llama.cpp runs them through a non-absorbed path.
+- **U5 `deepseek2-ocr`, GLM-4.7 Lite (a sigmoid default chosen by layer count and vocabulary in llama.cpp), Kimi and Mistral-large attention
+  temperature scaling** (`attention.temperature_scale`) are not implemented. A file relying on them is refused only where a key or tensor says so;
+  the GLM default (sigmoid when `expert_gating_func` is absent) is *not* applied here, so such a file would run with softmax: write the key.
+- **U6 The DeepSeek tokenizer** (`pre` values `deepseek-llm`, `deepseek-coder`, `deepseek-v3`, ...) is not built: the registry refuses them by
+  name (S02-R016), so the CPU engine cannot serve a real DeepSeek file end to end yet.
+- **U7 No device path** (wgpu, HIP): refused by architecture.

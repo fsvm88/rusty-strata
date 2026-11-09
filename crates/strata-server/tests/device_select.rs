@@ -142,6 +142,22 @@ fn gpt_oss_has_no_device_path_and_auto_names_why() {
     assert!(hip.is_err(), "hip must not take gpt-oss");
 }
 
+// covers S17f-R011
+#[test]
+fn deepseek2_has_no_device_path() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "deepseek2");
+    let hook: Vec<String> = Vec::new();
+    for kind in [DeviceKind::Auto, DeviceKind::Gpu] {
+        let r = reason(choose(&request(kind, &p, &hook), Probe::Real));
+        assert!(matches!(r, Refusal::Architecture(_)), "{kind:?}: {r:?}");
+        assert!(
+            r.to_string().contains("deepseek2 has no device path"),
+            "{r}"
+        );
+    }
+}
+
 // covers S19-R070, S19-R099
 #[test]
 fn gpu_on_qwen35moe_passes_the_architecture_check() {
