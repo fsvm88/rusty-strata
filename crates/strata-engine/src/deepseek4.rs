@@ -1233,10 +1233,12 @@ impl<'a> Deepseek4<'a> {
         token: u32,
         pos: u32,
         on_route: &mut RouteProbe<'_>,
+        nudge: &mut dyn FnMut(&mut [f32]),
     ) -> Result<Vec<f32>, ModelError> {
         let hp = &self.hp;
         assert_eq!(x.len(), hp.n_embd * hp.hc_mult, "hidden width");
         for il in 0..hp.n_layer {
+            nudge(&mut x);
             let LayerState::Dsv4(ls) = &mut st.layers[il] else {
                 unreachable!("deepseek4 states hold only Dsv4 layers")
             };
@@ -1304,7 +1306,26 @@ impl<'a> Deepseek4<'a> {
     ) -> Result<Vec<f32>, ModelError> {
         let x = self.embed(token)?;
         let pos = st.pos;
-        let x = self.run_layers(st, x, token, pos, on_route)?;
+        let x = self.run_layers(st, x, token, pos, on_route, &mut |_| {})?;
+        let logits = self.head(&x)?;
+        st.pos += 1;
+        Ok(logits)
+    }
+
+    /// [`Self::forward`] with `nudge` called on the residual streams before every layer (the float-order sensitivity
+    /// measurement of the real-file oracle test: it perturbs each layer input by a tiny relative amount).
+    ///
+    /// # Errors
+    /// As [`Self::forward`].
+    pub fn forward_nudged(
+        &self,
+        st: &mut SeqState,
+        token: u32,
+        nudge: &mut dyn FnMut(&mut [f32]),
+    ) -> Result<Vec<f32>, ModelError> {
+        let x = self.embed(token)?;
+        let pos = st.pos;
+        let x = self.run_layers(st, x, token, pos, &mut |_, _, _| {}, nudge)?;
         let logits = self.head(&x)?;
         st.pos += 1;
         Ok(logits)
@@ -1347,7 +1368,7 @@ impl<'a> Deepseek4<'a> {
         let mut logits = Vec::new();
         for (i, &tok) in tokens.iter().enumerate() {
             let x = self.embed(tok)?;
-            let x = self.run_layers(st, x, tok, base + i as u32, &mut |_, _, _| {})?;
+            let x = self.run_layers(st, x, tok, base + i as u32, &mut |_, _, _| {}, &mut |_| {})?;
             if all_rows || i + 1 == tokens.len() {
                 logits.extend(self.head(&x)?);
             }

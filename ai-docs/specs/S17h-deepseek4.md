@@ -1,6 +1,6 @@
 # S17h: DeepSeek V4 (`general.architecture = deepseek4`)
 
-Status: **built for the CPU engine; oracle-tested on synthetic files only; no real file has been run**.
+Status: **built for the CPU engine; oracle-tested on synthetic files; one real file run (DeepSeek-V4-Flash-0731 UD-Q4_K_XL, U1)**.
 `strata_engine::deepseek4`. Parent: [S17](S17-multi-architecture.md). Siblings: [S17f](S17f-deepseek2.md), [S17g](S17g-deepseek32.md). Decision
 record: [ADR 0024](../decisions/0024-new-architectures-cpu-first-synthetic-oracle.md). Reference (read-only, MIT, the llama.cpp fork vendored
 by upstream Strata): `src/models/deepseek4.cpp`, `src/llama-kv-cache-dsv4.cpp` (`dsv4_build_comp_plan`), `src/llama-graph.cpp`
@@ -92,10 +92,7 @@ by upstream Strata): `src/models/deepseek4.cpp`, `src/llama-kv-cache-dsv4.cpp` (
   another and continues across the first 128-ratio block boundary, equal to a third engine's fresh run.
 
 ## Unknowns and limits (honest state)
-- **U1 No real file.** The synthetic model has width 64, 4 heads of 64, a window of 16, six layers. The real V4's shapes are **[UNVERIFIED]**: the loader's
-  `switch` lists 43 layers and maps it to an unknown model type; the head, window, indexer and expert sizes are not in the source read. It has
-  not been run; no such file is on this machine. The tensor names and dimension orders follow the loader source and have been checked only
-  against files this repository's generator wrote (and that libllama loaded).
+- **U1 One real file, five tokens.** `unsloth/DeepSeek-V4-Flash-0731-GGUF` `UD-Q4_K_XL` (5 shards, 155 GB: 43 layers, width 4096, 64 heads of 512, 256 experts with 6 used, q-LoRA 1024, window 128, compress ratios 4/128, indexer top-k 512, 4 hyper-connection streams, 3 hash layers; experts MXFP4, the rest Q8_0/F32/BF16, hash tables I32; tokenizer `joyai-llm`) loads on the first try with no loader change, and `strata generate --chat` answers "Paris" to the capital-of-France prompt (23 s wall on a 62 GB machine reading the file through the page cache; no speed claim). `tests/moe_real_oracle.rs` (`real_deepseek4_logits_match_llama_cpp`, ignored, by hand, `Deepseek4::forward_nudged` for the noise floor) compares five prompt positions with llama.cpp: top-1 identical at all five, worst relative logit error 4.58e-2 of the row maximum = **1.00x** the model's own float-order sensitivity (4.57e-2; a 1e-7 nudge already gives 3.2e-2): weak evidence by construction, and the closest to the 2x bound of the three real families. **Not checked on the real file:** anything past five tokens, so the 128-token window, the compression blocks (ratio 4 closes its first block at the fourth token, so only one block was read) and the indexer selection (needs more than 512 blocks) never bit; a 400-token llama.cpp run (`oracle_rows`) was started and the system killed it for low memory (the 155 GB file with a 400-token batch on 62 GB), so it was not repeated. The longer-context behaviour is therefore verified on the synthetic 300-token files only. Not run: V4-Flash at other quantisations, V4-Pro, V4.1 (a different architecture, `deepseek41`, with per-layer embeddings and engram tables: not implemented).
 - **U2 Speed and memory.** One token at a time, no batching, no head or layer parallelism beyond the routed experts; a layer's state holds
   every closed block and pooling rows as f32 (V4's own cache is far leaner); a checkpoint clones the whole state. All unmeasured.
 - **U3 Session files** exist (R012) but are the whole state in f32, so a long context writes a large file; and **no device path**.
@@ -107,4 +104,4 @@ by upstream Strata): `src/models/deepseek4.cpp`, `src/llama-kv-cache-dsv4.cpp` (
   lightning-indexer kernel, may break ties differently. The hash layers' table has no ties; biased routing uses lowest-index-first among equal
   scores (as S17f).
 - **U7 Tokenizer and template:** V4 uses the `deepseek-v3` pre-tokenizer (S02-R048, split-checked only) and its chat template renders like
-  the Python reference (S03-R012); neither has been run against a real vocabulary.
+  the Python reference (S03-R012); the real file's template and `joyai-llm` vocabulary were used by the one real run above (answer "Paris"); token ids were not compared with libllama over a corpus. `joyai-llm` is accepted as an alias of `deepseek-v3` (same regex list, S02-R048).

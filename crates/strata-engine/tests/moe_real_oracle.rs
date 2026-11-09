@@ -12,11 +12,11 @@
 //! (`STRATA_REAL_DEEPSEEK2` for the deepseek2 test.)
 #![allow(missing_docs)]
 
-use std::ops::Range;
 use std::path::PathBuf;
 
 use strata_engine::attention::KvFormat;
 use strata_engine::deepseek2::Deepseek2;
+use strata_engine::deepseek4::Deepseek4;
 use strata_engine::gptoss::GptOss;
 use strata_engine::model::SeqState;
 use strata_gguf::GgufSet;
@@ -38,46 +38,52 @@ impl XorShift {
 
 /// What the comparison needs of a model.
 trait Real {
-    fn n_layer(&self) -> usize;
     fn state(&self) -> SeqState;
     fn batch_all(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32>;
-    fn embed(&self, t: u32) -> Vec<f32>;
-    fn layers(&self, st: &mut SeqState, h: Vec<f32>, r: Range<usize>, pos: u32) -> Vec<f32>;
-    fn head(&self, h: &[f32]) -> Vec<f32>;
+    /// The logits of `tok` with `nudge` applied to the hidden state before every layer.
+    fn nudged(&self, st: &mut SeqState, tok: u32, nudge: &mut dyn FnMut(&mut [f32])) -> Vec<f32>;
 }
 
 macro_rules! real {
     ($ty:ty, $kv:expr) => {
         impl Real for $ty {
-            fn n_layer(&self) -> usize {
-                self.hp.n_layer
-            }
             fn state(&self) -> SeqState {
                 self.new_state_with($kv)
             }
             fn batch_all(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32> {
                 self.forward_batch_all(st, toks).expect("prompt")
             }
-            fn embed(&self, t: u32) -> Vec<f32> {
-                <$ty>::embed(self, t).expect("embed")
-            }
-            fn layers(
+            fn nudged(
                 &self,
                 st: &mut SeqState,
-                h: Vec<f32>,
-                r: Range<usize>,
-                pos: u32,
+                tok: u32,
+                nudge: &mut dyn FnMut(&mut [f32]),
             ) -> Vec<f32> {
-                self.forward_layers(st, h, r, pos).expect("layer")
-            }
-            fn head(&self, h: &[f32]) -> Vec<f32> {
-                <$ty>::head(self, h).expect("head")
+                let pos = st.pos;
+                let mut h = <$ty>::embed(self, tok).expect("embed");
+                for il in 0..self.hp.n_layer {
+                    nudge(&mut h);
+                    h = self.forward_layers(st, h, il..il + 1, pos).expect("layer");
+                }
+                <$ty>::head(self, &h).expect("head")
             }
         }
     };
 }
 real!(GptOss<'_>, KvFormat::F32);
 real!(Deepseek2<'_>, KvFormat::F32);
+
+impl Real for Deepseek4<'_> {
+    fn state(&self) -> SeqState {
+        self.new_state_with(KvFormat::F32)
+    }
+    fn batch_all(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32> {
+        self.forward_batch_all(st, toks).expect("prompt")
+    }
+    fn nudged(&self, st: &mut SeqState, tok: u32, nudge: &mut dyn FnMut(&mut [f32])) -> Vec<f32> {
+        self.forward_nudged(st, tok, nudge).expect("token")
+    }
+}
 
 fn argmax(v: &[f32]) -> usize {
     v.iter()
@@ -87,7 +93,31 @@ fn argmax(v: &[f32]) -> usize {
         .unwrap()
 }
 
+/// The prompt and the positions whose logits the oracle printed: the five default tokens at every position, or
+/// `STRATA_LLAMA_TOKENS` / `STRATA_LLAMA_POSITIONS` (whitespace-separated integers; `oracle_rows` output) for a long prompt.
+fn prompt_and_positions() -> (Vec<u32>, Vec<usize>, &'static [f64]) {
+    let ints = |var: &str| -> Option<Vec<usize>> {
+        let path = std::env::var_os(var)?;
+        let text = std::fs::read_to_string(path).expect("token or position file");
+        Some(
+            text.split_whitespace()
+                .map(|t| t.parse().unwrap())
+                .collect(),
+        )
+    };
+    match (ints("STRATA_LLAMA_TOKENS"), ints("STRATA_LLAMA_POSITIONS")) {
+        (Some(t), Some(p)) => (
+            t.iter().map(|&v| v as u32).collect(),
+            p,
+            // a long prompt costs a full pass per nudge size: one size only
+            &NOISE_EPS[1..2],
+        ),
+        _ => (PROMPT.to_vec(), (0..PROMPT.len()).collect(), &NOISE_EPS),
+    }
+}
+
 fn compare(label: &str, m: &dyn Real, logits_path: &PathBuf) {
+    let (prompt, positions, eps_list) = prompt_and_positions();
     let text = std::fs::read_to_string(logits_path).expect("the oracle's logits file");
     let want: Vec<Vec<f32>> = text
         .lines()
@@ -98,28 +128,25 @@ fn compare(label: &str, m: &dyn Real, logits_path: &PathBuf) {
                 .collect()
         })
         .collect();
-    assert_eq!(want.len(), PROMPT.len());
+    assert_eq!(want.len(), positions.len());
     let mut st = m.state();
-    let rows = m.batch_all(&mut st, &PROMPT);
+    let rows = m.batch_all(&mut st, &prompt);
     let n_vocab = want[0].len();
-    assert_eq!(rows.len(), PROMPT.len() * n_vocab);
+    assert_eq!(rows.len(), prompt.len() * n_vocab);
     let mut floor = 0f64;
-    for &eps in &NOISE_EPS {
+    for &eps in eps_list {
         let mut rng = XorShift(0x5eed_1234_abcd_ef01);
         let mut st = m.state();
         let mut noise = Vec::new();
-        for (i, &tok) in PROMPT.iter().enumerate() {
-            let mut h = m.embed(tok);
-            for il in 0..m.n_layer() {
+        for &tok in &prompt {
+            noise.extend(m.nudged(&mut st, tok, &mut |h| {
                 for v in h.iter_mut() {
                     *v *= (1.0 + eps * rng.next_f64()) as f32;
                 }
-                h = m.layers(&mut st, h, il..il + 1, i as u32);
-            }
-            noise.extend(m.head(&h));
+            }));
         }
         let mut at_eps = 0f64;
-        for i in 0..PROMPT.len() {
+        for &i in &positions {
             let clean = &rows[i * n_vocab..(i + 1) * n_vocab];
             let scale = f64::from(clean.iter().fold(0f32, |a, &b| a.max(b.abs())));
             for (&c, &n) in clean.iter().zip(&noise[i * n_vocab..(i + 1) * n_vocab]) {
@@ -131,7 +158,8 @@ fn compare(label: &str, m: &dyn Real, logits_path: &PathBuf) {
     }
     println!("{label}: noise floor {floor:.3e}");
     let (mut worst, mut mism) = (0f64, 0);
-    for (i, w) in want.iter().enumerate() {
+    for (k, w) in want.iter().enumerate() {
+        let i = positions[k];
         let got = &rows[i * n_vocab..(i + 1) * n_vocab];
         let scale = f64::from(w.iter().fold(0f32, |a, &b| a.max(b.abs())));
         for (j, &g) in got.iter().enumerate() {
@@ -139,7 +167,7 @@ fn compare(label: &str, m: &dyn Real, logits_path: &PathBuf) {
             worst = worst.max(e);
             if e > NOISE_FACTOR * floor {
                 println!(
-                    "{label}: token {i} logit {j}: engine {g:.6e} llama.cpp {:.6e} relative {e:.3e}",
+                    "{label}: position {i} logit {j}: engine {g:.6e} llama.cpp {:.6e} relative {e:.3e}",
                     w[j]
                 );
                 panic!("beyond {NOISE_FACTOR}x the noise floor");
@@ -153,11 +181,11 @@ fn compare(label: &str, m: &dyn Real, logits_path: &PathBuf) {
             mism += 1;
         } else if argmax(got) != argmax(w) {
             println!(
-                "{label}: token {i}: top-1 differs inside the noise bound (a near tie in llama.cpp's logits)"
+                "{label}: position {i}: top-1 differs inside the noise bound (a near tie in llama.cpp's logits)"
             );
         }
         println!(
-            "{label}: token {i}: top-1 engine {} llama.cpp {}",
+            "{label}: position {i}: top-1 engine {} llama.cpp {}",
             argmax(got),
             argmax(w)
         );
@@ -202,4 +230,16 @@ fn real_deepseek2_logits_match_llama_cpp() {
     let set = GgufSet::open(&model).unwrap();
     set.check_complete().unwrap();
     compare("deepseek2", &Deepseek2::load(&set).unwrap(), &logits);
+}
+
+// covers S17h-R010
+#[test]
+#[ignore = "real file + llama.cpp oracle: set STRATA_REAL_DEEPSEEK4 and STRATA_LLAMA_LOGITS; run by hand, release"]
+fn real_deepseek4_logits_match_llama_cpp() {
+    let Some((model, logits)) = paths("STRATA_REAL_DEEPSEEK4") else {
+        return;
+    };
+    let set = GgufSet::open(&model).unwrap();
+    set.check_complete().unwrap();
+    compare("deepseek4", &Deepseek4::load(&set).unwrap(), &logits);
 }
