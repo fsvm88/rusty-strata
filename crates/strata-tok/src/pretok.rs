@@ -7,6 +7,7 @@
 //! (with `\p{M}` also excluded from the punctuation class when `LETTER` includes marks) | `\s*[\r\n]+` | `\s+(?!\S)` | `\s+`.
 //! `LETTER` is `\p{L}` or `[\p{L}\p{M}]`; `D` is 1 or 3.
 
+use crate::pretok_seq::{self, Seq};
 use crate::unicode::{is_letter, is_mark, is_number, is_space};
 
 /// Which variant of the shared alternation a pre-tokenizer uses.
@@ -18,6 +19,8 @@ pub(crate) struct Variant {
     pub(crate) max_digits: usize,
     /// `true`: the case-aware word alternation of `gpt-4o` (S02-R047); the other fields are then unused.
     pub(crate) gpt4o: bool,
+    /// Not `Seq::None`: a list of regexes applied in order (the `deepseek-*` pre-tokenizers, S02-R048); the other fields are then unused.
+    pub(crate) seq: Seq,
 }
 
 /// `qwen35` (S02-R004).
@@ -25,6 +28,7 @@ pub(crate) const QWEN35: Variant = Variant {
     marks_are_letters: true,
     max_digits: 1,
     gpt4o: false,
+    seq: Seq::None,
 };
 
 /// `qwen2` (S02-R017): `\p{L}+` letters, single digits.
@@ -32,6 +36,7 @@ pub(crate) const QWEN2: Variant = Variant {
     marks_are_letters: false,
     max_digits: 1,
     gpt4o: false,
+    seq: Seq::None,
 };
 
 /// `llama-bpe` (S02-R018): as `qwen2`, but digit runs of up to three.
@@ -39,6 +44,7 @@ pub(crate) const LLAMA3: Variant = Variant {
     marks_are_letters: false,
     max_digits: 3,
     gpt4o: false,
+    seq: Seq::None,
 };
 
 /// `gpt-4o` (S02-R047).
@@ -46,7 +52,24 @@ pub(crate) const GPT4O: Variant = Variant {
     marks_are_letters: false,
     max_digits: 3,
     gpt4o: true,
+    seq: Seq::None,
 };
+
+/// `deepseek-llm` (S02-R048).
+pub(crate) const DEEPSEEK_LLM: Variant = seq_variant(Seq::Llm);
+/// `deepseek-coder` (S02-R048).
+pub(crate) const DEEPSEEK_CODER: Variant = seq_variant(Seq::Coder);
+/// `deepseek-v3` (S02-R048).
+pub(crate) const DEEPSEEK_V3: Variant = seq_variant(Seq::V3);
+
+const fn seq_variant(seq: Seq) -> Variant {
+    Variant {
+        marks_are_letters: false,
+        max_digits: 0,
+        gpt4o: false,
+        seq,
+    }
+}
 
 impl Variant {
     fn letter(self, c: char) -> bool {
@@ -85,6 +108,9 @@ pub fn pretokenize(text: &str) -> Vec<&str> {
 
 /// Splits `text` with the given variant; the pieces concatenate back to `text`.
 pub(crate) fn split(v: Variant, text: &str) -> Vec<&str> {
+    if v.seq != Seq::None {
+        return pretok_seq::split(v.seq, text);
+    }
     let mut out = Vec::new();
     let mut pos = 0;
     while pos < text.len() {

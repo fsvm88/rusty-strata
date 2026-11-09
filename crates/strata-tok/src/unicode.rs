@@ -1,7 +1,7 @@
 //! Unicode classes used by the pre-tokenizer: `\p{L}`, `\p{M}`, `\p{N}`, `\s` (S02-R005).
 //! Tables come from the reference regex engine and are verified against llama.cpp over every code point.
 
-use crate::unicode_tables::{LETTER, MARK, NUMBER, SPACE};
+use crate::unicode_tables::{LETTER, MARK, NUMBER, PUNCT, SPACE, SYMBOL};
 
 fn in_ranges(table: &[(u32, u32)], c: char) -> bool {
     let cp = c as u32;
@@ -41,6 +41,26 @@ pub fn is_number(c: char) -> bool {
         c.is_ascii_digit()
     } else {
         in_ranges(&NUMBER, c)
+    }
+}
+
+/// `\p{P}` (S02-R048; the table is needed by the `deepseek-*` pre-tokenizers only).
+#[must_use]
+pub fn is_punct(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_punctuation() && !is_symbol(c)
+    } else {
+        in_ranges(&PUNCT, c)
+    }
+}
+
+/// `\p{S}` (S02-R048).
+#[must_use]
+pub fn is_symbol(c: char) -> bool {
+    if c.is_ascii() {
+        matches!(c, '$' | '+' | '<' | '=' | '>' | '^' | '`' | '|' | '~')
+    } else {
+        in_ranges(&SYMBOL, c)
     }
 }
 

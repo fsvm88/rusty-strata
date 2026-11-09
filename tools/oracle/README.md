@@ -126,6 +126,12 @@ gcc -O2 -Wall -Wextra -I"$SRC/include" -I"$SRC/ggml/include" tools/oracle/tokeni
   patterns (no libllama needed); it includes `gpt-4o` (S02-R047).
 - `gen_pre_synth_gpt4o.py TOKENIZE_BATCH SRC_DIR WORKDIR OUT` writes `testdata/tokenizer/pre_synth_gpt4o.json` (libllama ids for `gpt-4o` and
   `qwen2` over a synthetic vocabulary whose merges show the case split).
+- `regex_split_batch.cpp` (C++, links libllama's exported `unicode_regex_split`; build line in its header) and `gen_pretok_seq.py BIN
+  CLASSES.txt OUT` write `testdata/tokenizer/pretok_seq.json`: llama.cpp's own splits for the `deepseek-llm`, `deepseek-coder` and
+  `deepseek-v3` regex lists (S02-R048). `uniflags.cpp` dumps llama.cpp's code point classes (the `CLASSES.txt`), used to leave out the
+  22,995 code points the strata-tok tables (newer Unicode) classify differently. The exhaustive run: `gen_pretok_seq.py --full
+  CLASSES.txt full.txt`, `regex_split_batch < full.txt > full.txt.out`, then `STRATA_TEST_PRETOK_SEQ_FULL=full.txt cargo test --release -p
+  strata-tok --test pretok_seq -- --ignored` (9.8 million cases, about 2 minutes for llama.cpp; 0 differences).
 
 The two llama.cpp-derived files (`pre_golden.json`, `pre_synth.json`) record the sha256 of llama.cpp's `src/llama-vocab.cpp`,
 `src/unicode.cpp`, `src/unicode.h` and `src/llama-vocab.h`; `pre_golden.json` also records the source GGUF size and the vocabulary

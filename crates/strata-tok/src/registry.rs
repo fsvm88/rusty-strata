@@ -5,7 +5,9 @@
 //! `source` field names the llama.cpp lines it was taken from (`third_party/llama.cpp/src`, read-only upstream copy).
 
 use crate::error::TokError;
-use crate::pretok::{self, GPT4O, LLAMA3, QWEN2, QWEN35, Variant};
+use crate::pretok::{
+    self, DEEPSEEK_CODER, DEEPSEEK_LLM, DEEPSEEK_V3, GPT4O, LLAMA3, QWEN2, QWEN35, Variant,
+};
 
 /// One pre-tokenizer as the registry knows it (read-only view, S02-R016).
 pub struct PreSpec {
@@ -71,10 +73,45 @@ const REGISTRY: &[PreSpec] = &[
         regex: r"[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))*((?=[\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))+((?=[\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         source: "llama-vocab.cpp:438-445 (regex, LLAMA_VOCAB_PRE_TYPE_GPT4O), 2337-2342 (names, clean_spaces false)",
     },
+    PreSpec {
+        name: "deepseek-llm",
+        aliases: &[],
+        variant: DEEPSEEK_LLM,
+        ignore_merges: false,
+        clean_spaces: false,
+        regex: r"applied in order, each to the pieces of the one before: [\r\n] | \s?[A-Za-z + 85 listed ranges]+ | \s?[!-/:-~！-／：-～‘-‟　-。]+ | \s+$ | [一-龥ࠀ-一가-퟿]+ | \p{N}+",
+        source: "llama-vocab.cpp:309-317 (regexes, LLAMA_VOCAB_PRE_TYPE_DEEPSEEK_LLM), 2186-2189 (name, clean_spaces false); unicode.cpp:1216 (the list splitter, std::regex on collapsed text for \\p classes)",
+    },
+    PreSpec {
+        name: "deepseek-coder",
+        aliases: &[],
+        variant: DEEPSEEK_CODER,
+        ignore_merges: false,
+        clean_spaces: false,
+        regex: r"applied in order: [\r\n] | \s?\p{L}+ | \s?\p{P}+ | [一-龥ࠀ-一가-퟿]+ | \p{N}",
+        source: "llama-vocab.cpp:343-350 (regexes, LLAMA_VOCAB_PRE_TYPE_DEEPSEEK_CODER), 2190-2193 (name, clean_spaces false); unicode.cpp:1216",
+    },
+    PreSpec {
+        name: "deepseek-v3",
+        aliases: &[],
+        variant: DEEPSEEK_V3,
+        ignore_merges: false,
+        clean_spaces: false,
+        regex: r"applied in order: \p{N}{1,3} | [一-龥぀-ゟ゠-ヿ]+ | [!-~punctuation][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        source: "llama-vocab.cpp:319-326 (regexes, LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM; the same list serves hunyuan-dense, joyai-llm and hy-v4, not supported here), 2194-2197 (name, clean_spaces false); unicode.cpp:1216",
+    },
 ];
 
 /// The canonical names, in registry order. Shown in the error for an unknown `pre`.
-pub const SUPPORTED_PRE: &[&str] = &["qwen35", "qwen2", "llama-bpe", "gpt-4o"];
+pub const SUPPORTED_PRE: &[&str] = &[
+    "qwen35",
+    "qwen2",
+    "llama-bpe",
+    "gpt-4o",
+    "deepseek-llm",
+    "deepseek-coder",
+    "deepseek-v3",
+];
 
 /// Looks up a `tokenizer.ggml.pre` value (canonical name or alias).
 pub(crate) fn lookup(pre: &str) -> Option<&'static PreSpec> {

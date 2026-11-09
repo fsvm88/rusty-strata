@@ -70,19 +70,19 @@ fn every_registry_name_and_alias_builds_from_gguf() {
 // covers S02-R016
 #[test]
 fn unknown_pre_is_a_typed_error_naming_it_and_listing_the_supported_ones() {
-    let p = gguf_with("unknown_pre", "gpt2", Some("deepseek-llm"));
-    let e = load(&p).expect_err("deepseek-llm is not in the registry");
+    let p = gguf_with("unknown_pre", "gpt2", Some("jina-v2-de"));
+    let e = load(&p).expect_err("jina-v2-de is not in the registry");
     assert!(
-        matches!(e, TokError::UnknownPre(ref s) if s == "deepseek-llm"),
+        matches!(e, TokError::UnknownPre(ref s) if s == "jina-v2-de"),
         "{e:?}"
     );
     let msg = e.to_string();
-    assert!(msg.contains("deepseek-llm"), "{msg}");
+    assert!(msg.contains("jina-v2-de"), "{msg}");
     for name in SUPPORTED_PRE {
         assert!(msg.contains(name), "message must list {name}: {msg}");
     }
     assert!(matches!(
-        pretokenize_as("deepseek-llm", "x"),
+        pretokenize_as("jina-v2-de", "x"),
         Err(TokError::UnknownPre(_))
     ));
     let _ = std::fs::remove_file(&p);
