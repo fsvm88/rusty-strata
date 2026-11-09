@@ -1,5 +1,6 @@
 # S17g: DeepSeek V3.2 (`general.architecture = deepseek32`)
 
+Note: the only real V3.2 file tried (`unsloth/DeepSeek-V3.2-GGUF` `UD-TQ1_0`, 161 GB) is stored as `general.architecture = deepseek2` without indexer tensors, so it runs the V3 path (S17f U4), not this one; no real file with the indexer has been run.
 Status: **built for the CPU engine; oracle-tested on synthetic files only; no real file has been run**. Same module as V2/V3,
 `strata_engine::deepseek2` (the `indexer` field of the hyperparameters selects the sparse path).
 Parent: [S17](S17-multi-architecture.md). Base: [S17f](S17f-deepseek2.md), whose MLA attention, routing, YaRN set-up, FFN and layer/head rules
