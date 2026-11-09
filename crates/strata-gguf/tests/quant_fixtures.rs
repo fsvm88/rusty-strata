@@ -173,6 +173,14 @@ fn q2_k_matches_an_independent_f64_derivation() {
     );
 }
 
+// S01-R028: ggml's `dequantize_row_mxfp4` output (the fixture of `tools/oracle/gen_quant_fixtures.c`) is reproduced bit
+// for bit, whole buffer and block by block.
+// covers S01-R028
+#[test]
+fn mxfp4() {
+    check("mxfp4.bin");
+}
+
 // S01-R027: the Q3_K fixture of `tools/oracle/gen_quant_fixtures.c` (ggml's own `dequantize_row_q3_K` output) is
 // reproduced bit for bit, whole buffer and block by block.
 // covers S01-R027

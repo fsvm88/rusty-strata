@@ -953,6 +953,9 @@ impl Mat {
                 })?;
                 hip.matvec_q8_0_at(w, offset, d, qs, y, self.cols, self.rows)
             }
+            GgmlType::Mxfp4 => Err(HipError::Invalid(
+                "MXFP4 weights have no HIP kernel (gpt-oss runs on the CPU engine only)".into(),
+            )),
             GgmlType::Iq4Nl | GgmlType::Q2_0 => {
                 let (d, qs) = q8.ok_or_else(|| {
                     HipError::Invalid(

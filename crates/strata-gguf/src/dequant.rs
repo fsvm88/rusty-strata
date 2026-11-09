@@ -3,6 +3,7 @@
 use crate::error::{GgufError, Result};
 use crate::tables::{
     IQ1S_GRID, IQ2S_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL,
+    KVALUES_MXFP4,
 };
 use crate::types::GgmlType;
 
@@ -94,6 +95,7 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
             GgmlType::Q5K => q5_k(b, y),
             GgmlType::Q6K => q6_k(b, y),
             GgmlType::Iq4Nl => iq4_nl(b, y),
+            GgmlType::Mxfp4 => mxfp4(b, y),
             GgmlType::Iq4Xs => iq4_xs(b, y),
             GgmlType::Iq2Xxs => iq2_xxs(b, y),
             GgmlType::Iq2S => iq2_s(b, y),
@@ -138,6 +140,17 @@ fn q6_k(b: &[u8], y: &mut [f32]) {
             y[l + 64] = d * s(4) * q3 as f32;
             y[l + 96] = d * s(6) * q4 as f32;
         }
+    }
+}
+
+/// MXFP4 (ggml `dequantize_row_mxfp4`): one E8M0 scale byte (halved, because the codebook is doubled) and 16 bytes of
+/// nibbles; the low nibbles are values 0..16 of the block, the high nibbles 16..32.
+fn mxfp4(b: &[u8], y: &mut [f32]) {
+    let d = crate::vecdot::e8m0_to_f32_half(b[0]);
+    for j in 0..16 {
+        let q = b[1 + j];
+        y[j] = f32::from(KVALUES_MXFP4[usize::from(q & 0xF)]) * d;
+        y[j + 16] = f32::from(KVALUES_MXFP4[usize::from(q >> 4)]) * d;
     }
 }
 

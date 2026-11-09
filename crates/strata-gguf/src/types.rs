@@ -37,6 +37,8 @@ pub enum GgmlType {
     Iq1M,
     /// bfloat16 (id 30).
     Bf16,
+    /// OCP microscaling FP4, blocks of 32 with an E8M0 scale (id 39; gpt-oss expert weights).
+    Mxfp4,
     /// Strata/PrismML 2-bit blocks of 64 (id 42).
     Q2_0,
 }
@@ -64,6 +66,7 @@ impl GgmlType {
             23 => Self::Iq4Xs,
             29 => Self::Iq1M,
             30 => Self::Bf16,
+            39 => Self::Mxfp4,
             42 => Self::Q2_0,
             _ => return Err(GgufError::UnknownType { id, tensor: None }),
         })
@@ -89,6 +92,7 @@ impl GgmlType {
             Self::Iq4Xs => 23,
             Self::Iq1M => 29,
             Self::Bf16 => 30,
+            Self::Mxfp4 => 39,
             Self::Q2_0 => 42,
         }
     }
@@ -98,7 +102,7 @@ impl GgmlType {
     pub fn block_elems(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::Bf16 => 1,
-            Self::Q8_0 | Self::Iq4Nl => 32,
+            Self::Q8_0 | Self::Iq4Nl | Self::Mxfp4 => 32,
             Self::Q2_0 => 64,
             Self::Q2K
             | Self::Q3K
@@ -122,6 +126,7 @@ impl GgmlType {
             Self::F16 | Self::Bf16 => 2,
             Self::Q8_0 => 34,
             Self::Iq4Nl | Self::Q2_0 => 18,
+            Self::Mxfp4 => 17,
             Self::Q2K => 84,
             Self::Q3K => 110,
             Self::Q4K => 144,
@@ -156,6 +161,7 @@ impl GgmlType {
             Self::Iq4Xs => "IQ4_XS",
             Self::Iq1M => "IQ1_M",
             Self::Bf16 => "BF16",
+            Self::Mxfp4 => "MXFP4",
             Self::Q2_0 => "Q2_0",
         }
     }

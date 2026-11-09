@@ -20,7 +20,7 @@ int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".";
     const int types[] = {GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S,
                          GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ1_M, GGML_TYPE_Q2_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ3_XXS,
-                         GGML_TYPE_Q2_K, GGML_TYPE_Q3_K};
+                         GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_MXFP4};
     for (unsigned t = 0; t < sizeof types / sizeof *types; t++) {
         int ty = types[t];
         const struct ggml_type_traits *tr = ggml_get_type_traits(ty);

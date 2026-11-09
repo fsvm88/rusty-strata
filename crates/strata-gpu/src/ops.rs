@@ -71,6 +71,8 @@ impl EmbedKind {
             GgmlType::Q4K => Some(Self::Q4K),
             GgmlType::Q5K => Some(Self::Q5K),
             GgmlType::Q6K => Some(Self::Q6K),
+            // no device kernel for MXFP4 (gpt-oss runs on the CPU engine only, S17e)
+            GgmlType::Mxfp4 => None,
         }
     }
 

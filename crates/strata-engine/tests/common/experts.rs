@@ -8,7 +8,7 @@ use strata_engine::moe::{ExpertSet, MoeWeights};
 use strata_gguf::{GgmlType, f32_to_bf16, f32_to_f16};
 
 /// Every type in S01's block-format table.
-pub const ALL_TYPES: [GgmlType; 17] = [
+pub const ALL_TYPES: [GgmlType; 18] = [
     GgmlType::F32,
     GgmlType::F16,
     GgmlType::Bf16,
@@ -26,6 +26,7 @@ pub const ALL_TYPES: [GgmlType; 17] = [
     GgmlType::Iq4Xs,
     GgmlType::Iq1M,
     GgmlType::Q2_0,
+    GgmlType::Mxfp4,
 ];
 
 /// Layer shape: model width `e`, expert FFN width `ff`, `n_expert` routed experts.
@@ -80,6 +81,11 @@ fn put_scale(ty: GgmlType, b: &mut [u8], bits: u16) {
             let at = 49 + 2 * k;
             b[at] = (b[at] & 0x0F) | ((((bits >> (4 * k)) & 0xF) as u8) << 4);
         }
+        return;
+    }
+    if ty == GgmlType::Mxfp4 {
+        // the scale is one E8M0 byte (2^(e-128)); keep it near 2^-9 so a dequantised value (up to 12 * scale) stays small
+        b[0] = 116 + (bits % 6) as u8;
         return;
     }
     for &at in scale_offsets(ty) {

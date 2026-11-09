@@ -7,6 +7,7 @@ use crate::dequant::unpack_q3_k_scales;
 use crate::simd;
 use crate::tables::{
     IQ1S_GRID, IQ2S_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL,
+    KVALUES_MXFP4,
 };
 use crate::types::GgmlType;
 
@@ -55,6 +56,18 @@ pub fn ksigns_iq2xs() -> &'static [u8; 128] {
     &KSIGNS_IQ2XS
 }
 
+/// ggml's `ggml_e8m0_to_fp32_half`: `2^(x - 128)`, with the two smallest codes as denormals. NaN (255) is not handled,
+/// as there.
+#[must_use]
+pub(crate) fn e8m0_to_f32_half(x: u8) -> f32 {
+    let bits = if x < 2 {
+        0x0020_0000u32 << x
+    } else {
+        (u32::from(x) - 1) << 23
+    };
+    f32::from_bits(bits)
+}
+
 /// `kvalues_iq4nl`: the 16 IQ4_NL (and IQ4_XS) codebook values, signed. Exposed for `strata-gpu`.
 #[must_use]
 pub fn kvalues_iq4nl() -> &'static [i8; 16] {
@@ -83,7 +96,10 @@ pub fn has_kernel(ty: GgmlType) -> bool {
 /// Is there an integer kernel for `ty` with Q8_0 activations?
 #[must_use]
 pub fn has_kernel_q8_0(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::Q2_0 | GgmlType::Q8_0 | GgmlType::Iq4Nl)
+    matches!(
+        ty,
+        GgmlType::Q2_0 | GgmlType::Q8_0 | GgmlType::Iq4Nl | GgmlType::Mxfp4
+    )
 }
 
 /// Like [`vec_dot`] for types whose activation is Q8_0: `d[i]` is the scale of 32-value block `i`, `qs[i * 32 ..]`
@@ -103,6 +119,7 @@ pub fn vec_dot_q8_0_scalar(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Op
         GgmlType::Q2_0 => q2_0(row, d, qs),
         GgmlType::Q8_0 => q8_0(row, d, qs),
         GgmlType::Iq4Nl => iq4_nl(row, d, qs),
+        GgmlType::Mxfp4 => mxfp4(row, d, qs),
         _ => return None,
     })
 }
@@ -789,6 +806,22 @@ pub(crate) fn q8_0_lanes_scalar(b: &[u8], q8: &[i8]) -> [i32; 8] {
 }
 
 /// IQ4_NL weights (18-byte blocks, 16 nibbles, the IQ4_NL table): `sum_j y[j]*kv[lo_j] + y[j+16]*kv[hi_j]` per block.
+/// MXFP4 weights (17-byte blocks) against Q8_0 activations, as ggml's `ggml_vec_dot_mxfp4_q8_0_generic`: per block the
+/// exact integer sum of both nibble halves, scaled by `y.d * e8m0_half(e)` and accumulated in order.
+fn mxfp4(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+    let mut sumf = 0f32;
+    for (i, b) in row.as_chunks::<17>().0.iter().enumerate() {
+        let q8 = &qs[i * 32..(i + 1) * 32];
+        let (mut s1, mut s2) = (0i32, 0i32);
+        for j in 0..16 {
+            s1 += i32::from(q8[j]) * i32::from(KVALUES_MXFP4[usize::from(b[1 + j] & 0xF)]);
+            s2 += i32::from(q8[j + 16]) * i32::from(KVALUES_MXFP4[usize::from(b[1 + j] >> 4)]);
+        }
+        sumf += (d[i] * e8m0_to_f32_half(b[0])) * (s1 + s2) as f32;
+    }
+    sumf
+}
+
 fn iq4_nl(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
     q8_0_dot_with(row, d, qs, 18, iq4_nl_sum_scalar)
 }

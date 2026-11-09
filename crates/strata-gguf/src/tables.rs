@@ -1409,6 +1409,10 @@ pub(crate) static IQ3S_GRID: [u32; 512] = [
     0x0f090307, 0x0f090501, 0x0f090b01, 0x0f0b0505, 0x0f0b0905, 0x0f0d0105, 0x0f0d0703, 0x0f0f0101,
 ];
 
+/// ggml's `kvalues_mxfp4`: the 16 MXFP4 codebook values, doubled E2M1 numbers (sign in the top bit of the nibble).
+pub(crate) static KVALUES_MXFP4: [i8; 16] =
+    [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
 /// `kvalues_iq4nl` (16 entries).
 pub(crate) static KVALUES_IQ4NL: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,

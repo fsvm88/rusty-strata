@@ -485,6 +485,7 @@ fn weight_bytes(rng: &mut Rng, ty: GgmlType, rows: usize, cols: usize) -> Vec<u8
         GgmlType::Iq2S => WeightKind::Iq2S,
         GgmlType::Iq3S => WeightKind::Iq3S,
         GgmlType::Iq1M => WeightKind::Iq1M,
+        GgmlType::Mxfp4 => unreachable!("MXFP4 has no HIP kernel"),
     };
     kquant_rows(rng, wk, rows, cols, 0.05)
 }
