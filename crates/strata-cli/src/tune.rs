@@ -30,10 +30,40 @@ pub struct Candidate {
     pub kv_resident: Option<usize>,
 }
 
-/// The default thread counts: 1, half the logical CPUs and all of them, sorted and without repeats (S14-R024).
+/// Physical core count from the Linux sibling lists (`thread_siblings_list`), or `None` when sysfs does not say.
 #[must_use]
-pub fn default_threads(logical: usize) -> Vec<usize> {
-    let mut v = vec![1, (logical / 2).max(1), logical.max(1)];
+pub fn physical_cores() -> Option<usize> {
+    let mut seen = std::collections::BTreeSet::new();
+    for e in std::fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let is_cpu = name
+            .strip_prefix("cpu")
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+        if is_cpu
+            && let Ok(s) = std::fs::read_to_string(e.path().join("topology/thread_siblings_list"))
+        {
+            seen.insert(s.trim().to_owned());
+        }
+    }
+    (!seen.is_empty()).then_some(seen.len())
+}
+
+/// The default thread counts: 1, a quarter and half of the logical CPUs, the physical cores (when known) and all the
+/// logical CPUs, sorted and without repeats (S14-R024). The quarter and the physical count matter on chips whose L3 is
+/// split per core complex, where fewer threads can beat all of them; SMT siblings often add little to a
+/// memory-bound decode.
+#[must_use]
+pub fn default_threads(logical: usize, physical: Option<usize>) -> Vec<usize> {
+    let mut v = vec![
+        1,
+        (logical / 4).max(1),
+        (logical / 2).max(1),
+        logical.max(1),
+    ];
+    if let Some(p) = physical.filter(|&p| p >= 1 && p <= logical) {
+        v.push(p);
+    }
     v.sort_unstable();
     v.dedup();
     v

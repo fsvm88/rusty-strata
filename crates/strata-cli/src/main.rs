@@ -257,7 +257,7 @@ struct TuneArgs {
     /// GGUF model (first shard of a split model).
     #[arg(long)]
     model: PathBuf,
-    /// Thread counts to try, comma-separated (default: 1, half the CPUs, all CPUs).
+    /// Thread counts to try, comma-separated (default: 1, a quarter and half of the CPUs, the physical cores, all CPUs).
     #[arg(long)]
     threads: Option<String>,
     /// Prefill settings to try, comma-separated: `auto` and/or token counts (default: auto).
@@ -1259,7 +1259,10 @@ fn tune_cmd(a: &TuneArgs) -> Result<(), CliError> {
     let json = wants_json(&a.output)?;
     let threads = match &a.threads {
         Some(t) => tune::parse_threads(t).map_err(CliError::Usage)?,
-        None => tune::default_threads(std::thread::available_parallelism().map_or(1, |n| n.get())),
+        None => tune::default_threads(
+            std::thread::available_parallelism().map_or(1, |n| n.get()),
+            tune::physical_cores(),
+        ),
     };
     let prefill = tune::parse_prefill_list(a.prefill.as_deref().unwrap_or("auto"))
         .map_err(CliError::Usage)?;

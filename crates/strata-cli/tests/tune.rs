@@ -9,7 +9,7 @@ use std::process::Command;
 use strata_cli::tune::{
     self, Asked, Candidate, Edit, Outcome, best, candidates, check_config, config_edits,
     default_threads, device_built, parse_child, parse_devices, parse_kv_resident_list,
-    parse_prefill_list, parse_threads, sweep, utc_stamp, write_config,
+    parse_prefill_list, parse_threads, physical_cores, sweep, utc_stamp, write_config,
 };
 
 /// Both keys asked for: the write may touch `device.kind` and the window.
@@ -62,9 +62,12 @@ fn the_thread_and_prefill_lists_are_parsed_and_checked() {
         vec!["auto".to_owned(), "256".to_owned()]
     );
     assert!(parse_prefill_list("0").unwrap_err().contains("--prefill"));
-    assert_eq!(default_threads(8), vec![1, 4, 8]);
-    assert_eq!(default_threads(1), vec![1]);
-    assert_eq!(default_threads(3), vec![1, 3]);
+    assert_eq!(default_threads(8, None), vec![1, 2, 4, 8]);
+    assert_eq!(default_threads(1, None), vec![1]);
+    assert_eq!(default_threads(3, None), vec![1, 3]);
+    assert_eq!(default_threads(32, Some(16)), vec![1, 8, 16, 32]);
+    assert_eq!(default_threads(32, Some(99)), vec![1, 8, 16, 32]);
+    assert_eq!(default_threads(16, Some(12)), vec![1, 4, 8, 12, 16]);
 }
 
 // covers S14-R024
@@ -581,4 +584,13 @@ fn a_threads_only_write_keeps_the_device_kind_and_the_window_of_the_config() {
     );
     assert_eq!(parsed.device.kind.as_deref(), Some("gpu"), "{text}");
     assert_eq!(parsed.device.kv_resident, Some(512), "{text}");
+}
+
+/// covers S14-R024
+#[test]
+fn physical_cores_is_unknown_or_within_the_logical_count() {
+    let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if let Some(p) = physical_cores() {
+        assert!((1..=logical).contains(&p), "{p} of {logical}");
+    }
 }
