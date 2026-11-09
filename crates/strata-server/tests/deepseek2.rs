@@ -37,6 +37,10 @@ fn greedy(max_new: usize, ids: Vec<u32>) -> GenRequest {
 
 /// Writes the tiny deepseek2 model, with a tokenizer and chat template (the CPU engine needs both), to a unique file.
 fn fixture(tag: &str) -> PathBuf {
+    fixture_with(tag, false)
+}
+
+fn fixture_with(tag: &str, dsa: bool) -> PathBuf {
     let tokens: Vec<Value> = ["a", "b", "ab", "<unused>"]
         .iter()
         .map(|t| Value::Str((*t).into()))
@@ -57,6 +61,7 @@ fn fixture(tag: &str) -> PathBuf {
                     Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
                 ),
             ],
+            dsa,
             ..common::Deepseek2Opts::default()
         },
     );
@@ -135,5 +140,30 @@ fn sessions_are_refused_with_a_sentence_not_saved_wrongly() {
     let text = format!("{err:?}");
     assert!(text.contains("deepseek2") && text.contains("MLA"), "{text}");
     assert!(!slot.exists(), "nothing is written");
+    std::fs::remove_file(&path).unwrap();
+}
+
+// covers S17g-R011
+#[test]
+fn v32_serves_the_engine_greedy_tokens_and_refuses_sessions() {
+    // a prompt longer than the indexer's top_k (3), so the sparse path runs
+    let path = fixture_with("dsa", true);
+    let e = CpuEngine::open_lazy(&path, "m", 1024).unwrap();
+    let mut out = Vec::new();
+    e.generate(
+        &greedy(6, PROMPT.to_vec()),
+        &AtomicBool::new(false),
+        &mut |t| out.push(t),
+    )
+    .unwrap();
+    let want = engine_greedy(&path, 6);
+    assert_eq!(out.len(), 6);
+    assert_eq!(out, want);
+    let slot = std::env::temp_dir().join(format!("strata-ds32srv-slot-{}.bin", std::process::id()));
+    assert!(
+        e.slot_save(&slot).is_err(),
+        "sessions are refused like deepseek2"
+    );
+    assert!(!slot.exists());
     std::fs::remove_file(&path).unwrap();
 }

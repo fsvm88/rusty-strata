@@ -412,3 +412,140 @@ fn a_batch_pass_notes_its_embed_layers_and_head_time_and_a_refused_pass_notes_no
         );
     });
 }
+
+// ---- V3.2 (`deepseek32`, spec S17g) ----
+
+fn dsa(extra: Deepseek2Opts) -> Deepseek2Opts {
+    Deepseek2Opts { dsa: true, ..extra }
+}
+
+// covers S17g-R001
+#[test]
+fn v32_hyperparameters_and_routing_load() {
+    let bytes = common::tiny_deepseek2_opts(1, &dsa(Deepseek2Opts::default()));
+    with_model(&bytes, |m| {
+        let ix = m.hp.indexer.expect("a deepseek32 model has an indexer");
+        assert_eq!((ix.n_head, ix.head_dim, ix.top_k), (2, 64, 3));
+        // V3.2 routes like V3 minus the groups (llama.cpp does not read them for it)
+        assert_eq!(m.hp.gating, Gating::Sigmoid);
+        assert_eq!((m.hp.n_expert_groups, m.hp.n_group_used), (0, 0));
+    });
+    // group keys in the file are ignored, as in llama.cpp's deepseek32 loader
+    let with_groups = common::tiny_deepseek2_opts(
+        1,
+        &dsa(Deepseek2Opts {
+            meta: vec![
+                ("expert_group_count".into(), Value::U32(4)),
+                ("expert_group_used_count".into(), Value::U32(2)),
+            ],
+            ..Deepseek2Opts::default()
+        }),
+    );
+    with_model(&with_groups, |m| assert_eq!(m.hp.n_expert_groups, 0));
+    // V2/V3 files have no indexer
+    let v3 = common::tiny_deepseek2_opts(
+        1,
+        &Deepseek2Opts {
+            v3: true,
+            ..Deepseek2Opts::default()
+        },
+    );
+    with_model(&v3, |m| assert!(m.hp.indexer.is_none()));
+}
+
+// covers S17g-R001
+// covers S17g-R002
+#[test]
+fn v32_missing_indexer_keys_and_tensors_are_named_errors() {
+    for key in [
+        "attention.indexer.head_count",
+        "attention.indexer.key_length",
+        "attention.indexer.top_k",
+    ] {
+        let e = load_error(&dsa(Deepseek2Opts {
+            drop_meta: vec![format!("deepseek32.{key}")],
+            ..Deepseek2Opts::default()
+        }));
+        assert!(e.contains(&format!("deepseek32.{key}")), "{key}: {e}");
+    }
+    for t in [
+        "indexer.k_norm.weight",
+        "indexer.k_norm.bias",
+        "indexer.proj.weight",
+        "indexer.attn_k.weight",
+        "indexer.attn_q_b.weight",
+    ] {
+        let e = load_error(&dsa(Deepseek2Opts {
+            omit: vec![format!("blk.2.{t}")],
+            ..Deepseek2Opts::default()
+        }));
+        assert!(e.contains(&format!("blk.2.{t}")), "{t}: {e}");
+    }
+    for (key, v, needle) in [
+        ("attention.indexer.top_k", Value::U32(0), "positive"),
+        ("attention.indexer.key_length", Value::U32(4), "below"),
+    ] {
+        let e = load_error(&dsa(meta(key, v)));
+        assert!(e.contains(needle), "{key}: {e}");
+    }
+}
+
+// covers S17g-R003
+#[test]
+fn v32_cache_rows_carry_the_indexer_key_after_latent_and_rope_key() {
+    let bytes = common::tiny_deepseek2_opts(2, &dsa(Deepseek2Opts::default()));
+    with_model(&bytes, |m| {
+        let mut st = m.new_state_with(KvFormat::F32);
+        token_by_token(m, &mut st, &PROMPT[..5]);
+        for l in &st.layers {
+            let LayerState::Attn(c) = l else {
+                panic!("attention cache")
+            };
+            // kv_lora 24 + rope 8 + indexer head 64, per position, key side only
+            assert_eq!(c.k.len(), 5 * (24 + 8 + 64));
+            assert_eq!(c.v.len(), 0);
+        }
+    });
+}
+
+// covers S17g-R004
+#[test]
+fn v32_chunk_checkpoint_and_restore_are_exact() {
+    let bytes = common::tiny_deepseek2_opts(3, &dsa(Deepseek2Opts::default()));
+    with_model(&bytes, |m| {
+        let mut a = m.new_state_with(KvFormat::F32);
+        let rows = token_by_token(m, &mut a, &PROMPT);
+        let mut b = m.new_state_with(KvFormat::F32);
+        let last = m.forward_batch(&mut b, &PROMPT).unwrap();
+        assert_eq!(bits(&last), bits(rows.last().unwrap()));
+        // restore to after 6 tokens and run the rest again: the same logits (the indexer keys roll back with the rows)
+        let mut c = m.new_state_with(KvFormat::F32);
+        token_by_token(m, &mut c, &PROMPT[..6]);
+        let ck = c.checkpoint();
+        let first = token_by_token(m, &mut c, &PROMPT[6..]);
+        c.restore(&ck);
+        let again = token_by_token(m, &mut c, &PROMPT[6..]);
+        for (x, y) in first.iter().zip(&again) {
+            assert_eq!(bits(x), bits(y));
+        }
+    });
+}
+
+// covers S17g-R005
+#[test]
+fn v32_reads_only_the_best_positions_once_the_context_exceeds_top_k() {
+    // with top_k raised above the context the indexer is inert: the logits equal those of a model whose top_k is far larger
+    let tight = common::tiny_deepseek2_opts(4, &dsa(Deepseek2Opts::default()));
+    let wide =
+        common::tiny_deepseek2_opts(4, &dsa(meta("attention.indexer.top_k", Value::U32(64))));
+    let run = |bytes: &[u8], n: usize| {
+        with_model(bytes, |m| {
+            let mut st = m.new_state_with(KvFormat::F32);
+            bits(token_by_token(m, &mut st, &PROMPT[..n]).last().unwrap())
+        })
+    };
+    // up to top_k = 3 positions both read everything
+    assert_eq!(run(&tight, 3), run(&wide, 3));
+    // past it the sparse model reads fewer positions and differs
+    assert_ne!(run(&tight, 8), run(&wide, 8));
+}

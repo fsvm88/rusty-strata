@@ -158,6 +158,22 @@ fn deepseek2_has_no_device_path() {
     }
 }
 
+// covers S17g-R011
+#[test]
+fn deepseek32_has_no_device_path() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "deepseek32");
+    let hook: Vec<String> = Vec::new();
+    for kind in [DeviceKind::Auto, DeviceKind::Gpu] {
+        let r = reason(choose(&request(kind, &p, &hook), Probe::Real));
+        assert!(matches!(r, Refusal::Architecture(_)), "{kind:?}: {r:?}");
+        assert!(
+            r.to_string().contains("deepseek32 has no device path"),
+            "{r}"
+        );
+    }
+}
+
 // covers S19-R070, S19-R099
 #[test]
 fn gpu_on_qwen35moe_passes_the_architecture_check() {

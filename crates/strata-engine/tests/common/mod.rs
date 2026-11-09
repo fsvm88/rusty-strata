@@ -1268,6 +1268,9 @@ pub struct Deepseek2Opts {
     /// The V3 routing: sigmoid gating, a selection bias tensor, four expert groups with two kept, normalised and scaled weights.
     /// Without it, V2's softmax gating with a scale and no normalisation.
     pub v3: bool,
+    /// V3.2 (`deepseek32`, spec S17g): V3's sigmoid routing with a bias, no expert groups, and a lightning indexer of 2 heads of
+    /// width 64 (the width llama.cpp's Hadamard rotation needs) keeping 3 positions. Implies the low-rank query.
+    pub dsa: bool,
 }
 
 /// A tiny random DeepSeek V2/V3 model (spec S17f): width 64, 4 query heads with `nope` 16 + `rope` 8 and value width 16, a latent
@@ -1276,10 +1279,12 @@ pub struct Deepseek2Opts {
 pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
     let mut r = Rng(seed | 1);
     let kv = |k: &str, v: Value| (k.to_owned(), v);
-    let p = |s: &str| format!("deepseek2.{s}");
+    let arch = if o.dsa { "deepseek32" } else { "deepseek2" };
+    let p = |s: &str| format!("{arch}.{s}");
+    let v3 = o.v3 || o.dsa;
     let n_layer = if o.lite { 27 } else { 4 };
     let mut meta = vec![
-        kv("general.architecture", Value::Str("deepseek2".into())),
+        kv("general.architecture", Value::Str(arch.into())),
         kv(&p("block_count"), Value::U32(n_layer)),
         kv(&p("context_length"), Value::U32(256)),
         kv(&p("embedding_length"), Value::U32(64)),
@@ -1303,14 +1308,25 @@ pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
     if !o.lite {
         meta.push(kv(&p("attention.q_lora_rank"), Value::U32(32)));
     }
-    if o.v3 {
+    if o.dsa {
+        meta.extend([
+            kv(&p("attention.indexer.head_count"), Value::U32(2)),
+            kv(&p("attention.indexer.key_length"), Value::U32(64)),
+            kv(&p("attention.indexer.top_k"), Value::U32(3)),
+        ]);
+    }
+    if v3 {
         meta.extend([
             kv(&p("expert_gating_func"), Value::U32(2)),
-            kv(&p("expert_group_count"), Value::U32(4)),
-            kv(&p("expert_group_used_count"), Value::U32(2)),
             kv(&p("expert_weights_norm"), Value::Bool(true)),
             kv(&p("expert_weights_scale"), Value::F32(2.5)),
         ]);
+        if !o.dsa {
+            meta.extend([
+                kv(&p("expert_group_count"), Value::U32(4)),
+                kv(&p("expert_group_used_count"), Value::U32(2)),
+            ]);
+        }
     } else {
         meta.extend([
             kv(&p("expert_gating_func"), Value::U32(1)),
@@ -1355,13 +1371,20 @@ pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
         push(&t("attn_v_b.weight"), &[24, 16, 4], 0.25, 0.0);
         push(&t("attn_output.weight"), &[4 * 16, e], 0.25, 0.0);
         push(&t("ffn_norm.weight"), &[e], 0.1, 1.0);
+        if o.dsa {
+            push(&t("indexer.k_norm.weight"), &[64], 0.1, 1.0);
+            push(&t("indexer.k_norm.bias"), &[64], 0.1, 0.0);
+            push(&t("indexer.proj.weight"), &[e, 2], 0.25, 0.1);
+            push(&t("indexer.attn_k.weight"), &[e, 64], 0.25, 0.0);
+            push(&t("indexer.attn_q_b.weight"), &[32, 2 * 64], 0.25, 0.0);
+        }
         if il < 1 {
             push(&t("ffn_gate.weight"), &[e, 48], 0.25, 0.0);
             push(&t("ffn_up.weight"), &[e, 48], 0.25, 0.0);
             push(&t("ffn_down.weight"), &[48, e], 0.25, 0.0);
         } else {
             push(&t("ffn_gate_inp.weight"), &[e, 8], 0.6, 0.0);
-            if o.v3 {
+            if v3 {
                 push(&t("exp_probs_b.bias"), &[8], 0.3, 0.0);
             }
             push(&t("ffn_gate_exps.weight"), &[e, 32, 8], 0.25, 0.0);

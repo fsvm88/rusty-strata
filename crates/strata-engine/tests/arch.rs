@@ -43,3 +43,12 @@ fn deepseek2_resolves_by_name_and_is_listed_in_the_supported_families() {
     let msg = Arch::from_name("deepseek3").unwrap_err().to_string();
     assert!(msg.contains("deepseek2"), "{msg}");
 }
+
+// covers S17g-R011
+#[test]
+fn deepseek32_resolves_by_name_and_is_listed_in_the_supported_families() {
+    assert_eq!(Arch::from_name("deepseek32").unwrap(), Arch::Deepseek32);
+    assert_eq!(Arch::Deepseek32.name(), "deepseek32");
+    let msg = Arch::from_name("deepseek4").unwrap_err().to_string();
+    assert!(msg.contains("deepseek32"), "{msg}");
+}

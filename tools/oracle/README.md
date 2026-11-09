@@ -355,9 +355,9 @@ window pattern flipped 636.
 `testdata/quant/mxfp4.bin` (S01-R028) comes from `gen_quant_fixtures.c` with MXFP4 appended to its type list; regenerating all fifteen
 files with the same build reproduced the fourteen older ones byte for byte.
 
-## 11. deepseek2 fixtures (S17f-R010)
+## 11. deepseek2 and deepseek32 fixtures (S17f-R010, S17g-R010)
 
-Same harness and build as section 10. The four GGUFs come from the `deepseek2_oracle` writer test (`general.architecture = deepseek2`; cases
+Same harness and build as section 10. The six GGUFs (the two `dsa` cases are `general.architecture = deepseek32`: sigmoid routing with a selection bias and no groups, an indexer of 2 heads x 64 keeping 3 positions, `dsa_yarn` adds YaRN) come from the `deepseek2_oracle` writer test (`general.architecture = deepseek2`; cases
 `v2` = softmax routing, `v3` = sigmoid + selection bias + 4 groups with 2 kept + normalised and scaled weights, `lite` = 27 layers with a
 plain `attn_q.weight`, `yarn` = the v3 case with YaRN factor 4 and `rope.scaling.yarn_log_multiplier` 0.1); each fixture
 `testdata/oracle/deepseek2_synth_<case>_f32.txt` has the `#` header of section 2:
@@ -366,12 +366,12 @@ plain `attn_q.weight`, `yarn` = the v3 case with YaRN factor 4 and `rope.scaling
 mkdir -p "$SCRATCH/oracle/ds"
 STRATA_ORACLE_GGUF_DIR="$SCRATCH/oracle/ds" \
   cargo test -q -p strata-engine --test deepseek2_oracle -- --exact write_oracle_ggufs --ignored
-for c in v2 v3 lite yarn; do
+for c in v2 v3 lite yarn dsa dsa_yarn; do
   "$SCRATCH/oracle/oracle_qwen3moe" "$SCRATCH/oracle/ds/deepseek2_synth_$c.gguf" 5 17 3 90 41 41 8 63 2 \
     > "$SCRATCH/oracle/ds/$c.body" 2> "$SCRATCH/oracle/ds/$c.log"
 done
 ```
 
-Measured worst absolute logit differences: v2 4.1e-6, v3 4.7e-6, lite 2.6e-5, yarn 3.8e-6. Mutants (run and reverted): no group
+Measured worst absolute logit differences: v2 4.1e-6, v3 4.7e-6, lite 2.6e-5, yarn 3.8e-6, dsa 4.5e-6, dsa_yarn 2.9e-6. Mutants (run and reverted): no group
 masking 675 mismatches, no selection bias 870, weights from the biased scores 865, no log multiplier in the score scale 771 (yarn case),
-NEOX `k_pe` 768, no shared expert 872, wrong head's `wk_b` 774.
+NEOX `k_pe` 768, no shared expert 872, wrong head's `wk_b` 774; deepseek32: no sparsity 582, top_k+1 582, lowest-index ties 291, no ReLU 580, no indexer-key rope 483, no LayerNorm bias 194 (the indexer weight scale is not detectable: it cannot change a ranking).

@@ -15,6 +15,15 @@
 //! checkpoint and truncate of [`crate::model::SeqState`] count the key side only, which is why the value side stays empty.
 //!
 //! The legacy unsplit `attn_kv_b.weight` (no `attn_k_b` / `attn_v_b`) is refused (S17f-R003).
+//!
+//! `general.architecture = deepseek32` (V3.2, spec S17g) is the same graph plus DeepSeek Sparse Attention: a "lightning indexer"
+//! picks, per token, the `top_k` cached positions the MLA attention may read. Per layer: `iq = indexer.attn_q_b . rms(wq_a . x)`
+//! (`indexer_heads` heads of `indexer_dim`), `ik = LayerNorm(indexer.attn_k . x)` (weight, bias, eps 1e-6), both rotated NEOX-style
+//! on their first `rope` elements, the weights `w = indexer.proj . x / sqrt(indexer_dim * indexer_heads)`, and the score of cached
+//! position `j` is `sum_h relu(iq_h . ik_j) * w_h`. The attention softmax runs over the `top_k` best positions only (all of them while
+//! the cache is shorter). llama.cpp rotates `iq` and `ik` by a Hadamard matrix after the rope; the matrix is orthonormal and applied to
+//! both, so every dot product is unchanged and the rotation is not applied here (S17g-R005: rounding differs, not values). The
+//! indexer key joins the cache row after `[c, k_pe]`. V3.2 has no expert groups (llama.cpp does not read them for it).
 
 use std::ops::Range;
 
@@ -28,10 +37,18 @@ use crate::model::{
 use crate::moe::{ExpertSet, top_k};
 use crate::ops::{dot, rms_norm_weighted, sigmoid, silu_mul, softmax};
 use crate::qwen3moe::opt_u;
-use crate::rope::{RopeScaling, read_rope_scaling, rope_text_interleaved_scaling};
+use crate::rope::{
+    RopeScaling, read_rope_scaling, rope_text_interleaved_scaling, rope_text_scaling,
+};
 
-/// The `general.architecture` string this module loads.
+/// The `general.architecture` string of V2/V3.
 pub const ARCH: &str = "deepseek2";
+
+/// The `general.architecture` string of V3.2 (DeepSeek Sparse Attention).
+pub const ARCH_DSA: &str = "deepseek32";
+
+/// LayerNorm epsilon of the indexer key (`hparams.f_norm_eps = 1e-6` in `deepseek32.cpp`).
+const INDEXER_NORM_EPS: f32 = 1e-6;
 
 /// How the router scores turn into expert probabilities (`expert_gating_func`; absent means softmax).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +59,18 @@ pub enum Gating {
     Sigmoid,
 }
 
-/// Hyperparameters of a `deepseek2` model (spec S17f, hparams table).
+/// The lightning indexer of a `deepseek32` model (spec S17g).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexerHparams {
+    /// Indexer heads (`attention.indexer.head_count`).
+    pub n_head: usize,
+    /// Width of an indexer head (`attention.indexer.key_length`); its first `rope` elements are rotated.
+    pub head_dim: usize,
+    /// Positions the attention may read per token (`attention.indexer.top_k`).
+    pub top_k: usize,
+}
+
+/// Hyperparameters of a `deepseek2` / `deepseek32` model (spec S17f, S17g, hparams table).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Deepseek2Hparams {
     /// Layers.
@@ -91,6 +119,8 @@ pub struct Deepseek2Hparams {
     pub yarn_log_mul: f32,
     /// Vocabulary size.
     pub n_vocab: usize,
+    /// The sparse-attention indexer (`deepseek32` only).
+    pub indexer: Option<IndexerHparams>,
 }
 
 impl Deepseek2Hparams {
@@ -159,6 +189,17 @@ impl Deepseek2Hparams {
                 }
             }
         }
+        if let Some(ix) = &self.indexer {
+            if ix.n_head == 0 || ix.head_dim == 0 || ix.top_k == 0 {
+                return bad("attention.indexer head_count, key_length and top_k must be positive");
+            }
+            if ix.head_dim < self.rope {
+                return bad("attention.indexer.key_length is below rope.dimension_count");
+            }
+            if self.q_lora == 0 {
+                return bad("deepseek32 needs the low-rank query (attn_q_a)");
+            }
+        }
         if !(self.eps.is_finite()
             && self.eps > 0.0
             && self.rope_base.is_finite()
@@ -194,8 +235,21 @@ enum Ffn<'a> {
     },
 }
 
+/// One layer's lightning indexer tensors.
+struct Indexer<'a> {
+    /// `[q_lora -> indexer_heads * indexer_dim]`.
+    attn_q_b: Matrix<'a>,
+    /// `[n_embd -> indexer_dim]`.
+    attn_k: Matrix<'a>,
+    /// `[n_embd -> indexer_heads]`.
+    proj: Matrix<'a>,
+    k_norm: Vec<f32>,
+    k_norm_b: Vec<f32>,
+}
+
 struct Layer<'a> {
     attn_norm: Vec<f32>,
+    indexer: Option<Indexer<'a>>,
     /// `Some((wq_a, q_a_norm, wq_b))` or, in the lite variant, `None` with `wq` set.
     q_lora: Option<(Matrix<'a>, Vec<f32>, Matrix<'a>)>,
     wq: Option<Matrix<'a>>,
@@ -280,10 +334,11 @@ impl<'a> Deepseek2<'a> {
     /// and hyperparameters that cannot describe a runnable model.
     pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
         let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != ARCH {
+        let dsa = arch == ARCH_DSA;
+        if arch != ARCH && !dsa {
             return Err(ModelError::Arch(arch.to_owned()));
         }
-        let p = |s: &str| format!("{ARCH}.{s}");
+        let p = |s: &str| format!("{arch}.{s}");
         for key in ["expert_feed_forward_length", "feed_forward_length"] {
             if matches!(set.get(&p(key)), Some(Value::Array(_))) {
                 return Err(ModelError::Unsupported(format!(
@@ -310,7 +365,7 @@ impl<'a> Deepseek2<'a> {
                 "attention.key_length_mla ({k_mla}) must exceed rope.dimension_count ({rope})"
             )));
         }
-        let q_lora = if set.tensor_info("blk.0.attn_q_a.weight").is_some() {
+        let q_lora = if set.tensor_info("blk.0.attn_q_a.weight").is_some() || dsa {
             key_u(set, &p("attention.q_lora_rank"))?
         } else {
             0
@@ -360,8 +415,17 @@ impl<'a> Deepseek2<'a> {
             },
             expert_weights_norm: weights_norm,
             gating,
-            n_expert_groups: opt_u(set, &p("expert_group_count"))?.unwrap_or(0),
-            n_group_used: opt_u(set, &p("expert_group_used_count"))?.unwrap_or(0),
+            // llama.cpp's deepseek32 loader does not read the group keys: no group-limited routing there
+            n_expert_groups: if dsa {
+                0
+            } else {
+                opt_u(set, &p("expert_group_count"))?.unwrap_or(0)
+            },
+            n_group_used: if dsa {
+                0
+            } else {
+                opt_u(set, &p("expert_group_used_count"))?.unwrap_or(0)
+            },
             rope_base,
             eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
             yarn_log_mul: if set.get(&p("rope.scaling.yarn_log_multiplier")).is_some() {
@@ -370,6 +434,15 @@ impl<'a> Deepseek2<'a> {
                 0.0
             },
             n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
+            indexer: if dsa {
+                Some(IndexerHparams {
+                    n_head: key_u(set, &p("attention.indexer.head_count"))?,
+                    head_dim: key_u(set, &p("attention.indexer.key_length"))?,
+                    top_k: key_u(set, &p("attention.indexer.top_k"))?,
+                })
+            } else {
+                None
+            },
         };
         hp.validate()?;
         if hp.n_dense_lead < hp.n_layer && hp.n_expert_shared == 0 {
@@ -450,7 +523,23 @@ impl<'a> Deepseek2<'a> {
                     sh_down: matrix(set, &t("ffn_down_shexp.weight"), shared, e)?,
                 }
             };
+            let indexer = match &hp.indexer {
+                Some(ix) => Some(Indexer {
+                    attn_q_b: matrix(
+                        set,
+                        &t("indexer.attn_q_b.weight"),
+                        hp.q_lora,
+                        ix.n_head * ix.head_dim,
+                    )?,
+                    attn_k: matrix(set, &t("indexer.attn_k.weight"), e, ix.head_dim)?,
+                    proj: matrix(set, &t("indexer.proj.weight"), e, ix.n_head)?,
+                    k_norm: f32_tensor(set, &t("indexer.k_norm.weight"), ix.head_dim)?,
+                    k_norm_b: f32_tensor(set, &t("indexer.k_norm.bias"), ix.head_dim)?,
+                }),
+                None => None,
+            };
             layers.push(Layer {
+                indexer,
                 attn_norm: f32_tensor(set, &t("attn_norm.weight"), e)?,
                 q_lora,
                 wq,
@@ -557,10 +646,12 @@ impl<'a> Deepseek2<'a> {
         let mut cur = vec![0f32; hp.n_embd];
         rms_norm_weighted(hidden, &layer.attn_norm, hp.eps, &mut cur);
         let mut q = vec![0f32; nh * kd];
+        // the normed latent query, kept for the indexer (empty in the lite variant, which has no indexer)
+        let mut an = Vec::new();
         if let Some((wq_a, norm, wq_b)) = &layer.q_lora {
             let mut a = vec![0f32; hp.q_lora];
             wq_a.matvec(&cur, &mut a);
-            let mut an = vec![0f32; hp.q_lora];
+            an = vec![0f32; hp.q_lora];
             rms_norm_weighted(&a, norm, hp.eps, &mut an);
             wq_b.matvec(&an, &mut q);
         } else if let Some(wq) = &layer.wq {
@@ -572,6 +663,25 @@ impl<'a> Deepseek2<'a> {
         rope_text_interleaved_scaling(k_pe, rp, rp, pos, &self.rope_scaling);
         let mut c = vec![0f32; kl];
         rms_norm_weighted(c_raw, &layer.kv_a_norm, hp.eps, &mut c);
+        // the lightning indexer (V3.2): rotated query heads, the normed rotated key, the head weights
+        let ix = hp.indexer;
+        let idx_dim = ix.map_or(0, |i| i.head_dim);
+        let mut idx_k = Vec::new();
+        let mut idx_q = Vec::new();
+        let mut idx_wts = Vec::new();
+        if let (Some(ixh), Some(ixl)) = (ix, &layer.indexer) {
+            idx_q = vec![0f32; ixh.n_head * ixh.head_dim];
+            ixl.attn_q_b.matvec(&an, &mut idx_q);
+            rope_text_scaling(&mut idx_q, ixh.head_dim, rp, pos, &self.rope_scaling);
+            let mut k_raw = vec![0f32; ixh.head_dim];
+            ixl.attn_k.matvec(&cur, &mut k_raw);
+            idx_k = layer_norm(&k_raw, &ixl.k_norm, &ixl.k_norm_b, INDEXER_NORM_EPS);
+            rope_text_scaling(&mut idx_k, ixh.head_dim, rp, pos, &self.rope_scaling);
+            idx_wts = vec![0f32; ixh.n_head];
+            ixl.proj.matvec(&cur, &mut idx_wts);
+            let scale = 1.0 / ((ixh.head_dim * ixh.n_head) as f32).sqrt();
+            idx_wts.iter_mut().for_each(|v| *v *= scale);
+        }
         // the query per head: absorb the nope part into the latent space, rotate the rope part
         let mut qa = vec![0f32; nh * (kl + rp)];
         for h in 0..nh {
@@ -581,32 +691,56 @@ impl<'a> Deepseek2<'a> {
             layer.wk_b.get(h).matvec_seq(&qh[..nope], &mut out[..kl]);
             out[kl..].copy_from_slice(&qh[nope..]);
         }
-        // the cache row of keys is [latent, rotated k_pe]; values are the latent
+        // the cache row of keys is [latent, rotated k_pe, indexer key]; values are the latent
+        let w = kl + rp + idx_dim;
         let mut krow = c.clone();
         krow.extend_from_slice(k_pe);
-        cache.k.push(&krow, kl + rp);
-        let n = cache.k.len() / (kl + rp);
+        krow.extend_from_slice(&idx_k);
+        cache.k.push(&krow, w);
+        let n = cache.k.len() / w;
         let scale = self.kq_scale();
         // dequantise the cells once, shared by every head (there is one kv head)
-        let mut kbuf = vec![0f32; n * (kl + rp)];
-        cache.k.read(0, &mut kbuf, kl + rp);
+        let mut kbuf = vec![0f32; n * w];
+        cache.k.read(0, &mut kbuf, w);
+        // the positions the attention reads: all of them, or the indexer's best `top_k` (in position order)
+        let sel: Vec<usize> = match ix {
+            Some(ixh) if n > ixh.top_k => {
+                let scores: Vec<f32> = (0..n)
+                    .map(|j| {
+                        let kj = &kbuf[j * w + kl + rp..(j + 1) * w];
+                        let mut sum = 0f32;
+                        for (h, &wt) in idx_wts.iter().enumerate() {
+                            let d = dot(&idx_q[h * ixh.head_dim..(h + 1) * ixh.head_dim], kj);
+                            sum += d.max(0.0) * wt;
+                        }
+                        sum
+                    })
+                    .collect();
+                let mut best = partial_sort_top_k(&scores, ixh.top_k);
+                best.sort_unstable();
+                best
+            }
+            _ => (0..n).collect(),
+        };
+        let m = sel.len();
         // the values are the latent half of the key rows, transposed once so each dimension is one contiguous run
-        let mut vt = vec![0f32; n * kl];
-        for p in 0..n {
+        let mut vt = vec![0f32; m * kl];
+        for (i, &p) in sel.iter().enumerate() {
             for d in 0..kl {
-                vt[d * n + p] = kbuf[p * (kl + rp) + d];
+                vt[d * m + i] = kbuf[p * w + d];
             }
         }
         let mut att = vec![0f32; nh * vd];
         for h in 0..nh {
             let qh = &qa[h * (kl + rp)..(h + 1) * (kl + rp)];
-            let mut scores: Vec<f32> = (0..n)
-                .map(|p| dot(qh, &kbuf[p * (kl + rp)..(p + 1) * (kl + rp)]) * scale)
+            let mut scores: Vec<f32> = sel
+                .iter()
+                .map(|&p| dot(qh, &kbuf[p * w..p * w + kl + rp]) * scale)
                 .collect();
             softmax(&mut scores);
             // the weighted latent, then the per-head value expansion
             let lat: Vec<f32> = (0..kl)
-                .map(|d| dot(&vt[d * n..(d + 1) * n], &scores))
+                .map(|d| dot(&vt[d * m..(d + 1) * m], &scores))
                 .collect();
             layer
                 .wv_b
@@ -856,6 +990,102 @@ impl<'a> Deepseek2<'a> {
         st.pos += tokens.len() as u32;
         Ok(logits)
     }
+}
+
+/// The set of indices ggml's `top_k` keeps (`ggml_compute_forward_top_k_f32`): `std::partial_sort` of the indices with the
+/// comparator `data[a] > data[b]`, as libstdc++ implements it (a heap selection, then a heap sort). Ties are resolved by that
+/// algorithm, not by index, so the selection among equal scores (a ReLU gives many exact zeros) only matches llama.cpp when
+/// the same algorithm runs. The order of the result is not meaningful.
+fn partial_sort_top_k(data: &[f32], k: usize) -> Vec<usize> {
+    let gt = |a: usize, b: usize| data[a] > data[b];
+    let mut v: Vec<usize> = (0..data.len()).collect();
+    let k = k.min(v.len());
+    // __push_heap
+    fn push_heap(
+        v: &mut [usize],
+        mut hole: usize,
+        top: usize,
+        value: usize,
+        gt: &impl Fn(usize, usize) -> bool,
+    ) {
+        while hole > top {
+            let parent = (hole - 1) / 2;
+            if !gt(v[parent], value) {
+                break;
+            }
+            v[hole] = v[parent];
+            hole = parent;
+        }
+        v[hole] = value;
+    }
+    // __adjust_heap over v[..len]
+    fn adjust_heap(
+        v: &mut [usize],
+        mut hole: usize,
+        len: usize,
+        value: usize,
+        gt: &impl Fn(usize, usize) -> bool,
+    ) {
+        let top = hole;
+        let mut child = hole;
+        while child < len.saturating_sub(1) / 2 {
+            child = 2 * (child + 1);
+            if gt(v[child], v[child - 1]) {
+                child -= 1;
+            }
+            v[hole] = v[child];
+            hole = child;
+        }
+        if len.is_multiple_of(2) && child == (len - 2) / 2 {
+            child = 2 * (child + 1);
+            v[hole] = v[child - 1];
+            hole = child - 1;
+        }
+        push_heap(v, hole, top, value, gt);
+    }
+    if k >= 2 {
+        // __make_heap(first, middle)
+        let mut parent = (k - 2) / 2;
+        loop {
+            let value = v[parent];
+            adjust_heap(&mut v, parent, k, value, &gt);
+            if parent == 0 {
+                break;
+            }
+            parent -= 1;
+        }
+    }
+    if k >= 1 {
+        // __heap_select: every later element that beats the heap's top replaces it
+        for i in k..v.len() {
+            if gt(v[i], v[0]) {
+                let value = v[i];
+                v[i] = v[0];
+                adjust_heap(&mut v, 0, k, value, &gt);
+            }
+        }
+    }
+    v.truncate(k);
+    v
+}
+
+/// LayerNorm with weight and bias, as ggml's `NORM` computes it: the mean and the variance in double precision.
+fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
+    let n = x.len() as f64;
+    let mean = x.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+    let var = x
+        .iter()
+        .map(|&v| {
+            let d = f64::from(v) - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    let scale = 1.0 / (var + f64::from(eps)).sqrt() as f32;
+    x.iter()
+        .enumerate()
+        .map(|(i, &v)| ((v - mean as f32) * scale) * w[i] + b[i])
+        .collect()
 }
 
 /// `down(silu(gate x) * up x)` with the matrices' own parallel matvecs.

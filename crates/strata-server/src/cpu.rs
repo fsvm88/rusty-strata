@@ -410,7 +410,9 @@ impl Loaded {
             Arch::Qwen2Moe => AnyModel::Qwen2(Box::new(Qwen2Moe::load(static_set)?)),
             Arch::Mixtral => AnyModel::Mixtral(Box::new(Mixtral::load(static_set)?)),
             Arch::GptOss => AnyModel::GptOss(Box::new(GptOss::load(static_set)?)),
-            Arch::Deepseek2 => AnyModel::Deepseek2(Box::new(Deepseek2::load(static_set)?)),
+            Arch::Deepseek2 | Arch::Deepseek32 => {
+                AnyModel::Deepseek2(Box::new(Deepseek2::load(static_set)?))
+            }
         };
         // the rope config resolves here, before any token exists: flags/config over the model file's keys over the
         // defaults (spec S20). The KV cache stores keys after rotation, so this can only happen before the first feed.

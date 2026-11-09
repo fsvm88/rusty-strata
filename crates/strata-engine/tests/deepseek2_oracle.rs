@@ -18,17 +18,19 @@ struct Case {
     v3: bool,
     lite: bool,
     yarn: bool,
+    dsa: bool,
 }
 
 /// V2 routing (softmax, scaled), V3 routing (sigmoid, biased, grouped, normalised), the lite variant (27 layers, plain query)
 /// and V3 with YaRN scaling and a log multiplier (the real models' attention-factor arithmetic).
-const CASES: [Case; 4] = [
+const CASES: [Case; 6] = [
     Case {
         name: "v2",
         seed: 3,
         v3: false,
         lite: false,
         yarn: false,
+        dsa: false,
     },
     Case {
         name: "v3",
@@ -36,6 +38,7 @@ const CASES: [Case; 4] = [
         v3: true,
         lite: false,
         yarn: false,
+        dsa: false,
     },
     Case {
         name: "lite",
@@ -43,6 +46,7 @@ const CASES: [Case; 4] = [
         v3: false,
         lite: true,
         yarn: false,
+        dsa: false,
     },
     Case {
         name: "yarn",
@@ -50,6 +54,23 @@ const CASES: [Case; 4] = [
         v3: true,
         lite: false,
         yarn: true,
+        dsa: false,
+    },
+    Case {
+        name: "dsa",
+        seed: 21,
+        v3: false,
+        lite: false,
+        yarn: false,
+        dsa: true,
+    },
+    Case {
+        name: "dsa_yarn",
+        seed: 23,
+        v3: false,
+        lite: false,
+        yarn: true,
+        dsa: true,
     },
 ];
 
@@ -94,6 +115,7 @@ fn oracle_gguf_bytes(c: Case) -> Vec<u8> {
         &common::Deepseek2Opts {
             v3: c.v3,
             lite: c.lite,
+            dsa: c.dsa,
             meta,
             ..common::Deepseek2Opts::default()
         },
@@ -250,4 +272,17 @@ fn the_lite_variant_matches_the_llama_cpp_oracle() {
 #[test]
 fn yarn_with_the_log_multiplier_matches_the_llama_cpp_oracle() {
     check(CASES[3]);
+}
+
+// covers S17g-R010
+#[test]
+fn v32_sparse_attention_logits_match_the_llama_cpp_oracle() {
+    check(CASES[4]);
+}
+
+// covers S17g-R005
+// covers S17g-R010
+#[test]
+fn v32_with_yarn_matches_the_llama_cpp_oracle() {
+    check(CASES[5]);
 }

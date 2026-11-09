@@ -5,7 +5,7 @@ Parent: [S17](S17-multi-architecture.md) (R004, "M4"). Siblings: [S17e](S17e-gpt
 [ADR 0024](../decisions/0024-new-architectures-cpu-first-synthetic-oracle.md). Reference (read-only, MIT, the llama.cpp fork vendored by
 upstream Strata): `src/models/deepseek2.cpp` (`llama_model_deepseek2`, the `is_mla` branch of `graph`), `src/llama-graph.cpp`
 (`build_moe_ffn`), `src/llama-context.cpp` (the YaRN `attn_factor` set-up), `src/llama-model.cpp` (`llama_model_rope_type`: NORM).
-DeepSeek V3 uses this same architecture name; V3.2 (`deepseek32`) and V4 (`deepseek4`) are different architectures, not built.
+DeepSeek V3 uses this same architecture name; V3.2 (`deepseek32`) is [S17g](S17g-deepseek32.md), built in this module; V4 (`deepseek4`) is a different architecture, not built.
 
 ## Purpose and what differs from the other MoEs
 - **Multi-head latent attention, absorbed form** (the layout of current GGUF converters: `attn_k_b` and `attn_v_b` present, `key_length_mla`
@@ -75,6 +75,7 @@ DeepSeek V3 uses this same architecture name; V3.2 (`deepseek32`) and V4 (`deeps
 - **U5 `deepseek2-ocr`, GLM-4.7 Lite (a sigmoid default chosen by layer count and vocabulary in llama.cpp), Kimi and Mistral-large attention
   temperature scaling** (`attention.temperature_scale`) are not implemented. A file relying on them is refused only where a key or tensor says so;
   the GLM default (sigmoid when `expert_gating_func` is absent) is *not* applied here, so such a file would run with softmax: write the key.
-- **U6 The DeepSeek tokenizer** (`pre` values `deepseek-llm`, `deepseek-coder`, `deepseek-v3`, ...) is not built: the registry refuses them by
-  name (S02-R016), so the CPU engine cannot serve a real DeepSeek file end to end yet.
+- **U6 The DeepSeek tokenizer** (`pre` values `deepseek-llm`, `deepseek-coder`, `deepseek-v3`) is built (S02-R048): splits equal
+  llama.cpp's, ids equal on its llm and coder vocabularies; `deepseek-v3` has no vocabulary to check ids against, and no DeepSeek chat template
+  has been run against a real file.
 - **U7 No device path** (wgpu, HIP): refused by architecture.
