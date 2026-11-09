@@ -867,6 +867,11 @@ impl Tail<'_> {
         for l in &mut self.state.layers {
             match l {
                 LayerState::Attn(k) => k.truncate(values, n),
+                LayerState::Dsv4(_) => {
+                    return Err(EngineError::Gpu(GpuError::Unsupported(
+                        "a deepseek4 layer has no device path".into(),
+                    )));
+                }
                 LayerState::Linear(_) => {
                     return Err(EngineError::Gpu(GpuError::Unsupported(
                         "a linear layer has recurrent state that cannot be rolled back (S19-R101)"
@@ -1466,7 +1471,7 @@ impl<'a> HybridEngine<'a> {
     pub fn cpu_tail_kv_values(&self, layer: usize) -> Option<usize> {
         match self.tail.as_ref()?.state.layers.get(layer)? {
             LayerState::Attn(k) => Some(k.k.len()),
-            LayerState::Linear(_) => None,
+            LayerState::Linear(_) | LayerState::Dsv4(_) => None,
         }
     }
 

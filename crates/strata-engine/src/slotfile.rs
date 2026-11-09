@@ -131,6 +131,8 @@ fn layers_to(w: &mut W, layers: &[LayerState]) {
                 w.f32s(&k.index.raw);
                 w.f32s(&k.index.pooled);
             }
+            // the server refuses to save a deepseek4 session before it gets here (S17h-U3)
+            LayerState::Dsv4(_) => unreachable!("deepseek4 sessions have no slot-file layout"),
         }
     }
 }

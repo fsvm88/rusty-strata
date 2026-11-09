@@ -1413,3 +1413,207 @@ pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
     }
     write_gguf(&meta, &ts, 32)
 }
+
+/// Options of [`tiny_deepseek4_opts`].
+#[derive(Clone, Default)]
+pub struct Deepseek4Opts {
+    /// Metadata to add or replace: `tokenizer.*` keys as they are, other keys get the `deepseek4.` prefix.
+    pub meta: Vec<(String, Value)>,
+    /// Metadata keys (full names) to leave out of the file.
+    pub drop_meta: Vec<String>,
+    /// Tensors (full names) to leave out.
+    pub omit: Vec<String>,
+    /// Extra F32 tensors (full name, dims) to write.
+    pub extra: Vec<(String, Vec<u64>)>,
+    /// Write expert id 9 (of 8) into token 3's entry of layer 0's hash table.
+    pub bad_hash: bool,
+}
+
+/// Compression ratio of each layer of [`tiny_deepseek4_opts`].
+pub const DS4_RATIOS: [u32; 6] = [0, 4, 128, 4, 128, 0];
+
+/// A tiny random DeepSeek V4 model (spec S17h): width 64 over 4 hyper-connection streams, 4 heads of 64 (16 rotated), a query latent
+/// of 32, output groups 2 x 16, a window of 16 raw keys, six layers with compression ratios [`DS4_RATIOS`], an indexer of 2 heads x 64
+/// keeping 8 blocks, the first two layers hash-routed, 8 experts (2 used, width 32) with one shared expert, SwiGLU clamps on some
+/// layers; vocabulary [`N_VOCAB`], all weights F32 (the hash table I32).
+pub fn tiny_deepseek4_opts(seed: u64, o: &Deepseek4Opts) -> Vec<u8> {
+    let mut r = Rng(seed | 1);
+    let kv = |k: &str, v: Value| (k.to_owned(), v);
+    let p = |s: &str| format!("deepseek4.{s}");
+    let n_layer = DS4_RATIOS.len() as u32;
+    let mut meta = vec![
+        kv("general.architecture", Value::Str("deepseek4".into())),
+        kv(&p("block_count"), Value::U32(n_layer)),
+        kv(&p("context_length"), Value::U32(1024)),
+        kv(&p("embedding_length"), Value::U32(64)),
+        kv(&p("feed_forward_length"), Value::U32(48)),
+        kv(&p("expert_feed_forward_length"), Value::U32(32)),
+        kv(&p("attention.head_count"), Value::U32(4)),
+        kv(&p("attention.head_count_kv"), Value::U32(1)),
+        kv(&p("attention.key_length"), Value::U32(64)),
+        kv(&p("attention.value_length"), Value::U32(64)),
+        kv(&p("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
+        kv(&p("attention.q_lora_rank"), Value::U32(32)),
+        kv(&p("attention.output_group_count"), Value::U32(2)),
+        kv(&p("attention.output_lora_rank"), Value::U32(16)),
+        kv(&p("attention.sliding_window"), Value::U32(16)),
+        kv(&p("attention.indexer.head_count"), Value::U32(2)),
+        kv(&p("attention.indexer.key_length"), Value::U32(64)),
+        kv(&p("attention.indexer.top_k"), Value::U32(8)),
+        kv(
+            &p("attention.compress_ratios"),
+            Value::Array(DS4_RATIOS.iter().map(|&r| Value::U32(r)).collect()),
+        ),
+        kv(&p("attention.compress_rope_freq_base"), Value::F32(50000.0)),
+        kv(&p("expert_count"), Value::U32(8)),
+        kv(&p("expert_used_count"), Value::U32(2)),
+        kv(&p("expert_shared_count"), Value::U32(1)),
+        kv(&p("expert_weights_scale"), Value::F32(1.5)),
+        kv(&p("expert_weights_norm"), Value::Bool(true)),
+        kv(&p("expert_gating_func"), Value::U32(4)),
+        kv(
+            &p("swiglu_clamp_exp"),
+            Value::Array(
+                [2.0f32, 0.0, 1.5, 0.0, 3.0, 0.0]
+                    .iter()
+                    .map(|&x| Value::F32(x))
+                    .collect(),
+            ),
+        ),
+        kv(&p("hash_layer_count"), Value::U32(2)),
+        kv(&p("hyper_connection.count"), Value::U32(4)),
+        kv(&p("hyper_connection.sinkhorn_iterations"), Value::U32(3)),
+        kv(&p("hyper_connection.epsilon"), Value::F32(1e-6)),
+        kv(&p("rope.freq_base"), Value::F32(10000.0)),
+        kv(&p("rope.dimension_count"), Value::U32(16)),
+    ];
+    for (k, v) in &o.meta {
+        let key = if k.starts_with("tokenizer.") {
+            k.clone()
+        } else {
+            p(k)
+        };
+        meta.retain(|(have, _)| have != &key);
+        meta.push((key, v.clone()));
+    }
+    meta.retain(|(k, _)| !o.drop_meta.contains(k));
+    meta.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // (name, dims innermost first, scale, offset)
+    let mut specs: Vec<(String, Vec<u64>, f32, f32)> = Vec::new();
+    let mut push = |name: &str, dims: &[u64], scale: f32, offset: f32| {
+        specs.push((name.to_owned(), dims.to_vec(), scale, offset));
+    };
+    let (e, v, d, ql, hc) = (64u64, N_VOCAB as u64, 64u64, 32u64, 4u64);
+    push("token_embd.weight", &[e, v], 0.5, 0.0);
+    push("output_norm.weight", &[e], 0.1, 1.0);
+    push("output.weight", &[e, v], 0.3, 0.0);
+    push("output_hc_fn.weight", &[hc * e, hc], 0.15, 0.0);
+    push("output_hc_base.weight", &[hc], 0.5, 0.0);
+    push("output_hc_scale.weight", &[1], 0.1, 1.0);
+    for (il, &ratio) in DS4_RATIOS.iter().enumerate() {
+        let t = |s: &str| format!("blk.{il}.{s}");
+        push(&t("attn_norm.weight"), &[e], 0.1, 1.0);
+        push(&t("attn_sinks.weight"), &[4], 0.8, 0.0);
+        push(&t("attn_q_a.weight"), &[e, ql], 0.25, 0.0);
+        push(&t("attn_q_a_norm.weight"), &[ql], 0.1, 1.0);
+        push(&t("attn_q_b.weight"), &[ql, 4 * d], 0.25, 0.0);
+        push(&t("attn_kv.weight"), &[e, d], 0.25, 0.0);
+        push(&t("attn_kv_a_norm.weight"), &[d], 0.1, 1.0);
+        push(&t("attn_output_a.weight"), &[2 * d, 2 * 16], 0.2, 0.0);
+        push(&t("attn_output_b.weight"), &[2 * 16, e], 0.25, 0.0);
+        for which in ["attn", "ffn"] {
+            push(
+                &t(&format!("hc_{which}_fn.weight")),
+                &[hc * e, (2 + hc) * hc],
+                0.15,
+                0.0,
+            );
+            push(
+                &t(&format!("hc_{which}_base.weight")),
+                &[(2 + hc) * hc],
+                0.5,
+                0.0,
+            );
+            push(&t(&format!("hc_{which}_scale.weight")), &[3], 0.2, 1.0);
+        }
+        if ratio != 0 {
+            let coff = if ratio == 4 { 2 } else { 1 };
+            push(&t("attn_compressor_kv.weight"), &[e, coff * d], 0.25, 0.0);
+            push(&t("attn_compressor_gate.weight"), &[e, coff * d], 0.25, 0.0);
+            push(
+                &t("attn_compressor_ape.weight"),
+                &[coff * d, u64::from(ratio)],
+                0.3,
+                0.0,
+            );
+            push(&t("attn_compressor_norm.weight"), &[d], 0.1, 1.0);
+        }
+        if ratio == 4 {
+            push(&t("indexer.proj.weight"), &[e, 2], 0.25, 0.15);
+            push(&t("indexer.attn_q_b.weight"), &[ql, 2 * 64], 0.25, 0.0);
+            push(&t("indexer_compressor_kv.weight"), &[e, 2 * 64], 0.25, 0.0);
+            push(
+                &t("indexer_compressor_gate.weight"),
+                &[e, 2 * 64],
+                0.25,
+                0.0,
+            );
+            push(&t("indexer_compressor_ape.weight"), &[2 * 64, 4], 0.3, 0.0);
+            push(&t("indexer_compressor_norm.weight"), &[64], 0.1, 1.0);
+        }
+        push(&t("ffn_gate_inp.weight"), &[e, 8], 0.6, 0.0);
+        if il >= 2 {
+            push(&t("exp_probs_b.bias"), &[8], 0.3, 0.0);
+        }
+        push(&t("ffn_norm.weight"), &[e], 0.1, 1.0);
+        push(&t("ffn_gate_exps.weight"), &[e, 32, 8], 0.25, 0.0);
+        push(&t("ffn_up_exps.weight"), &[e, 32, 8], 0.25, 0.0);
+        push(&t("ffn_down_exps.weight"), &[32, e, 8], 0.25, 0.0);
+        push(&t("ffn_gate_shexp.weight"), &[e, 32], 0.25, 0.0);
+        push(&t("ffn_up_shexp.weight"), &[e, 32], 0.25, 0.0);
+        push(&t("ffn_down_shexp.weight"), &[32, e], 0.25, 0.0);
+    }
+    for (name, dims) in &o.extra {
+        specs.push((name.clone(), dims.clone(), 0.2, 0.0));
+    }
+    let mut ts: Vec<TensorSpec> = Vec::new();
+    for (name, dims, scale, offset) in specs {
+        if o.omit.contains(&name) {
+            continue;
+        }
+        let n: usize = dims.iter().product::<u64>() as usize;
+        ts.push(TensorSpec {
+            name,
+            dims,
+            ty: GgmlType::F32,
+            data: f32_bytes(&mut r, n, scale, offset),
+        });
+    }
+    // the hash-routed layers' token -> experts tables: two distinct experts per token
+    for il in 0..2 {
+        let name = format!("blk.{il}.ffn_gate_tid2eid.weight");
+        if o.omit.contains(&name) {
+            continue;
+        }
+        let mut data = Vec::with_capacity(N_VOCAB * 2 * 4);
+        for _ in 0..N_VOCAB {
+            let a = ((r.next() + 1.0) * 3.99) as i32;
+            let b = (a + 1 + ((r.next() + 1.0) * 3.49) as i32) % 8;
+            let a = if o.bad_hash && il == 0 && data.len() == 3 * 8 {
+                9
+            } else {
+                a
+            };
+            data.extend(a.to_le_bytes());
+            data.extend(b.to_le_bytes());
+        }
+        ts.push(TensorSpec {
+            name,
+            dims: vec![2, N_VOCAB as u64],
+            ty: GgmlType::I32,
+            data,
+        });
+    }
+    write_gguf(&meta, &ts, 32)
+}

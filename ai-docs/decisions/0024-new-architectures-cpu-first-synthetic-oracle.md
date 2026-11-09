@@ -24,3 +24,12 @@ lists what no real file has shown. Speed is unmeasured: the first gpt-oss module
 
 **Invalidated if** a model file arrives that disagrees with llama.cpp on the real shapes (then the file wins), or if a device path is
 wanted for one of these architectures (then a new ADR scopes the kernels).
+
+**Addendum (evening): what followed.** The order above was followed for gpt-oss (S17e), DeepSeek V2/V3 (S17f), V3.2 (S17g) and
+V4 (S17h), each with a committed llama.cpp oracle and mutation checks; the V4 oracle needed a long-sequence harness (`oracle_rows.c`, 300 tokens)
+because its compressed blocks close only after 4 or 128 positions. Two things the oracle taught that the specs record: the indexer's top-k
+ties follow libstdc++'s `std::partial_sort` (a ReLU makes exact-zero ties common; "lowest index first" fails the oracle), and llama.cpp's
+Hadamard rotations around the sparse attention are mathematically inert, so they are not applied. The tokenizer and template step was done
+for the `gpt-4o` and `deepseek-llm|coder|v3` pre-tokenizers (checked against libllama's own splitter over every code point) and for the
+gpt-oss and DeepSeek chat templates (against the Python reference). Still true: no real file of any of these architectures has been run here;
+speed is unmeasured (no batched prefill; heads run as rayon tasks); device paths and session files refuse by name.

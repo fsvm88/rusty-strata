@@ -1200,7 +1200,8 @@ impl HipQwen35<'_> {
             .iter()
             .map(|l| match l {
                 strata_engine::model::LayerState::Attn(c) => c.bytes() as u64,
-                strata_engine::model::LayerState::Linear(_) => 0,
+                strata_engine::model::LayerState::Linear(_)
+                | strata_engine::model::LayerState::Dsv4(_) => 0,
             })
             .sum();
         strata_engine::attention::KvUsage {

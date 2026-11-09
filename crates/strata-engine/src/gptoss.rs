@@ -416,16 +416,21 @@ impl<'a> GptOss<'a> {
                     vt[d * n + p] = x;
                 }
             }
-            for h in kvh * group..(kvh + 1) * group {
-                let qh = &q[h * hd..(h + 1) * hd];
-                let mut scores: Vec<f32> = (0..n)
-                    .map(|p| dot(qh, &kbuf[p * hd..(p + 1) * hd]) * scale)
-                    .collect();
-                softmax_with_sink(&mut scores, layer.sinks[h]);
-                for (d, o) in att[h * hd..(h + 1) * hd].iter_mut().enumerate() {
-                    *o = dot(&vt[d * n..(d + 1) * n], &scores);
-                }
-            }
+            // the heads of a group are independent: one rayon task each (the result does not depend on the schedule)
+            att[kvh * group * hd..(kvh + 1) * group * hd]
+                .par_chunks_mut(hd)
+                .enumerate()
+                .for_each(|(i, out)| {
+                    let h = kvh * group + i;
+                    let qh = &q[h * hd..(h + 1) * hd];
+                    let mut scores: Vec<f32> = (0..n)
+                        .map(|p| dot(qh, &kbuf[p * hd..(p + 1) * hd]) * scale)
+                        .collect();
+                    softmax_with_sink(&mut scores, layer.sinks[h]);
+                    for (d, o) in out.iter_mut().enumerate() {
+                        *o = dot(&vt[d * n..(d + 1) * n], &scores);
+                    }
+                });
         }
         let mut out = vec![0f32; hp.n_embd];
         layer.o.matvec(&att, &mut out);

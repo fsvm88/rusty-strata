@@ -5,7 +5,7 @@ Parent: [S17](S17-multi-architecture.md) (R004, "M4"). Siblings: [S17e](S17e-gpt
 [ADR 0024](../decisions/0024-new-architectures-cpu-first-synthetic-oracle.md). Reference (read-only, MIT, the llama.cpp fork vendored by
 upstream Strata): `src/models/deepseek2.cpp` (`llama_model_deepseek2`, the `is_mla` branch of `graph`), `src/llama-graph.cpp`
 (`build_moe_ffn`), `src/llama-context.cpp` (the YaRN `attn_factor` set-up), `src/llama-model.cpp` (`llama_model_rope_type`: NORM).
-DeepSeek V3 uses this same architecture name; V3.2 (`deepseek32`) is [S17g](S17g-deepseek32.md), built in this module; V4 (`deepseek4`) is a different architecture, not built.
+DeepSeek V3 uses this same architecture name; V3.2 (`deepseek32`) is [S17g](S17g-deepseek32.md), built in this module; V4 (`deepseek4`) is [S17h](S17h-deepseek4.md), its own module.
 
 ## Purpose and what differs from the other MoEs
 - **Multi-head latent attention, absorbed form** (the layout of current GGUF converters: `attn_k_b` and `attn_v_b` present, `key_length_mla`
@@ -67,7 +67,7 @@ DeepSeek V3 uses this same architecture name; V3.2 (`deepseek32`) is [S17g](S17g
 - **U1 No real file.** Every number above is a synthetic model (width 64, 4 heads, latent 24). Real V2-Lite (27 layers, 64 routed experts, 2 shared,
   softmax, no groups), V3 (61 layers, 256 experts, 1 shared, sigmoid, 8 groups with 4 kept, 128 heads, latent 512) and their quantisation mixes
   (the converter quantises `attn_k_b` and `attn_v_b` specially) have not been run. No such file is on this machine.
-- **U2 No batched prefill and no head parallelism.** A chunk runs token by token and the 128 heads of V3 run one after another per cell; speed
+- **U2 No batched prefill.** A chunk runs token by token; the heads of a token run as rayon tasks (results independent of the schedule, also in gpt-oss and `deepseek4`); speed
   is unmeasured and will be poor.
 - **U3 No session files.** The slot format stores keys and values of one width and rebuilds them with a single `head_dim`; the MLA cache has one
   row of `kv_lora + rope` per cell and no value side. Save and restore are refused (a typed refusal, not a wrong file).

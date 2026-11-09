@@ -58,7 +58,7 @@ pub fn cpu_attn_split(layers: &[LayerState], k: usize) -> (u64, u64) {
         .iter()
         .map(|l| match l {
             LayerState::Attn(c) => c.bytes() as u64,
-            LayerState::Linear(_) => 0,
+            LayerState::Linear(_) | LayerState::Dsv4(_) => 0,
         })
         .collect();
     (per[..k].iter().sum(), per[k..].iter().sum())

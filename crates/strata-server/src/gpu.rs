@@ -735,7 +735,7 @@ impl GpuBackedEngine {
                 ))
             }
             // `choose` refuses gpt-oss before this point (S17e-R011); this arm keeps the match exhaustive
-            Arch::GptOss | Arch::Deepseek2 | Arch::Deepseek32 => {
+            Arch::GptOss | Arch::Deepseek2 | Arch::Deepseek32 | Arch::Deepseek4 => {
                 return Err(Refusal::Architecture(format!(
                     "{} has no device path yet",
                     self.arch.name()

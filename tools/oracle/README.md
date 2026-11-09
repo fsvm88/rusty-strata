@@ -375,3 +375,31 @@ done
 Measured worst absolute logit differences: v2 4.1e-6, v3 4.7e-6, lite 2.6e-5, yarn 3.8e-6, dsa 4.5e-6, dsa_yarn 2.9e-6. Mutants (run and reverted): no group
 masking 675 mismatches, no selection bias 870, weights from the biased scores 865, no log multiplier in the score scale 771 (yarn case),
 NEOX `k_pe` 768, no shared expert 872, wrong head's `wk_b` 774; deepseek32: no sparsity 582, top_k+1 582, lowest-index ties 291, no ReLU 580, no indexer-key rope 483, no LayerNorm bias 194 (the indexer weight scale is not detectable: it cannot change a ranking).
+
+## 12. deepseek4 fixtures (S17h-R010)
+
+Long-sequence harness: `tools/oracle/oracle_rows.c` (build below) is `oracle_qwen3moe.c` with the tokens read from a file, a context of
+`n_tokens + 16`, one batch of all tokens and the logits printed only at the positions listed in a second file (a compressed block needs 4 or 128
+positions to close, so the cases decode 300 tokens). Same libllama build as section 10. The two GGUFs, `tokens.txt` and `positions.txt` come from the
+`deepseek4_oracle` writer test (`common::tiny_deepseek4_opts`; `base` = plain, `yarn` = YaRN factor 4 over an original context of 64):
+
+```sh
+gcc -O2 -Wall -Wextra -I"$SCRATCH/oracle/src/include" -I"$SCRATCH/oracle/src/ggml/include" tools/oracle/oracle_rows.c \
+  -o "$SCRATCH/oracle_rows" -L"$SCRATCH/oracle/build/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$SCRATCH/oracle/build/bin"
+mkdir -p "$SCRATCH/oracle/ds4"
+STRATA_ORACLE_GGUF_DIR="$SCRATCH/oracle/ds4" \
+  cargo test -q -p strata-engine --test deepseek4_oracle -- --exact write_oracle_inputs --ignored
+for c in base yarn; do
+  "$SCRATCH/oracle_rows" "$SCRATCH/oracle/ds4/deepseek4_synth_$c.gguf" "$SCRATCH/oracle/ds4/tokens.txt" \
+    "$SCRATCH/oracle/ds4/positions.txt" > "$SCRATCH/oracle/ds4/$c.body"
+done
+```
+
+Each fixture `testdata/oracle/deepseek4_synth_<case>_f32.txt` is the `#` header of section 2 (plus `n_tokens` and `positions`; flags
+`n_ctx = n_tokens + 16`, one batch, logits at the listed positions) followed by the 55 rows. Measured worst absolute logit differences: base 9.8e-6,
+yarn 9.3e-6. Mutants (run and reverted, both cases fail each): no window, hash layers routed by bias, no 128-ratio blocks, no
+indexer selection, `top_k + 1`, lowest-index tie order in the indexer, no overlap of the previous window, block rope at the token position, no
+output de-rotation, one fewer Sinkhorn iteration, clamps ignored, no sinks, no `ape`, transposed `comb`, no per-head query norm, indexer query rope
+at position 0, the wrong channel half of the current window, one block too few visible, a changed `pre` epsilon, the wrong `wo_a` group, selection
+bias dropped.
+

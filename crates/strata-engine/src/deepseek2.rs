@@ -27,6 +27,8 @@
 
 use std::ops::Range;
 
+use rayon::prelude::*;
+
 use strata_gguf::{GgufSet, Value};
 
 use crate::attention::{KvCache, KvFormat};
@@ -731,7 +733,8 @@ impl<'a> Deepseek2<'a> {
             }
         }
         let mut att = vec![0f32; nh * vd];
-        for h in 0..nh {
+        // the heads are independent: one rayon task each (the result does not depend on the schedule)
+        att.par_chunks_mut(vd).enumerate().for_each(|(h, out)| {
             let qh = &qa[h * (kl + rp)..(h + 1) * (kl + rp)];
             let mut scores: Vec<f32> = sel
                 .iter()
@@ -742,11 +745,8 @@ impl<'a> Deepseek2<'a> {
             let lat: Vec<f32> = (0..kl)
                 .map(|d| dot(&vt[d * m..(d + 1) * m], &scores))
                 .collect();
-            layer
-                .wv_b
-                .get(h)
-                .matvec_seq(&lat, &mut att[h * vd..(h + 1) * vd]);
-        }
+            layer.wv_b.get(h).matvec_seq(&lat, out);
+        });
         let mut out = vec![0f32; hp.n_embd];
         layer.wo.matvec(&att, &mut out);
         out
@@ -996,7 +996,7 @@ impl<'a> Deepseek2<'a> {
 /// comparator `data[a] > data[b]`, as libstdc++ implements it (a heap selection, then a heap sort). Ties are resolved by that
 /// algorithm, not by index, so the selection among equal scores (a ReLU gives many exact zeros) only matches llama.cpp when
 /// the same algorithm runs. The order of the result is not meaningful.
-fn partial_sort_top_k(data: &[f32], k: usize) -> Vec<usize> {
+pub(crate) fn partial_sort_top_k(data: &[f32], k: usize) -> Vec<usize> {
     let gt = |a: usize, b: usize| data[a] > data[b];
     let mut v: Vec<usize> = (0..data.len()).collect();
     let k = k.min(v.len());

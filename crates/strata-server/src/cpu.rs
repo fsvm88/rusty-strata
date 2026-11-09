@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use strata_engine::arch::{Arch, ArchError};
 use strata_engine::attention::KvFormat;
 use strata_engine::deepseek2::Deepseek2;
+use strata_engine::deepseek4::Deepseek4;
 use strata_engine::gptoss::GptOss;
 use strata_engine::mixtral::Mixtral;
 use strata_engine::model::{ModelError, Qwen35Moe, SeqState};
@@ -153,6 +154,7 @@ enum AnyModel {
     Mixtral(Box<Mixtral<'static>>),
     GptOss(Box<GptOss<'static>>),
     Deepseek2(Box<Deepseek2<'static>>),
+    Deepseek4(Box<Deepseek4<'static>>),
 }
 
 #[derive(Clone)]
@@ -169,6 +171,8 @@ enum AnyState {
     GptOss(SeqState),
     /// `deepseek2` uses the attention-only state too (one latent row per position, key side only).
     Deepseek2(SeqState),
+    /// `deepseek4` uses the window-and-compressor state (`LayerState::Dsv4`).
+    Deepseek4(SeqState),
 }
 
 /// A rollback point of an [`AnyState`].
@@ -180,6 +184,7 @@ enum AnyCheckpoint {
     Mixtral(strata_engine::model::Checkpoint),
     GptOss(strata_engine::model::Checkpoint),
     Deepseek2(strata_engine::model::Checkpoint),
+    Deepseek4(strata_engine::model::Checkpoint),
 }
 
 impl AnyState {
@@ -192,6 +197,7 @@ impl AnyState {
             Self::Mixtral(s) => AnyCheckpoint::Mixtral(s.checkpoint()),
             Self::GptOss(s) => AnyCheckpoint::GptOss(s.checkpoint()),
             Self::Deepseek2(s) => AnyCheckpoint::Deepseek2(s.checkpoint()),
+            Self::Deepseek4(s) => AnyCheckpoint::Deepseek4(s.checkpoint()),
         }
     }
 
@@ -204,6 +210,7 @@ impl AnyState {
             (Self::Mixtral(s), AnyCheckpoint::Mixtral(c)) => s.restore(c),
             (Self::GptOss(s), AnyCheckpoint::GptOss(c)) => s.restore(c),
             (Self::Deepseek2(s), AnyCheckpoint::Deepseek2(c)) => s.restore(c),
+            (Self::Deepseek4(s), AnyCheckpoint::Deepseek4(c)) => s.restore(c),
             _ => unreachable!("a checkpoint belongs to the state it was taken from"),
         }
     }
@@ -217,6 +224,7 @@ impl AnyState {
             Self::Mixtral(s) => s.bytes(),
             Self::GptOss(s) => s.bytes(),
             Self::Deepseek2(s) => s.bytes(),
+            Self::Deepseek4(s) => s.bytes(),
         }
     }
 
@@ -229,7 +237,8 @@ impl AnyState {
             | Self::Qwen2(s)
             | Self::Mixtral(s)
             | Self::GptOss(s)
-            | Self::Deepseek2(s) => Some(s.kv_bytes()),
+            | Self::Deepseek2(s)
+            | Self::Deepseek4(s) => Some(s.kv_bytes()),
             Self::Qwen4(s) => Some(s.kv_bytes()),
         }
     }
@@ -246,6 +255,7 @@ impl AnyModel {
             Self::Mixtral(m) => m.rope_scaling(),
             Self::GptOss(m) => m.rope_scaling(),
             Self::Deepseek2(m) => m.rope_scaling(),
+            Self::Deepseek4(m) => m.rope_scaling(),
         }
     }
 
@@ -259,6 +269,7 @@ impl AnyModel {
             Self::Mixtral(m) => m.set_rope_scaling(scaling),
             Self::GptOss(m) => m.set_rope_scaling(scaling),
             Self::Deepseek2(m) => m.set_rope_scaling(scaling),
+            Self::Deepseek4(m) => m.set_rope_scaling(scaling),
         }
     }
 
@@ -327,6 +338,14 @@ impl AnyModel {
                 };
                 Ok((logits, None))
             }
+            (Self::Deepseek4(m), AnyState::Deepseek4(s)) => {
+                let logits = if all_rows {
+                    m.forward_batch_all(s, tokens)?
+                } else {
+                    m.forward_batch(s, tokens)?
+                };
+                Ok((logits, None))
+            }
             _ => unreachable!("state kind matches the model kind"),
         }
     }
@@ -340,6 +359,7 @@ impl AnyModel {
             Self::Mixtral(m) => AnyState::Mixtral(m.new_state_with(kv)),
             Self::GptOss(m) => AnyState::GptOss(m.new_state_with(kv)),
             Self::Deepseek2(m) => AnyState::Deepseek2(m.new_state_with(kv)),
+            Self::Deepseek4(m) => AnyState::Deepseek4(m.new_state_with(kv)),
         }
     }
 
@@ -353,6 +373,7 @@ impl AnyModel {
             (Self::Mixtral(m), AnyState::Mixtral(s)) => m.forward_batch(s, tokens),
             (Self::GptOss(m), AnyState::GptOss(s)) => m.forward_batch(s, tokens),
             (Self::Deepseek2(m), AnyState::Deepseek2(s)) => m.forward_batch(s, tokens),
+            (Self::Deepseek4(m), AnyState::Deepseek4(s)) => m.forward_batch(s, tokens),
             _ => unreachable!("state kind matches the model kind"),
         }
     }
@@ -367,6 +388,7 @@ impl AnyModel {
             (Self::Mixtral(m), AnyState::Mixtral(s)) => m.forward_batch_all(s, tokens),
             (Self::GptOss(m), AnyState::GptOss(s)) => m.forward_batch_all(s, tokens),
             (Self::Deepseek2(m), AnyState::Deepseek2(s)) => m.forward_batch_all(s, tokens),
+            (Self::Deepseek4(m), AnyState::Deepseek4(s)) => m.forward_batch_all(s, tokens),
             _ => unreachable!("state kind matches the model kind"),
         }
     }
@@ -413,6 +435,7 @@ impl Loaded {
             Arch::Deepseek2 | Arch::Deepseek32 => {
                 AnyModel::Deepseek2(Box::new(Deepseek2::load(static_set)?))
             }
+            Arch::Deepseek4 => AnyModel::Deepseek4(Box::new(Deepseek4::load(static_set)?)),
         };
         // the rope config resolves here, before any token exists: flags/config over the model file's keys over the
         // defaults (spec S20). The KV cache stores keys after rotation, so this can only happen before the first feed.
@@ -433,7 +456,8 @@ impl Loaded {
                 | AnyModel::Qwen2(_)
                 | AnyModel::Mixtral(_)
                 | AnyModel::GptOss(_)
-                | AnyModel::Deepseek2(_) => {
+                | AnyModel::Deepseek2(_)
+                | AnyModel::Deepseek4(_) => {
                     return Err(LoadError::Other(
                         "--mtp needs a qwen4exp model; this model is not qwen4exp".into(),
                     ));
@@ -841,6 +865,12 @@ impl Engine for CpuEngine {
                         .into(),
                 ));
             }
+            AnyState::Deepseek4(_) => {
+                return Err(SlotFail::Refused(
+                    "sessions of deepseek4 models cannot be saved yet: the slot file has no window or compressor layout (S17h-U3)"
+                        .into(),
+                ));
+            }
         };
         crate::slots::write_atomic(path, &bytes)
             .map_err(|e| SlotFail::Failed(format!("{}: {e}", path.display())))?;
@@ -868,6 +898,12 @@ impl Engine for CpuEngine {
             AnyModel::Deepseek2(_) => {
                 return Err(SlotFail::Refused(
                     "sessions of deepseek2 models cannot be restored yet: the slot file has no MLA cache layout (S17f-U3)"
+                        .into(),
+                ));
+            }
+            AnyModel::Deepseek4(_) => {
+                return Err(SlotFail::Refused(
+                    "sessions of deepseek4 models cannot be restored yet: the slot file has no window or compressor layout (S17h-U3)"
                         .into(),
                 ));
             }
@@ -975,7 +1011,8 @@ impl Engine for CpuEngine {
                 | AnyModel::Qwen2(_)
                 | AnyModel::Mixtral(_)
                 | AnyModel::GptOss(_)
-                | AnyModel::Deepseek2(_),
+                | AnyModel::Deepseek2(_)
+                | AnyModel::Deepseek4(_),
             ) => {
                 return Err(EngineError::Failed("--mtp needs a qwen4exp model".into()));
             }

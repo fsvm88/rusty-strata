@@ -738,6 +738,7 @@ pub(crate) fn mixer_state_of(state: &LayerState) -> MixerState {
             v: c.v.to_f32(),
             index: Some(c.index.clone()),
         },
+        LayerState::Dsv4(_) => unreachable!("deepseek4 has no device path (S17h)"),
     }
 }
 
