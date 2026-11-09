@@ -93,12 +93,12 @@ const REGISTRY: &[PreSpec] = &[
     },
     PreSpec {
         name: "deepseek-v3",
-        aliases: &[],
+        aliases: &["joyai-llm"],
         variant: DEEPSEEK_V3,
         ignore_merges: false,
         clean_spaces: false,
         regex: r"applied in order: \p{N}{1,3} | [一-龥぀-ゟ゠-ヿ]+ | [!-~punctuation][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-        source: "llama-vocab.cpp:319-326 (regexes, LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM; the same list serves hunyuan-dense, joyai-llm and hy-v4, not supported here), 2194-2197 (name, clean_spaces false); unicode.cpp:1216",
+        source: "llama-vocab.cpp:319-326 (regexes, LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM; the same list serves hunyuan-dense, joyai-llm and hy-v4; only joyai-llm, which DeepSeek-V4-Flash files name, is accepted here as an alias, 2388 for its name and clean_spaces false), 2194-2197 (name, clean_spaces false); unicode.cpp:1216",
     },
 ];
 

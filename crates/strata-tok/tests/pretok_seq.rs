@@ -116,3 +116,21 @@ fn every_code_point_matches_llama_cpp() {
     assert_eq!(bad, 0, "{bad} of {n} differ");
     eprintln!("S02-R048: {n} cases equal");
 }
+
+// covers S02-R048
+#[test]
+fn joyai_llm_is_the_deepseek_v3_list() {
+    for t in [
+        "Hello, World 123456!",
+        "a\u{1c}b",
+        "$abc",
+        "x  \n\n y",
+        "日本語のテキスト 12",
+    ] {
+        assert_eq!(
+            pretokenize_as("joyai-llm", t).unwrap(),
+            pretokenize_as("deepseek-v3", t).unwrap(),
+            "{t:?}"
+        );
+    }
+}
