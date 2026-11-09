@@ -220,10 +220,9 @@ pub fn bench_args(
         "--device".into(),
         c.device.clone(),
     ];
-    if let Some(s) = &c.cpu_set {
-        args.push("--cpu-set".into());
-        args.push(s.clone());
-    }
+    // an unpinned candidate says so, because the default is to pin (cpuset::apply)
+    args.push("--cpu-set".into());
+    args.push(c.cpu_set.clone().unwrap_or_else(|| "none".into()));
     if let Some(n) = c.kv_resident {
         args.push("--kv-resident".into());
         args.push(n.to_string());
@@ -361,7 +360,7 @@ pub fn config_edits(c: &Candidate, asked: Asked) -> Vec<Edit> {
         Edit::Int("model.threads", c.threads as i64),
         match &c.cpu_set {
             Some(s) => Edit::Str("model.cpu_set", s.clone()),
-            None => Edit::Unset("model.cpu_set"),
+            None => Edit::Str("model.cpu_set", "none".into()),
         },
         // a number is written bare; the word auto is quoted (the field table takes either, S14-R024)
         match c.prefill.parse::<i64>() {

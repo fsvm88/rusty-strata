@@ -87,7 +87,7 @@ enum Cmd {
         #[arg(long)]
         threads: Option<usize>,
         /// Pin the worker threads to one L3 cache domain: `ccd` (one thread per core) or `ccd-smt` (every logical CPU
-        /// of it). Same text. Also config model.cpu_set. See `strata tune`.
+        /// of it) or `none`. Default: `ccd` on a machine with several L3 domains. Same text. Also config model.cpu_set.
         #[arg(long, value_name = "SET")]
         cpu_set: Option<String>,
         #[command(flatten)]
@@ -224,7 +224,7 @@ struct BenchArgs {
     /// CPU worker threads (default: one per logical CPU). Process-wide, set once.
     #[arg(long)]
     threads: Option<usize>,
-    /// Pin the worker threads to one L3 cache domain: `ccd` or `ccd-smt` (see `strata tune`).
+    /// Pin the worker threads to one L3 cache domain: `ccd`, `ccd-smt` or `none` (default `ccd` with several L3 domains; see `strata tune`).
     #[arg(long, value_name = "SET")]
     cpu_set: Option<String>,
     /// Prompt tokens per prefill pass: a number, or `auto` (default).
@@ -567,7 +567,7 @@ struct LaunchArgs {
     /// CPU worker threads, 1 to 256 (default: one per logical CPU; spec S13-R010).
     #[arg(long)]
     threads: Option<usize>,
-    /// Pin the worker threads to one L3 cache domain: `ccd` or `ccd-smt`, forwarded to `serve`.
+    /// Pin the worker threads to one L3 cache domain: `ccd`, `ccd-smt` or `none`, forwarded to `serve`.
     #[arg(long, value_name = "SET")]
     cpu_set: Option<String>,
     /// Draw sampled tokens by Gumbel-max (spec S05-R010). Greedy is unchanged.

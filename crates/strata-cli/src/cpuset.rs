@@ -2,14 +2,14 @@
 //!
 //! Decode is memory-bound, and on chips whose L3 is split per core complex (AMD CCDs) one complex's cores can beat all
 //! of them (ADR 0022 addendum). A cache domain is a set of logical CPUs that share one L3. Two named sets exist:
-//! `ccd` is one thread per core of the first domain, `ccd-smt` is every logical CPU of the first domain. The process
+//! `ccd` is one thread per core of the first domain, `ccd-smt` is every logical CPU of the first domain, `none` is no pinning. With no setting at all the default is `ccd` on a machine with several domains (and nothing elsewhere), unless `--threads` asks for more threads than the domain has cores. The process
 //! is pinned with `sched_setaffinity` before the worker pool is built, so the workers inherit the mask. The output
 //! never depends on placement (S11-R010).
 
 use std::collections::BTreeMap;
 
 /// The two named sets.
-pub const NAMES: [&str; 2] = ["ccd", "ccd-smt"];
+pub const NAMES: [&str; 3] = ["ccd", "ccd-smt", "none"];
 
 /// One cache domain: the logical CPUs that share an L3, and the lowest logical CPU of each physical core among them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +112,7 @@ pub fn resolve(name: &str, domains: &[Domain]) -> Result<Vec<usize>, String> {
     match name {
         "ccd" => Ok(first.cores.clone()),
         "ccd-smt" => Ok(first.cpus.clone()),
-        _ => Err(format!("--cpu-set {name:?}: use ccd or ccd-smt")),
+        _ => Err(format!("--cpu-set {name:?}: use ccd, ccd-smt or none")),
     }
 }
 
@@ -170,14 +170,24 @@ pub fn pin(cpus: &[usize]) -> Result<(), String> {
 }
 
 /// Applies `--cpu-set` (a name from [`NAMES`]) before the worker pool exists, and returns the thread count to use:
-/// the explicit one, else the set's size. An explicit count above the set's size is an error.
+/// the explicit one, else the set's size. With no setting the default is `ccd` on a machine with several cache
+/// domains, skipped when `threads` asks for more than the domain's cores or the machine has one domain or none. An
+/// explicit count above an explicitly named set's size is an error.
 ///
 /// # Errors
 /// An unknown name, no topology, a count above the set, or the kernel refusing the mask.
 pub fn apply(spec: Option<&str>, threads: Option<usize>) -> Result<Option<usize>, String> {
-    let Some(name) = spec else { return Ok(threads) };
-    let cpus = resolve(name, &detect())?;
-    if let Some(t) = threads.filter(|&t| t > cpus.len()) {
+    let domains = detect();
+    let (name, explicit) = match spec {
+        Some("none") => return Ok(threads),
+        Some(n) => (n, true),
+        None if domains.len() > 1 && threads.is_none_or(|t| t <= domains[0].cores.len()) => {
+            ("ccd", false)
+        }
+        None => return Ok(threads),
+    };
+    let cpus = resolve(name, &domains)?;
+    if let Some(t) = threads.filter(|&t| explicit && t > cpus.len()) {
         return Err(format!(
             "--threads {t} is more than the {} CPUs of --cpu-set {name}",
             cpus.len()

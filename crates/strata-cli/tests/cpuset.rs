@@ -66,7 +66,7 @@ fn tune_layouts_are_the_four_asked_for_and_degrade_without_domains() {
 // covers S14-R024
 #[test]
 fn no_cpu_set_leaves_the_thread_count_alone() {
-    assert_eq!(apply(None, Some(5)).unwrap(), Some(5));
-    assert_eq!(apply(None, None).unwrap(), None);
+    assert_eq!(apply(Some("none"), Some(5)).unwrap(), Some(5));
+    assert_eq!(apply(Some("none"), None).unwrap(), None);
     assert!(apply(Some("bogus"), None).is_err());
 }
