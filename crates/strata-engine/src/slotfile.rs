@@ -2,13 +2,14 @@
 //! after its last token, in a versioned, checksummed, model-bound format.
 //!
 //! Layout (little endian): magic `STRATASLOT`, version u8, model id (u32 length + text), kind u8 (1 = qwen35moe,
-//! 2 = qwen4exp, 3 to 6 the attention-only MoEs, 7 = deepseek2/deepseek32, 8 = deepseek4), ids (u32 count + u32s), logits (u32 count + f32s), state, SHA-256 of everything before.
+//! 2 = qwen4exp, 3 to 6 the attention-only MoEs, 7 = deepseek2/deepseek32, 8 = deepseek4, 9 = deepseek41), ids (u32 count + u32s), logits (u32 count + f32s), state, SHA-256 of everything before.
 
 use sha2::{Digest, Sha256};
 
 use crate::attention::{KvCache, KvFormat, KvStore};
 use crate::deepseek2::Deepseek2;
 use crate::deepseek4::{Deepseek4, Dsv4Flat, Dsv4Layer};
+use crate::deepseek41::{Deepseek41, Dsv41Flat, Dsv41Layer};
 use crate::deltanet::LinearState;
 use crate::gptoss::GptOss;
 use crate::mixtral::Mixtral;
@@ -33,6 +34,8 @@ const KIND_GPTOSS: u8 = 6;
 const KIND_DEEPSEEK2: u8 = 7;
 /// `deepseek4`: per layer the raw window and the compressors' pooling rows and blocks (S17h-R012).
 const KIND_DEEPSEEK4: u8 = 8;
+/// `deepseek41`: per layer the raw window, the open and closed blocks of a compressor, and (layer 0) the token history (S17i-R012).
+const KIND_DEEPSEEK41: u8 = 9;
 
 /// Why a session file cannot be used.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -140,6 +143,7 @@ fn layers_to(w: &mut W, layers: &[LayerState]) {
             }
             // the server refuses to save a deepseek4 session before it gets here (S17h-U3)
             LayerState::Dsv4(_) => unreachable!("deepseek4 sessions have no slot-file layout"),
+            LayerState::Dsv41(_) => unreachable!("deepseek41 sessions use their own encoder"),
         }
     }
 }
@@ -329,6 +333,35 @@ impl Slot {
                 w.f32s(&c.kv);
                 w.f32s(&c.score);
                 w.f32s(&c.blocks);
+            }
+        }
+        seal(w)
+    }
+
+    /// Encodes a `deepseek41` session (S17i-R012): per layer the raw window, the open block's rows, the closed blocks and the
+    /// token history of the n-gram hash.
+    #[must_use]
+    pub fn encode_deepseek41(
+        model_id: &str,
+        ids: &[u32],
+        st: &SeqState,
+        logits: &[f32],
+    ) -> Vec<u8> {
+        let mut w = header(model_id, KIND_DEEPSEEK41, ids, logits);
+        w.u32(st.pos);
+        w.u32(st.layers.len() as u32);
+        for l in &st.layers {
+            let LayerState::Dsv41(l) = l else {
+                unreachable!("a deepseek41 state holds only Dsv41 layers")
+            };
+            let f = l.to_flat();
+            w.f32s(&f.raw);
+            w.f32s(&f.pend_kv);
+            w.f32s(&f.pend_score);
+            w.f32s(&f.rows);
+            w.u32(f.hist.len() as u32);
+            for t in &f.hist {
+                w.u32(*t);
             }
         }
         seal(w)
@@ -618,6 +651,55 @@ impl Slot {
             let layer = Dsv4Layer::from_flat(&flat, m.layer_shape(il), m.hp.n_swa, pos)
                 .map_err(|e| SlotError::Mismatch(format!("layer {il}: {e}")))?;
             layers.push(LayerState::Dsv4(layer));
+        }
+        Ok(SeqState { pos, layers })
+    }
+
+    /// Binds the state to a `deepseek41` model, checking every layer against what `pos` positions leave.
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
+    pub fn into_deepseek41(self, m: &Deepseek41) -> Result<SeqState, SlotError> {
+        if self.kind != KIND_DEEPSEEK41 {
+            return Err(SlotError::Mismatch(
+                "it holds another architecture's state".into(),
+            ));
+        }
+        let mut r = R(&self.state);
+        let pos = r.u32()?;
+        if pos as usize != self.ids.len() {
+            return Err(SlotError::Mismatch(
+                "position and prompt length differ".into(),
+            ));
+        }
+        let n = r.u32()? as usize;
+        if n != m.hp.n_layer {
+            return Err(SlotError::Mismatch(format!(
+                "{n} layers, the model has {}",
+                m.hp.n_layer
+            )));
+        }
+        let mut layers = Vec::with_capacity(n);
+        for il in 0..n {
+            let raw = r.f32s()?;
+            let pend_kv = r.f32s()?;
+            let pend_score = r.f32s()?;
+            let rows = r.f32s()?;
+            let n_hist = r.u32()? as usize;
+            let hist = (0..n_hist)
+                .map(|_| r.u32())
+                .collect::<Result<Vec<_>, _>>()?;
+            let flat = Dsv41Flat {
+                raw,
+                pend_kv,
+                pend_score,
+                rows,
+                hist,
+            };
+            let layer =
+                Dsv41Layer::from_flat(&flat, m.layer_shape(il), m.hp.n_swa, pos, m.hp.n_vocab)
+                    .map_err(|e| SlotError::Mismatch(format!("layer {il}: {e}")))?;
+            layers.push(LayerState::Dsv41(layer));
         }
         Ok(SeqState { pos, layers })
     }

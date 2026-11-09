@@ -1472,6 +1472,7 @@ impl SeqState4 {
             .map(|l| match l {
                 LayerState::Attn(k) => k.bytes(),
                 LayerState::Dsv4(l) => l.bytes(),
+                LayerState::Dsv41(l) => l.bytes(),
                 LayerState::Linear(_) => 0,
             })
             .sum()

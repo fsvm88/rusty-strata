@@ -7,6 +7,7 @@ mod blocks;
 pub mod coupled;
 pub mod deepseek2;
 pub mod deepseek4;
+pub mod deepseek41;
 pub mod deltanet;
 pub mod expert_plan;
 pub mod gptoss;

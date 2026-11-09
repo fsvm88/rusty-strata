@@ -1380,7 +1380,7 @@ impl<'a> Deepseek4<'a> {
 
 /// `down(swiglu(gate x, up x))`: with `limit > 1e-6` ggml's `swiglu_clamp` (`min(gate, limit)`, `clamp(up, -limit, limit)`), else the
 /// plain SwiGLU. `seq` runs the three matrix products on the calling thread (one routed expert per rayon task).
-fn swiglu_clamped(
+pub(crate) fn swiglu_clamped(
     gate: &Matrix<'_>,
     up: &Matrix<'_>,
     down: &Matrix<'_>,

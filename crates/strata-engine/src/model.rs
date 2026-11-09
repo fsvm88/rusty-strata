@@ -41,7 +41,7 @@ pub enum ModelError {
     Unsupported(String),
     /// Unsupported architecture.
     #[error(
-        "unsupported architecture {0:?} (supported: qwen35moe, qwen4exp, qwen3moe, qwen2moe, gpt-oss, deepseek2, deepseek32, deepseek4, llama with experts)"
+        "unsupported architecture {0:?} (supported: qwen35moe, qwen4exp, qwen3moe, qwen2moe, gpt-oss, deepseek2, deepseek32, deepseek4, deepseek41, llama with experts)"
     )]
     Arch(String),
     /// Lower-level GGUF error.
@@ -182,6 +182,9 @@ pub enum LayerState {
     /// DeepSeek V4: the raw key window, the compressors' pooling rows and the compressed blocks (spec S17h). Cloned whole
     /// by a checkpoint, like the recurrent state.
     Dsv4(crate::deepseek4::Dsv4Layer),
+    /// DeepSeek V4.1: the raw key window, the pooling rows and closed blocks of a kv source layer, and (layer 0) the token
+    /// history of the n-gram hash (spec S17i).
+    Dsv41(crate::deepseek41::Dsv41Layer),
 }
 
 /// All state of one sequence.
@@ -202,6 +205,8 @@ pub enum LayerCheckpoint {
     Attn(usize, usize),
     /// Copy of a DeepSeek V4 layer's window and compressor state.
     Dsv4(crate::deepseek4::Dsv4Layer),
+    /// Copy of a DeepSeek V4.1 layer's state.
+    Dsv41(crate::deepseek41::Dsv41Layer),
 }
 
 impl LayerState {
@@ -212,6 +217,7 @@ impl LayerState {
             Self::Linear(l) => LayerCheckpoint::Linear(l.clone()),
             Self::Attn(k) => LayerCheckpoint::Attn(k.k.len(), k.index.cells()),
             Self::Dsv4(l) => LayerCheckpoint::Dsv4(l.clone()),
+            Self::Dsv41(l) => LayerCheckpoint::Dsv41(l.clone()),
         }
     }
 
@@ -221,6 +227,7 @@ impl LayerState {
             (Self::Linear(l), LayerCheckpoint::Linear(c)) => l.clone_from(c),
             (Self::Attn(k), LayerCheckpoint::Attn(n, cells)) => k.truncate(*n, *cells),
             (Self::Dsv4(l), LayerCheckpoint::Dsv4(c)) => l.clone_from(c),
+            (Self::Dsv41(l), LayerCheckpoint::Dsv41(c)) => l.clone_from(c),
             _ => unreachable!("a checkpoint belongs to the layer it was taken from"),
         }
     }
@@ -1038,6 +1045,7 @@ impl LayerState {
             Self::Linear(l) => (l.conv.len() + l.s.len()) * 4,
             Self::Attn(k) => k.bytes(),
             Self::Dsv4(l) => l.bytes(),
+            Self::Dsv41(l) => l.bytes(),
         }
     }
 }
@@ -1059,6 +1067,7 @@ impl SeqState {
             .map(|l| match l {
                 LayerState::Attn(k) => k.bytes(),
                 LayerState::Dsv4(l) => l.bytes(),
+                LayerState::Dsv41(l) => l.bytes(),
                 LayerState::Linear(_) => 0,
             })
             .sum()

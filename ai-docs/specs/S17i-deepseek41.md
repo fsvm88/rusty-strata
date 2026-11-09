@@ -1,0 +1,98 @@
+# S17i: DeepSeek V4.1 (`general.architecture = deepseek41`)
+
+Status: **built for the CPU engine; oracle-tested on synthetic files against llama.cpp master; one real file run (DeepSeek-V4.1-Flash-1017 UD-IQ1_S, 233 GB, U1)**.
+`strata_engine::deepseek41`. Parent: [S17](S17-multi-architecture.md). Siblings: [S17h](S17h-deepseek4.md) (V4, whose structure this keeps),
+[S17g](S17g-deepseek32.md). Decision record: [ADR 0024](../decisions/0024-new-architectures-cpu-first-synthetic-oracle.md) and its night addendum.
+Reference (read-only, MIT): **ggml-org/llama.cpp master, commit `0a94a3f289687883617b9a2abbc7e0ade2d6b6c4`**: `src/models/deepseek41.cpp`
+(loader hyperparameters, tensors, `engram_hash`, `build_engram`, `build_attention41`, the graph), `src/models/deepseek4.cpp` (the
+hyper-connection helpers), `src/llama-kv-cache-dsv4.cpp` (block plans for ratios 1 and 2), `ggml/src/ggml-cpu/ops.cpp` (`top_k`).
+This commit is later than the fork the other fixtures came from; see the ADR addendum.
+
+## What changes from V4 (S17h)
+- **Lagged pre-mix.** A sublayer still computes `pre`, `post`, `comb` from the streams, but its *input* is collapsed with the previous
+  sublayer's `pre`: the FFN reads `attn_mix.pre` (computed from the streams entering the layer, after the n-gram embedding), the next layer's
+  attention reads the previous layer's `ffn_mix.pre`, the first layer's attention reads stream 0 unmixed, and the output reads the last FFN's
+  `pre`. **No hyper-connection head** (`output_hc_*` tensors are not read).
+- **No per-head query norm.** `q = wq_b . qr`, rotated; V4 normed every head first.
+- **Ratios 1 and 2, no overlap, no position embedding.** A block pools `ratio` consecutive positions: per channel a softmax of the gate
+  (`attn_compressor_gate . x`; at ratio 1 there is no gate tensor and the scores are 0) over the block's positions weights the values
+  (`attn_compressor_kv . x`); the result is RMS normed (`attn_compressor_norm`) and rotated at the block's first position. A token reads
+  `(pos + 1) / ratio` blocks. Layers with ratio 0 keep the raw window only.
+- **Shared rows.** Only the layers in `attention.kv_source_layers` own a compressor. A block's row is `[key | index key]`; the index key is
+  `RMS(indexer.attn_k . latent) * indexer.k_norm` of the normed latent *before* its rotation, rotated at the block's first position on its
+  trailing `rope` elements. A compressed layer reads the rows of the latest kv source at or before it (which must have the same ratio).
+- **Shared selection.** Only the layers in `attention.indexer.source_layers` score the rows: `iq = rope(indexer.attn_q_b . qr)`, weights
+  `indexer.proj . x / sqrt(idx_dim * idx_heads)`, score `sum_h relu(iq_h . ik_j) * w_h`; the best `top_k` (libstdc++ `partial_sort` ties, S17g)
+  are read, all of them while fewer exist. A compressed layer reads the selection of the latest index source at or before it.
+- **Candidate groups** (when `attention.indexer.candidate_source_layer` `c` is present): layer `c` also keeps the
+  `candidate_top_k_blocks` groups of `candidate_block_size` rows with the best row score, adding 1e30 to the group of the newest visible row
+  so it is always kept; every index source after `c` adds minus infinity to the rows outside the kept groups before taking its top `top_k`.
+- **Engram** (layers in `ple.layers`, when the file has `ple.*`): at the start of the layer, before the hyper-connection mixes, with the token
+  `t` and its previous `ngram_size - 1` tokens: each is mapped through `engram.token_map` (a negative or out-of-range id is "dead"; once a
+  shift is dead, or the sequence is too short, every longer shift is the padding id `token_map[engram.pad_token_id]`); with this module's
+  multipliers `m`, `rolling = tok[0]*m[0]`, then for each order `o >= 1` `rolling ^= tok[o]*m[o]` (wrapping u64) and for each head `h` the row
+  `rolling % prime[col] + offset[col]`, `col = (o-1)*heads + h`; the rows of `per_layer_token_embd` (one `head_dim` row per column) are
+  concatenated and projected by `engram_kv` into `n_embd * (hc + 1)` values: a key per stream and one value. Per stream
+  `d = sum(rms(x_h) * rms(key_h) * engram_gate_h) / sqrt(n_embd)`, `gate = sigmoid(copysign(sqrt(max(|d|, 1e-6)), d))`, `x_h += value * gate`.
+- **Other.** `expert_weights_norm` divides only when more than one expert is used; no hash layers; `exp_probs_b.bias` on every layer; RMS
+  epsilon from the file (1e-20 in the real file); no MTP block.
+- **Not applied:** llama.cpp's Hadamard rotations (only used with a quantised K cache here), and the DSpark draft (a separate GGUF).
+
+## Requirements
+- **S17i-R001 Hyperparameters:** under `deepseek41.`: V4's keys except `hash_layer_count` (must be 0 or absent) plus `attention.kv_source_layers`,
+  `attention.indexer.source_layers`; optional `attention.indexer.candidate_{source_layer, top_k_blocks, block_size}` and the `ple.*` /
+  `engram.*` / `embedding_length_per_layer_input` group (all or none). Refused with a sentence naming the key or rule: gating other than 4,
+  `hyper_connection.count` other than 4, a ratio above 2, a source layer out of range or with ratio 0, a compressed layer without a kv
+  and an index source of its ratio at or before it, a candidate source that is not an index source or later index sources with another ratio,
+  a candidate span `(top_k_blocks - 1) * block_size` below `top_k`, inconsistent Engram metadata, `value_length != key_length`.
+- **S17i-R002 Tensors:** as S17h-R002 without the `output_hc_*` tensors, the `ape` and indexer-compressor tensors and `tid2eid`; on kv sources
+  `attn_compressor_{kv, gate (ratio 2 only), norm}`, `indexer.{attn_k, k_norm}`; on index sources `indexer.{attn_q_b, proj}`; on Engram
+  layers `engram_{kv, gate}`; `per_layer_token_embd` `[head_dim, rows]` with at least `max(offset + prime)` rows (any type with a dequantiser; IQ4_NL in
+  the real file, 768 million rows read row by row). A missing tensor or wrong shape names the tensor.
+- **S17i-R003 Refused, not ignored:** fused `ffn_gate_up_exps`, `ffn_gate_tid2eid`, biases, `rope_freqs`, `.scale` tensors, `attn_compressor_ape`, and
+  a next-token-prediction block. (`exp_probs_b_vl`, the image-token routing bias, is neither read nor refused: text tokens never use it.)
+- **S17i-R004 Engram:** as above (the oracle exercises the hash with dead tokens and sequence starts, both modules, the gate sign and the
+  history).
+- **S17i-R005 Chunks and tokens:** `forward_batch` / `forward_batch_all` are bit-identical to feeding the tokens one by one; a refused token or
+  an empty chunk consumes nothing.
+- **S17i-R006 State:** `LayerState::Dsv41` per layer: the raw window, on kv sources the open block's rows and the closed blocks, and on layer 0
+  the previous `ngram_size - 1` tokens; a checkpoint clones it and a restore puts it back (a continuation after a restore is bit-identical);
+  `kv_bytes` counts it.
+- **S17i-R007 Rows kept:** the window holds at most `sliding_window` rows; a kv source holds `pos mod ratio` open rows and `pos / ratio` blocks of
+  `head_dim + idx_dim` values; other layers hold none (the test counts them at a known position).
+- **S17i-R008 Rope:** layers that compress rotate with the file's rope scaling at `compress_rope_freq_base` and llama.cpp's YaRN attention factor,
+  the others with the plain base and no scaling (as S17h-R008); the compressed keys and the indexer use the compress rope.
+- **S17i-R009 Graph:** as above.
+- **S17i-R010 llama.cpp oracle:** logits and top-1 agree with llama.cpp master (CPU, one thread, F32 KV, flash attention off, one batch of 200
+  tokens) at 49 positions of a synthetic model within 1e-4 absolute, plain (`deepseek41_synth_base`) and YaRN factor 4 (`_yarn`). Measured
+  worst differences,: 6.8e-6 and 6.9e-6. 19 of 20 mutants die (ADR 0024 addendum, `tools/oracle/README.md` section 13); the survivor
+  (layer 0 collapsing with `pre` instead of reading stream 0) cannot be told apart on a fixture whose four streams start identical.
+- **S17i-R011 Registry and server:** `general.architecture = deepseek41` resolves to `Arch::Deepseek41`; the CPU server engine runs it (greedy
+  tokens equal the engine's loop; a second turn through the prefix cache equals a fresh run); the device engines refuse it by name; `--mtp` is
+  refused with a sentence.
+- **S17i-R012 Session files:** slot kind 9: per layer the raw window, the open block's value and score rows, the closed blocks and the token
+  history, as f32 / u32, restored bit-exactly; every layer is checked against what `pos` positions leave (window `min(pos, sliding_window)` rows;
+  on a kv source `pos mod ratio` open rows and `pos / ratio` blocks, none elsewhere; `min(pos, ngram_size - 1)` history tokens on layer 0 only,
+  each inside the vocabulary), and a file that is not is refused naming the layer and the reason.
+
+## Unknowns and limits (honest state)
+- **U1 One real file, five tokens, with a very loose bound.** `unsloth/DeepSeek-V4.1-Flash-1017-GGUF` `UD-IQ1_S` (5 shards, 233 GB: 40 layers,
+  width 5120, 64 heads of 512, 384 experts with 6 used, q-LoRA 1280, window 128, ratios 2 for layers 2-19 and 1 for 20-39, kv sources 2, 8, 14,
+  20, index sources 2, 8, 14, 20, 24, 28, 32, 36, candidate groups of 8 rows keeping 2048 from layer 20, Engram on layers 1 and 14 with 4-grams and
+  8 heads per order over a 768-million-row IQ4_NL table (110 GB), RMS epsilon 1e-20; weights IQ1_S, IQ2_XXS, Q5_K, Q6_K, Q8_0, BF16, F32) loads
+  and `strata generate --chat` answers "Paris" (85 s wall on a 62 GB machine, 30 tokens; no speed claim). Against llama.cpp on five positions the
+  free-running logits differ by up to 0.66 of the row maximum, which is inside the model's own sensitivity (a 1e-7 nudge of every layer input
+  moves them by 0.5-0.8) but **proves nothing by itself**: top-1 differs at three of five positions. What does show correctness: (a) the layer-0
+  FFN and attention fed llama.cpp's own inputs agree to 1e-7 (routed experts 1.2e-7, shared expert 1.1e-7, `qr_norm`/`q`/`kv`/`attn_derope`
+  1e-7, `wo_a` 4e-7); (b) the remaining 1.5e-4 of layer 0's attention comes from `wo_b` (Q6_K) receiving an input that differs by 4e-7, i.e. one
+  flipped int8 rounding of the activation quantisation; (c) teacher forcing, each of the 40 layers fed llama.cpp's own input for all 5 tokens:
+  worst difference per layer 3e-7 (layers 5, 20, 29) to 1e-2 (layer 16), median about 2e-3, no layer far off. The larger per-layer
+  differences are consistent with routing near-ties and further rounding flips but were **not** individually attributed. Not checked on the
+  real file: anything past five tokens, so the 128-token window, the candidate groups (2048 groups of 8 need 16 thousand rows) and the
+  indexer selection (512 rows) never bit; the other quantisations; the DSpark draft.
+- **U2 No batched prefill; speed and memory unmeasured.** A chunk runs token by token; the 110 GB Engram table is read row by row through the page cache.
+- **U3 Candidate groups with too few rows.** The reference picks rows outside the kept groups, in an order that depends on the batch, when fewer
+  than `top_k` rows lie inside them; this engine refuses such a file (R001) instead of guessing.
+- **U4 Tokenizer and template.** The real file names `tokenizer.ggml.pre = joyai-llm` (an alias of `deepseek-v3`, S02-R048) and carries its own
+  chat template, which rendered a plausible prompt in the one real run; token ids were not compared with libllama over a corpus.
+- **U5 Device paths** refuse the architecture by name (ADR 0024).
