@@ -956,3 +956,23 @@ both modes.
 **Limits.** One request per cell (no repeats), one pack, one split (6 of 48 layers), 144 tokens. The vocab config (`--mtp-draft-vocab`) was not re-run. The plain sampled requests show a
 first-token time of 0.2-0.3 s on a prompt just served greedy (probably the engine's own prefix reuse, which is separate from `model.prompt_cache`; not verified), while the MTP runs paid the full prefill each time (227 s for the long one);
 this asymmetry affects first-token times only, not the decode rates above, and was not checked further.
+
+## Addendum: MTP repeats, the draft-vocab config, and the prefix-reuse question (same setup as the addendum)
+
+Three more passes of the same eight requests (4 prompts x greedy/seeded-sampled, 144 tokens, HIP 6 of 48 layers, 5500 MiB), one request per cell per pass, `cached_tokens` recorded this time.
+
+| pass | greedy decode tok/s, median (min..max) | sampled | greedy acceptance | sampled acceptance | text equal to the first plain pass |
+|---|---|---|---|---|---|
+| plain (11-08) | 4.78 (4.29..4.87) | 4.58 | - | - | (reference) |
+| plain, repeat | 5.10 (4.92..5.12) | 5.09 | - | - | 8 of 8 |
+| `--mtp` (11-08) | 1.88 (1.67..2.17) | 1.74 | 357/651 = 54.8% | 330/735 = 44.9% | 8 of 8 |
+| `--mtp`, repeat | 1.96 (1.75..2.20) | 1.74 | 357/651 = 54.8% | 330/735 = 44.9% | 8 of 8 |
+| `--mtp --mtp-draft-vocab data/draft_vocab.bin` | 1.76 (1.69..2.27) | 1.62 | 345/687 = 50.2% | 322/759 = 42.4% | 8 of 8 |
+
+**Reading.**
+- Acceptance counts repeat *exactly* (357/651 and 330/735 in both `--mtp` passes: the run is deterministic, so a repeat tells nothing about acceptance); decode medians moved by 4-7% between passes (plain 4.78 -> 5.10, `--mtp` 1.88 -> 1.96), which is the spread to read the other differences against.
+- The draft vocab lowers acceptance (50.2% against 54.8% greedy, 42.4% against 44.9% sampled) and decode (1.76 against 1.88-1.96, 1.62 against 1.74): inside or at the edge of the pass-to-pass spread for decode, but not better in any cell, so there is no case for it on this pack. Text equals plain in all eight requests.
+- MTP stays at about 0.35-0.4x the plain decode rate in every pass.
+- **Prefix reuse (answered).** The plain server reported `cached_tokens` of 38, 33, 33 and 1063 on the four sampled requests, each the full prompt of the greedy request just before it (and 0 on the greedy ones), with `model.prompt_cache = 0`. Both MTP passes reported 0 everywhere. So the plain device engine reuses the previous sequence's prefix on its own (the S19-R101/R105 prefix reuse, separate from the saved-prompt cache), and the MTP path does not: a repeated prompt pays its whole prefill again (227-241 s for the 1063-token one). That is a behaviour difference of the MTP path, measured here, not a fix; whether the MTP path should reuse prefixes is open.
+
+**Limits.** One request per cell per pass; three passes of the same eight requests; one pack and split; the draft vocab is the shipped English + CJK one.
