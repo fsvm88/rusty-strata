@@ -1,6 +1,8 @@
 # S17g: DeepSeek V3.2 (`general.architecture = deepseek32`)
 
-Note: the only real V3.2 file tried (`unsloth/DeepSeek-V3.2-GGUF` `UD-TQ1_0`, 161 GB) is stored as `general.architecture = deepseek2` without indexer tensors, so it runs the V3 path (S17f U4), not this one; no real file with the indexer has been run.
+Update (night): a real `deepseek32` file with the indexer tensors was run: `sszymczyk/DeepSeek-V3.2-4Layers-GGUF` `DeepSeek-V3.2-4Layers-Q8_0.gguf` (16 GB, the first four layers of V3.2 at Q8_0: width 7168, 128 heads, 256 experts with 8 used in 8 groups with 4 kept, sigmoid gating, indexer 64 heads x 128 keeping 2048). A 2100-token prompt of random token ids (the model has four layers, so its text is not meaningful) was decoded by llama.cpp (the vendored fork, `oracle_rows`) and by the engine (`moe_real_oracle.rs`, `STRATA_LLAMA_TOKENS` / `STRATA_LLAMA_POSITIONS`): top-1 identical at all 7 listed positions, including 2047, 2048, 2060 and 2099 where the indexer starts to select (`top_k` 2048), worst relative logit error 4.7e-2 of the row maximum = 0.15x the model's own float-order sensitivity (3.2e-1; loose). This is the first real-file run of the indexer, the expert-group routing and sigmoid gating. Not checked: the other 57 layers, and a context far past `top_k`.
+
+Note: the unsloth V3.2 pack tried first (`unsloth/DeepSeek-V3.2-GGUF` `UD-TQ1_0`, 161 GB) is stored as `general.architecture = deepseek2` without indexer tensors, so it runs the V3 path (S17f U4), not this one; no real file with the indexer has been run.
 Status: **built for the CPU engine; oracle-tested on synthetic files only; no real file has been run**. Same module as V2/V3,
 `strata_engine::deepseek2` (the `indexer` field of the hyperparameters selects the sparse path).
 Parent: [S17](S17-multi-architecture.md). Base: [S17f](S17f-deepseek2.md), whose MLA attention, routing, YaRN set-up, FFN and layer/head rules
