@@ -696,10 +696,12 @@ impl<'a> Qwen35Moe<'a> {
             return Err(ModelError::BadToken(bad));
         }
         let (t, e) = (tokens.len(), hp.n_embd);
+        let t0 = std::time::Instant::now();
         let mut x = vec![0f32; t * e];
         for (xi, &tok) in x.chunks_mut(e).zip(tokens) {
             self.tok_embd.row_into(tok as usize, xi);
         }
+        let t1 = std::time::Instant::now();
         // the layer loop runs over the plan (S17-R002, pass 8): the chunk's norms and residuals are the driver's, the
         // delta-net and attention arms and the MoE chunk call are the model's own, as before
         let base = st.pos;
@@ -790,6 +792,7 @@ impl<'a> Qwen35Moe<'a> {
                 moe_forward_batch(&self.layers[il].moe, cur, rows, hp.n_expert_used, out);
             },
         )?;
+        let t2 = std::time::Instant::now();
         let first = if all_rows { 0 } else { t - 1 };
         let rows = t - first;
         let mut normed = vec![0f32; rows * e];
@@ -802,6 +805,9 @@ impl<'a> Qwen35Moe<'a> {
         } else {
             self.output.matmul(&normed, rows, &mut logits);
         }
+        crate::phases::record(crate::phases::CpuPhase::Embed, (t1 - t0).as_secs_f64());
+        crate::phases::record(crate::phases::CpuPhase::Layers, (t2 - t1).as_secs_f64());
+        crate::phases::record(crate::phases::CpuPhase::Head, t2.elapsed().as_secs_f64());
         ensure_finite(&logits, hp.n_layer, "logits")?;
         st.pos += t as u32;
         Ok(logits)
