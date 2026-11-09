@@ -734,6 +734,12 @@ impl GpuBackedEngine {
                         .map_err(refusal)?,
                 ))
             }
+            // `choose` refuses gpt-oss before this point (S17e-R011); this arm keeps the match exhaustive
+            Arch::GptOss => {
+                return Err(Refusal::Architecture(
+                    "gpt-oss has no device path yet".into(),
+                ));
+            }
         };
         if self.options.split == Split::Auto && live.split_k() == 0 {
             return Err(Refusal::NoLayerFits { free, reserve });

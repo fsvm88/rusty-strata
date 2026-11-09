@@ -105,6 +105,39 @@ pub fn l2_norm(x: &mut [f32], eps: f32) {
     }
 }
 
+/// [`softmax`] over `x` with an attention sink: the sink's logit joins the maximum and the denominator and its weight is
+/// dropped (ggml `soft_max_ext` with a `sinks` tensor, as `gpt-oss` uses: the sink absorbs probability mass and adds no
+/// value row). The order is ggml's: the maximum over the scores and the sink, the group sums of the scores, then the
+/// sink's `expf(sink - max)` added to the double sum before the reciprocal.
+pub fn softmax_with_sink(x: &mut [f32], sink: f32) {
+    let max = x
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max)
+        .max(sink);
+    let mut sum = 0f64;
+    let mut i = 0;
+    while i + 8 <= x.len() {
+        for j in 0..8 {
+            x[i + j] = expf_ggml(x[i + j] - max);
+        }
+        let v = &x[i..i + 8];
+        sum += f64::from(((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7])));
+        i += 8;
+    }
+    while i < x.len() {
+        let v = (x[i] - max).exp();
+        x[i] = v;
+        sum += f64::from(v);
+        i += 1;
+    }
+    sum += f64::from((sink - max).exp());
+    let scale = (1.0 / sum) as f32;
+    for v in x.iter_mut() {
+        *v *= scale;
+    }
+}
+
 /// In-place softmax (ggml: f32 exp, f64 sum, scale by `1/sum`).
 pub fn softmax(x: &mut [f32]) {
     let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);

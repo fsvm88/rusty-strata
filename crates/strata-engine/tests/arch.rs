@@ -25,3 +25,12 @@ fn known_architectures_resolve_and_unknown_ones_list_the_supported() {
     let e = Arch::from_name("").unwrap_err().to_string();
     assert!(e.contains("general.architecture"), "{e}");
 }
+
+// covers S17e-R011
+#[test]
+fn gpt_oss_resolves_by_name_and_is_listed_in_the_supported_families() {
+    assert_eq!(Arch::from_name("gpt-oss").unwrap(), Arch::GptOss);
+    assert_eq!(Arch::GptOss.name(), "gpt-oss");
+    let msg = Arch::from_name("gpt-oss2").unwrap_err().to_string();
+    assert!(msg.contains("gpt-oss"), "{msg}");
+}

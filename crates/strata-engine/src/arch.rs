@@ -20,10 +20,14 @@ pub enum Arch {
     /// `llama` with `llama.expert_count > 0` (Mixtral): plain GQA, NORM RoPE, renormalised softmax top-k, no shared
     /// expert (spec S17d). Reached through [`Arch::from_gguf`] only.
     Mixtral,
+    /// `gpt-oss`: sink attention with a window on every other layer, biased router and experts, `swiglu_oai`,
+    /// MXFP4 experts (spec S17e). CPU engine only.
+    GptOss,
 }
 
 /// The families [`Arch::from_name`] resolves, as listed in the errors.
-const SUPPORTED: &str = "qwen35moe, qwen4exp, qwen3moe, qwen2moe, llama (mixture of experts)";
+const SUPPORTED: &str =
+    "qwen35moe, qwen4exp, qwen3moe, qwen2moe, gpt-oss, llama (mixture of experts)";
 
 /// Why an architecture cannot be used.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -44,7 +48,7 @@ pub enum ArchError {
     #[error(
         "dense llama not supported yet: architecture \"llama\" with no llama.expert_count > 0 is a dense model, \
          which this engine does not run; this engine runs: qwen35moe, qwen4exp, qwen3moe, qwen2moe, \
-         llama (mixture of experts)"
+         gpt-oss, llama (mixture of experts)"
     )]
     DenseLlama,
 }
@@ -57,6 +61,7 @@ impl Arch {
         Arch::Qwen4Exp,
         Arch::Qwen3Moe,
         Arch::Qwen2Moe,
+        Arch::GptOss,
     ];
 
     /// The `general.architecture` string.
@@ -68,6 +73,7 @@ impl Arch {
             Self::Qwen3Moe => "qwen3moe",
             Self::Qwen2Moe => "qwen2moe",
             Self::Mixtral => "llama",
+            Self::GptOss => "gpt-oss",
         }
     }
 

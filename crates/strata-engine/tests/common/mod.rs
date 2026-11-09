@@ -35,6 +35,16 @@ fn q8_bytes(r: &mut Rng, n_elems: usize) -> Vec<u8> {
     out
 }
 
+/// Random MXFP4 blocks: a small E8M0 scale (2^-9 .. 2^-7), arbitrary nibbles.
+fn mxfp4_bytes(r: &mut Rng, n_elems: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..n_elems / 32 {
+        out.push(118 + ((r.next() + 1.0) * 1.49) as u8);
+        out.extend((0..16).map(|_| ((r.next() + 1.0) * 127.9) as u8));
+    }
+    out
+}
+
 pub fn tiny_model_bytes(seed: u64, quantised: bool) -> Vec<u8> {
     tiny_model_impl(seed, quantised, None, &[])
 }
@@ -1132,4 +1142,112 @@ pub fn tiny_mixtral_file(tag: &str, seed: u64) -> PathBuf {
     ));
     std::fs::write(&p, tiny_mixtral_bytes(seed)).unwrap();
     p
+}
+
+/// Options of [`tiny_gptoss_opts`].
+#[derive(Clone, Default)]
+pub struct GptOssOpts {
+    /// Metadata to add or replace: `tokenizer.*` keys as they are, other keys get the `gpt-oss.` prefix.
+    pub meta: Vec<(String, Value)>,
+    /// Metadata keys (full names) to leave out of the file.
+    pub drop_meta: Vec<String>,
+    /// Tensors (full names) to leave out.
+    pub omit: Vec<String>,
+    /// Extra F32 tensors (full name, dims) to write.
+    pub extra: Vec<(String, Vec<u64>)>,
+    /// Write the expert stacks as MXFP4 (the type gpt-oss ships) instead of F32.
+    pub mxfp4: bool,
+}
+
+/// A tiny random `gpt-oss` model (spec S17e): 4 layers, width 64, 4 query and 2 kv heads of 16, a sliding window of 4
+/// positions on layers 0 and 2 (the default pattern of 2), NEOX RoPE with base 10000, attention sinks and biases, 8
+/// experts with 2 used and width 32, a biased router, vocabulary [`N_VOCAB`], output untied. The experts are F32 or, with
+/// [`GptOssOpts::mxfp4`], MXFP4.
+pub fn tiny_gptoss_opts(seed: u64, o: &GptOssOpts) -> Vec<u8> {
+    let mut r = Rng(seed | 1);
+    let kv = |k: &str, v: Value| (k.to_owned(), v);
+    let p = |s: &str| format!("gpt-oss.{s}");
+    let mut meta = vec![
+        kv("general.architecture", Value::Str("gpt-oss".into())),
+        kv(&p("block_count"), Value::U32(4)),
+        kv(&p("context_length"), Value::U32(256)),
+        kv(&p("embedding_length"), Value::U32(64)),
+        kv(&p("feed_forward_length"), Value::U32(32)),
+        kv(&p("expert_feed_forward_length"), Value::U32(32)),
+        kv(&p("attention.head_count"), Value::U32(4)),
+        kv(&p("attention.head_count_kv"), Value::U32(2)),
+        kv(&p("attention.key_length"), Value::U32(16)),
+        kv(&p("attention.value_length"), Value::U32(16)),
+        kv(&p("attention.layer_norm_rms_epsilon"), Value::F32(1e-5)),
+        kv(&p("attention.sliding_window"), Value::U32(4)),
+        kv(&p("expert_count"), Value::U32(8)),
+        kv(&p("expert_used_count"), Value::U32(2)),
+        kv(&p("rope.freq_base"), Value::F32(10000.0)),
+        kv(&p("rope.dimension_count"), Value::U32(16)),
+    ];
+    for (k, v) in &o.meta {
+        let key = if k.starts_with("tokenizer.") {
+            k.clone()
+        } else {
+            p(k)
+        };
+        meta.retain(|(have, _)| have != &key);
+        meta.push((key, v.clone()));
+    }
+    meta.retain(|(k, _)| !o.drop_meta.contains(k));
+    meta.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // (name, dims innermost first, expert stack (MXFP4 when asked), scale, offset)
+    let mut specs: Vec<(String, Vec<u64>, bool, f32, f32)> = Vec::new();
+    let mut push = |name: &str, dims: &[u64], exp: bool, scale: f32, offset: f32| {
+        specs.push((name.to_owned(), dims.to_vec(), exp, scale, offset));
+    };
+    let (e, v, hd) = (64u64, N_VOCAB as u64, 16u64);
+    push("token_embd.weight", &[e, v], false, 0.5, 0.0);
+    push("output_norm.weight", &[e], false, 0.1, 1.0);
+    push("output.weight", &[e, v], false, 0.3, 0.0);
+    for il in 0..4 {
+        let t = |s: &str| format!("blk.{il}.{s}");
+        push(&t("attn_norm.weight"), &[e], false, 0.1, 1.0);
+        push(&t("post_attention_norm.weight"), &[e], false, 0.1, 1.0);
+        push(&t("attn_q.weight"), &[e, 4 * hd], false, 0.25, 0.0);
+        push(&t("attn_q.bias"), &[4 * hd], false, 0.2, 0.0);
+        push(&t("attn_k.weight"), &[e, 2 * hd], false, 0.25, 0.0);
+        push(&t("attn_k.bias"), &[2 * hd], false, 0.2, 0.0);
+        push(&t("attn_v.weight"), &[e, 2 * hd], false, 0.25, 0.0);
+        push(&t("attn_v.bias"), &[2 * hd], false, 0.2, 0.0);
+        push(&t("attn_output.weight"), &[4 * hd, e], false, 0.25, 0.0);
+        push(&t("attn_output.bias"), &[e], false, 0.2, 0.0);
+        push(&t("attn_sinks.weight"), &[4], false, 1.0, 0.0);
+        push(&t("ffn_gate_inp.weight"), &[e, 8], false, 0.6, 0.0);
+        push(&t("ffn_gate_inp.bias"), &[8], false, 0.3, 0.0);
+        push(&t("ffn_gate_exps.weight"), &[e, 32, 8], true, 0.5, 0.0);
+        push(&t("ffn_gate_exps.bias"), &[32, 8], false, 0.3, 0.0);
+        push(&t("ffn_up_exps.weight"), &[e, 32, 8], true, 0.5, 0.0);
+        push(&t("ffn_up_exps.bias"), &[32, 8], false, 0.3, 0.0);
+        push(&t("ffn_down_exps.weight"), &[32, e, 8], true, 0.5, 0.0);
+        push(&t("ffn_down_exps.bias"), &[e, 8], false, 0.3, 0.0);
+    }
+    for (name, dims) in &o.extra {
+        specs.push((name.clone(), dims.clone(), false, 0.2, 0.0));
+    }
+    let mut ts: Vec<TensorSpec> = Vec::new();
+    for (name, dims, exp, scale, offset) in specs {
+        if o.omit.contains(&name) {
+            continue;
+        }
+        let n: usize = dims.iter().product::<u64>() as usize;
+        let (ty, data) = if exp && o.mxfp4 {
+            (GgmlType::Mxfp4, mxfp4_bytes(&mut r, n))
+        } else {
+            (GgmlType::F32, f32_bytes(&mut r, n, scale, offset))
+        };
+        ts.push(TensorSpec {
+            name,
+            dims,
+            ty,
+            data,
+        });
+    }
+    write_gguf(&meta, &ts, 32)
 }

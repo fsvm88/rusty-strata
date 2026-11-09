@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::attention::{KvCache, KvFormat, KvStore};
 use crate::deltanet::LinearState;
+use crate::gptoss::GptOss;
 use crate::mixtral::Mixtral;
 use crate::model::{LayerState, ModelError, Qwen35Moe, SeqState};
 use crate::model4::{Qwen4Exp, SeqState4};
@@ -24,6 +25,7 @@ const KIND_QWEN4: u8 = 2;
 const KIND_QWEN3MOE: u8 = 3;
 const KIND_QWEN2MOE: u8 = 4;
 const KIND_MIXTRAL: u8 = 5;
+const KIND_GPTOSS: u8 = 6;
 
 /// Why a session file cannot be used.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -289,6 +291,12 @@ impl Slot {
         Self::encode_seq(model_id, KIND_MIXTRAL, ids, st, logits)
     }
 
+    /// Encodes a `gpt-oss` session (S17e-R009): its state is the attention-only [`SeqState`].
+    #[must_use]
+    pub fn encode_gptoss(model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8> {
+        Self::encode_seq(model_id, KIND_GPTOSS, ids, st, logits)
+    }
+
     /// Encodes a `qwen4exp` session.
     #[must_use]
     pub fn encode_qwen4(model_id: &str, ids: &[u32], st: &SeqState4, logits: &[f32]) -> Vec<u8> {
@@ -383,6 +391,14 @@ impl Slot {
     /// [`SlotError::Mismatch`].
     pub fn into_mixtral(self, m: &Mixtral) -> Result<SeqState, SlotError> {
         self.into_seq(KIND_MIXTRAL, m.hp.head_dim, m.hp.n_head_kv, m.new_state())
+    }
+
+    /// Binds the state to a `gpt-oss` model, checking its shape (S17e-R009).
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`].
+    pub fn into_gptoss(self, m: &GptOss) -> Result<SeqState, SlotError> {
+        self.into_seq(KIND_GPTOSS, m.hp.head_dim, m.hp.n_head_kv, m.new_state())
     }
 
     /// As [`Slot::into_qwen3`], with the model's shape given instead of a CPU model (`n_layer`, `head_dim` and

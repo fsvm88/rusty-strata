@@ -125,6 +125,23 @@ fn auto_on_dense_llama_falls_back_and_names_the_device_architectures() {
     );
 }
 
+// covers S17e-R011
+#[test]
+fn gpt_oss_has_no_device_path_and_auto_names_why() {
+    // MXFP4 has no device kernel and the window/sink attention is not on the device: the refusal names the architecture
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "gpt-oss");
+    let hook: Vec<String> = Vec::new();
+    for kind in [DeviceKind::Auto, DeviceKind::Gpu] {
+        let r = reason(choose(&request(kind, &p, &hook), Probe::Real));
+        assert!(matches!(r, Refusal::Architecture(_)), "{kind:?}: {r:?}");
+        assert!(r.to_string().contains("gpt-oss has no device path"), "{r}");
+    }
+    // `hip` is refused too (by the HIP engine's own architecture check once the file is opened, or earlier); never chosen
+    let hip = choose(&request(DeviceKind::Hip, &p, &hook), Probe::Real);
+    assert!(hip.is_err(), "hip must not take gpt-oss");
+}
+
 // covers S19-R070, S19-R099
 #[test]
 fn gpu_on_qwen35moe_passes_the_architecture_check() {

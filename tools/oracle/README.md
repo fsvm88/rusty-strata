@@ -322,3 +322,27 @@ STRATA_TEST_QWEN35=<the same file> STRATA_ORACLE_DUMPS="$SCRATCH/dumps35" \
 `dump_tensors` uses llama.cpp's default context (F16 K/V, flash attention auto), which is why `qwen35moe_oracle.rs`
 defaults to `KvFormat::F16`; see "About `dump_tensors`" for the F32 variant. A dump directory is a few tens of megabytes
 and is not committed.
+
+## 10. gpt-oss fixtures (S17e-R010)
+
+Same harness (`oracle_qwen3moe.c`, unchanged), same libllama build and token list as sections 1-9. The three GGUFs come from the
+`gptoss_oracle` writer test (`general.architecture = gpt-oss`; cases `f32`, `mxfp4` = MXFP4 expert stacks, `yarn` = YaRN rope scaling);
+each fixture `testdata/oracle/gptoss_synth_<case>_f32.txt` has the `#` header of section 2 with its own `gguf_sha256` and byte count:
+
+```sh
+mkdir -p "$SCRATCH/oracle/go"
+STRATA_ORACLE_GGUF_DIR="$SCRATCH/oracle/go" \
+  cargo test -q -p strata-engine --test gptoss_oracle -- --exact write_oracle_ggufs --ignored
+for c in f32 mxfp4 yarn; do
+  "$SCRATCH/oracle/oracle_qwen3moe" "$SCRATCH/oracle/go/gptoss_synth_$c.gguf" 5 17 3 90 41 41 8 63 2 \
+    > "$SCRATCH/oracle/go/$c.body" 2> "$SCRATCH/oracle/go/$c.log"
+done
+```
+
+Check with `cargo test -p strata-engine --test gptoss_oracle`. Measured worst absolute logit differences: F32 8.1e-6, MXFP4 1.4e-6,
+YaRN 1.2e-5 (nine positions, 96 logits each). The synthetic model uses a sliding window of 4 positions so the window bites from position 4.
+Mutation checks (run and reverted): no window gives 485 mismatches, no sink 865, swiglu alpha 1.7 instead of 1.702 484, the
+window pattern flipped 636.
+
+`testdata/quant/mxfp4.bin` (S01-R028) comes from `gen_quant_fixtures.c` with MXFP4 appended to its type list; regenerating all fifteen
+files with the same build reproduced the fourteen older ones byte for byte.
