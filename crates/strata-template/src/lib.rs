@@ -53,7 +53,69 @@ fn py_str(value: &Value) -> String {
     }
 }
 
+/// Python's `repr` of a string: single quotes unless the text holds `'` and no `"`; backslash, the quote and the C0 escapes.
+fn py_repr_str(s: &str) -> String {
+    let quote = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(quote);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// Python's `repr` of a template value: what `{{ list_or_mapping }}` prints (`str(list)` shows its items by `repr`).
+fn py_repr(value: &Value) -> String {
+    match value.kind() {
+        ValueKind::String => py_repr_str(value.as_str().unwrap_or_default()),
+        ValueKind::Bool => if value.is_true() { "True" } else { "False" }.to_owned(),
+        ValueKind::Seq | ValueKind::Iterable => {
+            let items: Vec<String> = value
+                .try_iter()
+                .map_or_else(|_| Vec::new(), |it| it.map(|v| py_repr(&v)).collect());
+            format!("[{}]", items.join(", "))
+        }
+        ValueKind::Map => {
+            let items: Vec<String> = value.try_iter().map_or_else(
+                |_| Vec::new(),
+                |it| {
+                    it.map(|k| {
+                        let v = value.get_item(&k).unwrap_or(Value::UNDEFINED);
+                        format!("{}: {}", py_repr(&k), py_repr(&v))
+                    })
+                    .collect()
+                },
+            );
+            format!("{{{}}}", items.join(", "))
+        }
+        _ => py_str(value),
+    }
+}
+
 fn py_formatter(out: &mut minijinja::Output, state: &State, value: &Value) -> Result<(), Error> {
+    if matches!(value.kind(), ValueKind::Seq | ValueKind::Map) {
+        return out
+            .write_str(&py_repr(value))
+            .map_err(|_| Error::new(ErrorKind::WriteFailure, "write failed"));
+    }
     if matches!(value.kind(), ValueKind::None | ValueKind::Number) {
         return out
             .write_str(&py_str(value))
@@ -86,6 +148,108 @@ fn tojson(value: Value, kwargs: Kwargs) -> Result<String, Error> {
     Ok(py_json::dumps(&json, indent, sort_keys.unwrap_or(false)))
 }
 
+/// Days since 1970-01-01 to (year, month, day) in the proleptic Gregorian calendar (Hinnant's `civil_from_days`).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Python `time.strftime` for the specifiers chat templates use (`%Y %y %m %d %e %H %M %S %j %b %B %a %A %p %I %%`) at `unix`
+/// seconds, UTC. Any other specifier is an error rather than a guess.
+fn strftime(fmt: &str, unix: i64) -> Result<String, Error> {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    let (hh, mm, ss) = (secs / 3600, secs % 3600 / 60, secs % 60);
+    let wday = (days + 4).rem_euclid(7) as usize; // 1970-01-01 was a Thursday
+    let yday = days - (days_from_civil(y, 1, 1)) + 1;
+    let mut out = String::new();
+    let mut it = fmt.chars();
+    while let Some(c) = it.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('Y') => out.push_str(&y.to_string()),
+            Some('y') => out.push_str(&format!("{:02}", y.rem_euclid(100))),
+            Some('m') => out.push_str(&format!("{m:02}")),
+            Some('d') => out.push_str(&format!("{d:02}")),
+            Some('e') => out.push_str(&format!("{d:2}")),
+            Some('H') => out.push_str(&format!("{hh:02}")),
+            Some('I') => out.push_str(&format!("{:02}", if hh % 12 == 0 { 12 } else { hh % 12 })),
+            Some('M') => out.push_str(&format!("{mm:02}")),
+            Some('S') => out.push_str(&format!("{ss:02}")),
+            Some('p') => out.push_str(if hh < 12 { "AM" } else { "PM" }),
+            Some('j') => out.push_str(&format!("{yday:03}")),
+            Some('b') => out.push_str(&MONTHS[m as usize - 1][..3]),
+            Some('B') => out.push_str(MONTHS[m as usize - 1]),
+            Some('a') => out.push_str(&DAYS[wday][..3]),
+            Some('A') => out.push_str(DAYS[wday]),
+            Some('%') => out.push('%'),
+            other => {
+                return Err(Error::new(
+                    ErrorKind::InvalidOperation,
+                    format!(
+                        "strftime_now: unsupported specifier %{}",
+                        other.unwrap_or(' ')
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Days since 1970-01-01 of a civil date (Hinnant's `days_from_civil`).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = i64::from(if m > 2 { m - 3 } else { m + 9 });
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `from_json`: parses a JSON string (the template's `arguments` given as text).
+fn from_json(text: String) -> Result<Value, Error> {
+    serde_json::from_str::<serde_json::Value>(&text)
+        .map(Value::from_serialize)
+        .map_err(|e| Error::new(ErrorKind::InvalidOperation, format!("from_json: {e}")))
+}
+
 /// A compiled chat template.
 pub struct ChatTemplate {
     env: Environment<'static>,
@@ -99,7 +263,40 @@ impl ChatTemplate {
     /// # Errors
     /// [`TemplateError::Compile`].
     pub fn new(source: &str) -> Result<Self, TemplateError> {
+        Self::new_at(source, None)
+    }
+
+    /// As [`Self::new`], with `strftime_now` (the date some templates print, e.g. gpt-oss's "Current date") reading
+    /// `now_unix` seconds (UTC) instead of the system clock. For reproducible renders.
+    ///
+    /// # Errors
+    /// [`TemplateError::Compile`].
+    pub fn new_at(source: &str, now_unix: Option<i64>) -> Result<Self, TemplateError> {
         let mut env = Environment::new();
+        env.add_function(
+            "strftime_now",
+            move |fmt: String| -> Result<String, Error> {
+                let now = now_unix.unwrap_or_else(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64)
+                });
+                strftime(&fmt, now)
+            },
+        );
+        env.add_filter("from_json", from_json);
+        // Jinja's `length` of an undefined value is 0 (Python's `len(Undefined)`); minijinja raises
+        env.add_filter("length", |v: Value| -> Result<usize, Error> {
+            if v.is_undefined() {
+                return Ok(0);
+            }
+            v.len().ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidOperation,
+                    format!("cannot calculate length of value of type {}", v.kind()),
+                )
+            })
+        });
         env.set_trim_blocks(true);
         env.set_lstrip_blocks(true);
         env.set_keep_trailing_newline(false);

@@ -76,6 +76,6 @@ DeepSeek V3 uses this same architecture name; V3.2 (`deepseek32`) is [S17g](S17g
   temperature scaling** (`attention.temperature_scale`) are not implemented. A file relying on them is refused only where a key or tensor says so;
   the GLM default (sigmoid when `expert_gating_func` is absent) is *not* applied here, so such a file would run with softmax: write the key.
 - **U6 The DeepSeek tokenizer** (`pre` values `deepseek-llm`, `deepseek-coder`, `deepseek-v3`) is built (S02-R048): splits equal
-  llama.cpp's, ids equal on its llm and coder vocabularies; `deepseek-v3` has no vocabulary to check ids against, and no DeepSeek chat template
-  has been run against a real file.
+  llama.cpp's, ids equal on its llm and coder vocabularies; `deepseek-v3` has no vocabulary to check ids against, and the DeepSeek chat templates (V3.1, V3.2, V4, V4-Flash, R1-Distill-Qwen) render byte-identically to the Python reference (S03-R012)
+  but have not been run against a real file or vocabulary (special tokens such as `<｜User｜>` unchecked).
 - **U7 No device path** (wgpu, HIP): refused by architecture.
