@@ -61,3 +61,32 @@ fn llama_bpe_digit_runs_and_ignore_merges_are_visible_in_the_ids() {
     assert_eq!(llama.encode("xy", true).unwrap(), vec![259]);
     assert_eq!(qwen2.encode("xy", true).unwrap(), vec![120, 121]);
 }
+
+// covers S02-R047
+#[test]
+fn gpt_4o_ids_match_llama_cpp_over_the_synthetic_vocabulary() {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/tokenizer/pre_synth_gpt4o.json");
+    let f: serde_json::Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
+    let (tokens, merges) = (strings(&f["tokens"]), strings(&f["merges"]));
+    let cases = f["cases"].as_array().unwrap();
+    assert!(cases.len() >= 40);
+    for pre in ["gpt-4o", "qwen2"] {
+        let t = Tokenizer::new(tokens.clone(), merges.clone(), None, pre).unwrap();
+        for c in cases {
+            let text = c["text"].as_str().unwrap();
+            let want: Vec<u32> = c["ids"][pre]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_u64().unwrap() as u32)
+                .collect();
+            assert_eq!(t.encode(text, true).unwrap(), want, "{pre} on {text:?}");
+        }
+    }
+    // the split is visible: `HelloWorld` is two pre-tokens under gpt-4o and one under qwen2
+    let g = Tokenizer::new(tokens.clone(), merges.clone(), None, "gpt-4o").unwrap();
+    let q = Tokenizer::new(tokens, merges, None, "qwen2").unwrap();
+    assert_eq!(g.encode("HelloWorld", true).unwrap(), vec![260, 264]);
+    assert_ne!(q.encode("HelloWorld", true).unwrap(), vec![260, 264]);
+}

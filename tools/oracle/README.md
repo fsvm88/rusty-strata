@@ -123,7 +123,9 @@ gcc -O2 -Wall -Wextra -I"$SRC/include" -I"$SRC/ggml/include" tools/oracle/tokeni
 - `gen_pre_synth.py TOKENIZE_BATCH SRC_DIR WORKDIR OUT` writes `testdata/tokenizer/pre_synth.json` (synthetic vocabulary;
   the CI test `tests/pre_synth.rs` needs no model).
 - `gen_pretok_variants.py OUT` writes `testdata/tokenizer/pretok_variants.json` from Python `regex` over the llama.cpp
-  patterns (no libllama needed).
+  patterns (no libllama needed); it includes `gpt-4o` (S02-R047).
+- `gen_pre_synth_gpt4o.py TOKENIZE_BATCH SRC_DIR WORKDIR OUT` writes `testdata/tokenizer/pre_synth_gpt4o.json` (libllama ids for `gpt-4o` and
+  `qwen2` over a synthetic vocabulary whose merges show the case split).
 
 The two llama.cpp-derived files (`pre_golden.json`, `pre_synth.json`) record the sha256 of llama.cpp's `src/llama-vocab.cpp`,
 `src/unicode.cpp`, `src/unicode.h` and `src/llama-vocab.h`; `pre_golden.json` also records the source GGUF size and the vocabulary

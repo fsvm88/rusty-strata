@@ -69,6 +69,4 @@ Plain grouped-query attention plus a routed MoE, like `qwen3moe` and Mixtral, wi
 - **U4 `expert_gating_func` is not read** (llama.cpp does not read it for this architecture either).
 - **U5 The MXFP4 dot follows ggml's generic kernel order**, not its AVX2 order (S01-R028); measured difference 1.4e-6 on the synthetic file.
 - **U6 No device path** (wgpu, HIP): refused by architecture.
-- **U7 Tokenizer and chat template are not built.** A real gpt-oss file uses `tokenizer.ggml.pre = gpt-4o` (the o200k pattern), which
-  the registry (S02-R016) refuses with a typed error naming it, and the Harmony chat format. The tests use the gpt2 test vocabulary. Until a
-  tokenizer exists, the CPU engine cannot serve a real gpt-oss file end to end.
+- **U7 Tokenizer partly built.** The `gpt-4o` pre-tokenizer (the one a real gpt-oss file names) exists (S02-R047, checked against llama.cpp over a synthetic vocabulary and against Python `regex` on 1528 splits). Not built or checked: a real gpt-oss vocabulary (its special tokens `<|start|>`, `<|channel|>`, `<|message|>`, ...) and the Harmony chat template; the template engine (S03) has not been run on that template.

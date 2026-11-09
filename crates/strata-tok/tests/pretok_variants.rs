@@ -14,12 +14,13 @@ fn fixture() -> serde_json::Value {
 
 // covers S02-R017
 // covers S02-R018
+// covers S02-R047
 #[test]
 fn splits_match_the_llama_cpp_patterns() {
     let f = fixture();
     let cases = f["cases"].as_array().unwrap();
     assert!(cases.len() > 1500, "fixture too small: {}", cases.len());
-    for name in ["qwen2", "llama-bpe"] {
+    for name in ["qwen2", "llama-bpe", "gpt-4o"] {
         for c in cases {
             let text = c["text"].as_str().unwrap();
             let want: Vec<&str> = c[name]
@@ -36,10 +37,11 @@ fn splits_match_the_llama_cpp_patterns() {
 
 // covers S02-R017
 // covers S02-R018
+// covers S02-R047
 #[test]
 fn registry_regex_is_the_fixture_pattern() {
     let f = fixture();
-    for name in ["qwen2", "llama-bpe"] {
+    for name in ["qwen2", "llama-bpe", "gpt-4o"] {
         let spec = registry().iter().find(|s| s.name == name).unwrap();
         assert_eq!(spec.regex, f["patterns"][name].as_str().unwrap(), "{name}");
     }

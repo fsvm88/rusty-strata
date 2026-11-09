@@ -16,24 +16,36 @@ pub(crate) struct Variant {
     pub(crate) marks_are_letters: bool,
     /// Digits per number pre-token: `\p{N}` is 1 (qwen35, qwen2); `\p{N}{1,3}` is 3 (llama-bpe).
     pub(crate) max_digits: usize,
+    /// `true`: the case-aware word alternation of `gpt-4o` (S02-R047); the other fields are then unused.
+    pub(crate) gpt4o: bool,
 }
 
 /// `qwen35` (S02-R004).
 pub(crate) const QWEN35: Variant = Variant {
     marks_are_letters: true,
     max_digits: 1,
+    gpt4o: false,
 };
 
 /// `qwen2` (S02-R017): `\p{L}+` letters, single digits.
 pub(crate) const QWEN2: Variant = Variant {
     marks_are_letters: false,
     max_digits: 1,
+    gpt4o: false,
 };
 
 /// `llama-bpe` (S02-R018): as `qwen2`, but digit runs of up to three.
 pub(crate) const LLAMA3: Variant = Variant {
     marks_are_letters: false,
     max_digits: 3,
+    gpt4o: false,
+};
+
+/// `gpt-4o` (S02-R047).
+pub(crate) const GPT4O: Variant = Variant {
+    marks_are_letters: false,
+    max_digits: 3,
+    gpt4o: true,
 };
 
 impl Variant {
@@ -84,6 +96,9 @@ pub(crate) fn split(v: Variant, text: &str) -> Vec<&str> {
 }
 
 fn match_at(v: Variant, s: &str) -> usize {
+    if v.gpt4o {
+        return match_gpt4o(s);
+    }
     // 1. contractions
     let n = contraction(s);
     if n > 0 {
@@ -126,6 +141,14 @@ fn match_at(v: Variant, s: &str) -> usize {
     }
     // 5-7. whitespace
     if is_space(c) {
+        return whitespace(s, c);
+    }
+    c.len_utf8()
+}
+
+/// Alternatives 5-7: `\s*[\r\n]+`, `\s+(?!\S)`, `\s+` at a whitespace character `c` (else one character).
+fn whitespace(s: &str, c: char) -> usize {
+    if is_space(c) {
         let ws = run_len(s, is_space);
         // 5. \s*[\r\n]+ : up to and including the last newline of the run
         if let Some(last_nl) = s[..ws].rfind(['\r', '\n']) {
@@ -143,4 +166,84 @@ fn match_at(v: Variant, s: &str) -> usize {
         return ws;
     }
     c.len_utf8()
+}
+
+/// `gpt-4o` (S02-R047): the case-aware word alternation of llama.cpp's `LLAMA_VOCAB_PRE_TYPE_GPT4O`, then digit runs of
+/// up to three, punctuation runs (a trailing `[\r\n/]*`) and whitespace.
+///
+/// The two word alternatives are
+/// `[^\r\n\p{L}\p{N}]?((?=\p{L})[^a-z])*((?=\p{L})[^A-Z])+(?:'[sS]|...)?` and
+/// `[^\r\n\p{L}\p{N}]?((?=\p{L})[^a-z])+((?=\p{L})[^A-Z])*(?:'[sS]|...)?`.
+/// With `U` the letters that are not `a-z` and `L` the letters that are not `A-Z`: the first is `U* L+`, the second `U+ L*`,
+/// each after an optional prefix character that is not a newline, letter or number. Uppercase ASCII letters are only `U`,
+/// lowercase ASCII only `L`, every other letter (caseless scripts, accented letters) both.
+pub(crate) fn match_gpt4o(s: &str) -> usize {
+    let c = s.chars().next().expect("non-empty");
+    let word = word_gpt4o(s);
+    if word > 0 {
+        return word;
+    }
+    // numbers: up to three
+    if is_number(c) {
+        return s
+            .chars()
+            .take(3)
+            .take_while(|&x| is_number(x))
+            .map(char::len_utf8)
+            .sum();
+    }
+    // ` ?[^\s\p{L}\p{N}]+[\r\n/]*` (marks are punctuation here)
+    {
+        let lead = usize::from(c == ' ');
+        let rest = &s[lead..];
+        let punct = run_len(rest, |x| !is_space(x) && !is_letter(x) && !is_number(x));
+        if punct > 0 {
+            let tail = rest[punct..]
+                .chars()
+                .take_while(|&x| is_nl(x) || x == '/')
+                .count();
+            return lead + punct + tail; // `\r`, `\n` and `/` are one byte each
+        }
+    }
+    whitespace(s, c)
+}
+
+/// The two case-aware word alternatives with their optional prefix and trailing contraction, or 0.
+fn word_gpt4o(s: &str) -> usize {
+    let upper = |c: char| is_letter(c) && !c.is_ascii_lowercase();
+    let lower = |c: char| is_letter(c) && !c.is_ascii_uppercase();
+    let c = s.chars().next().expect("non-empty");
+    // the optional prefix: greedy, and without it the match would have to start at a letter, which `c` is not
+    let start = if !is_nl(c) && !is_letter(c) && !is_number(c) {
+        c.len_utf8()
+    } else {
+        0
+    };
+    let body = &s[start..];
+    // U* L+ : the longest run of U, then the last position in that run (or just after it) where an L begins
+    let u_chars: Vec<(usize, char)> = body.char_indices().take_while(|&(_, x)| upper(x)).collect();
+    let after_u = u_chars.last().map_or(0, |&(i, x)| i + x.len_utf8());
+    let mut found = None;
+    // k = number of U characters consumed before the L run; greedy U* backtracks from the longest
+    let tail_first = body[after_u..].chars().next();
+    if tail_first.is_some_and(lower) {
+        found = Some(after_u);
+    } else {
+        for &(i, x) in u_chars.iter().rev() {
+            if lower(x) {
+                found = Some(i);
+                break;
+            }
+        }
+    }
+    let end = if let Some(at) = found {
+        // alternative 1: L+ from `at`
+        at + run_len(&body[at..], lower)
+    } else if !u_chars.is_empty() {
+        // alternative 2: U+ L*
+        after_u + run_len(&body[after_u..], lower)
+    } else {
+        return 0;
+    };
+    start + end + contraction(&body[end..])
 }
