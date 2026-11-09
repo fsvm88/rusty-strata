@@ -13,10 +13,11 @@ use strata_gguf::vecdot::has_kernel;
 use strata_gguf::{GgmlType, GgufError, dequantize_row};
 
 /// (id, type, elems per block, bytes per block) as written in S01's block-format table and R021-R023, R026, R027.
-const S01_TYPES: [(u32, GgmlType, usize, usize); 18] = [
+const S01_TYPES: [(u32, GgmlType, usize, usize); 19] = [
     (0, GgmlType::F32, 1, 4),
     (1, GgmlType::F16, 1, 2),
     (30, GgmlType::Bf16, 1, 2),
+    (26, GgmlType::I32, 1, 4),
     (39, GgmlType::Mxfp4, 32, 17),
     (8, GgmlType::Q8_0, 32, 34),
     (10, GgmlType::Q2K, 256, 84),
@@ -34,6 +35,7 @@ const S01_TYPES: [(u32, GgmlType, usize, usize); 18] = [
     (42, GgmlType::Q2_0, 64, 18),
 ];
 
+// covers S01-R029
 // covers S17-R007
 #[test]
 fn s01_types_have_spec_geometry_and_are_the_only_supported_ids() {
@@ -217,4 +219,18 @@ fn expert_ffn_runs_every_s01_type_within_its_tolerance_of_the_f64_reference() {
         );
         eprintln!("S08-R014 {ty:?}: worst relative error {worst:.3e}");
     }
+}
+
+// covers S01-R029
+#[test]
+fn i32_tables_read_back_as_exact_floats() {
+    let vals = [0i32, 1, -1, 7, -123_456, 16_777_216, i32::MIN + 1];
+    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut out = vec![f32::NAN; vals.len()];
+    dequantize_row(GgmlType::I32, &bytes, &mut out).unwrap();
+    for (o, v) in out.iter().zip(vals) {
+        assert_eq!(*o, v as f32);
+    }
+    // a length that is not a whole number of values is a typed error
+    assert!(dequantize_row(GgmlType::I32, &bytes[..9], &mut out[..2]).is_err());
 }

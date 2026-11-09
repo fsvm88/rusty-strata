@@ -41,6 +41,8 @@ pub enum GgmlType {
     Mxfp4,
     /// Strata/PrismML 2-bit blocks of 64 (id 42).
     Q2_0,
+    /// 32-bit signed integers (id 26): index tables such as DeepSeek V4's `ffn_gate_tid2eid`, not weights (S01-R029).
+    I32,
 }
 
 impl GgmlType {
@@ -66,6 +68,7 @@ impl GgmlType {
             23 => Self::Iq4Xs,
             29 => Self::Iq1M,
             30 => Self::Bf16,
+            26 => Self::I32,
             39 => Self::Mxfp4,
             42 => Self::Q2_0,
             _ => return Err(GgufError::UnknownType { id, tensor: None }),
@@ -92,6 +95,7 @@ impl GgmlType {
             Self::Iq4Xs => 23,
             Self::Iq1M => 29,
             Self::Bf16 => 30,
+            Self::I32 => 26,
             Self::Mxfp4 => 39,
             Self::Q2_0 => 42,
         }
@@ -101,7 +105,7 @@ impl GgmlType {
     #[must_use]
     pub fn block_elems(self) -> usize {
         match self {
-            Self::F32 | Self::F16 | Self::Bf16 => 1,
+            Self::F32 | Self::F16 | Self::Bf16 | Self::I32 => 1,
             Self::Q8_0 | Self::Iq4Nl | Self::Mxfp4 => 32,
             Self::Q2_0 => 64,
             Self::Q2K
@@ -122,7 +126,7 @@ impl GgmlType {
     #[must_use]
     pub fn block_bytes(self) -> usize {
         match self {
-            Self::F32 => 4,
+            Self::F32 | Self::I32 => 4,
             Self::F16 | Self::Bf16 => 2,
             Self::Q8_0 => 34,
             Self::Iq4Nl | Self::Q2_0 => 18,
@@ -162,6 +166,7 @@ impl GgmlType {
             Self::Iq1M => "IQ1_M",
             Self::Bf16 => "BF16",
             Self::Mxfp4 => "MXFP4",
+            Self::I32 => "I32",
             Self::Q2_0 => "Q2_0",
         }
     }

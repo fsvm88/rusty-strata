@@ -74,6 +74,13 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
             }
             return Ok(());
         }
+        // integer tables read as floats (exact below 2^24); they are lookup tables, not weights
+        GgmlType::I32 => {
+            for (b, y) in src.as_chunks::<4>().0.iter().zip(dst.iter_mut()) {
+                *y = i32::from_le_bytes(*b) as f32;
+            }
+            return Ok(());
+        }
         GgmlType::Bf16 => {
             for (b, y) in src.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
                 *y = f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16);
@@ -85,6 +92,7 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
     for (b, y) in src.chunks_exact(bb).zip(dst.chunks_exact_mut(be)) {
         match ty {
             GgmlType::F32 => y[0] = f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            GgmlType::I32 => y[0] = i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32,
             GgmlType::F16 => y[0] = rd_f16(b, 0),
             GgmlType::Bf16 => y[0] = f32::from_bits(u32::from(rd_u16(b, 0)) << 16),
             GgmlType::Q8_0 => q8_0(b, y),

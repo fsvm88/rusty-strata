@@ -139,6 +139,7 @@ fn payload(r: &mut Rng, ty: GgmlType, n: usize, scale: f32) -> Vec<u8> {
         GgmlType::Q2K => blocks_q2k(r, n),
         GgmlType::Q3K => blocks_q3k(r, n),
         GgmlType::Mxfp4 => unreachable!("MXFP4 has no device fixture (CPU engine only)"),
+        GgmlType::I32 => unreachable!("an integer table has no device fixture"),
     }
 }
 

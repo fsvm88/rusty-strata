@@ -956,6 +956,9 @@ impl Mat {
             GgmlType::Mxfp4 => Err(HipError::Invalid(
                 "MXFP4 weights have no HIP kernel (gpt-oss runs on the CPU engine only)".into(),
             )),
+            GgmlType::I32 => Err(HipError::Invalid(
+                "an integer index table is not a weight matrix".into(),
+            )),
             GgmlType::Iq4Nl | GgmlType::Q2_0 => {
                 let (d, qs) = q8.ok_or_else(|| {
                     HipError::Invalid(
