@@ -32,20 +32,26 @@ struct DIndexer {
 
 /// One layer's feed-forward network on the device.
 enum DFfn {
-    Dense {
-        gate: Mat,
-        up: Mat,
-        down: Mat,
-    },
-    Moe {
-        router: Mat,
-        gate: Mat,
-        up: Mat,
-        down: Mat,
-        sh_gate: Mat,
-        sh_up: Mat,
-        sh_down: Mat,
-    },
+    Dense(Box<DDense>),
+    Moe(Box<DMoe>),
+}
+
+/// A dense layer's matrices.
+struct DDense {
+    gate: Mat,
+    up: Mat,
+    down: Mat,
+}
+
+/// A MoE layer's matrices: the router, the routed experts and the shared expert.
+struct DMoe {
+    router: Mat,
+    gate: Mat,
+    up: Mat,
+    down: Mat,
+    sh_gate: Mat,
+    sh_up: Mat,
+    sh_down: Mat,
 }
 
 /// One device layer.
@@ -81,6 +87,59 @@ struct Work {
     logits: Buffer,
     q8d: Buffer,
     q8s: Buffer,
+}
+
+/// The number of leading layers whose device weights fit `budget` bytes (a 64 MiB scratch allowance included; the embedding, the
+/// head and the host-side absorbed attention tensors are not counted, they stay with the CPU engine). `n_layer` when the whole
+/// stack fits.
+///
+/// # Errors
+/// [`HipError::Unsupported`] when the first layer alone is over the budget.
+pub fn plan_split(set: &GgufSet, budget: u64) -> Result<usize, HipError> {
+    let cpu = Deepseek2::load(set).map_err(model_error)?;
+    let bytes = |name: &str| -> u64 {
+        set.tensor_info(name).map_or(0, |i| {
+            (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
+        })
+    };
+    let mut used = 64u64 << 20;
+    for il in 0..cpu.hp.n_layer {
+        let mut layer = 0u64;
+        for s in [
+            "attn_norm.weight",
+            "attn_q.weight",
+            "attn_q_a.weight",
+            "attn_q_b.weight",
+            "attn_kv_a_mqa.weight",
+            "attn_output.weight",
+            "ffn_norm.weight",
+            "ffn_gate.weight",
+            "ffn_up.weight",
+            "ffn_down.weight",
+            "ffn_gate_inp.weight",
+            "ffn_gate_exps.weight",
+            "ffn_up_exps.weight",
+            "ffn_down_exps.weight",
+            "ffn_gate_shexp.weight",
+            "ffn_up_shexp.weight",
+            "ffn_down_shexp.weight",
+            "indexer.attn_q_b.weight",
+            "indexer.attn_k.weight",
+            "indexer.proj.weight",
+        ] {
+            layer += bytes(&format!("blk.{il}.{s}"));
+        }
+        if used + layer > budget {
+            if il == 0 {
+                return Err(HipError::Unsupported(format!(
+                    "one deepseek2 layer needs {layer} bytes and the HIP budget is {budget}"
+                )));
+            }
+            return Ok(il);
+        }
+        used += layer;
+    }
+    Ok(cpu.hp.n_layer)
 }
 
 /// A `deepseek2` / `deepseek32` model with its leading layers on the device.
@@ -153,15 +212,15 @@ impl<'a> HipDeepseek2<'a> {
                 None => None,
             };
             let ffn = if il < hp.n_dense_lead {
-                DFfn::Dense {
+                DFfn::Dense(Box::new(DDense {
                     gate: Mat::load(&hip, set, &t("ffn_gate.weight"), e, hp.n_ff, 1)?,
                     up: Mat::load(&hip, set, &t("ffn_up.weight"), e, hp.n_ff, 1)?,
                     down: Mat::load(&hip, set, &t("ffn_down.weight"), hp.n_ff, e, 1)?,
-                }
+                }))
             } else {
                 let (ne, nff) = (hp.n_expert, hp.n_ff_exp);
                 let shared = nff * hp.n_expert_shared;
-                DFfn::Moe {
+                DFfn::Moe(Box::new(DMoe {
                     router: Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?,
                     gate: Mat::load_expert(&hip, set, &t("ffn_gate_exps.weight"), e, nff, ne)?,
                     up: Mat::load_expert(&hip, set, &t("ffn_up_exps.weight"), e, nff, ne)?,
@@ -169,7 +228,7 @@ impl<'a> HipDeepseek2<'a> {
                     sh_gate: Mat::load(&hip, set, &t("ffn_gate_shexp.weight"), e, shared, 1)?,
                     sh_up: Mat::load(&hip, set, &t("ffn_up_shexp.weight"), e, shared, 1)?,
                     sh_down: Mat::load(&hip, set, &t("ffn_down_shexp.weight"), shared, e, 1)?,
-                }
+                }))
             };
             layers.push(DLayer {
                 attn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_norm.weight"), e)?)?,
@@ -327,21 +386,23 @@ impl<'a> HipDeepseek2<'a> {
             hip.add_inplace(&w.mixed, &w.x, e)?;
             hip.rms_norm(&w.mixed, &layer.ffn_norm, e, eps, &w.cur)?;
             match &layer.ffn {
-                DFfn::Dense { gate, up, down } => {
+                DFfn::Dense(d) => {
+                    let DDense { gate, up, down } = &**d;
                     Self::mv(hip, w, gate, &w.cur, &w.gate)?;
                     Self::mv(hip, w, up, &w.cur, &w.up)?;
                     hip.silu_mul(&w.gate, &w.up, hp.n_ff)?;
                     Self::mv(hip, w, down, &w.gate, &w.ffn)?;
                 }
-                DFfn::Moe {
-                    router,
-                    gate,
-                    up,
-                    down,
-                    sh_gate,
-                    sh_up,
-                    sh_down,
-                } => {
+                DFfn::Moe(moe) => {
+                    let DMoe {
+                        router,
+                        gate,
+                        up,
+                        down,
+                        sh_gate,
+                        sh_up,
+                        sh_down,
+                    } = &**moe;
                     Self::mv(hip, w, router, &w.cur, &w.logits)?;
                     let logits = hip.download_f32(&w.logits, hp.n_expert)?;
                     let (sel, weights) = self
