@@ -1,10 +1,17 @@
-//! The other attention-only MoE architectures on the HIP device: `qwen2moe` and `mixtral` (spec S11-R013, ADR 0019).
+//! The attention-only MoE architectures on the HIP device: `qwen3moe`, `qwen2moe` and `mixtral` (spec S11-R013,
+//! ADRs 0009 and 0019).
 //!
-//! These share `qwen3moe`'s graph (RMS norm, GQA decode attention, softmax router + top-k, SwiGLU experts) with three
-//! differences: `qwen2moe` adds QKV biases, a shared expert with a `silu(z)/z` gate and unnormalised top-k weights, and
-//! `mixtral` uses NORM (adjacent-pair) RoPE and renormalised weights; neither has QK norm. The kernels are the same
-//! exact ones (`Mat`, attention, softmax, SiLU), plus a rotate-only kernel for the no-QK-norm path and the router's
-//! `norm` flag. The layer split, budget plan, host embedding rows and CPU tail are the same as `qwen3moe`.
+//! The tensors are uploaded once; a token's graph is the CPU engine's with the same arithmetic orders: exact
+//! F32/F16/BF16/Q8_0 matvecs, the CPU's RMS norm and RoPE, GQA decode attention, router softmax and top-k, and SwiGLU
+//! experts. Quantised kinds other than Q8_0 use the vendored `native_mmvq` kernels (Q8_1 activations), so they are
+//! tolerance-bounded rather than bit-identical; Q8_0 and the f32 kinds are the exact path.
+//!
+//! One graph serves the three families, with these differences: `qwen3moe` has QK norm (one fused norm-and-rotate
+//! kernel) and renormalised top-k weights; `qwen2moe` has QKV biases, a shared expert with a `silu(z)/z` gate and
+//! unnormalised top-k weights; `mixtral` uses NORM (adjacent-pair) RoPE, optional QKV biases and renormalised weights.
+//! The families without QK norm use a rotate-only kernel. The layer split, budget plan, host embedding rows and CPU
+//! tail are common. The expert-bucketed chunk path (`bucket_ok`) runs for `qwen3moe` only: it was built and measured
+//! there, and the other two families have not been run through it.
 
 use std::ops::Range;
 
@@ -12,6 +19,7 @@ use strata_engine::arch::Arch;
 use strata_engine::mixtral::Mixtral;
 use strata_engine::model::{ModelError, SeqState};
 use strata_engine::qwen2moe::Qwen2Moe;
+use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::dense_seq::Kv;
@@ -25,9 +33,11 @@ use crate::{
     Buffer, ExpertCount, ExpertStats, Hip, HipError, RouteCounts, f32_buffer, f32_buffer_of,
 };
 
-/// The two architectures this module runs.
+/// The three architectures this module runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoeFamily {
+    /// `qwen3moe`: QK norm, renormalised routing, NEOX rope, tied head when `output.weight` is absent.
+    Qwen3,
     /// `qwen2moe`: QKV biases, shared expert, unnormalised routing, NEOX rope.
     Qwen2,
     /// `mixtral` (the `llama` architecture with experts): optional QKV biases, renormalised routing, NORM rope, tied head
@@ -40,6 +50,7 @@ impl MoeFamily {
     #[must_use]
     pub fn from_arch(arch: Arch) -> Option<Self> {
         match arch {
+            Arch::Qwen3Moe => Some(Self::Qwen3),
             Arch::Qwen2Moe => Some(Self::Qwen2),
             Arch::Mixtral => Some(Self::Mixtral),
             _ => None,
@@ -50,13 +61,14 @@ impl MoeFamily {
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
+            Self::Qwen3 => "qwen3moe",
             Self::Qwen2 => "qwen2moe",
             Self::Mixtral => "mixtral",
         }
     }
 }
 
-/// The common hyperparameters of the two families.
+/// The common hyperparameters of the three families.
 #[derive(Debug, Clone, Copy)]
 pub struct MoeHp {
     /// Layers.
@@ -75,18 +87,21 @@ pub struct MoeHp {
     pub n_expert_used: usize,
     /// Routed expert width.
     pub n_ff: usize,
-    /// Shared expert width (0 for mixtral).
+    /// Shared expert width (`qwen2moe` only; 0 for the others).
     pub n_ff_shared: usize,
     /// Vocabulary size.
     pub n_vocab: usize,
     /// RMS epsilon.
     pub eps: f32,
-    /// Whether the weights are renormalised to sum one (mixtral) or used as the softmax probabilities (qwen2moe).
+    /// Whether the weights are renormalised to sum one (qwen3moe, mixtral) or used as the softmax probabilities
+    /// (qwen2moe).
     pub norm_topk: bool,
 }
 
 /// The CPU reference behind the loader and the tail.
 pub enum CpuMoe<'a> {
+    /// `qwen3moe`.
+    Qwen3(Qwen3Moe<'a>),
     /// `qwen2moe`.
     Qwen2(Qwen2Moe<'a>),
     /// `mixtral`.
@@ -96,6 +111,7 @@ pub enum CpuMoe<'a> {
 impl<'a> CpuMoe<'a> {
     fn family(&self) -> MoeFamily {
         match self {
+            Self::Qwen3(_) => MoeFamily::Qwen3,
             Self::Qwen2(_) => MoeFamily::Qwen2,
             Self::Mixtral(_) => MoeFamily::Mixtral,
         }
@@ -104,6 +120,20 @@ impl<'a> CpuMoe<'a> {
     /// The common hyperparameters of the loaded model.
     pub fn hp(&self) -> MoeHp {
         match self {
+            Self::Qwen3(m) => MoeHp {
+                n_layer: m.hp.n_layer,
+                n_embd: m.hp.n_embd,
+                n_head: m.hp.n_head,
+                n_head_kv: m.hp.n_head_kv,
+                head_dim: m.hp.head_dim,
+                n_expert: m.hp.n_expert,
+                n_expert_used: m.hp.n_expert_used,
+                n_ff: m.hp.n_ff_exp,
+                n_ff_shared: 0,
+                n_vocab: m.hp.n_vocab,
+                eps: m.hp.eps,
+                norm_topk: true,
+            },
             Self::Qwen2(m) => MoeHp {
                 n_layer: m.hp.n_layer,
                 n_embd: m.hp.n_embd,
@@ -141,6 +171,7 @@ impl<'a> CpuMoe<'a> {
         scaling: strata_engine::rope::RopeScaling,
     ) -> Result<(), ModelError> {
         match self {
+            Self::Qwen3(m) => m.set_rope_scaling(scaling),
             Self::Qwen2(m) => m.set_rope_scaling(scaling),
             Self::Mixtral(m) => m.set_rope_scaling(scaling),
         }
@@ -149,6 +180,7 @@ impl<'a> CpuMoe<'a> {
     /// A fresh CPU reference sequence state with the given KV storage format.
     pub fn new_state_with(&self, kv: strata_engine::attention::KvFormat) -> SeqState {
         match self {
+            Self::Qwen3(m) => m.new_state_with(kv),
             Self::Qwen2(m) => m.new_state_with(kv),
             Self::Mixtral(m) => m.new_state_with(kv),
         }
@@ -157,6 +189,7 @@ impl<'a> CpuMoe<'a> {
     /// A fresh CPU reference sequence state.
     pub fn new_state(&self) -> SeqState {
         match self {
+            Self::Qwen3(m) => m.new_state(),
             Self::Qwen2(m) => m.new_state(),
             Self::Mixtral(m) => m.new_state(),
         }
@@ -165,6 +198,7 @@ impl<'a> CpuMoe<'a> {
     /// Runs one token through the CPU reference.
     pub fn forward(&self, st: &mut SeqState, token: u32) -> Result<Vec<f32>, ModelError> {
         match self {
+            Self::Qwen3(m) => m.forward(st, token),
             Self::Qwen2(m) => m.forward(st, token),
             Self::Mixtral(m) => m.forward(st, token),
         }
@@ -179,6 +213,7 @@ impl<'a> CpuMoe<'a> {
         pos: u32,
     ) -> Result<Vec<f32>, ModelError> {
         match self {
+            Self::Qwen3(m) => m.forward_layers(st, hidden, layers, pos),
             Self::Qwen2(m) => m.forward_layers(st, hidden, layers, pos),
             Self::Mixtral(m) => m.forward_layers(st, hidden, layers, pos),
         }
@@ -187,6 +222,7 @@ impl<'a> CpuMoe<'a> {
     /// The CPU reference output norm and head.
     pub fn head(&self, hidden: &[f32]) -> Result<Vec<f32>, ModelError> {
         match self {
+            Self::Qwen3(m) => m.head(hidden),
             Self::Qwen2(m) => m.head(hidden),
             Self::Mixtral(m) => m.head(hidden),
         }
@@ -194,6 +230,7 @@ impl<'a> CpuMoe<'a> {
 
     fn rope_scaling(&self) -> strata_engine::rope::RopeScaling {
         match self {
+            Self::Qwen3(m) => m.rope_scaling(),
             Self::Qwen2(m) => m.rope_scaling(),
             Self::Mixtral(m) => m.rope_scaling(),
         }
@@ -206,13 +243,15 @@ impl<'a> CpuMoe<'a> {
 /// [`HipError::Invalid`] for the other architecture or a loader error.
 pub fn cpu_model<'a>(set: &'a GgufSet, family: MoeFamily) -> Result<CpuMoe<'a>, HipError> {
     match family {
+        MoeFamily::Qwen3 => Qwen3Moe::load(set).map(CpuMoe::Qwen3).map_err(model_error),
         MoeFamily::Qwen2 => Qwen2Moe::load(set).map(CpuMoe::Qwen2).map_err(model_error),
         MoeFamily::Mixtral => Mixtral::load(set).map(CpuMoe::Mixtral).map_err(model_error),
     }
 }
 
-/// The number of leading layers whose weights fit `budget` bytes (the embedding table, the output head when present and
-/// a 64 MiB scratch allowance included). At least one layer, or an error.
+/// The number of leading layers whose weights fit `budget` bytes (the device embedding table, the output head when
+/// present, the per-layer KV and a 64 MiB scratch allowance included). Returns `n_layer` when the whole model fits; at
+/// least one layer, or an error when even one does not. A layer's weights are every tensor named `blk.<n>.*`.
 ///
 /// # Errors
 /// [`HipError::Unsupported`] when the first layer alone is over the budget.
@@ -274,6 +313,8 @@ struct Layer {
     k: Mat,
     v: Mat,
     o: Mat,
+    /// The Q and K norm gains of `qwen3moe` (`head_dim` values each); `None` for the families without QK norm.
+    qk_norm: Option<(Buffer, Buffer)>,
     bq: Option<Buffer>,
     bk: Option<Buffer>,
     bv: Option<Buffer>,
@@ -324,6 +365,7 @@ struct Shape {
     used: usize,
     vocab: usize,
     context: usize,
+    /// The widest input any matvec quantises (the activation scratch size).
     q8_n: usize,
 }
 
@@ -357,7 +399,9 @@ impl Work {
     }
 }
 
-/// A `qwen2moe` or `mixtral` model on the HIP device, layer-split like [`crate::qwen3moe::HipQwen3Moe`].
+/// A `qwen3moe`, `qwen2moe` or `mixtral` model bound to the HIP device: the first `split` layers on the device, the rest
+/// and the head on the CPU when `split < n_layer`, with one sequence state. `split == n_layer` is the whole model on
+/// the device.
 pub struct HipMoe<'a> {
     cpu: CpuMoe<'a>,
     cpu_state: SeqState,
@@ -370,19 +414,22 @@ pub struct HipMoe<'a> {
     theta_scale: f32,
     norm_rope: bool,
     tok_embd: Mat,
+    /// The host row bytes when the embedding kind has no device gather (dequantised per token, one row).
     embed_host: Option<&'a [u8]>,
     output_norm: Option<Buffer>,
     output: Option<Mat>,
     layers: Vec<Layer>,
     kv: Vec<Kv>,
     work: Work,
+    /// Routed-expert bytes in pinned host memory (expert offload), 0 when every expert is resident.
+    offloaded: u64,
     /// The routed-expert counts of the expert offload (S23-R018); counts nothing without an expert budget.
     experts: ExpertCount,
     /// The device routed-expert counters (S08-R013); `None` unless counting is on.
     routes: Option<RouteCounts>,
     /// The per-expert placement's accounting (ADR 0021 D9); `None` for the per-tensor placement.
     placed: Option<expert_place::Account>,
-    /// Buffers of the token-batched path; `None` when some matrix has no exact kernel.
+    /// Buffers of the token-batched path; `None` when some matrix has no exact kernel (the one-token path runs).
     chunk: Option<ChunkWork>,
     shape: Shape,
     hp: MoeHp,
@@ -390,7 +437,7 @@ pub struct HipMoe<'a> {
 }
 
 impl<'a> HipMoe<'a> {
-    /// Loads every layer onto the device.
+    /// Loads every layer onto `hip` (the whole-model slice).
     ///
     /// # Errors
     /// As [`Self::load_split`].
@@ -404,11 +451,32 @@ impl<'a> HipMoe<'a> {
         Self::load_split(hip, set, context, n, family)
     }
 
-    /// Loads the first `split` layers; the rest and the head run on the CPU when `split < n_layer`.
+    /// Loads every layer onto the device with at most `expert_vram_bytes` of routed-expert weights in video memory: the
+    /// experts of the first layers stay resident, the rest sit in pinned host memory and are read over the bus by the
+    /// same kernels (expert offload; the attention, router and head weights are always resident). The token-batched
+    /// path runs the whole model, so there is no CPU tail.
     ///
     /// # Errors
-    /// [`HipError::Unsupported`] for an unsupported kind or a split outside `1..=n_layer`; [`HipError::Invalid`] for a
-    /// shape mismatch.
+    /// As [`Self::load_split`]; [`HipError::Unsupported`] when a matrix has no exact kernel (the offload needs the
+    /// device-side routing).
+    pub fn load_offload(
+        hip: Hip,
+        set: &'a GgufSet,
+        context: usize,
+        expert_vram_bytes: u64,
+        family: MoeFamily,
+    ) -> Result<Self, HipError> {
+        let n = cpu_model(set, family)?.hp().n_layer;
+        hip.set_expert_vram_budget(expert_vram_bytes);
+        Self::load_split(hip, set, context, n, family)
+    }
+
+    /// Loads the first `split` layers onto `hip`; when `split < n_layer` the rest and the head run on the CPU. The
+    /// device still holds the embedding table (a tied head's matvec and, where supported, the gather).
+    ///
+    /// # Errors
+    /// [`HipError::Unsupported`] for a weight kind without a kernel or a split outside `1..=n_layer`; [`HipError::Invalid`]
+    /// for a shape mismatch.
     pub fn load_split(
         hip: Hip,
         set: &'a GgufSet,
@@ -467,6 +535,7 @@ impl<'a> HipMoe<'a> {
                     .map_err(|e| HipError::Invalid(format!("token_embd.weight: {e}")))?,
             )
         };
+        // the head and the final norm live on the device only when every layer does
         let (output_norm, output) = if split == hp.n_layer {
             let norm = f32_buffer_of(&hip, &f32_vec(set, "output_norm.weight", e)?)?;
             let output = if set.tensor_info("output.weight").is_some() {
@@ -488,8 +557,9 @@ impl<'a> HipMoe<'a> {
             let mut layers = Vec::with_capacity(split);
             for il in 0..split {
                 let t = |s: &str| format!("blk.{il}.{s}");
+                // `qwen3moe` has no QKV biases (the CPU engine reads none)
                 let bias = |name: &str, n: usize| -> Result<Option<Buffer>, HipError> {
-                    if set.tensor_info(name).is_some() {
+                    if family != MoeFamily::Qwen3 && set.tensor_info(name).is_some() {
                         Ok(Some(f32_buffer_of(&hip, &f32_vec(set, name, n)?)?))
                     } else {
                         Ok(None)
@@ -505,12 +575,21 @@ impl<'a> HipMoe<'a> {
                 } else {
                     None
                 };
+                let qk_norm = if family == MoeFamily::Qwen3 {
+                    Some((
+                        f32_buffer_of(&hip, &f32_vec(set, &t("attn_q_norm.weight"), hd)?)?,
+                        f32_buffer_of(&hip, &f32_vec(set, &t("attn_k_norm.weight"), hd)?)?,
+                    ))
+                } else {
+                    None
+                };
                 layers.push(Layer {
                     attn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_norm.weight"), e)?)?,
                     q: Mat::load(&hip, set, &t("attn_q.weight"), e, nh * hd, 1)?,
                     k: Mat::load(&hip, set, &t("attn_k.weight"), e, nkv * hd, 1)?,
                     v: Mat::load(&hip, set, &t("attn_v.weight"), e, nkv * hd, 1)?,
                     o: Mat::load(&hip, set, &t("attn_output.weight"), nh * hd, e, 1)?,
+                    qk_norm,
                     bq: bias(&t("attn_q.bias"), nh * hd)?,
                     bk: bias(&t("attn_k.bias"), nkv * hd)?,
                     bv: bias(&t("attn_v.bias"), nkv * hd)?,
@@ -559,6 +638,7 @@ impl<'a> HipMoe<'a> {
             kv.push(Kv::new(&hip, context, shape.nkv, shape.hd)?);
         }
         let work = Work::new(&hip, &shape)?;
+        // the token-batched path needs an exact kernel for every matrix it touches
         let exact = tok_embd.exact()
             && output.as_ref().is_none_or(Mat::exact)
             && layers.iter().all(|l| {
@@ -571,8 +651,9 @@ impl<'a> HipMoe<'a> {
                             .all(|m| m.exact())
                     })
             });
-        // the placement of every device layer's routed experts (S23-R018): fixed at load
-        // a per-expert placement counts its uses on the device (ADR 0021 D9): the per-tensor count stays off
+        let offloaded = hip.offloaded_expert_bytes();
+        // the placement of every device layer's routed experts (S23-R018): fixed at load. A per-expert placement counts
+        // its uses on the device instead (ADR 0021 D9), so the per-tensor count stays off for it.
         let mut experts = ExpertCount::new(hip.expert_offload_set() && planned.is_none());
         for l in &layers {
             experts.add_layer(
@@ -613,6 +694,7 @@ impl<'a> HipMoe<'a> {
             hip,
             context,
             phase_ns: [0; 4],
+            offloaded,
             experts,
             routes,
             placed,
@@ -639,6 +721,12 @@ impl<'a> HipMoe<'a> {
         self.cpu.family()
     }
 
+    /// Routed-expert bytes held in pinned host memory (expert offload).
+    #[must_use]
+    pub fn offloaded_bytes(&self) -> u64 {
+        self.offloaded
+    }
+
     /// Whether prompts and tokens take the token-batched device path (every matrix has an exact kernel, and for
     /// `qwen4exp` the whole model is on the device).
     #[must_use]
@@ -654,21 +742,42 @@ impl<'a> HipMoe<'a> {
     }
 
     take_expert_stats_fn! {
-    /// The routed-expert counts since the last call, then zero (S23-R018); `None` without an expert budget.
+    /// The routed-expert counts since the last call, then zero (S23-R018). `None` when the model was loaded without an
+    /// expert budget. Counts every token row the device layers route, prompt rows included; no device readback.
     }
 
     take_route_counts_fn!();
 
     expert_slots_fn! {
     /// The expert slots of the profile: device layers whose experts are all in video memory, times the experts per
-    /// layer. Zero unless counting is on.
+    /// layer. Zero unless counting is on. Under a per-expert placement, the experts placed in video memory.
     #[must_use]
     }
 
-    /// One expert swap pass between requests (ADR 0021 stage 3); see `HipQwen3Moe::expert_swap_pass`.
+    /// Whether the routed experts of every device layer are eligible for the expert-bucketed path (`qwen3moe`; Q4_K,
+    /// Q5_K or Q6_K expert matrices and widths that are multiples of 256; see `bucket_ok`). The path itself runs in
+    /// chunks of two or more rows and only when the experts are offloaded (`offloaded_bytes() > 0`): the measured gain
+    /// is there, and on VRAM-resident experts it was not (ADR 0019 addendum). Always `false` for the other families.
+    #[must_use]
+    pub fn expert_bucketed(&self) -> bool {
+        let s = &self.shape;
+        self.family() == MoeFamily::Qwen3
+            && self
+                .layers
+                .iter()
+                .all(|l| [&l.gate, &l.up, &l.down].iter().all(|m| m.bucketable()))
+            && s.e.is_multiple_of(256)
+            && s.ff.is_multiple_of(256)
+            && s.experts <= 256
+    }
+
+    /// One expert swap pass, run between requests (ADR 0021 stage 3, D6, D7): plans the swaps for `counts` (the route
+    /// counts, layer-major, as [`Self::take_route_counts`] returns them) with at most `max_swaps` per layer, and applies
+    /// them to the device placement. The output does not change (D8); the sequence state is untouched.
     ///
     /// # Errors
-    /// As `HipQwen3Moe::expert_swap_pass`.
+    /// [`HipError::RequestOpen`] while a request is open on the handle ([`Hip::begin_request`]); [`HipError::Invalid`]
+    /// when the model was not placed per expert or the counts do not fit; see `expert_place::swap_pass` for the rest.
     pub fn expert_swap_pass(
         &mut self,
         counts: &[u64],
@@ -680,14 +789,16 @@ impl<'a> HipMoe<'a> {
             .enumerate()
             .map(|(l, layer)| (l, [&mut layer.gate, &mut layer.up, &mut layer.down]))
             .collect();
-        expert_place::swap_pass(
+        let report = expert_place::swap_pass(
             &self.hip,
             self.placed.as_mut(),
             self.routes.as_ref(),
             mats,
             counts,
             max_swaps,
-        )
+        )?;
+        self.offloaded = report.offloaded;
+        Ok(report)
     }
 
     /// Frees the coldest device segments, at least `need` bytes (ADR 0021 stage 5, D10 shrink); see
@@ -714,6 +825,7 @@ impl<'a> HipMoe<'a> {
             counts,
             need,
         )?;
+        self.offloaded = report.offloaded;
         Ok(report)
     }
 
@@ -741,6 +853,7 @@ impl<'a> HipMoe<'a> {
             counts,
             max_bytes,
         )?;
+        self.offloaded = report.offloaded;
         Ok(report)
     }
 
@@ -768,14 +881,14 @@ impl<'a> HipMoe<'a> {
         self.pos
     }
 
-    /// Drops the sequence state.
+    /// Drops the sequence state (the next token starts at position 0; the KV cells are overwritten).
     pub fn reset(&mut self) {
         self.pos = 0;
         self.cpu_state = self.cpu.new_state_with(self.hip.kv_format());
     }
 
     forward_fn! {
-    /// Runs one token and returns its logits.
+    /// Runs one token at the current position and returns its logits.
     ///
     /// # Errors
     /// [`HipError::Invalid`] for a token outside the vocabulary or a full context; [`HipError::Hip`] on a device fault.
@@ -807,6 +920,7 @@ impl<'a> HipMoe<'a> {
         let hip = &self.hip;
         let w = &mut self.work;
         let q8 = Some((&w.q8d, &w.q8s));
+        // the embedding row: a device gather for the supported kinds, else one host dequantised row
         if let Some(data) = self.embed_host {
             let rb = Mat::row_bytes(self.tok_embd.kind, s.e);
             let at = token as usize * rb;
@@ -840,35 +954,62 @@ impl<'a> HipMoe<'a> {
             layer.q.matvec(hip, None, &w.cur, q8, &w.qraw)?;
             layer.k.matvec(hip, None, &w.cur, q8, &w.kraw)?;
             layer.v.matvec(hip, None, &w.cur, q8, &w.vraw)?;
-            if let Some(bq) = &layer.bq {
-                hip.add_inplace(&w.qraw, bq, s.qdim)?;
+            if let Some((q_norm, k_norm)) = &layer.qk_norm {
+                hip.qk_norm_rope(
+                    &w.qraw,
+                    q_norm,
+                    s.n_head,
+                    s.hd,
+                    s.hd,
+                    self.hp.eps,
+                    pos as u32,
+                    self.theta_scale,
+                    None,
+                    &w.q,
+                )?;
+                hip.qk_norm_rope(
+                    &w.kraw,
+                    k_norm,
+                    s.nkv,
+                    s.hd,
+                    s.hd,
+                    self.hp.eps,
+                    pos as u32,
+                    self.theta_scale,
+                    None,
+                    &w.k,
+                )?;
+            } else {
+                if let Some(bq) = &layer.bq {
+                    hip.add_inplace(&w.qraw, bq, s.qdim)?;
+                }
+                if let Some(bk) = &layer.bk {
+                    hip.add_inplace(&w.kraw, bk, s.kvdim)?;
+                }
+                if let Some(bv) = &layer.bv {
+                    hip.add_inplace(&w.vraw, bv, s.kvdim)?;
+                }
+                hip.rope(
+                    &w.qraw,
+                    s.n_head,
+                    s.hd,
+                    s.hd,
+                    pos as u32,
+                    self.theta_scale,
+                    self.norm_rope,
+                    &w.q,
+                )?;
+                hip.rope(
+                    &w.kraw,
+                    s.nkv,
+                    s.hd,
+                    s.hd,
+                    pos as u32,
+                    self.theta_scale,
+                    self.norm_rope,
+                    &w.k,
+                )?;
             }
-            if let Some(bk) = &layer.bk {
-                hip.add_inplace(&w.kraw, bk, s.kvdim)?;
-            }
-            if let Some(bv) = &layer.bv {
-                hip.add_inplace(&w.vraw, bv, s.kvdim)?;
-            }
-            hip.rope(
-                &w.qraw,
-                s.n_head,
-                s.hd,
-                s.hd,
-                pos as u32,
-                self.theta_scale,
-                self.norm_rope,
-                &w.q,
-            )?;
-            hip.rope(
-                &w.kraw,
-                s.nkv,
-                s.hd,
-                s.hd,
-                pos as u32,
-                self.theta_scale,
-                self.norm_rope,
-                &w.k,
-            )?;
             hip.kv_append(&w.k, &w.vraw, &kv[il].k, &kv[il].v, s.nkv, s.hd, pos)?;
             hip.attention(
                 &w.q,
@@ -913,6 +1054,7 @@ impl<'a> HipMoe<'a> {
                         s.experts
                     )));
                 }
+                // the gate's quantised copy below is the *down* matvec's activation: re-quantise the expert input
                 hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
                 layer.gate.matvec(hip, Some(expert), &w.cur, q8, &w.gate)?;
                 layer.up.matvec(hip, Some(expert), &w.cur, q8, &w.up)?;
@@ -939,6 +1081,7 @@ impl<'a> HipMoe<'a> {
             std::mem::swap(&mut w.x, &mut w.mixed);
         }
         if self.split < self.hp.n_layer {
+            // the CPU tail: the remaining layers and the head read the device's residual stream
             let hidden = hip.download_f32(&w.x, s.e)?;
             let t_dev = std::time::Instant::now();
             let hidden = self
@@ -987,10 +1130,27 @@ impl HipMoe<'_> {
     session_state_methods!();
 }
 
+/// Whether a token-batched chunk of `n` rows takes the expert-bucketed path: at least two rows (one row has no other pair
+/// to share an expert block with), every routed matrix a K-quant the tiled kernels cover, and the widths and counts they
+/// support (`bucket_build`'s 256 pairs and experts).
+fn bucket_ok(n: usize, s: &Shape, layer: &Layer) -> bool {
+    n >= 2
+        && s.e.is_multiple_of(256)
+        && s.ff.is_multiple_of(256)
+        && s.experts <= 256
+        && n * s.used <= 256
+        && [&layer.gate, &layer.up, &layer.down]
+            .iter()
+            .all(|m| m.bucketable())
+}
+
 impl HipMoe<'_> {
-    /// The token-batched step (see `HipQwen3Moe::step_rows`): `tokens.len()` consecutive tokens in one launch per
-    /// kernel, the routed experts chosen on the device, the shared expert's gate left on the device. Bit-identical to
-    /// the one-token path's arithmetic except that the shared gate's `silu(z)/z` uses the device's `expf`.
+    /// The token-batched step: `tokens.len()` consecutive tokens (at most the chunk capacity) through the device layers
+    /// in one launch per kernel, the routed experts chosen on the device, the shared expert's gate left on the device.
+    /// Every output element is computed by the single-token kernel's arithmetic, so the result equals `tokens.len()`
+    /// calls of [`Self::forward`], except that `qwen2moe`'s shared gate `silu(z)/z` uses the device's `expf`. With
+    /// `want_logits` the logits of the **last** token are returned (empty otherwise); on a split model the CPU tail
+    /// then runs layer by layer for each token of the chunk, from the residual the device layers produced.
     fn step_rows(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, HipError> {
         let s = &self.shape;
         let t0 = std::time::Instant::now();
@@ -1021,6 +1181,8 @@ impl HipMoe<'_> {
         let pos0 = self.pos;
         let hip = &self.hip;
         let hp = &self.hp;
+        let bucket_family = self.cpu.family() == MoeFamily::Qwen3;
+        // embeddings: a device gather for the supported kinds, else one host-dequantised row per token
         if let Some(data) = self.embed_host {
             let rb = Mat::row_bytes(self.tok_embd.kind, s.e);
             let mut rows = vec![0f32; n * s.e];
@@ -1051,6 +1213,7 @@ impl HipMoe<'_> {
                 s.e,
             )?;
         }
+        // `x` and `mixed` swap roles every layer; keep them as locals
         let (mut x, mut mixed) = (&c.x, &c.mixed);
         let stride = pos0 + n;
         for (il, layer) in self.layers.iter().enumerate() {
@@ -1076,37 +1239,66 @@ impl HipMoe<'_> {
             layer
                 .v
                 .matvec_rows_pre(hip, None, &c.cur, q8a, pre, &c.vraw, n)?;
-            if let Some(bq) = &layer.bq {
-                hip.add_bias_rows(&c.qraw, bq, s.qdim, n)?;
+            if let Some((q_norm, k_norm)) = &layer.qk_norm {
+                hip.qk_norm_rope_rows(
+                    &c.qraw,
+                    q_norm,
+                    s.n_head,
+                    s.hd,
+                    s.hd,
+                    hp.eps,
+                    pos0,
+                    self.theta_scale,
+                    None,
+                    &c.q,
+                    n,
+                )?;
+                hip.qk_norm_rope_rows(
+                    &c.kraw,
+                    k_norm,
+                    s.nkv,
+                    s.hd,
+                    s.hd,
+                    hp.eps,
+                    pos0,
+                    self.theta_scale,
+                    None,
+                    &c.k,
+                    n,
+                )?;
+            } else {
+                if let Some(bq) = &layer.bq {
+                    hip.add_bias_rows(&c.qraw, bq, s.qdim, n)?;
+                }
+                if let Some(bk) = &layer.bk {
+                    hip.add_bias_rows(&c.kraw, bk, s.kvdim, n)?;
+                }
+                if let Some(bv) = &layer.bv {
+                    hip.add_bias_rows(&c.vraw, bv, s.kvdim, n)?;
+                }
+                hip.rope_rows(
+                    &c.qraw,
+                    s.n_head,
+                    s.hd,
+                    s.hd,
+                    pos0,
+                    self.theta_scale,
+                    self.norm_rope,
+                    &c.q,
+                    n,
+                )?;
+                hip.rope_rows(
+                    &c.kraw,
+                    s.nkv,
+                    s.hd,
+                    s.hd,
+                    pos0,
+                    self.theta_scale,
+                    self.norm_rope,
+                    &c.k,
+                    n,
+                )?;
             }
-            if let Some(bk) = &layer.bk {
-                hip.add_bias_rows(&c.kraw, bk, s.kvdim, n)?;
-            }
-            if let Some(bv) = &layer.bv {
-                hip.add_bias_rows(&c.vraw, bv, s.kvdim, n)?;
-            }
-            hip.rope_rows(
-                &c.qraw,
-                s.n_head,
-                s.hd,
-                s.hd,
-                pos0,
-                self.theta_scale,
-                self.norm_rope,
-                &c.q,
-                n,
-            )?;
-            hip.rope_rows(
-                &c.kraw,
-                s.nkv,
-                s.hd,
-                s.hd,
-                pos0,
-                self.theta_scale,
-                self.norm_rope,
-                &c.k,
-                n,
-            )?;
             let kv = &self.kv[il];
             if let Some((hk, hv)) = &kv.host {
                 // a windowed cache: the ring takes the newest cells, the mirror all of them
@@ -1161,15 +1353,21 @@ impl HipMoe<'_> {
                 .matvec_rows(hip, None, &c.att, Some((&c.q8b_d, &c.q8b_s)), mixed, n)?;
             hip.add_inplace(mixed, x, n * s.e)?;
             hip.rms_norm_rows(mixed, &layer.ffn_norm, s.e, hp.eps, &c.cur, n)?;
-            // the router, every slot's gate and up and the shared expert read the same input
-            let mut ffn_in = vec![&layer.router, &layer.gate, &layer.up];
-            if let Some(sh) = &layer.shared {
-                ffn_in.extend([&sh.gate, &sh.up, &sh.gate_inp]);
-            }
-            if ffn_in.iter().any(|m| m.wants_q8_0()) {
+            let np = n * s.used;
+            let bucketed = bucket_family && self.offloaded > 0 && bucket_ok(n, s, layer);
+            // the router, (unless bucketed) every slot's gate and up, and the shared expert read the same input
+            let ffn_in = || {
+                [&layer.router, &layer.gate, &layer.up].into_iter().chain(
+                    layer
+                        .shared
+                        .iter()
+                        .flat_map(|sh| [&sh.gate, &sh.up, &sh.gate_inp]),
+                )
+            };
+            if ffn_in().any(Mat::wants_q8_0) {
                 hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
             }
-            let pre = if ffn_in.iter().any(|m| m.wants_q8_k()) {
+            let pre = if bucketed || ffn_in().any(Mat::wants_q8_k) {
                 hip.quantize_q8_k(&c.cur, &c.tq_d, &c.tq_qs, n * s.e)?;
                 Some((&c.tq_d, &c.tq_qs))
             } else {
@@ -1192,7 +1390,23 @@ impl HipMoe<'_> {
             if let Some(r) = &self.routes {
                 r.note(hip, il, &c.ids, n, s.used)?;
             }
-            if n == 1 && s.used <= CHUNK_ROWS {
+            if bucketed {
+                // the expert-bucketed path: each expert's block is read once per tile of up to four pairs; `tq` holds the
+                // Q8_K rows of `cur` made above
+                hip.bucket_build(&c.ids, np, s.experts, &c.tiles)?;
+                layer
+                    .gate
+                    .matvec_bucketed(hip, &c.tiles, &c.tq_d, &c.tq_qs, s.used, &c.pgate, np)?;
+                layer
+                    .up
+                    .matvec_bucketed(hip, &c.tiles, &c.tq_d, &c.tq_qs, s.used, &c.pup, np)?;
+                silu_mul_rows(hip, &c.pgate, &c.pup, hp.n_ff, np)?;
+                hip.quantize_q8_k(&c.pgate, &c.pq_d, &c.pq_qs, np * hp.n_ff)?;
+                layer
+                    .down
+                    .matvec_bucketed(hip, &c.tiles, &c.pq_d, &c.pq_qs, 1, &c.pout, np)?;
+                hip.combine_pairs(&c.ffn, &c.pout, &c.wts, s.used, s.e, n)?;
+            } else if n == 1 && s.used <= CHUNK_ROWS {
                 // one token: the routed experts as `used` rows of one launch per matrix, instead of one launch per slot and
                 // matrix; `combine_pairs` adds the slots in order from 0.0, as fill-zero and the per-slot axpy do
                 layer
@@ -1275,6 +1489,7 @@ impl HipMoe<'_> {
             std::mem::swap(&mut x, &mut mixed);
         }
         if self.split < hp.n_layer {
+            // the CPU tail: each token's residual from the device layers, in order, through layers split..n and the head
             let hidden_all = hip.download_f32(x, n * s.e)?;
             let t_dev = std::time::Instant::now();
             let mut head_ns: u128 = 0;
@@ -1312,6 +1527,7 @@ impl HipMoe<'_> {
             .output_norm
             .as_ref()
             .ok_or_else(|| HipError::Invalid("the whole-model head has no output norm".into()))?;
+        // whole model on the device: the head of the last row
         let w = &self.work;
         hip.copy_range(x, (n - 1) * s.e, &w.x, s.e)?;
         hip.rms_norm(&w.x, norm, s.e, hp.eps, &w.cur)?;

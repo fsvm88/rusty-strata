@@ -15,7 +15,7 @@ use std::time::Instant;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
-use strata_hip::qwen3moe::{HipQwen3Moe, plan_split};
+use strata_hip::moe::{HipMoe, MoeFamily, plan_split};
 
 // covers S19-R082 (timing on HIP)
 #[test]
@@ -51,8 +51,8 @@ fn the_real_qwen3_file_timing_on_hip_and_cpu() {
     let cpu_decode = t.elapsed();
 
     let hip = Hip::open().expect("HIP");
-    let split = plan_split(&set, 128, budget_mib << 20).expect("split");
-    let mut model = HipQwen3Moe::load_split(hip, &set, 128, split).expect("hip");
+    let split = plan_split(&set, 128, budget_mib << 20, MoeFamily::Qwen3).expect("split");
+    let mut model = HipMoe::load_split(hip, &set, 128, split, MoeFamily::Qwen3).expect("hip");
     let t = Instant::now();
     let mut last = Vec::new();
     for &tok in &prompt {
@@ -122,7 +122,8 @@ fn the_real_qwen3_file_with_offloaded_experts() {
     }
     let hip = Hip::open().expect("HIP");
     let t = Instant::now();
-    let mut model = HipQwen3Moe::load_offload(hip, &set, 128, expert_mib << 20).expect("offload");
+    let mut model =
+        HipMoe::load_offload(hip, &set, 128, expert_mib << 20, MoeFamily::Qwen3).expect("offload");
     let load = t.elapsed();
     let t = Instant::now();
     model.prefill(&prompt[..prompt.len() - 1]).expect("prefill");
@@ -167,7 +168,7 @@ fn the_kv_window_saves_video_memory_and_costs_decode_time() {
         let hip = Hip::open().expect("HIP");
         hip.set_kv_window(window);
         let before = hip.free_bytes_now().unwrap();
-        let mut m = HipQwen3Moe::load_split(hip, &set, context, 6).expect("model");
+        let mut m = HipMoe::load_split(hip, &set, context, 6, MoeFamily::Qwen3).expect("model");
         let after = m.hip().free_bytes_now().unwrap();
         m.prefill(&prompt).expect("prefill");
         let t = Instant::now();
@@ -244,10 +245,12 @@ fn the_real_qwen3_file_repeated_timing() {
     for (name, offload, budget) in configs {
         let hip = Hip::open().expect("HIP");
         let mut m = match offload {
-            Some(mib) => HipQwen3Moe::load_offload(hip, &set, 256, mib << 20).expect("offload"),
+            Some(mib) => {
+                HipMoe::load_offload(hip, &set, 256, mib << 20, MoeFamily::Qwen3).expect("offload")
+            }
             None => {
-                let split = plan_split(&set, 256, budget << 20).expect("split");
-                HipQwen3Moe::load_split(hip, &set, 256, split).expect("hip")
+                let split = plan_split(&set, 256, budget << 20, MoeFamily::Qwen3).expect("split");
+                HipMoe::load_split(hip, &set, 256, split, MoeFamily::Qwen3).expect("hip")
             }
         };
         let (mut pp, mut dd) = (Vec::new(), Vec::new());

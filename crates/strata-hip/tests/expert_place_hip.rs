@@ -71,7 +71,6 @@ use strata_hip::expert_place::{self, PlacementReport};
 use strata_hip::model4::HipQwen4;
 use strata_hip::model35::HipQwen35;
 use strata_hip::moe::{HipMoe, MoeFamily};
-use strata_hip::qwen3moe::HipQwen3Moe;
 use strata_hip::{ExpertStats, ExpertTableLayout, Hip, HipError};
 
 /// The block bytes of K-quant and IQ rows (the generator of `exact_kernels_hip.rs`, with finite scales).
@@ -221,7 +220,7 @@ fn run_on(arch: Arch, set: &GgufSet, n_layer: usize, hip: Hip) -> Run {
     let mut steps = Vec::new();
     match arch {
         Arch::Qwen3 => {
-            let mut m = HipQwen3Moe::load_split(hip, set, CTX, n_layer).expect("load");
+            let mut m = HipMoe::load_split(hip, set, CTX, n_layer, MoeFamily::Qwen3).expect("load");
             m.prefill(&TOKENS[..PREFILL]).expect("prefill");
             for &t in &TOKENS[PREFILL..] {
                 steps.push(m.forward(t).expect("forward"));
@@ -288,7 +287,7 @@ fn run_on(arch: Arch, set: &GgufSet, n_layer: usize, hip: Hip) -> Run {
 /// Loads only, and reports the load's error (the refusals).
 fn load_error(arch: Arch, hip: Hip, set: &GgufSet, n_layer: usize) -> Option<HipError> {
     let r = match arch {
-        Arch::Qwen3 => HipQwen3Moe::load_split(hip, set, CTX, n_layer).map(|_| ()),
+        Arch::Qwen3 => HipMoe::load_split(hip, set, CTX, n_layer, MoeFamily::Qwen3).map(|_| ()),
         Arch::Qwen2 => HipMoe::load_split(hip, set, CTX, n_layer, MoeFamily::Qwen2).map(|_| ()),
         Arch::Mixtral => HipMoe::load_split(hip, set, CTX, n_layer, MoeFamily::Mixtral).map(|_| ()),
         Arch::Qwen35 => HipQwen35::load_split(hip, set, CTX, n_layer).map(|_| ()),
@@ -564,7 +563,7 @@ fn a_partial_split_places_only_the_device_layers() {
     let (set, n) = fixture_set(Arch::Qwen3, Quant::Mixed);
     let split = n - 1;
     let feed = |hip: Hip| -> (Vec<Vec<f32>>, PlacementReport) {
-        let mut m = HipQwen3Moe::load_split(hip, &set, CTX, split).expect("load");
+        let mut m = HipMoe::load_split(hip, &set, CTX, split, MoeFamily::Qwen3).expect("load");
         m.prefill(&TOKENS[..PREFILL]).expect("prefill");
         let steps: Vec<Vec<f32>> = TOKENS[PREFILL..]
             .iter()
@@ -667,7 +666,7 @@ fn the_hits_and_misses_follow_the_placement_on_a_mixed_layer() {
     let mut stats_by_order = Vec::new();
     for stats_first in [true, false] {
         let hip = load_hip(&spec);
-        let mut m = HipQwen3Moe::load_split(hip, &set, CTX, n).expect("load");
+        let mut m = HipMoe::load_split(hip, &set, CTX, n, MoeFamily::Qwen3).expect("load");
         for &t in &TOKENS[..steps as usize] {
             m.forward(t).expect("forward");
         }
@@ -853,7 +852,7 @@ fn the_segments_take_the_planned_bytes_of_free_memory() {
             segment: segment_for(&set, 3),
         };
         let hip = load_hip(&spec);
-        let m = HipQwen3Moe::load_split(hip, &set, CTX, n).expect("load");
+        let m = HipMoe::load_split(hip, &set, CTX, n, MoeFamily::Qwen3).expect("load");
         let f = m.hip().free_bytes_now().expect("free memory");
         drop(m);
         f
@@ -1088,7 +1087,7 @@ fn the_segment_size_public_path_refuses_below_the_minimum_and_reaches_the_placem
         hip.set_expert_vram_budget(u64::MAX / 4);
         hip.set_expert_profile(Some(random_profile(cfg.n_layer, ne, 51)));
         hip.set_expert_segment_mib(mib).expect("accepted");
-        let m = HipQwen3Moe::load_split(hip, &set, CTX, cfg.n_layer).expect("load");
+        let m = HipMoe::load_split(hip, &set, CTX, cfg.n_layer, MoeFamily::Qwen3).expect("load");
         let report = m.hip().expert_placement_report();
         assert_eq!(
             report.resident.len(),

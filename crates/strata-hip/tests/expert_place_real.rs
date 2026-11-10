@@ -31,7 +31,7 @@ use std::time::Instant;
 use strata_engine::expert_plan::{self, Profile};
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgufSet;
-use strata_hip::qwen3moe::HipQwen3Moe;
+use strata_hip::moe::{HipMoe, MoeFamily};
 use strata_hip::{ExpertStats, Hip};
 
 const CONTEXT: usize = 256;
@@ -146,7 +146,8 @@ fn run_config(
     hip.set_route_counting(true);
     hip.set_expert_profile(profile);
     let t = Instant::now();
-    let mut m = HipQwen3Moe::load_offload(hip, set, CONTEXT, budget).expect("load_offload");
+    let mut m =
+        HipMoe::load_offload(hip, set, CONTEXT, budget, MoeFamily::Qwen3).expect("load_offload");
     eprintln!(
         "{label}: loaded in {:.1}s; placed per expert: {}",
         t.elapsed().as_secs_f64(),
@@ -162,7 +163,7 @@ fn run_config(
     let resident_experts = m.expert_slots();
 
     // warm-up, excluded: its routed uses are dropped from the stats
-    let run = |m: &mut HipQwen3Moe| -> (f64, f64, Vec<Vec<f32>>, Vec<u32>) {
+    let run = |m: &mut HipMoe| -> (f64, f64, Vec<Vec<f32>>, Vec<u32>) {
         m.reset();
         let t = Instant::now();
         m.prefill(&prompt[..prompt.len() - 1]).expect("prefill");
@@ -326,7 +327,8 @@ fn the_learned_profile_placement_on_the_real_qwen3_file() {
     let hip = Hip::open().expect("HIP device");
     let used0 = checked("before the learning load", used_bytes(&hip), cap);
     hip.set_route_counting(true);
-    let mut m = HipQwen3Moe::load_offload(hip, &set, CONTEXT, budget).expect("learning load");
+    let mut m =
+        HipMoe::load_offload(hip, &set, CONTEXT, budget, MoeFamily::Qwen3).expect("learning load");
     eprintln!(
         "learning load {:.1}s (per-tensor, counting on); baseline used {used0} bytes",
         t.elapsed().as_secs_f64()

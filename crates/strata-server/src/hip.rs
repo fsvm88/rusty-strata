@@ -30,7 +30,6 @@ use strata_hip::model4::HipQwen4;
 use strata_hip::model35::HipQwen35;
 use strata_hip::moe::{HipMoe, MoeFamily};
 use strata_hip::offload::HipDeepseek4x;
-use strata_hip::qwen3moe::HipQwen3Moe;
 use strata_hip::{ExpertStats, Hip};
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
@@ -64,9 +63,7 @@ pub enum HipLoadError {
 /// A loaded model: one of the HIP architecture modules, its sequence state, and the mapping it borrows.
 #[allow(clippy::large_enum_variant)]
 enum LoadedModel {
-    /// `qwen3moe`.
-    Qwen3(HipQwen3Moe<'static>),
-    /// `qwen2moe` or `mixtral`.
+    /// `qwen3moe`, `qwen2moe` or `mixtral`.
     Moe(HipMoe<'static>),
     /// `qwen35moe`.
     Qwen35(HipQwen35<'static>),
@@ -85,7 +82,6 @@ enum LoadedModel {
 macro_rules! each_model {
     ($self:expr, $m:ident => $body:expr) => {
         match $self {
-            LoadedModel::Qwen3($m) => $body,
             LoadedModel::Moe($m) => $body,
             LoadedModel::Qwen35($m) => $body,
             LoadedModel::Qwen4($m) => $body,
@@ -124,7 +120,6 @@ impl LoadedModel {
     /// CPU layer is charged to `layers_device`, not to the CPU phase.
     fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
         match self {
-            Self::Qwen3(m) => Some(m.take_phase_secs()),
             Self::Moe(m) => Some(m.take_phase_secs()),
             Self::Qwen35(m) => Some(m.take_phase_secs()),
             Self::Qwen4(m) => Some(m.take_phase_secs()),
@@ -134,7 +129,6 @@ impl LoadedModel {
     /// The routed-expert counts since the last call (S23-R018): `None` without an expert budget (`--expert-cache-mib`).
     fn take_expert_stats(&mut self) -> Option<ExpertStats> {
         match self {
-            Self::Qwen3(m) => m.take_expert_stats(),
             Self::Moe(m) => m.take_expert_stats(),
             Self::Qwen35(m) => m.take_expert_stats(),
             Self::Qwen4(m) => m.take_expert_stats(),
@@ -161,15 +155,11 @@ impl LoadedModel {
     }
     /// Whether this is one of the attention-only models: position rollback and slot files exist for them.
     fn is_dense(&self) -> bool {
-        matches!(
-            self,
-            Self::Qwen3(_) | Self::Moe(_) | Self::Deepseek2(_) | Self::GptOss(_)
-        )
+        matches!(self, Self::Moe(_) | Self::Deepseek2(_) | Self::GptOss(_))
     }
     /// Rolls the sequence back to `n` cells (attention-only models).
     fn truncate_to(&mut self, n: usize) -> Result<(), strata_hip::HipError> {
         match self {
-            Self::Qwen3(m) => m.truncate_to(n),
             Self::Moe(m) => m.truncate_to(n),
             Self::Deepseek2(m) => m.truncate_to(n),
             Self::GptOss(m) => m.truncate_to(n),
@@ -186,10 +176,10 @@ impl LoadedModel {
         logits: &[f32],
     ) -> Result<Vec<u8>, strata_hip::HipError> {
         match self {
-            Self::Qwen3(m) => Ok(Slot::encode_qwen3(id, ids, &m.slot_state()?, logits)),
             Self::Moe(m) => {
                 let st = m.slot_state()?;
                 Ok(match m.family() {
+                    MoeFamily::Qwen3 => Slot::encode_qwen3(id, ids, &st, logits),
                     MoeFamily::Qwen2 => Slot::encode_qwen2(id, ids, &st, logits),
                     MoeFamily::Mixtral => Slot::encode_mixtral(id, ids, &st, logits),
                 })
@@ -212,16 +202,10 @@ impl LoadedModel {
         let (ids, logits) = (slot.ids.clone(), slot.logits.clone());
         let n = self.total_layers();
         match self {
-            Self::Qwen3(m) => {
-                let (nkv, hd) = m.kv_shape();
-                let st = slot
-                    .into_qwen3_shape(n, hd, nkv)
-                    .map_err(|e| Unsupported(e.to_string()))?;
-                m.install_slot_state(st)?;
-            }
             Self::Moe(m) => {
                 let (nkv, hd) = m.kv_shape();
                 let st = match m.family() {
+                    MoeFamily::Qwen3 => slot.into_qwen3_shape(n, hd, nkv),
                     MoeFamily::Qwen2 => slot.into_qwen2_shape(n, hd, nkv),
                     MoeFamily::Mixtral => slot.into_mixtral_shape(n, hd, nkv),
                 }
@@ -262,7 +246,6 @@ impl LoadedModel {
     /// The routed-expert counts since the last call (S08-R013); `None` when the model counts nothing.
     fn take_route_counts(&self) -> Result<Option<Vec<u64>>, strata_hip::HipError> {
         match self {
-            Self::Qwen3(m) => m.take_route_counts(),
             Self::Moe(m) => m.take_route_counts(),
             Self::Qwen35(m) => m.take_route_counts(),
             Self::Qwen4(m) => m.take_route_counts(),
@@ -276,7 +259,6 @@ impl LoadedModel {
         max_swaps: usize,
     ) -> Result<usize, strata_hip::HipError> {
         let swaps = match self {
-            Self::Qwen3(m) => m.expert_swap_pass(counts, max_swaps)?.swaps.len(),
             Self::Moe(m) => m.expert_swap_pass(counts, max_swaps)?.swaps.len(),
             Self::Qwen35(m) => m.expert_swap_pass(counts, max_swaps)?.swaps.len(),
             Self::Qwen4(m) => m.expert_swap_pass(counts, max_swaps)?.swaps.len(),
@@ -293,8 +275,6 @@ impl LoadedModel {
         grow: bool,
     ) -> Result<strata_hip::expert_place::ResizeReport, strata_hip::HipError> {
         match (self, grow) {
-            (Self::Qwen3(m), false) => m.expert_shrink_pass(counts, bytes),
-            (Self::Qwen3(m), true) => m.expert_grow_pass(counts, bytes),
             (Self::Moe(m), false) => m.expert_shrink_pass(counts, bytes),
             (Self::Moe(m), true) => m.expert_grow_pass(counts, bytes),
             (Self::Qwen35(m), false) => m.expert_shrink_pass(counts, bytes),
@@ -311,7 +291,6 @@ impl LoadedModel {
     /// The profile's expert slots of the model's placement (S08-R013); zero unless it counts.
     fn expert_slots(&self) -> u64 {
         match self {
-            Self::Qwen3(m) => m.expert_slots(),
             Self::Moe(m) => m.expert_slots(),
             Self::Qwen35(m) => m.expert_slots(),
             Self::Qwen4(m) => m.expert_slots(),
@@ -320,7 +299,6 @@ impl LoadedModel {
     }
     fn arch(&self) -> &'static str {
         match self {
-            Self::Qwen3(_) => "qwen3moe",
             Self::Moe(m) => m.family().name(),
             Self::Qwen35(_) => "qwen35moe",
             Self::Qwen4(_) => "qwen4exp",
@@ -447,8 +425,7 @@ impl Loaded {
         let family = MoeFamily::from_arch(arch);
         if !matches!(
             arch,
-            Arch::Qwen3Moe
-                | Arch::Qwen35Moe
+            Arch::Qwen35Moe
                 | Arch::Qwen4Exp
                 | Arch::Deepseek2
                 | Arch::Deepseek32
@@ -544,22 +521,20 @@ impl Loaded {
                     HipQwen35::load_split(hip, static_set, context, split).map_err(map)?,
                 )
             }
-            _ => match family {
-                Some(family) => {
-                    let split =
-                        strata_hip::moe::plan_split(&set, context, budget, family).map_err(map)?;
-                    LoadedModel::Moe(
-                        HipMoe::load_split(hip, static_set, context, split, family).map_err(map)?,
-                    )
-                }
-                None => {
-                    let split =
-                        strata_hip::qwen3moe::plan_split(&set, context, budget).map_err(map)?;
-                    LoadedModel::Qwen3(
-                        HipQwen3Moe::load_split(hip, static_set, context, split).map_err(map)?,
-                    )
-                }
-            },
+            _ => {
+                // every other architecture was refused above
+                let Some(family) = family else {
+                    return Err(HipLoadError::Architecture(format!(
+                        "the HIP engine does not run {}",
+                        arch.name()
+                    )));
+                };
+                let split =
+                    strata_hip::moe::plan_split(&set, context, budget, family).map_err(map)?;
+                LoadedModel::Moe(
+                    HipMoe::load_split(hip, static_set, context, split, family).map_err(map)?,
+                )
+            }
         };
         let model_id = set.model_id().to_string();
         Ok(Self {

@@ -37,7 +37,6 @@ use strata_gpu::WeightKind;
 use strata_hip::model4::HipQwen4;
 use strata_hip::model35::HipQwen35;
 use strata_hip::moe::{HipMoe, MoeFamily};
-use strata_hip::qwen3moe::HipQwen3Moe;
 use strata_hip::{ExpertTableLayout, Hip, RowSel, RowsAct};
 
 const TOKENS: [u32; 13] = [5, 17, 3, 90, 41, 41, 8, 63, 12, 7, 22, 30, 58];
@@ -107,7 +106,7 @@ fn run(
     let mut steps = Vec::new();
     match arch {
         Arch::Qwen3 => {
-            let mut m = HipQwen3Moe::load_split(hip, set, CTX, split).expect("load");
+            let mut m = HipMoe::load_split(hip, set, CTX, split, MoeFamily::Qwen3).expect("load");
             m.prefill(&TOKENS[..PREFILL]).expect("prefill");
             for &t in &TOKENS[PREFILL..] {
                 steps.push(m.forward(t).expect("forward"));
@@ -586,7 +585,13 @@ fn the_default_decode_ms_per_token_on_the_synthetic_file() {
     };
     let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf");
     // six runs of 100 tokens after the 4-token prompt
-    let mut m = HipQwen3Moe::load(Hip::open().expect("HIP opens"), &set, 1024).expect("load");
+    let mut m = HipMoe::load(
+        Hip::open().expect("HIP opens"),
+        &set,
+        1024,
+        MoeFamily::Qwen3,
+    )
+    .expect("load");
     let prompt = [3u32, 17, 29, 41];
     m.prefill(&prompt).expect("prefill");
     let mut tok = 5u32;

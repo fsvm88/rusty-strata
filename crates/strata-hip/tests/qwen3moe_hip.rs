@@ -15,7 +15,7 @@ use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgmlType;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
-use strata_hip::qwen3moe::HipQwen3Moe;
+use strata_hip::moe::{HipMoe, MoeFamily};
 
 fn model_file(cfg: &Cfg) -> std::path::PathBuf {
     let bytes = fixture::write(cfg);
@@ -39,7 +39,7 @@ fn compare(hip: Hip, cfg: &Cfg, tokens: &[u32], new: usize, tol: f32) {
     let set = GgufSet::open(&path).expect("open fixture");
     let cpu = Qwen3Moe::load(&set).expect("cpu model");
     let mut st = cpu.new_state();
-    let mut model = HipQwen3Moe::load(hip, &set, 64).expect("hip model");
+    let mut model = HipMoe::load(hip, &set, 64, MoeFamily::Qwen3).expect("hip model");
     let mut worst = 0f32;
     let mut worst_abs = 0f32;
     let mut last = Vec::new();
@@ -221,13 +221,15 @@ fn the_expert_bucketed_chunks_are_the_token_by_token_rows() {
             let set = GgufSet::open(&path).expect("open");
             // every expert in host memory (budget 0): the bucketed path runs only when the experts are offloaded
             let mut a =
-                HipQwen3Moe::load_offload(Hip::open().expect("HIP"), &set, 64, 0).expect("model");
+                HipMoe::load_offload(Hip::open().expect("HIP"), &set, 64, 0, MoeFamily::Qwen3)
+                    .expect("model");
             let rows: Vec<Vec<f32>> = TOKENS
                 .iter()
                 .map(|&t| a.forward(t).expect("forward"))
                 .collect();
             let mut p =
-                HipQwen3Moe::load_offload(Hip::open().expect("HIP"), &set, 64, 0).expect("model");
+                HipMoe::load_offload(Hip::open().expect("HIP"), &set, 64, 0, MoeFamily::Qwen3)
+                    .expect("model");
             assert!(p.offloaded_bytes() > 0, "the experts are in host memory");
             assert_eq!(
                 p.expert_bucketed(),

@@ -51,7 +51,6 @@ use strata_hip::expert_place::{
 use strata_hip::model4::HipQwen4;
 use strata_hip::model35::HipQwen35;
 use strata_hip::moe::{HipMoe, MoeFamily};
-use strata_hip::qwen3moe::HipQwen3Moe;
 use strata_hip::{Hip, HipError};
 
 /// The token script: each request consumes the next tokens (prefill, then single-token forwards).
@@ -259,7 +258,7 @@ struct Trace {
 /// The model of one architecture, for the driver.
 #[allow(clippy::large_enum_variant)] // a test-only handle, one per run
 enum Model<'a> {
-    Qwen3(HipQwen3Moe<'a>),
+    Qwen3(HipMoe<'a>),
     Moe(HipMoe<'a>),
     Qwen35(HipQwen35<'a>),
     Qwen4(HipQwen4<'a>),
@@ -330,7 +329,9 @@ impl Model<'_> {
 
 fn load<'a>(arch: Arch, hip: Hip, set: &'a GgufSet, n_layer: usize) -> Model<'a> {
     match arch {
-        Arch::Qwen3 => Model::Qwen3(HipQwen3Moe::load_split(hip, set, CTX, n_layer).expect("load")),
+        Arch::Qwen3 => Model::Qwen3(
+            HipMoe::load_split(hip, set, CTX, n_layer, MoeFamily::Qwen3).expect("load"),
+        ),
         Arch::Qwen2 => {
             Model::Moe(HipMoe::load_split(hip, set, CTX, n_layer, MoeFamily::Qwen2).expect("load"))
         }

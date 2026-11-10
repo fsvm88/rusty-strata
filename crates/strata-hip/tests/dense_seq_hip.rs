@@ -12,7 +12,6 @@ use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 use strata_hip::Hip;
 use strata_hip::moe::{HipMoe, MoeFamily};
-use strata_hip::qwen3moe::HipQwen3Moe;
 
 const SEQ: [u32; 7] = [5, 17, 3, 90, 41, 8, 63];
 
@@ -31,8 +30,8 @@ fn file(family: Family, seed: u64, tag: &str, weight: GgmlType) -> (std::path::P
     (p, cfg)
 }
 
-fn load_q3(h: Hip, set: &GgufSet, split: usize) -> HipQwen3Moe<'_> {
-    HipQwen3Moe::load_split(h, set, 64, split).expect("model")
+fn load_q3(h: Hip, set: &GgufSet, split: usize) -> HipMoe<'_> {
+    HipMoe::load_split(h, set, 64, split, MoeFamily::Qwen3).expect("model")
 }
 fn load_q2(h: Hip, set: &GgufSet, split: usize) -> HipMoe<'_> {
     HipMoe::load_split(h, set, 64, split, MoeFamily::Qwen2).expect("model")
@@ -268,7 +267,7 @@ fn quantised_kv_formats_are_the_cpu_engines_bit_for_bit() {
             let hip = Hip::open().unwrap();
             hip.set_kv_format(codes.0, codes.1);
             hip.set_kv_window(window);
-            let mut m = HipQwen3Moe::load_split(hip, &set, 64, split).expect("model");
+            let mut m = HipMoe::load_split(hip, &set, 64, split, MoeFamily::Qwen3).expect("model");
             st = cpu.new_state_with(fmt);
             // token by token, then a chunk, against the CPU engine at the same format
             for (i, &t) in LONG.iter().enumerate().take(9) {

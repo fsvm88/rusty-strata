@@ -865,7 +865,7 @@ impl Hip {
     }
 
     /// Opens a request on this handle (ADR 0021 D7). While the returned guard lives, an expert swap pass
-    /// ([`crate::qwen3moe::HipQwen3Moe::expert_swap_pass`] and its siblings) is refused with
+    /// ([`crate::moe::HipMoe::expert_swap_pass`] and its siblings) is refused with
     /// [`HipError::RequestOpen`]. The engine has no request notion of its own: a server holds one around each
     /// generation (ADR 0021 stage 4). The guard owns its counter, so it does not borrow the model.
     #[must_use = "the request is open only while the guard lives"]

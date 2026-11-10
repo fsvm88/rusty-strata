@@ -15,7 +15,7 @@ use common::argmax_best;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
-use strata_hip::qwen3moe::{HipQwen3Moe, plan_split};
+use strata_hip::moe::{HipMoe, MoeFamily, plan_split};
 
 // covers S11-R013
 #[test]
@@ -36,15 +36,16 @@ fn the_real_qwen3_file_runs_layer_split_on_the_hip_device() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| {
-            plan_split(&set, 64, budget_mib << 20).expect("a layer fits the budget")
+            plan_split(&set, 64, budget_mib << 20, MoeFamily::Qwen3)
+                .expect("a layer fits the budget")
         });
     eprintln!(
         "HIP plan: {split} of {} layers under {budget_mib} MiB",
         Qwen3Moe::load(&set).expect("cpu hp").hp.n_layer
     );
     assert!(split >= 1);
-    let mut model =
-        HipQwen3Moe::load_split(hip, &set, 64, split).expect("HIP model with the split");
+    let mut model = HipMoe::load_split(hip, &set, 64, split, MoeFamily::Qwen3)
+        .expect("HIP model with the split");
     let cpu = Qwen3Moe::load(&set).expect("cpu model");
     let mut st = cpu.new_state();
     let prompt = [760u32, 6511, 314, 9338, 369];

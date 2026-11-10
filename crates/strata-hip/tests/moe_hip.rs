@@ -24,10 +24,7 @@ fn model_file(cfg: &Cfg, tag: &str) -> std::path::PathBuf {
 }
 
 fn compare(hip: Hip, family: MoeFamily, cfg: &Cfg, tokens: &[u32], new: usize, tol: f32) {
-    let tag = match family {
-        MoeFamily::Qwen2 => "qwen2moe",
-        MoeFamily::Mixtral => "mixtral",
-    };
+    let tag = family.name();
     let path = model_file(cfg, tag);
     let set = GgufSet::open(&path).expect("open");
     let cpu = strata_hip::moe::cpu_model(&set, family).expect("cpu model");

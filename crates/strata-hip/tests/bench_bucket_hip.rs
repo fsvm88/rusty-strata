@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
-use strata_hip::qwen3moe::{HipQwen3Moe, plan_split};
+use strata_hip::moe::{HipMoe, MoeFamily, plan_split};
 
 /// Median, min and max of the repetitions.
 fn stats(mut v: Vec<f64>) -> String {
@@ -59,10 +59,12 @@ fn the_bucketed_prefill_timing() {
     let hip = Hip::open().expect("HIP");
     let t = Instant::now();
     let mut m = match offload {
-        Some(mib) => HipQwen3Moe::load_offload(hip, &set, 128, mib << 20).expect("offload"),
+        Some(mib) => {
+            HipMoe::load_offload(hip, &set, 128, mib << 20, MoeFamily::Qwen3).expect("offload")
+        }
         None => {
-            let split = plan_split(&set, 128, budget << 20).expect("split");
-            HipQwen3Moe::load_split(hip, &set, 128, split).expect("hip")
+            let split = plan_split(&set, 128, budget << 20, MoeFamily::Qwen3).expect("split");
+            HipMoe::load_split(hip, &set, 128, split, MoeFamily::Qwen3).expect("hip")
         }
     };
     eprintln!(

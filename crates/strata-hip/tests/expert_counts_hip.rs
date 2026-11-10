@@ -13,7 +13,6 @@ use common::{Rng, hip_enabled_for};
 use fixture::{Cfg, Family};
 use strata_gguf::{GgmlType, GgufSet};
 use strata_hip::moe::{HipMoe, MoeFamily};
-use strata_hip::qwen3moe::HipQwen3Moe;
 use strata_hip::{ExpertStats, Hip};
 
 /// The stored bytes of each layer's gate, up and down tensors (whole fused tensors, as the budget claims them).
@@ -92,7 +91,7 @@ fn qwen3moe_counts_a_mixed_layer_as_a_miss_and_its_host_slices_as_bytes() {
     let bytes: Vec<[u64; 3]> = (0..cfg.n_layer).map(|il| tensor_bytes(&set, il)).collect();
     let hip = Hip::open().expect("HIP opens");
     hip.set_expert_vram_budget(mixed_budget(&bytes));
-    let mut m = HipQwen3Moe::load_split(hip, &set, 64, cfg.n_layer).expect("load");
+    let mut m = HipMoe::load_split(hip, &set, 64, cfg.n_layer, MoeFamily::Qwen3).expect("load");
     assert_eq!(m.device_layers(), cfg.n_layer, "every layer on the device");
     m.prefill(&TOKENS[..2]).expect("prefill");
     m.forward(TOKENS[2]).expect("forward");
@@ -133,7 +132,7 @@ fn qwen3moe_counts_hits_when_a_layer_fits_whole() {
     let bytes: Vec<[u64; 3]> = (0..cfg.n_layer).map(|il| tensor_bytes(&set, il)).collect();
     let hip = Hip::open().expect("HIP opens");
     hip.set_expert_vram_budget(bytes[0].iter().sum());
-    let mut m = HipQwen3Moe::load_split(hip, &set, 64, cfg.n_layer).expect("load");
+    let mut m = HipMoe::load_split(hip, &set, 64, cfg.n_layer, MoeFamily::Qwen3).expect("load");
     for &t in &TOKENS {
         m.forward(t).expect("forward");
     }
@@ -162,7 +161,7 @@ fn qwen3moe_with_the_whole_model_resident_counts_no_misses() {
     let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf");
     let hip = Hip::open().expect("HIP opens");
     hip.set_expert_vram_budget(u64::MAX / 2);
-    let mut m = HipQwen3Moe::load_split(hip, &set, 64, cfg.n_layer).expect("load");
+    let mut m = HipMoe::load_split(hip, &set, 64, cfg.n_layer, MoeFamily::Qwen3).expect("load");
     m.prefill(&TOKENS).expect("prefill");
     let rows = TOKENS.len() as u64;
     assert_eq!(
@@ -188,7 +187,7 @@ fn a_model_without_an_expert_budget_reports_no_expert_counts() {
     };
     let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf");
     let hip = Hip::open().expect("HIP opens");
-    let mut m = HipQwen3Moe::load_split(hip, &set, 64, cfg.n_layer).expect("load");
+    let mut m = HipMoe::load_split(hip, &set, 64, cfg.n_layer, MoeFamily::Qwen3).expect("load");
     m.forward(TOKENS[0]).expect("forward");
     assert_eq!(
         m.take_expert_stats(),

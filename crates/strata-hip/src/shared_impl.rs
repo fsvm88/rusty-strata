@@ -1,12 +1,12 @@
 //! Method blocks shared by the device model types.
 //!
-//! The model types (`HipMoe`, `HipQwen3Moe`, `HipQwen35`, `HipQwen4`, `HipDeepseek2`, `HipGptOss`,
+//! The model types (`HipMoe`, `HipQwen35`, `HipQwen4`, `HipDeepseek2`, `HipGptOss`,
 //! `HipDeepseek4x`) are distinct structs whose fields share names, so one generic helper cannot reach
 //! them. Each block is a `macro_rules!` expanded inside the `impl` of every type that carries it: the
 //! expansion is the same inherent method, with the same name, visibility, signature and doc comment.
 //! A doc comment that differs between the copies is passed at the call site instead of being picked from one.
 
-// Session state: kv refs, truncate, slot state, install, kv shape and usage (HipMoe, HipQwen3Moe).
+// Session state: kv refs, truncate, slot state, install, kv shape and usage (HipMoe).
 macro_rules! session_state_methods {
     () => {
         fn kv_refs(&self) -> Vec<crate::dense_seq::KvRef<'_>> {
@@ -107,7 +107,7 @@ macro_rules! session_state_methods {
 }
 pub(crate) use session_state_methods;
 
-// Routed-expert bookkeeping (HipMoe, HipQwen3Moe, HipQwen35, HipQwen4).
+// Routed-expert bookkeeping (HipMoe, HipQwen35, HipQwen4).
 macro_rules! take_route_counts_fn {
     () => {
         /// The routed-expert counts of every layer, layer-major, since the last call (S08-R013); `None` unless counting is on
@@ -188,7 +188,7 @@ macro_rules! kv_usage_fn {
 }
 pub(crate) use kv_usage_fn;
 
-// Forward and prefill (HipMoe, HipQwen3Moe, HipQwen35).
+// Forward and prefill (HipMoe, HipQwen35).
 macro_rules! forward_fn {
     ($(#[$meta:meta])*) => {
         $(#[$meta])*

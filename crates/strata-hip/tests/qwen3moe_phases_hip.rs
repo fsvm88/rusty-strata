@@ -11,7 +11,7 @@ use common::{Rng, hip_or_skip_named};
 use fixture::{Cfg, Family};
 use strata_gguf::{GgmlType, GgufSet};
 
-use strata_hip::qwen3moe::HipQwen3Moe;
+use strata_hip::moe::{HipMoe, MoeFamily};
 
 // covers S23-R010
 #[test]
@@ -25,7 +25,7 @@ fn the_split_qwen3moe_step_reports_its_device_and_cpu_phases() {
         ..Cfg::base(Family::Qwen3Moe, 71)
     };
     let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf");
-    let mut m = HipQwen3Moe::load_split(hip, &set, 64, 1).expect("split of one layer");
+    let mut m = HipMoe::load_split(hip, &set, 64, 1, MoeFamily::Qwen3).expect("split of one layer");
     assert!(m.device_layers() == 1 && m.device_layers() < m.total_layers());
     for tok in [5u32, 17, 3] {
         m.forward(tok).expect("hip forward");

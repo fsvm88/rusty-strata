@@ -891,11 +891,11 @@ impl<'a> HipQwen4<'a> {
         self.chunk.is_some()
     }
 
-    /// One expert swap pass between requests (ADR 0021 stage 3); see `HipQwen3Moe::expert_swap_pass`. The layers off the
+    /// One expert swap pass between requests (ADR 0021 stage 3); see `HipMoe::expert_swap_pass`. The layers off the
     /// device are `None` and are skipped.
     ///
     /// # Errors
-    /// As `HipQwen3Moe::expert_swap_pass`.
+    /// As `HipMoe::expert_swap_pass`.
     pub fn expert_swap_pass(
         &mut self,
         counts: &[u64],

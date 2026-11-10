@@ -662,10 +662,10 @@ impl<'a> HipQwen35<'a> {
     #[must_use]
     }
 
-    /// One expert swap pass between requests (ADR 0021 stage 3); see `HipQwen3Moe::expert_swap_pass`.
+    /// One expert swap pass between requests (ADR 0021 stage 3); see `HipMoe::expert_swap_pass`.
     ///
     /// # Errors
-    /// As `HipQwen3Moe::expert_swap_pass`.
+    /// As `HipMoe::expert_swap_pass`.
     pub fn expert_swap_pass(
         &mut self,
         counts: &[u64],
@@ -1374,7 +1374,7 @@ impl Chunk35 {
 }
 
 impl HipQwen35<'_> {
-    /// The token-batched step (see `HipQwen3Moe::step_rows`) for the gated-attention and GDN layers: the matvecs, norms,
+    /// The token-batched step (see `HipMoe::step_rows`) for the gated-attention and GDN layers: the matvecs, norms,
     /// rope, attention and MoE run across the token rows; the GDN recurrence runs the tokens in order inside its
     /// kernels; the gates that use `exp`/`ln` are computed on the host (one download
     /// per layer per chunk) so they are the CPU's. Equal to `tokens.len()` calls of the one-token path.
