@@ -83,6 +83,7 @@ llama.cpp in S17e-S17i).
 ## Open
 (Done since: the deepseek2 output head moved to the device when every layer is on it,: real DeepSeek-Coder-V2-Lite decode 29.9 -> 34.3 tok/s, still bit-identical; V4.1 offload measured warm and alternating at 1.33 tok/s decode against the CPU engine's 1.62, about 18% slower, like V4.)
 - gpt-oss: the remaining time per token (about 22 ms) is launch latency (about 500 launches) and the seven transfers per layer; fusing the small kernels would be the next step.
+  - (after a machine crash, so the machine was slower than the figures above): decode now issues one grouped launch for all selected experts' gate, one for up and one for down (`matvec_slots`/`matvec_rows`, as qwen3moe) instead of one per slot. Bit-identical on the synthetic variants and the real 20b file (5 tokens, worst 0e0). `strata bench` 128/32, 12 GiB budget: decode 33.4 vs 32.5 tok/s's HEAD (+3%, 2 reps, small), prefill unchanged. Tried and DROPPED: replacing the MXFP4 table lookup in `k_matvec_q80act_exact` with a packed-nibble shift (`mxfp4_value`): decode 29.4 and prefill 51.9 tok/s, slower on both.
 
 ## Plan notes (kept from the start; see the items above for what was built)
 
