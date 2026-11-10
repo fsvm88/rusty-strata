@@ -304,6 +304,22 @@ struct Proj {
     idx_wts: Vec<f32>,
 }
 
+/// The matrix products of one token's attention at one layer, for [`Deepseek2::attend_projected`]: the query (`n_head * (nope +
+/// rope)`), the latent key/value row (`kv_lora + rope`), and with the V3.2 indexer its query heads, raw key and head weights
+/// (empty otherwise).
+pub struct AttnProjections {
+    /// The query rows of every head, before the rotation.
+    pub q: Vec<f32>,
+    /// The latent key/value row.
+    pub kv: Vec<f32>,
+    /// The indexer's query heads (V3.2).
+    pub idx_q: Vec<f32>,
+    /// The indexer's raw key (V3.2).
+    pub idx_k_raw: Vec<f32>,
+    /// The indexer's head weights (V3.2).
+    pub idx_wts: Vec<f32>,
+}
+
 /// The routing probe of [`Deepseek2::forward_traced`]: called with `(layer, selected experts, their weights)` for MoE layers.
 pub type RouteProbe<'a> = dyn FnMut(usize, &[usize], &[f32]) + 'a;
 
@@ -909,6 +925,48 @@ impl<'a> Deepseek2<'a> {
             layer.wv_b.get(h).matvec_seq(&lat, out);
         });
         att
+    }
+
+    /// The stateful part of layer `il`'s attention for one token, from matrix products made elsewhere (a device engine, ADR 0025):
+    /// appends the token's cell to the layer's cache in `st`, selects the positions and attends. Returns the attention values
+    /// before `wo`. Bit-identical to [`Self::forward`]'s own attention when the products are the CPU engine's.
+    ///
+    /// # Panics
+    /// If `il` is not a layer of the model.
+    pub fn attend_projected(
+        &self,
+        il: usize,
+        st: &mut SeqState,
+        pos: u32,
+        p: AttnProjections,
+    ) -> Vec<f32> {
+        let LayerState::Attn(cache) = &mut st.layers[il] else {
+            unreachable!("deepseek2 states hold only attention caches")
+        };
+        self.attend_core(
+            il,
+            cache,
+            pos,
+            Proj {
+                q: p.q,
+                kv: p.kv,
+                idx_q: p.idx_q,
+                idx_k_raw: p.idx_k_raw,
+                idx_wts: p.idx_wts,
+            },
+        )
+    }
+
+    /// The experts and weights layer `il` selects from the router's logits for one token (`build_moe_ffn`), from logits made
+    /// elsewhere. `None` for a dense layer.
+    #[must_use]
+    pub fn route_logits(&self, il: usize, logits: &[f32]) -> Option<(Vec<usize>, Vec<f32>)> {
+        match &self.layers[il].ffn {
+            Ffn::Dense { .. } => None,
+            Ffn::Moe { select_bias, .. } => {
+                Some(self.route_from_logits(logits.to_vec(), select_bias.as_deref()))
+            }
+        }
     }
 
     /// The expert selection for one token: the experts and their weights (`build_moe_ffn`).

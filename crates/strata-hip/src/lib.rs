@@ -13,6 +13,7 @@
 mod ffi;
 
 mod batch;
+pub mod deepseek2;
 pub mod expert_place;
 mod kvfmt;
 pub use batch::{RowSel, RowsAct};
