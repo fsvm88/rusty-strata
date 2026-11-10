@@ -55,6 +55,24 @@ Modularity (size alone, no judgement of quality yet): `strata-server/src/lib.rs`
 
 Facts: `strata-gpu` (wgpu/WGSL) and `strata-hip` (HIP/ROCm) are separate optional crates with their own per-architecture drivers; the HIP crate is the newer and faster path on the only machine in use, and ADR 0025 (the new architectures) is HIP-only. Options: (a) keep both, share only the host-side logic through a common crate; (b) put a device trait in the engine and make both backends implement it; (c) freeze or remove the wgpu path. Each changes what the project claims to support, so it needs the user's call and an ADR. Not started.
 
+**Investigated (read-only; decision in [ADR 0026](../decisions/0026-shared-host-layer-for-the-device-backends.md): option (a), not built).** Method: a fresh `codebase-memory-mcp` index (16,564 nodes) and a cross-tree clone scan (windows of 8 normalised lines, at least 160 characters).
+
+| | `strata-gpu` (wgpu/WGSL) | `strata-hip` (HIP/ROCm) |
+|---|---|---|
+| Source | 24 `.rs` files, about 11.8k normalised lines, 77 WGSL shaders (4,666 lines) | 15 `.rs` files, about 11.4k normalised lines, `kernels.hip` (3,615 lines) |
+| Execution | deferred: layers push steps into a `Graph`, one submission and one readback per token | immediate: one FFI kernel call per op on a `Hip` handle; the host may read mid-token |
+| Numerics | f32 in WGSL, tolerance-bounded (real Qwen3-30B exceeds the 5e-2 cap; criterion (a)+(b)) | CPU arithmetic order, bit-identical to the CPU engine |
+| Architectures | 5 (`qwen3moe`, `qwen2moe`, `mixtral`, `qwen35moe`, `qwen4exp`) | those 5 plus `deepseek2/32/4/41` and `gpt-oss` |
+| Refuses or lacks | KV formats other than f32, rope scaling, `device.expert_profile` | not reachable from `--device auto` |
+| Has alone | device-loss replay, `auto` fallback to the CPU engine | per-expert placement, in-place `/v1/vram` resize |
+
+- Repeated windows between the two `src/` trees: **0**. Between the two test trees: 55 and 175 lines (the `common/mod.rs` helpers). Between either `src/` tree and `strata-engine/src`: 0 and 8 lines.
+- `strata-server/src/gpu.rs` (1,474 lines) against `hip.rs` (2,055): 40 repeated lines, but the same request algorithm in both (prefix reuse, snapshot cache, MTP gating, adaptive expert tier, the `Decoder` run and its `Position`/`Snapshot` checkpoint). This is where the duplication is; the clone finder misses it because the wording differs (section 6).
+- Existing coupling is test-only and points from HIP to wgpu: nine HIP test files include `strata-gpu/tests/common/{fixture,qwen35,qwen4}.rs` by `#[path]`, five name `strata_gpu::WeightKind`; hence the dev-dependency of `strata-hip` and `strata-server` on `strata-gpu`.
+- `ExpertStats` is defined twice with the same three fields.
+- Not available: a like-for-like wgpu against HIP timing. The documented real-file numbers are from different dates, budgets and splits and must not be compared.
+- Consequence for the estimate in section 2, row H ("order of 10 k lines"): that figure assumed shared per-architecture drivers, which this investigation rules out. The reachable saving is in the server wrappers, estimated at 1,000 to 1,300 lines (a reading, not measured).
+
 ## 6. What this survey does not show
 
 The clone finder is line-based, not semantic; it will miss two implementations of the same algorithm written differently, and it flags legitimate parallel structure. The savings are estimates until a step is done and measured. Coverage does not include the 104 real-file tests, so the real coverage of the device paths is higher than the number above.

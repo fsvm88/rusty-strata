@@ -15,3 +15,4 @@ Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/R
 - Progress and every commit: `ai-docs/research/refactor-survey.md` section 8. HEAD after `792720b` + the docs commit; `scripts/ci.sh` exit 0.
 - HIP source dedup done (`shared_impl.rs`). Remaining: only the open list in section 8 (each item needs a user decision or a stronger gate).
 - HIP `qwen3moe` model folded into `moe.rs` as `MoeFamily::Qwen3` (user go-ahead); ci.sh exit 0, real Qwen3-30B bit-identical and timing unchanged. `qwen3moe.rs` (only `Mat`/`ChunkWork` left) renamed `mat.rs`. User said items 2 and 3 of the open list are not worth doing; the next big step after this is crate unification (not started, wait for the user).
+- Crate unification investigated (survey section 5) and decided: ADR 0026, shared host layer in four stages, crates stay separate. **Not built; the user will code it separately.** Do not start it unasked.

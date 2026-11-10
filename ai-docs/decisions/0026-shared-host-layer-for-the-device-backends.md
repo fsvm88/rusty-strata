@@ -1,0 +1,78 @@
+# 0026 - One host layer over two device backends (`strata-gpu` and `strata-hip` stay separate crates)
+
+Status: accepted (user: "I agree, lets produce the ADR for option 3. I'll code it separately afterwards"). **Nothing in this ADR is built.** It closes the open decision of `research/refactor-survey.md` section 5 (cluster H); the facts behind it are recorded there.
+
+## Decision
+
+1. `strata-gpu` (wgpu/WGSL) and `strata-hip` (HIP/ROCm) stay two crates with their own kernels and their own per-architecture drivers. They are not merged into one crate and they do not get a common kernel trait.
+2. What they share is lifted out of them, in four stages. Each stage is its own commit (or short run of commits) behind the gate below, and each can stop there without leaving the tree half-done.
+
+### Stage 1: neutral test fixtures (no behaviour change)
+
+- The synthetic GGUF writers `strata-gpu/tests/common/{fixture,qwen35,qwen4}.rs` and the helpers they need (`Rng`, `kquant_rows`, `q8_0_rows`) move to `crates/strata-engine/tests/common/device/`, next to the engine fixture writers whose tensor layouts they follow. They keep being included by `#[path]`, as today; no new crate.
+- The writers take `strata_gguf::GgmlType` instead of `strata_gpu::WeightKind`. `WeightKind` stays a wgpu-private type; the HIP tests that name it (`common/mod.rs`, `exact_kernels_hip.rs`, `rows_hip.rs`, `expert_table_hip.rs`, `expert_place_hip.rs`) switch to `GgmlType`.
+- Result to check: `strata-hip` has no dev-dependency on `strata-gpu`, and `strata-server`'s dev-dependency on it is needed only by the `gpu_*` tests.
+
+### Stage 2: shared small types (no behaviour change)
+
+- `ExpertStats` (`hits`, `misses`, `read_bytes`; field for field the same in both crates today) is defined once in `strata-engine` and re-exported by both device crates.
+- Nothing else moves in this stage. `Split`, `Placement`, the plans and the error enums differ in content between the backends and stay where they are until stage 3 shows which of them the shared engine needs.
+
+### Stage 3: one device-sequence trait and one server device engine
+
+- A trait `DeviceSeq` in `strata-engine/src/device_seq.rs`, beside `SeqLm`. It describes one live sequence on a device model, as the server's two wrappers already use it:
+  - `step(token) -> logits`; `prefill(tokens)` and `window(tokens) -> all rows`, both with a default body that loops over `step` (HIP overrides `prefill` with its chunked path, the dense wgpu engine overrides `window` with `window_logits`);
+  - `step_residual(token)` returning `None`-like "unsupported" by default (`qwen4exp` only, for the MTP head);
+  - `reset`, `history`, `position`, `is_failed`;
+  - how a rollback works: `truncate_to(n)` for the attention-only models, or state bytes for the recurrent ones, told apart by one `rollback_kind()` (today `Live::is_recurrent` on wgpu and `LoadedModel::is_dense` on HIP);
+  - `slot_bytes(logits)` and `load_slot(bytes) -> (ids, logits)`, bytes opaque to the caller (the HIP side keeps writing the CPU engine's `Slot` format with its model id, the wgpu side its own);
+  - `kv_usage`, `take_phase_secs`, `take_expert_stats`, `device_layers`, `total_layers`, `arch`;
+  - an associated `Error: std::error::Error` type.
+- First implementors are the server's existing wrappers (`Live` plus its `&Gpu` in `gpu.rs`, `Seq` in `hip.rs`), so the device crates do not change in this stage. Two differences the adapters absorb: the wgpu engines own the token history and the dense one needs the `&Gpu` per call; the HIP models do not, so the server's `Seq` owns history and the failed flag.
+- `strata-server` gets one generic engine (`DeviceEngine<B>`) holding what `GpuBackedEngine` and `HipEngine` both implement today: the `Engine` impl, prefix reuse (live rollback, strict-prefix continuation, best snapshot), the snapshot cache, MTP gating and the draft head source, the `Decoder` run with its `Position`/`Snapshot` checkpoint, slot save/restore, load/unload and the load record.
+- What stays per backend, behind a second small trait the generic engine calls at fixed points (open, request start, request end, `resize_expert_cache`, `describe`, metrics extras):
+  - wgpu: the leaked adapter, device loss and CPU replay, `retire_dense`, the expert cache and its profile saves;
+  - HIP: `begin_request`/`RequestEnd`, route counts and their fold, per-expert placement (swap pass, in-place resize, placement report), the fault-injection hooks.
+- `device.rs` keeps its two option checks (`attempt`, `hip_attempt`); the refusals differ by design.
+- Later and optional: implement `DeviceSeq` directly on the model types so `Live` and `LoadedModel` become `Box<dyn DeviceSeq>`, as `792720b` did for the CPU engine with `SeqLm`. Only if the backend-specific calls can be reached without downcasting.
+
+### Stage 4: `--device auto` may choose HIP (the only behaviour change; own commit, own spec requirement)
+
+- `auto` tries HIP when the binary is built with `hip` and a device opens, then wgpu, then the CPU engine, and reports the reason for each backend it skipped. `--device gpu` and `--device hip` keep meaning exactly one backend.
+- Needs a new S19 requirement and tests for the order and the reported reasons before the code. Until then `auto` tries only wgpu (S24).
+
+## Why
+
+- The two `src/` trees share no code: zero repeated 8-line windows across about 11.8k and 11.4k normalised lines (scan, survey section 5). A crate merge would be packaging only, and it would bring `build.rs`/`hipcc` and the HIP crate's `unsafe` allowance into a crate that has no `unsafe` today.
+- A common kernel trait does not fit both. wgpu records a `Graph` and runs one submission and one readback per token; HIP calls one kernel at a time and may read on the host mid-token (host routing in ADR 0025). HIP's bit-identity with the CPU engine depends on kernels written in the CPU's arithmetic order, which WGSL f32 does not reproduce (ADR 0025 rejected WGSL for the new architectures for this reason). One set of drivers would mean rewriting one backend and re-earning every real-file result.
+- The duplication that does exist is above the crates. `strata-server/src/gpu.rs` (1,474 lines) and `hip.rs` (2,055 lines) implement the same request algorithm twice in different words (40 lines repeat literally). A fix or feature at request level is written twice today, and `auto` cannot reach HIP.
+- The test coupling already exists in the wrong direction: HIP tests include wgpu's fixture files by path and import a wgpu type.
+
+## Expected effect (estimates, not measured)
+
+- Stage 1 and 2: a few dozen lines; the gain is the dependency edge removed.
+- Stage 3: on the order of 1,000 to 1,300 lines out of `gpu.rs` + `hip.rs`. This is a reading of the two files, not a measurement; record the real number in the survey when done.
+- No speed change is expected or accepted: the trait sits at one call per token or per chunk.
+
+## Gate (every stage)
+
+- `scripts/ci.sh` exit 0; `cargo nextest list` and `cargo run -q -p xtask -- spec-coverage` identical before and after for stages 1-3 (stage 4 adds tests and a requirement, so it differs by exactly those).
+- Stage 3 additionally, before and after, one at a time under the 12 GB VRAM cap:
+  - HIP: real Qwen3-30B Q4_K_M split run, logits bit-identical to the CPU engine on 5 tokens and a 16-token greedy continuation equal, timing within noise (the check of `3dd098e`);
+  - HIP recurrent: one real `qwen35moe` or `qwen4exp` request sequence through the server that reuses a prefix (the snapshot path);
+  - wgpu: the same Qwen3-30B file through `--device gpu` or `auto`, greedy tokens equal before and after.
+- Honest limits known in advance: the wgpu adaptive tier and the HIP profile and adaptive keys have synthetic evidence only, so stage 3 can only show they still pass the synthetic tests.
+
+## Alternatives considered
+
+- **One crate, two feature-gated modules.** Rejected: no code saved, worse build and `unsafe` scoping.
+- **One kernel/backend trait with per-architecture drivers written once.** Rejected: see "Why"; the largest cost and it puts the HIP bit-identity evidence at risk.
+- **Freeze or remove the wgpu path.** Not decided here. It is the only vendor-neutral device path and the only one `auto` uses; there is no like-for-like wgpu against HIP timing (the documented numbers are from different dates, budgets and splits). A same-file, same-budget run should come before that decision.
+- **A `strata-testkit` crate for the fixtures.** Rejected for now: a new crate for three files; the `#[path]` includes already work.
+- **Server-local trait instead of one in `strata-engine`.** Possible for the first step of stage 3 (the first implementors are server types). Chosen against because the optional follow-up (models implement it directly) needs the trait below both device crates, and `SeqLm` already sets that place.
+
+## Invalidated if
+
+- The wgpu path is frozen or removed: with one backend the trait and the generic engine are overhead; fold them back.
+- Stage 3's generic engine needs backend checks inside the request path beyond the fixed hook points (a sign the two request algorithms differ more than this reading found). Stop after stages 1-2 and record why.
+- A device backend gains several live sequences per model (batched serving): `DeviceSeq` assumes one.

@@ -87,6 +87,8 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S22) w
 - [0022](decisions/0022-cpu-decode-parallel-regions-and-thread-count.md) CPU decode: the routed experts of a token run one per rayon task, the Q4_K/Q5_K block sums stay in vector lanes, the F32 router row dequantises in a tight loop; CPU layers 84-88 -> 45 ms/token and total 107 -> 60 at 32 threads, bit-identical; measured on one machine and model; the thread count (8 is about 20% faster than the default 32 here) is left to `model.threads`.
 - [0023](decisions/0023-vision-s18-out-of-scope.md) Vision input (S18) is out of scope for now: no `mmproj` projector file to check against and no request for it; revisit when a matching file is supplied.
 - [0024](decisions/0024-new-architectures-cpu-first-synthetic-oracle.md) New architectures (gpt-oss, DeepSeek) arrive CPU-first and are proven on synthetic files against llama.cpp; the device backends refuse them by name until a later decision.
+- [0025](decisions/0025-device-paths-for-the-new-architectures.md) Device paths for gpt-oss and the DeepSeek architectures, HIP only (built; spec S24).
+- [0026](decisions/0026-shared-host-layer-for-the-device-backends.md) `strata-gpu` and `strata-hip` stay separate crates; fixtures, small types and one `DeviceSeq` trait plus one server device engine are shared above them, in four stages (accepted, **not built**).
 
 ## Research (`research/`)
 
