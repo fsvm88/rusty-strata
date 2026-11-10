@@ -2,7 +2,10 @@
 
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). The long per-session journal that used to be here is in git history: `git show 54406a6:.claude/session-state.md`. Every entry in it names the spec/ADR sections that carry its evidence.
 
-## Where we are (late)
+## Where we are (autonomous run on user's goal: finish the remaining models' open points; stop when blocked)
+- batched prefill built for deepseek4 (6c6839d) and deepseek2/deepseek32 (this run; real DeepSeek-Coder-V2-Lite prefill 22.6 vs decode 15.1 tok/s); all three bit-identical for any block size (tests added). Still to do: full ci.sh on HEAD (the first run died on my concurrent edit, not a real failure), measure V4.1 at the 256-row default, then the long-tail items in the 11-09 entry. Then the user wants a major cleanup.
+
+## Older state (late)
 - `main` at `fe62db4`; `scripts/ci.sh` exit 0 on it (1306 + 572 tests).
 - Done today (details in the ADRs named): attention value columns transposed once per kv head (ADR 0019 11th); route totals decay 7/8 per due HIP pass (ADR 0021 addendum); device kernel trace (12th); layer input quantised once, dead Q8_0 quantisations skipped (13th); one launch per matrix for a token's routed experts, Qwen3 only (15th, device 13.3 -> 8.5 ms/token at 256 tokens); the HIP-vs-CPU parity failures bisected (14th) and FIXED (16th): device `cosf`/`sinf` differed from the host libm, rope now reads a host-made (cos, sin) table, HIP logits equal the CPU engine bit for bit on Qwen3-30B, Mixtral, Qwen1.5-MoE (real-file tests now assert exact equality).
 - CPU decode (ADR 0022): total 107 -> 60 ms/token at 32 threads, bit-identical, fingerprints unchanged; `--threads 8` another ~20% on this machine (default left as S13-R010 says; user decision whether to change it or the `strata tune` sweep).

@@ -295,6 +295,15 @@ struct Layer<'a> {
     ffn: Ffn<'a>,
 }
 
+/// One token's attention projections (see [`Deepseek2::project_chunk`]).
+struct Proj {
+    q: Vec<f32>,
+    kv: Vec<f32>,
+    idx_q: Vec<f32>,
+    idx_k_raw: Vec<f32>,
+    idx_wts: Vec<f32>,
+}
+
 /// The routing probe of [`Deepseek2::forward_traced`]: called with `(layer, selected experts, their weights)` for MoE layers.
 pub type RouteProbe<'a> = dyn FnMut(usize, &[usize], &[f32]) + 'a;
 
@@ -307,6 +316,8 @@ pub struct Deepseek2<'a> {
     output: Matrix<'a>,
     layers: Vec<Layer<'a>>,
     rope_scaling: RopeScaling,
+    /// Rows per block of a chunked prefill (default 256; results do not depend on it).
+    prefill_rows: usize,
 }
 
 /// llama.cpp's `get_mscale` (llama-context.cpp).
@@ -644,7 +655,14 @@ impl<'a> Deepseek2<'a> {
             output,
             layers,
             rope_scaling,
+            prefill_rows: 256,
         })
+    }
+
+    /// Sets the rows per block of a chunked prefill (at least 1). Every result is bit-identical whatever the value; larger
+    /// blocks read each weight once for more rows.
+    pub fn set_prefill_rows(&mut self, rows: usize) {
+        self.prefill_rows = rows.max(1);
     }
 
     /// The width of one cached key row: `kv_lora + rope`, plus the indexer key on a V3.2 model (S17f-R004, S17g-R003). The
@@ -726,24 +744,88 @@ impl<'a> Deepseek2<'a> {
     fn attention(&self, il: usize, cache: &mut KvCache, hidden: &[f32], pos: u32) -> Vec<f32> {
         let hp = &self.hp;
         let layer = &self.layers[il];
-        let (nh, nope, rp, kl, vd) = (hp.n_head, hp.nope, hp.rope, hp.kv_lora, hp.v_dim);
-        let kd = nope + rp;
         let mut cur = vec![0f32; hp.n_embd];
         rms_norm_weighted(hidden, &layer.attn_norm, hp.eps, &mut cur);
-        let mut q = vec![0f32; nh * kd];
+        let pj = self.project_chunk(il, &cur, 1, false).remove(0);
+        let att = self.attend_core(il, cache, pos, pj);
+        let mut out = vec![0f32; hp.n_embd];
+        layer.wo.matvec(&att, &mut out);
+        out
+    }
+
+    /// The matrix products of layer `il`'s attention for `t` normed rows `cur`: the query, the latent key/value row and, with
+    /// the indexer, its query heads, key and head weights. `batched` selects `matmul` (each weight row read once for all the
+    /// rows) over `matvec`; row `i` is bit-identical either way.
+    fn project_chunk(&self, il: usize, cur: &[f32], t: usize, batched: bool) -> Vec<Proj> {
+        let hp = &self.hp;
+        let layer = &self.layers[il];
+        let (nh, nope, rp, kl) = (hp.n_head, hp.nope, hp.rope, hp.kv_lora);
+        let kd = nope + rp;
+        let mul = |m: &Matrix<'_>, x: &[f32], width: usize| -> Vec<f32> {
+            let mut out = vec![0f32; t * width];
+            if batched {
+                m.matmul(x, t, &mut out);
+            } else {
+                for (xi, oi) in x.chunks(x.len() / t).zip(out.chunks_mut(width)) {
+                    m.matvec(xi, oi);
+                }
+            }
+            out
+        };
+        let mut q = vec![0f32; t * nh * kd];
         // the normed latent query, kept for the indexer (empty in the lite variant, which has no indexer)
         let mut an = Vec::new();
         if let Some((wq_a, norm, wq_b)) = &layer.q_lora {
-            let mut a = vec![0f32; hp.q_lora];
-            wq_a.matvec(&cur, &mut a);
-            an = vec![0f32; hp.q_lora];
-            rms_norm_weighted(&a, norm, hp.eps, &mut an);
-            wq_b.matvec(&an, &mut q);
+            let a = mul(wq_a, cur, hp.q_lora);
+            an = vec![0f32; t * hp.q_lora];
+            for (o, i) in an.chunks_mut(hp.q_lora).zip(a.chunks(hp.q_lora)) {
+                rms_norm_weighted(i, norm, hp.eps, o);
+            }
+            q = mul(wq_b, &an, nh * kd);
         } else if let Some(wq) = &layer.wq {
-            wq.matvec(&cur, &mut q);
+            q = mul(wq, cur, nh * kd);
         }
-        let mut kv = vec![0f32; kl + rp];
-        layer.wkv_a.matvec(&cur, &mut kv);
+        let kv = mul(&layer.wkv_a, cur, kl + rp);
+        let ix = hp.indexer;
+        let (mut iq, mut ik, mut iw) = (Vec::new(), Vec::new(), Vec::new());
+        if let (Some(ixh), Some(ixl)) = (ix, &layer.indexer) {
+            iq = mul(&ixl.attn_q_b, &an, ixh.n_head * ixh.head_dim);
+            ik = mul(&ixl.attn_k, cur, ixh.head_dim);
+            iw = mul(&ixl.proj, cur, ixh.n_head);
+        }
+        let take = |v: &[f32], i: usize, w: usize| -> Vec<f32> {
+            if v.is_empty() {
+                Vec::new()
+            } else {
+                v[i * w..(i + 1) * w].to_vec()
+            }
+        };
+        let iwid = ix.map_or(0, |i| i.n_head * i.head_dim);
+        (0..t)
+            .map(|i| Proj {
+                q: q[i * nh * kd..(i + 1) * nh * kd].to_vec(),
+                kv: kv[i * (kl + rp)..(i + 1) * (kl + rp)].to_vec(),
+                idx_q: take(&iq, i, iwid),
+                idx_k_raw: take(&ik, i, ix.map_or(0, |x| x.head_dim)),
+                idx_wts: take(&iw, i, ix.map_or(0, |x| x.n_head)),
+            })
+            .collect()
+    }
+
+    /// The stateful part of layer `il`'s attention for one token from its projections: the rotations, the cache append, the
+    /// indexer selection and the attention itself. Returns the attention values (before `wo`).
+    fn attend_core(&self, il: usize, cache: &mut KvCache, pos: u32, pj: Proj) -> Vec<f32> {
+        let hp = &self.hp;
+        let layer = &self.layers[il];
+        let (nh, nope, rp, kl, vd) = (hp.n_head, hp.nope, hp.rope, hp.kv_lora, hp.v_dim);
+        let kd = nope + rp;
+        let Proj {
+            mut q,
+            mut kv,
+            idx_q: mut idx_q_in,
+            idx_k_raw,
+            idx_wts: mut idx_wts_in,
+        } = pj;
         let (c_raw, k_pe) = kv.split_at_mut(kl);
         rope_text_interleaved_scaling(k_pe, rp, rp, pos, &self.rope_scaling);
         let mut c = vec![0f32; kl];
@@ -755,15 +837,11 @@ impl<'a> Deepseek2<'a> {
         let mut idx_q = Vec::new();
         let mut idx_wts = Vec::new();
         if let (Some(ixh), Some(ixl)) = (ix, &layer.indexer) {
-            idx_q = vec![0f32; ixh.n_head * ixh.head_dim];
-            ixl.attn_q_b.matvec(&an, &mut idx_q);
+            idx_q = std::mem::take(&mut idx_q_in);
             rope_text_scaling(&mut idx_q, ixh.head_dim, rp, pos, &self.rope_scaling);
-            let mut k_raw = vec![0f32; ixh.head_dim];
-            ixl.attn_k.matvec(&cur, &mut k_raw);
-            idx_k = layer_norm(&k_raw, &ixl.k_norm, &ixl.k_norm_b, INDEXER_NORM_EPS);
+            idx_k = layer_norm(&idx_k_raw, &ixl.k_norm, &ixl.k_norm_b, INDEXER_NORM_EPS);
             rope_text_scaling(&mut idx_k, ixh.head_dim, rp, pos, &self.rope_scaling);
-            idx_wts = vec![0f32; ixh.n_head];
-            ixl.proj.matvec(&cur, &mut idx_wts);
+            idx_wts = std::mem::take(&mut idx_wts_in);
             let scale = 1.0 / ((ixh.head_dim * ixh.n_head) as f32).sqrt();
             idx_wts.iter_mut().for_each(|v| *v *= scale);
         }
@@ -830,9 +908,7 @@ impl<'a> Deepseek2<'a> {
                 .collect();
             layer.wv_b.get(h).matvec_seq(&lat, out);
         });
-        let mut out = vec![0f32; hp.n_embd];
-        layer.wo.matvec(&att, &mut out);
-        out
+        att
     }
 
     /// The expert selection for one token: the experts and their weights (`build_moe_ffn`).
@@ -842,9 +918,18 @@ impl<'a> Deepseek2<'a> {
         select_bias: Option<&[f32]>,
         x: &[f32],
     ) -> (Vec<usize>, Vec<f32>) {
-        let hp = &self.hp;
-        let mut logits = vec![0f32; hp.n_expert];
+        let mut logits = vec![0f32; self.hp.n_expert];
         router.matvec(x, &mut logits);
+        self.route_from_logits(logits, select_bias)
+    }
+
+    /// [`Self::route`] from the router's logits.
+    fn route_from_logits(
+        &self,
+        logits: Vec<f32>,
+        select_bias: Option<&[f32]>,
+    ) -> (Vec<usize>, Vec<f32>) {
+        let hp = &self.hp;
         let probs: Vec<f32> = match hp.gating {
             Gating::Softmax => {
                 let mut p = logits;
@@ -924,6 +1009,149 @@ impl<'a> Deepseek2<'a> {
                 out.iter().zip(&shared).map(|(a, b)| a + b).collect()
             }
         }
+    }
+
+    /// [`Self::ffn`] for `t` normed rows: every matrix runs once for the chunk (`matmul`); the selection, the weights and the
+    /// slot-order sum are per row. Row `i` is bit-identical to `ffn` on that row.
+    fn ffn_chunk(&self, il: usize, xs: &[f32], t: usize) -> Vec<f32> {
+        let e = self.hp.n_embd;
+        let swiglu_chunk =
+            |gate: &Matrix<'_>, up: &Matrix<'_>, down: &Matrix<'_>, x: &[f32], n: usize| {
+                let (mut g, mut u) = (vec![0f32; n * gate.rows], vec![0f32; n * up.rows]);
+                gate.matmul(x, n, &mut g);
+                up.matmul(x, n, &mut u);
+                silu_mul(&mut g, &u);
+                let mut out = vec![0f32; n * down.rows];
+                down.matmul(&g, n, &mut out);
+                out
+            };
+        match &self.layers[il].ffn {
+            Ffn::Dense { gate, up, down } => swiglu_chunk(gate, up, down, xs, t),
+            Ffn::Moe {
+                router,
+                select_bias,
+                gate,
+                up,
+                down,
+                sh_gate,
+                sh_up,
+                sh_down,
+            } => {
+                let ne = self.hp.n_expert;
+                let mut logits = vec![0f32; t * ne];
+                router.matmul(xs, t, &mut logits);
+                let routes: Vec<(Vec<usize>, Vec<f32>)> = logits
+                    .chunks(ne)
+                    .map(|lg| self.route_from_logits(lg.to_vec(), select_bias.as_deref()))
+                    .collect();
+                let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ne];
+                for (ti, (sel, _)) in routes.iter().enumerate() {
+                    for (slot, &ex) in sel.iter().enumerate() {
+                        by_expert[ex].push((ti, slot));
+                    }
+                }
+                let mut results: Vec<Vec<Vec<f32>>> =
+                    vec![vec![Vec::new(); self.hp.n_expert_used]; t];
+                for (ex, items) in by_expert.iter().enumerate() {
+                    if items.is_empty() {
+                        continue;
+                    }
+                    let gather: Vec<f32> = items
+                        .iter()
+                        .flat_map(|&(ti, _)| xs[ti * e..(ti + 1) * e].iter().copied())
+                        .collect();
+                    let d = swiglu_chunk(
+                        &gate.get(ex),
+                        &up.get(ex),
+                        &down.get(ex),
+                        &gather,
+                        items.len(),
+                    );
+                    for (k, &(ti, slot)) in items.iter().enumerate() {
+                        results[ti][slot] = d[k * e..(k + 1) * e].to_vec();
+                    }
+                }
+                let shared = swiglu_chunk(sh_gate, sh_up, sh_down, xs, t);
+                let mut out = vec![0f32; t * e];
+                for ti in 0..t {
+                    let weights = &routes[ti].1;
+                    let mut acc = vec![0f32; e];
+                    for (slot, run) in results[ti].iter().enumerate() {
+                        for (o, &v) in acc.iter_mut().zip(run) {
+                            if slot == 0 {
+                                *o = v * weights[slot];
+                            } else {
+                                *o += v * weights[slot];
+                            }
+                        }
+                    }
+                    for ((o, a), sv) in out[ti * e..(ti + 1) * e]
+                        .iter_mut()
+                        .zip(&acc)
+                        .zip(&shared[ti * e..(ti + 1) * e])
+                    {
+                        *o = a + sv;
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// One layer for a block of rows at once (positions `base..base + t`): the projections, `wo` and the FFN as matrix
+    /// products, the stateful attention core row by row in order. `x[i]` are the residuals in and out. Row `i` is bit-identical
+    /// to the single-token layer pass on that row.
+    fn layer_chunk(
+        &self,
+        il: usize,
+        cache: &mut KvCache,
+        x: &mut [Vec<f32>],
+        base: u32,
+    ) -> Result<(), ModelError> {
+        let hp = &self.hp;
+        let (e, t) = (hp.n_embd, x.len());
+        let layer = &self.layers[il];
+        let mut normed = vec![0f32; t * e];
+        for (i, xi) in x.iter().enumerate() {
+            rms_norm_weighted(
+                xi,
+                &layer.attn_norm,
+                hp.eps,
+                &mut normed[i * e..(i + 1) * e],
+            );
+        }
+        let projs = self.project_chunk(il, &normed, t, true);
+        let row = hp.n_head * hp.v_dim;
+        let mut att = vec![0f32; t * row];
+        for (i, pj) in projs.into_iter().enumerate() {
+            let a = self.attend_core(il, cache, base + i as u32, pj);
+            att[i * row..(i + 1) * row].copy_from_slice(&a);
+        }
+        let mut attn_out = vec![0f32; t * e];
+        layer.wo.matmul(&att, t, &mut attn_out);
+        let mut mixed = Vec::with_capacity(t);
+        let mut ffn_in = vec![0f32; t * e];
+        for i in 0..t {
+            let m: Vec<f32> = attn_out[i * e..(i + 1) * e]
+                .iter()
+                .zip(&x[i])
+                .map(|(a, r)| a + r)
+                .collect();
+            ensure_finite(&m, il, "attention output")?;
+            rms_norm_weighted(&m, &layer.ffn_norm, hp.eps, &mut ffn_in[i * e..(i + 1) * e]);
+            mixed.push(m);
+        }
+        let ffn = self.ffn_chunk(il, &ffn_in, t);
+        for i in 0..t {
+            let out: Vec<f32> = ffn[i * e..(i + 1) * e]
+                .iter()
+                .zip(&mixed[i])
+                .map(|(f, r)| f + r)
+                .collect();
+            ensure_finite(&out, il, "layer output")?;
+            x[i] = out;
+        }
+        Ok(())
     }
 
     /// Runs the layers in `layers` (half-open) on the residual `hidden` of the token at position `pos`, appending that
@@ -1045,21 +1273,26 @@ impl<'a> Deepseek2<'a> {
             return Err(ModelError::BadToken(bad));
         }
         let t0 = std::time::Instant::now();
-        let mut hidden = Vec::with_capacity(tokens.len());
-        for &tok in tokens {
-            hidden.push(self.embed(tok)?);
-        }
-        let t1 = std::time::Instant::now();
         let base = st.pos;
-        let mut finals = Vec::with_capacity(tokens.len());
-        for (i, x) in hidden.into_iter().enumerate() {
-            finals.push(self.run_layers(
-                st,
-                x,
-                0..hp.n_layer,
-                base + i as u32,
-                &mut |_, _, _| {},
-            )?);
+        let mut finals: Vec<Vec<f32>> = Vec::with_capacity(tokens.len());
+        let mut t1 = t0;
+        // blocks of rows share each weight read; the caches carry across blocks
+        for (ci, chunk) in tokens.chunks(self.prefill_rows).enumerate() {
+            let start = ci * self.prefill_rows;
+            let mut x = Vec::with_capacity(chunk.len());
+            for &tok in chunk {
+                x.push(self.embed(tok)?);
+            }
+            if ci == 0 {
+                t1 = std::time::Instant::now();
+            }
+            for il in 0..hp.n_layer {
+                let LayerState::Attn(cache) = &mut st.layers[il] else {
+                    unreachable!("deepseek2 states hold only attention caches")
+                };
+                self.layer_chunk(il, cache, &mut x, base + start as u32)?;
+            }
+            finals.extend(x);
         }
         let t2 = std::time::Instant::now();
         let first = if all_rows { 0 } else { tokens.len() - 1 };

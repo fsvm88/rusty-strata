@@ -63,8 +63,9 @@ by upstream Strata): `src/models/deepseek4.cpp`, `src/llama-kv-cache-dsv4.cpp` (
   tensors, and a next-token-prediction block.
 - **S17h-R004 Hash table:** `ffn_gate_tid2eid` is an I32 tensor `[n_expert_used, n_vocab]` (new tensor type, S01-R029); an entry outside
   `0..n_expert` is a typed error naming the tensor and the id.
-- **S17h-R005 Chunks and tokens:** `forward_batch` and `forward_batch_all` are bit-identical to feeding the tokens one by one (no batched
-  kernel); a refused token or an empty chunk consumes nothing.
+- **S17h-R005 Chunks and tokens:** `forward_batch` and `forward_batch_all` are bit-identical to feeding the tokens one by one (for any `prefill_rows`
+  block size, the batched path: projections, output projection, router and expert matrices as `matmul`, the stateful attention core row by row;
+  `any_prefill_block_size_gives_the_same_bits`, 140 tokens, blocks 1, 7, 64, 256; speed on a real file unmeasured); a refused token or an empty chunk consumes nothing.
 - **S17h-R006 State (and the byte count):** `LayerState::Dsv4` per layer (the raw window, the pooling rows of the last `2r` positions, the closed blocks, and the same
   for the indexer); a checkpoint clones it whole and a restore puts it back (like the recurrent state of the hybrid models); the KV format
   argument is ignored (always f32); `kv_bytes` (the server's `kv_host_bytes`) counts the whole layer state (window, pooling rows, blocks). A

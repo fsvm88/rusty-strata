@@ -324,6 +324,52 @@ fn the_cache_holds_one_latent_row_per_position_on_the_key_side_only() {
 }
 
 // covers S17f-R008
+// covers S17g-R005
+#[test]
+fn any_prefill_block_size_gives_the_same_bits() {
+    let variants = [
+        Deepseek2Opts::default(),
+        Deepseek2Opts {
+            lite: true,
+            ..Deepseek2Opts::default()
+        },
+        Deepseek2Opts {
+            v3: true,
+            ..Deepseek2Opts::default()
+        },
+        // the indexer keeps 3 positions: the selection works across block boundaries
+        Deepseek2Opts {
+            dsa: true,
+            ..Deepseek2Opts::default()
+        },
+        Deepseek2Opts {
+            legacy_kv_b: true,
+            ..Deepseek2Opts::default()
+        },
+    ];
+    let toks: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
+    for (vi, opts) in variants.iter().enumerate() {
+        let bytes = common::tiny_deepseek2_opts(21, opts);
+        with_bytes("blk", &bytes, |set| {
+            let reference: Vec<u32> = {
+                let m = Deepseek2::load(set).unwrap();
+                let mut st = m.new_state();
+                token_by_token(&m, &mut st, &toks)
+                    .iter()
+                    .flat_map(|r| bits(r))
+                    .collect()
+            };
+            for rows in [1usize, 7, 16, 256] {
+                let mut m = Deepseek2::load(set).unwrap();
+                m.set_prefill_rows(rows);
+                let mut st = m.new_state();
+                let got = m.forward_batch_all(&mut st, &toks).unwrap();
+                assert_eq!(bits(&got), reference, "variant {vi}, block of {rows} rows");
+            }
+        });
+    }
+}
+
 #[test]
 fn any_partition_into_chunks_is_bit_identical_to_token_by_token() {
     for v3 in [false, true] {
