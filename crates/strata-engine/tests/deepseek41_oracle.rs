@@ -7,17 +7,12 @@
 #![allow(missing_docs)]
 mod common;
 
+use common::moe_trio::Fixture;
+use common::oracle::{Case, check_logits_at, lcg_tokens};
 use sha2::{Digest, Sha256};
 use strata_engine::attention::KvFormat;
 use strata_engine::deepseek41::Deepseek41;
-use strata_gguf::{GgufSet, Value};
-
-#[derive(Clone, Copy)]
-struct Case {
-    name: &'static str,
-    seed: u64,
-    yarn: bool,
-}
+use strata_gguf::Value;
 
 /// The base model, and the same with YaRN scaling (the compressing layers use it; the others do not).
 const CASES: [Case; 2] = [
@@ -49,15 +44,7 @@ fn positions() -> Vec<usize> {
 }
 
 fn tokens() -> Vec<u32> {
-    let mut s = 12345u64;
-    (0..N_TOKENS)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 33) % common::N_VOCAB as u64) as u32
-        })
-        .collect()
+    lcg_tokens(N_TOKENS)
 }
 
 fn fixture_path(c: Case) -> String {
@@ -99,60 +86,6 @@ fn oracle_gguf_bytes(c: Case) -> Vec<u8> {
             ..common::Deepseek41Opts::default()
         },
     )
-}
-
-struct Fixture {
-    header: Vec<(String, String)>,
-    rows: Vec<Vec<f32>>,
-}
-
-impl Fixture {
-    fn parse(text: &str) -> Self {
-        let mut header = Vec::new();
-        let mut rows = Vec::new();
-        for line in text.lines() {
-            if let Some(h) = line.strip_prefix('#') {
-                if let Some((k, v)) = h.split_once(':') {
-                    header.push((k.trim().to_owned(), v.trim().to_owned()));
-                }
-            } else if !line.trim().is_empty() {
-                rows.push(
-                    line.split_whitespace()
-                        .map(|x| x.parse::<f32>().expect("fixture logit"))
-                        .collect(),
-                );
-            }
-        }
-        Self { header, rows }
-    }
-    fn get(&self, key: &str) -> &str {
-        &self
-            .header
-            .iter()
-            .find(|(k, _)| k == key)
-            .unwrap_or_else(|| panic!("fixture header lacks `{key}`"))
-            .1
-    }
-}
-
-fn argmax(v: &[f32]) -> usize {
-    v.iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(i, _)| i)
-        .unwrap()
-}
-
-fn with_temp_gguf<R>(bytes: &[u8], f: impl FnOnce(&GgufSet) -> R) -> R {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("strata-ds41-{}-{n}.gguf", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    let set = GgufSet::open(&path).unwrap();
-    let r = f(&set);
-    drop(set);
-    std::fs::remove_file(&path).unwrap();
-    r
 }
 
 /// Regenerates the oracle inputs (tools/oracle/README.md, section 12): the GGUFs, the token list and the position list:
@@ -202,48 +135,22 @@ fn check(c: Case) {
     );
     assert_eq!(fx.get("n_tokens"), N_TOKENS.to_string());
     let toks = tokens();
-    let (worst, failures) = with_temp_gguf(&bytes, |set| {
-        let m = Deepseek41::load(set).unwrap();
-        let mut st = m.new_state_with(KvFormat::F32);
-        let mut worst = 0f32;
-        let mut failures = Vec::new();
-        let mut next = 0;
-        for (pos, &t) in toks.iter().enumerate() {
-            let got = m.forward(&mut st, t).unwrap();
-            if next < want_pos.len() && want_pos[next] == pos {
-                let want = &fx.rows[next];
-                assert_eq!(got.len(), want.len(), "position {pos}: vocabulary size");
-                for (i, (g, w)) in got.iter().zip(want).enumerate() {
-                    let err = (g - w).abs();
-                    worst = worst.max(err);
-                    if err > TOL {
-                        failures.push(format!(
-                            "position {pos}, logit {i}: engine {g}, llama.cpp {w}"
-                        ));
-                    }
-                }
-                if argmax(&got) != argmax(want) {
-                    failures.push(format!(
-                        "position {pos}: top-1 engine {} vs llama.cpp {}",
-                        argmax(&got),
-                        argmax(want)
-                    ));
-                }
-                next += 1;
+    check_logits_at(
+        &format!("deepseek41 ({})", c.name),
+        "strata",
+        "ds41",
+        &bytes,
+        &fx,
+        &want_pos,
+        TOL,
+        |set, observe| {
+            let m = Deepseek41::load(set).unwrap();
+            let mut st = m.new_state_with(KvFormat::F32);
+            for (pos, &t) in toks.iter().enumerate() {
+                let got = m.forward(&mut st, t).unwrap();
+                observe(pos, &got);
             }
-        }
-        (worst, failures)
-    });
-    eprintln!(
-        "deepseek41 ({}) vs llama.cpp: worst absolute logit difference {worst:e} over {} positions",
-        c.name,
-        want_pos.len()
-    );
-    assert!(
-        failures.is_empty(),
-        "{} mismatches, first: {:?}",
-        failures.len(),
-        failures.first()
+        },
     );
 }
 

@@ -5,37 +5,14 @@
 //! `tools/oracle/dump_tensors` for the prompt ids 760,6511,314,9338,369 (see tools/README.md). Run with `--release`.
 #![allow(missing_docs)]
 
+mod common;
+
+use common::oracle::{DUMP_PROMPT as PROMPT, read_dump, rel_l2};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use strata_engine::attention::KvFormat;
 use strata_engine::model4::Qwen4Exp;
 use strata_gguf::GgufSet;
-
-const PROMPT: [u32; 5] = [760, 6511, 314, 9338, 369];
-
-fn read_dump(dir: &Path, name: &str) -> Option<(Vec<usize>, Vec<f32>)> {
-    let b = std::fs::read(dir.join(format!("{name}.f32"))).ok()?;
-    assert_eq!(&b[..4], b"TFX1");
-    let ne: Vec<usize> = (0..4)
-        .map(|i| i32::from_le_bytes(b[4 + 4 * i..8 + 4 * i].try_into().unwrap()) as usize)
-        .collect();
-    let data = b[20..]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect();
-    Some((ne, data))
-}
-
-fn rel_l2(a: &[f32], b: &[f32]) -> f64 {
-    let (mut num, mut den) = (0f64, 0f64);
-    for (x, y) in a.iter().zip(b) {
-        num += f64::from(x - y).powi(2);
-        den += f64::from(*y).powi(2);
-    }
-    (num / den.max(1e-30)).sqrt()
-}
 
 // covers S04-R010
 // covers S04-R011

@@ -7,10 +7,12 @@
 #![allow(missing_docs)]
 mod common;
 
+use common::moe_trio::Fixture;
+use common::oracle::check_logits_at;
 use sha2::{Digest, Sha256};
 use strata_engine::attention::KvFormat;
 use strata_engine::model::Qwen35Moe;
-use strata_gguf::{GgufSet, Value};
+use strata_gguf::Value;
 
 const ORACLE_SEED: u64 = 3;
 const FIXTURE: &str = concat!(
@@ -57,55 +59,6 @@ fn oracle_gguf_bytes(sections: [i32; 4]) -> Vec<u8> {
     )
 }
 
-/// Parsed fixture: `# key: value` header lines, then one line of logits per token (space separated).
-struct Fixture {
-    header: Vec<(String, String)>,
-    rows: Vec<Vec<f32>>,
-}
-
-impl Fixture {
-    fn parse(text: &str) -> Self {
-        let mut header = Vec::new();
-        let mut rows = Vec::new();
-        for line in text.lines() {
-            if let Some(h) = line.strip_prefix('#') {
-                if let Some((k, v)) = h.split_once(':') {
-                    header.push((k.trim().to_owned(), v.trim().to_owned()));
-                }
-            } else if !line.trim().is_empty() {
-                rows.push(
-                    line.split_whitespace()
-                        .map(|x| x.parse::<f32>().expect("fixture logit"))
-                        .collect(),
-                );
-            }
-        }
-        Self { header, rows }
-    }
-    fn get(&self, key: &str) -> &str {
-        &self
-            .header
-            .iter()
-            .find(|(k, _)| k == key)
-            .unwrap_or_else(|| panic!("fixture header lacks `{key}`"))
-            .1
-    }
-    fn tokens(&self) -> Vec<u32> {
-        self.get("tokens")
-            .split_whitespace()
-            .map(|t| t.parse().expect("fixture token"))
-            .collect()
-    }
-}
-
-fn argmax(v: &[f32]) -> usize {
-    v.iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(i, _)| i)
-        .unwrap()
-}
-
 /// Runs the engine on the GGUF `bytes` token by token and compares every position with the fixture at `fixture`.
 fn compare_with_llama_cpp(fixture: &str, bytes: Vec<u8>) {
     let fx = Fixture::parse(&std::fs::read_to_string(fixture).expect("oracle fixture"));
@@ -123,47 +76,23 @@ fn compare_with_llama_cpp(fixture: &str, bytes: Vec<u8>) {
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let path = std::env::temp_dir().join(format!(
-        "strata-q35oracle-{stem}-{}.gguf",
-        std::process::id()
-    ));
-    std::fs::write(&path, &bytes).unwrap();
-    let set = GgufSet::open(&path).unwrap();
-    let m = Qwen35Moe::load(&set).unwrap();
-    let mut st = m.new_state_with(KvFormat::F32);
-    let mut worst = 0f32;
-    let mut failures = Vec::new();
-    for (pos, (&t, want)) in tokens.iter().zip(&fx.rows).enumerate() {
-        let got = m.forward(&mut st, t, None).unwrap();
-        assert_eq!(got.len(), want.len(), "position {pos}: vocabulary size");
-        for (i, (g, w)) in got.iter().zip(want).enumerate() {
-            let err = (g - w).abs();
-            worst = worst.max(err);
-            if err > TOL {
-                failures.push(format!(
-                    "position {pos}, logit {i}: engine {g}, llama.cpp {w}"
-                ));
+    let want_pos: Vec<usize> = (0..tokens.len()).collect();
+    check_logits_at(
+        "qwen35moe",
+        "strata-q35oracle",
+        &stem,
+        &bytes,
+        &fx,
+        &want_pos,
+        TOL,
+        |set, observe| {
+            let m = Qwen35Moe::load(set).unwrap();
+            let mut st = m.new_state_with(KvFormat::F32);
+            for (pos, &t) in tokens.iter().enumerate() {
+                let got = m.forward(&mut st, t, None).unwrap();
+                observe(pos, &got);
             }
-        }
-        if argmax(&got) != argmax(want) {
-            failures.push(format!(
-                "position {pos}: top-1 engine {} vs llama.cpp {}",
-                argmax(&got),
-                argmax(want)
-            ));
-        }
-    }
-    drop(set);
-    std::fs::remove_file(&path).unwrap();
-    eprintln!(
-        "qwen35moe vs llama.cpp: worst absolute logit difference {worst:e} over {} positions",
-        tokens.len()
-    );
-    assert!(
-        failures.is_empty(),
-        "{} mismatches, first: {:?}",
-        failures.len(),
-        failures.first()
+        },
     );
 }
 

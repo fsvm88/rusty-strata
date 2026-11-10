@@ -3,6 +3,7 @@
 
 pub mod moe_engine;
 pub mod moe_trio;
+pub mod oracle;
 
 use std::path::PathBuf;
 use strata_gguf::writer::{TensorSpec, write_gguf};
