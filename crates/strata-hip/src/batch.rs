@@ -158,11 +158,24 @@ impl Hip {
                 )
             }),
             // SAFETY: as above; the kernel reads `n_in` inputs per row and writes `n_out` outputs per row.
-            (GgmlType::Iq4Nl | GgmlType::Q2_0, RowsAct::Q8_0(d, qs)) => {
+            (
+                GgmlType::Iq4Nl
+                | GgmlType::Q2_0
+                | GgmlType::Q4_0
+                | GgmlType::Q5_0
+                | GgmlType::Mxfp4,
+                RowsAct::Q8_0(d, qs),
+            ) => {
                 // SAFETY: as above; the kernel reads `n_in` quants and their scales per row.
                 check("matvec_q80act_rows", unsafe {
                     ffi::strata_hip_matvec_q80act_rows(
-                        if kind == GgmlType::Iq4Nl { 40 } else { 41 },
+                        match kind {
+                            GgmlType::Iq4Nl => 40,
+                            GgmlType::Q4_0 => 42,
+                            GgmlType::Q5_0 => 43,
+                            GgmlType::Mxfp4 => 44,
+                            _ => 41,
+                        },
                         wp,
                         d.ptr.cast(),
                         qs.ptr.cast(),
@@ -230,7 +243,15 @@ impl Hip {
                 })
             }
             (GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16, _) => Err(bad("f32 activations")),
-            (GgmlType::Q8_0 | GgmlType::Iq4Nl | GgmlType::Q2_0, _) => Err(bad("a Q8_0 activation")),
+            (
+                GgmlType::Q8_0
+                | GgmlType::Iq4Nl
+                | GgmlType::Q2_0
+                | GgmlType::Q4_0
+                | GgmlType::Q5_0
+                | GgmlType::Mxfp4,
+                _,
+            ) => Err(bad("a Q8_0 activation")),
             _ => Err(bad("a Q8_K activation (or has no exact kernel)")),
         }
     }

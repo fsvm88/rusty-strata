@@ -46,6 +46,9 @@ pub(crate) fn exact_kind(kind: GgmlType) -> bool {
             | GgmlType::Iq4Xs
             | GgmlType::Iq4Nl
             | GgmlType::Q2_0
+            | GgmlType::Q4_0
+            | GgmlType::Q5_0
+            | GgmlType::Mxfp4
     )
 }
 
@@ -750,7 +753,15 @@ impl Mat {
 
     /// Whether the matrix reads the Q8_0 quantisation of its input (Q8_0, IQ4_NL and Q2_0 weights).
     pub(crate) fn wants_q8_0(&self) -> bool {
-        matches!(self.kind, GgmlType::Q8_0 | GgmlType::Iq4Nl | GgmlType::Q2_0)
+        matches!(
+            self.kind,
+            GgmlType::Q8_0
+                | GgmlType::Iq4Nl
+                | GgmlType::Q2_0
+                | GgmlType::Q4_0
+                | GgmlType::Q5_0
+                | GgmlType::Mxfp4
+        )
     }
 
     /// Whether the batched matvec quantises its input to Q8_K (the K-quant and IQ kinds with scratch).
@@ -763,6 +774,9 @@ impl Mat {
                 | GgmlType::Q8_0
                 | GgmlType::Iq4Nl
                 | GgmlType::Q2_0
+                | GgmlType::Q4_0
+                | GgmlType::Q5_0
+                | GgmlType::Mxfp4
         ) && self.q8k.is_some()
     }
 
@@ -876,7 +890,12 @@ impl Mat {
                 self.rows,
                 &sel(0),
             ),
-            GgmlType::Q8_0 | GgmlType::Iq4Nl | GgmlType::Q2_0 => {
+            GgmlType::Q8_0
+            | GgmlType::Iq4Nl
+            | GgmlType::Q2_0
+            | GgmlType::Q4_0
+            | GgmlType::Q5_0
+            | GgmlType::Mxfp4 => {
                 let (d, qs) = q8.ok_or_else(|| {
                     HipError::Invalid("a Q8_0 matvec needs the quantised activation".into())
                 })?;
@@ -953,18 +972,19 @@ impl Mat {
                 })?;
                 hip.matvec_q8_0_at(w, offset, d, qs, y, self.cols, self.rows)
             }
-            GgmlType::Mxfp4 => Err(HipError::Invalid(
-                "MXFP4 weights have no HIP kernel (gpt-oss runs on the CPU engine only)".into(),
-            )),
             GgmlType::I32 => Err(HipError::Invalid(
                 "an integer index table is not a weight matrix".into(),
             )),
-            GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Iq1S => {
+            GgmlType::Q4_1 | GgmlType::Q5_1 | GgmlType::Iq1S => {
                 Err(HipError::Invalid(
-                    "the legacy Q4_0/Q4_1/Q5_0/Q5_1 blocks have no HIP kernel (S01-R030, CPU engine only)".into(),
+                    "the legacy Q4_1/Q5_1 blocks and IQ1_S have no HIP kernel (S01-R030/R031, CPU engine only)".into(),
                 ))
             }
-            GgmlType::Iq4Nl | GgmlType::Q2_0 => {
+            GgmlType::Iq4Nl
+            | GgmlType::Q2_0
+            | GgmlType::Q4_0
+            | GgmlType::Q5_0
+            | GgmlType::Mxfp4 => {
                 let (d, qs) = q8.ok_or_else(|| {
                     HipError::Invalid(
                         "a Q8_0-activation matvec needs the quantised activation".into(),

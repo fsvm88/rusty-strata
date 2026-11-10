@@ -2556,7 +2556,8 @@ __global__ void k_matvec_q80act_exact(int ty, const uint8_t* w_all, const uint16
     const uint16_t* xd = xd_all + size_t(blockIdx.y) * size_t(sel.xd_stride);
     const int8_t* xq = xq_all + size_t(blockIdx.y) * size_t(sel.x_stride);
     float* y = y_all + size_t(blockIdx.y) * size_t(sel.y_stride);
-    const int per = ty == 40 ? 32 : 64;  // 40 = IQ4_NL, 41 = Q2_0
+    // 40 = IQ4_NL, 41 = Q2_0, 42 = Q4_0, 43 = Q5_0, 44 = MXFP4
+    const int per = ty == 41 ? 64 : 32;
     const int nb = n_in / per;
     const int rows = blockDim.x / nb;
     const int tid = threadIdx.x;
@@ -2566,9 +2567,42 @@ __global__ void k_matvec_q80act_exact(int ty, const uint8_t* w_all, const uint16
     const bool live = local < rows && r < n_out;
     float t = 0.0f;
     if (live) {
-        const uint8_t* blk = w + (size_t(r) * size_t(nb) + size_t(b)) * 18u;
-        const float d0 = f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
-        if (ty == 40) {
+        const unsigned bb = ty == 43 ? 22u : (ty == 44 ? 17u : 18u);
+        const uint8_t* blk = w + (size_t(r) * size_t(nb) + size_t(b)) * bb;
+        const float d0 = ty == 44 ? 0.0f : f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
+        if (ty == 42) {
+            // Q4_0: the exact integer sum of (nibble - 8) * y, scaled by the weight and activation scales
+            const int8_t* q8 = xq + b * 32;
+            int sum = 0;
+            for (int j = 0; j < 16; ++j) {
+                sum += int(q8[j]) * (int(blk[2 + j] & 0xF) - 8);
+                sum += int(q8[j + 16]) * (int(blk[2 + j] >> 4) - 8);
+            }
+            t = fmul(fmul(d0, f16_to_f32(xd[b])), float(sum));
+        } else if (ty == 43) {
+            // Q5_0: 32 high bits then 16 nibble bytes; (5-bit - 16) * y
+            const int8_t* q8 = xq + b * 32;
+            const unsigned qh = unsigned(blk[2]) | (unsigned(blk[3]) << 8) | (unsigned(blk[4]) << 16) | (unsigned(blk[5]) << 24);
+            int sum = 0;
+            for (int j = 0; j < 16; ++j) {
+                const int x0 = int(blk[6 + j] & 0xF) | int(((qh >> j) & 1u) << 4);
+                const int x1 = int(blk[6 + j] >> 4) | int(((qh >> (j + 16)) & 1u) << 4);
+                sum += int(q8[j]) * (x0 - 16) + int(q8[j + 16]) * (x1 - 16);
+            }
+            t = fmul(fmul(d0, f16_to_f32(xd[b])), float(sum));
+        } else if (ty == 44) {
+            // MXFP4: byte 0 the E8M0 scale (as half), bytes 1..17 the nibbles; scale = y.d * e8m0_half(e)
+            static const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+            const int8_t* q8 = xq + b * 32;
+            int s1 = 0, s2 = 0;
+            for (int j = 0; j < 16; ++j) {
+                s1 += int(q8[j]) * int(kv[blk[1 + j] & 0xF]);
+                s2 += int(q8[j + 16]) * int(kv[blk[1 + j] >> 4]);
+            }
+            const unsigned e = blk[0];
+            const float eh = __uint_as_float(e < 2 ? (0x00200000u << e) : ((e - 1u) << 23));
+            t = fmul(fmul(f16_to_f32(xd[b]), eh), float(s1 + s2));
+        } else if (ty == 40) {
             const int8_t* q8 = xq + b * 32;
             int sum = 0;
             for (int j = 0; j < 16; ++j) {
@@ -3471,7 +3505,7 @@ int launch_q8k(int ty, const uint8_t* w, const float* xd, const int8_t* xq, floa
 
 int launch_q80act(int ty, const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y, int n_in, int n_out,
                   const RowSel& sel, void* stream) {
-    const int per = ty == 40 ? 32 : 64;
+    const int per = ty == 41 ? 64 : 32;
     const int nb = n_in / per;
     if (nb < 1 || nb > 1024 || sel.rows < 1) {
         return int(hipErrorInvalidValue);
