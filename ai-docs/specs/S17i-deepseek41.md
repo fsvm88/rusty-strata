@@ -68,7 +68,7 @@ This commit is later than the fork the other fixtures came from; see the ADR add
   worst differences,: 6.8e-6 and 6.9e-6. 19 of 20 mutants die (ADR 0024 addendum, `tools/oracle/README.md` section 13); the survivor
   (layer 0 collapsing with `pre` instead of reading stream 0) cannot be told apart on a fixture whose four streams start identical.
 - **S17i-R011 Registry and server:** `general.architecture = deepseek41` resolves to `Arch::Deepseek41`; the CPU server engine runs it (greedy
-  tokens equal the engine's loop; a second turn through the prefix cache equals a fresh run); the device engines refuse it by name; `--mtp` is
+  tokens equal the engine's loop; a second turn through the prefix cache equals a fresh run); the HIP engine runs it through a matvec offload (S24-R008..R010; not benchmarked on the real pack), the wgpu engine refuses it by name; `--mtp` is
   refused with a sentence.
 - **S17i-R012 Session files:** slot kind 9: per layer the raw window, the open block's value and score rows, the closed blocks and the token
   history, as f32 / u32, restored bit-exactly; every layer is checked against what `pos` positions leave (window `min(pos, sliding_window)` rows;

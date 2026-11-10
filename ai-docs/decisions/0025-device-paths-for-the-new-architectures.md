@@ -26,4 +26,6 @@ round trips would cost more than they save; kept for V4/V4.1 where the core is s
 **Invalidated if** a kernel cannot reproduce the CPU's summation order (then that tensor type stays on the CPU and the engine refuses
 the file by name, as the legacy Q4_0..Q5_1 kinds do today), or if the layer split gives no speed-up on any real file.
 
+**Outcome.** All five built; V4/V4.1 use a generic matvec offload (`strata_engine::offload`) instead of the planned hand-split seam: the CPU engine runs unchanged, so bit-identity holds by construction and there is nothing to keep in step with the CPU code. It is slower than the CPU engine on the real V4-Flash file (2.89 vs 3.44 tok/s), as the decision predicted; it stays as a correctness path behind `--device hip` only.
+
 **Progress.**: `deepseek2`/`deepseek32` done on HIP (S24-R001..R004); `gpt-oss` done (S24-R005..R007).

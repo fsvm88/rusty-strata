@@ -1,0 +1,451 @@
+//! A device holding weight matrices of a CPU engine (spec S24, ADR 0025): [`strata_engine::offload::MatvecOffload`] over [`Mat`]'s exact
+//! kernels. `deepseek4` and `deepseek41` use it: their CPU engines run unchanged and every product of a registered matrix runs on the
+//! device, with the CPU's bits (the kernels are the ones the other HIP engines use, tested against the CPU engine kind by kind).
+//!
+//! A matrix is recognised by the address of its weight bytes inside the mapped file: a tensor of `copies` equal matrices (a fused expert
+//! stack, the grouped `wo_a`) is registered once and a product on copy `c` finds it by its offset. A view that does not cover exactly one
+//! copy (a row subset) is not held and the CPU computes it. Tensors of a type with no exact kernel (Q4_1, Q5_1, IQ1_S) are not
+//! registered, so those matrices stay on the CPU.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use strata_engine::arch::Arch;
+use strata_engine::deepseek4::Deepseek4;
+use strata_engine::deepseek41::Deepseek41;
+use strata_engine::model::{ModelError, SeqState};
+use strata_engine::offload::{MatvecOffload, Registration, register};
+use strata_gguf::{GgmlType, GgufSet};
+
+use crate::qwen3moe::{Mat, exact_kind, model_error};
+use crate::{Buffer, Hip, HipError, f32_buffer};
+
+/// A tensor that may be registered: its name, columns, rows per copy, copies, kind and bytes.
+type Candidate = (String, usize, usize, usize, GgmlType, u64);
+
+/// One registered tensor: where its bytes are mapped and the device matrix holding them.
+struct Held {
+    start: usize,
+    len: usize,
+    /// Bytes of one copy.
+    per_copy: usize,
+    rows: usize,
+    cols: usize,
+    ty: GgmlType,
+    mat: Mat,
+}
+
+struct Scratch {
+    x: Buffer,
+    y: Buffer,
+    q8d: Buffer,
+    q8s: Buffer,
+}
+
+/// The weight matrices of the first layers of a CPU engine, on the device.
+pub struct HipOffload {
+    hip: Hip,
+    held: Vec<Held>,
+    scratch: Mutex<Scratch>,
+    bytes: u64,
+    layers: usize,
+    calls: AtomicU64,
+}
+
+impl HipOffload {
+    /// Loads onto the device the exact-kernel matrices of the leading layers of `set` that fit `budget` bytes. `layer_of` maps a tensor
+    /// name to its layer (`None` for tensors outside the layers, which stay on the CPU). `shape_of` overrides a tensor's
+    /// `(rows, copies)` when its stored dimensions do not say (`deepseek4`'s `wo_a`: `[group dim, o_lora * o_groups]`).
+    ///
+    /// # Errors
+    /// A device allocation or upload error.
+    pub fn load(
+        hip: Hip,
+        set: &GgufSet,
+        budget: u64,
+        n_layer: usize,
+        shape_of: &dyn Fn(&str) -> Option<(usize, usize)>,
+    ) -> Result<Self, HipError> {
+        let layer_of = |name: &str| -> Option<usize> {
+            name.strip_prefix("blk.")?
+                .split('.')
+                .next()?
+                .parse::<usize>()
+                .ok()
+                .filter(|&l| l < n_layer)
+        };
+        // the candidates: matrices of a layer with an exact kernel and a block-aligned row
+        let mut per_layer: Vec<Vec<Candidate>> = vec![Vec::new(); n_layer];
+        for name in set.tensor_names() {
+            let Some(il) = layer_of(name) else { continue };
+            let Some(info) = set.tensor_info(name) else {
+                continue;
+            };
+            if !exact_kind(info.ty) || info.dims.len() < 2 || info.dims.len() > 3 {
+                continue;
+            }
+            let cols = info.dims[0] as usize;
+            if !cols.is_multiple_of(info.ty.block_elems()) {
+                continue;
+            }
+            let (rows, copies) = shape_of(name).unwrap_or(if info.dims.len() == 2 {
+                (info.dims[1] as usize, 1)
+            } else {
+                (info.dims[1] as usize, info.dims[2] as usize)
+            });
+            let bytes =
+                (info.n_elements() / info.ty.block_elems() as u64) * info.ty.block_bytes() as u64;
+            if rows * copies * (cols / info.ty.block_elems()) * info.ty.block_bytes()
+                != bytes as usize
+            {
+                continue;
+            }
+            per_layer[il].push((name.to_owned(), cols, rows, copies, info.ty, bytes));
+        }
+        let mut used = 64u64 << 20;
+        let mut layers = 0;
+        let mut held = Vec::new();
+        let (mut max_cols, mut max_rows) = (1usize, 1usize);
+        for tensors in &per_layer {
+            let need: u64 = tensors.iter().map(|t| t.5).sum();
+            if used + need > budget {
+                break;
+            }
+            for (name, cols, rows, copies, ty, bytes) in tensors {
+                let data = set
+                    .tensor_data(name)
+                    .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
+                let mat = Mat::load(&hip, set, name, *cols, *rows, *copies)?;
+                held.push(Held {
+                    start: data.as_ptr() as usize,
+                    len: data.len(),
+                    per_copy: data.len() / copies,
+                    rows: *rows,
+                    cols: *cols,
+                    ty: *ty,
+                    mat,
+                });
+                max_cols = max_cols.max(*cols);
+                max_rows = max_rows.max(*rows);
+                used += bytes;
+            }
+            layers += 1;
+        }
+        if layers == 0 {
+            return Err(HipError::Unsupported(format!(
+                "not even the first layer's matrices fit the HIP budget of {budget} bytes"
+            )));
+        }
+        let scratch = Scratch {
+            x: f32_buffer(&hip, max_cols)?,
+            y: f32_buffer(&hip, max_rows)?,
+            q8d: hip.alloc(max_cols.div_ceil(32) * 2)?,
+            q8s: hip.alloc(max_cols.div_ceil(32) * 32)?,
+        };
+        held.sort_by_key(|h| h.start);
+        Ok(Self {
+            hip,
+            held,
+            scratch: Mutex::new(scratch),
+            bytes: used,
+            layers,
+            calls: AtomicU64::new(0),
+        })
+    }
+
+    /// The leading layers whose matrices are on the device.
+    #[must_use]
+    pub fn layers(&self) -> usize {
+        self.layers
+    }
+
+    /// Matrices held (tensors, counting a fused stack once).
+    #[must_use]
+    pub fn matrices(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Device bytes of the weights held.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Products the device has computed.
+    #[must_use]
+    pub fn calls(&self) -> u64 {
+        self.calls.load(Ordering::Relaxed)
+    }
+
+    /// The device.
+    #[must_use]
+    pub fn hip(&self) -> &Hip {
+        &self.hip
+    }
+}
+
+impl MatvecOffload for HipOffload {
+    fn matvec(
+        &self,
+        data: &[u8],
+        ty: GgmlType,
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> bool {
+        let addr = data.as_ptr() as usize;
+        let i = self.held.partition_point(|h| h.start <= addr);
+        let Some(h) = i.checked_sub(1).map(|i| &self.held[i]) else {
+            return false;
+        };
+        let off = addr - h.start;
+        if off >= h.len
+            || !off.is_multiple_of(h.per_copy)
+            || data.len() != h.per_copy
+            || (h.ty, h.rows, h.cols) != (ty, rows, cols)
+        {
+            return false;
+        }
+        let copy = off / h.per_copy;
+        let s = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+        let run = || -> Result<Vec<f32>, HipError> {
+            self.hip.upload_f32(&s.x, x)?;
+            if h.mat.wants_q8_0() {
+                self.hip.quantize_q8_0(&s.x, &s.q8d, &s.q8s, cols)?;
+            }
+            h.mat
+                .matvec(&self.hip, Some(copy), &s.x, Some((&s.q8d, &s.q8s)), &s.y)?;
+            self.hip.download_f32(&s.y, rows)
+        };
+        match run() {
+            Ok(y) => {
+                out.copy_from_slice(&y);
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            // a device failure leaves the CPU to compute the product (same bits)
+            Err(_) => false,
+        }
+    }
+}
+
+/// The CPU engine a [`HipDeepseek4x`] runs.
+enum Cpu<'a> {
+    V4(Box<Deepseek4<'a>>),
+    V41(Box<Deepseek41<'a>>),
+}
+
+/// `deepseek4` or `deepseek41` with the matrices of its leading layers on the device (spec S24, ADR 0025): the CPU engine runs
+/// unchanged, and every product of a registered matrix is computed by the device through [`HipOffload`]. The files are far larger than
+/// video memory, so the device holds only the first layers; the rest, the stateful core and the batched prefill stay on the CPU.
+pub struct HipDeepseek4x<'a> {
+    cpu: Cpu<'a>,
+    state: SeqState,
+    // field order: unregister before the offload (and the mapping the caller owns) can go away
+    _registration: Registration,
+    offload: Arc<HipOffload>,
+    pos: usize,
+    context: usize,
+}
+
+impl<'a> HipDeepseek4x<'a> {
+    /// Loads the CPU engine and the leading layers' matrices that fit `budget` bytes onto the device.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a file the CPU engine refuses, an architecture that is not `deepseek4` or `deepseek41`, or a zero
+    /// context; [`HipError::Unsupported`] when not even the first layer fits `budget`; any device error.
+    pub fn load(hip: Hip, set: &'a GgufSet, context: usize, budget: u64) -> Result<Self, HipError> {
+        if context == 0 {
+            return Err(HipError::Invalid("a zero context".into()));
+        }
+        let arch = Arch::from_gguf(set).map_err(|e| HipError::Invalid(e.to_string()))?;
+        let (cpu, n_layer, o_lora, o_groups) = match arch {
+            Arch::Deepseek4 => {
+                let mut m = Deepseek4::load(set).map_err(model_error)?;
+                let scaling = hip.resolve_rope(&m.rope_scaling())?;
+                m.set_rope_scaling(scaling).map_err(model_error)?;
+                let hp = m.hp.clone();
+                (Cpu::V4(Box::new(m)), hp.n_layer, hp.o_lora, hp.o_groups)
+            }
+            Arch::Deepseek41 => {
+                let mut m = Deepseek41::load(set).map_err(model_error)?;
+                let scaling = hip.resolve_rope(&m.rope_scaling())?;
+                m.set_rope_scaling(scaling).map_err(model_error)?;
+                let hp = m.hp.clone();
+                (Cpu::V41(Box::new(m)), hp.n_layer, hp.o_lora, hp.o_groups)
+            }
+            other => {
+                return Err(HipError::Invalid(format!(
+                    "{} is not a deepseek4 or deepseek41 model",
+                    other.name()
+                )));
+            }
+        };
+        let kv = hip.kv_format();
+        let offload = Arc::new(HipOffload::load(hip, set, budget, n_layer, &|name| {
+            name.ends_with(".attn_output_a.weight")
+                .then_some((o_lora, o_groups))
+        })?);
+        let state = match &cpu {
+            Cpu::V4(m) => m.new_state_with(kv),
+            Cpu::V41(m) => m.new_state_with(kv),
+        };
+        let registration = register(offload.clone());
+        Ok(Self {
+            cpu,
+            state,
+            _registration: registration,
+            offload,
+            pos: 0,
+            context,
+        })
+    }
+
+    /// The offload (matrices, bytes, products computed).
+    #[must_use]
+    pub fn offload(&self) -> &HipOffload {
+        &self.offload
+    }
+
+    /// The layers whose matrices are on the device.
+    #[must_use]
+    pub fn device_layers(&self) -> usize {
+        self.offload.layers()
+    }
+
+    /// The layers of the model.
+    #[must_use]
+    pub fn total_layers(&self) -> usize {
+        match &self.cpu {
+            Cpu::V4(m) => m.hp.n_layer,
+            Cpu::V41(m) => m.hp.n_layer,
+        }
+    }
+
+    /// The device.
+    #[must_use]
+    pub fn hip(&self) -> &Hip {
+        self.offload.hip()
+    }
+
+    /// Tokens consumed so far.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// Forgets the sequence.
+    pub fn reset(&mut self) {
+        let kv = self.offload.hip().kv_format();
+        self.state = match &self.cpu {
+            Cpu::V4(m) => m.new_state_with(kv),
+            Cpu::V41(m) => m.new_state_with(kv),
+        };
+        self.pos = 0;
+    }
+
+    fn check(&self, n: usize) -> Result<(), HipError> {
+        if self.pos + n > self.context {
+            return Err(HipError::Invalid(format!(
+                "context {} is full",
+                self.context
+            )));
+        }
+        Ok(())
+    }
+
+    /// One token: the logits for the next.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a token outside the vocabulary, a non-finite value or a full context.
+    pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, HipError> {
+        self.check(1)?;
+        let r: Result<Vec<f32>, ModelError> = match &self.cpu {
+            Cpu::V4(m) => m.forward(&mut self.state, token),
+            Cpu::V41(m) => m.forward(&mut self.state, token),
+        };
+        let logits = r.map_err(model_error)?;
+        self.pos += 1;
+        Ok(logits)
+    }
+
+    /// Consumes `tokens` (the CPU engine's batched prefill: the matrices it reads are the CPU's, not the device's).
+    ///
+    /// # Errors
+    /// As [`Self::forward`].
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        self.check(tokens.len())?;
+        let r: Result<Vec<f32>, ModelError> = match &self.cpu {
+            Cpu::V4(m) => m.forward_batch(&mut self.state, tokens),
+            Cpu::V41(m) => m.forward_batch(&mut self.state, tokens),
+        };
+        r.map_err(model_error)?;
+        self.pos += tokens.len();
+        Ok(())
+    }
+
+    /// The whole sequence as one host state, for a slot file or a saved session.
+    ///
+    /// # Errors
+    /// Never.
+    pub fn slot_state(&self) -> Result<SeqState, HipError> {
+        Ok(self.state.clone())
+    }
+
+    /// The architecture's slot bytes of `st`.
+    #[must_use]
+    pub fn encode_slot(&self, id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8> {
+        match &self.cpu {
+            Cpu::V4(_) => strata_engine::slotfile::Slot::encode_deepseek4(id, ids, st, logits),
+            Cpu::V41(_) => strata_engine::slotfile::Slot::encode_deepseek41(id, ids, st, logits),
+        }
+    }
+
+    /// Binds decoded slot bytes to this model's state.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a slot of another shape.
+    pub fn decode_slot(&self, slot: strata_engine::slotfile::Slot) -> Result<SeqState, HipError> {
+        match &self.cpu {
+            Cpu::V4(m) => slot.into_deepseek4(m),
+            Cpu::V41(m) => slot.into_deepseek41(m),
+        }
+        .map_err(|e| HipError::Invalid(e.to_string()))
+    }
+
+    /// Installs a state from [`Self::slot_state`] or a decoded slot.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a state longer than the context.
+    pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
+        let pos = state.pos as usize;
+        if pos > self.context {
+            return Err(HipError::Invalid(format!(
+                "a state of {pos} positions does not fit the context {}",
+                self.context
+            )));
+        }
+        self.state = state;
+        self.pos = pos;
+        Ok(())
+    }
+
+    /// The KV bytes held now: all on the host.
+    #[must_use]
+    pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
+        strata_engine::attention::KvUsage {
+            device: None,
+            host: Some(self.state.bytes() as u64),
+        }
+    }
+
+    /// The rope scaling and hyperparameters are the CPU engine's; true when this is `deepseek41`.
+    #[must_use]
+    pub fn is_v41(&self) -> bool {
+        matches!(self.cpu, Cpu::V41(_))
+    }
+}

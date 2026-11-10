@@ -125,6 +125,9 @@ impl<'a> Matrix<'a> {
     pub fn matvec(&self, x: &[f32], out: &mut [f32]) {
         assert_eq!(x.len(), self.cols);
         assert_eq!(out.len(), self.rows);
+        if crate::offload::try_matvec(self.data, self.ty, self.rows, self.cols, x, out) {
+            return;
+        }
         if let Some(act) = QAct::for_type(self.ty, x) {
             out.par_chunks_mut(32).enumerate().for_each(|(ci, chunk)| {
                 for (k, o) in chunk.iter_mut().enumerate() {
@@ -165,6 +168,9 @@ impl<'a> Matrix<'a> {
     pub fn matvec_seq(&self, x: &[f32], out: &mut [f32]) {
         assert_eq!(x.len(), self.cols);
         assert_eq!(out.len(), self.rows);
+        if crate::offload::try_matvec(self.data, self.ty, self.rows, self.cols, x, out) {
+            return;
+        }
         if let Some(act) = QAct::for_type(self.ty, x) {
             for (r, o) in out.iter_mut().enumerate() {
                 *o = act.dot(self.ty, self.row_bytes_of(r));

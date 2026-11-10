@@ -85,7 +85,7 @@ by upstream Strata): `src/models/deepseek4.cpp`, `src/llama-kv-cache-dsv4.cpp` (
   the wrong channel half for the current window, one block too few visible, a changed `pre` epsilon, the wrong output group, the selection bias
   dropped.
 - **S17h-R011 Registry and server:** `general.architecture = deepseek4` resolves to `Arch::Deepseek4`; the CPU server engine runs it (greedy
-  tokens equal the engine's loop over a 150-token prompt); the device engines refuse it by name; `--mtp` is refused with a sentence.
+  tokens equal the engine's loop over a 150-token prompt); the HIP engine runs it through a matvec offload (S24-R008..R010; slower than the CPU engine), the wgpu engine refuses it by name; `--mtp` is refused with a sentence.
 - **S17h-R012 Session files:** a `deepseek4` session saves as slot kind 8 (per layer the raw window, and each compressor's first pooling position,
   pooling rows, scores and blocks, as f32) and restores bit-exactly; every layer is checked against what `pos` positions leave (the window has
   `min(pos, sliding_window)` rows, a compressor `min(pos, 2r)` pooling rows ending at `pos - 1` and `pos / r` blocks, state only on layers that have
@@ -97,7 +97,7 @@ by upstream Strata): `src/models/deepseek4.cpp`, `src/llama-kv-cache-dsv4.cpp` (
   **140 tokens (later):** the first long attempts (400 tokens) were killed by the system's memory guard and a second one thrashed, because llama.cpp's CPU weight repacking copies the expert tensors into anonymous memory; with repacking off (`STRATA_ORACLE_NO_REPACK=1` in `oracle_rows.c`, `use_extra_bufts = false`) a 140-token decode of the 155 GB file takes 2.5 minutes inside a 36 GB cgroup. Engine against llama.cpp at positions 5, 100, 130, 139: top-1 identical at 100, 130 and 139 (past the 128-token window, so the raw window is full and the ratio-4 layers have 25 to 35 blocks), position 5 differs inside the noise bound (a near tie in llama.cpp's logits); worst relative logit error 4.5e-2 = 1.00x the model's own sensitivity (4.6e-2). Still unchecked on the real file: the first ratio-128 block needs 128 positions and was crossed (127 < 130), but the indexer's selection (512 blocks, about 2048 tokens) and the second ratio-128 block (255) were not reached.
 - **U2 Speed and memory.** One token at a time, no batching, no head or layer parallelism beyond the routed experts; a layer's state holds
   every closed block and pooling rows as f32 (V4's own cache is far leaner); a checkpoint clones the whole state. All unmeasured.
-- **U3 Session files** exist (R012) but are the whole state in f32, so a long context writes a large file; and **no device path**.
+- **U3 Session files** exist (R012) but are the whole state in f32, so a long context writes a large file; and the device path is only the matvec offload (S24; slower than the CPU engine on the real file).
 - **U4 KV formats:** `--kv-type` is ignored (f32).
 - **U5 Not implemented:** the next-token-prediction block (refused), image-token routing (`exp_probs_b_vl`, refused), `hyper_connection.count` other
   than 4, compression ratios other than 0, 4, 128, Kimi-style or other attention temperature, the `DFLASH` and `HY_V4` variants that reuse parts

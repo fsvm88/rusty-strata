@@ -29,6 +29,7 @@ use strata_hip::gptoss::HipGptOss;
 use strata_hip::model4::HipQwen4;
 use strata_hip::model35::HipQwen35;
 use strata_hip::moe::{HipMoe, MoeFamily};
+use strata_hip::offload::HipDeepseek4x;
 use strata_hip::qwen3moe::HipQwen3Moe;
 use strata_hip::{ExpertStats, Hip};
 use strata_template::ChatTemplate;
@@ -75,6 +76,8 @@ enum LoadedModel {
     Deepseek2(HipDeepseek2<'static>),
     /// `gpt-oss` (matrices on the device, attention core, routing and activation on the host, ADR 0025).
     GptOss(HipGptOss<'static>),
+    /// `deepseek4` or `deepseek41`: the CPU engine with the leading layers' matrices on the device (matvec offload, ADR 0025).
+    Dsv4x(HipDeepseek4x<'static>),
 }
 
 impl LoadedModel {
@@ -88,6 +91,7 @@ impl LoadedModel {
             Self::Qwen4(m) => m.kv_usage(),
             Self::Deepseek2(m) => m.kv_usage(),
             Self::GptOss(m) => m.kv_usage(),
+            Self::Dsv4x(m) => m.kv_usage(),
         }
     }
 
@@ -99,6 +103,7 @@ impl LoadedModel {
             Self::Qwen4(m) => m.forward(token),
             Self::Deepseek2(m) => m.forward(token),
             Self::GptOss(m) => m.forward(token),
+            Self::Dsv4x(m) => m.forward(token),
         }
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<(), strata_hip::HipError> {
@@ -109,6 +114,7 @@ impl LoadedModel {
             Self::Qwen4(m) => m.prefill(tokens),
             Self::Deepseek2(m) => m.prefill(tokens),
             Self::GptOss(m) => m.prefill(tokens),
+            Self::Dsv4x(m) => m.prefill(tokens),
         }
     }
     fn reset(&mut self) {
@@ -119,6 +125,7 @@ impl LoadedModel {
             Self::Qwen4(m) => m.reset(),
             Self::Deepseek2(m) => m.reset(),
             Self::GptOss(m) => m.reset(),
+            Self::Dsv4x(m) => m.reset(),
         }
     }
     fn position(&self) -> usize {
@@ -129,6 +136,7 @@ impl LoadedModel {
             Self::Qwen4(m) => m.position(),
             Self::Deepseek2(m) => m.position(),
             Self::GptOss(m) => m.position(),
+            Self::Dsv4x(m) => m.position(),
         }
     }
     fn device_layers(&self) -> usize {
@@ -139,6 +147,7 @@ impl LoadedModel {
             Self::Qwen4(m) => m.device_layers(),
             Self::Deepseek2(m) => m.device_layers(),
             Self::GptOss(m) => m.device_layers(),
+            Self::Dsv4x(m) => m.device_layers(),
         }
     }
     /// The per-token phase split since the last call (S23-R010), for every HIP family. Each device run ends at a readback
@@ -151,7 +160,7 @@ impl LoadedModel {
             Self::Moe(m) => Some(m.take_phase_secs()),
             Self::Qwen35(m) => Some(m.take_phase_secs()),
             Self::Qwen4(m) => Some(m.take_phase_secs()),
-            Self::Deepseek2(_) | Self::GptOss(_) => None,
+            Self::Deepseek2(_) | Self::GptOss(_) | Self::Dsv4x(_) => None,
         }
     }
     /// The routed-expert counts since the last call (S23-R018): `None` without an expert budget (`--expert-cache-mib`).
@@ -161,7 +170,7 @@ impl LoadedModel {
             Self::Moe(m) => m.take_expert_stats(),
             Self::Qwen35(m) => m.take_expert_stats(),
             Self::Qwen4(m) => m.take_expert_stats(),
-            Self::Deepseek2(_) | Self::GptOss(_) => None,
+            Self::Deepseek2(_) | Self::GptOss(_) | Self::Dsv4x(_) => None,
         }
     }
     fn total_layers(&self) -> usize {
@@ -172,6 +181,7 @@ impl LoadedModel {
             Self::Qwen4(m) => m.total_layers(),
             Self::Deepseek2(m) => m.total_layers(),
             Self::GptOss(m) => m.total_layers(),
+            Self::Dsv4x(m) => m.total_layers(),
         }
     }
     fn hip(&self) -> &Hip {
@@ -182,6 +192,7 @@ impl LoadedModel {
             Self::Qwen4(m) => m.hip(),
             Self::Deepseek2(m) => m.hip(),
             Self::GptOss(m) => m.hip(),
+            Self::Dsv4x(m) => m.hip(),
         }
     }
     /// One token with its residual stream (`qwen4exp` only).
@@ -235,6 +246,7 @@ impl LoadedModel {
             Self::Qwen4(m) => Ok(Slot::encode_qwen4(id, ids, &m.slot_state()?, logits)),
             Self::Deepseek2(m) => Ok(Slot::encode_deepseek2(id, ids, &m.slot_state()?, logits)),
             Self::GptOss(m) => Ok(Slot::encode_gptoss(id, ids, &m.slot_state()?, logits)),
+            Self::Dsv4x(m) => Ok(m.encode_slot(id, ids, &m.slot_state()?, logits)),
         }
     }
     /// Installs slot bytes; returns the session's ids and stored logits.
@@ -288,6 +300,10 @@ impl LoadedModel {
                     .map_err(|e| Unsupported(e.to_string()))?;
                 m.install_slot_state(st)?;
             }
+            Self::Dsv4x(m) => {
+                let st = m.decode_slot(slot)?;
+                m.install_slot_state(st)?;
+            }
         }
         Ok((ids, logits))
     }
@@ -298,7 +314,7 @@ impl LoadedModel {
             Self::Moe(m) => m.take_route_counts(),
             Self::Qwen35(m) => m.take_route_counts(),
             Self::Qwen4(m) => m.take_route_counts(),
-            Self::Deepseek2(_) | Self::GptOss(_) => Ok(None),
+            Self::Deepseek2(_) | Self::GptOss(_) | Self::Dsv4x(_) => Ok(None),
         }
     }
     /// One adaptive swap pass on the model's per-expert placement (ADR 0021 stage 3/4): the number of swaps made.
@@ -312,7 +328,7 @@ impl LoadedModel {
             Self::Moe(m) => m.expert_swap_pass(counts, max_swaps)?.swaps.len(),
             Self::Qwen35(m) => m.expert_swap_pass(counts, max_swaps)?.swaps.len(),
             Self::Qwen4(m) => m.expert_swap_pass(counts, max_swaps)?.swaps.len(),
-            Self::Deepseek2(_) | Self::GptOss(_) => 0,
+            Self::Deepseek2(_) | Self::GptOss(_) | Self::Dsv4x(_) => 0,
         };
         Ok(swaps)
     }
@@ -333,9 +349,11 @@ impl LoadedModel {
             (Self::Qwen35(m), true) => m.expert_grow_pass(counts, bytes),
             (Self::Qwen4(m), false) => m.expert_shrink_pass(counts, bytes),
             (Self::Qwen4(m), true) => m.expert_grow_pass(counts, bytes),
-            (Self::Deepseek2(_) | Self::GptOss(_), _) => Err(strata_hip::HipError::Unsupported(
-                "this architecture has no per-expert device placement (ADR 0025)".into(),
-            )),
+            (Self::Deepseek2(_) | Self::GptOss(_) | Self::Dsv4x(_), _) => {
+                Err(strata_hip::HipError::Unsupported(
+                    "this architecture has no per-expert device placement (ADR 0025)".into(),
+                ))
+            }
         }
     }
     /// The profile's expert slots of the model's placement (S08-R013); zero unless it counts.
@@ -345,7 +363,7 @@ impl LoadedModel {
             Self::Moe(m) => m.expert_slots(),
             Self::Qwen35(m) => m.expert_slots(),
             Self::Qwen4(m) => m.expert_slots(),
-            Self::Deepseek2(_) | Self::GptOss(_) => 0,
+            Self::Deepseek2(_) | Self::GptOss(_) | Self::Dsv4x(_) => 0,
         }
     }
     fn arch(&self) -> &'static str {
@@ -355,6 +373,13 @@ impl LoadedModel {
             Self::Qwen35(_) => "qwen35moe",
             Self::Qwen4(_) => "qwen4exp",
             Self::GptOss(_) => "gpt-oss",
+            Self::Dsv4x(m) => {
+                if m.is_v41() {
+                    "deepseek41"
+                } else {
+                    "deepseek4"
+                }
+            }
             Self::Deepseek2(m) => {
                 if m.cpu().hp.indexer.is_some() {
                     "deepseek32"
@@ -476,10 +501,12 @@ impl Loaded {
                 | Arch::Deepseek2
                 | Arch::Deepseek32
                 | Arch::GptOss
+                | Arch::Deepseek4
+                | Arch::Deepseek41
         ) && family.is_none()
         {
             return Err(HipLoadError::Architecture(format!(
-                "the HIP engine runs qwen3moe, qwen2moe, mixtral, qwen35moe, qwen4exp, deepseek2, deepseek32 and gpt-oss, not {}",
+                "the HIP engine runs qwen3moe, qwen2moe, mixtral, qwen35moe, qwen4exp, deepseek2, deepseek32, gpt-oss, deepseek4 and deepseek41, not {}",
                 arch.name()
             )));
         }
@@ -550,6 +577,9 @@ impl Loaded {
                     HipDeepseek2::load_split(hip, static_set, context, split).map_err(map)?,
                 )
             }
+            Arch::Deepseek4 | Arch::Deepseek41 => LoadedModel::Dsv4x(
+                HipDeepseek4x::load(hip, static_set, context, budget).map_err(map)?,
+            ),
             Arch::GptOss => {
                 let split = strata_hip::gptoss::plan_split(&set, budget).map_err(map)?;
                 LoadedModel::GptOss(

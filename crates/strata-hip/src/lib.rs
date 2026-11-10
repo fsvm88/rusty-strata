@@ -24,6 +24,7 @@ pub(crate) mod dense_seq;
 pub mod model35;
 pub mod model4;
 pub mod moe;
+pub mod offload;
 pub mod qwen3moe;
 
 use std::ffi::CStr;

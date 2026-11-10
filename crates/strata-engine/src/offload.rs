@@ -1,0 +1,78 @@
+//! Matrix-vector offload: lets an optional device run chosen weight matrices of the CPU engines unchanged (spec S24, ADR 0025).
+//!
+//! A device backend registers a [`MatvecOffload`]. [`crate::linear::Matrix::matvec`] and `matvec_seq` ask the registered offloads
+//! first; an offload that holds the matrix (it recognises the weight bytes' address) computes the product and the CPU code
+//! carries on with the result. An offload that does not hold it returns `false` and the CPU computes as always. The device kernels
+//! reproduce the CPU's summation order bit for bit, so the engine's results do not change whichever side ran a matrix.
+//!
+//! `matmul` (the batched prefill) is not offloaded: it reads each weight once for many rows on the CPU. With nothing registered
+//! the cost is one relaxed atomic load per product.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
+
+use strata_gguf::GgmlType;
+
+/// A device holding some weight matrices.
+pub trait MatvecOffload: Send + Sync {
+    /// Computes `out = W * x` for the matrix whose stored bytes are `data` (`rows` rows of `cols` values of `ty`) and returns `true`,
+    /// or returns `false` (leaving `out` untouched) when this offload does not hold exactly that matrix.
+    fn matvec(
+        &self,
+        data: &[u8],
+        ty: GgmlType,
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> bool;
+}
+
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+type Entry = (usize, Arc<dyn MatvecOffload>);
+static REGISTRY: RwLock<Vec<Entry>> = RwLock::new(Vec::new());
+
+/// The registration of an offload; dropping it removes the offload (always drop it before the weights it recognises are unmapped).
+#[must_use = "dropping the registration unregisters the offload"]
+pub struct Registration(usize);
+
+/// Registers `offload` for every CPU engine in the process.
+pub fn register(offload: Arc<dyn MatvecOffload>) -> Registration {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    REGISTRY
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((id, offload));
+    ACTIVE.fetch_add(1, Ordering::Release);
+    Registration(id)
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let mut reg = REGISTRY.write().unwrap_or_else(PoisonError::into_inner);
+        let before = reg.len();
+        reg.retain(|(id, _)| *id != self.0);
+        if reg.len() < before {
+            ACTIVE.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+/// Asks the registered offloads to compute `out = W * x`; `true` when one did.
+#[inline]
+pub(crate) fn try_matvec(
+    data: &[u8],
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> bool {
+    if ACTIVE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let reg = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
+    reg.iter()
+        .any(|(_, o)| o.matvec(data, ty, rows, cols, x, out))
+}

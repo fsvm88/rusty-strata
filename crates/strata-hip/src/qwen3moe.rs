@@ -376,7 +376,9 @@ impl Mat {
         };
         // one-row tensors are stored as a plain vector in the GGUF (for example the shared-expert gate)
         let vector_ok = experts == 1 && rows == 1 && info.dims == [cols as u64];
-        if info.dims != want && !vector_ok {
+        // a grouped tensor may be stored flat, `[cols, rows * groups]` (DeepSeek V4's `wo_a`): the same bytes
+        let flat_ok = experts > 1 && info.dims == [cols as u64, (rows * experts) as u64];
+        if info.dims != want && !vector_ok && !flat_ok {
             return Err(HipError::Invalid(format!(
                 "{name}: dims {:?}, expected {want:?}",
                 info.dims

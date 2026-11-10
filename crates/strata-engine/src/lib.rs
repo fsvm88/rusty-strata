@@ -18,6 +18,7 @@ pub mod model;
 pub mod model4;
 pub mod moe;
 pub mod mtp;
+pub mod offload;
 pub mod ops;
 pub mod phases;
 pub mod prefix_cache;
