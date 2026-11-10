@@ -8,22 +8,14 @@
 //! 48-token prompt fed token by token (prompt throughput without batching) and 16 more tokens (decode).
 #![allow(missing_docs)]
 
+mod common;
+use common::argmax_u32;
 use std::time::Instant;
 
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
 use strata_hip::qwen3moe::{HipQwen3Moe, plan_split};
-
-fn argmax(v: &[f32]) -> u32 {
-    let mut best = 0;
-    for (i, &x) in v.iter().enumerate() {
-        if x > v[best] {
-            best = i;
-        }
-    }
-    best as u32
-}
 
 // covers S19-R082 (timing on HIP)
 #[test]
@@ -52,7 +44,7 @@ fn the_real_qwen3_file_timing_on_hip_and_cpu() {
     let t = Instant::now();
     let mut cpu_tokens = Vec::new();
     for _ in 0..decode {
-        let next = argmax(&last);
+        let next = argmax_u32(&last);
         cpu_tokens.push(next);
         last = cpu.forward(&mut st, next).expect("cpu forward");
     }
@@ -80,7 +72,7 @@ fn the_real_qwen3_file_timing_on_hip_and_cpu() {
     let t = Instant::now();
     let mut hip_tokens = Vec::new();
     for _ in 0..decode {
-        let next = argmax(&last);
+        let next = argmax_u32(&last);
         hip_tokens.push(next);
         last = model.forward(next).expect("hip forward");
     }
@@ -143,7 +135,7 @@ fn the_real_qwen3_file_with_offloaded_experts() {
         .fold(0f32, |a, (&g, &w)| a.max((g - w).abs() / scale));
     let t = Instant::now();
     for _ in 0..16 {
-        let next = argmax(&last);
+        let next = argmax_u32(&last);
         last = model.forward(next).expect("forward");
     }
     let decode = t.elapsed();
@@ -155,7 +147,7 @@ fn the_real_qwen3_file_with_offloaded_experts() {
         prefill.as_secs_f64() * 1000.0 / prompt.len() as f64,
         decode.as_secs_f64() * 1000.0 / 16.0,
         16.0 / decode.as_secs_f64(),
-        argmax(&want) == argmax(&last)
+        argmax_u32(&want) == argmax_u32(&last)
     );
 }
 
@@ -235,7 +227,7 @@ fn the_real_qwen3_file_repeated_timing() {
         cp.push(t.elapsed().as_secs_f64() * 1000.0 / prompt.len() as f64);
         let t = Instant::now();
         for _ in 0..16 {
-            last = cpu.forward(&mut st, argmax(&last)).expect("cpu");
+            last = cpu.forward(&mut st, argmax_u32(&last)).expect("cpu");
         }
         cd.push(t.elapsed().as_secs_f64() * 1000.0 / 16.0);
     }
@@ -267,7 +259,7 @@ fn the_real_qwen3_file_repeated_timing() {
             pp.push(t.elapsed().as_secs_f64() * 1000.0 / prompt.len() as f64);
             let t = Instant::now();
             for _ in 0..16 {
-                last = m.forward(argmax(&last)).expect("forward");
+                last = m.forward(argmax_u32(&last)).expect("forward");
             }
             dd.push(t.elapsed().as_secs_f64() * 1000.0 / 16.0);
         }

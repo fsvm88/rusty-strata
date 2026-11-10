@@ -3,6 +3,8 @@
 //! The three kinds read the Q8_0 quantisation of the activation (the kernel is `k_matvec_q80act_exact`, the CPU's
 //! `q8_0_dot_with` / `mxfp4_dot_with` arithmetic). Skips when no device is visible.
 
+mod common;
+use common::f32_bytes;
 use strata_engine::linear::Matrix;
 use strata_gguf::GgmlType;
 use strata_hip::{Hip, RowSel, RowsAct};
@@ -42,10 +44,6 @@ fn blocks(rng: &mut Rng, ty: GgmlType, rows: usize, cols: usize) -> Vec<u8> {
     out
 }
 
-fn bytes_of(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-
 // covers S24-R001
 #[test]
 fn q4_0_q5_0_and_mxfp4_matvecs_are_the_cpu_engines_bit_for_bit() {
@@ -71,7 +69,7 @@ fn q4_0_q5_0_and_mxfp4_matvecs_are_the_cpu_engines_bit_for_bit() {
                 .unwrap()
                 .matvec(&x, &mut want);
             let wbuf = hip.buffer(&w).unwrap();
-            let xbuf = hip.buffer(&bytes_of(&x)).unwrap();
+            let xbuf = hip.buffer(&f32_bytes(&x)).unwrap();
             let y = hip.alloc(rows * 4).unwrap();
             let nb = cols / 32;
             let (d, q) = (hip.alloc(nb * 2).unwrap(), hip.alloc(cols).unwrap());

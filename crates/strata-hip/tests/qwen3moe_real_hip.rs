@@ -10,20 +10,12 @@
 //! ```
 #![allow(missing_docs)]
 
+mod common;
+use common::argmax_best;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
 use strata_hip::qwen3moe::{HipQwen3Moe, plan_split};
-
-fn argmax(v: &[f32]) -> usize {
-    let mut best = 0;
-    for (i, &x) in v.iter().enumerate() {
-        if x > v[best] {
-            best = i;
-        }
-    }
-    best
-}
 
 // covers S11-R013
 #[test]
@@ -67,7 +59,7 @@ fn the_real_qwen3_file_runs_layer_split_on_the_hip_device() {
             row = row.max(f64::from((g - w).abs() / scale));
         }
         worst = worst.max(row);
-        let (a, b) = (argmax(&got), argmax(&want));
+        let (a, b) = (argmax_best(&got), argmax_best(&want));
         if a != b {
             top1 += 1;
         }

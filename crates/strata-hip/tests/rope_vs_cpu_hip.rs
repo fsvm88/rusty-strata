@@ -7,18 +7,12 @@
 //! lengths sharing the table cache, and a change of scaling in between (the cache must not serve the old angles).
 #![allow(missing_docs)]
 
+mod common;
+use common::hip_or_skip;
 use strata_engine::rope::{RopeScaling, RopeScalingArgs, RopeScalingType, rope_pair_cos_sin};
 use strata_hip::{Buffer, Hip};
 
 const HD: usize = 128;
-
-fn hip_or_skip() -> Option<Hip> {
-    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
-        eprintln!("SKIP: no HIP device");
-        return None;
-    }
-    Some(Hip::open().expect("hip"))
-}
 
 /// A head whose first `n_rot / 2` values are 1 and the rest 0, `rows` times.
 fn probe(hip: &Hip, n_rot: usize, rows: usize) -> Buffer {

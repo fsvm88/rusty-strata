@@ -55,11 +55,15 @@ mod qwen35;
 #[path = "../../strata-gpu/tests/common/qwen4.rs"]
 mod qwen4;
 
+mod common;
+use common::{ARCHS, Arch, CTX, MATS, PREFILL, Quant, Spec, hip_enabled_for, load_hip};
+#[path = "common/expert.rs"]
+mod expert;
+use expert::fixture_set;
 use std::collections::HashSet;
 
 use fixture::{Cfg, Family};
-use qwen4::{Cfg4, Kinds4};
-use qwen35::Cfg35;
+
 use strata_engine::expert_plan::{self, Profile};
 use strata_gguf::{GgmlType, GgufSet};
 use strata_gpu::WeightKind;
@@ -118,93 +122,6 @@ fn kquant_rows(rng: &mut Rng, kind: WeightKind, rows: usize, cols: usize, scale:
 }
 
 const TOKENS: [u32; 13] = [5, 17, 3, 90, 41, 41, 8, 63, 12, 7, 22, 30, 58];
-/// The prompt fed as one prefill (the chunked paths); the rest is fed one token at a time.
-const PREFILL: usize = 8;
-const CTX: usize = 64;
-const MATS: [&str; 3] = ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"];
-
-fn hip_or_skip(test: &str) -> bool {
-    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") {
-        eprintln!("SKIP {test}: STRATA_TEST_HIP=0");
-        return false;
-    }
-    if !Hip::is_available() {
-        eprintln!("SKIP {test}: no HIP device");
-        return false;
-    }
-    true
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Arch {
-    Qwen3,
-    Qwen2,
-    Mixtral,
-    Qwen35,
-    Qwen4,
-}
-
-const ARCHS: [Arch; 5] = [
-    Arch::Qwen3,
-    Arch::Qwen2,
-    Arch::Mixtral,
-    Arch::Qwen35,
-    Arch::Qwen4,
-];
-
-/// The weight kinds of the fixture: the exact F32 projections and experts, or the K-quant and IQ mixes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Quant {
-    Plain,
-    Mixed,
-}
-
-fn fixture_set(arch: Arch, quant: Quant) -> (GgufSet, usize) {
-    let seed = 11;
-    match arch {
-        Arch::Qwen3 | Arch::Qwen2 | Arch::Mixtral => {
-            let family = match arch {
-                Arch::Qwen3 => Family::Qwen3Moe,
-                Arch::Qwen2 => Family::Qwen2Moe,
-                _ => Family::Mixtral,
-            };
-            let weight = match quant {
-                Quant::Plain => GgmlType::F32,
-                Quant::Mixed => GgmlType::Q4K,
-            };
-            let cfg = Cfg {
-                weight,
-                ..Cfg::base(family, seed)
-            };
-            (
-                GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf"),
-                cfg.n_layer,
-            )
-        }
-        Arch::Qwen35 => {
-            let kinds = match quant {
-                Quant::Plain => Kinds4::a(),
-                Quant::Mixed => Kinds4::b(),
-            };
-            let cfg = Cfg35::base(seed, kinds, GgmlType::Bf16);
-            (
-                GgufSet::from_bytes(qwen35::write(&cfg)).expect("fixture gguf"),
-                cfg.n_layer,
-            )
-        }
-        Arch::Qwen4 => {
-            let kinds = match quant {
-                Quant::Plain => Kinds4::a(),
-                Quant::Mixed => Kinds4::b(),
-            };
-            let cfg = Cfg4::base(seed, kinds, GgmlType::Bf16);
-            (
-                GgufSet::from_bytes(qwen4::write(&cfg)).expect("fixture gguf"),
-                cfg.n_layer,
-            )
-        }
-    }
-}
 
 /// A qwen3moe file whose routed matrices are not a multiple of 256 bytes per expert (width 96, Q8_0, 34-byte blocks):
 /// the per-expert stride is padded, and the unpadded stride would misalign the slots (the alignment check).
@@ -281,34 +198,6 @@ fn all_slot_bytes(set: &GgufSet, n_layer: usize, n_expert: usize) -> u64 {
 /// A segment of `slots` slots of the first layer (all layers of a fixture share their shape).
 fn segment_for(set: &GgufSet, slots: u64) -> u64 {
     slots * slot_bytes(set, 0)
-}
-
-/// One placement the run asks for.
-#[derive(Clone)]
-enum Spec {
-    /// No profile, no budget: the per-tensor placement (the default path).
-    Default,
-    /// Per-expert placement: the budget, the profile and the segment size.
-    Placed {
-        budget: u64,
-        profile: Profile,
-        segment: u64,
-    },
-}
-
-fn load_hip(spec: &Spec) -> Hip {
-    let hip = Hip::open().expect("HIP opens");
-    if let Spec::Placed {
-        budget,
-        profile,
-        segment,
-    } = spec
-    {
-        hip.set_expert_vram_budget(*budget);
-        hip.set_expert_profile(Some(profile.clone()));
-        hip.set_expert_segment_bytes(*segment);
-    }
-    hip
 }
 
 /// One run: the logits of each fed token after the prefill, and what the loader published.
@@ -576,7 +465,7 @@ fn check_placement(
 #[test]
 fn the_default_path_builds_no_placement() {
     let name = "the_default_path_builds_no_placement";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     for arch in ARCHS {
@@ -596,7 +485,7 @@ fn the_default_path_builds_no_placement() {
 #[test]
 fn placement_does_not_change_the_logits_on_any_architecture() {
     let name = "placement_does_not_change_the_logits_on_any_architecture";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     for arch in ARCHS {
@@ -647,7 +536,7 @@ fn placement_does_not_change_the_logits_on_any_architecture() {
 #[test]
 fn the_unaligned_experts_are_padded_in_their_slots() {
     let name = "the_unaligned_experts_are_padded_in_their_slots";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     let (set, n) = unaligned_set();
@@ -669,7 +558,7 @@ fn the_unaligned_experts_are_padded_in_their_slots() {
 #[test]
 fn a_partial_split_places_only_the_device_layers() {
     let name = "a_partial_split_places_only_the_device_layers";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     let (set, n) = fixture_set(Arch::Qwen3, Quant::Mixed);
@@ -718,7 +607,7 @@ fn a_partial_split_places_only_the_device_layers() {
 #[test]
 fn the_placed_logits_equal_the_cpu_engine_on_the_q8_0_file() {
     let name = "the_placed_logits_equal_the_cpu_engine_on_the_q8_0_file";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     let (set, n) = unaligned_set();
@@ -761,7 +650,7 @@ fn the_placed_logits_equal_the_cpu_engine_on_the_q8_0_file() {
 #[test]
 fn the_hits_and_misses_follow_the_placement_on_a_mixed_layer() {
     let name = "the_hits_and_misses_follow_the_placement_on_a_mixed_layer";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     let (set, n) = fixture_set(Arch::Qwen3, Quant::Mixed);
@@ -853,7 +742,7 @@ fn the_hits_and_misses_follow_the_placement_on_a_mixed_layer() {
 #[test]
 fn a_profile_of_the_wrong_dimensions_is_refused_at_load() {
     let name = "a_profile_of_the_wrong_dimensions_is_refused_at_load";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     let (set, n) = fixture_set(Arch::Qwen3, Quant::Mixed);
@@ -879,7 +768,7 @@ fn a_profile_of_the_wrong_dimensions_is_refused_at_load() {
 #[test]
 fn a_per_expert_placement_is_refused_without_a_budget_or_when_the_homes_do_not_fit() {
     let name = "a_per_expert_placement_is_refused_without_a_budget_or_when_the_homes_do_not_fit";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     let (set, n) = fixture_set(Arch::Qwen3, Quant::Mixed);
@@ -936,7 +825,7 @@ fn a_per_expert_placement_is_refused_without_a_budget_or_when_the_homes_do_not_f
 #[ignore = "hand-run: the free-memory delta is noisy while other processes use the card"]
 fn the_segments_take_the_planned_bytes_of_free_memory() {
     let name = "the_segments_take_the_planned_bytes_of_free_memory";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     // F32 experts: 768 KiB per slot, so the resident half is several MiB (small slots sit below the free-memory
@@ -987,7 +876,7 @@ fn the_segments_take_the_planned_bytes_of_free_memory() {
 #[test]
 fn with_no_resident_expert_every_entry_is_a_home() {
     let name = "with_no_resident_expert_every_entry_is_a_home";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     let (set, n) = fixture_set(Arch::Qwen3, Quant::Mixed);
@@ -1031,7 +920,7 @@ fn segment_sizes(r: &Run) -> Vec<u64> {
 #[test]
 fn a_failed_segment_allocation_replans_to_a_plan_that_fits() {
     let name = "a_failed_segment_allocation_replans_to_a_plan_that_fits";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     let (set, n) = fixture_set(Arch::Qwen3, Quant::Mixed);
@@ -1102,7 +991,7 @@ fn a_failed_segment_allocation_replans_to_a_plan_that_fits() {
 #[test]
 fn a_placement_that_cannot_allocate_loads_every_expert_on_its_home() {
     let name = "a_placement_that_cannot_allocate_loads_every_expert_on_its_home";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     let (set, n) = fixture_set(Arch::Qwen3, Quant::Mixed);
@@ -1165,7 +1054,7 @@ fn a_placement_that_cannot_allocate_loads_every_expert_on_its_home() {
 #[test]
 fn the_segment_size_public_path_refuses_below_the_minimum_and_reaches_the_placement() {
     let name = "the_segment_size_public_path_refuses_below_the_minimum_and_reaches_the_placement";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     let hip = Hip::open().expect("HIP opens");

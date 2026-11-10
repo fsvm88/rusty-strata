@@ -6,15 +6,14 @@
 #[path = "../../strata-engine/tests/common/mod.rs"]
 mod common;
 
+#[path = "common/mod.rs"]
+mod hip_common;
 use common::{GptOssOpts, N_VOCAB};
+use hip_common::bits;
 use strata_engine::gptoss::GptOss;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
 use strata_hip::gptoss::HipGptOss;
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
 
 fn with_set<R>(bytes: &[u8], f: impl FnOnce(&GgufSet) -> R) -> R {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

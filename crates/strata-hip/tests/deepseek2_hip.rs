@@ -6,15 +6,14 @@
 #[path = "../../strata-engine/tests/common/mod.rs"]
 mod common;
 
+#[path = "common/mod.rs"]
+mod hip_common;
 use common::{Deepseek2Opts, N_VOCAB};
+use hip_common::bits;
 use strata_engine::deepseek2::Deepseek2;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
 use strata_hip::deepseek2::HipDeepseek2;
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
 
 fn with_set<R>(bytes: &[u8], f: impl FnOnce(&GgufSet) -> R) -> R {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

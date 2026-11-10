@@ -5,47 +5,16 @@
 
 #![allow(missing_docs)]
 
-/// xorshift64*: the GPU fixture suite's generator (the fixture reads it as `super::Rng`).
-pub struct Rng(u64);
-
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-    pub fn byte(&mut self) -> u8 {
-        (self.next_u64() >> 56) as u8
-    }
-    pub fn unit(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-}
-
 #[path = "../../strata-gpu/tests/common/fixture.rs"]
 mod fixture;
 
+mod common;
+use common::{Rng, hip_enabled_for};
 use fixture::{Cfg, Family};
 use strata_gguf::{GgmlType, GgufSet};
 use strata_hip::moe::{HipMoe, MoeFamily};
 use strata_hip::qwen3moe::HipQwen3Moe;
 use strata_hip::{ExpertStats, Hip};
-
-fn hip_or_skip(test: &str) -> bool {
-    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") {
-        eprintln!("SKIP {test}: STRATA_TEST_HIP=0");
-        return false;
-    }
-    if !Hip::is_available() {
-        eprintln!("SKIP {test}: no HIP device");
-        return false;
-    }
-    true
-}
 
 /// The stored bytes of each layer's gate, up and down tensors (whole fused tensors, as the budget claims them).
 fn tensor_bytes(set: &GgufSet, il: usize) -> [u64; 3] {
@@ -112,7 +81,7 @@ const TOKENS: [u32; 3] = [5, 17, 3];
 #[test]
 fn qwen3moe_counts_a_mixed_layer_as_a_miss_and_its_host_slices_as_bytes() {
     let name = "qwen3moe_counts_a_mixed_layer_as_a_miss_and_its_host_slices_as_bytes";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     let cfg = Cfg {
@@ -153,7 +122,7 @@ fn qwen3moe_counts_a_mixed_layer_as_a_miss_and_its_host_slices_as_bytes() {
 #[test]
 fn qwen3moe_counts_hits_when_a_layer_fits_whole() {
     let name = "qwen3moe_counts_hits_when_a_layer_fits_whole";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     let cfg = Cfg {
@@ -183,7 +152,7 @@ fn qwen3moe_counts_hits_when_a_layer_fits_whole() {
 #[test]
 fn qwen3moe_with_the_whole_model_resident_counts_no_misses() {
     let name = "qwen3moe_with_the_whole_model_resident_counts_no_misses";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     let cfg = Cfg {
@@ -210,7 +179,7 @@ fn qwen3moe_with_the_whole_model_resident_counts_no_misses() {
 #[test]
 fn a_model_without_an_expert_budget_reports_no_expert_counts() {
     let name = "a_model_without_an_expert_budget_reports_no_expert_counts";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     let cfg = Cfg {
@@ -232,7 +201,7 @@ fn a_model_without_an_expert_budget_reports_no_expert_counts() {
 #[test]
 fn qwen2moe_and_mixtral_count_their_routed_uses_the_same_way() {
     let name = "qwen2moe_and_mixtral_count_their_routed_uses_the_same_way";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     for (family, moe, seed) in [

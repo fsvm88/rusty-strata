@@ -3,11 +3,9 @@
 //! counters are per layer; a layer's counts never land in another layer's slice. Skips without a HIP device.
 #![allow(missing_docs)]
 
+mod common;
+use common::f32_bytes;
 use strata_hip::{Hip, RouteCounts};
-
-fn f32_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
 
 /// xorshift64*: deterministic logits without a dependency.
 fn logits(seed: u64, n: usize) -> Vec<f32> {

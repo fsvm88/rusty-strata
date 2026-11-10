@@ -2,20 +2,12 @@
 //! (hand-run; the device indexer and masked attention are exercised in the second).
 #![allow(missing_docs)]
 
+mod common;
+use common::argmax;
 use strata_engine::model4::Qwen4Exp;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
 use strata_hip::model4::{HipQwen4, plan_layers};
-
-fn argmax(v: &[f32]) -> usize {
-    let mut b = 0;
-    for (i, &x) in v.iter().enumerate() {
-        if x > v[b] {
-            b = i;
-        }
-    }
-    b
-}
 
 // covers S11-R013
 #[test]

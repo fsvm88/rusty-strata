@@ -2,83 +2,13 @@
 //! device, encoded as a slot file, decoded and installed into a fresh model continues bit-for-bit (S19-R104 on HIP).
 #![allow(missing_docs, dead_code)]
 
-pub struct Rng(u64);
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-    pub fn byte(&mut self) -> u8 {
-        (self.next_u64() >> 56) as u8
-    }
-    pub fn unit(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-}
-
-pub fn kquant_rows(
-    rng: &mut Rng,
-    kind: strata_gpu::WeightKind,
-    rows: usize,
-    cols: usize,
-    scale: f32,
-) -> Vec<u8> {
-    use strata_gpu::WeightKind;
-    let bb = kind.block_bytes();
-    let scale_at: &[usize] = match kind {
-        WeightKind::F32 => &[],
-        WeightKind::Q8_0
-        | WeightKind::Q2_0
-        | WeightKind::Iq4Nl
-        | WeightKind::Iq2S
-        | WeightKind::Iq2Xxs
-        | WeightKind::Iq3Xxs
-        | WeightKind::Iq3S
-        | WeightKind::Iq4Xs => &[0],
-        WeightKind::Iq1M => &[],
-        WeightKind::Q4K | WeightKind::Q5K => &[0, 2],
-        WeightKind::Q6K => &[208],
-        WeightKind::Q2K => &[80, 82],
-        WeightKind::Q3K => &[108],
-    };
-    let blocks = rows * cols / kind.block();
-    let mut out = Vec::with_capacity(blocks * bb);
-    for _ in 0..blocks {
-        let start = out.len();
-        out.resize(start + bb, 0);
-        for b in &mut out[start..] {
-            *b = rng.byte();
-        }
-        for &at in scale_at {
-            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
-            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
-            out[start + at..start + at + 2]
-                .copy_from_slice(&strata_gguf::f32_to_f16(d).to_le_bytes());
-        }
-        if kind == WeightKind::Iq1M {
-            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
-            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
-            let bits = u32::from(strata_gguf::f32_to_f16(d));
-            for k in 0..4 {
-                let at = start + 49 + 2 * k;
-                let nib = ((bits >> (4 * k)) & 0xF) as u8;
-                out[at] = (out[at] & 0x0F) | (nib << 4);
-            }
-        }
-    }
-    out
-}
-
 #[path = "../../strata-gpu/tests/common/qwen35.rs"]
 mod qwen35;
 #[path = "../../strata-gpu/tests/common/qwen4.rs"]
 mod qwen4;
 
+mod common;
+use common::{Rng, hip_or_skip, kquant_rows};
 use qwen4::{Cfg4, Kinds4};
 use qwen35::Cfg35;
 use strata_engine::slotfile::Slot;
@@ -86,14 +16,6 @@ use strata_gguf::{GgmlType, GgufSet};
 use strata_hip::Hip;
 use strata_hip::model4::{HipQwen4, plan_layers};
 use strata_hip::model35::HipQwen35;
-
-fn hip_or_skip() -> Option<Hip> {
-    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
-        eprintln!("SKIP: no HIP device");
-        return None;
-    }
-    Some(Hip::open().expect("hip"))
-}
 
 const SEQ: [u32; 9] = [5, 17, 3, 90, 41, 41, 8, 63, 12];
 

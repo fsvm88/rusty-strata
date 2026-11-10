@@ -2,48 +2,17 @@
 //! bytes (S19-R101/R103 on the HIP path). Every comparison is bit-exact: the same model, the same arithmetic.
 #![allow(missing_docs)]
 
-/// xorshift64*: the GPU fixture suite's generator.
-pub struct Rng(u64);
-
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-    pub fn byte(&mut self) -> u8 {
-        (self.next_u64() >> 56) as u8
-    }
-    pub fn unit(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-}
-
 #[path = "../../strata-gpu/tests/common/fixture.rs"]
 mod fixture;
 
+mod common;
+use common::{Rng, hip_or_skip_device_named};
 use fixture::{Cfg, Family};
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 use strata_hip::Hip;
 use strata_hip::moe::{HipMoe, MoeFamily};
 use strata_hip::qwen3moe::HipQwen3Moe;
-
-fn hip_or_skip(test: &str) -> Option<Hip> {
-    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") {
-        eprintln!("SKIP {test}: STRATA_TEST_HIP=0");
-        return None;
-    }
-    if !Hip::is_available() {
-        eprintln!("SKIP {test}: no HIP device");
-        return None;
-    }
-    Some(Hip::open().expect("HIP device opens"))
-}
 
 const SEQ: [u32; 7] = [5, 17, 3, 90, 41, 8, 63];
 
@@ -78,7 +47,7 @@ macro_rules! seq_tests {
         // covers S19-R101
         #[test]
         fn $name() {
-            let Some(_) = hip_or_skip(stringify!($name)) else {
+            let Some(_) = hip_or_skip_device_named(stringify!($name)) else {
                 return;
             };
             // Q8_0 (the exact path), Q2_K (the K-quant Q8_K path) and F32: every kind the token-batched launches serve
@@ -181,7 +150,7 @@ macro_rules! window_test {
         // covers S07-R005
         #[test]
         fn $name() {
-            let Some(_) = hip_or_skip(stringify!($name)) else {
+            let Some(_) = hip_or_skip_device_named(stringify!($name)) else {
                 return;
             };
             let (path, _cfg) = file($family, $seed, stringify!($name), GgmlType::Q8_0);
@@ -282,7 +251,7 @@ window_test!(
 fn quantised_kv_formats_are_the_cpu_engines_bit_for_bit() {
     use strata_engine::attention::KvFormat;
     use strata_engine::qwen3moe::Qwen3Moe;
-    let Some(_) = hip_or_skip("quantised_kv_formats") else {
+    let Some(_) = hip_or_skip_device_named("quantised_kv_formats") else {
         return;
     };
     let (path, _cfg) = file(Family::Qwen3Moe, 91, "kvfmt", GgmlType::Q8_0);
@@ -329,7 +298,7 @@ fn quantised_kv_formats_are_the_cpu_engines_bit_for_bit() {
 #[test]
 fn rope_scaling_is_the_cpu_engines_bit_for_bit() {
     use strata_engine::rope::{RopeScalingArgs, RopeScalingType};
-    let Some(_) = hip_or_skip("rope_scaling") else {
+    let Some(_) = hip_or_skip_device_named("rope_scaling") else {
         return;
     };
     for (family, seed) in [
@@ -386,7 +355,7 @@ fn rope_scaling_is_the_cpu_engines_bit_for_bit() {
 #[test]
 fn packed_kv_caches_are_smaller_by_the_formats_ratio() {
     use strata_hip::KvSide;
-    let Some(hip) = hip_or_skip("packed_kv_sizes") else {
+    let Some(hip) = hip_or_skip_device_named("packed_kv_sizes") else {
         return;
     };
     let (cells, nkv, hd) = (4096usize, 4usize, 128usize);

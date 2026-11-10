@@ -8,12 +8,13 @@
 //! HIP device and is skipped otherwise.
 #![allow(missing_docs)]
 
+mod common;
+use common::{FNV_OFFSET, f32_bytes, hip_or_skip};
 use strata_hip::{Buffer, Hip, KvSide};
 
 /// The hash of the whole sweep, recorded from the pre-rewrite kernel (the pinned baseline).
 const GOLDEN: u64 = 0x9a0b_67c9_f381_ff0b;
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// (query heads, kv heads, head dim): Qwen3-30B (32/4/128), a group of 4 (8/2/64) and a group of 1 with a head dim that
@@ -23,14 +24,6 @@ const CELLS: [usize; 8] = [1, 5, 8, 9, 37, 1024, 1027, 2053];
 /// (keys, values) format codes: 0 f32, 1 f16, 2 int8, 3 q4.
 const FORMATS: [(i32, i32); 5] = [(0, 0), (1, 1), (2, 2), (3, 3), (2, 3)];
 const RING: usize = 100;
-
-fn hip_or_skip() -> Option<Hip> {
-    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
-        eprintln!("SKIP: no HIP device");
-        return None;
-    }
-    Some(Hip::open().expect("hip"))
-}
 
 struct Rng(u64);
 
@@ -50,10 +43,6 @@ impl Rng {
     fn floats(&mut self, n: usize) -> Vec<f32> {
         (0..n).map(|_| self.unit()).collect()
     }
-}
-
-fn f32_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
 fn fnv(h: &mut u64, bytes: &[u8]) {

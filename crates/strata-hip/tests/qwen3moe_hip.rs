@@ -5,62 +5,17 @@
 
 #![allow(missing_docs)]
 
-/// xorshift64*: the same generator as the GPU test suite's `common::Rng`.
-pub struct Rng(u64);
-
-impl Rng {
-    /// A seeded generator.
-    pub fn new(seed: u64) -> Self {
-        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-    /// The next raw value.
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-    /// One byte.
-    pub fn byte(&mut self) -> u8 {
-        (self.next_u64() >> 56) as u8
-    }
-    /// Uniform in [-1, 1).
-    pub fn unit(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-}
-
 #[path = "../../strata-gpu/tests/common/fixture.rs"]
 mod fixture;
 
+mod common;
+use common::{Rng, argmax_best, hip_or_skip_device_named};
 use fixture::{Cfg, Family};
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgmlType;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
 use strata_hip::qwen3moe::HipQwen3Moe;
-
-fn hip_or_skip(test: &str) -> Option<Hip> {
-    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") {
-        eprintln!("SKIP {test}: STRATA_TEST_HIP=0");
-        return None;
-    }
-    if !Hip::is_available() {
-        eprintln!("SKIP {test}: no HIP device");
-        return None;
-    }
-    Some(Hip::open().expect("HIP device opens"))
-}
-
-fn argmax(v: &[f32]) -> usize {
-    let mut best = 0;
-    for (i, &x) in v.iter().enumerate() {
-        if x > v[best] {
-            best = i;
-        }
-    }
-    best
-}
 
 fn model_file(cfg: &Cfg) -> std::path::PathBuf {
     let bytes = fixture::write(cfg);
@@ -98,18 +53,18 @@ fn compare(hip: Hip, cfg: &Cfg, tokens: &[u32], new: usize, tol: f32) {
             worst = worst.max((g - w).abs() / scale);
         }
         assert_eq!(
-            argmax(&got),
-            argmax(&want),
+            argmax_best(&got),
+            argmax_best(&want),
             "step {step} (token {tok}): top-1 differs"
         );
         last = want;
     }
     // greedy continuation from the last prompt row
     for step in 0..new {
-        let tok = argmax(&last) as u32;
+        let tok = argmax_best(&last) as u32;
         let want = cpu.forward(&mut st, tok).expect("cpu forward");
         let got = model.forward(tok).expect("hip forward");
-        let (a, b) = (argmax(&got), argmax(&want));
+        let (a, b) = (argmax_best(&got), argmax_best(&want));
         assert_eq!(a, b, "generated step {step}: HIP {a} vs CPU {b}");
         let scale = want.iter().fold(0f32, |m, &v| m.max(v.abs())).max(1e-30);
         for (&g, &w) in got.iter().zip(&want) {
@@ -134,7 +89,7 @@ fn compare(hip: Hip, cfg: &Cfg, tokens: &[u32], new: usize, tol: f32) {
 #[test]
 fn the_q8_0_whole_model_matches_the_cpu_engine() {
     // Q8_0 projections, F32 embeddings/norms/router, an untied Q8_0 head: the exact path.
-    let Some(hip) = hip_or_skip("the_q8_0_whole_model_matches_the_cpu_engine") else {
+    let Some(hip) = hip_or_skip_device_named("the_q8_0_whole_model_matches_the_cpu_engine") else {
         return;
     };
     let cfg = Cfg {
@@ -147,7 +102,7 @@ fn the_q8_0_whole_model_matches_the_cpu_engine() {
 // covers S11-R013
 #[test]
 fn the_f32_whole_model_matches_the_cpu_engine() {
-    let Some(hip) = hip_or_skip("the_f32_whole_model_matches_the_cpu_engine") else {
+    let Some(hip) = hip_or_skip_device_named("the_f32_whole_model_matches_the_cpu_engine") else {
         return;
     };
     let cfg = Cfg::base(Family::Qwen3Moe, 41);
@@ -157,7 +112,7 @@ fn the_f32_whole_model_matches_the_cpu_engine() {
 // covers S11-R013
 #[test]
 fn a_tied_head_and_f16_router_run() {
-    let Some(hip) = hip_or_skip("a_tied_head_and_f16_router_run") else {
+    let Some(hip) = hip_or_skip_device_named("a_tied_head_and_f16_router_run") else {
         return;
     };
     let cfg = Cfg {
@@ -177,7 +132,9 @@ fn the_vendored_quantised_matvecs_run_every_supported_kind() {
     // Q8_1 while the CPU uses Q8_K/Q8_0, so the comparison is tolerance-bounded: every row within 5e-2 of its scale.
     use strata_engine::linear::Matrix;
     use strata_hip::{f32_buffer, f32_buffer_of};
-    let Some(hip) = hip_or_skip("the_vendored_quantised_matvecs_run_every_supported_kind") else {
+    let Some(hip) =
+        hip_or_skip_device_named("the_vendored_quantised_matvecs_run_every_supported_kind")
+    else {
         return;
     };
     let kinds = [
@@ -239,7 +196,9 @@ fn the_vendored_quantised_matvecs_run_every_supported_kind() {
 /// the per-slot path and must match too.
 #[test]
 fn the_expert_bucketed_chunks_are_the_token_by_token_rows() {
-    let Some(_) = hip_or_skip("the_expert_bucketed_chunks_are_the_token_by_token_rows") else {
+    let Some(_) =
+        hip_or_skip_device_named("the_expert_bucketed_chunks_are_the_token_by_token_rows")
+    else {
         return;
     };
     const TOKENS: [u32; 19] = [

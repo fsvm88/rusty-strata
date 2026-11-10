@@ -3,6 +3,8 @@
 //! kernels from any model-stream drift (spec S11-R013, ADR 0019).
 #![allow(missing_docs)]
 
+mod common;
+use common::f32_bytes;
 use strata_engine::linear::Matrix;
 use strata_engine::qsa::{IndexCache, IndexHp, IndexWeights, RopeCfg, selection};
 use strata_engine::rope::RopeScaling;
@@ -26,10 +28,6 @@ impl Rng {
     fn vec(&mut self, n: usize, amp: f32) -> Vec<f32> {
         (0..n).map(|_| self.unit() * amp).collect()
     }
-}
-
-fn f32_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
 #[test]

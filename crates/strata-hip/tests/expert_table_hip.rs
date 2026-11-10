@@ -15,27 +15,6 @@
 
 #![allow(missing_docs)]
 
-/// xorshift64*: the GPU fixture suite's generator (the fixture reads it as `super::Rng`).
-pub struct Rng(u64);
-
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-    pub fn byte(&mut self) -> u8 {
-        (self.next_u64() >> 56) as u8
-    }
-    pub fn unit(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-}
-
 #[path = "../../strata-gpu/tests/common/fixture.rs"]
 mod fixture;
 #[path = "../../strata-gpu/tests/common/qwen35.rs"]
@@ -43,11 +22,15 @@ mod qwen35;
 #[path = "../../strata-gpu/tests/common/qwen4.rs"]
 mod qwen4;
 
+mod common;
+use common::{ARCHS, Arch, CTX, PREFILL, Quant, Rng, f32_bytes, hip_enabled_for};
+#[path = "common/expert.rs"]
+mod expert;
+use expert::fixture_set;
 use std::time::Instant;
 
 use fixture::{Cfg, Family};
-use qwen4::{Cfg4, Kinds4};
-use qwen35::Cfg35;
+
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 use strata_gpu::WeightKind;
@@ -58,45 +41,6 @@ use strata_hip::qwen3moe::HipQwen3Moe;
 use strata_hip::{ExpertTableLayout, Hip, RowSel, RowsAct};
 
 const TOKENS: [u32; 13] = [5, 17, 3, 90, 41, 41, 8, 63, 12, 7, 22, 30, 58];
-/// The prompt fed as one prefill (the chunked paths); the rest is fed one token at a time.
-const PREFILL: usize = 8;
-const CTX: usize = 64;
-
-fn hip_or_skip(test: &str) -> bool {
-    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") {
-        eprintln!("SKIP {test}: STRATA_TEST_HIP=0");
-        return false;
-    }
-    if !Hip::is_available() {
-        eprintln!("SKIP {test}: no HIP device");
-        return false;
-    }
-    true
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Arch {
-    Qwen3,
-    Qwen2,
-    Mixtral,
-    Qwen35,
-    Qwen4,
-}
-
-const ARCHS: [Arch; 5] = [
-    Arch::Qwen3,
-    Arch::Qwen2,
-    Arch::Mixtral,
-    Arch::Qwen35,
-    Arch::Qwen4,
-];
-
-/// The weight kinds of the fixture: the exact F32 projections and experts, or the K-quant and IQ mixes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Quant {
-    Plain,
-    Mixed,
-}
 
 /// Where the layers run: every layer on the device (the token-batched path where the model takes it), or the last layer
 /// on the CPU, which sends the device layers down the per-token path with host-side expert ids.
@@ -124,53 +68,6 @@ struct Run {
     /// qwen3moe only: whether its expert-bucketed prefill is enabled, and the offloaded bytes.
     bucketed: Option<bool>,
     offloaded: Option<u64>,
-}
-
-fn fixture_set(arch: Arch, quant: Quant) -> (GgufSet, usize) {
-    let seed = 11;
-    match arch {
-        Arch::Qwen3 | Arch::Qwen2 | Arch::Mixtral => {
-            let family = match arch {
-                Arch::Qwen3 => Family::Qwen3Moe,
-                Arch::Qwen2 => Family::Qwen2Moe,
-                _ => Family::Mixtral,
-            };
-            let weight = match quant {
-                Quant::Plain => GgmlType::F32,
-                Quant::Mixed => GgmlType::Q4K,
-            };
-            let cfg = Cfg {
-                weight,
-                ..Cfg::base(family, seed)
-            };
-            (
-                GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf"),
-                cfg.n_layer,
-            )
-        }
-        Arch::Qwen35 => {
-            let kinds = match quant {
-                Quant::Plain => Kinds4::a(),
-                Quant::Mixed => Kinds4::b(),
-            };
-            let cfg = Cfg35::base(seed, kinds, GgmlType::Bf16);
-            (
-                GgufSet::from_bytes(qwen35::write(&cfg)).expect("fixture gguf"),
-                cfg.n_layer,
-            )
-        }
-        Arch::Qwen4 => {
-            let kinds = match quant {
-                Quant::Plain => Kinds4::a(),
-                Quant::Mixed => Kinds4::b(),
-            };
-            let cfg = Cfg4::base(seed, kinds, GgmlType::Bf16);
-            (
-                GgufSet::from_bytes(qwen4::write(&cfg)).expect("fixture gguf"),
-                cfg.n_layer,
-            )
-        }
-    }
 }
 
 /// The stored bytes of layer 0's three routed tensors: the budget that keeps its gate and up in video memory.
@@ -315,7 +212,7 @@ const OFFLOADS: [Offload; 2] = [Offload::Off, Offload::AllHost];
 #[test]
 fn the_default_path_builds_no_expert_table() {
     let name = "the_default_path_builds_no_expert_table";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     for arch in ARCHS {
@@ -334,7 +231,7 @@ fn the_default_path_builds_no_expert_table() {
 #[test]
 fn the_identity_table_is_bit_identical_to_the_stride_path_on_every_architecture() {
     let name = "the_identity_table_is_bit_identical_to_the_stride_path_on_every_architecture";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     for arch in ARCHS {
@@ -369,7 +266,7 @@ fn the_identity_table_is_bit_identical_to_the_stride_path_on_every_architecture(
 #[test]
 fn a_permuted_expert_layout_gives_the_unpermuted_logits_bit_for_bit() {
     let name = "a_permuted_expert_layout_gives_the_unpermuted_logits_bit_for_bit";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     for arch in ARCHS {
@@ -399,7 +296,7 @@ fn a_permuted_expert_layout_gives_the_unpermuted_logits_bit_for_bit() {
 #[test]
 fn a_mixed_table_of_device_copies_and_pinned_rows_is_bit_identical_to_the_offload() {
     let name = "a_mixed_table_of_device_copies_and_pinned_rows_is_bit_identical_to_the_offload";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     for arch in ARCHS {
@@ -428,7 +325,7 @@ fn a_mixed_table_of_device_copies_and_pinned_rows_is_bit_identical_to_the_offloa
 #[test]
 fn the_expert_bucketed_prefill_reads_the_table_too() {
     let name = "the_expert_bucketed_prefill_reads_the_table_too";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     let (set, n) = fixture_set(Arch::Qwen3, Quant::Mixed);
@@ -541,10 +438,6 @@ fn kquant_rows(rng: &mut Rng, kind: WeightKind, rows: usize, cols: usize, scale:
     out
 }
 
-fn bytes_of(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-
 /// A derangement of `0..n` from a seed: one cycle through a shuffled order, so no expert stays in its slot.
 fn derangement(n: usize, seed: u64) -> Vec<usize> {
     let mut rng = Rng::new(seed);
@@ -565,7 +458,7 @@ fn derangement(n: usize, seed: u64) -> Vec<usize> {
 fn the_table_kernels_read_each_expert_from_its_entry_for_every_exact_kind() {
     use strata_hip::Buffer;
     let name = "the_table_kernels_read_each_expert_from_its_entry_for_every_exact_kind";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     let hip = Hip::open().expect("HIP opens");
@@ -618,7 +511,7 @@ fn the_table_kernels_read_each_expert_from_its_entry_for_every_exact_kind() {
                         .collect::<Vec<u8>>(),
                 )
                 .expect("ids");
-            let xbuf = hip.buffer(&bytes_of(&x)).expect("activations");
+            let xbuf = hip.buffer(&f32_bytes(&x)).expect("activations");
             let n = ntok * cols;
             // the activation form each kind's kernel takes: f32, Q8_0 (one scale per 32) or Q8_K (one per 256)
             let (quant, xd_stride): (Option<(Buffer, Buffer)>, usize) = match ty {
@@ -679,7 +572,7 @@ fn the_table_kernels_read_each_expert_from_its_entry_for_every_exact_kind() {
 #[ignore = "timing; hand-run with --release --nocapture"]
 fn the_default_decode_ms_per_token_on_the_synthetic_file() {
     let name = "the_default_decode_ms_per_token_on_the_synthetic_file";
-    if !hip_or_skip(name) {
+    if !hip_enabled_for(name) {
         return;
     }
     let cfg = Cfg {

@@ -3,52 +3,21 @@
 
 #![allow(missing_docs)]
 
-/// xorshift64*: the GPU fixture suite's generator (the fixture reads it as `super::Rng`).
-pub struct Rng(u64);
-
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-    pub fn byte(&mut self) -> u8 {
-        (self.next_u64() >> 56) as u8
-    }
-    pub fn unit(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-}
-
 #[path = "../../strata-gpu/tests/common/fixture.rs"]
 mod fixture;
 
+mod common;
+use common::{Rng, hip_or_skip_named};
 use fixture::{Cfg, Family};
 use strata_gguf::{GgmlType, GgufSet};
-use strata_hip::Hip;
-use strata_hip::qwen3moe::HipQwen3Moe;
 
-fn hip_or_skip(test: &str) -> Option<Hip> {
-    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") {
-        eprintln!("SKIP {test}: STRATA_TEST_HIP=0");
-        return None;
-    }
-    if !Hip::is_available() {
-        eprintln!("SKIP {test}: no HIP device");
-        return None;
-    }
-    Some(Hip::open().expect("HIP opens"))
-}
+use strata_hip::qwen3moe::HipQwen3Moe;
 
 // covers S23-R010
 #[test]
 fn the_split_qwen3moe_step_reports_its_device_and_cpu_phases() {
     let name = "the_split_qwen3moe_step_reports_its_device_and_cpu_phases";
-    let Some(hip) = hip_or_skip(name) else {
+    let Some(hip) = hip_or_skip_named(name) else {
         return;
     };
     let cfg = Cfg {

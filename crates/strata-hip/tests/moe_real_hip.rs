@@ -5,19 +5,11 @@
 //! `STRATA_REAL_QWEN2MOE`, `STRATA_REAL_MIXTRAL` and optionally `STRATA_HIP_BUDGET_MIB`.
 #![allow(missing_docs)]
 
+mod common;
+use common::argmax;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
 use strata_hip::moe::{HipMoe, MoeFamily, cpu_model, plan_split};
-
-fn argmax(v: &[f32]) -> usize {
-    let mut b = 0;
-    for (i, &x) in v.iter().enumerate() {
-        if x > v[b] {
-            b = i;
-        }
-    }
-    b
-}
 
 fn run(family: MoeFamily, path: &std::path::Path) {
     let budget_mib: u64 = std::env::var("STRATA_HIP_BUDGET_MIB")

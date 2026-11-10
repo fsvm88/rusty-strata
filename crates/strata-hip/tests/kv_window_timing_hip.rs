@@ -13,6 +13,8 @@
 //! ```
 #![allow(missing_docs)]
 
+mod common;
+use common::{FNV_OFFSET, argmax_u32};
 use std::time::Instant;
 
 use strata_gguf::GgufSet;
@@ -31,16 +33,6 @@ fn env_usize(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-fn argmax(v: &[f32]) -> u32 {
-    let mut best = 0;
-    for (i, &x) in v.iter().enumerate() {
-        if x > v[best] {
-            best = i;
-        }
-    }
-    best as u32
-}
-
 /// FNV-1a over the little-endian bytes of the f32 bits (and the token ids), in order.
 fn fnv_f32(h: &mut u64, row: &[f32]) {
     for x in row {
@@ -57,8 +49,6 @@ fn fnv_tok(h: &mut u64, t: u32) {
         *h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
 }
-
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// One configuration's result: free-VRAM delta, prefill seconds, per-rep decode ms/token, per-rep logits hash, and the
 /// greedy token ids of the first repetition.
@@ -133,7 +123,7 @@ fn kv_window_decode_timing_on_hip_medians_of_five() {
             let mut toks = Vec::with_capacity(DECODE);
             let t = Instant::now();
             for _ in 0..DECODE {
-                let next = argmax(&cur);
+                let next = argmax_u32(&cur);
                 toks.push(next);
                 cur = m.forward(next).expect("decode step");
                 rows_out.push(cur.clone());

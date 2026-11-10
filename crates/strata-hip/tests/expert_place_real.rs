@@ -24,6 +24,8 @@
 //! `STRATA_REAL_PROFILE` sets where the learned profile is written (default: the test target's temp dir).
 #![allow(missing_docs)]
 
+mod common;
+use common::argmax_u32;
 use std::time::Instant;
 
 use strata_engine::expert_plan::{self, Profile};
@@ -59,16 +61,6 @@ const HELD_OUT: &str = "The night train left the station just after nine, and by
     had turned to dark water under a low moon. Anna counted the stops on the printed timetable, folded it twice, and tried \
     to sleep, though the carriage smelled of coffee and wet wool. In the morning the sea would be waiting at the end of \
     the line, grey and loud, and she intended to be the first off the platform.";
-
-fn argmax(v: &[f32]) -> u32 {
-    let mut best = 0;
-    for (i, &x) in v.iter().enumerate() {
-        if x > v[best] {
-            best = i;
-        }
-    }
-    best as u32
-}
 
 fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -182,7 +174,7 @@ fn run_config(
         let mut tokens = Vec::with_capacity(DECODE);
         let t = Instant::now();
         for _ in 0..DECODE {
-            let next = argmax(&last);
+            let next = argmax_u32(&last);
             tokens.push(next);
             last = m.forward(next).expect("decode");
             rows.push(last.clone());
@@ -347,7 +339,7 @@ fn the_learned_profile_placement_on_the_real_qwen3_file() {
         m.prefill(&ids[..ids.len() - 1]).expect("learning prefill");
         let mut last = m.forward(ids[ids.len() - 1]).expect("learning forward");
         for _ in 0..LEARN_GEN {
-            last = m.forward(argmax(&last)).expect("learning decode");
+            last = m.forward(argmax_u32(&last)).expect("learning decode");
         }
         learn_tokens += ids.len() + LEARN_GEN;
         learn_peak = learn_peak.max(checked(
@@ -419,7 +411,7 @@ fn the_learned_profile_placement_on_the_real_qwen3_file() {
     let mut cpu_tokens = Vec::with_capacity(DECODE);
     let mut cpu_rows = vec![last.clone()];
     for _ in 0..DECODE {
-        let next = argmax(&last);
+        let next = argmax_u32(&last);
         cpu_tokens.push(next);
         last = cpu.forward(&mut st, next).expect("cpu forward");
         cpu_rows.push(last.clone());

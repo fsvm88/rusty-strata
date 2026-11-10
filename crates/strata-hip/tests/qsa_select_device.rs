@@ -5,6 +5,8 @@
 //! tie order matters.
 #![allow(missing_docs)]
 
+mod common;
+use common::hip_or_skip;
 use strata_engine::qsa::selection;
 use strata_hip::{Hip, HipError, f32_buffer};
 
@@ -24,14 +26,6 @@ impl Rng {
     fn range(&mut self, lo: usize, hi: usize) -> usize {
         lo + (self.next_u64() % ((hi - lo + 1) as u64)) as usize
     }
-}
-
-fn hip_or_skip() -> Option<Hip> {
-    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
-        eprintln!("SKIP: no HIP device");
-        return None;
-    }
-    Some(Hip::open().expect("hip"))
 }
 
 /// The CPU's order of the blocks: score descending, equal scores by lower index (the sort in `qsa::selection`).

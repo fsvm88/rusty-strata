@@ -5,94 +5,11 @@
 //! compiler fused its per-block multiply-add); these tests are what pins the multi-block chain.
 #![allow(missing_docs, dead_code)]
 
-pub struct Rng(u64);
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-    pub fn byte(&mut self) -> u8 {
-        (self.next_u64() >> 56) as u8
-    }
-    pub fn unit(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-}
-
-pub fn kquant_rows(
-    rng: &mut Rng,
-    kind: strata_gpu::WeightKind,
-    rows: usize,
-    cols: usize,
-    scale: f32,
-) -> Vec<u8> {
-    use strata_gpu::WeightKind;
-    let bb = kind.block_bytes();
-    let scale_at: &[usize] = match kind {
-        WeightKind::F32 => &[],
-        WeightKind::Q8_0
-        | WeightKind::Q2_0
-        | WeightKind::Iq4Nl
-        | WeightKind::Iq2S
-        | WeightKind::Iq2Xxs
-        | WeightKind::Iq3Xxs
-        | WeightKind::Iq3S
-        | WeightKind::Iq4Xs => &[0],
-        WeightKind::Iq1M => &[],
-        WeightKind::Q4K | WeightKind::Q5K => &[0, 2],
-        WeightKind::Q6K => &[208],
-        WeightKind::Q2K => &[80, 82],
-        WeightKind::Q3K => &[108],
-    };
-    let blocks = rows * cols / kind.block();
-    let mut out = Vec::with_capacity(blocks * bb);
-    for _ in 0..blocks {
-        let start = out.len();
-        out.resize(start + bb, 0);
-        for b in &mut out[start..] {
-            *b = rng.byte();
-        }
-        for &at in scale_at {
-            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
-            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
-            out[start + at..start + at + 2]
-                .copy_from_slice(&strata_gguf::f32_to_f16(d).to_le_bytes());
-        }
-        if kind == WeightKind::Iq1M {
-            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
-            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
-            let bits = u32::from(strata_gguf::f32_to_f16(d));
-            for k in 0..4 {
-                let at = start + 49 + 2 * k;
-                let nib = ((bits >> (4 * k)) & 0xF) as u8;
-                out[at] = (out[at] & 0x0F) | (nib << 4);
-            }
-        }
-    }
-    out
-}
-
+mod common;
+use common::{Rng, f32_bytes, hip_or_skip, kquant_rows};
 use strata_engine::linear::Matrix;
 use strata_gguf::GgmlType;
 use strata_gpu::WeightKind;
-use strata_hip::Hip;
-
-fn hip_or_skip() -> Option<Hip> {
-    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
-        eprintln!("SKIP: no HIP device");
-        return None;
-    }
-    Some(Hip::open().expect("hip"))
-}
-
-fn bytes_of(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
 
 /// The CPU's Q8_K activation as the device's two arrays.
 fn cpu_q8k(x: &[f32]) -> (Vec<u8>, Vec<u8>) {
@@ -136,7 +53,7 @@ fn the_q8k_quantiser_and_every_k_quant_matvec_are_the_cpu_engines_bit_for_bit() 
             let w = kquant_rows(&mut rng, wk, rows, cols, 0.05);
             let wbuf = hip.buffer(&w).unwrap();
             let x: Vec<f32> = (0..cols).map(|_| rng.unit() * 3.0).collect();
-            let xbuf = hip.buffer(&bytes_of(&x)).unwrap();
+            let xbuf = hip.buffer(&f32_bytes(&x)).unwrap();
             let nb = cols / 256;
             let (d, q) = (hip.alloc(nb * 4).unwrap(), hip.alloc(cols).unwrap());
             hip.quantize_q8_k(&xbuf, &d, &q, cols).unwrap();
@@ -195,7 +112,7 @@ fn the_q8k_quantiser_and_every_k_quant_matvec_are_the_cpu_engines_bit_for_bit() 
             .collect(),
     ];
     for (n, x) in cases.iter().enumerate() {
-        let xbuf = hip.buffer(&bytes_of(x)).unwrap();
+        let xbuf = hip.buffer(&f32_bytes(x)).unwrap();
         let (d, q) = (hip.alloc(8).unwrap(), hip.alloc(cols).unwrap());
         hip.quantize_q8_k(&xbuf, &d, &q, cols).unwrap();
         let (want_d, want_q) = cpu_q8k(x);
@@ -230,7 +147,7 @@ fn the_parallel_router_is_the_cpu_softmax_and_top_k() {
             if round == 4 {
                 logits.iter_mut().for_each(|v| *v = 0.5);
             }
-            let lb = hip.buffer(&bytes_of(&logits)).unwrap();
+            let lb = hip.buffer(&f32_bytes(&logits)).unwrap();
             let (p, i, w) = (
                 hip.alloc(n * 4).unwrap(),
                 hip.alloc(k * 4).unwrap(),
@@ -295,7 +212,7 @@ fn iq4_xs_iq4_nl_and_q2_0_matvecs_are_the_cpu_engines_bit_for_bit() {
                 .unwrap()
                 .matvec(&x, &mut want);
             let wbuf = hip.buffer(&w).unwrap();
-            let xbuf = hip.buffer(&bytes_of(&x)).unwrap();
+            let xbuf = hip.buffer(&f32_bytes(&x)).unwrap();
             let y = hip.alloc(rows * 4).unwrap();
             if ty == GgmlType::Iq4Xs {
                 let nb = cols / 256;

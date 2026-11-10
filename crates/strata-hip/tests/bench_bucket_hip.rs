@@ -10,21 +10,13 @@
 //! ```
 #![allow(missing_docs)]
 
+mod common;
+use common::argmax_u32;
 use std::time::Instant;
 
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
 use strata_hip::qwen3moe::{HipQwen3Moe, plan_split};
-
-fn argmax(v: &[f32]) -> u32 {
-    let mut best = 0;
-    for (i, &x) in v.iter().enumerate() {
-        if x > v[best] {
-            best = i;
-        }
-    }
-    best as u32
-}
 
 /// Median, min and max of the repetitions.
 fn stats(mut v: Vec<f64>) -> String {
@@ -93,7 +85,7 @@ fn the_bucketed_prefill_timing() {
         }
         let t = Instant::now();
         for _ in 0..16 {
-            last = m.forward(argmax(&last)).expect("forward");
+            last = m.forward(argmax_u32(&last)).expect("forward");
         }
         dd.push(t.elapsed().as_secs_f64() * 1000.0 / 16.0);
     }

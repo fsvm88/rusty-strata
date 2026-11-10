@@ -1,20 +1,12 @@
 //! The real Qwen3.8-35B-A3B-Distill Q6_K file (492 MB) on the HIP backend, whole model on the device. Hand-run.
 #![allow(missing_docs)]
 
+mod common;
+use common::argmax;
 use strata_engine::model::Qwen35Moe;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
 use strata_hip::model35::{HipQwen35, plan_split};
-
-fn argmax(v: &[f32]) -> usize {
-    let mut b = 0;
-    for (i, &x) in v.iter().enumerate() {
-        if x > v[b] {
-            b = i;
-        }
-    }
-    b
-}
 
 // covers S11-R013
 #[test]
