@@ -1,0 +1,107 @@
+//! One interface for the reference models whose per-sequence state is the shared [`SeqState`].
+//!
+//! Eight families (`qwen35moe`, `qwen3moe`, `qwen2moe`, `mixtral`, `gpt-oss`, `deepseek2`, `deepseek4`, `deepseek41`)
+//! keep their sequence state in [`SeqState`] and roll back to a [`Checkpoint`]. The server reaches them through
+//! [`SeqLm`] (a `dyn` object) instead of a match per family. `qwen4exp` is not one of them: its state type and its
+//! residual-returning batch methods differ, so it stays outside this trait.
+//!
+//! Every method forwards to the model's inherent method of the same name. The forwarding uses the inherent path
+//! (`Type::method(self, ...)`), which takes priority over the trait method, so no call recurses into the trait.
+
+use crate::attention::KvFormat;
+use crate::deepseek2::Deepseek2;
+use crate::deepseek4::Deepseek4;
+use crate::deepseek41::Deepseek41;
+use crate::gptoss::GptOss;
+use crate::mixtral::Mixtral;
+use crate::model::{ModelError, Qwen35Moe, SeqState};
+use crate::qwen2moe::Qwen2Moe;
+use crate::qwen3moe::Qwen3Moe;
+use crate::rope::RopeScaling;
+use crate::slotfile::{Slot, SlotError};
+
+/// A reference model whose per-sequence state is a [`SeqState`].
+///
+/// The slot methods pair each model with the [`Slot`] encoder and decoder of its own architecture.
+pub trait SeqLm: Send + Sync {
+    /// The rope scaling the model file carries, before any flags or config override (spec S20).
+    fn rope_scaling(&self) -> RopeScaling;
+
+    /// Installs the run's resolved rope scaling, before any token is fed (spec S20).
+    ///
+    /// # Errors
+    /// As the model's own `set_rope_scaling`.
+    fn set_rope_scaling(&mut self, scaling: RopeScaling) -> Result<(), ModelError>;
+
+    /// A fresh sequence state for this model with the given KV format.
+    fn new_state_with(&self, kv: KvFormat) -> SeqState;
+
+    /// Feeds `tokens` and returns the logits after the last one.
+    ///
+    /// # Errors
+    /// As the model's own `forward_batch`.
+    fn forward_batch(&self, st: &mut SeqState, tokens: &[u32]) -> Result<Vec<f32>, ModelError>;
+
+    /// As [`Self::forward_batch`], returning the logits after every token, row after row.
+    ///
+    /// # Errors
+    /// As [`Self::forward_batch`].
+    fn forward_batch_all(&self, st: &mut SeqState, tokens: &[u32]) -> Result<Vec<f32>, ModelError>;
+
+    /// Encodes the sequence `st` (token ids `ids`, last logits `logits`) as a session slot for `model_id`.
+    fn slot_encode(&self, model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8>;
+
+    /// Turns a decoded session slot into a sequence state of this model.
+    ///
+    /// # Errors
+    /// The slot does not fit this model (the architecture or the shape differs).
+    fn slot_decode(&self, slot: Slot) -> Result<SeqState, SlotError>;
+}
+
+/// Implements [`SeqLm`] for a model type, forwarding each method to the type's own inherent method of the same name.
+macro_rules! seq_lm {
+    ($($model:ident => $encode:ident, $decode:ident;)+) => {
+        $(
+            impl SeqLm for $model<'_> {
+                fn rope_scaling(&self) -> RopeScaling {
+                    $model::rope_scaling(self)
+                }
+
+                fn set_rope_scaling(&mut self, scaling: RopeScaling) -> Result<(), ModelError> {
+                    $model::set_rope_scaling(self, scaling)
+                }
+
+                fn new_state_with(&self, kv: KvFormat) -> SeqState {
+                    $model::new_state_with(self, kv)
+                }
+
+                fn forward_batch(&self, st: &mut SeqState, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+                    $model::forward_batch(self, st, tokens)
+                }
+
+                fn forward_batch_all(&self, st: &mut SeqState, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+                    $model::forward_batch_all(self, st, tokens)
+                }
+
+                fn slot_encode(&self, model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8> {
+                    Slot::$encode(model_id, ids, st, logits)
+                }
+
+                fn slot_decode(&self, slot: Slot) -> Result<SeqState, SlotError> {
+                    slot.$decode(self)
+                }
+            }
+        )+
+    };
+}
+
+seq_lm! {
+    Qwen35Moe => encode_qwen35, into_qwen35;
+    Qwen3Moe => encode_qwen3, into_qwen3;
+    Qwen2Moe => encode_qwen2, into_qwen2;
+    Mixtral => encode_mixtral, into_mixtral;
+    GptOss => encode_gptoss, into_gptoss;
+    Deepseek2 => encode_deepseek2, into_deepseek2;
+    Deepseek4 => encode_deepseek4, into_deepseek4;
+    Deepseek41 => encode_deepseek41, into_deepseek41;
+}

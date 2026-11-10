@@ -21,6 +21,7 @@ use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_engine::rope::{RopeScaling, RopeScalingArgs};
 use strata_engine::sampler::SamplerParams;
+use strata_engine::seq_lm::SeqLm;
 use strata_engine::slotfile::Slot;
 use strata_engine::speculate::{
     DecodeError, DecodeParams, Decoder, Drafter, Ending, LookupDrafter, decode,
@@ -146,92 +147,48 @@ pub const DEFAULT_PROMPT_CACHE_MIB: usize = 1024;
 /// count). 0 turns the cache off.
 pub const DEFAULT_PROMPT_CACHE: usize = 6;
 
-/// The architectures the reference engine runs.
+/// The architectures the reference engine runs: every family behind [`SeqLm`], and `qwen4exp`.
 enum AnyModel {
-    Qwen35(Box<Qwen35Moe<'static>>),
+    Seq(Box<dyn SeqLm>),
     Qwen4(Box<Qwen4Exp<'static>>),
-    Qwen3(Box<Qwen3Moe<'static>>),
-    Qwen2(Box<Qwen2Moe<'static>>),
-    Mixtral(Box<Mixtral<'static>>),
-    GptOss(Box<GptOss<'static>>),
-    Deepseek2(Box<Deepseek2<'static>>),
-    Deepseek4(Box<Deepseek4<'static>>),
-    Deepseek41(Box<Deepseek41<'static>>),
 }
 
 #[derive(Clone)]
 enum AnyState {
-    Qwen35(SeqState),
+    /// The shared [`SeqState`] of every [`SeqLm`] family: `qwen35moe` (recurrent and attention layers), `qwen3moe`,
+    /// `qwen2moe`, `llama` with experts (`mixtral`), `gpt-oss` and `deepseek2` (attention-only; windowed layers keep
+    /// every cell, and one latent row per position on the key side), and `deepseek4` / `deepseek41` (window and
+    /// compressor state, `LayerState::Dsv4`).
+    Seq(SeqState),
     Qwen4(SeqState4),
-    /// `qwen3moe` uses the shared attention-only state of `model` (no recurrent layers).
-    Qwen3(SeqState),
-    /// `qwen2moe` also uses the attention-only state (no recurrent layers).
-    Qwen2(SeqState),
-    /// `llama` with experts uses the attention-only state too.
-    Mixtral(SeqState),
-    /// `gpt-oss` uses the attention-only state too (windowed layers keep every cell).
-    GptOss(SeqState),
-    /// `deepseek2` uses the attention-only state too (one latent row per position, key side only).
-    Deepseek2(SeqState),
-    /// `deepseek4` uses the window-and-compressor state (`LayerState::Dsv4`).
-    Deepseek4(SeqState),
-    Deepseek41(SeqState),
 }
 
 /// A rollback point of an [`AnyState`].
 enum AnyCheckpoint {
-    Qwen35(strata_engine::model::Checkpoint),
+    Seq(strata_engine::model::Checkpoint),
     Qwen4(strata_engine::model4::Checkpoint4),
-    Qwen3(strata_engine::model::Checkpoint),
-    Qwen2(strata_engine::model::Checkpoint),
-    Mixtral(strata_engine::model::Checkpoint),
-    GptOss(strata_engine::model::Checkpoint),
-    Deepseek2(strata_engine::model::Checkpoint),
-    Deepseek4(strata_engine::model::Checkpoint),
-    Deepseek41(strata_engine::model::Checkpoint),
 }
 
 impl AnyState {
     fn checkpoint(&self) -> AnyCheckpoint {
         match self {
-            Self::Qwen35(s) => AnyCheckpoint::Qwen35(s.checkpoint()),
+            Self::Seq(s) => AnyCheckpoint::Seq(s.checkpoint()),
             Self::Qwen4(s) => AnyCheckpoint::Qwen4(s.checkpoint()),
-            Self::Qwen3(s) => AnyCheckpoint::Qwen3(s.checkpoint()),
-            Self::Qwen2(s) => AnyCheckpoint::Qwen2(s.checkpoint()),
-            Self::Mixtral(s) => AnyCheckpoint::Mixtral(s.checkpoint()),
-            Self::GptOss(s) => AnyCheckpoint::GptOss(s.checkpoint()),
-            Self::Deepseek2(s) => AnyCheckpoint::Deepseek2(s.checkpoint()),
-            Self::Deepseek4(s) => AnyCheckpoint::Deepseek4(s.checkpoint()),
-            Self::Deepseek41(s) => AnyCheckpoint::Deepseek41(s.checkpoint()),
         }
     }
 
     fn restore(&mut self, ck: &AnyCheckpoint) {
         match (self, ck) {
-            (Self::Qwen35(s), AnyCheckpoint::Qwen35(c)) => s.restore(c),
+            (Self::Seq(s), AnyCheckpoint::Seq(c)) => s.restore(c),
             (Self::Qwen4(s), AnyCheckpoint::Qwen4(c)) => s.restore(c),
-            (Self::Qwen3(s), AnyCheckpoint::Qwen3(c)) => s.restore(c),
-            (Self::Qwen2(s), AnyCheckpoint::Qwen2(c)) => s.restore(c),
-            (Self::Mixtral(s), AnyCheckpoint::Mixtral(c)) => s.restore(c),
-            (Self::GptOss(s), AnyCheckpoint::GptOss(c)) => s.restore(c),
-            (Self::Deepseek2(s), AnyCheckpoint::Deepseek2(c)) => s.restore(c),
-            (Self::Deepseek4(s), AnyCheckpoint::Deepseek4(c)) => s.restore(c),
-            (Self::Deepseek41(s), AnyCheckpoint::Deepseek41(c)) => s.restore(c),
             _ => unreachable!("a checkpoint belongs to the state it was taken from"),
         }
     }
 
     fn bytes(&self) -> usize {
         match self {
-            Self::Qwen35(s) => s.bytes(),
+            Self::Seq(s) => s.bytes(),
             Self::Qwen4(s) => s.bytes(),
-            Self::Qwen3(s) => s.bytes(),
-            Self::Qwen2(s) => s.bytes(),
-            Self::Mixtral(s) => s.bytes(),
-            Self::GptOss(s) => s.bytes(),
-            Self::Deepseek2(s) => s.bytes(),
-            Self::Deepseek4(s) => s.bytes(),
-            Self::Deepseek41(s) => s.bytes(),
         }
     }
 
@@ -239,14 +196,7 @@ impl AnyState {
     /// `SeqState4::kv_bytes` (the same rule as the other families).
     fn kv_bytes(&self) -> Option<usize> {
         match self {
-            Self::Qwen35(s)
-            | Self::Qwen3(s)
-            | Self::Qwen2(s)
-            | Self::Mixtral(s)
-            | Self::GptOss(s)
-            | Self::Deepseek2(s)
-            | Self::Deepseek4(s)
-            | Self::Deepseek41(s) => Some(s.kv_bytes()),
+            Self::Seq(s) => Some(s.kv_bytes()),
             Self::Qwen4(s) => Some(s.kv_bytes()),
         }
     }
@@ -256,35 +206,21 @@ impl AnyModel {
     /// The rope scaling the file carries (spec S20), before the flags/config override.
     fn rope_scaling(&self) -> RopeScaling {
         match self {
-            Self::Qwen35(m) => m.rope_scaling(),
+            Self::Seq(m) => m.rope_scaling(),
             Self::Qwen4(m) => m.rope_scaling(),
-            Self::Qwen3(m) => m.rope_scaling(),
-            Self::Qwen2(m) => m.rope_scaling(),
-            Self::Mixtral(m) => m.rope_scaling(),
-            Self::GptOss(m) => m.rope_scaling(),
-            Self::Deepseek2(m) => m.rope_scaling(),
-            Self::Deepseek4(m) => m.rope_scaling(),
-            Self::Deepseek41(m) => m.rope_scaling(),
         }
     }
 
     /// Installs the run's resolved rope scaling (spec S20), before any token is fed.
     fn set_rope_scaling(&mut self, scaling: RopeScaling) -> Result<(), ModelError> {
         match self {
-            Self::Qwen35(m) => m.set_rope_scaling(scaling),
+            Self::Seq(m) => m.set_rope_scaling(scaling),
             Self::Qwen4(m) => m.set_rope_scaling(scaling),
-            Self::Qwen3(m) => m.set_rope_scaling(scaling),
-            Self::Qwen2(m) => m.set_rope_scaling(scaling),
-            Self::Mixtral(m) => m.set_rope_scaling(scaling),
-            Self::GptOss(m) => m.set_rope_scaling(scaling),
-            Self::Deepseek2(m) => m.set_rope_scaling(scaling),
-            Self::Deepseek4(m) => m.set_rope_scaling(scaling),
-            Self::Deepseek41(m) => m.set_rope_scaling(scaling),
         }
     }
 
     /// Feeds `tokens` like [`Self::feed`] (`all_rows` false) or [`Self::feed_all`] (true), and returns the residual rows
-    /// too when the model has them (S06-R015). `qwen35moe` has none (no MTP for that family).
+    /// too when the model has them (S06-R015). The [`SeqLm`] families have none (no MTP for them).
     fn feed_traced(
         &self,
         st: &mut AnyState,
@@ -292,7 +228,7 @@ impl AnyModel {
         all_rows: bool,
     ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
         match (self, st) {
-            (Self::Qwen35(m), AnyState::Qwen35(s)) => {
+            (Self::Seq(m), AnyState::Seq(s)) => {
                 let logits = if all_rows {
                     m.forward_batch_all(s, tokens)?
                 } else {
@@ -308,92 +244,22 @@ impl AnyModel {
                 };
                 Ok((logits, Some(res)))
             }
-            (Self::Qwen3(m), AnyState::Qwen3(s)) => {
-                let logits = if all_rows {
-                    m.forward_batch_all(s, tokens)?
-                } else {
-                    m.forward_batch(s, tokens)?
-                };
-                Ok((logits, None))
-            }
-            (Self::Qwen2(m), AnyState::Qwen2(s)) => {
-                let logits = if all_rows {
-                    m.forward_batch_all(s, tokens)?
-                } else {
-                    m.forward_batch(s, tokens)?
-                };
-                Ok((logits, None))
-            }
-            (Self::Mixtral(m), AnyState::Mixtral(s)) => {
-                let logits = if all_rows {
-                    m.forward_batch_all(s, tokens)?
-                } else {
-                    m.forward_batch(s, tokens)?
-                };
-                Ok((logits, None))
-            }
-            (Self::GptOss(m), AnyState::GptOss(s)) => {
-                let logits = if all_rows {
-                    m.forward_batch_all(s, tokens)?
-                } else {
-                    m.forward_batch(s, tokens)?
-                };
-                Ok((logits, None))
-            }
-            (Self::Deepseek2(m), AnyState::Deepseek2(s)) => {
-                let logits = if all_rows {
-                    m.forward_batch_all(s, tokens)?
-                } else {
-                    m.forward_batch(s, tokens)?
-                };
-                Ok((logits, None))
-            }
-            (Self::Deepseek4(m), AnyState::Deepseek4(s)) => {
-                let logits = if all_rows {
-                    m.forward_batch_all(s, tokens)?
-                } else {
-                    m.forward_batch(s, tokens)?
-                };
-                Ok((logits, None))
-            }
-            (Self::Deepseek41(m), AnyState::Deepseek41(s)) => {
-                let logits = if all_rows {
-                    m.forward_batch_all(s, tokens)?
-                } else {
-                    m.forward_batch(s, tokens)?
-                };
-                Ok((logits, None))
-            }
             _ => unreachable!("state kind matches the model kind"),
         }
     }
 
     fn new_state(&self, kv: KvFormat) -> AnyState {
         match self {
-            Self::Qwen35(m) => AnyState::Qwen35(m.new_state_with(kv)),
+            Self::Seq(m) => AnyState::Seq(m.new_state_with(kv)),
             Self::Qwen4(m) => AnyState::Qwen4(m.new_state_with(kv)),
-            Self::Qwen3(m) => AnyState::Qwen3(m.new_state_with(kv)),
-            Self::Qwen2(m) => AnyState::Qwen2(m.new_state_with(kv)),
-            Self::Mixtral(m) => AnyState::Mixtral(m.new_state_with(kv)),
-            Self::GptOss(m) => AnyState::GptOss(m.new_state_with(kv)),
-            Self::Deepseek2(m) => AnyState::Deepseek2(m.new_state_with(kv)),
-            Self::Deepseek4(m) => AnyState::Deepseek4(m.new_state_with(kv)),
-            Self::Deepseek41(m) => AnyState::Deepseek41(m.new_state_with(kv)),
         }
     }
 
     /// Feeds `tokens` (a chunk) and returns the logits after the last one.
     fn feed(&self, st: &mut AnyState, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         match (self, st) {
-            (Self::Qwen35(m), AnyState::Qwen35(s)) => m.forward_batch(s, tokens),
+            (Self::Seq(m), AnyState::Seq(s)) => m.forward_batch(s, tokens),
             (Self::Qwen4(m), AnyState::Qwen4(s)) => m.forward_batch(s, tokens),
-            (Self::Qwen3(m), AnyState::Qwen3(s)) => m.forward_batch(s, tokens),
-            (Self::Qwen2(m), AnyState::Qwen2(s)) => m.forward_batch(s, tokens),
-            (Self::Mixtral(m), AnyState::Mixtral(s)) => m.forward_batch(s, tokens),
-            (Self::GptOss(m), AnyState::GptOss(s)) => m.forward_batch(s, tokens),
-            (Self::Deepseek2(m), AnyState::Deepseek2(s)) => m.forward_batch(s, tokens),
-            (Self::Deepseek4(m), AnyState::Deepseek4(s)) => m.forward_batch(s, tokens),
-            (Self::Deepseek41(m), AnyState::Deepseek41(s)) => m.forward_batch(s, tokens),
             _ => unreachable!("state kind matches the model kind"),
         }
     }
@@ -401,15 +267,8 @@ impl AnyModel {
     /// As [`Self::feed`], with the logits after every token of the chunk.
     fn feed_all(&self, st: &mut AnyState, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         match (self, st) {
-            (Self::Qwen35(m), AnyState::Qwen35(s)) => m.forward_batch_all(s, tokens),
+            (Self::Seq(m), AnyState::Seq(s)) => m.forward_batch_all(s, tokens),
             (Self::Qwen4(m), AnyState::Qwen4(s)) => m.forward_batch_all(s, tokens),
-            (Self::Qwen3(m), AnyState::Qwen3(s)) => m.forward_batch_all(s, tokens),
-            (Self::Qwen2(m), AnyState::Qwen2(s)) => m.forward_batch_all(s, tokens),
-            (Self::Mixtral(m), AnyState::Mixtral(s)) => m.forward_batch_all(s, tokens),
-            (Self::GptOss(m), AnyState::GptOss(s)) => m.forward_batch_all(s, tokens),
-            (Self::Deepseek2(m), AnyState::Deepseek2(s)) => m.forward_batch_all(s, tokens),
-            (Self::Deepseek4(m), AnyState::Deepseek4(s)) => m.forward_batch_all(s, tokens),
-            (Self::Deepseek41(m), AnyState::Deepseek41(s)) => m.forward_batch_all(s, tokens),
             _ => unreachable!("state kind matches the model kind"),
         }
     }
@@ -447,17 +306,17 @@ impl Loaded {
         let static_set: &'static GgufSet = unsafe { &*std::ptr::from_ref::<GgufSet>(&*set) };
         // exhaustive on the registry: a new family is a compile error here until it is wired in
         let mut model = match Arch::from_gguf(static_set)? {
-            Arch::Qwen35Moe => AnyModel::Qwen35(Box::new(Qwen35Moe::load(static_set)?)),
+            Arch::Qwen35Moe => AnyModel::Seq(Box::new(Qwen35Moe::load(static_set)?)),
             Arch::Qwen4Exp => AnyModel::Qwen4(Box::new(Qwen4Exp::load(static_set)?)),
-            Arch::Qwen3Moe => AnyModel::Qwen3(Box::new(Qwen3Moe::load(static_set)?)),
-            Arch::Qwen2Moe => AnyModel::Qwen2(Box::new(Qwen2Moe::load(static_set)?)),
-            Arch::Mixtral => AnyModel::Mixtral(Box::new(Mixtral::load(static_set)?)),
-            Arch::GptOss => AnyModel::GptOss(Box::new(GptOss::load(static_set)?)),
+            Arch::Qwen3Moe => AnyModel::Seq(Box::new(Qwen3Moe::load(static_set)?)),
+            Arch::Qwen2Moe => AnyModel::Seq(Box::new(Qwen2Moe::load(static_set)?)),
+            Arch::Mixtral => AnyModel::Seq(Box::new(Mixtral::load(static_set)?)),
+            Arch::GptOss => AnyModel::Seq(Box::new(GptOss::load(static_set)?)),
             Arch::Deepseek2 | Arch::Deepseek32 => {
-                AnyModel::Deepseek2(Box::new(Deepseek2::load(static_set)?))
+                AnyModel::Seq(Box::new(Deepseek2::load(static_set)?))
             }
-            Arch::Deepseek4 => AnyModel::Deepseek4(Box::new(Deepseek4::load(static_set)?)),
-            Arch::Deepseek41 => AnyModel::Deepseek41(Box::new(Deepseek41::load(static_set)?)),
+            Arch::Deepseek4 => AnyModel::Seq(Box::new(Deepseek4::load(static_set)?)),
+            Arch::Deepseek41 => AnyModel::Seq(Box::new(Deepseek41::load(static_set)?)),
         };
         // the rope config resolves here, before any token exists: flags/config over the model file's keys over the
         // defaults (spec S20). The KV cache stores keys after rotation, so this can only happen before the first feed.
@@ -473,14 +332,7 @@ impl Loaded {
                 AnyModel::Qwen4(m) => {
                     MtpDrafter::load(&mtp_set, m)?;
                 }
-                AnyModel::Qwen35(_)
-                | AnyModel::Qwen3(_)
-                | AnyModel::Qwen2(_)
-                | AnyModel::Mixtral(_)
-                | AnyModel::GptOss(_)
-                | AnyModel::Deepseek2(_)
-                | AnyModel::Deepseek4(_)
-                | AnyModel::Deepseek41(_) => {
+                AnyModel::Seq(_) => {
                     return Err(LoadError::Other(
                         "--mtp needs a qwen4exp model; this model is not qwen4exp".into(),
                     ));
@@ -874,16 +726,12 @@ impl Engine for CpuEngine {
             .latest();
         let (ids, state, logits) =
             latest.ok_or_else(|| SlotFail::Refused("there is no session to save yet".into()))?;
-        let bytes = match &state {
-            AnyState::Qwen35(s) => Slot::encode_qwen35(&w.model_id, &ids, s, &logits),
-            AnyState::Qwen4(s) => Slot::encode_qwen4(&w.model_id, &ids, s, &logits),
-            AnyState::Qwen3(s) => Slot::encode_qwen3(&w.model_id, &ids, s, &logits),
-            AnyState::Qwen2(s) => Slot::encode_qwen2(&w.model_id, &ids, s, &logits),
-            AnyState::Mixtral(s) => Slot::encode_mixtral(&w.model_id, &ids, s, &logits),
-            AnyState::GptOss(s) => Slot::encode_gptoss(&w.model_id, &ids, s, &logits),
-            AnyState::Deepseek2(s) => Slot::encode_deepseek2(&w.model_id, &ids, s, &logits),
-            AnyState::Deepseek4(s) => Slot::encode_deepseek4(&w.model_id, &ids, s, &logits),
-            AnyState::Deepseek41(s) => Slot::encode_deepseek41(&w.model_id, &ids, s, &logits),
+        let bytes = match (&w.model, &state) {
+            (AnyModel::Seq(m), AnyState::Seq(s)) => m.slot_encode(&w.model_id, &ids, s, &logits),
+            (AnyModel::Qwen4(_), AnyState::Qwen4(s)) => {
+                Slot::encode_qwen4(&w.model_id, &ids, s, &logits)
+            }
+            _ => unreachable!("state kind matches the model kind"),
         };
         crate::slots::write_atomic(path, &bytes)
             .map_err(|e| SlotFail::Failed(format!("{}: {e}", path.display())))?;
@@ -902,15 +750,8 @@ impl Engine for CpuEngine {
             Slot::decode(&bytes, &w.model_id).map_err(|e| SlotFail::Refused(e.to_string()))?;
         let (ids, logits) = (slot.ids.clone(), slot.logits.clone());
         let state = match &w.model {
-            AnyModel::Qwen35(m) => slot.into_qwen35(m).map(AnyState::Qwen35),
+            AnyModel::Seq(m) => m.slot_decode(slot).map(AnyState::Seq),
             AnyModel::Qwen4(m) => slot.into_qwen4(m).map(AnyState::Qwen4),
-            AnyModel::Qwen3(m) => slot.into_qwen3(m).map(AnyState::Qwen3),
-            AnyModel::Qwen2(m) => slot.into_qwen2(m).map(AnyState::Qwen2),
-            AnyModel::Mixtral(m) => slot.into_mixtral(m).map(AnyState::Mixtral),
-            AnyModel::GptOss(m) => slot.into_gptoss(m).map(AnyState::GptOss),
-            AnyModel::Deepseek2(m) => slot.into_deepseek2(m).map(AnyState::Deepseek2),
-            AnyModel::Deepseek4(m) => slot.into_deepseek4(m).map(AnyState::Deepseek4),
-            AnyModel::Deepseek41(m) => slot.into_deepseek41(m).map(AnyState::Deepseek41),
         }
         .map_err(|e| SlotFail::Refused(e.to_string()))?;
         let size = state.bytes();
@@ -1008,17 +849,7 @@ impl Engine for CpuEngine {
                     .map_err(|e| EngineError::Failed(e.to_string()))?;
                 Some(d)
             }
-            (
-                Some(_),
-                AnyModel::Qwen35(_)
-                | AnyModel::Qwen3(_)
-                | AnyModel::Qwen2(_)
-                | AnyModel::Mixtral(_)
-                | AnyModel::GptOss(_)
-                | AnyModel::Deepseek2(_)
-                | AnyModel::Deepseek4(_)
-                | AnyModel::Deepseek41(_),
-            ) => {
+            (Some(_), AnyModel::Seq(_)) => {
                 return Err(EngineError::Failed("--mtp needs a qwen4exp model".into()));
             }
             (None, _) => None,
