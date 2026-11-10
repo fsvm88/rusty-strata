@@ -6,12 +6,18 @@
 //! engine. Its own RMS norm, matrix products, RoPE, grouped causal attention with its own K/V history, router, experts,
 //! optional shared expert and output head. The test functions, their spec ids, their attributes and the fixture builders
 //! stay in the arch files.
+//!
+//! The oracle files share [`Fixture`], [`oracle_logits`] and [`oracle_meta`] from here; the engine-side checks the
+//! arch test files share are in `moe_engine`.
 
 use std::ops::Range;
 use std::path::PathBuf;
 
+use strata_engine::attention::KvFormat;
 pub use strata_engine::model::{ModelError, SeqState};
-use strata_gguf::{GgmlType, GgufSet, dequantize_row};
+use strata_gguf::{GgmlType, GgufSet, Value, dequantize_row};
+
+use super::N_VOCAB;
 
 /// Tolerance of the f64 comparison, relative to `1 + |reference|`.
 pub const TOL: f64 = 1e-4;
@@ -87,6 +93,10 @@ pub trait Engine {
     fn new_state(&self) -> SeqState;
     /// A fresh sequence state with F32 K/V.
     fn new_state_f32(&self) -> SeqState;
+    /// A fresh sequence state with the given K/V format.
+    fn new_state_with(&self, kv: KvFormat) -> SeqState;
+    /// A whole chunk as one batch, returning the logits of its last position.
+    fn forward_batch(&self, st: &mut SeqState, tokens: &[u32]) -> Result<Vec<f32>, ModelError>;
     /// One token through the model, returning its logits.
     fn forward(&self, st: &mut SeqState, token: u32) -> Result<Vec<f32>, ModelError>;
     /// A whole prompt as one batch, returning every position's logits.
@@ -119,6 +129,19 @@ macro_rules! impl_engine {
             }
             fn new_state_f32(&self) -> $crate::common::moe_trio::SeqState {
                 self.new_state_with(strata_engine::attention::KvFormat::F32)
+            }
+            fn new_state_with(
+                &self,
+                kv: strata_engine::attention::KvFormat,
+            ) -> $crate::common::moe_trio::SeqState {
+                self.new_state_with(kv)
+            }
+            fn forward_batch(
+                &self,
+                st: &mut $crate::common::moe_trio::SeqState,
+                tokens: &[u32],
+            ) -> Result<Vec<f32>, $crate::common::moe_trio::ModelError> {
+                self.forward_batch(st, tokens)
             }
             fn forward(
                 &self,
@@ -589,7 +612,8 @@ fn env_path(var: &str, test: &str) -> Option<PathBuf> {
     }
 }
 
-fn argmax(v: &[f32]) -> usize {
+/// The index of the largest value (the top-1 token of a row of logits).
+pub fn argmax(v: &[f32]) -> usize {
     v.iter()
         .enumerate()
         .max_by(|a, b| a.1.total_cmp(b.1))
@@ -726,4 +750,102 @@ pub fn real_oracle<A: Arch>(test: &str, model_var: &str) {
         "top-1 disagreement at {:?}",
         mismatched
     );
+}
+
+/// The tokenizer keys of the oracle inputs: llama.cpp refuses a GGUF without `tokenizer.ggml.*`, and the engine ignores
+/// them. They are part of the hashed bytes of the oracle fixtures.
+pub fn oracle_meta() -> Vec<(String, Value)> {
+    let tokens: Vec<Value> = (0..N_VOCAB).map(|i| Value::Str(format!("t{i}"))).collect();
+    vec![
+        ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
+        ("tokenizer.ggml.pre".into(), Value::Str("default".into())),
+        ("tokenizer.ggml.tokens".into(), Value::Array(tokens)),
+        (
+            "tokenizer.ggml.merges".into(),
+            Value::Array(vec![Value::Str("t1 t2".into())]),
+        ),
+    ]
+}
+
+/// A parsed llama.cpp oracle fixture: `# key: value` header lines, then one line of logits per token (space separated).
+pub struct Fixture {
+    /// The header's (key, value) pairs, in file order.
+    pub header: Vec<(String, String)>,
+    /// One row of logits per token.
+    pub rows: Vec<Vec<f32>>,
+}
+
+impl Fixture {
+    /// Parses the fixture text.
+    pub fn parse(text: &str) -> Self {
+        let mut header = Vec::new();
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            if let Some(h) = line.strip_prefix('#') {
+                if let Some((k, v)) = h.split_once(':') {
+                    header.push((k.trim().to_owned(), v.trim().to_owned()));
+                }
+            } else if !line.trim().is_empty() {
+                rows.push(
+                    line.split_whitespace()
+                        .map(|x| x.parse::<f32>().expect("fixture logit"))
+                        .collect(),
+                );
+            }
+        }
+        Self { header, rows }
+    }
+
+    /// The header value of `key`.
+    pub fn get(&self, key: &str) -> &str {
+        &self
+            .header
+            .iter()
+            .find(|(k, _)| k == key)
+            .unwrap_or_else(|| panic!("fixture header lacks `{key}`"))
+            .1
+    }
+
+    /// The token ids the fixture was computed on.
+    pub fn tokens(&self) -> Vec<u32> {
+        self.get("tokens")
+            .split_whitespace()
+            .map(|t| t.parse().expect("fixture token"))
+            .collect()
+    }
+}
+
+/// The engine on the fixture's tokens, fed one at a time over `bytes` (the GGUF the fixture was computed on): each row
+/// against llama.cpp's, every logit within `tol` (absolute) and the same top-1. Returns the worst absolute logit
+/// difference and the mismatches in order (empty when the engine agrees).
+pub fn oracle_logits<A: Arch>(fx: &Fixture, bytes: &[u8], tol: f32) -> (f32, Vec<String>) {
+    let tokens = fx.tokens();
+    assert_eq!(fx.rows.len(), tokens.len(), "one oracle row per token");
+    with_file(A::LABEL, "oracle", bytes, |set| {
+        let m = A::load(set).unwrap();
+        let mut st = m.new_state_f32();
+        let mut worst = 0f32;
+        let mut failures = Vec::new();
+        for (pos, (&t, want)) in tokens.iter().zip(&fx.rows).enumerate() {
+            let got = m.forward(&mut st, t).unwrap();
+            assert_eq!(got.len(), want.len(), "position {pos}: vocabulary size");
+            for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                let err = (g - w).abs();
+                worst = worst.max(err);
+                if err > tol {
+                    failures.push(format!(
+                        "position {pos}, logit {i}: engine {g}, llama.cpp {w}"
+                    ));
+                }
+            }
+            if argmax(&got) != argmax(want) {
+                failures.push(format!(
+                    "position {pos}: top-1 engine {} vs llama.cpp {}",
+                    argmax(&got),
+                    argmax(want)
+                ));
+            }
+        }
+        (worst, failures)
+    })
 }

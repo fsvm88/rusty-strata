@@ -3,59 +3,34 @@
 #![allow(missing_docs)]
 mod common;
 
+use common::moe_engine::{self, PROMPT, meta, with_bytes};
+use common::moe_trio::{self, impl_engine};
 use common::{N_VOCAB, Qwen3Opts};
-use strata_engine::attention::KvFormat;
-use strata_engine::model::{ModelError, SeqState};
+use strata_engine::model::ModelError;
 use strata_engine::qwen3moe::{Qwen3Moe, Qwen3MoeHparams};
 use strata_gguf::{GgufSet, Value};
 
-const PROMPT: [u32; 11] = [5, 17, 3, 90, 41, 41, 8, 63, 2, 30, 7];
+/// The arch adapter: the model type and its load, for the shared checks of `common::moe_engine`.
+struct Qwen3MoeArch;
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
+impl moe_trio::Arch for Qwen3MoeArch {
+    type Model<'a> = Qwen3Moe<'a>;
+    const LABEL: &'static str = "qwen3moe";
+    fn load<'a>(set: &'a GgufSet) -> Result<Qwen3Moe<'a>, ModelError> {
+        Qwen3Moe::load(set)
+    }
 }
 
-/// Writes `bytes` to a temp file, opens it and runs `f` on it; the file is removed afterwards.
-fn with_bytes<R>(tag: &str, bytes: &[u8], f: impl FnOnce(&GgufSet) -> R) -> R {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path =
-        std::env::temp_dir().join(format!("strata-q3-{tag}-{}-{n}.gguf", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    let set = GgufSet::open(&path).unwrap();
-    let r = f(&set);
-    drop(set);
-    std::fs::remove_file(&path).unwrap();
-    r
-}
+impl_engine!(Qwen3Moe);
 
 /// The error text of loading `opts`, panicking if the load succeeds.
 fn load_error(opts: &Qwen3Opts) -> String {
-    let bytes = common::tiny_qwen3moe_opts(5, opts);
-    with_bytes("err", &bytes, |set| match Qwen3Moe::load(set) {
-        Ok(_) => panic!("the load must fail"),
-        Err(e) => e.to_string(),
-    })
-}
-
-fn meta(k: &str, v: Value) -> Qwen3Opts {
-    Qwen3Opts {
-        meta: vec![(k.to_owned(), v)],
-        ..Qwen3Opts::default()
-    }
+    moe_engine::load_error::<Qwen3MoeArch>(&common::tiny_qwen3moe_opts(5, opts))
 }
 
 /// Runs `f` on the model loaded from `bytes`.
 fn with_model<R>(bytes: &[u8], f: impl FnOnce(&Qwen3Moe) -> R) -> R {
-    with_bytes("m", bytes, |set| {
-        let m = Qwen3Moe::load(set).unwrap();
-        f(&m)
-    })
-}
-
-/// Logits after each token, fed one at a time.
-fn token_by_token(m: &Qwen3Moe, st: &mut SeqState, toks: &[u32]) -> Vec<Vec<f32>> {
-    toks.iter().map(|&t| m.forward(st, t).unwrap()).collect()
+    moe_engine::with_model::<Qwen3MoeArch, R>(bytes, f)
 }
 
 // covers S17b-R001
@@ -129,7 +104,7 @@ fn missing_keys_and_invalid_values_are_named_errors() {
     // the wrong architecture is refused by name
     // the found name is qwen35moe, so the supported list is what this checks: it must name every family
     let other = common::tiny_model_bytes(3, false);
-    with_bytes("arch", &other, |set| {
+    with_bytes(&other, |set| {
         let e = Qwen3Moe::load(set).err().unwrap().to_string();
         let names: Vec<&str> = strata_engine::arch::Arch::ALL
             .iter()
@@ -216,7 +191,7 @@ fn tensor_missing_and_shape_errors_name_the_tensor() {
             ..Qwen3Opts::default()
         },
     );
-    with_bytes("shape", &bytes, |set| {
+    with_bytes(&bytes, |set| {
         assert!(matches!(
             Qwen3Moe::load(set).err(),
             Some(ModelError::Shape { .. })
@@ -245,169 +220,41 @@ fn tied_embeddings_load_and_run_without_an_output_tensor() {
 // covers S17b-R005
 #[test]
 fn any_partition_into_chunks_is_bit_identical_to_token_by_token() {
-    let bytes = common::tiny_qwen3moe_bytes(21);
-    with_model(&bytes, |m| {
-        let mut st = m.new_state();
-        let rows = token_by_token(m, &mut st, &PROMPT);
-        for parts in [
-            vec![1usize; PROMPT.len()],
-            vec![2, 5, 4],
-            vec![11],
-            vec![3, 8],
-            vec![4, 4, 3],
-        ] {
-            assert_eq!(parts.iter().sum::<usize>(), PROMPT.len());
-            // whole-sequence rows in one chunk
-            let mut st = m.new_state();
-            let all = m.forward_batch_all(&mut st, &PROMPT).unwrap();
-            let want: Vec<u32> = rows.iter().flat_map(|r| bits(r)).collect();
-            assert_eq!(bits(&all), want, "forward_batch_all over the whole prompt");
-
-            // chunks: the last row of each chunk is the logits after that chunk's last token
-            let mut st = m.new_state();
-            let mut at = 0;
-            let mut got = Vec::new();
-            for n in &parts {
-                let chunk = &PROMPT[at..at + n];
-                // the rows are taken from a copy made before this chunk advances the state
-                let all = m.forward_batch_all(&mut st.clone(), chunk).unwrap();
-                let last = m.forward_batch(&mut st, chunk).unwrap();
-                got.push(bits(&last));
-                assert_eq!(
-                    bits(&all[(n - 1) * N_VOCAB..]),
-                    bits(&rows[at + n - 1]),
-                    "forward_batch_all last row, chunks {parts:?}"
-                );
-                at += n;
-            }
-            assert_eq!(st.pos as usize, PROMPT.len());
-            assert_eq!(got.last().unwrap(), &bits(&rows[PROMPT.len() - 1]));
-            assert_eq!(
-                got,
-                parts
-                    .iter()
-                    .scan(0usize, |acc, n| {
-                        *acc += n;
-                        Some(bits(&rows[*acc - 1]))
-                    })
-                    .collect::<Vec<_>>(),
-                "every chunk's last logits, chunks {parts:?}"
-            );
-        }
-    });
+    moe_engine::any_chunking_is_bit_identical::<Qwen3MoeArch>(&common::tiny_qwen3moe_bytes(21));
 }
 
 // covers S17b-R006
 #[test]
 fn checkpoint_restore_replays_bit_identically_and_a_rejected_token_changes_nothing() {
-    let bytes = common::tiny_qwen3moe_bytes(33);
-    with_model(&bytes, |m| {
-        let mut st = m.new_state();
-        token_by_token(m, &mut st, &PROMPT[..5]);
-        let ck = st.checkpoint();
-        let first = token_by_token(m, &mut st, &PROMPT[5..]);
-        st.restore(&ck);
-        assert_eq!(st.pos, 5);
-        let again = token_by_token(m, &mut st, &PROMPT[5..]);
-        assert_eq!(
-            first.iter().map(|r| bits(r)).collect::<Vec<_>>(),
-            again.iter().map(|r| bits(r)).collect::<Vec<_>>()
-        );
-        // a bad token is refused before anything is consumed
-        let before = st.pos;
-        assert!(matches!(
-            m.forward(&mut st, N_VOCAB as u32),
-            Err(ModelError::BadToken(_))
-        ));
-        assert!(matches!(
-            m.forward_batch(&mut st, &[1, N_VOCAB as u32]),
-            Err(ModelError::BadToken(_))
-        ));
-        assert!(matches!(
-            m.forward_batch(&mut st, &[]),
-            Err(ModelError::EmptyBatch)
-        ));
-        assert_eq!(st.pos, before);
-    });
+    moe_engine::checkpoint_restore_is_bit_identical::<Qwen3MoeArch>(&common::tiny_qwen3moe_bytes(
+        33,
+    ));
 }
 
 // covers S17b-R007
 #[test]
 fn every_kv_format_runs_finite_deterministic_and_chunk_invariant() {
-    let bytes = common::tiny_qwen3moe_bytes(44);
-    with_model(&bytes, |m| {
-        for kv in [
-            KvFormat::F32,
-            KvFormat::F16,
-            KvFormat::Int8,
-            KvFormat::Q4,
-            KvFormat::K8V4,
-        ] {
-            let run = || {
-                let mut st = m.new_state_with(kv);
-                token_by_token(m, &mut st, &PROMPT)
-            };
-            let (a, b) = (run(), run());
-            let last = a.last().unwrap();
-            assert!(last.iter().all(|x| x.is_finite()), "{kv:?} finite");
-            assert_eq!(
-                a.iter().map(|r| bits(r)).collect::<Vec<_>>(),
-                b.iter().map(|r| bits(r)).collect::<Vec<_>>(),
-                "{kv:?} deterministic"
-            );
-            let mut st = m.new_state_with(kv);
-            let chunked = m.forward_batch(&mut st, &PROMPT).unwrap();
-            assert_eq!(bits(&chunked), bits(last), "{kv:?} chunk invariant");
-        }
-    });
+    moe_engine::every_kv_format_is_finite_deterministic_and_chunk_invariant::<Qwen3MoeArch>(
+        &common::tiny_qwen3moe_bytes(44),
+    );
 }
 
 // covers S17b-R008
 #[test]
 fn quantised_weights_load_and_stay_chunk_invariant() {
-    let bytes = common::tiny_qwen3moe_opts(
-        55,
-        &Qwen3Opts {
-            quantised: true,
-            ..Qwen3Opts::default()
-        },
+    moe_engine::quantised_weights_stay_chunk_invariant::<Qwen3MoeArch>(
+        &common::tiny_qwen3moe_opts(
+            55,
+            &Qwen3Opts {
+                quantised: true,
+                ..Qwen3Opts::default()
+            },
+        ),
     );
-    with_model(&bytes, |m| {
-        let mut st = m.new_state();
-        let rows = token_by_token(m, &mut st, &PROMPT);
-        assert!(rows.iter().all(|r| r.iter().all(|x| x.is_finite())));
-        let mut st = m.new_state();
-        let all = m.forward_batch_all(&mut st, &PROMPT).unwrap();
-        let want: Vec<u32> = rows.iter().flat_map(|r| bits(r)).collect();
-        assert_eq!(bits(&all), want);
-    });
 }
 
 // covers S23-R010
 #[test]
 fn a_batch_pass_notes_its_embed_layers_and_head_time_and_a_refused_pass_notes_none() {
-    let bytes = common::tiny_qwen3moe_bytes(5);
-    with_model(&bytes, |m| {
-        let _ = strata_engine::phases::take();
-        let mut st = m.new_state();
-        assert!(m.forward_batch(&mut st, &[N_VOCAB as u32]).is_err());
-        assert_eq!(
-            strata_engine::phases::take(),
-            [0.0; 3],
-            "a refused pass notes nothing"
-        );
-        m.forward_batch(&mut st, &PROMPT).unwrap();
-        let [embed, layers, head] = strata_engine::phases::take();
-        assert!(
-            embed > 0.0 && layers > 0.0 && head > 0.0,
-            "{embed} {layers} {head}"
-        );
-        assert_eq!(strata_engine::phases::take(), [0.0; 3], "take clears");
-        // the hooks change no number: the same pass on a fresh state gives the same logits
-        let mut a = m.new_state();
-        let x = m.forward_batch(&mut a, &PROMPT).unwrap();
-        let mut b = m.new_state();
-        let y = m.forward_batch(&mut b, &PROMPT).unwrap();
-        assert_eq!(bits(&x), bits(&y));
-    });
+    moe_engine::batch_pass_notes_its_phases::<Qwen3MoeArch>(&common::tiny_qwen3moe_bytes(5));
 }
