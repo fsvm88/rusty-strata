@@ -1,0 +1,434 @@
+//! `gpt-oss` on the HIP device (spec S24, ADR 0025).
+//!
+//! The layers in `0..split` run their matrix products on the device: the attention projections and `wo`, the router and the routed
+//! experts' gate, up and down matrices (MXFP4, through the exact kernels of [`Mat`]); with every layer on the device the output head
+//! too. The stateful core of the attention (rotation, the cache, the sinks and the window), the routing, the experts' biases and
+//! `swiglu_oai` (an `expf`, which must give the host libm's bits) and the weighted sum stay on the host and are the CPU engine's own code
+//! ([`GptOss::attend_projected`], [`GptOss::route_logits`], [`GptOss::expert_activation`], [`GptOss::moe_combine`]), so those parts
+//! are bit-identical by construction. The latent cache is the host [`SeqState`]; the CPU engine runs the remaining layers.
+
+use strata_engine::gptoss::GptOss;
+use strata_engine::model::SeqState;
+use strata_gguf::GgufSet;
+
+use crate::qwen3moe::{Mat, f32_vec, model_error};
+use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
+
+/// One device layer.
+struct DLayer {
+    attn_norm: Buffer,
+    post_norm: Buffer,
+    q: Mat,
+    k: Mat,
+    v: Mat,
+    o: Mat,
+    /// The output projection's bias (added on the device).
+    bo: Buffer,
+    router: Mat,
+    gate: Mat,
+    up: Mat,
+    down: Mat,
+}
+
+/// The device head (only when every layer is on the device).
+struct DHead {
+    norm: Buffer,
+    output: Mat,
+}
+
+struct Work {
+    x: Buffer,
+    cur: Buffer,
+    q: Buffer,
+    k: Buffer,
+    v: Buffer,
+    att: Buffer,
+    mixed: Buffer,
+    ffn: Buffer,
+    logits_r: Buffer,
+    /// Per selected-expert slot: the gate and up products, the activation, the down product.
+    g: Vec<Buffer>,
+    u: Vec<Buffer>,
+    act: Vec<Buffer>,
+    d: Vec<Buffer>,
+    out: Buffer,
+    q8d: Buffer,
+    q8s: Buffer,
+}
+
+/// A `gpt-oss` model with its leading layers on the device.
+pub struct HipGptOss<'a> {
+    hip: Hip,
+    cpu: GptOss<'a>,
+    state: SeqState,
+    layers: Vec<DLayer>,
+    head: Option<DHead>,
+    work: Work,
+    pos: usize,
+    context: usize,
+}
+
+/// The number of leading layers whose device weights fit `budget` bytes (a 64 MiB scratch allowance included, the head counted when
+/// the whole stack fits). `n_layer` when everything fits.
+///
+/// # Errors
+/// [`HipError::Unsupported`] when the first layer alone is over the budget.
+pub fn plan_split(set: &GgufSet, budget: u64) -> Result<usize, HipError> {
+    let cpu = GptOss::load(set).map_err(model_error)?;
+    let bytes = |name: &str| -> u64 {
+        set.tensor_info(name).map_or(0, |i| {
+            (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
+        })
+    };
+    let head = bytes("output.weight") + bytes("output_norm.weight");
+    let mut used = 64u64 << 20;
+    for il in 0..cpu.hp.n_layer {
+        let mut layer = 0u64;
+        for s in [
+            "attn_norm.weight",
+            "post_attention_norm.weight",
+            "attn_q.weight",
+            "attn_k.weight",
+            "attn_v.weight",
+            "attn_output.weight",
+            "attn_output.bias",
+            "ffn_gate_inp.weight",
+            "ffn_gate_exps.weight",
+            "ffn_up_exps.weight",
+            "ffn_down_exps.weight",
+        ] {
+            layer += bytes(&format!("blk.{il}.{s}"));
+        }
+        let last = il + 1 == cpu.hp.n_layer;
+        if used + layer + if last { head } else { 0 } > budget {
+            if il == 0 {
+                return Err(HipError::Unsupported(format!(
+                    "one gpt-oss layer needs {layer} bytes and the HIP budget is {budget}"
+                )));
+            }
+            return Ok(il);
+        }
+        used += layer;
+    }
+    Ok(cpu.hp.n_layer)
+}
+
+impl<'a> HipGptOss<'a> {
+    /// Loads the first `split` layers onto the device (the rest and the embedding stay with the CPU engine; the head moves to the
+    /// device when `split` is every layer).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a file the CPU engine refuses, a zero context or a split outside `1..=n_layer`.
+    pub fn load_split(
+        hip: Hip,
+        set: &'a GgufSet,
+        context: usize,
+        split: usize,
+    ) -> Result<Self, HipError> {
+        let mut cpu = GptOss::load(set).map_err(model_error)?;
+        let scaling = hip.resolve_rope(&cpu.rope_scaling())?;
+        cpu.set_rope_scaling(scaling).map_err(model_error)?;
+        let hp = cpu.hp.clone();
+        if context == 0 {
+            return Err(HipError::Invalid("a zero context".into()));
+        }
+        if split == 0 || split > hp.n_layer {
+            return Err(HipError::Invalid(format!(
+                "split {split} outside 1..={}",
+                hp.n_layer
+            )));
+        }
+        let (e, hd, nh, nkv, ne, nff) = (
+            hp.n_embd,
+            hp.head_dim,
+            hp.n_head,
+            hp.n_head_kv,
+            hp.n_expert,
+            hp.n_ff_exp,
+        );
+        let mut layers = Vec::with_capacity(split);
+        for il in 0..split {
+            let t = |s: &str| format!("blk.{il}.{s}");
+            layers.push(DLayer {
+                attn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_norm.weight"), e)?)?,
+                post_norm: f32_buffer_of(
+                    &hip,
+                    &f32_vec(set, &t("post_attention_norm.weight"), e)?,
+                )?,
+                q: Mat::load(&hip, set, &t("attn_q.weight"), e, nh * hd, 1)?,
+                k: Mat::load(&hip, set, &t("attn_k.weight"), e, nkv * hd, 1)?,
+                v: Mat::load(&hip, set, &t("attn_v.weight"), e, nkv * hd, 1)?,
+                o: Mat::load(&hip, set, &t("attn_output.weight"), nh * hd, e, 1)?,
+                bo: f32_buffer_of(&hip, &f32_vec(set, &t("attn_output.bias"), e)?)?,
+                router: Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?,
+                gate: Mat::load_expert(&hip, set, &t("ffn_gate_exps.weight"), e, nff, ne)?,
+                up: Mat::load_expert(&hip, set, &t("ffn_up_exps.weight"), e, nff, ne)?,
+                down: Mat::load_expert(&hip, set, &t("ffn_down_exps.weight"), nff, e, ne)?,
+            });
+        }
+        let head = if split == hp.n_layer {
+            Some(DHead {
+                norm: f32_buffer_of(&hip, &f32_vec(set, "output_norm.weight", e)?)?,
+                output: Mat::load(&hip, set, "output.weight", e, hp.n_vocab, 1)?,
+            })
+        } else {
+            None
+        };
+        let used = hp.n_expert_used;
+        let f = |n: usize| f32_buffer(&hip, n);
+        let many =
+            |n: usize| -> Result<Vec<Buffer>, HipError> { (0..used).map(|_| f(n)).collect() };
+        let wide = e.max(nh * hd).max(nff);
+        let work = Work {
+            x: f(e)?,
+            cur: f(e)?,
+            q: f(nh * hd)?,
+            k: f(nkv * hd)?,
+            v: f(nkv * hd)?,
+            att: f(nh * hd)?,
+            mixed: f(e)?,
+            ffn: f(e)?,
+            logits_r: f(ne)?,
+            g: many(nff)?,
+            u: many(nff)?,
+            act: many(nff)?,
+            d: many(e)?,
+            out: f(hp.n_vocab)?,
+            q8d: hip.alloc(wide.div_ceil(32) * 2)?,
+            q8s: hip.alloc(wide.div_ceil(32) * 32)?,
+        };
+        let state = cpu.new_state_with(hip.kv_format());
+        Ok(Self {
+            hip,
+            cpu,
+            state,
+            layers,
+            head,
+            work,
+            pos: 0,
+            context,
+        })
+    }
+
+    /// The layers on the device.
+    #[must_use]
+    pub fn device_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// The layers of the model.
+    #[must_use]
+    pub fn total_layers(&self) -> usize {
+        self.cpu.hp.n_layer
+    }
+
+    /// The CPU engine (the tail layers, the hyperparameters).
+    #[must_use]
+    pub fn cpu(&self) -> &GptOss<'a> {
+        &self.cpu
+    }
+
+    /// The device.
+    #[must_use]
+    pub fn hip(&self) -> &Hip {
+        &self.hip
+    }
+
+    /// Tokens consumed so far.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// Forgets the sequence.
+    pub fn reset(&mut self) {
+        self.state = self.cpu.new_state_with(self.hip.kv_format());
+        self.pos = 0;
+    }
+
+    /// `y = m * x` (or its expert `expert`) through the matrix's exact kernel; the Q8_0 activation is made here when needed.
+    fn mv(
+        hip: &Hip,
+        w: &Work,
+        m: &Mat,
+        expert: Option<usize>,
+        x: &Buffer,
+        y: &Buffer,
+    ) -> Result<(), HipError> {
+        if m.wants_q8_0() {
+            hip.quantize_q8_0(x, &w.q8d, &w.q8s, m.cols)?;
+        }
+        m.matvec(hip, expert, x, Some((&w.q8d, &w.q8s)), y)
+    }
+
+    /// One token through the device layers; the residual stream is left in `work.x`.
+    fn device_layers_step(&mut self, pos: u32) -> Result<(), HipError> {
+        let hp = &self.cpu.hp;
+        let (e, hd, nh, nkv, nff, eps) = (
+            hp.n_embd,
+            hp.head_dim,
+            hp.n_head,
+            hp.n_head_kv,
+            hp.n_ff_exp,
+            hp.eps,
+        );
+        let hip = &self.hip;
+        let w = &mut self.work;
+        for (il, layer) in self.layers.iter().enumerate() {
+            hip.rms_norm(&w.x, &layer.attn_norm, e, eps, &w.cur)?;
+            Self::mv(hip, w, &layer.q, None, &w.cur, &w.q)?;
+            Self::mv(hip, w, &layer.k, None, &w.cur, &w.k)?;
+            Self::mv(hip, w, &layer.v, None, &w.cur, &w.v)?;
+            let (q, k, v) = (
+                hip.download_f32(&w.q, nh * hd)?,
+                hip.download_f32(&w.k, nkv * hd)?,
+                hip.download_f32(&w.v, nkv * hd)?,
+            );
+            let att = self.cpu.attend_projected(il, &mut self.state, pos, q, k, v);
+            hip.upload_f32(&w.att, &att)?;
+            Self::mv(hip, w, &layer.o, None, &w.att, &w.mixed)?;
+            hip.add_inplace(&w.mixed, &layer.bo, e)?;
+            hip.add_inplace(&w.mixed, &w.x, e)?;
+            hip.rms_norm(&w.mixed, &layer.post_norm, e, eps, &w.cur)?;
+            Self::mv(hip, w, &layer.router, None, &w.cur, &w.logits_r)?;
+            let raw = hip.download_f32(&w.logits_r, hp.n_expert)?;
+            let (sel, weights) = self.cpu.route_logits(il, &raw);
+            for (slot, &ex) in sel.iter().enumerate() {
+                Self::mv(hip, w, &layer.gate, Some(ex), &w.cur, &w.g[slot])?;
+                Self::mv(hip, w, &layer.up, Some(ex), &w.cur, &w.u[slot])?;
+            }
+            for (slot, &ex) in sel.iter().enumerate() {
+                let g = hip.download_f32(&w.g[slot], nff)?;
+                let u = hip.download_f32(&w.u[slot], nff)?;
+                let act = self.cpu.expert_activation(il, ex, &g, &u);
+                hip.upload_f32(&w.act[slot], &act)?;
+                Self::mv(hip, w, &layer.down, Some(ex), &w.act[slot], &w.d[slot])?;
+            }
+            let mut downs = Vec::with_capacity(sel.len());
+            for slot in 0..sel.len() {
+                downs.push(hip.download_f32(&w.d[slot], e)?);
+            }
+            let ffn = self.cpu.moe_combine(il, &sel, &weights, &downs);
+            hip.upload_f32(&w.ffn, &ffn)?;
+            hip.add_inplace(&w.ffn, &w.mixed, e)?;
+            std::mem::swap(&mut w.x, &mut w.ffn);
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
+        if self.pos >= self.context {
+            return Err(HipError::Invalid(format!(
+                "context {} is full",
+                self.context
+            )));
+        }
+        let pos = self.pos as u32;
+        let row = self.cpu.embed(token).map_err(model_error)?;
+        self.hip.upload_f32(&self.work.x, &row)?;
+        self.device_layers_step(pos)?;
+        let n = self.cpu.hp.n_layer;
+        self.pos += 1;
+        self.state.pos = self.pos as u32;
+        if let Some(head) = &self.head {
+            if !want_logits {
+                return Ok(Vec::new());
+            }
+            let w = &self.work;
+            self.hip.rms_norm(
+                &w.x,
+                &head.norm,
+                self.cpu.hp.n_embd,
+                self.cpu.hp.eps,
+                &w.cur,
+            )?;
+            Self::mv(&self.hip, w, &head.output, None, &w.cur, &w.out)?;
+            return self.hip.download_f32(&w.out, self.cpu.hp.n_vocab);
+        }
+        let mut hidden = self.hip.download_f32(&self.work.x, self.cpu.hp.n_embd)?;
+        hidden = self
+            .cpu
+            .forward_layers(&mut self.state, hidden, self.layers.len()..n, pos)
+            .map_err(model_error)?;
+        if want_logits {
+            self.cpu.head(&hidden).map_err(model_error)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// One token: the logits for the next.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a token outside the vocabulary or a full context; any device error.
+    pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, HipError> {
+        self.step(token, true)
+    }
+
+    /// Consumes `tokens` without computing logits.
+    ///
+    /// # Errors
+    /// As [`Self::forward`].
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
+        for &t in tokens {
+            self.step(t, false)?;
+        }
+        Ok(())
+    }
+
+    /// Rolls the sequence back to its first `n` positions. The cache is the host's, so this truncates it.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `n` is past the current position.
+    pub fn truncate_to(&mut self, n: usize) -> Result<(), HipError> {
+        if n > self.pos {
+            return Err(HipError::Invalid(format!(
+                "cannot roll back to {n}: the position is {}",
+                self.pos
+            )));
+        }
+        let width = self.cpu.hp.n_head_kv * self.cpu.hp.head_dim;
+        for l in &mut self.state.layers {
+            if let strata_engine::model::LayerState::Attn(c) = l {
+                c.truncate(n * width, n);
+            }
+        }
+        self.state.pos = n as u32;
+        self.pos = n;
+        Ok(())
+    }
+
+    /// The whole sequence as one host state, for a slot file or a saved session.
+    ///
+    /// # Errors
+    /// Never.
+    pub fn slot_state(&self) -> Result<SeqState, HipError> {
+        Ok(self.state.clone())
+    }
+
+    /// Installs a state from [`Self::slot_state`] or a decoded slot.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a state longer than the context.
+    pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
+        let pos = state.pos as usize;
+        if pos > self.context {
+            return Err(HipError::Invalid(format!(
+                "a state of {pos} positions does not fit the context {}",
+                self.context
+            )));
+        }
+        self.state = state;
+        self.pos = pos;
+        Ok(())
+    }
+
+    /// The KV bytes held now: all on the host.
+    #[must_use]
+    pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
+        strata_engine::attention::KvUsage {
+            device: None,
+            host: Some(self.state.bytes() as u64),
+        }
+    }
+}

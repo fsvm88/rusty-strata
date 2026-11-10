@@ -1,6 +1,6 @@
 # S24 HIP device paths for gpt-oss and the DeepSeek architectures (ADR 0025)
 
-Status: **in progress** (deepseek2/deepseek32 done). Built: the shared kernels (R001) and the `deepseek2` / `deepseek32` engine in `strata-hip` (R002, R003) wired into the server and `--device hip` (R004). Everything under "Plan" is not built.
+Status: **in progress** (deepseek2, deepseek32 and gpt-oss done; deepseek4 and deepseek41 not). Built: the shared kernels (R001) and the `deepseek2` / `deepseek32` engine in `strata-hip` (R002, R003) wired into the server and `--device hip` (R004). Everything under "Plan" is not built.
 
 HIP only (`strata-hip`, gfx1201); the wgpu engine keeps refusing these architectures by name. Evidence bar: HIP logits equal the CPU engine
 bit for bit on every synthetic variant fixture and on real-file tokens (ADR 0025). The CPU engine is the oracle (it is checked against
@@ -29,10 +29,25 @@ llama.cpp in S17e-S17i).
   pinned to one CCD, all 27 layers on the device):** decode 29.9 tok/s against the CPU engine's 15.1; prefill 39.4 tok/s against the CPU
   engine's 22.6. The device path runs the prompt one token at a time (no token batching yet); the attention core and the routing are on
   the host, so each layer costs two host round trips. A 1.7-2x gain on this file; no further tuning done.
+- **S24-R005 gpt-oss engine, synthetic:** `HipGptOss` (`crates/strata-hip/src/gptoss.rs`) runs the first `split` layers' matrix products on the device
+  (attention projections, `wo` with its bias, the router, the routed experts' gate, up and down: MXFP4 through the exact kernels of R001),
+  and with every layer on the device the output head too. The attention core (rotation, cache, sinks, window), the routing, the experts'
+  biases with `swiglu_oai` (an `expf`, kept on the host so it gives the host libm's bits) and the weighted sum are the CPU engine's own code
+  (`GptOss::attend_projected`, `route_logits`, `expert_activation`, `moe_combine`). Bit-identical to the CPU engine on the synthetic F32
+  and MXFP4 fixtures at splits 1, 2 and all layers over 40 tokens (past the window): `gptoss_hip.rs`.
+- **S24-R006 gpt-oss engine, real file:** the real gpt-oss-20b MXFP4 file (Q8_0 attention and head, MXFP4 experts, F32 biases) with all 24
+  layers and the head on the device (`plan_split`, 11000 MiB budget) is bit-identical to the CPU engine on five tokens, worst logit
+  difference 0 (`gptoss_real_hip.rs`, hand-run).
+- **S24-R007 gpt-oss in the server:** `HipEngine` serves `gpt-oss` (greedy text equal to the CPU engine's, prefix reuse by rollback, slot
+  files) on the synthetic F32 and MXFP4 files: `crates/strata-server/tests/hip_gptoss.rs`. Measured (`strata bench`, gpt-oss-20b,
+  128-token prompt, 32 generated, 2 reps, all 24 layers on the device): decode 23.7 tok/s against the CPU engine's 11.3; prefill 28.0 tok/s,
+  level with the CPU engine's batched prefill (28.3), because the device path feeds one token at a time. The device could read a token's
+  weights in a few milliseconds; the 42 ms per token are the host round trips (about four syncs per layer) and the host-side core, not
+  the kernels. Not tuned.
 
 ## Plan (not built beyond the items above)
 
 1. `deepseek2` and `deepseek32`: built (R002-R004). Open: token-batched prefill on the device, a real V3.2 file (only synthetic and the 16 GB
    4-layer Q8_0 file exist locally; the 4-layer file has not been run on the device), moving the head to the device.
-3. `gpt-oss`: biased matvecs, sink attention and the window on the host core or a device kernel, `swiglu_oai`.
+3. `gpt-oss`: built (R005-R007). Open: fewer host round trips per layer, token-batched prefill.
 4. `deepseek4` / `deepseek41`: matrices on the device, the compressors, Engram, kv sources and hyper-connection on the host.

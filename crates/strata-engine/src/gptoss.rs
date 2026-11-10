@@ -457,6 +457,96 @@ impl<'a> GptOss<'a> {
         att
     }
 
+    /// The stateful part of layer `il`'s attention for one token from matrix products made elsewhere (a device engine, ADR 0025):
+    /// `q`, `k`, `v` are the raw projections (this adds the biases), rotates, appends to the layer's cache in `st`, attends with the
+    /// sinks and the window, and returns the attended values before the output projection.
+    ///
+    /// # Panics
+    /// If `il` is not a layer of the model.
+    pub fn attend_projected(
+        &self,
+        il: usize,
+        st: &mut SeqState,
+        pos: u32,
+        mut q: Vec<f32>,
+        mut k: Vec<f32>,
+        mut v: Vec<f32>,
+    ) -> Vec<f32> {
+        let layer = &self.layers[il];
+        add_opt(&mut q, layer.bq.as_deref());
+        add_opt(&mut k, layer.bk.as_deref());
+        add_opt(&mut v, layer.bv.as_deref());
+        let LayerState::Attn(cache) = &mut st.layers[il] else {
+            unreachable!("gpt-oss states hold only attention caches")
+        };
+        self.attend(il, cache, q, k, v, pos)
+    }
+
+    /// The experts and weights layer `il` selects from the router's raw logits for one token (the router bias added here, top-k on
+    /// the biased logits, softmax over the selected ones, the weight scale).
+    #[must_use]
+    pub fn route_logits(&self, il: usize, raw: &[f32]) -> (Vec<usize>, Vec<f32>) {
+        let hp = &self.hp;
+        let mut logits = raw.to_vec();
+        add_opt(&mut logits, Some(&self.layers[il].router_b));
+        let sel = top_k(&logits, hp.n_expert_used);
+        let mut weights: Vec<f32> = sel.iter().map(|&e| logits[e]).collect();
+        softmax(&mut weights);
+        let s = hp.expert_weights_scale;
+        if s != 0.0 && s != 1.0 {
+            weights.iter_mut().for_each(|w| *w *= s);
+        }
+        (sel, weights)
+    }
+
+    /// The activation of one routed expert of layer `il` from its raw gate and up products (the biases added here, then
+    /// `swiglu_oai`): the input of the expert's down projection.
+    #[must_use]
+    pub fn expert_activation(
+        &self,
+        il: usize,
+        expert: usize,
+        gate: &[f32],
+        up: &[f32],
+    ) -> Vec<f32> {
+        let layer = &self.layers[il];
+        let nff = self.hp.n_ff_exp;
+        let (mut g, mut u) = (gate.to_vec(), up.to_vec());
+        add_opt(
+            &mut g,
+            Some(&layer.gate_b[expert * nff..(expert + 1) * nff]),
+        );
+        add_opt(&mut u, Some(&layer.up_b[expert * nff..(expert + 1) * nff]));
+        g.iter().zip(&u).map(|(&g, &u)| swiglu_oai(g, u)).collect()
+    }
+
+    /// The routed experts' sum for one token from their raw down products `downs[slot]` (the down bias added here), in slot order:
+    /// what [`Self::forward`]'s MoE adds to the residual.
+    #[must_use]
+    pub fn moe_combine(
+        &self,
+        il: usize,
+        sel: &[usize],
+        weights: &[f32],
+        downs: &[Vec<f32>],
+    ) -> Vec<f32> {
+        let layer = &self.layers[il];
+        let e = self.hp.n_embd;
+        let mut out = vec![0f32; e];
+        for (slot, (&ex, run)) in sel.iter().zip(downs).enumerate() {
+            let mut d = run.clone();
+            add_opt(&mut d, Some(&layer.down_b[ex * e..(ex + 1) * e]));
+            for (o, &t) in out.iter_mut().zip(&d) {
+                if slot == 0 {
+                    *o = t * weights[slot];
+                } else {
+                    *o += t * weights[slot];
+                }
+            }
+        }
+        out
+    }
+
     /// Layer `il`'s routed MoE on the normed input `x`: the selected experts, their weights and the weighted sum.
     fn moe(&self, il: usize, x: &[f32]) -> (Vec<usize>, Vec<f32>, Vec<f32>) {
         let hp = &self.hp;

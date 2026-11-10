@@ -15,6 +15,7 @@ mod ffi;
 mod batch;
 pub mod deepseek2;
 pub mod expert_place;
+pub mod gptoss;
 mod kvfmt;
 pub use batch::{RowSel, RowsAct};
 pub use expert_place::{DEFAULT_SEGMENT_BYTES, MIN_SEGMENT_BYTES};

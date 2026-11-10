@@ -56,8 +56,8 @@ Plain grouped-query attention plus a routed MoE, like `qwen3moe` and Mixtral, wi
   synthetic model, within 1e-4 absolute: F32 weights (`gptoss_synth_f32`, with a window of 4 so the window bites from position 4), MXFP4 experts
   (`gptoss_synth_mxfp4`) and YaRN scaling (`gptoss_synth_yarn`). Measured worst differences,: 8.1e-6, 1.4e-6, 1.2e-5. The
   tests fail if the generated GGUF changes without the fixture (the header carries its SHA-256).
-- **S17e-R011 Registry and server:** `general.architecture = gpt-oss` resolves to `Arch::GptOss`; the CPU server engine runs it; the device
-  engines refuse it with the unsupported-architecture error (MXFP4 has no device kernel).
+- **S17e-R011 Registry and server:** `general.architecture = gpt-oss` resolves to `Arch::GptOss`; the CPU server engine runs it; the HIP engine
+  runs it (S24-R005..R007; the MXFP4 kernel is S24-R001), the wgpu engine refuses it with the unsupported-architecture error.
 
 ## Unknowns and limits (honest state)
 - **U1 Two real files (20b and 120b).** gpt-oss-120b (`ggml-org/gpt-oss-120b-GGUF`, `gpt-oss-120b-MXFP4.gguf`, 63.4 GB, read through the page cache on a 62 GB machine) generates the same answer (83 s wall including load, 40 tokens; no speed claim) and passes the same five-position llama.cpp comparison: top-1 identical, worst relative logit error 3.1e-2 = 0.82x the noise floor 3.8e-2 (a 1e-7 nudge already gives 3.7e-2, so the floor does not shrink with the nudge and the bound is loose). The paragraph below was written for the 20b file.
@@ -66,5 +66,5 @@ Plain grouped-query attention plus a routed MoE, like `qwen3moe` and Mixtral, wi
 - **U3 Full KV on windowed layers.** Memory a window-sized cache would save; the arithmetic is the same.
 - **U4 `expert_gating_func` is not read** (llama.cpp does not read it for this architecture either).
 - **U5 The MXFP4 dot follows ggml's generic kernel order**, not its AVX2 order (S01-R028); measured difference 1.4e-6 on the synthetic file.
-- **U6 No device path** (wgpu, HIP): refused by architecture.
+- **U6 Device path:** HIP (S24); wgpu refuses it by architecture.
 - **U7 Tokenizer partly built.** The `gpt-4o` pre-tokenizer (the one a real gpt-oss file names) exists (S02-R047, checked against llama.cpp over a synthetic vocabulary and against Python `regex` on 1528 splits). The Harmony chat template (llama.cpp's copy of OpenAI's) renders byte-identically to the Python reference on 56 conversations (S03-R012, needed `strftime_now`). Not checked: a real gpt-oss vocabulary (its special tokens `<|start|>`, `<|channel|>`, `<|message|>`, ... and how the tokenizer cuts them out of the rendered text) and that a real GGUF carries this exact template.
