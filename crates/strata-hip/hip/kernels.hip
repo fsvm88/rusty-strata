@@ -2638,38 +2638,41 @@ __global__ void k_matvec_q80act_exact(int ty, const uint8_t* w_all, const uint16
     }
 }
 
+// Eight threads per row, one per accumulator lane of the CPU's Q8_0 dot (`q8_0_dot_llama`): lane `l` walks the blocks in order with
+// `acc = fma(dall, sum of four exact products, acc)`, as the single-thread loop did, so every lane value is the same; the lanes are
+// then combined in the CPU's fixed order ((a0+a4)+(a2+a6))+((a1+a5)+(a3+a7)) through lane shuffles. The same bits as before, with
+// eight times the threads (the weights of a row are read by eight neighbouring threads, which the cache serves as one stream).
 __global__ void k_matvec_q8_0_exact(const uint8_t* w_all, const uint16_t* xd_all, const int8_t* xq_all, float* y_all,
                                     int n_in, int n_out, RowSel sel) {
-    const int r = blockIdx.x * blockDim.x + threadIdx.x;
-    if (r >= n_out) {
-        return;
-    }
+    const int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = gid >> 3;
+    const int l = gid & 7;
+    const bool live = r < n_out;
     const uint8_t* w = sel_weights(w_all, sel);
     const uint16_t* xd = xd_all + size_t(blockIdx.y) * size_t(sel.xd_stride);
     const int8_t* xq = xq_all + size_t(blockIdx.y) * size_t(sel.x_stride);
     float* y = y_all + size_t(blockIdx.y) * size_t(sel.y_stride);
     const int nb = n_in / 32;
-    const uint8_t* row = w + size_t(r) * size_t(nb) * 34u;
-    float acc[8];
-    #pragma unroll
-    for (int l = 0; l < 8; ++l) {
-        acc[l] = 0.0f;
-    }
-    for (int b = 0; b < nb; ++b) {
-        const uint8_t* blk = row + size_t(b) * 34u;
-        const float dall = fmul(f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8)), f16_to_f32(xd[b]));
-        #pragma unroll
-        for (int l = 0; l < 8; ++l) {
+    float acc = 0.0f;
+    if (live) {
+        const uint8_t* row = w + size_t(r) * size_t(nb) * 34u;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + size_t(b) * 34u;
+            const float dall = fmul(f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8)), f16_to_f32(xd[b]));
             int s = 0;
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 s += int(int8_t(blk[2 + 4 * l + j])) * int(xq[b * 32 + 4 * l + j]);
             }
-            acc[l] = fmaf(dall, float(s), acc[l]);
+            acc = fmaf(dall, float(s), acc);
         }
     }
-    y[r] = fadd(fadd(fadd(acc[0], acc[4]), fadd(acc[2], acc[6])),
-                fadd(fadd(acc[1], acc[5]), fadd(acc[3], acc[7])));
+    // the eight lanes of a row are adjacent threads of one wave: gather them in the CPU's order
+    const float a0 = __shfl(acc, 0, 8), a1 = __shfl(acc, 1, 8), a2 = __shfl(acc, 2, 8), a3 = __shfl(acc, 3, 8);
+    const float a4 = __shfl(acc, 4, 8), a5 = __shfl(acc, 5, 8), a6 = __shfl(acc, 6, 8), a7 = __shfl(acc, 7, 8);
+    if (live && l == 0) {
+        y[r] = fadd(fadd(fadd(a0, a4), fadd(a2, a6)), fadd(fadd(a1, a5), fadd(a3, a7)));
+    }
 }
 
 // F32 weights: exact dot order, one row per thread.
@@ -3523,7 +3526,7 @@ int launch_q8_0(const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y
     if (sel.rows < 1) {
         return int(hipErrorInvalidValue);
     }
-    k_matvec_q8_0_exact<<<dim3((n_out + 127) / 128, sel.rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+    k_matvec_q8_0_exact<<<dim3((n_out * 8 + 127) / 128, sel.rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
         w, xd, xq, y, n_in, n_out, sel);
     return int(hipGetLastError());
 }

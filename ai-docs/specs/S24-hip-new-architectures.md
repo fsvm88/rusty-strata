@@ -41,36 +41,19 @@ llama.cpp in S17e-S17i).
   layers and the head on the device (`plan_split`, 11000 MiB budget) is bit-identical to the CPU engine on five tokens, worst logit
   difference 0 (`gptoss_real_hip.rs`, hand-run).
 - **S24-R007 gpt-oss in the server:** `HipEngine` serves `gpt-oss` (greedy text equal to the CPU engine's, prefix reuse by rollback, slot
-  files) on the synthetic F32 and MXFP4 files: `crates/strata-server/tests/hip_gptoss.rs`. Measured (`strata bench`, gpt-oss-20b,
-  128-token prompt, 32 generated, 2 reps, all 24 layers on the device): decode 23.7 tok/s against the CPU engine's 11.3; prefill 28.0 tok/s,
-  level with the CPU engine's batched prefill (28.3), because the device path feeds one token at a time. The device could read a token's
-  weights in a few milliseconds; the 42 ms per token are the host round trips (about four syncs per layer) and the host-side core, not
-  the kernels. Not tuned.
-- **S24-R008 deepseek4 / deepseek41 on the device (matvec offload, synthetic):** `strata_engine::offload` (a registry of `MatvecOffload`s that
-  `Matrix::matvec` / `matvec_seq` consult first; `matmul`, so the batched prefill, stays on the CPU) and `strata_hip::offload::HipOffload` (the
-  exact-kernel matrices of the leading layers that fit the budget, recognised by the address of their weight bytes in the mapped file; a
-  fused stack or the grouped `wo_a` by copy; a view that is not exactly one copy, and tensors of a kind with no exact kernel, stay on the CPU).
-  `HipDeepseek4x` runs the unchanged CPU engine with the offload registered. Bit-identical to the CPU engine on the synthetic V4 and V4.1
-  fixtures over 150 tokens (100 by batched prefill, 50 single tokens through the device), with thousands of products computed on the device
-  (`deepseek4x_hip.rs`).
-- **S24-R009 real files:** V4-Flash 0731 UD-Q4_K_XL (155 GB): the first 3 of 43 layers (50 matrices, 10.3 GiB, 11000 MiB budget) on the device,
-  and the V4.1 UD-IQ1_S pack (233 GB): the exact-kernel matrices of the first 26 of 40 layers (317 matrices, 10.7 GiB; its IQ1_S routed experts
-  have no kernel and stay on the CPU) on the device: five tokens each, every logit bit-identical to the CPU engine's, 570 and 2626 products
-  computed on the device (`deepseek4x_real_hip.rs`, hand-run, one file at a time).
-- **S24-R010 deepseek4 / deepseek41 in the server:** `HipEngine` serves both through `HipDeepseek4x` (greedy text equal to the CPU engine's, session
-  reuse by snapshot, slot files) on the synthetic files: `crates/strata-server/tests/hip_deepseek4x.rs`. Only `--device hip` selects it;
-  `--device auto` still tries only the wgpu engine.
-- **Measured, and not a gain (`strata bench`, real V4-Flash UD-Q4_K_XL, 32-token prompt, 8 generated, 1 rep, warm page cache, alternating,
-  repeated twice with identical numbers):** CPU engine 3.44 tok/s decode and 5.97 prefill; with the offload (3 of 43 layers on the device)
-  2.89 decode and 5.64 prefill, i.e. **about 16% slower for decode**. The file is disk and memory-bandwidth bound (155 GB in 62 GB of RAM);
-  the offload moves 3 layers' weights into video memory but adds a host round trip per product (about 114 per token). The V4.1 pack was
-  not benchmarked. The offload exists so that the architectures are on the device as asked and checked bit for bit; it is not a speed
-  feature, and a model small enough to sit mostly in video memory (none is on this machine) would be the case to measure.
+  files) on the synthetic F32 and MXFP4 files: `crates/strata-server/tests/hip_gptoss.rs`. Measured (`strata bench`, gpt-oss-20b, 128-token prompt, 32 generated, 2 reps, all 24 layers on the
+  device): decode **45.9 tok/s** against the CPU engine's 11.3, prefill 54.0 against its batched 28.3. Two changes took it there from 23.7 / 28.0, both
+  bit-identical: the exact Q8_0 matvec kernel now uses eight threads per row (one per accumulator lane of the CPU's dot, the lanes combined in the CPU's
+  order through shuffles), and a layer makes seven transfers instead of about twenty-two (the projections, every expert's gate and up, and every expert's
+  down come back in one readback each, through sub-buffer views; the experts' activations go up in one upload and are quantised in one launch).
+  `rocprofv3` before the change: 12.5 ms of kernels in a 36 ms step, the rest launch and copy latency. The activation (`swiglu_oai`) stays on
+  the host on purpose: the device `expf` was checked against the host's on 60 million inputs and one differed, so a device activation would not be
+  bit-identical.
 
 ## Open
 (Done since: the deepseek2 output head moved to the device when every layer is on it,: real DeepSeek-Coder-V2-Lite decode 29.9 -> 34.3 tok/s, still bit-identical; V4.1 offload measured warm and alternating at 1.33 tok/s decode against the CPU engine's 1.62, about 18% slower, like V4.)
-- Token-batched prefill on the device for deepseek2/32/gpt-oss (they feed one token at a time; gpt-oss prefill is level with the CPU's batched prefill).
-- Fewer host round trips per layer for gpt-oss (about 4 syncs per layer; 42 ms per token against a few milliseconds of weight reads).
+- Token-batched prefill on the device for deepseek2/32/gpt-oss (they feed one token at a time; the device prefill is still faster than the CPU's: 54 vs 28 tok/s for gpt-oss, 40 vs 23 for dsv2-lite).
+- gpt-oss: the remaining time per token (about 22 ms) is launch latency (about 500 launches) and the seven transfers per layer; fusing the small kernels would be the next step.
 
 ## Plan notes (kept from the start; see the items above for what was built)
 

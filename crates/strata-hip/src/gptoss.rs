@@ -39,21 +39,41 @@ struct DHead {
 struct Work {
     x: Buffer,
     cur: Buffer,
-    q: Buffer,
-    k: Buffer,
-    v: Buffer,
+    /// The query, key and value projections, one after another (one readback).
+    qkv: Buffer,
     att: Buffer,
     mixed: Buffer,
     ffn: Buffer,
     logits_r: Buffer,
-    /// Per selected-expert slot: the gate and up products, the activation, the down product.
-    g: Vec<Buffer>,
-    u: Vec<Buffer>,
-    act: Vec<Buffer>,
-    d: Vec<Buffer>,
+    /// Per selected-expert slot `s`: gate at `s * 2 * nff`, up at `s * 2 * nff + nff` (one readback for every slot).
+    gu: Buffer,
+    /// The activations of every slot, `used * nff` (one upload) and their Q8_0 quantisation.
+    act: Buffer,
+    q8ad: Buffer,
+    q8as: Buffer,
+    /// The down products of every slot, `used * e` (one readback).
+    dn: Buffer,
     out: Buffer,
     q8d: Buffer,
     q8s: Buffer,
+}
+
+/// A non-owning view of `n` f32 values at `at` values into `b`.
+fn view(b: &Buffer, at: usize, n: usize) -> std::mem::ManuallyDrop<Buffer> {
+    Buffer::borrowed(
+        (b.address() + at * 4) as *mut std::os::raw::c_void,
+        n * 4,
+        false,
+    )
+}
+
+/// A non-owning view of `bytes` bytes at `at` bytes into `b`.
+fn view_bytes(b: &Buffer, at: usize, bytes: usize) -> std::mem::ManuallyDrop<Buffer> {
+    Buffer::borrowed(
+        (b.address() + at) as *mut std::os::raw::c_void,
+        bytes,
+        false,
+    )
 }
 
 /// A `gpt-oss` model with its leading layers on the device.
@@ -176,23 +196,20 @@ impl<'a> HipGptOss<'a> {
         };
         let used = hp.n_expert_used;
         let f = |n: usize| f32_buffer(&hip, n);
-        let many =
-            |n: usize| -> Result<Vec<Buffer>, HipError> { (0..used).map(|_| f(n)).collect() };
         let wide = e.max(nh * hd).max(nff);
         let work = Work {
             x: f(e)?,
             cur: f(e)?,
-            q: f(nh * hd)?,
-            k: f(nkv * hd)?,
-            v: f(nkv * hd)?,
+            qkv: f(nh * hd + 2 * nkv * hd)?,
             att: f(nh * hd)?,
             mixed: f(e)?,
             ffn: f(e)?,
             logits_r: f(ne)?,
-            g: many(nff)?,
-            u: many(nff)?,
-            act: many(nff)?,
-            d: many(e)?,
+            gu: f(used * 2 * nff)?,
+            act: f(used * nff)?,
+            q8ad: hip.alloc((used * nff).div_ceil(32) * 2)?,
+            q8as: hip.alloc(used * nff)?,
+            dn: f(used * e)?,
             out: f(hp.n_vocab)?,
             q8d: hip.alloc(wide.div_ceil(32) * 2)?,
             q8s: hip.alloc(wide.div_ceil(32) * 32)?,
@@ -261,7 +278,21 @@ impl<'a> HipGptOss<'a> {
         m.matvec(hip, expert, x, Some((&w.q8d, &w.q8s)), y)
     }
 
-    /// One token through the device layers; the residual stream is left in `work.x`.
+    /// `y = m * x` with the Q8_0 quantisation of `x` already in `work.q8d/q8s` when the kind wants one (the caller made it).
+    fn mv_pre(
+        hip: &Hip,
+        w: &Work,
+        m: &Mat,
+        expert: Option<usize>,
+        x: &Buffer,
+        y: &Buffer,
+    ) -> Result<(), HipError> {
+        m.matvec(hip, expert, x, Some((&w.q8d, &w.q8s)), y)
+    }
+
+    /// One token through the device layers; the residual stream is left in `work.x`. Seven transfers a layer: the projections, the
+    /// router logits, every expert's gate and up, and every expert's down come back in one readback each; the attention values, the
+    /// experts' activations and the experts' sum go up in one upload each. Shared inputs are quantised once.
     fn device_layers_step(&mut self, pos: u32) -> Result<(), HipError> {
         let hp = &self.cpu.hp;
         let (e, hd, nh, nkv, nff, eps) = (
@@ -272,19 +303,26 @@ impl<'a> HipGptOss<'a> {
             hp.n_ff_exp,
             hp.eps,
         );
+        let (qd, kd) = (nh * hd, nkv * hd);
         let hip = &self.hip;
         let w = &mut self.work;
         for (il, layer) in self.layers.iter().enumerate() {
             hip.rms_norm(&w.x, &layer.attn_norm, e, eps, &w.cur)?;
-            Self::mv(hip, w, &layer.q, None, &w.cur, &w.q)?;
-            Self::mv(hip, w, &layer.k, None, &w.cur, &w.k)?;
-            Self::mv(hip, w, &layer.v, None, &w.cur, &w.v)?;
-            let (q, k, v) = (
-                hip.download_f32(&w.q, nh * hd)?,
-                hip.download_f32(&w.k, nkv * hd)?,
-                hip.download_f32(&w.v, nkv * hd)?,
+            if layer.q.wants_q8_0() || layer.k.wants_q8_0() || layer.v.wants_q8_0() {
+                hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, e)?;
+            }
+            Self::mv_pre(hip, w, &layer.q, None, &w.cur, &view(&w.qkv, 0, qd))?;
+            Self::mv_pre(hip, w, &layer.k, None, &w.cur, &view(&w.qkv, qd, kd))?;
+            Self::mv_pre(hip, w, &layer.v, None, &w.cur, &view(&w.qkv, qd + kd, kd))?;
+            let qkv = hip.download_f32(&w.qkv, qd + 2 * kd)?;
+            let att = self.cpu.attend_projected(
+                il,
+                &mut self.state,
+                pos,
+                qkv[..qd].to_vec(),
+                qkv[qd..qd + kd].to_vec(),
+                qkv[qd + kd..].to_vec(),
             );
-            let att = self.cpu.attend_projected(il, &mut self.state, pos, q, k, v);
             hip.upload_f32(&w.att, &att)?;
             Self::mv(hip, w, &layer.o, None, &w.att, &w.mixed)?;
             hip.add_inplace(&w.mixed, &layer.bo, e)?;
@@ -293,21 +331,52 @@ impl<'a> HipGptOss<'a> {
             Self::mv(hip, w, &layer.router, None, &w.cur, &w.logits_r)?;
             let raw = hip.download_f32(&w.logits_r, hp.n_expert)?;
             let (sel, weights) = self.cpu.route_logits(il, &raw);
-            for (slot, &ex) in sel.iter().enumerate() {
-                Self::mv(hip, w, &layer.gate, Some(ex), &w.cur, &w.g[slot])?;
-                Self::mv(hip, w, &layer.up, Some(ex), &w.cur, &w.u[slot])?;
+            let used = sel.len();
+            if layer.gate.wants_q8_0() || layer.up.wants_q8_0() {
+                hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, e)?;
             }
             for (slot, &ex) in sel.iter().enumerate() {
-                let g = hip.download_f32(&w.g[slot], nff)?;
-                let u = hip.download_f32(&w.u[slot], nff)?;
-                let act = self.cpu.expert_activation(il, ex, &g, &u);
-                hip.upload_f32(&w.act[slot], &act)?;
-                Self::mv(hip, w, &layer.down, Some(ex), &w.act[slot], &w.d[slot])?;
+                let at = slot * 2 * nff;
+                Self::mv_pre(hip, w, &layer.gate, Some(ex), &w.cur, &view(&w.gu, at, nff))?;
+                Self::mv_pre(
+                    hip,
+                    w,
+                    &layer.up,
+                    Some(ex),
+                    &w.cur,
+                    &view(&w.gu, at + nff, nff),
+                )?;
             }
-            let mut downs = Vec::with_capacity(sel.len());
-            for slot in 0..sel.len() {
-                downs.push(hip.download_f32(&w.d[slot], e)?);
+            let gu = hip.download_f32(&w.gu, used * 2 * nff)?;
+            let mut acts = Vec::with_capacity(used * nff);
+            for (slot, &ex) in sel.iter().enumerate() {
+                let g = &gu[slot * 2 * nff..slot * 2 * nff + nff];
+                let u = &gu[slot * 2 * nff + nff..(slot + 1) * 2 * nff];
+                acts.extend(self.cpu.expert_activation(il, ex, g, u));
             }
+            hip.upload_f32(&w.act, &acts)?;
+            // every slot's activation quantised in one launch (rows are whole 32-blocks, so it is the per-row quantisation)
+            let nb = nff / 32;
+            let wants = layer.down.wants_q8_0();
+            if wants {
+                hip.quantize_q8_0(&w.act, &w.q8ad, &w.q8as, used * nff)?;
+            }
+            for (slot, &ex) in sel.iter().enumerate() {
+                let x = view(&w.act, slot * nff, nff);
+                let (qd8, qs8) = (
+                    view_bytes(&w.q8ad, slot * nb * 2, nb * 2),
+                    view_bytes(&w.q8as, slot * nff, nff),
+                );
+                layer.down.matvec(
+                    hip,
+                    Some(ex),
+                    &x,
+                    Some((&qd8, &qs8)),
+                    &view(&w.dn, slot * e, e),
+                )?;
+            }
+            let dn = hip.download_f32(&w.dn, used * e)?;
+            let downs: Vec<Vec<f32>> = dn.chunks(e).map(<[f32]>::to_vec).collect();
             let ffn = self.cpu.moe_combine(il, &sel, &weights, &downs);
             hip.upload_f32(&w.ffn, &ffn)?;
             hip.add_inplace(&w.ffn, &w.mixed, e)?;
