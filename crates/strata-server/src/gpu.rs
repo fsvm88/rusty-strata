@@ -159,6 +159,18 @@ enum Live {
     Qwen35(Box<Hybrid35Engine<'static>>),
 }
 
+/// Runs one expression on whichever device engine is live (every variant has the method). The match has no wildcard
+/// arm, so a new variant is a compile error here.
+macro_rules! each_live {
+    ($self:expr, $h:ident => $body:expr) => {
+        match $self {
+            Live::Dense($h) => $body,
+            Live::Qwen4($h) => $body,
+            Live::Qwen35($h) => $body,
+        }
+    };
+}
+
 impl Live {
     /// One token through the device; the logits of the position.
     fn step(&mut self, gpu: &Gpu, token: u32) -> Result<Vec<f32>, DeviceError> {
@@ -170,36 +182,20 @@ impl Live {
     }
 
     fn reset(&mut self) {
-        match self {
-            Self::Dense(h) => h.reset(),
-            Self::Qwen4(h) => h.reset(),
-            Self::Qwen35(h) => h.reset(),
-        }
+        each_live!(self, h => h.reset())
     }
 
     fn placement(&self) -> Placement {
-        match self {
-            Self::Dense(h) => h.placement(),
-            Self::Qwen4(h) => h.placement(),
-            Self::Qwen35(h) => h.placement(),
-        }
+        each_live!(self, h => h.placement())
     }
 
     fn layers(&self) -> usize {
-        match self {
-            Self::Dense(h) => h.layers(),
-            Self::Qwen4(h) => h.layers(),
-            Self::Qwen35(h) => h.layers(),
-        }
+        each_live!(self, h => h.layers())
     }
 
     /// Whether the device was lost (the sequence then runs on the CPU, S19-R065).
     fn lost(&self) -> bool {
-        match self {
-            Self::Dense(h) => h.device_lost().is_some(),
-            Self::Qwen4(h) => h.device_lost().is_some(),
-            Self::Qwen35(h) => h.device_lost().is_some(),
-        }
+        each_live!(self, h => h.device_lost().is_some())
     }
 
     /// The expert-cache counters since the last call (S23-R012); only the dense engines have an expert cache.
@@ -213,38 +209,22 @@ impl Live {
     /// The phase split of the per-token path since the last call (S23-R010). Every device engine times its per-token
     /// path (the dense, `qwen4exp` and `qwen35moe` engines); the server's decode timer reads it.
     fn take_phases(&mut self) -> Option<[f64; 4]> {
-        match self {
-            Self::Dense(h) => Some(h.take_phase_secs()),
-            Self::Qwen4(h) => Some(h.take_phase_secs()),
-            Self::Qwen35(h) => Some(h.take_phase_secs()),
-        }
+        each_live!(self, h => Some(h.take_phase_secs()))
     }
 
     fn split_k(&self) -> usize {
-        match self {
-            Self::Dense(h) => h.split_k(),
-            Self::Qwen4(h) => h.split_k(),
-            Self::Qwen35(h) => h.split_k(),
-        }
+        each_live!(self, h => h.split_k())
     }
 
     /// The tokens of the live sequence, in order.
     fn history(&self) -> &[u32] {
-        match self {
-            Self::Dense(h) => h.history(),
-            Self::Qwen4(h) => h.history(),
-            Self::Qwen35(h) => h.history(),
-        }
+        each_live!(self, h => h.history())
     }
 
     /// The KV bytes the sequence holds now, by place (S23-R018). Every device engine reports both places (the recurrent
     /// ones count their attention layers only).
     fn kv_usage(&self) -> KvUsage {
-        match self {
-            Self::Dense(h) => h.kv_usage(),
-            Self::Qwen4(h) => h.kv_usage(),
-            Self::Qwen35(h) => h.kv_usage(),
-        }
+        each_live!(self, h => h.kv_usage())
     }
 
     /// Whether this engine is one of the recurrent two (`qwen4exp`, `qwen35moe`): no `truncate_to`, so a prefix is

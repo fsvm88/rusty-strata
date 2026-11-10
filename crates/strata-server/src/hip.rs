@@ -80,75 +80,43 @@ enum LoadedModel {
     Dsv4x(HipDeepseek4x<'static>),
 }
 
+/// Runs one expression on whichever model is loaded (every variant has the method). The match has no wildcard arm, so
+/// a new variant is a compile error here.
+macro_rules! each_model {
+    ($self:expr, $m:ident => $body:expr) => {
+        match $self {
+            LoadedModel::Qwen3($m) => $body,
+            LoadedModel::Moe($m) => $body,
+            LoadedModel::Qwen35($m) => $body,
+            LoadedModel::Qwen4($m) => $body,
+            LoadedModel::Deepseek2($m) => $body,
+            LoadedModel::GptOss($m) => $body,
+            LoadedModel::Dsv4x($m) => $body,
+        }
+    };
+}
+
 impl LoadedModel {
     /// The KV bytes the sequence holds now, by place (S23-R018). Every family reports both places (the recurrent two
     /// count their attention layers only).
     fn kv_usage(&self) -> strata_engine::attention::KvUsage {
-        match self {
-            Self::Qwen3(m) => m.kv_usage(),
-            Self::Moe(m) => m.kv_usage(),
-            Self::Qwen35(m) => m.kv_usage(),
-            Self::Qwen4(m) => m.kv_usage(),
-            Self::Deepseek2(m) => m.kv_usage(),
-            Self::GptOss(m) => m.kv_usage(),
-            Self::Dsv4x(m) => m.kv_usage(),
-        }
+        each_model!(self, m => m.kv_usage())
     }
 
     fn forward(&mut self, token: u32) -> Result<Vec<f32>, strata_hip::HipError> {
-        match self {
-            Self::Qwen3(m) => m.forward(token),
-            Self::Moe(m) => m.forward(token),
-            Self::Qwen35(m) => m.forward(token),
-            Self::Qwen4(m) => m.forward(token),
-            Self::Deepseek2(m) => m.forward(token),
-            Self::GptOss(m) => m.forward(token),
-            Self::Dsv4x(m) => m.forward(token),
-        }
+        each_model!(self, m => m.forward(token))
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<(), strata_hip::HipError> {
-        match self {
-            Self::Qwen3(m) => m.prefill(tokens),
-            Self::Moe(m) => m.prefill(tokens),
-            Self::Qwen35(m) => m.prefill(tokens),
-            Self::Qwen4(m) => m.prefill(tokens),
-            Self::Deepseek2(m) => m.prefill(tokens),
-            Self::GptOss(m) => m.prefill(tokens),
-            Self::Dsv4x(m) => m.prefill(tokens),
-        }
+        each_model!(self, m => m.prefill(tokens))
     }
     fn reset(&mut self) {
-        match self {
-            Self::Qwen3(m) => m.reset(),
-            Self::Moe(m) => m.reset(),
-            Self::Qwen35(m) => m.reset(),
-            Self::Qwen4(m) => m.reset(),
-            Self::Deepseek2(m) => m.reset(),
-            Self::GptOss(m) => m.reset(),
-            Self::Dsv4x(m) => m.reset(),
-        }
+        each_model!(self, m => m.reset())
     }
     fn position(&self) -> usize {
-        match self {
-            Self::Qwen3(m) => m.position(),
-            Self::Moe(m) => m.position(),
-            Self::Qwen35(m) => m.position(),
-            Self::Qwen4(m) => m.position(),
-            Self::Deepseek2(m) => m.position(),
-            Self::GptOss(m) => m.position(),
-            Self::Dsv4x(m) => m.position(),
-        }
+        each_model!(self, m => m.position())
     }
     fn device_layers(&self) -> usize {
-        match self {
-            Self::Qwen3(m) => m.device_layers(),
-            Self::Moe(m) => m.device_layers(),
-            Self::Qwen35(m) => m.device_layers(),
-            Self::Qwen4(m) => m.device_layers(),
-            Self::Deepseek2(m) => m.device_layers(),
-            Self::GptOss(m) => m.device_layers(),
-            Self::Dsv4x(m) => m.device_layers(),
-        }
+        each_model!(self, m => m.device_layers())
     }
     /// The per-token phase split since the last call (S23-R010), for every HIP family. Each device run ends at a readback
     /// (a sync), so the host timer sees the device work. `qwen4exp` interleaves CPU layers with device layers (a
@@ -174,26 +142,10 @@ impl LoadedModel {
         }
     }
     fn total_layers(&self) -> usize {
-        match self {
-            Self::Qwen3(m) => m.total_layers(),
-            Self::Moe(m) => m.total_layers(),
-            Self::Qwen35(m) => m.total_layers(),
-            Self::Qwen4(m) => m.total_layers(),
-            Self::Deepseek2(m) => m.total_layers(),
-            Self::GptOss(m) => m.total_layers(),
-            Self::Dsv4x(m) => m.total_layers(),
-        }
+        each_model!(self, m => m.total_layers())
     }
     fn hip(&self) -> &Hip {
-        match self {
-            Self::Qwen3(m) => m.hip(),
-            Self::Moe(m) => m.hip(),
-            Self::Qwen35(m) => m.hip(),
-            Self::Qwen4(m) => m.hip(),
-            Self::Deepseek2(m) => m.hip(),
-            Self::GptOss(m) => m.hip(),
-            Self::Dsv4x(m) => m.hip(),
-        }
+        each_model!(self, m => m.hip())
     }
     /// One token with its residual stream (`qwen4exp` only).
     fn forward_residual(
