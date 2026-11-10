@@ -50,6 +50,10 @@ int main(int argc, char **argv) {
     llama_backend_init();
 
     struct llama_model_params mp = llama_model_default_params();
+    /* STRATA_ORACLE_NO_REPACK=1: no CPU weight repacking (it copies the expert tensors into anonymous memory, which a 150 GB file cannot afford) */
+    if (getenv("STRATA_ORACLE_NO_REPACK")) {
+        mp.use_extra_bufts = false;
+    }
     mp.n_gpu_layers = 0;
     struct llama_model *model = llama_model_load_from_file(argv[1], mp);
     if (!model) {
