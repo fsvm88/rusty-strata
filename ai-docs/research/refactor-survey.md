@@ -58,3 +58,24 @@ Facts: `strata-gpu` (wgpu/WGSL) and `strata-hip` (HIP/ROCm) are separate optiona
 ## 6. What this survey does not show
 
 The clone finder is line-based, not semantic; it will miss two implementations of the same algorithm written differently, and it flags legitimate parallel structure. The savings are estimates until a step is done and measured. Coverage does not include the 104 real-file tests, so the real coverage of the device paths is higher than the number above.
+
+## 7. Progress log (scope so far: everything except `strata-gpu` and `strata-hip`, which come after)
+
+Each row is one commit; the gate was `scripts/ci.sh` exit 0 plus the check named. Haiku sub-agents did the edits, the reviewer (Claude) re-ran every gate itself before committing.
+
+| Commit | Step | Result | Check |
+|---|---|---|---|
+| `234b07e` | 0: tests for `strata-cli/src/main.rs` | 21 sandboxed tests, main.rs 59.9 % -> 76.3 % lines | 144 cli tests pass; no production change |
+| `704d290` | 1: split `strata-cli/src/main.rs` | 2750 -> 419 lines in main.rs, 17 modules in `src/cmd/` | sorted-line proof: only 2 rustfmt re-wraps differ; `unsafe_policy` allowlist path updated |
+| `b6ff8d3` | 1: split `strata-server/src/lib.rs` | 3154 -> 84 lines, 18 modules, public API unchanged | sorted-line proof: only rustfmt re-wraps and 3 doc links differ |
+| `f9d5728` | safety net for step 3 | `engine_golden` recorder + `testdata/golden/engine_cpu_real.txt`: SHA-256 of logits of qwen3moe, qwen2moe, mixtral on the real files (batched prefill, all rows, 4 greedy steps); deterministic across runs | n/a (it is the check) |
+| `d890788` | 3: cluster A | `mixtral.rs`/`qwen2moe.rs`/`qwen3moe.rs` share one generic `MoeModel` (`moe_lm.rs`); 2150 -> 1695 lines (net -455 in `strata-engine/src`) | 18 real-file hashes bit-identical; llama.cpp synthetic oracle fixtures and f64 reference tests unchanged |
+| `cef7265` | 5: tests, `_reference` and `_real_oracle` trios | 1742 -> 1118 lines (`common/moe_trio.rs`) | test-name list (811) and spec coverage identical; mutation in `blocks.rs` fails all three archs |
+| `b7113ad` | 5: tests, `_oracle` and per-arch trios | 5261 -> 4634 lines (`moe_fixture`, `moe_engine`) | as above, plus SHA-256 of 80 fixture-builder outputs identical and numeric output identical |
+
+Decisions and honest limits:
+- **Step 2 (`upstream_env.rs`) skipped**: it is a generated, sorted list of 522 names with a drift test; moving it to a data file relocates the same lines and adds a parser. Not a code saving.
+- **Cluster B (`deepseek4.rs` + `deepseek41.rs`) deferred**: almost every function differs (V4.1 adds engram, history, teacher-forced paths), the saving is estimated at a few hundred lines, and a real-file golden run needs the 145 GB and 217 GB files. Revisit with a golden recorder for those two.
+- **Net lines so far** (source + tests, this scope): about -1700. The estimate in section 2 for cluster A was ~900 lines of source; the measured saving is 455 because most of the remaining code is arch-specific and doc comments were kept.
+- **Not covered by the golden check**: decode paths with MTP/speculation and non-F32 KV formats on the real files (the synthetic tests cover them). The golden hashes cover default-config logits only.
+- **Remaining in this scope**: the server test trio (`strata-server/tests/{mixtral,qwen2moe,qwen3moe}.rs`), `model.rs`/`model4.rs`, `deepseek2.rs`/`gptoss.rs`, `strata-server/tests/gpu_backed.rs` (device tests, so touch with `strata-gpu`). After that: `strata-gpu` and `strata-hip`.
