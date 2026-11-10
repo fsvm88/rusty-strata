@@ -17,6 +17,7 @@ pub mod mixtral;
 pub mod model;
 pub mod model4;
 pub mod moe;
+mod moe_lm;
 pub mod mtp;
 pub mod offload;
 pub mod ops;
