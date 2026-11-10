@@ -64,3 +64,62 @@ fn the_real_deepseek2_file_runs_on_the_hip_device_bit_for_bit() {
         "the HIP logits are not the CPU engine's (worst {worst:e})"
     );
 }
+
+// covers S24-R003
+#[test]
+#[ignore = "real 16 GB V3.2 file + HIP device + a token file; hand-run"]
+fn the_real_v32_indexer_selects_on_the_device_past_its_window_bit_for_bit() {
+    let (Some(path), Some(tokens)) = (
+        std::env::var_os("STRATA_REAL_DEEPSEEK2"),
+        std::env::var_os("STRATA_LLAMA_TOKENS"),
+    ) else {
+        eprintln!("SKIP: STRATA_REAL_DEEPSEEK2 / STRATA_LLAMA_TOKENS are not set");
+        return;
+    };
+    let budget_mib: u64 = std::env::var("STRATA_HIP_BUDGET_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6144);
+    let toks: Vec<u32> = std::fs::read_to_string(tokens)
+        .expect("token file")
+        .split_whitespace()
+        .map(|t| t.parse().unwrap())
+        .collect();
+    let set = GgufSet::open(std::path::Path::new(&path)).expect("open the real file");
+    let split = plan_split(&set, budget_mib << 20).expect("a layer fits the budget");
+    let cpu = Deepseek2::load(&set).expect("cpu model");
+    let top_k = cpu.hp.indexer.expect("a V3.2 file").top_k;
+    assert!(
+        toks.len() > top_k + 20,
+        "the prompt must pass the indexer's {top_k} cells"
+    );
+    // stops past the window: the indexer selects `top_k` of the cells there
+    let stops = [top_k - 1, top_k, top_k + 12, toks.len() - 1];
+    let mut st = cpu.new_state();
+    let mut dev = HipDeepseek2::load_split(
+        Hip::open().expect("HIP device"),
+        &set,
+        toks.len() + 8,
+        split,
+    )
+    .expect("HIP model");
+    eprintln!(
+        "HIP plan: {split} of {} layers; {} tokens, stops {stops:?}",
+        cpu.hp.n_layer,
+        toks.len()
+    );
+    let mut at = 0;
+    for &stop in &stops {
+        let want = cpu.forward_batch(&mut st, &toks[at..=stop]).expect("cpu");
+        dev.prefill(&toks[at..stop]).expect("hip prefill");
+        let got = dev.forward(toks[stop]).expect("hip");
+        let bad = want
+            .iter()
+            .zip(&got)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        eprintln!("position {stop}: {bad} logits differ");
+        assert_eq!(bad, 0, "position {stop}");
+        at = stop + 1;
+    }
+}

@@ -18,7 +18,9 @@ llama.cpp in S17e-S17i).
   (`deepseek2_hip.rs`; skips without a device).
 - **S24-R003 deepseek2 engine, real file:** the real DeepSeek-Coder-V2-Lite Q4_K_M file (Q4_K attention and experts, Q5_0/Q8_0 down experts,
   Q6_K head) with all 27 layers on the device (`plan_split`, 11000 MiB budget) is bit-identical to the CPU engine on five tokens, worst logit
-  difference 0 (`deepseek2_real_hip.rs`, hand-run).
+  difference 0 (`deepseek2_real_hip.rs`, hand-run). The real V3.2 4-layer Q8_0 file (16 GB; 3 of 4 layers fit the 11000 MiB budget, the indexer's
+  matrices included) is bit-identical on five tokens, and on a 2100-token prompt (seed 32) at positions 2047, 2048, 2060 and 2099, where the indexer
+  selects 2048 of the cells on the host (`the_real_v32_indexer_selects_on_the_device_past_its_window_bit_for_bit`, 358 s).
 - **S24-R004 deepseek2 in the server:** `HipEngine` loads `deepseek2` and `deepseek32` files (`LoadedModel::Deepseek2`, layer split by `plan_split`
   under the VRAM budget), serves them through the `Engine` trait with greedy text equal to the CPU engine's, prefix reuse by position rollback
   (`truncate_to` on the host cache) and slot files (the host `SeqState`, `Slot::encode_deepseek2`) on the synthetic V2, lite, V3 and V3.2
@@ -68,7 +70,6 @@ llama.cpp in S17e-S17i).
 ## Open
 - Token-batched prefill on the device for deepseek2/32/gpt-oss (they feed one token at a time; gpt-oss prefill is level with the CPU's batched prefill).
 - Fewer host round trips per layer for gpt-oss (about 4 syncs per layer; 42 ms per token against a few milliseconds of weight reads).
-- The real V3.2 4-layer file (16 GB Q8_0) on the device; only synthetic files exercise the indexer matrices there.
 - The device head for deepseek2 (the head stays on the CPU engine).
 
 ## Plan notes (kept from the start; see the items above for what was built)
