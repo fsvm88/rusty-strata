@@ -85,12 +85,13 @@ struct Work {
     sgate: Buffer,
     sup: Buffer,
     logits: Buffer,
+    out: Buffer,
     q8d: Buffer,
     q8s: Buffer,
 }
 
-/// The number of leading layers whose device weights fit `budget` bytes (a 64 MiB scratch allowance included; the embedding, the
-/// head and the host-side absorbed attention tensors are not counted, they stay with the CPU engine). `n_layer` when the whole
+/// The number of leading layers whose device weights fit `budget` bytes (a 64 MiB scratch allowance included, the head counted when the
+/// whole stack fits; the embedding and the host-side absorbed attention tensors are not counted, they stay with the CPU engine). `n_layer` when the whole
 /// stack fits.
 ///
 /// # Errors
@@ -102,6 +103,12 @@ pub fn plan_split(set: &GgufSet, budget: u64) -> Result<usize, HipError> {
             (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
         })
     };
+    let head = bytes("output_norm.weight")
+        + if set.tensor_info("output.weight").is_some() {
+            bytes("output.weight")
+        } else {
+            bytes("token_embd.weight")
+        };
     let mut used = 64u64 << 20;
     for il in 0..cpu.hp.n_layer {
         let mut layer = 0u64;
@@ -129,7 +136,8 @@ pub fn plan_split(set: &GgufSet, budget: u64) -> Result<usize, HipError> {
         ] {
             layer += bytes(&format!("blk.{il}.{s}"));
         }
-        if used + layer > budget {
+        let last = il + 1 == cpu.hp.n_layer;
+        if used + layer + if last { head } else { 0 } > budget {
             if il == 0 {
                 return Err(HipError::Unsupported(format!(
                     "one deepseek2 layer needs {layer} bytes and the HIP budget is {budget}"
@@ -148,6 +156,8 @@ pub struct HipDeepseek2<'a> {
     cpu: Deepseek2<'a>,
     state: SeqState,
     layers: Vec<DLayer>,
+    /// The output norm and matrix, on the device when every layer is.
+    head: Option<(Buffer, Mat)>,
     work: Work,
     pos: usize,
     context: usize,
@@ -269,8 +279,22 @@ impl<'a> HipDeepseek2<'a> {
             sgate: f(shared)?,
             sup: f(shared)?,
             logits: f(hp.n_expert)?,
+            out: f(hp.n_vocab)?,
             q8d: hip.alloc(wide.div_ceil(32) * 2)?,
             q8s: hip.alloc(wide.div_ceil(32) * 32)?,
+        };
+        let head = if split == hp.n_layer {
+            let output = if set.tensor_info("output.weight").is_some() {
+                "output.weight"
+            } else {
+                "token_embd.weight"
+            };
+            Some((
+                f32_buffer_of(&hip, &f32_vec(set, "output_norm.weight", e)?)?,
+                Mat::load(&hip, set, output, e, hp.n_vocab, 1)?,
+            ))
+        } else {
+            None
         };
         let state = cpu.new_state_with(hip.kv_format());
         Ok(Self {
@@ -278,6 +302,7 @@ impl<'a> HipDeepseek2<'a> {
             cpu,
             state,
             layers,
+            head,
             work,
             pos: 0,
             context,
@@ -444,6 +469,18 @@ impl<'a> HipDeepseek2<'a> {
         self.hip.upload_f32(&self.work.x, &row)?;
         self.device_layers_step(pos)?;
         let n = self.cpu.hp.n_layer;
+        if let Some((norm, output)) = &self.head {
+            self.pos += 1;
+            self.state.pos = self.pos as u32;
+            if !want_logits {
+                return Ok(Vec::new());
+            }
+            let w = &self.work;
+            self.hip
+                .rms_norm(&w.x, norm, self.cpu.hp.n_embd, self.cpu.hp.eps, &w.cur)?;
+            Self::mv(&self.hip, w, output, &w.cur, &w.out)?;
+            return self.hip.download_f32(&w.out, self.cpu.hp.n_vocab);
+        }
         let mut hidden = self.hip.download_f32(&self.work.x, self.cpu.hp.n_embd)?;
         if self.layers.len() < n {
             hidden = self

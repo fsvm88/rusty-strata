@@ -68,9 +68,9 @@ llama.cpp in S17e-S17i).
   feature, and a model small enough to sit mostly in video memory (none is on this machine) would be the case to measure.
 
 ## Open
+(Done since: the deepseek2 output head moved to the device when every layer is on it,: real DeepSeek-Coder-V2-Lite decode 29.9 -> 34.3 tok/s, still bit-identical; V4.1 offload measured warm and alternating at 1.33 tok/s decode against the CPU engine's 1.62, about 18% slower, like V4.)
 - Token-batched prefill on the device for deepseek2/32/gpt-oss (they feed one token at a time; gpt-oss prefill is level with the CPU's batched prefill).
 - Fewer host round trips per layer for gpt-oss (about 4 syncs per layer; 42 ms per token against a few milliseconds of weight reads).
-- The device head for deepseek2 (the head stays on the CPU engine).
 
 ## Plan notes (kept from the start; see the items above for what was built)
 
