@@ -1,7 +1,6 @@
 # S24 HIP device paths for gpt-oss and the DeepSeek architectures (ADR 0025)
 
-Status: **in progress.** Built: the shared kernels (R001) and the `deepseek2` / `deepseek32` engine in `strata-hip` (R002, R003; not yet
-wired into the server or `--device hip`). Everything under "Plan" is not built.
+Status: **in progress** (deepseek2/deepseek32 done). Built: the shared kernels (R001) and the `deepseek2` / `deepseek32` engine in `strata-hip` (R002, R003) wired into the server and `--device hip` (R004). Everything under "Plan" is not built.
 
 HIP only (`strata-hip`, gfx1201); the wgpu engine keeps refusing these architectures by name. Evidence bar: HIP logits equal the CPU engine
 bit for bit on every synthetic variant fixture and on real-file tokens (ADR 0025). The CPU engine is the oracle (it is checked against
@@ -19,10 +18,21 @@ llama.cpp in S17e-S17i).
   (`deepseek2_hip.rs`; skips without a device).
 - **S24-R003 deepseek2 engine, real file:** the real DeepSeek-Coder-V2-Lite Q4_K_M file (Q4_K attention and experts, Q5_0/Q8_0 down experts,
   Q6_K head) with all 27 layers on the device (`plan_split`, 11000 MiB budget) is bit-identical to the CPU engine on five tokens, worst logit
-  difference 0 (`deepseek2_real_hip.rs`, hand-run). Speed is not yet measured.
+  difference 0 (`deepseek2_real_hip.rs`, hand-run).
+- **S24-R004 deepseek2 in the server:** `HipEngine` loads `deepseek2` and `deepseek32` files (`LoadedModel::Deepseek2`, layer split by `plan_split`
+  under the VRAM budget), serves them through the `Engine` trait with greedy text equal to the CPU engine's, prefix reuse by position rollback
+  (`truncate_to` on the host cache) and slot files (the host `SeqState`, `Slot::encode_deepseek2`) on the synthetic V2, lite, V3 and V3.2
+  files (`crates/strata-server/tests/hip_deepseek2.rs`). The wgpu engine (`--device gpu`) still refuses these architectures by name.
+  No per-expert placement, KV window or lookup/MTP drafts for them (those options are refused or ignored as for the other HIP families
+  where they do not apply).
+- **Measured (`strata bench`, DeepSeek-Coder-V2-Lite Q4_K_M, 128-token prompt, 32 generated, 2 reps, RX 9070 XT, 8 threads
+  pinned to one CCD, all 27 layers on the device):** decode 29.9 tok/s against the CPU engine's 15.1; prefill 39.4 tok/s against the CPU
+  engine's 22.6. The device path runs the prompt one token at a time (no token batching yet); the attention core and the routing are on
+  the host, so each layer costs two host round trips. A 1.7-2x gain on this file; no further tuning done.
 
 ## Plan (not built beyond the items above)
 
-1. `deepseek2` and `deepseek32`: engine built (R002, R003); to do: the server and `--device hip` wiring, speed.
+1. `deepseek2` and `deepseek32`: built (R002-R004). Open: token-batched prefill on the device, a real V3.2 file (only synthetic and the 16 GB
+   4-layer Q8_0 file exist locally; the 4-layer file has not been run on the device), moving the head to the device.
 3. `gpt-oss`: biased matvecs, sink attention and the window on the host core or a device kernel, `swiglu_oai`.
 4. `deepseek4` / `deepseek41`: matrices on the device, the compressors, Engram, kv sources and hyper-connection on the host.

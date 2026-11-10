@@ -50,7 +50,7 @@ MIT, the llama.cpp fork vendored by upstream Strata): `src/models/deepseek32.cpp
   rope on the indexer key (483 and 580), no LayerNorm bias (194). **Not detected:** dropping the `1/sqrt(indexer_dim * indexer_heads)` weight
   scale (it cannot change a ranking, so it cannot change a result).
 - **S17g-R011 Registry and server:** `general.architecture = deepseek32` resolves to `Arch::Deepseek32`; the CPU server engine runs it; the
-  device engines refuse it by name.
+  the HIP engine runs it (S24; synthetic only), the wgpu engine refuses it by name.
 - **S17g-R006 Session files:** as S17f-R012; the key row is `kv_lora + rope + indexer_dim` wide, so a V3 file cannot be bound to a V3.2 model.
 
 ## Unknowns and limits (honest state)

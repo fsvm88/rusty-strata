@@ -25,3 +25,5 @@ round trips would cost more than they save; kept for V4/V4.1 where the core is s
 
 **Invalidated if** a kernel cannot reproduce the CPU's summation order (then that tensor type stays on the CPU and the engine refuses
 the file by name, as the legacy Q4_0..Q5_1 kinds do today), or if the layer split gives no speed-up on any real file.
+
+**Progress.**: `deepseek2`/`deepseek32` done on HIP (S24-R001..R004).

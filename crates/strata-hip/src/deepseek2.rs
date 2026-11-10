@@ -452,6 +452,7 @@ impl<'a> HipDeepseek2<'a> {
                 .map_err(model_error)?;
         }
         self.pos += 1;
+        self.state.pos = self.pos as u32;
         if want_logits {
             self.cpu.head(&hidden).map_err(model_error)
         } else {
@@ -465,6 +466,63 @@ impl<'a> HipDeepseek2<'a> {
     /// [`HipError::Invalid`] for a token outside the vocabulary or a full context; any device error.
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, HipError> {
         self.step(token, true)
+    }
+
+    /// Rolls the sequence back to its first `n` positions (rejected drafts, prefix reuse). The latent cache is the host's, so this
+    /// truncates it; no device state depends on the position.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `n` is past the current position.
+    pub fn truncate_to(&mut self, n: usize) -> Result<(), HipError> {
+        if n > self.pos {
+            return Err(HipError::Invalid(format!(
+                "cannot roll back to {n}: the position is {}",
+                self.pos
+            )));
+        }
+        let width = self.cpu.cache_row_width();
+        for l in &mut self.state.layers {
+            if let strata_engine::model::LayerState::Attn(c) = l {
+                c.truncate(n * width, n);
+            }
+        }
+        self.state.pos = n as u32;
+        self.pos = n;
+        Ok(())
+    }
+
+    /// The whole sequence as one host state, for a slot file or a saved session.
+    ///
+    /// # Errors
+    /// Never (the signature matches the other families').
+    pub fn slot_state(&self) -> Result<SeqState, HipError> {
+        Ok(self.state.clone())
+    }
+
+    /// Installs a state from [`Self::slot_state`] or a decoded slot.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a state longer than the context.
+    pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
+        let pos = state.pos as usize;
+        if pos > self.context {
+            return Err(HipError::Invalid(format!(
+                "a state of {pos} positions does not fit the context {}",
+                self.context
+            )));
+        }
+        self.state = state;
+        self.pos = pos;
+        Ok(())
+    }
+
+    /// The KV bytes held now: all on the host (the latent cache is the host state's).
+    #[must_use]
+    pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
+        strata_engine::attention::KvUsage {
+            device: None,
+            host: Some(self.state.bytes() as u64),
+        }
     }
 
     /// Consumes `tokens` without computing logits.
