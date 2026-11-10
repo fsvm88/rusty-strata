@@ -26,7 +26,7 @@ Engine boundary: the server talks to the `Engine` trait, so tests run against `M
 ## Observability (as built, ADR 0020, S23)
 
 - **Logging init:** `strata-server/src/logging.rs` (`build`/`init`, `LogConfig::from_config`, `LogGuard`), called by `strata serve` and `strata launch` in `strata-cli`. The only `tracing-subscriber` user; the `tracing` facade is in `strata-server`, `strata-gpu` and `strata-cli`.
-- **Spans and events:** `load{model}` (`strata::load`), `request{request_id,path,model}` (`strata::request`, entered on the generation worker in `strata-server/src/lib.rs`), `prefill`/`decode` (`strata::engine`) in `cpu.rs`, `gpu.rs` and `hip.rs`; `strata::http` in the router guard; `strata::device` and `strata::cache` in the device and cache paths.
+- **Spans and events:** `load{model}` (`strata::load`), `request{request_id,path,model}` (`strata::request`, entered on the generation worker in `strata-server/src/generation.rs`), `prefill`/`decode` (`strata::engine`) in `cpu.rs`, `gpu.rs` and `hip.rs`; `strata::http` in the router guard; `strata::device` and `strata::cache` in the device and cache paths.
 - **Step stats:** `StepStats`, `Phase`, `Timed` and `LoadInfo` in `strata-server/src/engine.rs`, carried in `GenStats.steps`. The engine crates (`strata-engine`, `strata-gguf`, `strata-tok`) have no tracing and no timers; the CPU engine is timed only as a whole call.
 - **Metrics:** `strata-server/src/metrics.rs` renders `/metrics` by hand (the vLLM-named series and the `strata:` families, with the histogram buckets); the state lives in its `Metrics` struct.
 - **Per-request records:** `strata-server/src/request_log.rs` (`[metrics] file`): a bounded queue and one writer thread, off the request path; `Metrics::end` submits the record.
