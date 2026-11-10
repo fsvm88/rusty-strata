@@ -10,3 +10,7 @@ Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/R
 - Hardware note: the machine reset itself on an uncorrected CPU machine check (AMD data fabric sync flood, MC5 execution unit on CPU 2; an earlier UMC UECC). User chose to watch for recurrence. If it recurs, `sudo sqlite3 /var/lib/rasdaemon/ras-mc_event.db 'select * from mce_record'` and the "Previous system reset reason" line in `journalctl -k -b 0`. After a crash, `target/release/strata` and incremental artifacts may be corrupt: delete and rebuild.
 - Test rules: VRAM cap 12 GB; real-file runs one at a time with `--exact`; `strata.service` is never stopped for experiments; give any temporary worktree its own `CARGO_TARGET_DIR`. Real models in `/data/rusty-strata-models` (~630 GB, user's, do not delete).
 - Cleanup done: 27 merged `worktree-agent-*` branches deleted (the worktree dirs were already gone), `target/debug/incremental` (18 GB), `dist/` tarball, `.claude/delegate/` briefs and `/tmp/strata-*` test debris removed. Nothing else pending.
+
+## Refactor second pass (evening)
+- Progress and every commit: `ai-docs/research/refactor-survey.md` section 8. HEAD after `792720b` + the docs commit; `scripts/ci.sh` exit 0.
+- Next: HIP source dedup (macro for identical method blocks, dead FFI functions), brief already written; a Haiku agent hit the spend limit before editing anything. Then the open list in section 8.

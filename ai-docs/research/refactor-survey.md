@@ -79,3 +79,24 @@ Decisions and honest limits:
 - **Net lines so far** (source + tests, this scope): about -1700. The estimate in section 2 for cluster A was ~900 lines of source; the measured saving is 455 because most of the remaining code is arch-specific and doc comments were kept.
 - **Not covered by the golden check**: decode paths with MTP/speculation and non-F32 KV formats on the real files (the synthetic tests cover them). The golden hashes cover default-config logits only.
 - **Remaining in this scope**: the server test trio (`strata-server/tests/{mixtral,qwen2moe,qwen3moe}.rs`), `model.rs`/`model4.rs`, `deepseek2.rs`/`gptoss.rs`, `strata-server/tests/gpu_backed.rs` (device tests, so touch with `strata-gpu`). After that: `strata-gpu` and `strata-hip`.
+
+## 8. Second pass (after a fresh index and clone scan of the whole tree)
+
+Method: `codebase-memory-mcp` index (17,001 nodes), a stricter clone finder (8 normalised lines, windows of at least 120 characters: 6.8 % of source and 6.5 % of test lines repeated), byte-identical function bodies (138 groups, 2,740 removable lines, 615 in `src/`) and a name-count scan for definitions with no reference. Haiku sub-agents did the edits; the reviewer read each diff and re-ran the gate before each commit. Gate for every row: `scripts/ci.sh` exit 0 (1,460 default + 621 device tests) or the crate-level equivalent named, and for test changes an identical `cargo nextest list` (1,542 lines) and identical `xtask spec-coverage` output.
+
+| Commit | What | Result | Check / limit |
+|---|---|---|---|
+| `4d00686` | `deepseek41.rs` shares `per_layer_f32`, `embed`, layer rope, rope tail, sinkhorn and `hc_post` with `deepseek4.rs` | one body each, but net only -17 lines (the methods sit on two different structs, so each side keeps a wrapper). `hc_tensors` and `out_proj_chunk` left: they use each file's private structs | synthetic tests only; the real-file oracles were **not** re-run |
+| `2865599` | 18 functions with no caller removed (engine 2, gpu 6, cli 1, server 2, hip 7) | -291 lines | ci.sh |
+| `6b5824e` | `strata-hip/tests/common/` (new) | 11,811 -> 10,820 test lines | 122 passed, names identical |
+| `78d4668` | `strata-server/tests/common/` (new) | 21,468 -> 21,089 | ci.sh, names identical |
+| `ca8d7e7` | server per-arch test files share bodies (`common/arch.rs`, `common/hip.rs`) | 1,348 -> 988 | 477 passed with gpu+hip |
+| `d2abec2` | engine llama.cpp oracle tests share `common/oracle.rs` | 20,602 -> 20,194 | 372 passed; bodies of ignored real-file tests not parametrised (cannot be run here) |
+| `07ef1b5` | `strata-gpu/tests/common/shared.rs` (new) | 23,841 -> 23,555 | ci.sh; every merged constant checked to have one value; `hybrid35`/`hybrid4` test bodies left (they differ in types) |
+| `792720b` | `SeqLm` trait (`strata-engine/src/seq_lm.rs`): the server CPU engine holds eight families as `Box<dyn SeqLm>` and `qwen4exp` on its own | `cpu.rs` 1,264 -> 1,095, +107 for the trait | ci.sh; per-arch generate and session tests run through the trait |
+
+Net of this pass so far: 139 files, +2,848 / -5,626 lines.
+
+Open after this pass:
+- **HIP source** (`strata-hip/src`): identical method blocks across `moe.rs`, `qwen3moe.rs`, `model35.rs`, `model4.rs` (session state, expert bookkeeping) and the C/FFI functions left without a Rust caller by `2865599`. Not done yet.
+- **Not attempted, needs a decision or a stronger gate:** folding HIP `qwen3moe.rs` into `moe.rs` as a third family (about 1,000 parallel lines, but it is the tuned device path: needs real-file bit-identity and `strata bench` before and after); making the single-row HIP wrappers call the `_rows` kernels (they are different GPU kernels, so it changes which kernel the validated decode path runs); the dispatch enums in `strata-server/src/{hip,gpu}.rs` (they hold different device types, no shared trait yet); WGSL `_t` shader variants; `tools/oracle` C sources (no automated check covers them).
