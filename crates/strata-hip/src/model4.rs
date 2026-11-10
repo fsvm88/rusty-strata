@@ -16,8 +16,8 @@ use strata_engine::model4::{PleHp, Qwen4Exp};
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::expert_place;
+use crate::mat::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
 use crate::model35::Moe35;
-use crate::qwen3moe::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
 use crate::shared_impl::{expert_slots_fn, take_expert_stats_fn, take_route_counts_fn};
 use crate::{
     Buffer, ExpertCount, ExpertStats, Hip, HipError, RouteCounts, f32_buffer, f32_buffer_of,
@@ -776,7 +776,7 @@ impl<'a> HipQwen4<'a> {
             up: Mat::load(&hip, set, "output_hc_up.weight", h.rank, h.hc * h.n_embd, 1)?,
             inject: None,
         };
-        let tok_kind_exact = crate::qwen3moe::exact_kind(tok_kind);
+        let tok_kind_exact = crate::mat::exact_kind(tok_kind);
         let output = if set.tensor_info("output.weight").is_some() {
             Mat::load(&hip, set, "output.weight", h.n_embd, h.n_vocab, 1)?
         } else {

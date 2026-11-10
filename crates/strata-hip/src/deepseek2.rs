@@ -2,7 +2,7 @@
 //!
 //! The layers in `0..split` run their matrix products on the device: the query and latent key/value projections (and the
 //! V3.2 indexer's), `wo`, the router, the dense or shared and routed experts, all through the exact kernels of
-//! [`Mat`](crate::qwen3moe::Mat) (the CPU engine's summation order). The **stateful core of the attention** (rope, the latent
+//! [`Mat`](crate::mat::Mat) (the CPU engine's summation order). The **stateful core of the attention** (rope, the latent
 //! cache, the indexer's selection, the per-head absorbed products) and the **routing** stay on the host and are the CPU
 //! engine's own code ([`Deepseek2::attend_projected`], [`Deepseek2::route_logits`]), so those parts are bit-identical by
 //! construction; the cache lives in the host [`SeqState`]. The remaining layers and the head run on the CPU engine.
@@ -14,7 +14,7 @@ use strata_engine::deepseek2::{AttnProjections, Deepseek2};
 use strata_engine::model::SeqState;
 use strata_gguf::GgufSet;
 
-use crate::qwen3moe::{Mat, f32_vec, model_error};
+use crate::mat::{Mat, f32_vec, model_error};
 use crate::shared_impl::{install_slot_state_fn, kv_usage_fn, prefill_dense_fn};
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
@@ -181,7 +181,7 @@ struct ChunkWork {
 }
 
 /// Tokens per chunk of the batched prefill.
-const CHUNK: usize = crate::qwen3moe::CHUNK_ROWS;
+const CHUNK: usize = crate::mat::CHUNK_ROWS;
 
 /// A non-owning view of `n` f32 values at `at` values into `b`.
 fn view(b: &Buffer, at: usize, n: usize) -> std::mem::ManuallyDrop<Buffer> {

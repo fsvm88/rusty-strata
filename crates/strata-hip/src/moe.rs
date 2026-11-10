@@ -24,7 +24,7 @@ use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::dense_seq::Kv;
 use crate::expert_place;
-use crate::qwen3moe::{CHUNK_ROWS, ChunkDims, ChunkWork, Mat, f32_vec, model_error, silu_mul_rows};
+use crate::mat::{CHUNK_ROWS, ChunkDims, ChunkWork, Mat, f32_vec, model_error, silu_mul_rows};
 use crate::shared_impl::{
     expert_slots_fn, forward_fn, prefill_moe_fn, session_state_methods, take_expert_stats_fn,
     take_route_counts_fn,

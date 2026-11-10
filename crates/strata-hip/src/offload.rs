@@ -17,7 +17,7 @@ use strata_engine::model::{ModelError, SeqState};
 use strata_engine::offload::{MatvecOffload, Registration, register};
 use strata_gguf::{GgmlType, GgufSet};
 
-use crate::qwen3moe::{Mat, exact_kind, model_error};
+use crate::mat::{Mat, exact_kind, model_error};
 use crate::shared_impl::{install_slot_state_fn, kv_usage_fn};
 use crate::{Buffer, Hip, HipError, f32_buffer};
 

@@ -21,11 +21,11 @@ pub use batch::{RowSel, RowsAct};
 pub use expert_place::{DEFAULT_SEGMENT_BYTES, MIN_SEGMENT_BYTES};
 pub use kvfmt::KvSide;
 pub(crate) mod dense_seq;
+mod mat;
 pub mod model35;
 pub mod model4;
 pub mod moe;
 pub mod offload;
-pub mod qwen3moe;
 mod shared_impl;
 
 use std::ffi::CStr;

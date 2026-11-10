@@ -8,7 +8,7 @@ reasoning over the code, not from a run. Nothing here is measured.
 
 ## 1. How an expert address is computed today
 
-- The only stride is `Mat::per_expert = rows * row_bytes(kind, cols)` (`crates/strata-hip/src/qwen3moe.rs:137`, field at
+- The only stride is `Mat::per_expert = rows * row_bytes(kind, cols)` (`crates/strata-hip/src/qwen3moe.rs:137`, since renamed `mat.rs`, field at
   :58). `Mat::row_bytes` is `(cols / block_elems) * block_bytes` (`qwen3moe.rs:64`).
 - A routed tensor is one buffer holding `experts` copies back to back (`qwen3moe.rs:138-140` checks the byte count).
   Expert `e` lives at byte offset `e * per_expert` from the buffer base. Nothing else in the engine stores an expert address.

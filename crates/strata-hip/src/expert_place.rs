@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use strata_engine::expert_plan::{self, Profile};
 use strata_gguf::GgufSet;
 
-use crate::qwen3moe::Mat;
+use crate::mat::Mat;
 use crate::{Buffer, ExpertStats, Hip, HipError, RouteCounts};
 
 /// The segment size of the per-expert placement by default (S08-R016, ADR 0021 Q9).
@@ -375,7 +375,7 @@ fn routed_geometry(set: &GgufSet, name: &str, n_expert: usize) -> Result<MatGeom
     }
     let (cols, rows) = (info.dims[0] as usize, info.dims[1] as usize);
     let kind = info.ty;
-    if !crate::qwen3moe::exact_kind(kind) {
+    if !crate::mat::exact_kind(kind) {
         return Err(HipError::Unsupported(format!(
             "{name}: weight kind {} has no HIP kernel",
             kind.name()

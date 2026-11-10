@@ -11,7 +11,7 @@ use strata_engine::gptoss::GptOss;
 use strata_engine::model::SeqState;
 use strata_gguf::GgufSet;
 
-use crate::qwen3moe::{Mat, f32_vec, model_error};
+use crate::mat::{Mat, f32_vec, model_error};
 use crate::shared_impl::{install_slot_state_fn, kv_usage_fn, prefill_dense_fn};
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
@@ -85,7 +85,7 @@ struct ChunkWork {
 }
 
 /// Tokens per chunk of the batched prefill (the matrices' batched kernels hold at most this many rows).
-const CHUNK: usize = crate::qwen3moe::CHUNK_ROWS;
+const CHUNK: usize = crate::mat::CHUNK_ROWS;
 
 /// A non-owning view of `n` f32 values at `at` values into `b`.
 fn view(b: &Buffer, at: usize, n: usize) -> std::mem::ManuallyDrop<Buffer> {
