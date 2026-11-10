@@ -9,42 +9,25 @@ mod engine_common;
 
 mod common;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 
-use common::generation::{PROMPT, greedy};
+use common::arch::{
+    greedy_run, refuses_mtp, saves_and_restores_through_the_cpu_engine,
+    serve_generates_engine_greedy, tokenizer_meta, write_fixture,
+};
+use common::generation::PROMPT;
 use strata_engine::qwen2moe::Qwen2Moe;
-use strata_gguf::{GgufSet, Value};
-use strata_server::cpu::CpuEngine;
-use strata_server::engine::Engine;
+use strata_gguf::GgufSet;
 
 /// Writes the tiny qwen2moe model, with a tokenizer and chat template (the CPU engine needs both), to a unique file.
 fn fixture(tag: &str) -> PathBuf {
-    let tokens: Vec<Value> = ["a", "b", "ab", "<unused>"]
-        .iter()
-        .map(|t| Value::Str((*t).into()))
-        .collect();
     let bytes = engine_common::tiny_qwen2moe_opts(
         11,
         &engine_common::Qwen2Opts {
-            meta: vec![
-                ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
-                ("tokenizer.ggml.pre".into(), Value::Str("qwen35".into())),
-                ("tokenizer.ggml.tokens".into(), Value::Array(tokens)),
-                (
-                    "tokenizer.ggml.merges".into(),
-                    Value::Array(vec![Value::Str("a b".into())]),
-                ),
-                (
-                    "tokenizer.chat_template".into(),
-                    Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
-                ),
-            ],
+            meta: tokenizer_meta(),
             ..engine_common::Qwen2Opts::default()
         },
     );
-    let path = std::env::temp_dir().join(format!("strata-q2srv-{tag}-{}.gguf", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    path
+    write_fixture(&format!("strata-q2srv-{tag}"), &bytes)
 }
 
 /// The greedy continuation computed by the engine alone (no server, no cache, no chunking beyond the prompt).
@@ -52,84 +35,30 @@ fn engine_greedy(path: &Path, n: usize) -> Vec<u32> {
     let set = GgufSet::open(path).unwrap();
     let m = Qwen2Moe::load(&set).unwrap();
     let mut st = m.new_state();
-    let mut logits = m.forward_batch(&mut st, &PROMPT).unwrap();
-    let mut out = Vec::new();
-    for _ in 0..n {
-        let mut best = 0usize;
-        for (i, &v) in logits.iter().enumerate() {
-            if v > logits[best] {
-                best = i;
-            }
-        }
-        out.push(best as u32);
-        logits = m.forward(&mut st, best as u32).unwrap();
-    }
-    out
+    greedy_run(
+        &m,
+        &mut st,
+        &PROMPT,
+        n,
+        |m, s, t| m.forward_batch(s, t).unwrap(),
+        |m, s, t| m.forward(s, t).unwrap(),
+    )
 }
 
 // covers S17c-R010
 #[test]
 fn serve_generates_the_engine_greedy_tokens() {
-    let path = fixture("gen");
-    let e = CpuEngine::open_lazy(&path, "m", 1024).unwrap();
-    let mut out = Vec::new();
-    e.generate(
-        &greedy(6, PROMPT.to_vec()),
-        &AtomicBool::new(false),
-        &mut |t| out.push(t),
-    )
-    .unwrap();
-    let want = engine_greedy(&path, 6);
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(out.len(), 6, "the fixture must generate a full reply");
-    assert_eq!(out, want);
+    serve_generates_engine_greedy(&fixture("gen"), engine_greedy);
 }
 
 // covers S17c-R010
 #[test]
 fn mtp_is_refused_for_qwen2moe_with_a_message() {
-    let path = fixture("refuse");
-    let e = CpuEngine::open_lazy(&path, "m", 1024).unwrap();
-    let mtp_msg = match e.with_mtp(&path) {
-        Err(err) => err.to_string(),
-        Ok(_) => panic!("--mtp must be refused for qwen2moe"),
-    };
-    std::fs::remove_file(&path).unwrap();
-    assert!(
-        mtp_msg.contains("qwen4exp") && mtp_msg.contains("qwen2moe"),
-        "{mtp_msg}"
-    );
+    refuses_mtp(&fixture("refuse"), "qwen2moe", &["qwen4exp", "qwen2moe"]);
 }
 
 // covers S17c-R010
 #[test]
 fn a_session_saves_and_restores_through_the_cpu_engine() {
-    let path = fixture("slot");
-    let e = CpuEngine::open_lazy(&path, "m", 1024).unwrap();
-    e.generate(
-        &greedy(2, PROMPT.to_vec()),
-        &AtomicBool::new(false),
-        &mut |_| {},
-    )
-    .unwrap();
-    let slot = std::env::temp_dir().join(format!("strata-q2srv-slot-{}.bin", std::process::id()));
-    let saved = e.slot_save(&slot).expect("the session must save");
-    assert_eq!(saved.tokens, PROMPT.len());
-    assert_eq!(std::fs::metadata(&slot).unwrap().len(), saved.bytes);
-    // a second engine restores the file, and serving the same prompt from the restored state produces the same tokens
-    let e2 = CpuEngine::open_lazy(&path, "m", 1024).unwrap();
-    let restored = e2.slot_restore(&slot).expect("the session must restore");
-    assert_eq!(restored.tokens, saved.tokens);
-    assert_eq!(restored.bytes, saved.bytes);
-    assert_eq!(restored.bytes, std::fs::metadata(&slot).unwrap().len());
-    let mut out = Vec::new();
-    e2.generate(
-        &greedy(2, PROMPT.to_vec()),
-        &AtomicBool::new(false),
-        &mut |t| out.push(t),
-    )
-    .unwrap();
-    assert_eq!(out, engine_greedy(&path, 2));
-    std::fs::remove_file(&path).unwrap();
-    std::fs::remove_file(&slot).unwrap();
+    saves_and_restores_through_the_cpu_engine("strata-q2srv", &fixture("slot"), engine_greedy);
 }

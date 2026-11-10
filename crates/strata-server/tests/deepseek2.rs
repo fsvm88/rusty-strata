@@ -12,11 +12,14 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+use common::arch::{
+    greedy_run, refuses_mtp, serve_generates_engine_greedy, tokenizer_meta, write_fixture,
+};
 use common::generation::{PROMPT, greedy};
 use strata_engine::deepseek2::Deepseek2;
 use strata_engine::deepseek4::Deepseek4;
 use strata_engine::deepseek41::Deepseek41;
-use strata_gguf::{GgufSet, Value};
+use strata_gguf::GgufSet;
 use strata_server::cpu::CpuEngine;
 use strata_server::engine::Engine;
 
@@ -26,34 +29,15 @@ fn fixture(tag: &str) -> PathBuf {
 }
 
 fn fixture_with(tag: &str, dsa: bool) -> PathBuf {
-    let tokens: Vec<Value> = ["a", "b", "ab", "<unused>"]
-        .iter()
-        .map(|t| Value::Str((*t).into()))
-        .collect();
     let bytes = engine_common::tiny_deepseek2_opts(
         11,
         &engine_common::Deepseek2Opts {
-            meta: vec![
-                ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
-                ("tokenizer.ggml.pre".into(), Value::Str("qwen35".into())),
-                ("tokenizer.ggml.tokens".into(), Value::Array(tokens)),
-                (
-                    "tokenizer.ggml.merges".into(),
-                    Value::Array(vec![Value::Str("a b".into())]),
-                ),
-                (
-                    "tokenizer.chat_template".into(),
-                    Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
-                ),
-            ],
+            meta: tokenizer_meta(),
             dsa,
             ..engine_common::Deepseek2Opts::default()
         },
     );
-    let path =
-        std::env::temp_dir().join(format!("strata-ds2srv-{tag}-{}.gguf", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    path
+    write_fixture(&format!("strata-ds2srv-{tag}"), &bytes)
 }
 
 /// The greedy continuation computed by the engine alone (no server, no cache, no chunking beyond the prompt).
@@ -61,50 +45,26 @@ fn engine_greedy(path: &Path, n: usize) -> Vec<u32> {
     let set = GgufSet::open(path).unwrap();
     let m = Deepseek2::load(&set).unwrap();
     let mut st = m.new_state();
-    let mut logits = m.forward_batch(&mut st, &PROMPT).unwrap();
-    let mut out = Vec::new();
-    for _ in 0..n {
-        let mut best = 0usize;
-        for (i, &v) in logits.iter().enumerate() {
-            if v > logits[best] {
-                best = i;
-            }
-        }
-        out.push(best as u32);
-        logits = m.forward(&mut st, best as u32).unwrap();
-    }
-    out
+    greedy_run(
+        &m,
+        &mut st,
+        &PROMPT,
+        n,
+        |m, s, t| m.forward_batch(s, t).unwrap(),
+        |m, s, t| m.forward(s, t).unwrap(),
+    )
 }
 
 // covers S17f-R011
 #[test]
 fn serve_generates_the_engine_greedy_tokens() {
-    let path = fixture("gen");
-    let e = CpuEngine::open_lazy(&path, "m", 1024).unwrap();
-    let mut out = Vec::new();
-    e.generate(
-        &greedy(6, PROMPT.to_vec()),
-        &AtomicBool::new(false),
-        &mut |t| out.push(t),
-    )
-    .unwrap();
-    let want = engine_greedy(&path, 6);
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(out.len(), 6, "the fixture must generate a full reply");
-    assert_eq!(out, want);
+    serve_generates_engine_greedy(&fixture("gen"), engine_greedy);
 }
 
 // covers S17f-R011
 #[test]
 fn mtp_is_refused_for_deepseek2_with_a_message() {
-    let path = fixture("refuse");
-    let e = CpuEngine::open_lazy(&path, "m", 1024).unwrap();
-    let mtp_msg = match e.with_mtp(&path) {
-        Err(err) => err.to_string(),
-        Ok(_) => panic!("--mtp must be refused for deepseek2"),
-    };
-    std::fs::remove_file(&path).unwrap();
-    assert!(mtp_msg.contains("qwen4exp"), "{mtp_msg}");
+    refuses_mtp(&fixture("refuse"), "deepseek2", &["qwen4exp"]);
 }
 
 // covers S17g-R011
@@ -128,33 +88,14 @@ fn v32_serves_the_engine_greedy_tokens() {
 
 /// The tiny deepseek4 model with the same tokenizer and template as [`fixture`].
 fn fixture_v4(tag: &str) -> PathBuf {
-    let tokens: Vec<Value> = ["a", "b", "ab", "<unused>"]
-        .iter()
-        .map(|t| Value::Str((*t).into()))
-        .collect();
     let bytes = engine_common::tiny_deepseek4_opts(
         13,
         &engine_common::Deepseek4Opts {
-            meta: vec![
-                ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
-                ("tokenizer.ggml.pre".into(), Value::Str("qwen35".into())),
-                ("tokenizer.ggml.tokens".into(), Value::Array(tokens)),
-                (
-                    "tokenizer.ggml.merges".into(),
-                    Value::Array(vec![Value::Str("a b".into())]),
-                ),
-                (
-                    "tokenizer.chat_template".into(),
-                    Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
-                ),
-            ],
+            meta: tokenizer_meta(),
             ..engine_common::Deepseek4Opts::default()
         },
     );
-    let path =
-        std::env::temp_dir().join(format!("strata-ds4srv-{tag}-{}.gguf", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    path
+    write_fixture(&format!("strata-ds4srv-{tag}"), &bytes)
 }
 
 // covers S17h-R011
@@ -175,18 +116,14 @@ fn v4_serves_the_engine_greedy_tokens_and_refuses_mtp() {
     let set = GgufSet::open(&path).unwrap();
     let m = Deepseek4::load(&set).unwrap();
     let mut st = m.new_state();
-    let mut logits = m.forward_batch(&mut st, &prompt).unwrap();
-    let mut want = Vec::new();
-    for _ in 0..5 {
-        let mut best = 0usize;
-        for (i, &v) in logits.iter().enumerate() {
-            if v > logits[best] {
-                best = i;
-            }
-        }
-        want.push(best as u32);
-        logits = m.forward(&mut st, best as u32).unwrap();
-    }
+    let want = greedy_run(
+        &m,
+        &mut st,
+        &prompt,
+        5,
+        |m, s, t| m.forward_batch(s, t).unwrap(),
+        |m, s, t| m.forward(s, t).unwrap(),
+    );
     assert_eq!(out.len(), 5);
     assert_eq!(out, want);
     assert!(e.with_mtp(&path).is_err(), "--mtp is refused");
@@ -361,33 +298,14 @@ fn v4_session_files_round_trip_across_a_block_boundary() {
 
 /// The tiny deepseek41 model with the same tokenizer and template as [`fixture`].
 fn fixture_v41(tag: &str) -> PathBuf {
-    let tokens: Vec<Value> = ["a", "b", "ab", "<unused>"]
-        .iter()
-        .map(|t| Value::Str((*t).into()))
-        .collect();
     let bytes = engine_common::tiny_deepseek41_opts(
         13,
         &engine_common::Deepseek41Opts {
-            meta: vec![
-                ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
-                ("tokenizer.ggml.pre".into(), Value::Str("qwen35".into())),
-                ("tokenizer.ggml.tokens".into(), Value::Array(tokens)),
-                (
-                    "tokenizer.ggml.merges".into(),
-                    Value::Array(vec![Value::Str("a b".into())]),
-                ),
-                (
-                    "tokenizer.chat_template".into(),
-                    Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
-                ),
-            ],
+            meta: tokenizer_meta(),
             ..engine_common::Deepseek41Opts::default()
         },
     );
-    let path =
-        std::env::temp_dir().join(format!("strata-ds41srv-{tag}-{}.gguf", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    path
+    write_fixture(&format!("strata-ds41srv-{tag}"), &bytes)
 }
 
 // covers S17i-R011
@@ -406,18 +324,14 @@ fn v41_serves_the_engine_greedy_tokens_and_refuses_mtp() {
     let set = GgufSet::open(&path).unwrap();
     let m = Deepseek41::load(&set).unwrap();
     let mut st = m.new_state();
-    let mut logits = m.forward_batch(&mut st, &prompt).unwrap();
-    let mut want = Vec::new();
-    for _ in 0..5 {
-        let mut best = 0usize;
-        for (i, &v) in logits.iter().enumerate() {
-            if v > logits[best] {
-                best = i;
-            }
-        }
-        want.push(best as u32);
-        logits = m.forward(&mut st, best as u32).unwrap();
-    }
+    let want = greedy_run(
+        &m,
+        &mut st,
+        &prompt,
+        5,
+        |m, s, t| m.forward_batch(s, t).unwrap(),
+        |m, s, t| m.forward(s, t).unwrap(),
+    );
     assert_eq!(out, want);
     assert!(e.with_mtp(&path).is_err(), "--mtp is refused");
     drop(set);

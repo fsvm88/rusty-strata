@@ -2,9 +2,12 @@
 //! it uses, so each helper is written once here rather than once per test file.
 #![allow(dead_code)]
 
+pub mod arch;
 pub mod generation;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(feature = "hip")]
+pub mod hip;
 pub mod http;
 pub mod logs;
 pub mod mcp;
