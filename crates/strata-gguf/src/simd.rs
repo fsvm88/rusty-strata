@@ -101,11 +101,12 @@ mod x86 {
     use crate::dequant::unpack_q3_k_scales;
     use crate::tables::{
         IQ1S_GRID, IQ2S_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL,
+        KVALUES_MXFP4,
     };
     use crate::vecdot::{
         iq1_m_dot_with, iq2_s_dot_with, iq2_xxs_dot_with, iq3_s_dot_with, iq3_xxs_dot_with,
-        iq4_xs_dot_with, k_dot_with, lanes_dot_with, q2_0_dot_with, q2_k_dot_with, q8_0_dot_with,
-        u32_at, unpack_scales_mins,
+        iq4_xs_dot_with, k_dot_with, lanes_dot_with, mxfp4_dot_with, q2_0_dot_with, q2_k_dot_with,
+        q8_0_dot_with, u32_at, unpack_scales_mins,
     };
 
     /// Entry point: only called after `enabled()` confirmed AVX2, which every kernel below is compiled for.
@@ -135,6 +136,7 @@ mod x86 {
             GgmlType::Q8_0 => q8_0_llama(row, d, qs),
             GgmlType::Iq4Nl => q8_0_dot_with(row, d, qs, 18, |b, q8| iq4_nl_sum(b, q8)),
             GgmlType::Q2_0 => q2_0_dot_with(row, d, qs, |b, q8| q2_0_sums(b, q8)),
+            GgmlType::Mxfp4 => mxfp4_dot_with(row, d, qs, |b, q8| mxfp4_sum(b, q8)),
             _ => return None,
         })
     }
@@ -585,6 +587,22 @@ mod x86 {
     fn iq4_nl_sum(b: &[u8], q8: &[i8]) -> i32 {
         let table = load16_i8(&KVALUES_IQ4NL);
         let q = load16_u8(&b[2..18]);
+        let m4 = _mm_set1_epi8(0x0F);
+        let lo = _mm_shuffle_epi8(table, _mm_and_si128(q, m4));
+        let hi = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16::<4>(q), m4));
+        let y_lo = _mm256_cvtepi8_epi16(load16_i8(&q8[..16]));
+        let y_hi = _mm256_cvtepi8_epi16(load16_i8(&q8[16..32]));
+        hsum(_mm256_add_epi32(
+            _mm256_madd_epi16(y_lo, _mm256_cvtepi8_epi16(lo)),
+            _mm256_madd_epi16(y_hi, _mm256_cvtepi8_epi16(hi)),
+        ))
+    }
+
+    /// Exact integer sum of one MXFP4 block: nibbles mapped through the E2M1 table (as integers) with `pshufb`.
+    #[target_feature(enable = "avx2")]
+    fn mxfp4_sum(b: &[u8], q8: &[i8]) -> i32 {
+        let table = load16_i8(&KVALUES_MXFP4);
+        let q = load16_u8(&b[1..17]);
         let m4 = _mm_set1_epi8(0x0F);
         let lo = _mm_shuffle_epi8(table, _mm_and_si128(q, m4));
         let hi = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16::<4>(q), m4));

@@ -10,7 +10,7 @@ use strata_gguf::vecdot::{
 use strata_gguf::{GgmlType, dequantize_row, f32_to_f16};
 
 /// Types with an AVX2 kernel: the Q8_K-activation types, then the Q8_0-activation types.
-const SIMD_TYPES: [GgmlType; 14] = [
+const SIMD_TYPES: [GgmlType; 18] = [
     GgmlType::Q2K,
     GgmlType::Q3K,
     GgmlType::Q4K,
@@ -25,6 +25,10 @@ const SIMD_TYPES: [GgmlType; 14] = [
     GgmlType::Q8_0,
     GgmlType::Iq4Nl,
     GgmlType::Q2_0,
+    GgmlType::Mxfp4,
+    GgmlType::Q4_0,
+    GgmlType::Q5_0,
+    GgmlType::Iq1S,
 ];
 
 const SEED: u64 = 0x5a5a_1357_9bdf_0246;
@@ -93,7 +97,10 @@ fn weight_row(ty: GgmlType, blocks: usize, fill: Option<u8>, r: &mut Rng) -> Vec
         .map(|_| fill.unwrap_or_else(|| (r.next() >> 24) as u8))
         .collect();
     for b in row.chunks_mut(ty.block_bytes()) {
-        if ty == GgmlType::Iq1M {
+        if ty == GgmlType::Mxfp4 {
+            // an E8M0 scale byte: normal exponents only (255 is NaN, 0 is the denormal edge)
+            b[0] = 100 + r.below(50) as u8;
+        } else if ty == GgmlType::Iq1M {
             put_scale(ty, b, f16_scale(r));
         } else {
             for at in scale_offsets(ty) {

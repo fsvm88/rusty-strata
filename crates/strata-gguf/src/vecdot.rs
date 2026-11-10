@@ -849,17 +849,33 @@ pub(crate) fn q8_0_lanes_scalar(b: &[u8], q8: &[i8]) -> [i32; 8] {
 /// MXFP4 weights (17-byte blocks) against Q8_0 activations, as ggml's `ggml_vec_dot_mxfp4_q8_0_generic`: per block the
 /// exact integer sum of both nibble halves, scaled by `y.d * e8m0_half(e)` and accumulated in order.
 fn mxfp4(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+    mxfp4_dot_with(row, d, qs, mxfp4_sum_scalar)
+}
+
+/// MXFP4 float combination: per block the exact integer sum `sum(b, q8)` scaled by `y.d * e8m0_half(e)`, accumulated in order.
+/// The scalar and AVX2 kernels share this function, so they differ only in how the integer sum is computed.
+#[inline(always)]
+pub(crate) fn mxfp4_dot_with(
+    row: &[u8],
+    d: &[f32],
+    qs: &[i8],
+    sum: impl Fn(&[u8], &[i8]) -> i32,
+) -> f32 {
     let mut sumf = 0f32;
     for (i, b) in row.as_chunks::<17>().0.iter().enumerate() {
-        let q8 = &qs[i * 32..(i + 1) * 32];
-        let (mut s1, mut s2) = (0i32, 0i32);
-        for j in 0..16 {
-            s1 += i32::from(q8[j]) * i32::from(KVALUES_MXFP4[usize::from(b[1 + j] & 0xF)]);
-            s2 += i32::from(q8[j + 16]) * i32::from(KVALUES_MXFP4[usize::from(b[1 + j] >> 4)]);
-        }
-        sumf += (d[i] * e8m0_to_f32_half(b[0])) * (s1 + s2) as f32;
+        sumf += (d[i] * e8m0_to_f32_half(b[0])) * sum(b, &qs[i * 32..(i + 1) * 32]) as f32;
     }
     sumf
+}
+
+/// Exact integer sum of one MXFP4 block (byte 0 the scale, bytes 1..17 the nibbles) against 32 Q8_0 quants.
+pub(crate) fn mxfp4_sum_scalar(b: &[u8], q8: &[i8]) -> i32 {
+    let (mut s1, mut s2) = (0i32, 0i32);
+    for j in 0..16 {
+        s1 += i32::from(q8[j]) * i32::from(KVALUES_MXFP4[usize::from(b[1 + j] & 0xF)]);
+        s2 += i32::from(q8[j + 16]) * i32::from(KVALUES_MXFP4[usize::from(b[1 + j] >> 4)]);
+    }
+    s1 + s2
 }
 
 /// Q4_0 block (18 bytes) against 32 Q8_0 quants: the exact integer sum of `(nibble - 8) * y` (ggml's generic kernel).
