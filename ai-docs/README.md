@@ -92,6 +92,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S22) w
 
 - [qwen4exp-findings.md](research/qwen4exp-findings.md): first-target model architecture facts
 - [upstream-survey.md](research/upstream-survey.md): what upstream contains, sizes, risks (measured by `wc`, not by reading every file)
+- [refactor-survey.md](research/refactor-survey.md): duplication/modularity survey, coverage baseline, validation gate, order of work (plan only, nothing changed yet)
 
 ## Tools and oracles
 

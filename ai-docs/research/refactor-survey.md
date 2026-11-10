@@ -1,0 +1,60 @@
+# Refactor survey: duplication, modularity, and the safety net
+
+Status: **survey and plan only; no code has been changed for it.** Numbers below are measured on HEAD `0468ca6` unless marked *estimate*.
+Goal (user): shed as much code as possible, modularise, and only change code that a test suite covers and that was validated before and after.
+
+## 1. Baseline (the safety net as it is)
+
+Measured with `cargo llvm-cov nextest --workspace --features "gpu,strata-server/hip,strata-cli/hip"` (this machine: gfx1201 present, so the device tests really ran):
+
+- 1521 tests passed, 104 skipped (the `#[ignore]` real-file tests), 144 s instrumented. `scripts/ci.sh` exit 0 (107 s). Spec coverage 554 of 564 ids (`xtask spec-coverage`).
+- Line coverage of the whole workspace (src and tests): 89.0 % (55190 of 62002 instrumented lines), functions 86.1 %, regions 87.8 %.
+- Per crate, `src/` only: gguf 97.5, tok 95.9, engine 94.7, template 90.3, config 90.8, server 89.9, gpu 89.2, hip 84.6, cli 79.7.
+- Weakest files by uncovered lines: `strata-cli/src/main.rs` 59.9 % (771 lines), `strata-hip/src/model35.rs` 69.6 % (402), `strata-hip/src/moe.rs` 74.0 % (286), `strata-hip/src/qwen3moe.rs` 80.1 % (352), `strata-cli/src/mcp_server.rs` 79.8 %, `strata-server/src/hip.rs` 81.9 %, `strata-gpu/src/engine.rs` 83.5 %.
+- Not in the number: the 104 real-file tests (need `STRATA_REAL_*` model paths, see `ai-docs/README.md`). They are the bit-identity evidence for the device paths and the llama.cpp oracles, so they are part of the gate (section 4) but were not run for this baseline.
+- Coverage proves lines ran, not that the output is right. For the engines the real check is bit-identity (CPU vs device, and vs llama.cpp), which is what section 4 uses.
+
+## 2. Size and duplication (clone finder: windows of 8-10 normalised lines)
+
+Source 98 k lines in 147 files (tests ~90 k more). Lines inside a repeated window: 12 % exact, 22 % with identifiers and numbers normalised; tests 25 %. This is an upper bound on what can be removed, not a promise (a window match can be a necessary parallel structure). `cargo machete`: no unused dependencies.
+
+Clusters, with the *estimate* of the achievable saving after the shared code is written (rough, from the share of repeated lines; to be re-measured per step):
+
+| # | Cluster | Evidence | Estimated saving |
+|---|---|---|---|
+| A | CPU engines `mixtral.rs`, `qwen2moe.rs`, `qwen3moe.rs` (729/748/673 lines) | 66-81 % repeated, pairwise diffs about 390 lines each | ~900 lines: one parametrised routed-MoE transformer (hparams, norm/bias/shared-expert switches) with the three as configs |
+| B | `deepseek4.rs` + `deepseek41.rs` (1681 + 2248) | 240 shared windows | ~500 lines |
+| C | HIP `moe.rs`, `qwen3moe.rs`, `model35.rs`, `model4.rs` (1469/2429/1766/2431) | 41-74 % repeated; `moe.rs` vs `qwen3moe.rs` 429 shared windows | ~1500-2000 lines (layer loop, expert launch, upload helpers) |
+| D | wgpu `ops.rs` (2663), `engine35.rs`/`engine4.rs`, `kquant.rs` | `ops.rs` 52 % normalised-repeated: per-op wrapper boilerplate | ~800 lines (macro or table for the wrappers) |
+| E | `strata-hip/src/ffi.rs` (776) | 87 % normalised-repeated: the runtime-symbol wrappers | ~400 lines (macro; the unsafe allowlist, S11-R011, must be kept in step) |
+| F | `strata-config/src/upstream_env.rs` (523) | 100 % table rows | data file plus a small loader, ~300 lines |
+| G | Test fixtures: `strata-engine/tests/common/mod.rs`, per-arch `*_oracle.rs`, `strata-gpu/tests/common/*`, `hybrid35/4.rs`, `hip` expert tests | 25 % repeated | ~3000 lines, but only worth it after the code clusters, since the fixtures follow the code |
+| H | Two device crates implementing the same architectures (`strata-gpu` 42 k and `strata-hip` 29 k lines including tests) | same per-arch drivers twice | the largest lever (could be the order of 10 k lines), and a **decision for the user**, not a mechanical step; see section 5 |
+
+Modularity (size alone, no judgement of quality yet): `strata-server/src/lib.rs` 3154 lines, `strata-hip/src/lib.rs` 3053, `strata-cli/src/main.rs` 2752, `strata-gpu/src/ops.rs` 2663, `strata-hip/src/{qwen3moe,model4}.rs` ~2430 each, `strata-gpu/src/engine.rs` 2385, `strata-engine/src/deepseek41.rs` 2248, `strata-server/src/hip.rs` 2128. Splitting these into focused modules is low-risk (moves, no logic change) and is the first thing to do after the safety net is in place.
+
+## 3. Order of work (each step: tests first, one commit, before/after check, CI green)
+
+0. **Safety net**: raise coverage where the weak files are about to move (cli `main.rs`, hip `model35.rs`/`moe.rs`/`qwen3moe.rs`); record the golden outputs of section 4.
+1. **Pure moves** (no logic change): split the big `lib.rs`/`main.rs` files. Gate: tests plus unchanged golden outputs, and `git diff -M --stat` shows moves only.
+2. **Mechanical dedup** with a trivially checkable result: E (ffi macro), F (env table), D (ops wrappers).
+3. **Engine dedup**: A, then B (CPU first: it is the reference, and its evidence is llama.cpp bit-identity).
+4. **Device dedup**: C (HIP), checked by CPU-vs-device bit-identity on synthetic and real files.
+5. **Test fixture dedup**: G, last.
+6. H only on the user's decision.
+
+## 4. Validation gate (the same before and after every step)
+
+1. `scripts/ci.sh` exit 0, and the test count may only go down when a test was a true duplicate (say which).
+2. `cargo llvm-cov` per-file coverage of the touched files does not drop (compare against the section 1 numbers).
+3. Real-file golden outputs, one test at a time with `--exact`, 12 GB VRAM cap, `strata.service` untouched: for each architecture touched, the CPU-vs-llama.cpp oracle and the CPU-vs-device bit-identity test, whose current result is "0 logits differ, worst 0e0" (gpt-oss-20b: `gptoss_real_hip`, 5 tokens, re-run). Model files are in `/data/rusty-strata-models`.
+4. Decode and prefill `strata bench` before and after for any hot path (a refactor must not be slower; this machine's numbers vary by about 30 % between days, so compare within one session).
+5. Honesty: if a step cannot be covered, the step is not done; the doc says so.
+
+## 5. Open decision: one device layer or two (cluster H)
+
+Facts: `strata-gpu` (wgpu/WGSL) and `strata-hip` (HIP/ROCm) are separate optional crates with their own per-architecture drivers; the HIP crate is the newer and faster path on the only machine in use, and ADR 0025 (the new architectures) is HIP-only. Options: (a) keep both, share only the host-side logic through a common crate; (b) put a device trait in the engine and make both backends implement it; (c) freeze or remove the wgpu path. Each changes what the project claims to support, so it needs the user's call and an ADR. Not started.
+
+## 6. What this survey does not show
+
+The clone finder is line-based, not semantic; it will miss two implementations of the same algorithm written differently, and it flags legitimate parallel structure. The savings are estimates until a step is done and measured. Coverage does not include the 104 real-file tests, so the real coverage of the device paths is higher than the number above.
