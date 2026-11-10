@@ -31,7 +31,7 @@ static int dumped = 0;
 
 /* the base names (without `-<layer>`) of the tensors written; qwen2moe graph nodes, see models/qwen2moe.cpp */
 static const char *wanted_base[] = {
-    "l_out", "hc_attn_post", "attn_out", NULL,
+    "l_out", "hc_attn_post", "attn_out", "qr_norm", "q_norm", "q", "kv_norm", "kv", "hc_attn_pre", "attn_norm", "ffn_norm", "ffn_moe_out", "ffn_shexp", "ffn_out", "hc_ffn_pre", NULL,
 };
 
 /* returns the base name (suffix "-<digits>" removed) into buf and 1 if the tensor is one we write */
