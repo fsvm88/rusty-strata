@@ -67,6 +67,10 @@ int main(int argc, char **argv) {
     cp.n_ubatch = n;
     cp.n_threads = 1;
     cp.n_threads_batch = 1;
+    /* STRATA_ORACLE_UBATCH=<rows>: decode in micro-batches of that many rows (the compute buffer of one n-row batch grows with n);
+       STRATA_ORACLE_THREADS=<n>: worker threads (default 1) */
+    if (getenv("STRATA_ORACLE_UBATCH")) cp.n_ubatch = atoi(getenv("STRATA_ORACLE_UBATCH"));
+    if (getenv("STRATA_ORACLE_THREADS")) cp.n_threads = cp.n_threads_batch = atoi(getenv("STRATA_ORACLE_THREADS"));
     cp.type_k = GGML_TYPE_F32;
     cp.type_v = GGML_TYPE_F32;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;

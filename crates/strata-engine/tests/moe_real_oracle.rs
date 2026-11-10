@@ -41,6 +41,12 @@ impl XorShift {
 trait Real {
     fn state(&self) -> SeqState;
     fn batch_all(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32>;
+    /// The logits after the last of `toks` only (the default computes every row; a model overrides it to skip the head).
+    fn batch_last(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32> {
+        let rows = self.batch_all(st, toks);
+        let n = rows.len() / toks.len();
+        rows[(toks.len() - 1) * n..].to_vec()
+    }
     /// The logits of `tok` with `nudge` applied to the hidden state before every layer.
     fn nudged(&self, st: &mut SeqState, tok: u32, nudge: &mut dyn FnMut(&mut [f32])) -> Vec<f32>;
 }
@@ -93,6 +99,9 @@ impl Real for Deepseek41<'_> {
     fn batch_all(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32> {
         self.forward_batch_all(st, toks).expect("prompt")
     }
+    fn batch_last(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32> {
+        self.forward_batch(st, toks).expect("prompt")
+    }
     fn nudged(&self, st: &mut SeqState, tok: u32, nudge: &mut dyn FnMut(&mut [f32])) -> Vec<f32> {
         self.forward_nudged(st, tok, nudge).expect("token")
     }
@@ -142,38 +151,64 @@ fn compare(label: &str, m: &dyn Real, logits_path: &PathBuf) {
         })
         .collect();
     assert_eq!(want.len(), positions.len());
-    let mut st = m.state();
-    let rows = m.batch_all(&mut st, &prompt);
     let n_vocab = want[0].len();
-    assert_eq!(rows.len(), prompt.len() * n_vocab);
+    // STRATA_NOISE_FLOOR=<f64> (long prompts): skip the nudge passes and the all-rows head. The prompt is fed in pieces ending at
+    // each listed position (ascending) and only those positions' logits are computed; the floor is the given value.
+    let fixed_floor: Option<f64> = std::env::var("STRATA_NOISE_FLOOR")
+        .ok()
+        .map(|v| v.parse().expect("STRATA_NOISE_FLOOR is a number"));
+    let mut sparse: Vec<Vec<f32>> = Vec::new();
+    let mut rows: Vec<f32> = Vec::new();
     let mut floor = 0f64;
-    for &eps in eps_list {
-        let mut rng = XorShift(0x5eed_1234_abcd_ef01);
+    if let Some(f) = fixed_floor {
+        assert!(
+            positions.windows(2).all(|w| w[0] < w[1]),
+            "ascending positions"
+        );
         let mut st = m.state();
-        let mut noise = Vec::new();
-        for &tok in &prompt {
-            noise.extend(m.nudged(&mut st, tok, &mut |h| {
-                for v in h.iter_mut() {
-                    *v *= (1.0 + eps * rng.next_f64()) as f32;
-                }
-            }));
-        }
-        let mut at_eps = 0f64;
+        let mut at = 0;
         for &i in &positions {
-            let clean = &rows[i * n_vocab..(i + 1) * n_vocab];
-            let scale = f64::from(clean.iter().fold(0f32, |a, &b| a.max(b.abs())));
-            for (&c, &n) in clean.iter().zip(&noise[i * n_vocab..(i + 1) * n_vocab]) {
-                at_eps = at_eps.max(f64::from((c - n).abs()) / scale.max(1e-30));
-            }
+            sparse.push(m.batch_last(&mut st, &prompt[at..=i]));
+            at = i + 1;
+            eprintln!("{label}: engine logits at position {i} done");
         }
-        println!("{label}: a {eps:.0e} nudge moves the logits by up to {at_eps:.3e}");
-        floor = floor.max(at_eps);
+        floor = f;
+    } else {
+        let mut st = m.state();
+        rows = m.batch_all(&mut st, &prompt);
+        assert_eq!(rows.len(), prompt.len() * n_vocab);
+        for &eps in eps_list {
+            let mut rng = XorShift(0x5eed_1234_abcd_ef01);
+            let mut st = m.state();
+            let mut noise = Vec::new();
+            for &tok in &prompt {
+                noise.extend(m.nudged(&mut st, tok, &mut |h| {
+                    for v in h.iter_mut() {
+                        *v *= (1.0 + eps * rng.next_f64()) as f32;
+                    }
+                }));
+            }
+            let mut at_eps = 0f64;
+            for &i in &positions {
+                let clean = &rows[i * n_vocab..(i + 1) * n_vocab];
+                let scale = f64::from(clean.iter().fold(0f32, |a, &b| a.max(b.abs())));
+                for (&c, &n) in clean.iter().zip(&noise[i * n_vocab..(i + 1) * n_vocab]) {
+                    at_eps = at_eps.max(f64::from((c - n).abs()) / scale.max(1e-30));
+                }
+            }
+            println!("{label}: a {eps:.0e} nudge moves the logits by up to {at_eps:.3e}");
+            floor = floor.max(at_eps);
+        }
     }
     println!("{label}: noise floor {floor:.3e}");
     let (mut worst, mut mism) = (0f64, 0);
     for (k, w) in want.iter().enumerate() {
         let i = positions[k];
-        let got = &rows[i * n_vocab..(i + 1) * n_vocab];
+        let got: &[f32] = if fixed_floor.is_some() {
+            &sparse[k]
+        } else {
+            &rows[i * n_vocab..(i + 1) * n_vocab]
+        };
         let scale = f64::from(w.iter().fold(0f32, |a, &b| a.max(b.abs())));
         for (j, &g) in got.iter().enumerate() {
             let e = f64::from((g - w[j]).abs()) / scale.max(1e-30);
