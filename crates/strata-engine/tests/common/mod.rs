@@ -1,6 +1,8 @@
 //! A tiny random `qwen35moe` model written as a real GGUF file (hermetic engine tests).
 #![allow(dead_code, missing_docs)]
 
+pub mod moe_trio;
+
 use std::path::PathBuf;
 use strata_gguf::writer::{TensorSpec, write_gguf};
 use strata_gguf::{GgmlType, Value};
