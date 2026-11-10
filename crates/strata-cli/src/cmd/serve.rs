@@ -1,0 +1,439 @@
+use std::path::PathBuf;
+
+use crate::CliError;
+
+use super::common::{DEFAULT_MTP_DRAFT, DEFAULT_VRAM_RESERVE_MIB};
+use super::rope::RopeFlags;
+
+#[allow(clippy::too_many_arguments)] // one parameter per command-line flag
+pub(crate) fn serve(
+    config: Option<&std::path::Path>,
+    mcp_config: Option<&std::path::Path>,
+    model: Option<PathBuf>,
+    host: Option<String>,
+    port: Option<u16>,
+    context: Option<usize>,
+    name: Option<String>,
+    api_key: Option<String>,
+    kv: Option<&str>,
+    kv_resident: Option<usize>,
+    prefill: Option<&str>,
+    lookup_draft: Option<usize>,
+    mtp: Option<PathBuf>,
+    mtp_draft_vocab: Option<PathBuf>,
+    spec_min_p: Option<f64>,
+    threads: Option<usize>,
+    cpu_set: Option<&str>,
+    rope: &RopeFlags,
+    gumbel: bool,
+    device: Option<&str>,
+    sets: &[String],
+) -> Result<(), CliError> {
+    // S13-R012: say which set upstream switches this build does not read, instead of ignoring them silently
+    for line in strata_config::env::unimplemented_notice(std::env::vars()) {
+        eprintln!("{line}");
+    }
+
+    let mut file = config.map(strata_config::ConfigFile::open).transpose()?;
+    for w in file.iter().flat_map(strata_config::ConfigFile::warnings) {
+        eprintln!("warning: {w}");
+    }
+    let overridden;
+    let cfg = if sets.is_empty() {
+        file.as_ref().map(strata_config::ConfigFile::config)
+    } else {
+        let base = match config {
+            Some(p) => std::fs::read_to_string(p)?,
+            None => String::new(),
+        };
+        let (c, warnings) = strata_config::with_overrides(&base, sets)?;
+        for w in warnings {
+            eprintln!("warning: {w}");
+        }
+        overridden = c;
+        file = None; // an edit through the settings page would otherwise save the overrides
+        Some(&overridden)
+    };
+    // the process log (spec S23): from the config's [log], STRATA_LOG over its level; held until `serve` returns
+    let _log = strata_server::logging::init(&strata_server::logging::LogConfig::from_config(
+        &cfg.cloned().unwrap_or_default(),
+    ));
+    // the rope scaling: the flags over the config over the model file over the defaults (spec S20). Validated
+    // here so a bad knob dies at startup rather than inside the first rotation.
+    let rope_args = rope.args(cfg)?;
+    // MCP servers are validated here, before the engine loads (spec S12g-R003, S13-R003); the hub itself starts inside
+    // the runtime below (spec S12g-R005).
+    let mcp_settings = {
+        let empty = strata_config::Config::default();
+        let base = cfg.unwrap_or(&empty);
+        strata_server::mcp::McpSettings::from_config(base, mcp_config).map_err(CliError::Config)?
+    };
+    // command line > config file > default
+    let path = model
+        .or_else(|| cfg.and_then(|c| c.model.path.as_deref().map(PathBuf::from)))
+        .ok_or_else(|| {
+            CliError::Usage("no model: pass --model or set model.path in the config".into())
+        })?;
+    let host = host
+        .or_else(|| cfg.and_then(|c| c.server.host.clone()))
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
+    let host = host.as_str();
+    let port = port
+        .or_else(|| cfg.and_then(|c| c.server.port))
+        .unwrap_or(8080);
+    let context = context
+        .or_else(|| cfg.and_then(|c| c.model.context).map(|n| n as usize))
+        .unwrap_or(8192);
+    let name = name.or_else(|| cfg.and_then(|c| c.model.name.clone()));
+    let api_key = match (api_key, cfg) {
+        (Some(k), _) => Some(k),
+        (None, Some(c)) => c.server.resolve_api_key(|n| std::env::var(n).ok())?,
+        (None, None) => None,
+    };
+    let path = path.as_path();
+    let name = name.unwrap_or_else(|| {
+        path.file_stem()
+            .map_or_else(|| "model".to_owned(), |s| s.to_string_lossy().into_owned())
+    });
+    tracing::info!(target: "strata::load", path = %path.display(), "loading model");
+    let lazy = cfg.is_some_and(|c| c.lifecycle.lazy_load);
+    let hook = cfg
+        .map(|c| c.lifecycle.before_load.clone())
+        .unwrap_or_default();
+    let kv = kv
+        .or_else(|| cfg.and_then(|c| c.model.kv.as_deref()))
+        .map(strata_engine::attention::KvFormat::parse)
+        .transpose()
+        .map_err(CliError::Usage)?
+        .unwrap_or_default();
+    let prefill = prefill
+        .map(str::to_owned)
+        .or_else(|| cfg.and_then(|c| c.model.prefill.as_ref().map(|p| p.spelling())))
+        .map(|s| strata_server::cpu::parse_prefill(&s))
+        .transpose()
+        .map_err(CliError::Usage)?
+        .unwrap_or(strata_server::cpu::DEFAULT_PREFILL_CHUNK);
+    // the prompt-cache checkpoints and snapshot count (spec S10-R005/R011), the upstream engine's options: the config
+    // file, and for the message boundary the upstream switch `STRATA_CACHE_MESSAGE_BOUNDARY` over it (S13-R007)
+    let mut prompt_cache = strata_server::prompt_cache::Schedule::default();
+    if let Some(n) = cfg.and_then(|c| c.model.prompt_cache_every) {
+        prompt_cache.every = n as usize;
+    }
+    if let Some(n) = cfg.and_then(|c| c.model.prompt_cache_root) {
+        prompt_cache.root = n as usize;
+    }
+    if let Some(b) = cfg.and_then(|c| c.model.prompt_cache_tail) {
+        prompt_cache.tail = b;
+    }
+    prompt_cache.message_boundary =
+        match strata_config::env::get("STRATA_CACHE_MESSAGE_BOUNDARY", &|n| std::env::var(n).ok())?
+        {
+            Some(v) => strata_config::env::parse_switch("STRATA_CACHE_MESSAGE_BOUNDARY", &v)?,
+            None => cfg.is_some_and(|c| c.model.cache_message_boundary.unwrap_or(false)),
+        };
+    let prompt_cache_entries = cfg
+        .and_then(|c| c.model.prompt_cache)
+        .map_or(strata_server::cpu::DEFAULT_PROMPT_CACHE, |n| n as usize);
+    let prompt_cache_bytes = cfg
+        .and_then(|c| c.model.prompt_cache_mib)
+        .map_or(strata_server::cpu::DEFAULT_PROMPT_CACHE_MIB, |n| n as usize)
+        << 20;
+    // command line > environment > config file > off (spec S05-R010)
+    let gumbel = if gumbel {
+        true
+    } else {
+        match strata_config::env::get("STRATA_SPEC_GUMBEL", &|n| std::env::var(n).ok())? {
+            Some(v) => strata_config::env::parse_switch("STRATA_SPEC_GUMBEL", &v)?,
+            None => cfg.is_some_and(|c| c.sampling.gumbel),
+        }
+    };
+    let mtp = mtp.or_else(|| cfg.and_then(|c| c.model.mtp.clone()).map(PathBuf::from));
+    let mtp_draft_vocab = mtp_draft_vocab.or_else(|| {
+        cfg.and_then(|c| c.mtp.draft_vocab.clone())
+            .map(PathBuf::from)
+    });
+    if let Some(p) = &mtp_draft_vocab
+        && !p.exists()
+    {
+        return Err(CliError::Usage(format!(
+            "--mtp-draft-vocab {}: no such file (the draft vocab asset, e.g. data/draft_vocab.bin)",
+            p.display()
+        )));
+    }
+    // the worker threads: the flag, else the config, else one per logical CPU (spec S13-R010). Set before any parallel
+    // work, because rayon fixes its global pool at first use.
+    let threads = threads.or_else(|| cfg.and_then(|c| c.model.threads).map(|n| n as usize));
+    let cpu_set = cpu_set
+        .map(str::to_owned)
+        .or_else(|| cfg.and_then(|c| c.model.cpu_set.clone()));
+    let threads =
+        strata_cli::cpuset::apply(cpu_set.as_deref(), threads).map_err(CliError::Usage)?;
+    if let Some(n) = threads {
+        strata_engine::threads::init_global_pool(n).map_err(CliError::Usage)?;
+    }
+    // the draft length: the flag, else the config, else 3 with an MTP file and 0 (off) without one
+    let draft_len = lookup_draft
+        .or_else(|| cfg.and_then(|c| c.model.lookup_draft).map(|n| n as usize))
+        .unwrap_or(if mtp.is_some() { DEFAULT_MTP_DRAFT } else { 0 });
+    // the acceptance rule of sampled drafts (spec S06-R020/R021, S13-R011): the upstream environment switches take
+    // precedence (`STRATA_SPEC_PROB` over `STRATA_SPEC_COUPLED`), then config `speculation.accept`, exact by default
+    let from_config = match cfg.and_then(|c| c.speculation.accept.as_deref()) {
+        Some("probabilistic") => strata_engine::speculate::DraftAccept::Prob,
+        Some("coupled") => strata_engine::speculate::DraftAccept::Coupled,
+        _ => strata_engine::speculate::DraftAccept::Exact,
+    };
+    let spec_switch = |name: &str| -> Result<bool, CliError> {
+        match strata_config::env::get(name, &|n| std::env::var(n).ok())? {
+            Some(v) => Ok(strata_config::env::parse_switch(name, &v)?),
+            None => Ok(false),
+        }
+    };
+    let accept = if spec_switch("STRATA_SPEC_PROB")? {
+        strata_engine::speculate::DraftAccept::Prob
+    } else if spec_switch("STRATA_SPEC_COUPLED")? {
+        strata_engine::speculate::DraftAccept::Coupled
+    } else {
+        from_config
+    };
+    // S06 Part B: the adaptive MTP draft length, config only (`speculation.adaptive`), off by default
+    let spec_adaptive = cfg.and_then(|c| c.speculation.adaptive).unwrap_or(false);
+    // S06 Part B's tuning switches, ported from upstream: `--spec-min-p` (the draft-chain probability floor) and the
+    // `STRATA_SPEC_MIN_TEMP` / `STRATA_SPEC_PROB_GATE` / `STRATA_SPEC_PROB_DT` variables. All draft-only.
+    let spec_min_p = spec_min_p
+        .or_else(|| cfg.and_then(|c| c.speculation.min_p))
+        .unwrap_or(0.0);
+    if !(0.0..=1.0).contains(&spec_min_p) {
+        return Err(CliError::Usage(format!(
+            "--spec-min-p {spec_min_p}: give a probability in 0..=1 (0 turns the gate off)"
+        )));
+    }
+    let spec_number = |name: &str, default: f32| -> Result<f32, CliError> {
+        match strata_config::env::get(name, &|n| std::env::var(n).ok())? {
+            Some(v) => Ok(strata_config::env::parse_f32(name, &v)?),
+            None => Ok(default),
+        }
+    };
+    let min_temp = spec_number("STRATA_SPEC_MIN_TEMP", 0.0)?.max(0.0);
+    let draft_temp_scale = {
+        let v = spec_number("STRATA_SPEC_PROB_DT", 1.0)?;
+        if v > 0.0 { v } else { 1.0 }
+    };
+    let prob_gate_top =
+        strata_config::env::get("STRATA_SPEC_PROB_GATE", &|n| std::env::var(n).ok())?
+            .is_some_and(|v| v.trim() == "top");
+    let mtp_tuning = strata_engine::mtp::MtpTuning {
+        min_p: spec_min_p as f32,
+        min_temp,
+        prob_gate_top,
+        draft_temp_scale,
+    };
+    // the engine: `--device` > config `device.kind` > cpu (spec S19-R068); the choice and its reason (S19-R069)
+    let kind = match (device, cfg.and_then(|c| c.device.kind.as_deref())) {
+        (Some(text), _) => strata_server::device::DeviceKind::parse(text)
+            .map_err(|e| CliError::Usage(format!("--device: {e}")))?,
+        (None, Some(text)) => {
+            strata_server::device::DeviceKind::parse(text).map_err(CliError::Usage)?
+        }
+        (None, None) => strata_server::device::DeviceKind::Cpu,
+    };
+    let vram_reserve_mib = cfg
+        .and_then(|c| c.device.vram_reserve_mib)
+        .unwrap_or(DEFAULT_VRAM_RESERVE_MIB);
+    let vram_budget_mib = cfg.and_then(|c| c.device.vram_budget_mib);
+    let expert_cache_mib = cfg.and_then(|c| c.device.expert_cache_mib);
+    let kv_resident = kv_resident.or_else(|| cfg.and_then(|c| c.device.kv_resident));
+    let expert_adapt_every = cfg.and_then(|c| c.device.expert_adapt_every);
+    let expert_adapt_max_swaps = cfg.and_then(|c| c.device.expert_adapt_max_swaps);
+    let expert_profile_save = cfg.and_then(|c| c.device.expert_profile_save.as_deref());
+    let expert_profile_save_every = cfg.and_then(|c| c.device.expert_profile_save_every);
+    let expert_profile = cfg.and_then(|c| c.device.expert_profile.as_deref());
+    let expert_segment_mib = cfg.and_then(|c| c.device.expert_segment_mib);
+    let choice = strata_server::device::choose(
+        &strata_server::device::DeviceRequest {
+            kind,
+            path,
+            name: &name,
+            context,
+            vram_reserve_mib,
+            vram_budget_mib,
+            lookup_draft: draft_len,
+            mtp_path: mtp.as_deref(),
+            kv,
+            rope_scaling: rope_args.any(),
+            rope_args,
+            gumbel,
+            expert_cache_mib,
+            kv_resident,
+            expert_adapt_every,
+            expert_adapt_max_swaps,
+            expert_profile_save: expert_profile_save.map(std::path::Path::new),
+            expert_profile_save_every,
+            expert_profile: expert_profile.map(std::path::Path::new),
+            expert_segment_mib,
+            mtp_draft_vocab: mtp_draft_vocab.as_deref(),
+            spec_adaptive,
+            mtp_tuning,
+            before_load: &hook,
+        },
+        strata_server::device::Probe::Real,
+    )
+    .map_err(|r| CliError::Engine(format!("--device {}: {r}", kind.name())))?;
+    let engine: std::sync::Arc<dyn strata_server::engine::Engine> = match choice {
+        strata_server::device::Choice::Device { engine, summary } => {
+            tracing::info!(target: "strata::device", device = kind.name(), "{summary}");
+            engine
+        }
+        strata_server::device::Choice::Cpu { reason } => {
+            if let Some(r) = reason {
+                tracing::info!(target: "strata::device", "device auto: using the CPU engine: {r}");
+            }
+            let mut engine = strata_server::cpu::CpuEngine::open_lazy(path, &name, context)?
+                .with_before_load(hook)
+                .with_kv(kv)
+                .with_prefill(prefill)
+                .with_prompt_cache(prompt_cache_entries, prompt_cache_bytes, prompt_cache)
+                .with_speculation(draft_len)
+                .with_rope_scaling(rope_args)
+                .with_gumbel(gumbel)
+                .with_adaptive_draft(spec_adaptive)
+                .with_accept(accept);
+            if let Some(p) = &mtp {
+                engine = engine
+                    .with_mtp(p)
+                    .map_err(|e| CliError::Engine(e.to_string()))?;
+            }
+            if let Some(p) = &mtp_draft_vocab {
+                engine = engine
+                    .with_mtp_draft_vocab(p)
+                    .map_err(|e| CliError::Engine(e.to_string()))?;
+            }
+            engine = engine.with_mtp_tuning(mtp_tuning);
+            if !lazy {
+                strata_server::engine::Engine::load(&engine)
+                    .map_err(|e| CliError::Engine(e.to_string()))?;
+            }
+            std::sync::Arc::new(engine)
+        }
+    };
+    if api_key.is_none() && host != "127.0.0.1" && host != "localhost" {
+        tracing::warn!(
+            target: "strata::http",
+            "serving on {host} without an API key: anyone who can reach the port can use the model"
+        );
+    }
+    let open_browser = cfg.is_some_and(|c| c.server.open_browser);
+    let mut server_cfg = strata_server::ServerConfig {
+        api_key,
+        bind_host: host.to_owned(),
+        engine_silence: Some(std::time::Duration::from_secs(300)),
+        ..strata_server::ServerConfig::default()
+    };
+    if let Some(c) = cfg {
+        let s = &c.sampling;
+        server_cfg.sampling = strata_server::SamplingDefaults {
+            temperature: s.temperature,
+            top_p: s.top_p,
+            top_k: s.top_k,
+            min_p: s.min_p,
+            presence_penalty: s.presence_penalty,
+            frequency_penalty: s.frequency_penalty,
+            seed: s.seed,
+        };
+        server_cfg.aliases.clone_from(&c.model.aliases);
+        server_cfg.fit_max_tokens = c.reasoning.fit_max_tokens;
+        server_cfg.allowed_hosts =
+            strata_server::security::allowed_hosts_of(&c.server.allowed_hosts, "")
+                .map_err(CliError::Usage)?;
+        server_cfg.slot_save_path =
+            c.server
+                .slot_save_path
+                .as_deref()
+                .map(PathBuf::from)
+                .map(|p| {
+                    // relative paths are taken from the config file's directory's working dir: make them absolute once
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        std::env::current_dir().map_or(p.clone(), |d| d.join(&p))
+                    }
+                });
+        if let Some(p) = &server_cfg.slot_save_path {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(p)?;
+        }
+        server_cfg.cors_origins.clone_from(&c.server.cors_origins);
+        server_cfg
+            .trusted_origins
+            .clone_from(&c.server.trusted_origins);
+        if let Some(secs) = c.lifecycle.engine_silence_s {
+            server_cfg.engine_silence =
+                (secs > 0.0).then(|| std::time::Duration::from_secs_f64(secs));
+        }
+        server_cfg.tool_call_recovery = c.server.tool_call_recovery;
+        server_cfg.codex_thread_titles = c.server.codex_thread_titles;
+        server_cfg.api_monitor = c.server.api_monitor;
+        server_cfg.request_log = strata_server::request_log::RequestLogConfig::from_config(c);
+        server_cfg.idle_unload = c
+            .lifecycle
+            .idle_unload_s
+            .filter(|s| *s > 0.0)
+            .map(std::time::Duration::from_secs_f64);
+    }
+    server_cfg.hardware_root = Some(PathBuf::from("/"));
+    server_cfg.config_file = file.map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        // the hub starts every configured server in the background; startup does not wait (spec S12g-R005)
+        let hub = (!mcp_settings.servers.is_empty())
+            .then(|| std::sync::Arc::new(strata_server::mcp::Hub::start(mcp_settings)));
+        if let Some(hub) = &hub {
+            server_cfg.mcp = Some(std::sync::Arc::clone(hub));
+        }
+        let app = strata_server::router(engine, server_cfg);
+        let listener = tokio::net::TcpListener::bind((host, port)).await?;
+        let addr = listener.local_addr()?;
+        tracing::info!(target: "strata::http", model = %name, "serving on http://{addr}");
+        if open_browser {
+            open_in_browser(&format!("http://{addr}/"));
+        }
+        let served = axum_serve(listener, app).await;
+        if let Some(hub) = hub {
+            hub.close().await; // best-effort, spec S12g-R005
+        }
+        served
+    })?;
+    Ok(())
+}
+
+/// Opens `url` with the desktop's opener (`xdg-open`, `open`, or `cmd /c start`); a missing opener is a note on stderr,
+/// never an error (spec S21 O3, config `server.open_browser`).
+fn open_in_browser(url: &str) {
+    let mut cmd = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else if cfg!(target_os = "windows") {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/c", "start", ""]);
+        c
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    cmd.arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Err(e) = cmd.spawn() {
+        tracing::warn!(target: "strata::http", "open_browser: could not start the opener ({e}); open {url} yourself");
+    }
+}
+
+async fn axum_serve(
+    listener: tokio::net::TcpListener,
+    app: strata_server::Router,
+) -> std::io::Result<()> {
+    strata_server::serve(listener, app).await
+}
