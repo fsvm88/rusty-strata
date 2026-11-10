@@ -566,12 +566,6 @@ fn tui(
     res
 }
 
-/// The number of lines a view renders (the scroll keys and the tests use it).
-#[must_use]
-pub fn rendered_lines(view: View, snap: &Snapshot, url: &str, key: bool, interval_s: u64) -> usize {
-    render(view, snap, url, key, interval_s).len()
-}
-
 /// A snapshot from JSON bodies, for tests and callers building one from a capture.
 #[must_use]
 pub fn snapshot_from(

@@ -1423,15 +1423,6 @@ impl<'a> HybridEngine<'a> {
         self.plan
     }
 
-    /// Device bytes by category of the device stack, `None` when `K = 0`.
-    #[must_use]
-    pub fn device_memory(&self) -> Option<StackMemory> {
-        self.device
-            .as_ref()
-            .and_then(DeviceStacks::single)
-            .map(Stack::memory)
-    }
-
     /// Tokens processed since the last [`HybridEngine::reset`] (the next position).
     #[must_use]
     pub fn positions(&self) -> usize {

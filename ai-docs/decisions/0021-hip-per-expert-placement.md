@@ -399,7 +399,7 @@ Not done, and what is uncertain:
   earlier attempt. `PlacementReport` gained `budget` and `replans`. `Hip::expert_tables_built` still counts every table
   uploaded, including those of a failed attempt (documented, not reset).
 - **Fault switches (test only, hidden).** `Hip::fail_segment_alloc_after(n)` fails the nth segment allocation once;
-  `Hip::fail_segment_allocs_from(n)` fails every one from n on; `Hip::clear_segment_alloc_faults`. Off, the cost is one
+  `Hip::fail_segment_allocs_from(n)` fails every one from n on; (`Hip::clear_segment_alloc_faults` had no caller and was removed). Off, the cost is one
   relaxed load per segment allocation.
 - **Leak check.** `strata_hip::live_device_buffers()` (hidden) counts the owned device and pinned buffers alive on the
   calling thread (thread-local, so parallel tests do not see each other; borrowed views are not counted).

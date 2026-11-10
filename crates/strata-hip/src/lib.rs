@@ -514,13 +514,6 @@ impl Hip {
         self.arm_segment_fault(n, true);
     }
 
-    /// Test switch: turns the segment fault off.
-    #[doc(hidden)]
-    pub fn clear_segment_alloc_faults(&self) {
-        self.segment_fault_at
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-    }
-
     fn arm_segment_fault(&self, n: u64, persistent: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         self.segment_allocs.store(0, Relaxed);
@@ -1427,29 +1420,7 @@ impl Hip {
         })
     }
 
-    /// In-place GDN L2 norm over `rows` rows of `cols` (the CPU's `ops::l2_norm`).
-    ///
-    /// # Errors
-    /// [`HipError::Hip`] on a launch failure.
-    pub fn gdn_l2(&self, x: &Buffer, rows: usize, cols: usize, eps: f32) -> Result<(), HipError> {
-        // SAFETY: the caller's buffer holds `rows * cols` values.
-        check("gdn_l2", unsafe {
-            ffi::strata_hip_gdn_l2(x.ptr.cast(), rows as i32, cols as i32, eps, self.stream)
-        })
-    }
-
-    /// `x *= scale`.
-    ///
-    /// # Errors
-    /// [`HipError::Hip`] on a launch failure.
-    pub fn gdn_scale(&self, x: &Buffer, n: usize, scale: f32) -> Result<(), HipError> {
-        // SAFETY: `x` holds `n` values.
-        check("gdn_scale", unsafe {
-            ffi::strata_hip_gdn_scale(x.ptr.cast(), n as i32, scale, self.stream)
-        })
-    }
-
-    /// [`Self::gdn_l2`] starting at a byte offset (the q or k half of the convolved QKV).
+    /// In-place GDN L2 norm over `rows` rows of `cols` starting at a byte offset (the q or k half of the convolved QKV).
     ///
     /// # Errors
     /// [`HipError::Invalid`] when the range does not fit; [`HipError::Hip`] on a launch failure.
@@ -1476,7 +1447,7 @@ impl Hip {
         })
     }
 
-    /// [`Self::gdn_scale`] starting at a byte offset.
+    /// `x *= scale` for `n` values starting at a byte offset.
     ///
     /// # Errors
     /// [`HipError::Invalid`] when the range does not fit; [`HipError::Hip`] on a launch failure.
@@ -1503,7 +1474,8 @@ impl Hip {
         })
     }
 
-    /// [`Self::gdn_delta`] with the q, k and v views of one convolved QKV buffer at byte offsets.
+    /// One delta-rule recurrence step for all value heads, with the q, k and v views of one convolved QKV buffer at byte
+    /// offsets.
     ///
     /// # Errors
     /// [`HipError::Invalid`] when a range does not fit; [`HipError::Hip`] on a launch failure.
@@ -1535,52 +1507,6 @@ impl Hip {
                 qkv.ptr.cast::<u8>().add(q_off).cast(),
                 qkv.ptr.cast::<u8>().add(k_off).cast(),
                 qkv.ptr.cast::<u8>().add(v_off).cast(),
-                g.ptr.cast(),
-                beta.ptr.cast(),
-                out.ptr.cast(),
-                n_v as i32,
-                n_k as i32,
-                hd as i32,
-                self.stream,
-            )
-        })
-    }
-
-    /// One delta-rule recurrence step for all value heads (the CPU's `delta_step`).
-    ///
-    /// # Errors
-    /// [`HipError::Invalid`] for a head dimension over 128 or a non-multiple value-head ratio.
-    #[allow(clippy::too_many_arguments)]
-    pub fn gdn_delta(
-        &self,
-        state: &Buffer,
-        q: &Buffer,
-        k: &Buffer,
-        v: &Buffer,
-        g: &Buffer,
-        beta: &Buffer,
-        out: &Buffer,
-        n_v: usize,
-        n_k: usize,
-        hd: usize,
-    ) -> Result<(), HipError> {
-        if hd > 128 {
-            return Err(HipError::Invalid(format!(
-                "GDN head dimension {hd} over 128"
-            )));
-        }
-        if !n_v.is_multiple_of(n_k) {
-            return Err(HipError::Invalid(format!(
-                "{n_v} value heads are not a multiple of {n_k} key heads"
-            )));
-        }
-        // SAFETY: the caller's buffers have the shapes the launch reads and writes.
-        check("gdn_delta", unsafe {
-            ffi::strata_hip_gdn_delta(
-                state.ptr.cast(),
-                q.ptr.cast(),
-                k.ptr.cast(),
-                v.ptr.cast(),
                 g.ptr.cast(),
                 beta.ptr.cast(),
                 out.ptr.cast(),
@@ -2475,32 +2401,7 @@ impl Hip {
         })
     }
 
-    /// Exact F16 matvec (the activation rounded to f16, the CPU's order).
-    ///
-    /// # Errors
-    /// [`HipError::Hip`] on a launch failure.
-    pub fn matvec_f16(
-        &self,
-        w: &Buffer,
-        x: &Buffer,
-        y: &Buffer,
-        n_in: usize,
-        n_out: usize,
-    ) -> Result<(), HipError> {
-        // SAFETY: the caller's buffers have the shape this launch reads and writes.
-        check("matvec_f16", unsafe {
-            ffi::strata_hip_matvec_f16(
-                w.ptr.cast(),
-                x.ptr.cast(),
-                y.ptr.cast(),
-                n_in as i32,
-                n_out as i32,
-                self.stream,
-            )
-        })
-    }
-
-    /// [`Self::matvec_f16`] over the rows starting at `offset` bytes.
+    /// Exact F16 matvec over the rows starting at `offset` bytes (the activation rounded to f16, the CPU's order).
     ///
     /// # Errors
     /// [`HipError::Invalid`] when the range does not fit; [`HipError::Hip`] on a launch failure.
@@ -2534,32 +2435,7 @@ impl Hip {
         })
     }
 
-    /// Exact BF16 matvec (the activation rounded to BF16, the CPU's order).
-    ///
-    /// # Errors
-    /// [`HipError::Hip`] on a launch failure.
-    pub fn matvec_bf16(
-        &self,
-        w: &Buffer,
-        x: &Buffer,
-        y: &Buffer,
-        n_in: usize,
-        n_out: usize,
-    ) -> Result<(), HipError> {
-        // SAFETY: the caller's buffers have the shape this launch reads and writes.
-        check("matvec_bf16", unsafe {
-            ffi::strata_hip_matvec_bf16(
-                w.ptr.cast(),
-                x.ptr.cast(),
-                y.ptr.cast(),
-                n_in as i32,
-                n_out as i32,
-                self.stream,
-            )
-        })
-    }
-
-    /// [`Self::matvec_bf16`] over the rows starting at `offset` bytes.
+    /// Exact BF16 matvec over the rows starting at `offset` bytes (the activation rounded to BF16, the CPU's order).
     ///
     /// # Errors
     /// [`HipError::Invalid`] when the range does not fit; [`HipError::Hip`] on a launch failure.
@@ -2588,46 +2464,6 @@ impl Hip {
                 y.ptr.cast(),
                 n_in as i32,
                 n_out as i32,
-                self.stream,
-            )
-        })
-    }
-
-    /// [`Self::mmvq_f32`] over the rows starting at `offset` bytes.
-    ///
-    /// # Errors
-    /// [`HipError::Invalid`] when the range does not fit; [`HipError::Unsupported`] for a kind without a kernel.
-    #[allow(clippy::too_many_arguments)]
-    pub fn mmvq_f32_at(
-        &self,
-        kind: GgmlType,
-        weights: &Buffer,
-        offset: usize,
-        x: &Buffer,
-        scratch: &Buffer,
-        y: &Buffer,
-        n_in: usize,
-        n_out: usize,
-    ) -> Result<(), HipError> {
-        let row = (n_in / kind.block_elems()) * kind.block_bytes();
-        let need = n_out * row;
-        if offset + need > weights.bytes {
-            return Err(HipError::Invalid(format!(
-                "native matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
-                weights.bytes
-            )));
-        }
-        // SAFETY: the checked range starts at `offset`; the kernel reads `need` bytes from it.
-        check("mmvq_f32_at", unsafe {
-            ffi::strata_hip_mmvq_f32(
-                kind.id() as i32,
-                weights.ptr.cast::<u8>().add(offset).cast(),
-                x.ptr.cast(),
-                scratch.ptr,
-                y.ptr.cast(),
-                n_in as i32,
-                n_out as i32,
-                1,
                 self.stream,
             )
         })

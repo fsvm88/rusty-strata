@@ -172,13 +172,6 @@ impl Profile {
         out
     }
 
-    /// Rank of an expert (0 = hottest), or `None` when it was never ranked.
-    #[must_use]
-    pub fn rank_of(&self, layer: u16, expert: u16) -> Option<usize> {
-        // linear scan is fine for the rare callers; the plan walks the ranking once instead
-        self.ranked.iter().position(|&p| p == (layer, expert))
-    }
-
     /// Ranks every expert by how often it was routed (`counts[layer * n_expert + expert]`); ties go to the lower
     /// layer, then the lower expert, so the result is deterministic. Experts never routed are left out.
     ///

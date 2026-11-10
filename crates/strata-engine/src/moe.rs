@@ -437,20 +437,9 @@ pub fn moe_forward_batch_probed_with(
     shared_batch_add(w, xs, t, out);
 }
 
-/// The routed part of [`moe_forward_batch_probed`]: `out` is overwritten with every token's routed expert sum (no shared
-/// expert). Same grouping and bit-identity as [`moe_forward_batch`]; `on_pass` as there.
-pub fn moe_forward_batch_routed_probed(
-    r: &RoutedMoe,
-    xs: &[f32],
-    t: usize,
-    n_used: usize,
-    out: &mut [f32],
-    on_pass: &mut dyn FnMut(usize, usize),
-) {
-    moe_forward_batch_routed_probed_with(r, xs, t, n_used, true, out, on_pass);
-}
-
-/// [`moe_forward_batch_routed_probed`] with the weight normalisation chosen by `norm` (see [`route_traced`]).
+/// Routed expert sums with the weight normalisation chosen by `norm` (see [`route_traced`]): `out` is overwritten
+/// with every token's routed expert sum (no shared expert). Same grouping and bit-identity as [`moe_forward_batch`];
+/// `on_pass` as in [`moe_forward_batch_probed`].
 pub fn moe_forward_batch_routed_probed_with(
     r: &RoutedMoe,
     xs: &[f32],

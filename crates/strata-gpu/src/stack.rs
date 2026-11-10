@@ -1653,12 +1653,6 @@ impl Stack {
         gpu.download_f32(logits, vocab)
     }
 
-    /// Device bytes of the token embedding table, when the stack gathers on the device.
-    #[must_use]
-    pub fn embedding_bytes(&self) -> u64 {
-        self.embed.as_ref().map_or(0, |d| d.table_bytes)
-    }
-
     /// One submission of the token at `self.pos` (the rope table and the token uniform are written first), then the
     /// readback words of the stack. Advances the position.
     fn run_words(&mut self, gpu: &Gpu) -> Result<Vec<u32>, GpuError> {

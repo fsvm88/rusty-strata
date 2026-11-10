@@ -44,7 +44,7 @@ BF16, Q8_0, Q2_K..Q6_K, IQ2_XXS, IQ3_XXS, IQ2_S, IQ3_S, IQ1_M, IQ4_XS, IQ4_NL, Q
 kernels.
 
 **Not on the engine path:** the vendored upstream kernels in `native_mmvq.cu` and `iq_kernels.cu` (`mmvq_f32`,
-`lib.rs:566-600`, `mmvq_f32_at` at `lib.rs:1946-1975`) have no caller in the model code. They are reached only from
+`lib.rs:566-600`, `mmvq_f32_at` at `lib.rs:1946-1975`, removed as unused) have no caller in the model code. They are reached only from
 `tests/qwen3moe_hip.rs:194-220`. *(verified by grep)*. They need no change for this design.
 
 ## 3. Host call sites that pass an expert index

@@ -1046,36 +1046,11 @@ impl<'g> Ops<'g> {
         )
     }
 
-    /// The chunk without a residual, as [`Ops::moe_sum`] is to [`Ops::combine`] (S19-R092, R108).
-    #[must_use]
-    #[allow(clippy::too_many_arguments)]
-    pub fn moe_sum_t(
-        &self,
-        down: &wgpu::Buffer,
-        wts: &wgpu::Buffer,
-        sh: &wgpu::Buffer,
-        sg: &wgpu::Buffer,
-        out: &wgpu::Buffer,
-        n: u32,
-        k: u32,
-        shared: bool,
-        t: u32,
-    ) -> Step {
-        // binding 0 (x1) is declared by the shader; with residual = 0 it is never read, so `down` stands in for it
-        self.combine_t(down, down, wts, sh, sg, out, n, k, shared, false, t)
-    }
-
-    /// A per-run position uniform (S19-R108): the chunk graph is built once and this buffer is written before each
-    /// submission with the sub-chunk's first position ([`Ops::set_run_pos`]); the position-bound chunk kernels
+    /// A per-run position uniform (S19-R108) holding the sub-chunk's first position; the position-bound chunk kernels
     /// ([`Ops::rope_style_t`], [`Ops::attention_t`], [`Ops::copy_pos_t`]) bind it.
     #[must_use]
     pub fn run_pos(&self, pos0: u32) -> wgpu::Buffer {
         self.gpu.uniform(&[pos0, 0, 0, 0])
-    }
-
-    /// Writes `pos0` into a buffer from [`Ops::run_pos`].
-    pub fn set_run_pos(&self, run: &wgpu::Buffer, pos0: u32) {
-        self.gpu.write(run, &pos0.to_le_bytes());
     }
 
     /// Activation rounding of an F16 (`bf16 = false`) or BF16 matrix's input, `y = round(x)` for `n` values (S19-R048).
@@ -1525,24 +1500,6 @@ impl<'g> Ops<'g> {
         self.expert_matvec_map(w, qa, da, ids, y, dims, None)
     }
 
-    /// The residency form of [`Ops::expert_matvec`] (ADR 0018 slice 2): `w` holds only this layer's resident experts,
-    /// compacted into slot order, and `map` (`n_expert` i32, `-1` = not on the device) translates each id of `ids` to
-    /// its slot. A non-resident slot writes zeros to `y`; [`Ops::expert_skips`] names its id for the host.
-    #[must_use]
-    #[allow(clippy::too_many_arguments)]
-    pub fn expert_matvec_slots(
-        &self,
-        w: &wgpu::Buffer,
-        qa: &wgpu::Buffer,
-        da: &wgpu::Buffer,
-        ids: &wgpu::Buffer,
-        y: &wgpu::Buffer,
-        dims: ExpertDims,
-        map: &wgpu::Buffer,
-    ) -> Step {
-        self.expert_matvec_map(w, qa, da, ids, y, dims, Some(map))
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn expert_matvec_map(
         &self,
@@ -1735,8 +1692,8 @@ impl<'g> Ops<'g> {
 
     /// One K-kind matvec kernel call (S19-R023, S19-R024): `slots` dispatches in y, `ids` the expert of each slot
     /// (`use_ids`), `x_slot` the weight blocks per slot whose activation is read (0 for a shared activation). With
-    /// `map` the ids are expert ids translated through the residency table (ADR 0018 slice 2), as
-    /// [`Ops::expert_matvec_slots`].
+    /// `map` the ids are expert ids translated through the residency table (ADR 0018 slice 2), as in
+    /// the residency form of `expert_matvec_map`.
     #[allow(clippy::too_many_arguments)]
     fn kmatvec(
         &self,

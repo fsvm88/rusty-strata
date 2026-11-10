@@ -245,18 +245,6 @@ impl Call {
         pass.dispatch_workgroups(self.groups.0, self.groups.1, 1);
     }
 
-    /// GPU execution time of `n` back-to-back dispatches of this call, in nanoseconds each, from timestamp queries
-    /// (kernel only: no upload, no readback, no host round trip between dispatches).
-    ///
-    /// # Errors
-    /// [`GpuError::Unsupported`] when the adapter has no timestamp queries.
-    pub fn gpu_times_ns(&self, gpu: &Gpu, n: u32) -> Result<Vec<f64>, GpuError> {
-        Ok(gpu_spans_ns(gpu, &[self], n)?
-            .into_iter()
-            .map(|(b, e)| e - b)
-            .collect())
-    }
-
     /// The output buffer (`rows` f32 values).
     #[must_use]
     pub fn out(&self) -> &wgpu::Buffer {

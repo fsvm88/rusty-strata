@@ -129,24 +129,6 @@ impl ServerSpec {
         }
         self
     }
-
-    /// Sets the working directory (stdio).
-    #[must_use]
-    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
-        if let TransportSpec::Stdio { cwd: c, .. } = &mut self.transport {
-            *c = Some(cwd.into());
-        }
-        self
-    }
-
-    /// Adds an HTTP header; configured values win over the transport's defaults.
-    #[must_use]
-    pub fn with_header(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        if let TransportSpec::Http { headers, .. } = &mut self.transport {
-            headers.push((key.into(), Secret::new(value)));
-        }
-        self
-    }
 }
 
 /// The hub settings, after config defaults and the `--mcp-config` file are applied.
