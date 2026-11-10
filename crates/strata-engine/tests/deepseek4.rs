@@ -251,6 +251,31 @@ fn chunks_and_single_tokens_are_bit_identical() {
     });
 }
 
+// covers S17h-R005
+#[test]
+fn any_prefill_block_size_gives_the_same_bits() {
+    let bytes = common::tiny_deepseek4_opts(2, &Deepseek4Opts::default());
+    with_bytes("blk", &bytes, |set| {
+        let toks = tokens(140);
+        let reference = {
+            let m = Deepseek4::load(set).unwrap();
+            let mut st = m.new_state_with(KvFormat::F32);
+            let mut all = Vec::new();
+            for &t in &toks {
+                all.extend(bits(&m.forward(&mut st, t).unwrap()));
+            }
+            all
+        };
+        for rows in [1usize, 7, 64, 256] {
+            let mut m = Deepseek4::load(set).unwrap();
+            m.set_prefill_rows(rows);
+            let mut st = m.new_state_with(KvFormat::F32);
+            let got = m.forward_batch_all(&mut st, &toks).unwrap();
+            assert_eq!(bits(&got), reference, "block of {rows} rows");
+        }
+    });
+}
+
 // covers S17h-R006
 #[test]
 fn checkpoint_and_restore_roll_back_the_window_and_the_compressors() {
