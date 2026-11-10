@@ -5,13 +5,15 @@
 
 // the tiny qwen4exp fixture from the engine tests (included from its file, not copied)
 #[path = "../../strata-engine/tests/common/mod.rs"]
-mod common;
+mod engine_common;
 
+mod common;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use common::meta::{MARKER_END, MARKER_START};
 use http_body_util::BodyExt;
 use serde_json::{Value as Json, json};
 use strata_gguf::Value;
@@ -19,11 +21,6 @@ use strata_server::cpu::CpuEngine;
 use strata_server::prompt_cache::Schedule;
 use strata_server::{ServerConfig, router};
 use tower::ServiceExt;
-
-/// The ChatML-ish markers of the fixture template (the model's vocabulary is 96 rows, so the special tokens must sit
-/// below that in the tokenizer's array).
-const MARKER_START: &str = "<|im_start|>";
-const MARKER_END: &str = "<|im_end|>";
 
 /// The template the fixture carries.
 fn template() -> String {
@@ -48,9 +45,9 @@ fn fixture(tag: &str) -> PathBuf {
     }
     // a plain attention-only model: the document prompts below are longer than the tiny qwen4exp fixture's dense
     // attention window (64 cells)
-    let bytes = common::tiny_qwen3moe_opts(
+    let bytes = engine_common::tiny_qwen3moe_opts(
         11,
-        &common::Qwen3Opts {
+        &engine_common::Qwen3Opts {
             meta: vec![
                 ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
                 ("tokenizer.ggml.pre".into(), Value::Str("qwen35".into())),
@@ -59,7 +56,7 @@ fn fixture(tag: &str) -> PathBuf {
                 ("tokenizer.ggml.token_type".into(), Value::Array(types)),
                 ("tokenizer.chat_template".into(), Value::Str(template())),
             ],
-            ..common::Qwen3Opts::default()
+            ..engine_common::Qwen3Opts::default()
         },
     );
     let path = std::env::temp_dir().join(format!("strata-hints-{tag}-{}.gguf", std::process::id()));

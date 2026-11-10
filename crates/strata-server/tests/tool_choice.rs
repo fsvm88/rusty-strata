@@ -1,10 +1,12 @@
 //! S12d-R007/R008: tool_choice forcing across the three APIs.
 #![allow(missing_docs)]
 
+mod common;
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use common::REST;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use strata_server::engine::{Engine, MockEngine};
@@ -30,8 +32,6 @@ fn prompt(e: &MockEngine) -> String {
     let ids = e.seen.lock().unwrap().last().unwrap().ids.clone();
     e.tokenizer().decode(&ids).unwrap()
 }
-
-const REST: &str = "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
 
 fn tool(name: &str) -> Value {
     json!({"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}})

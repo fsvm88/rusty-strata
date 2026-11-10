@@ -1,6 +1,7 @@
 //! S13-R005: lazy load, on-demand load, explicit load/unload, idle unload.
 #![allow(missing_docs)]
 
+mod common;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -8,35 +9,14 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use http_body_util::BodyExt;
+use common::http::{post, send};
 use serde_json::{Value, json};
 use strata_server::engine::{Engine, MockEngine};
 use strata_server::{ServerConfig, router};
-use tower::ServiceExt;
-
-async fn call(a: &Router, req: Request<Body>) -> (StatusCode, String) {
-    let res = a.clone().oneshot(req).await.unwrap();
-    let st = res.status();
-    (
-        st,
-        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap(),
-    )
-}
 
 async fn get(a: &Router, path: &str) -> (StatusCode, Value) {
-    let (s, b) = call(a, Request::get(path).body(Body::empty()).unwrap()).await;
+    let (s, b) = send(a, Request::get(path).body(Body::empty()).unwrap()).await;
     (s, serde_json::from_str(&b).unwrap_or(Value::Null))
-}
-
-async fn post(a: &Router, path: &str, body: &Value) -> (StatusCode, String) {
-    call(
-        a,
-        Request::post(path)
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap(),
-    )
-    .await
 }
 
 fn chat() -> Value {

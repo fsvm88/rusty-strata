@@ -5,19 +5,19 @@
 // the tiny random qwen3moe fixture from the engine tests (included from its file, not copied; tokenizer keys added
 // through its `extra` hook)
 #[path = "../../strata-engine/tests/common/mod.rs"]
-mod common;
+mod engine_common;
 
+mod common;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
+use common::generation::PROMPT;
 use strata_engine::rope::{RopeScalingArgs, RopeScalingType};
 use strata_engine::sampler::SamplerParams;
 use strata_gguf::Value;
 use strata_server::cpu::CpuEngine;
 use strata_server::engine::{Engine, GenRequest, Prefill};
-
-const PROMPT: [u32; 6] = [5, 17, 3, 9, 41, 2];
 
 fn greedy(max_new: usize) -> GenRequest {
     GenRequest {
@@ -54,11 +54,11 @@ fn fixture(tag: &str, seed: u64, rope_meta: Vec<(String, Value)>) -> PathBuf {
         ),
     ];
     meta.extend(rope_meta);
-    let bytes = common::tiny_qwen3moe_opts(
+    let bytes = engine_common::tiny_qwen3moe_opts(
         seed,
-        &common::Qwen3Opts {
+        &engine_common::Qwen3Opts {
             meta,
-            ..common::Qwen3Opts::default()
+            ..engine_common::Qwen3Opts::default()
         },
     );
     let path = std::env::temp_dir().join(format!(

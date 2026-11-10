@@ -8,50 +8,17 @@
 #[path = "../../strata-gpu/tests/common/mod.rs"]
 mod gpu_common;
 
+mod common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
+use common::gpu::device_or_skip;
+use common::meta::byte_tokenizer_meta;
 use gpu_common::fixture::{self, Cfg, Family};
 use strata_engine::sampler::SamplerParams;
-use strata_gguf::Value as GgufValue;
 use strata_gpu::Split;
 use strata_server::engine::{Engine, GenRequest, GenStats, Prefill};
 use strata_server::gpu::{GpuBackedEngine, GpuOptions};
-
-fn device_or_skip(test: &str) -> bool {
-    if std::env::var("STRATA_TEST_GPU").is_ok_and(|v| v == "0") {
-        eprintln!("SKIP {test}: STRATA_TEST_GPU=0");
-        return false;
-    }
-    match strata_gpu::Gpu::new(false) {
-        Ok(Some(_)) => true,
-        Ok(None) => {
-            eprintln!("SKIP {test}: no wgpu adapter on this machine");
-            false
-        }
-        Err(e) => {
-            eprintln!("SKIP {test}: {e}");
-            false
-        }
-    }
-}
-
-/// The byte-level tokenizer keys: one token per byte.
-fn tokenizer_meta() -> Vec<(String, GgufValue)> {
-    let tokens: Vec<GgufValue> = (0..=255u8)
-        .map(|b| GgufValue::Str(strata_tok::byte_to_char(b).to_string()))
-        .collect();
-    vec![
-        ("tokenizer.ggml.model".into(), GgufValue::Str("gpt2".into())),
-        ("tokenizer.ggml.pre".into(), GgufValue::Str("qwen35".into())),
-        ("tokenizer.ggml.tokens".into(), GgufValue::Array(tokens)),
-        ("tokenizer.ggml.merges".into(), GgufValue::Array(Vec::new())),
-        (
-            "tokenizer.chat_template".into(),
-            GgufValue::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
-        ),
-    ]
-}
 
 fn request(ids: Vec<u32>, max_new: usize) -> GenRequest {
     GenRequest {
@@ -89,7 +56,7 @@ fn the_expert_cache_counts_per_request_and_resets_between_them() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Cfg {
         vocab: 256,
-        extra_meta: tokenizer_meta(),
+        extra_meta: byte_tokenizer_meta(),
         n_layer: 3,
         ..Cfg::base(Family::Qwen3Moe, 1)
     };

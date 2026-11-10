@@ -6,36 +6,19 @@
 // the tiny random Deepseek2 fixture from the engine tests (included from its file, not copied; tokenizer keys added
 // through its `meta` hook)
 #[path = "../../strata-engine/tests/common/mod.rs"]
+mod engine_common;
+
 mod common;
-
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 
+use common::generation::{PROMPT, greedy};
 use strata_engine::deepseek2::Deepseek2;
 use strata_engine::deepseek4::Deepseek4;
 use strata_engine::deepseek41::Deepseek41;
-use strata_engine::sampler::SamplerParams;
 use strata_gguf::{GgufSet, Value};
 use strata_server::cpu::CpuEngine;
-use strata_server::engine::{Engine, GenRequest, Prefill};
-
-const PROMPT: [u32; 6] = [5, 17, 3, 9, 41, 2];
-
-fn greedy(max_new: usize, ids: Vec<u32>) -> GenRequest {
-    GenRequest {
-        ids,
-        max_new,
-        sampling: SamplerParams {
-            temperature: 0.0,
-            ..SamplerParams::default()
-        },
-        progress: Arc::new(AtomicU64::new(0)),
-        prefill: Arc::new(Prefill::default()),
-        pin: None,
-        checkpoint: true,
-    }
-}
+use strata_server::engine::Engine;
 
 /// Writes the tiny deepseek2 model, with a tokenizer and chat template (the CPU engine needs both), to a unique file.
 fn fixture(tag: &str) -> PathBuf {
@@ -47,9 +30,9 @@ fn fixture_with(tag: &str, dsa: bool) -> PathBuf {
         .iter()
         .map(|t| Value::Str((*t).into()))
         .collect();
-    let bytes = common::tiny_deepseek2_opts(
+    let bytes = engine_common::tiny_deepseek2_opts(
         11,
-        &common::Deepseek2Opts {
+        &engine_common::Deepseek2Opts {
             meta: vec![
                 ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
                 ("tokenizer.ggml.pre".into(), Value::Str("qwen35".into())),
@@ -64,7 +47,7 @@ fn fixture_with(tag: &str, dsa: bool) -> PathBuf {
                 ),
             ],
             dsa,
-            ..common::Deepseek2Opts::default()
+            ..engine_common::Deepseek2Opts::default()
         },
     );
     let path =
@@ -149,9 +132,9 @@ fn fixture_v4(tag: &str) -> PathBuf {
         .iter()
         .map(|t| Value::Str((*t).into()))
         .collect();
-    let bytes = common::tiny_deepseek4_opts(
+    let bytes = engine_common::tiny_deepseek4_opts(
         13,
-        &common::Deepseek4Opts {
+        &engine_common::Deepseek4Opts {
             meta: vec![
                 ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
                 ("tokenizer.ggml.pre".into(), Value::Str("qwen35".into())),
@@ -165,7 +148,7 @@ fn fixture_v4(tag: &str) -> PathBuf {
                     Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
                 ),
             ],
-            ..common::Deepseek4Opts::default()
+            ..engine_common::Deepseek4Opts::default()
         },
     );
     let path =
@@ -382,9 +365,9 @@ fn fixture_v41(tag: &str) -> PathBuf {
         .iter()
         .map(|t| Value::Str((*t).into()))
         .collect();
-    let bytes = common::tiny_deepseek41_opts(
+    let bytes = engine_common::tiny_deepseek41_opts(
         13,
-        &common::Deepseek41Opts {
+        &engine_common::Deepseek41Opts {
             meta: vec![
                 ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
                 ("tokenizer.ggml.pre".into(), Value::Str("qwen35".into())),
@@ -398,7 +381,7 @@ fn fixture_v41(tag: &str) -> PathBuf {
                     Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
                 ),
             ],
-            ..common::Deepseek41Opts::default()
+            ..engine_common::Deepseek41Opts::default()
         },
     );
     let path =

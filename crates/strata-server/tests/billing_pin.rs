@@ -6,24 +6,22 @@
 
 // the tiny qwen3moe fixture from the engine tests (included from its file, not copied)
 #[path = "../../strata-engine/tests/common/mod.rs"]
-mod common;
+mod engine_common;
 
+mod common;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use common::meta::{MARKER_END, MARKER_START};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use strata_gguf::Value as GgufValue;
 use strata_server::cpu::CpuEngine;
 use strata_server::{ServerConfig, router};
 use tower::ServiceExt;
-
-/// The ChatML-ish markers of the fixture template.
-const MARKER_START: &str = "<|im_start|>";
-const MARKER_END: &str = "<|im_end|>";
 
 fn template() -> String {
     let t = "{%- for m in messages %}@START@{{ m.role }}\n{{ m.content }}@END@\n{%- endfor %}{%- if add_generation_prompt %}@START@assistant\n{%- endif %}";
@@ -45,9 +43,9 @@ fn fixture(tag: &str) -> PathBuf {
         tokens.push(GgufValue::Str(special.into()));
         types.push(GgufValue::I32(3)); // CONTROL
     }
-    let bytes = common::tiny_qwen3moe_opts(
+    let bytes = engine_common::tiny_qwen3moe_opts(
         11,
-        &common::Qwen3Opts {
+        &engine_common::Qwen3Opts {
             meta: vec![
                 ("tokenizer.ggml.model".into(), GgufValue::Str("gpt2".into())),
                 ("tokenizer.ggml.pre".into(), GgufValue::Str("qwen35".into())),
@@ -56,7 +54,7 @@ fn fixture(tag: &str) -> PathBuf {
                 ("tokenizer.ggml.token_type".into(), GgufValue::Array(types)),
                 ("tokenizer.chat_template".into(), GgufValue::Str(template())),
             ],
-            ..common::Qwen3Opts::default()
+            ..engine_common::Qwen3Opts::default()
         },
     );
     let path =

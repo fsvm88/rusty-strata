@@ -4,29 +4,28 @@
 #![allow(missing_docs)]
 
 #[path = "../../strata-engine/tests/common/mod.rs"]
+mod engine_common;
+
 mod common;
-
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
 
-use strata_engine::sampler::SamplerParams;
+use common::generation::{gen_stats, request_greedy};
 use strata_gguf::Value;
 use strata_server::cpu::CpuEngine;
-use strata_server::engine::{Engine, GenRequest, Prefill};
+use strata_server::engine::Engine;
 use strata_server::hip::HipEngine;
 
-fn variants() -> Vec<(&'static str, common::Deepseek2Opts)> {
-    let d = common::Deepseek2Opts::default;
+fn variants() -> Vec<(&'static str, engine_common::Deepseek2Opts)> {
+    let d = engine_common::Deepseek2Opts::default;
     vec![
         ("v2", d()),
-        ("lite", common::Deepseek2Opts { lite: true, ..d() }),
-        ("v3", common::Deepseek2Opts { v3: true, ..d() }),
-        ("v32", common::Deepseek2Opts { dsa: true, ..d() }),
+        ("lite", engine_common::Deepseek2Opts { lite: true, ..d() }),
+        ("v3", engine_common::Deepseek2Opts { v3: true, ..d() }),
+        ("v32", engine_common::Deepseek2Opts { dsa: true, ..d() }),
     ]
 }
 
-fn fixture(tag: &str, mut opts: common::Deepseek2Opts) -> PathBuf {
+fn fixture(tag: &str, mut opts: engine_common::Deepseek2Opts) -> PathBuf {
     let tokens: Vec<Value> = ["a", "b", "ab", "<unused>"]
         .iter()
         .map(|t| Value::Str((*t).into()))
@@ -48,32 +47,8 @@ fn fixture(tag: &str, mut opts: common::Deepseek2Opts) -> PathBuf {
         "strata-hipds2srv-{tag}-{}.gguf",
         std::process::id()
     ));
-    std::fs::write(&path, common::tiny_deepseek2_opts(11, &opts)).unwrap();
+    std::fs::write(&path, engine_common::tiny_deepseek2_opts(11, &opts)).unwrap();
     path
-}
-
-fn request(ids: Vec<u32>, max_new: usize) -> GenRequest {
-    GenRequest {
-        ids,
-        max_new,
-        sampling: SamplerParams {
-            temperature: 0.0,
-            ..SamplerParams::default()
-        },
-        progress: Arc::new(AtomicU64::new(0)),
-        prefill: Arc::new(Prefill::default()),
-        pin: None,
-        checkpoint: true,
-    }
-}
-
-fn gen_stats(e: &dyn Engine, req: &GenRequest) -> (Vec<u32>, strata_server::engine::GenStats) {
-    let cancel = AtomicBool::new(false);
-    let mut out = Vec::new();
-    let stats = e
-        .generate(req, &cancel, &mut |t| out.push(t))
-        .expect("generate");
-    (out, stats)
 }
 
 // covers S24-R004
@@ -87,7 +62,7 @@ fn the_hip_engine_serves_deepseek2_like_the_cpu_engine() {
         let path = fixture(name, opts);
         let cpu = CpuEngine::open_lazy(&path, "cpu", 64).expect("cpu engine");
         let hip = HipEngine::open(&path, "hip", 64).expect("hip engine");
-        let first = request(vec![5, 17, 3, 9, 41, 2], 8);
+        let first = request_greedy(vec![5, 17, 3, 9, 41, 2], 8);
         let (want, _) = gen_stats(&cpu, &first);
         let (got, s1) = gen_stats(&hip, &first);
         assert!(!got.is_empty(), "{name}: non-vacuous");
@@ -100,7 +75,7 @@ fn the_hip_engine_serves_deepseek2_like_the_cpu_engine() {
         let mut ids = vec![5, 17, 3, 9, 41, 2];
         ids.extend(&got);
         ids.extend([7, 11]);
-        let follow = request(ids, 6);
+        let follow = request_greedy(ids, 6);
         let (want2, _) = gen_stats(&cpu, &follow);
         let (got2, s2) = gen_stats(&hip, &follow);
         assert!(s2.cached_tokens >= 6, "{name}: cached {}", s2.cached_tokens);

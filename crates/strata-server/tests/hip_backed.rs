@@ -3,76 +3,30 @@
 #![cfg(feature = "hip")]
 #![allow(missing_docs)]
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+mod common;
+use std::sync::atomic::AtomicBool;
 
 use strata_engine::attention::KvFormat;
-use strata_engine::sampler::SamplerParams;
 use strata_gguf::Value;
 use strata_server::engine::{Engine, GenRequest};
 use strata_server::hip::{HipEngine, HipOptions};
 
-/// xorshift64*: the fixture writer's generator.
-pub struct Rng(u64);
-
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-    pub fn byte(&mut self) -> u8 {
-        (self.next_u64() >> 56) as u8
-    }
-    pub fn unit(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-}
-
 #[path = "../../strata-gpu/tests/common/mod.rs"]
 mod gpu_common;
 
+use common::generation::request_default;
+use common::meta::sized_tokenizer_meta;
 use gpu_common::fixture::{self, Cfg, Family};
-
-fn tokenizer_meta(vocab: usize) -> Vec<(String, Value)> {
-    let tokens: Vec<Value> = (0..vocab).map(|i| Value::Str(format!("t{i}"))).collect();
-    vec![
-        ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
-        ("tokenizer.ggml.pre".into(), Value::Str("qwen35".into())),
-        ("tokenizer.ggml.tokens".into(), Value::Array(tokens)),
-        ("tokenizer.ggml.merges".into(), Value::Array(Vec::new())),
-        (
-            "tokenizer.chat_template".into(),
-            Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
-        ),
-    ]
-}
 
 fn model_file(dir: &std::path::Path, family: Family, seed: u64) -> std::path::PathBuf {
     let cfg = Cfg {
         vocab: 96,
-        extra_meta: tokenizer_meta(96),
+        extra_meta: sized_tokenizer_meta(96),
         ..Cfg::base(family, seed)
     };
     let path = dir.join(format!("synthetic-hip-{family:?}.gguf"));
     std::fs::write(&path, fixture::write(&cfg)).unwrap();
     path
-}
-
-fn request(ids: Vec<u32>, max_new: usize) -> GenRequest {
-    GenRequest {
-        ids,
-        max_new,
-        sampling: SamplerParams::default(),
-        progress: Arc::new(AtomicU64::new(0)),
-        prefill: Arc::default(),
-        pin: None,
-        checkpoint: true,
-    }
 }
 
 fn run(engine: &dyn Engine, req: &GenRequest) -> (Vec<u32>, usize) {
@@ -97,7 +51,7 @@ fn the_hip_engine_generates_the_cpu_engines_text() {
     let cpu =
         strata_server::cpu::CpuEngine::open_lazy(&path, "cpu-synthetic", 64).expect("cpu engine");
     for ids in [vec![5, 17, 3, 90], vec![9, 42, 1]] {
-        let req = request(ids, 6);
+        let req = request_default(ids, 6);
         let (want, n) = run(&cpu, &req);
         let (got, m) = run(&hip, &req);
         assert_eq!(got, want, "HIP text differs from the CPU engine's");
@@ -123,7 +77,11 @@ fn a_context_too_small_is_the_typed_refusal() {
     let engine = HipEngine::open(&path, "hip-synthetic", 4).expect("hip engine");
     let cancel = AtomicBool::new(false);
     let e = engine
-        .generate(&request(vec![1, 2, 3, 4, 5], 2), &cancel, &mut |_| {})
+        .generate(
+            &request_default(vec![1, 2, 3, 4, 5], 2),
+            &cancel,
+            &mut |_| {},
+        )
         .expect_err("prompt over the context");
     assert!(
         matches!(e, strata_server::engine::EngineError::ContextFull { .. }),
@@ -144,7 +102,7 @@ fn the_hip_engine_serves_qwen2moe_and_mixtral() {
         let hip = HipEngine::open(&path, "hip-synthetic", 64).expect("hip engine");
         let cpu = strata_server::cpu::CpuEngine::open_lazy(&path, "cpu-synthetic", 64)
             .expect("cpu engine");
-        let req = request(vec![5, 17, 3, 90], 5);
+        let req = request_default(vec![5, 17, 3, 90], 5);
         let (want, n) = run(&cpu, &req);
         let (got, m) = run(&hip, &req);
         assert_eq!(
@@ -238,14 +196,14 @@ fn a_follow_up_reuses_the_live_prefix_and_keeps_the_text() {
     for family in [Family::Qwen3Moe, Family::Qwen2Moe, Family::Mixtral] {
         let path = model_file(dir.path(), family, 71);
         let engine = fresh(&path, HipOptions::default());
-        let first = request(vec![5, 17, 3, 90], 5);
+        let first = request_default(vec![5, 17, 3, 90], 5);
         let (g1, s1) = gen_stats(&engine, &first);
         assert_eq!(s1.cached_tokens, 0);
         // the follow-up repeats the prompt, the reply and a new tail
         let mut ids = vec![5, 17, 3, 90];
         ids.extend(&g1);
         ids.extend([7, 11]);
-        let second = request(ids, 5);
+        let second = request_default(ids, 5);
         let (got, s2) = gen_stats(&engine, &second);
         let (want, s3) = gen_stats(&fresh(&path, HipOptions::default()), &second);
         assert_eq!(s3.cached_tokens, 0);
@@ -289,7 +247,7 @@ fn lookup_drafts_never_change_the_text() {
                 for g in 0..96u32 {
                     let mut candidate = prefix.clone();
                     candidate.extend([a, b, g, a, b]);
-                    let (t, _) = gen_stats(&plain, &request(candidate.clone(), 1));
+                    let (t, _) = gen_stats(&plain, &request_default(candidate.clone(), 1));
                     if t.first() == Some(&g) {
                         found = Some(candidate);
                         break 'fixed;
@@ -299,7 +257,7 @@ fn lookup_drafts_never_change_the_text() {
         }
         let found = found.expect("the fixture has a fixed point");
         for ids in [found, vec![5, 17, 3, 90]] {
-            let req = request(ids, 12);
+            let req = request_default(ids, 12);
             let (want, _) = gen_stats(&plain, &req);
             let (got, stats) = gen_stats(&spec, &req);
             assert_eq!(got, want, "{family:?}: drafts changed the text");
@@ -322,14 +280,14 @@ fn a_slot_round_trips_through_a_fresh_engine() {
     for family in [Family::Qwen3Moe, Family::Qwen2Moe, Family::Mixtral] {
         let path = model_file(dir.path(), family, 71);
         let a = fresh(&path, HipOptions::default());
-        let (g1, _) = gen_stats(&a, &request(vec![5, 17, 3, 90], 6));
+        let (g1, _) = gen_stats(&a, &request_default(vec![5, 17, 3, 90], 6));
         let slot = dir.path().join(format!("{family:?}.slot"));
         let info = a.slot_save(&slot).expect("slot save");
         assert!(info.tokens >= 4 && info.bytes > 0);
         let mut ids = vec![5, 17, 3, 90];
         ids.extend(&g1);
         ids.extend([21, 33]);
-        let follow = request(ids, 6);
+        let follow = request_default(ids, 6);
         let (want, _) = gen_stats(&a, &follow);
         let b = fresh(&path, HipOptions::default());
         let back = b.slot_restore(&slot).expect("slot restore");
@@ -356,22 +314,22 @@ fn a_pinned_prefix_survives_an_unrelated_request() {
     let dir = tempfile::tempdir().unwrap();
     let path = model_file(dir.path(), Family::Qwen3Moe, 71);
     let engine = fresh(&path, HipOptions::default());
-    let mut one = request(vec![5, 17, 3, 90, 41], 3);
+    let mut one = request_default(vec![5, 17, 3, 90, 41], 3);
     one.pin = Some(3);
     gen_stats(&engine, &one);
-    gen_stats(&engine, &request(vec![60, 61, 62, 63], 3)); // overwrites the live sequence
-    let three = request(vec![5, 17, 3, 8, 9, 10], 4);
+    gen_stats(&engine, &request_default(vec![60, 61, 62, 63], 3)); // overwrites the live sequence
+    let three = request_default(vec![5, 17, 3, 8, 9, 10], 4);
     let (got, stats) = gen_stats(&engine, &three);
     assert_eq!(stats.cached_tokens, 3, "the pin is restored");
     let (want, _) = gen_stats(&fresh(&path, HipOptions::default()), &three);
     assert_eq!(got, want);
     // checkpoint: false leaves nothing behind
     let engine = fresh(&path, HipOptions::default());
-    let mut one = request(vec![5, 17, 3, 90, 41], 3);
+    let mut one = request_default(vec![5, 17, 3, 90, 41], 3);
     one.pin = Some(3);
     one.checkpoint = false;
     gen_stats(&engine, &one);
-    gen_stats(&engine, &request(vec![60, 61, 62, 63], 3));
+    gen_stats(&engine, &request_default(vec![60, 61, 62, 63], 3));
     let (_, stats) = gen_stats(&engine, &three);
     assert_eq!(stats.cached_tokens, 0);
 }
@@ -427,18 +385,18 @@ fn the_recurrent_models_reuse_sessions_roll_back_drafts_and_keep_slots() {
         };
         let engine = mk(HipOptions::default());
         // a follow-up continues from the live state
-        let (g1, s1) = gen_stats(&engine, &request(vec![5, 17, 3, 90], 5));
+        let (g1, s1) = gen_stats(&engine, &request_default(vec![5, 17, 3, 90], 5));
         assert_eq!(s1.cached_tokens, 0, "{name}");
         let mut ids = vec![5, 17, 3, 90];
         ids.extend(&g1);
         ids.extend([7, 11]);
-        let follow = request(ids, 5);
+        let follow = request_default(ids, 5);
         let (got, s2) = gen_stats(&engine, &follow);
         let (want, _) = gen_stats(&mk(HipOptions::default()), &follow);
         assert!(s2.cached_tokens >= 4, "{name}: cached {}", s2.cached_tokens);
         assert_eq!(got, want, "{name}: reuse changed the text");
         // an unrelated request overwrites the live state; the saved session still serves the prefix
-        gen_stats(&engine, &request(vec![200, 201, 202], 3));
+        gen_stats(&engine, &request_default(vec![200, 201, 202], 3));
         let (again, s3) = gen_stats(&engine, &follow);
         assert!(
             s3.cached_tokens >= 4,
@@ -457,7 +415,7 @@ fn the_recurrent_models_reuse_sessions_roll_back_drafts_and_keep_slots() {
         let mut more = follow.ids.clone();
         more.extend(&got);
         more.extend([33]);
-        let tail = request(more, 4);
+        let tail = request_default(more, 4);
         let (a, _) = gen_stats(&engine, &tail);
         let (b, sb) = gen_stats(&fresh, &tail);
         assert_eq!(a, b, "{name}: a restored slot continues differently");
@@ -475,7 +433,7 @@ fn the_recurrent_models_reuse_sessions_roll_back_drafts_and_keep_slots() {
                 for g in 0..256u32 {
                     let mut candidate = prefix.clone();
                     candidate.extend([a, b, g, a, b]);
-                    let (t, _) = gen_stats(&plain, &request(candidate.clone(), 1));
+                    let (t, _) = gen_stats(&plain, &request_default(candidate.clone(), 1));
                     if t.first() == Some(&g) {
                         found = Some(candidate);
                         break 'fixed;
@@ -486,7 +444,7 @@ fn the_recurrent_models_reuse_sessions_roll_back_drafts_and_keep_slots() {
         let found = found.expect("the fixture has a fixed point");
         let mut proposed = 0;
         for ids in [found, vec![9, 8, 9, 8, 9, 8, 9]] {
-            let req = request(ids, 10);
+            let req = request_default(ids, 10);
             let (p, _) = gen_stats(&plain, &req);
             let (q, st) = gen_stats(&spec, &req);
             assert_eq!(q, p, "{name}: drafts changed the text");
@@ -525,7 +483,7 @@ fn mtp_drafts_on_a_hip_qwen4exp_engine_do_not_change_the_text() {
         .unwrap()
         .with_speculation(draft);
     let prompt: Vec<u32> = (9..25).collect();
-    let req = request(prompt, 8);
+    let req = request_default(prompt, 8);
     let (want, st_cpu) = gen_stats(&cpu, &req);
     assert!(
         st_cpu.draft_proposed > 0,
@@ -571,7 +529,7 @@ fn offloaded_experts_give_the_same_text_on_every_architecture() {
         files.push((n.to_string(), p));
     }
     for (name, path) in files {
-        let req = request(vec![5, 17, 3, 90], 6);
+        let req = request_default(vec![5, 17, 3, 90], 6);
         let resident = HipEngine::open(&path, &name, 64).expect("resident");
         let offloaded =
             HipEngine::open_with_offload(&path, &name, 64, 0, None, Some(0)).expect("offloaded");
@@ -600,8 +558,8 @@ fn the_hip_offload_counts_per_request_and_reports_none_without_a_budget() {
     }
     let dir = tempfile::tempdir().unwrap();
     let path = model_file(dir.path(), Family::Qwen3Moe, 77);
-    let req1 = request(vec![5, 17, 3, 90], 6);
-    let req2 = request(vec![40, 41, 42], 4);
+    let req1 = request_default(vec![5, 17, 3, 90], 6);
+    let req2 = request_default(vec![40, 41, 42], 4);
     let offloaded = HipEngine::open_with_offload(&path, "hip", 64, 0, None, Some(0)).unwrap();
     let (_, s1) = gen_stats(&offloaded, &req1);
     let (_, s2) = gen_stats(&offloaded, &req2);
@@ -644,7 +602,7 @@ fn resizing_the_expert_cache_moves_experts_without_changing_the_text() {
     }
     let dir = tempfile::tempdir().unwrap();
     let path = model_file(dir.path(), Family::Qwen3Moe, 71);
-    let req = request(vec![5, 17, 3, 90], 6);
+    let req = request_default(vec![5, 17, 3, 90], 6);
     let engine = HipEngine::open(&path, "hip", 64).unwrap();
     let (before, _) = gen_stats(&engine, &req);
     // a reserve larger than the card leaves no room for experts: all of them go to host memory
@@ -673,7 +631,7 @@ fn a_kv_window_keeps_the_text_and_is_refused_on_recurrent_models() {
     let dir = tempfile::tempdir().unwrap();
     for family in [Family::Qwen3Moe, Family::Qwen2Moe, Family::Mixtral] {
         let path = model_file(dir.path(), family, 71);
-        let req = request(vec![5, 17, 3, 90, 41, 8, 63, 12, 77, 20], 8);
+        let req = request_default(vec![5, 17, 3, 90, 41, 8, 63, 12, 77, 20], 8);
         let full = HipEngine::open(&path, "hip", 64).unwrap();
         let windowed = HipEngine::open_full(
             &path,
@@ -694,7 +652,7 @@ fn a_kv_window_keeps_the_text_and_is_refused_on_recurrent_models() {
         let mut more = req.ids.clone();
         more.extend(&a);
         more.extend([7, 9]);
-        let follow = request(more, 5);
+        let follow = request_default(more, 5);
         let (c, s) = gen_stats(&windowed, &follow);
         let (d, _) = gen_stats(&full, &follow);
         assert_eq!(c, d, "{family:?}: follow-up with a window");
@@ -738,7 +696,7 @@ fn a_scaled_rope_and_a_quantised_kv_give_the_cpu_engines_text() {
         ..RopeScalingArgs::default()
     };
     for kv in [KvFormat::F32, KvFormat::Int8, KvFormat::K8V4] {
-        let req = request(vec![5, 17, 3, 90, 41, 8, 63, 12, 77, 20, 33], 10);
+        let req = request_default(vec![5, 17, 3, 90, 41, 8, 63, 12, 77, 20, 33], 10);
         let cpu = strata_server::cpu::CpuEngine::open_lazy(&path, "cpu", 64)
             .unwrap()
             .with_rope_scaling(rope)
@@ -785,7 +743,7 @@ fn the_real_swift_pack_drafts_with_its_own_mtp_head_on_hip() {
             })
     };
     let prompt: Vec<u32> = (0..24u32).map(|i| 200 + (i * 41) % 3000).collect();
-    let req = request(prompt, 12);
+    let req = request_default(prompt, 12);
     let (plain, _) = gen_stats(&mk(0), &req);
     let (drafted, st) = gen_stats(&mk(3), &req);
     eprintln!(
@@ -824,7 +782,7 @@ fn the_hip_kv_bytes_are_the_cpu_cells_in_each_format_and_split_by_place() {
         let cpu = strata_server::cpu::CpuEngine::open_lazy(&path, "cpu", 64)
             .expect("cpu engine")
             .with_kv(fmt);
-        let (_, want) = gen_stats(&cpu, &request(ids.clone(), 5));
+        let (_, want) = gen_stats(&cpu, &request_default(ids.clone(), 5));
         let cpu_bytes = want.steps.kv_host_bytes.expect("the CPU engine's cells");
         if fmt == KvFormat::F32 {
             assert_eq!(cpu_bytes % HIP_CELL_F32, 0, "whole f32 cells");
@@ -833,7 +791,7 @@ fn the_hip_kv_bytes_are_the_cpu_cells_in_each_format_and_split_by_place() {
         let hip = HipEngine::open_full(&path, "hip", 64, 0, None, None, None, fmt, None)
             .expect("hip engine")
             .with_options(HipOptions::default());
-        let (_, s) = gen_stats(&hip, &request(ids.clone(), 5));
+        let (_, s) = gen_stats(&hip, &request_default(ids.clone(), 5));
         assert_eq!(
             s.steps.kv_device_bytes,
             Some(cpu_bytes),
@@ -858,7 +816,7 @@ fn the_hip_kv_bytes_are_the_cpu_cells_in_each_format_and_split_by_place() {
     )
     .expect("hip engine")
     .with_options(HipOptions::default());
-    let (_, s) = gen_stats(&hip, &request(ids, 5));
+    let (_, s) = gen_stats(&hip, &request_default(ids, 5));
     assert_eq!(
         s.steps.kv_device_bytes,
         Some(pos.min(4) * HIP_CELL_F32),
@@ -886,7 +844,7 @@ fn the_hip_checkpoint_kind_follows_the_snapshot_that_served_the_reuse() {
     files.extend(recurrent_files(dir.path()));
     for (name, path) in files {
         let engine = fresh(&path, HipOptions::default());
-        let mut pinned = request(vec![5, 17, 3, 90, 41], 3);
+        let mut pinned = request_default(vec![5, 17, 3, 90, 41], 3);
         pinned.pin = Some(3);
         let (_, s) = gen_stats(&engine, &pinned);
         assert_eq!(
@@ -894,8 +852,8 @@ fn the_hip_checkpoint_kind_follows_the_snapshot_that_served_the_reuse() {
             Some(0),
             "{name}: nothing to reuse yet"
         );
-        gen_stats(&engine, &request(vec![60, 61, 62, 63], 3)); // replaces the live sequence
-        let (_, s) = gen_stats(&engine, &request(vec![5, 17, 3, 8, 9, 10], 4));
+        gen_stats(&engine, &request_default(vec![60, 61, 62, 63], 3)); // replaces the live sequence
+        let (_, s) = gen_stats(&engine, &request_default(vec![5, 17, 3, 8, 9, 10], 4));
         assert_eq!(s.cached_tokens, 3, "{name}: the pin is restored");
         assert_eq!(
             s.steps.reused_checkpoint,

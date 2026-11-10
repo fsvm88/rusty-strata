@@ -1,10 +1,13 @@
 //! S12d-R014: a complete call written inside the reasoning is a real call only if the turn shows it was an act.
 #![allow(missing_docs)]
 
+mod common;
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use common::CALL;
+use common::http::post_chat_completions;
 use http_body_util::BodyExt;
 use serde_json::{Map, Value, json};
 use strata_server::engine::MockEngine;
@@ -12,8 +15,6 @@ use strata_server::think::{Kind, ThinkSplitter};
 use strata_server::toolcall::{ReasonCalls, ReasonEvent};
 use strata_server::{ServerConfig, router};
 use tower::ServiceExt;
-
-const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
 
 fn schemas() -> Map<String, Value> {
     let mut m = Map::new();
@@ -236,24 +237,6 @@ fn the_result_does_not_depend_on_chunking() {
     }
 }
 
-async fn post(a: &axum::Router, body: &Value) -> (StatusCode, String) {
-    let res = a
-        .clone()
-        .oneshot(
-            Request::post("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let st = res.status();
-    (
-        st,
-        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap(),
-    )
-}
-
 fn tools_req(stream: bool) -> Value {
     json!({"messages": [{"role": "user", "content": "weather?"}], "stream": stream, "tools": [{"type": "function", "function": {"name": "get_weather", "description": "d", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]})
 }
@@ -264,7 +247,8 @@ fn tools_req(stream: bool) -> Value {
 async fn a_rescued_call_is_the_message_call_and_finish_is_tool_calls() {
     let script = format!("Let me check.\n{CALL}\n</think>Checking.");
     let e = Arc::new(MockEngine::new(&[script.as_str()]));
-    let (st, body) = post(&router(e, ServerConfig::default()), &tools_req(false)).await;
+    let (st, body) =
+        post_chat_completions(&router(e, ServerConfig::default()), &tools_req(false)).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
     let m = &v["choices"][0]["message"];
@@ -284,7 +268,8 @@ async fn a_rescued_call_is_the_message_call_and_finish_is_tool_calls() {
 async fn a_refused_call_stays_reasoning_and_finish_is_stop() {
     let script = format!("Let me check.\n{CALL} and I will guess.\n</think>It is sunny.");
     let e = Arc::new(MockEngine::new(&[script.as_str()]));
-    let (_, body) = post(&router(e, ServerConfig::default()), &tools_req(false)).await;
+    let (_, body) =
+        post_chat_completions(&router(e, ServerConfig::default()), &tools_req(false)).await;
     let v: Value = serde_json::from_str(&body).unwrap();
     let m = &v["choices"][0]["message"];
     assert_eq!(
@@ -302,7 +287,8 @@ async fn a_refused_call_stays_reasoning_and_finish_is_stop() {
 async fn a_rescued_call_streams_as_one_whole_call() {
     let script = format!("Let me check.\n{CALL}\n</think>Checking.");
     let e = Arc::new(MockEngine::new(&[script.as_str()]));
-    let (_, text) = post(&router(e, ServerConfig::default()), &tools_req(true)).await;
+    let (_, text) =
+        post_chat_completions(&router(e, ServerConfig::default()), &tools_req(true)).await;
     let chunks: Vec<Value> = text
         .split("\n\n")
         .filter_map(|f| f.strip_prefix("data: "))

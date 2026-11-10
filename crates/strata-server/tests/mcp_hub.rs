@@ -1,41 +1,18 @@
 //! S12g: the MCP client hub over stdio and Streamable HTTP.
 #![allow(missing_docs)]
 
-use std::path::{Path, PathBuf};
+mod common;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use common::mcp::{entries, fake, fake_bin, wait_entries, with_log};
 use serde_json::{Value, json};
 use strata_config::Config;
 use strata_server::mcp::{Hub, McpError, McpSettings, ServerSpec, TransportSpec, result_text};
 use tokio::io::AsyncBufReadExt;
 use tokio::process::Command;
-
-fn fake_bin() -> PathBuf {
-    let exe = std::env::current_exe().expect("the test binary path");
-    let path = exe
-        .parent()
-        .and_then(Path::parent)
-        .expect("target/<profile>")
-        .join("examples")
-        .join("mcp_fake_server");
-    assert!(
-        path.is_file(),
-        "the fake server is not built at {} (cargo test builds examples first)",
-        path.display()
-    );
-    path
-}
-
-fn fake(name: &str, args: &[&str]) -> ServerSpec {
-    let bin = fake_bin();
-    ServerSpec::stdio(name, bin.to_string_lossy().into_owned()).with_args(args.iter().copied())
-}
-
-fn with_log(spec: ServerSpec, log: &Path) -> ServerSpec {
-    spec.with_env("FAKE_MCP_LOG", log.to_string_lossy().into_owned())
-}
 
 async fn started(settings: McpSettings) -> Hub {
     let hub = Hub::start(settings);
@@ -49,29 +26,6 @@ fn settings(servers: Vec<ServerSpec>) -> McpSettings {
         start_timeout: Duration::from_secs(5),
         servers,
         ..McpSettings::default()
-    }
-}
-
-fn entries(path: &Path) -> Vec<Value> {
-    std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
-}
-
-async fn wait_entries(path: &Path, done: impl Fn(&[Value]) -> bool) -> Vec<Value> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let all = entries(path);
-        if done(&all) {
-            return all;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the fake server's log never matched: {all:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 

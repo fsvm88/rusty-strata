@@ -1,12 +1,14 @@
 //! S15: metrics, status, props and slots.
 #![allow(missing_docs)]
 
+mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use common::{CALL, REST};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use strata_server::engine::MockEngine;
@@ -461,9 +463,6 @@ fn spec_decode_counters_add_up_the_drafts_of_finished_requests() {
         "{text}"
     );
 }
-
-const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
-const REST: &str = "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
 
 fn weather_tool() -> Value {
     json!({"type": "function", "function": {"name": "get_weather", "description": "d", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}})

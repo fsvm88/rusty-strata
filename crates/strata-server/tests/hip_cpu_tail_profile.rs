@@ -16,13 +16,13 @@
 #![cfg(feature = "hip")]
 #![allow(missing_docs)]
 
+mod common;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use strata_engine::sampler::SamplerParams;
-use strata_server::engine::{Engine, GenRequest, Phase};
+use common::generation::request_default;
+use strata_server::engine::{Engine, Phase};
 use strata_server::hip::HipEngine;
 
 const DEFAULT_DECODE: usize = 24;
@@ -33,18 +33,6 @@ const TEXT: &str = "The night train left the station just after nine, and by mid
     the line, grey and loud, and she intended to be the first off the platform. Photosynthesis converts light energy into \
     chemical energy; chlorophyll absorbs mostly blue and red light, which is why leaves look green. The light reactions \
     split water and release oxygen, and the Calvin cycle fixes carbon dioxide into sugars that the plant can store. ";
-
-fn request(ids: Vec<u32>, max_new: usize) -> GenRequest {
-    GenRequest {
-        ids,
-        max_new,
-        sampling: SamplerParams::default(),
-        progress: Arc::new(AtomicU64::new(0)),
-        prefill: Arc::default(),
-        pin: None,
-        checkpoint: true,
-    }
-}
 
 #[test]
 #[ignore = "real 17 GB file + HIP device; hand-run, GPU tests one at a time"]
@@ -97,7 +85,7 @@ fn where_decode_time_goes_on_a_layer_split_at_long_context() {
         let prompt = ids[..l].to_vec();
         let t = Instant::now();
         let _ = engine
-            .generate(&request(prompt.clone(), 1), &cancel, &mut |_| {})
+            .generate(&request_default(prompt.clone(), 1), &cancel, &mut |_| {})
             .expect("prefill");
         let prefill_s = t.elapsed().as_secs_f64();
         let mut perf = None;
@@ -115,7 +103,7 @@ fn where_decode_time_goes_on_a_layer_split_at_long_context() {
         let t = Instant::now();
         let mut got = 0usize;
         let stats = engine
-            .generate(&request(prompt, decode), &cancel, &mut |_| got += 1)
+            .generate(&request_default(prompt, decode), &cancel, &mut |_| got += 1)
             .expect("decode");
         let wall = t.elapsed().as_secs_f64();
         if let Some(mut child) = perf {

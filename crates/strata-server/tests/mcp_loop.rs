@@ -2,6 +2,7 @@
 //! upstream `serve/test_mcp.py` tests 14-25, over the fake MCP server example and the scripted `MockEngine`.
 #![allow(missing_docs)]
 
+mod common;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use common::mcp::{entries, fake, wait_entries, with_log};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use strata_server::ServerConfig;
@@ -16,32 +18,6 @@ use strata_server::engine::{Engine, MockEngine};
 use strata_server::mcp::{Hub, McpSettings, ServerSpec};
 use strata_server::router;
 use tower::ServiceExt;
-
-/// The path of the fake MCP server example `cargo` builds before the tests run (see `mcp_hub.rs`).
-fn fake_bin() -> PathBuf {
-    let exe = std::env::current_exe().expect("the test binary path");
-    let path = exe
-        .parent()
-        .and_then(Path::parent)
-        .expect("target/<profile>")
-        .join("examples")
-        .join("mcp_fake_server");
-    assert!(
-        path.is_file(),
-        "the fake server is not built at {} (cargo test builds examples first)",
-        path.display()
-    );
-    path
-}
-
-fn fake(name: &str, args: &[&str]) -> ServerSpec {
-    let bin = fake_bin();
-    ServerSpec::stdio(name, bin.to_string_lossy().into_owned()).with_args(args.iter().copied())
-}
-
-fn with_log(spec: ServerSpec, log: &Path) -> ServerSpec {
-    spec.with_env("FAKE_MCP_LOG", log.to_string_lossy().into_owned())
-}
 
 /// The scripted engine of the upstream `ToolLoop` tests: the scripts are used in turn, the last repeating, and every
 /// prompt is recorded. It uses the repo's Qwen template so the tool list, the call and `<tool_response>` render as
@@ -166,29 +142,6 @@ fn content_of(cs: &[Value]) -> String {
 fn prompt(e: &MockEngine, i: usize) -> String {
     let seen = e.seen.lock().unwrap();
     e.tokenizer().decode(&seen[i].ids).unwrap()
-}
-
-fn entries(path: &Path) -> Vec<Value> {
-    std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
-}
-
-async fn wait_entries(path: &Path, done: impl Fn(&[Value]) -> bool) -> Vec<Value> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let all = entries(path);
-        if done(&all) {
-            return all;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the fake server's log never matched: {all:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
 }
 
 // covers S12g-R001 S12g-R014 S12g-R015 S12g-R016 (upstream test 14)

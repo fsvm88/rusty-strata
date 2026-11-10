@@ -1,16 +1,15 @@
 //! S12d: tool-call parsing and the OpenAI tool_calls wire shape.
 #![allow(missing_docs)]
 
+mod common;
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use http_body_util::BodyExt;
+use axum::http::StatusCode;
+use common::http::post_chat_completions;
 use serde_json::{Value, json};
 use strata_server::engine::MockEngine;
 use strata_server::toolcall::{ToolEvent, ToolParser};
 use strata_server::{ServerConfig, router};
-use tower::ServiceExt;
 
 const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=opts>\n{\"a\": [1, 2]}\n</parameter>\n</function>\n</tool_call>";
 
@@ -157,24 +156,6 @@ fn a_cut_call_is_content() {
     assert_eq!(ev, vec![ToolEvent::Content(cut.into())]);
 }
 
-async fn post(a: &axum::Router, body: &Value) -> (StatusCode, String) {
-    let res = a
-        .clone()
-        .oneshot(
-            Request::post("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let st = res.status();
-    (
-        st,
-        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap(),
-    )
-}
-
 fn tools_req(stream: bool) -> Value {
     json!({"messages": [{"role": "user", "content": "weather?"}], "stream": stream, "tools": [{"type": "function", "function": {"name": "get_weather", "description": "d", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}}]})
 }
@@ -184,7 +165,8 @@ fn tools_req(stream: bool) -> Value {
 async fn openai_non_stream_tool_calls() {
     let script = format!("</think>Let me check.\n\n{CALL}");
     let e = Arc::new(MockEngine::new(&[script.as_str()]));
-    let (st, body) = post(&router(e, ServerConfig::default()), &tools_req(false)).await;
+    let (st, body) =
+        post_chat_completions(&router(e, ServerConfig::default()), &tools_req(false)).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
     let m = &v["choices"][0]["message"];
@@ -208,7 +190,8 @@ async fn openai_non_stream_tool_calls() {
 async fn openai_stream_tool_calls() {
     let script = format!("</think>{CALL}");
     let e = Arc::new(MockEngine::new(&[script.as_str()]));
-    let (_, text) = post(&router(e, ServerConfig::default()), &tools_req(true)).await;
+    let (_, text) =
+        post_chat_completions(&router(e, ServerConfig::default()), &tools_req(true)).await;
     let chunks: Vec<Value> = text
         .split("\n\n")
         .filter_map(|f| f.strip_prefix("data: "))
@@ -258,7 +241,7 @@ async fn a_call_cut_by_max_tokens_is_not_a_tool_call() {
     let e = Arc::new(MockEngine::new(&[script.as_str()]));
     let mut req = tools_req(false);
     req["max_tokens"] = json!(30);
-    let (_, body) = post(&router(e, ServerConfig::default()), &req).await;
+    let (_, body) = post_chat_completions(&router(e, ServerConfig::default()), &req).await;
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["choices"][0]["finish_reason"], "length");
     assert!(v["choices"][0]["message"].get("tool_calls").is_none());
@@ -278,7 +261,7 @@ async fn tool_results_and_assistant_calls_in_history_are_accepted() {
         {"role": "user", "content": "weather?"},
         {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}]},
         {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}]});
-    let (st, body) = post(&router(e, ServerConfig::default()), &req).await;
+    let (st, body) = post_chat_completions(&router(e, ServerConfig::default()), &req).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap()["choices"][0]["message"]["content"],

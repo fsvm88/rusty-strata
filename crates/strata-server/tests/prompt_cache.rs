@@ -5,12 +5,14 @@
 
 // the tiny qwen4exp fixture from the engine tests (included from its file, not copied)
 #[path = "../../strata-engine/tests/common/mod.rs"]
-mod common;
+mod engine_common;
 
+mod common;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
+use common::meta::{MARKER_END, MARKER_START};
 use serde_json::json;
 use strata_engine::prefix_cache::Role;
 use strata_engine::sampler::SamplerParams;
@@ -21,11 +23,6 @@ use strata_server::engine::{GenRequest, GenStats};
 use strata_server::prompt_cache::{
     MESSAGE_MAX_TAIL, MESSAGE_MIN_PREFIX, Schedule, message_checkpoint_boundary,
 };
-
-/// The ChatML-ish markers of the fixture template. The model's vocabulary is 96 rows, so the special tokens must sit
-/// below that in the tokenizer's array.
-const MARKER_START: &str = "<|im_start|>";
-const MARKER_END: &str = "<|im_end|>";
 
 /// The turn marker of the fixture template in the fixture vocabulary (the first special token after the five byte
 /// tokens `u`, `s`, `e`, `r`, `\n`): the last special token before the probe user text.
@@ -52,7 +49,7 @@ fn fixture(tag: &str) -> PathBuf {
         tokens.push(Value::Str(special.into()));
         types.push(Value::I32(3)); // CONTROL
     }
-    let bytes = common::tiny_qwen4_with(
+    let bytes = engine_common::tiny_qwen4_with(
         11,
         &[
             ("tokenizer.ggml.model", Value::Str("gpt2".into())),

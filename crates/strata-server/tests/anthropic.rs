@@ -1,21 +1,20 @@
 //! S12b: Anthropic Messages over the scripted MockEngine.
 #![allow(missing_docs)]
 
+mod common;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use common::CALL;
+use common::http::app;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use strata_server::anthropic::pin_billing_stamp;
 use strata_server::engine::{Engine, MockEngine};
 use strata_server::{ServerConfig, router};
 use tower::ServiceExt;
-
-fn app(e: Arc<MockEngine>) -> Router {
-    router(e, ServerConfig::default())
-}
 
 async fn post(
     a: &Router,
@@ -57,8 +56,6 @@ fn events(body: &str) -> Vec<(String, Value)> {
         })
         .collect()
 }
-
-const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
 
 // covers S12b-R001
 // covers S12b-R003

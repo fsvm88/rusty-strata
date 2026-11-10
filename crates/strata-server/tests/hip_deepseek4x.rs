@@ -4,16 +4,15 @@
 #![allow(missing_docs)]
 
 #[path = "../../strata-engine/tests/common/mod.rs"]
+mod engine_common;
+
 mod common;
-
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
 
-use strata_engine::sampler::SamplerParams;
+use common::generation::{gen_stats, request_greedy};
 use strata_gguf::Value;
 use strata_server::cpu::CpuEngine;
-use strata_server::engine::{Engine, GenRequest, Prefill};
+use strata_server::engine::Engine;
 use strata_server::hip::HipEngine;
 
 fn meta() -> Vec<(String, Value)> {
@@ -41,11 +40,11 @@ fn files() -> Vec<(&'static str, PathBuf)> {
     let v4 = dir.join(format!("strata-hipd4srv-{}.gguf", std::process::id()));
     std::fs::write(
         &v4,
-        common::tiny_deepseek4_opts(
+        engine_common::tiny_deepseek4_opts(
             13,
-            &common::Deepseek4Opts {
+            &engine_common::Deepseek4Opts {
                 meta: meta(),
-                ..common::Deepseek4Opts::default()
+                ..engine_common::Deepseek4Opts::default()
             },
         ),
     )
@@ -53,40 +52,16 @@ fn files() -> Vec<(&'static str, PathBuf)> {
     let v41 = dir.join(format!("strata-hipd41srv-{}.gguf", std::process::id()));
     std::fs::write(
         &v41,
-        common::tiny_deepseek41_opts(
+        engine_common::tiny_deepseek41_opts(
             13,
-            &common::Deepseek41Opts {
+            &engine_common::Deepseek41Opts {
                 meta: meta(),
-                ..common::Deepseek41Opts::default()
+                ..engine_common::Deepseek41Opts::default()
             },
         ),
     )
     .unwrap();
     vec![("v4", v4), ("v41", v41)]
-}
-
-fn request(ids: Vec<u32>, max_new: usize) -> GenRequest {
-    GenRequest {
-        ids,
-        max_new,
-        sampling: SamplerParams {
-            temperature: 0.0,
-            ..SamplerParams::default()
-        },
-        progress: Arc::new(AtomicU64::new(0)),
-        prefill: Arc::new(Prefill::default()),
-        pin: None,
-        checkpoint: true,
-    }
-}
-
-fn gen_stats(e: &dyn Engine, req: &GenRequest) -> (Vec<u32>, strata_server::engine::GenStats) {
-    let cancel = AtomicBool::new(false);
-    let mut out = Vec::new();
-    let stats = e
-        .generate(req, &cancel, &mut |t| out.push(t))
-        .expect("generate");
-    (out, stats)
 }
 
 // covers S24-R010
@@ -99,7 +74,7 @@ fn the_hip_engine_serves_deepseek4_and_41_like_the_cpu_engine() {
     for (name, path) in files() {
         let cpu = CpuEngine::open_lazy(&path, "cpu", 64).expect("cpu engine");
         let hip = HipEngine::open(&path, "hip", 64).expect("hip engine");
-        let first = request(vec![5, 17, 3, 9, 41, 2], 8);
+        let first = request_greedy(vec![5, 17, 3, 9, 41, 2], 8);
         let (want, _) = gen_stats(&cpu, &first);
         let (got, s1) = gen_stats(&hip, &first);
         assert!(!got.is_empty(), "{name}: non-vacuous");
@@ -112,7 +87,7 @@ fn the_hip_engine_serves_deepseek4_and_41_like_the_cpu_engine() {
         let mut ids = vec![5, 17, 3, 9, 41, 2];
         ids.extend(&got);
         ids.extend([7, 11]);
-        let follow = request(ids, 6);
+        let follow = request_greedy(ids, 6);
         let (want2, _) = gen_stats(&cpu, &follow);
         let (got2, s2) = gen_stats(&hip, &follow);
         assert!(s2.cached_tokens >= 6, "{name}: cached {}", s2.cached_tokens);

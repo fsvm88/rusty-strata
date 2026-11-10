@@ -9,23 +9,23 @@
 #[path = "../../strata-gpu/tests/common/mod.rs"]
 mod gpu_common;
 
+mod common;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Duration;
 
+use common::gpu::{SEED, device_or_skip};
+use common::meta::byte_tokenizer_meta;
 use gpu_common::fixture::{self, Cfg, Family};
 use strata_engine::expert_plan::Profile;
 use strata_engine::sampler::SamplerParams;
-use strata_gguf::Value as GgufValue;
 use strata_gpu::Split;
 use strata_server::cpu::CpuEngine;
 use strata_server::device::Refusal;
 use strata_server::engine::{Engine, GenRequest, GenStats, Prefill};
 use strata_server::gpu::{GpuBackedEngine, GpuOptions};
 
-/// The payload seed of the fixture.
-const SEED: u64 = 1;
 /// Device layers: the first three of four, so the staged expert cache runs with one CPU layer and the head.
 const DEVICE_LAYERS: usize = 3;
 /// One expert of the fixture's three F32 projections (gate and up 256 x 256, down the same): the budget of one resident
@@ -35,45 +35,10 @@ const ONE_EXPERT: u64 = 3 * 256 * 256 * 4;
 const P1: [u32; 12] = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];
 const P2: [u32; 8] = [40, 41, 42, 43, 44, 45, 46, 47];
 
-fn device_or_skip(test: &str) -> bool {
-    if std::env::var("STRATA_TEST_GPU").is_ok_and(|v| v == "0") {
-        eprintln!("SKIP {test}: STRATA_TEST_GPU=0");
-        return false;
-    }
-    match strata_gpu::Gpu::new(false) {
-        Ok(Some(_)) => true,
-        Ok(None) => {
-            eprintln!("SKIP {test}: no wgpu adapter on this machine");
-            false
-        }
-        Err(e) => {
-            eprintln!("SKIP {test}: {e}");
-            false
-        }
-    }
-}
-
-/// The byte-level tokenizer keys: one token per byte.
-fn tokenizer_meta() -> Vec<(String, GgufValue)> {
-    let tokens: Vec<GgufValue> = (0..=255u8)
-        .map(|b| GgufValue::Str(strata_tok::byte_to_char(b).to_string()))
-        .collect();
-    vec![
-        ("tokenizer.ggml.model".into(), GgufValue::Str("gpt2".into())),
-        ("tokenizer.ggml.pre".into(), GgufValue::Str("qwen35".into())),
-        ("tokenizer.ggml.tokens".into(), GgufValue::Array(tokens)),
-        ("tokenizer.ggml.merges".into(), GgufValue::Array(Vec::new())),
-        (
-            "tokenizer.chat_template".into(),
-            GgufValue::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
-        ),
-    ]
-}
-
 fn write_model(dir: &Path) -> PathBuf {
     let cfg = Cfg {
         vocab: 256,
-        extra_meta: tokenizer_meta(),
+        extra_meta: byte_tokenizer_meta(),
         n_layer: 4,
         ..Cfg::base(Family::Qwen3Moe, SEED)
     };

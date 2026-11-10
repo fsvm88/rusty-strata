@@ -1,36 +1,16 @@
 //! S13-R009 and friends: server-side defaults from the configuration.
 #![allow(missing_docs)]
 
+mod common;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use http_body_util::BodyExt;
+use common::http::{post, send};
 use serde_json::{Value, json};
 use strata_server::engine::MockEngine;
 use strata_server::{SamplingDefaults, ServerConfig, router};
-use tower::ServiceExt;
-
-async fn call(a: &Router, req: Request<Body>) -> (StatusCode, String) {
-    let res = a.clone().oneshot(req).await.unwrap();
-    let st = res.status();
-    (
-        st,
-        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap(),
-    )
-}
-
-async fn post(a: &Router, path: &str, body: &Value) -> (StatusCode, String) {
-    call(
-        a,
-        Request::post(path)
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap(),
-    )
-    .await
-}
 
 fn cfg() -> ServerConfig {
     ServerConfig {
@@ -108,7 +88,7 @@ async fn aliases_are_listed_and_deduplicated() {
             ..ServerConfig::default()
         },
     );
-    let (_, b) = call(&a, Request::get("/v1/models").body(Body::empty()).unwrap()).await;
+    let (_, b) = send(&a, Request::get("/v1/models").body(Body::empty()).unwrap()).await;
     let v: Value = serde_json::from_str(&b).unwrap();
     let ids: Vec<&str> = v["data"]
         .as_array()
@@ -167,7 +147,7 @@ fn with_file(text: &str, key: Option<&str>) -> (tempfile::TempDir, std::path::Pa
 #[tokio::test(flavor = "multi_thread")]
 async fn config_endpoint_views_and_edits_atomically() {
     let (d, p, a) = with_file("# keep\n[sampling]\ntop_k = 20\n", None);
-    let (st, b) = call(&a, Request::get("/config").body(Body::empty()).unwrap()).await;
+    let (st, b) = send(&a, Request::get("/config").body(Body::empty()).unwrap()).await;
     assert_eq!(st, StatusCode::OK, "{b}");
     let v: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(v["file"], "strata.toml");
@@ -203,7 +183,7 @@ async fn config_endpoint_views_and_edits_atomically() {
     assert!(b.contains("sampling.top_p"), "{b}");
     assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
     // the view reflects the edit
-    let (_, b) = call(&a, Request::get("/config").body(Body::empty()).unwrap()).await;
+    let (_, b) = send(&a, Request::get("/config").body(Body::empty()).unwrap()).await;
     let v: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(v["keys"][2]["value"], 33);
     // malformed bodies
@@ -226,12 +206,12 @@ async fn config_endpoint_views_and_edits_atomically() {
 async fn config_endpoint_needs_the_key_and_a_file() {
     let (_d, _p, a) = with_file("", Some("k"));
     assert_eq!(
-        call(&a, Request::get("/config").body(Body::empty()).unwrap())
+        send(&a, Request::get("/config").body(Body::empty()).unwrap())
             .await
             .0,
         StatusCode::UNAUTHORIZED
     );
-    let ok = call(
+    let ok = send(
         &a,
         Request::get("/config")
             .header("authorization", "Bearer k")
@@ -243,7 +223,7 @@ async fn config_endpoint_needs_the_key_and_a_file() {
     // a server started without a config file has nothing to edit
     let bare = router(Arc::new(MockEngine::new(&["ok"])), ServerConfig::default());
     assert_eq!(
-        call(&bare, Request::get("/config").body(Body::empty()).unwrap())
+        send(&bare, Request::get("/config").body(Body::empty()).unwrap())
             .await
             .0,
         StatusCode::NOT_FOUND

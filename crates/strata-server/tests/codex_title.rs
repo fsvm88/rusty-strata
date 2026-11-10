@@ -1,17 +1,16 @@
 //! S12c-R013: Codex thread-title turns answered without the engine.
 #![allow(missing_docs)]
 
+mod common;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use http_body_util::BodyExt;
+use axum::http::StatusCode;
+use common::http::{events, post_responses};
 use serde_json::{Value, json};
 use strata_server::engine::MockEngine;
 use strata_server::responses::{is_thread_title, title_text};
 use strata_server::{ServerConfig, router};
-use tower::ServiceExt;
 
 fn app(e: Arc<MockEngine>, titles: bool) -> Router {
     router(
@@ -21,35 +20,6 @@ fn app(e: Arc<MockEngine>, titles: bool) -> Router {
             ..ServerConfig::default()
         },
     )
-}
-
-async fn send(a: &Router, req: Request<Body>) -> (StatusCode, String) {
-    let res = a.clone().oneshot(req).await.unwrap();
-    let st = res.status();
-    (
-        st,
-        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap(),
-    )
-}
-
-async fn post(a: &Router, body: &Value) -> (StatusCode, String) {
-    send(
-        a,
-        Request::post("/v1/responses")
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap(),
-    )
-    .await
-}
-
-fn events(body: &str) -> Vec<Value> {
-    body.split("\n\n")
-        .filter(|f| f.contains("data: "))
-        .map(|f| {
-            serde_json::from_str(f.lines().find_map(|l| l.strip_prefix("data: ")).unwrap()).unwrap()
-        })
-        .collect()
 }
 
 fn title_request(input: Value) -> Value {
@@ -146,7 +116,8 @@ fn detection_reads_only_a_valid_thread_source() {
 async fn a_thread_title_is_answered_without_the_engine() {
     let e = Arc::new(MockEngine::new(&["engine answer"]));
     let a = app(e.clone(), true);
-    let (st, body) = post(&a, &title_request(json!("User prompt:\nWhat is in a.txt?"))).await;
+    let (st, body) =
+        post_responses(&a, &title_request(json!("User prompt:\nWhat is in a.txt?"))).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(ran(&e), 0, "the engine must not run");
     let v: Value = serde_json::from_str(&body).unwrap();
@@ -175,7 +146,7 @@ async fn a_streamed_thread_title_has_the_ordinary_event_order() {
     let a = app(e.clone(), true);
     let mut req = title_request(json!("User prompt:\n只回四個字然後停：傾印測試"));
     req["stream"] = json!(true);
-    let (st, body) = post(&a, &req).await;
+    let (st, body) = post_responses(&a, &req).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(ran(&e), 0, "the engine must not run");
     let evs = events(&body);
@@ -221,7 +192,7 @@ async fn a_streamed_thread_title_has_the_ordinary_event_order() {
 async fn with_the_option_off_the_same_request_reaches_the_engine() {
     let e = Arc::new(MockEngine::new(&["Let me think.</think>\n\nHello!"]));
     let a = app(e.clone(), false);
-    let (st, body) = post(&a, &title_request(json!("User prompt:\nhello"))).await;
+    let (st, body) = post_responses(&a, &title_request(json!("User prompt:\nhello"))).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(ran(&e), 1);
     let v: Value = serde_json::from_str(&body).unwrap();
@@ -241,7 +212,7 @@ async fn an_invalid_thread_title_is_still_a_400() {
     let e = Arc::new(MockEngine::new(&["x"]));
     let a = app(e.clone(), true);
     let meta = json!({"thread_source": "thread_title"}).to_string();
-    let (st, body) = post(
+    let (st, body) = post_responses(
         &a,
         &json!({"model": "m", "client_metadata": {"x-codex-turn-metadata": meta}}),
     )
@@ -257,10 +228,10 @@ async fn an_invalid_thread_title_is_still_a_400() {
 async fn an_ordinary_request_after_a_title_is_unaffected() {
     let e = Arc::new(MockEngine::new(&["Let me think.</think>\n\nHello!"]));
     let a = app(e.clone(), true);
-    let (st, _) = post(&a, &title_request(json!("User prompt:\nA title"))).await;
+    let (st, _) = post_responses(&a, &title_request(json!("User prompt:\nA title"))).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ran(&e), 0);
-    let (st, body) = post(&a, &json!({"model": "m", "input": "Hi"})).await;
+    let (st, body) = post_responses(&a, &json!({"model": "m", "input": "Hi"})).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(ran(&e), 1);
     let v: Value = serde_json::from_str(&body).unwrap();

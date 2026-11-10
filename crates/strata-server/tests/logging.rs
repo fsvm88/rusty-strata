@@ -1,35 +1,16 @@
 //! S15-R006: one start and one finish line per request, correlated by id, with nothing secret in them.
 #![allow(missing_docs)]
 
-use std::io;
-use std::sync::{Arc, Mutex};
+mod common;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::Request;
+use common::logs::Sink;
 use serde_json::json;
 use strata_server::engine::MockEngine;
 use strata_server::{ServerConfig, router};
 use tower::ServiceExt;
-
-#[derive(Clone, Default)]
-struct Sink(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for Sink {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
-    type Writer = Sink;
-    fn make_writer(&'a self) -> Sink {
-        self.clone()
-    }
-}
 
 // covers S15-R006
 #[tokio::test(flavor = "multi_thread")]

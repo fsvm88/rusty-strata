@@ -8,6 +8,7 @@
 #[path = "../../strata-gpu/tests/common/mod.rs"]
 mod gpu_common;
 
+mod common;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,6 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use common::gpu::{SEED, device_or_skip};
+use common::meta::byte_tokenizer_meta;
 use gpu_common::fixture::{self, Cfg, Family};
 use gpu_common::qwen4;
 use gpu_common::qwen35;
@@ -22,7 +25,6 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use strata_engine::sampler::SamplerParams;
 use strata_engine::slotfile::Slot;
-use strata_gguf::Value as GgufValue;
 use strata_gpu::Split;
 use strata_server::cpu::CpuEngine;
 use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe, Refusal, choose};
@@ -31,53 +33,13 @@ use strata_server::gpu::{GpuBackedEngine, GpuOptions};
 use strata_server::{ServerConfig, router};
 use tower::ServiceExt;
 
-/// The payload seed of the fixture. Chosen because the greedy text agrees with the CPU engine for the prompts below
-/// (S19-R074); other seeds were not searched for.
-const SEED: u64 = 1;
-
 /// Prompt token ids (byte-level vocabulary: the ids are the bytes).
 const PROMPT: [u32; 6] = [97, 98, 99, 100, 101, 102];
-
-/// Skips with a printed note when there is no device (`STRATA_TEST_GPU=0`, or no adapter). `true` means run.
-fn device_or_skip(test: &str) -> bool {
-    if std::env::var("STRATA_TEST_GPU").is_ok_and(|v| v == "0") {
-        eprintln!("SKIP {test}: STRATA_TEST_GPU=0");
-        return false;
-    }
-    match strata_gpu::Gpu::new(false) {
-        Ok(Some(_)) => true,
-        Ok(None) => {
-            eprintln!("SKIP {test}: no wgpu adapter on this machine");
-            false
-        }
-        Err(e) => {
-            eprintln!("SKIP {test}: {e}");
-            false
-        }
-    }
-}
-
-/// The tokenizer keys the CPU engine and the device engine both read: byte-level, one token per byte.
-fn tokenizer_meta() -> Vec<(String, GgufValue)> {
-    let tokens: Vec<GgufValue> = (0..=255u8)
-        .map(|b| GgufValue::Str(strata_tok::byte_to_char(b).to_string()))
-        .collect();
-    vec![
-        ("tokenizer.ggml.model".into(), GgufValue::Str("gpt2".into())),
-        ("tokenizer.ggml.pre".into(), GgufValue::Str("qwen35".into())),
-        ("tokenizer.ggml.tokens".into(), GgufValue::Array(tokens)),
-        ("tokenizer.ggml.merges".into(), GgufValue::Array(Vec::new())),
-        (
-            "tokenizer.chat_template".into(),
-            GgufValue::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
-        ),
-    ]
-}
 
 fn write_model(dir: &Path) -> PathBuf {
     let cfg = Cfg {
         vocab: 256,
-        extra_meta: tokenizer_meta(),
+        extra_meta: byte_tokenizer_meta(),
         ..Cfg::base(Family::Qwen3Moe, SEED)
     };
     let path = dir.join("synthetic-qwen3moe.gguf");
@@ -94,7 +56,7 @@ const QWEN4_SEED: u64 = 7;
 fn write_qwen4(dir: &Path) -> PathBuf {
     let cfg = qwen4::Cfg4 {
         vocab: 256,
-        extra_meta: tokenizer_meta(),
+        extra_meta: byte_tokenizer_meta(),
         ..qwen4::Cfg4::base(QWEN4_SEED, qwen4::Kinds4::a(), strata_gguf::GgmlType::Bf16)
     };
     let path = dir.join("synthetic-qwen4exp.gguf");
@@ -108,7 +70,7 @@ fn write_qwen4_mtp(dir: &Path) -> PathBuf {
     let cfg = qwen4::Cfg4 {
         vocab: 256,
         mtp: true,
-        extra_meta: tokenizer_meta(),
+        extra_meta: byte_tokenizer_meta(),
         ..qwen4::Cfg4::base(QWEN4_SEED, qwen4::Kinds4::a(), strata_gguf::GgmlType::Bf16)
     };
     let path = dir.join("synthetic-qwen4exp-mtp.gguf");
@@ -124,7 +86,7 @@ const QWEN35_SEED: u64 = 41;
 fn write_qwen35(dir: &Path) -> PathBuf {
     let cfg = qwen35::Cfg35 {
         vocab: 256,
-        extra_meta: tokenizer_meta(),
+        extra_meta: byte_tokenizer_meta(),
         ..qwen35::Cfg35::base(QWEN35_SEED, qwen4::Kinds4::a(), strata_gguf::GgmlType::Bf16)
     };
     let path = dir.join("synthetic-qwen35moe.gguf");

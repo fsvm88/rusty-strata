@@ -5,18 +5,19 @@
 // the tiny random qwen4exp fixture from the engine tests (included from its file, not copied; tokenizer keys added
 // through its `extra` hook)
 #[path = "../../strata-engine/tests/common/mod.rs"]
-mod common;
+mod engine_common;
 
+mod common;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use strata_engine::sampler::SamplerParams;
+use common::generation::greedy;
 use strata_gguf::Value;
 use strata_server::cpu::{
     CpuEngine, DEFAULT_PREFILL_CHUNK, OutOfMemory, PrefillProbe, parse_prefill,
 };
-use strata_server::engine::{Engine, EngineError, Finish, GenRequest, GenStats, Prefill};
+use strata_server::engine::{Engine, EngineError, Finish, GenRequest, GenStats};
 
 // covers S09-R002
 #[test]
@@ -36,21 +37,6 @@ fn prefill_setting_parses_auto_and_whole_numbers_and_rejects_the_rest() {
     }
 }
 
-fn greedy(max_new: usize, ids: Vec<u32>) -> GenRequest {
-    GenRequest {
-        ids,
-        max_new,
-        sampling: SamplerParams {
-            temperature: 0.0,
-            ..SamplerParams::default()
-        },
-        progress: Arc::new(AtomicU64::new(0)),
-        prefill: Arc::new(Prefill::default()),
-        pin: None,
-        checkpoint: true,
-    }
-}
-
 /// Writes the tiny qwen4exp fixture (with tokenizer and chat template) to a file unique to `tag`.
 fn fixture(tag: &str) -> PathBuf {
     // the fixture has no tokenizer or template; the CPU engine needs both to load
@@ -58,7 +44,7 @@ fn fixture(tag: &str) -> PathBuf {
         .iter()
         .map(|t| Value::Str((*t).into()))
         .collect();
-    let bytes = common::tiny_qwen4_with(
+    let bytes = engine_common::tiny_qwen4_with(
         11,
         &[
             ("tokenizer.ggml.model", Value::Str("gpt2".into())),
@@ -83,7 +69,7 @@ fn fixture(tag: &str) -> PathBuf {
 /// A 40-token prompt: five passes at chunk 8.
 fn prompt() -> Vec<u32> {
     (0..40u32)
-        .map(|i| (i * 37 + 5) % common::N_VOCAB as u32)
+        .map(|i| (i * 37 + 5) % engine_common::N_VOCAB as u32)
         .collect()
 }
 

@@ -5,78 +5,32 @@
 #![cfg(feature = "hip")]
 #![allow(missing_docs)]
 
+mod common;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use strata_engine::attention::KvFormat;
 use strata_engine::expert_plan::{Profile, plan_swaps};
-use strata_engine::sampler::SamplerParams;
-use strata_gguf::Value;
 use strata_server::engine::{Engine, GenRequest, GenStats};
 use strata_server::hip::{HipEngine, HipLoadError, HipTier};
-
-/// xorshift64*: the fixture writer's generator (the fixture reads it as `super::Rng`).
-pub struct Rng(u64);
-
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-    pub fn byte(&mut self) -> u8 {
-        (self.next_u64() >> 56) as u8
-    }
-    pub fn unit(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-}
 
 #[path = "../../strata-gpu/tests/common/mod.rs"]
 mod gpu_common;
 
+use common::generation::request_default;
+use common::meta::sized_tokenizer_meta;
 use gpu_common::fixture::{self, Cfg, Family};
-
-fn tokenizer_meta(vocab: usize) -> Vec<(String, Value)> {
-    let tokens: Vec<Value> = (0..vocab).map(|i| Value::Str(format!("t{i}"))).collect();
-    vec![
-        ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
-        ("tokenizer.ggml.pre".into(), Value::Str("qwen35".into())),
-        ("tokenizer.ggml.tokens".into(), Value::Array(tokens)),
-        ("tokenizer.ggml.merges".into(), Value::Array(Vec::new())),
-        (
-            "tokenizer.chat_template".into(),
-            Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
-        ),
-    ]
-}
 
 fn model_file(dir: &std::path::Path, seed: u64) -> std::path::PathBuf {
     let cfg = Cfg {
         vocab: 96,
-        extra_meta: tokenizer_meta(96),
+        extra_meta: sized_tokenizer_meta(96),
         ..Cfg::base(Family::Qwen3Moe, seed)
     };
     let path = dir.join(format!("synthetic-tier-{seed}.gguf"));
     std::fs::write(&path, fixture::write(&cfg)).unwrap();
     path
-}
-
-fn request(ids: Vec<u32>, max_new: usize) -> GenRequest {
-    GenRequest {
-        ids,
-        max_new,
-        sampling: SamplerParams::default(),
-        progress: Arc::new(AtomicU64::new(0)),
-        prefill: Arc::default(),
-        pin: None,
-        checkpoint: true,
-    }
 }
 
 fn gen_stats(engine: &dyn Engine, req: &GenRequest) -> (Vec<u32>, GenStats) {
@@ -153,7 +107,10 @@ fn with_the_tier_off_the_text_is_the_same_and_the_device_is_never_read_for_count
     }
     let dir = tempfile::tempdir().unwrap();
     let path = model_file(dir.path(), 71);
-    let reqs = [request(vec![5, 17, 3, 90], 6), request(vec![40, 41], 4)];
+    let reqs = [
+        request_default(vec![5, 17, 3, 90], 6),
+        request_default(vec![40, 41], 4),
+    ];
     let resident = HipEngine::open(&path, "hip", 64).expect("resident");
     let off = offloaded(&path, HipTier::default());
     let on = offloaded(&path, counting(&dir.path().join("p.strp")));
@@ -194,7 +151,7 @@ fn the_counts_agree_with_the_placement_derived_uses_of_every_device_layer() {
     let path = model_file(dir.path(), 77);
     let prof = dir.path().join("p.strp");
     let engine = offloaded(&path, counting(&prof));
-    let (_, s) = gen_stats(&engine, &request(vec![5, 17, 3, 90], 6));
+    let (_, s) = gen_stats(&engine, &request_default(vec![5, 17, 3, 90], 6));
     let counts = engine.expert_counts();
     assert!(!counts.is_empty(), "the tier counted something");
     // the device counters and the placement-derived stats are two independent counts of the same routed uses
@@ -223,7 +180,7 @@ fn the_profile_is_saved_on_unload_and_the_counts_carry_across_a_reload() {
     let path = model_file(dir.path(), 79);
     let prof = dir.path().join("profile.strp");
     let engine = offloaded(&path, counting(&prof));
-    let (_, s1) = gen_stats(&engine, &request(vec![5, 17, 3, 90], 6));
+    let (_, s1) = gen_stats(&engine, &request_default(vec![5, 17, 3, 90], 6));
     assert!(engine.unload());
     let counts1 = engine.expert_counts();
     assert_eq!(
@@ -235,7 +192,7 @@ fn the_profile_is_saved_on_unload_and_the_counts_carry_across_a_reload() {
     no_temp_files(dir.path());
     // reload: the next request adds to the counts of the first (one learned tier across the reload)
     engine.load().expect("reload");
-    let (_, s2) = gen_stats(&engine, &request(vec![40, 41, 42], 4));
+    let (_, s2) = gen_stats(&engine, &request_default(vec![40, 41, 42], 4));
     let counts2 = engine.expert_counts();
     assert_eq!(
         total(&counts2),
@@ -274,7 +231,7 @@ fn the_periodic_save_is_written_while_loaded_once_the_interval_has_passed() {
         },
     );
     std::thread::sleep(Duration::from_millis(20));
-    let _ = gen_stats(&engine, &request(vec![5, 17, 3, 90], 6));
+    let _ = gen_stats(&engine, &request_default(vec![5, 17, 3, 90], 6));
     assert!(engine.is_loaded(), "still loaded: no unload happened");
     let p = read_profile(&prof);
     assert_ranked_as_counted(&p, &engine.expert_counts());
@@ -302,7 +259,7 @@ fn a_periodic_save_that_is_not_due_waits_for_the_unload() {
             profile_save_every: Some(Duration::from_secs(3600)),
         },
     );
-    let _ = gen_stats(&engine, &request(vec![5, 17, 3, 90], 6));
+    let _ = gen_stats(&engine, &request_default(vec![5, 17, 3, 90], 6));
     assert!(!prof.exists(), "not due: nothing written yet");
     assert!(engine.unload());
     assert!(prof.exists(), "the unload save writes it");
@@ -324,7 +281,7 @@ fn a_placed_model_is_resized_in_place_and_keeps_its_prefix_cache() {
     let resident = HipEngine::open(&path, "hip", 64).expect("resident");
     let engine =
         adaptive(&path, 7 << 19, 1_000_000, None, None).expect("open with the adaptive tier");
-    let req = request(vec![5, 17, 3, 90, 41, 41, 8], 6);
+    let req = request_default(vec![5, 17, 3, 90, 41, 41, 8], 6);
     let want = gen_stats(&resident, &req).0;
     let (got, _) = gen_stats(&engine, &req);
     assert_eq!(got, want);
@@ -378,7 +335,7 @@ fn a_resize_keeps_the_counts_and_the_text() {
     let path = model_file(dir.path(), 85);
     let prof = dir.path().join("resize.strp");
     let engine = offloaded(&path, counting(&prof));
-    let req = request(vec![5, 17, 3, 90], 6);
+    let req = request_default(vec![5, 17, 3, 90], 6);
     let (before, s1) = gen_stats(&engine, &req);
     let sum1 = total(&engine.expert_counts());
     // the resize unloads (folding and saving the counts) and reloads with the new budget
@@ -458,7 +415,10 @@ fn a_profile_places_the_experts_and_the_text_is_the_same() {
     }
     let dir = tempfile::tempdir().unwrap();
     let path = model_file(dir.path(), 81);
-    let reqs = [request(vec![5, 17, 3, 90], 6), request(vec![40, 41], 4)];
+    let reqs = [
+        request_default(vec![5, 17, 3, 90], 6),
+        request_default(vec![40, 41], 4),
+    ];
     // every expert of the two layers ranked, the first ones hottest; two slots of ~768 KiB fit a 2 MiB budget
     let counts: Vec<u64> = (0..16).map(|i| 100 - i as u64).collect();
     let profile = Profile::from_counts(2, 8, 2, &counts);
@@ -597,7 +557,10 @@ fn the_pass_waits_for_the_next_request_and_swaps_toward_the_counts_without_a_pro
     let path = model_file(dir.path(), 101);
     let resident = HipEngine::open(&path, "hip", 64).expect("resident");
     let engine = adaptive(&path, 7 << 19, 8, None, None).expect("open with the adaptive tier");
-    let (r1, r2) = (request(vec![5, 17, 3, 90], 6), request(vec![40, 41, 42], 6));
+    let (r1, r2) = (
+        request_default(vec![5, 17, 3, 90], 6),
+        request_default(vec![40, 41, 42], 6),
+    );
     // the cold start: the planner's prefix of the expert-by-expert ranking (four slots), so experts 0 and 1 of each layer
     let n_expert = 8;
     let start = resident_mask(&engine, 2, n_expert);
@@ -703,8 +666,8 @@ fn the_pass_makes_at_most_max_swaps_per_layer() {
     let n_expert = 8;
     // this prompt routes two experts of layer 0 above its two residents (the premise below checks it)
     let (r1, r2) = (
-        request(vec![60, 61, 62, 63, 64, 65], 6),
-        request(vec![40, 41, 42], 6),
+        request_default(vec![60, 61, 62, 63, 64, 65], 6),
+        request_default(vec![40, 41, 42], 6),
     );
     let _ = probed(&engine, &r1);
     let counts = engine.expert_counts();
@@ -742,7 +705,7 @@ fn the_request_holds_the_handle_for_its_whole_run() {
     let path = model_file(dir.path(), 105);
     let engine = adaptive(&path, 2 << 20, 8, None, None).expect("open");
     assert!(!engine.requests_open(), "no request before the first");
-    let (_, _, seen) = probed(&engine, &request(vec![5, 17, 3, 90], 6));
+    let (_, _, seen) = probed(&engine, &request_default(vec![5, 17, 3, 90], 6));
     assert!(!seen.is_empty(), "the callback ran");
     assert!(
         seen.iter().all(|&(open, _)| open),
@@ -764,7 +727,10 @@ fn the_profile_is_saved_with_the_adaptive_tier_on() {
     let path = model_file(dir.path(), 101);
     let prof = dir.path().join("adaptive.strp");
     let engine = adaptive(&path, 2 << 20, 8, None, Some(prof.clone())).expect("open");
-    let (r1, r2) = (request(vec![5, 17, 3, 90], 6), request(vec![40, 41, 42], 6));
+    let (r1, r2) = (
+        request_default(vec![5, 17, 3, 90], 6),
+        request_default(vec![40, 41, 42], 6),
+    );
     let _ = probed(&engine, &r1);
     assert!(!prof.exists(), "nothing is saved during a request");
     let _ = probed(&engine, &r2);
@@ -790,9 +756,9 @@ fn a_failed_pass_reloads_the_model_and_no_later_pass_runs() {
     let resident = HipEngine::open(&path, "hip", 64).expect("resident");
     let engine = adaptive(&path, 2 << 20, 8, None, None).expect("open");
     let (r1, r2, r3) = (
-        request(vec![5, 17, 3, 90], 6),
-        request(vec![40, 41, 42], 6),
-        request(vec![60, 61, 62], 6),
+        request_default(vec![5, 17, 3, 90], 6),
+        request_default(vec![40, 41, 42], 6),
+        request_default(vec![60, 61, 62], 6),
     );
     let start = resident_mask(&engine, 2, 8);
     let _ = probed(&engine, &r1);
@@ -909,7 +875,7 @@ fn the_adaptive_keys_refusals_and_the_ignored_bound() {
     )
     .expect("open with a bound and no pass");
     assert!(!off.counting_enabled(), "a bound alone counts nothing");
-    let _ = gen_stats(&off, &request(vec![5, 17, 3, 90], 6));
+    let _ = gen_stats(&off, &request_default(vec![5, 17, 3, 90], 6));
     assert_eq!(off.expert_swaps_total(), 0, "a bound alone swaps nothing");
     // the segment size is the per-expert placement's: accepted with the pass, as with a profile
     let seg = HipEngine::open_tiered(
@@ -956,8 +922,8 @@ fn measure_the_tier_cost_on_the_synthetic_file() {
     let path = model_file(dir.path(), 91);
     let off = offloaded(&path, HipTier::default());
     let on = offloaded(&path, counting(&dir.path().join("measure.strp")));
-    let long = request(vec![5, 17, 3, 90], 40);
-    let short = request(vec![5, 17, 3, 90], 1);
+    let long = request_default(vec![5, 17, 3, 90], 40);
+    let short = request_default(vec![5, 17, 3, 90], 1);
     let _ = gen_stats(&off, &long);
     let _ = gen_stats(&on, &long);
     for (name, engine) in [("off", &off), ("on", &on)] {

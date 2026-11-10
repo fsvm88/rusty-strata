@@ -1,29 +1,20 @@
 //! S13-R005: an engine that panics mid-request ends that request with an error and leaves the server usable.
 #![allow(missing_docs)]
 
+mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use http_body_util::BodyExt;
+use common::http::send;
 use serde_json::{Value, json};
 use strata_server::engine::MockEngine;
 use strata_server::{ServerConfig, router};
-use tower::ServiceExt;
-
-async fn call(a: &Router, req: Request<Body>) -> (StatusCode, String) {
-    let res = a.clone().oneshot(req).await.unwrap();
-    let st = res.status();
-    (
-        st,
-        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap(),
-    )
-}
 
 async fn chat(a: &Router, stream: bool) -> (StatusCode, String) {
-    call(
+    send(
         a,
         Request::post("/v1/chat/completions")
             .header("content-type", "application/json")
@@ -37,7 +28,7 @@ async fn chat(a: &Router, stream: bool) -> (StatusCode, String) {
 }
 
 async fn metrics(a: &Router) -> Value {
-    let (_, b) = call(a, Request::get("/metrics").body(Body::empty()).unwrap()).await;
+    let (_, b) = send(a, Request::get("/metrics").body(Body::empty()).unwrap()).await;
     serde_json::from_str(&b).unwrap()
 }
 
@@ -62,7 +53,7 @@ async fn a_panicking_engine_fails_one_request_and_the_server_recovers() {
         let (st, body) = chat(&a, stream).await;
         assert_eq!(st, StatusCode::OK, "next request works: {body}");
         assert!(stream || body.contains("fine"));
-        let (st, b) = call(
+        let (st, b) = send(
             &a,
             Request::post("/unload")
                 .header("content-type", "application/json")

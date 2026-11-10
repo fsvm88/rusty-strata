@@ -6,34 +6,17 @@
 // the tiny random GptOss fixture from the engine tests (included from its file, not copied; tokenizer keys added
 // through its `meta` hook)
 #[path = "../../strata-engine/tests/common/mod.rs"]
+mod engine_common;
+
 mod common;
-
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 
+use common::generation::{PROMPT, greedy};
 use strata_engine::gptoss::GptOss;
-use strata_engine::sampler::SamplerParams;
 use strata_gguf::{GgufSet, Value};
 use strata_server::cpu::CpuEngine;
-use strata_server::engine::{Engine, GenRequest, Prefill};
-
-const PROMPT: [u32; 6] = [5, 17, 3, 9, 41, 2];
-
-fn greedy(max_new: usize, ids: Vec<u32>) -> GenRequest {
-    GenRequest {
-        ids,
-        max_new,
-        sampling: SamplerParams {
-            temperature: 0.0,
-            ..SamplerParams::default()
-        },
-        progress: Arc::new(AtomicU64::new(0)),
-        prefill: Arc::new(Prefill::default()),
-        pin: None,
-        checkpoint: true,
-    }
-}
+use strata_server::engine::Engine;
 
 /// Writes the tiny gpt-oss model, with a tokenizer and chat template (the CPU engine needs both), to a unique file.
 fn fixture(tag: &str) -> PathBuf {
@@ -41,9 +24,9 @@ fn fixture(tag: &str) -> PathBuf {
         .iter()
         .map(|t| Value::Str((*t).into()))
         .collect();
-    let bytes = common::tiny_gptoss_opts(
+    let bytes = engine_common::tiny_gptoss_opts(
         11,
-        &common::GptOssOpts {
+        &engine_common::GptOssOpts {
             meta: vec![
                 ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
                 ("tokenizer.ggml.pre".into(), Value::Str("qwen35".into())),
@@ -57,7 +40,7 @@ fn fixture(tag: &str) -> PathBuf {
                     Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
                 ),
             ],
-            ..common::GptOssOpts::default()
+            ..engine_common::GptOssOpts::default()
         },
     );
     let path = std::env::temp_dir().join(format!("strata-gosrv-{tag}-{}.gguf", std::process::id()));

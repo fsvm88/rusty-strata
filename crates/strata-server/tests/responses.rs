@@ -1,54 +1,19 @@
 //! S12c: OpenAI Responses over the scripted MockEngine.
 #![allow(missing_docs)]
 
+mod common;
 use std::sync::Arc;
 
-use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use http_body_util::BodyExt;
+use common::CALL;
+use common::http::{app, events, post_responses, send};
 use serde_json::{Value, json};
 use strata_server::engine::MockEngine;
-use strata_server::{ServerConfig, router};
-use tower::ServiceExt;
-
-fn app(e: Arc<MockEngine>) -> Router {
-    router(e, ServerConfig::default())
-}
-
-async fn send(a: &Router, req: Request<Body>) -> (StatusCode, String) {
-    let res = a.clone().oneshot(req).await.unwrap();
-    let st = res.status();
-    (
-        st,
-        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap(),
-    )
-}
-
-async fn post(a: &Router, body: &Value) -> (StatusCode, String) {
-    send(
-        a,
-        Request::post("/v1/responses")
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap(),
-    )
-    .await
-}
-
-fn events(body: &str) -> Vec<Value> {
-    body.split("\n\n")
-        .filter(|f| f.contains("data: "))
-        .map(|f| {
-            serde_json::from_str(f.lines().find_map(|l| l.strip_prefix("data: ")).unwrap()).unwrap()
-        })
-        .collect()
-}
+use strata_server::router;
 
 /// A template that shows tools, reasoning and tool calls in the prompt.
 const RICH: &str = "{%- if tools %}TOOLS:{{ tools | tojson }}{{ '\\n' }}{%- endif %}{%- for m in messages %}<|im_start|>{{ m.role }}{{ '\\n' }}{%- if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{%- endif %}{{ m.content }}{%- for c in m.tool_calls or [] %}CALL {{ c.function.name }} {{ c.function.arguments | tojson }}{%- endfor %}<|im_end|>{{ '\\n' }}{%- endfor %}{%- if add_generation_prompt %}<|im_start|>assistant{{ '\\n' }}<think>{{ '\\n' }}{%- endif %}";
-
-const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
 
 /// The prompt text the mock engine received last.
 fn last_prompt(e: &MockEngine) -> String {
@@ -62,7 +27,7 @@ fn last_prompt(e: &MockEngine) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn string_input_gives_reasoning_and_message_items() {
     let e = Arc::new(MockEngine::new(&["Let me think.</think>\n\nHello!"]));
-    let (st, body) = post(&app(e), &json!({"model": "m", "input": "Hi"})).await;
+    let (st, body) = post_responses(&app(e), &json!({"model": "m", "input": "Hi"})).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["object"], "response");
@@ -91,7 +56,7 @@ async fn string_input_gives_reasoning_and_message_items() {
 #[tokio::test(flavor = "multi_thread")]
 async fn missing_input_is_a_responses_style_400() {
     let e = Arc::new(MockEngine::new(&["x"]));
-    let (st, body) = post(&app(e), &json!({"model": "m"})).await;
+    let (st, body) = post_responses(&app(e), &json!({"model": "m"})).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["error"]["code"], "missing_required_parameter");
@@ -110,7 +75,7 @@ async fn instructions_and_developer_merge_into_one_system_message() {
         {"role": "assistant", "content": [{"type": "output_text", "text": "Hello"}]},
         {"role": "developer", "content": "Late note"},
         {"role": "user", "content": "Again"}]});
-    let (st, body) = post(&app(e.clone()), &req).await;
+    let (st, body) = post_responses(&app(e.clone()), &req).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let p = last_prompt(&e);
     assert!(
@@ -129,13 +94,13 @@ async fn instructions_and_developer_merge_into_one_system_message() {
 async fn unsupported_content_parts_are_refused_with_their_path() {
     let e = Arc::new(MockEngine::new(&["x"]));
     let a = app(e);
-    let (st, body) = post(&a, &json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:x"}]}]})).await;
+    let (st, body) = post_responses(&a, &json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:x"}]}]})).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
         "unsupported_parameter"
     );
-    let (st, body) = post(
+    let (st, body) = post_responses(
         &a,
         &json!({"input": [{"role": "user", "content": [{"type": "input_audio"}]}]}),
     )
@@ -152,7 +117,7 @@ async fn unsupported_content_parts_are_refused_with_their_path() {
 async fn reasoning_items_return_into_the_prompt_and_round_trip_encrypted() {
     let e = Arc::new(MockEngine::new(&["Pondering.</think>\n\nDone"]).with_template(RICH));
     let a = app(e.clone());
-    let (_, body) = post(
+    let (_, body) = post_responses(
         &a,
         &json!({"input": "Hi", "include": ["reasoning.encrypted_content"]}),
     )
@@ -169,14 +134,14 @@ async fn reasoning_items_return_into_the_prompt_and_round_trip_encrypted() {
         {"type": "reasoning", "summary": [], "encrypted_content": enc},
         {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done"}]},
         {"role": "user", "content": "More"}]});
-    let (st, body) = post(&a, &req).await;
+    let (st, body) = post_responses(&a, &req).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert!(last_prompt(&e).contains("Pondering."));
     // a foreign blob carries nothing; a damaged own blob is an error
     let foreign = json!({"input": [{"type": "reasoning", "summary": [], "encrypted_content": "gAAAA-other"}, {"role": "user", "content": "Q"}]});
-    assert_eq!(post(&a, &foreign).await.0, StatusCode::OK);
+    assert_eq!(post_responses(&a, &foreign).await.0, StatusCode::OK);
     let bad = json!({"input": [{"type": "reasoning", "summary": [], "encrypted_content": "strata.r1:!!!"}, {"role": "user", "content": "Q"}]});
-    let (st, body) = post(&a, &bad).await;
+    let (st, body) = post_responses(&a, &bad).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
@@ -202,7 +167,7 @@ async fn function_calls_namespaces_and_ordered_results() {
             {"type": "function_call", "call_id": "c2", "namespace": "mcp__srv", "name": "ping", "arguments": "not json"},
             {"type": "function_call_output", "call_id": "c2", "output": "pong"},
             {"type": "function_call_output", "call_id": "c1", "output": {"temp": 21}}]});
-    let (st, body) = post(&a, &req).await;
+    let (st, body) = post_responses(&a, &req).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let p = last_prompt(&e);
     assert!(
@@ -215,7 +180,7 @@ async fn function_calls_namespaces_and_ordered_results() {
     let pong = p.find("pong").expect("c2 result");
     assert!(temp < pong, "results follow call order: {p}");
     // tool_choice none drops the tools
-    let (_, _) = post(&a, &json!({"tool_choice": "none", "tools": [{"type": "function", "name": "get_weather"}], "input": "x"})).await;
+    let (_, _) = post_responses(&a, &json!({"tool_choice": "none", "tools": [{"type": "function", "name": "get_weather"}], "input": "x"})).await;
     assert!(!last_prompt(&e).contains("get_weather"));
 }
 
@@ -229,7 +194,7 @@ async fn model_tool_call_becomes_function_call_item() {
     )]));
     let req = json!({"input": "weather?", "tools": [{"type": "function", "name": "get_weather",
         "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}]});
-    let (st, body) = post(&app(e), &req).await;
+    let (st, body) = post_responses(&app(e), &req).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
     let out = v["output"].as_array().unwrap();
@@ -254,7 +219,7 @@ async fn custom_and_namespaced_calls_map_back() {
     let call = "<tool_call>\n<function=mcp__srv.ping>\n</function>\n</tool_call>";
     let e = Arc::new(MockEngine::new(&[&format!("</think>\n\n{call}")]));
     let req = json!({"input": "x", "tools": [{"type": "namespace", "name": "mcp__srv", "tools": [{"type": "function", "name": "ping"}]}]});
-    let (_, body) = post(&app(e), &req).await;
+    let (_, body) = post_responses(&app(e), &req).await;
     let v: Value = serde_json::from_str(&body).unwrap();
     let c = &v["output"][0];
     assert_eq!(
@@ -269,7 +234,7 @@ async fn custom_and_namespaced_calls_map_back() {
     let call = "<tool_call>\n<function=apply_patch>\n<parameter=input>\n*** Begin Patch\n</parameter>\n</function>\n</tool_call>";
     let e = Arc::new(MockEngine::new(&[&format!("</think>\n\n{call}")]));
     let req = json!({"input": "x", "tools": [{"type": "custom", "name": "apply_patch", "description": "patch"}]});
-    let (_, body) = post(&app(e), &req).await;
+    let (_, body) = post_responses(&app(e), &req).await;
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["output"][0]["type"], "custom_tool_call");
     assert_eq!(v["output"][0]["input"], "*** Begin Patch");
@@ -288,7 +253,7 @@ async fn stateless_refusals() {
     ] {
         let mut req = json!({"input": "x"});
         req[k] = v;
-        let (st, body) = post(&a, &req).await;
+        let (st, body) = post_responses(&a, &req).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{k}");
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
@@ -296,7 +261,7 @@ async fn stateless_refusals() {
             (Some("unsupported_parameter"), Some(k))
         );
     }
-    let (st, _) = post(
+    let (st, _) = post_responses(
         &a,
         &json!({"input": [{"type": "item_reference", "id": "x"}]}),
     )
@@ -306,7 +271,7 @@ async fn stateless_refusals() {
         json!({"input": "x", "max_output_tokens": 0}),
         json!({"input": "x", "reasoning": "high"}),
     ] {
-        assert_eq!(post(&a, &bad).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(post_responses(&a, &bad).await.0, StatusCode::BAD_REQUEST);
     }
     for m in ["GET", "DELETE"] {
         let (st, body) = send(
@@ -327,7 +292,7 @@ async fn stateless_refusals() {
 #[tokio::test(flavor = "multi_thread")]
 async fn reasoning_effort_none_disables_thinking() {
     let e = Arc::new(MockEngine::new(&["x"]));
-    let (st, _) = post(
+    let (st, _) = post_responses(
         &app(e.clone()),
         &json!({"input": "Hi", "reasoning": {"effort": "none"}}),
     )
@@ -344,7 +309,7 @@ async fn reasoning_effort_none_disables_thinking() {
 #[tokio::test(flavor = "multi_thread")]
 async fn length_finish_is_incomplete() {
     let e = Arc::new(MockEngine::new(&["</think>\n\nA very long answer indeed"]));
-    let (_, body) = post(&app(e), &json!({"input": "Hi", "max_output_tokens": 5})).await;
+    let (_, body) = post_responses(&app(e), &json!({"input": "Hi", "max_output_tokens": 5})).await;
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["status"], "incomplete");
     assert_eq!(v["incomplete_details"]["reason"], "max_output_tokens");
@@ -357,7 +322,7 @@ async fn stream_event_order_and_sequence_numbers() {
     let e = Arc::new(MockEngine::new(&[&format!("Hmm.</think>\n\nHi!\n{CALL}")]));
     let req = json!({"input": "Hi", "stream": true, "tools": [{"type": "function", "name": "get_weather",
         "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}]});
-    let (st, body) = post(&app(e), &req).await;
+    let (st, body) = post_responses(&app(e), &req).await;
     assert_eq!(st, StatusCode::OK);
     let evs = events(&body);
     let kinds: Vec<&str> = evs.iter().map(|e| e["type"].as_str().unwrap()).collect();
@@ -397,7 +362,7 @@ async fn stream_event_order_and_sequence_numbers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn stream_length_ends_incomplete() {
     let e = Arc::new(MockEngine::new(&["</think>\n\nA very long answer indeed"]));
-    let (_, body) = post(
+    let (_, body) = post_responses(
         &app(e),
         &json!({"input": "Hi", "stream": true, "max_output_tokens": 5}),
     )
@@ -427,7 +392,7 @@ async fn streamed_function_call_arguments_are_deltas() {
         "</think>\n\nChecking.\n{CALL}"
     )]));
     let req = json!({"input": "weather?", "stream": true, "tools": [serde_json::from_str::<Value>(WEATHER_TOOL).unwrap()]});
-    let (st, body) = post(&app(e), &req).await;
+    let (st, body) = post_responses(&app(e), &req).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let evs = events(&body);
     let added_at = evs
@@ -496,7 +461,7 @@ async fn streamed_custom_input_is_sent_whole_and_namespaces_stay() {
     let call = "<tool_call>\n<function=apply_patch>\n<parameter=input>\n*** Begin Patch\n</parameter>\n</function>\n</tool_call>";
     let e = Arc::new(MockEngine::new(&[&format!("</think>\n\n{call}")]));
     let req = json!({"input": "x", "stream": true, "tools": [{"type": "custom", "name": "apply_patch", "description": "patch"}]});
-    let (_, body) = post(&app(e), &req).await;
+    let (_, body) = post_responses(&app(e), &req).await;
     let evs = events(&body);
     assert!(pieces(&evs).is_empty(), "{evs:?}");
     let input = type_of(&evs, "response.custom_tool_call_input.delta");
@@ -507,7 +472,7 @@ async fn streamed_custom_input_is_sent_whole_and_namespaces_stay() {
     let call = "<tool_call>\n<function=mcp__srv.ping>\n</function>\n</tool_call>";
     let e = Arc::new(MockEngine::new(&[&format!("</think>\n\n{call}")]));
     let req = json!({"input": "x", "stream": true, "tools": [{"type": "namespace", "name": "mcp__srv", "tools": [{"type": "function", "name": "ping"}]}]});
-    let (_, body) = post(&app(e), &req).await;
+    let (_, body) = post_responses(&app(e), &req).await;
     let evs = events(&body);
     let added = evs
         .iter()
@@ -533,7 +498,7 @@ async fn streamed_call_cut_by_the_limit_is_incomplete_with_its_arguments() {
     );
     let e = Arc::new(MockEngine::new(&[script.as_str()]));
     let req = json!({"input": "weather?", "stream": true, "max_output_tokens": 90,"tools": [serde_json::from_str::<Value>(WEATHER_TOOL).unwrap()]});
-    let (_, body) = post(&app(e), &req).await;
+    let (_, body) = post_responses(&app(e), &req).await;
     let evs = events(&body);
     assert_eq!(evs.last().unwrap()["type"], "response.incomplete");
     let args = pieces(&evs);
@@ -559,7 +524,7 @@ async fn streaming_under_recovery_sends_the_arguments_whole() {
     };
     let e = Arc::new(MockEngine::new(&[&format!("</think>\n\n{CALL}")]));
     let req = json!({"input": "weather?", "stream": true, "tools": [serde_json::from_str::<Value>(WEATHER_TOOL).unwrap()]});
-    let (_, body) = post(&router(e, cfg), &req).await;
+    let (_, body) = post_responses(&router(e, cfg), &req).await;
     let evs = events(&body);
     assert_eq!(
         type_of(&evs, "response.function_call_arguments.delta").len(),
@@ -582,7 +547,7 @@ async fn text_format_json_schema_is_validated() {
         r
     };
     let a = app(Arc::new(MockEngine::new(&["</think>{\"a\": 1}"])));
-    let (st, body) = post(&a, &req(json!({}))).await;
+    let (st, body) = post_responses(&a, &req(json!({}))).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["status"], "completed");
@@ -596,13 +561,13 @@ async fn text_format_json_schema_is_validated() {
     assert_eq!(text, "{\"a\":1}");
 
     let a = app(Arc::new(MockEngine::new(&["</think>{\"a\": \"no\"}"])));
-    let (st, body) = post(&a, &req(json!({}))).await;
+    let (st, body) = post_responses(&a, &req(json!({}))).await;
     assert_eq!(st, StatusCode::BAD_GATEWAY, "{body}");
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
         "structured_output_failed"
     );
-    let (_, body) = post(&a, &req(json!({"stream": true}))).await;
+    let (_, body) = post_responses(&a, &req(json!({"stream": true}))).await;
     let evs = events(&body);
     assert_eq!(evs.last().unwrap()["type"], "response.failed");
     assert_eq!(
@@ -615,14 +580,14 @@ async fn text_format_json_schema_is_validated() {
         "{body}"
     );
 
-    let (st, _) = post(
+    let (st, _) = post_responses(
         &a,
         &json!({"input": "x", "text": {"format": {"type": "json_schema", "name": "n"}}}),
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(
-        post(
+        post_responses(
             &a,
             &json!({"input": "x", "text": {"format": {"type": "text"}}})
         )

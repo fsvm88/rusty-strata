@@ -21,14 +21,15 @@
 #![cfg(feature = "hip")]
 #![allow(missing_docs)]
 
+mod common;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use common::generation::request_default;
 use strata_engine::attention::KvFormat;
-use strata_engine::sampler::SamplerParams;
-use strata_server::engine::{Engine, GenRequest, GenStats};
+use strata_server::engine::{Engine, GenStats};
 use strata_server::hip::{HipEngine, HipTier};
 
 const CONTEXT: usize = 320;
@@ -63,18 +64,6 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
-}
-
-fn request(ids: Vec<u32>, max_new: usize) -> GenRequest {
-    GenRequest {
-        ids,
-        max_new,
-        sampling: SamplerParams::default(),
-        progress: Arc::new(AtomicU64::new(0)),
-        prefill: Arc::default(),
-        pin: None,
-        checkpoint: true,
-    }
 }
 
 /// Card-wide used video memory from sysfs (the biggest card). Other processes on the card count too.
@@ -153,7 +142,7 @@ fn run(engine: &HipEngine, ids: Vec<u32>, max_new: usize) -> Run {
     let mut first = None;
     let mut out = Vec::new();
     let stats = engine
-        .generate(&request(ids, max_new), &cancel, &mut |t| {
+        .generate(&request_default(ids, max_new), &cancel, &mut |t| {
             if first.is_none() {
                 first = Some(t0.elapsed().as_secs_f64());
             }
