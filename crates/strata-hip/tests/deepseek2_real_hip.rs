@@ -123,3 +123,39 @@ fn the_real_v32_indexer_selects_on_the_device_past_its_window_bit_for_bit() {
         at = stop + 1;
     }
 }
+
+// covers S24-R012
+#[test]
+#[ignore = "real 10 GB file + HIP device; hand-run"]
+fn the_real_deepseek2_chunked_prefill_matches_the_cpu_engine_bit_for_bit() {
+    let Some(path) = std::env::var_os("STRATA_REAL_DEEPSEEK2") else {
+        eprintln!("SKIP: STRATA_REAL_DEEPSEEK2 is not set");
+        return;
+    };
+    let budget_mib: u64 = std::env::var("STRATA_HIP_BUDGET_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6144);
+    let set = GgufSet::open(std::path::Path::new(&path)).expect("open the real file");
+    let split = plan_split(&set, budget_mib << 20).expect("a layer fits the budget");
+    let cpu = Deepseek2::load(&set).expect("cpu model");
+    let mut dev = HipDeepseek2::load_split(Hip::open().expect("HIP device"), &set, 128, split)
+        .expect("HIP model");
+    let toks: Vec<u32> = (0..40u32).map(|i| (i * 977 + 13) % 50_000).collect();
+    let mut st = cpu.new_state();
+    let want: Vec<Vec<f32>> = toks
+        .iter()
+        .map(|&t| cpu.forward(&mut st, t).expect("cpu"))
+        .collect();
+    dev.prefill(&toks[..37]).expect("hip prefill");
+    for i in 37..40 {
+        let got = dev.forward(toks[i]).expect("hip");
+        let bad = want[i]
+            .iter()
+            .zip(&got)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        eprintln!("token {i}: {bad} logits differ");
+        assert_eq!(bad, 0, "token {i}");
+    }
+}

@@ -69,3 +69,44 @@ fn the_device_engine_is_the_cpu_engine_bit_for_bit_with_f32_and_mxfp4_experts() 
         });
     }
 }
+
+// covers S24-R011
+#[test]
+fn a_chunked_prefill_leaves_the_state_the_cpu_engine_would() {
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    // 37 tokens = chunks of 16, 16 and 5 (past the fixture's window); then single tokens must give the CPU's logits
+    let toks: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
+    for mxfp4 in [false, true] {
+        let bytes = common::tiny_gptoss_opts(
+            9,
+            &GptOssOpts {
+                mxfp4,
+                ..GptOssOpts::default()
+            },
+        );
+        with_set(&bytes, |set| {
+            let cpu = GptOss::load(set).unwrap();
+            let mut st = cpu.new_state();
+            let want: Vec<Vec<f32>> = toks
+                .iter()
+                .map(|&t| cpu.forward(&mut st, t).unwrap())
+                .collect();
+            for split in [1, 2, cpu.hp.n_layer] {
+                let mut dev = HipGptOss::load_split(Hip::open().unwrap(), set, 64, split).unwrap();
+                dev.prefill(&toks[..37]).unwrap();
+                assert_eq!(dev.position(), 37);
+                for i in 37..40 {
+                    let got = dev.forward(toks[i]).unwrap();
+                    assert_eq!(
+                        bits(&got),
+                        bits(&want[i]),
+                        "mxfp4 {mxfp4}, split {split}, token {i}"
+                    );
+                }
+            }
+        });
+    }
+}

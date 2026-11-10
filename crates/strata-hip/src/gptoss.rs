@@ -58,6 +58,32 @@ struct Work {
     q8s: Buffer,
 }
 
+/// Buffers of the chunked prefill: up to [`CHUNK`] token rows at once.
+struct ChunkWork {
+    x: Buffer,
+    cur: Buffer,
+    qr: Buffer,
+    kr: Buffer,
+    vr: Buffer,
+    att: Buffer,
+    mixed: Buffer,
+    logits: Buffer,
+    ids: Buffer,
+    /// Gate and up outputs, `[slot][token][nff]` each.
+    g: Buffer,
+    u: Buffer,
+    act: Buffer,
+    dn: Buffer,
+    ffn: Buffer,
+    q8d: Buffer,
+    q8s: Buffer,
+    q8ad: Buffer,
+    q8as: Buffer,
+}
+
+/// Tokens per chunk of the batched prefill (the matrices' batched kernels hold at most this many rows).
+const CHUNK: usize = crate::qwen3moe::CHUNK_ROWS;
+
 /// A non-owning view of `n` f32 values at `at` values into `b`.
 fn view(b: &Buffer, at: usize, n: usize) -> std::mem::ManuallyDrop<Buffer> {
     Buffer::borrowed(
@@ -84,6 +110,7 @@ pub struct HipGptOss<'a> {
     layers: Vec<DLayer>,
     head: Option<DHead>,
     work: Work,
+    chunk: ChunkWork,
     pos: usize,
     context: usize,
 }
@@ -214,6 +241,29 @@ impl<'a> HipGptOss<'a> {
             q8d: hip.alloc(wide.div_ceil(32) * 2)?,
             q8s: hip.alloc(wide.div_ceil(32) * 32)?,
         };
+        let (qd, kd) = (nh * hd, nkv * hd);
+        let g = |n: usize| f32_buffer(&hip, n);
+        let rows_wide = e.max(qd).max(nff);
+        let chunk = ChunkWork {
+            x: g(CHUNK * e)?,
+            cur: g(CHUNK * e)?,
+            qr: g(CHUNK * qd)?,
+            kr: g(CHUNK * kd)?,
+            vr: g(CHUNK * kd)?,
+            att: g(CHUNK * qd)?,
+            mixed: g(CHUNK * e)?,
+            logits: g(CHUNK * ne)?,
+            ids: hip.alloc(CHUNK * used * 4)?,
+            g: g(used * CHUNK * nff)?,
+            u: g(used * CHUNK * nff)?,
+            act: g(used * CHUNK * nff)?,
+            dn: g(used * CHUNK * e)?,
+            ffn: g(CHUNK * e)?,
+            q8d: hip.alloc((CHUNK * rows_wide).div_ceil(32) * 2)?,
+            q8s: hip.alloc(CHUNK * rows_wide)?,
+            q8ad: hip.alloc((used * CHUNK * nff).div_ceil(32) * 2)?,
+            q8as: hip.alloc(used * CHUNK * nff)?,
+        };
         let state = cpu.new_state_with(hip.kv_format());
         Ok(Self {
             hip,
@@ -222,6 +272,7 @@ impl<'a> HipGptOss<'a> {
             layers,
             head,
             work,
+            chunk,
             pos: 0,
             context,
         })
@@ -434,14 +485,195 @@ impl<'a> HipGptOss<'a> {
         self.step(token, true)
     }
 
-    /// Consumes `tokens` without computing logits.
+    /// Consumes `tokens` without computing logits, in chunks of up to [`CHUNK`] tokens: every dense product of a chunk is one launch
+    /// (`matvec_rows`, the routed experts read through per-row expert ids), the stateful attention core, the routing and the activation
+    /// run token by token on the host as in [`Self::forward`]. Bit-identical to feeding the tokens one at a time.
     ///
     /// # Errors
     /// As [`Self::forward`].
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
-        for &t in tokens {
-            self.step(t, false)?;
+        for chunk in tokens.chunks(CHUNK) {
+            if self.pos + chunk.len() > self.context {
+                return Err(HipError::Invalid(format!(
+                    "context {} is full",
+                    self.context
+                )));
+            }
+            if chunk.len() == 1 {
+                self.step(chunk[0], false)?;
+            } else {
+                self.prefill_chunk(chunk)?;
+            }
         }
+        Ok(())
+    }
+
+    #[allow(clippy::needless_range_loop)] // the slot and token indices address several parallel buffers
+    fn prefill_chunk(&mut self, tokens: &[u32]) -> Result<(), HipError> {
+        let t = tokens.len();
+        let hp = &self.cpu.hp;
+        let (e, hd, nh, nkv, nff, eps) = (
+            hp.n_embd,
+            hp.head_dim,
+            hp.n_head,
+            hp.n_head_kv,
+            hp.n_ff_exp,
+            hp.eps,
+        );
+        let (qd, kd, ne, used) = (nh * hd, nkv * hd, hp.n_expert, hp.n_expert_used);
+        let hip = &self.hip;
+        let c = &mut self.chunk;
+        let base = self.pos;
+        let mut rows = Vec::with_capacity(t * e);
+        for &tok in tokens {
+            rows.extend(self.cpu.embed(tok).map_err(model_error)?);
+        }
+        hip.upload_f32(&c.x, &rows)?;
+        for (il, layer) in self.layers.iter().enumerate() {
+            hip.rms_norm_rows(&c.x, &layer.attn_norm, e, eps, &c.cur, t)?;
+            if layer.q.wants_q8_0() || layer.k.wants_q8_0() || layer.v.wants_q8_0() {
+                hip.quantize_q8_0(&c.cur, &c.q8d, &c.q8s, t * e)?;
+            }
+            layer
+                .q
+                .matvec_rows(hip, None, &c.cur, Some((&c.q8d, &c.q8s)), &c.qr, t)?;
+            layer
+                .k
+                .matvec_rows(hip, None, &c.cur, Some((&c.q8d, &c.q8s)), &c.kr, t)?;
+            layer
+                .v
+                .matvec_rows(hip, None, &c.cur, Some((&c.q8d, &c.q8s)), &c.vr, t)?;
+            let (qh, kh, vh) = (
+                hip.download_f32(&c.qr, t * qd)?,
+                hip.download_f32(&c.kr, t * kd)?,
+                hip.download_f32(&c.vr, t * kd)?,
+            );
+            let mut atts = Vec::with_capacity(t * qd);
+            for ti in 0..t {
+                atts.extend(self.cpu.attend_projected(
+                    il,
+                    &mut self.state,
+                    (base + ti) as u32,
+                    qh[ti * qd..(ti + 1) * qd].to_vec(),
+                    kh[ti * kd..(ti + 1) * kd].to_vec(),
+                    vh[ti * kd..(ti + 1) * kd].to_vec(),
+                ));
+            }
+            hip.upload_f32(&c.att, &atts)?;
+            if layer.o.wants_q8_0() {
+                hip.quantize_q8_0(&c.att, &c.q8d, &c.q8s, t * qd)?;
+            }
+            layer
+                .o
+                .matvec_rows(hip, None, &c.att, Some((&c.q8d, &c.q8s)), &c.mixed, t)?;
+            hip.add_bias_rows(&c.mixed, &layer.bo, e, t)?;
+            hip.add_inplace(&c.mixed, &c.x, t * e)?;
+            hip.rms_norm_rows(&c.mixed, &layer.post_norm, e, eps, &c.cur, t)?;
+            if layer.router.wants_q8_0() {
+                hip.quantize_q8_0(&c.cur, &c.q8d, &c.q8s, t * e)?;
+            }
+            layer
+                .router
+                .matvec_rows(hip, None, &c.cur, Some((&c.q8d, &c.q8s)), &c.logits, t)?;
+            let raw = hip.download_f32(&c.logits, t * ne)?;
+            let mut sel = Vec::with_capacity(t);
+            let mut weights = Vec::with_capacity(t);
+            let mut ids = Vec::with_capacity(t * used * 4);
+            for ti in 0..t {
+                let (s, w) = self.cpu.route_logits(il, &raw[ti * ne..(ti + 1) * ne]);
+                for &ex in &s {
+                    ids.extend_from_slice(&(ex as i32).to_le_bytes());
+                }
+                sel.push(s);
+                weights.push(w);
+            }
+            hip.upload(&c.ids, &ids)?;
+            if layer.gate.wants_q8_0() || layer.up.wants_q8_0() {
+                hip.quantize_q8_0(&c.cur, &c.q8d, &c.q8s, t * e)?;
+            }
+            for s in 0..used {
+                let ex = Some((&c.ids, s, used));
+                layer.gate.matvec_rows(
+                    hip,
+                    ex,
+                    &c.cur,
+                    Some((&c.q8d, &c.q8s)),
+                    &view(&c.g, s * t * nff, t * nff),
+                    t,
+                )?;
+                layer.up.matvec_rows(
+                    hip,
+                    ex,
+                    &c.cur,
+                    Some((&c.q8d, &c.q8s)),
+                    &view(&c.u, s * t * nff, t * nff),
+                    t,
+                )?;
+            }
+            let (gh, uh) = (
+                hip.download_f32(&c.g, used * t * nff)?,
+                hip.download_f32(&c.u, used * t * nff)?,
+            );
+            let mut acts = Vec::with_capacity(used * t * nff);
+            for s in 0..used {
+                for ti in 0..t {
+                    let at = (s * t + ti) * nff;
+                    acts.extend(self.cpu.expert_activation(
+                        il,
+                        sel[ti][s],
+                        &gh[at..at + nff],
+                        &uh[at..at + nff],
+                    ));
+                }
+            }
+            hip.upload_f32(&c.act, &acts)?;
+            let nb = nff / 32;
+            if layer.down.wants_q8_0() {
+                hip.quantize_q8_0(&c.act, &c.q8ad, &c.q8as, used * t * nff)?;
+            }
+            for s in 0..used {
+                let (qd8, qs8) = (
+                    view_bytes(&c.q8ad, s * t * nb * 2, t * nb * 2),
+                    view_bytes(&c.q8as, s * t * nff, t * nff),
+                );
+                layer.down.matvec_rows(
+                    hip,
+                    Some((&c.ids, s, used)),
+                    &view(&c.act, s * t * nff, t * nff),
+                    Some((&qd8, &qs8)),
+                    &view(&c.dn, s * t * e, t * e),
+                    t,
+                )?;
+            }
+            let dn = hip.download_f32(&c.dn, used * t * e)?;
+            let mut ffn = Vec::with_capacity(t * e);
+            for ti in 0..t {
+                let downs: Vec<Vec<f32>> = (0..used)
+                    .map(|s| dn[(s * t + ti) * e..(s * t + ti + 1) * e].to_vec())
+                    .collect();
+                ffn.extend(self.cpu.moe_combine(il, &sel[ti], &weights[ti], &downs));
+            }
+            hip.upload_f32(&c.ffn, &ffn)?;
+            hip.add_inplace(&c.ffn, &c.mixed, t * e)?;
+            std::mem::swap(&mut c.x, &mut c.ffn);
+        }
+        let n = self.cpu.hp.n_layer;
+        if self.layers.len() < n {
+            // the CPU tail reads each token's residual stream in order
+            let x = hip.download_f32(&c.x, t * e)?;
+            for ti in 0..t {
+                self.cpu
+                    .forward_layers(
+                        &mut self.state,
+                        x[ti * e..(ti + 1) * e].to_vec(),
+                        self.layers.len()..n,
+                        (base + ti) as u32,
+                    )
+                    .map_err(model_error)?;
+            }
+        }
+        self.pos += t;
+        self.state.pos = self.pos as u32;
         Ok(())
     }
 

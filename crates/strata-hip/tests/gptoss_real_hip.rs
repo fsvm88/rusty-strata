@@ -63,3 +63,40 @@ fn the_real_gptoss_file_runs_on_the_hip_device_bit_for_bit() {
         "the HIP logits are not the CPU engine's (worst {worst:e})"
     );
 }
+
+// covers S24-R011
+#[test]
+#[ignore = "real 12 GB file + HIP device; hand-run"]
+fn the_real_gptoss_chunked_prefill_matches_the_cpu_engine_bit_for_bit() {
+    let Some(path) = std::env::var_os("STRATA_REAL_GPTOSS") else {
+        eprintln!("SKIP: STRATA_REAL_GPTOSS is not set");
+        return;
+    };
+    let budget_mib: u64 = std::env::var("STRATA_HIP_BUDGET_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6144);
+    let set = GgufSet::open(std::path::Path::new(&path)).expect("open the real file");
+    let split = plan_split(&set, budget_mib << 20).expect("a layer fits the budget");
+    let cpu = GptOss::load(&set).expect("cpu model");
+    let mut dev = HipGptOss::load_split(Hip::open().expect("HIP device"), &set, 128, split)
+        .expect("HIP model");
+    // 37 tokens: chunks of 16, 16 and 5, then three single tokens
+    let toks: Vec<u32> = (0..40u32).map(|i| (i * 977 + 13) % 50_000).collect();
+    let mut st = cpu.new_state();
+    let want: Vec<Vec<f32>> = toks
+        .iter()
+        .map(|&t| cpu.forward(&mut st, t).expect("cpu"))
+        .collect();
+    dev.prefill(&toks[..37]).expect("hip prefill");
+    for i in 37..40 {
+        let got = dev.forward(toks[i]).expect("hip");
+        let bad = want[i]
+            .iter()
+            .zip(&got)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        eprintln!("token {i}: {bad} logits differ");
+        assert_eq!(bad, 0, "token {i}");
+    }
+}

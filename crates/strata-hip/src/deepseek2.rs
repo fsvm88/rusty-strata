@@ -150,6 +150,47 @@ pub fn plan_split(set: &GgufSet, budget: u64) -> Result<usize, HipError> {
     Ok(cpu.hp.n_layer)
 }
 
+/// Buffers of the chunked prefill: up to [`CHUNK`] token rows at once.
+struct ChunkWork {
+    x: Buffer,
+    cur: Buffer,
+    a: Buffer,
+    an: Buffer,
+    q: Buffer,
+    kv: Buffer,
+    iq: Buffer,
+    ik: Buffer,
+    iw: Buffer,
+    att: Buffer,
+    mixed: Buffer,
+    ffn: Buffer,
+    tmp: Buffer,
+    /// Gate and up products: `[slot][token][nff]` (dense layers: `[token][n_ff]`).
+    g: Buffer,
+    u: Buffer,
+    sg: Buffer,
+    su: Buffer,
+    logits: Buffer,
+    ids: Buffer,
+    wts: Buffer,
+    /// The routed experts' down products, `[slot][token][e]`.
+    dn: Buffer,
+    q8d: Buffer,
+    q8s: Buffer,
+}
+
+/// Tokens per chunk of the batched prefill.
+const CHUNK: usize = crate::qwen3moe::CHUNK_ROWS;
+
+/// A non-owning view of `n` f32 values at `at` values into `b`.
+fn view(b: &Buffer, at: usize, n: usize) -> std::mem::ManuallyDrop<Buffer> {
+    Buffer::borrowed(
+        (b.address() + at * 4) as *mut std::os::raw::c_void,
+        n * 4,
+        false,
+    )
+}
+
 /// A `deepseek2` / `deepseek32` model with its leading layers on the device.
 pub struct HipDeepseek2<'a> {
     hip: Hip,
@@ -159,6 +200,7 @@ pub struct HipDeepseek2<'a> {
     /// The output norm and matrix, on the device when every layer is.
     head: Option<(Buffer, Mat)>,
     work: Work,
+    chunk: ChunkWork,
     pos: usize,
     context: usize,
 }
@@ -296,6 +338,35 @@ impl<'a> HipDeepseek2<'a> {
         } else {
             None
         };
+        let used = hp.n_expert_used;
+        let ffw = hp.n_ff.max(hp.n_ff_exp);
+        let cf = |n: usize| f32_buffer(&hip, (n * CHUNK).max(1));
+        let wide_rows = wide * CHUNK;
+        let chunk = ChunkWork {
+            x: cf(e)?,
+            cur: cf(e)?,
+            a: cf(hp.q_lora)?,
+            an: cf(hp.q_lora)?,
+            q: cf(nh * kd)?,
+            kv: cf(kl + rp)?,
+            iq: cf(ix.map_or(0, |i| i.n_head * i.head_dim))?,
+            ik: cf(ix.map_or(0, |i| i.head_dim))?,
+            iw: cf(ix.map_or(0, |i| i.n_head))?,
+            att: cf(nh * vd)?,
+            mixed: cf(e)?,
+            ffn: cf(e)?,
+            tmp: cf(e)?,
+            g: cf(ffw * used.max(1))?,
+            u: cf(ffw * used.max(1))?,
+            sg: cf(shared)?,
+            su: cf(shared)?,
+            logits: cf(hp.n_expert)?,
+            ids: hip.alloc((CHUNK * used).max(1) * 4)?,
+            wts: hip.alloc((CHUNK * used).max(1) * 4)?,
+            dn: cf(e * used.max(1))?,
+            q8d: hip.alloc(wide_rows.div_ceil(32) * 2)?,
+            q8s: hip.alloc(wide_rows.div_ceil(32) * 32)?,
+        };
         let state = cpu.new_state_with(hip.kv_format());
         Ok(Self {
             hip,
@@ -304,6 +375,7 @@ impl<'a> HipDeepseek2<'a> {
             layers,
             head,
             work,
+            chunk,
             pos: 0,
             context,
         })
@@ -562,14 +634,228 @@ impl<'a> HipDeepseek2<'a> {
         }
     }
 
-    /// Consumes `tokens` without computing logits.
+    /// Consumes `tokens` without computing logits, in chunks of up to [`CHUNK`] tokens: every product of a chunk is one launch
+    /// (`matvec_rows`; the routed experts through per-row expert ids and a device weighted sum), the stateful attention core runs
+    /// token by token on the host. Bit-identical to feeding the tokens one at a time.
     ///
     /// # Errors
     /// As [`Self::forward`].
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
-        for &t in tokens {
-            self.step(t, false)?;
+        for chunk in tokens.chunks(CHUNK) {
+            if self.pos + chunk.len() > self.context {
+                return Err(HipError::Invalid(format!(
+                    "context {} is full",
+                    self.context
+                )));
+            }
+            if chunk.len() == 1 {
+                self.step(chunk[0], false)?;
+            } else {
+                self.prefill_chunk(chunk)?;
+            }
         }
+        Ok(())
+    }
+
+    /// `n` values of each of `t` rows through `silu_mul` (`gate = silu(gate) * up`): the flat launch when a row is whole groups of
+    /// eight (the CPU's grouping), else row by row.
+    fn silu_rows(
+        hip: &Hip,
+        gate: &Buffer,
+        up: &Buffer,
+        n: usize,
+        t: usize,
+    ) -> Result<(), HipError> {
+        if n.is_multiple_of(8) {
+            hip.silu_mul(gate, up, n * t)
+        } else {
+            for r in 0..t {
+                hip.silu_mul_at(gate, up, r * n, n)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn prefill_chunk(&mut self, tokens: &[u32]) -> Result<(), HipError> {
+        let t = tokens.len();
+        let hp = &self.cpu.hp;
+        let (e, nh, nope, rp, kl, vd) =
+            (hp.n_embd, hp.n_head, hp.nope, hp.rope, hp.kv_lora, hp.v_dim);
+        let (kd, eps, used) = (nope + rp, hp.eps, hp.n_expert_used);
+        let hip = &self.hip;
+        let c = &mut self.chunk;
+        let base = self.pos;
+        let mut rows = Vec::with_capacity(t * e);
+        for &tok in tokens {
+            rows.extend(self.cpu.embed(tok).map_err(model_error)?);
+        }
+        hip.upload_f32(&c.x, &rows)?;
+        // `y = m * x` for the `t` rows of `x`; the Q8_0 quantisation of the rows is made first when the kind wants one
+        let mm = |c: &ChunkWork, m: &Mat, x: &Buffer, y: &Buffer| -> Result<(), HipError> {
+            if m.wants_q8_0() {
+                hip.quantize_q8_0(x, &c.q8d, &c.q8s, t * m.cols)?;
+            }
+            m.matvec_rows(hip, None, x, Some((&c.q8d, &c.q8s)), y, t)
+        };
+        for (il, layer) in self.layers.iter().enumerate() {
+            hip.rms_norm_rows(&c.x, &layer.attn_norm, e, eps, &c.cur, t)?;
+            match &layer.query {
+                Query::Plain(wq) => mm(c, wq, &c.cur, &c.q)?,
+                Query::Lora { a, norm, b } => {
+                    mm(c, a, &c.cur, &c.a)?;
+                    hip.rms_norm_rows(&c.a, norm, hp.q_lora, eps, &c.an, t)?;
+                    mm(c, b, &c.an, &c.q)?;
+                }
+            }
+            mm(c, &layer.wkv_a, &c.cur, &c.kv)?;
+            let (mut iq, mut ik, mut iw) = (Vec::new(), Vec::new(), Vec::new());
+            let ixd = hp.indexer;
+            if let (Some(ixh), Some(ixl)) = (&ixd, &layer.indexer) {
+                mm(c, &ixl.q_b, &c.an, &c.iq)?;
+                mm(c, &ixl.k, &c.cur, &c.ik)?;
+                mm(c, &ixl.proj, &c.cur, &c.iw)?;
+                iq = hip.download_f32(&c.iq, t * ixh.n_head * ixh.head_dim)?;
+                ik = hip.download_f32(&c.ik, t * ixh.head_dim)?;
+                iw = hip.download_f32(&c.iw, t * ixh.n_head)?;
+            }
+            let (qh, kvh) = (
+                hip.download_f32(&c.q, t * nh * kd)?,
+                hip.download_f32(&c.kv, t * (kl + rp))?,
+            );
+            let mut atts = Vec::with_capacity(t * nh * vd);
+            for ti in 0..t {
+                let part = |v: &[f32], n: usize| -> Vec<f32> {
+                    if v.is_empty() {
+                        Vec::new()
+                    } else {
+                        v[ti * n..(ti + 1) * n].to_vec()
+                    }
+                };
+                let (inq, ink, inw) =
+                    ixd.map_or((0, 0, 0), |i| (i.n_head * i.head_dim, i.head_dim, i.n_head));
+                atts.extend(self.cpu.attend_projected(
+                    il,
+                    &mut self.state,
+                    (base + ti) as u32,
+                    AttnProjections {
+                        q: qh[ti * nh * kd..(ti + 1) * nh * kd].to_vec(),
+                        kv: kvh[ti * (kl + rp)..(ti + 1) * (kl + rp)].to_vec(),
+                        idx_q: part(&iq, inq),
+                        idx_k_raw: part(&ik, ink),
+                        idx_wts: part(&iw, inw),
+                    },
+                ));
+            }
+            hip.upload_f32(&c.att, &atts)?;
+            mm(c, &layer.wo, &c.att, &c.mixed)?;
+            hip.add_inplace(&c.mixed, &c.x, t * e)?;
+            hip.rms_norm_rows(&c.mixed, &layer.ffn_norm, e, eps, &c.cur, t)?;
+            match &layer.ffn {
+                DFfn::Dense(d) => {
+                    let DDense { gate, up, down } = &**d;
+                    mm(c, gate, &c.cur, &c.g)?;
+                    mm(c, up, &c.cur, &c.u)?;
+                    Self::silu_rows(hip, &c.g, &c.u, hp.n_ff, t)?;
+                    mm(c, down, &c.g, &c.ffn)?;
+                }
+                DFfn::Moe(moe) => {
+                    let DMoe {
+                        router,
+                        gate,
+                        up,
+                        down,
+                        sh_gate,
+                        sh_up,
+                        sh_down,
+                    } = &**moe;
+                    let nff = hp.n_ff_exp;
+                    mm(c, router, &c.cur, &c.logits)?;
+                    let raw = hip.download_f32(&c.logits, t * hp.n_expert)?;
+                    let mut ids = Vec::with_capacity(t * used * 4);
+                    let mut wts = Vec::with_capacity(t * used * 4);
+                    for ti in 0..t {
+                        let (sel, w) = self
+                            .cpu
+                            .route_logits(il, &raw[ti * hp.n_expert..(ti + 1) * hp.n_expert])
+                            .ok_or_else(|| {
+                                HipError::Invalid("a MoE layer without routing".into())
+                            })?;
+                        for (&ex, &wt) in sel.iter().zip(&w) {
+                            ids.extend_from_slice(&(ex as i32).to_le_bytes());
+                            wts.extend_from_slice(&wt.to_le_bytes());
+                        }
+                    }
+                    hip.upload(&c.ids, &ids)?;
+                    hip.upload(&c.wts, &wts)?;
+                    if gate.wants_q8_0() || up.wants_q8_0() {
+                        hip.quantize_q8_0(&c.cur, &c.q8d, &c.q8s, t * e)?;
+                    }
+                    for s in 0..used {
+                        let ex = Some((&c.ids, s, used));
+                        let at = s * t * nff;
+                        gate.matvec_rows(
+                            hip,
+                            ex,
+                            &c.cur,
+                            Some((&c.q8d, &c.q8s)),
+                            &view(&c.g, at, t * nff),
+                            t,
+                        )?;
+                        up.matvec_rows(
+                            hip,
+                            ex,
+                            &c.cur,
+                            Some((&c.q8d, &c.q8s)),
+                            &view(&c.u, at, t * nff),
+                            t,
+                        )?;
+                    }
+                    Self::silu_rows(hip, &c.g, &c.u, nff, used * t)?;
+                    hip.fill_zero(&c.ffn, t * e)?;
+                    for s in 0..used {
+                        let x = view(&c.g, s * t * nff, t * nff);
+                        // the activation rows of this slot, quantised for a Q8_0-activation down matrix
+                        if down.wants_q8_0() {
+                            hip.quantize_q8_0(&x, &c.q8d, &c.q8s, t * nff)?;
+                        }
+                        let y = view(&c.dn, s * t * e, t * e);
+                        down.matvec_rows(
+                            hip,
+                            Some((&c.ids, s, used)),
+                            &x,
+                            Some((&c.q8d, &c.q8s)),
+                            &y,
+                            t,
+                        )?;
+                        hip.axpy_weight_dev(&c.ffn, &y, &c.wts, s, used, e, t)?;
+                    }
+                    let shared = hp.n_ff_exp * hp.n_expert_shared;
+                    mm(c, sh_gate, &c.cur, &c.sg)?;
+                    mm(c, sh_up, &c.cur, &c.su)?;
+                    Self::silu_rows(hip, &c.sg, &c.su, shared, t)?;
+                    mm(c, sh_down, &c.sg, &c.tmp)?;
+                    hip.add_inplace(&c.ffn, &c.tmp, t * e)?;
+                }
+            }
+            hip.add_inplace(&c.ffn, &c.mixed, t * e)?;
+            std::mem::swap(&mut c.x, &mut c.ffn);
+        }
+        let n = self.cpu.hp.n_layer;
+        if self.layers.len() < n {
+            let x = hip.download_f32(&c.x, t * e)?;
+            for ti in 0..t {
+                self.cpu
+                    .forward_layers(
+                        &mut self.state,
+                        x[ti * e..(ti + 1) * e].to_vec(),
+                        self.layers.len()..n,
+                        (base + ti) as u32,
+                    )
+                    .map_err(model_error)?;
+            }
+        }
+        self.pos += t;
+        self.state.pos = self.pos as u32;
         Ok(())
     }
 }

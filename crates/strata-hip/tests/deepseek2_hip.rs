@@ -94,3 +94,53 @@ fn the_device_engine_is_the_cpu_engine_bit_for_bit_on_every_variant_and_split() 
         });
     }
 }
+
+// covers S24-R012
+#[test]
+fn a_chunked_prefill_leaves_the_state_the_cpu_engine_would() {
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let d = Deepseek2Opts::default;
+    let variants = [
+        ("v2", d()),
+        ("lite", Deepseek2Opts { lite: true, ..d() }),
+        ("v3", Deepseek2Opts { v3: true, ..d() }),
+        ("v32", Deepseek2Opts { dsa: true, ..d() }),
+        (
+            "legacy",
+            Deepseek2Opts {
+                legacy_kv_b: true,
+                ..d()
+            },
+        ),
+    ];
+    // 37 tokens = chunks of 16, 16 and 5 (past the V3.2 fixture's indexer window); then single tokens must give the CPU's logits
+    let toks: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
+    for (name, opts) in &variants {
+        let bytes = common::tiny_deepseek2_opts(21, opts);
+        with_set(&bytes, |set| {
+            let cpu = Deepseek2::load(set).unwrap();
+            let mut st = cpu.new_state();
+            let want: Vec<Vec<f32>> = toks
+                .iter()
+                .map(|&t| cpu.forward(&mut st, t).unwrap())
+                .collect();
+            for split in [1, 2, cpu.hp.n_layer] {
+                let mut dev =
+                    HipDeepseek2::load_split(Hip::open().unwrap(), set, 64, split).unwrap();
+                dev.prefill(&toks[..37]).unwrap();
+                assert_eq!(dev.position(), 37);
+                for i in 37..40 {
+                    let got = dev.forward(toks[i]).unwrap();
+                    assert_eq!(
+                        bits(&got),
+                        bits(&want[i]),
+                        "{name}, split {split}, token {i}"
+                    );
+                }
+            }
+        });
+    }
+}

@@ -1,6 +1,6 @@
 # S24 HIP device paths for gpt-oss and the DeepSeek architectures (ADR 0025)
 
-Status: **built for all five architectures** (deepseek2, deepseek32, gpt-oss with matrices on the device and the stateful core on the host; deepseek4 and deepseek41 through a matvec offload that does not speed them up). Open items are listed at the end. Built: the shared kernels (R001) and the `deepseek2` / `deepseek32` engine in `strata-hip` (R002, R003) wired into the server and `--device hip` (R004). Everything under "Plan" is not built.
+Status: **built for all five architectures, with chunked prefill for deepseek2/32 and gpt-oss** (deepseek2, deepseek32, gpt-oss with matrices on the device and the stateful core on the host; deepseek4 and deepseek41 through a matvec offload that does not speed them up). Open items are listed at the end. Built: the shared kernels (R001) and the `deepseek2` / `deepseek32` engine in `strata-hip` (R002, R003) wired into the server and `--device hip` (R004). Everything under "Plan" is not built.
 
 HIP only (`strata-hip`, gfx1201); the wgpu engine keeps refusing these architectures by name. Evidence bar: HIP logits equal the CPU engine
 bit for bit on every synthetic variant fixture and on real-file tokens (ADR 0025). The CPU engine is the oracle (it is checked against
@@ -69,10 +69,19 @@ llama.cpp in S17e-S17i).
   the offload moves 3 layers' weights into video memory but adds a host round trip per product (about 114 per token). The V4.1 pack was
   not benchmarked. The offload exists so that the architectures are on the device as asked and checked bit for bit; it is not a speed
   feature, and a model small enough to sit mostly in video memory (none is on this machine) would be the case to measure.
+- **S24-R011 gpt-oss chunked prefill:** `HipGptOss::prefill` runs the tokens in chunks of up to 16: every dense product of a chunk is one launch
+  (`matvec_rows`, the routed experts through per-row expert ids), the attention core, routing and activation stay per token on the host; nine
+  transfers a layer for any chunk size. The state it leaves, and the logits of the tokens after it, are bit-identical to feeding the tokens one at a
+  time (`gptoss_hip.rs`, F32 and MXFP4 fixtures, splits 1, 2 and all layers, a prefill of 37 tokens = 16 + 16 + 5; and on the real gpt-oss-20b). Measured: gpt-oss-20b
+  prefill 78.0 tok/s (54.0 token by token, CPU 28.3); decode unchanged at 44.5-45.9.
+- **S24-R012 deepseek2 / deepseek32 chunked prefill:** `HipDeepseek2::prefill` runs chunks of up to 16 tokens: every product of a chunk is one launch
+  (`matvec_rows`; the routed experts through per-row expert ids, the weighted sum, the shared and the dense experts all on the device), the attention
+  core runs per token on the host; about nine transfers a layer for any chunk size. Bit-identical to feeding the tokens one at a time on the synthetic
+  V2, lite, V3, V3.2 and legacy fixtures (splits 1, 2 and all layers, 37 tokens) and on the real DeepSeek-Coder-V2-Lite. Measured: prefill
+  79.6 tok/s (39.9 token by token, CPU 22.6).
 
 ## Open
 (Done since: the deepseek2 output head moved to the device when every layer is on it,: real DeepSeek-Coder-V2-Lite decode 29.9 -> 34.3 tok/s, still bit-identical; V4.1 offload measured warm and alternating at 1.33 tok/s decode against the CPU engine's 1.62, about 18% slower, like V4.)
-- Token-batched prefill on the device for deepseek2/32/gpt-oss (they feed one token at a time; the device prefill is still faster than the CPU's: 54 vs 28 tok/s for gpt-oss, 40 vs 23 for dsv2-lite).
 - gpt-oss: the remaining time per token (about 22 ms) is launch latency (about 500 launches) and the seven transfers per layer; fusing the small kernels would be the next step.
 
 ## Plan notes (kept from the start; see the items above for what was built)
