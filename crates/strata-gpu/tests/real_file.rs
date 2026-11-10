@@ -8,10 +8,16 @@
 //!   cargo test --release -p strata-gpu --test real_file -- --ignored --nocapture --test-threads=1 --exact real_qwen3moe_corpus
 //! ```
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
+use shared::{
+    CAP, Lcg, MIB, NOISE_EPS, NOISE_FACTOR, ROUTE_MARGIN, SOFT, bits, budget, greedy, margin,
+    max_abs, open, same_set, top2, vram_used, wait_released,
+};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::Instant;
 
 use common::real_layer::{self, Dims, RefCache, RefLayer};
 use common::{gpu_or_skip, rel_err};
@@ -26,29 +32,12 @@ use strata_gpu::{EngineOptions, Gpu, HybridEngine, Spec, Split, StackTrace};
 use strata_template::ChatTemplate;
 use strata_tok::Tokenizer;
 
-/// The device budget of every load in this file (S19-R082). 12800 MiB, lowered from 13312 MiB so that the peak delta
-/// stays under the session's 13000 MiB ceiling; at this budget `Split::Auto` picks a smaller K than 36.
-const BUDGET: u64 = 12800 << 20;
-const MIB: u64 = 1 << 20;
-
-/// The device budget of a run: `STRATA_REAL_BUDGET_MIB` when set, else [`BUDGET`]. The test cap is
-/// 6 GB, so a hand run can lower this without changing the test; the default keeps the historical 12800 MiB.
-fn budget() -> u64 {
-    std::env::var("STRATA_REAL_BUDGET_MIB")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .map_or(BUDGET, |mib| mib << 20)
-}
 /// KV capacity in cells: the longest sequence is the templated prompt plus its 32 steps, well inside this.
 const KV: usize = 128;
 /// Generated tokens after each raw prompt (S19-R079).
 const GEN: usize = 24;
 /// Generated tokens after the templated prompt (the server run's length, S19-R079).
 const GEN_TEMPLATED: usize = 32;
-/// The S19-R056 quantised cap: printed as informational only, not applicable to this file (S19-R083).
-const CAP: f64 = 5e-2;
-/// The soft bound above which a step is counted (not asserted).
-const SOFT: f64 = 2e-2;
 /// S19-R083 (a): the first feeds of the run, checked layer by layer on the device's own inputs.
 const OP_FEEDS: usize = 10;
 /// S19-R083 (a): the output bound of a layer with no quant flip on its inputs (relative to the residual's max).
@@ -59,16 +48,6 @@ const OP_FLIP: f64 = 1e-3;
 const REPLAY_EXACT: f64 = 5e-7;
 /// S19-R083 (a) bisect: a stage whose relative error is over this is named as the first failing stage.
 const STAGE_TOL: f64 = 1e-6;
-/// The route margin of S19-R013 and ADR 0010 (absolute, on the router probabilities).
-const ROUTE_MARGIN: f64 = 1e-5;
-/// S19-R083 (c): the factor the reported envelope uses, device error over the CPU's own noise-floor sample (same
-/// order; the noise floor is one stochastic sample, 1.6e-1 to 1.9e-1 across perturbation sizes, so equality is not a
-/// fair bound). **Reported, not asserted** criterion revision (the user chose (a)+(b)).
-const NOISE_FACTOR: f64 = 2.0;
-
-/// S19-R083 (c): the relative perturbation of every CPU layer input that gives the model's noise floor.
-const NOISE_EPS: f32 = 1e-6;
-
 const RAW: [&str; 6] = [
     "The capital of France is",
     "List three prime numbers greater than 50.",
@@ -100,105 +79,6 @@ fn real_path_qwen2moe(test: &str) -> Option<PathBuf> {
         eprintln!("SKIP {test}: STRATA_REAL_QWEN2MOE is not set");
         None
     }
-}
-
-fn open(path: &Path) -> GgufSet {
-    let set = GgufSet::open(path).expect("open the real file");
-    set.check_complete().expect("the file is complete");
-    set
-}
-
-/// The card's used device memory (sysfs, card-wide: other clients count), `None` when unreadable.
-fn vram_used(bus: &str) -> Option<u64> {
-    if bus.is_empty() || bus.contains('/') {
-        return None;
-    }
-    std::fs::read_to_string(
-        Path::new("/sys/bus/pci/devices")
-            .join(bus)
-            .join("mem_info_vram_used"),
-    )
-    .ok()?
-    .trim()
-    .parse()
-    .ok()
-}
-
-/// Waits (bounded) until the card's used memory is back near `base`, so the next load does not overlap a dropped stack.
-fn wait_released(bus: &str, base: u64) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let used = vram_used(bus).expect("vram_used readable");
-        if used <= base + 256 * MIB {
-            println!(
-                "released: card used {} MiB, baseline {} MiB",
-                used / MIB,
-                base / MIB
-            );
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "device memory did not return to the baseline: used {} MiB, baseline {} MiB",
-            used / MIB,
-            base / MIB
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-/// The two largest logits with their ids (the lower id wins a tie, as `strata_engine::sampler`).
-fn top2(x: &[f32]) -> ((u32, f32), (u32, f32)) {
-    let (mut b, mut bv) = (0usize, f32::NEG_INFINITY);
-    let (mut s, mut sv) = (0usize, f32::NEG_INFINITY);
-    for (i, &v) in x.iter().enumerate() {
-        if v > bv {
-            s = b;
-            sv = bv;
-            b = i;
-            bv = v;
-        } else if v > sv {
-            s = i;
-            sv = v;
-        }
-    }
-    ((b as u32, bv), (s as u32, sv))
-}
-
-fn greedy(x: &[f32]) -> u32 {
-    top2(x).0.0
-}
-
-fn max_abs(x: &[f32]) -> f64 {
-    x.iter().fold(0f64, |m, &v| m.max(f64::from(v.abs())))
-}
-
-/// Deterministic uniform noise in [-1, 1) (a seeded LCG; no crate needed).
-#[derive(Default)]
-struct Lcg(u64);
-
-impl Lcg {
-    fn next(&mut self) -> f32 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        ((self.0 >> 40) as f32 / (1u64 << 23) as f32) - 1.0
-    }
-}
-
-fn same_set(a: &[usize], b: &[usize]) -> bool {
-    let (mut a, mut b) = (a.to_vec(), b.to_vec());
-    a.sort_unstable();
-    b.sort_unstable();
-    a == b
-}
-
-/// The gap between the `k`-th and the `(k+1)`-th largest probability (the route margin at the boundary).
-fn margin(probs: &[f32], k: usize) -> f64 {
-    let mut v: Vec<f32> = probs.to_vec();
-    v.sort_by(|a, b| b.partial_cmp(a).expect("finite"));
-    f64::from(v[k - 1] - v[k])
 }
 
 /// The CPU engine's logits for `token` through [`Qwen3Moe::layer_probe`] layer by layer (the same layer code as the
@@ -1040,11 +920,6 @@ fn real_qwen2moe_q2_k_corpus() {
     drop(hy);
     drop(cpu);
     wait_released(&bus, base);
-}
-
-/// Bit patterns of a logit row (the device paths of S19-R103/R106/R114 are bit-for-bit each other's).
-fn bits(x: &[f32]) -> Vec<u32> {
-    x.iter().map(|v| v.to_bits()).collect()
 }
 
 /// Asserts that two logit rows are bit-identical, printing the norm-wise relative error when they are not.

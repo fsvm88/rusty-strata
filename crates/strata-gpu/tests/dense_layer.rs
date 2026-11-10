@@ -2,20 +2,15 @@
 //! only public `strata_engine` ops: `rms_norm_weighted`, `rope_text`, `attend_ungated`, `Matrix::matvec`, `silu`.
 
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::check::quant_flips;
+use shared::{END_TO_END_TOL, STAGE_TOL, STRICT_TOL};
 
 use common::layer_ref::{CpuLayer, Weights, head_norm};
 use common::{Rng, gpu_or_skip, rel_err, unit_vec};
 
-/// Per-stage tolerance (norm-wise). Each stage is checked on the device's own input for that stage (chained), so it
-/// measures that op alone.
-const STAGE_TOL: f64 = 1e-3;
-/// End-to-end tolerance on a token where a quantised activation differs between the two sides by one quant step (see
-/// `check_shape` and S19-R010), per weight kind: the bound of [`flip_tol`]. Q8_0 measured 4.8e-3 (G1).
-const END_TO_END_TOL: f64 = 2e-2;
-/// End-to-end tolerance on a token with no quant difference, and the KV cache tolerance.
-const STRICT_TOL: f64 = 1e-3;
 use strata_engine::attention::{AttnShape, KvCache, KvFormat, attend_ungated};
 use strata_engine::ops::{rms_norm_weighted, silu};
 use strata_engine::rope::rope_text;

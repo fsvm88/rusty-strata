@@ -1,21 +1,15 @@
 //! Per-op checks of the G3b device pieces (spec S19-R049, S19-R050, S19-R052) against the engine's own functions.
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::{Rng, gpu_or_skip, rel_err, unit_vec};
+use shared::read;
 use strata_engine::linear::Matrix;
 use strata_engine::quant::ActQuant;
 use strata_engine::rope::rope_text_interleaved;
 use strata_gguf::GgmlType;
-use strata_gpu::{EmbedKind, ExpertDims, Gpu, Graph, Ops, RopeStyle, WeightKind};
-
-/// Reads `n` f32 values the graph's `out` buffer holds after one execution.
-fn read(gpu: &Gpu, graph: &Graph, out: &wgpu::Buffer, n: usize) -> Vec<f32> {
-    let staging = gpu.staging((n * 4) as u64);
-    graph
-        .execute(gpu, Some((out, &staging, (n * 4) as u64)))
-        .expect("graph");
-    gpu.map_read_f32(&staging, n).expect("readback")
-}
+use strata_gpu::{EmbedKind, ExpertDims, Graph, Ops, RopeStyle, WeightKind};
 
 fn f32_rows(rng: &mut Rng, rows: usize, cols: usize) -> Vec<u8> {
     (0..rows * cols)

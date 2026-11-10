@@ -3,34 +3,21 @@
 //! comparisons are teacher forced against the CPU engine (`Qwen4Exp::forward`) over 12 tokens. Every test with a device
 //! skips with no adapter or with `STRATA_TEST_GPU=0`; the planner and the refusals of `Split` need no adapter.
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::hybrid::{argmax2, cpu_attn_split};
 use common::qwen4::{Cfg4, Kinds4, set_of};
 use common::{gpu_or_skip, rel_err};
+use shared::{Fake, KV_STREAM, LOGIT_BOUND, RESERVE, START, TOKENS, bits, opts};
 use strata_engine::model4::Qwen4Exp;
 use strata_gguf::GgmlType;
-use strata_gpu::{
-    DevicePlacement, EngineError, EngineOptions, GpuError, Hybrid4Engine, Ops, Plan4, Split,
-};
+use strata_gpu::{EngineError, EngineOptions, GpuError, Hybrid4Engine, Ops, Plan4, Split};
 
-/// Tokens of every stream.
-const TOKENS: usize = 12;
-/// The first token of every stream.
-const START: u32 = 3;
-/// Logit bound of the hybrid against the CPU engine, relative (norm-wise), per token. It is the smallest of the CPU's
-/// own noise floors of the three configurations (`the_cpu_noise_floor_is_reported`: 2.3e-2 for config C, 3.4e-2 for B,
-/// 4.9e-2 for A): a device split whose rounding moves the logits less than the CPU moves itself under 1e-6 input noise
-/// is as close to the CPU as this fixture allows. The measured errors sit below it (K = 1 and 2 of config A at 1e-5,
-/// the device layers of config B at 4.5e-3, config A at K >= 3 at 1.1e-2). The bound is not a precision claim beyond
-/// that: the fixture's chain is ill-conditioned, so the per-layer tests (S19-R093) carry the tight checks.
-const LOGIT_BOUND: f64 = 2e-2;
 /// The CPU's own floor for the PLE/BF16 shape (3.2e-2, `the_cpu_noise_floor_is_reported` config D): since the CPU now
 /// uses llama.cpp's polynomial softmax/SiLU (S17c-U12) while the device keeps WGSL's `exp`, the device-vs-CPU bound for
 /// this shape is the CPU's sensitivity, not the tightest configuration's floor.
 const LOGIT_BOUND_PLE: f64 = 3.5e-2;
-/// The reserve of the placement tests: 1000 bytes, so the arithmetic is visible (the product default is 700 MiB).
-const RESERVE: u64 = 1000;
-
 /// Three configurations of the qwen4exp fixture: the BF16 hyper-connections with the first kinds, the F16 ones with the
 /// second kinds, and the first kinds with the per-layer-embedding block on layer 0 (the host runs it inside `embed`).
 fn configs() -> Vec<(&'static str, Cfg4)> {
@@ -56,36 +43,6 @@ fn configs() -> Vec<(&'static str, Cfg4)> {
             },
         ),
     ]
-}
-
-fn bits(x: &[f32]) -> Vec<u32> {
-    x.iter().map(|v| v.to_bits()).collect()
-}
-
-fn opts(kv: usize) -> EngineOptions {
-    EngineOptions {
-        budget: u64::MAX,
-        kv_capacity: kv,
-    }
-}
-
-/// A probe with a fixed free figure and a list of layer counts whose build fails with `OutOfMemory` (the test seam of
-/// S19-R063; no VRAM is exhausted).
-struct Fake {
-    free: Option<u64>,
-    fail: Vec<usize>,
-}
-
-impl DevicePlacement for Fake {
-    fn free_bytes(&self) -> Option<u64> {
-        self.free
-    }
-
-    fn fail_build(&self, k: usize) -> Option<GpuError> {
-        self.fail.contains(&k).then(|| GpuError::OutOfMemory {
-            context: format!("injected at K={k}"),
-        })
-    }
 }
 
 /// Teacher-forced run of `eng` against the CPU engine over `TOKENS` tokens: the CPU's greedy token is fed next. Every
@@ -755,9 +712,6 @@ fn the_residual_step_returns_the_cpu_stream() {
         println!("K={k}: residual width {e}, {} tokens", tokens.len());
     }
 }
-
-/// The tokens of the KV-bytes stream (below the fixtures' vocabulary of 96).
-const KV_STREAM: [u32; TOKENS] = [3, 7, 11, 2, 19, 5, 40, 8, 1, 60, 9, 22];
 
 // covers S23-R018
 /// `kv_usage` on the device is the CPU engine's attention KV split by layer: after every position of the stream, the

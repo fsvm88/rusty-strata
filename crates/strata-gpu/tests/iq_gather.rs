@@ -4,9 +4,15 @@
 //! runs, head) is one of them, in the shape and procedure of the G3d model tests (S19-R078). Every test prints SKIP and
 //! passes with no adapter or with `STRATA_TEST_GPU=0`.
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::fixture::{self, Cfg, Family};
+// Doc of the local copy of `argmax2` (now imported from common):
+// The greedy token (lowest index on ties, as `strata_engine::sampler`) and the top-two logits.
+use common::hybrid::argmax2;
 use common::{Rng, gpu_or_skip, kquant_rows, rel_err};
+use shared::read;
 use strata_engine::linear::Matrix;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::{GgmlType, GgufSet};
@@ -26,15 +32,6 @@ const KINDS: [(EmbedKind, GgmlType); 10] = [
     (EmbedKind::Q2K, GgmlType::Q2K),
     (EmbedKind::Q3K, GgmlType::Q3K),
 ];
-
-/// Reads `n` f32 values the graph's `out` buffer holds after one execution.
-fn read(gpu: &Gpu, graph: &Graph, out: &wgpu::Buffer, n: usize) -> Vec<f32> {
-    let staging = gpu.staging((n * 4) as u64);
-    graph
-        .execute(gpu, Some((out, &staging, (n * 4) as u64)))
-        .expect("graph");
-    gpu.map_read_f32(&staging, n).expect("readback")
-}
 
 // covers S19-R100
 #[test]
@@ -72,21 +69,6 @@ fn iq_gathers_are_bit_exact_against_the_dequantiser_row() {
             );
         }
     }
-}
-
-/// The greedy token (lowest index on ties, as `strata_engine::sampler`) and the top-two logits.
-fn argmax2(x: &[f32]) -> (u32, f32, f32) {
-    let (mut best, mut bv, mut second) = (0usize, f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for (i, &v) in x.iter().enumerate() {
-        if v > bv {
-            second = bv;
-            bv = v;
-            best = i;
-        } else if v > second {
-            second = v;
-        }
-    }
-    (best as u32, bv, second)
 }
 
 #[derive(Debug, Default)]

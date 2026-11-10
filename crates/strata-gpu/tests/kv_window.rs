@@ -5,11 +5,15 @@
 //! `kv_host`/`kv_upload` round-trips. Synthetic qwen3moe-style layers (`common`); skips without an adapter.
 
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::fixture::{self, Cfg, Family};
 use common::layer_ref::Weights;
+use common::layer4_run::MAX_CTX;
 use common::moe_ref::{Owned, RouterMode};
 use common::{Rng, gpu_or_skip, kquant_rows, unit_vec};
+use shared::{EPS, TOKENS, bits};
 use strata_gguf::GgufSet;
 use strata_gpu::{
     EmbedKind, Embedding, EngineOptions, Head, HybridEngine, LayerShape, MoeKinds, MoeShape, Ops,
@@ -20,17 +24,13 @@ const E: usize = 256;
 const NH: usize = 4;
 const NKV: usize = 2;
 const HD: usize = 64;
-const MAX_CTX: usize = 16;
 const WINDOW: usize = 4;
-const EPS: f32 = 1e-6;
 const ROPE: f32 = 10_000.0;
 const FFN: usize = 256;
 const NE: usize = 4;
 const K: usize = 2;
 const F_EXP: usize = 128;
 const VOCAB: usize = 64;
-const TOKENS: usize = 12;
-
 fn lshape(ffn: usize) -> LayerShape {
     LayerShape {
         n_embd: E,
@@ -54,10 +54,6 @@ fn mshape() -> MoeShape {
         shared_ffn: 0,
         router: RouterType::F32,
     }
-}
-
-fn bits(x: &[f32]) -> Vec<u32> {
-    x.iter().map(|v| v.to_bits()).collect()
 }
 
 // covers S07-R005

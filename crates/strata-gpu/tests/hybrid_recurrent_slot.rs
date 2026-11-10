@@ -3,34 +3,21 @@
 //! of any split reloads the file, and the continuation is bit for bit the live engine's. Synthetic files only
 //! (S19-R058); every test skips with no adapter or with `STRATA_TEST_GPU=0`.
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::gpu_or_skip;
 use common::qwen4::{Cfg4, Kinds4, set_of};
 use common::qwen35::{Cfg35, set_of as set35};
+use shared::{A_LEN, SUFFIX, bits, opts};
 use strata_engine::model::Qwen35Moe;
 use strata_engine::model4::Qwen4Exp;
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgmlType;
-use strata_gpu::{EngineError, EngineOptions, Gpu, GpuError, Hybrid4Engine, Hybrid35Engine, Split};
+use strata_gpu::{EngineError, Gpu, GpuError, Hybrid4Engine, Hybrid35Engine, Split};
 
 /// Layers of both fixtures; the split tests run `K` in `0..=LAYERS`.
 const LAYERS: usize = 4;
-/// The tokens saved with the session.
-const A_LEN: usize = 12;
-/// The tokens fed after the restore (a saved cell would be stale for these).
-const SUFFIX: [u32; 3] = [80, 81, 82];
-
-fn opts(cap: usize) -> EngineOptions {
-    EngineOptions {
-        budget: u64::MAX,
-        kv_capacity: cap,
-    }
-}
-
-fn bits(x: &[f32]) -> Vec<u32> {
-    x.iter().map(|v| v.to_bits()).collect()
-}
-
 /// The qwen4exp fixture with the per-layer-embedding block on layer 1, so the device runs it from `K = 2` on
 /// (S19-R097): the slot must carry the block's conv history back and forth.
 fn cfg4() -> Cfg4 {

@@ -8,15 +8,16 @@
 //! (`blocks.rs`, the two functions).
 
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::{Rng, gpu_or_skip, q8_0_rows, rel_err, unit_vec};
+use shared::{EPS, q8_matrix};
 use strata_engine::deltanet::{LinearShape, LinearState, conv_step, delta_step};
 use strata_engine::linear::Matrix;
 use strata_engine::ops::{rms_norm_weighted, sigmoid, silu, softplus};
 use strata_gguf::{GgmlType, dequantize_row, f32_to_bf16};
-use strata_gpu::{
-    DeltaMixer, DeltaOps, Gpu, Graph, MixerMatrix, MixerWeights, Ops, OutGate, WeightKind,
-};
+use strata_gpu::{DeltaMixer, DeltaOps, Gpu, Graph, MixerWeights, Ops, OutGate};
 
 /// Norm-wise relative bound of every per-kernel check (the task's S19-R090 bound).
 const KERNEL_BOUND: f64 = 1e-5;
@@ -24,7 +25,6 @@ const KERNEL_BOUND: f64 = 1e-5;
 const MIXER_BOUND: f64 = 1e-5;
 /// Model width of the mixer tests (a multiple of 32 for Q8_0 and of 8 for the dense F16/BF16 matvec).
 const EMBD: usize = 256;
-const EPS: f32 = 1e-6;
 const TOKENS: usize = 8;
 
 /// The real head layout (16 key heads, 48 value heads) at head dimension 32, so the device buffers stay small.
@@ -283,14 +283,6 @@ struct Fixture {
     dt: Vec<f32>,
     a: Vec<f32>,
     norm: Vec<f32>,
-}
-
-/// A Q8_0 matrix as the mixer takes it.
-fn q8_matrix(bytes: &[u8]) -> MixerMatrix<'_> {
-    MixerMatrix {
-        bytes,
-        kind: WeightKind::Q8_0,
-    }
 }
 
 fn bf16_rows(vals: &[f32]) -> (Vec<u8>, Vec<f32>) {

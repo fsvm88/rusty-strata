@@ -4,41 +4,22 @@
 //! binds to the CPU engine (same kind). Synthetic qwen3moe files (S19-R058); every test skips with no adapter or with
 //! `STRATA_TEST_GPU=0`.
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::fixture::{self, Cfg, Family};
 use common::gpu_or_skip;
+use shared::{A_LEN, LAYERS, SUFFIX, bits, load};
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
-use strata_gpu::{EngineError, EngineOptions, Gpu, GpuError, HybridEngine, Split};
-
-/// Layers of the fixture; the split tests run `K` in `0..=LAYERS`.
-const LAYERS: usize = 3;
-/// The tokens saved with the session.
-const A_LEN: usize = 12;
-/// The tokens fed after the restore (a saved cell would be stale for these).
-const SUFFIX: [u32; 3] = [80, 81, 82];
+use strata_gpu::{EngineError, GpuError};
 
 fn config() -> Cfg {
     Cfg {
         n_layer: LAYERS,
         ..Cfg::base(Family::Qwen3Moe, 0x5D_0103)
     }
-}
-
-fn opts(cap: usize) -> EngineOptions {
-    EngineOptions {
-        budget: u64::MAX,
-        kv_capacity: cap,
-    }
-}
-
-fn load<'a>(gpu: &Gpu, set: &'a GgufSet, k: usize) -> HybridEngine<'a> {
-    HybridEngine::load(gpu, set, opts(16), Split::Layers(k)).expect("hybrid load")
-}
-
-fn bits(x: &[f32]) -> Vec<u32> {
-    x.iter().map(|v| v.to_bits()).collect()
 }
 
 // covers S19-R103

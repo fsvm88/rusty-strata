@@ -10,20 +10,15 @@
 //! up over the rounds and each round is checked.
 
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::{Rng, gpu_or_skip, rel_err, unit_vec};
+use shared::BOUND;
 use strata_engine::linear::Matrix;
 use strata_engine::ops::{rms_norm_weighted, sigmoid, silu};
 use strata_gguf::{GgmlType, dequantize_row, f32_to_bf16};
 use strata_gpu::{Graph, HcRead, HcShape, HcWeights, HcWrite, Ops};
-
-/// Relative error bound (max abs difference over max abs value) for the three-round runs. Each round's read and write
-/// is a float-rounding computation against the CPU, except that a one-ulp difference at a BF16 input can flip one
-/// rounding (`hyper_connection_read_stage_accounting_pack_round0` counts them). A flip moves the output by about 1e-5
-/// relative and the rounds carry it on: the worst run is 1.2e-4 (pack dims, round 2). The bound is 1e-3. A semantic
-/// error is far larger (the mutation check in the report: dropping the factor 2 of the write moves `mixed` by 36% to
-/// 42%), and the per-stage bound below is the tight check.
-const BOUND: f64 = 1e-3;
 
 /// Relative error bound of one stage against the CPU, with the stage's inputs taken from the device (so no flip enters).
 /// The residual difference is the ulp of the device's `exp` and its scale, which is about 1e-7 measured.

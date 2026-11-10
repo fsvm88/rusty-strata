@@ -22,7 +22,11 @@
 //!   cargo test --release -p strata-gpu --test real_bisect -- --ignored --nocapture --test-threads=1 --exact <test name>
 //! ```
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
+use common::layer4_run::norm;
+use shared::{Lcg, margin, same_set};
 use std::path::PathBuf;
 
 use common::{gpu_or_skip, rel_err};
@@ -45,27 +49,6 @@ fn real_path() -> Option<PathBuf> {
             None
         }
     }
-}
-
-fn norm(x: &[f32]) -> f64 {
-    x.iter()
-        .map(|v| f64::from(*v) * f64::from(*v))
-        .sum::<f64>()
-        .sqrt()
-}
-
-/// The gap between the 8th and 9th largest router probabilities (the route margin).
-fn margin(probs: &[f32], k: usize) -> f64 {
-    let mut v: Vec<f32> = probs.to_vec();
-    v.sort_by(|a, b| b.partial_cmp(a).expect("finite"));
-    f64::from(v[k - 1] - v[k])
-}
-
-fn same_set(a: &[usize], b: &[usize]) -> bool {
-    let (mut a, mut b) = (a.to_vec(), b.to_vec());
-    a.sort_unstable();
-    b.sort_unstable();
-    a == b
 }
 
 fn argmax(x: &[f32]) -> u32 {
@@ -183,19 +166,6 @@ fn real_bisect_feed0_by_layer() {
         "logits rel err: CPU tail on device residual vs CPU full forward {:.3e}",
         rel_err(&logits, &want)
     );
-}
-
-/// Deterministic uniform noise in [-1, 1) (a seeded LCG; no crate needed).
-struct Lcg(u64);
-
-impl Lcg {
-    fn next(&mut self) -> f32 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        ((self.0 >> 40) as f32 / (1u64 << 23) as f32) - 1.0
-    }
 }
 
 // covers S19-R079

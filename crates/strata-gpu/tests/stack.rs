@@ -5,11 +5,14 @@
 //! sides). The CPU reference is `common/layer_ref.rs` and `common/moe_ref.rs`, built from `strata_engine` functions.
 
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::check::{check_route, quant_flips, weights_at};
 use common::layer_ref::{CpuLayer, Weights};
 use common::moe_ref::{MoeCpu, Owned, RouterMode};
 use common::{Rng, gpu_or_skip, kquant_rows, rel_err, unit_vec};
+use shared::{END_TO_END_TOL, EPS, ROUTE_MARGIN, ROUTE_MARGIN_Q, STRICT_TOL};
 use strata_engine::linear::Matrix;
 use strata_engine::ops::rms_norm_weighted;
 use strata_gpu::{
@@ -17,21 +20,11 @@ use strata_gpu::{
     Ops, RouterType, Stack, StackLayer, WeightKind,
 };
 
-/// Stage and end-to-end bound on a token with no quantised activation difference (S19-R010 check 2).
-const STRICT_TOL: f64 = 1e-3;
-/// Bound on a token where a quantised activation differs from the CPU's (S19-R010 check 2).
-const END_TO_END_TOL: f64 = 2e-2;
-/// Routing tie margin on probabilities (S19-R019).
-const ROUTE_MARGIN: f64 = 1e-5;
-/// Routing margin on a token whose FFN input was quantised differently (S19-R019).
-const ROUTE_MARGIN_Q: f64 = 1e-3;
-
 const E: usize = 512;
 const NH: usize = 8;
 const NKV: usize = 2;
 const HD: usize = 64;
 const MAX_CTX: usize = 32;
-const EPS: f32 = 1e-6;
 const ROPE: f32 = 10_000.0;
 const FFN: usize = 512;
 const NE: usize = 8;

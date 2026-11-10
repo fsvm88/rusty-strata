@@ -8,20 +8,21 @@
 //! as `ple_block.rs` holds its chained test.
 
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
+// Doc of the local copy of `MAX_CTX` (now imported from common):
+// Cells of the KV cache the layers are loaded with.
 use common::layer4_run::BOUND;
+use common::layer4_run::MAX_CTX;
 use common::layer35_run::{REPORT, Run35, chained, per_token};
 use common::qwen4::Kinds4;
 use common::qwen35::{Cfg35, set_of};
 use common::{engine_fx, gpu_or_skip};
+use shared::{EIGHT_TOKENS, device_bytes};
 use strata_engine::model::Qwen35Moe;
 use strata_gguf::{GgmlType, GgufSet};
 use strata_gpu::{Layer4Error, Ops, load_layer35};
-
-/// Cells of the KV cache the layers are loaded with.
-const MAX_CTX: usize = 16;
-/// The eight tokens of every run.
-const TOKENS: [u32; 8] = [3, 17, 42, 5, 88, 0, 61, 9];
 
 fn kind_name(c: &Cfg35, il: usize) -> &'static str {
     if (il + 1).is_multiple_of(c.interval) {
@@ -60,8 +61,8 @@ fn layer35_matches_engine_per_token_and_chained() {
         let set = set_of(&c);
         let model = Qwen35Moe::load(&set).expect("engine load");
         for il in 0..c.n_layer {
-            let pt: Run35 = per_token(&gpu, &ops, &set, &model, il, &TOKENS);
-            let ch: Run35 = chained(&gpu, &ops, &set, &model, il, &TOKENS);
+            let pt: Run35 = per_token(&gpu, &ops, &set, &model, il, &EIGHT_TOKENS);
+            let ch: Run35 = chained(&gpu, &ops, &set, &model, il, &EIGHT_TOKENS);
             let kind = kind_name(&c, il);
             eprintln!(
                 "layer35 {tag} layer {il} ({kind}): per token stream {:.2e} (contribution {:.2e}, {:.2e} of the stream, engine sensitivity {:.2e}, {} over {REPORT:.0e}, {} over {BOUND:.0e}); chained {TOKENS_LEN} tokens stream {:.2e} (contribution {:.2e}, engine sensitivity {:.2e}, {} over {REPORT:.0e}, {} over {BOUND:.0e})",
@@ -76,7 +77,7 @@ fn layer35_matches_engine_per_token_and_chained() {
                 ch.sens,
                 ch.outliers,
                 ch.over_bound,
-                TOKENS_LEN = TOKENS.len(),
+                TOKENS_LEN = EIGHT_TOKENS.len(),
             );
             assert!(
                 pt.inside,
@@ -97,23 +98,6 @@ fn layer35_matches_engine_per_token_and_chained() {
         configs().len(),
         configs()[0].1.n_layer
     );
-}
-
-/// The GGUF payload bytes of `names` as the device holds them: the stored bytes, and 4 bytes per value for the 16-bit
-/// tensors that the device holds as f32.
-fn device_bytes(set: &GgufSet, names: &[String]) -> u64 {
-    names
-        .iter()
-        .map(|n| {
-            let info = set
-                .tensor_info(n)
-                .unwrap_or_else(|| panic!("no tensor {n}"));
-            match info.ty {
-                GgmlType::Bf16 | GgmlType::F16 => 4 * info.n_elements(),
-                _ => set.tensor_data(n).expect("data").len() as u64,
-            }
-        })
-        .sum()
 }
 
 // covers S19-R098

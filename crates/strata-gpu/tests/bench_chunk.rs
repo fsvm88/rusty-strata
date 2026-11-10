@@ -3,7 +3,10 @@
 //! --nocapture`). The real-file measurement (Qwen3-30B-A3B Q4_K_M) needs the user's go-ahead for the VRAM budget and
 //! is not run here.
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
+use shared::median;
 use std::time::Instant;
 
 use common::fixture::{self, Cfg, Family};
@@ -27,11 +30,6 @@ fn config() -> Cfg {
         embed: GgmlType::Q8_0,
         ..Cfg::base(Family::Qwen3Moe, 0x5D_0301)
     }
-}
-
-fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
-    v[v.len() / 2]
 }
 
 /// Prompt tokens per second over `runs` prefills of `prompt.len()` tokens, each followed by a wait (the numbers

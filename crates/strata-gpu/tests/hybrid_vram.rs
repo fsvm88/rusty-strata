@@ -4,37 +4,19 @@
 //! no VRAM is exhausted (S19-R040). The sysfs reader is tested on a fake root and once on the real card (printed).
 //! Every test with a device skips with no adapter or with `STRATA_TEST_GPU=0`.
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::fixture::{self, Cfg, Family};
 use common::gpu_or_skip;
 use common::hybrid::{Cpu, argmax2};
 use common::rel_err;
+use shared::{Fake, RESERVE};
 use strata_gguf::GgufSet;
 use strata_gpu::{
     DevicePlacement, EngineError, EngineOptions, GpuError, HybridEngine, Spec, Split,
     free_vram_from,
 };
-
-/// The reserve of the tests: 1000 bytes, so the arithmetic is visible (the product default is 700 MiB, D11).
-const RESERVE: u64 = 1000;
-
-/// A probe with a fixed free figure and a list of layer counts whose build fails with `OutOfMemory`.
-struct Fake {
-    free: Option<u64>,
-    fail: Vec<usize>,
-}
-
-impl DevicePlacement for Fake {
-    fn free_bytes(&self) -> Option<u64> {
-        self.free
-    }
-
-    fn fail_build(&self, k: usize) -> Option<GpuError> {
-        self.fail.contains(&k).then(|| GpuError::OutOfMemory {
-            context: format!("injected at K={k}"),
-        })
-    }
-}
 
 fn three_layer(family: Family, seed: u64) -> Cfg {
     Cfg {

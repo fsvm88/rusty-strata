@@ -9,7 +9,10 @@
 //!     `down` rows for that slot are `+0.0`.
 
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
+use shared::TOKENS;
 use strata_engine::expert_plan::Placement;
 use strata_gpu::{
     ExpertResidency, Gpu, LayerShape, MoeKinds, MoeLayer, MoeShape, Ops, RouterType, Stack,
@@ -18,9 +21,6 @@ use strata_gpu::{
 
 use common::moe_ref::{Owned, RouterMode};
 use common::{Rng, gpu_or_skip, rel_err, unit_vec};
-
-/// Tokens per layer in these tests (the KV cache holds 16 cells).
-const TOKENS: usize = 12;
 
 /// A small synthetic MoE layer: `n_embd` = `ffn`, heads of width 64 (`n_head = n_embd / 64`, half as many KV heads),
 /// `n_expert` experts top-2, F32 router, no shared expert.

@@ -13,9 +13,15 @@
 //! as revised): argmax disagreements only inside the flip bound and the VRAM budget; the logit distance,
 //! the 5e-2 cap and the CPU noise-floor envelope are printed, not asserted.
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use shared::{
+    CAP, Lcg, MIB, NOISE_EPS, NOISE_FACTOR, SOFT, bits, budget, greedy, max_abs, open, top2,
+    vram_used, wait_released,
+};
+use std::path::PathBuf;
+use std::time::Instant;
 
 use common::{gpu_or_skip, rel_err};
 use strata_engine::model::LayerState;
@@ -24,20 +30,8 @@ use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 use strata_gpu::{EngineOptions, Hybrid4Engine, Split};
 
-/// The device budget of every load in this file (S19-R096): 12800 MiB, the same as the qwen3moe run (S19-R082).
-const BUDGET: u64 = 12800 << 20;
-
-/// The device budget of a run: `STRATA_REAL_BUDGET_MIB` when set, else [`BUDGET`]. The test cap is
-/// 6 GB, so a hand run can lower this without changing the test; the default keeps the historical 12800 MiB.
-fn budget() -> u64 {
-    std::env::var("STRATA_REAL_BUDGET_MIB")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .map_or(BUDGET, |mib| mib << 20)
-}
 /// The reserve `Split::Auto` keeps free on the card (the engine's default, S19-R063, D11).
 const RESERVE: u64 = 700 << 20;
-const MIB: u64 = 1 << 20;
 /// KV capacity in cells, the dense limit of the engine at most (S19-R094): the parity run and the bench stay well inside.
 const KV_WANT: usize = 64;
 /// Raw prompts of the parity run: consecutive small token ids (the point is the numerics, not the text).
@@ -49,106 +43,12 @@ const PARITY_GEN: usize = 6;
 /// The bench prompt (the first parity prompt) and its greedy tokens.
 const BENCH_PROMPT: usize = 10;
 const BENCH_GEN: usize = 12;
-/// The S19-R056 quantised cap: printed as informational only (S19-R083).
-const CAP: f64 = 5e-2;
-/// The soft bound above which a feed is counted (printed, not asserted).
-const SOFT: f64 = 2e-2;
-/// S19-R083 (c): the factor the reported envelope uses, device error over the CPU's own noise-floor sample.
-/// **Reported, not asserted** criterion revision (the user chose (a)+(b), S19-R083).
-const NOISE_FACTOR: f64 = 2.0;
-/// S19-R083 (c): the relative perturbation of every CPU layer input that gives the noise floor.
-const NOISE_EPS: f32 = 1e-6;
-
 fn real_path(test: &str) -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("STRATA_REAL_QWEN4EXP") {
         Some(PathBuf::from(p))
     } else {
         eprintln!("SKIP {test}: STRATA_REAL_QWEN4EXP is not set");
         None
-    }
-}
-
-fn open(path: &Path) -> GgufSet {
-    let set = GgufSet::open(path).expect("open the real file");
-    set.check_complete().expect("the file is complete");
-    set
-}
-
-/// The card's used device memory (sysfs, card-wide: other clients count), `None` when unreadable.
-fn vram_used(bus: &str) -> Option<u64> {
-    if bus.is_empty() || bus.contains('/') {
-        return None;
-    }
-    std::fs::read_to_string(
-        Path::new("/sys/bus/pci/devices")
-            .join(bus)
-            .join("mem_info_vram_used"),
-    )
-    .ok()?
-    .trim()
-    .parse()
-    .ok()
-}
-
-/// Waits (bounded) until the card's used memory is back near `base`, so the next load does not overlap a dropped stack.
-fn wait_released(bus: &str, base: u64) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let used = vram_used(bus).expect("vram_used readable");
-        if used <= base + 256 * MIB {
-            println!(
-                "released: card used {} MiB, baseline {} MiB",
-                used / MIB,
-                base / MIB
-            );
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "device memory did not return to the baseline: used {} MiB, baseline {} MiB",
-            used / MIB,
-            base / MIB
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-/// The two largest logits with their ids (the lower id wins a tie, as `strata_engine::sampler`).
-fn top2(x: &[f32]) -> ((u32, f32), (u32, f32)) {
-    let (mut b, mut bv) = (0usize, f32::NEG_INFINITY);
-    let (mut s, mut sv) = (0usize, f32::NEG_INFINITY);
-    for (i, &v) in x.iter().enumerate() {
-        if v > bv {
-            s = b;
-            sv = bv;
-            b = i;
-            bv = v;
-        } else if v > sv {
-            s = i;
-            sv = v;
-        }
-    }
-    ((b as u32, bv), (s as u32, sv))
-}
-
-fn greedy(x: &[f32]) -> u32 {
-    top2(x).0.0
-}
-
-fn max_abs(x: &[f32]) -> f64 {
-    x.iter().fold(0f64, |m, &v| m.max(f64::from(v.abs())))
-}
-
-/// Deterministic uniform noise in [-1, 1) (a seeded LCG; no crate needed).
-struct Lcg(u64);
-
-impl Lcg {
-    fn next(&mut self) -> f32 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        ((self.0 >> 40) as f32 / (1u64 << 23) as f32) - 1.0
     }
 }
 
@@ -404,11 +304,6 @@ fn real_qwen4exp_parity() {
         worst.1,
         worst.0 / cpu_noise_worst
     );
-}
-
-/// Bit patterns of a logit row (the device's own save/reload path must be bit-for-bit, S19-R104).
-fn bits(x: &[f32]) -> Vec<u32> {
-    x.iter().map(|v| v.to_bits()).collect()
 }
 
 /// Tests of the sparse (QSA) and slot paths on the real pack (S19-R104/R110/R112), past the dense budget.

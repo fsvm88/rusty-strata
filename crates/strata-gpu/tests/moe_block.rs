@@ -4,9 +4,12 @@
 //! output is compared norm-wise with the quantiser flips of the activations allowed for (5e-3).
 
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::check::check_route;
 use common::{Rng, gpu_or_skip, kquant_rows, rel_err, unit_vec};
+use shared::ROUTE_MARGIN;
 use strata_engine::linear::Matrix;
 use strata_engine::moe::{
     ExpertSet, MoeWeights, RoutedMoe, moe_forward_routed_with, moe_forward_with,
@@ -34,8 +37,6 @@ const TOKENS: usize = 6;
 const OUT_TOL: f64 = 5e-3;
 /// The bound the report calls out: any case above this is noted.
 const NOTE_TOL: f64 = 1e-3;
-/// Tie margin on probabilities (S19-R019) for the diagnostic of a route mismatch.
-const ROUTE_MARGIN: f64 = 1e-5;
 /// Routing weights against the engine's, norm-wise.
 const WEIGHT_TOL: f64 = 1e-4;
 

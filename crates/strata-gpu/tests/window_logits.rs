@@ -3,15 +3,15 @@
 //! refusals are typed, and a device loss inside a window replays the history and runs it on the CPU. Synthetic
 //! qwen3moe files (S19-R058); every test skips with no adapter or with `STRATA_TEST_GPU=0`.
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::fixture::{self, Cfg, Family};
 use common::gpu_or_skip;
 use common::hybrid::Cpu;
+use shared::{LAYERS, bits};
 use strata_gguf::GgufSet;
 use strata_gpu::{EngineError, EngineOptions, Gpu, GpuError, HybridEngine, Split};
-
-/// Layers of the fixture; the split tests run `K` in `0..LAYERS`.
-const LAYERS: usize = 3;
 
 fn config() -> Cfg {
     Cfg {
@@ -29,10 +29,6 @@ fn opts() -> EngineOptions {
 
 fn load<'a>(gpu: &Gpu, set: &'a GgufSet, k: usize) -> HybridEngine<'a> {
     HybridEngine::load(gpu, set, opts(), Split::Layers(k)).expect("hybrid load")
-}
-
-fn bits(x: &[f32]) -> Vec<u32> {
-    x.iter().map(|v| v.to_bits()).collect()
 }
 
 // covers S19-R114

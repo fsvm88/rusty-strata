@@ -4,38 +4,19 @@
 mod common;
 
 use common::fixture::{self, Cfg, Family};
+// Doc of the local copy of `argmax2` (now imported from common):
+// The greedy token (lowest index on ties, as `strata_engine::sampler`) and the top-two logits.
+use common::hybrid::{Cpu, argmax2};
 use common::{gpu_or_skip, rel_err};
-use strata_engine::mixtral::Mixtral;
 use strata_engine::model::SeqState;
-use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::{GgmlType, GgufSet};
 use strata_gpu::{EngineError, EngineOptions, Gpu, GpuEngine, LoadError, Spec, load_on};
 
-/// The CPU engine of a family, borrowing the file's bytes.
-enum Cpu<'a> {
-    Q3(Qwen3Moe<'a>),
-    Q2(Qwen2Moe<'a>),
-    Mx(Mixtral<'a>),
-}
-
+// Doc of the local enum `Cpu` (now `common::hybrid::Cpu`, which carries the same load, new_state and forward):
+// The CPU engine of a family, borrowing the file's bytes.
+// This file adds the probe below to it.
 impl<'a> Cpu<'a> {
-    fn load(set: &'a GgufSet, f: Family) -> Self {
-        match f {
-            Family::Qwen3Moe => Self::Q3(Qwen3Moe::load(set).expect("cpu qwen3moe")),
-            Family::Qwen2Moe => Self::Q2(Qwen2Moe::load(set).expect("cpu qwen2moe")),
-            Family::Mixtral => Self::Mx(Mixtral::load(set).expect("cpu mixtral")),
-        }
-    }
-
-    fn new_state(&self) -> SeqState {
-        match self {
-            Self::Q3(m) => m.new_state(),
-            Self::Q2(m) => m.new_state(),
-            Self::Mx(m) => m.new_state(),
-        }
-    }
-
     /// The logits, and for qwen2moe the router probabilities of each layer (`ffn_moe_probs-N`, the CPU's own tracer).
     /// qwen3moe has no probe in this engine: an empty list says so.
     fn forward_probe(&self, st: &mut SeqState, token: u32) -> (Vec<f32>, Vec<Vec<f32>>) {
@@ -56,30 +37,6 @@ impl<'a> Cpu<'a> {
             _ => (self.forward(st, token), Vec::new()),
         }
     }
-
-    fn forward(&self, st: &mut SeqState, token: u32) -> Vec<f32> {
-        let r = match self {
-            Self::Q3(m) => m.forward(st, token),
-            Self::Q2(m) => m.forward(st, token),
-            Self::Mx(m) => m.forward(st, token),
-        };
-        r.expect("cpu forward")
-    }
-}
-
-/// The greedy token (lowest index on ties, as `strata_engine::sampler`) and the top-two logits.
-fn argmax2(x: &[f32]) -> (u32, f32, f32) {
-    let (mut best, mut bv, mut second) = (0usize, f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for (i, &v) in x.iter().enumerate() {
-        if v > bv {
-            second = bv;
-            bv = v;
-            best = i;
-        } else if v > second {
-            second = v;
-        }
-    }
-    (best as u32, bv, second)
 }
 
 #[derive(Debug, Default)]

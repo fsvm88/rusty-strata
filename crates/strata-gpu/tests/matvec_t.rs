@@ -5,8 +5,11 @@
 //! activation (gate and up) and a per-slot one (down).
 
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::{Rng, gpu_or_skip, kquant_rows, unit_vec};
+use shared::f32_rows;
 use strata_gpu::{ActKind, ExpertDims, KQ_MAX_T, Ops, WeightKind};
 
 /// Every kind with a tiled kernel: all `WeightKind::ALL` (Q8_0 included) and F32.
@@ -14,14 +17,6 @@ fn kinds() -> Vec<WeightKind> {
     let mut v = WeightKind::ALL.to_vec();
     v.push(WeightKind::F32);
     v
-}
-
-/// F32 weight rows (the random byte generator would make NaNs).
-fn f32_rows(rng: &mut Rng, rows: usize, cols: usize) -> Vec<u8> {
-    unit_vec(rng, rows * cols)
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect()
 }
 
 fn weights(rng: &mut Rng, kind: WeightKind, rows: usize, cols: usize) -> Vec<u8> {

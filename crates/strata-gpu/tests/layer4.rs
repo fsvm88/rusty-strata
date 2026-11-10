@@ -8,18 +8,19 @@
 //! `ple_block.rs` (S19-R097).
 
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
+// Doc of the local copy of `MAX_CTX` (now imported from common):
+// Cells of the KV cache the layers are loaded with (the layer test's own, as the device's `MAX_CTX`).
+use common::layer4_run::MAX_CTX;
 use common::layer4_run::{BOUND, chained, per_token};
 use common::qwen4::{Cfg4, Kinds4, set_of};
 use common::{engine_fx, gpu_or_skip};
+use shared::{EIGHT_TOKENS, device_bytes};
 use strata_engine::model4::Qwen4Exp;
 use strata_gguf::{GgmlType, GgufSet};
 use strata_gpu::{Layer4Error, Ops, load_layer4};
-
-/// Cells of the KV cache the layers are loaded with (the layer test's own, as the device's `MAX_CTX`).
-const MAX_CTX: usize = 16;
-/// The eight tokens of every run.
-const TOKENS: [u32; 8] = [3, 17, 42, 5, 88, 0, 61, 9];
 
 fn kind_name(c: &Cfg4, il: usize) -> &'static str {
     if (il + 1).is_multiple_of(c.interval) {
@@ -54,8 +55,8 @@ fn layer4_matches_engine_per_token_and_chained() {
         let set = set_of(c);
         let model = Qwen4Exp::load(&set).expect("engine load");
         for il in 0..c.n_layer {
-            let pt = per_token(&gpu, &ops, &set, &model, il, &TOKENS);
-            let ch = chained(&gpu, &ops, &set, &model, il, &TOKENS);
+            let pt = per_token(&gpu, &ops, &set, &model, il, &EIGHT_TOKENS);
+            let ch = chained(&gpu, &ops, &set, &model, il, &EIGHT_TOKENS);
             let kind = kind_name(c, il);
             eprintln!(
                 "layer4 {tag} layer {il} ({kind}): per token stream {:.2e}, contribution {:.2e} (contribution is {:.2e} of the stream); chained 8 tokens stream {:.2e}, contribution {:.2e}; CPU chain noise floor {:.2e}",
@@ -110,7 +111,7 @@ fn layer4_runs_the_ple_block_of_layers_1_and_up_and_not_layer_0() {
         );
     }
     for il in [0, 1] {
-        let pt = per_token(&gpu, &ops, &set0, &model0, il, &TOKENS);
+        let pt = per_token(&gpu, &ops, &set0, &model0, il, &EIGHT_TOKENS);
         eprintln!(
             "layer4 PLE on layer 0, device layer {il}: per token stream {:.2e}",
             pt.stream
@@ -205,23 +206,6 @@ fn layer4_refuses_f32_hyper_connections_and_contexts_beyond_the_dense_range() {
             other.map(|_| ())
         ),
     }
-}
-
-/// The GGUF payload bytes of `names` as the device holds them: the stored bytes, and 4 bytes per value for the 16-bit
-/// tensors that the device holds as f32.
-fn device_bytes(set: &GgufSet, names: &[String]) -> u64 {
-    names
-        .iter()
-        .map(|n| {
-            let info = set
-                .tensor_info(n)
-                .unwrap_or_else(|| panic!("no tensor {n}"));
-            match info.ty {
-                GgmlType::Bf16 | GgmlType::F16 => 4 * info.n_elements(),
-                _ => set.tensor_data(n).expect("data").len() as u64,
-            }
-        })
-        .sum()
 }
 
 // covers S19-R093, S19-R097

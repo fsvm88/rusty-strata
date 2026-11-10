@@ -4,8 +4,11 @@
 //! S19-R010 check 2. The CPU reference is `common/moe_ref.rs`, built from `strata_engine` functions.
 
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::check::{check_route, quant_flips, weights_at};
+use shared::{END_TO_END_TOL, ROUTE_MARGIN, ROUTE_MARGIN_Q, STAGE_TOL, STRICT_TOL};
 
 use common::layer_ref::head_norm;
 use common::moe_ref::{MoeCpu, Owned, RouterMode};
@@ -17,17 +20,6 @@ use strata_gpu::{
     ActKind, AttnKinds, Gpu, LayerShape, MoeKinds, MoeLayer, MoeLayerWeights, MoeShape, Ops,
     RouterType, WeightKind,
 };
-
-/// Chained per-stage tolerance (norm-wise), as S19-R010 check 1.
-const STAGE_TOL: f64 = 1e-3;
-/// End-to-end bound on a token where a quantised activation differs from the CPU chain (S19-R010 check 2).
-const END_TO_END_TOL: f64 = 2e-2;
-/// End-to-end and KV bound on a token with no quant difference (S19-R010).
-const STRICT_TOL: f64 = 1e-3;
-/// Tie margin on probabilities (S19-R019): about ten times the device error measured on the test shapes.
-const ROUTE_MARGIN: f64 = 1e-5;
-/// Tie margin on a token whose FFN input was quantised differently from the CPU (S19-R019).
-const ROUTE_MARGIN_Q: f64 = 1e-3;
 
 /// Attention stages of one token on the device's own inputs (S19-R010 check 1), as in `dense_layer.rs`.
 fn check_attention(

@@ -12,28 +12,22 @@
 //! track. Each runs with and without sections.
 
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::{Rng, gpu_or_skip, q8_0_rows, rel_err, unit_vec};
+use shared::{BOUND, EPS, TOKENS, q8_matrix};
 use strata_engine::attention::{AttnShape, KvCache, KvFormat, attend};
 use strata_engine::linear::Matrix;
 use strata_engine::ops::rms_norm_weighted;
 use strata_engine::rope::{Sections, rope_text_with};
 use strata_gguf::GgmlType;
-use strata_gpu::{
-    GatedAttention, GattnShape, GattnWeights, Gpu, Graph, MixerMatrix, Ops, WeightKind,
-};
+use strata_gpu::{GatedAttention, GattnShape, GattnWeights, Gpu, Graph, Ops};
 
-/// Norm-wise relative bound of every output token. A single Q8_0 rounding flip of an activation (the attention output
-/// before the o projection, or the input) moves an output by about 2e-4 at these sizes, so the bound allows that with
-/// margin; the typical token is about 1e-7.
-const BOUND: f64 = 1e-3;
 /// Tokens above this error are counted; a run may have at most one (one flip per run).
 const TYPICAL: f64 = 1e-5;
 /// Norm-wise relative bound of the KV cache. It is written before the attention, so no flip of the output shows there.
 const KV_BOUND: f64 = 1e-5;
-/// Consecutive positions per run.
-const TOKENS: usize = 12;
-const EPS: f32 = 1e-6;
 const ROPE_BASE: f32 = 1e7;
 
 /// One shape: model width, query and kv heads, head dimension, rotated dimensions, imrope sections.
@@ -66,14 +60,6 @@ const SMALL: Case = Case {
     n_rot: 16,
     sections: [2, 2, 2, 2],
 };
-
-/// A Q8_0 matrix as the device takes it.
-fn q8_matrix(bytes: &[u8]) -> MixerMatrix<'_> {
-    MixerMatrix {
-        bytes,
-        kind: WeightKind::Q8_0,
-    }
-}
 
 /// The attention tensors of one case, as the raw bytes the device and the engine both read.
 struct Tensors {

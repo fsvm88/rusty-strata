@@ -5,67 +5,18 @@
 mod common;
 
 use common::fixture::{self, Cfg, Family};
-use common::{Rng, gpu_or_skip, rel_err};
-use strata_engine::mixtral::Mixtral;
-use strata_engine::model::SeqState;
-use strata_engine::qwen2moe::Qwen2Moe;
-use strata_engine::qwen3moe::Qwen3Moe;
+// Doc of the local copy of `argmax2` (now imported from common):
+// The greedy token (lowest index on ties, as `strata_engine::sampler`) and the top-two logits.
+// Doc of the local copy of `prompt` (now imported from common):
+// Prompt `p`: `PROMPT_LEN` tokens from a seeded generator, the first one also depends on `p` (the starting token).
+// Doc of the local copy of `PROMPT_LEN` (now imported from common):
+// Tokens of each prompt that are fed from the prompt (the rest are the CPU's greedy tokens).
+// Doc of the local copy of `Cpu` (now imported from common):
+// The CPU engine of a family, borrowing the file's bytes (the forward pass only).
+use common::hybrid::{Cpu, PROMPT_LEN, PROMPTS, STEPS, argmax2, prompt};
+use common::{gpu_or_skip, rel_err};
 use strata_gguf::{GgmlType, GgufSet};
 use strata_gpu::{EngineOptions, GpuEngine};
-
-const PROMPTS: usize = 6;
-const STEPS: usize = 16;
-/// Tokens of each prompt that are fed from the prompt (the rest are the CPU's greedy tokens).
-const PROMPT_LEN: usize = 4;
-
-/// The CPU engine of a family, borrowing the file's bytes (the forward pass only).
-enum Cpu<'a> {
-    Q3(Qwen3Moe<'a>),
-    Q2(Qwen2Moe<'a>),
-    Mx(Mixtral<'a>),
-}
-
-impl<'a> Cpu<'a> {
-    fn load(set: &'a GgufSet, f: Family) -> Self {
-        match f {
-            Family::Qwen3Moe => Self::Q3(Qwen3Moe::load(set).expect("cpu qwen3moe")),
-            Family::Qwen2Moe => Self::Q2(Qwen2Moe::load(set).expect("cpu qwen2moe")),
-            Family::Mixtral => Self::Mx(Mixtral::load(set).expect("cpu mixtral")),
-        }
-    }
-
-    fn new_state(&self) -> SeqState {
-        match self {
-            Self::Q3(m) => m.new_state(),
-            Self::Q2(m) => m.new_state(),
-            Self::Mx(m) => m.new_state(),
-        }
-    }
-
-    fn forward(&self, st: &mut SeqState, token: u32) -> Vec<f32> {
-        let r = match self {
-            Self::Q3(m) => m.forward(st, token),
-            Self::Q2(m) => m.forward(st, token),
-            Self::Mx(m) => m.forward(st, token),
-        };
-        r.expect("cpu forward")
-    }
-}
-
-/// The greedy token (lowest index on ties, as `strata_engine::sampler`) and the top-two logits.
-fn argmax2(x: &[f32]) -> (u32, f32, f32) {
-    let (mut best, mut bv, mut second) = (0usize, f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for (i, &v) in x.iter().enumerate() {
-        if v > bv {
-            second = bv;
-            bv = v;
-            best = i;
-        } else if v > second {
-            second = v;
-        }
-    }
-    (best as u32, bv, second)
-}
 
 /// The S19-R056 bounds of one configuration: the cap on every token, the soft bound, and the soft tokens allowed over the whole corpus.
 #[derive(Clone, Copy)]
@@ -73,17 +24,6 @@ struct Bounds {
     cap: f64,
     soft: f64,
     max_soft: usize,
-}
-
-/// Prompt `p`: `PROMPT_LEN` tokens from a seeded generator, the first one also depends on `p` (the starting token).
-fn prompt(seed: u64, p: usize, vocab: usize) -> Vec<u32> {
-    let mut rng = Rng::new(seed ^ (p as u64 + 1).wrapping_mul(0x1000_0000_01B3));
-    let start = (p * 13 + 5) % vocab;
-    let mut out = vec![start as u32];
-    while out.len() < PROMPT_LEN {
-        out.push((rng.next_u64() % vocab as u64) as u32);
-    }
-    out
 }
 
 /// Runs the corpus on one engine: `PROMPTS` prompts of `STEPS` steps, `reset()` between prompts, the CPU's greedy token

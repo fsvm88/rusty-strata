@@ -8,7 +8,10 @@
 //! count is `RAYON_NUM_THREADS` (rayon's global pool).
 
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
+use shared::median;
 use std::time::Instant;
 
 use common::{Rng, gpu_or_skip, kquant_rows, process_vram_bytes, unit_vec};
@@ -21,11 +24,6 @@ use strata_gpu::{DeviceMatrix, MatvecKernels, Weights, batch_wall_ns, f32_bytes,
 const PEAK_GBS: f64 = 644.6;
 /// Total bytes of distinct weights each case rotates over (see the module doc).
 const WORKING_SET: u64 = 256 << 20;
-
-fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
-    v[v.len() / 2]
-}
 
 /// Random weights for one matrix: valid scales (f16 0.01) and random quantised payload.
 fn random_weights(rng: &mut Rng, ty: Weights, rows: usize, cols: usize) -> Vec<u8> {

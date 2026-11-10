@@ -3,23 +3,15 @@
 //! no numeric effect, so only the shape of the split is checked. Synthetic fixtures; skips without an adapter.
 
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::gpu_or_skip;
 use common::qwen4::{Cfg4, Kinds4, set_of as set_of4};
 use common::qwen35::{Cfg35, set_of as set_of35};
+use shared::{START, TOKENS, opts};
 use strata_gguf::GgmlType;
-use strata_gpu::{EngineOptions, Hybrid4Engine, Hybrid35Engine, Split};
-
-/// The first token of every stream and the number of tokens the engines are sized for.
-const START: u32 = 3;
-const TOKENS: usize = 12;
-
-fn opts(kv: usize) -> EngineOptions {
-    EngineOptions {
-        budget: u64::MAX,
-        kv_capacity: kv,
-    }
-}
+use strata_gpu::{Hybrid4Engine, Hybrid35Engine, Split};
 
 // covers S23-R010
 #[test]

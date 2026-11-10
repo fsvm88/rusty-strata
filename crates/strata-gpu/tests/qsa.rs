@@ -3,8 +3,11 @@
 //! allowed only when the blocks involved score within [`QSA_MARGIN`], counted and printed), and the sparse attention
 //! kernel against the engine's `attend` with the same selection. Every test skips with no adapter or `STRATA_TEST_GPU=0`.
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::{Rng, gpu_or_skip, rel_err, unit_vec};
+use shared::f32_rows;
 use strata_engine::attention::{AttnShape, KvCache, KvFormat, attend_ungated};
 use strata_engine::linear::Matrix;
 use strata_engine::qsa::{IndexCache, IndexHp, IndexWeights, RopeCfg};
@@ -18,14 +21,6 @@ use strata_gpu::{
 /// Two blocks whose scores are closer than this may swap in a selection without calling the device wrong (the block
 /// scores are float sums; the CPU's `dot_f32` and the device's differ by float rounding; S19-R019's style).
 const QSA_MARGIN: f32 = 1e-3;
-
-/// F32 weight rows (little-endian), as `GgmlType::F32` holds them.
-fn f32_rows(rng: &mut Rng, rows: usize, cols: usize) -> Vec<u8> {
-    unit_vec(rng, rows * cols)
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect()
-}
 
 fn gains(rng: &mut Rng, n: usize) -> Vec<f32> {
     unit_vec(rng, n)

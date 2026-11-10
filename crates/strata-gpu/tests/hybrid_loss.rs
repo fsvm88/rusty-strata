@@ -3,16 +3,15 @@
 //! continues with `K = 0`, and records the loss. The device loss is forced with `Gpu::destroy` (S19-R038). Synthetic
 //! files (S19-R058); every test skips with no adapter or with `STRATA_TEST_GPU=0`.
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::fixture::{self, Cfg, Family};
 use common::hybrid::{Bounds, Cpu, STEPS, argmax2, corpus_configs, prompt};
 use common::{gpu_or_skip, rel_err};
+use shared::bits;
 use strata_gguf::{GgmlType, GgufSet};
 use strata_gpu::{EngineError, EngineOptions, HybridEngine, Split};
-
-fn bits(x: &[f32]) -> Vec<u32> {
-    x.iter().map(|v| v.to_bits()).collect()
-}
 
 /// A teacher-forced stream of one prompt on a hybrid engine, with `Gpu::destroy` before step `loss_at`. Before the loss
 /// the logits are within the corpus cap `b.cap` of the CPU engine; from the loss step on (the loss step included) they

@@ -3,12 +3,14 @@
 //! default (it takes about 1 GiB of VRAM for a moment): `cargo test -p strata-gpu --test vram -- --ignored --nocapture`.
 
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
+use shared::MIB;
 use std::time::Duration;
 
 use common::{gpu_or_skip, process_vram_bytes};
 
-const MIB: u64 = 1 << 20;
 const N: usize = 8;
 const SIZE: u64 = 64 * MIB;
 

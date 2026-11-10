@@ -15,12 +15,20 @@
 //! with a sigmoid gate, F32, F16 or BF16 router). The bounds of the corpus are not touched. Run with:
 //! `cargo test -p strata-gpu --test gpu_corpus_diag -- --ignored --nocapture`.
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::check::weights_at;
 use common::engine_fx::{Qwen2Opts, tiny_qwen2moe_opts};
 use common::fixture::{self, Cfg, Family};
+// Doc of the local copy of `argmax2` (now imported from common):
+// Greedy token (lowest index on ties) and the top-two logits, as `gpu_corpus.rs`.
+// Doc of the local copy of `prompt` (now imported from common):
+// The same prompt generator as `gpu_corpus.rs`.
+use common::hybrid::{PROMPTS, STEPS, argmax2, prompt};
 use common::layer_ref::head_norm;
-use common::{Rng, gpu_or_skip, rel_err};
+use common::{gpu_or_skip, rel_err};
+use shared::{SOFT, STAGE_TOL};
 use std::collections::BTreeSet;
 use strata_engine::attention::{AttnShape, KvCache, KvFormat, attend_ungated};
 use strata_engine::linear::Matrix;
@@ -37,17 +45,10 @@ use strata_gpu::{
     StackLayerTrace, StackTrace, WeightKind, load_on, load_on_traced,
 };
 
-const PROMPTS: usize = 6;
-const STEPS: usize = 16;
-const PROMPT_LEN: usize = 4;
 /// The prompt under diagnosis for the qwen3moe corpus (S19-R059: prompt 5, steps 10 to 15 above the soft bound).
 const TARGET: usize = 5;
 /// Stage errors above this are reported as a jump (reporting only, not a bound: float-order noise is about 1e-7).
 const JUMP: f64 = 1e-4;
-/// The chained check bound (S19-R010 check 1), asserted.
-const STAGE_TOL: f64 = 1e-3;
-/// The soft bound of the corpus (S19-R059), reporting only here.
-const SOFT: f64 = 2e-2;
 /// The prompt printed in full for the qwen2moe IQ2_S corpus: prompt 1 holds its soft step (S19-R059, 2.23e-2 at step 14).
 const TARGET_QWEN2_CORPUS: usize = 1;
 /// The six quantised inputs of a MoE layer, in the order of `StackLayerTrace::quants`.
@@ -72,32 +73,6 @@ fn cfg_qwen2_iq2s_corpus() -> Cfg {
         norm: GgmlType::Bf16,
         ..Cfg::base(Family::Qwen2Moe, 0x4C_0202)
     }
-}
-
-/// The same prompt generator as `gpu_corpus.rs`.
-fn prompt(seed: u64, p: usize, vocab: usize) -> Vec<u32> {
-    let mut rng = Rng::new(seed ^ (p as u64 + 1).wrapping_mul(0x1000_0000_01B3));
-    let start = (p * 13 + 5) % vocab;
-    let mut out = vec![start as u32];
-    while out.len() < PROMPT_LEN {
-        out.push((rng.next_u64() % vocab as u64) as u32);
-    }
-    out
-}
-
-/// Greedy token (lowest index on ties) and the top-two logits, as `gpu_corpus.rs`.
-fn argmax2(x: &[f32]) -> (u32, f32, f32) {
-    let (mut best, mut bv, mut second) = (0usize, f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for (i, &v) in x.iter().enumerate() {
-        if v > bv {
-            second = bv;
-            bv = v;
-            best = i;
-        } else if v > second {
-            second = v;
-        }
-    }
-    (best as u32, bv, second)
 }
 
 /// The CPU engine of one family (the diagnostic covers qwen3moe and qwen2moe).

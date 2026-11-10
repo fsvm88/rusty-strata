@@ -3,36 +3,18 @@
 //! and a device loss after a rollback replays only the shortened history. Synthetic qwen3moe files (S19-R058); every
 //! test skips with no adapter or with `STRATA_TEST_GPU=0`.
 mod common;
+#[path = "common/shared.rs"]
+mod shared;
 
-use common::fixture::{self, Cfg, Family};
+use common::fixture::{self, Family};
 use common::gpu_or_skip;
 use common::hybrid::Cpu;
+use shared::{A_LEN, KV_CELL, LAYERS, bits, config, load};
 use strata_gguf::GgufSet;
-use strata_gpu::{EngineError, EngineOptions, Gpu, HybridEngine, Split};
+use strata_gpu::EngineError;
 
-/// Layers of the fixture; the split tests run `K` in `0..=LAYERS`.
-const LAYERS: usize = 3;
-/// The tokens of A, fed first.
-const A_LEN: usize = 12;
 /// The rollback point: the shared prefix a second request would reuse.
 const PREFIX: usize = 7;
-/// Values of one side of one KV cell (2 kv heads of 64, `Cfg::base`).
-const KV_CELL: usize = 2 * 64;
-
-fn config() -> Cfg {
-    Cfg {
-        n_layer: LAYERS,
-        ..Cfg::base(Family::Qwen3Moe, 0x5D_0101)
-    }
-}
-
-fn opts(cap: usize) -> EngineOptions {
-    EngineOptions {
-        budget: u64::MAX,
-        kv_capacity: cap,
-    }
-}
-
 /// The fixture's file, the 12 tokens of A (ids 1..=12, vocabulary 96) and a different 3-token suffix (80..=82; A's
 /// cell 7 holds 8, so a skipped rollback would read that stale cell instead).
 fn setup() -> (GgufSet, Vec<u32>, Vec<u32>) {
@@ -40,14 +22,6 @@ fn setup() -> (GgufSet, Vec<u32>, Vec<u32>) {
     let a: Vec<u32> = (1..=A_LEN as u32).collect();
     let suffix: Vec<u32> = (80..83).collect();
     (set, a, suffix)
-}
-
-fn load<'a>(gpu: &Gpu, set: &'a GgufSet, k: usize) -> HybridEngine<'a> {
-    HybridEngine::load(gpu, set, opts(16), Split::Layers(k)).expect("hybrid load")
-}
-
-fn bits(x: &[f32]) -> Vec<u32> {
-    x.iter().map(|v| v.to_bits()).collect()
 }
 
 // covers S19-R101
