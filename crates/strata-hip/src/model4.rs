@@ -18,6 +18,7 @@ use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 use crate::expert_place;
 use crate::model35::Moe35;
 use crate::qwen3moe::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
+use crate::shared_impl::{expert_slots_fn, take_expert_stats_fn, take_route_counts_fn};
 use crate::{
     Buffer, ExpertCount, ExpertStats, Hip, HipError, RouteCounts, f32_buffer, f32_buffer_of,
 };
@@ -1003,35 +1004,16 @@ impl<'a> HipQwen4<'a> {
         std::mem::take(&mut self.phase_ns).map(|ns| ns as f64 / 1e9)
     }
 
+    take_expert_stats_fn! {
     /// The routed-expert counts since the last call, then zero (S23-R018); `None` without an expert budget.
-    pub fn take_expert_stats(&mut self) -> Option<ExpertStats> {
-        match &self.placed {
-            // a failed counter readback reports nothing for the request (ADR 0021 D9)
-            Some(a) => a.take_stats(&self.hip, self.routes.as_ref()).ok().flatten(),
-            None => self.experts.take(),
-        }
     }
 
-    /// The routed-expert counts of every layer, layer-major, since the last call (S08-R013); `None` unless counting is on
-    /// (`HipEngine` enables it with the tier). Reads and zeroes the device counters (one download).
-    pub fn take_route_counts(&self) -> Result<Option<Vec<u64>>, HipError> {
-        match &self.placed {
-            Some(a) => a.take_counts(&self.hip, self.routes.as_ref()),
-            None => self.routes.as_ref().map(|r| r.take(&self.hip)).transpose(),
-        }
-    }
+    take_route_counts_fn!();
 
+    expert_slots_fn! {
     /// The expert slots of the profile: device layers whose experts are all in video memory, times the experts per
     /// layer. Zero unless counting is on.
     #[must_use]
-    pub fn expert_slots(&self) -> u64 {
-        match &self.placed {
-            Some(a) => self.routes.as_ref().map_or(0, |_| a.slots()),
-            None => self
-                .routes
-                .as_ref()
-                .map_or(0, |r| self.experts.resident_layers() * r.n_expert() as u64),
-        }
     }
     /// The model's layer count.
     #[must_use]

@@ -12,6 +12,7 @@ use strata_engine::model::SeqState;
 use strata_gguf::GgufSet;
 
 use crate::qwen3moe::{Mat, f32_vec, model_error};
+use crate::shared_impl::{install_slot_state_fn, kv_usage_fn, prefill_dense_fn};
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// One device layer.
@@ -493,27 +494,13 @@ impl<'a> HipGptOss<'a> {
         self.step(token, true)
     }
 
+    prefill_dense_fn! {
     /// Consumes `tokens` without computing logits, in chunks of up to [`CHUNK`] tokens: every dense product of a chunk is one launch
     /// (`matvec_rows`, the routed experts read through per-row expert ids), the stateful attention core, the routing and the activation
     /// run token by token on the host as in [`Self::forward`]. Bit-identical to feeding the tokens one at a time.
     ///
     /// # Errors
     /// As [`Self::forward`].
-    pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
-        for chunk in tokens.chunks(CHUNK) {
-            if self.pos + chunk.len() > self.context {
-                return Err(HipError::Invalid(format!(
-                    "context {} is full",
-                    self.context
-                )));
-            }
-            if chunk.len() == 1 {
-                self.step(chunk[0], false)?;
-            } else {
-                self.prefill_chunk(chunk)?;
-            }
-        }
-        Ok(())
     }
 
     #[allow(clippy::needless_range_loop)] // the slot and token indices address several parallel buffers
@@ -715,29 +702,10 @@ impl<'a> HipGptOss<'a> {
         Ok(self.state.clone())
     }
 
-    /// Installs a state from [`Self::slot_state`] or a decoded slot.
-    ///
-    /// # Errors
-    /// [`HipError::Invalid`] for a state longer than the context.
-    pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
-        let pos = state.pos as usize;
-        if pos > self.context {
-            return Err(HipError::Invalid(format!(
-                "a state of {pos} positions does not fit the context {}",
-                self.context
-            )));
-        }
-        self.state = state;
-        self.pos = pos;
-        Ok(())
-    }
+    install_slot_state_fn!();
 
+    kv_usage_fn! {
     /// The KV bytes held now: all on the host.
     #[must_use]
-    pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
-        strata_engine::attention::KvUsage {
-            device: None,
-            host: Some(self.state.bytes() as u64),
-        }
     }
 }

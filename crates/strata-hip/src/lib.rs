@@ -26,6 +26,7 @@ pub mod model4;
 pub mod moe;
 pub mod offload;
 pub mod qwen3moe;
+mod shared_impl;
 
 use std::ffi::CStr;
 use std::fmt;

@@ -13,4 +13,4 @@ Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/R
 
 ## Refactor second pass (evening)
 - Progress and every commit: `ai-docs/research/refactor-survey.md` section 8. HEAD after `792720b` + the docs commit; `scripts/ci.sh` exit 0.
-- Next: HIP source dedup (macro for identical method blocks, dead FFI functions), brief already written; a Haiku agent hit the spend limit before editing anything. Then the open list in section 8.
+- HIP source dedup done (`shared_impl.rs`). Remaining: only the open list in section 8 (each item needs a user decision or a stronger gate).

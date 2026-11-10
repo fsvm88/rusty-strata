@@ -18,6 +18,7 @@ use strata_engine::offload::{MatvecOffload, Registration, register};
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::qwen3moe::{Mat, exact_kind, model_error};
+use crate::shared_impl::{install_slot_state_fn, kv_usage_fn};
 use crate::{Buffer, Hip, HipError, f32_buffer};
 
 /// A tensor that may be registered: its name, columns, rows per copy, copies, kind and bytes.
@@ -417,30 +418,11 @@ impl<'a> HipDeepseek4x<'a> {
         .map_err(|e| HipError::Invalid(e.to_string()))
     }
 
-    /// Installs a state from [`Self::slot_state`] or a decoded slot.
-    ///
-    /// # Errors
-    /// [`HipError::Invalid`] for a state longer than the context.
-    pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
-        let pos = state.pos as usize;
-        if pos > self.context {
-            return Err(HipError::Invalid(format!(
-                "a state of {pos} positions does not fit the context {}",
-                self.context
-            )));
-        }
-        self.state = state;
-        self.pos = pos;
-        Ok(())
-    }
+    install_slot_state_fn!();
 
+    kv_usage_fn! {
     /// The KV bytes held now: all on the host.
     #[must_use]
-    pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
-        strata_engine::attention::KvUsage {
-            device: None,
-            host: Some(self.state.bytes() as u64),
-        }
     }
 
     /// The rope scaling and hyperparameters are the CPU engine's; true when this is `deepseek41`.

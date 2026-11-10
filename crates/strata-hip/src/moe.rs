@@ -17,6 +17,10 @@ use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 use crate::dense_seq::Kv;
 use crate::expert_place;
 use crate::qwen3moe::{CHUNK_ROWS, ChunkDims, ChunkWork, Mat, f32_vec, model_error, silu_mul_rows};
+use crate::shared_impl::{
+    expert_slots_fn, forward_fn, prefill_moe_fn, session_state_methods, take_expert_stats_fn,
+    take_route_counts_fn,
+};
 use crate::{
     Buffer, ExpertCount, ExpertStats, Hip, HipError, RouteCounts, f32_buffer, f32_buffer_of,
 };
@@ -649,35 +653,16 @@ impl<'a> HipMoe<'a> {
         std::mem::take(&mut self.phase_ns).map(|ns| ns as f64 / 1e9)
     }
 
+    take_expert_stats_fn! {
     /// The routed-expert counts since the last call, then zero (S23-R018); `None` without an expert budget.
-    pub fn take_expert_stats(&mut self) -> Option<ExpertStats> {
-        match &self.placed {
-            // a failed counter readback reports nothing for the request (ADR 0021 D9)
-            Some(a) => a.take_stats(&self.hip, self.routes.as_ref()).ok().flatten(),
-            None => self.experts.take(),
-        }
     }
 
-    /// The routed-expert counts of every layer, layer-major, since the last call (S08-R013); `None` unless counting is on
-    /// (`HipEngine` enables it with the tier). Reads and zeroes the device counters (one download).
-    pub fn take_route_counts(&self) -> Result<Option<Vec<u64>>, HipError> {
-        match &self.placed {
-            Some(a) => a.take_counts(&self.hip, self.routes.as_ref()),
-            None => self.routes.as_ref().map(|r| r.take(&self.hip)).transpose(),
-        }
-    }
+    take_route_counts_fn!();
 
+    expert_slots_fn! {
     /// The expert slots of the profile: device layers whose experts are all in video memory, times the experts per
     /// layer. Zero unless counting is on.
     #[must_use]
-    pub fn expert_slots(&self) -> u64 {
-        match &self.placed {
-            Some(a) => self.routes.as_ref().map_or(0, |_| a.slots()),
-            None => self
-                .routes
-                .as_ref()
-                .map_or(0, |r| self.experts.resident_layers() * r.n_expert() as u64),
-        }
     }
 
     /// One expert swap pass between requests (ADR 0021 stage 3); see `HipQwen3Moe::expert_swap_pass`.
@@ -789,48 +774,14 @@ impl<'a> HipMoe<'a> {
         self.cpu_state = self.cpu.new_state_with(self.hip.kv_format());
     }
 
+    forward_fn! {
     /// Runs one token and returns its logits.
     ///
     /// # Errors
     /// [`HipError::Invalid`] for a token outside the vocabulary or a full context; [`HipError::Hip`] on a device fault.
-    pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, HipError> {
-        if self.chunk.is_some() {
-            return self.step_rows(&[token], true);
-        }
-        self.step(token, true)
     }
 
-    /// Reads `tokens` into the sequence without computing logits (prompt prefill: the head, and on a split model the
-    /// CPU tail's head matvec, are skipped; the state ends exactly as after [`Self::forward`] on each token).
-    ///
-    /// The chunk is checked before anything is written.
-    ///
-    /// # Errors
-    /// [`HipError::Invalid`] for a token outside the vocabulary or a chunk that does not fit the context; a device fault.
-    pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
-        if self.pos + tokens.len() > self.context {
-            return Err(HipError::Invalid(format!(
-                "context {} is full",
-                self.context
-            )));
-        }
-        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.shape_vocab()) {
-            return Err(HipError::Invalid(format!(
-                "token {t} outside the vocabulary {}",
-                self.shape_vocab()
-            )));
-        }
-        if let Some(cap) = self.chunk.as_ref().map(|c| c.cap) {
-            for piece in tokens.chunks(cap) {
-                self.step_rows(piece, false)?;
-            }
-            return Ok(());
-        }
-        for &t in tokens {
-            self.step(t, false)?;
-        }
-        Ok(())
-    }
+    prefill_moe_fn!();
 
     fn shape_vocab(&self) -> usize {
         self.shape.vocab
@@ -1033,100 +984,7 @@ impl<'a> HipMoe<'a> {
 }
 
 impl HipMoe<'_> {
-    fn kv_refs(&self) -> Vec<crate::dense_seq::KvRef<'_>> {
-        self.kv
-            .iter()
-            .map(|c| crate::dense_seq::KvRef {
-                k: &c.k,
-                v: &c.v,
-                host: c.host.as_ref().map(|(a, b)| (a, b)),
-                ring: c.ring,
-            })
-            .collect()
-    }
-
-    /// Rolls the sequence back to its first `n` positions (rejected drafts, prefix reuse; S19-R101 on HIP). The device
-    /// cells past `n` stay dead (attention reads `pos + 1` cells) and the CPU tail's caches are truncated.
-    ///
-    /// # Errors
-    /// [`HipError::Invalid`] when `n` is past the current position.
-    pub fn truncate_to(&mut self, n: usize) -> Result<(), HipError> {
-        if n > self.pos {
-            return Err(HipError::Invalid(format!(
-                "cannot roll back to {n}: the position is {}",
-                self.pos
-            )));
-        }
-        crate::dense_seq::truncate_cpu(&mut self.cpu_state, n, self.shape.kvdim);
-        crate::dense_seq::refill_rings(
-            &self.hip,
-            &self.kv_refs(),
-            self.split,
-            self.shape.kvdim,
-            n,
-        )?;
-        self.pos = n;
-        Ok(())
-    }
-
-    /// The sequence as one host state over all layers (device KV read back, the tail taken as it is), for a slot file
-    /// or a saved session (S19-R103 on HIP).
-    ///
-    /// # Errors
-    /// A device readback error.
-    pub fn slot_state(&self) -> Result<SeqState, HipError> {
-        crate::dense_seq::read_state(
-            &self.hip,
-            &self.kv_refs(),
-            self.split,
-            self.shape.kvdim,
-            self.shape.hd,
-            self.pos,
-            &self.cpu_state,
-        )
-    }
-
-    /// Installs a state from [`Self::slot_state`] or a decoded slot: uploads the device layers and replaces the tail's.
-    ///
-    /// # Errors
-    /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
-    pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
-        let pos = state.pos as usize;
-        let mut tail = self.cpu.new_state_with(self.hip.kv_format());
-        crate::dense_seq::install_state(
-            &self.hip,
-            &self.kv_refs(),
-            self.split,
-            self.shape.kvdim,
-            self.shape.hd,
-            self.context,
-            state,
-            &mut tail,
-        )?;
-        self.cpu_state = tail;
-        self.pos = pos;
-        Ok(())
-    }
-
-    /// The KV heads and head dimension, for binding a decoded slot to this model.
-    #[must_use]
-    pub fn kv_shape(&self) -> (usize, usize) {
-        (self.shape.kvdim / self.shape.hd, self.shape.hd)
-    }
-
-    /// The KV bytes the sequence holds now, by place (S23-R018 `kv_bytes`); see [`crate::dense_seq::kv_usage`].
-    #[must_use]
-    pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
-        crate::dense_seq::kv_usage(
-            &self.kv_refs(),
-            self.split,
-            self.pos,
-            self.kv_shape(),
-            self.hip.kv_format_codes(),
-            &self.cpu_state,
-            self.split < self.layers.len(),
-        )
-    }
+    session_state_methods!();
 }
 
 impl HipMoe<'_> {
