@@ -448,7 +448,7 @@ pub struct Deepseek4<'a> {
 }
 
 /// A float key that is one value for every layer or one per layer.
-fn per_layer_f32(
+pub(crate) fn per_layer_f32(
     set: &GgufSet,
     key: &str,
     n_layer: usize,
@@ -852,46 +852,30 @@ impl<'a> Deepseek4<'a> {
     /// # Errors
     /// [`ModelError::BadToken`] (nothing is consumed).
     pub fn embed(&self, token: u32) -> Result<Vec<f32>, ModelError> {
-        if token as usize >= self.hp.n_vocab {
-            return Err(ModelError::BadToken(token));
-        }
-        let e = self.hp.n_embd;
-        let mut row = vec![0f32; e];
-        self.tok_embd.row_into(token as usize, &mut row);
-        let mut x = Vec::with_capacity(e * self.hp.hc_mult);
-        for _ in 0..self.hp.hc_mult {
-            x.extend_from_slice(&row);
-        }
-        Ok(x)
+        embed_streams(
+            &self.tok_embd,
+            self.hp.n_vocab,
+            self.hp.n_embd,
+            self.hp.hc_mult,
+            token,
+        )
     }
 
     /// The rope of layer `il`: the file's scaling at the compress base on layers that compress (with llama.cpp's attention
     /// factor, which cancels the magnitude term of YaRN), no scaling at the plain base on the others.
     fn layer_rope(&self, il: usize) -> RopeScaling {
-        if self.hp.ratios[il] == 0 {
-            return RopeScaling::unscaled(self.hp.rope_base);
-        }
-        let mut s = self.rope_scaling;
-        s.freq_base = f64::from(self.hp.compress_rope_base);
-        if s.ext_factor != 0.0 {
-            let fs = s.freq_scale() as f32;
-            s.attn_factor = f64::from(1.0 / (1.0 + 0.1 * (1.0 / fs).ln()));
-        }
-        s
+        layer_rope_scaling(
+            &self.hp.ratios,
+            self.hp.rope_base,
+            self.hp.compress_rope_base,
+            self.rope_scaling,
+            il,
+        )
     }
 
     /// Rotates the trailing `rope` elements of `x` (one head) by `pos` (`invert`: the inverse rotation).
     fn rope_tail(&self, x: &mut [f32], pos: u32, sc: &RopeScaling, invert: bool) {
-        let rp = self.hp.rope;
-        let n = x.len();
-        let tail = &mut x[n - rp..];
-        let cs = rope_pair_cos_sin(rp, pos, sc, None);
-        for (i, &(c, s)) in cs.iter().enumerate() {
-            let s = if invert { -s } else { s };
-            let (x0, x1) = (tail[2 * i], tail[2 * i + 1]);
-            tail[2 * i] = x0.mul_add(c, -(x1 * s));
-            tail[2 * i + 1] = x0.mul_add(s, x1 * c);
-        }
+        rotate_rope_tail(self.hp.rope, x, pos, sc, invert);
     }
 
     /// One hyper-connection input: the mixed `n_embd` vector and the `post` / `comb` that spread the sublayer's output.
@@ -925,48 +909,17 @@ impl<'a> Deepseek4<'a> {
 
     /// llama.cpp's `build_hc_sinkhorn`: a softmax over `dst` for every `src`, `+ eps`, then alternating normalisations.
     fn sinkhorn(&self, m: &mut [f32]) {
-        let n = self.hp.hc_mult;
-        let eps = self.hp.hc_eps;
-        for src in 0..n {
-            softmax(&mut m[src * n..(src + 1) * n]);
-        }
-        m.iter_mut().for_each(|v| *v += eps);
-        // divide every [dst][..] by the sum over src
-        let norm_dst = |m: &mut [f32]| {
-            for dst in 0..n {
-                let s: f32 = (0..n).map(|src| m[dst + n * src]).sum::<f32>() + eps;
-                (0..n).for_each(|src| m[dst + n * src] /= s);
-            }
-        };
-        // divide every [..][src] by the sum over dst
-        let norm_src = |m: &mut [f32]| {
-            for src in 0..n {
-                let s: f32 = m[src * n..(src + 1) * n].iter().sum::<f32>() + eps;
-                m[src * n..(src + 1) * n].iter_mut().for_each(|v| *v /= s);
-            }
-        };
-        norm_dst(m);
-        for _ in 1..self.hp.hc_sinkhorn_iters {
-            norm_src(m);
-            norm_dst(m);
-        }
+        hc_sinkhorn(
+            self.hp.hc_mult,
+            self.hp.hc_eps,
+            self.hp.hc_sinkhorn_iters,
+            m,
+        );
     }
 
     /// The streams after a sublayer: `out[dst] = post[dst] * y + sum_src comb[dst][src] * residual[src]`.
     fn hc_post(&self, y: &[f32], residual: &[f32], post: &[f32], comb: &[f32]) -> Vec<f32> {
-        let (e, n) = (self.hp.n_embd, self.hp.hc_mult);
-        let mut out = vec![0f32; e * n];
-        for dst in 0..n {
-            let o = &mut out[dst * e..(dst + 1) * e];
-            for (i, v) in o.iter_mut().enumerate() {
-                let mut acc = y[i] * post[dst];
-                for src in 0..n {
-                    acc += residual[src * e + i] * comb[dst + n * src];
-                }
-                *v = acc;
-            }
-        }
-        out
+        hc_post_streams(self.hp.n_embd, self.hp.hc_mult, y, residual, post, comb)
     }
 
     /// Pools one completed block: `rows` are the pooling inputs in position order (`None`: the missing previous window of the
@@ -1676,6 +1629,111 @@ pub(crate) fn swiglu_clamped(
         down.matvec_seq(&g, &mut out);
     } else {
         down.matvec(&g, &mut out);
+    }
+    out
+}
+
+/// `embed` of the deepseek4 and deepseek41 models: the embedding row of `token`, repeated `hc_mult` times.
+pub(crate) fn embed_streams(
+    tok_embd: &Matrix<'_>,
+    n_vocab: usize,
+    n_embd: usize,
+    hc_mult: usize,
+    token: u32,
+) -> Result<Vec<f32>, ModelError> {
+    if token as usize >= n_vocab {
+        return Err(ModelError::BadToken(token));
+    }
+    let e = n_embd;
+    let mut row = vec![0f32; e];
+    tok_embd.row_into(token as usize, &mut row);
+    let mut x = Vec::with_capacity(e * hc_mult);
+    for _ in 0..hc_mult {
+        x.extend_from_slice(&row);
+    }
+    Ok(x)
+}
+
+/// `layer_rope` of the deepseek4 and deepseek41 models, from the four hparams and the rope scaling it reads.
+pub(crate) fn layer_rope_scaling(
+    ratios: &[usize],
+    rope_base: f32,
+    compress_rope_base: f32,
+    rope_scaling: RopeScaling,
+    il: usize,
+) -> RopeScaling {
+    if ratios[il] == 0 {
+        return RopeScaling::unscaled(rope_base);
+    }
+    let mut s = rope_scaling;
+    s.freq_base = f64::from(compress_rope_base);
+    if s.ext_factor != 0.0 {
+        let fs = s.freq_scale() as f32;
+        s.attn_factor = f64::from(1.0 / (1.0 + 0.1 * (1.0 / fs).ln()));
+    }
+    s
+}
+
+/// `rope_tail` of the deepseek4 and deepseek41 models: rotates the trailing `rp` elements of `x` (one head) by `pos`
+/// (`invert`: the inverse rotation).
+pub(crate) fn rotate_rope_tail(rp: usize, x: &mut [f32], pos: u32, sc: &RopeScaling, invert: bool) {
+    let n = x.len();
+    let tail = &mut x[n - rp..];
+    let cs = rope_pair_cos_sin(rp, pos, sc, None);
+    for (i, &(c, s)) in cs.iter().enumerate() {
+        let s = if invert { -s } else { s };
+        let (x0, x1) = (tail[2 * i], tail[2 * i + 1]);
+        tail[2 * i] = x0.mul_add(c, -(x1 * s));
+        tail[2 * i + 1] = x0.mul_add(s, x1 * c);
+    }
+}
+
+/// `sinkhorn` of the deepseek4 and deepseek41 models over the `n x n` matrix `m`, with `eps` and `iters` the hparams.
+pub(crate) fn hc_sinkhorn(n: usize, eps: f32, iters: usize, m: &mut [f32]) {
+    for src in 0..n {
+        softmax(&mut m[src * n..(src + 1) * n]);
+    }
+    m.iter_mut().for_each(|v| *v += eps);
+    // divide every [dst][..] by the sum over src
+    let norm_dst = |m: &mut [f32]| {
+        for dst in 0..n {
+            let s: f32 = (0..n).map(|src| m[dst + n * src]).sum::<f32>() + eps;
+            (0..n).for_each(|src| m[dst + n * src] /= s);
+        }
+    };
+    // divide every [..][src] by the sum over dst
+    let norm_src = |m: &mut [f32]| {
+        for src in 0..n {
+            let s: f32 = m[src * n..(src + 1) * n].iter().sum::<f32>() + eps;
+            m[src * n..(src + 1) * n].iter_mut().for_each(|v| *v /= s);
+        }
+    };
+    norm_dst(m);
+    for _ in 1..iters {
+        norm_src(m);
+        norm_dst(m);
+    }
+}
+
+/// `hc_post` of the deepseek4 and deepseek41 models: the streams after a sublayer, `e` = `n_embd`, `n` = `hc_mult`.
+pub(crate) fn hc_post_streams(
+    e: usize,
+    n: usize,
+    y: &[f32],
+    residual: &[f32],
+    post: &[f32],
+    comb: &[f32],
+) -> Vec<f32> {
+    let mut out = vec![0f32; e * n];
+    for dst in 0..n {
+        let o = &mut out[dst * e..(dst + 1) * e];
+        for (i, v) in o.iter_mut().enumerate() {
+            let mut acc = y[i] * post[dst];
+            for src in 0..n {
+                acc += residual[src * e + i] * comb[dst + n * src];
+            }
+            *v = acc;
+        }
     }
     out
 }

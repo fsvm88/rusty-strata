@@ -35,6 +35,10 @@ use rayon::prelude::*;
 
 use strata_gguf::{GgufSet, Value};
 
+use crate::deepseek4::{
+    embed_streams, hc_post_streams, hc_sinkhorn, layer_rope_scaling, per_layer_f32,
+    rotate_rope_tail,
+};
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, SeqState, ensure_finite, experts, f32_tensor, key_f, key_u, matrix,
@@ -42,7 +46,7 @@ use crate::model::{
 use crate::moe::{ExpertSet, top_k};
 use crate::ops::{dot, rms_norm, rms_norm_weighted, sigmoid, softmax, softmax_with_sink, softplus};
 use crate::qwen3moe::opt_u;
-use crate::rope::{RopeScaling, read_rope_scaling, rope_pair_cos_sin};
+use crate::rope::{RopeScaling, read_rope_scaling};
 
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "deepseek41";
@@ -539,40 +543,6 @@ fn signed_array(set: &GgufSet, key: &str) -> Result<Vec<i64>, ModelError> {
         .collect()
 }
 
-/// A float key that is one value for every layer or one per layer.
-fn per_layer_f32(
-    set: &GgufSet,
-    key: &str,
-    n_layer: usize,
-    required: bool,
-) -> Result<Option<Vec<f32>>, ModelError> {
-    let as_f = |v: &Value| match v {
-        Value::F32(x) => Some(*x),
-        Value::F64(x) => Some(*x as f32),
-        _ => None,
-    };
-    match set.get(key) {
-        None if required => Err(ModelError::Key(key.to_owned())),
-        None => Ok(None),
-        Some(Value::Array(a)) => {
-            if a.len() < n_layer {
-                return Err(ModelError::Hparam(format!(
-                    "{key} has {} entries for {n_layer} layers",
-                    a.len()
-                )));
-            }
-            a.iter()
-                .take(n_layer)
-                .map(|v| as_f(v).ok_or_else(|| ModelError::Key(key.to_owned())))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Some)
-        }
-        Some(v) => as_f(v)
-            .map(|x| Some(vec![x; n_layer]))
-            .ok_or_else(|| ModelError::Key(key.to_owned())),
-    }
-}
-
 /// Tensors that change the arithmetic and that this engine does not implement. Their presence is an error.
 fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), ModelError> {
     for il in 0..n_layer {
@@ -1054,46 +1024,30 @@ impl<'a> Deepseek41<'a> {
     /// # Errors
     /// [`ModelError::BadToken`] (nothing is consumed).
     pub fn embed(&self, token: u32) -> Result<Vec<f32>, ModelError> {
-        if token as usize >= self.hp.n_vocab {
-            return Err(ModelError::BadToken(token));
-        }
-        let e = self.hp.n_embd;
-        let mut row = vec![0f32; e];
-        self.tok_embd.row_into(token as usize, &mut row);
-        let mut x = Vec::with_capacity(e * self.hp.hc_mult);
-        for _ in 0..self.hp.hc_mult {
-            x.extend_from_slice(&row);
-        }
-        Ok(x)
+        embed_streams(
+            &self.tok_embd,
+            self.hp.n_vocab,
+            self.hp.n_embd,
+            self.hp.hc_mult,
+            token,
+        )
     }
 
     /// The rope of layer `il`: the file's scaling at the compress base on layers that compress (with llama.cpp's attention
     /// factor, which cancels the magnitude term of YaRN), no scaling at the plain base on the others.
     fn layer_rope(&self, il: usize) -> RopeScaling {
-        if self.hp.ratios[il] == 0 {
-            return RopeScaling::unscaled(self.hp.rope_base);
-        }
-        let mut s = self.rope_scaling;
-        s.freq_base = f64::from(self.hp.compress_rope_base);
-        if s.ext_factor != 0.0 {
-            let fs = s.freq_scale() as f32;
-            s.attn_factor = f64::from(1.0 / (1.0 + 0.1 * (1.0 / fs).ln()));
-        }
-        s
+        layer_rope_scaling(
+            &self.hp.ratios,
+            self.hp.rope_base,
+            self.hp.compress_rope_base,
+            self.rope_scaling,
+            il,
+        )
     }
 
     /// Rotates the trailing `rope` elements of `x` (a head or an indexer head) by `pos` (`invert`: the inverse rotation).
     fn rope_tail(&self, x: &mut [f32], pos: u32, sc: &RopeScaling, invert: bool) {
-        let rp = self.hp.rope;
-        let n = x.len();
-        let tail = &mut x[n - rp..];
-        let cs = rope_pair_cos_sin(rp, pos, sc, None);
-        for (i, &(c, s)) in cs.iter().enumerate() {
-            let s = if invert { -s } else { s };
-            let (x0, x1) = (tail[2 * i], tail[2 * i + 1]);
-            tail[2 * i] = x0.mul_add(c, -(x1 * s));
-            tail[2 * i + 1] = x0.mul_add(s, x1 * c);
-        }
+        rotate_rope_tail(self.hp.rope, x, pos, sc, invert);
     }
 
     /// One hyper-connection's `pre`, `post` and `comb` from the streams.
@@ -1133,46 +1087,17 @@ impl<'a> Deepseek41<'a> {
 
     /// llama.cpp's `build_hc_sinkhorn`: a softmax over `dst` for every `src`, `+ eps`, then alternating normalisations.
     fn sinkhorn(&self, m: &mut [f32]) {
-        let n = self.hp.hc_mult;
-        let eps = self.hp.hc_eps;
-        for src in 0..n {
-            softmax(&mut m[src * n..(src + 1) * n]);
-        }
-        m.iter_mut().for_each(|v| *v += eps);
-        let norm_dst = |m: &mut [f32]| {
-            for dst in 0..n {
-                let s: f32 = (0..n).map(|src| m[dst + n * src]).sum::<f32>() + eps;
-                (0..n).for_each(|src| m[dst + n * src] /= s);
-            }
-        };
-        let norm_src = |m: &mut [f32]| {
-            for src in 0..n {
-                let s: f32 = m[src * n..(src + 1) * n].iter().sum::<f32>() + eps;
-                m[src * n..(src + 1) * n].iter_mut().for_each(|v| *v /= s);
-            }
-        };
-        norm_dst(m);
-        for _ in 1..self.hp.hc_sinkhorn_iters {
-            norm_src(m);
-            norm_dst(m);
-        }
+        hc_sinkhorn(
+            self.hp.hc_mult,
+            self.hp.hc_eps,
+            self.hp.hc_sinkhorn_iters,
+            m,
+        );
     }
 
     /// The streams after a sublayer: `out[dst] = post[dst] * y + sum_src comb[dst][src] * residual[src]`.
     fn hc_post(&self, y: &[f32], residual: &[f32], post: &[f32], comb: &[f32]) -> Vec<f32> {
-        let (e, n) = (self.hp.n_embd, self.hp.hc_mult);
-        let mut out = vec![0f32; e * n];
-        for dst in 0..n {
-            let o = &mut out[dst * e..(dst + 1) * e];
-            for (i, v) in o.iter_mut().enumerate() {
-                let mut acc = y[i] * post[dst];
-                for src in 0..n {
-                    acc += residual[src * e + i] * comb[dst + n * src];
-                }
-                *v = acc;
-            }
-        }
-        out
+        hc_post_streams(self.hp.n_embd, self.hp.hc_mult, y, residual, post, comb)
     }
 
     /// The Engram row ids of module `m` for the token `token` whose previous tokens are `prev` (oldest first, at most
