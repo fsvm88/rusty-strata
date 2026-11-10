@@ -381,3 +381,49 @@ fn a_rope_scaling_override_changes_the_compressing_layers_only_after_the_window(
     assert_eq!(bits(&a[..N_VOCAB]), bits(&b[..N_VOCAB]));
     assert_ne!(bits(&a[39 * N_VOCAB..]), bits(&b[39 * N_VOCAB..]));
 }
+
+// covers S17i-R005
+#[test]
+fn a_chunk_longer_than_the_internal_block_is_bit_identical_to_token_by_token() {
+    // 230 tokens cross the internal block of 64 rows three times; the window (16), the indexer selection (3 rows), the candidate
+    // groups and the n-gram history all work across the block boundaries
+    let toks = tokens(230);
+    let bytes = model_bytes();
+    // the block size is a plain setting: any value gives the same bits
+    for rows in [1usize, 7, 64, 256] {
+        with_bytes("blk", &bytes, |set| {
+            let mut m = Deepseek41::load(set).unwrap();
+            m.set_prefill_rows(rows);
+            chunk_matches_tokens(&m, &toks, rows);
+        });
+    }
+}
+
+fn chunk_matches_tokens(m: &Deepseek41, toks: &[u32], rows: usize) {
+    {
+        let mut one = m.new_state();
+        let mut want = Vec::new();
+        for &t in toks {
+            want.push(m.forward(&mut one, t).unwrap());
+        }
+        for split in [vec![230usize], vec![100, 130], vec![1, 63, 64, 65, 37]] {
+            let mut st = m.new_state();
+            let mut at = 0;
+            for n in split {
+                let rows = m.forward_batch_all(&mut st, &toks[at..at + n]).unwrap();
+                for k in 0..n {
+                    assert_eq!(
+                        bits(&rows[k * N_VOCAB..(k + 1) * N_VOCAB]),
+                        bits(&want[at + k]),
+                        "row {}",
+                        at + k
+                    );
+                }
+                at += n;
+            }
+            let a = m.forward(&mut one.clone(), 5).unwrap();
+            let b = m.forward(&mut st, 5).unwrap();
+            assert_eq!(bits(&a), bits(&b), "the continuation (block {rows})");
+        }
+    }
+}

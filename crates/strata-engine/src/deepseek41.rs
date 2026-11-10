@@ -463,6 +463,22 @@ struct TokenCtx {
     cand_sel: Option<Vec<usize>>,
 }
 
+/// One row's attention projections (see `Deepseek41::project`).
+struct AttnProj {
+    /// The normed latent query.
+    qr: Vec<f32>,
+    /// `wq_b . qr`, not yet rotated.
+    q: Vec<f32>,
+    /// `wkv . x`, not yet normed or rotated.
+    kv_raw: Vec<f32>,
+    /// The compressor's value and score rows (kv source layers).
+    pool: Option<(Vec<f32>, Vec<f32>)>,
+    /// The index query, not yet rotated (index source layers; empty otherwise).
+    iq: Vec<f32>,
+    /// The index weights, not yet scaled (index source layers; empty otherwise).
+    w: Vec<f32>,
+}
+
 /// The routing probe: called with `(layer, selected experts, their weights)`.
 pub type RouteProbe<'a> = dyn FnMut(usize, &[usize], &[f32]) + 'a;
 
@@ -477,6 +493,8 @@ pub struct Deepseek41<'a> {
     engram_table: Option<Matrix<'a>>,
     layers: Vec<Layer<'a>>,
     rope_scaling: RopeScaling,
+    /// Rows per block of a chunked prefill (default 256; results do not depend on it).
+    prefill_rows: usize,
 }
 
 /// An integer array key as `u64`s (any integer element type).
@@ -968,6 +986,7 @@ impl<'a> Deepseek41<'a> {
             engram_table,
             layers,
             rope_scaling,
+            prefill_rows: 256,
         })
     }
 
@@ -986,6 +1005,12 @@ impl<'a> Deepseek41<'a> {
                 _ => 0,
             },
         }
+    }
+
+    /// Sets the rows per block of a chunked prefill (at least 1). Every result is bit-identical whatever the value; larger
+    /// blocks read each weight once for more rows (a file that does not fit in memory is limited by that read).
+    pub fn set_prefill_rows(&mut self, rows: usize) {
+        self.prefill_rows = rows.max(1);
     }
 
     /// The rope scaling the file carries (spec S20), before any flag/config override.
@@ -1257,47 +1282,21 @@ impl<'a> Deepseek41<'a> {
 
     /// The compressed rows layer `il` may read for the token at `pos`: positions in the rows of its kv source, ascending, as
     /// chosen by the layer's index source (`sel`), or all visible ones.
-    #[allow(clippy::too_many_arguments)]
-    fn attention(
-        &self,
-        il: usize,
-        ls: &mut Dsv41Layer,
-        src_rows: Option<&[Vec<f32>]>,
-        cur: &[f32],
-        pos: u32,
-        topk_of: &mut [Option<Vec<usize>>],
-        cand_sel: &mut Option<Vec<usize>>,
-        trace: &mut dyn FnMut(&str, usize, &[f32]),
-    ) -> Vec<f32> {
+    /// The matrix products of layer `il`'s attention for one normed row `cur`: the latent query, the query, the key/value row,
+    /// the compressor's pooling row (kv sources), the index query and the index weights (index sources).
+    fn project(&self, il: usize, cur: &[f32]) -> AttnProj {
         let hp = &self.hp;
         let layer = &self.layers[il];
         let (nh, d) = (hp.n_head, hp.head_dim);
-        let sc = self.layer_rope(il);
-        let ratio = hp.ratios[il];
         let mut a = vec![0f32; hp.q_lora];
         layer.wq_a.matvec(cur, &mut a);
         let mut qr = vec![0f32; hp.q_lora];
         rms_norm_weighted(&a, &layer.q_a_norm, hp.eps, &mut qr);
-        trace("qr_norm", il, &qr);
-        // V4.1 has no per-head query norm
         let mut q = vec![0f32; nh * d];
         layer.wq_b.matvec(&qr, &mut q);
-        for h in 0..nh {
-            self.rope_tail(&mut q[h * d..(h + 1) * d], pos, &sc, false);
-        }
-        trace("q", il, &q);
         let mut kv_raw = vec![0f32; d];
         layer.wkv.matvec(cur, &mut kv_raw);
-        let mut kv = vec![0f32; d];
-        rms_norm_weighted(&kv_raw, &layer.kv_norm, hp.eps, &mut kv);
-        self.rope_tail(&mut kv, pos, &sc, false);
-        trace("kv", il, &kv);
-        ls.raw.push_back(kv);
-        while ls.raw.len() > hp.n_swa {
-            ls.raw.pop_front();
-        }
-        // a kv source layer pools this position into its block
-        if let Some(src) = &layer.source {
+        let pool = layer.source.as_ref().map(|src| {
             let mut v = vec![0f32; d];
             src.wkv.matvec(cur, &mut v);
             let s = match &src.wgate {
@@ -1308,6 +1307,182 @@ impl<'a> Deepseek41<'a> {
                 }
                 None => vec![0f32; d],
             };
+            (v, s)
+        });
+        let (mut iq, mut w) = (Vec::new(), Vec::new());
+        if let Some(sc_l) = &layer.scorer {
+            iq = vec![0f32; hp.idx_heads * hp.idx_dim];
+            sc_l.q_b.matvec(&qr, &mut iq);
+            w = vec![0f32; hp.idx_heads];
+            sc_l.proj.matvec(cur, &mut w);
+        }
+        AttnProj {
+            qr,
+            q,
+            kv_raw,
+            pool,
+            iq,
+            w,
+        }
+    }
+
+    /// [`Self::project`] for `t` normed rows at once (`matmul`: each weight row is read once for all the rows); row `i` of the
+    /// result is bit-identical to `project` on that row alone.
+    fn project_chunk(&self, il: usize, cur: &[f32], t: usize) -> Vec<AttnProj> {
+        let hp = &self.hp;
+        let layer = &self.layers[il];
+        let (nh, d, e) = (hp.n_head, hp.head_dim, hp.n_embd);
+        debug_assert_eq!(cur.len(), t * e);
+        let mut a = vec![0f32; t * hp.q_lora];
+        layer.wq_a.matmul(cur, t, &mut a);
+        let mut qr = vec![0f32; t * hp.q_lora];
+        for (o, i) in qr.chunks_mut(hp.q_lora).zip(a.chunks(hp.q_lora)) {
+            rms_norm_weighted(i, &layer.q_a_norm, hp.eps, o);
+        }
+        let mut q = vec![0f32; t * nh * d];
+        layer.wq_b.matmul(&qr, t, &mut q);
+        let mut kv_raw = vec![0f32; t * d];
+        layer.wkv.matmul(cur, t, &mut kv_raw);
+        let pool = layer.source.as_ref().map(|src| {
+            let mut v = vec![0f32; t * d];
+            src.wkv.matmul(cur, t, &mut v);
+            let s = match &src.wgate {
+                Some(g) => {
+                    let mut s = vec![0f32; t * d];
+                    g.matmul(cur, t, &mut s);
+                    s
+                }
+                None => vec![0f32; t * d],
+            };
+            (v, s)
+        });
+        let (mut iq, mut w) = (Vec::new(), Vec::new());
+        if let Some(sc_l) = &layer.scorer {
+            iq = vec![0f32; t * hp.idx_heads * hp.idx_dim];
+            sc_l.q_b.matmul(&qr, t, &mut iq);
+            w = vec![0f32; t * hp.idx_heads];
+            sc_l.proj.matmul(cur, t, &mut w);
+        }
+        (0..t)
+            .map(|i| AttnProj {
+                qr: qr[i * hp.q_lora..(i + 1) * hp.q_lora].to_vec(),
+                q: q[i * nh * d..(i + 1) * nh * d].to_vec(),
+                kv_raw: kv_raw[i * d..(i + 1) * d].to_vec(),
+                pool: pool.as_ref().map(|(v, s)| {
+                    (
+                        v[i * d..(i + 1) * d].to_vec(),
+                        s[i * d..(i + 1) * d].to_vec(),
+                    )
+                }),
+                iq: if iq.is_empty() {
+                    Vec::new()
+                } else {
+                    let n = hp.idx_heads * hp.idx_dim;
+                    iq[i * n..(i + 1) * n].to_vec()
+                },
+                w: if w.is_empty() {
+                    Vec::new()
+                } else {
+                    w[i * hp.idx_heads..(i + 1) * hp.idx_heads].to_vec()
+                },
+            })
+            .collect()
+    }
+
+    /// The output projection of layer `il`'s attention values `att` (`wo_a` per group, then `wo_b`).
+    fn out_proj(
+        &self,
+        il: usize,
+        att: &[f32],
+        trace: &mut dyn FnMut(&str, usize, &[f32]),
+    ) -> Vec<f32> {
+        let hp = &self.hp;
+        let layer = &self.layers[il];
+        let (og, ol) = (hp.o_groups, hp.o_lora);
+        let gd = hp.n_head / og * hp.head_dim;
+        let mut oa = vec![0f32; og * ol];
+        for g in 0..og {
+            layer
+                .wo_a
+                .get(g)
+                .matvec_seq(&att[g * gd..(g + 1) * gd], &mut oa[g * ol..(g + 1) * ol]);
+        }
+        trace("attn_wo_a", il, &oa);
+        let mut out = vec![0f32; hp.n_embd];
+        layer.wo_b.matvec(&oa, &mut out);
+        out
+    }
+
+    /// [`Self::out_proj`] for `t` rows of attention values (`matmul`); row `i` is bit-identical to `out_proj` on that row.
+    fn out_proj_chunk(&self, il: usize, att: &[f32], t: usize) -> Vec<f32> {
+        let hp = &self.hp;
+        let layer = &self.layers[il];
+        let (og, ol) = (hp.o_groups, hp.o_lora);
+        let row = hp.n_head * hp.head_dim;
+        let gd = row / og;
+        let mut oa = vec![0f32; t * og * ol];
+        for g in 0..og {
+            let gather: Vec<f32> = (0..t)
+                .flat_map(|i| {
+                    att[i * row + g * gd..i * row + (g + 1) * gd]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            let mut part = vec![0f32; t * ol];
+            layer.wo_a.get(g).matmul(&gather, t, &mut part);
+            for i in 0..t {
+                oa[i * og * ol + g * ol..i * og * ol + (g + 1) * ol]
+                    .copy_from_slice(&part[i * ol..(i + 1) * ol]);
+            }
+        }
+        let mut out = vec![0f32; t * hp.n_embd];
+        layer.wo_b.matmul(&oa, t, &mut out);
+        out
+    }
+
+    /// The attention of layer `il` for one token from its projections: updates the layer's state (window, pooling, blocks),
+    /// scores and selects rows, attends, and returns the values after the inverse rotation (before the output projection).
+    #[allow(clippy::too_many_arguments)]
+    fn attend_core(
+        &self,
+        il: usize,
+        ls: &mut Dsv41Layer,
+        src_rows: Option<&[Vec<f32>]>,
+        pj: AttnProj,
+        pos: u32,
+        topk_of: &mut [Option<Vec<usize>>],
+        cand_sel: &mut Option<Vec<usize>>,
+        trace: &mut dyn FnMut(&str, usize, &[f32]),
+    ) -> Vec<f32> {
+        let hp = &self.hp;
+        let layer = &self.layers[il];
+        let (nh, d) = (hp.n_head, hp.head_dim);
+        let sc = self.layer_rope(il);
+        let ratio = hp.ratios[il];
+        let AttnProj {
+            qr: _,
+            mut q,
+            kv_raw,
+            pool,
+            mut iq,
+            mut w,
+        } = pj;
+        // V4.1 has no per-head query norm
+        for h in 0..nh {
+            self.rope_tail(&mut q[h * d..(h + 1) * d], pos, &sc, false);
+        }
+        trace("q", il, &q);
+        let mut kv = vec![0f32; d];
+        rms_norm_weighted(&kv_raw, &layer.kv_norm, hp.eps, &mut kv);
+        self.rope_tail(&mut kv, pos, &sc, false);
+        trace("kv", il, &kv);
+        ls.raw.push_back(kv);
+        while ls.raw.len() > hp.n_swa {
+            ls.raw.pop_front();
+        }
+        // a kv source layer pools this position into its block
+        if let (Some(src), Some((v, s))) = (&layer.source, pool) {
             ls.pend_kv.push(v);
             ls.pend_score.push(s);
             if (pos as usize + 1).is_multiple_of(ratio) {
@@ -1323,9 +1498,7 @@ impl<'a> Deepseek41<'a> {
         let chosen: Vec<usize> = if ratio == 0 {
             Vec::new()
         } else {
-            if let Some(sc_l) = &layer.scorer {
-                let mut iq = vec![0f32; hp.idx_heads * hp.idx_dim];
-                sc_l.q_b.matvec(&qr, &mut iq);
+            if layer.scorer.is_some() {
                 for h in 0..hp.idx_heads {
                     self.rope_tail(
                         &mut iq[h * hp.idx_dim..(h + 1) * hp.idx_dim],
@@ -1334,8 +1507,6 @@ impl<'a> Deepseek41<'a> {
                         false,
                     );
                 }
-                let mut w = vec![0f32; hp.idx_heads];
-                sc_l.proj.matvec(cur, &mut w);
                 let wscale = 1.0 / ((hp.idx_dim * hp.idx_heads) as f32).sqrt();
                 w.iter_mut().for_each(|v| *v *= wscale);
                 let mut scores: Vec<f32> = rows_all[..n_visible]
@@ -1412,19 +1583,27 @@ impl<'a> Deepseek41<'a> {
             self.rope_tail(out, pos, &sc, true);
         });
         trace("attn_derope", il, &att);
-        let (og, ol) = (hp.o_groups, hp.o_lora);
-        let gd = nh / og * d;
-        let mut oa = vec![0f32; og * ol];
-        for g in 0..og {
-            layer
-                .wo_a
-                .get(g)
-                .matvec_seq(&att[g * gd..(g + 1) * gd], &mut oa[g * ol..(g + 1) * ol]);
-        }
-        trace("attn_wo_a", il, &oa);
-        let mut out = vec![0f32; hp.n_embd];
-        layer.wo_b.matvec(&oa, &mut out);
-        out
+        att
+    }
+
+    /// The attention of layer `il` for one normed row `cur` at `pos`: [`Self::project`], [`Self::attend_core`] and
+    /// [`Self::out_proj`].
+    #[allow(clippy::too_many_arguments)]
+    fn attention(
+        &self,
+        il: usize,
+        ls: &mut Dsv41Layer,
+        src_rows: Option<&[Vec<f32>]>,
+        cur: &[f32],
+        pos: u32,
+        topk_of: &mut [Option<Vec<usize>>],
+        cand_sel: &mut Option<Vec<usize>>,
+        trace: &mut dyn FnMut(&str, usize, &[f32]),
+    ) -> Vec<f32> {
+        let pj = self.project(il, cur);
+        trace("qr_norm", il, &pj.qr);
+        let att = self.attend_core(il, ls, src_rows, pj, pos, topk_of, cand_sel, trace);
+        self.out_proj(il, &att, trace)
     }
 
     /// The expert selection for one token: the experts and their weights.
@@ -1433,6 +1612,13 @@ impl<'a> Deepseek41<'a> {
         let layer = &self.layers[il];
         let mut logits = vec![0f32; hp.n_expert];
         layer.router.matvec(x, &mut logits);
+        self.route_from_logits(il, &logits)
+    }
+
+    /// The selection and weights from a token's router logits.
+    fn route_from_logits(&self, il: usize, logits: &[f32]) -> (Vec<usize>, Vec<f32>) {
+        let hp = &self.hp;
+        let layer = &self.layers[il];
         let probs: Vec<f32> = logits.iter().map(|&l| softplus(l).sqrt()).collect();
         let sel_scores: Vec<f32> = probs
             .iter()
@@ -1537,6 +1723,180 @@ impl<'a> Deepseek41<'a> {
                 .unwrap_or_default()
         };
         (get("ffn_moe_out"), get("ffn_shexp"), sel, weights)
+    }
+
+    /// [`Self::ffn`] for `t` normed rows: the router, every expert matrix and the shared expert run once for the chunk
+    /// (`matmul`); the selection, the weights and the slot-order sum are per row. Row `i` is bit-identical to `ffn` on that row.
+    fn ffn_chunk(&self, il: usize, xs: &[f32], t: usize) -> Vec<f32> {
+        let hp = &self.hp;
+        let layer = &self.layers[il];
+        let (e, nff, ne) = (hp.n_embd, hp.n_ff_exp, hp.n_expert);
+        let mut logits = vec![0f32; t * ne];
+        layer.router.matmul(xs, t, &mut logits);
+        let routes: Vec<(Vec<usize>, Vec<f32>)> = logits
+            .chunks(ne)
+            .map(|lg| self.route_from_logits(il, lg))
+            .collect();
+        let limit = hp.swiglu_clamp_exp[il];
+        let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ne];
+        for (ti, (sel, _)) in routes.iter().enumerate() {
+            for (slot, &ex) in sel.iter().enumerate() {
+                by_expert[ex].push((ti, slot));
+            }
+        }
+        let mut results: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); hp.n_expert_used]; t];
+        for (ex, items) in by_expert.iter().enumerate() {
+            if items.is_empty() {
+                continue;
+            }
+            let n = items.len();
+            let gather: Vec<f32> = items
+                .iter()
+                .flat_map(|&(ti, _)| xs[ti * e..(ti + 1) * e].iter().copied())
+                .collect();
+            let (mut g, mut u) = (vec![0f32; n * nff], vec![0f32; n * nff]);
+            layer.gate.get(ex).matmul(&gather, n, &mut g);
+            layer.up.get(ex).matmul(&gather, n, &mut u);
+            crate::deepseek4::swiglu_apply(&mut g, &u, limit);
+            let mut d = vec![0f32; n * e];
+            layer.down.get(ex).matmul(&g, n, &mut d);
+            for (k, &(ti, slot)) in items.iter().enumerate() {
+                results[ti][slot] = d[k * e..(k + 1) * e].to_vec();
+            }
+        }
+        let shared_w = layer.sh_gate.rows;
+        let (mut sg, mut su) = (vec![0f32; t * shared_w], vec![0f32; t * shared_w]);
+        layer.sh_gate.matmul(xs, t, &mut sg);
+        layer.sh_up.matmul(xs, t, &mut su);
+        crate::deepseek4::swiglu_apply(&mut sg, &su, hp.swiglu_clamp_shexp[il]);
+        let mut shared = vec![0f32; t * e];
+        layer.sh_down.matmul(&sg, t, &mut shared);
+        let mut out = vec![0f32; t * e];
+        for ti in 0..t {
+            let weights = &routes[ti].1;
+            let mut acc = vec![0f32; e];
+            for (slot, run) in results[ti].iter().enumerate() {
+                for (o, &v) in acc.iter_mut().zip(run) {
+                    if slot == 0 {
+                        *o = v * weights[slot];
+                    } else {
+                        *o += v * weights[slot];
+                    }
+                }
+            }
+            for ((o, a), sv) in out[ti * e..(ti + 1) * e]
+                .iter_mut()
+                .zip(&acc)
+                .zip(&shared[ti * e..(ti + 1) * e])
+            {
+                *o = a + sv;
+            }
+        }
+        out
+    }
+
+    /// One layer for `t` tokens at once (positions `base..base + t`): per row the hyper-connection mixes and norms, for the
+    /// chunk the projections, the output projection and the FFN as matrix products, per row (in order) the stateful attention
+    /// core. `x[i]` are the streams entering the layer, `pre_prev[i]` the previous FFN's pre-mix of row `i`, `ctxs[i]` the
+    /// row's selections so far; on return `x[i]` are the streams out and `pre_prev[i]` this layer's FFN pre-mix. Row `i` is
+    /// bit-identical to [`Self::layer_step`] on that row alone.
+    #[allow(clippy::too_many_arguments)]
+    fn layer_chunk(
+        &self,
+        il: usize,
+        layers: &mut [LayerState],
+        x: &mut [Vec<f32>],
+        pre_prev: &mut [Option<Vec<f32>>],
+        base: u32,
+        ctxs: &mut [TokenCtx],
+    ) -> Result<(), ModelError> {
+        let hp = &self.hp;
+        let (e, t) = (hp.n_embd, x.len());
+        let layer = &self.layers[il];
+        let no_trace: &mut dyn FnMut(&str, usize, &[f32]) = &mut |_, _, _| {};
+        // per row: the n-gram embedding, the attention mixes and the normed attention input
+        let mut attn_mix = Vec::with_capacity(t);
+        let mut normed = vec![0f32; t * e];
+        for i in 0..t {
+            if let Some(g) = &hp.engram
+                && let Some(m) = g.layers.iter().position(|&l| l == il)
+            {
+                self.engram(il, &mut x[i], &ctxs[i].engram_ids[m]);
+            }
+            attn_mix.push(self.mixes(&x[i], &layer.hc_attn));
+            let cur = match &pre_prev[i] {
+                Some(p) => self.collapse(&x[i], p),
+                None => x[i][..e].to_vec(),
+            };
+            rms_norm_weighted(
+                &cur,
+                &layer.attn_norm,
+                hp.eps,
+                &mut normed[i * e..(i + 1) * e],
+            );
+        }
+        let projs = self.project_chunk(il, &normed, t);
+        // the stateful core, row by row in order
+        let src = hp.kv_src[il];
+        let (head, tail) = layers.split_at_mut(il);
+        let LayerState::Dsv41(ls) = &mut tail[0] else {
+            unreachable!("deepseek41 states hold only Dsv41 layers")
+        };
+        let src_rows: Option<&[Vec<f32>]> = if src >= 0 && src as usize != il {
+            let LayerState::Dsv41(s) = &head[src as usize] else {
+                unreachable!("deepseek41 states hold only Dsv41 layers")
+            };
+            Some(&s.rows)
+        } else {
+            None
+        };
+        let row = hp.n_head * hp.head_dim;
+        let mut att = vec![0f32; t * row];
+        for (i, pj) in projs.into_iter().enumerate() {
+            let a = self.attend_core(
+                il,
+                ls,
+                src_rows,
+                pj,
+                base + i as u32,
+                &mut ctxs[i].topk_of,
+                &mut ctxs[i].cand_sel,
+                no_trace,
+            );
+            att[i * row..(i + 1) * row].copy_from_slice(&a);
+        }
+        let attn_out = self.out_proj_chunk(il, &att, t);
+        // per row: the attention residual streams, the FFN mixes and the normed FFN input
+        let mut mixed = Vec::with_capacity(t);
+        let mut ffn_mix = Vec::with_capacity(t);
+        let mut ffn_in = vec![0f32; t * e];
+        for i in 0..t {
+            let ao = &attn_out[i * e..(i + 1) * e];
+            ensure_finite(ao, il, "attention output")?;
+            let m = self.hc_post(ao, &x[i], &attn_mix[i].post, &attn_mix[i].comb);
+            ffn_mix.push(self.mixes(&m, &layer.hc_ffn));
+            let cur = self.collapse(&m, &attn_mix[i].pre);
+            rms_norm_weighted(
+                &cur,
+                &layer.ffn_norm,
+                hp.eps,
+                &mut ffn_in[i * e..(i + 1) * e],
+            );
+            mixed.push(m);
+        }
+        let ffn = self.ffn_chunk(il, &ffn_in, t);
+        for i in 0..t {
+            let out = self.hc_post(
+                &ffn[i * e..(i + 1) * e],
+                &mixed[i],
+                &ffn_mix[i].post,
+                &ffn_mix[i].comb,
+            );
+            ensure_finite(&out, il, "layer output")?;
+            x[i] = out;
+            pre_prev[i] = Some(std::mem::take(&mut ffn_mix[i].pre));
+        }
+        Ok(())
     }
 
     /// What one token's pass shares between its layers: the Engram row ids, the selections made so far.
@@ -1849,19 +2209,37 @@ impl<'a> Deepseek41<'a> {
         }
         let base = st.pos;
         let mut logits = Vec::new();
-        for (i, &tok) in tokens.iter().enumerate() {
-            let x = self.embed(tok)?;
-            let x = self.run_layers(
-                st,
-                x,
-                tok,
-                base + i as u32,
-                &mut |_, _, _| {},
-                &mut |_| {},
-                &mut |_, _, _| {},
-            )?;
-            if all_rows || i + 1 == tokens.len() {
-                logits.extend(self.head(&x)?);
+        // blocks of rows share each weight read; the state carries across blocks
+        let chunk_rows = self.prefill_rows;
+        let total = tokens.len();
+        for (ci, chunk) in tokens.chunks(chunk_rows).enumerate() {
+            let start = ci * chunk_rows;
+            // the n-gram row ids of every row, from the tokens and the history (updated as each token is passed)
+            let mut ctxs = Vec::with_capacity(chunk.len());
+            for &tok in chunk {
+                ctxs.push(self.token_ctx(st, tok));
+                self.push_history(st, tok);
+            }
+            let mut x = Vec::with_capacity(chunk.len());
+            for &tok in chunk {
+                x.push(self.embed(tok)?);
+            }
+            let mut pre_prev: Vec<Option<Vec<f32>>> = vec![None; chunk.len()];
+            for il in 0..hp.n_layer {
+                self.layer_chunk(
+                    il,
+                    &mut st.layers,
+                    &mut x,
+                    &mut pre_prev,
+                    base + start as u32,
+                    &mut ctxs,
+                )?;
+            }
+            for (i, xi) in x.iter().enumerate() {
+                if all_rows || start + i + 1 == total {
+                    let collapsed = self.collapse(xi, pre_prev[i].as_ref().expect("one layer"));
+                    logits.extend(self.head(&collapsed)?);
+                }
             }
         }
         st.pos += tokens.len() as u32;

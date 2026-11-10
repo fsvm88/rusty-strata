@@ -1378,6 +1378,20 @@ impl<'a> Deepseek4<'a> {
     }
 }
 
+/// `g = swiglu(g, u)` elementwise: with `limit > 1e-6` ggml's `swiglu_clamp`, else the plain SwiGLU. Independent per element, so
+/// a whole chunk's rows can be passed at once.
+pub(crate) fn swiglu_apply(g: &mut [f32], u: &[f32], limit: f32) {
+    if limit > 1e-6 {
+        for (gv, &uv) in g.iter_mut().zip(u) {
+            let gate = gv.min(limit);
+            let up = uv.clamp(-limit, limit);
+            *gv = gate / (1.0 + (-gate).exp()) * up;
+        }
+    } else {
+        crate::ops::silu_mul(g, u);
+    }
+}
+
 /// `down(swiglu(gate x, up x))`: with `limit > 1e-6` ggml's `swiglu_clamp` (`min(gate, limit)`, `clamp(up, -limit, limit)`), else the
 /// plain SwiGLU. `seq` runs the three matrix products on the calling thread (one routed expert per rayon task).
 pub(crate) fn swiglu_clamped(
@@ -1396,15 +1410,7 @@ pub(crate) fn swiglu_clamped(
         gate.matvec(x, &mut g);
         up.matvec(x, &mut u);
     }
-    if limit > 1e-6 {
-        for (gv, &uv) in g.iter_mut().zip(&u) {
-            let gate = gv.min(limit);
-            let up = uv.clamp(-limit, limit);
-            *gv = gate / (1.0 + (-gate).exp()) * up;
-        }
-    } else {
-        crate::ops::silu_mul(&mut g, &u);
-    }
+    swiglu_apply(&mut g, &u, limit);
     let mut out = vec![0f32; down.rows];
     if seq {
         down.matvec_seq(&g, &mut out);
