@@ -3,6 +3,7 @@
 //! (S19-R058), and it has no residency fallback (G3c).
 
 use std::path::Path;
+pub use strata_engine::expert_plan::ExpertStats;
 
 use strata_engine::arch::Arch;
 use strata_engine::attention::{KvCache, KvFormat, KvStore, KvUsage};
@@ -1010,19 +1011,6 @@ pub struct HybridEngine<'a> {
     expert_use: Option<ExpertStats>,
     /// Stored bytes of one routed expert of each layer (gate, up and down); zero for a layer without experts.
     expert_layer_bytes: Vec<u64>,
-}
-
-/// Expert-cache counters of the device's residencies (S23-R012, ADR 0018): the routed experts that were resident
-/// (`hits`) and not (`misses`, computed on the host), and the stored bytes of the missed experts (gate, up and down)
-/// that the host compute reads from host memory. Nothing crosses the bus for a miss on this path.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ExpertStats {
-    /// Routed experts served from the device's resident set.
-    pub hits: u64,
-    /// Routed experts not resident, completed on the host.
-    pub misses: u64,
-    /// Stored bytes of the missed experts' matrices, read by the host compute.
-    pub read_bytes: u64,
 }
 
 /// Stored bytes of one routed expert of `layer` (gate, up and down, ADR 0018 slice 4).

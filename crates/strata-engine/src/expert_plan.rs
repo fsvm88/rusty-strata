@@ -754,3 +754,21 @@ mod tests {
         }
     }
 }
+
+/// Routed-expert use counters of a device backend (S23-R012, S23-R018, ADR 0018, ADR 0026 stage 2): the one type both
+/// `strata-gpu` and `strata-hip` report.
+///
+/// A routed use is a **hit** when the experts' matrices it needs are all resident in video memory and a **miss** when
+/// not (computed on the host on wgpu; read from pinned host memory over the bus on HIP, where the placement unit is the
+/// layer's fused expert tensor, so any of the gate, up and down matrices on the host makes it a miss). `read_bytes` is
+/// the stored bytes of the missed uses' host matrices; on HIP the bucketed prefill reads a shared block once per chunk,
+/// so the real bus traffic is at most this.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExpertStats {
+    /// Routed uses served from video memory.
+    pub hits: u64,
+    /// Routed uses with a matrix not resident.
+    pub misses: u64,
+    /// Stored bytes of the missed uses' matrices, read from host memory.
+    pub read_bytes: u64,
+}

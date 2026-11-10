@@ -1,6 +1,6 @@
 # 0026 - One host layer over two device backends (`strata-gpu` and `strata-hip` stay separate crates)
 
-Status: accepted (user: "I agree, lets produce the ADR for option 3. I'll code it separately afterwards"). **Stage 1 is built (below); stages 2-4 are not.** It closes the open decision of `research/refactor-survey.md` section 5 (cluster H); the facts behind it are recorded there.
+Status: accepted (user: "I agree, lets produce the ADR for option 3. I'll code it separately afterwards"). **Stage 1 is built (below); stage 2 too; stages 3-4 are not.** It closes the open decision of `research/refactor-survey.md` section 5 (cluster H); the facts behind it are recorded there.
 
 ## Decision
 
@@ -19,6 +19,8 @@ Status: accepted (user: "I agree, lets produce the ADR for option 3. I'll code i
 
 - `ExpertStats` (`hits`, `misses`, `read_bytes`; field for field the same in both crates today) is defined once in `strata-engine` and re-exported by both device crates.
 - Nothing else moves in this stage. `Split`, `Placement`, the plans and the error enums differ in content between the backends and stay where they are until stage 3 shows which of them the shared engine needs.
+
+**Stage 2 built.** `ExpertStats` is defined once in `strata-engine/src/expert_plan.rs`; `strata-gpu` and `strata-hip` re-export it (`pub use`), so every existing path still works. Gate: `scripts/ci.sh` exit 0, `nextest list --workspace` and spec-coverage identical. No behaviour change.
 
 ### Stage 3: one device-sequence trait and one server device engine
 

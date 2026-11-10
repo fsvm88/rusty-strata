@@ -2542,22 +2542,7 @@ impl Buffer {
     }
 }
 
-/// Routed-expert counts of the expert offload (S23-R018): one count per routed use of an expert of a device layer.
-///
-/// On HIP the placement unit is the layer's fused expert tensor (`ffn_{gate,up,down}_exps`), not one expert, so a
-/// routed use is a **hit** when its gate, up and down matrices are all in video memory and a **miss** when any of them
-/// is in pinned host memory, which the kernel reads over the bus. `read_bytes` is the stored bytes of the host matrices
-/// of each missed use (one expert's slice of each); the bucketed prefill reads a shared block once per chunk, so the
-/// real bus traffic is at most this.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ExpertStats {
-    /// Routed uses whose matrices are all in video memory.
-    pub hits: u64,
-    /// Routed uses with a matrix in pinned host memory.
-    pub misses: u64,
-    /// Stored bytes read from pinned host memory for the misses.
-    pub read_bytes: u64,
-}
+pub use strata_engine::expert_plan::ExpertStats;
 
 /// The per-model counter: the counts of one routed row are fixed by the placement at load (the router picks exactly
 /// `used` distinct experts per layer, whatever the ids are), so a step adds `rows` times them. No device readback.
