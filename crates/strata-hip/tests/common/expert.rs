@@ -1,13 +1,13 @@
 //! Expert-placement helpers that need the synthetic fixture modules (loaded by the expert tests only).
 #![allow(dead_code)]
 
+use crate::common::device::fixture::Cfg;
+use crate::common::device::fixture::Family;
+use crate::common::device::qwen4::Cfg4;
+use crate::common::device::qwen4::Kinds4;
+use crate::common::device::qwen35::Cfg35;
+use crate::common::device::{fixture, qwen4, qwen35};
 use crate::common::{Arch, Quant};
-use crate::fixture::Cfg;
-use crate::fixture::Family;
-use crate::qwen4::Cfg4;
-use crate::qwen4::Kinds4;
-use crate::qwen35::Cfg35;
-use crate::{fixture, qwen4, qwen35};
 use strata_gguf::GgmlType;
 use strata_gguf::GgufSet;
 

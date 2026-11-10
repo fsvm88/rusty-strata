@@ -8,7 +8,6 @@
 
 use strata_gguf::writer::{TensorSpec, write_gguf};
 use strata_gguf::{GgmlType, Value, f32_to_bf16, f32_to_f16};
-use strata_gpu::WeightKind;
 
 use super::{Rng, kquant_rows};
 
@@ -16,37 +15,37 @@ use super::{Rng, kquant_rows};
 #[derive(Clone, Copy, Debug)]
 pub struct Kinds4 {
     /// Attention and linear-attention projections (q, k, v, o; qkv, gate, out).
-    pub mix: WeightKind,
+    pub mix: GgmlType,
     /// Routed expert gate and up stacks.
-    pub exp_gu: WeightKind,
+    pub exp_gu: GgmlType,
     /// Routed expert down stack.
-    pub exp_down: WeightKind,
+    pub exp_down: GgmlType,
     /// Shared expert gate and up.
-    pub sh_gu: WeightKind,
+    pub sh_gu: GgmlType,
     /// Shared expert down.
-    pub sh_down: WeightKind,
+    pub sh_down: GgmlType,
 }
 
 impl Kinds4 {
     /// Q8_0 projections, IQ2_S gate and up with Q2_0 down, IQ4_XS shared gate and up with IQ4_NL down.
     pub fn a() -> Self {
         Self {
-            mix: WeightKind::Q8_0,
-            exp_gu: WeightKind::Iq2S,
-            exp_down: WeightKind::Q2_0,
-            sh_gu: WeightKind::Iq4Xs,
-            sh_down: WeightKind::Iq4Nl,
+            mix: GgmlType::Q8_0,
+            exp_gu: GgmlType::Iq2S,
+            exp_down: GgmlType::Q2_0,
+            sh_gu: GgmlType::Iq4Xs,
+            sh_down: GgmlType::Iq4Nl,
         }
     }
 
     /// Q6_K projections, IQ3_S gate and up with IQ2_XXS down, Q8_0 shared gate and up with Q4_K down.
     pub fn b() -> Self {
         Self {
-            mix: WeightKind::Q6K,
-            exp_gu: WeightKind::Iq3S,
-            exp_down: WeightKind::Iq2Xxs,
-            sh_gu: WeightKind::Q8_0,
-            sh_down: WeightKind::Q4K,
+            mix: GgmlType::Q6K,
+            exp_gu: GgmlType::Iq3S,
+            exp_down: GgmlType::Iq2Xxs,
+            sh_gu: GgmlType::Q8_0,
+            sh_down: GgmlType::Q4K,
         }
     }
 }
@@ -325,14 +324,7 @@ pub fn add(
         GgmlType::F16 => (0..n)
             .flat_map(|_| f32_to_f16(offset + amp * r.unit()).to_le_bytes())
             .collect(),
-        other => {
-            let kind = WeightKind::ALL
-                .iter()
-                .copied()
-                .find(|k| k.ggml() == other)
-                .unwrap_or_else(|| panic!("no kind for {other:?}"));
-            kquant_rows(r, kind, n / cols, cols, qscale)
-        }
+        other => kquant_rows(r, other, n / cols, cols, qscale),
     };
     ts.push(TensorSpec {
         name,
@@ -498,7 +490,7 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
         q,
     );
 
-    let mix = c.kinds.mix.ggml();
+    let mix = c.kinds.mix;
     let half = c.half;
     let (nh, nkv, hd) = (c.nh as u64, c.nkv as u64, c.hd as u64);
     for il in 0..c.n_layer {
@@ -791,7 +783,7 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
             &mut r,
             t("ffn_gate_exps.weight"),
             &[e, ff, ne],
-            kd.exp_gu.ggml(),
+            kd.exp_gu,
             (0.0, 0.0),
             q,
         );
@@ -800,7 +792,7 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
             &mut r,
             t("ffn_up_exps.weight"),
             &[e, ff, ne],
-            kd.exp_gu.ggml(),
+            kd.exp_gu,
             (0.0, 0.0),
             q,
         );
@@ -809,7 +801,7 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
             &mut r,
             t("ffn_down_exps.weight"),
             &[ff, e, ne],
-            kd.exp_down.ggml(),
+            kd.exp_down,
             (0.0, 0.0),
             q,
         );
@@ -818,7 +810,7 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
             &mut r,
             t("ffn_gate_shexp.weight"),
             &[e, shff],
-            kd.sh_gu.ggml(),
+            kd.sh_gu,
             (0.0, 0.0),
             q,
         );
@@ -827,7 +819,7 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
             &mut r,
             t("ffn_up_shexp.weight"),
             &[e, shff],
-            kd.sh_gu.ggml(),
+            kd.sh_gu,
             (0.0, 0.0),
             q,
         );
@@ -836,7 +828,7 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
             &mut r,
             t("ffn_down_shexp.weight"),
             &[shff, e],
-            kd.sh_down.ggml(),
+            kd.sh_down,
             (0.0, 0.0),
             q,
         );

@@ -2,45 +2,22 @@
 #![allow(dead_code, missing_docs)]
 
 pub mod check;
+/// The synthetic GGUF writers (ADR 0026 stage 1: neutral, they name `GgmlType`, not `WeightKind`).
+#[path = "../../../strata-engine/tests/common/device/mod.rs"]
+pub mod device;
 /// The engine's own fixture writers (oracle-pinned, width 64), compiled into this test crate unchanged.
 #[path = "../../../strata-engine/tests/common/mod.rs"]
 pub mod engine_fx;
-pub mod fixture;
 pub mod hybrid;
 pub mod layer35_run;
 pub mod layer4_run;
 pub mod layer_ref;
 pub mod moe_ref;
-pub mod qwen35;
-pub mod qwen4;
 pub mod real_layer;
 
+#[allow(unused_imports)]
+pub use device::{Rng, fixture, qwen4, qwen35};
 use strata_gpu::Gpu;
-
-/// xorshift64*: deterministic, seeded. Failure messages must print the seed.
-pub struct Rng(u64);
-
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    pub fn byte(&mut self) -> u8 {
-        (self.next_u64() >> 56) as u8
-    }
-
-    /// Uniform in [-1, 1).
-    pub fn unit(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-}
 
 /// The device, or `None` with a printed note when there is no adapter (or `STRATA_TEST_GPU=0`).
 pub fn gpu_or_skip(test: &str) -> Option<Gpu> {
@@ -94,10 +71,7 @@ pub fn unit_vec(rng: &mut Rng, n: usize) -> Vec<f32> {
     (0..n).map(|_| rng.unit()).collect()
 }
 
-/// Random rows of a weight kind as raw GGUF bytes (`rows` x `cols`). Every block has finite f16 scales of magnitude
-/// `scale * [0.5, 1]` with a random sign (never NaN, Inf or zero) at the kind's scale offsets, and random bytes
-/// everywhere else, so every packed field (grid index, signs, six-bit scales, nibbles) takes its full range. IQ1_M has
-/// no f16 at a fixed offset: its scale is the top nibbles of the four u16 words at 48..56, written here.
+/// Random rows of a weight kind as raw GGUF bytes (`rows` x `cols`); see `device::kquant_rows`.
 pub fn kquant_rows(
     rng: &mut Rng,
     kind: strata_gpu::WeightKind,
@@ -105,50 +79,7 @@ pub fn kquant_rows(
     cols: usize,
     scale: f32,
 ) -> Vec<u8> {
-    use strata_gpu::WeightKind;
-    let bb = kind.block_bytes();
-    let scale_at: &[usize] = match kind {
-        WeightKind::F32 => &[],
-        WeightKind::Q8_0
-        | WeightKind::Q2_0
-        | WeightKind::Iq4Nl
-        | WeightKind::Iq2S
-        | WeightKind::Iq2Xxs
-        | WeightKind::Iq3Xxs
-        | WeightKind::Iq3S
-        | WeightKind::Iq4Xs => &[0],
-        WeightKind::Iq1M => &[],
-        WeightKind::Q4K | WeightKind::Q5K => &[0, 2],
-        WeightKind::Q6K => &[208],
-        WeightKind::Q2K => &[80, 82],
-        WeightKind::Q3K => &[108],
-    };
-    let blocks = rows * cols / kind.block();
-    let mut out = Vec::with_capacity(blocks * bb);
-    for _ in 0..blocks {
-        let start = out.len();
-        out.resize(start + bb, 0);
-        for b in &mut out[start..] {
-            *b = rng.byte();
-        }
-        for &at in scale_at {
-            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
-            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
-            out[start + at..start + at + 2]
-                .copy_from_slice(&strata_gguf::f32_to_f16(d).to_le_bytes());
-        }
-        if kind == WeightKind::Iq1M {
-            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
-            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
-            let bits = u32::from(strata_gguf::f32_to_f16(d));
-            for k in 0..4 {
-                let at = start + 49 + 2 * k;
-                let nib = ((bits >> (4 * k)) & 0xF) as u8;
-                out[at] = (out[at] & 0x0F) | (nib << 4);
-            }
-        }
-    }
-    out
+    device::kquant_rows(rng, kind.ggml(), rows, cols, scale)
 }
 
 /// VRAM held by this process's amdgpu DRM clients (`drm-memory-vram` in `/proc/self/fdinfo`), in bytes. Unlike the

@@ -2,13 +2,10 @@
 //! device, encoded as a slot file, decoded and installed into a fresh model continues bit-for-bit (S19-R104 on HIP).
 #![allow(missing_docs, dead_code)]
 
-#[path = "../../strata-gpu/tests/common/qwen35.rs"]
-mod qwen35;
-#[path = "../../strata-gpu/tests/common/qwen4.rs"]
-mod qwen4;
+use common::device::{qwen4, qwen35};
 
 mod common;
-use common::{Rng, hip_or_skip, kquant_rows};
+use common::hip_or_skip;
 use qwen4::{Cfg4, Kinds4};
 use qwen35::Cfg35;
 use strata_engine::slotfile::Slot;

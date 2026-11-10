@@ -1,11 +1,10 @@
 //! Whole-model parity for the other attention-only MoE architectures on HIP (`qwen2moe`, `mixtral`).
 #![allow(missing_docs)]
 
-#[path = "../../strata-gpu/tests/common/fixture.rs"]
-mod fixture;
+use common::device::fixture;
 
 mod common;
-use common::{Rng, argmax, hip_or_skip_named};
+use common::{argmax, hip_or_skip_named};
 use fixture::{Cfg, Family};
 use strata_gguf::{GgmlType, GgufSet};
 use strata_hip::Hip;

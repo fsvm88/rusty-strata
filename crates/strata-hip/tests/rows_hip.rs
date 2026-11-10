@@ -6,7 +6,6 @@
 mod common;
 use common::{Rng, f32_bytes, hip_or_skip, kquant_rows};
 use strata_gguf::GgmlType;
-use strata_gpu::WeightKind;
 use strata_hip::{Buffer, Hip, RowSel, RowsAct};
 
 fn i32_bytes(v: &[i32]) -> Vec<u8> {
@@ -23,33 +22,32 @@ fn a_token_batched_expert_indexed_matvec_equals_one_token_launches() {
     let Some(hip) = hip_or_skip() else { return };
     let mut rng = Rng::new(0xBA7C);
     let (experts, rows) = (4usize, 6usize);
-    let cases: [(GgmlType, Option<WeightKind>, usize, usize); 9] = [
-        (GgmlType::F32, None, 96, 40),
-        (GgmlType::F16, None, 96, 40),
-        (GgmlType::Bf16, None, 96, 40),
-        (GgmlType::Q8_0, Some(WeightKind::Q8_0), 128, 40),
-        (GgmlType::Q2K, Some(WeightKind::Q2K), 512, 37),
-        (GgmlType::Q4K, Some(WeightKind::Q4K), 768, 33),
-        (GgmlType::Q6K, Some(WeightKind::Q6K), 1024, 29),
-        (GgmlType::Iq2Xxs, Some(WeightKind::Iq2Xxs), 512, 21),
-        (GgmlType::Iq1M, Some(WeightKind::Iq1M), 256, 17),
+    let cases: [(GgmlType, usize, usize); 9] = [
+        (GgmlType::F32, 96, 40),
+        (GgmlType::F16, 96, 40),
+        (GgmlType::Bf16, 96, 40),
+        (GgmlType::Q8_0, 128, 40),
+        (GgmlType::Q2K, 512, 37),
+        (GgmlType::Q4K, 768, 33),
+        (GgmlType::Q6K, 1024, 29),
+        (GgmlType::Iq2Xxs, 512, 21),
+        (GgmlType::Iq1M, 256, 17),
     ];
-    for (ty, wk, n_in, n_out) in cases {
+    for (ty, n_in, n_out) in cases {
         // the weights of `experts` experts, back to back
-        let w: Vec<u8> = match (ty, wk) {
-            (GgmlType::F32, _) => f32_bytes(
+        let w: Vec<u8> = match ty {
+            GgmlType::F32 => f32_bytes(
                 &(0..experts * n_out * n_in)
                     .map(|_| rng.unit() * 0.1)
                     .collect::<Vec<_>>(),
             ),
-            (GgmlType::F16, _) => (0..experts * n_out * n_in)
+            GgmlType::F16 => (0..experts * n_out * n_in)
                 .flat_map(|_| strata_gguf::f32_to_f16(rng.unit() * 0.1).to_le_bytes())
                 .collect(),
-            (GgmlType::Bf16, _) => (0..experts * n_out * n_in)
+            GgmlType::Bf16 => (0..experts * n_out * n_in)
                 .flat_map(|_| strata_gguf::f32_to_bf16(rng.unit() * 0.1).to_le_bytes())
                 .collect(),
-            (_, Some(k)) => kquant_rows(&mut rng, k, experts * n_out, n_in, 0.05),
-            _ => unreachable!(),
+            _ => kquant_rows(&mut rng, ty, experts * n_out, n_in, 0.05),
         };
         let per_expert = w.len() / experts;
         let wbuf = hip.buffer(&w).unwrap();
@@ -71,7 +69,8 @@ fn a_token_batched_expert_indexed_matvec_equals_one_token_launches() {
             hip.alloc(rows * n_in).unwrap(),
         );
         let y_all = hip.alloc(rows * n_out * 4).unwrap();
-        let is_k = wk.is_some() && ty != GgmlType::Q8_0;
+        let is_k =
+            !matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16) && ty != GgmlType::Q8_0;
         let (act, xd_stride) = match ty {
             GgmlType::Q8_0 => {
                 hip.quantize_q8_0(&xbuf, &d0, &q0, rows * n_in).unwrap();
@@ -357,21 +356,21 @@ fn the_row_batched_graph_kernels_equal_one_token_launches() {
 fn matvec_time_by_token_rows() {
     let Some(hip) = hip_or_skip() else { return };
     let mut rng = Rng::new(3);
-    for (ty, wk, n_in, n_out) in [
-        (GgmlType::Q2K, WeightKind::Q2K, 2048usize, 6144usize),
-        (GgmlType::Q3K, WeightKind::Q3K, 2048, 6144),
-        (GgmlType::Q4K, WeightKind::Q4K, 2048, 6144),
-        (GgmlType::Q5K, WeightKind::Q5K, 2048, 6144),
-        (GgmlType::Q6K, WeightKind::Q6K, 2048, 6144),
-        (GgmlType::Iq2Xxs, WeightKind::Iq2Xxs, 2048, 6144),
-        (GgmlType::Iq3Xxs, WeightKind::Iq3Xxs, 2048, 6144),
-        (GgmlType::Iq2S, WeightKind::Iq2S, 2048, 6144),
-        (GgmlType::Iq3S, WeightKind::Iq3S, 2048, 6144),
-        (GgmlType::Iq1M, WeightKind::Iq1M, 2048, 6144),
-        (GgmlType::Iq4Xs, WeightKind::Iq4Xs, 2048, 6144),
-        (GgmlType::Q8_0, WeightKind::Q8_0, 2048, 6144),
+    for (ty, n_in, n_out) in [
+        (GgmlType::Q2K, 2048usize, 6144usize),
+        (GgmlType::Q3K, 2048, 6144),
+        (GgmlType::Q4K, 2048, 6144),
+        (GgmlType::Q5K, 2048, 6144),
+        (GgmlType::Q6K, 2048, 6144),
+        (GgmlType::Iq2Xxs, 2048, 6144),
+        (GgmlType::Iq3Xxs, 2048, 6144),
+        (GgmlType::Iq2S, 2048, 6144),
+        (GgmlType::Iq3S, 2048, 6144),
+        (GgmlType::Iq1M, 2048, 6144),
+        (GgmlType::Iq4Xs, 2048, 6144),
+        (GgmlType::Q8_0, 2048, 6144),
     ] {
-        let w = kquant_rows(&mut rng, wk, n_out, n_in, 0.05);
+        let w = kquant_rows(&mut rng, ty, n_out, n_in, 0.05);
         let wbuf = hip.buffer(&w).unwrap();
         for rows in [1usize, 16] {
             let x: Vec<f32> = (0..rows * n_in).map(|_| rng.unit()).collect();
@@ -419,12 +418,9 @@ fn matvec_time_by_token_rows() {
 fn the_tiled_q4_k_q5_k_matvec_equals_one_row_launches() {
     let Some(hip) = hip_or_skip() else { return };
     let mut rng = Rng::new(0x71ED);
-    for (ty, wk) in [
-        (GgmlType::Q4K, WeightKind::Q4K),
-        (GgmlType::Q5K, WeightKind::Q5K),
-    ] {
+    for ty in [GgmlType::Q4K, GgmlType::Q5K] {
         for (n_in, n_out) in [(256usize, 7usize), (768, 77), (2048, 130)] {
-            let w = kquant_rows(&mut rng, wk, n_out, n_in, 0.05);
+            let w = kquant_rows(&mut rng, ty, n_out, n_in, 0.05);
             let wbuf = hip.buffer(&w).unwrap();
             for rows in [2usize, 3, 4, 5, 8, 9, 16] {
                 let x: Vec<f32> = (0..rows * n_in).map(|_| rng.unit() * 2.0).collect();

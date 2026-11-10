@@ -3,11 +3,10 @@
 
 #![allow(missing_docs)]
 
-#[path = "../../strata-gpu/tests/common/fixture.rs"]
-mod fixture;
+use common::device::fixture;
 
 mod common;
-use common::{Rng, hip_or_skip_named};
+use common::hip_or_skip_named;
 use fixture::{Cfg, Family};
 use strata_gguf::{GgmlType, GgufSet};
 

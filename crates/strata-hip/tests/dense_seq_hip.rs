@@ -2,11 +2,10 @@
 //! bytes (S19-R101/R103 on the HIP path). Every comparison is bit-exact: the same model, the same arithmetic.
 #![allow(missing_docs)]
 
-#[path = "../../strata-gpu/tests/common/fixture.rs"]
-mod fixture;
+use common::device::fixture;
 
 mod common;
-use common::{Rng, hip_or_skip_device_named};
+use common::hip_or_skip_device_named;
 use fixture::{Cfg, Family};
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};

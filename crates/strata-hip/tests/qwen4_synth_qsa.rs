@@ -3,11 +3,10 @@
 //! against the CPU reference (spec S11-R013, ADR 0019).
 #![allow(missing_docs)]
 
-#[path = "../../strata-gpu/tests/common/qwen4.rs"]
-mod qwen4;
+use common::device::qwen4;
 
 mod common;
-use common::{Rng, argmax, kquant_rows};
+use common::argmax;
 use qwen4::{Cfg4, Kinds4};
 use strata_engine::model4::Qwen4Exp;
 use strata_engine::qsa::selection;

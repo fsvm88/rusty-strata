@@ -11,12 +11,12 @@ use strata_gguf::Value;
 use strata_server::engine::{Engine, GenRequest};
 use strata_server::hip::{HipEngine, HipOptions};
 
-#[path = "../../strata-gpu/tests/common/mod.rs"]
-mod gpu_common;
+#[path = "../../strata-engine/tests/common/device/mod.rs"]
+mod device;
 
 use common::generation::request_default;
 use common::meta::sized_tokenizer_meta;
-use gpu_common::fixture::{self, Cfg, Family};
+use device::fixture::{self, Cfg, Family};
 
 fn model_file(dir: &std::path::Path, family: Family, seed: u64) -> std::path::PathBuf {
     let cfg = Cfg {
@@ -352,7 +352,7 @@ fn byte_tokenizer_meta() -> Vec<(String, Value)> {
 }
 
 fn recurrent_files(dir: &std::path::Path) -> Vec<(&'static str, std::path::PathBuf)> {
-    use gpu_common::{qwen4, qwen35};
+    use device::{qwen4, qwen35};
     let q4 = qwen4::Cfg4 {
         vocab: 256,
         extra_meta: byte_tokenizer_meta(),
@@ -464,7 +464,7 @@ fn the_recurrent_models_reuse_sessions_roll_back_drafts_and_keep_slots() {
 // covers S19-R116
 #[test]
 fn mtp_drafts_on_a_hip_qwen4exp_engine_do_not_change_the_text() {
-    use gpu_common::qwen4;
+    use device::qwen4;
     if !strata_hip::Hip::is_available() {
         eprintln!("SKIP: no HIP device");
         return;

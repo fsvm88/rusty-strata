@@ -15,15 +15,10 @@
 
 #![allow(missing_docs)]
 
-#[path = "../../strata-gpu/tests/common/fixture.rs"]
-mod fixture;
-#[path = "../../strata-gpu/tests/common/qwen35.rs"]
-mod qwen35;
-#[path = "../../strata-gpu/tests/common/qwen4.rs"]
-mod qwen4;
+use common::device::fixture;
 
 mod common;
-use common::{ARCHS, Arch, CTX, PREFILL, Quant, Rng, f32_bytes, hip_enabled_for};
+use common::{ARCHS, Arch, CTX, PREFILL, Quant, Rng, f32_bytes, hip_enabled_for, kquant_rows};
 #[path = "common/expert.rs"]
 mod expert;
 use expert::fixture_set;
@@ -33,7 +28,6 @@ use fixture::{Cfg, Family};
 
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
-use strata_gpu::WeightKind;
 use strata_hip::model4::HipQwen4;
 use strata_hip::model35::HipQwen35;
 use strata_hip::moe::{HipMoe, MoeFamily};
@@ -355,86 +349,21 @@ fn the_expert_bucketed_prefill_reads_the_table_too() {
 /// `n` values of `ty` in `rows` rows of `cols`: random, with the scales the kernels need to stay finite.
 fn weight_bytes(rng: &mut Rng, ty: GgmlType, rows: usize, cols: usize) -> Vec<u8> {
     let n = rows * cols;
-    let wk = match ty {
-        GgmlType::F32 => return (0..n).flat_map(|_| rng.unit().to_le_bytes()).collect(),
-        GgmlType::F16 => {
-            return (0..n)
-                .flat_map(|_| strata_gguf::f32_to_f16(rng.unit()).to_le_bytes())
-                .collect();
-        }
-        GgmlType::Bf16 => {
-            return (0..n)
-                .flat_map(|_| ((rng.unit().to_bits() >> 16) as u16).to_le_bytes())
-                .collect();
-        }
-        GgmlType::Q8_0 => WeightKind::Q8_0,
-        GgmlType::Q2_0 => WeightKind::Q2_0,
-        GgmlType::Iq4Nl => WeightKind::Iq4Nl,
-        GgmlType::Iq4Xs => WeightKind::Iq4Xs,
-        GgmlType::Q2K => WeightKind::Q2K,
-        GgmlType::Q3K => WeightKind::Q3K,
-        GgmlType::Q4K => WeightKind::Q4K,
-        GgmlType::Q5K => WeightKind::Q5K,
-        GgmlType::Q6K => WeightKind::Q6K,
-        GgmlType::Iq2Xxs => WeightKind::Iq2Xxs,
-        GgmlType::Iq3Xxs => WeightKind::Iq3Xxs,
-        GgmlType::Iq2S => WeightKind::Iq2S,
-        GgmlType::Iq3S => WeightKind::Iq3S,
-        GgmlType::Iq1M => WeightKind::Iq1M,
+    match ty {
+        GgmlType::F32 => (0..n).flat_map(|_| rng.unit().to_le_bytes()).collect(),
+        GgmlType::F16 => (0..n)
+            .flat_map(|_| strata_gguf::f32_to_f16(rng.unit()).to_le_bytes())
+            .collect(),
+        GgmlType::Bf16 => (0..n)
+            .flat_map(|_| ((rng.unit().to_bits() >> 16) as u16).to_le_bytes())
+            .collect(),
         GgmlType::Mxfp4 => unreachable!("MXFP4 has no HIP kernel"),
         GgmlType::I32 => unreachable!("an integer table has no HIP kernel"),
         GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Iq1S => {
             unreachable!("the legacy blocks have no HIP kernel (S01-R030)")
         }
-    };
-    kquant_rows(rng, wk, rows, cols, 0.05)
-}
-
-/// The block bytes of K-quant and IQ rows (the generator of `exact_kernels_hip.rs`, with finite scales).
-fn kquant_rows(rng: &mut Rng, kind: WeightKind, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
-    let bb = kind.block_bytes();
-    let scale_at: &[usize] = match kind {
-        WeightKind::F32 => &[],
-        WeightKind::Q8_0
-        | WeightKind::Q2_0
-        | WeightKind::Iq4Nl
-        | WeightKind::Iq2S
-        | WeightKind::Iq2Xxs
-        | WeightKind::Iq3Xxs
-        | WeightKind::Iq3S
-        | WeightKind::Iq4Xs => &[0],
-        WeightKind::Iq1M => &[],
-        WeightKind::Q4K | WeightKind::Q5K => &[0, 2],
-        WeightKind::Q6K => &[208],
-        WeightKind::Q2K => &[80, 82],
-        WeightKind::Q3K => &[108],
-    };
-    let blocks = rows * cols / kind.block();
-    let mut out = Vec::with_capacity(blocks * bb);
-    for _ in 0..blocks {
-        let start = out.len();
-        out.resize(start + bb, 0);
-        for b in &mut out[start..] {
-            *b = rng.byte();
-        }
-        for &at in scale_at {
-            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
-            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
-            out[start + at..start + at + 2]
-                .copy_from_slice(&strata_gguf::f32_to_f16(d).to_le_bytes());
-        }
-        if kind == WeightKind::Iq1M {
-            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
-            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
-            let bits = u32::from(strata_gguf::f32_to_f16(d));
-            for k in 0..4 {
-                let at = start + 49 + 2 * k;
-                let nib = ((bits >> (4 * k)) & 0xF) as u8;
-                out[at] = (out[at] & 0x0F) | (nib << 4);
-            }
-        }
+        _ => kquant_rows(rng, ty, rows, cols, 0.05),
     }
-    out
 }
 
 /// A derangement of `0..n` from a seed: one cycle through a shuffled order, so no expert stays in its slot.

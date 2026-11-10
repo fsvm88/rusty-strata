@@ -175,7 +175,7 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
         q,
     );
 
-    let mix = c.proj_type.unwrap_or(c.kinds.mix.ggml());
+    let mix = c.proj_type.unwrap_or(c.kinds.mix);
     let half = c.half;
     let (nh, nkv, hd) = (c.nh as u64, c.nkv as u64, c.hd as u64);
     for il in 0..c.n_layer {
@@ -353,7 +353,7 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
             &mut r,
             t("ffn_gate_exps.weight"),
             &[e, ff, ne],
-            kd.exp_gu.ggml(),
+            kd.exp_gu,
             (0.0, 0.0),
             q,
         );
@@ -362,7 +362,7 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
             &mut r,
             t("ffn_up_exps.weight"),
             &[e, ff, ne],
-            kd.exp_gu.ggml(),
+            kd.exp_gu,
             (0.0, 0.0),
             q,
         );
@@ -371,7 +371,7 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
             &mut r,
             t("ffn_down_exps.weight"),
             &[ff, e, ne],
-            kd.exp_down.ggml(),
+            kd.exp_down,
             (0.0, 0.0),
             q,
         );
@@ -380,7 +380,7 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
             &mut r,
             t("ffn_gate_shexp.weight"),
             &[e, shff],
-            kd.sh_gu.ggml(),
+            kd.sh_gu,
             (0.0, 0.0),
             q,
         );
@@ -389,7 +389,7 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
             &mut r,
             t("ffn_up_shexp.weight"),
             &[e, shff],
-            kd.sh_gu.ggml(),
+            kd.sh_gu,
             (0.0, 0.0),
             q,
         );
@@ -398,7 +398,7 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
             &mut r,
             t("ffn_down_shexp.weight"),
             &[shff, e],
-            kd.sh_down.ggml(),
+            kd.sh_down,
             (0.0, 0.0),
             q,
         );

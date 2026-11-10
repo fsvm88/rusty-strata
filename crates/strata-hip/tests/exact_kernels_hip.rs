@@ -9,7 +9,6 @@ mod common;
 use common::{Rng, f32_bytes, hip_or_skip, kquant_rows};
 use strata_engine::linear::Matrix;
 use strata_gguf::GgmlType;
-use strata_gpu::WeightKind;
 
 /// The CPU's Q8_K activation as the device's two arrays.
 fn cpu_q8k(x: &[f32]) -> (Vec<u8>, Vec<u8>) {
@@ -27,20 +26,20 @@ fn cpu_q8k(x: &[f32]) -> (Vec<u8>, Vec<u8>) {
 fn the_q8k_quantiser_and_every_k_quant_matvec_are_the_cpu_engines_bit_for_bit() {
     let Some(hip) = hip_or_skip() else { return };
     let kinds = [
-        (GgmlType::Q2K, WeightKind::Q2K),
-        (GgmlType::Q3K, WeightKind::Q3K),
-        (GgmlType::Q4K, WeightKind::Q4K),
-        (GgmlType::Q5K, WeightKind::Q5K),
-        (GgmlType::Q6K, WeightKind::Q6K),
-        (GgmlType::Iq2Xxs, WeightKind::Iq2Xxs),
-        (GgmlType::Iq3Xxs, WeightKind::Iq3Xxs),
-        (GgmlType::Iq2S, WeightKind::Iq2S),
-        (GgmlType::Iq3S, WeightKind::Iq3S),
-        (GgmlType::Iq1M, WeightKind::Iq1M),
+        GgmlType::Q2K,
+        GgmlType::Q3K,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+        GgmlType::Iq2Xxs,
+        GgmlType::Iq3Xxs,
+        GgmlType::Iq2S,
+        GgmlType::Iq3S,
+        GgmlType::Iq1M,
     ];
     let mut rng = Rng::new(0xC0FFEE);
     let mut checks = 0usize;
-    for (ty, wk) in kinds {
+    for ty in kinds {
         // (cols, rows): 1, 2, 3, 8, 16 and 40 blocks per row; row counts that do not divide the workgroup
         for (cols, rows) in [
             (256usize, 5usize),
@@ -50,7 +49,7 @@ fn the_q8k_quantiser_and_every_k_quant_matvec_are_the_cpu_engines_bit_for_bit() 
             (4096, 40),
             (10240, 9),
         ] {
-            let w = kquant_rows(&mut rng, wk, rows, cols, 0.05);
+            let w = kquant_rows(&mut rng, ty, rows, cols, 0.05);
             let wbuf = hip.buffer(&w).unwrap();
             let x: Vec<f32> = (0..cols).map(|_| rng.unit() * 3.0).collect();
             let xbuf = hip.buffer(&f32_bytes(&x)).unwrap();
@@ -192,11 +191,7 @@ fn iq4_xs_iq4_nl_and_q2_0_matvecs_are_the_cpu_engines_bit_for_bit() {
     use strata_hip::{RowSel, RowsAct};
     let Some(hip) = hip_or_skip() else { return };
     let mut rng = Rng::new(0x1A4);
-    for (ty, wk) in [
-        (GgmlType::Iq4Xs, WeightKind::Iq4Xs),
-        (GgmlType::Iq4Nl, WeightKind::Iq4Nl),
-        (GgmlType::Q2_0, WeightKind::Q2_0),
-    ] {
+    for ty in [GgmlType::Iq4Xs, GgmlType::Iq4Nl, GgmlType::Q2_0] {
         // columns: one block to many; rows that do not divide the workgroup
         for (cols, rows) in [
             (256usize, 5usize),
@@ -205,7 +200,7 @@ fn iq4_xs_iq4_nl_and_q2_0_matvecs_are_the_cpu_engines_bit_for_bit() {
             (2048, 40),
             (9216, 9),
         ] {
-            let w = kquant_rows(&mut rng, wk, rows, cols, 0.05);
+            let w = kquant_rows(&mut rng, ty, rows, cols, 0.05);
             let x: Vec<f32> = (0..cols).map(|_| rng.unit() * 3.0).collect();
             let mut want = vec![0f32; rows];
             Matrix::new(&w, ty, rows, cols)

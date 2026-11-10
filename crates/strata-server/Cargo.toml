@@ -37,7 +37,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 ureq = "3"
 
 [dev-dependencies]
-# the synthetic qwen35moe/qwen4exp fixture writers of the HIP engine tests (strata-gpu/tests/common)
+# the wgpu engine tests (gpu_*) include strata-gpu test helpers and open a device
 strata-gpu = { path = "../strata-gpu" }
 http-body-util = "0.1.3"
 tempfile = "3.22.0"

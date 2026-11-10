@@ -5,11 +5,10 @@
 
 #![allow(missing_docs)]
 
-#[path = "../../strata-gpu/tests/common/fixture.rs"]
-mod fixture;
+use common::device::fixture;
 
 mod common;
-use common::{Rng, argmax_best, hip_or_skip_device_named};
+use common::{argmax_best, hip_or_skip_device_named};
 use fixture::{Cfg, Family};
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgmlType;

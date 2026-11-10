@@ -3,7 +3,6 @@
 
 use strata_engine::expert_plan::Profile;
 use strata_gguf::GgufSet;
-use strata_gpu::WeightKind;
 use strata_hip::Hip;
 use strata_hip::expert_place::PlacementReport;
 
@@ -35,25 +34,11 @@ pub fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-/// xorshift64*: the GPU fixture suite's generator.
-pub struct Rng(pub u64);
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-    pub fn byte(&mut self) -> u8 {
-        (self.next_u64() >> 56) as u8
-    }
-    pub fn unit(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-}
+/// The synthetic GGUF writers and their generator (ADR 0026 stage 1: neutral, shared with strata-gpu's tests).
+#[path = "../../../strata-engine/tests/common/device/mod.rs"]
+pub mod device;
+#[allow(unused_imports)]
+pub use device::{Rng, kquant_rows};
 
 pub fn hip_or_skip_device_named(test: &str) -> Option<Hip> {
     if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") {
@@ -65,59 +50,6 @@ pub fn hip_or_skip_device_named(test: &str) -> Option<Hip> {
         return None;
     }
     Some(Hip::open().expect("HIP device opens"))
-}
-
-pub fn kquant_rows(
-    rng: &mut Rng,
-    kind: strata_gpu::WeightKind,
-    rows: usize,
-    cols: usize,
-    scale: f32,
-) -> Vec<u8> {
-    use strata_gpu::WeightKind;
-    let bb = kind.block_bytes();
-    let scale_at: &[usize] = match kind {
-        WeightKind::F32 => &[],
-        WeightKind::Q8_0
-        | WeightKind::Q2_0
-        | WeightKind::Iq4Nl
-        | WeightKind::Iq2S
-        | WeightKind::Iq2Xxs
-        | WeightKind::Iq3Xxs
-        | WeightKind::Iq3S
-        | WeightKind::Iq4Xs => &[0],
-        WeightKind::Iq1M => &[],
-        WeightKind::Q4K | WeightKind::Q5K => &[0, 2],
-        WeightKind::Q6K => &[208],
-        WeightKind::Q2K => &[80, 82],
-        WeightKind::Q3K => &[108],
-    };
-    let blocks = rows * cols / kind.block();
-    let mut out = Vec::with_capacity(blocks * bb);
-    for _ in 0..blocks {
-        let start = out.len();
-        out.resize(start + bb, 0);
-        for b in &mut out[start..] {
-            *b = rng.byte();
-        }
-        for &at in scale_at {
-            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
-            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
-            out[start + at..start + at + 2]
-                .copy_from_slice(&strata_gguf::f32_to_f16(d).to_le_bytes());
-        }
-        if kind == WeightKind::Iq1M {
-            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
-            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
-            let bits = u32::from(strata_gguf::f32_to_f16(d));
-            for k in 0..4 {
-                let at = start + 49 + 2 * k;
-                let nib = ((bits >> (4 * k)) & 0xF) as u8;
-                out[at] = (out[at] & 0x0F) | (nib << 4);
-            }
-        }
-    }
-    out
 }
 
 pub fn hip_enabled_for(test: &str) -> bool {
@@ -189,84 +121,6 @@ pub fn load_hip(spec: &Spec) -> Hip {
         hip.set_expert_segment_bytes(*segment);
     }
     hip
-}
-
-/// xorshift64*: the GPU fixture suite's generator (the fixture reads it as `super::RngBelow`).
-pub struct RngBelow(pub u64);
-impl RngBelow {
-    pub fn new(seed: u64) -> Self {
-        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-    pub fn below(&mut self, n: u64) -> u64 {
-        self.next_u64() % n.max(1)
-    }
-    pub fn byte(&mut self) -> u8 {
-        (self.next_u64() >> 56) as u8
-    }
-    /// A uniform value in -1..1 (the fixtures' generator).
-    pub fn unit(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-}
-
-/// The block bytes of K-quant and IQ rows (read by the fixtures as `super::kquant_rows_expert`; the generator of
-/// `expert_swap_hip.rs`).
-pub fn kquant_rows_expert(
-    rng: &mut RngBelow,
-    kind: WeightKind,
-    rows: usize,
-    cols: usize,
-    scale: f32,
-) -> Vec<u8> {
-    let bb = kind.block_bytes();
-    let scale_at: &[usize] = match kind {
-        WeightKind::F32 => &[],
-        WeightKind::Q8_0
-        | WeightKind::Q2_0
-        | WeightKind::Iq4Nl
-        | WeightKind::Iq2S
-        | WeightKind::Iq2Xxs
-        | WeightKind::Iq3Xxs
-        | WeightKind::Iq3S
-        | WeightKind::Iq4Xs => &[0],
-        WeightKind::Iq1M => &[],
-        WeightKind::Q4K | WeightKind::Q5K => &[0, 2],
-        WeightKind::Q6K => &[208],
-        WeightKind::Q2K => &[80, 82],
-        WeightKind::Q3K => &[108],
-    };
-    let blocks = rows * cols / kind.block();
-    let mut out = Vec::with_capacity(blocks * bb);
-    for _ in 0..blocks {
-        let start = out.len();
-        out.resize(start + bb, 0);
-        for b in &mut out[start..] {
-            *b = rng.byte();
-        }
-        for &at in scale_at {
-            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
-            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
-            out[start + at..start + at + 2]
-                .copy_from_slice(&strata_gguf::f32_to_f16(d).to_le_bytes());
-        }
-        if kind == WeightKind::Iq1M {
-            let mag = scale * (0.5 + 0.5 * rng.unit().abs());
-            let d = if rng.byte() & 1 == 0 { mag } else { -mag };
-            let bits = u32::from(strata_gguf::f32_to_f16(d));
-            for k in 0..4 {
-                let at = start + 49 + 2 * k;
-                let nib = ((bits >> (4 * k)) & 0xF) as u8;
-                out[at] = (out[at] & 0x0F) | (nib << 4);
-            }
-        }
-    }
-    out
 }
 
 /// Experts per layer of the fixture (the routed tensors' third dimension).

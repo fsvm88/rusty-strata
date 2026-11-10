@@ -1,6 +1,6 @@
 # 0026 - One host layer over two device backends (`strata-gpu` and `strata-hip` stay separate crates)
 
-Status: accepted (user: "I agree, lets produce the ADR for option 3. I'll code it separately afterwards"). **Nothing in this ADR is built.** It closes the open decision of `research/refactor-survey.md` section 5 (cluster H); the facts behind it are recorded there.
+Status: accepted (user: "I agree, lets produce the ADR for option 3. I'll code it separately afterwards"). **Stage 1 is built (below); stages 2-4 are not.** It closes the open decision of `research/refactor-survey.md` section 5 (cluster H); the facts behind it are recorded there.
 
 ## Decision
 
@@ -12,6 +12,8 @@ Status: accepted (user: "I agree, lets produce the ADR for option 3. I'll code i
 - The synthetic GGUF writers `strata-gpu/tests/common/{fixture,qwen35,qwen4}.rs` and the helpers they need (`Rng`, `kquant_rows`, `q8_0_rows`) move to `crates/strata-engine/tests/common/device/`, next to the engine fixture writers whose tensor layouts they follow. They keep being included by `#[path]`, as today; no new crate.
 - The writers take `strata_gguf::GgmlType` instead of `strata_gpu::WeightKind`. `WeightKind` stays a wgpu-private type; the HIP tests that name it (`common/mod.rs`, `exact_kernels_hip.rs`, `rows_hip.rs`, `expert_table_hip.rs`, `expert_place_hip.rs`) switch to `GgmlType`.
 - Result to check: `strata-hip` has no dev-dependency on `strata-gpu`, and `strata-server`'s dev-dependency on it is needed only by the `gpu_*` tests.
+
+**Stage 1 built.** The writers (`fixture.rs`, `qwen35.rs`, `qwen4.rs`) and one `Rng` (now with `below`) and `kquant_rows(GgmlType, ..)` are `crates/strata-engine/tests/common/device/`; `strata-gpu`'s test `common` includes them by `#[path]` and re-exports them (its `kquant_rows` is a thin `WeightKind` wrapper). Four private copies of `kquant_rows` and three of the xorshift `Rng` in the HIP tests are gone, and the `(GgmlType, WeightKind)` pairs in `exact_kernels_hip.rs`/`rows_hip.rs` are `GgmlType` only. `strata-hip` has no dev-dependency on `strata-gpu` any more; `strata-server` keeps it for the `gpu_*` tests only (`hip_backed.rs` and `hip_expert_tier.rs` use the neutral module). Gate: `scripts/ci.sh` exit 0; `cargo nextest list --workspace` identical before and after (1460 lines); `spec-coverage` output identical; the default-feature list before/after for the device-feature build was not captured (a baseline build ran out of disk quota), but the 621-test device run passes. Synthetic only: the touched tests use fixtures, no real model.
 
 ### Stage 2: shared small types (no behaviour change)
 

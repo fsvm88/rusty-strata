@@ -5,11 +5,10 @@
 
 #![allow(missing_docs)]
 
-#[path = "../../strata-gpu/tests/common/fixture.rs"]
-mod fixture;
+use common::device::fixture;
 
 mod common;
-use common::{Rng, hip_enabled_for};
+use common::hip_enabled_for;
 use fixture::{Cfg, Family};
 use strata_gguf::{GgmlType, GgufSet};
 use strata_hip::moe::{HipMoe, MoeFamily};

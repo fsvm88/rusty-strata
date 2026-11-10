@@ -20,16 +20,8 @@
 
 #![allow(missing_docs)]
 
-#[path = "../../strata-gpu/tests/common/fixture.rs"]
-mod fixture;
-#[path = "../../strata-gpu/tests/common/qwen35.rs"]
-mod qwen35;
-#[path = "../../strata-gpu/tests/common/qwen4.rs"]
-mod qwen4;
-
 mod common;
-use common::RngBelow as Rng;
-use common::kquant_rows_expert as kquant_rows;
+use common::Rng;
 use common::{
     ARCHS, Arch, CTX, MatCheck, Quant, Spec, hip_enabled_for, host_bytes, load_hip,
     mask_from_tables, mask_of, mat_checks, n_experts, profile_of, same_logits, slot_bytes,
