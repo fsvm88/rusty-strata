@@ -54,3 +54,14 @@ indexer width and then divides by zero for a cache with no layers (the synthetic
 synthetic files do not). The fixtures `deepseek41_synth_*` need no patch. The gpt-oss, deepseek2 and deepseek32 fixtures were not re-checked
 against master; their real-file runs used the old build.
 
+**Follow-up on the V4 YaRN difference.** Re-checked the synthetic gpt-oss (3 cases), deepseek2 (4) and deepseek32 (2) fixtures
+against master: all 9 are bit-identical (0.0 difference), so only `deepseek4` moved between the two libllama builds. A per-layer trace of the
+300-token synthetic decode (`tools/oracle/oracle_trace_long.c`, old fork against master) shows: layer 0 (no compression, plain rope) is
+bit-identical at every position in both cases; without YaRN the compressing layers differ by up to 3.8e-6 relative from position 9 on (where the
+indexer selection starts); with YaRN they differ by up to 7.5e-5, **from position 1 or 2 on**, before any compressed block exists, so in plain
+window attention on a layer that uses the compress rope. Ruled out: the rope kernel (`ggml_rope_ext` with a tail offset and YaRN, forward and
+`ggml_rope_ext_back`, bit-identical in both builds on a standalone check), the derived parameters (frequency base and scale, original context,
+log-multiplier: identical in the context logs), and the beta defaults (explicit `yarn_beta_fast/slow` change nothing). The difference is
+rounding-scale, not a different rule, and the exact operation was not identified; the engine keeps agreeing with the older build (9e-6) and with
+the real V4-Flash file (YaRN factor 16) within its sensitivity.
+
