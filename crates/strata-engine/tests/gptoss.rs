@@ -520,3 +520,38 @@ fn a_batch_pass_notes_its_embed_layers_and_head_time_and_a_refused_pass_notes_no
         assert_eq!(strata_engine::phases::take(), [0.0; 3], "take clears");
     });
 }
+
+// covers S17e-R005
+#[test]
+fn a_chunk_longer_than_the_internal_chunk_is_bit_identical_to_token_by_token() {
+    // 300 tokens cross the internal chunk of 128 rows twice, and the window of 4 positions slides many times; the MXFP4
+    // model also runs the quantised expert path through `matmul`
+    let toks: Vec<u32> = (0..300u32).map(|i| (i * 31 + 7) % N_VOCAB as u32).collect();
+    for opts in [
+        GptOssOpts::default(),
+        GptOssOpts {
+            mxfp4: true,
+            ..GptOssOpts::default()
+        },
+    ] {
+        let bytes = common::tiny_gptoss_opts(11, &opts);
+        with_model(&bytes, |m| {
+            let mut one = m.new_state();
+            let want = token_by_token(m, &mut one, &toks);
+            let mut st = m.new_state();
+            let all = m.forward_batch_all(&mut st, &toks).unwrap();
+            for (i, w) in want.iter().enumerate() {
+                assert_eq!(
+                    bits(&all[i * N_VOCAB..(i + 1) * N_VOCAB]),
+                    bits(w),
+                    "row {i} (mxfp4 {})",
+                    opts.mxfp4
+                );
+            }
+            // the states agree too: continuing from either gives the same logits
+            let a = m.forward(&mut one, 3).unwrap();
+            let b = m.forward(&mut st, 3).unwrap();
+            assert_eq!(bits(&a), bits(&b));
+        });
+    }
+}
