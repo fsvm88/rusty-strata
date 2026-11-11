@@ -32,6 +32,7 @@ fn the_q8k_quantiser_and_every_k_quant_matvec_are_the_cpu_engines_bit_for_bit() 
         GgmlType::Q5K,
         GgmlType::Q6K,
         GgmlType::Iq2Xxs,
+        GgmlType::Iq2Xs,
         GgmlType::Iq3Xxs,
         GgmlType::Iq2S,
         GgmlType::Iq3S,

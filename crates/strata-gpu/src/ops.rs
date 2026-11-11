@@ -27,6 +27,8 @@ pub enum EmbedKind {
     Iq2S,
     /// IQ2_XXS blocks of 256 values (66 bytes each).
     Iq2Xxs,
+    /// IQ2_XS blocks of 256 values (74 bytes each).
+    Iq2Xs,
     /// IQ3_XXS blocks of 256 values (98 bytes each).
     Iq3Xxs,
     /// IQ3_S blocks of 256 values (110 bytes each).
@@ -62,6 +64,7 @@ impl EmbedKind {
             GgmlType::Iq4Nl => Some(Self::Iq4Nl),
             GgmlType::Iq2S => Some(Self::Iq2S),
             GgmlType::Iq2Xxs => Some(Self::Iq2Xxs),
+            GgmlType::Iq2Xs => Some(Self::Iq2Xs),
             GgmlType::Iq3Xxs => Some(Self::Iq3Xxs),
             GgmlType::Iq3S => Some(Self::Iq3S),
             GgmlType::Iq1M => Some(Self::Iq1M),
@@ -95,6 +98,7 @@ impl EmbedKind {
             Self::Q2_0 => e / 64 * 18,
             Self::Iq2S => e / 256 * 82,
             Self::Iq2Xxs => e / 256 * 66,
+            Self::Iq2Xs => e / 256 * 74,
             Self::Iq3Xxs => e / 256 * 98,
             Self::Iq3S => e / 256 * 110,
             Self::Iq1M => e / 256 * 56,
@@ -118,6 +122,7 @@ impl EmbedKind {
             Self::Iq4Nl => Some(WeightKind::Iq4Nl),
             Self::Iq2S => Some(WeightKind::Iq2S),
             Self::Iq2Xxs => Some(WeightKind::Iq2Xxs),
+            Self::Iq2Xs => Some(WeightKind::Iq2Xs),
             Self::Iq3Xxs => Some(WeightKind::Iq3Xxs),
             Self::Iq3S => Some(WeightKind::Iq3S),
             Self::Iq1M => Some(WeightKind::Iq1M),
@@ -138,6 +143,7 @@ impl EmbedKind {
         match self {
             Self::Iq2S => &[(6, Table::Iq2sGrid)],
             Self::Iq2Xxs => &[(6, Table::Iq2xxsGrid), (7, Table::KSigns)],
+            Self::Iq2Xs => &[(6, Table::Iq2xsGrid), (7, Table::KSigns)],
             Self::Iq3Xxs => &[(6, Table::Iq3xxsGrid), (7, Table::KSigns)],
             Self::Iq3S => &[(6, Table::Iq3sGrid)],
             Self::Iq1M => &[(6, Table::Iq1sGrid)],
@@ -165,6 +171,7 @@ impl EmbedKind {
             Self::Iq4Xs => 14,
             Self::Q2K => 15,
             Self::Q3K => 16,
+            Self::Iq2Xs => 17,
         }
     }
 }
@@ -228,6 +235,7 @@ pub struct Ops<'g> {
     gather_q2_0: wgpu::ComputePipeline,
     gather_iq4_nl: wgpu::ComputePipeline,
     gather_iq2_s: wgpu::ComputePipeline,
+    gather_iq2_xs: wgpu::ComputePipeline,
     gather_iq2_xxs: wgpu::ComputePipeline,
     gather_iq3_xxs: wgpu::ComputePipeline,
     gather_iq3_s: wgpu::ComputePipeline,
@@ -238,6 +246,7 @@ pub struct Ops<'g> {
     gather_t_q2_0: wgpu::ComputePipeline,
     gather_t_iq4_nl: wgpu::ComputePipeline,
     gather_t_iq2_s: wgpu::ComputePipeline,
+    gather_t_iq2_xs: wgpu::ComputePipeline,
     gather_t_iq2_xxs: wgpu::ComputePipeline,
     gather_t_iq3_xxs: wgpu::ComputePipeline,
     gather_t_iq3_s: wgpu::ComputePipeline,
@@ -560,6 +569,12 @@ impl<'g> Ops<'g> {
                 &gather_item_src(include_str!("shaders/gq_iq2_s.wgsl")),
                 "main",
             ),
+            gather_iq2_xs: pipeline(
+                gpu,
+                "gather_iq2_xs",
+                &gather_item_src(include_str!("shaders/gq_iq2_xs.wgsl")),
+                "main",
+            ),
             gather_iq2_xxs: pipeline(
                 gpu,
                 "gather_iq2_xxs",
@@ -618,6 +633,12 @@ impl<'g> Ops<'g> {
                 gpu,
                 "gather_t_iq2_s",
                 &gather_item_t_src(include_str!("shaders/gq_iq2_s.wgsl")),
+                "main",
+            ),
+            gather_t_iq2_xs: pipeline(
+                gpu,
+                "gather_t_iq2_xs",
+                &gather_item_t_src(include_str!("shaders/gq_iq2_xs.wgsl")),
                 "main",
             ),
             gather_t_iq2_xxs: pipeline(
@@ -828,6 +849,7 @@ impl<'g> Ops<'g> {
             EmbedKind::Iq4Nl => &self.gather_iq4_nl,
             EmbedKind::Iq2S => &self.gather_iq2_s,
             EmbedKind::Iq2Xxs => &self.gather_iq2_xxs,
+            EmbedKind::Iq2Xs => &self.gather_iq2_xs,
             EmbedKind::Iq3Xxs => &self.gather_iq3_xxs,
             EmbedKind::Iq3S => &self.gather_iq3_s,
             EmbedKind::Iq1M => &self.gather_iq1_m,
@@ -870,6 +892,7 @@ impl<'g> Ops<'g> {
             EmbedKind::Iq4Nl => &self.gather_t_iq4_nl,
             EmbedKind::Iq2S => &self.gather_t_iq2_s,
             EmbedKind::Iq2Xxs => &self.gather_t_iq2_xxs,
+            EmbedKind::Iq2Xs => &self.gather_t_iq2_xs,
             EmbedKind::Iq3Xxs => &self.gather_t_iq3_xxs,
             EmbedKind::Iq3S => &self.gather_t_iq3_s,
             EmbedKind::Iq1M => &self.gather_t_iq1_m,

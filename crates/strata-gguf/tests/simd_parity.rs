@@ -10,7 +10,7 @@ use strata_gguf::vecdot::{
 use strata_gguf::{GgmlType, dequantize_row, f32_to_f16};
 
 /// Types with an AVX2 kernel: the Q8_K-activation types, then the Q8_0-activation types.
-const SIMD_TYPES: [GgmlType; 18] = [
+const SIMD_TYPES: [GgmlType; 19] = [
     GgmlType::Q2K,
     GgmlType::Q3K,
     GgmlType::Q4K,
@@ -18,6 +18,7 @@ const SIMD_TYPES: [GgmlType; 18] = [
     GgmlType::Q6K,
     GgmlType::Iq4Xs,
     GgmlType::Iq2Xxs,
+    GgmlType::Iq2Xs,
     GgmlType::Iq3Xxs,
     GgmlType::Iq2S,
     GgmlType::Iq3S,

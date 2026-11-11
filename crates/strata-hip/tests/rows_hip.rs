@@ -363,6 +363,7 @@ fn matvec_time_by_token_rows() {
         (GgmlType::Q5K, 2048, 6144),
         (GgmlType::Q6K, 2048, 6144),
         (GgmlType::Iq2Xxs, 2048, 6144),
+        (GgmlType::Iq2Xs, 2048, 6144),
         (GgmlType::Iq3Xxs, 2048, 6144),
         (GgmlType::Iq2S, 2048, 6144),
         (GgmlType::Iq3S, 2048, 6144),

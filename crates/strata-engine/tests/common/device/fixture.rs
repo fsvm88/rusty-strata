@@ -129,6 +129,7 @@ fn payload(r: &mut Rng, ty: GgmlType, n: usize, scale: f32) -> Vec<u8> {
         GgmlType::Iq4Nl => blocks(r, n, 32, 18, 0.0, 0.004),
         GgmlType::Iq2S => blocks(r, n, 256, 82, 0.0, 0.004),
         GgmlType::Iq2Xxs => blocks(r, n, 256, 66, 0.0, 0.004),
+        GgmlType::Iq2Xs => blocks(r, n, 256, 74, 0.0, 0.004),
         GgmlType::Iq3Xxs => blocks(r, n, 256, 98, 0.0, 0.0005),
         GgmlType::Iq3S => blocks(r, n, 256, 110, 0.0, 0.000125),
         GgmlType::Iq1M => blocks_iq1m(r, n),

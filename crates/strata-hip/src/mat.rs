@@ -31,6 +31,7 @@ pub(crate) fn exact_kind(kind: GgmlType) -> bool {
             | GgmlType::Q5K
             | GgmlType::Q6K
             | GgmlType::Iq2Xxs
+            | GgmlType::Iq2Xs
             | GgmlType::Iq3Xxs
             | GgmlType::Iq2S
             | GgmlType::Iq3S
@@ -115,6 +116,7 @@ fn q8k_scratch(
             | GgmlType::Q5K
             | GgmlType::Q6K
             | GgmlType::Iq2Xxs
+            | GgmlType::Iq2Xs
             | GgmlType::Iq3Xxs
             | GgmlType::Iq2S
             | GgmlType::Iq3S
@@ -1002,6 +1004,7 @@ impl Mat {
             | GgmlType::Q5K
             | GgmlType::Q6K
             | GgmlType::Iq2Xxs
+            | GgmlType::Iq2Xs
             | GgmlType::Iq3Xxs
             | GgmlType::Iq2S
             | GgmlType::Iq3S

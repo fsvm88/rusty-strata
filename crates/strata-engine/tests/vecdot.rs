@@ -19,13 +19,14 @@ impl Rng {
     }
 }
 
-const TYPES: [GgmlType; 11] = [
+const TYPES: [GgmlType; 12] = [
     GgmlType::Q2K,
     GgmlType::Q3K,
     GgmlType::Q4K,
     GgmlType::Q5K,
     GgmlType::Q6K,
     GgmlType::Iq2Xxs,
+    GgmlType::Iq2Xs,
     GgmlType::Iq3Xxs,
     GgmlType::Iq4Xs,
     GgmlType::Iq2S,

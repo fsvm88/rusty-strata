@@ -31,6 +31,8 @@ pub enum GgmlType {
     Q6K,
     /// i-quant 2.06 bpw (id 16).
     Iq2Xxs,
+    /// i-quant 2.31 bpw (id 17).
+    Iq2Xs,
     /// 4-bit non-linear blocks of 32 (id 20).
     Iq4Nl,
     /// i-quant 3.06 bpw (id 18).
@@ -75,6 +77,7 @@ impl GgmlType {
             13 => Self::Q5K,
             14 => Self::Q6K,
             16 => Self::Iq2Xxs,
+            17 => Self::Iq2Xs,
             18 => Self::Iq3Xxs,
             19 => Self::Iq1S,
             20 => Self::Iq4Nl,
@@ -107,6 +110,7 @@ impl GgmlType {
             Self::Q5K => 13,
             Self::Q6K => 14,
             Self::Iq2Xxs => 16,
+            Self::Iq2Xs => 17,
             Self::Iq3Xxs => 18,
             Self::Iq1S => 19,
             Self::Iq4Nl => 20,
@@ -140,6 +144,7 @@ impl GgmlType {
             | Self::Q5K
             | Self::Q6K
             | Self::Iq2Xxs
+            | Self::Iq2Xs
             | Self::Iq3Xxs
             | Self::Iq3S
             | Self::Iq2S
@@ -168,6 +173,7 @@ impl GgmlType {
             Self::Q6K => 210,
             Self::Iq3Xxs => 98,
             Self::Iq2Xxs => 66,
+            Self::Iq2Xs => 74,
             Self::Iq3S => 110,
             Self::Iq2S => 82,
             Self::Iq4Xs => 136,
@@ -194,6 +200,7 @@ impl GgmlType {
             Self::Q6K => "Q6_K",
             Self::Iq3Xxs => "IQ3_XXS",
             Self::Iq2Xxs => "IQ2_XXS",
+            Self::Iq2Xs => "IQ2_XS",
             Self::Iq4Nl => "IQ4_NL",
             Self::Iq3S => "IQ3_S",
             Self::Iq2S => "IQ2_S",

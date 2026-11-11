@@ -6,8 +6,8 @@ use crate::dequant::f16_to_f32;
 use crate::dequant::unpack_q3_k_scales;
 use crate::simd;
 use crate::tables::{
-    IQ1S_GRID, IQ2S_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL,
-    KVALUES_MXFP4,
+    IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS,
+    KVALUES_IQ4NL, KVALUES_MXFP4,
 };
 use crate::types::GgmlType;
 
@@ -29,6 +29,12 @@ pub fn iq2s_grid() -> &'static [u64; 1024] {
 #[must_use]
 pub fn iq2xxs_grid() -> &'static [u64; 256] {
     &IQ2XXS_GRID
+}
+
+/// The IQ2_XS grid: 512 entries of 8 weight bytes each (little-endian). Exposed for the device kernels.
+#[must_use]
+pub fn iq2xs_grid() -> &'static [u64; 512] {
+    &IQ2XS_GRID
 }
 
 /// The IQ3_XXS grid: 256 entries of 4 weight bytes each, one u32 per entry (little-endian). Exposed for `strata-gpu`.
@@ -85,6 +91,7 @@ pub fn has_kernel(ty: GgmlType) -> bool {
             | GgmlType::Q5K
             | GgmlType::Q6K
             | GgmlType::Iq2Xxs
+            | GgmlType::Iq2Xs
             | GgmlType::Iq3Xxs
             | GgmlType::Iq4Xs
             | GgmlType::Iq2S
@@ -153,6 +160,7 @@ pub fn vec_dot_scalar(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<
         GgmlType::Q5K => q5_k(row, d, qs),
         GgmlType::Q6K => q6_k(row, d, qs),
         GgmlType::Iq2Xxs => iq2_xxs(row, d, qs),
+        GgmlType::Iq2Xs => iq2_xs(row, d, qs),
         GgmlType::Iq3Xxs => iq3_xxs(row, d, qs),
         GgmlType::Iq4Xs => iq4_xs(row, d, qs),
         GgmlType::Iq2S => iq2_s(row, d, qs),
@@ -626,6 +634,47 @@ pub(crate) fn iq3_s_dot_with(
 
 fn iq2_s(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
     iq2_s_dot_with(row, d, qs, iq2_s_bsum_scalar)
+}
+
+/// IQ2_XS row: `0.125 * sum` over blocks of 74 bytes (see [`bsum_dot_with`]).
+#[inline(always)]
+pub(crate) fn iq2_xs_dot_with(
+    row: &[u8],
+    d: &[f32],
+    qs: &[i8],
+    bsum: impl Fn(&[u8], &[i8]) -> i32,
+) -> f32 {
+    0.125 * bsum_dot_with(row, d, qs, 74, bsum)
+}
+
+fn iq2_xs(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+    iq2_xs_dot_with(row, d, qs, iq2_xs_bsum_scalar)
+}
+
+/// Exact integer `bsum` of one IQ2_XS block (ggml `ggml_vec_dot_iq2_xs_q8_K`): per 32-value group, `ls[0]` times the
+/// first 16 signed products plus `ls[1]` times the last 16.
+pub(crate) fn iq2_xs_bsum_scalar(b: &[u8], q8: &[i8]) -> i32 {
+    let scales = &b[66..74];
+    let mut bsum = 0i32;
+    for ib32 in 0..8 {
+        let ls = [
+            1 + 2 * i32::from(scales[ib32] & 0xF),
+            1 + 2 * i32::from(scales[ib32] >> 4),
+        ];
+        let mut sumi = [0i32; 2];
+        for l in 0..4 {
+            let q = u16::from_le_bytes([b[2 + 2 * (4 * ib32 + l)], b[3 + 2 * (4 * ib32 + l)]]);
+            let grid = IQ2XS_GRID[usize::from(q & 511)].to_le_bytes();
+            let sg = KSIGNS_IQ2XS[usize::from(q >> 9)];
+            let y = &q8[ib32 * 32 + l * 8..][..8];
+            for j in 0..8 {
+                let v = i32::from(y[j]) * i32::from(grid[j]);
+                sumi[l / 2] += if (sg >> j) & 1 != 0 { -v } else { v };
+            }
+        }
+        bsum += ls[0] * sumi[0] + ls[1] * sumi[1];
+    }
+    bsum
 }
 
 /// Exact integer `bsum` of one IQ2_S block: per 32-value group, `ls[0]` times the first 16 products plus `ls[1]`

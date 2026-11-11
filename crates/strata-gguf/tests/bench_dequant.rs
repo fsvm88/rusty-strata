@@ -19,6 +19,7 @@ fn nanoseconds_per_element() {
         GgmlType::Q5K,
         GgmlType::Q6K,
         GgmlType::Iq2Xxs,
+        GgmlType::Iq2Xs,
         GgmlType::Iq3Xxs,
         GgmlType::Iq2S,
         GgmlType::Iq3S,

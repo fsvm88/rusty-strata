@@ -19,12 +19,13 @@ use strata_gguf::{GgmlType, GgufSet};
 use strata_gpu::{EmbedKind, EngineOptions, Gpu, Graph, Ops, load_on};
 
 /// The token table kinds of S19-R100 and the Q2_K/Q3_K extension of it, in the spec's order: Q2_0, IQ4_NL, IQ2_S,
-/// IQ2_XXS, IQ3_XXS, IQ3_S, IQ1_M, IQ4_XS, Q2_K, Q3_K.
-const KINDS: [(EmbedKind, GgmlType); 10] = [
+/// IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ1_M, IQ4_XS, Q2_K, Q3_K.
+const KINDS: [(EmbedKind, GgmlType); 11] = [
     (EmbedKind::Q2_0, GgmlType::Q2_0),
     (EmbedKind::Iq4Nl, GgmlType::Iq4Nl),
     (EmbedKind::Iq2S, GgmlType::Iq2S),
     (EmbedKind::Iq2Xxs, GgmlType::Iq2Xxs),
+    (EmbedKind::Iq2Xs, GgmlType::Iq2Xs),
     (EmbedKind::Iq3Xxs, GgmlType::Iq3Xxs),
     (EmbedKind::Iq3S, GgmlType::Iq3S),
     (EmbedKind::Iq1M, GgmlType::Iq1M),

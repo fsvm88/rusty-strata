@@ -53,6 +53,7 @@ pub fn kquant_rows(rng: &mut Rng, ty: GgmlType, rows: usize, cols: usize, scale:
         | GgmlType::Iq4Nl
         | GgmlType::Iq2S
         | GgmlType::Iq2Xxs
+        | GgmlType::Iq2Xs
         | GgmlType::Iq3Xxs
         | GgmlType::Iq3S
         | GgmlType::Iq4Xs => &[0],

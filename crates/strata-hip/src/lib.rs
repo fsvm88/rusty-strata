@@ -2279,6 +2279,7 @@ impl Hip {
             GgmlType::Q5K => (13, 176),
             GgmlType::Q6K => (14, 210),
             GgmlType::Iq2Xxs => (16, 66),
+            GgmlType::Iq2Xs => (17, 74),
             GgmlType::Iq3Xxs => (18, 98),
             GgmlType::Iq3S => (21, 110),
             GgmlType::Iq2S => (22, 82),

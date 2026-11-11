@@ -87,6 +87,11 @@ fn iq4_xs() {
 fn iq2_xxs() {
     check("iq2_xxs.bin");
 }
+// covers S01-R032
+#[test]
+fn iq2_xs() {
+    check("iq2_xs.bin");
+}
 // covers S01-R016
 #[test]
 fn iq2_s() {

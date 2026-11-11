@@ -23,6 +23,10 @@ fn tables_match_checksums_computed_independently_from_ggml_common_h() {
         0xbb4ee025b5ac6e8e
     );
     assert_eq!(
+        fnv(IQ2XS_GRID.iter().flat_map(|v| v.to_le_bytes())),
+        0xc9b1ee61e79909bd
+    );
+    assert_eq!(
         fnv(IQ2S_GRID.iter().flat_map(|v| v.to_le_bytes())),
         0x123edd38a3b62b90
     );

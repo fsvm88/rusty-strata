@@ -2,8 +2,8 @@
 
 use crate::error::{GgufError, Result};
 use crate::tables::{
-    IQ1S_GRID, IQ2S_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL,
-    KVALUES_MXFP4,
+    IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS,
+    KVALUES_IQ4NL, KVALUES_MXFP4,
 };
 use crate::types::GgmlType;
 
@@ -110,6 +110,7 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
             GgmlType::Mxfp4 => mxfp4(b, y),
             GgmlType::Iq4Xs => iq4_xs(b, y),
             GgmlType::Iq2Xxs => iq2_xxs(b, y),
+            GgmlType::Iq2Xs => iq2_xs(b, y),
             GgmlType::Iq2S => iq2_s(b, y),
             GgmlType::Iq3S => iq3_s(b, y),
             GgmlType::Iq3Xxs => iq3_xxs(b, y),
@@ -247,6 +248,28 @@ fn iq2_xxs(b: &[u8], y: &mut [f32]) {
             let out = &mut y[ib32 * 32 + l * 8..][..8];
             for (j, (o, &g)) in out.iter_mut().zip(&grid).enumerate() {
                 *o = signed(db * f32::from(g), signs, j);
+            }
+        }
+    }
+}
+
+/// IQ2_XS (S01-R032): `d`, 32 u16 (`grid index (9 bits) | sign index (7 bits) << 9`), 8 bytes of two 4-bit scales.
+fn iq2_xs(b: &[u8], y: &mut [f32]) {
+    let d = rd_f16(b, 0);
+    let scales = &b[66..74];
+    for ib32 in 0..8 {
+        let db = [
+            d * (0.5f32 + f32::from(scales[ib32] & 0xF)) * 0.25f32,
+            d * (0.5f32 + f32::from(scales[ib32] >> 4)) * 0.25f32,
+        ];
+        for l in 0..4 {
+            let q = u16::from_le_bytes([b[2 + 2 * (4 * ib32 + l)], b[3 + 2 * (4 * ib32 + l)]]);
+            let grid = IQ2XS_GRID[usize::from(q & 511)].to_le_bytes();
+            let signs = KSIGNS_IQ2XS[usize::from(q >> 9)];
+            let dl = db[l / 2];
+            let out = &mut y[ib32 * 32 + l * 8..][..8];
+            for (j, (o, &g)) in out.iter_mut().zip(&grid).enumerate() {
+                *o = signed(dl * f32::from(g), signs, j);
             }
         }
     }

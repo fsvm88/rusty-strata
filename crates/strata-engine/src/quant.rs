@@ -113,6 +113,7 @@ impl ActQuant {
             | GgmlType::Q5K
             | GgmlType::Q6K
             | GgmlType::Iq2Xxs
+            | GgmlType::Iq2Xs
             | GgmlType::Iq3Xxs
             | GgmlType::Iq3S
             | GgmlType::Iq2S

@@ -27,6 +27,8 @@ pub enum WeightKind {
     Iq2S,
     /// IQ2_XXS: 66-byte blocks of 256, Q8_K activations (`kq_iq2_xxs.wgsl`).
     Iq2Xxs,
+    /// IQ2_XS: 74-byte blocks of 256, Q8_K activations (`kq_iq2_xs.wgsl`).
+    Iq2Xs,
     /// IQ3_XXS: 98-byte blocks of 256, Q8_K activations (`kq_iq3_xxs.wgsl`).
     Iq3Xxs,
     /// IQ3_S: 110-byte blocks of 256, Q8_K activations (`kq_iq3_s.wgsl`).
@@ -78,6 +80,8 @@ pub(crate) enum Table {
     Iq2sGrid,
     /// IQ2_XXS grid: 256 entries, two u32 words each.
     Iq2xxsGrid,
+    /// IQ2_XS grid: 512 entries, two u32 words each.
+    Iq2xsGrid,
     /// IQ3_XXS grid: 256 entries, one u32 each.
     Iq3xxsGrid,
     /// IQ3_S grid: 512 entries, one u32 each.
@@ -92,12 +96,13 @@ pub(crate) enum Table {
 
 impl WeightKind {
     /// Every integer kind with a device kernel, Q8_0 included (F32 is not an integer kind and is not listed).
-    pub const ALL: [WeightKind; 14] = [
+    pub const ALL: [WeightKind; 15] = [
         Self::Q8_0,
         Self::Q2_0,
         Self::Iq4Nl,
         Self::Iq2S,
         Self::Iq2Xxs,
+        Self::Iq2Xs,
         Self::Iq3Xxs,
         Self::Iq3S,
         Self::Iq1M,
@@ -118,6 +123,7 @@ impl WeightKind {
             Self::Q2_0 => 64,
             Self::Iq2S
             | Self::Iq2Xxs
+            | Self::Iq2Xs
             | Self::Iq3Xxs
             | Self::Iq3S
             | Self::Iq1M
@@ -139,6 +145,7 @@ impl WeightKind {
             Self::Q2_0 | Self::Iq4Nl => 18,
             Self::Iq2S => 82,
             Self::Iq2Xxs => 66,
+            Self::Iq2Xs => 74,
             Self::Iq3Xxs => 98,
             Self::Iq3S => 110,
             Self::Iq1M => 56,
@@ -161,6 +168,7 @@ impl WeightKind {
             Self::Iq4Nl => GgmlType::Iq4Nl,
             Self::Iq2S => GgmlType::Iq2S,
             Self::Iq2Xxs => GgmlType::Iq2Xxs,
+            Self::Iq2Xs => GgmlType::Iq2Xs,
             Self::Iq3Xxs => GgmlType::Iq3Xxs,
             Self::Iq3S => GgmlType::Iq3S,
             Self::Iq1M => GgmlType::Iq1M,
@@ -181,6 +189,7 @@ impl WeightKind {
             Self::Q8_0 | Self::Q2_0 | Self::Iq4Nl => ActKind::Q8_0,
             Self::Iq2S
             | Self::Iq2Xxs
+            | Self::Iq2Xs
             | Self::Iq3Xxs
             | Self::Iq3S
             | Self::Iq1M
@@ -207,6 +216,7 @@ impl WeightKind {
             | Self::Q6K => &[],
             Self::Iq2S => &[(6, Table::Iq2sGrid)],
             Self::Iq2Xxs => &[(6, Table::Iq2xxsGrid), (7, Table::KSigns)],
+            Self::Iq2Xs => &[(6, Table::Iq2xsGrid), (7, Table::KSigns)],
             Self::Iq3Xxs => &[(6, Table::Iq3xxsGrid), (7, Table::KSigns)],
             Self::Iq3S => &[(6, Table::Iq3sGrid)],
             Self::Iq1M => &[(6, Table::Iq1sGrid)],
@@ -246,6 +256,7 @@ pub const KQ_MAX_T: u32 = 16;
 pub(crate) struct KTables {
     iq2s_grid: wgpu::Buffer,
     iq2xxs_grid: wgpu::Buffer,
+    iq2xs_grid: wgpu::Buffer,
     iq3xxs_grid: wgpu::Buffer,
     iq3s_grid: wgpu::Buffer,
     iq1s_grid: wgpu::Buffer,
@@ -274,6 +285,7 @@ impl KTables {
         Self {
             iq2s_grid: gpu.upload(&u64s(v::iq2s_grid())),
             iq2xxs_grid: gpu.upload(&u64s(v::iq2xxs_grid())),
+            iq2xs_grid: gpu.upload(&u64s(v::iq2xs_grid())),
             iq3xxs_grid: gpu.upload(&u32s(v::iq3xxs_grid())),
             iq3s_grid: gpu.upload(&u32s(v::iq3s_grid())),
             iq1s_grid: gpu.upload(&u64s(v::iq1s_grid())),
@@ -287,6 +299,7 @@ impl KTables {
         match t {
             Table::Iq2sGrid => &self.iq2s_grid,
             Table::Iq2xxsGrid => &self.iq2xxs_grid,
+            Table::Iq2xsGrid => &self.iq2xs_grid,
             Table::Iq3xxsGrid => &self.iq3xxs_grid,
             Table::Iq3sGrid => &self.iq3s_grid,
             Table::Iq1sGrid => &self.iq1s_grid,
@@ -316,6 +329,7 @@ pub(crate) struct KPipes {
     pub iq4_nl: wgpu::ComputePipeline,
     pub iq2_s: wgpu::ComputePipeline,
     pub iq2_xxs: wgpu::ComputePipeline,
+    pub iq2_xs: wgpu::ComputePipeline,
     pub iq3_xxs: wgpu::ComputePipeline,
     pub iq3_s: wgpu::ComputePipeline,
     pub iq1_m: wgpu::ComputePipeline,
@@ -325,17 +339,18 @@ pub(crate) struct KPipes {
     pub q4_k: wgpu::ComputePipeline,
     pub q5_k: wgpu::ComputePipeline,
     pub q6_k: wgpu::ComputePipeline,
-    /// The tiled (chunk) siblings of the fourteen matvec pipelines (S19-R107).
+    /// The tiled (chunk) siblings of the fifteen matvec pipelines (S19-R107).
     pub t: KTiled,
 }
 
-/// The tiled (chunk) matvec pipelines of the fourteen K kinds (S19-R107).
+/// The tiled (chunk) matvec pipelines of the fifteen K kinds (S19-R107).
 #[derive(Clone)]
 pub(crate) struct KTiled {
     q2_0: wgpu::ComputePipeline,
     iq4_nl: wgpu::ComputePipeline,
     iq2_s: wgpu::ComputePipeline,
     iq2_xxs: wgpu::ComputePipeline,
+    iq2_xs: wgpu::ComputePipeline,
     iq3_xxs: wgpu::ComputePipeline,
     iq3_s: wgpu::ComputePipeline,
     iq1_m: wgpu::ComputePipeline,
@@ -358,6 +373,7 @@ impl KTiled {
             iq4_nl: mk("matvec_t_iq4_nl", include_str!("shaders/kq_iq4_nl.wgsl")),
             iq2_s: mk("matvec_t_iq2_s", include_str!("shaders/kq_iq2_s.wgsl")),
             iq2_xxs: mk("matvec_t_iq2_xxs", include_str!("shaders/kq_iq2_xxs.wgsl")),
+            iq2_xs: mk("matvec_t_iq2_xs", include_str!("shaders/kq_iq2_xs.wgsl")),
             iq3_xxs: mk("matvec_t_iq3_xxs", include_str!("shaders/kq_iq3_xxs.wgsl")),
             iq3_s: mk("matvec_t_iq3_s", include_str!("shaders/kq_iq3_s.wgsl")),
             iq1_m: mk("matvec_t_iq1_m", include_str!("shaders/kq_iq1_m.wgsl")),
@@ -379,6 +395,7 @@ impl KTiled {
             WeightKind::Iq4Nl => Some(&self.iq4_nl),
             WeightKind::Iq2S => Some(&self.iq2_s),
             WeightKind::Iq2Xxs => Some(&self.iq2_xxs),
+            WeightKind::Iq2Xs => Some(&self.iq2_xs),
             WeightKind::Iq3Xxs => Some(&self.iq3_xxs),
             WeightKind::Iq3S => Some(&self.iq3_s),
             WeightKind::Iq1M => Some(&self.iq1_m),
@@ -413,6 +430,7 @@ impl KPipes {
             iq4_nl: mk("matvec_iq4_nl", include_str!("shaders/kq_iq4_nl.wgsl")),
             iq2_s: mk("matvec_iq2_s", include_str!("shaders/kq_iq2_s.wgsl")),
             iq2_xxs: mk("matvec_iq2_xxs", include_str!("shaders/kq_iq2_xxs.wgsl")),
+            iq2_xs: mk("matvec_iq2_xs", include_str!("shaders/kq_iq2_xs.wgsl")),
             iq3_xxs: mk("matvec_iq3_xxs", include_str!("shaders/kq_iq3_xxs.wgsl")),
             iq3_s: mk("matvec_iq3_s", include_str!("shaders/kq_iq3_s.wgsl")),
             iq1_m: mk("matvec_iq1_m", include_str!("shaders/kq_iq1_m.wgsl")),
@@ -435,6 +453,7 @@ impl KPipes {
             WeightKind::Iq4Nl => Some(&self.iq4_nl),
             WeightKind::Iq2S => Some(&self.iq2_s),
             WeightKind::Iq2Xxs => Some(&self.iq2_xxs),
+            WeightKind::Iq2Xs => Some(&self.iq2_xs),
             WeightKind::Iq3Xxs => Some(&self.iq3_xxs),
             WeightKind::Iq3S => Some(&self.iq3_s),
             WeightKind::Iq1M => Some(&self.iq1_m),

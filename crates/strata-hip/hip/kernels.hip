@@ -1874,6 +1874,30 @@ __device__ __forceinline__ int iq2_s_bsum(const uint8_t* b, const int8_t* y8) {
     return bsum;
 }
 
+// IQ2_XS (74-byte): the CPU's `iq2_xs_bsum_scalar`; each u16 of qs is a 9-bit grid index and a 7-bit sign index.
+__device__ __forceinline__ int iq2_xs_bsum(const uint8_t* b, const int8_t* y8) {
+    const uint8_t* scales = b + 66;
+    int bsum = 0;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const int ls0 = 1 + 2 * int(scales[ib32] & 0xF);
+        const int ls1 = 1 + 2 * int(scales[ib32] >> 4);
+        int sumi[2] = {0, 0};
+        for (int l = 0; l < 4; ++l) {
+            const int at = 2 + 2 * (4 * ib32 + l);
+            const int q = int(b[at]) | (int(b[at + 1]) << 8);
+            const uint64_t grid = iq2xs_grid[q & 511];
+            const uint8_t sg = ksigns_iq2xs[q >> 9];
+            const int8_t* y = y8 + ib32 * 32 + l * 8;
+            for (int j = 0; j < 8; ++j) {
+                const int v = int(y[j]) * int((grid >> (8 * j)) & 0xFF);
+                sumi[l / 2] += ((sg >> j) & 1) != 0 ? -v : v;
+            }
+        }
+        bsum += ls0 * sumi[0] + ls1 * sumi[1];
+    }
+    return bsum;
+}
+
 __device__ __forceinline__ int iq3_s_bsum(const uint8_t* b, const int8_t* y8) {
     const uint8_t* q3 = b + 2;
     const uint8_t* qh = b + 66;
@@ -1963,13 +1987,15 @@ __device__ __forceinline__ void q8k_block_contrib(int ty, const uint8_t* blk, fl
         int s2;
         iq1_m_sums(blk, y8, &s1, &s2);
         c[0] = fmul(fmul(f16_to_f32(scale), xd_b), fadd(float(s1), fmul(0.125f, float(s2))));
-    } else if (ty == 16 || ty == 18 || ty == 21 || ty == 22) {
+    } else if (ty == 16 || ty == 17 || ty == 18 || ty == 21 || ty == 22) {
         const float dd = f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
         int bs;
         if (ty == 16) {
             bs = iq2_xxs_bsum(blk, y8);
         } else if (ty == 18) {
             bs = iq3_xxs_bsum(blk, y8);
+        } else if (ty == 17) {
+            bs = iq2_xs_bsum(blk, y8);
         } else if (ty == 22) {
             bs = iq2_s_bsum(blk, y8);
         } else {
@@ -2075,7 +2101,7 @@ __global__ void k_matvec_q8k_exact(int ty, const uint8_t* w_all, const float* xd
     const int r = blockIdx.x * rows + local;
     const bool live = local < rows && r < n_out;
     const int block_bytes = ty == 10 ? 84 : ty == 11 ? 110 : ty == 12 ? 144 : ty == 13 ? 176
-                            : ty == 16 ? 66 : ty == 18 ? 98 : ty == 21 ? 110 : ty == 22 ? 82
+                            : ty == 16 ? 66 : ty == 17 ? 74 : ty == 18 ? 98 : ty == 21 ? 110 : ty == 22 ? 82
                             : ty == 29 ? 56 : ty == 30 ? 136 : 210;
     float* c = contrib + size_t(tid) * 8;
     for (int l = 0; l < 8; ++l) {
@@ -2090,12 +2116,12 @@ __global__ void k_matvec_q8k_exact(int ty, const uint8_t* w_all, const float* xd
         return;
     }
     const float* row_c = contrib + size_t(tid) * 8;  // block 0 of this row; block j is at + j * 8
-    if (ty == 16 || ty == 18 || ty == 21 || ty == 22 || ty == 29) {
+    if (ty == 16 || ty == 17 || ty == 18 || ty == 21 || ty == 22 || ty == 29) {
         float sumf = 0.0f;
         for (int j = 0; j < nb; ++j) {
             sumf = fadd(sumf, row_c[j * 8]);
         }
-        y[r] = fmul(ty == 16 || ty == 22 ? 0.125f : ty == 18 ? 0.25f : 1.0f, sumf);
+        y[r] = fmul(ty == 16 || ty == 17 || ty == 22 ? 0.125f : ty == 18 ? 0.25f : 1.0f, sumf);
     } else if (ty == 30) {
         float sumf = 0.0f;
         for (int j = 0; j < nb; ++j) {

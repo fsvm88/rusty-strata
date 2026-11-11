@@ -403,6 +403,7 @@ fn the_table_kernels_read_each_expert_from_its_entry_for_every_exact_kind() {
         GgmlType::Q5K,
         GgmlType::Q6K,
         GgmlType::Iq2Xxs,
+        GgmlType::Iq2Xs,
         GgmlType::Iq3Xxs,
         GgmlType::Iq2S,
         GgmlType::Iq3S,

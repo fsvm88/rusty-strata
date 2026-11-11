@@ -100,13 +100,13 @@ mod x86 {
     use crate::GgmlType;
     use crate::dequant::unpack_q3_k_scales;
     use crate::tables::{
-        IQ1S_GRID, IQ2S_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL,
-        KVALUES_MXFP4,
+        IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS,
+        KVALUES_IQ4NL, KVALUES_MXFP4,
     };
     use crate::vecdot::{
-        iq1_m_dot_with, iq2_s_dot_with, iq2_xxs_dot_with, iq3_s_dot_with, iq3_xxs_dot_with,
-        iq4_xs_dot_with, k_dot_with, lanes_dot_with, mxfp4_dot_with, q2_0_dot_with, q2_k_dot_with,
-        q8_0_dot_with, u32_at, unpack_scales_mins,
+        iq1_m_dot_with, iq2_s_dot_with, iq2_xs_dot_with, iq2_xxs_dot_with, iq3_s_dot_with,
+        iq3_xxs_dot_with, iq4_xs_dot_with, k_dot_with, lanes_dot_with, mxfp4_dot_with,
+        q2_0_dot_with, q2_k_dot_with, q8_0_dot_with, u32_at, unpack_scales_mins,
     };
 
     /// Entry point: only called after `enabled()` confirmed AVX2, which every kernel below is compiled for.
@@ -122,6 +122,7 @@ mod x86 {
             GgmlType::Iq4Xs => iq4_xs_dot_with(row, d, qs, |q4, q8| iq4_xs_sums(q4, q8)),
             GgmlType::Iq2Xxs => iq2_xxs_dot_with(row, d, qs, |b, q8| iq2_xxs_bsum(b, q8)),
             GgmlType::Iq3Xxs => iq3_xxs_dot_with(row, d, qs, |b, q8| iq3_xxs_bsum(b, q8)),
+            GgmlType::Iq2Xs => iq2_xs_dot_with(row, d, qs, |b, q8| iq2_xs_bsum(b, q8)),
             GgmlType::Iq2S => iq2_s_dot_with(row, d, qs, |b, q8| iq2_s_bsum(b, q8)),
             GgmlType::Iq3S => iq3_s_dot_with(row, d, qs, |b, q8| iq3_s_bsum(b, q8)),
             GgmlType::Iq1M => iq1_m_dot_with(row, d, qs, |b, q8| iq1_m_sums(b, q8)),
@@ -649,6 +650,27 @@ mod x86 {
             }
             dot32_i8(&buf, &q8[32 * k..][..32])
         })
+    }
+
+    /// Exact integer `bsum` of one IQ2_XS block, as `vecdot::iq2_xs_bsum_scalar`.
+    #[target_feature(enable = "avx2")]
+    fn iq2_xs_bsum(b: &[u8], q8: &[i8]) -> i32 {
+        let scales = &b[66..74];
+        let mut bsum = 0i32;
+        for ib32 in 0..8 {
+            let ls = [
+                1 + 2 * i32::from(scales[ib32] & 0xF),
+                1 + 2 * i32::from(scales[ib32] >> 4),
+            ];
+            let q: [u16; 4] = std::array::from_fn(|l| {
+                u16::from_le_bytes([b[2 + 2 * (4 * ib32 + l)], b[3 + 2 * (4 * ib32 + l)]])
+            });
+            let g: [u64; 4] = std::array::from_fn(|l| IQ2XS_GRID[usize::from(q[l] & 511)]);
+            let sg: [u8; 4] = std::array::from_fn(|l| KSIGNS_IQ2XS[usize::from(q[l] >> 9)]);
+            let [s0, s1] = grid_group_halves(g, sg, &q8[ib32 * 32..]);
+            bsum += ls[0] * s0 + ls[1] * s1;
+        }
+        bsum
     }
 
     /// Exact integer `bsum` of one IQ2_S block, as `vecdot::iq2_s_bsum_scalar`.
