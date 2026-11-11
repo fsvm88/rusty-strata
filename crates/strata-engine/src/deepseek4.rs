@@ -41,6 +41,10 @@ use crate::ops::{dot, rms_norm, rms_norm_weighted, sigmoid, softmax, softmax_wit
 use crate::qwen3moe::opt_u;
 use crate::rope::{RopeScaling, read_rope_scaling, rope_pair_cos_sin};
 
+#[path = "deepseek4/dspark.rs"]
+mod dspark;
+pub use dspark::{Dspark, DsparkDraft, DsparkDrafter, DsparkState};
+
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "deepseek4";
 
@@ -447,6 +451,14 @@ pub struct Deepseek4<'a> {
     prefill_rows: usize,
 }
 
+/// The embedding and output matrices a DSpark drafter borrows from its target (spec S25-R001).
+#[derive(Clone, Copy)]
+pub(crate) struct SharedEmbd<'a> {
+    tok_embd: Matrix<'a>,
+    output: Matrix<'a>,
+    n_vocab: usize,
+}
+
 /// A float key that is one value for every layer or one per layer.
 pub(crate) fn per_layer_f32(
     set: &GgufSet,
@@ -558,11 +570,22 @@ impl<'a> Deepseek4<'a> {
     /// Wrong architecture (named), missing keys or tensors (named), shape mismatches (named), unsupported features
     /// and hyperparameters that cannot describe a runnable model.
     pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
+        Self::load_arch(set, ARCH, None)
+    }
+
+    /// Binds a file whose `general.architecture` is `want` and whose hyperparameters sit under that prefix. A DSpark drafter
+    /// (spec S25-R001, `dflash`) has the same blocks as a V4 model but no embedding or output matrix: `shared` supplies the
+    /// target's, and the vocabulary size comes from it.
+    fn load_arch(
+        set: &'a GgufSet,
+        want: &str,
+        shared: Option<SharedEmbd<'a>>,
+    ) -> Result<Self, ModelError> {
         let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != ARCH {
+        if arch != want {
             return Err(ModelError::Arch(arch.to_owned()));
         }
-        let p = |s: &str| format!("{ARCH}.{s}");
+        let p = |s: &str| format!("{want}.{s}");
         let n_all = key_u(set, &p("block_count"))?;
         // a next-token-prediction block makes `block_count` larger than the trunk; llama.cpp drops the count when the tensors are absent
         let nextn = opt_u(set, &p("nextn_predict_layers"))?.unwrap_or(0);
@@ -616,9 +639,15 @@ impl<'a> Deepseek4<'a> {
             per_layer_f32(set, &p("swiglu_clamp_exp"), n_all, true)?.expect("required key present");
         let clamp_sh = per_layer_f32(set, &p("swiglu_clamp_shexp"), n_all, false)?
             .unwrap_or_else(|| clamp_exp.clone());
-        let tok = set
-            .tensor_info("token_embd.weight")
-            .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
+        let n_vocab = match &shared {
+            Some(s) => s.n_vocab,
+            None => {
+                let tok = set
+                    .tensor_info("token_embd.weight")
+                    .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
+                tok.dims.get(1).copied().unwrap_or(0) as usize
+            }
+        };
         let rope_base = key_f(set, &p("rope.freq_base"))?;
         let hp = Deepseek4Hparams {
             n_layer,
@@ -651,7 +680,7 @@ impl<'a> Deepseek4<'a> {
             hc_sinkhorn_iters: key_u(set, &p("hyper_connection.sinkhorn_iterations"))?,
             hc_eps: key_f(set, &p("hyper_connection.epsilon"))?,
             eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
-            n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
+            n_vocab,
         };
         hp.validate()?;
         reject_unsupported_tensors(set, hp.n_layer)?;
@@ -762,8 +791,13 @@ impl<'a> Deepseek4<'a> {
             });
         }
         let _ = rp;
-        let tok_embd = matrix(set, "token_embd.weight", e, hp.n_vocab)?;
-        let output = matrix(set, "output.weight", e, hp.n_vocab)?;
+        let (tok_embd, output) = match shared {
+            Some(s) => (s.tok_embd, s.output),
+            None => (
+                matrix(set, "token_embd.weight", e, hp.n_vocab)?,
+                matrix(set, "output.weight", e, hp.n_vocab)?,
+            ),
+        };
         let head_scale = f32_tensor(set, "output_hc_scale.weight", 1)?;
         let head = Hc {
             fn_: matrix(set, "output_hc_fn.weight", hc_dim, hc)?,
@@ -1464,6 +1498,16 @@ impl<'a> Deepseek4<'a> {
     /// [`ModelError::NonFinite`].
     pub fn head(&self, hidden: &[f32]) -> Result<Vec<f32>, ModelError> {
         let hp = &self.hp;
+        let cur = self.head_hidden(hidden);
+        let mut logits = vec![0f32; hp.n_vocab];
+        self.output.matvec(&cur, &mut logits);
+        ensure_finite(&logits, hp.n_layer, "logits")?;
+        Ok(logits)
+    }
+
+    /// The head's hidden vector: the hyper-connection head over the streams and the output norm (what the output matrix reads).
+    fn head_hidden(&self, hidden: &[f32]) -> Vec<f32> {
+        let hp = &self.hp;
         let (e, n) = (hp.n_embd, hp.hc_mult);
         let mut flat = vec![0f32; hidden.len()];
         rms_norm(hidden, hp.eps, &mut flat);
@@ -1478,10 +1522,7 @@ impl<'a> Deepseek4<'a> {
         }
         let mut cur = vec![0f32; e];
         rms_norm_weighted(&mixed, &self.output_norm, hp.eps, &mut cur);
-        let mut logits = vec![0f32; hp.n_vocab];
-        self.output.matvec(&cur, &mut logits);
-        ensure_finite(&logits, hp.n_layer, "logits")?;
-        Ok(logits)
+        cur
     }
 
     /// Runs one token through the model and returns the logits.
@@ -1535,7 +1576,7 @@ impl<'a> Deepseek4<'a> {
     /// # Errors
     /// [`ModelError::BadToken`] or [`ModelError::EmptyBatch`] (nothing is consumed); [`ModelError::NonFinite`].
     pub fn forward_batch(&self, st: &mut SeqState, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
-        self.run_batch(st, tokens, false)
+        self.run_batch(st, tokens, false, &[]).map(|(l, _)| l)
     }
 
     /// As [`Self::forward_batch`], returning the logits after every token, row after row (`tokens.len() * n_vocab`).
@@ -1547,7 +1588,45 @@ impl<'a> Deepseek4<'a> {
         st: &mut SeqState,
         tokens: &[u32],
     ) -> Result<Vec<f32>, ModelError> {
-        self.run_batch(st, tokens, true)
+        self.run_batch(st, tokens, true, &[]).map(|(l, _)| l)
+    }
+
+    /// As [`Self::forward_batch`] / [`Self::forward_batch_all`] (`all_rows`), also returning, for every fed token, the stacked taps of
+    /// `layers` (spec S25-R002): for an id below the layer count the mean over the hyper-connection streams of the residual entering
+    /// that layer, for the layer count itself the same mean of the last layer's output; each `n_embd` wide, `layers.len() * n_embd` per
+    /// token, in the order given. The logits equal [`Self::forward_batch`]'s / [`Self::forward_batch_all`]'s bit for bit.
+    ///
+    /// # Errors
+    /// As [`Self::forward_batch`]; [`ModelError::Hparam`] when a layer id is above the layer count.
+    pub fn forward_batch_taps(
+        &self,
+        st: &mut SeqState,
+        tokens: &[u32],
+        layers: &[usize],
+        all_rows: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
+        if let Some(&bad) = layers.iter().find(|&&l| l > self.hp.n_layer) {
+            return Err(ModelError::Hparam(format!(
+                "tap layer {bad} is above the layer count {}",
+                self.hp.n_layer
+            )));
+        }
+        self.run_batch(st, tokens, all_rows, layers)
+    }
+
+    /// The mean over the hyper-connection streams of `x` (`hc_mult * n_embd`), as llama.cpp's `build_hc_mean`: the sum divided by the
+    /// stream count.
+    fn hc_mean(&self, x: &[f32]) -> Vec<f32> {
+        let (e, n) = (self.hp.n_embd, self.hp.hc_mult);
+        (0..e)
+            .map(|i| {
+                let mut s = 0f32;
+                for h in 0..n {
+                    s += x[h * e + i];
+                }
+                s / n as f32
+            })
+            .collect()
     }
 
     fn run_batch(
@@ -1555,7 +1634,8 @@ impl<'a> Deepseek4<'a> {
         st: &mut SeqState,
         tokens: &[u32],
         all_rows: bool,
-    ) -> Result<Vec<f32>, ModelError> {
+        taps: &[usize],
+    ) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
         let hp = &self.hp;
         if tokens.is_empty() {
             return Err(ModelError::EmptyBatch);
@@ -1565,6 +1645,7 @@ impl<'a> Deepseek4<'a> {
         }
         let base = st.pos;
         let mut logits = Vec::new();
+        let mut tap_rows = Vec::with_capacity(tokens.len() * taps.len() * hp.n_embd);
         // blocks of rows share each weight read; the state carries across blocks
         let chunk_rows = self.prefill_rows;
         let total = tokens.len();
@@ -1574,11 +1655,30 @@ impl<'a> Deepseek4<'a> {
             for &tok in chunk {
                 x.push(self.embed(tok)?);
             }
+            // `chunk_taps[row][k]` is the tap of `taps[k]`, filled when the sweep reaches that layer
+            let mut chunk_taps: Vec<Vec<Vec<f32>>> =
+                vec![vec![Vec::new(); taps.len()]; chunk.len()];
+            let mut tap_at = |x: &[Vec<f32>], il: usize| {
+                for (k, &t) in taps.iter().enumerate() {
+                    if t == il {
+                        for (row, xi) in x.iter().enumerate() {
+                            chunk_taps[row][k] = self.hc_mean(xi);
+                        }
+                    }
+                }
+            };
             for il in 0..hp.n_layer {
+                tap_at(&x, il);
                 let LayerState::Dsv4(ls) = &mut st.layers[il] else {
                     unreachable!("deepseek4 states hold only Dsv4 layers")
                 };
                 self.layer_chunk(il, ls, &mut x, chunk, base + start as u32)?;
+            }
+            tap_at(&x, hp.n_layer);
+            for row in &chunk_taps {
+                for t in row {
+                    tap_rows.extend_from_slice(t);
+                }
             }
             for (i, xi) in x.iter().enumerate() {
                 if all_rows || start + i + 1 == total {
@@ -1587,7 +1687,7 @@ impl<'a> Deepseek4<'a> {
             }
         }
         st.pos += tokens.len() as u32;
-        Ok(logits)
+        Ok((logits, tap_rows))
     }
 }
 

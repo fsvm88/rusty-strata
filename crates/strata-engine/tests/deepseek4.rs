@@ -426,3 +426,54 @@ fn a_session_file_restores_the_state_bit_exactly_and_inconsistent_state_is_refus
         ));
     });
 }
+
+// covers S25-R002
+#[test]
+fn taps_leave_the_logits_alone_and_are_the_stream_means() {
+    let bytes = common::tiny_deepseek4_opts(5, &Deepseek4Opts::default());
+    with_model(&bytes, |m| {
+        let toks = tokens(9);
+        let n_layer = m.hp.n_layer;
+        let e = m.hp.n_embd;
+        let mut plain = m.new_state();
+        let want = m.forward_batch_all(&mut plain, &toks).unwrap();
+        // taps of the first layer's input, a middle layer's input and the last layer's output, in a non-sorted order
+        let layers = [n_layer, 0, 3];
+        let mut st = m.new_state();
+        let (got, taps) = m.forward_batch_taps(&mut st, &toks, &layers, true).unwrap();
+        assert_eq!(
+            bits(&got),
+            bits(&want),
+            "the logits are forward_batch_all's"
+        );
+        assert_eq!(taps.len(), toks.len() * layers.len() * e);
+        for (i, &t) in toks.iter().enumerate() {
+            let row = &taps[i * layers.len() * e..(i + 1) * layers.len() * e];
+            // the input of layer 0 is the embedding repeated over the streams: its mean is the embedding row itself
+            let emb = m.embed(t).unwrap();
+            assert_eq!(bits(&row[e..2 * e]), bits(&emb[..e]), "tap 0 of token {i}");
+            assert!(row.iter().all(|v| v.is_finite()));
+            assert_ne!(
+                bits(&row[..e]),
+                bits(&row[e..2 * e]),
+                "the last output is not the embedding"
+            );
+        }
+        // the same taps whatever the chunking: one token at a time, and a different block size
+        let mut one = m.new_state();
+        let mut per_token = Vec::new();
+        for &t in &toks {
+            per_token.extend(
+                m.forward_batch_taps(&mut one, &[t], &layers, false)
+                    .unwrap()
+                    .1,
+            );
+        }
+        assert_eq!(bits(&per_token), bits(&taps), "taps are chunk-invariant");
+        // an id above the layer count is refused before anything is consumed
+        let mut bad = m.new_state();
+        let e = m.forward_batch_taps(&mut bad, &toks, &[n_layer + 1], false);
+        assert!(matches!(e, Err(ModelError::Hparam(_))), "{e:?}");
+        assert_eq!(bad.pos, 0);
+    });
+}

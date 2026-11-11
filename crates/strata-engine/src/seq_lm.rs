@@ -51,6 +51,24 @@ pub trait SeqLm: Send + Sync {
     /// Encodes the sequence `st` (token ids `ids`, last logits `logits`) as a session slot for `model_id`.
     fn slot_encode(&self, model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8>;
 
+    /// As [`Self::forward_batch`] / [`Self::forward_batch_all`] (`all_rows`), also returning the stacked hidden-state taps of `layers` for every
+    /// token (spec S25-R002, the DSpark drafter's input). Only `deepseek4` has taps; the default is an error.
+    ///
+    /// # Errors
+    /// [`ModelError::Unsupported`] for a model without taps; otherwise as the model's own `forward_batch_taps`.
+    fn forward_batch_taps(
+        &self,
+        st: &mut SeqState,
+        tokens: &[u32],
+        layers: &[usize],
+        all_rows: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
+        let _ = (st, tokens, layers, all_rows);
+        Err(ModelError::Unsupported(
+            "this model has no hidden-state taps".into(),
+        ))
+    }
+
     /// Turns a decoded session slot into a sequence state of this model.
     ///
     /// # Errors
@@ -60,7 +78,7 @@ pub trait SeqLm: Send + Sync {
 
 /// Implements [`SeqLm`] for a model type, forwarding each method to the type's own inherent method of the same name.
 macro_rules! seq_lm {
-    ($($model:ident => $encode:ident, $decode:ident;)+) => {
+    ($($model:ident => $encode:ident, $decode:ident $({ $($extra:item)* })?;)+) => {
         $(
             impl SeqLm for $model<'_> {
                 fn rope_scaling(&self) -> RopeScaling {
@@ -90,6 +108,8 @@ macro_rules! seq_lm {
                 fn slot_decode(&self, slot: Slot) -> Result<SeqState, SlotError> {
                     slot.$decode(self)
                 }
+
+                $($($extra)*)?
             }
         )+
     };
@@ -102,6 +122,16 @@ seq_lm! {
     Mixtral => encode_mixtral, into_mixtral;
     GptOss => encode_gptoss, into_gptoss;
     Deepseek2 => encode_deepseek2, into_deepseek2;
-    Deepseek4 => encode_deepseek4, into_deepseek4;
+    Deepseek4 => encode_deepseek4, into_deepseek4 {
+        fn forward_batch_taps(
+            &self,
+            st: &mut SeqState,
+            tokens: &[u32],
+            layers: &[usize],
+            all_rows: bool,
+        ) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
+            Deepseek4::forward_batch_taps(self, st, tokens, layers, all_rows)
+        }
+    };
     Deepseek41 => encode_deepseek41, into_deepseek41;
 }
