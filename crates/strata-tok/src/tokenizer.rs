@@ -282,7 +282,13 @@ impl Tokenizer {
                 .filter(|&x| x < n)
                 .map(|x| x as u32)
         };
-        t.bos = id_in_vocab(K_BOS);
+        // `glm4` clears the BOS id in llama.cpp (the file still carries one)
+        let no_bos = model == "gpt2"
+            && set
+                .get_str(K_PRE)
+                .and_then(crate::registry::lookup)
+                .is_some_and(|s| s.no_bos);
+        t.bos = if no_bos { None } else { id_in_vocab(K_BOS) };
         t.eos = id_in_vocab(K_EOS);
         // a non-boolean value keeps the default here; `SpecialTokens::from_gguf` reports it (S02-R020)
         t.add_bos = match set.get(K_ADD_BOS) {

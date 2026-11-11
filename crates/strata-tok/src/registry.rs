@@ -23,6 +23,9 @@ pub struct PreSpec {
     /// passes over the decoded bytes (`llama-vocab.cpp` L3835-3901). True for every BPE type by default (L2158);
     /// cleared for the types whose own branch clears it (L2264 `qwen2`, L2268 `qwen35`).
     pub clean_spaces: bool,
+    /// llama.cpp clears the vocabulary's BOS id for this type (`special_bos_id = LLAMA_TOKEN_NULL`, `glm4`): the file's
+    /// `tokenizer.ggml.bos_token_id` is then ignored, so no BOS is ever added and the template's `bos_token` is empty.
+    pub no_bos: bool,
     /// The regex llama.cpp documents for this type (the splitter implements it by hand).
     pub regex: &'static str,
     /// llama.cpp source lines (names, settings, regex, custom splitter).
@@ -43,6 +46,7 @@ const REGISTRY: &[PreSpec] = &[
         variant: QWEN35,
         ignore_merges: false,
         clean_spaces: false,
+        no_bos: false,
         regex: r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         source: "llama-vocab.cpp:392-397 (regex, LLAMA_VOCAB_PRE_TYPE_QWEN35), 2266-2268 (name L2266-2267, clean_spaces L2268); unicode.cpp:610 (custom splitter)",
     },
@@ -52,6 +56,7 @@ const REGISTRY: &[PreSpec] = &[
         variant: QWEN2,
         ignore_merges: false,
         clean_spaces: false,
+        no_bos: false,
         regex: r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         source: "llama-vocab.cpp:383-390 (regex, LLAMA_VOCAB_PRE_TYPE_QWEN2), 2259-2264 (names L2259-2262, clean_spaces L2264); unicode.cpp:474 (custom splitter)",
     },
@@ -61,6 +66,7 @@ const REGISTRY: &[PreSpec] = &[
         variant: LLAMA3,
         ignore_merges: true,
         clean_spaces: true,
+        no_bos: false,
         regex: r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         source: "llama-vocab.cpp:284-291 (regex, LLAMA_VOCAB_PRE_TYPE_LLAMA3), 2174-2176 (names), 2184 (ignore_merges), 2185 (add_bos, not used by encode), 2158 (clean_spaces stays true for this type), 3835-3901 (the cleanup passes); unicode.cpp:333 (custom splitter)",
     },
@@ -70,6 +76,7 @@ const REGISTRY: &[PreSpec] = &[
         variant: GPT4O,
         ignore_merges: false,
         clean_spaces: false,
+        no_bos: false,
         regex: r"[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))*((?=[\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))+((?=[\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         source: "llama-vocab.cpp:438-445 (regex, LLAMA_VOCAB_PRE_TYPE_GPT4O), 2337-2342 (names, clean_spaces false)",
     },
@@ -79,6 +86,7 @@ const REGISTRY: &[PreSpec] = &[
         variant: DEEPSEEK_LLM,
         ignore_merges: false,
         clean_spaces: false,
+        no_bos: false,
         regex: r"applied in order, each to the pieces of the one before: [\r\n] | \s?[A-Za-z + 85 listed ranges]+ | \s?[!-/:-~！-／：-～‘-‟　-。]+ | \s+$ | [一-龥ࠀ-一가-퟿]+ | \p{N}+",
         source: "llama-vocab.cpp:309-317 (regexes, LLAMA_VOCAB_PRE_TYPE_DEEPSEEK_LLM), 2186-2189 (name, clean_spaces false); unicode.cpp:1216 (the list splitter, std::regex on collapsed text for \\p classes)",
     },
@@ -88,6 +96,7 @@ const REGISTRY: &[PreSpec] = &[
         variant: DEEPSEEK_CODER,
         ignore_merges: false,
         clean_spaces: false,
+        no_bos: false,
         regex: r"applied in order: [\r\n] | \s?\p{L}+ | \s?\p{P}+ | [一-龥ࠀ-一가-퟿]+ | \p{N}",
         source: "llama-vocab.cpp:343-350 (regexes, LLAMA_VOCAB_PRE_TYPE_DEEPSEEK_CODER), 2190-2193 (name, clean_spaces false); unicode.cpp:1216",
     },
@@ -97,8 +106,19 @@ const REGISTRY: &[PreSpec] = &[
         variant: DEEPSEEK_V3,
         ignore_merges: false,
         clean_spaces: false,
+        no_bos: false,
         regex: r"applied in order: \p{N}{1,3} | [一-龥぀-ゟ゠-ヿ]+ | [!-~punctuation][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         source: "llama-vocab.cpp:319-326 (regexes, LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM; the same list serves hunyuan-dense, joyai-llm and hy-v4; only joyai-llm, which DeepSeek-V4-Flash files name, is accepted here as an alias, 2388 for its name and clean_spaces false), 2194-2197 (name, clean_spaces false); unicode.cpp:1216",
+    },
+    PreSpec {
+        name: "glm4",
+        aliases: &["chatglm-bpe"],
+        variant: LLAMA3,
+        ignore_merges: false,
+        clean_spaces: true,
+        no_bos: true,
+        regex: r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        source: "llama-vocab.cpp:406-410 (regex, LLAMA_VOCAB_PRE_TYPE_CHATGLM4: the llama-bpe pattern), 2285-2289 (names glm4 and chatglm-bpe, special_bos_id cleared; ignore_merges and clean_spaces keep their defaults, false and true)",
     },
 ];
 
@@ -111,6 +131,7 @@ pub const SUPPORTED_PRE: &[&str] = &[
     "deepseek-llm",
     "deepseek-coder",
     "deepseek-v3",
+    "glm4",
 ];
 
 /// Looks up a `tokenizer.ggml.pre` value (canonical name or alias).

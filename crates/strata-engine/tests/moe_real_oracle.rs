@@ -9,7 +9,7 @@
 //! STRATA_REAL_GPTOSS=MODEL.gguf STRATA_LLAMA_LOGITS=gptoss.logits \
 //!     cargo test --release -p strata-engine --test moe_real_oracle gptoss -- --ignored --nocapture
 //! ```
-//! (`STRATA_REAL_DEEPSEEK2` for the deepseek2 test.)
+//! (`STRATA_REAL_DEEPSEEK2` for the deepseek2 test, `STRATA_REAL_QWEN35MOE` for the qwen35moe test.)
 #![allow(missing_docs)]
 
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use strata_engine::deepseek2::Deepseek2;
 use strata_engine::deepseek4::Deepseek4;
 use strata_engine::deepseek41::Deepseek41;
 use strata_engine::gptoss::GptOss;
-use strata_engine::model::SeqState;
+use strata_engine::model::{Qwen35Moe, SeqState};
 use strata_gguf::GgufSet;
 
 const PROMPT: [u32; 5] = [760, 6511, 314, 9338, 369];
@@ -79,6 +79,26 @@ macro_rules! real {
 }
 real!(GptOss<'_>, KvFormat::F32);
 real!(Deepseek2<'_>, KvFormat::F32);
+
+impl Real for Qwen35Moe<'_> {
+    fn state(&self) -> SeqState {
+        self.new_state_with(KvFormat::F32)
+    }
+    fn batch_all(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32> {
+        self.forward_batch_all(st, toks).expect("prompt")
+    }
+    fn nudged(&self, st: &mut SeqState, tok: u32, nudge: &mut dyn FnMut(&mut [f32])) -> Vec<f32> {
+        let mut h = self.embed(tok, None).expect("embed");
+        for il in 0..self.hp.n_layer {
+            nudge(&mut h);
+            self.forward_layers(st, &mut h, il..il + 1, None)
+                .expect("layer");
+        }
+        let logits = self.head(&h, None).expect("head");
+        self.advance(st);
+        logits
+    }
+}
 
 impl Real for Deepseek4<'_> {
     fn state(&self) -> SeqState {
@@ -278,6 +298,18 @@ fn real_deepseek2_logits_match_llama_cpp() {
     let set = GgufSet::open(&model).unwrap();
     set.check_complete().unwrap();
     compare("deepseek2", &Deepseek2::load(&set).unwrap(), &logits);
+}
+
+// covers S17-R004
+#[test]
+#[ignore = "real file + llama.cpp oracle: set STRATA_REAL_QWEN35MOE and STRATA_LLAMA_LOGITS; run by hand, release"]
+fn real_qwen35moe_logits_match_llama_cpp() {
+    let Some((model, logits)) = paths("STRATA_REAL_QWEN35MOE") else {
+        return;
+    };
+    let set = GgufSet::open(&model).unwrap();
+    set.check_complete().unwrap();
+    compare("qwen35moe", &Qwen35Moe::load(&set).unwrap(), &logits);
 }
 
 // covers S17h-R010

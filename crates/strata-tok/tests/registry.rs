@@ -102,3 +102,55 @@ fn unknown_model_is_a_typed_error_naming_it() {
     assert!(msg.contains("gpt2") && msg.contains("llama"), "{msg}");
     let _ = std::fs::remove_file(&p);
 }
+
+/// The same minimal GGUF as [`gguf_with`] plus a BOS id and `add_bos_token = true`.
+fn gguf_with_bos(tag: &str, pre: &str) -> PathBuf {
+    let tokens: Vec<Value> = (0..=255u8)
+        .map(|b| Value::Str(byte_to_char(b).to_string()))
+        .collect();
+    let kv = vec![
+        (
+            "tokenizer.ggml.model".to_owned(),
+            Value::Str("gpt2".to_owned()),
+        ),
+        ("tokenizer.ggml.tokens".to_owned(), Value::Array(tokens)),
+        ("tokenizer.ggml.merges".to_owned(), Value::Array(vec![])),
+        ("tokenizer.ggml.pre".to_owned(), Value::Str(pre.to_owned())),
+        ("tokenizer.ggml.bos_token_id".to_owned(), Value::U32(5)),
+        ("tokenizer.ggml.add_bos_token".to_owned(), Value::Bool(true)),
+    ];
+    let dir = std::env::temp_dir().join(format!("strata-tok-registry-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{tag}.gguf"));
+    std::fs::write(&path, write_gguf(&kv, &[], 32)).unwrap();
+    path
+}
+
+// covers S02-R049
+#[test]
+fn glm4_splits_as_llama_bpe_and_names_both_spellings() {
+    let text = "Hello, world! 12345 it's  x\n\nñ 汉字";
+    let want = pretokenize_as("llama-bpe", text).unwrap();
+    for name in ["glm4", "chatglm-bpe"] {
+        assert_eq!(pretokenize_as(name, text).unwrap(), want, "{name}");
+    }
+    let spec = registry().iter().find(|s| s.name == "glm4").unwrap();
+    assert_eq!(spec.aliases, ["chatglm-bpe"]);
+    // llama.cpp keeps the defaults for this type: no ignore_merges, clean_up_tokenization_spaces on
+    assert!(!spec.ignore_merges && spec.clean_spaces && spec.no_bos);
+}
+
+// covers S02-R049
+#[test]
+fn glm4_drops_the_files_bos_id_and_other_types_keep_it() {
+    let p = gguf_with_bos("bos_glm4", "glm4");
+    let t = load(&p).unwrap();
+    assert_eq!(t.bos_id(), None);
+    assert_eq!(t.add_bos_id(), None);
+    let p2 = gguf_with_bos("bos_llama", "llama-bpe");
+    let t2 = load(&p2).unwrap();
+    assert_eq!(t2.bos_id(), Some(5));
+    assert_eq!(t2.add_bos_id(), Some(5));
+    let _ = std::fs::remove_file(&p);
+    let _ = std::fs::remove_file(&p2);
+}
