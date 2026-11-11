@@ -20,7 +20,9 @@ use strata_engine::deepseek2::Deepseek2;
 use strata_engine::deepseek4::Deepseek4;
 use strata_engine::deepseek41::Deepseek41;
 use strata_engine::gptoss::GptOss;
+use strata_engine::granitehybrid::GraniteHybrid;
 use strata_engine::model::{Qwen35Moe, SeqState};
+use strata_engine::nemotron_h::NemotronH;
 use strata_gguf::GgufSet;
 
 const PROMPT: [u32; 5] = [760, 6511, 314, 9338, 369];
@@ -102,6 +104,44 @@ impl Real for Qwen35Moe<'_> {
 }
 
 impl Real for BailingMoe3<'_> {
+    fn state(&self) -> SeqState {
+        self.new_state_with(KvFormat::F32)
+    }
+    fn batch_all(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32> {
+        self.forward_batch_all(st, toks).expect("prompt")
+    }
+    fn nudged(&self, st: &mut SeqState, tok: u32, nudge: &mut dyn FnMut(&mut [f32])) -> Vec<f32> {
+        let pos = st.pos;
+        let mut h = self.embed(tok).expect("embed");
+        for il in 0..self.hp.n_layer {
+            nudge(&mut h);
+            h = self.forward_layers(st, h, il..il + 1, pos).expect("layer");
+        }
+        st.pos += 1;
+        self.head(&h).expect("head")
+    }
+}
+
+impl Real for GraniteHybrid<'_> {
+    fn state(&self) -> SeqState {
+        self.new_state_with(KvFormat::F32)
+    }
+    fn batch_all(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32> {
+        self.forward_batch_all(st, toks).expect("prompt")
+    }
+    fn nudged(&self, st: &mut SeqState, tok: u32, nudge: &mut dyn FnMut(&mut [f32])) -> Vec<f32> {
+        let pos = st.pos;
+        let mut h = self.embed(tok).expect("embed");
+        for il in 0..self.hp.n_layer {
+            nudge(&mut h);
+            h = self.forward_layers(st, h, il..il + 1, pos).expect("layer");
+        }
+        st.pos += 1;
+        self.head(&h).expect("head")
+    }
+}
+
+impl Real for NemotronH<'_> {
     fn state(&self) -> SeqState {
         self.new_state_with(KvFormat::F32)
     }
@@ -342,6 +382,34 @@ fn real_bailingmoe3_logits_match_llama_cpp() {
     let set = GgufSet::open(&model).unwrap();
     set.check_complete().unwrap();
     compare("bailingmoe3", &BailingMoe3::load(&set).unwrap(), &logits);
+}
+
+// covers S17-R011
+#[test]
+#[ignore = "real file + llama.cpp oracle: set STRATA_REAL_GRANITEHYBRID and STRATA_LLAMA_LOGITS; run by hand, release"]
+fn real_granitehybrid_logits_match_llama_cpp() {
+    let Some((model, logits)) = paths("STRATA_REAL_GRANITEHYBRID") else {
+        return;
+    };
+    let set = GgufSet::open(&model).unwrap();
+    set.check_complete().unwrap();
+    compare(
+        "granitehybrid",
+        &GraniteHybrid::load(&set).unwrap(),
+        &logits,
+    );
+}
+
+// covers S17-R011
+#[test]
+#[ignore = "real file + llama.cpp oracle: set STRATA_REAL_NEMOTRONH and STRATA_LLAMA_LOGITS; run by hand, release"]
+fn real_nemotron_h_logits_match_llama_cpp() {
+    let Some((model, logits)) = paths("STRATA_REAL_NEMOTRONH") else {
+        return;
+    };
+    let set = GgufSet::open(&model).unwrap();
+    set.check_complete().unwrap();
+    compare("nemotron_h_moe", &NemotronH::load(&set).unwrap(), &logits);
 }
 
 // covers S17h-R010

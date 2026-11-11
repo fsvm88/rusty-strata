@@ -2148,3 +2148,237 @@ pub fn tiny_bailingmoe3_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
     }
     write_gguf(&meta, &ts, 32)
 }
+
+/// A tiny random `granitehybrid` model (spec S17-R011): four layers (Mamba2, Mamba2, attention, Mamba2), width 64, a Mamba2
+/// inner width of 128 in 4 heads with state size 16 and 2 groups, grouped-query attention (4 heads, 2 key/value heads of
+/// width 16, no rope, `attention.scale` 0.05), 8 experts with 2 used (width 32) and a 48-wide shared expert, Granite's
+/// embedding (3), residual (0.3) and logit (2) scales, vocabulary [`N_VOCAB`]. `extra` adds metadata (`tokenizer.*` and
+/// `general.*` as they are, other keys get the `granitehybrid.` prefix).
+pub fn tiny_granitehybrid_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
+    let mut r = Rng(seed | 1);
+    let kv = |k: &str, v: Value| (k.to_owned(), v);
+    let p = |s: &str| format!("granitehybrid.{s}");
+    let (e, di, ds, nh, ng, dc) = (64u64, 128u64, 16u64, 4u64, 2u64, 4u64);
+    let cd = di + 2 * ng * ds;
+    let mut meta = vec![
+        kv("general.architecture", Value::Str("granitehybrid".into())),
+        kv(&p("block_count"), Value::U32(4)),
+        kv(&p("context_length"), Value::U32(256)),
+        kv(&p("embedding_length"), Value::U32(e as u32)),
+        kv(&p("feed_forward_length"), Value::U32(32)),
+        kv(&p("attention.head_count"), Value::U32(4)),
+        kv(
+            &p("attention.head_count_kv"),
+            Value::Array(vec![
+                Value::U32(0),
+                Value::U32(0),
+                Value::U32(2),
+                Value::U32(0),
+            ]),
+        ),
+        kv(&p("rope.freq_base"), Value::F32(10000.0)),
+        kv(&p("attention.layer_norm_rms_epsilon"), Value::F32(1e-5)),
+        kv(&p("expert_count"), Value::U32(8)),
+        kv(&p("expert_used_count"), Value::U32(2)),
+        kv(&p("vocab_size"), Value::U32(N_VOCAB as u32)),
+        kv(&p("rope.dimension_count"), Value::U32(16)),
+        kv(&p("attention.scale"), Value::F32(0.05)),
+        kv(&p("embedding_scale"), Value::F32(3.0)),
+        kv(&p("residual_scale"), Value::F32(0.3)),
+        kv(&p("logit_scale"), Value::F32(2.0)),
+        kv(&p("expert_shared_feed_forward_length"), Value::U32(48)),
+        kv(&p("ssm.conv_kernel"), Value::U32(dc as u32)),
+        kv(&p("ssm.state_size"), Value::U32(ds as u32)),
+        kv(&p("ssm.group_count"), Value::U32(ng as u32)),
+        kv(&p("ssm.inner_size"), Value::U32(di as u32)),
+        kv(&p("ssm.time_step_rank"), Value::U32(nh as u32)),
+        kv(&p("rope.scaling.finetuned"), Value::Bool(false)),
+    ];
+    for (k, v) in extra {
+        let key = if k.starts_with("tokenizer.") || k.starts_with("general.") {
+            (*k).to_owned()
+        } else {
+            p(k)
+        };
+        meta.retain(|(have, _)| have != &key);
+        meta.push((key, v.clone()));
+    }
+    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut ts: Vec<TensorSpec> = Vec::new();
+    let mut add = |name: String, dims: &[u64], r: &mut Rng, scale: f32, offset: f32| {
+        let n: usize = dims.iter().product::<u64>() as usize;
+        ts.push(TensorSpec {
+            name,
+            dims: dims.to_vec(),
+            ty: GgmlType::F32,
+            data: f32_bytes(r, n, scale, offset),
+        });
+    };
+    add(
+        "token_embd.weight".into(),
+        &[e, N_VOCAB as u64],
+        &mut r,
+        0.5,
+        0.0,
+    );
+    add("output_norm.weight".into(), &[e], &mut r, 0.1, 1.0);
+    add(
+        "output.weight".into(),
+        &[e, N_VOCAB as u64],
+        &mut r,
+        0.3,
+        0.0,
+    );
+    for il in 0..4 {
+        let t = |s: &str| format!("blk.{il}.{s}");
+        add(t("attn_norm.weight"), &[e], &mut r, 0.1, 1.0);
+        if il != 2 {
+            add(
+                t("ssm_in.weight"),
+                &[e, 2 * di + 2 * ng * ds + nh],
+                &mut r,
+                0.25,
+                0.0,
+            );
+            add(t("ssm_conv1d.weight"), &[dc, cd], &mut r, 0.5, 0.0);
+            add(t("ssm_conv1d.bias"), &[cd], &mut r, 0.2, 0.0);
+            add(t("ssm_dt.bias"), &[nh], &mut r, 0.5, 0.0);
+            add(t("ssm_a"), &[1, nh], &mut r, 0.5, -1.0);
+            add(t("ssm_d"), &[1, nh], &mut r, 0.5, 1.0);
+            add(t("ssm_norm.weight"), &[di / ng, ng], &mut r, 0.1, 1.0);
+            add(t("ssm_out.weight"), &[di, e], &mut r, 0.25, 0.0);
+        } else {
+            add(t("attn_q.weight"), &[e, 64], &mut r, 0.25, 0.0);
+            add(t("attn_k.weight"), &[e, 32], &mut r, 0.25, 0.0);
+            add(t("attn_v.weight"), &[e, 32], &mut r, 0.25, 0.0);
+            add(t("attn_output.weight"), &[64, e], &mut r, 0.25, 0.0);
+        }
+        add(t("ffn_norm.weight"), &[e], &mut r, 0.1, 1.0);
+        add(t("ffn_gate_inp.weight"), &[e, 8], &mut r, 0.6, 0.0);
+        add(t("ffn_gate_exps.weight"), &[e, 32, 8], &mut r, 0.25, 0.0);
+        add(t("ffn_up_exps.weight"), &[e, 32, 8], &mut r, 0.25, 0.0);
+        add(t("ffn_down_exps.weight"), &[32, e, 8], &mut r, 0.25, 0.0);
+        add(t("ffn_gate_shexp.weight"), &[e, 48], &mut r, 0.25, 0.0);
+        add(t("ffn_up_shexp.weight"), &[e, 48], &mut r, 0.25, 0.0);
+        add(t("ffn_down_shexp.weight"), &[48, e], &mut r, 0.25, 0.0);
+    }
+    write_gguf(&meta, &ts, 32)
+}
+
+/// A tiny random `nemotron_h_moe` model (spec S17-R011): six blocks (Mamba2, MoE, attention, Mamba2, MoE, MoE; with experts
+/// every feed-forward block is an MoE, as in llama.cpp), width 64, Mamba2 as in [`tiny_granitehybrid_with`], attention with 4 heads and 2 key/value heads of width 16 (no
+/// rope), 8 experts with 2 used (width 32, sigmoid routing with a selection bias, weights normalised and scaled by 2.5), a
+/// 48-wide shared expert, vocabulary [`N_VOCAB`]. `extra` adds metadata (`tokenizer.*` and `general.*` as they are, other keys
+/// get the `nemotron_h_moe.` prefix).
+pub fn tiny_nemotron_h_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
+    let mut r = Rng(seed | 1);
+    let kv = |k: &str, v: Value| (k.to_owned(), v);
+    let p = |s: &str| format!("nemotron_h_moe.{s}");
+    let (e, di, ds, nh, ng, dc) = (64u64, 128u64, 16u64, 4u64, 2u64, 4u64);
+    let cd = di + 2 * ng * ds;
+    let u32s = |v: &[u32]| Value::Array(v.iter().map(|&x| Value::U32(x)).collect());
+    let mut meta = vec![
+        kv("general.architecture", Value::Str("nemotron_h_moe".into())),
+        kv(&p("block_count"), Value::U32(6)),
+        kv(&p("context_length"), Value::U32(256)),
+        kv(&p("embedding_length"), Value::U32(e as u32)),
+        kv(&p("feed_forward_length"), u32s(&[0, 48, 0, 0, 48, 48])),
+        kv(&p("attention.head_count"), Value::U32(4)),
+        kv(&p("attention.head_count_kv"), u32s(&[0, 0, 2, 0, 0, 0])),
+        kv(&p("attention.key_length"), Value::U32(16)),
+        kv(&p("attention.value_length"), Value::U32(16)),
+        kv(&p("rope.freq_base"), Value::F32(10000.0)),
+        kv(&p("attention.layer_norm_rms_epsilon"), Value::F32(1e-5)),
+        kv(&p("attention.layer_norm_epsilon"), Value::F32(1e-5)),
+        kv(&p("expert_count"), Value::U32(8)),
+        kv(&p("expert_used_count"), Value::U32(2)),
+        kv(&p("expert_group_count"), Value::U32(1)),
+        kv(&p("expert_group_used_count"), Value::U32(1)),
+        kv(&p("vocab_size"), Value::U32(N_VOCAB as u32)),
+        kv(&p("rope.dimension_count"), Value::U32(16)),
+        kv(&p("expert_feed_forward_length"), Value::U32(32)),
+        kv(&p("expert_shared_feed_forward_length"), Value::U32(48)),
+        kv(&p("expert_shared_count"), Value::U32(1)),
+        kv(&p("expert_weights_norm"), Value::Bool(true)),
+        kv(&p("expert_weights_scale"), Value::F32(2.5)),
+        kv(&p("ssm.conv_kernel"), Value::U32(dc as u32)),
+        kv(&p("ssm.state_size"), Value::U32(ds as u32)),
+        kv(&p("ssm.group_count"), Value::U32(ng as u32)),
+        kv(&p("ssm.inner_size"), Value::U32(di as u32)),
+        kv(&p("ssm.time_step_rank"), Value::U32(nh as u32)),
+        kv(&p("rope.scaling.finetuned"), Value::Bool(false)),
+    ];
+    for (k, v) in extra {
+        let key = if k.starts_with("tokenizer.") || k.starts_with("general.") {
+            (*k).to_owned()
+        } else {
+            p(k)
+        };
+        meta.retain(|(have, _)| have != &key);
+        meta.push((key, v.clone()));
+    }
+    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut ts: Vec<TensorSpec> = Vec::new();
+    let mut add = |name: String, dims: &[u64], r: &mut Rng, scale: f32, offset: f32| {
+        let n: usize = dims.iter().product::<u64>() as usize;
+        ts.push(TensorSpec {
+            name,
+            dims: dims.to_vec(),
+            ty: GgmlType::F32,
+            data: f32_bytes(r, n, scale, offset),
+        });
+    };
+    add(
+        "token_embd.weight".into(),
+        &[e, N_VOCAB as u64],
+        &mut r,
+        0.5,
+        0.0,
+    );
+    add("output_norm.weight".into(), &[e], &mut r, 0.1, 1.0);
+    add(
+        "output.weight".into(),
+        &[e, N_VOCAB as u64],
+        &mut r,
+        0.3,
+        0.0,
+    );
+    // 0 and 3 Mamba2, 2 attention, 1, 4 and 5 MoE
+    for il in 0..6 {
+        let t = |s: &str| format!("blk.{il}.{s}");
+        add(t("attn_norm.weight"), &[e], &mut r, 0.1, 1.0);
+        match il {
+            0 | 3 => {
+                add(
+                    t("ssm_in.weight"),
+                    &[e, 2 * di + 2 * ng * ds + nh],
+                    &mut r,
+                    0.25,
+                    0.0,
+                );
+                add(t("ssm_conv1d.weight"), &[dc, cd], &mut r, 0.5, 0.0);
+                add(t("ssm_conv1d.bias"), &[cd], &mut r, 0.2, 0.0);
+                add(t("ssm_dt.bias"), &[nh], &mut r, 0.5, 0.0);
+                add(t("ssm_a"), &[1, nh], &mut r, 0.5, -1.0);
+                add(t("ssm_d"), &[1, nh], &mut r, 0.5, 1.0);
+                add(t("ssm_norm.weight"), &[di / ng, ng], &mut r, 0.1, 1.0);
+                add(t("ssm_out.weight"), &[di, e], &mut r, 0.25, 0.0);
+            }
+            2 => {
+                add(t("attn_q.weight"), &[e, 64], &mut r, 0.25, 0.0);
+                add(t("attn_k.weight"), &[e, 32], &mut r, 0.25, 0.0);
+                add(t("attn_v.weight"), &[e, 32], &mut r, 0.25, 0.0);
+                add(t("attn_output.weight"), &[64, e], &mut r, 0.25, 0.0);
+            }
+            _ => {
+                add(t("ffn_gate_inp.weight"), &[e, 8], &mut r, 0.6, 0.0);
+                add(t("exp_probs_b.bias"), &[8], &mut r, 0.2, 0.0);
+                add(t("ffn_up_exps.weight"), &[e, 32, 8], &mut r, 0.25, 0.0);
+                add(t("ffn_down_exps.weight"), &[32, e, 8], &mut r, 0.25, 0.0);
+                add(t("ffn_up_shexp.weight"), &[e, 48], &mut r, 0.25, 0.0);
+                add(t("ffn_down_shexp.weight"), &[48, e], &mut r, 0.25, 0.0);
+            }
+        }
+    }
+    write_gguf(&meta, &ts, 32)
+}

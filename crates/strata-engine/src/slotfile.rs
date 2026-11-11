@@ -13,9 +13,11 @@ use crate::deepseek4::{Deepseek4, Dsv4Flat, Dsv4Layer};
 use crate::deepseek41::{Deepseek41, Dsv41Flat, Dsv41Layer};
 use crate::deltanet::LinearState;
 use crate::gptoss::GptOss;
+use crate::granitehybrid::GraniteHybrid;
 use crate::mixtral::Mixtral;
 use crate::model::{LayerState, ModelError, Qwen35Moe, SeqState};
 use crate::model4::{Qwen4Exp, SeqState4};
+use crate::nemotron_h::NemotronH;
 use crate::qwen2moe::Qwen2Moe;
 use crate::qwen3moe::Qwen3Moe;
 
@@ -38,6 +40,8 @@ const KIND_DEEPSEEK4: u8 = 8;
 /// `deepseek41`: per layer the raw window, the open and closed blocks of a compressor, and (layer 0) the token history (S17i-R012).
 const KIND_DEEPSEEK41: u8 = 9;
 const KIND_BAILINGMOE3: u8 = 10;
+const KIND_GRANITEHYBRID: u8 = 11;
+const KIND_NEMOTRONH: u8 = 12;
 
 /// Why a session file cannot be used.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -315,6 +319,28 @@ impl Slot {
         logits: &[f32],
     ) -> Vec<u8> {
         Self::encode_seq(model_id, KIND_BAILINGMOE3, ids, st, logits)
+    }
+
+    /// Encodes a `granitehybrid` session (S17-R011): recurrent layers and attention caches.
+    #[must_use]
+    pub fn encode_granitehybrid(
+        model_id: &str,
+        ids: &[u32],
+        st: &SeqState,
+        logits: &[f32],
+    ) -> Vec<u8> {
+        Self::encode_seq(model_id, KIND_GRANITEHYBRID, ids, st, logits)
+    }
+
+    /// Encodes a `nemotron_h_moe` session (S17-R011): recurrent layers and attention caches.
+    #[must_use]
+    pub fn encode_nemotron_h(
+        model_id: &str,
+        ids: &[u32],
+        st: &SeqState,
+        logits: &[f32],
+    ) -> Vec<u8> {
+        Self::encode_seq(model_id, KIND_NEMOTRONH, ids, st, logits)
     }
 
     /// Encodes a `gpt-oss` session (S17e-R009): its state is the attention-only [`SeqState`].
@@ -650,6 +676,70 @@ impl Slot {
                 }
                 (LayerState::Attn(a), LayerState::Attn(_)) => {
                     a.k.len() == pos as usize * width && a.v.is_empty() && a.index.dim == 0
+                }
+                _ => false,
+            };
+            if !fits {
+                return Err(SlotError::Mismatch(format!(
+                    "layer {i} has the wrong kind or size"
+                )));
+            }
+        }
+        if pos as usize != self.ids.len() {
+            return Err(SlotError::Mismatch(
+                "position and prompt length differ".into(),
+            ));
+        }
+        Ok(SeqState { pos, layers })
+    }
+
+    /// Binds the state to a `granitehybrid` model, checking every layer against the model's shape (S17-R011).
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
+    pub fn into_granitehybrid(self, m: &GraniteHybrid) -> Result<SeqState, SlotError> {
+        self.into_seq(
+            KIND_GRANITEHYBRID,
+            m.hp.head_dim,
+            m.hp.n_head_kv,
+            m.new_state(),
+        )
+    }
+
+    /// Binds the state to a `nemotron_h_moe` model: a recurrent state per Mamba2 layer, a cache of `pos` rows per attention
+    /// layer, and an empty cache for each feed-forward layer (S17-R011).
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
+    pub fn into_nemotron_h(self, m: &NemotronH) -> Result<SeqState, SlotError> {
+        if self.kind != KIND_NEMOTRONH {
+            return Err(SlotError::Mismatch(
+                "it holds another architecture's state".into(),
+            ));
+        }
+        let width = m.kv_row_width();
+        let mut r = R(&self.state);
+        let pos = r.u32()?;
+        let layers = layers_from(&mut r, width.max(1))?;
+        let fresh = m.new_state();
+        if layers.len() != fresh.layers.len() {
+            return Err(SlotError::Mismatch(format!(
+                "{} layers, the model has {}",
+                layers.len(),
+                fresh.layers.len()
+            )));
+        }
+        for (i, (got, want)) in layers.iter().zip(&fresh.layers).enumerate() {
+            let fits = match (got, want) {
+                (LayerState::Linear(a), LayerState::Linear(b)) => {
+                    a.conv.len() == b.conv.len() && a.s.len() == b.s.len()
+                }
+                (LayerState::Attn(a), LayerState::Attn(_)) => {
+                    // an attention layer holds `pos` rows of keys and values, a feed-forward layer nothing
+                    (a.k.len() == pos as usize * width
+                        && a.v.len() == a.k.len()
+                        && a.index.dim == 0)
+                        || (a.k.is_empty() && a.v.is_empty())
                 }
                 _ => false,
             };

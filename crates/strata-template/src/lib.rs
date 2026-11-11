@@ -297,6 +297,11 @@ impl ChatTemplate {
                 )
             })
         });
+        // Python's `None` is not iterable (minijinja's own `iterable` test says it is): templates guard `tools | length` with
+        // `tools is iterable and ...`, and the server passes `tools = null` when a request has none
+        env.add_test("iterable", |v: Value| -> bool {
+            !v.is_none() && v.try_iter().is_ok()
+        });
         env.set_trim_blocks(true);
         env.set_lstrip_blocks(true);
         env.set_keep_trailing_newline(false);

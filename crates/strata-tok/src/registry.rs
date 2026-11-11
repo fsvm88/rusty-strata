@@ -62,7 +62,14 @@ const REGISTRY: &[PreSpec] = &[
     },
     PreSpec {
         name: "llama-bpe",
-        aliases: &["llama3", "llama-v3"],
+        aliases: &[
+            "llama3",
+            "llama-v3",
+            "pixtral",
+            "midm-2.0",
+            "lfm2",
+            "jina-v5-nano",
+        ],
         variant: LLAMA3,
         ignore_merges: true,
         clean_spaces: true,
@@ -111,6 +118,16 @@ const REGISTRY: &[PreSpec] = &[
         source: "llama-vocab.cpp:319-326 (regexes, LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM; the same list serves hunyuan-dense, joyai-llm and hy-v4; only joyai-llm, which DeepSeek-V4-Flash files name, is accepted here as an alias, 2388 for its name and clean_spaces false), 2194-2197 (name, clean_spaces false); unicode.cpp:1216",
     },
     PreSpec {
+        name: "dbrx",
+        aliases: &["smaug-bpe"],
+        variant: LLAMA3,
+        ignore_merges: false,
+        clean_spaces: true,
+        no_bos: false,
+        regex: r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        source: "llama-vocab.cpp:302-308 (regex, LLAMA_VOCAB_PRE_TYPE_DBRX and SMAUG: the llama-bpe pattern), 2275-2280 (names dbrx and smaug-bpe; ignore_merges and clean_spaces keep their defaults, false and true)",
+    },
+    PreSpec {
         name: "glm4",
         aliases: &["chatglm-bpe"],
         variant: LLAMA3,
@@ -141,6 +158,7 @@ pub const SUPPORTED_PRE: &[&str] = &[
     "deepseek-llm",
     "deepseek-coder",
     "deepseek-v3",
+    "dbrx",
     "glm4",
     "bailingmoe",
 ];

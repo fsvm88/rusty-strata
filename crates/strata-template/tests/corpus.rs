@@ -180,6 +180,37 @@ fn undefined_is_lenient() {
     );
 }
 
+// covers S03-R013
+#[test]
+fn none_is_not_iterable_and_a_tools_guard_renders_both_ways() {
+    // the guard of Nemotron's and many other templates: Python short-circuits on `None is iterable`
+    let t = ChatTemplate::new(
+        "{% if tools is iterable and tools | length > 0 %}tools:{{ tools | length }}{% else %}none{% endif %}",
+    )
+    .unwrap();
+    assert_eq!(
+        t.render(&serde_json::json!({"tools": null})).unwrap(),
+        "none"
+    );
+    assert_eq!(t.render(&serde_json::json!({})).unwrap(), "none");
+    assert_eq!(t.render(&serde_json::json!({"tools": []})).unwrap(), "none");
+    assert_eq!(
+        t.render(&serde_json::json!({"tools": [{"a": 1}, {"a": 2}]}))
+            .unwrap(),
+        "tools:2"
+    );
+    // strings and mappings stay iterable, as in Python
+    let u = ChatTemplate::new(
+        "{{ s is iterable }}{{ d is iterable }}{{ n is iterable }}{{ i is iterable }}",
+    )
+    .unwrap();
+    assert_eq!(
+        u.render(&serde_json::json!({"s": "ab", "d": {"k": 1}, "n": null, "i": 3}))
+            .unwrap(),
+        "TrueTrueFalseFalse"
+    );
+}
+
 // covers S03-R009
 #[test]
 fn compile_errors_are_typed() {

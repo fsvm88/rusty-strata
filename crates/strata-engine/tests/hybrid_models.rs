@@ -1,0 +1,163 @@
+//! `granitehybrid` and `nemotron_h_moe` (spec S17-R011) on tiny random models: hyperparameters and layer kinds, a batch read
+//! equal to feeding the tokens one at a time, a session slot that resumes bit for bit, and the named refusals.
+#![allow(missing_docs)]
+mod common;
+
+use common::moe_engine::with_bytes;
+use common::{tiny_granitehybrid_with, tiny_nemotron_h_with};
+use strata_engine::arch::{Arch, ArchError};
+use strata_engine::granitehybrid::GraniteHybrid;
+use strata_engine::model::LayerState;
+use strata_engine::nemotron_h::NemotronH;
+use strata_engine::slotfile::Slot;
+use strata_gguf::Value;
+
+const TOKENS: [u32; 7] = [5, 17, 3, 90, 41, 41, 8];
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+// covers S17-R011
+#[test]
+fn granitehybrid_loads_with_its_layer_kinds_and_scales() {
+    with_bytes(&tiny_granitehybrid_with(7, &[]), |set| {
+        assert_eq!(Arch::from_gguf(set).unwrap(), Arch::Granitehybrid);
+        let m = GraniteHybrid::load(set).unwrap();
+        assert_eq!(
+            (m.hp.n_layer, m.hp.n_head, m.hp.n_head_kv, m.hp.head_dim),
+            (4, 4, 2, 16)
+        );
+        assert!(!m.hp.rope && m.hp.attention_scale == 0.05);
+        assert_eq!(
+            (m.hp.embedding_scale, m.hp.residual_scale, m.hp.logit_scale),
+            (3.0, 0.3, 2.0)
+        );
+        assert_eq!(
+            (0..4).map(|il| m.is_mamba(il)).collect::<Vec<_>>(),
+            [true, true, false, true]
+        );
+        let st = m.new_state();
+        assert!(matches!(st.layers[0], LayerState::Linear(_)));
+        assert!(matches!(st.layers[2], LayerState::Attn(_)));
+    });
+}
+
+// covers S17-R011
+#[test]
+fn nemotron_h_loads_with_its_block_kinds() {
+    with_bytes(&tiny_nemotron_h_with(7, &[]), |set| {
+        assert_eq!(Arch::from_gguf(set).unwrap(), Arch::NemotronHMoe);
+        let m = NemotronH::load(set).unwrap();
+        assert_eq!((m.hp.n_layer, m.hp.n_expert, m.hp.n_expert_used), (6, 8, 2));
+        assert!(m.hp.weights_norm && m.hp.weights_scale == 2.5 && !m.hp.rope);
+        assert_eq!(
+            (0..6).map(|il| m.is_mamba(il)).collect::<Vec<_>>(),
+            [true, false, false, true, false, false]
+        );
+    });
+}
+
+// covers S17-R011
+#[test]
+fn a_batch_read_equals_one_token_at_a_time_and_a_slot_resumes_bit_for_bit() {
+    with_bytes(&tiny_granitehybrid_with(7, &[]), |set| {
+        let m = GraniteHybrid::load(set).unwrap();
+        let mut a = m.new_state();
+        let mut one = Vec::new();
+        for &t in &TOKENS {
+            one.extend(m.forward(&mut a, t).unwrap());
+        }
+        let mut b = m.new_state();
+        assert_eq!(
+            bits(&m.forward_batch_all(&mut b, &TOKENS).unwrap()),
+            bits(&one)
+        );
+        // a slot taken after four tokens continues like the live state
+        let mut live = m.new_state();
+        let logits = m.forward_batch(&mut live, &TOKENS[..4]).unwrap();
+        let bytes = Slot::encode_granitehybrid("m", &TOKENS[..4], &live, &logits);
+        let mut restored = Slot::decode(&bytes, "m")
+            .unwrap()
+            .into_granitehybrid(&m)
+            .unwrap();
+        assert_eq!(
+            bits(&m.forward_batch(&mut restored, &TOKENS[4..]).unwrap()),
+            bits(&m.forward_batch(&mut live, &TOKENS[4..]).unwrap())
+        );
+    });
+    with_bytes(&tiny_nemotron_h_with(7, &[]), |set| {
+        let m = NemotronH::load(set).unwrap();
+        let mut a = m.new_state();
+        let mut one = Vec::new();
+        for &t in &TOKENS {
+            one.extend(m.forward(&mut a, t).unwrap());
+        }
+        let mut b = m.new_state();
+        assert_eq!(
+            bits(&m.forward_batch_all(&mut b, &TOKENS).unwrap()),
+            bits(&one)
+        );
+        let mut live = m.new_state();
+        let logits = m.forward_batch(&mut live, &TOKENS[..4]).unwrap();
+        let bytes = Slot::encode_nemotron_h("m", &TOKENS[..4], &live, &logits);
+        let mut restored = Slot::decode(&bytes, "m")
+            .unwrap()
+            .into_nemotron_h(&m)
+            .unwrap();
+        assert_eq!(
+            bits(&m.forward_batch(&mut restored, &TOKENS[4..]).unwrap()),
+            bits(&m.forward_batch(&mut live, &TOKENS[4..]).unwrap())
+        );
+        // another family's slot is refused
+        let other = Slot::encode_qwen3("m", &TOKENS[..4], &live, &logits);
+        let e = Slot::decode(&other, "m")
+            .unwrap()
+            .into_nemotron_h(&m)
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("another architecture"), "{e}");
+    });
+}
+
+// covers S17-R011
+#[test]
+fn malformed_files_are_named_errors_and_the_architecture_guard_holds() {
+    let scalar = tiny_granitehybrid_with(7, &[("attention.head_count_kv", Value::U32(2))]);
+    with_bytes(&scalar, |set| {
+        let e = GraniteHybrid::load(set).err().unwrap().to_string();
+        assert!(
+            e.contains("head_count_kv") && e.contains("per-layer"),
+            "{e}"
+        );
+    });
+    for (k, v, want) in [
+        ("ssm.inner_size", Value::U32(130), "ssm.inner_size"),
+        ("ssm.conv_kernel", Value::U32(1), "conv_kernel"),
+        ("expert_used_count", Value::U32(9), "expert_used_count"),
+    ] {
+        with_bytes(&tiny_granitehybrid_with(7, &[(k, v)]), |set| {
+            let e = GraniteHybrid::load(set).err().unwrap().to_string();
+            assert!(e.contains(want), "{k}: {e}");
+        });
+    }
+    with_bytes(
+        &tiny_nemotron_h_with(7, &[("expert_group_count", Value::U32(2))]),
+        |set| {
+            let e = NemotronH::load(set).err().unwrap().to_string();
+            assert!(e.contains("expert groups"), "{e}");
+        },
+    );
+    // the wrong architecture is a typed error from each loader
+    with_bytes(&tiny_nemotron_h_with(7, &[]), |set| {
+        assert!(GraniteHybrid::load(set).is_err());
+        assert!(matches!(
+            Arch::from_name("nemotron_h_moe"),
+            Ok(Arch::NemotronHMoe)
+        ));
+        assert!(matches!(
+            Arch::from_name("nope"),
+            Err(ArchError::Unsupported { .. })
+        ));
+    });
+}

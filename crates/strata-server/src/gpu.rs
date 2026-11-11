@@ -633,6 +633,8 @@ impl GpuBackedEngine {
             Arch::Qwen3
             | Arch::Qwen35
             | Arch::Bailingmoe3
+            | Arch::Granitehybrid
+            | Arch::NemotronHMoe
             | Arch::GptOss
             | Arch::Deepseek2
             | Arch::Deepseek32

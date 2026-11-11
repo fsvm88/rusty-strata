@@ -31,6 +31,12 @@ pub enum Arch {
     /// `bailingmoe3` (Ling-3.0): Kimi Delta Attention layers and MLA layers with a DeepSeek-style routed MoE (spec S17-R010).
     /// CPU engine only.
     Bailingmoe3,
+    /// `granitehybrid` (IBM Granite 4.0-H): Mamba2 layers with a few attention layers, a softmax-routed MoE with a shared
+    /// expert and Granite's scale factors (spec S17-R011). CPU engine only.
+    Granitehybrid,
+    /// `nemotron_h_moe` (NVIDIA Nemotron-3-Nano): Mamba2, attention and squared-ReLU MoE blocks, one per layer (spec S17-R011).
+    /// CPU engine only.
+    NemotronHMoe,
     /// `deepseek2` (DeepSeek V2/V3): MLA attention, grouped biased routing, a shared expert, leading dense layers (spec S17f).
     /// CPU engine only.
     Deepseek2,
@@ -46,7 +52,7 @@ pub enum Arch {
 }
 
 /// The families [`Arch::from_name`] resolves, as listed in the errors.
-const SUPPORTED: &str = "qwen35moe, qwen35, qwen4exp, qwen3moe, qwen3, qwen2moe, bailingmoe3, gpt-oss, deepseek2, deepseek32, deepseek4, deepseek41, llama (mixture of experts)";
+const SUPPORTED: &str = "qwen35moe, qwen35, qwen4exp, qwen3moe, qwen3, qwen2moe, bailingmoe3, granitehybrid, nemotron_h_moe, gpt-oss, deepseek2, deepseek32, deepseek4, deepseek41, llama (mixture of experts)";
 
 /// Why an architecture cannot be used.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -89,6 +95,8 @@ impl Arch {
         Arch::Qwen3,
         Arch::Qwen2Moe,
         Arch::Bailingmoe3,
+        Arch::Granitehybrid,
+        Arch::NemotronHMoe,
         Arch::GptOss,
         Arch::Deepseek2,
         Arch::Deepseek32,
@@ -107,6 +115,8 @@ impl Arch {
             Self::Qwen3 => "qwen3",
             Self::Qwen2Moe => "qwen2moe",
             Self::Bailingmoe3 => "bailingmoe3",
+            Self::Granitehybrid => "granitehybrid",
+            Self::NemotronHMoe => "nemotron_h_moe",
             Self::Mixtral => "llama",
             Self::GptOss => "gpt-oss",
             Self::Deepseek2 => "deepseek2",
