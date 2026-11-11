@@ -10,7 +10,7 @@ use strata_gguf::{GgufSet, Value};
 use crate::alphabet::{byte_to_char, char_to_byte};
 use crate::error::{Result, TokError};
 use crate::pretok::{self, Variant};
-use crate::{registry, split, spm, stdsort};
+use crate::{gemma4, registry, split, spm, stdsort};
 
 const NONE: u32 = u32::MAX;
 const TYPE_NORMAL: i32 = 1;
@@ -35,6 +35,8 @@ enum Kind {
     Bpe(Bpe),
     /// SentencePiece unigram-with-scores (`llama`, S02-R025..R045).
     Spm(spm::Spm),
+    /// Gemma 4's BPE over raw characters (`gemma4`, S02-R052).
+    Gemma4(Box<gemma4::G4>),
 }
 
 /// Byte-level BPE data (S02-R003, R006, R016..R018).
@@ -208,6 +210,31 @@ impl Tokenizer {
         })
     }
 
+    /// Builds a Gemma 4 tokenizer (`gemma4`, S02-R052) from its token strings, `"left right"` merges and token types.
+    ///
+    /// # Errors
+    /// Duplicate tokens, a malformed merge.
+    pub fn new_gemma4(
+        tokens: Vec<String>,
+        merges: Vec<String>,
+        token_types: Option<Vec<i32>>,
+    ) -> Result<Self> {
+        let types = padded_types(&tokens, token_types, false)?;
+        let vocab = build_vocab(
+            &tokens,
+            types,
+            &[TYPE_UNKNOWN, TYPE_CONTROL, TYPE_USER_DEFINED],
+        )?;
+        let g4 = gemma4::G4::new(&merges, |s| vocab.ids.get(s).copied())?;
+        Ok(Self {
+            kind: Kind::Gemma4(Box::new(g4)),
+            vocab,
+            bos: None,
+            eos: None,
+            add_bos: true,
+        })
+    }
+
     /// Builds the tokenizer from a model's GGUF metadata (S02-R001, R025, R039).
     ///
     /// `tokenizer.ggml.model` selects the model: `gpt2` (BPE, which needs `tokenizer.ggml.pre` and `merges`) or `llama`
@@ -248,6 +275,10 @@ impl Tokenizer {
                 let merges = strings(K_MERGES)?;
                 let pre = set.get_str(K_PRE).ok_or(TokError::MissingKey(K_PRE))?;
                 Self::new(tokens, merges, types, pre)?
+            }
+            "gemma4" => {
+                let merges = strings(K_MERGES)?;
+                Self::new_gemma4(tokens, merges, types)?
             }
             "llama" => {
                 let scores = match set.get(K_SCORES) {
@@ -292,6 +323,7 @@ impl Tokenizer {
         t.eos = id_in_vocab(K_EOS);
         // a non-boolean value keeps the default here; `SpecialTokens::from_gguf` reports it (S02-R020)
         t.add_bos = match set.get(K_ADD_BOS) {
+            _ if model == "gemma4" => true, // llama.cpp forces it for Gemma 4 (PR 21500)
             Some(Value::Bool(b)) => *b,
             _ => t.is_sentencepiece(),
         };
@@ -356,7 +388,7 @@ impl Tokenizer {
     pub(crate) fn sentencepiece(&self) -> Option<&spm::Spm> {
         match &self.kind {
             Kind::Spm(s) => Some(s),
-            Kind::Bpe(_) => None,
+            Kind::Bpe(_) | Kind::Gemma4(_) => None,
         }
     }
 
@@ -366,7 +398,7 @@ impl Tokenizer {
     pub fn clean_spaces(&self) -> bool {
         match &self.kind {
             Kind::Bpe(b) => b.clean_spaces,
-            Kind::Spm(_) => false,
+            Kind::Spm(_) | Kind::Gemma4(_) => false,
         }
     }
 
@@ -448,7 +480,15 @@ impl Tokenizer {
         self.vocab.ids.get(mapped.as_str()).copied()
     }
 
-    fn encode_plain(&self, b: &Bpe, text: &str, out: &mut Vec<u32>) -> Result<()> {
+    fn encode_plain(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
+        let b = match &self.kind {
+            Kind::Bpe(b) => b,
+            Kind::Gemma4(g) => {
+                g.encode(text, &|s| self.vocab.ids.get(s).copied(), out);
+                return Ok(());
+            }
+            Kind::Spm(_) => unreachable!("SentencePiece has its own encoder"),
+        };
         for piece in pretok::split(b.variant, text) {
             if b.ignore_merges
                 && let Some(id) = self.whole_piece_id(piece)
@@ -483,13 +523,12 @@ impl Tokenizer {
     ) -> Result<Vec<u32>> {
         match &self.kind {
             Kind::Spm(s) => spm::encode(self, s, text, parse_special, plain),
-            Kind::Bpe(b) => self.encode_bpe(b, text, parse_special, plain),
+            Kind::Bpe(_) | Kind::Gemma4(_) => self.encode_bpe(text, parse_special, plain),
         }
     }
 
     fn encode_bpe(
         &self,
-        b: &Bpe,
         text: &str,
         parse_special: bool,
         plain: &[(usize, usize)],
@@ -497,14 +536,14 @@ impl Tokenizer {
         let lits = self.literals(parse_special);
         let mut out = Vec::new();
         if lits.is_empty() {
-            self.encode_plain(b, text, &mut out)?;
+            self.encode_plain(text, &mut out)?;
             return Ok(out);
         }
         // llama.cpp's split, the same for every type (S02-O9): the literals in cache order, each claiming its occurrences
         // in the raw fragments left by the ones before it; each raw fragment is pre-tokenised on its own
         for f in split::partition(text, lits, plain) {
             match f {
-                split::Frag::Raw(s, e) => self.encode_plain(b, &text[s..e], &mut out)?,
+                split::Frag::Raw(s, e) => self.encode_plain(&text[s..e], &mut out)?,
                 split::Frag::Tok(id) => out.push(id),
             }
         }
@@ -523,6 +562,10 @@ impl Tokenizer {
         }
         match &self.kind {
             Kind::Spm(_) => spm::piece(self, id),
+            Kind::Gemma4(_) => Ok(Cow::Owned(gemma4::piece(
+                self.token_str(id),
+                self.token_type(id) == 6,
+            ))),
             Kind::Bpe(b) => {
                 if !b.byte_ok[i] {
                     return Err(TokError::NotByteToken(id));
@@ -669,6 +712,7 @@ impl std::fmt::Debug for Tokenizer {
         match &self.kind {
             Kind::Bpe(b) => d.field("merges", &b.merges.len()),
             Kind::Spm(_) => d.field("model", &"llama"),
+            Kind::Gemma4(_) => d.field("model", &"gemma4"),
         };
         d.finish()
     }

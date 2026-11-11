@@ -207,3 +207,63 @@ fn lfm2moe_loads_batches_and_resumes_from_a_slot() {
         });
     }
 }
+
+// covers S17-R013
+#[test]
+fn gemma4_loads_batches_and_resumes_from_a_slot() {
+    use common::tiny_gemma4_with;
+    use strata_engine::gemma4::Gemma4;
+    with_bytes(&tiny_gemma4_with(7, &[]), |set| {
+        assert_eq!(Arch::from_gguf(set).unwrap(), Arch::Gemma4);
+        let m = Gemma4::load(set).unwrap();
+        assert_eq!(
+            (m.hp.n_layer, m.hp.head_dim, m.hp.head_dim_swa, m.hp.window),
+            (4, 32, 16, 4)
+        );
+        assert_eq!(
+            (0..4).map(|il| m.is_swa(il)).collect::<Vec<_>>(),
+            [true, true, true, false]
+        );
+        let mut a = m.new_state();
+        let mut one = Vec::new();
+        for &t in &TOKENS {
+            one.extend(m.forward(&mut a, t).unwrap());
+        }
+        let mut b = m.new_state();
+        assert_eq!(
+            bits(&m.forward_batch_all(&mut b, &TOKENS).unwrap()),
+            bits(&one)
+        );
+        let mut live = m.new_state();
+        let logits = m.forward_batch(&mut live, &TOKENS[..4]).unwrap();
+        let bytes = Slot::encode_gemma4("m", &TOKENS[..4], &live, &logits);
+        let mut restored = Slot::decode(&bytes, "m").unwrap().into_gemma4(&m).unwrap();
+        assert_eq!(
+            bits(&m.forward_batch(&mut restored, &TOKENS[4..]).unwrap()),
+            bits(&m.forward_batch(&mut live, &TOKENS[4..]).unwrap())
+        );
+        // rope scaling is the default and nothing else is accepted
+        assert!(m.rope_scaling() == strata_engine::rope::RopeScaling::default());
+    });
+    // features the engine does not run are refused by name; bad widths too
+    for (k, v, want) in [
+        (
+            "embedding_length_per_layer_input",
+            Value::U32(8),
+            "per-layer embeddings",
+        ),
+        ("attention.shared_kv_layers", Value::U32(1), "shared KV"),
+        ("feed_forward_length", Value::U32(0), "feed_forward_length"),
+        ("expert_used_count", Value::U32(9), "expert_used_count"),
+        (
+            "rope.dimension_count_swa",
+            Value::U32(7),
+            "rope.dimension_count_swa",
+        ),
+    ] {
+        with_bytes(&tiny_gemma4_with(7, &[(k, v)]), |set| {
+            let e = Gemma4::load(set).err().unwrap().to_string();
+            assert!(e.contains(want), "{k}: {e}");
+        });
+    }
+}

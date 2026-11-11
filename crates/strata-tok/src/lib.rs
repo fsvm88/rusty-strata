@@ -7,6 +7,7 @@ mod alphabet;
 mod clean;
 mod draft_vocab;
 mod error;
+mod gemma4;
 mod pretok;
 mod pretok_seq;
 mod registry;

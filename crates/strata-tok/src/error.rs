@@ -19,9 +19,9 @@ pub enum TokError {
     /// The `tokenizer.ggml.pre` name is not in the registry (S02-R016); the message lists the supported names.
     #[error("unknown pre-tokenizer {0:?} (supported: {supported})", supported = crate::SUPPORTED_PRE.join(", "))]
     UnknownPre(String),
-    /// `tokenizer.ggml.model` names neither supported model (S02-R039): `gpt2` (byte-level BPE) or `llama` (SentencePiece).
+    /// `tokenizer.ggml.model` names no supported model (S02-R039, R052): `gpt2` (byte-level BPE), `llama` (SentencePiece) or `gemma4`.
     #[error(
-        "unsupported tokenizer model {0:?} (supported: gpt2 (byte-level BPE), llama (SentencePiece))"
+        "unsupported tokenizer model {0:?} (supported: gpt2 (byte-level BPE), llama (SentencePiece), gemma4)"
     )]
     UnsupportedModel(String),
     /// A metadata key used by the SentencePiece tokenizer has the wrong shape (S02-R025, R026).

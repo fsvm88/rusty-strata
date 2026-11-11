@@ -74,6 +74,7 @@ The same harness (`oracle_qwen3moe.c` loads any GGUF) is used. Each GGUF comes f
 | `qwen4exp_synth_f32.txt` | `qwen4exp_synth_oracle write_oracle_gguf` | `STRATA_ORACLE_GGUF_OUT` | `2,1,1,0` |
 | `qwen4exp_ple_synth_f32.txt` | `qwen4exp_synth_oracle write_oracle_gguf_ple` | `STRATA_ORACLE_GGUF_PLE_OUT` | `2,1,1,0` |
 | `qwen4exp_synth_sections1111_f32.txt` | `qwen4exp_synth_oracle write_oracle_gguf_sections1111` | `STRATA_ORACLE_GGUF_SECTIONS1111_OUT` | `1,1,1,1` |
+| `gemma4_synth_f32.txt` | `gemma4_synth_oracle write_oracle_gguf` | `STRATA_ORACLE_GGUF_OUT` | (none) |
 
 ```sh
 STRATA_ORACLE_GGUF_OUT="$SCRATCH/q35.gguf" cargo test -q -p strata-engine --test qwen35moe_synth_oracle -- --exact write_oracle_gguf --ignored

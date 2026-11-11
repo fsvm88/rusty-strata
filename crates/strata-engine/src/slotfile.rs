@@ -12,6 +12,7 @@ use crate::deepseek2::Deepseek2;
 use crate::deepseek4::{Deepseek4, Dsv4Flat, Dsv4Layer};
 use crate::deepseek41::{Deepseek41, Dsv41Flat, Dsv41Layer};
 use crate::deltanet::LinearState;
+use crate::gemma4::Gemma4;
 use crate::gptoss::GptOss;
 use crate::granitehybrid::GraniteHybrid;
 use crate::lfm2::Lfm2Moe;
@@ -44,6 +45,7 @@ const KIND_BAILINGMOE3: u8 = 10;
 const KIND_GRANITEHYBRID: u8 = 11;
 const KIND_NEMOTRONH: u8 = 12;
 const KIND_LFM2: u8 = 13;
+const KIND_GEMMA4: u8 = 14;
 
 /// Why a session file cannot be used.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -349,6 +351,12 @@ impl Slot {
     #[must_use]
     pub fn encode_lfm2(model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8> {
         Self::encode_seq(model_id, KIND_LFM2, ids, st, logits)
+    }
+
+    /// Encodes a `gemma4` session (S17-R013): an attention cache per layer, of that layer's row width.
+    #[must_use]
+    pub fn encode_gemma4(model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8> {
+        Self::encode_seq(model_id, KIND_GEMMA4, ids, st, logits)
     }
 
     /// Encodes a `gpt-oss` session (S17e-R009): its state is the attention-only [`SeqState`].
@@ -771,6 +779,48 @@ impl Slot {
     /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
     pub fn into_lfm2(self, m: &Lfm2Moe) -> Result<SeqState, SlotError> {
         self.into_seq(KIND_LFM2, m.hp.head_dim, m.hp.n_head_kv, m.new_state())
+    }
+
+    /// Binds the state to a `gemma4` model: every layer a cache of `pos` rows of that layer's width (S17-R013).
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
+    pub fn into_gemma4(self, m: &Gemma4) -> Result<SeqState, SlotError> {
+        if self.kind != KIND_GEMMA4 {
+            return Err(SlotError::Mismatch(
+                "it holds another architecture's state".into(),
+            ));
+        }
+        let mut r = R(&self.state);
+        let pos = r.u32()?;
+        // the cache rows differ between the layer kinds: read with the widest, check each layer against its own
+        let layers = layers_from(&mut r, m.hp.head_dim_swa.min(m.hp.head_dim))?;
+        if layers.len() != m.hp.n_layer {
+            return Err(SlotError::Mismatch(format!(
+                "{} layers, the model has {}",
+                layers.len(),
+                m.hp.n_layer
+            )));
+        }
+        for (i, l) in layers.iter().enumerate() {
+            match l {
+                LayerState::Attn(a)
+                    if a.k.len() == pos as usize * m.kv_row_width(i)
+                        && a.v.len() == a.k.len()
+                        && a.index.dim == 0 => {}
+                _ => {
+                    return Err(SlotError::Mismatch(format!(
+                        "layer {i} has the wrong kind or size"
+                    )));
+                }
+            }
+        }
+        if pos as usize != self.ids.len() {
+            return Err(SlotError::Mismatch(
+                "position and prompt length differ".into(),
+            ));
+        }
+        Ok(SeqState { pos, layers })
     }
 
     /// Binds the state to a `deepseek4` model, checking every layer's rows against what `pos` positions leave.

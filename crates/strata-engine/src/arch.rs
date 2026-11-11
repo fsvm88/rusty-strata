@@ -40,6 +40,9 @@ pub enum Arch {
     /// `lfm2moe` (Liquid AI LFM2 MoE): short-convolution layers and attention layers with a dense or routed FFN (spec S17-R012).
     /// CPU engine only.
     Lfm2Moe,
+    /// `gemma4` (Google Gemma 4): sliding-window and full attention with different head widths, a dense GELU MLP and, in the MoE
+    /// variants, a parallel routed-expert branch (spec S17-R013). CPU engine only.
+    Gemma4,
     /// `deepseek2` (DeepSeek V2/V3): MLA attention, grouped biased routing, a shared expert, leading dense layers (spec S17f).
     /// CPU engine only.
     Deepseek2,
@@ -55,7 +58,7 @@ pub enum Arch {
 }
 
 /// The families [`Arch::from_name`] resolves, as listed in the errors.
-const SUPPORTED: &str = "qwen35moe, qwen35, qwen4exp, qwen3moe, qwen3, qwen2moe, bailingmoe3, granitehybrid, nemotron_h_moe, lfm2moe, gpt-oss, deepseek2, deepseek32, deepseek4, deepseek41, llama (mixture of experts)";
+const SUPPORTED: &str = "qwen35moe, qwen35, qwen4exp, qwen3moe, qwen3, qwen2moe, bailingmoe3, granitehybrid, nemotron_h_moe, lfm2moe, gemma4, gpt-oss, deepseek2, deepseek32, deepseek4, deepseek41, llama (mixture of experts)";
 
 /// Why an architecture cannot be used.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -101,6 +104,7 @@ impl Arch {
         Arch::Granitehybrid,
         Arch::NemotronHMoe,
         Arch::Lfm2Moe,
+        Arch::Gemma4,
         Arch::GptOss,
         Arch::Deepseek2,
         Arch::Deepseek32,
@@ -122,6 +126,7 @@ impl Arch {
             Self::Granitehybrid => "granitehybrid",
             Self::NemotronHMoe => "nemotron_h_moe",
             Self::Lfm2Moe => "lfm2moe",
+            Self::Gemma4 => "gemma4",
             Self::Mixtral => "llama",
             Self::GptOss => "gpt-oss",
             Self::Deepseek2 => "deepseek2",

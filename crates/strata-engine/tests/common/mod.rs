@@ -2490,3 +2490,118 @@ pub fn tiny_lfm2moe_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
     }
     write_gguf(&meta, &ts, 32)
 }
+
+/// A tiny random `gemma4` model (spec S17-R013): four layers (three sliding-window layers of head width 16 and window 4, one
+/// full layer of head width 32 without `attn_v`, so its value is the raw key projection, with `rope_freqs.weight`), width 64,
+/// 4 heads, a dense MLP of width 48 on every layer and a routed branch (8 experts, 2 used, width 16, per-expert output
+/// scale, `layer_output_scale`) on layers 0, 2 and 3 (layer 0 with the fused `gate_up` tensor, layers 2 and 3 with separate
+/// gate and up), layer 1 dense only; final logit softcap 30; tied output; vocabulary [`N_VOCAB`]. `extra` adds metadata
+/// (`tokenizer.*` and `general.*` as they are, other keys get the `gemma4.` prefix).
+pub fn tiny_gemma4_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
+    let mut r = Rng(seed | 1);
+    let kv = |k: &str, v: Value| (k.to_owned(), v);
+    let p = |s: &str| format!("gemma4.{s}");
+    let e = 64u64;
+    let swa = [true, true, true, false];
+    let mut meta = vec![
+        kv("general.architecture", Value::Str("gemma4".into())),
+        kv(&p("block_count"), Value::U32(4)),
+        kv(&p("context_length"), Value::U32(256)),
+        kv(&p("embedding_length"), Value::U32(e as u32)),
+        kv(&p("feed_forward_length"), Value::U32(48)),
+        kv(&p("attention.head_count"), Value::U32(4)),
+        kv(
+            &p("attention.head_count_kv"),
+            Value::Array(vec![
+                Value::U32(2),
+                Value::U32(2),
+                Value::U32(2),
+                Value::U32(1),
+            ]),
+        ),
+        kv(
+            &p("attention.sliding_window_pattern"),
+            Value::Array(swa.iter().map(|&b| Value::Bool(b)).collect()),
+        ),
+        kv(&p("attention.sliding_window"), Value::U32(4)),
+        kv(&p("attention.key_length"), Value::U32(32)),
+        kv(&p("attention.value_length"), Value::U32(32)),
+        kv(&p("attention.key_length_swa"), Value::U32(16)),
+        kv(&p("attention.value_length_swa"), Value::U32(16)),
+        kv(&p("rope.dimension_count"), Value::U32(32)),
+        kv(&p("rope.dimension_count_swa"), Value::U32(16)),
+        kv(&p("rope.freq_base"), Value::F32(1.0e6)),
+        kv(&p("rope.freq_base_swa"), Value::F32(1.0e4)),
+        kv(&p("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
+        kv(&p("final_logit_softcapping"), Value::F32(30.0)),
+        kv(&p("embedding_length_per_layer_input"), Value::U32(0)),
+        kv(&p("expert_count"), Value::U32(8)),
+        kv(&p("expert_used_count"), Value::U32(2)),
+        kv(&p("expert_feed_forward_length"), Value::U32(16)),
+    ];
+    for (k, v) in extra {
+        let key = if k.starts_with("tokenizer.") || k.starts_with("general.") {
+            (*k).to_owned()
+        } else {
+            p(k)
+        };
+        meta.retain(|(have, _)| have != &key);
+        meta.push((key, v.clone()));
+    }
+    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut ts: Vec<TensorSpec> = Vec::new();
+    let mut add = |name: String, dims: &[u64], r: &mut Rng, scale: f32, offset: f32| {
+        let n: usize = dims.iter().product::<u64>() as usize;
+        ts.push(TensorSpec {
+            name,
+            dims: dims.to_vec(),
+            ty: GgmlType::F32,
+            data: f32_bytes(r, n, scale, offset),
+        });
+    };
+    add(
+        "token_embd.weight".into(),
+        &[e, N_VOCAB as u64],
+        &mut r,
+        0.5,
+        0.0,
+    );
+    add("output_norm.weight".into(), &[e], &mut r, 0.1, 1.0);
+    add("rope_freqs.weight".into(), &[16], &mut r, 0.2, 1.0);
+    for (il, &is_swa) in swa.iter().enumerate() {
+        let t = |s: &str| format!("blk.{il}.{s}");
+        let (hd, nkv) = if is_swa { (16u64, 2u64) } else { (32, 1) };
+        add(t("attn_norm.weight"), &[e], &mut r, 0.1, 1.0);
+        add(t("attn_q.weight"), &[e, 4 * hd], &mut r, 0.25, 0.0);
+        add(t("attn_k.weight"), &[e, nkv * hd], &mut r, 0.25, 0.0);
+        if is_swa {
+            add(t("attn_v.weight"), &[e, nkv * hd], &mut r, 0.25, 0.0);
+        }
+        add(t("attn_output.weight"), &[4 * hd, e], &mut r, 0.25, 0.0);
+        add(t("attn_q_norm.weight"), &[hd], &mut r, 0.1, 1.0);
+        add(t("attn_k_norm.weight"), &[hd], &mut r, 0.1, 1.0);
+        add(t("post_attention_norm.weight"), &[e], &mut r, 0.1, 1.0);
+        add(t("ffn_norm.weight"), &[e], &mut r, 0.1, 1.0);
+        add(t("ffn_gate.weight"), &[e, 48], &mut r, 0.25, 0.0);
+        add(t("ffn_up.weight"), &[e, 48], &mut r, 0.25, 0.0);
+        add(t("ffn_down.weight"), &[48, e], &mut r, 0.25, 0.0);
+        add(t("post_ffw_norm.weight"), &[e], &mut r, 0.1, 1.0);
+        add(t("layer_output_scale.weight"), &[1], &mut r, 0.1, 0.8);
+        if il != 1 {
+            add(t("ffn_gate_inp.weight"), &[e, 8], &mut r, 0.6, 0.0);
+            add(t("ffn_gate_inp.scale"), &[e], &mut r, 0.2, 1.0);
+            add(t("pre_ffw_norm_2.weight"), &[e], &mut r, 0.1, 1.0);
+            add(t("post_ffw_norm_1.weight"), &[e], &mut r, 0.1, 1.0);
+            add(t("post_ffw_norm_2.weight"), &[e], &mut r, 0.1, 1.0);
+            if il == 0 {
+                add(t("ffn_gate_up_exps.weight"), &[e, 32, 8], &mut r, 0.25, 0.0);
+            } else {
+                add(t("ffn_gate_exps.weight"), &[e, 16, 8], &mut r, 0.25, 0.0);
+                add(t("ffn_up_exps.weight"), &[e, 16, 8], &mut r, 0.25, 0.0);
+            }
+            add(t("ffn_down_exps.weight"), &[16, e, 8], &mut r, 0.25, 0.0);
+            add(t("ffn_down_exps.scale"), &[8], &mut r, 0.2, 1.0);
+        }
+    }
+    write_gguf(&meta, &ts, 32)
+}

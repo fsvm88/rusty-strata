@@ -75,7 +75,13 @@ def write_vocab_copy(src, out, pre):
                     raise SystemExit("file ends inside the key/value section")
                 size *= 2
     if pre_info is None:
-        raise SystemExit("tokenizer.ggml.pre is missing; refusing to add it")
+        if pre != "-":
+            raise SystemExit("tokenizer.ggml.pre is missing; refusing to add it")
+        # PRE '-' on a file without the key (gemma4 has none): the key/value section is copied as it is
+        data = struct.pack("<4sIQQ", b"GGUF", version, 0, n_kv) + body[24:kv_end]
+        with open(out, "wb") as g:
+            g.write(data)
+        return hashlib.sha256(data).hexdigest(), "(absent)", "(absent)"
     original, type_at, value_end = pre_info
     new_pre = original if pre == "-" else pre
     encoded = new_pre.encode("utf-8")

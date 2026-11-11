@@ -19,6 +19,7 @@ use strata_engine::bailingmoe3::BailingMoe3;
 use strata_engine::deepseek2::Deepseek2;
 use strata_engine::deepseek4::Deepseek4;
 use strata_engine::deepseek41::Deepseek41;
+use strata_engine::gemma4::Gemma4;
 use strata_engine::gptoss::GptOss;
 use strata_engine::granitehybrid::GraniteHybrid;
 use strata_engine::lfm2::Lfm2Moe;
@@ -162,6 +163,25 @@ impl Real for NemotronH<'_> {
 }
 
 impl Real for Lfm2Moe<'_> {
+    fn state(&self) -> SeqState {
+        self.new_state_with(KvFormat::F32)
+    }
+    fn batch_all(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32> {
+        self.forward_batch_all(st, toks).expect("prompt")
+    }
+    fn nudged(&self, st: &mut SeqState, tok: u32, nudge: &mut dyn FnMut(&mut [f32])) -> Vec<f32> {
+        let pos = st.pos;
+        let mut h = self.embed(tok).expect("embed");
+        for il in 0..self.hp.n_layer {
+            nudge(&mut h);
+            h = self.forward_layers(st, h, il..il + 1, pos).expect("layer");
+        }
+        st.pos += 1;
+        self.head(&h).expect("head")
+    }
+}
+
+impl Real for Gemma4<'_> {
     fn state(&self) -> SeqState {
         self.new_state_with(KvFormat::F32)
     }
@@ -442,6 +462,18 @@ fn real_lfm2moe_logits_match_llama_cpp() {
     let set = GgufSet::open(&model).unwrap();
     set.check_complete().unwrap();
     compare("lfm2moe", &Lfm2Moe::load(&set).unwrap(), &logits);
+}
+
+// covers S17-R013
+#[test]
+#[ignore = "real file + llama.cpp oracle: set STRATA_REAL_GEMMA4 and STRATA_LLAMA_LOGITS; run by hand, release"]
+fn real_gemma4_logits_match_llama_cpp() {
+    let Some((model, logits)) = paths("STRATA_REAL_GEMMA4") else {
+        return;
+    };
+    let set = GgufSet::open(&model).unwrap();
+    set.check_complete().unwrap();
+    compare("gemma4", &Gemma4::load(&set).unwrap(), &logits);
 }
 
 // covers S17h-R010

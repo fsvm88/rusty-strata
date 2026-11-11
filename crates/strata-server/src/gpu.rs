@@ -636,6 +636,7 @@ impl GpuBackedEngine {
             | Arch::Granitehybrid
             | Arch::NemotronHMoe
             | Arch::Lfm2Moe
+            | Arch::Gemma4
             | Arch::GptOss
             | Arch::Deepseek2
             | Arch::Deepseek32

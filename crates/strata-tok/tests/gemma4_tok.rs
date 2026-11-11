@@ -1,0 +1,78 @@
+//! S02-R052: the `gemma4` tokenizer model (BPE over raw characters, `▁` for spaces, `<0xXX>` byte fallback) on a small
+//! hand-built vocabulary. The llama.cpp comparison on the real vocabulary is `bpe_llama_real.rs` (gated by
+//! `STRATA_TEST_LLAMA_BPE_GGUF`; 416 cases agreed on the Gemma 4 26B-A4B vocabulary).
+#![allow(missing_docs)]
+
+use strata_tok::Tokenizer;
+
+const BYTE: i32 = 6;
+const CONTROL: i32 = 3;
+
+/// `<bos>`, `▁`, letters, a few merged pieces, newline runs and the byte tokens of `é`, `b` and `c`.
+fn tok() -> Tokenizer {
+    let mut tokens = vec!["<bos>", "▁", "a", "b", "c", "ab", "▁ab", "\n", "\n\n"];
+    let mut types = vec![CONTROL, 1, 1, 1, 1, 1, 1, 1, 1];
+    for b in [0xC3u8, 0xA9, 0x62, 0x63] {
+        tokens.push(Box::leak(format!("<0x{b:02X}>").into_boxed_str()));
+        types.push(BYTE);
+    }
+    let merges = ["a b", "▁ ab", "b c"].map(str::to_owned).to_vec();
+    Tokenizer::new_gemma4(
+        tokens.into_iter().map(str::to_owned).collect(),
+        merges,
+        Some(types),
+    )
+    .unwrap()
+}
+
+fn enc(t: &Tokenizer, s: &str) -> Vec<String> {
+    t.encode(s, false)
+        .unwrap()
+        .iter()
+        .map(|&i| t.token_text(i).unwrap().to_owned())
+        .collect()
+}
+
+// covers S02-R052
+#[test]
+fn merges_run_on_the_texts_with_spaces_as_blocks() {
+    let t = tok();
+    assert_eq!(enc(&t, "ab"), ["ab"]);
+    assert_eq!(enc(&t, " ab"), ["▁ab"]);
+    assert_eq!(enc(&t, "a b"), ["a", "▁", "b"]);
+}
+
+// covers S02-R052
+#[test]
+fn a_symbol_that_is_no_token_falls_back_to_byte_tokens() {
+    let t = tok();
+    // `é` is no token: its two bytes; `bc` merges (rank 2) but "bc" is no token: the bytes of `b` and `c`
+    assert_eq!(enc(&t, "cé"), ["c", "<0xC3>", "<0xA9>"]);
+    assert_eq!(enc(&t, "bc"), ["<0x62>", "<0x63>"]);
+}
+
+// covers S02-R052
+#[test]
+fn newline_runs_split_off_and_a_run_in_the_vocabulary_stays_whole() {
+    let t = tok();
+    assert_eq!(enc(&t, "a\n\nb"), ["a", "\n\n", "b"]);
+    assert_eq!(enc(&t, "a\n\n\nb"), ["a", "\n", "\n", "\n", "b"]);
+}
+
+// covers S02-R052
+#[test]
+fn decode_turns_blocks_to_spaces_and_byte_tokens_to_bytes() {
+    let t = tok();
+    let ids = t.encode(" ab cé", false).unwrap();
+    assert_eq!(t.decode(&ids).unwrap(), " ab cé");
+    assert!(t.add_bos_id().is_none(), "no BOS id without the metadata");
+    let bos = t.token_id("<bos>").unwrap();
+    assert_eq!(t.encode("<bos>ab", true).unwrap()[0], bos);
+}
+
+// covers S02-R052
+#[test]
+fn a_merge_without_a_separator_is_refused() {
+    let r = Tokenizer::new_gemma4(vec!["a".into()], vec!["ab".into()], None);
+    assert!(r.is_err());
+}

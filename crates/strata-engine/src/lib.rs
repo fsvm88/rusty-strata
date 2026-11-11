@@ -11,6 +11,7 @@ pub mod deepseek4;
 pub mod deepseek41;
 pub mod deltanet;
 pub mod expert_plan;
+pub mod gemma4;
 pub mod gptoss;
 pub mod granitehybrid;
 pub mod hadamard;

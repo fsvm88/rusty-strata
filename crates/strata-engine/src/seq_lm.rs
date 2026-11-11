@@ -13,6 +13,7 @@ use crate::bailingmoe3::BailingMoe3;
 use crate::deepseek2::Deepseek2;
 use crate::deepseek4::Deepseek4;
 use crate::deepseek41::Deepseek41;
+use crate::gemma4::Gemma4;
 use crate::gptoss::GptOss;
 use crate::granitehybrid::GraniteHybrid;
 use crate::lfm2::Lfm2Moe;
@@ -127,6 +128,7 @@ seq_lm! {
     GraniteHybrid => encode_granitehybrid, into_granitehybrid;
     NemotronH => encode_nemotron_h, into_nemotron_h;
     Lfm2Moe => encode_lfm2, into_lfm2;
+    Gemma4 => encode_gemma4, into_gemma4;
     Mixtral => encode_mixtral, into_mixtral;
     GptOss => encode_gptoss, into_gptoss;
     Deepseek2 => encode_deepseek2, into_deepseek2;

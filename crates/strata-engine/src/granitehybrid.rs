@@ -117,23 +117,39 @@ pub(crate) fn gqa_attend(
     q: &[f32],
     k: &[f32],
     v: &[f32],
+    shape: (usize, usize, usize),
+    scale: f32,
+) -> Vec<f32> {
+    gqa_attend_window(cache, q, k, v, shape, scale, None)
+}
+
+/// [`gqa_attend`] with an optional sliding window: only the last `window` cells (the new one included) are attended, as
+/// llama.cpp's standard sliding-window mask does (a key at distance `d` from the query is visible when `d < window`).
+pub(crate) fn gqa_attend_window(
+    cache: &mut KvCache,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
     (nh, nkv, hd): (usize, usize, usize),
     scale: f32,
+    window: Option<usize>,
 ) -> Vec<f32> {
     let row = nkv * hd;
     cache.k.push(k, row);
     cache.v.push(v, row);
     let n = cache.k.len() / row;
-    let mut kbuf = vec![0f32; n * row];
-    let mut vbuf = vec![0f32; n * row];
-    cache.k.read(0, &mut kbuf, row);
-    cache.v.read(0, &mut vbuf, row);
+    let first = window.map_or(0, |w| n.saturating_sub(w));
+    let m = n - first;
+    let mut kbuf = vec![0f32; m * row];
+    let mut vbuf = vec![0f32; m * row];
+    cache.k.read(first * row, &mut kbuf, row);
+    cache.v.read(first * row, &mut vbuf, row);
     let rep = nh / nkv;
     let mut att = vec![0f32; nh * hd];
     for h in 0..nh {
         let g = h / rep;
         let qh = &q[h * hd..(h + 1) * hd];
-        let mut scores: Vec<f32> = (0..n)
+        let mut scores: Vec<f32> = (0..m)
             .map(|p| dot(qh, &kbuf[p * row + g * hd..p * row + (g + 1) * hd]) * scale)
             .collect();
         softmax(&mut scores);
