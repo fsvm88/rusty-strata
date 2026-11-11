@@ -118,3 +118,52 @@ pub fn delta_step(
         }
     }
 }
+
+/// One recurrence step of Kimi Delta Attention (`bailingmoe3`, spec S17-R010) for all heads: [`delta_step`] with the decay
+/// per key channel instead of per head. `conv_out` is the convolved `[q | k | v]`; `g` holds the log decay of every key
+/// channel (`n_v_heads * head_dim`, head-major) and `beta` the per-head step size. Per head: `S[:, i] *= exp(g[i])`, then
+/// `d = (v - S k) * beta`, `S += d k^T`, `out = S (q / sqrt(dk))` (llama.cpp's gated delta net kernel, `kda` branch).
+/// Key and value heads are the same heads (`n_k_heads == n_v_heads`).
+pub fn kda_step(
+    shape: &LinearShape,
+    st: &mut LinearState,
+    conv_out: &[f32],
+    g: &[f32],
+    beta: &[f32],
+    eps: f32,
+    out: &mut [f32],
+) {
+    assert_eq!(shape.n_k_heads, shape.n_v_heads, "KDA heads are shared");
+    let (dk, kd) = (shape.head_dim, shape.key_dim());
+    assert_eq!(g.len(), shape.value_dim(), "one log decay per key channel");
+    let mut q = conv_out[..kd].to_vec();
+    let mut k = conv_out[kd..2 * kd].to_vec();
+    let v = &conv_out[2 * kd..];
+    for h in 0..shape.n_k_heads {
+        l2_norm(&mut q[h * dk..(h + 1) * dk], eps);
+        l2_norm(&mut k[h * dk..(h + 1) * dk], eps);
+    }
+    let scale = 1.0 / (dk as f32).sqrt();
+    for h in 0..shape.n_v_heads {
+        let qh: Vec<f32> = q[h * dk..(h + 1) * dk].iter().map(|&x| x * scale).collect();
+        let kk = &k[h * dk..(h + 1) * dk];
+        let s = &mut st.s[h * dk * dk..(h + 1) * dk * dk];
+        let decay: Vec<f32> = g[h * dk..(h + 1) * dk].iter().map(|x| x.exp()).collect();
+        for row in s.chunks_mut(dk) {
+            for (sv, &dv) in row.iter_mut().zip(&decay) {
+                *sv *= dv;
+            }
+        }
+        let vh = &v[h * dk..(h + 1) * dk];
+        let o = &mut out[h * dk..(h + 1) * dk];
+        for j in 0..dk {
+            let row = &mut s[j * dk..(j + 1) * dk];
+            let sk = crate::ops::dot(row, kk);
+            let d = (vh[j] - sk) * beta[h];
+            for (sv, &kv) in row.iter_mut().zip(kk) {
+                *sv += kv * d;
+            }
+            o[j] = crate::ops::dot(row, &qh);
+        }
+    }
+}

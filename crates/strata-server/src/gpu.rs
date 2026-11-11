@@ -632,6 +632,7 @@ impl GpuBackedEngine {
             // `choose` refuses gpt-oss and the dense families before this point (S17e-R011, S17-R008); this arm keeps the match exhaustive
             Arch::Qwen3
             | Arch::Qwen35
+            | Arch::Bailingmoe3
             | Arch::GptOss
             | Arch::Deepseek2
             | Arch::Deepseek32

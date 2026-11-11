@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use strata_engine::arch::{Arch, ArchError};
 use strata_engine::attention::KvFormat;
+use strata_engine::bailingmoe3::BailingMoe3;
 use strata_engine::deepseek2::Deepseek2;
 use strata_engine::deepseek4::Deepseek4;
 use strata_engine::deepseek4::{Dspark, DsparkDrafter};
@@ -339,6 +340,7 @@ impl Loaded {
         let mut model = match Arch::from_gguf(static_set)? {
             Arch::Qwen35Moe | Arch::Qwen35 => AnyModel::Seq(Box::new(Qwen35Moe::load(static_set)?)),
             Arch::Qwen4Exp => AnyModel::Qwen4(Box::new(Qwen4Exp::load(static_set)?)),
+            Arch::Bailingmoe3 => AnyModel::Seq(Box::new(BailingMoe3::load(static_set)?)),
             Arch::Qwen3Moe | Arch::Qwen3 => AnyModel::Seq(Box::new(Qwen3Moe::load(static_set)?)),
             Arch::Qwen2Moe => AnyModel::Seq(Box::new(Qwen2Moe::load(static_set)?)),
             Arch::Mixtral => AnyModel::Seq(Box::new(Mixtral::load(static_set)?)),

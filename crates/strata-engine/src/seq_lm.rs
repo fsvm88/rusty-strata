@@ -9,6 +9,7 @@
 //! (`Type::method(self, ...)`), which takes priority over the trait method, so no call recurses into the trait.
 
 use crate::attention::KvFormat;
+use crate::bailingmoe3::BailingMoe3;
 use crate::deepseek2::Deepseek2;
 use crate::deepseek4::Deepseek4;
 use crate::deepseek41::Deepseek41;
@@ -119,6 +120,7 @@ seq_lm! {
     Qwen35Moe => encode_qwen35, into_qwen35;
     Qwen3Moe => encode_qwen3, into_qwen3;
     Qwen2Moe => encode_qwen2, into_qwen2;
+    BailingMoe3 => encode_bailingmoe3, into_bailingmoe3;
     Mixtral => encode_mixtral, into_mixtral;
     GptOss => encode_gptoss, into_gptoss;
     Deepseek2 => encode_deepseek2, into_deepseek2;

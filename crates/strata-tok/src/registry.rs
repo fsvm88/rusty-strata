@@ -120,6 +120,16 @@ const REGISTRY: &[PreSpec] = &[
         regex: r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         source: "llama-vocab.cpp:406-410 (regex, LLAMA_VOCAB_PRE_TYPE_CHATGLM4: the llama-bpe pattern), 2285-2289 (names glm4 and chatglm-bpe, special_bos_id cleared; ignore_merges and clean_spaces keep their defaults, false and true)",
     },
+    PreSpec {
+        name: "bailingmoe",
+        aliases: &["bailingmoe2", "llada-moe"],
+        variant: QWEN2,
+        ignore_merges: false,
+        clean_spaces: false,
+        no_bos: false,
+        regex: r"'(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+",
+        source: "llama-vocab.cpp:476-483 (regex, LLAMA_VOCAB_PRE_TYPE_BAILINGMOE; it matches exactly as qwen2's: the contraction set is the same and `\\s*[\\r\\n]` ends at the last newline of a whitespace run as `\\s*[\\r\\n]+` does), 2365-2370 (names bailingmoe, bailingmoe2 and llada-moe, clean_spaces false)",
+    },
 ];
 
 /// The canonical names, in registry order. Shown in the error for an unknown `pre`.
@@ -132,6 +142,7 @@ pub const SUPPORTED_PRE: &[&str] = &[
     "deepseek-coder",
     "deepseek-v3",
     "glm4",
+    "bailingmoe",
 ];
 
 /// Looks up a `tokenizer.ggml.pre` value (canonical name or alias).

@@ -3,6 +3,7 @@
 
 pub mod arch;
 pub mod attention;
+pub mod bailingmoe3;
 mod blocks;
 pub mod coupled;
 pub mod deepseek2;

@@ -7,6 +7,7 @@
 use sha2::{Digest, Sha256};
 
 use crate::attention::{KvCache, KvFormat, KvStore};
+use crate::bailingmoe3::BailingMoe3;
 use crate::deepseek2::Deepseek2;
 use crate::deepseek4::{Deepseek4, Dsv4Flat, Dsv4Layer};
 use crate::deepseek41::{Deepseek41, Dsv41Flat, Dsv41Layer};
@@ -36,6 +37,7 @@ const KIND_DEEPSEEK2: u8 = 7;
 const KIND_DEEPSEEK4: u8 = 8;
 /// `deepseek41`: per layer the raw window, the open and closed blocks of a compressor, and (layer 0) the token history (S17i-R012).
 const KIND_DEEPSEEK41: u8 = 9;
+const KIND_BAILINGMOE3: u8 = 10;
 
 /// Why a session file cannot be used.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -302,6 +304,17 @@ impl Slot {
     #[must_use]
     pub fn encode_mixtral(model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8> {
         Self::encode_seq(model_id, KIND_MIXTRAL, ids, st, logits)
+    }
+
+    /// Encodes a `bailingmoe3` session (S17-R010): recurrent layers and MLA caches of latent rows.
+    #[must_use]
+    pub fn encode_bailingmoe3(
+        model_id: &str,
+        ids: &[u32],
+        st: &SeqState,
+        logits: &[f32],
+    ) -> Vec<u8> {
+        Self::encode_seq(model_id, KIND_BAILINGMOE3, ids, st, logits)
     }
 
     /// Encodes a `gpt-oss` session (S17e-R009): its state is the attention-only [`SeqState`].
@@ -597,6 +610,53 @@ impl Slot {
                         "layer {i} has the wrong kind or size"
                     )));
                 }
+            }
+        }
+        if pos as usize != self.ids.len() {
+            return Err(SlotError::Mismatch(
+                "position and prompt length differ".into(),
+            ));
+        }
+        Ok(SeqState { pos, layers })
+    }
+
+    /// Binds the state to a `bailingmoe3` model: each delta-attention layer a recurrent state of the model's size, each MLA
+    /// layer a cache of `pos` latent rows (S17-R010).
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
+    pub fn into_bailingmoe3(self, m: &BailingMoe3) -> Result<SeqState, SlotError> {
+        if self.kind != KIND_BAILINGMOE3 {
+            return Err(SlotError::Mismatch(
+                "it holds another architecture's state".into(),
+            ));
+        }
+        let width = m.cache_row_width();
+        let mut r = R(&self.state);
+        let pos = r.u32()?;
+        let layers = layers_from(&mut r, width)?;
+        let fresh = m.new_state();
+        if layers.len() != fresh.layers.len() {
+            return Err(SlotError::Mismatch(format!(
+                "{} layers, the model has {}",
+                layers.len(),
+                fresh.layers.len()
+            )));
+        }
+        for (i, (got, want)) in layers.iter().zip(&fresh.layers).enumerate() {
+            let fits = match (got, want) {
+                (LayerState::Linear(a), LayerState::Linear(b)) => {
+                    a.conv.len() == b.conv.len() && a.s.len() == b.s.len()
+                }
+                (LayerState::Attn(a), LayerState::Attn(_)) => {
+                    a.k.len() == pos as usize * width && a.v.is_empty() && a.index.dim == 0
+                }
+                _ => false,
+            };
+            if !fits {
+                return Err(SlotError::Mismatch(format!(
+                    "layer {i} has the wrong kind or size"
+                )));
             }
         }
         if pos as usize != self.ids.len() {
