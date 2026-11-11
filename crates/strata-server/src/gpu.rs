@@ -916,6 +916,14 @@ impl Engine for GpuBackedEngine {
         if req.ids.is_empty() {
             return Err(EngineError::Failed("the prompt has no tokens".into()));
         }
+        // a prompt that fills the context leaves no cell for a reply: refuse it before any state is touched, as the HIP
+        // engine does (ADR 0026 stage 3, converging the two request paths)
+        if req.ids.len() >= self.context {
+            return Err(EngineError::ContextFull {
+                pos: req.ids.len(),
+                max: self.context,
+            });
+        }
         let mut guard = self.slot();
         let h = guard
             .as_mut()

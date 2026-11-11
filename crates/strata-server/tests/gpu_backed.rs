@@ -507,6 +507,28 @@ fn context_full_is_a_typed_error_not_a_panic() {
 }
 
 // covers S19-R072
+#[test]
+fn a_prompt_over_the_context_is_refused_before_it_touches_the_sequence() {
+    if !device_or_skip("a_prompt_over_the_context_is_refused_before_it_touches_the_sequence") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let gpu = device(&path, 4, Split::Refuse, 0).unwrap();
+    let err = gpu
+        .generate(
+            &request(PROMPT[..5].to_vec(), 2, 0.0, 1),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .expect_err("the prompt is longer than the context");
+    match err {
+        EngineError::ContextFull { pos, max } => assert_eq!((pos, max), (5, 4)),
+        other => panic!("expected ContextFull, got {other:?}"),
+    }
+}
+
+// covers S19-R072
 // covers S19-R101
 #[test]
 fn dense_prefix_reuse_serves_the_suffix_and_matches_a_fresh_engine() {
