@@ -730,3 +730,37 @@ fn update_from_an_empty_dist_or_a_missing_tarball_fails_without_touching_the_pre
     assert!(r.stderr.starts_with("error: "), "{}", r.stderr);
     assert!(!prefix.exists());
 }
+
+// covers S25-R008
+#[test]
+fn dspark_is_refused_with_a_device_engine_in_serve_and_bench() {
+    let h = home();
+    let model = p(&h.path().join("absent.gguf"));
+    let drafter = p(&h.path().join("absent-drafter.gguf"));
+    for device in ["gpu", "hip", "auto"] {
+        let r = strata_in(
+            h.path(),
+            &[
+                "serve", "--model", &model, "--dspark", &drafter, "--device", device,
+            ],
+        );
+        assert_eq!(r.code, 2, "serve {device}: {}", r.stderr);
+        assert!(
+            r.stderr.contains("--dspark runs on the CPU engine") && r.stderr.contains(device),
+            "serve {device}: {}",
+            r.stderr
+        );
+        let r = strata_in(
+            h.path(),
+            &[
+                "bench", "--model", &model, "--dspark", &drafter, "--device", device,
+            ],
+        );
+        assert_eq!(r.code, 2, "bench {device}: {}", r.stderr);
+        assert!(
+            r.stderr.contains("--dspark runs on the CPU engine") && r.stderr.contains(device),
+            "bench {device}: {}",
+            r.stderr
+        );
+    }
+}

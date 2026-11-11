@@ -42,7 +42,7 @@ Stages (each can stop): (1) taps, R002; (2) drafter loader, R001; (3) injection,
 ## Status
 
 - **R001-R008 built and tested** on tiny random targets and drafters (`strata-engine/tests/dspark.rs`, `deepseek4.rs` for the taps, `strata-server/tests/dspark_server.rs`). No llama.cpp oracle: structure only (see the honesty rule above).
-  The CLI refusal for `--device gpu|hip|auto` (R008) is in `serve` and `bench` and is **not** covered by a test (only the engine-level refusals are).
+  The CLI refusal for `--device gpu|hip|auto` (R008, `serve` and `bench`) is covered by `strata-cli/tests/main_commands.rs`.
 - **The real drafter binds and drafts** (`strata-engine/tests/dspark_real.rs`, hand-run): the real `DeepSeek-V4-Flash-0731-DSpark-Q2K-Q4K.gguf` (7.83 GiB) binds to the real V4-Flash target in 0.00 s (mmap), a block of 2 drafts in 0.14 s and of 5 in 0.07 s on the CPU.
 - **R009 result (hand-run): not a gain here.** Real V4-Flash 0731 `UD-Q4_K_XL` (155 GB, 62 GB of RAM, so the run is **disk and page-cache bound**), real drafter, `strata serve --device cpu`, three chat prompts at
   temperature 0 (40, 56 and 40 new tokens; the third ended at 11), one server per configuration, run alternately (plain, 3, plain, 5, plain, 2), page cache not controlled between runs.
@@ -51,7 +51,9 @@ Stages (each can stop): (1) taps, R002; (2) drafter loader, R001; (3) injection,
     `research/dspark.md` are not wrong enough to matter; the free-text prompts sit at the published level or below.
   - **Decode seconds per token (`(seconds - ttft) / tokens`), prompt 1 / 2 / 3:** plain 0.73 / 0.76 / 0.94, then 0.55 / 1.22 / 1.51, then 0.52 / 0.99 / 2.12; with `--lookup-draft 2`: 0.75 / 1.18 / 2.95; with 3: 2.24 / 1.32 / 2.55; with 5: 4.32 / 1.58 / 3.38.
     The plain runs themselves differ by up to 2x (cold or warm page cache), so only large differences mean anything: **with the drafter it is 20-45% slower at 2 drafts and 2-6x slower at 5**, on every prompt, including the 90%-accepted one.
-  - **Why (a hypothesis, not measured):** the target is bandwidth-bound and an MoE: a verify window of `n + 1` tokens routes to up to `6 (n + 1)` distinct experts per layer instead of 6, so one pass reads several times the expert bytes of a plain step while gaining
-    about 2 tokens, and here those bytes come off a disk. The published gains are on machines where the model fits in memory and a window costs about one step. A machine with the 155 GB in RAM (or a smaller V4-family model) is where it could pay; none is available here.
-  - Not measured: a warm, controlled-cache comparison, the BF16 drafter, drafting while the page cache holds the whole model.
+  - **Why (measured, `strata-server/tests/dspark_real_routes.rs`, hand-run):** the target is bandwidth-bound and an MoE, and a verify window reads the *union* of its tokens' routed experts. On the real file (a 48-token greedy continuation, route probe on every
+    layer, 43 layers, 6 experts per token) a window of 1 token touches 6.00 distinct experts per layer, of 2 tokens 9.79 (1.63x), of 3 tokens 13.11 (**2.19x**, what 2 drafts verify), of 4 tokens 16.03 (2.67x) and of 6 tokens 21.26 (**3.54x**, 5 drafts). A pass over 3 tokens
+    thus reads about 2.2x the expert bytes of a plain step and, at the 50-90% acceptance above, gains about 2 tokens: no net win when the bytes come off a disk, and a loss beyond that. The published gains are on machines where the model fits in memory and a window costs about one
+    step. A machine with the 155 GB in RAM (or a smaller V4-family model) is where it could pay; none is available here. (The arithmetic of "about 2 tokens" uses the measured acceptance; the end-to-end slowdown above is the measurement, the amplification is its explanation.)
+  - Not measured, and not worth it here: a warm, controlled-cache comparison (the 155 GB cannot be cached in 62 GB), the BF16 drafter (same experts-read argument), varying the two unverified choices of `research/dspark.md` (acceptance already matches the published range, and a better drafter cannot undo the 2-3.5x expert reads).
 - Left as it is: opt-in (`--dspark`, `model.dspark`), off by default, with this result in the option's help text pointing here.
