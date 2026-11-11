@@ -10,7 +10,7 @@ use strata_gguf::vecdot::{
 use strata_gguf::{GgmlType, dequantize_row, f32_to_f16};
 
 /// Types with an AVX2 kernel: the Q8_K-activation types, then the Q8_0-activation types.
-const SIMD_TYPES: [GgmlType; 19] = [
+const SIMD_TYPES: [GgmlType; 21] = [
     GgmlType::Q2K,
     GgmlType::Q3K,
     GgmlType::Q4K,
@@ -30,6 +30,8 @@ const SIMD_TYPES: [GgmlType; 19] = [
     GgmlType::Q4_0,
     GgmlType::Q5_0,
     GgmlType::Iq1S,
+    GgmlType::Pq2_0,
+    GgmlType::Ptq1_0,
 ];
 
 const SEED: u64 = 0x5a5a_1357_9bdf_0246;
@@ -58,6 +60,7 @@ fn scale_offsets(ty: GgmlType) -> Vec<usize> {
         GgmlType::Q4K | GgmlType::Q5K => vec![0, 2],
         GgmlType::Q2K => vec![80, 82],
         GgmlType::Q3K => vec![108],
+        GgmlType::Ptq1_0 => vec![26],
         _ => vec![0],
     }
 }
@@ -110,6 +113,12 @@ fn weight_row(ty: GgmlType, blocks: usize, fill: Option<u8>, r: &mut Rng) -> Vec
         }
     }
     row
+}
+
+/// `blocks` rounded up so the row is a whole number of activation blocks (PQ2_0's 128-value blocks against 256-value Q8_K
+/// blocks come in pairs).
+fn whole_acts(ty: GgmlType, blocks: usize) -> usize {
+    (blocks * ty.block_elems()).next_multiple_of(act_block(ty)) / ty.block_elems()
 }
 
 /// Activation block length of `ty`'s integer kernel: 256 for the Q8_K types, 32 for the Q8_0 types.
@@ -174,7 +183,7 @@ fn simd_matches_scalar_bit_for_bit_on_random_blocks() {
     for ty in SIMD_TYPES {
         let ab = act_block(ty);
         for case in 0..4000 {
-            let blocks = 1 + r.below(3) as usize;
+            let blocks = whole_acts(ty, 1 + r.below(3) as usize);
             let cols = blocks * ty.block_elems();
             let row = weight_row(ty, blocks, None, &mut r);
             let d = activation_scales(cols / ab, &mut r);
@@ -192,7 +201,7 @@ fn simd_matches_scalar_bit_for_bit_on_edge_patterns() {
         let ab = act_block(ty);
         for fill in [0x00u8, 0xFF, 0x55, 0xAA, 0x0F, 0xF0, 0x80, 0x7F] {
             for q in [-128i8, 127, 0] {
-                for blocks in [1usize, 2] {
+                for blocks in [1usize, 2].map(|b| whole_acts(ty, b)) {
                     let cols = blocks * ty.block_elems();
                     let row = weight_row(ty, blocks, Some(fill), &mut r);
                     let d = vec![1.0f32; cols / ab];
@@ -230,7 +239,7 @@ fn scalar_kernels_agree_with_the_dequantised_dot_on_their_own() {
     for ty in SIMD_TYPES {
         let ab = act_block(ty);
         for case in 0..300 {
-            let blocks = 1 + r.below(3) as usize;
+            let blocks = whole_acts(ty, 1 + r.below(3) as usize);
             let n = blocks * ty.block_elems();
             let row = weight_row(ty, blocks, None, &mut r);
             let d = activation_scales(n / ab, &mut r);

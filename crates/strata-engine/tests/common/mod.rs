@@ -59,9 +59,17 @@ pub fn tiny_qwen35_dense_bytes(seed: u64, quantised: bool) -> Vec<u8> {
     tiny_model_impl(seed, quantised, None, &[], true)
 }
 
-/// As [`tiny_qwen35_dense_bytes`] with `extra` metadata keys (`tokenizer.*` as they are, others get the `qwen35.` prefix).
+/// As [`tiny_qwen35_dense_bytes`] with `extra` metadata keys (`tokenizer.*` and `prism.*` as they are, others get the `qwen35.` prefix).
 pub fn tiny_qwen35_dense_with(seed: u64, quantised: bool, extra: &[(&str, Value)]) -> Vec<u8> {
     tiny_model_impl(seed, quantised, None, extra, true)
+}
+
+/// The parts of [`tiny_qwen35_dense_with`] (metadata and tensors) for tests that rewrite tensors before writing.
+pub fn tiny_qwen35_dense_parts(
+    seed: u64,
+    extra: &[(&str, Value)],
+) -> (Vec<(String, Value)>, Vec<TensorSpec>) {
+    tiny_model_parts(seed, false, None, extra, true)
 }
 
 /// As [`tiny_model_bytes`] with a NaN planted in the first value of the (f32) tensor `poison`.
@@ -76,6 +84,19 @@ fn tiny_model_impl(
     extra: &[(&str, Value)],
     dense: bool,
 ) -> Vec<u8> {
+    let (meta, ts) = tiny_model_parts(seed, quantised, poison, extra, dense);
+    write_gguf(&meta, &ts, 32)
+}
+
+/// The metadata and tensors of the tiny `qwen35moe` / dense `qwen35` model, before they are written (tests that rewrite
+/// tensors, such as the Hadamard fold, start from these).
+pub fn tiny_model_parts(
+    seed: u64,
+    quantised: bool,
+    poison: Option<&str>,
+    extra: &[(&str, Value)],
+    dense: bool,
+) -> (Vec<(String, Value)>, Vec<TensorSpec>) {
     let mut r = Rng(seed | 1);
     let kv = |k: &str, v: Value| (k.to_owned(), v);
     let arch = if dense { "qwen35" } else { "qwen35moe" };
@@ -115,7 +136,7 @@ fn tiny_model_impl(
     }
     for (k, v) in extra {
         // `tokenizer.*` keys are not architecture-prefixed (as in tiny_qwen4_impl); others are qwen35moe keys
-        let key = if k.starts_with("tokenizer.") {
+        let key = if k.starts_with("tokenizer.") || k.starts_with("prism.") {
             (*k).to_owned()
         } else {
             format!("{arch}.{k}")
@@ -246,7 +267,7 @@ fn tiny_model_impl(
             );
         }
     }
-    write_gguf(&meta, &ts, 32)
+    (meta, ts)
 }
 
 /// Writes the tiny model to a temp file and returns its path (callers delete it).
@@ -916,7 +937,7 @@ fn moe_fixture(shape: &MoeShape, seed: u64, o: &MoeOpts) -> Vec<u8> {
         ));
     }
     for (k, v) in &o.meta {
-        let key = if k.starts_with("tokenizer.") {
+        let key = if k.starts_with("tokenizer.") || k.starts_with("prism.") {
             k.clone()
         } else {
             p(k)

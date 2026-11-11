@@ -67,6 +67,12 @@ pub enum ArchError {
          gpt-oss, deepseek2, deepseek32, deepseek4, deepseek41, llama (mixture of experts)"
     )]
     DenseLlama,
+    /// The file declares Hadamard-folded weights (`prism.hadamard.*`), which only the dense `qwen35` family applies
+    /// (spec S17-R009); any other family would run the rotated weights as if they were plain ones.
+    #[error(
+        "architecture {0:?} with prism.hadamard.* metadata (Hadamard-folded weights) is not supported: only the dense \"qwen35\" family applies the transform"
+    )]
+    HadamardFolded(String),
 }
 
 impl Arch {
@@ -141,6 +147,10 @@ impl Arch {
                 Some(_) => Ok(Self::Mixtral),
             };
         }
-        Self::from_name(name)
+        let arch = Self::from_name(name)?;
+        if crate::hadamard::is_folded(set) && arch != Self::Qwen35 {
+            return Err(ArchError::HadamardFolded(name.to_owned()));
+        }
+        Ok(arch)
     }
 }

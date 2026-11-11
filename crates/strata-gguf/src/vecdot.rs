@@ -98,6 +98,7 @@ pub fn has_kernel(ty: GgmlType) -> bool {
             | GgmlType::Iq3S
             | GgmlType::Iq1S
             | GgmlType::Iq1M
+            | GgmlType::Pq2_0
     )
 }
 
@@ -107,6 +108,8 @@ pub fn has_kernel_q8_0(ty: GgmlType) -> bool {
     matches!(
         ty,
         GgmlType::Q2_0
+            | GgmlType::Pq2_0
+            | GgmlType::Ptq1_0
             | GgmlType::Q8_0
             | GgmlType::Q4_0
             | GgmlType::Q5_0
@@ -130,6 +133,8 @@ pub fn vec_dot_q8_0(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<f3
 pub fn vec_dot_q8_0_scalar(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<f32> {
     Some(match ty {
         GgmlType::Q2_0 => q2_0(row, d, qs),
+        GgmlType::Pq2_0 => pq2_0_q8_0(row, d, qs),
+        GgmlType::Ptq1_0 => ptq1_0_q8_0(row, d, qs),
         GgmlType::Q8_0 => q8_0(row, d, qs),
         GgmlType::Q4_0 => q8_0_dot_with(row, d, qs, 18, q4_0_sum),
         GgmlType::Q5_0 => q8_0_dot_with(row, d, qs, 22, q5_0_sum),
@@ -161,6 +166,7 @@ pub fn vec_dot_scalar(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<
         GgmlType::Q6K => q6_k(row, d, qs),
         GgmlType::Iq2Xxs => iq2_xxs(row, d, qs),
         GgmlType::Iq2Xs => iq2_xs(row, d, qs),
+        GgmlType::Pq2_0 => pq2_0_q8_k(row, d, qs),
         GgmlType::Iq3Xxs => iq3_xxs(row, d, qs),
         GgmlType::Iq4Xs => iq4_xs(row, d, qs),
         GgmlType::Iq2S => iq2_s(row, d, qs),
@@ -984,6 +990,88 @@ pub(crate) fn q2_0_dot_with(
         sumf += d0 * sumi;
     }
     sumf
+}
+
+/// PQ2_0 row with Q8_K activations (ggml `ggml_vec_dot_pq2_0_q8_K_generic`, S01-R033): 34-byte blocks of 128 weights, each
+/// half of a 256-value Q8_K block; `sumf += (d0 * yd) * sumi` per block. `sum(b, q8)` is the exact integer sum of one
+/// block's 128 products; the scalar and AVX2 kernels share this function.
+#[inline(always)]
+pub(crate) fn pq2_0_q8_k_with(
+    row: &[u8],
+    d: &[f32],
+    qs: &[i8],
+    sum: impl Fn(&[u8], &[i8]) -> i32,
+) -> f32 {
+    let mut sumf = 0f32;
+    for (i, b) in row.as_chunks::<34>().0.iter().enumerate() {
+        let d0 = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        let sumi = sum(b, &qs[i * 128..(i + 1) * 128]);
+        sumf += (d0 * d[i >> 1]) * sumi as f32;
+    }
+    sumf
+}
+
+/// A block of `block_bytes` bytes of 128 weights read against four 32-value Q8_0 activation blocks (PQ2_0 rows whose width
+/// is not a multiple of 256, and PTQ1_0; ggml `ggml_vec_dot_pq2_0_q8_0_generic` and `ggml_vec_dot_ptq1_0_q8_0_generic`):
+/// `sumi += d1 * sumi_block` over the four, then `sumf += d0 * sumi`. `scale_at` is the offset of the f16 scale and
+/// `sums(b, q8)` the exact integer sum of each 32-value sub-block.
+#[inline(always)]
+pub(crate) fn q8_0_x4_dot_with<const BYTES: usize>(
+    row: &[u8],
+    d: &[f32],
+    qs: &[i8],
+    scale_at: usize,
+    sums: impl Fn(&[u8], &[i8]) -> [i32; 4],
+) -> f32 {
+    let mut sumf = 0f32;
+    for (i, b) in row.as_chunks::<BYTES>().0.iter().enumerate() {
+        let d0 = f16_to_f32(u16::from_le_bytes([b[scale_at], b[scale_at + 1]]));
+        let s = sums(b, &qs[i * 128..(i + 1) * 128]);
+        let mut sumi = 0f32;
+        for k in 0..4 {
+            sumi += d[i * 4 + k] * s[k] as f32;
+        }
+        sumf += d0 * sumi;
+    }
+    sumf
+}
+
+fn pq2_0_q8_k(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+    pq2_0_q8_k_with(row, d, qs, |b, q8| pq2_0_sums_scalar(b, q8).iter().sum())
+}
+
+fn pq2_0_q8_0(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+    q8_0_x4_dot_with::<34>(row, d, qs, 0, pq2_0_sums_scalar)
+}
+
+fn ptq1_0_q8_0(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+    q8_0_x4_dot_with::<28>(row, d, qs, 26, ptq1_0_sums_scalar)
+}
+
+/// Exact integer sums of the four 32-value sub-blocks of one PQ2_0 block (`value = bits - 1`).
+pub(crate) fn pq2_0_sums_scalar(b: &[u8], q8: &[i8]) -> [i32; 4] {
+    std::array::from_fn(|k| {
+        let mut block = 0i32;
+        for (bi, &byte) in b[2 + k * 8..][..8].iter().enumerate() {
+            for p in 0..4 {
+                block +=
+                    (i32::from((byte >> (2 * p)) & 3) - 1) * i32::from(q8[k * 32 + bi * 4 + p]);
+            }
+        }
+        block
+    })
+}
+
+/// Exact integer sums of the four 32-value sub-blocks of one PTQ1_0 block (the trits decoded into element order).
+pub(crate) fn ptq1_0_sums_scalar(b: &[u8], q8: &[i8]) -> [i32; 4] {
+    let trits = crate::dequant::ptq1_0_trits(b);
+    std::array::from_fn(|k| {
+        trits[k * 32..][..32]
+            .iter()
+            .zip(&q8[k * 32..][..32])
+            .map(|(&t, &a)| i32::from(t) * i32::from(a))
+            .sum()
+    })
 }
 
 fn q2_0(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {

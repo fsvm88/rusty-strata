@@ -106,7 +106,8 @@ mod x86 {
     use crate::vecdot::{
         iq1_m_dot_with, iq2_s_dot_with, iq2_xs_dot_with, iq2_xxs_dot_with, iq3_s_dot_with,
         iq3_xxs_dot_with, iq4_xs_dot_with, k_dot_with, lanes_dot_with, mxfp4_dot_with,
-        q2_0_dot_with, q2_k_dot_with, q8_0_dot_with, u32_at, unpack_scales_mins,
+        pq2_0_q8_k_with, q2_0_dot_with, q2_k_dot_with, q8_0_dot_with, q8_0_x4_dot_with, u32_at,
+        unpack_scales_mins,
     };
 
     /// Entry point: only called after `enabled()` confirmed AVX2, which every kernel below is compiled for.
@@ -126,6 +127,7 @@ mod x86 {
             GgmlType::Iq2S => iq2_s_dot_with(row, d, qs, |b, q8| iq2_s_bsum(b, q8)),
             GgmlType::Iq3S => iq3_s_dot_with(row, d, qs, |b, q8| iq3_s_bsum(b, q8)),
             GgmlType::Iq1M => iq1_m_dot_with(row, d, qs, |b, q8| iq1_m_sums(b, q8)),
+            GgmlType::Pq2_0 => pq2_0_q8_k_with(row, d, qs, |b, q8| pq2_0_sums(b, q8).iter().sum()),
             _ => return None,
         })
     }
@@ -137,6 +139,8 @@ mod x86 {
             GgmlType::Q8_0 => q8_0_llama(row, d, qs),
             GgmlType::Iq4Nl => q8_0_dot_with(row, d, qs, 18, |b, q8| iq4_nl_sum(b, q8)),
             GgmlType::Q2_0 => q2_0_dot_with(row, d, qs, |b, q8| q2_0_sums(b, q8)),
+            GgmlType::Pq2_0 => q8_0_x4_dot_with::<34>(row, d, qs, 0, |b, q8| pq2_0_sums(b, q8)),
+            GgmlType::Ptq1_0 => q8_0_x4_dot_with::<28>(row, d, qs, 26, |b, q8| ptq1_0_sums(b, q8)),
             GgmlType::Mxfp4 => mxfp4_dot_with(row, d, qs, |b, q8| mxfp4_sum(b, q8)),
             _ => return None,
         })
@@ -650,6 +654,32 @@ mod x86 {
             }
             dot32_i8(&buf, &q8[32 * k..][..32])
         })
+    }
+
+    /// Exact integer sums of the four 32-value sub-blocks of one PQ2_0 block, as `vecdot::pq2_0_sums_scalar`.
+    #[target_feature(enable = "avx2")]
+    fn pq2_0_sums(b: &[u8], q8: &[i8]) -> [i32; 4] {
+        std::array::from_fn(|k| {
+            let mut buf = [0u8; 32];
+            for (chunk, &byte) in buf
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&b[2 + 8 * k..][..8])
+            {
+                chunk.copy_from_slice(&Q2_EXPAND[usize::from(byte)].to_le_bytes());
+            }
+            dot32_i8(&buf, &q8[32 * k..][..32])
+        })
+    }
+
+    /// Exact integer sums of the four 32-value sub-blocks of one PTQ1_0 block, as `vecdot::ptq1_0_sums_scalar`: the trits
+    /// are decoded into element order (a table lookup per byte), then each 32 are an exact int8 dot.
+    #[target_feature(enable = "avx2")]
+    fn ptq1_0_sums(b: &[u8], q8: &[i8]) -> [i32; 4] {
+        let trits = crate::dequant::ptq1_0_trits(b);
+        let bytes: [u8; 128] = std::array::from_fn(|i| trits[i] as u8);
+        std::array::from_fn(|k| dot32_i8(&bytes[32 * k..][..32], &q8[32 * k..][..32]))
     }
 
     /// Exact integer `bsum` of one IQ2_XS block, as `vecdot::iq2_xs_bsum_scalar`.

@@ -119,12 +119,14 @@ impl ActQuant {
             | GgmlType::Iq2S
             | GgmlType::Iq4Xs
             | GgmlType::Iq1S
-            | GgmlType::Iq1M => Self::Q8K,
+            | GgmlType::Iq1M
+            | GgmlType::Pq2_0 => Self::Q8K,
             GgmlType::Q8_0
             | GgmlType::Q4_0
             | GgmlType::Q5_0
             | GgmlType::Iq4Nl
             | GgmlType::Q2_0
+            | GgmlType::Ptq1_0
             | GgmlType::Mxfp4 => Self::Q8_0,
             // ggml uses Q8_1 activations for these two; there is no Q8_1 kernel here, so the activation stays f32
             // (not bit-identical to ggml; no oracle covers it).

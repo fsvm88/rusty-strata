@@ -11,6 +11,7 @@ pub mod deepseek41;
 pub mod deltanet;
 pub mod expert_plan;
 pub mod gptoss;
+pub mod hadamard;
 pub mod layer_plan;
 pub mod linear;
 pub mod mixtral;

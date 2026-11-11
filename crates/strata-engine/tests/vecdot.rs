@@ -218,3 +218,126 @@ fn row_dot_is_bit_identical_to_the_matvec_entry_for_every_type() {
         }
     }
 }
+
+/// Random PQ2_0 / PTQ1_0 rows with a small finite f16 scale (first half-word for PQ2_0, the last two bytes for PTQ1_0).
+fn bonsai_row(ty: GgmlType, blocks: usize, r: &mut Rng) -> Vec<u8> {
+    let bb = ty.block_bytes();
+    let mut v: Vec<u8> = (0..blocks * bb).map(|_| (r.next() >> 24) as u8).collect();
+    for b in v.chunks_mut(bb) {
+        let at = if ty == GgmlType::Ptq1_0 { bb - 2 } else { 0 };
+        let s = strata_gguf::f32_to_f16(0.003 + (r.next() % 500) as f32 * 1e-5);
+        b[at..at + 2].copy_from_slice(&s.to_le_bytes());
+    }
+    v
+}
+
+/// `got` against the exact dot of the dequantised weights with the dequantised activation (relative to the magnitude).
+fn check_dot(got: f32, w: &[f32], xd: &[f32], what: &str) {
+    let want: f64 = w
+        .iter()
+        .zip(xd)
+        .map(|(a, b)| f64::from(*a) * f64::from(*b))
+        .sum();
+    let mag: f64 = w
+        .iter()
+        .zip(xd)
+        .map(|(a, b)| (f64::from(*a) * f64::from(*b)).abs())
+        .sum();
+    assert!(
+        (f64::from(got) - want).abs() <= 2e-5 * mag.max(1e-9),
+        "{what}: {got} vs {want} (magnitude {mag})"
+    );
+}
+
+// covers S01-R033
+// covers S11-R002
+#[test]
+fn the_bonsai_kernels_agree_with_the_dequantised_dot() {
+    let mut r = Rng(0xb0a5_a1b2_c3d4_e5f6);
+    assert!(has_kernel(GgmlType::Pq2_0) && has_kernel_q8_0(GgmlType::Pq2_0));
+    assert!(has_kernel_q8_0(GgmlType::Ptq1_0) && !has_kernel(GgmlType::Ptq1_0));
+    for blocks in [2usize, 4, 10] {
+        let n = blocks * 128;
+        for _ in 0..30 {
+            let x: Vec<f32> = (0..n)
+                .map(|_| ((r.next() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 5.0)
+                .collect();
+            // PQ2_0 with Q8_K activations (whole 256-blocks) and with Q8_0 activations
+            let row = bonsai_row(GgmlType::Pq2_0, blocks, &mut r);
+            let mut w = vec![0f32; n];
+            dequantize_row(GgmlType::Pq2_0, &row, &mut w).unwrap();
+            if n.is_multiple_of(256) {
+                let q = strata_engine::quant::quantize_q8_k(&x);
+                let d: Vec<f32> = q.iter().map(|b| b.d).collect();
+                let qs: Vec<i8> = q.iter().flat_map(|b| b.qs).collect();
+                let xd: Vec<f32> = q
+                    .iter()
+                    .flat_map(|b| b.qs.iter().map(move |&v| b.d * f32::from(v)))
+                    .collect();
+                check_dot(
+                    vec_dot(GgmlType::Pq2_0, &row, &d, &qs).unwrap(),
+                    &w,
+                    &xd,
+                    "PQ2_0 Q8_K",
+                );
+            }
+            let q = quantize_q8_0(&x);
+            let d: Vec<f32> = q.iter().map(|b| strata_gguf::f16_to_f32(b.d)).collect();
+            let qs: Vec<i8> = q.iter().flat_map(|b| b.qs).collect();
+            let xd: Vec<f32> = q
+                .iter()
+                .flat_map(|b| {
+                    b.qs.iter()
+                        .map(move |&v| strata_gguf::f16_to_f32(b.d) * f32::from(v))
+                })
+                .collect();
+            check_dot(
+                vec_dot_q8_0(GgmlType::Pq2_0, &row, &d, &qs).unwrap(),
+                &w,
+                &xd,
+                "PQ2_0 Q8_0",
+            );
+            // PTQ1_0
+            let row = bonsai_row(GgmlType::Ptq1_0, blocks, &mut r);
+            dequantize_row(GgmlType::Ptq1_0, &row, &mut w).unwrap();
+            check_dot(
+                vec_dot_q8_0(GgmlType::Ptq1_0, &row, &d, &qs).unwrap(),
+                &w,
+                &xd,
+                "PTQ1_0",
+            );
+        }
+    }
+}
+
+// covers S01-R033
+#[test]
+fn bonsai_matrices_take_any_row_width_of_a_whole_block_and_matmul_equals_matvec() {
+    let mut r = Rng(0xb0a5_0000_1111_2222);
+    for ty in [GgmlType::Pq2_0, GgmlType::Ptq1_0] {
+        // 384 is not a multiple of 256: PQ2_0 then reads Q8_0 activations (ggml's rule)
+        for cols in [128usize, 384, 512] {
+            let rows = 10usize;
+            let bytes = bonsai_row(ty, rows * cols / 128, &mut r);
+            let m = Matrix::new(&bytes, ty, rows, cols).unwrap();
+            let t = 3;
+            let x: Vec<f32> = (0..t * cols)
+                .map(|_| ((r.next() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0)
+                .collect();
+            let mut batched = vec![0f32; t * rows];
+            m.matmul(&x, t, &mut batched);
+            for ti in 0..t {
+                let mut one = vec![0f32; rows];
+                m.matvec(&x[ti * cols..(ti + 1) * cols], &mut one);
+                assert_eq!(
+                    one.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    batched[ti * rows..(ti + 1) * rows]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    "{ty:?} cols {cols}"
+                );
+            }
+        }
+    }
+}

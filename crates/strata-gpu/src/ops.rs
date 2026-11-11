@@ -82,7 +82,9 @@ impl EmbedKind {
             | GgmlType::Q4_1
             | GgmlType::Q5_0
             | GgmlType::Q5_1
-            | GgmlType::Iq1S => None,
+            | GgmlType::Iq1S
+            | GgmlType::Pq2_0
+            | GgmlType::Ptq1_0 => None,
         }
     }
 

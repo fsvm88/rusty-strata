@@ -14,3 +14,4 @@ weights or text. The license text is in `crates/strata-server/web/NOTICE.md`.
 ## docs/monitoring/ (Strata, MIT)
 
 `grafana-strata.json`, `prometheus.yml` and `servicemonitor.yaml` are copied unchanged from https://github.com/Niko1221/Strata (`docs/monitoring/`), MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors. The license text is in `crates/strata-server/web/NOTICE.md`.
+- **PrismML llama.cpp fork** (`PrismML-Eng/llama.cpp`, MIT, Copyright (c) 2023-2026 The ggml authors, with PrismML's additions): the `PQ2_0` and `PTQ1_0` block formats and dequantisation (`crates/strata-gguf/src/dequant.rs`, `vecdot.rs`), the `prism.hadamard.*` fold semantics (`crates/strata-engine/src/hadamard.rs`) are re-implemented from its `ggml-quants.c`, `ggml-cpu/quants.c`, `llama-model.cpp` and `llama-graph.cpp`; `testdata/quant/pq2_0.bin` and `ptq1_0.bin` are outputs of its reference functions (S01-R033, S17-R009).

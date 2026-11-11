@@ -53,6 +53,10 @@ pub enum GgmlType {
     Mxfp4,
     /// Strata/PrismML 2-bit blocks of 64 (id 42).
     Q2_0,
+    /// PrismML 2-bit blocks of 128 with one f16 scale (id 142; Ternary Bonsai `PQ2_0`, S01-R033).
+    Pq2_0,
+    /// PrismML base-3 ternary blocks of 128 with one f16 scale (id 143; Ternary Bonsai `PTQ1_0`, S01-R033).
+    Ptq1_0,
     /// 32-bit signed integers (id 26): index tables such as DeepSeek V4's `ffn_gate_tid2eid`, not weights (S01-R029).
     I32,
 }
@@ -89,6 +93,8 @@ impl GgmlType {
             26 => Self::I32,
             39 => Self::Mxfp4,
             42 => Self::Q2_0,
+            142 => Self::Pq2_0,
+            143 => Self::Ptq1_0,
             _ => return Err(GgufError::UnknownType { id, tensor: None }),
         })
     }
@@ -122,6 +128,8 @@ impl GgmlType {
             Self::I32 => 26,
             Self::Mxfp4 => 39,
             Self::Q2_0 => 42,
+            Self::Pq2_0 => 142,
+            Self::Ptq1_0 => 143,
         }
     }
 
@@ -138,6 +146,7 @@ impl GgmlType {
             | Self::Iq4Nl
             | Self::Mxfp4 => 32,
             Self::Q2_0 => 64,
+            Self::Pq2_0 | Self::Ptq1_0 => 128,
             Self::Q2K
             | Self::Q3K
             | Self::Q4K
@@ -166,6 +175,8 @@ impl GgmlType {
             Self::Q5_1 => 24,
             Self::Iq4Nl | Self::Q2_0 | Self::Q4_0 => 18,
             Self::Mxfp4 => 17,
+            Self::Pq2_0 => 34,
+            Self::Ptq1_0 => 28,
             Self::Q2K => 84,
             Self::Q3K => 110,
             Self::Q4K => 144,
@@ -211,6 +222,8 @@ impl GgmlType {
             Self::Mxfp4 => "MXFP4",
             Self::I32 => "I32",
             Self::Q2_0 => "Q2_0",
+            Self::Pq2_0 => "PQ2_0",
+            Self::Ptq1_0 => "PTQ1_0",
         }
     }
 }

@@ -111,6 +111,8 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
             GgmlType::Iq4Xs => iq4_xs(b, y),
             GgmlType::Iq2Xxs => iq2_xxs(b, y),
             GgmlType::Iq2Xs => iq2_xs(b, y),
+            GgmlType::Pq2_0 => pq2_0(b, y),
+            GgmlType::Ptq1_0 => ptq1_0(b, y),
             GgmlType::Iq2S => iq2_s(b, y),
             GgmlType::Iq3S => iq3_s(b, y),
             GgmlType::Iq3Xxs => iq3_xxs(b, y),
@@ -166,6 +168,70 @@ fn q8_0(b: &[u8], y: &mut [f32]) {
     let d = rd_f16(b, 0);
     for j in 0..32 {
         y[j] = f32::from(b[2 + j] as i8) * d;
+    }
+}
+
+/// PQ2_0 (S01-R033): `d` then 32 bytes of 2-bit codes, `value = (code - 1) * d` (the `Q2_0` codec at group 128).
+fn pq2_0(b: &[u8], y: &mut [f32]) {
+    let d = rd_f16(b, 0);
+    for j in 0..128 {
+        let q = (b[2 + j / 4] >> ((j % 4) * 2)) & 3;
+        y[j] = f32::from(i16::from(q) - 1) * d;
+    }
+}
+
+/// The five trits of every byte value, `TRITS[v][n] = (((v * 3^n) mod 256) * 3 >> 8) - 1` (PTQ1_0 packs five trits per byte as
+/// `t0 + 3 t1 + 9 t2 + 27 t3 + 81 t4` and reads trit `n` back this way; S01-R033).
+pub(crate) static TRITS: [[i8; 5]; 256] = {
+    let mut t = [[0i8; 5]; 256];
+    let pow3 = [1u32, 3, 9, 27, 81];
+    let mut v = 0usize;
+    while v < 256 {
+        let mut n = 0;
+        while n < 5 {
+            let q = (v as u32 * pow3[n]) & 0xFF;
+            t[v][n] = (((q * 3) >> 8) as i8) - 1;
+            n += 1;
+        }
+        v += 1;
+    }
+    t
+};
+
+/// The 128 trits of one PTQ1_0 block (`-1, 0, 1`) in element order (S01-R033): 24 bytes `qs` (five trits per byte) in
+/// three stages of 32, 16 and 8 bytes (within a stage chunk of `c` bytes, trit `n` of byte `m` is element `n * c + m`),
+/// then 2 bytes `qh` (four trits per byte, trit `n` of byte `h` is element `n * 2 + h`); the f16 scale is the last two
+/// bytes.
+#[allow(clippy::needless_range_loop)] // `n` selects a trit of a different table row per byte; an iterator would hide the layout
+pub(crate) fn ptq1_0_trits(b: &[u8]) -> [i8; 128] {
+    let (qs, qh) = (&b[..24], &b[24..26]);
+    let mut out = [0i8; 128];
+    let (mut o, mut j) = (0usize, 0usize);
+    for c in [32usize, 16, 8] {
+        while j + c <= qs.len() {
+            for n in 0..5 {
+                for m in 0..c {
+                    out[o] = TRITS[usize::from(qs[j + m])][n];
+                    o += 1;
+                }
+            }
+            j += c;
+        }
+    }
+    for n in 0..4 {
+        for &h in qh {
+            out[o] = TRITS[usize::from(h)][n];
+            o += 1;
+        }
+    }
+    debug_assert_eq!(o, 128);
+    out
+}
+
+fn ptq1_0(b: &[u8], y: &mut [f32]) {
+    let d = rd_f16(b, 26);
+    for (o, t) in y.iter_mut().zip(ptq1_0_trits(b)) {
+        *o = f32::from(t) * d;
     }
 }
 

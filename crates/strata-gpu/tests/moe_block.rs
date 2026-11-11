@@ -99,6 +99,7 @@ fn random_data(rng: &mut Rng, case: &Case) -> Data {
 }
 
 /// The engine's layer over the same bytes: the routed half alone, or the whole `MoeWeights` with the shared expert.
+#[allow(clippy::large_enum_variant)] // a test helper holding either weight set by value
 enum Engine<'a> {
     Routed(RoutedMoe<'a>),
     Shared(MoeWeights<'a>),

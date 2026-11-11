@@ -67,6 +67,16 @@ fn q8_0() {
 fn q2_0() {
     check("q2_0.bin");
 }
+// covers S01-R033
+#[test]
+fn pq2_0() {
+    check("pq2_0.bin");
+}
+// covers S01-R033
+#[test]
+fn ptq1_0() {
+    check("ptq1_0.bin");
+}
 // covers S01-R012
 #[test]
 fn q6_k() {

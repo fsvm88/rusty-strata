@@ -551,9 +551,34 @@ impl<'a> Qwen35Moe<'a> {
             n_vocab: tok.dims[1] as usize,
         };
         hp.validate()?;
-        let tok_embd = matrix(set, "token_embd.weight", n_embd, hp.n_vocab)?;
+        // Hadamard-folded files (Ternary Bonsai, S17-R009): the folded weights read a transformed activation; only the dense
+        // family is wired (the expert stacks have no transform hook)
+        let hdmd = crate::hadamard::Hadamard::from_gguf(set)?;
+        if hdmd.is_some() && !dense {
+            return Err(ModelError::Unsupported(
+                "prism.hadamard: folded expert stacks are not implemented (qwen35moe)".into(),
+            ));
+        }
+        let gdn = Some((linear.n_v_heads, linear.n_k_heads));
+        let mx = |name: &str, cols: usize, rows: usize| -> Result<Matrix<'a>, ModelError> {
+            let m = matrix(set, name, cols, rows)?;
+            let tx = match hdmd {
+                Some(h) => h.input_for(name, cols, gdn)?,
+                None => None,
+            };
+            Ok(m.with_input_transform(tx))
+        };
+        let tok_embd = {
+            let m = matrix(set, "token_embd.weight", n_embd, hp.n_vocab)?;
+            match hdmd {
+                Some(h) => m
+                    .with_row_transform(h.row_for("token_embd.weight", n_embd)?)
+                    .with_input_transform(h.input_for("token_embd.weight", n_embd, gdn)?),
+                None => m,
+            }
+        };
         let output = if set.tensor_info("output.weight").is_some() {
-            matrix(set, "output.weight", n_embd, hp.n_vocab)?
+            mx("output.weight", n_embd, hp.n_vocab)?
         } else {
             tok_embd
         };
@@ -563,8 +588,8 @@ impl<'a> Qwen35Moe<'a> {
             let recurrent = (il + 1) % hp.full_attention_interval != 0;
             let mixer = if recurrent {
                 Mixer::Linear {
-                    qkv: matrix(set, &t("attn_qkv.weight"), n_embd, linear.conv_dim())?,
-                    gate: matrix(set, &t("attn_gate.weight"), n_embd, linear.value_dim())?,
+                    qkv: mx(&t("attn_qkv.weight"), n_embd, linear.conv_dim())?,
+                    gate: mx(&t("attn_gate.weight"), n_embd, linear.value_dim())?,
                     conv_w: f32_tensor(
                         set,
                         &t("ssm_conv1d.weight"),
@@ -572,27 +597,27 @@ impl<'a> Qwen35Moe<'a> {
                     )?,
                     dt_bias: f32_tensor(set, &t("ssm_dt.bias"), linear.n_v_heads)?,
                     a: f32_tensor(set, &t("ssm_a"), linear.n_v_heads)?,
-                    beta: matrix(set, &t("ssm_beta.weight"), n_embd, linear.n_v_heads)?,
-                    alpha: matrix(set, &t("ssm_alpha.weight"), n_embd, linear.n_v_heads)?,
+                    beta: mx(&t("ssm_beta.weight"), n_embd, linear.n_v_heads)?,
+                    alpha: mx(&t("ssm_alpha.weight"), n_embd, linear.n_v_heads)?,
                     norm: f32_tensor(set, &t("ssm_norm.weight"), linear.head_dim)?,
-                    out: matrix(set, &t("ssm_out.weight"), linear.value_dim(), n_embd)?,
+                    out: mx(&t("ssm_out.weight"), linear.value_dim(), n_embd)?,
                 }
             } else {
                 let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
                 Mixer::Attn {
-                    q: matrix(set, &t("attn_q.weight"), n_embd, 2 * hd * nh)?,
-                    k: matrix(set, &t("attn_k.weight"), n_embd, hd * nkv)?,
-                    v: matrix(set, &t("attn_v.weight"), n_embd, hd * nkv)?,
-                    o: matrix(set, &t("attn_output.weight"), hd * nh, n_embd)?,
+                    q: mx(&t("attn_q.weight"), n_embd, 2 * hd * nh)?,
+                    k: mx(&t("attn_k.weight"), n_embd, hd * nkv)?,
+                    v: mx(&t("attn_v.weight"), n_embd, hd * nkv)?,
+                    o: mx(&t("attn_output.weight"), hd * nh, n_embd)?,
                     q_norm: f32_tensor(set, &t("attn_q_norm.weight"), hd)?,
                     k_norm: f32_tensor(set, &t("attn_k_norm.weight"), hd)?,
                 }
             };
             let ffn = if dense {
                 LayerFfn::Dense(DenseFfn {
-                    gate: matrix(set, &t("ffn_gate.weight"), n_embd, hp.n_ff)?,
-                    up: matrix(set, &t("ffn_up.weight"), n_embd, hp.n_ff)?,
-                    down: matrix(set, &t("ffn_down.weight"), hp.n_ff, n_embd)?,
+                    gate: mx(&t("ffn_gate.weight"), n_embd, hp.n_ff)?,
+                    up: mx(&t("ffn_up.weight"), n_embd, hp.n_ff)?,
+                    down: mx(&t("ffn_down.weight"), hp.n_ff, n_embd)?,
                 })
             } else {
                 LayerFfn::Moe(Box::new(MoeWeights {

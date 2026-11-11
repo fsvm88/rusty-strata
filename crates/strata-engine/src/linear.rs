@@ -11,6 +11,7 @@
 //! Parallel over rows (rayon's global pool, see [`crate::threads`]); every output element is computed by exactly one
 //! thread in a fixed order, so the result is independent of the thread count (N1).
 
+use crate::hadamard::Transform;
 use rayon::prelude::*;
 use strata_gguf::vecdot::{has_kernel, has_kernel_q8_0, vec_dot, vec_dot_q8_0};
 use strata_gguf::{GgmlType, GgufError, dequantize_row, f16_to_f32};
@@ -29,7 +30,10 @@ struct QAct {
 impl QAct {
     /// `None` when `ty` has no integer kernel.
     fn for_type(ty: GgmlType, x: &[f32]) -> Option<Self> {
-        if has_kernel(ty) {
+        // PQ2_0 reads Q8_K activations when the row is a whole number of 256-value blocks and Q8_0 otherwise (ggml's rule,
+        // S01-R033); every other type has one activation kind
+        let q8k = has_kernel(ty) && !(ty == GgmlType::Pq2_0 && !x.len().is_multiple_of(256));
+        if q8k {
             let blocks = quantize_q8_k(x);
             Some(Self {
                 d: blocks.iter().map(|b| b.d).collect(),
@@ -68,6 +72,10 @@ pub struct Matrix<'a> {
     /// Row length (inputs).
     pub cols: usize,
     row_bytes: usize,
+    /// A Hadamard-folded weight: the transform applied to every activation before the product (S17-R009).
+    pre: Option<&'static Transform>,
+    /// A latent embedding table: the transform applied to every looked-up row (S17-R009).
+    row_tx: Option<&'static Transform>,
 }
 
 impl<'a> Matrix<'a> {
@@ -90,7 +98,29 @@ impl<'a> Matrix<'a> {
             rows,
             cols,
             row_bytes: cols / be * bb,
+            pre: None,
+            row_tx: None,
         })
+    }
+
+    /// This matrix as a Hadamard-folded weight: `t` is applied to each input before the product (`None` leaves it as is).
+    #[must_use]
+    pub fn with_input_transform(mut self, t: Option<&'static Transform>) -> Self {
+        self.pre = t;
+        self
+    }
+
+    /// This matrix as a latent embedding table: `t` is applied to each row [`Self::row_into`] returns.
+    #[must_use]
+    pub fn with_row_transform(mut self, t: Option<&'static Transform>) -> Self {
+        self.row_tx = t;
+        self
+    }
+
+    /// Is the matrix a Hadamard-folded weight?
+    #[must_use]
+    pub fn is_folded(&self) -> bool {
+        self.pre.is_some()
     }
 
     /// The rows `ids` (in that order) as one byte buffer of the same kind, and the kind: the subset-head gather
@@ -112,6 +142,15 @@ impl<'a> Matrix<'a> {
     /// # Panics
     /// If `r >= rows` or `out` has the wrong length (programming errors).
     pub fn row_into(&self, r: usize, out: &mut [f32]) {
+        self.row_plain(r, out);
+        if let Some(t) = self.row_tx {
+            out.copy_from_slice(&t.apply(out));
+        }
+    }
+
+    /// The dequantised row without the latent-table transform (the product paths use it: their activation carries the
+    /// folded weight's transform instead).
+    fn row_plain(&self, r: usize, out: &mut [f32]) {
         let src = &self.data[r * self.row_bytes..(r + 1) * self.row_bytes];
         dequantize_row(self.ty, src, out).expect("sizes validated in Matrix::new");
     }
@@ -123,6 +162,13 @@ impl<'a> Matrix<'a> {
     /// `out[r] = dot(row r, x)` for all rows, by the path the module header describes. [`Self::row_dot`] gives exactly
     /// the same value for one row.
     pub fn matvec(&self, x: &[f32], out: &mut [f32]) {
+        if let Some(t) = self.pre {
+            return self.matvec_plain(&t.apply(x), out);
+        }
+        self.matvec_plain(x, out);
+    }
+
+    fn matvec_plain(&self, x: &[f32], out: &mut [f32]) {
         assert_eq!(x.len(), self.cols);
         assert_eq!(out.len(), self.rows);
         if crate::offload::try_matvec(self.data, self.ty, self.rows, self.cols, x, out) {
@@ -143,7 +189,7 @@ impl<'a> Matrix<'a> {
             || vec![0f32; self.cols],
             |scratch, (ci, chunk)| {
                 for (k, o) in chunk.iter_mut().enumerate() {
-                    self.row_into(ci * 32 + k, scratch);
+                    self.row_plain(ci * 32 + k, scratch);
                     *o = dot(scratch, x);
                 }
             },
@@ -166,6 +212,13 @@ impl<'a> Matrix<'a> {
     /// (the same activation quantisation, the same kernel or fallback per row). For callers that already run one task per
     /// expert, where a region per matrix would cost more than the matrix.
     pub fn matvec_seq(&self, x: &[f32], out: &mut [f32]) {
+        if let Some(t) = self.pre {
+            return self.matvec_seq_plain(&t.apply(x), out);
+        }
+        self.matvec_seq_plain(x, out);
+    }
+
+    fn matvec_seq_plain(&self, x: &[f32], out: &mut [f32]) {
         assert_eq!(x.len(), self.cols);
         assert_eq!(out.len(), self.rows);
         if crate::offload::try_matvec(self.data, self.ty, self.rows, self.cols, x, out) {
@@ -181,7 +234,7 @@ impl<'a> Matrix<'a> {
         let x = quantised.as_slice();
         let mut scratch = vec![0f32; self.cols];
         for (r, o) in out.iter_mut().enumerate() {
-            self.row_into(r, &mut scratch);
+            self.row_plain(r, &mut scratch);
             *o = dot(&scratch, x);
         }
     }
@@ -198,6 +251,14 @@ impl<'a> Matrix<'a> {
     /// scalar types: one dequantisation per row). Each result is bit-identical to what [`Self::matvec`] gives for that
     /// activation alone (same quantisation, same dot).
     pub fn matmul(&self, x: &[f32], t: usize, out: &mut [f32]) {
+        if let Some(tx) = self.pre {
+            let xt: Vec<f32> = x.chunks(self.cols).flat_map(|r| tx.apply(r)).collect();
+            return self.matmul_plain(&xt, t, out);
+        }
+        self.matmul_plain(x, t, out);
+    }
+
+    fn matmul_plain(&self, x: &[f32], t: usize, out: &mut [f32]) {
         assert_eq!(x.len(), t * self.cols);
         assert_eq!(out.len(), t * self.rows);
         if t == 0 {
@@ -234,7 +295,7 @@ impl<'a> Matrix<'a> {
             || vec![0f32; self.cols],
             |scratch, (ci, chunk)| {
                 for (k, res) in chunk.chunks_mut(t).enumerate() {
-                    self.row_into(ci * 8 + k, scratch);
+                    self.row_plain(ci * 8 + k, scratch);
                     for (o, xt) in res.iter_mut().zip(&xs) {
                         *o = dot(scratch, xt);
                     }
@@ -252,13 +313,20 @@ impl<'a> Matrix<'a> {
     /// (same activation quantisation, same kernel or fallback).
     #[must_use]
     pub fn row_dot(&self, r: usize, x: &[f32]) -> f32 {
+        if let Some(t) = self.pre {
+            return self.row_dot_plain(r, &t.apply(x));
+        }
+        self.row_dot_plain(r, x)
+    }
+
+    fn row_dot_plain(&self, r: usize, x: &[f32]) -> f32 {
         assert_eq!(x.len(), self.cols);
         assert!(r < self.rows, "row {r} of {}", self.rows);
         if let Some(act) = QAct::for_type(self.ty, x) {
             return act.dot(self.ty, self.row_bytes_of(r));
         }
         let mut scratch = vec![0f32; self.cols];
-        self.row_into(r, &mut scratch);
+        self.row_plain(r, &mut scratch);
         dot(&scratch, &ActQuant::for_type(self.ty).apply(x))
     }
 }

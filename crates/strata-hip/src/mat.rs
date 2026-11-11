@@ -971,9 +971,13 @@ impl Mat {
             GgmlType::I32 => Err(HipError::Invalid(
                 "an integer index table is not a weight matrix".into(),
             )),
-            GgmlType::Q4_1 | GgmlType::Q5_1 | GgmlType::Iq1S => {
+            GgmlType::Q4_1
+            | GgmlType::Q5_1
+            | GgmlType::Iq1S
+            | GgmlType::Pq2_0
+            | GgmlType::Ptq1_0 => {
                 Err(HipError::Invalid(
-                    "the legacy Q4_1/Q5_1 blocks and IQ1_S have no HIP kernel (S01-R030/R031, CPU engine only)".into(),
+                    "the legacy Q4_1/Q5_1 blocks, IQ1_S and the Bonsai PQ2_0/PTQ1_0 blocks have no HIP kernel (S01-R030/R031/R033, CPU engine only)".into(),
                 ))
             }
             GgmlType::Iq4Nl

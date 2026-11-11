@@ -22,8 +22,20 @@ int main(int argc, char **argv) {
                          GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ1_M, GGML_TYPE_Q2_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ3_XXS,
                          GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_MXFP4,
                          GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XS};
-    for (unsigned t = 0; t < sizeof types / sizeof *types; t++) {
-        int ty = types[t];
+    // Optional extra type ids from STRATA_FIXTURE_EXTRA_TYPES (comma separated), for types only a fork's ggml knows
+    // (PrismML PQ2_0 = 142 and PTQ1_0 = 143: build against PrismML-Eng/llama.cpp's libggml-base, S01-R033).
+    int all[64];
+    unsigned nall = 0;
+    for (unsigned t = 0; t < sizeof types / sizeof *types; t++) all[nall++] = types[t];
+    const char *extra = getenv("STRATA_FIXTURE_EXTRA_TYPES");
+    if (extra) {
+        char *dup = strdup(extra);
+        for (char *tok = strtok(dup, ","); tok && nall < 64; tok = strtok(NULL, ",")) all[nall++] = atoi(tok);
+        free(dup);
+    }
+    const char *only = getenv("STRATA_FIXTURE_ONLY_EXTRA");  // set: write only the extra types
+    for (unsigned t = only ? (unsigned) (sizeof types / sizeof *types) : 0; t < nall; t++) {
+        int ty = all[t];
         const struct ggml_type_traits *tr = ggml_get_type_traits(ty);
         int be = (int) tr->blck_size, bb = (int) tr->type_size;
         enum { N = 24 };
