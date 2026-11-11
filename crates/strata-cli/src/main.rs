@@ -77,7 +77,7 @@ enum Cmd {
         #[arg(long, value_name = "PATH")]
         mtp: Option<PathBuf>,
         /// DSpark drafter file (`DeepSeek-V4-Flash-0731-DSpark-*.gguf`, `deepseek4` models, CPU engine; spec S25): block drafts
-        /// from the target's hidden states, verified by the target. Same text; speed differs. Also `model.dspark` in the config.
+        /// from the target's hidden states, verified by the target. Same text; speed differs: measured SLOWER on a disk-bound machine (S25-R009), so opt-in. Also `model.dspark` in the config.
         /// The draft length is `--lookup-draft` (default 3, at most the drafter's block size); `--spec-min-p` is its confidence cut.
         #[arg(long, value_name = "PATH")]
         dspark: Option<PathBuf>,

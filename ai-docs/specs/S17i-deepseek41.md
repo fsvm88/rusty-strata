@@ -36,7 +36,7 @@ This commit is later than the fork the other fixtures came from; see the ADR add
   `d = sum(rms(x_h) * rms(key_h) * engram_gate_h) / sqrt(n_embd)`, `gate = sigmoid(copysign(sqrt(max(|d|, 1e-6)), d))`, `x_h += value * gate`.
 - **Other.** `expert_weights_norm` divides only when more than one expert is used; no hash layers; `exp_probs_b.bias` on every layer; RMS
   epsilon from the file (1e-20 in the real file); no MTP block.
-- **Not applied:** llama.cpp's Hadamard rotations (only used with a quantised K cache here), and the DSpark draft (a separate GGUF).
+- **Not applied:** llama.cpp's Hadamard rotations (only used with a quantised K cache here), and the DSpark draft (a separate GGUF; built for `deepseek4` only, S25: no drafter exists for V4.1).
 
 ## Requirements
 - **S17i-R001 Hyperparameters:** under `deepseek41.`: V4's keys except `hash_layer_count` (must be 0 or absent) plus `attention.kv_source_layers`,

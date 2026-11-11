@@ -649,6 +649,15 @@ fn model_mtp_is_a_text_key_for_the_draft_file() {
     assert_eq!(c.model.mtp, None, "no draft file by default");
 }
 
+// covers S13-R001
+#[test]
+fn model_dspark_is_a_text_key_for_the_drafter_file() {
+    let c = strata_config::Config::from_toml("[model]\ndspark = \"/data/dspark.gguf\"\n").unwrap();
+    assert_eq!(c.model.dspark.as_deref(), Some("/data/dspark.gguf"));
+    let c = strata_config::Config::from_toml("").unwrap();
+    assert_eq!(c.model.dspark, None, "no drafter by default");
+}
+
 // covers S13-R011
 #[test]
 fn speculation_accept_defaults_to_unset_and_takes_exact_coupled_or_probabilistic() {

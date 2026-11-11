@@ -66,3 +66,9 @@ output equals plain decoding whatever the drafter proposes (our `decode` already
   cannot change the text. These are the first things to vary if the real acceptance rate is far below the published 0.5-0.75.
 - Published speed-ups (+43..47% at `n_max 2` on a Radeon 8060S; 1.73x vs 1.56x for MTP on a GB10; some setups report a slowdown) are from GPU
   rigs. Our CPU engine runs this target at about 3.4 tok/s, so a measurement here is the only thing that says what it gains.
+
+## Result of the port
+
+Measured on the real files (spec S25-R009): acceptance 90% on code and 40-50% on free text with 2-3 drafts, text identical to plain decoding, but slower on this disk-bound machine. The published speed-ups were not reproduced here and
+should not be expected on a machine whose target does not fit in memory. The unverified choices listed above (rope on injected rows, tap order in `fc`) were not varied: the acceptance rate does not call for it.
+
