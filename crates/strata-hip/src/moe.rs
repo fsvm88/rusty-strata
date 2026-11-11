@@ -50,7 +50,7 @@ impl MoeFamily {
     #[must_use]
     pub fn from_arch(arch: Arch) -> Option<Self> {
         match arch {
-            Arch::Qwen3Moe => Some(Self::Qwen3),
+            Arch::Qwen3Moe | Arch::Qwen3 => Some(Self::Qwen3),
             Arch::Qwen2Moe => Some(Self::Qwen2),
             Arch::Mixtral => Some(Self::Mixtral),
             _ => None,
@@ -96,6 +96,9 @@ pub struct MoeHp {
     /// Whether the weights are renormalised to sum one (qwen3moe, mixtral) or used as the softmax probabilities
     /// (qwen2moe).
     pub norm_topk: bool,
+    /// A dense model (`qwen3`): one always-selected "expert" per layer, the plain `ffn_gate`/`ffn_up`/`ffn_down` tensors
+    /// and a zero router (S17-R008, queue item Q1b). `n_expert` and `n_expert_used` are 1 and `n_ff` is the dense width.
+    pub dense: bool,
 }
 
 /// The CPU reference behind the loader and the tail.
@@ -120,20 +123,24 @@ impl<'a> CpuMoe<'a> {
     /// The common hyperparameters of the loaded model.
     pub fn hp(&self) -> MoeHp {
         match self {
-            Self::Qwen3(m) => MoeHp {
-                n_layer: m.hp.n_layer,
-                n_embd: m.hp.n_embd,
-                n_head: m.hp.n_head,
-                n_head_kv: m.hp.n_head_kv,
-                head_dim: m.hp.head_dim,
-                n_expert: m.hp.n_expert,
-                n_expert_used: m.hp.n_expert_used,
-                n_ff: m.hp.n_ff_exp,
-                n_ff_shared: 0,
-                n_vocab: m.hp.n_vocab,
-                eps: m.hp.eps,
-                norm_topk: true,
-            },
+            Self::Qwen3(m) => {
+                let dense = m.hp.n_expert == 0;
+                MoeHp {
+                    n_layer: m.hp.n_layer,
+                    n_embd: m.hp.n_embd,
+                    n_head: m.hp.n_head,
+                    n_head_kv: m.hp.n_head_kv,
+                    head_dim: m.hp.head_dim,
+                    n_expert: if dense { 1 } else { m.hp.n_expert },
+                    n_expert_used: if dense { 1 } else { m.hp.n_expert_used },
+                    n_ff: if dense { m.hp.n_ff } else { m.hp.n_ff_exp },
+                    n_ff_shared: 0,
+                    n_vocab: m.hp.n_vocab,
+                    eps: m.hp.eps,
+                    norm_topk: true,
+                    dense,
+                }
+            }
             Self::Qwen2(m) => MoeHp {
                 n_layer: m.hp.n_layer,
                 n_embd: m.hp.n_embd,
@@ -147,6 +154,7 @@ impl<'a> CpuMoe<'a> {
                 n_vocab: m.hp.n_vocab,
                 eps: m.hp.eps,
                 norm_topk: false,
+                dense: false,
             },
             Self::Mixtral(m) => MoeHp {
                 n_layer: m.hp.n_layer,
@@ -161,6 +169,7 @@ impl<'a> CpuMoe<'a> {
                 n_vocab: m.hp.n_vocab,
                 eps: m.hp.eps,
                 norm_topk: true,
+                dense: false,
             },
         }
     }
@@ -551,6 +560,11 @@ impl<'a> HipMoe<'a> {
         } else {
             (None, None)
         };
+        if hp.dense && (hip.expert_offload_set() || hip.expert_profile().is_some()) {
+            return Err(HipError::Unsupported(
+                "a dense model has no routed experts: expert offload and per-expert placement do not apply".into(),
+            ));
+        }
         // ADR 0021 stage 2: with a profile, the device layers' experts are placed one by one (None: as before)
         let device: Vec<bool> = (0..hp.n_layer).map(|il| il < split).collect();
         let (layers, planned) = expert_place::load_placed(&hip, set, &device, ne, |planned| {
@@ -594,40 +608,56 @@ impl<'a> HipMoe<'a> {
                     bk: bias(&t("attn_k.bias"), nkv * hd)?,
                     bv: bias(&t("attn_v.bias"), nkv * hd)?,
                     ffn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("ffn_norm.weight"), e)?)?,
-                    router: Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?,
-                    gate: Mat::load_routed(
-                        &hip,
-                        set,
-                        planned,
-                        &t("ffn_gate_exps.weight"),
-                        e,
-                        nff,
-                        ne,
-                        il,
-                        0,
-                    )?,
-                    up: Mat::load_routed(
-                        &hip,
-                        set,
-                        planned,
-                        &t("ffn_up_exps.weight"),
-                        e,
-                        nff,
-                        ne,
-                        il,
-                        1,
-                    )?,
-                    down: Mat::load_routed(
-                        &hip,
-                        set,
-                        planned,
-                        &t("ffn_down_exps.weight"),
-                        nff,
-                        e,
-                        ne,
-                        il,
-                        2,
-                    )?,
+                    router: if hp.dense {
+                        Mat::zeros_f32(&hip, e, ne)?
+                    } else {
+                        Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?
+                    },
+                    gate: if hp.dense {
+                        Mat::load(&hip, set, &t("ffn_gate.weight"), e, nff, 1)?
+                    } else {
+                        Mat::load_routed(
+                            &hip,
+                            set,
+                            planned,
+                            &t("ffn_gate_exps.weight"),
+                            e,
+                            nff,
+                            ne,
+                            il,
+                            0,
+                        )?
+                    },
+                    up: if hp.dense {
+                        Mat::load(&hip, set, &t("ffn_up.weight"), e, nff, 1)?
+                    } else {
+                        Mat::load_routed(
+                            &hip,
+                            set,
+                            planned,
+                            &t("ffn_up_exps.weight"),
+                            e,
+                            nff,
+                            ne,
+                            il,
+                            1,
+                        )?
+                    },
+                    down: if hp.dense {
+                        Mat::load(&hip, set, &t("ffn_down.weight"), nff, e, 1)?
+                    } else {
+                        Mat::load_routed(
+                            &hip,
+                            set,
+                            planned,
+                            &t("ffn_down_exps.weight"),
+                            nff,
+                            e,
+                            ne,
+                            il,
+                            2,
+                        )?
+                    },
                     shared,
                 });
             }

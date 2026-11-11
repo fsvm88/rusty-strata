@@ -180,6 +180,21 @@ impl Mat {
         Self::load_in(hip, set, name, cols, rows, experts, false, None)
     }
 
+    /// An all-zero F32 matrix that no file holds: the router of a dense model run as a one-expert layer (every logit is
+    /// zero, the softmax of a single logit is one, so the one expert always runs with weight one).
+    pub(crate) fn zeros_f32(hip: &Hip, cols: usize, rows: usize) -> Result<Self, HipError> {
+        let per_expert = rows * Self::row_bytes(GgmlType::F32, cols);
+        Ok(Self {
+            kind: GgmlType::F32,
+            buf: hip.buffer(&vec![0u8; per_expert])?,
+            cols,
+            rows,
+            per_expert,
+            q8k: None,
+            table: None,
+        })
+    }
+
     /// A routed-expert tensor: in video memory while the expert budget lasts (see [`Hip::set_expert_vram_budget`]), else
     /// in pinned host memory.
     pub(crate) fn load_expert(

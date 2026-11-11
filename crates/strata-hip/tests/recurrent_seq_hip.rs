@@ -689,3 +689,40 @@ fn the_hip_recurrent_kv_bytes_by_place_are_the_cpu_cells_split_by_layer() {
     let _ = std::fs::remove_file(&p35);
     let _ = std::fs::remove_file(&p4);
 }
+
+// covers S17-R008
+#[test]
+fn a_dense_qwen35_runs_on_the_device_and_matches_the_cpu_engine() {
+    // queue item Q1b: the dense `qwen35` FFN is the one routed "expert" of the layer (zero router), no shared expert;
+    // whole model on the device, then a CPU tail from layer 1
+    if hip_or_skip().is_none() {
+        return;
+    }
+    let cfg = Cfg35 {
+        dense: true,
+        ..Cfg35::base(43, Kinds4::a(), GgmlType::Bf16)
+    };
+    let p = std::env::temp_dir().join(format!("strata-hip-dense35-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen35::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let cpu = strata_engine::model::Qwen35Moe::load(&set).expect("cpu dense qwen35");
+    let mut st = cpu.new_state();
+    let want: Vec<Vec<f32>> = SEQ
+        .iter()
+        .map(|&t| cpu.forward(&mut st, t, None).unwrap())
+        .collect();
+    for split in [cfg.n_layer, 1] {
+        let mut m = HipQwen35::load_split(Hip::open().unwrap(), &set, 16, split).unwrap();
+        let mut worst = 0f32;
+        for (i, &t) in SEQ.iter().enumerate() {
+            let got = m.forward(t).unwrap();
+            let scale = want[i].iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+            for (&g, &w) in got.iter().zip(&want[i]) {
+                worst = worst.max((g - w).abs() / scale);
+            }
+        }
+        eprintln!("dense qwen35 split {split}, worst relative {worst:e}");
+        assert!(worst < 5e-2, "split {split}: worst relative {worst:e}");
+    }
+    let _ = std::fs::remove_file(&p);
+}

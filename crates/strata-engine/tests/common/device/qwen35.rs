@@ -68,6 +68,9 @@ pub struct Cfg35 {
     pub nextn: bool,
     /// Extra metadata keys written after the fixture's own (the server tests add the tokenizer keys).
     pub extra_meta: Vec<(String, Value)>,
+    /// Write the dense `qwen35` sibling (S17-R008): no router, experts or shared expert, a dense SwiGLU FFN of width
+    /// `ff` in every layer (`ne`, `k` and `shff` are not written).
+    pub dense: bool,
 }
 
 impl Cfg35 {
@@ -102,6 +105,7 @@ impl Cfg35 {
             seed,
             nextn: false,
             extra_meta: Vec::new(),
+            dense: false,
         }
     }
 }
@@ -112,12 +116,13 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
     let mut r = Rng::new(c.seed);
     let e = c.e as u64;
     let kv = |k: &str, v: Value| (k.to_owned(), v);
-    let p = |s: &str| format!("qwen35moe.{s}");
+    let arch = if c.dense { "qwen35" } else { "qwen35moe" };
+    let p = |s: &str| format!("{arch}.{s}");
     let key_dim = c.groups * c.state;
     let value_dim = c.nv * c.state;
     let conv_dim = 2 * key_dim + value_dim;
     let mut meta = vec![
-        kv("general.architecture", Value::Str("qwen35moe".into())),
+        kv("general.architecture", Value::Str(arch.into())),
         kv(
             &p("block_count"),
             Value::U32((c.n_layer + usize::from(c.nextn)) as u32),
@@ -127,13 +132,6 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
         kv(&p("attention.head_count_kv"), Value::U32(c.nkv as u32)),
         kv(&p("attention.key_length"), Value::U32(c.hd as u32)),
         kv(&p("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
-        kv(&p("expert_count"), Value::U32(c.ne as u32)),
-        kv(&p("expert_used_count"), Value::U32(c.k as u32)),
-        kv(&p("expert_feed_forward_length"), Value::U32(c.ff as u32)),
-        kv(
-            &p("expert_shared_feed_forward_length"),
-            Value::U32(c.shff as u32),
-        ),
         kv(&p("rope.freq_base"), Value::F32(10000.0)),
         kv(&p("rope.dimension_count"), Value::U32(c.n_rot as u32)),
         kv(&p("full_attention_interval"), Value::U32(c.interval as u32)),
@@ -143,6 +141,20 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
         kv(&p("ssm.time_step_rank"), Value::U32(c.nv as u32)),
         kv(&p("ssm.inner_size"), Value::U32(value_dim as u32)),
     ];
+    if c.dense {
+        meta.push(kv(&p("feed_forward_length"), Value::U32(c.ff as u32)));
+    } else {
+        meta.push(kv(&p("expert_count"), Value::U32(c.ne as u32)));
+        meta.push(kv(&p("expert_used_count"), Value::U32(c.k as u32)));
+        meta.push(kv(
+            &p("expert_feed_forward_length"),
+            Value::U32(c.ff as u32),
+        ));
+        meta.push(kv(
+            &p("expert_shared_feed_forward_length"),
+            Value::U32(c.shff as u32),
+        ));
+    }
     if c.nextn {
         meta.push(kv(&p("nextn_predict_layers"), Value::U32(1)));
     }
@@ -348,6 +360,17 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
             );
         }
         let (ne, ff, shff) = (c.ne as u64, c.ff as u64, c.shff as u64);
+        if c.dense {
+            let kd = c.kinds;
+            for (name, dims, kind) in [
+                ("ffn_gate.weight", [e, ff], kd.exp_gu),
+                ("ffn_up.weight", [e, ff], kd.exp_gu),
+                ("ffn_down.weight", [ff, e], kd.exp_down),
+            ] {
+                add(&mut ts, &mut r, t(name), &dims, kind, (0.0, 0.0), q);
+            }
+            continue;
+        }
         add(
             &mut ts,
             &mut r,

@@ -66,6 +66,9 @@ pub struct Cfg {
     pub seed: u64,
     /// Metadata written as it is, after the architecture keys (the server tests add tokenizer keys here; empty elsewhere).
     pub extra_meta: Vec<(String, Value)>,
+    /// Write the dense `qwen3` sibling of `Family::Qwen3Moe` (S17-R008): no router and no experts, a dense SwiGLU FFN of
+    /// width `nff` in every layer (`ne` and `k` are not written).
+    pub dense: bool,
 }
 
 impl Cfg {
@@ -94,6 +97,7 @@ impl Cfg {
             overrides: Vec::new(),
             seed,
             extra_meta: Vec::new(),
+            dense: false,
         }
     }
 }
@@ -305,7 +309,12 @@ impl Writer {
 #[must_use]
 pub fn write(c: &Cfg) -> Vec<u8> {
     let mut r = Rng::new(c.seed | 1);
+    assert!(
+        !c.dense || c.family == Family::Qwen3Moe,
+        "only qwen3 has a dense form"
+    );
     let prefix = match c.family {
+        Family::Qwen3Moe if c.dense => "qwen3",
         Family::Qwen3Moe => "qwen3moe",
         Family::Qwen2Moe => "qwen2moe",
         Family::Mixtral => "llama",
@@ -322,12 +331,17 @@ pub fn write(c: &Cfg) -> Vec<u8> {
         // the engine's default is `embedding_length / head_count`, which is not `hd` at the real qwen3moe shape
         (p("attention.value_length"), Value::U32(c.hd as u32)),
         (p("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
-        (p("expert_count"), Value::U32(c.ne as u32)),
-        (p("expert_used_count"), Value::U32(c.k as u32)),
         (p("rope.freq_base"), Value::F32(10000.0)),
         (p("rope.dimension_count"), Value::U32(c.hd as u32)),
     ];
+    if !c.dense {
+        kv.push((p("expert_count"), Value::U32(c.ne as u32)));
+        kv.push((p("expert_used_count"), Value::U32(c.k as u32)));
+    }
     match c.family {
+        Family::Qwen3Moe if c.dense => {
+            kv.push((p("feed_forward_length"), Value::U32(c.nff as u32)))
+        }
         Family::Qwen3Moe => kv.push((p("expert_feed_forward_length"), Value::U32(c.nff as u32))),
         Family::Qwen2Moe => {
             kv.push((p("expert_feed_forward_length"), Value::U32(c.nff as u32)));
@@ -385,6 +399,18 @@ pub fn write(c: &Cfg) -> Vec<u8> {
             w.f32_vec(&mut r, &t("attn_v.bias"), kvdim, 0.05);
         }
         w.norm(&mut r, &t("ffn_norm.weight"), e, c.norm);
+        if c.dense {
+            for (s, dims) in [
+                ("ffn_gate.weight", [e, nff]),
+                ("ffn_up.weight", [e, nff]),
+                ("ffn_down.weight", [nff, e]),
+            ] {
+                let name = t(s);
+                let ty = ov(&name, c.weight);
+                w.tensor(&mut r, &name, &dims, ty, 0.25);
+            }
+            continue;
+        }
         // the router: F32 or F16 values (F16 is dequantised on the host by the loader)
         let router_t = c.router;
         let router = if router_t == GgmlType::F16 {

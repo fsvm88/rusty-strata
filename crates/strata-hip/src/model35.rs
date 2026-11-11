@@ -41,8 +41,11 @@ pub struct Hp35 {
     pub n_expert_used: usize,
     /// Routed expert width.
     pub n_ff_exp: usize,
-    /// Shared expert width.
+    /// Shared expert width (0 for a dense model).
     pub n_ff_shexp: usize,
+    /// A dense model (`qwen35`, queue item Q1b): the FFN is one always-selected "expert" per layer (`n_expert` and
+    /// `n_expert_used` are 1, `n_ff_exp` the dense width) with a zero router, and there is no shared expert.
+    pub dense: bool,
     /// Vocabulary size.
     pub n_vocab: usize,
     /// RMS epsilon.
@@ -87,6 +90,8 @@ pub(crate) struct Moe35 {
     pub(crate) sh_up: Mat,
     pub(crate) sh_down: Mat,
     pub(crate) sh_gate_inp: Mat,
+    /// A dense layer: the one routed "expert" is the whole FFN and the shared expert (zero stubs here) is skipped.
+    pub(crate) dense: bool,
 }
 
 /// One attention layer's device tensors.
@@ -257,10 +262,19 @@ pub fn plan_split(set: &GgufSet, context: usize, budget: u64) -> Result<usize, H
         n_head_kv: hp.n_head_kv,
         head_dim: hp.head_dim,
         n_rot: hp.n_rot,
-        n_expert: hp.n_expert,
-        n_expert_used: hp.n_expert_used,
-        n_ff_exp: hp.n_ff_exp,
+        n_expert: if hp.n_expert == 0 { 1 } else { hp.n_expert },
+        n_expert_used: if hp.n_expert == 0 {
+            1
+        } else {
+            hp.n_expert_used
+        },
+        n_ff_exp: if hp.n_expert == 0 {
+            hp.n_ff
+        } else {
+            hp.n_ff_exp
+        },
         n_ff_shexp: hp.n_ff_shexp,
+        dense: hp.n_expert == 0,
         n_vocab: hp.n_vocab,
         eps: hp.eps,
         conv_kernel: hp.linear.conv_kernel,
@@ -336,10 +350,19 @@ impl<'a> HipQwen35<'a> {
             n_head_kv: hp.n_head_kv,
             head_dim: hp.head_dim,
             n_rot: hp.n_rot,
-            n_expert: hp.n_expert,
-            n_expert_used: hp.n_expert_used,
-            n_ff_exp: hp.n_ff_exp,
+            n_expert: if hp.n_expert == 0 { 1 } else { hp.n_expert },
+            n_expert_used: if hp.n_expert == 0 {
+                1
+            } else {
+                hp.n_expert_used
+            },
+            n_ff_exp: if hp.n_expert == 0 {
+                hp.n_ff
+            } else {
+                hp.n_ff_exp
+            },
             n_ff_shexp: hp.n_ff_shexp,
+            dense: hp.n_expert == 0,
             n_vocab: hp.n_vocab,
             eps: hp.eps,
             conv_kernel: hp.linear.conv_kernel,
@@ -501,52 +524,69 @@ impl<'a> HipQwen35<'a> {
                             out: Mat::load(&hip, set, &t("ssm_out.weight"), shape.vdim, e, 1)?,
                         })
                     };
-                    let moe = Moe35 {
-                        router: Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?,
-                        gate: Mat::load_routed(
-                            &hip,
-                            set,
-                            planned,
-                            &t("ffn_gate_exps.weight"),
-                            e,
-                            nff,
-                            ne,
-                            il,
-                            0,
-                        )?,
-                        up: Mat::load_routed(
-                            &hip,
-                            set,
-                            planned,
-                            &t("ffn_up_exps.weight"),
-                            e,
-                            nff,
-                            ne,
-                            il,
-                            1,
-                        )?,
-                        down: Mat::load_routed(
-                            &hip,
-                            set,
-                            planned,
-                            &t("ffn_down_exps.weight"),
-                            nff,
-                            e,
-                            ne,
-                            il,
-                            2,
-                        )?,
-                        sh_gate: Mat::load(&hip, set, &t("ffn_gate_shexp.weight"), e, nsh, 1)?,
-                        sh_up: Mat::load(&hip, set, &t("ffn_up_shexp.weight"), e, nsh, 1)?,
-                        sh_down: Mat::load(&hip, set, &t("ffn_down_shexp.weight"), nsh, e, 1)?,
-                        sh_gate_inp: Mat::load(
-                            &hip,
-                            set,
-                            &t("ffn_gate_inp_shexp.weight"),
-                            e,
-                            1,
-                            1,
-                        )?,
+                    let moe = if h.dense {
+                        // a dense layer: the FFN is the one expert (zero router, weight one), no shared expert; the
+                        // shared matrices are one-row zero stubs that no path touches
+                        Moe35 {
+                            router: Mat::zeros_f32(&hip, e, ne)?,
+                            gate: Mat::load(&hip, set, &t("ffn_gate.weight"), e, nff, 1)?,
+                            up: Mat::load(&hip, set, &t("ffn_up.weight"), e, nff, 1)?,
+                            down: Mat::load(&hip, set, &t("ffn_down.weight"), nff, e, 1)?,
+                            sh_gate: Mat::zeros_f32(&hip, e, 1)?,
+                            sh_up: Mat::zeros_f32(&hip, e, 1)?,
+                            sh_down: Mat::zeros_f32(&hip, 1, e)?,
+                            sh_gate_inp: Mat::zeros_f32(&hip, e, 1)?,
+                            dense: true,
+                        }
+                    } else {
+                        Moe35 {
+                            router: Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?,
+                            gate: Mat::load_routed(
+                                &hip,
+                                set,
+                                planned,
+                                &t("ffn_gate_exps.weight"),
+                                e,
+                                nff,
+                                ne,
+                                il,
+                                0,
+                            )?,
+                            up: Mat::load_routed(
+                                &hip,
+                                set,
+                                planned,
+                                &t("ffn_up_exps.weight"),
+                                e,
+                                nff,
+                                ne,
+                                il,
+                                1,
+                            )?,
+                            down: Mat::load_routed(
+                                &hip,
+                                set,
+                                planned,
+                                &t("ffn_down_exps.weight"),
+                                nff,
+                                e,
+                                ne,
+                                il,
+                                2,
+                            )?,
+                            sh_gate: Mat::load(&hip, set, &t("ffn_gate_shexp.weight"), e, nsh, 1)?,
+                            sh_up: Mat::load(&hip, set, &t("ffn_up_shexp.weight"), e, nsh, 1)?,
+                            sh_down: Mat::load(&hip, set, &t("ffn_down_shexp.weight"), nsh, e, 1)?,
+                            sh_gate_inp: Mat::load(
+                                &hip,
+                                set,
+                                &t("ffn_gate_inp_shexp.weight"),
+                                e,
+                                1,
+                                1,
+                            )?,
+                            dense: false,
+                        }
                     };
                     layers.push(Layer35 {
                         attn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("attn_norm.weight"), e)?)?,
@@ -1086,6 +1126,9 @@ fn moe_forward(
         hip.quantize_q8_0(&w.gate, &w.q8d, &w.q8s, n_ff)?;
         moe.down.matvec(hip, Some(expert), &w.gate, q8, &w.tmp)?;
         hip.axpy_weight(&w.ffn, &w.tmp, weight, s.e)?;
+    }
+    if moe.dense {
+        return Ok(());
     }
     hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
     moe.sh_gate.matvec(hip, None, &w.cur, q8, &w.gate)?;
@@ -1649,17 +1692,25 @@ impl HipQwen35<'_> {
                     hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.wts, slot, s.used, s.e, n)?;
                 }
             }
-            moe.sh_gate
-                .matvec_rows(hip, None, &c.cur, q8a, &c.gate, n)?;
-            moe.sh_up.matvec_rows(hip, None, &c.cur, q8a, &c.up, n)?;
-            silu_mul_rows(hip, &c.gate, &c.up, hp.n_ff_shexp, n)?;
-            hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_ff_shexp)?;
-            moe.sh_down
-                .matvec_rows(hip, None, &c.gate, Some((&c.q8b_d, &c.q8b_s)), &c.tmp, n)?;
-            moe.sh_gate_inp
-                .matvec_rows(hip, None, &c.cur, q8a, &c.scalar, n)?;
-            // the shared expert's gate `silu(z)/z` stays on the device (the glibc `expf` port)
-            hip.axpy_silu_gate(&c.ffn, &c.tmp, &c.scalar, s.e, n)?;
+            if !moe.dense {
+                moe.sh_gate
+                    .matvec_rows(hip, None, &c.cur, q8a, &c.gate, n)?;
+                moe.sh_up.matvec_rows(hip, None, &c.cur, q8a, &c.up, n)?;
+                silu_mul_rows(hip, &c.gate, &c.up, hp.n_ff_shexp, n)?;
+                hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_ff_shexp)?;
+                moe.sh_down.matvec_rows(
+                    hip,
+                    None,
+                    &c.gate,
+                    Some((&c.q8b_d, &c.q8b_s)),
+                    &c.tmp,
+                    n,
+                )?;
+                moe.sh_gate_inp
+                    .matvec_rows(hip, None, &c.cur, q8a, &c.scalar, n)?;
+                // the shared expert's gate `silu(z)/z` stays on the device (the glibc `expf` port)
+                hip.axpy_silu_gate(&c.ffn, &c.tmp, &c.scalar, s.e, n)?;
+            }
             hip.add_inplace(mixed, &c.ffn, n * s.e)?;
             std::mem::swap(&mut x, &mut mixed);
         }

@@ -248,3 +248,40 @@ fn the_expert_bucketed_chunks_are_the_token_by_token_rows() {
         }
     }
 }
+
+// covers S17-R008
+#[test]
+fn a_dense_qwen3_runs_as_a_one_expert_model_and_matches_the_cpu_engine() {
+    // queue item Q1b: the dense `qwen3` layer is a one-expert layer with a zero router on the device
+    let Some(hip) = hip_or_skip_device_named(
+        "a_dense_qwen3_runs_as_a_one_expert_model_and_matches_the_cpu_engine",
+    ) else {
+        return;
+    };
+    let cfg = Cfg {
+        weight: GgmlType::Q8_0,
+        dense: true,
+        ..Cfg::base(Family::Qwen3Moe, 47)
+    };
+    compare(hip, &cfg, &[5, 17, 3, 90], 6, 1e-4);
+}
+
+// covers S17-R008
+#[test]
+fn a_dense_qwen3_refuses_expert_offload() {
+    let Some(hip) = hip_or_skip_device_named("a_dense_qwen3_refuses_expert_offload") else {
+        return;
+    };
+    let cfg = Cfg {
+        dense: true,
+        ..Cfg::base(Family::Qwen3Moe, 49)
+    };
+    let path = model_file(&cfg);
+    let set = GgufSet::open(&path).expect("open fixture");
+    let err = HipMoe::load_offload(hip, &set, 64, 1 << 20, MoeFamily::Qwen3)
+        .err()
+        .expect("a dense model has no experts to offload");
+    assert!(err.to_string().contains("dense"), "{err}");
+    drop(set);
+    let _ = std::fs::remove_file(&path);
+}

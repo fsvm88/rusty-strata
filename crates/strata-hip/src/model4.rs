@@ -716,6 +716,7 @@ impl<'a> HipQwen4<'a> {
                             1,
                             1,
                         )?,
+                        dense: false,
                     };
                     layers[il] = Some(Layer4 {
                         hc_attn: hc(&t("hc_attn"))?,

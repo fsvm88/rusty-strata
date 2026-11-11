@@ -524,9 +524,16 @@ impl Loaded {
             .map_err(|e| HipLoadError::Failed(e.to_string()))?;
         let arch = Arch::from_gguf(&set).map_err(|e| HipLoadError::Architecture(e.to_string()))?;
         let family = MoeFamily::from_arch(arch);
+        // Hadamard-folded weights (Ternary Bonsai) read a transformed activation that only the CPU engine applies
+        if strata_engine::hadamard::is_folded(&set) {
+            return Err(HipLoadError::Unsupported(
+                "Hadamard-folded weights (prism.hadamard.*) run on the CPU engine only".into(),
+            ));
+        }
         if !matches!(
             arch,
             Arch::Qwen35Moe
+                | Arch::Qwen35
                 | Arch::Qwen4Exp
                 | Arch::Deepseek2
                 | Arch::Deepseek32
@@ -536,7 +543,7 @@ impl Loaded {
         ) && family.is_none()
         {
             return Err(HipLoadError::Architecture(format!(
-                "the HIP engine runs qwen3moe, qwen2moe, mixtral, qwen35moe, qwen4exp, deepseek2, deepseek32, gpt-oss, deepseek4 and deepseek41, not {}",
+                "the HIP engine runs qwen3moe, qwen3, qwen2moe, mixtral, qwen35moe, qwen35, qwen4exp, deepseek2, deepseek32, gpt-oss, deepseek4 and deepseek41, not {}",
                 arch.name()
             )));
         }
@@ -616,7 +623,7 @@ impl Loaded {
                     HipGptOss::load_split(hip, static_set, context, split).map_err(map)?,
                 )
             }
-            Arch::Qwen35Moe => {
+            Arch::Qwen35Moe | Arch::Qwen35 => {
                 let split = strata_hip::model35::plan_split(&set, context, budget).map_err(map)?;
                 LoadedModel::Qwen35(
                     HipQwen35::load_split(hip, static_set, context, split).map_err(map)?,
