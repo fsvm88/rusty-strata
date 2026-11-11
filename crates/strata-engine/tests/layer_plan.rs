@@ -78,7 +78,8 @@ fn qwen35moe_plan_matches_the_file() {
             k.ffn,
             Ffn {
                 shared_expert: true,
-                shared_gate: true
+                shared_gate: true,
+                dense: false,
             },
             "layer {il}"
         );
@@ -179,7 +180,8 @@ fn qwen3moe_plan_matches_the_file() {
                 k.ffn,
                 Ffn {
                     shared_expert: false,
-                    shared_gate: false
+                    shared_gate: false,
+                    dense: false,
                 },
                 "layer {il}"
             );
@@ -231,7 +233,8 @@ fn qwen2moe_plan_matches_the_file() {
                 k.ffn,
                 Ffn {
                     shared_expert: true,
-                    shared_gate: true
+                    shared_gate: true,
+                    dense: false,
                 },
                 "layer {il}"
             );
@@ -283,7 +286,8 @@ fn mixtral_plan_matches_the_file() {
                 k.ffn,
                 Ffn {
                     shared_expert: false,
-                    shared_gate: false
+                    shared_gate: false,
+                    dense: false,
                 },
                 "layer {il}"
             );

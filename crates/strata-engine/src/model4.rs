@@ -597,6 +597,7 @@ impl<'a> Qwen4Exp<'a> {
                 ffn: lp::Ffn {
                     shared_expert: true,
                     shared_gate: true,
+                    dense: false,
                 },
                 ple: l.ple.is_some(),
             })

@@ -10,10 +10,12 @@
 use strata_gguf::{GgufSet, Value};
 
 use crate::model::{ModelError, SeqState, f32_tensor, key_f, key_u, matrix};
-use crate::moe::RoutedMoe;
+use crate::moe::{
+    DenseFfn, MoeTrace, RoutedMoe, moe_forward_batch_routed_probed_with, moe_forward_routed_with,
+};
 use crate::moe_lm::{
-    Dims, HasDims, LayerDims, MoeModel, Style, check_experts_and_rope, check_gqa, check_nonzero,
-    load_layer, load_routed, read_head_dim, tied_output,
+    Dims, HasDims, LayerDims, MoeBlock, MoeModel, Style, check_experts_and_rope, check_gqa,
+    check_nonzero, load_layer, load_routed, read_head_dim, tied_output,
 };
 
 use crate::rope::read_rope_scaling;
@@ -22,6 +24,10 @@ pub use crate::moe_lm::LayerProbe;
 
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "qwen3moe";
+
+/// The dense sibling (Qwen3-4B/8B/14B/32B): the same attention with a dense SwiGLU FFN in every layer instead of the
+/// routed experts (queue item Q1, S17-R008). Loaded by this module too: [`Qwen3Ffn::Dense`].
+pub const DENSE_ARCH: &str = "qwen3";
 
 /// The arithmetic of this family in the shared body: QK-norm then NEOX rope on every layer, router weights renormalised,
 /// no shared expert.
@@ -45,12 +51,14 @@ pub struct Qwen3MoeHparams {
     pub n_head_kv: usize,
     /// Head dimension (keys, values, and the rotated part).
     pub head_dim: usize,
-    /// Experts per layer.
+    /// Experts per layer (0 for the dense `qwen3`).
     pub n_expert: usize,
-    /// Experts used per token.
+    /// Experts used per token (0 for the dense `qwen3`).
     pub n_expert_used: usize,
-    /// Expert FFN width.
+    /// Expert FFN width (0 for the dense `qwen3`).
     pub n_ff_exp: usize,
+    /// Dense FFN width (`feed_forward_length`; 0 for the MoE `qwen3moe`).
+    pub n_ff: usize,
     /// RoPE base.
     pub rope_base: f32,
     /// RMS epsilon.
@@ -66,17 +74,21 @@ impl Qwen3MoeHparams {
     /// # Errors
     /// [`ModelError::Hparam`] naming the first offending field.
     pub fn validate(&self) -> Result<(), ModelError> {
-        check_nonzero(&[
+        let mut fields = vec![
             ("block_count", self.n_layer),
             ("embedding_length", self.n_embd),
             ("attention.head_count", self.n_head),
             ("attention.head_count_kv", self.n_head_kv),
             ("attention.key_length", self.head_dim),
-            ("expert_count", self.n_expert),
-            ("expert_used_count", self.n_expert_used),
-            ("expert_feed_forward_length", self.n_ff_exp),
             ("vocabulary size", self.n_vocab),
-        ])?;
+        ];
+        // a dense model has no experts and a dense width; anything else must be a complete MoE description
+        if !(self.n_expert == 0 && self.n_ff > 0) {
+            fields.push(("expert_count", self.n_expert));
+            fields.push(("expert_used_count", self.n_expert_used));
+            fields.push(("expert_feed_forward_length", self.n_ff_exp));
+        }
+        check_nonzero(&fields)?;
         check_gqa(self.n_head, self.n_head_kv)?;
         check_experts_and_rope(
             self.n_expert,
@@ -156,9 +168,65 @@ impl HasDims for Qwen3MoeHparams {
     }
 }
 
-/// A loaded `qwen3moe` model borrowing the GGUF mapping: the shared [`MoeModel`] at qwen3moe's hyperparameters and routed MoE
-/// (QK-norm, no shared expert).
-pub type Qwen3Moe<'a> = MoeModel<'a, Qwen3MoeHparams, RoutedMoe<'a>>;
+/// The FFN of one `qwen3`-family layer: the routed MoE of `qwen3moe`, or the dense SwiGLU of `qwen3`.
+#[derive(Clone, Copy)]
+pub enum Qwen3Ffn<'a> {
+    /// Softmax-routed experts, no shared expert.
+    Routed(RoutedMoe<'a>),
+    /// A dense SwiGLU block.
+    Dense(DenseFfn<'a>),
+}
+
+impl MoeBlock for Qwen3Ffn<'_> {
+    fn routed_part(&self) -> Option<RoutedMoe<'_>> {
+        match self {
+            Self::Routed(r) => Some(*r),
+            Self::Dense(_) => None,
+        }
+    }
+
+    fn is_dense(&self) -> bool {
+        matches!(self, Self::Dense(_))
+    }
+
+    fn token(
+        &self,
+        x: &[f32],
+        n_used: usize,
+        norm: bool,
+        out: &mut [f32],
+        tr: MoeTrace,
+    ) -> (Vec<usize>, Vec<f32>) {
+        match self {
+            Self::Routed(r) => moe_forward_routed_with(r, x, n_used, norm, out, tr),
+            Self::Dense(d) => {
+                d.token(x, out, tr);
+                (Vec::new(), Vec::new())
+            }
+        }
+    }
+
+    fn batch(
+        &self,
+        xs: &[f32],
+        t: usize,
+        n_used: usize,
+        norm: bool,
+        out: &mut [f32],
+        on_pass: &mut dyn FnMut(usize, usize),
+    ) {
+        match self {
+            Self::Routed(r) => {
+                moe_forward_batch_routed_probed_with(r, xs, t, n_used, norm, out, on_pass);
+            }
+            Self::Dense(d) => d.batch(xs, t, out),
+        }
+    }
+}
+
+/// A loaded `qwen3moe` (or dense `qwen3`) model borrowing the GGUF mapping: the shared [`MoeModel`] at this family's
+/// hyperparameters (QK-norm, NEOX rope, no shared expert; a routed MoE or a dense SwiGLU per [`Qwen3Ffn`]).
+pub type Qwen3Moe<'a> = MoeModel<'a, Qwen3MoeHparams, Qwen3Ffn<'a>>;
 
 impl<'a> Qwen3Moe<'a> {
     /// Binds the model's hyperparameters and tensors from `set` (S17b-R001, R002, R003).
@@ -168,22 +236,36 @@ impl<'a> Qwen3Moe<'a> {
     /// hyperparameters that cannot describe a runnable model.
     pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
         let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != ARCH {
+        if arch != ARCH && arch != DENSE_ARCH {
             return Err(ModelError::Arch(arch.to_owned()));
         }
-        let p = |s: &str| format!("{ARCH}.{s}");
+        let dense = arch == DENSE_ARCH;
+        let p = |s: &str| format!("{arch}.{s}");
         reject_unsupported_keys(set, &p)?;
         let n_embd = key_u(set, &p("embedding_length"))?;
         let n_head = key_u(set, &p("attention.head_count"))?;
         // the fork's defaults: n_embd / n_head for the head widths, n_head for the kv heads
         let head_dim = read_head_dim(set, &p, "qwen3moe", n_embd, n_head)?;
-        let n_expert_used = key_u(set, &p("expert_used_count"))?;
-        let n_ff_exp = match opt_u(set, &p("expert_feed_forward_length"))? {
-            Some(n) => n,
-            // the fork's fallback when the expert width is not given
-            None => key_u(set, &p("feed_forward_length"))?
-                .checked_div(n_expert_used)
-                .unwrap_or(0),
+        let n_expert_used = if dense {
+            0
+        } else {
+            key_u(set, &p("expert_used_count"))?
+        };
+        let n_ff_exp = if dense {
+            0
+        } else {
+            match opt_u(set, &p("expert_feed_forward_length"))? {
+                Some(n) => n,
+                // the fork's fallback when the expert width is not given
+                None => key_u(set, &p("feed_forward_length"))?
+                    .checked_div(n_expert_used)
+                    .unwrap_or(0),
+            }
+        };
+        let n_ff = if dense {
+            key_u(set, &p("feed_forward_length"))?
+        } else {
+            0
         };
         let tok = set
             .tensor_info("token_embd.weight")
@@ -194,9 +276,14 @@ impl<'a> Qwen3Moe<'a> {
             n_head,
             n_head_kv: opt_u(set, &p("attention.head_count_kv"))?.unwrap_or(n_head),
             head_dim,
-            n_expert: key_u(set, &p("expert_count"))?,
+            n_expert: if dense {
+                0
+            } else {
+                key_u(set, &p("expert_count"))?
+            },
             n_expert_used,
             n_ff_exp,
+            n_ff,
             rope_base: if set.get(&p("rope.freq_base")).is_some() {
                 key_f(set, &p("rope.freq_base"))?
             } else {
@@ -222,7 +309,15 @@ impl<'a> Qwen3Moe<'a> {
         let mut layers = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
             layers.push(load_layer(set, il, dims, false, true, |t| {
-                load_routed(set, t, e, nff, ne)
+                if dense {
+                    Ok(Qwen3Ffn::Dense(DenseFfn {
+                        gate: matrix(set, &t("ffn_gate.weight"), e, hp.n_ff)?,
+                        up: matrix(set, &t("ffn_up.weight"), e, hp.n_ff)?,
+                        down: matrix(set, &t("ffn_down.weight"), hp.n_ff, e)?,
+                    }))
+                } else {
+                    load_routed(set, t, e, nff, ne).map(Qwen3Ffn::Routed)
+                }
             })?);
         }
         let output_norm = f32_tensor(set, "output_norm.weight", e)?;

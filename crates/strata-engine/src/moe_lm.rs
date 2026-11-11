@@ -97,8 +97,8 @@ pub trait HasDims {
 /// The MoE block of one layer: the routed experts, with or without a shared expert. The three models implement it for
 /// their own weight type ([`RoutedMoe`] for `mixtral` and `qwen3moe`, [`MoeWeights`] for `qwen2moe`).
 pub trait MoeBlock {
-    /// The routed half (router and experts), as the device paths and the diagnostics read it.
-    fn routed_part(&self) -> RoutedMoe<'_>;
+    /// The routed half (router and experts), as the device paths and the diagnostics read it; `None` for a dense FFN.
+    fn routed_part(&self) -> Option<RoutedMoe<'_>>;
     /// One token: writes the FFN output to `out` and returns the selected experts and their weights.
     fn token(
         &self,
@@ -122,11 +122,15 @@ pub trait MoeBlock {
     fn shared_gate_input(&self) -> Option<&[f32]> {
         None
     }
+    /// The block is a dense SwiGLU, not routed experts.
+    fn is_dense(&self) -> bool {
+        false
+    }
 }
 
 impl MoeBlock for RoutedMoe<'_> {
-    fn routed_part(&self) -> RoutedMoe<'_> {
-        *self
+    fn routed_part(&self) -> Option<RoutedMoe<'_>> {
+        Some(*self)
     }
 
     fn token(
@@ -154,8 +158,8 @@ impl MoeBlock for RoutedMoe<'_> {
 }
 
 impl MoeBlock for MoeWeights<'_> {
-    fn routed_part(&self) -> RoutedMoe<'_> {
-        self.routed()
+    fn routed_part(&self) -> Option<RoutedMoe<'_>> {
+        Some(self.routed())
     }
 
     fn token(
@@ -223,7 +227,7 @@ pub struct MoeModel<'a, H, F> {
     rope_scaling: RopeScaling,
 }
 
-fn build_plan<F>(style: Style, layers: &[Layer<'_, F>]) -> LayerPlan {
+fn build_plan<F: MoeBlock>(style: Style, layers: &[Layer<'_, F>]) -> LayerPlan {
     LayerPlan {
         layers: layers
             .iter()
@@ -236,8 +240,9 @@ fn build_plan<F>(style: Style, layers: &[Layer<'_, F>]) -> LayerPlan {
                 },
                 residual: Residual::Plain,
                 ffn: PlanFfn {
-                    shared_expert: style.shared_expert,
-                    shared_gate: style.shared_expert,
+                    shared_expert: style.shared_expert && !l.moe.is_dense(),
+                    shared_gate: style.shared_expert && !l.moe.is_dense(),
+                    dense: l.moe.is_dense(),
                 },
                 ple: false,
             })
@@ -444,7 +449,7 @@ pub(crate) fn tied_output<'a>(
     }
 }
 
-impl<'a, H, F> MoeModel<'a, H, F> {
+impl<'a, H, F: MoeBlock> MoeModel<'a, H, F> {
     /// Assembles the model from its hyperparameters and loaded tensors, and builds its plan.
     #[allow(clippy::too_many_arguments)] // the model's fields: hyperparameters, style, three tensors, layers, rope
     pub(crate) fn new(
@@ -570,7 +575,7 @@ impl<'a, H: HasDims, F: MoeBlock> MoeModel<'a, H, F> {
     /// experts a partially resident device layer does not hold).
     #[must_use]
     pub fn routed_moe(&self, il: usize) -> Option<RoutedMoe<'_>> {
-        self.layers.get(il).map(|l| l.moe.routed_part())
+        self.layers.get(il).and_then(|l| l.moe.routed_part())
     }
 
     /// Runs `tokens` as one chunk and returns the logits after the last one (S17b-R005, S17c-R005, S17d-R005:

@@ -50,12 +50,23 @@ fn mxfp4_bytes(r: &mut Rng, n_elems: usize) -> Vec<u8> {
 }
 
 pub fn tiny_model_bytes(seed: u64, quantised: bool) -> Vec<u8> {
-    tiny_model_impl(seed, quantised, None, &[])
+    tiny_model_impl(seed, quantised, None, &[], false)
+}
+
+/// A tiny random dense `qwen35` model: the [`tiny_model_bytes`] layers (three gated delta-net layers, then attention) with
+/// a dense SwiGLU FFN of width 96 in every layer instead of experts (queue item Q1); `quantised` makes the big matrices Q8_0.
+pub fn tiny_qwen35_dense_bytes(seed: u64, quantised: bool) -> Vec<u8> {
+    tiny_model_impl(seed, quantised, None, &[], true)
+}
+
+/// As [`tiny_qwen35_dense_bytes`] with `extra` metadata keys (`tokenizer.*` as they are, others get the `qwen35.` prefix).
+pub fn tiny_qwen35_dense_with(seed: u64, quantised: bool, extra: &[(&str, Value)]) -> Vec<u8> {
+    tiny_model_impl(seed, quantised, None, extra, true)
 }
 
 /// As [`tiny_model_bytes`] with a NaN planted in the first value of the (f32) tensor `poison`.
 pub fn tiny_model_poisoned(seed: u64, poison: &str) -> Vec<u8> {
-    tiny_model_impl(seed, false, Some(poison), &[])
+    tiny_model_impl(seed, false, Some(poison), &[], false)
 }
 
 fn tiny_model_impl(
@@ -63,42 +74,51 @@ fn tiny_model_impl(
     quantised: bool,
     poison: Option<&str>,
     extra: &[(&str, Value)],
+    dense: bool,
 ) -> Vec<u8> {
     let mut r = Rng(seed | 1);
     let kv = |k: &str, v: Value| (k.to_owned(), v);
+    let arch = if dense { "qwen35" } else { "qwen35moe" };
     let mut meta = vec![
-        kv("general.architecture", Value::Str("qwen35moe".into())),
-        kv("qwen35moe.block_count", Value::U32(4)),
-        kv("qwen35moe.embedding_length", Value::U32(E as u32)),
-        kv("qwen35moe.attention.head_count", Value::U32(4)),
-        kv("qwen35moe.attention.head_count_kv", Value::U32(2)),
-        kv("qwen35moe.attention.key_length", Value::U32(16)),
+        kv("general.architecture", Value::Str(arch.into())),
+        kv(&format!("{arch}.block_count"), Value::U32(4)),
+        kv(&format!("{arch}.embedding_length"), Value::U32(E as u32)),
+        kv(&format!("{arch}.attention.head_count"), Value::U32(4)),
+        kv(&format!("{arch}.attention.head_count_kv"), Value::U32(2)),
+        kv(&format!("{arch}.attention.key_length"), Value::U32(16)),
         kv(
-            "qwen35moe.attention.layer_norm_rms_epsilon",
+            &format!("{arch}.attention.layer_norm_rms_epsilon"),
             Value::F32(1e-6),
         ),
-        kv("qwen35moe.expert_count", Value::U32(8)),
-        kv("qwen35moe.expert_used_count", Value::U32(2)),
-        kv("qwen35moe.expert_feed_forward_length", Value::U32(32)),
-        kv(
-            "qwen35moe.expert_shared_feed_forward_length",
-            Value::U32(32),
-        ),
-        kv("qwen35moe.rope.freq_base", Value::F32(10000.0)),
-        kv("qwen35moe.rope.dimension_count", Value::U32(8)),
-        kv("qwen35moe.full_attention_interval", Value::U32(4)),
-        kv("qwen35moe.ssm.conv_kernel", Value::U32(4)),
-        kv("qwen35moe.ssm.state_size", Value::U32(16)),
-        kv("qwen35moe.ssm.group_count", Value::U32(2)),
-        kv("qwen35moe.ssm.time_step_rank", Value::U32(4)),
-        kv("qwen35moe.ssm.inner_size", Value::U32(64)),
+        kv(&format!("{arch}.rope.freq_base"), Value::F32(10000.0)),
+        kv(&format!("{arch}.rope.dimension_count"), Value::U32(8)),
+        kv(&format!("{arch}.full_attention_interval"), Value::U32(4)),
+        kv(&format!("{arch}.ssm.conv_kernel"), Value::U32(4)),
+        kv(&format!("{arch}.ssm.state_size"), Value::U32(16)),
+        kv(&format!("{arch}.ssm.group_count"), Value::U32(2)),
+        kv(&format!("{arch}.ssm.time_step_rank"), Value::U32(4)),
+        kv(&format!("{arch}.ssm.inner_size"), Value::U32(64)),
     ];
+    if dense {
+        meta.push(kv(&format!("{arch}.feed_forward_length"), Value::U32(96)));
+    } else {
+        meta.push(kv(&format!("{arch}.expert_count"), Value::U32(8)));
+        meta.push(kv(&format!("{arch}.expert_used_count"), Value::U32(2)));
+        meta.push(kv(
+            &format!("{arch}.expert_feed_forward_length"),
+            Value::U32(32),
+        ));
+        meta.push(kv(
+            &format!("{arch}.expert_shared_feed_forward_length"),
+            Value::U32(32),
+        ));
+    }
     for (k, v) in extra {
         // `tokenizer.*` keys are not architecture-prefixed (as in tiny_qwen4_impl); others are qwen35moe keys
         let key = if k.starts_with("tokenizer.") {
             (*k).to_owned()
         } else {
-            format!("qwen35moe.{k}")
+            format!("{arch}.{k}")
         };
         meta.retain(|(have, _)| have != &key);
         meta.push((key, v.clone()));
@@ -169,56 +189,62 @@ fn tiny_model_impl(
             add(t("attn_q_norm.weight"), &[16], false, &mut r, 0.1, 1.0);
             add(t("attn_k_norm.weight"), &[16], false, &mut r, 0.1, 1.0);
         }
-        add(t("ffn_gate_inp.weight"), &[e, 8], false, &mut r, 0.6, 0.0);
-        add(
-            t("ffn_gate_exps.weight"),
-            &[e, 32, 8],
-            true,
-            &mut r,
-            0.25,
-            0.0,
-        );
-        add(
-            t("ffn_up_exps.weight"),
-            &[e, 32, 8],
-            true,
-            &mut r,
-            0.25,
-            0.0,
-        );
-        add(
-            t("ffn_down_exps.weight"),
-            &[32, e, 8],
-            true,
-            &mut r,
-            0.25,
-            0.0,
-        );
-        add(
-            t("ffn_gate_shexp.weight"),
-            &[e, 32],
-            true,
-            &mut r,
-            0.25,
-            0.0,
-        );
-        add(t("ffn_up_shexp.weight"), &[e, 32], true, &mut r, 0.25, 0.0);
-        add(
-            t("ffn_down_shexp.weight"),
-            &[32, e],
-            true,
-            &mut r,
-            0.25,
-            0.0,
-        );
-        add(
-            t("ffn_gate_inp_shexp.weight"),
-            &[e],
-            false,
-            &mut r,
-            0.5,
-            0.0,
-        );
+        if dense {
+            add(t("ffn_gate.weight"), &[e, 96], true, &mut r, 0.25, 0.0);
+            add(t("ffn_up.weight"), &[e, 96], true, &mut r, 0.25, 0.0);
+            add(t("ffn_down.weight"), &[96, e], true, &mut r, 0.25, 0.0);
+        } else {
+            add(t("ffn_gate_inp.weight"), &[e, 8], false, &mut r, 0.6, 0.0);
+            add(
+                t("ffn_gate_exps.weight"),
+                &[e, 32, 8],
+                true,
+                &mut r,
+                0.25,
+                0.0,
+            );
+            add(
+                t("ffn_up_exps.weight"),
+                &[e, 32, 8],
+                true,
+                &mut r,
+                0.25,
+                0.0,
+            );
+            add(
+                t("ffn_down_exps.weight"),
+                &[32, e, 8],
+                true,
+                &mut r,
+                0.25,
+                0.0,
+            );
+            add(
+                t("ffn_gate_shexp.weight"),
+                &[e, 32],
+                true,
+                &mut r,
+                0.25,
+                0.0,
+            );
+            add(t("ffn_up_shexp.weight"), &[e, 32], true, &mut r, 0.25, 0.0);
+            add(
+                t("ffn_down_shexp.weight"),
+                &[32, e],
+                true,
+                &mut r,
+                0.25,
+                0.0,
+            );
+            add(
+                t("ffn_gate_inp_shexp.weight"),
+                &[e],
+                false,
+                &mut r,
+                0.5,
+                0.0,
+            );
+        }
     }
     write_gguf(&meta, &ts, 32)
 }
@@ -227,7 +253,7 @@ fn tiny_model_impl(
 /// As [`tiny_model_bytes`] (unquantised), with `extra` metadata keys added or replacing the defaults (`tokenizer.*`
 /// keys as they are; other keys get the `qwen35moe.` prefix).
 pub fn tiny_model_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
-    tiny_model_impl(seed, false, None, extra)
+    tiny_model_impl(seed, false, None, extra, false)
 }
 
 pub fn tiny_model_file(tag: &str, seed: u64, quantised: bool) -> PathBuf {
@@ -812,6 +838,9 @@ struct MoeShape {
     biases: bool,
     /// The per-head RMS norm of the query and key (`attn_{q,k}_norm.weight`).
     qk_norm: bool,
+    /// A dense SwiGLU FFN (`ffn_{gate,up,down}.weight` of width `feed_forward`) instead of routed experts: no
+    /// `expert_count`/`expert_used_count` keys and no router or expert tensors (`qwen3`).
+    dense: bool,
 }
 
 const QWEN3MOE: MoeShape = MoeShape {
@@ -821,6 +850,16 @@ const QWEN3MOE: MoeShape = MoeShape {
     shared: None,
     biases: false,
     qk_norm: true,
+    dense: false,
+};
+const QWEN3: MoeShape = MoeShape {
+    arch: "qwen3",
+    feed_forward: Some(96),
+    expert_ff: None,
+    shared: None,
+    biases: false,
+    qk_norm: true,
+    dense: true,
 };
 const QWEN2MOE: MoeShape = MoeShape {
     arch: "qwen2moe",
@@ -829,6 +868,7 @@ const QWEN2MOE: MoeShape = MoeShape {
     shared: Some(64),
     biases: true,
     qk_norm: false,
+    dense: false,
 };
 const MIXTRAL: MoeShape = MoeShape {
     arch: "llama",
@@ -837,6 +877,7 @@ const MIXTRAL: MoeShape = MoeShape {
     shared: None,
     biases: true,
     qk_norm: false,
+    dense: false,
 };
 
 /// The synthetic MoE model of `shape` with `seed` and options `o`: 3 layers, width 64, 4 query and 2 kv heads of 16, 8
@@ -855,11 +896,13 @@ fn moe_fixture(shape: &MoeShape, seed: u64, o: &MoeOpts) -> Vec<u8> {
         kv(&p("attention.head_count_kv"), Value::U32(2)),
         kv(&p("attention.key_length"), Value::U32(16)),
         kv(&p("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
-        kv(&p("expert_count"), Value::U32(8)),
-        kv(&p("expert_used_count"), Value::U32(2)),
         kv(&p("rope.freq_base"), Value::F32(10000.0)),
         kv(&p("rope.dimension_count"), Value::U32(16)),
     ];
+    if !shape.dense {
+        meta.push(kv(&p("expert_count"), Value::U32(8)));
+        meta.push(kv(&p("expert_used_count"), Value::U32(2)));
+    }
     if let Some(w) = shape.feed_forward {
         meta.push(kv(&p("feed_forward_length"), Value::U32(w)));
     }
@@ -914,10 +957,21 @@ fn moe_fixture(shape: &MoeShape, seed: u64, o: &MoeOpts) -> Vec<u8> {
             push(&t("attn_k_norm.weight"), &[hd], false, 0.1, 1.0);
         }
         push(&t("ffn_norm.weight"), &[e], false, 0.1, 1.0);
-        push(&t("ffn_gate_inp.weight"), &[e, 8], false, 0.6, 0.0);
-        push(&t("ffn_gate_exps.weight"), &[e, 32, 8], true, 0.25, 0.0);
-        push(&t("ffn_up_exps.weight"), &[e, 32, 8], true, 0.25, 0.0);
-        push(&t("ffn_down_exps.weight"), &[32, e, 8], true, 0.25, 0.0);
+        if shape.dense {
+            let ff = u64::from(
+                shape
+                    .feed_forward
+                    .expect("a dense shape has feed_forward_length"),
+            );
+            push(&t("ffn_gate.weight"), &[e, ff], true, 0.25, 0.0);
+            push(&t("ffn_up.weight"), &[e, ff], true, 0.25, 0.0);
+            push(&t("ffn_down.weight"), &[ff, e], true, 0.25, 0.0);
+        } else {
+            push(&t("ffn_gate_inp.weight"), &[e, 8], false, 0.6, 0.0);
+            push(&t("ffn_gate_exps.weight"), &[e, 32, 8], true, 0.25, 0.0);
+            push(&t("ffn_up_exps.weight"), &[e, 32, 8], true, 0.25, 0.0);
+            push(&t("ffn_down_exps.weight"), &[32, e, 8], true, 0.25, 0.0);
+        }
         if let Some(nsh) = shape.shared {
             push(&t("ffn_gate_inp_shexp.weight"), &[e], false, 0.5, 0.0);
             push(&t("ffn_gate_shexp.weight"), &[e, nsh], true, 0.25, 0.0);
@@ -975,6 +1029,12 @@ pub fn tiny_qwen3moe_bytes(seed: u64) -> Vec<u8> {
 /// width 32, vocabulary [`N_VOCAB`], plain GQA with QK-norm and no output gate, no shared expert (spec S17b).
 pub fn tiny_qwen3moe_opts(seed: u64, o: &Qwen3Opts) -> Vec<u8> {
     moe_fixture(&QWEN3MOE, seed, o)
+}
+
+/// A tiny random dense `qwen3` model: the [`tiny_qwen3moe_opts`] attention (3 layers, width 64, 4 query and 2 kv heads of
+/// 16, QK-norm) with a dense SwiGLU FFN of width 96 in every layer, vocabulary [`N_VOCAB`], output untied (queue item Q1).
+pub fn tiny_qwen3_dense_opts(seed: u64, o: &Qwen3Opts) -> Vec<u8> {
+    moe_fixture(&QWEN3, seed, o)
 }
 
 /// Writes the valid model of [`tiny_qwen3moe_bytes`] to a temp file (callers delete it).

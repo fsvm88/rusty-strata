@@ -49,6 +49,7 @@ fn hyperparameters_load_with_the_documented_defaults() {
                 n_expert: 8,
                 n_expert_used: 2,
                 n_ff_exp: 32,
+                n_ff: 0,
                 rope_base: 10_000.0,
                 eps: 1e-6,
                 n_vocab: N_VOCAB,

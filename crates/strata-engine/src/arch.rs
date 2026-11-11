@@ -11,10 +11,15 @@ use strata_gguf::GgufSet;
 pub enum Arch {
     /// `qwen35moe`: gated delta net + attention + shared-expert MoE.
     Qwen35Moe,
+    /// `qwen35`: the dense sibling of `qwen35moe` (Qwen3.5-9B and the like): the same gated delta net and attention layers with
+    /// a dense SwiGLU FFN. CPU engine only.
+    Qwen35,
     /// `qwen4exp`: `qwen35moe` plus hyper-connections, per-layer embeddings, 512 experts.
     Qwen4Exp,
     /// `qwen3moe`: plain GQA with QK-norm, softmax-routed MoE, no shared expert (spec S17b).
     Qwen3Moe,
+    /// `qwen3`: the dense sibling of `qwen3moe` (Qwen3-4B..32B): the same attention with a dense SwiGLU FFN. CPU engine only.
+    Qwen3,
     /// `qwen2moe`: plain GQA with QKV biases, unnormalised top-k routing and a sigmoid-gated shared expert (spec S17c).
     Qwen2Moe,
     /// `llama` with `llama.expert_count > 0` (Mixtral): plain GQA, NORM RoPE, renormalised softmax top-k, no shared
@@ -38,7 +43,7 @@ pub enum Arch {
 }
 
 /// The families [`Arch::from_name`] resolves, as listed in the errors.
-const SUPPORTED: &str = "qwen35moe, qwen4exp, qwen3moe, qwen2moe, gpt-oss, deepseek2, deepseek32, deepseek4, deepseek41, llama (mixture of experts)";
+const SUPPORTED: &str = "qwen35moe, qwen35, qwen4exp, qwen3moe, qwen3, qwen2moe, gpt-oss, deepseek2, deepseek32, deepseek4, deepseek41, llama (mixture of experts)";
 
 /// Why an architecture cannot be used.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -58,7 +63,7 @@ pub enum ArchError {
     /// (spec S17d-R001).
     #[error(
         "dense llama not supported yet: architecture \"llama\" with no llama.expert_count > 0 is a dense model, \
-         which this engine does not run; this engine runs: qwen35moe, qwen4exp, qwen3moe, qwen2moe, \
+         which this engine does not run; this engine runs: qwen35moe, qwen35, qwen4exp, qwen3moe, qwen3, qwen2moe, \
          gpt-oss, deepseek2, deepseek32, deepseek4, deepseek41, llama (mixture of experts)"
     )]
     DenseLlama,
@@ -69,8 +74,10 @@ impl Arch {
     /// needs the file (see [`Self::from_gguf`]).
     pub const ALL: &'static [Arch] = &[
         Arch::Qwen35Moe,
+        Arch::Qwen35,
         Arch::Qwen4Exp,
         Arch::Qwen3Moe,
+        Arch::Qwen3,
         Arch::Qwen2Moe,
         Arch::GptOss,
         Arch::Deepseek2,
@@ -84,8 +91,10 @@ impl Arch {
     pub fn name(self) -> &'static str {
         match self {
             Self::Qwen35Moe => "qwen35moe",
+            Self::Qwen35 => "qwen35",
             Self::Qwen4Exp => "qwen4exp",
             Self::Qwen3Moe => "qwen3moe",
+            Self::Qwen3 => "qwen3",
             Self::Qwen2Moe => "qwen2moe",
             Self::Mixtral => "llama",
             Self::GptOss => "gpt-oss",

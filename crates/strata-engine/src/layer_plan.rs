@@ -53,13 +53,16 @@ pub enum Residual {
     HyperConnection,
 }
 
-/// The FFN block of a layer: a routed MoE with an optional shared expert.
+/// The FFN block of a layer: a routed MoE with an optional shared expert, or a dense SwiGLU block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ffn {
     /// A shared expert runs next to the routed experts.
     pub shared_expert: bool,
     /// The shared expert's output is scaled by a sigmoid of a learned vector (only meaningful with `shared_expert`).
     pub shared_gate: bool,
+    /// A dense SwiGLU block (`ffn_gate`/`ffn_up`/`ffn_down`) instead of routed experts (`qwen3`, `qwen35`; the other two
+    /// fields are then false).
+    pub dense: bool,
 }
 
 /// The layers of one model, in order.

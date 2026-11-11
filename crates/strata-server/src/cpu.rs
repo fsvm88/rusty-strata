@@ -337,9 +337,9 @@ impl Loaded {
         let static_set: &'static GgufSet = unsafe { &*std::ptr::from_ref::<GgufSet>(&*set) };
         // exhaustive on the registry: a new family is a compile error here until it is wired in
         let mut model = match Arch::from_gguf(static_set)? {
-            Arch::Qwen35Moe => AnyModel::Seq(Box::new(Qwen35Moe::load(static_set)?)),
+            Arch::Qwen35Moe | Arch::Qwen35 => AnyModel::Seq(Box::new(Qwen35Moe::load(static_set)?)),
             Arch::Qwen4Exp => AnyModel::Qwen4(Box::new(Qwen4Exp::load(static_set)?)),
-            Arch::Qwen3Moe => AnyModel::Seq(Box::new(Qwen3Moe::load(static_set)?)),
+            Arch::Qwen3Moe | Arch::Qwen3 => AnyModel::Seq(Box::new(Qwen3Moe::load(static_set)?)),
             Arch::Qwen2Moe => AnyModel::Seq(Box::new(Qwen2Moe::load(static_set)?)),
             Arch::Mixtral => AnyModel::Seq(Box::new(Mixtral::load(static_set)?)),
             Arch::GptOss => AnyModel::Seq(Box::new(GptOss::load(static_set)?)),

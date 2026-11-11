@@ -26,7 +26,7 @@ fn an_unsupported_architecture_is_refused_with_the_supported_list() {
     };
     let msg = e.to_string();
     assert!(
-        msg.contains("\"llama\"") && msg.contains("qwen35moe, qwen4exp"),
+        msg.contains("\"llama\"") && msg.contains("qwen35moe, qwen35, qwen4exp"),
         "{msg}"
     );
     let Err(e2) = CpuEngine::load(&p, "m", 1024) else {

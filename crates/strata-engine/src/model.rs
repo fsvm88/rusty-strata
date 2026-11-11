@@ -13,7 +13,7 @@ use crate::blocks::{
 use crate::deltanet::{LinearShape, LinearState};
 use crate::layer_plan as lp;
 use crate::linear::Matrix;
-use crate::moe::{ExpertSet, MoeWeights, moe_forward, moe_forward_batch};
+use crate::moe::{DenseFfn, ExpertSet, MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::rms_norm_weighted;
 use crate::rope::{RopeScaling, Sections, read_rope_scaling};
 
@@ -41,7 +41,7 @@ pub enum ModelError {
     Unsupported(String),
     /// Unsupported architecture.
     #[error(
-        "unsupported architecture {0:?} (supported: qwen35moe, qwen4exp, qwen3moe, qwen2moe, gpt-oss, deepseek2, deepseek32, deepseek4, deepseek41, llama with experts)"
+        "unsupported architecture {0:?} (supported: qwen35moe, qwen35, qwen4exp, qwen3moe, qwen3, qwen2moe, gpt-oss, deepseek2, deepseek32, deepseek4, deepseek41, llama with experts)"
     )]
     Arch(String),
     /// Lower-level GGUF error.
@@ -121,14 +121,16 @@ pub struct Hparams {
     pub n_head_kv: usize,
     /// Head dimension.
     pub head_dim: usize,
-    /// Experts per layer.
+    /// Experts per layer (0 for the dense `qwen35`).
     pub n_expert: usize,
-    /// Experts used per token.
+    /// Experts used per token (0 for the dense `qwen35`).
     pub n_expert_used: usize,
-    /// Expert FFN width.
+    /// Expert FFN width (0 for the dense `qwen35`).
     pub n_ff_exp: usize,
-    /// Shared expert FFN width.
+    /// Shared expert FFN width (0 for the dense `qwen35`).
     pub n_ff_shexp: usize,
+    /// Dense FFN width (`feed_forward_length`; 0 for `qwen35moe`).
+    pub n_ff: usize,
     /// RoPE base.
     pub rope_base: f32,
     /// Rotated dimensions per head.
@@ -165,11 +167,17 @@ enum Mixer<'a> {
     },
 }
 
+/// The FFN of one layer: the routed MoE with a shared expert (`qwen35moe`) or a dense SwiGLU block (`qwen35`).
+enum LayerFfn<'a> {
+    Moe(Box<MoeWeights<'a>>),
+    Dense(DenseFfn<'a>),
+}
+
 struct Layer<'a> {
     attn_norm: Vec<f32>,
     post_norm: Vec<f32>,
     mixer: Mixer<'a>,
-    moe: MoeWeights<'a>,
+    ffn: LayerFfn<'a>,
 }
 
 /// Per-layer sequence state.
@@ -288,9 +296,6 @@ impl Hparams {
             ("attention.head_count", self.n_head),
             ("attention.head_count_kv", self.n_head_kv),
             ("attention.key_length", self.head_dim),
-            ("expert_count", self.n_expert),
-            ("expert_used_count", self.n_expert_used),
-            ("expert_feed_forward_length", self.n_ff_exp),
             ("full_attention_interval", self.full_attention_interval),
             ("ssm.conv_kernel", self.linear.conv_kernel),
             ("ssm.state_size", self.linear.head_dim),
@@ -300,6 +305,17 @@ impl Hparams {
         ];
         if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
             return Err(ModelError::Hparam(format!("{name} is zero")));
+        }
+        // a dense model has no experts and a dense width; anything else must be a complete MoE description
+        if !(self.n_expert == 0 && self.n_ff > 0) {
+            let experts = [
+                ("expert_count", self.n_expert),
+                ("expert_used_count", self.n_expert_used),
+                ("expert_feed_forward_length", self.n_ff_exp),
+            ];
+            if let Some((name, _)) = experts.iter().find(|(_, v)| *v == 0) {
+                return Err(ModelError::Hparam(format!("{name} is zero")));
+            }
         }
         if !self.n_head.is_multiple_of(self.n_head_kv) {
             return bad("attention.head_count is not a multiple of head_count_kv");
@@ -465,10 +481,11 @@ impl<'a> Qwen35Moe<'a> {
     /// Wrong architecture, missing keys/tensors, shape mismatches.
     pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
         let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != "qwen35moe" {
+        if arch != "qwen35moe" && arch != "qwen35" {
             return Err(ModelError::Arch(arch.to_owned()));
         }
-        let p = |s: &str| format!("qwen35moe.{s}");
+        let dense = arch == "qwen35";
+        let p = |s: &str| format!("{arch}.{s}");
         let n_embd = key_u(set, &p("embedding_length"))?;
         let linear = LinearShape {
             conv_kernel: key_u(set, &p("ssm.conv_kernel"))?,
@@ -500,10 +517,31 @@ impl<'a> Qwen35Moe<'a> {
             n_head: key_u(set, &p("attention.head_count"))?,
             n_head_kv: key_u(set, &p("attention.head_count_kv"))?,
             head_dim: key_u(set, &p("attention.key_length"))?,
-            n_expert: key_u(set, &p("expert_count"))?,
-            n_expert_used: key_u(set, &p("expert_used_count"))?,
-            n_ff_exp: key_u(set, &p("expert_feed_forward_length"))?,
-            n_ff_shexp: key_u(set, &p("expert_shared_feed_forward_length"))?,
+            n_expert: if dense {
+                0
+            } else {
+                key_u(set, &p("expert_count"))?
+            },
+            n_expert_used: if dense {
+                0
+            } else {
+                key_u(set, &p("expert_used_count"))?
+            },
+            n_ff_exp: if dense {
+                0
+            } else {
+                key_u(set, &p("expert_feed_forward_length"))?
+            },
+            n_ff_shexp: if dense {
+                0
+            } else {
+                key_u(set, &p("expert_shared_feed_forward_length"))?
+            },
+            n_ff: if dense {
+                key_u(set, &p("feed_forward_length"))?
+            } else {
+                0
+            },
             rope_base: key_f(set, &p("rope.freq_base"))?,
             n_rot: key_u(set, &p("rope.dimension_count"))?,
             eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
@@ -550,39 +588,47 @@ impl<'a> Qwen35Moe<'a> {
                     k_norm: f32_tensor(set, &t("attn_k_norm.weight"), hd)?,
                 }
             };
-            let moe = MoeWeights {
-                router: matrix(set, &t("ffn_gate_inp.weight"), n_embd, hp.n_expert)?,
-                gate: experts(
-                    set,
-                    &t("ffn_gate_exps.weight"),
-                    n_embd,
-                    hp.n_ff_exp,
-                    hp.n_expert,
-                )?,
-                up: experts(
-                    set,
-                    &t("ffn_up_exps.weight"),
-                    n_embd,
-                    hp.n_ff_exp,
-                    hp.n_expert,
-                )?,
-                down: experts(
-                    set,
-                    &t("ffn_down_exps.weight"),
-                    hp.n_ff_exp,
-                    n_embd,
-                    hp.n_expert,
-                )?,
-                sh_gate: matrix(set, &t("ffn_gate_shexp.weight"), n_embd, hp.n_ff_shexp)?,
-                sh_up: matrix(set, &t("ffn_up_shexp.weight"), n_embd, hp.n_ff_shexp)?,
-                sh_down: matrix(set, &t("ffn_down_shexp.weight"), hp.n_ff_shexp, n_embd)?,
-                sh_gate_inp: f32_tensor(set, &t("ffn_gate_inp_shexp.weight"), n_embd)?,
+            let ffn = if dense {
+                LayerFfn::Dense(DenseFfn {
+                    gate: matrix(set, &t("ffn_gate.weight"), n_embd, hp.n_ff)?,
+                    up: matrix(set, &t("ffn_up.weight"), n_embd, hp.n_ff)?,
+                    down: matrix(set, &t("ffn_down.weight"), hp.n_ff, n_embd)?,
+                })
+            } else {
+                LayerFfn::Moe(Box::new(MoeWeights {
+                    router: matrix(set, &t("ffn_gate_inp.weight"), n_embd, hp.n_expert)?,
+                    gate: experts(
+                        set,
+                        &t("ffn_gate_exps.weight"),
+                        n_embd,
+                        hp.n_ff_exp,
+                        hp.n_expert,
+                    )?,
+                    up: experts(
+                        set,
+                        &t("ffn_up_exps.weight"),
+                        n_embd,
+                        hp.n_ff_exp,
+                        hp.n_expert,
+                    )?,
+                    down: experts(
+                        set,
+                        &t("ffn_down_exps.weight"),
+                        hp.n_ff_exp,
+                        n_embd,
+                        hp.n_expert,
+                    )?,
+                    sh_gate: matrix(set, &t("ffn_gate_shexp.weight"), n_embd, hp.n_ff_shexp)?,
+                    sh_up: matrix(set, &t("ffn_up_shexp.weight"), n_embd, hp.n_ff_shexp)?,
+                    sh_down: matrix(set, &t("ffn_down_shexp.weight"), hp.n_ff_shexp, n_embd)?,
+                    sh_gate_inp: f32_tensor(set, &t("ffn_gate_inp_shexp.weight"), n_embd)?,
+                }))
             };
             layers.push(Layer {
                 attn_norm: f32_tensor(set, &t("attn_norm.weight"), n_embd)?,
                 post_norm: f32_tensor(set, &t("post_attention_norm.weight"), n_embd)?,
                 mixer,
-                moe,
+                ffn,
             });
         }
         let rope_sections = read_rope_sections(set, &p("rope.dimension_sections"), hp.head_dim)?;
@@ -656,9 +702,17 @@ impl<'a> Qwen35Moe<'a> {
                     },
                 },
                 residual: lp::Residual::Plain,
-                ffn: lp::Ffn {
-                    shared_expert: true,
-                    shared_gate: true,
+                ffn: match l.ffn {
+                    LayerFfn::Moe(_) => lp::Ffn {
+                        shared_expert: true,
+                        shared_gate: true,
+                        dense: false,
+                    },
+                    LayerFfn::Dense(_) => lp::Ffn {
+                        shared_expert: false,
+                        shared_gate: false,
+                        dense: true,
+                    },
                 },
                 ple: false,
             })
@@ -817,8 +871,9 @@ impl<'a> Qwen35Moe<'a> {
                 }
                 _ => unreachable!("state kind always matches the layer kind"),
             },
-            |il, cur, rows, out| {
-                moe_forward_batch(&self.layers[il].moe, cur, rows, hp.n_expert_used, out);
+            |il, cur, rows, out| match &self.layers[il].ffn {
+                LayerFfn::Moe(w) => moe_forward_batch(w, cur, rows, hp.n_expert_used, out),
+                LayerFfn::Dense(d) => d.batch(cur, rows, out),
             },
         )?;
         let t2 = std::time::Instant::now();
@@ -989,14 +1044,15 @@ impl<'a> Qwen35Moe<'a> {
                 }
                 _ => unreachable!("state kind always matches the layer kind"),
             },
-            |il, cur, out, tr| {
-                moe_forward(
-                    &self.layers[il].moe,
-                    cur,
-                    hp.n_expert_used,
-                    out,
-                    &mut |n, d| tr.trace(&format!("{n}-{il}"), d),
-                );
+            |il, cur, out, tr| match &self.layers[il].ffn {
+                LayerFfn::Moe(w) => {
+                    moe_forward(w, cur, hp.n_expert_used, out, &mut |n, d| {
+                        tr.trace(&format!("{n}-{il}"), d);
+                    });
+                }
+                LayerFfn::Dense(f) => f.token(cur, out, &mut |n, d| {
+                    tr.trace(&format!("{n}-{il}"), d);
+                }),
             },
             tr,
         )

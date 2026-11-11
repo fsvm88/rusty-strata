@@ -124,6 +124,44 @@ pub struct RoutedMoe<'a> {
     pub down: ExpertSet<'a>,
 }
 
+/// A dense SwiGLU feed-forward block (`ffn_gate`, `ffn_up`, `ffn_down`): the FFN of the dense `qwen3` and `qwen35`
+/// families (queue item Q1). No router, no experts; `down(silu(gate x) * (up x))`.
+#[derive(Clone, Copy)]
+pub struct DenseFfn<'a> {
+    /// Gate projection `[n_ff][E]`.
+    pub gate: Matrix<'a>,
+    /// Up projection `[n_ff][E]`.
+    pub up: Matrix<'a>,
+    /// Down projection `[E][n_ff]`.
+    pub down: Matrix<'a>,
+}
+
+impl DenseFfn<'_> {
+    /// One token: the FFN output into `out`, with the intermediates named as llama.cpp's graph nodes.
+    pub fn token(&self, x: &[f32], out: &mut [f32], tr: MoeTrace) {
+        swiglu_ffn(
+            &self.gate,
+            &self.up,
+            &self.down,
+            x,
+            out,
+            tr,
+            ["ffn_gate", "ffn_up", "ffn_swiglu", "ffn_out_dense"],
+        );
+    }
+
+    /// `t` tokens at once (`xs` and `out` are `t * E`), each row bit-identical to [`Self::token`] (the same matmul/matvec
+    /// identity the shared expert relies on).
+    pub fn batch(&self, xs: &[f32], t: usize, out: &mut [f32]) {
+        let mut g = vec![0f32; t * self.gate.rows];
+        let mut u = vec![0f32; t * self.up.rows];
+        self.gate.matmul(xs, t, &mut g);
+        self.up.matmul(xs, t, &mut u);
+        silu_mul(&mut g, &u);
+        self.down.matmul(&g, t, out);
+    }
+}
+
 impl<'a> MoeWeights<'a> {
     /// The routed half of this layer (router and experts; the shared expert is not part of it).
     #[must_use]
