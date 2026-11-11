@@ -83,6 +83,8 @@ pub struct ModelCfg {
     /// MTP draft layer file (qwen4exp models); when set it is the draft source instead of prompt lookup. Never changes
     /// the text.
     pub mtp: Option<String>,
+    /// DSpark drafter file (`deepseek4` models, CPU engine; spec S25): the draft source instead of prompt lookup. Never changes the text.
+    pub dspark: Option<String>,
     /// Prompt tokens per prefill pass: a whole number of at least 1, or `"auto"`. Never changes the text.
     pub prefill: Option<PrefillCfg>,
     /// Prompt-cache snapshots kept (spec S10-R005, upstream `--prompt-cache`); 0 turns the cache off. Never changes

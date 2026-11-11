@@ -76,6 +76,11 @@ enum Cmd {
         /// qwen4exp model that carries `mtp.*` tensors uses them automatically when no file is given.
         #[arg(long, value_name = "PATH")]
         mtp: Option<PathBuf>,
+        /// DSpark drafter file (`DeepSeek-V4-Flash-0731-DSpark-*.gguf`, `deepseek4` models, CPU engine; spec S25): block drafts
+        /// from the target's hidden states, verified by the target. Same text; speed differs. Also `model.dspark` in the config.
+        /// The draft length is `--lookup-draft` (default 3, at most the drafter's block size); `--spec-min-p` is its confidence cut.
+        #[arg(long, value_name = "PATH")]
+        dspark: Option<PathBuf>,
         /// The MTP draft head's token subset (`data/draft_vocab.bin`, S16-R007): drafts are picked only from these ids.
         /// Same text; also config `mtp.draft_vocab`.
         #[arg(long, value_name = "PATH")]
@@ -253,6 +258,7 @@ fn main() -> ExitCode {
             prefill,
             lookup_draft,
             mtp,
+            dspark,
             mtp_draft_vocab,
             spec_min_p,
             threads,
@@ -275,6 +281,7 @@ fn main() -> ExitCode {
             prefill.as_deref(),
             lookup_draft,
             mtp,
+            dspark,
             mtp_draft_vocab,
             spec_min_p,
             threads,

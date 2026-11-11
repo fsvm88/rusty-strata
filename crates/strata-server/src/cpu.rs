@@ -8,6 +8,7 @@ use strata_engine::arch::{Arch, ArchError};
 use strata_engine::attention::KvFormat;
 use strata_engine::deepseek2::Deepseek2;
 use strata_engine::deepseek4::Deepseek4;
+use strata_engine::deepseek4::{Dspark, DsparkDrafter};
 use strata_engine::deepseek41::Deepseek41;
 use strata_engine::gptoss::GptOss;
 use strata_engine::mixtral::Mixtral;
@@ -248,6 +249,25 @@ impl AnyModel {
         }
     }
 
+    /// As [`Self::feed_traced`] for the DSpark drafter (spec S25-R007): the "residual rows" are the target's stacked taps of `layers`.
+    fn feed_taps(
+        &self,
+        st: &mut AnyState,
+        tokens: &[u32],
+        layers: &[usize],
+        all_rows: bool,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
+        match (self, st) {
+            (Self::Seq(m), AnyState::Seq(s)) => {
+                let (logits, taps) = m.forward_batch_taps(s, tokens, layers, all_rows)?;
+                Ok((logits, Some(taps)))
+            }
+            _ => Err(ModelError::Unsupported(
+                "this model has no hidden-state taps".into(),
+            )),
+        }
+    }
+
     fn new_state(&self, kv: KvFormat) -> AnyState {
         match self {
             Self::Seq(m) => AnyState::Seq(m.new_state_with(kv)),
@@ -281,6 +301,8 @@ struct Loaded {
     /// Snapshots of processed prompts (spec S10); dies with the weights.
     cache: Mutex<PrefixCache<AnyState>>,
     model: AnyModel,
+    /// The DSpark drafter bound to this model (spec S25); declared before `set` so it drops first.
+    dspark: Option<DsparkBinding>,
     /// The model file itself carries the draft head (S17-R006: `qwen4exp` with `mtp.*` tensors): with drafting on and
     /// no `--mtp`, the engine opens the main file again as its own draft source.
     mtp_embedded: bool,
@@ -289,11 +311,20 @@ struct Loaded {
     set: Box<GgufSet>,
 }
 
+/// A DSpark drafter and the mapping it borrows (spec S25-R007).
+struct DsparkBinding {
+    drafter: Dspark<'static>,
+    #[allow(dead_code)] // owned only to keep the mapping alive; drops after `drafter`
+    set: Box<GgufSet>,
+}
+
 impl Loaded {
     #[allow(unsafe_code)] // the self-referential mapping; see the SAFETY comment inside
+    #[allow(clippy::too_many_arguments)]
     fn open(
         path: &Path,
         mtp: Option<&Path>,
+        dspark: Option<&Path>,
         rope: &RopeScalingArgs,
         cache_entries: usize,
         cache_bytes: usize,
@@ -339,12 +370,35 @@ impl Loaded {
                 }
             }
         }
+        let dspark = match dspark {
+            None => None,
+            Some(path) => {
+                // bound once now, so a wrong drafter is a load error and not a failure mid-request (S25-R001, R008)
+                let dset = Box::new(GgufSet::open(path)?);
+                dset.check_complete()?;
+                // SAFETY: as for `set`: the binding owns `dset` and drops the drafter (the only borrower) first.
+                let static_dset: &'static GgufSet =
+                    unsafe { &*std::ptr::from_ref::<GgufSet>(&*dset) };
+                if Arch::from_gguf(static_set)? != Arch::Deepseek4 {
+                    return Err(LoadError::Other(
+                        "--dspark needs a deepseek4 model (DeepSeek V4 Flash); this model is another architecture".into(),
+                    ));
+                }
+                // a second view of the same mapping: the drafter copies the target's embedding and output matrices
+                let target = Deepseek4::load(static_set)?;
+                Some(DsparkBinding {
+                    drafter: Dspark::load(static_dset, &target)?,
+                    set: dset,
+                })
+            }
+        };
         let model_id = static_set.model_id().to_string();
         let mtp_embedded = draft_head_report(static_set, None).embedded;
         Ok(Self {
             model_id,
             cache: Mutex::new(PrefixCache::new(cache_bytes, cache_entries)),
             model,
+            dspark,
             mtp_embedded,
             set,
         })
@@ -370,6 +424,8 @@ pub struct CpuEngine {
     kv: KvFormat,
     /// Longest draft verified per step; 0 turns speculation off (spec S06).
     spec_draft: usize,
+    /// The DSpark drafter file (spec S25-R007); when set and `spec_draft` > 0, it is the draft source (`deepseek4` only).
+    dspark: Option<std::path::PathBuf>,
     /// The MTP draft layer file (spec S06-R016); when set and `spec_draft` > 0, it is the draft source (qwen4exp only).
     mtp: Option<std::path::PathBuf>,
     /// The draft head's token subset (S16-R007's `draft_vocab.bin`): the drafter masks every logit outside it before
@@ -451,6 +507,7 @@ impl CpuEngine {
             turn,
             kv: KvFormat::default(),
             spec_draft: 0,
+            dspark: None,
             mtp: None,
             mtp_draft_vocab: None,
             mtp_subset: std::sync::Mutex::new(None),
@@ -574,6 +631,42 @@ impl CpuEngine {
         Ok(self)
     }
 
+    /// Uses the DSpark drafter `path` (spec S25-R007) as the draft source for a `deepseek4` model; the draft length is the one set by
+    /// [`Self::with_speculation`] (at most the drafter's block size) and the confidence cut is `--spec-min-p`. The file is bound to the
+    /// model when the weights load.
+    ///
+    /// # Errors
+    /// [`LoadError`] when the model is not `deepseek4` (`deepseek41` has no drafter), `--mtp` is also set, or the file is not a `dflash` drafter.
+    pub fn with_dspark(mut self, path: &Path) -> Result<Self, LoadError> {
+        let main = GgufSet::open(&self.file)?;
+        let arch = main.get_str("general.architecture").unwrap_or_default();
+        if arch != "deepseek4" {
+            return Err(LoadError::Other(format!(
+                "--dspark needs a deepseek4 model; {} is {arch:?}{}",
+                self.file.display(),
+                if arch == "deepseek41" {
+                    " (no DSpark drafter exists for V4.1)"
+                } else {
+                    ""
+                }
+            )));
+        }
+        if self.mtp.is_some() {
+            return Err(LoadError::Other(
+                "--dspark and --mtp are two draft sources: pick one".into(),
+            ));
+        }
+        let set = GgufSet::open(path)?;
+        if set.get_str("general.architecture") != Some("dflash") {
+            return Err(LoadError::Other(format!(
+                "{} is not a DSpark drafter (expected architecture \"dflash\")",
+                path.display()
+            )));
+        }
+        self.dspark = Some(path.to_owned());
+        Ok(self)
+    }
+
     /// Restricts the MTP draft head to the token subset in `path` (S16-R007's `data/draft_vocab.bin`: a little-endian
     /// `i32` id list). A proposal outside the subset is impossible; the text is unchanged (the verify loop still decides
     /// every token). The file is checked against the model's vocabulary now, so a wrong file is a load error.
@@ -666,6 +759,7 @@ impl CpuEngine {
             Loaded::open(
                 &self.file,
                 self.mtp.as_deref(),
+                self.dspark.as_deref(),
                 &self.rope,
                 self.prompt_cache_entries,
                 self.prompt_cache_bytes,
@@ -854,11 +948,23 @@ impl Engine for CpuEngine {
             }
             (None, _) => None,
         };
+        // The DSpark drafter reads the target's taps of every position, which the prefix snapshots do not keep: as with MTP, the prompt is
+        // read from the start for that request (S25-R007). Its prompt rows go to the drafter as each prefill chunk arrives.
+        let tap_layers: Option<Vec<usize>> = weights
+            .dspark
+            .as_ref()
+            .filter(|_| self.spec_draft > 0)
+            .map(|b| b.drafter.target_layers().to_vec());
+        let mut dspark = weights
+            .dspark
+            .as_ref()
+            .filter(|_| self.spec_draft > 0)
+            .map(|b| DsparkDrafter::new(&b.drafter, self.mtp_tuning.min_p));
         // child spans of the request span entered by the caller on this worker thread (S23-R008)
         let prefill_span = tracing::debug_span!(target: "strata::engine", "prefill",
             prompt_tokens = req.ids.len())
         .entered();
-        let hit = if mtp.is_some() {
+        let hit = if mtp.is_some() || dspark.is_some() {
             None
         } else {
             cache
@@ -970,8 +1076,8 @@ impl Engine for CpuEngine {
                     ));
                 }
                 let chunk_start = std::time::Instant::now();
-                logits = match mtp.as_mut() {
-                    Some(d) => {
+                logits = match (mtp.as_mut(), dspark.as_mut(), tap_layers.as_deref()) {
+                    (Some(d), _, _) => {
                         let (l, res) = model
                             .feed_traced(&mut st, &req.ids[at..to], false)
                             .map_err(fail)?;
@@ -980,7 +1086,16 @@ impl Engine for CpuEngine {
                         }
                         l
                     }
-                    None => model.feed(&mut st, &req.ids[at..to]).map_err(fail)?,
+                    (None, Some(d), Some(layers)) => {
+                        let (l, taps) = model
+                            .feed_taps(&mut st, &req.ids[at..to], layers, false)
+                            .map_err(fail)?;
+                        if let Some(taps) = taps {
+                            d.observe_residuals(&taps);
+                        }
+                        l
+                    }
+                    _ => model.feed(&mut st, &req.ids[at..to]).map_err(fail)?,
                 };
                 steps.add_phase(Phase::Forward, chunk_start.elapsed().as_secs_f64());
                 tracing::debug!(target: "strata::engine", tokens = to - at, at,
@@ -1001,6 +1116,8 @@ impl Engine for CpuEngine {
         struct Run<'a> {
             model: &'a AnyModel,
             st: &'a mut AnyState,
+            /// The target layers whose taps the DSpark drafter reads, when it is the draft source.
+            taps: Option<&'a [usize]>,
         }
         impl Decoder for Run<'_> {
             type Checkpoint = AnyCheckpoint;
@@ -1015,7 +1132,10 @@ impl Engine for CpuEngine {
                 t: &[u32],
                 all_rows: bool,
             ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
-                self.model.feed_traced(self.st, t, all_rows)
+                match self.taps {
+                    Some(layers) => self.model.feed_taps(self.st, t, layers, all_rows),
+                    None => self.model.feed_traced(self.st, t, all_rows),
+                }
             }
             fn checkpoint(&self) -> AnyCheckpoint {
                 self.st.checkpoint()
@@ -1044,11 +1164,16 @@ impl Engine for CpuEngine {
         // MTP when configured (S06-R016), else prompt lookup, the default drafter (S06-R030); `spec_draft` 0 means
         // plain decoding
         let mut lookup = LookupDrafter::new(self.spec_draft);
-        let drafter: &mut dyn Drafter = match mtp.as_mut() {
-            Some(d) => d,
-            None => &mut lookup,
+        let drafter: &mut dyn Drafter = match (dspark.as_mut(), mtp.as_mut()) {
+            (Some(d), _) => d,
+            (None, Some(d)) => d,
+            (None, None) => &mut lookup,
         };
-        let mut run = Run { model, st: &mut st };
+        let mut run = Run {
+            model,
+            st: &mut st,
+            taps: tap_layers.as_deref(),
+        };
         let (produced, ending) = decode(
             &mut Timed::new(&mut run, &mut steps),
             drafter,
@@ -1070,9 +1195,19 @@ impl Engine for CpuEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             mtp.as_ref().map(MtpDrafter::stats);
-        let drafts = mtp.as_ref().map(MtpDrafter::stats).unwrap_or_default();
-        steps.drafter =
-            (self.spec_draft > 0).then_some(if mtp.is_some() { "mtp" } else { "lookup" });
+        let mut drafts = mtp.as_ref().map(MtpDrafter::stats).unwrap_or_default();
+        if let Some(d) = &dspark {
+            (drafts.proposed, drafts.accepted) = d.stats();
+            tracing::info!(target: "strata::request", draft_proposed = drafts.proposed,
+                draft_accepted = drafts.accepted, "dspark drafts");
+        }
+        steps.drafter = (self.spec_draft > 0).then_some(if dspark.is_some() {
+            "dspark"
+        } else if mtp.is_some() {
+            "mtp"
+        } else {
+            "lookup"
+        });
         if mtp.is_some() {
             tracing::info!(target: "strata::request", draft_proposed = drafts.proposed,
                 draft_accepted = drafts.accepted, draft_rounds = drafts.rounds,

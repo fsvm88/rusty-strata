@@ -20,6 +20,7 @@ pub(crate) fn serve(
     prefill: Option<&str>,
     lookup_draft: Option<usize>,
     mtp: Option<PathBuf>,
+    dspark: Option<PathBuf>,
     mtp_draft_vocab: Option<PathBuf>,
     spec_min_p: Option<f64>,
     threads: Option<usize>,
@@ -148,6 +149,7 @@ pub(crate) fn serve(
         }
     };
     let mtp = mtp.or_else(|| cfg.and_then(|c| c.model.mtp.clone()).map(PathBuf::from));
+    let dspark = dspark.or_else(|| cfg.and_then(|c| c.model.dspark.clone()).map(PathBuf::from));
     let mtp_draft_vocab = mtp_draft_vocab.or_else(|| {
         cfg.and_then(|c| c.mtp.draft_vocab.clone())
             .map(PathBuf::from)
@@ -174,7 +176,11 @@ pub(crate) fn serve(
     // the draft length: the flag, else the config, else 3 with an MTP file and 0 (off) without one
     let draft_len = lookup_draft
         .or_else(|| cfg.and_then(|c| c.model.lookup_draft).map(|n| n as usize))
-        .unwrap_or(if mtp.is_some() { DEFAULT_MTP_DRAFT } else { 0 });
+        .unwrap_or(if mtp.is_some() || dspark.is_some() {
+            DEFAULT_MTP_DRAFT
+        } else {
+            0
+        });
     // the acceptance rule of sampled drafts (spec S06-R020/R021, S13-R011): the upstream environment switches take
     // precedence (`STRATA_SPEC_PROB` over `STRATA_SPEC_COUPLED`), then config `speculation.accept`, exact by default
     let from_config = match cfg.and_then(|c| c.speculation.accept.as_deref()) {
@@ -248,6 +254,12 @@ pub(crate) fn serve(
     let expert_profile_save_every = cfg.and_then(|c| c.device.expert_profile_save_every);
     let expert_profile = cfg.and_then(|c| c.device.expert_profile.as_deref());
     let expert_segment_mib = cfg.and_then(|c| c.device.expert_segment_mib);
+    if dspark.is_some() && kind != strata_server::device::DeviceKind::Cpu {
+        return Err(CliError::Usage(format!(
+            "--dspark runs on the CPU engine: the device engines do not run the DSpark drafter (S25-R008); drop --device {} or --dspark",
+            kind.name()
+        )));
+    }
     let choice = strata_server::device::choose(
         &strata_server::device::DeviceRequest {
             kind,
@@ -310,6 +322,11 @@ pub(crate) fn serve(
             if let Some(p) = &mtp {
                 engine = engine
                     .with_mtp(p)
+                    .map_err(|e| CliError::Engine(e.to_string()))?;
+            }
+            if let Some(p) = &dspark {
+                engine = engine
+                    .with_dspark(p)
                     .map_err(|e| CliError::Engine(e.to_string()))?;
             }
             if let Some(p) = &mtp_draft_vocab {
