@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use strata_engine::attention::KvFormat;
 use strata_gguf::Value;
 use strata_gguf::writer::write_gguf;
-use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe, Refusal, choose};
+use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe, Refusal, Skipped, choose};
 
 /// A GGUF with only the architecture key: enough for the architecture check, which is the first one (S19-R070).
 fn header_only(dir: &Path, arch: &str) -> PathBuf {
@@ -67,7 +67,7 @@ fn reason(c: Result<Choice, Refusal>) -> Refusal {
             reason: Some(r), ..
         }) => r,
         Err(r) => r,
-        Ok(Choice::Cpu { reason: None }) => panic!("expected a reason"),
+        Ok(Choice::Cpu { reason: None, .. }) => panic!("expected a reason"),
         Ok(Choice::Device { .. }) => panic!("expected no device engine on this build or machine"),
     }
 }
@@ -103,7 +103,7 @@ fn cpu_never_asks_for_the_device() {
     let p = header_only(d.path(), "qwen35moe");
     let hook: Vec<String> = Vec::new();
     match choose(&request(DeviceKind::Cpu, &p, &hook), Probe::Real) {
-        Ok(Choice::Cpu { reason: None }) => {}
+        Ok(Choice::Cpu { reason: None, .. }) => {}
         _ => panic!("cpu: the CPU engine with no reason"),
     }
 }
@@ -495,4 +495,94 @@ fn the_segment_size_key_needs_the_profile_and_the_minimum() {
             .contains("device.expert_segment_mib 63 is below the minimum of 64 MiB"),
         "below the minimum: {r}"
     );
+}
+
+/// The backends `auto` skipped on a CPU fallback, with the CPU choice's own reason.
+fn fallback(c: Result<Choice, Refusal>) -> (Refusal, Vec<Skipped>) {
+    match c {
+        Ok(Choice::Cpu {
+            reason: Some(r),
+            skipped,
+        }) => (r, skipped),
+        _ => panic!("expected an `auto` fallback to the CPU engine"),
+    }
+}
+
+// covers S19-R117
+#[test]
+fn auto_names_every_backend_it_skipped_in_order() {
+    let d = tempfile::tempdir().unwrap();
+    let p = qwen3moe(d.path());
+    let hook: Vec<String> = Vec::new();
+    let (reason, skipped) = fallback(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Absent));
+    // the HIP engine first, then the wgpu engine; the CPU choice's reason is the last one's (S19-R069)
+    let names: Vec<_> = skipped.iter().map(|s| s.backend).collect();
+    assert_eq!(names, ["hip", "gpu"]);
+    assert_eq!(skipped[1].reason, reason);
+    let hip = if cfg!(feature = "hip") {
+        Refusal::NoHipDevice
+    } else {
+        Refusal::NotBuiltHip
+    };
+    assert_eq!(skipped[0].reason, hip);
+    assert!(
+        skipped[0].to_string().starts_with("hip: "),
+        "{}",
+        skipped[0]
+    );
+}
+
+// covers S19-R117
+#[test]
+fn auto_on_a_file_neither_backend_runs_keeps_the_architecture_reason() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "llama");
+    let hook: Vec<String> = Vec::new();
+    let (reason, skipped) = fallback(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Real));
+    assert!(matches!(reason, Refusal::Architecture(_)), "{reason:?}");
+    assert_eq!(skipped.len(), 2);
+    assert_eq!(skipped[0].backend, "hip");
+    assert_eq!(skipped[1].backend, "gpu");
+}
+
+// covers S19-R117
+#[test]
+fn gpu_and_hip_name_one_backend_and_never_fall_through() {
+    let d = tempfile::tempdir().unwrap();
+    let p = qwen3moe(d.path());
+    let hook: Vec<String> = Vec::new();
+    // a refusal, not a CPU choice, and never the other backend's reason
+    let gpu = choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Absent);
+    assert!(matches!(gpu, Err(Refusal::NoAdapter | Refusal::NotBuilt)));
+    let hip = choose(&request(DeviceKind::Hip, &p, &hook), Probe::Absent);
+    assert!(matches!(
+        hip,
+        Err(Refusal::NoHipDevice | Refusal::NotBuiltHip)
+    ));
+    // `cpu` carries no list
+    assert!(matches!(
+        choose(&request(DeviceKind::Cpu, &p, &hook), Probe::Real),
+        Ok(Choice::Cpu {
+            reason: None,
+            skipped,
+        }) if skipped.is_empty()
+    ));
+}
+
+// covers S19-R117
+#[test]
+fn auto_leaves_the_deepseek4_family_to_the_cpu_engine() {
+    // the HIP matvec offload is slower than the CPU engine on the real V4-Flash file (S24-R010)
+    let d = tempfile::tempdir().unwrap();
+    let hook: Vec<String> = Vec::new();
+    for name in ["deepseek4", "deepseek41"] {
+        let p = header_only(d.path(), name);
+        let (_, skipped) = fallback(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Real));
+        assert_eq!(skipped[0].backend, "hip");
+        assert!(
+            matches!(&skipped[0].reason, Refusal::Policy(m) if m.contains("S24-R010") && m.contains(name)),
+            "{name}: {:?}",
+            skipped[0]
+        );
+    }
 }

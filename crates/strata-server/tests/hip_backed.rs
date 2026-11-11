@@ -862,3 +862,57 @@ fn the_hip_checkpoint_kind_follows_the_snapshot_that_served_the_reuse() {
         );
     }
 }
+
+// covers S19-R117
+#[test]
+fn auto_chooses_the_hip_engine_first_when_a_device_opens() {
+    use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe, choose};
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), Family::Qwen3Moe, 71);
+    let hook: Vec<String> = Vec::new();
+    let req = DeviceRequest {
+        kind: DeviceKind::Auto,
+        path: &path,
+        name: "m",
+        context: 64,
+        vram_reserve_mib: 700,
+        vram_budget_mib: None,
+        lookup_draft: 0,
+        mtp_path: None,
+        kv: KvFormat::F32,
+        rope_scaling: false,
+        rope_args: Default::default(),
+        gumbel: false,
+        expert_cache_mib: None,
+        kv_resident: None,
+        mtp_draft_vocab: None,
+        spec_adaptive: false,
+        expert_adapt_every: None,
+        expert_adapt_max_swaps: None,
+        expert_profile_save: None,
+        expert_profile_save_every: None,
+        expert_profile: None,
+        expert_segment_mib: None,
+        mtp_tuning: Default::default(),
+        before_load: &hook,
+    };
+    match choose(&req, Probe::Real) {
+        Ok(Choice::Device {
+            engine,
+            summary,
+            skipped,
+        }) => {
+            assert!(summary.starts_with("HIP "), "{summary}");
+            assert!(skipped.is_empty(), "nothing was skipped before HIP");
+            assert!(engine.is_loaded());
+        }
+        Ok(Choice::Cpu { reason, skipped }) => {
+            panic!("auto should pick HIP, got a fallback: {reason:?} {skipped:?}")
+        }
+        Err(r) => panic!("auto never refuses to start: {r}"),
+    }
+}

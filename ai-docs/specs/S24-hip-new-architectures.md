@@ -62,7 +62,7 @@ llama.cpp in S17e-S17i).
   computed on the device (`deepseek4x_real_hip.rs`, hand-run, one file at a time).
 - **S24-R010 deepseek4 / deepseek41 in the server:** `HipEngine` serves both through `HipDeepseek4x` (greedy text equal to the CPU engine's, session
   reuse by snapshot, slot files) on the synthetic files: `crates/strata-server/tests/hip_deepseek4x.rs`. Only `--device hip` selects it;
-  `--device auto` still tries only the wgpu engine.
+  `--device auto` tries the HIP engine first since ADR 0026 stage 4 (S19-R117) except for these two architectures, which keep the CPU engine under `auto`.
 - **Measured, and not a gain (`strata bench`, real V4-Flash UD-Q4_K_XL, 32-token prompt, 8 generated, 1 rep, warm page cache, alternating,
   repeated twice with identical numbers):** CPU engine 3.44 tok/s decode and 5.97 prefill; with the offload (3 of 43 layers on the device)
   2.89 decode and 5.64 prefill, i.e. **about 16% slower for decode**. The file is disk and memory-bandwidth bound (155 GB in 62 GB of RAM);

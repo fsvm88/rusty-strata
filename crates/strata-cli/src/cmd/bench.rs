@@ -184,7 +184,9 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
         Option<usize>,
         Option<String>,
     ) = match choice {
-        Some(Choice::Device { engine, summary }) => (
+        Some(Choice::Device {
+            engine, summary, ..
+        }) => (
             engine,
             device.name().to_owned(),
             a.kv_resident,
@@ -214,7 +216,9 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
             }
             Engine::load(&engine).map_err(|e| CliError::Engine(e.to_string()))?;
             let note = match fallback {
-                Some(Choice::Cpu { reason: Some(r) }) => {
+                Some(Choice::Cpu {
+                    reason: Some(r), ..
+                }) => {
                     let window = if a.kv_resident.is_some() {
                         "; the KV window was not applied"
                     } else {

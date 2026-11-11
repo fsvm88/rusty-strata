@@ -111,6 +111,24 @@ pub enum Refusal {
     /// Anything else the file or the device reported.
     #[error("device: {0}")]
     Failed(String),
+    /// `auto` leaves this backend out on purpose for this file (S19-R117); the message says why.
+    #[error("{0}")]
+    Policy(String),
+}
+
+/// A backend `--device auto` tried and skipped, with its reason (S19-R117).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    /// The backend: `"hip"` or `"gpu"` (the wgpu engine).
+    pub backend: &'static str,
+    /// Why it was not used.
+    pub reason: Refusal,
+}
+
+impl std::fmt::Display for Skipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.backend, self.reason)
+    }
 }
 
 /// Whether the GPU is probed (S19-R069). `Absent` stands for a machine with no adapter, so the no-adapter path can be
@@ -190,8 +208,10 @@ pub struct DeviceRequest<'a> {
 pub enum Choice {
     /// The CPU engine should be built.
     Cpu {
-        /// Why the device engine is not used, when `auto` fell back.
+        /// Why the device engine is not used, when `auto` fell back: the last backend's refusal (S19-R069).
         reason: Option<Refusal>,
+        /// Every backend `auto` tried, in order, with its reason (S19-R117); empty for `cpu`.
+        skipped: Vec<Skipped>,
     },
     /// The device engine, ready to serve (its device stack is loaded), and its one-line summary (the layers on the
     /// device, the free memory read and the reserve; S19-R071).
@@ -200,31 +220,85 @@ pub enum Choice {
         engine: Arc<dyn Engine>,
         /// What the device load chose.
         summary: String,
+        /// The backends `auto` tried before this one, in order, with their reasons (S19-R117); empty otherwise.
+        skipped: Vec<Skipped>,
     },
 }
 
-/// Chooses the engine (spec S19-R069). `cpu` never probes. `gpu` returns the device engine or the refusal. `auto`
-/// returns the device engine or the CPU choice with the refusal as its reason.
+/// Chooses the engine (spec S19-R069, S19-R117). `cpu` never probes. `gpu` returns the wgpu engine or the refusal, and
+/// `hip` the HIP engine or the refusal. `auto` tries the HIP engine, then the wgpu engine, and returns the first that
+/// builds, or the CPU choice with the refusals as its reasons.
 ///
 /// # Errors
-/// Only for `gpu`: the [`Refusal`] that keeps the device engine from starting.
+/// Only for `gpu` and `hip`: the [`Refusal`] that keeps the device engine from starting.
 pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> {
-    if req.kind == DeviceKind::Cpu {
-        return Ok(Choice::Cpu { reason: None });
-    }
-    if req.kind == DeviceKind::Hip {
-        return match hip_attempt(req) {
-            Ok((engine, summary)) => Ok(Choice::Device { engine, summary }),
-            Err(reason) => Err(reason),
-        };
-    }
-    match attempt(req, probe) {
-        Ok((engine, summary)) => Ok(Choice::Device { engine, summary }),
-        Err(reason) if req.kind == DeviceKind::Auto => Ok(Choice::Cpu {
-            reason: Some(reason),
+    match req.kind {
+        DeviceKind::Cpu => Ok(Choice::Cpu {
+            reason: None,
+            skipped: Vec::new(),
         }),
-        Err(reason) => Err(reason),
+        DeviceKind::Hip => {
+            let (engine, summary) = hip_attempt(req, probe)?;
+            Ok(Choice::Device {
+                engine,
+                summary,
+                skipped: Vec::new(),
+            })
+        }
+        DeviceKind::Gpu => {
+            let (engine, summary) = attempt(req, probe)?;
+            Ok(Choice::Device {
+                engine,
+                summary,
+                skipped: Vec::new(),
+            })
+        }
+        DeviceKind::Auto => {
+            let mut skipped = Vec::new();
+            match auto_hip(req, probe) {
+                Ok((engine, summary)) => {
+                    return Ok(Choice::Device {
+                        engine,
+                        summary,
+                        skipped,
+                    });
+                }
+                Err(reason) => skipped.push(Skipped {
+                    backend: "hip",
+                    reason,
+                }),
+            }
+            match attempt(req, probe) {
+                Ok((engine, summary)) => Ok(Choice::Device {
+                    engine,
+                    summary,
+                    skipped,
+                }),
+                Err(reason) => {
+                    skipped.push(Skipped {
+                        backend: "gpu",
+                        reason: reason.clone(),
+                    });
+                    Ok(Choice::Cpu {
+                        reason: Some(reason),
+                        skipped,
+                    })
+                }
+            }
+        }
     }
+}
+
+/// The HIP step of `auto` (S19-R117): the HIP engine, except for the two architectures whose HIP path is slower than the
+/// CPU engine (S24-R010), which `auto` leaves to the CPU engine.
+fn auto_hip(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, String), Refusal> {
+    if let Ok(arch @ (Arch::Deepseek4 | Arch::Deepseek41)) = architecture(req.path) {
+        return Err(Refusal::Policy(format!(
+            "{} on the HIP engine is slower than the CPU engine (matvec offload, S24-R010); `--device hip` still runs it",
+            arch.name()
+        )));
+    }
+    hip_attempt(req, probe)
 }
 
 /// The checks of S19-R069 in order. Refusals come before any device buffer exists.
@@ -335,13 +409,19 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
 
 /// The HIP choice: its own checks, because the wgpu options (split, expert cache, speculation) do not apply.
 #[cfg(not(feature = "hip"))]
-fn hip_attempt(_req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Refusal> {
+fn hip_attempt(
+    _req: &DeviceRequest<'_>,
+    _probe: Probe,
+) -> Result<(Arc<dyn Engine>, String), Refusal> {
     Err(Refusal::NotBuiltHip)
 }
 
 /// The HIP choice: its own checks, because the wgpu options (split, expert cache, speculation) do not apply.
 #[cfg(feature = "hip")]
-fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Refusal> {
+fn hip_attempt(
+    req: &DeviceRequest<'_>,
+    probe: Probe,
+) -> Result<(Arc<dyn Engine>, String), Refusal> {
     // S08-R013 / ADR 0021 stage 4: the adaptive pass swaps the experts of the expert budget, so it needs the budget. Its
     // own refusal, named by key, before any device buffer exists (the engine checks it again at open).
     if req.expert_adapt_every.is_some() && req.expert_cache_mib.is_none() {
@@ -429,6 +509,10 @@ fn hip_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Ref
         // without `device.expert_adapt_every` the swaps are never read: ignored, as the wgpu engine ignores it
         adapt_max_swaps: req.expert_adapt_max_swaps.map(|n| n as usize),
     };
+    // `Absent` stands for a machine with no device, as it does for the wgpu engine (S19-R117)
+    if probe == Probe::Absent {
+        return Err(Refusal::NoHipDevice);
+    }
     // S13-R006: the configured program runs before the device is probed (as on the wgpu path)
     if !req.before_load.is_empty() {
         crate::hook::run(req.before_load, std::time::Duration::from_secs(120))

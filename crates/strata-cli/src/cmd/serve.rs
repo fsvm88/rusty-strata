@@ -279,11 +279,21 @@ pub(crate) fn serve(
     )
     .map_err(|r| CliError::Engine(format!("--device {}: {r}", kind.name())))?;
     let engine: std::sync::Arc<dyn strata_server::engine::Engine> = match choice {
-        strata_server::device::Choice::Device { engine, summary } => {
+        strata_server::device::Choice::Device {
+            engine,
+            summary,
+            skipped,
+        } => {
+            for s in &skipped {
+                tracing::info!(target: "strata::device", "device auto: skipped {s}");
+            }
             tracing::info!(target: "strata::device", device = kind.name(), "{summary}");
             engine
         }
-        strata_server::device::Choice::Cpu { reason } => {
+        strata_server::device::Choice::Cpu { reason, skipped } => {
+            for s in &skipped {
+                tracing::info!(target: "strata::device", "device auto: skipped {s}");
+            }
             if let Some(r) = reason {
                 tracing::info!(target: "strata::device", "device auto: using the CPU engine: {r}");
             }

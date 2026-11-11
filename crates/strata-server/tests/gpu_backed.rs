@@ -1030,11 +1030,13 @@ fn auto_chooses_the_device_engine_for_a_model_that_fits() {
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {
-        Ok(Choice::Device { engine, summary }) => {
+        Ok(Choice::Device {
+            engine, summary, ..
+        }) => {
             assert!(engine.is_loaded());
             assert!(summary.contains("layers on the device"), "{summary}");
         }
-        Ok(Choice::Cpu { reason }) => {
+        Ok(Choice::Cpu { reason, .. }) => {
             panic!("auto should pick the device, got a fallback: {reason:?}")
         }
         Err(r) => panic!("auto never refuses to start: {r}"),
@@ -1126,11 +1128,13 @@ fn auto_chooses_the_device_engine_for_a_qwen4exp_file_that_fits() {
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {
-        Ok(Choice::Device { engine, summary }) => {
+        Ok(Choice::Device {
+            engine, summary, ..
+        }) => {
             assert!(engine.is_loaded());
             assert!(summary.contains("layers on the device"), "{summary}");
         }
-        Ok(Choice::Cpu { reason }) => {
+        Ok(Choice::Cpu { reason, .. }) => {
             panic!("auto should pick the device for qwen4exp, got a fallback: {reason:?}")
         }
         Err(r) => panic!("auto never refuses to start: {r}"),
@@ -1222,11 +1226,13 @@ fn auto_chooses_the_device_engine_for_a_qwen35moe_file_that_fits() {
         before_load: &hook,
     };
     match choose(&req, Probe::Real) {
-        Ok(Choice::Device { engine, summary }) => {
+        Ok(Choice::Device {
+            engine, summary, ..
+        }) => {
             assert!(engine.is_loaded());
             assert!(summary.contains("layers on the device"), "{summary}");
         }
-        Ok(Choice::Cpu { reason }) => {
+        Ok(Choice::Cpu { reason, .. }) => {
             panic!("auto should pick the device for qwen35moe, got a fallback: {reason:?}")
         }
         Err(r) => panic!("auto never refuses to start: {r}"),
