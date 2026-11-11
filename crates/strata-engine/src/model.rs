@@ -479,8 +479,23 @@ impl<'a> Qwen35Moe<'a> {
         let tok = set
             .tensor_info("token_embd.weight")
             .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
+        // A next-token-prediction (MTP) block makes `block_count` larger than the trunk (Ornith-1.5 has 41 blocks and
+        // `nextn_predict_layers = 1`); like llama.cpp the count is kept only when the block's tensors are there. The
+        // block is not run and not exposed as a draft head here (queue item Q0b).
+        let n_all = key_u(set, &p("block_count"))?;
+        let nextn = set.get_u64(&p("nextn_predict_layers")).unwrap_or(0) as usize;
+        let n_trunk = if nextn > 0
+            && nextn < n_all
+            && set
+                .tensor_info(&format!("blk.{}.nextn.eh_proj.weight", n_all - nextn))
+                .is_some()
+        {
+            n_all - nextn
+        } else {
+            n_all
+        };
         let hp = Hparams {
-            n_layer: key_u(set, &p("block_count"))?,
+            n_layer: n_trunk,
             n_embd,
             n_head: key_u(set, &p("attention.head_count"))?,
             n_head_kv: key_u(set, &p("attention.head_count_kv"))?,

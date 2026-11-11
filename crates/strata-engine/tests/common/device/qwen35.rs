@@ -63,6 +63,9 @@ pub struct Cfg35 {
     pub qscale: f32,
     /// Seed of the payloads.
     pub seed: u64,
+    /// Appends one next-token-prediction block (`block_count` one larger, `nextn_predict_layers = 1`, the block's
+    /// `nextn.*` tensors and nothing else), as Ornith-1.5 files carry.
+    pub nextn: bool,
     /// Extra metadata keys written after the fixture's own (the server tests add the tokenizer keys).
     pub extra_meta: Vec<(String, Value)>,
 }
@@ -97,6 +100,7 @@ impl Cfg35 {
             sections: None,
             qscale: 0.0005,
             seed,
+            nextn: false,
             extra_meta: Vec::new(),
         }
     }
@@ -114,7 +118,10 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
     let conv_dim = 2 * key_dim + value_dim;
     let mut meta = vec![
         kv("general.architecture", Value::Str("qwen35moe".into())),
-        kv(&p("block_count"), Value::U32(c.n_layer as u32)),
+        kv(
+            &p("block_count"),
+            Value::U32((c.n_layer + usize::from(c.nextn)) as u32),
+        ),
         kv(&p("embedding_length"), Value::U32(c.e as u32)),
         kv(&p("attention.head_count"), Value::U32(c.nh as u32)),
         kv(&p("attention.head_count_kv"), Value::U32(c.nkv as u32)),
@@ -136,6 +143,9 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
         kv(&p("ssm.time_step_rank"), Value::U32(c.nv as u32)),
         kv(&p("ssm.inner_size"), Value::U32(value_dim as u32)),
     ];
+    if c.nextn {
+        meta.push(kv(&p("nextn_predict_layers"), Value::U32(1)));
+    }
     if let Some(s) = c.sections {
         meta.push(kv(
             &p("rope.dimension_sections"),
@@ -411,6 +421,26 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
             (0.0, 0.5),
             q,
         );
+    }
+    if c.nextn {
+        let il = c.n_layer;
+        let t = |s: &str| format!("blk.{il}.{s}");
+        add(
+            &mut ts,
+            &mut r,
+            t("nextn.eh_proj.weight"),
+            &[2 * e, e],
+            f,
+            (0.0, 0.25),
+            q,
+        );
+        for n in [
+            "nextn.enorm.weight",
+            "nextn.hnorm.weight",
+            "nextn.shared_head_norm.weight",
+        ] {
+            add(&mut ts, &mut r, t(n), &[e], f, (1.0, 0.1), q);
+        }
     }
     meta.extend(c.extra_meta.iter().cloned());
     write_gguf(&meta, &ts, 32)

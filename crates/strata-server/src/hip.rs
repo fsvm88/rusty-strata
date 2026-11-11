@@ -1694,7 +1694,21 @@ fn cold_start_profile(set: &GgufSet) -> Result<strata_engine::expert_plan::Profi
             ))
         })
     };
-    let (n_layers, n_expert) = (key("block_count")?, key("expert_count")?);
+    let (n_all, n_expert) = (key("block_count")?, key("expert_count")?);
+    // the engines drop a trailing next-token-prediction block (its tensors present) from the trunk
+    let nextn = set
+        .get_u64(&format!("{arch}.nextn_predict_layers"))
+        .unwrap_or(0);
+    let n_layers = if nextn > 0
+        && nextn < n_all
+        && set
+            .tensor_info(&format!("blk.{}.nextn.eh_proj.weight", n_all - nextn))
+            .is_some()
+    {
+        n_all - nextn
+    } else {
+        n_all
+    };
     if u16::try_from(n_layers).is_err() || u16::try_from(n_expert).is_err() {
         return Err(HipLoadError::Unsupported(format!(
             "{n_layers} layers of {n_expert} experts: the profile's (layer, expert) ids are 16-bit"
