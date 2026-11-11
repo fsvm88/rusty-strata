@@ -42,7 +42,8 @@ fn library_code_has_no_eprintln() {
 #[test]
 fn server_engines_open_prefill_and_decode_spans() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for f in ["cpu.rs", "gpu.rs", "hip.rs"] {
+    // the two device engines (`gpu.rs`, `hip.rs`) run their requests through `device_seq.rs` (ADR 0026 stage 3)
+    for f in ["cpu.rs", "device_seq.rs"] {
         let text = std::fs::read_to_string(src.join(f)).unwrap();
         for span in ["\"prefill\"", "\"decode\""] {
             assert!(

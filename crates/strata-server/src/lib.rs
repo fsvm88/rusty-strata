@@ -3,6 +3,8 @@
 pub mod anthropic;
 pub mod cpu;
 pub mod device;
+#[cfg(any(feature = "gpu", feature = "hip", test))]
+mod device_seq;
 pub mod engine;
 pub mod error;
 #[cfg(feature = "gpu")]

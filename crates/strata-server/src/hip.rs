@@ -15,14 +15,9 @@ use std::time::{Duration, Instant};
 
 use strata_engine::arch::Arch;
 use strata_engine::attention::KvFormat;
-use strata_engine::model::ModelError;
 use strata_engine::model4::Qwen4Exp;
-use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpSubsetHead, MtpTuning};
-use strata_engine::sampler::SamplerParams;
+use strata_engine::mtp::{MtpSubsetHead, MtpTuning};
 use strata_engine::slotfile::Slot;
-use strata_engine::speculate::{
-    DecodeError, DecodeParams, Decoder, DraftAccept, Drafter, Ending, decode,
-};
 use strata_gguf::GgufSet;
 use strata_hip::deepseek2::HipDeepseek2;
 use strata_hip::gptoss::HipGptOss;
@@ -34,11 +29,11 @@ use strata_hip::{ExpertStats, Hip};
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
 
-use crate::engine::{
-    Engine, EngineError, Finish, GenRequest, GenStats, LoadInfo, SlotFail, SlotInfo, StepStats,
-    Timed,
+use crate::device_seq::{
+    DeviceSeq, MtpSource, RequestCtx, SNAPSHOT_BYTES, SNAPSHOT_ENTRIES, check_request, run_request,
 };
-use crate::spec_support::{CountedDrafter, SnapshotCache};
+use crate::engine::{Engine, EngineError, GenRequest, GenStats, LoadInfo, SlotFail, SlotInfo};
+use crate::spec_support::SnapshotCache;
 
 /// Errors opening the HIP engine.
 #[derive(Debug, thiserror::Error)]
@@ -332,12 +327,34 @@ struct Seq {
     failed: bool,
     /// The file's model id, for slot files.
     model_id: String,
+    /// The context length, for the "context is full" mapping of a device error.
+    context: usize,
+    /// The mapping as `'static` for the CPU-side draft head; valid while the owning `Loaded` lives.
+    view: &'static GgufSet,
     /// Device tokens stepped since the last adaptive expert-tier pass (`device.expert_adapt_every`, S08-R013). Not reset
     /// by [`Seq::reset`]: the interval counts tokens, not requests' prefixes, as the wgpu engine's counter does.
     adapt_tokens: u64,
 }
 
-impl Seq {
+impl DeviceSeq for Seq {
+    type Error = strata_hip::HipError;
+
+    fn engine_error(&self, e: strata_hip::HipError) -> EngineError {
+        match e {
+            strata_hip::HipError::Invalid(msg) if msg.contains("context") => {
+                EngineError::ContextFull {
+                    pos: self.model.position(),
+                    max: self.context,
+                }
+            }
+            other => EngineError::Failed(other.to_string()),
+        }
+    }
+
+    fn unsupported(msg: &str) -> strata_hip::HipError {
+        strata_hip::HipError::Unsupported(msg.into())
+    }
+
     /// One token through the model; the sequence is marked failed on an error.
     fn step(&mut self, token: u32) -> Result<Vec<f32>, strata_hip::HipError> {
         match self.model.forward(token) {
@@ -352,20 +369,7 @@ impl Seq {
             }
         }
     }
-    /// One token with its residual stream; the sequence is marked failed on an error.
-    fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), strata_hip::HipError> {
-        match self.model.forward_residual(token) {
-            Ok(r) => {
-                self.history.push(token);
-                self.adapt_tokens += 1;
-                Ok(r)
-            }
-            Err(e) => {
-                self.failed = true;
-                Err(e)
-            }
-        }
-    }
+
     /// Reads `tokens` without logits; the sequence is marked failed on an error.
     fn prefill(&mut self, tokens: &[u32]) -> Result<(), strata_hip::HipError> {
         match self.model.prefill(tokens) {
@@ -380,11 +384,108 @@ impl Seq {
             }
         }
     }
+
+    fn prefill_piece(&self) -> usize {
+        PREFILL_PIECE
+    }
+
+    fn has_residual(&self) -> bool {
+        matches!(self.model, LoadedModel::Qwen4(_))
+    }
+
+    /// One token with its residual stream; the sequence is marked failed on an error.
+    fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), strata_hip::HipError> {
+        match self.model.forward_residual(token) {
+            Ok(r) => {
+                self.history.push(token);
+                self.adapt_tokens += 1;
+                Ok(r)
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// The draft head's main model, read from the mapping (`qwen4exp` only).
+    fn mtp_model(&self) -> Result<Option<Arc<Qwen4Exp<'static>>>, EngineError> {
+        if !self.has_residual() {
+            return Ok(None);
+        }
+        Qwen4Exp::load(self.view)
+            .map(|m| Some(Arc::new(m)))
+            .map_err(|e| EngineError::Failed(e.to_string()))
+    }
+
     fn reset(&mut self) {
         self.model.reset();
         self.history.clear();
         self.last.clear();
         self.failed = false;
+    }
+
+    fn history(&self) -> &[u32] {
+        &self.history
+    }
+
+    fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    fn mark_failed(&mut self) {
+        self.failed = true;
+    }
+
+    fn is_recurrent(&self) -> bool {
+        !self.model.is_dense()
+    }
+
+    fn truncate_to(&mut self, n: usize) -> Result<(), strata_hip::HipError> {
+        self.model.truncate_to(n)?;
+        self.history.truncate(n);
+        Ok(())
+    }
+
+    fn slot_bytes(&self, logits: &[f32]) -> Result<Vec<u8>, strata_hip::HipError> {
+        self.model.slot_bytes(&self.model_id, &self.history, logits)
+    }
+
+    fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), strata_hip::HipError> {
+        let id = self.model_id.clone();
+        let (ids, logits) = self.model.load_slot(&id, bytes)?;
+        self.history.clone_from(&ids);
+        Ok((ids, logits))
+    }
+
+    fn last(&self) -> &[f32] {
+        &self.last
+    }
+
+    fn set_last(&mut self, logits: Vec<f32>) {
+        self.last = logits;
+    }
+
+    fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
+        self.model.take_phase_secs()
+    }
+
+    fn take_expert_stats(&mut self) -> Option<ExpertStats> {
+        self.model.take_expert_stats()
+    }
+
+    /// Derived from the placement (S23-R018): no `last_hit_rate` is published from them. Per-expert placement (ADR 0021
+    /// D9) counts the routed uses on the device, so its rate is measured and is published.
+    fn expert_counts_derived(&self) -> bool {
+        !self.model.hip().expert_placed()
+    }
+
+    fn layers_on_device(&self) -> usize {
+        self.model.device_layers()
+    }
+
+    fn kv_usage(&self) -> strata_engine::attention::KvUsage {
+        self.model.kv_usage()
     }
 }
 
@@ -544,6 +645,8 @@ impl Loaded {
                 last: Vec::new(),
                 failed: false,
                 model_id,
+                context,
+                view: static_set,
                 adapt_tokens: 0,
             }),
             probe,
@@ -576,6 +679,8 @@ pub struct HipEngine {
     mtp_ids: Mutex<Option<Vec<u32>>>,
     /// Saved sessions (a `strata_prefix` pin, S10-R011), newest last; dropped with the model.
     snapshots: Mutex<SnapshotCache>,
+    /// The gathered subset head of the MTP draft head, cached across requests (S16-R007).
+    mtp_subset: Mutex<Option<Arc<MtpSubsetHead>>>,
     /// What the last load reported about itself (S23-R017).
     load_info: Mutex<Option<LoadInfo>>,
     /// The expert tier's profile settings (S08-R013); fixed at open.
@@ -594,9 +699,6 @@ pub struct HipEngine {
     adapt_disabled: AtomicBool,
 }
 
-/// How many saved sessions the engine keeps, and their byte budget (as the wgpu engine's, S19-R105).
-const SNAPSHOT_ENTRIES: usize = 6;
-const SNAPSHOT_BYTES: usize = 1 << 30;
 /// Prompt tokens read per `prefill` call, so a cancel is seen between pieces.
 const PREFILL_PIECE: usize = 64;
 
@@ -856,6 +958,7 @@ impl HipEngine {
             mtp_set: Mutex::new(None),
             mtp_ids: Mutex::new(None),
             snapshots: Mutex::new(SnapshotCache::new(SNAPSHOT_ENTRIES, SNAPSHOT_BYTES)),
+            mtp_subset: Mutex::new(None),
             load_info: Mutex::new(None),
             routes: Mutex::new(RouteTotals::default()),
             route_reads: AtomicU64::new(0),
@@ -1534,15 +1637,7 @@ impl Engine for HipEngine {
     ) -> Result<GenStats, EngineError> {
         // the expert tier's request-end work runs when this returns, on every path, after the generation's lock is gone
         let _end = RequestEnd(self);
-        if req.ids.is_empty() {
-            return Err(EngineError::Failed("the prompt has no tokens".into()));
-        }
-        if req.ids.len() >= self.context {
-            return Err(EngineError::ContextFull {
-                pos: req.ids.len(),
-                max: self.context,
-            });
-        }
+        check_request(req, self.context)?;
         // the adaptive pass is due at a request boundary only (ADR 0021 D7): before this request holds the handle
         self.adapt_expert_tier_if_due();
         self.load()?;
@@ -1553,453 +1648,30 @@ impl Engine for HipEngine {
         let _scope = seq.model.hip().begin_request();
         // the expert counts of this request start from zero: an earlier request's (or a failed one's) are dropped
         let _ = seq.model.take_expert_stats();
-        if seq.failed {
-            seq.reset(); // an earlier failure left the state unknown: start over
-        }
-        let cancelled = || GenStats {
-            completion_tokens: 0,
-            cached_tokens: 0,
-            draft_proposed: 0,
-            draft_accepted: 0,
-            steps: StepStats::default(),
-            finish: Finish::Cancelled,
-        };
-        // Prefix reuse. The attention-only models keep the longest common prefix of the prompt with their history by
-        // rolling the position back (always feeding the last prompt token: only a fed token has logits, S19-R101); a
-        // saved session (a `strata_prefix` pin) may reach farther. The recurrent models cannot roll back: they continue
-        // when the live history is a strict prefix of the prompt, and start over otherwise.
-        let common = seq
-            .history
-            .iter()
-            .zip(&req.ids)
-            .take_while(|(a, b)| a == b)
-            .count();
-        // MTP drafting (S19-R116): only qwen4exp has a draft head; the head needs the residual of every prompt token
-        // (S06-R015) and a reused prefix has none, so MTP turns prefix reuse off, as the CPU engine's MTP does.
-        let mtp_set = if matches!(seq.model, LoadedModel::Qwen4(_)) && self.options.spec_draft > 0 {
-            self.mtp_source(&loaded)?
+        // MTP drafting (S19-R116): only qwen4exp has a draft head
+        let mtp = if matches!(seq.model, LoadedModel::Qwen4(_)) && self.options.spec_draft > 0 {
+            match self.mtp_source(&loaded)? {
+                Some(set) => Some(MtpSource {
+                    set,
+                    draft_ids: self.mtp_subset_ids(&loaded)?,
+                }),
+                None => None,
+            }
         } else {
             None
         };
-        let mut seed = None;
-        let mut from_checkpoint = false;
-        let reused = if mtp_set.is_some() {
-            seq.reset();
-            0
-        } else if seq.model.is_dense() {
-            let mut reused = common.min(req.ids.len() - 1);
-            let saved = self
-                .snapshots
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .best(&req.ids);
-            match saved {
-                Some((len, checkpoint, bytes)) if len > reused => {
-                    let id = seq.model_id.clone();
-                    match seq.model.load_slot(&id, &bytes) {
-                        Ok((_, stored)) => {
-                            seq.history = req.ids[..len].to_vec();
-                            reused = len;
-                            from_checkpoint = checkpoint;
-                            if len == req.ids.len() {
-                                seed = Some(stored);
-                            }
-                        }
-                        Err(e) => {
-                            seq.failed = true;
-                            return Err(map_step(e));
-                        }
-                    }
-                }
-                _ => match seq.model.truncate_to(reused) {
-                    Ok(()) => seq.history.truncate(reused),
-                    Err(_) => {
-                        seq.reset();
-                        reused = 0;
-                    }
-                },
-            }
-            reused
-        } else if !seq.history.is_empty() && common == seq.history.len() && req.ids.len() > common {
-            common // the live state already covers the prefix: feed only the rest
-        } else {
-            // the state cannot be rolled back: restore the longest saved session that is a prefix, else start over
-            let saved = self
-                .snapshots
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .best(&req.ids);
-            seq.reset();
-            match saved {
-                Some((len, checkpoint, bytes)) => {
-                    let id = seq.model_id.clone();
-                    match seq.model.load_slot(&id, &bytes) {
-                        Ok((ids, stored)) => {
-                            seq.history = ids;
-                            from_checkpoint = checkpoint;
-                            if len == req.ids.len() {
-                                seed = Some(stored);
-                            }
-                            len
-                        }
-                        Err(e) => {
-                            seq.failed = true;
-                            return Err(map_step(e));
-                        }
-                    }
-                }
-                None => 0,
-            }
-        };
-        req.prefill.start(req.ids.len(), reused);
-        tracing::debug!(target: "strata::cache", reused_tokens = reused, prompt_tokens = req.ids.len(),
-            "prefix / session decision");
-        // child spans of the request span entered by the caller on this worker thread (S23-R008)
-        let prefill_span = tracing::debug_span!(target: "strata::engine", "prefill",
-            prompt_tokens = req.ids.len())
-        .entered();
-        let mut logits = seed.unwrap_or_default();
-        let main_cpu = match mtp_set {
-            Some(_) => {
-                Some(Qwen4Exp::load(loaded.view).map_err(|e| EngineError::Failed(e.to_string()))?)
-            }
-            None => None,
-        };
-        let mut mtp_drafter = match (mtp_set, &main_cpu) {
-            (Some(set), Some(main)) => {
-                let mut d = MtpDrafter::load(set, main)
-                    .map_err(|e| EngineError::Failed(e.to_string()))?
-                    .with_options(MtpOptions {
-                        adaptive: self.options.spec_adaptive,
-                        tuning: self.options.mtp_tuning,
-                        ..MtpOptions::default()
-                    });
-                if let Some(ids) = self.mtp_subset_ids(&loaded)? {
-                    d = match MtpSubsetHead::from_model(main, &ids) {
-                        Some(h) => d.with_subset_head(Arc::new(h)),
-                        None => d.with_draft_vocab(&ids),
-                    };
-                }
-                d.expect_prompt(&req.ids)
-                    .map_err(|e| EngineError::Failed(e.to_string()))?;
-                Some(d)
-            }
-            _ => None,
-        };
-        let mtp_active = mtp_drafter.is_some();
-        // Chunked prefill: only a token whose logits are used goes through the full path (the prompt's last token, and
-        // the token that ends a `strata_prefix` pin, whose slot file stores its logits). The rest are read without the
-        // head (`prefill`), in pieces so a cancel is seen between them.
-        let n = req.ids.len();
-        let pin = req.pin.filter(|&p| req.checkpoint && p < n && p > reused);
-        let mut at = reused;
-        if let Some(d) = mtp_drafter.as_mut() {
-            // the draft head sees every prompt token's residual stream: one token at a time with the residual
-            for &t in &req.ids {
-                if cancel.load(Ordering::Relaxed) {
-                    return Ok(cancelled());
-                }
-                let (l, r) = seq.step_residual(t).map_err(map_step)?;
-                d.observe_residuals(&r);
-                logits = l;
-                req.progress.fetch_add(1, Ordering::Relaxed);
-                at += 1;
-                req.prefill.advance(at);
-            }
-        }
-        while at < n {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(cancelled());
-            }
-            let needs_logits = |j: usize| j == n - 1 || pin == Some(j + 1);
-            let end = (at..n).find(|&j| needs_logits(j)).unwrap_or(n - 1);
-            let stop = end.min(at + PREFILL_PIECE);
-            if stop > at {
-                seq.prefill(&req.ids[at..stop]).map_err(map_step)?;
-                req.progress
-                    .fetch_add((stop - at) as u64, Ordering::Relaxed);
-                req.prefill.advance(stop);
-                at = stop;
-                continue;
-            }
-            logits = seq.step(req.ids[at]).map_err(map_step)?;
-            at += 1;
-            // a `strata_prefix` pin inside the prompt: save the sequence at that length so a later request that shares
-            // the prefix can restore it instead of reading it again (S10-R011)
-            if pin == Some(at)
-                && let Ok(bytes) = seq.model.slot_bytes(&seq.model_id, &seq.history, &logits)
-            {
-                self.snapshots
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(req.ids[..at].to_vec(), bytes, true);
-            }
-            req.progress.fetch_add(1, Ordering::Relaxed);
-            req.prefill.advance(at);
-        }
-        seq.last.clone_from(&logits);
-        // The state at the prompt's end is a saved session too (S19-R105): an identical repeat or a shorter follow-up
-        // reuses it. `logits` is empty only when nothing was fed (a restored session covering the whole prompt).
-        if !seq.model.is_dense()
-            && req.checkpoint
-            && !logits.is_empty()
-            && let Ok(bytes) = seq.model.slot_bytes(&seq.model_id, &seq.history, &logits)
-        {
-            self.snapshots
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(req.ids.clone(), bytes, false);
-        }
-        // Lookup drafts (S19-R115/R116): a verify window rolls back by truncation (attention-only models) or by a state
-        // snapshot (the recurrent two: correctness, not speed).
-        drop(prefill_span);
-        let _decode_span =
-            tracing::debug_span!(target: "strata::engine", "decode", max_new = req.max_new)
-                .entered();
-        let max_draft = self.options.spec_draft;
-        let _ = mtp_active;
-        let sampling = SamplerParams {
-            gumbel: self.options.gumbel,
-            ..req.sampling
-        };
-        let params = DecodeParams {
-            sampling: &sampling,
+        let ctx = RequestCtx {
             stop: &self.stop,
-            max_new: req.max_new,
-            max_draft,
-            accept: DraftAccept::Exact,
+            gumbel: self.options.gumbel,
+            spec_draft: self.options.spec_draft,
+            spec_adaptive: self.options.spec_adaptive,
+            mtp_tuning: self.options.mtp_tuning,
+            mtp,
+            mtp_subset: &self.mtp_subset,
+            snapshots: &self.snapshots,
         };
-        let mut lookup = CountedDrafter::new(max_draft);
-        let drafter: &mut dyn Drafter = match mtp_drafter.as_mut() {
-            Some(d) => d,
-            None => &mut lookup,
-        };
-        let mut run = Run { seq, err: None };
-        let mut steps = StepStats {
-            reused_checkpoint: Some(if from_checkpoint { reused as u64 } else { 0 }),
-            ..StepStats::default()
-        };
-        let res = decode(
-            &mut Timed::new(&mut run, &mut steps),
-            drafter,
-            &req.ids,
-            logits,
-            &params,
-            &|| cancel.load(Ordering::Relaxed),
-            &mut |id| {
-                on_token(id);
-                req.progress.fetch_add(1, Ordering::Relaxed);
-            },
-        );
-        let (produced, ending) = match res {
-            Ok(v) => v,
-            Err(DecodeError::Model(m)) => {
-                return Err(run.err.map_or_else(
-                    || EngineError::Failed(m.to_string()),
-                    |e| match e {
-                        strata_hip::HipError::Invalid(msg) if msg.contains("context") => {
-                            EngineError::ContextFull {
-                                pos: run.seq.model.position(),
-                                max: self.context,
-                            }
-                        }
-                        other => map_step(other),
-                    },
-                ));
-            }
-            Err(DecodeError::Sampler(s)) => return Err(EngineError::Failed(s.to_string())),
-        };
-        if let Some(e) = run.err.take() {
-            run.seq.failed = true; // a rollback failed after the last window
-            return Err(map_step(e));
-        }
-        // keep the recurrent models' new state as a saved session: the next request of the same chat restores it
-        let seq = run.seq;
-        if !seq.model.is_dense()
-            && req.checkpoint
-            && !seq.failed
-            && let Ok(bytes) = seq.model.slot_bytes(&seq.model_id, &seq.history, &seq.last)
-        {
-            self.snapshots
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(seq.history.clone(), bytes, false);
-        }
-        let mtp_stats = mtp_drafter.as_ref().map(MtpDrafter::stats);
-        steps.layers_on_device = Some(seq.model.device_layers() as u64);
-        if let Some(e) = seq.model.take_expert_stats() {
-            steps.expert_cache_hits = Some(e.hits);
-            steps.expert_cache_misses = Some(e.misses);
-            steps.expert_cache_read_bytes = Some(e.read_bytes);
-            // derived from the placement (S23-R018): no `last_hit_rate` is published from them. Per-expert placement
-            // (ADR 0021 D9) counts the routed uses on the device, so its rate is measured and is published.
-            steps.expert_counts_derived = !seq.model.hip().expert_placed();
-        }
-        let usage = seq.model.kv_usage();
-        steps.kv_device_bytes = usage.device;
-        steps.kv_host_bytes = usage.host;
-        steps.drafter = (max_draft > 0).then_some(if mtp_drafter.is_some() {
-            "mtp"
-        } else {
-            "lookup"
-        });
-        Ok(GenStats {
-            completion_tokens: produced,
-            cached_tokens: reused,
-            draft_proposed: mtp_stats.map_or(lookup.proposed, |s| s.proposed),
-            draft_accepted: mtp_stats.map_or(lookup.accepted, |s| s.accepted),
-            steps,
-            finish: match ending {
-                Ending::Length => Finish::Length,
-                Ending::Stop => Finish::Stop,
-                Ending::Cancelled => Finish::Cancelled,
-            },
-        })
-    }
-}
-
-/// The decode loop's view of the sequence: one token per step, a window as a run of steps. A device error is kept in
-/// `err` (the loop only sees a model error), and `generate` returns the device error itself.
-struct Run<'a> {
-    seq: &'a mut Seq,
-    err: Option<strata_hip::HipError>,
-}
-
-impl Run<'_> {
-    fn fail(&mut self, e: strata_hip::HipError) -> ModelError {
-        self.err = Some(e);
-        ModelError::Unsupported("the device step failed".into())
-    }
-}
-
-/// A verify window's starting point: a position where a rollback is a cache truncation, or the recurrent model's own
-/// state snapshot, where there is nothing to truncate.
-enum RunCheckpoint {
-    /// The attention-only models: `truncate_to` this position.
-    Position(usize),
-    /// A recurrent model: its slot bytes at the checkpoint (`None` when they could not be taken, which fails the
-    /// request on the restore).
-    Snapshot(Option<Vec<u8>>),
-}
-
-impl Decoder for Run<'_> {
-    type Checkpoint = RunCheckpoint;
-
-    fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
-        self.seq.model.take_phase_secs()
-    }
-
-    fn feed(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
-        if self.err.is_some() {
-            return Err(ModelError::Unsupported(
-                "an earlier device step failed".into(),
-            ));
-        }
-        let mut last = None;
-        for &t in tokens {
-            match self.seq.step(t) {
-                Ok(l) => last = Some(l),
-                Err(e) => return Err(self.fail(e)),
-            }
-        }
-        let logits = last.ok_or_else(|| ModelError::Unsupported("no token to feed".into()))?;
-        self.seq.last.clone_from(&logits);
-        Ok(logits)
-    }
-
-    /// A verify window: the logits after **every** token, row after row. The head runs per token on this backend
-    /// (the CPU tail's or the device's own), so a window is a run of steps that keeps every row: correctness, not a
-    /// batched-matmul speed claim.
-    fn feed_all(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
-        if self.err.is_some() {
-            return Err(ModelError::Unsupported(
-                "an earlier device step failed".into(),
-            ));
-        }
-        let mut rows = Vec::new();
-        for &t in tokens {
-            match self.seq.step(t) {
-                Ok(l) => {
-                    rows.extend_from_slice(&l);
-                    self.seq.last = l;
-                }
-                Err(e) => return Err(self.fail(e)),
-            }
-        }
-        Ok(rows)
-    }
-
-    /// The MTP head's input: a qwen4exp sequence returns the residual stream of every token it feeds.
-    fn feed_traced(
-        &mut self,
-        tokens: &[u32],
-        all_rows: bool,
-    ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
-        if self.err.is_some() {
-            return Err(ModelError::Unsupported(
-                "an earlier device step failed".into(),
-            ));
-        }
-        if !matches!(self.seq.model, LoadedModel::Qwen4(_)) {
-            let logits = if all_rows {
-                self.feed_all(tokens)?
-            } else {
-                self.feed(tokens)?
-            };
-            return Ok((logits, None));
-        }
-        let (mut rows, mut residuals, mut last) = (Vec::new(), Vec::new(), Vec::new());
-        for &t in tokens {
-            match self.seq.step_residual(t) {
-                Ok((l, r)) => {
-                    if all_rows {
-                        rows.extend_from_slice(&l);
-                    }
-                    residuals.extend_from_slice(&r);
-                    last = l;
-                }
-                Err(e) => return Err(self.fail(e)),
-            }
-        }
-        self.seq.last.clone_from(&last);
-        Ok((if all_rows { rows } else { last }, Some(residuals)))
-    }
-
-    fn checkpoint(&self) -> RunCheckpoint {
-        if self.seq.model.is_dense() {
-            RunCheckpoint::Position(self.seq.history.len())
-        } else {
-            RunCheckpoint::Snapshot(
-                self.seq
-                    .model
-                    .slot_bytes(&self.seq.model_id, &self.seq.history, &self.seq.last)
-                    .ok(),
-            )
-        }
-    }
-
-    fn restore(&mut self, ck: &RunCheckpoint) {
-        match ck {
-            RunCheckpoint::Position(n) => match self.seq.model.truncate_to(*n) {
-                Ok(()) => self.seq.history.truncate(*n),
-                Err(e) => self.err = Some(e),
-            },
-            RunCheckpoint::Snapshot(Some(bytes)) => {
-                let id = self.seq.model_id.clone();
-                match self.seq.model.load_slot(&id, bytes) {
-                    Ok((ids, logits)) => {
-                        self.seq.history = ids;
-                        self.seq.last = logits;
-                    }
-                    Err(e) => self.err = Some(e),
-                }
-            }
-            RunCheckpoint::Snapshot(None) => {
-                self.err = Some(strata_hip::HipError::Unsupported(
-                    "a recurrent model could not snapshot its state for the draft rollback".into(),
-                ));
-            }
-        }
+        // the HIP sequence counts its own device steps (`Seq::adapt_tokens`)
+        run_request(&ctx, seq, req, cancel, on_token, &mut 0)
     }
 }
 
@@ -2048,8 +1720,4 @@ fn slot_fail(e: strata_hip::HipError) -> SlotFail {
         }
         other => SlotFail::Failed(other.to_string()),
     }
-}
-
-fn map_step(e: strata_hip::HipError) -> EngineError {
-    EngineError::Failed(e.to_string())
 }

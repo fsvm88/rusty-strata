@@ -9,12 +9,8 @@ use std::time::Duration;
 
 use strata_engine::arch::Arch;
 use strata_engine::attention::KvUsage;
-use strata_engine::model::ModelError;
-use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpSubsetHead, MtpTuning};
-use strata_engine::sampler::SamplerParams;
-use strata_engine::speculate::{
-    DecodeError, DecodeParams, Decoder, DraftAccept, Drafter, Ending, decode,
-};
+use strata_engine::model4::Qwen4Exp;
+use strata_engine::mtp::{MtpSubsetHead, MtpTuning};
 use strata_gguf::GgufSet;
 use strata_gpu::{
     DevicePlacement, EngineError as DeviceError, EngineOptions, Gpu, GpuError, Hybrid4Engine,
@@ -24,11 +20,11 @@ use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
 
 use crate::device::Refusal;
-use crate::engine::{
-    Engine, EngineError, Finish, GenRequest, GenStats, LoadInfo, SlotFail, SlotInfo, StepStats,
-    Timed,
+use crate::device_seq::{
+    DeviceSeq, MtpSource, RequestCtx, SNAPSHOT_BYTES, SNAPSHOT_ENTRIES, check_request, run_request,
 };
-use crate::spec_support::CountedDrafter;
+use crate::engine::{Engine, EngineError, GenRequest, GenStats, LoadInfo, SlotFail, SlotInfo};
+use crate::spec_support::SnapshotCache;
 
 /// How the device engine is built (S19-R071).
 #[derive(Debug, Clone)]
@@ -108,8 +104,8 @@ pub struct GpuBackedEngine {
     session: Mutex<Option<Vec<f32>>>,
     /// Saved sessions of the recurrent engines, newest last (S19-R105): the `qwen4exp`/`qwen35moe` state cannot be
     /// rolled back, so a request that shares a prefix with one of them restores it rather than reading the prefix
-    /// again. Bounded by [`SNAPSHOT_ENTRIES`] and [`SNAPSHOT_BYTES`]; dropped with the model.
-    snapshots: Mutex<Vec<Snapshot>>,
+    /// again. Bounded by `SNAPSHOT_ENTRIES` and `SNAPSHOT_BYTES`; dropped with the model.
+    snapshots: Mutex<SnapshotCache>,
     /// What the last build reported about itself (S23-R017).
     load_info: Mutex<Option<LoadInfo>>,
     /// Placement retries summed over every load of this engine, so the metric stays monotonic across reloads.
@@ -126,13 +122,6 @@ pub struct GpuBackedEngine {
     /// tier spans the unloads and reloads of the model (S08-R013). Empty until the first unload.
     carried_counts: Mutex<Vec<Vec<u64>>>,
 }
-
-/// How many saved sessions the recurrent device engines keep (S19-R105), as the CPU engine's snapshot count
-/// (`DEFAULT_PROMPT_CACHE`, S10-R005): a prompt end and an end of reply per conversation.
-const SNAPSHOT_ENTRIES: usize = 6;
-/// The byte budget of those sessions (S19-R105), as the CPU engine's snapshot budget (S10-R005): a `qwen4exp` session
-/// is around 120 MB on the real pack, so two fit and several small-model sessions do.
-const SNAPSHOT_BYTES: usize = 1 << 30;
 
 /// The adapter of one engine. The qwen4exp and qwen35moe engines borrow their adapter for `'static` (they hold the device
 /// side of the layers), so that adapter is leaked, once per engine; the dense engines borrow only for the call and the
@@ -241,37 +230,6 @@ impl Live {
             Self::Qwen35(h) => h.is_failed(),
         }
     }
-
-    /// The session as a slot file, for the snapshot cache (S19-R105). `None` for the dense engines (their reuse is
-    /// S19-R101's rollback, no snapshots needed).
-    fn snapshot_bytes(&self, logits: &[f32]) -> Option<Result<Vec<u8>, DeviceError>> {
-        match self {
-            Self::Qwen4(h) => Some(h.slot_bytes(logits)),
-            Self::Qwen35(h) => Some(h.slot_bytes(logits)),
-            Self::Dense(_) => None,
-        }
-    }
-
-    /// Installs a snapshot's state and returns its logits (S19-R105). The bytes are the engine's own `slot_bytes`.
-    fn load_snapshot(&mut self, bytes: &[u8]) -> Result<Vec<f32>, DeviceError> {
-        match self {
-            Self::Qwen4(h) => h.load_slot(bytes).map(|(_, logits)| logits),
-            Self::Qwen35(h) => h.load_slot(bytes).map(|(_, logits)| logits),
-            Self::Dense(_) => Err(DeviceError::Gpu(GpuError::Unsupported(
-                "snapshots are for the recurrent engines".into(),
-            ))),
-        }
-    }
-}
-
-/// One saved session of a recurrent device engine (S19-R105): the token ids it covers and the engine's own slot bytes
-/// (state plus the logits after the last fed token), ready for `load_slot`.
-struct Snapshot {
-    ids: Vec<u32>,
-    bytes: Vec<u8>,
-    /// A schedule checkpoint (a `strata_prefix` pin, S10-R011) rather than a prompt-end or reply-end session; reuse
-    /// from one reports the `checkpoint` kind (S23-R014), as the CPU engine's checkpoints do.
-    checkpoint: bool,
 }
 
 impl GpuBackedEngine {
@@ -387,7 +345,7 @@ impl GpuBackedEngine {
             stop: special.eog,
             live: Mutex::new(None),
             session: Mutex::new(None),
-            snapshots: Mutex::new(Vec::new()),
+            snapshots: Mutex::new(SnapshotCache::new(SNAPSHOT_ENTRIES, SNAPSHOT_BYTES)),
             load_info: Mutex::new(None),
             oom_total: std::sync::atomic::AtomicU64::new(0),
             adapt_tokens: AtomicU64::new(0),
@@ -601,49 +559,6 @@ impl GpuBackedEngine {
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = logits;
     }
 
-    /// Keeps `bytes` as the saved session of `ids` (S19-R105), newest last, evicting oldest-first once the entries or
-    /// the byte budget are over. A session bigger than the whole budget is not kept.
-    fn push_snapshot(&self, ids: Vec<u32>, bytes: Vec<u8>, checkpoint: bool) {
-        if ids.is_empty() || bytes.len() > SNAPSHOT_BYTES {
-            return;
-        }
-        let mut g = self
-            .snapshots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        g.retain(|s| s.ids != ids);
-        g.push(Snapshot {
-            ids,
-            bytes,
-            checkpoint,
-        });
-        while g.len() > SNAPSHOT_ENTRIES
-            || g.iter().map(|s| s.bytes.len()).sum::<usize>() > SNAPSHOT_BYTES
-        {
-            g.remove(0);
-        }
-    }
-
-    /// The longest saved session whose ids are a prefix of `ids` (S19-R105): two prefixes of one prompt are equal
-    /// when they are equally long, so the length picks one. Returns its length and bytes.
-    fn best_snapshot(&self, ids: &[u32]) -> Option<(usize, bool, Vec<u8>)> {
-        let g = self
-            .snapshots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        g.iter()
-            .filter(|s| !s.ids.is_empty() && s.ids.len() <= ids.len() && ids.starts_with(&s.ids))
-            .max_by_key(|s| s.ids.len())
-            .map(|s| (s.ids.len(), s.checkpoint, s.bytes.clone()))
-    }
-
-    fn clear_snapshots(&self) {
-        self.snapshots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-    }
-
     /// Builds the device stack. `Auto` takes the largest prefix that fits the free memory minus the reserve, and a
     /// prefix of 0 layers is a refusal (the CPU engine runs instead); `Refuse` needs the whole model to fit (S19-R071).
     fn build(&self) -> Result<Live, Refusal> {
@@ -825,7 +740,10 @@ impl Engine for GpuBackedEngine {
         };
         if freed {
             self.set_session(None);
-            self.clear_snapshots();
+            self.snapshots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
         }
         *self
             .load_info
@@ -893,7 +811,10 @@ impl Engine for GpuBackedEngine {
         self.set_session(Some(logits));
         // the restored session is a saved session too (S19-R105): an immediate repeat or follow-up reuses it
         if h.is_recurrent() {
-            self.push_snapshot(ids.clone(), bytes.clone(), false);
+            self.snapshots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(ids.clone(), bytes.clone(), false);
         }
         Ok(SlotInfo {
             tokens: ids.len(),
@@ -913,17 +834,7 @@ impl Engine for GpuBackedEngine {
         on_token: &mut dyn FnMut(u32),
     ) -> Result<GenStats, EngineError> {
         self.load()?;
-        if req.ids.is_empty() {
-            return Err(EngineError::Failed("the prompt has no tokens".into()));
-        }
-        // a prompt that fills the context leaves no cell for a reply: refuse it before any state is touched, as the HIP
-        // engine does (ADR 0026 stage 3, converging the two request paths)
-        if req.ids.len() >= self.context {
-            return Err(EngineError::ContextFull {
-                pos: req.ids.len(),
-                max: self.context,
-            });
-        }
+        check_request(req, self.context)?;
         let mut guard = self.slot();
         let h = guard
             .as_mut()
@@ -936,520 +847,218 @@ impl Engine for GpuBackedEngine {
         let _ = h.take_expert_stats();
         // MTP drafting (S19-R116): only qwen4exp has a draft head (S17-R006), and it is the model's own `mtp.*` tensors
         // or the `--mtp` file. The head runs on the CPU against the same weights, fed each token's residual stream.
-        let mtp_source = match h {
-            Live::Qwen4(_) => self.mtp.or_else(|| {
-                strata_engine::mtp::draft_head_report(self.set, None)
-                    .embedded
-                    .then_some(self.set)
-            }),
+        let mtp = match h {
+            Live::Qwen4(_) if self.options.spec_draft > 0 => self
+                .mtp
+                .or_else(|| {
+                    strata_engine::mtp::draft_head_report(self.set, None)
+                        .embedded
+                        .then_some(self.set)
+                })
+                .map(|set| MtpSource {
+                    set,
+                    draft_ids: self.mtp_draft_ids.clone(),
+                }),
             _ => None,
         };
-        let mtp_active = self.options.spec_draft > 0 && mtp_source.is_some();
-        // Prefix reuse. The dense (attention-only) engine keeps the longest common prefix of the prompt with its
-        // history by rolling the position back, but always feeds the last prompt token (only a fed token has logits;
-        // S19-R101). The recurrent engines (qwen4exp, qwen35moe) cannot roll back: they continue from the live history
-        // when it is a strict prefix of the prompt, and otherwise restore the longest saved session that is one
-        // (S19-R105). `seed` carries the logits a restored session already has when it covers the whole prompt.
-        let (reused, seed, from_checkpoint) = if mtp_active {
-            // the draft head needs the residual of every prompt token (S06-R015), and the reused prefix's rows are
-            // gone: MTP turns prefix reuse off, as the CPU engine's MTP does
-            h.reset();
-            (0, None, false)
-        } else {
-            match h {
-                Live::Dense(d) => {
-                    let common = d
-                        .history()
-                        .iter()
-                        .zip(&req.ids)
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    let mut reused = common.min(req.ids.len() - 1);
-                    // a saved session (a `strata_prefix` pin, S10-R011) may reach farther than the live rollback
-                    let mut seed = None;
-                    let mut from_checkpoint = false;
-                    if let Some((len, checkpoint, bytes)) = self.best_snapshot(&req.ids)
-                        && len > reused
-                    {
-                        match d.load_slot(self.gpu.get(), &bytes) {
-                            Ok((_, stored)) => {
-                                reused = len;
-                                from_checkpoint = checkpoint;
-                                if len == req.ids.len() {
-                                    seed = Some(stored);
-                                }
-                            }
-                            // a snapshot is a valid state; a failure here is a damaged file, not a rollback
-                            Err(e) => return Err(engine_error(e)),
-                        }
-                    } else {
-                        match d.truncate_to(reused) {
-                            Ok(()) => {}
-                            // a rollback that fails for any reason starts the sequence over, as the HIP engine does; the
-                            // `SequenceFailed` of an earlier request was the only case before (D7, ADR 0026 stage 3)
-                            Err(_) => {
-                                d.reset();
-                                reused = 0;
-                            }
-                        }
-                    }
-                    (reused, seed, from_checkpoint)
-                }
-                Live::Qwen4(_) | Live::Qwen35(_) => {
-                    let live = h.history().len();
-                    let common = h
-                        .history()
-                        .iter()
-                        .zip(&req.ids)
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    if !h.is_failed() && common == live && req.ids.len() > live {
-                        (common, None, false) // the live state already covers the prefix: feed only the rest
-                    } else if let Some((_, checkpoint, bytes)) = self.best_snapshot(&req.ids) {
-                        match h.load_snapshot(&bytes) {
-                            Ok(stored) => {
-                                let len = h.history().len();
-                                if len == req.ids.len() {
-                                    (len, Some(stored), checkpoint)
-                                } else {
-                                    (len, None, checkpoint)
-                                }
-                            }
-                            Err(DeviceError::SequenceFailed) => {
-                                h.reset();
-                                (0, None, false)
-                            }
-                            Err(e) => return Err(engine_error(e)),
-                        }
-                    } else {
-                        h.reset();
-                        (0, None, false)
-                    }
-                }
-            }
-        };
-        // the device steps of this request are the history growth after this point (S08-R013)
-        let base = h.history().len();
-        req.prefill.start(req.ids.len(), reused);
-        tracing::debug!(target: "strata::cache", reused_tokens = reused, prompt_tokens = req.ids.len(),
-            "prefix / session decision");
-        // child spans of the request span entered by the caller on this worker thread (S23-R008)
-        let prefill_span = tracing::debug_span!(target: "strata::engine", "prefill",
-            prompt_tokens = req.ids.len())
-        .entered();
-        let mut logits = seed.unwrap_or_default();
-        // the MTP drafter borrows a handle on the weights, so the engine can still be stepped while it exists
-        let mtp_model = if mtp_active {
-            match &*h {
-                Live::Qwen4(d) => Some(d.model_arc()),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let mut mtp_drafter = match (mtp_source, &mtp_model) {
-            (Some(set), Some(model)) => {
-                let mut d = MtpDrafter::load(set, model)
-                    .map_err(|e| EngineError::Failed(e.to_string()))?
-                    .with_options(MtpOptions {
-                        adaptive: self.options.spec_adaptive,
-                        tuning: self.options.mtp_tuning,
-                        ..MtpOptions::default()
-                    });
-                if let Some(ids) = &self.mtp_draft_ids {
-                    // the gathered rows are cached on the engine, so a request does not copy them again
-                    let head = match &mtp_model {
-                        Some(model) => {
-                            let mut g = self
-                                .mtp_subset
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner);
-                            if g.is_none() {
-                                *g = MtpSubsetHead::from_model(model, ids).map(std::sync::Arc::new);
-                            }
-                            g.clone()
-                        }
-                        None => None,
-                    };
-                    d = match head {
-                        Some(h) => d.with_subset_head(h),
-                        None => d.with_draft_vocab(ids),
-                    };
-                }
-                d.expect_prompt(&req.ids)
-                    .map_err(|e| EngineError::Failed(e.to_string()))?;
-                Some(d)
-            }
-            _ => None,
-        };
-        // Chunked prefill (S19-R106): the dense engines run the prompt in chunks. Only a token whose logits are used goes
-        // through the per-token path: the prompt's last token and the token that ends a `strata_prefix` pin (its slot
-        // file stores its logits, S10-R011); everything between them is one chunk submission each. Every token of a
-        // chunk is still read (the weights once per token, no batched matmul yet), so this saves submissions and host
-        // round trips, not weight traffic. The recurrent engines have no chunked prefill and go token by token. The
-        // same shape as the HIP engine's prefill loop (ADR 0026 stage 3); the pin used to turn chunking off here.
-        let n = req.ids.len();
-        let pin = req.pin.filter(|&p| req.checkpoint && p < n && p > reused);
-        let mut at = reused;
-        while at < n {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(GenStats {
-                    completion_tokens: 0,
-                    cached_tokens: 0,
-                    draft_proposed: 0,
-                    draft_accepted: 0,
-                    steps: StepStats::default(),
-                    finish: Finish::Cancelled,
-                });
-            }
-            if let Live::Dense(d) = h {
-                let end = match pin {
-                    Some(p) if p > at => p - 1,
-                    _ => n - 1,
-                };
-                if end > at {
-                    let chunk = &req.ids[at..end];
-                    let chunk_start = std::time::Instant::now();
-                    d.prefill_prefix(self.gpu.get(), chunk)
-                        .map_err(engine_error)?;
-                    tracing::debug!(target: "strata::engine", tokens = chunk.len(),
-                        ms = (chunk_start.elapsed().as_secs_f64() * 1e4).round() / 10.0, "prefill chunk");
-                    req.progress
-                        .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                    req.prefill.advance(end);
-                    at = end;
-                    continue;
-                }
-            }
-            let t = req.ids[at];
-            logits = match (&mut mtp_drafter, &mut *h) {
-                (Some(d), Live::Qwen4(q)) => {
-                    let (_, l, r) = q.step_logits_residual(t).map_err(engine_error)?;
-                    d.observe_residuals(&r);
-                    l
-                }
-                _ => h.step(self.gpu.get(), t).map_err(engine_error)?,
-            };
-            at += 1;
-            // a `strata_prefix` pin inside the prompt: save the sequence at that length so a later request that shares
-            // the prefix can restore it instead of reading it again (S10-R011, on the device)
-            if pin == Some(at) {
-                let ids = req.ids[..at].to_vec();
-                match h {
-                    Live::Dense(d) => {
-                        if let Ok(bytes) = d.slot_bytes(self.gpu.get(), &logits) {
-                            self.push_snapshot(ids, bytes, true);
-                        }
-                    }
-                    _ => {
-                        if let Some(Ok(bytes)) = h.snapshot_bytes(&logits) {
-                            self.push_snapshot(ids, bytes, true);
-                        }
-                    }
-                }
-            }
-            req.progress.fetch_add(1, Ordering::Relaxed);
-            req.prefill.advance(at);
-        }
-        // The state at the prompt's end is a saved session too (S19-R105): an identical repeat or a shorter
-        // follow-up reuses it, as the CPU engine's end-of-prompt snapshot does. `logits` is empty only when nothing
-        // was fed (a session covering the whole prompt is already saved). `strata_checkpoint: false` (S10-R011) turns
-        // every save of this request off, as it does on the CPU engine.
-        if h.is_recurrent()
-            && req.checkpoint
-            && !logits.is_empty()
-            && let Some(Ok(bytes)) = h.snapshot_bytes(&logits)
-        {
-            self.push_snapshot(req.ids.clone(), bytes, false);
-        }
-        // the server's own decode loop: lookup drafts (S19-R115) when the live engine can verify a window, one token
-        // per step otherwise. The text never changes (S06-R001): a draft is kept only when plain decoding would have
-        // produced it.
-        drop(prefill_span);
-        let _decode_span =
-            tracing::debug_span!(target: "strata::engine", "decode", max_new = req.max_new)
-                .entered();
-        let drafting = mtp_active
-            || match h {
-                // K = N is drafting-capable too since the whole-model window head (S19-R114's open half). The recurrent
-                // engines verify a window by feeding it one token at a time and restore with a state snapshot (S19-R116).
-                Live::Dense(d) => self.options.spec_draft > 0 && !d.staged_expert_cache(),
-                Live::Qwen4(_) | Live::Qwen35(_) => self.options.spec_draft > 0,
-            };
-        if self.options.spec_draft > 0 && !drafting {
-            tracing::info!(
-                target: "strata::request",
-                "lookup drafts are idle: this engine has no window head (a staged expert-cache engine, S19-R115)"
-            );
-        }
-        let max_draft = if drafting { self.options.spec_draft } else { 0 };
-        let sampling = SamplerParams {
-            gumbel: self.options.gumbel,
-            ..req.sampling
-        };
-        let params = DecodeParams {
-            sampling: &sampling,
+        let ctx = RequestCtx {
             stop: &self.stop,
-            max_new: req.max_new,
-            max_draft,
-            accept: DraftAccept::Exact,
+            gumbel: self.options.gumbel,
+            spec_draft: self.options.spec_draft,
+            spec_adaptive: self.options.spec_adaptive,
+            mtp_tuning: self.options.mtp_tuning,
+            mtp,
+            mtp_subset: &self.mtp_subset,
+            snapshots: &self.snapshots,
         };
-        let mut lookup = CountedDrafter::new(max_draft);
-        let drafter: &mut dyn strata_engine::speculate::Drafter = match mtp_drafter.as_mut() {
-            Some(d) => d,
-            None => &mut lookup,
-        };
-        let mut run = Run {
+        // the logits after the last fed token, for a later slot save (S19-R103): the token ids come from the engine's
+        // own history, the logits from the request path
+        let mut seq = GpuSeq {
+            live: h,
             gpu: self.gpu.get(),
-            h,
-            err: None,
-            // the logits after the last fed token: the prompt's until a token is fed, for a later slot save (S19-R103)
-            last: logits.clone(),
+            last: self.session_logits().unwrap_or_default(),
         };
-        let mut steps = StepStats {
-            reused_checkpoint: Some(if from_checkpoint { reused as u64 } else { 0 }),
-            ..StepStats::default()
-        };
-        let res = decode(
-            &mut Timed::new(&mut run, &mut steps),
-            drafter,
-            &req.ids,
-            logits,
-            &params,
-            &|| cancel.load(Ordering::Relaxed),
-            &mut |id| {
-                on_token(id);
-                req.progress.fetch_add(1, Ordering::Relaxed);
-            },
-        );
-        self.adapt_tokens.fetch_add(
-            run.h.history().len().saturating_sub(base) as u64,
-            Ordering::Relaxed,
-        );
-        let (produced, ending) = match res {
-            Ok(v) => v,
-            Err(DecodeError::Model(m)) => {
-                return Err(run
-                    .err
-                    .map_or_else(|| EngineError::Failed(m.to_string()), engine_error));
-            }
-            Err(DecodeError::Sampler(s)) => return Err(EngineError::Failed(s.to_string())),
-        };
-        // a rollback after the last window can fail without the loop seeing it: the request fails then, as on HIP
-        // (ADR 0026 stage 3), instead of returning text from a sequence in an unknown state
-        if let Some(e) = run.err.take() {
-            return Err(engine_error(e));
+        let mut device_steps = 0;
+        let out = run_request(&ctx, &mut seq, req, cancel, on_token, &mut device_steps);
+        self.adapt_tokens.fetch_add(device_steps, Ordering::Relaxed);
+        if out.is_ok() {
+            self.set_session(Some(seq.last));
         }
-        steps.drafter = (max_draft > 0).then_some(if mtp_drafter.is_some() {
-            "mtp"
-        } else {
-            "lookup"
-        });
-        steps.layers_on_device = Some(run.h.split_k() as u64);
-        let usage = run.h.kv_usage();
-        steps.kv_device_bytes = usage.device;
-        steps.kv_host_bytes = usage.host;
-        steps.device_lost = Some(run.h.lost());
-        if let Some(e) = run.h.take_expert_stats() {
-            steps.expert_cache_hits = Some(e.hits);
-            steps.expert_cache_misses = Some(e.misses);
-            steps.expert_cache_read_bytes = Some(e.read_bytes);
-        }
-        // the live sequence's last logits, for a later slot save (S19-R103)
-        let last = run.last.clone();
-        self.set_session(Some(last.clone()));
-        // keep the recurrent engines' new state as a saved session (S19-R105): the next request of the same chat
-        // restores it instead of reading the prompt again
-        drop(run);
-        if h.is_recurrent()
-            && req.checkpoint
-            && !h.is_failed()
-            && let Some(bytes) = h.snapshot_bytes(&last)
-        {
-            match bytes {
-                Ok(bytes) => self.push_snapshot(h.history().to_vec(), bytes, false),
-                Err(e) => {
-                    tracing::info!(target: "strata::request", "session snapshot skipped: {e}");
-                }
-            }
-        }
-        // an MTP drafter reports its own counters (S06-R016); the lookup wrapper's are zero when it is not the one used
-        let mtp_stats = mtp_drafter.as_ref().map(MtpDrafter::stats);
-        Ok(GenStats {
-            completion_tokens: produced,
-            cached_tokens: reused,
-            draft_proposed: mtp_stats.map_or(lookup.proposed, |s| s.proposed),
-            draft_accepted: mtp_stats.map_or(lookup.accepted, |s| s.accepted),
-            steps,
-            finish: match ending {
-                Ending::Length => Finish::Length,
-                Ending::Stop => Finish::Stop,
-                Ending::Cancelled => Finish::Cancelled,
-            },
-        })
+        out
     }
 }
 
-/// The decode loop's view of the device: one token per step. A device error is kept in `err` (the loop only sees a
-/// model error), and `generate` returns the device error itself.
-struct Run<'a> {
+/// One live device sequence for the shared request path (`device_seq.rs`): the engine, the adapter its calls need, and
+/// the logits after the last fed token.
+struct GpuSeq<'a> {
+    live: &'a mut Live,
     gpu: &'a Gpu,
-    h: &'a mut Live,
-    err: Option<DeviceError>,
-    /// The logits after the last fed token (the slot save's, S19-R103).
     last: Vec<f32>,
 }
 
-/// A verify window's starting point (S19-R115/R116): the position on the attention-only engines, where a rollback is a
-/// cache truncation, or the recurrent engine's own state snapshot, where there is nothing to truncate.
-enum RunCheckpoint {
-    /// The attention-only engines: `truncate_to` this position.
-    Position(usize),
-    /// A recurrent engine: its slot bytes at the checkpoint (`None` when they could not be taken, which fails the
-    /// request on the restore).
-    Snapshot(Option<Vec<u8>>),
-}
+impl DeviceSeq for GpuSeq<'_> {
+    type Error = DeviceError;
 
-impl Decoder for Run<'_> {
-    type Checkpoint = RunCheckpoint;
-    fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
-        self.h.take_phases()
-    }
-    fn feed(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
-        if let Some(e) = &self.err {
-            return Err(ModelError::Unsupported(e.to_string()));
-        }
-        let mut last = None;
-        for &t in tokens {
-            match self.h.step(self.gpu, t) {
-                Ok(logits) => last = Some(logits),
-                Err(e) => {
-                    self.err = Some(e);
-                    return Err(ModelError::Unsupported("the device step failed".into()));
-                }
-            }
-        }
-        let logits = last.ok_or_else(|| ModelError::Unsupported("no token to feed".into()))?;
-        self.last.clone_from(&logits);
-        Ok(logits)
-    }
-    /// A verify window (S19-R114..R116): the logits after **every** token, in feeding order. A dense device engine
-    /// runs the window head — as chunks with a CPU tail (`K < N`), or, on the whole model (`K = N`), the device's own
-    /// per-token path with a head readback per row; a staged expert-cache engine and the recurrent engines feed the
-    /// tokens one by one and keep every row (on the recurrent engines the rollback is a state snapshot, and the
-    /// per-token feed means the drafts do no batched work: correctness, not a speed claim).
-    /// The MTP path's input (S06-R015, S19-R116): a qwen4exp device engine returns the residual stream of every token
-    /// it feeds (`HC * E` values), which the drafter pairs with the token ids; the other engines have none.
-    fn feed_traced(
-        &mut self,
-        tokens: &[u32],
-        all_rows: bool,
-    ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
-        if let Some(e) = &self.err {
-            return Err(ModelError::Unsupported(e.to_string()));
-        }
-        if !matches!(self.h, Live::Qwen4(_)) {
-            let logits = if all_rows {
-                self.feed_all(tokens)?
-            } else {
-                self.feed(tokens)?
-            };
-            return Ok((logits, None));
-        }
-        let mut rows = Vec::new();
-        let mut residuals = Vec::new();
-        let mut last = Vec::new();
-        let mut failed = None;
-        if let Live::Qwen4(h) = self.h {
-            for &t in tokens {
-                match h.step_logits_residual(t) {
-                    Ok((_, l, r)) => {
-                        if all_rows {
-                            rows.extend_from_slice(&l);
-                        }
-                        last = l;
-                        residuals.extend_from_slice(&r);
-                    }
-                    Err(e) => {
-                        failed = Some(e);
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(e) = failed {
-            self.err = Some(e);
-            return Err(ModelError::Unsupported("the device step failed".into()));
-        }
-        self.last.clone_from(&last);
-        Ok((if all_rows { rows } else { last }, Some(residuals)))
+    fn engine_error(&self, e: DeviceError) -> EngineError {
+        engine_error(e)
     }
 
-    fn feed_all(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
-        if let Some(e) = &self.err {
-            return Err(ModelError::Unsupported(e.to_string()));
+    fn unsupported(msg: &str) -> DeviceError {
+        DeviceError::Gpu(GpuError::Unsupported(msg.into()))
+    }
+
+    fn step(&mut self, token: u32) -> Result<Vec<f32>, DeviceError> {
+        self.live.step(self.gpu, token)
+    }
+
+    /// The dense engines run a chunk per call (S19-R106: the chunk path saves submissions and host round trips, not
+    /// weight traffic); the recurrent engines have no chunked prefill and feed one token at a time.
+    fn prefill(&mut self, tokens: &[u32]) -> Result<(), DeviceError> {
+        match self.live {
+            Live::Dense(d) => d.prefill_prefix(self.gpu, tokens),
+            _ => {
+                for &t in tokens {
+                    self.live.step(self.gpu, t)?;
+                }
+                Ok(())
+            }
         }
-        if let Live::Dense(d) = self.h
+    }
+
+    fn prefill_piece(&self) -> usize {
+        match self.live {
+            Live::Dense(_) => usize::MAX,
+            Live::Qwen4(_) | Live::Qwen35(_) => 1,
+        }
+    }
+
+    /// A verify window (S19-R114..R116): a dense device engine runs the window head, as chunks with a CPU tail (`K < N`)
+    /// or, on the whole model (`K = N`), the device's own per-token path with a head readback per row; a staged
+    /// expert-cache engine and the recurrent engines feed the tokens one by one and keep every row (on the recurrent
+    /// engines the rollback is a state snapshot, and the per-token feed means the drafts do no batched work:
+    /// correctness, not a speed claim).
+    fn window(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DeviceError> {
+        if let Live::Dense(d) = self.live
             && !d.staged_expert_cache()
         {
-            return match d.window_logits(self.gpu, tokens) {
-                Ok(rows) => {
-                    let n = rows.len() / tokens.len();
-                    self.last
-                        .clone_from(&rows[(tokens.len() - 1) * n..].to_vec());
-                    Ok(rows)
-                }
-                Err(e) => {
-                    self.err = Some(e);
-                    Err(ModelError::Unsupported("the device window failed".into()))
-                }
-            };
+            return d.window_logits(self.gpu, tokens);
         }
         let mut rows = Vec::new();
-        let mut last = Vec::new();
         for &t in tokens {
-            match self.h.step(self.gpu, t) {
-                Ok(logits) => {
-                    rows.extend_from_slice(&logits);
-                    last = logits;
-                }
-                Err(e) => {
-                    self.err = Some(e);
-                    return Err(ModelError::Unsupported("the device step failed".into()));
-                }
-            }
+            rows.extend_from_slice(&self.live.step(self.gpu, t)?);
         }
-        self.last.clone_from(&last);
         Ok(rows)
     }
-    fn checkpoint(&self) -> RunCheckpoint {
-        match &*self.h {
-            Live::Dense(d) => RunCheckpoint::Position(d.positions()),
-            // the recurrent engines have no rollback (S19-R101): the checkpoint is a full state snapshot, its own slot
-            // bytes, and the restore puts them back (S19-R116)
-            Live::Qwen4(h) => RunCheckpoint::Snapshot(h.slot_bytes(&self.last).ok()),
-            Live::Qwen35(h) => RunCheckpoint::Snapshot(h.slot_bytes(&self.last).ok()),
+
+    fn has_residual(&self) -> bool {
+        matches!(self.live, Live::Qwen4(_))
+    }
+
+    fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), DeviceError> {
+        match self.live {
+            Live::Qwen4(h) => h
+                .step_logits_residual(token)
+                .map(|(_, logits, residual)| (logits, residual)),
+            _ => Err(Self::unsupported(
+                "only qwen4exp has a residual stream for the MTP draft head",
+            )),
         }
     }
-    fn restore(&mut self, ck: &RunCheckpoint) {
-        match (&mut *self.h, ck) {
-            (Live::Dense(d), RunCheckpoint::Position(n)) => {
-                d.truncate_to(*n)
-                    .expect("a draft checkpoint is a position the engine held (S19-R115)");
-            }
-            (Live::Qwen4(_) | Live::Qwen35(_), RunCheckpoint::Snapshot(Some(bytes))) => {
-                match Live::load_snapshot(&mut *self.h, bytes) {
-                    Ok(logits) => self.last = logits,
-                    Err(e) => self.err = Some(e),
-                }
-            }
-            (_, RunCheckpoint::Snapshot(None)) => {
-                self.err = Some(DeviceError::Gpu(GpuError::Unsupported(
-                    "a recurrent engine could not snapshot its state for the draft rollback".into(),
-                )));
-            }
-            _ => unreachable!("the checkpoint and the engine agree on the kind"),
+
+    /// The MTP drafter borrows a handle on the weights, so the engine can still be stepped while it exists.
+    fn mtp_model(&self) -> Result<Option<std::sync::Arc<Qwen4Exp<'static>>>, EngineError> {
+        Ok(match &*self.live {
+            Live::Qwen4(d) => Some(d.model_arc()),
+            _ => None,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.live.reset();
+    }
+
+    fn history(&self) -> &[u32] {
+        self.live.history()
+    }
+
+    fn position(&self) -> usize {
+        match &*self.live {
+            Live::Dense(d) => d.positions(),
+            _ => self.live.history().len(),
         }
+    }
+
+    fn is_failed(&self) -> bool {
+        self.live.is_failed()
+    }
+
+    /// The engines track their own failure (`SequenceFailed`).
+    fn mark_failed(&mut self) {}
+
+    fn is_recurrent(&self) -> bool {
+        self.live.is_recurrent()
+    }
+
+    fn truncate_to(&mut self, n: usize) -> Result<(), DeviceError> {
+        match self.live {
+            Live::Dense(d) => d.truncate_to(n),
+            _ => Err(Self::unsupported(
+                "this architecture has recurrent state that cannot be rolled back",
+            )),
+        }
+    }
+
+    fn slot_bytes(&self, logits: &[f32]) -> Result<Vec<u8>, DeviceError> {
+        match &*self.live {
+            Live::Dense(d) => d.slot_bytes(self.gpu, logits),
+            Live::Qwen4(d) => d.slot_bytes(logits),
+            Live::Qwen35(d) => d.slot_bytes(logits),
+        }
+    }
+
+    fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), DeviceError> {
+        match self.live {
+            Live::Dense(d) => d.load_slot(self.gpu, bytes),
+            Live::Qwen4(d) => d.load_slot(bytes),
+            Live::Qwen35(d) => d.load_slot(bytes),
+        }
+    }
+
+    fn last(&self) -> &[f32] {
+        &self.last
+    }
+
+    fn set_last(&mut self, logits: Vec<f32>) {
+        self.last = logits;
+    }
+
+    /// A staged expert-cache engine has no window head (S19-R115); the recurrent engines verify a window by feeding it
+    /// one token at a time (S19-R116), and K = N is drafting-capable since the whole-model window head.
+    fn lookup_drafts_ok(&self) -> bool {
+        match &*self.live {
+            Live::Dense(d) => !d.staged_expert_cache(),
+            Live::Qwen4(_) | Live::Qwen35(_) => true,
+        }
+    }
+
+    fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
+        self.live.take_phases()
+    }
+
+    fn take_expert_stats(&mut self) -> Option<strata_gpu::ExpertStats> {
+        self.live.take_expert_stats()
+    }
+
+    fn layers_on_device(&self) -> usize {
+        self.live.split_k()
+    }
+
+    fn kv_usage(&self) -> KvUsage {
+        self.live.kv_usage()
+    }
+
+    fn device_lost(&self) -> Option<bool> {
+        Some(self.live.lost())
     }
 }
 
