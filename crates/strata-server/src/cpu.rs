@@ -13,6 +13,7 @@ use strata_engine::deepseek4::{Dspark, DsparkDrafter};
 use strata_engine::deepseek41::Deepseek41;
 use strata_engine::gptoss::GptOss;
 use strata_engine::granitehybrid::GraniteHybrid;
+use strata_engine::lfm2::Lfm2Moe;
 use strata_engine::mixtral::Mixtral;
 use strata_engine::model::{ModelError, Qwen35Moe, SeqState};
 use strata_engine::model4::{Qwen4Exp, SeqState4};
@@ -342,6 +343,7 @@ impl Loaded {
         let mut model = match Arch::from_gguf(static_set)? {
             Arch::Qwen35Moe | Arch::Qwen35 => AnyModel::Seq(Box::new(Qwen35Moe::load(static_set)?)),
             Arch::Qwen4Exp => AnyModel::Qwen4(Box::new(Qwen4Exp::load(static_set)?)),
+            Arch::Lfm2Moe => AnyModel::Seq(Box::new(Lfm2Moe::load(static_set)?)),
             Arch::NemotronHMoe => AnyModel::Seq(Box::new(NemotronH::load(static_set)?)),
             Arch::Granitehybrid => AnyModel::Seq(Box::new(GraniteHybrid::load(static_set)?)),
             Arch::Bailingmoe3 => AnyModel::Seq(Box::new(BailingMoe3::load(static_set)?)),

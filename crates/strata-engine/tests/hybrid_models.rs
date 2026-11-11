@@ -161,3 +161,49 @@ fn malformed_files_are_named_errors_and_the_architecture_guard_holds() {
         ));
     });
 }
+
+// covers S17-R012
+#[test]
+fn lfm2moe_loads_batches_and_resumes_from_a_slot() {
+    use common::tiny_lfm2moe_with;
+    use strata_engine::lfm2::Lfm2Moe;
+    with_bytes(&tiny_lfm2moe_with(7, &[]), |set| {
+        assert_eq!(Arch::from_gguf(set).unwrap(), Arch::Lfm2Moe);
+        let m = Lfm2Moe::load(set).unwrap();
+        assert_eq!((m.hp.n_layer, m.hp.l_cache, m.hp.n_dense_lead), (4, 3, 1));
+        assert_eq!(
+            (0..4).map(|il| m.is_conv(il)).collect::<Vec<_>>(),
+            [true, true, false, true]
+        );
+        let mut a = m.new_state();
+        let mut one = Vec::new();
+        for &t in &TOKENS {
+            one.extend(m.forward(&mut a, t).unwrap());
+        }
+        let mut b = m.new_state();
+        assert_eq!(
+            bits(&m.forward_batch_all(&mut b, &TOKENS).unwrap()),
+            bits(&one)
+        );
+        let mut live = m.new_state();
+        let logits = m.forward_batch(&mut live, &TOKENS[..4]).unwrap();
+        let bytes = Slot::encode_lfm2("m", &TOKENS[..4], &live, &logits);
+        let mut restored = Slot::decode(&bytes, "m").unwrap().into_lfm2(&m).unwrap();
+        assert_eq!(
+            bits(&m.forward_batch(&mut restored, &TOKENS[4..]).unwrap()),
+            bits(&m.forward_batch(&mut live, &TOKENS[4..]).unwrap())
+        );
+    });
+    // the per-layer kv-head array marks the convolution layers; a scalar is refused by name, as are bad widths
+    for (k, v, want) in [
+        ("attention.head_count_kv", Value::U32(2), "per-layer"),
+        ("shortconv.l_cache", Value::U32(1), "l_cache"),
+        ("expert_gating_func", Value::U32(4), "expert_gating_func"),
+        ("expert_used_count", Value::U32(9), "expert_used_count"),
+    ] {
+        with_bytes(&tiny_lfm2moe_with(7, &[(k, v)]), |set| {
+            let e = Lfm2Moe::load(set).err().unwrap().to_string();
+            assert!(e.contains(want), "{k}: {e}");
+        });
+    }
+}

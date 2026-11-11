@@ -250,6 +250,51 @@ fn from_json(text: String) -> Result<Value, Error> {
         .map_err(|e| Error::new(ErrorKind::InvalidOperation, format!("from_json: {e}")))
 }
 
+/// Hugging Face chat templates may wrap an assistant turn in `{% generation %}` ... `{% endgeneration %}`, which only marks the
+/// tokens a training run computes loss on (`return_assistant_tokens_mask`); rendering is unchanged. minijinja has no such
+/// statement, so each tag becomes the equivalent `{% if true %}` / `{% endif %}` with the same whitespace-control flags.
+fn without_generation_tags(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(open) = rest.find("{%") {
+        out.push_str(&rest[..open]);
+        let tail = &rest[open + 2..];
+        let Some(close) = tail.find("%}") else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let inner = &tail[..close];
+        let (lead, body, trail) = {
+            let lead = inner.strip_prefix(['-', '+']).map_or("", |_| &inner[..1]);
+            let after = &inner[lead.len()..];
+            let trail = after
+                .strip_suffix(['-', '+'])
+                .map_or("", |_| &after[after.len() - 1..]);
+            (lead, &after[..after.len() - trail.len()], trail)
+        };
+        let replacement = match body.trim() {
+            "generation" => Some("if true"),
+            "endgeneration" => Some("endif"),
+            _ => None,
+        };
+        out.push_str("{%");
+        match replacement {
+            Some(r) => {
+                out.push_str(lead);
+                out.push(' ');
+                out.push_str(r);
+                out.push(' ');
+                out.push_str(trail);
+            }
+            None => out.push_str(inner),
+        }
+        out.push_str("%}");
+        rest = &tail[close + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A compiled chat template.
 pub struct ChatTemplate {
     env: Environment<'static>,
@@ -319,7 +364,7 @@ impl ChatTemplate {
                 format!("{MARK}{msg}"),
             ))
         });
-        env.add_template_owned("chat", source.to_owned())
+        env.add_template_owned("chat", without_generation_tags(source))
             .map_err(|e| TemplateError::Compile(e.to_string()))?;
         Ok(Self {
             env,

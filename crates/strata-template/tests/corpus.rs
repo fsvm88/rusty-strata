@@ -211,6 +211,23 @@ fn none_is_not_iterable_and_a_tools_guard_renders_both_ways() {
     );
 }
 
+// covers S03-R014
+#[test]
+fn generation_tags_render_their_body() {
+    let t = ChatTemplate::new(
+        "{%- for m in messages -%}{{ m.role }}:{%- if m.role == 'assistant' -%}{%- generation -%}[{{ m.content }}]{%- endgeneration -%}{%- else -%}{{ m.content }}{%- endif -%};{%- endfor -%}",
+    )
+    .unwrap();
+    let ctx = serde_json::json!({"messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "yo"},
+    ]});
+    assert_eq!(t.render(&ctx).unwrap(), "user:hi;assistant:[yo];");
+    // a `generation` variable or text containing the word is untouched
+    let u = ChatTemplate::new("{% set generation = 3 %}{{ generation }}{# generation #}").unwrap();
+    assert_eq!(u.render(&serde_json::json!({})).unwrap(), "3");
+}
+
 // covers S03-R009
 #[test]
 fn compile_errors_are_typed() {

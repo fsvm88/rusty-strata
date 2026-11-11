@@ -14,6 +14,7 @@ use crate::deepseek41::{Deepseek41, Dsv41Flat, Dsv41Layer};
 use crate::deltanet::LinearState;
 use crate::gptoss::GptOss;
 use crate::granitehybrid::GraniteHybrid;
+use crate::lfm2::Lfm2Moe;
 use crate::mixtral::Mixtral;
 use crate::model::{LayerState, ModelError, Qwen35Moe, SeqState};
 use crate::model4::{Qwen4Exp, SeqState4};
@@ -42,6 +43,7 @@ const KIND_DEEPSEEK41: u8 = 9;
 const KIND_BAILINGMOE3: u8 = 10;
 const KIND_GRANITEHYBRID: u8 = 11;
 const KIND_NEMOTRONH: u8 = 12;
+const KIND_LFM2: u8 = 13;
 
 /// Why a session file cannot be used.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -341,6 +343,12 @@ impl Slot {
         logits: &[f32],
     ) -> Vec<u8> {
         Self::encode_seq(model_id, KIND_NEMOTRONH, ids, st, logits)
+    }
+
+    /// Encodes an `lfm2moe` session (S17-R012): convolution windows and attention caches.
+    #[must_use]
+    pub fn encode_lfm2(model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8> {
+        Self::encode_seq(model_id, KIND_LFM2, ids, st, logits)
     }
 
     /// Encodes a `gpt-oss` session (S17e-R009): its state is the attention-only [`SeqState`].
@@ -755,6 +763,14 @@ impl Slot {
             ));
         }
         Ok(SeqState { pos, layers })
+    }
+
+    /// Binds the state to an `lfm2moe` model, checking every layer against the model's shape (S17-R012).
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
+    pub fn into_lfm2(self, m: &Lfm2Moe) -> Result<SeqState, SlotError> {
+        self.into_seq(KIND_LFM2, m.hp.head_dim, m.hp.n_head_kv, m.new_state())
     }
 
     /// Binds the state to a `deepseek4` model, checking every layer's rows against what `pos` positions leave.

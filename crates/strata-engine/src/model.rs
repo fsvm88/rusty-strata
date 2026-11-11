@@ -41,7 +41,7 @@ pub enum ModelError {
     Unsupported(String),
     /// Unsupported architecture.
     #[error(
-        "unsupported architecture {0:?} (supported: qwen35moe, qwen35, qwen4exp, qwen3moe, qwen3, qwen2moe, bailingmoe3, granitehybrid, nemotron_h_moe, gpt-oss, deepseek2, deepseek32, deepseek4, deepseek41, llama with experts)"
+        "unsupported architecture {0:?} (supported: qwen35moe, qwen35, qwen4exp, qwen3moe, qwen3, qwen2moe, bailingmoe3, granitehybrid, nemotron_h_moe, lfm2moe, gpt-oss, deepseek2, deepseek32, deepseek4, deepseek41, llama with experts)"
     )]
     Arch(String),
     /// Lower-level GGUF error.

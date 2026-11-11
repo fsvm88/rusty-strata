@@ -15,6 +15,7 @@ pub mod gptoss;
 pub mod granitehybrid;
 pub mod hadamard;
 pub mod layer_plan;
+pub mod lfm2;
 pub mod linear;
 pub mod mamba2;
 pub mod mixtral;
