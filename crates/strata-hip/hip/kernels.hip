@@ -2598,7 +2598,7 @@ __global__ void k_matvec_q80act_exact(int ty, const uint8_t* w_all, const uint16
     const uint16_t* xd = xd_all + size_t(blockIdx.y) * size_t(sel.xd_stride);
     const int8_t* xq = xq_all + size_t(blockIdx.y) * size_t(sel.x_stride);
     float* y = y_all + size_t(blockIdx.y) * size_t(sel.y_stride);
-    // 40 = IQ4_NL, 41 = Q2_0, 42 = Q4_0, 43 = Q5_0, 44 = MXFP4
+    // 40 = IQ4_NL, 41 = Q2_0, 42 = Q4_0, 43 = Q5_0, 44 = MXFP4, 45 = Q4_1, 46 = Q5_1
     const int per = ty == 41 ? 64 : 32;
     const int nb = n_in / per;
     const int rows = blockDim.x / nb;
@@ -2609,7 +2609,7 @@ __global__ void k_matvec_q80act_exact(int ty, const uint8_t* w_all, const uint16
     const bool live = local < rows && r < n_out;
     float t = 0.0f;
     if (live) {
-        const unsigned bb = ty == 43 ? 22u : (ty == 44 ? 17u : 18u);
+        const unsigned bb = ty == 43 ? 22u : (ty == 44 ? 17u : (ty == 45 ? 20u : (ty == 46 ? 24u : 18u)));
         const uint8_t* blk = w + (size_t(r) * size_t(nb) + size_t(b)) * bb;
         const float d0 = ty == 44 ? 0.0f : f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
         if (ty == 42) {
@@ -2632,6 +2632,30 @@ __global__ void k_matvec_q80act_exact(int ty, const uint8_t* w_all, const uint16
                 sum += int(q8[j]) * (x0 - 16) + int(q8[j + 16]) * (x1 - 16);
             }
             t = fmul(fmul(d0, f16_to_f32(xd[b])), float(sum));
+        } else if (ty == 45 || ty == 46) {
+            // Q4_1 / Q5_1 (S01-R034): the exact integer sum of the unsigned 4/5-bit values against the quants, plus the min
+            // term m * s with s = f16(d_y * sum(quants)) (a Q8_1 block's `s`); term = (d * d_y) * sumi + m * s
+            const int8_t* q8 = xq + b * 32;
+            const float m0 = f16_to_f32(uint16_t(blk[2]) | (uint16_t(blk[3]) << 8));
+            int sum = 0, sumq = 0;
+            if (ty == 45) {
+                for (int j = 0; j < 16; ++j) {
+                    sum += int(q8[j]) * int(blk[4 + j] & 0xF) + int(q8[j + 16]) * int(blk[4 + j] >> 4);
+                }
+            } else {
+                const unsigned qh = unsigned(blk[4]) | (unsigned(blk[5]) << 8) | (unsigned(blk[6]) << 16) | (unsigned(blk[7]) << 24);
+                for (int j = 0; j < 16; ++j) {
+                    const int x0 = int(blk[8 + j] & 0xF) | int(((qh >> j) & 1u) << 4);
+                    const int x1 = int(blk[8 + j] >> 4) | int(((qh >> (j + 16)) & 1u) << 4);
+                    sum += int(q8[j]) * x0 + int(q8[j + 16]) * x1;
+                }
+            }
+            for (int j = 0; j < 32; ++j) {
+                sumq += int(q8[j]);
+            }
+            const float yd = f16_to_f32(xd[b]);
+            const float sh = f16_to_f32(f32_to_f16(fmul(yd, float(sumq))));
+            t = fadd(fmul(fmul(d0, yd), float(sum)), fmul(m0, sh));
         } else if (ty == 44) {
             // MXFP4: byte 0 the E8M0 scale (as half), bytes 1..17 the nibbles; scale = y.d * e8m0_half(e)
             static const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};

@@ -8,7 +8,7 @@ llama.cpp in S17e-S17i).
 
 - **S24-R001 Q8_0-activation kernels:** the exact matvecs for `Q4_0`, `Q5_0` and `MXFP4` weights (the `k_matvec_q80act_exact` kernel, kind
   codes 42, 43, 44, next to IQ4_NL and Q2_0) return the CPU engine's bits (`strata_gguf::vecdot::vec_dot_q8_0`) for every row, on
-  shapes from one block to 9216 columns; `Mat` accepts the three kinds. `Q4_1`, `Q5_1` and `IQ1_S` still have no HIP kernel and are refused by
+  shapes from one block to 9216 columns; `Mat` accepts the three kinds. `IQ1_S` still has no HIP kernel (Q4_1 and Q5_1 gained one, S01-R034) and are refused by
   name.
 - **S24-R002 deepseek2 engine, synthetic:** `HipDeepseek2` (`crates/strata-hip/src/deepseek2.rs`) runs the first `split` layers' matrix products on the device
   (query and latent key/value projections, the V3.2 indexer's, `wo`, router, dense, shared and routed experts, through `Mat`'s exact kernels)

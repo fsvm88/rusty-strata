@@ -363,6 +363,33 @@ fn q4_0_and_q5_0_kernels_agree_with_the_dequantised_dot() {
     }
 }
 
+// covers S01-R034
+/// The Q4_1 and Q5_1 kernels (Q8_0 activation plus the f16-rounded quant sum) against the dequantised row dotted with the
+/// dequantised Q8_0 activation. The min term differs by the one f16 rounding of `s` (about 5e-4 relative), so the bound
+/// is 2e-3 of the sum of absolute terms, not the 1e-5 of the exact-integer kinds.
+#[test]
+fn q4_1_and_q5_1_kernels_agree_with_the_dequantised_dot() {
+    use strata_gguf::vecdot::{has_kernel_q8_0, vec_dot_q8_0_scalar};
+    for file in ["q4_1.bin", "q5_1.bin"] {
+        let (ty, be, bb, inp, w) = load(file);
+        let t = GgmlType::from_id(ty).unwrap();
+        assert!(has_kernel_q8_0(t));
+        let nb = inp.len() / bb;
+        let d: Vec<f32> = (0..nb).map(|i| 0.01 + 0.002 * (i % 7) as f32).collect();
+        let qs: Vec<i8> = (0..nb * be)
+            .map(|i| ((i * 37 + 11) % 255) as i32 as i8)
+            .collect();
+        let got = vec_dot_q8_0_scalar(t, &inp, &d, &qs).unwrap();
+        let term = |i: usize| f64::from(w[i]) * f64::from(d[i / be]) * f64::from(qs[i]);
+        let want: f64 = (0..nb * be).map(term).sum();
+        let scale: f64 = (0..nb * be).map(|i| term(i).abs()).sum();
+        assert!(
+            (f64::from(got) - want).abs() <= 2e-3 * scale,
+            "{file}: kernel {got} vs dequantised dot {want}"
+        );
+    }
+}
+
 // covers S01-R031
 #[test]
 fn iq1_s() {

@@ -22,3 +22,6 @@ off AMD hardware); doing nothing (leaves common Q4_K_M files of Gemma 4 and Nemo
 ## What would invalidate this
 MXFP4 appearing in dense or non-AMD-targeted popular models; 1-bit models of a size the CPU cannot serve acceptably;
 a census of other model families showing a different mix.
+
+## Outcome
+Q5_1 and Q4_1 built (S01-R034). Correction to the context: Gemma 4 and Nemotron-3-Nano carry Q5_1 in their Q4_K_M files but have no HIP engine, so the kernel alone does not put them on the GPU; it serves gpt-oss Q5_K_M and future device paths. A side effect: the CPU engine now uses the Q8_0-activation kernel for these types, which agrees better with llama.cpp on both real files.

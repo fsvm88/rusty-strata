@@ -2,8 +2,8 @@
 //! (spec S11-R001/R002). The integer sums are exact; the float accumulation order follows the C reference, so a
 //! result differs from ggml's SIMD builds only by float rounding of the per-block combination.
 
-use crate::dequant::f16_to_f32;
 use crate::dequant::unpack_q3_k_scales;
+use crate::dequant::{f16_to_f32, f32_to_f16};
 use crate::simd;
 use crate::tables::{
     IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS,
@@ -113,6 +113,8 @@ pub fn has_kernel_q8_0(ty: GgmlType) -> bool {
             | GgmlType::Q8_0
             | GgmlType::Q4_0
             | GgmlType::Q5_0
+            | GgmlType::Q4_1
+            | GgmlType::Q5_1
             | GgmlType::Iq4Nl
             | GgmlType::Mxfp4
     )
@@ -138,6 +140,8 @@ pub fn vec_dot_q8_0_scalar(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Op
         GgmlType::Q8_0 => q8_0(row, d, qs),
         GgmlType::Q4_0 => q8_0_dot_with(row, d, qs, 18, q4_0_sum),
         GgmlType::Q5_0 => q8_0_dot_with(row, d, qs, 22, q5_0_sum),
+        GgmlType::Q4_1 => q8_1_style_dot(row, d, qs, 20),
+        GgmlType::Q5_1 => q8_1_style_dot(row, d, qs, 24),
         GgmlType::Iq4Nl => iq4_nl(row, d, qs),
         GgmlType::Mxfp4 => mxfp4(row, d, qs),
         _ => return None,
@@ -941,6 +945,42 @@ fn q4_0_sum(b: &[u8], q8: &[i8]) -> i32 {
         s += i32::from(q8[j + 16]) * (i32::from(b[2 + j] >> 4) - 8);
     }
     s
+}
+
+/// Q4_1 (20-byte blocks: `d`, `m`, 16 nibble bytes) and Q5_1 (24 bytes: `d`, `m`, 32 high bits, 16 nibble bytes) weights
+/// against Q8_0 activations (S01-R034). ggml pairs these types with Q8_1 activations, whose block carries `s = f16(d_y *
+/// sum(q_y))`; here the Q8_0 quantisation is reused and `s` is made from it, so the activation is the same as ggml's
+/// (`d_y` is the stored f16 scale, ggml rounds the unrounded one: the min term can differ by one f16 rounding step).
+/// Per block `term = (d * d_y) * sumi + m * s` (the exact integer `sumi` of the unsigned 4/5-bit values against the
+/// quants), accumulated in block order; the HIP kernel does the same operations in the same order.
+fn q8_1_style_dot(row: &[u8], d: &[f32], qs: &[i8], block_bytes: usize) -> f32 {
+    let mut sumf = 0f32;
+    for (i, b) in row.chunks_exact(block_bytes).enumerate() {
+        let q8 = &qs[i * 32..(i + 1) * 32];
+        let dw = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        let m = f16_to_f32(u16::from_le_bytes([b[2], b[3]]));
+        let (mut sumi, mut sumq) = (0i32, 0i32);
+        if block_bytes == 20 {
+            for j in 0..16 {
+                sumi += i32::from(q8[j]) * i32::from(b[4 + j] & 0xF)
+                    + i32::from(q8[j + 16]) * i32::from(b[4 + j] >> 4);
+            }
+        } else {
+            let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            for j in 0..16 {
+                let x0 = i32::from(b[8 + j] & 0xF) | (((qh >> j) & 1) << 4) as i32;
+                let x1 = i32::from(b[8 + j] >> 4) | (((qh >> (j + 16)) & 1) << 4) as i32;
+                sumi += i32::from(q8[j]) * x0 + i32::from(q8[j + 16]) * x1;
+            }
+        }
+        for &q in q8 {
+            sumq += i32::from(q);
+        }
+        let s = f16_to_f32(f32_to_f16(d[i] * sumq as f32));
+        let term = (dw * d[i]) * sumi as f32 + m * s;
+        sumf += term;
+    }
+    sumf
 }
 
 /// Q5_0 block (22 bytes: scale, 32 high bits, 16 nibble bytes) against 32 Q8_0 quants: the exact integer sum of

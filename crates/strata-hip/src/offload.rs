@@ -4,7 +4,7 @@
 //!
 //! A matrix is recognised by the address of its weight bytes inside the mapped file: a tensor of `copies` equal matrices (a fused expert
 //! stack, the grouped `wo_a`) is registered once and a product on copy `c` finds it by its offset. A view that does not cover exactly one
-//! copy (a row subset) is not held and the CPU computes it. Tensors of a type with no exact kernel (Q4_1, Q5_1, IQ1_S) are not
+//! copy (a row subset) is not held and the CPU computes it. Tensors of a type with no exact kernel (IQ1_S) are not
 //! registered, so those matrices stay on the CPU.
 
 use std::sync::atomic::{AtomicU64, Ordering};

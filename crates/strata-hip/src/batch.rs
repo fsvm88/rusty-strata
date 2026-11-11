@@ -163,6 +163,8 @@ impl Hip {
                 | GgmlType::Q2_0
                 | GgmlType::Q4_0
                 | GgmlType::Q5_0
+                | GgmlType::Q4_1
+                | GgmlType::Q5_1
                 | GgmlType::Mxfp4,
                 RowsAct::Q8_0(d, qs),
             ) => {
@@ -173,6 +175,8 @@ impl Hip {
                             GgmlType::Iq4Nl => 40,
                             GgmlType::Q4_0 => 42,
                             GgmlType::Q5_0 => 43,
+                            GgmlType::Q4_1 => 45,
+                            GgmlType::Q5_1 => 46,
                             GgmlType::Mxfp4 => 44,
                             _ => 41,
                         },
@@ -251,6 +255,8 @@ impl Hip {
                 | GgmlType::Q2_0
                 | GgmlType::Q4_0
                 | GgmlType::Q5_0
+                | GgmlType::Q4_1
+                | GgmlType::Q5_1
                 | GgmlType::Mxfp4,
                 _,
             ) => Err(bad("a Q8_0 activation")),

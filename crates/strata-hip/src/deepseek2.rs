@@ -211,7 +211,7 @@ impl<'a> HipDeepseek2<'a> {
     ///
     /// # Errors
     /// [`HipError::Invalid`] for a file the CPU engine refuses, a zero context or a split outside `1..=n_layer`;
-    /// [`HipError::Unsupported`] for a tensor type with no exact kernel (Q4_1, Q5_1, IQ1_S).
+    /// [`HipError::Unsupported`] for a tensor type with no exact kernel (IQ1_S).
     pub fn load_split(
         hip: Hip,
         set: &'a GgufSet,

@@ -41,6 +41,8 @@ pub(crate) fn exact_kind(kind: GgmlType) -> bool {
             | GgmlType::Q2_0
             | GgmlType::Q4_0
             | GgmlType::Q5_0
+            | GgmlType::Q4_1
+            | GgmlType::Q5_1
             | GgmlType::Mxfp4
     )
 }
@@ -771,6 +773,8 @@ impl Mat {
                 | GgmlType::Q2_0
                 | GgmlType::Q4_0
                 | GgmlType::Q5_0
+                | GgmlType::Q4_1
+                | GgmlType::Q5_1
                 | GgmlType::Mxfp4
         )
     }
@@ -787,6 +791,8 @@ impl Mat {
                 | GgmlType::Q2_0
                 | GgmlType::Q4_0
                 | GgmlType::Q5_0
+                | GgmlType::Q4_1
+                | GgmlType::Q5_1
                 | GgmlType::Mxfp4
         ) && self.q8k.is_some()
     }
@@ -906,6 +912,8 @@ impl Mat {
             | GgmlType::Q2_0
             | GgmlType::Q4_0
             | GgmlType::Q5_0
+            | GgmlType::Q4_1
+            | GgmlType::Q5_1
             | GgmlType::Mxfp4 => {
                 let (d, qs) = q8.ok_or_else(|| {
                     HipError::Invalid("a Q8_0 matvec needs the quantised activation".into())
@@ -986,19 +994,17 @@ impl Mat {
             GgmlType::I32 => Err(HipError::Invalid(
                 "an integer index table is not a weight matrix".into(),
             )),
-            GgmlType::Q4_1
-            | GgmlType::Q5_1
-            | GgmlType::Iq1S
-            | GgmlType::Pq2_0
-            | GgmlType::Ptq1_0 => {
+            GgmlType::Iq1S | GgmlType::Pq2_0 | GgmlType::Ptq1_0 => {
                 Err(HipError::Invalid(
-                    "the legacy Q4_1/Q5_1 blocks, IQ1_S and the Bonsai PQ2_0/PTQ1_0 blocks have no HIP kernel (S01-R030/R031/R033, CPU engine only)".into(),
+                    "IQ1_S and the Bonsai PQ2_0/PTQ1_0 blocks have no HIP kernel (S01-R031/R033, CPU engine only)".into(),
                 ))
             }
             GgmlType::Iq4Nl
             | GgmlType::Q2_0
             | GgmlType::Q4_0
             | GgmlType::Q5_0
+            | GgmlType::Q4_1
+            | GgmlType::Q5_1
             | GgmlType::Mxfp4 => {
                 let (d, qs) = q8.ok_or_else(|| {
                     HipError::Invalid(

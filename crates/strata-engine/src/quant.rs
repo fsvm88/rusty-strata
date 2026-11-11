@@ -124,13 +124,14 @@ impl ActQuant {
             GgmlType::Q8_0
             | GgmlType::Q4_0
             | GgmlType::Q5_0
+            | GgmlType::Q4_1
+            | GgmlType::Q5_1
             | GgmlType::Iq4Nl
             | GgmlType::Q2_0
             | GgmlType::Ptq1_0
             | GgmlType::Mxfp4 => Self::Q8_0,
-            // ggml uses Q8_1 activations for these two; there is no Q8_1 kernel here, so the activation stays f32
-            // (not bit-identical to ggml; no oracle covers it).
-            GgmlType::F32 | GgmlType::I32 | GgmlType::Q4_1 | GgmlType::Q5_1 => Self::None,
+            // Q4_1 and Q5_1 (ggml: Q8_1 activations) read the Q8_0 quantisation plus its quant sum (S01-R034)
+            GgmlType::F32 | GgmlType::I32 => Self::None,
             GgmlType::F16 => Self::F16,
             GgmlType::Bf16 => Self::Bf16,
         }
