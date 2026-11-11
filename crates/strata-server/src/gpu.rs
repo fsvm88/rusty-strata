@@ -985,12 +985,12 @@ impl Engine for GpuBackedEngine {
                     } else {
                         match d.truncate_to(reused) {
                             Ok(()) => {}
-                            // a sequence failed by an earlier request starts over, as every request did before (D7)
-                            Err(DeviceError::SequenceFailed) => {
+                            // a rollback that fails for any reason starts the sequence over, as the HIP engine does; the
+                            // `SequenceFailed` of an earlier request was the only case before (D7, ADR 0026 stage 3)
+                            Err(_) => {
                                 d.reset();
                                 reused = 0;
                             }
-                            Err(e) => return Err(engine_error(e)),
                         }
                     }
                     (reused, seed, from_checkpoint)
@@ -1082,15 +1082,16 @@ impl Engine for GpuBackedEngine {
             }
             _ => None,
         };
-        // Chunked prefill (S19-R106): the dense engines run the whole remaining prompt but its last token in one
-        // submission. Every token of the chunk is still read (the weights once per token, no batched matmul yet), so
-        // this saves submissions and host round trips, not weight traffic. The last token keeps the per-token path
-        // (it produces the logits the reply samples from), and the recurrent engines have no chunked prefill.
-        let mut fed = 0usize;
-        if let Live::Dense(d) = h
-            && req.ids.len() - reused > 1
-            && req.pin.is_none()
-        {
+        // Chunked prefill (S19-R106): the dense engines run the prompt in chunks. Only a token whose logits are used goes
+        // through the per-token path: the prompt's last token and the token that ends a `strata_prefix` pin (its slot
+        // file stores its logits, S10-R011); everything between them is one chunk submission each. Every token of a
+        // chunk is still read (the weights once per token, no batched matmul yet), so this saves submissions and host
+        // round trips, not weight traffic. The recurrent engines have no chunked prefill and go token by token. The
+        // same shape as the HIP engine's prefill loop (ADR 0026 stage 3); the pin used to turn chunking off here.
+        let n = req.ids.len();
+        let pin = req.pin.filter(|&p| req.checkpoint && p < n && p > reused);
+        let mut at = reused;
+        while at < n {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(GenStats {
                     completion_tokens: 0,
@@ -1101,27 +1102,26 @@ impl Engine for GpuBackedEngine {
                     finish: Finish::Cancelled,
                 });
             }
-            let chunk = &req.ids[reused..req.ids.len() - 1];
-            let chunk_start = std::time::Instant::now();
-            d.prefill_prefix(self.gpu.get(), chunk)
-                .map_err(engine_error)?;
-            fed = chunk.len();
-            tracing::debug!(target: "strata::engine", tokens = fed,
-                ms = (chunk_start.elapsed().as_secs_f64() * 1e4).round() / 10.0, "prefill chunk");
-            req.progress.fetch_add(fed as u64, Ordering::Relaxed);
-            req.prefill.advance(reused + fed);
-        }
-        for (i, &t) in req.ids[reused + fed..].iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(GenStats {
-                    completion_tokens: 0,
-                    cached_tokens: 0,
-                    draft_proposed: 0,
-                    draft_accepted: 0,
-                    steps: StepStats::default(),
-                    finish: Finish::Cancelled,
-                });
+            if let Live::Dense(d) = h {
+                let end = match pin {
+                    Some(p) if p > at => p - 1,
+                    _ => n - 1,
+                };
+                if end > at {
+                    let chunk = &req.ids[at..end];
+                    let chunk_start = std::time::Instant::now();
+                    d.prefill_prefix(self.gpu.get(), chunk)
+                        .map_err(engine_error)?;
+                    tracing::debug!(target: "strata::engine", tokens = chunk.len(),
+                        ms = (chunk_start.elapsed().as_secs_f64() * 1e4).round() / 10.0, "prefill chunk");
+                    req.progress
+                        .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    req.prefill.advance(end);
+                    at = end;
+                    continue;
+                }
             }
+            let t = req.ids[at];
             logits = match (&mut mtp_drafter, &mut *h) {
                 (Some(d), Live::Qwen4(q)) => {
                     let (_, l, r) = q.step_logits_residual(t).map_err(engine_error)?;
@@ -1130,15 +1130,11 @@ impl Engine for GpuBackedEngine {
                 }
                 _ => h.step(self.gpu.get(), t).map_err(engine_error)?,
             };
+            at += 1;
             // a `strata_prefix` pin inside the prompt: save the sequence at that length so a later request that shares
             // the prefix can restore it instead of reading it again (S10-R011, on the device)
-            if let Some(pin) = req.pin
-                && req.checkpoint
-                && pin < req.ids.len()
-                && pin > reused
-                && reused + fed + i + 1 == pin
-            {
-                let ids = req.ids[..pin].to_vec();
+            if pin == Some(at) {
+                let ids = req.ids[..at].to_vec();
                 match h {
                     Live::Dense(d) => {
                         if let Ok(bytes) = d.slot_bytes(self.gpu.get(), &logits) {
@@ -1153,7 +1149,7 @@ impl Engine for GpuBackedEngine {
                 }
             }
             req.progress.fetch_add(1, Ordering::Relaxed);
-            req.prefill.advance(reused + fed + i + 1);
+            req.prefill.advance(at);
         }
         // The state at the prompt's end is a saved session too (S19-R105): an identical repeat or a shorter
         // follow-up reuses it, as the CPU engine's end-of-prompt snapshot does. `logits` is empty only when nothing
@@ -1239,6 +1235,11 @@ impl Engine for GpuBackedEngine {
             }
             Err(DecodeError::Sampler(s)) => return Err(EngineError::Failed(s.to_string())),
         };
+        // a rollback after the last window can fail without the loop seeing it: the request fails then, as on HIP
+        // (ADR 0026 stage 3), instead of returning text from a sequence in an unknown state
+        if let Some(e) = run.err.take() {
+            return Err(engine_error(e));
+        }
         steps.drafter = (max_draft > 0).then_some(if mtp_drafter.is_some() {
             "mtp"
         } else {
@@ -1262,6 +1263,7 @@ impl Engine for GpuBackedEngine {
         drop(run);
         if h.is_recurrent()
             && req.checkpoint
+            && !h.is_failed()
             && let Some(bytes) = h.snapshot_bytes(&last)
         {
             match bytes {
