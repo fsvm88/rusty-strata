@@ -2449,6 +2449,86 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     return row_bytes * std::size_t(n_out);
 }
 
+// ---------------------------------------------------------------- expert-indexed single-column launches (ADR 0029)
+// One launch for `ntok` rows: row `t` reads expert `ids[t * id_stride + id_slot]` of a routed tensor (`exp_blocks` weight
+// blocks per expert) and its own Q8_1 activation row (`x_row_blocks` Q8_1 blocks apart, 0 = one row shared by all), and writes
+// `n_out` values at `y[t * n_out]`. The per-row arithmetic is the generic ncols = 1 kernel's: one block per output row,
+// four warps, warp-ascending shared sum, then the XOR tree.
+template<typename F>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void native_mmvq_ids_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                       float* __restrict__ y, int n_in, int n_out, const int* __restrict__ ids,
+                                       int id_stride, int id_slot, std::size_t exp_blocks, std::size_t x_row_blocks) {
+    const int t = int(blockIdx.y);
+    const std::size_t eid = std::size_t(ids[std::size_t(t) * std::size_t(id_stride) + std::size_t(id_slot)]);
+    w += eid * exp_blocks;
+    x += std::size_t(t) * x_row_blocks;
+    y += std::size_t(t) * std::size_t(n_out);
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row = int(blockIdx.x);
+    const int blocks_per_row = n_in / F::DIV;
+    float tmp = 0.0f;
+    for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+        const int kqs = F::kqs(tid);
+        const typename F::W wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+        tmp += F::apply(wv, x + kbx * F::KBY, kqs);
+    }
+    __shared__ float partial[WARPS - 1][WARP];
+    if (threadIdx.y > 0) partial[threadIdx.y - 1][threadIdx.x] = tmp;
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int l = 0; l < WARPS - 1; ++l) tmp += partial[l][threadIdx.x];
+    tmp = warp_sum(tmp);
+    if (threadIdx.x == 0) y[row] = tmp;
+}
+
+template<typename F>
+static void ids_launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, const int* ids,
+                       int id_stride, int id_slot, std::size_t per_expert_bytes, int ntok, bool broadcast, void* stream) {
+    const auto* w = static_cast<const typename F::Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const dim3 threads(WARP, WARPS);
+    const unsigned gx = static_cast<unsigned>(n_out), gy = static_cast<unsigned>(ntok);
+    const dim3 grid(gx, gy);
+    native_mmvq_ids_kernel<F><<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        w, x, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes / sizeof(typename F::Block),
+        broadcast ? std::size_t(0) : std::size_t(n_in / Q8K));
+    launch_check();
+}
+
+bool native_mmvq_ids_supported(int ggml_type) noexcept {
+    return ggml_type == 2 || ggml_type == 6 || ggml_type == 8 || ggml_type == 11 || ggml_type == 12 ||
+           ggml_type == 13 || ggml_type == 14 || ggml_type == 20 || ggml_type == 23 || ggml_type == 42;
+}
+
+void native_mmvq_ids_f32(int ggml_type, const void* weights, const float* x, bool broadcast, void* scratch_q8_1, const int* ids,
+                         int id_stride, int id_slot, float* y, int n_in, int n_out, int ntok, std::size_t per_expert_bytes,
+                         void* stream) {
+    validate_shape(n_in, 1, 32);
+    if (n_out <= 0 || ntok < 1) throw std::invalid_argument("native MMVQ ids requires n_out > 0 and ntok >= 1");
+    validate_pointer(weights);
+    validate_pointer(x);
+    validate_pointer(scratch_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    // the rows of `x` are contiguous and n_in is a multiple of 32: ntok rows quantize as one vector
+    native_quantize_q8_1(x, scratch_q8_1, broadcast ? n_in : n_in * ntok, 1, stream);
+    switch (ggml_type) {
+    case 2: ids_launch<SmallTraits<Q40Block, 4>>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
+    case 6: ids_launch<SmallTraits<Q50Block, 4>>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
+    case 8: ids_launch<SmallTraits<Q80Block, 8>>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
+    case 20: ids_launch<SmallTraits<IQ4NLBlock, 4>>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
+    case 11: ids_launch<Q3KTraits>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
+    case 12: ids_launch<Q4KTraits>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
+    case 13: ids_launch<Q5KTraits>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
+    case 14: ids_launch<Q6KTraits>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
+    case 23: ids_launch<IQ4XSTraits>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
+    case 42: ids_launch<Q20Traits>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
+    default: throw std::invalid_argument("unsupported native MMVQ ids GGML type");
+    }
+}
+
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
     switch (ggml_type) {

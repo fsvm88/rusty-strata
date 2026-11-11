@@ -60,6 +60,23 @@ unsafe extern "C" {
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_mmvq_supported(ty: c_int) -> c_int;
+    pub(crate) fn strata_hip_mmvq_ids_supported(ty: c_int) -> c_int;
+    pub(crate) fn strata_hip_mmvq_ids_f32(
+        ty: c_int,
+        weights: *const c_void,
+        x: *const f32,
+        broadcast: c_int,
+        scratch: *mut c_void,
+        ids: *const i32,
+        id_stride: c_int,
+        id_slot: c_int,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        ntok: c_int,
+        per_expert_bytes: usize,
+        stream: HipStream,
+    ) -> c_int;
 
     pub(crate) fn strata_hip_embed(
         kind: c_int,

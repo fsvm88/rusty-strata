@@ -23,6 +23,8 @@ int strata_hip_memcpy_d2d(void* dst, const void* src, size_t bytes, void* stream
 size_t strata_hip_q8_1_bytes(int n_in, int ncols) { (void)n_in; (void)ncols; return 0; }
 int strata_hip_mmvq_f32(int ty, const void* weights, const float* x, void* scratch, float* y, int n_in, int n_out, int ncols, void* stream) { (void)ty; (void)weights; (void)x; (void)scratch; (void)y; (void)n_in; (void)n_out; (void)ncols; (void)stream; return STUB; }
 int strata_hip_mmvq_supported(int ty) { (void)ty; return 0; }
+int strata_hip_mmvq_ids_supported(int ty) { (void)ty; return 0; }
+int strata_hip_mmvq_ids_f32(int ty, const void* weights, const float* x, int broadcast, void* scratch, const int* ids, int id_stride, int id_slot, float* y, int n_in, int n_out, int ntok, size_t per_expert_bytes, void* stream) { (void)ty; (void)weights; (void)x; (void)broadcast; (void)scratch; (void)ids; (void)id_stride; (void)id_slot; (void)y; (void)n_in; (void)n_out; (void)ntok; (void)per_expert_bytes; (void)stream; return STUB; }
 int strata_hip_embed(int kind, const void* table, int e, const int32_t* tokens, int n, float* out, void* stream) { (void)kind; (void)table; (void)e; (void)tokens; (void)n; (void)out; (void)stream; return STUB; }
 int strata_hip_rms_norm(const float* x, const float* w, int n, float eps, float* out, void* stream) { (void)x; (void)w; (void)n; (void)eps; (void)out; (void)stream; return STUB; }
 int strata_hip_qk_norm_rope(const float* x, const float* gain, int n_head, int hd, int n_rot, float eps, int pos, float theta_scale, const int* sections, float* out, const void* rc, void* stream) { (void)rc; (void)x; (void)gain; (void)n_head; (void)hd; (void)n_rot; (void)eps; (void)pos; (void)theta_scale; (void)sections; (void)out; (void)stream; return STUB; }

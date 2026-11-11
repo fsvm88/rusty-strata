@@ -2979,6 +2979,20 @@ int strata_hip_mmvq_f32(int ty, const void* weights, const float* x, void* scrat
 
 int strata_hip_mmvq_supported(int ty) { return strata::kernels::native_mmvq_supported(ty) ? 1 : 0; }
 
+int strata_hip_mmvq_ids_supported(int ty) { return strata::kernels::native_mmvq_ids_supported(ty) ? 1 : 0; }
+
+int strata_hip_mmvq_ids_f32(int ty, const void* weights, const float* x, int broadcast, void* scratch, const int32_t* ids,
+                            int id_stride, int id_slot, float* y, int n_in, int n_out, int ntok, size_t per_expert_bytes,
+                            void* stream) {
+    try {
+        strata::kernels::native_mmvq_ids_f32(ty, weights, x, broadcast != 0, scratch, ids, id_stride, id_slot, y, n_in, n_out,
+                                             ntok, per_expert_bytes, stream);
+    } catch (...) {
+        return int(hipErrorInvalidValue);
+    }
+    return int(hipGetLastError());
+}
+
 int strata_hip_embed(int kind, const void* table, int e, const int32_t* tokens, int n, float* out, void* stream) {
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const dim3 grid(n);

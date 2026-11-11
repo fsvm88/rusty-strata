@@ -565,6 +565,8 @@ impl Loaded {
             KvFormat::K8V4 => (2, 3),
         };
         hip.set_kv_format(kf, vf);
+        // ADR 0029: the fast native matvec unless the exact (CPU bit-for-bit) kernels are asked for
+        hip.set_fast_matvec(std::env::var_os("STRATA_HIP_EXACT").is_none());
         hip.set_rope_args(rope);
         hip.set_route_counting(route_counts);
         // a view of the open requests that outlives the move of `hip` into the model (the token callback reads it)

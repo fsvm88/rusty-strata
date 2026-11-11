@@ -215,6 +215,10 @@ pub struct Hip {
     /// Whether the models loaded from now on count their routed experts on the device (S08-R013, opt-in; see
     /// [`RouteCounts`]). Off: no counter buffer is allocated and no counting kernel is launched.
     route_counting: std::sync::atomic::AtomicBool,
+    /// Fast matvec mode (see [`Hip::set_fast_matvec`]).
+    fast_matvec: std::sync::atomic::AtomicBool,
+    /// Native launches made so far (tests assert the fast path ran).
+    fast_launches: std::sync::atomic::AtomicU64,
     /// Cells of the device-resident KV ring (the dense models' `--kv-resident`); 0 = the full cache on the device.
     kv_window: std::sync::atomic::AtomicUsize,
     /// Storage format of the keys and of the values (0 f32, 1 f16, 2 int8, 3 q4): appended cells are rounded to what the
@@ -379,6 +383,8 @@ impl Hip {
             offloaded: std::sync::atomic::AtomicU64::new(0),
             expert_offload: std::sync::atomic::AtomicBool::new(false),
             route_counting: std::sync::atomic::AtomicBool::new(false),
+            fast_matvec: std::sync::atomic::AtomicBool::new(false),
+            fast_launches: std::sync::atomic::AtomicU64::new(0),
             kv_window: std::sync::atomic::AtomicUsize::new(0),
             kv_formats: [
                 std::sync::atomic::AtomicI32::new(0),
@@ -574,6 +580,30 @@ impl Hip {
     pub fn set_route_counting(&self, on: bool) {
         self.route_counting
             .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Selects the fast matvec mode for the models loaded from now on (set it before the load: a matrix reads the flag
+    /// once, when it is built). Off (the default, and what the test suite runs): every quantised matvec is the CPU
+    /// engine's arithmetic bit for bit (the exact kernels, one thread per row, far from the memory bandwidth). On: the
+    /// plain (non-routed) quantised matrices of a model use the vendored llama.cpp-derived `native_mmvq` kernels (Q8_1
+    /// activations, whole waves per row), several times faster and within the tolerance of the CPU engine but not bit
+    /// for bit (ADR 0029).
+    pub fn set_fast_matvec(&self, on: bool) {
+        self.fast_matvec
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Native (fast mode) matvec launches made on this device so far, plain and expert-indexed.
+    #[must_use]
+    pub fn fast_launches(&self) -> u64 {
+        self.fast_launches
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the fast matvec mode is on (see [`Self::set_fast_matvec`]).
+    #[must_use]
+    pub fn fast_matvec(&self) -> bool {
+        self.fast_matvec.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether the models loaded from now on count their routed experts (see [`Self::set_route_counting`]).
@@ -2101,6 +2131,109 @@ impl Hip {
         check("fill_zero", unsafe {
             ffi::strata_hip_fill_zero(a.ptr.cast(), n as i32, self.stream)
         })
+    }
+
+    /// The vendored native matvec on raw addresses: `ncols` activation rows of `n_in` f32 from byte `x_off` of `x` are
+    /// quantised into `scratch` and multiplied by the `n_out` rows at byte `w_off` of `weights`; row `c` of the result
+    /// lands at `y[y_off + c * n_out]` (values). The caller guarantees the shapes the kernel validates (`n_in` a whole
+    /// number of blocks, `ncols` 1..=8).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a bad `ncols`; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mmvq_at(
+        &self,
+        kind: GgmlType,
+        weights: &Buffer,
+        w_off: usize,
+        x: &Buffer,
+        x_off: usize,
+        scratch: &Buffer,
+        y: &Buffer,
+        y_off: usize,
+        n_in: usize,
+        n_out: usize,
+        ncols: usize,
+    ) -> Result<(), HipError> {
+        let ty = i32::try_from(kind.id()).map_err(|_| HipError::Unsupported("type id".into()))?;
+        if !(1..=8).contains(&ncols) {
+            return Err(HipError::Invalid(format!("ncols {ncols} outside 1..=8")));
+        }
+        self.fast_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the offsets stay inside buffers the caller sized for the shapes; the kernel reads `n_out` rows of
+        // `n_in` values at `w_off`, `ncols * n_in` activations at `x_off`, and writes `ncols * n_out` values at `y_off`.
+        check("native mmvq", unsafe {
+            ffi::strata_hip_mmvq_f32(
+                ty,
+                weights.ptr.cast::<u8>().add(w_off).cast(),
+                x.ptr.cast::<f32>().cast::<u8>().add(x_off).cast(),
+                scratch.ptr,
+                y.ptr.cast::<f32>().add(y_off),
+                i32::try_from(n_in).map_err(|_| HipError::Invalid("n_in".into()))?,
+                i32::try_from(n_out).map_err(|_| HipError::Invalid("n_out".into()))?,
+                ncols as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The expert-indexed native matvec: row `t` of `ntok` (`ids[t * id_stride + id_slot]` names its expert, `per_expert`
+    /// bytes apart in `weights`) multiplies the activation row `t` of `x` (all rows read row 0 when `broadcast`), `y` row
+    /// `t` gets `n_out` values. One launch; `scratch` holds the Q8_1 rows ([`Self::q8_1_bytes`] of `n_in` and `ntok`).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mmvq_ids(
+        &self,
+        kind: GgmlType,
+        weights: &Buffer,
+        per_expert: usize,
+        x: &Buffer,
+        broadcast: bool,
+        scratch: &Buffer,
+        ids: &Buffer,
+        id_stride: usize,
+        id_slot: usize,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+        ntok: usize,
+    ) -> Result<(), HipError> {
+        let ty = i32::try_from(kind.id()).map_err(|_| HipError::Unsupported("type id".into()))?;
+        let c = |v: usize, what: &str| {
+            i32::try_from(v).map_err(|_| HipError::Invalid(format!("{what} too large")))
+        };
+        self.fast_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the caller sized every buffer for the shapes (see the method docs); the kernel reads `ntok` ids, the
+        // experts they name inside `weights`, and writes `ntok * n_out` values.
+        check("native mmvq ids", unsafe {
+            ffi::strata_hip_mmvq_ids_f32(
+                ty,
+                weights.ptr,
+                x.ptr.cast(),
+                i32::from(broadcast),
+                scratch.ptr,
+                ids.ptr.cast(),
+                c(id_stride, "id_stride")?,
+                c(id_slot, "id_slot")?,
+                y.ptr.cast(),
+                c(n_in, "n_in")?,
+                c(n_out, "n_out")?,
+                c(ntok, "ntok")?,
+                per_expert,
+                self.stream,
+            )
+        })
+    }
+
+    /// Whether the expert-indexed native matvec has a kernel for `kind`.
+    #[must_use]
+    pub fn mmvq_ids_supported(kind: GgmlType) -> bool {
+        // SAFETY: a pure capability query.
+        unsafe { ffi::strata_hip_mmvq_ids_supported(kind.id() as i32) != 0 }
     }
 
     /// Whether the vendored native matvec has a kernel for `kind`.

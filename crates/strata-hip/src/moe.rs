@@ -764,9 +764,17 @@ impl<'a> HipMoe<'a> {
         self.chunk.is_some()
     }
 
+    /// Native (fast mode) matvec launches made on the device so far.
+    #[must_use]
+    pub fn fast_launches(&self) -> u64 {
+        self.hip.fast_launches()
+    }
+
     /// The seconds the per-token step spent in `[embed, layers_device, layers_cpu, head]` since the last call, then zero
     /// (S23-R010). `layers_device` covers the host embedding (when the table is read on the host), the device layers
     /// and, at `K = N`, the device head, each up to a readback; the prompt prefill is not reported by the server's timer.
+
+    /// Seconds spent in each phase of the per-token step since the last call (see the field).
     pub fn take_phase_secs(&mut self) -> [f64; 4] {
         std::mem::take(&mut self.phase_ns).map(|ns| ns as f64 / 1e9)
     }

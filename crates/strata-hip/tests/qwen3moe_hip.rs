@@ -285,3 +285,174 @@ fn a_dense_qwen3_refuses_expert_offload() {
     drop(set);
     let _ = std::fs::remove_file(&path);
 }
+
+// covers S17-R008
+// covers S11-R013
+#[test]
+fn the_fast_matvec_mode_stays_within_tolerance_of_the_cpu_engine() {
+    // ADR 0029: with the fast mode on, the plain quantised matrices run the native kernels (Q8_1 activations), so the
+    // logits are within tolerance of the CPU engine's, not bit for bit. Dense qwen3 (one-expert layers) over K-quant and
+    // Q8_0 weights; the exact mode of the other tests is untouched.
+    let Some(hip) =
+        hip_or_skip_device_named("the_fast_matvec_mode_stays_within_tolerance_of_the_cpu_engine")
+    else {
+        return;
+    };
+    drop(hip);
+    for (weight, seed) in [
+        (GgmlType::Q4K, 51u64),
+        (GgmlType::Q8_0, 53),
+        (GgmlType::Q6K, 55),
+    ] {
+        let hip = Hip::open().expect("device");
+        hip.set_fast_matvec(true);
+        let cfg = Cfg {
+            weight,
+            dense: true,
+            ..Cfg::base(Family::Qwen3Moe, seed)
+        };
+        let path = model_file(&cfg);
+        let set = GgufSet::open(&path).expect("open fixture");
+        let cpu = Qwen3Moe::load(&set).expect("cpu model");
+        let mut st = cpu.new_state();
+        let mut model = HipMoe::load(hip, &set, 64, MoeFamily::Qwen3).expect("hip model");
+        let mut worst = 0f32;
+        for &tok in &[5u32, 17, 3, 90, 41, 8] {
+            let want = cpu.forward(&mut st, tok).expect("cpu forward");
+            let got = model.forward(tok).expect("hip forward");
+            let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+            for (&g, &w) in got.iter().zip(&want) {
+                worst = worst.max((g - w).abs() / scale);
+            }
+        }
+        eprintln!("fast {weight:?}: worst relative {worst:e}");
+        assert!(worst <= 5e-2, "{weight:?}: worst relative {worst:e}");
+        drop(set);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+// covers S11-R013
+#[test]
+fn the_fast_mode_runs_routed_experts_through_the_expert_indexed_launch() {
+    // ADR 0029: Q3_K/Q4_K/Q5_K/Q6_K/Q8_0 experts (no pointer table, resident) take the one-launch expert-indexed native
+    // kernel; the logits stay within tolerance of the CPU engine, and the launch counter shows the fast path ran. The
+    // greedy tokens are not compared (a near tie may flip under the Q8_1 activation rounding).
+    if hip_or_skip_device_named(
+        "the_fast_mode_runs_routed_experts_through_the_expert_indexed_launch",
+    )
+    .is_none()
+    {
+        return;
+    }
+    for (weight, seed) in [
+        (GgmlType::Q4K, 61u64),
+        (GgmlType::Q5K, 62),
+        (GgmlType::Q6K, 63),
+        (GgmlType::Q3K, 64),
+        (GgmlType::Q8_0, 65),
+    ] {
+        let hip = Hip::open().expect("device");
+        hip.set_fast_matvec(true);
+        let cfg = Cfg {
+            weight,
+            ..Cfg::base(Family::Qwen3Moe, seed)
+        };
+        let path = model_file(&cfg);
+        let set = GgufSet::open(&path).expect("open fixture");
+        let cpu = Qwen3Moe::load(&set).expect("cpu model");
+        let mut st = cpu.new_state();
+        let mut model = HipMoe::load(hip, &set, 64, MoeFamily::Qwen3).expect("hip model");
+        let mut worst = 0f32;
+        for &tok in &[5u32, 17, 3, 90, 41, 8, 22] {
+            let want = cpu.forward(&mut st, tok).expect("cpu forward");
+            let got = model.forward(tok).expect("hip forward");
+            let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+            for (&g, &w) in got.iter().zip(&want) {
+                worst = worst.max((g - w).abs() / scale);
+            }
+        }
+        let launches = model.fast_launches();
+        eprintln!("fast routed {weight:?}: worst relative {worst:e}, {launches} native launches");
+        assert!(launches > 0, "{weight:?}: the native path never ran");
+        // the synthetic Q6_K blocks (random scales) cost the Q8_1 activation rounding more than real weights do: the dense
+        // plain launch already shows 3.4e-2, and the indexed launch equals the plain one (the test below)
+        let bound = if weight == GgmlType::Q6K { 1e-1 } else { 5e-2 };
+        assert!(worst <= bound, "{weight:?}: worst relative {worst:e}");
+        drop(set);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+// covers S11-R013
+#[test]
+fn the_expert_indexed_launch_equals_the_per_expert_native_launch() {
+    // ADR 0029: the same native arithmetic, so each row of the indexed launch must equal the single-expert launch on the
+    // same bytes to float-reduction noise (the two differ only in the layout of the cross-warp sum), for every kind it
+    // takes, with a shared (broadcast) and a per-row activation.
+    use common::{Rng, kquant_rows};
+    use strata_hip::{f32_buffer, f32_buffer_of};
+    let Some(hip) =
+        hip_or_skip_device_named("the_expert_indexed_launch_equals_the_per_expert_native_launch")
+    else {
+        return;
+    };
+    let (cols, rows, ne, ntok) = (512usize, 96usize, 6usize, 4usize);
+    let mut rng = Rng::new(0xfeed_f00d);
+    for kind in [
+        GgmlType::Q8_0,
+        GgmlType::Q3K,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+        GgmlType::Iq4Nl,
+        GgmlType::Iq4Xs,
+        GgmlType::Q2_0,
+    ] {
+        assert!(Hip::mmvq_ids_supported(kind), "{}", kind.name());
+        let data = kquant_rows(&mut rng, kind, rows * ne, cols, 0.05);
+        let per = data.len() / ne;
+        let w_all = hip.buffer(&data).unwrap();
+        let ids_host: Vec<i32> = vec![4, 0, 5, 2];
+        let ids = hip
+            .buffer(
+                &ids_host
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            )
+            .unwrap();
+        for broadcast in [true, false] {
+            let n_rows = if broadcast { 1 } else { ntok };
+            let x: Vec<f32> = (0..n_rows * cols).map(|_| rng.unit() * 2.0).collect();
+            let xb = f32_buffer_of(&hip, &x).unwrap();
+            let y = f32_buffer(&hip, ntok * rows).unwrap();
+            let scratch = hip.alloc(Hip::q8_1_bytes(cols, 8) * 2).unwrap();
+            hip.mmvq_ids(
+                kind, &w_all, per, &xb, broadcast, &scratch, &ids, 1, 0, &y, cols, rows, ntok,
+            )
+            .unwrap();
+            let got = hip.download_f32(&y, ntok * rows).unwrap();
+            for t in 0..ntok {
+                let e = ids_host[t] as usize;
+                let wb = hip.buffer(&data[e * per..(e + 1) * per]).unwrap();
+                let xr = f32_buffer_of(&hip, &x[(if broadcast { 0 } else { t }) * cols..][..cols])
+                    .unwrap();
+                let yr = f32_buffer(&hip, rows).unwrap();
+                let sc = hip.alloc(Hip::q8_1_bytes(cols, 1)).unwrap();
+                hip.mmvq_f32(kind, &wb, &xr, &sc, &yr, cols, rows, 1)
+                    .unwrap();
+                let want = hip.download_f32(&yr, rows).unwrap();
+                let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+                let worst = (0..rows)
+                    .map(|r| (got[t * rows + r] - want[r]).abs() / scale)
+                    .fold(0f32, f32::max);
+                assert!(
+                    worst <= 1e-5,
+                    "{} broadcast {broadcast} row {t}: worst relative {worst:e}",
+                    kind.name()
+                );
+            }
+        }
+    }
+}

@@ -57,6 +57,14 @@ pub(crate) struct Mat {
     per_expert: usize,
     /// The Q8_K activation scratch for a Q2_K matrix (`None` for the other kinds).
     q8k: Option<(Buffer, Buffer)>,
+    /// The Q8_1 activation scratch of the fast matvec (ADR 0029) for up to 8 rows; `None` unless the fast mode was on at
+    /// load and the matrix is a plain device matrix of a kind the native kernels run.
+    fast: Option<Buffer>,
+    /// The Q8_1 scratch of the expert-indexed fast launch (ADR 0029) for up to [`CHUNK_ROWS`] rows; set for a routed device
+    /// matrix of a kind with an expert-indexed native kernel.
+    fast_ids: Option<Buffer>,
+    /// Experts in the tensor (1 for a plain matrix).
+    n_expert: usize,
     /// The expert pointer table of a routed matrix (ADR 0021 stage 1). Only the test switch builds one; `None` in
     /// production, where the kernels compute `base + eid * per_expert`. Boxed: a table is absent in every production
     /// matrix, and inline it would grow every `Mat` (and the `Mixer35` variants, which clippy then flags).
@@ -193,6 +201,9 @@ impl Mat {
             rows,
             per_expert,
             q8k: None,
+            fast: None,
+            fast_ids: None,
+            n_expert: 1,
             table: None,
         })
     }
@@ -350,6 +361,9 @@ impl Mat {
             rows,
             per_expert,
             q8k,
+            fast: None,
+            fast_ids: None,
+            n_expert: experts,
             table: Some(Box::new(ExpertTable {
                 dev,
                 host: addrs.into_iter().zip(on_host).collect(),
@@ -434,6 +448,22 @@ impl Mat {
             }
         };
         let q8k = q8k_scratch(hip, kind, cols)?;
+        // the fast matvec (ADR 0029): a device matrix (plain, or the experts of a routed tensor without a pointer table)
+        // of a kind the native kernels run, with whole blocks per row
+        let fast_ok = hip.fast_matvec()
+            && !host
+            && table.is_none()
+            && cols.is_multiple_of(kind.block_elems().max(32));
+        let fast = if fast_ok && Hip::mmvq_supported(kind) {
+            Some(hip.alloc(Hip::q8_1_bytes(cols, 8))?)
+        } else {
+            None
+        };
+        let fast_ids = if fast_ok && experts > 1 && Hip::mmvq_ids_supported(kind) {
+            Some(hip.alloc(2 * Hip::q8_1_bytes(cols, 8))?)
+        } else {
+            None
+        };
         Ok(Self {
             kind,
             buf,
@@ -441,6 +471,9 @@ impl Mat {
             rows,
             per_expert,
             q8k,
+            fast,
+            fast_ids,
+            n_expert: experts,
             table,
         })
     }
@@ -896,6 +929,47 @@ impl Mat {
                 (None, _) => s,
             }
         };
+        if let (Some(scratch), Some((ids, slot, stride))) = (&self.fast_ids, experts) {
+            // fast mode, routed: one native launch over all the rows, the experts read on the device (ADR 0029)
+            return hip.mmvq_ids(
+                self.kind,
+                &self.buf,
+                self.per_expert,
+                x,
+                broadcast,
+                scratch,
+                ids,
+                stride,
+                slot,
+                y,
+                self.cols,
+                self.rows,
+                ntok,
+            );
+        }
+        if let (Some(scratch), true, 1) = (&self.fast, !broadcast || ntok == 1, self.n_expert) {
+            // fast mode: up to eight rows per native launch (ADR 0029). A fast matrix is a plain one-expert tensor, so any
+            // expert ids a dense layer passes are all 0 and the rows read the same weights
+            let mut done = 0;
+            while done < ntok {
+                let n = (ntok - done).min(8);
+                hip.mmvq_at(
+                    self.kind,
+                    &self.buf,
+                    0,
+                    x,
+                    done * self.cols * 4,
+                    scratch,
+                    y,
+                    done * self.rows,
+                    self.cols,
+                    self.rows,
+                    n,
+                )?;
+                done += n;
+            }
+            return Ok(());
+        }
         match self.kind {
             GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 => hip.matvec_rows(
                 self.kind,
@@ -981,6 +1055,11 @@ impl Mat {
                 (&*view, 0)
             }
         };
+        if let Some(scratch) = &self.fast {
+            return hip.mmvq_at(
+                self.kind, w, offset, x, 0, scratch, y, 0, self.cols, self.rows, 1,
+            );
+        }
         match self.kind {
             GgmlType::F32 => hip.matvec_f32_at(w, offset, x, y, self.cols, self.rows),
             GgmlType::F16 => hip.matvec_f16_at(w, offset, x, y, self.cols, self.rows),

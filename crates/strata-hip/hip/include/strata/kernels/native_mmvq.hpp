@@ -93,6 +93,12 @@ void native_q5_0_f32(const void* weights, const float* x, void* scratch_q8_1,
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream);
 
+// Expert-indexed single-column launch (ADR 0029): row t of `ntok` reads expert ids[t * id_stride + id_slot].
+bool native_mmvq_ids_supported(int ggml_type) noexcept;
+void native_mmvq_ids_f32(int ggml_type, const void* weights, const float* x, bool broadcast, void* scratch_q8_1, const int* ids,
+                         int id_stride, int id_slot, float* y, int n_in, int n_out, int ntok, std::size_t per_expert_bytes,
+                         void* stream);
+
 /// STRATA_Q8_PACKED=1 (opt-in): a lossless load-time repack of a Q8_0 matrix into a qs plane (n_out x n_in int8)
 /// followed by a d plane (n_out x n_in / 32 fp16), the same bytes (34 per 32 values). A registered matrix's
 /// native_q8_0_mmvq calls (keyed by its GGUF-layout device pointer, which stays valid for the prompt path) read the
