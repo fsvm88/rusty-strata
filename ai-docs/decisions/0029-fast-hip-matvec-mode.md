@@ -20,7 +20,7 @@ llama.cpp-derived `native_mmvq` kernels (Q8_1 activations, whole warps per row) 
   placement tables, F32/F16/BF16 matrices, Q4_1/Q5_1/MXFP4.
 
 ## Consequences
-Qwen3-4B decode 48 to 93 tok/s, prefill 152 to 468 tok/s on one run each; greedy text unchanged on the one prompt checked.
+Qwen3-4B decode 48 to 101 tok/s, prefill 152 to 478; Qwen3.5-9B decode 22 to 50, prefill 51 to 194 (one run each; greedy text unchanged on the one prompt checked). Details and limits: S11-R015.
 The CPU-versus-HIP "identical text" claims in the docs hold for the exact mode; in fast mode text can differ after a near tie.
 
 ## What would invalidate this

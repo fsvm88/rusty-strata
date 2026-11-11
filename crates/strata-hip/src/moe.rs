@@ -717,6 +717,16 @@ impl<'a> HipMoe<'a> {
                     .into(),
             ));
         }
+        if hp.dense {
+            // the one expert of a dense layer: id 0, weight 1.0, for every row and slot (the router is skipped)
+            let ones = |b: &Buffer| vec![1.0f32; b.bytes / 4];
+            hip.upload(&work.ids, &vec![0u8; work.ids.bytes])?;
+            hip.upload_f32(&work.wts, &ones(&work.wts))?;
+            if let Some(c) = &chunk {
+                hip.upload(&c.ids, &vec![0u8; c.ids.bytes])?;
+                hip.upload_f32(&c.wts, &ones(&c.wts))?;
+            }
+        }
         let cpu_state = cpu.new_state_with(hip.kv_format());
         Ok(Self {
             cpu,
@@ -773,8 +783,6 @@ impl<'a> HipMoe<'a> {
     /// The seconds the per-token step spent in `[embed, layers_device, layers_cpu, head]` since the last call, then zero
     /// (S23-R010). `layers_device` covers the host embedding (when the table is read on the host), the device layers
     /// and, at `K = N`, the device head, each up to a readback; the prompt prefill is not reported by the server's timer.
-
-    /// Seconds spent in each phase of the per-token step since the last call (see the field).
     pub fn take_phase_secs(&mut self) -> [f64; 4] {
         std::mem::take(&mut self.phase_ns).map(|ns| ns as f64 / 1e9)
     }
@@ -1067,16 +1075,19 @@ impl<'a> HipMoe<'a> {
             hip.add_inplace(&w.mixed, &w.x, s.e)?;
             hip.rms_norm(&w.mixed, &layer.ffn_norm, s.e, self.hp.eps, &w.cur)?;
             hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
-            layer.router.matvec(hip, None, &w.cur, q8, &w.logits)?;
-            hip.router(
-                &w.logits,
-                s.experts,
-                s.used,
-                self.hp.norm_topk,
-                &w.probs,
-                &w.ids,
-                &w.wts,
-            )?;
+            // a dense model's one expert is always selected with weight one: the ids and weights are constants set at load
+            if !self.hp.dense {
+                layer.router.matvec(hip, None, &w.cur, q8, &w.logits)?;
+                hip.router(
+                    &w.logits,
+                    s.experts,
+                    s.used,
+                    self.hp.norm_topk,
+                    &w.probs,
+                    &w.ids,
+                    &w.wts,
+                )?;
+            }
             if let Some(r) = &self.routes {
                 r.note(hip, il, &w.ids, 1, s.used)?;
             }
@@ -1412,19 +1423,21 @@ impl HipMoe<'_> {
                 None
             };
             let q8a = Some((&c.q8a_d, &c.q8a_s));
-            layer
-                .router
-                .matvec_rows_pre(hip, None, &c.cur, q8a, pre, &c.logits, n)?;
-            hip.router_rows(
-                &c.logits,
-                s.experts,
-                s.used,
-                hp.norm_topk,
-                &c.probs,
-                &c.ids,
-                &c.wts,
-                n,
-            )?;
+            if !hp.dense {
+                layer
+                    .router
+                    .matvec_rows_pre(hip, None, &c.cur, q8a, pre, &c.logits, n)?;
+                hip.router_rows(
+                    &c.logits,
+                    s.experts,
+                    s.used,
+                    hp.norm_topk,
+                    &c.probs,
+                    &c.ids,
+                    &c.wts,
+                    n,
+                )?;
+            }
             if let Some(r) = &self.routes {
                 r.note(hip, il, &c.ids, n, s.used)?;
             }

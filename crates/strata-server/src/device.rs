@@ -521,6 +521,8 @@ fn hip_attempt(
         adapt_every: req.expert_adapt_every,
         // without `device.expert_adapt_every` the swaps are never read: ignored, as the wgpu engine ignores it
         adapt_max_swaps: req.expert_adapt_max_swaps.map(|n| n as usize),
+        // ADR 0029: the fast native kernels unless the exact ones are asked for
+        fast: std::env::var_os("STRATA_HIP_EXACT").is_none(),
     };
     // `Absent` stands for a machine with no device, as it does for the wgpu engine (S19-R117)
     if probe == Probe::Absent {

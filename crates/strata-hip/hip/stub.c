@@ -103,3 +103,7 @@ int strata_hip_ple_gates_rows(const float* key, const float* query, int e, int h
 int strata_hip_ple_gated_rows(const float* value, const float* gates, int e, int h, float* gated, int rows, void* stream) { (void)value; (void)gates; (void)e; (void)h; (void)gated; (void)rows; (void)stream; return STUB; }
 int strata_hip_ple_conv_rows(float* hist, const float* normalized, const float* w, float* out, int dh, int kern, int dil, int rows, void* stream) { (void)hist; (void)normalized; (void)w; (void)out; (void)dh; (void)kern; (void)dil; (void)rows; (void)stream; return STUB; }
 int strata_hip_indexer_append_rows(float* raw, const float* k, int pos0, int dim, int rows, void* stream) { (void)raw; (void)k; (void)pos0; (void)dim; (void)rows; (void)stream; return STUB; }
+
+int strata_hip_rms_norm_fast_rows(const float* x, const float* w, int n, float eps, float* out, int rows, void* stream) { (void)x; (void)w; (void)n; (void)eps; (void)out; (void)rows; (void)stream; return STUB; }
+int strata_hip_router_fast_rows(const float* logits, int n, int k, int norm, float* probs, int* ids, float* wts, int rows, void* stream) { (void)logits; (void)n; (void)k; (void)norm; (void)probs; (void)ids; (void)wts; (void)rows; (void)stream; return STUB; }
+int strata_hip_matvec_f32_fast_rows(const float* w, const float* x, float* y, int n_in, int n_out, int rows, void* stream) { (void)w; (void)x; (void)y; (void)n_in; (void)n_out; (void)rows; (void)stream; return STUB; }

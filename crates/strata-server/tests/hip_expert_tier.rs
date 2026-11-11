@@ -65,6 +65,7 @@ fn counting(path: &std::path::Path) -> HipTier {
         segment_mib: None,
         adapt_every: None,
         adapt_max_swaps: None,
+        fast: false,
         profile: None,
         profile_save: Some(path.to_path_buf()),
         profile_save_every: None,
@@ -225,6 +226,7 @@ fn the_periodic_save_is_written_while_loaded_once_the_interval_has_passed() {
             segment_mib: None,
             adapt_every: None,
             adapt_max_swaps: None,
+            fast: false,
             profile: None,
             profile_save: Some(prof.clone()),
             profile_save_every: Some(Duration::from_millis(1)),
@@ -254,6 +256,7 @@ fn a_periodic_save_that_is_not_due_waits_for_the_unload() {
             segment_mib: None,
             adapt_every: None,
             adapt_max_swaps: None,
+            fast: false,
             profile: None,
             profile_save: Some(prof.clone()),
             profile_save_every: Some(Duration::from_secs(3600)),
@@ -392,6 +395,7 @@ fn the_tier_keys_without_their_prerequisites_are_refused_at_open() {
             segment_mib: None,
             adapt_every: None,
             adapt_max_swaps: None,
+            fast: false,
             profile: None,
             profile_save: None,
             profile_save_every: Some(Duration::from_secs(60)),
@@ -437,6 +441,7 @@ fn a_profile_places_the_experts_and_the_text_is_the_same() {
             segment_mib: None,
             adapt_every: None,
             adapt_max_swaps: None,
+            fast: false,
             profile: Some(Arc::new(profile)),
             profile_save: None,
             profile_save_every: None,
@@ -496,6 +501,7 @@ fn adaptive(
             profile_save_every: None,
             adapt_every: Some(every),
             adapt_max_swaps: max,
+            fast: false,
         },
     )
 }
@@ -842,6 +848,7 @@ fn the_adaptive_keys_refusals_and_the_ignored_bound() {
             profile_save_every: None,
             adapt_every: Some(8),
             adapt_max_swaps: None,
+            fast: false,
         },
     ) {
         Err(HipLoadError::Unsupported(m)) => {
@@ -871,6 +878,7 @@ fn the_adaptive_keys_refusals_and_the_ignored_bound() {
             profile_save_every: None,
             adapt_every: None,
             adapt_max_swaps: Some(3),
+            fast: false,
         },
     )
     .expect("open with a bound and no pass");
@@ -895,6 +903,7 @@ fn the_adaptive_keys_refusals_and_the_ignored_bound() {
             profile_save_every: None,
             adapt_every: Some(8),
             adapt_max_swaps: None,
+            fast: false,
         },
     );
     assert!(

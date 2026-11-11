@@ -515,6 +515,7 @@ impl Loaded {
         route_counts: bool,
         profile: Option<Arc<strata_engine::expert_plan::Profile>>,
         segment_mib: Option<u64>,
+        fast: bool,
     ) -> Result<Self, HipLoadError> {
         let set = Box::new(
             GgufSet::open(path)
@@ -566,7 +567,7 @@ impl Loaded {
         };
         hip.set_kv_format(kf, vf);
         // ADR 0029: the fast native matvec unless the exact (CPU bit-for-bit) kernels are asked for
-        hip.set_fast_matvec(std::env::var_os("STRATA_HIP_EXACT").is_none());
+        hip.set_fast_matvec(fast);
         hip.set_rope_args(rope);
         hip.set_route_counting(route_counts);
         // a view of the open requests that outlives the move of `hip` into the model (the token callback reads it)
@@ -752,6 +753,9 @@ pub struct HipTier {
     /// `device.expert_segment_mib` (S08-R016): the device segment size of the per-expert placement, in MiB. Needs
     /// `profile` (or `adapt_every`); `None` is the engine's 512 MiB. Applied at every load, so a reload keeps it.
     pub segment_mib: Option<u64>,
+    /// The fast native matvec mode (ADR 0029, S11-R015). Off by default (the exact kernels, CPU bit for bit); the
+    /// production path in `device.rs` turns it on unless `STRATA_HIP_EXACT` is set.
+    pub fast: bool,
     /// `device.expert_adapt_every` (S08-R013): device tokens between two adaptive passes, run at a request's start (never
     /// inside a request). `None` is off. Needs the expert budget (`device.expert_cache_mib`).
     pub adapt_every: Option<u64>,
@@ -947,6 +951,7 @@ impl HipEngine {
             tier.counts(),
             tier.profile.clone(),
             tier.segment_mib,
+            tier.fast,
         )?);
         Ok(Self {
             tok,
@@ -1537,6 +1542,7 @@ impl Engine for HipEngine {
             self.tier.counts(),
             self.tier.profile.clone(),
             self.tier.segment_mib,
+            self.tier.fast,
         )
         .map_err(|e| EngineError::Failed(e.to_string()))?;
         tracing::info!(target: "strata::load", model = %self.name, device = "hip",

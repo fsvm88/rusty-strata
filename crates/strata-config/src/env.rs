@@ -29,6 +29,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Build-time only: the ROCm offload architecture the `strata-hip` kernels are compiled for (spec S11-R013).",
     },
     EnvVar {
+        name: "STRATA_HIP_EXACT",
+        default: "unset: the HIP engine runs the fast native matvec kernels",
+        doc: "Set to any value to make the HIP engine (`--device hip`) use the exact kernels that reproduce the CPU engine bit for bit, slower (spec S11-R015, ADR 0029).",
+    },
+    EnvVar {
         name: "STRATA_LOG",
         default: "info",
         doc: "Log filter for `strata serve` (tracing syntax: `warn`, `debug`, `strata::request=debug,info`); overrides the config's `log.level`. Logs go to stderr (`log.format` text or json) and, with `log.file`, to a daily-rotated JSON-lines file; requests log ids, sizes and timings, never prompts or keys.",

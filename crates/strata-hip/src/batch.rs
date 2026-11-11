@@ -277,6 +277,9 @@ impl Hip {
         out: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        if self.fast_matvec() {
+            return self.rms_norm_fast(x, w, n, eps, out, rows);
+        }
         // SAFETY: the caller's buffers hold `rows * n` values.
         check("rms_norm_rows", unsafe {
             ffi::strata_hip_rms_norm_rows(
@@ -681,6 +684,9 @@ impl Hip {
     ) -> Result<(), HipError> {
         if !(1..=64).contains(&k) {
             return Err(HipError::Invalid(format!("top-k {k} outside 1..=64")));
+        }
+        if self.fast_matvec() {
+            return self.router_fast(logits, n, k, norm, probs, ids, wts, rows);
         }
         // SAFETY: the caller's buffers hold `rows` rows of `n`/`k` entries.
         check("router_rows", unsafe {

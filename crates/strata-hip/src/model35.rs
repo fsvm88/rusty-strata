@@ -119,8 +119,8 @@ struct Linear35 {
 
 /// One layer's mixer.
 enum Mixer35 {
-    Attn(Attn35),
-    Linear(Linear35),
+    Attn(Box<Attn35>),
+    Linear(Box<Linear35>),
 }
 
 /// One layer.
@@ -451,7 +451,7 @@ impl<'a> HipQwen35<'a> {
                             )?,
                         }));
                         gdn.push(None);
-                        Mixer35::Attn(Attn35 {
+                        Mixer35::Attn(Box::new(Attn35 {
                             q: Mat::load(
                                 &hip,
                                 set,
@@ -492,14 +492,14 @@ impl<'a> HipQwen35<'a> {
                                 &hip,
                                 &f32_vec(set, &t("attn_k_norm.weight"), h.head_dim)?,
                             )?,
-                        })
+                        }))
                     } else {
                         kv.push(None);
                         gdn.push(Some(Gdn35 {
                             conv: f32_buffer(&hip, (h.conv_kernel - 1) * shape.conv_dim)?,
                             s: f32_buffer(&hip, h.n_v_heads * h.ssm_head_dim * h.ssm_head_dim)?,
                         }));
-                        Mixer35::Linear(Linear35 {
+                        Mixer35::Linear(Box::new(Linear35 {
                             qkv: Mat::load(&hip, set, &t("attn_qkv.weight"), e, shape.conv_dim, 1)?,
                             gate: Mat::load(&hip, set, &t("attn_gate.weight"), e, shape.vdim, 1)?,
                             conv_w: f32_buffer_of(
@@ -522,7 +522,7 @@ impl<'a> HipQwen35<'a> {
                                 &f32_vec(set, &t("ssm_norm.weight"), h.ssm_head_dim)?,
                             )?,
                             out: Mat::load(&hip, set, &t("ssm_out.weight"), shape.vdim, e, 1)?,
-                        })
+                        }))
                     };
                     let moe = if h.dense {
                         // a dense layer: the FFN is the one expert (zero router, weight one), no shared expert; the

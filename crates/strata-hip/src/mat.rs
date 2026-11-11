@@ -47,6 +47,18 @@ pub(crate) fn exact_kind(kind: GgmlType) -> bool {
     )
 }
 
+/// The fast-mode state of one matrix (ADR 0029).
+pub(crate) struct FastMat {
+    /// The Q8_1 activation scratch of the plain native launch (up to 8 rows); set for a device matrix of a kind the native
+    /// kernels run.
+    plain: Option<Buffer>,
+    /// The Q8_1 scratch of the expert-indexed launch for up to [`CHUNK_ROWS`] rows; set for a routed device matrix of a
+    /// kind with an expert-indexed native kernel.
+    ids: Option<Buffer>,
+    /// An F32 device matrix that takes the one-block-per-row float4 kernel.
+    f32: bool,
+}
+
 /// A weight matrix on the device: `rows` outputs of `cols` inputs, optionally `experts` fused copies.
 pub(crate) struct Mat {
     pub(crate) kind: GgmlType,
@@ -57,14 +69,9 @@ pub(crate) struct Mat {
     per_expert: usize,
     /// The Q8_K activation scratch for a Q2_K matrix (`None` for the other kinds).
     q8k: Option<(Buffer, Buffer)>,
-    /// The Q8_1 activation scratch of the fast matvec (ADR 0029) for up to 8 rows; `None` unless the fast mode was on at
-    /// load and the matrix is a plain device matrix of a kind the native kernels run.
-    fast: Option<Buffer>,
-    /// The Q8_1 scratch of the expert-indexed fast launch (ADR 0029) for up to [`CHUNK_ROWS`] rows; set for a routed device
-    /// matrix of a kind with an expert-indexed native kernel.
-    fast_ids: Option<Buffer>,
-    /// Experts in the tensor (1 for a plain matrix).
-    n_expert: usize,
+    /// The fast-mode state (ADR 0029); `None` unless the fast mode was on at load and the matrix qualifies. Boxed so a
+    /// `Mat` stays small.
+    fast: Option<Box<FastMat>>,
     /// The expert pointer table of a routed matrix (ADR 0021 stage 1). Only the test switch builds one; `None` in
     /// production, where the kernels compute `base + eid * per_expert`. Boxed: a table is absent in every production
     /// matrix, and inline it would grow every `Mat` (and the `Mixer35` variants, which clippy then flags).
@@ -202,8 +209,6 @@ impl Mat {
             per_expert,
             q8k: None,
             fast: None,
-            fast_ids: None,
-            n_expert: 1,
             table: None,
         })
     }
@@ -362,8 +367,6 @@ impl Mat {
             per_expert,
             q8k,
             fast: None,
-            fast_ids: None,
-            n_expert: experts,
             table: Some(Box::new(ExpertTable {
                 dev,
                 host: addrs.into_iter().zip(on_host).collect(),
@@ -454,16 +457,19 @@ impl Mat {
             && !host
             && table.is_none()
             && cols.is_multiple_of(kind.block_elems().max(32));
-        let fast = if fast_ok && Hip::mmvq_supported(kind) {
+        let plain = if fast_ok && Hip::mmvq_supported(kind) {
             Some(hip.alloc(Hip::q8_1_bytes(cols, 8))?)
         } else {
             None
         };
-        let fast_ids = if fast_ok && experts > 1 && Hip::mmvq_ids_supported(kind) {
+        let f32 = fast_ok && kind == GgmlType::F32 && experts == 1 && cols.is_multiple_of(4);
+        let ids = if fast_ok && experts > 1 && Hip::mmvq_ids_supported(kind) {
             Some(hip.alloc(2 * Hip::q8_1_bytes(cols, 8))?)
         } else {
             None
         };
+        let fast = (plain.is_some() || ids.is_some() || f32)
+            .then(|| Box::new(FastMat { plain, ids, f32 }));
         Ok(Self {
             kind,
             buf,
@@ -472,8 +478,6 @@ impl Mat {
             per_expert,
             q8k,
             fast,
-            fast_ids,
-            n_expert: experts,
             table,
         })
     }
@@ -929,7 +933,9 @@ impl Mat {
                 (None, _) => s,
             }
         };
-        if let (Some(scratch), Some((ids, slot, stride))) = (&self.fast_ids, experts) {
+        if let (Some(scratch), Some((ids, slot, stride))) =
+            (self.fast.as_ref().and_then(|f| f.ids.as_ref()), experts)
+        {
             // fast mode, routed: one native launch over all the rows, the experts read on the device (ADR 0029)
             return hip.mmvq_ids(
                 self.kind,
@@ -947,7 +953,11 @@ impl Mat {
                 ntok,
             );
         }
-        if let (Some(scratch), true, 1) = (&self.fast, !broadcast || ntok == 1, self.n_expert) {
+        if let (Some(scratch), true, 1) = (
+            self.fast.as_ref().and_then(|f| f.plain.as_ref()),
+            !broadcast || ntok == 1,
+            self.buf.bytes / self.per_expert.max(1),
+        ) {
             // fast mode: up to eight rows per native launch (ADR 0029). A fast matrix is a plain one-expert tensor, so any
             // expert ids a dense layer passes are all 0 and the rows read the same weights
             let mut done = 0;
@@ -969,6 +979,9 @@ impl Mat {
                 done += n;
             }
             return Ok(());
+        }
+        if self.fast.as_ref().is_some_and(|f| f.f32) && (!broadcast || ntok == 1) {
+            return hip.matvec_f32_fast_rows(&self.buf, x, y, self.cols, self.rows, ntok);
         }
         match self.kind {
             GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 => hip.matvec_rows(
@@ -1055,10 +1068,13 @@ impl Mat {
                 (&*view, 0)
             }
         };
-        if let Some(scratch) = &self.fast {
+        if let Some(scratch) = self.fast.as_ref().and_then(|f| f.plain.as_ref()) {
             return hip.mmvq_at(
                 self.kind, w, offset, x, 0, scratch, y, 0, self.cols, self.rows, 1,
             );
+        }
+        if self.fast.as_ref().is_some_and(|f| f.f32) && offset == 0 {
+            return hip.matvec_f32_fast_rows(w, x, y, self.cols, self.rows, 1);
         }
         match self.kind {
             GgmlType::F32 => hip.matvec_f32_at(w, offset, x, y, self.cols, self.rows),

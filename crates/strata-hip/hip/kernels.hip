@@ -2961,18 +2961,29 @@ int strata_hip_mmvq_f32(int ty, const void* weights, const float* x, void* scrat
                         int ncols, void* stream) {
     using namespace strata::kernels;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    switch (ty) {
-        case 2: native_q4_0_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
-        case 6: native_q5_0_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
-        case 8: native_q8_0_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
-        case 11: native_q3_k_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
-        case 12: native_q4_k_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
-        case 13: native_q5_k_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
-        case 14: native_q6_k_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
-        case 20: native_iq4_nl_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
-        case 23: native_iq4_xs_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
-        case 42: native_q2_0_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
-        default: return -1;
+    try {
+        switch (ty) {
+            case 2: native_q4_0_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
+            case 6: native_q5_0_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
+            case 8: native_q8_0_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
+            case 11: native_q3_k_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
+            case 12: native_q4_k_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
+            case 13: native_q5_k_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
+            case 14: native_q6_k_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
+            case 20: native_iq4_nl_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
+            case 23: native_iq4_xs_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
+            case 42: native_q2_0_f32(weights, x, scratch, y, n_in, n_out, ncols, s); break;
+            default:
+                // the kinds with no dedicated entry (Q5_1, IQ2/IQ3/IQ1): quantise once, then the general dispatcher
+                if (!native_mmvq_supported(ty)) {
+                    return -1;
+                }
+                native_quantize_q8_1(x, scratch, n_in, ncols, s);
+                native_mmvq(ty, weights, scratch, y, n_in, n_out, ncols, s);
+                break;
+        }
+    } catch (...) {
+        return int(hipErrorInvalidValue);
     }
     return int(hipGetLastError());
 }
@@ -3007,8 +3018,173 @@ int strata_hip_embed(int kind, const void* table, int e, const int32_t* tokens, 
     return int(hipGetLastError());
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// Fast-mode kernels (ADR 0029): float arithmetic with wave shuffles instead of the CPU-order double reductions. Used only
+// when the host selects them; the results differ from the exact kernels in the last bits.
+// ---------------------------------------------------------------------------------------------------------------
+
+__device__ __forceinline__ float wave32_sum(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor(v, off, 32);
+    }
+    return v;
+}
+
+// RMS norm, one 256-thread block per row (`blockIdx.y`), float partial sums reduced by wave shuffles.
+__global__ void k_rms_norm_fast(const float* x_all, const float* w, int n, float eps, float* out_all) {
+    __shared__ float wave_part[8];
+    const int t = threadIdx.x;
+    const float* x = x_all + size_t(blockIdx.y) * size_t(n);
+    float* out = out_all + size_t(blockIdx.y) * size_t(n);
+    float s = 0.0f;
+    for (int i = t; i < n; i += 256) {
+        s = fmaf(x[i], x[i], s);
+    }
+    s = wave32_sum(s);
+    if ((t & 31) == 0) {
+        wave_part[t >> 5] = s;
+    }
+    __syncthreads();
+    float total = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        total += wave_part[i];
+    }
+    const float scale = 1.0f / sqrtf(total / float(n) + eps);
+    for (int i = t; i < n; i += 256) {
+        out[i] = x[i] * scale * w[i];
+    }
+}
+
+// Softmax + top-k + renormalisation of one router row per wave (`blockIdx.y`), up to 512 experts: the row sits in
+// registers (16 per lane), the k selections are wave arg-max rounds (larger probability first, the lower index on a tie).
+__global__ void k_router_fast(const float* logits_all, int n, int k, int norm, float* probs_all, int32_t* ids_all,
+                              float* wts_all) {
+    const int lane = threadIdx.x;
+    const float* logits = logits_all + size_t(blockIdx.y) * size_t(n);
+    float* probs = probs_all + size_t(blockIdx.y) * size_t(n);
+    int32_t* ids = ids_all + size_t(blockIdx.y) * size_t(k);
+    float* wts = wts_all + size_t(blockIdx.y) * size_t(k);
+    float v[16];
+    float m = -INFINITY;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int i = lane + 32 * j;
+        v[j] = i < n ? logits[i] : -INFINITY;
+        m = fmaxf(m, v[j]);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        m = fmaxf(m, __shfl_xor(m, off, 32));
+    }
+    float sum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int i = lane + 32 * j;
+        v[j] = i < n ? expf(v[j] - m) : 0.0f;
+        sum += v[j];
+    }
+    const float inv = 1.0f / wave32_sum(sum);
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int i = lane + 32 * j;
+        v[j] *= inv;
+        if (i < n) {
+            probs[i] = v[j];
+        }
+    }
+    float tot = 0.0f;
+    float sel_p[64];
+    int32_t sel_i[64];
+    for (int s = 0; s < k; ++s) {
+        float bp = -1.0f;
+        int bi = 0x7fffffff;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int i = lane + 32 * j;
+            if (i < n && v[j] > bp) {  // ascending j means ascending i: the first of equal values has the lower index
+                bp = v[j];
+                bi = i;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float op = __shfl_xor(bp, off, 32);
+            const int oi = __shfl_xor(bi, off, 32);
+            if (op > bp || (op == bp && oi < bi)) {
+                bp = op;
+                bi = oi;
+            }
+        }
+        sel_p[s] = bp;
+        sel_i[s] = bi;
+        tot += bp;
+        // retire the winner: its owner lane clears the slot
+        if (bi % 32 == lane) {
+            v[bi / 32] = -1.0f;
+        }
+    }
+    if (lane == 0) {
+        const float dv = fmaxf(tot, 6.1035156e-5f);
+        for (int s = 0; s < k; ++s) {
+            ids[s] = sel_i[s];
+            wts[s] = norm != 0 ? sel_p[s] / dv : sel_p[s];
+        }
+    }
+}
+
+// F32 weights, one 128-thread block per output row, float4 loads, `rows` activation rows at `blockIdx.y`; `n_in` a multiple
+// of 4 (the launcher falls back to the exact kernel otherwise).
+__global__ void k_matvec_f32_fast(const float* w, const float* x_all, float* y_all, int n_in, int n_out) {
+    __shared__ float wave_part[4];
+    const int t = threadIdx.x;
+    const int r = blockIdx.x;
+    const float4* x4 = reinterpret_cast<const float4*>(x_all + size_t(blockIdx.y) * size_t(n_in));
+    const float4* w4 = reinterpret_cast<const float4*>(w + size_t(r) * size_t(n_in));
+    float s = 0.0f;
+    for (int i = t; i < n_in / 4; i += 128) {
+        const float4 a = w4[i];
+        const float4 b = x4[i];
+        s = fmaf(a.x, b.x, s);
+        s = fmaf(a.y, b.y, s);
+        s = fmaf(a.z, b.z, s);
+        s = fmaf(a.w, b.w, s);
+    }
+    s = wave32_sum(s);
+    if ((t & 31) == 0) {
+        wave_part[t >> 5] = s;
+    }
+    __syncthreads();
+    if (t == 0) {
+        y_all[size_t(blockIdx.y) * size_t(n_out) + r] = (wave_part[0] + wave_part[1]) + (wave_part[2] + wave_part[3]);
+    }
+}
+
 int strata_hip_rms_norm(const float* x, const float* w, int n, float eps, float* out, void* stream) {
     k_rms_norm<<<1, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, w, n, eps, out);
+    return int(hipGetLastError());
+}
+
+int strata_hip_rms_norm_fast_rows(const float* x, const float* w, int n, float eps, float* out, int rows, void* stream) {
+    k_rms_norm_fast<<<dim3(1, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, w, n, eps, out);
+    return int(hipGetLastError());
+}
+
+// 512 experts is the most one wave holds; a wider router row takes the exact kernel
+int strata_hip_router_fast_rows(const float* logits, int n, int k, int norm, float* probs, int32_t* ids, float* wts, int rows,
+                                void* stream) {
+    if (n > 512 || k > 64) {
+        k_router<<<dim3(1, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(logits, n, k, norm, probs, ids, wts);
+    } else {
+        k_router_fast<<<dim3(1, rows), 32, 0, reinterpret_cast<hipStream_t>(stream)>>>(logits, n, k, norm, probs, ids, wts);
+    }
+    return int(hipGetLastError());
+}
+
+int strata_hip_matvec_f32_fast_rows(const float* w, const float* x, float* y, int n_in, int n_out, int rows, void* stream) {
+    k_matvec_f32_fast<<<dim3(n_out, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, x, y, n_in, n_out);
     return int(hipGetLastError());
 }
 

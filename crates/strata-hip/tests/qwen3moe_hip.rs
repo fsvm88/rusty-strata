@@ -456,3 +456,72 @@ fn the_expert_indexed_launch_equals_the_per_expert_native_launch() {
         }
     }
 }
+
+// covers S11-R013
+#[test]
+fn the_fast_router_and_norm_agree_with_the_exact_kernels() {
+    // ADR 0029: float wave reductions instead of the CPU-order double sums. The selected experts must be the same (random
+    // logits have no near ties at this width) and every value within float noise.
+    use common::Rng;
+    use strata_hip::{f32_buffer, f32_buffer_of};
+    if hip_or_skip_device_named("the_fast_router_and_norm_agree_with_the_exact_kernels").is_none() {
+        return;
+    }
+    let exact = Hip::open().unwrap();
+    let fast = Hip::open().unwrap();
+    fast.set_fast_matvec(true);
+    let mut rng = Rng::new(0x5eed_1234);
+    for (n, k, norm) in [
+        (128usize, 8usize, true),
+        (64, 2, false),
+        (256, 8, true),
+        (60, 4, true),
+        (512, 8, true),
+    ] {
+        let rows = 5usize;
+        let logits: Vec<f32> = (0..rows * n).map(|_| rng.unit() * 4.0).collect();
+        let run = |hip: &Hip| {
+            let l = f32_buffer_of(hip, &logits).unwrap();
+            let probs = f32_buffer(hip, rows * n).unwrap();
+            let ids = hip.alloc(rows * k * 4).unwrap();
+            let wts = f32_buffer(hip, rows * k).unwrap();
+            hip.router_rows(&l, n, k, norm, &probs, &ids, &wts, rows)
+                .unwrap();
+            (
+                hip.download_i32(&ids, rows * k).unwrap(),
+                hip.download_f32(&wts, rows * k).unwrap(),
+                hip.download_f32(&probs, rows * n).unwrap(),
+            )
+        };
+        let (ie, we, pe) = run(&exact);
+        let (i_f, wf, pf) = run(&fast);
+        assert_eq!(ie, i_f, "n {n} k {k}: selected experts differ");
+        let worst = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs() / x.abs().max(1e-6))
+                .fold(0f32, f32::max)
+        };
+        assert!(worst(&we, &wf) < 1e-5, "n {n}: weights {}", worst(&we, &wf));
+        assert!(worst(&pe, &pf) < 1e-5, "n {n}: probs {}", worst(&pe, &pf));
+    }
+    for n in [64usize, 2048, 2560, 5120] {
+        let rows = 3usize;
+        let x: Vec<f32> = (0..rows * n).map(|_| rng.unit() * 3.0).collect();
+        let w: Vec<f32> = (0..n).map(|_| 1.0 + rng.unit() * 0.1).collect();
+        let run = |hip: &Hip| {
+            let xb = f32_buffer_of(hip, &x).unwrap();
+            let wb = f32_buffer_of(hip, &w).unwrap();
+            let o = f32_buffer(hip, rows * n).unwrap();
+            hip.rms_norm_rows(&xb, &wb, n, 1e-6, &o, rows).unwrap();
+            hip.download_f32(&o, rows * n).unwrap()
+        };
+        let (a, b) = (run(&exact), run(&fast));
+        let worst = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs() / x.abs().max(1e-3))
+            .fold(0f32, f32::max);
+        assert!(worst < 1e-4, "rms_norm n {n}: {worst}");
+    }
+}

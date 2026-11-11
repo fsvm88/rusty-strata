@@ -1329,6 +1329,9 @@ impl Hip {
         eps: f32,
         out: &Buffer,
     ) -> Result<(), HipError> {
+        if self.fast_matvec() {
+            return self.rms_norm_fast(x, w, n, eps, out, 1);
+        }
         // SAFETY: the caller's buffers hold `n` values.
         check("rms_norm", unsafe {
             ffi::strata_hip_rms_norm(
@@ -1337,6 +1340,94 @@ impl Hip {
                 n as i32,
                 eps,
                 out.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// The fast-mode RMS norm of `rows` rows (float wave reductions, ADR 0029).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub(crate) fn rms_norm_fast(
+        &self,
+        x: &Buffer,
+        w: &Buffer,
+        n: usize,
+        eps: f32,
+        out: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller's buffers hold `rows * n` values.
+        check("rms_norm_fast", unsafe {
+            ffi::strata_hip_rms_norm_fast_rows(
+                x.ptr.cast(),
+                w.ptr.cast(),
+                n as i32,
+                eps,
+                out.ptr.cast(),
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The fast-mode F32 matvec of `rows` activation rows (one wave per output row, ADR 0029).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub(crate) fn matvec_f32_fast_rows(
+        &self,
+        w: &Buffer,
+        x: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        self.fast_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: `w` is `n_out` rows of `n_in`, `x` and `y` hold `rows` rows.
+        check("matvec_f32_fast", unsafe {
+            ffi::strata_hip_matvec_f32_fast_rows(
+                w.ptr.cast(),
+                x.ptr.cast(),
+                y.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The fast-mode router of `rows` rows (ADR 0029).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn router_fast(
+        &self,
+        logits: &Buffer,
+        n: usize,
+        k: usize,
+        norm: bool,
+        probs: &Buffer,
+        ids: &Buffer,
+        wts: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller's buffers hold `rows` rows of `n`/`k` entries.
+        check("router_fast", unsafe {
+            ffi::strata_hip_router_fast_rows(
+                logits.ptr.cast(),
+                n as i32,
+                k as i32,
+                i32::from(norm),
+                probs.ptr.cast(),
+                ids.ptr.cast(),
+                wts.ptr.cast(),
+                rows as i32,
                 self.stream,
             )
         })
@@ -2095,6 +2186,9 @@ impl Hip {
     ) -> Result<(), HipError> {
         if !(1..=64).contains(&k) {
             return Err(HipError::Invalid(format!("top-k {k} outside 1..=64")));
+        }
+        if self.fast_matvec() {
+            return self.router_fast(logits, n, k, norm, probs, ids, wts, 1);
         }
         // SAFETY: the caller's buffers are at least `n`/`k` entries.
         check("router", unsafe {
