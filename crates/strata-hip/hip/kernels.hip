@@ -1498,6 +1498,22 @@ __global__ void k_add_inplace(float* a, const float* b, int n) {
     }
 }
 
+// The routed experts' weighted sum of one token with the residual added (gpt-oss decode): per element,
+// `acc = (down[0] + bias[ids[0]]) * w[0]`, then `acc += (down[s] + bias[ids[s]]) * w[s]` in slot order, then `out = acc + mixed`.
+// The same operations in the same order as the CPU engine's `moe_combine` followed by the residual add.
+__global__ void k_moe_combine(const float* dn, const float* bias, const int32_t* ids, const float* wts,
+                              const float* mixed, float* out, int used, int e) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < e) {
+        float acc = 0.0f;
+        for (int s = 0; s < used; ++s) {
+            const float t = fmul(fadd(dn[(size_t)s * e + i], bias[(size_t)ids[s] * e + i]), wts[s]);
+            acc = (s == 0) ? t : fadd(acc, t);
+        }
+        out[i] = fadd(acc, mixed[i]);
+    }
+}
+
 __global__ void k_axpy_weight(float* out, const float* tmp, float w, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -3436,6 +3452,12 @@ int strata_hip_fill_zero(float* a, int n, void* stream) {
 
 int strata_hip_add_inplace(float* a, const float* b, int n, void* stream) {
     k_add_inplace<<<(n + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(a, b, n);
+    return int(hipGetLastError());
+}
+
+int strata_hip_moe_combine(const float* dn, const float* bias, const int32_t* ids, const float* wts,
+                           const float* mixed, float* out, int used, int e, void* stream) {
+    k_moe_combine<<<(e + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(dn, bias, ids, wts, mixed, out, used, e);
     return int(hipGetLastError());
 }
 

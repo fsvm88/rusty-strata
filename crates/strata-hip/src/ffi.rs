@@ -703,6 +703,17 @@ unsafe extern "C" {
         n: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_moe_combine(
+        dn: *const f32,
+        bias: *const f32,
+        ids: *const i32,
+        wts: *const f32,
+        mixed: *const f32,
+        out: *mut f32,
+        used: c_int,
+        e: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_axpy_weight(
         out: *mut f32,
         tmp: *const f32,

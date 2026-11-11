@@ -2121,6 +2121,39 @@ impl Hip {
         })
     }
 
+    /// The routed experts' weighted sum of one token plus the residual: `out = Σ_slot (dn[slot] + bias[ids[slot]]) * wts[slot] + mixed`,
+    /// summed in slot order with plain (not fused) multiplies and adds, as the CPU engine's `moe_combine` followed by the residual add.
+    /// `dn` holds `used * e` values, `bias` `n_expert * e`, `ids_wts` is `used` i32 expert ids followed by `used` f32 weights.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_combine(
+        &self,
+        dn: &Buffer,
+        bias: &Buffer,
+        ids_wts: &Buffer,
+        mixed: &Buffer,
+        out: &Buffer,
+        used: usize,
+        e: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the buffers hold the sizes documented above; `ids_wts` holds `2 * used` 4-byte values.
+        check("moe_combine", unsafe {
+            ffi::strata_hip_moe_combine(
+                dn.ptr.cast(),
+                bias.ptr.cast(),
+                ids_wts.ptr.cast(),
+                ids_wts.ptr.cast::<f32>().add(used),
+                mixed.ptr.cast(),
+                out.ptr.cast(),
+                used as i32,
+                e as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// `out += tmp * w`.
     ///
     /// # Errors

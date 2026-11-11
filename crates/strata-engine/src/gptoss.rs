@@ -520,6 +520,12 @@ impl<'a> GptOss<'a> {
         g.iter().zip(&u).map(|(&g, &u)| swiglu_oai(g, u)).collect()
     }
 
+    /// Layer `il`'s down-projection biases, `n_expert * n_embd` values (expert-major), for a device that adds them itself.
+    #[must_use]
+    pub fn down_bias(&self, il: usize) -> &[f32] {
+        &self.layers[il].down_b
+    }
+
     /// The routed experts' sum for one token from their raw down products `downs[slot]` (the down bias added here), in slot order:
     /// what [`Self::forward`]'s MoE adds to the residual.
     #[must_use]

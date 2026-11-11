@@ -53,6 +53,7 @@ int strata_hip_router(const float* logits, int n, int k, int norm, float* probs,
 int strata_hip_rope(const float* x, int n_head, int hd, int n_rot, int pos, float theta_scale, int interleaved, float* out, const void* rc, void* stream) { (void)rc; (void)x; (void)n_head; (void)hd; (void)n_rot; (void)pos; (void)theta_scale; (void)interleaved; (void)out; (void)stream; return STUB; }
 int strata_hip_silu_mul(float* gate, const float* up, int n, void* stream) { (void)gate; (void)up; (void)n; (void)stream; return STUB; }
 int strata_hip_fill_zero(float* a, int n, void* stream) { (void)a; (void)n; (void)stream; return STUB; }
+int strata_hip_moe_combine(const float* dn, const float* bias, const int* ids, const float* wts, const float* mixed, float* out, int used, int e, void* stream) { (void)dn; (void)bias; (void)ids; (void)wts; (void)mixed; (void)out; (void)used; (void)e; (void)stream; return STUB; }
 int strata_hip_add_inplace(float* a, const float* b, int n, void* stream) { (void)a; (void)b; (void)n; (void)stream; return STUB; }
 int strata_hip_axpy_weight(float* out, const float* tmp, float w, int n, void* stream) { (void)out; (void)tmp; (void)w; (void)n; (void)stream; return STUB; }
 int strata_hip_argmax(const float* x, int n, int32_t* out, void* stream) { (void)x; (void)n; (void)out; (void)stream; return STUB; }

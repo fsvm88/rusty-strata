@@ -29,6 +29,8 @@ struct DLayer {
     gate: Mat,
     up: Mat,
     down: Mat,
+    /// The down projections' biases, `n_expert * e` (added in the combine kernel).
+    down_b: Buffer,
 }
 
 /// The device head (only when every layer is on the device).
@@ -48,7 +50,7 @@ struct Work {
     logits_r: Buffer,
     /// The gate products of every slot (`used * nff`) then the up products (`used * nff`): one readback.
     gu: Buffer,
-    /// The selected experts of the token, `used` i32.
+    /// The selected experts of the token (`used` i32) followed by their routing weights (`used` f32).
     ids: Buffer,
     /// The activations of every slot, `used * nff` (one upload) and their Q8_0 quantisation.
     act: Buffer,
@@ -214,6 +216,7 @@ impl<'a> HipGptOss<'a> {
                 gate: Mat::load_expert(&hip, set, &t("ffn_gate_exps.weight"), e, nff, ne)?,
                 up: Mat::load_expert(&hip, set, &t("ffn_up_exps.weight"), e, nff, ne)?,
                 down: Mat::load_expert(&hip, set, &t("ffn_down_exps.weight"), nff, e, ne)?,
+                down_b: f32_buffer_of(&hip, cpu.down_bias(il))?,
             });
         }
         let head = if split == hp.n_layer {
@@ -236,7 +239,7 @@ impl<'a> HipGptOss<'a> {
             ffn: f(e)?,
             logits_r: f(ne)?,
             gu: f(used * 2 * nff)?,
-            ids: hip.alloc(used * 4)?,
+            ids: hip.alloc(used * 8)?,
             act: f(used * nff)?,
             q8ad: hip.alloc((used * nff).div_ceil(32) * 2)?,
             q8as: hip.alloc(used * nff)?,
@@ -390,6 +393,7 @@ impl<'a> HipGptOss<'a> {
             let ids: Vec<u8> = sel
                 .iter()
                 .flat_map(|&ex| (ex as i32).to_le_bytes())
+                .chain(weights.iter().flat_map(|wt| wt.to_le_bytes()))
                 .collect();
             hip.upload(&w.ids, &ids)?;
             if layer.gate.wants_q8_0() || layer.up.wants_q8_0() {
@@ -435,11 +439,8 @@ impl<'a> HipGptOss<'a> {
                 &w.dn,
                 used,
             )?;
-            let dn = hip.download_f32(&w.dn, used * e)?;
-            let downs: Vec<Vec<f32>> = dn.chunks(e).map(<[f32]>::to_vec).collect();
-            let ffn = self.cpu.moe_combine(il, &sel, &weights, &downs);
-            hip.upload_f32(&w.ffn, &ffn)?;
-            hip.add_inplace(&w.ffn, &w.mixed, e)?;
+            // the weighted sum of the experts with their biases and the residual, on the device: no readback of the down products
+            hip.moe_combine(&w.dn, &layer.down_b, &w.ids, &w.mixed, &w.ffn, used, e)?;
             std::mem::swap(&mut w.x, &mut w.ffn);
         }
         Ok(())
