@@ -610,6 +610,11 @@ impl CpuEngine {
     /// [`LoadError`] when the file is missing, carries no draft head, or the model is not `qwen4exp`. With no
     /// `--mtp`, a qwen4exp model whose own file carries `mtp.*` is used as its own draft source automatically.
     pub fn with_mtp(mut self, path: &Path) -> Result<Self, LoadError> {
+        if self.dspark.is_some() {
+            return Err(LoadError::Other(
+                "--mtp and --dspark are two draft sources: pick one".into(),
+            ));
+        }
         let main = GgufSet::open(&self.file)?;
         let arch = main.get_str("general.architecture").unwrap_or_default();
         if arch != "qwen4exp" {
@@ -1197,6 +1202,10 @@ impl Engine for CpuEngine {
             mtp.as_ref().map(MtpDrafter::stats);
         let mut drafts = mtp.as_ref().map(MtpDrafter::stats).unwrap_or_default();
         if let Some(d) = &dspark {
+            if d.failures() > 0 {
+                tracing::warn!(target: "strata::request", failures = d.failures(),
+                    "dspark: injecting the target's taps failed; the drafter stopped proposing");
+            }
             (drafts.proposed, drafts.accepted) = d.stats();
             tracing::info!(target: "strata::request", draft_proposed = drafts.proposed,
                 draft_accepted = drafts.accepted, "dspark drafts");

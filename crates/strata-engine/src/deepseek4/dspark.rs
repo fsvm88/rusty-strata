@@ -393,6 +393,8 @@ pub struct DsparkDrafter<'d, 'a> {
     min_conf: f32,
     proposed: usize,
     accepted: usize,
+    /// Injections that failed: after the first, the taps no longer line up with the positions and the drafter proposes nothing.
+    failures: usize,
 }
 
 impl<'d, 'a> DsparkDrafter<'d, 'a> {
@@ -407,7 +409,14 @@ impl<'d, 'a> DsparkDrafter<'d, 'a> {
             min_conf,
             proposed: 0,
             accepted: 0,
+            failures: 0,
         }
+    }
+
+    /// Injections of the target's taps that failed (a malformed row): the drafter then proposes nothing for the rest of the request.
+    #[must_use]
+    pub fn failures(&self) -> usize {
+        self.failures
     }
 
     /// Drafts proposed and drafts the loop kept so far.
@@ -452,14 +461,13 @@ impl crate::speculate::Drafter for DsparkDrafter<'_, '_> {
     }
 
     fn observe_residuals(&mut self, rows: &[f32]) {
-        if self
-            .dspark
-            .inject(&mut self.st, rows, self.injected)
-            .is_ok()
-        {
-            self.injected += (rows.len()
-                / (self.dspark.target_layers.len() * self.dspark.core.hp.n_embd))
-                as u32;
+        match self.dspark.inject(&mut self.st, rows, self.injected) {
+            Ok(()) => {
+                self.injected += (rows.len()
+                    / (self.dspark.target_layers.len() * self.dspark.core.hp.n_embd))
+                    as u32
+            }
+            Err(_) => self.failures += 1,
         }
     }
 }

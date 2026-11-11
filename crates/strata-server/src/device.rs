@@ -238,7 +238,7 @@ pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> 
             skipped: Vec::new(),
         }),
         DeviceKind::Hip => {
-            let (engine, summary) = hip_attempt(req, probe)?;
+            let (engine, summary) = hip_attempt(req, probe, &std::cell::Cell::new(false))?;
             Ok(Choice::Device {
                 engine,
                 summary,
@@ -255,7 +255,10 @@ pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> 
         }
         DeviceKind::Auto => {
             let mut skipped = Vec::new();
-            match auto_hip(req, probe) {
+            // the `lifecycle.before_load` program runs once per start: when the HIP step ran it and then failed, the wgpu step does not
+            // run it again
+            let hook_ran = std::cell::Cell::new(false);
+            match auto_hip(req, probe, &hook_ran) {
                 Ok((engine, summary)) => {
                     return Ok(Choice::Device {
                         engine,
@@ -268,7 +271,11 @@ pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> 
                     reason,
                 }),
             }
-            match attempt(req, probe) {
+            let wgpu_req = DeviceRequest {
+                before_load: if hook_ran.get() { &[] } else { req.before_load },
+                ..*req
+            };
+            match attempt(&wgpu_req, probe) {
                 Ok((engine, summary)) => Ok(Choice::Device {
                     engine,
                     summary,
@@ -291,14 +298,18 @@ pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> 
 
 /// The HIP step of `auto` (S19-R117): the HIP engine, except for the two architectures whose HIP path is slower than the
 /// CPU engine (S24-R010), which `auto` leaves to the CPU engine.
-fn auto_hip(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, String), Refusal> {
+fn auto_hip(
+    req: &DeviceRequest<'_>,
+    probe: Probe,
+    hook_ran: &std::cell::Cell<bool>,
+) -> Result<(Arc<dyn Engine>, String), Refusal> {
     if let Ok(arch @ (Arch::Deepseek4 | Arch::Deepseek41)) = architecture(req.path) {
         return Err(Refusal::Policy(format!(
             "{} on the HIP engine is slower than the CPU engine (matvec offload, S24-R010); `--device hip` still runs it",
             arch.name()
         )));
     }
-    hip_attempt(req, probe)
+    hip_attempt(req, probe, hook_ran)
 }
 
 /// The checks of S19-R069 in order. Refusals come before any device buffer exists.
@@ -412,6 +423,7 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
 fn hip_attempt(
     _req: &DeviceRequest<'_>,
     _probe: Probe,
+    _hook_ran: &std::cell::Cell<bool>,
 ) -> Result<(Arc<dyn Engine>, String), Refusal> {
     Err(Refusal::NotBuiltHip)
 }
@@ -421,6 +433,7 @@ fn hip_attempt(
 fn hip_attempt(
     req: &DeviceRequest<'_>,
     probe: Probe,
+    hook_ran: &std::cell::Cell<bool>,
 ) -> Result<(Arc<dyn Engine>, String), Refusal> {
     // S08-R013 / ADR 0021 stage 4: the adaptive pass swaps the experts of the expert budget, so it needs the budget. Its
     // own refusal, named by key, before any device buffer exists (the engine checks it again at open).
@@ -517,6 +530,7 @@ fn hip_attempt(
     if !req.before_load.is_empty() {
         crate::hook::run(req.before_load, std::time::Duration::from_secs(120))
             .map_err(|e| Refusal::Failed(format!("before_load: {e}")))?;
+        hook_ran.set(true);
     }
     let engine = crate::hip::HipEngine::open_tiered(
         req.path,

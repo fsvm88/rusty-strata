@@ -533,3 +533,23 @@ fn the_taps_stay_in_step_through_accepted_and_rejected_rounds() {
         );
     });
 }
+
+// covers S25-R006
+#[test]
+fn a_malformed_tap_row_is_counted_and_stops_the_drafter() {
+    with_pair(&DsparkOpts::default(), |t, d| {
+        let mut drafter = DsparkDrafter::new(d, 0.0);
+        let e = t.hp.n_embd;
+        drafter.observe_residuals(&taps(d, e, 3, 0.0));
+        assert_eq!(drafter.failures(), 0);
+        for tok in [1, 2, 3, 4] {
+            drafter.observe(tok);
+        }
+        assert_eq!(drafter.propose(3).len(), 3);
+        // a row of the wrong width is refused, counted, and leaves the drafter out of step: it proposes nothing from then on
+        drafter.observe_residuals(&[0.0; 7]);
+        assert_eq!(drafter.failures(), 1);
+        drafter.observe(5);
+        assert!(drafter.propose(3).is_empty());
+    });
+}

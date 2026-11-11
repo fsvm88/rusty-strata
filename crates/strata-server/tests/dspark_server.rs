@@ -99,7 +99,15 @@ fn the_refusals_name_their_reason() {
     // a file that is not a drafter
     let e = engine().with_dspark(&t).err().unwrap().to_string();
     assert!(e.contains("not a DSpark drafter"), "{e}");
-    // two draft sources
+    // two draft sources, whichever order they are set in
+    let e = engine()
+        .with_dspark(&d)
+        .unwrap()
+        .with_mtp(&t)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(e.contains("pick one"), "{e}");
     let e = engine()
         .with_mtp(&t)
         .err()

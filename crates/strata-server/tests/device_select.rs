@@ -586,3 +586,24 @@ fn auto_leaves_the_deepseek4_family_to_the_cpu_engine() {
         );
     }
 }
+
+// covers S19-R117
+#[cfg(all(feature = "hip", feature = "gpu"))]
+#[test]
+fn auto_runs_the_before_load_program_once_when_the_hip_step_fails_after_it() {
+    // a header-only `qwen35moe` file passes every option check of both device steps and fails to load in each, after the hook: the hook must not run again
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen35moe");
+    let marker = d.path().join("hook-ran");
+    let hook = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        format!("echo x >> {}", marker.display()),
+    ];
+    let _ = choose(&request(DeviceKind::Auto, &p, &hook), Probe::Real);
+    let runs = std::fs::read_to_string(&marker)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(runs, 1, "the hook ran {runs} times");
+}

@@ -254,6 +254,13 @@ pub(crate) fn serve(
     let expert_profile_save_every = cfg.and_then(|c| c.device.expert_profile_save_every);
     let expert_profile = cfg.and_then(|c| c.device.expert_profile.as_deref());
     let expert_segment_mib = cfg.and_then(|c| c.device.expert_segment_mib);
+    // a draft length of 0 is plain decoding: the drafter would be mapped and bound for nothing
+    let dspark = if dspark.is_some() && draft_len == 0 {
+        tracing::warn!(target: "strata::device", "--dspark is ignored: the draft length is 0 (--lookup-draft 0)");
+        None
+    } else {
+        dspark
+    };
     if dspark.is_some() && kind != strata_server::device::DeviceKind::Cpu {
         return Err(CliError::Usage(format!(
             "--dspark runs on the CPU engine: the device engines do not run the DSpark drafter (S25-R008); drop --device {} or --dspark",

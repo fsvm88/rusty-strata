@@ -148,6 +148,8 @@ pub fn plan_split(set: &GgufSet, budget: u64) -> Result<usize, HipError> {
             "ffn_gate_exps.weight",
             "ffn_up_exps.weight",
             "ffn_down_exps.weight",
+            // the down biases are uploaded for the device-side expert sum (`k_moe_combine`)
+            "ffn_down_exps.bias",
         ] {
             layer += bytes(&format!("blk.{il}.{s}"));
         }

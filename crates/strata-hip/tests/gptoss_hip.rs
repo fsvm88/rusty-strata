@@ -109,3 +109,46 @@ fn a_chunked_prefill_leaves_the_state_the_cpu_engine_would() {
         });
     }
 }
+
+// covers S24-R005
+#[test]
+fn the_split_plan_counts_every_uploaded_byte_of_a_layer_including_the_down_biases() {
+    // no device needed: the plan is arithmetic over the file's tensors. The exact budget that holds the whole stack is the 64 MiB scratch
+    // allowance, every tensor a device layer uploads and the head; one byte less must drop the last layer (which also carries the head).
+    let bytes = common::tiny_gptoss_opts(9, &GptOssOpts::default());
+    with_set(&bytes, |set| {
+        let size = |name: &str| -> u64 {
+            set.tensor_info(name).map_or(0, |i| {
+                (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
+            })
+        };
+        let n_layer = GptOss::load(set).unwrap().hp.n_layer;
+        let mut total = (64u64 << 20) + size("output.weight") + size("output_norm.weight");
+        for il in 0..n_layer {
+            for s in [
+                "attn_norm.weight",
+                "post_attention_norm.weight",
+                "attn_q.weight",
+                "attn_k.weight",
+                "attn_v.weight",
+                "attn_output.weight",
+                "attn_output.bias",
+                "ffn_gate_inp.weight",
+                "ffn_gate_exps.weight",
+                "ffn_up_exps.weight",
+                "ffn_down_exps.weight",
+                "ffn_down_exps.bias",
+            ] {
+                let b = size(&format!("blk.{il}.{s}"));
+                assert!(b > 0, "blk.{il}.{s} is missing from the fixture");
+                total += b;
+            }
+        }
+        assert_eq!(strata_hip::gptoss::plan_split(set, total).unwrap(), n_layer);
+        assert_eq!(
+            strata_hip::gptoss::plan_split(set, total - 1).unwrap(),
+            n_layer - 1,
+            "one byte under the exact total must leave the last layer out: the down biases are part of it"
+        );
+    });
+}

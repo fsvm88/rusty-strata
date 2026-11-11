@@ -231,16 +231,27 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
             Engine::load(&engine).map_err(|e| CliError::Engine(e.to_string()))?;
             let note = match fallback {
                 Some(Choice::Cpu {
-                    reason: Some(r), ..
+                    reason: Some(r),
+                    skipped,
                 }) => {
+                    let tried = skipped
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; ");
                     let window = if a.kv_resident.is_some() {
                         "; the KV window was not applied"
                     } else {
                         ""
                     };
                     Some(format!(
-                        "--device {} used the CPU engine: {r}{window}",
-                        device.name()
+                        "--device {} used the CPU engine: {r}{window}{}",
+                        device.name(),
+                        if tried.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (tried: {tried})")
+                        }
                     ))
                 }
                 _ => None,
