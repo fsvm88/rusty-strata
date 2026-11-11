@@ -18,3 +18,4 @@ Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/R
 - Crate unification investigated (survey section 5) and decided: ADR 0026, shared host layer in four stages, crates stay separate. **Not built; the user will code it separately.** Do not start it unasked.
 
 - ADR 0026 stage 1 built (neutral fixtures in `crates/strata-engine/tests/common/device/`; ci.sh exit 0, test list and spec-coverage identical). User asked "do the latest ADR"; stage 2 (`ExpertStats` once in `strata-engine`) built; stage 3 (`DeviceSeq` + generic server engine, real-file gates) not started.
+- ADR 0026 stage 3 NOT started: the request paths diverge beyond the hook points (table in the ADR). Needs a user decision (stop / converge behaviour first / extract only the identical parts). Real-file baselines on `be348fb` must be captured before any stage-3 edit; keep scratch output off /tmp (EDQUOT).

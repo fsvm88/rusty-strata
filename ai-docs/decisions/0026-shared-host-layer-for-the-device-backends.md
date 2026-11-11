@@ -22,6 +22,21 @@ Status: accepted (user: "I agree, lets produce the ADR for option 3. I'll code i
 
 **Stage 2 built.** `ExpertStats` is defined once in `strata-engine/src/expert_plan.rs`; `strata-gpu` and `strata-hip` re-export it (`pub use`), so every existing path still works. Gate: `scripts/ci.sh` exit 0, `nextest list --workspace` and spec-coverage identical. No behaviour change.
 
+**Stage 3 read, (before any code; not started).** Reading both `generate` bodies (`gpu.rs` 909-1285, `hip.rs` 1529-1860) found differences in the request path itself, not only at the hook points named above:
+
+| Where | wgpu (`gpu.rs`) | HIP (`hip.rs`) |
+|---|---|---|
+| Prefill driver | dense only: one `prefill_prefix` call up to `n-1`, skipped when `req.pin` is set; recurrent one token at a time | every model, in `PREFILL_PIECE` pieces that stop at the pin and at the last token; cancel checked between pieces |
+| Drafting gate | `staged_expert_cache()` disables lookup drafts | no such check |
+| Context | no pre-check, no `ContextFull` mapping | `ContextFull` pre-check and mapping of "context" errors |
+| Truncate failure | reset only on `SequenceFailed`, other errors returned | reset on any error |
+| Failed state | none beyond `SequenceFailed` | `failed` set on a `load_slot` error, checked before the end snapshot and after an `Ok` decode (`run.err`) |
+| Adapt pass | after `load()`, inside the lock | before `load()` |
+| Recurrent restore | no reset before `load_snapshot` | reset, then `load_slot` |
+| Ownership | `Mutex<Option<Live>>` | `Arc<Loaded>` with a per-sequence mutex, `begin_request` scope held across the request |
+
+Each row either becomes a backend branch inside the shared request path (the "Invalidated if" condition above) or is unified, which changes behaviour of one backend (the stage gate says none). **Stage 3 is therefore not started and waits for a user decision** (stop after stages 1-2; converge the behaviour first in small per-backend commits; or extract only what is already identical).
+
 ### Stage 3: one device-sequence trait and one server device engine
 
 - A trait `DeviceSeq` in `strata-engine/src/device_seq.rs`, beside `SeqLm`. It describes one live sequence on a device model, as the server's two wrappers already use it:
