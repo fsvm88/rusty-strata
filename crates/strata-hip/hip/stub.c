@@ -57,6 +57,8 @@ int strata_hip_silu_mul(float* gate, const float* up, int n, void* stream) { (vo
 int strata_hip_fill_zero(float* a, int n, void* stream) { (void)a; (void)n; (void)stream; return STUB; }
 int strata_hip_moe_combine(const float* dn, const float* bias, const int* ids, const float* wts, const float* mixed, float* out, int used, int e, void* stream) { (void)dn; (void)bias; (void)ids; (void)wts; (void)mixed; (void)out; (void)used; (void)e; (void)stream; return STUB; }
 int strata_hip_swiglu_oai_ids(const float* gu, const float* gate_b, const float* up_b, const int* ids, int used, int nff, float* act, void* stream) { (void)gu; (void)gate_b; (void)up_b; (void)ids; (void)used; (void)nff; (void)act; (void)stream; return STUB; }
+int strata_hip_swiglu_oai_pairs(const float* gate, const float* up, const float* gate_b, const float* up_b, const int* ids, int n_pairs, int nff, float* act, void* stream) { (void)gate; (void)up; (void)gate_b; (void)up_b; (void)ids; (void)n_pairs; (void)nff; (void)act; (void)stream; return STUB; }
+int strata_hip_moe_combine_rows(const float* dn, const float* bias, const int* ids, const float* wts, const float* mixed, float* out, int used, int e, int rows, void* stream) { (void)dn; (void)bias; (void)ids; (void)wts; (void)mixed; (void)out; (void)used; (void)e; (void)rows; (void)stream; return STUB; }
 int strata_hip_grouped_supported(int ty) { (void)ty; return 0; }
 int strata_hip_group_max_tiles(int n_pairs, int experts) { (void)n_pairs; (void)experts; return 0; }
 int strata_hip_group_build(const int* ids, int n_pairs, int experts, int* perm, void* tiles, int* n_tiles, void* stream) { (void)ids; (void)n_pairs; (void)experts; (void)perm; (void)tiles; (void)n_tiles; (void)stream; return STUB; }

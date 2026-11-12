@@ -13,7 +13,6 @@ use strata_gguf::GgufSet;
 
 use crate::dense_seq::{Kv, KvRef};
 use crate::mat::{Mat, f32_vec, model_error};
-use crate::shared_impl::prefill_dense_fn;
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// One device layer.
@@ -115,6 +114,15 @@ struct ChunkWork {
     q8s: Buffer,
     q8ad: Buffer,
     q8as: Buffer,
+    /// The grouped expert launch (ADR 0034): routing weights and softmax scratch, the pairs sorted by expert with the tile table, and the
+    /// Q8_1 rows of the token and pair activations.
+    wts: Buffer,
+    probs: Buffer,
+    perm: Buffer,
+    gtiles: Buffer,
+    n_gtiles: Buffer,
+    q81x: Buffer,
+    q81a: Buffer,
 }
 
 /// Tokens per chunk of the batched prefill (the matrices' batched kernels hold at most this many rows).
@@ -152,6 +160,8 @@ pub struct HipGptOss<'a> {
     /// The device KV caches of the device layers (ADR 0032); `None`: the attention runs on the host and the cache is `state`.
     dkv: Option<Vec<Kv>>,
     theta_scale: f32,
+    /// The token rows of a prefill chunk: 256 with the grouped expert launch (ADR 0034), else [`CHUNK`].
+    crows: usize,
 }
 
 /// The number of leading layers whose device weights fit `budget` bytes (a 64 MiB scratch allowance included, the head counted when
@@ -325,28 +335,51 @@ impl<'a> HipGptOss<'a> {
         let (qd, kd) = (nh * hd, nkv * hd);
         let g = |n: usize| f32_buffer(&hip, n);
         let rows_wide = e.max(qd).max(nff);
+        // ADR 0034: with the device routing and attention, a MoE prompt chunk of up to 256 rows runs the experts as grouped tiles
+        let grouped = device_attn
+            && hip.chunk_rows() > CHUNK
+            && layers.iter().all(|l| {
+                l.fast.is_some()
+                    && l.dattn.is_some()
+                    && [&l.gate, &l.up, &l.down].iter().all(|m| m.grouped_ok())
+                    && [&l.q, &l.k, &l.v, &l.o, &l.router]
+                        .iter()
+                        .all(|m| m.fast_rows_ok())
+            });
+        let crows = if grouped { hip.chunk_rows() } else { CHUNK };
         let chunk = ChunkWork {
-            x: g(CHUNK * e)?,
-            cur: g(CHUNK * e)?,
-            qr: g(CHUNK * qd)?,
-            kr: g(CHUNK * kd)?,
-            vr: g(CHUNK * kd)?,
-            att: g(CHUNK * qd)?,
-            qrot: g(if device_attn { CHUNK * qd } else { 1 })?,
-            krot: g(if device_attn { CHUNK * kd } else { 1 })?,
+            x: g(crows * e)?,
+            cur: g(crows * e)?,
+            qr: g(crows * qd)?,
+            kr: g(crows * kd)?,
+            vr: g(crows * kd)?,
+            att: g(crows * qd)?,
+            qrot: g(if device_attn { crows * qd } else { 1 })?,
+            krot: g(if device_attn { crows * kd } else { 1 })?,
+            // the attention of a chunk runs in pieces of CHUNK rows, so its scores stay that size
             scores: g(if device_attn { CHUNK * nh * context } else { 1 })?,
-            mixed: g(CHUNK * e)?,
-            logits: g(CHUNK * ne)?,
-            ids: hip.alloc(CHUNK * used * 4)?,
-            g: g(used * CHUNK * nff)?,
-            u: g(used * CHUNK * nff)?,
-            act: g(used * CHUNK * nff)?,
-            dn: g(used * CHUNK * e)?,
-            ffn: g(CHUNK * e)?,
-            q8d: hip.alloc((CHUNK * rows_wide).div_ceil(32) * 2)?,
-            q8s: hip.alloc(CHUNK * rows_wide)?,
-            q8ad: hip.alloc((used * CHUNK * nff).div_ceil(32) * 2)?,
-            q8as: hip.alloc(used * CHUNK * nff)?,
+            mixed: g(crows * e)?,
+            logits: g(crows * ne)?,
+            ids: hip.alloc(crows * used * 4)?,
+            g: g(used * crows * nff)?,
+            u: g(used * crows * nff)?,
+            act: g(used * crows * nff)?,
+            dn: g(used * crows * e)?,
+            ffn: g(crows * e)?,
+            q8d: hip.alloc((crows * rows_wide).div_ceil(32) * 2)?,
+            q8s: hip.alloc(crows * rows_wide)?,
+            q8ad: hip.alloc((used * crows * nff).div_ceil(32) * 2)?,
+            q8as: hip.alloc(used * crows * nff)?,
+            wts: hip.alloc(crows * used * 4)?,
+            probs: g(crows * ne)?,
+            perm: hip.alloc(crows * used * 4)?,
+            gtiles: hip.alloc(Hip::group_tile_bytes(Hip::group_max_tiles(
+                crows * used,
+                ne,
+            )))?,
+            n_gtiles: hip.alloc(4)?,
+            q81x: hip.alloc(Hip::q8_1_rows_bytes(e, crows))?,
+            q81a: hip.alloc(Hip::q8_1_rows_bytes(nff, crows * used))?,
         };
         let state = cpu.new_state_with(hip.kv_format());
         let dkv = if device_attn {
@@ -371,7 +404,14 @@ impl<'a> HipGptOss<'a> {
             context,
             dkv,
             theta_scale,
+            crows,
         })
+    }
+
+    /// The token rows of one prefill chunk: 16, or 256 when fast mode runs the experts as grouped tiles (ADR 0034).
+    #[must_use]
+    pub fn chunk_capacity(&self) -> usize {
+        self.crows
     }
 
     /// The layers on the device.
@@ -681,13 +721,28 @@ impl<'a> HipGptOss<'a> {
         self.step(token, true)
     }
 
-    prefill_dense_fn! {
-    /// Consumes `tokens` without computing logits, in chunks of up to [`CHUNK`] tokens: every dense product of a chunk is one launch
-    /// (`matvec_rows`, the routed experts read through per-row expert ids), the stateful attention core, the routing and the activation
-    /// run token by token on the host as in [`Self::forward`]. Bit-identical to feeding the tokens one at a time.
+    /// Consumes `tokens` without computing logits, in chunks of up to 16 tokens (256 with the grouped expert launch of fast mode, ADR 0034):
+    /// every dense product of a chunk is one launch (`matvec_rows`), the routed experts read through per-row expert ids (or as grouped tiles),
+    /// the stateful attention core, the routing and the activation run on the device (fast mode) or token by token on the host as in
+    /// [`Self::forward`] (then bit-identical to feeding the tokens one at a time).
     ///
     /// # Errors
     /// As [`Self::forward`].
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
+        for chunk in tokens.chunks(self.crows) {
+            if self.pos + chunk.len() > self.context {
+                return Err(HipError::Invalid(format!(
+                    "context {} is full",
+                    self.context
+                )));
+            }
+            if chunk.len() == 1 {
+                self.step(chunk[0], false)?;
+            } else {
+                self.prefill_chunk(chunk)?;
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::needless_range_loop)] // the slot and token indices address several parallel buffers
@@ -749,21 +804,27 @@ impl<'a> HipGptOss<'a> {
                     t,
                 )?;
                 hip.kv_append_rows(&c.krot, &c.vr, &kv.k, &kv.v, nkv, hd, base, t)?;
-                hip.attention_sink(
-                    &c.qrot,
-                    &kv.k,
-                    &kv.v,
-                    &da.sinks,
-                    base + 1,
-                    nh,
-                    nkv,
-                    hd,
-                    &c.scores,
-                    self.context,
-                    &c.att,
-                    t,
-                    da.n_swa,
-                )?;
+                // the attention in pieces of CHUNK rows (its scores are sized for that many)
+                let mut r0 = 0;
+                while r0 < t {
+                    let rows = (t - r0).min(CHUNK);
+                    hip.attention_sink(
+                        &view(&c.qrot, r0 * qd, rows * qd),
+                        &kv.k,
+                        &kv.v,
+                        &da.sinks,
+                        base + r0 + 1,
+                        nh,
+                        nkv,
+                        hd,
+                        &c.scores,
+                        self.context,
+                        &view(&c.att, r0 * qd, rows * qd),
+                        rows,
+                        da.n_swa,
+                    )?;
+                    r0 += rows;
+                }
             } else {
                 let (qh, kh, vh) = (
                     hip.download_f32(&c.qr, t * qd)?,
@@ -792,92 +853,129 @@ impl<'a> HipGptOss<'a> {
             hip.add_bias_rows(&c.mixed, &layer.bo, e, t)?;
             hip.add_inplace(&c.mixed, &c.x, t * e)?;
             hip.rms_norm_rows(&c.mixed, &layer.post_norm, e, eps, &c.cur, t)?;
-            if layer.router.wants_q8_0() {
-                hip.quantize_q8_0(&c.cur, &c.q8d, &c.q8s, t * e)?;
-            }
-            layer
-                .router
-                .matvec_rows(hip, None, &c.cur, Some((&c.q8d, &c.q8s)), &c.logits, t)?;
-            let raw = hip.download_f32(&c.logits, t * ne)?;
-            let mut sel = Vec::with_capacity(t);
-            let mut weights = Vec::with_capacity(t);
-            let mut ids = Vec::with_capacity(t * used * 4);
-            for ti in 0..t {
-                let (s, w) = self.cpu.route_logits(il, &raw[ti * ne..(ti + 1) * ne]);
-                for &ex in &s {
-                    ids.extend_from_slice(&(ex as i32).to_le_bytes());
+            if let (Some(fm), true) = (&layer.fast, self.crows > CHUNK) {
+                // fast mode (ADR 0034): routing, grouped experts, the activation and the weighted sum all on the device
+                let np = t * used;
+                let mt = Hip::group_max_tiles(np, ne);
+                let tl = (&c.perm, &c.gtiles, &c.n_gtiles);
+                layer
+                    .router
+                    .matvec_rows(hip, None, &c.cur, None, &c.logits, t)?;
+                hip.add_bias_rows(&c.logits, &fm.router_b, ne, t)?;
+                hip.router_rows(&c.logits, ne, used, true, &c.probs, &c.ids, &c.wts, t)?;
+                hip.group_build(&c.ids, np, ne, &c.perm, &c.gtiles, &c.n_gtiles)?;
+                hip.quantize_q8_1(&c.cur, &c.q81x, e, t)?;
+                layer
+                    .gate
+                    .matvec_grouped(hip, &c.q81x, used, &c.g, tl, mt)?;
+                layer.up.matvec_grouped(hip, &c.q81x, used, &c.u, tl, mt)?;
+                hip.swiglu_oai_pairs(&c.g, &c.u, &fm.gate_b, &fm.up_b, &c.ids, np, nff, &c.act)?;
+                hip.quantize_q8_1(&c.act, &c.q81a, nff, np)?;
+                layer.down.matvec_grouped(hip, &c.q81a, 1, &c.dn, tl, mt)?;
+                hip.moe_combine_rows(
+                    &c.dn,
+                    &layer.down_b,
+                    &c.ids,
+                    &c.wts,
+                    &c.mixed,
+                    &c.ffn,
+                    used,
+                    e,
+                    t,
+                )?;
+            } else {
+                if layer.router.wants_q8_0() {
+                    hip.quantize_q8_0(&c.cur, &c.q8d, &c.q8s, t * e)?;
                 }
-                sel.push(s);
-                weights.push(w);
-            }
-            hip.upload(&c.ids, &ids)?;
-            if layer.gate.wants_q8_0() || layer.up.wants_q8_0() {
-                hip.quantize_q8_0(&c.cur, &c.q8d, &c.q8s, t * e)?;
-            }
-            for s in 0..used {
-                let ex = Some((&c.ids, s, used));
-                layer.gate.matvec_rows(
+                layer.router.matvec_rows(
                     hip,
-                    ex,
+                    None,
                     &c.cur,
                     Some((&c.q8d, &c.q8s)),
-                    &view(&c.g, s * t * nff, t * nff),
+                    &c.logits,
                     t,
                 )?;
-                layer.up.matvec_rows(
-                    hip,
-                    ex,
-                    &c.cur,
-                    Some((&c.q8d, &c.q8s)),
-                    &view(&c.u, s * t * nff, t * nff),
-                    t,
-                )?;
-            }
-            let (gh, uh) = (
-                hip.download_f32(&c.g, used * t * nff)?,
-                hip.download_f32(&c.u, used * t * nff)?,
-            );
-            let mut acts = Vec::with_capacity(used * t * nff);
-            for s in 0..used {
+                let raw = hip.download_f32(&c.logits, t * ne)?;
+                let mut sel = Vec::with_capacity(t);
+                let mut weights = Vec::with_capacity(t);
+                let mut ids = Vec::with_capacity(t * used * 4);
                 for ti in 0..t {
-                    let at = (s * t + ti) * nff;
-                    acts.extend(self.cpu.expert_activation(
-                        il,
-                        sel[ti][s],
-                        &gh[at..at + nff],
-                        &uh[at..at + nff],
-                    ));
+                    let (s, w) = self.cpu.route_logits(il, &raw[ti * ne..(ti + 1) * ne]);
+                    for &ex in &s {
+                        ids.extend_from_slice(&(ex as i32).to_le_bytes());
+                    }
+                    sel.push(s);
+                    weights.push(w);
                 }
-            }
-            hip.upload_f32(&c.act, &acts)?;
-            let nb = nff / 32;
-            if layer.down.wants_q8_0() {
-                hip.quantize_q8_0(&c.act, &c.q8ad, &c.q8as, used * t * nff)?;
-            }
-            for s in 0..used {
-                let (qd8, qs8) = (
-                    view_bytes(&c.q8ad, s * t * nb * 2, t * nb * 2),
-                    view_bytes(&c.q8as, s * t * nff, t * nff),
+                hip.upload(&c.ids, &ids)?;
+                if layer.gate.wants_q8_0() || layer.up.wants_q8_0() {
+                    hip.quantize_q8_0(&c.cur, &c.q8d, &c.q8s, t * e)?;
+                }
+                for s in 0..used {
+                    let ex = Some((&c.ids, s, used));
+                    layer.gate.matvec_rows(
+                        hip,
+                        ex,
+                        &c.cur,
+                        Some((&c.q8d, &c.q8s)),
+                        &view(&c.g, s * t * nff, t * nff),
+                        t,
+                    )?;
+                    layer.up.matvec_rows(
+                        hip,
+                        ex,
+                        &c.cur,
+                        Some((&c.q8d, &c.q8s)),
+                        &view(&c.u, s * t * nff, t * nff),
+                        t,
+                    )?;
+                }
+                let (gh, uh) = (
+                    hip.download_f32(&c.g, used * t * nff)?,
+                    hip.download_f32(&c.u, used * t * nff)?,
                 );
-                layer.down.matvec_rows(
-                    hip,
-                    Some((&c.ids, s, used)),
-                    &view(&c.act, s * t * nff, t * nff),
-                    Some((&qd8, &qs8)),
-                    &view(&c.dn, s * t * e, t * e),
-                    t,
-                )?;
+                let mut acts = Vec::with_capacity(used * t * nff);
+                for s in 0..used {
+                    for ti in 0..t {
+                        let at = (s * t + ti) * nff;
+                        acts.extend(self.cpu.expert_activation(
+                            il,
+                            sel[ti][s],
+                            &gh[at..at + nff],
+                            &uh[at..at + nff],
+                        ));
+                    }
+                }
+                hip.upload_f32(&c.act, &acts)?;
+                let nb = nff / 32;
+                if layer.down.wants_q8_0() {
+                    hip.quantize_q8_0(&c.act, &c.q8ad, &c.q8as, used * t * nff)?;
+                }
+                for s in 0..used {
+                    let (qd8, qs8) = (
+                        view_bytes(&c.q8ad, s * t * nb * 2, t * nb * 2),
+                        view_bytes(&c.q8as, s * t * nff, t * nff),
+                    );
+                    layer.down.matvec_rows(
+                        hip,
+                        Some((&c.ids, s, used)),
+                        &view(&c.act, s * t * nff, t * nff),
+                        Some((&qd8, &qs8)),
+                        &view(&c.dn, s * t * e, t * e),
+                        t,
+                    )?;
+                }
+                let dn = hip.download_f32(&c.dn, used * t * e)?;
+                let mut ffn = Vec::with_capacity(t * e);
+                for ti in 0..t {
+                    let downs: Vec<Vec<f32>> = (0..used)
+                        .map(|s| dn[(s * t + ti) * e..(s * t + ti + 1) * e].to_vec())
+                        .collect();
+                    ffn.extend(self.cpu.moe_combine(il, &sel[ti], &weights[ti], &downs));
+                }
+                hip.upload_f32(&c.ffn, &ffn)?;
+                hip.add_inplace(&c.ffn, &c.mixed, t * e)?;
             }
-            let dn = hip.download_f32(&c.dn, used * t * e)?;
-            let mut ffn = Vec::with_capacity(t * e);
-            for ti in 0..t {
-                let downs: Vec<Vec<f32>> = (0..used)
-                    .map(|s| dn[(s * t + ti) * e..(s * t + ti + 1) * e].to_vec())
-                    .collect();
-                ffn.extend(self.cpu.moe_combine(il, &sel[ti], &weights[ti], &downs));
-            }
-            hip.upload_f32(&c.ffn, &ffn)?;
-            hip.add_inplace(&c.ffn, &c.mixed, t * e)?;
             std::mem::swap(&mut c.x, &mut c.ffn);
         }
         let n = self.cpu.hp.n_layer;

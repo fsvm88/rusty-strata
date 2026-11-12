@@ -161,7 +161,13 @@ fn the_device_attention_prefills_saves_restores_and_rolls_back_like_the_cpu_engi
                     HipGptOss::load_split(hip, set, 64, split).unwrap()
                 };
                 let mut dev = open();
-                // 37 tokens: chunks of 16, 16 and 5, past the fixture's window
+                // MXFP4 experts qualify for the grouped prompt chunks (ADR 0034): one chunk of 37 rows
+                assert_eq!(
+                    dev.chunk_capacity() > 16,
+                    mxfp4,
+                    "mxfp4 {mxfp4}, split {split}"
+                );
+                // 37 tokens past the fixture's window
                 dev.prefill(&toks[..37]).unwrap();
                 // the slot round trip into a fresh engine
                 let saved = dev.slot_state().unwrap();

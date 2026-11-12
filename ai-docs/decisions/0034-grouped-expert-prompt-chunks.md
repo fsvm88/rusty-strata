@@ -43,6 +43,13 @@ output gate): Qwen3.5-35B-A3B UD-IQ2_XXS fully resident, 1024-token prompt, 2 re
 53, text coherent and equal in its first tokens to exact mode's; synthetic fixture (`a_fast_mode_qwen35moe_prompt_chunk_runs_the_grouped_experts_within_tolerance_of_the_cpu_engine`, i-quant experts, Q6_K/Q8_0/Q4_K elsewhere) 3e-2 to 4e-2.
 `Mat::fast_rows_ok` also accepts F32/F16/BF16 matrices (their row kernels have no 16-row scratch).
 
+`gpt-oss` (`HipGptOss`), when the device routing and attention of ADRs 0031/0032 are on: 256-row prompt chunks, routing (bias, `router_rows`), grouped
+MXFP4 experts (with a decode-once `Split<39>` after a first version re-decoded per column and spent 91% of the GPU time in the grouped kernel),
+`k_swiglu_oai_pairs` and `k_moe_combine_rows` (down biases, weighted sum, residual), the attention in pieces of 16 rows (its score scratch stays
+small). gpt-oss-20b MXFP4, 12288 MiB cap, 2 reps: prefill 231 to about 1000 tok/s (512-token prompt 985, 2048-token prompt 1075), decode
+unchanged 125/122; 64-token greedy chat text identical to exact mode's. Synthetic fixture (MXFP4 variant, 37-token prompt, slot round trip and
+rollback) within 5e-2.
+
 ## Not done
-`qwen4exp`, `deepseek2`, `gpt-oss` prompt chunks (their own chunk paths keep 16 rows); Q3_K; the KV window; tuning the grouped kernel
+`qwen4exp`, `deepseek2` prompt chunks (their own chunk paths keep 16 rows); Q3_K; the KV window; tuning the grouped kernel
 further (LDS tiling of the weights, WMMA).

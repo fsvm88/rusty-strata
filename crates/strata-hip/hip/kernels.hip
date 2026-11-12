@@ -1776,6 +1776,39 @@ __global__ void k_route_ds2(const float* logits_all, const float* bias, int n, i
     }
 }
 
+// gpt-oss prompt chunks (ADR 0034): `swiglu_oai` of every (token, slot) pair row with the expert biases, `gate`/`up` `[pair][nff]`, the
+// expert of pair p is `ids[p]`; and the weighted sum of the slots of every token plus the residual, `dn` `[pair][e]`, `wts` `[pair]`.
+__global__ void k_swiglu_oai_pairs(const float* gate, const float* up, const float* gate_b, const float* up_b, const int32_t* ids,
+                                   int nff, float* act) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const int p = blockIdx.y;
+    if (j >= nff) {
+        return;
+    }
+    const size_t eb = size_t(ids[p]) * size_t(nff) + size_t(j);
+    float g = gate[size_t(p) * nff + j] + gate_b[eb];
+    float u = up[size_t(p) * nff + j] + up_b[eb];
+    g = fminf(g, 7.0f);
+    u = fminf(fmaxf(u, -7.0f), 7.0f);
+    const float glu = g / (1.0f + expf(-1.702f * g));
+    act[size_t(p) * nff + j] = glu * (u + 1.0f);
+}
+
+__global__ void k_moe_combine_rows(const float* dn, const float* bias, const int32_t* ids, const float* wts, const float* mixed,
+                                   float* out, int used, int e) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (i >= e) {
+        return;
+    }
+    float acc = 0.0f;
+    for (int s = 0; s < used; ++s) {
+        const size_t pair = size_t(t) * used + s;
+        acc += (dn[pair * e + i] + bias[size_t(ids[pair]) * e + i]) * wts[pair];
+    }
+    out[size_t(t) * e + i] = acc + mixed[size_t(t) * e + i];
+}
+
 // gpt-oss attention, fast mode (ADR 0032): one block per (head, token row). Row r attends to `n_pos0 + r` cells (itself included), of which
 // only the newest `n_swa` when `n_swa > 0` (the sliding window). The softmax runs over the scores and the head's sink logit; the sink takes
 // probability mass and adds no value row. f32 caches only; the float order is the parallel one, not the CPU engine's.
@@ -4463,6 +4496,19 @@ int strata_hip_swiglu_oai_ids(const float* gu, const float* gate_b, const float*
                               float* act, void* stream) {
     k_swiglu_oai_ids<<<dim3((nff + 255) / 256, used), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(gu, gate_b, up_b, ids,
                                                                                                     used, nff, act);
+    return int(hipGetLastError());
+}
+
+int strata_hip_swiglu_oai_pairs(const float* gate, const float* up, const float* gate_b, const float* up_b, const int32_t* ids, int n_pairs,
+                                int nff, float* act, void* stream) {
+    k_swiglu_oai_pairs<<<dim3((nff + 255) / 256, n_pairs), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(gate, up, gate_b, up_b, ids, nff,
+                                                                                                         act);
+    return int(hipGetLastError());
+}
+
+int strata_hip_moe_combine_rows(const float* dn, const float* bias, const int32_t* ids, const float* wts, const float* mixed, float* out,
+                                int used, int e, int rows, void* stream) {
+    k_moe_combine_rows<<<dim3((e + 255) / 256, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(dn, bias, ids, wts, mixed, out, used, e);
     return int(hipGetLastError());
 }
 

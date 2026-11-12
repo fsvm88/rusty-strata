@@ -2716,6 +2716,74 @@ impl Hip {
         })
     }
 
+    /// The `gpt-oss` expert activation of every (token, slot) pair row of a prompt chunk, fast mode only: `gate` and `up` are `[pair][nff]`,
+    /// pair `p` uses the expert `ids[p]` (the biases `gate_b`/`up_b` are `n_expert * nff`), `act[pair][nff]` gets `swiglu_oai`.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn swiglu_oai_pairs(
+        &self,
+        gate: &Buffer,
+        up: &Buffer,
+        gate_b: &Buffer,
+        up_b: &Buffer,
+        ids: &Buffer,
+        n_pairs: usize,
+        nff: usize,
+        act: &Buffer,
+    ) -> Result<(), HipError> {
+        // SAFETY: the buffers hold `n_pairs * nff` values (the biases `n_expert * nff`, `ids` `n_pairs`).
+        check("swiglu_oai_pairs", unsafe {
+            ffi::strata_hip_swiglu_oai_pairs(
+                gate.ptr.cast(),
+                up.ptr.cast(),
+                gate_b.ptr.cast(),
+                up_b.ptr.cast(),
+                ids.ptr.cast(),
+                n_pairs as i32,
+                nff as i32,
+                act.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// For `rows` tokens of a `gpt-oss` prompt chunk: `out[t] = sum over the token's slots of (dn[pair] + bias[ids[pair]]) * wts[pair] +
+    /// mixed[t]`, pair `t * used + slot`, `dn` `[pair][e]`.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_combine_rows(
+        &self,
+        dn: &Buffer,
+        bias: &Buffer,
+        ids: &Buffer,
+        wts: &Buffer,
+        mixed: &Buffer,
+        out: &Buffer,
+        used: usize,
+        e: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the buffers hold `rows * used * e` (`dn`), `rows * used` (`ids`, `wts`) and `rows * e` (`mixed`, `out`) values.
+        check("moe_combine_rows", unsafe {
+            ffi::strata_hip_moe_combine_rows(
+                dn.ptr.cast(),
+                bias.ptr.cast(),
+                ids.ptr.cast(),
+                wts.ptr.cast(),
+                mixed.ptr.cast(),
+                out.ptr.cast(),
+                used as i32,
+                e as i32,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// The `gpt-oss` attention of `rows` token rows, fast mode only (f32 caches, the parallel float order): row `r` attends to the
     /// `n_pos0 + r` cells `0..` of `kc`/`vc` (`[cell][nkv * hd]`), the newest `n_swa` of them when `n_swa > 0`, with the softmax over the
     /// scores and the head's sink logit `sinks[h]` (which adds no value row). `scores` holds `rows * n_head * score_stride` values.

@@ -897,6 +897,29 @@ unsafe extern "C" {
         max_tiles: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_swiglu_oai_pairs(
+        gate: *const f32,
+        up: *const f32,
+        gate_b: *const f32,
+        up_b: *const f32,
+        ids: *const i32,
+        n_pairs: c_int,
+        nff: c_int,
+        act: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_moe_combine_rows(
+        dn: *const f32,
+        bias: *const f32,
+        ids: *const i32,
+        wts: *const f32,
+        mixed: *const f32,
+        out: *mut f32,
+        used: c_int,
+        e: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_axpy_weight(
         out: *mut f32,
         tmp: *const f32,
