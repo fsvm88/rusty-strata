@@ -14,6 +14,7 @@ mod ffi;
 
 pub mod bailing;
 mod batch;
+mod chunk;
 pub mod deepseek2;
 pub mod expert_place;
 mod gemm;
@@ -2795,7 +2796,8 @@ impl Hip {
         })
     }
 
-    /// `att[h * vd + d] *= sigmoid(gl[h])` for `n_head` heads of `vd` values (the MLA output gate of `bailingmoe3`).
+    /// `att[(r * n_head + h) * vd + d] *= sigmoid(gl[r * n_head + h])` for `rows` rows of `n_head` heads of `vd` values (the MLA output gate of
+    /// `bailingmoe3`).
     ///
     /// # Errors
     /// [`HipError::Hip`] on a launch failure.
@@ -2803,16 +2805,17 @@ impl Hip {
         &self,
         att: &Buffer,
         gl: &Buffer,
-        n_head: usize,
-        vd: usize,
+        (n_head, vd): (usize, usize),
+        rows: usize,
     ) -> Result<(), HipError> {
-        // SAFETY: `att` holds `n_head * vd` values, `gl` `n_head`.
+        // SAFETY: `att` holds `rows * n_head * vd` values, `gl` `rows * n_head`.
         check("head_sigmoid_gate", unsafe {
             ffi::strata_hip_head_sigmoid_gate(
                 att.ptr.cast(),
                 gl.ptr.cast(),
                 n_head as i32,
                 vd as i32,
+                rows as i32,
                 self.stream,
             )
         })

@@ -69,6 +69,8 @@ fn the_device_engine_matches_the_cpu_engine_prefills_and_round_trips_a_slot() {
         eprintln!("granitehybrid token by token: worst relative {w:e}");
         assert!(w <= 5e-2, "worst relative {w:e}");
         let mut a = HipGranite::load(fast_hip(), set, 64).unwrap();
+        // the batched prompt path serves the 30-token prefill
+        assert!(a.chunk_capacity() > 16);
         a.prefill(&toks[..30]).unwrap();
         let saved = a.slot_state().unwrap();
         assert_eq!(saved.pos, 30);

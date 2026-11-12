@@ -13,8 +13,9 @@ use strata_engine::deltanet::{LinearShape, LinearState};
 use strata_engine::model::{LayerState, SeqState};
 use strata_gguf::GgufSet;
 
+use crate::chunk::{GroupBufs, mm_rows, view as cview};
 use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
-use crate::mla::{DMlaW, MlaBufs, mla_decode, per_head_ok};
+use crate::mla::{DMlaW, MlaBufs, MlaChunk, mla_decode, mla_rows, per_head_grouped, per_head_ok};
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// The MLA query projection: direct or through a normed latent.
@@ -132,6 +133,38 @@ pub struct HipBailing<'a> {
     context: usize,
     /// The recurrent state must be zeroed before the next token (set by [`HipBailing::reset`]).
     dirty: bool,
+    /// The batched prompt path (ADR 0035); `None` when a matrix has no row-batched fast kernel.
+    chunk: Option<Chunk>,
+}
+
+/// Buffers of the batched prompt path.
+struct Chunk {
+    rows: usize,
+    x: Buffer,
+    cur: Buffer,
+    mixed: Buffer,
+    inp: Buffer,
+    ffn: Buffer,
+    tmp: Buffer,
+    qkv: Buffer,
+    conv_out: Buffer,
+    g_raw: Buffer,
+    b_raw: Buffer,
+    kda_out: Buffer,
+    og: Buffer,
+    normed: Buffer,
+    a: Buffer,
+    an: Buffer,
+    qraw: Buffer,
+    kv: Buffer,
+    att: Buffer,
+    gl: Buffer,
+    mla: MlaChunk,
+    gate: Buffer,
+    up: Buffer,
+    group: GroupBufs,
+    q8d: Buffer,
+    q8s: Buffer,
 }
 
 /// Whether the whole model (weights, caches and scratch) fits `budget` bytes.
@@ -357,6 +390,90 @@ impl<'a> HipBailing<'a> {
             q8as: hip.alloc((used * hp.n_ff_exp).div_ceil(32).max(1) * 32)?,
         };
         let theta_scale = (cpu.rope_scaling().freq_base as f32).powf(-2.0 / rp as f32);
+        // the batched prompt path: every matrix with a row-batched fast kernel, the per-head MLA matrices and the routed experts grouped
+        let rows = hip.chunk_rows();
+        let rows_ok = |m: &Mat| m.fast_rows_ok();
+        let chunk_ok = rows > 16
+            && layers.iter().all(|l| {
+                (match &l.mixer {
+                    DMixer::Kda {
+                        wq,
+                        wk,
+                        wv,
+                        f_a,
+                        beta,
+                        g_a,
+                        wo,
+                        ..
+                    } => [wq, wk, wv, f_a, beta, g_a, wo].into_iter().all(rows_ok),
+                    DMixer::Mla {
+                        query,
+                        wkv_a,
+                        mla,
+                        gate,
+                        wo,
+                        ..
+                    } => {
+                        (match query {
+                            Query::Plain(m) => rows_ok(m),
+                            Query::Lora { a, b, .. } => rows_ok(a) && rows_ok(b),
+                        }) && rows_ok(wkv_a)
+                            && rows_ok(gate)
+                            && rows_ok(wo)
+                            && per_head_grouped(mla)
+                    }
+                }) && match &l.ffn {
+                    DFfn::Dense(d) => [&d.gate, &d.up, &d.down].into_iter().all(rows_ok),
+                    DFfn::Moe {
+                        router,
+                        gate,
+                        up,
+                        down,
+                        shared,
+                        ..
+                    } => {
+                        rows_ok(router)
+                            && [gate, up, down].iter().all(|m| m.grouped_ok())
+                            && [&shared.gate, &shared.up, &shared.down]
+                                .into_iter()
+                                .all(rows_ok)
+                    }
+                }
+            })
+            && rows_ok(&output);
+        let chunk = if chunk_ok {
+            let g = |n: usize| f32_buffer(&hip, (n * rows).max(1));
+            Some(Chunk {
+                rows,
+                x: g(e)?,
+                cur: g(e)?,
+                mixed: g(e)?,
+                inp: g(e)?,
+                ffn: g(e)?,
+                tmp: g(e)?,
+                qkv: g(3 * di)?,
+                conv_out: f32_buffer(&hip, 3 * di)?,
+                g_raw: g(di)?,
+                b_raw: g(nh)?,
+                kda_out: g(di)?,
+                og: g(di)?,
+                normed: g(di)?,
+                a: g(hp.q_lora)?,
+                an: g(hp.q_lora)?,
+                qraw: g(nh * (nope + rp))?,
+                kv: g(kl + rp)?,
+                att: g(nh * vd)?,
+                gl: g(nh)?,
+                mla: MlaChunk::new(&hip, (nh, nope, rp, kl), rows, context)?,
+                gate: g(ffw)?,
+                up: g(ffw)?,
+                group: GroupBufs::new(&hip, rows, (e, used, hp.n_ff_exp, hp.n_expert))?,
+                q8d: hip.alloc((rows * wide).div_ceil(32) * 2)?,
+                q8s: hip.alloc((rows * wide).div_ceil(32) * 32)?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             hip,
             cpu,
@@ -368,7 +485,8 @@ impl<'a> HipBailing<'a> {
             theta_scale,
             pos: 0,
             context,
-            dirty: false,
+            dirty: true,
+            chunk,
         })
     }
 
@@ -532,7 +650,7 @@ impl<'a> HipBailing<'a> {
                         (&w.qraw, &w.kv, &w.att),
                     )?;
                     Self::mv(hip, w, gate, &w.cur, &w.gl)?;
-                    hip.head_sigmoid_gate(&w.att, &w.gl, nh, vd)?;
+                    hip.head_sigmoid_gate(&w.att, &w.gl, (nh, vd), 1)?;
                     Self::mv(hip, w, wo, &w.att, &w.mixed)?;
                 }
             }
@@ -639,9 +757,202 @@ impl<'a> HipBailing<'a> {
                 self.context
             )));
         }
-        for &t in tokens {
-            self.step(t, false)?;
+        let rows = self.chunk.as_ref().map_or(1, |c| c.rows);
+        for piece in tokens.chunks(rows) {
+            if piece.len() == 1 || self.chunk.is_none() {
+                for &t in piece {
+                    self.step(t, false)?;
+                }
+            } else {
+                self.prefill_chunk(piece)?;
+            }
         }
+        Ok(())
+    }
+
+    /// The token rows of one batched prompt chunk (1 when the batched path is off).
+    #[must_use]
+    pub fn chunk_capacity(&self) -> usize {
+        self.chunk.as_ref().map_or(1, |c| c.rows)
+    }
+
+    /// A prompt chunk of `tokens.len()` rows (ADR 0035): row-batched projections, the KDA recurrence token by token on the device, the MLA in
+    /// batches (grouped per-head launches), the routed experts as grouped tiles.
+    fn prefill_chunk(&mut self, tokens: &[u32]) -> Result<(), HipError> {
+        if self.dirty {
+            self.zero_state()?;
+            self.dirty = false;
+        }
+        let hp = &self.cpu.hp;
+        let (e, nh, nope, rp, kl, vd, eps) = (
+            hp.n_embd, hp.n_head, hp.nope, hp.rope, hp.kv_lora, hp.v_dim, hp.eps,
+        );
+        let (dk, di) = (hp.head_dim, self.shape.value_dim());
+        let (t, base) = (tokens.len(), self.pos);
+        let hip = &self.hip;
+        let c = self.chunk.as_mut().expect("checked by the caller");
+        let mla_scale = 1.0 / ((nope + rp) as f32).sqrt();
+        let mut rows = Vec::with_capacity(t * e);
+        for &tok in tokens {
+            rows.extend(self.cpu.embed(tok).map_err(model_error)?);
+        }
+        hip.upload_f32(&c.x, &rows)?;
+        for layer in &self.layers {
+            hip.rms_norm_rows(&c.x, &layer.attn_norm, e, eps, &c.cur, t)?;
+            let q8 = (&c.q8d, &c.q8s);
+            match &layer.mixer {
+                DMixer::Kda {
+                    wq,
+                    wk,
+                    wv,
+                    conv_w,
+                    f_a,
+                    dt_b,
+                    a,
+                    beta,
+                    g_a,
+                    o_norm,
+                    wo,
+                    conv_state,
+                    s_state,
+                } => {
+                    // the three projections go to `[row][q | k | v]`: one launch each into per-part rows, then interleaved by row views
+                    // is not needed: the convolution reads each row's parts from three separate buffers, so lay them out per row
+                    for (m, part) in [(wq, 0), (wk, 1), (wv, 2)] {
+                        mm_rows(hip, q8, m, &c.cur, &c.kda_out, t)?;
+                        // copy the part of every row into `[row][part]` of `qkv`
+                        for r in 0..t {
+                            hip.copy_range(
+                                &c.kda_out,
+                                r * di,
+                                &cview(&c.qkv, r * 3 * di + part * di, di),
+                                di,
+                            )?;
+                        }
+                    }
+                    mm_rows(hip, q8, f_a, &c.cur, &c.g_raw, t)?;
+                    mm_rows(hip, q8, beta, &c.cur, &c.b_raw, t)?;
+                    mm_rows(hip, q8, g_a, &c.cur, &c.og, t)?;
+                    for r in 0..t {
+                        hip.mamba2_conv(
+                            &cview(&c.qkv, r * 3 * di, 3 * di),
+                            conv_w,
+                            None,
+                            conv_state,
+                            &c.conv_out,
+                            0,
+                            3 * di,
+                            hp.d_conv,
+                        )?;
+                        let o = cview(&c.kda_out, r * di, di);
+                        hip.kda_step(
+                            &c.conv_out,
+                            &cview(&c.g_raw, r * di, di),
+                            (dt_b, a),
+                            &cview(&c.b_raw, r * nh, nh),
+                            s_state,
+                            &o,
+                            (nh, dk),
+                            hp.gate_lower_bound,
+                            eps,
+                        )?;
+                        hip.kda_out(
+                            &o,
+                            o_norm,
+                            &cview(&c.og, r * di, di),
+                            &cview(&c.normed, r * di, di),
+                            (nh, dk),
+                            eps,
+                        )?;
+                    }
+                    mm_rows(hip, q8, wo, &c.normed, &c.mixed, t)?;
+                }
+                DMixer::Mla {
+                    query,
+                    wkv_a,
+                    mla,
+                    gate,
+                    wo,
+                    kc,
+                } => {
+                    match query {
+                        Query::Plain(wq) => mm_rows(hip, q8, wq, &c.cur, &c.qraw, t)?,
+                        Query::Lora { a, norm, b } => {
+                            mm_rows(hip, q8, a, &c.cur, &c.a, t)?;
+                            hip.rms_norm_rows(&c.a, norm, hp.q_lora, eps, &c.an, t)?;
+                            mm_rows(hip, q8, b, &c.an, &c.qraw, t)?;
+                        }
+                    }
+                    mm_rows(hip, q8, wkv_a, &c.cur, &c.kv, t)?;
+                    mla_rows(
+                        hip,
+                        (nh, nope, rp, kl),
+                        eps,
+                        self.theta_scale,
+                        mla_scale,
+                        &c.mla,
+                        mla,
+                        kc,
+                        (base, t),
+                        (&c.qraw, &c.kv, &c.att),
+                    )?;
+                    mm_rows(hip, q8, gate, &c.cur, &c.gl, t)?;
+                    hip.head_sigmoid_gate(&c.att, &c.gl, (nh, vd), t)?;
+                    mm_rows(hip, q8, wo, &c.att, &c.mixed, t)?;
+                }
+            }
+            hip.copy_range(&c.x, 0, &c.inp, t * e)?;
+            hip.add_inplace(&c.inp, &c.mixed, t * e)?;
+            hip.rms_norm_rows(&c.inp, &layer.ffn_norm, e, eps, &c.cur, t)?;
+            match &layer.ffn {
+                DFfn::Dense(d) => {
+                    mm_rows(hip, q8, &d.gate, &c.cur, &c.gate, t)?;
+                    mm_rows(hip, q8, &d.up, &c.cur, &c.up, t)?;
+                    silu_mul_rows(hip, &c.gate, &c.up, hp.n_ff, t)?;
+                    mm_rows(hip, q8, &d.down, &c.gate, &c.ffn, t)?;
+                }
+                DFfn::Moe {
+                    router,
+                    bias,
+                    gate,
+                    up,
+                    down,
+                    shared,
+                } => {
+                    let g = &c.group;
+                    mm_rows(hip, q8, router, &c.cur, &g.logits, t)?;
+                    hip.route_ds2(
+                        &g.logits,
+                        Some(bias),
+                        hp.n_expert,
+                        hp.n_expert_used,
+                        hp.sigmoid_gating,
+                        (hp.n_groups, hp.n_group_used),
+                        hp.weights_norm,
+                        hp.weights_scale,
+                        &g.ids,
+                        &g.wts,
+                        t,
+                    )?;
+                    g.experts(
+                        hip,
+                        (gate, up, down),
+                        &c.cur,
+                        &c.ffn,
+                        t,
+                        (e, hp.n_expert_used, hp.n_ff_exp, hp.n_expert),
+                    )?;
+                    mm_rows(hip, q8, &shared.gate, &c.cur, &c.gate, t)?;
+                    mm_rows(hip, q8, &shared.up, &c.cur, &c.up, t)?;
+                    silu_mul_rows(hip, &c.gate, &c.up, hp.n_ff_shexp, t)?;
+                    mm_rows(hip, q8, &shared.down, &c.gate, &c.tmp, t)?;
+                    hip.add_inplace(&c.ffn, &c.tmp, t * e)?;
+                }
+            }
+            hip.add_inplace(&c.ffn, &c.inp, t * e)?;
+            std::mem::swap(&mut c.x, &mut c.ffn);
+        }
+        self.pos += t;
         Ok(())
     }
 

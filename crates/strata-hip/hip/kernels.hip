@@ -1917,11 +1917,12 @@ __global__ void k_kda_out(const float* out, const float* o_norm, const float* og
 }
 
 // MLA output gate: `att[h * vd + d] *= sigmoid(gl[h])`.
-__global__ void k_head_sigmoid_gate(float* att, const float* gl, int vd) {
+__global__ void k_head_sigmoid_gate(float* att, const float* gl, int vd, int n_head) {
     const int h = blockIdx.x;
-    const float sg = 1.0f / (1.0f + expf(-gl[h]));
+    const size_t row = blockIdx.y;
+    const float sg = 1.0f / (1.0f + expf(-gl[row * n_head + h]));
     for (int d = threadIdx.x; d < vd; d += blockDim.x) {
-        att[size_t(h) * vd + d] *= sg;
+        att[(row * n_head + h) * vd + d] *= sg;
     }
 }
 
@@ -4773,11 +4774,11 @@ int strata_hip_kda_out(const float* out, const float* o_norm, const float* og, f
     return int(hipGetLastError());
 }
 
-int strata_hip_head_sigmoid_gate(float* att, const float* gl, int n_head, int vd, void* stream) {
-    if (n_head < 1 || vd < 1) {
+int strata_hip_head_sigmoid_gate(float* att, const float* gl, int n_head, int vd, int rows, void* stream) {
+    if (n_head < 1 || vd < 1 || rows < 1) {
         return int(hipErrorInvalidValue);
     }
-    k_head_sigmoid_gate<<<n_head, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(att, gl, vd);
+    k_head_sigmoid_gate<<<dim3(n_head, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(att, gl, vd, n_head);
     return int(hipGetLastError());
 }
 

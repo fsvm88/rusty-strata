@@ -72,6 +72,8 @@ fn the_device_engine_matches_the_cpu_engine_prefills_and_round_trips_a_slot() {
         assert_eq!(dev.position(), toks.len());
         // a prefill, a slot round trip into a fresh engine, then the same continuation on both
         let mut a = HipLfm2::load(fast_hip(), set, 64).unwrap();
+        // the batched prompt path serves the 30-token prefill
+        assert!(a.chunk_capacity() > 16);
         a.prefill(&toks[..30]).unwrap();
         let saved = a.slot_state().unwrap();
         assert_eq!(saved.pos, 30);

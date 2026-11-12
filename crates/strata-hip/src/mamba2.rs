@@ -6,6 +6,7 @@ use strata_engine::deltanet::LinearState;
 use strata_engine::mamba2::Mamba2Shape;
 use strata_gguf::GgufSet;
 
+use crate::chunk::{mm_rows, view};
 use crate::mat::{Mat, f32_vec};
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
@@ -42,7 +43,82 @@ impl MambaWork {
     }
 }
 
+/// Scratch of a Mamba2 prompt chunk of `rows` tokens.
+pub(crate) struct MambaChunk {
+    zxbcdt: Buffer,
+    y: Buffer,
+    yn: Buffer,
+}
+
+impl MambaChunk {
+    pub(crate) fn new(hip: &Hip, sh: &Mamba2Shape, rows: usize) -> Result<Self, HipError> {
+        Ok(Self {
+            zxbcdt: f32_buffer(hip, rows * sh.in_proj_dim())?,
+            y: f32_buffer(hip, rows * sh.d_inner)?,
+            yn: f32_buffer(hip, rows * sh.d_inner)?,
+        })
+    }
+}
+
 impl DMamba2 {
+    /// Whether the projections have row-batched fast kernels.
+    pub(crate) fn rows_ok(&self) -> bool {
+        self.ssm_in.fast_rows_ok() && self.out.fast_rows_ok()
+    }
+
+    /// The mixer on `t` normed token rows `x` (a prompt chunk, ADR 0035): the projections are row-batched, the convolution, the state update
+    /// and the norm run token by token on the device; `out` gets `t` rows of `n_embd`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rows(
+        &self,
+        hip: &Hip,
+        sh: &Mamba2Shape,
+        eps: f32,
+        q8: (&Buffer, &Buffer),
+        (w, c): (&MambaWork, &MambaChunk),
+        x: &Buffer,
+        out: &Buffer,
+        t: usize,
+    ) -> Result<(), HipError> {
+        let (di, cd, ds, ip) = (sh.d_inner, sh.conv_dim(), sh.d_state, sh.in_proj_dim());
+        mm_rows(hip, q8, &self.ssm_in, x, &c.zxbcdt, t)?;
+        for r in 0..t {
+            let z = view(&c.zxbcdt, r * ip, ip);
+            hip.mamba2_conv(
+                &z,
+                &self.conv_w,
+                self.conv_b.as_ref(),
+                &self.conv_state,
+                &w.conv_out,
+                di,
+                cd,
+                sh.d_conv,
+            )?;
+            let y = view(&c.y, r * di, di);
+            hip.mamba2_scan(
+                &z,
+                &w.conv_out,
+                (&self.dt_b, &self.a, &self.d),
+                &self.s_state,
+                &y,
+                (di, cd, ds),
+                (sh.n_head, sh.n_group),
+            )?;
+            if let Some(nw) = &self.norm {
+                hip.group_rms_norm(
+                    &y,
+                    nw,
+                    &view(&c.yn, r * di, di),
+                    di / sh.n_group,
+                    sh.n_group,
+                    eps,
+                )?;
+            }
+        }
+        let y = if self.norm.is_some() { &c.yn } else { &c.y };
+        mm_rows(hip, q8, &self.out, y, out, t)
+    }
+
     /// Loads layer `il`'s tensors (`ssm_in`, `ssm_conv1d`, `ssm_dt.bias`, `ssm_a`, `ssm_d`, the optional norm, `ssm_out`).
     pub(crate) fn load(
         hip: &Hip,

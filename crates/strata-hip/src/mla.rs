@@ -134,3 +134,101 @@ fn per_head(
     }
     Ok(())
 }
+
+/// Scratch of the MLA of a prompt chunk of `rows` tokens (ADR 0035): the query parts, the absorbed query and the weighted latent of every
+/// (token, head), their Q8_1 rows for the grouped per-head launches, the (token, head) -> head ids, the tile table, and the split attention's
+/// partials for 16 rows.
+pub(crate) struct MlaChunk {
+    qn: Buffer,
+    qpe: Buffer,
+    qa: Buffer,
+    lat: Buffer,
+    q81n: Buffer,
+    q81l: Buffer,
+    mids: Buffer,
+    perm: Buffer,
+    tiles: Buffer,
+    n_tiles: Buffer,
+    parts: Buffer,
+}
+
+impl MlaChunk {
+    pub(crate) fn new(
+        hip: &Hip,
+        (nh, nope, rp, kl): (usize, usize, usize, usize),
+        rows: usize,
+        context: usize,
+    ) -> Result<Self, HipError> {
+        let pairs = (rows * nh).max(1);
+        let mids = hip.alloc(pairs * 4)?;
+        let ids: Vec<u8> = (0..pairs)
+            .flat_map(|p| ((p % nh.max(1)) as i32).to_le_bytes())
+            .collect();
+        hip.upload(&mids, &ids)?;
+        Ok(Self {
+            qn: f32_buffer(hip, pairs * nope)?,
+            qpe: f32_buffer(hip, pairs * rp)?,
+            qa: f32_buffer(hip, pairs * kl)?,
+            lat: f32_buffer(hip, pairs * kl)?,
+            q81n: hip.alloc(Hip::q8_1_rows_bytes(nope.next_multiple_of(32), pairs))?,
+            q81l: hip.alloc(Hip::q8_1_rows_bytes(kl.next_multiple_of(32), pairs))?,
+            mids,
+            perm: hip.alloc(pairs * 4)?,
+            tiles: hip.alloc(Hip::group_tile_bytes(Hip::group_max_tiles(
+                pairs,
+                nh.max(1),
+            )))?,
+            n_tiles: hip.alloc(4)?,
+            parts: f32_buffer(hip, Hip::mla_part_floats(context, 16, nh, kl))?,
+        })
+    }
+}
+
+/// Whether the per-head matrices can run as grouped launches.
+pub(crate) fn per_head_grouped(w: &DMlaW) -> bool {
+    w.wk_b.grouped_ok() && w.wv_b.grouped_ok()
+}
+
+/// The device MLA attention of a prompt chunk of `t` tokens at positions `base..base + t` (ADR 0034, 0035): the latent cells of every row in one
+/// launch, the query's nope part absorbed per head as grouped launches (pair = (token, head), expert = head), the attention in pieces of 16
+/// rows, the weighted latent expanded per head the same way. `q` and `kv` are the chunk's raw projections, `att` receives `[row][n_head * vd]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mla_rows(
+    hip: &Hip,
+    (nh, nope, rp, kl): (usize, usize, usize, usize),
+    eps: f32,
+    theta_scale: f32,
+    scale: f32,
+    c: &MlaChunk,
+    w: &DMlaW,
+    kc: &Buffer,
+    (base, t): (usize, usize),
+    (q, kv, att): (&Buffer, &Buffer, &Buffer),
+) -> Result<(), HipError> {
+    hip.mla_cache_rows(kv, &w.kv_a_norm, kc, (kl, rp), eps, (base, t), theta_scale)?;
+    hip.mla_q(q, &c.qn, &c.qpe, nh, nope, rp, (base, t), theta_scale)?;
+    let np = t * nh;
+    let mt = Hip::group_max_tiles(np, nh);
+    let tl = (&c.perm, &c.tiles, &c.n_tiles);
+    hip.group_build(&c.mids, np, nh, &c.perm, &c.tiles, &c.n_tiles)?;
+    hip.quantize_q8_1(&c.qn, &c.q81n, nope, np)?;
+    w.wk_b.matvec_grouped(hip, &c.q81n, 1, &c.qa, tl, mt)?;
+    let mut r0 = 0;
+    while r0 < t {
+        let rows = (t - r0).min(16);
+        hip.mla_attention_split(
+            &view(&c.qa, r0 * nh * kl, rows * nh * kl),
+            &view(&c.qpe, r0 * nh * rp, rows * nh * rp),
+            kc,
+            (base + r0 + 1, rows),
+            nh,
+            (kl, rp),
+            &c.parts,
+            &view(&c.lat, r0 * nh * kl, rows * nh * kl),
+            scale,
+        )?;
+        r0 += rows;
+    }
+    hip.quantize_q8_1(&c.lat, &c.q81l, kl, np)?;
+    w.wv_b.matvec_grouped(hip, &c.q81l, 1, att, tl, mt)
+}

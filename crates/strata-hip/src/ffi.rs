@@ -1000,6 +1000,7 @@ unsafe extern "C" {
         gl: *const f32,
         n_head: c_int,
         vd: c_int,
+        rows: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_lfm2_conv(

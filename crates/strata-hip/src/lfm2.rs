@@ -13,6 +13,7 @@ use strata_engine::lfm2::Lfm2Moe;
 use strata_engine::model::{LayerState, SeqState};
 use strata_gguf::GgufSet;
 
+use crate::chunk::{GroupBufs, mm_rows, view as cview};
 use crate::dense_seq::Kv;
 use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
 use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
@@ -107,6 +108,32 @@ pub struct HipLfm2<'a> {
     context: usize,
     /// The convolution windows must be zeroed before the next token (set by [`HipLfm2::reset`]).
     dirty: bool,
+    /// The batched prompt path (ADR 0035): chunks of up to 256 rows; `None` when a matrix has no row-batched fast kernel.
+    chunk: Option<Chunk>,
+}
+
+/// Buffers of the batched prompt path.
+struct Chunk {
+    rows: usize,
+    x: Buffer,
+    cur: Buffer,
+    bcx: Buffer,
+    y: Buffer,
+    mixed: Buffer,
+    inp: Buffer,
+    ffn: Buffer,
+    qraw: Buffer,
+    kraw: Buffer,
+    vraw: Buffer,
+    q: Buffer,
+    k: Buffer,
+    att: Buffer,
+    scores: Buffer,
+    gate: Buffer,
+    up: Buffer,
+    group: GroupBufs,
+    q8d: Buffer,
+    q8s: Buffer,
 }
 
 /// Whether the whole model (weights, caches and scratch) fits `budget` bytes.
@@ -261,6 +288,58 @@ impl<'a> HipLfm2<'a> {
         };
         let neg_sinks = f32_buffer_of(&hip, &vec![f32::NEG_INFINITY; nh])?;
         let theta_scale = (cpu.rope_scaling().freq_base as f32).powf(-2.0 / hd as f32);
+        // the batched prompt path: every matrix with a row-batched fast kernel, the routed experts grouped
+        let rows = hip.chunk_rows();
+        let chunk_ok = rows > 16
+            && layers.iter().all(|l| {
+                (match &l.mixer {
+                    DMixer::Conv {
+                        in_proj, out_proj, ..
+                    } => in_proj.fast_rows_ok() && out_proj.fast_rows_ok(),
+                    DMixer::Attn { q, k, v, o, .. } => {
+                        [q, k, v, o].iter().all(|m| m.fast_rows_ok())
+                    }
+                }) && match &l.ffn {
+                    DFfn::Dense { gate, up, down } => {
+                        [gate, up, down].iter().all(|m| m.fast_rows_ok())
+                    }
+                    DFfn::Moe {
+                        router,
+                        gate,
+                        up,
+                        down,
+                        ..
+                    } => router.fast_rows_ok() && [gate, up, down].iter().all(|m| m.grouped_ok()),
+                }
+            })
+            && output.fast_rows_ok();
+        let chunk = if chunk_ok {
+            let g = |n: usize| f32_buffer(&hip, (n * rows).max(1));
+            Some(Chunk {
+                rows,
+                x: g(e)?,
+                cur: g(e)?,
+                bcx: g(3 * e)?,
+                y: g(e)?,
+                mixed: g(e)?,
+                inp: g(e)?,
+                ffn: g(e)?,
+                qraw: g(nh * hd)?,
+                kraw: g(nkv * hd)?,
+                vraw: g(nkv * hd)?,
+                q: g(nh * hd)?,
+                k: g(nkv * hd)?,
+                att: g(nh * hd)?,
+                scores: f32_buffer(&hip, 16 * nh * context)?,
+                gate: g(hp.n_ff)?,
+                up: g(hp.n_ff)?,
+                group: GroupBufs::new(&hip, rows, (e, used, hp.n_ff_exp, hp.n_expert))?,
+                q8d: hip.alloc((rows * wide).div_ceil(32) * 2)?,
+                q8s: hip.alloc((rows * wide).div_ceil(32) * 32)?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             hip,
             cpu,
@@ -272,8 +351,15 @@ impl<'a> HipLfm2<'a> {
             theta_scale,
             pos: 0,
             context,
-            dirty: false,
+            dirty: true,
+            chunk,
         })
+    }
+
+    /// The token rows of one batched prompt chunk (1 when the batched path is off).
+    #[must_use]
+    pub fn chunk_capacity(&self) -> usize {
+        self.chunk.as_ref().map_or(1, |c| c.rows)
     }
 
     /// The CPU engine (the hyperparameters, the embedding).
@@ -519,9 +605,175 @@ impl<'a> HipLfm2<'a> {
                 self.context
             )));
         }
-        for &t in tokens {
-            self.step(t, false)?;
+        let rows = self.chunk.as_ref().map_or(1, |c| c.rows);
+        for piece in tokens.chunks(rows) {
+            if piece.len() == 1 || self.chunk.is_none() {
+                for &t in piece {
+                    self.step(t, false)?;
+                }
+            } else {
+                self.prefill_chunk(piece)?;
+            }
         }
+        Ok(())
+    }
+
+    /// A prompt chunk of `tokens.len()` rows (ADR 0035): the projections are row-batched launches, the short convolutions run token by
+    /// token on the device, the attention in pieces of 16 rows, the routed experts as grouped tiles.
+    fn prefill_chunk(&mut self, tokens: &[u32]) -> Result<(), HipError> {
+        if self.dirty {
+            self.zero_conv_state()?;
+            self.dirty = false;
+        }
+        let hp = &self.cpu.hp;
+        let (e, nh, nkv, hd, l, eps) = (
+            hp.n_embd,
+            hp.n_head,
+            hp.n_head_kv,
+            hp.head_dim,
+            hp.l_cache,
+            hp.eps,
+        );
+        let (t, base) = (tokens.len(), self.pos);
+        let hip = &self.hip;
+        let c = self.chunk.as_mut().expect("checked by the caller");
+        let mut rows = Vec::with_capacity(t * e);
+        for &tok in tokens {
+            rows.extend(self.cpu.embed(tok).map_err(model_error)?);
+        }
+        hip.upload_f32(&c.x, &rows)?;
+        for layer in &self.layers {
+            hip.rms_norm_rows(&c.x, &layer.attn_norm, e, eps, &c.cur, t)?;
+            let q8 = (&c.q8d, &c.q8s);
+            match &layer.mixer {
+                DMixer::Conv {
+                    in_proj,
+                    conv_w,
+                    out_proj,
+                    state,
+                } => {
+                    mm_rows(hip, q8, in_proj, &c.cur, &c.bcx, t)?;
+                    for r in 0..t {
+                        hip.lfm2_conv(
+                            &cview(&c.bcx, r * 3 * e, 3 * e),
+                            conv_w,
+                            state,
+                            &cview(&c.y, r * e, e),
+                            e,
+                            l,
+                        )?;
+                    }
+                    mm_rows(hip, q8, out_proj, &c.y, &c.mixed, t)?;
+                }
+                DMixer::Attn {
+                    q,
+                    k,
+                    v,
+                    o,
+                    q_norm,
+                    k_norm,
+                    kv,
+                } => {
+                    mm_rows(hip, q8, q, &c.cur, &c.qraw, t)?;
+                    mm_rows(hip, q8, k, &c.cur, &c.kraw, t)?;
+                    mm_rows(hip, q8, v, &c.cur, &c.vraw, t)?;
+                    hip.qk_norm_rope_rows(
+                        &c.qraw,
+                        q_norm,
+                        nh,
+                        hd,
+                        hd,
+                        eps,
+                        base,
+                        self.theta_scale,
+                        None,
+                        &c.q,
+                        t,
+                    )?;
+                    hip.qk_norm_rope_rows(
+                        &c.kraw,
+                        k_norm,
+                        nkv,
+                        hd,
+                        hd,
+                        eps,
+                        base,
+                        self.theta_scale,
+                        None,
+                        &c.k,
+                        t,
+                    )?;
+                    hip.kv_append_rows(&c.k, &c.vraw, &kv.k, &kv.v, nkv, hd, base, t)?;
+                    let mut r0 = 0;
+                    while r0 < t {
+                        let n = (t - r0).min(16);
+                        hip.attention_sink(
+                            &cview(&c.q, r0 * nh * hd, n * nh * hd),
+                            &kv.k,
+                            &kv.v,
+                            &self.neg_sinks,
+                            base + r0 + 1,
+                            nh,
+                            nkv,
+                            hd,
+                            &c.scores,
+                            self.context,
+                            &cview(&c.att, r0 * nh * hd, n * nh * hd),
+                            n,
+                            0,
+                            0.0,
+                        )?;
+                        r0 += n;
+                    }
+                    mm_rows(hip, q8, o, &c.att, &c.mixed, t)?;
+                }
+            }
+            hip.copy_range(&c.x, 0, &c.inp, t * e)?;
+            hip.add_inplace(&c.inp, &c.mixed, t * e)?;
+            hip.rms_norm_rows(&c.inp, &layer.ffn_norm, e, eps, &c.cur, t)?;
+            match &layer.ffn {
+                DFfn::Dense { gate, up, down } => {
+                    mm_rows(hip, q8, gate, &c.cur, &c.gate, t)?;
+                    mm_rows(hip, q8, up, &c.cur, &c.up, t)?;
+                    silu_mul_rows(hip, &c.gate, &c.up, hp.n_ff, t)?;
+                    mm_rows(hip, q8, down, &c.gate, &c.ffn, t)?;
+                }
+                DFfn::Moe {
+                    router,
+                    bias,
+                    gate,
+                    up,
+                    down,
+                } => {
+                    let g = &c.group;
+                    mm_rows(hip, q8, router, &c.cur, &g.logits, t)?;
+                    hip.route_ds2(
+                        &g.logits,
+                        Some(bias),
+                        hp.n_expert,
+                        hp.n_expert_used,
+                        hp.sigmoid_gating,
+                        (1, 0),
+                        true,
+                        hp.weights_scale,
+                        &g.ids,
+                        &g.wts,
+                        t,
+                    )?;
+                    g.experts(
+                        hip,
+                        (gate, up, down),
+                        &c.cur,
+                        &c.ffn,
+                        t,
+                        (e, hp.n_expert_used, hp.n_ff_exp, hp.n_expert),
+                    )?;
+                }
+            }
+            hip.add_inplace(&c.ffn, &c.inp, t * e)?;
+            std::mem::swap(&mut c.x, &mut c.ffn);
+        }
+        self.pos += t;
         Ok(())
     }
 

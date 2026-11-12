@@ -40,8 +40,19 @@ part, Q8_0 per-head matrices and experts): 5e-3 of scale against the CPU engine 
 Q4_K_M, 24 of 24 layers on the device, 12288 MiB cap: decode 127 tok/s (CPU engine 37), prefill 118 to 133 tok/s (token by token); chat text
 coherent and equal to the CPU engine's opening.
 
+## Batched prompt paths (built, same day)
+Each engine has a chunk path of up to 256 rows (`chunk.rs`: row-batched matvecs through the fp16 GEMM, `GroupBufs` for the grouped routed experts
+of ADR 0034) when every matrix has a row-batched fast kernel and the routed experts qualify; otherwise (and for a single token) the token-by-token
+step runs. The recurrent mixers stay sequential on the device inside a chunk (short convolution, Mamba2 convolution + scan + norm, KDA convolution +
+step + output, one launch each per token); the attention layers use `attention_sink` in pieces of 16 rows; `bailingmoe3`'s MLA uses the batched
+`mla_rows` of ADR 0034 with grouped per-head launches (`mla.rs`). Prefill (one real file each, 12288 MiB cap, 2 reps, 512 and 2048 tokens): LFM2.5-8B
+176-274 to 920-1150 tok/s, Granite-4.0-H-Tiny 103-127 to 380-460, Ling-3.0-tiny 118-133 to 890-980; decode and chat text unchanged. The synthetic tests
+assert the batched path is on for their 30-token prefill and compare the continuation with the CPU engine and with a slot round trip.
+Bug found on the way: the recurrent state buffers (convolution windows, Mamba2 and KDA state) were not zeroed at load (device allocations are not
+zeroed); an engine started clean only by luck. All three engines now start with `dirty: true`, which zeroes the state before the first token.
+
 ## Not done
-Batched prompt paths for `lfm2moe`, `granitehybrid` and `bailingmoe3`. `nemotron_h` (24.6 GB) and `gemma4` (16.9 GB) have no HIP engine: neither file
+`nemotron_h` (24.6 GB) and `gemma4` (16.9 GB) have no HIP engine: neither file
 fits this card (15.5 GB free), a whole-model engine would be refused by its own `plan_fit` here, and nothing could be checked on a real file; a layer
 split engine would be needed first. The Mamba2 device mixer built for `granitehybrid` is what `nemotron_h` would reuse (it also needs a ReLU^2 FFN,
 latent expert projections and the layers that are only an FFN or only a mixer).
