@@ -474,6 +474,56 @@ fn qwen4exp_token_batched_chunks_equal_the_one_token_path() {
     let _ = std::fs::remove_file(&p);
 }
 
+// covers S11-R017
+#[test]
+fn a_fast_mode_qwen4exp_prompt_chunk_runs_the_grouped_experts_within_tolerance_of_the_one_token_path()
+ {
+    // ADR 0034: in fast mode a `qwen4exp` model whose every chunk-path matrix has a row-batched fast kernel takes prompt chunks of up to 256
+    // rows through the grouped expert launch (i-quant and Q2_0 experts here). A 17-token prompt (one chunk over the 16-row limit) and the two
+    // tokens after it stay within tolerance of the one-token path, with PLE, the QSA indexer (whose dense range covers the 19 cells),
+    // hyper-connections, delta-net and gated attention.
+    if hip_or_skip().is_none() {
+        return;
+    }
+    let cfg = Cfg4 {
+        ple_layer: Some(2),
+        ple_type: GgmlType::F32,
+        index_ratio: 4,
+        index_heads: 2,
+        index_dim: 32,
+        index_top_k: 16,
+        index_tensors: true,
+        ..Cfg4::base(81, Kinds4::a(), GgmlType::Bf16)
+    };
+    let p = std::env::temp_dir().join(format!("strata-hip-grp4-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen4::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let mask = plan_layers(&set, 24, u64::MAX / 2).unwrap();
+    let toks: Vec<u32> = (0..19).map(|i| (i * 7 + 3) % 90).collect();
+    let fast = || {
+        let hip = Hip::open().unwrap();
+        hip.set_fast_matvec(true);
+        HipQwen4::load_split(hip, &set, 24, &mask).unwrap()
+    };
+    let mut one = fast();
+    let rows: Vec<Vec<f32>> = toks.iter().map(|&t| one.forward(t).unwrap()).collect();
+    let mut m = fast();
+    assert!(m.chunk_capacity() > 16, "the grouped path is not on");
+    m.prefill(&toks[..17]).unwrap();
+    for i in 17..19 {
+        let got = m.forward(toks[i]).unwrap();
+        let scale = rows[i].iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+        let worst = got
+            .iter()
+            .zip(&rows[i])
+            .map(|(g, w)| (g - w).abs() / scale)
+            .fold(0f32, f32::max);
+        eprintln!("grouped qwen4exp row {i}: worst relative {worst:e}");
+        assert!(worst < 1e-1, "row {i}: worst relative {worst:e}");
+    }
+    let _ = std::fs::remove_file(&p);
+}
+
 // covers S07-R004
 #[test]
 fn the_recurrent_models_at_every_kv_format_match_the_cpu_engine() {

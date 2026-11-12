@@ -841,8 +841,45 @@ impl<'a> HipQwen4<'a> {
         }
         let placed = planned.as_ref().map(expert_place::Account::new);
         let routes = RouteCounts::new(&hip, h.n_layer, h.n_expert)?;
+        // ADR 0034: a model whose every chunk-path matrix has a row-batched fast kernel and whose routed experts qualify for the grouped launch
+        let rows_ok = |m: &Mat| m.fast_rows_ok();
+        let hc_ok =
+            |h: &Hc4| rows_ok(&h.down) && rows_ok(&h.up) && h.inject.as_ref().is_none_or(rows_ok);
+        let grouped = exact
+            && hip.chunk_rows() > CHUNK_ROWS
+            && hip.kv_window().is_none()
+            && hc_ok(&head_hc)
+            && ple
+                .as_ref()
+                .is_none_or(|p| rows_ok(&p.key) && rows_ok(&p.value))
+            && layers.iter().flatten().all(|l| {
+                (match &l.mixer {
+                    Mixer4::Attn(a) => {
+                        [&a.q, &a.k, &a.v, &a.o].into_iter().all(rows_ok)
+                            && a.index
+                                .as_ref()
+                                .is_none_or(|i| rows_ok(&i.q_proj) && rows_ok(&i.k_proj))
+                    }
+                    Mixer4::Linear(x) => [&x.qkv, &x.gate, &x.beta, &x.alpha, &x.out]
+                        .into_iter()
+                        .all(rows_ok),
+                }) && hc_ok(&l.hc_attn)
+                    && hc_ok(&l.hc_ffn)
+                    && [&l.moe.gate, &l.moe.up, &l.moe.down]
+                        .iter()
+                        .all(|m| m.grouped_ok())
+                    && [
+                        &l.moe.router,
+                        &l.moe.sh_gate,
+                        &l.moe.sh_up,
+                        &l.moe.sh_down,
+                        &l.moe.sh_gate_inp,
+                    ]
+                    .into_iter()
+                    .all(rows_ok)
+            });
         let chunk = if exact {
-            Some(Chunk4::new(&hip, &shape)?)
+            Some(Chunk4::new(&hip, &shape, grouped, h.n_ff)?)
         } else {
             None
         };
@@ -883,6 +920,13 @@ impl<'a> HipQwen4<'a> {
         };
         model.reset();
         Ok(model)
+    }
+
+    /// The token rows one batched chunk carries (1 without the token-batched path; above 16 only when the grouped expert launch serves
+    /// prompt chunks, ADR 0034).
+    #[must_use]
+    pub fn chunk_capacity(&self) -> usize {
+        self.chunk.as_ref().map_or(1, |c| c.cap)
     }
 
     /// Whether prompts and tokens take the token-batched device path (every matrix has an exact kernel, and for
@@ -1938,12 +1982,26 @@ struct Chunk4 {
     q8a_s: Buffer,
     q8b_d: Buffer,
     q8b_s: Buffer,
+    /// The grouped expert launch (ADR 0034): the pairs sorted by expert, the tile table and its count, the Q8_1 rows of the token and pair
+    /// activations.
+    perm: Buffer,
+    gtiles: Buffer,
+    n_gtiles: Buffer,
+    q81x: Buffer,
+    q81a: Buffer,
 }
 
 impl Chunk4 {
-    fn new(hip: &Hip, s: &Shape4) -> Result<Self, HipError> {
-        let per_row = (s.context + CHUNK_ROWS) * s.n_head * 4;
-        let cap = ((128usize << 20) / per_row.max(1)).clamp(1, CHUNK_ROWS);
+    fn new(hip: &Hip, s: &Shape4, grouped: bool, n_ff_exp: usize) -> Result<Self, HipError> {
+        // a model whose every matrix has a row-batched fast kernel takes prompt chunks of up to 256 rows through the grouped expert launch
+        // (ADR 0034); otherwise the routed paths stay at 16
+        let rows = if grouped {
+            hip.chunk_rows()
+        } else {
+            CHUNK_ROWS
+        };
+        let per_row = (s.context + rows) * s.n_head * 4;
+        let cap = ((128usize << 20) / per_row.max(1)).clamp(1, rows);
         let f = |n: usize| f32_buffer(hip, n * cap);
         let wide = s.q8_n.max(s.hc * s.e).max(s.qdim).max(s.rank);
         Ok(Self {
@@ -1982,9 +2040,9 @@ impl Chunk4 {
             ids: hip.alloc(s.used * 4 * cap)?,
             wts: hip.alloc(s.used * 4 * cap)?,
             scalar: f(1)?,
-            pgate: f32_buffer(hip, s.ff * s.used)?,
-            pup: f32_buffer(hip, s.ff * s.used)?,
-            pout: f32_buffer(hip, s.e * s.used)?,
+            pgate: f32_buffer(hip, s.ff * s.used * cap)?,
+            pup: f32_buffer(hip, s.ff * s.used * cap)?,
+            pout: f32_buffer(hip, s.e * s.used * cap)?,
             ple_x: f(s.e)?,
             ple_key: f(s.hc * s.e)?,
             ple_query: f(s.hc * s.e)?,
@@ -2000,6 +2058,17 @@ impl Chunk4 {
             q8a_s: hip.alloc(s.e.div_ceil(32) * 32 * cap)?,
             q8b_d: hip.alloc(wide.div_ceil(32) * 2 * cap)?,
             q8b_s: hip.alloc(wide.div_ceil(32) * 32 * cap)?,
+            perm: hip.alloc((s.used * cap).max(1) * 4)?,
+            gtiles: hip.alloc(Hip::group_tile_bytes(Hip::group_max_tiles(
+                (s.used * cap).max(1),
+                s.experts.max(1),
+            )))?,
+            n_gtiles: hip.alloc(4)?,
+            q81x: hip.alloc(Hip::q8_1_rows_bytes(s.e.next_multiple_of(32), cap))?,
+            q81a: hip.alloc(Hip::q8_1_rows_bytes(
+                n_ff_exp.next_multiple_of(32),
+                (s.used * cap).max(1),
+            ))?,
         })
     }
 }
@@ -2347,7 +2416,22 @@ impl HipQwen4<'_> {
             if let Some(r) = &self.routes {
                 r.note(hip, il, &c.ids, n, s.used)?;
             }
-            if n == 1 && s.used <= CHUNK_ROWS {
+            if n > CHUNK_ROWS {
+                // a big prompt chunk (ADR 0034): the pairs sorted by expert and cut into tiles, each weight part decoded once per tile
+                let np = n * s.used;
+                let mt = Hip::group_max_tiles(np, s.experts);
+                let tl = (&c.perm, &c.gtiles, &c.n_gtiles);
+                hip.group_build(&c.ids, np, s.experts, &c.perm, &c.gtiles, &c.n_gtiles)?;
+                hip.quantize_q8_1(&c.hc_cur, &c.q81x, s.e, n)?;
+                moe.gate
+                    .matvec_grouped(hip, &c.q81x, s.used, &c.pgate, tl, mt)?;
+                moe.up
+                    .matvec_grouped(hip, &c.q81x, s.used, &c.pup, tl, mt)?;
+                silu_mul_rows(hip, &c.pgate, &c.pup, hp.n_ff, np)?;
+                hip.quantize_q8_1(&c.pgate, &c.q81a, hp.n_ff, np)?;
+                moe.down.matvec_grouped(hip, &c.q81a, 1, &c.pout, tl, mt)?;
+                hip.combine_pairs(&c.ffn, &c.pout, &c.wts, s.used, s.e, n)?;
+            } else if n == 1 && s.used <= CHUNK_ROWS {
                 // one token: the routed experts as `used` rows of one launch per matrix, instead of one launch per slot and
                 // matrix; `combine_pairs` adds the slots in order from 0.0, as fill-zero and the per-slot axpy do
                 moe.gate

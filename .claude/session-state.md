@@ -54,4 +54,5 @@ Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/R
 - Q8_0 ssm_alpha/ssm_beta on wgpu DONE (`MixerWeights::alpha_beta_q`; real Qwen3.5-9B 32/32 layers on wgpu, 20 tok/s, CPU-identical text). Still open: batched prefill for lfm2/granite/bailing HIP engines, qwen4exp prompt chunks, nemotron_h/gemma4 HIP engines (do not fit the card).
 - Batched prefill for lfm2/granite/bailing HIP engines DONE (`chunk.rs`, ADR 0035; LFM2 ~1000, Granite ~420, Ling ~930 tok/s) plus a real bug fix (recurrent state was not zeroed at load). Still open: qwen4exp prompt chunks (no real file fits), nemotron_h/gemma4 HIP engines (do not fit the card).
 - nemotron_h HIP engine built (ADR 0035, S24-R020; synthetic only, the real file does not fit). Remaining open: gemma4 HIP engine and qwen4exp prompt chunks, both blocked on a bigger card or a layer-split engine (nothing to verify against here).
+- qwen4exp grouped prompt chunks built (synthetic only; ADR 0034). Remaining open: gemma4 HIP engine only.
 
