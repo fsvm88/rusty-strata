@@ -30,3 +30,15 @@ A model with `expert_weights_scale` other than 0 or 1 (falls back to the host pa
 ## Not done
 The device attention (sink softmax, sliding window, YaRN rope, device KV cache with the slot save/restore, S24) which would remove the last
 sync and the context-dependent host cost; the chunked prefill still routes and activates on the host.
+
+## Measurements behind the "next" list (one run each, RX 9070 XT, 12288 MiB cap)
+- Launch overhead is not the limit: a standalone `hipcc` benchmark of 1000 tiny dependent kernels gives 2.86 us per eager launch and 2.39 us
+  per graph node, so HIP graphs would save little. Per-kernel dispatch latency is a GPU-side floor of about 2.5 us; only fewer kernels (fusion)
+  lower it. Qwen3-Coder-30B IQ2_XXS decode is about 1000 launches per token and 7 ms of kernel time against 12.7 ms wall; each candidate
+  fusion (one Q8_1 quantisation shared by q/k/v and by gate/up, norm + quantise) removes 3-4 launches per layer, a few percent each.
+- The host attention is O(context) per layer per token even before the dots: `GptOss::attend` rebuilds a dequantised K buffer and a
+  transposed V buffer from the cache for every position each token. That is the 62 to 38 tok/s fall between 64 and 544 tokens of context.
+  Cure: the device attention (above), or a persistent transposed mirror in the CPU engine (bit-identical, helps the CPU engine too).
+- GLM-4.7-Flash (deepseek2, 47 layers, 15 tok/s) and DeepSeek-Coder-V2-Lite (27 layers, 28 tok/s) cost about 1.3 ms per layer: the same
+  host-core limit (S24), not expert placement.
+

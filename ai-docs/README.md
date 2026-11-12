@@ -91,6 +91,10 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S22) w
 - [0025](decisions/0025-device-paths-for-the-new-architectures.md) Device paths for gpt-oss and the DeepSeek architectures, HIP only (built; spec S24).
 - [0027](decisions/0027-dspark-drafter-for-deepseek4.md) DSpark drafter for `deepseek4` on the CPU engine (accepted and built; measured: works, not a gain here; spec S25).
 - [0026](decisions/0026-shared-host-layer-for-the-device-backends.md) `strata-gpu` and `strata-hip` stay separate crates; fixtures, small types and one `DeviceSeq` trait plus one server device engine are shared above them, in four stages (accepted, **not built**).
+- [0028](decisions/0028-device-quant-coverage-priorities.md) which missing device quantisation kernels to build (HIP Q4_1/Q5_1 yes; IQ1_S and wgpu MXFP4/legacy deferred; accepted).
+- [0029](decisions/0029-fast-hip-matvec-mode.md) HIP fast native matvec mode (vendored llama.cpp-derived kernels, server default, `STRATA_HIP_EXACT=1` for the bit-exact ones; also IQ2/IQ3/IQ1_M/Q2_K/Q4_1/Q5_1/MXFP4 routed experts and Q2_K/MXFP4 matrices, S11-R015).
+- [0030](decisions/0030-prefill-gemm-on-hip.md) prefill GEMM on HIP for dense models (fp16 dequantise + hipBLASLt at 256-row chunks; accepted).
+- [0031](decisions/0031-gptoss-device-routing-fast-mode.md) gpt-oss router and `swiglu_oai` on the device in fast mode (accepted; S24-R012; the device attention is not built).
 
 ## Research (`research/`)
 
