@@ -62,5 +62,17 @@ the same format on the wide synthetic fixture at two splits: 1e-7 of scale for i
 (GLM-4.7-Flash UD-IQ2_M, 12288 MiB cap, 512-token prompt, 1 rep):** decode f16 41.1, int8 42.4, q4_0 44.4 tok/s (f32: 55.8; the layers ran on the host
 core, about 15 tok/s, before), prefill 317 to 369 (f32 362). The legacy `attn_kv_b` layout and the old non-split `k_mla_attention` kernel (bailing) are unchanged.
 
+## Tried and dropped (same day, Qwen3-4B Q4_K_M, 2048-token prompt, 5 reps, 12288 MiB cap; baseline prefill 3313 tok/s)
+- **Value tile staged in LDS** for the WMMA attention (transposed binary16 tile, one 16-byte LDS read per B fragment, two barriers per 16 cells):
+  correct against the reference but prefill 3205 tok/s (-3%): the barriers cost more than the scalar strided loads they replace. Reverted.
+- **Larger prompt chunks** (512 and 1024 rows; the score-scratch cap of `ChunkWork` still limits a chunk to about 400 rows at this context, so
+  per-chunk weight dequantisation drops from 8 to 6 passes): 3345 and 3290 tok/s, within noise. Reverted. The 116 ms of fp16 weight dequantisation per
+  prefill is already near the bandwidth bound per matrix (one pass over each quantised weight and one fp16 write); removing it needs a cache of
+  dequantised weights (about 8 GB for this model) or a fused dequantising GEMM, neither worth the memory or the work here.
+- **Sharing the Q8_1 activation quantisation** between the q/k/v (and gate/up) matvecs of a decode step: estimated from the launch counts
+  (about 100 of 900 launches per token, about 2.5% of a Qwen3-Coder-30B token), not built.
+- **The V3.2 indexer on the device** was not built: the only real V3.2 files are the 161 GB `UD-TQ1_0` and a 16 GB 4-layer Q8_0 file, neither of
+  which a layer-split run on this card makes faster than the CPU engine's disk-bound path, and a synthetic-only device path would add risk with no measurable gain.
+
 ## Not done
 The MLA split kernels (`k_mla_attn_part`) already have their own split; the MLA prompt attention is not matrix-core.
