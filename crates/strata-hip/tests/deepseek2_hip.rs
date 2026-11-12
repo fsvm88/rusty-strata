@@ -131,6 +131,14 @@ fn the_fast_mode_routes_and_runs_the_experts_on_the_device_within_tolerance_of_t
             },
         ),
         (
+            "legacy wide",
+            Deepseek2Opts {
+                wide_mla: true,
+                legacy_kv_b: true,
+                ..d()
+            },
+        ),
+        (
             "wide lite",
             Deepseek2Opts {
                 wide_mla: true,

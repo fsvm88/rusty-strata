@@ -1241,8 +1241,8 @@ pub struct Deepseek2Opts {
     /// `value_length`) and one `attn_kv_b.weight` per layer holding the same values the split `attn_k_b` / `attn_v_b` would.
     pub legacy_kv_b: bool,
     /// A wider MLA: the key nope part and the latent 32 wide (instead of 16 and 24) and the per-head `attn_k_b` / `attn_v_b` and the routed
-    /// expert stacks stored as Q8_0, so a device engine can run them through its quantised and grouped kernels (ADR 0033, 0034). Not
-    /// combinable with `legacy_kv_b`.
+    /// expert stacks stored as Q8_0, so a device engine can run them through its quantised and grouped kernels (ADR 0033, 0034). With
+    /// `legacy_kv_b` the unsplit `attn_kv_b.weight` is Q8_0 random blocks (not derived from the split values).
     pub wide_mla: bool,
 }
 
@@ -1325,7 +1325,10 @@ pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
     meta.retain(|(k, _)| !o.drop_meta.contains(k));
     if o.legacy_kv_b {
         meta.retain(|(k, _)| !k.ends_with("_mla"));
-        for (k, w) in [("attention.key_length", 24), ("attention.value_length", 16)] {
+        for (k, w) in [
+            ("attention.key_length", nope + 8),
+            ("attention.value_length", 16),
+        ] {
             meta.retain(|(have, _)| have != &p(k));
             meta.push((p(k), Value::U32(w)));
         }
@@ -1435,7 +1438,10 @@ pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
         });
     }
     if o.legacy_kv_b {
-        // per head: 16 key rows then 16 value rows of 24 latent columns, from the split tensors' values
+        // per head: `nope` key rows then 16 value rows of `kl` latent columns, from the split tensors' values (random Q8_0 blocks with
+        // `wide_mla`)
+        let (nope, kl) = (nope as usize, kl as usize);
+        let per = nope + 16;
         let f = |b: &[u8]| -> Vec<f32> {
             b.as_chunks::<4>()
                 .0
@@ -1446,27 +1452,51 @@ pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
         for il in 0..n_layer {
             let kn = format!("blk.{il}.attn_k_b.weight");
             let vn = format!("blk.{il}.attn_v_b.weight");
-            let kb = f(&ts.iter().find(|t| t.name == kn).unwrap().data);
-            let vb = f(&ts.iter().find(|t| t.name == vn).unwrap().data);
-            let mut kvb = vec![0f32; 4 * 32 * 24];
-            for h in 0..4 {
-                for c in 0..16 {
-                    for rr in 0..24 {
-                        kvb[(h * 32 + c) * 24 + rr] = kb[h * 24 * 16 + rr * 16 + c];
+            let (ty, data) = if o.wide_mla {
+                // the key rows share one scale and the first row of each head holds the extreme quant (127), so a device engine's
+                // transposed Q8_0 requantisation of them is lossless and the comparison checks the plumbing, not the rounding
+                let mut d = q8_signed_bytes(&mut r, 4 * per * kl);
+                let row = (kl / 32) * 34;
+                let d0 = strata_gguf::f32_to_f16(0.005).to_le_bytes();
+                for h in 0..4 {
+                    for c in 0..nope {
+                        for b in 0..kl / 32 {
+                            let at = (h * per + c) * row + b * 34;
+                            d[at..at + 2].copy_from_slice(&d0);
+                            if c == 0 {
+                                d[at + 2..at + 34].fill(127);
+                            }
+                        }
                     }
                 }
-                for rr in 0..16 {
-                    for c in 0..24 {
-                        kvb[(h * 32 + 16 + rr) * 24 + c] = vb[h * 16 * 24 + rr * 24 + c];
+                (GgmlType::Q8_0, d)
+            } else {
+                let kb = f(&ts.iter().find(|t| t.name == kn).unwrap().data);
+                let vb = f(&ts.iter().find(|t| t.name == vn).unwrap().data);
+                let mut kvb = vec![0f32; 4 * per * kl];
+                for h in 0..4 {
+                    for c in 0..nope {
+                        for rr in 0..kl {
+                            kvb[(h * per + c) * kl + rr] = kb[h * kl * nope + rr * nope + c];
+                        }
+                    }
+                    for rr in 0..16 {
+                        for c in 0..kl {
+                            kvb[(h * per + nope + rr) * kl + c] = vb[h * 16 * kl + rr * kl + c];
+                        }
                     }
                 }
-            }
+                (
+                    GgmlType::F32,
+                    kvb.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                )
+            };
             ts.retain(|t| t.name != kn && t.name != vn);
             ts.push(TensorSpec {
                 name: format!("blk.{il}.attn_kv_b.weight"),
-                dims: vec![24, 128],
-                ty: GgmlType::F32,
-                data: kvb.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                dims: vec![kl as u64, (4 * per) as u64],
+                ty,
+                data,
             });
         }
     }

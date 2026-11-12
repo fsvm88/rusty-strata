@@ -435,11 +435,19 @@ impl<'a> HipDeepseek2<'a> {
                 Hip::mmvq_ids_supported(i.ty) && cols.is_multiple_of(i.ty.block_elems().max(32))
             })
         };
+        // the legacy unsplit `attn_kv_b` is split at load (the value half as stored, the key half requantised to Q8_0)
+        let legacy_kv = !split_kv
+            && set.tensor_info("blk.0.attn_kv_b.weight").is_some_and(|i| {
+                Hip::mmvq_ids_supported(i.ty)
+                    && kl.is_multiple_of(i.ty.block_elems().max(32))
+                    && nope.is_multiple_of(32)
+            });
         let device_attn = hip.fast_matvec()
             && hp.indexer.is_none()
-            && split_kv
-            && kind_ok("blk.0.attn_k_b.weight", nope)
-            && kind_ok("blk.0.attn_v_b.weight", kl)
+            && (legacy_kv
+                || (split_kv
+                    && kind_ok("blk.0.attn_k_b.weight", nope)
+                    && kind_ok("blk.0.attn_v_b.weight", kl)))
             && hip.kv_window().is_none()
             && hip.kv_format_codes() == (0, 0)
             && Hip::mla_part_floats(context, CHUNK, nh, kl) * 4 <= 256 << 20
@@ -513,13 +521,21 @@ impl<'a> HipDeepseek2<'a> {
                 ffn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("ffn_norm.weight"), e)?)?,
                 ffn,
                 mla: if device_attn {
+                    let (wk_b, wv_b) = if legacy_kv {
+                        Mat::legacy_kv_b(&hip, set, &t("attn_kv_b.weight"), (nope, vd, kl, nh))?
+                    } else {
+                        (
+                            Mat::load_expert(&hip, set, &t("attn_k_b.weight"), nope, kl, nh)?,
+                            Mat::load_expert(&hip, set, &t("attn_v_b.weight"), kl, vd, nh)?,
+                        )
+                    };
                     Some(DMla {
                         kv_a_norm: f32_buffer_of(
                             &hip,
                             &f32_vec(set, &t("attn_kv_a_norm.weight"), kl)?,
                         )?,
-                        wk_b: Mat::load_expert(&hip, set, &t("attn_k_b.weight"), nope, kl, nh)?,
-                        wv_b: Mat::load_expert(&hip, set, &t("attn_v_b.weight"), kl, vd, nh)?,
+                        wk_b,
+                        wv_b,
                     })
                 } else {
                     None

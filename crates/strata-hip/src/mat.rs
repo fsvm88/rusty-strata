@@ -450,6 +450,102 @@ impl Mat {
                 (buf, Some(table))
             }
         };
+        Self::assemble(
+            hip,
+            kind,
+            (cols, rows, experts),
+            (buf, table),
+            per_expert,
+            host,
+        )
+    }
+
+    /// The per-head value and key expansions of a legacy unsplit `attn_kv_b.weight` (`[kv_lora -> n_head * (nope + v_dim)]`, per head `nope`
+    /// key rows then `v_dim` value rows), as the split `attn_v_b` / `attn_k_b` matrices (`wk_b`, `wv_b`) the device MLA attention takes.
+    ///
+    /// The value rows are the file's own blocks (byte-copied per head). The key half is stored transposed in the legacy layout, so it is
+    /// dequantised, transposed and **requantised to Q8_0** (`nope` must be a multiple of 32): the key expansion is not bit-identical to the
+    /// CPU engine's f32 one.
+    pub(crate) fn legacy_kv_b(
+        hip: &Hip,
+        set: &GgufSet,
+        name: &str,
+        (nope, vd, kl, nh): (usize, usize, usize, usize),
+    ) -> Result<(Self, Self), HipError> {
+        let per = nope + vd;
+        let info = set
+            .tensor_info(name)
+            .ok_or_else(|| HipError::Invalid(format!("missing tensor {name}")))?;
+        if info.dims != [kl as u64, (nh * per) as u64] {
+            return Err(HipError::Invalid(format!(
+                "{name}: dims {:?}, expected [{kl}, {}]",
+                info.dims,
+                nh * per
+            )));
+        }
+        let kind = info.ty;
+        if !exact_kind(kind) || !kl.is_multiple_of(kind.block_elems()) || !nope.is_multiple_of(32) {
+            return Err(HipError::Unsupported(format!(
+                "{name}: weight kind {} with {kl} columns and {nope} key rows has no device split",
+                kind.name()
+            )));
+        }
+        let data = set
+            .tensor_data(name)
+            .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
+        let rb = Self::row_bytes(kind, kl);
+        if data.len() != nh * per * rb {
+            return Err(HipError::Invalid(format!("{name}: {} bytes", data.len())));
+        }
+        let mut vbytes = Vec::with_capacity(nh * vd * rb);
+        let mut kbytes = Vec::with_capacity(nh * kl * (nope / 32) * 34);
+        let mut w = vec![0f32; nope * kl];
+        for h in 0..nh {
+            vbytes.extend_from_slice(&data[(h * per + nope) * rb..(h + 1) * per * rb]);
+            for c in 0..nope {
+                let src = &data[(h * per + c) * rb..][..rb];
+                dequantize_row(kind, src, &mut w[c * kl..][..kl])
+                    .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
+            }
+            let mut col = vec![0f32; nope];
+            for j in 0..kl {
+                for (c, v) in col.iter_mut().enumerate() {
+                    *v = w[c * kl + j];
+                }
+                for b in strata_engine::quant::quantize_q8_0(&col) {
+                    kbytes.extend_from_slice(&b.d.to_le_bytes());
+                    kbytes.extend(b.qs.iter().map(|&q| q as u8));
+                }
+            }
+        }
+        let wk_b = Self::assemble(
+            hip,
+            GgmlType::Q8_0,
+            (nope, kl, nh),
+            (hip.buffer(&kbytes)?, None),
+            kl * Self::row_bytes(GgmlType::Q8_0, nope),
+            false,
+        )?;
+        let wv_b = Self::assemble(
+            hip,
+            kind,
+            (kl, vd, nh),
+            (hip.buffer(&vbytes)?, None),
+            vd * rb,
+            false,
+        )?;
+        Ok((wk_b, wv_b))
+    }
+
+    /// The matrix around an uploaded buffer: the scratch of the kinds' fast paths.
+    fn assemble(
+        hip: &Hip,
+        kind: GgmlType,
+        (cols, rows, experts): (usize, usize, usize),
+        (buf, table): (Buffer, Option<Box<ExpertTable>>),
+        per_expert: usize,
+        host: bool,
+    ) -> Result<Self, HipError> {
         let q8k = q8k_scratch(hip, kind, cols)?;
         // the fast matvec (ADR 0029): a device matrix (plain, or the experts of a routed tensor without a pointer table)
         // of a kind the native kernels run, with whole blocks per row

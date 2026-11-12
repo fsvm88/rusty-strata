@@ -28,7 +28,7 @@ Not bit-identical to the CPU engine: wide synthetic variants (Q8_0 per-head matr
 the others 1e-6; prefill, slot round trip and rollback checked by `the_device_mla_attention_prefills_saves_restores_and_rolls_back_like_the_cpu_engine`.
 GLM-4.7-Flash UD-IQ2_M, 47 of 47 layers, 12288 MiB cap, one run each: decode 62 / 60 / 50 tok/s at 64 / 512 / 2048 prompt tokens (was 15 /
 16 / not measured), prefill 133 / 122 / 112 (was 32). The greedy text of the chat prompt equals exact mode's.
-DeepSeek-Coder-V2-Lite (legacy `attn_kv_b`) gets step 1 only. The device latent cache is not counted by the VRAM planner.
+DeepSeek-Coder-V2-Lite (legacy `attn_kv_b`) got step 1 only until the addendum below. The device latent cache is not counted by the VRAM planner.
 An early version of the attention kernel (one block per head, a serial loop over cells) was latency-bound: 62 tok/s at 64 context fell to
 18 at 2048; the split-cells version removed that.
 
@@ -38,3 +38,6 @@ native indexed launch lacks (falls back to the host core).
 
 ## Not done
 The legacy `attn_kv_b` layout, the V3.2 indexer, packed KV formats and the KV window on this path; prefill attention is per token.
+
+## Addendum: the legacy unsplit `attn_kv_b` (S24-R022)
+The device MLA attention now also runs files with the legacy `attn_kv_b.weight`: at load the tensor is split once (`Mat::legacy_kv_b`). The value half (`wv_b`) is the file's own blocks byte-copied per head (bit-identical to the CPU engine's view). The key half is stored transposed in that layout, so it is dequantised, transposed and **requantised to Q8_0** (needs `nope % 32 == 0` and a kind with an expert-indexed kernel for the value half); the CPU engine keeps that half in f32, so this half is not bit-identical (Q8_0 weight rounding, plus the device's quantised activation where the CPU engine's legacy path uses f32). Everything else is the existing device path (batched chunks included). Synthetic `legacy wide` fixture: 1.8e-2 of scale in fast mode (the fixture's random weights amplify; the `wide` split fixture is 2e-7), threshold 5e-2. **Real file (DeepSeek-Coder-V2-Lite Q4_K_M, 12288 MiB cap, 2 reps):** decode 32 to 127 / 118 tok/s at 64 / 512 prompt tokens, prefill 63 to 477 (64) and 707 (512) tok/s. Greedy 400-token chat: same text as the CPU engine for the first 681 characters, then one near-tie word differs and both continue coherently (not a longer identity check). `STRATA_HIP_EXACT=1` keeps the host core, bit-identical.
