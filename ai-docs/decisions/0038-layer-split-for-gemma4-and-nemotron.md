@@ -32,12 +32,19 @@ host runs meet; `load_split` is the prefix mask). Test `an_arbitrary_set_of_devi
 round trip, `plan_layers`). **Real files, same setup as above:** Nemotron-3-Nano 29 to 42 of 52 layers on the device (all Mamba and attention
 blocks plus the routed-expert layers that fit, so only expert-heavy layers stay on the CPU): decode 11.5 to 17.5 tok/s (CPU 6.2), prefill 9.0 to 21.4;
 64-token chat identical to the CPU engine. Gemma 4: unchanged at 23 of 30 layers, 17.8 tok/s (its layers are uniform, so there is nothing to gain).
-**Batched prompt chunks** for the split engines were looked at and not built: the CPU tail runs a prompt token by token (`forward_layers`), so it
-bounds prefill (21 tok/s against 17.5 for decode on Nemotron); batching only the device layers would move that by well under the run-to-run noise.
+**Batched prompt chunks** for the split engines, measured before deciding (Nemotron-3, 42 of 52 layers on the device, wall time per run of
+layers over a 128-token prompt plus 8 generated tokens, device runs synchronised by a readback; temporary instrumentation, not committed): the
+device runs took 1.05 s in total and the CPU tail 5.97 s, so **85% of the time is the host tail**. A batched prompt path for the *device* layers
+could therefore save at most 15% of prefill, and only after a batched Mamba2 / attention / grouped-expert chunk path for Nemotron (granite and
+lfm2 have one; gemma4 and nemotron do not) plus one for gemma4's two-branch MoE, for a gain inside the run-to-run spread (21 vs 17.5 tok/s
+prefill vs decode). The lever is the other side: a batched CPU forward for these two architectures (the matrices of a chunk as `matmul`, the
+routed experts grouped as `moe.rs` does for qwen3moe; the CPU engines for them feed prompts token by token today, so CPU prefill is no faster than
+decode, 6.5 vs 6.2 tok/s on Nemotron). That is a CPU-engine feature with its own bit-identity obligations (batch equals token by token), larger
+than this ADR, and would speed the CPU-only and the hybrid runs alike; recorded as the next candidate, not built.
 
 ## What would invalidate this
 A model whose first layers are the slow ones (the prefix is by position, not by cost); the per-token hidden-vector transfer dominating for very small
 tails; per-layer embeddings or shared-KV Gemma variants (still refused by the CPU loader).
 
 ## Not done
-A batched prompt path for either engine (the host tail is token by token; see the addendum).
+A batched prompt path for either engine (85% of hybrid time is the token-by-token CPU tail; see the addendum: the candidate is a batched CPU forward for both architectures).
