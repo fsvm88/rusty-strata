@@ -33,5 +33,13 @@ The measurement that ADR 0038 called "batching the device layers would gain at m
 A CPU without AVX2 (the scalar kernels remain, `STRATA_NO_SIMD` turns the new ones off); a chunk size where the grouped-expert gather costs more than
 the weight reads it saves (64 was not tuned).
 
+## Addendum: granitehybrid and lfm2moe (same day)
+The same batched forward for the other two hybrid CPU engines: `GraniteHybrid::forward_layers_batch` (batched Mamba2 projections, the routed experts through
+`moe.rs`'s grouped `moe_forward_batch_routed_probed_with`, shared and dense blocks per token) and `Lfm2Moe::forward_layers_batch` (`conv_tokens`: the in and out
+projections of the short convolution as `matmul`s; a grouped sigmoid/softmax-routed SwiGLU MoE), used by `forward_batch` in chunks of 64. Bit-identical to
+the one-token path on 150-token prompts (`granitehybrid_and_lfm2moe_chunked_batches_equal_one_token_at_a_time_bit_for_bit`). **Real files, CPU engine,
+128-token prompt:** LFM2.5-8B-A1B Q4_K_M prefill 23.4 to 44.7 tok/s (decode 26.1 unchanged), Granite-4.0-H-Tiny Q4_K_M prefill 24.4 to 29.3 (decode 26.9): Granite's
+experts are small and its Mamba layers dominate, so the batching saves less there.
+
 ## Not done
-Batched Mamba2 / expert paths for `granitehybrid` and `lfm2moe` on the CPU (they feed prompts token by token as well); NEON kernels.
+NEON kernels.

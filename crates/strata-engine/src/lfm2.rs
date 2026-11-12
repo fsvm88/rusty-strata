@@ -137,6 +137,9 @@ fn swiglu_seq(gate: &Matrix<'_>, up: &Matrix<'_>, down: &Matrix<'_>, x: &[f32]) 
     out
 }
 
+/// Prompt tokens per chunk of the batched forward.
+const BATCH_CHUNK: usize = 64;
+
 impl<'a> Lfm2Moe<'a> {
     /// Binds the model's hyperparameters and tensors from `set`.
     ///
@@ -490,6 +493,176 @@ impl<'a> Lfm2Moe<'a> {
         }
     }
 
+    /// The short convolution of `t` normed tokens (the rows of `xs`, in order): the in and out projections as `matmul`s over all the tokens, the
+    /// window update token by token; each row is bit-identical to [`Self::conv_token`] on it.
+    fn conv_tokens(&self, il: usize, st: &mut LinearState, xs: &[f32], t: usize) -> Vec<f32> {
+        let hp = &self.hp;
+        let Mixer::Conv {
+            in_proj,
+            conv_w,
+            out_proj,
+        } = &self.layers[il].mixer
+        else {
+            unreachable!("conv_tokens on an attention layer")
+        };
+        let (e, l) = (hp.n_embd, hp.l_cache);
+        let mut bcx_all = vec![0f32; t * 3 * e];
+        in_proj.matmul(xs, t, &mut bcx_all);
+        let mut ys = vec![0f32; t * e];
+        for (bcx, y) in bcx_all.chunks(3 * e).zip(ys.chunks_mut(e)) {
+            let (b, rest) = bcx.split_at(e);
+            let (c, x) = rest.split_at(e);
+            for ch in 0..e {
+                let bx = b[ch] * x[ch];
+                let mut acc = 0f32;
+                for k in 0..l - 1 {
+                    acc += st.conv[k * e + ch] * conv_w[ch * l + k];
+                }
+                acc += bx * conv_w[ch * l + l - 1];
+                y[ch] = c[ch] * acc;
+            }
+            st.conv.copy_within(e.., 0);
+            let tail = (l - 2) * e;
+            for ch in 0..e {
+                st.conv[tail + ch] = b[ch] * x[ch];
+            }
+        }
+        let mut out = vec![0f32; t * e];
+        out_proj.matmul(&ys, t, &mut out);
+        out
+    }
+
+    /// The feed-forward of layer `il` for the `t` normed token rows of `xs`: the routed experts grouped by expert and run through `matmul` (each weight
+    /// row read once per chunk), the dense blocks per token; each row is bit-identical to [`Self::ffn`] on it.
+    fn ffn_batch(&self, il: usize, xs: &[f32], t: usize) -> Vec<f32> {
+        let hp = &self.hp;
+        let e = hp.n_embd;
+        match &self.layers[il].ffn {
+            Ffn::Dense(d) => xs.chunks(e).flat_map(|x| swiglu(d, x)).collect(),
+            Ffn::Moe {
+                router,
+                select_bias,
+                gate,
+                up,
+                down,
+            } => {
+                let mut logits = vec![0f32; t * hp.n_expert];
+                router.matmul(xs, t, &mut logits);
+                let mut sel_all: Vec<Vec<usize>> = Vec::with_capacity(t);
+                let mut wts_all: Vec<Vec<f32>> = Vec::with_capacity(t);
+                for lg in logits.chunks(hp.n_expert) {
+                    let probs: Vec<f32> = if hp.sigmoid_gating {
+                        lg.iter().map(|&v| sigmoid(v)).collect()
+                    } else {
+                        let mut p = lg.to_vec();
+                        softmax(&mut p);
+                        p
+                    };
+                    let sel_scores: Vec<f32> =
+                        probs.iter().zip(select_bias).map(|(p, b)| p + b).collect();
+                    let sel = top_k(&sel_scores, hp.n_expert_used);
+                    let mut weights: Vec<f32> = sel.iter().map(|&x| probs[x]).collect();
+                    let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
+                    weights.iter_mut().for_each(|w| *w /= sum);
+                    if hp.weights_scale != 0.0 && hp.weights_scale != 1.0 {
+                        weights.iter_mut().for_each(|w| *w *= hp.weights_scale);
+                    }
+                    sel_all.push(sel);
+                    wts_all.push(weights);
+                }
+                let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); hp.n_expert];
+                for (ti, s) in sel_all.iter().enumerate() {
+                    for (slot, &ex) in s.iter().enumerate() {
+                        by_expert[ex].push((ti, slot));
+                    }
+                }
+                let mut results: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); hp.n_expert_used]; t];
+                for (ex, items) in by_expert.iter().enumerate() {
+                    if items.is_empty() {
+                        continue;
+                    }
+                    let n = items.len();
+                    let gather: Vec<f32> = items
+                        .iter()
+                        .flat_map(|&(ti, _)| xs[ti * e..(ti + 1) * e].iter().copied())
+                        .collect();
+                    let (g_m, u_m, d_m) = (gate.get(ex), up.get(ex), down.get(ex));
+                    let mut g = vec![0f32; n * g_m.rows];
+                    let mut u = vec![0f32; n * u_m.rows];
+                    g_m.matmul(&gather, n, &mut g);
+                    u_m.matmul(&gather, n, &mut u);
+                    silu_mul(&mut g, &u);
+                    let mut o = vec![0f32; n * d_m.rows];
+                    d_m.matmul(&g, n, &mut o);
+                    for (k, &(ti, slot)) in items.iter().enumerate() {
+                        results[ti][slot] = o[k * e..(k + 1) * e].to_vec();
+                    }
+                }
+                let mut out = vec![0f32; t * e];
+                for ti in 0..t {
+                    let o = &mut out[ti * e..(ti + 1) * e];
+                    for (slot, run) in results[ti].iter().enumerate() {
+                        for (ov, &v) in o.iter_mut().zip(run) {
+                            if slot == 0 {
+                                *ov = v * wts_all[ti][slot];
+                            } else {
+                                *ov += v * wts_all[ti][slot];
+                            }
+                        }
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// Runs the layers in `range` on the `t` hidden vectors of `xs` (the tokens at positions `pos0 .. pos0 + t`): layer by layer, which gives the
+    /// one-token path's result bit for bit because a layer's state only depends on earlier tokens at that layer. The short-convolution projections and
+    /// the routed experts run batched, attention in token order.
+    ///
+    /// # Errors
+    /// [`ModelError::NonFinite`].
+    pub fn forward_layers_batch(
+        &self,
+        st: &mut SeqState,
+        mut xs: Vec<f32>,
+        range: std::ops::Range<usize>,
+        pos0: u32,
+    ) -> Result<Vec<f32>, ModelError> {
+        let hp = &self.hp;
+        let e = hp.n_embd;
+        assert!(!xs.is_empty() && xs.len().is_multiple_of(e), "hidden rows");
+        let t = xs.len() / e;
+        for il in range {
+            let layer = &self.layers[il];
+            let mut cur = vec![0f32; t * e];
+            for (x, c) in xs.chunks(e).zip(cur.chunks_mut(e)) {
+                rms_norm_weighted(x, &layer.attn_norm, hp.eps, c);
+            }
+            let mixed = match (&layer.mixer, &mut st.layers[il]) {
+                (Mixer::Conv { .. }, LayerState::Linear(s)) => self.conv_tokens(il, s, &cur, t),
+                (Mixer::Attn { .. }, LayerState::Attn(c)) => {
+                    let mut o = Vec::with_capacity(t * e);
+                    for (i, cr) in cur.chunks(e).enumerate() {
+                        o.extend(self.attn_token(il, c, cr, pos0 + i as u32));
+                    }
+                    o
+                }
+                _ => unreachable!("the state kind always matches the layer kind"),
+            };
+            let ffn_inp: Vec<f32> = mixed.iter().zip(&xs).map(|(a, r)| a + r).collect();
+            ensure_finite(&ffn_inp, il, "mixer output")?;
+            let mut normed = vec![0f32; t * e];
+            for (x, c) in ffn_inp.chunks(e).zip(normed.chunks_mut(e)) {
+                rms_norm_weighted(x, &layer.ffn_norm, hp.eps, c);
+            }
+            let f = self.ffn_batch(il, &normed, t);
+            xs = f.iter().zip(&ffn_inp).map(|(a, r)| a + r).collect();
+            ensure_finite(&xs, il, "layer output")?;
+        }
+        Ok(xs)
+    }
+
     /// Runs the layers in `range` on the hidden vector of the token at position `pos`.
     ///
     /// # Errors
@@ -556,18 +729,18 @@ impl<'a> Lfm2Moe<'a> {
     /// [`ModelError::BadToken`] or [`ModelError::EmptyBatch`] (nothing is consumed); [`ModelError::NonFinite`].
     pub fn forward_batch(&self, st: &mut SeqState, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         self.check_tokens(tokens)?;
-        let mut last = Vec::new();
-        for (i, &t) in tokens.iter().enumerate() {
-            if i + 1 == tokens.len() {
-                last = self.forward(st, t)?;
-            } else {
-                let x = self.embed(t)?;
-                let pos = st.pos;
-                self.forward_layers(st, x, 0..self.hp.n_layer, pos)?;
-                st.pos += 1;
+        // all but the last token in chunks (layer by layer, the routed experts batched), the last one for its logits
+        let (body, last) = tokens.split_at(tokens.len() - 1);
+        for chunk in body.chunks(BATCH_CHUNK) {
+            let mut xs = Vec::with_capacity(chunk.len() * self.hp.n_embd);
+            for &t in chunk {
+                xs.extend(self.embed(t)?);
             }
+            let pos = st.pos;
+            self.forward_layers_batch(st, xs, 0..self.hp.n_layer, pos)?;
+            st.pos += chunk.len() as u32;
         }
-        Ok(last)
+        self.forward(st, last[0])
     }
 
     /// As [`Self::forward_batch`], returning the logits after every token, row after row.

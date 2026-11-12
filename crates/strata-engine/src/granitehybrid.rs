@@ -18,11 +18,16 @@ use crate::mamba2::{Mamba2Shape, Mamba2Weights};
 use crate::model::{
     LayerState, ModelError, SeqState, ensure_finite, f32_tensor, key_f, key_u, matrix,
 };
-use crate::moe::{DenseFfn, RoutedMoe, moe_forward_routed_with};
+use crate::moe::{
+    DenseFfn, RoutedMoe, moe_forward_batch_routed_probed_with, moe_forward_routed_with,
+};
 use crate::moe_lm::{load_routed, tied_output};
 use crate::ops::{dot, rms_norm_weighted, silu_mul, softmax};
 use crate::qwen3moe::opt_u;
 use crate::rope::{RopeScaling, read_rope_scaling, rope_text_interleaved_scaling};
+
+/// Prompt tokens per chunk of the batched forward.
+const BATCH_CHUNK: usize = 64;
 
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "granitehybrid";
@@ -487,6 +492,93 @@ impl<'a> GraniteHybrid<'a> {
         }
     }
 
+    /// The feed-forward of layer `il` for the `t` normed token rows of `xs`: the routed experts batched (grouped by expert, `matmul`), the dense and
+    /// shared parts per token; each row is bit-identical to [`Self::ffn`] on it.
+    fn ffn_batch(&self, il: usize, xs: &[f32], t: usize) -> Vec<f32> {
+        let hp = &self.hp;
+        let e = hp.n_embd;
+        match &self.layers[il].ffn {
+            Ffn::Dense(d) => xs.chunks(e).flat_map(|x| swiglu(d, x)).collect(),
+            Ffn::Moe { routed, shared } => {
+                let mut out = vec![0f32; t * e];
+                moe_forward_batch_routed_probed_with(
+                    routed,
+                    xs,
+                    t,
+                    hp.n_expert_used,
+                    true,
+                    &mut out,
+                    &mut |_, _| {},
+                );
+                if hp.expert_weights_scale != 0.0 && hp.expert_weights_scale != 1.0 {
+                    out.iter_mut().for_each(|v| *v *= hp.expert_weights_scale);
+                }
+                if let Some(s) = shared {
+                    for (o, x) in out.chunks_mut(e).zip(xs.chunks(e)) {
+                        let sh = swiglu(s, x);
+                        o.iter_mut().zip(&sh).for_each(|(o, v)| *o += v);
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// Runs the layers in `range` on the `t` hidden vectors of `xs` (the tokens at positions `pos0 .. pos0 + t`): layer by layer, which gives the
+    /// one-token path's result bit for bit because a layer's state only depends on earlier tokens at that layer. The Mamba projections and the routed
+    /// experts run batched, attention and the rest in token order.
+    ///
+    /// # Errors
+    /// [`ModelError::NonFinite`].
+    pub fn forward_layers_batch(
+        &self,
+        st: &mut SeqState,
+        mut xs: Vec<f32>,
+        range: std::ops::Range<usize>,
+        pos0: u32,
+    ) -> Result<Vec<f32>, ModelError> {
+        let hp = &self.hp;
+        let e = hp.n_embd;
+        assert!(!xs.is_empty() && xs.len().is_multiple_of(e), "hidden rows");
+        let t = xs.len() / e;
+        for il in range {
+            let layer = &self.layers[il];
+            let mut cur = vec![0f32; t * e];
+            for (x, c) in xs.chunks(e).zip(cur.chunks_mut(e)) {
+                rms_norm_weighted(x, &layer.attn_norm, hp.eps, c);
+            }
+            let mut mixed = match (&layer.mixer, &mut st.layers[il]) {
+                (Mixer::Mamba(w), LayerState::Linear(s)) => {
+                    w.tokens(&self.shape, s, &cur, t, hp.eps)
+                }
+                (Mixer::Attn { .. }, LayerState::Attn(c)) => {
+                    let mut o = Vec::with_capacity(t * e);
+                    for (i, cr) in cur.chunks(e).enumerate() {
+                        o.extend(self.attend(il, c, cr, pos0 + i as u32));
+                    }
+                    o
+                }
+                _ => unreachable!("the state kind always matches the layer kind"),
+            };
+            if hp.residual_scale != 0.0 {
+                mixed.iter_mut().for_each(|v| *v *= hp.residual_scale);
+            }
+            let ffn_inp: Vec<f32> = mixed.iter().zip(&xs).map(|(a, r)| a + r).collect();
+            ensure_finite(&ffn_inp, il, "mixer output")?;
+            let mut normed = vec![0f32; t * e];
+            for (x, c) in ffn_inp.chunks(e).zip(normed.chunks_mut(e)) {
+                rms_norm_weighted(x, &layer.ffn_norm, hp.eps, c);
+            }
+            let mut f = self.ffn_batch(il, &normed, t);
+            if hp.residual_scale != 0.0 {
+                f.iter_mut().for_each(|v| *v *= hp.residual_scale);
+            }
+            xs = f.iter().zip(&ffn_inp).map(|(a, r)| a + r).collect();
+            ensure_finite(&xs, il, "layer output")?;
+        }
+        Ok(xs)
+    }
+
     /// Runs the layers in `range` on the hidden vector of the token at position `pos`.
     ///
     /// # Errors
@@ -563,18 +655,18 @@ impl<'a> GraniteHybrid<'a> {
     /// [`ModelError::BadToken`] or [`ModelError::EmptyBatch`] (nothing is consumed); [`ModelError::NonFinite`].
     pub fn forward_batch(&self, st: &mut SeqState, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         self.check_tokens(tokens)?;
-        let mut last = Vec::new();
-        for (i, &t) in tokens.iter().enumerate() {
-            if i + 1 == tokens.len() {
-                last = self.forward(st, t)?;
-            } else {
-                let x = self.embed(t)?;
-                let pos = st.pos;
-                self.forward_layers(st, x, 0..self.hp.n_layer, pos)?;
-                st.pos += 1;
+        // all but the last token in chunks (layer by layer, the routed experts batched), the last one for its logits
+        let (body, last) = tokens.split_at(tokens.len() - 1);
+        for chunk in body.chunks(BATCH_CHUNK) {
+            let mut xs = Vec::with_capacity(chunk.len() * self.hp.n_embd);
+            for &t in chunk {
+                xs.extend(self.embed(t)?);
             }
+            let pos = st.pos;
+            self.forward_layers_batch(st, xs, 0..self.hp.n_layer, pos)?;
+            st.pos += chunk.len() as u32;
         }
-        Ok(last)
+        self.forward(st, last[0])
     }
 
     /// As [`Self::forward_batch`], returning the logits after every token, row after row.

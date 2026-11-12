@@ -319,3 +319,45 @@ fn gemma4_chunked_batches_equal_one_token_at_a_time_bit_for_bit() {
         }
     });
 }
+
+// covers S17-R011
+#[test]
+fn granitehybrid_and_lfm2moe_chunked_batches_equal_one_token_at_a_time_bit_for_bit() {
+    // the batched forward (grouped routed experts and batched Mamba / short-convolution projections, chunks of 64 prompt tokens) must give the
+    // one-token path's logits and state
+    use common::tiny_lfm2moe_with;
+    use strata_engine::lfm2::Lfm2Moe;
+    let toks: Vec<u32> = (0..150).map(|i| (i * 7 + 3) % 32).collect();
+    with_bytes(&tiny_granitehybrid_with(7, &[]), |set| {
+        let m = GraniteHybrid::load(set).unwrap();
+        let mut a = m.new_state();
+        let mut last = Vec::new();
+        for &t in &toks {
+            last = m.forward(&mut a, t).unwrap();
+        }
+        let mut b = m.new_state();
+        assert_eq!(bits(&m.forward_batch(&mut b, &toks).unwrap()), bits(&last));
+        for &t in &[5u32, 9, 1] {
+            assert_eq!(
+                bits(&m.forward(&mut a, t).unwrap()),
+                bits(&m.forward(&mut b, t).unwrap())
+            );
+        }
+    });
+    with_bytes(&tiny_lfm2moe_with(7, &[]), |set| {
+        let m = Lfm2Moe::load(set).unwrap();
+        let mut a = m.new_state();
+        let mut last = Vec::new();
+        for &t in &toks {
+            last = m.forward(&mut a, t).unwrap();
+        }
+        let mut b = m.new_state();
+        assert_eq!(bits(&m.forward_batch(&mut b, &toks).unwrap()), bits(&last));
+        for &t in &[5u32, 9, 1] {
+            assert_eq!(
+                bits(&m.forward(&mut a, t).unwrap()),
+                bits(&m.forward(&mut b, t).unwrap())
+            );
+        }
+    });
+}
