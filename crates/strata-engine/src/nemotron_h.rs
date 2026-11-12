@@ -171,6 +171,9 @@ fn relu_ffn(f: &ReluFfn<'_>, x: &[f32]) -> Vec<f32> {
     out
 }
 
+/// Prompt tokens per chunk of the batched forward.
+const BATCH_CHUNK: usize = 64;
+
 impl<'a> NemotronH<'a> {
     /// Binds the model's hyperparameters and tensors from `set`.
     ///
@@ -507,6 +510,171 @@ impl<'a> NemotronH<'a> {
         out.iter().zip(&shared).map(|(a, b)| a + b).collect()
     }
 
+    /// One token through the block of layer `il` (the mixer, attention or feed-forward behind the pre-norm, before the residual).
+    fn block_token(&self, il: usize, state: &mut LayerState, cur: &[f32], pos: u32) -> Vec<f32> {
+        let hp = &self.hp;
+        let layer = &self.layers[il];
+        match (&layer.block, state) {
+            (Block::Mamba(w), LayerState::Linear(s)) => w.token(&self.shape, s, cur, hp.eps),
+            (Block::Attn { q, k, v, o }, LayerState::Attn(c)) => {
+                let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
+                let mut qv = vec![0f32; nh * hd];
+                let mut kv_ = vec![0f32; nkv * hd];
+                let mut vv = vec![0f32; nkv * hd];
+                Matrix::matvec_group(&mut [(q, &mut qv), (k, &mut kv_), (v, &mut vv)], cur);
+                if hp.rope {
+                    rope_text_interleaved_scaling(&mut qv, hd, hp.n_rot, pos, &self.rope_scaling);
+                    rope_text_interleaved_scaling(&mut kv_, hd, hp.n_rot, pos, &self.rope_scaling);
+                }
+                let scale = if hp.attention_scale == 0.0 {
+                    1.0 / (hd as f32).sqrt()
+                } else {
+                    hp.attention_scale
+                };
+                let att = gqa_attend(c, &qv, &kv_, &vv, (nh, nkv, hd), scale);
+                let mut res = vec![0f32; hp.n_embd];
+                o.matvec(&att, &mut res);
+                res
+            }
+            (Block::Dense(f), _) => relu_ffn(f, cur),
+            (Block::Moe(m), _) => self.moe(m, cur),
+            _ => unreachable!("the state kind always matches the layer kind"),
+        }
+    }
+
+    /// The MoE block for the `t` token rows of `xs` at once: the arithmetic of [`Self::moe`] per token (routing, expert weights, the order of the
+    /// weighted sum), with the router, the latent projections, the shared expert and every routed expert applied to all the tokens that need them
+    /// through `matmul`, so each weight row is read once per chunk and every result is bit-identical to the one-token path.
+    fn moe_batch(&self, m: &MoeBlock<'_>, xs: &[f32], t: usize) -> Vec<f32> {
+        let hp = &self.hp;
+        let e = hp.n_embd;
+        let mut logits = vec![0f32; t * hp.n_expert];
+        m.router.matmul(xs, t, &mut logits);
+        let mut sel_all: Vec<Vec<usize>> = Vec::with_capacity(t);
+        let mut wts_all: Vec<Vec<f32>> = Vec::with_capacity(t);
+        for lg in logits.chunks(hp.n_expert) {
+            let probs: Vec<f32> = lg.iter().map(|&v| sigmoid(v)).collect();
+            let sel_scores: Vec<f32> = probs
+                .iter()
+                .zip(&m.select_bias)
+                .map(|(p, b)| p + b)
+                .collect();
+            let sel = top_k(&sel_scores, hp.n_expert_used);
+            let mut weights: Vec<f32> = sel.iter().map(|&x| probs[x]).collect();
+            if hp.weights_norm {
+                let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
+                weights.iter_mut().for_each(|w| *w /= sum);
+            }
+            if hp.weights_scale != 0.0 && hp.weights_scale != 1.0 {
+                weights.iter_mut().for_each(|w| *w *= hp.weights_scale);
+            }
+            sel_all.push(sel);
+            wts_all.push(weights);
+        }
+        // the experts read the latent projection of the input when the model has one
+        let (lat, lw) = match &m.latent_down {
+            Some(d) => {
+                let mut o = vec![0f32; t * d.rows];
+                d.matmul(xs, t, &mut o);
+                (o, d.rows)
+            }
+            None => (xs.to_vec(), e),
+        };
+        let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); hp.n_expert];
+        for (ti, s) in sel_all.iter().enumerate() {
+            for (slot, &ex) in s.iter().enumerate() {
+                by_expert[ex].push((ti, slot));
+            }
+        }
+        let mut results: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); hp.n_expert_used]; t];
+        for (ex, items) in by_expert.iter().enumerate() {
+            if items.is_empty() {
+                continue;
+            }
+            let n = items.len();
+            let gather: Vec<f32> = items
+                .iter()
+                .flat_map(|&(ti, _)| lat[ti * lw..(ti + 1) * lw].iter().copied())
+                .collect();
+            let (up, down) = (m.up.get(ex), m.down.get(ex));
+            let mut h = vec![0f32; n * up.rows];
+            up.matmul(&gather, n, &mut h);
+            relu_sq(&mut h);
+            let mut o = vec![0f32; n * down.rows];
+            down.matmul(&h, n, &mut o);
+            for (k, &(ti, slot)) in items.iter().enumerate() {
+                results[ti][slot] = o[k * down.rows..(k + 1) * down.rows].to_vec();
+            }
+        }
+        let mut out = vec![0f32; t * lw];
+        for ti in 0..t {
+            let o = &mut out[ti * lw..(ti + 1) * lw];
+            for (slot, res) in results[ti].iter().enumerate() {
+                for (ov, &v) in o.iter_mut().zip(res) {
+                    if slot == 0 {
+                        *ov = v * wts_all[ti][slot];
+                    } else {
+                        *ov += v * wts_all[ti][slot];
+                    }
+                }
+            }
+        }
+        if let Some(u) = &m.latent_up {
+            let mut o = vec![0f32; t * u.rows];
+            u.matmul(&out, t, &mut o);
+            out = o;
+        }
+        // the shared expert
+        let mut h = vec![0f32; t * m.shared.up.rows];
+        m.shared.up.matmul(xs, t, &mut h);
+        relu_sq(&mut h);
+        let mut shared = vec![0f32; t * m.shared.down.rows];
+        m.shared.down.matmul(&h, t, &mut shared);
+        out.iter().zip(&shared).map(|(a, b)| a + b).collect()
+    }
+
+    /// Runs the layers in `range` on the `t` hidden vectors of `xs` (the tokens at positions `pos0 .. pos0 + t`): layer by layer, which gives the
+    /// one-token path's result bit for bit because a layer's state only depends on earlier tokens at that layer. The MoE blocks run batched
+    /// ([`Self::moe_batch`]); the recurrent and attention blocks take the tokens in order.
+    ///
+    /// # Errors
+    /// [`ModelError::NonFinite`].
+    pub fn forward_layers_batch(
+        &self,
+        st: &mut SeqState,
+        mut xs: Vec<f32>,
+        range: std::ops::Range<usize>,
+        pos0: u32,
+    ) -> Result<Vec<f32>, ModelError> {
+        let hp = &self.hp;
+        let e = hp.n_embd;
+        assert!(!xs.is_empty() && xs.len().is_multiple_of(e), "hidden rows");
+        let t = xs.len() / e;
+        for il in range {
+            let layer = &self.layers[il];
+            let mut cur = vec![0f32; t * e];
+            for (x, c) in xs.chunks(e).zip(cur.chunks_mut(e)) {
+                rms_norm_weighted(x, &layer.norm, hp.eps, c);
+            }
+            let out = match (&layer.block, &mut st.layers[il]) {
+                (Block::Moe(m), _) => self.moe_batch(m, &cur, t),
+                (Block::Mamba(w), LayerState::Linear(s)) => {
+                    w.tokens(&self.shape, s, &cur, t, hp.eps)
+                }
+                _ => {
+                    let mut o = Vec::with_capacity(t * e);
+                    for (i, c) in cur.chunks(e).enumerate() {
+                        o.extend(self.block_token(il, &mut st.layers[il], c, pos0 + i as u32));
+                    }
+                    o
+                }
+            };
+            xs = out.iter().zip(&xs).map(|(a, r)| a + r).collect();
+            ensure_finite(&xs, il, "layer output")?;
+        }
+        Ok(xs)
+    }
+
     /// Runs the layers in `range` on the hidden vector of the token at position `pos`.
     ///
     /// # Errors
@@ -524,44 +692,7 @@ impl<'a> NemotronH<'a> {
             let layer = &self.layers[il];
             let mut cur = vec![0f32; hp.n_embd];
             rms_norm_weighted(&x, &layer.norm, hp.eps, &mut cur);
-            let out = match (&layer.block, &mut st.layers[il]) {
-                (Block::Mamba(w), LayerState::Linear(s)) => w.token(&self.shape, s, &cur, hp.eps),
-                (Block::Attn { q, k, v, o }, LayerState::Attn(c)) => {
-                    let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
-                    let mut qv = vec![0f32; nh * hd];
-                    let mut kv_ = vec![0f32; nkv * hd];
-                    let mut vv = vec![0f32; nkv * hd];
-                    Matrix::matvec_group(&mut [(q, &mut qv), (k, &mut kv_), (v, &mut vv)], &cur);
-                    if hp.rope {
-                        rope_text_interleaved_scaling(
-                            &mut qv,
-                            hd,
-                            hp.n_rot,
-                            pos,
-                            &self.rope_scaling,
-                        );
-                        rope_text_interleaved_scaling(
-                            &mut kv_,
-                            hd,
-                            hp.n_rot,
-                            pos,
-                            &self.rope_scaling,
-                        );
-                    }
-                    let scale = if hp.attention_scale == 0.0 {
-                        1.0 / (hd as f32).sqrt()
-                    } else {
-                        hp.attention_scale
-                    };
-                    let att = gqa_attend(c, &qv, &kv_, &vv, (nh, nkv, hd), scale);
-                    let mut res = vec![0f32; hp.n_embd];
-                    o.matvec(&att, &mut res);
-                    res
-                }
-                (Block::Dense(f), _) => relu_ffn(f, &cur),
-                (Block::Moe(m), _) => self.moe(m, &cur),
-                _ => unreachable!("the state kind always matches the layer kind"),
-            };
+            let out = self.block_token(il, &mut st.layers[il], &cur, pos);
             x = out.iter().zip(&x).map(|(a, r)| a + r).collect();
             ensure_finite(&x, il, "layer output")?;
         }
@@ -601,18 +732,18 @@ impl<'a> NemotronH<'a> {
     /// [`ModelError::BadToken`] or [`ModelError::EmptyBatch`] (nothing is consumed); [`ModelError::NonFinite`].
     pub fn forward_batch(&self, st: &mut SeqState, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         self.check_tokens(tokens)?;
-        let mut last = Vec::new();
-        for (i, &t) in tokens.iter().enumerate() {
-            if i + 1 == tokens.len() {
-                last = self.forward(st, t)?;
-            } else {
-                let x = self.embed(t)?;
-                let pos = st.pos;
-                self.forward_layers(st, x, 0..self.hp.n_layer, pos)?;
-                st.pos += 1;
+        // all but the last token in chunks (layer by layer, the MoE blocks batched), the last one for its logits
+        let (body, last) = tokens.split_at(tokens.len() - 1);
+        for chunk in body.chunks(BATCH_CHUNK) {
+            let mut xs = Vec::with_capacity(chunk.len() * self.hp.n_embd);
+            for &t in chunk {
+                xs.extend(self.embed(t)?);
             }
+            let pos = st.pos;
+            self.forward_layers_batch(st, xs, 0..self.hp.n_layer, pos)?;
+            st.pos += chunk.len() as u32;
         }
-        Ok(last)
+        self.forward(st, last[0])
     }
 
     /// As [`Self::forward_batch`], returning the logits after every token, row after row.

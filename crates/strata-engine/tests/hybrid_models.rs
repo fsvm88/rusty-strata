@@ -267,3 +267,55 @@ fn gemma4_loads_batches_and_resumes_from_a_slot() {
         });
     }
 }
+
+// covers S17-R011
+#[test]
+fn nemotron_h_chunked_batches_equal_one_token_at_a_time_bit_for_bit() {
+    // the batched forward (the MoE blocks as grouped `matmul`s, chunks of 64 prompt tokens) must give the one-token path's logits and state
+    with_bytes(&tiny_nemotron_h_with(7, &[]), |set| {
+        let m = NemotronH::load(set).unwrap();
+        let toks: Vec<u32> = (0..150).map(|i| (i * 7 + 3) % 32).collect();
+        let mut a = m.new_state();
+        let mut last = Vec::new();
+        for &t in &toks {
+            last = m.forward(&mut a, t).unwrap();
+        }
+        let mut b = m.new_state();
+        assert_eq!(bits(&m.forward_batch(&mut b, &toks).unwrap()), bits(&last));
+        assert_eq!(a.pos, b.pos);
+        // the states continue identically
+        for &t in &[5u32, 9, 1] {
+            assert_eq!(
+                bits(&m.forward(&mut a, t).unwrap()),
+                bits(&m.forward(&mut b, t).unwrap())
+            );
+        }
+    });
+}
+
+// covers S17-R013
+#[test]
+fn gemma4_chunked_batches_equal_one_token_at_a_time_bit_for_bit() {
+    // the batched forward (the routed experts as grouped `matmul`s, chunks of 64 prompt tokens) must give the one-token path's logits and state,
+    // for the fused and the separate gate/up experts and with the per-expert output scale
+    use common::tiny_gemma4_with;
+    use strata_engine::gemma4::Gemma4;
+    with_bytes(&tiny_gemma4_with(7, &[]), |set| {
+        let m = Gemma4::load(set).unwrap();
+        let toks: Vec<u32> = (0..150).map(|i| (i * 7 + 3) % 32).collect();
+        let mut a = m.new_state();
+        let mut last = Vec::new();
+        for &t in &toks {
+            last = m.forward(&mut a, t).unwrap();
+        }
+        let mut b = m.new_state();
+        assert_eq!(bits(&m.forward_batch(&mut b, &toks).unwrap()), bits(&last));
+        assert_eq!(a.pos, b.pos);
+        for &t in &[5u32, 9, 1] {
+            assert_eq!(
+                bits(&m.forward(&mut a, t).unwrap()),
+                bits(&m.forward(&mut b, t).unwrap())
+            );
+        }
+    });
+}

@@ -134,6 +134,9 @@ struct Layer<'a> {
     out_scale: Option<f32>,
 }
 
+/// Prompt tokens per chunk of the batched forward.
+const BATCH_CHUNK: usize = 64;
+
 /// A loaded `gemma4` model borrowing the GGUF mapping.
 pub struct Gemma4<'a> {
     /// Hyperparameters.
@@ -603,6 +606,176 @@ impl<'a> Gemma4<'a> {
         out
     }
 
+    /// The routed branch for the `t` token rows of `attn_out` at once: the arithmetic of [`Self::moe`] per token (router input, softmax, top-k,
+    /// weights, the order of the weighted sum), with the router and every routed expert applied to all the tokens that selected it through `matmul`,
+    /// so each expert's weight rows are read once per chunk; every result is bit-identical to the one-token path.
+    fn moe_batch(&self, m: &MoeBranch<'_>, attn_out: &[f32], t: usize) -> Vec<f32> {
+        let hp = &self.hp;
+        let e = hp.n_embd;
+        let inv = 1.0 / (e as f32).sqrt();
+        let mut tmp = vec![0f32; t * e];
+        for (a, o) in attn_out.chunks(e).zip(tmp.chunks_mut(e)) {
+            rms_norm(a, hp.eps, o);
+            for (v, &sc) in o.iter_mut().zip(&m.router_scale) {
+                *v = (*v * inv) * sc;
+            }
+        }
+        let mut logits = vec![0f32; t * hp.n_expert];
+        m.router.matmul(&tmp, t, &mut logits);
+        let mut sel_all: Vec<Vec<usize>> = Vec::with_capacity(t);
+        let mut wts_all: Vec<Vec<f32>> = Vec::with_capacity(t);
+        for lg in logits.chunks_mut(hp.n_expert) {
+            softmax(lg);
+            let sel = top_k(lg, hp.n_expert_used);
+            let mut weights: Vec<f32> = sel.iter().map(|&i| lg[i]).collect();
+            let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
+            weights.iter_mut().for_each(|w| *w /= sum);
+            sel_all.push(sel);
+            wts_all.push(weights);
+        }
+        let mut xs = vec![0f32; t * e];
+        for (a, o) in attn_out.chunks(e).zip(xs.chunks_mut(e)) {
+            rms_norm_weighted(a, &m.pre_norm_2, hp.eps, o);
+        }
+        let ff = hp.n_ff_exp;
+        let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); hp.n_expert];
+        for (ti, s) in sel_all.iter().enumerate() {
+            for (slot, &ex) in s.iter().enumerate() {
+                by_expert[ex].push((ti, slot));
+            }
+        }
+        let mut results: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); hp.n_expert_used]; t];
+        for (ex, items) in by_expert.iter().enumerate() {
+            if items.is_empty() {
+                continue;
+            }
+            let n = items.len();
+            let gather: Vec<f32> = items
+                .iter()
+                .flat_map(|&(ti, _)| xs[ti * e..(ti + 1) * e].iter().copied())
+                .collect();
+            // activations `gelu(gate) * up` of the n gathered tokens, `[n][ff]`
+            let mut act = vec![0f32; n * ff];
+            if let Some(gu) = &m.gate_up {
+                let mut both = vec![0f32; n * 2 * ff];
+                gu.get(ex).matmul(&gather, n, &mut both);
+                for k in 0..n {
+                    let (g, u) = both[k * 2 * ff..(k + 1) * 2 * ff].split_at(ff);
+                    for j in 0..ff {
+                        act[k * ff + j] = gelu(g[j]) * u[j];
+                    }
+                }
+            } else {
+                let mut g = vec![0f32; n * ff];
+                let mut u = vec![0f32; n * ff];
+                m.gate
+                    .as_ref()
+                    .expect("separate gate")
+                    .get(ex)
+                    .matmul(&gather, n, &mut g);
+                m.up.as_ref()
+                    .expect("separate up")
+                    .get(ex)
+                    .matmul(&gather, n, &mut u);
+                for j in 0..n * ff {
+                    act[j] = gelu(g[j]) * u[j];
+                }
+            }
+            let mut o = vec![0f32; n * e];
+            m.down.get(ex).matmul(&act, n, &mut o);
+            if let Some(sc) = &m.down_scale {
+                o.iter_mut().for_each(|v| *v *= sc[ex]);
+            }
+            for (k, &(ti, slot)) in items.iter().enumerate() {
+                results[ti][slot] = o[k * e..(k + 1) * e].to_vec();
+            }
+        }
+        let mut out = vec![0f32; t * e];
+        for ti in 0..t {
+            let o = &mut out[ti * e..(ti + 1) * e];
+            for (slot, run) in results[ti].iter().enumerate() {
+                for (ov, &v) in o.iter_mut().zip(run) {
+                    if slot == 0 {
+                        *ov = v * wts_all[ti][slot];
+                    } else {
+                        *ov += v * wts_all[ti][slot];
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Runs the layers in `range` on the `t` hidden vectors of `xs` (the tokens at positions `pos0 .. pos0 + t`): layer by layer, which gives the
+    /// one-token path's result bit for bit because a layer's KV cache only depends on earlier tokens at that layer. Attention and the dense MLP take
+    /// the tokens in order; the routed experts run batched ([`Self::moe_batch`]).
+    ///
+    /// # Errors
+    /// [`ModelError::NonFinite`].
+    pub fn forward_layers_batch(
+        &self,
+        st: &mut SeqState,
+        mut xs: Vec<f32>,
+        range: std::ops::Range<usize>,
+        pos0: u32,
+    ) -> Result<Vec<f32>, ModelError> {
+        let hp = &self.hp;
+        let e = hp.n_embd;
+        assert!(!xs.is_empty() && xs.len().is_multiple_of(e), "hidden rows");
+        let t = xs.len() / e;
+        for il in range {
+            let layer = &self.layers[il];
+            let LayerState::Attn(cache) = &mut st.layers[il] else {
+                unreachable!("gemma4 states hold attention caches only")
+            };
+            // attention, post norm, residual: token by token (the cache grows in order)
+            let mut attn_out = vec![0f32; t * e];
+            for i in 0..t {
+                let x = &xs[i * e..(i + 1) * e];
+                let mut cur = vec![0f32; e];
+                rms_norm_weighted(x, &layer.attn_norm, hp.eps, &mut cur);
+                let att = self.attend(il, cache, &cur, pos0 + i as u32);
+                let mut post = vec![0f32; e];
+                rms_norm_weighted(&att, &layer.attn.post_norm, hp.eps, &mut post);
+                for (o, (a, r)) in attn_out[i * e..(i + 1) * e]
+                    .iter_mut()
+                    .zip(post.iter().zip(x))
+                {
+                    *o = a + r;
+                }
+            }
+            ensure_finite(&attn_out, il, "attention output")?;
+            // the dense branch per token, the routed branch batched
+            let moe_out = layer.moe.as_ref().map(|m| self.moe_batch(m, &attn_out, t));
+            let mut next = vec![0f32; t * e];
+            for i in 0..t {
+                let ao = &attn_out[i * e..(i + 1) * e];
+                let mut normed = vec![0f32; e];
+                rms_norm_weighted(ao, &layer.ffn_norm, hp.eps, &mut normed);
+                let mut ffn = self.mlp(&layer.mlp, &normed);
+                if let (Some(m), Some(mo)) = (&layer.moe, &moe_out) {
+                    let mut one = vec![0f32; e];
+                    rms_norm_weighted(&ffn, &m.post_norm_1, hp.eps, &mut one);
+                    let mut two = vec![0f32; e];
+                    rms_norm_weighted(&mo[i * e..(i + 1) * e], &m.post_norm_2, hp.eps, &mut two);
+                    ffn = one.iter().zip(&two).map(|(a, b)| a + b).collect();
+                }
+                let mut fp = vec![0f32; e];
+                rms_norm_weighted(&ffn, &layer.post_ffw_norm, hp.eps, &mut fp);
+                let o = &mut next[i * e..(i + 1) * e];
+                for (ov, (a, r)) in o.iter_mut().zip(fp.iter().zip(ao)) {
+                    *ov = a + r;
+                }
+                if let Some(sc) = layer.out_scale {
+                    o.iter_mut().for_each(|v| *v *= sc);
+                }
+            }
+            ensure_finite(&next, il, "layer output")?;
+            xs = next;
+        }
+        Ok(xs)
+    }
+
     /// Runs the layers in `range` on the hidden vector of the token at position `pos`.
     ///
     /// # Errors
@@ -690,18 +863,18 @@ impl<'a> Gemma4<'a> {
     /// [`ModelError::BadToken`] or [`ModelError::EmptyBatch`] (nothing is consumed); [`ModelError::NonFinite`].
     pub fn forward_batch(&self, st: &mut SeqState, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         self.check_tokens(tokens)?;
-        let mut last = Vec::new();
-        for (i, &t) in tokens.iter().enumerate() {
-            if i + 1 == tokens.len() {
-                last = self.forward(st, t)?;
-            } else {
-                let x = self.embed(t)?;
-                let pos = st.pos;
-                self.forward_layers(st, x, 0..self.hp.n_layer, pos)?;
-                st.pos += 1;
+        // all but the last token in chunks (layer by layer, the routed experts batched), the last one for its logits
+        let (body, last) = tokens.split_at(tokens.len() - 1);
+        for chunk in body.chunks(BATCH_CHUNK) {
+            let mut xs = Vec::with_capacity(chunk.len() * self.hp.n_embd);
+            for &t in chunk {
+                xs.extend(self.embed(t)?);
             }
+            let pos = st.pos;
+            self.forward_layers_batch(st, xs, 0..self.hp.n_layer, pos)?;
+            st.pos += chunk.len() as u32;
         }
-        Ok(last)
+        self.forward(st, last[0])
     }
 
     /// As [`Self::forward_batch`], returning the logits after every token, row after row.

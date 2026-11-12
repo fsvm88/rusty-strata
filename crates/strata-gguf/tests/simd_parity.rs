@@ -10,7 +10,7 @@ use strata_gguf::vecdot::{
 use strata_gguf::{GgmlType, dequantize_row, f32_to_f16};
 
 /// Types with an AVX2 kernel: the Q8_K-activation types, then the Q8_0-activation types.
-const SIMD_TYPES: [GgmlType; 21] = [
+const SIMD_TYPES: [GgmlType; 23] = [
     GgmlType::Q2K,
     GgmlType::Q3K,
     GgmlType::Q4K,
@@ -29,6 +29,8 @@ const SIMD_TYPES: [GgmlType; 21] = [
     GgmlType::Mxfp4,
     GgmlType::Q4_0,
     GgmlType::Q5_0,
+    GgmlType::Q4_1,
+    GgmlType::Q5_1,
     GgmlType::Iq1S,
     GgmlType::Pq2_0,
     GgmlType::Ptq1_0,
@@ -57,7 +59,7 @@ impl Rng {
 fn scale_offsets(ty: GgmlType) -> Vec<usize> {
     match ty {
         GgmlType::Q6K => vec![208],
-        GgmlType::Q4K | GgmlType::Q5K => vec![0, 2],
+        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q4_1 | GgmlType::Q5_1 => vec![0, 2],
         GgmlType::Q2K => vec![80, 82],
         GgmlType::Q3K => vec![108],
         GgmlType::Ptq1_0 => vec![26],
@@ -237,6 +239,10 @@ fn simd_matches_scalar_bit_for_bit_on_edge_patterns() {
 fn scalar_kernels_agree_with_the_dequantised_dot_on_their_own() {
     let mut r = Rng(SEED ^ 0x0ddba11);
     for ty in SIMD_TYPES {
+        // Q4_1 / Q5_1 follow ggml's Q8_1 pairing (the min term uses `f16(d_y * sum y)`), so they are not a plain dequantised dot (S01-R034)
+        if matches!(ty, GgmlType::Q4_1 | GgmlType::Q5_1) {
+            continue;
+        }
         let ab = act_block(ty);
         for case in 0..300 {
             let blocks = whole_acts(ty, 1 + r.below(3) as usize);

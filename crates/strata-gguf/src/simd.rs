@@ -106,8 +106,8 @@ mod x86 {
     use crate::vecdot::{
         iq1_m_dot_with, iq2_s_dot_with, iq2_xs_dot_with, iq2_xxs_dot_with, iq3_s_dot_with,
         iq3_xxs_dot_with, iq4_xs_dot_with, k_dot_with, lanes_dot_with, mxfp4_dot_with,
-        pq2_0_q8_k_with, q2_0_dot_with, q2_k_dot_with, q8_0_dot_with, q8_0_x4_dot_with, u32_at,
-        unpack_scales_mins,
+        pq2_0_q8_k_with, q2_0_dot_with, q2_k_dot_with, q8_0_dot_with, q8_0_x4_dot_with,
+        q8_1_style_dot_with, u32_at, unpack_scales_mins,
     };
 
     /// Entry point: only called after `enabled()` confirmed AVX2, which every kernel below is compiled for.
@@ -138,6 +138,14 @@ mod x86 {
         Some(match ty {
             GgmlType::Q8_0 => q8_0_llama(row, d, qs),
             GgmlType::Iq4Nl => q8_0_dot_with(row, d, qs, 18, |b, q8| iq4_nl_sum(b, q8)),
+            GgmlType::Q4_0 => q8_0_dot_with(row, d, qs, 18, |b, q8| q4_0_sum_avx(b, q8)),
+            GgmlType::Q5_0 => q8_0_dot_with(row, d, qs, 22, |b, q8| q5_0_sum_avx(b, q8)),
+            GgmlType::Q4_1 => {
+                q8_1_style_dot_with(row, d, qs, 20, |b, q8, bb| q8_1_sums_avx(b, q8, bb))
+            }
+            GgmlType::Q5_1 => {
+                q8_1_style_dot_with(row, d, qs, 24, |b, q8, bb| q8_1_sums_avx(b, q8, bb))
+            }
             GgmlType::Q2_0 => q2_0_dot_with(row, d, qs, |b, q8| q2_0_sums(b, q8)),
             GgmlType::Pq2_0 => q8_0_x4_dot_with::<34>(row, d, qs, 0, |b, q8| pq2_0_sums(b, q8)),
             GgmlType::Ptq1_0 => q8_0_x4_dot_with::<28>(row, d, qs, 26, |b, q8| ptq1_0_sums(b, q8)),
@@ -601,6 +609,67 @@ mod x86 {
             _mm256_madd_epi16(y_lo, _mm256_cvtepi8_epi16(lo)),
             _mm256_madd_epi16(y_hi, _mm256_cvtepi8_epi16(hi)),
         ))
+    }
+
+    /// The 32 unsigned weights of a legacy block as bytes (value `j` of the block at byte `j`): the low nibbles of the 16 packed bytes `q` are the
+    /// first 16 values, the high nibbles the last 16; with `qh` (Q5_x) the fifth bit of value `j` is bit `j` of the 32-bit word.
+    #[target_feature(enable = "avx2")]
+    fn legacy_values(q: __m128i, qh: Option<u32>) -> __m256i {
+        let m4 = _mm_set1_epi8(0x0F);
+        let lo = _mm_and_si128(q, m4);
+        let hi = _mm_and_si128(_mm_srli_epi16::<4>(q), m4);
+        let nib = _mm256_set_m128i(hi, lo);
+        let Some(qh) = qh else { return nib };
+        // byte `k` of the mask word comes from byte `k / 8` of `qh` (the low 128 bits take values 0..15, the high 128 bits 16..31)
+        let words = _mm256_set_m128i(
+            _mm_set1_epi32((qh >> 16) as i32),
+            _mm_set1_epi32((qh & 0xFFFF) as i32),
+        );
+        let pick = _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+        let spread = _mm256_shuffle_epi8(words, _mm256_set_m128i(pick, pick));
+        let bit = _mm256_setr_epi8(
+            1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64,
+            -128, 1, 2, 4, 8, 16, 32, 64, -128,
+        );
+        let set = _mm256_cmpeq_epi8(_mm256_and_si256(spread, bit), bit);
+        _mm256_add_epi8(nib, _mm256_and_si256(set, _mm256_set1_epi8(16)))
+    }
+
+    /// `(sum of w * y, sum of y)` for 32 unsigned weights `w` (at most 31) against 32 signed quants: `maddubs` pair sums stay under 7874 in
+    /// magnitude, so nothing saturates and the integer sums are exact.
+    #[target_feature(enable = "avx2")]
+    fn legacy_sums(w: __m256i, q8: &[i8]) -> (i32, i32) {
+        let y = load32_i8(q8);
+        let ones16 = _mm256_set1_epi16(1);
+        let dot = _mm256_madd_epi16(_mm256_maddubs_epi16(w, y), ones16);
+        let sy = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), y), ones16);
+        (hsum(dot), hsum(sy))
+    }
+
+    /// Exact integer sum of one Q4_0 block: `sum (nibble - 8) * y`.
+    #[target_feature(enable = "avx2")]
+    fn q4_0_sum_avx(b: &[u8], q8: &[i8]) -> i32 {
+        let (dot, sy) = legacy_sums(legacy_values(load16_u8(&b[2..18]), None), q8);
+        dot - 8 * sy
+    }
+
+    /// Exact integer sum of one Q5_0 block: `sum (5-bit value - 16) * y`.
+    #[target_feature(enable = "avx2")]
+    fn q5_0_sum_avx(b: &[u8], q8: &[i8]) -> i32 {
+        let qh = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+        let (dot, sy) = legacy_sums(legacy_values(load16_u8(&b[6..22]), Some(qh)), q8);
+        dot - 16 * sy
+    }
+
+    /// The exact integer sums of one Q4_1 (`block_bytes` 20) or Q5_1 (24) block: `(sum w * y, sum y)`.
+    #[target_feature(enable = "avx2")]
+    fn q8_1_sums_avx(b: &[u8], q8: &[i8], block_bytes: usize) -> (i32, i32) {
+        if block_bytes == 20 {
+            legacy_sums(legacy_values(load16_u8(&b[4..20]), None), q8)
+        } else {
+            let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            legacy_sums(legacy_values(load16_u8(&b[8..24]), Some(qh)), q8)
+        }
     }
 
     /// Exact integer sum of one MXFP4 block: nibbles mapped through the E2M1 table (as integers) with `pshufb`.

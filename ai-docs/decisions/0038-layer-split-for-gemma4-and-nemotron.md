@@ -40,7 +40,7 @@ lfm2 have one; gemma4 and nemotron do not) plus one for gemma4's two-branch MoE,
 prefill vs decode). The lever is the other side: a batched CPU forward for these two architectures (the matrices of a chunk as `matmul`, the
 routed experts grouped as `moe.rs` does for qwen3moe; the CPU engines for them feed prompts token by token today, so CPU prefill is no faster than
 decode, 6.5 vs 6.2 tok/s on Nemotron). That is a CPU-engine feature with its own bit-identity obligations (batch equals token by token), larger
-than this ADR, and would speed the CPU-only and the hybrid runs alike; recorded as the next candidate, not built.
+than this ADR, and would speed the CPU-only and the hybrid runs alike; built afterwards as ADR 0039 (it also fixed scalar legacy-quant kernels that were most of the CPU time): hybrid Nemotron prefill 21.4 to 50.3 tok/s, decode 17.5 to 29.0.
 
 ## What would invalidate this
 A model whose first layers are the slow ones (the prefix is by position, not by cost); the per-token hidden-vector transfer dominating for very small

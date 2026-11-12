@@ -118,10 +118,47 @@ impl Mamba2Weights<'_> {
         x: &[f32],
         eps: f32,
     ) -> Vec<f32> {
-        let (di, ds, nh, ng) = (shape.d_inner, shape.d_state, shape.n_head, shape.n_group);
-        let (hd, cd, kernel) = (shape.head_dim(), shape.conv_dim(), shape.d_conv);
         let mut zxbcdt = vec![0f32; shape.in_proj_dim()];
         self.ssm_in.matvec(x, &mut zxbcdt);
+        let y = self.scan(shape, st, &zxbcdt, eps);
+        let mut out = vec![0f32; self.out.rows];
+        self.out.matvec(&y, &mut out);
+        out
+    }
+
+    /// The mixer on `t` normed tokens (the rows of `xs`, in order): the in and out projections as `matmul`s over all the tokens, the convolution
+    /// and the state update token by token. Each row is bit-identical to [`Self::token`] on that token.
+    #[must_use]
+    pub fn tokens(
+        &self,
+        shape: &Mamba2Shape,
+        st: &mut LinearState,
+        xs: &[f32],
+        t: usize,
+        eps: f32,
+    ) -> Vec<f32> {
+        let pd = shape.in_proj_dim();
+        let mut zx = vec![0f32; t * pd];
+        self.ssm_in.matmul(xs, t, &mut zx);
+        let mut ys = Vec::with_capacity(t * shape.d_inner);
+        for row in zx.chunks(pd) {
+            ys.extend(self.scan(shape, st, row, eps));
+        }
+        let mut out = vec![0f32; t * self.out.rows];
+        self.out.matmul(&ys, t, &mut out);
+        out
+    }
+
+    /// Convolution, state update, gate and norm of one token from its in-projection `zxbcdt`; returns the `d_inner` values before the out projection.
+    fn scan(
+        &self,
+        shape: &Mamba2Shape,
+        st: &mut LinearState,
+        zxbcdt: &[f32],
+        eps: f32,
+    ) -> Vec<f32> {
+        let (di, ds, nh, ng) = (shape.d_inner, shape.d_state, shape.n_head, shape.n_group);
+        let (hd, cd, kernel) = (shape.head_dim(), shape.conv_dim(), shape.d_conv);
         let (z, rest) = zxbcdt.split_at(di);
         let (xbc, dt) = rest.split_at(cd);
         // depthwise causal convolution over [window..., input], bias, SiLU; then slide the window
@@ -182,8 +219,6 @@ impl Mamba2Weights<'_> {
             }
             y = normed;
         }
-        let mut out = vec![0f32; self.out.rows];
-        self.out.matvec(&y, &mut out);
-        out
+        y
     }
 }

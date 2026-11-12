@@ -938,7 +938,7 @@ pub(crate) fn mxfp4_sum_scalar(b: &[u8], q8: &[i8]) -> i32 {
 }
 
 /// Q4_0 block (18 bytes) against 32 Q8_0 quants: the exact integer sum of `(nibble - 8) * y` (ggml's generic kernel).
-fn q4_0_sum(b: &[u8], q8: &[i8]) -> i32 {
+pub(crate) fn q4_0_sum(b: &[u8], q8: &[i8]) -> i32 {
     let mut s = 0i32;
     for j in 0..16 {
         s += i32::from(q8[j]) * (i32::from(b[2 + j] & 0xF) - 8);
@@ -954,28 +954,46 @@ fn q4_0_sum(b: &[u8], q8: &[i8]) -> i32 {
 /// Per block `term = (d * d_y) * sumi + m * s` (the exact integer `sumi` of the unsigned 4/5-bit values against the
 /// quants), accumulated in block order; the HIP kernel does the same operations in the same order.
 fn q8_1_style_dot(row: &[u8], d: &[f32], qs: &[i8], block_bytes: usize) -> f32 {
+    q8_1_style_dot_with(row, d, qs, block_bytes, q8_1_sums_scalar)
+}
+
+/// The exact integer sums of one Q4_1 / Q5_1 block (`block_bytes` 20 or 24) against 32 Q8_0 quants: `(sum of unsigned weight * y, sum of y)`.
+pub(crate) fn q8_1_sums_scalar(b: &[u8], q8: &[i8], block_bytes: usize) -> (i32, i32) {
+    let (mut sumi, mut sumq) = (0i32, 0i32);
+    if block_bytes == 20 {
+        for j in 0..16 {
+            sumi += i32::from(q8[j]) * i32::from(b[4 + j] & 0xF)
+                + i32::from(q8[j + 16]) * i32::from(b[4 + j] >> 4);
+        }
+    } else {
+        let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+        for j in 0..16 {
+            let x0 = i32::from(b[8 + j] & 0xF) | (((qh >> j) & 1) << 4) as i32;
+            let x1 = i32::from(b[8 + j] >> 4) | (((qh >> (j + 16)) & 1) << 4) as i32;
+            sumi += i32::from(q8[j]) * x0 + i32::from(q8[j + 16]) * x1;
+        }
+    }
+    for &q in q8 {
+        sumq += i32::from(q);
+    }
+    (sumi, sumq)
+}
+
+/// The float combination of [`q8_1_style_dot`] with the integer sums supplied by `sums` (the scalar and the AVX2 kernels share it).
+#[inline(always)]
+pub(crate) fn q8_1_style_dot_with(
+    row: &[u8],
+    d: &[f32],
+    qs: &[i8],
+    block_bytes: usize,
+    sums: impl Fn(&[u8], &[i8], usize) -> (i32, i32),
+) -> f32 {
     let mut sumf = 0f32;
     for (i, b) in row.chunks_exact(block_bytes).enumerate() {
         let q8 = &qs[i * 32..(i + 1) * 32];
         let dw = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
         let m = f16_to_f32(u16::from_le_bytes([b[2], b[3]]));
-        let (mut sumi, mut sumq) = (0i32, 0i32);
-        if block_bytes == 20 {
-            for j in 0..16 {
-                sumi += i32::from(q8[j]) * i32::from(b[4 + j] & 0xF)
-                    + i32::from(q8[j + 16]) * i32::from(b[4 + j] >> 4);
-            }
-        } else {
-            let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-            for j in 0..16 {
-                let x0 = i32::from(b[8 + j] & 0xF) | (((qh >> j) & 1) << 4) as i32;
-                let x1 = i32::from(b[8 + j] >> 4) | (((qh >> (j + 16)) & 1) << 4) as i32;
-                sumi += i32::from(q8[j]) * x0 + i32::from(q8[j + 16]) * x1;
-            }
-        }
-        for &q in q8 {
-            sumq += i32::from(q);
-        }
+        let (sumi, sumq) = sums(b, q8, block_bytes);
         let s = f16_to_f32(f32_to_f16(d[i] * sumq as f32));
         let term = (dw * d[i]) * sumi as f32 + m * s;
         sumf += term;
@@ -985,7 +1003,7 @@ fn q8_1_style_dot(row: &[u8], d: &[f32], qs: &[i8], block_bytes: usize) -> f32 {
 
 /// Q5_0 block (22 bytes: scale, 32 high bits, 16 nibble bytes) against 32 Q8_0 quants: the exact integer sum of
 /// `(5-bit - 16) * y`.
-fn q5_0_sum(b: &[u8], q8: &[i8]) -> i32 {
+pub(crate) fn q5_0_sum(b: &[u8], q8: &[i8]) -> i32 {
     let qh = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
     let mut s = 0i32;
     for j in 0..16 {

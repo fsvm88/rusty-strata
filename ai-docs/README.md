@@ -102,6 +102,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S22) w
 - [0036](decisions/0036-split-kv-attention-fast-mode.md) split-KV attention in fast mode: decode and tiled prompt chunks (built; S24-R023; Qwen3-4B decode 72 to 96 tok/s at 2048 context).
 - [0037](decisions/0037-device-v32-indexer.md) the V3.2 lightning indexer on the HIP device in fast mode (built; S24-R026; real 4-layer file top-1 identical past the 2048 window).
 - [0038](decisions/0038-layer-split-for-gemma4-and-nemotron.md) layer split for the gemma4 and nemotron_h_moe HIP engines (device prefix + CPU tail; built; S24-R027; real files run, 2x decode over the CPU engine).
+- [0039](decisions/0039-cpu-legacy-quant-simd-and-batched-forward-for-gemma4-and-nemotron.md) AVX2 kernels for Q4_0/Q5_0/Q4_1/Q5_1 and a batched CPU forward for gemma4 and nemotron_h (built; CPU Nemotron decode 6.2 to 12.9 tok/s, hybrid prefill 21 to 50).
 
 ## Research (`research/`)
 

@@ -81,6 +81,9 @@ struct Work {
     q8as: Buffer,
 }
 
+/// Prompt tokens per chunk of a split model's prefill.
+const PREFILL_CHUNK: usize = 64;
+
 /// A `nemotron_h_moe` model on the HIP device.
 pub struct HipNemotron<'a> {
     hip: Hip,
@@ -748,9 +751,61 @@ impl<'a> HipNemotron<'a> {
                 self.context
             )));
         }
-        for &t in tokens {
-            self.step(t, false)?;
+        if self.mask.iter().all(|&m| m) {
+            for &t in tokens {
+                self.step(t, false)?;
+            }
+            return Ok(());
         }
+        // some layers on the host: chunks of prompt tokens go through the layers run by run (device runs token by token, host runs as one batch)
+        for chunk in tokens.chunks(PREFILL_CHUNK) {
+            if chunk.len() == 1 {
+                self.step(chunk[0], false)?;
+            } else {
+                self.prefill_chunk(chunk)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `chunk` prompt tokens through all layers, run by run: a run of device layers takes the tokens one at a time (their state and KV advance in
+    /// order), a run of host layers takes all of them through the CPU engine's batched forward. Same values as feeding the tokens one at a time.
+    fn prefill_chunk(&mut self, chunk: &[u32]) -> Result<(), HipError> {
+        let (e, n_layer, t) = (self.cpu.hp.n_embd, self.cpu.hp.n_layer, chunk.len());
+        if self.dirty {
+            self.zero_state()?;
+            self.dirty = false;
+        }
+        let mut xs: Vec<f32> = Vec::with_capacity(t * e);
+        for &tok in chunk {
+            xs.extend(self.cpu.embed(tok).map_err(model_error)?);
+        }
+        let pos0 = self.pos;
+        let (mut il, mut j) = (0usize, 0usize);
+        while il < n_layer {
+            let dev = self.mask[il];
+            let mut run = 1;
+            while il + run < n_layer && self.mask[il + run] == dev {
+                run += 1;
+            }
+            if dev {
+                for i in 0..t {
+                    self.hip.upload_f32(&self.work.x, &xs[i * e..(i + 1) * e])?;
+                    self.layers_step(pos0 + i, j..j + run)?;
+                    let x = self.hip.download_f32(&self.work.x, e)?;
+                    xs[i * e..(i + 1) * e].copy_from_slice(&x);
+                }
+                j += run;
+            } else {
+                xs = self
+                    .cpu
+                    .forward_layers_batch(&mut self.state, xs, il..il + run, pos0 as u32)
+                    .map_err(model_error)?;
+            }
+            il += run;
+        }
+        self.pos += t;
+        self.state.pos = self.pos as u32;
         Ok(())
     }
 
