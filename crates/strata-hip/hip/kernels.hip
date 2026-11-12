@@ -1823,6 +1823,29 @@ __global__ void k_route_ds2(const float* logits_all, const float* bias, int n, i
     }
 }
 
+// `lfm2moe` short convolution of one token (ADR 0035): `bcx` is the in-projection `[b | c | x]` (3 * e), `state` the window of the last
+// `l - 1` values of `b * x` per channel (`[k][e]`, oldest first), `conv_w` `l` taps per channel (channel-major). `y[ch] = c * (window . taps +
+// b * x * last tap)`; the window then slides by one position (each channel's column in place).
+__global__ void k_lfm2_conv(const float* bcx, const float* conv_w, float* state, float* y, int e, int l) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= e) {
+        return;
+    }
+    const float bx = bcx[ch] * bcx[2 * e + ch];
+    float acc = 0.0f;
+    for (int k = 0; k < l - 1; ++k) {
+        acc += state[size_t(k) * e + ch] * conv_w[size_t(ch) * l + k];
+    }
+    acc += bx * conv_w[size_t(ch) * l + l - 1];
+    y[ch] = bcx[e + ch] * acc;
+    for (int k = 0; k + 2 < l; ++k) {
+        state[size_t(k) * e + ch] = state[size_t(k + 1) * e + ch];
+    }
+    if (l >= 2) {
+        state[size_t(l - 2) * e + ch] = bx;
+    }
+}
+
 // gpt-oss prompt chunks (ADR 0034): `swiglu_oai` of every (token, slot) pair row with the expert biases, `gate`/`up` `[pair][nff]`, the
 // expert of pair p is `ids[p]`; and the weighted sum of the slots of every token plus the residual, `dn` `[pair][e]`, `wts` `[pair]`.
 __global__ void k_swiglu_oai_pairs(const float* gate, const float* up, const float* gate_b, const float* up_b, const int32_t* ids,
@@ -4552,6 +4575,14 @@ int strata_hip_swiglu_oai_ids(const float* gu, const float* gate_b, const float*
                               float* act, void* stream) {
     k_swiglu_oai_ids<<<dim3((nff + 255) / 256, used), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(gu, gate_b, up_b, ids,
                                                                                                     used, nff, act);
+    return int(hipGetLastError());
+}
+
+int strata_hip_lfm2_conv(const float* bcx, const float* conv_w, float* state, float* y, int e, int l, void* stream) {
+    if (e < 1 || l < 2) {
+        return int(hipErrorInvalidValue);
+    }
+    k_lfm2_conv<<<(e + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(bcx, conv_w, state, y, e, l);
     return int(hipGetLastError());
 }
 

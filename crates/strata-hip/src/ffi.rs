@@ -934,6 +934,15 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_lfm2_conv(
+        bcx: *const f32,
+        conv_w: *const f32,
+        state: *mut f32,
+        y: *mut f32,
+        e: c_int,
+        l: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_axpy_weight(
         out: *mut f32,
         tmp: *const f32,

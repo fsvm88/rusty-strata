@@ -1,0 +1,25 @@
+# 0035: HIP engines for the architectures added in the model-expansion queue (lfm2moe first)
+
+Status: accepted (user: "work autonomously through the list of open items"; open item 3). Updated as each engine lands.
+
+## Context
+Q2..Q5 added `bailingmoe3`, `granitehybrid`, `nemotron_h`, `lfm2moe` and `gemma4` on the CPU engine only. The ones that fit this card whole run at
+5 to 40 tok/s on the CPU engine. The pattern of ADRs 0031-0034 (fast mode only, whole model or leading layers on the device, native expert-indexed
+launches, device routing) applies; each architecture needs its own mixer kernels.
+
+## Decision
+One HIP engine per architecture in `strata-hip`, fast mode only (the engine refuses `STRATA_HIP_EXACT`, a KV window, a KV format other than f32 and
+routed expert kinds without a native expert-indexed kernel with `HipError::Unsupported`, so `--device auto` falls back to the CPU engine and
+`--device hip` reports why), the model on the device as a whole (no layer split: `plan_fit` refuses a model that does not fit), token-by-token
+prefill first (a batched prefill is a later step), tolerance against the CPU engine instead of bit identity, slot files in the CPU engine's format.
+
+## lfm2moe (built)
+`strata-hip/src/lfm2.rs` (`HipLfm2`): short-convolution layers (in-projection, `k_lfm2_conv` over a window of `l_cache - 1` values per channel,
+out-projection), attention layers (the existing QK-norm + rope kernel, a device f32 KV cache, the sink-softmax attention kernel with -inf sinks), dense
+leading FFNs, MoE FFNs through `k_route_ds2` (sigmoid or softmax gating, selection bias, normalised weights) and expert-indexed launches. No rollback
+(recurrent state), as for `qwen35moe`. Synthetic fixture with Q8_0 experts (`tiny_lfm2moe_q8`): 3.6e-4 of scale against the CPU engine over 40 tokens,
+a prefill, a slot round trip and a reset. LFM2.5-8B-A1B Q4_K_M, 24 of 24 layers on the device, 12288 MiB cap, one run: decode 254 tok/s (CPU engine
+27), prefill 176 to 274 tok/s (token by token); chat text coherent, equal to the CPU engine's for about 35 tokens.
+
+## Not done
+A batched prompt path for `lfm2moe`; the other architectures (below, as they land).

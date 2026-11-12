@@ -825,6 +825,11 @@ impl Mat {
             && self.cols.is_multiple_of(32)
     }
 
+    /// Whether the expert-indexed native launch ([`Self::matvec_slots`], [`Self::matvec_rows`] with ids) takes this routed matrix.
+    pub(crate) fn fast_ids_ok(&self) -> bool {
+        self.fast.as_ref().is_some_and(|f| f.ids.is_some())
+    }
+
     /// Whether a token-batched call of up to the chunk rows runs without an exact scratch of 16 rows: a native plain matrix, the fast F32
     /// matvec, or a float kind's row kernel (which reads the f32 activation directly).
     pub(crate) fn fast_rows_ok(&self) -> bool {

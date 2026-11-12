@@ -2447,6 +2447,16 @@ pub fn tiny_nemotron_h_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
 /// vocabulary [`N_VOCAB`]. `extra` adds metadata (`tokenizer.*` and `general.*` as they are, other keys get the `lfm2moe.`
 /// prefix).
 pub fn tiny_lfm2moe_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
+    tiny_lfm2moe_impl(seed, extra, false)
+}
+
+/// [`tiny_lfm2moe_with`] with the routed expert stacks stored as Q8_0 (signed quants), so a device engine runs them through its quantised
+/// expert-indexed kernels (ADR 0035).
+pub fn tiny_lfm2moe_q8(seed: u64) -> Vec<u8> {
+    tiny_lfm2moe_impl(seed, &[], true)
+}
+
+fn tiny_lfm2moe_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8> {
     let mut r = Rng(seed | 1);
     let kv = |k: &str, v: Value| (k.to_owned(), v);
     let p = |s: &str| format!("lfm2moe.{s}");
@@ -2490,6 +2500,15 @@ pub fn tiny_lfm2moe_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
     let mut ts: Vec<TensorSpec> = Vec::new();
     let mut add = |name: String, dims: &[u64], r: &mut Rng, scale: f32, offset: f32| {
         let n: usize = dims.iter().product::<u64>() as usize;
+        if q8 && name.ends_with("_exps.weight") {
+            ts.push(TensorSpec {
+                name,
+                dims: dims.to_vec(),
+                ty: GgmlType::Q8_0,
+                data: q8_signed_bytes(r, n),
+            });
+            return;
+        }
         ts.push(TensorSpec {
             name,
             dims: dims.to_vec(),

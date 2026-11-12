@@ -18,6 +18,7 @@ pub mod expert_place;
 mod gemm;
 pub mod gptoss;
 mod kvfmt;
+pub mod lfm2;
 pub use batch::{RowSel, RowsAct};
 pub use expert_place::{DEFAULT_SEGMENT_BYTES, MIN_SEGMENT_BYTES};
 pub use kvfmt::KvSide;
@@ -2708,6 +2709,42 @@ impl Hip {
                 tiles.ptr,
                 n_tiles.ptr.cast(),
                 max_tiles as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The `lfm2moe` short convolution of one token: `bcx` is the in-projection `[b | c | x]` (`3 * e`), `state` the window of the last `l - 1`
+    /// values of `b * x` per channel (`[k][e]`, updated in place), `conv_w` `l` taps per channel; `y` gets `e` values.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a window under two taps or buffers that are too small; [`HipError::Hip`] on a launch failure.
+    pub fn lfm2_conv(
+        &self,
+        bcx: &Buffer,
+        conv_w: &Buffer,
+        state: &Buffer,
+        y: &Buffer,
+        e: usize,
+        l: usize,
+    ) -> Result<(), HipError> {
+        if l < 2
+            || bcx.bytes < 3 * e * 4
+            || conv_w.bytes < e * l * 4
+            || state.bytes < (l - 1) * e * 4
+            || y.bytes < e * 4
+        {
+            return Err(HipError::Invalid("lfm2 conv scratch too small".into()));
+        }
+        // SAFETY: the sizes are checked above.
+        check("lfm2_conv", unsafe {
+            ffi::strata_hip_lfm2_conv(
+                bcx.ptr.cast(),
+                conv_w.ptr.cast(),
+                state.ptr.cast(),
+                y.ptr.cast(),
+                e as i32,
+                l as i32,
                 self.stream,
             )
         })
