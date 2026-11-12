@@ -294,6 +294,35 @@ impl<'a> Spec<'a> {
                     },
                 )
             }
+            // the dense `qwen3` (Qwen3-4B/8B/14B/32B): every layer is a one-expert "MoE" with a constant router (zero rows: softmax over
+            // one expert is 1.0), the dense gate, up and down matrices as the expert stacks
+            Arch::Qwen3 => {
+                let hp = Qwen3Moe::load(set)?.hp.clone();
+                let n = hp.n_layer;
+                Self::build(
+                    set,
+                    arch,
+                    n,
+                    Common {
+                        n_vocab: hp.n_vocab,
+                        n_embd: hp.n_embd,
+                        n_head: hp.n_head,
+                        n_kv_head: hp.n_head_kv,
+                        head_dim: hp.head_dim,
+                        n_expert: 1,
+                        n_used: 1,
+                        expert_ffn: hp.n_ff,
+                        shared_ffn: 0,
+                        eps: hp.eps,
+                        rope_base: hp.rope_base,
+                        attn: AttnArch {
+                            rope: RopeStyle::Neox,
+                            qk_norm: true,
+                        },
+                        norm: true,
+                    },
+                )
+            }
             Arch::Qwen2Moe => {
                 let hp = Qwen2Moe::load(set)?.hp.clone();
                 let n = hp.n_layer;
@@ -389,7 +418,22 @@ impl<'a> Spec<'a> {
                 kind_of(&name, ty)
             };
             let data = |s: &str| -> Result<&'a [u8], LoadError> { Ok(tensor(set, &t(s))?.1) };
-            let (router, router_type) = router_of(set, &t("ffn_gate_inp.weight"), ne * e)?;
+            let dense = arch == Arch::Qwen3;
+            let (router, router_type) = if dense {
+                (Cow::Owned(vec![0u8; ne * e * 4]), RouterType::F32)
+            } else {
+                router_of(set, &t("ffn_gate_inp.weight"), ne * e)?
+            };
+            // a dense layer's gate, up and down are its one expert's stacks
+            let (gate_n, up_n, down_n) = if dense {
+                ("ffn_gate.weight", "ffn_up.weight", "ffn_down.weight")
+            } else {
+                (
+                    "ffn_gate_exps.weight",
+                    "ffn_up_exps.weight",
+                    "ffn_down_exps.weight",
+                )
+            };
             let shared = if nsh > 0 {
                 Some(SharedSpec {
                     gate_inp: f32_of(set, &t("ffn_gate_inp_shexp.weight"), e)?,
@@ -434,14 +478,10 @@ impl<'a> Spec<'a> {
                 },
                 router,
                 router_type,
-                gate: data("ffn_gate_exps.weight")?,
-                up: data("ffn_up_exps.weight")?,
-                down: data("ffn_down_exps.weight")?,
-                expert_kinds: [
-                    kind("ffn_gate_exps.weight")?,
-                    kind("ffn_up_exps.weight")?,
-                    kind("ffn_down_exps.weight")?,
-                ],
+                gate: data(gate_n)?,
+                up: data(up_n)?,
+                down: data(down_n)?,
+                expert_kinds: [kind(gate_n)?, kind(up_n)?, kind(down_n)?],
                 shared,
             });
         }

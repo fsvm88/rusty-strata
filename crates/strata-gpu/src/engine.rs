@@ -790,7 +790,7 @@ impl<'a> CpuModel<'a> {
     fn load(set: &'a GgufSet, arch: Arch) -> Result<Self, EngineError> {
         let load = |e: ModelError| EngineError::Load(LoadError::Model(e));
         Ok(match arch {
-            Arch::Qwen3Moe => Self::Qwen3Moe(Qwen3Moe::load(set).map_err(load)?),
+            Arch::Qwen3Moe | Arch::Qwen3 => Self::Qwen3Moe(Qwen3Moe::load(set).map_err(load)?),
             Arch::Qwen2Moe => Self::Qwen2Moe(Qwen2Moe::load(set).map_err(load)?),
             Arch::Mixtral => Self::Mixtral(Mixtral::load(set).map_err(load)?),
             other => {
@@ -1482,7 +1482,7 @@ impl<'a> HybridEngine<'a> {
     /// [`EngineError::SequenceFailed`] when an earlier error left the sequence failed (D7): reset first.
     pub fn truncate_to(&mut self, n: usize) -> Result<(), EngineError> {
         match self.arch {
-            Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral => {}
+            Arch::Qwen3Moe | Arch::Qwen3 | Arch::Qwen2Moe | Arch::Mixtral => {}
             other => {
                 return Err(EngineError::Gpu(GpuError::Unsupported(format!(
                     "{} has recurrent state; truncate_to is for the attention-only engines (S19-R101)",
@@ -1531,7 +1531,7 @@ impl<'a> HybridEngine<'a> {
         let state = self.slot_state(gpu)?;
         let id = self.set.model_id().to_string();
         Ok(match self.arch {
-            Arch::Qwen3Moe => Slot::encode_qwen3(&id, &self.history, &state, logits),
+            Arch::Qwen3Moe | Arch::Qwen3 => Slot::encode_qwen3(&id, &self.history, &state, logits),
             Arch::Qwen2Moe => Slot::encode_qwen2(&id, &self.history, &state, logits),
             Arch::Mixtral => Slot::encode_mixtral(&id, &self.history, &state, logits),
             other => {
@@ -1565,7 +1565,9 @@ impl<'a> HybridEngine<'a> {
         let ids = slot.ids.clone();
         let logits = slot.logits.clone();
         let state = match self.arch {
-            Arch::Qwen3Moe => slot.into_qwen3_shape(self.n, self.head_dim, self.n_kv_head),
+            Arch::Qwen3Moe | Arch::Qwen3 => {
+                slot.into_qwen3_shape(self.n, self.head_dim, self.n_kv_head)
+            }
             Arch::Qwen2Moe => slot.into_qwen2_shape(self.n, self.head_dim, self.n_kv_head),
             Arch::Mixtral => slot.into_mixtral_shape(self.n, self.head_dim, self.n_kv_head),
             other => {
@@ -1735,7 +1737,7 @@ impl<'a> HybridEngine<'a> {
     /// the device and CPU errors of the run.
     pub fn window_logits(&mut self, gpu: &Gpu, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
         match self.arch {
-            Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral => {}
+            Arch::Qwen3Moe | Arch::Qwen3 | Arch::Qwen2Moe | Arch::Mixtral => {}
             other => {
                 return Err(EngineError::Gpu(GpuError::Unsupported(format!(
                     "{} has recurrent state; window logits are for the attention-only engines (S19-R114)",

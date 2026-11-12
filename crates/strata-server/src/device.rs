@@ -334,7 +334,11 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
     let arch = architecture(req.path)?;
     // S07-R005: the KV residency window is the dense attention-only engines' cache; the recurrent engines keep their
     // own KV state and have no window path.
-    if req.kv_resident.is_some() && !matches!(arch, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral)
+    if req.kv_resident.is_some()
+        && !matches!(
+            arch,
+            Arch::Qwen3Moe | Arch::Qwen3 | Arch::Qwen2Moe | Arch::Mixtral
+        )
     {
         return Err(Refusal::Option(format!(
             "a KV residency window on {} (no windowed KV path on the recurrent engines, S07-R005)",
@@ -354,7 +358,13 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
     // taken at the window's start, because their state has nothing to truncate.
     if !matches!(
         arch,
-        Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral | Arch::Qwen4Exp | Arch::Qwen35Moe
+        Arch::Qwen3Moe
+            | Arch::Qwen3
+            | Arch::Qwen2Moe
+            | Arch::Mixtral
+            | Arch::Qwen4Exp
+            | Arch::Qwen35Moe
+            | Arch::Qwen35
     ) {
         return Err(Refusal::Architecture(format!(
             "{} has no device path yet",

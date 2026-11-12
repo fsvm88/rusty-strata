@@ -713,20 +713,48 @@ pub(crate) fn load_moe(
 ) -> Result<(MoeBlock, u64), Layer4Error> {
     let t = |s: &str| format!("blk.{il}.{s}");
     let (e, ne, ff, shared_n) = (shape.n_embd, shape.n_expert, shape.ffn, shape.shared_ffn);
-    let router_n = t("ffn_gate_inp.weight");
-    check_dims(set, &router_n, &[e as u64, ne as u64])?;
-    let (rty, rdata) = raw(set, &router_n)?;
+    // a dense layer (`qwen35`: no router, plain `ffn_gate`/`ffn_up`/`ffn_down`) is a one-expert block with a zero router (softmax over one
+    // expert is 1.0), its dense matrices as the expert stacks
+    let dense = set.tensor_info(&t("ffn_gate_inp.weight")).is_none()
+        && set.tensor_info(&t("ffn_gate.weight")).is_some();
+    let zero_router;
+    let (rty, rdata): (GgmlType, &[u8]) = if dense {
+        zero_router = vec![0u8; ne * e * 4];
+        (GgmlType::F32, &zero_router[..])
+    } else {
+        let router_n = t("ffn_gate_inp.weight");
+        check_dims(set, &router_n, &[e as u64, ne as u64])?;
+        raw(set, &router_n)?
+    };
     if rty != GgmlType::F32 {
         return Err(Layer4Error::Unsupported(format!(
-            "tensor {router_n} has type {rty:?}; the device's router takes F32 only"
+            "tensor {} has type {rty:?}; the device's router takes F32 only",
+            t("ffn_gate_inp.weight")
         )));
     }
-    let gate_exps = t("ffn_gate_exps.weight");
-    let up_exps = t("ffn_up_exps.weight");
-    let down_exps = t("ffn_down_exps.weight");
-    check_dims(set, &gate_exps, &[e as u64, ff as u64, ne as u64])?;
-    check_dims(set, &up_exps, &[e as u64, ff as u64, ne as u64])?;
-    check_dims(set, &down_exps, &[ff as u64, e as u64, ne as u64])?;
+    let (gate_exps, up_exps, down_exps) = if dense {
+        (
+            t("ffn_gate.weight"),
+            t("ffn_up.weight"),
+            t("ffn_down.weight"),
+        )
+    } else {
+        (
+            t("ffn_gate_exps.weight"),
+            t("ffn_up_exps.weight"),
+            t("ffn_down_exps.weight"),
+        )
+    };
+    let dims = |a: usize, b: usize| -> Vec<u64> {
+        if dense {
+            vec![a as u64, b as u64]
+        } else {
+            vec![a as u64, b as u64, ne as u64]
+        }
+    };
+    check_dims(set, &gate_exps, &dims(e, ff))?;
+    check_dims(set, &up_exps, &dims(e, ff))?;
+    check_dims(set, &down_exps, &dims(ff, e))?;
     let (gty, gdata) = raw(set, &gate_exps)?;
     let (uty, udata) = raw(set, &up_exps)?;
     let (dty, ddata) = raw(set, &down_exps)?;

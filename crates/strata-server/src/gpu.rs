@@ -289,7 +289,7 @@ impl GpuBackedEngine {
         let set = GgufSet::open(path).map_err(|e| file_err(&e))?;
         set.check_complete().map_err(|e| file_err(&e))?;
         let arch = Arch::from_gguf(&set).map_err(|e| Refusal::Architecture(e.to_string()))?;
-        let gpu = if matches!(arch, Arch::Qwen4Exp | Arch::Qwen35Moe) {
+        let gpu = if matches!(arch, Arch::Qwen4Exp | Arch::Qwen35Moe | Arch::Qwen35) {
             Adapter::Leaked(Box::leak(Box::new(gpu)))
         } else {
             Adapter::Owned(Box::new(gpu))
@@ -576,7 +576,7 @@ impl GpuBackedEngine {
         let split = self.options.split;
         let gpu = self.gpu.get();
         let live = match self.arch {
-            Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral => {
+            Arch::Qwen3Moe | Arch::Qwen3 | Arch::Qwen2Moe | Arch::Mixtral => {
                 // ADR 0018 slice 4: with `device.expert_cache_mib`, the last device layer keeps only its hottest experts
                 // and the host completes the rest (correctness path, readbacks per token)
                 let mut d = match (self.options.expert_cache_bytes, self.options.kv_resident) {
@@ -617,7 +617,7 @@ impl GpuBackedEngine {
                         .map_err(refusal)?,
                 ))
             }
-            Arch::Qwen35Moe => {
+            Arch::Qwen35Moe | Arch::Qwen35 => {
                 // `open` leaks the adapter of a qwen35moe model, so this borrow is `'static` (S19-R099)
                 let Adapter::Leaked(gpu) = self.gpu else {
                     return Err(Refusal::Failed(
@@ -630,9 +630,7 @@ impl GpuBackedEngine {
                 ))
             }
             // `choose` refuses gpt-oss and the dense families before this point (S17e-R011, S17-R008); this arm keeps the match exhaustive
-            Arch::Qwen3
-            | Arch::Qwen35
-            | Arch::Bailingmoe3
+            Arch::Bailingmoe3
             | Arch::Granitehybrid
             | Arch::NemotronHMoe
             | Arch::Lfm2Moe

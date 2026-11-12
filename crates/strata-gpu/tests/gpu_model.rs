@@ -206,6 +206,33 @@ fn qwen3moe_f32_stream_matches_the_cpu_engine() {
     assert_eq!(s.agree + s.flips, 24);
 }
 
+// covers S19-R047
+// covers S19-R056
+#[test]
+fn a_dense_qwen3_runs_as_one_expert_layers_and_matches_the_cpu_engine() {
+    // queue item Q1b on wgpu: the dense `qwen3` FFN is the one routed "expert" of the layer (a zero router: softmax over one expert is 1.0),
+    // the dense gate, up and down as the expert stacks; F32 weights and Q8_0 weights with the quantised embedding and head
+    let Some(gpu) =
+        gpu_or_skip("a_dense_qwen3_runs_as_one_expert_layers_and_matches_the_cpu_engine")
+    else {
+        return;
+    };
+    let f32_cfg = Cfg {
+        dense: true,
+        ..Cfg::base(Family::Qwen3Moe, 0x3B_0201)
+    };
+    let s = parity(&gpu, &f32_cfg, 24, 1e-3, 1e-3, 0);
+    assert_eq!(s.agree + s.flips, 24);
+    let q8_cfg = Cfg {
+        dense: true,
+        weight: GgmlType::Q8_0,
+        embed: GgmlType::Q8_0,
+        ..Cfg::base(Family::Qwen3Moe, 0x3B_0202)
+    };
+    let s = parity(&gpu, &q8_cfg, 24, 2e-2, 5e-2, 2);
+    assert_eq!(s.agree + s.flips, 24);
+}
+
 // covers S19-R048
 // covers S19-R050
 // covers S19-R056

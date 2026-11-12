@@ -158,6 +158,17 @@ impl Layer35 {
 /// The MoE shape of a qwen35moe model: the routed and shared widths, the top-k, and the route renormalisation the
 /// engine's layer uses (`moe_forward`, `norm = true`).
 pub(crate) fn moe_shape(hp: &Hparams) -> MoeBlockShape {
+    if hp.n_expert == 0 {
+        // the dense `qwen35`: one expert of the dense width, always selected
+        return MoeBlockShape {
+            n_embd: hp.n_embd,
+            n_expert: 1,
+            n_used: 1,
+            ffn: hp.n_ff,
+            shared_ffn: 0,
+            norm: true,
+        };
+    }
     MoeBlockShape {
         n_embd: hp.n_embd,
         n_expert: hp.n_expert,
