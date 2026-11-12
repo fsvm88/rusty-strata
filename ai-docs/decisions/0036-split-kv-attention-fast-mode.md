@@ -69,8 +69,10 @@ core, about 15 tok/s, before), prefill 317 to 369 (f32 362). The legacy `attn_kv
   per-chunk weight dequantisation drops from 8 to 6 passes): 3345 and 3290 tok/s, within noise. Reverted. The 116 ms of fp16 weight dequantisation per
   prefill is already near the bandwidth bound per matrix (one pass over each quantised weight and one fp16 write); removing it needs a cache of
   dequantised weights (about 8 GB for this model) or a fused dequantising GEMM, neither worth the memory or the work here.
-- **Sharing the Q8_1 activation quantisation** between the q/k/v (and gate/up) matvecs of a decode step: estimated from the launch counts
-  (about 100 of 900 launches per token, about 2.5% of a Qwen3-Coder-30B token), not built.
+- **Sharing the Q8_1 activation quantisation** between the q/k/v matvecs of a decode step (`Mat::matvec_shared`: quantise once into the first
+  matrix's scratch, then `strata_hip_mmvq_q81` per matrix; bit-identical, tests green): decode 105.7 vs 106.0 tok/s on Qwen3-4B and 102.3 vs 102.6 on
+  Qwen3-Coder-30B IQ2_XXS (3 reps, 64-token prompt), no gain. The launch queue hides the small kernels, so the earlier launch-count estimate
+  (about 2.5%) was wrong: decode is bound by the large matvecs, not by launch gaps. Reverted.
 - **The V3.2 indexer on the device** was not built: the only real V3.2 files are the 161 GB `UD-TQ1_0` and a 16 GB 4-layer Q8_0 file, neither of
   which a layer-split run on this card makes faster than the CPU engine's disk-bound path, and a synthetic-only device path would add risk with no measurable gain.
 
