@@ -706,6 +706,12 @@ impl<'a> HipMoe<'a> {
                     n_head: shape.n_head,
                     context: shape.context,
                     q8_n: shape.q8_n,
+                    // a dense model batches big prompt chunks through the fp16 GEMM (ADR 0030); the routed paths stay at 16
+                    rows: if hp.dense {
+                        hip.chunk_rows()
+                    } else {
+                        CHUNK_ROWS
+                    },
                 },
             )?)
         } else {

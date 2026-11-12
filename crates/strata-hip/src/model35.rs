@@ -672,6 +672,17 @@ impl<'a> HipQwen35<'a> {
             hp: h,
             pos: 0,
         };
+        if model.hp.dense {
+            // the one expert of a dense layer: id 0, weight 1.0, for every row and slot (the router is skipped)
+            let hip = &model.hip;
+            let ones = |b: &Buffer| vec![1.0f32; b.bytes / 4];
+            hip.upload(&model.work.ids, &vec![0u8; model.work.ids.bytes])?;
+            hip.upload_f32(&model.work.wts, &ones(&model.work.wts))?;
+            if let Some(c) = &model.chunk {
+                hip.upload(&c.ids, &vec![0u8; c.ids.bytes])?;
+                hip.upload_f32(&c.wts, &ones(&c.wts))?;
+            }
+        }
         model.reset();
         Ok(model)
     }
@@ -1102,8 +1113,10 @@ fn moe_forward(
     route: Option<(&RouteCounts, usize)>,
 ) -> Result<(), HipError> {
     let q8 = Some((&w.q8d, &w.q8s));
-    moe.router.matvec(hip, None, &w.cur, q8, &w.logits)?;
-    hip.router(&w.logits, s.experts, used, true, &w.probs, &w.ids, &w.wts)?;
+    if !moe.dense {
+        moe.router.matvec(hip, None, &w.cur, q8, &w.logits)?;
+        hip.router(&w.logits, s.experts, used, true, &w.probs, &w.ids, &w.wts)?;
+    }
     if let Some((r, il)) = route {
         r.note(hip, il, &w.ids, 1, used)?;
     }
@@ -1368,8 +1381,14 @@ struct Chunk35 {
 
 impl Chunk35 {
     fn new(hip: &Hip, s: &Shape35, hp: &Hp35) -> Result<Self, HipError> {
-        let per_row = (s.context + CHUNK_ROWS) * s.n_head * 4;
-        let cap = ((128usize << 20) / per_row.max(1)).clamp(1, CHUNK_ROWS);
+        // a dense model batches big prompt chunks through the fp16 GEMM (ADR 0030); the routed paths stay at 16
+        let rows = if hp.dense {
+            hip.chunk_rows()
+        } else {
+            CHUNK_ROWS
+        };
+        let per_row = (s.context + rows) * s.n_head * 4;
+        let cap = ((128usize << 20) / per_row.max(1)).clamp(1, rows);
         let f = |n: usize| f32_buffer(hip, n * cap);
         let ff = hp.n_ff_exp.max(hp.n_ff_shexp);
         let wide = s.q8_n.max(s.qdim * 2);
@@ -1643,11 +1662,14 @@ impl HipQwen35<'_> {
             hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
             let q8a = Some((&c.q8a_d, &c.q8a_s));
             let moe = &layer.moe;
-            moe.router
-                .matvec_rows(hip, None, &c.cur, q8a, &c.logits, n)?;
-            hip.router_rows(
-                &c.logits, s.experts, s.used, true, &c.probs, &c.ids, &c.wts, n,
-            )?;
+            // a dense layer's one expert is always selected with weight one: the ids and weights are constants set at load
+            if !hp.dense {
+                moe.router
+                    .matvec_rows(hip, None, &c.cur, q8a, &c.logits, n)?;
+                hip.router_rows(
+                    &c.logits, s.experts, s.used, true, &c.probs, &c.ids, &c.wts, n,
+                )?;
+            }
             if let Some(r) = &self.routes {
                 r.note(hip, il, &c.ids, n, s.used)?;
             }

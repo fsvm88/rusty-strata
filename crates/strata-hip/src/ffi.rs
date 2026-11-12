@@ -88,6 +88,31 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_dequant_supported(kind: c_int) -> c_int;
+    pub(crate) fn strata_hip_dequant_f16(
+        kind: c_int,
+        w: *const c_void,
+        out: *mut c_void,
+        total: usize,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_f32_to_f16(
+        x: *const f32,
+        out: *mut c_void,
+        n: usize,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_blas_create(out: *mut *mut c_void, stream: HipStream) -> c_int;
+    pub(crate) fn strata_hip_blas_destroy(h: *mut c_void);
+    pub(crate) fn strata_hip_gemm_f16(
+        h: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        a: *const c_void,
+        b: *const c_void,
+        c: *mut c_void,
+    ) -> c_int;
     pub(crate) fn strata_hip_mmvq_supported(ty: c_int) -> c_int;
     pub(crate) fn strata_hip_mmvq_ids_supported(ty: c_int) -> c_int;
     pub(crate) fn strata_hip_mmvq_ids_f32(

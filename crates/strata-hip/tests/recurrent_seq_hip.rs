@@ -726,3 +726,39 @@ fn a_dense_qwen35_runs_on_the_device_and_matches_the_cpu_engine() {
     }
     let _ = std::fs::remove_file(&p);
 }
+
+// covers S11-R013
+#[test]
+fn a_128_wide_gdn_head_through_the_batched_prefill_matches_the_cpu_engine_bit_for_bit() {
+    // the register-resident delta kernel (ADR 0030 follow-up) serves 128-wide heads, the real Qwen3.5 shape; the rest of
+    // the fixtures use 32. Whole model on the device, a 7-token prefill (the rows kernel), then one decode step.
+    if hip_or_skip().is_none() {
+        return;
+    }
+    let cfg = Cfg35 {
+        state: 128,
+        groups: 2,
+        nv: 4,
+        dense: true,
+        ..Cfg35::base(47, Kinds4::a(), GgmlType::Bf16)
+    };
+    let p = std::env::temp_dir().join(format!("strata-hip-gdn128-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen35::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let cpu = strata_engine::model::Qwen35Moe::load(&set).expect("cpu");
+    let mut st = cpu.new_state();
+    let mut want = Vec::new();
+    for &t in &SEQ[..8] {
+        want = cpu.forward(&mut st, t, None).unwrap();
+    }
+    let mut m = HipQwen35::load_split(Hip::open().unwrap(), &set, 16, cfg.n_layer).unwrap();
+    m.prefill(&SEQ[..7]).unwrap();
+    let got = m.forward(SEQ[7]).unwrap();
+    let bad = got
+        .iter()
+        .zip(&want)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    assert_eq!(bad, 0, "{bad} logits differ from the CPU engine");
+    let _ = std::fs::remove_file(&p);
+}

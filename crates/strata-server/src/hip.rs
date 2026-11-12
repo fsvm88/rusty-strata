@@ -710,7 +710,7 @@ pub struct HipEngine {
 }
 
 /// Prompt tokens read per `prefill` call, so a cancel is seen between pieces.
-const PREFILL_PIECE: usize = 64;
+const PREFILL_PIECE: usize = 256;
 
 /// Decoding options of the HIP engine.
 #[derive(Debug, Clone, Default)]

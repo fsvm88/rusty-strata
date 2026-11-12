@@ -107,3 +107,12 @@ int strata_hip_indexer_append_rows(float* raw, const float* k, int pos0, int dim
 int strata_hip_rms_norm_fast_rows(const float* x, const float* w, int n, float eps, float* out, int rows, void* stream) { (void)x; (void)w; (void)n; (void)eps; (void)out; (void)rows; (void)stream; return STUB; }
 int strata_hip_router_fast_rows(const float* logits, int n, int k, int norm, float* probs, int* ids, float* wts, int rows, void* stream) { (void)logits; (void)n; (void)k; (void)norm; (void)probs; (void)ids; (void)wts; (void)rows; (void)stream; return STUB; }
 int strata_hip_matvec_f32_fast_rows(const float* w, const float* x, float* y, int n_in, int n_out, int rows, void* stream) { (void)w; (void)x; (void)y; (void)n_in; (void)n_out; (void)rows; (void)stream; return STUB; }
+
+int strata_hip_dequant_supported(int kind) { (void)kind; return 0; }
+int strata_hip_dequant_f16(int kind, const void* w, void* out, size_t total, void* stream) { (void)kind; (void)w; (void)out; (void)total; (void)stream; return STUB; }
+int strata_hip_f32_to_f16(const float* x, void* out, size_t n, void* stream) { (void)x; (void)out; (void)n; (void)stream; return STUB; }
+
+int strata_hip_blas_create(void** out, void* stream) { (void)out; (void)stream; return STUB; }
+void strata_hip_blas_destroy(void* h) { (void)h; }
+int strata_hip_gemm_f16(void* h, int m, int n, int k, const void* a, const void* b, void* c) { (void)h; (void)m; (void)n; (void)k; (void)a; (void)b; (void)c; return STUB; }
+

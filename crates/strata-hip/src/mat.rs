@@ -903,9 +903,10 @@ impl Mat {
         ntok: usize,
         broadcast: bool,
     ) -> Result<(), HipError> {
-        if ntok == 0 || ntok > CHUNK_ROWS {
+        let limit = CHUNK_ROWS.max(hip.chunk_rows());
+        if ntok == 0 || ntok > limit {
             return Err(HipError::Invalid(format!(
-                "{ntok} token rows outside 1..={CHUNK_ROWS}"
+                "{ntok} token rows outside 1..={limit}"
             )));
         }
         if experts.is_none() && self.table.is_some() {
@@ -958,8 +959,16 @@ impl Mat {
             !broadcast || ntok == 1,
             self.buf.bytes / self.per_expert.max(1),
         ) {
-            // fast mode: up to eight rows per native launch (ADR 0029). A fast matrix is a plain one-expert tensor, so any
-            // expert ids a dense layer passes are all 0 and the rows read the same weights
+            // fast mode: up to eight rows per native launch (ADR 0029), or for a big batch the fp16 GEMM (ADR 0030). A fast
+            // matrix is a plain one-expert tensor, so any expert ids a dense layer passes are all 0 and the rows read the
+            // same weights
+            if ntok >= crate::gemm::MIN_ROWS
+                && hip
+                    .gemm_f16(self.kind, &self.buf, 0, x, y, self.cols, self.rows, ntok)
+                    .is_ok()
+            {
+                return Ok(());
+            }
             let mut done = 0;
             while done < ntok {
                 let n = (ntok - done).min(8);
@@ -1219,13 +1228,15 @@ pub(crate) struct ChunkDims {
     pub(crate) n_head: usize,
     pub(crate) context: usize,
     pub(crate) q8_n: usize,
+    /// Token rows a launch may carry at most ([`CHUNK_ROWS`], or `Hip::chunk_rows` for a dense model on the GEMM path).
+    pub(crate) rows: usize,
 }
 
 impl ChunkWork {
     pub(crate) fn new(hip: &Hip, w: &ChunkDims) -> Result<Self, HipError> {
         // the attention scores of a chunk: rows x heads x (context + rows) values; keep them under 128 MiB
-        let per_row = (w.context + CHUNK_ROWS) * w.n_head * 4;
-        let cap = ((128usize << 20) / per_row.max(1)).clamp(1, CHUNK_ROWS);
+        let per_row = (w.context + w.rows) * w.n_head * 4;
+        let cap = ((128usize << 20) / per_row.max(1)).clamp(1, w.rows);
         let f = |n: usize| f32_buffer(hip, n * cap);
         let pairs = w.used * cap;
         Ok(Self {

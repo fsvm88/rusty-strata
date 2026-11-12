@@ -71,7 +71,7 @@ fn main() {
     }
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let arch = arch();
-    let sources = ["native_mmvq.cu", "iq_kernels.cu", "kernels.hip"];
+    let sources = ["native_mmvq.cu", "iq_kernels.cu", "kernels.hip", "blas.hip"];
     let mut objects = Vec::new();
     for src in sources {
         let obj = out.join(format!("{src}.o"));
@@ -98,20 +98,24 @@ fn main() {
             "-DSTRATA_USE_HIP=1",
             "-D__HIP_PLATFORM_AMD__=1",
             "-D__HIP_ROCclr__=1",
-            "-I",
-            "hip/ggml",
-            "-I",
-            "hip/include",
-            "-I",
-            "hip/include/strata/hip_compat",
-            "-I",
-            "hip",
-            "-include",
-            "hip/include/strata/hip_compat/cuda_runtime.h",
-            "-c",
-            &format!("hip/{src}"),
-            "-o",
         ]);
+        if src == "blas.hip" {
+            // no compatibility shims: the hipBLASLt headers conflict with them
+        } else {
+            cmd.args([
+                "-I",
+                "hip/ggml",
+                "-I",
+                "hip/include",
+                "-I",
+                "hip/include/strata/hip_compat",
+                "-I",
+                "hip",
+                "-include",
+                "hip/include/strata/hip_compat/cuda_runtime.h",
+            ]);
+        }
+        cmd.args(["-c", &format!("hip/{src}"), "-o"]);
         cmd.arg(&obj);
         let status = cmd
             .status()
@@ -135,6 +139,9 @@ fn main() {
         root.join("lib").display()
     );
     println!("cargo:rustc-link-lib=dylib=amdhip64");
+    // the prefill GEMM (ADR 0030) calls rocBLAS, part of the same ROCm install
+    println!("cargo:rustc-link-lib=dylib=rocblas");
+    println!("cargo:rustc-link-lib=dylib=hipblaslt");
     println!("cargo:rustc-link-lib=dylib=stdc++");
     println!("cargo:rustc-link-lib=dylib=m");
     println!("cargo:rustc-cfg=hip_backend");

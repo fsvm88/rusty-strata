@@ -1020,6 +1020,73 @@ __global__ void k_gdn_delta_rows(float* state, const float* conv, int q_off, int
     }
 }
 
+// `dot_f32_order` for a row held in registers (n = 128: four full 32-blocks, no tail), the same operations in the same order.
+__device__ __forceinline__ float dot_f32_order_regs128(const float (&a)[128], const float* b) {
+    float acc[4][8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            acc[j][l] = 0.0f;
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 128; i += 32) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int at = i + j * 8 + l;
+                acc[j][l] = fmaf(a[at], b[at], acc[j][l]);
+            }
+        }
+    }
+    float r[8];
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        r[l] = fadd(fadd(acc[0][l], acc[2][l]), fadd(acc[1][l], acc[3][l]));
+    }
+    return fadd(fadd(fadd(r[0], r[4]), fadd(r[1], r[5])), fadd(fadd(r[2], r[6]), fadd(r[3], r[7])));
+}
+
+// The delta-rule recurrence of `k_gdn_delta_rows` for a 128-wide head with the state row of each thread kept in registers
+// across all the token rows (one global read and write of the state per call instead of per token): the arithmetic is the
+// same operation for operation, so the result is bit-identical.
+__global__ void k_gdn_delta_rows_regs(float* state, const float* conv, int q_off, int k_off, int v_off, int stride,
+                                      const float* g, const float* beta, float* out, int n_v, int n_k, int rows) {
+    const int h = blockIdx.x;
+    const int j = threadIdx.x;  // 128 threads, one state row each
+    float* srow = state + size_t(h) * 128 * 128 + size_t(j) * 128;
+    const int kh = h % n_k;
+    float row[128];
+    #pragma unroll
+    for (int i = 0; i < 128; ++i) {
+        row[i] = srow[i];
+    }
+    for (int r = 0; r < rows; ++r) {
+        const float* cr = conv + size_t(r) * size_t(stride);
+        const float* kk = cr + k_off + size_t(kh) * 128;
+        const float* qh = cr + q_off + size_t(kh) * 128;
+        const float* vv = cr + v_off;
+        const float decay = expf_libm(g[size_t(r) * size_t(n_v) + h]);
+        #pragma unroll
+        for (int i = 0; i < 128; ++i) {
+            row[i] = fmul(row[i], decay);
+        }
+        const float sk = dot_f32_order_regs128(row, kk);
+        const float d = fmul(fadd(vv[size_t(h) * 128 + size_t(j)], -sk), beta[size_t(r) * size_t(n_v) + h]);
+        #pragma unroll
+        for (int i = 0; i < 128; ++i) {
+            row[i] = fadd(row[i], fmul(kk[i], d));
+        }
+        out[(size_t(r) * size_t(n_v) + size_t(h)) * 128 + size_t(j)] = dot_f32_order_regs128(row, qh);
+    }
+    #pragma unroll
+    for (int i = 0; i < 128; ++i) {
+        srow[i] = row[i];
+    }
+}
+
 // The CPU's `gated_head_norm`: per-head RMS norm with `norm`, then `* silu(z)`.
 __global__ void k_gdn_norm_gate(const float* o, const float* z_in, const float* norm, float eps, int n_v, int hd,
                                 int sigmoid_gate, float* out) {
@@ -3162,6 +3229,97 @@ __global__ void k_matvec_f32_fast(const float* w, const float* x_all, float* y_a
     }
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// Weight dequantisation to fp16 for the prefill GEMM (ADR 0030). One thread per output element; the formulas are ggml's
+// `dequantize_row_*` (the CPU's `dequantize_row`, bit-identical to ggml on the fixtures), the result rounded to binary16.
+// ---------------------------------------------------------------------------------------------------------------
+
+__device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, float* d, float* m) {
+    if (j < 4) {
+        *d = float(q[j] & 63);
+        *m = float(q[j + 4] & 63);
+    } else {
+        *d = float((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
+        *m = float((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+
+__device__ __forceinline__ uint32_t pack_f16x2(float a, float b) {
+    return uint32_t(f32_to_f16(a)) | (uint32_t(f32_to_f16(b)) << 16);
+}
+
+// Eight consecutive outputs per thread, one 16-byte store.
+__global__ void k_dequant_f16(int kind, const uint8_t* w, uint16_t* out, size_t total) {
+    const size_t g8 = size_t(blockIdx.x) * 256 + threadIdx.x;
+    const size_t g = g8 * 8;
+    if (g >= total) {
+        return;
+    }
+    float v[8];
+    if (kind == 8) {  // Q8_0: 34-byte blocks of 32 (a group of eight never straddles a block)
+        const uint8_t* b = w + (g / 32) * 34;
+        const float d = f16_to_f32(uint16_t(b[0]) | (uint16_t(b[1]) << 8));
+        const int o = int(g % 32);
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            v[t] = d * float(int8_t(b[2 + o + t]));
+        }
+    } else if (kind == 12 || kind == 13) {  // Q4_K (144 bytes) / Q5_K (176 bytes) blocks of 256
+        const bool q5 = kind == 13;
+        const uint8_t* b = w + (g / 256) * (q5 ? 176 : 144);
+        const int i = int(g % 256);
+        const float d = f16_to_f32(uint16_t(b[0]) | (uint16_t(b[1]) << 8));
+        const float dmin = f16_to_f32(uint16_t(b[2]) | (uint16_t(b[3]) << 8));
+        const int j = i / 64, l = (i % 64) % 32, hi = (i % 64) / 32;
+        float sc, mn;
+        scale_min_k4(2 * j + hi, b + 4, &sc, &mn);
+        const float d1 = d * sc, m1 = dmin * mn;
+        const uint2 qb = *reinterpret_cast<const uint2*>(b + (q5 ? 48 : 16) + 32 * j + l);
+        const uint8_t* qh = b + 16 + l;
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t word = t < 4 ? qb.x : qb.y;
+            const uint32_t byte = (word >> (8 * (t & 3))) & 0xFFu;
+            int q = hi ? int(byte >> 4) : int(byte & 0xF);
+            if (q5 && ((qh[t] >> (2 * j + hi)) & 1)) {
+                q += 16;
+            }
+            v[t] = d1 * float(q) - m1;
+        }
+    } else {  // Q6_K: 210-byte blocks of 256
+        const uint8_t* b = w + (g / 256) * 210;
+        const int i = int(g % 256);
+        const uint8_t* ql = b;
+        const uint8_t* qh = b + 128;
+        const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192);
+        const float d = f16_to_f32(uint16_t(b[208]) | (uint16_t(b[209]) << 8));
+        const int n = i / 128, r = i % 128, quarter = r / 32, l0 = r % 32;
+        const float ds = d * float(sc[8 * n + l0 / 16 + 2 * quarter]);
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const int l = l0 + t;
+            const uint8_t lo_byte = ql[64 * n + l + ((quarter & 1) ? 32 : 0)];
+            const int nib = quarter < 2 ? (lo_byte & 0xF) : (lo_byte >> 4);
+            const int hi2 = (qh[32 * n + l] >> (2 * quarter)) & 3;
+            v[t] = ds * float((nib | (hi2 << 4)) - 32);
+        }
+    }
+    uint4 pk;
+    pk.x = pack_f16x2(v[0], v[1]);
+    pk.y = pack_f16x2(v[2], v[3]);
+    pk.z = pack_f16x2(v[4], v[5]);
+    pk.w = pack_f16x2(v[6], v[7]);
+    *reinterpret_cast<uint4*>(out + g) = pk;
+}
+
+__global__ void k_f32_to_f16(const float* x, uint16_t* out, size_t n) {
+    const size_t g = size_t(blockIdx.x) * 256 + threadIdx.x;
+    if (g < n) {
+        out[g] = f32_to_f16(x[g]);
+    }
+}
+
 int strata_hip_rms_norm(const float* x, const float* w, int n, float eps, float* out, void* stream) {
     k_rms_norm<<<1, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, w, n, eps, out);
     return int(hipGetLastError());
@@ -3185,6 +3343,22 @@ int strata_hip_router_fast_rows(const float* logits, int n, int k, int norm, flo
 
 int strata_hip_matvec_f32_fast_rows(const float* w, const float* x, float* y, int n_in, int n_out, int rows, void* stream) {
     k_matvec_f32_fast<<<dim3(n_out, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, x, y, n_in, n_out);
+    return int(hipGetLastError());
+}
+
+int strata_hip_dequant_supported(int kind) { return kind == 8 || kind == 12 || kind == 13 || kind == 14; }
+
+int strata_hip_dequant_f16(int kind, const void* w, void* out, size_t total, void* stream) {
+    if (!strata_hip_dequant_supported(kind)) {
+        return -1;
+    }
+    k_dequant_f16<<<unsigned((total / 8 + 255) / 256), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        kind, static_cast<const uint8_t*>(w), static_cast<uint16_t*>(out), total);
+    return int(hipGetLastError());
+}
+
+int strata_hip_f32_to_f16(const float* x, void* out, size_t n, void* stream) {
+    k_f32_to_f16<<<unsigned((n + 255) / 256), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, static_cast<uint16_t*>(out), n);
     return int(hipGetLastError());
 }
 
@@ -3453,6 +3627,11 @@ int strata_hip_gdn_scale_rows(float* x, int n, float scale, int stride, int rows
 int strata_hip_gdn_delta_rows(float* state, const float* conv, int q_off, int k_off, int v_off, int stride,
                               const float* g, const float* beta, float* out, int n_v, int n_k, int hd, int rows,
                               void* stream) {
+    if (hd == 128) {
+        k_gdn_delta_rows_regs<<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride,
+                                                                                    g, beta, out, n_v, n_k, rows);
+        return int(hipGetLastError());
+    }
     k_gdn_delta_rows<<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride,
                                                                              g, beta, out, n_v, n_k, hd, rows);
     return int(hipGetLastError());

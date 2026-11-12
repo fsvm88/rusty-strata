@@ -15,6 +15,7 @@ mod ffi;
 mod batch;
 pub mod deepseek2;
 pub mod expert_place;
+mod gemm;
 pub mod gptoss;
 mod kvfmt;
 pub use batch::{RowSel, RowsAct};
@@ -219,6 +220,8 @@ pub struct Hip {
     fast_matvec: std::sync::atomic::AtomicBool,
     /// Native launches made so far (tests assert the fast path ran).
     fast_launches: std::sync::atomic::AtomicU64,
+    /// The prefill GEMM's rocBLAS handle and fp16 scratch buffers (ADR 0030), made on first use.
+    gemm: gemm::GemmState,
     /// Cells of the device-resident KV ring (the dense models' `--kv-resident`); 0 = the full cache on the device.
     kv_window: std::sync::atomic::AtomicUsize,
     /// Storage format of the keys and of the values (0 f32, 1 f16, 2 int8, 3 q4): appended cells are rounded to what the
@@ -385,6 +388,7 @@ impl Hip {
             route_counting: std::sync::atomic::AtomicBool::new(false),
             fast_matvec: std::sync::atomic::AtomicBool::new(false),
             fast_launches: std::sync::atomic::AtomicU64::new(0),
+            gemm: gemm::GemmState::default(),
             kv_window: std::sync::atomic::AtomicUsize::new(0),
             kv_formats: [
                 std::sync::atomic::AtomicI32::new(0),
@@ -598,6 +602,16 @@ impl Hip {
     pub fn fast_launches(&self) -> u64 {
         self.fast_launches
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Token rows one batched launch may carry: the GEMM-sized 256 in fast mode when rocBLAS opens, else 16.
+    #[must_use]
+    pub(crate) fn chunk_rows(&self) -> usize {
+        if self.fast_matvec() && self.gemm_available() {
+            256
+        } else {
+            16
+        }
     }
 
     /// Whether the fast matvec mode is on (see [`Self::set_fast_matvec`]).

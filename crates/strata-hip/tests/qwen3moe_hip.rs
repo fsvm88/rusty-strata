@@ -525,3 +525,90 @@ fn the_fast_router_and_norm_agree_with_the_exact_kernels() {
         assert!(worst < 1e-4, "rms_norm n {n}: {worst}");
     }
 }
+
+// covers S11-R015
+#[test]
+fn the_fp16_gemm_matches_the_dequantised_dot() {
+    // ADR 0030: dequantise to fp16 on the device, fp16 x fp16 with f32 accumulation through rocBLAS. The reference is the
+    // CPU's dequantised row dotted with the activation in f64; fp16 rounding of both operands bounds the error.
+    use common::{Rng, kquant_rows};
+    use strata_gguf::dequantize_row;
+    use strata_hip::{f32_buffer, f32_buffer_of};
+    let Some(hip) = hip_or_skip_device_named("the_fp16_gemm_matches_the_dequantised_dot") else {
+        return;
+    };
+    if !hip.gemm_available() {
+        eprintln!("SKIP: rocBLAS did not open");
+        return;
+    }
+    let (cols, rows, ntok) = (768usize, 80usize, 70usize);
+    let mut rng = Rng::new(0x6e11_0001);
+    for kind in [GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
+        assert!(Hip::gemm_kind_supported(kind));
+        let data = kquant_rows(&mut rng, kind, rows, cols, 0.05);
+        let w = hip.buffer(&data).unwrap();
+        let x: Vec<f32> = (0..ntok * cols).map(|_| rng.unit() * 2.0).collect();
+        let xb = f32_buffer_of(&hip, &x).unwrap();
+        let y = f32_buffer(&hip, ntok * rows).unwrap();
+        hip.gemm_f16(kind, &w, 0, &xb, &y, cols, rows, ntok)
+            .unwrap();
+        let got = hip.download_f32(&y, ntok * rows).unwrap();
+        let mut wf = vec![0f32; rows * cols];
+        dequantize_row(kind, &data, &mut wf).unwrap();
+        let mut worst = 0f64;
+        let mut scale = 0f64;
+        for t in 0..ntok {
+            for r in 0..rows {
+                let want: f64 = (0..cols)
+                    .map(|k| f64::from(wf[r * cols + k]) * f64::from(x[t * cols + k]))
+                    .sum();
+                scale = scale.max(want.abs());
+                worst = worst.max((f64::from(got[t * rows + r]) - want).abs());
+            }
+        }
+        eprintln!(
+            "gemm {}: worst absolute {worst:e} of scale {scale:e}",
+            kind.name()
+        );
+        assert!(
+            worst <= 3e-3 * scale,
+            "{}: {worst:e} of {scale:e}",
+            kind.name()
+        );
+    }
+}
+
+// covers S11-R015
+#[test]
+#[ignore = "timing: run by hand, with and without STRATA_GEMM_H"]
+fn gemm_timing_for_a_dense_ffn_shape() {
+    use common::{Rng, kquant_rows};
+    use strata_hip::{f32_buffer, f32_buffer_of};
+    let Some(hip) = hip_or_skip_device_named("gemm_timing_for_a_dense_ffn_shape") else {
+        return;
+    };
+    let (cols, rows, ntok) = (2560usize, 9728usize, 256usize);
+    let mut rng = Rng::new(0x71ae);
+    let data = kquant_rows(&mut rng, GgmlType::Q4K, rows, cols, 0.05);
+    let w = hip.buffer(&data).unwrap();
+    let x: Vec<f32> = (0..ntok * cols).map(|_| rng.unit()).collect();
+    let xb = f32_buffer_of(&hip, &x).unwrap();
+    let y = f32_buffer(&hip, ntok * rows).unwrap();
+    for _ in 0..3 {
+        hip.gemm_f16(GgmlType::Q4K, &w, 0, &xb, &y, cols, rows, ntok)
+            .unwrap();
+    }
+    hip.sync().unwrap();
+    let t = std::time::Instant::now();
+    for _ in 0..20 {
+        hip.gemm_f16(GgmlType::Q4K, &w, 0, &xb, &y, cols, rows, ntok)
+            .unwrap();
+    }
+    hip.sync().unwrap();
+    let per = t.elapsed().as_secs_f64() / 20.0;
+    eprintln!(
+        "gemm {rows}x{cols} x {ntok}: {:.0} us, {:.1} TFLOPS",
+        per * 1e6,
+        2.0 * (rows * cols * ntok) as f64 / per / 1e12
+    );
+}
