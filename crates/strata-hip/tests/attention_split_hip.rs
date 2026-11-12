@@ -122,6 +122,7 @@ fn the_split_kv_attention_matches_a_host_reference_for_decode_chunks_windows_sin
         for &(n0, rows, n_swa, with_sink, with_gate) in &[
             (1000usize, 1usize, 0usize, false, false),
             (1000, 1, 0, false, true),
+            (900, 12, 0, false, false),
             (900, 64, 0, false, false),
             (900, 64, 0, false, true),
             (700, 40, 0, true, false),
@@ -190,7 +191,7 @@ fn the_split_kv_attention_matches_a_host_reference_for_decode_chunks_windows_sin
                 "split attention {nh}/{nkv}x{hd} n0 {n0} rows {rows} window {n_swa} sink {with_sink} gate {with_gate}: worst {w:e}"
             );
             assert!(
-                w <= 2e-5,
+                w <= if rows >= 16 { 3e-3 } else { 2e-5 },
                 "{nh}/{nkv}x{hd} n0 {n0} rows {rows} window {n_swa} sink {with_sink} gate {with_gate}: worst {w:e}"
             );
         }

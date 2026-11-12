@@ -25,12 +25,23 @@ Not bit-identical to the CPU engine (a different float order, like the rest of f
 reference on every layout tested (`tests/attention_split_hip.rs`: GQA 4/1/8/16, MHA, head sizes 64/128/256, decode, chunks, window,
 sinks, gate). **Evidence (12288 MiB cap, 2 reps, 2048-token prompt):** Qwen3-4B Q4_K_M decode 72.5 to 96 tok/s, prefill 1825 to about 2270
 tok/s; gpt-oss-20b decode 96 to 121 tok/s; Qwen3-Coder-30B IQ2_XXS decode 90, prefill 937 (not measured before this change at 2048).
-Prefill attention is still the largest kernel there (355 ms of about 0.9 s on Qwen3-4B, about 3.4 TFLOPS of fp32 with the queries in LDS).
+Prefill attention was still the largest kernel there (355 ms of about 0.9 s on Qwen3-4B, about 3.4 TFLOPS of fp32 with the queries in LDS); see the addendum.
 
 ## What would invalidate this
 A quality regression from the changed float order on a real benchmark; a head layout where `G` over 16 or `hd / 4` not dividing 256 makes the
 tiled kernel fall back (it does, silently, to the per-head split kernel).
 
+## Addendum: matrix-core prompt attention (same day)
+For chunks of 16 rows or more on a gfx12 device, with a group size `G` dividing 16 and a head size that is a multiple of 16 (up to 256),
+`k_attn_wmma_part` replaces the tiled kernel: the 16 query vectors of a tile are one WMMA row block (`__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12`),
+S = Q K^T and O += P V run on the matrix cores with binary16 operands (the scaled queries, the keys and values read from the f32 cache and
+rounded on the fly, P after the f32 chunk softmax) and f32 accumulation; the chunk maximum and sum stay f32 and the same merge kernel
+finishes. `STRATA_HIP_NO_WMMA_ATTN=1` turns it off. Looser than the f32 kernels: 3e-4 to 4e-4 of scale against the f64 reference on every layout
+(`tests/attention_split_hip.rs`, threshold 3e-3 for chunks of 16 rows or more, 2e-5 for the rest). **Evidence (Qwen3-4B Q4_K_M, 2048-token
+prompt, 12288 MiB cap, 3 reps):** prefill 2610 (tiled f32) to 3400 tok/s (1825 before this ADR), prompt attention 355 to 175 ms of about 0.6 s; a
+400-token greedy chat gave the same text as the tiled kernel. A 512-row chunk (half the per-chunk weight dequantisation, which is 116 ms of
+the prefill) was tried and gave no gain at 2048 tokens; reverted. Not done: staging the value tile in LDS (the B fragment of P V is 8 scalar
+strided loads per lane), which is the likely next win.
+
 ## Not done
-A matrix-core (WMMA) prompt attention: the tiled kernel is LDS-bound; fp16 WMMA tiles would likely cut the remaining 355 ms several-fold.
-The MLA split kernels (`k_mla_attn_part`) already have their own split.
+The MLA split kernels (`k_mla_attn_part`) already have their own split; the MLA prompt attention is not matrix-core.

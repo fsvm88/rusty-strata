@@ -2526,6 +2526,164 @@ __global__ void k_attn_tile_part(const float* q_all, const float* kc, const floa
     }
 }
 
+// Matrix-core prompt attention (gfx12 wave32 WMMA 16x16x16 f16 -> f32): like k_attn_tile_part, but the 16 query vectors of a tile (`G` heads of a kv group
+// times `16 / G` rows, `G` a divisor of 16) are one WMMA row block: S = Q K^T per 16 cells, the chunk's softmax statistics in f32, P as f16, O += P V.
+// Queries (scaled) and keys/values are rounded to binary16 for the products, the accumulation, the maxima and the sums are f32.
+#if defined(__gfx1200__) || defined(__gfx1201__)
+#define STRATA_HAVE_WMMA 1
+typedef _Float16 half8_t __attribute__((ext_vector_type(8)));
+typedef float float8_t __attribute__((ext_vector_type(8)));
+#endif
+
+__global__ void k_attn_wmma_part(const float* q_all, const float* kc, const float* vc, int n_pos0, int n_head, int nkv, int hd, int rows,
+                                 int rt_rows, float* part, int stride, int n_swa, float attn_scale) {
+#ifdef STRATA_HAVE_WMMA
+    const int kvh = blockIdx.x;
+    const int c = blockIdx.y;
+    const int r0 = blockIdx.z * rt_rows;
+    const int G = n_head / nkv;
+    const int nr = min(rt_rows, rows - r0);
+    const int t = threadIdx.x;
+    const int lane = t & 31;
+    const int wid = t >> 5;
+    const int first_cells = n_pos0 + r0;
+    const int last_cells = n_pos0 + r0 + nr - 1;
+    const int lo_first = (n_swa > 0 && first_cells > n_swa) ? first_cells - n_swa : 0;
+    const int cbeg = c * ATT_CH;
+    if (cbeg >= last_cells || cbeg + ATT_CH <= lo_first) {
+        return;
+    }
+    const int QS = hd + 8;  // padded row of the f16 query tile
+    __shared__ _Float16 qh[16 * 264];
+    __shared__ float sc[16 * ATT_CH];
+    __shared__ _Float16 ph[16 * (ATT_CH + 8)];
+    __shared__ float mrow[16];
+    __shared__ float srow[16];
+    const float scale = attn_scale != 0.0f ? attn_scale : 1.0f / sqrtf(float(hd));
+    const size_t cell_w = size_t(nkv) * size_t(hd);
+    for (int i = t; i < 16 * hd; i += 256) {
+        const int qv = i / hd;
+        const int d = i % hd;
+        const int j = qv / G;
+        float v = 0.0f;
+        if (j < nr) {
+            v = q_all[(size_t(r0 + j) * n_head + kvh * G + qv % G) * size_t(hd) + d] * scale;
+        }
+        qh[qv * QS + d] = _Float16(v);
+    }
+    __syncthreads();
+    const int khalf = lane >> 4;
+    const int l16 = lane & 15;
+    // scores: wave w takes the 16-cell tiles w and w + 8
+    for (int nt = wid; nt < ATT_CH / 16; nt += 8) {
+        float8_t acc = {0, 0, 0, 0, 0, 0, 0, 0};
+        const int cell = cbeg + nt * 16 + l16;
+        const float* krow = kc + (size_t(cell) * nkv + kvh) * size_t(hd);
+        for (int ks = 0; ks < hd / 16; ++ks) {
+            half8_t a, b;
+            const _Float16* qp = qh + l16 * QS + ks * 16 + khalf * 8;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                a[i] = qp[i];
+            }
+            if (cell < last_cells) {
+                const float4 k0 = *reinterpret_cast<const float4*>(krow + ks * 16 + khalf * 8);
+                const float4 k1 = *reinterpret_cast<const float4*>(krow + ks * 16 + khalf * 8 + 4);
+                b[0] = _Float16(k0.x); b[1] = _Float16(k0.y); b[2] = _Float16(k0.z); b[3] = _Float16(k0.w);
+                b[4] = _Float16(k1.x); b[5] = _Float16(k1.y); b[6] = _Float16(k1.z); b[7] = _Float16(k1.w);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    b[i] = _Float16(0);
+                }
+            }
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            sc[(8 * khalf + i) * ATT_CH + nt * 16 + l16] = acc[i];
+        }
+    }
+    __syncthreads();
+    // softmax statistics: 16 threads per query vector, 16 cells each
+    {
+        const int qv = t >> 4;
+        const int sub = t & 15;
+        const int j = qv / G;
+        const int n_cells = n_pos0 + r0 + j;
+        const int lo = (n_swa > 0 && n_cells > n_swa) ? n_cells - n_swa : 0;
+        float sv[16];
+        float m = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int cell = cbeg + sub + 16 * i;
+            const bool ok = j < nr && cell >= lo && cell < n_cells;
+            sv[i] = ok ? sc[qv * ATT_CH + sub + 16 * i] : -INFINITY;
+            m = fmaxf(m, sv[i]);
+        }
+        for (int o = 8; o > 0; o >>= 1) {
+            m = fmaxf(m, __shfl_xor(m, o, 16));
+        }
+        const float mq = m == -INFINITY ? 0.0f : m;
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float e = sv[i] == -INFINITY ? 0.0f : expf(sv[i] - mq);
+            sum += e;
+            ph[qv * (ATT_CH + 8) + sub + 16 * i] = _Float16(e);
+        }
+        for (int o = 8; o > 0; o >>= 1) {
+            sum += __shfl_xor(sum, o, 16);
+        }
+        if (sub == 0) {
+            mrow[qv] = m;
+            srow[qv] = sum;
+        }
+    }
+    __syncthreads();
+    // values: wave w takes the 16-dim tiles w, w + 8, ...
+    const int cend = min(cbeg + ATT_CH, last_cells);
+    for (int dt = wid; dt < hd / 16; dt += 8) {
+        float8_t acc = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int ks = 0; ks < ATT_CH / 16; ++ks) {
+            if (cbeg + ks * 16 >= cend) {
+                break;
+            }
+            half8_t a, b;
+            const _Float16* pp = ph + l16 * (ATT_CH + 8) + ks * 16 + khalf * 8;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                a[i] = pp[i];
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int cell = cbeg + ks * 16 + khalf * 8 + i;
+                b[i] = cell < cend ? _Float16(vc[size_t(cell) * cell_w + size_t(kvh) * hd + dt * 16 + l16]) : _Float16(0);
+            }
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int qv = 8 * khalf + i;
+            const int j = qv / G;
+            if (j < nr) {
+                const int h = kvh * G + qv % G;
+                part[(size_t(r0 + j) * n_head + h) * size_t(stride) + size_t(c) * size_t(hd + 2) + dt * 16 + l16] = acc[i];
+            }
+        }
+    }
+    if (t < 16) {
+        const int j = t / G;
+        if (j < nr) {
+            const int h = kvh * G + t % G;
+            float* pout = part + (size_t(r0 + j) * n_head + h) * size_t(stride) + size_t(c) * size_t(hd + 2);
+            pout[hd] = mrow[t];
+            pout[hd + 1] = srow[t];
+        }
+    }
+#endif
+}
+
 __global__ void k_attn_split_merge(const float* part, const float* sinks, const float* gate, int n_pos0, int n_head, int hd, int stride,
                                    int n_swa, float* out_all) {
     const int h = blockIdx.x;
@@ -4675,7 +4833,19 @@ int strata_hip_attention_split(const float* q, const float* kc, const float* vc,
     }
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const int G = n_head / nkv;
-    if (rows >= 8 && G >= 1 && G <= ATT_MAXQV && 256 % (hd / 4) == 0 && 256 / (hd / 4) >= 1) {
+    static const bool wmma_ok = [] {
+        hipDeviceProp_t prop;
+        int dev = 0;
+        if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess) {
+            return false;
+        }
+        return std::string(prop.gcnArchName).rfind("gfx12", 0) == 0 && std::getenv("STRATA_HIP_NO_WMMA_ATTN") == nullptr;
+    }();
+    if (wmma_ok && rows >= 16 && (G == 1 || G == 2 || G == 4 || G == 8 || G == 16) && hd % 16 == 0 && hd <= 256) {
+        const int rt_rows = 16 / G;
+        k_attn_wmma_part<<<dim3(nkv, n_chunk_abs, (rows + rt_rows - 1) / rt_rows), 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, rows,
+                                                                                         rt_rows, part, stride, n_swa, attn_scale);
+    } else if (rows >= 8 && G >= 1 && G <= ATT_MAXQV && 256 % (hd / 4) == 0 && 256 / (hd / 4) >= 1) {
         const int rt_rows = ATT_MAXQV / G;
         k_attn_tile_part<<<dim3(nkv, n_chunk_abs, (rows + rt_rows - 1) / rt_rows), 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, rows,
                                                                                          rt_rows, part, stride, n_swa, attn_scale);
