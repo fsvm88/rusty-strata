@@ -728,3 +728,16 @@ async fn control_endpoints_only_answer_their_own_page() {
     .await;
     assert_eq!(st, StatusCode::OK, "{body}");
 }
+
+// covers S12h-R010
+#[tokio::test(flavor = "multi_thread")]
+async fn bodies_past_the_old_two_mib_default_are_read() {
+    let a = app(ServerConfig::default());
+    // 3 MiB of prompt: the mock's 4096-token context refuses it (400), but only after the body was read; the old
+    // implicit limit answered 413 before any handler ran
+    let big =
+        json!({"messages": [{"role": "user", "content": "a".repeat(3 << 20)}], "max_tokens": 8});
+    let (st, _, body) = send(&a, "POST", "/v1/chat/completions", &[JSON], Some(&big)).await;
+    assert_ne!(st, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert_eq!(strata_server::MAX_BODY_BYTES, 512 * 1024 * 1024);
+}

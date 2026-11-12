@@ -1,3 +1,7 @@
+/// Largest request body any route accepts: 512 MiB (axum's implicit default was 2 MiB, too small for long prompts and
+/// pasted documents). Bodies are buffered in memory, so this is also the most one request can pin (S12h-R010).
+pub const MAX_BODY_BYTES: usize = 512 * 1024 * 1024;
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -116,6 +120,9 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
                 .post(no_stored_responses),
         )
         .fallback(|| async { ApiError::not_found() })
+        // the `guard` layer (auth, host and origin checks) runs before any handler reads a body, so the large
+        // limit is only reachable by an authorised caller (S12h-R010)
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
 }
