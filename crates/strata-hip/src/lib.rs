@@ -242,6 +242,8 @@ pub struct Hip {
     /// Device tables of the CPU engine's (cos, sin) values, one per (rotated dimensions, rows), refilled when the first
     /// position changes (so one small upload per token, not one per layer).
     rope_tables: std::sync::Mutex<Vec<RopeTable>>,
+    /// Staging rows of the packed MLA latent cache writes (grown on demand).
+    mla_stage: std::sync::Mutex<Option<Buffer>>,
     /// The test-only expert-table layout (ADR 0021 stage 1): `None` in production, so no table is built.
     expert_table: std::sync::Mutex<Option<ExpertTableLayout>>,
     /// Expert tables uploaded to the device so far.
@@ -405,6 +407,7 @@ impl Hip {
             rope_args: std::sync::Mutex::new(None),
             rope: std::sync::Mutex::new(strata_engine::rope::RopeScaling::none()),
             rope_tables: std::sync::Mutex::new(Vec::new()),
+            mla_stage: std::sync::Mutex::new(None),
             expert_table: std::sync::Mutex::new(None),
             expert_tables: std::sync::atomic::AtomicU64::new(0),
             expert_profile: std::sync::Mutex::new(None),
@@ -2526,20 +2529,33 @@ impl Hip {
         (base, rows): (usize, usize),
         theta_scale: f32,
     ) -> Result<(), HipError> {
-        if kc.packed || kc.bytes < (base + rows) * (kl + rp) * 4 || kv.bytes < rows * (kl + rp) * 4
-        {
+        if kc.bytes < (base + rows) * kc.cell_bytes(1, kl + rp) || kv.bytes < rows * (kl + rp) * 4 {
             return Err(HipError::Invalid(
-                "the MLA cache write needs an f32 cache that holds the cells".into(),
+                "the MLA cache write needs a cache that holds the cells".into(),
             ));
         }
         let rc = self.rope_cfg(rp, base, rows, theta_scale)?;
-        // SAFETY: the sizes are checked above.
+        let w = kl + rp;
+        let mut stage = self
+            .mla_stage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // a packed cache: the rows are made in f32 staging cells (cell 0 ..) and packed into the cache
+        let (dst, dst_base) = if kc.packed {
+            if stage.as_ref().is_none_or(|b| b.bytes < rows * w * 4) {
+                *stage = Some(self.alloc(rows * w * 4)?);
+            }
+            (stage.as_ref().expect("staging buffer"), 0)
+        } else {
+            (kc, base)
+        };
+        // SAFETY: the sizes are checked above (and the staging buffer holds `rows` cells).
         check("mla_cache_rows", unsafe {
             ffi::strata_hip_mla_cache_rows(
                 kv.ptr.cast(),
                 norm_w.ptr.cast(),
-                kc.ptr.cast(),
-                base as i32,
+                dst.ptr.cast(),
+                dst_base as i32,
                 kl as i32,
                 rp as i32,
                 eps,
@@ -2547,15 +2563,52 @@ impl Hip {
                 &rc,
                 self.stream,
             )
+        })?;
+        if kc.packed {
+            self.kv_pack_rows(dst, kc, w, base, rows)?;
+        }
+        Ok(())
+    }
+
+    /// Packs `rows` f32 rows of `w` values from `src` into the cells `pos0 ..` of the packed cache `kc` (the CPU's `KvStore::push`).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a plain f32 cache or a cache that does not hold the cells.
+    pub fn kv_pack_rows(
+        &self,
+        src: &Buffer,
+        kc: &Buffer,
+        w: usize,
+        pos0: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        if !kc.packed || src.bytes < rows * w * 4 || kc.bytes < (pos0 + rows) * kc.cell_bytes(1, w)
+        {
+            return Err(HipError::Invalid(
+                "kv_pack_rows needs a packed cache that holds the cells".into(),
+            ));
+        }
+        // SAFETY: the sizes are checked above.
+        check("kv_pack_rows", unsafe {
+            ffi::strata_hip_kv_pack_rows(
+                src.ptr.cast(),
+                kc.ptr.cast(),
+                kc.scale_ptr(),
+                w as i32,
+                pos0 as i32,
+                rows as i32,
+                kc.read_mode(),
+                self.stream,
+            )
         })
     }
 
-    /// The MLA attention of `rows` consecutive tokens over the latent cache `kc` (`[cell][kl + rp]`, f32), fast mode only, with the cells
+    /// The MLA attention of `rows` consecutive tokens over the latent cache `kc` (`[cell][kl + rp]`, f32 or packed), fast mode only, with the cells
     /// split across blocks (a local softmax per 128-cell chunk, then a merge): row `r` attends to the first `n0 + r` cells; `qa` is
     /// `[row][head][kl]`, `qpe` `[row][head][rp]`, `lat` gets `[row][head][kl]`, `part` is scratch of [`Self::mla_part_floats`] values.
     ///
     /// # Errors
-    /// [`HipError::Invalid`] for a packed cache or scratch that is too small.
+    /// [`HipError::Invalid`] for scratch that is too small.
     #[allow(clippy::too_many_arguments)]
     pub fn mla_attention_split(
         &self,
@@ -2569,13 +2622,12 @@ impl Hip {
         lat: &Buffer,
         scale: f32,
     ) -> Result<(), HipError> {
-        if kc.packed
-            || n0 == 0
+        if n0 == 0
             || rows == 0
             || kl + rp > 1088
             || part.bytes < Self::mla_part_floats(n0 + rows - 1, rows, n_head, kl) * 4
             || lat.bytes < rows * n_head * kl * 4
-            || kc.bytes < (n0 + rows - 1) * (kl + rp) * 4
+            || kc.bytes < (n0 + rows - 1) * kc.cell_bytes(1, kl + rp)
         {
             return Err(HipError::Invalid(
                 "the MLA attention needs an f32 cache and big enough scratch".into(),
@@ -2595,6 +2647,8 @@ impl Hip {
                 lat.ptr.cast(),
                 scale,
                 rows as i32,
+                kc.read_mode(),
+                kc.scale_ptr(),
                 self.stream,
             )
         })

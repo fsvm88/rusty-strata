@@ -307,3 +307,74 @@ fn a_chunked_prefill_leaves_the_state_the_cpu_engine_would() {
         });
     }
 }
+
+// covers S24-R025
+#[test]
+fn the_device_mla_attention_runs_packed_latent_caches_like_the_cpu_engine() {
+    // ADR 0036 addendum: `--kv f16|int8|q4_0|k8v4` keeps the MLA attention on the device: the latent cells are packed on write (the CPU's
+    // `KvStore::push`) and dequantised by the split attention kernel; chunked prefill, slot round trip and rollback against the CPU engine
+    // with the same format.
+    use strata_engine::attention::KvFormat;
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let toks: Vec<u32> = (0..44).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
+    let bytes = common::tiny_deepseek2_opts(
+        21,
+        &Deepseek2Opts {
+            wide_mla: true,
+            ..Deepseek2Opts::default()
+        },
+    );
+    with_set(&bytes, |set| {
+        let cpu = Deepseek2::load(set).unwrap();
+        for (codes, fmt) in [
+            ((1, 1), KvFormat::F16),
+            ((2, 2), KvFormat::Int8),
+            ((3, 3), KvFormat::Q4),
+            ((2, 3), KvFormat::K8V4),
+        ] {
+            let mut st = cpu.new_state_with(fmt);
+            let want: Vec<Vec<f32>> = toks
+                .iter()
+                .map(|&t| cpu.forward(&mut st, t).unwrap())
+                .collect();
+            let close = |got: &[f32], want: &[f32], what: &str| {
+                let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+                let worst = got
+                    .iter()
+                    .zip(want)
+                    .map(|(g, w)| (g - w).abs() / scale)
+                    .fold(0f32, f32::max);
+                eprintln!("deepseek2 {fmt:?} {what}: worst relative {worst:e}");
+                assert!(worst <= 5e-2, "{fmt:?}, {what}: worst relative {worst:e}");
+            };
+            for split in [1, cpu.hp.n_layer] {
+                let open = || {
+                    let hip = Hip::open().unwrap();
+                    hip.set_fast_matvec(true);
+                    hip.set_kv_format(codes.0, codes.1);
+                    HipDeepseek2::load_split(hip, set, 64, split).unwrap()
+                };
+                let mut dev = open();
+                dev.prefill(&toks[..37]).unwrap();
+                assert!(
+                    dev.kv_usage().device.is_some_and(|d| d > 0),
+                    "{fmt:?}: the device attention was not on"
+                );
+                let saved = dev.slot_state().unwrap();
+                let mut other = open();
+                other.install_slot_state(saved).unwrap();
+                for i in 37..40 {
+                    close(&other.forward(toks[i]).unwrap(), &want[i], "restored");
+                    close(&dev.forward(toks[i]).unwrap(), &want[i], "prefilled");
+                }
+                dev.truncate_to(30).unwrap();
+                for i in 30..44 {
+                    close(&dev.forward(toks[i]).unwrap(), &want[i], "rolled back");
+                }
+            }
+        }
+    });
+}

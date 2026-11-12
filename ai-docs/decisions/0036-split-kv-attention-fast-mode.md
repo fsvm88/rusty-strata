@@ -50,7 +50,17 @@ the host core before). The split and tiled kernels stay f32-only: a packed cache
 `the_device_attention_runs_packed_kv_formats_like_the_cpu_engine` (S24-R024; prefill, slot round trip, rollback against the CPU engine with the
 same format: worst 1.5e-5 of scale, threshold 5e-2). **Evidence (gpt-oss-20b MXFP4, 12288 MiB cap, 2048-token prompt, 1 rep):** `--kv f16`
 decode 14.1 to 93.6 tok/s, prefill 29 to 602; `--kv int8` decode 13.6 to 90.9, prefill 27 to 612 (f32 KV: 121 / 966). deepseek2's MLA latent cache
-stays f32-only.
+is covered by the next section.
+
+## Addendum: packed latent cache on deepseek2 (same day)
+The MLA latent cache (`[cell][kl + rope]`, one row per cell) can now be packed (`--kv f16|int8|q4_0|k8v4`, key-side format): the device layers write
+a cell into one f32 staging cell (`Work::mstage` for a token, a grown `Hip` staging buffer for chunks) and `k_kv_pack_rows` packs it as the CPU's
+`KvStore::push` does (per-row scale for int8/q4); `k_mla_attn_part` reads values through `mla_at` (`kv_get` for packed modes). Slot state and
+restore go through `kv_read` / `kv_write`, `kv_usage` counts the packed cell bytes (not the per-row scales). Test
+`the_device_mla_attention_runs_packed_latent_caches_like_the_cpu_engine` (S24-R025): prefill, slot round trip and rollback against the CPU engine with
+the same format on the wide synthetic fixture at two splits: 1e-7 of scale for int8/q4/k8v4, up to 2.8e-3 for f16 (threshold 5e-2). **Evidence
+(GLM-4.7-Flash UD-IQ2_M, 12288 MiB cap, 512-token prompt, 1 rep):** decode f16 41.1, int8 42.4, q4_0 44.4 tok/s (f32: 55.8; the layers ran on the host
+core, about 15 tok/s, before), prefill 317 to 369 (f32 362). The legacy `attn_kv_b` layout and the old non-split `k_mla_attention` kernel (bailing) are unchanged.
 
 ## Not done
 The MLA split kernels (`k_mla_attn_part`) already have their own split; the MLA prompt attention is not matrix-core.

@@ -15,7 +15,7 @@ use strata_engine::model::SeqState;
 use strata_gguf::GgufSet;
 
 use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
-use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
+use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
 
 /// A query projection: plain (the lite variant) or low-rank.
 enum Query {
@@ -122,6 +122,8 @@ struct Work {
     lat: Buffer,
     parts: Buffer,
     hids: Buffer,
+    /// One f32 latent cell made before it is packed into a packed cache (`--kv`).
+    mstage: Buffer,
 }
 
 /// The number of leading layers whose device weights fit `budget` bytes (a 64 MiB scratch allowance included, the head counted when the
@@ -309,13 +311,18 @@ fn mla_token(
 ) -> Result<(), HipError> {
     let (hip, hp, w) = (cx.hip, cx.hp, cx.w);
     let (nh, nope, rp, kl) = (hp.n_head, hp.nope, hp.rope, hp.kv_lora);
-    let row = (kl + rp) * pos;
+    // a packed cache takes the cell through one f32 staging cell
+    let (cell, row) = if kc.packed {
+        (&w.mstage, 0)
+    } else {
+        (kc, (kl + rp) * pos)
+    };
     hip.rms_norm(
         &view(kv, 0, kl),
         &mla.kv_a_norm,
         kl,
         hp.eps,
-        &view(kc, row, kl),
+        &view(cell, row, kl),
     )?;
     hip.rope(
         &view(kv, kl, rp),
@@ -325,8 +332,11 @@ fn mla_token(
         pos as u32,
         cx.theta_scale,
         true,
-        &view(kc, row + kl, rp),
+        &view(cell, row + kl, rp),
     )?;
+    if kc.packed {
+        hip.kv_pack_rows(&w.mstage, kc, kl + rp, pos, 1)?;
+    }
     hip.mla_q(q, &w.qn, &w.qpe, nh, nope, rp, (pos, 1), cx.theta_scale)?;
     per_head(hip, &mla.wk_b, &w.hids, &w.qn, &w.qa, nh)?;
     hip.mla_attention_split(
@@ -449,7 +459,6 @@ impl<'a> HipDeepseek2<'a> {
                     && kind_ok("blk.0.attn_k_b.weight", nope)
                     && kind_ok("blk.0.attn_v_b.weight", kl)))
             && hip.kv_window().is_none()
-            && hip.kv_format_codes() == (0, 0)
             && Hip::mla_part_floats(context, CHUNK, nh, kl) * 4 <= 256 << 20
             && (nope + rp) <= 512
             && rp.is_multiple_of(2);
@@ -591,6 +600,7 @@ impl<'a> HipDeepseek2<'a> {
                 1
             })?,
             hids: hip.alloc(nh.max(1) * 4)?,
+            mstage: f(kl + rp)?,
         };
         if device_attn {
             let ids: Vec<u8> = (0..nh as i32).flat_map(i32::to_le_bytes).collect();
@@ -708,7 +718,7 @@ impl<'a> HipDeepseek2<'a> {
         let dkv = if device_attn {
             Some(
                 (0..split)
-                    .map(|_| hip.alloc(context * (kl + rp) * 4))
+                    .map(|_| hip.kv_cache_buffer(context, 1, kl + rp, KvSide::Keys))
                     .collect::<Result<Vec<_>, _>>()?,
             )
         } else {
@@ -1017,13 +1027,9 @@ impl<'a> HipDeepseek2<'a> {
         if let Some(dkv) = &self.dkv {
             let w = self.cpu.cache_row_width();
             for (l, buf) in dkv.iter().enumerate() {
-                let k = self.hip.download_f32(buf, self.pos * w)?;
+                let k = self.hip.kv_read(buf, self.pos, 1, w)?;
                 if let strata_engine::model::LayerState::Attn(c) = &mut state.layers[l] {
-                    c.k = strata_engine::attention::KvStore::from_f32(
-                        strata_engine::attention::KvFormat::F32,
-                        &k,
-                        w,
-                    );
+                    c.k = strata_engine::attention::KvStore::from_f32(self.hip.kv_format(), &k, w);
                 }
             }
         }
@@ -1067,9 +1073,7 @@ impl<'a> HipDeepseek2<'a> {
                         pos * w
                     )));
                 }
-                if !k.is_empty() {
-                    self.hip.upload_f32(buf, &k)?;
-                }
+                self.hip.kv_write(buf, KvSide::Keys, &k, w)?;
                 state.layers[l] = fresh.layers[l].clone();
             }
         }
@@ -1083,7 +1087,11 @@ impl<'a> HipDeepseek2<'a> {
     pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
         match &self.dkv {
             Some(dkv) => strata_engine::attention::KvUsage {
-                device: Some((dkv.len() * self.pos * self.cpu.cache_row_width() * 4) as u64),
+                device: Some(
+                    dkv.iter()
+                        .map(|b| (self.pos * b.cell_bytes(1, self.cpu.cache_row_width())) as u64)
+                        .sum(),
+                ),
                 host: (self.layers.len() < self.cpu.hp.n_layer).then(|| self.state.bytes() as u64),
             },
             None => strata_engine::attention::KvUsage {

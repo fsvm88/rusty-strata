@@ -1460,6 +1460,20 @@ __global__ void k_mla_q(const float* q_all, float* qn_all, float* qpe_all, int n
     }
 }
 
+// One value of an MLA latent cache row (`row` = cell; the cache is f32 or packed with the format `mode - 10`, one scale per row of `w` values).
+__device__ __forceinline__ float mla_at(const float* kc, const float* ks, int mode, size_t row, int i, int w) {
+    return mode < 10 ? kc[row * size_t(w) + size_t(i)] : kv_get(reinterpret_cast<const unsigned char*>(kc), ks, row, i, w, mode - 10);
+}
+
+// Packs `rows` f32 rows of `w` values into the packed cache cells `pos0 ..` (the CPU's `KvStore::push`); `kmode` is the packed mode (10 + code).
+__global__ void k_kv_pack_rows(const float* src, void* kc, float* ks, int w, int pos0, int kmode) {
+    if (threadIdx.x == 0) {
+        const size_t row = size_t(pos0) + size_t(blockIdx.x);
+        kv_pack_row(src + size_t(blockIdx.x) * size_t(w), reinterpret_cast<unsigned char*>(kc) + row * kv_row_bytes(kmode - 10, w),
+                    ks != nullptr ? ks + row : nullptr, w, kmode - 10);
+    }
+}
+
 // The latent cache cells of `rows` tokens: the normed latent (weighted RMS norm) and the rope key rotated with the CPU's interleaved
 // pairing from the host-made table (row r at position base + r) into `kc[(base + r) * (kl + rp)]`. `kv` is `[row][kl + rp]` raw.
 __global__ void k_mla_cache_rows(const float* kv, const float* norm_w, float* kc, int base, int kl, int rp, float eps, RopeCfg rc) {
@@ -1588,7 +1602,7 @@ __global__ void k_mla_attention(const float* qa_all, const float* qpe_all, const
 #define MLA_CHUNK 128
 // Row r attends to `n0 + r` cells; the chunk count per head is `n_chunk` (for the longest row), a row's own count is ceil((n0 + r) / 128).
 __global__ void k_mla_attn_part(const float* qa_all, const float* qpe_all, const float* kc, int n0, int n_head, int kl, int rp, float* part,
-                                int n_chunk, float scale) {
+                                int n_chunk, float scale, int kmode, const float* kscale) {
     const int h = blockIdx.x;
     const int ck = blockIdx.y;
     const int row = blockIdx.z;
@@ -1617,10 +1631,9 @@ __global__ void k_mla_attn_part(const float* qa_all, const float* qpe_all, const
     const int warp = t >> 5;
     const int nwarp = nt >> 5;
     for (int p = warp; p < cnt; p += nwarp) {
-        const float* krow = kc + size_t(p0 + p) * w;
         float s = 0.0f;
         for (int i = lane; i < w; i += 32) {
-            s += qs[i] * krow[i];
+            s += qs[i] * mla_at(kc, kscale, kmode, size_t(p0 + p), i, w);
         }
         for (int o = 16; o > 0; o >>= 1) {
             s += __shfl_xor(s, o, 32);
@@ -1667,13 +1680,13 @@ __global__ void k_mla_attn_part(const float* qa_all, const float* qpe_all, const
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         int p = 0;
         for (; p + 4 <= cnt; p += 4) {
-            a0 += sc[p] * kc[size_t(p0 + p) * w + d];
-            a1 += sc[p + 1] * kc[size_t(p0 + p + 1) * w + d];
-            a2 += sc[p + 2] * kc[size_t(p0 + p + 2) * w + d];
-            a3 += sc[p + 3] * kc[size_t(p0 + p + 3) * w + d];
+            a0 += sc[p] * mla_at(kc, kscale, kmode, size_t(p0 + p), d, w);
+            a1 += sc[p + 1] * mla_at(kc, kscale, kmode, size_t(p0 + p + 1), d, w);
+            a2 += sc[p + 2] * mla_at(kc, kscale, kmode, size_t(p0 + p + 2), d, w);
+            a3 += sc[p + 3] * mla_at(kc, kscale, kmode, size_t(p0 + p + 3), d, w);
         }
         for (; p < cnt; ++p) {
-            a0 += sc[p] * kc[size_t(p0 + p) * w + d];
+            a0 += sc[p] * mla_at(kc, kscale, kmode, size_t(p0 + p), d, w);
         }
         out[d] = (a0 + a1) + (a2 + a3);
     }
@@ -4802,13 +4815,13 @@ int strata_hip_mla_cache_rows(const float* kv, const float* norm_w, float* kc, i
 
 // `rows` tokens: row r attends to `n0 + r` cells; `part` holds `rows * n_head * ceil((n0 + rows - 1) / MLA_CHUNK) * (kl + 2)` values.
 int strata_hip_mla_attention_split(const float* qa, const float* qpe, const float* kc, int n0, int n_head, int kl, int rp, float* part,
-                                   float* lat, float scale, int rows, void* stream) {
+                                   float* lat, float scale, int rows, int kmode, const float* kscale, void* stream) {
     if (n0 < 1 || rows < 1 || kl + rp > 1088) {
         return int(hipErrorInvalidValue);
     }
     const int n_chunk = (n0 + rows - 1 + MLA_CHUNK - 1) / MLA_CHUNK;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    k_mla_attn_part<<<dim3(n_head, n_chunk, rows), 256, 0, s>>>(qa, qpe, kc, n0, n_head, kl, rp, part, n_chunk, scale);
+    k_mla_attn_part<<<dim3(n_head, n_chunk, rows), 256, 0, s>>>(qa, qpe, kc, n0, n_head, kl, rp, part, n_chunk, scale, kmode, kscale);
     k_mla_merge<<<dim3(n_head, rows), 256, 0, s>>>(part, n0, n_chunk, kl, n_head, lat);
     return int(hipGetLastError());
 }
@@ -4865,6 +4878,14 @@ int strata_hip_attention_split(const float* q, const float* kc, const float* vc,
         k_attn_split_part<<<dim3(n_head, n_chunk_abs, rows), 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, n_swa, attn_scale);
     }
     k_attn_split_merge<<<dim3(n_head, rows), 128, 0, s>>>(part, sinks, gate, n_pos0, n_head, hd, stride, n_swa, out);
+    return int(hipGetLastError());
+}
+
+int strata_hip_kv_pack_rows(const float* src, void* kc, float* ks, int w, int pos0, int rows, int kmode, void* stream) {
+    if (rows < 1 || w < 1 || kmode < 10) {
+        return int(hipErrorInvalidValue);
+    }
+    k_kv_pack_rows<<<rows, 64, 0, reinterpret_cast<hipStream_t>(stream)>>>(src, kc, ks, w, pos0, kmode);
     return int(hipGetLastError());
 }
 

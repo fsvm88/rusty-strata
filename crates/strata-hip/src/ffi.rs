@@ -866,6 +866,8 @@ unsafe extern "C" {
         lat: *mut f32,
         scale: f32,
         rows: c_int,
+        kmode: c_int,
+        kscale: *const f32,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_mla_attention(
@@ -1052,6 +1054,16 @@ unsafe extern "C" {
         rows: c_int,
         n_swa: c_int,
         attn_scale: f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_kv_pack_rows(
+        src: *const f32,
+        kc: *mut std::ffi::c_void,
+        ks: *mut f32,
+        w: c_int,
+        pos0: c_int,
+        rows: c_int,
+        kmode: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_scale_all(x: *mut f32, s: f32, n: c_int, stream: HipStream) -> c_int;
