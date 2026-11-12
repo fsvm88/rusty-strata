@@ -627,6 +627,24 @@ impl<'a> HipQwen35<'a> {
                     .iter()
                     .all(|m| m.exact())
             });
+        // ADR 0034: big prompt chunks of a MoE model run the routed experts as grouped tiles; every device layer must qualify
+        let grouped = !h.dense
+            && exact
+            && hip.chunk_rows() > CHUNK_ROWS
+            && layers.iter().all(|l| {
+                let mixer = match &l.mixer {
+                    Mixer35::Attn(a) => [&a.q, &a.k, &a.v, &a.o].iter().all(|m| m.fast_rows_ok()),
+                    Mixer35::Linear(x) => [&x.qkv, &x.gate, &x.beta, &x.alpha, &x.out]
+                        .iter()
+                        .all(|m| m.fast_rows_ok()),
+                };
+                let m = &l.moe;
+                mixer
+                    && [&m.gate, &m.up, &m.down].iter().all(|m| m.grouped_ok())
+                    && [&m.router, &m.sh_gate, &m.sh_up, &m.sh_down, &m.sh_gate_inp]
+                        .iter()
+                        .all(|m| m.fast_rows_ok())
+            });
         // the placement of every device layer's routed experts (S23-R018): fixed at load
         // a per-expert placement counts its uses on the device (ADR 0021 D9): the per-tensor count stays off
         let mut experts = ExpertCount::new(hip.expert_offload_set() && planned.is_none());
@@ -643,7 +661,7 @@ impl<'a> HipQwen35<'a> {
         let placed = planned.as_ref().map(expert_place::Account::new);
         let routes = RouteCounts::new(&hip, h.n_layer, ne)?;
         let chunk = if exact {
-            Some(Chunk35::new(&hip, &shape, &h)?)
+            Some(Chunk35::new(&hip, &shape, &h, grouped)?)
         } else {
             None
         };
@@ -692,6 +710,13 @@ impl<'a> HipQwen35<'a> {
     #[must_use]
     pub fn token_batched(&self) -> bool {
         self.chunk.is_some()
+    }
+
+    /// The token rows one batched chunk carries (1 without the token-batched path; above 16 only when the grouped expert launch serves
+    /// prompt chunks, ADR 0034).
+    #[must_use]
+    pub fn chunk_capacity(&self) -> usize {
+        self.chunk.as_ref().map_or(1, |c| c.cap)
     }
 
     /// The seconds the per-token step spent in `[embed, layers_device, layers_cpu, head]` since the last call, then zero
@@ -1377,12 +1402,20 @@ struct Chunk35 {
     q8a_s: Buffer,
     q8b_d: Buffer,
     q8b_s: Buffer,
+    /// The grouped expert launch (ADR 0034): the pairs sorted by expert, the tile table and its count, the Q8_1 rows of the token
+    /// activations and of the pair activations.
+    perm: Buffer,
+    gtiles: Buffer,
+    n_gtiles: Buffer,
+    q81x: Buffer,
+    q81a: Buffer,
 }
 
 impl Chunk35 {
-    fn new(hip: &Hip, s: &Shape35, hp: &Hp35) -> Result<Self, HipError> {
-        // a dense model batches big prompt chunks through the fp16 GEMM (ADR 0030); the routed paths stay at 16
-        let rows = if hp.dense {
+    fn new(hip: &Hip, s: &Shape35, hp: &Hp35, grouped: bool) -> Result<Self, HipError> {
+        // a dense model batches big prompt chunks through the fp16 GEMM (ADR 0030), and a MoE model whose every matrix has a fast
+        // kernel through the grouped expert launch (ADR 0034); otherwise the routed paths stay at 16
+        let rows = if hp.dense || grouped {
             hip.chunk_rows()
         } else {
             CHUNK_ROWS
@@ -1424,13 +1457,24 @@ impl Chunk35 {
             ids: hip.alloc(s.used * 4 * cap)?,
             wts: hip.alloc(s.used * 4 * cap)?,
             scalar: f(1)?,
-            pgate: f32_buffer(hip, ff * s.used)?,
-            pup: f32_buffer(hip, ff * s.used)?,
-            pout: f32_buffer(hip, s.e * s.used)?,
+            pgate: f32_buffer(hip, ff * s.used * cap)?,
+            pup: f32_buffer(hip, ff * s.used * cap)?,
+            pout: f32_buffer(hip, s.e * s.used * cap)?,
             q8a_d: hip.alloc(s.e.div_ceil(32) * 2 * cap)?,
             q8a_s: hip.alloc(s.e.div_ceil(32) * 32 * cap)?,
             q8b_d: hip.alloc(wide.div_ceil(32) * 2 * cap)?,
             q8b_s: hip.alloc(wide.div_ceil(32) * 32 * cap)?,
+            perm: hip.alloc((s.used * cap).max(1) * 4)?,
+            gtiles: hip.alloc(Hip::group_tile_bytes(Hip::group_max_tiles(
+                (s.used * cap).max(1),
+                s.experts.max(1),
+            )))?,
+            n_gtiles: hip.alloc(4)?,
+            q81x: hip.alloc(Hip::q8_1_rows_bytes(s.e.next_multiple_of(32), cap))?,
+            q81a: hip.alloc(Hip::q8_1_rows_bytes(
+                hp.n_ff_exp.next_multiple_of(32),
+                (s.used * cap).max(1),
+            ))?,
         })
     }
 }
@@ -1673,7 +1717,22 @@ impl HipQwen35<'_> {
             if let Some(r) = &self.routes {
                 r.note(hip, il, &c.ids, n, s.used)?;
             }
-            if n == 1 && s.used <= CHUNK_ROWS {
+            if !hp.dense && n > CHUNK_ROWS {
+                // a big prompt chunk (ADR 0034): the pairs sorted by expert and cut into tiles, each weight part decoded once per tile
+                let np = n * s.used;
+                let mt = Hip::group_max_tiles(np, s.experts);
+                let tl = (&c.perm, &c.gtiles, &c.n_gtiles);
+                hip.group_build(&c.ids, np, s.experts, &c.perm, &c.gtiles, &c.n_gtiles)?;
+                hip.quantize_q8_1(&c.cur, &c.q81x, s.e, n)?;
+                moe.gate
+                    .matvec_grouped(hip, &c.q81x, s.used, &c.pgate, tl, mt)?;
+                moe.up
+                    .matvec_grouped(hip, &c.q81x, s.used, &c.pup, tl, mt)?;
+                silu_mul_rows(hip, &c.pgate, &c.pup, hp.n_ff_exp, np)?;
+                hip.quantize_q8_1(&c.pgate, &c.q81a, hp.n_ff_exp, np)?;
+                moe.down.matvec_grouped(hip, &c.q81a, 1, &c.pout, tl, mt)?;
+                hip.combine_pairs(&c.ffn, &c.pout, &c.wts, s.used, s.e, n)?;
+            } else if n == 1 && s.used <= CHUNK_ROWS {
                 // one token: the routed experts as `used` rows of one launch per matrix, instead of one launch per slot and
                 // matrix; `combine_pairs` adds the slots in order from 0.0, as fill-zero and the per-slot axpy do
                 moe.gate

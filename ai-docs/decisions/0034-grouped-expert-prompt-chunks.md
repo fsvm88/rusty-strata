@@ -37,6 +37,12 @@ experts (about 700 us a call at 2048 pairs, not at the dp4a limit: 16-pair tiles
 A real-model quality loss from the combined fast-mode rounding on a benchmark; a model with a routed kind outside the list (it keeps the
 16-row path).
 
+## Follow-up
+`qwen35moe` (`HipQwen35`) takes the same grouped chunk path (GDN and gated-attention layers unchanged, no sink attention there because of the
+output gate): Qwen3.5-35B-A3B UD-IQ2_XXS fully resident, 1024-token prompt, 2 reps: prefill 270 to about 750 tok/s (second rep 1025), decode
+53, text coherent and equal in its first tokens to exact mode's; synthetic fixture (`a_fast_mode_qwen35moe_prompt_chunk_runs_the_grouped_experts_within_tolerance_of_the_cpu_engine`, i-quant experts, Q6_K/Q8_0/Q4_K elsewhere) 3e-2 to 4e-2.
+`Mat::fast_rows_ok` also accepts F32/F16/BF16 matrices (their row kernels have no 16-row scratch).
+
 ## Not done
-`qwen35moe`, `qwen4exp`, `deepseek2`, `gpt-oss` prompt chunks (their own chunk paths keep 16 rows); Q3_K; the KV window; tuning the grouped
-kernel further (LDS tiling of the weights, WMMA).
+`qwen4exp`, `deepseek2`, `gpt-oss` prompt chunks (their own chunk paths keep 16 rows); Q3_K; the KV window; tuning the grouped kernel
+further (LDS tiling of the weights, WMMA).

@@ -762,3 +762,47 @@ fn a_128_wide_gdn_head_through_the_batched_prefill_matches_the_cpu_engine_bit_fo
     assert_eq!(bad, 0, "{bad} logits differ from the CPU engine");
     let _ = std::fs::remove_file(&p);
 }
+
+// covers S11-R017
+#[test]
+fn a_fast_mode_qwen35moe_prompt_chunk_runs_the_grouped_experts_within_tolerance_of_the_cpu_engine()
+{
+    // ADR 0034: in fast mode a `qwen35moe` model whose matrices all have fast kernels takes prompt chunks of up to 256 rows through the
+    // grouped expert launch (i-quant gate and up, Q6_K/Q8_0/Q4_K elsewhere); a 37-token prompt (one chunk over the 16-row limit) and the
+    // tokens after it stay within tolerance of the CPU engine, whole model on the device and with a CPU tail.
+    if hip_or_skip().is_none() {
+        return;
+    }
+    let cfg = Cfg35::base(47, Kinds4::b(), GgmlType::Bf16);
+    let p = std::env::temp_dir().join(format!("strata-hip-grp35-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen35::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let toks: Vec<u32> = (0..42).map(|i| (i * 7 + 3) % 90).collect();
+    let cpu = strata_engine::model::Qwen35Moe::load(&set).expect("cpu qwen35moe");
+    let mut st = cpu.new_state();
+    let want: Vec<Vec<f32>> = toks
+        .iter()
+        .map(|&t| cpu.forward(&mut st, t, None).unwrap())
+        .collect();
+    for split in [cfg.n_layer, 1] {
+        let hip = Hip::open().unwrap();
+        hip.set_fast_matvec(true);
+        let mut m = HipQwen35::load_split(hip, &set, 64, split).unwrap();
+        assert!(
+            m.chunk_capacity() > 16,
+            "split {split}: the grouped path is not on"
+        );
+        m.prefill(&toks[..37]).unwrap();
+        let mut worst = 0f32;
+        for i in 37..42 {
+            let got = m.forward(toks[i]).unwrap();
+            let scale = want[i].iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+            for (&g, &w) in got.iter().zip(&want[i]) {
+                worst = worst.max((g - w).abs() / scale);
+            }
+        }
+        eprintln!("grouped qwen35moe split {split}: worst relative {worst:e}");
+        assert!(worst < 1e-1, "split {split}: worst relative {worst:e}");
+    }
+    let _ = std::fs::remove_file(&p);
+}

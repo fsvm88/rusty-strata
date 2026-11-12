@@ -825,12 +825,14 @@ impl Mat {
             && self.cols.is_multiple_of(32)
     }
 
-    /// Whether a token-batched call of up to the chunk rows runs through a fast kernel (no exact scratch of 16 rows): a native plain
-    /// matrix or the fast F32 matvec.
+    /// Whether a token-batched call of up to the chunk rows runs without an exact scratch of 16 rows: a native plain matrix, the fast F32
+    /// matvec, or a float kind's row kernel (which reads the f32 activation directly).
     pub(crate) fn fast_rows_ok(&self) -> bool {
-        self.fast
-            .as_ref()
-            .is_some_and(|f| f.plain.is_some() || f.f32)
+        matches!(self.kind, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16)
+            || self
+                .fast
+                .as_ref()
+                .is_some_and(|f| f.plain.is_some() || f.f32)
     }
 
     /// The grouped expert matvec of a prompt chunk: each tile of the pair table multiplies its expert by the Q8_1 rows of its pairs
