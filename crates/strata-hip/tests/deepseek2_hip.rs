@@ -222,6 +222,11 @@ fn the_device_mla_attention_prefills_saves_restores_and_rolls_back_like_the_cpu_
                     HipDeepseek2::load_split(hip, set, 64, split).unwrap()
                 };
                 let mut dev = open();
+                // the wide variants qualify for the 256-row grouped prompt chunks (ADR 0034)
+                assert!(
+                    dev.chunk_capacity() > 16,
+                    "{name}, split {split}: the grouped path is not on"
+                );
                 dev.prefill(&toks[..37]).unwrap();
                 let saved = dev.slot_state().unwrap();
                 assert_eq!(saved.pos, 37);

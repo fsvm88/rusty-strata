@@ -2395,8 +2395,9 @@ impl Hip {
         })
     }
 
-    /// The query of one `deepseek2` token for the MLA attention, fast mode only: `q` is `[head][nope | rope]`; `qn` gets the nope parts
-    /// (`[head][nope]`) and `qpe` the rope parts rotated at position `pos` with the CPU's interleaved pairing (`[head][rope]`).
+    /// The query of `rows` consecutive `deepseek2` tokens (positions `pos..pos + rows`) for the MLA attention, fast mode only: `q` is
+    /// `[row][head][nope | rope]`; `qn` gets the nope parts (`[row][head][nope]`) and `qpe` the rope parts rotated with the CPU's interleaved
+    /// pairing (`[row][head][rope]`).
     ///
     /// # Errors
     /// [`HipError::Hip`] when the rotation table cannot be made or a launch fails.
@@ -2409,11 +2410,11 @@ impl Hip {
         n_head: usize,
         nope: usize,
         rp: usize,
-        pos: usize,
+        (pos, rows): (usize, usize),
         theta_scale: f32,
     ) -> Result<(), HipError> {
-        let rc = self.rope_cfg(rp, pos, 1, theta_scale)?;
-        // SAFETY: `q` holds `n_head * (nope + rp)` values, `qn` `n_head * nope`, `qpe` `n_head * rp`.
+        let rc = self.rope_cfg(rp, pos, rows, theta_scale)?;
+        // SAFETY: `q` holds `rows * n_head * (nope + rp)` values, `qn` `rows * n_head * nope`, `qpe` `rows * n_head * rp`.
         check("mla_q", unsafe {
             ffi::strata_hip_mla_q(
                 q.ptr.cast(),
@@ -2422,15 +2423,56 @@ impl Hip {
                 n_head as i32,
                 nope as i32,
                 rp as i32,
+                rows as i32,
                 &rc,
                 self.stream,
             )
         })
     }
 
-    /// The MLA attention of one token over the first `n` cells of the latent cache `kc` (`[cell][kl + rp]`, f32), fast mode only, with the
-    /// cells split across blocks (a local softmax per 128-cell chunk, then a merge): `qa` is `[head][kl]`, `qpe` `[head][rp]`, `lat` gets
-    /// `[head][kl]`, `part` is scratch of [`Self::mla_part_floats`] values.
+    /// Writes the latent cache cells of `rows` tokens at positions `base..base + rows`: the weighted RMS norm of the latent part of each raw
+    /// `kv` row (`[row][kl + rp]`) and its rope key rotated with the CPU's interleaved pairing, fast mode only.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a cache too small; [`HipError::Hip`] when the table cannot be made or a launch fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_cache_rows(
+        &self,
+        kv: &Buffer,
+        norm_w: &Buffer,
+        kc: &Buffer,
+        (kl, rp): (usize, usize),
+        eps: f32,
+        (base, rows): (usize, usize),
+        theta_scale: f32,
+    ) -> Result<(), HipError> {
+        if kc.packed || kc.bytes < (base + rows) * (kl + rp) * 4 || kv.bytes < rows * (kl + rp) * 4
+        {
+            return Err(HipError::Invalid(
+                "the MLA cache write needs an f32 cache that holds the cells".into(),
+            ));
+        }
+        let rc = self.rope_cfg(rp, base, rows, theta_scale)?;
+        // SAFETY: the sizes are checked above.
+        check("mla_cache_rows", unsafe {
+            ffi::strata_hip_mla_cache_rows(
+                kv.ptr.cast(),
+                norm_w.ptr.cast(),
+                kc.ptr.cast(),
+                base as i32,
+                kl as i32,
+                rp as i32,
+                eps,
+                rows as i32,
+                &rc,
+                self.stream,
+            )
+        })
+    }
+
+    /// The MLA attention of `rows` consecutive tokens over the latent cache `kc` (`[cell][kl + rp]`, f32), fast mode only, with the cells
+    /// split across blocks (a local softmax per 128-cell chunk, then a merge): row `r` attends to the first `n0 + r` cells; `qa` is
+    /// `[row][head][kl]`, `qpe` `[row][head][rp]`, `lat` gets `[row][head][kl]`, `part` is scratch of [`Self::mla_part_floats`] values.
     ///
     /// # Errors
     /// [`HipError::Invalid`] for a packed cache or scratch that is too small.
@@ -2440,7 +2482,7 @@ impl Hip {
         qa: &Buffer,
         qpe: &Buffer,
         kc: &Buffer,
-        n: usize,
+        (n0, rows): (usize, usize),
         n_head: usize,
         (kl, rp): (usize, usize),
         part: &Buffer,
@@ -2448,11 +2490,12 @@ impl Hip {
         scale: f32,
     ) -> Result<(), HipError> {
         if kc.packed
-            || n == 0
+            || n0 == 0
+            || rows == 0
             || kl + rp > 1088
-            || part.bytes < Self::mla_part_floats(n, n_head, kl) * 4
-            || lat.bytes < n_head * kl * 4
-            || kc.bytes < n * (kl + rp) * 4
+            || part.bytes < Self::mla_part_floats(n0 + rows - 1, rows, n_head, kl) * 4
+            || lat.bytes < rows * n_head * kl * 4
+            || kc.bytes < (n0 + rows - 1) * (kl + rp) * 4
         {
             return Err(HipError::Invalid(
                 "the MLA attention needs an f32 cache and big enough scratch".into(),
@@ -2464,22 +2507,23 @@ impl Hip {
                 qa.ptr.cast(),
                 qpe.ptr.cast(),
                 kc.ptr.cast(),
-                n as i32,
+                n0 as i32,
                 n_head as i32,
                 kl as i32,
                 rp as i32,
                 part.ptr.cast(),
                 lat.ptr.cast(),
                 scale,
+                rows as i32,
                 self.stream,
             )
         })
     }
 
-    /// The scratch values [`Self::mla_attention_split`] needs for `n` cells.
+    /// The scratch values [`Self::mla_attention_split`] needs for `rows` rows whose longest attends to `n_max` cells.
     #[must_use]
-    pub fn mla_part_floats(n: usize, n_head: usize, kl: usize) -> usize {
-        n_head * n.div_ceil(128) * (kl + 2)
+    pub fn mla_part_floats(n_max: usize, rows: usize, n_head: usize, kl: usize) -> usize {
+        rows * n_head * n_max.div_ceil(128) * (kl + 2)
     }
 
     /// The MLA attention of `rows` token rows over the latent cache `kc` (`[cell][kl + rp]`, f32), fast mode only: row `r` attends to the

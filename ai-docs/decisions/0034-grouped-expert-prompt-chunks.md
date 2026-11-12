@@ -50,6 +50,14 @@ small). gpt-oss-20b MXFP4, 12288 MiB cap, 2 reps: prefill 231 to about 1000 tok/
 unchanged 125/122; 64-token greedy chat text identical to exact mode's. Synthetic fixture (MXFP4 variant, 37-token prompt, slot round trip and
 rollback) within 5e-2.
 
+`deepseek2` (`HipDeepseek2`, GLM-4.7-Flash), with ADR 0033's device MLA attention: 256-row prompt chunks whose attention is batched (the
+latent cells of all rows in one launch `k_mla_cache_rows`, `k_mla_q` per row, the per-head absorption and expansion as grouped launches with pair =
+(token, head) and expert = head, `k_mla_attn_part`/`k_mla_merge` over rows in pieces of 16) and whose routed experts are grouped tiles after the device
+routing. GLM-4.7-Flash UD-IQ2_M, 12288 MiB cap: prefill about 130 to 527 tok/s (512-token prompt, 2 reps), 380 at 2048 tokens, decode unchanged
+(58 / 49); greedy chat text identical to exact mode's. The synthetic `wide_mla` fixture now also stores the routed experts as Q8_0 and uses signed quants
+(its first one-sided quants made the softmax one-hot and a rollback replay flip one token): 2e-7 of scale against the CPU engine, prefill, slot
+round trip and rollback included. The old `prefill_dense_fn!` macro is gone (both users write `prefill` by hand).
+
 ## Not done
-`qwen4exp`, `deepseek2` prompt chunks (their own chunk paths keep 16 rows); Q3_K; the KV window; tuning the grouped kernel
+`qwen4exp` prompt chunks (their own chunk paths keep 16 rows); Q3_K; the KV window; tuning the grouped kernel
 further (LDS tiling of the weights, WMMA).

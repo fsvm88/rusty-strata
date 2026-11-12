@@ -15,7 +15,6 @@ use strata_engine::model::SeqState;
 use strata_gguf::GgufSet;
 
 use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
-use crate::shared_impl::prefill_dense_fn;
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// A query projection: plain (the lite variant) or low-rank.
@@ -208,10 +207,26 @@ struct ChunkWork {
     logits: Buffer,
     ids: Buffer,
     wts: Buffer,
-    /// The routed experts' down products, `[slot][token][e]`.
+    /// The routed experts' down products, `[slot][token][e]` (grouped: `[pair][e]`).
     dn: Buffer,
     q8d: Buffer,
     q8s: Buffer,
+    /// The grouped launches (ADR 0034): pairs sorted by expert, the tile table and its count, the Q8_1 rows of the token activations and of
+    /// the pair activations; and the batched MLA attention's scratch: the nope and rotated rope query parts, the absorbed query, the weighted
+    /// latent, the Q8_1 rows of the first and the last, the (token, head) -> head ids and the split attention's partials.
+    perm: Buffer,
+    gtiles: Buffer,
+    n_gtiles: Buffer,
+    q81x: Buffer,
+    q81a: Buffer,
+    qn: Buffer,
+    qpe: Buffer,
+    qa: Buffer,
+    lat: Buffer,
+    q81n: Buffer,
+    q81l: Buffer,
+    mids: Buffer,
+    parts: Buffer,
 }
 
 /// Tokens per chunk of the batched prefill.
@@ -241,6 +256,8 @@ pub struct HipDeepseek2<'a> {
     /// The device latent caches (`[cell][kl + rope]` f32) of the device layers when the device attention is on (ADR 0033).
     dkv: Option<Vec<Buffer>>,
     theta_scale: f32,
+    /// The token rows of a prefill chunk (see [`Self::chunk_capacity`]).
+    crows: usize,
 }
 
 /// `y = m * x` for the `n` head rows of a per-head matrix (`m` has one expert per head, expert `h` reads row `h` of `x`), in launches
@@ -310,13 +327,13 @@ fn mla_token(
         true,
         &view(kc, row + kl, rp),
     )?;
-    hip.mla_q(q, &w.qn, &w.qpe, nh, nope, rp, pos, cx.theta_scale)?;
+    hip.mla_q(q, &w.qn, &w.qpe, nh, nope, rp, (pos, 1), cx.theta_scale)?;
     per_head(hip, &mla.wk_b, &w.hids, &w.qn, &w.qa, nh)?;
     hip.mla_attention_split(
         &w.qa,
         &w.qpe,
         kc,
-        pos + 1,
+        (pos + 1, 1),
         nh,
         (kl, rp),
         &w.parts,
@@ -324,6 +341,61 @@ fn mla_token(
         cx.scale,
     )?;
     per_head(hip, &mla.wv_b, &w.hids, &w.lat, att, nh)
+}
+
+/// The device MLA attention of a prompt chunk of `t` tokens at positions `base..base + t` (ADR 0034): the latent cells of every row are
+/// written with one launch, the query's nope part is absorbed per head as grouped launches (pair = (token, head), expert = head), the
+/// attention runs in pieces of [`CHUNK`] rows, and the weighted latent is expanded per head the same way. `q` and `kv` are the chunk's raw
+/// projections, `att` receives `[row][n_head * v_dim]`.
+#[allow(clippy::too_many_arguments)]
+fn mla_rows(
+    cx: &MlaCtx<'_>,
+    c: &ChunkWork,
+    mla: &DMla,
+    kc: &Buffer,
+    base: usize,
+    t: usize,
+    q: &Buffer,
+    kv: &Buffer,
+    att: &Buffer,
+) -> Result<(), HipError> {
+    let (hip, hp) = (cx.hip, cx.hp);
+    let (nh, nope, rp, kl) = (hp.n_head, hp.nope, hp.rope, hp.kv_lora);
+    hip.mla_cache_rows(
+        kv,
+        &mla.kv_a_norm,
+        kc,
+        (kl, rp),
+        hp.eps,
+        (base, t),
+        cx.theta_scale,
+    )?;
+    hip.mla_q(q, &c.qn, &c.qpe, nh, nope, rp, (base, t), cx.theta_scale)?;
+    let np = t * nh;
+    let mt = Hip::group_max_tiles(np, nh);
+    let tl = (&c.perm, &c.gtiles, &c.n_gtiles);
+    hip.group_build(&c.mids, np, nh, &c.perm, &c.gtiles, &c.n_gtiles)?;
+    hip.quantize_q8_1(&c.qn, &c.q81n, nope, np)?;
+    mla.wk_b.matvec_grouped(hip, &c.q81n, 1, &c.qa, tl, mt)?;
+    // the attention in pieces of CHUNK rows (its split scratch is sized for that many)
+    let mut r0 = 0;
+    while r0 < t {
+        let rows = (t - r0).min(CHUNK);
+        hip.mla_attention_split(
+            &view(&c.qa, r0 * nh * kl, rows * nh * kl),
+            &view(&c.qpe, r0 * nh * rp, rows * nh * rp),
+            kc,
+            (base + r0 + 1, rows),
+            nh,
+            (kl, rp),
+            &c.parts,
+            &view(&c.lat, r0 * nh * kl, rows * nh * kl),
+            cx.scale,
+        )?;
+        r0 += rows;
+    }
+    hip.quantize_q8_1(&c.lat, &c.q81l, kl, np)?;
+    mla.wv_b.matvec_grouped(hip, &c.q81l, 1, att, tl, mt)
 }
 
 impl<'a> HipDeepseek2<'a> {
@@ -370,7 +442,7 @@ impl<'a> HipDeepseek2<'a> {
             && kind_ok("blk.0.attn_v_b.weight", kl)
             && hip.kv_window().is_none()
             && hip.kv_format_codes() == (0, 0)
-            && Hip::mla_part_floats(context, nh, kl) * 4 <= 256 << 20
+            && Hip::mla_part_floats(context, CHUNK, nh, kl) * 4 <= 256 << 20
             && (nope + rp) <= 512
             && rp.is_multiple_of(2);
         let mut layers = Vec::with_capacity(split);
@@ -498,7 +570,7 @@ impl<'a> HipDeepseek2<'a> {
             qa: f(if device_attn { nh * kl } else { 1 })?,
             lat: f(if device_attn { nh * kl } else { 1 })?,
             parts: f(if device_attn {
-                Hip::mla_part_floats(context, nh, kl)
+                Hip::mla_part_floats(context, 1, nh, kl)
             } else {
                 1
             })?,
@@ -523,8 +595,37 @@ impl<'a> HipDeepseek2<'a> {
         };
         let used = hp.n_expert_used;
         let ffw = hp.n_ff.max(hp.n_ff_exp);
-        let cf = |n: usize| f32_buffer(&hip, (n * CHUNK).max(1));
-        let wide_rows = wide * CHUNK;
+        // ADR 0034: with the device MLA attention, every matrix of a chunk with a fast kernel and the routed experts grouped, a prompt chunk
+        // is 256 rows
+        let grouped = device_attn
+            && hip.chunk_rows() > CHUNK
+            && layers.iter().all(|l| {
+                let (mla_ok, q_ok) = (
+                    l.mla
+                        .as_ref()
+                        .is_some_and(|m| m.wk_b.grouped_ok() && m.wv_b.grouped_ok()),
+                    match &l.query {
+                        Query::Plain(m) => m.fast_rows_ok(),
+                        Query::Lora { a, b, .. } => a.fast_rows_ok() && b.fast_rows_ok(),
+                    },
+                );
+                let ffn_ok = match &l.ffn {
+                    DFfn::Dense(d) => [&d.gate, &d.up, &d.down].iter().all(|m| m.fast_rows_ok()),
+                    DFfn::Moe(m) => {
+                        m.fast.is_some()
+                            && [&m.gate, &m.up, &m.down].iter().all(|x| x.grouped_ok())
+                            && [&m.router, &m.sh_gate, &m.sh_up, &m.sh_down]
+                                .iter()
+                                .all(|x| x.fast_rows_ok())
+                    }
+                };
+                mla_ok && q_ok && ffn_ok && l.wkv_a.fast_rows_ok() && l.wo.fast_rows_ok()
+            });
+        let crows = if grouped { hip.chunk_rows() } else { CHUNK };
+        let cf = |n: usize| f32_buffer(&hip, (n * crows).max(1));
+        let wide_rows = wide * crows;
+        let pairs = crows * used.max(nh).max(1);
+        let ne_all = hp.n_expert.max(nh).max(1);
         let chunk = ChunkWork {
             x: cf(e)?,
             cur: cf(e)?,
@@ -544,12 +645,49 @@ impl<'a> HipDeepseek2<'a> {
             sg: cf(shared)?,
             su: cf(shared)?,
             logits: cf(hp.n_expert)?,
-            ids: hip.alloc((CHUNK * used).max(1) * 4)?,
-            wts: hip.alloc((CHUNK * used).max(1) * 4)?,
+            ids: hip.alloc((crows * used).max(1) * 4)?,
+            wts: hip.alloc((crows * used).max(1) * 4)?,
             dn: cf(e * used.max(1))?,
             q8d: hip.alloc(wide_rows.div_ceil(32) * 2)?,
             q8s: hip.alloc(wide_rows.div_ceil(32) * 32)?,
+            perm: hip.alloc(pairs * 4)?,
+            gtiles: hip.alloc(Hip::group_tile_bytes(Hip::group_max_tiles(pairs, ne_all)))?,
+            n_gtiles: hip.alloc(4)?,
+            q81x: hip.alloc(Hip::q8_1_rows_bytes(e.next_multiple_of(32), crows))?,
+            q81a: hip.alloc(Hip::q8_1_rows_bytes(
+                hp.n_ff_exp.next_multiple_of(32),
+                (crows * used).max(1),
+            ))?,
+            qn: f32_buffer(&hip, if device_attn { crows * nh * nope } else { 1 })?,
+            qpe: f32_buffer(&hip, if device_attn { crows * nh * rp } else { 1 })?,
+            qa: f32_buffer(&hip, if device_attn { crows * nh * kl } else { 1 })?,
+            lat: f32_buffer(&hip, if device_attn { crows * nh * kl } else { 1 })?,
+            q81n: hip.alloc(if device_attn {
+                Hip::q8_1_rows_bytes(nope.next_multiple_of(32), crows * nh)
+            } else {
+                4
+            })?,
+            q81l: hip.alloc(if device_attn {
+                Hip::q8_1_rows_bytes(kl.next_multiple_of(32), crows * nh)
+            } else {
+                4
+            })?,
+            mids: hip.alloc((crows * nh).max(1) * 4)?,
+            parts: f32_buffer(
+                &hip,
+                if device_attn {
+                    Hip::mla_part_floats(context, CHUNK, nh, kl)
+                } else {
+                    1
+                },
+            )?,
         };
+        if device_attn {
+            let ids: Vec<u8> = (0..crows * nh)
+                .flat_map(|p| ((p % nh) as i32).to_le_bytes())
+                .collect();
+            hip.upload(&chunk.mids, &ids)?;
+        }
         let state = cpu.new_state_with(hip.kv_format());
         let dkv = if device_attn {
             Some(
@@ -573,6 +711,7 @@ impl<'a> HipDeepseek2<'a> {
             context,
             dkv,
             theta_scale,
+            crows,
         })
     }
 
@@ -598,6 +737,13 @@ impl<'a> HipDeepseek2<'a> {
     #[must_use]
     pub fn hip(&self) -> &Hip {
         &self.hip
+    }
+
+    /// The token rows of one prefill chunk: 16, or 256 when fast mode runs the experts as grouped tiles and the MLA attention in batches
+    /// (ADR 0033, 0034).
+    #[must_use]
+    pub fn chunk_capacity(&self) -> usize {
+        self.crows
     }
 
     /// Tokens consumed so far.
@@ -931,13 +1077,28 @@ impl<'a> HipDeepseek2<'a> {
         }
     }
 
-    prefill_dense_fn! {
-    /// Consumes `tokens` without computing logits, in chunks of up to [`CHUNK`] tokens: every product of a chunk is one launch
-    /// (`matvec_rows`; the routed experts through per-row expert ids and a device weighted sum), the stateful attention core runs
-    /// token by token on the host. Bit-identical to feeding the tokens one at a time.
+    /// Consumes `tokens` without computing logits, in chunks of up to 16 tokens (256 with the grouped launches of fast mode, ADR 0034): every
+    /// product of a chunk is one launch (`matvec_rows`; the routed experts through per-row expert ids and a device weighted sum, or as
+    /// grouped tiles), the attention core runs on the device (fast mode) or token by token on the host. Without fast mode bit-identical to
+    /// feeding the tokens one at a time.
     ///
     /// # Errors
     /// As [`Self::forward`].
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
+        for chunk in tokens.chunks(self.crows) {
+            if self.pos + chunk.len() > self.context {
+                return Err(HipError::Invalid(format!(
+                    "context {} is full",
+                    self.context
+                )));
+            }
+            if chunk.len() == 1 {
+                self.step(chunk[0], false)?;
+            } else {
+                self.prefill_chunk(chunk)?;
+            }
+        }
+        Ok(())
     }
 
     /// `n` values of each of `t` rows through `silu_mul` (`gate = silu(gate) * up`): the flat launch when a row is whole groups of
@@ -999,16 +1160,10 @@ impl<'a> HipDeepseek2<'a> {
                     theta_scale: self.theta_scale,
                     scale: self.cpu.attn_scale(),
                 };
-                for ti in 0..t {
-                    mla_token(
-                        &cx,
-                        mla,
-                        &dkv[il],
-                        base + ti,
-                        &view(&c.q, ti * nh * kd, nh * kd),
-                        &view(&c.kv, ti * (kl + rp), kl + rp),
-                        &view(&c.att, ti * nh * vd, nh * vd),
-                    )?;
+                if self.crows > CHUNK || t >= 2 {
+                    mla_rows(&cx, c, mla, &dkv[il], base, t, &c.q, &c.kv, &c.att)?;
+                } else {
+                    mla_token(&cx, mla, &dkv[il], base, &c.q, &c.kv, &c.att)?;
                 }
             } else {
                 let (mut iq, mut ik, mut iw) = (Vec::new(), Vec::new(), Vec::new());
@@ -1108,47 +1263,62 @@ impl<'a> HipDeepseek2<'a> {
                         hip.upload(&c.ids, &ids)?;
                         hip.upload(&c.wts, &wts)?;
                     }
-                    if gate.wants_q8_0() || up.wants_q8_0() {
-                        hip.quantize_q8_0(&c.cur, &c.q8d, &c.q8s, t * e)?;
-                    }
-                    for s in 0..used {
-                        let ex = Some((&c.ids, s, used));
-                        let at = s * t * nff;
-                        gate.matvec_rows(
-                            hip,
-                            ex,
-                            &c.cur,
-                            Some((&c.q8d, &c.q8s)),
-                            &view(&c.g, at, t * nff),
-                            t,
-                        )?;
-                        up.matvec_rows(
-                            hip,
-                            ex,
-                            &c.cur,
-                            Some((&c.q8d, &c.q8s)),
-                            &view(&c.u, at, t * nff),
-                            t,
-                        )?;
-                    }
-                    Self::silu_rows(hip, &c.g, &c.u, nff, used * t)?;
-                    hip.fill_zero(&c.ffn, t * e)?;
-                    for s in 0..used {
-                        let x = view(&c.g, s * t * nff, t * nff);
-                        // the activation rows of this slot, quantised for a Q8_0-activation down matrix
-                        if down.wants_q8_0() {
-                            hip.quantize_q8_0(&x, &c.q8d, &c.q8s, t * nff)?;
+                    if moe.fast.is_some() && self.crows > CHUNK {
+                        // grouped tiles (ADR 0034): the pairs sorted by expert, each weight part decoded once per tile of up to 8 pairs
+                        let np = t * used;
+                        let mt = Hip::group_max_tiles(np, hp.n_expert);
+                        let tl = (&c.perm, &c.gtiles, &c.n_gtiles);
+                        hip.group_build(&c.ids, np, hp.n_expert, &c.perm, &c.gtiles, &c.n_gtiles)?;
+                        hip.quantize_q8_1(&c.cur, &c.q81x, e, t)?;
+                        gate.matvec_grouped(hip, &c.q81x, used, &c.g, tl, mt)?;
+                        up.matvec_grouped(hip, &c.q81x, used, &c.u, tl, mt)?;
+                        Self::silu_rows(hip, &c.g, &c.u, nff, np)?;
+                        hip.quantize_q8_1(&c.g, &c.q81a, nff, np)?;
+                        down.matvec_grouped(hip, &c.q81a, 1, &c.dn, tl, mt)?;
+                        hip.combine_pairs(&c.ffn, &c.dn, &c.wts, used, e, t)?;
+                    } else {
+                        if gate.wants_q8_0() || up.wants_q8_0() {
+                            hip.quantize_q8_0(&c.cur, &c.q8d, &c.q8s, t * e)?;
                         }
-                        let y = view(&c.dn, s * t * e, t * e);
-                        down.matvec_rows(
-                            hip,
-                            Some((&c.ids, s, used)),
-                            &x,
-                            Some((&c.q8d, &c.q8s)),
-                            &y,
-                            t,
-                        )?;
-                        hip.axpy_weight_dev(&c.ffn, &y, &c.wts, s, used, e, t)?;
+                        for s in 0..used {
+                            let ex = Some((&c.ids, s, used));
+                            let at = s * t * nff;
+                            gate.matvec_rows(
+                                hip,
+                                ex,
+                                &c.cur,
+                                Some((&c.q8d, &c.q8s)),
+                                &view(&c.g, at, t * nff),
+                                t,
+                            )?;
+                            up.matvec_rows(
+                                hip,
+                                ex,
+                                &c.cur,
+                                Some((&c.q8d, &c.q8s)),
+                                &view(&c.u, at, t * nff),
+                                t,
+                            )?;
+                        }
+                        Self::silu_rows(hip, &c.g, &c.u, nff, used * t)?;
+                        hip.fill_zero(&c.ffn, t * e)?;
+                        for s in 0..used {
+                            let x = view(&c.g, s * t * nff, t * nff);
+                            // the activation rows of this slot, quantised for a Q8_0-activation down matrix
+                            if down.wants_q8_0() {
+                                hip.quantize_q8_0(&x, &c.q8d, &c.q8s, t * nff)?;
+                            }
+                            let y = view(&c.dn, s * t * e, t * e);
+                            down.matvec_rows(
+                                hip,
+                                Some((&c.ids, s, used)),
+                                &x,
+                                Some((&c.q8d, &c.q8s)),
+                                &y,
+                                t,
+                            )?;
+                            hip.axpy_weight_dev(&c.ffn, &y, &c.wts, s, used, e, t)?;
+                        }
                     }
                     let shared = hp.n_ff_exp * hp.n_expert_shared;
                     mm(c, sh_gate, &c.cur, &c.sg)?;

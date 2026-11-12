@@ -39,6 +39,17 @@ fn q8_bytes(r: &mut Rng, n_elems: usize) -> Vec<u8> {
     out
 }
 
+/// Random Q8_0 blocks with quants of both signs (zero mean), for fixtures whose products must not add up coherently.
+fn q8_signed_bytes(r: &mut Rng, n_elems: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..n_elems / 32 {
+        let d = strata_gguf::f32_to_f16(0.004 + 0.002 * r.next());
+        out.extend(d.to_le_bytes());
+        out.extend((0..32).map(|_| ((r.next() - 0.5) * 200.0) as i8 as u8));
+    }
+    out
+}
+
 /// Random MXFP4 blocks: a small E8M0 scale (2^-9 .. 2^-7), arbitrary nibbles.
 fn mxfp4_bytes(r: &mut Rng, n_elems: usize) -> Vec<u8> {
     let mut out = Vec::new();
@@ -1229,8 +1240,9 @@ pub struct Deepseek2Opts {
     /// The legacy layout of older conversions (spec S17f-R003): no `*_mla` keys (the head widths under `key_length` /
     /// `value_length`) and one `attn_kv_b.weight` per layer holding the same values the split `attn_k_b` / `attn_v_b` would.
     pub legacy_kv_b: bool,
-    /// A wider MLA: the key nope part and the latent 32 wide (instead of 16 and 24) and the per-head `attn_k_b` / `attn_v_b` stored as
-    /// Q8_0, so a device engine can run them through its quantised kernels (ADR 0033). Not combinable with `legacy_kv_b`.
+    /// A wider MLA: the key nope part and the latent 32 wide (instead of 16 and 24) and the per-head `attn_k_b` / `attn_v_b` and the routed
+    /// expert stacks stored as Q8_0, so a device engine can run them through its quantised and grouped kernels (ADR 0033, 0034). Not
+    /// combinable with `legacy_kv_b`.
     pub wide_mla: bool,
 }
 
@@ -1398,13 +1410,20 @@ pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
             continue;
         }
         let n: usize = dims.iter().product::<u64>() as usize;
-        // `wide_mla` writes the per-head key and value matrices as Q8_0 (random blocks, as the other quantised fixtures)
-        if o.wide_mla && (name.ends_with("attn_k_b.weight") || name.ends_with("attn_v_b.weight")) {
+        // `wide_mla` writes the per-head key and value matrices and the routed expert stacks as Q8_0 (random blocks, as the other quantised
+        // fixtures)
+        if o.wide_mla
+            && (name.ends_with("attn_k_b.weight")
+                || name.ends_with("attn_v_b.weight")
+                || name.ends_with("ffn_gate_exps.weight")
+                || name.ends_with("ffn_up_exps.weight")
+                || name.ends_with("ffn_down_exps.weight"))
+        {
             ts.push(TensorSpec {
                 name,
                 dims,
                 ty: GgmlType::Q8_0,
-                data: q8_bytes(&mut r, n),
+                data: q8_signed_bytes(&mut r, n),
             });
             continue;
         }

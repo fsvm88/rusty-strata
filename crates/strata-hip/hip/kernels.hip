@@ -1428,21 +1428,60 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
 
 // deepseek2 MLA, fast mode (ADR 0033). Splits the raw query `[head][nope | rope]` of one token row into the nope part (rows of `nope`
 // for the per-head absorption matvec) and the rope part rotated with the CPU's interleaved pairing from the host-made table (`rc.tab`).
-__global__ void k_mla_q(const float* q, float* qn, float* qpe, int n_head, int nope, int rp, RopeCfg rc) {
+__global__ void k_mla_q(const float* q_all, float* qn_all, float* qpe_all, int n_head, int nope, int rp, RopeCfg rc) {
     const int h = blockIdx.x;
+    const int row = blockIdx.y;  // token row of a chunk; its table row is `row`
     const int t = threadIdx.x;
-    const float* src = q + size_t(h) * size_t(nope + rp);
+    const float* src = q_all + (size_t(row) * n_head + h) * size_t(nope + rp);
+    float* qn = qn_all + (size_t(row) * n_head + h) * size_t(nope);
+    float* qpe = qpe_all + (size_t(row) * n_head + h) * size_t(rp);
     for (int i = t; i < nope; i += blockDim.x) {
-        qn[size_t(h) * nope + i] = src[i];
+        qn[i] = src[i];
     }
     const int half = rp / 2;
     for (int p = t; p < half; p += blockDim.x) {
-        const float c = rc.tab[size_t(p) * 2];
-        const float sn = rc.tab[size_t(p) * 2 + 1];
+        const float c = rc.tab[(size_t(row) * half + p) * 2];
+        const float sn = rc.tab[(size_t(row) * half + p) * 2 + 1];
         const float x0 = src[nope + 2 * p];
         const float x1 = src[nope + 2 * p + 1];
-        qpe[size_t(h) * rp + 2 * p] = fmaf(x0, c, -fmul(x1, sn));
-        qpe[size_t(h) * rp + 2 * p + 1] = fmaf(x0, sn, fmul(x1, c));
+        qpe[2 * p] = fmaf(x0, c, -fmul(x1, sn));
+        qpe[2 * p + 1] = fmaf(x0, sn, fmul(x1, c));
+    }
+}
+
+// The latent cache cells of `rows` tokens: the normed latent (weighted RMS norm) and the rope key rotated with the CPU's interleaved
+// pairing from the host-made table (row r at position base + r) into `kc[(base + r) * (kl + rp)]`. `kv` is `[row][kl + rp]` raw.
+__global__ void k_mla_cache_rows(const float* kv, const float* norm_w, float* kc, int base, int kl, int rp, float eps, RopeCfg rc) {
+    const int row = blockIdx.x;
+    const int t = threadIdx.x;
+    const int nt = blockDim.x;
+    const float* src = kv + size_t(row) * (kl + rp);
+    float* dst = kc + size_t(base + row) * (kl + rp);
+    __shared__ float red[256];
+    float ss = 0.0f;
+    for (int i = t; i < kl; i += nt) {
+        ss += src[i] * src[i];
+    }
+    red[t] = ss;
+    __syncthreads();
+    for (int s = nt / 2; s > 0; s >>= 1) {
+        if (t < s) {
+            red[t] += red[t + s];
+        }
+        __syncthreads();
+    }
+    const float scale = rsqrtf(red[0] / float(kl) + eps);
+    for (int i = t; i < kl; i += nt) {
+        dst[i] = src[i] * scale * norm_w[i];
+    }
+    const int half = rp / 2;
+    for (int p = t; p < half; p += nt) {
+        const float c = rc.tab[(size_t(row) * half + p) * 2];
+        const float sn = rc.tab[(size_t(row) * half + p) * 2 + 1];
+        const float x0 = src[kl + 2 * p];
+        const float x1 = src[kl + 2 * p + 1];
+        dst[kl + 2 * p] = fmaf(x0, c, -fmul(x1, sn));
+        dst[kl + 2 * p + 1] = fmaf(x0, sn, fmul(x1, c));
     }
 }
 
@@ -1536,17 +1575,23 @@ __global__ void k_mla_attention(const float* qa_all, const float* qpe_all, const
 // Split-cells MLA decode attention (one token row): block (head, chunk) handles up to `MLA_CHUNK` cells with a local softmax and the
 // unnormalised weighted latent, and `k_mla_merge` combines the chunks of a head with the usual rescaling by the running maximum.
 #define MLA_CHUNK 128
-__global__ void k_mla_attn_part(const float* qa_all, const float* qpe_all, const float* kc, int n, int n_head, int kl, int rp,
-                                float* part, int n_chunk, float scale) {
+// Row r attends to `n0 + r` cells; the chunk count per head is `n_chunk` (for the longest row), a row's own count is ceil((n0 + r) / 128).
+__global__ void k_mla_attn_part(const float* qa_all, const float* qpe_all, const float* kc, int n0, int n_head, int kl, int rp, float* part,
+                                int n_chunk, float scale) {
     const int h = blockIdx.x;
     const int ck = blockIdx.y;
+    const int row = blockIdx.z;
+    const int n = n0 + row;
+    const int p0 = ck * MLA_CHUNK;
+    if (p0 >= n) {
+        return;
+    }
     const int t = threadIdx.x;
     const int nt = blockDim.x;
     const int w = kl + rp;
-    const int p0 = ck * MLA_CHUNK;
     const int cnt = min(MLA_CHUNK, n - p0);
-    const float* qa = qa_all + size_t(h) * kl;
-    const float* qpe = qpe_all + size_t(h) * rp;
+    const float* qa = qa_all + (size_t(row) * n_head + h) * size_t(kl);
+    const float* qpe = qpe_all + (size_t(row) * n_head + h) * size_t(rp);
     __shared__ float qs[1088];
     __shared__ float sc[MLA_CHUNK];
     __shared__ float red[256];
@@ -1602,7 +1647,7 @@ __global__ void k_mla_attn_part(const float* qa_all, const float* qpe_all, const
         }
         __syncthreads();
     }
-    float* out = part + (size_t(h) * n_chunk + ck) * size_t(kl + 2);
+    float* out = part + ((size_t(row) * n_head + h) * n_chunk + ck) * size_t(kl + 2);
     if (t == 0) {
         out[kl] = mx;
         out[kl + 1] = red[0];
@@ -1623,25 +1668,27 @@ __global__ void k_mla_attn_part(const float* qa_all, const float* qpe_all, const
     }
 }
 
-__global__ void k_mla_merge(const float* part, int n_chunk, int kl, float* lat_all) {
+__global__ void k_mla_merge(const float* part, int n0, int n_chunk, int kl, int n_head, float* lat_all) {
     const int h = blockIdx.x;
+    const int row = blockIdx.y;
     const int t = threadIdx.x;
-    const float* base = part + size_t(h) * n_chunk * size_t(kl + 2);
+    const int nc = (n0 + row + MLA_CHUNK - 1) / MLA_CHUNK;
+    const float* base = part + (size_t(row) * n_head + h) * n_chunk * size_t(kl + 2);
     float mx = -INFINITY;
-    for (int c = 0; c < n_chunk; ++c) {
+    for (int c = 0; c < nc; ++c) {
         mx = fmaxf(mx, base[size_t(c) * (kl + 2) + kl]);
     }
     float l = 0.0f;
-    for (int c = 0; c < n_chunk; ++c) {
+    for (int c = 0; c < nc; ++c) {
         l += base[size_t(c) * (kl + 2) + kl + 1] * expf(base[size_t(c) * (kl + 2) + kl] - mx);
     }
     const float inv = 1.0f / l;
     for (int d = t; d < kl; d += blockDim.x) {
         float acc = 0.0f;
-        for (int c = 0; c < n_chunk; ++c) {
+        for (int c = 0; c < nc; ++c) {
             acc += base[size_t(c) * (kl + 2) + d] * expf(base[size_t(c) * (kl + 2) + kl] - mx);
         }
-        lat_all[size_t(h) * kl + d] = acc * inv;
+        lat_all[(size_t(row) * n_head + h) * kl + d] = acc * inv;
     }
 }
 
@@ -3976,24 +4023,33 @@ int strata_hip_route_ds2(const float* logits, const float* bias, int n, int k, i
     return int(hipGetLastError());
 }
 
-int strata_hip_mla_q(const float* q, float* qn, float* qpe, int n_head, int nope, int rp, const RopeCfg* rc, void* stream) {
-    if (rc->tab == nullptr || (rp % 2) != 0) {
+int strata_hip_mla_q(const float* q, float* qn, float* qpe, int n_head, int nope, int rp, int rows, const RopeCfg* rc, void* stream) {
+    if (rc->tab == nullptr || (rp % 2) != 0 || rows < 1) {
         return int(hipErrorInvalidValue);
     }
-    k_mla_q<<<n_head, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(q, qn, qpe, n_head, nope, rp, *rc);
+    k_mla_q<<<dim3(n_head, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(q, qn, qpe, n_head, nope, rp, *rc);
     return int(hipGetLastError());
 }
 
-// One token: `part` holds `n_head * ceil(n / MLA_CHUNK) * (kl + 2)` values.
-int strata_hip_mla_attention_split(const float* qa, const float* qpe, const float* kc, int n, int n_head, int kl, int rp, float* part,
-                                   float* lat, float scale, void* stream) {
-    if (n < 1 || kl + rp > 1088) {
+int strata_hip_mla_cache_rows(const float* kv, const float* norm_w, float* kc, int base, int kl, int rp, float eps, int rows, const RopeCfg* rc,
+                              void* stream) {
+    if (rc->tab == nullptr || (rp % 2) != 0 || rows < 1) {
         return int(hipErrorInvalidValue);
     }
-    const int n_chunk = (n + MLA_CHUNK - 1) / MLA_CHUNK;
+    k_mla_cache_rows<<<rows, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(kv, norm_w, kc, base, kl, rp, eps, *rc);
+    return int(hipGetLastError());
+}
+
+// `rows` tokens: row r attends to `n0 + r` cells; `part` holds `rows * n_head * ceil((n0 + rows - 1) / MLA_CHUNK) * (kl + 2)` values.
+int strata_hip_mla_attention_split(const float* qa, const float* qpe, const float* kc, int n0, int n_head, int kl, int rp, float* part,
+                                   float* lat, float scale, int rows, void* stream) {
+    if (n0 < 1 || rows < 1 || kl + rp > 1088) {
+        return int(hipErrorInvalidValue);
+    }
+    const int n_chunk = (n0 + rows - 1 + MLA_CHUNK - 1) / MLA_CHUNK;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    k_mla_attn_part<<<dim3(n_head, n_chunk), 256, 0, s>>>(qa, qpe, kc, n, n_head, kl, rp, part, n_chunk, scale);
-    k_mla_merge<<<n_head, 256, 0, s>>>(part, n_chunk, kl, lat);
+    k_mla_attn_part<<<dim3(n_head, n_chunk, rows), 256, 0, s>>>(qa, qpe, kc, n0, n_head, kl, rp, part, n_chunk, scale);
+    k_mla_merge<<<dim3(n_head, rows), 256, 0, s>>>(part, n0, n_chunk, kl, n_head, lat);
     return int(hipGetLastError());
 }
 

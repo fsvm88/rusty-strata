@@ -238,27 +238,3 @@ macro_rules! prefill_moe_fn {
     };
 }
 pub(crate) use prefill_moe_fn;
-
-// Prefill of HipDeepseek2 and HipGptOss.
-macro_rules! prefill_dense_fn {
-    ($(#[$meta:meta])*) => {
-        $(#[$meta])*
-        pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
-            for chunk in tokens.chunks(CHUNK) {
-                if self.pos + chunk.len() > self.context {
-                    return Err(HipError::Invalid(format!(
-                        "context {} is full",
-                        self.context
-                    )));
-                }
-                if chunk.len() == 1 {
-                    self.step(chunk[0], false)?;
-                } else {
-                    self.prefill_chunk(chunk)?;
-                }
-            }
-            Ok(())
-        }
-    };
-}
-pub(crate) use prefill_dense_fn;

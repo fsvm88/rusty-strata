@@ -833,6 +833,19 @@ unsafe extern "C" {
         n_head: c_int,
         nope: c_int,
         rp: c_int,
+        rows: c_int,
+        rc: *const RopeCfg,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_mla_cache_rows(
+        kv: *const f32,
+        norm_w: *const f32,
+        kc: *mut f32,
+        base: c_int,
+        kl: c_int,
+        rp: c_int,
+        eps: f32,
+        rows: c_int,
         rc: *const RopeCfg,
         stream: HipStream,
     ) -> c_int;
@@ -847,6 +860,7 @@ unsafe extern "C" {
         part: *mut f32,
         lat: *mut f32,
         scale: f32,
+        rows: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_mla_attention(
