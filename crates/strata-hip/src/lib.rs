@@ -2395,6 +2395,191 @@ impl Hip {
         })
     }
 
+    /// The query of one `deepseek2` token for the MLA attention, fast mode only: `q` is `[head][nope | rope]`; `qn` gets the nope parts
+    /// (`[head][nope]`) and `qpe` the rope parts rotated at position `pos` with the CPU's interleaved pairing (`[head][rope]`).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the rotation table cannot be made or a launch fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_q(
+        &self,
+        q: &Buffer,
+        qn: &Buffer,
+        qpe: &Buffer,
+        n_head: usize,
+        nope: usize,
+        rp: usize,
+        pos: usize,
+        theta_scale: f32,
+    ) -> Result<(), HipError> {
+        let rc = self.rope_cfg(rp, pos, 1, theta_scale)?;
+        // SAFETY: `q` holds `n_head * (nope + rp)` values, `qn` `n_head * nope`, `qpe` `n_head * rp`.
+        check("mla_q", unsafe {
+            ffi::strata_hip_mla_q(
+                q.ptr.cast(),
+                qn.ptr.cast(),
+                qpe.ptr.cast(),
+                n_head as i32,
+                nope as i32,
+                rp as i32,
+                &rc,
+                self.stream,
+            )
+        })
+    }
+
+    /// The MLA attention of one token over the first `n` cells of the latent cache `kc` (`[cell][kl + rp]`, f32), fast mode only, with the
+    /// cells split across blocks (a local softmax per 128-cell chunk, then a merge): `qa` is `[head][kl]`, `qpe` `[head][rp]`, `lat` gets
+    /// `[head][kl]`, `part` is scratch of [`Self::mla_part_floats`] values.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a packed cache or scratch that is too small.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_attention_split(
+        &self,
+        qa: &Buffer,
+        qpe: &Buffer,
+        kc: &Buffer,
+        n: usize,
+        n_head: usize,
+        (kl, rp): (usize, usize),
+        part: &Buffer,
+        lat: &Buffer,
+        scale: f32,
+    ) -> Result<(), HipError> {
+        if kc.packed
+            || n == 0
+            || kl + rp > 1088
+            || part.bytes < Self::mla_part_floats(n, n_head, kl) * 4
+            || lat.bytes < n_head * kl * 4
+            || kc.bytes < n * (kl + rp) * 4
+        {
+            return Err(HipError::Invalid(
+                "the MLA attention needs an f32 cache and big enough scratch".into(),
+            ));
+        }
+        // SAFETY: the sizes are checked above.
+        check("mla_attention_split", unsafe {
+            ffi::strata_hip_mla_attention_split(
+                qa.ptr.cast(),
+                qpe.ptr.cast(),
+                kc.ptr.cast(),
+                n as i32,
+                n_head as i32,
+                kl as i32,
+                rp as i32,
+                part.ptr.cast(),
+                lat.ptr.cast(),
+                scale,
+                self.stream,
+            )
+        })
+    }
+
+    /// The scratch values [`Self::mla_attention_split`] needs for `n` cells.
+    #[must_use]
+    pub fn mla_part_floats(n: usize, n_head: usize, kl: usize) -> usize {
+        n_head * n.div_ceil(128) * (kl + 2)
+    }
+
+    /// The MLA attention of `rows` token rows over the latent cache `kc` (`[cell][kl + rp]`, f32), fast mode only: row `r` attends to the
+    /// first `n_pos0 + r` cells. `qa` is `[row][head][kl]`, `qpe` `[row][head][rp]`; `lat` gets `[row][head][kl]`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for scratch that is too small.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_attention(
+        &self,
+        qa: &Buffer,
+        qpe: &Buffer,
+        kc: &Buffer,
+        n_pos0: usize,
+        n_head: usize,
+        (kl, rp): (usize, usize),
+        scores: &Buffer,
+        score_stride: usize,
+        lat: &Buffer,
+        scale: f32,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        if kc.packed
+            || kl + rp > 1088
+            || score_stride < n_pos0 + rows.saturating_sub(1)
+            || scores.bytes < rows * n_head * score_stride * 4
+            || lat.bytes < rows * n_head * kl * 4
+            || kc.bytes < (n_pos0 + rows.saturating_sub(1)) * (kl + rp) * 4
+        {
+            return Err(HipError::Invalid(
+                "the MLA attention needs an f32 cache and big enough scratch".into(),
+            ));
+        }
+        // SAFETY: the sizes are checked above.
+        check("mla_attention", unsafe {
+            ffi::strata_hip_mla_attention(
+                qa.ptr.cast(),
+                qpe.ptr.cast(),
+                kc.ptr.cast(),
+                n_pos0 as i32,
+                n_head as i32,
+                kl as i32,
+                rp as i32,
+                scores.ptr.cast(),
+                score_stride as i32,
+                lat.ptr.cast(),
+                scale,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The `deepseek2` router for `rows` token rows, fast mode only (the engine's `route_from_logits`): sigmoid or softmax gating over the
+    /// `n` logits, the selection bias added for the choice only, the group filter when `groups > 1`, the top `k` by selection score (lower
+    /// index on ties), their unbiased probabilities as weights, normalised (floored) when `norm` and scaled when `scale` is not 0 or 1.
+    /// `ids` and `wts` hold `rows * k` values.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for `n` over 512 or `k` outside `1..=n`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_ds2(
+        &self,
+        logits: &Buffer,
+        bias: Option<&Buffer>,
+        n: usize,
+        k: usize,
+        sigmoid: bool,
+        (groups, group_used): (usize, usize),
+        norm: bool,
+        scale: f32,
+        ids: &Buffer,
+        wts: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        if n == 0 || n > 512 || k == 0 || k > n || groups > 64 {
+            return Err(HipError::Invalid(format!(
+                "router of {n} experts, top-{k}, {groups} groups out of range"
+            )));
+        }
+        // SAFETY: `logits` holds `rows * n` values, `bias` (when given) `n`, `ids`/`wts` `rows * k`.
+        check("route_ds2", unsafe {
+            ffi::strata_hip_route_ds2(
+                logits.ptr.cast(),
+                bias.map_or(std::ptr::null(), |b| b.ptr.cast()),
+                n as i32,
+                k as i32,
+                i32::from(sigmoid),
+                groups as i32,
+                group_used as i32,
+                i32::from(norm),
+                scale,
+                ids.ptr.cast(),
+                wts.ptr.cast(),
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// The `gpt-oss` attention of `rows` token rows, fast mode only (f32 caches, the parallel float order): row `r` attends to the
     /// `n_pos0 + r` cells `0..` of `kc`/`vc` (`[cell][nkv * hd]`), the newest `n_swa` of them when `n_swa > 0`, with the softmax over the
     /// scores and the head's sink logit `sinks[h]` (which adds no value row). `scores` holds `rows * n_head * score_stride` values.

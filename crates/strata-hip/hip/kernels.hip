@@ -1425,6 +1425,356 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
     }
 }
 
+// deepseek2 MLA, fast mode (ADR 0033). Splits the raw query `[head][nope | rope]` of one token row into the nope part (rows of `nope`
+// for the per-head absorption matvec) and the rope part rotated with the CPU's interleaved pairing from the host-made table (`rc.tab`).
+__global__ void k_mla_q(const float* q, float* qn, float* qpe, int n_head, int nope, int rp, RopeCfg rc) {
+    const int h = blockIdx.x;
+    const int t = threadIdx.x;
+    const float* src = q + size_t(h) * size_t(nope + rp);
+    for (int i = t; i < nope; i += blockDim.x) {
+        qn[size_t(h) * nope + i] = src[i];
+    }
+    const int half = rp / 2;
+    for (int p = t; p < half; p += blockDim.x) {
+        const float c = rc.tab[size_t(p) * 2];
+        const float sn = rc.tab[size_t(p) * 2 + 1];
+        const float x0 = src[nope + 2 * p];
+        const float x1 = src[nope + 2 * p + 1];
+        qpe[size_t(h) * rp + 2 * p] = fmaf(x0, c, -fmul(x1, sn));
+        qpe[size_t(h) * rp + 2 * p + 1] = fmaf(x0, sn, fmul(x1, c));
+    }
+}
+
+// MLA attention over the latent cache `kc` (`[cell][kl + rp]`: the normed latent then the rotated rope key; the values are the latent
+// half): block (head, token row); row r attends to `n_pos0 + r` cells. The query of head h is `qa[h]` (kl, the absorbed nope part) and
+// `qpe[h]` (rp). Output `lat[h]` (kl): the probability-weighted latent. One kv head, so every query head reads the same cells.
+__global__ void k_mla_attention(const float* qa_all, const float* qpe_all, const float* kc, int n_pos0, int n_head, int kl, int rp,
+                                float* scores, int score_stride, float* lat_all, float scale) {
+    const int h = blockIdx.x;
+    const int row = blockIdx.y;
+    const int t = threadIdx.x;
+    const int nt = blockDim.x;
+    const int n = n_pos0 + row;
+    const int w = kl + rp;
+    const float* qa = qa_all + (size_t(row) * n_head + h) * size_t(kl);
+    const float* qpe = qpe_all + (size_t(row) * n_head + h) * size_t(rp);
+    float* sc = scores + (size_t(row) * n_head + h) * size_t(score_stride);
+    float* lat = lat_all + (size_t(row) * n_head + h) * size_t(kl);
+    __shared__ float red[256];
+    __shared__ float qs[1088];  // the query [qa | qpe] of the head (kl + rp <= 1088)
+    for (int i = t; i < kl; i += nt) {
+        qs[i] = qa[i];
+    }
+    for (int i = t; i < rp; i += nt) {
+        qs[kl + i] = qpe[i];
+    }
+    __syncthreads();
+    // one warp per cell: coalesced reads of the cell's row, a shuffle reduction
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const int nwarp = nt >> 5;
+    for (int p = warp; p < n; p += nwarp) {
+        const float* krow = kc + size_t(p) * w;
+        float s = 0.0f;
+        for (int i = lane; i < w; i += 32) {
+            s += qs[i] * krow[i];
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            s += __shfl_xor(s, o, 32);
+        }
+        if (lane == 0) {
+            sc[p] = s * scale;
+        }
+    }
+    __syncthreads();
+    float m = -INFINITY;
+    for (int p = t; p < n; p += nt) {
+        m = fmaxf(m, sc[p]);
+    }
+    red[t] = m;
+    __syncthreads();
+    for (int s = nt / 2; s > 0; s >>= 1) {
+        if (t < s) {
+            red[t] = fmaxf(red[t], red[t + s]);
+        }
+        __syncthreads();
+    }
+    const float mx = red[0];
+    __syncthreads();
+    float sum = 0.0f;
+    for (int p = t; p < n; p += nt) {
+        const float e = expf(sc[p] - mx);
+        sc[p] = e;
+        sum += e;
+    }
+    red[t] = sum;
+    __syncthreads();
+    for (int s = nt / 2; s > 0; s >>= 1) {
+        if (t < s) {
+            red[t] += red[t + s];
+        }
+        __syncthreads();
+    }
+    const float inv = 1.0f / red[0];
+    for (int d = t; d < kl; d += nt) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        int p = 0;
+        for (; p + 4 <= n; p += 4) {
+            a0 += sc[p] * kc[size_t(p) * w + d];
+            a1 += sc[p + 1] * kc[size_t(p + 1) * w + d];
+            a2 += sc[p + 2] * kc[size_t(p + 2) * w + d];
+            a3 += sc[p + 3] * kc[size_t(p + 3) * w + d];
+        }
+        for (; p < n; ++p) {
+            a0 += sc[p] * kc[size_t(p) * w + d];
+        }
+        lat[d] = ((a0 + a1) + (a2 + a3)) * inv;
+    }
+}
+
+// Split-cells MLA decode attention (one token row): block (head, chunk) handles up to `MLA_CHUNK` cells with a local softmax and the
+// unnormalised weighted latent, and `k_mla_merge` combines the chunks of a head with the usual rescaling by the running maximum.
+#define MLA_CHUNK 128
+__global__ void k_mla_attn_part(const float* qa_all, const float* qpe_all, const float* kc, int n, int n_head, int kl, int rp,
+                                float* part, int n_chunk, float scale) {
+    const int h = blockIdx.x;
+    const int ck = blockIdx.y;
+    const int t = threadIdx.x;
+    const int nt = blockDim.x;
+    const int w = kl + rp;
+    const int p0 = ck * MLA_CHUNK;
+    const int cnt = min(MLA_CHUNK, n - p0);
+    const float* qa = qa_all + size_t(h) * kl;
+    const float* qpe = qpe_all + size_t(h) * rp;
+    __shared__ float qs[1088];
+    __shared__ float sc[MLA_CHUNK];
+    __shared__ float red[256];
+    for (int i = t; i < kl; i += nt) {
+        qs[i] = qa[i];
+    }
+    for (int i = t; i < rp; i += nt) {
+        qs[kl + i] = qpe[i];
+    }
+    __syncthreads();
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const int nwarp = nt >> 5;
+    for (int p = warp; p < cnt; p += nwarp) {
+        const float* krow = kc + size_t(p0 + p) * w;
+        float s = 0.0f;
+        for (int i = lane; i < w; i += 32) {
+            s += qs[i] * krow[i];
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            s += __shfl_xor(s, o, 32);
+        }
+        if (lane == 0) {
+            sc[p] = s * scale;
+        }
+    }
+    __syncthreads();
+    float m = -INFINITY;
+    for (int p = t; p < cnt; p += nt) {
+        m = fmaxf(m, sc[p]);
+    }
+    red[t] = m;
+    __syncthreads();
+    for (int s = nt / 2; s > 0; s >>= 1) {
+        if (t < s) {
+            red[t] = fmaxf(red[t], red[t + s]);
+        }
+        __syncthreads();
+    }
+    const float mx = red[0];
+    __syncthreads();
+    float sum = 0.0f;
+    for (int p = t; p < cnt; p += nt) {
+        const float e = expf(sc[p] - mx);
+        sc[p] = e;
+        sum += e;
+    }
+    red[t] = sum;
+    __syncthreads();
+    for (int s = nt / 2; s > 0; s >>= 1) {
+        if (t < s) {
+            red[t] += red[t + s];
+        }
+        __syncthreads();
+    }
+    float* out = part + (size_t(h) * n_chunk + ck) * size_t(kl + 2);
+    if (t == 0) {
+        out[kl] = mx;
+        out[kl + 1] = red[0];
+    }
+    for (int d = t; d < kl; d += nt) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        int p = 0;
+        for (; p + 4 <= cnt; p += 4) {
+            a0 += sc[p] * kc[size_t(p0 + p) * w + d];
+            a1 += sc[p + 1] * kc[size_t(p0 + p + 1) * w + d];
+            a2 += sc[p + 2] * kc[size_t(p0 + p + 2) * w + d];
+            a3 += sc[p + 3] * kc[size_t(p0 + p + 3) * w + d];
+        }
+        for (; p < cnt; ++p) {
+            a0 += sc[p] * kc[size_t(p0 + p) * w + d];
+        }
+        out[d] = (a0 + a1) + (a2 + a3);
+    }
+}
+
+__global__ void k_mla_merge(const float* part, int n_chunk, int kl, float* lat_all) {
+    const int h = blockIdx.x;
+    const int t = threadIdx.x;
+    const float* base = part + size_t(h) * n_chunk * size_t(kl + 2);
+    float mx = -INFINITY;
+    for (int c = 0; c < n_chunk; ++c) {
+        mx = fmaxf(mx, base[size_t(c) * (kl + 2) + kl]);
+    }
+    float l = 0.0f;
+    for (int c = 0; c < n_chunk; ++c) {
+        l += base[size_t(c) * (kl + 2) + kl + 1] * expf(base[size_t(c) * (kl + 2) + kl] - mx);
+    }
+    const float inv = 1.0f / l;
+    for (int d = t; d < kl; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int c = 0; c < n_chunk; ++c) {
+            acc += base[size_t(c) * (kl + 2) + d] * expf(base[size_t(c) * (kl + 2) + kl] - mx);
+        }
+        lat_all[size_t(h) * kl + d] = acc * inv;
+    }
+}
+
+// deepseek2 routing, fast mode (ADR 0033): the engine's `route_from_logits` for one token row per block. Gating is softmax or sigmoid over
+// the logits; the selection scores are the probabilities plus the optional selection bias; with groups, only the `group_used` groups
+// whose two best selection scores sum highest stay; the top `k` by selection score (lower index on ties) are weighted by their unbiased
+// probabilities, normalised by their sum (floored) and scaled. Selection runs serially on thread 0 (n <= 512, k <= 64).
+__global__ void k_route_ds2(const float* logits_all, const float* bias, int n, int k, int sigmoid, int groups, int group_used,
+                            int norm, float scale, int32_t* ids_all, float* wts_all) {
+    const int t = threadIdx.x;
+    const float* logits = logits_all + size_t(blockIdx.y) * size_t(n);
+    __shared__ float probs[512];
+    __shared__ float sel[512];
+    __shared__ float red[256];
+    if (sigmoid != 0) {
+        for (int i = t; i < n; i += blockDim.x) {
+            probs[i] = 1.0f / (1.0f + expf(-logits[i]));
+        }
+    } else {
+        float m = -INFINITY;
+        for (int i = t; i < n; i += blockDim.x) {
+            m = fmaxf(m, logits[i]);
+        }
+        red[t] = m;
+        __syncthreads();
+        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+            if (t < s) {
+                red[t] = fmaxf(red[t], red[t + s]);
+            }
+            __syncthreads();
+        }
+        const float mx = red[0];
+        __syncthreads();
+        float sum = 0.0f;
+        for (int i = t; i < n; i += blockDim.x) {
+            const float e = expf(logits[i] - mx);
+            probs[i] = e;
+            sum += e;
+        }
+        red[t] = sum;
+        __syncthreads();
+        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+            if (t < s) {
+                red[t] += red[t + s];
+            }
+            __syncthreads();
+        }
+        const float inv = 1.0f / red[0];
+        __syncthreads();
+        for (int i = t; i < n; i += blockDim.x) {
+            probs[i] *= inv;
+        }
+    }
+    __syncthreads();
+    for (int i = t; i < n; i += blockDim.x) {
+        sel[i] = bias != nullptr ? probs[i] + bias[i] : probs[i];
+    }
+    __syncthreads();
+    if (t != 0) {
+        return;
+    }
+    if (groups > 1) {
+        const int per = n / groups;
+        float gs[64];
+        for (int g = 0; g < groups && g < 64; ++g) {
+            float b1 = -INFINITY, b2 = -INFINITY;
+            for (int i = 0; i < per; ++i) {
+                const float v = sel[g * per + i];
+                if (v > b1) {
+                    b2 = b1;
+                    b1 = v;
+                } else if (v > b2) {
+                    b2 = v;
+                }
+            }
+            gs[g] = b1 + b2;
+        }
+        bool keep[64];
+        for (int g = 0; g < groups && g < 64; ++g) {
+            keep[g] = false;
+        }
+        for (int r = 0; r < group_used; ++r) {
+            int bi = -1;
+            for (int g = 0; g < groups && g < 64; ++g) {
+                if (!keep[g] && (bi < 0 || gs[g] > gs[bi])) {
+                    bi = g;
+                }
+            }
+            if (bi >= 0) {
+                keep[bi] = true;
+            }
+        }
+        for (int g = 0; g < groups && g < 64; ++g) {
+            if (!keep[g]) {
+                for (int i = 0; i < per; ++i) {
+                    sel[g * per + i] = -INFINITY;
+                }
+            }
+        }
+    }
+    int32_t* ids = ids_all + size_t(blockIdx.y) * size_t(k);
+    float* wts = wts_all + size_t(blockIdx.y) * size_t(k);
+    float tot = 0.0f;
+    for (int r = 0; r < k; ++r) {
+        int bi = 0;
+        float bv = -INFINITY;
+        bool found = false;
+        for (int i = 0; i < n; ++i) {
+            if (!found || sel[i] > bv) {
+                bi = i;
+                bv = sel[i];
+                found = true;
+            }
+        }
+        ids[r] = bi;
+        wts[r] = probs[bi];
+        tot += probs[bi];
+        sel[bi] = -INFINITY;
+        // a selected expert must not be picked again even when every remaining score is -inf: mark it by moving below -inf's tie rule
+        // (a tie among -inf keeps the lowest index, which can only repeat a selected one when fewer than k experts are eligible)
+    }
+    if (norm != 0) {
+        const float den = fmaxf(tot, 6.1035156e-5f);
+        for (int r = 0; r < k; ++r) {
+            wts[r] /= den;
+        }
+    }
+    if (scale != 0.0f && scale != 1.0f) {
+        for (int r = 0; r < k; ++r) {
+            wts[r] *= scale;
+        }
+    }
+}
+
 // gpt-oss attention, fast mode (ADR 0032): one block per (head, token row). Row r attends to `n_pos0 + r` cells (itself included), of which
 // only the newest `n_swa` when `n_swa > 0` (the sliding window). The softmax runs over the scores and the head's sink logit; the sink takes
 // probability mass and adds no value row. f32 caches only; the float order is the parallel one, not the CPU engine's.
@@ -3501,6 +3851,47 @@ int strata_hip_attention_rows(const float* q, const float* kc, const float* vc, 
     k_attention<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
         q, kc, vc, gate, cells, n_pos0, n_head, nkv, hd, scores, out, score_stride, kh, vh, ring, win_start, kmode, vmode,
         kscale, vscale);
+    return int(hipGetLastError());
+}
+
+int strata_hip_route_ds2(const float* logits, const float* bias, int n, int k, int sigmoid, int groups, int group_used, int norm,
+                        float scale, int32_t* ids, float* wts, int rows, void* stream) {
+    if (n < 1 || n > 512 || k < 1 || k > n || rows < 1) {
+        return int(hipErrorInvalidValue);
+    }
+    k_route_ds2<<<dim3(1, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(logits, bias, n, k, sigmoid, groups, group_used,
+                                                                                norm, scale, ids, wts);
+    return int(hipGetLastError());
+}
+
+int strata_hip_mla_q(const float* q, float* qn, float* qpe, int n_head, int nope, int rp, const RopeCfg* rc, void* stream) {
+    if (rc->tab == nullptr || (rp % 2) != 0) {
+        return int(hipErrorInvalidValue);
+    }
+    k_mla_q<<<n_head, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(q, qn, qpe, n_head, nope, rp, *rc);
+    return int(hipGetLastError());
+}
+
+// One token: `part` holds `n_head * ceil(n / MLA_CHUNK) * (kl + 2)` values.
+int strata_hip_mla_attention_split(const float* qa, const float* qpe, const float* kc, int n, int n_head, int kl, int rp, float* part,
+                                   float* lat, float scale, void* stream) {
+    if (n < 1 || kl + rp > 1088) {
+        return int(hipErrorInvalidValue);
+    }
+    const int n_chunk = (n + MLA_CHUNK - 1) / MLA_CHUNK;
+    hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    k_mla_attn_part<<<dim3(n_head, n_chunk), 256, 0, s>>>(qa, qpe, kc, n, n_head, kl, rp, part, n_chunk, scale);
+    k_mla_merge<<<n_head, 256, 0, s>>>(part, n_chunk, kl, lat);
+    return int(hipGetLastError());
+}
+
+int strata_hip_mla_attention(const float* qa, const float* qpe, const float* kc, int n_pos0, int n_head, int kl, int rp,
+                             float* scores, int score_stride, float* lat, float scale, int rows, void* stream) {
+    if (rows < 1 || score_stride < n_pos0 + rows - 1) {
+        return int(hipErrorInvalidValue);
+    }
+    k_mla_attention<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(qa, qpe, kc, n_pos0, n_head, kl, rp, scores,
+                                                                                         score_stride, lat, scale);
     return int(hipGetLastError());
 }
 

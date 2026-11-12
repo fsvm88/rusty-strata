@@ -1229,6 +1229,9 @@ pub struct Deepseek2Opts {
     /// The legacy layout of older conversions (spec S17f-R003): no `*_mla` keys (the head widths under `key_length` /
     /// `value_length`) and one `attn_kv_b.weight` per layer holding the same values the split `attn_k_b` / `attn_v_b` would.
     pub legacy_kv_b: bool,
+    /// A wider MLA: the key nope part and the latent 32 wide (instead of 16 and 24) and the per-head `attn_k_b` / `attn_v_b` stored as
+    /// Q8_0, so a device engine can run them through its quantised kernels (ADR 0033). Not combinable with `legacy_kv_b`.
+    pub wide_mla: bool,
 }
 
 /// A tiny random DeepSeek V2/V3 model (spec S17f): width 64, 4 query heads with `nope` 16 + `rope` 8 and value width 16, a latent
@@ -1241,6 +1244,12 @@ pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
     let p = |s: &str| format!("{arch}.{s}");
     let v3 = o.v3 || o.dsa;
     let n_layer = if o.lite { 27 } else { 4 };
+    // the widths of the key nope part and the latent: 16 and 24, or 32 and 32 with `wide_mla` (so the per-head matrices are whole Q8_0 blocks)
+    let (nope, kl) = if o.wide_mla {
+        (32u32, 32u32)
+    } else {
+        (16u32, 24u32)
+    };
     let mut meta = vec![
         kv("general.architecture", Value::Str(arch.into())),
         kv(&p("block_count"), Value::U32(n_layer)),
@@ -1250,11 +1259,11 @@ pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
         kv(&p("expert_feed_forward_length"), Value::U32(32)),
         kv(&p("attention.head_count"), Value::U32(4)),
         kv(&p("attention.head_count_kv"), Value::U32(1)),
-        kv(&p("attention.key_length"), Value::U32(32)),
-        kv(&p("attention.value_length"), Value::U32(24)),
-        kv(&p("attention.key_length_mla"), Value::U32(24)),
+        kv(&p("attention.key_length"), Value::U32(kl + 8)),
+        kv(&p("attention.value_length"), Value::U32(kl)),
+        kv(&p("attention.key_length_mla"), Value::U32(nope + 8)),
         kv(&p("attention.value_length_mla"), Value::U32(16)),
-        kv(&p("attention.kv_lora_rank"), Value::U32(24)),
+        kv(&p("attention.kv_lora_rank"), Value::U32(kl)),
         kv(&p("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
         kv(&p("leading_dense_block_count"), Value::U32(1)),
         kv(&p("expert_count"), Value::U32(8)),
@@ -1324,16 +1333,36 @@ pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
         let t = |s: &str| format!("blk.{il}.{s}");
         push(&t("attn_norm.weight"), &[e], 0.1, 1.0);
         if o.lite {
-            push(&t("attn_q.weight"), &[e, 4 * 24], 0.25, 0.0);
+            push(
+                &t("attn_q.weight"),
+                &[e, 4 * (u64::from(nope) + 8)],
+                0.25,
+                0.0,
+            );
         } else {
             push(&t("attn_q_a.weight"), &[e, 32], 0.25, 0.0);
             push(&t("attn_q_a_norm.weight"), &[32], 0.1, 1.0);
-            push(&t("attn_q_b.weight"), &[32, 4 * 24], 0.25, 0.0);
+            push(
+                &t("attn_q_b.weight"),
+                &[32, 4 * (u64::from(nope) + 8)],
+                0.25,
+                0.0,
+            );
         }
-        push(&t("attn_kv_a_mqa.weight"), &[e, 24 + 8], 0.25, 0.0);
-        push(&t("attn_kv_a_norm.weight"), &[24], 0.1, 1.0);
-        push(&t("attn_k_b.weight"), &[16, 24, 4], 0.25, 0.0);
-        push(&t("attn_v_b.weight"), &[24, 16, 4], 0.25, 0.0);
+        push(
+            &t("attn_kv_a_mqa.weight"),
+            &[e, u64::from(kl) + 8],
+            0.25,
+            0.0,
+        );
+        push(&t("attn_kv_a_norm.weight"), &[u64::from(kl)], 0.1, 1.0);
+        push(
+            &t("attn_k_b.weight"),
+            &[u64::from(nope), u64::from(kl), 4],
+            0.25,
+            0.0,
+        );
+        push(&t("attn_v_b.weight"), &[u64::from(kl), 16, 4], 0.25, 0.0);
         push(&t("attn_output.weight"), &[4 * 16, e], 0.25, 0.0);
         push(&t("ffn_norm.weight"), &[e], 0.1, 1.0);
         if o.dsa {
@@ -1369,6 +1398,16 @@ pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
             continue;
         }
         let n: usize = dims.iter().product::<u64>() as usize;
+        // `wide_mla` writes the per-head key and value matrices as Q8_0 (random blocks, as the other quantised fixtures)
+        if o.wide_mla && (name.ends_with("attn_k_b.weight") || name.ends_with("attn_v_b.weight")) {
+            ts.push(TensorSpec {
+                name,
+                dims,
+                ty: GgmlType::Q8_0,
+                data: q8_bytes(&mut r, n),
+            });
+            continue;
+        }
         ts.push(TensorSpec {
             name,
             dims,

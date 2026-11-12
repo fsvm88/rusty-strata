@@ -957,6 +957,22 @@ impl<'a> Deepseek2<'a> {
         )
     }
 
+    /// The attention score scale (`kq_scale`, with the YaRN magnitude correction when the scaling asks for it), for a device that runs the
+    /// attention itself.
+    #[must_use]
+    pub fn attn_scale(&self) -> f32 {
+        self.kq_scale()
+    }
+
+    /// Layer `il`'s expert selection bias (`None` for a dense layer or a model without one), for a device that routes itself.
+    #[must_use]
+    pub fn select_bias(&self, il: usize) -> Option<&[f32]> {
+        match &self.layers[il].ffn {
+            Ffn::Moe { select_bias, .. } => select_bias.as_deref(),
+            Ffn::Dense { .. } => None,
+        }
+    }
+
     /// The experts and weights layer `il` selects from the router's logits for one token (`build_moe_ffn`), from logits made
     /// elsewhere. `None` for a dense layer.
     #[must_use]

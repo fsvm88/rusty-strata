@@ -64,6 +64,13 @@ fn the_device_engine_is_the_cpu_engine_bit_for_bit_on_every_variant_and_split() 
                 ..Deepseek2Opts::default()
             },
         ),
+        (
+            "wide",
+            Deepseek2Opts {
+                wide_mla: true,
+                ..Deepseek2Opts::default()
+            },
+        ),
     ];
     let toks: Vec<u32> = (0..14).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
     for (name, opts) in &variants {
@@ -89,6 +96,150 @@ fn the_device_engine_is_the_cpu_engine_bit_for_bit_on_every_variant_and_split() 
                     );
                 }
                 assert_eq!(dev.position(), toks.len());
+            }
+        });
+    }
+}
+
+// covers S24-R014
+#[test]
+fn the_fast_mode_routes_and_runs_the_experts_on_the_device_within_tolerance_of_the_cpu_engine() {
+    // ADR 0033: in fast mode the router (softmax or sigmoid gating, selection bias, expert groups) and every selected expert run on the
+    // device with the native indexed kernels, the logits within tolerance of the CPU engine, on every synthetic variant.
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let d = Deepseek2Opts::default;
+    let variants = [
+        ("v2", d()),
+        ("lite", Deepseek2Opts { lite: true, ..d() }),
+        ("v3", Deepseek2Opts { v3: true, ..d() }),
+        ("v32", Deepseek2Opts { dsa: true, ..d() }),
+        (
+            "legacy",
+            Deepseek2Opts {
+                legacy_kv_b: true,
+                ..d()
+            },
+        ),
+        (
+            "wide",
+            Deepseek2Opts {
+                wide_mla: true,
+                ..d()
+            },
+        ),
+        (
+            "wide lite",
+            Deepseek2Opts {
+                wide_mla: true,
+                lite: true,
+                ..d()
+            },
+        ),
+    ];
+    let toks: Vec<u32> = (0..14).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
+    for (name, opts) in &variants {
+        let bytes = common::tiny_deepseek2_opts(21, opts);
+        with_set(&bytes, |set| {
+            let cpu = Deepseek2::load(set).unwrap();
+            let mut st = cpu.new_state();
+            let want: Vec<Vec<f32>> = toks
+                .iter()
+                .map(|&t| cpu.forward(&mut st, t).unwrap())
+                .collect();
+            for split in [1, cpu.hp.n_layer] {
+                let hip = Hip::open().unwrap();
+                hip.set_fast_matvec(true);
+                let mut dev = HipDeepseek2::load_split(hip, set, 64, split).unwrap();
+                let mut worst = 0f32;
+                for (i, &t) in toks.iter().enumerate() {
+                    let got = dev.forward(t).unwrap();
+                    let scale = want[i].iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+                    for (&g, &w) in got.iter().zip(&want[i]) {
+                        worst = worst.max((g - w).abs() / scale);
+                    }
+                }
+                eprintln!("fast deepseek2 {name}, split {split}: worst relative {worst:e}");
+                assert!(
+                    worst <= 5e-2,
+                    "{name}, split {split}: worst relative {worst:e}"
+                );
+            }
+        });
+    }
+}
+
+// covers S24-R014
+#[test]
+fn the_device_mla_attention_prefills_saves_restores_and_rolls_back_like_the_cpu_engine() {
+    // ADR 0033: with the device MLA attention (wide synthetic variants: Q8_0 per-head matrices) the latent cache of the device layers lives
+    // on the device; a chunked prefill, a slot round trip and `truncate_to` leave logits within tolerance of the CPU engine.
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let toks: Vec<u32> = (0..44).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
+    for (name, opts) in [
+        (
+            "wide",
+            Deepseek2Opts {
+                wide_mla: true,
+                ..Deepseek2Opts::default()
+            },
+        ),
+        (
+            "wide v3",
+            Deepseek2Opts {
+                wide_mla: true,
+                v3: true,
+                ..Deepseek2Opts::default()
+            },
+        ),
+    ] {
+        let bytes = common::tiny_deepseek2_opts(21, &opts);
+        with_set(&bytes, |set| {
+            let cpu = Deepseek2::load(set).unwrap();
+            let mut st = cpu.new_state();
+            let want: Vec<Vec<f32>> = toks
+                .iter()
+                .map(|&t| cpu.forward(&mut st, t).unwrap())
+                .collect();
+            let close = |got: &[f32], want: &[f32], what: &str| {
+                let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+                let worst = got
+                    .iter()
+                    .zip(want)
+                    .map(|(g, w)| (g - w).abs() / scale)
+                    .fold(0f32, f32::max);
+                assert!(worst <= 5e-2, "{name}, {what}: worst relative {worst:e}");
+            };
+            for split in [1, cpu.hp.n_layer] {
+                let open = || {
+                    let hip = Hip::open().unwrap();
+                    hip.set_fast_matvec(true);
+                    HipDeepseek2::load_split(hip, set, 64, split).unwrap()
+                };
+                let mut dev = open();
+                dev.prefill(&toks[..37]).unwrap();
+                let saved = dev.slot_state().unwrap();
+                assert_eq!(saved.pos, 37);
+                let mut other = open();
+                other.install_slot_state(saved).unwrap();
+                for i in 37..40 {
+                    close(&other.forward(toks[i]).unwrap(), &want[i], "restored");
+                    close(&dev.forward(toks[i]).unwrap(), &want[i], "prefilled");
+                }
+                dev.truncate_to(30).unwrap();
+                assert_eq!(dev.position(), 30);
+                for i in 30..44 {
+                    close(&dev.forward(toks[i]).unwrap(), &want[i], "rolled back");
+                }
+                assert!(
+                    dev.kv_usage().device.is_some(),
+                    "{name}: the device attention was not on"
+                );
             }
         });
     }

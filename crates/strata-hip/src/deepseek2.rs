@@ -10,12 +10,12 @@
 //! One round trip of a few kilobytes per layer for the attention and one for the routing (the activations are
 //! `n_embd`-sized), against the experts' weight reads that dominate a token.
 
-use strata_engine::deepseek2::{AttnProjections, Deepseek2};
+use strata_engine::deepseek2::{AttnProjections, Deepseek2, Gating};
 use strata_engine::model::SeqState;
 use strata_gguf::GgufSet;
 
-use crate::mat::{Mat, f32_vec, model_error};
-use crate::shared_impl::{install_slot_state_fn, kv_usage_fn, prefill_dense_fn};
+use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
+use crate::shared_impl::prefill_dense_fn;
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// A query projection: plain (the lite variant) or low-rank.
@@ -53,6 +53,13 @@ struct DMoe {
     sh_gate: Mat,
     sh_up: Mat,
     sh_down: Mat,
+    /// The device routing (ADR 0033): the selection bias, when the model has one. `None`: the host routes.
+    fast: Option<FastRoute>,
+}
+
+/// What the device router reads.
+struct FastRoute {
+    bias: Option<Buffer>,
 }
 
 /// One device layer.
@@ -64,6 +71,17 @@ struct DLayer {
     wo: Mat,
     ffn_norm: Buffer,
     ffn: DFfn,
+    /// The device MLA attention (ADR 0033): the latent norm and the per-head absorbed key and value matrices.
+    mla: Option<DMla>,
+}
+
+/// What the device MLA attention of one layer reads besides the projections.
+struct DMla {
+    kv_a_norm: Buffer,
+    /// `attn_k_b`: one `kl x nope` matrix per head (the nope query part into the latent space).
+    wk_b: Mat,
+    /// `attn_v_b`: one `vd x kl` matrix per head (the weighted latent out to the value space).
+    wv_b: Mat,
 }
 
 /// Reusable activation buffers.
@@ -89,6 +107,22 @@ struct Work {
     out: Buffer,
     q8d: Buffer,
     q8s: Buffer,
+    /// The device routing's selected experts, weights, gate/up products and down products (`used` slots).
+    ids: Buffer,
+    wts: Buffer,
+    pg: Buffer,
+    pu: Buffer,
+    pd: Buffer,
+    q8ad: Buffer,
+    q8as: Buffer,
+    /// The device MLA attention's scratch: the nope and rotated rope query parts, the absorbed query, the weighted latent, the scores, and
+    /// the identity head ids `0..n_head`.
+    qn: Buffer,
+    qpe: Buffer,
+    qa: Buffer,
+    lat: Buffer,
+    parts: Buffer,
+    hids: Buffer,
 }
 
 /// The number of leading layers whose device weights fit `budget` bytes (a 64 MiB scratch allowance included, the head counted when the
@@ -204,6 +238,92 @@ pub struct HipDeepseek2<'a> {
     chunk: ChunkWork,
     pos: usize,
     context: usize,
+    /// The device latent caches (`[cell][kl + rope]` f32) of the device layers when the device attention is on (ADR 0033).
+    dkv: Option<Vec<Buffer>>,
+    theta_scale: f32,
+}
+
+/// `y = m * x` for the `n` head rows of a per-head matrix (`m` has one expert per head, expert `h` reads row `h` of `x`), in launches
+/// of at most [`CHUNK`] rows.
+fn per_head(
+    hip: &Hip,
+    m: &Mat,
+    hids: &Buffer,
+    x: &Buffer,
+    y: &Buffer,
+    n: usize,
+) -> Result<(), HipError> {
+    let mut at = 0;
+    while at < n {
+        let k = (n - at).min(CHUNK);
+        m.matvec_rows(
+            hip,
+            Some((&view(hids, at, k), 0, 1)),
+            &view(x, at * m.cols, k * m.cols),
+            None,
+            &view(y, at * m.rows, k * m.rows),
+            k,
+        )?;
+        at += k;
+    }
+    Ok(())
+}
+
+/// What the device MLA attention needs from the model besides the layer's own buffers.
+struct MlaCtx<'a> {
+    hip: &'a Hip,
+    hp: &'a strata_engine::deepseek2::Deepseek2Hparams,
+    w: &'a Work,
+    theta_scale: f32,
+    scale: f32,
+}
+
+/// The device MLA attention of one token (ADR 0033): the latent norm and the rotated rope key go straight into the layer's cache cell, the
+/// query's nope part is absorbed per head, the attention runs over the latent cache and the weighted latent is expanded per head. `q` and
+/// `kv` are the token's raw projections, `att` receives `n_head * v_dim` values.
+fn mla_token(
+    cx: &MlaCtx<'_>,
+    mla: &DMla,
+    kc: &Buffer,
+    pos: usize,
+    q: &Buffer,
+    kv: &Buffer,
+    att: &Buffer,
+) -> Result<(), HipError> {
+    let (hip, hp, w) = (cx.hip, cx.hp, cx.w);
+    let (nh, nope, rp, kl) = (hp.n_head, hp.nope, hp.rope, hp.kv_lora);
+    let row = (kl + rp) * pos;
+    hip.rms_norm(
+        &view(kv, 0, kl),
+        &mla.kv_a_norm,
+        kl,
+        hp.eps,
+        &view(kc, row, kl),
+    )?;
+    hip.rope(
+        &view(kv, kl, rp),
+        1,
+        rp,
+        rp,
+        pos as u32,
+        cx.theta_scale,
+        true,
+        &view(kc, row + kl, rp),
+    )?;
+    hip.mla_q(q, &w.qn, &w.qpe, nh, nope, rp, pos, cx.theta_scale)?;
+    per_head(hip, &mla.wk_b, &w.hids, &w.qn, &w.qa, nh)?;
+    hip.mla_attention_split(
+        &w.qa,
+        &w.qpe,
+        kc,
+        pos + 1,
+        nh,
+        (kl, rp),
+        &w.parts,
+        &w.lat,
+        cx.scale,
+    )?;
+    per_head(hip, &mla.wv_b, &w.hids, &w.lat, att, nh)
 }
 
 impl<'a> HipDeepseek2<'a> {
@@ -234,6 +354,25 @@ impl<'a> HipDeepseek2<'a> {
         let (e, nh, nope, rp, kl, vd) =
             (hp.n_embd, hp.n_head, hp.nope, hp.rope, hp.kv_lora, hp.v_dim);
         let kd = nope + rp;
+        // the device MLA attention (ADR 0033): fast mode, the split key/value matrices (no legacy `attn_kv_b`, no indexer), per-head
+        // matrices of a kind the native indexed launch runs, an f32 unwindowed latent cache, scores for the context under 256 MiB
+        let split_kv = set.tensor_info("blk.0.attn_k_b.weight").is_some()
+            && set.tensor_info("blk.0.attn_v_b.weight").is_some();
+        let kind_ok = |name: &str, cols: usize| {
+            set.tensor_info(name).is_some_and(|i| {
+                Hip::mmvq_ids_supported(i.ty) && cols.is_multiple_of(i.ty.block_elems().max(32))
+            })
+        };
+        let device_attn = hip.fast_matvec()
+            && hp.indexer.is_none()
+            && split_kv
+            && kind_ok("blk.0.attn_k_b.weight", nope)
+            && kind_ok("blk.0.attn_v_b.weight", kl)
+            && hip.kv_window().is_none()
+            && hip.kv_format_codes() == (0, 0)
+            && Hip::mla_part_floats(context, nh, kl) * 4 <= 256 << 20
+            && (nope + rp) <= 512
+            && rp.is_multiple_of(2);
         let mut layers = Vec::with_capacity(split);
         for il in 0..split {
             let t = |s: &str| format!("blk.{il}.{s}");
@@ -281,6 +420,16 @@ impl<'a> HipDeepseek2<'a> {
                     sh_gate: Mat::load(&hip, set, &t("ffn_gate_shexp.weight"), e, shared, 1)?,
                     sh_up: Mat::load(&hip, set, &t("ffn_up_shexp.weight"), e, shared, 1)?,
                     sh_down: Mat::load(&hip, set, &t("ffn_down_shexp.weight"), shared, e, 1)?,
+                    fast: if hip.fast_matvec() && ne <= 512 && hp.n_expert_groups <= 64 {
+                        Some(FastRoute {
+                            bias: cpu
+                                .select_bias(il)
+                                .map(|b| f32_buffer_of(&hip, b))
+                                .transpose()?,
+                        })
+                    } else {
+                        None
+                    },
                 }))
             };
             layers.push(DLayer {
@@ -291,6 +440,18 @@ impl<'a> HipDeepseek2<'a> {
                 wo: Mat::load(&hip, set, &t("attn_output.weight"), nh * vd, e, 1)?,
                 ffn_norm: f32_buffer_of(&hip, &f32_vec(set, &t("ffn_norm.weight"), e)?)?,
                 ffn,
+                mla: if device_attn {
+                    Some(DMla {
+                        kv_a_norm: f32_buffer_of(
+                            &hip,
+                            &f32_vec(set, &t("attn_kv_a_norm.weight"), kl)?,
+                        )?,
+                        wk_b: Mat::load_expert(&hip, set, &t("attn_k_b.weight"), nope, kl, nh)?,
+                        wv_b: Mat::load_expert(&hip, set, &t("attn_v_b.weight"), kl, vd, nh)?,
+                    })
+                } else {
+                    None
+                },
             });
         }
         let ix = hp.indexer;
@@ -325,7 +486,28 @@ impl<'a> HipDeepseek2<'a> {
             out: f(hp.n_vocab)?,
             q8d: hip.alloc(wide.div_ceil(32) * 2)?,
             q8s: hip.alloc(wide.div_ceil(32) * 32)?,
+            ids: hip.alloc(hp.n_expert_used.max(1) * 4)?,
+            wts: hip.alloc(hp.n_expert_used.max(1) * 4)?,
+            pg: f(hp.n_expert_used * hp.n_ff_exp)?,
+            pu: f(hp.n_expert_used * hp.n_ff_exp)?,
+            pd: f(hp.n_expert_used * e)?,
+            q8ad: hip.alloc((hp.n_expert_used * hp.n_ff_exp).div_ceil(32).max(1) * 2)?,
+            q8as: hip.alloc((hp.n_expert_used * hp.n_ff_exp).div_ceil(32).max(1) * 32)?,
+            qn: f(if device_attn { nh * nope } else { 1 })?,
+            qpe: f(if device_attn { nh * rp } else { 1 })?,
+            qa: f(if device_attn { nh * kl } else { 1 })?,
+            lat: f(if device_attn { nh * kl } else { 1 })?,
+            parts: f(if device_attn {
+                Hip::mla_part_floats(context, nh, kl)
+            } else {
+                1
+            })?,
+            hids: hip.alloc(nh.max(1) * 4)?,
         };
+        if device_attn {
+            let ids: Vec<u8> = (0..nh as i32).flat_map(i32::to_le_bytes).collect();
+            hip.upload(&work.hids, &ids)?;
+        }
         let head = if split == hp.n_layer {
             let output = if set.tensor_info("output.weight").is_some() {
                 "output.weight"
@@ -369,6 +551,16 @@ impl<'a> HipDeepseek2<'a> {
             q8s: hip.alloc(wide_rows.div_ceil(32) * 32)?,
         };
         let state = cpu.new_state_with(hip.kv_format());
+        let dkv = if device_attn {
+            Some(
+                (0..split)
+                    .map(|_| hip.alloc(context * (kl + rp) * 4))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
+        } else {
+            None
+        };
+        let theta_scale = (cpu.rope_scaling().freq_base as f32).powf(-2.0 / rp as f32);
         Ok(Self {
             hip,
             cpu,
@@ -379,6 +571,8 @@ impl<'a> HipDeepseek2<'a> {
             chunk,
             pos: 0,
             context,
+            dkv,
+            theta_scale,
         })
     }
 
@@ -461,25 +655,37 @@ impl<'a> HipDeepseek2<'a> {
                 }
             }
             Self::mv(hip, w, &layer.wkv_a, &w.cur, &w.kv)?;
-            let (mut iq, mut ik, mut iw) = (Vec::new(), Vec::new(), Vec::new());
-            if let (Some(ixh), Some(ixl)) = (&hp.indexer, &layer.indexer) {
-                Self::mv(hip, w, &ixl.q_b, &w.an, &w.iq)?;
-                Self::mv(hip, w, &ixl.k, &w.cur, &w.ik)?;
-                Self::mv(hip, w, &ixl.proj, &w.cur, &w.iw)?;
-                iq = hip.download_f32(&w.iq, ixh.n_head * ixh.head_dim)?;
-                ik = hip.download_f32(&w.ik, ixh.head_dim)?;
-                iw = hip.download_f32(&w.iw, ixh.n_head)?;
+            if let (Some(mla), Some(dkv)) = (&layer.mla, &self.dkv) {
+                // the device attention: no readback, the cache cell is written in place
+                let cx = MlaCtx {
+                    hip,
+                    hp,
+                    w,
+                    theta_scale: self.theta_scale,
+                    scale: self.cpu.attn_scale(),
+                };
+                mla_token(&cx, mla, &dkv[il], pos as usize, &w.q, &w.kv, &w.att)?;
+            } else {
+                let (mut iq, mut ik, mut iw) = (Vec::new(), Vec::new(), Vec::new());
+                if let (Some(ixh), Some(ixl)) = (&hp.indexer, &layer.indexer) {
+                    Self::mv(hip, w, &ixl.q_b, &w.an, &w.iq)?;
+                    Self::mv(hip, w, &ixl.k, &w.cur, &w.ik)?;
+                    Self::mv(hip, w, &ixl.proj, &w.cur, &w.iw)?;
+                    iq = hip.download_f32(&w.iq, ixh.n_head * ixh.head_dim)?;
+                    ik = hip.download_f32(&w.ik, ixh.head_dim)?;
+                    iw = hip.download_f32(&w.iw, ixh.n_head)?;
+                }
+                let proj = AttnProjections {
+                    q: hip.download_f32(&w.q, nh * kd)?,
+                    kv: hip.download_f32(&w.kv, kl + rp)?,
+                    idx_q: iq,
+                    idx_k_raw: ik,
+                    idx_wts: iw,
+                };
+                // the stateful core, on the host
+                let att = self.cpu.attend_projected(il, &mut self.state, pos, proj);
+                hip.upload_f32(&w.att, &att)?;
             }
-            let proj = AttnProjections {
-                q: hip.download_f32(&w.q, nh * kd)?,
-                kv: hip.download_f32(&w.kv, kl + rp)?,
-                idx_q: iq,
-                idx_k_raw: ik,
-                idx_wts: iw,
-            };
-            // the stateful core, on the host
-            let att = self.cpu.attend_projected(il, &mut self.state, pos, proj);
-            hip.upload_f32(&w.att, &att)?;
             Self::mv(hip, w, &layer.wo, &w.att, &w.mixed)?;
             hip.add_inplace(&w.mixed, &w.x, e)?;
             hip.rms_norm(&w.mixed, &layer.ffn_norm, e, eps, &w.cur)?;
@@ -500,20 +706,58 @@ impl<'a> HipDeepseek2<'a> {
                         sh_gate,
                         sh_up,
                         sh_down,
+                        ..
                     } = &**moe;
                     Self::mv(hip, w, router, &w.cur, &w.logits)?;
-                    let logits = hip.download_f32(&w.logits, hp.n_expert)?;
-                    let (sel, weights) = self
-                        .cpu
-                        .route_logits(il, &logits)
-                        .ok_or_else(|| HipError::Invalid("a MoE layer without routing".into()))?;
-                    hip.fill_zero(&w.ffn, e)?;
-                    for (&expert, &weight) in sel.iter().zip(&weights) {
-                        Self::mve(hip, w, gate, expert, &w.cur, &w.gate)?;
-                        Self::mve(hip, w, up, expert, &w.cur, &w.up)?;
-                        hip.silu_mul(&w.gate, &w.up, hp.n_ff_exp)?;
-                        Self::mve(hip, w, down, expert, &w.gate, &w.tmp)?;
-                        hip.axpy_weight(&w.ffn, &w.tmp, weight, e)?;
+                    if let Some(fr) = &moe.fast {
+                        // fast mode (ADR 0033): the routing and every selected expert on the device, no readback
+                        let used = hp.n_expert_used;
+                        hip.route_ds2(
+                            &w.logits,
+                            fr.bias.as_ref(),
+                            hp.n_expert,
+                            used,
+                            hp.gating == Gating::Sigmoid,
+                            (hp.n_expert_groups, hp.n_group_used),
+                            hp.expert_weights_norm,
+                            hp.expert_weights_scale,
+                            &w.ids,
+                            &w.wts,
+                            1,
+                        )?;
+                        if gate.wants_q8_0_ids() || up.wants_q8_0_ids() {
+                            hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, e)?;
+                        }
+                        let q8 = Some((&w.q8d, &w.q8s));
+                        gate.matvec_slots(hip, &w.ids, &w.cur, q8, None, &w.pg, used)?;
+                        up.matvec_slots(hip, &w.ids, &w.cur, q8, None, &w.pu, used)?;
+                        silu_mul_rows(hip, &w.pg, &w.pu, hp.n_ff_exp, used)?;
+                        if down.wants_q8_0_ids() {
+                            hip.quantize_q8_0(&w.pg, &w.q8ad, &w.q8as, used * hp.n_ff_exp)?;
+                        }
+                        down.matvec_rows(
+                            hip,
+                            Some((&w.ids, 0, 1)),
+                            &w.pg,
+                            Some((&w.q8ad, &w.q8as)),
+                            &w.pd,
+                            used,
+                        )?;
+                        hip.combine_pairs(&w.ffn, &w.pd, &w.wts, used, e, 1)?;
+                    } else {
+                        let logits = hip.download_f32(&w.logits, hp.n_expert)?;
+                        let (sel, weights) =
+                            self.cpu.route_logits(il, &logits).ok_or_else(|| {
+                                HipError::Invalid("a MoE layer without routing".into())
+                            })?;
+                        hip.fill_zero(&w.ffn, e)?;
+                        for (&expert, &weight) in sel.iter().zip(&weights) {
+                            Self::mve(hip, w, gate, expert, &w.cur, &w.gate)?;
+                            Self::mve(hip, w, up, expert, &w.cur, &w.up)?;
+                            hip.silu_mul(&w.gate, &w.up, hp.n_ff_exp)?;
+                            Self::mve(hip, w, down, expert, &w.gate, &w.tmp)?;
+                            hip.axpy_weight(&w.ffn, &w.tmp, weight, e)?;
+                        }
                     }
                     let shared = hp.n_ff_exp * hp.n_expert_shared;
                     Self::mv(hip, w, sh_gate, &w.cur, &w.sgate)?;
@@ -578,8 +822,8 @@ impl<'a> HipDeepseek2<'a> {
         self.step(token, true)
     }
 
-    /// Rolls the sequence back to its first `n` positions (rejected drafts, prefix reuse). The latent cache is the host's, so this
-    /// truncates it; no device state depends on the position.
+    /// Rolls the sequence back to its first `n` positions (rejected drafts, prefix reuse). The host cache (the CPU tail's, or all
+    /// layers' without the device attention) is truncated; the device cells past `n` stay dead (the attention reads `pos + 1` cells).
     ///
     /// # Errors
     /// [`HipError::Invalid`] when `n` is past the current position.
@@ -601,19 +845,90 @@ impl<'a> HipDeepseek2<'a> {
         Ok(())
     }
 
-    /// The whole sequence as one host state, for a slot file or a saved session.
+    /// The whole sequence as one host state, for a slot file or a saved session (with the device attention the device layers' latent
+    /// cache is read back).
     ///
     /// # Errors
-    /// Never (the signature matches the other families').
+    /// A device readback error.
     pub fn slot_state(&self) -> Result<SeqState, HipError> {
-        Ok(self.state.clone())
+        let mut state = self.state.clone();
+        if let Some(dkv) = &self.dkv {
+            let w = self.cpu.cache_row_width();
+            for (l, buf) in dkv.iter().enumerate() {
+                let k = self.hip.download_f32(buf, self.pos * w)?;
+                if let strata_engine::model::LayerState::Attn(c) = &mut state.layers[l] {
+                    c.k = strata_engine::attention::KvStore::from_f32(
+                        strata_engine::attention::KvFormat::F32,
+                        &k,
+                        w,
+                    );
+                }
+            }
+        }
+        state.pos = self.pos as u32;
+        Ok(state)
     }
 
-    install_slot_state_fn!();
+    /// Installs a state from [`Self::slot_state`] or a decoded slot.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
+    pub fn install_slot_state(&mut self, mut state: SeqState) -> Result<(), HipError> {
+        let pos = state.pos as usize;
+        if pos > self.context {
+            return Err(HipError::Invalid(format!(
+                "a state of {pos} positions does not fit the context {}",
+                self.context
+            )));
+        }
+        if let Some(dkv) = &self.dkv {
+            let w = self.cpu.cache_row_width();
+            let fresh = self.cpu.new_state_with(self.hip.kv_format());
+            if state.layers.len() != fresh.layers.len() {
+                return Err(HipError::Invalid(format!(
+                    "the slot has {} layers, the model {}",
+                    state.layers.len(),
+                    fresh.layers.len()
+                )));
+            }
+            for (l, buf) in dkv.iter().enumerate() {
+                let strata_engine::model::LayerState::Attn(c) = &state.layers[l] else {
+                    return Err(HipError::Invalid(format!(
+                        "layer {l} of the slot is not an attention cache"
+                    )));
+                };
+                let k = c.k.to_f32();
+                if k.len() != pos * w {
+                    return Err(HipError::Invalid(format!(
+                        "layer {l} of the slot holds {} values, expected {}",
+                        k.len(),
+                        pos * w
+                    )));
+                }
+                if !k.is_empty() {
+                    self.hip.upload_f32(buf, &k)?;
+                }
+                state.layers[l] = fresh.layers[l].clone();
+            }
+        }
+        self.state = state;
+        self.pos = pos;
+        Ok(())
+    }
 
-    kv_usage_fn! {
-    /// The KV bytes held now: all on the host (the latent cache is the host state's).
+    /// The KV bytes held now: the latent caches on the device with the device attention, else all on the host.
     #[must_use]
+    pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
+        match &self.dkv {
+            Some(dkv) => strata_engine::attention::KvUsage {
+                device: Some((dkv.len() * self.pos * self.cpu.cache_row_width() * 4) as u64),
+                host: (self.layers.len() < self.cpu.hp.n_layer).then(|| self.state.bytes() as u64),
+            },
+            None => strata_engine::attention::KvUsage {
+                device: None,
+                host: Some(self.state.bytes() as u64),
+            },
+        }
     }
 
     prefill_dense_fn! {
@@ -676,45 +991,66 @@ impl<'a> HipDeepseek2<'a> {
                 }
             }
             mm(c, &layer.wkv_a, &c.cur, &c.kv)?;
-            let (mut iq, mut ik, mut iw) = (Vec::new(), Vec::new(), Vec::new());
-            let ixd = hp.indexer;
-            if let (Some(ixh), Some(ixl)) = (&ixd, &layer.indexer) {
-                mm(c, &ixl.q_b, &c.an, &c.iq)?;
-                mm(c, &ixl.k, &c.cur, &c.ik)?;
-                mm(c, &ixl.proj, &c.cur, &c.iw)?;
-                iq = hip.download_f32(&c.iq, t * ixh.n_head * ixh.head_dim)?;
-                ik = hip.download_f32(&c.ik, t * ixh.head_dim)?;
-                iw = hip.download_f32(&c.iw, t * ixh.n_head)?;
-            }
-            let (qh, kvh) = (
-                hip.download_f32(&c.q, t * nh * kd)?,
-                hip.download_f32(&c.kv, t * (kl + rp))?,
-            );
-            let mut atts = Vec::with_capacity(t * nh * vd);
-            for ti in 0..t {
-                let part = |v: &[f32], n: usize| -> Vec<f32> {
-                    if v.is_empty() {
-                        Vec::new()
-                    } else {
-                        v[ti * n..(ti + 1) * n].to_vec()
-                    }
+            if let (Some(mla), Some(dkv)) = (&layer.mla, &self.dkv) {
+                let cx = MlaCtx {
+                    hip,
+                    hp,
+                    w: &self.work,
+                    theta_scale: self.theta_scale,
+                    scale: self.cpu.attn_scale(),
                 };
-                let (inq, ink, inw) =
-                    ixd.map_or((0, 0, 0), |i| (i.n_head * i.head_dim, i.head_dim, i.n_head));
-                atts.extend(self.cpu.attend_projected(
-                    il,
-                    &mut self.state,
-                    (base + ti) as u32,
-                    AttnProjections {
-                        q: qh[ti * nh * kd..(ti + 1) * nh * kd].to_vec(),
-                        kv: kvh[ti * (kl + rp)..(ti + 1) * (kl + rp)].to_vec(),
-                        idx_q: part(&iq, inq),
-                        idx_k_raw: part(&ik, ink),
-                        idx_wts: part(&iw, inw),
-                    },
-                ));
+                for ti in 0..t {
+                    mla_token(
+                        &cx,
+                        mla,
+                        &dkv[il],
+                        base + ti,
+                        &view(&c.q, ti * nh * kd, nh * kd),
+                        &view(&c.kv, ti * (kl + rp), kl + rp),
+                        &view(&c.att, ti * nh * vd, nh * vd),
+                    )?;
+                }
+            } else {
+                let (mut iq, mut ik, mut iw) = (Vec::new(), Vec::new(), Vec::new());
+                let ixd = hp.indexer;
+                if let (Some(ixh), Some(ixl)) = (&ixd, &layer.indexer) {
+                    mm(c, &ixl.q_b, &c.an, &c.iq)?;
+                    mm(c, &ixl.k, &c.cur, &c.ik)?;
+                    mm(c, &ixl.proj, &c.cur, &c.iw)?;
+                    iq = hip.download_f32(&c.iq, t * ixh.n_head * ixh.head_dim)?;
+                    ik = hip.download_f32(&c.ik, t * ixh.head_dim)?;
+                    iw = hip.download_f32(&c.iw, t * ixh.n_head)?;
+                }
+                let (qh, kvh) = (
+                    hip.download_f32(&c.q, t * nh * kd)?,
+                    hip.download_f32(&c.kv, t * (kl + rp))?,
+                );
+                let mut atts = Vec::with_capacity(t * nh * vd);
+                for ti in 0..t {
+                    let part = |v: &[f32], n: usize| -> Vec<f32> {
+                        if v.is_empty() {
+                            Vec::new()
+                        } else {
+                            v[ti * n..(ti + 1) * n].to_vec()
+                        }
+                    };
+                    let (inq, ink, inw) =
+                        ixd.map_or((0, 0, 0), |i| (i.n_head * i.head_dim, i.head_dim, i.n_head));
+                    atts.extend(self.cpu.attend_projected(
+                        il,
+                        &mut self.state,
+                        (base + ti) as u32,
+                        AttnProjections {
+                            q: qh[ti * nh * kd..(ti + 1) * nh * kd].to_vec(),
+                            kv: kvh[ti * (kl + rp)..(ti + 1) * (kl + rp)].to_vec(),
+                            idx_q: part(&iq, inq),
+                            idx_k_raw: part(&ik, ink),
+                            idx_wts: part(&iw, inw),
+                        },
+                    ));
+                }
+                hip.upload_f32(&c.att, &atts)?;
             }
-            hip.upload_f32(&c.att, &atts)?;
             mm(c, &layer.wo, &c.att, &c.mixed)?;
             hip.add_inplace(&c.mixed, &c.x, t * e)?;
             hip.rms_norm_rows(&c.mixed, &layer.ffn_norm, e, eps, &c.cur, t)?;
@@ -735,26 +1071,43 @@ impl<'a> HipDeepseek2<'a> {
                         sh_gate,
                         sh_up,
                         sh_down,
+                        ..
                     } = &**moe;
                     let nff = hp.n_ff_exp;
                     mm(c, router, &c.cur, &c.logits)?;
-                    let raw = hip.download_f32(&c.logits, t * hp.n_expert)?;
-                    let mut ids = Vec::with_capacity(t * used * 4);
-                    let mut wts = Vec::with_capacity(t * used * 4);
-                    for ti in 0..t {
-                        let (sel, w) = self
-                            .cpu
-                            .route_logits(il, &raw[ti * hp.n_expert..(ti + 1) * hp.n_expert])
-                            .ok_or_else(|| {
-                                HipError::Invalid("a MoE layer without routing".into())
-                            })?;
-                        for (&ex, &wt) in sel.iter().zip(&w) {
-                            ids.extend_from_slice(&(ex as i32).to_le_bytes());
-                            wts.extend_from_slice(&wt.to_le_bytes());
+                    if let Some(fr) = &moe.fast {
+                        hip.route_ds2(
+                            &c.logits,
+                            fr.bias.as_ref(),
+                            hp.n_expert,
+                            used,
+                            hp.gating == Gating::Sigmoid,
+                            (hp.n_expert_groups, hp.n_group_used),
+                            hp.expert_weights_norm,
+                            hp.expert_weights_scale,
+                            &c.ids,
+                            &c.wts,
+                            t,
+                        )?;
+                    } else {
+                        let raw = hip.download_f32(&c.logits, t * hp.n_expert)?;
+                        let mut ids = Vec::with_capacity(t * used * 4);
+                        let mut wts = Vec::with_capacity(t * used * 4);
+                        for ti in 0..t {
+                            let (sel, w) = self
+                                .cpu
+                                .route_logits(il, &raw[ti * hp.n_expert..(ti + 1) * hp.n_expert])
+                                .ok_or_else(|| {
+                                    HipError::Invalid("a MoE layer without routing".into())
+                                })?;
+                            for (&ex, &wt) in sel.iter().zip(&w) {
+                                ids.extend_from_slice(&(ex as i32).to_le_bytes());
+                                wts.extend_from_slice(&wt.to_le_bytes());
+                            }
                         }
+                        hip.upload(&c.ids, &ids)?;
+                        hip.upload(&c.wts, &wts)?;
                     }
-                    hip.upload(&c.ids, &ids)?;
-                    hip.upload(&c.wts, &wts)?;
                     if gate.wants_q8_0() || up.wants_q8_0() {
                         hip.quantize_q8_0(&c.cur, &c.q8d, &c.q8s, t * e)?;
                     }
