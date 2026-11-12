@@ -45,7 +45,7 @@ experts are small and its Mamba layers dominate, so the batching saves less ther
 `perf stat` showed the CPU decode of Nemotron using about 6 cores of 32: each selected expert was one single-threaded task (`matvec_seq` inside a `par_iter` over
 6 to 8 experts). Using the row-parallel `matvec` inside those tasks (rayon nests them; same values bit for bit) gave **LFM2.5-8B CPU decode 26.1 to 36.3 tok/s
 (prefill 44.7 to about 55)** and Nemotron-3 13.6 (from 12.9, text identical). No change on Gemma 4 (10.9 either way: memory-bound), Granite (26.5) or the qwen3moe path in
-`moe.rs`, which already switches between task and row parallelism by expert size (`EXPERT_TASK_MAX_BYTES`), so those were left as they were.
+`moe.rs`, which already switches between task and row parallelism by expert size (`EXPERT_TASK_MAX_BYTES`), so those were left as they were. Tried and dropped on warm runs (3 reps, twice): Ling-3.0-tiny 40.4 vs 41.6 tok/s, gpt-oss-20b 14.5 vs 14.6, GLM-4.7-Flash 9.8 vs 9.8 (a first cold run had made them look like gains).
 
 ## Not done
 NEON kernels.
