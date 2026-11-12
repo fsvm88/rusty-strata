@@ -2499,7 +2499,8 @@ static void ids_launch(const void* weights, const void* x_q8_1, float* y, int n_
 
 bool native_mmvq_ids_supported(int ggml_type) noexcept {
     return ggml_type == 2 || ggml_type == 6 || ggml_type == 8 || ggml_type == 11 || ggml_type == 12 ||
-           ggml_type == 13 || ggml_type == 14 || ggml_type == 20 || ggml_type == 23 || ggml_type == 42;
+           ggml_type == 13 || ggml_type == 14 || ggml_type == 20 || ggml_type == 23 || ggml_type == 42 ||
+           iq_mmvq_ids_supported(ggml_type);
 }
 
 void native_mmvq_ids_f32(int ggml_type, const void* weights, const float* x, bool broadcast, void* scratch_q8_1, const int* ids,
@@ -2525,7 +2526,10 @@ void native_mmvq_ids_f32(int ggml_type, const void* weights, const float* x, boo
     case 14: ids_launch<Q6KTraits>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
     case 23: ids_launch<IQ4XSTraits>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
     case 42: ids_launch<Q20Traits>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
-    default: throw std::invalid_argument("unsupported native MMVQ ids GGML type");
+    default:
+        if (!iq_mmvq_ids_supported(ggml_type)) throw std::invalid_argument("unsupported native MMVQ ids GGML type");
+        iq_mmvq_ids(ggml_type, weights, per_expert_bytes, scratch_q8_1, broadcast, y, n_in, n_out, ids, id_stride, id_slot, ntok, stream);
+        break;
     }
 }
 

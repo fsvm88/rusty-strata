@@ -2746,6 +2746,52 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
     check("iq_mmvq");
 }
 
+// The expert-indexed launch for the kinds native_mmvq.cu's `ids_launch` has no traits for (the i-quants, Q4_1, Q5_1):
+// grid (ceil(n_out / 4), ntok), one warp per output row, the same `row_dot` as `mmvq_kernel`, so a row equals the plain
+// `iq_mmvq` result bit for bit.  Token t reads the expert `ids[t * id_stride + id_slot]`, whose matrix starts
+// `per_expert_bytes` apart; `x_stride` is the q8_1 blocks between token rows (0 = one activation row for all tokens).
+template<int TY>
+__global__ void __launch_bounds__(128) mmvq_ids_kernel(const uint8_t* __restrict__ w, size_t row_bytes, size_t per_expert,
+                                                       const block_q8_1* __restrict__ x, size_t x_stride,
+                                                       float* __restrict__ y, int n_in, int n_out,
+                                                       const int* __restrict__ ids, int id_stride, int id_slot) {
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    if (row >= n_out) return;
+    const int t = blockIdx.y;
+    const size_t eid = (size_t) ids[(size_t) t * (size_t) id_stride + (size_t) id_slot];
+    const uint8_t* wr = w + eid * per_expert + (size_t) row * row_bytes;
+    const float s = row_dot<TY>(wr, x + (size_t) t * x_stride, n_in / Fmt<TY>::qk, threadIdx.x);
+    if (threadIdx.x == 0) y[(size_t) t * n_out + row] = s;
+}
+
+#define STRATA_IDS_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(29) X(7) X(3)
+
+bool iq_mmvq_ids_supported(int t) noexcept {
+    switch (t) {
+#define STRATA_IDS_CASE(T) case T:
+        STRATA_IDS_FMTS(STRATA_IDS_CASE) return true;
+#undef STRATA_IDS_CASE
+        default: return false;
+    }
+}
+
+void iq_mmvq_ids(int t, const void* w, size_t per_expert_bytes, const void* x_q8_1, bool broadcast, float* y, int n_in,
+                 int n_out, const int* ids, int id_stride, int id_slot, int ntok, void* stream) {
+    const size_t rb = iq_row_bytes(t, n_in);
+    cudaStream_t s = (cudaStream_t) stream;
+    const auto* W = (const uint8_t*) w;
+    const auto* X = (const block_q8_1*) x_q8_1;
+    const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) ntok), block(32, 4);
+    const size_t xs = broadcast ? 0 : (size_t) (n_in / 32);
+    switch (t) {
+#define STRATA_IDS_LAUNCH(T) case T: mmvq_ids_kernel<T><<<grid, block, 0, s>>>(W, rb, per_expert_bytes, X, xs, y, n_in, n_out, ids, id_stride, id_slot); break;
+        STRATA_IDS_FMTS(STRATA_IDS_LAUNCH)
+#undef STRATA_IDS_LAUNCH
+        default: std::fprintf(stderr, "iq_mmvq_ids: type %d is not supported\n", t); std::exit(1);
+    }
+    check("iq_mmvq_ids");
+}
+
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream) {
     if (n % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst);
