@@ -1425,6 +1425,85 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
     }
 }
 
+// gpt-oss attention, fast mode (ADR 0032): one block per (head, token row). Row r attends to `n_pos0 + r` cells (itself included), of which
+// only the newest `n_swa` when `n_swa > 0` (the sliding window). The softmax runs over the scores and the head's sink logit; the sink takes
+// probability mass and adds no value row. f32 caches only; the float order is the parallel one, not the CPU engine's.
+__global__ void k_attention_sink(const float* q_all, const float* kc, const float* vc, const float* sinks, int n_pos0, int n_head,
+                                 int nkv, int hd, float* scores, int score_stride, float* out_all, int n_swa) {
+    const int h = blockIdx.x;
+    const int row = blockIdx.y;
+    const int t = threadIdx.x;
+    const int nt = blockDim.x;
+    const int group = n_head / nkv;
+    const int kvh = h / group;
+    const int n_cells = n_pos0 + row;
+    const int lo = (n_swa > 0 && n_cells > n_swa) ? n_cells - n_swa : 0;
+    const int n = n_cells - lo;
+    const float* q = q_all + (size_t(row) * n_head + h) * size_t(hd);
+    float* sc = scores + (size_t(row) * n_head + h) * size_t(score_stride);
+    float* out = out_all + (size_t(row) * n_head + h) * size_t(hd);
+    __shared__ float red[256];
+    __shared__ float pv[256];
+    const float scale = 1.0f / sqrtf(float(hd));
+    const size_t cell_w = size_t(nkv) * size_t(hd);
+    for (int p = t; p < n; p += nt) {
+        const float* krow = kc + (size_t(lo + p) * nkv + kvh) * size_t(hd);
+        float s = 0.0f;
+        for (int i = 0; i < hd; ++i) {
+            s += q[i] * krow[i];
+        }
+        sc[p] = s * scale;
+    }
+    __syncthreads();
+    const float sink = sinks[h];
+    float m = sink;
+    for (int p = t; p < n; p += nt) {
+        m = fmaxf(m, sc[p]);
+    }
+    red[t] = m;
+    __syncthreads();
+    for (int s = nt / 2; s > 0; s >>= 1) {
+        if (t < s) {
+            red[t] = fmaxf(red[t], red[t + s]);
+        }
+        __syncthreads();
+    }
+    const float mx = red[0];
+    __syncthreads();
+    float sum = 0.0f;
+    for (int p = t; p < n; p += nt) {
+        const float e = expf(sc[p] - mx);
+        sc[p] = e;
+        sum += e;
+    }
+    red[t] = sum;
+    __syncthreads();
+    for (int s = nt / 2; s > 0; s >>= 1) {
+        if (t < s) {
+            red[t] += red[t + s];
+        }
+        __syncthreads();
+    }
+    const float inv = 1.0f / (red[0] + expf(sink - mx));
+    // V: `parts` thread groups each sum a strided share of the cells for the same output dimension
+    const int parts = nt / hd;
+    const int d = t % hd;
+    const int part = t / hd;
+    float acc = 0.0f;
+    for (int p = part; p < n; p += parts) {
+        acc += sc[p] * vc[size_t(lo + p) * cell_w + size_t(kvh) * hd + d];
+    }
+    pv[t] = acc;
+    __syncthreads();
+    if (part == 0) {
+        float tot = 0.0f;
+        for (int j = 0; j < parts; ++j) {
+            tot += pv[j * hd + d];
+        }
+        out[d] = tot * inv;
+    }
+}
+
 // Router: softmax over n logits, the k largest (lower index on ties), normalised to sum one with the CPU's floor.
 // Router: the CPU's softmax (llama.cpp's `ggml_vec_soft_max_f32`) with the exponentials computed in parallel and the
 // f64 group sum kept sequential, then k rounds of a parallel arg-max (lowest index on ties), normalised to sum one with the CPU's floor.
@@ -3422,6 +3501,17 @@ int strata_hip_attention_rows(const float* q, const float* kc, const float* vc, 
     k_attention<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
         q, kc, vc, gate, cells, n_pos0, n_head, nkv, hd, scores, out, score_stride, kh, vh, ring, win_start, kmode, vmode,
         kscale, vscale);
+    return int(hipGetLastError());
+}
+
+// `hd` must divide 256 (one thread group per output dimension); the caller checks.
+int strata_hip_attention_sink(const float* q, const float* kc, const float* vc, const float* sinks, int n_pos0, int n_head, int nkv,
+                              int hd, float* scores, int score_stride, float* out, int rows, int n_swa, void* stream) {
+    if (rows < 1 || hd < 1 || 256 % hd != 0 || score_stride < n_pos0 + rows - 1) {
+        return int(hipErrorInvalidValue);
+    }
+    k_attention_sink<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        q, kc, vc, sinks, n_pos0, n_head, nkv, hd, scores, score_stride, out, n_swa);
     return int(hipGetLastError());
 }
 

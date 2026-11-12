@@ -95,6 +95,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S22) w
 - [0029](decisions/0029-fast-hip-matvec-mode.md) HIP fast native matvec mode (vendored llama.cpp-derived kernels, server default, `STRATA_HIP_EXACT=1` for the bit-exact ones; also IQ2/IQ3/IQ1_M/Q2_K/Q4_1/Q5_1/MXFP4 routed experts and Q2_K/MXFP4 matrices, S11-R015).
 - [0030](decisions/0030-prefill-gemm-on-hip.md) prefill GEMM on HIP for dense models (fp16 dequantise + hipBLASLt at 256-row chunks; accepted).
 - [0031](decisions/0031-gptoss-device-routing-fast-mode.md) gpt-oss router and `swiglu_oai` on the device in fast mode (accepted; S24-R012; the device attention is not built).
+- [0032](decisions/0032-gptoss-device-attention-fast-mode.md) gpt-oss attention, sinks, window and KV cache on the device in fast mode (accepted; S24-R013; decode 44 to 119 tok/s at 544 context).
 
 ## Research (`research/`)
 

@@ -2395,6 +2395,62 @@ impl Hip {
         })
     }
 
+    /// The `gpt-oss` attention of `rows` token rows, fast mode only (f32 caches, the parallel float order): row `r` attends to the
+    /// `n_pos0 + r` cells `0..` of `kc`/`vc` (`[cell][nkv * hd]`), the newest `n_swa` of them when `n_swa > 0`, with the softmax over the
+    /// scores and the head's sink logit `sinks[h]` (which adds no value row). `scores` holds `rows * n_head * score_stride` values.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a packed cache, a head size that does not divide 256 or scratch that is too small.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_sink(
+        &self,
+        q: &Buffer,
+        kc: &Buffer,
+        vc: &Buffer,
+        sinks: &Buffer,
+        n_pos0: usize,
+        n_head: usize,
+        nkv: usize,
+        hd: usize,
+        scores: &Buffer,
+        score_stride: usize,
+        out: &Buffer,
+        rows: usize,
+        n_swa: usize,
+    ) -> Result<(), HipError> {
+        if kc.packed || vc.packed || hd == 0 || 256 % hd != 0 || !n_head.is_multiple_of(nkv) {
+            return Err(HipError::Invalid(
+                "the sink attention needs f32 caches, a head size dividing 256 and whole kv groups"
+                    .into(),
+            ));
+        }
+        if score_stride < n_pos0 + rows.saturating_sub(1)
+            || scores.bytes < rows * n_head * score_stride * 4
+            || out.bytes < rows * n_head * hd * 4
+        {
+            return Err(HipError::Invalid("attention scratch too small".into()));
+        }
+        // SAFETY: the scratch sizes are checked above; the caller's caches hold `n_pos0 + rows - 1` cells.
+        check("attention_sink", unsafe {
+            ffi::strata_hip_attention_sink(
+                q.ptr.cast(),
+                kc.ptr.cast(),
+                vc.ptr.cast(),
+                sinks.ptr.cast(),
+                n_pos0 as i32,
+                n_head as i32,
+                nkv as i32,
+                hd as i32,
+                scores.ptr.cast(),
+                score_stride as i32,
+                out.ptr.cast(),
+                rows as i32,
+                n_swa as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// The `gpt-oss` expert activation of every slot of one token, fast mode only (the device `expf`): `gu` holds `used * nff` gate
     /// products then `used * nff` up products, the biases `gate_b`/`up_b` (`n_expert * nff`) of the expert `ids[slot]` are added, then
     /// `swiglu_oai` (limit 7, alpha 1.702) gives `act[slot * nff + j]`.

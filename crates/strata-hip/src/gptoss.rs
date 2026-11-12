@@ -11,8 +11,9 @@ use strata_engine::gptoss::GptOss;
 use strata_engine::model::SeqState;
 use strata_gguf::GgufSet;
 
+use crate::dense_seq::{Kv, KvRef};
 use crate::mat::{Mat, f32_vec, model_error};
-use crate::shared_impl::{install_slot_state_fn, kv_usage_fn, prefill_dense_fn};
+use crate::shared_impl::prefill_dense_fn;
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// One device layer.
@@ -33,6 +34,18 @@ struct DLayer {
     down_b: Buffer,
     /// The fast device routing and activation (ADR 0031): the router bias and the experts' gate and up biases.
     fast: Option<FastMoe>,
+    /// The device attention (ADR 0032): the biases, the sink logits and the window.
+    dattn: Option<DAttn>,
+}
+
+/// What the device attention of one layer reads besides the projections.
+struct DAttn {
+    bq: Option<Buffer>,
+    bk: Option<Buffer>,
+    bv: Option<Buffer>,
+    sinks: Buffer,
+    /// The sliding window in cells (0: the whole history).
+    n_swa: usize,
 }
 
 /// The biases the device-side router and `swiglu_oai` read.
@@ -59,6 +72,10 @@ struct Work {
     logits_r: Buffer,
     /// The device router's softmax output (`n_expert`; fast mode).
     probs: Buffer,
+    /// The rotated query and key of the device attention, and its scores (`n_head * context`).
+    qrot: Buffer,
+    krot: Buffer,
+    scores: Buffer,
     /// The gate products of every slot (`used * nff`) then the up products (`used * nff`): one readback.
     gu: Buffer,
     /// The selected experts of the token (`used` i32) followed by their routing weights (`used` f32).
@@ -81,6 +98,9 @@ struct ChunkWork {
     qr: Buffer,
     kr: Buffer,
     vr: Buffer,
+    qrot: Buffer,
+    krot: Buffer,
+    scores: Buffer,
     att: Buffer,
     mixed: Buffer,
     logits: Buffer,
@@ -129,6 +149,9 @@ pub struct HipGptOss<'a> {
     chunk: ChunkWork,
     pos: usize,
     context: usize,
+    /// The device KV caches of the device layers (ADR 0032); `None`: the attention runs on the host and the cache is `state`.
+    dkv: Option<Vec<Kv>>,
+    theta_scale: f32,
 }
 
 /// The number of leading layers whose device weights fit `budget` bytes (a 64 MiB scratch allowance included, the head counted when
@@ -214,6 +237,13 @@ impl<'a> HipGptOss<'a> {
         // fast mode: the router and `swiglu_oai` run on the device (ADR 0031); the routing weights' scale must be 1 (or unset)
         let device_moe =
             hip.fast_matvec() && (hp.expert_weights_scale == 0.0 || hp.expert_weights_scale == 1.0);
+        // the device attention (ADR 0032): fast mode with the device routing, an f32 unwindowed cache, a head size dividing 256, and
+        // prefill scores (16 rows x heads x context f32) under 256 MiB
+        let device_attn = device_moe
+            && hip.kv_window().is_none()
+            && hip.kv_format_codes() == (0, 0)
+            && 256 % hp.head_dim == 0
+            && CHUNK * hp.n_head * context * 4 <= 256 << 20;
         let mut layers = Vec::with_capacity(split);
         for il in 0..split {
             let t = |s: &str| format!("blk.{il}.{s}");
@@ -243,6 +273,19 @@ impl<'a> HipGptOss<'a> {
                 } else {
                     None
                 },
+                dattn: if device_attn {
+                    let ab = cpu.attn_bias_sinks(il);
+                    let up = |b: Option<&[f32]>| b.map(|b| f32_buffer_of(&hip, b)).transpose();
+                    Some(DAttn {
+                        bq: up(ab.q)?,
+                        bk: up(ab.k)?,
+                        bv: up(ab.v)?,
+                        sinks: f32_buffer_of(&hip, ab.sinks)?,
+                        n_swa: if hp.swa[il] { hp.n_swa } else { 0 },
+                    })
+                } else {
+                    None
+                },
             });
         }
         let head = if split == hp.n_layer {
@@ -265,6 +308,9 @@ impl<'a> HipGptOss<'a> {
             ffn: f(e)?,
             logits_r: f(ne)?,
             probs: f(ne)?,
+            qrot: f(if device_attn { nh * hd } else { 1 })?,
+            krot: f(if device_attn { nkv * hd } else { 1 })?,
+            scores: f(if device_attn { nh * context } else { 1 })?,
             gu: f(used * 2 * nff)?,
             ids: hip.alloc(used * 8)?,
             act: f(used * nff)?,
@@ -285,6 +331,9 @@ impl<'a> HipGptOss<'a> {
             kr: g(CHUNK * kd)?,
             vr: g(CHUNK * kd)?,
             att: g(CHUNK * qd)?,
+            qrot: g(if device_attn { CHUNK * qd } else { 1 })?,
+            krot: g(if device_attn { CHUNK * kd } else { 1 })?,
+            scores: g(if device_attn { CHUNK * nh * context } else { 1 })?,
             mixed: g(CHUNK * e)?,
             logits: g(CHUNK * ne)?,
             ids: hip.alloc(CHUNK * used * 4)?,
@@ -299,6 +348,16 @@ impl<'a> HipGptOss<'a> {
             q8as: hip.alloc(used * CHUNK * nff)?,
         };
         let state = cpu.new_state_with(hip.kv_format());
+        let dkv = if device_attn {
+            Some(
+                (0..split)
+                    .map(|_| Kv::new(&hip, context, nkv, hd))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
+        } else {
+            None
+        };
+        let theta_scale = (cpu.rope_scaling().freq_base as f32).powf(-2.0 / hd as f32);
         Ok(Self {
             hip,
             cpu,
@@ -309,6 +368,8 @@ impl<'a> HipGptOss<'a> {
             chunk,
             pos: 0,
             context,
+            dkv,
+            theta_scale,
         })
     }
 
@@ -402,16 +463,71 @@ impl<'a> HipGptOss<'a> {
             Self::mv_pre(hip, w, &layer.q, None, &w.cur, &view(&w.qkv, 0, qd))?;
             Self::mv_pre(hip, w, &layer.k, None, &w.cur, &view(&w.qkv, qd, kd))?;
             Self::mv_pre(hip, w, &layer.v, None, &w.cur, &view(&w.qkv, qd + kd, kd))?;
-            let qkv = hip.download_f32(&w.qkv, qd + 2 * kd)?;
-            let att = self.cpu.attend_projected(
-                il,
-                &mut self.state,
-                pos,
-                qkv[..qd].to_vec(),
-                qkv[qd..qd + kd].to_vec(),
-                qkv[qd + kd..].to_vec(),
-            );
-            hip.upload_f32(&w.att, &att)?;
+            if let (Some(da), Some(dkv)) = (&layer.dattn, &self.dkv) {
+                // the device attention (ADR 0032): biases, rotation, cache append and the sink softmax with no readback
+                let kv = &dkv[il];
+                for (b, at, n) in [(&da.bq, 0, qd), (&da.bk, qd, kd), (&da.bv, qd + kd, kd)] {
+                    if let Some(b) = b {
+                        hip.add_inplace(&view(&w.qkv, at, n), b, n)?;
+                    }
+                }
+                hip.rope(
+                    &view(&w.qkv, 0, qd),
+                    nh,
+                    hd,
+                    hd,
+                    pos,
+                    self.theta_scale,
+                    false,
+                    &w.qrot,
+                )?;
+                hip.rope(
+                    &view(&w.qkv, qd, kd),
+                    nkv,
+                    hd,
+                    hd,
+                    pos,
+                    self.theta_scale,
+                    false,
+                    &w.krot,
+                )?;
+                hip.kv_append_rows(
+                    &w.krot,
+                    &view(&w.qkv, qd + kd, kd),
+                    &kv.k,
+                    &kv.v,
+                    nkv,
+                    hd,
+                    pos as usize,
+                    1,
+                )?;
+                hip.attention_sink(
+                    &w.qrot,
+                    &kv.k,
+                    &kv.v,
+                    &da.sinks,
+                    pos as usize + 1,
+                    nh,
+                    nkv,
+                    hd,
+                    &w.scores,
+                    self.context,
+                    &w.att,
+                    1,
+                    da.n_swa,
+                )?;
+            } else {
+                let qkv = hip.download_f32(&w.qkv, qd + 2 * kd)?;
+                let att = self.cpu.attend_projected(
+                    il,
+                    &mut self.state,
+                    pos,
+                    qkv[..qd].to_vec(),
+                    qkv[qd..qd + kd].to_vec(),
+                    qkv[qd + kd..].to_vec(),
+                );
+                hip.upload_f32(&w.att, &att)?;
+            }
             Self::mv(hip, w, &layer.o, None, &w.att, &w.mixed)?;
             hip.add_inplace(&w.mixed, &layer.bo, e)?;
             hip.add_inplace(&w.mixed, &w.x, e)?;
@@ -608,23 +724,64 @@ impl<'a> HipGptOss<'a> {
             layer
                 .v
                 .matvec_rows(hip, None, &c.cur, Some((&c.q8d, &c.q8s)), &c.vr, t)?;
-            let (qh, kh, vh) = (
-                hip.download_f32(&c.qr, t * qd)?,
-                hip.download_f32(&c.kr, t * kd)?,
-                hip.download_f32(&c.vr, t * kd)?,
-            );
-            let mut atts = Vec::with_capacity(t * qd);
-            for ti in 0..t {
-                atts.extend(self.cpu.attend_projected(
-                    il,
-                    &mut self.state,
-                    (base + ti) as u32,
-                    qh[ti * qd..(ti + 1) * qd].to_vec(),
-                    kh[ti * kd..(ti + 1) * kd].to_vec(),
-                    vh[ti * kd..(ti + 1) * kd].to_vec(),
-                ));
+            if let (Some(da), Some(dkv)) = (&layer.dattn, &self.dkv) {
+                let kv = &dkv[il];
+                for (b, buf, n) in [
+                    (&da.bq, &c.qr, qd),
+                    (&da.bk, &c.kr, kd),
+                    (&da.bv, &c.vr, kd),
+                ] {
+                    if let Some(b) = b {
+                        hip.add_bias_rows(buf, b, n, t)?;
+                    }
+                }
+                hip.rope_rows(&c.qr, nh, hd, hd, base, self.theta_scale, false, &c.qrot, t)?;
+                hip.rope_rows(
+                    &c.kr,
+                    nkv,
+                    hd,
+                    hd,
+                    base,
+                    self.theta_scale,
+                    false,
+                    &c.krot,
+                    t,
+                )?;
+                hip.kv_append_rows(&c.krot, &c.vr, &kv.k, &kv.v, nkv, hd, base, t)?;
+                hip.attention_sink(
+                    &c.qrot,
+                    &kv.k,
+                    &kv.v,
+                    &da.sinks,
+                    base + 1,
+                    nh,
+                    nkv,
+                    hd,
+                    &c.scores,
+                    self.context,
+                    &c.att,
+                    t,
+                    da.n_swa,
+                )?;
+            } else {
+                let (qh, kh, vh) = (
+                    hip.download_f32(&c.qr, t * qd)?,
+                    hip.download_f32(&c.kr, t * kd)?,
+                    hip.download_f32(&c.vr, t * kd)?,
+                );
+                let mut atts = Vec::with_capacity(t * qd);
+                for ti in 0..t {
+                    atts.extend(self.cpu.attend_projected(
+                        il,
+                        &mut self.state,
+                        (base + ti) as u32,
+                        qh[ti * qd..(ti + 1) * qd].to_vec(),
+                        kh[ti * kd..(ti + 1) * kd].to_vec(),
+                        vh[ti * kd..(ti + 1) * kd].to_vec(),
+                    ));
+                }
+                hip.upload_f32(&c.att, &atts)?;
             }
-            hip.upload_f32(&c.att, &atts)?;
             if layer.o.wants_q8_0() {
                 hip.quantize_q8_0(&c.att, &c.q8d, &c.q8s, t * qd)?;
             }
@@ -764,18 +921,91 @@ impl<'a> HipGptOss<'a> {
         Ok(())
     }
 
-    /// The whole sequence as one host state, for a slot file or a saved session.
+    fn kv_refs(&self) -> Vec<KvRef<'_>> {
+        self.dkv
+            .iter()
+            .flatten()
+            .map(|c| KvRef {
+                k: &c.k,
+                v: &c.v,
+                host: None,
+                ring: 0,
+            })
+            .collect()
+    }
+
+    /// The whole sequence as one host state, for a slot file or a saved session (with the device attention the device layers' cache is
+    /// read back).
     ///
     /// # Errors
-    /// Never.
+    /// A device readback error.
     pub fn slot_state(&self) -> Result<SeqState, HipError> {
+        let hp = &self.cpu.hp;
+        if self.dkv.is_some() {
+            return crate::dense_seq::read_state(
+                &self.hip,
+                &self.kv_refs(),
+                self.layers.len(),
+                hp.n_head_kv * hp.head_dim,
+                hp.head_dim,
+                self.pos,
+                &self.state,
+            );
+        }
         Ok(self.state.clone())
     }
 
-    install_slot_state_fn!();
+    /// Installs a state from [`Self::slot_state`] or a decoded slot.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
+    pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
+        let pos = state.pos as usize;
+        if pos > self.context {
+            return Err(HipError::Invalid(format!(
+                "a state of {pos} positions does not fit the context {}",
+                self.context
+            )));
+        }
+        if self.dkv.is_some() {
+            let hp = &self.cpu.hp;
+            let mut tail = self.cpu.new_state_with(self.hip.kv_format());
+            crate::dense_seq::install_state(
+                &self.hip,
+                &self.kv_refs(),
+                self.layers.len(),
+                hp.n_head_kv * hp.head_dim,
+                hp.head_dim,
+                self.context,
+                state,
+                &mut tail,
+            )?;
+            self.state = tail;
+        } else {
+            self.state = state;
+        }
+        self.pos = pos;
+        Ok(())
+    }
 
-    kv_usage_fn! {
-    /// The KV bytes held now: all on the host.
+    /// The KV bytes held now: on the device for the device layers with the device attention, else all on the host.
     #[must_use]
+    pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
+        let hp = &self.cpu.hp;
+        if self.dkv.is_some() {
+            return crate::dense_seq::kv_usage(
+                &self.kv_refs(),
+                self.layers.len(),
+                self.pos,
+                (hp.n_head_kv, hp.head_dim),
+                self.hip.kv_format_codes(),
+                &self.state,
+                self.layers.len() < hp.n_layer,
+            );
+        }
+        strata_engine::attention::KvUsage {
+            device: None,
+            host: Some(self.state.bytes() as u64),
+        }
     }
 }

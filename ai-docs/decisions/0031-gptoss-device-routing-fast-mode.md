@@ -28,8 +28,7 @@ the host attention (scalar `fmaf` for bit-exactness, grows with context) now dom
 A model with `expert_weights_scale` other than 0 or 1 (falls back to the host path); a measured quality loss on a real benchmark.
 
 ## Not done
-The device attention (sink softmax, sliding window, YaRN rope, device KV cache with the slot save/restore, S24) which would remove the last
-sync and the context-dependent host cost; the chunked prefill still routes and activates on the host.
+The device attention: built as ADR 0032. The chunked prefill still routes and activates on the host.
 
 ## Measurements behind the "next" list (one run each, RX 9070 XT, 12288 MiB cap)
 - Launch overhead is not the limit: a standalone `hipcc` benchmark of 1000 tiny dependent kernels gives 2.86 us per eager launch and 2.39 us
