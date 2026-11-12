@@ -70,6 +70,19 @@ pub struct NemotronHparams {
     pub n_vocab: usize,
 }
 
+/// What one layer of a `nemotron_h_moe` model is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockKind {
+    /// A Mamba2 mixer.
+    Mamba,
+    /// Grouped-query attention.
+    Attn,
+    /// A dense ReLU^2 FFN.
+    Dense,
+    /// A routed MoE with a shared expert.
+    Moe,
+}
+
 struct ReluFfn<'a> {
     up: Matrix<'a>,
     down: Matrix<'a>,
@@ -368,6 +381,23 @@ impl<'a> NemotronH<'a> {
             .map_err(|why| ModelError::Hparam(format!("rope scaling: {why}")))?;
         self.rope_scaling = scaling;
         Ok(())
+    }
+
+    /// The Mamba2 shape of the recurrent layers (meaningless when no layer is Mamba2), for a device engine.
+    #[must_use]
+    pub fn mamba_shape(&self) -> Mamba2Shape {
+        self.shape
+    }
+
+    /// The kind of layer `il`'s block, for a device engine.
+    #[must_use]
+    pub fn block_kind(&self, il: usize) -> BlockKind {
+        match self.layers[il].block {
+            Block::Mamba(_) => BlockKind::Mamba,
+            Block::Attn { .. } => BlockKind::Attn,
+            Block::Dense(_) => BlockKind::Dense,
+            Block::Moe(_) => BlockKind::Moe,
+        }
     }
 
     /// Is layer `il` a Mamba2 layer?

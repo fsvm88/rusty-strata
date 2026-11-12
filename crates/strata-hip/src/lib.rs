@@ -32,6 +32,7 @@ mod mat;
 pub mod model35;
 pub mod model4;
 pub mod moe;
+pub mod nemotron;
 pub mod offload;
 mod shared_impl;
 
@@ -2925,6 +2926,17 @@ impl Hip {
                 eps,
                 self.stream,
             )
+        })
+    }
+
+    /// `x = max(x, 0)^2` over `n` values (the `nemotron_h` activation).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn relu_sq(&self, x: &Buffer, n: usize) -> Result<(), HipError> {
+        // SAFETY: `x` holds `n` values.
+        check("relu_sq", unsafe {
+            ffi::strata_hip_relu_sq(x.ptr.cast(), n as i32, self.stream)
         })
     }
 

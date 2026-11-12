@@ -1003,6 +1003,7 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_relu_sq(x: *mut f32, n: c_int, stream: HipStream) -> c_int;
     pub(crate) fn strata_hip_lfm2_conv(
         bcx: *const f32,
         conv_w: *const f32,

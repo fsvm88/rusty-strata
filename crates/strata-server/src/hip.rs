@@ -27,6 +27,7 @@ use strata_hip::lfm2::HipLfm2;
 use strata_hip::model4::HipQwen4;
 use strata_hip::model35::HipQwen35;
 use strata_hip::moe::{HipMoe, MoeFamily};
+use strata_hip::nemotron::HipNemotron;
 use strata_hip::offload::HipDeepseek4x;
 use strata_hip::{ExpertStats, Hip};
 use strata_template::ChatTemplate;
@@ -79,6 +80,8 @@ enum LoadedModel {
     Granite(HipGranite<'static>),
     /// `bailingmoe3`: the whole model on the device, fast mode only (ADR 0035).
     Bailing(HipBailing<'static>),
+    /// `nemotron_h_moe`: the whole model on the device, fast mode only (ADR 0035; needs a card with room for the whole file).
+    Nemotron(HipNemotron<'static>),
 }
 
 /// Runs one expression on whichever model is loaded (every variant has the method). The match has no wildcard arm, so
@@ -95,6 +98,7 @@ macro_rules! each_model {
             LoadedModel::Lfm2($m) => $body,
             LoadedModel::Granite($m) => $body,
             LoadedModel::Bailing($m) => $body,
+            LoadedModel::Nemotron($m) => $body,
         }
     };
 }
@@ -135,7 +139,8 @@ impl LoadedModel {
             | Self::Dsv4x(_)
             | Self::Lfm2(_)
             | Self::Granite(_)
-            | Self::Bailing(_) => None,
+            | Self::Bailing(_)
+            | Self::Nemotron(_) => None,
         }
     }
     /// The routed-expert counts since the last call (S23-R018): `None` without an expert budget (`--expert-cache-mib`).
@@ -149,7 +154,8 @@ impl LoadedModel {
             | Self::Dsv4x(_)
             | Self::Lfm2(_)
             | Self::Granite(_)
-            | Self::Bailing(_) => None,
+            | Self::Bailing(_)
+            | Self::Nemotron(_) => None,
         }
     }
     fn total_layers(&self) -> usize {
@@ -207,6 +213,7 @@ impl LoadedModel {
             Self::GptOss(m) => Ok(Slot::encode_gptoss(id, ids, &m.slot_state()?, logits)),
             Self::Dsv4x(m) => Ok(m.encode_slot(id, ids, &m.slot_state()?, logits)),
             Self::Lfm2(m) => Ok(Slot::encode_lfm2(id, ids, &m.slot_state()?, logits)),
+            Self::Nemotron(m) => Ok(Slot::encode_nemotron_h(id, ids, &m.slot_state()?, logits)),
             Self::Bailing(m) => Ok(Slot::encode_bailingmoe3(id, ids, &m.slot_state()?, logits)),
             Self::Granite(m) => Ok(Slot::encode_granitehybrid(
                 id,
@@ -271,6 +278,12 @@ impl LoadedModel {
                     .map_err(|e| Unsupported(e.to_string()))?;
                 m.install_slot_state(st)?;
             }
+            Self::Nemotron(m) => {
+                let st = slot
+                    .into_nemotron_h(m.cpu())
+                    .map_err(|e| Unsupported(e.to_string()))?;
+                m.install_slot_state(st)?;
+            }
             Self::Bailing(m) => {
                 let st = slot
                     .into_bailingmoe3(m.cpu())
@@ -297,7 +310,8 @@ impl LoadedModel {
             | Self::Dsv4x(_)
             | Self::Lfm2(_)
             | Self::Granite(_)
-            | Self::Bailing(_) => Ok(None),
+            | Self::Bailing(_)
+            | Self::Nemotron(_) => Ok(None),
         }
     }
     /// One adaptive swap pass on the model's per-expert placement (ADR 0021 stage 3/4): the number of swaps made.
@@ -315,7 +329,8 @@ impl LoadedModel {
             | Self::Dsv4x(_)
             | Self::Lfm2(_)
             | Self::Granite(_)
-            | Self::Bailing(_) => 0,
+            | Self::Bailing(_)
+            | Self::Nemotron(_) => 0,
         };
         Ok(swaps)
     }
@@ -340,7 +355,8 @@ impl LoadedModel {
                 | Self::Dsv4x(_)
                 | Self::Lfm2(_)
                 | Self::Granite(_)
-                | Self::Bailing(_),
+                | Self::Bailing(_)
+                | Self::Nemotron(_),
                 _,
             ) => Err(strata_hip::HipError::Unsupported(
                 "this architecture has no per-expert device placement (ADR 0025)".into(),
@@ -358,7 +374,8 @@ impl LoadedModel {
             | Self::Dsv4x(_)
             | Self::Lfm2(_)
             | Self::Granite(_)
-            | Self::Bailing(_) => 0,
+            | Self::Bailing(_)
+            | Self::Nemotron(_) => 0,
         }
     }
     fn arch(&self) -> &'static str {
@@ -370,6 +387,7 @@ impl LoadedModel {
             Self::Lfm2(_) => "lfm2moe",
             Self::Granite(_) => "granitehybrid",
             Self::Bailing(_) => "bailingmoe3",
+            Self::Nemotron(_) => "nemotron_h_moe",
             Self::Dsv4x(m) => {
                 if m.is_v41() {
                     "deepseek41"
@@ -616,10 +634,11 @@ impl Loaded {
                 | Arch::Lfm2Moe
                 | Arch::Granitehybrid
                 | Arch::Bailingmoe3
+                | Arch::NemotronHMoe
         ) && family.is_none()
         {
             return Err(HipLoadError::Architecture(format!(
-                "the HIP engine runs qwen3moe, qwen3, qwen2moe, mixtral, qwen35moe, qwen35, qwen4exp, deepseek2, deepseek32, gpt-oss, deepseek4, deepseek41, lfm2moe, granitehybrid and bailingmoe3, not {}",
+                "the HIP engine runs qwen3moe, qwen3, qwen2moe, mixtral, qwen35moe, qwen35, qwen4exp, deepseek2, deepseek32, gpt-oss, deepseek4, deepseek41, lfm2moe, granitehybrid, bailingmoe3 and nemotron_h_moe, not {}",
                 arch.name()
             )));
         }
@@ -695,6 +714,10 @@ impl Loaded {
             Arch::Deepseek4 | Arch::Deepseek41 => LoadedModel::Dsv4x(
                 HipDeepseek4x::load(hip, static_set, context, budget).map_err(map)?,
             ),
+            Arch::NemotronHMoe => {
+                strata_hip::nemotron::plan_fit(&set, context, budget).map_err(map)?;
+                LoadedModel::Nemotron(HipNemotron::load(hip, static_set, context).map_err(map)?)
+            }
             Arch::Bailingmoe3 => {
                 strata_hip::bailing::plan_fit(&set, context, budget).map_err(map)?;
                 LoadedModel::Bailing(HipBailing::load(hip, static_set, context).map_err(map)?)

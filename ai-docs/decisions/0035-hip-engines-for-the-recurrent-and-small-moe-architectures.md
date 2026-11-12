@@ -51,8 +51,14 @@ assert the batched path is on for their 30-token prefill and compare the continu
 Bug found on the way: the recurrent state buffers (convolution windows, Mamba2 and KDA state) were not zeroed at load (device allocations are not
 zeroed); an engine started clean only by luck. All three engines now start with `dirty: true`, which zeroes the state before the first token.
 
+## nemotron_h_moe (built, synthetic only)
+`strata-hip/src/nemotron.rs` (`HipNemotron`): one block per layer behind a pre-norm and a residual: the shared device Mamba2 mixer, attention (as
+granite), a dense squared-ReLU FFN, or the sigmoid-routed MoE (bias, optional normalisation and scale, optional latent down/up projections, gate-less
+squared-ReLU experts via `k_relu_sq`, a shared squared-ReLU expert). Token by token. Synthetic Q8_0-expert fixture (`tiny_nemotron_h_q8`): 1.8e-7 of
+scale against the CPU engine over 40 tokens, a prefill, a slot round trip and a reset. **Not run on a real file:** the 24.6 GB Nemotron-3-Nano file needs
+about 23.6 GB of video memory against 14.8 GB available here, so `plan_fit` refuses it (`--device hip` says so; `auto` uses the CPU engine); the latent
+projections and the dense-FFN blocks are not exercised by the fixture either. Treat it as untested against real weights until it has run on a larger card.
+
 ## Not done
-`nemotron_h` (24.6 GB) and `gemma4` (16.9 GB) have no HIP engine: neither file
-fits this card (15.5 GB free), a whole-model engine would be refused by its own `plan_fit` here, and nothing could be checked on a real file; a layer
-split engine would be needed first. The Mamba2 device mixer built for `granitehybrid` is what `nemotron_h` would reuse (it also needs a ReLU^2 FFN,
-latent expert projections and the layers that are only an FFN or only a mixer).
+`gemma4` (16.9 GB, does not fit this card; no layer-split engine exists) and `qwen4exp` prompt chunks (hyper-connections, per-layer embeddings and the indexer
+all run at the chunk size; the only real file is 68 GB). Both need either a bigger card or a layer-split engine to be checked on a real file.

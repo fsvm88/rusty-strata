@@ -2002,6 +2002,15 @@ __global__ void k_group_rms_norm(const float* y, const float* w, float* out, int
     }
 }
 
+// `nemotron_h` ReLU^2: `x = max(x, 0)^2` over `n` values.
+__global__ void k_relu_sq(float* x, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float r = fmaxf(x[i], 0.0f);
+        x[i] = r * r;
+    }
+}
+
 // `lfm2moe` short convolution of one token (ADR 0035): `bcx` is the in-projection `[b | c | x]` (3 * e), `state` the window of the last
 // `l - 1` values of `b * x` per channel (`[k][e]`, oldest first), `conv_w` `l` taps per channel (channel-major). `y[ch] = c * (window . taps +
 // b * x * last tap)`; the window then slides by one position (each channel's column in place).
@@ -4805,6 +4814,14 @@ int strata_hip_group_rms_norm(const float* y, const float* w, float* out, int gw
         return int(hipErrorInvalidValue);
     }
     k_group_rms_norm<<<ng, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(y, w, out, gw, eps);
+    return int(hipGetLastError());
+}
+
+int strata_hip_relu_sq(float* x, int n, void* stream) {
+    if (n < 1) {
+        return int(hipErrorInvalidValue);
+    }
+    k_relu_sq<<<(n + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, n);
     return int(hipGetLastError());
 }
 
