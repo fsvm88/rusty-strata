@@ -91,6 +91,9 @@ pub struct HipNemotron<'a> {
     head: Option<(Buffer, Mat)>,
     /// The host layers' state (`split..n_layer`) when the model is split between the device and the CPU engine.
     state: SeqState,
+    /// Which layers of the model are on the device, and the model index of each device layer.
+    mask: Vec<bool>,
+    dev_idx: Vec<usize>,
     work: Work,
     neg_sinks: Buffer,
     theta_scale: f32,
@@ -98,6 +101,76 @@ pub struct HipNemotron<'a> {
     context: usize,
     /// The recurrent state must be zeroed before the next token (set at load and by [`HipNemotron::reset`]).
     dirty: bool,
+}
+
+/// Which layers go on the device when the whole model does not fit `budget` bytes: the whole model if it fits, else the layers with the most
+/// bytes the CPU engine would read per token for each byte of video memory they need (attention, recurrent and dense blocks before the routed
+/// experts, of which a token reads only `n_expert_used / n_expert`), until the budget is spent. The CPU engine runs the others and the head.
+///
+/// # Errors
+/// [`HipError::Unsupported`] when not even one layer fits; [`HipError::Invalid`] for a file the CPU engine refuses.
+pub fn plan_layers(set: &GgufSet, context: usize, budget: u64) -> Result<Vec<bool>, HipError> {
+    let cpu = NemotronH::load(set).map_err(model_error)?;
+    let hp = &cpu.hp;
+    let bytes = |name: &str| -> u64 {
+        set.tensor_info(name).map_or(0, |i| {
+            (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
+        })
+    };
+    let head = bytes("output_norm.weight")
+        + if set.tensor_info("output.weight").is_some() {
+            bytes("output.weight")
+        } else {
+            bytes("token_embd.weight")
+        };
+    let base = (128u64 << 20) + (hp.n_head * context) as u64 * 4;
+    // (device bytes, bytes read per token) of every layer
+    let mut cost = Vec::with_capacity(hp.n_layer);
+    for il in 0..hp.n_layer {
+        let prefix = format!("blk.{il}.");
+        let (mut total, mut active) = (0u64, 0u64);
+        for n in set.tensor_names().filter(|n| n.starts_with(&prefix)) {
+            let b = bytes(n);
+            total += b;
+            active += if n.ends_with("_exps.weight") && hp.n_expert > 0 {
+                b * hp.n_expert_used as u64 / hp.n_expert as u64
+            } else {
+                b
+            };
+        }
+        total += if cpu.block_kind(il) == BlockKind::Attn {
+            context as u64 * 2 * (hp.n_head_kv * hp.head_dim) as u64 * 4
+        } else {
+            0
+        };
+        cost.push((total, active));
+    }
+    if base + head + cost.iter().map(|c| c.0).sum::<u64>() <= budget {
+        return Ok(vec![true; hp.n_layer]);
+    }
+    let mut order: Vec<usize> = (0..hp.n_layer).collect();
+    // active / total, largest first (compared without division); ties by position
+    order.sort_by(|&a, &b| {
+        let (ca, cb) = (cost[a], cost[b]);
+        (u128::from(cb.1) * u128::from(ca.0))
+            .cmp(&(u128::from(ca.1) * u128::from(cb.0)))
+            .then(a.cmp(&b))
+    });
+    let mut mask = vec![false; hp.n_layer];
+    let mut used = base;
+    for il in order {
+        if used + cost[il].0 <= budget {
+            mask[il] = true;
+            used += cost[il].0;
+        }
+    }
+    if !mask.iter().any(|&m| m) {
+        return Err(HipError::Unsupported(format!(
+            "not one nemotron_h_moe layer fits the {} MiB of video memory available",
+            budget >> 20
+        )));
+    }
+    Ok(mask)
 }
 
 /// The number of leading layers whose device weights, KV cache and scratch fit `budget` bytes (the head counted when every layer fits): the
@@ -197,13 +270,35 @@ impl<'a> HipNemotron<'a> {
         context: usize,
         split: usize,
     ) -> Result<Self, HipError> {
+        let n = NemotronH::load(set).map_err(model_error)?.hp.n_layer;
+        if split == 0 || split > n {
+            return Err(HipError::Invalid(format!("split {split} outside 1..={n}")));
+        }
+        let mask: Vec<bool> = (0..n).map(|il| il < split).collect();
+        Self::load_masked(hip, set, context, &mask)
+    }
+
+    /// Loads the layers `mask` marks onto the device (see [`plan_layers`]); the CPU engine runs the others and the head. The hidden vector crosses
+    /// the bus at every change between device and host layers.
+    ///
+    /// # Errors
+    /// As [`Self::load`]; [`HipError::Invalid`] for a mask of the wrong length or with no device layer.
+    pub fn load_masked(
+        hip: Hip,
+        set: &'a GgufSet,
+        context: usize,
+        mask: &[bool],
+    ) -> Result<Self, HipError> {
         let mut cpu = NemotronH::load(set).map_err(model_error)?;
-        if split == 0 || split > cpu.hp.n_layer {
+        if mask.len() != cpu.hp.n_layer || !mask.iter().any(|&m| m) {
             return Err(HipError::Invalid(format!(
-                "split {split} outside 1..={}",
+                "a device layer mask of {} entries with a layer on the device is needed for {} layers",
+                mask.len(),
                 cpu.hp.n_layer
             )));
         }
+        let split = mask.iter().filter(|&&m| m).count();
+        let all = split == cpu.hp.n_layer;
         let scaling = hip.resolve_rope(&cpu.rope_scaling())?;
         cpu.set_rope_scaling(scaling).map_err(model_error)?;
         let hp = cpu.hp.clone();
@@ -236,7 +331,7 @@ impl<'a> HipNemotron<'a> {
         let moe_e = if hp.moe_latent > 0 { hp.moe_latent } else { e };
         let mut layers = Vec::with_capacity(hp.n_layer);
         let mut dense_ff = 0usize;
-        for il in 0..split {
+        for il in (0..hp.n_layer).filter(|&il| mask[il]) {
             let t = |s: &str| format!("blk.{il}.{s}");
             let block = match cpu.block_kind(il) {
                 BlockKind::Mamba => DBlock::Mamba(DMamba2::load(&hip, set, il, &shape, e)?),
@@ -308,7 +403,7 @@ impl<'a> HipNemotron<'a> {
                 block,
             });
         }
-        let head = if split == hp.n_layer {
+        let head = if all {
             let output_name = if set.tensor_info("output.weight").is_some() {
                 "output.weight"
             } else {
@@ -351,7 +446,7 @@ impl<'a> HipNemotron<'a> {
             wts: hip.alloc(used.max(1) * 4)?,
             pu: f(used * hp.n_ff_exp)?,
             pd: f(used * moe_e)?,
-            head: f(if split == hp.n_layer { hp.n_vocab } else { 1 })?,
+            head: f(if all { hp.n_vocab } else { 1 })?,
             q8d: hip.alloc(wide.div_ceil(32) * 2)?,
             q8s: hip.alloc(wide.div_ceil(32) * 32)?,
             q8ad: hip.alloc((used * hp.n_ff_exp).div_ceil(32).max(1) * 2)?,
@@ -367,6 +462,8 @@ impl<'a> HipNemotron<'a> {
             layers,
             head,
             state: cpu_state,
+            mask: mask.to_vec(),
+            dev_idx: (0..mask.len()).filter(|&il| mask[il]).collect(),
             work,
             neg_sinks,
             theta_scale,
@@ -436,12 +533,12 @@ impl<'a> HipNemotron<'a> {
         Self::mv(hip, w, &f.down, &w.hid, out)
     }
 
-    fn layers_step(&mut self, pos: usize) -> Result<(), HipError> {
+    fn layers_step(&mut self, pos: usize, run: std::ops::Range<usize>) -> Result<(), HipError> {
         let hp = &self.cpu.hp;
         let (e, nh, nkv, hd, eps) = (hp.n_embd, hp.n_head, hp.n_head_kv, hp.head_dim, hp.eps);
         let hip = &self.hip;
         let w = &mut self.work;
-        for layer in &self.layers {
+        for layer in &self.layers[run] {
             hip.rms_norm(&w.x, &layer.norm, e, eps, &w.cur)?;
             match &layer.block {
                 DBlock::Mamba(m) => m.token(
@@ -578,28 +675,50 @@ impl<'a> HipNemotron<'a> {
         }
         let row = self.cpu.embed(token).map_err(model_error)?;
         self.hip.upload_f32(&self.work.x, &row)?;
-        self.layers_step(self.pos)?;
         let pos = self.pos;
+        let n_layer = self.cpu.hp.n_layer;
+        // runs of device layers and of host layers, in model order; the hidden vector crosses the bus where they change
+        let mut host_x: Vec<f32> = Vec::new();
+        let mut on_device = true;
+        let (mut il, mut j) = (0usize, 0usize);
+        while il < n_layer {
+            let dev = self.mask[il];
+            let mut run = 1;
+            while il + run < n_layer && self.mask[il + run] == dev {
+                run += 1;
+            }
+            if dev {
+                if !on_device {
+                    self.hip.upload_f32(&self.work.x, &host_x)?;
+                    on_device = true;
+                }
+                self.layers_step(pos, j..j + run)?;
+                j += run;
+            } else {
+                if on_device {
+                    host_x = self.hip.download_f32(&self.work.x, self.cpu.hp.n_embd)?;
+                    on_device = false;
+                }
+                host_x = self
+                    .cpu
+                    .forward_layers(&mut self.state, host_x, il..il + run, pos as u32)
+                    .map_err(model_error)?;
+            }
+            il += run;
+        }
         self.pos += 1;
         let hp = &self.cpu.hp;
         let w = &self.work;
         let Some((out_norm, output)) = &self.head else {
-            // split: the host layers and the head on the CPU engine
-            let x = self.hip.download_f32(&w.x, hp.n_embd)?;
-            let hidden = self
-                .cpu
-                .forward_layers(
-                    &mut self.state,
-                    x,
-                    self.layers.len()..hp.n_layer,
-                    pos as u32,
-                )
-                .map_err(model_error)?;
+            // some layers on the host: the head on the CPU engine too
             self.state.pos = self.pos as u32;
             if !want_logits {
                 return Ok(Vec::new());
             }
-            return self.cpu.head(&hidden).map_err(model_error);
+            if on_device {
+                host_x = self.hip.download_f32(&w.x, hp.n_embd)?;
+            }
+            return self.cpu.head(&host_x).map_err(model_error);
         };
         if !want_logits {
             return Ok(Vec::new());
@@ -643,7 +762,8 @@ impl<'a> HipNemotron<'a> {
         let hp = &self.cpu.hp;
         let width = hp.n_head_kv * hp.head_dim;
         let mut state = self.state.clone();
-        for (il, layer) in self.layers.iter().enumerate() {
+        for (j, layer) in self.layers.iter().enumerate() {
+            let il = self.dev_idx[j];
             match (&layer.block, &mut state.layers[il]) {
                 (DBlock::Mamba(m), LayerState::Linear(ls)) => {
                     *ls = m.read_state(&self.hip, &self.shape)?
@@ -684,7 +804,8 @@ impl<'a> HipNemotron<'a> {
                 hp.n_layer
             )));
         }
-        for (il, layer) in self.layers.iter().enumerate() {
+        for (j, layer) in self.layers.iter().enumerate() {
+            let il = self.dev_idx[j];
             match (&layer.block, &state.layers[il]) {
                 (DBlock::Mamba(m), LayerState::Linear(ls)) => {
                     m.write_state(&self.hip, &self.shape, ls)?
@@ -711,7 +832,7 @@ impl<'a> HipNemotron<'a> {
         }
         // the device layers' state lives on the device; the host layers keep the slot's
         let fresh = self.cpu.new_state_with(KvFormat::F32);
-        for il in 0..self.layers.len() {
+        for &il in &self.dev_idx {
             state.layers[il] = fresh.layers[il].clone();
         }
         self.state = state;

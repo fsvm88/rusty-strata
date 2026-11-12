@@ -24,9 +24,20 @@ for both (S24-R027): every split `1..=n_layer` within 2.1e-3 (gemma4, binary16 G
 - Nemotron-3-Nano 30B-A3B Q4_K_M: 29 of 52 layers on the device; decode 11.5 (CPU 6.2), prefill 9.0 (6.5); 64-token chat identical.
 The tail layers, their weights (paged from disk) and the CPU head set the speed, so the gain follows the share of layers on the device.
 
+## Addendum: the device layers chosen by cost, not as a prefix (same day, S24-R028)
+`plan_layers` replaces the prefix in the server: the whole model when it fits, else the layers with the most bytes the CPU engine would read per token
+per byte of video memory (everything of an attention, recurrent or dense block, but only `n_expert_used / n_expert` of the routed expert tensors),
+until the budget is spent; `HipGemma4::load_masked` / `HipNemotron::load_masked` run any subset (the hidden vector crosses the bus where device and
+host runs meet; `load_split` is the prefix mask). Test `an_arbitrary_set_of_device_layers_matches_the_cpu_engine` (several masks, prefill, slot
+round trip, `plan_layers`). **Real files, same setup as above:** Nemotron-3-Nano 29 to 42 of 52 layers on the device (all Mamba and attention
+blocks plus the routed-expert layers that fit, so only expert-heavy layers stay on the CPU): decode 11.5 to 17.5 tok/s (CPU 6.2), prefill 9.0 to 21.4;
+64-token chat identical to the CPU engine. Gemma 4: unchanged at 23 of 30 layers, 17.8 tok/s (its layers are uniform, so there is nothing to gain).
+**Batched prompt chunks** for the split engines were looked at and not built: the CPU tail runs a prompt token by token (`forward_layers`), so it
+bounds prefill (21 tok/s against 17.5 for decode on Nemotron); batching only the device layers would move that by well under the run-to-run noise.
+
 ## What would invalidate this
 A model whose first layers are the slow ones (the prefix is by position, not by cost); the per-token hidden-vector transfer dominating for very small
 tails; per-layer embeddings or shared-KV Gemma variants (still refused by the CPU loader).
 
 ## Not done
-A batched prompt path for either engine (token by token, also for the host tail); choosing the device layers by cost instead of as a prefix.
+A batched prompt path for either engine (the host tail is token by token; see the addendum).

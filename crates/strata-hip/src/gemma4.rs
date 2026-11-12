@@ -102,6 +102,9 @@ pub struct HipGemma4<'a> {
     head: Option<(Buffer, Mat)>,
     /// The host layers' state (`split..n_layer`) when the model is split between the device and the CPU engine.
     state: SeqState,
+    /// Which layers of the model are on the device, and the model index of each device layer.
+    mask: Vec<bool>,
+    dev_idx: Vec<usize>,
     work: Work,
     ones: Buffer,
     neg_sinks: Buffer,
@@ -136,6 +139,72 @@ pub fn plan_fit(set: &GgufSet, context: usize, budget: u64) -> Result<(), HipErr
         )));
     }
     Ok(())
+}
+
+/// Which layers go on the device when the whole model does not fit `budget` bytes: the whole model if it fits, else the layers with the most
+/// bytes the CPU engine would read per token for each byte of video memory they need (attention, recurrent and dense blocks before the routed
+/// experts, of which a token reads only `n_expert_used / n_expert`), until the budget is spent. The CPU engine runs the others and the head.
+///
+/// # Errors
+/// [`HipError::Unsupported`] when not even one layer fits; [`HipError::Invalid`] for a file the CPU engine refuses.
+pub fn plan_layers(set: &GgufSet, context: usize, budget: u64) -> Result<Vec<bool>, HipError> {
+    let cpu = Gemma4::load(set).map_err(model_error)?;
+    let hp = &cpu.hp;
+    let bytes = |name: &str| -> u64 {
+        set.tensor_info(name).map_or(0, |i| {
+            (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
+        })
+    };
+    let head = bytes("output_norm.weight")
+        + if set.tensor_info("output.weight").is_some() {
+            bytes("output.weight")
+        } else {
+            bytes("token_embd.weight")
+        };
+    let base = (128u64 << 20) + (hp.n_head * context) as u64 * 4;
+    // (device bytes, bytes read per token) of every layer
+    let mut cost = Vec::with_capacity(hp.n_layer);
+    for il in 0..hp.n_layer {
+        let prefix = format!("blk.{il}.");
+        let (mut total, mut active) = (0u64, 0u64);
+        for n in set.tensor_names().filter(|n| n.starts_with(&prefix)) {
+            let b = bytes(n);
+            total += b;
+            active += if n.ends_with("_exps.weight") && hp.n_expert > 0 {
+                b * hp.n_expert_used as u64 / hp.n_expert as u64
+            } else {
+                b
+            };
+        }
+        total += context as u64 * 2 * cpu.kv_row_width(il) as u64 * 4;
+        cost.push((total, active));
+    }
+    if base + head + cost.iter().map(|c| c.0).sum::<u64>() <= budget {
+        return Ok(vec![true; hp.n_layer]);
+    }
+    let mut order: Vec<usize> = (0..hp.n_layer).collect();
+    // active / total, largest first (compared without division); ties by position
+    order.sort_by(|&a, &b| {
+        let (ca, cb) = (cost[a], cost[b]);
+        (u128::from(cb.1) * u128::from(ca.0))
+            .cmp(&(u128::from(ca.1) * u128::from(cb.0)))
+            .then(a.cmp(&b))
+    });
+    let mut mask = vec![false; hp.n_layer];
+    let mut used = base;
+    for il in order {
+        if used + cost[il].0 <= budget {
+            mask[il] = true;
+            used += cost[il].0;
+        }
+    }
+    if !mask.iter().any(|&m| m) {
+        return Err(HipError::Unsupported(format!(
+            "not one gemma4 layer fits the {} MiB of video memory available",
+            budget >> 20
+        )));
+    }
+    Ok(mask)
 }
 
 /// The number of leading layers whose device weights, KV cache and scratch fit `budget` bytes (the head counted when every layer fits): the
@@ -222,13 +291,35 @@ impl<'a> HipGemma4<'a> {
         context: usize,
         split: usize,
     ) -> Result<Self, HipError> {
+        let n = Gemma4::load(set).map_err(model_error)?.hp.n_layer;
+        if split == 0 || split > n {
+            return Err(HipError::Invalid(format!("split {split} outside 1..={n}")));
+        }
+        let mask: Vec<bool> = (0..n).map(|il| il < split).collect();
+        Self::load_masked(hip, set, context, &mask)
+    }
+
+    /// Loads the layers `mask` marks onto the device (see [`plan_layers`]); the CPU engine runs the others and the head. The hidden vector crosses
+    /// the bus at every change between device and host layers.
+    ///
+    /// # Errors
+    /// As [`Self::load`]; [`HipError::Invalid`] for a mask of the wrong length or with no device layer.
+    pub fn load_masked(
+        hip: Hip,
+        set: &'a GgufSet,
+        context: usize,
+        mask: &[bool],
+    ) -> Result<Self, HipError> {
         let cpu = Gemma4::load(set).map_err(model_error)?;
-        if split == 0 || split > cpu.hp.n_layer {
+        if mask.len() != cpu.hp.n_layer || !mask.iter().any(|&m| m) {
             return Err(HipError::Invalid(format!(
-                "split {split} outside 1..={}",
+                "a device layer mask of {} entries with a layer on the device is needed for {} layers",
+                mask.len(),
                 cpu.hp.n_layer
             )));
         }
+        let split = mask.iter().filter(|&&m| m).count();
+        let all = split == cpu.hp.n_layer;
         let hp = cpu.hp.clone();
         if context == 0 {
             return Err(HipError::Invalid("a zero context".into()));
@@ -257,7 +348,7 @@ impl<'a> HipGemma4<'a> {
         let inv = 1.0 / (e as f32).sqrt();
         let mut layers = Vec::with_capacity(hp.n_layer);
         let mut nkv_max = 1usize;
-        for il in 0..split {
+        for il in (0..hp.n_layer).filter(|&il| mask[il]) {
             let t = |s: &str| format!("blk.{il}.{s}");
             let swa = cpu.is_swa(il);
             let hd = if swa { hp.head_dim_swa } else { hp.head_dim };
@@ -365,7 +456,7 @@ impl<'a> HipGemma4<'a> {
                 nkv,
             });
         }
-        let head = if split == hp.n_layer {
+        let head = if all {
             let output_name = if set.tensor_info("output.weight").is_some() {
                 "output.weight"
             } else {
@@ -409,7 +500,7 @@ impl<'a> HipGemma4<'a> {
             pd: f(used * e)?,
             routed: f(e)?,
             moe2: f(e)?,
-            head: f(if split == hp.n_layer { hp.n_vocab } else { 1 })?,
+            head: f(if all { hp.n_vocab } else { 1 })?,
             q8d: hip.alloc(wide.div_ceil(32) * 2)?,
             q8s: hip.alloc(wide.div_ceil(32) * 32)?,
             q8ad: hip.alloc((used * nff).div_ceil(32).max(1) * 2)?,
@@ -426,6 +517,8 @@ impl<'a> HipGemma4<'a> {
             layers,
             head,
             state: cpu_state,
+            mask: mask.to_vec(),
+            dev_idx: (0..mask.len()).filter(|&il| mask[il]).collect(),
             work,
             ones,
             neg_sinks,
@@ -562,7 +655,7 @@ impl<'a> HipGemma4<'a> {
         hip.combine_pairs(&w.routed, &w.pd, &w.wts, used, e, 1)
     }
 
-    fn layers_step(&mut self, pos: usize) -> Result<(), HipError> {
+    fn layers_step(&mut self, pos: usize, run: std::ops::Range<usize>) -> Result<(), HipError> {
         let hp = &self.cpu.hp;
         let (e, nh, eps) = (hp.n_embd, hp.n_head, hp.eps);
         let hip = &self.hip;
@@ -572,7 +665,7 @@ impl<'a> HipGemma4<'a> {
         hip.upload_f32(&self.tab_swa, &swa_tab)?;
         hip.upload_f32(&self.tab_full, &full_tab)?;
         let w = &mut self.work;
-        for l in &self.layers {
+        for l in &self.layers[run] {
             let (hd, nkv) = (l.hd, l.nkv);
             let (n_rot, tab) = if l.swa {
                 (hp.n_rot_swa, &self.tab_swa)
@@ -644,28 +737,50 @@ impl<'a> HipGemma4<'a> {
         }
         let row = self.cpu.embed(token).map_err(model_error)?;
         self.hip.upload_f32(&self.work.x, &row)?;
-        self.layers_step(self.pos)?;
         let pos = self.pos;
+        let n_layer = self.cpu.hp.n_layer;
+        // runs of device layers and of host layers, in model order; the hidden vector crosses the bus where they change
+        let mut host_x: Vec<f32> = Vec::new();
+        let mut on_device = true;
+        let (mut il, mut j) = (0usize, 0usize);
+        while il < n_layer {
+            let dev = self.mask[il];
+            let mut run = 1;
+            while il + run < n_layer && self.mask[il + run] == dev {
+                run += 1;
+            }
+            if dev {
+                if !on_device {
+                    self.hip.upload_f32(&self.work.x, &host_x)?;
+                    on_device = true;
+                }
+                self.layers_step(pos, j..j + run)?;
+                j += run;
+            } else {
+                if on_device {
+                    host_x = self.hip.download_f32(&self.work.x, self.cpu.hp.n_embd)?;
+                    on_device = false;
+                }
+                host_x = self
+                    .cpu
+                    .forward_layers(&mut self.state, host_x, il..il + run, pos as u32)
+                    .map_err(model_error)?;
+            }
+            il += run;
+        }
         self.pos += 1;
         let hp = &self.cpu.hp;
         let w = &self.work;
         let Some((out_norm, output)) = &self.head else {
-            // split: the host layers and the head on the CPU engine
-            let x = self.hip.download_f32(&w.x, hp.n_embd)?;
-            let hidden = self
-                .cpu
-                .forward_layers(
-                    &mut self.state,
-                    x,
-                    self.layers.len()..hp.n_layer,
-                    pos as u32,
-                )
-                .map_err(model_error)?;
+            // some layers on the host: the head on the CPU engine too
             self.state.pos = self.pos as u32;
             if !want_logits {
                 return Ok(Vec::new());
             }
-            return self.cpu.head(&hidden).map_err(model_error);
+            if on_device {
+                host_x = self.hip.download_f32(&w.x, hp.n_embd)?;
+            }
+            return self.cpu.head(&host_x).map_err(model_error);
         };
         if !want_logits {
             return Ok(Vec::new());
@@ -712,7 +827,8 @@ impl<'a> HipGemma4<'a> {
     /// A device readback error.
     pub fn slot_state(&self) -> Result<SeqState, HipError> {
         let mut state = self.state.clone();
-        for (il, l) in self.layers.iter().enumerate() {
+        for (j, l) in self.layers.iter().enumerate() {
+            let il = self.dev_idx[j];
             let LayerState::Attn(c) = &mut state.layers[il] else {
                 continue;
             };
@@ -744,7 +860,8 @@ impl<'a> HipGemma4<'a> {
                 self.context,
             )));
         }
-        for (il, l) in self.layers.iter().enumerate() {
+        for (j, l) in self.layers.iter().enumerate() {
+            let il = self.dev_idx[j];
             let LayerState::Attn(c) = &state.layers[il] else {
                 return Err(HipError::Invalid(format!(
                     "layer {il} of the slot is of another kind"
@@ -764,7 +881,7 @@ impl<'a> HipGemma4<'a> {
         }
         // the device layers' caches live on the device; the host layers keep the slot's
         let fresh = self.cpu.new_state_with(KvFormat::F32);
-        for il in 0..self.layers.len() {
+        for &il in &self.dev_idx {
             state.layers[il] = fresh.layers[il].clone();
         }
         self.state = state;

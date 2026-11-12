@@ -173,3 +173,66 @@ fn a_split_model_runs_the_leading_layers_on_the_device_and_the_rest_on_the_cpu_e
         eprintln!("gemma4 plan_split with a tight budget: {one:?}");
     });
 }
+
+// covers S24-R028
+#[test]
+fn an_arbitrary_set_of_device_layers_matches_the_cpu_engine() {
+    // ADR 0038 addendum: `load_masked` runs any subset of layers on the device (the hidden vector crosses the bus where device and host runs
+    // meet): logits, a prefill and a slot round trip match the CPU engine for several masks; `plan_layers` returns the whole model when it fits and
+    // a non-empty subset under a tight budget.
+    if skip() {
+        return;
+    }
+    let bytes = common::tiny_gemma4_q8(37);
+    with_set(&bytes, |set| {
+        let toks: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
+        let cpu = Gemma4::load(set).unwrap();
+        let mut st = cpu.new_state();
+        let want: Vec<Vec<f32>> = toks
+            .iter()
+            .map(|&t| cpu.forward(&mut st, t).unwrap())
+            .collect();
+        let masks: Vec<Vec<bool>> = [
+            [false, true, false, true],
+            [true, false, true, false],
+            [false, false, false, true],
+            [true, true, false, true],
+        ]
+        .map(|m| m.to_vec())
+        .into();
+        for mask in &masks {
+            let mut dev = HipGemma4::load_masked(fast_hip(), set, 64, mask).unwrap();
+            assert_eq!(dev.device_layers(), mask.iter().filter(|&&m| m).count());
+            let mut w = 0f32;
+            for (i, &t) in toks[..30].iter().enumerate() {
+                w = w.max(worst(&dev.forward(t).unwrap(), &want[i]));
+            }
+            eprintln!("gemma4 mask {mask:?}: worst relative {w:e}");
+            assert!(w <= 5e-2, "mask {mask:?}: worst relative {w:e}");
+            let mut a = HipGemma4::load_masked(fast_hip(), set, 64, mask).unwrap();
+            a.prefill(&toks[..30]).unwrap();
+            let saved = a.slot_state().unwrap();
+            let mut b = HipGemma4::load_masked(fast_hip(), set, 64, mask).unwrap();
+            b.install_slot_state(saved).unwrap();
+            for i in 30..40 {
+                let (ga, gb) = (a.forward(toks[i]).unwrap(), b.forward(toks[i]).unwrap());
+                assert!(
+                    worst(&gb, &ga) <= 1e-5,
+                    "mask {mask:?}: restored differs at {i}"
+                );
+                assert!(
+                    worst(&ga, &want[i]) <= 5e-2,
+                    "mask {mask:?}: prefilled differs at {i}"
+                );
+            }
+        }
+        let n = cpu.hp.n_layer;
+        assert_eq!(
+            strata_hip::gemma4::plan_layers(set, 64, 1 << 30).unwrap(),
+            vec![true; n]
+        );
+        let tight = strata_hip::gemma4::plan_layers(set, 64, (128 << 20) + 400_000);
+        eprintln!("gemma4 plan_layers with a tight budget: {tight:?}");
+        assert!(strata_hip::gemma4::plan_layers(set, 64, 1 << 20).is_err());
+    });
+}

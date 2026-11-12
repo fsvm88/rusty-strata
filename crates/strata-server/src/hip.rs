@@ -734,15 +734,15 @@ impl Loaded {
                 HipDeepseek4x::load(hip, static_set, context, budget).map_err(map)?,
             ),
             Arch::Gemma4 => {
-                let split = strata_hip::gemma4::plan_split(&set, context, budget).map_err(map)?;
+                let mask = strata_hip::gemma4::plan_layers(&set, context, budget).map_err(map)?;
                 LoadedModel::Gemma4(
-                    HipGemma4::load_split(hip, static_set, context, split).map_err(map)?,
+                    HipGemma4::load_masked(hip, static_set, context, &mask).map_err(map)?,
                 )
             }
             Arch::NemotronHMoe => {
-                let split = strata_hip::nemotron::plan_split(&set, context, budget).map_err(map)?;
+                let mask = strata_hip::nemotron::plan_layers(&set, context, budget).map_err(map)?;
                 LoadedModel::Nemotron(
-                    HipNemotron::load_split(hip, static_set, context, split).map_err(map)?,
+                    HipNemotron::load_masked(hip, static_set, context, &mask).map_err(map)?,
                 )
             }
             Arch::Bailingmoe3 => {
