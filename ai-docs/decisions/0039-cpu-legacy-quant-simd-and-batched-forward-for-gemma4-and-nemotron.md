@@ -41,5 +41,11 @@ the one-token path on 150-token prompts (`granitehybrid_and_lfm2moe_chunked_batc
 128-token prompt:** LFM2.5-8B-A1B Q4_K_M prefill 23.4 to 44.7 tok/s (decode 26.1 unchanged), Granite-4.0-H-Tiny Q4_K_M prefill 24.4 to 29.3 (decode 26.9): Granite's
 experts are small and its Mamba layers dominate, so the batching saves less there.
 
+## Addendum: nested row parallelism in the per-expert tasks (same day)
+`perf stat` showed the CPU decode of Nemotron using about 6 cores of 32: each selected expert was one single-threaded task (`matvec_seq` inside a `par_iter` over
+6 to 8 experts). Using the row-parallel `matvec` inside those tasks (rayon nests them; same values bit for bit) gave **LFM2.5-8B CPU decode 26.1 to 36.3 tok/s
+(prefill 44.7 to about 55)** and Nemotron-3 13.6 (from 12.9, text identical). No change on Gemma 4 (10.9 either way: memory-bound), Granite (26.5) or the qwen3moe path in
+`moe.rs`, which already switches between task and row parallelism by expert size (`EXPERT_TASK_MAX_BYTES`), so those were left as they were.
+
 ## Not done
 NEON kernels.

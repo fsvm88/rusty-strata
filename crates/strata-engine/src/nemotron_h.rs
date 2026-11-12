@@ -484,10 +484,10 @@ impl<'a> NemotronH<'a> {
             .map(|&ex| {
                 let (up, down) = (m.up.get(ex), m.down.get(ex));
                 let mut h = vec![0f32; up.rows];
-                up.matvec_seq(&lat, &mut h);
+                up.matvec(&lat, &mut h);
                 relu_sq(&mut h);
                 let mut o = vec![0f32; down.rows];
-                down.matvec_seq(&h, &mut o);
+                down.matvec(&h, &mut o);
                 o
             })
             .collect();

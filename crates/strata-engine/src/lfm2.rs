@@ -129,11 +129,11 @@ fn swiglu(f: &DenseFfn<'_>, x: &[f32]) -> Vec<f32> {
 fn swiglu_seq(gate: &Matrix<'_>, up: &Matrix<'_>, down: &Matrix<'_>, x: &[f32]) -> Vec<f32> {
     let mut g = vec![0f32; gate.rows];
     let mut u = vec![0f32; up.rows];
-    gate.matvec_seq(x, &mut g);
-    up.matvec_seq(x, &mut u);
+    gate.matvec(x, &mut g);
+    up.matvec(x, &mut u);
     silu_mul(&mut g, &u);
     let mut out = vec![0f32; down.rows];
-    down.matvec_seq(&g, &mut out);
+    down.matvec(&g, &mut out);
     out
 }
 
