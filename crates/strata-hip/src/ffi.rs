@@ -864,6 +864,39 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_grouped_supported(ty: c_int) -> c_int;
+    pub(crate) fn strata_hip_group_max_tiles(n_pairs: c_int, experts: c_int) -> c_int;
+    pub(crate) fn strata_hip_group_build(
+        ids: *const i32,
+        n_pairs: c_int,
+        experts: c_int,
+        perm: *mut i32,
+        tiles: *mut c_void,
+        n_tiles: *mut i32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_quantize_q8_1(
+        x: *const f32,
+        scratch: *mut c_void,
+        n_in: c_int,
+        ncols: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_mmvq_grouped(
+        ty: c_int,
+        w: *const c_void,
+        per_expert: usize,
+        x_q8_1: *const c_void,
+        x_div: c_int,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        perm: *const i32,
+        tiles: *const c_void,
+        n_tiles: *const i32,
+        max_tiles: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_axpy_weight(
         out: *mut f32,
         tmp: *const f32,

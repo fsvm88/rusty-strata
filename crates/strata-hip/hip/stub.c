@@ -57,6 +57,11 @@ int strata_hip_silu_mul(float* gate, const float* up, int n, void* stream) { (vo
 int strata_hip_fill_zero(float* a, int n, void* stream) { (void)a; (void)n; (void)stream; return STUB; }
 int strata_hip_moe_combine(const float* dn, const float* bias, const int* ids, const float* wts, const float* mixed, float* out, int used, int e, void* stream) { (void)dn; (void)bias; (void)ids; (void)wts; (void)mixed; (void)out; (void)used; (void)e; (void)stream; return STUB; }
 int strata_hip_swiglu_oai_ids(const float* gu, const float* gate_b, const float* up_b, const int* ids, int used, int nff, float* act, void* stream) { (void)gu; (void)gate_b; (void)up_b; (void)ids; (void)used; (void)nff; (void)act; (void)stream; return STUB; }
+int strata_hip_grouped_supported(int ty) { (void)ty; return 0; }
+int strata_hip_group_max_tiles(int n_pairs, int experts) { (void)n_pairs; (void)experts; return 0; }
+int strata_hip_group_build(const int* ids, int n_pairs, int experts, int* perm, void* tiles, int* n_tiles, void* stream) { (void)ids; (void)n_pairs; (void)experts; (void)perm; (void)tiles; (void)n_tiles; (void)stream; return STUB; }
+int strata_hip_quantize_q8_1(const float* x, void* scratch, int n_in, int ncols, void* stream) { (void)x; (void)scratch; (void)n_in; (void)ncols; (void)stream; return STUB; }
+int strata_hip_mmvq_grouped(int ty, const void* w, size_t per_expert, const void* x_q8_1, int x_div, float* y, int n_in, int n_out, const int* perm, const void* tiles, const int* n_tiles, int max_tiles, void* stream) { (void)ty; (void)w; (void)per_expert; (void)x_q8_1; (void)x_div; (void)y; (void)n_in; (void)n_out; (void)perm; (void)tiles; (void)n_tiles; (void)max_tiles; (void)stream; return STUB; }
 struct RopeCfg;
 int strata_hip_mla_q(const float* q, float* qn, float* qpe, int n_head, int nope, int rp, const struct RopeCfg* rc, void* stream) { (void)q; (void)qn; (void)qpe; (void)n_head; (void)nope; (void)rp; (void)rc; (void)stream; return STUB; }
 int strata_hip_mla_attention(const float* qa, const float* qpe, const float* kc, int n_pos0, int n_head, int kl, int rp, float* scores, int score_stride, float* lat, float scale, int rows, void* stream) { (void)qa; (void)qpe; (void)kc; (void)n_pos0; (void)n_head; (void)kl; (void)rp; (void)scores; (void)score_stride; (void)lat; (void)scale; (void)rows; (void)stream; return STUB; }

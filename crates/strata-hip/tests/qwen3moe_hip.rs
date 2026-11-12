@@ -428,6 +428,64 @@ fn the_fast_mode_runs_routed_experts_through_the_expert_indexed_launch() {
     }
 }
 
+// covers S11-R017
+#[test]
+fn a_fast_mode_prompt_chunk_runs_the_grouped_experts_within_tolerance_of_the_cpu_engine() {
+    // ADR 0034: in fast mode a MoE model whose matrices all have fast kernels takes prompt chunks of up to 256 rows through the grouped
+    // expert launch; a 37-token prompt (one chunk above the 16-row limit) and the tokens after it stay within tolerance of the CPU engine.
+    if hip_or_skip_device_named(
+        "a_fast_mode_prompt_chunk_runs_the_grouped_experts_within_tolerance_of_the_cpu_engine",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let toks: Vec<u32> = (0..42).map(|i| (i * 7 + 3) % 90).collect();
+    // Q8_0 is left out: the fixture's Q8_0 quants are all non-negative, so the attention scores are in the tens of thousands, the softmax
+    // is one-hot and any fp16 perturbation of the GEMM flips the winning key (the fp16 GEMM itself is checked on Q8_0 shapes of this
+    // fixture above, and the grouped kernel on Q8_0 in the kernel-level test)
+    for (weight, seed) in [
+        (GgmlType::Q4K, 71u64),
+        (GgmlType::Q5K, 72),
+        (GgmlType::Q6K, 73),
+    ] {
+        let hip = Hip::open().expect("device");
+        hip.set_fast_matvec(true);
+        let cfg = Cfg {
+            weight,
+            ..Cfg::base(Family::Qwen3Moe, seed)
+        };
+        let path = model_file(&cfg);
+        let set = GgufSet::open(&path).expect("open fixture");
+        let cpu = Qwen3Moe::load(&set).expect("cpu model");
+        let mut st = cpu.new_state();
+        let want: Vec<Vec<f32>> = toks
+            .iter()
+            .map(|&t| cpu.forward(&mut st, t).expect("cpu forward"))
+            .collect();
+        let mut model = HipMoe::load(hip, &set, 64, MoeFamily::Qwen3).expect("hip model");
+        assert!(
+            model.chunk_capacity() > 16,
+            "{weight:?}: the grouped path is not on"
+        );
+        model.prefill(&toks[..37]).expect("prefill");
+        let mut worst = 0f32;
+        for i in 37..42 {
+            let got = model.forward(toks[i]).expect("hip forward");
+            let scale = want[i].iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+            for (&g, &w) in got.iter().zip(&want[i]) {
+                worst = worst.max((g - w).abs() / scale);
+            }
+        }
+        eprintln!("grouped chunk {weight:?}: worst relative {worst:e}");
+        // random Q6_K blocks cost the Q8_1 activation rounding more than real weights (the plain native launch shows it too)
+        let bound = if weight == GgmlType::Q6K { 1e-1 } else { 5e-2 };
+        assert!(worst <= bound, "{weight:?}: worst relative {worst:e}");
+        drop(set);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 // covers S11-R013
 #[test]
 fn the_expert_indexed_launch_equals_the_per_expert_native_launch() {
@@ -502,6 +560,111 @@ fn the_expert_indexed_launch_equals_the_per_expert_native_launch() {
                 assert!(
                     worst <= 1e-5,
                     "{} broadcast {broadcast} row {t}: worst relative {worst:e}",
+                    kind.name()
+                );
+            }
+        }
+    }
+}
+
+// covers S11-R017
+#[test]
+fn the_grouped_expert_launch_equals_the_per_pair_native_launch() {
+    // ADR 0034: pairs sorted by expert and cut into tiles, each weight part decoded once per tile; every pair's row must equal the
+    // single-pair native launch on the same expert bytes (float-order noise only), with token rows (x_div = used) and pair rows.
+    use common::{Rng, kquant_rows};
+    use strata_hip::{f32_buffer, f32_buffer_of};
+    let Some(hip) =
+        hip_or_skip_device_named("the_grouped_expert_launch_equals_the_per_pair_native_launch")
+    else {
+        return;
+    };
+    let (cols, rows, ne, tokens, used) = (512usize, 96usize, 12usize, 37usize, 4usize);
+    let n_pairs = tokens * used;
+    let mut rng = Rng::new(0x6772_6f75);
+    // a skewed routing: some experts get many pairs (several tiles), some none
+    let ids_host: Vec<i32> = (0..n_pairs)
+        .map(|p| {
+            let r = rng.below(10) as usize;
+            (if r < 5 { p % 3 } else { 3 + (p * 7 + r) % 6 }) as i32
+        })
+        .collect();
+    let ids = hip
+        .buffer(
+            &ids_host
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+    let max_tiles = Hip::group_max_tiles(n_pairs, ne);
+    let perm = hip.alloc(n_pairs * 4).unwrap();
+    let tiles = hip.alloc(Hip::group_tile_bytes(max_tiles)).unwrap();
+    let n_tiles = hip.alloc(4).unwrap();
+    hip.group_build(&ids, n_pairs, ne, &perm, &tiles, &n_tiles)
+        .unwrap();
+    let count = i32::from_le_bytes(hip.download(&n_tiles, 4).unwrap().try_into().unwrap());
+    assert!(
+        count as usize <= max_tiles && count > 0,
+        "{count} tiles of at most {max_tiles}"
+    );
+    for kind in [
+        GgmlType::Iq2Xxs,
+        GgmlType::Iq2Xs,
+        GgmlType::Iq2S,
+        GgmlType::Iq3Xxs,
+        GgmlType::Iq3S,
+        GgmlType::Iq1M,
+        GgmlType::Iq4Nl,
+        GgmlType::Iq4Xs,
+        GgmlType::Q2_0,
+        GgmlType::Q2K,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+        GgmlType::Mxfp4,
+        GgmlType::Q8_0,
+    ] {
+        assert!(Hip::grouped_supported(kind), "{}", kind.name());
+        let data = kquant_rows(&mut rng, kind, rows * ne, cols, 0.05);
+        let per = data.len() / ne;
+        let w_all = hip.buffer(&data).unwrap();
+        for x_div in [used, 1] {
+            let n_rows = n_pairs.div_ceil(x_div);
+            let x: Vec<f32> = (0..n_rows * cols).map(|_| rng.unit() * 2.0).collect();
+            let xb = f32_buffer_of(&hip, &x).unwrap();
+            let xq = hip.alloc(Hip::q8_1_rows_bytes(cols, n_rows)).unwrap();
+            hip.quantize_q8_1(&xb, &xq, cols, n_rows).unwrap();
+            let y = f32_buffer(&hip, n_pairs * rows).unwrap();
+            hip.mmvq_grouped(
+                kind,
+                &w_all,
+                per,
+                &xq,
+                x_div,
+                &y,
+                (cols, rows),
+                (&perm, &tiles, &n_tiles),
+                max_tiles,
+            )
+            .unwrap();
+            let got = hip.download_f32(&y, n_pairs * rows).unwrap();
+            for p in 0..n_pairs {
+                let e = ids_host[p] as usize;
+                let wb = hip.buffer(&data[e * per..(e + 1) * per]).unwrap();
+                let xr = f32_buffer_of(&hip, &x[(p / x_div) * cols..][..cols]).unwrap();
+                let yr = f32_buffer(&hip, rows).unwrap();
+                let sc = hip.alloc(Hip::q8_1_bytes(cols, 1)).unwrap();
+                hip.mmvq_f32(kind, &wb, &xr, &sc, &yr, cols, rows, 1)
+                    .unwrap();
+                let want = hip.download_f32(&yr, rows).unwrap();
+                let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+                let worst = (0..rows)
+                    .map(|r| (got[p * rows + r] - want[r]).abs() / scale)
+                    .fold(0f32, f32::max);
+                assert!(
+                    worst <= 1e-4,
+                    "{} x_div {x_div} pair {p}: worst relative {worst:e}",
                     kind.name()
                 );
             }
@@ -593,9 +756,18 @@ fn the_fp16_gemm_matches_the_dequantised_dot() {
         eprintln!("SKIP: rocBLAS did not open");
         return;
     }
-    let (cols, rows, ntok) = (768usize, 80usize, 70usize);
     let mut rng = Rng::new(0x6e11_0001);
-    for kind in [GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
+    // the second and third shapes are the synthetic MoE fixture's attention matrices
+    for (kind, (cols, rows, ntok)) in [GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K]
+        .into_iter()
+        .flat_map(|k| {
+            [
+                (k, (768usize, 80usize, 70usize)),
+                (k, (256, 256, 37)),
+                (k, (256, 128, 37)),
+            ]
+        })
+    {
         assert!(Hip::gemm_kind_supported(kind));
         let data = kquant_rows(&mut rng, kind, rows, cols, 0.05);
         let w = hip.buffer(&data).unwrap();

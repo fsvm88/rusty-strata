@@ -816,6 +816,47 @@ impl Mat {
         )
     }
 
+    /// Whether the grouped expert launch ([`Self::matvec_grouped`]) can run this routed matrix: resident without a pointer table, in fast
+    /// mode, of a kind with a grouped kernel and whole 32-blocks per row.
+    pub(crate) fn grouped_ok(&self) -> bool {
+        self.table.is_none()
+            && self.fast.as_ref().is_some_and(|f| f.ids.is_some())
+            && Hip::grouped_supported(self.kind)
+            && self.cols.is_multiple_of(32)
+    }
+
+    /// Whether a token-batched call of up to the chunk rows runs through a fast kernel (no exact scratch of 16 rows): a native plain
+    /// matrix or the fast F32 matvec.
+    pub(crate) fn fast_rows_ok(&self) -> bool {
+        self.fast
+            .as_ref()
+            .is_some_and(|f| f.plain.is_some() || f.f32)
+    }
+
+    /// The grouped expert matvec of a prompt chunk: each tile of the pair table multiplies its expert by the Q8_1 rows of its pairs
+    /// (pair `p` reads row `p / x_div` of `x_q81`), `y[p * rows + r]`.
+    pub(crate) fn matvec_grouped(
+        &self,
+        hip: &Hip,
+        x_q81: &Buffer,
+        x_div: usize,
+        y: &Buffer,
+        tiles: (&Buffer, &Buffer, &Buffer),
+        max_tiles: usize,
+    ) -> Result<(), HipError> {
+        hip.mmvq_grouped(
+            self.kind,
+            &self.buf,
+            self.per_expert,
+            x_q81,
+            x_div,
+            y,
+            (self.cols, self.rows),
+            tiles,
+            max_tiles,
+        )
+    }
+
     /// [`Self::wants_q8_0`] for a call of [`Self::matvec`] on one token: false when the fast native kernel (its own Q8_1
     /// activation) takes the call.
     pub(crate) fn wants_q8_0_matvec(&self) -> bool {
@@ -1226,6 +1267,13 @@ pub(crate) struct ChunkWork {
     pub(crate) pgate: Buffer,
     pub(crate) pup: Buffer,
     pub(crate) pout: Buffer,
+    /// The grouped expert launch (ADR 0034): the pairs sorted by expert, the tile table and its count, and the Q8_1 rows of the token
+    /// activations (`e` wide, `cap` rows) and of the pair activations (`ff` wide, one row per pair).
+    pub(crate) perm: Buffer,
+    pub(crate) gtiles: Buffer,
+    pub(crate) n_gtiles: Buffer,
+    pub(crate) q81x: Buffer,
+    pub(crate) q81a: Buffer,
 }
 
 /// The widths a [`ChunkWork`] is sized for.
@@ -1285,6 +1333,17 @@ impl ChunkWork {
             pgate: f32_buffer(hip, w.ff * pairs)?,
             pup: f32_buffer(hip, w.ff * pairs)?,
             pout: f32_buffer(hip, w.e * pairs)?,
+            perm: hip.alloc(pairs.max(1) * 4)?,
+            gtiles: hip.alloc(Hip::group_tile_bytes(Hip::group_max_tiles(
+                pairs.max(1),
+                w.experts.max(1),
+            )))?,
+            n_gtiles: hip.alloc(4)?,
+            q81x: hip.alloc(Hip::q8_1_rows_bytes(w.e.next_multiple_of(32), cap))?,
+            q81a: hip.alloc(Hip::q8_1_rows_bytes(
+                w.ff.next_multiple_of(32),
+                pairs.max(1),
+            ))?,
         })
     }
 }

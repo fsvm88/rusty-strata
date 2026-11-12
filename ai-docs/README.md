@@ -97,6 +97,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S22) w
 - [0031](decisions/0031-gptoss-device-routing-fast-mode.md) gpt-oss router and `swiglu_oai` on the device in fast mode (accepted; S24-R012; the device attention is not built).
 - [0032](decisions/0032-gptoss-device-attention-fast-mode.md) gpt-oss attention, sinks, window and KV cache on the device in fast mode (accepted; S24-R013; decode 44 to 119 tok/s at 544 context).
 - [0033](decisions/0033-deepseek2-device-moe-and-mla-fast-mode.md) deepseek2 routing, experts and MLA attention on the device in fast mode (accepted; S24-R014; GLM-4.7-Flash decode 15 to 62 tok/s).
+- [0034](decisions/0034-grouped-expert-prompt-chunks.md) grouped expert launches for MoE prompt chunks in fast mode (accepted; S11-R017; Coder-30B IQ2 prefill 288 to ~1000 tok/s).
 
 ## Research (`research/`)
 

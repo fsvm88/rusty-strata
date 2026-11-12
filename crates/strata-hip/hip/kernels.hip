@@ -19,6 +19,7 @@
 #include <cstdint>
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 
 #define GGML_COMMON_IMPL_CUDA
 #include "ggml-common.h"
@@ -1793,16 +1794,25 @@ __global__ void k_attention_sink(const float* q_all, const float* kc, const floa
     float* sc = scores + (size_t(row) * n_head + h) * size_t(score_stride);
     float* out = out_all + (size_t(row) * n_head + h) * size_t(hd);
     __shared__ float red[256];
-    __shared__ float pv[256];
+    __shared__ float4 pv[256];
+    __shared__ float4 qs[64];  // the query row (hd <= 256)
     const float scale = 1.0f / sqrtf(float(hd));
     const size_t cell_w = size_t(nkv) * size_t(hd);
+    const int lanes = hd / 4;
+    for (int i = t; i < lanes; i += nt) {
+        qs[i] = reinterpret_cast<const float4*>(q)[i];
+    }
+    __syncthreads();
     for (int p = t; p < n; p += nt) {
-        const float* krow = kc + (size_t(lo + p) * nkv + kvh) * size_t(hd);
-        float s = 0.0f;
-        for (int i = 0; i < hd; ++i) {
-            s += q[i] * krow[i];
+        const float4* krow = reinterpret_cast<const float4*>(kc + (size_t(lo + p) * nkv + kvh) * size_t(hd));
+        float s0 = 0.0f, s1 = 0.0f;
+        for (int i = 0; i < lanes; ++i) {
+            const float4 k4 = krow[i];
+            const float4 q4 = qs[i];
+            s0 += q4.x * k4.x + q4.y * k4.y;
+            s1 += q4.z * k4.z + q4.w * k4.w;
         }
-        sc[p] = s * scale;
+        sc[p] = (s0 + s1) * scale;
     }
     __syncthreads();
     const float sink = sinks[h];
@@ -1835,22 +1845,46 @@ __global__ void k_attention_sink(const float* q_all, const float* kc, const floa
         __syncthreads();
     }
     const float inv = 1.0f / (red[0] + expf(sink - mx));
-    // V: `parts` thread groups each sum a strided share of the cells for the same output dimension
-    const int parts = nt / hd;
-    const int d = t % hd;
-    const int part = t / hd;
-    float acc = 0.0f;
-    for (int p = part; p < n; p += parts) {
-        acc += sc[p] * vc[size_t(lo + p) * cell_w + size_t(kvh) * hd + d];
+    // V: `lanes` float4 lanes per cell, `groups` thread groups each summing a strided share of the cells
+    const int groups = nt / lanes;
+    const int l = t % lanes;
+    const int g = t / lanes;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (g < groups) {
+        const float* vbase = vc + size_t(kvh) * hd + 4 * l;
+        int p = g;
+        for (; p + 3 * groups < n; p += 4 * groups) {
+            const float4 v0 = *reinterpret_cast<const float4*>(vbase + size_t(lo + p) * cell_w);
+            const float4 v1 = *reinterpret_cast<const float4*>(vbase + size_t(lo + p + groups) * cell_w);
+            const float4 v2 = *reinterpret_cast<const float4*>(vbase + size_t(lo + p + 2 * groups) * cell_w);
+            const float4 v3 = *reinterpret_cast<const float4*>(vbase + size_t(lo + p + 3 * groups) * cell_w);
+            const float w0 = sc[p], w1 = sc[p + groups], w2 = sc[p + 2 * groups], w3 = sc[p + 3 * groups];
+            acc.x += w0 * v0.x + w1 * v1.x + w2 * v2.x + w3 * v3.x;
+            acc.y += w0 * v0.y + w1 * v1.y + w2 * v2.y + w3 * v3.y;
+            acc.z += w0 * v0.z + w1 * v1.z + w2 * v2.z + w3 * v3.z;
+            acc.w += w0 * v0.w + w1 * v1.w + w2 * v2.w + w3 * v3.w;
+        }
+        for (; p < n; p += groups) {
+            const float4 v0 = *reinterpret_cast<const float4*>(vbase + size_t(lo + p) * cell_w);
+            const float w0 = sc[p];
+            acc.x += w0 * v0.x;
+            acc.y += w0 * v0.y;
+            acc.z += w0 * v0.z;
+            acc.w += w0 * v0.w;
+        }
     }
     pv[t] = acc;
     __syncthreads();
-    if (part == 0) {
-        float tot = 0.0f;
-        for (int j = 0; j < parts; ++j) {
-            tot += pv[j * hd + d];
+    if (g == 0) {
+        float4 tot = pv[l];
+        for (int j = 1; j < groups; ++j) {
+            const float4 a = pv[j * lanes + l];
+            tot.x += a.x;
+            tot.y += a.y;
+            tot.z += a.z;
+            tot.w += a.w;
         }
-        out[d] = tot * inv;
+        reinterpret_cast<float4*>(out)[l] = make_float4(tot.x * inv, tot.y * inv, tot.z * inv, tot.w * inv);
     }
 }
 
@@ -3519,6 +3553,39 @@ int strata_hip_mmvq_ids_f32(int ty, const void* weights, const float* x, int bro
     return int(hipGetLastError());
 }
 
+// Grouped experts for prompt chunks (ADR 0034, `iq_kernels.cu`).
+int strata_hip_grouped_supported(int ty) { return strata::kernels::iq_grouped_supported(ty) ? 1 : 0; }
+
+int strata_hip_group_max_tiles(int n_pairs, int experts) { return strata::kernels::iq_group_max_tiles(n_pairs, experts); }
+
+int strata_hip_group_build(const int32_t* ids, int n_pairs, int experts, int32_t* perm, void* tiles, int32_t* n_tiles, void* stream) {
+    if (experts < 1 || experts > 512 || n_pairs < 1) {
+        return int(hipErrorInvalidValue);
+    }
+    strata::kernels::iq_group_build(ids, n_pairs, experts, perm, tiles, n_tiles, stream);
+    return int(hipGetLastError());
+}
+
+// `x` holds f32 rows; they are quantised to Q8_1 into `scratch` first (`ncols` rows of `n_in`), then the grouped launch reads them.
+int strata_hip_quantize_q8_1(const float* x, void* scratch, int n_in, int ncols, void* stream) {
+    try {
+        // rows of a multiple of 32 values are contiguous blocks: any number of rows quantise as one long vector
+        strata::kernels::native_quantize_q8_1(x, scratch, n_in * ncols, 1, stream);
+    } catch (...) {
+        return int(hipErrorInvalidValue);
+    }
+    return int(hipGetLastError());
+}
+
+int strata_hip_mmvq_grouped(int ty, const void* w, size_t per_expert, const void* x_q8_1, int x_div, float* y, int n_in, int n_out,
+                            const int32_t* perm, const void* tiles, const int32_t* n_tiles, int max_tiles, void* stream) {
+    if (!strata::kernels::iq_grouped_supported(ty) || max_tiles < 1 || x_div < 1) {
+        return int(hipErrorInvalidValue);
+    }
+    strata::kernels::iq_mmvq_grouped(ty, w, per_expert, x_q8_1, x_div, y, n_in, n_out, perm, tiles, n_tiles, max_tiles, stream);
+    return int(hipGetLastError());
+}
+
 int strata_hip_embed(int kind, const void* table, int e, const int32_t* tokens, int n, float* out, void* stream) {
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const dim3 grid(n);
@@ -3794,14 +3861,26 @@ int strata_hip_matvec_f32_fast_rows(const float* w, const float* x, float* y, in
     return int(hipGetLastError());
 }
 
-int strata_hip_dequant_supported(int kind) { return kind == 8 || kind == 12 || kind == 13 || kind == 14; }
+// Q8_0, Q4_K, Q5_K, Q6_K through `k_dequant_f16`; the i-quants, Q3_K, Q2_0, IQ4_NL/XS and the legacy 32-blocks through `iq_dequant_f16`
+// (ADR 0034; it needs a whole number of 256 values).
+int strata_hip_dequant_supported(int kind) {
+    return kind == 8 || kind == 12 || kind == 13 || kind == 14 ||
+           (strata::kernels::iq_supported(kind) && kind != 30) ? 1 : 0;
+}
 
 int strata_hip_dequant_f16(int kind, const void* w, void* out, size_t total, void* stream) {
     if (!strata_hip_dequant_supported(kind)) {
         return -1;
     }
-    k_dequant_f16<<<unsigned((total / 8 + 255) / 256), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
-        kind, static_cast<const uint8_t*>(w), static_cast<uint16_t*>(out), total);
+    if (kind == 8 || kind == 12 || kind == 13 || kind == 14) {
+        k_dequant_f16<<<unsigned((total / 8 + 255) / 256), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+            kind, static_cast<const uint8_t*>(w), static_cast<uint16_t*>(out), total);
+        return int(hipGetLastError());
+    }
+    if (total % 256 != 0) {
+        return -1;
+    }
+    strata::kernels::iq_dequant_f16(kind, w, int64_t(total), static_cast<uint16_t*>(out), stream);
     return int(hipGetLastError());
 }
 
@@ -3895,10 +3974,10 @@ int strata_hip_mla_attention(const float* qa, const float* qpe, const float* kc,
     return int(hipGetLastError());
 }
 
-// `hd` must divide 256 (one thread group per output dimension); the caller checks.
+// `hd` must be a multiple of 4 and at most 256 (float4 lanes); the caller checks.
 int strata_hip_attention_sink(const float* q, const float* kc, const float* vc, const float* sinks, int n_pos0, int n_head, int nkv,
                               int hd, float* scores, int score_stride, float* out, int rows, int n_swa, void* stream) {
-    if (rows < 1 || hd < 1 || 256 % hd != 0 || score_stride < n_pos0 + rows - 1) {
+    if (rows < 1 || hd < 4 || hd % 4 != 0 || hd > 256 || score_stride < n_pos0 + rows - 1) {
         return int(hipErrorInvalidValue);
     }
     k_attention_sink<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(

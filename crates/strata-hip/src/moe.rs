@@ -440,6 +440,9 @@ pub struct HipMoe<'a> {
     placed: Option<expert_place::Account>,
     /// Buffers of the token-batched path; `None` when some matrix has no exact kernel (the one-token path runs).
     chunk: Option<ChunkWork>,
+    /// `-inf` sink logits for the fast sink-softmax attention of prompt chunks (a plain causal softmax; ADR 0034): fast mode, an f32
+    /// unwindowed cache and a head size dividing 256.
+    neg_sinks: Option<Buffer>,
     shape: Shape,
     hp: MoeHp,
     pos: usize,
@@ -681,6 +684,22 @@ impl<'a> HipMoe<'a> {
                             .all(|m| m.exact())
                     })
             });
+        // ADR 0034: big prompt chunks of a MoE model run the routed experts as grouped tiles; every device layer must qualify
+        let grouped = !hp.dense
+            && exact
+            && hip.chunk_rows() > CHUNK_ROWS
+            && hip.kv_window().is_none()
+            && layers.iter().all(|l| {
+                [&l.gate, &l.up, &l.down].iter().all(|m| m.grouped_ok())
+                    && [&l.q, &l.k, &l.v, &l.o, &l.router]
+                        .iter()
+                        .all(|m| m.fast_rows_ok())
+                    && l.shared.as_ref().is_none_or(|sh| {
+                        [&sh.gate, &sh.up, &sh.down, &sh.gate_inp]
+                            .iter()
+                            .all(|m| m.fast_rows_ok())
+                    })
+            });
         let offloaded = hip.offloaded_expert_bytes();
         // the placement of every device layer's routed experts (S23-R018): fixed at load. A per-expert placement counts
         // its uses on the device instead (ADR 0021 D9), so the per-tensor count stays off for it.
@@ -706,8 +725,9 @@ impl<'a> HipMoe<'a> {
                     n_head: shape.n_head,
                     context: shape.context,
                     q8_n: shape.q8_n,
-                    // a dense model batches big prompt chunks through the fp16 GEMM (ADR 0030); the routed paths stay at 16
-                    rows: if hp.dense {
+                    // a dense model batches big prompt chunks through the fp16 GEMM (ADR 0030), and a MoE model whose every matrix
+                    // has a fast kernel through the grouped expert launch (ADR 0034); otherwise the routed paths stay at 16
+                    rows: if hp.dense || grouped {
                         hip.chunk_rows()
                     } else {
                         CHUNK_ROWS
@@ -733,6 +753,17 @@ impl<'a> HipMoe<'a> {
                 hip.upload_f32(&c.wts, &ones(&c.wts))?;
             }
         }
+        let neg_sinks = if hip.fast_matvec()
+            && hip.kv_window().is_none()
+            && hip.kv_format_codes() == (0, 0)
+            && shape.hd.is_multiple_of(4)
+            && shape.hd <= 256
+            && chunk.is_some()
+        {
+            Some(f32_buffer_of(&hip, &vec![f32::NEG_INFINITY; shape.n_head])?)
+        } else {
+            None
+        };
         let cpu_state = cpu.new_state_with(hip.kv_format());
         Ok(Self {
             cpu,
@@ -755,6 +786,7 @@ impl<'a> HipMoe<'a> {
             kv,
             work,
             chunk,
+            neg_sinks,
             shape,
             hp,
             pos: 0,
@@ -778,6 +810,13 @@ impl<'a> HipMoe<'a> {
     #[must_use]
     pub fn token_batched(&self) -> bool {
         self.chunk.is_some()
+    }
+
+    /// The token rows one batched chunk carries (1 without the token-batched path; above 16 only when the grouped expert launch
+    /// serves prompt chunks, ADR 0034).
+    #[must_use]
+    pub fn chunk_capacity(&self) -> usize {
+        self.chunk.as_ref().map_or(1, |c| c.cap)
     }
 
     /// Native (fast mode) matvec launches made on the device so far.
@@ -1386,19 +1425,37 @@ impl HipMoe<'_> {
                 )?;
             } else {
                 hip.kv_append_rows(&c.k, &c.vraw, &kv.k, &kv.v, s.nkv, s.hd, pos0, n)?;
-                hip.attention_rows(
-                    &c.q,
-                    &kv.k,
-                    &kv.v,
-                    pos0 + 1,
-                    s.n_head,
-                    s.nkv,
-                    s.hd,
-                    &c.scores,
-                    stride,
-                    &c.att,
-                    n,
-                )?;
+                match &self.neg_sinks {
+                    // a prompt chunk in fast mode: the parallel sink-softmax kernel with -inf sinks is the plain causal softmax
+                    Some(ns) if n >= 2 => hip.attention_sink(
+                        &c.q,
+                        &kv.k,
+                        &kv.v,
+                        ns,
+                        pos0 + 1,
+                        s.n_head,
+                        s.nkv,
+                        s.hd,
+                        &c.scores,
+                        stride,
+                        &c.att,
+                        n,
+                        0,
+                    )?,
+                    _ => hip.attention_rows(
+                        &c.q,
+                        &kv.k,
+                        &kv.v,
+                        pos0 + 1,
+                        s.n_head,
+                        s.nkv,
+                        s.hd,
+                        &c.scores,
+                        stride,
+                        &c.att,
+                        n,
+                    )?,
+                }
             }
             if layer.o.wants_q8_0() {
                 hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * s.qdim)?;
@@ -1447,7 +1504,26 @@ impl HipMoe<'_> {
             if let Some(r) = &self.routes {
                 r.note(hip, il, &c.ids, n, s.used)?;
             }
-            if bucketed {
+            if !hp.dense && n > CHUNK_ROWS {
+                // a big prompt chunk (ADR 0034): the pairs sorted by expert and cut into tiles; each weight part is decoded once per tile
+                // of up to 8 pairs. The activations are Q8_1 (the native kernels' own), gate and up read the token rows, down the pair rows.
+                let mt = Hip::group_max_tiles(np, s.experts);
+                let tl = (&c.perm, &c.gtiles, &c.n_gtiles);
+                hip.group_build(&c.ids, np, s.experts, &c.perm, &c.gtiles, &c.n_gtiles)?;
+                hip.quantize_q8_1(&c.cur, &c.q81x, s.e, n)?;
+                layer
+                    .gate
+                    .matvec_grouped(hip, &c.q81x, s.used, &c.pgate, tl, mt)?;
+                layer
+                    .up
+                    .matvec_grouped(hip, &c.q81x, s.used, &c.pup, tl, mt)?;
+                silu_mul_rows(hip, &c.pgate, &c.pup, hp.n_ff, np)?;
+                hip.quantize_q8_1(&c.pgate, &c.q81a, hp.n_ff, np)?;
+                layer
+                    .down
+                    .matvec_grouped(hip, &c.q81a, 1, &c.pout, tl, mt)?;
+                hip.combine_pairs(&c.ffn, &c.pout, &c.wts, s.used, s.e, n)?;
+            } else if bucketed {
                 // the expert-bucketed path: each expert's block is read once per tile of up to four pairs; `tq` holds the
                 // Q8_K rows of `cur` made above
                 hip.bucket_build(&c.ids, np, s.experts, &c.tiles)?;

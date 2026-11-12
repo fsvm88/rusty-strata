@@ -33,6 +33,15 @@ bool iq_mmvq_ids_supported(int ggml_type) noexcept;
 void iq_mmvq_ids(int ggml_type, const void* w, size_t per_expert_bytes, const void* x_q8_1, bool broadcast, float* y,
                  int n_in, int n_out, const int* ids, int id_stride, int id_slot, int ntok, void* stream);
 
+/// Grouped experts for prompt chunks: `iq_group_build` sorts the `n_pairs` (token, slot) pair ids by expert (`ids[pair]`) into `perm` and cuts
+/// the runs into tiles of up to 8 pairs (`tiles`: 3 i32 each, at most `iq_group_max_tiles`; `*n_tiles` the count); `iq_mmvq_grouped` multiplies
+/// each tile's expert by its pairs' q8_1 activation rows (pair p reads row `p / x_div`) into `y[p * n_out + row]`.
+bool iq_grouped_supported(int ggml_type) noexcept;
+int iq_group_max_tiles(int n_pairs, int experts);
+void iq_group_build(const int32_t* ids, int n_pairs, int experts, int32_t* perm, void* tiles, int32_t* n_tiles, void* stream);
+void iq_mmvq_grouped(int ggml_type, const void* w, size_t per_expert_bytes, const void* x_q8_1, int x_div, float* y, int n_in, int n_out,
+                     const int32_t* perm, const void* tiles, const int32_t* n_tiles, int max_tiles, void* stream);
+
 /// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32.
 void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream);
 void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void* stream);

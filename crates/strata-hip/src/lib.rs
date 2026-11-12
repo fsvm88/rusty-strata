@@ -2533,6 +2533,142 @@ impl Hip {
         })
     }
 
+    /// Whether the grouped expert launch ([`Self::mmvq_grouped`]) has a kernel for `kind`.
+    #[must_use]
+    pub fn grouped_supported(kind: GgmlType) -> bool {
+        // SAFETY: a pure capability query.
+        unsafe { ffi::strata_hip_grouped_supported(kind.id() as i32) != 0 }
+    }
+
+    /// The most tiles [`Self::group_build`] can make for `n_pairs` pairs over `experts` experts (the grid height of the grouped launch).
+    #[must_use]
+    pub fn group_max_tiles(n_pairs: usize, experts: usize) -> usize {
+        // SAFETY: a pure arithmetic query.
+        unsafe { ffi::strata_hip_group_max_tiles(n_pairs as i32, experts as i32) as usize }
+    }
+
+    /// The bytes of the tile table [`Self::group_build`] writes for `max_tiles` tiles (3 i32 each).
+    #[must_use]
+    pub fn group_tile_bytes(max_tiles: usize) -> usize {
+        max_tiles * 12
+    }
+
+    /// Sorts the `n_pairs` pair ids by expert (`ids[pair]` is the pair's expert) into `perm` (i32, `n_pairs`) and cuts the runs into tiles of
+    /// at most 8 pairs in `tiles` (3 i32 each, [`Self::group_tile_bytes`] of [`Self::group_max_tiles`]); `n_tiles` (one i32) gets the count.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for more than 512 experts or no pairs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn group_build(
+        &self,
+        ids: &Buffer,
+        n_pairs: usize,
+        experts: usize,
+        perm: &Buffer,
+        tiles: &Buffer,
+        n_tiles: &Buffer,
+    ) -> Result<(), HipError> {
+        let max = Self::group_max_tiles(n_pairs, experts);
+        if perm.bytes < n_pairs * 4
+            || tiles.bytes < Self::group_tile_bytes(max)
+            || n_tiles.bytes < 4
+        {
+            return Err(HipError::Invalid("group_build scratch too small".into()));
+        }
+        // SAFETY: the sizes are checked above; `ids` holds `n_pairs` i32.
+        check("group_build", unsafe {
+            ffi::strata_hip_group_build(
+                ids.ptr.cast(),
+                n_pairs as i32,
+                experts as i32,
+                perm.ptr.cast(),
+                tiles.ptr.cast(),
+                n_tiles.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// Bytes of the Q8_1 rows of `ncols` rows of `n_in` values (any row count; `n_in` a multiple of 32).
+    #[must_use]
+    pub fn q8_1_rows_bytes(n_in: usize, ncols: usize) -> usize {
+        Self::q8_1_bytes(n_in * ncols, 1)
+    }
+
+    /// Quantises `ncols` rows of `n_in` f32 values to Q8_1 into `scratch` ([`Self::q8_1_rows_bytes`]).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for scratch that is too small.
+    pub fn quantize_q8_1(
+        &self,
+        x: &Buffer,
+        scratch: &Buffer,
+        n_in: usize,
+        ncols: usize,
+    ) -> Result<(), HipError> {
+        if scratch.bytes < Self::q8_1_rows_bytes(n_in, ncols) || x.bytes < n_in * ncols * 4 {
+            return Err(HipError::Invalid("quantize_q8_1 scratch too small".into()));
+        }
+        // SAFETY: the sizes are checked above.
+        check("quantize_q8_1", unsafe {
+            ffi::strata_hip_quantize_q8_1(
+                x.ptr.cast(),
+                scratch.ptr,
+                n_in as i32,
+                ncols as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The grouped expert matvec of a prompt chunk (fast mode): every tile of [`Self::group_build`] multiplies its expert's matrix
+    /// (`n_out` rows of `n_in` values of `kind`, `per_expert` bytes apart in `weights`) by the Q8_1 activation rows of its pairs (pair `p`
+    /// reads row `p / x_div`), `y[p * n_out + row]`. `max_tiles` is the grid height ([`Self::group_max_tiles`]).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a kind without a grouped kernel; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mmvq_grouped(
+        &self,
+        kind: GgmlType,
+        weights: &Buffer,
+        per_expert: usize,
+        x_q8_1: &Buffer,
+        x_div: usize,
+        y: &Buffer,
+        (n_in, n_out): (usize, usize),
+        (perm, tiles, n_tiles): (&Buffer, &Buffer, &Buffer),
+        max_tiles: usize,
+    ) -> Result<(), HipError> {
+        if !Self::grouped_supported(kind) {
+            return Err(HipError::Invalid(format!(
+                "{} has no grouped expert kernel",
+                kind.name()
+            )));
+        }
+        self.fast_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the caller sized the buffers (see the method docs): `perm`/`tiles`/`n_tiles` come from `group_build`, `x_q8_1` holds
+        // the rows the pairs read, `y` the pair rows.
+        check("mmvq_grouped", unsafe {
+            ffi::strata_hip_mmvq_grouped(
+                kind.id() as i32,
+                weights.ptr,
+                per_expert,
+                x_q8_1.ptr,
+                x_div as i32,
+                y.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                perm.ptr.cast(),
+                tiles.ptr,
+                n_tiles.ptr.cast(),
+                max_tiles as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// The `deepseek2` router for `rows` token rows, fast mode only (the engine's `route_from_logits`): sigmoid or softmax gating over the
     /// `n` logits, the selection bias added for the choice only, the group filter when `groups > 1`, the top `k` by selection score (lower
     /// index on ties), their unbiased probabilities as weights, normalised (floored) when `norm` and scaled when `scale` is not 0 or 1.
@@ -2585,7 +2721,7 @@ impl Hip {
     /// scores and the head's sink logit `sinks[h]` (which adds no value row). `scores` holds `rows * n_head * score_stride` values.
     ///
     /// # Errors
-    /// [`HipError::Invalid`] for a packed cache, a head size that does not divide 256 or scratch that is too small.
+    /// [`HipError::Invalid`] for a packed cache, a head size that is not a multiple of 4 up to 256 or scratch that is too small.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_sink(
         &self,
@@ -2603,9 +2739,15 @@ impl Hip {
         rows: usize,
         n_swa: usize,
     ) -> Result<(), HipError> {
-        if kc.packed || vc.packed || hd == 0 || 256 % hd != 0 || !n_head.is_multiple_of(nkv) {
+        if kc.packed
+            || vc.packed
+            || hd < 4
+            || !hd.is_multiple_of(4)
+            || hd > 256
+            || !n_head.is_multiple_of(nkv)
+        {
             return Err(HipError::Invalid(
-                "the sink attention needs f32 caches, a head size dividing 256 and whole kv groups"
+                "the sink attention needs f32 caches, a head size that is a multiple of 4 up to 256 and whole kv groups"
                     .into(),
             ));
         }

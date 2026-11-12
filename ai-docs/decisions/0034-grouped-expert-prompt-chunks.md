@@ -1,0 +1,42 @@
+# 0034: Grouped expert launches for MoE prompt chunks (fast mode)
+
+Status: accepted (user: "go ahead one by one"; open item 2, MoE prefill).
+
+## Context
+A resident MoE model processed a prompt in chunks of 16 tokens, each (token, slot) pair as its own row of an expert-indexed launch. Profiled
+on Qwen3-Coder-30B UD-IQ2_XXS (fully resident, 12288 MiB cap, 1024-token prompt): prefill 288 tok/s; the IQ expert kernels took half the GPU
+time because every pair decoded the expert's weights again, and 16 tokens give about one pair per expert so nothing could be shared.
+
+## Decision
+In fast mode, for a MoE model whose every device layer qualifies (`hip.chunk_rows() > 16`, no KV window, resident table-less routed experts
+of a kind with a grouped kernel, attention, router and shared matrices with a fast native kernel), the chunk is 256 rows (as ADR 0030's dense
+path) and a chunk of more than 16 rows runs the routed experts as grouped tiles:
+- `group_build_kernel` (one block): histogram of the pair ids per expert, stable sort of the pair ids by expert, tiles of at most 8 pairs
+  per expert (`GroupTile {expert, start, count}`, at most `experts + pairs / 8` of them);
+- `mmvq_grouped_kernel<TY>` (grid: 4 rows per block x tiles, tiles past the device-side count return): each warp decodes a weight row part once
+  (`Split<TY>::load` where the i-quants have one, else the per-column dot) and applies it to the tile's pairs (`row_dot_multi`), Q8_1
+  activations (token rows for gate and up, pair rows for down), the IQ grid tables staged in shared memory as in the multi-column kernels;
+- the pair activation (`silu(gate) * up`), the Q8_1 quantisation of it and `combine_pairs` as in the bucketed path.
+Kinds: IQ2_XXS/XS/S, IQ3_XXS/S, IQ1_M, IQ4_NL/XS, Q2_0, Q2_K, Q4_K, Q5_K, Q6_K, MXFP4, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1 (not Q3_K: such a model
+keeps 16-row chunks). Also in this step: the GEMM dequantiser covers the i-quants, Q3_K, Q2_0, IQ4_NL/XS and the legacy 32-blocks
+(`iq_dequant_f16`; Q2_K and a few others are not on it), and the prompt-chunk attention uses `k_attention_sink` with -inf sinks (a plain
+causal softmax) in place of the exact-order kernel (for `n >= 2` rows; decode keeps the exact-order kernel). The sink kernel was rewritten
+with float4 lanes and thread groups after a first version took 7 ms a call.
+
+## Consequences
+Not bit-identical to the per-pair path or the CPU engine (float order, Q8_1 activations, fp16 GEMM, parallel softmax). Kernel level: every
+grouped kind within 1e-4 of the per-pair native launch (`the_grouped_expert_launch_equals_the_per_pair_native_launch`); model level
+(`a_fast_mode_prompt_chunk_runs_the_grouped_experts_within_tolerance_of_the_cpu_engine`, Q4_K/Q5_K/Q6_K synthetic): 6e-4 to 6e-2 (Q6_K random
+blocks). A Q8_0 synthetic model is left out of that test: its quants are all non-negative, the attention softmax is one-hot and an fp16
+perturbation flips the winning key (the grouped Q8_0 kernel and the fp16 GEMM are checked on their own).
+Qwen3-Coder-30B UD-IQ2_XXS prefill, 1024-token prompt, 12288 MiB cap, 2 reps: 288 to about 1000 tok/s (second rep 1110-1130); decode
+unchanged at 80. Greedy chat text coherent and equal in its first tokens to exact mode's. After this the GPU time of a chunk is 60% grouped
+experts (about 700 us a call at 2048 pairs, not at the dp4a limit: 16-pair tiles gave no gain), 20% attention.
+
+## What would invalidate this
+A real-model quality loss from the combined fast-mode rounding on a benchmark; a model with a routed kind outside the list (it keeps the
+16-row path).
+
+## Not done
+`qwen35moe`, `qwen4exp`, `deepseek2`, `gpt-oss` prompt chunks (their own chunk paths keep 16 rows); Q3_K; the KV window; tuning the grouped
+kernel further (LDS tiling of the weights, WMMA).
