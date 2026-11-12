@@ -2637,7 +2637,18 @@ fn tiny_lfm2moe_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8> {
 /// gate and up), layer 1 dense only; final logit softcap 30; tied output; vocabulary [`N_VOCAB`]. `extra` adds metadata
 /// (`tokenizer.*` and `general.*` as they are, other keys get the `gemma4.` prefix).
 pub fn tiny_gemma4_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
+    tiny_gemma4_impl(seed, extra, false)
+}
+
+/// [`tiny_gemma4_with`] with 32-wide routed experts stored as Q8_0 (signed quants), so a device engine runs them through its quantised
+/// expert-indexed kernels (ADR 0035).
+pub fn tiny_gemma4_q8(seed: u64) -> Vec<u8> {
+    tiny_gemma4_impl(seed, &[], true)
+}
+
+fn tiny_gemma4_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8> {
     let mut r = Rng(seed | 1);
+    let ffe: u64 = if q8 { 32 } else { 16 };
     let kv = |k: &str, v: Value| (k.to_owned(), v);
     let p = |s: &str| format!("gemma4.{s}");
     let e = 64u64;
@@ -2676,7 +2687,7 @@ pub fn tiny_gemma4_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
         kv(&p("embedding_length_per_layer_input"), Value::U32(0)),
         kv(&p("expert_count"), Value::U32(8)),
         kv(&p("expert_used_count"), Value::U32(2)),
-        kv(&p("expert_feed_forward_length"), Value::U32(16)),
+        kv(&p("expert_feed_forward_length"), Value::U32(ffe as u32)),
     ];
     for (k, v) in extra {
         let key = if k.starts_with("tokenizer.") || k.starts_with("general.") {
@@ -2691,6 +2702,15 @@ pub fn tiny_gemma4_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
     let mut ts: Vec<TensorSpec> = Vec::new();
     let mut add = |name: String, dims: &[u64], r: &mut Rng, scale: f32, offset: f32| {
         let n: usize = dims.iter().product::<u64>() as usize;
+        if q8 && name.ends_with("_exps.weight") {
+            ts.push(TensorSpec {
+                name,
+                dims: dims.to_vec(),
+                ty: GgmlType::Q8_0,
+                data: q8_signed_bytes(r, n),
+            });
+            return;
+        }
         ts.push(TensorSpec {
             name,
             dims: dims.to_vec(),
@@ -2733,12 +2753,18 @@ pub fn tiny_gemma4_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
             add(t("post_ffw_norm_1.weight"), &[e], &mut r, 0.1, 1.0);
             add(t("post_ffw_norm_2.weight"), &[e], &mut r, 0.1, 1.0);
             if il == 0 {
-                add(t("ffn_gate_up_exps.weight"), &[e, 32, 8], &mut r, 0.25, 0.0);
+                add(
+                    t("ffn_gate_up_exps.weight"),
+                    &[e, 2 * ffe, 8],
+                    &mut r,
+                    0.25,
+                    0.0,
+                );
             } else {
-                add(t("ffn_gate_exps.weight"), &[e, 16, 8], &mut r, 0.25, 0.0);
-                add(t("ffn_up_exps.weight"), &[e, 16, 8], &mut r, 0.25, 0.0);
+                add(t("ffn_gate_exps.weight"), &[e, ffe, 8], &mut r, 0.25, 0.0);
+                add(t("ffn_up_exps.weight"), &[e, ffe, 8], &mut r, 0.25, 0.0);
             }
-            add(t("ffn_down_exps.weight"), &[16, e, 8], &mut r, 0.25, 0.0);
+            add(t("ffn_down_exps.weight"), &[ffe, e, 8], &mut r, 0.25, 0.0);
             add(t("ffn_down_exps.scale"), &[8], &mut r, 0.2, 1.0);
         }
     }

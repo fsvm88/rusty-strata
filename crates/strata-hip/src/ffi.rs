@@ -1003,6 +1003,36 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_gelu_mul(
+        g: *mut f32,
+        u: *const f32,
+        n: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_gelu_mul_fused(
+        gu: *const f32,
+        out: *mut f32,
+        ff: c_int,
+        used: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_rope_neox_tab(
+        x: *const f32,
+        out: *mut f32,
+        n_head: c_int,
+        hd: c_int,
+        n_rot: c_int,
+        tab: *const f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_scale_wts(
+        wts: *mut f32,
+        ids: *const i32,
+        scale: *const f32,
+        used: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_scale_all(x: *mut f32, s: f32, n: c_int, stream: HipStream) -> c_int;
     pub(crate) fn strata_hip_relu_sq(x: *mut f32, n: c_int, stream: HipStream) -> c_int;
     pub(crate) fn strata_hip_lfm2_conv(
         bcx: *const f32,

@@ -55,4 +55,4 @@ Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/R
 - Batched prefill for lfm2/granite/bailing HIP engines DONE (`chunk.rs`, ADR 0035; LFM2 ~1000, Granite ~420, Ling ~930 tok/s) plus a real bug fix (recurrent state was not zeroed at load). Still open: qwen4exp prompt chunks (no real file fits), nemotron_h/gemma4 HIP engines (do not fit the card).
 - nemotron_h HIP engine built (ADR 0035, S24-R020; synthetic only, the real file does not fit). Remaining open: gemma4 HIP engine and qwen4exp prompt chunks, both blocked on a bigger card or a layer-split engine (nothing to verify against here).
 - qwen4exp grouped prompt chunks built (synthetic only; ADR 0034). Remaining open: gemma4 HIP engine only.
-
+- Open list DONE: qwen4exp grouped prompt chunks (synthetic only) and HIP engines for gemma4 (`gemma4.rs`, S24-R021) and nemotron_h_moe, both synthetic-only (real files do not fit the card). Nothing else on the open list; real-file checks need a bigger card or a layer-split engine.

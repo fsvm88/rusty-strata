@@ -405,6 +405,12 @@ impl<'a> Gemma4<'a> {
         }
     }
 
+    /// The frequency factors of the full layers' rope (`n_rot / 2` values), when the file has them, for a device engine.
+    #[must_use]
+    pub fn rope_freqs(&self) -> Option<&[f32]> {
+        self.rope_freqs.as_deref()
+    }
+
     /// Is layer `il` a sliding-window layer?
     #[must_use]
     pub fn is_swa(&self, il: usize) -> bool {

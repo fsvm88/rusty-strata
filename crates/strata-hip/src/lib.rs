@@ -28,6 +28,7 @@ pub use batch::{RowSel, RowsAct};
 pub use expert_place::{DEFAULT_SEGMENT_BYTES, MIN_SEGMENT_BYTES};
 pub use kvfmt::KvSide;
 pub(crate) mod dense_seq;
+pub mod gemma4;
 mod mat;
 pub mod model35;
 pub mod model4;
@@ -2926,6 +2927,99 @@ impl Hip {
                 eps,
                 self.stream,
             )
+        })
+    }
+
+    /// `g[i] = gelu(g[i]) * u[i]` over `n` values with `gemma4`'s GELU (ggml's, with the binary16 rounding of its table).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn gelu_mul(&self, g: &Buffer, u: &Buffer, n: usize) -> Result<(), HipError> {
+        // SAFETY: both buffers hold `n` values.
+        check("gelu_mul", unsafe {
+            ffi::strata_hip_gelu_mul(g.ptr.cast(), u.ptr.cast(), n as i32, self.stream)
+        })
+    }
+
+    /// The fused expert products `gu[slot][gate (ff) | up (ff)]` into `out[slot][ff] = gelu(gate) * up` for `used` slots.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn gelu_mul_fused(
+        &self,
+        gu: &Buffer,
+        out: &Buffer,
+        ff: usize,
+        used: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: `gu` holds `used * 2 * ff` values, `out` `used * ff`.
+        check("gelu_mul_fused", unsafe {
+            ffi::strata_hip_gelu_mul_fused(
+                gu.ptr.cast(),
+                out.ptr.cast(),
+                ff as i32,
+                used as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// NEOX rope of one token row of `n_head` heads of `hd` values from a (cos, sin) table of `n_rot / 2` pairs (`tab`, `n_rot` f32).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn rope_neox_tab(
+        &self,
+        x: &Buffer,
+        out: &Buffer,
+        (n_head, hd, n_rot): (usize, usize, usize),
+        tab: &Buffer,
+    ) -> Result<(), HipError> {
+        // SAFETY: `x` and `out` hold `n_head * hd` values, `tab` `n_rot`.
+        check("rope_neox_tab", unsafe {
+            ffi::strata_hip_rope_neox_tab(
+                x.ptr.cast(),
+                out.ptr.cast(),
+                n_head as i32,
+                hd as i32,
+                n_rot as i32,
+                tab.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// `wts[s] *= scale[ids[s]]` for `used` slots (`gemma4`'s per-expert factor on the down projection).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn scale_wts_by_expert(
+        &self,
+        wts: &Buffer,
+        ids: &Buffer,
+        scale: &Buffer,
+        used: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: `wts` and `ids` hold `used` values, `scale` one per expert.
+        check("scale_wts", unsafe {
+            ffi::strata_hip_scale_wts(
+                wts.ptr.cast(),
+                ids.ptr.cast(),
+                scale.ptr.cast(),
+                used as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// `x[i] *= scale` over `n` values.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn scale_all(&self, x: &Buffer, scale: f32, n: usize) -> Result<(), HipError> {
+        // SAFETY: `x` holds `n` values.
+        check("scale_all", unsafe {
+            ffi::strata_hip_scale_all(x.ptr.cast(), scale, n as i32, self.stream)
         })
     }
 

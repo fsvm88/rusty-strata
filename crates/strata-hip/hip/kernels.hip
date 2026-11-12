@@ -2002,6 +2002,72 @@ __global__ void k_group_rms_norm(const float* y, const float* w, float* out, int
     }
 }
 
+// `gemma4` (ADR 0035): ggml's CPU GELU with the binary16 rounding of its lookup table (the engine's `gelu`): zero at or below -10, the input at
+// or above 10, else the tanh-approximated GELU of the input rounded to binary16, rounded to binary16 again (the device `tanhf` stands in for the
+// host's; fast mode only).
+__device__ float gelu_f16round(float x) {
+    if (x <= -10.0f) {
+        return 0.0f;
+    }
+    if (x >= 10.0f) {
+        return x;
+    }
+    x = f16_to_f32(f32_to_f16(x));
+    const float y = 0.5f * x * (1.0f + tanhf(0.7978846f * x * (1.0f + 0.044715f * x * x)));
+    return f16_to_f32(f32_to_f16(y));
+}
+
+// `g[i] = gelu(g[i]) * u[i]`.
+__global__ void k_gelu_mul(float* g, const float* u, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        g[i] = gelu_f16round(g[i]) * u[i];
+    }
+}
+
+// The fused expert gate/up products `gu[slot][gate (ff) | up (ff)]` into `out[slot][ff] = gelu(gate) * up`.
+__global__ void k_gelu_mul_fused(const float* gu, float* out, int ff) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t s = blockIdx.y;
+    if (j < ff) {
+        out[s * ff + j] = gelu_f16round(gu[s * 2 * size_t(ff) + j]) * gu[s * 2 * size_t(ff) + ff + j];
+    }
+}
+
+// NEOX rope of one token row from a host-made (cos, sin) table (`n_rot / 2` pairs; the factors of gemma4's full layers are folded in): block per
+// head, the elements past `n_rot` copied.
+__global__ void k_rope_neox_tab(const float* x, float* out, int hd, int n_rot, const float* tab) {
+    const size_t base = size_t(blockIdx.x) * hd;
+    const int half = n_rot / 2;
+    for (int p = threadIdx.x; p < half; p += blockDim.x) {
+        const float c = tab[2 * p];
+        const float s = tab[2 * p + 1];
+        const float x0 = x[base + p];
+        const float x1 = x[base + p + half];
+        out[base + p] = x0 * c - x1 * s;
+        out[base + p + half] = x0 * s + x1 * c;
+    }
+    for (int i = n_rot + threadIdx.x; i < hd; i += blockDim.x) {
+        out[base + i] = x[base + i];
+    }
+}
+
+// `wts[s] *= scale[ids[s]]` (gemma4's per-expert factor on the down projection).
+__global__ void k_scale_wts(float* wts, const int32_t* ids, const float* scale, int used) {
+    const int s = threadIdx.x;
+    if (s < used) {
+        wts[s] *= scale[ids[s]];
+    }
+}
+
+// `x[i] *= s` over `n` values (gemma4's per-layer output scale).
+__global__ void k_scale_all(float* x, float s, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        x[i] *= s;
+    }
+}
+
 // `nemotron_h` ReLU^2: `x = max(x, 0)^2` over `n` values.
 __global__ void k_relu_sq(float* x, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4814,6 +4880,46 @@ int strata_hip_group_rms_norm(const float* y, const float* w, float* out, int gw
         return int(hipErrorInvalidValue);
     }
     k_group_rms_norm<<<ng, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(y, w, out, gw, eps);
+    return int(hipGetLastError());
+}
+
+int strata_hip_gelu_mul(float* g, const float* u, int n, void* stream) {
+    if (n < 1) {
+        return int(hipErrorInvalidValue);
+    }
+    k_gelu_mul<<<(n + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(g, u, n);
+    return int(hipGetLastError());
+}
+
+int strata_hip_gelu_mul_fused(const float* gu, float* out, int ff, int used, void* stream) {
+    if (ff < 1 || used < 1) {
+        return int(hipErrorInvalidValue);
+    }
+    k_gelu_mul_fused<<<dim3((ff + 255) / 256, used), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(gu, out, ff);
+    return int(hipGetLastError());
+}
+
+int strata_hip_rope_neox_tab(const float* x, float* out, int n_head, int hd, int n_rot, const float* tab, void* stream) {
+    if (n_head < 1 || hd < 2 || n_rot < 2 || n_rot > hd || (n_rot % 2) != 0) {
+        return int(hipErrorInvalidValue);
+    }
+    k_rope_neox_tab<<<n_head, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, out, hd, n_rot, tab);
+    return int(hipGetLastError());
+}
+
+int strata_hip_scale_wts(float* wts, const int32_t* ids, const float* scale, int used, void* stream) {
+    if (used < 1 || used > 256) {
+        return int(hipErrorInvalidValue);
+    }
+    k_scale_wts<<<1, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(wts, ids, scale, used);
+    return int(hipGetLastError());
+}
+
+int strata_hip_scale_all(float* x, float s, int n, void* stream) {
+    if (n < 1) {
+        return int(hipErrorInvalidValue);
+    }
+    k_scale_all<<<(n + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, s, n);
     return int(hipGetLastError());
 }
 

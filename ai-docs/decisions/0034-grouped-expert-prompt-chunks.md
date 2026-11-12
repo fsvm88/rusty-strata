@@ -59,5 +59,5 @@ routing. GLM-4.7-Flash UD-IQ2_M, 12288 MiB cap: prefill about 130 to 527 tok/s (
 round trip and rollback included. The old `prefill_dense_fn!` macro is gone (both users write `prefill` by hand).
 
 ## Not done
-`qwen4exp` prompt chunks (their own chunk paths keep 16 rows); Q3_K; the KV window; tuning the grouped kernel
+`qwen4exp` chunks on a real file; Q3_K; the KV window; tuning the grouped kernel
 further (LDS tiling of the weights, WMMA).

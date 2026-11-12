@@ -1,0 +1,688 @@
+//! `gemma4` (Google Gemma 4 text models) on the HIP device (spec S24-R021, ADR 0035), fast mode only.
+//!
+//! Per layer: sliding-window or full attention (different head widths and KV head counts, weighted per-head RMS norms on the query and the
+//! key, an unweighted one on the value, which is the raw key projection on layers without `attn_v`, NEOX rope from a host-made table with the
+//! `rope_freqs` factors on the full layers, no score scale), a post-attention norm and residual, a dense GELU MLP and, in the MoE variants, a
+//! parallel softmax-routed GELU expert branch (fused or separate gate/up experts, a per-expert output factor), the post norms, the residual and
+//! an optional output scale; the embedding is scaled by `sqrt(n_embd)` and the logits are soft-capped on the host. Token by token, whole model
+//! on the device, not bit-identical to the CPU engine. **Built and tested on the synthetic fixture only: the real Gemma 4 files (16.9 GB for
+//! the file this was developed against) do not fit the 15.5 GB card**, so `plan_fit` refuses them there. A model that does not fit, a KV format
+//! other than f32, exact mode and expert kinds without a native kernel are refused with [`HipError::Unsupported`], so the server falls back to
+//! the CPU engine.
+
+use strata_engine::attention::{KvCache, KvFormat, KvStore};
+use strata_engine::gemma4::Gemma4;
+use strata_engine::model::{LayerState, SeqState};
+use strata_gguf::GgufSet;
+
+use crate::dense_seq::Kv;
+use crate::mat::{Mat, f32_vec, model_error};
+use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
+
+/// The routed expert branch of a layer.
+struct DMoe {
+    router: Mat,
+    /// `ffn_gate_inp.scale / sqrt(n_embd)`: the weights of the router input's norm.
+    router_w: Buffer,
+    pre_norm_2: Buffer,
+    post_norm_1: Buffer,
+    post_norm_2: Buffer,
+    /// Fused gate/up (`2 * ff` rows), or separate gate and up.
+    gate_up: Option<Mat>,
+    gate: Option<Mat>,
+    up: Option<Mat>,
+    down: Mat,
+    down_scale: Option<Buffer>,
+}
+
+struct DLayer {
+    attn_norm: Buffer,
+    q: Mat,
+    k: Mat,
+    v: Option<Mat>,
+    o: Mat,
+    q_norm: Buffer,
+    k_norm: Buffer,
+    post_norm: Buffer,
+    ffn_norm: Buffer,
+    gate: Mat,
+    up: Mat,
+    down: Mat,
+    post_ffw_norm: Buffer,
+    moe: Option<DMoe>,
+    out_scale: Option<f32>,
+    kv: Kv,
+    swa: bool,
+    hd: usize,
+    nkv: usize,
+}
+
+/// Reusable activation buffers of the one-token step.
+struct Work {
+    x: Buffer,
+    cur: Buffer,
+    out: Buffer,
+    attn_out: Buffer,
+    qraw: Buffer,
+    kraw: Buffer,
+    vraw: Buffer,
+    q: Buffer,
+    k: Buffer,
+    v: Buffer,
+    qr: Buffer,
+    kr: Buffer,
+    att: Buffer,
+    scores: Buffer,
+    g: Buffer,
+    u: Buffer,
+    mlp: Buffer,
+    rin: Buffer,
+    logits_r: Buffer,
+    ids: Buffer,
+    wts: Buffer,
+    pgu: Buffer,
+    pg: Buffer,
+    pu: Buffer,
+    pd: Buffer,
+    routed: Buffer,
+    moe2: Buffer,
+    head: Buffer,
+    q8d: Buffer,
+    q8s: Buffer,
+    q8ad: Buffer,
+    q8as: Buffer,
+}
+
+/// A `gemma4` model on the HIP device.
+pub struct HipGemma4<'a> {
+    hip: Hip,
+    cpu: Gemma4<'a>,
+    layers: Vec<DLayer>,
+    out_norm: Buffer,
+    output: Mat,
+    work: Work,
+    ones: Buffer,
+    neg_sinks: Buffer,
+    tab_swa: Buffer,
+    tab_full: Buffer,
+    pos: usize,
+    context: usize,
+}
+
+/// Whether the whole model (weights, caches and scratch) fits `budget` bytes.
+///
+/// # Errors
+/// [`HipError::Unsupported`] when it does not; [`HipError::Invalid`] for a file the CPU engine refuses.
+pub fn plan_fit(set: &GgufSet, context: usize, budget: u64) -> Result<(), HipError> {
+    let cpu = Gemma4::load(set).map_err(model_error)?;
+    let hp = &cpu.hp;
+    let mut total = 128u64 << 20;
+    for t in set.tensor_names() {
+        if let Some(i) = set.tensor_info(t) {
+            total += (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64;
+        }
+    }
+    for il in 0..hp.n_layer {
+        total += context as u64 * 2 * cpu.kv_row_width(il) as u64 * 4;
+    }
+    total += (hp.n_head * context) as u64 * 4;
+    if total > budget {
+        return Err(HipError::Unsupported(format!(
+            "the whole gemma4 model needs about {} MiB of video memory, {} MiB are available (no layer split on this engine)",
+            total >> 20,
+            budget >> 20
+        )));
+    }
+    Ok(())
+}
+
+/// The (cos, sin) pairs of a NEOX rope at `pos`, as the CPU engine's `rope` makes them (angle `pos * base^(-2i/n_rot) / factor[i]`, the
+/// frequency accumulated by repeated f32 multiplication).
+fn rope_table(pos: usize, n_rot: usize, base: f32, factors: Option<&[f32]>) -> Vec<f32> {
+    let half = n_rot / 2;
+    let theta_scale = base.powf(-2.0 / n_rot as f32);
+    let mut theta = pos as f32;
+    let mut tab = Vec::with_capacity(n_rot);
+    for i in 0..half {
+        let ff = factors.map_or(1.0, |f| f[i]);
+        let a = theta / ff;
+        tab.push(a.cos());
+        tab.push(a.sin());
+        theta *= theta_scale;
+    }
+    tab
+}
+
+impl<'a> HipGemma4<'a> {
+    /// Loads the whole model onto the device.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a file the CPU engine refuses or a zero context; [`HipError::Unsupported`] outside fast mode, for a KV window
+    /// or a KV format other than f32, a head size the attention kernel does not take, or routed expert kinds without a native expert-indexed
+    /// kernel.
+    pub fn load(hip: Hip, set: &'a GgufSet, context: usize) -> Result<Self, HipError> {
+        let cpu = Gemma4::load(set).map_err(model_error)?;
+        let hp = cpu.hp.clone();
+        if context == 0 {
+            return Err(HipError::Invalid("a zero context".into()));
+        }
+        if !hip.fast_matvec() {
+            return Err(HipError::Unsupported(
+                "the gemma4 HIP engine needs the fast kernels (STRATA_HIP_EXACT is set)".into(),
+            ));
+        }
+        if hip.kv_window().is_some() || hip.kv_format_codes() != (0, 0) {
+            return Err(HipError::Unsupported(
+                "the gemma4 HIP engine keeps an f32 KV cache without a window".into(),
+            ));
+        }
+        for (hd, n_rot) in [(hp.head_dim, hp.n_rot), (hp.head_dim_swa, hp.n_rot_swa)] {
+            if hd > 256 || !hd.is_multiple_of(4) || n_rot > hd || !n_rot.is_multiple_of(2) {
+                return Err(HipError::Unsupported(format!(
+                    "head size {hd} / rotated width {n_rot} is outside the attention kernels' range"
+                )));
+            }
+        }
+        let e = hp.n_embd;
+        let nh = hp.n_head;
+        let (ne, nff) = (hp.n_expert, hp.n_ff_exp);
+        let hd_max = hp.head_dim.max(hp.head_dim_swa);
+        let inv = 1.0 / (e as f32).sqrt();
+        let mut layers = Vec::with_capacity(hp.n_layer);
+        let mut nkv_max = 1usize;
+        for il in 0..hp.n_layer {
+            let t = |s: &str| format!("blk.{il}.{s}");
+            let swa = cpu.is_swa(il);
+            let hd = if swa { hp.head_dim_swa } else { hp.head_dim };
+            let nkv = cpu.kv_row_width(il) / hd;
+            nkv_max = nkv_max.max(nkv);
+            let f = |name: &str, n: usize| -> Result<Buffer, HipError> {
+                f32_buffer_of(&hip, &f32_vec(set, name, n)?)
+            };
+            let moe = if set.tensor_info(&t("ffn_gate_inp.weight")).is_some() {
+                let fused = set.tensor_info(&t("ffn_gate_up_exps.weight")).is_some();
+                let (gate_up, gate, up) = if fused {
+                    (
+                        Some(Mat::load_expert(
+                            &hip,
+                            set,
+                            &t("ffn_gate_up_exps.weight"),
+                            e,
+                            2 * nff,
+                            ne,
+                        )?),
+                        None,
+                        None,
+                    )
+                } else {
+                    (
+                        None,
+                        Some(Mat::load_expert(
+                            &hip,
+                            set,
+                            &t("ffn_gate_exps.weight"),
+                            e,
+                            nff,
+                            ne,
+                        )?),
+                        Some(Mat::load_expert(
+                            &hip,
+                            set,
+                            &t("ffn_up_exps.weight"),
+                            e,
+                            nff,
+                            ne,
+                        )?),
+                    )
+                };
+                let down = Mat::load_expert(&hip, set, &t("ffn_down_exps.weight"), nff, e, ne)?;
+                let ok = gate_up.as_ref().is_none_or(Mat::fast_ids_ok)
+                    && gate.as_ref().is_none_or(Mat::fast_ids_ok)
+                    && up.as_ref().is_none_or(Mat::fast_ids_ok)
+                    && down.fast_ids_ok();
+                if !ok {
+                    return Err(HipError::Unsupported(format!(
+                        "layer {il}: the routed expert kinds have no native expert-indexed kernel"
+                    )));
+                }
+                let rw: Vec<f32> = f32_vec(set, &t("ffn_gate_inp.scale"), e)?
+                    .iter()
+                    .map(|s| s * inv)
+                    .collect();
+                Some(DMoe {
+                    router: Mat::load(&hip, set, &t("ffn_gate_inp.weight"), e, ne, 1)?,
+                    router_w: f32_buffer_of(&hip, &rw)?,
+                    pre_norm_2: f(&t("pre_ffw_norm_2.weight"), e)?,
+                    post_norm_1: f(&t("post_ffw_norm_1.weight"), e)?,
+                    post_norm_2: f(&t("post_ffw_norm_2.weight"), e)?,
+                    gate_up,
+                    gate,
+                    up,
+                    down,
+                    down_scale: if set.tensor_info(&t("ffn_down_exps.scale")).is_some() {
+                        Some(f(&t("ffn_down_exps.scale"), ne)?)
+                    } else {
+                        None
+                    },
+                })
+            } else {
+                None
+            };
+            layers.push(DLayer {
+                attn_norm: f(&t("attn_norm.weight"), e)?,
+                q: Mat::load(&hip, set, &t("attn_q.weight"), e, nh * hd, 1)?,
+                k: Mat::load(&hip, set, &t("attn_k.weight"), e, nkv * hd, 1)?,
+                v: if set.tensor_info(&t("attn_v.weight")).is_some() {
+                    Some(Mat::load(&hip, set, &t("attn_v.weight"), e, nkv * hd, 1)?)
+                } else {
+                    None
+                },
+                o: Mat::load(&hip, set, &t("attn_output.weight"), nh * hd, e, 1)?,
+                q_norm: f(&t("attn_q_norm.weight"), hd)?,
+                k_norm: f(&t("attn_k_norm.weight"), hd)?,
+                post_norm: f(&t("post_attention_norm.weight"), e)?,
+                ffn_norm: f(&t("ffn_norm.weight"), e)?,
+                gate: Mat::load(&hip, set, &t("ffn_gate.weight"), e, hp.n_ff, 1)?,
+                up: Mat::load(&hip, set, &t("ffn_up.weight"), e, hp.n_ff, 1)?,
+                down: Mat::load(&hip, set, &t("ffn_down.weight"), hp.n_ff, e, 1)?,
+                post_ffw_norm: f(&t("post_ffw_norm.weight"), e)?,
+                moe,
+                out_scale: if set.tensor_info(&t("layer_output_scale.weight")).is_some() {
+                    Some(f32_vec(set, &t("layer_output_scale.weight"), 1)?[0])
+                } else {
+                    None
+                },
+                kv: Kv::new(&hip, context, nkv, hd)?,
+                swa,
+                hd,
+                nkv,
+            });
+        }
+        let output_name = if set.tensor_info("output.weight").is_some() {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
+        let output = Mat::load(&hip, set, output_name, e, hp.n_vocab, 1)?;
+        let out_norm = f32_buffer_of(&hip, &f32_vec(set, "output_norm.weight", e)?)?;
+        let used = hp.n_expert_used.max(1);
+        let wide = e.max(nh * hd_max).max(hp.n_ff).max(nff);
+        let f = |n: usize| f32_buffer(&hip, n.max(1));
+        let work = Work {
+            x: f(e)?,
+            cur: f(e)?,
+            out: f(e)?,
+            attn_out: f(e)?,
+            qraw: f(nh * hd_max)?,
+            kraw: f(nkv_max * hd_max)?,
+            vraw: f(nkv_max * hd_max)?,
+            q: f(nh * hd_max)?,
+            k: f(nkv_max * hd_max)?,
+            v: f(nkv_max * hd_max)?,
+            qr: f(nh * hd_max)?,
+            kr: f(nkv_max * hd_max)?,
+            att: f(nh * hd_max)?,
+            scores: f(nh * context)?,
+            g: f(hp.n_ff)?,
+            u: f(hp.n_ff)?,
+            mlp: f(e)?,
+            rin: f(e)?,
+            logits_r: f(ne)?,
+            ids: hip.alloc(used * 4)?,
+            wts: hip.alloc(used * 4)?,
+            pgu: f(used * 2 * nff)?,
+            pg: f(used * nff)?,
+            pu: f(used * nff)?,
+            pd: f(used * e)?,
+            routed: f(e)?,
+            moe2: f(e)?,
+            head: f(hp.n_vocab)?,
+            q8d: hip.alloc(wide.div_ceil(32) * 2)?,
+            q8s: hip.alloc(wide.div_ceil(32) * 32)?,
+            q8ad: hip.alloc((used * nff).div_ceil(32).max(1) * 2)?,
+            q8as: hip.alloc((used * nff).div_ceil(32).max(1) * 32)?,
+        };
+        let ones = f32_buffer_of(&hip, &vec![1.0; hd_max])?;
+        let neg_sinks = f32_buffer_of(&hip, &vec![f32::NEG_INFINITY; nh])?;
+        let tab_swa = f(hp.n_rot_swa)?;
+        let tab_full = f(hp.n_rot)?;
+        Ok(Self {
+            hip,
+            cpu,
+            layers,
+            out_norm,
+            output,
+            work,
+            ones,
+            neg_sinks,
+            tab_swa,
+            tab_full,
+            pos: 0,
+            context,
+        })
+    }
+
+    /// The CPU engine (the hyperparameters, the embedding).
+    #[must_use]
+    pub fn cpu(&self) -> &Gemma4<'a> {
+        &self.cpu
+    }
+
+    /// The device.
+    #[must_use]
+    pub fn hip(&self) -> &Hip {
+        &self.hip
+    }
+
+    /// Tokens consumed so far.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// Forgets the sequence.
+    pub fn reset(&mut self) {
+        self.pos = 0;
+    }
+
+    /// The layers on the device (all of them).
+    #[must_use]
+    pub fn device_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// The layers of the model.
+    #[must_use]
+    pub fn total_layers(&self) -> usize {
+        self.cpu.hp.n_layer
+    }
+
+    fn mv(hip: &Hip, w: &Work, m: &Mat, x: &Buffer, y: &Buffer) -> Result<(), HipError> {
+        if m.wants_q8_0_matvec() {
+            hip.quantize_q8_0(x, &w.q8d, &w.q8s, m.cols)?;
+        }
+        m.matvec(hip, None, x, Some((&w.q8d, &w.q8s)), y)
+    }
+
+    /// The routed branch on `attn_out` into `w.routed`.
+    fn moe(
+        hip: &Hip,
+        hp: &strata_engine::gemma4::Gemma4Hparams,
+        w: &Work,
+        m: &DMoe,
+        attn_out: &Buffer,
+    ) -> Result<(), HipError> {
+        let (e, used, nff) = (hp.n_embd, hp.n_expert_used, hp.n_ff_exp);
+        hip.rms_norm(attn_out, &m.router_w, e, hp.eps, &w.rin)?;
+        Self::mv(hip, w, &m.router, &w.rin, &w.logits_r)?;
+        hip.route_ds2(
+            &w.logits_r,
+            None,
+            hp.n_expert,
+            used,
+            false,
+            (1, 0),
+            true,
+            1.0,
+            &w.ids,
+            &w.wts,
+            1,
+        )?;
+        if let Some(s) = &m.down_scale {
+            hip.scale_wts_by_expert(&w.wts, &w.ids, s, used)?;
+        }
+        hip.rms_norm(attn_out, &m.pre_norm_2, e, hp.eps, &w.rin)?;
+        let act = if let Some(gu) = &m.gate_up {
+            if gu.wants_q8_0_ids() {
+                hip.quantize_q8_0(&w.rin, &w.q8d, &w.q8s, e)?;
+            }
+            gu.matvec_slots(
+                hip,
+                &w.ids,
+                &w.rin,
+                Some((&w.q8d, &w.q8s)),
+                None,
+                &w.pgu,
+                used,
+            )?;
+            hip.gelu_mul_fused(&w.pgu, &w.pg, nff, used)?;
+            &w.pg
+        } else {
+            let (g, u) = (m.gate.as_ref().expect("gate"), m.up.as_ref().expect("up"));
+            if g.wants_q8_0_ids() || u.wants_q8_0_ids() {
+                hip.quantize_q8_0(&w.rin, &w.q8d, &w.q8s, e)?;
+            }
+            g.matvec_slots(
+                hip,
+                &w.ids,
+                &w.rin,
+                Some((&w.q8d, &w.q8s)),
+                None,
+                &w.pg,
+                used,
+            )?;
+            u.matvec_slots(
+                hip,
+                &w.ids,
+                &w.rin,
+                Some((&w.q8d, &w.q8s)),
+                None,
+                &w.pu,
+                used,
+            )?;
+            hip.gelu_mul(&w.pg, &w.pu, used * nff)?;
+            &w.pg
+        };
+        if m.down.wants_q8_0_ids() {
+            hip.quantize_q8_0(act, &w.q8ad, &w.q8as, used * nff)?;
+        }
+        m.down.matvec_rows(
+            hip,
+            Some((&w.ids, 0, 1)),
+            act,
+            Some((&w.q8ad, &w.q8as)),
+            &w.pd,
+            used,
+        )?;
+        hip.combine_pairs(&w.routed, &w.pd, &w.wts, used, e, 1)
+    }
+
+    fn layers_step(&mut self, pos: usize) -> Result<(), HipError> {
+        let hp = &self.cpu.hp;
+        let (e, nh, eps) = (hp.n_embd, hp.n_head, hp.eps);
+        let hip = &self.hip;
+        // the rope tables of this position (the full layers carry the frequency factors)
+        let swa_tab = rope_table(pos, hp.n_rot_swa, hp.rope_base_swa, None);
+        let full_tab = rope_table(pos, hp.n_rot, hp.rope_base, self.cpu.rope_freqs());
+        hip.upload_f32(&self.tab_swa, &swa_tab)?;
+        hip.upload_f32(&self.tab_full, &full_tab)?;
+        let w = &mut self.work;
+        for l in &self.layers {
+            let (hd, nkv) = (l.hd, l.nkv);
+            let (n_rot, tab) = if l.swa {
+                (hp.n_rot_swa, &self.tab_swa)
+            } else {
+                (hp.n_rot, &self.tab_full)
+            };
+            hip.rms_norm(&w.x, &l.attn_norm, e, eps, &w.cur)?;
+            Self::mv(hip, w, &l.q, &w.cur, &w.qraw)?;
+            Self::mv(hip, w, &l.k, &w.cur, &w.kraw)?;
+            match &l.v {
+                Some(wv) => Self::mv(hip, w, wv, &w.cur, &w.vraw)?,
+                None => hip.copy_range(&w.kraw, 0, &w.vraw, nkv * hd)?,
+            }
+            hip.rms_norm_fast(&w.qraw, &l.q_norm, hd, eps, &w.q, nh)?;
+            hip.rms_norm_fast(&w.kraw, &l.k_norm, hd, eps, &w.k, nkv)?;
+            hip.rms_norm_fast(&w.vraw, &self.ones, hd, eps, &w.v, nkv)?;
+            hip.rope_neox_tab(&w.q, &w.qr, (nh, hd, n_rot), tab)?;
+            hip.rope_neox_tab(&w.k, &w.kr, (nkv, hd, n_rot), tab)?;
+            hip.kv_append_rows(&w.kr, &w.v, &l.kv.k, &l.kv.v, nkv, hd, pos, 1)?;
+            hip.attention_sink(
+                &w.qr,
+                &l.kv.k,
+                &l.kv.v,
+                &self.neg_sinks,
+                pos + 1,
+                nh,
+                nkv,
+                hd,
+                &w.scores,
+                self.context,
+                &w.att,
+                1,
+                if l.swa { hp.window } else { 0 },
+                1.0,
+            )?;
+            Self::mv(hip, w, &l.o, &w.att, &w.out)?;
+            hip.rms_norm(&w.out, &l.post_norm, e, eps, &w.attn_out)?;
+            hip.add_inplace(&w.attn_out, &w.x, e)?;
+            // the dense branch
+            hip.rms_norm(&w.attn_out, &l.ffn_norm, e, eps, &w.cur)?;
+            Self::mv(hip, w, &l.gate, &w.cur, &w.g)?;
+            Self::mv(hip, w, &l.up, &w.cur, &w.u)?;
+            hip.gelu_mul(&w.g, &w.u, hp.n_ff)?;
+            Self::mv(hip, w, &l.down, &w.g, &w.mlp)?;
+            if let Some(m) = &l.moe {
+                Self::moe(hip, hp, w, m, &w.attn_out)?;
+                hip.rms_norm(&w.routed, &m.post_norm_2, e, eps, &w.moe2)?;
+                hip.rms_norm(&w.mlp, &m.post_norm_1, e, eps, &w.cur)?;
+                hip.add_inplace(&w.cur, &w.moe2, e)?;
+                hip.rms_norm(&w.cur, &l.post_ffw_norm, e, eps, &w.out)?;
+            } else {
+                hip.rms_norm(&w.mlp, &l.post_ffw_norm, e, eps, &w.out)?;
+            }
+            hip.add_inplace(&w.out, &w.attn_out, e)?;
+            if let Some(s) = l.out_scale {
+                hip.scale_all(&w.out, s, e)?;
+            }
+            std::mem::swap(&mut w.x, &mut w.out);
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
+        if self.pos >= self.context {
+            return Err(HipError::Invalid(format!(
+                "context {} is full",
+                self.context
+            )));
+        }
+        let row = self.cpu.embed(token).map_err(model_error)?;
+        self.hip.upload_f32(&self.work.x, &row)?;
+        self.layers_step(self.pos)?;
+        self.pos += 1;
+        if !want_logits {
+            return Ok(Vec::new());
+        }
+        let hp = &self.cpu.hp;
+        let w = &self.work;
+        self.hip
+            .rms_norm(&w.x, &self.out_norm, hp.n_embd, hp.eps, &w.cur)?;
+        Self::mv(&self.hip, w, &self.output, &w.cur, &w.head)?;
+        let mut logits = self.hip.download_f32(&w.head, hp.n_vocab)?;
+        if hp.softcap != 0.0 {
+            let c = hp.softcap;
+            logits.iter_mut().for_each(|v| *v = (*v / c).tanh() * c);
+        }
+        Ok(logits)
+    }
+
+    /// One token: the logits for the next.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a token outside the vocabulary or a full context; any device error.
+    pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, HipError> {
+        self.step(token, true)
+    }
+
+    /// Consumes `tokens` without computing logits (one token at a time).
+    ///
+    /// # Errors
+    /// As [`Self::forward`].
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
+        if self.pos + tokens.len() > self.context {
+            return Err(HipError::Invalid(format!(
+                "context {} is full",
+                self.context
+            )));
+        }
+        for &t in tokens {
+            self.step(t, false)?;
+        }
+        Ok(())
+    }
+
+    /// The whole sequence as one host state.
+    ///
+    /// # Errors
+    /// A device readback error.
+    pub fn slot_state(&self) -> Result<SeqState, HipError> {
+        let mut state = self.cpu.new_state_with(KvFormat::F32);
+        for (il, l) in self.layers.iter().enumerate() {
+            let LayerState::Attn(c) = &mut state.layers[il] else {
+                continue;
+            };
+            let width = l.nkv * l.hd;
+            let k = self.hip.kv_read(&l.kv.k, self.pos, l.nkv, l.hd)?;
+            let v = self.hip.kv_read(&l.kv.v, self.pos, l.nkv, l.hd)?;
+            *c = KvCache {
+                format: KvFormat::F32,
+                k: KvStore::from_f32(KvFormat::F32, &k, width),
+                v: KvStore::values_from_f32(KvFormat::F32, &v, width),
+                index: strata_engine::qsa::IndexCache::default(),
+            };
+        }
+        state.pos = self.pos as u32;
+        Ok(state)
+    }
+
+    /// Installs a state from [`Self::slot_state`] or a decoded slot.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
+    pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
+        let pos = state.pos as usize;
+        if pos > self.context || state.layers.len() != self.layers.len() {
+            return Err(HipError::Invalid(format!(
+                "a state of {pos} positions and {} layers does not fit the context {} and {} layers",
+                state.layers.len(),
+                self.context,
+                self.layers.len()
+            )));
+        }
+        for (il, l) in self.layers.iter().enumerate() {
+            let LayerState::Attn(c) = &state.layers[il] else {
+                return Err(HipError::Invalid(format!(
+                    "layer {il} of the slot is of another kind"
+                )));
+            };
+            let width = l.nkv * l.hd;
+            let (k, v) = (c.k.to_f32(), c.v.to_f32());
+            if k.len() != pos * width || v.len() != pos * width {
+                return Err(HipError::Invalid(format!(
+                    "layer {il}: {} cache values, expected {}",
+                    k.len(),
+                    pos * width
+                )));
+            }
+            self.hip.kv_write(&l.kv.k, KvSide::Keys, &k, l.hd)?;
+            self.hip.kv_write(&l.kv.v, KvSide::Values, &v, l.hd)?;
+        }
+        self.pos = pos;
+        Ok(())
+    }
+
+    /// The KV bytes the sequence holds now, all on the device.
+    #[must_use]
+    pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
+        let bytes: usize = self
+            .layers
+            .iter()
+            .map(|l| self.pos * 2 * l.nkv * l.hd * 4)
+            .sum();
+        strata_engine::attention::KvUsage {
+            device: Some(bytes as u64),
+            host: None,
+        }
+    }
+}
