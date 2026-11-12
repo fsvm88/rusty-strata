@@ -94,3 +94,5 @@ The remaining gpt-oss fusion and the large-pack device runs are recorded as not 
    4-layer Q8_0 file exist locally; the 4-layer file has not been run on the device), moving the head to the device.
 3. `gpt-oss`: built (R005-R007). Open: fewer host round trips per layer, token-batched prefill.
 4. `deepseek4` / `deepseek41`: built as a matvec offload (R008-R010) rather than a hand-split engine: the CPU code is unchanged, so there is no host/device seam to keep in step.
+- **S24-R012 gpt-oss fast-mode device routing** (ADR 0031): in fast mode the decode path of `HipGptOss` adds the router bias, routes (`router_rows`) and applies `swiglu_oai` with the expert biases on the device (`k_swiglu_oai_ids`), leaving one readback per layer (the attention inputs). Tolerance, not bit-identity (`the_fast_mode_routes_and_activates_on_the_device_within_tolerance_of_the_cpu_engine`: worst 4e-6 of scale on the synthetic model); `STRATA_HIP_EXACT=1` keeps the R005 path. **Evidence (one run each, gpt-oss-20b MXFP4, 12288 MiB cap):** decode 62.6 to 76.8 tok/s at 64 context, 38 to 44 at 544. **Not done:** device attention, device prefill routing.
+

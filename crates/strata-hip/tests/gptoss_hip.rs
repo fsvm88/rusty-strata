@@ -69,6 +69,54 @@ fn the_device_engine_is_the_cpu_engine_bit_for_bit_with_f32_and_mxfp4_experts() 
     }
 }
 
+// covers S24-R005, S11-R015
+#[test]
+fn the_fast_mode_routes_and_activates_on_the_device_within_tolerance_of_the_cpu_engine() {
+    // ADR 0031: in fast mode the router (bias, top-k, softmax) and `swiglu_oai` with the expert biases run on the device and the
+    // experts take the native kernels; the logits stay within tolerance of the CPU engine (the device `expf`, the Q8_1 activation
+    // rounding and the top-k softmax computed as a renormalised full softmax are the differences), for F32 and MXFP4 experts.
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let toks: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
+    for mxfp4 in [false, true] {
+        let bytes = common::tiny_gptoss_opts(
+            9,
+            &GptOssOpts {
+                mxfp4,
+                ..GptOssOpts::default()
+            },
+        );
+        with_set(&bytes, |set| {
+            let cpu = GptOss::load(set).unwrap();
+            let mut st = cpu.new_state();
+            let want: Vec<Vec<f32>> = toks
+                .iter()
+                .map(|&t| cpu.forward(&mut st, t).unwrap())
+                .collect();
+            for split in [1, cpu.hp.n_layer] {
+                let hip = Hip::open().unwrap();
+                hip.set_fast_matvec(true);
+                let mut dev = HipGptOss::load_split(hip, set, 64, split).unwrap();
+                let mut worst = 0f32;
+                for (i, &t) in toks.iter().enumerate() {
+                    let got = dev.forward(t).unwrap();
+                    let scale = want[i].iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+                    for (&g, &w) in got.iter().zip(&want[i]) {
+                        worst = worst.max((g - w).abs() / scale);
+                    }
+                }
+                eprintln!("fast gpt-oss mxfp4 {mxfp4}, split {split}: worst relative {worst:e}");
+                assert!(
+                    worst <= 5e-2,
+                    "mxfp4 {mxfp4}, split {split}: worst relative {worst:e}"
+                );
+            }
+        });
+    }
+}
+
 // covers S24-R011
 #[test]
 fn a_chunked_prefill_leaves_the_state_the_cpu_engine_would() {

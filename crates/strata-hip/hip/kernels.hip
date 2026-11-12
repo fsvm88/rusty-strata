@@ -1581,6 +1581,25 @@ __global__ void k_moe_combine(const float* dn, const float* bias, const int32_t*
     }
 }
 
+// gpt-oss `swiglu_oai` of every selected expert slot with the expert biases added first (the CPU engine's
+// `expert_activation`): `gu` holds `used * nff` gate products then `used * nff` up products, `act[s * nff + j]` is the activation
+// of slot `s`. Fast mode only: the device `expf` is not the host libm's.
+__global__ void k_swiglu_oai_ids(const float* gu, const float* gate_b, const float* up_b, const int32_t* ids, int used, int nff,
+                                 float* act) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const int s = blockIdx.y;
+    if (j >= nff) {
+        return;
+    }
+    const size_t eb = size_t(ids[s]) * size_t(nff) + size_t(j);
+    float g = gu[size_t(s) * nff + j] + gate_b[eb];
+    float u = gu[size_t(used + s) * nff + j] + up_b[eb];
+    g = fminf(g, 7.0f);
+    u = fminf(fmaxf(u, -7.0f), 7.0f);
+    const float glu = g / (1.0f + expf(-1.702f * g));
+    act[size_t(s) * nff + j] = glu * (u + 1.0f);
+}
+
 __global__ void k_axpy_weight(float* out, const float* tmp, float w, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -3877,6 +3896,13 @@ int strata_hip_add_inplace(float* a, const float* b, int n, void* stream) {
 int strata_hip_moe_combine(const float* dn, const float* bias, const int32_t* ids, const float* wts,
                            const float* mixed, float* out, int used, int e, void* stream) {
     k_moe_combine<<<(e + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(dn, bias, ids, wts, mixed, out, used, e);
+    return int(hipGetLastError());
+}
+
+int strata_hip_swiglu_oai_ids(const float* gu, const float* gate_b, const float* up_b, const int32_t* ids, int used, int nff,
+                              float* act, void* stream) {
+    k_swiglu_oai_ids<<<dim3((nff + 255) / 256, used), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(gu, gate_b, up_b, ids,
+                                                                                                    used, nff, act);
     return int(hipGetLastError());
 }
 

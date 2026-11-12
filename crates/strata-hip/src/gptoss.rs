@@ -31,6 +31,15 @@ struct DLayer {
     down: Mat,
     /// The down projections' biases, `n_expert * e` (added in the combine kernel).
     down_b: Buffer,
+    /// The fast device routing and activation (ADR 0031): the router bias and the experts' gate and up biases.
+    fast: Option<FastMoe>,
+}
+
+/// The biases the device-side router and `swiglu_oai` read.
+struct FastMoe {
+    router_b: Buffer,
+    gate_b: Buffer,
+    up_b: Buffer,
 }
 
 /// The device head (only when every layer is on the device).
@@ -48,6 +57,8 @@ struct Work {
     mixed: Buffer,
     ffn: Buffer,
     logits_r: Buffer,
+    /// The device router's softmax output (`n_expert`; fast mode).
+    probs: Buffer,
     /// The gate products of every slot (`used * nff`) then the up products (`used * nff`): one readback.
     gu: Buffer,
     /// The selected experts of the token (`used` i32) followed by their routing weights (`used` f32).
@@ -200,6 +211,9 @@ impl<'a> HipGptOss<'a> {
             hp.n_expert,
             hp.n_ff_exp,
         );
+        // fast mode: the router and `swiglu_oai` run on the device (ADR 0031); the routing weights' scale must be 1 (or unset)
+        let device_moe =
+            hip.fast_matvec() && (hp.expert_weights_scale == 0.0 || hp.expert_weights_scale == 1.0);
         let mut layers = Vec::with_capacity(split);
         for il in 0..split {
             let t = |s: &str| format!("blk.{il}.{s}");
@@ -219,6 +233,16 @@ impl<'a> HipGptOss<'a> {
                 up: Mat::load_expert(&hip, set, &t("ffn_up_exps.weight"), e, nff, ne)?,
                 down: Mat::load_expert(&hip, set, &t("ffn_down_exps.weight"), nff, e, ne)?,
                 down_b: f32_buffer_of(&hip, cpu.down_bias(il))?,
+                fast: if device_moe {
+                    let (g, u) = cpu.gate_up_bias(il);
+                    Some(FastMoe {
+                        router_b: f32_buffer_of(&hip, cpu.router_bias(il))?,
+                        gate_b: f32_buffer_of(&hip, g)?,
+                        up_b: f32_buffer_of(&hip, u)?,
+                    })
+                } else {
+                    None
+                },
             });
         }
         let head = if split == hp.n_layer {
@@ -240,6 +264,7 @@ impl<'a> HipGptOss<'a> {
             mixed: f(e)?,
             ffn: f(e)?,
             logits_r: f(ne)?,
+            probs: f(ne)?,
             gu: f(used * 2 * nff)?,
             ids: hip.alloc(used * 8)?,
             act: f(used * nff)?,
@@ -332,7 +357,7 @@ impl<'a> HipGptOss<'a> {
         x: &Buffer,
         y: &Buffer,
     ) -> Result<(), HipError> {
-        if m.wants_q8_0() {
+        if m.wants_q8_0_matvec() {
             hip.quantize_q8_0(x, &w.q8d, &w.q8s, m.cols)?;
         }
         m.matvec(hip, expert, x, Some((&w.q8d, &w.q8s)), y)
@@ -368,7 +393,10 @@ impl<'a> HipGptOss<'a> {
         let w = &mut self.work;
         for (il, layer) in self.layers.iter().enumerate() {
             hip.rms_norm(&w.x, &layer.attn_norm, e, eps, &w.cur)?;
-            if layer.q.wants_q8_0() || layer.k.wants_q8_0() || layer.v.wants_q8_0() {
+            if layer.q.wants_q8_0_matvec()
+                || layer.k.wants_q8_0_matvec()
+                || layer.v.wants_q8_0_matvec()
+            {
                 hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, e)?;
             }
             Self::mv_pre(hip, w, &layer.q, None, &w.cur, &view(&w.qkv, 0, qd))?;
@@ -389,48 +417,87 @@ impl<'a> HipGptOss<'a> {
             hip.add_inplace(&w.mixed, &w.x, e)?;
             hip.rms_norm(&w.mixed, &layer.post_norm, e, eps, &w.cur)?;
             Self::mv(hip, w, &layer.router, None, &w.cur, &w.logits_r)?;
-            let raw = hip.download_f32(&w.logits_r, hp.n_expert)?;
-            let (sel, weights) = self.cpu.route_logits(il, &raw);
-            let used = sel.len();
-            let ids: Vec<u8> = sel
-                .iter()
-                .flat_map(|&ex| (ex as i32).to_le_bytes())
-                .chain(weights.iter().flat_map(|wt| wt.to_le_bytes()))
-                .collect();
-            hip.upload(&w.ids, &ids)?;
-            if layer.gate.wants_q8_0() || layer.up.wants_q8_0() {
-                hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, e)?;
+            let used = hp.n_expert_used;
+            if let Some(fm) = &layer.fast {
+                // fast mode (ADR 0031): bias, top-k, softmax and the activation all on the device, no readback until the next layer's
+                // attention. Softmax over the top-k logits equals the renormalised full softmax the device router computes.
+                hip.add_inplace(&w.logits_r, &fm.router_b, hp.n_expert)?;
+                hip.router_rows(
+                    &w.logits_r,
+                    hp.n_expert,
+                    used,
+                    true,
+                    &w.probs,
+                    &view(&w.ids, 0, used),
+                    &view(&w.ids, used, used),
+                    1,
+                )?;
+                if layer.gate.wants_q8_0_ids() || layer.up.wants_q8_0_ids() {
+                    hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, e)?;
+                }
+                let q8 = Some((&w.q8d, &w.q8s));
+                layer.gate.matvec_slots(
+                    hip,
+                    &w.ids,
+                    &w.cur,
+                    q8,
+                    None,
+                    &view(&w.gu, 0, used * nff),
+                    used,
+                )?;
+                layer.up.matvec_slots(
+                    hip,
+                    &w.ids,
+                    &w.cur,
+                    q8,
+                    None,
+                    &view(&w.gu, used * nff, used * nff),
+                    used,
+                )?;
+                hip.swiglu_oai_ids(&w.gu, &fm.gate_b, &fm.up_b, &w.ids, used, nff, &w.act)?;
+            } else {
+                let raw = hip.download_f32(&w.logits_r, hp.n_expert)?;
+                let (sel, weights) = self.cpu.route_logits(il, &raw);
+                let ids: Vec<u8> = sel
+                    .iter()
+                    .flat_map(|&ex| (ex as i32).to_le_bytes())
+                    .chain(weights.iter().flat_map(|wt| wt.to_le_bytes()))
+                    .collect();
+                hip.upload(&w.ids, &ids)?;
+                if layer.gate.wants_q8_0() || layer.up.wants_q8_0() {
+                    hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, e)?;
+                }
+                // every slot's gate in one launch and every slot's up in one (the single activation row is broadcast)
+                let q8 = Some((&w.q8d, &w.q8s));
+                layer.gate.matvec_slots(
+                    hip,
+                    &w.ids,
+                    &w.cur,
+                    q8,
+                    None,
+                    &view(&w.gu, 0, used * nff),
+                    used,
+                )?;
+                layer.up.matvec_slots(
+                    hip,
+                    &w.ids,
+                    &w.cur,
+                    q8,
+                    None,
+                    &view(&w.gu, used * nff, used * nff),
+                    used,
+                )?;
+                let gu = hip.download_f32(&w.gu, used * 2 * nff)?;
+                let mut acts = Vec::with_capacity(used * nff);
+                for (slot, &ex) in sel.iter().enumerate() {
+                    let g = &gu[slot * nff..(slot + 1) * nff];
+                    let u = &gu[(used + slot) * nff..(used + slot + 1) * nff];
+                    acts.extend(self.cpu.expert_activation(il, ex, g, u));
+                }
+                hip.upload_f32(&w.act, &acts)?;
             }
-            // every slot's gate in one launch and every slot's up in one (the single activation row is broadcast)
-            let q8 = Some((&w.q8d, &w.q8s));
-            layer.gate.matvec_slots(
-                hip,
-                &w.ids,
-                &w.cur,
-                q8,
-                None,
-                &view(&w.gu, 0, used * nff),
-                used,
-            )?;
-            layer.up.matvec_slots(
-                hip,
-                &w.ids,
-                &w.cur,
-                q8,
-                None,
-                &view(&w.gu, used * nff, used * nff),
-                used,
-            )?;
-            let gu = hip.download_f32(&w.gu, used * 2 * nff)?;
-            let mut acts = Vec::with_capacity(used * nff);
-            for (slot, &ex) in sel.iter().enumerate() {
-                let g = &gu[slot * nff..(slot + 1) * nff];
-                let u = &gu[(used + slot) * nff..(used + slot + 1) * nff];
-                acts.extend(self.cpu.expert_activation(il, ex, g, u));
-            }
-            hip.upload_f32(&w.act, &acts)?;
             // every slot's activation quantised in one launch (rows are whole 32-blocks), every slot's down in one launch
-            if layer.down.wants_q8_0() {
+            if layer.down.wants_q8_0_ids() {
                 hip.quantize_q8_0(&w.act, &w.q8ad, &w.q8as, used * nff)?;
             }
             layer.down.matvec_rows(

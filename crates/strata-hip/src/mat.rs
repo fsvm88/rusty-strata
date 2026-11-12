@@ -816,6 +816,18 @@ impl Mat {
         )
     }
 
+    /// [`Self::wants_q8_0`] for a call of [`Self::matvec`] on one token: false when the fast native kernel (its own Q8_1
+    /// activation) takes the call.
+    pub(crate) fn wants_q8_0_matvec(&self) -> bool {
+        self.wants_q8_0() && !self.fast.as_ref().is_some_and(|f| f.plain.is_some())
+    }
+
+    /// [`Self::wants_q8_0`] for the expert-indexed launches ([`Self::matvec_slots`], [`Self::matvec_rows`] with expert ids): false
+    /// when the fast expert-indexed native kernel takes them.
+    pub(crate) fn wants_q8_0_ids(&self) -> bool {
+        self.wants_q8_0() && !self.fast.as_ref().is_some_and(|f| f.ids.is_some())
+    }
+
     /// Whether the batched matvec quantises its input to Q8_K (the K-quant and IQ kinds with scratch).
     pub(crate) fn wants_q8_k(&self) -> bool {
         !matches!(

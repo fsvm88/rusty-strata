@@ -785,6 +785,16 @@ unsafe extern "C" {
         e: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_swiglu_oai_ids(
+        gu: *const f32,
+        gate_b: *const f32,
+        up_b: *const f32,
+        ids: *const i32,
+        used: c_int,
+        nff: c_int,
+        act: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_axpy_weight(
         out: *mut f32,
         tmp: *const f32,

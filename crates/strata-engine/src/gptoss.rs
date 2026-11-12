@@ -520,6 +520,19 @@ impl<'a> GptOss<'a> {
         g.iter().zip(&u).map(|(&g, &u)| swiglu_oai(g, u)).collect()
     }
 
+    /// Layer `il`'s router bias (`n_expert` values), for a device that routes itself.
+    #[must_use]
+    pub fn router_bias(&self, il: usize) -> &[f32] {
+        &self.layers[il].router_b
+    }
+
+    /// Layer `il`'s experts' gate and up biases (`n_expert * n_ff_exp` values each, expert-major), for a device that
+    /// applies `swiglu_oai` itself.
+    #[must_use]
+    pub fn gate_up_bias(&self, il: usize) -> (&[f32], &[f32]) {
+        (&self.layers[il].gate_b, &self.layers[il].up_b)
+    }
+
     /// Layer `il`'s down-projection biases, `n_expert * n_embd` values (expert-major), for a device that adds them itself.
     #[must_use]
     pub fn down_bias(&self, il: usize) -> &[f32] {

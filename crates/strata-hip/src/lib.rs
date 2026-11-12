@@ -2395,6 +2395,38 @@ impl Hip {
         })
     }
 
+    /// The `gpt-oss` expert activation of every slot of one token, fast mode only (the device `expf`): `gu` holds `used * nff` gate
+    /// products then `used * nff` up products, the biases `gate_b`/`up_b` (`n_expert * nff`) of the expert `ids[slot]` are added, then
+    /// `swiglu_oai` (limit 7, alpha 1.702) gives `act[slot * nff + j]`.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn swiglu_oai_ids(
+        &self,
+        gu: &Buffer,
+        gate_b: &Buffer,
+        up_b: &Buffer,
+        ids: &Buffer,
+        used: usize,
+        nff: usize,
+        act: &Buffer,
+    ) -> Result<(), HipError> {
+        // SAFETY: `gu` holds `2 * used * nff` values, the biases `n_expert * nff`, `ids` `used` expert ids, `act` `used * nff`.
+        check("swiglu_oai_ids", unsafe {
+            ffi::strata_hip_swiglu_oai_ids(
+                gu.ptr.cast(),
+                gate_b.ptr.cast(),
+                up_b.ptr.cast(),
+                ids.ptr.cast(),
+                used as i32,
+                nff as i32,
+                act.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
     /// `out += tmp * w`.
     ///
     /// # Errors
