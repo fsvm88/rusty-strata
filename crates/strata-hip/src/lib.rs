@@ -3282,15 +3282,9 @@ impl Hip {
         n_swa: usize,
         attn_scale: f32,
     ) -> Result<(), HipError> {
-        if kc.packed
-            || vc.packed
-            || hd < 4
-            || !hd.is_multiple_of(4)
-            || hd > 256
-            || !n_head.is_multiple_of(nkv)
-        {
+        if hd < 4 || !hd.is_multiple_of(4) || hd > 256 || !n_head.is_multiple_of(nkv) {
             return Err(HipError::Invalid(
-                "the sink attention needs f32 caches, a head size that is a multiple of 4 up to 256 and whole kv groups"
+                "the sink attention needs a head size that is a multiple of 4 up to 256 and whole kv groups"
                     .into(),
             ));
         }
@@ -3305,7 +3299,10 @@ impl Hip {
         } else {
             n_pos0 + rows - 1
         };
-        if self.attn_split_ok(n_pos0 + rows - 1, n_eff, hd, score_stride) {
+        if !kc.packed
+            && !vc.packed
+            && self.attn_split_ok(n_pos0 + rows - 1, n_eff, hd, score_stride)
+        {
             return self.attention_split(
                 (q, kc, vc),
                 (Some(sinks), None),
@@ -3333,6 +3330,10 @@ impl Hip {
                 rows as i32,
                 n_swa as i32,
                 attn_scale,
+                kc.read_mode(),
+                vc.read_mode(),
+                kc.scale_ptr(),
+                vc.scale_ptr(),
                 self.stream,
             )
         })

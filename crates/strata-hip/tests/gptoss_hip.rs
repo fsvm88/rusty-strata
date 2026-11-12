@@ -273,3 +273,65 @@ fn the_split_plan_counts_every_uploaded_byte_of_a_layer_including_the_down_biase
         );
     });
 }
+
+// covers S24-R024
+#[test]
+fn the_device_attention_runs_packed_kv_formats_like_the_cpu_engine() {
+    // ADR 0036 addendum: a packed KV cache (f16, int8, q4, int8 keys with q4 values) no longer sends the layers to the host core; the sink
+    // attention reads it through the same dequantisation as the CPU engine's `KvStore::read`. Prefill, a slot round trip and a rollback.
+    use strata_engine::attention::KvFormat;
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let toks: Vec<u32> = (0..44).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
+    let bytes = common::tiny_gptoss_opts(9, &GptOssOpts::default());
+    with_set(&bytes, |set| {
+        let cpu = GptOss::load(set).unwrap();
+        for (codes, fmt) in [
+            ((1, 1), KvFormat::F16),
+            ((2, 2), KvFormat::Int8),
+            ((3, 3), KvFormat::Q4),
+            ((2, 3), KvFormat::K8V4),
+        ] {
+            let mut st = cpu.new_state_with(fmt);
+            let want: Vec<Vec<f32>> = toks
+                .iter()
+                .map(|&t| cpu.forward(&mut st, t).unwrap())
+                .collect();
+            let close = |got: &[f32], want: &[f32], what: &str| {
+                let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+                let worst = got
+                    .iter()
+                    .zip(want)
+                    .map(|(g, w)| (g - w).abs() / scale)
+                    .fold(0f32, f32::max);
+                eprintln!("gpt-oss {fmt:?} {what}: worst relative {worst:e}");
+                assert!(worst <= 5e-2, "{fmt:?}, {what}: worst relative {worst:e}");
+            };
+            let open = || {
+                let hip = Hip::open().unwrap();
+                hip.set_fast_matvec(true);
+                hip.set_kv_format(codes.0, codes.1);
+                HipGptOss::load_split(hip, set, 64, cpu.hp.n_layer).unwrap()
+            };
+            let mut dev = open();
+            dev.prefill(&toks[..37]).unwrap();
+            assert!(
+                dev.kv_usage().device.is_some_and(|d| d > 0),
+                "{fmt:?} stays on the device"
+            );
+            let saved = dev.slot_state().unwrap();
+            let mut other = open();
+            other.install_slot_state(saved).unwrap();
+            for i in 37..40 {
+                close(&other.forward(toks[i]).unwrap(), &want[i], "restored");
+                close(&dev.forward(toks[i]).unwrap(), &want[i], "prefilled");
+            }
+            dev.truncate_to(30).unwrap();
+            for i in 30..44 {
+                close(&dev.forward(toks[i]).unwrap(), &want[i], "rolled back");
+            }
+        }
+    });
+}

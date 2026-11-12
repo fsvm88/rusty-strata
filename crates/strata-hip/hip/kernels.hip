@@ -351,6 +351,17 @@ __device__ __forceinline__ float kv_get(const unsigned char* base, const float* 
     return fmul(fadd(float(nib), -8.0f), scale[row]);
 }
 
+// Four consecutive values of a KV head row (`row` = cell * kv_heads + head): a float4 load from an f32 cache, or four packed reads (`mode` >= 10 is
+// the packed code + 10, see `kv_get`).
+__device__ __forceinline__ float4 kv_load4(const float* base, const float* scale, int mode, size_t row, int lane, int hd) {
+    if (mode < 10) {
+        return *reinterpret_cast<const float4*>(base + row * size_t(hd) + size_t(4 * lane));
+    }
+    const unsigned char* u = reinterpret_cast<const unsigned char*>(base);
+    return make_float4(kv_get(u, scale, row, 4 * lane, hd, mode - 10), kv_get(u, scale, row, 4 * lane + 1, hd, mode - 10),
+                       kv_get(u, scale, row, 4 * lane + 2, hd, mode - 10), kv_get(u, scale, row, 4 * lane + 3, hd, mode - 10));
+}
+
 // The same dot with a stride on `a` (the attention V columns over the KV cache).
 __device__ float dot_f32_order_strided(const float* a, int stride, const float* b, int n) {
     const int np = n & ~31;
@@ -2137,7 +2148,8 @@ __global__ void k_moe_combine_rows(const float* dn, const float* bias, const int
 // only the newest `n_swa` when `n_swa > 0` (the sliding window). The softmax runs over the scores and the head's sink logit; the sink takes
 // probability mass and adds no value row. f32 caches only; the float order is the parallel one, not the CPU engine's.
 __global__ void k_attention_sink(const float* q_all, const float* kc, const float* vc, const float* sinks, int n_pos0, int n_head,
-                                 int nkv, int hd, float* scores, int score_stride, float* out_all, int n_swa, float attn_scale) {
+                                 int nkv, int hd, float* scores, int score_stride, float* out_all, int n_swa, float attn_scale, int kmode, int vmode,
+                                 const float* kscale, const float* vscale) {
     const int h = blockIdx.x;
     const int row = blockIdx.y;
     const int t = threadIdx.x;
@@ -2161,10 +2173,10 @@ __global__ void k_attention_sink(const float* q_all, const float* kc, const floa
     }
     __syncthreads();
     for (int p = t; p < n; p += nt) {
-        const float4* krow = reinterpret_cast<const float4*>(kc + (size_t(lo + p) * nkv + kvh) * size_t(hd));
+        const size_t krow = size_t(lo + p) * nkv + kvh;
         float s0 = 0.0f, s1 = 0.0f;
         for (int i = 0; i < lanes; ++i) {
-            const float4 k4 = krow[i];
+            const float4 k4 = kv_load4(kc, kscale, kmode, krow, i, hd);
             const float4 q4 = qs[i];
             s0 += q4.x * k4.x + q4.y * k4.y;
             s1 += q4.z * k4.z + q4.w * k4.w;
@@ -2208,13 +2220,12 @@ __global__ void k_attention_sink(const float* q_all, const float* kc, const floa
     const int g = t / lanes;
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (g < groups) {
-        const float* vbase = vc + size_t(kvh) * hd + 4 * l;
         int p = g;
         for (; p + 3 * groups < n; p += 4 * groups) {
-            const float4 v0 = *reinterpret_cast<const float4*>(vbase + size_t(lo + p) * cell_w);
-            const float4 v1 = *reinterpret_cast<const float4*>(vbase + size_t(lo + p + groups) * cell_w);
-            const float4 v2 = *reinterpret_cast<const float4*>(vbase + size_t(lo + p + 2 * groups) * cell_w);
-            const float4 v3 = *reinterpret_cast<const float4*>(vbase + size_t(lo + p + 3 * groups) * cell_w);
+            const float4 v0 = kv_load4(vc, vscale, vmode, size_t(lo + p) * nkv + kvh, l, hd);
+            const float4 v1 = kv_load4(vc, vscale, vmode, size_t(lo + p + groups) * nkv + kvh, l, hd);
+            const float4 v2 = kv_load4(vc, vscale, vmode, size_t(lo + p + 2 * groups) * nkv + kvh, l, hd);
+            const float4 v3 = kv_load4(vc, vscale, vmode, size_t(lo + p + 3 * groups) * nkv + kvh, l, hd);
             const float w0 = sc[p], w1 = sc[p + groups], w2 = sc[p + 2 * groups], w3 = sc[p + 3 * groups];
             acc.x += w0 * v0.x + w1 * v1.x + w2 * v2.x + w3 * v3.x;
             acc.y += w0 * v0.y + w1 * v1.y + w2 * v2.y + w3 * v3.y;
@@ -2222,7 +2233,7 @@ __global__ void k_attention_sink(const float* q_all, const float* kc, const floa
             acc.w += w0 * v0.w + w1 * v1.w + w2 * v2.w + w3 * v3.w;
         }
         for (; p < n; p += groups) {
-            const float4 v0 = *reinterpret_cast<const float4*>(vbase + size_t(lo + p) * cell_w);
+            const float4 v0 = kv_load4(vc, vscale, vmode, size_t(lo + p) * nkv + kvh, l, hd);
             const float w0 = sc[p];
             acc.x += w0 * v0.x;
             acc.y += w0 * v0.y;
@@ -4814,12 +4825,13 @@ int strata_hip_mla_attention(const float* qa, const float* qpe, const float* kc,
 
 // `hd` must be a multiple of 4 and at most 256 (float4 lanes); the caller checks.
 int strata_hip_attention_sink(const float* q, const float* kc, const float* vc, const float* sinks, int n_pos0, int n_head, int nkv,
-                              int hd, float* scores, int score_stride, float* out, int rows, int n_swa, float attn_scale, void* stream) {
+                              int hd, float* scores, int score_stride, float* out, int rows, int n_swa, float attn_scale, int kmode, int vmode,
+                              const float* kscale, const float* vscale, void* stream) {
     if (rows < 1 || hd < 4 || hd % 4 != 0 || hd > 256 || score_stride < n_pos0 + rows - 1) {
         return int(hipErrorInvalidValue);
     }
     k_attention_sink<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
-        q, kc, vc, sinks, n_pos0, n_head, nkv, hd, scores, score_stride, out, n_swa, attn_scale);
+        q, kc, vc, sinks, n_pos0, n_head, nkv, hd, scores, score_stride, out, n_swa, attn_scale, kmode, vmode, kscale, vscale);
     return int(hipGetLastError());
 }
 

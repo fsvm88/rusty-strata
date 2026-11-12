@@ -251,7 +251,6 @@ impl<'a> HipGptOss<'a> {
         // prefill scores (16 rows x heads x context f32) under 256 MiB
         let device_attn = device_moe
             && hip.kv_window().is_none()
-            && hip.kv_format_codes() == (0, 0)
             && hp.head_dim.is_multiple_of(4)
             && hp.head_dim <= 256
             && CHUNK * hp.n_head * context * 4 <= 256 << 20;

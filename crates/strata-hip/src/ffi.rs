@@ -810,6 +810,10 @@ unsafe extern "C" {
         rows: c_int,
         n_swa: c_int,
         attn_scale: f32,
+        kmode: c_int,
+        vmode: c_int,
+        kscale: *const f32,
+        vscale: *const f32,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_route_ds2(

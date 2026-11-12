@@ -43,5 +43,14 @@ prompt, 12288 MiB cap, 3 reps):** prefill 2610 (tiled f32) to 3400 tok/s (1825 b
 the prefill) was tried and gave no gain at 2048 tokens; reverted. Not done: staging the value tile in LDS (the B fragment of P V is 8 scalar
 strided loads per lane), which is the likely next win.
 
+## Addendum: packed KV on gpt-oss (same day)
+`k_attention_sink` now reads packed caches (f16, int8, q4, k8v4) through the CPU engine's dequantisation (`kv_get`, via `kv_load4`), and
+`HipGptOss` no longer requires an f32 cache for its device attention, so `--kv f16|int8|q4_0|k8v4` keeps the layers on the device (they ran on
+the host core before). The split and tiled kernels stay f32-only: a packed cache uses the sink kernel at any length. Test
+`the_device_attention_runs_packed_kv_formats_like_the_cpu_engine` (S24-R024; prefill, slot round trip, rollback against the CPU engine with the
+same format: worst 1.5e-5 of scale, threshold 5e-2). **Evidence (gpt-oss-20b MXFP4, 12288 MiB cap, 2048-token prompt, 1 rep):** `--kv f16`
+decode 14.1 to 93.6 tok/s, prefill 29 to 602; `--kv int8` decode 13.6 to 90.9, prefill 27 to 612 (f32 KV: 121 / 966). deepseek2's MLA latent cache
+stays f32-only.
+
 ## Not done
 The MLA split kernels (`k_mla_attn_part`) already have their own split; the MLA prompt attention is not matrix-core.
