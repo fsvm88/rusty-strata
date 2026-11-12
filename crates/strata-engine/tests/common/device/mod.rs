@@ -57,7 +57,7 @@ pub fn kquant_rows(rng: &mut Rng, ty: GgmlType, rows: usize, cols: usize, scale:
         | GgmlType::Iq3Xxs
         | GgmlType::Iq3S
         | GgmlType::Iq4Xs => &[0],
-        GgmlType::Iq1M => &[],
+        GgmlType::Iq1M | GgmlType::Mxfp4 => &[],
         GgmlType::Q4K | GgmlType::Q5K => &[0, 2],
         GgmlType::Q6K => &[208],
         GgmlType::Q2K => &[80, 82],
@@ -77,6 +77,10 @@ pub fn kquant_rows(rng: &mut Rng, ty: GgmlType, rows: usize, cols: usize, scale:
             let d = if rng.byte() & 1 == 0 { mag } else { -mag };
             out[start + at..start + at + 2]
                 .copy_from_slice(&strata_gguf::f32_to_f16(d).to_le_bytes());
+        }
+        if ty == GgmlType::Mxfp4 {
+            // the E8M0 scale byte: 2^(e - 127) with e near 127, never 0 or 255 (NaN)
+            out[start] = 120 + (rng.byte() % 8);
         }
         if ty == GgmlType::Iq1M {
             let mag = scale * (0.5 + 0.5 * rng.unit().abs());

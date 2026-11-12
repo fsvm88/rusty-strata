@@ -196,6 +196,43 @@ fn the_vendored_quantised_matvecs_run_every_supported_kind() {
     }
 }
 
+// covers S11-R015
+#[test]
+fn the_native_mxfp4_matvec_agrees_with_the_cpu_engine() {
+    // MXFP4 has no model fixture (CPU engine only), so the rows are random blocks with a sane E8M0 scale: the native kernel
+    // against the CPU matvec, within the Q8_1 activation rounding.
+    use common::{Rng, kquant_rows};
+    use strata_engine::linear::Matrix;
+    use strata_hip::{f32_buffer, f32_buffer_of};
+    let Some(hip) = hip_or_skip_device_named("the_native_mxfp4_matvec_agrees_with_the_cpu_engine")
+    else {
+        return;
+    };
+    assert!(Hip::mmvq_supported(GgmlType::Mxfp4));
+    let (cols, rows) = (512usize, 128usize);
+    let mut rng = Rng::new(0x6d78_6670);
+    let data = kquant_rows(&mut rng, GgmlType::Mxfp4, rows, cols, 1.0);
+    let m = Matrix::new(&data, GgmlType::Mxfp4, rows, cols).expect("matrix");
+    let x: Vec<f32> = (0..cols).map(|_| rng.unit() * 2.0).collect();
+    let mut want = vec![0f32; rows];
+    m.matvec(&x, &mut want);
+    let wb = hip.buffer(&data).expect("w");
+    let xb = f32_buffer_of(&hip, &x).expect("x");
+    let yb = f32_buffer(&hip, rows).expect("y");
+    let scratch = hip.alloc(Hip::q8_1_bytes(cols, 1)).expect("scratch");
+    hip.mmvq_f32(GgmlType::Mxfp4, &wb, &xb, &scratch, &yb, cols, rows, 1)
+        .expect("native matvec");
+    let got = hip.download_f32(&yb, rows).expect("download");
+    let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+    let worst = got
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| (a - b).abs() / scale)
+        .fold(0f32, f32::max);
+    eprintln!("native MXFP4: worst relative {worst:e}");
+    assert!(worst <= 2e-2, "MXFP4: worst relative {worst:e}");
+}
+
 // covers S19-R107
 /// The expert-bucketed chunk path (K-quant experts: one expert block read per tile of pairs) against the token-by-token
 /// rows, bit for bit, over a 19-token prompt (a 16-row chunk and a 3-row chunk). Q2_K experts are the control: they take
@@ -422,6 +459,7 @@ fn the_expert_indexed_launch_equals_the_per_expert_native_launch() {
         GgmlType::Iq3S,
         GgmlType::Iq1M,
         GgmlType::Q2K,
+        GgmlType::Mxfp4,
     ] {
         assert!(Hip::mmvq_ids_supported(kind), "{}", kind.name());
         let data = kquant_rows(&mut rng, kind, rows * ne, cols, 0.05);
