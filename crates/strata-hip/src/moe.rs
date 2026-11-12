@@ -1441,6 +1441,7 @@ impl HipMoe<'_> {
                         &c.att,
                         n,
                         0,
+                        0.0,
                     )?,
                     _ => hip.attention_rows(
                         &c.q,

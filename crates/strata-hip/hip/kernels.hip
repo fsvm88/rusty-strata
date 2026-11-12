@@ -1823,6 +1823,82 @@ __global__ void k_route_ds2(const float* logits_all, const float* bias, int n, i
     }
 }
 
+// Mamba2 mixer of one token (ADR 0035; the engine's `Mamba2Weights::token`). `zxbcdt` is the input projection `[z (di) | xBC (cd) | dt (nh)]`.
+// 1. causal depthwise convolution over the window and the new `xBC`, optional bias, SiLU into `conv_out` (cd), the window slid by one.
+__global__ void k_mamba2_conv(const float* zxbcdt, const float* conv_w, const float* conv_b, float* state, float* conv_out, int di, int cd,
+                              int kernel) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= cd) {
+        return;
+    }
+    const float xbc = zxbcdt[di + ch];
+    float acc = 0.0f;
+    for (int k = 0; k < kernel - 1; ++k) {
+        acc += state[size_t(k) * cd + ch] * conv_w[size_t(ch) * kernel + k];
+    }
+    acc += xbc * conv_w[size_t(ch) * kernel + kernel - 1];
+    if (conv_b != nullptr) {
+        acc += conv_b[ch];
+    }
+    conv_out[ch] = acc / (1.0f + expf(-acc));
+    for (int k = 0; k + 2 < kernel; ++k) {
+        state[size_t(k) * cd + ch] = state[size_t(k + 1) * cd + ch];
+    }
+    state[size_t(kernel - 2) * cd + ch] = xbc;
+}
+
+// 2. the selective state update per (head, dim) with a scalar decay per head, the output `silu(z) * (y + x * D)` into `y` (di).
+__global__ void k_mamba2_scan(const float* zxbcdt, const float* conv_out, const float* dt_b, const float* a, const float* dd, float* s,
+                              float* y, int di, int cd, int ds, int nh, int ng) {
+    const int ii = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ii >= di) {
+        return;
+    }
+    const int hd = di / nh;
+    const int h = ii / hd;
+    const float dt = zxbcdt[di + cd + h] + dt_b[h];
+    const float dt_sp = dt > 20.0f ? dt : logf(1.0f + expf(dt));
+    const float da = expf(dt_sp * a[h]);
+    const int g = h / (nh / ng);
+    const float* b = conv_out + di + size_t(g) * ds;
+    const float* c = conv_out + di + size_t(ng) * ds + size_t(g) * ds;
+    const float x = conv_out[ii];
+    const float x_dt = x * dt_sp;
+    float* st = s + size_t(ii) * ds;
+    float sum = 0.0f;
+    for (int j = 0; j < ds; ++j) {
+        const float v = st[j] * da + b[j] * x_dt;
+        st[j] = v;
+        sum += v * c[j];
+    }
+    const float z = zxbcdt[ii];
+    y[ii] = (z / (1.0f + expf(-z))) * (sum + x * dd[h]);
+}
+
+// 3. the grouped RMS norm: block per group of `gw` values.
+__global__ void k_group_rms_norm(const float* y, const float* w, float* out, int gw, float eps) {
+    const int g = blockIdx.x;
+    const int t = threadIdx.x;
+    __shared__ float red[256];
+    float ss = 0.0f;
+    for (int i = t; i < gw; i += blockDim.x) {
+        const float v = y[size_t(g) * gw + i];
+        ss += v * v;
+    }
+    red[t] = ss;
+    __syncthreads();
+    for (int s2 = blockDim.x / 2; s2 > 0; s2 >>= 1) {
+        if (t < s2) {
+            red[t] += red[t + s2];
+        }
+        __syncthreads();
+    }
+    const float scale = rsqrtf(red[0] / float(gw) + eps);
+    for (int i = t; i < gw; i += blockDim.x) {
+        out[size_t(g) * gw + i] = y[size_t(g) * gw + i] * scale * w[size_t(g) * gw + i];
+    }
+}
+
 // `lfm2moe` short convolution of one token (ADR 0035): `bcx` is the in-projection `[b | c | x]` (3 * e), `state` the window of the last
 // `l - 1` values of `b * x` per channel (`[k][e]`, oldest first), `conv_w` `l` taps per channel (channel-major). `y[ch] = c * (window . taps +
 // b * x * last tap)`; the window then slides by one position (each channel's column in place).
@@ -1883,7 +1959,7 @@ __global__ void k_moe_combine_rows(const float* dn, const float* bias, const int
 // only the newest `n_swa` when `n_swa > 0` (the sliding window). The softmax runs over the scores and the head's sink logit; the sink takes
 // probability mass and adds no value row. f32 caches only; the float order is the parallel one, not the CPU engine's.
 __global__ void k_attention_sink(const float* q_all, const float* kc, const float* vc, const float* sinks, int n_pos0, int n_head,
-                                 int nkv, int hd, float* scores, int score_stride, float* out_all, int n_swa) {
+                                 int nkv, int hd, float* scores, int score_stride, float* out_all, int n_swa, float attn_scale) {
     const int h = blockIdx.x;
     const int row = blockIdx.y;
     const int t = threadIdx.x;
@@ -1899,7 +1975,7 @@ __global__ void k_attention_sink(const float* q_all, const float* kc, const floa
     __shared__ float red[256];
     __shared__ float4 pv[256];
     __shared__ float4 qs[64];  // the query row (hd <= 256)
-    const float scale = 1.0f / sqrtf(float(hd));
+    const float scale = attn_scale != 0.0f ? attn_scale : 1.0f / sqrtf(float(hd));
     const size_t cell_w = size_t(nkv) * size_t(hd);
     const int lanes = hd / 4;
     for (int i = t; i < lanes; i += nt) {
@@ -4088,12 +4164,12 @@ int strata_hip_mla_attention(const float* qa, const float* qpe, const float* kc,
 
 // `hd` must be a multiple of 4 and at most 256 (float4 lanes); the caller checks.
 int strata_hip_attention_sink(const float* q, const float* kc, const float* vc, const float* sinks, int n_pos0, int n_head, int nkv,
-                              int hd, float* scores, int score_stride, float* out, int rows, int n_swa, void* stream) {
+                              int hd, float* scores, int score_stride, float* out, int rows, int n_swa, float attn_scale, void* stream) {
     if (rows < 1 || hd < 4 || hd % 4 != 0 || hd > 256 || score_stride < n_pos0 + rows - 1) {
         return int(hipErrorInvalidValue);
     }
     k_attention_sink<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
-        q, kc, vc, sinks, n_pos0, n_head, nkv, hd, scores, score_stride, out, n_swa);
+        q, kc, vc, sinks, n_pos0, n_head, nkv, hd, scores, score_stride, out, n_swa, attn_scale);
     return int(hipGetLastError());
 }
 
@@ -4575,6 +4651,32 @@ int strata_hip_swiglu_oai_ids(const float* gu, const float* gate_b, const float*
                               float* act, void* stream) {
     k_swiglu_oai_ids<<<dim3((nff + 255) / 256, used), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(gu, gate_b, up_b, ids,
                                                                                                     used, nff, act);
+    return int(hipGetLastError());
+}
+
+int strata_hip_mamba2_conv(const float* zxbcdt, const float* conv_w, const float* conv_b, float* state, float* conv_out, int di, int cd,
+                           int kernel, void* stream) {
+    if (cd < 1 || kernel < 2) {
+        return int(hipErrorInvalidValue);
+    }
+    k_mamba2_conv<<<(cd + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(zxbcdt, conv_w, conv_b, state, conv_out, di, cd, kernel);
+    return int(hipGetLastError());
+}
+
+int strata_hip_mamba2_scan(const float* zxbcdt, const float* conv_out, const float* dt_b, const float* a, const float* dd, float* s, float* y,
+                           int di, int cd, int ds, int nh, int ng, void* stream) {
+    if (di < 1 || nh < 1 || ng < 1 || di % nh != 0 || nh % ng != 0) {
+        return int(hipErrorInvalidValue);
+    }
+    k_mamba2_scan<<<(di + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(zxbcdt, conv_out, dt_b, a, dd, s, y, di, cd, ds, nh, ng);
+    return int(hipGetLastError());
+}
+
+int strata_hip_group_rms_norm(const float* y, const float* w, float* out, int gw, int ng, float eps, void* stream) {
+    if (gw < 1 || ng < 1) {
+        return int(hipErrorInvalidValue);
+    }
+    k_group_rms_norm<<<ng, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(y, w, out, gw, eps);
     return int(hipGetLastError());
 }
 

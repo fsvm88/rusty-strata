@@ -17,8 +17,10 @@ pub mod deepseek2;
 pub mod expert_place;
 mod gemm;
 pub mod gptoss;
+pub mod granite;
 mod kvfmt;
 pub mod lfm2;
+mod mamba2;
 pub use batch::{RowSel, RowsAct};
 pub use expert_place::{DEFAULT_SEGMENT_BYTES, MIN_SEGMENT_BYTES};
 pub use kvfmt::KvSide;
@@ -2714,6 +2716,113 @@ impl Hip {
         })
     }
 
+    /// The Mamba2 convolution of one token (ADR 0035): `zxbcdt` is the input projection `[z (di) | xBC (cd) | dt]`; the causal depthwise
+    /// convolution over `state` (`[kernel - 1][cd]`, slid in place) and the new `xBC`, the optional bias and SiLU go to `conv_out` (`cd`).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a kernel under two taps or buffers that are too small; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mamba2_conv(
+        &self,
+        zxbcdt: &Buffer,
+        conv_w: &Buffer,
+        conv_b: Option<&Buffer>,
+        state: &Buffer,
+        conv_out: &Buffer,
+        di: usize,
+        cd: usize,
+        kernel: usize,
+    ) -> Result<(), HipError> {
+        if kernel < 2
+            || zxbcdt.bytes < (di + cd) * 4
+            || conv_w.bytes < cd * kernel * 4
+            || state.bytes < (kernel - 1) * cd * 4
+            || conv_out.bytes < cd * 4
+        {
+            return Err(HipError::Invalid("mamba2 conv scratch too small".into()));
+        }
+        // SAFETY: the sizes are checked above.
+        check("mamba2_conv", unsafe {
+            ffi::strata_hip_mamba2_conv(
+                zxbcdt.ptr.cast(),
+                conv_w.ptr.cast(),
+                conv_b.map_or(std::ptr::null(), |b| b.ptr.cast()),
+                state.ptr.cast(),
+                conv_out.ptr.cast(),
+                di as i32,
+                cd as i32,
+                kernel as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The Mamba2 selective state update of one token (ADR 0035): the step sizes `dt` sit after `z` and `xBC` in `zxbcdt`; `conv_out` holds the
+    /// convolved `[x (di) | B (ng * ds) | C (ng * ds)]`; `s` is the `[di][ds]` state (updated in place); `y` gets `silu(z) * (scan + x * D)`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for inconsistent head and group counts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mamba2_scan(
+        &self,
+        zxbcdt: &Buffer,
+        conv_out: &Buffer,
+        (dt_b, a, dd): (&Buffer, &Buffer, &Buffer),
+        s: &Buffer,
+        y: &Buffer,
+        (di, cd, ds): (usize, usize, usize),
+        (nh, ng): (usize, usize),
+    ) -> Result<(), HipError> {
+        if nh == 0 || ng == 0 || !di.is_multiple_of(nh) || !nh.is_multiple_of(ng) {
+            return Err(HipError::Invalid("mamba2 head and group counts".into()));
+        }
+        // SAFETY: the buffers hold the shapes in the method docs.
+        check("mamba2_scan", unsafe {
+            ffi::strata_hip_mamba2_scan(
+                zxbcdt.ptr.cast(),
+                conv_out.ptr.cast(),
+                dt_b.ptr.cast(),
+                a.ptr.cast(),
+                dd.ptr.cast(),
+                s.ptr.cast(),
+                y.ptr.cast(),
+                di as i32,
+                cd as i32,
+                ds as i32,
+                nh as i32,
+                ng as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The grouped RMS norm of `ng` groups of `gw` values: `out = y * rsqrt(mean(y^2) + eps) * w` per group.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn group_rms_norm(
+        &self,
+        y: &Buffer,
+        w: &Buffer,
+        out: &Buffer,
+        gw: usize,
+        ng: usize,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        // SAFETY: the buffers hold `gw * ng` values.
+        check("group_rms_norm", unsafe {
+            ffi::strata_hip_group_rms_norm(
+                y.ptr.cast(),
+                w.ptr.cast(),
+                out.ptr.cast(),
+                gw as i32,
+                ng as i32,
+                eps,
+                self.stream,
+            )
+        })
+    }
+
     /// The `lfm2moe` short convolution of one token: `bcx` is the in-projection `[b | c | x]` (`3 * e`), `state` the window of the last `l - 1`
     /// values of `b * x` per channel (`[k][e]`, updated in place), `conv_w` `l` taps per channel; `y` gets `e` values.
     ///
@@ -2867,7 +2976,8 @@ impl Hip {
 
     /// The `gpt-oss` attention of `rows` token rows, fast mode only (f32 caches, the parallel float order): row `r` attends to the
     /// `n_pos0 + r` cells `0..` of `kc`/`vc` (`[cell][nkv * hd]`), the newest `n_swa` of them when `n_swa > 0`, with the softmax over the
-    /// scores and the head's sink logit `sinks[h]` (which adds no value row). `scores` holds `rows * n_head * score_stride` values.
+    /// scores and the head's sink logit `sinks[h]` (which adds no value row); the scores are scaled by `attn_scale` (0: `1 / sqrt(hd)`).
+    /// `scores` holds `rows * n_head * score_stride` values.
     ///
     /// # Errors
     /// [`HipError::Invalid`] for a packed cache, a head size that is not a multiple of 4 up to 256 or scratch that is too small.
@@ -2887,6 +2997,7 @@ impl Hip {
         out: &Buffer,
         rows: usize,
         n_swa: usize,
+        attn_scale: f32,
     ) -> Result<(), HipError> {
         if kc.packed
             || vc.packed
@@ -2922,6 +3033,7 @@ impl Hip {
                 out.ptr.cast(),
                 rows as i32,
                 n_swa as i32,
+                attn_scale,
                 self.stream,
             )
         })

@@ -556,6 +556,7 @@ impl<'a> HipGptOss<'a> {
                     &w.att,
                     1,
                     da.n_swa,
+                    0.0,
                 )?;
             } else {
                 let qkv = hip.download_f32(&w.qkv, qd + 2 * kd)?;
@@ -822,6 +823,7 @@ impl<'a> HipGptOss<'a> {
                         &view(&c.att, r0 * qd, rows * qd),
                         rows,
                         da.n_swa,
+                        0.0,
                     )?;
                     r0 += rows;
                 }

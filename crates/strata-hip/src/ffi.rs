@@ -809,6 +809,7 @@ unsafe extern "C" {
         out: *mut f32,
         rows: c_int,
         n_swa: c_int,
+        attn_scale: f32,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_route_ds2(
@@ -932,6 +933,41 @@ unsafe extern "C" {
         used: c_int,
         e: c_int,
         rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_mamba2_conv(
+        zxbcdt: *const f32,
+        conv_w: *const f32,
+        conv_b: *const f32,
+        state: *mut f32,
+        conv_out: *mut f32,
+        di: c_int,
+        cd: c_int,
+        kernel: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_mamba2_scan(
+        zxbcdt: *const f32,
+        conv_out: *const f32,
+        dt_b: *const f32,
+        a: *const f32,
+        dd: *const f32,
+        s: *mut f32,
+        y: *mut f32,
+        di: c_int,
+        cd: c_int,
+        ds: c_int,
+        nh: c_int,
+        ng: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_group_rms_norm(
+        y: *const f32,
+        w: *const f32,
+        out: *mut f32,
+        gw: c_int,
+        ng: c_int,
+        eps: f32,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_lfm2_conv(

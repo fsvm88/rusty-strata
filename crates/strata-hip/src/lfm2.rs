@@ -410,6 +410,7 @@ impl<'a> HipLfm2<'a> {
                         &w.att,
                         1,
                         0,
+                        0.0,
                     )?;
                     Self::mv(hip, w, o, &w.att, &w.mixed)?;
                 }

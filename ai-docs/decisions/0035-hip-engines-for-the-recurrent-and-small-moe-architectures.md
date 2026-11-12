@@ -21,5 +21,14 @@ leading FFNs, MoE FFNs through `k_route_ds2` (sigmoid or softmax gating, selecti
 a prefill, a slot round trip and a reset. LFM2.5-8B-A1B Q4_K_M, 24 of 24 layers on the device, 12288 MiB cap, one run: decode 254 tok/s (CPU engine
 27), prefill 176 to 274 tok/s (token by token); chat text coherent, equal to the CPU engine's for about 35 tokens.
 
+## granitehybrid (built)
+`strata-hip/src/granite.rs` (`HipGranite`) and the Mamba2 device mixer `strata-hip/src/mamba2.rs` (shared with the next hybrid): `k_mamba2_conv`
+(causal depthwise convolution over the window, bias, SiLU), `k_mamba2_scan` (the selective state update, one thread per (head, dim), the
+`silu(z) * (y + x * D)` gate), `k_group_rms_norm`; attention layers with the model's interleaved rope over `n_rot` values (when it rotates) and its own
+score scale (`k_attention_sink` gained an `attn_scale` argument, 0 meaning `1/sqrt(hd)`); the residual scale as `axpy`s, the logit scale on the host;
+softmax-gated MoE (`k_route_ds2`, normalised) plus the optional shared expert. Synthetic Q8_0-expert fixture (`tiny_granitehybrid_q8`): 1.2e-6 of
+scale against the CPU engine over 40 tokens, a prefill, a slot round trip and a reset. Granite-4.0-H-Tiny Q4_K_M, 40 of 40 layers on the device,
+12288 MiB cap, one run: decode 123 tok/s (CPU engine 27), prefill 103 to 127 tok/s (token by token); 64-token chat text identical to the CPU engine's.
+
 ## Not done
-A batched prompt path for `lfm2moe`; the other architectures (below, as they land).
+Batched prompt paths for `lfm2moe` and `granitehybrid`; `nemotron_h`, `bailingmoe3`, `gemma4` (below, as they land).

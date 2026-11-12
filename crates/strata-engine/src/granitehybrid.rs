@@ -385,6 +385,12 @@ impl<'a> GraniteHybrid<'a> {
         Ok(())
     }
 
+    /// The Mamba2 shape of the model's recurrent layers (meaningless when no layer is Mamba2), for a device engine.
+    #[must_use]
+    pub fn mamba_shape(&self) -> Mamba2Shape {
+        self.shape
+    }
+
     /// Is layer `il` a Mamba2 layer (otherwise attention)?
     #[must_use]
     pub fn is_mamba(&self, il: usize) -> bool {
