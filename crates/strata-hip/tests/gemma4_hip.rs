@@ -115,3 +115,61 @@ fn the_engine_refuses_what_it_does_not_run() {
         assert!(strata_hip::gemma4::plan_fit(set, 64, 1 << 30).is_ok());
     });
 }
+
+// covers S24-R027
+#[test]
+fn a_split_model_runs_the_leading_layers_on_the_device_and_the_rest_on_the_cpu_engine() {
+    // ADR 0038: `load_split` puts the first layers on the device and runs the others, the output norm and the head on the CPU engine; the logits,
+    // a prefill, a slot round trip (device and host layers merge into one state) and a reset match the CPU engine at every split.
+    if skip() {
+        return;
+    }
+    let bytes = common::tiny_gemma4_q8(37);
+    with_set(&bytes, |set| {
+        let toks: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
+        let cpu = Gemma4::load(set).unwrap();
+        let mut st = cpu.new_state();
+        let want: Vec<Vec<f32>> = toks
+            .iter()
+            .map(|&t| cpu.forward(&mut st, t).unwrap())
+            .collect();
+        for split in 1..=cpu.hp.n_layer {
+            let mut dev = HipGemma4::load_split(fast_hip(), set, 64, split).unwrap();
+            assert_eq!(dev.device_layers(), split);
+            let mut w = 0f32;
+            for (i, &t) in toks[..30].iter().enumerate() {
+                w = w.max(worst(&dev.forward(t).unwrap(), &want[i]));
+            }
+            eprintln!("gemma4 split {split}: worst relative {w:e}");
+            assert!(w <= 5e-2, "split {split}: worst relative {w:e}");
+            // a prefill and a slot round trip into a fresh split engine
+            let mut a = HipGemma4::load_split(fast_hip(), set, 64, split).unwrap();
+            a.prefill(&toks[..30]).unwrap();
+            let saved = a.slot_state().unwrap();
+            assert_eq!(saved.pos, 30);
+            let mut b = HipGemma4::load_split(fast_hip(), set, 64, split).unwrap();
+            b.install_slot_state(saved).unwrap();
+            for i in 30..40 {
+                let (ga, gb) = (a.forward(toks[i]).unwrap(), b.forward(toks[i]).unwrap());
+                assert!(
+                    worst(&gb, &ga) <= 1e-5,
+                    "split {split}: restored differs at {i}"
+                );
+                assert!(
+                    worst(&ga, &want[i]) <= 5e-2,
+                    "split {split}: prefilled differs at {i}"
+                );
+            }
+            a.reset();
+            assert!(worst(&a.forward(toks[0]).unwrap(), &want[0]) <= 5e-2);
+        }
+        // the planner picks a prefix by budget
+        assert_eq!(
+            strata_hip::gemma4::plan_split(set, 64, 1 << 30).unwrap(),
+            cpu.hp.n_layer
+        );
+        assert!(strata_hip::gemma4::plan_split(set, 64, 1 << 20).is_err());
+        let one = strata_hip::gemma4::plan_split(set, 64, (128 << 20) + 600_000);
+        eprintln!("gemma4 plan_split with a tight budget: {one:?}");
+    });
+}

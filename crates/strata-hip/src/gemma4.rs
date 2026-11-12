@@ -98,8 +98,10 @@ pub struct HipGemma4<'a> {
     hip: Hip,
     cpu: Gemma4<'a>,
     layers: Vec<DLayer>,
-    out_norm: Buffer,
-    output: Mat,
+    /// The output norm and head on the device when every layer is (else the CPU engine's head runs on the host tail's hidden vector).
+    head: Option<(Buffer, Mat)>,
+    /// The host layers' state (`split..n_layer`) when the model is split between the device and the CPU engine.
+    state: SeqState,
     work: Work,
     ones: Buffer,
     neg_sinks: Buffer,
@@ -136,6 +138,50 @@ pub fn plan_fit(set: &GgufSet, context: usize, budget: u64) -> Result<(), HipErr
     Ok(())
 }
 
+/// The number of leading layers whose device weights, KV cache and scratch fit `budget` bytes (the head counted when every layer fits): the
+/// device runs that prefix and the CPU engine the rest.
+///
+/// # Errors
+/// [`HipError::Unsupported`] when not even one layer fits; [`HipError::Invalid`] for a file the CPU engine refuses.
+pub fn plan_split(set: &GgufSet, context: usize, budget: u64) -> Result<usize, HipError> {
+    let cpu = Gemma4::load(set).map_err(model_error)?;
+    let hp = &cpu.hp;
+    let bytes = |name: &str| -> u64 {
+        set.tensor_info(name).map_or(0, |i| {
+            (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
+        })
+    };
+    let head = bytes("output_norm.weight")
+        + if set.tensor_info("output.weight").is_some() {
+            bytes("output.weight")
+        } else {
+            bytes("token_embd.weight")
+        };
+    let mut used = (128u64 << 20) + (hp.n_head * context) as u64 * 4;
+    for il in 0..hp.n_layer {
+        let prefix = format!("blk.{il}.");
+        let layer: u64 = set
+            .tensor_names()
+            .filter(|n| n.starts_with(&prefix))
+            .map(bytes)
+            .sum::<u64>()
+            + context as u64 * 2 * cpu.kv_row_width(il) as u64 * 4;
+        let last = il + 1 == hp.n_layer;
+        if used + layer + if last { head } else { 0 } > budget {
+            if il == 0 {
+                return Err(HipError::Unsupported(format!(
+                    "one gemma4 layer needs {} MiB of video memory, {} MiB are available",
+                    layer >> 20,
+                    budget >> 20
+                )));
+            }
+            return Ok(il);
+        }
+        used += layer;
+    }
+    Ok(hp.n_layer)
+}
+
 /// The (cos, sin) pairs of a NEOX rope at `pos`, as the CPU engine's `rope` makes them (angle `pos * base^(-2i/n_rot) / factor[i]`, the
 /// frequency accumulated by repeated f32 multiplication).
 fn rope_table(pos: usize, n_rot: usize, base: f32, factors: Option<&[f32]>) -> Vec<f32> {
@@ -161,7 +207,28 @@ impl<'a> HipGemma4<'a> {
     /// or a KV format other than f32, a head size the attention kernel does not take, or routed expert kinds without a native expert-indexed
     /// kernel.
     pub fn load(hip: Hip, set: &'a GgufSet, context: usize) -> Result<Self, HipError> {
+        let n = Gemma4::load(set).map_err(model_error)?.hp.n_layer;
+        Self::load_split(hip, set, context, n)
+    }
+
+    /// Loads the first `split` layers onto the device; the CPU engine runs the other layers and the head on the host (the hidden vector crosses
+    /// the bus once per token). `split == n_layer` is [`Self::load`].
+    ///
+    /// # Errors
+    /// As [`Self::load`]; [`HipError::Invalid`] for a split outside `1..=n_layer`.
+    pub fn load_split(
+        hip: Hip,
+        set: &'a GgufSet,
+        context: usize,
+        split: usize,
+    ) -> Result<Self, HipError> {
         let cpu = Gemma4::load(set).map_err(model_error)?;
+        if split == 0 || split > cpu.hp.n_layer {
+            return Err(HipError::Invalid(format!(
+                "split {split} outside 1..={}",
+                cpu.hp.n_layer
+            )));
+        }
         let hp = cpu.hp.clone();
         if context == 0 {
             return Err(HipError::Invalid("a zero context".into()));
@@ -177,7 +244,7 @@ impl<'a> HipGemma4<'a> {
             ));
         }
         for (hd, n_rot) in [(hp.head_dim, hp.n_rot), (hp.head_dim_swa, hp.n_rot_swa)] {
-            if hd > 256 || !hd.is_multiple_of(4) || n_rot > hd || !n_rot.is_multiple_of(2) {
+            if hd > 512 || !hd.is_multiple_of(4) || n_rot > hd || !n_rot.is_multiple_of(2) {
                 return Err(HipError::Unsupported(format!(
                     "head size {hd} / rotated width {n_rot} is outside the attention kernels' range"
                 )));
@@ -190,7 +257,7 @@ impl<'a> HipGemma4<'a> {
         let inv = 1.0 / (e as f32).sqrt();
         let mut layers = Vec::with_capacity(hp.n_layer);
         let mut nkv_max = 1usize;
-        for il in 0..hp.n_layer {
+        for il in 0..split {
             let t = |s: &str| format!("blk.{il}.{s}");
             let swa = cpu.is_swa(il);
             let hd = if swa { hp.head_dim_swa } else { hp.head_dim };
@@ -298,13 +365,19 @@ impl<'a> HipGemma4<'a> {
                 nkv,
             });
         }
-        let output_name = if set.tensor_info("output.weight").is_some() {
-            "output.weight"
+        let head = if split == hp.n_layer {
+            let output_name = if set.tensor_info("output.weight").is_some() {
+                "output.weight"
+            } else {
+                "token_embd.weight"
+            };
+            Some((
+                f32_buffer_of(&hip, &f32_vec(set, "output_norm.weight", e)?)?,
+                Mat::load(&hip, set, output_name, e, hp.n_vocab, 1)?,
+            ))
         } else {
-            "token_embd.weight"
+            None
         };
-        let output = Mat::load(&hip, set, output_name, e, hp.n_vocab, 1)?;
-        let out_norm = f32_buffer_of(&hip, &f32_vec(set, "output_norm.weight", e)?)?;
         let used = hp.n_expert_used.max(1);
         let wide = e.max(nh * hd_max).max(hp.n_ff).max(nff);
         let f = |n: usize| f32_buffer(&hip, n.max(1));
@@ -336,7 +409,7 @@ impl<'a> HipGemma4<'a> {
             pd: f(used * e)?,
             routed: f(e)?,
             moe2: f(e)?,
-            head: f(hp.n_vocab)?,
+            head: f(if split == hp.n_layer { hp.n_vocab } else { 1 })?,
             q8d: hip.alloc(wide.div_ceil(32) * 2)?,
             q8s: hip.alloc(wide.div_ceil(32) * 32)?,
             q8ad: hip.alloc((used * nff).div_ceil(32).max(1) * 2)?,
@@ -346,12 +419,13 @@ impl<'a> HipGemma4<'a> {
         let neg_sinks = f32_buffer_of(&hip, &vec![f32::NEG_INFINITY; nh])?;
         let tab_swa = f(hp.n_rot_swa)?;
         let tab_full = f(hp.n_rot)?;
+        let cpu_state = cpu.new_state_with(KvFormat::F32);
         Ok(Self {
             hip,
             cpu,
             layers,
-            out_norm,
-            output,
+            head,
+            state: cpu_state,
             work,
             ones,
             neg_sinks,
@@ -383,6 +457,7 @@ impl<'a> HipGemma4<'a> {
     /// Forgets the sequence.
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.state = self.cpu.new_state_with(KvFormat::F32);
     }
 
     /// The layers on the device (all of them).
@@ -570,15 +645,34 @@ impl<'a> HipGemma4<'a> {
         let row = self.cpu.embed(token).map_err(model_error)?;
         self.hip.upload_f32(&self.work.x, &row)?;
         self.layers_step(self.pos)?;
+        let pos = self.pos;
         self.pos += 1;
+        let hp = &self.cpu.hp;
+        let w = &self.work;
+        let Some((out_norm, output)) = &self.head else {
+            // split: the host layers and the head on the CPU engine
+            let x = self.hip.download_f32(&w.x, hp.n_embd)?;
+            let hidden = self
+                .cpu
+                .forward_layers(
+                    &mut self.state,
+                    x,
+                    self.layers.len()..hp.n_layer,
+                    pos as u32,
+                )
+                .map_err(model_error)?;
+            self.state.pos = self.pos as u32;
+            if !want_logits {
+                return Ok(Vec::new());
+            }
+            return self.cpu.head(&hidden).map_err(model_error);
+        };
         if !want_logits {
             return Ok(Vec::new());
         }
-        let hp = &self.cpu.hp;
-        let w = &self.work;
         self.hip
-            .rms_norm(&w.x, &self.out_norm, hp.n_embd, hp.eps, &w.cur)?;
-        Self::mv(&self.hip, w, &self.output, &w.cur, &w.head)?;
+            .rms_norm(&w.x, out_norm, hp.n_embd, hp.eps, &w.cur)?;
+        Self::mv(&self.hip, w, output, &w.cur, &w.head)?;
         let mut logits = self.hip.download_f32(&w.head, hp.n_vocab)?;
         if hp.softcap != 0.0 {
             let c = hp.softcap;
@@ -617,7 +711,7 @@ impl<'a> HipGemma4<'a> {
     /// # Errors
     /// A device readback error.
     pub fn slot_state(&self) -> Result<SeqState, HipError> {
-        let mut state = self.cpu.new_state_with(KvFormat::F32);
+        let mut state = self.state.clone();
         for (il, l) in self.layers.iter().enumerate() {
             let LayerState::Attn(c) = &mut state.layers[il] else {
                 continue;
@@ -640,14 +734,14 @@ impl<'a> HipGemma4<'a> {
     ///
     /// # Errors
     /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
-    pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
+    pub fn install_slot_state(&mut self, mut state: SeqState) -> Result<(), HipError> {
         let pos = state.pos as usize;
-        if pos > self.context || state.layers.len() != self.layers.len() {
+        let n_layer = self.cpu.hp.n_layer;
+        if pos > self.context || state.layers.len() != n_layer {
             return Err(HipError::Invalid(format!(
-                "a state of {pos} positions and {} layers does not fit the context {} and {} layers",
+                "a state of {pos} positions and {} layers does not fit the context {} and {n_layer} layers",
                 state.layers.len(),
                 self.context,
-                self.layers.len()
             )));
         }
         for (il, l) in self.layers.iter().enumerate() {
@@ -668,11 +762,17 @@ impl<'a> HipGemma4<'a> {
             self.hip.kv_write(&l.kv.k, KvSide::Keys, &k, l.hd)?;
             self.hip.kv_write(&l.kv.v, KvSide::Values, &v, l.hd)?;
         }
+        // the device layers' caches live on the device; the host layers keep the slot's
+        let fresh = self.cpu.new_state_with(KvFormat::F32);
+        for il in 0..self.layers.len() {
+            state.layers[il] = fresh.layers[il].clone();
+        }
+        self.state = state;
         self.pos = pos;
         Ok(())
     }
 
-    /// The KV bytes the sequence holds now, all on the device.
+    /// The KV bytes the sequence holds now: the device layers' on the device, the host layers' (when split) on the host.
     #[must_use]
     pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
         let bytes: usize = self
@@ -682,7 +782,7 @@ impl<'a> HipGemma4<'a> {
             .sum();
         strata_engine::attention::KvUsage {
             device: Some(bytes as u64),
-            host: None,
+            host: (self.layers.len() < self.cpu.hp.n_layer).then(|| self.state.bytes() as u64),
         }
     }
 }

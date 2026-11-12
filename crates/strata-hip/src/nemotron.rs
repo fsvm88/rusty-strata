@@ -87,8 +87,10 @@ pub struct HipNemotron<'a> {
     cpu: NemotronH<'a>,
     shape: Mamba2Shape,
     layers: Vec<DLayer>,
-    out_norm: Buffer,
-    output: Mat,
+    /// The output norm and head on the device when every layer is (else the CPU engine's head runs on the host tail's hidden vector).
+    head: Option<(Buffer, Mat)>,
+    /// The host layers' state (`split..n_layer`) when the model is split between the device and the CPU engine.
+    state: SeqState,
     work: Work,
     neg_sinks: Buffer,
     theta_scale: f32,
@@ -96,6 +98,52 @@ pub struct HipNemotron<'a> {
     context: usize,
     /// The recurrent state must be zeroed before the next token (set at load and by [`HipNemotron::reset`]).
     dirty: bool,
+}
+
+/// The number of leading layers whose device weights, KV cache and scratch fit `budget` bytes (the head counted when every layer fits): the
+/// device runs that prefix and the CPU engine the rest.
+///
+/// # Errors
+/// [`HipError::Unsupported`] when not even one layer fits; [`HipError::Invalid`] for a file the CPU engine refuses.
+pub fn plan_split(set: &GgufSet, context: usize, budget: u64) -> Result<usize, HipError> {
+    let cpu = NemotronH::load(set).map_err(model_error)?;
+    let hp = &cpu.hp;
+    let bytes = |name: &str| -> u64 {
+        set.tensor_info(name).map_or(0, |i| {
+            (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
+        })
+    };
+    let head = bytes("output_norm.weight")
+        + if set.tensor_info("output.weight").is_some() {
+            bytes("output.weight")
+        } else {
+            bytes("token_embd.weight")
+        };
+    let mut used = (128u64 << 20) + (hp.n_head * context) as u64 * 4;
+    for il in 0..hp.n_layer {
+        let prefix = format!("blk.{il}.");
+        let mut layer: u64 = set
+            .tensor_names()
+            .filter(|n| n.starts_with(&prefix))
+            .map(bytes)
+            .sum();
+        if cpu.block_kind(il) == BlockKind::Attn {
+            layer += context as u64 * 2 * (hp.n_head_kv * hp.head_dim) as u64 * 4;
+        }
+        let last = il + 1 == hp.n_layer;
+        if used + layer + if last { head } else { 0 } > budget {
+            if il == 0 {
+                return Err(HipError::Unsupported(format!(
+                    "one nemotron_h_moe layer needs {} MiB of video memory, {} MiB are available",
+                    layer >> 20,
+                    budget >> 20
+                )));
+            }
+            return Ok(il);
+        }
+        used += layer;
+    }
+    Ok(hp.n_layer)
 }
 
 /// Whether the whole model (weights, caches and scratch) fits `budget` bytes.
@@ -134,7 +182,28 @@ impl<'a> HipNemotron<'a> {
     /// or a KV format other than f32, a head size the attention kernel does not take, or routed expert kinds without a native expert-indexed
     /// kernel.
     pub fn load(hip: Hip, set: &'a GgufSet, context: usize) -> Result<Self, HipError> {
+        let n = NemotronH::load(set).map_err(model_error)?.hp.n_layer;
+        Self::load_split(hip, set, context, n)
+    }
+
+    /// Loads the first `split` layers onto the device; the CPU engine runs the other layers and the head on the host (the hidden vector crosses
+    /// the bus once per token). `split == n_layer` is [`Self::load`].
+    ///
+    /// # Errors
+    /// As [`Self::load`]; [`HipError::Invalid`] for a split outside `1..=n_layer`.
+    pub fn load_split(
+        hip: Hip,
+        set: &'a GgufSet,
+        context: usize,
+        split: usize,
+    ) -> Result<Self, HipError> {
         let mut cpu = NemotronH::load(set).map_err(model_error)?;
+        if split == 0 || split > cpu.hp.n_layer {
+            return Err(HipError::Invalid(format!(
+                "split {split} outside 1..={}",
+                cpu.hp.n_layer
+            )));
+        }
         let scaling = hip.resolve_rope(&cpu.rope_scaling())?;
         cpu.set_rope_scaling(scaling).map_err(model_error)?;
         let hp = cpu.hp.clone();
@@ -167,7 +236,7 @@ impl<'a> HipNemotron<'a> {
         let moe_e = if hp.moe_latent > 0 { hp.moe_latent } else { e };
         let mut layers = Vec::with_capacity(hp.n_layer);
         let mut dense_ff = 0usize;
-        for il in 0..hp.n_layer {
+        for il in 0..split {
             let t = |s: &str| format!("blk.{il}.{s}");
             let block = match cpu.block_kind(il) {
                 BlockKind::Mamba => DBlock::Mamba(DMamba2::load(&hip, set, il, &shape, e)?),
@@ -239,13 +308,19 @@ impl<'a> HipNemotron<'a> {
                 block,
             });
         }
-        let output_name = if set.tensor_info("output.weight").is_some() {
-            "output.weight"
+        let head = if split == hp.n_layer {
+            let output_name = if set.tensor_info("output.weight").is_some() {
+                "output.weight"
+            } else {
+                "token_embd.weight"
+            };
+            Some((
+                f32_buffer_of(&hip, &f32_vec(set, "output_norm.weight", e)?)?,
+                Mat::load(&hip, set, output_name, e, hp.n_vocab, 1)?,
+            ))
         } else {
-            "token_embd.weight"
+            None
         };
-        let output = Mat::load(&hip, set, output_name, e, hp.n_vocab, 1)?;
-        let out_norm = f32_buffer_of(&hip, &f32_vec(set, "output_norm.weight", e)?)?;
         let used = hp.n_expert_used;
         let ffw = dense_ff.max(hp.n_ff_shexp);
         let wide = e
@@ -276,7 +351,7 @@ impl<'a> HipNemotron<'a> {
             wts: hip.alloc(used.max(1) * 4)?,
             pu: f(used * hp.n_ff_exp)?,
             pd: f(used * moe_e)?,
-            head: f(hp.n_vocab)?,
+            head: f(if split == hp.n_layer { hp.n_vocab } else { 1 })?,
             q8d: hip.alloc(wide.div_ceil(32) * 2)?,
             q8s: hip.alloc(wide.div_ceil(32) * 32)?,
             q8ad: hip.alloc((used * hp.n_ff_exp).div_ceil(32).max(1) * 2)?,
@@ -284,13 +359,14 @@ impl<'a> HipNemotron<'a> {
         };
         let neg_sinks = f32_buffer_of(&hip, &vec![f32::NEG_INFINITY; nh])?;
         let theta_scale = (cpu.rope_scaling().freq_base as f32).powf(-2.0 / hp.n_rot.max(2) as f32);
+        let cpu_state = cpu.new_state_with(KvFormat::F32);
         Ok(Self {
             hip,
             cpu,
             shape,
             layers,
-            out_norm,
-            output,
+            head,
+            state: cpu_state,
             work,
             neg_sinks,
             theta_scale,
@@ -322,6 +398,7 @@ impl<'a> HipNemotron<'a> {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.dirty = true;
+        self.state = self.cpu.new_state_with(KvFormat::F32);
     }
 
     /// The layers on the device (all of them).
@@ -502,15 +579,34 @@ impl<'a> HipNemotron<'a> {
         let row = self.cpu.embed(token).map_err(model_error)?;
         self.hip.upload_f32(&self.work.x, &row)?;
         self.layers_step(self.pos)?;
+        let pos = self.pos;
         self.pos += 1;
+        let hp = &self.cpu.hp;
+        let w = &self.work;
+        let Some((out_norm, output)) = &self.head else {
+            // split: the host layers and the head on the CPU engine
+            let x = self.hip.download_f32(&w.x, hp.n_embd)?;
+            let hidden = self
+                .cpu
+                .forward_layers(
+                    &mut self.state,
+                    x,
+                    self.layers.len()..hp.n_layer,
+                    pos as u32,
+                )
+                .map_err(model_error)?;
+            self.state.pos = self.pos as u32;
+            if !want_logits {
+                return Ok(Vec::new());
+            }
+            return self.cpu.head(&hidden).map_err(model_error);
+        };
         if !want_logits {
             return Ok(Vec::new());
         }
-        let hp = &self.cpu.hp;
-        let w = &self.work;
         self.hip
-            .rms_norm(&w.x, &self.out_norm, hp.n_embd, hp.eps, &w.cur)?;
-        Self::mv(&self.hip, w, &self.output, &w.cur, &w.head)?;
+            .rms_norm(&w.x, out_norm, hp.n_embd, hp.eps, &w.cur)?;
+        Self::mv(&self.hip, w, output, &w.cur, &w.head)?;
         self.hip.download_f32(&w.head, hp.n_vocab)
     }
 
@@ -546,7 +642,7 @@ impl<'a> HipNemotron<'a> {
     pub fn slot_state(&self) -> Result<SeqState, HipError> {
         let hp = &self.cpu.hp;
         let width = hp.n_head_kv * hp.head_dim;
-        let mut state = self.cpu.new_state_with(KvFormat::F32);
+        let mut state = self.state.clone();
         for (il, layer) in self.layers.iter().enumerate() {
             match (&layer.block, &mut state.layers[il]) {
                 (DBlock::Mamba(m), LayerState::Linear(ls)) => {
@@ -577,15 +673,15 @@ impl<'a> HipNemotron<'a> {
     ///
     /// # Errors
     /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
-    pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
+    pub fn install_slot_state(&mut self, mut state: SeqState) -> Result<(), HipError> {
         let hp = &self.cpu.hp;
         let (pos, width) = (state.pos as usize, hp.n_head_kv * hp.head_dim);
-        if pos > self.context || state.layers.len() != self.layers.len() {
+        if pos > self.context || state.layers.len() != hp.n_layer {
             return Err(HipError::Invalid(format!(
                 "a state of {pos} positions and {} layers does not fit the context {} and {} layers",
                 state.layers.len(),
                 self.context,
-                self.layers.len()
+                hp.n_layer
             )));
         }
         for (il, layer) in self.layers.iter().enumerate() {
@@ -613,6 +709,12 @@ impl<'a> HipNemotron<'a> {
                 _ => {}
             }
         }
+        // the device layers' state lives on the device; the host layers keep the slot's
+        let fresh = self.cpu.new_state_with(KvFormat::F32);
+        for il in 0..self.layers.len() {
+            state.layers[il] = fresh.layers[il].clone();
+        }
+        self.state = state;
         self.pos = pos;
         self.dirty = false;
         Ok(())
@@ -629,7 +731,7 @@ impl<'a> HipNemotron<'a> {
             .count();
         strata_engine::attention::KvUsage {
             device: Some((attn * self.pos * 2 * hp.n_head_kv * hp.head_dim * 4) as u64),
-            host: None,
+            host: (self.layers.len() < hp.n_layer).then(|| self.state.bytes() as u64),
         }
     }
 

@@ -2177,7 +2177,7 @@ __global__ void k_attention_sink(const float* q_all, const float* kc, const floa
     float* out = out_all + (size_t(row) * n_head + h) * size_t(hd);
     __shared__ float red[256];
     __shared__ float4 pv[256];
-    __shared__ float4 qs[64];  // the query row (hd <= 256)
+    __shared__ float4 qs[128];  // the query row (hd <= 512)
     const float scale = attn_scale != 0.0f ? attn_scale : 1.0f / sqrtf(float(hd));
     const size_t cell_w = size_t(nkv) * size_t(hd);
     const int lanes = hd / 4;
@@ -4998,7 +4998,7 @@ int strata_hip_mla_attention(const float* qa, const float* qpe, const float* kc,
 int strata_hip_attention_sink(const float* q, const float* kc, const float* vc, const float* sinks, int n_pos0, int n_head, int nkv,
                               int hd, float* scores, int score_stride, float* out, int rows, int n_swa, float attn_scale, int kmode, int vmode,
                               const float* kscale, const float* vscale, void* stream) {
-    if (rows < 1 || hd < 4 || hd % 4 != 0 || hd > 256 || score_stride < n_pos0 + rows - 1) {
+    if (rows < 1 || hd < 4 || hd % 4 != 0 || hd > 512 || score_stride < n_pos0 + rows - 1) {
         return int(hipErrorInvalidValue);
     }
     k_attention_sink<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(

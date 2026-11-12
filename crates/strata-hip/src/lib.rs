@@ -3408,9 +3408,9 @@ impl Hip {
         n_swa: usize,
         attn_scale: f32,
     ) -> Result<(), HipError> {
-        if hd < 4 || !hd.is_multiple_of(4) || hd > 256 || !n_head.is_multiple_of(nkv) {
+        if hd < 4 || !hd.is_multiple_of(4) || hd > 512 || !n_head.is_multiple_of(nkv) {
             return Err(HipError::Invalid(
-                "the sink attention needs a head size that is a multiple of 4 up to 256 and whole kv groups"
+                "the sink attention needs a head size that is a multiple of 4 up to 512 and whole kv groups"
                     .into(),
             ));
         }
