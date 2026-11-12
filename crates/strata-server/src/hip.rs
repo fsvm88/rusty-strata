@@ -1124,9 +1124,9 @@ impl HipEngine {
     /// A one-line report for `strata serve`.
     #[must_use]
     pub fn describe(&self) -> String {
-        match self.model.lock().expect("model mutex").as_ref() {
+        match crate::engine::lock_recover(&self.model).as_ref() {
             Some(l) => {
-                let m = &l.seq.lock().expect("model mutex").model;
+                let m = &crate::engine::lock_recover(&l.seq).model;
                 let info = m.hip().info();
                 format!(
                     "HIP {} ({} MiB free): {} {} of {} layers on the device, context {}{}",
@@ -1188,9 +1188,7 @@ impl HipEngine {
     }
 
     fn loaded(&self) -> Result<Arc<Loaded>, EngineError> {
-        self.model
-            .lock()
-            .expect("model mutex")
+        crate::engine::lock_recover(&self.model)
             .clone()
             .ok_or_else(|| EngineError::Failed("the HIP engine is not loaded".into()))
     }
@@ -1611,7 +1609,7 @@ impl Engine for HipEngine {
     }
 
     fn is_loaded(&self) -> bool {
-        self.model.lock().expect("model mutex").is_some()
+        crate::engine::lock_recover(&self.model).is_some()
     }
 
     /// `POST /v1/vram` (S08-R016): leave `reserve_mib` free on the card by moving routed experts between video memory and
@@ -1697,7 +1695,7 @@ impl Engine for HipEngine {
             // the HIP layer split has no allocation retry
             oom_retries: None,
         });
-        *self.model.lock().expect("model mutex") = Some(Arc::new(loaded));
+        *crate::engine::lock_recover(&self.model) = Some(Arc::new(loaded));
         Ok(())
     }
     fn load_info(&self) -> Option<LoadInfo> {

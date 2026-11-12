@@ -10,6 +10,10 @@
 //! Reference: llama.cpp `src/models/bailingmoe3.cpp` and the gated delta net kernel (`kda` branch) (MIT, see
 //! `THIRD_PARTY_NOTICES.md`); the graph is re-derived from the spec, not copied. CPU engine only. The next-token
 //! prediction block of a file that carries one is not run.
+#![allow(
+    clippy::unreachable,
+    reason = "layer kind and state kind are built together by the same constructor, so the mismatch arms cannot run; the trait and hot-path signatures carry no error (ADR 0040)"
+)]
 
 use std::ops::Range;
 

@@ -487,7 +487,11 @@ impl Tokenizer {
                 g.encode(text, &|s| self.vocab.ids.get(s).copied(), out);
                 return Ok(());
             }
-            Kind::Spm(_) => unreachable!("SentencePiece has its own encoder"),
+            Kind::Spm(_) => {
+                return Err(TokError::UnsupportedModel(
+                    "SentencePiece has its own encoder".into(),
+                ));
+            }
         };
         for piece in pretok::split(b.variant, text) {
             if b.ignore_merges
@@ -670,9 +674,10 @@ impl Detokenizer {
                 }
                 Err(e) => {
                     let good = e.valid_up_to();
-                    out.push_str(
-                        std::str::from_utf8(&self.pending[..good]).expect("validated prefix"),
-                    );
+                    // the prefix is valid UTF-8, so the lossy conversion is exact
+                    out.push_str(&String::from_utf8_lossy(
+                        self.pending.get(..good).unwrap_or_default(),
+                    ));
                     match e.error_len() {
                         Some(n) => {
                             out.push('\u{FFFD}');

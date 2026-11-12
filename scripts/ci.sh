@@ -19,7 +19,14 @@ step() {
 }
 
 step fmt cargo fmt --all -- --check
-step clippy-default cargo clippy --workspace --all-targets -- -D warnings
+# Panic policy (ADR 0040): the panic-family lints are warn in the workspace table; tests and integration-test helpers
+# may use them, production code (lib + bin targets, all features) may not.
+PANIC_LINTS="-D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable -D clippy::todo -D clippy::unimplemented"
+TEST_ALLOW="-A clippy::unwrap_used -A clippy::expect_used -A clippy::panic -A clippy::unreachable -A clippy::todo -A clippy::unimplemented"
+# shellcheck disable=SC2086
+step clippy-default cargo clippy --workspace --all-targets -- -D warnings $TEST_ALLOW
+# shellcheck disable=SC2086
+step clippy-panic-policy cargo clippy --workspace --lib --bins --features "gpu,strata-server/hip,strata-cli/hip" -- -D warnings $PANIC_LINTS
 # cargo-nextest runs the test binaries in parallel (.config/nextest.toml caps the device tests); it does not run doctests
 step test-default cargo nextest run --workspace --no-tests=pass
 step test-doc cargo test --workspace --doc
@@ -28,7 +35,8 @@ step test-doc cargo test --workspace --doc
 # pass per feature: the optional wgpu path (S19-R068..R074; skips cleanly without an adapter or with STRATA_TEST_GPU=0)
 # and the native AMD path (S11-R013, ADR 0019; builds a stub without ROCm's hipcc and skips without a device).
 DEV="gpu,strata-server/hip,strata-cli/hip"
-step clippy-device cargo clippy -p strata-hip -p strata-server -p strata-cli --all-targets --features "$DEV" -- -D warnings
+# shellcheck disable=SC2086
+step clippy-device cargo clippy -p strata-hip -p strata-server -p strata-cli --all-targets --features "$DEV" -- -D warnings $TEST_ALLOW
 # each feature must still build alone (features unify above, so a missing `cfg` or dependency would hide there)
 step check-gpu-alone cargo check -q -p strata-server -p strata-cli --features gpu
 step check-hip-alone cargo check -q -p strata-server -p strata-cli --features strata-server/hip,strata-cli/hip

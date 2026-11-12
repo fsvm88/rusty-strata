@@ -21,8 +21,9 @@ pub fn float_repr(x: f64) -> String {
     }
     // shortest round-trip digits via Rust's exponential formatting: d[.ddd]e<exp>
     let sci = format!("{:e}", x.abs());
-    let (mant, exp) = sci.split_once('e').expect("exponential format");
-    let exp: i32 = exp.parse().expect("exponent");
+    // `{:e}` always prints `d[.ddd]e<exp>`; the fallbacks only keep this total
+    let (mant, exp) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
     let digits: String = mant.chars().filter(|c| *c != '.').collect();
     let nd = digits.len() as i32;
     let decpt = exp + 1; // position of the decimal point relative to the digits

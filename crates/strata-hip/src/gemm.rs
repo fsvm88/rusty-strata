@@ -2,6 +2,10 @@
 //! device and multiplied by the fp16 activations with rocBLAS (f32 accumulation, f32 result), as llama.cpp's cuBLAS path
 //! does for large batches. The weight scratch is shared by every matrix (stream order serialises its use) and grows on
 //! demand; matrices over [`MAX_ELEMS`] values (an output head) never take this path.
+#![allow(
+    clippy::expect_used,
+    reason = "layer plans, per-layer device state and chunk buffers are created by the engine constructor or the caller before these paths run, so the lookups cannot fail; construction returns its errors (ADR 0040)"
+)]
 
 use std::ffi::c_void;
 use std::sync::Mutex;

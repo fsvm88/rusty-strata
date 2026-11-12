@@ -7,6 +7,10 @@
 //!
 //! The arithmetic and its order are those of the three models' former separate copies, so the logits are bit-identical.
 //! What differs between them is given by [`Style`], by the [`MoeBlock`] of each layer and by [`HasDims`].
+#![allow(
+    clippy::unreachable,
+    reason = "layer kind and state kind are built together by the same constructor, so the mismatch arms cannot run; the trait and hot-path signatures carry no error (ADR 0040)"
+)]
 
 use std::ops::Range;
 

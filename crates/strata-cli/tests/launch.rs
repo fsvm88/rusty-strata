@@ -143,30 +143,33 @@ fn already_running_decisions() {
 // covers S14-R006
 #[test]
 fn access_decides_host_and_key() {
-    let local = resolve_network(Access::Local, None, false, false);
+    let local = resolve_network(Access::Local, None, false, false).unwrap();
     assert_eq!(
         (local.host.as_str(), local.api_key.clone()),
         ("127.0.0.1", None)
     );
-    let lan = resolve_network(Access::Lan, None, false, false);
+    let lan = resolve_network(Access::Lan, None, false, false).unwrap();
     assert_eq!(lan.host, "0.0.0.0");
     let key = lan.api_key.expect("lan generates a key");
     assert_eq!(key.len(), 32);
-    assert_ne!(new_key(), new_key());
+    assert_ne!(new_key().unwrap(), new_key().unwrap());
     assert!(
         resolve_network(Access::Lan, None, true, false)
+            .unwrap()
             .api_key
             .is_none(),
         "--no-api-key"
     );
     assert_eq!(
         resolve_network(Access::Lan, Some("mine".into()), false, false)
+            .unwrap()
             .api_key
             .as_deref(),
         Some("mine")
     );
     assert!(
         resolve_network(Access::Local, None, false, true)
+            .unwrap()
             .api_key
             .is_some(),
         "--new-key"

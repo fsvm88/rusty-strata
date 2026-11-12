@@ -12,6 +12,10 @@
 //!
 //! F32 weight kinds are refused: the arena reads an f32 input in place (S19-R049) only for the FFN input it holds itself,
 //! and this block reads the caller's buffer. Every kind here is an integer kind with its own activation type.
+#![allow(
+    clippy::unreachable,
+    reason = "pipelines, shapes and the staged/single split are fixed when the device stack is built, so these arms and lookups cannot fail afterwards; the device entry points return their errors from the build step (ADR 0040)"
+)]
 
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::Graph;

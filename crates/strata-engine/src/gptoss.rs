@@ -12,6 +12,10 @@
 //! the same arithmetic as llama.cpp's masked attention; it costs memory a window-sized cache would save (S17e-U3).
 //! `forward_batch` runs the tokens of a chunk one after another and is bit-identical to feeding them one by one by
 //! construction (S17e-R008); it has no batched kernels yet.
+#![allow(
+    clippy::unreachable,
+    reason = "layer kind and state kind are built together by the same constructor, so the mismatch arms cannot run; the trait and hot-path signatures carry no error (ADR 0040)"
+)]
 
 use std::ops::Range;
 

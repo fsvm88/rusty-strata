@@ -1,5 +1,9 @@
 //! The `qwen35moe` model: hybrid gated-delta-net / full-attention layers, MoE feed-forward (spec S04, S17).
 //! Reference implementation: processes one token at a time with f32 activations.
+#![allow(
+    clippy::unreachable,
+    reason = "layer kind and state kind are built together by the same constructor, so the mismatch arms cannot run; the trait and hot-path signatures carry no error (ADR 0040)"
+)]
 
 use std::ops::Range;
 

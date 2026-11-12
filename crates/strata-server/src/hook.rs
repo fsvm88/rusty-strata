@@ -27,8 +27,15 @@ pub fn run(argv: &[String], timeout: Duration) -> Result<String, String> {
             s
         })
     };
-    let out = drain(Box::new(child.stdout.take().expect("piped")));
-    let err = drain(Box::new(child.stderr.take().expect("piped")));
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "before_load: cannot capture the output of {program}"
+        ));
+    };
+    let out = drain(Box::new(stdout));
+    let err = drain(Box::new(stderr));
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {

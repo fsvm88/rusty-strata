@@ -421,10 +421,8 @@ pub fn fold_message(events: &[(String, Value)]) -> Value {
                 if let Some(Some(buf)) = json_buf.last().cloned() {
                     match serde_json::from_str::<Value>(if buf.is_empty() { "{}" } else { &buf }) {
                         Ok(v) => {
-                            *blocks.last_mut().expect("block") = {
-                                let mut b = blocks.last().cloned().expect("block");
+                            if let Some(b) = blocks.last_mut() {
                                 b["input"] = v;
-                                b
                             }
                         }
                         Err(_) => {

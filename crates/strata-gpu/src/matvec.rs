@@ -1,5 +1,9 @@
 //! Quantised matrix-vector product on the device (spec S11-R013). Weights are the raw GGUF row bytes, uploaded once.
 //! The shaders read GGUF blocks directly; nothing is re-laid-out on the host.
+#![allow(
+    clippy::expect_used,
+    reason = "pipelines, shapes and the staged/single split are fixed when the device stack is built, so these arms and lookups cannot fail afterwards; the device entry points return their errors from the build step (ADR 0040)"
+)]
 
 use strata_engine::linear::Matrix;
 use strata_engine::quant::quantize_q8_k;

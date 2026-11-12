@@ -156,6 +156,10 @@ mod x86 {
 
     /// 32 bytes from the start of `s` (panics when shorter), unaligned.
     #[target_feature(enable = "avx2")]
+    #[allow(
+        clippy::expect_used,
+        reason = "bounds-checked load: a short slice is a caller bug and must stop here, not read out of bounds (ADR 0040)"
+    )]
     fn load32(s: &[u8]) -> __m256i {
         let a: &[u8; 32] = s[..32].try_into().expect("slice of 32 bytes");
         // SAFETY: `a` is a live 32-byte array, and an unaligned load needs no further alignment.
@@ -164,6 +168,10 @@ mod x86 {
 
     /// 32 signed bytes from the start of `s` (panics when shorter), unaligned.
     #[target_feature(enable = "avx2")]
+    #[allow(
+        clippy::expect_used,
+        reason = "bounds-checked load: a short slice is a caller bug and must stop here, not read out of bounds (ADR 0040)"
+    )]
     fn load32_i8(s: &[i8]) -> __m256i {
         let a: &[i8; 32] = s[..32].try_into().expect("slice of 32 bytes");
         // SAFETY: `a` is a live 32-byte array, and an unaligned load needs no further alignment.
@@ -172,6 +180,10 @@ mod x86 {
 
     /// 16 bytes from the start of `s` (panics when shorter), unaligned.
     #[target_feature(enable = "avx2")]
+    #[allow(
+        clippy::expect_used,
+        reason = "bounds-checked load: a short slice is a caller bug and must stop here, not read out of bounds (ADR 0040)"
+    )]
     fn load16_u8(s: &[u8]) -> __m128i {
         let a: &[u8; 16] = s[..16].try_into().expect("slice of 16 bytes");
         // SAFETY: `a` is a live 16-byte array, and an unaligned load needs no further alignment.
@@ -180,6 +192,10 @@ mod x86 {
 
     /// 16 signed bytes from the start of `s` (panics when shorter), unaligned.
     #[target_feature(enable = "avx2")]
+    #[allow(
+        clippy::expect_used,
+        reason = "bounds-checked load: a short slice is a caller bug and must stop here, not read out of bounds (ADR 0040)"
+    )]
     fn load16_i8(s: &[i8]) -> __m128i {
         let a: &[i8; 16] = s[..16].try_into().expect("slice of 16 bytes");
         // SAFETY: `a` is a live 16-byte array, and an unaligned load needs no further alignment.

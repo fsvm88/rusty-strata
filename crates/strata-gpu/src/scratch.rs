@@ -4,6 +4,10 @@
 //! buffers of an earlier one. What stays per layer is the KV cache, the layer output (the residual), and the expert
 //! ids and weights (the routing readback). Every quantised activation is kept in both activation types (S19-R029), so
 //! any kind can read any input.
+#![allow(
+    clippy::unreachable,
+    reason = "pipelines, shapes and the staged/single split are fixed when the device stack is built, so these arms and lookups cannot fail afterwards; the device entry points return their errors from the build step (ADR 0040)"
+)]
 
 use crate::gpu::{Gpu, GpuError};
 use crate::graph::Graph;

@@ -45,7 +45,7 @@ pub fn unmark(rendered: &str, literals: &[String]) -> (String, Vec<(usize, usize
     let mut spans = Vec::new();
     let mut i = 0;
     while i < rendered.len() {
-        let rest = &rendered[i..];
+        let Some(rest) = rendered.get(i..) else { break };
         if let Some((m, len)) = marked
             .iter()
             .filter(|(m, _)| rest.starts_with(m.as_str()))
@@ -56,7 +56,7 @@ pub fn unmark(rendered: &str, literals: &[String]) -> (String, Vec<(usize, usize
             spans.push((start, start + len));
             i += m.len();
         } else {
-            let c = rest.chars().next().expect("non-empty");
+            let Some(c) = rest.chars().next() else { break };
             if c != SENTINEL {
                 clean.push(c);
             }

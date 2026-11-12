@@ -77,6 +77,10 @@ impl<'a> ExpertSet<'a> {
 
     /// Expert `e`'s matrix.
     #[must_use]
+    #[allow(
+        clippy::expect_used,
+        reason = "ExpertSet::new validated the expert slices (ADR 0040)"
+    )]
     pub fn get(&self, e: usize) -> Matrix<'a> {
         let row_bytes = self.cols / self.ty.block_elems() * self.ty.block_bytes();
         let base = e * self.stored_rows * row_bytes + self.row_offset * row_bytes;

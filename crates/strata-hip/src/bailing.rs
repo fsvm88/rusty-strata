@@ -6,6 +6,11 @@
 //! bias, normalised and scaled weights through `k_route_ds2`). Not bit-identical to the CPU engine (fast kernels, Q8_1 activations, parallel
 //! float order). A model that does not fit, a KV format other than f32, exact mode and per-head matrices without a native expert-indexed
 //! kernel are refused with [`HipError::Unsupported`], so the server falls back to the CPU engine.
+#![allow(
+    clippy::expect_used,
+    clippy::unreachable,
+    reason = "layer plans, per-layer device state and chunk buffers are created by the engine constructor or the caller before these paths run, so the lookups cannot fail; construction returns its errors (ADR 0040)"
+)]
 
 use strata_engine::attention::{KvFormat, KvStore};
 use strata_engine::bailingmoe3::BailingMoe3;

@@ -343,7 +343,8 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
             .or_else(|| std::env::var("STRATA_API_KEY").ok()),
         a.no_api_key,
         a.new_key,
-    );
+    )
+    .map_err(|e| CliError::Engine(format!("cannot generate an API key: {e}")))?;
     let existing = running.iter().find(|r| r.port == port);
     let decision = decide(existing, &want, a.restart);
     if a.plan {
@@ -386,7 +387,9 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     match decision {
         Decision::Conflict(m) => return Err(CliError::Engine(m)),
         Decision::AlreadyRunning => {
-            let r = existing.expect("running");
+            let Some(r) = existing else {
+                return Err(CliError::Engine("no running server to keep".into()));
+            };
             say(
                 format!("Already running: http://{}:{}", r.host, r.port),
                 serde_json::json!({"ok": true, "already_running": true, "status": r.status_json(now)}),

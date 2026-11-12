@@ -55,7 +55,7 @@ fn cjk_v3(u: u32) -> bool {
 
 /// `\s?X+`: an optional whitespace character, then a run of `X`.
 fn opt_space_run(s: &str, x: impl Fn(char) -> bool) -> usize {
-    let c = s.chars().next().expect("non-empty");
+    let Some(c) = s.chars().next() else { return 0 };
     if sp(c) {
         let r = run(&s[c.len_utf8()..], &x);
         if r > 0 {
@@ -83,7 +83,7 @@ fn whitespace(s: &str) -> usize {
 
 /// The third `deepseek-v3` regex.
 fn v3_words(s: &str) -> usize {
-    let c = s.chars().next().expect("non-empty");
+    let Some(c) = s.chars().next() else { return 0 };
     // [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
     if c.is_ascii() && (is_punct(c) || is_symbol(c)) {
         let r = run(&s[1..], |x| x.is_ascii_alphabetic());

@@ -6,6 +6,12 @@
 //! `STRATA_HIP_ARCH` overrides the offload architecture (default: the first `gfx` name in `rocminfo`, else `gfx1201`).
 //! `ROCM_PATH`/`HIP_PATH` override `/opt/rocm`.
 
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a build script reports failure by panicking (ADR 0040)"
+)]
+
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;

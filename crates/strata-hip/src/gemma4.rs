@@ -9,6 +9,10 @@
 //! the file this was developed against) do not fit the 15.5 GB card**, so `plan_fit` refuses them there. A model that does not fit, a KV format
 //! other than f32, exact mode and expert kinds without a native kernel are refused with [`HipError::Unsupported`], so the server falls back to
 //! the CPU engine.
+#![allow(
+    clippy::expect_used,
+    reason = "layer plans, per-layer device state and chunk buffers are created by the engine constructor or the caller before these paths run, so the lookups cannot fail; construction returns its errors (ADR 0040)"
+)]
 
 use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::gemma4::Gemma4;

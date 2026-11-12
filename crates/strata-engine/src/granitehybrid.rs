@@ -8,6 +8,10 @@
 //!
 //! Reference: llama.cpp `src/models/granite-hybrid.cpp` (MIT, see `THIRD_PARTY_NOTICES.md`); the graph is re-derived from
 //! the spec, not copied. CPU engine only.
+#![allow(
+    clippy::unreachable,
+    reason = "layer kind and state kind are built together by the same constructor, so the mismatch arms cannot run; the trait and hot-path signatures carry no error (ADR 0040)"
+)]
 
 use strata_gguf::{GgufSet, Value};
 

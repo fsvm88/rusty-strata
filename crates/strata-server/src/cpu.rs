@@ -175,6 +175,11 @@ enum AnyCheckpoint {
     Qwen4(strata_engine::model4::Checkpoint4),
 }
 
+/// A decode state of one model kind handed to a model of the other (cannot happen: a state is built by its model).
+fn kind_mismatch() -> ModelError {
+    ModelError::Unsupported("decode state does not belong to this model (internal error)".into())
+}
+
 impl AnyState {
     fn checkpoint(&self) -> AnyCheckpoint {
         match self {
@@ -183,6 +188,10 @@ impl AnyState {
         }
     }
 
+    #[allow(
+        clippy::unreachable,
+        reason = "a checkpoint is only ever restored into the state it was taken from; the trait cannot return an error (ADR 0040)"
+    )]
     fn restore(&mut self, ck: &AnyCheckpoint) {
         match (self, ck) {
             (Self::Seq(s), AnyCheckpoint::Seq(c)) => s.restore(c),
@@ -250,7 +259,7 @@ impl AnyModel {
                 };
                 Ok((logits, Some(res)))
             }
-            _ => unreachable!("state kind matches the model kind"),
+            _ => Err(kind_mismatch()),
         }
     }
 
@@ -285,7 +294,7 @@ impl AnyModel {
         match (self, st) {
             (Self::Seq(m), AnyState::Seq(s)) => m.forward_batch(s, tokens),
             (Self::Qwen4(m), AnyState::Qwen4(s)) => m.forward_batch(s, tokens),
-            _ => unreachable!("state kind matches the model kind"),
+            _ => Err(kind_mismatch()),
         }
     }
 
@@ -294,7 +303,7 @@ impl AnyModel {
         match (self, st) {
             (Self::Seq(m), AnyState::Seq(s)) => m.forward_batch_all(s, tokens),
             (Self::Qwen4(m), AnyState::Qwen4(s)) => m.forward_batch_all(s, tokens),
-            _ => unreachable!("state kind matches the model kind"),
+            _ => Err(kind_mismatch()),
         }
     }
 }
@@ -840,7 +849,11 @@ impl Engine for CpuEngine {
             (AnyModel::Qwen4(_), AnyState::Qwen4(s)) => {
                 Slot::encode_qwen4(&w.model_id, &ids, s, &logits)
             }
-            _ => unreachable!("state kind matches the model kind"),
+            _ => {
+                return Err(SlotFail::Failed(
+                    "the cached session does not belong to this model".into(),
+                ));
+            }
         };
         crate::slots::write_atomic(path, &bytes)
             .map_err(|e| SlotFail::Failed(format!("{}: {e}", path.display())))?;

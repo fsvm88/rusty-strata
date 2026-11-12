@@ -52,6 +52,10 @@ impl QAct {
         }
     }
 
+    #[allow(
+        clippy::expect_used,
+        reason = "QAct::for_type succeeded for this type, so the kernel exists (ADR 0040)"
+    )]
     fn dot(&self, ty: GgmlType, row: &[u8]) -> f32 {
         let r = if self.q8_0 {
             vec_dot_q8_0(ty, row, &self.d, &self.qs)
@@ -150,6 +154,10 @@ impl<'a> Matrix<'a> {
 
     /// The dequantised row without the latent-table transform (the product paths use it: their activation carries the
     /// folded weight's transform instead).
+    #[allow(
+        clippy::expect_used,
+        reason = "Matrix::new validated the row sizes (ADR 0040)"
+    )]
     fn row_plain(&self, r: usize, out: &mut [f32]) {
         let src = &self.data[r * self.row_bytes..(r + 1) * self.row_bytes];
         dequantize_row(self.ty, src, out).expect("sizes validated in Matrix::new");
@@ -258,6 +266,10 @@ impl<'a> Matrix<'a> {
         self.matmul_plain(x, t, out);
     }
 
+    #[allow(
+        clippy::expect_used,
+        reason = "has_kernel was checked for this type just above (ADR 0040)"
+    )]
     fn matmul_plain(&self, x: &[f32], t: usize, out: &mut [f32]) {
         assert_eq!(x.len(), t * self.cols);
         assert_eq!(out.len(), t * self.rows);

@@ -14,6 +14,11 @@
 //! replayed into a fresh CPU state of all `N` layers and the sequence goes on with `K = 0` (S19-R065, D9, D10).
 //!
 //! Test-only, like [`HybridEngine`](crate::HybridEngine): nothing is wired into the server or the CLI (S19-R058).
+#![allow(
+    clippy::expect_used,
+    clippy::unreachable,
+    reason = "pipelines, shapes and the staged/single split are fixed when the device stack is built, so these arms and lookups cannot fail afterwards; the device entry points return their errors from the build step (ADR 0040)"
+)]
 
 use strata_engine::attention::{KvCache, KvFormat, KvStore, KvUsage};
 use strata_engine::deltanet::LinearState;

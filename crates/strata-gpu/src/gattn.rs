@@ -10,6 +10,11 @@
 //!
 //! Each [`GatedAttention::push`] takes the position of the token it computes: the graph of that push must be executed
 //! before the next push, because the position is written to the device when the push is made.
+#![allow(
+    clippy::expect_used,
+    clippy::unreachable,
+    reason = "pipelines, shapes and the staged/single split are fixed when the device stack is built, so these arms and lookups cannot fail afterwards; the device entry points return their errors from the build step (ADR 0040)"
+)]
 
 use strata_engine::rope::{Sections, pair_on_extra_track};
 

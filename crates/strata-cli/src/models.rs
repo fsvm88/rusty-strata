@@ -88,7 +88,10 @@ pub fn list(dirs: &[PathBuf]) -> Vec<Value> {
 }
 
 fn describe(stem: &str, expected: usize, shards: &BTreeMap<usize, PathBuf>) -> Value {
-    let first = shards.values().next().expect("a group has a file");
+    // a group is built from at least one file; an empty one reports as an empty group
+    let Some(first) = shards.values().next() else {
+        return serde_json::json!({"model": stem, "error": "no files in this group"});
+    };
     let mut size = 0u64;
     let mut quants: BTreeMap<String, u64> = BTreeMap::new();
     let mut tensors = 0u64;

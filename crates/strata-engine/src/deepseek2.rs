@@ -28,6 +28,10 @@
 //! the cache is shorter). llama.cpp rotates `iq` and `ik` by a Hadamard matrix after the rope; the matrix is orthonormal and applied to
 //! both, so every dot product is unchanged and the rotation is not applied here (S17g-R005: rounding differs, not values). The
 //! indexer key joins the cache row after `[c, k_pe]`. V3.2 has no expert groups (llama.cpp does not read them for it).
+#![allow(
+    clippy::unreachable,
+    reason = "layer kind and state kind are built together by the same constructor, so the mismatch arms cannot run; the trait and hot-path signatures carry no error (ADR 0040)"
+)]
 
 use std::ops::Range;
 

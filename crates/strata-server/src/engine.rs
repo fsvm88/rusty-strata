@@ -1,7 +1,7 @@
 //! The engine boundary of the server (spec S12): token ids in, token ids out, cooperative cancellation.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use strata_engine::model::ModelError;
@@ -473,6 +473,12 @@ pub struct MockEngine {
     pub loads: std::sync::atomic::AtomicUsize,
 }
 
+/// Locks `m`, taking the data back from a poisoned lock: a request that panicked must not turn every later request into
+/// a panic (ADR 0040). The guarded values are plain state with no invariant spanning a panic.
+pub(crate) fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Minimal ChatML template for the mock.
 pub const MOCK_TEMPLATE: &str = "{%- for m in messages %}<|im_start|>{{ m.role }}{{ '\\n' }}{{ m.content }}<|im_end|>{{ '\\n' }}{%- endfor %}{%- if add_generation_prompt %}<|im_start|>assistant{{ '\\n' }}{%- if enable_thinking is defined and enable_thinking is false %}<think>{{ '\\n\\n' }}</think>{{ '\\n\\n' }}{%- else %}<think>{{ '\\n' }}{%- endif %}{%- endif %}";
 
@@ -482,6 +488,10 @@ impl MockEngine {
     /// # Panics
     /// Never for the built-in vocabulary.
     #[must_use]
+    #[allow(
+        clippy::expect_used,
+        reason = "test double: the built-in mock vocabulary and template always compile (ADR 0040)"
+    )]
     pub fn new(script: &[&str]) -> Self {
         let mut tokens: Vec<String> = (0..=255u8)
             .map(|b| strata_tok::byte_to_char(b).to_string())
@@ -526,6 +536,10 @@ impl MockEngine {
     /// # Panics
     /// If the template does not compile.
     #[must_use]
+    #[allow(
+        clippy::expect_used,
+        reason = "test double: a template that does not compile is a test bug (ADR 0040)"
+    )]
     pub fn with_template(mut self, source: &str) -> Self {
         self.template = ChatTemplate::new(source).expect("template");
         self
@@ -541,7 +555,7 @@ impl MockEngine {
     /// The first generation stops producing after `n` tokens and hangs until cancelled (a stuck engine).
     #[must_use]
     pub fn with_stall_after(self, n: usize) -> Self {
-        *self.stall_after.lock().expect("lock") = Some(n);
+        *lock_recover(&self.stall_after) = Some(n);
         self
     }
 
@@ -567,7 +581,7 @@ impl MockEngine {
     /// Reads the prompt in `steps` slices with `pause` between them, reporting each through [`Prefill`].
     #[must_use]
     pub fn with_prefill_steps(self, steps: usize, pause: Duration) -> Self {
-        *self.prefill_steps.lock().expect("lock") = (steps, pause);
+        *lock_recover(&self.prefill_steps) = (steps, pause);
         self
     }
 
@@ -597,7 +611,7 @@ impl Engine for MockEngine {
         self.loaded.load(Ordering::SeqCst)
     }
     fn slot_save(&self, path: &std::path::Path) -> Result<SlotInfo, SlotFail> {
-        let n = (*self.slot.lock().expect("lock"))
+        let n = (*lock_recover(&self.slot))
             .ok_or_else(|| SlotFail::Refused("there is no session to save yet".into()))?;
         let text = format!("MOCKSLOT {n}\n");
         crate::slots::write_atomic(path, text.as_bytes())
@@ -617,7 +631,7 @@ impl Engine for MockEngine {
                     "the file is not a session of this model (fingerprint mismatch)".into(),
                 )
             })?;
-        *self.slot.lock().expect("lock") = Some(n);
+        *lock_recover(&self.slot) = Some(n);
         Ok(SlotInfo {
             tokens: n,
             bytes: text.len() as u64,
@@ -659,7 +673,7 @@ impl Engine for MockEngine {
         let res = self.generate_inner(req, cancel, on_token);
         self.active.fetch_sub(1, Ordering::SeqCst);
         if let Ok(stats) = &res {
-            *self.last_stats.lock().expect("lock") = Some(*stats);
+            *lock_recover(&self.last_stats) = Some(*stats);
         }
         res
     }
@@ -672,7 +686,7 @@ impl MockEngine {
         cancel: &AtomicBool,
         on_token: &mut dyn FnMut(u32),
     ) -> Result<GenStats, EngineError> {
-        let (steps, pause) = *self.prefill_steps.lock().expect("lock");
+        let (steps, pause) = *lock_recover(&self.prefill_steps);
         req.prefill.start(req.ids.len(), 0);
         for i in 1..=steps {
             std::thread::sleep(pause);
@@ -680,7 +694,7 @@ impl MockEngine {
         }
         // mimics a prefix cache: the leading tokens shared with the previous request count as reused
         let cached = {
-            let mut seen = self.seen.lock().expect("lock");
+            let mut seen = lock_recover(&self.seen);
             let n = seen.last().map_or(0, |p| {
                 p.ids
                     .iter()
@@ -691,12 +705,16 @@ impl MockEngine {
             seen.push(req.clone());
             n
         };
-        *self.slot.lock().expect("lock") = Some(req.ids.len());
+        *lock_recover(&self.slot) = Some(req.ids.len());
         let text = {
-            let mut s = self.script.lock().expect("lock");
-            let t = s.remove(0);
-            s.push(t.clone());
-            t
+            let mut s = lock_recover(&self.script);
+            if s.is_empty() {
+                String::new()
+            } else {
+                let t = s.remove(0);
+                s.push(t.clone());
+                t
+            }
         };
         let mut ids = self
             .tok
@@ -739,7 +757,7 @@ impl MockEngine {
                 });
             }
             let stall = {
-                let mut g = self.stall_after.lock().expect("lock");
+                let mut g = lock_recover(&self.stall_after);
                 if *g == Some(produced) {
                     g.take();
                     true

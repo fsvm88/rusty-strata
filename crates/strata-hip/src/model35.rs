@@ -7,6 +7,10 @@
 //! kernels use the CPU reference's orders (f64 RMS sums, the llama f32 dot, libm exp for the gates), so the synthetic
 //! comparison is strict; imported kinds can be the exact F32/F16/BF16/Q8_0/K-quant/IQ2_XXS/IQ3_XXS path or the native
 //! kernels for IQ4_XS/Q2_0.
+#![allow(
+    clippy::expect_used,
+    reason = "layer plans, per-layer device state and chunk buffers are created by the engine constructor or the caller before these paths run, so the lookups cannot fail; construction returns its errors (ADR 0040)"
+)]
 
 use strata_engine::model::{Qwen35Moe, SeqState};
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};

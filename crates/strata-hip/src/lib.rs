@@ -2541,6 +2541,10 @@ impl Hip {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // a packed cache: the rows are made in f32 staging cells (cell 0 ..) and packed into the cache
+        #[allow(
+            clippy::expect_used,
+            reason = "the staging buffer was allocated just above (ADR 0040)"
+        )]
         let (dst, dst_base) = if kc.packed {
             if stage.as_ref().is_none_or(|b| b.bytes < rows * w * 4) {
                 *stage = Some(self.alloc(rows * w * 4)?);

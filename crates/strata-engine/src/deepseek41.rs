@@ -28,6 +28,10 @@
 //!
 //! llama.cpp rotates by a Hadamard matrix around a *quantised* K cache only; this engine keeps f32 keys, so the rotation is not applied.
 //! Everything runs per token on the CPU in f32.
+#![allow(
+    clippy::unreachable,
+    reason = "layer kind and state kind are built together by the same constructor, so the mismatch arms cannot run; the trait and hot-path signatures carry no error (ADR 0040)"
+)]
 
 use std::collections::VecDeque;
 
@@ -772,7 +776,7 @@ impl<'a> Deepseek41<'a> {
             _ => None,
         };
         let clamp_exp = per_layer_f32(set, &p("swiglu_clamp_exp"), n_layer, true)?
-            .expect("required key present");
+            .ok_or_else(|| ModelError::Key(p("swiglu_clamp_exp")))?;
         let clamp_sh = per_layer_f32(set, &p("swiglu_clamp_shexp"), n_layer, false)?
             .unwrap_or_else(|| clamp_exp.clone());
         let weights_norm = match set.get(&p("expert_weights_norm")) {
@@ -1102,6 +1106,10 @@ impl<'a> Deepseek41<'a> {
 
     /// The Engram row ids of module `m` for the token `token` whose previous tokens are `prev` (oldest first, at most
     /// `n_gram - 1`; fewer than that at the start of a sequence): `llama_model_deepseek41::engram_hash`.
+    #[allow(
+        clippy::expect_used,
+        reason = "only called for models whose hyperparameters carry an Engram block (checked at load) (ADR 0040)"
+    )]
     fn engram_ids(&self, m: usize, token: u32, prev: &[u32]) -> Vec<usize> {
         let g = self.hp.engram.as_ref().expect("engram layers exist");
         let (n_gram, n_head, cols) = (g.n_gram, g.heads_per_ngram, g.cols());
@@ -1140,6 +1148,10 @@ impl<'a> Deepseek41<'a> {
     }
 
     /// Adds layer `il`'s n-gram embedding to the streams `x`.
+    #[allow(
+        clippy::expect_used,
+        reason = "only called for Engram layers of a model that loaded its Engram table (checked at load) (ADR 0040)"
+    )]
     fn engram(&self, il: usize, x: &mut [f32], ids: &[usize]) {
         let (e, hc) = (self.hp.n_embd, self.hp.hc_mult);
         let g = self.hp.engram.as_ref().expect("engram layers exist");
@@ -1960,7 +1972,8 @@ impl<'a> Deepseek41<'a> {
             pre_prev = Some(pre);
         }
         self.push_history(st, token);
-        Ok(self.collapse(&x, &pre_prev.expect("at least one layer")))
+        let pre = pre_prev.ok_or_else(|| ModelError::Hparam("the model has no layers".into()))?;
+        Ok(self.collapse(&x, &pre))
     }
 
     /// One token with every layer fed an input from outside instead of the previous layer's output (the real-file
@@ -2162,7 +2175,13 @@ impl<'a> Deepseek41<'a> {
             }
             for (i, xi) in x.iter().enumerate() {
                 if all_rows || start + i + 1 == total {
-                    let collapsed = self.collapse(xi, pre_prev[i].as_ref().expect("one layer"));
+                    let collapsed = self.collapse(
+                        xi,
+                        pre_prev
+                            .get(i)
+                            .and_then(Option::as_ref)
+                            .ok_or_else(|| ModelError::Hparam("the model has no layers".into()))?,
+                    );
                     logits.extend(self.head(&collapsed)?);
                 }
             }

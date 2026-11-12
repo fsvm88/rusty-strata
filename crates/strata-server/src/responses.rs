@@ -363,12 +363,18 @@ fn input_messages(req: &Map<String, Value>) -> Result<Vec<Value>, RespError> {
                     _ => new_turn(&mut messages, &mut thinking, String::new()),
                 };
                 open = Some(idx);
-                let calls = messages[idx]
-                    .as_object_mut()
-                    .expect("object")
-                    .entry("tool_calls")
-                    .or_insert_with(|| json!([]));
-                calls.as_array_mut().expect("array").push(json!({"function": {"name": name, "arguments": args}, "_call_id": o.get("call_id")}));
+                let Some(calls) = messages
+                    .get_mut(idx)
+                    .and_then(Value::as_object_mut)
+                    .map(|m| m.entry("tool_calls").or_insert_with(|| json!([])))
+                    .and_then(Value::as_array_mut)
+                else {
+                    return Err(RespError::bad(
+                        "the conversation cannot take a tool call here",
+                        param.to_owned(),
+                    ));
+                };
+                calls.push(json!({"function": {"name": name, "arguments": args}, "_call_id": o.get("call_id")}));
             }
             Some("function_call_output" | "custom_tool_call_output") => {
                 messages.push(json!({"role": "tool", "content": tool_output(item, &param)?, "_call_id": o.get("call_id")}));
@@ -898,6 +904,10 @@ impl Assembler {
         out
     }
 
+    #[allow(
+        clippy::expect_used,
+        reason = "callers only reach item() after open_item() set `open`; the signature returns a reference, not a Result (ADR 0040)"
+    )]
     fn item(&mut self) -> &mut Value {
         let i = self.open.expect("an open item");
         &mut self.response["output"][i]
@@ -912,10 +922,9 @@ impl Assembler {
 
     fn open_item(&mut self, item: Value, out: &mut Vec<Value>) {
         let is_message = item["type"] == "message";
-        self.response["output"]
-            .as_array_mut()
-            .expect("array")
-            .push(item.clone());
+        if let Some(output) = self.response["output"].as_array_mut() {
+            output.push(item.clone());
+        }
         self.open = Some(self.index());
         let at = self.index();
         out.push(self.event(

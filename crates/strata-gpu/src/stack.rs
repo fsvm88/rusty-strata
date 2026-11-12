@@ -2,6 +2,10 @@
 //! token (spec S19-R041..R043). The layers are dense (S19-R009) or MoE (S19-R018), each with its own KV cache and its own
 //! weight kinds, and they share one arena (S19-R039). The host supplies the input embedding of each token (there is no
 //! model loader yet, G3b) and reads back one small buffer: the token, its logit, and the routing of every MoE layer.
+#![allow(
+    clippy::expect_used,
+    reason = "pipelines, shapes and the staged/single split are fixed when the device stack is built, so these arms and lookups cannot fail afterwards; the device entry points return their errors from the build step (ADR 0040)"
+)]
 
 use crate::attn::KvCache;
 use crate::expert_residency::ExpertResidency;

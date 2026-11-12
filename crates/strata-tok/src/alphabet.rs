@@ -11,7 +11,7 @@ pub fn byte_to_char(b: u8) -> char {
         return char::from(b);
     }
     let n = (0..b).filter(|&x| !keep(x)).count() as u32;
-    char::from_u32(256 + n).expect("256+n is a valid scalar value")
+    char::from_u32(256 + n).unwrap_or(char::REPLACEMENT_CHARACTER) // n < 256: always a valid scalar
 }
 
 /// Inverse of [`byte_to_char`].

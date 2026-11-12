@@ -14,6 +14,10 @@
 //!
 //! Reference: llama.cpp `src/models/gemma4.cpp` (MIT, see `THIRD_PARTY_NOTICES.md`); the graph is re-derived from the spec, not
 //! copied. CPU engine only.
+#![allow(
+    clippy::unreachable,
+    reason = "layer kind and state kind are built together by the same constructor, so the mismatch arms cannot run; the trait and hot-path signatures carry no error (ADR 0040)"
+)]
 
 use rayon::prelude::*;
 use strata_gguf::{GgufSet, Value, f16_to_f32, f32_to_f16};
@@ -571,11 +575,13 @@ impl<'a> Gemma4<'a> {
                 } else {
                     g = vec![0f32; ff];
                     let mut uu = vec![0f32; ff];
+                    #[allow(clippy::expect_used, reason = "load() guarantees a separate gate and up when there is no fused gate_up (ADR 0040)")]
                     m.gate
                         .as_ref()
                         .expect("separate gate")
                         .get(ex)
                         .matvec_seq(&x, &mut g);
+                    #[allow(clippy::expect_used, reason = "load() guarantees a separate gate and up when there is no fused gate_up (ADR 0040)")]
                     m.up.as_ref()
                         .expect("separate up")
                         .get(ex)
@@ -668,11 +674,19 @@ impl<'a> Gemma4<'a> {
             } else {
                 let mut g = vec![0f32; n * ff];
                 let mut u = vec![0f32; n * ff];
+                #[allow(
+                    clippy::expect_used,
+                    reason = "load() guarantees a separate gate and up when there is no fused gate_up (ADR 0040)"
+                )]
                 m.gate
                     .as_ref()
                     .expect("separate gate")
                     .get(ex)
                     .matmul(&gather, n, &mut g);
+                #[allow(
+                    clippy::expect_used,
+                    reason = "load() guarantees a separate gate and up when there is no fused gate_up (ADR 0040)"
+                )]
                 m.up.as_ref()
                     .expect("separate up")
                     .get(ex)

@@ -4,6 +4,10 @@
 //! host memory) with its exact matvec kernels: F32/F16/BF16/Q8_0 are bit-identical to the CPU engine, the other
 //! quantised kinds use the vendored `native_mmvq` kernels (Q8_1 activations) and are tolerance-bounded. The `qwen3moe`
 //! model that used to live here is [`crate::moe::HipMoe`] with [`crate::moe::MoeFamily::Qwen3`].
+#![allow(
+    clippy::expect_used,
+    reason = "layer plans, per-layer device state and chunk buffers are created by the engine constructor or the caller before these paths run, so the lookups cannot fail; construction returns its errors (ADR 0040)"
+)]
 
 use strata_engine::model::ModelError;
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};

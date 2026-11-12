@@ -1,6 +1,11 @@
 //! `GpuEngine`: a model file on the device with greedy decoding, one submission per token (spec S19-R053..R055). The
 //! loader is `model.rs`; the graph is [`Stack`]. This is a test-only engine: it is not wired into the server or the CLI
 //! (S19-R058), and it has no residency fallback (G3c).
+#![allow(
+    clippy::expect_used,
+    clippy::unreachable,
+    reason = "pipelines, shapes and the staged/single split are fixed when the device stack is built, so these arms and lookups cannot fail afterwards; the device entry points return their errors from the build step (ADR 0040)"
+)]
 
 use std::path::Path;
 pub use strata_engine::expert_plan::ExpertStats;

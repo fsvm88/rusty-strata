@@ -2,6 +2,10 @@
 //! same way (spec S17-R002). Each function is the arithmetic that sits between two trace points or two projections, so
 //! the models keep their own projections, their tracer calls and their residual handling, and only the shared
 //! arithmetic lives here. The operation order is unchanged from the original inline code: results are bit-identical.
+#![allow(
+    clippy::unreachable,
+    reason = "layer kind and state kind are built together by the same constructor, so the mismatch arms cannot run; the trait and hot-path signatures carry no error (ADR 0040)"
+)]
 
 use std::ops::Range;
 

@@ -25,6 +25,10 @@
 //!
 //! llama.cpp rotates queries, keys and the output by a Hadamard matrix around the attention and the indexer; the matrix is
 //! orthonormal and applied on both sides of every dot product, so it is not applied here (rounding differs, values do not).
+#![allow(
+    clippy::unreachable,
+    reason = "layer kind and state kind are built together by the same constructor, so the mismatch arms cannot run; the trait and hot-path signatures carry no error (ADR 0040)"
+)]
 
 use std::collections::VecDeque;
 
@@ -635,8 +639,8 @@ impl<'a> Deepseek4<'a> {
             Some(Value::Bool(b)) => *b,
             _ => return Err(ModelError::Key(p("expert_weights_norm"))),
         };
-        let clamp_exp =
-            per_layer_f32(set, &p("swiglu_clamp_exp"), n_all, true)?.expect("required key present");
+        let clamp_exp = per_layer_f32(set, &p("swiglu_clamp_exp"), n_all, true)?
+            .ok_or_else(|| ModelError::Key(p("swiglu_clamp_exp")))?;
         let clamp_sh = per_layer_f32(set, &p("swiglu_clamp_shexp"), n_all, false)?
             .unwrap_or_else(|| clamp_exp.clone());
         let n_vocab = match &shared {

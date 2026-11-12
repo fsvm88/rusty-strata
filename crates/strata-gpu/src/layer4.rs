@@ -14,6 +14,10 @@
 //! [`load_layer4`] builds one layer from a GGUF set, using the engine's validated hyperparameters and the engine's own
 //! refusals (a context beyond the dense range of a sparse layer). Every weight kind the device has no kernel for is
 //! refused, naming the tensor.
+#![allow(
+    clippy::expect_used,
+    reason = "pipelines, shapes and the staged/single split are fixed when the device stack is built, so these arms and lookups cannot fail afterwards; the device entry points return their errors from the build step (ADR 0040)"
+)]
 
 use strata_engine::deltanet::LinearShape;
 use strata_engine::model4::{Hp4, PleHp, Qwen4Exp};

@@ -327,6 +327,10 @@ impl MtpSubsetHead {
     }
 
     /// `out[i] = dot(row i, x)` over the gathered rows.
+    #[allow(
+        clippy::expect_used,
+        reason = "the gathered rows keep every row byte length (ADR 0040)"
+    )]
     pub(crate) fn matvec(&self, x: &[f32], out: &mut [f32]) {
         let w = Matrix::new(&self.data, self.ty, self.ids.len(), self.cols)
             .expect("the gathered rows keep every row's byte length");

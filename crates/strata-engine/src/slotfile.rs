@@ -3,6 +3,10 @@
 //!
 //! Layout (little endian): magic `STRATASLOT`, version u8, model id (u32 length + text), kind u8 (1 = qwen35moe,
 //! 2 = qwen4exp, 3 to 6 the attention-only MoEs, 7 = deepseek2/deepseek32, 8 = deepseek4, 9 = deepseek41), ids (u32 count + u32s), logits (u32 count + f32s), state, SHA-256 of everything before.
+#![allow(
+    clippy::unreachable,
+    reason = "layer kind and state kind are built together by the same constructor, so the mismatch arms cannot run; the trait and hot-path signatures carry no error (ADR 0040)"
+)]
 
 use sha2::{Digest, Sha256};
 
@@ -102,10 +106,13 @@ impl R<'_> {
         self.0 = b;
         Ok(a)
     }
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], SlotError> {
+        self.take(N)?
+            .try_into()
+            .map_err(|_| SlotError::Damaged("ends early".into()))
+    }
     fn u32(&mut self) -> Result<u32, SlotError> {
-        Ok(u32::from_le_bytes(
-            self.take(4)?.try_into().expect("4 bytes"),
-        ))
+        Ok(u32::from_le_bytes(self.array()?))
     }
     fn u8(&mut self) -> Result<u8, SlotError> {
         Ok(self.take(1)?[0])
@@ -937,7 +944,7 @@ impl Slot {
         let n_prev = r.u32()? as usize;
         let mut prev = Vec::new();
         for _ in 0..n_prev {
-            prev.push(i64::from_le_bytes(r.take(8)?.try_into().expect("8")));
+            prev.push(i64::from_le_bytes(r.array()?));
         }
         let fresh = m.new_state();
         check_layers(&layers, &fresh.layers, pos, m.hp.n_head_kv * m.hp.head_dim)?;

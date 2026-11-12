@@ -63,8 +63,11 @@ pub enum ProfileError {
 
 const MAGIC: &[u8; 4] = b"STRP";
 
+/// The little-endian `u32` at `at`, or 0 past the end (every caller has checked the length it reads within).
 fn u32_at(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
+    b.get(at..)
+        .and_then(|s| s.first_chunk::<4>())
+        .map_or(0, |a| u32::from_le_bytes(*a))
 }
 
 impl Profile {
@@ -73,7 +76,7 @@ impl Profile {
     /// # Errors
     /// [`ProfileError`] for anything wrong; nothing is guessed.
     pub fn from_bytes(b: &[u8]) -> Result<Self, ProfileError> {
-        if b.len() < 24 || &b[..4] != MAGIC {
+        if b.len() < 24 || b.get(..4) != Some(MAGIC.as_slice()) {
             return Err(ProfileError::Magic);
         }
         let version = u32_at(b, 4);

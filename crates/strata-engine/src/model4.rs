@@ -4,6 +4,10 @@
 //! Reference implementation, one token at a time, f32 activations. Attention is dense: it is exactly what the sparse
 //! indexer selects while the cache holds at most `indexer_top_k + ratio - 1` cells; longer contexts return
 //! [`ModelError::Unsupported`] instead of silently diverging.
+#![allow(
+    clippy::unreachable,
+    reason = "layer kind and state kind are built together by the same constructor, so the mismatch arms cannot run; the trait and hot-path signatures carry no error (ADR 0040)"
+)]
 
 use std::ops::Range;
 

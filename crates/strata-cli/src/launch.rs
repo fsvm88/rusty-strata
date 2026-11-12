@@ -102,25 +102,24 @@ pub struct Network {
 
 /// A fresh random key (32 hex characters from the operating system's randomness).
 ///
-/// # Panics
-/// If `/dev/urandom` cannot be read.
-#[must_use]
-pub fn new_key() -> String {
+/// # Errors
+/// When `/dev/urandom` cannot be read: no key is better than a weak one.
+pub fn new_key() -> std::io::Result<String> {
     let mut b = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut b))
-        .expect("read /dev/urandom");
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 /// Host and key from the flags (spec S14-R006). `lan` generates a key unless `no_key`; `new_key_flag` forces one.
-#[must_use]
+///
+/// # Errors
+/// When a key has to be generated and the operating system's randomness cannot be read.
 pub fn resolve_network(
     access: Access,
     given_key: Option<String>,
     no_key: bool,
     new_key_flag: bool,
-) -> Network {
+) -> std::io::Result<Network> {
     let host = match access {
         Access::Local => "127.0.0.1",
         Access::Lan => "0.0.0.0",
@@ -130,14 +129,14 @@ pub fn resolve_network(
     } else if let Some(k) = given_key {
         Some(k)
     } else if new_key_flag || access == Access::Lan {
-        Some(new_key())
+        Some(new_key()?)
     } else {
         None
     };
-    Network {
+    Ok(Network {
         host: host.into(),
         api_key,
-    }
+    })
 }
 
 /// `abcd…wxyz`; short keys are hidden entirely.

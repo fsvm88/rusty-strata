@@ -173,13 +173,18 @@ impl TensorInfo {
             });
         }
         let chunk = self.n_bytes()? / count;
-        let (start, end) = (index * chunk, (index + 1) * chunk);
-        data.get(start as usize..end as usize)
-            .ok_or(GgufError::Truncated {
-                at: start,
-                need: chunk,
-                len: data.len() as u64,
-            })
+        let trunc = |at: u64| GgufError::Truncated {
+            at,
+            need: chunk,
+            len: data.len() as u64,
+        };
+        // `index < count` and `chunk * count <= n_bytes`, so these cannot overflow; checked anyway
+        let start = index.checked_mul(chunk).ok_or_else(|| trunc(u64::MAX))?;
+        let end = start.checked_add(chunk).ok_or_else(|| trunc(start))?;
+        let range = usize::try_from(start).ok().zip(usize::try_from(end).ok());
+        range
+            .and_then(|(s, e)| data.get(s..e))
+            .ok_or_else(|| trunc(start))
     }
 }
 
@@ -226,22 +231,39 @@ impl<'a> Cursor<'a> {
                 need: n,
                 len,
             })?;
-        let s = &self.b[self.pos as usize..end as usize];
+        let trunc = || GgufError::Truncated {
+            at: self.pos,
+            need: n,
+            len,
+        };
+        let (start, stop) = (
+            usize::try_from(self.pos).map_err(|_| trunc())?,
+            usize::try_from(end).map_err(|_| trunc())?,
+        );
+        let s = self.b.get(start..stop).ok_or_else(trunc)?;
         self.pos = end;
         Ok(s)
     }
     fn remaining(&self) -> u64 {
         self.b.len() as u64 - self.pos.min(self.b.len() as u64)
     }
+    /// The next `N` bytes as an array (`take` returned exactly `N`, so the conversion cannot fail; it is still an
+    /// error and not a panic).
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let at = self.pos;
+        self.take(N as u64)?
+            .try_into()
+            .map_err(|_| GgufError::Truncated {
+                at,
+                need: N as u64,
+                len: self.b.len() as u64,
+            })
+    }
     fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(
-            self.take(4)?.try_into().expect("4 bytes"),
-        ))
+        Ok(u32::from_le_bytes(self.array()?))
     }
     fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(
-            self.take(8)?.try_into().expect("8 bytes"),
-        ))
+        Ok(u64::from_le_bytes(self.array()?))
     }
     fn string(&mut self) -> Result<String> {
         let n = self.u64()?;
@@ -251,20 +273,18 @@ impl<'a> Cursor<'a> {
     fn value(&mut self, ty: u32, depth: u32) -> Result<Value> {
         macro_rules! num {
             ($v:ident, $t:ty, $n:expr) => {
-                Value::$v(<$t>::from_le_bytes(
-                    self.take($n)?.try_into().expect("fixed size"),
-                ))
+                Value::$v(<$t>::from_le_bytes(self.array::<$n>()?))
             };
         }
         Ok(match ty {
-            0 => Value::U8(self.take(1)?[0]),
-            1 => Value::I8(self.take(1)?[0] as i8),
+            0 => Value::U8(u8::from_le_bytes(self.array()?)),
+            1 => Value::I8(i8::from_le_bytes(self.array()?)),
             2 => num!(U16, u16, 2),
             3 => num!(I16, i16, 2),
             4 => num!(U32, u32, 4),
             5 => num!(I32, i32, 4),
             6 => num!(F32, f32, 4),
-            7 => Value::Bool(self.take(1)?[0] != 0),
+            7 => Value::Bool(u8::from_le_bytes(self.array()?) != 0),
             8 => Value::Str(self.string()?),
             9 => {
                 if depth >= MAX_DEPTH {
@@ -285,7 +305,7 @@ impl<'a> Cursor<'a> {
                 }
                 // the count is exact only for fixed-size elements; others grow as they parse
                 let mut v = if fixed_elem_bytes(et) {
-                    Vec::with_capacity(n as usize)
+                    Vec::with_capacity(usize::try_from(n).unwrap_or(0))
                 } else {
                     Vec::new()
                 };
@@ -396,7 +416,7 @@ impl GgufFile {
             .collect();
         let alignment = match meta_index
             .get("general.alignment")
-            .and_then(|&i| metadata[i].1.as_u64())
+            .and_then(|&i| metadata.get(i)?.1.as_u64())
         {
             Some(0) => return Err(GgufError::BadAlignment(0)),
             Some(a) => a,
@@ -448,7 +468,10 @@ impl GgufFile {
     /// Metadata lookup.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&Value> {
-        self.meta_index.get(key).map(|&i| &self.metadata[i].1)
+        self.meta_index
+            .get(key)
+            .and_then(|&i| self.metadata.get(i))
+            .map(|(_, v)| v)
     }
 
     /// Integer metadata as `u64`.
@@ -472,7 +495,9 @@ impl GgufFile {
     /// Tensor lookup by name.
     #[must_use]
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
-        self.tensor_index.get(name).map(|&i| &self.tensors[i])
+        self.tensor_index
+            .get(name)
+            .and_then(|&i| self.tensors.get(i))
     }
 
     /// The raw bytes of a tensor, borrowed from the file mapping.
@@ -488,8 +513,10 @@ impl GgufFile {
             .checked_add(t.offset)
             .and_then(|s| s.checked_add(n).map(|e| (s, e)))
             .filter(|&(_, e)| e <= len);
-        match range {
-            Some((s, e)) => Ok(&all[s as usize..e as usize]),
+        let bytes =
+            range.and_then(|(s, e)| all.get(usize::try_from(s).ok()?..usize::try_from(e).ok()?));
+        match bytes {
+            Some(b) => Ok(b),
             None => Err(GgufError::DataOutOfRange {
                 tensor: t.name.clone(),
                 start: self.data_start.saturating_add(t.offset),

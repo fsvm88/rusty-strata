@@ -11,6 +11,10 @@
 //! CPU. The tensor kinds the Swift pack
 //! uses (BF16/F16/F32, Q2_0, Q6_K, Q8_0, IQ1_M, IQ2_XXS, IQ2_S, IQ3_S, IQ4_NL, IQ4_XS) are all on the exact or native
 //! path.
+#![allow(
+    clippy::expect_used,
+    reason = "layer plans, per-layer device state and chunk buffers are created by the engine constructor or the caller before these paths run, so the lookups cannot fail; construction returns its errors (ADR 0040)"
+)]
 
 use strata_engine::model4::{PleHp, Qwen4Exp};
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};

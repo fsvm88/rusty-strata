@@ -16,6 +16,14 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
+# Panic policy (ADR 0040): no panicking shortcuts in production code; a documented local invariant gets an
+# `#[allow(clippy::expect_used, reason = "...")]`. Indexing in hot kernels is covered by load-time validation instead.
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+unreachable = "warn"
+todo = "warn"
+unimplemented = "warn"
 
 # Line tables keep backtraces and panic locations; full debuginfo is the bulk of the link time and of target/ (348 GB).
 [profile.dev]

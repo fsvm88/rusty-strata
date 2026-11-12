@@ -131,7 +131,7 @@ fn match_at(v: Variant, s: &str) -> usize {
         return n;
     }
     let mut it = s.chars();
-    let c = it.next().expect("non-empty");
+    let Some(c) = it.next() else { return 0 };
     // 2. optional char that is neither newline, letter nor number, then letters
     if !is_nl(c) && !is_letter(c) && !is_number(c) {
         let after = c.len_utf8();
@@ -204,7 +204,7 @@ fn whitespace(s: &str, c: char) -> usize {
 /// each after an optional prefix character that is not a newline, letter or number. Uppercase ASCII letters are only `U`,
 /// lowercase ASCII only `L`, every other letter (caseless scripts, accented letters) both.
 pub(crate) fn match_gpt4o(s: &str) -> usize {
-    let c = s.chars().next().expect("non-empty");
+    let Some(c) = s.chars().next() else { return 0 };
     let word = word_gpt4o(s);
     if word > 0 {
         return word;
@@ -238,7 +238,7 @@ pub(crate) fn match_gpt4o(s: &str) -> usize {
 fn word_gpt4o(s: &str) -> usize {
     let upper = |c: char| is_letter(c) && !c.is_ascii_lowercase();
     let lower = |c: char| is_letter(c) && !c.is_ascii_uppercase();
-    let c = s.chars().next().expect("non-empty");
+    let Some(c) = s.chars().next() else { return 0 };
     // the optional prefix: greedy, and without it the match would have to start at a letter, which `c` is not
     let start = if !is_nl(c) && !is_letter(c) && !is_number(c) {
         c.len_utf8()

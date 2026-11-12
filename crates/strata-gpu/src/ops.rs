@@ -1,5 +1,10 @@
 //! Device ops of spec S19 (G1): pipelines compiled once per device, one step builder per op, and host runners that
 //! execute one op on host data (for the per-op tests; a model never calls them).
+#![allow(
+    clippy::expect_used,
+    clippy::unreachable,
+    reason = "pipelines, shapes and the staged/single split are fixed when the device stack is built, so these arms and lookups cannot fail afterwards; the device entry points return their errors from the build step (ADR 0040)"
+)]
 
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Step};

@@ -98,7 +98,7 @@ fn intern(t: Transform) -> &'static Transform {
     let mut c = C
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-        .expect("hadamard tx cache");
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = (std::ptr::from_ref(t.h) as usize, t.width, t.perm, t.inverse);
     c.entry(key).or_insert_with(|| Box::leak(Box::new(t)))
 }
@@ -207,7 +207,9 @@ impl Hadamard {
                 mix(u64::from(b));
             }
         }
-        let mut c = cache().lock().expect("hadamard cache");
+        let mut c = cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let r: &'static Hadamard = c.entry(fp).or_insert_with(|| Box::leak(Box::new(h)));
         Ok(Some(r))
     }

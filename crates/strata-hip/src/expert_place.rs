@@ -15,6 +15,10 @@
 //!
 //! Synthetic evidence only so far (see ADR 0021, "Stage 2 built"). The padding, the segment arithmetic and the planner
 //! wiring below are pure functions, unit-tested without a device.
+#![allow(
+    clippy::expect_used,
+    reason = "layer plans, per-layer device state and chunk buffers are created by the engine constructor or the caller before these paths run, so the lookups cannot fail; construction returns its errors (ADR 0040)"
+)]
 
 use std::sync::Mutex;
 

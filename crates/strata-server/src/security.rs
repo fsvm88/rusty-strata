@@ -25,7 +25,9 @@ pub fn host_name(value: &str) -> String {
     match v.matches(':').count() {
         0 => {}
         1 => {
-            let (h, port) = v.split_once(':').expect("one colon");
+            let Some((h, port)) = v.split_once(':') else {
+                return String::new();
+            };
             if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
                 return String::new();
             }

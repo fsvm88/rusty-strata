@@ -71,7 +71,9 @@ fn to_item(v: &Value) -> Option<Item> {
 }
 
 fn set(doc: &mut DocumentMut, key: &str, v: &Value) -> Result<(), String> {
-    let (table, name) = key.split_once('.').expect("dotted");
+    let (table, name) = key
+        .split_once('.')
+        .ok_or_else(|| format!("{key}: not a `table.name` key"))?;
     let item = to_item(v)
         .ok_or_else(|| format!("{key}: the value {v} has a shape this config cannot hold"))?;
     if !doc.contains_key(table) {

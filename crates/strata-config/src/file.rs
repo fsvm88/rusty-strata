@@ -232,7 +232,9 @@ pub fn with_overrides(base: &str, sets: &[String]) -> Result<(Config, Vec<String
 }
 
 fn set(doc: &mut DocumentMut, key: &str, new: &Value) {
-    let (table, name) = key.split_once('.').expect("dotted key");
+    let Some((table, name)) = key.split_once('.') else {
+        return; // every key of the schema is `table.name`; nothing to set otherwise
+    };
     if new.is_null() {
         if let Some(t) = doc.get_mut(table).and_then(Item::as_table_mut) {
             t.remove(name);
