@@ -1,0 +1,198 @@
+//! The fast-mode split-KV attention (`k_attn_split_part` / `k_attn_tile_part` + merge) against an f64 host reference: decode (one row),
+//! token chunks (the tiled kernel), a sliding window with sinks and the sigmoid output gate, for several head layouts. The kernels engage
+//! from 384 cells; below that the older kernels run (tested elsewhere). Skips without a device.
+#![allow(missing_docs)]
+
+use strata_hip::{Hip, KvSide};
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        ((z >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+
+    fn floats(&mut self, n: usize) -> Vec<f32> {
+        (0..n).map(|_| self.next()).collect()
+    }
+}
+
+fn bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn floats(b: &[u8]) -> Vec<f32> {
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
+}
+
+/// The reference for row `r` of a chunk that starts with `n0` cells: head `h` attends to cells `lo..n0 + r + 1`... (`n_cells = n0 + r`).
+#[allow(clippy::too_many_arguments)]
+fn reference(
+    (q, k, v): (&[f32], &[f32], &[f32]),
+    (nh, nkv, hd): (usize, usize, usize),
+    (n0, rows, n_swa): (usize, usize, usize),
+    scale: f32,
+    sinks: Option<&[f32]>,
+    gate: Option<&[f32]>,
+) -> Vec<f32> {
+    let mut out = vec![0f32; rows * nh * hd];
+    let group = nh / nkv;
+    for r in 0..rows {
+        let n_cells = n0 + r;
+        let lo = if n_swa > 0 && n_cells > n_swa {
+            n_cells - n_swa
+        } else {
+            0
+        };
+        for h in 0..nh {
+            let kvh = h / group;
+            let qh = &q[(r * nh + h) * hd..][..hd];
+            let sc: Vec<f64> = (lo..n_cells)
+                .map(|p| {
+                    let kr = &k[(p * nkv + kvh) * hd..][..hd];
+                    f64::from(scale)
+                        * qh.iter()
+                            .zip(kr)
+                            .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                            .sum::<f64>()
+                })
+                .collect();
+            let sink = sinks.map(|s| f64::from(s[h]));
+            let m = sc
+                .iter()
+                .copied()
+                .chain(sink)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let es: Vec<f64> = sc.iter().map(|s| (s - m).exp()).collect();
+            let total: f64 = es.iter().sum::<f64>() + sink.map_or(0.0, |s| (s - m).exp());
+            for d in 0..hd {
+                let mut acc = 0f64;
+                for (i, p) in (lo..n_cells).enumerate() {
+                    acc += es[i] * f64::from(v[(p * nkv + kvh) * hd + d]);
+                }
+                let mut val = acc / total;
+                if let Some(g) = gate {
+                    let x = f64::from(g[(r * nh + h) * hd + d]);
+                    val *= 1.0 / (1.0 + (-x).exp());
+                }
+                out[(r * nh + h) * hd + d] = val as f32;
+            }
+        }
+    }
+    out
+}
+
+fn worst(got: &[f32], want: &[f32]) -> f32 {
+    let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+    got.iter()
+        .zip(want)
+        .map(|(g, w)| (g - w).abs() / scale)
+        .fold(0f32, f32::max)
+}
+
+// covers S24-R023
+#[test]
+fn the_split_kv_attention_matches_a_host_reference_for_decode_chunks_windows_sinks_and_gates() {
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let hip = Hip::open().unwrap();
+    hip.set_fast_matvec(true);
+    let layouts = [
+        (8, 2, 64),
+        (32, 8, 128),
+        (8, 8, 128),
+        (16, 2, 128),
+        (8, 1, 64),
+        (4, 1, 256),
+    ];
+    let mut rng = Rng(7);
+    for &(nh, nkv, hd) in &layouts {
+        // (first cell count, rows, window, sinks, gate): decode, a chunk across several 256-cell chunks, a window, sinks and a gate
+        for &(n0, rows, n_swa, with_sink, with_gate) in &[
+            (1000usize, 1usize, 0usize, false, false),
+            (1000, 1, 0, false, true),
+            (900, 64, 0, false, false),
+            (900, 64, 0, false, true),
+            (700, 40, 0, true, false),
+            (1100, 1, 600, true, false),
+            (1100, 48, 600, true, false),
+        ] {
+            let n_max = n0 + rows - 1;
+            let kw = nkv * hd;
+            let ks = rng
+                .floats(n_max * kw)
+                .iter()
+                .map(|x| x * 0.4)
+                .collect::<Vec<_>>();
+            let vs = rng.floats(n_max * kw);
+            let qs = rng
+                .floats(rows * nh * hd)
+                .iter()
+                .map(|x| x * 0.4)
+                .collect::<Vec<_>>();
+            let sinks = rng.floats(nh);
+            let gates = rng.floats(rows * nh * hd);
+            let scale = 1.0 / (hd as f32).sqrt();
+            let want = reference(
+                (&qs, &ks, &vs),
+                (nh, nkv, hd),
+                (n0, rows, n_swa),
+                scale,
+                with_sink.then_some(&sinks[..]),
+                with_gate.then_some(&gates[..]),
+            );
+            let kb = hip.buffer(&bytes(&ks)).unwrap();
+            let vb = hip.buffer(&bytes(&vs)).unwrap();
+            let kc = hip.kv_cache_buffer(n_max, nkv, hd, KvSide::Keys).unwrap();
+            let vc = hip.kv_cache_buffer(n_max, nkv, hd, KvSide::Values).unwrap();
+            hip.kv_append_rows(&kb, &vb, &kc, &vc, nkv, hd, 0, n_max)
+                .unwrap();
+            let q = hip.buffer(&bytes(&qs)).unwrap();
+            let gate = hip.buffer(&bytes(&gates)).unwrap();
+            let sk = hip.buffer(&bytes(&sinks)).unwrap();
+            let stride = 4 * (n_max + 1) * 4 / 4 + 1024; // generous: room for the partials of every head layout
+            let sc = hip.alloc(rows * nh * stride * 4).unwrap();
+            let out = hip.alloc(rows * nh * hd * 4).unwrap();
+            if with_sink {
+                hip.attention_sink(
+                    &q, &kc, &vc, &sk, n0, nh, nkv, hd, &sc, stride, &out, rows, n_swa, 0.0,
+                )
+                .unwrap();
+            } else if rows == 1 && !with_gate {
+                hip.attention(&q, &kc, &vc, None, None, n0, nh, nkv, hd, &sc, &out)
+                    .unwrap();
+            } else if rows == 1 {
+                hip.attention(&q, &kc, &vc, Some(&gate), None, n0, nh, nkv, hd, &sc, &out)
+                    .unwrap();
+            } else if with_gate {
+                hip.attention_rows_gated(
+                    &q, &kc, &vc, &gate, n0, nh, nkv, hd, &sc, stride, &out, rows,
+                )
+                .unwrap();
+            } else {
+                hip.attention_rows(&q, &kc, &vc, n0, nh, nkv, hd, &sc, stride, &out, rows)
+                    .unwrap();
+            }
+            let got = floats(&hip.download(&out, rows * nh * hd * 4).unwrap());
+            let w = worst(&got, &want);
+            eprintln!(
+                "split attention {nh}/{nkv}x{hd} n0 {n0} rows {rows} window {n_swa} sink {with_sink} gate {with_gate}: worst {w:e}"
+            );
+            assert!(
+                w <= 2e-5,
+                "{nh}/{nkv}x{hd} n0 {n0} rows {rows} window {n_swa} sink {with_sink} gate {with_gate}: worst {w:e}"
+            );
+        }
+    }
+}

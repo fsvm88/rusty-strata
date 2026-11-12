@@ -1032,6 +1032,24 @@ unsafe extern "C" {
         used: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_attention_split(
+        q: *const f32,
+        kc: *const f32,
+        vc: *const f32,
+        sinks: *const f32,
+        gate: *const f32,
+        n_pos0: c_int,
+        n_head: c_int,
+        nkv: c_int,
+        hd: c_int,
+        part: *mut f32,
+        stride: c_int,
+        out: *mut f32,
+        rows: c_int,
+        n_swa: c_int,
+        attn_scale: f32,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_scale_all(x: *mut f32, s: f32, n: c_int, stream: HipStream) -> c_int;
     pub(crate) fn strata_hip_relu_sq(x: *mut f32, n: c_int, stream: HipStream) -> c_int;
     pub(crate) fn strata_hip_lfm2_conv(

@@ -2245,6 +2245,320 @@ __global__ void k_attention_sink(const float* q_all, const float* kc, const floa
     }
 }
 
+// Split-KV attention, fast mode: the cells of a (row, head) are cut into chunks of ATT_CH; block (head, chunk, row) scores its chunk, takes its own
+// maximum and exponentials and writes the unnormalised weighted value sum with (max, sum) into `part` (hd + 2 floats per chunk, at
+// `[(row * n_head + head) * stride + chunk * (hd + 2)]`); k_attn_split_merge combines the chunks (and the sink logit, when given) and applies the
+// optional sigmoid output gate. Same maths as k_attention_sink / k_attention, in a different float order; f32 caches without a ring.
+#define ATT_CH 256
+__global__ void k_attn_split_part(const float* q_all, const float* kc, const float* vc, int n_pos0, int n_head, int nkv, int hd,
+                                  float* part, int stride, int n_swa, float attn_scale) {
+    const int h = blockIdx.x;
+    const int c = blockIdx.y;
+    const int row = blockIdx.z;
+    const int t = threadIdx.x;
+    const int nt = blockDim.x;
+    const int kvh = h / (n_head / nkv);
+    const int n_cells = n_pos0 + row;
+    const int lo = (n_swa > 0 && n_cells > n_swa) ? n_cells - n_swa : 0;
+    // chunks are absolute (cells c * ATT_CH ..), clipped to the row's window [lo, n_cells)
+    const int start = max(c * ATT_CH, lo);
+    const int cnt = min((c + 1) * ATT_CH, n_cells) - start;
+    float* pout = part + (size_t(row) * n_head + h) * size_t(stride) + size_t(c) * size_t(hd + 2);
+    if (cnt <= 0) {
+        for (int d = t; d < hd; d += nt) {
+            pout[d] = 0.0f;
+        }
+        if (t == 0) {
+            pout[hd] = -INFINITY;
+            pout[hd + 1] = 0.0f;
+        }
+        return;
+    }
+    __shared__ float red[256];
+    __shared__ float sc[ATT_CH];
+    __shared__ float4 pv[256];
+    __shared__ float4 qs[64];
+    const float* q = q_all + (size_t(row) * n_head + h) * size_t(hd);
+    const float scale = attn_scale != 0.0f ? attn_scale : 1.0f / sqrtf(float(hd));
+    const size_t cell_w = size_t(nkv) * size_t(hd);
+    const int lanes = hd / 4;
+    for (int i = t; i < lanes; i += nt) {
+        qs[i] = reinterpret_cast<const float4*>(q)[i];
+    }
+    __syncthreads();
+    float s = -INFINITY;
+    if (t < cnt) {
+        const float4* krow = reinterpret_cast<const float4*>(kc + (size_t(start + t) * nkv + kvh) * size_t(hd));
+        float s0 = 0.0f, s1 = 0.0f;
+        for (int i = 0; i < lanes; ++i) {
+            const float4 k4 = krow[i];
+            const float4 q4 = qs[i];
+            s0 += q4.x * k4.x + q4.y * k4.y;
+            s1 += q4.z * k4.z + q4.w * k4.w;
+        }
+        s = (s0 + s1) * scale;
+    }
+    red[t] = s;
+    __syncthreads();
+    for (int o = nt / 2; o > 0; o >>= 1) {
+        if (t < o) {
+            red[t] = fmaxf(red[t], red[t + o]);
+        }
+        __syncthreads();
+    }
+    const float mx = red[0];
+    __syncthreads();
+    const float e = t < cnt ? expf(s - mx) : 0.0f;
+    sc[t] = e;
+    red[t] = e;
+    __syncthreads();
+    for (int o = nt / 2; o > 0; o >>= 1) {
+        if (t < o) {
+            red[t] += red[t + o];
+        }
+        __syncthreads();
+    }
+    const float total = red[0];
+    const int groups = nt / lanes;
+    const int l = t % lanes;
+    const int g = t / lanes;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (g < groups) {
+        const float* vbase = vc + size_t(kvh) * hd + 4 * l + size_t(start) * cell_w;
+        int p = g;
+        for (; p + 3 * groups < cnt; p += 4 * groups) {
+            const float4 v0 = *reinterpret_cast<const float4*>(vbase + size_t(p) * cell_w);
+            const float4 v1 = *reinterpret_cast<const float4*>(vbase + size_t(p + groups) * cell_w);
+            const float4 v2 = *reinterpret_cast<const float4*>(vbase + size_t(p + 2 * groups) * cell_w);
+            const float4 v3 = *reinterpret_cast<const float4*>(vbase + size_t(p + 3 * groups) * cell_w);
+            const float w0 = sc[p], w1 = sc[p + groups], w2 = sc[p + 2 * groups], w3 = sc[p + 3 * groups];
+            acc.x += w0 * v0.x + w1 * v1.x + w2 * v2.x + w3 * v3.x;
+            acc.y += w0 * v0.y + w1 * v1.y + w2 * v2.y + w3 * v3.y;
+            acc.z += w0 * v0.z + w1 * v1.z + w2 * v2.z + w3 * v3.z;
+            acc.w += w0 * v0.w + w1 * v1.w + w2 * v2.w + w3 * v3.w;
+        }
+        for (; p < cnt; p += groups) {
+            const float4 v0 = *reinterpret_cast<const float4*>(vbase + size_t(p) * cell_w);
+            const float w0 = sc[p];
+            acc.x += w0 * v0.x;
+            acc.y += w0 * v0.y;
+            acc.z += w0 * v0.z;
+            acc.w += w0 * v0.w;
+        }
+    }
+    pv[t] = acc;
+    __syncthreads();
+    if (g == 0) {
+        float4 tot = pv[l];
+        for (int j = 1; j < groups; ++j) {
+            const float4 a = pv[j * lanes + l];
+            tot.x += a.x;
+            tot.y += a.y;
+            tot.z += a.z;
+            tot.w += a.w;
+        }
+        reinterpret_cast<float4*>(pout)[l] = tot;
+    }
+    if (t == 0) {
+        pout[hd] = mx;
+        pout[hd + 1] = total;
+    }
+}
+
+// Tiled split-KV attention for token chunks (rows > 1): block (kv head, chunk, row tile) scores its 256 cells for all `G` query heads of the kv
+// group and `RT` consecutive rows at once (`QV = G * RT <= 16` query vectors), so each key and value row is read once per tile, not once per
+// (row, head). Partials go to the same layout as k_attn_split_part (one record per query vector and chunk) for k_attn_split_merge.
+#define ATT_MAXQV 16
+__global__ void k_attn_tile_part(const float* q_all, const float* kc, const float* vc, int n_pos0, int n_head, int nkv, int hd, int rows,
+                                 int rt_rows, float* part, int stride, int n_swa, float attn_scale) {
+    const int kvh = blockIdx.x;
+    const int c = blockIdx.y;
+    const int r0 = blockIdx.z * rt_rows;
+    const int G = n_head / nkv;
+    const int nr = min(rt_rows, rows - r0);
+    const int QV = G * nr;
+    const int t = threadIdx.x;
+    const int nt = blockDim.x;
+    const int first_cells = n_pos0 + r0;
+    const int last_cells = n_pos0 + r0 + nr - 1;
+    const int lo_first = (n_swa > 0 && first_cells > n_swa) ? first_cells - n_swa : 0;
+    const int cbeg = c * ATT_CH;
+    if (cbeg >= last_cells || cbeg + ATT_CH <= lo_first) {
+        return;  // no row of the tile reads this chunk
+    }
+    __shared__ float4 qs[ATT_MAXQV * 64];
+    __shared__ float sc[ATT_MAXQV * ATT_CH];
+    __shared__ float4 pv[256];
+    __shared__ float wred[ATT_MAXQV * 8];
+    const int lanes = hd / 4;
+    const float scale = attn_scale != 0.0f ? attn_scale : 1.0f / sqrtf(float(hd));
+    const size_t cell_w = size_t(nkv) * size_t(hd);
+    for (int i = t; i < QV * lanes; i += nt) {
+        const int qv = i / lanes;
+        const int j = qv / G;
+        const int g = qv % G;
+        qs[i] = reinterpret_cast<const float4*>(q_all + (size_t(r0 + j) * n_head + kvh * G + g) * size_t(hd))[i % lanes];
+    }
+    __syncthreads();
+    // scores: thread t owns cell cbeg + t
+    const int cell = cbeg + t;
+    float s[ATT_MAXQV];
+#pragma unroll
+    for (int i = 0; i < ATT_MAXQV; ++i) {
+        s[i] = 0.0f;
+    }
+    if (cell < last_cells) {
+        const float4* krow = reinterpret_cast<const float4*>(kc + (size_t(cell) * nkv + kvh) * size_t(hd));
+        for (int i = 0; i < lanes; ++i) {
+            const float4 k4 = krow[i];
+#pragma unroll
+            for (int qv = 0; qv < ATT_MAXQV; ++qv) {
+                if (qv < QV) {
+                    const float4 q4 = qs[qv * lanes + i];
+                    s[qv] += q4.x * k4.x + q4.y * k4.y + q4.z * k4.z + q4.w * k4.w;
+                }
+            }
+        }
+    }
+    const int nw = nt / warpSize;
+    const int wid = t / warpSize;
+    // mask, maximum per query vector (wave shuffles, then across waves)
+#pragma unroll
+    for (int qv = 0; qv < ATT_MAXQV; ++qv) {
+        if (qv < QV) {
+            const int j = qv / G;
+            const int n_cells = n_pos0 + r0 + j;
+            const int lo = (n_swa > 0 && n_cells > n_swa) ? n_cells - n_swa : 0;
+            s[qv] = (cell >= lo && cell < n_cells) ? s[qv] * scale : -INFINITY;
+            float m = s[qv];
+            for (int o = warpSize / 2; o > 0; o >>= 1) {
+                m = fmaxf(m, __shfl_xor(m, o));
+            }
+            if ((t % warpSize) == 0) {
+                wred[qv * 8 + wid] = m;
+            }
+        }
+    }
+    __syncthreads();
+    float mx[ATT_MAXQV];
+#pragma unroll
+    for (int qv = 0; qv < ATT_MAXQV; ++qv) {
+        mx[qv] = -INFINITY;
+        if (qv < QV) {
+            for (int w = 0; w < nw; ++w) {
+                mx[qv] = fmaxf(mx[qv], wred[qv * 8 + w]);
+            }
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int qv = 0; qv < ATT_MAXQV; ++qv) {
+        if (qv < QV) {
+            const float mq = mx[qv] == -INFINITY ? 0.0f : mx[qv];
+            const float e = s[qv] == -INFINITY ? 0.0f : expf(s[qv] - mq);
+            sc[qv * ATT_CH + t] = e;
+            float sum = e;
+            for (int o = warpSize / 2; o > 0; o >>= 1) {
+                sum += __shfl_xor(sum, o);
+            }
+            if ((t % warpSize) == 0) {
+                wred[qv * 8 + wid] = sum;
+            }
+        }
+    }
+    __syncthreads();
+    // values: `lanes` float4 lanes per cell, `groups` thread groups over the chunk's cells, QV accumulators per thread
+    const int groups = nt / lanes;
+    const int l = t % lanes;
+    const int g = t / lanes;
+    float4 acc[ATT_MAXQV];
+#pragma unroll
+    for (int qv = 0; qv < ATT_MAXQV; ++qv) {
+        acc[qv] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    if (g < groups) {
+        const int cend = min(cbeg + ATT_CH, last_cells);
+        const int lo_c = max(cbeg, lo_first);
+        const float* vbase = vc + size_t(kvh) * hd + 4 * l;
+        for (int p = lo_c - cbeg + g; p < cend - cbeg; p += groups) {
+            const float4 v4 = *reinterpret_cast<const float4*>(vbase + size_t(cbeg + p) * cell_w);
+#pragma unroll
+            for (int qv = 0; qv < ATT_MAXQV; ++qv) {
+                if (qv < QV) {
+                    const float w = sc[qv * ATT_CH + p];
+                    acc[qv].x += w * v4.x;
+                    acc[qv].y += w * v4.y;
+                    acc[qv].z += w * v4.z;
+                    acc[qv].w += w * v4.w;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int qv = 0; qv < ATT_MAXQV; ++qv) {
+        if (qv < QV) {
+            pv[t] = acc[qv];
+            __syncthreads();
+            if (g == 0) {
+                float4 tot = pv[l];
+                for (int j = 1; j < groups; ++j) {
+                    const float4 a = pv[j * lanes + l];
+                    tot.x += a.x;
+                    tot.y += a.y;
+                    tot.z += a.z;
+                    tot.w += a.w;
+                }
+                const int j = qv / G;
+                const int h = kvh * G + qv % G;
+                float* pout = part + (size_t(r0 + j) * n_head + h) * size_t(stride) + size_t(c) * size_t(hd + 2);
+                reinterpret_cast<float4*>(pout)[l] = tot;
+                if (l == 0) {
+                    float total = 0.0f;
+                    for (int w = 0; w < nw; ++w) {
+                        total += wred[qv * 8 + w];
+                    }
+                    pout[hd] = mx[qv];
+                    pout[hd + 1] = total;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__global__ void k_attn_split_merge(const float* part, const float* sinks, const float* gate, int n_pos0, int n_head, int hd, int stride,
+                                   int n_swa, float* out_all) {
+    const int h = blockIdx.x;
+    const int row = blockIdx.y;
+    const int n_cells = n_pos0 + row;
+    const int lo = (n_swa > 0 && n_cells > n_swa) ? n_cells - n_swa : 0;
+    const int c0 = lo / ATT_CH;
+    const int n_chunk = (n_cells - 1) / ATT_CH + 1;  // chunks c0 .. n_chunk - 1 hold the row's cells
+    const float* base = part + (size_t(row) * n_head + h) * size_t(stride);
+    float mx = sinks != nullptr ? sinks[h] : -INFINITY;
+    for (int c = c0; c < n_chunk; ++c) {
+        mx = fmaxf(mx, base[size_t(c) * (hd + 2) + hd]);
+    }
+    float total = sinks != nullptr ? expf(sinks[h] - mx) : 0.0f;
+    for (int c = c0; c < n_chunk; ++c) {
+        const float* pc = base + size_t(c) * (hd + 2);
+        total += pc[hd + 1] * expf(pc[hd] - mx);
+    }
+    const float inv = 1.0f / total;
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int c = c0; c < n_chunk; ++c) {
+            const float* pc = base + size_t(c) * (hd + 2);
+            acc += pc[d] * expf(pc[hd] - mx);
+        }
+        float v = acc * inv;
+        if (gate != nullptr) {
+            v *= 1.0f / (1.0f + expf(-gate[(size_t(row) * n_head + h) * size_t(hd) + d]));
+        }
+        out_all[(size_t(row) * n_head + h) * size_t(hd) + d] = v;
+    }
+}
+
 // Router: softmax over n logits, the k largest (lower index on ties), normalised to sum one with the CPU's floor.
 // Router: the CPU's softmax (llama.cpp's `ggml_vec_soft_max_f32`) with the exponentials computed in parallel and the
 // f64 group sum kept sequential, then k rounds of a parallel arg-max (lowest index on ties), normalised to sum one with the CPU's floor.
@@ -4348,6 +4662,27 @@ int strata_hip_attention_sink(const float* q, const float* kc, const float* vc, 
     }
     k_attention_sink<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
         q, kc, vc, sinks, n_pos0, n_head, nkv, hd, scores, score_stride, out, n_swa, attn_scale);
+    return int(hipGetLastError());
+}
+
+int strata_hip_attention_split(const float* q, const float* kc, const float* vc, const float* sinks, const float* gate, int n_pos0,
+                               int n_head, int nkv, int hd, float* part, int stride, float* out, int rows, int n_swa, float attn_scale,
+                               void* stream) {
+    const int n_max = n_pos0 + rows - 1;
+    const int n_chunk_abs = (n_max + ATT_CH - 1) / ATT_CH;
+    if (rows < 1 || hd < 4 || hd % 4 != 0 || hd > 256 || n_chunk_abs < 1 || n_chunk_abs * (hd + 2) > stride) {
+        return int(hipErrorInvalidValue);
+    }
+    hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    const int G = n_head / nkv;
+    if (rows >= 8 && G >= 1 && G <= ATT_MAXQV && 256 % (hd / 4) == 0 && 256 / (hd / 4) >= 1) {
+        const int rt_rows = ATT_MAXQV / G;
+        k_attn_tile_part<<<dim3(nkv, n_chunk_abs, (rows + rt_rows - 1) / rt_rows), 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, rows,
+                                                                                         rt_rows, part, stride, n_swa, attn_scale);
+    } else {
+        k_attn_split_part<<<dim3(n_head, n_chunk_abs, rows), 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, n_swa, attn_scale);
+    }
+    k_attn_split_merge<<<dim3(n_head, rows), 128, 0, s>>>(part, sinks, gate, n_pos0, n_head, hd, stride, n_swa, out);
     return int(hipGetLastError());
 }
 

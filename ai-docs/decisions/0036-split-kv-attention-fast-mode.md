@@ -1,0 +1,36 @@
+# 0036: Split-KV attention in fast mode (decode and tiled prompt chunks)
+
+Status: accepted (continuation of ADR 0029; user: "Go ahead" on the remaining speed-ups).
+
+## Context
+Profiling Qwen3-4B Q4_K_M at a 2048-token context (rocprofv3, 12288 MiB cap) showed attention as the largest kernel family on both phases:
+decode ran `k_attention` at about 128 us per layer and token (the whole 4.6 ms of the 14 ms/token that the context adds; one block per
+head walks all cells serially, about 4x off the KV bandwidth bound), and prefill chunks ran `k_attention_sink` at about 2 ms per layer and
+chunk, 567 ms of about 1.1 s. Each (row, head) block re-read the whole K/V from L2 (about 4 TB/s of L2 traffic).
+
+## Decision
+In fast mode, for f32 caches without a ring or a cell list and with at least 384 cells to read (and room for the partials in the existing
+score scratch), `Hip::attention`, `attention_rows(_gated)` and `attention_sink` launch a split-KV attention instead:
+- `k_attn_split_part` (decode and few rows): one block per (head, 256-cell chunk, row) scores its chunk, takes the chunk maximum and
+  exponentials and writes the unnormalised value sum with (max, sum); `k_attn_tile_part` (8 or more rows): one block per (kv head, chunk,
+  tile of rows) handles all `G` query heads of the group and `16 / G` rows at once, so each K/V row is read once per tile;
+  `k_attn_split_merge` combines the chunks (and the sink logit, when there is one) and applies the optional sigmoid gate.
+- Chunks are absolute (cells `c * 256 ..`) clipped to the row's window, so one layout serves the window and the tiles.
+- The partials live in the existing score scratch (`stride` floats per (row, head); the check is `chunks * (hd + 2) <= stride`), so no
+  buffer changed. Anything else (packed or ringed caches, short contexts, exact mode, heads over 256) keeps the old kernels, which stay
+  bit-identical to the CPU engine in exact mode.
+
+## Consequences
+Not bit-identical to the CPU engine (a different float order, like the rest of fast mode); tolerance 3e-7 of scale against an f64 host
+reference on every layout tested (`tests/attention_split_hip.rs`: GQA 4/1/8/16, MHA, head sizes 64/128/256, decode, chunks, window,
+sinks, gate). **Evidence (12288 MiB cap, 2 reps, 2048-token prompt):** Qwen3-4B Q4_K_M decode 72.5 to 96 tok/s, prefill 1825 to about 2270
+tok/s; gpt-oss-20b decode 96 to 121 tok/s; Qwen3-Coder-30B IQ2_XXS decode 90, prefill 937 (not measured before this change at 2048).
+Prefill attention is still the largest kernel there (355 ms of about 0.9 s on Qwen3-4B, about 3.4 TFLOPS of fp32 with the queries in LDS).
+
+## What would invalidate this
+A quality regression from the changed float order on a real benchmark; a head layout where `G` over 16 or `hd / 4` not dividing 256 makes the
+tiled kernel fall back (it does, silently, to the per-head split kernel).
+
+## Not done
+A matrix-core (WMMA) prompt attention: the tiled kernel is LDS-bound; fp16 WMMA tiles would likely cut the remaining 355 ms several-fold.
+The MLA split kernels (`k_mla_attn_part`) already have their own split.

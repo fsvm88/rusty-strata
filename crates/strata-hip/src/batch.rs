@@ -526,6 +526,23 @@ impl Hip {
         if scores.bytes < rows * n_head * score_stride * 4 {
             return Err(HipError::Invalid("score scratch too small".into()));
         }
+        if win.is_none()
+            && !kc.packed
+            && !vc.packed
+            && kc.read_mode() == 0
+            && vc.read_mode() == 0
+            && self.attn_split_ok(n_pos0 + rows - 1, n_pos0 + rows - 1, hd, score_stride)
+        {
+            return self.attention_split(
+                (q, kc, vc),
+                (None, gate),
+                (n_pos0, 0, rows),
+                (n_head, nkv, hd),
+                (scores, score_stride),
+                out,
+                0.0,
+            );
+        }
         let (kh, vh, ring, win_start) = match win {
             Some((k, v, r, w)) => (
                 k.ptr.cast_const().cast(),

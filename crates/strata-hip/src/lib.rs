@@ -2141,6 +2141,61 @@ impl Hip {
         })
     }
 
+    /// Whether the split-KV attention (fast mode, f32 caches) runs for up to `n_max` cells (`n_eff` of them read, after a window) with
+    /// `stride` scratch floats per (row, head): enough cells to split and room for the chunk partials.
+    pub(crate) fn attn_split_ok(
+        &self,
+        n_max: usize,
+        n_eff: usize,
+        hd: usize,
+        stride: usize,
+    ) -> bool {
+        const MIN_CELLS: usize = 384;
+        self.fast_matvec()
+            && hd.is_multiple_of(4)
+            && (4..=256).contains(&hd)
+            && n_eff >= MIN_CELLS
+            && n_max.div_ceil(256) * (hd + 2) <= stride
+    }
+
+    /// The split-KV attention launch; see `k_attn_split_part`. `scores` is the partials scratch (`stride` floats per (row, head)).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_split(
+        &self,
+        (q, kc, vc): (&Buffer, &Buffer, &Buffer),
+        (sinks, gate): (Option<&Buffer>, Option<&Buffer>),
+        (n_pos0, n_swa, rows): (usize, usize, usize),
+        (n_head, nkv, hd): (usize, usize, usize),
+        (scores, stride): (&Buffer, usize),
+        out: &Buffer,
+        attn_scale: f32,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller sized the buffers for the shapes and checked `attn_split_ok`.
+        check("attention_split", unsafe {
+            ffi::strata_hip_attention_split(
+                q.ptr.cast(),
+                kc.ptr.cast(),
+                vc.ptr.cast(),
+                sinks.map_or(std::ptr::null(), |b| b.ptr.cast_const().cast()),
+                gate.map_or(std::ptr::null(), |b| b.ptr.cast_const().cast()),
+                n_pos0 as i32,
+                n_head as i32,
+                nkv as i32,
+                hd as i32,
+                scores.ptr.cast(),
+                stride as i32,
+                out.ptr.cast(),
+                rows as i32,
+                n_swa as i32,
+                attn_scale,
+                self.stream,
+            )
+        })
+    }
+
     /// Decode attention over `n_pos` cells; `scores` is scratch of `n_head * n_pos` f32.
     ///
     /// # Errors
@@ -2167,6 +2222,23 @@ impl Hip {
         }
         if scores.bytes < n_head * n_pos * 4 || out.bytes < n_head * hd * 4 {
             return Err(HipError::Invalid("attention scratch too small".into()));
+        }
+        if cells.is_none()
+            && !kc.packed
+            && !vc.packed
+            && kc.read_mode() == 0
+            && vc.read_mode() == 0
+            && self.attn_split_ok(n_pos, n_pos, hd, n_pos)
+        {
+            return self.attention_split(
+                (q, kc, vc),
+                (None, gate),
+                (n_pos, 0, 1),
+                (n_head, nkv, hd),
+                (scores, n_pos),
+                out,
+                0.0,
+            );
         }
         // SAFETY: the caller's q/kc/vc hold the shape and `scores`/`out` are checked above.
         check("attention", unsafe {
@@ -3227,6 +3299,22 @@ impl Hip {
             || out.bytes < rows * n_head * hd * 4
         {
             return Err(HipError::Invalid("attention scratch too small".into()));
+        }
+        let n_eff = if n_swa > 0 {
+            (n_pos0 + rows - 1).min(n_swa)
+        } else {
+            n_pos0 + rows - 1
+        };
+        if self.attn_split_ok(n_pos0 + rows - 1, n_eff, hd, score_stride) {
+            return self.attention_split(
+                (q, kc, vc),
+                (Some(sinks), None),
+                (n_pos0, n_swa, rows),
+                (n_head, nkv, hd),
+                (scores, score_stride),
+                out,
+                attn_scale,
+            );
         }
         // SAFETY: the scratch sizes are checked above; the caller's caches hold `n_pos0 + rows - 1` cells.
         check("attention_sink", unsafe {
