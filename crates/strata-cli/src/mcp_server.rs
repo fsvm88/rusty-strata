@@ -653,7 +653,7 @@ impl Mcp {
                     }
                     match best {
                         Some((m, _)) => m.clone(),
-                        None => models[0].clone(),
+                        None => models.first().cloned().unwrap_or(Value::Null),
                     }
                 }
             }
@@ -708,7 +708,7 @@ impl Mcp {
 
     /// `strata_status` (S22-R009).
     fn tool_status(&self, args: &Value) -> Result<Value, String> {
-        let port_arg = args["port"].as_u64().map(|p| p as u16);
+        let port_arg = port_of(args)?;
         let hardware = args["hardware"].as_bool().unwrap_or(true);
         let states = runstate::read_all(&self.opts.state_dir, &is_alive);
         let mut probes: Vec<(u16, Option<String>)> = Vec::new();
@@ -1099,7 +1099,7 @@ impl Mcp {
 
     /// `strata_start` (S22-R012).
     fn tool_start(&self, args: &Value) -> Result<Value, String> {
-        let port = args["port"].as_u64().unwrap_or(8080) as u16;
+        let port = port_of(args)?.unwrap_or(8080);
         let wait = args["wait_seconds"].as_u64().unwrap_or(50);
         let states = runstate::read_all(&self.opts.state_dir, &is_alive);
         if let Some(s) = states.iter().find(|s| s.port == port) {
@@ -1217,7 +1217,7 @@ impl Mcp {
 
     /// `strata_stop` (S22-R013).
     fn tool_stop(&self, args: &Value) -> Result<Value, String> {
-        let port_arg = args["port"].as_u64().map(|p| p as u16);
+        let port_arg = port_of(args)?;
         let force = args["force"].as_bool().unwrap_or(false);
         let mut states = runstate::read_all(&self.opts.state_dir, &is_alive);
         if let Some(p) = port_arg {
@@ -1315,8 +1315,8 @@ impl Mcp {
             );
         }
         let states = runstate::read_all(&self.opts.state_dir, &is_alive);
-        let port = match args["port"].as_u64() {
-            Some(p) => p as u16,
+        let port = match port_of(args)? {
+            Some(p) => p,
             None => match states.as_slice() {
                 [one] => one.port,
                 [] => match log_ports(&self.opts.state_dir).as_slice() {
@@ -1403,7 +1403,7 @@ impl Mcp {
     /// `strata_connect_info` (S22-R016).
     fn tool_connect_info(&self, args: &Value) -> Result<Value, String> {
         let states = runstate::read_all(&self.opts.state_dir, &is_alive);
-        let port_arg = args["port"].as_u64().map(|p| p as u16);
+        let port_arg = port_of(args)?;
         let state = match port_arg {
             Some(p) => states.iter().find(|s| s.port == p),
             None => states.first(),
@@ -1819,4 +1819,42 @@ pub fn run(opts: Options) -> std::io::Result<()> {
     let sink = Arc::new(Sink::new(std::io::stdout()));
     let stdin = std::io::stdin();
     serve(&server, stdin.lock(), &sink)
+}
+
+/// The optional `port` tool argument: absent is `None`; present it must be an integer in 1..=65535 (a bare `as u16`
+/// would turn 70000 into port 4464 and aim the tool at another server).
+fn port_of(args: &Value) -> Result<Option<u16>, String> {
+    match args.get("port") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p != 0)
+            .map(Some)
+            .ok_or_else(|| "port: expected an integer in 1..65535".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::port_of;
+    use serde_json::json;
+
+    // covers S22-R023
+    #[test]
+    fn port_argument_is_range_checked_not_truncated() {
+        assert_eq!(port_of(&json!({})), Ok(None));
+        assert_eq!(port_of(&json!({"port": null})), Ok(None));
+        assert_eq!(port_of(&json!({"port": 8080})), Ok(Some(8080)));
+        for bad in [
+            json!(0),
+            json!(65536),
+            json!(70000),
+            json!(-1),
+            json!("80"),
+            json!(1.5),
+        ] {
+            assert!(port_of(&json!({ "port": bad })).is_err(), "{bad}");
+        }
+    }
 }

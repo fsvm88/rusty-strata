@@ -3,6 +3,10 @@
 
 /// OpenAI allows at most this many stop strings.
 pub const MAX_STOP: usize = 4;
+/// Anthropic's `stop_sequences` has no documented count; this caps the per-token matching cost.
+pub const MAX_STOP_SEQUENCES: usize = 64;
+/// Longest accepted stop string in bytes (a longer one cannot be a useful stop and costs held-back text).
+pub const MAX_STOP_BYTES: usize = 1024;
 
 /// Extracts the stop strings of a request (`stop` as string/list, or Anthropic's `stop_sequences`).
 ///
@@ -37,6 +41,14 @@ pub fn stop_strings(req: &serde_json::Value) -> Result<Vec<String>, String> {
     }
     if key == "stop" && out.len() > MAX_STOP {
         return Err(format!("stop takes at most {MAX_STOP} strings"));
+    }
+    if out.len() > MAX_STOP_SEQUENCES {
+        return Err(format!("{key} takes at most {MAX_STOP_SEQUENCES} strings"));
+    }
+    if out.iter().any(|x| x.len() > MAX_STOP_BYTES) {
+        return Err(format!(
+            "each {key} string is at most {MAX_STOP_BYTES} bytes"
+        ));
     }
     out.retain(|s| !s.is_empty());
     Ok(out)
@@ -98,5 +110,25 @@ impl StopMatcher {
     /// Ends the stream: releases a held tail that never became a stop string.
     pub fn flush(&mut self) -> String {
         std::mem::take(&mut self.held)
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    use serde_json::json;
+
+    // covers S12h-R009
+    #[test]
+    fn stop_sequences_are_capped_in_count_and_length() {
+        let many: Vec<String> = (0..=MAX_STOP_SEQUENCES).map(|i| format!("s{i}")).collect();
+        assert!(stop_strings(&json!({"stop_sequences": many})).is_err());
+        let ok: Vec<String> = (0..MAX_STOP_SEQUENCES).map(|i| format!("s{i}")).collect();
+        assert_eq!(
+            stop_strings(&json!({"stop_sequences": ok})).map(|v| v.len()),
+            Ok(MAX_STOP_SEQUENCES)
+        );
+        let long = "x".repeat(MAX_STOP_BYTES + 1);
+        assert!(stop_strings(&json!({"stop": long})).is_err());
     }
 }
