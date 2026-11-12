@@ -145,6 +145,13 @@ fn the_vendored_quantised_matvecs_run_every_supported_kind() {
         GgmlType::Iq4Nl,
         GgmlType::Iq4Xs,
         GgmlType::Q2_0,
+        GgmlType::Q2K,
+        GgmlType::Iq2Xxs,
+        GgmlType::Iq2Xs,
+        GgmlType::Iq2S,
+        GgmlType::Iq3Xxs,
+        GgmlType::Iq3S,
+        GgmlType::Iq1M,
     ];
     for (i, kind) in kinds.iter().enumerate() {
         assert!(Hip::mmvq_supported(*kind), "{}", kind.name());
@@ -414,6 +421,7 @@ fn the_expert_indexed_launch_equals_the_per_expert_native_launch() {
         GgmlType::Iq3Xxs,
         GgmlType::Iq3S,
         GgmlType::Iq1M,
+        GgmlType::Q2K,
     ] {
         assert!(Hip::mmvq_ids_supported(kind), "{}", kind.name());
         let data = kquant_rows(&mut rng, kind, rows * ne, cols, 0.05);
