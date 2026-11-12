@@ -53,6 +53,9 @@ pub struct MixerWeights<'a> {
     pub beta: &'a [f32],
     /// Whether `alpha` and `beta` are BF16 (`true`) or F16 (`false`): the input is rounded to that type first.
     pub half_bf16: bool,
+    /// `ssm_alpha` and `ssm_beta` as quantised matrices of a device kind (a file that stores them Q8_0, as Qwen3.5-9B does): they then
+    /// run through the same quantised matvec as the other projections, and `alpha`, `beta` and `half_bf16` are not used.
+    pub alpha_beta_q: Option<[MixerMatrix<'a>; 2]>,
     /// Depthwise conv weights `[conv_dim][conv_kernel]`.
     pub conv_w: &'a [f32],
     /// `ssm_dt` bias `[n_v_heads]`.
@@ -240,6 +243,8 @@ pub struct DeltaMixer {
     w_alpha: wgpu::Buffer,
     w_beta: wgpu::Buffer,
     half_bf16: bool,
+    /// The quantised alpha and beta projections (see [`MixerWeights::alpha_beta_q`]).
+    ab_q: Option<[Proj; 2]>,
     conv_w: wgpu::Buffer,
     dt_bias: wgpu::Buffer,
     a_gain: wgpu::Buffer,
@@ -303,8 +308,13 @@ impl DeltaMixer {
         check_matrix("qkv", w.qkv.bytes, cd, embd, w.qkv.kind)?;
         check_matrix("gate", w.gate.bytes, vd, embd, w.gate.kind)?;
         check_matrix("out", w.out.bytes, embd, vd, w.out.kind)?;
-        check_len("alpha", w.alpha.len(), nv * embd)?;
-        check_len("beta", w.beta.len(), nv * embd)?;
+        if let Some(ab) = &w.alpha_beta_q {
+            check_matrix("alpha", ab[0].bytes, nv, embd, ab[0].kind)?;
+            check_matrix("beta", ab[1].bytes, nv, embd, ab[1].kind)?;
+        } else {
+            check_len("alpha", w.alpha.len(), nv * embd)?;
+            check_len("beta", w.beta.len(), nv * embd)?;
+        }
         check_len("conv_w", w.conv_w.len(), cd * kern)?;
         check_len("dt_bias", w.dt_bias.len(), nv)?;
         check_len("a", w.a.len(), nv)?;
@@ -331,9 +341,29 @@ impl DeltaMixer {
                 w: gpu.upload(w.out.bytes),
                 kind: w.out.kind,
             },
-            w_alpha: ops.buf_f32(w.alpha),
-            w_beta: ops.buf_f32(w.beta),
+            w_alpha: if w.alpha_beta_q.is_some() {
+                ops.buf_zero(4)
+            } else {
+                ops.buf_f32(w.alpha)
+            },
+            w_beta: if w.alpha_beta_q.is_some() {
+                ops.buf_zero(4)
+            } else {
+                ops.buf_f32(w.beta)
+            },
             half_bf16: w.half_bf16,
+            ab_q: w.alpha_beta_q.map(|ab| {
+                [
+                    Proj {
+                        w: gpu.upload(ab[0].bytes),
+                        kind: ab[0].kind,
+                    },
+                    Proj {
+                        w: gpu.upload(ab[1].bytes),
+                        kind: ab[1].kind,
+                    },
+                ]
+            }),
             conv_w: ops.buf_f32(w.conv_w),
             dt_bias: ops.buf_f32(w.dt_bias),
             a_gain: ops.buf_f32(w.a),
@@ -365,14 +395,11 @@ impl DeltaMixer {
             self.shape.n_v_heads,
         );
         let e = self.embd as u32;
-        quantise(
-            ops,
-            g,
-            &self.xq,
-            input,
-            &[self.qkv.kind.act(), self.zproj.kind.act()],
-            self.embd,
-        );
+        let mut acts = vec![self.qkv.kind.act(), self.zproj.kind.act()];
+        if let Some(ab) = &self.ab_q {
+            acts.extend([ab[0].kind.act(), ab[1].kind.act()]);
+        }
+        quantise(ops, g, &self.xq, input, &acts, self.embd);
         let (qa, da) = act_in(&self.xq, input, self.qkv.kind.act());
         g.push(ops.matvec_kind(
             self.qkv.kind,
@@ -393,26 +420,33 @@ impl DeltaMixer {
             vd as u32,
             e,
         ));
-        ops.matvec_dense16(
-            g,
-            &self.w_alpha,
-            input,
-            &self.xr,
-            &self.alpha_raw,
-            nv as u32,
-            e,
-            self.half_bf16,
-        );
-        ops.matvec_dense16(
-            g,
-            &self.w_beta,
-            input,
-            &self.xr,
-            &self.beta_raw,
-            nv as u32,
-            e,
-            self.half_bf16,
-        );
+        if let Some(ab) = &self.ab_q {
+            for (p, out) in [(&ab[0], &self.alpha_raw), (&ab[1], &self.beta_raw)] {
+                let (qa, da) = act_in(&self.xq, input, p.kind.act());
+                g.push(ops.matvec_kind(p.kind, &p.w, qa, da, out, nv as u32, e));
+            }
+        } else {
+            ops.matvec_dense16(
+                g,
+                &self.w_alpha,
+                input,
+                &self.xr,
+                &self.alpha_raw,
+                nv as u32,
+                e,
+                self.half_bf16,
+            );
+            ops.matvec_dense16(
+                g,
+                &self.w_beta,
+                input,
+                &self.xr,
+                &self.beta_raw,
+                nv as u32,
+                e,
+                self.half_bf16,
+            );
+        }
         let k = &self.kernels;
         g.push(k.conv(
             gpu,

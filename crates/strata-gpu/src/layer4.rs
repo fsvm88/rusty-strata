@@ -611,14 +611,28 @@ pub(crate) fn load_delta(
     let (alpha_n, beta_n) = (t("ssm_alpha.weight"), t("ssm_beta.weight"));
     check_dims(set, &alpha_n, &[e as u64, nv as u64])?;
     check_dims(set, &beta_n, &[e as u64, nv as u64])?;
-    let half_bf16 = half_kind(set, &[&alpha_n, &beta_n])?;
-    let alpha = f32_of(set, &alpha_n, nv * e)?;
-    let beta = f32_of(set, &beta_n, nv * e)?;
+    // BF16 or F16 alpha and beta are dequantised once and multiplied densely; any other kind with a device matvec (Q8_0 in Qwen3.5-9B) stays
+    // quantised and runs through the same matvec as the other projections
+    let (half_bf16, alpha, beta, alpha_beta_q) = match half_kind(set, &[&alpha_n, &beta_n]) {
+        Ok(h) => (
+            h,
+            f32_of(set, &alpha_n, nv * e)?,
+            f32_of(set, &beta_n, nv * e)?,
+            None,
+        ),
+        Err(_) => (
+            false,
+            Vec::new(),
+            Vec::new(),
+            Some([matrix(set, &alpha_n, e, nv)?, matrix(set, &beta_n, e, nv)?]),
+        ),
+    };
     let conv_w = f32_of(set, &t("ssm_conv1d.weight"), sh.conv_kernel * cd)?;
     let dt_bias = f32_of(set, &t("ssm_dt.bias"), nv)?;
     let a = f32_of(set, &t("ssm_a"), nv)?;
     let norm = f32_of(set, &t("ssm_norm.weight"), sh.head_dim)?;
     let wb = (qkv.bytes.len() + gate_m.bytes.len() + out.bytes.len()) as u64
+        + alpha_beta_q.map_or(0, |ab| (ab[0].bytes.len() + ab[1].bytes.len()) as u64)
         + 4 * (alpha.len() + beta.len() + conv_w.len() + dt_bias.len() + a.len() + norm.len())
             as u64;
     let w = MixerWeights {
@@ -628,6 +642,7 @@ pub(crate) fn load_delta(
         alpha: &alpha,
         beta: &beta,
         half_bf16,
+        alpha_beta_q,
         conv_w: &conv_w,
         dt_bias: &dt_bias,
         a: &a,

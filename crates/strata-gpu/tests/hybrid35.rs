@@ -185,6 +185,35 @@ fn a_dense_qwen35_runs_as_one_expert_layers_and_matches_the_cpu_engine() {
     }
 }
 
+// covers S19-R099
+#[test]
+fn q8_0_alpha_and_beta_run_through_the_quantised_matvec_and_match_the_cpu_engine() {
+    // a file that stores `ssm_alpha` / `ssm_beta` as Q8_0 (Qwen3.5-9B does): they run as quantised projections, not as host-dequantised BF16
+    let Some(gpu) = gpu_or_skip(
+        "q8_0_alpha_and_beta_run_through_the_quantised_matvec_and_match_the_cpu_engine",
+    ) else {
+        return;
+    };
+    let cfg = Cfg35::base(47, Kinds4::a(), GgmlType::Q8_0);
+    let set = set_of(&cfg);
+    let cpu = Qwen35Moe::load(&set).expect("cpu");
+    for k in [cfg.n_layer, 2] {
+        let mut eng = Hybrid35Engine::load(&gpu, &set, opts(TOKENS), Split::Layers(k))
+            .unwrap_or_else(|e| panic!("q8 alpha K={k}: load: {e}"));
+        let s = teacher_forced(
+            &format!("q8 alpha K={k}"),
+            &mut eng,
+            &cpu,
+            START,
+            LOGIT_BOUND,
+        );
+        println!(
+            "hybrid35 q8 alpha/beta K={k}: {TOKENS} tokens, {} agree, {} flips, worst logit rel err {:.3e}",
+            s.agree, s.flips, s.max_rel
+        );
+    }
+}
+
 /// The CPU engine's own sensitivity to rounding-sized noise (no device): the same teacher-forced stream run twice, once
 /// clean and once with each token's embedding vector multiplied by `1 +- NOISE` (alternating values), the state of each
 /// chain carried on its own. The worst per-step logit error of the perturbed chain is the noise floor a device split is

@@ -331,6 +331,7 @@ impl Fixture {
             alpha: &self.alpha,
             beta: &self.beta,
             half_bf16: true,
+            alpha_beta_q: None,
             conv_w: &self.conv_w,
             dt_bias: &self.dt,
             a: &self.a,
