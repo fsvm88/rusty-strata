@@ -28,6 +28,9 @@ struct DIndexer {
     q_b: Mat,
     k: Mat,
     proj: Mat,
+    /// The indexer key's LayerNorm weight and bias (the device indexer, ADR 0037).
+    k_norm: Buffer,
+    k_norm_b: Buffer,
 }
 
 /// One layer's feed-forward network on the device.
@@ -124,6 +127,17 @@ struct Work {
     hids: Buffer,
     /// One f32 latent cell made before it is packed into a packed cache (`--kv`).
     mstage: Buffer,
+    /// The device indexer's scratch (ADR 0037): the rotated query heads, the normed rotated key, the scores of the cached positions and the
+    /// selected cells (`top_k` i32).
+    iqr: Buffer,
+    ikn: Buffer,
+    isc: Buffer,
+    isel: Buffer,
+}
+
+fn split_kv_or_legacy(set: &GgufSet) -> bool {
+    set.tensor_info("blk.0.attn_k_b.weight").is_some()
+        || set.tensor_info("blk.0.attn_kv_b.weight").is_some()
 }
 
 /// The number of leading layers whose device weights fit `budget` bytes (a 64 MiB scratch allowance included, the head counted when the
@@ -257,6 +271,8 @@ pub struct HipDeepseek2<'a> {
     context: usize,
     /// The device latent caches (`[cell][kl + rope]` f32) of the device layers when the device attention is on (ADR 0033).
     dkv: Option<Vec<Buffer>>,
+    /// The indexer keys of the device layers (`[cell][indexer_dim]` f32) when the device indexer is on (ADR 0037).
+    dik: Option<Vec<Buffer>>,
     theta_scale: f32,
     /// The token rows of a prefill chunk (see [`Self::chunk_capacity`]).
     crows: usize,
@@ -300,11 +316,13 @@ struct MlaCtx<'a> {
 /// The device MLA attention of one token (ADR 0033): the latent norm and the rotated rope key go straight into the layer's cache cell, the
 /// query's nope part is absorbed per head, the attention runs over the latent cache and the weighted latent is expanded per head. `q` and
 /// `kv` are the token's raw projections, `att` receives `n_head * v_dim` values.
+#[allow(clippy::too_many_arguments)]
 fn mla_token(
     cx: &MlaCtx<'_>,
     mla: &DMla,
     kc: &Buffer,
     pos: usize,
+    sel: Option<(&Buffer, usize)>,
     q: &Buffer,
     kv: &Buffer,
     att: &Buffer,
@@ -339,16 +357,22 @@ fn mla_token(
     }
     hip.mla_q(q, &w.qn, &w.qpe, nh, nope, rp, (pos, 1), cx.theta_scale)?;
     per_head(hip, &mla.wk_b, &w.hids, &w.qn, &w.qa, nh)?;
+    // with the indexer's selection the attention reads only the `m` chosen cells
+    let (n_read, cells) = match sel {
+        Some((cells, m)) => (m, Some(cells)),
+        None => (pos + 1, None),
+    };
     hip.mla_attention_split(
         &w.qa,
         &w.qpe,
         kc,
-        (pos + 1, 1),
+        (n_read, 1),
         nh,
         (kl, rp),
         &w.parts,
         &w.lat,
         cx.scale,
+        cells,
     )?;
     per_head(hip, &mla.wv_b, &w.hids, &w.lat, att, nh)
 }
@@ -401,6 +425,7 @@ fn mla_rows(
             &c.parts,
             &view(&c.lat, r0 * nh * kl, rows * nh * kl),
             cx.scale,
+            None,
         )?;
         r0 += rows;
     }
@@ -452,8 +477,17 @@ impl<'a> HipDeepseek2<'a> {
                     && kl.is_multiple_of(i.ty.block_elems().max(32))
                     && nope.is_multiple_of(32)
             });
+        // the device indexer (ADR 0037): f32 caches, a key width the score kernel takes, a rotated width inside it
+        let indexer_ok = hp.indexer.is_none_or(|ix| {
+            hip.kv_format_codes() == (0, 0)
+                && ix.head_dim.is_multiple_of(4)
+                && ix.head_dim >= rp
+                && ix.n_head * ix.head_dim <= 12288
+                && ix.top_k >= 1
+                && split_kv_or_legacy(set)
+        });
         let device_attn = hip.fast_matvec()
-            && hp.indexer.is_none()
+            && indexer_ok
             && (legacy_kv
                 || (split_kv
                     && kind_ok("blk.0.attn_k_b.weight", nope)
@@ -489,6 +523,14 @@ impl<'a> HipDeepseek2<'a> {
                     )?,
                     k: Mat::load(&hip, set, &t("indexer.attn_k.weight"), e, ix.head_dim, 1)?,
                     proj: Mat::load(&hip, set, &t("indexer.proj.weight"), e, ix.n_head, 1)?,
+                    k_norm: f32_buffer_of(
+                        &hip,
+                        &f32_vec(set, &t("indexer.k_norm.weight"), ix.head_dim)?,
+                    )?,
+                    k_norm_b: f32_buffer_of(
+                        &hip,
+                        &f32_vec(set, &t("indexer.k_norm.bias"), ix.head_dim)?,
+                    )?,
                 }),
                 None => None,
             };
@@ -601,6 +643,14 @@ impl<'a> HipDeepseek2<'a> {
             })?,
             hids: hip.alloc(nh.max(1) * 4)?,
             mstage: f(kl + rp)?,
+            iqr: f(ix.map_or(0, |i| i.n_head * i.head_dim))?,
+            ikn: f(ix.map_or(0, |i| i.head_dim))?,
+            isc: f(if device_attn {
+                ix.map_or(0, |_| context)
+            } else {
+                0
+            })?,
+            isel: hip.alloc(ix.map_or(0, |i| i.top_k).max(1) * 4)?,
         };
         if device_attn {
             let ids: Vec<u8> = (0..nh as i32).flat_map(i32::to_le_bytes).collect();
@@ -647,7 +697,14 @@ impl<'a> HipDeepseek2<'a> {
                 };
                 mla_ok && q_ok && ffn_ok && l.wkv_a.fast_rows_ok() && l.wo.fast_rows_ok()
             });
-        let crows = if grouped { hip.chunk_rows() } else { CHUNK };
+        // the device indexer selects per token: prompt tokens go one at a time (ADR 0037)
+        let crows = if hp.indexer.is_some() && device_attn {
+            1
+        } else if grouped {
+            hip.chunk_rows()
+        } else {
+            CHUNK
+        };
         let cf = |n: usize| f32_buffer(&hip, (n * crows).max(1));
         let wide_rows = wide * crows;
         let pairs = crows * used.max(nh).max(1);
@@ -715,6 +772,14 @@ impl<'a> HipDeepseek2<'a> {
             hip.upload(&chunk.mids, &ids)?;
         }
         let state = cpu.new_state_with(hip.kv_format());
+        let dik = match (device_attn, &hp.indexer) {
+            (true, Some(ix)) => Some(
+                (0..split)
+                    .map(|_| f32_buffer(&hip, context * ix.head_dim))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            _ => None,
+        };
         let dkv = if device_attn {
             Some(
                 (0..split)
@@ -736,6 +801,7 @@ impl<'a> HipDeepseek2<'a> {
             pos: 0,
             context,
             dkv,
+            dik,
             theta_scale,
             crows,
         })
@@ -836,7 +902,41 @@ impl<'a> HipDeepseek2<'a> {
                     theta_scale: self.theta_scale,
                     scale: self.cpu.attn_scale(),
                 };
-                mla_token(&cx, mla, &dkv[il], pos as usize, &w.q, &w.kv, &w.att)?;
+                // the device indexer (ADR 0037): the projections, the rotated query heads, the normed rotated key into the layer's key cache,
+                // and, once the cache is longer than `top_k`, the scores and the `top_k` best cells
+                let mut sel = None;
+                if let (Some(ixh), Some(ixl), Some(dik)) = (&hp.indexer, &layer.indexer, &self.dik)
+                {
+                    let (nhd, hd) = (ixh.n_head, ixh.head_dim);
+                    Self::mv(hip, w, &ixl.q_b, &w.an, &w.iq)?;
+                    Self::mv(hip, w, &ixl.k, &w.cur, &w.ik)?;
+                    Self::mv(hip, w, &ixl.proj, &w.cur, &w.iw)?;
+                    hip.rope(&w.iq, nhd, hd, rp, pos, self.theta_scale, false, &w.iqr)?;
+                    hip.layer_norm_bias(&w.ik, &ixl.k_norm, &ixl.k_norm_b, hd, 1e-6, &w.ikn)?;
+                    let pos_u = pos as usize;
+                    hip.rope(
+                        &w.ikn,
+                        1,
+                        hd,
+                        rp,
+                        pos,
+                        self.theta_scale,
+                        false,
+                        &view(&dik[il], pos_u * hd, hd),
+                    )?;
+                    if pos_u + 1 > ixh.top_k {
+                        hip.idx_select(
+                            (&w.iqr, &dik[il], &w.iw),
+                            (pos_u + 1, nhd, hd),
+                            1.0 / ((hd * nhd) as f32).sqrt(),
+                            ixh.top_k,
+                            &w.isc,
+                            &w.isel,
+                        )?;
+                        sel = Some((&w.isel, ixh.top_k));
+                    }
+                }
+                mla_token(&cx, mla, &dkv[il], pos as usize, sel, &w.q, &w.kv, &w.att)?;
             } else {
                 let (mut iq, mut ik, mut iw) = (Vec::new(), Vec::new(), Vec::new());
                 if let (Some(ixh), Some(ixl)) = (&hp.indexer, &layer.indexer) {
@@ -1027,7 +1127,19 @@ impl<'a> HipDeepseek2<'a> {
         if let Some(dkv) = &self.dkv {
             let w = self.cpu.cache_row_width();
             for (l, buf) in dkv.iter().enumerate() {
-                let k = self.hip.kv_read(buf, self.pos, 1, w)?;
+                let hp = &self.cpu.hp;
+                let wl = hp.kv_lora + hp.rope;
+                let mut k = self.hip.kv_read(buf, self.pos, 1, wl)?;
+                if let (Some(dik), Some(ix)) = (&self.dik, &hp.indexer) {
+                    // the cache row of a V3.2 model is `[latent, rotated k_pe, indexer key]`
+                    let ik = self.hip.download_f32(&dik[l], self.pos * ix.head_dim)?;
+                    let mut rows = Vec::with_capacity(self.pos * w);
+                    for p in 0..self.pos {
+                        rows.extend_from_slice(&k[p * wl..(p + 1) * wl]);
+                        rows.extend_from_slice(&ik[p * ix.head_dim..(p + 1) * ix.head_dim]);
+                    }
+                    k = rows;
+                }
                 if let strata_engine::model::LayerState::Attn(c) = &mut state.layers[l] {
                     c.k = strata_engine::attention::KvStore::from_f32(self.hip.kv_format(), &k, w);
                 }
@@ -1073,7 +1185,22 @@ impl<'a> HipDeepseek2<'a> {
                         pos * w
                     )));
                 }
-                self.hip.kv_write(buf, KvSide::Keys, &k, w)?;
+                let hp = &self.cpu.hp;
+                let wl = hp.kv_lora + hp.rope;
+                if let (Some(dik), Some(ix)) = (&self.dik, &hp.indexer) {
+                    let mut lat = Vec::with_capacity(pos * wl);
+                    let mut ik = Vec::with_capacity(pos * ix.head_dim);
+                    for row in k.chunks_exact(w) {
+                        lat.extend_from_slice(&row[..wl]);
+                        ik.extend_from_slice(&row[wl..]);
+                    }
+                    self.hip.kv_write(buf, KvSide::Keys, &lat, wl)?;
+                    if !ik.is_empty() {
+                        self.hip.upload_f32(&dik[l], &ik)?;
+                    }
+                } else {
+                    self.hip.kv_write(buf, KvSide::Keys, &k, w)?;
+                }
                 state.layers[l] = fresh.layers[l].clone();
             }
         }
@@ -1089,8 +1216,15 @@ impl<'a> HipDeepseek2<'a> {
             Some(dkv) => strata_engine::attention::KvUsage {
                 device: Some(
                     dkv.iter()
-                        .map(|b| (self.pos * b.cell_bytes(1, self.cpu.cache_row_width())) as u64)
-                        .sum(),
+                        .map(|b| {
+                            (self.pos * b.cell_bytes(1, self.cpu.hp.kv_lora + self.cpu.hp.rope))
+                                as u64
+                        })
+                        .sum::<u64>()
+                        + self.dik.as_ref().map_or(0, |d| {
+                            (d.len() * self.pos * self.cpu.hp.indexer.map_or(0, |i| i.head_dim) * 4)
+                                as u64
+                        }),
                 ),
                 host: (self.layers.len() < self.cpu.hp.n_layer).then(|| self.state.bytes() as u64),
             },
@@ -1187,7 +1321,7 @@ impl<'a> HipDeepseek2<'a> {
                 if self.crows > CHUNK || t >= 2 {
                     mla_rows(&cx, c, mla, &dkv[il], base, t, &c.q, &c.kv, &c.att)?;
                 } else {
-                    mla_token(&cx, mla, &dkv[il], base, &c.q, &c.kv, &c.att)?;
+                    mla_token(&cx, mla, &dkv[il], base, None, &c.q, &c.kv, &c.att)?;
                 }
             } else {
                 let (mut iq, mut ik, mut iw) = (Vec::new(), Vec::new(), Vec::new());

@@ -1602,7 +1602,7 @@ __global__ void k_mla_attention(const float* qa_all, const float* qpe_all, const
 #define MLA_CHUNK 128
 // Row r attends to `n0 + r` cells; the chunk count per head is `n_chunk` (for the longest row), a row's own count is ceil((n0 + r) / 128).
 __global__ void k_mla_attn_part(const float* qa_all, const float* qpe_all, const float* kc, int n0, int n_head, int kl, int rp, float* part,
-                                int n_chunk, float scale, int kmode, const float* kscale) {
+                                int n_chunk, float scale, int kmode, const float* kscale, const int* cells) {
     const int h = blockIdx.x;
     const int ck = blockIdx.y;
     const int row = blockIdx.z;
@@ -1633,7 +1633,7 @@ __global__ void k_mla_attn_part(const float* qa_all, const float* qpe_all, const
     for (int p = warp; p < cnt; p += nwarp) {
         float s = 0.0f;
         for (int i = lane; i < w; i += 32) {
-            s += qs[i] * mla_at(kc, kscale, kmode, size_t(p0 + p), i, w);
+            s += qs[i] * mla_at(kc, kscale, kmode, size_t(cells != nullptr ? cells[p0 + p] : p0 + p), i, w);
         }
         for (int o = 16; o > 0; o >>= 1) {
             s += __shfl_xor(s, o, 32);
@@ -1680,13 +1680,13 @@ __global__ void k_mla_attn_part(const float* qa_all, const float* qpe_all, const
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         int p = 0;
         for (; p + 4 <= cnt; p += 4) {
-            a0 += sc[p] * mla_at(kc, kscale, kmode, size_t(p0 + p), d, w);
-            a1 += sc[p + 1] * mla_at(kc, kscale, kmode, size_t(p0 + p + 1), d, w);
-            a2 += sc[p + 2] * mla_at(kc, kscale, kmode, size_t(p0 + p + 2), d, w);
-            a3 += sc[p + 3] * mla_at(kc, kscale, kmode, size_t(p0 + p + 3), d, w);
+            a0 += sc[p] * mla_at(kc, kscale, kmode, size_t(cells != nullptr ? cells[p0 + p] : p0 + p), d, w);
+            a1 += sc[p + 1] * mla_at(kc, kscale, kmode, size_t(cells != nullptr ? cells[p0 + p + 1] : p0 + p + 1), d, w);
+            a2 += sc[p + 2] * mla_at(kc, kscale, kmode, size_t(cells != nullptr ? cells[p0 + p + 2] : p0 + p + 2), d, w);
+            a3 += sc[p + 3] * mla_at(kc, kscale, kmode, size_t(cells != nullptr ? cells[p0 + p + 3] : p0 + p + 3), d, w);
         }
         for (; p < cnt; ++p) {
-            a0 += sc[p] * mla_at(kc, kscale, kmode, size_t(p0 + p), d, w);
+            a0 += sc[p] * mla_at(kc, kscale, kmode, size_t(cells != nullptr ? cells[p0 + p] : p0 + p), d, w);
         }
         out[d] = (a0 + a1) + (a2 + a3);
     }
@@ -2706,6 +2706,164 @@ __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const floa
         }
     }
 #endif
+}
+
+// V3.2 lightning indexer, fast mode. LayerNorm with weight and bias of one row (`n` values, one block).
+__global__ void k_layer_norm_bias(const float* x, const float* w, const float* b, int n, float eps, float* out) {
+    __shared__ float red[256];
+    const int t = threadIdx.x;
+    float sm = 0.0f;
+    for (int i = t; i < n; i += blockDim.x) {
+        sm += x[i];
+    }
+    red[t] = sm;
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
+        if (t < o) {
+            red[t] += red[t + o];
+        }
+        __syncthreads();
+    }
+    const float mean = red[0] / float(n);
+    __syncthreads();
+    float sq = 0.0f;
+    for (int i = t; i < n; i += blockDim.x) {
+        const float d = x[i] - mean;
+        sq += d * d;
+    }
+    red[t] = sq;
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
+        if (t < o) {
+            red[t] += red[t + o];
+        }
+        __syncthreads();
+    }
+    const float scale = 1.0f / sqrtf(red[0] / float(n) + eps);
+    for (int i = t; i < n; i += blockDim.x) {
+        out[i] = ((x[i] - mean) * scale) * w[i] + b[i];
+    }
+}
+
+// The indexer score of every cached position `p < n`: `sum_h relu(iq_h . ik_p) * w_h * scale`.
+__global__ void k_idx_score(const float* iq, const float* ik, const float* wts, int n, int n_head, int hd, float scale, float* scores) {
+    extern __shared__ float qs[];
+    for (int i = threadIdx.x; i < n_head * hd; i += blockDim.x) {
+        qs[i] = iq[i];
+    }
+    __syncthreads();
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= n) {
+        return;
+    }
+    const float4* kr = reinterpret_cast<const float4*>(ik + size_t(p) * hd);
+    float sum = 0.0f;
+    for (int h = 0; h < n_head; ++h) {
+        float d = 0.0f;
+        for (int i = 0; i < hd / 4; ++i) {
+            const float4 k4 = kr[i];
+            const float* q = qs + h * hd + 4 * i;
+            d += q[0] * k4.x + q[1] * k4.y + q[2] * k4.z + q[3] * k4.w;
+        }
+        sum += fmaxf(d, 0.0f) * wts[h];
+    }
+    scores[p] = sum * scale;
+}
+
+__device__ __forceinline__ unsigned f32_key(float f) {
+    const unsigned u = __float_as_uint(f);
+    return (u & 0x80000000u) != 0 ? ~u : (u | 0x80000000u);
+}
+
+// The `k` best of `n` scores (largest first by value; ties go to the lower position), as ascending positions in `cells`. One block of 1024
+// threads: a radix selection of the k-th largest key, then an ordered compaction. Requires `0 < k <= n`.
+__global__ void k_topk_select(const float* scores, int n, int k, int* cells) {
+    __shared__ unsigned hist[256];
+    __shared__ unsigned prefix_mask_s, thr_s;
+    __shared__ int need_s;  // how many of the remaining k fall in the digit bucket found so far
+    __shared__ int scan_a[1024];
+    __shared__ int scan_b[1024];
+    __shared__ int base_sel, base_tie;
+    const int t = threadIdx.x;
+    unsigned prefix = 0, mask = 0;
+    int remaining = k;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        for (int i = t; i < 256; i += 1024) {
+            hist[i] = 0;
+        }
+        __syncthreads();
+        for (int p = t; p < n; p += 1024) {
+            const unsigned key = f32_key(scores[p]);
+            if ((key & mask) == prefix) {
+                atomicAdd(&hist[(key >> shift) & 255], 1u);
+            }
+        }
+        __syncthreads();
+        if (t == 0) {
+            // walk the buckets from the largest digit down until `remaining` keys are covered
+            int acc = 0;
+            int d = 255;
+            for (; d >= 0; --d) {
+                if (acc + int(hist[d]) >= remaining) {
+                    break;
+                }
+                acc += int(hist[d]);
+            }
+            prefix_mask_s = prefix | (unsigned(d) << shift);
+            need_s = remaining - acc;
+        }
+        __syncthreads();
+        prefix = prefix_mask_s;
+        remaining = need_s;
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    // `prefix` is the k-th largest key; `remaining` of the keys equal to it are taken, lowest positions first
+    if (t == 0) {
+        thr_s = prefix;
+        base_sel = 0;
+        base_tie = 0;
+    }
+    __syncthreads();
+    const unsigned thr = thr_s;
+    for (int base = 0; base < n; base += 1024) {
+        const int p = base + t;
+        unsigned key = 0;
+        int gt = 0, eq = 0;
+        if (p < n) {
+            key = f32_key(scores[p]);
+            gt = key > thr ? 1 : 0;
+            eq = key == thr ? 1 : 0;
+        }
+        scan_a[t] = eq;
+        __syncthreads();
+        for (int o = 1; o < 1024; o <<= 1) {
+            const int v = t >= o ? scan_a[t - o] : 0;
+            __syncthreads();
+            scan_a[t] += v;
+            __syncthreads();
+        }
+        const int tie_rank = base_tie + scan_a[t] - eq;
+        const int sel = gt || (eq && tie_rank < remaining) ? 1 : 0;
+        scan_b[t] = sel;
+        __syncthreads();
+        for (int o = 1; o < 1024; o <<= 1) {
+            const int v = t >= o ? scan_b[t - o] : 0;
+            __syncthreads();
+            scan_b[t] += v;
+            __syncthreads();
+        }
+        if (sel) {
+            cells[base_sel + scan_b[t] - 1] = p;
+        }
+        __syncthreads();
+        if (t == 1023) {
+            base_sel += scan_b[1023];
+            base_tie += scan_a[1023];
+        }
+        __syncthreads();
+    }
 }
 
 __global__ void k_attn_split_merge(const float* part, const float* sinks, const float* gate, int n_pos0, int n_head, int hd, int stride,
@@ -4815,13 +4973,13 @@ int strata_hip_mla_cache_rows(const float* kv, const float* norm_w, float* kc, i
 
 // `rows` tokens: row r attends to `n0 + r` cells; `part` holds `rows * n_head * ceil((n0 + rows - 1) / MLA_CHUNK) * (kl + 2)` values.
 int strata_hip_mla_attention_split(const float* qa, const float* qpe, const float* kc, int n0, int n_head, int kl, int rp, float* part,
-                                   float* lat, float scale, int rows, int kmode, const float* kscale, void* stream) {
+                                   float* lat, float scale, int rows, int kmode, const float* kscale, const int* cells, void* stream) {
     if (n0 < 1 || rows < 1 || kl + rp > 1088) {
         return int(hipErrorInvalidValue);
     }
     const int n_chunk = (n0 + rows - 1 + MLA_CHUNK - 1) / MLA_CHUNK;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    k_mla_attn_part<<<dim3(n_head, n_chunk, rows), 256, 0, s>>>(qa, qpe, kc, n0, n_head, kl, rp, part, n_chunk, scale, kmode, kscale);
+    k_mla_attn_part<<<dim3(n_head, n_chunk, rows), 256, 0, s>>>(qa, qpe, kc, n0, n_head, kl, rp, part, n_chunk, scale, kmode, kscale, cells);
     k_mla_merge<<<dim3(n_head, rows), 256, 0, s>>>(part, n0, n_chunk, kl, n_head, lat);
     return int(hipGetLastError());
 }
@@ -4886,6 +5044,26 @@ int strata_hip_kv_pack_rows(const float* src, void* kc, float* ks, int w, int po
         return int(hipErrorInvalidValue);
     }
     k_kv_pack_rows<<<rows, 64, 0, reinterpret_cast<hipStream_t>(stream)>>>(src, kc, ks, w, pos0, kmode);
+    return int(hipGetLastError());
+}
+
+int strata_hip_layer_norm_bias(const float* x, const float* w, const float* b, int n, float eps, float* out, void* stream) {
+    if (n < 1) {
+        return int(hipErrorInvalidValue);
+    }
+    k_layer_norm_bias<<<1, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, w, b, n, eps, out);
+    return int(hipGetLastError());
+}
+
+// Indexer scores of `n` cached positions, then the `k` best as ascending positions (when `k < n`; the caller reads all cells otherwise).
+int strata_hip_idx_select(const float* iq, const float* ik, const float* wts, int n, int n_head, int hd, float scale, int k, float* scores,
+                          int* cells, void* stream) {
+    if (n < 1 || hd % 4 != 0 || n_head * hd > 12288 || k < 1 || k > n) {
+        return int(hipErrorInvalidValue);
+    }
+    hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    k_idx_score<<<(n + 255) / 256, 256, size_t(n_head) * hd * sizeof(float), s>>>(iq, ik, wts, n, n_head, hd, scale, scores);
+    k_topk_select<<<1, 1024, 0, s>>>(scores, n, k, cells);
     return int(hipGetLastError());
 }
 

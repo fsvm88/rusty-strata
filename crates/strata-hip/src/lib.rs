@@ -2621,6 +2621,7 @@ impl Hip {
         part: &Buffer,
         lat: &Buffer,
         scale: f32,
+        cells: Option<&Buffer>,
     ) -> Result<(), HipError> {
         if n0 == 0
             || rows == 0
@@ -2649,6 +2650,77 @@ impl Hip {
                 rows as i32,
                 kc.read_mode(),
                 kc.scale_ptr(),
+                cells.map_or(std::ptr::null(), |c| c.ptr.cast_const().cast()),
+                self.stream,
+            )
+        })
+    }
+
+    /// `out = LayerNorm(x) * w + b` of one row of `n` values (eps `eps`).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn layer_norm_bias(
+        &self,
+        x: &Buffer,
+        w: &Buffer,
+        b: &Buffer,
+        n: usize,
+        eps: f32,
+        out: &Buffer,
+    ) -> Result<(), HipError> {
+        // SAFETY: all four buffers hold `n` values.
+        check("layer_norm_bias", unsafe {
+            ffi::strata_hip_layer_norm_bias(
+                x.ptr.cast(),
+                w.ptr.cast(),
+                b.ptr.cast(),
+                n as i32,
+                eps,
+                out.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// The V3.2 indexer's selection for one token: scores the `n` cached indexer keys `ik` (`[cell][hd]`) against the rotated query heads
+    /// `iq` (`[head][hd]`) with the head weights `wts` (times `scale`) and writes the `k` best positions, ascending, to `cells` (`k <= n`).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for sizes out of range; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn idx_select(
+        &self,
+        (iq, ik, wts): (&Buffer, &Buffer, &Buffer),
+        (n, n_head, hd): (usize, usize, usize),
+        scale: f32,
+        k: usize,
+        scores: &Buffer,
+        cells: &Buffer,
+    ) -> Result<(), HipError> {
+        if n == 0
+            || k == 0
+            || k > n
+            || scores.bytes < n * 4
+            || cells.bytes < k * 4
+            || ik.bytes < n * hd * 4
+            || iq.bytes < n_head * hd * 4
+        {
+            return Err(HipError::Invalid("idx_select sizes".into()));
+        }
+        // SAFETY: the sizes are checked above.
+        check("idx_select", unsafe {
+            ffi::strata_hip_idx_select(
+                iq.ptr.cast(),
+                ik.ptr.cast(),
+                wts.ptr.cast(),
+                n as i32,
+                n_head as i32,
+                hd as i32,
+                scale,
+                k as i32,
+                scores.ptr.cast(),
+                cells.ptr.cast(),
                 self.stream,
             )
         })

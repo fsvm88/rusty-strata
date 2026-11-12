@@ -868,6 +868,7 @@ unsafe extern "C" {
         rows: c_int,
         kmode: c_int,
         kscale: *const f32,
+        cells: *const i32,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_mla_attention(
@@ -1064,6 +1065,28 @@ unsafe extern "C" {
         pos0: c_int,
         rows: c_int,
         kmode: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_layer_norm_bias(
+        x: *const f32,
+        w: *const f32,
+        b: *const f32,
+        n: c_int,
+        eps: f32,
+        out: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_idx_select(
+        iq: *const f32,
+        ik: *const f32,
+        wts: *const f32,
+        n: c_int,
+        n_head: c_int,
+        hd: c_int,
+        scale: f32,
+        k: c_int,
+        scores: *mut f32,
+        cells: *mut i32,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_scale_all(x: *mut f32, s: f32, n: c_int, stream: HipStream) -> c_int;

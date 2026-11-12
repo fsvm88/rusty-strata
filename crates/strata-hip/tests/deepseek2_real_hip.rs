@@ -96,13 +96,11 @@ fn the_real_v32_indexer_selects_on_the_device_past_its_window_bit_for_bit() {
     // stops past the window: the indexer selects `top_k` of the cells there
     let stops = [top_k - 1, top_k, top_k + 12, toks.len() - 1];
     let mut st = cpu.new_state();
-    let mut dev = HipDeepseek2::load_split(
-        Hip::open().expect("HIP device"),
-        &set,
-        toks.len() + 8,
-        split,
-    )
-    .expect("HIP model");
+    // `STRATA_HIP_FAST=1`: fast mode (ADR 0037), where the indexer and the MLA attention run on the device and the logits are within tolerance
+    let fast = std::env::var_os("STRATA_HIP_FAST").is_some();
+    let hip = Hip::open().expect("HIP device");
+    hip.set_fast_matvec(fast);
+    let mut dev = HipDeepseek2::load_split(hip, &set, toks.len() + 8, split).expect("HIP model");
     eprintln!(
         "HIP plan: {split} of {} layers; {} tokens, stops {stops:?}",
         cpu.hp.n_layer,
@@ -113,13 +111,34 @@ fn the_real_v32_indexer_selects_on_the_device_past_its_window_bit_for_bit() {
         let want = cpu.forward_batch(&mut st, &toks[at..=stop]).expect("cpu");
         dev.prefill(&toks[at..stop]).expect("hip prefill");
         let got = dev.forward(toks[stop]).expect("hip");
-        let bad = want
-            .iter()
-            .zip(&got)
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
-        eprintln!("position {stop}: {bad} logits differ");
-        assert_eq!(bad, 0, "position {stop}");
+        if fast {
+            let top = |v: &[f32]| {
+                v.iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i)
+            };
+            let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+            let worst = want
+                .iter()
+                .zip(&got)
+                .map(|(a, b)| (a - b).abs() / scale)
+                .fold(0f32, f32::max);
+            eprintln!(
+                "position {stop}: worst relative {worst:e}, top-1 cpu {:?} hip {:?}",
+                top(&want),
+                top(&got)
+            );
+            assert!(worst <= 5e-2, "position {stop}: worst relative {worst:e}");
+        } else {
+            let bad = want
+                .iter()
+                .zip(&got)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            eprintln!("position {stop}: {bad} logits differ");
+            assert_eq!(bad, 0, "position {stop}");
+        }
         at = stop + 1;
     }
 }

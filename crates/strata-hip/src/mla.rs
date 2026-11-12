@@ -106,6 +106,7 @@ pub(crate) fn mla_decode(
         &b.parts,
         &b.lat,
         scale,
+        None,
     )?;
     per_head(hip, &w.wv_b, &b.hids, &b.lat, att, nh)
 }
@@ -226,6 +227,7 @@ pub(crate) fn mla_rows(
             &c.parts,
             &view(&c.lat, r0 * nh * kl, rows * nh * kl),
             scale,
+            None,
         )?;
         r0 += rows;
     }

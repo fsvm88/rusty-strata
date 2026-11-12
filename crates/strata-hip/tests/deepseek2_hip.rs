@@ -378,3 +378,78 @@ fn the_device_mla_attention_runs_packed_latent_caches_like_the_cpu_engine() {
         }
     });
 }
+
+// covers S24-R026
+#[test]
+fn the_device_indexer_selects_and_attends_like_the_cpu_engine() {
+    // ADR 0037: a V3.2 (`deepseek32`) model with the wide per-head matrices keeps the indexer on the device: the key projection, LayerNorm and
+    // rope, the key cache, the scores, the top-k selection and the MLA attention over the selected cells. The fixture keeps 3 positions, so
+    // every token past the third exercises the selection. Prefill (token by token), slot round trip and rollback against the CPU engine.
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let toks: Vec<u32> = (0..44).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
+    // Seeds without an exact tie at the selection boundary: a ReLU score of exactly zero is common in the tiny fixture, and among equal scores the
+    // CPU engine's libstdc++ heap order picks other positions than the device's lowest-position rule (other seeds diverge at such a tie).
+    for seed in [2u64, 3, 6, 7] {
+        let bytes = common::tiny_deepseek2_opts(
+            seed,
+            &Deepseek2Opts {
+                dsa: true,
+                wide_mla: true,
+                ..Deepseek2Opts::default()
+            },
+        );
+        with_set(&bytes, |set| {
+            let cpu = Deepseek2::load(set).unwrap();
+            let mut st = cpu.new_state();
+            let want: Vec<Vec<f32>> = toks
+                .iter()
+                .map(|&t| cpu.forward(&mut st, t).unwrap())
+                .collect();
+            let close = |got: &[f32], want: &[f32], what: &str| {
+                let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+                let worst = got
+                    .iter()
+                    .zip(want)
+                    .map(|(g, w)| (g - w).abs() / scale)
+                    .fold(0f32, f32::max);
+                eprintln!("deepseek32 device indexer {what}: worst relative {worst:e}");
+                assert!(worst <= 5e-2, "{what}: worst relative {worst:e}");
+            };
+            for split in [1, cpu.hp.n_layer] {
+                let open = || {
+                    let hip = Hip::open().unwrap();
+                    hip.set_fast_matvec(true);
+                    HipDeepseek2::load_split(hip, set, 64, split).unwrap()
+                };
+                let mut dev = open();
+                for (i, &t) in toks[..37].iter().enumerate() {
+                    close(&dev.forward(t).unwrap(), &want[i], "token by token");
+                }
+                assert!(
+                    dev.kv_usage().device.is_some_and(|d| d > 0),
+                    "the device attention was not on"
+                );
+                let saved = dev.slot_state().unwrap();
+                assert_eq!(saved.pos, 37);
+                let mut other = open();
+                other.install_slot_state(saved).unwrap();
+                for i in 37..40 {
+                    close(&other.forward(toks[i]).unwrap(), &want[i], "restored");
+                    close(&dev.forward(toks[i]).unwrap(), &want[i], "continued");
+                }
+                let mut pre = open();
+                pre.prefill(&toks[..37]).unwrap();
+                for i in 37..40 {
+                    close(&pre.forward(toks[i]).unwrap(), &want[i], "prefilled");
+                }
+                dev.truncate_to(30).unwrap();
+                for i in 30..44 {
+                    close(&dev.forward(toks[i]).unwrap(), &want[i], "rolled back");
+                }
+            }
+        });
+    }
+}
