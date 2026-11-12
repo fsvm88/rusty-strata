@@ -970,6 +970,38 @@ unsafe extern "C" {
         eps: f32,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_kda_step(
+        conv_out: *const f32,
+        g_raw: *const f32,
+        dt_b: *const f32,
+        a: *const f32,
+        beta_raw: *const f32,
+        s: *mut f32,
+        out: *mut f32,
+        n_head: c_int,
+        di: c_int,
+        dk: c_int,
+        bound: f32,
+        eps: f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_kda_out(
+        out: *const f32,
+        o_norm: *const f32,
+        og: *const f32,
+        normed: *mut f32,
+        n_head: c_int,
+        dk: c_int,
+        eps: f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_head_sigmoid_gate(
+        att: *mut f32,
+        gl: *const f32,
+        n_head: c_int,
+        vd: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_lfm2_conv(
         bcx: *const f32,
         conv_w: *const f32,

@@ -30,5 +30,18 @@ softmax-gated MoE (`k_route_ds2`, normalised) plus the optional shared expert. S
 scale against the CPU engine over 40 tokens, a prefill, a slot round trip and a reset. Granite-4.0-H-Tiny Q4_K_M, 40 of 40 layers on the device,
 12288 MiB cap, one run: decode 123 tok/s (CPU engine 27), prefill 103 to 127 tok/s (token by token); 64-token chat text identical to the CPU engine's.
 
+## bailingmoe3 (built)
+`strata-hip/src/bailing.rs` (`HipBailing`) and `mla.rs` (the device MLA decode step of ADR 0033 with explicit dimensions, a compact copy of
+`deepseek2.rs`'s that could be consolidated): Kimi Delta Attention layers (three projections, the Mamba2 convolution kernel at offset 0 for the
+`[q | k | v]` convolution with SiLU, `k_kda_step`: block per head and one thread per state row, L2-normalised q and k, the per-key-channel decay
+`bound * sigmoid((g + dt_b) * a)`, the delta-rule update; `k_kda_out`: per-head RMS norm times `sigmoid(og)`), MLA layers with the per-head output gate
+(`k_head_sigmoid_gate`), the MoE with expert groups through `k_route_ds2` plus the shared expert. Synthetic fixture (`tiny_bailingmoe3_q8`: a 32-wide nope
+part, Q8_0 per-head matrices and experts): 5e-3 of scale against the CPU engine over 40 tokens, a prefill, a slot round trip and a reset. Ling-3.0-tiny
+Q4_K_M, 24 of 24 layers on the device, 12288 MiB cap: decode 127 tok/s (CPU engine 37), prefill 118 to 133 tok/s (token by token); chat text
+coherent and equal to the CPU engine's opening.
+
 ## Not done
-Batched prompt paths for `lfm2moe` and `granitehybrid`; `nemotron_h`, `bailingmoe3`, `gemma4` (below, as they land).
+Batched prompt paths for `lfm2moe`, `granitehybrid` and `bailingmoe3`. `nemotron_h` (24.6 GB) and `gemma4` (16.9 GB) have no HIP engine: neither file
+fits this card (15.5 GB free), a whole-model engine would be refused by its own `plan_fit` here, and nothing could be checked on a real file; a layer
+split engine would be needed first. The Mamba2 device mixer built for `granitehybrid` is what `nemotron_h` would reuse (it also needs a ReLU^2 FFN,
+latent expert projections and the layers that are only an FFN or only a mixer).

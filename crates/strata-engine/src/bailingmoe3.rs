@@ -431,6 +431,12 @@ impl<'a> BailingMoe3<'a> {
         self.hp.kv_lora + self.hp.rope
     }
 
+    /// The KDA convolution and state shape, for a device engine.
+    #[must_use]
+    pub fn linear_shape(&self) -> LinearShape {
+        self.shape
+    }
+
     /// Is layer `il` a delta-attention layer (otherwise MLA)?
     #[must_use]
     pub fn is_kda(&self, il: usize) -> bool {

@@ -19,6 +19,7 @@ use strata_engine::model4::Qwen4Exp;
 use strata_engine::mtp::{MtpSubsetHead, MtpTuning};
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
+use strata_hip::bailing::HipBailing;
 use strata_hip::deepseek2::HipDeepseek2;
 use strata_hip::gptoss::HipGptOss;
 use strata_hip::granite::HipGranite;
@@ -76,6 +77,8 @@ enum LoadedModel {
     Lfm2(HipLfm2<'static>),
     /// `granitehybrid`: the whole model on the device, fast mode only (ADR 0035).
     Granite(HipGranite<'static>),
+    /// `bailingmoe3`: the whole model on the device, fast mode only (ADR 0035).
+    Bailing(HipBailing<'static>),
 }
 
 /// Runs one expression on whichever model is loaded (every variant has the method). The match has no wildcard arm, so
@@ -91,6 +94,7 @@ macro_rules! each_model {
             LoadedModel::Dsv4x($m) => $body,
             LoadedModel::Lfm2($m) => $body,
             LoadedModel::Granite($m) => $body,
+            LoadedModel::Bailing($m) => $body,
         }
     };
 }
@@ -130,7 +134,8 @@ impl LoadedModel {
             | Self::GptOss(_)
             | Self::Dsv4x(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => None,
+            | Self::Granite(_)
+            | Self::Bailing(_) => None,
         }
     }
     /// The routed-expert counts since the last call (S23-R018): `None` without an expert budget (`--expert-cache-mib`).
@@ -143,7 +148,8 @@ impl LoadedModel {
             | Self::GptOss(_)
             | Self::Dsv4x(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => None,
+            | Self::Granite(_)
+            | Self::Bailing(_) => None,
         }
     }
     fn total_layers(&self) -> usize {
@@ -201,6 +207,7 @@ impl LoadedModel {
             Self::GptOss(m) => Ok(Slot::encode_gptoss(id, ids, &m.slot_state()?, logits)),
             Self::Dsv4x(m) => Ok(m.encode_slot(id, ids, &m.slot_state()?, logits)),
             Self::Lfm2(m) => Ok(Slot::encode_lfm2(id, ids, &m.slot_state()?, logits)),
+            Self::Bailing(m) => Ok(Slot::encode_bailingmoe3(id, ids, &m.slot_state()?, logits)),
             Self::Granite(m) => Ok(Slot::encode_granitehybrid(
                 id,
                 ids,
@@ -264,6 +271,12 @@ impl LoadedModel {
                     .map_err(|e| Unsupported(e.to_string()))?;
                 m.install_slot_state(st)?;
             }
+            Self::Bailing(m) => {
+                let st = slot
+                    .into_bailingmoe3(m.cpu())
+                    .map_err(|e| Unsupported(e.to_string()))?;
+                m.install_slot_state(st)?;
+            }
             Self::Granite(m) => {
                 let st = slot
                     .into_granitehybrid(m.cpu())
@@ -283,7 +296,8 @@ impl LoadedModel {
             | Self::GptOss(_)
             | Self::Dsv4x(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => Ok(None),
+            | Self::Granite(_)
+            | Self::Bailing(_) => Ok(None),
         }
     }
     /// One adaptive swap pass on the model's per-expert placement (ADR 0021 stage 3/4): the number of swaps made.
@@ -300,7 +314,8 @@ impl LoadedModel {
             | Self::GptOss(_)
             | Self::Dsv4x(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => 0,
+            | Self::Granite(_)
+            | Self::Bailing(_) => 0,
         };
         Ok(swaps)
     }
@@ -324,7 +339,8 @@ impl LoadedModel {
                 | Self::GptOss(_)
                 | Self::Dsv4x(_)
                 | Self::Lfm2(_)
-                | Self::Granite(_),
+                | Self::Granite(_)
+                | Self::Bailing(_),
                 _,
             ) => Err(strata_hip::HipError::Unsupported(
                 "this architecture has no per-expert device placement (ADR 0025)".into(),
@@ -341,7 +357,8 @@ impl LoadedModel {
             | Self::GptOss(_)
             | Self::Dsv4x(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => 0,
+            | Self::Granite(_)
+            | Self::Bailing(_) => 0,
         }
     }
     fn arch(&self) -> &'static str {
@@ -352,6 +369,7 @@ impl LoadedModel {
             Self::GptOss(_) => "gpt-oss",
             Self::Lfm2(_) => "lfm2moe",
             Self::Granite(_) => "granitehybrid",
+            Self::Bailing(_) => "bailingmoe3",
             Self::Dsv4x(m) => {
                 if m.is_v41() {
                     "deepseek41"
@@ -597,10 +615,11 @@ impl Loaded {
                 | Arch::Deepseek41
                 | Arch::Lfm2Moe
                 | Arch::Granitehybrid
+                | Arch::Bailingmoe3
         ) && family.is_none()
         {
             return Err(HipLoadError::Architecture(format!(
-                "the HIP engine runs qwen3moe, qwen3, qwen2moe, mixtral, qwen35moe, qwen35, qwen4exp, deepseek2, deepseek32, gpt-oss, deepseek4, deepseek41, lfm2moe and granitehybrid, not {}",
+                "the HIP engine runs qwen3moe, qwen3, qwen2moe, mixtral, qwen35moe, qwen35, qwen4exp, deepseek2, deepseek32, gpt-oss, deepseek4, deepseek41, lfm2moe, granitehybrid and bailingmoe3, not {}",
                 arch.name()
             )));
         }
@@ -676,6 +695,10 @@ impl Loaded {
             Arch::Deepseek4 | Arch::Deepseek41 => LoadedModel::Dsv4x(
                 HipDeepseek4x::load(hip, static_set, context, budget).map_err(map)?,
             ),
+            Arch::Bailingmoe3 => {
+                strata_hip::bailing::plan_fit(&set, context, budget).map_err(map)?;
+                LoadedModel::Bailing(HipBailing::load(hip, static_set, context).map_err(map)?)
+            }
             Arch::Granitehybrid => {
                 strata_hip::granite::plan_fit(&set, context, budget).map_err(map)?;
                 LoadedModel::Granite(HipGranite::load(hip, static_set, context).map_err(map)?)

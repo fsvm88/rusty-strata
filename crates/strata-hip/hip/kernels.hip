@@ -1823,6 +1823,108 @@ __global__ void k_route_ds2(const float* logits_all, const float* bias, int n, i
     }
 }
 
+// `bailingmoe3` Kimi Delta Attention (KDA) step of one token (ADR 0035; the engine's `kda_step`): block per head, one thread per state row
+// (`dk` = head width, at most 256). `conv_out` is the convolved `[q | k | v]` (`3 * di`, head-major per part); `g_raw` the decay projection,
+// turned into the per-key-channel log decay `bound * sigmoid((g_raw + dt_b) * a[head])`; `beta_raw` the per-head step projection (sigmoid
+// here). q and k are L2-normalised (`x / sqrt(sum x^2 + eps)`), q scaled by `1 / sqrt(dk)`. The state `s` is `[head][row][column]` (updated in
+// place); `out` gets the per-head outputs (`di`).
+__global__ void k_kda_step(const float* conv_out, const float* g_raw, const float* dt_b, const float* a, const float* beta_raw, float* s,
+                           float* out, int di, int dk, float bound, float eps) {
+    const int h = blockIdx.x;
+    const int j = threadIdx.x;
+    __shared__ float qs[256];
+    __shared__ float ks[256];
+    __shared__ float decay[256];
+    __shared__ float red[256];
+    float qv = 0.0f, kv = 0.0f;
+    if (j < dk) {
+        qv = conv_out[size_t(h) * dk + j];
+        kv = conv_out[size_t(di) + size_t(h) * dk + j];
+    }
+    // the squared norms of q and k, two reductions
+    red[j] = qv * qv;
+    __syncthreads();
+    for (int s2 = blockDim.x / 2; s2 > 0; s2 >>= 1) {
+        if (j < s2) {
+            red[j] += red[j + s2];
+        }
+        __syncthreads();
+    }
+    const float qn = rsqrtf(red[0] + eps);
+    __syncthreads();
+    red[j] = kv * kv;
+    __syncthreads();
+    for (int s2 = blockDim.x / 2; s2 > 0; s2 >>= 1) {
+        if (j < s2) {
+            red[j] += red[j + s2];
+        }
+        __syncthreads();
+    }
+    const float kn = rsqrtf(red[0] + eps);
+    if (j < dk) {
+        qs[j] = qv * qn * rsqrtf(float(dk));
+        ks[j] = kv * kn;
+        const int ch = h * dk + j;
+        const float x = (g_raw[ch] + dt_b[ch]) * a[h];
+        decay[j] = expf(bound / (1.0f + expf(-x)));
+    }
+    __syncthreads();
+    if (j >= dk) {
+        return;
+    }
+    const float beta = 1.0f / (1.0f + expf(-beta_raw[h]));
+    float* row = s + (size_t(h) * dk + j) * dk;
+    const float vj = conv_out[size_t(2) * di + size_t(h) * dk + j];
+    float sk = 0.0f;
+    for (int i = 0; i < dk; ++i) {
+        const float v = row[i] * decay[i];
+        row[i] = v;
+        sk += v * ks[i];
+    }
+    const float d = (vj - sk) * beta;
+    float o = 0.0f;
+    for (int i = 0; i < dk; ++i) {
+        const float v = row[i] + ks[i] * d;
+        row[i] = v;
+        o += v * qs[i];
+    }
+    out[size_t(h) * dk + j] = o;
+}
+
+// The KDA output: per-head weighted RMS norm (`o_norm`, `dk` weights shared by the heads) times `sigmoid(og)`.
+__global__ void k_kda_out(const float* out, const float* o_norm, const float* og, float* normed, int dk, float eps) {
+    const int h = blockIdx.x;
+    const int t = threadIdx.x;
+    __shared__ float red[256];
+    float ss = 0.0f;
+    for (int i = t; i < dk; i += blockDim.x) {
+        const float v = out[size_t(h) * dk + i];
+        ss += v * v;
+    }
+    red[t] = ss;
+    __syncthreads();
+    for (int s2 = blockDim.x / 2; s2 > 0; s2 >>= 1) {
+        if (t < s2) {
+            red[t] += red[t + s2];
+        }
+        __syncthreads();
+    }
+    const float scale = rsqrtf(red[0] / float(dk) + eps);
+    for (int i = t; i < dk; i += blockDim.x) {
+        const size_t ch = size_t(h) * dk + i;
+        normed[ch] = out[ch] * scale * o_norm[i] * (1.0f / (1.0f + expf(-og[ch])));
+    }
+}
+
+// MLA output gate: `att[h * vd + d] *= sigmoid(gl[h])`.
+__global__ void k_head_sigmoid_gate(float* att, const float* gl, int vd) {
+    const int h = blockIdx.x;
+    const float sg = 1.0f / (1.0f + expf(-gl[h]));
+    for (int d = threadIdx.x; d < vd; d += blockDim.x) {
+        att[size_t(h) * vd + d] *= sg;
+    }
+}
+
 // Mamba2 mixer of one token (ADR 0035; the engine's `Mamba2Weights::token`). `zxbcdt` is the input projection `[z (di) | xBC (cd) | dt (nh)]`.
 // 1. causal depthwise convolution over the window and the new `xBC`, optional bias, SiLU into `conv_out` (cd), the window slid by one.
 __global__ void k_mamba2_conv(const float* zxbcdt, const float* conv_w, const float* conv_b, float* state, float* conv_out, int di, int cd,
@@ -4651,6 +4753,31 @@ int strata_hip_swiglu_oai_ids(const float* gu, const float* gate_b, const float*
                               float* act, void* stream) {
     k_swiglu_oai_ids<<<dim3((nff + 255) / 256, used), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(gu, gate_b, up_b, ids,
                                                                                                     used, nff, act);
+    return int(hipGetLastError());
+}
+
+int strata_hip_kda_step(const float* conv_out, const float* g_raw, const float* dt_b, const float* a, const float* beta_raw, float* s,
+                        float* out, int n_head, int di, int dk, float bound, float eps, void* stream) {
+    if (n_head < 1 || dk < 1 || dk > 256 || di != n_head * dk) {
+        return int(hipErrorInvalidValue);
+    }
+    k_kda_step<<<n_head, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(conv_out, g_raw, dt_b, a, beta_raw, s, out, di, dk, bound, eps);
+    return int(hipGetLastError());
+}
+
+int strata_hip_kda_out(const float* out, const float* o_norm, const float* og, float* normed, int n_head, int dk, float eps, void* stream) {
+    if (n_head < 1 || dk < 1) {
+        return int(hipErrorInvalidValue);
+    }
+    k_kda_out<<<n_head, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(out, o_norm, og, normed, dk, eps);
+    return int(hipGetLastError());
+}
+
+int strata_hip_head_sigmoid_gate(float* att, const float* gl, int n_head, int vd, void* stream) {
+    if (n_head < 1 || vd < 1) {
+        return int(hipErrorInvalidValue);
+    }
+    k_head_sigmoid_gate<<<n_head, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(att, gl, vd);
     return int(hipGetLastError());
 }
 

@@ -12,6 +12,7 @@
 
 mod ffi;
 
+pub mod bailing;
 mod batch;
 pub mod deepseek2;
 pub mod expert_place;
@@ -21,6 +22,7 @@ pub mod granite;
 mod kvfmt;
 pub mod lfm2;
 mod mamba2;
+mod mla;
 pub use batch::{RowSel, RowsAct};
 pub use expert_place::{DEFAULT_SEGMENT_BYTES, MIN_SEGMENT_BYTES};
 pub use kvfmt::KvSide;
@@ -2711,6 +2713,106 @@ impl Hip {
                 tiles.ptr,
                 n_tiles.ptr.cast(),
                 max_tiles as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// One Kimi Delta Attention step of `bailingmoe3` (ADR 0035): `conv_out` is the convolved `[q | k | v]` (`3 * di`), `g_raw` the decay
+    /// projection (`di`), `beta_raw` the step projection (`n_head`); `state` is `[head][dk][dk]` (updated in place); `out` gets `di` values.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a head width over 256 or inconsistent sizes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kda_step(
+        &self,
+        conv_out: &Buffer,
+        g_raw: &Buffer,
+        (dt_b, a): (&Buffer, &Buffer),
+        beta_raw: &Buffer,
+        state: &Buffer,
+        out: &Buffer,
+        (n_head, dk): (usize, usize),
+        bound: f32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        let di = n_head * dk;
+        if dk == 0
+            || dk > 256
+            || conv_out.bytes < 3 * di * 4
+            || state.bytes < n_head * dk * dk * 4
+            || out.bytes < di * 4
+        {
+            return Err(HipError::Invalid(
+                "the KDA step needs a head width up to 256 and big enough buffers".into(),
+            ));
+        }
+        // SAFETY: the sizes are checked above.
+        check("kda_step", unsafe {
+            ffi::strata_hip_kda_step(
+                conv_out.ptr.cast(),
+                g_raw.ptr.cast(),
+                dt_b.ptr.cast(),
+                a.ptr.cast(),
+                beta_raw.ptr.cast(),
+                state.ptr.cast(),
+                out.ptr.cast(),
+                n_head as i32,
+                di as i32,
+                dk as i32,
+                bound,
+                eps,
+                self.stream,
+            )
+        })
+    }
+
+    /// The KDA output: a per-head weighted RMS norm (`o_norm`, `dk` weights) times `sigmoid(og)`, `n_head * dk` values.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn kda_out(
+        &self,
+        out: &Buffer,
+        o_norm: &Buffer,
+        og: &Buffer,
+        normed: &Buffer,
+        (n_head, dk): (usize, usize),
+        eps: f32,
+    ) -> Result<(), HipError> {
+        // SAFETY: the buffers hold `n_head * dk` values (`o_norm` `dk`).
+        check("kda_out", unsafe {
+            ffi::strata_hip_kda_out(
+                out.ptr.cast(),
+                o_norm.ptr.cast(),
+                og.ptr.cast(),
+                normed.ptr.cast(),
+                n_head as i32,
+                dk as i32,
+                eps,
+                self.stream,
+            )
+        })
+    }
+
+    /// `att[h * vd + d] *= sigmoid(gl[h])` for `n_head` heads of `vd` values (the MLA output gate of `bailingmoe3`).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn head_sigmoid_gate(
+        &self,
+        att: &Buffer,
+        gl: &Buffer,
+        n_head: usize,
+        vd: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: `att` holds `n_head * vd` values, `gl` `n_head`.
+        check("head_sigmoid_gate", unsafe {
+            ffi::strata_hip_head_sigmoid_gate(
+                att.ptr.cast(),
+                gl.ptr.cast(),
+                n_head as i32,
+                vd as i32,
                 self.stream,
             )
         })
