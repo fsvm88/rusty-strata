@@ -3,3 +3,6 @@
 *.partial
 /dist
 .codebase-memory/
+
+# per-crate build dirs created by a nested cargo run (e.g. a coverage or example build)
+target/
