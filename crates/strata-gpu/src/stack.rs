@@ -1843,8 +1843,8 @@ impl Stack {
     }
 
     /// GPU time of the last token's graph (dispatches only) in nanoseconds, by re-running it with the same inputs (the
-    /// same KV cells are written with the same values). `None` without timestamp queries, before the first token, or on
-    /// a traced stack.
+    /// same KV cells are written with the same values). `None` without timestamp queries, before the first token, on a
+    /// traced stack, or on a windowed stack (its work lives in the per-layer graphs, which mutate the caches).
     ///
     /// # Errors
     /// As [`Graph::execute_timed`].

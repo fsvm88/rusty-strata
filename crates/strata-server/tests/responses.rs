@@ -453,6 +453,41 @@ async fn streamed_function_call_arguments_are_deltas() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_a_streamed_response_cancels_generation() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let long = format!("\u{3c}/think\u{3e}{}", "x".repeat(2000));
+    let e = Arc::new(MockEngine::new(&[&long]).with_delay(std::time::Duration::from_millis(2)));
+    let body = json!({"input": "x", "stream": true});
+    let res = app(e.clone())
+        .oneshot(
+            Request::post("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut body = res.into_body();
+    let first = body.frame().await.unwrap().unwrap();
+    assert!(first.data_ref().is_some());
+    drop(body);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(stats) = *e.last_stats.lock().unwrap() {
+            assert_eq!(stats.finish, strata_server::engine::Finish::Cancelled);
+            assert!(stats.completion_tokens < 2000, "{stats:?}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "generation was not cancelled"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 // covers S12d-R013
 #[tokio::test(flavor = "multi_thread")]
 async fn a_think_tag_inside_a_streamed_argument_does_not_split_the_call() {
