@@ -23,8 +23,8 @@ use crate::deltanet::LinearShape;
 use crate::layer_plan as lp;
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, NoTrace, Tracer, dim_add, dim_mul, ensure_finite, experts, f32_tensor,
-    key_f, key_u, matrix, read_rope_sections,
+    LayerState, ModelError, NoTrace, Tracer, check_layer_count, dim_add, dim_mul, ensure_finite,
+    experts, f32_tensor, key_f, key_u, matrix, read_rope_sections,
 };
 use crate::moe::{MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::{rms_norm_weighted, sigmoid, silu};
@@ -65,6 +65,7 @@ impl Hp4 {
     /// # Errors
     /// [`ModelError::Hparam`] naming the first offending field.
     pub fn validate(&self) -> Result<(), ModelError> {
+        check_layer_count(self.n_layer)?;
         let positive = [
             ("block_count", self.n_layer),
             ("embedding_length", self.n_embd),
@@ -90,6 +91,11 @@ impl Hp4 {
         if self.recurrent.len() != self.n_layer {
             return bad("recurrent layer map does not match block_count");
         }
+        dim_mul(
+            "embedding_length * hyper_connection.count",
+            self.n_embd,
+            self.hc,
+        )?;
         if !self.n_head.is_multiple_of(self.n_head_kv) {
             return bad("attention.head_count is not a multiple of head_count_kv");
         }
@@ -141,6 +147,16 @@ impl Hp4 {
             .is_some_and(|(heads, dim, _)| heads == 0 || dim == 0)
         {
             return bad("attention.indexer.head_count and key_length must be positive");
+        }
+        // `QsaHp::budget` is `top_k + ratio - 1` cells; a hostile top_k/ratio pair must be a typed error, not an
+        // overflow panic on the first token (ADR 0040)
+        if let (Some((_, _, top_k)), Some(&max_ratio)) = (self.index, self.ratios.iter().max())
+            && max_ratio > 0
+            && (top_k == 0 || top_k.checked_add(max_ratio - 1).is_none())
+        {
+            return bad(
+                "the indexer cell budget (attention.indexer.top_k + attention.compress_ratios - 1) overflows",
+            );
         }
         let attn_width = dim_mul(
             "attention.head_count * attention.key_length",
@@ -209,6 +225,11 @@ impl PleHp {
         }
         if self.vocab_sizes.iter().take(heads).any(|&v| v == 0) {
             return bad("a head vocabulary size is zero");
+        }
+        for (&offset, &vocab) in self.offsets.iter().zip(&self.vocab_sizes).take(heads) {
+            if offset.checked_add(vocab).is_none() {
+                return bad("a head's offset + vocabulary size overflows");
+            }
         }
         if dim_mul("ple.row_dim * ple.head_count", self.row_dim, heads)? != n_embd {
             return bad("the gather width differs from the model width");
@@ -416,12 +437,13 @@ impl<'a> Qwen4Exp<'a> {
         let p = |s: &str| format!("qwen4exp.{s}");
         let n_embd = key_u(set, &p("embedding_length"))?;
         let n_layer = key_u(set, &p("block_count"))?;
+        check_layer_count(n_layer)?;
         let hc = key_u(set, &p("hyper_connection.count"))?;
         let hc_rank = key_u(set, &p("hyper_connection.low_rank"))?;
         if hc <= 1 || hc_rank == 0 {
             return Err(ModelError::Key(p("hyper_connection.count/low_rank")));
         }
-        let dh = hc * n_embd;
+        let dh = dim_mul("embedding_length * hyper_connection.count", n_embd, hc)?;
         let linear = LinearShape {
             conv_kernel: key_u(set, &p("ssm.conv_kernel"))?,
             head_dim: key_u(set, &p("ssm.state_size"))?,

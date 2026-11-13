@@ -9,7 +9,9 @@
 
 use strata_gguf::GgufSet;
 
-use crate::model::{ModelError, SeqState, Tracer, dim_mul, f32_tensor, key_f, key_u, matrix};
+use crate::model::{
+    ModelError, SeqState, Tracer, check_layer_count, dim_mul, f32_tensor, key_f, key_u, matrix,
+};
 use crate::moe::MoeWeights;
 use crate::moe_lm::{
     Dims, HasDims, LayerDims, LayerProbe, MoeModel, Style, check_experts_and_rope, check_gqa,
@@ -67,6 +69,7 @@ impl Qwen2MoeHparams {
     /// # Errors
     /// [`ModelError::Hparam`] naming the first offending field.
     pub fn validate(&self) -> Result<(), ModelError> {
+        check_layer_count(self.n_layer)?;
         check_nonzero(&[
             ("block_count", self.n_layer),
             ("embedding_length", self.n_embd),

@@ -25,8 +25,8 @@ use strata_gguf::{GgufSet, Value};
 use crate::attention::{KvCache, KvFormat};
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, dim_mul, ensure_finite, experts, f32_tensor, key_f, key_u,
-    matrix,
+    LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
+    f32_tensor, key_f, key_u, matrix,
 };
 use crate::moe::{ExpertSet, top_k};
 use crate::ops::{dot, rms_norm_weighted, softmax, softmax_with_sink};
@@ -80,6 +80,7 @@ impl GptOssHparams {
     /// [`ModelError::Hparam`] naming the first offending field.
     pub fn validate(&self) -> Result<(), ModelError> {
         let bad = |m: &str| Err(ModelError::Hparam(m.to_owned()));
+        check_layer_count(self.n_layer)?;
         let positive = [
             ("block_count", self.n_layer),
             ("embedding_length", self.n_embd),
@@ -256,6 +257,7 @@ impl<'a> GptOss<'a> {
             )));
         }
         let n_layer = key_u(set, &p("block_count"))?;
+        check_layer_count(n_layer)?;
         let swa = match set.get(&p("attention.sliding_window_pattern")) {
             None => swa_pattern(n_layer, 2),
             Some(Value::Array(_)) => {

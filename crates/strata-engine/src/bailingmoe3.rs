@@ -24,8 +24,8 @@ use crate::attention::{KvCache, KvFormat};
 use crate::deltanet::{LinearShape, LinearState, conv_step, kda_step};
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, dim_add, dim_mul, ensure_finite, experts, f32_tensor, key_f,
-    key_u, matrix,
+    LayerState, ModelError, SeqState, check_layer_count, dim_add, dim_mul, ensure_finite, experts,
+    f32_tensor, key_f, key_u, matrix,
 };
 use crate::moe::{DenseFfn, ExpertSet, top_k};
 use crate::ops::{rms_norm_weighted, sigmoid, silu_mul, softmax};
@@ -213,6 +213,7 @@ impl<'a> BailingMoe3<'a> {
         let p = |s: &str| format!("{ARCH}.{s}");
         // a next-token-prediction block makes `block_count` larger than the trunk (kept only when its tensors are present)
         let n_all = key_u(set, &p("block_count"))?;
+        check_layer_count(n_all)?;
         let nextn = opt_u(set, &p("nextn_predict_layers"))?.unwrap_or(0);
         let n_layer = if nextn > 0
             && nextn < n_all
@@ -262,7 +263,11 @@ impl<'a> BailingMoe3<'a> {
         let n_expert_shared = opt_u(set, &p("expert_shared_count"))?.unwrap_or(1);
         let n_ff_shexp = match opt_u(set, &p("expert_shared_feed_forward_length"))? {
             Some(n) => n,
-            None => n_ff_exp * n_expert_shared.max(1),
+            None => dim_mul(
+                "expert_feed_forward_length * expert_shared_count",
+                n_ff_exp,
+                n_expert_shared.max(1),
+            )?,
         };
         let gating = key_u(set, &p("expert_gating_func"))?;
         if gating != 1 && gating != 2 {
@@ -806,6 +811,7 @@ impl BailingHparams {
     /// # Errors
     /// [`ModelError::Hparam`] naming the first offending field.
     pub fn validate(&self) -> Result<(), ModelError> {
+        check_layer_count(self.n_layer)?;
         let positive = [
             ("block_count", self.n_layer),
             ("embedding_length", self.n_embd),
@@ -870,11 +876,14 @@ impl BailingHparams {
             self.n_head,
             kl_rope,
         )?;
-        dim_mul(
+        // the bind builds three `d_inner` x `conv_kernel` convolution tensors from the metadata
+        let d_inner = dim_mul(
             "kda.head_dim * attention.head_count",
             self.n_head,
             self.head_dim,
         )?;
+        let conv_width = dim_mul("the KDA convolution width", d_inner, self.d_conv)?;
+        dim_mul("3 * the KDA convolution width", conv_width, 3)?;
         if !(self.eps.is_finite()
             && self.eps > 0.0
             && self.rope_base.is_finite()

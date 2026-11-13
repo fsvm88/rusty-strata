@@ -23,8 +23,8 @@ use crate::deltanet::LinearState;
 use crate::granitehybrid::gqa_attend;
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, dim_mul, ensure_finite, experts, f32_tensor, key_f, key_u,
-    matrix,
+    LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
+    f32_tensor, key_f, key_u, matrix,
 };
 use crate::moe::{DenseFfn, ExpertSet, top_k};
 use crate::moe_lm::tied_output;
@@ -158,6 +158,7 @@ impl<'a> Lfm2Moe<'a> {
         }
         let p = |s: &str| format!("{ARCH}.{s}");
         let n_layer = key_u(set, &p("block_count"))?;
+        check_layer_count(n_layer)?;
         let n_embd = key_u(set, &p("embedding_length"))?;
         let n_head = key_u(set, &p("attention.head_count"))?;
         let kv_key = p("attention.head_count_kv");
@@ -782,6 +783,7 @@ impl Lfm2Hparams {
     /// # Errors
     /// [`ModelError::Hparam`] naming the first offending field.
     pub fn validate(&self) -> Result<(), ModelError> {
+        check_layer_count(self.n_layer)?;
         let mut fields = vec![
             ("block_count", self.n_layer),
             ("embedding_length", self.n_embd),

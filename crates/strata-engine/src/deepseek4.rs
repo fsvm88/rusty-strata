@@ -38,8 +38,8 @@ use strata_gguf::{GgufSet, Value};
 
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, dim_mul, ensure_finite, experts, f32_tensor, key_f, key_u,
-    matrix,
+    LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
+    f32_tensor, key_f, key_u, matrix,
 };
 use crate::moe::{ExpertSet, top_k};
 use crate::ops::{dot, rms_norm, rms_norm_weighted, sigmoid, softmax, softmax_with_sink, softplus};
@@ -140,6 +140,7 @@ impl Deepseek4Hparams {
     /// [`ModelError::Hparam`] / [`ModelError::Unsupported`] naming the first offending field.
     pub fn validate(&self) -> Result<(), ModelError> {
         let bad = |m: &str| Err(ModelError::Hparam(m.to_owned()));
+        check_layer_count(self.n_layer)?;
         let positive = [
             ("block_count", self.n_layer),
             ("embedding_length", self.n_embd),
@@ -219,6 +220,11 @@ impl Deepseek4Hparams {
             "expert_feed_forward_length * expert_shared_count",
             self.n_ff_exp,
             self.n_expert_shared,
+        )?;
+        dim_mul(
+            "attention.output_lora_rank * attention.output_group_count",
+            self.o_lora,
+            self.o_groups,
         )?;
         if !(self.eps.is_finite()
             && self.eps > 0.0
@@ -613,9 +619,11 @@ impl<'a> Deepseek4<'a> {
         }
         let p = |s: &str| format!("{want}.{s}");
         let n_all = key_u(set, &p("block_count"))?;
+        check_layer_count(n_all)?;
         // a next-token-prediction block makes `block_count` larger than the trunk; llama.cpp drops the count when the tensors are absent
         let nextn = opt_u(set, &p("nextn_predict_layers"))?.unwrap_or(0);
         let has_mtp = nextn > 0
+            && nextn < n_all
             && set
                 .tensor_info(&format!("blk.{}.nextn.eh_proj.weight", n_all - nextn))
                 .is_some();

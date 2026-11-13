@@ -538,23 +538,27 @@ pub fn tiny_qwen4_ple_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
 /// A tiny qwen4exp model whose last layer is a sparse (QSA) attention layer: 2 indexer heads of 16, blocks of 4
 /// cells and a budget of `top_k = 8` blocks' worth, i.e. 11 cells, so a context of a few dozen tokens is sparse.
 pub fn tiny_qwen4_qsa_bytes(seed: u64) -> Vec<u8> {
-    tiny_qwen4_with(
-        seed,
-        &[
-            ("attention.indexer.head_count", Value::U32(2)),
-            ("attention.indexer.key_length", Value::U32(16)),
-            ("attention.indexer.top_k", Value::U32(8)),
-            (
-                "attention.compress_ratios",
-                Value::Array(vec![
-                    Value::U32(0),
-                    Value::U32(0),
-                    Value::U32(0),
-                    Value::U32(4),
-                ]),
-            ),
-        ],
-    )
+    tiny_qwen4_qsa_with(seed, &[])
+}
+
+/// [`tiny_qwen4_qsa_bytes`] with `extra` metadata added or replacing the defaults.
+pub fn tiny_qwen4_qsa_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
+    let mut all: Vec<(&str, Value)> = vec![
+        ("attention.indexer.head_count", Value::U32(2)),
+        ("attention.indexer.key_length", Value::U32(16)),
+        ("attention.indexer.top_k", Value::U32(8)),
+        (
+            "attention.compress_ratios",
+            Value::Array(vec![
+                Value::U32(0),
+                Value::U32(0),
+                Value::U32(0),
+                Value::U32(4),
+            ]),
+        ),
+    ];
+    all.extend(extra.iter().cloned());
+    tiny_qwen4_with(seed, &all)
 }
 
 /// Options of the synthetic MTP draft file (see [`tiny_mtp_bytes`]). The default is the valid file.
@@ -2098,16 +2102,22 @@ pub fn tiny_deepseek41_opts(seed: u64, o: &Deepseek41Opts) -> Vec<u8> {
 /// in 2 groups of which 1 is kept (width 32), a 32-wide shared expert, sigmoid gating with a selection bias, vocabulary
 /// [`N_VOCAB`]. `extra` adds metadata (`tokenizer.*` and `general.*` as they are, other keys get the `bailingmoe3.` prefix).
 pub fn tiny_bailingmoe3_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
-    tiny_bailingmoe3_impl(seed, extra, false)
+    tiny_bailingmoe3_impl(seed, extra, false, &[])
 }
 
 /// [`tiny_bailingmoe3_with`] with a 32-wide MLA nope part and the per-head `attn_k_b` / `attn_v_b` and the routed expert stacks stored as
 /// Q8_0 (signed quants), so a device engine runs them through its quantised expert-indexed kernels (ADR 0035).
 pub fn tiny_bailingmoe3_q8(seed: u64) -> Vec<u8> {
-    tiny_bailingmoe3_impl(seed, &[], true)
+    tiny_bailingmoe3_impl(seed, &[], true, &[])
 }
 
-fn tiny_bailingmoe3_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8> {
+/// [`tiny_bailingmoe3_with`] with `drop` metadata keys left out (architecture-prefixed like `extra`). It lets a test
+/// reach the defaulted keys a file would otherwise always carry.
+pub fn tiny_bailingmoe3_drop(seed: u64, extra: &[(&str, Value)], drop: &[&str]) -> Vec<u8> {
+    tiny_bailingmoe3_impl(seed, extra, false, drop)
+}
+
+fn tiny_bailingmoe3_impl(seed: u64, extra: &[(&str, Value)], q8: bool, drop: &[&str]) -> Vec<u8> {
     let mut r = Rng(seed | 1);
     let kv = |k: &str, v: Value| (k.to_owned(), v);
     let p = |s: &str| format!("bailingmoe3.{s}");
@@ -2168,6 +2178,14 @@ fn tiny_bailingmoe3_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8
         };
         meta.retain(|(have, _)| have != &key);
         meta.push((key, v.clone()));
+    }
+    for k in drop {
+        let key = if k.starts_with("tokenizer.") || k.starts_with("general.") {
+            (*k).to_owned()
+        } else {
+            p(k)
+        };
+        meta.retain(|(have, _)| have != &key);
     }
     meta.sort_by(|a, b| a.0.cmp(&b.0));
     let mut ts: Vec<TensorSpec> = Vec::new();

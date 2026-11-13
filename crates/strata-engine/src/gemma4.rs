@@ -26,8 +26,8 @@ use crate::attention::{KvCache, KvFormat};
 use crate::granitehybrid::gqa_attend_window;
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, dim_mul, ensure_finite, experts, f32_tensor, key_f, key_u,
-    matrix,
+    LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
+    f32_tensor, key_f, key_u, matrix,
 };
 use crate::moe::{ExpertSet, top_k};
 use crate::moe_lm::tied_output;
@@ -210,6 +210,11 @@ impl<'a> Gemma4<'a> {
         }
         let p = |s: &str| format!("{ARCH}.{s}");
         let n_layer = key_u(set, &p("block_count"))?;
+        check_layer_count(n_layer)?;
+        if n_layer == 0 {
+            // the per-layer arrays below are indexed by layer, and `n_ff[0]` would panic on an empty one
+            return Err(ModelError::Hparam("block_count is zero".into()));
+        }
         if opt_u(set, &p("embedding_length_per_layer_input"))?.unwrap_or(0) > 0 {
             return Err(ModelError::Unsupported(
                 "per-layer embeddings (embedding_length_per_layer_input > 0) are not implemented for gemma4".into(),
@@ -926,6 +931,7 @@ impl Gemma4Hparams {
     /// # Errors
     /// [`ModelError::Hparam`] naming the first offending field.
     pub fn validate(&self, n_kv: &[usize], swa: &[bool]) -> Result<(), ModelError> {
+        check_layer_count(self.n_layer)?;
         let positive = [
             ("block_count", self.n_layer),
             ("embedding_length", self.n_embd),
@@ -981,6 +987,11 @@ impl Gemma4Hparams {
                     return Err(ModelError::Hparam(format!("{name} is zero")));
                 }
             }
+            dim_mul(
+                "2 * expert_feed_forward_length (the fused gate+up width)",
+                self.n_ff_exp,
+                2,
+            )?;
             if self.n_expert_used > self.n_expert {
                 return Err(ModelError::Hparam(
                     "expert_used_count exceeds expert_count".into(),

@@ -294,6 +294,7 @@ impl Hparams {
     /// [`ModelError::Hparam`] naming the first offending field.
     pub fn validate(&self) -> Result<(), ModelError> {
         let bad = |m: &str| Err(ModelError::Hparam(m.to_owned()));
+        check_layer_count(self.n_layer)?;
         let positive = [
             ("block_count", self.n_layer),
             ("embedding_length", self.n_embd),
@@ -333,6 +334,44 @@ impl Hparams {
         if !self.linear.n_v_heads.is_multiple_of(self.linear.n_k_heads) {
             return bad("ssm.time_step_rank is not a multiple of ssm.group_count");
         }
+        // the projection and state widths the load multiplies from the metadata (`2 * hd * nh` for the query gate);
+        // a hostile pair must be a typed error, not an overflow panic or a wrapped allocation (ADR 0040)
+        let attn = dim_mul(
+            "attention.head_count * attention.key_length",
+            self.n_head,
+            self.head_dim,
+        )?;
+        dim_mul("2 * attention.head_count * attention.key_length", attn, 2)?;
+        dim_mul(
+            "attention.head_count_kv * attention.key_length",
+            self.n_head_kv,
+            self.head_dim,
+        )?;
+        let key_dim = dim_mul(
+            "ssm.group_count * ssm.state_size",
+            self.linear.n_k_heads,
+            self.linear.head_dim,
+        )?;
+        let value_dim = dim_mul(
+            "ssm.time_step_rank * ssm.state_size",
+            self.linear.n_v_heads,
+            self.linear.head_dim,
+        )?;
+        let conv_dim = dim_add(
+            "the linear convolution width",
+            dim_mul("2 * the key width", key_dim, 2)?,
+            value_dim,
+        )?;
+        dim_mul(
+            "the linear convolution window",
+            self.linear.conv_kernel - 1,
+            conv_dim,
+        )?;
+        dim_mul(
+            "the linear recurrent state size",
+            value_dim,
+            self.linear.head_dim,
+        )?;
         if !(self.eps.is_finite()
             && self.eps > 0.0
             && self.rope_base.is_finite()
@@ -361,6 +400,21 @@ pub(crate) fn dim_mul(what: &str, a: usize, b: usize) -> Result<usize, ModelErro
 pub(crate) fn dim_add(what: &str, a: usize, b: usize) -> Result<usize, ModelError> {
     a.checked_add(b)
         .ok_or_else(|| ModelError::Hparam(format!("{what}: {a} + {b} overflows")))
+}
+
+/// The most layers a file may declare. Every architecture preallocates its layer vector from `block_count`, so a
+/// hostile small file that declares a huge count would abort the process in the allocator; the largest real files are
+/// two orders of magnitude below this (S17-R003).
+pub(crate) const MAX_LAYER_COUNT: usize = 10_000;
+
+/// Rejects a `block_count` too large to describe a real model.
+pub(crate) fn check_layer_count(n: usize) -> Result<(), ModelError> {
+    if n > MAX_LAYER_COUNT {
+        return Err(ModelError::Hparam(format!(
+            "block_count ({n}) exceeds the {MAX_LAYER_COUNT}-layer limit"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn key_f(set: &GgufSet, k: &str) -> Result<f32, ModelError> {
@@ -517,6 +571,7 @@ impl<'a> Qwen35Moe<'a> {
         // `nextn_predict_layers = 1`); like llama.cpp the count is kept only when the block's tensors are there. The
         // block is not run and not exposed as a draft head here (queue item Q0b).
         let n_all = key_u(set, &p("block_count"))?;
+        check_layer_count(n_all)?;
         let nextn = set.get_u64(&p("nextn_predict_layers")).unwrap_or(0) as usize;
         let n_trunk = if nextn > 0
             && nextn < n_all

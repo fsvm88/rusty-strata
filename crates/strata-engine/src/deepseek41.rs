@@ -45,8 +45,8 @@ use crate::deepseek4::{
 };
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, dim_mul, ensure_finite, experts, f32_tensor, key_f, key_u,
-    matrix,
+    LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
+    f32_tensor, key_f, key_u, matrix,
 };
 use crate::moe::{ExpertSet, top_k};
 use crate::ops::{dot, rms_norm, rms_norm_weighted, sigmoid, softmax, softmax_with_sink, softplus};
@@ -174,6 +174,7 @@ impl Deepseek41Hparams {
     /// [`ModelError::Hparam`] / [`ModelError::Unsupported`] naming the first offending field.
     pub fn validate(&self) -> Result<(), ModelError> {
         let bad = |m: String| Err(ModelError::Hparam(m));
+        check_layer_count(self.n_layer)?;
         let positive = [
             ("block_count", self.n_layer),
             ("embedding_length", self.n_embd),
@@ -273,6 +274,11 @@ impl Deepseek41Hparams {
             "expert_feed_forward_length * expert_shared_count",
             self.n_ff_exp,
             self.n_expert_shared,
+        )?;
+        dim_mul(
+            "attention.output_lora_rank * attention.output_group_count",
+            self.o_lora,
+            self.o_groups,
         )?;
         if !(self.eps.is_finite()
             && self.eps > 0.0
@@ -649,6 +655,7 @@ impl<'a> Deepseek41<'a> {
         }
         let p = |s: &str| format!("{ARCH}.{s}");
         let n_layer = key_u(set, &p("block_count"))?;
+        check_layer_count(n_layer)?;
         let n_embd = key_u(set, &p("embedding_length"))?;
         let n_head = key_u(set, &p("attention.head_count"))?;
         let head_dim = key_u(set, &p("attention.key_length"))?;
@@ -757,12 +764,23 @@ impl<'a> Deepseek41<'a> {
                 let pad_id = key_u(set, &p("engram.pad_token_id"))?;
                 let token_map = signed_array(set, &p("engram.token_map"))?;
                 let n_e = layers.len();
-                let cols = if n_gram >= 2 { (n_gram - 1) * heads } else { 0 };
+                let cols = if n_gram >= 2 {
+                    dim_mul(
+                        "(ple.ngram_size - 1) * ple.heads_per_ngram",
+                        n_gram - 1,
+                        heads,
+                    )?
+                } else {
+                    0
+                };
+                let mult_len = n_e.checked_mul(n_gram).filter(|&n| n == mult.len());
+                let head_len = n_e
+                    .checked_mul(cols)
+                    .filter(|&n| n == primes.len() && n == offsets.len());
                 if cols == 0
                     || head_dim_e == 0
-                    || mult.len() != n_e * n_gram
-                    || primes.len() != n_e * cols
-                    || offsets.len() != n_e * cols
+                    || mult_len.is_none()
+                    || head_len.is_none()
                     || mult.len() > 8
                     || primes.len() > 64
                     || pad_id >= token_map.len()
@@ -780,7 +798,7 @@ impl<'a> Deepseek41<'a> {
                     ));
                 }
                 for (&pr, &of) in primes.iter().zip(&offsets) {
-                    if pr < 2 || of + pr > i32::MAX as u64 {
+                    if pr < 2 || of.checked_add(pr).is_none_or(|end| end > i32::MAX as u64) {
                         return Err(ModelError::Hparam(
                             "an engram head's bucket range is out of range".into(),
                         ));

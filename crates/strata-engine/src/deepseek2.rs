@@ -42,8 +42,8 @@ use strata_gguf::{GgufSet, Value};
 use crate::attention::{KvCache, KvFormat};
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, dim_add, dim_mul, ensure_finite, experts, f32_tensor, key_f,
-    key_u, matrix,
+    LayerState, ModelError, SeqState, check_layer_count, dim_add, dim_mul, ensure_finite, experts,
+    f32_tensor, key_f, key_u, matrix,
 };
 use crate::moe::{ExpertSet, top_k};
 use crate::ops::{dot, rms_norm_weighted, sigmoid, silu_mul, softmax};
@@ -147,6 +147,7 @@ impl Deepseek2Hparams {
     /// [`ModelError::Hparam`] naming the first offending field.
     pub fn validate(&self) -> Result<(), ModelError> {
         let bad = |m: &str| Err(ModelError::Hparam(m.to_owned()));
+        check_layer_count(self.n_layer)?;
         let positive = [
             ("block_count", self.n_layer),
             ("embedding_length", self.n_embd),
@@ -229,6 +230,18 @@ impl Deepseek2Hparams {
         )?;
         let nope_rows = dim_mul("attention.head_count * nope", self.n_head, self.nope)?;
         dim_mul("legacy attn_kv_b row count", nope_rows, self.kv_lora)?;
+        // the cache key row is `kv_lora + rope`, plus the indexer key on V3.2 (`cache_row_width`, the bind of
+        // `attn_kv_a_mqa`), and the shared expert is `n_ff_exp * n_expert_shared` wide
+        let kv_row = dim_add(
+            "attention.kv_lora_rank + rope.dimension_count",
+            self.kv_lora,
+            self.rope,
+        )?;
+        dim_mul(
+            "expert_feed_forward_length * expert_shared_count",
+            self.n_ff_exp,
+            self.n_expert_shared,
+        )?;
         if let Some(ix) = &self.indexer {
             if ix.n_head == 0 || ix.head_dim == 0 || ix.top_k == 0 {
                 return bad("attention.indexer head_count, key_length and top_k must be positive");
@@ -239,6 +252,16 @@ impl Deepseek2Hparams {
             if self.q_lora == 0 {
                 return bad("deepseek32 needs the low-rank query (attn_q_a)");
             }
+            dim_mul(
+                "attention.indexer.head_count * attention.indexer.key_length",
+                ix.n_head,
+                ix.head_dim,
+            )?;
+            dim_add(
+                "the cache key row (latent + rope + indexer key)",
+                kv_row,
+                ix.head_dim,
+            )?;
         }
         if !(self.eps.is_finite()
             && self.eps > 0.0
@@ -472,6 +495,7 @@ impl<'a> Deepseek2<'a> {
             }
         }
         let n_layer = key_u(set, &p("block_count"))?;
+        check_layer_count(n_layer)?;
         let n_embd = key_u(set, &p("embedding_length"))?;
         let n_head = key_u(set, &p("attention.head_count"))?;
         let rope = key_u(set, &p("rope.dimension_count"))?;

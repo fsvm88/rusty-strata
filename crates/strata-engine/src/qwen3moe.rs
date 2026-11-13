@@ -9,7 +9,9 @@
 
 use strata_gguf::{GgufSet, Value};
 
-use crate::model::{ModelError, SeqState, dim_mul, f32_tensor, key_f, key_u, matrix};
+use crate::model::{
+    ModelError, SeqState, check_layer_count, dim_mul, f32_tensor, key_f, key_u, matrix,
+};
 use crate::moe::{
     DenseFfn, MoeTrace, RoutedMoe, moe_forward_batch_routed_probed_with, moe_forward_routed_with,
 };
@@ -74,6 +76,7 @@ impl Qwen3MoeHparams {
     /// # Errors
     /// [`ModelError::Hparam`] naming the first offending field.
     pub fn validate(&self) -> Result<(), ModelError> {
+        check_layer_count(self.n_layer)?;
         let mut fields = vec![
             ("block_count", self.n_layer),
             ("embedding_length", self.n_embd),

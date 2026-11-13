@@ -26,10 +26,11 @@ pub struct IndexHp {
 }
 
 impl IndexHp {
-    /// Cells attended once the context outgrows the budget.
+    /// Cells attended once the context outgrows the budget. Saturating so a shape built outside the validated load
+    /// path cannot overflow (the load rejects a hostile pair, S17-R003).
     #[must_use]
     pub fn width(&self) -> usize {
-        self.top_k + self.ratio - 1
+        self.top_k.saturating_add(self.ratio).saturating_sub(1)
     }
 }
 

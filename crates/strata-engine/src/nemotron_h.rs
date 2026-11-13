@@ -22,8 +22,8 @@ use crate::granitehybrid::gqa_attend;
 use crate::linear::Matrix;
 use crate::mamba2::{Mamba2Shape, Mamba2Weights};
 use crate::model::{
-    LayerState, ModelError, SeqState, dim_mul, ensure_finite, experts, f32_tensor, key_f, key_u,
-    matrix,
+    LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
+    f32_tensor, key_f, key_u, matrix,
 };
 use crate::moe::{ExpertSet, top_k};
 use crate::moe_lm::tied_output;
@@ -192,6 +192,7 @@ impl<'a> NemotronH<'a> {
         }
         let p = |s: &str| format!("{ARCH}.{s}");
         let n_all = key_u(set, &p("block_count"))?;
+        check_layer_count(n_all)?;
         let nextn = opt_u(set, &p("nextn_predict_layers"))?.unwrap_or(0);
         let n_layer = if nextn > 0
             && nextn < n_all
@@ -791,6 +792,7 @@ impl NemotronHparams {
     /// # Errors
     /// [`ModelError::Hparam`] naming the first offending field.
     pub fn validate(&self, n_kv: &[usize], n_ff: &[usize]) -> Result<(), ModelError> {
+        check_layer_count(self.n_layer)?;
         let mut fields = vec![
             ("block_count", self.n_layer),
             ("embedding_length", self.n_embd),
