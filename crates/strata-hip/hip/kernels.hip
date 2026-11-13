@@ -23,6 +23,7 @@
 
 #define GGML_COMMON_IMPL_CUDA
 #include "ggml-common.h"
+#include "strata/kernels/block_layout.h"
 
 // The IQ1_M codebook (the CPU's `IQ1S_GRID` in strata-gguf/src/tables.rs, generated from ggml-common.h).
 __device__ __constant__ unsigned long long k_iq1s_grid[2048] = {

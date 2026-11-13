@@ -9,8 +9,9 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         Some("spec-coverage") => spec_coverage(),
+        Some("hip-layout") => hip_layout(),
         _ => {
-            eprintln!("usage: xtask spec-coverage");
+            eprintln!("usage: xtask spec-coverage|hip-layout");
             ExitCode::from(2)
         }
     }
@@ -48,6 +49,51 @@ fn walk(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
             walk(&p, ext, out);
         } else if p.extension().is_some_and(|x| x == ext) {
             out.push(p);
+        }
+    }
+}
+
+/// Compiles and runs the host-only C++ check of the HIP block-layout header. The HIP kernels are compiled by hipcc
+/// in the device CI pass; this check needs only a host C++ compiler, and skips cleanly when none is installed.
+fn hip_layout() -> ExitCode {
+    use std::process::Command;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let hip = root.join("crates/strata-hip/hip");
+    let out = root.join("target/hip-block-layout-test");
+    let compile = Command::new("c++")
+        .args(["-std=c++17", "-I"])
+        .arg(&hip)
+        .arg("-I")
+        .arg(hip.join("ggml"))
+        .arg("-I")
+        .arg(hip.join("include"))
+        .arg(hip.join("block_layout_test.cpp"))
+        .arg("-o")
+        .arg(&out)
+        .status();
+    match compile {
+        Ok(s) if s.success() => {}
+        Ok(s) => {
+            eprintln!("error: the HIP block-layout host check did not compile ({s})");
+            return ExitCode::FAILURE;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("hip-layout: no host c++ compiler; skipped");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("error: cannot run c++: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    match Command::new(&out).status() {
+        Ok(s) if s.success() => {
+            println!("hip-layout: the block structs match the header");
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!("error: the HIP block-layout host check failed: {other:?}");
+            ExitCode::FAILURE
         }
     }
 }

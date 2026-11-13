@@ -43,5 +43,6 @@ step check-hip-alone cargo check -q -p strata-server -p strata-cli --features st
 # strata-hip has no features, so its tests already ran in test-default: not repeated here
 step test-device cargo nextest run -p strata-server -p strata-cli --features "$DEV" --no-tests=pass
 
+step hip-layout cargo run -q -p xtask -- hip-layout
 step spec-coverage cargo run -q -p xtask -- spec-coverage
 echo "ci: total: $(($(date +%s) - T0))s"
