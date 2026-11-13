@@ -83,12 +83,22 @@ fn ranges_are_checked_with_precise_messages() {
         ("[sampling]\ntop_k = 2.5\n", "sampling.top_k"),
         (
             "[sampling]\ntop_p = 0\n",
-            "sampling.top_p: expected a number, more than 0 and at most 1, not 0",
+            "sampling.top_p: expected a finite number more than 0 and at most 1, not 0",
         ),
         ("[sampling]\nmin_p = 1.5\n", "sampling.min_p"),
         (
             "[sampling]\ntemperature = -1\n",
-            "sampling.temperature: expected a number, at least 0, not -1",
+            "sampling.temperature: expected a finite number at least 0, not -1",
+        ),
+        // +inf is a TOML float and would reach Duration::from_secs_f64, which panics
+        ("[sampling]\ntemperature = inf\n", "sampling.temperature"),
+        (
+            "[lifecycle]\nidle_unload_s = inf\n",
+            "lifecycle.idle_unload_s",
+        ),
+        (
+            "[lifecycle]\nengine_silence_s = inf\n",
+            "lifecycle.engine_silence_s",
         ),
         (
             "[lifecycle]\nidle_unload_s = -5\n",
@@ -119,6 +129,34 @@ fn ranges_are_checked_with_precise_messages() {
         let e = Config::from_toml(toml).expect_err(toml).to_string();
         assert!(e.contains(want), "{toml}: {e}");
     }
+}
+
+// covers S13-R001
+#[test]
+fn model_aliases_enforce_the_same_name_cap_in_both_forms() {
+    let long = "a".repeat(129);
+    assert!(
+        Config::from_toml(&format!("[model]\naliases = [\"{long}\"]\n")).is_err(),
+        "the file form rejects a name over 128 bytes"
+    );
+    let (_d, p) = file("");
+    let mut f = ConfigFile::open(&p).unwrap();
+    assert!(
+        f.apply(json!({"model.aliases": long}).as_object().unwrap())
+            .is_err(),
+        "the settings form rejects a name over 128 bytes too"
+    );
+    // exactly 128 bytes is accepted in both forms
+    let max = "a".repeat(128);
+    assert!(Config::from_toml(&format!("[model]\naliases = [\"{max}\"]\n")).is_ok());
+    assert!(
+        f.apply(
+            json!({"model.aliases": format!("{max}, b")})
+                .as_object()
+                .unwrap()
+        )
+        .is_ok()
+    );
 }
 
 // covers S09-R002

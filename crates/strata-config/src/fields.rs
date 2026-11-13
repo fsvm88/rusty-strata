@@ -233,19 +233,20 @@ pub(crate) fn check(key: &str, kind: Kind, v: &Value) -> Result<Value, ConfigErr
         }
         Kind::Num(lo, hi, open) => {
             let range = format!(
-                "{} {lo}{}",
-                if open { "more than" } else { "at least" },
+                "a finite number{} {lo}{}",
+                if open { " more than" } else { " at least" },
                 hi.map_or_else(String::new, |h| format!(" and at most {h}"))
             );
             match v.as_f64() {
                 Some(x)
                     if v.is_number()
+                        && x.is_finite()
                         && (if open { x > lo } else { x >= lo })
                         && hi.is_none_or(|h| x <= h) =>
                 {
                     Ok(v.clone())
                 }
-                _ => Err(bad(format!("a number, {range}"))),
+                _ => Err(bad(range)),
             }
         }
         Kind::Enum(choices) => match v.as_str() {
@@ -261,12 +262,17 @@ pub(crate) fn check(key: &str, kind: Kind, v: &Value) -> Result<Value, ConfigErr
         },
         Kind::Names => {
             let list: Vec<Value> = match v {
-                Value::String(s) => s
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|x| !x.is_empty())
-                    .map(Value::from)
-                    .collect(),
+                Value::String(s) => {
+                    let names: Vec<&str> = s
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .collect();
+                    if names.iter().any(|x| x.len() > 128) {
+                        return Err(bad("a list of model names of at most 128 bytes each".into()));
+                    }
+                    names.into_iter().map(Value::from).collect()
+                }
                 Value::Array(a)
                     if a.iter().all(|x| {
                         x.as_str()
@@ -275,7 +281,9 @@ pub(crate) fn check(key: &str, kind: Kind, v: &Value) -> Result<Value, ConfigErr
                 {
                     a.clone()
                 }
-                _ => return Err(bad("a list of model names".into())),
+                _ => {
+                    return Err(bad("a list of model names of at most 128 bytes each".into()));
+                }
             };
             Ok(Value::Array(list))
         }
@@ -307,7 +315,9 @@ fn lookup<'a>(tree: &'a Value, key: &str) -> Option<&'a Value> {
 /// Validates every known field present in a parsed tree.
 pub(crate) fn check_tree(tree: &Value) -> Result<(), ConfigError> {
     for field in FIELDS {
-        if let Some(v) = lookup(tree, field.key).filter(|v| !v.is_null()) {
+        // A present key always has a value: TOML has no null, and a non-finite float (`inf`/`nan`) reaches the
+        // `serde_json::Value` tree as null. Checking it as null rejects it instead of silently skipping validation.
+        if let Some(v) = lookup(tree, field.key) {
             // model.aliases must be a real list in a file (the comma form is for the settings view only)
             if matches!(field.kind, Kind::Names) && !v.is_array() {
                 return Err(ConfigError::Invalid(format!(
