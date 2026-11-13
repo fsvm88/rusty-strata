@@ -51,7 +51,19 @@ fn put_value(out: &mut Vec<u8>, v: &Value) {
         Value::Bool(x) => out.push(u8::from(*x)),
         Value::Str(x) => put_str(out, x),
         Value::Array(items) => {
-            out.extend(items.first().map_or(4, type_id).to_le_bytes());
+            let ty = items.first().map_or(4, type_id);
+            // GGUF arrays are homogeneous and one-dimensional; a mixed or nested array would write a length prefix
+            // the item bytes do not match, i.e. a file the reader rejects as truncated (a caller bug, like a
+            // duplicate key)
+            assert!(
+                items.iter().all(|i| type_id(i) == ty),
+                "a GGUF array must have one element type"
+            );
+            assert!(
+                !items.iter().any(|i| matches!(i, Value::Array(_))),
+                "a GGUF array cannot be nested"
+            );
+            out.extend(ty.to_le_bytes());
             out.extend((items.len() as u64).to_le_bytes());
             items.iter().for_each(|i| put_value(out, i));
         }

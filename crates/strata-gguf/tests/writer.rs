@@ -112,3 +112,33 @@ fn a_declared_alignment_of_the_same_value_is_written_once() {
         "the writer must not append a second key"
     );
 }
+
+// covers S01-R024
+#[test]
+#[should_panic(expected = "one element type")]
+fn a_mixed_array_is_a_caller_bug() {
+    // the length prefix takes the first element's type; a mixed array used to write a file its own reader calls
+    // truncated
+    let _ = write_gguf(
+        &[(
+            "a.mixed".to_owned(),
+            Value::Array(vec![Value::U32(1), Value::U64(2)]),
+        )],
+        &[],
+        32,
+    );
+}
+
+// covers S01-R024
+#[test]
+#[should_panic(expected = "cannot be nested")]
+fn a_nested_array_is_a_caller_bug() {
+    let _ = write_gguf(
+        &[(
+            "a.nested".to_owned(),
+            Value::Array(vec![Value::Array(vec![Value::U32(1)])]),
+        )],
+        &[],
+        32,
+    );
+}
