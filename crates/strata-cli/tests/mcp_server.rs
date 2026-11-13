@@ -1132,9 +1132,10 @@ fn pull_plans_confirms_resumes_and_reports_failures() {
     write_catalog(
         &root.path().join("catalog.toml"),
         &format!(
-            "[[model]]\nname = \"tiny\"\nurl = \"http://127.0.0.1:{}/tiny.gguf\"\nsha256 = \"{sha}\"\nsize_bytes = {}\nlicense = \"MIT\"\n\n[[model]]\nname = \"slow\"\nurl = \"http://127.0.0.1:{}/slow.gguf\"\nsize_bytes = 1048576\n\n[[model]]\nname = \"gone\"\nurl = \"http://127.0.0.1:{}/gone.gguf\"\n\n[[model]]\nname = \"huge\"\nurl = \"https://example.org/huge.gguf\"\nsize_bytes = 4611686018427387904\n",
+            "[[model]]\nname = \"tiny\"\nurl = \"http://127.0.0.1:{}/tiny.gguf\"\nsha256 = \"{sha}\"\nsize_bytes = {}\nlicense = \"MIT\"\n\n[[model]]\nname = \"slow\"\nurl = \"http://127.0.0.1:{}/slow.gguf\"\nsize_bytes = 1048576\n\n[[model]]\nname = \"gone\"\nurl = \"http://127.0.0.1:{}/gone.gguf\"\n\n[[model]]\nname = \"huge\"\nurl = \"https://example.org/huge.gguf\"\nsize_bytes = 4611686018427387904\n\n[[model]]\nname = \"escape\"\nfile = \"../../escape.gguf\"\nurl = \"http://127.0.0.1:{}/escape.gguf\"\n",
             file_server.port,
             body.len(),
+            file_server.port,
             file_server.port,
             file_server.port
         ),
@@ -1152,6 +1153,10 @@ fn pull_plans_confirms_resumes_and_reports_failures() {
         json!({"name": "https://evil.example/x.gguf"}),
     );
     assert!(err.contains("no catalog entry"), "{err}");
+    // a catalog `file` with a directory component is refused before it is joined to the model directory (the plan
+    // used to show a target outside it; only the later `strata models pull` check caught the download itself)
+    let err = s.tool_err(99, "strata_pull", json!({"name": "escape"}));
+    assert!(err.contains("file name"), "{err}");
 
     // the plan changes nothing
     let (plan, is_error) = s.tool(4, "strata_pull", json!({"name": "tiny"}));

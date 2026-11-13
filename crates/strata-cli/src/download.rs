@@ -106,7 +106,12 @@ fn is_local(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")
 }
 
-fn check_name(name: &str) -> Result<(), DownloadError> {
+/// Whether `name` is a plain, safe model file name (S16-R004): non-empty, no directory component, no traversal and a
+/// `.gguf` suffix. The catalog's `file` is checked here before the MCP pull joins it to a directory.
+///
+/// # Errors
+/// [`DownloadError::BadName`] naming the problem.
+pub(crate) fn check_name(name: &str) -> Result<(), DownloadError> {
     let bad = |m: &str| Err(DownloadError::BadName(format!("file name {name:?}: {m}")));
     if name.is_empty() || name.starts_with('.') {
         return bad("must not be empty or start with a dot");
@@ -329,6 +334,17 @@ pub fn pull(
                     .as_deref()
                     .and_then(content_range)
                     .and_then(|(_, t)| t);
+                // A server that ignores If-Range can answer a changed file of the same length with 416 and a new
+                // validator. Accepting the old bytes here would hand back the previous version as the new one.
+                let now = validator(&header);
+                if stored.is_some() && now.as_deref() != stored.as_deref() {
+                    stored = now;
+                    write_validator(&meta, stored.as_deref())?;
+                    retried = true;
+                    have = 0;
+                    file.set_len(0)?;
+                    continue;
+                }
                 if total == Some(have) {
                     break (total, have);
                 }

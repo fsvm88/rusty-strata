@@ -39,6 +39,12 @@ const EXIT_JOIN: Duration = Duration::from_secs(5);
 const LOG_TAIL_BYTES: usize = 64 * 1024;
 /// How long a benchmark waits for its worker (S22-R015).
 const BENCH_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The `strata_start` schema's `wait_seconds` maximum (some AI apps end a tool call after 60 s).
+const MAX_WAIT_SECONDS: u64 = 600;
+
+/// The `strata_benchmark` schema's `max_tokens` maximum (the CPU engine runs around 1 token/s on the big packs).
+const MAX_BENCH_TOKENS: u64 = 64;
 /// Fixed benchmark prompt: short, so the prompt timing stays small against the decode timing.
 const BENCH_PROMPT: &str = "Write one short sentence about a lighthouse at night.";
 /// The instructions sent in the `initialize` answer.
@@ -994,6 +1000,8 @@ impl Mcp {
         })?;
         let file = entry_file(entry)
             .ok_or_else(|| format!("catalog entry {name:?} names no file", name = entry.name))?;
+        // the catalog may be an untrusted file: a `file` with a directory component must not reach `join` below
+        crate::download::check_name(&file).map_err(|e| e.to_string())?;
         let dir = self.pull_dir()?;
         let target = dir.join(&file);
         // A tracked job from this process: report it instead of starting a second one (S22-R011).
@@ -1173,7 +1181,7 @@ impl Mcp {
     /// `strata_start` (S22-R012).
     fn tool_start(&self, args: &Value) -> Result<Value, String> {
         let port = port_of(args)?.unwrap_or(8080);
-        let wait = args["wait_seconds"].as_u64().unwrap_or(50);
+        let wait = bounded_arg(args, "wait_seconds", 50, MAX_WAIT_SECONDS)?;
         let states = runstate::read_all(&self.opts.state_dir, &is_alive);
         if let Some(s) = states.iter().find(|s| s.port == port) {
             let info = running_entry(s);
@@ -1451,7 +1459,7 @@ impl Mcp {
 
     /// `strata_benchmark` (S22-R015).
     fn tool_benchmark(&self, args: &Value) -> Result<Value, String> {
-        let max_tokens = args["max_tokens"].as_u64().unwrap_or(16) as usize;
+        let max_tokens = bounded_arg(args, "max_tokens", 16, MAX_BENCH_TOKENS)? as usize;
         let (path, model) = self.pick_model(args["model"].as_str())?;
         if self.bench_busy.swap(true, Ordering::SeqCst) {
             return Err(
@@ -1925,9 +1933,21 @@ fn port_of(args: &Value) -> Result<Option<u16>, String> {
     }
 }
 
+/// A bounded integer tool argument. `check_args` enforces the same schema maximum before dispatch; the tool method
+/// repeats it so a future caller that skips that layer cannot reach `Instant + Duration` with an absurd value.
+fn bounded_arg(args: &Value, key: &str, default: u64, max: u64) -> Result<u64, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .filter(|&n| n <= max)
+            .ok_or_else(|| format!("{key}: expected an integer in 0..={max}")),
+    }
+}
+
 #[cfg(test)]
 mod port_tests {
-    use super::{needed_with_slack, port_of};
+    use super::{MAX_BENCH_TOKENS, MAX_WAIT_SECONDS, bounded_arg, needed_with_slack, port_of};
     use serde_json::json;
 
     // covers S22-R023
@@ -1946,6 +1966,50 @@ mod port_tests {
         ] {
             assert!(port_of(&json!({ "port": bad })).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn wait_and_benchmark_arguments_are_bounded_not_advertised_only() {
+        assert_eq!(bounded_arg(&json!({}), "wait_seconds", 50, 600), Ok(50));
+        assert_eq!(
+            bounded_arg(&json!({"wait_seconds": 0}), "wait_seconds", 50, 600),
+            Ok(0)
+        );
+        assert_eq!(
+            bounded_arg(
+                &json!({"wait_seconds": MAX_WAIT_SECONDS}),
+                "wait_seconds",
+                50,
+                600
+            ),
+            Ok(600)
+        );
+        // the schema maximum is enforced here too: the deadline arithmetic must not depend on the caller
+        for bad in [
+            json!(601),
+            json!(u64::MAX),
+            json!(-1),
+            json!("50"),
+            json!(1.5),
+        ] {
+            assert!(
+                bounded_arg(&json!({"wait_seconds": bad}), "wait_seconds", 50, 600).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            bounded_arg(&json!({}), "max_tokens", 16, MAX_BENCH_TOKENS),
+            Ok(16)
+        );
+        assert!(
+            bounded_arg(
+                &json!({"max_tokens": MAX_BENCH_TOKENS + 1}),
+                "max_tokens",
+                16,
+                MAX_BENCH_TOKENS
+            )
+            .is_err()
+        );
     }
 
     #[test]

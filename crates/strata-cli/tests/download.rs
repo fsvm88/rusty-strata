@@ -18,6 +18,8 @@ struct Behaviour {
     etag: Option<&'static str>,
     /// Answer a mismatching `If-Range` with the whole file (a conforming server); `false` ignores the header.
     honor_if_range: bool,
+    /// Answer a range that starts exactly at the end of the file with a 416 (the "already whole" answer).
+    refuse_complete_range: bool,
     /// Send no `Content-Length` (an HTTP/1.0-style close-delimited body).
     omit_length: bool,
 }
@@ -80,8 +82,16 @@ fn serve(data: Vec<u8>, b: Behaviour) -> Server {
                     _ => 0,
                 }
             };
-            let body = &data[start..];
             let etag = b.etag.map_or(String::new(), |e| format!("etag: {e}\r\n"));
+            if b.refuse_complete_range && start == data.len() {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 416 Range Not Satisfiable\r\ncontent-range: bytes */{}\r\n{etag}content-length: 0\r\nconnection: close\r\n\r\n",
+                    data.len()
+                );
+                continue;
+            }
+            let body = &data[start..];
             let length = if b.omit_length {
                 String::new()
             } else {
@@ -294,6 +304,38 @@ fn a_server_that_ignores_if_range_cannot_stitch_two_versions() {
     assert_eq!(
         ranges,
         vec![Some("bytes=100000-".to_owned()), None],
+        "the mismatching partial is dropped and the file fetched again"
+    );
+}
+
+// covers S16-R004
+#[test]
+fn a_complete_partial_with_a_changed_validator_is_not_accepted_on_416() {
+    let old = data();
+    let new: Vec<u8> = old.iter().rev().copied().collect();
+    assert_eq!(old.len(), new.len());
+    let dir = tempfile::tempdir().unwrap();
+    // a partial that happens to have the whole old file, and the validator it came from
+    std::fs::write(dir.path().join("tiny.gguf.partial"), &old).unwrap();
+    std::fs::write(dir.path().join("tiny.gguf.partial.meta"), b"\"v1\"").unwrap();
+    // the server ignores If-Range and answers the complete range with 416 and the new validator; the size is unchanged
+    let s = serve(
+        new.clone(),
+        Behaviour {
+            etag: Some("\"v2\""),
+            refuse_complete_range: true,
+            ..Behaviour::default()
+        },
+    );
+    let path = pull_to(dir.path(), &s.url, Some(&hex(&new))).unwrap();
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        new,
+        "the old bytes must not be accepted as the new file"
+    );
+    assert_eq!(
+        s.ranges.lock().unwrap().as_slice(),
+        &[Some(format!("bytes={}-", old.len())), None],
         "the mismatching partial is dropped and the file fetched again"
     );
 }
