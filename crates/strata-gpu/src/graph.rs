@@ -248,21 +248,31 @@ impl Graph {
 /// submission: kernel time per dispatch with no host work between them (benchmarks only, spec S19-R032).
 ///
 /// # Errors
-/// [`GpuError::Unsupported`] when the adapter has no timestamp queries or the wait fails; [`GpuError::Map`] from the readback.
+/// [`GpuError::Shape`] when there are more steps than a query set can index; [`GpuError::Unsupported`] when the adapter
+/// has no timestamp queries or the wait fails; [`GpuError::Map`] from the readback.
 pub fn step_spans_ns(gpu: &Gpu, steps: &[Step]) -> Result<Vec<(f64, f64)>, GpuError> {
+    if steps.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n = u32::try_from(steps.len())
+        .map_err(|_| GpuError::Shape("step_spans_ns has too many steps".into()))?;
+    let count = n.checked_mul(2).ok_or_else(|| {
+        GpuError::Shape(format!(
+            "step_spans_ns step count {n} overflows u32 timestamps"
+        ))
+    })?;
     if !gpu.timestamps() {
         return Err(GpuError::Unsupported(
             "timestamp queries are not available".into(),
         ));
     }
-    let n = steps.len() as u32;
     let set = gpu.device().create_query_set(&wgpu::QuerySetDescriptor {
         label: None,
         ty: wgpu::QueryType::Timestamp,
-        count: 2 * n,
+        count,
     });
     let buf = gpu.storage_zeroed(
-        u64::from(2 * n) * 8,
+        u64::from(count) * 8,
         wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
     );
     let mut enc = gpu.encoder();
@@ -280,9 +290,9 @@ pub fn step_spans_ns(gpu: &Gpu, steps: &[Step]) -> Result<Vec<(f64, f64)>, GpuEr
         pass.set_bind_group(0, &s.bind, &[]);
         pass.dispatch_workgroups(s.groups[0], s.groups[1], s.groups[2]);
     }
-    enc.resolve_query_set(&set, 0..2 * n, &buf, 0);
+    enc.resolve_query_set(&set, 0..count, &buf, 0);
     gpu.submit(enc);
-    let raw = gpu.download(&buf, u64::from(2 * n) * 8)?;
+    let raw = gpu.download(&buf, u64::from(count) * 8)?;
     let period = f64::from(gpu.timestamp_period_ns());
     let ticks: Vec<u64> = raw
         .as_chunks::<8>()

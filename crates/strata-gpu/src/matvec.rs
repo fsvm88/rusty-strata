@@ -260,8 +260,22 @@ impl Call {
 /// `calls[i % calls.len()]` in one submission. Rotating over more matrices than the caches hold measures memory traffic.
 ///
 /// # Errors
-/// [`GpuError::Unsupported`] when the adapter has no timestamp queries.
+/// [`GpuError::Shape`] when `calls` is empty (there is nothing to rotate over) or `passes` is too large for a query
+/// set; [`GpuError::Unsupported`] when the adapter has no timestamp queries.
 pub fn gpu_spans_ns(gpu: &Gpu, calls: &[&Call], passes: u32) -> Result<Vec<(f64, f64)>, GpuError> {
+    if calls.is_empty() {
+        return Err(GpuError::Shape(
+            "gpu_spans_ns needs at least one call".into(),
+        ));
+    }
+    if passes == 0 {
+        return Ok(Vec::new());
+    }
+    let count = passes.checked_mul(2).ok_or_else(|| {
+        GpuError::Shape(format!(
+            "gpu_spans_ns pass count {passes} overflows u32 timestamps"
+        ))
+    })?;
     if !gpu.timestamps() {
         return Err(GpuError::Unsupported(
             "timestamp queries are not available".into(),
@@ -270,19 +284,19 @@ pub fn gpu_spans_ns(gpu: &Gpu, calls: &[&Call], passes: u32) -> Result<Vec<(f64,
     let set = gpu.device().create_query_set(&wgpu::QuerySetDescriptor {
         label: None,
         ty: wgpu::QueryType::Timestamp,
-        count: 2 * passes,
+        count,
     });
     let buf = gpu.storage_zeroed(
-        u64::from(2 * passes) * 8,
+        u64::from(count) * 8,
         wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
     );
     let mut enc = gpu.encoder();
     for i in 0..passes {
         calls[i as usize % calls.len()].encode(&mut enc, Some((&set, 2 * i)));
     }
-    enc.resolve_query_set(&set, 0..2 * passes, &buf, 0);
+    enc.resolve_query_set(&set, 0..count, &buf, 0);
     gpu.submit(enc);
-    let raw = gpu.download(&buf, u64::from(2 * passes) * 8)?;
+    let raw = gpu.download(&buf, u64::from(count) * 8)?;
     let period = f64::from(gpu.timestamp_period_ns());
     let ticks: Vec<(u64, u64)> = raw
         .as_chunks::<16>()
@@ -311,8 +325,17 @@ pub fn gpu_spans_ns(gpu: &Gpu, calls: &[&Call], passes: u32) -> Result<Vec<(f64,
 /// time; divide by `passes` for the per-dispatch cost of a batch).
 ///
 /// # Errors
-/// [`GpuError::Device`] when waiting fails.
+/// [`GpuError::Shape`] when `calls` is empty (there is nothing to rotate over); [`GpuError::Device`] when waiting
+/// fails.
 pub fn batch_wall_ns(gpu: &Gpu, calls: &[&Call], passes: u32) -> Result<f64, GpuError> {
+    if calls.is_empty() {
+        return Err(GpuError::Shape(
+            "batch_wall_ns needs at least one call".into(),
+        ));
+    }
+    if passes == 0 {
+        return Ok(0.0);
+    }
     let t = std::time::Instant::now();
     let mut enc = gpu.encoder();
     for i in 0..passes {
