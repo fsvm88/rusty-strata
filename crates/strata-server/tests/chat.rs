@@ -76,6 +76,21 @@ fn sse(body: &str) -> Vec<String> {
 
 // covers S12a-R001
 #[tokio::test(flavor = "multi_thread")]
+async fn an_empty_conversation_is_a_400_not_a_billed_prompt() {
+    let a = app(Arc::new(MockEngine::new(&["ok"])), None);
+    for messages in [
+        json!([]),
+        json!([{"role": "assistant", "content": "no user here"}]),
+        json!([{"role": "tool", "content": "orphan result"}]),
+    ] {
+        let body = json!({"model": "m", "messages": messages});
+        let (st, text) = post(&a, "/v1/chat/completions", &body, &[]).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body} -> {text}");
+    }
+}
+
+// covers S12a-R001
+#[tokio::test(flavor = "multi_thread")]
 async fn content_parts_are_flattened_and_non_text_parts_are_refused() {
     let e = Arc::new(MockEngine::new(&["</think>ok"]));
     let a = app(e.clone(), None);

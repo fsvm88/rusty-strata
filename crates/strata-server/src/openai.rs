@@ -212,10 +212,9 @@ pub fn parse_chat_request(req: &Value) -> Result<ChatRequest, ApiError> {
         }
         messages.push(Value::Object(out));
     }
-    if !messages.iter().any(|m| m["role"] == "user")
-        && !messages.is_empty()
-        && messages.iter().all(|m| m["role"] != "tool")
-    {
+    // an empty conversation (or one with no user turn) is a malformed request, not a prompt to bill: the check used
+    // to be vacuous for `[]` and to accept tool-only histories
+    if !messages.iter().any(|m| m["role"] == "user") {
         return Err(ApiError::invalid(
             "messages: there must be at least one user message",
         ));

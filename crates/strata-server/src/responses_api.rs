@@ -187,15 +187,19 @@ pub(crate) async fn responses(
         match verdict {
             Err(e) => events.extend(asm.fail("structured_output_failed", &e.message)),
             Ok(canonical) => {
-                let mut placed = canonical.is_none();
+                let mut placed = false;
                 for o in outs {
                     match o {
-                        Out::Piece(Kind::Content, _) => {
-                            if let (false, Some(c)) = (placed, &canonical) {
+                        Out::Piece(Kind::Content, _) => match &canonical {
+                            // a validated object replaces the model's text, once
+                            Some(c) if !placed => {
                                 replay.push(Out::Piece(Kind::Content, c.clone()));
                                 placed = true;
                             }
-                        }
+                            Some(_) => {}
+                            // no canonical form (a tool-calling turn): the model's text is still part of the answer
+                            None => replay.push(o),
+                        },
                         other => replay.push(other),
                     }
                 }
@@ -224,6 +228,14 @@ pub(crate) async fn responses(
                     .as_str()
                     .unwrap_or_default(),
             );
+            monitor.error(e.status.as_u16(), &resp_error_body(&e));
+            return Err(e);
+        }
+        // a worker that died without a `Done` (a panic outside the two catch_unwind blocks) leaves a bare
+        // `output_text.delta` as the last event: answering `200 null` would hide the failure
+        if done["response"].is_null() {
+            let e: responses::RespError =
+                ApiError::server("the engine ended without a result").into();
             monitor.error(e.status.as_u16(), &resp_error_body(&e));
             return Err(e);
         }

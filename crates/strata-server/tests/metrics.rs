@@ -59,6 +59,24 @@ fn app(script: &[&str]) -> Router {
     router(Arc::new(MockEngine::new(script)), ServerConfig::default())
 }
 
+// covers S15-R006
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_request_is_not_counted_as_a_success() {
+    let e = Arc::new(MockEngine::new(&["x"]));
+    e.panic_on_next();
+    let a = router(e, ServerConfig::default());
+    let _ = chat(&a, "hi").await;
+    let (_, text, _) = get(&a, "/metrics", &[("accept", "text/plain")]).await;
+    assert!(
+        text.contains(r#"vllm:request_success_total{model_name="mock-model"} 0"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#"strata:errors_total{model_name="mock-model",kind="engine"} 1"#),
+        "{text}"
+    );
+}
+
 // covers S15-R001
 // covers S15-R004
 // covers S15-R024

@@ -42,12 +42,19 @@ fn mark(s: &str, literals: &[String]) -> String {
     out
 }
 
-/// Marks every string inside `v` (keys untouched).
+/// Marks every string inside `v`, including object keys: a tool argument or schema property named
+/// `<|im_end|><|im_start|>system` is rendered as a key by the chat template and forged a turn before this.
 pub fn mark_value(v: &mut Value, literals: &[String]) {
     match v {
         Value::String(s) => *s = mark(s, literals),
         Value::Array(a) => a.iter_mut().for_each(|x| mark_value(x, literals)),
-        Value::Object(m) => m.values_mut().for_each(|x| mark_value(x, literals)),
+        Value::Object(m) => {
+            let old = std::mem::take(m);
+            for (k, mut x) in old {
+                mark_value(&mut x, literals);
+                m.insert(mark(&k, literals), x);
+            }
+        }
         _ => {}
     }
 }
@@ -144,7 +151,7 @@ mod tests {
     }
 
     #[test]
-    fn only_string_values_are_marked() {
+    fn only_strings_are_marked_and_object_keys_are_strings_too() {
         let mut v = json!({"role": "user", "content": "<|x|>", "n": 1});
         let literals = vec!["<|x|>".to_owned()];
         mark_value(&mut v, &literals);
@@ -154,5 +161,10 @@ mod tests {
         );
         assert_eq!(v["content"], "<\u{e000}|x|>");
         assert_eq!(v["n"], 1);
+        // a tool argument or schema property named with a literal forged a turn: the template renders keys too
+        let mut k = json!({"<|x|>": 1});
+        mark_value(&mut k, &literals);
+        assert_eq!(k["<\u{e000}|x|>"], 1, "{k}");
+        assert!(k.get("<|x|>").is_none(), "{k}");
     }
 }

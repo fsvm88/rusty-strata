@@ -381,6 +381,8 @@ pub struct Extras {
 #[derive(Default)]
 struct Totals {
     requests: u64,
+    /// Requests that ran to their end (not errors or client disconnects), for `vllm:request_success_total`.
+    successes: u64,
     prompt_tokens: u64,
     output_tokens: u64,
     prompt_ms: f64,
@@ -1330,6 +1332,10 @@ impl Metrics {
             Outcome::Completed => {}
         }
         match outcome {
+            Outcome::Completed => i.totals.successes += 1,
+            Outcome::Disconnected | Outcome::Error => {}
+        }
+        match outcome {
             Outcome::Completed => {
                 tracing::info!(target: "strata::request", request_id = id, finish, completion_tokens,
                     prompt_tokens = i.prompt_tokens, ttft_ms = (ttft.unwrap_or(0.0) * 1000.0).round(), seconds = (wall * 1000.0).round() / 1000.0,
@@ -1651,7 +1657,7 @@ impl Metrics {
             "vllm:request_success_total",
             "counter",
             "Finished requests.",
-            i.totals.requests.to_string(),
+            i.totals.successes.to_string(),
         );
         metric(
             "vllm:prefix_cache_queries_total",

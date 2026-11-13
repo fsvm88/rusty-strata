@@ -118,6 +118,26 @@ pub fn parse_messages_request(req: &Value) -> Result<ChatRequest, ApiError> {
                             );
                         }
                         Some("tool_result") => {
+                            // content blocks keep their order: flush the text that precedes the result first, so a
+                            // `[text, tool_result]` turn is not rendered as `[tool_result, text]`
+                            if !text.is_empty() || !reasoning.is_empty() || !calls.is_empty() {
+                                let mut out = Map::new();
+                                out.insert("role".into(), json!(role));
+                                out.insert("content".into(), json!(text));
+                                if !reasoning.is_empty() {
+                                    out.insert("reasoning_content".into(), json!(reasoning));
+                                }
+                                if !calls.is_empty() {
+                                    out.insert(
+                                        "tool_calls".into(),
+                                        Value::Array(std::mem::take(&mut calls)),
+                                    );
+                                }
+                                messages.push(Value::Object(out));
+                                text.clear();
+                                reasoning.clear();
+                                calls.clear();
+                            }
                             messages.push(json!({"role": "tool", "content": text_of(b.get("content").unwrap_or(&Value::Null))}));
                         }
                         Some("image") => {
@@ -136,7 +156,10 @@ pub fn parse_messages_request(req: &Value) -> Result<ChatRequest, ApiError> {
                         out.insert("reasoning_content".into(), json!(reasoning));
                     }
                     if !calls.is_empty() {
-                        out.insert("tool_calls".into(), Value::Array(calls));
+                        out.insert(
+                            "tool_calls".into(),
+                            Value::Array(std::mem::take(&mut calls)),
+                        );
                     }
                     messages.push(Value::Object(out));
                 }
@@ -147,6 +170,12 @@ pub fn parse_messages_request(req: &Value) -> Result<ChatRequest, ApiError> {
                 ));
             }
         }
+    }
+    // an empty conversation (or one with no user turn) is a malformed request, not a prompt to bill
+    if !messages.iter().any(|m| m["role"] == "user") {
+        return Err(ApiError::invalid(
+            "messages: there must be at least one user message",
+        ));
     }
     let tools = match obj.get("tools") {
         None | Some(Value::Null) => None,

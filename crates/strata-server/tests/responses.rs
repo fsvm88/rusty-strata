@@ -64,6 +64,16 @@ async fn missing_input_is_a_responses_style_400() {
     assert_eq!(v["error"]["type"], "invalid_request_error");
 }
 
+// covers S12c-R001
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_input_is_a_400_not_a_billed_prompt() {
+    let a = app(Arc::new(MockEngine::new(&["x"])));
+    for input in [json!([]), json!([{"type": "reasoning", "summary": []}])] {
+        let (st, body) = post_responses(&a, &json!({"model": "m", "input": input})).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    }
+}
+
 // covers S12c-R002
 // covers S12c-R003
 #[tokio::test(flavor = "multi_thread")]
@@ -210,6 +220,30 @@ async fn model_tool_call_becomes_function_call_item() {
     assert!(call["call_id"].as_str().unwrap().starts_with("call_"));
     assert_eq!(call["status"], "completed");
     assert!(out.iter().any(|i| i["type"] == "message"));
+}
+
+// covers S12c-R010
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_call_with_text_format_keeps_the_models_text() {
+    // `text.format` + `tools` is legal on this API (unlike OpenAI Chat): the preamble before the call was dropped
+    let e = Arc::new(MockEngine::new(&[&format!(
+        "</think>\n\nChecking.\n{CALL}"
+    )]));
+    let req = json!({"input": "weather?", "tools": [{"type": "function", "name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}],
+        "text": {"format": {"type": "json_schema", "name": "n",
+            "schema": {"type": "object", "properties": {"a": {"type": "integer"}}}}}});
+    let (st, body) = post_responses(&app(e), &req).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let out = v["output"].as_array().unwrap();
+    assert!(out.iter().any(|i| i["type"] == "function_call"), "{v}");
+    let text = out
+        .iter()
+        .find(|i| i["type"] == "message")
+        .and_then(|m| m["content"][0]["text"].as_str())
+        .unwrap_or_default();
+    assert!(text.contains("Checking."), "{v}");
 }
 
 // covers S12c-R005

@@ -445,6 +445,26 @@ fn billing_stamp_is_pinned() {
     assert_eq!(pin_billing_stamp(""), "");
 }
 
+// covers S12b-R007
+#[tokio::test(flavor = "multi_thread")]
+async fn text_before_a_tool_result_keeps_its_order() {
+    let e = Arc::new(MockEngine::new(&["</think>ok"]));
+    let b = json!({"model": "c", "max_tokens": 50,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "first"},
+            {"type": "tool_result", "tool_use_id": "t1", "content": "result"}]}]});
+    let (st, body) = post(&app(e.clone()), "/v1/messages", &b, &[]).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let seen = e.seen.lock().unwrap();
+    let prompt = e.tokenizer().decode(&seen[0].ids).unwrap();
+    let roles: Vec<&str> = prompt
+        .split("<|im_start|>")
+        .skip(1)
+        .map(|t| t.split('\n').next().unwrap())
+        .collect();
+    assert_eq!(&roles[..2], ["user", "tool"], "{prompt}");
+}
+
 // covers S12b-R006
 // covers S12b-R007
 #[tokio::test(flavor = "multi_thread")]
@@ -494,6 +514,8 @@ async fn validation_errors() {
     let bad = [
         json!({"max_tokens": 5}),
         json!({"max_tokens": 5, "messages": "x"}),
+        json!({"max_tokens": 5, "messages": []}),
+        json!({"max_tokens": 5, "messages": [{"role": "assistant", "content": "no user"}]}),
         json!({"max_tokens": 5, "messages": [{"role": "user"}]}),
         json!({"max_tokens": 5, "messages": [{"role": "robot", "content": "x"}]}),
         json!({"max_tokens": 5, "messages": [{"role": "user", "content": 5}]}),

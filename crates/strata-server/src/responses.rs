@@ -417,6 +417,13 @@ fn input_messages(req: &Map<String, Value>) -> Result<Vec<Value>, RespError> {
             m["role"] = json!("user");
         }
     }
+    // an empty conversation is a malformed request, not a prompt to bill
+    if !messages.iter().any(|m| m["role"] == "user") {
+        return Err(RespError::bad(
+            "input: there must be at least one user message",
+            "input",
+        ));
+    }
     Ok(messages)
 }
 
