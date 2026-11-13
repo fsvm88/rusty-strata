@@ -1,6 +1,6 @@
 # S05: Sampling
 
-Status: **implemented and tested; reviewed** (`strata-engine::sampler`, 12/12 requirements covered as then; R010 Gumbel mode is wired into the CPU engine: flag, env, config and serve/launch, see R010). Fixtures are generated from a host-C transcription of the CUDA reference (testdata/sampler/PROVENANCE.md), so they validate our reading of the spec, not the GPU kernel. Open: O1 (tie rule) resolved: total order = value desc, index asc, NaN/-inf never selected, missing slots read as (-inf, id 0).
+Status: **implemented and tested; reviewed** (`strata-engine::sampler`, 12/12 requirements covered as then; R010 Gumbel mode is wired into the CPU engine: flag, env, config and serve/launch, see R010). Fixtures are generated from a host-C transcription of the CUDA reference (testdata/sampler/PROVENANCE.md), so they validate our reading of the spec, not the GPU kernel. Open: O1 (tie rule) resolved: total order = value desc, index asc, NaN/-inf never selected, missing slots read as (-inf, id 0); O2 (NaN handling) defined: a fully masked row returns one-hot token 0 and a non-finite temperature falls back to the top candidate, not checked against upstream.
 
 ## Purpose
 Pick the next token from logits exactly like upstream's sampler chain, with reproducible seeded sampling, and define the
@@ -44,13 +44,13 @@ Order is normative (it is "the whole content" of upstream's file, issue #53): **
 Opportunity (Rust improvement, optional): add logprobs and logit_bias as *additive* features later, with spec'd defaults off.
 
 ## Test-vector plan
-1. Port `sampler_parity.cpp` cases: distribution-level checks against an independent f64 reference of the chain for random logits (n_vocab small and 248320), every stage on/off combination, edge cases (k=1, k>64, top_p tiny -> min_keep, min_p=1, all-equal logits ties, penalties with ids outside vocab, history shorter than window, NaN/Inf logits `[UNVERIFIED behaviour]`).
+1. Port `sampler_parity.cpp` cases: distribution-level checks against an independent f64 reference of the chain for random logits (n_vocab small and 248320), every stage on/off combination, edge cases (k=1, k>64, top_p tiny -> min_keep, min_p=1, all-equal logits ties, penalties with ids outside vocab, history shorter than window, NaN/Inf logits: O2).
 2. Philox known-answer vectors: compute with a C reference built from the 20 lines above; assert (seed, counter) -> u bits for 100 pairs incl. 0, 2^32 boundaries, u64 max.
 3. Seeded determinism: fixed logits stream + seed -> fixed token list; the same with the window/`penalty_rows` helper.
 4. `penalty_rows` helper (from `sampler.hpp`): row t = last h tokens of (tail ++ window[0..=t]), most recent last, -1 front padding.
 
 ## Open questions
 - **O1** Exact tie rule inside top-k selection and between equal cumulative thresholds (read split kernels or `sampler_parity`).
-- **O2** NaN handling.
+- **O2** NaN handling. **Defined (not checked against upstream):** a NaN or `-inf` logit never enters the kept candidate list (O1's total order). A row whose every logit is masked (all NaN/`-inf`) returns the one-hot token 0 instead of an empty draw; a non-finite `1 / temperature` or a scaled logit that overflows falls back to a one-hot on the top candidate. Tests in `strata-engine/tests/sampler.rs`.
 - **O3** What the upstream server does when a request carries `n`, `logit_bias`, `logprobs` (ignored? 400?). Part of S12.
 - **O4** Whether top_k default on the wire is 20 when the client sends none and temperature > 0 (struct default is 20, server clamps).

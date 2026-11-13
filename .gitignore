@@ -2,3 +2,4 @@
 /testdata/**/*.local
 *.partial
 /dist
+.codebase-memory/

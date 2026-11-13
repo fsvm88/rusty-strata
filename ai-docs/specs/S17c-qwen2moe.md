@@ -185,11 +185,15 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
   harness on a copy of the file without it): llama.cpp fails to load with `check_tensor_dims: tensor 'output.weight' not found`.
   This engine refuses with a named error.
 - **U9** Shared-expert gate numerics (**measured; not the cause of U12**). llama.cpp computes `silu(z) / z`, which
-  equals `sigmoid(z)` up to rounding, and at exactly `z = 0` gives `0 / 0 = NaN` (by reading of the fork, not run). This engine uses
-  `sigmoid(z)`. Measured on the seven sampled Q8_0 models (traces of every layer and position): the traced gate differs from llama.cpp
-  by at most 1.1e-6 relative, and the logit `z` by at most 1.9e-6 absolute. A temporary switch of the engine to `silu(z)/z` (reverted)
-  changes the traced gate by at most one ulp (on `z = 1.39` both give 0.8005326) and leaves the seed-2 and seed-12 logit
-  deviations unchanged to the printed digits (9.499e-3, 2.828e-3). The exact `z = 0` case (NaN in llama, 0.5 here) is still not run.
+  equals `sigmoid(z)` up to rounding, and at exactly `z = 0` the quotient alone is `0 / 0 = NaN` (by reading of the fork, not run).
+  Since the U12 arithmetic-order pass this engine computes the same quotient (not the old `sigmoid(z)`); the
+  CPU engine, the HIP host path and the HIP `axpy_silu_gate` kernel take the `z = 0` limit **0.5** instead of NaN (a zeroed or
+  orthogonal `ffn_gate_inp_shexp` row must not poison the residual stream), with a zero-gate-row unit test in `moe.rs` and a
+  kernel test in `strata-hip/tests/shared_gate_hip.rs`. Measured on the seven sampled Q8_0 models (traces of every layer and
+  position): the traced gate differs from llama.cpp by at most 1.1e-6 relative, and the logit `z` by at most 1.9e-6 absolute.
+  A temporary switch of the engine to `silu(z)/z` (since kept) changes the traced gate by at most one ulp (on `z = 1.39` both
+  give 0.8005326) and leaves the seed-2 and seed-12 logit deviations unchanged to the printed digits (9.499e-3, 2.828e-3). The
+  exact `z = 0` case is now covered here (0.5); llama.cpp's NaN was not run.
 - **U10** Performance: the per-token path is the reference (same style as `qwen3moe`); no speed claim.
 - **U11** The oracle comparison covers one synthetic file, 9 positions, F32 KV, flash attention off, CPU. It does not cover llama.cpp's
   default configuration (F16 KV, flash attention on), which differs from the engine at the 1e-3 level on other models (S17b-U5).
