@@ -309,14 +309,19 @@ fn refusals_come_before_any_device_buffer() {
     // a context beyond the dense range of the model (the fixture's indexer keeps 64 cells): refused for every K,
     // including K = 0, so the CPU engine never runs past it
     let dense = Qwen4Exp::load(&set).expect("cpu").hp.dense_limit;
-    for k in [0usize, 2] {
-        match Hybrid4Engine::load(&gpu, &set, opts(dense + 1), Split::Layers(k)) {
-            Err(EngineError::Load(_)) => {}
-            other => panic!(
-                "K={k} with {} cells: want a load refusal, got {:?}",
-                dense + 1,
-                other.err()
-            ),
+    if dense == usize::MAX {
+        // the fixture has no compress ratios: it is dense everywhere and has no range to be past
+        assert_eq!(dense, usize::MAX);
+    } else {
+        for k in [0usize, 2] {
+            match Hybrid4Engine::load(&gpu, &set, opts(dense + 1), Split::Layers(k)) {
+                Err(EngineError::Load(_)) => {}
+                other => panic!(
+                    "K={k} with {} cells: want a load refusal, got {:?}",
+                    dense + 1,
+                    other.err()
+                ),
+            }
         }
     }
     println!(

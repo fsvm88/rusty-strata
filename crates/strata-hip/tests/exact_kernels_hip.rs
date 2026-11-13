@@ -236,3 +236,26 @@ fn iq4_xs_iq4_nl_and_q2_0_matvecs_are_the_cpu_engines_bit_for_bit() {
         }
     }
 }
+
+// covers S11-R013
+#[test]
+fn the_quantisers_refuse_a_destination_that_cannot_hold_the_output() {
+    use strata_hip::HipError;
+    let Some(hip) = hip_or_skip() else { return };
+    let x = hip.buffer(&f32_bytes(&vec![0.5f32; 64])).unwrap();
+    // 64 values are two Q8_0 blocks: 4 scale bytes and 64 quant bytes
+    let (d, q) = (hip.alloc(4).unwrap(), hip.alloc(16).unwrap());
+    assert!(matches!(
+        hip.quantize_q8_0(&x, &d, &q, 64),
+        Err(HipError::Invalid(_))
+    ));
+    let (d, q) = (hip.alloc(4).unwrap(), hip.alloc(64).unwrap());
+    assert!(hip.quantize_q8_0(&x, &d, &q, 64).is_ok());
+    // 256 values are one Q8_K block: 4 scale bytes and 256 quant bytes
+    let x = hip.buffer(&f32_bytes(&vec![0.5f32; 256])).unwrap();
+    let (d, q) = (hip.alloc(3).unwrap(), hip.alloc(255).unwrap());
+    assert!(matches!(
+        hip.quantize_q8_k(&x, &d, &q, 256),
+        Err(HipError::Invalid(_))
+    ));
+}

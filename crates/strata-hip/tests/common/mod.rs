@@ -213,15 +213,15 @@ pub struct MatCheck {
 }
 
 /// Reads one matrix's table back from the device and from its host map, and checks it against the file.
+#[allow(unsafe_code)] // the addresses come from the placement report of a live model
 pub fn mat_checks(hip: &Hip, set: &GgufSet, report: &PlacementReport) -> Vec<MatCheck> {
     report
         .mats
         .iter()
         .map(|mp| {
             let n = mp.table.len();
-            let raw = hip
-                .read_address(mp.table_dev, 8 * n)
-                .expect("table readback");
+            // SAFETY: the placement report names live allocations of this model; each range stays inside one
+            let raw = unsafe { hip.read_address(mp.table_dev, 8 * n) }.expect("table readback");
             let dev: Vec<usize> = raw
                 .as_chunks::<8>()
                 .0
@@ -234,7 +234,8 @@ pub fn mat_checks(hip: &Hip, set: &GgufSet, report: &PlacementReport) -> Vec<Mat
             let mut bytes_ok = true;
             let mut home_ok = true;
             for e in 0..n {
-                let got = hip.read_address(mp.table[e], per).expect("expert readback");
+                // SAFETY: as above: this expert's slot is a live range of `per` bytes
+                let got = unsafe { hip.read_address(mp.table[e], per) }.expect("expert readback");
                 bytes_ok &= got == data[e * per..(e + 1) * per];
                 if mp.table_on_host[e] {
                     home_ok &= mp.table[e] == mp.home + e * per;

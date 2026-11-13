@@ -1227,6 +1227,16 @@ impl<'a> HybridEngine<'a> {
             _ => opts.budget,
         };
         let mut k = resolve_split(&spec, kv, limit, split)?;
+        // The cache completes the *last device layer* on the host, which needs a CPU tail. With every layer on the
+        // device there is nowhere to complete it (and the staged build has no head), so keep the last layer on the CPU.
+        if expert_cache.is_some() && k == n && n > 0 {
+            k -= 1;
+            tracing::debug!(
+                target: "strata::device",
+                layers = k,
+                "expert cache: leaving the last layer on the CPU"
+            );
+        }
         let mut retries = 0usize;
         let device = loop {
             if k == 0 {
@@ -1716,8 +1726,12 @@ impl<'a> HybridEngine<'a> {
         };
         match r {
             Ok(()) => {
-                self.pos += tokens.len();
-                self.history.extend_from_slice(tokens);
+                // The staged arm runs one `run` per token, and `run` advances the position itself (the staged chain has
+                // no chunk path, S19-R106); bumping it again here would double-count positions and history.
+                if !self.device.as_ref().is_some_and(DeviceStacks::is_staged) {
+                    self.pos += tokens.len();
+                    self.history.extend_from_slice(tokens);
+                }
                 Ok(())
             }
             Err(e) => {

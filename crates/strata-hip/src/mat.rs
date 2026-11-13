@@ -1437,8 +1437,9 @@ impl ChunkWork {
             scores: f32_buffer(hip, cap * w.n_head * (w.context + cap))?,
             q8a_d: hip.alloc(w.e.div_ceil(32) * 2 * cap)?,
             q8a_s: hip.alloc(w.e.div_ceil(32) * 32 * cap)?,
-            q8b_d: hip.alloc(w.q8_n.div_ceil(32) * 2 * cap)?,
-            q8b_s: hip.alloc(w.q8_n.div_ceil(32) * 32 * cap)?,
+            // the single-token path quantises `used` rows, the chunk path `cap`: size for the larger
+            q8b_d: hip.alloc(w.q8_n.div_ceil(32) * 2 * cap.max(w.used))?,
+            q8b_s: hip.alloc(w.q8_n.div_ceil(32) * 32 * cap.max(w.used))?,
             scalar: f32_buffer(hip, cap)?,
             tiles: hip.expert_tiles()?,
             tq_d: hip.alloc(w.e.div_ceil(256) * 4 * cap)?,

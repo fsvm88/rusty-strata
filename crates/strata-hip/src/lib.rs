@@ -940,10 +940,15 @@ impl Hip {
     /// Test support (ADR 0021 stage 3): reads `len` bytes at `addr` back to the host, from video or pinned host memory.
     /// The expert tables' device contents are read this way.
     ///
+    /// # Safety
+    /// `addr..addr + len` must lie inside one live device or pinned host allocation owned by this handle (or by a model
+    /// loaded through it), and that allocation must not be freed or reused during the call.
+    ///
     /// # Errors
     /// [`HipError::Hip`] when the copy fails.
     #[doc(hidden)]
-    pub fn read_address(&self, addr: usize, len: usize) -> Result<Vec<u8>, HipError> {
+    // SAFETY: the caller promises a live allocation of this handle; the body only passes the address to the copy.
+    pub unsafe fn read_address(&self, addr: usize, len: usize) -> Result<Vec<u8>, HipError> {
         let view = Buffer::borrowed(addr as *mut std::os::raw::c_void, len, false);
         self.download(&view, len)
     }
@@ -951,10 +956,15 @@ impl Hip {
     /// Test support (ADR 0021 stage 3): writes `data` at `addr`, in video or pinned host memory (the poisoned slots of
     /// the swap tests).
     ///
+    /// # Safety
+    /// `addr..addr + data.len()` must lie inside one live device or pinned host allocation owned by this handle (or by
+    /// a model loaded through it), and that allocation must not be freed or reused during the call.
+    ///
     /// # Errors
     /// [`HipError::Hip`] when the copy fails.
     #[doc(hidden)]
-    pub fn write_address(&self, addr: usize, data: &[u8]) -> Result<(), HipError> {
+    // SAFETY: the caller promises a live allocation of this handle; the body only passes the address to the copy.
+    pub unsafe fn write_address(&self, addr: usize, data: &[u8]) -> Result<(), HipError> {
         let view = Buffer::borrowed(addr as *mut std::os::raw::c_void, data.len(), false);
         self.upload(&view, data)
     }
@@ -3545,7 +3555,19 @@ impl Hip {
                 "Q8_0 needs whole 32-blocks, not {n}"
             )));
         }
-        // SAFETY: the caller sized `d` and `qs` for `n / 32` blocks.
+        // A destination smaller than the quantised output would make the kernel write past the allocation. Checking
+        // here turns a scratch-sizing bug into an error instead of device corruption.
+        let blocks = n / 32;
+        if d.bytes() < blocks * 2 || qs.bytes() < blocks * 32 {
+            return Err(HipError::Invalid(format!(
+                "quantize_q8_0({n}): destinations hold {} + {} bytes, {blocks} blocks need {} + {}",
+                d.bytes(),
+                qs.bytes(),
+                blocks * 2,
+                blocks * 32
+            )));
+        }
+        // SAFETY: the check above proves `d` and `qs` fit `n / 32` blocks.
         check("quantize_q8_0", unsafe {
             ffi::strata_hip_quantize_q8_0(
                 x.ptr.cast(),
@@ -3573,7 +3595,17 @@ impl Hip {
                 "Q8_K needs whole 256-blocks, not {n}"
             )));
         }
-        // SAFETY: the caller sized `d` and `qs` for `n / 256` blocks.
+        let blocks = n / 256;
+        if d.bytes() < blocks * 4 || qs.bytes() < blocks * 256 {
+            return Err(HipError::Invalid(format!(
+                "quantize_q8_k({n}): destinations hold {} + {} bytes, {blocks} blocks need {} + {}",
+                d.bytes(),
+                qs.bytes(),
+                blocks * 4,
+                blocks * 256
+            )));
+        }
+        // SAFETY: the check above proves `d` and `qs` fit `n / 256` blocks.
         check("quantize_q8_k", unsafe {
             ffi::strata_hip_quantize_q8_k(
                 x.ptr.cast(),

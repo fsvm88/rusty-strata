@@ -1469,8 +1469,8 @@ impl Chunk35 {
             pout: f32_buffer(hip, s.e * s.used * cap)?,
             q8a_d: hip.alloc(s.e.div_ceil(32) * 2 * cap)?,
             q8a_s: hip.alloc(s.e.div_ceil(32) * 32 * cap)?,
-            q8b_d: hip.alloc(wide.div_ceil(32) * 2 * cap)?,
-            q8b_s: hip.alloc(wide.div_ceil(32) * 32 * cap)?,
+            q8b_d: hip.alloc(wide.div_ceil(32) * 2 * cap.max(s.used))?,
+            q8b_s: hip.alloc(wide.div_ceil(32) * 32 * cap.max(s.used))?,
             perm: hip.alloc((s.used * cap).max(1) * 4)?,
             gtiles: hip.alloc(Hip::group_tile_bytes(Hip::group_max_tiles(
                 (s.used * cap).max(1),

@@ -100,7 +100,8 @@ macro_rules! session_state_methods {
                 self.kv_shape(),
                 self.hip.kv_format_codes(),
                 &self.cpu_state,
-                self.split < self.layers.len(),
+                // the model's layer count, not the device list's (HipMoe's `layers` is exactly the split)
+                self.split < self.hp.n_layer,
             )
         }
     };

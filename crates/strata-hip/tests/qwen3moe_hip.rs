@@ -836,3 +836,26 @@ fn gemm_timing_for_a_dense_ffn_shape() {
         2.0 * (rows * cols * ntok) as f64 / per / 1e12
     );
 }
+
+// covers S23-R018
+#[test]
+fn a_split_moe_reports_the_cpu_tail_s_kv() {
+    let Some(hip) = hip_or_skip_device_named("a_split_moe_reports_the_cpu_tail_s_kv") else {
+        return;
+    };
+    let cfg = Cfg::base(Family::Qwen3Moe, 0x0C_0FEED);
+    let path = model_file(&cfg);
+    let set = GgufSet::open(&path).expect("open fixture");
+    let mut model = HipMoe::load_split(hip, &set, 64, 1, MoeFamily::Qwen3).expect("split model");
+    for &t in &[3u32, 7] {
+        model.forward(t).expect("forward");
+    }
+    let u = model.kv_usage();
+    assert!(u.device.is_some_and(|d| d > 0), "device KV: {u:?}");
+    assert!(
+        u.host.is_some_and(|h| h > 0),
+        "the CPU tail holds a layer's KV and must be reported: {u:?}"
+    );
+    drop(set);
+    let _ = std::fs::remove_file(&path);
+}

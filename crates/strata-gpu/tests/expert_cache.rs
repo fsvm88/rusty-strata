@@ -546,3 +546,85 @@ fn a_staged_engine_starts_a_new_sequence_after_truncate_to_zero() {
         rel_err(&got, &want)
     );
 }
+
+// covers S19-R106
+#[test]
+fn a_staged_prefix_prefill_counts_each_token_once() {
+    let Some(gpu) = gpu_or_skip("a_staged_prefix_prefill_counts_each_token_once") else {
+        return;
+    };
+    let cfg = Cfg {
+        family: Family::Qwen3Moe,
+        n_layer: 3,
+        ..Cfg::base(Family::Qwen3Moe, 0x3C_00C1)
+    };
+    let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf");
+    let opts = EngineOptions {
+        budget: u64::MAX,
+        kv_capacity: 12,
+    };
+    let probe = HybridEngine::load(&gpu, &set, opts, Split::Layers(2)).expect("probe");
+    let bytes = probe.last_layer_expert_bytes();
+    let mut staged =
+        HybridEngine::load_with_expert_cache(&gpu, &set, opts, Split::Layers(2), bytes * 2)
+            .expect("expert cache");
+    assert!(staged.expert_cache_active());
+    let tokens = [3u32, 7, 1, 9];
+    staged
+        .prefill_prefix(&gpu, &tokens)
+        .expect("staged prefix prefill");
+    assert_eq!(
+        staged.positions(),
+        tokens.len(),
+        "the staged per-token path must not be counted twice"
+    );
+    assert_eq!(
+        staged.history(),
+        &tokens,
+        "history holds each prompt token once"
+    );
+    // the continuation sees the same state as a step-by-step run
+    let (t1, l1) = staged.step_logits(&gpu, 5).expect("continuation");
+    let mut stepwise =
+        HybridEngine::load_with_expert_cache(&gpu, &set, opts, Split::Layers(2), bytes * 2)
+            .expect("second cache");
+    let mut last = None;
+    for &t in tokens.iter().chain(std::iter::once(&5)) {
+        last = Some(stepwise.step_logits(&gpu, t).expect("stepwise"));
+    }
+    let (t2, l2) = last.unwrap();
+    assert_eq!(t1, t2, "same greedy token");
+    assert!(rel_err(&l1, &l2) < TOL, "same state");
+}
+
+// covers S08-R010
+#[test]
+fn a_cache_on_a_whole_model_split_keeps_one_layer_on_the_cpu() {
+    let Some(gpu) = gpu_or_skip("a_cache_on_a_whole_model_split_keeps_one_layer_on_the_cpu") else {
+        return;
+    };
+    let cfg = Cfg {
+        family: Family::Qwen3Moe,
+        n_layer: 3,
+        ..Cfg::base(Family::Qwen3Moe, 0x3C_00C5)
+    };
+    let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf");
+    let opts = || EngineOptions {
+        budget: u64::MAX,
+        kv_capacity: 12,
+    };
+    let mut all = HybridEngine::load(&gpu, &set, opts(), Split::Layers(3)).expect("all-resident");
+    let bytes = all.last_layer_expert_bytes() * 2;
+    // Split::Layers(3) would put every layer on the device; with a cache the load must keep the last one on the CPU
+    let mut cached =
+        HybridEngine::load_with_expert_cache(&gpu, &set, opts(), Split::Layers(3), bytes)
+            .expect("a cache load must not build a tail-less staged engine");
+    assert_eq!(cached.split_k(), 2, "one layer stays on the CPU");
+    assert!(cached.expert_cache_active());
+    for &t in &[3u32, 7, 1] {
+        let (ta, la) = all.step_logits(&gpu, t).expect("all-resident");
+        let (tb, lb) = cached.step_logits(&gpu, t).expect("cached");
+        assert_eq!(ta, tb);
+        assert!(rel_err(&lb, &la) < TOL);
+    }
+}

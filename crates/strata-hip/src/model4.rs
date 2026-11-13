@@ -2063,8 +2063,8 @@ impl Chunk4 {
             idx_pooled: f32_buffer(hip, s.index_dim.max(1))?,
             q8a_d: hip.alloc(s.e.div_ceil(32) * 2 * cap)?,
             q8a_s: hip.alloc(s.e.div_ceil(32) * 32 * cap)?,
-            q8b_d: hip.alloc(wide.div_ceil(32) * 2 * cap)?,
-            q8b_s: hip.alloc(wide.div_ceil(32) * 32 * cap)?,
+            q8b_d: hip.alloc(wide.div_ceil(32) * 2 * cap.max(s.used))?,
+            q8b_s: hip.alloc(wide.div_ceil(32) * 32 * cap.max(s.used))?,
             perm: hip.alloc((s.used * cap).max(1) * 4)?,
             gtiles: hip.alloc(Hip::group_tile_bytes(Hip::group_max_tiles(
                 (s.used * cap).max(1),
@@ -2178,16 +2178,24 @@ impl HipQwen4<'_> {
         }
         hip.upload_f32(&c.x, &rows)?;
         hip.repeat_rows(&c.x, s.e, s.hc, &c.res, n)?;
-        // the PLE layer's per-token embeddings and the CPU-side token history advance in token order
+        // The PLE layer's per-token embeddings and the token history advance in token order on a *local* view: the
+        // device work below can fail, and a failure must not leave `cpu_state` ahead of the device KV (a retry would
+        // append the tokens a second time). Only `pos` and `prev` are used here (`ple_embedding_for` reads `prev`).
+        let mut view = strata_engine::model4::SeqState4 {
+            pos: self.cpu_state.pos,
+            layers: Vec::new(),
+            ple_hist: Vec::new(),
+            prev: self.cpu_state.prev.clone(),
+        };
         let mut ple_rows = Vec::new();
         for (i, &token) in tokens.iter().enumerate() {
-            self.cpu_state.pos = (pos0 + i) as u32;
+            view.pos = (pos0 + i) as u32;
             if self.ple.is_some()
-                && let Some(emb) = self.cpu.ple_embedding_for(&self.cpu_state, token)
+                && let Some(emb) = self.cpu.ple_embedding_for(&view, token)
             {
                 ple_rows.extend_from_slice(&emb);
             }
-            self.cpu.advance(&mut self.cpu_state, token);
+            self.cpu.advance(&mut view, token);
         }
         for il in 0..hp.n_layer {
             if let (Some(ple), Some(hist), Some(ph)) = (&self.ple, &self.ple_hist, &self.ple_hp)
@@ -2486,6 +2494,9 @@ impl HipQwen4<'_> {
             hip.hc_combine_rows(&c.res, &c.ffn, &c.hc_inject, s.e, s.hc, n)?;
         }
         self.last_selections.clear();
+        // the device layers all succeeded: commit the token history they were given
+        self.cpu_state.pos = view.pos;
+        self.cpu_state.prev = view.prev;
         self.pos += n;
         if !want_logits {
             return Ok(Vec::new());

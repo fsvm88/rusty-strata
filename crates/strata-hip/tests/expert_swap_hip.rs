@@ -207,16 +207,16 @@ fn load<'a>(arch: Arch, hip: Hip, set: &'a GgufSet, n_layer: usize) -> Model<'a>
 }
 
 /// After a pass: each swapped expert's slot holds the bytes of its home row, for every matrix of its layer.
+#[allow(unsafe_code)] // the addresses come from the placement report of a live model
 fn swapped_bytes_ok(hip: &Hip, report: &PlacementReport, swaps: &[(usize, usize, usize)]) -> bool {
     let mut ok = true;
     for &(layer, hot, _) in swaps {
         for mp in report.mats.iter().filter(|m| m.layer == layer) {
             ok &= !mp.table_on_host[hot];
-            let slot = hip
-                .read_address(mp.table[hot], mp.per_expert)
-                .expect("slot");
-            let home = hip
-                .read_address(mp.home + hot * mp.per_expert, mp.per_expert)
+            // SAFETY: both ranges lie in live allocations of this model and are `per_expert` bytes long
+            let slot = unsafe { hip.read_address(mp.table[hot], mp.per_expert) }.expect("slot");
+            // SAFETY: the home row is part of the pinned host allocation the report names
+            let home = unsafe { hip.read_address(mp.home + hot * mp.per_expert, mp.per_expert) }
                 .expect("home");
             ok &= slot == home;
         }
@@ -225,6 +225,7 @@ fn swapped_bytes_ok(hip: &Hip, report: &PlacementReport, swaps: &[(usize, usize,
 }
 
 /// Runs the events on a fresh device with `spec`, and reports.
+#[allow(unsafe_code)] // the poisoned-slot reads name addresses from the placement report of a live model
 fn drive(
     arch: Arch,
     set: &GgufSet,
@@ -273,12 +274,10 @@ fn drive(
                     for mp in report.mats.iter().filter(|x| x.layer == layer) {
                         ok &= !mp.table_on_host[cold];
                         let fill = vec![POISON; mp.per_expert];
-                        m.hip()
-                            .write_address(mp.table[cold], &fill)
-                            .expect("poison");
-                        ok &= m
-                            .hip()
-                            .read_address(mp.table[cold], mp.per_expert)
+                        // SAFETY: the cold slot is a live `per_expert`-byte range of this model
+                        unsafe { m.hip().write_address(mp.table[cold], &fill) }.expect("poison");
+                        // SAFETY: as above
+                        ok &= unsafe { m.hip().read_address(mp.table[cold], mp.per_expert) }
                             .expect("poison readback")
                             == fill;
                     }

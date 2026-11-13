@@ -9,6 +9,8 @@ crates/strata-cli/src/cpuset.rs          sched_setaffinity(2) to pin the process
 crates/strata-cli/src/download.rs       statvfs(3), flock(2)
 crates/strata-cli/src/cmd/launch.rs         pre_exec(setsid) to detach the launched server
 crates/strata-cli/tests/download.rs     flock(2) in a test
+crates/strata-hip/tests/common/mod.rs   reads live device/host expert ranges named by the placement report (`Hip::read_address` is `unsafe` for that reason)
+crates/strata-hip/tests/expert_swap_hip.rs  reads and poisons live expert slots named by the placement report
 crates/strata-hip/src/batch.rs   token-batched kernel launches and pinned-host-memory access (every unsafe block has a SAFETY comment)
 crates/strata-hip/src/ffi.rs   HIP runtime FFI and the C ABI of our kernels
 crates/strata-hip/src/gemm.rs   the prefill GEMM calls the dequantise, conversion and BLAS entry points on device buffers (every unsafe block has a SAFETY comment)

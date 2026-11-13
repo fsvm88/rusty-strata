@@ -196,16 +196,14 @@ fn layer4_refuses_f32_hyper_connections_and_contexts_beyond_the_dense_range() {
             other.map(|_| ())
         ),
     }
-    // past the model's dense range (top_k 64 with no compress ratios)
+    // a file with no compress ratios is dense at every layer: there is no dense range to be past
     let set = set_of(&Cfg4::base(19, Kinds4::a(), GgmlType::Bf16));
     let model = Qwen4Exp::load(&set).expect("engine load");
-    match load_layer4(&ops, &set, &model, 1, model.hp.dense_limit + 1) {
-        Err(Layer4Error::Unsupported(m)) => assert!(m.contains("dense range"), "message: {m}"),
-        other => panic!(
-            "a context past dense_limit must be refused, got {:?}",
-            other.map(|_| ())
-        ),
-    }
+    assert_eq!(
+        model.hp.dense_limit,
+        usize::MAX,
+        "an all-dense file must not be capped at the indexer's top_k"
+    );
 }
 
 // covers S19-R093, S19-R097

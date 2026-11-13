@@ -724,15 +724,25 @@ impl Stack {
                         residency,
                     } => {
                         let dev = match residency {
-                            Some(r) => Box::new(MoeDev::new_with_residency(
-                                gpu,
-                                *shape,
-                                w,
-                                cur.clone(),
-                                r,
-                                0, // the residency names one layer: this one
-                                kv_window,
-                            )?),
+                            Some(r) => {
+                                // This builder puts one layer at a time into the stack; a table for several layers
+                                // would have this layer read another layer's slot (or silently skip experts).
+                                if r.n_layers() != 1 {
+                                    return Err(GpuError::Unsupported(format!(
+                                        "an expert residency for one stack layer must name one layer, not {}",
+                                        r.n_layers()
+                                    )));
+                                }
+                                Box::new(MoeDev::new_with_residency(
+                                    gpu,
+                                    *shape,
+                                    w,
+                                    cur.clone(),
+                                    r,
+                                    0, // the residency names one layer: this one
+                                    kv_window,
+                                )?)
+                            }
                             None => Box::new(MoeDev::new(gpu, *shape, w, cur.clone(), kv_window)?),
                         };
                         (Dev::Moe(dev), shape.n_used)
