@@ -337,6 +337,15 @@ fn escape_hatch_disables_simd_in_a_fresh_process() {
 
 // covers S11-R010
 #[test]
+#[should_panic]
+fn an_unequal_length_dot_is_rejected_instead_of_read_past_the_shorter_slice() {
+    use strata_gguf::vecdot::dot_f32;
+    // the AVX2 kernel derives its bounds from `a`; before the length check this read 24 floats past `b`
+    let _ = dot_f32(&[1.0; 32], &[1.0; 8]);
+}
+
+// covers S11-R010
+#[test]
 fn f32_dot_matches_scalar_bit_for_bit() {
     use strata_gguf::vecdot::{dot_f32, dot_f32_scalar};
     let mut r = Rng(SEED ^ 0xf32d);

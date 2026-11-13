@@ -87,8 +87,11 @@ impl SpecialTokens {
         let eot = single(set, EOT, n, &mut warnings)?;
         let eom = single(set, EOM, n, &mut warnings)?;
         let mut eos = ids(set, EOS, n, &mut warnings)?;
+        // a hostile `eos_token_ids` can hold a million ids: `Vec::contains` per element is quadratic, so de-duplicate
+        // through a set while keeping the first list's order
+        let mut seen: std::collections::BTreeSet<u32> = eos.iter().copied().collect();
         for id in ids(set, EOS_IDS, n, &mut warnings)? {
-            if !eos.contains(&id) {
+            if seen.insert(id) {
                 eos.push(id);
             }
         }

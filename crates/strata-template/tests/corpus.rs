@@ -8,6 +8,17 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/template")
 }
 
+// covers S03-R003
+#[test]
+fn the_string_filter_uses_python_repr_for_lists_and_maps() {
+    // Python's `str(list)`/`str(dict)` is their `repr`: quoted strings, `True`/`None`; minijinja's display differs
+    let t = ChatTemplate::new("{{ l|string }}|{{ m|string }}").unwrap();
+    let out = t
+        .render(&serde_json::json!({"l": [1, true, null, "s"], "m": {"a": 1}}))
+        .unwrap();
+    assert_eq!(out, "[1, True, None, 's']|{'a': 1}");
+}
+
 // covers S03-R001
 // covers S03-R002
 // covers S03-R003

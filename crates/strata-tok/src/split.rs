@@ -40,7 +40,9 @@ pub(crate) fn partition(
                     while let Some(off) = text[scan..e].find(&**lit) {
                         let m = scan + off;
                         if plain.iter().any(|&(a, b)| a <= m && m < b) {
-                            scan = m + lit.len();
+                            // only the occurrence whose *first byte* is inside the span is skipped; resume one
+                            // character later so an occurrence that starts after the span can still match
+                            scan = m + text[m..].chars().next().map_or(1, char::len_utf8);
                             continue;
                         }
                         if m > start {
@@ -84,5 +86,18 @@ mod tests {
     fn empty_literals_are_skipped() {
         let f = partition("ab", &lits(&[("", 9), ("a", 1)]), &[]);
         assert_eq!(f, vec![Frag::Tok(1), Frag::Raw(1, 2)]);
+    }
+
+    #[test]
+    fn a_literal_starting_after_a_plain_span_is_still_found() {
+        // the plain span quotes the first byte only; resuming at the end of the rejected occurrence lost the match
+        // that starts at byte 1 (S02-R045)
+        let f = partition("aaa", &lits(&[("aa", 1)]), &[(0, 1)]);
+        assert_eq!(f, vec![Frag::Raw(0, 1), Frag::Tok(1)]);
+        let f = partition("aaaa", &lits(&[("aa", 1)]), &[(0, 1)]);
+        assert_eq!(f, vec![Frag::Raw(0, 1), Frag::Tok(1), Frag::Raw(3, 4)]);
+        // a match entirely outside the span still matches as before
+        let f = partition("xaa", &lits(&[("aa", 1)]), &[(0, 1)]);
+        assert_eq!(f, vec![Frag::Raw(0, 1), Frag::Tok(1)]);
     }
 }

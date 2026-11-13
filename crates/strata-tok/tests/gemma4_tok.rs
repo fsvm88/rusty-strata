@@ -76,3 +76,17 @@ fn a_merge_without_a_separator_is_refused() {
     let r = Tokenizer::new_gemma4(vec!["a".into()], vec!["ab".into()], None);
     assert!(r.is_err());
 }
+
+// covers S02-R052
+#[test]
+fn a_malformed_byte_token_is_its_text_not_a_short_hex_byte() {
+    // `u8::from_str_radix` accepts a leading `+` and one digit; llama.cpp's byte tokens are exactly `<0xHH>`
+    let t = Tokenizer::new_gemma4(
+        vec!["<0x1>".into(), "<0x+1>".into()],
+        Vec::new(),
+        Some(vec![BYTE, BYTE]),
+    )
+    .unwrap();
+    assert_eq!(t.token_bytes(0).unwrap().as_ref(), b"<0x1>");
+    assert_eq!(t.token_bytes(1).unwrap().as_ref(), b"<0x+1>");
+}

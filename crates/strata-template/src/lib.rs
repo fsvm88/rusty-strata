@@ -36,6 +36,8 @@ fn py_isspace(c: char) -> bool {
 fn py_str(value: &Value) -> String {
     match value.kind() {
         ValueKind::None => "None".to_owned(),
+        // Python's `str(list)`/`str(dict)` is their `repr`; minijinja's display differs in quoting and spellings
+        ValueKind::Seq | ValueKind::Map | ValueKind::Iterable => py_repr(value),
         ValueKind::Number => match serde_json::to_value(value) {
             Ok(serde_json::Value::Number(n)) if n.is_f64() => {
                 let x = n.as_f64().unwrap_or(f64::NAN);

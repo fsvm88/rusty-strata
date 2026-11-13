@@ -115,6 +115,23 @@ fn a_declared_alignment_of_the_same_value_is_written_once() {
 
 // covers S01-R024
 #[test]
+#[should_panic(expected = "do not match its dimensions")]
+fn a_tensor_whose_data_is_short_for_its_dims_is_a_caller_bug() {
+    // the layout came from `data.len()`, so the reader took padding and the next tensor's bytes as this one's weights
+    let _ = write_gguf(
+        &[],
+        &[TensorSpec {
+            name: "a".into(),
+            dims: vec![32],
+            ty: GgmlType::F32,
+            data: vec![0; 4],
+        }],
+        32,
+    );
+}
+
+// covers S01-R024
+#[test]
 #[should_panic(expected = "one element type")]
 fn a_mixed_array_is_a_caller_bug() {
     // the length prefix takes the first element's type; a mixed array used to write a file its own reader calls

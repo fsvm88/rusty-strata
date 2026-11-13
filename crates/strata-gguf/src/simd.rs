@@ -78,6 +78,10 @@ pub(crate) fn vec_dot_q8_0(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Op
 /// AVX2 f32 dot with the same operations and order as `vecdot::dot_f32_scalar`, or `None` when the kernel is off.
 #[must_use]
 pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> Option<f32> {
+    // the AVX2 kernel derives its bounds from `a` only; unequal lengths would read past `b` (the scalar twin panics)
+    if a.len() != b.len() {
+        return None;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if !enabled() {

@@ -16,6 +16,27 @@ pub struct TensorSpec {
     pub data: Vec<u8>,
 }
 
+/// Bytes one tensor's dimensions and type require, checked so a caller cannot write a file whose layout and shape
+/// disagree (the reader would take the next tensor's bytes as this one's weights).
+fn tensor_bytes(t: &TensorSpec) -> u64 {
+    assert!(
+        !t.dims.is_empty(),
+        "tensor {:?} must have at least one dimension",
+        t.name
+    );
+    let elems = t.dims.iter().try_fold(1u64, |a, &d| a.checked_mul(d));
+    assert!(elems.is_some(), "tensor {:?}: dimensions overflow", t.name);
+    let elems = elems.unwrap_or(0);
+    let block = t.ty.block_elems() as u64;
+    assert!(
+        elems.is_multiple_of(block),
+        "tensor {:?}: {elems} elements are not a whole number of {} blocks",
+        t.name,
+        t.ty.name()
+    );
+    elems / block * t.ty.block_bytes() as u64
+}
+
 fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend((s.len() as u64).to_le_bytes());
     out.extend(s.as_bytes());
@@ -123,6 +144,15 @@ pub fn write_gguf(kv: &[(String, Value)], tensors: &[TensorSpec], alignment: u64
     let mut offsets = Vec::with_capacity(tensors.len());
     let mut off = 0u64;
     for t in tensors {
+        // the layout must be the one the reader derives from `dims` x `ty`, or the file reads padding and the next
+        // tensor's bytes as weights with no error anywhere
+        assert_eq!(
+            t.data.len() as u64,
+            tensor_bytes(t),
+            "tensor {:?}: {} data bytes do not match its dimensions",
+            t.name,
+            t.data.len()
+        );
         offsets.push(off);
         off += (t.data.len() as u64).div_ceil(alignment) * alignment;
     }

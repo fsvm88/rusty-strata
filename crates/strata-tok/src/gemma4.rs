@@ -153,6 +153,8 @@ impl G4 {
 pub(crate) fn piece(text: &str, is_byte: bool) -> Vec<u8> {
     if is_byte
         && let Some(h) = text.strip_prefix("<0x").and_then(|t| t.strip_suffix('>'))
+        && h.len() == 2
+        && h.bytes().all(|c| c.is_ascii_hexdigit())
         && let Ok(b) = u8::from_str_radix(h, 16)
     {
         return vec![b];

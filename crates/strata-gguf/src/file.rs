@@ -148,6 +148,9 @@ impl TensorInfo {
     /// [`GgufError::RowNotBlockMultiple`] or [`GgufError::BadDims`].
     pub fn row_bytes(&self) -> Result<u64> {
         let ne0 = *self.dims.first().ok_or_else(|| self.bad_dims())?;
+        if ne0 == 0 {
+            return Err(self.bad_dims());
+        }
         let block = self.ty.block_elems() as u64;
         if !ne0.is_multiple_of(block) {
             return Err(GgufError::RowNotBlockMultiple {
@@ -167,8 +170,11 @@ impl TensorInfo {
     /// # Errors
     /// As [`Self::row_bytes`], plus overflow.
     pub fn n_bytes(&self) -> Result<u64> {
-        // no dims at all is an error here, not a slice panic (S01-R008)
+        // no dims at all is an error here, not a slice panic (S01-R008); a zero dimension cannot describe a tensor
         let rest = self.dims.get(1..).ok_or_else(|| self.bad_dims())?;
+        if rest.contains(&0) {
+            return Err(self.bad_dims());
+        }
         let rows = rest.iter().try_fold(1u64, |a, &d| a.checked_mul(d));
         rows.and_then(|r| r.checked_mul(self.row_bytes().ok()?))
             .ok_or_else(|| {
