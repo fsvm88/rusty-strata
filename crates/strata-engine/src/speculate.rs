@@ -17,12 +17,16 @@ pub struct LookupDrafter {
     max_draft: usize,
 }
 
+/// Upper bound on a draft chain. The config caps `model.lookup_draft` at 16; a command-line value is clamped here so
+/// arithmetic (`at + max`) and allocations (`Vec::with_capacity`) stay bounded whatever arrives.
+pub const MAX_DRAFT: usize = 16;
+
 impl LookupDrafter {
-    /// A drafter proposing at most `max_draft` tokens.
+    /// A drafter proposing at most `max_draft` tokens (clamped to [`MAX_DRAFT`]).
     #[must_use]
     pub fn new(max_draft: usize) -> Self {
         Self {
-            max_draft,
+            max_draft: max_draft.min(MAX_DRAFT),
             ..Self::default()
         }
     }
@@ -69,6 +73,7 @@ impl LookupDrafter {
     }
 
     fn draft_upto(&self, max: usize) -> Vec<u32> {
+        let max = max.min(MAX_DRAFT);
         let n = self.history.len();
         if n < MIN_MATCH || max == 0 {
             return Vec::new();
@@ -79,7 +84,7 @@ impl LookupDrafter {
             self.history[n - 1],
         ];
         match self.next_after.get(&key) {
-            Some(&at) => self.history[at..n.min(at + max)].to_vec(),
+            Some(&at) => self.history[at..n.min(at.saturating_add(max))].to_vec(),
             None => Vec::new(),
         }
     }

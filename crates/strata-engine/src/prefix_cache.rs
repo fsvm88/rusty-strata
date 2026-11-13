@@ -319,14 +319,22 @@ impl<S: Clone> PrefixCache<S> {
     }
 
     /// Pins the snapshot covering `tokens` prompt tokens (`Some`) or clears the pin (`None`) and reports whether a
-    /// snapshot was found at that length (S10-R010, upstream `pin=N`). One pinned prefix at a time.
+    /// snapshot was found at that length (S10-R010, upstream `pin=N`). One pinned prefix at a time: when two snapshots
+    /// have the same length (two conversations sharing a system prompt and a first-turn length), only the one the
+    /// request would mount through -- the most recently used -- is pinned.
     pub fn set_pin(&mut self, tokens: Option<usize>) -> bool {
-        let mut found = false;
-        for e in &mut self.entries {
-            e.role.pinned = tokens.is_some_and(|n| e.ids.len() == n);
-            found |= e.role.pinned;
+        let chosen = tokens.and_then(|n| {
+            self.entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.ids.len() == n)
+                .max_by_key(|(_, e)| e.tick)
+                .map(|(i, _)| i)
+        });
+        for (i, e) in self.entries.iter_mut().enumerate() {
+            e.role.pinned = Some(i) == chosen;
         }
-        found
+        chosen.is_some()
     }
 
     /// The entry the retention policy drops (S10-R010): `eviction_victim` over the stamps and flags, with the root

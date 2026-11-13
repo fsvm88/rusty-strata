@@ -39,6 +39,30 @@ fn longest_matching_prefix_wins_and_equal_needs_logits() {
     assert!(c.lookup(&[]).is_none());
 }
 
+// covers S10-R010
+#[test]
+fn only_the_most_recent_snapshot_of_a_length_is_pinned() {
+    let mut c = Cache::new(1 << 20, 3);
+    put(&mut c, &[1, 2], false); // the deepest, protected as the chain's root position
+    put(&mut c, &[3, 4, 5], false);
+    put(&mut c, &[6, 7, 8], false);
+    assert!(c.set_pin(Some(3)), "a snapshot at that length exists");
+    // both length-3 snapshots qualify, but the request would mount through the most recently used one
+    put(&mut c, &[9, 9, 9, 9], false); // over the cap: the older length-3 snapshot is the victim
+    assert!(
+        c.lookup(&[6, 7, 8, 9]).is_some(),
+        "the pinned prefix survives"
+    );
+    assert!(
+        c.lookup(&[3, 4, 5, 9]).is_none(),
+        "the older same-length snapshot is the victim"
+    );
+    assert!(
+        c.lookup(&[9, 9, 9, 9, 1]).is_some(),
+        "the new snapshot was kept"
+    );
+}
+
 // covers S10-R005
 #[test]
 fn memory_budget_and_entry_cap_evict_least_recently_used() {

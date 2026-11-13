@@ -450,6 +450,8 @@ impl Drafter for MtpDrafter<'_, '_> {
     }
 
     fn propose_detailed(&mut self, max_draft: usize, ctx: Option<&DraftCtx<'_>>) -> Vec<Draft> {
+        // a command-line value is not range-checked before it reaches the drafter; the chain is bounded here
+        let max_draft = max_draft.min(crate::speculate::MAX_DRAFT);
         if self.broken || max_draft == 0 {
             return Vec::new();
         }

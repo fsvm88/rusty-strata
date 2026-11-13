@@ -198,6 +198,22 @@ fn tiny_positive_temperature_degrades_to_greedy_without_nan() {
     assert_eq!(ids, vec![0]);
     assert_eq!(ex, vec![1.0]);
     assert!(ex.iter().all(|p| p.is_finite() && *p >= 0.0));
+
+    // all-negative logits can overflow to -inf on every candidate: -inf - -inf used to be NaN, and the draw then
+    // fell through to the worst candidate instead of the best
+    let negative_overflow = SamplerParams {
+        temperature: 1e-38,
+        top_p: 1.0,
+        ..SamplerParams::default()
+    };
+    let logits = [-4.0f32, -5.0, -6.0];
+    let (ids, ex) = sample_distribution(&logits, &[], &negative_overflow).unwrap();
+    assert_eq!(ids, vec![0], "the top candidate, not the last");
+    assert_eq!(ex, vec![1.0]);
+    assert_eq!(
+        sample_token(&logits, &[], &negative_overflow, 0).unwrap(),
+        0
+    );
 }
 
 // covers S05-R002

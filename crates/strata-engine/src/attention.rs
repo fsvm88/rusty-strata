@@ -172,13 +172,14 @@ impl KvStore {
             Self::F32(v) => v.truncate(n),
             Self::F16(v) => v.truncate(n),
             Self::Int8 { q, scales } => {
-                if n == 0 {
+                if n == 0 || scales.is_empty() {
                     q.clear();
                     scales.clear();
-                } else if !scales.is_empty() {
+                } else {
                     let row_len = q.len() / scales.len();
-                    q.truncate(n);
-                    scales.truncate(n / row_len);
+                    let rows = n / row_len;
+                    q.truncate(rows * row_len);
+                    scales.truncate(rows);
                 }
             }
             Self::Q4 { q, scales, row_len } => {
@@ -199,7 +200,9 @@ impl KvStore {
         match self {
             Self::F32(v) => out.copy_from_slice(&v[start..start + out.len()]),
             Self::F16(v) => {
-                for (o, &h) in out.iter_mut().zip(&v[start..]) {
+                // same bounds contract as the F32 arm: a read past the end is a caller bug and stops here
+                let src = &v[start..start + out.len()];
+                for (o, &h) in out.iter_mut().zip(src) {
                     *o = strata_gguf::f16_to_f32(h);
                 }
             }
@@ -486,6 +489,20 @@ mod tests {
             ^ salt.wrapping_mul(0xD6E8_FEB8_6659_FD93);
         let x = x ^ (x >> 29);
         ((x.wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+
+    #[test]
+    fn a_truncate_inside_a_quantised_row_drops_the_whole_row() {
+        // two Int8 rows of four values; cutting at six values must not leave a half row (q longer than the scales)
+        let mut s = KvStore::from_f32(KvFormat::Int8, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], 4);
+        assert_eq!(s.len(), 8);
+        s.truncate(6);
+        assert_eq!(s.len(), 4, "rows are the unit of a quantised store");
+        let mut out = [0f32; 4];
+        s.read(0, &mut out, 4);
+        for (got, want) in out.iter().zip([1.0, 2.0, 3.0, 4.0]) {
+            assert!((got - want).abs() < 0.05, "{out:?}");
+        }
     }
 
     /// The parallel path and the one-thread path give the same bits, for every cache format, with and without a gate and a

@@ -242,6 +242,20 @@ fn gemma4_loads_batches_and_resumes_from_a_slot() {
             bits(&m.forward_batch(&mut restored, &TOKENS[4..]).unwrap()),
             bits(&m.forward_batch(&mut live, &TOKENS[4..]).unwrap())
         );
+        // a quantised cache keeps one scale row per layer width: a restore that re-quantises every layer with one
+        // global width silently corrupts the SWA layers (their head size differs)
+        use strata_engine::attention::KvFormat;
+        for kv in [KvFormat::Int8, KvFormat::Q4, KvFormat::K8V4] {
+            let mut live = m.new_state_with(kv);
+            let logits = m.forward_batch(&mut live, &TOKENS[..4]).unwrap();
+            let bytes = Slot::encode_gemma4("m", &TOKENS[..4], &live, &logits);
+            let mut restored = Slot::decode(&bytes, "m").unwrap().into_gemma4(&m).unwrap();
+            assert_eq!(
+                bits(&m.forward_batch(&mut restored, &TOKENS[4..]).unwrap()),
+                bits(&m.forward_batch(&mut live, &TOKENS[4..]).unwrap()),
+                "{kv:?}"
+            );
+        }
         // rope scaling is the default and nothing else is accepted
         assert!(m.rope_scaling() == strata_engine::rope::RopeScaling::default());
     });

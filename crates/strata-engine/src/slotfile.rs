@@ -166,9 +166,19 @@ fn layers_to(w: &mut W, layers: &[LayerState]) {
 }
 
 fn layers_from(r: &mut R, row_len: usize) -> Result<Vec<LayerState>, SlotError> {
+    layers_from_with(r, |_| row_len)
+}
+
+/// As [`layers_from`], with a row width per layer (models whose layers differ, such as gemma4's sliding and full
+/// attention layers): a quantised KV store's scale rows are built with the width the live cache uses.
+fn layers_from_with(
+    r: &mut R,
+    row_len: impl Fn(usize) -> usize,
+) -> Result<Vec<LayerState>, SlotError> {
     let n = r.u32()? as usize;
     let mut out = Vec::new();
-    for _ in 0..n {
+    for i in 0..n {
+        let layer_row = row_len(i);
         out.push(match r.u8()? {
             0 => LayerState::Linear(LinearState {
                 conv: r.f32s()?,
@@ -198,8 +208,8 @@ fn layers_from(r: &mut R, row_len: usize) -> Result<Vec<LayerState>, SlotError> 
                 }
                 KvCache {
                     format,
-                    k: KvStore::from_f32(format, &k, row_len),
-                    v: KvStore::values_from_f32(format, &v, row_len),
+                    k: KvStore::from_f32(format, &k, layer_row),
+                    v: KvStore::values_from_f32(format, &v, layer_row),
                     index: crate::qsa::IndexCache {
                         dim,
                         ratio,
@@ -800,8 +810,9 @@ impl Slot {
         }
         let mut r = R(&self.state);
         let pos = r.u32()?;
-        // the cache rows differ between the layer kinds: read with the widest, check each layer against its own
-        let layers = layers_from(&mut r, m.hp.head_dim_swa.min(m.hp.head_dim))?;
+        // the cache rows differ between the layer kinds: build each layer's scale rows with its own width (using one
+        // global width re-quantises a layer's keys with another layer's scale)
+        let layers = layers_from_with(&mut r, |i| m.kv_row_width(i))?;
         if layers.len() != m.hp.n_layer {
             return Err(SlotError::Mismatch(format!(
                 "{} layers, the model has {}",

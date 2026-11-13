@@ -13,6 +13,19 @@ fn bits(v: &[f32]) -> Vec<u32> {
 
 // covers S06-R030
 #[test]
+fn a_huge_draft_length_is_clamped_not_an_overflow() {
+    use strata_engine::speculate::MAX_DRAFT;
+    let mut d = LookupDrafter::new(usize::MAX);
+    let mut seq: Vec<u32> = (1..=20).collect();
+    seq.extend([1, 2, 3]);
+    d.extend(&seq);
+    let draft = d.draft();
+    assert!(!draft.is_empty() && draft.len() <= MAX_DRAFT, "{draft:?}");
+    assert_eq!(draft[0], 4, "the continuation of the earlier trigram");
+}
+
+// covers S06-R030
+#[test]
 fn proposes_what_followed_the_last_three_tokens() {
     let mut d = LookupDrafter::new(4);
     assert!(d.draft().is_empty(), "no context, no draft");
