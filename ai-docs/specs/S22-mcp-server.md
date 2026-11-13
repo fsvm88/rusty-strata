@@ -115,4 +115,6 @@ Concurrency and framing tests beyond upstream's: each tool call runs on its own 
 ## Hardening
 
 - `strata_pull` reports `done_bytes` / `total_bytes` in bytes (the log's progress line is in MiB). Covered by `crates/strata-cli/tests/mcp_server.rs::the_log_and_progress_helpers_match_upstream`.
-- Open: a `strata_start` that fails **after** its `wait_seconds` returned `loading` is not reported by `strata_status` or `strata_logs`; its exit code and last line are in `mcp-start-<port>.log`, which no tool reads. The immediate-failure path (inside the wait window) does report them.
+- `strata_pull` checks the catalog's `file` with `download::check_name` before joining it to the model directory: a `../../name.gguf` entry is an error instead of a plan that names a path outside it. Covered by `pull_plans_confirms_resumes_and_reports_failures`.
+- **Closed:** a `strata_start` that fails **after** its `wait_seconds` returned `loading` is now recorded and reported by `strata_status` as `failed_starts`, and `strata_logs` reads its `mcp-start-<port>.log` (see S22-R012).
+- `wait_seconds` and `max_tokens` are bounded in the tool bodies as well as by `check_args` (`bounded_arg`), so a future caller that bypasses the schema layer cannot reach the deadline arithmetic with an absurd value; unit test `port_tests::wait_and_benchmark_arguments_are_bounded_not_advertised_only`.

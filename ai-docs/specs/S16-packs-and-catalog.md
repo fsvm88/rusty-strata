@@ -31,4 +31,4 @@ O1 First-load cost without a pack (measure on Swift 64 GB). O2 Whether to suppor
 ## Hardening
 
 - A server that ignores `Range` no longer truncates the resumable `.partial` before the free-space check: a `NoSpace` failure keeps the downloaded bytes.
-- Open: resuming after the remote file changed is detected only through a configured sha256 or expected size; there is no ETag/Last-Modified validation, so a same-size replacement can splice two files when neither is configured.
+- **Closed:** resume validation is described under S16-R004 (`.partial.meta`, `If-Range`, restart on a changed validator). A `416` "already complete" answer is accepted only when its validator also matches the partial's: a same-size replacement behind a server that ignores `If-Range` used to be accepted as the new file when no sha256 was configured. The MCP pull checks the catalog's `file` with the same `check_name` before joining it to the model directory, so a `../../name.gguf` entry is a 400 instead of a plan naming a path outside it (`tests/mcp_server.rs::pull_plans_confirms_resumes_and_reports_failures`).

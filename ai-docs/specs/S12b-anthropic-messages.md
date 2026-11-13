@@ -14,3 +14,7 @@ Sources: upstream `serve/server.py` `anthropic_events`, `anthropic_collect`, `_a
 - **S12b-R009 Thinking control:** `thinking:{type:"disabled"}` -> `enable_thinking=false`; `output_config.effort` (low|medium|high...) -> `reasoning_effort`; `thinking.budget_tokens` -> low (<2048) / medium (<8192) / xhigh; otherwise the template's default (thinks).
 - **S12b-R010 count_tokens:** `POST /v1/messages/count_tokens` returns `{"input_tokens": n}` for the prompt the same request would send, without running the model.
 - **S12b-R011 Auth and routing:** `x-api-key` or `Authorization: Bearer`; `?beta=true` and other query strings are ignored; errors use the standard envelope (`{"error":{"type","message"}}`), and an error after streaming started is `event: error` with `{"type":"error","error":{...}}`.
+
+## Hardening
+
+- A `tool_use` block's `input` goes through the same normaliser as OpenAI tool arguments (upstream `tool_arguments`): an object is used as it is, a JSON-object string is parsed, and any other value becomes `{"arguments": ...}`. It used to become `{}` unless it was already an object, silently dropping the call's arguments from the template history. Test `tests/anthropic.rs::tool_use_inputs_are_normalised_like_openai_arguments`.

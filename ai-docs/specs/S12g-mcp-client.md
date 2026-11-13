@@ -207,3 +207,7 @@ with the flag off the block stayed content, exactly as that requirement says.
 
 - The MCP own-page refusal is recorded in the monitor with its 403 (it used to be stored as `completed` with no status).
 - A multi-round MCP reply reports the last round's prompt and the summed cached tokens in both the client `usage` and the `metrics.jsonl`/monitor record; they used to disagree (`strata-server/tests/mcp_loop.rs`).
+
+## Hardening (continued)
+
+- An absurd `mcp.timeout_s`/`start_timeout_s` (any finite value above 0 is accepted by the field validation) is clamped to one year before it becomes an `Instant` deadline: `Duration::MAX` used to panic in `Instant::now() + timeout` on the first tool call. `duration`/`deadline_in` are unit-tested in `strata-server/src/mcp.rs`. `McpCfg::validate` now also rejects a non-positive timeout instead of only a non-finite one (the TOML field validator already did; the settings builder no longer depends on that).
