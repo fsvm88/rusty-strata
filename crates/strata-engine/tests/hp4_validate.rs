@@ -41,15 +41,20 @@ fn good() -> Hp4 {
 fn bad_qwen4exp_hyperparameters_are_errors() {
     good().validate().unwrap();
     type Mutate = fn(&mut Hp4);
-    let cases: [(&str, Mutate); 9] = [
+    let cases: [(&str, Mutate); 14] = [
         ("head_count_kv", |h| h.n_head_kv = 0),
         ("multiple of head_count_kv", |h| h.n_head_kv = 3),
         ("exceeds expert_count", |h| h.n_expert_used = 9),
+        ("expert_feed_forward_length", |h| h.n_ff_exp = 0),
+        ("expert_shared_feed_forward_length", |h| h.n_ff_shexp = 0),
         ("rope.dimension_count", |h| h.n_rot = 18),
         ("recurrent layer map", |h| {
             h.recurrent.pop().map(drop).unwrap_or_default()
         }),
         ("ssm.group_count", |h| h.linear.n_k_heads = 0),
+        ("hyper_connection.count", |h| h.hc = 0),
+        ("hyper_connection.low_rank", |h| h.hc_rank = 0),
+        ("overflows", |h| h.linear.head_dim = usize::MAX / 2),
         ("positive and finite", |h| h.rope_base = f32::INFINITY),
         // a file that declares sparse layers must carry the indexer's hyperparameters (S04-R001)
         ("compress_ratios is non-zero", |h| {

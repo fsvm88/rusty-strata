@@ -23,6 +23,33 @@ fn with_model<R>(f: impl FnOnce(&Qwen4Exp) -> R) -> R {
     r
 }
 
+/// A hostile `ple.*` value must be a typed load error, not an underflow in `new_state` or an overflow in `validate`.
+#[test]
+fn hostile_ple_hyperparameters_are_errors_not_panics() {
+    use strata_gguf::Value;
+    for (i, (key, value, needle)) in [
+        ("ple.conv_kernel", Value::U32(0), "conv_kernel"),
+        ("ple.heads_per_ngram", Value::U64(u64::MAX), "overflows"),
+        ("ple.conv_kernel", Value::U64(1 << 40), "too large"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bytes = common::tiny_qwen4_ple_with(31, &[(key, value)]);
+        let path = std::env::temp_dir().join(format!(
+            "strata-ple-hostile-{}-{i}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let set = GgufSet::open(&path).unwrap();
+        let got = Qwen4Exp::load(&set).err().map(|e| e.to_string());
+        drop(set);
+        std::fs::remove_file(&path).unwrap();
+        let e = got.unwrap_or_else(|| panic!("{key} must be refused"));
+        assert!(e.to_lowercase().contains(needle), "{key}: {e}");
+    }
+}
+
 #[test]
 fn loads_and_runs_deterministically() {
     with_model(|m| {

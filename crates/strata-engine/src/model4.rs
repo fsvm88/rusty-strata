@@ -23,13 +23,18 @@ use crate::deltanet::LinearShape;
 use crate::layer_plan as lp;
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, NoTrace, Tracer, ensure_finite, experts, f32_tensor, key_f, key_u,
-    matrix, read_rope_sections,
+    LayerState, ModelError, NoTrace, Tracer, dim_add, dim_mul, ensure_finite, experts, f32_tensor,
+    key_f, key_u, matrix, read_rope_sections,
 };
 use crate::moe::{MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::{rms_norm_weighted, sigmoid, silu};
 use crate::qsa::{IndexHp, IndexWeights, RopeCfg};
 use crate::rope::{RopeScaling, Sections, read_rope_scaling};
+
+/// Most f32 values one PLE convolution history may hold (256 MiB). A real block is far below 1 MiB, so this only
+/// rejects a hostile `ple.conv_kernel`/`ple.ngram_size` that would turn a small file into a huge per-sequence
+/// allocation.
+const MAX_PLE_HISTORY: usize = 1 << 26;
 
 /// Per-layer-embedding hyperparameters.
 #[derive(Debug, Clone)]
@@ -68,10 +73,14 @@ impl Hp4 {
             ("attention.key_length", self.head_dim),
             ("expert_count", self.n_expert),
             ("expert_used_count", self.n_expert_used),
+            ("expert_feed_forward_length", self.n_ff_exp),
+            ("expert_shared_feed_forward_length", self.n_ff_shexp),
             ("ssm.conv_kernel", self.linear.conv_kernel),
             ("ssm.state_size", self.linear.head_dim),
             ("ssm.group_count", self.linear.n_k_heads),
             ("ssm.time_step_rank", self.linear.n_v_heads),
+            ("hyper_connection.count", self.hc),
+            ("hyper_connection.low_rank", self.hc_rank),
             ("vocabulary size", self.n_vocab),
         ];
         let bad = |m: &str| Err(ModelError::Hparam(m.to_owned()));
@@ -93,6 +102,32 @@ impl Hp4 {
         if !self.linear.n_v_heads.is_multiple_of(self.linear.n_k_heads) {
             return bad("ssm.time_step_rank is not a multiple of ssm.group_count");
         }
+        // the linear-attention state and convolution widths (`deltanet::LinearShape`)
+        let key_dim = dim_mul(
+            "ssm.group_count * ssm.state_size",
+            self.linear.n_k_heads,
+            self.linear.head_dim,
+        )?;
+        let value_dim = dim_mul(
+            "ssm.time_step_rank * ssm.state_size",
+            self.linear.n_v_heads,
+            self.linear.head_dim,
+        )?;
+        let conv_dim = dim_add(
+            "the linear convolution width",
+            dim_mul("2 * the key width", key_dim, 2)?,
+            value_dim,
+        )?;
+        dim_mul(
+            "the linear convolution window",
+            self.linear.conv_kernel - 1,
+            conv_dim,
+        )?;
+        dim_mul(
+            "the linear recurrent state size",
+            value_dim,
+            self.linear.head_dim,
+        )?;
         // A file that declares sparse layers must carry the indexer's hyperparameters. Without them the engine would
         // silently attend every cell while the file means "masked attention beyond the ratio's window", i.e. it would
         // compute a different model (S04-R001: validation is a typed error, never a silent fallback).
@@ -106,6 +141,20 @@ impl Hp4 {
             .is_some_and(|(heads, dim, _)| heads == 0 || dim == 0)
         {
             return bad("attention.indexer.head_count and key_length must be positive");
+        }
+        let attn_width = dim_mul(
+            "attention.head_count * attention.key_length",
+            self.n_head,
+            self.head_dim,
+        )?;
+        // the query projection carries both q and its gate (`2 * n_head * head_dim`)
+        dim_mul(
+            "2 * attention.head_count * attention.key_length",
+            attn_width,
+            2,
+        )?;
+        if let Some(p) = &self.ple {
+            p.validate(self.n_layer, &self.recurrent, self.n_embd, self.hc)?;
         }
         if !(self.eps.is_finite()
             && self.eps > 0.0
@@ -123,6 +172,60 @@ impl PleHp {
     #[must_use]
     pub fn n_heads(&self) -> usize {
         (self.ngram - 1) * self.heads_per_ngram
+    }
+
+    /// Checks the values the hash heads and the convolution derive from. `n_layer` and `recurrent` locate the block's
+    /// layer, `n_embd` is the model width the gather must fill and `hc` the stream count of the convolution history. A
+    /// hostile file must get a typed error, never an underflow (a zero kernel), an overflow or an allocation abort.
+    fn validate(
+        &self,
+        n_layer: usize,
+        recurrent: &[bool],
+        n_embd: usize,
+        hc: usize,
+    ) -> Result<(), ModelError> {
+        let bad = |m: &str| Err(ModelError::Hparam(format!("ple.*: {m}")));
+        if self.layer >= n_layer || !recurrent.get(self.layer).copied().unwrap_or(false) {
+            return bad("layers must name a linear-attention layer");
+        }
+        if self.ngram < 2 {
+            return bad("ngram_size must be at least 2");
+        }
+        if self.heads_per_ngram == 0 || self.conv_kernel == 0 || self.row_dim == 0 {
+            return bad("heads_per_ngram, conv_kernel and the embedding width must be positive");
+        }
+        let heads = (self.ngram - 1)
+            .checked_mul(self.heads_per_ngram)
+            .ok_or_else(|| {
+                ModelError::Hparam(
+                    "ple.*: ngram_size * heads_per_ngram overflows the head count".into(),
+                )
+            })?;
+        if self.multipliers.len() < self.ngram
+            || self.offsets.len() < heads
+            || self.vocab_sizes.len() < heads
+        {
+            return bad("the multipliers, offsets or vocabulary sizes are shorter than the heads");
+        }
+        if self.vocab_sizes.iter().take(heads).any(|&v| v == 0) {
+            return bad("a head vocabulary size is zero");
+        }
+        if dim_mul("ple.row_dim * ple.head_count", self.row_dim, heads)? != n_embd {
+            return bad("the gather width differs from the model width");
+        }
+        let hist = (self.conv_kernel - 1)
+            .checked_mul(self.ngram)
+            .and_then(|x| x.checked_mul(hc))
+            .and_then(|x| x.checked_mul(n_embd))
+            .ok_or_else(|| {
+                ModelError::Hparam("ple.*: the convolution history size overflows".into())
+            })?;
+        if hist > MAX_PLE_HISTORY {
+            return Err(ModelError::Unsupported(format!(
+                "ple.*: a convolution history of {hist} values is too large"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -372,19 +475,7 @@ impl<'a> Qwen4Exp<'a> {
                     offsets: u64_array(set, &p("ple.head_offsets"))?,
                     vocab_sizes: u64_array(set, &p("ple.head_vocab_sizes"))?,
                 };
-                if hp.ngram < 2
-                    || hp.multipliers.len() < hp.ngram
-                    || hp.offsets.len() < hp.n_heads()
-                    || hp.vocab_sizes.len() < hp.n_heads()
-                    || hp.vocab_sizes.iter().take(hp.n_heads()).any(|&v| v == 0)
-                {
-                    return Err(ModelError::Key(p("ple.*")));
-                }
-                if hp.row_dim * hp.n_heads() != n_embd {
-                    return Err(ModelError::Unsupported(
-                        "PLE gather width differs from the model width".into(),
-                    ));
-                }
+                // `Hp4::validate` checks the derived head count, widths and history size before anything uses them
                 Some(hp)
             }
             _ => None,
