@@ -213,6 +213,11 @@ fn sampled_chain(
         top.insert(at, (s, v));
         top.truncate(k);
     }
+    // every logit was masked (NaN or -inf): no candidate exists. Greedy decoding falls back to token 0, and the
+    // sampled path returns the same one-hot so callers never see a NaN distribution.
+    if top.is_empty() {
+        return (vec![0], vec![1.0]);
+    }
     while top.len() < k {
         top.push((f32::NEG_INFINITY, 0));
     }
@@ -251,6 +256,12 @@ fn sampled_chain(
         }
     }
     let scaled: Vec<f32> = sel[..n_keep].iter().map(|&l| l * inv_t).collect();
+    // A subnormal temperature makes 1/t infinite, and a large one can overflow a finite logit. Either way the softmax
+    // below would compute inf - inf or 0 * inf and return a NaN distribution. The limit is greedy, so pick the best
+    // candidate outright (the -inf padding slots of a short vocabulary are fine: they can only reach the end).
+    if !inv_t.is_finite() || scaled.iter().any(|l| l.is_nan() || *l == f32::INFINITY) {
+        return (vec![ids[0]], vec![1.0]);
+    }
     let smx = scaled
         .iter()
         .copied()

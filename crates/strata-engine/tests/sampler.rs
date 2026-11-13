@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use strata_engine::sampler::{
-    SamplerError, SamplerParams, penalty_rows, philox_uniform, sample_token,
+    SamplerError, SamplerParams, penalty_rows, philox_uniform, sample_distribution, sample_token,
 };
 
 fn data(name: &str) -> Vec<u8> {
@@ -137,6 +137,67 @@ fn greedy_is_argmax_with_lowest_index_on_ties_and_ignores_nan() {
         sample_token(&[f32::NEG_INFINITY, f32::NEG_INFINITY], &[], &p, 0).unwrap(),
         0
     );
+}
+
+// covers S05-R002
+// covers S05-R006
+#[test]
+fn all_masked_logits_give_a_finite_one_hot_instead_of_nan() {
+    let p = SamplerParams {
+        temperature: 1.0,
+        ..SamplerParams::default()
+    };
+    for logits in [
+        vec![f32::NEG_INFINITY; 4],
+        vec![f32::NAN, f32::NEG_INFINITY, f32::NAN],
+    ] {
+        let (ids, ex) = sample_distribution(&logits, &[], &p).unwrap();
+        assert_eq!(ids, vec![0]);
+        assert_eq!(ex, vec![1.0]);
+        assert_eq!(sample_token(&logits, &[], &p, 0).unwrap(), 0);
+        // the gumbel path must not resurrect the NaN either
+        let (gids, gex) =
+            sample_distribution(&logits, &[], &SamplerParams { gumbel: true, ..p }).unwrap();
+        assert_eq!(gids, vec![0]);
+        assert_eq!(gex, vec![1.0]);
+    }
+    // greedy agrees with the sampled fallback
+    let greedy = SamplerParams {
+        temperature: 0.0,
+        ..p
+    };
+    assert_eq!(
+        sample_token(&[f32::NAN, f32::NEG_INFINITY], &[], &greedy, 0).unwrap(),
+        0
+    );
+}
+
+// covers S05-R002
+// covers S05-R006
+#[test]
+fn tiny_positive_temperature_degrades_to_greedy_without_nan() {
+    // 1/t is infinite for a subnormal temperature
+    let subnormal = SamplerParams {
+        temperature: f32::MIN_POSITIVE / 2.0,
+        top_p: 1.0,
+        ..SamplerParams::default()
+    };
+    let logits = [1.0f32, 3.0, 2.0];
+    let (ids, ex) = sample_distribution(&logits, &[], &subnormal).unwrap();
+    assert_eq!(ids, vec![1]);
+    assert_eq!(ex, vec![1.0]);
+    assert_eq!(sample_token(&logits, &[], &subnormal, 0).unwrap(), 1);
+
+    // a finite 1/t can still overflow the scaled logits: inf - inf used to become NaN
+    let overflow = SamplerParams {
+        temperature: 1e-30,
+        top_p: 1.0,
+        ..SamplerParams::default()
+    };
+    let (ids, ex) = sample_distribution(&[1e30, 0.0], &[], &overflow).unwrap();
+    assert_eq!(ids, vec![0]);
+    assert_eq!(ex, vec![1.0]);
+    assert!(ex.iter().all(|p| p.is_finite() && *p >= 0.0));
 }
 
 // covers S05-R002
