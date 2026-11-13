@@ -16,3 +16,7 @@ Threat: a web page in the user's browser must not drive a local, unauthenticated
 - **S12h-R010 Request body limit:** every route accepts at most 512 MiB (`MAX_BODY_BYTES`, set explicitly with `DefaultBodyLimit`; axum's implicit default was 2 MiB). The `guard` layer (key, Host, Origin) is outside the limit layer, so a request is refused for auth before a handler buffers its body. Bodies are buffered whole in memory: one request can pin up to 512 MiB, and concurrent large requests multiply that (the engine FIFO serialises generation, not body reads). **Status: implemented**; the test checks that a 3 MiB body is no longer refused with 413. **Not tested:** the 512 MiB refusal itself (it would allocate that much), and memory behaviour under concurrent large bodies.
 
 Tests: `crates/strata-server/tests/security.rs`. Not covered: `/slots/*` (S12f). The own-page rule for MCP tool use is S12g-R020, implemented and tested in `crates/strata-server/tests/mcp_loop.rs` (it is stricter than this spec's rule: no loopback or `cors_origins` leniency, enforced with or without an API key).
+
+## Hardening
+
+- An empty `api_key` is refused at the config and CLI boundary, and `auth::authorized` refuses every request when the key is empty: an empty value used to authorize an empty `Authorization`/`x-api-key` header while locking out real clients.

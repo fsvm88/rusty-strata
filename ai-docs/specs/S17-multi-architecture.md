@@ -318,3 +318,7 @@ Per-arch conformance: hparams parse golden; tensor-map validation (good and brok
 
 ## Open questions
 O1 How generic can `LayerPlan` get before it becomes an interpreter slower than hand-written graphs (decide by benchmark at M3). O2 Vision/audio towers: out of scope (S18 deferred). O3 Licensing of per-arch reference code: all references are MIT llama.cpp; keep attribution.
+
+## Hardening
+
+- gemma4 slot restore builds each layer's quantised KV rows with that layer's own width (`kv_row_width`); the SWA and full layers differ in head size, so one global width silently mis-scaled int8/q4/k8v4 caches after a restore. Covered for Int8, Q4 and K8V4 in `tests/hybrid_models.rs::gemma4_loads_batches_and_resumes_from_a_slot`.

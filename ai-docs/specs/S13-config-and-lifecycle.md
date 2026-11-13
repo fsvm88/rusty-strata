@@ -39,3 +39,7 @@ Port `serve/test_runconfig.py` (9) and `test_lifecycle.py` (9), `test_restart_wa
 
 ## Open questions
 O1 Do users rely on upstream's raw `args` passthrough? (We drop it.) O2 **Closed (S13-R012):** the inventory exists (522 names, `tools/upstream_env.py` over the checkout; regenerable and tested against a fresh scan) and every set-but-unread name is now reported at startup instead of silently ignored; which of them to *honour* stays a per-name decision (the four honoured ones are the registry's upstream names; a name moves to `honoured` by joining the registry or to `mapped` with a note).
+
+## Hardening
+
+- an empty `server.api_key` (or an `api_key_env` variable set to an empty/whitespace value) is refused at parse/resolve time, and `auth::authorized` refuses every request when a server was given an empty key; `api_key = ""` used to authorize an empty header while locking out real clients.

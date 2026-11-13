@@ -59,3 +59,7 @@ Earlier status:
 - **S15-R024 Cache and draft totals:** `totals.reused` is the sum of the engine's cache report (`cached_tokens`, the prompt tokens served from the prefix cache, S10-R002); `totals.drafts_offered` and `totals.drafts_accepted` are the MTP draft counts (S06-R016). Before this requirement the JSON totals reported `reused`, `drafts_offered` and `drafts_accepted` as constant 0 although the Prometheus lines for drafts were real. Prometheus `vllm:prefix_cache_hits_total` is now `totals.reused` (it was constant 0). An errored request counts 0 reused tokens (its cache report is not kept on that path).
 
 - **S15-R002 addendum (S23 step 3).** Further `strata:` families (histograms, step phases, http/error/mcp/slot counters, vram, model info) are specified in `S23-logging.md` (S23-R010..R018) with a wired/not-wired table; the `vllm:*` series above are unchanged.
+
+## Hardening
+
+- A request that produced no token no longer counts its whole wall time as TTFT: `totals.prompt_ms`, the TTFT histogram and `strata:prefill_seconds` used to disagree with the request record for errors/timeouts (`strata-server/src/metrics.rs` unit test).

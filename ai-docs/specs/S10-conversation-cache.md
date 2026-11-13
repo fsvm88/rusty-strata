@@ -37,3 +37,9 @@ Checkpoint schedule and retention (R010/R011): `crates/strata-engine/tests/prefi
 
 ## Open questions
 O1 Does a checkpoint carry the attention KV? (affects size and S07). O2 `turn token` for non-ChatML templates: partly resolved by S10-R008 (derived from the template, not hardcoded); still unverified on a real non-ChatML file (S17). O3 Disk-backed parking format (upstream `conversation_file`).
+
+## Hardening
+
+- `set_pin(N)` pins only the most recently used snapshot of length `N`. Two conversations whose first turn has the same length used to be pinned together, changing which entry the LRU evicted (`strata-engine/tests/prefix_cache.rs`).
+- Slot restore refuses logits whose length is not the model's vocabulary: a short or empty row used to be parked as a full prompt-end snapshot, so a later hit failed with `EmptyVocab` (500) or sampled a truncated distribution (`strata-server/src/cpu.rs`).
+- The prompt-cache byte budget now includes the retained ids and logits, not only the sequence state.

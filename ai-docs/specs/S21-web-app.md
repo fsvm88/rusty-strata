@@ -42,3 +42,7 @@ Upstream's server serves a small browser chat page (`/`), an API monitor page (`
 - O1 Persist the shared settings across restarts, as upstream does (`strata-<model>.shared-settings.json` next to the run config)?
 - O2 resolved: `/api/requests` and the record keeping are gated on `server.api_monitor` like upstream (S15-R007).
 - O3 resolved: `serve` opens the page itself with the OS opener (no dependency).
+
+## Hardening
+
+- The shared `/settings` values are now covered end to end on all three APIs: the shared temperature/top-k/seed/max_tokens/reasoning_effort reach the engine, the request's own fields win, and clearing the shared settings restores the config values (`strata-server/tests/webapp.rs`).

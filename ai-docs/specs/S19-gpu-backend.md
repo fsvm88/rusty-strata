@@ -735,3 +735,8 @@ prefill, window, rollback), so the remaining question is only which end-to-end c
 2. Subnormal f16 scales: the device decodes weight scales (`f16_to_f32`) and rounds activation scales (`f16_round`) including subnormals, in integer-exact ops. No test uses subnormal scales yet.
 3. Whether the per-token host rope table (S19-R006) stays acceptable at long contexts. It is a 64-to-128-float upload per token, so it should; G4 measures it.
 4. Attention is one workgroup per head and reads the cache once per head. Long contexts will need a split-KV kernel. Not in G1; measured only at the context lengths the tests use.
+
+## Hardening
+
+- A windowed `Stack` counts the per-layer pre/post graph dispatches (it reported 0 for a fully windowed stack) and `time_last_token` refuses a windowed stack: the single graph holds only readback copies, and re-running the layer graphs would mutate the KV caches.
+- `Gpu::map_read` reports a read past the buffer size as a typed `Shape` error instead of panicking inside wgpu's slice bounds check.

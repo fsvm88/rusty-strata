@@ -54,3 +54,7 @@ Opportunity (Rust improvement, optional): add logprobs and logit_bias as *additi
 - **O2** NaN handling. **Defined (not checked against upstream):** a NaN or `-inf` logit never enters the kept candidate list (O1's total order). A row whose every logit is masked (all NaN/`-inf`) returns the one-hot token 0 instead of an empty draw; a non-finite `1 / temperature` or a scaled logit that overflows falls back to a one-hot on the top candidate. Tests in `strata-engine/tests/sampler.rs`.
 - **O3** What the upstream server does when a request carries `n`, `logit_bias`, `logprobs` (ignored? 400?). Part of S12.
 - **O4** Whether top_k default on the wire is 20 when the client sends none and temperature > 0 (struct default is 20, server clamps).
+
+## Hardening
+
+- The overflow fallback (O2) also catches all-negative candidates whose scaled logits become `-inf`: `-inf - -inf` used to produce NaN probabilities and the inverse-CDF draw then returned the last candidate instead of the top one. The `-inf` padding slots of a short vocabulary are still expected and are excluded from the check (`strata-engine/tests/sampler.rs`, negative logits at `temperature = 1e-38`).

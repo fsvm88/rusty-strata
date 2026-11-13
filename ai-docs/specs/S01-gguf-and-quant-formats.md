@@ -93,3 +93,9 @@ Dequantisation is bit-exact (compare `f32::to_bits`) to the ggml reference built
 - **O2** Shard-1 (non-first) KV contents, and whether any metadata is shard-split.
 - **O3** Q2_0 provenance/licensing ("PrismML"); `docs/q2_0-contract.md` is referenced upstream but absent from the local checkout; fetch from GitHub.
 - **O4** Exact semantics of upstream's repacked "pack" (`dense.bin`, `conversions.json`, `native_experts.txt`) vs the GGUF: out of scope here, goes to S16.
+
+## Hardening
+
+- **S01-R004:** `general.alignment` must be an unsigned integer and a power of two. A float value used to fall back to 32 and shift every tensor read by 32 bytes; a non-power-of-two was accepted. Both are `BadAlignmentKey` / `BadAlignment` now (llama.cpp requires UINT32 and rejects non-powers of two), with cases in `tests/hostile.rs`.
+- **S01-R006:** the shard count in the file name is cross-checked with `split.count` (`SplitCountMismatch`) and is used alone when the metadata has no count, so a renamed/partial set cannot load as a one-shard model (`tests/split.rs`).
+- **S01-R008:** an array's element type is validated before its count, even for an empty array (type 13 with count 0 used to be accepted and re-written as U32); `slice_outer` refuses a one-dimensional block-quantised tensor instead of returning one byte from the middle of a block (`tests/hostile.rs`).

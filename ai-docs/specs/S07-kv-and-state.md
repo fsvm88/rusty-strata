@@ -38,3 +38,9 @@ State clone/restore/truncate equivalences; size formula tests against the table;
 
 ## Open questions
 O1 exact f16/int8 layouts and scale granularity (read `src/core/session.cpp`, KV kernels); O2 indexer key storage format; O3 whether checkpoints include KV (see S10).
+
+## Hardening
+
+- `KvStore::truncate` on an Int8 cache rounds down to whole quantisation rows: cutting inside a row used to leave `len()` over-reporting and a later read indexed the scales out of bounds.
+- `KvStore::read` on F16 now has the same bounds contract as F32 (a read past the end is a caller error and stops there); the F16 arm used to silently leave the tail of the output untouched.
+- gemma4 restores quantised slots with each layer's own KV row width (`strata-engine/src/slotfile.rs`); a single global width re-quantised the sliding-window layers with another layer's scale, silently changing the logits after every restore.

@@ -72,3 +72,10 @@ Golden-output tests for `--plan`/`--status` with fake hardware; flag parsing tab
 
 
 Note: upstream's `strata_cli/connections.py` turned out to be *monitor connection records*, not the per-app `connect` templates; those templates live elsewhere upstream and remain unread (O1).
+
+## Hardening
+
+- `update` creates a private 0700 scratch directory with an unguessable name (`create`, not `create_dir_all`) instead of the predictable `strata-update-<pid>` path; the tarball is listed before extraction and absolute paths, `..`, empty components, a top directory other than `strata-*` and symlinks in place of install files are refused. `TAR_OPTIONS` is not inherited; `--no-same-owner` and `--no-same-permissions` are passed.
+- `launch` refuses a port that already answers and checks the child before the `/health` probe, so it cannot report success for a server it did not start; `--port 0` is a usage error; `--show-key --port N` no longer falls back to another server's key.
+- `connect --write --check` is a usage error (it used to run only the check).
+- `strata_pull` reports `done_bytes` / `total_bytes` in bytes (they were the log's MiB values).

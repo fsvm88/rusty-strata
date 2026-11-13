@@ -27,3 +27,8 @@ Real pack `/var/lib/strata/Strata-data/packs/swift-iq2_xs` (listing, `index.txt`
 The asset format and generator tests (`strata-tok/tests/draft_vocab.rs`, `strata-engine/tests/expert_profile_asset.rs`); GGUF completeness checks (positive: Swift shards, Qwen3.6 IQ2_M; negative: truncated Distill file); `ModelId` stability (same file → same id across runs; changed tensor → changed id); download resume with a local HTTP test server (range, interruption, corruption); catalog parse tests.
 ## Open questions
 O1 First-load cost without a pack (measure on Swift 64 GB). O2 Whether to support upstream packs as inputs (no). O3 `draft_vocab.bin` format. **Resolved and implemented:** a little-endian `int32` token-id list with no header (upstream `include/strata/core/mtp.hpp`); upstream's own files are 106,299 ids (`draft_vocab.bin`, 425,196 B) and 40,525 (`draft_vocab_en.bin`), both parsed by the tests here.
+
+## Hardening
+
+- A server that ignores `Range` no longer truncates the resumable `.partial` before the free-space check: a `NoSpace` failure keeps the downloaded bytes.
+- Open: resuming after the remote file changed is detected only through a configured sha256 or expected size; there is no ETag/Last-Modified validation, so a same-size replacement can splice two files when neither is configured.

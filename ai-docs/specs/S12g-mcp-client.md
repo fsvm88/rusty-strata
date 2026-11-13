@@ -202,3 +202,8 @@ Two honest notes. `strata_mcp` is required for the server-side loop (without it 
 business and the model's call is returned to the client, which is the OpenAI protocol). And the model writes this call in
 the JSON-in-wrapper form, so `server.tool_call_recovery=true` is needed (S12d-R009, same finding as the real run);
 with the flag off the block stayed content, exactly as that requirement says.
+
+## Hardening
+
+- The MCP own-page refusal is recorded in the monitor with its 403 (it used to be stored as `completed` with no status).
+- A multi-round MCP reply reports the last round's prompt and the summed cached tokens in both the client `usage` and the `metrics.jsonl`/monitor record; they used to disagree (`strata-server/tests/mcp_loop.rs`).

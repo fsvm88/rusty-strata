@@ -97,3 +97,7 @@ A model writes a file that documents the call format, and its text holds `</para
   - **Cost (R015, not re-measured):** the walk and `value_hold` rescan the block per push, as the parser already did; the figures in R012 h predate this.
   - **h. Ordinary calls:** a body whose values hold no `</parameter>` or `</tool_call>` reads exactly as before (R001 to R014 unchanged for it).
   - **i. Known exception (malformed input only):** a parameter name is read up to the first `>` after it, so before the block is known to end it can be a garbage name that runs into a later `</tool_call>` (R001 reads it the same way). If the block then closes without that parameter, the streamed pieces carry text the Call's final parse does not, as in the R012 g case; the Call itself is the final parse.
+
+## Hardening
+
+- Reasoning that arrives while a streamed call is open is held back and emitted after the call on `/v1/messages` and `/v1/responses`: a thinking block used to close the `tool_use` block (or complete the `function_call` item) halfway through its arguments, so clients received invalid JSON. Tests put a `think` tag inside a parameter value on both encoders (`strata-server/tests/anthropic.rs`, `responses.rs`).
