@@ -295,6 +295,97 @@ async fn settings_round_trip_validation_and_clearing() {
     assert_eq!(value(&b), json!({"shared": false, "defaults": {}}));
 }
 
+// covers S21-R010
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_settings_fill_the_request_fields_on_every_api() {
+    use strata_server::engine::Engine;
+    let e = Arc::new(MockEngine::new(&["ok"]).with_template(
+        "E={{ reasoning_effort }};{% for m in messages %}{{ m.content }}{% endfor %}",
+    ));
+    let engine: Arc<dyn Engine> = e.clone();
+    let a = router(
+        engine,
+        ServerConfig {
+            sampling: SamplingDefaults {
+                temperature: Some(0.7),
+                top_p: Some(0.9),
+                top_k: Some(10),
+                ..Default::default()
+            },
+            ..ServerConfig::default()
+        },
+    );
+    let shared = json!({"temperature": 0.3, "top_k": 5, "seed": 9, "max_tokens": 7,
+                        "reasoning_effort": "medium"});
+    assert_eq!(share(&a, &shared).await, StatusCode::OK);
+    let last = || {
+        let seen = e.seen.lock().unwrap();
+        seen.last().expect("a generation").clone()
+    };
+    let prompt = |g: &strata_server::engine::GenRequest| e.tokenizer().decode(&g.ids).unwrap();
+
+    // OpenAI Chat: the shared values win over the config; the request's own fields still win over the shared ones
+    let body = json!({"messages": [{"role": "user", "content": "hi"}]});
+    assert_eq!(chat(&a, &body).await, StatusCode::OK);
+    let g = last();
+    assert!((g.sampling.temperature - 0.3).abs() < 1e-6);
+    assert!(
+        (g.sampling.top_p - 0.9).abs() < 1e-6,
+        "no shared top_p: the config's"
+    );
+    assert_eq!(g.sampling.top_k, 5);
+    assert_eq!(g.sampling.seed, 9);
+    assert_eq!(g.max_new, 7);
+    assert!(prompt(&g).contains("E=medium;"), "{}", prompt(&g));
+    let mut own = body.clone();
+    own["temperature"] = json!(0.1);
+    own["max_tokens"] = json!(3);
+    assert_eq!(chat(&a, &own).await, StatusCode::OK);
+    let g = last();
+    assert!((g.sampling.temperature - 0.1).abs() < 1e-6);
+    assert_eq!(g.max_new, 3);
+    assert_eq!(
+        g.sampling.top_k, 5,
+        "a field the request leaves out is shared"
+    );
+
+    // Anthropic Messages: the shared effort fills `output_config`, the way the page's setting reaches the template
+    let anth = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+    let (st, _, b) = send(
+        &a,
+        "POST",
+        "/v1/messages",
+        &[("content-type", "application/json")],
+        Some(&anth),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let g = last();
+    assert_eq!(g.max_new, 7);
+    assert!(prompt(&g).contains("E=medium;"), "{}", prompt(&g));
+
+    // Responses: the shared max fills `max_output_tokens`
+    let (st, _, b) = send(
+        &a,
+        "POST",
+        "/v1/responses",
+        &[("content-type", "application/json")],
+        Some(&json!({"model": "m", "input": "hi"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(last().max_new, 7);
+
+    // clearing the shared settings brings the config's values back
+    assert_eq!(share(&a, &Value::Null).await, StatusCode::OK);
+    assert_eq!(chat(&a, &body).await, StatusCode::OK);
+    let g = last();
+    assert!((g.sampling.temperature - 0.7).abs() < 1e-6);
+    assert_eq!(g.sampling.top_k, 10);
+    assert!(g.max_new > 7, "the context's room, not the shared 7");
+    assert!(prompt(&g).contains("E=;"), "{}", prompt(&g));
+}
+
 // covers S21-R008
 // covers S12-R012
 #[tokio::test(flavor = "multi_thread")]

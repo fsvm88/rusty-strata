@@ -9,13 +9,35 @@ use serde_json::Value;
 const SENTINEL: char = '\u{E000}';
 
 /// Inserts the sentinel after the first character of every occurrence of a literal inside a string.
+///
+/// One pass, longest literal first at each position: replacing one literal at a time in sequence lets a shorter literal
+/// that is a substring of a longer one tear the longer one's marker apart, so the control token would be tokenized as
+/// such (a prompt-injection hole). A text character that is itself the sentinel is ordinary text and is kept; only a
+/// marker the pass inserts is removed by [`unmark`].
 fn mark(s: &str, literals: &[String]) -> String {
-    let mut out = s.to_owned();
-    for lit in literals {
-        let mut chars = lit.chars();
-        let Some(first) = chars.next() else { continue };
-        let marked = format!("{first}{SENTINEL}{}", chars.as_str());
-        out = out.replace(lit.as_str(), &marked);
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        let hit = literals
+            .iter()
+            .filter(|lit| !lit.is_empty() && rest.starts_with(lit.as_str()))
+            .max_by_key(|lit| lit.len());
+        match hit {
+            Some(lit) => {
+                let mut chars = lit.chars();
+                // `lit` is non-empty, so the first character exists
+                if let Some(first) = chars.next() {
+                    out.push(first);
+                    out.push(SENTINEL);
+                    out.push_str(chars.as_str());
+                }
+                rest = &rest[lit.len()..];
+            }
+            None => {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
     }
     out
 }
@@ -57,11 +79,80 @@ pub fn unmark(rendered: &str, literals: &[String]) -> (String, Vec<(usize, usize
             i += m.len();
         } else {
             let Some(c) = rest.chars().next() else { break };
-            if c != SENTINEL {
-                clean.push(c);
-            }
+            // a sentinel that is not part of a marker came from the user: keep it (only markers are removed)
+            clean.push(c);
             i += c.len_utf8();
         }
     }
     (clean, spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mark_value, unmark};
+    use serde_json::{Value, json};
+
+    fn round_trip(text: &str, literals: &[&str]) -> (String, Vec<(usize, usize)>) {
+        let literals: Vec<String> = literals.iter().map(|s| (*s).to_owned()).collect();
+        let mut v = Value::String(text.to_owned());
+        mark_value(&mut v, &literals);
+        let rendered = v.as_str().expect("a string");
+        unmark(rendered, &literals)
+    }
+
+    // covers S02-R008
+    #[test]
+    fn every_occurrence_becomes_a_plain_span() {
+        let (text, spans) = round_trip("a<|x|>b<|x|>c", &["<|x|>"]);
+        assert_eq!(text, "a<|x|>b<|x|>c");
+        assert_eq!(spans, vec![(1, 6), (7, 12)]);
+    }
+
+    // covers S02-R008
+    #[test]
+    fn a_unicode_literal_has_byte_spans() {
+        let (text, spans) = round_trip("caf\u{e9} au lait", &["\u{e9}"]);
+        assert_eq!(text, "caf\u{e9} au lait");
+        assert_eq!(spans, vec![(3, 5)]);
+    }
+
+    // covers S02-R008
+    #[test]
+    fn a_shorter_literal_does_not_break_a_longer_marker() {
+        // "|x|" is inside "<|x|>": one marker for the longer literal must claim the whole text, not two nested ones
+        let (text, spans) = round_trip("a<|x|>b", &["<|x|>", "|x|"]);
+        assert_eq!(text, "a<|x|>b");
+        assert_eq!(spans, vec![(1, 6)]);
+    }
+
+    // covers S02-R008
+    #[test]
+    fn a_sentinel_typed_by_the_user_is_kept() {
+        // U+E000 is our marker character; when the user types it, it is ordinary text and must not vanish
+        let (text, spans) = round_trip("a\u{e000}b <|x|>", &["<|x|>"]);
+        assert_eq!(text, "a\u{e000}b <|x|>");
+        assert_eq!(spans, vec![(6, 11)]);
+    }
+
+    // covers S02-R008
+    #[test]
+    fn a_user_sentinel_right_after_the_first_character_is_still_plain() {
+        // a typed "<U+E000>|x|>" looks like our marker; the literal must still be a plain span, never a control token
+        let (text, spans) = round_trip("a<\u{e000}|x|>b", &["<|x|>"]);
+        assert_eq!(text, "a<|x|>b");
+        assert_eq!(spans, vec![(1, 6)]);
+    }
+
+    #[test]
+    fn only_string_values_are_marked() {
+        let mut v = json!({"role": "user", "content": "<|x|>", "n": 1});
+        let literals = vec!["<|x|>".to_owned()];
+        mark_value(&mut v, &literals);
+        assert_eq!(
+            v["role"], "user",
+            "the sentinel only lands in the literal's text"
+        );
+        assert_eq!(v["content"], "<\u{e000}|x|>");
+        assert_eq!(v["n"], 1);
+    }
 }
