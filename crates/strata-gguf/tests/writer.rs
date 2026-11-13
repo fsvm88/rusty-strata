@@ -55,3 +55,60 @@ fn written_files_read_back_identically() {
         assert_eq!(g.tensor("w1").unwrap().ty, GgmlType::Q8_0);
     }
 }
+
+// covers S01-R024
+#[test]
+#[should_panic(expected = "duplicate metadata key")]
+fn a_duplicate_metadata_key_is_a_caller_bug() {
+    let _ = write_gguf(
+        &[
+            ("a".to_owned(), Value::U32(1)),
+            ("a".to_owned(), Value::U32(2)),
+        ],
+        &[],
+        32,
+    );
+}
+
+// covers S01-R024
+#[test]
+#[should_panic(expected = "duplicate tensor name")]
+fn a_duplicate_tensor_name_is_a_caller_bug() {
+    let t = TensorSpec {
+        name: "w".into(),
+        dims: vec![4],
+        ty: GgmlType::F32,
+        data: vec![0; 16],
+    };
+    let _ = write_gguf(&[], &[t.clone(), t], 32);
+}
+
+// covers S01-R024
+#[test]
+#[should_panic(expected = "general.alignment")]
+fn a_conflicting_alignment_key_would_make_an_unreadable_file() {
+    let _ = write_gguf(&[("general.alignment".to_owned(), Value::U32(64))], &[], 32);
+}
+
+// covers S01-R024
+#[test]
+#[should_panic(expected = "power of two")]
+fn a_non_power_of_two_alignment_is_refused() {
+    let _ = write_gguf(&[], &[], 48);
+}
+
+// covers S01-R024
+#[test]
+fn a_declared_alignment_of_the_same_value_is_written_once() {
+    let bytes = write_gguf(&[("general.alignment".to_owned(), Value::U32(64))], &[], 64);
+    let g = GgufFile::from_bytes(bytes).unwrap();
+    assert_eq!(g.alignment(), 64);
+    assert_eq!(
+        g.metadata()
+            .iter()
+            .filter(|(k, _)| k == "general.alignment")
+            .count(),
+        1,
+        "the writer must not append a second key"
+    );
+}

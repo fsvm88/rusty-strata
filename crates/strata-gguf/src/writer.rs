@@ -61,21 +61,49 @@ fn put_value(out: &mut Vec<u8>, v: &Value) {
     }
 }
 
-/// Serialises a GGUF v3 file. `general.alignment` is written when `alignment != 32`.
+/// Serialises a GGUF v3 file. `general.alignment` is written when `alignment != 32` and the caller did not give it;
+/// a conflicting or duplicate key is a caller bug (the result would be a file its own reader refuses).
 #[must_use]
 pub fn write_gguf(kv: &[(String, Value)], tensors: &[TensorSpec], alignment: u64) -> Vec<u8> {
     assert!(alignment > 0, "alignment must be positive");
+    assert!(
+        alignment.is_power_of_two() && alignment <= u64::from(u32::MAX),
+        "alignment {alignment} must be a power of two that fits in u32"
+    );
+    let declared = kv
+        .iter()
+        .find(|(k, _)| k == "general.alignment")
+        .map(|(_, v)| v);
+    if let Some(v) = declared {
+        assert_eq!(
+            v.as_u64(),
+            Some(alignment),
+            "general.alignment in kv must equal the alignment argument"
+        );
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (k, _) in kv {
+        assert!(seen.insert(k.as_str()), "duplicate metadata key {k:?}");
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for t in tensors {
+        assert!(
+            names.insert(t.name.as_str()),
+            "duplicate tensor name {:?}",
+            t.name
+        );
+    }
     let mut out = b"GGUF".to_vec();
     out.extend(3u32.to_le_bytes());
     out.extend((tensors.len() as u64).to_le_bytes());
-    let extra = u64::from(alignment != 32);
+    let extra = u64::from(alignment != 32 && declared.is_none());
     out.extend((kv.len() as u64 + extra).to_le_bytes());
     for (k, v) in kv {
         put_str(&mut out, k);
         out.extend(type_id(v).to_le_bytes());
         put_value(&mut out, v);
     }
-    if alignment != 32 {
+    if extra != 0 {
         put_str(&mut out, "general.alignment");
         out.extend(4u32.to_le_bytes());
         out.extend((alignment as u32).to_le_bytes());

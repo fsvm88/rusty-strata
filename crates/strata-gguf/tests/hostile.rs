@@ -336,3 +336,61 @@ fn a_one_dimensional_quantised_tensor_has_no_outer_slice() {
         Err(GgufError::BadDims { .. })
     ));
 }
+
+/// A metadata-only file whose one key is a `u8` array of `n` elements.
+fn one_u8_array(n: u64) -> Vec<u8> {
+    let mut out = b"GGUF".to_vec();
+    out.extend(3u32.to_le_bytes());
+    out.extend(0u64.to_le_bytes()); // no tensors
+    out.extend(1u64.to_le_bytes()); // one key
+    out.extend(1u64.to_le_bytes());
+    out.push(b'x');
+    out.extend(9u32.to_le_bytes()); // array
+    out.extend(0u32.to_le_bytes()); // element type u8
+    out.extend(n.to_le_bytes());
+    out.resize(out.len() + n as usize, 0);
+    out.resize(out.len() + 32, 0);
+    out
+}
+
+// covers S01-R025
+#[test]
+fn an_array_the_file_can_back_but_memory_cannot_is_refused() {
+    // 1 Mi values fit the file but would reserve 32 MiB of `Value`s, over the cap: the count must be refused before
+    // the allocation, not parsed into 32x the file size
+    let n = (32u64 << 20) / std::mem::size_of::<strata_gguf::Value>() as u64 + 1;
+    let e = GgufFile::from_bytes(one_u8_array(n)).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            GgufError::BadCount {
+                what: "array element",
+                ..
+            }
+        ),
+        "{e}"
+    );
+    // a small array in the same shape still parses
+    assert!(GgufFile::from_bytes(one_u8_array(8)).is_ok());
+}
+
+// covers S01-R025
+#[test]
+fn duplicate_keys_and_tensor_names_are_refused() {
+    let bytes = write(3, &[("a", V::U32(1)), ("a", V::U32(2))], &[], 32);
+    assert!(
+        matches!(GgufFile::from_bytes(bytes), Err(GgufError::DuplicateKey(k)) if k == "a"),
+        "a duplicate metadata key has no unambiguous value"
+    );
+    let t = || T {
+        name: "w",
+        dims: vec![4],
+        ty: 0,
+        data: vec![0; 16],
+    };
+    let bytes = write(3, &[], &[t(), t()], 32);
+    assert!(
+        matches!(GgufFile::from_bytes(bytes), Err(GgufError::DuplicateTensor(n)) if n == "w"),
+        "a duplicate tensor name has no unambiguous layout"
+    );
+}

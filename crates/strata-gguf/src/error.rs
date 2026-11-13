@@ -35,6 +35,9 @@ pub enum GgufError {
     /// Arrays nested deeper than the supported limit.
     #[error("metadata arrays nested too deeply")]
     TooDeep,
+    /// A metadata key appears more than once (llama.cpp refuses the file too).
+    #[error("duplicate metadata key `{0}`")]
+    DuplicateKey(String),
     /// A count or length field is impossible for the remaining data.
     #[error("implausible {what} count {count}")]
     BadCount {

@@ -11,6 +11,9 @@ const DEFAULT_ALIGNMENT: u64 = 32;
 /// Most elements one metadata array may claim (S01-R025). Real arrays (token lists, merges, scores) are far below
 /// this; the cap bounds the allocation a hostile count can ask for, whatever the file size.
 const MAX_ARRAY_LEN: u64 = 1 << 24;
+/// Most memory one metadata array may reserve. `Value` is 32 bytes, so a short file can otherwise ask for 32x its size
+/// (a 16 MiB u8 array is 512 MiB of `Value`s); 1 Mi elements still leaves a 1M-token vocabulary room.
+const MAX_ARRAY_MEMORY: u64 = 32 << 20;
 /// Fewest bytes one key-value entry can occupy (key length 8, value type 4, a 1-byte value) (S01-R025).
 const MIN_KV_BYTES: u64 = 13;
 /// Fewest bytes one tensor-info entry can occupy (name length 8, dims count 4, type 4, offset 8) (S01-R025).
@@ -324,7 +327,10 @@ impl<'a> Cursor<'a> {
                 let fits = n
                     .checked_mul(min)
                     .is_some_and(|need| need <= self.remaining());
-                if n > MAX_ARRAY_LEN || !fits {
+                let fits_memory = n
+                    .checked_mul(std::mem::size_of::<Value>() as u64)
+                    .is_some_and(|need| need <= MAX_ARRAY_MEMORY);
+                if n > MAX_ARRAY_LEN || !fits || !fits_memory {
                     return Err(GgufError::BadCount {
                         what: "array element",
                         count: n,
@@ -436,11 +442,13 @@ impl GgufFile {
             }
             (version, metadata, tensors, c.pos)
         };
-        let meta_index: HashMap<_, _> = metadata
-            .iter()
-            .enumerate()
-            .map(|(i, (k, _))| (k.clone(), i))
-            .collect();
+        // A duplicate key has no single meaning (last-wins here, first-wins elsewhere); llama.cpp refuses the file.
+        let mut meta_index: HashMap<String, usize> = HashMap::with_capacity(metadata.len());
+        for (i, (k, _)) in metadata.iter().enumerate() {
+            if meta_index.insert(k.clone(), i).is_some() {
+                return Err(GgufError::DuplicateKey(k.clone()));
+            }
+        }
         let alignment = if let Some(&i) = meta_index.get("general.alignment") {
             let value = metadata
                 .get(i)
@@ -463,11 +471,12 @@ impl GgufFile {
             });
         }
         let data_start = header_end.div_ceil(alignment).saturating_mul(alignment);
-        let tensor_index = tensors
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (t.name.clone(), i))
-            .collect();
+        let mut tensor_index: HashMap<String, usize> = HashMap::with_capacity(tensors.len());
+        for (i, t) in tensors.iter().enumerate() {
+            if tensor_index.insert(t.name.clone(), i).is_some() {
+                return Err(GgufError::DuplicateTensor(t.name.clone()));
+            }
+        }
         Ok(Self {
             backing,
             version,
