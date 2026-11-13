@@ -11,6 +11,7 @@ publish.workspace = true
 rayon = "1.10.0"
 sha2 = "0.10.9"
 strata-gguf = { path = "../strata-gguf" }
+strata-reference = { path = "../strata-reference" }
 thiserror = "2.0.12"
 
 [dev-dependencies]

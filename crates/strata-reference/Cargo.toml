@@ -1,0 +1,18 @@
+[package]
+name = "strata-reference"
+version = "0.0.1"
+description = "Pure, deterministic reference kernels shared by the CPU engine and the device test harnesses (specs S04, S11)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+strata-gguf = { path = "../strata-gguf" }
+thiserror = "2.0.12"
+
+[dev-dependencies]
+tempfile = "3.22.0"
+
+[lints]
+workspace = true

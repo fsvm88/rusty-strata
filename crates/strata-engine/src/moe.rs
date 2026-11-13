@@ -5,6 +5,8 @@ use strata_gguf::{GgmlType, GgufError};
 use crate::linear::Matrix;
 use crate::ops::{dot, silu, silu_mul, softmax};
 
+pub use strata_reference::routing::top_k;
+
 /// A stack of per-expert matrices stored as one fused 3-D tensor `[cols, rows, n_expert]`.
 ///
 /// A set can also be a row-offset view of a larger stack (see [`ExpertSet::rows_view`]): each expert's block in
@@ -177,19 +179,6 @@ impl<'a> MoeWeights<'a> {
             down: self.down,
         }
     }
-}
-
-/// Indices of the `k` largest entries in descending order (ties: lower index first).
-#[must_use]
-pub fn top_k(p: &[f32], k: usize) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..p.len()).collect();
-    idx.sort_by(|&a, &b| {
-        p[b].partial_cmp(&p[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.cmp(&b))
-    });
-    idx.truncate(k);
-    idx
 }
 
 /// Receives named intermediates (same names as llama.cpp's graph nodes, without the layer suffix).

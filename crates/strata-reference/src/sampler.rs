@@ -1,0 +1,396 @@
+//! Token sampling (spec S05): penalties -> top-k -> top-p -> min-p -> temperature -> counter-based draw.
+//!
+//! The arithmetic (f32 for logits and thresholds, f64 for the softmax sums, the order of every reduction) follows
+//! upstream Strata's reference so seeded runs reproduce its choices from identical logits.
+
+/// Widest candidate list the sampled path keeps.
+pub const MAX_TOP_K: usize = 64;
+
+/// Sampling parameters; `temperature <= 0` means greedy.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SamplerParams {
+    /// Candidates kept: 1..=64; 0 (off) or more than 64 keep 64; never more than the vocabulary.
+    pub top_k: i32,
+    /// Nucleus mass in (0, 1]; 1 disables the filter.
+    pub top_p: f32,
+    /// Keep candidates with `p >= min_p * p_max`; 0 disables.
+    pub min_p: f32,
+    /// Softmax temperature; `<= 0` selects greedy argmax.
+    pub temperature: f32,
+    /// top-p never keeps fewer than this many candidates.
+    pub min_keep: i32,
+    /// Penalty window: how many of the latest history tokens count (0 disables the penalties).
+    pub penalty_last_n: i32,
+    /// Repeat penalty (1 = off).
+    pub penalty_repeat: f32,
+    /// Frequency penalty (0 = off).
+    pub penalty_freq: f32,
+    /// Presence penalty (0 = off).
+    pub penalty_present: f32,
+    /// Philox seed.
+    pub seed: u64,
+    /// Absolute draw index of row 0 (the stream is a function of `(seed, counter + row)`).
+    pub counter: u64,
+    /// Draw by Gumbel-max (S05-R010) instead of the Philox inverse-CDF; off by default. Greedy decoding ignores it.
+    pub gumbel: bool,
+}
+
+impl Default for SamplerParams {
+    fn default() -> Self {
+        Self {
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+            temperature: 1.0,
+            min_keep: 1,
+            penalty_last_n: 0,
+            penalty_repeat: 1.0,
+            penalty_freq: 0.0,
+            penalty_present: 0.0,
+            seed: 0,
+            counter: 0,
+            gumbel: false,
+        }
+    }
+}
+
+/// Sampler failures.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SamplerError {
+    /// A parameter is out of range.
+    #[error("sampling parameter {name}: {why}")]
+    BadParam {
+        /// Parameter name.
+        name: &'static str,
+        /// What is expected.
+        why: &'static str,
+    },
+    /// No logits were given.
+    #[error("empty logits")]
+    EmptyVocab,
+}
+
+impl SamplerParams {
+    /// Checks every parameter's range (S05-R011).
+    ///
+    /// # Errors
+    /// [`SamplerError::BadParam`] naming the offending field.
+    pub fn validate(&self) -> Result<(), SamplerError> {
+        let bad = |name, why| Err(SamplerError::BadParam { name, why });
+        if !(self.top_p > 0.0 && self.top_p <= 1.0) {
+            return bad("top_p", "expected 0 < top_p <= 1");
+        }
+        if !(0.0..=1.0).contains(&self.min_p) {
+            return bad("min_p", "expected 0 <= min_p <= 1");
+        }
+        if !(self.temperature >= 0.0 && self.temperature.is_finite()) {
+            return bad("temperature", "expected a finite number >= 0");
+        }
+        if self.top_k < 0 {
+            return bad("top_k", "expected an integer >= 0");
+        }
+        if !(self.penalty_repeat > 0.0 && self.penalty_repeat.is_finite()) {
+            return bad("penalty_repeat", "expected a finite number > 0");
+        }
+        if !self.penalty_freq.is_finite() || !self.penalty_present.is_finite() {
+            return bad("penalty_freq/penalty_present", "expected finite numbers");
+        }
+        Ok(())
+    }
+}
+
+/// Philox4x32-10 with upstream's key schedule (round index as key word 0, key word 1 fixed at 0).
+/// Returns a uniform value in `[0, 1)` with 24 bits of mantissa.
+#[must_use]
+pub fn philox_uniform(seed: u64, counter: u64) -> f32 {
+    let (mut c0, mut c1, mut c2, mut c3) = (
+        counter as u32,
+        (counter >> 32) as u32,
+        seed as u32,
+        (seed >> 32) as u32,
+    );
+    for round in 0..10u32 {
+        let hi0 = ((u64::from(0x9E37_79B9u32) * u64::from(c0)) >> 32) as u32;
+        let hi1 = ((u64::from(0xBB67_AE85u32) * u64::from(c2)) >> 32) as u32;
+        let lo0 = 0x9E37_79B9u32.wrapping_mul(c0);
+        let lo1 = 0xBB67_AE85u32.wrapping_mul(c2);
+        (c0, c1, c2, c3) = (hi1 ^ c1 ^ round, lo1, hi0 ^ c3, lo0);
+    }
+    (c0 >> 8) as f32 * (1.0 / 16_777_216.0)
+}
+
+/// Gumbel-max noise `E = -ln u` with `u` in `(0, 1)` from a splitmix64-style hash of `(seed, counter, token)` (S05-R010).
+///
+/// Transcribed from upstream Strata's `host_gumbel_exp` (`src/kernels/sampler_parity.cpp`, MIT, Copyright (c) Niko1221
+/// and contributors; see `LICENSE` of the upstream checkout). The sampled token is the argmax of `p_i / E_i`, an exact
+/// sample from `p`. Unlike the Philox path, the draw depends on the candidate's token id as well as the counter.
+#[must_use]
+pub fn gumbel_exp(seed: u64, counter: u64, token: u32) -> f64 {
+    let mut z = seed
+        ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(token).wrapping_mul(0xD1B5_4A32_D192_ED03);
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let u = ((z >> 11) as f64 + 0.5) * (1.0 / 9_007_199_254_740_992.0);
+    -u.ln()
+}
+
+fn penalise(logit: f32, count: u32, p: &SamplerParams) -> f32 {
+    if count == 0 {
+        return logit;
+    }
+    let l = if logit <= 0.0 {
+        logit * p.penalty_repeat
+    } else {
+        logit / p.penalty_repeat
+    };
+    l - (count as f32 * p.penalty_freq + 1.0 * p.penalty_present)
+}
+
+/// `a` comes before `b` in the selection order: larger value first, lower index on ties.
+fn before(a: (f32, usize), b: (f32, usize)) -> bool {
+    a.0 > b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+/// The penalised logit of every id for one row (S05-R002): the penalty window is the tail of `history` counted per id.
+fn penalised_logits<'a>(
+    logits: &'a [f32],
+    history: &[i32],
+    params: &'a SamplerParams,
+) -> impl Fn(usize) -> f32 + 'a {
+    let n = logits.len();
+    // penalty window: the tail of `history`, counted per token id
+    let hlen = (params.penalty_last_n.max(0) as usize).min(history.len());
+    let mut window: Vec<u32> = history[history.len() - hlen..]
+        .iter()
+        .filter(|&&t| t >= 0 && (t as usize) < n)
+        .map(|&t| t as u32)
+        .collect();
+    window.sort_unstable();
+    move |v: usize| -> f32 {
+        if window.is_empty() {
+            logits[v]
+        } else {
+            let lo = window.partition_point(|&t| (t as usize) < v);
+            let count = window[lo..]
+                .iter()
+                .take_while(|&&t| t as usize == v)
+                .count() as u32;
+            penalise(logits[v], count, params)
+        }
+    }
+}
+
+/// The sampled chain of one row (S05-R002..R006, temperature > 0): the kept candidate ids in candidate order and their
+/// probabilities (f64, the sampler's own `ex`). Both lists have the same length, at least one. The parameters are checked.
+fn sampled_chain(
+    logits: &[f32],
+    history: &[i32],
+    params: &SamplerParams,
+) -> (Vec<usize>, Vec<f64>) {
+    let n = logits.len();
+    let penalised = penalised_logits(logits, history, params);
+    // top-k in the selection order; NaN and -inf are never candidates; empty slots read as (-inf, id 0)
+    let k = if params.top_k > 0 && (params.top_k as usize) < MAX_TOP_K {
+        params.top_k as usize
+    } else {
+        MAX_TOP_K
+    }
+    .min(n);
+    let mut top: Vec<(f32, usize)> = Vec::with_capacity(k + 1);
+    for v in 0..n {
+        let s = penalised(v);
+        // NaN and -inf are never candidates (`s > -inf` is false for both)
+        if s.is_nan() || s == f32::NEG_INFINITY {
+            continue;
+        }
+        if top.len() == k && !before((s, v), top[k - 1]) {
+            continue;
+        }
+        let at = top.partition_point(|&e| before(e, (s, v)));
+        top.insert(at, (s, v));
+        top.truncate(k);
+    }
+    // every logit was masked (NaN or -inf): no candidate exists. Greedy decoding falls back to token 0, and the
+    // sampled path returns the same one-hot so callers never see a NaN distribution.
+    if top.is_empty() {
+        return (vec![0], vec![1.0]);
+    }
+    // the real candidates come first; the rest are `-inf` padding for a vocabulary shorter than `k`
+    let real = top.len();
+    while top.len() < k {
+        top.push((f32::NEG_INFINITY, 0));
+    }
+    let sel: Vec<f32> = top.iter().map(|e| e.0).collect();
+    let ids: Vec<usize> = top.iter().map(|e| e.1).collect();
+
+    let inv_t = 1.0 / params.temperature;
+    let mut n_keep = k;
+    let mx = sel.iter().copied().fold(sel[0], f32::max);
+    if params.top_p < 1.0 {
+        let mut ex: Vec<f64> = sel
+            .iter()
+            .map(|&l| (f64::from(l) - f64::from(mx)).exp())
+            .collect();
+        let sum: f64 = ex.iter().sum();
+        ex.iter_mut().for_each(|e| *e /= sum);
+        let mut cut = k;
+        let mut cum = 0.0f64;
+        for (i, e) in ex.iter().enumerate() {
+            cum += e;
+            if cum >= f64::from(params.top_p) {
+                cut = i + 1;
+                break;
+            }
+        }
+        let min_keep = params.min_keep.max(0) as usize;
+        if cut < min_keep {
+            cut = min_keep.min(k);
+        }
+        n_keep = cut;
+    }
+    if params.min_p > 0.0 {
+        let thresh = sel[0] + params.min_p.ln();
+        if let Some(i) = sel[..n_keep].iter().position(|&l| l < thresh) {
+            n_keep = i;
+        }
+    }
+    let scaled: Vec<f32> = sel[..n_keep].iter().map(|&l| l * inv_t).collect();
+    // A subnormal temperature makes 1/t infinite, and a large one can overflow a finite logit (either sign). Either
+    // way the softmax below would compute inf - inf (or -inf - -inf) and return a NaN distribution. The limit is
+    // greedy, so pick the best candidate outright. Only the real candidates are checked: the `-inf` padding slots of
+    // a short vocabulary are expected and simply get probability 0.
+    let real_scaled = &scaled[..n_keep.min(real)];
+    if !inv_t.is_finite() || real_scaled.iter().any(|l| !l.is_finite()) {
+        return (vec![ids[0]], vec![1.0]);
+    }
+    let smx = scaled
+        .iter()
+        .copied()
+        .fold(scaled.first().copied().unwrap_or(0.0), f32::max);
+    let mut ex: Vec<f64> = scaled
+        .iter()
+        .map(|&l| (f64::from(l) - f64::from(smx)).exp())
+        .collect();
+    let sum: f64 = ex.iter().sum();
+    ex.iter_mut().for_each(|e| *e /= sum);
+    (ids[..n_keep].to_vec(), ex)
+}
+
+/// The post-chain distribution of one row (S05-R002..R006): the ids the sampler draws from and their probabilities
+/// (f64, summing to 1). This is the list `p` of S06-R021. Greedy decoding (`temperature <= 0`) gives the argmax with
+/// probability 1.
+///
+/// # Errors
+/// Invalid parameters or empty logits.
+pub fn sample_distribution(
+    logits: &[f32],
+    history: &[i32],
+    params: &SamplerParams,
+) -> Result<(Vec<u32>, Vec<f64>), SamplerError> {
+    params.validate()?;
+    if logits.is_empty() {
+        return Err(SamplerError::EmptyVocab);
+    }
+    if params.temperature <= 0.0 {
+        let id = sample_token(logits, history, params, 0)?;
+        return Ok((vec![id], vec![1.0]));
+    }
+    let (ids, ex) = sampled_chain(logits, history, params);
+    Ok((ids.into_iter().map(|i| i as u32).collect(), ex))
+}
+
+/// Picks the next token from one row of logits.
+///
+/// `history` holds the latest tokens (most recent last; `-1` and ids outside the vocabulary are ignored). `row` is added
+/// to `params.counter` to key the random draw, so row `t` of a verify window draws like a single decode at `counter + t`.
+/// The draw is Philox inverse-CDF, or Gumbel-max when `params.gumbel` is set (S05-R010).
+///
+/// # Errors
+/// Invalid parameters or empty logits.
+pub fn sample_token(
+    logits: &[f32],
+    history: &[i32],
+    params: &SamplerParams,
+    row: u64,
+) -> Result<u32, SamplerError> {
+    params.validate()?;
+    let n = logits.len();
+    if n == 0 {
+        return Err(SamplerError::EmptyVocab);
+    }
+    if params.temperature <= 0.0 {
+        // greedy: argmax, lowest index wins ties, NaN never wins
+        let penalised = penalised_logits(logits, history, params);
+        let (mut best, mut bv) = (n, f32::NEG_INFINITY);
+        for v in 0..n {
+            let s = penalised(v);
+            if s > bv {
+                (bv, best) = (s, v);
+            }
+        }
+        return Ok(if best < n { best as u32 } else { 0 });
+    }
+
+    let (ids, ex) = sampled_chain(logits, history, params);
+    let last = ids.last().copied().unwrap_or(0);
+    let draw = params.counter.wrapping_add(row);
+    if params.gumbel {
+        // S05-R010: argmax of p_i / E_i over the kept candidates; the first wins ties (strict `>`), best starts at -1
+        let mut best = -1.0f64;
+        let mut pick = last;
+        for (e, &id) in ex.iter().zip(&ids) {
+            let r = e / gumbel_exp(params.seed, draw, id as u32);
+            if r > best {
+                best = r;
+                pick = id;
+            }
+        }
+        return Ok(pick as u32);
+    }
+    let u = f64::from(philox_uniform(params.seed, draw));
+    let mut pick = last;
+    let mut cum = 0.0f64;
+    for (i, e) in ex.iter().enumerate() {
+        cum += e;
+        if u < cum {
+            pick = ids[i];
+            break;
+        }
+    }
+    Ok(pick as u32)
+}
+
+/// The inverse-CDF pick of the sampler's tail (S05-R007) over the list `(ids, ex)`, drawn with `u` in `[0, 1)`: the
+/// first entry whose cumulative probability passes `u` wins, the last entry on a rounding miss. Exposed for the
+/// coupled drafter (S06-R020/R021), which samples from a list it keeps itself.
+#[must_use]
+pub fn pick_from_distribution(ids: &[u32], ex: &[f64], u: f64) -> u32 {
+    let mut pick = ids.last().copied().unwrap_or(0);
+    let mut cum = 0.0f64;
+    for (i, e) in ex.iter().enumerate() {
+        cum += e;
+        if u < cum {
+            pick = ids[i];
+            break;
+        }
+    }
+    pick
+}
+
+/// Penalty-history rows for a verify window: row `t` is the last `h` tokens of `tail ++ window[..=t]` (most recent last,
+/// `-1` in unused front slots), i.e. exactly the history plain decode counts when it picks the token after `window[t]`.
+#[must_use]
+pub fn penalty_rows(tail: &[i32], window: &[i32], h: usize) -> Vec<Vec<i32>> {
+    (0..window.len())
+        .map(|t| {
+            let avail: Vec<i32> = tail.iter().chain(&window[..=t]).copied().collect();
+            let take = avail.len().min(h);
+            let mut row = vec![-1; h - take];
+            row.extend_from_slice(&avail[avail.len() - take..]);
+            row
+        })
+        .collect()
+}
