@@ -218,10 +218,10 @@ impl McpCfg {
             ("start_timeout_s", self.start_timeout_s),
         ] {
             if let Some(value) = value
-                && !value.is_finite()
+                && !(value.is_finite() && value > 0.0)
             {
                 return Err(ConfigError::Invalid(format!(
-                    "mcp.{key}: expected a finite number of seconds, not {value}"
+                    "mcp.{key}: expected a finite number of seconds above 0, not {value}"
                 )));
             }
         }

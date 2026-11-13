@@ -683,3 +683,15 @@ fn result_text_renders_every_content_block() {
     assert_eq!(result_text(&json!({"structuredContent": null})), "");
     assert_eq!(result_text(&json!({})), "");
 }
+
+// covers S12g-R003
+#[test]
+fn an_absurd_mcp_timeout_is_clamped_before_it_becomes_a_deadline() {
+    let config = Config::from_toml("[mcp]\ntimeout_s = 1e300\nstart_timeout_s = 1e300\n").unwrap();
+    let s = McpSettings::from_config(&config, None).unwrap();
+    let year = Duration::from_secs(365 * 24 * 60 * 60);
+    assert!(s.timeout <= year, "{:?}", s.timeout);
+    assert!(s.start_timeout <= year, "{:?}", s.start_timeout);
+    // `Duration::MAX` used to panic here (on the first tool call), not at config load
+    assert!(Instant::now().checked_add(s.timeout).is_some());
+}

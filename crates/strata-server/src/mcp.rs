@@ -158,8 +158,24 @@ impl Default for McpSettings {
     }
 }
 
+/// The longest MCP deadline (one year). A config value above this is clamped: `Instant + Duration::MAX` panics, so a
+/// large-but-finite `mcp.timeout_s` could otherwise take the server down on the first tool call.
+const MAX_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 fn duration(seconds: f64) -> Duration {
-    Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Duration::ZERO;
+    }
+    Duration::try_from_secs_f64(seconds)
+        .unwrap_or(MAX_TIMEOUT)
+        .min(MAX_TIMEOUT)
+}
+
+/// The instant `timeout` from now, saturated at [`MAX_TIMEOUT`] so no caller can overflow an `Instant` (a panic).
+fn deadline_in(timeout: Duration) -> Instant {
+    Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + MAX_TIMEOUT)
 }
 
 impl McpSettings {
@@ -572,7 +588,7 @@ impl Hub {
 
     /// Waits (at most `timeout` in total) for servers that are still starting.
     pub async fn wait_ready(&self, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_in(timeout);
         loop {
             if self.servers.iter().all(|s| s.status() != Status::Starting) {
                 return;
@@ -1117,7 +1133,7 @@ impl StdioInner {
             self.pending.lock().await.remove(&id);
             return Err(e);
         }
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_in(timeout);
         match wait_response(&mut rx, deadline, cancel).await {
             Ok(Ok(value)) => response_result(value),
             Ok(Err(e)) => Err(e),
@@ -1374,9 +1390,13 @@ impl HttpTransport {
         let inner = Arc::clone(&self.inner);
         let (tx, mut rx) = oneshot::channel();
         tokio::task::spawn_blocking(move || {
-            let _ = tx.send(inner.post(&msg, Some(id), timeout + Duration::from_secs(5)));
+            let _ = tx.send(inner.post(
+                &msg,
+                Some(id),
+                timeout.saturating_add(Duration::from_secs(5)),
+            ));
         });
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_in(timeout);
         match wait_response(&mut rx, deadline, cancel).await {
             Ok(Ok(Some(value))) => response_result(value),
             Ok(Ok(None)) => Err(McpError::Message(
@@ -1738,4 +1758,24 @@ fn commas(n: usize) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::{MAX_TIMEOUT, deadline_in, duration};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn absurd_config_timeouts_are_clamped_and_never_overflow_an_instant() {
+        // `Kind::Num` accepts any finite value > 0: 1e300 used to become `Duration::MAX` and `Instant::now() +` panicked
+        assert_eq!(duration(1.0e300), MAX_TIMEOUT);
+        assert_eq!(duration(f64::MAX), MAX_TIMEOUT);
+        assert_eq!(duration(0.0), Duration::ZERO);
+        assert_eq!(duration(-5.0), Duration::ZERO);
+        assert_eq!(duration(f64::NAN), Duration::ZERO);
+        assert_eq!(duration(0.5), Duration::from_millis(500));
+        let deadline = deadline_in(MAX_TIMEOUT);
+        assert!(deadline > Instant::now());
+        assert!(deadline <= Instant::now() + MAX_TIMEOUT + Duration::from_secs(1));
+    }
 }
