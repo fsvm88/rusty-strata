@@ -1,0 +1,45 @@
+[package]
+name = "strata-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+# A separate workspace: `cargo fuzz` builds with nightly and libFuzzer, which the main workspace and its CI gate
+# (stable 1.98) must not require. The parent `Cargo.toml` lists its members explicitly, so this crate is not part of
+# `cargo test --workspace`.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+strata-gguf = { path = "../crates/strata-gguf" }
+strata-tok = { path = "../crates/strata-tok" }
+
+[[bin]]
+name = "gguf_parse"
+path = "fuzz_targets/gguf_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tokenizer_vocab"
+path = "fuzz_targets/tokenizer_vocab.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quant_blocks"
+path = "fuzz_targets/quant_blocks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gen_corpus"
+path = "src/bin/gen_corpus.rs"
+test = false
+doc = false
+bench = false

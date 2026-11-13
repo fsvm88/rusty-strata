@@ -1,0 +1,23 @@
+# cargo-fuzz targets
+
+Coverage-guided fuzzing for the two parsers that see untrusted bytes (spec S01-R008, S02), plus the block
+dequantisers. This is local tooling: it needs a nightly toolchain and `cargo-fuzz`, so it is **not** part of
+`scripts/ci.sh` (which stays on stable 1.98). The seeded mutation harness in
+`crates/strata-gguf/tests/hostile.rs` still runs 6,000+ cases in every CI run.
+
+```sh
+rustup toolchain install nightly
+cargo install cargo-fuzz --locked
+cd fuzz
+cargo +nightly run --bin gen_corpus   # valid seeds; the corpora themselves are ignored by git
+
+cargo +nightly fuzz run gguf_parse          # container reader, tensor data, dequantised rows
+cargo +nightly fuzz run tokenizer_vocab     # vocabulary loaders, encode/decode
+cargo +nightly fuzz run quant_blocks        # every block type on arbitrary bytes
+```
+
+Useful flags: `-- -runs=100000`, `-- -max_total_time=60`, `-j N`. A crash is saved under
+`fuzz/artifacts/<target>/`; reproduce it with `cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<file>`.
+
+The targets are deliberately bounded per input (64 tensors, 65,536-wide rows, 64 blocks, 256 token ids) so a fuzz
+iteration stays cheap; the parsers themselves have the same caps as the library (32 MiB arrays, a 10,000-layer limit).
