@@ -166,15 +166,38 @@ pub fn stop(dir: &Path, port: Option<u16>, timeout: Duration) -> std::io::Result
         .filter(|s| port.is_none_or(|p| p == s.port))
     {
         let pid = s.pid as libc::pid_t;
-        // SAFETY: plain signal delivery to a pid we validated against its recorded start time.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
+        // A failed signal delivery means the state would be wrong to drop: an EPERM pid is alive and still listening,
+        // and removing its file would hide it from status/stop/update. ESRCH is fine (it exited on its own).
+        let signal = |sig: libc::c_int| -> std::io::Result<()> {
+            // SAFETY: plain signal delivery to a pid we validated against its recorded start time.
+            if unsafe { libc::kill(pid, sig) } == 0 {
+                return Ok(());
+            }
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ESRCH) {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        };
+        signal(libc::SIGTERM)?;
         let deadline = Instant::now() + timeout;
         while is_alive(s.pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
         if is_alive(s.pid) {
-            // SAFETY: as above.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            signal(libc::SIGKILL)?;
+            // SIGKILL can be pending on a task in uninterruptible sleep: do not report it stopped, and keep its state
+            let kill_deadline = Instant::now() + Duration::from_secs(5);
+            while is_alive(s.pid) && Instant::now() < kill_deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if is_alive(s.pid) {
+                return Err(std::io::Error::other(format!(
+                    "pid {} on port {} did not exit after SIGKILL; its state file was kept",
+                    s.pid, s.port
+                )));
+            }
         }
         match fs::remove_file(file_of(dir, s.port)) {
             Ok(()) => {}

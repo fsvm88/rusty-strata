@@ -400,6 +400,41 @@ fn models_pull_checksum_mismatch_is_a_failure_and_keeps_no_file() {
 
 // covers S14-R013
 #[test]
+fn a_bare_split_model_name_counts_every_shard() {
+    let h = home();
+    let a = support::tiny_model(h.path(), "big-00001-of-00002.gguf", 5);
+    let b = support::tiny_model(h.path(), "big-00002-of-00002.gguf", 6);
+    let total = std::fs::metadata(&a).unwrap().len() + std::fs::metadata(&b).unwrap().len();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_strata"))
+        .current_dir(h.path())
+        .args([
+            "doctor",
+            "--model",
+            "big-00001-of-00002.gguf",
+            "--output",
+            "json",
+        ])
+        .env("HOME", h.path())
+        .env("XDG_DATA_HOME", h.path().join("data"))
+        .env("XDG_CONFIG_HOME", h.path().join("cfg"))
+        .env("XDG_RUNTIME_DIR", h.path().join("run"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(
+        v["models"][0]["size_bytes"], total,
+        "a bare name must be resolved before grouping: {v}"
+    );
+}
+
+// covers S14-R013
+#[test]
 fn doctor_reports_the_machine_and_checks_a_named_model() {
     let h = home();
     let port = closed_port();

@@ -2,6 +2,9 @@
 //!
 //! Bytes go to `<name>.partial`, which is locked while written (`flock`, released if the process dies), resumed with
 //! an HTTP `Range` request, checked against the expected size and sha256, and renamed into place only when complete.
+//! The validator of the file the partial bytes came from (`ETag`, else `Last-Modified`) is kept in
+//! `<name>.partial.meta`; a resume sends it as `If-Range` and refuses a 206 that carries another one, so two versions
+//! of a file are never stitched together.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -85,6 +88,15 @@ pub enum DownloadError {
         /// Digest of the file.
         found: String,
     },
+    /// The server declared no size and no checksum was given: a short body cannot be told from a complete file.
+    #[error(
+        "the server did not declare the file size and no checksum was given, so {got} bytes cannot be verified; \
+         the bytes were kept as a partial file (pass --sha256, or use a catalog entry with a size)"
+    )]
+    Unverified {
+        /// Bytes received.
+        got: u64,
+    },
     /// Disk error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -148,6 +160,40 @@ fn sha256_of(f: &mut File) -> std::io::Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// The validator of a response: a strong ETag, else `Last-Modified`. Only printable ASCII is kept, so the value can be
+/// stored and sent back as a header without carrying control characters.
+fn validator(header: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let clean = |v: String| {
+        (v.len() <= 256 && v.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))).then_some(v)
+    };
+    let etag = header("etag").filter(|e| !e.trim_start().starts_with("W/"));
+    etag.and_then(clean)
+        .or_else(|| header("last-modified").and_then(clean))
+}
+
+/// The validator stored beside a partial download, if any.
+fn read_validator(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// Records (or clears) the validator beside the partial file, atomically.
+fn write_validator(path: &Path, v: Option<&str>) -> std::io::Result<()> {
+    match v {
+        Some(v) => {
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, v)?;
+            std::fs::rename(&tmp, path)
+        }
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        },
+    }
+}
+
 /// `bytes START-END/TOTAL` or `bytes */TOTAL`: (start, total).
 fn content_range(v: &str) -> Option<(Option<u64>, Option<u64>)> {
     let rest = v.trim().strip_prefix("bytes")?.trim();
@@ -205,12 +251,20 @@ pub fn pull(
         .timeout_global(None)
         .build()
         .into();
+    // The validator of the file the partial bytes came from (S16-R004). A resume asks with `If-Range`, and a 206 that
+    // carries another one is refused, so two versions of a file are never stitched together.
+    let meta = p.dir.join(format!("{name}.partial.meta"));
+    let mut stored = read_validator(&meta);
     let mut have = file.metadata()?.len();
     let mut retried = false;
+    let mut stale_retried = false;
     let (total, done) = loop {
         let mut req = agent.get(p.url);
         if have > 0 {
             req = req.header("Range", format!("bytes={have}-"));
+            if let Some(v) = &stored {
+                req = req.header("If-Range", v.as_str());
+            }
         }
         let resp = req.call().map_err(|e| DownloadError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
@@ -232,6 +286,26 @@ pub fn pull(
                         "the server resumed at the wrong place".into(),
                     ));
                 }
+                // a server that ignores `If-Range` still tells us which file this body belongs to
+                let now = validator(&header);
+                if stored.is_some() && now.as_deref() != stored.as_deref() {
+                    if stale_retried {
+                        return Err(DownloadError::Http(
+                            "the server's file kept changing while resuming; try again later"
+                                .into(),
+                        ));
+                    }
+                    stale_retried = true;
+                    have = 0;
+                    stored = now;
+                    write_validator(&meta, stored.as_deref())?;
+                    file.set_len(0)?;
+                    continue;
+                }
+                if stored.is_none() {
+                    stored = now;
+                    write_validator(&meta, stored.as_deref())?;
+                }
                 let total = total.or_else(|| length.map(|l| l + have));
                 preflight(p, total, have)?;
                 file.seek(SeekFrom::Start(have))?;
@@ -242,6 +316,8 @@ pub fn pull(
                 // the server ignored the range (or there was none): start from the beginning. Check the space first:
                 // emptying a long partial before a NoSpace error would throw away the progress for nothing.
                 preflight(p, length, 0)?;
+                stored = validator(&header);
+                write_validator(&meta, stored.as_deref())?;
                 file.set_len(0)?;
                 file.seek(SeekFrom::Start(0))?;
                 let mut reader = resp.into_body().into_reader();
@@ -271,12 +347,18 @@ pub fn pull(
             expected: t,
         });
     }
+    // A close-delimited body has no length: EOF looks the same whether the file ended or the connection did. Without a
+    // size or digest the bytes cannot be verified, so this is an error, not a "downloaded" model file.
+    if total.is_none() && p.expected_size.is_none() && p.sha256.is_none() {
+        return Err(DownloadError::Unverified { got: done });
+    }
     file.flush()?;
     if let Some(expected) = p.expected_size
         && done != expected
     {
         drop(file);
         std::fs::remove_file(&partial)?;
+        let _ = std::fs::remove_file(&meta);
         return Err(DownloadError::Size {
             expected,
             found: done,
@@ -287,6 +369,7 @@ pub fn pull(
         if !found.eq_ignore_ascii_case(expected.trim()) {
             drop(file);
             std::fs::remove_file(&partial)?;
+            let _ = std::fs::remove_file(&meta);
             return Err(DownloadError::Hash {
                 expected: expected.trim().to_ascii_lowercase(),
                 found,
@@ -295,6 +378,7 @@ pub fn pull(
     }
     file.sync_all()?;
     std::fs::rename(&partial, &dest)?;
+    let _ = std::fs::remove_file(&meta);
     File::open(p.dir)?.sync_all()?;
     progress(done, total);
     Ok(dest)

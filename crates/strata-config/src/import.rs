@@ -156,6 +156,11 @@ pub fn from_upstream_json(text: &str) -> Result<Imported, ConfigError> {
         }
     }
     import_mcp(&obj, &mut doc, &mut warnings)?;
+    // Every DIRECT candidate was trial-parsed, but the MCP block is appended afterwards: validate the finished document
+    // so `config import` never writes a file the server refuses to load.
+    let toml = doc.to_string();
+    Config::from_toml(&toml)
+        .map_err(|e| ConfigError::Invalid(format!("the imported config is not valid: {e}")))?;
     let known: std::collections::BTreeSet<&str> = DIRECT
         .iter()
         .map(|(u, _)| *u)
@@ -181,10 +186,7 @@ pub fn from_upstream_json(text: &str) -> Result<Imported, ConfigError> {
     if obj.get("api_key").is_some_and(|v| !v.is_null()) {
         warnings.push("the config now holds an API key: save it with chmod 600 (or move it to an environment variable and use server.api_key_env)".into());
     }
-    Ok(Imported {
-        toml: doc.to_string(),
-        warnings,
-    })
+    Ok(Imported { toml, warnings })
 }
 
 fn mcp_error(message: String) -> ConfigError {

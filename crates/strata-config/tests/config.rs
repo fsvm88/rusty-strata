@@ -1074,12 +1074,16 @@ fn mcp_config_file_merges_over_the_toml_and_is_validated() {
     )
     .unwrap();
     let c = Config::from_toml(
-        "[mcp.servers.a]\ncommand = \"from-toml\"\n\n[mcp.servers.c]\ncommand = \"c\"\n",
+        "[mcp.servers.a]\ncommand = \"from-toml\"\n\n[mcp.servers.c]\ncommand = \"c\"\n\n[mcp.servers.off]\ncommand = \"to-be-disabled\"\n",
     )
     .unwrap();
     let r = c.mcp.resolved(Some(&path)).unwrap();
     let names: Vec<&str> = r.servers.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(names, ["a", "b", "c"]);
+    assert_eq!(
+        names,
+        ["a", "b", "c"],
+        "the file's disabled entry overrides the same-named TOML server"
+    );
     let a = &r.servers[0].1;
     assert_eq!(a.command.as_deref(), Some("from-file")); // the file wins a name clash
     assert_eq!(a.args, ["1"]);
@@ -1093,7 +1097,8 @@ fn mcp_config_file_merges_over_the_toml_and_is_validated() {
     .unwrap();
     let r = c.mcp.resolved(Some(&path)).unwrap();
     let names: Vec<&str> = r.servers.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(names, ["a", "c", "new"]);
+    // `off` is back: the file no longer disables it, and the TOML server itself is enabled
+    assert_eq!(names, ["a", "c", "new", "off"]);
 
     // every bad file names the path
     for text in [

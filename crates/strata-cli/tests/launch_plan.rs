@@ -255,6 +255,93 @@ fn threads_flag_is_reported_by_the_plan_and_zero_is_refused() {
     assert!(err.contains("--threads 0"), "{err}");
 }
 
+// covers S14-R005
+#[test]
+fn the_plan_honours_the_config_and_set_context_instead_of_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = tiny_model(dir.path());
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, "[model]\ncontext = 32768\n").unwrap();
+    let state = dir.path().join("state");
+    let (code, out, err) = launch(
+        &[
+            "--model",
+            m.to_str().unwrap(),
+            "--config",
+            cfg.to_str().unwrap(),
+            "--plan",
+            "--output",
+            "json",
+        ],
+        &state,
+    );
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["context"], 32_768, "the config's model.context is used");
+
+    let (code, out, err) = launch(
+        &[
+            "--model",
+            m.to_str().unwrap(),
+            "--config",
+            cfg.to_str().unwrap(),
+            "--set",
+            "model.context=16384",
+            "--plan",
+            "--output",
+            "json",
+        ],
+        &state,
+    );
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["context"], 16_384, "--set wins over the file");
+
+    let (code, out, err) = launch(
+        &[
+            "--model",
+            m.to_str().unwrap(),
+            "--config",
+            cfg.to_str().unwrap(),
+            "--set",
+            "model.context=16384",
+            "--context",
+            "8k",
+            "--plan",
+            "--output",
+            "json",
+        ],
+        &state,
+    );
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["context"], 8192, "the flag wins over both");
+}
+
+// covers S14-R005
+#[test]
+fn serve_refuses_zero_context_before_loading_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = tiny_model(dir.path());
+    for context in ["0", "1073741825"] {
+        let o = Command::new(env!("CARGO_BIN_EXE_strata"))
+            .args([
+                "serve",
+                "--model",
+                m.to_str().unwrap(),
+                "--context",
+                context,
+                "--port",
+                "18559",
+            ])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(2), "{context}: {err}");
+        assert!(err.contains("--context"), "{context}: {err}");
+    }
+}
+
 // covers S13-R010
 #[test]
 fn serve_refuses_zero_threads_before_loading_anything() {

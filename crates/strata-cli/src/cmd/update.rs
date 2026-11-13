@@ -135,9 +135,7 @@ pub(crate) fn update_cmd(a: &UpdateArgs) -> Result<(), CliError> {
             live.join(", ")
         )));
     }
-    for step in &steps {
-        update::apply_step(step, step.dst.ends_with("bin/strata")).map_err(CliError::Engine)?;
-    }
+    update::apply_all(&steps).map_err(CliError::Engine)?;
     if json {
         println!(
             "{}",

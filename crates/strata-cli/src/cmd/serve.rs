@@ -85,6 +85,18 @@ pub(crate) fn serve(
     let context = context
         .or_else(|| cfg.and_then(|c| c.model.context).map(|n| n as usize))
         .unwrap_or(8192);
+    // A zero (or absurd) context binds a server that refuses every request; the flag is the one source the config's
+    // own `>= 1` validation does not cover.
+    if context == 0 {
+        return Err(CliError::Usage(
+            "--context 0: give at least 1 token (for example 8192 or 8k)".into(),
+        ));
+    }
+    if context > 1 << 30 {
+        return Err(CliError::Usage(
+            "--context: at most 1 Gi tokens (1073741824)".into(),
+        ));
+    }
     let name = name.or_else(|| cfg.and_then(|c| c.model.name.clone()));
     let api_key = match (api_key, cfg) {
         (Some(k), _) if k.trim().is_empty() => {

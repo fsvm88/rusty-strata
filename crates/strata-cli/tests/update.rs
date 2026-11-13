@@ -8,9 +8,13 @@ use sha2::{Digest, Sha256};
 use strata_cli::runstate::RunState;
 use strata_cli::update::{default_prefix, is_release_tarball, newest_tarball};
 
-const FILES: [(&str, &[u8]); 5] = [
+const FILES: [(&str, &[u8]); 9] = [
     ("data/draft_vocab.bin", b"vocab"),
     ("data/expert-profile.bin", b"profile"),
+    ("data/draft_vocab_en.bin", b"vocab en"),
+    ("data/draft_vocab_fr.bin", b"vocab fr"),
+    ("data/draft_vocab_cyrillic.bin", b"vocab cyrillic"),
+    ("data/expert-profile-coder.bin", b"profile coder"),
     ("data/README.md", b"readme"),
     ("THIRD_PARTY_NOTICES.md", b"notices"),
     ("RELEASE.md", b"release"),
@@ -237,6 +241,11 @@ fn yes_installs_the_files_and_keeps_the_previous_binary_as_bak() {
         b"vocab"
     );
     assert_eq!(
+        std::fs::read(prefix.join("share/strata/data/expert-profile-coder.bin")).unwrap(),
+        b"profile coder",
+        "the extra upstream assets are installed too"
+    );
+    assert_eq!(
         std::fs::read(prefix.join("share/strata/RELEASE.md")).unwrap(),
         b"release"
     );
@@ -271,6 +280,71 @@ fn yes_installs_the_files_and_keeps_the_previous_binary_as_bak() {
         .filter(|n| n.ends_with(".new"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+// covers S14-R025
+#[test]
+fn a_failed_commit_restores_every_file_already_replaced() {
+    let work = tempfile::tempdir().unwrap();
+    let prefix = work.path().join("prefix");
+    let v1 = make_release(work.path(), "0.3.0-x86_64-linux", b"binary v1", None);
+    let v2 = make_release(work.path(), "0.4.0-x86_64-linux", b"binary v2", None);
+    let run = |t: &Path| {
+        strata(
+            &[
+                "update",
+                "--from",
+                t.to_str().unwrap(),
+                "--prefix",
+                prefix.to_str().unwrap(),
+                "--yes",
+            ],
+            &[],
+        )
+    };
+    let o = run(&v1);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // A later destination is a directory, so the commit fails after the binary and five data files are already in
+    // place: the rollback must restore all of them from their `.bak` copies.
+    let blocked = prefix.join("share/strata/data/expert-profile-coder.bin");
+    std::fs::remove_file(&blocked).unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    let o = run(&v2);
+    assert_ne!(
+        o.status.code(),
+        Some(0),
+        "an install that cannot put every file in place must fail"
+    );
+    for (src, bytes) in FILES {
+        let (_, dst) = strata_cli::update::INSTALL_FILES
+            .iter()
+            .find(|(s, _)| *s == src)
+            .unwrap_or_else(|| panic!("{src} is not an install file"));
+        if *dst == "share/strata/data/expert-profile-coder.bin" {
+            assert!(prefix.join(dst).is_dir(), "the blocking entry stays");
+            continue;
+        }
+        let got =
+            std::fs::read(prefix.join(dst)).unwrap_or_else(|e| panic!("{dst} (from {src}): {e}"));
+        assert_eq!(got, bytes, "{dst} must be back to the previous release");
+    }
+    assert_eq!(
+        std::fs::read(prefix.join("bin/strata")).unwrap(),
+        b"binary v1"
+    );
+    assert!(
+        !prefix.join("bin/.strata.new").exists(),
+        "the staged temporary file is removed"
+    );
+    assert!(
+        !prefix.join("bin/strata.bak").exists(),
+        "a restored file consumes its backup"
+    );
 }
 
 // covers S14-R025

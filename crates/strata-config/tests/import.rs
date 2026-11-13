@@ -209,3 +209,14 @@ fn bad_mcp_entries_are_import_errors() {
     assert!(c.mcp.servers["off"].disabled);
     assert!(c.mcp.resolved(None).unwrap().servers.is_empty());
 }
+
+// covers S13-R003
+#[test]
+fn an_mcp_url_the_server_would_refuse_is_never_written() {
+    // the MCP block is appended after the per-key trial parse; the finished document must still load
+    let err = from_upstream_json(
+        r#"{"model_name": "m", "mcp_servers": {"x": {"url": "ftp://example.test/x"}}}"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("http"), "{err}");
+}

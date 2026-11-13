@@ -249,6 +249,12 @@ impl McpCfg {
                 servers.insert(name, server);
             }
         }
+        // An entry the external file disables overrides (and removes) a same-named TOML server, so the file's
+        // `disabled` flag is not silently ignored on a name clash.
+        servers.retain(|_, server| !server.disabled);
+        for (name, server) in &servers {
+            server.validate(name)?;
+        }
         Ok(ResolvedMcp {
             timeout_s: self.timeout_s.unwrap_or(DEFAULT_TIMEOUT_S),
             start_timeout_s: self.start_timeout_s.unwrap_or(DEFAULT_START_TIMEOUT_S),
@@ -421,10 +427,8 @@ pub fn read_file(path: &Path) -> Result<BTreeMap<String, McpServerCfg>, ConfigEr
     };
     let mut out = BTreeMap::new();
     for (name, value) in entries {
-        let server = file_server(name, value, path)?;
-        if !server.disabled {
-            out.insert(name.clone(), server);
-        }
+        // disabled entries are kept so they can override (remove) a same-named TOML server; `resolved` drops them
+        out.insert(name.clone(), file_server(name, value, path)?);
     }
     Ok(out)
 }

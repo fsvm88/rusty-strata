@@ -243,10 +243,6 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     let threads_text = a
         .threads
         .map_or_else(|| "auto".to_owned(), |n| n.to_string());
-    let context = match &a.context {
-        Some(c) => strata_cli::launch::parse_context(c).map_err(CliError::Usage)?,
-        None => pv.and_then(|p| p.context).unwrap_or(8192),
-    };
     let access_name = a
         .access
         .clone()
@@ -257,6 +253,32 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         .config
         .clone()
         .or_else(|| pv.and_then(|p| p.config.clone()));
+    // The config file and `--set` overrides reach `serve` too, so their `model.context` must be part of the context
+    // this command plans with (otherwise the default would silently override a config that fits the machine's RAM).
+    let config_context = match &config_arg {
+        Some(path) => {
+            strata_config::ConfigFile::open(path)
+                .map_err(CliError::Config)?
+                .config()
+                .model
+                .context
+        }
+        None => None,
+    };
+    let set_context = a.sets.iter().find_map(|item| {
+        let (name, raw) = item.split_once('=')?;
+        (name.trim() == "model.context")
+            .then(|| raw.trim().trim_matches('"').parse::<u64>().ok())
+            .flatten()
+    });
+    let context = match &a.context {
+        Some(c) => strata_cli::launch::parse_context(c).map_err(CliError::Usage)?,
+        None => pv
+            .and_then(|p| p.context)
+            .or(set_context)
+            .or(config_context)
+            .unwrap_or(8192),
+    };
     let running = read_all(&dir, &is_alive);
     if a.status {
         if running.is_empty() {

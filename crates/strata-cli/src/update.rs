@@ -11,12 +11,28 @@ use sha2::{Digest, Sha256};
 
 /// The files of a release that an install puts in place, relative to the release directory, with where each goes
 /// relative to the prefix (S14-R025, the same set `scripts/install.sh` installs).
-pub const INSTALL_FILES: [(&str, &str); 6] = [
+pub const INSTALL_FILES: [(&str, &str); 10] = [
     ("strata", "bin/strata"),
     ("data/draft_vocab.bin", "share/strata/data/draft_vocab.bin"),
     (
         "data/expert-profile.bin",
         "share/strata/data/expert-profile.bin",
+    ),
+    (
+        "data/draft_vocab_en.bin",
+        "share/strata/data/draft_vocab_en.bin",
+    ),
+    (
+        "data/draft_vocab_fr.bin",
+        "share/strata/data/draft_vocab_fr.bin",
+    ),
+    (
+        "data/draft_vocab_cyrillic.bin",
+        "share/strata/data/draft_vocab_cyrillic.bin",
+    ),
+    (
+        "data/expert-profile-coder.bin",
+        "share/strata/data/expert-profile-coder.bin",
     ),
     ("data/README.md", "share/strata/data/README.md"),
     (
@@ -286,22 +302,38 @@ pub fn default_prefix(exe: &Path) -> Option<PathBuf> {
     exe.parent()?.parent().map(Path::to_path_buf)
 }
 
-/// Copies `step.src` to `step.dst` through a temporary file in the same directory and a rename, so a reader never sees
-/// half a file. An existing destination is first copied to `<dst>.bak`. Executables keep mode 0755.
-///
-/// # Errors
-/// Any filesystem error, with the path it concerns.
-pub fn apply_step(step: &Step, executable: bool) -> Result<(), String> {
+/// A step whose new file is written but not yet in place.
+struct Staged<'a> {
+    step: &'a Step,
+    tmp: PathBuf,
+    /// Where the previous file was kept, when there was one.
+    bak: Option<PathBuf>,
+    installed: bool,
+}
+
+fn paths(step: &Step) -> Result<(PathBuf, PathBuf), String> {
+    let dir = step
+        .dst
+        .parent()
+        .ok_or_else(|| format!("{} has no directory", step.dst.display()))?;
+    let name = step
+        .dst
+        .file_name()
+        .ok_or_else(|| format!("{} has no file name", step.dst.display()))?;
+    Ok((
+        dir.join(format!(".{}.new", name.to_string_lossy())),
+        dir.join(format!("{}.bak", name.to_string_lossy())),
+    ))
+}
+
+/// Writes `step.src` to its temporary file in the destination directory (not yet in place), so a reader never sees
+/// half a file. Executables keep mode 0755.
+fn stage<'a>(step: &'a Step, tmp: PathBuf) -> Result<Staged<'a>, String> {
     let dir = step
         .dst
         .parent()
         .ok_or_else(|| format!("{} has no directory", step.dst.display()))?;
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let name = step
-        .dst
-        .file_name()
-        .ok_or_else(|| format!("{} has no file name", step.dst.display()))?;
-    let tmp = dir.join(format!(".{}.new", name.to_string_lossy()));
     if !fs::symlink_metadata(&step.src)
         .map(|m| m.file_type().is_file())
         .unwrap_or(false)
@@ -312,7 +344,7 @@ pub fn apply_step(step: &Step, executable: bool) -> Result<(), String> {
         ));
     }
     fs::copy(&step.src, &tmp).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    if executable {
+    if step.dst.ends_with("bin/strata") {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -320,14 +352,97 @@ pub fn apply_step(step: &Step, executable: bool) -> Result<(), String> {
                 .map_err(|e| format!("cannot set the mode of {}: {e}", tmp.display()))?;
         }
     }
-    if step.dst.exists() {
-        let bak = dir.join(format!("{}.bak", name.to_string_lossy()));
-        fs::copy(&step.dst, &bak).map_err(|e| format!("cannot keep {}: {e}", bak.display()))?;
-    }
-    fs::rename(&tmp, &step.dst).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("cannot put {} in place: {e}", step.dst.display())
+    Ok(Staged {
+        step,
+        tmp,
+        bak: None,
+        installed: false,
     })
+}
+
+/// Keeps the old destination in `<dst>.bak` and renames the staged file into place.
+fn install(staged: &mut Staged<'_>) -> Result<(), String> {
+    if staged.step.dst.exists() {
+        let (_, bak) = paths(staged.step)?;
+        fs::copy(&staged.step.dst, &bak)
+            .map_err(|e| format!("cannot keep {}: {e}", bak.display()))?;
+        staged.bak = Some(bak);
+    }
+    fs::rename(&staged.tmp, &staged.step.dst)
+        .map_err(|e| format!("cannot put {} in place: {e}", staged.step.dst.display()))?;
+    staged.installed = true;
+    Ok(())
+}
+
+/// Puts a step's previous file back after a failed install, or removes the new file when there was none. `false`
+/// means the previous file could not be restored.
+fn restore(staged: &mut Staged<'_>) -> bool {
+    let ok = if let Some(bak) = staged.bak.take() {
+        fs::rename(&bak, &staged.step.dst).is_ok()
+    } else if staged.installed {
+        fs::remove_file(&staged.step.dst).is_ok()
+    } else {
+        true
+    };
+    let _ = fs::remove_file(&staged.tmp);
+    staged.installed = false;
+    ok
+}
+
+/// A single file through a temporary file and a rename; see [`apply_all`]. An existing destination is kept as
+/// `<dst>.bak`.
+///
+/// # Errors
+/// Any filesystem error, with the path it concerns.
+pub fn apply_step(step: &Step, _executable: bool) -> Result<(), String> {
+    let (tmp, _) = paths(step)?;
+    let mut staged = stage(step, tmp)?;
+    install(&mut staged)
+}
+
+/// Installs every step, staging all new files before replacing any of them (S14-R025). A failure while staging changes
+/// nothing; a failure while committing restores the files already replaced from their `.bak`, so an update cannot
+/// leave half a new release in place.
+///
+/// # Errors
+/// The first filesystem error, with a note when a file could not be restored.
+pub fn apply_all(steps: &[Step]) -> Result<(), String> {
+    let mut staged = Vec::with_capacity(steps.len());
+    for step in steps {
+        let (tmp, _) = paths(step)?;
+        match stage(step, tmp) {
+            Ok(s) => staged.push(s),
+            Err(e) => {
+                for s in &staged {
+                    let _ = fs::remove_file(&s.tmp);
+                }
+                return Err(e);
+            }
+        }
+    }
+    for i in 0..staged.len() {
+        if let Err(e) = install(&mut staged[i]) {
+            let mut unrestored = Vec::new();
+            for s in staged.iter_mut().take(i + 1).rev() {
+                if (s.bak.is_some() || s.installed) && !restore(s) {
+                    unrestored.push(format!("{}.bak", s.step.dst.display()));
+                }
+                let _ = fs::remove_file(&s.tmp);
+            }
+            for s in staged.iter_mut().skip(i + 1) {
+                let _ = fs::remove_file(&s.tmp);
+            }
+            return Err(if unrestored.is_empty() {
+                e
+            } else {
+                format!(
+                    "{e}; could not restore {} (the previous copy is kept there)",
+                    unrestored.join(", ")
+                )
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Names of the live launches in `state_dir`, for the refusal sentence (S14-R025).
@@ -500,6 +615,43 @@ pub fn check_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restored_step_gets_the_previous_file_back_and_loses_its_backup() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src");
+        let dst = d.path().join("dst");
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+        let step = Step {
+            src,
+            dst: dst.clone(),
+        };
+        let (tmp, _) = paths(&step).unwrap();
+        let mut staged = stage(&step, tmp).unwrap();
+        install(&mut staged).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        assert!(d.path().join("dst.bak").exists());
+        assert!(restore(&mut staged), "the previous file is restored");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"old");
+        assert!(
+            !d.path().join("dst.bak").exists(),
+            "a failed install consumes the backup it restores from"
+        );
+
+        // no previous destination: the new file is removed instead
+        let fresh = d.path().join("fresh");
+        let step = Step {
+            src: d.path().join("src"),
+            dst: fresh.clone(),
+        };
+        let (tmp, _) = paths(&step).unwrap();
+        let mut staged = stage(&step, tmp).unwrap();
+        install(&mut staged).unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"new");
+        assert!(restore(&mut staged));
+        assert!(!fresh.exists(), "a new file is removed when its step fails");
+    }
 
     #[test]
     fn a_downgrade_or_an_unordered_pair_needs_force() {

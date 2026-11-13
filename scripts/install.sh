@@ -20,6 +20,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 tar -xzf "$tarball" -C "$tmp"
 dir=$(ls -d "$tmp"/strata-*)
+# the tarball carries its own sums: a truncated or edited file is refused before anything is installed
+(cd "$dir" && sha256sum -c --quiet SHA256SUMS)
 install -Dm755 "$dir/strata" "$prefix/bin/strata"
 install -d "$prefix/share/strata/data"
 install -m644 "$dir"/data/*.bin "$dir/data/README.md" "$prefix/share/strata/data/"

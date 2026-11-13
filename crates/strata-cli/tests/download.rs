@@ -14,34 +14,48 @@ struct Behaviour {
     /// Bytes to send on the first response before the connection is dropped.
     cut_first_after: Option<usize>,
     status: Option<u16>,
+    /// Sent as the `ETag` of every response.
+    etag: Option<&'static str>,
+    /// Answer a mismatching `If-Range` with the whole file (a conforming server); `false` ignores the header.
+    honor_if_range: bool,
+    /// Send no `Content-Length` (an HTTP/1.0-style close-delimited body).
+    omit_length: bool,
 }
 
 struct Server {
     url: String,
     ranges: Arc<Mutex<Vec<Option<String>>>>,
+    if_ranges: Arc<Mutex<Vec<Option<String>>>>,
 }
 
 fn serve(data: Vec<u8>, b: Behaviour) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/models/tiny.gguf", listener.local_addr().unwrap());
     let ranges = Arc::new(Mutex::new(Vec::new()));
+    let if_ranges = Arc::new(Mutex::new(Vec::new()));
     let seen = ranges.clone();
+    let seen_if = if_ranges.clone();
     std::thread::spawn(move || {
         let mut first = true;
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut range = None;
+            let mut if_range = None;
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
                     break;
                 }
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("range:") {
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("range:") {
                     range = Some(v.trim().to_owned());
+                } else if let Some(v) = lower.strip_prefix("if-range:") {
+                    if_range = Some(v.trim().to_owned());
                 }
             }
             seen.lock().unwrap().push(range.clone());
+            seen_if.lock().unwrap().push(if_range.clone());
             if let Some(code) = b.status {
                 let _ = write!(
                     stream,
@@ -49,28 +63,40 @@ fn serve(data: Vec<u8>, b: Behaviour) -> Server {
                 );
                 continue;
             }
-            let start = match (&range, b.ignore_range) {
-                (Some(r), false) => r
-                    .trim_start_matches("bytes=")
-                    .trim_end_matches('-')
-                    .parse::<usize>()
-                    .unwrap_or(0),
-                _ => 0,
+            let changed = match (&if_range, b.etag) {
+                (Some(v), Some(e)) => v != e,
+                _ => false,
+            };
+            // a conforming server returns the whole (new) file when If-Range does not match
+            let start = if changed && b.honor_if_range {
+                0
+            } else {
+                match (&range, b.ignore_range) {
+                    (Some(r), false) => r
+                        .trim_start_matches("bytes=")
+                        .trim_end_matches('-')
+                        .parse::<usize>()
+                        .unwrap_or(0),
+                    _ => 0,
+                }
             };
             let body = &data[start..];
+            let etag = b.etag.map_or(String::new(), |e| format!("etag: {e}\r\n"));
+            let length = if b.omit_length {
+                String::new()
+            } else {
+                format!("content-length: {}\r\n", body.len())
+            };
             let head = if start > 0 {
                 format!(
-                    "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes {start}-{}/{}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes {start}-{}/{}\r\n{length}connection: close\r\n\r\n",
                     data.len() - 1,
                     data.len(),
-                    body.len()
                 )
             } else {
-                format!(
-                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                    body.len()
-                )
+                format!("HTTP/1.1 200 OK\r\n{length}connection: close\r\n\r\n")
             };
+            let head = head.replacen("content-length", &format!("{etag}content-length"), 1);
             let _ = stream.write_all(head.as_bytes());
             let send = if first {
                 b.cut_first_after.unwrap_or(body.len()).min(body.len())
@@ -86,7 +112,11 @@ fn serve(data: Vec<u8>, b: Behaviour) -> Server {
             let _ = reader.read(&mut sink);
         }
     });
-    Server { url, ranges }
+    Server {
+        url,
+        ranges,
+        if_ranges,
+    }
 }
 
 fn data() -> Vec<u8> {
@@ -162,6 +192,7 @@ fn an_interrupted_download_resumes_with_a_range_request() {
         d.clone(),
         Behaviour {
             cut_first_after: Some(100_000),
+            etag: Some("\"v1\""),
             ..Behaviour::default()
         },
     );
@@ -177,11 +208,93 @@ fn an_interrupted_download_resumes_with_a_range_request() {
             .len(),
         100_000
     );
+    assert_eq!(
+        std::fs::read(dir.path().join("tiny.gguf.partial.meta")).unwrap(),
+        b"\"v1\"",
+        "the validator of the partial file is recorded"
+    );
     let path = pull_to(dir.path(), &s.url, Some(&hex(&d))).unwrap();
     assert_eq!(std::fs::read(path).unwrap(), d);
     assert_eq!(
         s.ranges.lock().unwrap().as_slice(),
         &[None, Some("bytes=100000-".to_owned())]
+    );
+    assert_eq!(
+        s.if_ranges.lock().unwrap().as_slice(),
+        &[None, Some("\"v1\"".to_owned())],
+        "the resume names the validator of the bytes it already has"
+    );
+    assert!(!dir.path().join("tiny.gguf.partial.meta").exists());
+}
+
+// covers S16-R004
+#[test]
+fn a_resume_after_the_remote_file_changed_restarts_from_zero() {
+    let old = data();
+    let new: Vec<u8> = old.iter().rev().copied().collect();
+    let first = serve(
+        old,
+        Behaviour {
+            cut_first_after: Some(100_000),
+            etag: Some("\"v1\""),
+            ..Behaviour::default()
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    assert!(pull_to(dir.path(), &first.url, None).is_err());
+    // a new version of the same URL: its If-Range answer is the whole file
+    let second = serve(
+        new.clone(),
+        Behaviour {
+            etag: Some("\"v2\""),
+            honor_if_range: true,
+            ..Behaviour::default()
+        },
+    );
+    let path = pull_to(dir.path(), &second.url, Some(&hex(&new))).unwrap();
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        new,
+        "no old bytes are stitched into the new file"
+    );
+    assert_eq!(
+        second.if_ranges.lock().unwrap()[0].as_deref(),
+        Some("\"v1\""),
+        "the changed file was noticed through If-Range"
+    );
+    assert!(!dir.path().join("tiny.gguf.partial.meta").exists());
+}
+
+// covers S16-R004
+#[test]
+fn a_server_that_ignores_if_range_cannot_stitch_two_versions() {
+    let old = data();
+    let new: Vec<u8> = old.iter().rev().copied().collect();
+    let first = serve(
+        old,
+        Behaviour {
+            cut_first_after: Some(100_000),
+            etag: Some("\"v1\""),
+            ..Behaviour::default()
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    assert!(pull_to(dir.path(), &first.url, None).is_err());
+    // a 206 on the old range but with the new file's validator
+    let second = serve(
+        new.clone(),
+        Behaviour {
+            etag: Some("\"v2\""),
+            ..Behaviour::default()
+        },
+    );
+    let path = pull_to(dir.path(), &second.url, Some(&hex(&new))).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), new);
+    let ranges = second.ranges.lock().unwrap().clone();
+    assert_eq!(
+        ranges,
+        vec![Some("bytes=100000-".to_owned()), None],
+        "the mismatching partial is dropped and the file fetched again"
     );
 }
 
@@ -249,6 +362,36 @@ fn a_wrong_hash_deletes_the_download() {
     assert!(matches!(err, DownloadError::Hash { .. }), "{err}");
     assert!(!dir.path().join("tiny.gguf").exists());
     assert!(!dir.path().join("tiny.gguf.partial").exists());
+}
+
+// covers S16-R004
+#[test]
+fn a_close_delimited_body_without_a_checksum_is_not_reported_as_complete() {
+    let d = data();
+    let s = serve(
+        d.clone(),
+        Behaviour {
+            omit_length: true,
+            ..Behaviour::default()
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let err = pull_to(dir.path(), &s.url, None).unwrap_err();
+    assert!(
+        matches!(err, DownloadError::Unverified { got } if got == d.len() as u64),
+        "{err}"
+    );
+    assert!(
+        !dir.path().join("tiny.gguf").exists(),
+        "not called downloaded"
+    );
+    assert!(
+        dir.path().join("tiny.gguf.partial").exists(),
+        "the bytes are kept for a verified retry"
+    );
+    // the same body with a digest is verifiable and completes
+    let path = pull_to(dir.path(), &s.url, Some(&hex(&d))).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), d);
 }
 
 // covers S16-R004

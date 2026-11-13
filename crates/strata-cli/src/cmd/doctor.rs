@@ -10,18 +10,27 @@ pub(crate) fn doctor(
     }
     let models: Vec<(String, u64)> = match model {
         Some(p) => {
-            // a split model counts every shard
-            let dir = p
+            // A split model counts every shard. Resolve the path first: a bare file name (`big-00001-of-00002.gguf`)
+            // has an empty parent, which `models list` cannot read, and would size only the first shard.
+            let abs = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            let dir = abs
                 .parent()
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_default();
+                .filter(|d| !d.as_os_str().is_empty())
+                .map_or_else(
+                    || std::path::PathBuf::from("."),
+                    std::path::Path::to_path_buf,
+                );
             let size = strata_cli::models::list(&[dir])
                 .iter()
-                .find(|m| m["path"].as_str().map(std::path::Path::new) == Some(p))
+                .find(|m| {
+                    m["path"]
+                        .as_str()
+                        .is_some_and(|s| std::path::Path::new(s) == abs)
+                })
                 .and_then(|m| m["size_bytes"].as_u64());
             vec![(
                 p.display().to_string(),
-                size.map_or_else(|| std::fs::metadata(p).map(|m| m.len()), Ok)?,
+                size.map_or_else(|| std::fs::metadata(&abs).map(|m| m.len()), Ok)?,
             )]
         }
         None => {

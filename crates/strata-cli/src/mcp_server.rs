@@ -78,8 +78,14 @@ pub struct Mcp {
     protocol: Mutex<String>,
     bench_busy: Arc<AtomicBool>,
     starts: Mutex<Vec<StartJob>>,
+    /// Starts that exited without answering (oldest first, at most [`FAILED_STARTS_KEPT`]), so `strata_status` can
+    /// report why the server never came up instead of silently dropping the job.
+    failed_starts: Mutex<Vec<Value>>,
     pulls: Mutex<HashMap<String, PullJob>>,
 }
+
+/// How many failed starts `strata_status` remembers.
+const FAILED_STARTS_KEPT: usize = 8;
 
 /// One output stream shared by the reader thread and the tool threads.
 pub struct Sink<W: Write + Send> {
@@ -546,6 +552,7 @@ impl Mcp {
             protocol: Mutex::new(PROTOCOL.to_owned()),
             bench_busy: Arc::new(AtomicBool::new(false)),
             starts: Mutex::new(Vec::new()),
+            failed_starts: Mutex::new(Vec::new()),
             pulls: Mutex::new(HashMap::new()),
         }
     }
@@ -676,16 +683,60 @@ impl Mcp {
         Ok((PathBuf::from(path), chosen))
     }
 
-    /// Jobs this server started that have not answered yet; finished children are reaped (S22-R012).
+    /// Jobs this server started that have not answered yet; finished children are reaped (S22-R012). A child that
+    /// exits without the server answering is recorded (exit code and last log line), so a start that fails after
+    /// `strata_start`'s `wait_seconds` is still explained by `strata_status`.
     fn starting_jobs(&self) -> Vec<Value> {
         let mut jobs = self.lock_starts();
+        let mut live = Vec::new();
+        let mut failed = Vec::new();
+        for j in jobs.iter_mut() {
+            match j.child.try_wait() {
+                Ok(Some(st)) => {
+                    if st.success() {
+                        continue;
+                    }
+                    let last = read_tail(&j.log, 1, LOG_TAIL_BYTES)
+                        .ok()
+                        .and_then(|t| t.into_iter().rev().find(|l| !l.trim().is_empty()))
+                        .unwrap_or_default();
+                    let code = st.code().map_or("signal".to_owned(), |c| c.to_string());
+                    failed.push(json!({
+                        "port": j.port, "model": j.model, "pid": j.pid, "log": j.log,
+                        "started": j.started_at, "ended": now(), "exit": code,
+                        "summary": format!(
+                            "the launch on port {} stopped before the server answered (exit code {code}): {last}",
+                            j.port
+                        ),
+                        "last": last,
+                    }));
+                }
+                _ => live.push(
+                    json!({"port": j.port, "model": j.model, "pid": j.pid, "log": j.log,
+                                      "started": j.started_at}),
+                ),
+            }
+        }
+        // `try_wait` keeps returning the cached status, so this drops every child that has exited.
         jobs.retain_mut(|j| !matches!(j.child.try_wait(), Ok(Some(_))));
-        jobs.iter()
-            .map(|j| {
-                json!({"port": j.port, "model": j.model, "pid": j.pid, "log": j.log,
-                       "started": j.started_at})
-            })
-            .collect()
+        drop(jobs);
+        if !failed.is_empty() {
+            let mut kept = self.failed_starts.lock().unwrap_or_else(|e| e.into_inner());
+            kept.extend(failed);
+            let excess = kept.len().saturating_sub(FAILED_STARTS_KEPT);
+            if excess > 0 {
+                kept.drain(..excess);
+            }
+        }
+        live
+    }
+
+    /// The remembered failed starts, newest last.
+    fn failed_starts(&self) -> Vec<Value> {
+        self.failed_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Runs one tool by name (S22-R008..S22-R016), validating its arguments first (S22-R005). A panic in a tool is
@@ -765,6 +816,7 @@ impl Mcp {
         }
         let models = self.installed();
         let starting = self.starting_jobs();
+        let failed = self.failed_starts();
         let downloads = self.pull_reports();
         let model_count = models.len();
         let mut summary = if let Some(r) = running.first() {
@@ -783,6 +835,13 @@ impl Mcp {
                 "Strata is loading {} (port {})",
                 s["model"].as_str().unwrap_or("?"),
                 s["port"]
+            )
+        } else if let Some(f) = failed.last() {
+            format!(
+                "Strata is not running; the last start on port {} failed (exit {}): {}",
+                f["port"],
+                f["exit"].as_str().unwrap_or("?"),
+                f["last"].as_str().unwrap_or("no log line")
             )
         } else {
             "Strata is not running".to_owned()
@@ -803,6 +862,7 @@ impl Mcp {
             "summary": summary,
             "running": running,
             "starting": starting,
+            "failed_starts": failed,
             "downloads": downloads,
             "installed": models,
         });
@@ -1362,13 +1422,20 @@ impl Mcp {
                 }
             },
         };
-        let log = self.opts.state_dir.join(format!("launch-{port}.log"));
-        if !log.exists() {
+        // a launch writes launch-<port>.log; a start through this MCP server writes its own log until the server is
+        // up, so a start that failed before that point is readable here too (S22-R014)
+        let launch_log = self.opts.state_dir.join(format!("launch-{port}.log"));
+        let mcp_log = self.opts.state_dir.join(format!("mcp-start-{port}.log"));
+        let log = if launch_log.exists() {
+            launch_log
+        } else if mcp_log.exists() {
+            mcp_log
+        } else {
             return Ok(json!({
-                "summary": format!("no {source} log exists yet ({})", log.display()),
-                "source": source, "log": log, "lines": [],
+                "summary": format!("no {source} log exists yet ({})", launch_log.display()),
+                "source": source, "log": launch_log, "lines": [],
             }));
-        }
+        };
         let tail = read_tail(&log, lines, LOG_TAIL_BYTES).map_err(|e| e.to_string())?;
         let mut notes = vec![
             "log lines can contain whatever the server printed; the API key is not printed by this tool",
@@ -1551,11 +1618,15 @@ fn log_ports(dir: &Path) -> Vec<u16> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            let port = name.strip_prefix("launch-")?.strip_suffix(".log")?;
+            let port = name
+                .strip_prefix("launch-")
+                .or_else(|| name.strip_prefix("mcp-start-"))?
+                .strip_suffix(".log")?;
             port.parse().ok()
         })
         .collect();
     out.sort_unstable();
+    out.dedup();
     out
 }
 
@@ -1885,6 +1956,90 @@ mod port_tests {
             needed_with_slack(Some(u64::MAX)),
             Some(u64::MAX),
             "a size near u64::MAX must not wrap into a small disk need"
+        );
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use serde_json::json;
+
+    use super::{Mcp, Options, StartJob, now};
+
+    /// A start that returns "loading" and fails later (after the `wait_seconds` of the first call) must still be
+    /// explained by `strata_status`, and its MCP log must be readable through `strata_logs` (S22-R012, R014).
+    #[test]
+    fn a_start_that_fails_after_the_wait_is_reported_by_status_and_logs() {
+        let root = tempfile::tempdir().unwrap();
+        let mcp = Mcp::new(Options {
+            state_dir: root.path().to_owned(),
+            models_dir: None,
+            catalog: None,
+        });
+        let port = 12345u16;
+        let log = root.path().join(format!("mcp-start-{port}.log"));
+        std::fs::write(
+            &log,
+            "loading the model\nboom: this file cannot be loaded\n",
+        )
+        .unwrap();
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg("exit 3")
+            .spawn()
+            .expect("a shell to exit with 3");
+        let pid = child.id();
+        mcp.lock_starts().push(StartJob {
+            port,
+            model: "/models/x.gguf".to_owned(),
+            pid,
+            log: log.clone(),
+            started_at: now(),
+            child,
+        });
+        // the child is reaped the first time the status asks; wait until that is possible
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let exited = {
+                let mut jobs = mcp.lock_starts();
+                jobs.iter_mut()
+                    .find(|j| j.pid == pid)
+                    .is_some_and(|j| matches!(j.child.try_wait(), Ok(Some(_))))
+            };
+            if exited {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the shell did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let status = mcp
+            .tool_status(&json!({"port": port, "hardware": false}))
+            .unwrap();
+        assert_eq!(status["starting"], json!([]));
+        let failed = status["failed_starts"].as_array().expect("failed starts");
+        assert_eq!(failed.len(), 1, "{status}");
+        assert_eq!(failed[0]["exit"], "3");
+        assert_eq!(failed[0]["last"], "boom: this file cannot be loaded");
+        assert!(
+            status["summary"]
+                .as_str()
+                .unwrap()
+                .contains("the last start on port 12345 failed"),
+            "{status}"
+        );
+        // the launch log does not exist, so the start's own log answers
+        let logs = mcp.tool_logs(&json!({"port": port})).unwrap();
+        assert_eq!(logs["log"], log.display().to_string());
+        assert!(
+            logs["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l.as_str() == Some("boom: this file cannot be loaded")),
+            "{logs}"
         );
     }
 }
