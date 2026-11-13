@@ -25,8 +25,19 @@ impl fmt::Debug for Format {
 
 const TOOLS_SUFFIX: &str = "\nThis applies only to your final answer. To use a tool, call it as usual; the JSON object is what you write once you are done with the tools.";
 
+/// Most local `$ref` hops `only_objects` follows. A schema with a longer chain is refused as "not objects": the
+/// chain is a graph, so a hostile body could otherwise recurse until the stack overflows (S12e-R002).
+const MAX_SCHEMA_REF_DEPTH: usize = 256;
+
 /// True when every value `node` accepts is a JSON object (spec S12e-R002).
 fn only_objects(node: &Value, root: &Value, refs: &mut Vec<String>) -> bool {
+    only_objects_at(node, root, refs, 0)
+}
+
+fn only_objects_at(node: &Value, root: &Value, refs: &mut Vec<String>, depth: usize) -> bool {
+    if depth > MAX_SCHEMA_REF_DEPTH {
+        return false;
+    }
     let Some(obj) = node.as_object() else {
         return false;
     };
@@ -46,21 +57,21 @@ fn only_objects(node: &Value, root: &Value, refs: &mut Vec<String>) -> bool {
             }
         }
         refs.push(r.to_owned());
-        let ok = only_objects(target, root, refs);
+        let ok = only_objects_at(target, root, refs, depth + 1);
         refs.pop();
         return ok;
     }
     for key in ["anyOf", "oneOf"] {
         if let Some(b) = obj.get(key).and_then(Value::as_array)
             && !b.is_empty()
-            && b.iter().all(|x| only_objects(x, root, refs))
+            && b.iter().all(|x| only_objects_at(x, root, refs, depth + 1))
         {
             return true;
         }
     }
     obj.get("allOf")
         .and_then(Value::as_array)
-        .is_some_and(|b| b.iter().any(|x| only_objects(x, root, refs)))
+        .is_some_and(|b| b.iter().any(|x| only_objects_at(x, root, refs, depth + 1)))
 }
 
 fn has_remote_ref(v: &Value) -> bool {

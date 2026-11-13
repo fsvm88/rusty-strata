@@ -1875,6 +1875,14 @@ fn cold_start_profile(set: &GgufSet) -> Result<strata_engine::expert_plan::Profi
             "{n_layers} layers of {n_expert} experts: the profile's (layer, expert) ids are 16-bit"
         )));
     }
+    // the profile is one (layer, expert) pair per cell: a hostile file could declare 65535 x 65535 cells and make the
+    // planner allocate gigabytes. The largest real files are around 61 x 512, so this is far above any model.
+    let cells = n_layers.saturating_mul(n_expert);
+    if cells > 1 << 20 {
+        return Err(HipLoadError::Unsupported(format!(
+            "{n_layers} layers of {n_expert} experts: a profile above 1048576 cells is refused"
+        )));
+    }
     let ranked = (0..n_expert as u16)
         .flat_map(|e| (0..n_layers as u16).map(move |l| (l, e)))
         .collect();

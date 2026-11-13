@@ -264,3 +264,23 @@ async fn props_advertises_structured_output() {
     );
     assert_eq!(v["structured_output"]["method"], "prompt_and_validate");
 }
+
+// covers S12e-R002
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_local_ref_chain_is_refused_not_a_stack_overflow() {
+    // a chain of local `$ref`s is a graph: following it recursively used to overflow the stack on a hostile body
+    let mut defs = serde_json::Map::new();
+    for i in 0..10_000u32 {
+        let v = if i == 9_999 {
+            json!({"type": "object"})
+        } else {
+            json!({"$ref": format!("#/defs/d{}", i + 1)})
+        };
+        defs.insert(format!("d{i}"), v);
+    }
+    let schema = json!({"$ref": "#/defs/d0", "defs": defs});
+    let (_e, a) = app("");
+    let (st, body) = post(&a, &request(&format(&schema), &json!({}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("only JSON objects"), "{body}");
+}
