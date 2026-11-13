@@ -271,6 +271,49 @@ fn planner_chooses_the_largest_fitting_prefix() {
     }
 }
 
+/// A staged device (ADR 0018 option (1), the expert cache) builds one stack per layer and so one scratch arena per
+/// layer: the plan must count the arena `k` times (the single-stack plan undercounts it).
+// covers S19-R063
+// covers S19-R066
+#[test]
+fn the_staged_plan_counts_one_arena_per_device_layer() {
+    for family in [Family::Qwen3Moe, Family::Qwen2Moe, Family::Mixtral] {
+        let cfg = Cfg {
+            n_layer: 3,
+            ..Cfg::base(family, 0x3C_0004)
+        };
+        let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("gguf");
+        let spec = Spec::from_set(&set).expect("spec");
+        let n = spec.layers.len();
+        let kv = 12;
+        assert_eq!(
+            spec.plan_prefix_staged(kv, 1),
+            spec.plan_prefix(kv, 1),
+            "{family:?}: one layer is one stack"
+        );
+        for k in 2..=n {
+            let single = spec.plan_prefix(kv, k);
+            let staged = spec.plan_prefix_staged(kv, k);
+            assert_eq!(
+                staged.arena,
+                single.arena * k as u64,
+                "{family:?}: K = {k} arena"
+            );
+            assert_eq!(staged.weights, single.weights, "{family:?}: weights");
+            assert!(
+                staged.per_layer > single.per_layer,
+                "{family:?}: each stack has its own readback"
+            );
+            assert!(staged.total() > single.total(), "{family:?}: total");
+        }
+        let budget = spec.plan_prefix(kv, n).total();
+        assert!(
+            spec.largest_prefix_staged(kv, budget) <= spec.largest_prefix(kv, budget),
+            "{family:?}: a staged device cannot fit more layers at the same budget"
+        );
+    }
+}
+
 /// The device path has no scaled-rope kernels: a file whose `<arch>.rope.scaling.type` is not `none` is refused
 /// with `Unsupported`, before any buffer exists (spec S20-R009). No adapter needed.
 // covers S20-R009

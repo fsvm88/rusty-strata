@@ -551,6 +551,9 @@ impl<'a> Spec<'a> {
     /// For `0 < k < N` the stack has no head: no head weights, no head norm, no logits; its readback is the residual
     /// and the routes. For `k = N` it is the full stack of S19-R053 (`plan()`). The caller checks `k <= N`; a larger `k`
     /// is the plan of all `N` layers.
+    ///
+    /// This is the one-stack shape. A staged device (ADR 0018 option (1), the expert cache) builds one stack per device
+    /// layer and so allocates one arena per layer: use [`Self::plan_prefix_staged`] for it.
     #[must_use]
     pub fn plan_prefix(&self, kv_capacity: usize, k: usize) -> MemoryPlan {
         let n = self.layers.len();
@@ -620,6 +623,22 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// [`Self::plan_prefix`] for a staged device (ADR 0018 option (1)): one stack per device layer, each with its own
+    /// scratch arena, so the arena is counted `k` times. Without this the plan undercounts a staged device by that
+    /// factor (the split check and the reported plan would both be too small).
+    #[must_use]
+    pub fn plan_prefix_staged(&self, kv_capacity: usize, k: usize) -> MemoryPlan {
+        let mut plan = self.plan_prefix(kv_capacity, k);
+        if k > 1 {
+            plan.arena = plan.arena.saturating_mul(k as u64);
+            // each stack also has its own readback buffer and staging copy (`(e + routes) * 4` each); the one-stack
+            // plan counts them once
+            let e = self.shape_at(kv_capacity).n_embd as u64;
+            plan.per_layer = plan.per_layer.saturating_add((k as u64 - 1) * 2 * e * 4);
+        }
+        plan
+    }
+
     /// The largest `K` in `0..=N` whose [`Spec::plan_prefix`] fits `budget` (S19-R063, `Split::Auto`), by a scan from
     /// `N` down; `0` when no device layer fits (the CPU then runs alone). No monotonicity in `K` is assumed.
     #[must_use]
@@ -627,6 +646,15 @@ impl<'a> Spec<'a> {
         (0..=self.layers.len())
             .rev()
             .find(|&k| self.plan_prefix(kv_capacity, k).total() <= budget)
+            .unwrap_or(0)
+    }
+
+    /// [`Self::largest_prefix`] with the staged arena count ([`Self::plan_prefix_staged`]).
+    #[must_use]
+    pub fn largest_prefix_staged(&self, kv_capacity: usize, budget: u64) -> usize {
+        (0..=self.layers.len())
+            .rev()
+            .find(|&k| self.plan_prefix_staged(kv_capacity, k).total() <= budget)
             .unwrap_or(0)
     }
 

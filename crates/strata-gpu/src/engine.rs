@@ -626,11 +626,19 @@ fn resolve_split(
     kv: usize,
     limit: u64,
     split: Split,
+    staged: bool,
 ) -> Result<usize, EngineError> {
     let n = spec.layers.len();
+    let plan = |k: usize, staged: bool| {
+        if staged {
+            spec.plan_prefix_staged(kv, k)
+        } else {
+            spec.plan_prefix(kv, k)
+        }
+    };
     match split {
         Split::Refuse => {
-            let need = spec.plan(kv).total();
+            let need = plan(n, staged).total();
             if need > limit {
                 return Err(EngineError::WouldExceedBudget {
                     need,
@@ -639,12 +647,16 @@ fn resolve_split(
             }
             Ok(n)
         }
-        Split::Auto => Ok(spec.largest_prefix(kv, limit)),
+        Split::Auto => Ok(if staged {
+            spec.largest_prefix_staged(kv, limit)
+        } else {
+            spec.largest_prefix(kv, limit)
+        }),
         Split::Layers(k) => {
             if k > n {
                 return Err(EngineError::SplitOutOfRange { k, layers: n });
             }
-            let need = spec.plan_prefix(kv, k).total();
+            let need = plan(k, staged).total();
             if need > limit {
                 return Err(EngineError::WouldExceedBudget {
                     need,
@@ -1226,7 +1238,7 @@ impl<'a> HybridEngine<'a> {
             (Split::Auto, Some(f)) => opts.budget.min(f.saturating_sub(reserve)),
             _ => opts.budget,
         };
-        let mut k = resolve_split(&spec, kv, limit, split)?;
+        let mut k = resolve_split(&spec, kv, limit, split, expert_cache.is_some())?;
         // The cache completes the *last device layer* on the host, which needs a CPU tail. With every layer on the
         // device there is nowhere to complete it (and the staged build has no head), so keep the last layer on the CPU.
         if expert_cache.is_some() && k == n && n > 0 {
@@ -1264,7 +1276,11 @@ impl<'a> HybridEngine<'a> {
                 Err(e) => return Err(e),
             }
         };
-        let plan = spec.plan_prefix(kv, k);
+        let plan = if expert_cache.is_some() && k > 1 {
+            spec.plan_prefix_staged(kv, k)
+        } else {
+            spec.plan_prefix(kv, k)
+        };
         let tail = if k < n {
             let model = CpuModel::load(set, spec.arch)?;
             let state = model.new_state();

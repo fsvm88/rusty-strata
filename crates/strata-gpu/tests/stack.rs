@@ -226,6 +226,16 @@ fn stack_matches_cpu_chain_over_tokens() {
         let x: Vec<f32> = emb[tok * E..(tok + 1) * E].to_vec();
         let out = stack.forward(&gpu, &x).expect("forward");
         let tr = stack.trace(&gpu).expect("trace");
+        // The taps copy the shared scratch arena, so each layer's copies must sit right after that layer in the graph: a
+        // trace whose copies all run after the layers would show the last layer's activations in every slot.
+        assert_ne!(
+            tr.layers[0].h1, tr.layers[1].h1,
+            "token {t}: the per-layer h1 taps are the same buffers"
+        );
+        assert_ne!(
+            tr.layers[0].h2, tr.layers[1].h2,
+            "token {t}: the per-layer h2 taps are the same buffers"
+        );
         // The routing returned by the readback is the traced one (one readback, same values).
         let moe_ids: Vec<&Vec<u32>> = tr
             .layers

@@ -771,6 +771,9 @@ impl Stack {
                 ));
             }
             let mut windowed_graphs: Vec<(Graph, Graph)> = Vec::new();
+            // the trace taps are copies of the shared scratch arena: each one must be submitted right after its own layer,
+            // or every layer's taps would hold the last layer's activations
+            let mut traces = Vec::new();
             if windowed {
                 for (i, (dev, _, _)) in devs.iter().enumerate() {
                     let mut pre = Graph::new();
@@ -786,8 +789,80 @@ impl Stack {
                 if let Some(em) = &embed_dev {
                     g.push(ops.gather(&em.table, em.kind, &em.tok, &x_in, e as u32));
                 }
-                for (dev, _, _) in &devs {
+                for (dev, shape, _) in &devs {
                     dev.push(ops, &mut g, &scratch);
+                    if trace {
+                        let (qdim, f) = (shape.n_head * shape.head_dim, shape.ffn);
+                        let k_ffn = match dev {
+                            Dev::Dense(_) => f,
+                            Dev::Moe(d) => d.shape.n_used * f,
+                        };
+                        let mut tap = |src: &wgpu::Buffer, bytes: usize| -> Result<Tap, GpuError> {
+                            let buf = gpu.buffer(bytes as u64, usage)?;
+                            g.push_copy(Copy::new(src, 0, &buf, 0, bytes as u64));
+                            Ok(Tap { buf, bytes })
+                        };
+                        let (ne, kk) = match dev {
+                            Dev::Moe(d) => (Some(d.shape.n_expert), d.shape.n_used),
+                            Dev::Dense(_) => (None, 0),
+                        };
+                        // (input, kind, values) of each tap, in the order of `StackLayerTrace::quants`
+                        let qspec: [(Input, Option<ActKind>, usize); 6] = match dev {
+                            Dev::Moe(d) => {
+                                let kd = &d.kinds;
+                                let sh = d.shape.shared_ffn;
+                                [
+                                    (Input::H1, Some(kd.attn.q.act()), e),
+                                    (Input::Att, Some(kd.attn.o.act()), qdim),
+                                    (Input::H2, Some(kd.gate.act()), e),
+                                    (Input::Act, Some(kd.down.act()), k_ffn),
+                                    (Input::H2, (sh != 0).then(|| kd.sh_gate.act()), e),
+                                    (Input::Shared, (sh != 0).then(|| kd.sh_down.act()), sh),
+                                ]
+                            }
+                            Dev::Dense(_) => [(Input::H1, None, 0); 6],
+                        };
+                        let mut quants: [Option<QuantTap>; 6] = Default::default();
+                        for (slot, (input, kind, n)) in qspec.into_iter().enumerate() {
+                            let Some(kind) = kind.filter(|k| *k != ActKind::F32) else {
+                                continue;
+                            };
+                            let (qa, da) = scratch.quant(input, kind);
+                            quants[slot] = Some(QuantTap {
+                                kind,
+                                q: tap(qa, n)?,
+                                d: tap(da, n / kind.block() * 4)?,
+                            });
+                        }
+                        let st = StageBufs {
+                            quants,
+                            h1: tap(&scratch.h1, e * 4)?,
+                            att: tap(&scratch.att, qdim * 4)?,
+                            h2: tap(&scratch.h2, e * 4)?,
+                            act: tap(&scratch.act, k_ffn * 4)?,
+                            q_raw: tap(&scratch.q_raw, qdim * 4)?,
+                            q_rot: tap(&scratch.q_rot, qdim * 4)?,
+                            att_o: tap(&scratch.att_o, e * 4)?,
+                            x1: tap(&scratch.x1, e * 4)?,
+                            logits: ne.map(|n| tap(&scratch.logits, n * 4)).transpose()?,
+                            probs: ne.map(|n| tap(&scratch.probs, n * 4)).transpose()?,
+                            ffn_o: ne.map(|_| tap(&scratch.ffn_o, kk * e * 4)).transpose()?,
+                            shared: match dev {
+                                Dev::Moe(d) if d.shape.shared_ffn != 0 => {
+                                    let m = d.shape.shared_ffn;
+                                    Some(SharedTaps {
+                                        sg: tap(&scratch.sg, 4)?,
+                                        sh_g: tap(&scratch.sh_g, m * 4)?,
+                                        sh_u: tap(&scratch.sh_u, m * 4)?,
+                                        sh_act: tap(&scratch.sh_act, m * 4)?,
+                                        sh_out: tap(&scratch.sh_out, e * 4)?,
+                                    })
+                                }
+                                _ => None,
+                            },
+                        };
+                        traces.push(st);
+                    }
                 }
             }
             let route_words: Vec<usize> = devs.iter().map(|d| d.2).collect();
@@ -798,81 +873,6 @@ impl Stack {
             let out = gpu.buffer(out_bytes, usage)?;
             let staging = gpu.staging(out_bytes);
 
-            let mut traces = Vec::new();
-            for (dev, shape, _) in &devs {
-                if trace {
-                    let (qdim, f) = (shape.n_head * shape.head_dim, shape.ffn);
-                    let k_ffn = match dev {
-                        Dev::Dense(_) => f,
-                        Dev::Moe(d) => d.shape.n_used * f,
-                    };
-                    let mut tap = |src: &wgpu::Buffer, bytes: usize| -> Result<Tap, GpuError> {
-                        let buf = gpu.buffer(bytes as u64, usage)?;
-                        g.push_copy(Copy::new(src, 0, &buf, 0, bytes as u64));
-                        Ok(Tap { buf, bytes })
-                    };
-                    let (ne, kk) = match dev {
-                        Dev::Moe(d) => (Some(d.shape.n_expert), d.shape.n_used),
-                        Dev::Dense(_) => (None, 0),
-                    };
-                    // (input, kind, values) of each tap, in the order of `StackLayerTrace::quants`
-                    let qspec: [(Input, Option<ActKind>, usize); 6] = match dev {
-                        Dev::Moe(d) => {
-                            let kd = &d.kinds;
-                            let sh = d.shape.shared_ffn;
-                            [
-                                (Input::H1, Some(kd.attn.q.act()), e),
-                                (Input::Att, Some(kd.attn.o.act()), qdim),
-                                (Input::H2, Some(kd.gate.act()), e),
-                                (Input::Act, Some(kd.down.act()), k_ffn),
-                                (Input::H2, (sh != 0).then(|| kd.sh_gate.act()), e),
-                                (Input::Shared, (sh != 0).then(|| kd.sh_down.act()), sh),
-                            ]
-                        }
-                        Dev::Dense(_) => [(Input::H1, None, 0); 6],
-                    };
-                    let mut quants: [Option<QuantTap>; 6] = Default::default();
-                    for (slot, (input, kind, n)) in qspec.into_iter().enumerate() {
-                        let Some(kind) = kind.filter(|k| *k != ActKind::F32) else {
-                            continue;
-                        };
-                        let (qa, da) = scratch.quant(input, kind);
-                        quants[slot] = Some(QuantTap {
-                            kind,
-                            q: tap(qa, n)?,
-                            d: tap(da, n / kind.block() * 4)?,
-                        });
-                    }
-                    let st = StageBufs {
-                        quants,
-                        h1: tap(&scratch.h1, e * 4)?,
-                        att: tap(&scratch.att, qdim * 4)?,
-                        h2: tap(&scratch.h2, e * 4)?,
-                        act: tap(&scratch.act, k_ffn * 4)?,
-                        q_raw: tap(&scratch.q_raw, qdim * 4)?,
-                        q_rot: tap(&scratch.q_rot, qdim * 4)?,
-                        att_o: tap(&scratch.att_o, e * 4)?,
-                        x1: tap(&scratch.x1, e * 4)?,
-                        logits: ne.map(|n| tap(&scratch.logits, n * 4)).transpose()?,
-                        probs: ne.map(|n| tap(&scratch.probs, n * 4)).transpose()?,
-                        ffn_o: ne.map(|_| tap(&scratch.ffn_o, kk * e * 4)).transpose()?,
-                        shared: match dev {
-                            Dev::Moe(d) if d.shape.shared_ffn != 0 => {
-                                let m = d.shape.shared_ffn;
-                                Some(SharedTaps {
-                                    sg: tap(&scratch.sg, 4)?,
-                                    sh_g: tap(&scratch.sh_g, m * 4)?,
-                                    sh_u: tap(&scratch.sh_u, m * 4)?,
-                                    sh_act: tap(&scratch.sh_act, m * 4)?,
-                                    sh_out: tap(&scratch.sh_out, e * 4)?,
-                                })
-                            }
-                            _ => None,
-                        },
-                    };
-                    traces.push(st);
-                }
-            }
             let last = devs.last().map(|d| d.0.x_out().clone()).unwrap_or_else(|| x_in.clone());
             let mut tail = Vec::new();
             if let Some((h, head_norm, head_w, logits)) = &head_parts {
