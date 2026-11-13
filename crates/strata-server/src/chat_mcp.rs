@@ -117,7 +117,7 @@ pub(crate) struct RoundDone {
     pub(crate) completion_tokens: usize,
     pub(crate) cached_tokens: usize,
     pub(crate) stop_sequence: Option<String>,
-    pub(crate) calls: usize,
+    // no `calls`: the loop counts the calls it delivers to the client from `McpRoundCall`s (an MCP call is not one)
     pub(crate) rescued: usize,
     pub(crate) refused: usize,
     pub(crate) draft_proposed: usize,

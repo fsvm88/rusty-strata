@@ -203,6 +203,19 @@ fn tiled_matvecs_refuse_chunks_outside_the_kernel_limits() {
         )
         .expect_err("5 slots is not 2 tokens of 2");
     assert!(matches!(bad, strata_gpu::GpuError::Shape(_)), "{bad:?}");
+    // one expert assigned more than MAX_T times: the kernel's assignment list holds 16 entries per expert, so the
+    // extras would be silently skipped (the router never does this: each token picks distinct experts)
+    let dims = ExpertDims {
+        rows: rows as u32,
+        cols: cols as u32,
+        slots: 32,
+        per_slot: false,
+    };
+    let x = vec![0.0f32; 16 * cols];
+    let bad = ops
+        .expert_matvec_kind_t_host(WeightKind::Q8_0, &w, dims, 4, 2, &[0u32; 32], &x)
+        .expect_err("32 assignments of one expert");
+    assert!(matches!(bad, strata_gpu::GpuError::Shape(_)), "{bad:?}");
     // the kinds' activation rule holds for the tiled kernels too
     assert_eq!(WeightKind::Q4K.act(), ActKind::Q8K);
     assert_eq!(WeightKind::Q8_0.act(), ActKind::Q8_0);

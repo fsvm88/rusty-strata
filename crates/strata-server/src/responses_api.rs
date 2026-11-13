@@ -131,6 +131,9 @@ pub(crate) async fn responses(
         kept.prompt_made(&body, shown.as_deref());
     }
     let format = prepared.req.format.clone();
+    // a call-shaped block is only a tool call when the request declared tools; without them the parser still reads
+    // one (it takes an empty schema map), and the structured-output check must not be skipped for it
+    let declared_tools = prepared.req.tools.as_ref().is_some_and(|t| !t.is_empty());
     let ticket = Ticket::new(&s.metrics);
     let guard = s.fifo.clone().lock_owned().await;
     let mut rx = spawn_generation(
@@ -158,7 +161,7 @@ pub(crate) async fn responses(
         while let Some(o) = rx.recv().await {
             outs.push(o);
         }
-        let called = outs.iter().any(|o| matches!(o, Out::Call { .. }));
+        let called = declared_tools && outs.iter().any(|o| matches!(o, Out::Call { .. }));
         let content: String = outs
             .iter()
             .filter_map(|o| match o {

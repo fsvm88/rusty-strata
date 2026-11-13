@@ -89,3 +89,33 @@ fn each_routed_expert_is_read_once_per_chunk_and_the_output_is_per_token_exact()
         }
     }
 }
+
+// covers S09-R005
+#[test]
+fn a_zero_token_batch_is_a_no_op_and_no_experts_zeroes_the_routed_output() {
+    let mut rng = Rng(SEED ^ 0x99);
+    let layer = random_layer(GgmlType::F32, D, &mut rng);
+    let w = weights(&layer, GgmlType::F32, D);
+    // `t = 0` used to reach `xs.chunks(0)` (a panic); a batch of no tokens writes nothing
+    let mut out: Vec<f32> = Vec::new();
+    moe_forward_batch(&w, &[], 0, N_USED, &mut out);
+    assert!(out.is_empty());
+    // `n_used = 0` has no routed sum: the routed output is overwritten with zeros, not left holding the caller's
+    // values (the shared expert is added by `moe_forward_batch`, so this checks the routed half on its own)
+    let xs: Vec<f32> = (0..2 * D.e).map(|_| 1.0).collect();
+    let mut out = vec![7.0f32; 2 * D.e];
+    strata_engine::moe::moe_forward_batch_routed_probed_with(
+        &w.routed(),
+        &xs,
+        2,
+        0,
+        true,
+        &mut out,
+        &mut |_, _| {},
+    );
+    assert!(
+        out.iter().all(|&v| v == 0.0),
+        "n_used = 0 must zero the routed output: {:?}",
+        &out[..4]
+    );
+}

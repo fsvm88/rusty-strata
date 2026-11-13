@@ -44,3 +44,73 @@ fn an_indexer_range_outside_its_buffers_is_refused() {
         hip.indexer_scores(&qn, &pooled, 2, 1, dim, &scores)
     ));
 }
+
+// covers S11-R011
+#[test]
+fn a_gdn_conv_without_a_window_is_refused() {
+    let Some(hip) = hip_or_skip() else { return };
+    let ch = 8usize;
+    let qkv = hip.alloc(ch * 4).unwrap();
+    let w = hip.alloc(ch * 2 * 4).unwrap();
+    let out = hip.alloc(ch * 4).unwrap();
+    // `kernel == 1` means a zero-column state, which the kernel writes before the allocation (`state[ch - channels]`)
+    let empty = hip.alloc(4).unwrap();
+    assert!(refused(hip.gdn_conv(&empty, &qkv, &w, &out, ch, 1)));
+    assert!(refused(hip.gdn_conv(&empty, &qkv, &w, &out, ch, 0)));
+    // and a state that is one column short
+    let short = hip.alloc((ch * 2 - 1) * 4).unwrap();
+    assert!(refused(hip.gdn_conv(&short, &qkv, &w, &out, ch, 3)));
+    let rows = 2usize;
+    let rows_qkv = hip.alloc(rows * ch * 4).unwrap();
+    let rows_out = hip.alloc(rows * ch * 4).unwrap();
+    assert!(refused(
+        hip.gdn_conv_rows(&empty, &rows_qkv, &w, &rows_out, ch, 1, rows)
+    ));
+    assert!(refused(
+        hip.gdn_conv_rows(&empty, &rows_qkv, &w, &rows_out, ch, 0, rows)
+    ));
+}
+
+// covers S11-R011
+#[test]
+fn a_zero_row_group_launch_is_a_no_op_and_a_huge_offset_is_refused() {
+    let Some(hip) = hip_or_skip() else { return };
+    let x = hip.alloc(64 * 4).unwrap();
+    // `rows == 0` used to underflow `rows - 1` in the guard (a debug panic)
+    hip.gdn_l2_rows(&x, 0, 1, 4, 1e-6, 8, 0).expect("no rows");
+    hip.gdn_scale_rows(&x, 0, 4, 1.0, 8, 0).expect("no rows");
+    // a huge offset must not wrap past the guard
+    assert!(refused(hip.upload_at(&x, usize::MAX - 3, &[0u8; 8])));
+    assert!(refused(hip.gdn_l2_at(&x, usize::MAX - 3, 1, 4, 1e-6)));
+    assert!(refused(hip.gdn_scale_at(&x, usize::MAX - 3, 4, 1.0)));
+    // host buffers: `at + n` used to wrap
+    let h = hip.buffer_host_coherent(64 * 4).unwrap();
+    assert!(matches!(
+        hip.host_read_f32(&h, usize::MAX - 3, 4),
+        Err(HipError::Invalid(_))
+    ));
+    assert!(refused(hip.host_write_f32(&h, usize::MAX - 3, &[1.0; 4])));
+    let up = hip.alloc(64 * 4).unwrap();
+    assert!(refused(hip.silu_mul_at(&x, &up, usize::MAX - 3, 4)));
+    assert!(refused(hip.copy_range(&x, usize::MAX - 3, &up, 4)));
+}
+
+// covers S11-R011
+#[test]
+fn route_counts_refuse_a_layer_outside_the_counters() {
+    let Some(hip) = hip_or_skip() else { return };
+    hip.set_route_counting(true);
+    let counts = strata_hip::RouteCounts::new(&hip, 2, 4)
+        .expect("counters")
+        .expect("route counting is on");
+    // a hostile pair must not wrap the allocation or the kernel's i32 layer offset
+    assert!(matches!(
+        strata_hip::RouteCounts::new(&hip, usize::MAX, 2),
+        Err(HipError::Invalid(_))
+    ));
+    let ids = hip.alloc(4 * 4).unwrap();
+    assert!(refused(counts.note(&hip, 2, &ids, 1, 4)));
+    assert!(refused(counts.note(&hip, 0, &ids, 1, 0)));
+    assert!(refused(counts.note(&hip, 0, &ids, 1, 65)));
+    counts.note(&hip, 1, &ids, 1, 4).expect("in range");
+}

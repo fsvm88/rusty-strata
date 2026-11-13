@@ -20,7 +20,11 @@ pub fn silu(x: f32) -> f32 {
 #[must_use]
 pub fn expf_ggml(x: f32) -> f32 {
     const R: f32 = 12_582_912.0; // 0x1.8p23
-    let z = x.mul_add(1.442695_1, R);
+    // ggml's constants exactly (`0x1.715476p+0` and `0x1.573e2ep-5` in `vec.h`). A decimal literal rounds to the
+    // neighbouring float for both, which is a 1-ULP softmax/SiLU divergence from the oracle; `from_bits` keeps them.
+    const LOG2E: f32 = f32::from_bits(0x3fb8_aa3b);
+    const T1_C: f32 = f32::from_bits(0x3d2b_9f17);
+    let z = x.mul_add(LOG2E, R);
     let n = z - R;
     let inner = (-n).mul_add(0.693_145_75, x);
     let b = (-n).mul_add(1.428_606_8e-6, inner);
@@ -28,7 +32,7 @@ pub fn expf_ggml(x: f32) -> f32 {
     let k = f32::from_bits(e.wrapping_add(0x3f80_0000));
     let c = n.abs() > 126.0;
     let u = b * b;
-    let t1 = 0.008_247_39f32.mul_add(b, 0.041_899_77);
+    let t1 = 0.008_247_39f32.mul_add(b, T1_C);
     let t2 = 0.166_683_96f32.mul_add(b, 0.499_991_27);
     let j = t1.mul_add(u, t2).mul_add(u, 0.999_999_4 * b);
     if !c {

@@ -13,6 +13,7 @@ use crate::pretok::{self, Variant};
 use crate::{gemma4, registry, split, spm, stdsort};
 
 const NONE: u32 = u32::MAX;
+const TYPE_UNDEFINED: i32 = 0;
 const TYPE_NORMAL: i32 = 1;
 const TYPE_UNKNOWN: i32 = 2;
 const TYPE_CONTROL: i32 = 3;
@@ -583,9 +584,14 @@ impl Tokenizer {
                 // a BYTE token is the one byte its `<0xXX>` text names, and a NORMAL token is byte-decoded.
                 if matches!(
                     self.vocab.types[i],
-                    TYPE_CONTROL | TYPE_UNKNOWN | TYPE_USER_DEFINED | TYPE_UNUSED
+                    TYPE_CONTROL | TYPE_UNKNOWN | TYPE_USER_DEFINED
                 ) {
                     return Ok(Cow::Borrowed(self.token_str(id).as_bytes()));
+                }
+                // llama.cpp's BPE arm has no case for these: an UNUSED (or UNDEFINED) token decodes to nothing, not
+                // to its placeholder text (the SPM arm already does this)
+                if matches!(self.vocab.types[i], TYPE_UNUSED | TYPE_UNDEFINED) {
+                    return Ok(Cow::Borrowed(&[]));
                 }
                 if self.vocab.types[i] == TYPE_BYTE {
                     let byte = self
@@ -781,12 +787,35 @@ const HARMONY_TEXTS: [&str; 4] = ["<|channel|>", "<|message|>", "<|start|>", "<|
 /// is no longer in the always-matched USER_DEFINED set), and the harmony literals become USER_DEFINED (so they are
 /// matched even without `parse_special`).
 fn build_vocab(tokens: &[String], mut types: Vec<i32>, specials: &[i32]) -> Result<Vocab> {
+    // the harmony/gemma4 workarounds below look at these five markers (`llama-vocab.cpp:2960-3020`)
+    let (mut has_return, mut has_call, mut has_flush) = (false, false, false);
+    let (mut end_id, mut tool_response, mut s_id) = (None, false, None);
     for (i, t) in tokens.iter().enumerate() {
         if crate::special::EOG_TEXTS.contains(&t.as_str()) {
             types[i] = TYPE_CONTROL;
+            match t.as_str() {
+                "<|return|>" => has_return = true,
+                "<|call|>" | "<|calls|>" => has_call = true,
+                "<|flush|>" => has_flush = true,
+                "<|end|>" => end_id = Some(i as u32),
+                "<|tool_response>" => tool_response = true,
+                "</s>" => s_id = Some(i as u32),
+                _ => {}
+            }
         } else if HARMONY_TEXTS.contains(&t.as_str()) {
             types[i] = TYPE_USER_DEFINED;
         }
+    }
+    // llama.cpp changes the *type* of these two, not only their place in the eog list: `<|end|>` becomes
+    // USER_DEFINED (matched even without `parse_special`), and `</s>` becomes NORMAL (no longer special at all, so
+    // `</s>` in a prompt is ordinary text; `special::end_of_generation` drops both from the eog set by the same rule)
+    if (has_return && has_call || has_call && has_flush)
+        && let Some(id) = end_id
+    {
+        types[id as usize] = TYPE_USER_DEFINED;
+    }
+    if tool_response && let Some(id) = s_id {
+        types[id as usize] = TYPE_NORMAL;
     }
     let n_tokens = u32::try_from(tokens.len()).map_err(|_| TokError::TooLarge)?;
     let mut text = String::new();

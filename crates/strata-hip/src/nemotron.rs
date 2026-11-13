@@ -859,6 +859,19 @@ impl<'a> HipNemotron<'a> {
                 hp.n_layer
             )));
         }
+        // a host (CPU-tail) layer keeps the slot's state: its kind must be the model's, or the next step would hit
+        // the engine's `unreachable!` (a mixed state is a typed refusal here, as in `dense_seq`)
+        let fresh = self.cpu.new_state_with(KvFormat::F32);
+        for (il, layer) in state.layers.iter().enumerate() {
+            if self.dev_idx.contains(&il) {
+                continue;
+            }
+            if std::mem::discriminant(layer) != std::mem::discriminant(&fresh.layers[il]) {
+                return Err(HipError::Invalid(format!(
+                    "layer {il} of the slot is of the wrong kind"
+                )));
+            }
+        }
         // validate every device layer before writing any: a refusal on layer N must not leave layers 0..N with the
         // new sequence and N.. with the old one (the position is not advanced either)
         for (j, layer) in self.layers.iter().enumerate() {
@@ -897,7 +910,6 @@ impl<'a> HipNemotron<'a> {
             }
         }
         // the device layers' state lives on the device; the host layers keep the slot's
-        let fresh = self.cpu.new_state_with(KvFormat::F32);
         for &il in &self.dev_idx {
             state.layers[il] = fresh.layers[il].clone();
         }

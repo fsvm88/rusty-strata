@@ -174,6 +174,12 @@ impl ToolParser {
         ToolEvent::Content(text)
     }
 
+    /// True between a streamed call's `CallStart` and its `Call`: the caller must not interleave another
+    /// `Out::Call` (every encoder ends the streamed call on the next one, S12d-R013).
+    pub(crate) fn in_call(&self) -> bool {
+        self.in_call
+    }
+
     /// Feeds text and returns the events that are final.
     pub fn push(&mut self, text: &str) -> Vec<ToolEvent> {
         self.buf.push_str(text);

@@ -489,7 +489,11 @@ pub fn moe_forward_batch_routed_probed_with(
     out: &mut [f32],
     on_pass: &mut dyn FnMut(usize, usize),
 ) {
-    let e = xs.len() / t.max(1);
+    // no tokens, or no values per token: nothing to route (a public caller can pass either; `chunks(0)` would panic)
+    if t == 0 || xs.is_empty() {
+        return;
+    }
+    let e = xs.len() / t;
     // routing per token
     let mut sel: Vec<Vec<usize>> = Vec::with_capacity(t);
     let mut wts: Vec<Vec<f32>> = Vec::with_capacity(t);
@@ -530,6 +534,11 @@ pub fn moe_forward_batch_routed_probed_with(
     }
     for ti in 0..t {
         let o = &mut out[ti * e..(ti + 1) * e];
+        // `n_used == 0` has no routed sum: `out` is overwritten with zero, not left holding the caller's values
+        if results[ti].is_empty() {
+            o.fill(0.0);
+            continue;
+        }
         for (slot, res) in results[ti].iter().enumerate() {
             for (ov, &v) in o.iter_mut().zip(res) {
                 if slot == 0 {
@@ -545,7 +554,10 @@ pub fn moe_forward_batch_routed_probed_with(
 /// The shared expert of [`moe_forward_batch_probed`]: for all `t` tokens at once, adds its gated output to `out`
 /// (accumulated, after the routed part).
 fn shared_batch_add(w: &MoeWeights, xs: &[f32], t: usize, out: &mut [f32]) {
-    let e = xs.len() / t.max(1);
+    if t == 0 || xs.is_empty() {
+        return;
+    }
+    let e = xs.len() / t;
     let mut sg = vec![0f32; t * w.sh_gate.rows];
     let mut su = vec![0f32; t * w.sh_up.rows];
     w.sh_gate.matmul(xs, t, &mut sg);

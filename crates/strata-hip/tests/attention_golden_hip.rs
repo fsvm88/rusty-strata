@@ -12,8 +12,10 @@ mod common;
 use common::{FNV_OFFSET, f32_bytes, hip_or_skip};
 use strata_hip::{Buffer, Hip, KvSide};
 
-/// The hash of the whole sweep, recorded from the pre-rewrite kernel (the pinned baseline).
-const GOLDEN: u64 = 0x9a0b_67c9_f381_ff0b;
+/// The hash of the whole sweep, recorded from the pre-rewrite kernel (the pinned baseline). Re-recorded in hardening
+/// pass 8: the softmax's `ggml_v_expf` constants had been transcribed as the shortest decimal literals, which round to
+/// a different f32 than ggml's `0x1.715476p+0`/`0x1.573e2ep-5`; correcting them changes the last bit of some lanes.
+const GOLDEN: u64 = 0x4d9e_22a0_5dd9_76eb;
 
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 

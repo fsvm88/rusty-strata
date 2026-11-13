@@ -318,6 +318,16 @@ pub(crate) fn check_tree(tree: &Value) -> Result<(), ConfigError> {
         // A present key always has a value: TOML has no null, and a non-finite float (`inf`/`nan`) reaches the
         // `serde_json::Value` tree as null. Checking it as null rejects it instead of silently skipping validation.
         if let Some(v) = lookup(tree, field.key) {
+            // A TOML float that is whole (`model.context = 3.0`) is accepted by `check`, which normalises a JSON
+            // number for the settings API, but `toml_edit` deserialises `u64`/`i64` from an integer only: the second
+            // parse would fail with a serde message instead of the field's own. Refuse it here, where the tree still
+            // says the value was written as a float.
+            if matches!(field.kind, Kind::Int(..)) && v.is_f64() {
+                return Err(ConfigError::Invalid(format!(
+                    "{}: expected a whole number, not {v}",
+                    field.key
+                )));
+            }
             // model.aliases must be a real list in a file (the comma form is for the settings view only)
             if matches!(field.kind, Kind::Names) && !v.is_array() {
                 return Err(ConfigError::Invalid(format!(

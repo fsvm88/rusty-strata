@@ -27,7 +27,11 @@ pub type Sections = [usize; 4];
 /// `sections` must have a positive sum (the model loader checks this).
 pub fn pair_on_extra_track(pair: usize, sections: &Sections) -> bool {
     let total: usize = sections.iter().sum();
-    debug_assert!(total > 0, "imrope sections must have a positive sum");
+    if total == 0 {
+        // no track owns a pair: the loader refuses such a file, and a direct caller gets no extra-track pair
+        // rather than a division by zero
+        return false;
+    }
     let [s_t, s_h, s_w, _] = *sections;
     let sector = pair % total;
     let on_t = sector.is_multiple_of(3) && sector < 3 * s_t;

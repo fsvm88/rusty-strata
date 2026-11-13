@@ -412,7 +412,11 @@ pub fn read_file(path: &Path) -> Result<BTreeMap<String, McpServerCfg>, ConfigEr
     let Value::Object(obj) = root else {
         return Err(invalid(path, "expected a JSON object".into()));
     };
-    let block = obj.get("mcpServers").or_else(|| obj.get("mcp_servers"));
+    // a `null` under one spelling is "not set", not "set to nothing": the other spelling must still be read
+    let block = obj
+        .get("mcpServers")
+        .filter(|v| !v.is_null())
+        .or_else(|| obj.get("mcp_servers"));
     let Some(block) = block else {
         return Err(invalid(
             path,

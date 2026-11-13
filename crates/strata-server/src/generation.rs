@@ -36,8 +36,6 @@ pub(crate) enum Out {
         completion_tokens: usize,
         cached_tokens: usize,
         stop_sequence: Option<String>,
-        /// Calls the parser delivered in this generation (MCP ones included).
-        calls: usize,
         /// Calls rescued from the reasoning.
         rescued: usize,
         /// Declared calls kept as reasoning text.
@@ -318,10 +316,35 @@ pub(crate) fn spawn_generation(
             ToolEvent::CallStart { name } => send(Out::CallStart { name }),
             ToolEvent::Args(text) => send(Out::Args(text)),
         };
+        // A rescued call is held while the tool parser is inside a streamed call (S12d-R013): every encoder ends
+        // the streamed call on the next `Out::Call`, so a foreign call between its `CallStart` and its `Call`
+        // would close it mid-argument and then emit the real call a second time.
+        let mut held: Vec<(String, Value)> = Vec::new();
         // one reasoning event (S12d-R014): reasoning text, or a call rescued from it (whole, at its settling)
-        let reason_event = |ev: ReasonEvent, calls: &mut usize| match ev {
+        let reason_event = |ev: ReasonEvent,
+                            held: &mut Vec<(String, Value)>,
+                            in_call: bool,
+                            calls: &mut usize| match ev {
             ReasonEvent::Reasoning(text) => send(Out::Piece(Kind::Reasoning, text)),
             ReasonEvent::Call { name, arguments } => {
+                if in_call {
+                    held.push((name, arguments));
+                    return;
+                }
+                *calls += 1;
+                send(Out::Call {
+                    name,
+                    arguments,
+                    complete: true,
+                });
+            }
+        };
+        // releases the calls held while a streamed call was open, in the order they were rescued
+        let flush_held = |held: &mut Vec<(String, Value)>, in_call: bool, calls: &mut usize| {
+            if in_call {
+                return;
+            }
+            for (name, arguments) in held.drain(..) {
                 *calls += 1;
                 send(Out::Call {
                     name,
@@ -337,26 +360,30 @@ pub(crate) fn spawn_generation(
                      tools: &mut ToolParser,
                      reason: &mut ReasonCalls,
                      stops: &mut StopMatcher,
-                     calls: &mut usize| {
+                     calls: &mut usize,
+                     held: &mut Vec<(String, Value)>| {
             for (kind, text) in pieces {
                 if kind == Kind::Reasoning {
                     for ev in reason.push(&text) {
-                        reason_event(ev, calls);
+                        reason_event(ev, held, tools.in_call(), calls);
                     }
                     continue;
                 }
                 // the answer has started: the reasoning is settled before its first piece (S12d-R014 h)
                 for ev in reason.answer_started() {
-                    reason_event(ev, calls);
+                    reason_event(ev, held, tools.in_call(), calls);
                 }
                 for ev in tools.push(&text) {
                     deliver(ev, stops, calls);
                 }
+                // a call rescued while this piece was inside a streamed call is released once it ends
+                flush_held(held, tools.in_call(), calls);
             }
             if answering {
                 for ev in reason.answer_started() {
-                    reason_event(ev, calls);
+                    reason_event(ev, held, tools.in_call(), calls);
                 }
+                flush_held(held, tools.in_call(), calls);
             }
         };
         if let Some(f) = &p.force {
@@ -368,6 +395,7 @@ pub(crate) fn spawn_generation(
                 &mut reason,
                 &mut stops,
                 &mut calls,
+                &mut held,
             );
         }
         // SentencePiece replies start with the `▁` space; strip at most one (S02-O7) before anything reads the text, so
@@ -388,6 +416,7 @@ pub(crate) fn spawn_generation(
                         &mut reason,
                         &mut stops,
                         &mut calls,
+                        &mut held,
                     );
                 }
             })
@@ -420,6 +449,9 @@ pub(crate) fn spawn_generation(
                 metrics.monitor_http(monitor, 503, &ApiError::server(m.clone()).body());
                 metrics.monitor_finish(monitor, "error");
             }
+            // the progress stream stops on this flag: set it before the terminator reaches the client, or a tick
+            // that lands in between can emit a `prompt_progress` chunk after `[DONE]` (S12-R015)
+            p.prefill.finished.store(true, Ordering::Relaxed);
             let _ = tx.blocking_send(Out::Failed(m));
             return;
         }
@@ -444,15 +476,18 @@ pub(crate) fn spawn_generation(
                     &mut reason,
                     &mut stops,
                     &mut calls,
+                    &mut held,
                 );
                 // a call in the reasoning settles now: an act only on a natural stop (S12d-R014 d, e)
                 for ev in reason.finish(matches!(stats.finish, Finish::Stop)) {
-                    reason_event(ev, &mut calls);
+                    reason_event(ev, &mut held, tools.in_call(), &mut calls);
                 }
                 // a call cut by the token limit and any held text become content
                 for ev in tools.finish() {
                     deliver(ev, &mut stops, &mut calls);
                 }
+                // the streamed call has ended (if it was open), so its held rescues go now, before `Done`
+                flush_held(&mut held, tools.in_call(), &mut calls);
                 let by_string = stops.hit.is_some();
                 if !by_string {
                     let rest = stops.flush();
@@ -499,13 +534,14 @@ pub(crate) fn spawn_generation(
                     );
                     metrics.monitor_finish(monitor, outcome.as_str());
                 }
+                // see the silent path above: the progress stream must be done before the client sees `[DONE]`
+                p.prefill.finished.store(true, Ordering::Relaxed);
                 let _ = tx.blocking_send(Out::Done {
                     finish,
                     prompt_tokens,
                     completion_tokens: stats.completion_tokens,
                     cached_tokens: stats.cached_tokens,
                     stop_sequence: stops.hit.clone(),
-                    calls,
                     rescued: reason.rescued,
                     refused: reason.refused,
                     draft_proposed: stats.draft_proposed,
@@ -540,6 +576,7 @@ pub(crate) fn spawn_generation(
                 metrics.monitor_http(monitor, 503, &ApiError::server(m.clone()).body());
                 metrics.monitor_finish(monitor, "error");
             }
+            p.prefill.finished.store(true, Ordering::Relaxed);
             let _ = tx.blocking_send(Out::Failed(m));
         }
     });

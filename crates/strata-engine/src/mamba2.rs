@@ -93,6 +93,10 @@ impl Mamba2Shape {
         (self.d_conv - 1)
             .checked_mul(conv_dim)
             .ok_or_else(|| overflow("the convolution window size"))?;
+        // the loader asks for `conv_dim * d_conv` f32 values (one factor more than the window)
+        conv_dim
+            .checked_mul(self.d_conv)
+            .ok_or_else(|| overflow("the convolution weight width"))?;
         self.d_inner
             .checked_mul(self.d_state)
             .ok_or_else(|| overflow("ssm.inner_size * ssm.state_size"))?;
@@ -283,6 +287,17 @@ mod tests {
                 Mamba2Shape {
                     d_inner: usize::MAX / 2,
                     ..ok
+                },
+            ),
+            // the loader asks for `conv_dim * d_conv` values, one factor more than the window `validate` checked
+            (
+                "conv width",
+                Mamba2Shape {
+                    d_conv: 2,
+                    d_inner: 1,
+                    d_state: 1 << 62,
+                    n_head: 1,
+                    n_group: 1,
                 },
             ),
         ] {

@@ -301,3 +301,49 @@ fn gated_attention_refuses_a_position_past_the_cache() {
     );
     assert!(dev.push(&ops, &mut g, &x_b, &y_b, 3).is_ok());
 }
+
+// covers S19-R104
+#[test]
+fn gated_attention_refuses_a_kv_upload_larger_than_its_cache() {
+    let Some(gpu) = gpu_or_skip("gated_attention_refuses_a_kv_upload_larger_than_its_cache") else {
+        return;
+    };
+    let ops = Ops::new(&gpu);
+    let mut rng = Rng::new(9601);
+    let t = tensors(&mut rng, SMALL);
+    let shape = GattnShape {
+        embd: SMALL.embd,
+        n_head: SMALL.n_head,
+        n_kv_head: SMALL.n_kv,
+        head_dim: SMALL.head_dim,
+        n_rot: SMALL.n_rot,
+        eps: EPS,
+        rope_base: ROPE_BASE,
+        max_ctx: 4,
+        indexer: None,
+    };
+    let w = GattnWeights {
+        q: q8_matrix(&t.q),
+        k: q8_matrix(&t.k),
+        v: q8_matrix(&t.v),
+        o: q8_matrix(&t.o),
+        q_norm: &t.q_norm,
+        k_norm: &t.k_norm,
+        indexer: None,
+    };
+    let dev = GatedAttention::new(&ops, shape, None, &w).expect("gated attention");
+    let width = SMALL.n_kv * SMALL.head_dim;
+    // exactly the cache's cells is accepted; one cell more is refused before the device write (an over-long
+    // `Queue::write_buffer` is dropped by wgpu and only surfaces as a later, unrelated error)
+    let fits = vec![0.5f32; 4 * width];
+    dev.kv_upload(&ops, &fits, &fits).expect("4 cells");
+    let over = vec![0.5f32; 5 * width];
+    let err = dev.kv_upload(&ops, &over, &over).expect_err("5 cells");
+    assert!(matches!(err, strata_gpu::GpuError::Shape(_)), "{err:?}");
+    // and a length that is not a whole number of cells is still refused
+    let ragged = vec![0.5f32; 4 * width + 1];
+    let err = dev.kv_upload(&ops, &ragged, &ragged).expect_err("ragged");
+    assert!(matches!(err, strata_gpu::GpuError::Shape(_)), "{err:?}");
+    // the device is still healthy: the error was a refusal, not an uncaptured validation error
+    gpu.check().expect("no deferred device error");
+}

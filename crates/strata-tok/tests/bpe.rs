@@ -368,3 +368,59 @@ fn long_single_class_input_is_not_quadratic() {
     assert!(!ids.is_empty());
     assert!(start.elapsed().as_secs() < 10, "took {:?}", start.elapsed());
 }
+
+/// Types for the 256 byte tokens (NORMAL) followed by `n` extra tokens of one type.
+fn byte_types(n: usize, ty: i32) -> Vec<i32> {
+    vec![1i32; 256]
+        .into_iter()
+        .chain(std::iter::repeat_n(ty, n))
+        .collect()
+}
+
+// covers S02-R007
+#[test]
+fn the_harmony_end_marker_becomes_user_defined() {
+    // llama.cpp's post-load workaround: with <|return|> and <|call|> present, <|end|> is not an EOG token and is
+    // *retyped* USER_DEFINED, so it matches even without parse_special
+    let extra = ["<|return|>", "<|call|>", "<|end|>"];
+    let t = tok(&extra, &[], Some(byte_types(extra.len(), 3)));
+    let end = 256 + 2;
+    assert_eq!(t.encode("<|end|>", false).unwrap(), vec![end]);
+    assert!(t.is_special(end));
+    // without the harmony pair the marker keeps its CONTROL type (still special, but not always-matched)
+    let plain = tok(&["<|end|>"], &[], Some(byte_types(1, 3)));
+    assert_ne!(plain.encode("<|end|>", false).unwrap(), vec![256]);
+}
+
+// covers S02-R007
+#[test]
+fn the_gemma4_slash_s_marker_becomes_normal() {
+    // with <|tool_response> present, llama.cpp retypes </s> NORMAL: it leaves the special cache entirely, so
+    // parse_special no longer turns it into one id
+    let extra = ["<|tool_response>", "</s>"];
+    let t = tok(&extra, &[], Some(byte_types(extra.len(), 3)));
+    let s = 256 + 1;
+    assert_eq!(
+        t.encode("</s>", true).unwrap(),
+        t.encode("</s>", false).unwrap()
+    );
+    assert_ne!(t.encode("</s>", true).unwrap(), vec![s]);
+    assert!(!t.is_special(s), "</s> is NORMAL, not special");
+    // a vocabulary without <|tool_response> keeps </s> special
+    let plain = tok(&["</s>"], &[], Some(byte_types(1, 3)));
+    assert_eq!(plain.encode("</s>", true).unwrap(), vec![256]);
+}
+
+// covers S02-R034
+#[test]
+fn an_unused_bpe_token_decodes_to_nothing() {
+    // llama.cpp's BPE piece has no arm for UNUSED (or UNDEFINED): the piece is empty, not the placeholder text (the
+    // SPM arm already did this)
+    let t = tok(&["<unused0>"], &[], Some(byte_types(1, 5)));
+    let unused = 256;
+    assert_eq!(&*t.token_bytes(unused).unwrap(), b"");
+    assert_eq!(t.decode(&[unused]).unwrap(), "");
+    // an UNDEFINED (type 0) token is the same
+    let t0 = tok(&["<undefined0>"], &[], Some(byte_types(1, 0)));
+    assert_eq!(t0.decode(&[256]).unwrap(), "");
+}

@@ -806,3 +806,27 @@ async fn incompatible_features_are_rejected() {
     assert_eq!(content_of(&cs), "Let me check.Done.");
     hub.close().await;
 }
+
+// covers S15-R023
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_mcp_call_is_not_a_tool_call_delivered_to_the_client() {
+    // `totals.tool_calls` is "calls delivered to clients": an MCP call is executed by the server and never appears in
+    // `message.tool_calls`, so it must not count (it used to, once per MCP call)
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("fake.jsonl");
+    let hub = loop_hub(&[], &log).await;
+    let e = engine(&[
+        &call_script("fake__echo", &[("text", "hello from the tool")]),
+        "\u{3c}/think\u{3e}\n\nDone.",
+    ]);
+    let a = app(e.clone(), Some(hub.clone()), None);
+    let (st, text) = post(&a, &chat(true), "application/json", &[]).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    let (st, m) = get(&a, "/metrics", &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        m["totals"]["tool_calls"], 0,
+        "an MCP call reached the client: {m}"
+    );
+    hub.close().await;
+}

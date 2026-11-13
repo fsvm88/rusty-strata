@@ -43,6 +43,16 @@ use std::os::raw::c_char;
 
 use strata_gguf::GgmlType;
 
+/// `offset + need <= bytes`, without wrapping: a huge offset must not pass a range guard by overflowing.
+pub(crate) fn fits(offset: usize, need: usize, bytes: usize) -> bool {
+    offset.checked_add(need).is_some_and(|end| end <= bytes)
+}
+
+/// `at + n` f32 values fit in `bytes` (the element form of [`fits`]).
+pub(crate) fn f32_fits(at: usize, n: usize, bytes: usize) -> bool {
+    n.checked_mul(4).is_some_and(|need| fits(at, need, bytes))
+}
+
 /// The code the stub returns when the HIP backend is not built.
 const MISSING: i32 = 1000;
 
@@ -1204,7 +1214,7 @@ impl Hip {
     /// [`HipError::Invalid`] when the range does not fit.
     pub fn upload_at(&self, dst: &Buffer, offset: usize, data: &[u8]) -> Result<(), HipError> {
         note_event("upload");
-        if offset + data.len() > dst.bytes {
+        if !fits(offset, data.len(), dst.bytes) {
             return Err(HipError::Invalid(format!(
                 "upload {} bytes at {offset} into a {}-byte buffer",
                 data.len(),
@@ -1562,8 +1572,22 @@ impl Hip {
         channels: usize,
         kernel: usize,
     ) -> Result<(), HipError> {
-        // SAFETY: the caller sized the state for `kernel - 1` columns, the weight for `channels * kernel`, and the
-        // input/output for `channels`.
+        // `kernel == 1` means a zero-column state, which the kernel writes *before* the allocation (`state[ch - channels]`)
+        let window = kernel
+            .checked_sub(1)
+            .and_then(|k| k.checked_mul(channels))
+            .and_then(|v| v.checked_mul(4));
+        let weights = channels.checked_mul(kernel).and_then(|v| v.checked_mul(4));
+        if kernel < 2
+            || channels == 0
+            || window.is_none_or(|need| need > state.bytes)
+            || weights.is_none_or(|need| need > w.bytes)
+            || !f32_fits(0, channels, qkv.bytes)
+            || !f32_fits(0, channels, out.bytes)
+        {
+            return Err(HipError::Invalid("gdn conv scratch too small".into()));
+        }
+        // SAFETY: the sizes are checked above.
         check("gdn_conv", unsafe {
             ffi::strata_hip_gdn_conv(
                 state.ptr.cast(),
@@ -1589,7 +1613,11 @@ impl Hip {
         cols: usize,
         eps: f32,
     ) -> Result<(), HipError> {
-        if offset + rows * cols * 4 > x.bytes {
+        let need = rows
+            .checked_mul(cols)
+            .and_then(|v| v.checked_mul(4))
+            .unwrap_or(usize::MAX);
+        if !fits(offset, need, x.bytes) {
             return Err(HipError::Invalid("gdn_l2 range outside the buffer".into()));
         }
         // SAFETY: the checked range starts at `offset`.
@@ -1615,7 +1643,7 @@ impl Hip {
         n: usize,
         scale: f32,
     ) -> Result<(), HipError> {
-        if offset + n * 4 > x.bytes {
+        if !f32_fits(offset, n, x.bytes) {
             return Err(HipError::Invalid(
                 "gdn_scale range outside the buffer".into(),
             ));
@@ -3697,7 +3725,7 @@ impl Hip {
             }
         };
         let need = n_out * (n_in / 256) * block_bytes;
-        if offset + need > w.bytes {
+        if !fits(offset, need, w.bytes) {
             return Err(HipError::Invalid(format!(
                 "K-quant matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
                 w.bytes
@@ -3761,7 +3789,7 @@ impl Hip {
         n_out: usize,
     ) -> Result<(), HipError> {
         let need = n_out * (n_in / 32) * 34;
-        if offset + need > w.bytes {
+        if !fits(offset, need, w.bytes) {
             return Err(HipError::Invalid(format!(
                 "q8_0 matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
                 w.bytes
@@ -3821,7 +3849,7 @@ impl Hip {
         n_out: usize,
     ) -> Result<(), HipError> {
         let need = n_out * n_in * 4;
-        if offset + need > w.bytes {
+        if !fits(offset, need, w.bytes) {
             return Err(HipError::Invalid(format!(
                 "f32 matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
                 w.bytes
@@ -3855,7 +3883,7 @@ impl Hip {
         n_out: usize,
     ) -> Result<(), HipError> {
         let need = n_out * n_in * 2;
-        if offset + need > w.bytes {
+        if !fits(offset, need, w.bytes) {
             return Err(HipError::Invalid(format!(
                 "f16 matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
                 w.bytes
@@ -3889,7 +3917,7 @@ impl Hip {
         n_out: usize,
     ) -> Result<(), HipError> {
         let need = n_out * n_in * 2;
-        if offset + need > w.bytes {
+        if !fits(offset, need, w.bytes) {
             return Err(HipError::Invalid(format!(
                 "bf16 matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
                 w.bytes
@@ -4057,7 +4085,16 @@ impl RouteCounts {
         if !hip.route_counting() {
             return Ok(None);
         }
-        let bytes = layers * n_expert * 4;
+        // the layer offset reaches the kernel as an `i32`, and a hostile pair must not wrap the allocation
+        let cells = layers.checked_mul(n_expert).filter(|&c| c > 0);
+        let bytes = cells
+            .and_then(|c| c.checked_mul(4))
+            .filter(|_| cells.is_some_and(|c| c <= i32::MAX as usize));
+        let Some(bytes) = bytes else {
+            return Err(HipError::Invalid(format!(
+                "route counters for {layers} layers of {n_expert} experts"
+            )));
+        };
         let buf = hip.alloc(bytes)?;
         hip.upload(&buf, &vec![0u8; bytes])?;
         Ok(Some(Self {
@@ -4079,12 +4116,29 @@ impl RouteCounts {
         rows: usize,
         k: usize,
     ) -> Result<(), HipError> {
-        debug_assert!(layer < self.layers, "layer {layer} outside {}", self.layers);
+        if layer >= self.layers {
+            return Err(HipError::Invalid(format!(
+                "route count for layer {layer}, but only {} layers are counted",
+                self.layers
+            )));
+        }
+        // the kernel's `k` is an i32 and it returns success without counting above 64
+        if k == 0 || k > 64 {
+            return Err(HipError::Invalid(format!(
+                "route counts take 1..=64 experts per row, not {k}"
+            )));
+        }
         if rows == 0 {
             return Ok(());
         }
-        // SAFETY: `ids` holds `rows * k` entries (the router's output for these rows) and the counters hold
-        // `layers * n_expert` entries; the kernel only increments in-range ids (`0 <= id < n_expert`).
+        let need = rows.checked_mul(k).and_then(|v| v.checked_mul(4));
+        if rows > i32::MAX as usize || need.is_none_or(|need| need > ids.bytes) {
+            return Err(HipError::Invalid(
+                "route count ids outside the buffer".into(),
+            ));
+        }
+        // SAFETY: `ids` holds `rows * k` entries (checked above) and the counters hold `layers * n_expert` entries
+        // (checked in `new`); the kernel only increments in-range ids (`0 <= id < n_expert`).
         check("count_routes", unsafe {
             ffi::strata_hip_count_routes(
                 ids.ptr.cast(),

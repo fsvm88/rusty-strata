@@ -2050,9 +2050,10 @@ impl<'g> Ops<'g> {
     }
 
     /// Tiled (chunk) grouped expert matvec (S19-R107): `y[a * rows + r]` for the `t * n_used` assignments `a`
-    /// (token-major: assignment `a` is token `a / n_used`, slot `a % n_used`), with `ids[a]` its expert. The workgroup
-    /// covers one expert (`wg.y`), scans the assignments and computes each one that selected it, so the expert's weight
-    /// block is read once for the chunk. `dims.slots` must be `t * n_used`; the activation rows are `[t]` (shared,
+    /// (token-major: assignment `a` is token `a / n_used`, slot `a % n_used`), with `ids[a]` its expert. No expert may
+    /// be assigned more than [`KQ_MAX_T`] times: the workgroup scans the assignments into a `MAX_T`-entry list, and the
+    /// router's distinct-per-token choice keeps it at `t`. The workgroup covers one expert (`wg.y`), scans the
+    /// assignments and computes each one that selected it, so the expert's weight block is read once for the chunk. `dims.slots` must be `t * n_used`; the activation rows are `[t]` (shared,
     /// `per_slot == false`) or `[t][n_used]` (per-slot). Bit-identical per assignment to [`Ops::expert_matvec_kind`].
     ///
     /// # Errors
@@ -2407,6 +2408,18 @@ impl<'g> Ops<'g> {
         x: &[f32],
     ) -> Result<Vec<f32>, GpuError> {
         let t = dims.slots / n_used;
+        // the tiled kernel keeps at most `KQ_MAX_T` assignments of one expert (a workgroup scans them into a
+        // `MAX_T`-entry list): more of one expert would be silently skipped, so refuse them here
+        let mut seen: Vec<u32> = ids.to_vec();
+        seen.sort_unstable();
+        if seen
+            .chunk_by(|a, b| a == b)
+            .any(|run| run.len() > KQ_MAX_T as usize)
+        {
+            return Err(GpuError::Shape(format!(
+                "one expert is assigned more than {KQ_MAX_T} times in a tiled expert matvec"
+            )));
+        }
         let wb = self.gpu.upload(stack);
         let act = kind.act();
         let xb = self.buf_f32(x);
@@ -2567,6 +2580,14 @@ impl<'g> Ops<'g> {
     /// Read-back failures.
     pub fn route_host(&self, logits: &[f32], k: usize, norm: bool) -> Result<RouteHost, GpuError> {
         let n = logits.len();
+        // the kernel's selection list is a `MAX_T`-style fixed array of 16 (`sel: array<u32, 16>`), and a k above the
+        // expert count cannot be satisfied
+        if k == 0 || k > 16 || k > n {
+            return Err(GpuError::Shape(format!(
+                "a route of {k} of {n} experts is outside 1..={}",
+                n.min(16)
+            )));
+        }
         let lg = self.buf_f32(logits);
         let probs = self.buf_zero((n * 4) as u64);
         let ids = self.buf_zero((k * 4) as u64);

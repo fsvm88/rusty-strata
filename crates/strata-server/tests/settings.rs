@@ -229,3 +229,38 @@ async fn config_endpoint_needs_the_key_and_a_file() {
         StatusCode::NOT_FOUND
     );
 }
+
+// covers S13-R009
+#[tokio::test(flavor = "multi_thread")]
+async fn an_explicit_zero_max_tokens_is_the_rest_of_the_context() {
+    // a shared default replaces an absent or `null` max_tokens only: `0` (and `-1`) is an explicit "the rest of the
+    // context" in the request parsers, so the default must not win
+    let e = Arc::new(MockEngine::new(&["ok"]).with_context(4096));
+    let a = router(e.clone(), ServerConfig::default());
+    let (st, b) = post(&a, "/settings", &json!({"defaults": {"max_tokens": 64}})).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    // no max_tokens: the shared default applies
+    let (st, b) = post(
+        &a,
+        "/v1/chat/completions",
+        &json!({"messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    assert_eq!(e.seen.lock().unwrap().last().unwrap().max_new, 64);
+    // an explicit 0 means the rest of the context
+    let (st, b) = post(
+        &a,
+        "/v1/chat/completions",
+        &json!({"max_tokens": 0, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let r = e.seen.lock().unwrap().last().unwrap().clone();
+    assert!(
+        r.max_new > 64,
+        "max_tokens 0 took the shared default {}: {}",
+        r.max_new,
+        r.ids.len() + r.max_new
+    );
+}

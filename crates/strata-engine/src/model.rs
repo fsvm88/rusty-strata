@@ -626,7 +626,7 @@ impl<'a> Qwen35Moe<'a> {
             full_attention_interval: set.get_u64(&p("full_attention_interval")).unwrap_or(4)
                 as usize,
             linear,
-            n_vocab: tok.dims[1] as usize,
+            n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
         };
         hp.validate()?;
         // Hadamard-folded files (Ternary Bonsai, S17-R009): the folded weights read a transformed activation; only the dense

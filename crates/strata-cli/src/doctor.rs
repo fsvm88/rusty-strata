@@ -250,9 +250,21 @@ pub fn render_human(r: &Report) -> String {
     for g in &r.gpus {
         o.push_str(&format!("Graphics: {} (driver {})\n", g.vendor, g.driver));
     }
-    o.push_str(
-        "Engine: CPU-only. A GPU backend is not implemented yet, so graphics cards are not used.\n",
-    );
+    // the stale line said "a GPU backend is not implemented yet", which stopped being true at ADR 0009; the CPU
+    // engine is what `doctor` measures, and the device backends are a build feature (`--device`)
+    o.push_str(&format!(
+        "Engine: the CPU engine (doctor measures the CPU only). Device backends: wgpu {}, HIP {}.\n",
+        if cfg!(feature = "gpu") {
+            "built"
+        } else {
+            "not built"
+        },
+        if cfg!(feature = "hip") {
+            "built"
+        } else {
+            "not built"
+        }
+    ));
     for (p, size, f) in &r.models {
         o.push_str(&format!(
             "Model {p}: {:.2} GiB, {}\n",
@@ -278,7 +290,12 @@ pub fn to_json(r: &Report) -> Value {
         "cpu": {"model": r.cpu.model, "threads": r.cpu.threads, "avx2": r.cpu.avx2, "avx512": r.cpu.avx512, "neon": r.cpu.neon},
         "memory": r.mem.as_ref().map(|m| json!({"total": m.total, "available": m.available, "swap_total": m.swap_total})),
         "gpus": r.gpus.iter().map(|g| json!({"vendor": g.vendor, "driver": g.driver})).collect::<Vec<_>>(),
+        // the backend `doctor` measured; the device backends are a build feature
         "backend": "cpu",
+        "device_backends": {
+            "gpu": cfg!(feature = "gpu"),
+            "hip": cfg!(feature = "hip"),
+        },
         "models": r.models.iter().map(|(p, s, f)| json!({"path": p, "size_bytes": s, "fit": format!("{f:?}"), "note": fit_text(*f)})).collect::<Vec<_>>(),
         "port_free": r.port_free,
     })

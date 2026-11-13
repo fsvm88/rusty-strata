@@ -6,7 +6,7 @@ use strata_reference::kv::{KvFormat, KvStore};
 use strata_reference::ops::{dot, expf_ggml, rms_norm_weighted, sigmoid, silu, softmax};
 use strata_reference::qsa::selection;
 use strata_reference::quant::{quantize_q8_0, quantize_q8_k};
-use strata_reference::rope::{RopeScaling, rope_text, rope_text_interleaved};
+use strata_reference::rope::{RopeScaling, pair_on_extra_track, rope_text, rope_text_interleaved};
 use strata_reference::routing::top_k;
 
 struct Rng(u64);
@@ -151,4 +151,39 @@ fn selection_is_ascending_and_within_the_cell_count() {
         assert!(cells.windows(2).all(|w| w[0] < w[1]), "{cells:?}");
         assert!(cells.iter().all(|&c| c < n));
     }
+}
+
+// covers S17c-U12
+#[test]
+fn expf_ggml_keeps_ggmls_exact_hex_constants() {
+    // ggml's AVX2 `ggml_v_expf` uses `0x1.715476p+0` and `0x1.573e2ep-5`. Both round to a *different* f32 than the
+    // shortest decimal literal, and these inputs are where that 1 ULP reaches the result; the expected bits are the
+    // oracle kernel's. A decimal literal in the source would drift here silently (no tolerance test can see it).
+    for (x, want) in [
+        (12.210_582f32, 0x4844_31f7u32),
+        (-22.615_46f32, 0x2f25_bdc2),
+        (48.234_49f32, 0x6240_5bf2),
+    ] {
+        assert_eq!(
+            expf_ggml(x).to_bits(),
+            want,
+            "expf_ggml({x}) must reproduce ggml's constants"
+        );
+    }
+    // the ordinary values stay what they were
+    assert_eq!(expf_ggml(0.0).to_bits(), 1.0f32.to_bits());
+    assert!((expf_ggml(1.0) - std::f32::consts::E).abs() < 1e-6);
+    assert_eq!(expf_ggml(1000.0), f32::INFINITY);
+    assert_eq!(expf_ggml(-1000.0), 0.0);
+}
+
+#[test]
+fn an_empty_imrope_section_sum_is_no_extra_track() {
+    // the loader refuses an all-zero `rope.dimension_sections`, but a direct caller used to get a division by zero
+    for pair in [0usize, 1, 7] {
+        assert!(!pair_on_extra_track(pair, &[0, 0, 0, 0]));
+    }
+    // a sectioning with no temporal pair puts every pair on the extra track
+    assert!(pair_on_extra_track(0, &[0, 1, 0, 0]));
+    assert!(!pair_on_extra_track(0, &[1, 0, 0, 0]));
 }

@@ -104,7 +104,8 @@ enum Cmd {
         #[arg(long)]
         threads: Option<usize>,
         /// Pin the worker threads to one L3 cache domain: `ccd` (one thread per core) or `ccd-smt` (every logical CPU
-        /// of it) or `none`. Default: `ccd`, one thread per physical core. Same text. Also config model.cpu_set.
+        /// of it) or `none`. Default: `ccd`, one thread per physical core, on a machine with several domains (a
+        /// single-domain machine keeps one thread per logical CPU; spec S13-R010). Also config model.cpu_set.
         #[arg(long, value_name = "SET")]
         cpu_set: Option<String>,
         #[command(flatten)]

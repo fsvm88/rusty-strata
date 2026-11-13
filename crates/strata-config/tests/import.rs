@@ -201,7 +201,6 @@ fn bad_mcp_entries_are_import_errors() {
         r#"{"mcp_servers": {"x": {"command": "a", "env": []}}}"#,
         r#"{"mcp_servers": {"x": {"url": "http://a", "headers": "x"}}}"#,
         r#"{"mcp_servers": {"x": {"url": "http://a", "type": "sse"}}}"#,
-        r#"{"mcp_servers": {"x": {"command": "a", "type": "sse", "disabled": true}}}"#,
         r#"{"mcp": []}"#,
         r#"{"mcp": {"timeout_s": 0}}"#,
         r#"{"mcp": {"start_timeout_s": "fast"}}"#,
@@ -210,6 +209,13 @@ fn bad_mcp_entries_are_import_errors() {
     ] {
         assert!(from_upstream_json(bad).is_err(), "{bad}");
     }
+    // a disabled entry is imported as disabled and never started, so its transport is not validated (as in `mcp.rs`)
+    let i = from_upstream_json(
+        r#"{"mcp_servers": {"off": {"command": "a", "type": "sse", "disabled": true}}}"#,
+    )
+    .unwrap();
+    let c = Config::from_toml(&i.toml).unwrap();
+    assert!(c.mcp.servers["off"].disabled);
     // a disabled entry without a command or url is preserved, not rejected
     let i = from_upstream_json(r#"{"mcp_servers": {"off": {"disabled": true}}}"#).unwrap();
     let c = Config::from_toml(&i.toml).unwrap();

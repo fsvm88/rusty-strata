@@ -341,7 +341,9 @@ fn import_server(
             )));
         }
     };
-    if let Some(Value::String(kind)) = o.get("type")
+    // a disabled entry is imported as disabled and never started, so its transport is not validated (as in `mcp.rs`)
+    if !disabled
+        && let Some(Value::String(kind)) = o.get("type")
         && kind == "sse"
     {
         return Err(mcp_error(format!(

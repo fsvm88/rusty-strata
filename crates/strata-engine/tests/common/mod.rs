@@ -321,7 +321,8 @@ fn tiny_qwen4_impl(seed: u64, extra: &[(&str, Value)], poison: Option<&str>) -> 
 
 /// The metadata and tensors of the tiny qwen4exp model, for callers that compose them with another file's (the
 /// embedded draft-head fixture of [`tiny_qwen4_embedded_bytes`], S17-R006).
-fn tiny_qwen4_parts(
+/// The parts of [`tiny_qwen4_with`] (metadata and tensors) for tests that rewrite a tensor before writing.
+pub fn tiny_qwen4_parts(
     seed: u64,
     extra: &[(&str, Value)],
     poison: Option<&str>,

@@ -658,7 +658,7 @@ impl Hip {
     /// # Errors
     /// [`HipError::Invalid`] when the buffer is not host memory or the range is outside it.
     pub fn host_read_f32(&self, b: &Buffer, at: usize, n: usize) -> Result<Vec<f32>, HipError> {
-        if !b.host || (at + n) * 4 > b.bytes {
+        if !b.host || !crate::f32_fits(at, n, b.bytes) {
             return Err(HipError::Invalid("host read outside a host buffer".into()));
         }
         self.sync()?;
@@ -672,7 +672,7 @@ impl Hip {
     /// # Errors
     /// [`HipError::Invalid`] when the buffer is not host memory or the range is outside it.
     pub fn host_write_f32(&self, b: &Buffer, at: usize, data: &[f32]) -> Result<(), HipError> {
-        if !b.host || (at + data.len()) * 4 > b.bytes {
+        if !b.host || !crate::f32_fits(at, data.len(), b.bytes) {
             return Err(HipError::Invalid("host write outside a host buffer".into()));
         }
         self.sync()?;
@@ -901,7 +901,7 @@ impl Hip {
         at: usize,
         n: usize,
     ) -> Result<(), HipError> {
-        if (at + n) * 4 > gate.bytes || (at + n) * 4 > up.bytes {
+        if !crate::f32_fits(at, n, gate.bytes) || !crate::f32_fits(at, n, up.bytes) {
             return Err(HipError::Invalid(
                 "silu_mul range outside the buffers".into(),
             ));
@@ -928,7 +928,7 @@ impl Hip {
         dst: &Buffer,
         n: usize,
     ) -> Result<(), HipError> {
-        if (src_at + n) * 4 > src.bytes || n * 4 > dst.bytes {
+        if !crate::f32_fits(src_at, n, src.bytes) || !crate::f32_fits(0, n, dst.bytes) {
             return Err(HipError::Invalid("copy range outside the buffers".into()));
         }
         // SAFETY: the checked ranges are inside the buffers.
@@ -1044,7 +1044,22 @@ impl Hip {
         kernel: usize,
         rows: usize,
     ) -> Result<(), HipError> {
-        // SAFETY: the buffers hold the state, `rows * channels` inputs/outputs and the weights.
+        let window = kernel
+            .checked_sub(1)
+            .and_then(|k| k.checked_mul(channels))
+            .and_then(|v| v.checked_mul(4));
+        let weights = channels.checked_mul(kernel).and_then(|v| v.checked_mul(4));
+        let rows_bytes = rows.checked_mul(channels).and_then(|v| v.checked_mul(4));
+        if kernel < 2
+            || channels == 0
+            || rows == 0
+            || window.is_none_or(|need| need > state.bytes)
+            || weights.is_none_or(|need| need > w.bytes)
+            || rows_bytes.is_none_or(|need| need > qkv.bytes || need > out.bytes)
+        {
+            return Err(HipError::Invalid("gdn conv rows scratch too small".into()));
+        }
+        // SAFETY: the sizes are checked above.
         check("gdn_conv_rows", unsafe {
             ffi::strata_hip_gdn_conv_rows(
                 state.ptr.cast(),
@@ -1074,7 +1089,15 @@ impl Hip {
         stride: usize,
         rows: usize,
     ) -> Result<(), HipError> {
-        if (at + (rows - 1) * stride + heads * cols) * 4 > x.bytes {
+        if rows == 0 {
+            return Ok(());
+        }
+        // the original `(at + (rows - 1) * stride + heads * cols) * 4 > bytes`, without a wrapping add
+        let end = (rows - 1)
+            .saturating_mul(stride)
+            .saturating_add(at)
+            .saturating_add(heads.saturating_mul(cols));
+        if !crate::f32_fits(0, end, x.bytes) {
             return Err(HipError::Invalid("gdn l2 rows outside the buffer".into()));
         }
         // SAFETY: the checked range is inside `x`.
@@ -1104,7 +1127,14 @@ impl Hip {
         stride: usize,
         rows: usize,
     ) -> Result<(), HipError> {
-        if (at + (rows - 1) * stride + n) * 4 > x.bytes {
+        if rows == 0 {
+            return Ok(());
+        }
+        let end = (rows - 1)
+            .saturating_mul(stride)
+            .saturating_add(at)
+            .saturating_add(n);
+        if !crate::f32_fits(0, end, x.bytes) {
             return Err(HipError::Invalid(
                 "gdn scale rows outside the buffer".into(),
             ));

@@ -532,7 +532,7 @@ impl<'a> Qwen4Exp<'a> {
             dense_limit: usize::MAX,
             index: (index_hp.0 > 0 && index_hp.1 > 0).then_some(index_hp),
             ratios,
-            n_vocab: tok.dims[1] as usize,
+            n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
             ple,
         };
         hp.validate()?;

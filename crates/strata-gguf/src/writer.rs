@@ -34,7 +34,22 @@ fn tensor_bytes(t: &TensorSpec) -> u64 {
         t.name,
         t.ty.name()
     );
-    elems / block * t.ty.block_bytes() as u64
+    // the reader derives each row's bytes from `dims[0]` and refuses a row that is not a whole number of blocks, so a
+    // tensor whose *product* is a block multiple but whose innermost dimension is not would be a file it cannot read
+    assert!(
+        t.dims[0].is_multiple_of(block),
+        "tensor {:?}: the innermost dimension {} is not a whole number of {} blocks",
+        t.name,
+        t.dims[0],
+        t.ty.name()
+    );
+    let bytes = (elems / block).checked_mul(t.ty.block_bytes() as u64);
+    assert!(
+        bytes.is_some(),
+        "tensor {:?}: the byte size overflows",
+        t.name
+    );
+    bytes.unwrap_or(0)
 }
 
 fn put_str(out: &mut Vec<u8>, s: &str) {

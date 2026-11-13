@@ -96,10 +96,9 @@ impl AppState {
                     }
                 }
                 ApiKind::OpenAi | ApiKind::Anthropic => {
-                    let unset = |k: &str| {
-                        o.get(k)
-                            .is_none_or(|v| v.is_null() || v.as_i64() == Some(0))
-                    };
+                    // absent or `null` only: `0` (and `-1`) is an explicit "the rest of the context" in the request
+                    // parsers, so a configured default must not replace it
+                    let unset = |k: &str| o.get(k).is_none_or(Value::is_null);
                     if unset("max_tokens") && unset("max_completion_tokens") {
                         o.insert("max_tokens".into(), max.clone());
                     }

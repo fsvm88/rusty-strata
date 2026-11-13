@@ -162,7 +162,12 @@ impl IndexCache {
         trace: &mut dyn FnMut(&str, &[f32]),
     ) -> Option<Vec<usize>> {
         let (r, n_cells, width) = (hp.ratio, pos + 1, hp.width());
-        if n_cells <= width {
+        if n_cells <= width || hp.dim == 0 {
+            return None;
+        }
+        // a caller that did not append the cells before `pos` (or a restored placeholder whose keys were dropped) has
+        // no pooled blocks to score: fall back to the dense attention instead of indexing past the store
+        if self.pooled.len() / hp.dim < n_cells / r {
             return None;
         }
         let mut q = vec![0f32; hp.n_head * hp.dim];

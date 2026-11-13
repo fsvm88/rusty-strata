@@ -509,3 +509,38 @@ fn absurd_lfm2_widths_are_errors() {
         "overflows",
     );
 }
+
+// covers S17-R003
+#[test]
+fn a_one_dimensional_token_table_is_an_error_not_a_panic() {
+    // `token_embd.weight` with nd = 1 (a legal `[n_embd]` F32 tensor the reader accepts) used to be indexed at
+    // `dims[1]` before `validate`; every other loader already used `dims.get(1)`
+    for (tag, arch, (meta, mut ts)) in [
+        (
+            "qwen35moe",
+            "qwen35moe",
+            common::tiny_model_parts(11, false, None, &[], false),
+        ),
+        (
+            "qwen4exp",
+            "qwen4exp",
+            common::tiny_qwen4_parts(12, &[], None),
+        ),
+    ] {
+        let t = ts
+            .iter_mut()
+            .find(|t| t.name == "token_embd.weight")
+            .expect("the token table");
+        let n_embd = t.dims[0];
+        t.dims = vec![n_embd];
+        t.data.truncate(n_embd as usize * 4);
+        let bytes = strata_gguf::writer::write_gguf(&meta, &ts, 32);
+        let load: fn(&GgufSet) -> Result<(), strata_engine::model::ModelError> =
+            if arch == "qwen35moe" {
+                |set| Qwen35Moe::load(set).map(drop)
+            } else {
+                |set| Qwen4Exp::load(set).map(drop)
+            };
+        refused(tag, &bytes, load, "vocabulary size is zero");
+    }
+}

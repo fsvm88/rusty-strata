@@ -691,6 +691,19 @@ async fn text_format_json_schema_is_validated() {
         "{body}"
     );
 
+    // a call-shaped block with no declared tool is not a tool turn: the parser reads one anyway (an empty schema
+    // map), and that used to skip validation and answer 200 with a `function_call` item for an undeclared tool
+    let call = "\u{3c}tool_call\u{3e}\n\u{3c}function=f\u{3e}\n\u{3c}parameter=a\u{3e}\n1\n\u{3c}/parameter\u{3e}\n\u{3c}/function\u{3e}\n\u{3c}/tool_call\u{3e}";
+    let a = app(Arc::new(MockEngine::new(&[&format!(
+        "\u{3c}/think\u{3e}{call}"
+    )])));
+    let (st, body) = post_responses(&a, &req(json!({}))).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
+        "structured_output_failed"
+    );
+
     let (st, _) = post_responses(
         &a,
         &json!({"input": "x", "text": {"format": {"type": "json_schema", "name": "n"}}}),

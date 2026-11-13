@@ -81,6 +81,11 @@ fn ranges_are_checked_with_precise_messages() {
         ),
         ("[sampling]\ntop_k = 65\n", "sampling.top_k"),
         ("[sampling]\ntop_k = 2.5\n", "sampling.top_k"),
+        // a whole float is a TOML float, which the integer field cannot deserialise: the field table says so itself
+        (
+            "[sampling]\ntop_k = 2.0\n",
+            "sampling.top_k: expected a whole number, not 2.0",
+        ),
         (
             "[sampling]\ntop_p = 0\n",
             "sampling.top_p: expected a finite number more than 0 and at most 1, not 0",
@@ -1106,6 +1111,16 @@ fn mcp_config_file_merges_over_the_toml_and_is_validated() {
     let names: Vec<&str> = r.servers.iter().map(|(n, _)| n.as_str()).collect();
     // `off` is back: the file no longer disables it, and the TOML server itself is enabled
     assert_eq!(names, ["a", "c", "new", "off"]);
+
+    // a null under one spelling is "not set": the other spelling is still read (it used to fail as "not an object")
+    std::fs::write(
+        &path,
+        r#"{"mcpServers": null, "mcp_servers": {"only": {"command": "z"}}}"#,
+    )
+    .unwrap();
+    let r = c.mcp.resolved(Some(&path)).unwrap();
+    let names: Vec<&str> = r.servers.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(names.contains(&"only"), "{names:?}");
 
     // every bad file names the path
     for text in [

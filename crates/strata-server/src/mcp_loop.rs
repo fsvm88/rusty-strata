@@ -227,12 +227,12 @@ pub(crate) async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
                     completion_tokens,
                     cached_tokens,
                     stop_sequence,
-                    calls: n,
                     rescued: r,
                     refused: rf,
                     draft_proposed,
                     draft_accepted,
                     cancelled,
+                    ..
                 } => {
                     round = Some(RoundDone {
                         finish: f,
@@ -240,7 +240,6 @@ pub(crate) async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
                         completion_tokens,
                         cached_tokens,
                         stop_sequence,
-                        calls: n,
                         rescued: r,
                         refused: rf,
                         draft_proposed,
@@ -266,7 +265,6 @@ pub(crate) async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
         first_cached.get_or_insert(round.cached_tokens);
         sum_drafts.0 += round.draft_proposed;
         sum_drafts.1 += round.draft_accepted;
-        tool_calls += round.calls;
         rescued += round.rescued;
         refused += round.refused;
 
@@ -278,6 +276,9 @@ pub(crate) async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
             .iter()
             .filter(|c| !offered.contains(&c.name) && c.complete)
             .count();
+        // `totals.tool_calls` is "calls delivered to clients" (S15-R023, S12d): an MCP call is never in
+        // `message.tool_calls`, so it must not count here (an incomplete own call is still delivered, as content)
+        tool_calls += calls.iter().filter(|c| !offered.contains(&c.name)).count();
         let engine_stop = !round.cancelled && round.finish != "length";
         let mut run_them = !mcp_calls.is_empty() && own_done == 0 && engine_stop;
         if run_them && rounds >= rounds_limit {

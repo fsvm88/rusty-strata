@@ -2,7 +2,7 @@
 //!
 //! Decode is memory-bound, and on chips whose L3 is split per core complex (AMD CCDs) one complex's cores can beat all
 //! of them (ADR 0022 addendum). A cache domain is a set of logical CPUs that share one L3. Two named sets exist:
-//! `ccd` is one thread per core of the first domain, `ccd-smt` is every logical CPU of the first domain, `none` is no pinning. With no setting at all the default is `ccd` (one thread per physical core), unless `--threads` asks for more threads than the domain has cores. The process
+//! `ccd` is one thread per core of the first domain, `ccd-smt` is every logical CPU of the first domain, `none` is no pinning. With no setting at all the default is `ccd` (one thread per physical core) when the machine has several cache domains, unless `--threads` asks for more threads than the domain has cores; a machine with one domain keeps rayon's default, one thread per logical CPU (S13-R010). The process
 //! is pinned with `sched_setaffinity` before the worker pool is built, so the workers inherit the mask. The output
 //! never depends on placement (S11-R010).
 
@@ -174,9 +174,9 @@ pub fn pin(cpus: &[usize]) -> Result<(), String> {
 
 /// Applies `--cpu-set` (a name from [`NAMES`]) before the worker pool exists, and returns the thread count to use:
 /// the explicit one, else the set's size. With no setting the default is `ccd` (the first cache domain, one thread per
-/// core; the whole machine when it has one domain), skipped when `threads` asks for more than the domain's cores. A
-/// machine that reports no domains gets one unpinned thread per physical core when that is known. An explicit count
-/// above an explicitly named set's size is an error.
+/// core) when the machine has several domains, skipped when `threads` asks for more than the domain's cores; a
+/// single-domain machine, or one that reports no domains, keeps the caller's count (rayon's default, one thread per
+/// logical CPU, S13-R010). An explicit count above an explicitly named set's size is an error.
 ///
 /// # Errors
 /// An unknown name, no topology, a count above the set, or the kernel refusing the mask.

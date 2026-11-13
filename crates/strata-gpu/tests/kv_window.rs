@@ -270,6 +270,53 @@ fn a_windowed_hybrid_engine_matches_the_full_engine_bit_for_bit() {
 }
 
 // covers S07-R005
+/// A window at or above the context length is the full-resident cache: `KvCache::new` clamps it to `max_ctx`, so the
+/// stack must not take the streamed path for it. It used to (the two places disagreed), which made every token of such
+/// a stack fail as `Unsupported` in a release build and trip `record_cell`'s debug assertion in a test build.
+#[test]
+fn a_window_at_the_context_length_is_the_full_cache() {
+    let Some(gpu) = gpu_or_skip("a_window_at_the_context_length_is_the_full_cache") else {
+        return;
+    };
+    let cfg = Cfg {
+        n_layer: 3,
+        ..Cfg::base(Family::Qwen3Moe, 0x5D_0F_0A)
+    };
+    let set = GgufSet::from_bytes(fixture::write(&cfg)).expect("fixture gguf");
+    let opts = || EngineOptions {
+        budget: u64::MAX,
+        kv_capacity: MAX_CTX,
+    };
+    for window in [MAX_CTX, MAX_CTX + 7] {
+        for k in 1..3 {
+            let mut full = HybridEngine::load(&gpu, &set, opts(), Split::Layers(k)).expect("full");
+            let mut windowed = HybridEngine::load_with_kv_window(
+                &gpu,
+                &set,
+                opts(),
+                Split::Layers(k),
+                &gpu,
+                strata_gpu::DEFAULT_VRAM_RESERVE,
+                window,
+            )
+            .expect("window at the capacity");
+            for i in 0..TOKENS {
+                let t = (i as u32 * 3 + 2) % VOCAB as u32;
+                let (ta, la) = full.step_logits(&gpu, t).expect("full step");
+                let (tb, lb) = windowed.step_logits(&gpu, t).expect("window step");
+                assert_eq!(ta, tb, "window {window} K={k} token {i}: greedy");
+                assert_eq!(
+                    bits(&la),
+                    bits(&lb),
+                    "window {window} K={k} token {i}: logits"
+                );
+            }
+        }
+    }
+    println!("a window at and above the capacity is the full cache: bit-identical");
+}
+
+// covers S07-R005
 /// A rollback inside the window's range: truncate to 5, feed a different suffix, and the logits are a fresh windowed
 /// stack's fed the same prefix and suffix, bit for bit (the ring still holds the cells the shorter sequence reads).
 #[test]

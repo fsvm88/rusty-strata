@@ -74,8 +74,8 @@ fn gpus_are_listed_by_vendor_and_the_report_says_cpu_only() {
         port_free: Some(true),
     });
     assert!(
-        text.contains("CPU-only"),
-        "GPU backend is not implemented yet and the report must say so: {text}"
+        text.contains("the CPU engine") && text.contains("wgpu") && text.contains("HIP"),
+        "the report names what it measures and the device backends: {text}"
     );
     assert!(
         text.contains("AVX-512") && text.contains("/m/a.gguf") && text.contains("fits in RAM"),

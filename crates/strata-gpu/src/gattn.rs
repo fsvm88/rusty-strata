@@ -602,7 +602,8 @@ impl GatedAttention {
     /// graph execution.
     ///
     /// # Errors
-    /// [`GpuError::Shape`] when both vectors are not the same whole number of cells.
+    /// [`GpuError::Shape`] when both vectors are not the same whole number of cells, or hold more cells than the
+    /// cache (`max_ctx`); an over-long upload is refused before the device write, not dropped by it.
     pub fn kv_upload(&self, ops: &Ops, k: &[f32], v: &[f32]) -> Result<(), GpuError> {
         let width = self.shape.n_kv_head * self.shape.head_dim;
         if width == 0 || k.len() != v.len() || !k.len().is_multiple_of(width) {
@@ -610,6 +611,13 @@ impl GatedAttention {
                 "kv upload has {}/{} values, want a whole number of cells of {width}",
                 k.len(),
                 v.len()
+            )));
+        }
+        let cells = k.len() / width;
+        if cells > self.shape.max_ctx {
+            return Err(GpuError::Shape(format!(
+                "kv upload has {cells} cells, more than the cache's {}",
+                self.shape.max_ctx
             )));
         }
         if !k.is_empty() {

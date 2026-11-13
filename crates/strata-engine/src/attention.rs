@@ -68,6 +68,10 @@ pub struct AttnShape {
 /// Appends this token's `k`, `v` (already normed and rotated) and returns `softmax(q k^T / sqrt(d)) v * sigmoid(gate)`
 /// for every query head. `q` and `gate` are `n_head * head_dim`. `select` limits the keys to those cells (ascending,
 /// from the QSA indexer); `None` attends every cell.
+///
+/// # Panics
+/// When `select` names a cell outside the cache (`>= cache.len() / (n_kv_head * head_dim)`): the selection is the
+/// caller's contract, as in [`strata_reference::qsa::selection`], which never returns such a cell.
 #[allow(clippy::too_many_arguments)] // the attention call: shape, cache, q, gate, k, v, selection, output
 pub fn attend(
     shape: &AttnShape,

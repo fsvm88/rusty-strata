@@ -254,23 +254,23 @@ fn eog_and_harmony_texts_get_llama_cpp_s_attributes() {
     let mut tokens: Vec<String> = (0..=255u8).map(|b| byte_to_char(b).to_string()).collect();
     let eog = tokens.len() as u32;
     tokens.push("</s>".to_owned());
-    let tool = tokens.len() as u32;
-    tokens.push("<|tool_response>".to_owned());
+    let user_eog = tokens.len() as u32;
+    tokens.push("<|im_end|>".to_owned());
     let harm = tokens.len() as u32;
     tokens.push("<|message|>".to_owned());
     let mut types = vec![1i32; 256];
     types.push(1); // `</s>` is NORMAL in the file
-    types.push(4); // `<|tool_response>` is USER_DEFINED
+    types.push(4); // `<|im_end|>` is USER_DEFINED
     types.push(1); // `<|message|>` is NORMAL
     let t = Tokenizer::new(tokens, Vec::new(), Some(types), "qwen2").unwrap();
-    assert!(t.is_special(eog) && t.is_special(tool) && t.is_special(harm));
+    assert!(t.is_special(eog) && t.is_special(user_eog) && t.is_special(harm));
     // EOG promotion: `</s>` becomes CONTROL, so only parse_special matches it
     assert_eq!(t.encode("</s>", true).unwrap(), vec![eog]);
     assert_ne!(t.encode("</s>", false).unwrap(), vec![eog]);
     // harmony: forced USER_DEFINED, always matched
     assert_eq!(t.encode("<|message|>", false).unwrap(), vec![harm]);
     // an EOG token that was USER_DEFINED loses the always-match (the CONTROL bit wins for parsing)
-    assert_ne!(t.encode("<|tool_response>", false).unwrap(), vec![tool]);
+    assert_ne!(t.encode("<|im_end|>", false).unwrap(), vec![user_eog]);
 }
 
 // covers S02-R034

@@ -115,6 +115,21 @@ fn a_declared_alignment_of_the_same_value_is_written_once() {
 
 // covers S01-R024
 #[test]
+#[should_panic(expected = "innermost dimension")]
+fn a_row_that_is_not_a_whole_number_of_blocks_is_a_caller_bug() {
+    // the product (4 x 8 = 32) is one Q8_0 block, but the reader derives each row from `dims[0]` = 4 and refuses it:
+    // the writer must not produce a file its own reader calls damaged
+    let t = TensorSpec {
+        name: "w".into(),
+        dims: vec![4, 8],
+        ty: GgmlType::Q8_0,
+        data: vec![0; 34],
+    };
+    let _ = write_gguf(&[], &[t], 32);
+}
+
+// covers S01-R024
+#[test]
 #[should_panic(expected = "do not match its dimensions")]
 fn a_tensor_whose_data_is_short_for_its_dims_is_a_caller_bug() {
     // the layout came from `data.len()`, so the reader took padding and the next tensor's bytes as this one's weights

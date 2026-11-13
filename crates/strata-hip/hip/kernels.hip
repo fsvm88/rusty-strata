@@ -179,8 +179,8 @@ __device__ __forceinline__ uint16_t f32_to_bf16(float x) {
 // ggml_v_expf for one lane (llama.cpp's AVX2 kernel; S17c-U12). fma order and the special-case bit paths match.
 __device__ __forceinline__ float expf_ggml(float x) {
     const float r = 12'582'912.0f;  // 0x1.8p23
-    // the engine's literals as Rust rounds them (log2e is 0x3fb8aa3c, not the nearest float 0x3fb8aa3b)
-    const float z = fmaf(x, __uint_as_float(0x3fb8aa3cu), r);
+    // ggml's hex constants (0x1.715476p+0): the CPU reference keeps the same bits through `f32::from_bits`
+    const float z = fmaf(x, __uint_as_float(0x3fb8aa3bu), r);
     const float n = fadd(z, -r);
     const float inner = fmaf(-n, 0.693145751953125f, x);
     const float b = fmaf(-n, 1.428606765330187e-06f, inner);
@@ -188,7 +188,7 @@ __device__ __forceinline__ float expf_ggml(float x) {
     const float k = __uint_as_float(e + 0x3f80'0000u);
     const bool c = fabsf(n) > 126.0f;
     const float u = fmul(b, b);
-    const float t1 = fmaf(0.008247390389442444f, b, __uint_as_float(0x3d2b9f18u));
+    const float t1 = fmaf(0.008247390389442444f, b, __uint_as_float(0x3d2b9f17u));
     const float t2 = fmaf(0.16668395698070526f, b, 0.4999912679195404f);
     const float j = fmaf(fmaf(t1, u, t2), u, fmul(0.9999994039535522f, b));
     if (!c) {

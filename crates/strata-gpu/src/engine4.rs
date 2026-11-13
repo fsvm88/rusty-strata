@@ -168,6 +168,28 @@ fn plan_of(set: &GgufSet, hp: &Hp4, kv: usize, k: usize) -> Plan4 {
             p.per_layer += pair_bytes(e)
                 + pair_bytes(qdim)
                 + 4 * (hp.n_rot as u64 + 7 * qdim + 3 * kvdim + nh * kv);
+            // a sparse layer that carries its indexer tensors builds a `QsaDev` too (S19-R110): its own activation
+            // pair, the per-cell key cache, the pooled blocks and the per-token scratch. Not counting them let a
+            // `Refuse`/`Layers(k)` plan pass `resolve` and then fail the build with `OutOfMemory`.
+            let ratio = hp.ratios.get(il).copied().unwrap_or(0);
+            if ratio > 0
+                && let Some((ixh, ixd, _)) = hp.index
+                && set
+                    .tensor_info(&format!("{prefix}indexer.q_proj.weight"))
+                    .is_some()
+            {
+                let (ixh, ixd, ratio) = (ixh as u64, ixd as u64, ratio as u64);
+                let blocks = (kv / ratio).max(1);
+                p.per_layer += pair_bytes(e)
+                    + 4 * (e
+                        + kv * ixd
+                        + blocks * ixd
+                        + 2 * blocks
+                        + ixd
+                        + 3 * ixh * ixd
+                        + 2 * hp.n_rot as u64)
+                    + 16; // the indexer's token uniform
+            }
         }
     }
     p.arena = Scratch::planned_bytes(moe_shape(hp).scratch_dims());

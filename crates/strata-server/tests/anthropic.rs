@@ -683,3 +683,46 @@ fn tool_use_inputs_are_normalised_like_openai_arguments() {
         json!({"arguments": "not json"})
     );
 }
+
+// covers S12d-R013
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_rescued_inside_a_streamed_argument_waits_for_the_streamed_call() {
+    // a model that re-opens  think  inside an argument and writes a complete declared call there: the rescued call
+    // must not arrive between the streamed call's start and its end, or the streamed call is closed mid-JSON and
+    // then emitted a second time (every encoder ends a streamed call on the next call event)
+    let inner = "\u{3c}tool_call\u{3e}\n\u{3c}function=get_weather\u{3e}\n\u{3c}parameter=city\u{3e}\n\"X\"\n\u{3c}/parameter\u{3e}\n\u{3c}/function\u{3e}\n\u{3c}/tool_call\u{3e}";
+    let script = format!(
+        "\u{3c}/think\u{3e}\n\n\u{3c}tool_call\u{3e}\n\u{3c}function=get_weather\u{3e}\n\u{3c}parameter=city\u{3e}\n\"Par \u{3c}think\u{3e}\n{inner}\n\u{3c}/think\u{3e}\"\n\u{3c}/parameter\u{3e}\n\u{3c}/function\u{3e}\n\u{3c}/tool_call\u{3e}"
+    );
+    let mut b = msg("weather in Paris?");
+    weather_tools(&mut b);
+    b["stream"] = json!(true);
+    let (_, body) = post(
+        &app(Arc::new(MockEngine::new(&[&script]))),
+        "/v1/messages",
+        &b,
+        &[],
+    )
+    .await;
+    let ev = events(&body);
+    // every tool_use block's deltas concatenate to valid JSON (a block closed mid-argument would not)
+    let mut blocks: Vec<String> = Vec::new();
+    for (n, v) in &ev {
+        if n == "content_block_start" && v["content_block"]["type"] == "tool_use" {
+            blocks.push(String::new());
+        }
+        if n == "content_block_delta" && v["delta"]["type"] == "input_json_delta" {
+            let last = blocks.last_mut().expect("a delta outside a block");
+            last.push_str(v["delta"]["partial_json"].as_str().unwrap());
+        }
+    }
+    let parsed: Vec<Value> = blocks
+        .iter()
+        .map(|s| {
+            serde_json::from_str(s).unwrap_or_else(|e| panic!("block input {s:?} is not JSON: {e}"))
+        })
+        .collect();
+    assert_eq!(parsed.len(), 2, "the streamed and the rescued call: {ev:?}");
+    assert_eq!(parsed[0]["city"], "\"Par \"");
+    assert_eq!(parsed[1]["city"], "\"X\"");
+}

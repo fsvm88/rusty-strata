@@ -588,6 +588,46 @@ fn the_plan_is_at_least_the_device_allocation() {
 }
 
 // covers S19-R094
+/// A sparse layer builds a `QsaDev` besides its attention buffers; the plan must count those too, or `Refuse`/`Layers(k)`
+/// approves a plan that does not fit and the build fails with `OutOfMemory` instead of `WouldExceedBudget`.
+#[test]
+fn a_sparse_plan_is_at_least_the_device_allocation() {
+    let Some(gpu) = gpu_or_skip("a_sparse_plan_is_at_least_the_device_allocation") else {
+        return;
+    };
+    let cfg = Cfg4 {
+        index_ratio: 4,
+        index_heads: 2,
+        index_dim: 32,
+        index_top_k: 8,
+        ..Cfg4::base(0x5D_1202, Kinds4::a(), GgmlType::Bf16)
+    };
+    let set = set_of(&cfg);
+    // the pipelines are not part of the plan (they are the same for every K); measure them on their own
+    let before = gpu.created_bytes();
+    let _ops = Ops::new(&gpu);
+    let ops_bytes = gpu.created_bytes() - before;
+    drop(_ops);
+    for k in 1..=cfg.n_layer {
+        let plan: Plan4 = Hybrid4Engine::plan_prefix(&set, TOKENS, k).expect("plan");
+        let before = gpu.created_bytes();
+        let eng = Hybrid4Engine::load(&gpu, &set, opts(TOKENS), Split::Layers(k)).expect("load");
+        let built = (gpu.created_bytes() - before).saturating_sub(ops_bytes);
+        println!(
+            "sparse plan K={k}: plan {} bytes, device allocation {built} bytes, margin {}",
+            plan.total(),
+            plan.total() as i128 - built as i128
+        );
+        assert!(
+            built <= plan.total(),
+            "K={k}: the device allocation {built} is over the plan {}",
+            plan.total()
+        );
+        drop(eng);
+    }
+}
+
+// covers S19-R094
 #[test]
 fn the_cpu_tail_holds_no_rows_for_the_device_layers() {
     let Some(gpu) = gpu_or_skip("the_cpu_tail_holds_no_rows_for_the_device_layers") else {

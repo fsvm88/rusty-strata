@@ -764,7 +764,9 @@ impl Stack {
                 }
                 None => None,
             };
-            let windowed = kv_window.is_some();
+            // `KvCache::new` clamps a window to `1..=max_ctx`, so a window at or above the context length is the
+            // full-resident cache: taking the streamed path for it would make `record_cell` refuse every token
+            let windowed = kv_window.is_some_and(|w| w < first.max_ctx);
             if windowed && trace {
                 return Err(GpuError::Unsupported(
                     "a KV residency window has no per-token trace (S07-R005)".into(),
@@ -938,7 +940,7 @@ impl Stack {
                 chunk: None,
                 rollback: None,
                 windowed: windowed_graphs,
-                stream: kv_window.map(|_| ops.stream_pipelines()),
+                stream: windowed.then(|| ops.stream_pipelines()),
             })
         })
     }

@@ -157,3 +157,57 @@ fn spec_coverage() -> ExitCode {
         ExitCode::FAILURE
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requirement_ids_are_found_exactly_at_their_boundaries() {
+        assert_eq!(id_at(b"S01-R001", 0).as_deref(), Some("S01-R001"));
+        assert_eq!(id_at(b"S12a-R003", 0).as_deref(), Some("S12a-R003"));
+        assert_eq!(id_at(b"xx S04-R010 yy", 3).as_deref(), Some("S04-R010"));
+        // not an id: too short, a missing separator, a non-digit, an unknown suffix
+        assert_eq!(id_at(b"S01-R00", 0), None);
+        assert_eq!(id_at(b"S01X-R001", 0), None);
+        assert_eq!(id_at(b"S0a-R001", 0), None);
+        assert_eq!(id_at(b"X01-R001", 0), None);
+        assert_eq!(id_at(b"S01-R00a", 0), None);
+        assert_eq!(id_at(b"S01-R001", 1), None);
+        assert_eq!(id_at(b"", 0), None);
+    }
+
+    #[test]
+    fn every_id_in_a_line_is_collected_in_order() {
+        assert_eq!(
+            all_ids("covers S04-R010 and S04-R011, see S12a-R003"),
+            ["S04-R010", "S04-R011", "S12a-R003"]
+        );
+        assert!(all_ids("no ids here S01R001").is_empty());
+    }
+
+    #[test]
+    fn the_walk_skips_target_directories_and_keeps_the_requested_extension() {
+        let dir = std::env::temp_dir().join(format!("xtask-walk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a/target")).expect("mkdir");
+        fs::create_dir_all(dir.join("a/b")).expect("mkdir");
+        fs::write(dir.join("a/one.md"), "x").expect("write");
+        fs::write(dir.join("a/target/two.md"), "x").expect("write");
+        fs::write(dir.join("a/b/three.md"), "x").expect("write");
+        fs::write(dir.join("a/b/four.rs"), "x").expect("write");
+        let mut found = Vec::new();
+        walk(&dir, "md", &mut found);
+        found.sort();
+        let names: Vec<String> = found
+            .iter()
+            .map(|p| p.strip_prefix(&dir).unwrap().display().to_string())
+            .collect();
+        assert_eq!(names, ["a/b/three.md", "a/one.md"]);
+        // a missing directory is not an error (it yields nothing)
+        let mut none = Vec::new();
+        walk(&dir.join("missing"), "md", &mut none);
+        assert!(none.is_empty());
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+}

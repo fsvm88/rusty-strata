@@ -102,6 +102,16 @@ fn route_matches_engine_top_k_on_host_logits() {
             true,
         ),
     ];
+    // a k the kernel cannot hold (its selection list is 16 entries) or that exceeds the expert count is refused
+    for k in [0usize, 17, 513] {
+        let bad = ops
+            .route_host(&vec![0.0f32; 512], k, true)
+            .expect_err("k outside 1..=16 and 1..=n");
+        assert!(
+            matches!(bad, strata_gpu::GpuError::Shape(_)),
+            "k {k}: {bad:?}"
+        );
+    }
     for (name, logits, k, norm) in cases {
         let (want_p, want_ids, want_w) = cpu_route(&logits, k, norm);
         let (got_p, got_ids, got_w) = ops.route_host(&logits, k, norm).expect("device");
