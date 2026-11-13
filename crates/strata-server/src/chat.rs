@@ -77,7 +77,7 @@ pub(crate) async fn chat_completions(
                 .extend(extras.iter().map(mcp::McpTool::template));
             let engine = s.engine.clone();
             let prepared = match tokio::task::block_in_place(|| {
-                prepare_request(engine.as_ref(), s.config.fit_max_tokens, req)
+                prepare_request(engine.as_ref(), s.config.fit_max_tokens, req, true)
             }) {
                 Ok(p) => p,
                 Err(e) => {

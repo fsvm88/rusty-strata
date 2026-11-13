@@ -5,12 +5,26 @@ mod common;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use common::http::{events, post_responses};
+use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use strata_server::engine::MockEngine;
 use strata_server::responses::{is_thread_title, title_text};
 use strata_server::{ServerConfig, router};
+use tower::ServiceExt;
+
+async fn get(a: &Router, path: &str) -> (StatusCode, Value) {
+    let res = a
+        .clone()
+        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let st = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (st, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
 
 fn app(e: Arc<MockEngine>, titles: bool) -> Router {
     router(
@@ -184,6 +198,33 @@ async fn a_streamed_thread_title_has_the_ordinary_event_order() {
             .map(|e| e["sequence_number"].as_u64().unwrap())
             .collect::<Vec<_>>(),
         (0..9).collect::<Vec<_>>()
+    );
+}
+
+// covers S12c-R013 S15-R007
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streamed_thread_title_finishes_its_monitor_record() {
+    let e = Arc::new(MockEngine::new(&["engine answer"]));
+    let a = router(
+        e,
+        ServerConfig {
+            codex_thread_titles: true,
+            api_monitor: true,
+            ..ServerConfig::default()
+        },
+    );
+    let mut req = title_request(json!("User prompt:\nhello"));
+    req["stream"] = json!(true);
+    let (st, body) = post_responses(&a, &req).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (st, v) = get(&a, "/api/requests").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let r = &v["requests"][0];
+    assert_eq!(r["state"], "completed", "{v}");
+    assert_eq!(r["http_status"], 200, "{v}");
+    assert!(
+        r["finished_at"].is_u64(),
+        "a synthetic answer must not stay queued forever: {v}"
     );
 }
 

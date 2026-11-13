@@ -112,6 +112,39 @@ fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
+/// The `content` of one Chat message: a string, null, or an array of content parts. The server is text-only, so only
+/// `text` parts are accepted (an array passed to the template would otherwise reach the model as a Python `repr`, and
+/// an `image_url` part would be tokenised as megabytes of base64).
+fn chat_content(m: &Map<String, Value>) -> Result<Value, ApiError> {
+    match m.get("content") {
+        None | Some(Value::Null) => Ok(Value::Null),
+        Some(Value::String(s)) => Ok(Value::String(s.clone())),
+        Some(Value::Array(parts)) => {
+            let mut text = String::new();
+            for p in parts {
+                match p.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text" => {
+                        text.push_str(p.get("text").and_then(Value::as_str).ok_or_else(|| {
+                            ApiError::invalid(
+                                "content parts of type \"text\" need a \"text\" string",
+                            )
+                        })?)
+                    }
+                    other => {
+                        return Err(ApiError::invalid(format!(
+                            "content parts of type {other:?} are not supported by this server"
+                        )));
+                    }
+                }
+            }
+            Ok(Value::String(text))
+        }
+        Some(_) => Err(ApiError::invalid(
+            "content must be a string or a list of content parts",
+        )),
+    }
+}
+
 /// Parses and validates a chat completions body.
 ///
 /// # Errors
@@ -152,10 +185,7 @@ pub fn parse_chat_request(req: &Value) -> Result<ChatRequest, ApiError> {
         }
         let mut out = Map::new();
         out.insert("role".into(), json!(role));
-        out.insert(
-            "content".into(),
-            m.get("content").cloned().unwrap_or(Value::Null),
-        );
+        out.insert("content".into(), chat_content(m)?);
         if let Some(r) = m
             .get("reasoning_content")
             .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))

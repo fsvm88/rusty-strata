@@ -76,6 +76,43 @@ fn sse(body: &str) -> Vec<String> {
 
 // covers S12a-R001
 #[tokio::test(flavor = "multi_thread")]
+async fn content_parts_are_flattened_and_non_text_parts_are_refused() {
+    let e = Arc::new(MockEngine::new(&["</think>ok"]));
+    let a = app(e.clone(), None);
+    let body = json!({"model": "m", "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "say hi"},
+        {"type": "text", "text": " twice"}
+    ]}]});
+    let (st, text) = post(&a, "/v1/chat/completions", &body, &[]).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    {
+        let seen = e.seen.lock().unwrap();
+        let prompt = e.tokenizer().decode(&seen[0].ids).unwrap();
+        assert!(prompt.contains("say hi twice"), "{prompt}");
+        assert!(
+            !prompt.contains("'type'") && !prompt.contains("image_url"),
+            "the parts must not reach the model as a Python repr: {prompt}"
+        );
+    }
+    // the server is text-only: every other part type is a 400, never a prompt full of base64
+    for part in [
+        json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}),
+        json!({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}),
+        json!({"text": "no type"}),
+    ] {
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": [part]}]});
+        let (st, text) = post(&a, "/v1/chat/completions", &body, &[]).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{text}");
+    }
+    let body = json!({"model": "m", "messages": [{"role": "user", "content": 7}]});
+    assert_eq!(
+        post(&a, "/v1/chat/completions", &body, &[]).await.0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+// covers S12a-R001
+#[tokio::test(flavor = "multi_thread")]
 async fn non_stream_response_shape() {
     let e = Arc::new(MockEngine::new(&["</think>Hello there"]));
     let (st, body) = post(
@@ -329,7 +366,7 @@ async fn token_budget() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert!(body.contains("context"), "{body}");
     let (st, _) = post(
-        &app(small, None),
+        &app(small.clone(), None),
         "/v1/chat/completions",
         &chat(&"y".repeat(100)),
         &[],
@@ -340,11 +377,10 @@ async fn token_budget() {
         StatusCode::BAD_REQUEST,
         "a prompt longer than the context"
     );
-    assert!(small_not_called(&e));
-}
-
-fn small_not_called(_: &Arc<MockEngine>) -> bool {
-    true
+    assert!(
+        small.seen.lock().unwrap().is_empty(),
+        "a prompt refused by the context check never reaches the engine"
+    );
 }
 
 // covers S12a-R006

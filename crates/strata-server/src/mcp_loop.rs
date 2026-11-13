@@ -204,7 +204,9 @@ pub(crate) async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
                             own_completed += 1;
                         }
                         if !was_open {
-                            // a call rescued from the reasoning, or a one-shot (non-stream) generation
+                            // a call rescued from the reasoning, or a one-shot (non-stream) generation: it never had
+                            // a CallStart, so it must count as started here or a complete call would finish as "stop"
+                            own_started += 1;
                             let c = call_json(name_calls, &call_id(), &name, &arguments);
                             name_calls += 1;
                             if !mcp_send(
@@ -343,7 +345,7 @@ pub(crate) async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
         let engine_for_prepare = Arc::clone(&engine);
         let fit = state.config.fit_max_tokens;
         prepared = match tokio::task::block_in_place(|| {
-            prepare_request(engine_for_prepare.as_ref(), fit, next)
+            prepare_request(engine_for_prepare.as_ref(), fit, next, true)
         }) {
             Ok(p) => p,
             Err(e) => {

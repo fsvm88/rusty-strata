@@ -576,6 +576,27 @@ async fn count_tokens_matches_the_prompt_without_running_the_model() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
 
+// covers S12b-R010
+#[tokio::test(flavor = "multi_thread")]
+async fn count_tokens_answers_past_the_context_instead_of_refusing() {
+    // counting a long document is the point of the endpoint; only a real request has to fit the context
+    let e = Arc::new(MockEngine::new(&["x"]).with_context(64));
+    let b = msg(&"a long prompt ".repeat(40));
+    let (st, body) = post(&app(e.clone()), "/v1/messages/count_tokens", &b, &[]).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let n = serde_json::from_str::<Value>(&body).unwrap()["input_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(n > 64, "the count must exceed the 64-token context: {n}");
+    assert!(e.seen.lock().unwrap().is_empty(), "the model must not run");
+    let (st, _) = post(&app(e), "/v1/messages", &b, &[]).await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "the same prompt is still refused when it would run"
+    );
+}
+
 // covers S12b-R011
 #[tokio::test(flavor = "multi_thread")]
 async fn auth_headers() {

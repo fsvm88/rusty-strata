@@ -32,7 +32,7 @@ pub(crate) async fn messages(
     let engine = s.engine.clone();
     let prepared = match tokio::task::block_in_place(|| {
         anthropic::parse_messages_request(&body)
-            .and_then(|r| prepare_request(engine.as_ref(), s.config.fit_max_tokens, r))
+            .and_then(|r| prepare_request(engine.as_ref(), s.config.fit_max_tokens, r, true))
     }) {
         Ok(p) => p,
         Err(e) => {
@@ -116,7 +116,7 @@ pub(crate) async fn count_tokens(
         let mut req = anthropic::parse_messages_request(&body)?;
         req.max_new = None;
         Ok(
-            prepare_request(engine.as_ref(), s.config.fit_max_tokens, req)?
+            prepare_request(engine.as_ref(), s.config.fit_max_tokens, req, false)?
                 .ids
                 .len(),
         )

@@ -351,6 +351,42 @@ async fn own_tools_still_go_to_the_client() {
     hub.close().await;
 }
 
+// covers S12g-R015 S12g-R017
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_call_rescued_from_the_reasoning_finishes_as_tool_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("fake.jsonl");
+    let hub = loop_hub(&[], &log).await;
+    // the call ends the reasoning, so it is rescued whole (no CallStart) and never runs
+    let script = "Let me check.\n\n<tool_call>\n<function=lookup>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>";
+    let e = engine(&[script, "never"]);
+    let mut body = chat(true);
+    body["tools"] = lookup_tool();
+    let (st, text) = post(
+        &app(e.clone(), Some(hub.clone()), None),
+        &body,
+        "application/json",
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    let cs = chunks(&text);
+    let calls: Vec<&Value> = cs
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"].get("tool_calls"))
+        .map(|t| &t[0])
+        .collect();
+    assert_eq!(calls.len(), 1, "one whole call: {text}");
+    assert_eq!(calls[0]["function"]["name"], "lookup");
+    assert_eq!(
+        cs.last().unwrap()["choices"][0]["finish_reason"],
+        "tool_calls",
+        "a complete rescued own call is a tool call, not a plain stop"
+    );
+    assert_eq!(e.seen.lock().unwrap().len(), 1, "an own call does not run");
+    hub.close().await;
+}
+
 // covers S12g-R013 S12g-R016 (upstream test 19)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_error_is_a_result() {

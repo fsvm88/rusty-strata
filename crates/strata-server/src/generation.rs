@@ -393,13 +393,9 @@ pub(crate) fn spawn_generation(
             })
         }))
         .unwrap_or_else(|panic| {
-            let what = panic
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_owned())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_default();
             Err(EngineError::Failed(format!(
-                "the engine failed unexpectedly ({what}); the next request starts again"
+                "the engine failed unexpectedly ({}); the next request starts again",
+                panic_text(&*panic)
             )))
         });
         done.store(true, Ordering::Relaxed);
@@ -427,8 +423,12 @@ pub(crate) fn spawn_generation(
             let _ = tx.blocking_send(Out::Failed(m));
             return;
         }
-        match result {
-            Ok(stats) => {
+        // The reply tail can panic too (detokeniser, parsers, stop matcher). Catch it like the engine, so a bug still
+        // ends this request with an error and its accounting, instead of killing the worker without a record
+        // (S13-R005).
+        let tail = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<(), EngineError> {
+                let stats = result?;
                 let tail = detok.finish();
                 let mut pieces = if tail.is_empty() {
                     Vec::new()
@@ -512,29 +512,47 @@ pub(crate) fn spawn_generation(
                     draft_accepted: stats.draft_accepted,
                     cancelled: matches!(stats.finish, Finish::Cancelled),
                 });
+                Ok(())
+            },
+        ));
+        let failed = match tail {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(panic) => Some(format!(
+                "the server failed while finishing the reply ({}); the next request starts again",
+                panic_text(&*panic)
+            )),
+        };
+        if let Some(m) = failed {
+            if own {
+                metrics.extras(
+                    mid,
+                    metrics::Extras {
+                        tool_calls: calls,
+                        rescued: reason.rescued,
+                        refused: reason.refused,
+                        forced,
+                        ..Default::default()
+                    },
+                );
+                metrics.set_load_info(engine.load_info());
+                metrics.end(mid, "error", 0, metrics::Outcome::Error);
+                metrics.monitor_http(monitor, 503, &ApiError::server(m.clone()).body());
+                metrics.monitor_finish(monitor, "error");
             }
-            Err(e) => {
-                if own {
-                    metrics.extras(
-                        mid,
-                        metrics::Extras {
-                            tool_calls: calls,
-                            rescued: reason.rescued,
-                            refused: reason.refused,
-                            forced,
-                            ..Default::default()
-                        },
-                    );
-                    metrics.set_load_info(engine.load_info());
-                    metrics.end(mid, "error", 0, metrics::Outcome::Error);
-                    metrics.monitor_http(monitor, 503, &ApiError::server(e.to_string()).body());
-                    metrics.monitor_finish(monitor, "error");
-                }
-                let _ = tx.blocking_send(Out::Failed(e.to_string()));
-            }
+            let _ = tx.blocking_send(Out::Failed(m));
         }
     });
     rx
+}
+
+/// The text a caught panic carries (`panic!` with a string, or the type name), for an error sentence.
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic without a message".to_owned())
 }
 
 /// tool name -> its `parameters` schema, for typing argument values.

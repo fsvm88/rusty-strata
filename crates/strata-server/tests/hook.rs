@@ -44,6 +44,25 @@ fn a_missing_program_and_a_hang_are_reported() {
 
 // covers S13-R006
 #[test]
+fn a_background_process_holding_the_pipes_cannot_wedge_the_load() {
+    // the shell exits at once, but the sleeping child inherits stdout/stderr: waiting for EOF there would block the
+    // model load forever (the hook runner stops draining after a short grace)
+    let t = std::time::Instant::now();
+    let out = run(
+        &argv(&["sh", "-c", "sleep 5 & echo started; exit 0"]),
+        Duration::from_secs(5),
+    )
+    .expect("the hook exited successfully");
+    assert_eq!(out.trim(), "started");
+    assert!(
+        t.elapsed() < Duration::from_secs(4),
+        "the runner waited for the background process: {:?}",
+        t.elapsed()
+    );
+}
+
+// covers S13-R006
+#[test]
 fn no_shell_is_involved() {
     let out = run(
         &argv(&["echo", "a; touch /tmp/strata-hook-should-not-exist $HOME"]),

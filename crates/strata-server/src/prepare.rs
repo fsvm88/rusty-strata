@@ -29,7 +29,12 @@ pub(crate) fn prepare(
 ) -> Result<Prepared, ApiError> {
     let mut body = body.clone();
     config.sampling.fill(&mut body);
-    prepare_request(engine, config.fit_max_tokens, parse_chat_request(&body)?)
+    prepare_request(
+        engine,
+        config.fit_max_tokens,
+        parse_chat_request(&body)?,
+        true,
+    )
 }
 
 /// Sets the template variables `bos_token` and `eos_token` to the texts of the BOS and EOS tokens, or to empty strings
@@ -77,6 +82,7 @@ pub(crate) fn prepare_request(
     engine: &dyn Engine,
     fit_max_tokens: bool,
     mut req: ChatRequest,
+    enforce_context: bool,
 ) -> Result<Prepared, ApiError> {
     if let Some(f) = &req.format {
         f.inject(&mut req.messages);
@@ -125,23 +131,29 @@ pub(crate) fn prepare_request(
     req.messages = messages.as_array().cloned().unwrap_or_default();
     req.tools = tools.and_then(|t| t.as_array().cloned());
     let ctx_len = engine.max_context();
-    if ids.len() >= ctx_len {
-        return Err(ApiError::invalid(format!(
-            "the prompt has {} tokens but the context is {ctx_len}",
-            ids.len()
-        )));
-    }
-    let room = ctx_len - ids.len();
-    let max_new = match req.max_new {
-        Some(n) if n > room && fit_max_tokens => room,
-        Some(n) if n > room => {
+    // The token-count endpoint asks how long the prompt is, not whether it would run: it returns the count past the
+    // context instead of a 400 (S12b-R012).
+    let max_new = if enforce_context {
+        if ids.len() >= ctx_len {
             return Err(ApiError::invalid(format!(
-                "the prompt ({} tokens) plus max_tokens ({n}) exceeds the context ({ctx_len})",
+                "the prompt has {} tokens but the context is {ctx_len}",
                 ids.len()
             )));
         }
-        Some(n) => n,
-        None => room,
+        let room = ctx_len - ids.len();
+        match req.max_new {
+            Some(n) if n > room && fit_max_tokens => room,
+            Some(n) if n > room => {
+                return Err(ApiError::invalid(format!(
+                    "the prompt ({} tokens) plus max_tokens ({n}) exceeds the context ({ctx_len})",
+                    ids.len()
+                )));
+            }
+            Some(n) => n,
+            None => room,
+        }
+    } else {
+        0
     };
     let thinking = text.trim_end().ends_with("<think>");
     Ok(Prepared {

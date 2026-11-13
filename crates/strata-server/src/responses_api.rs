@@ -81,11 +81,9 @@ pub(crate) async fn responses(
     );
     if s.config.codex_thread_titles && responses::is_thread_title(&body) {
         let text = json!({"title": responses::title_text(&body)}).to_string();
-        // the synthetic answer records its status only (the guard finishes the record, spec S15-R007)
+        // The synthetic answer records its status only, and there is no generation worker to finish the record: the
+        // guard's drop does it (spec S15-R007). Defusing it here would leave the record `queued` forever.
         monitor.status(200);
-        if stream {
-            monitor.defuse();
-        }
         return responses_ready(stream, asm.thread_title(&text));
     }
     // spec S12c-R014: a Codex compaction request of a conversation whose last prompt was kept is rendered with those
@@ -105,13 +103,13 @@ pub(crate) async fn responses(
         let engine = engine.as_ref();
         let fit = s.config.fit_max_tokens;
         if !reused {
-            return prepare_request(engine, fit, chat);
+            return prepare_request(engine, fit, chat, true);
         }
         let mut as_sent = chat.clone();
         as_sent.tools = own_tools.clone();
-        match prepare_request(engine, fit, chat) {
+        match prepare_request(engine, fit, chat, true) {
             // too long (or otherwise unrenderable) with the kept tools: the request as sent (spec S12c-R014 c)
-            Err(_) => prepare_request(engine, fit, as_sent),
+            Err(_) => prepare_request(engine, fit, as_sent, true),
             ok => ok,
         }
     }) {
