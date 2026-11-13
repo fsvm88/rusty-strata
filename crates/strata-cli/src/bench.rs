@@ -54,6 +54,9 @@ impl Plan {
         if !(1..=MAX_REPS).contains(&self.reps) {
             return Err(format!("--reps must be between 1 and {MAX_REPS}"));
         }
+        if self.prompt_tokens.checked_add(self.gen_tokens).is_none() {
+            return Err("--prompt-tokens plus --gen is too large".into());
+        }
         Ok(())
     }
 }

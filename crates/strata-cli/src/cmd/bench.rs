@@ -119,13 +119,14 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
         reps: a.reps,
     };
     plan.validate().map_err(CliError::Usage)?;
-    let ctx = a
-        .context
-        .unwrap_or(plan.prompt_tokens + plan.gen_tokens + 16);
-    if ctx < plan.prompt_tokens + plan.gen_tokens {
+    let need = plan
+        .prompt_tokens
+        .checked_add(plan.gen_tokens)
+        .ok_or_else(|| CliError::Usage("--prompt-tokens plus --gen is too large".into()))?;
+    let ctx = a.context.unwrap_or_else(|| need.saturating_add(16));
+    if ctx < need {
         return Err(CliError::Usage(format!(
-            "--context {ctx} is shorter than the prompt and the generation together ({} tokens)",
-            plan.prompt_tokens + plan.gen_tokens
+            "--context {ctx} is shorter than the prompt and the generation together ({need} tokens)"
         )));
     }
     let prefill_text = a.prefill.clone().unwrap_or_else(|| "auto".into());

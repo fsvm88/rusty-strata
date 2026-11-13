@@ -27,7 +27,9 @@ pub enum Attribution {
 pub fn attribution(before: u64, after: u64, newest_path: Option<&str>) -> Attribution {
     if after == before {
         Attribution::NoRecord
-    } else if after == before + 1 && newest_path.is_some_and(|p| p.ends_with("/chat/completions")) {
+    } else if after == before.saturating_add(1)
+        && newest_path.is_some_and(|p| p.ends_with("/chat/completions"))
+    {
         Attribution::Ours
     } else {
         Attribution::Contended
@@ -39,9 +41,10 @@ pub fn attribution(before: u64, after: u64, newest_path: Option<&str>) -> Attrib
 #[must_use]
 pub fn prompt_text(rep: usize, prompt_tokens: usize) -> String {
     let words: Vec<&str> = BENCH_TEXT.split_whitespace().collect();
-    let want = (prompt_tokens * 3 / 4).max(1);
+    let want = prompt_tokens.saturating_mul(3) / 4;
+    let want = want.max(1);
     (0..want)
-        .map(|i| words[(rep + i) % words.len()])
+        .map(|i| words[i.wrapping_add(rep) % words.len()])
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -516,6 +519,12 @@ mod tests {
         );
         assert_eq!(attribution(4, 4, None), Attribution::NoRecord);
         assert_eq!(attribution(0, 1, None), Attribution::Contended);
+        // a server counter at the top of the range must not wrap into "a request finished"
+        assert_eq!(
+            attribution(u64::MAX, 0, Some("/v1/chat/completions")),
+            Attribution::Contended
+        );
+        assert_eq!(attribution(u64::MAX, u64::MAX, None), Attribution::NoRecord);
     }
 
     #[test]

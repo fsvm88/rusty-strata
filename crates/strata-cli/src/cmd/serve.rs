@@ -118,10 +118,10 @@ pub(crate) fn serve(
     // file, and for the message boundary the upstream switch `STRATA_CACHE_MESSAGE_BOUNDARY` over it (S13-R007)
     let mut prompt_cache = strata_server::prompt_cache::Schedule::default();
     if let Some(n) = cfg.and_then(|c| c.model.prompt_cache_every) {
-        prompt_cache.every = n as usize;
+        prompt_cache.every = usize::try_from(n).unwrap_or(usize::MAX);
     }
     if let Some(n) = cfg.and_then(|c| c.model.prompt_cache_root) {
-        prompt_cache.root = n as usize;
+        prompt_cache.root = usize::try_from(n).unwrap_or(usize::MAX);
     }
     if let Some(b) = cfg.and_then(|c| c.model.prompt_cache_tail) {
         prompt_cache.tail = b;
@@ -134,11 +134,15 @@ pub(crate) fn serve(
         };
     let prompt_cache_entries = cfg
         .and_then(|c| c.model.prompt_cache)
-        .map_or(strata_server::cpu::DEFAULT_PROMPT_CACHE, |n| n as usize);
-    let prompt_cache_bytes = cfg
-        .and_then(|c| c.model.prompt_cache_mib)
-        .map_or(strata_server::cpu::DEFAULT_PROMPT_CACHE_MIB, |n| n as usize)
-        << 20;
+        .map_or(strata_server::cpu::DEFAULT_PROMPT_CACHE, |n| {
+            usize::try_from(n).unwrap_or(usize::MAX)
+        });
+    let prompt_cache_bytes = mib_to_bytes(
+        cfg.and_then(|c| c.model.prompt_cache_mib)
+            .map_or(strata_server::cpu::DEFAULT_PROMPT_CACHE_MIB, |n| {
+                usize::try_from(n).unwrap_or(usize::MAX)
+            }),
+    );
     // command line > environment > config file > off (spec S05-R010)
     let gumbel = if gumbel {
         true
@@ -403,8 +407,7 @@ pub(crate) fn serve(
             .trusted_origins
             .clone_from(&c.server.trusted_origins);
         if let Some(secs) = c.lifecycle.engine_silence_s {
-            server_cfg.engine_silence =
-                (secs > 0.0).then(|| std::time::Duration::from_secs_f64(secs));
+            server_cfg.engine_silence = (secs > 0.0).then(|| duration_secs(secs));
         }
         server_cfg.tool_call_recovery = c.server.tool_call_recovery;
         server_cfg.codex_thread_titles = c.server.codex_thread_titles;
@@ -414,7 +417,7 @@ pub(crate) fn serve(
             .lifecycle
             .idle_unload_s
             .filter(|s| *s > 0.0)
-            .map(std::time::Duration::from_secs_f64);
+            .map(duration_secs);
     }
     server_cfg.hardware_root = Some(PathBuf::from("/"));
     server_cfg.config_file = file.map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
@@ -444,6 +447,16 @@ pub(crate) fn serve(
     Ok(())
 }
 
+/// MiB to bytes without wrapping: an absurd config value saturates instead of silently turning into a tiny budget.
+fn mib_to_bytes(mib: usize) -> usize {
+    mib.saturating_mul(1 << 20)
+}
+
+/// Seconds to a duration without `Duration::from_secs_f64`'s panic: a value past its range means "effectively forever".
+fn duration_secs(secs: f64) -> std::time::Duration {
+    std::time::Duration::try_from_secs_f64(secs).unwrap_or(std::time::Duration::MAX)
+}
+
 /// Opens `url` with the desktop's opener (`xdg-open`, `open`, or `cmd /c start`); a missing opener is a note on stderr,
 /// never an error (spec S21 O3, config `server.open_browser`).
 fn open_in_browser(url: &str) {
@@ -470,4 +483,32 @@ async fn axum_serve(
     app: strata_server::Router,
 ) -> std::io::Result<()> {
     strata_server::serve(listener, app).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{duration_secs, mib_to_bytes};
+
+    #[test]
+    fn mib_to_bytes_saturates_instead_of_wrapping() {
+        assert_eq!(mib_to_bytes(0), 0);
+        assert_eq!(mib_to_bytes(1024), 1 << 30);
+        assert_eq!(mib_to_bytes(usize::MAX), usize::MAX);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(mib_to_bytes(1usize << 44), usize::MAX);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            (1usize << 44).wrapping_shl(20),
+            0,
+            "the old shift wrapped for an exabyte-scale config value"
+        );
+    }
+
+    #[test]
+    fn duration_secs_never_panics_on_an_out_of_range_config_value() {
+        assert_eq!(duration_secs(0.5), std::time::Duration::from_millis(500));
+        assert_eq!(duration_secs(f64::MAX), std::time::Duration::MAX);
+        assert_eq!(duration_secs(f64::INFINITY), std::time::Duration::MAX);
+        assert_eq!(duration_secs(f64::NAN), std::time::Duration::MAX);
+    }
 }

@@ -158,7 +158,7 @@ pub(crate) fn models_pull(
             dir: &dir,
             file_name: name,
             sha256,
-            reserve_bytes: reserve_gb << 30,
+            reserve_bytes: reserve_gb.saturating_mul(1 << 30),
             expected_size,
         },
         &mut |done, total| {

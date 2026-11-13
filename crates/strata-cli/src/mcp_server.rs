@@ -938,7 +938,7 @@ impl Mcp {
         let partial = dir.join(format!("{file}.partial"));
         let partial_bytes = std::fs::metadata(&partial).ok().map(|m| m.len());
         let free = free_bytes(&dir);
-        let need = entry.size_bytes.map(|s| s + (1 << 30));
+        let need = needed_with_slack(entry.size_bytes);
         let short = match (need, free) {
             (Some(need), Some(free)) if free < need => Some(format!(
                 "not enough free disk space for {}: about {} GiB needed at {}, {:.1} GiB free; free some space or point --models-dir at a bigger drive",
@@ -1524,6 +1524,12 @@ fn entry_file(e: &catalog::Entry) -> Option<String> {
     })
 }
 
+/// Disk space a download needs: the stated size plus a 1 GiB allowance for the partial file's metadata, saturating so a
+/// hostile catalog size cannot wrap the check into "there is room".
+fn needed_with_slack(size_bytes: Option<u64>) -> Option<u64> {
+    size_bytes.map(|s| s.saturating_add(1 << 30))
+}
+
 /// Ports with a `launch-<port>.log` in the state dir (S22-R014).
 fn log_ports(dir: &Path) -> Vec<u16> {
     let mut out: Vec<u16> = std::fs::read_dir(dir)
@@ -1837,7 +1843,7 @@ fn port_of(args: &Value) -> Result<Option<u16>, String> {
 
 #[cfg(test)]
 mod port_tests {
-    use super::port_of;
+    use super::{needed_with_slack, port_of};
     use serde_json::json;
 
     // covers S22-R023
@@ -1856,5 +1862,16 @@ mod port_tests {
         ] {
             assert!(port_of(&json!({ "port": bad })).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_disk_need_saturates_on_an_absurd_catalog_size() {
+        assert_eq!(needed_with_slack(None), None);
+        assert_eq!(needed_with_slack(Some(0)), Some(1 << 30));
+        assert_eq!(
+            needed_with_slack(Some(u64::MAX)),
+            Some(u64::MAX),
+            "a size near u64::MAX must not wrap into a small disk need"
+        );
     }
 }

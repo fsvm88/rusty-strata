@@ -135,6 +135,7 @@ fn the_plan_ranges_are_checked_with_a_sentence() {
     assert!(bad(1, 1, 1).contains("--gen must be at least 2"));
     assert!(bad(1, 2, 0).contains("--reps"));
     assert!(bad(1, 2, 21).contains("--reps"));
+    assert!(bad(usize::MAX, 2, 1).contains("too large"));
 }
 
 // covers S14-R020
