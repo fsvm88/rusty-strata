@@ -248,3 +248,58 @@ fn the_registry_admits_a_folded_qwen35_and_refuses_every_other_family() {
         );
     });
 }
+
+// covers S17-R009 (the parsed-table cache must tell the weight list from the inverse list)
+#[test]
+fn two_files_with_the_same_names_in_different_roles_do_not_share_a_table() {
+    let meta = |weights: &[&str], inverse: &[&str]| -> Vec<(&'static str, Value)> {
+        let mut m = vec![
+            ("prism.hadamard.version", Value::U32(1)),
+            ("prism.hadamard.block_size", Value::U32(32)),
+            (
+                "prism.hadamard.transform",
+                Value::Str("normalized-sylvester-walsh-hadamard".into()),
+            ),
+            (
+                "prism.hadamard.axis",
+                Value::Str("input-last-dimension".into()),
+            ),
+            ("prism.hadamard.sign_mode", Value::Str("identity".into())),
+            (
+                "prism.hadamard.weight_names",
+                Value::Array(weights.iter().map(|n| Value::Str((*n).into())).collect()),
+            ),
+        ];
+        if !inverse.is_empty() {
+            m.push((
+                "prism.hadamard.inverse_weight_names",
+                Value::Array(inverse.iter().map(|n| Value::Str((*n).into())).collect()),
+            ));
+        }
+        m
+    };
+    let (w0, w1) = ("blk.0.attn_q.weight", "blk.1.attn_q.weight");
+    // the same two names: one file folds both as inputs, the other keeps the second in the latent embedding role
+    let (in_a, in_b) = (meta(&[w0], &[w1]), meta(&[w0, w1], &[]));
+    let (a, ta) = tiny_qwen35_dense_parts(11, &in_a);
+    let (b, tb) = tiny_qwen35_dense_parts(11, &in_b);
+    with_bytes(&write_gguf(&a, &ta, 32), |set| {
+        let ha = Hadamard::from_gguf(set).unwrap().unwrap();
+        assert!(
+            ha.input_for(w1, 64, None).unwrap().is_none(),
+            "file A keeps {w1} out of the input transforms"
+        );
+        assert!(ha.row_for(w1, 64).unwrap().is_some());
+        with_bytes(&write_gguf(&b, &tb, 32), |set| {
+            let hb = Hadamard::from_gguf(set).unwrap().unwrap();
+            assert!(
+                hb.input_for(w1, 64, None).unwrap().is_some(),
+                "file B folds {w1} as an input transform"
+            );
+            assert!(
+                hb.row_for(w1, 64).unwrap().is_none(),
+                "file B does not keep {w1} in the latent embedding role"
+            );
+        });
+    });
+}

@@ -200,9 +200,20 @@ impl Hadamard {
                 mix(u64::from(v.to_bits()));
             }
         }
-        let mut names: Vec<&String> = h.weights.iter().chain(h.inverse.iter()).collect();
-        names.sort();
-        for n in names {
+        // the two name sets are mixed separately with their lengths: an empty inverse set must not be able to share a
+        // fingerprint with a weight set that holds the same names
+        let mut weights: Vec<&String> = h.weights.iter().collect();
+        weights.sort();
+        mix(weights.len() as u64);
+        for n in &weights {
+            for b in n.bytes() {
+                mix(u64::from(b));
+            }
+        }
+        let mut inverse: Vec<&String> = h.inverse.iter().collect();
+        inverse.sort();
+        mix(inverse.len() as u64);
+        for n in &inverse {
             for b in n.bytes() {
                 mix(u64::from(b));
             }
