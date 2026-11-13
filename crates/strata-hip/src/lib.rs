@@ -1717,8 +1717,9 @@ impl Hip {
     /// # Errors
     /// [`HipError::Invalid`] when the range does not fit; [`HipError::Hip`] on a launch failure.
     pub fn copy_at(&self, src: &Buffer, dst: &Buffer, at: usize, n: usize) -> Result<(), HipError> {
-        if (at + n) * 4 > dst.bytes {
-            return Err(HipError::Invalid("copy target outside the buffer".into()));
+        let end = at.checked_add(n).and_then(|e| e.checked_mul(4));
+        if end.is_none_or(|e| e > dst.bytes) || n.saturating_mul(4) > src.bytes {
+            return Err(HipError::Invalid("copy range outside the buffers".into()));
         }
         // SAFETY: the checked range and the source's caller-declared length.
         check("copy_at", unsafe {
@@ -1772,7 +1773,18 @@ impl Hip {
         dim: usize,
         out: &Buffer,
     ) -> Result<(), HipError> {
-        // SAFETY: the caller's raw store holds the block and `out` holds `dim` values.
+        if first
+            .checked_add(ratio)
+            .and_then(|e| e.checked_mul(dim))
+            .and_then(|v| v.checked_mul(4))
+            .is_none_or(|b| b > raw.bytes)
+            || dim.saturating_mul(4) > out.bytes
+        {
+            return Err(HipError::Invalid(
+                "indexer pool range outside the buffers".into(),
+            ));
+        }
+        // SAFETY: the checked range and the caller's buffers.
         check("indexer_pool", unsafe {
             ffi::strata_hip_indexer_pool(
                 raw.ptr.cast(),
@@ -1798,10 +1810,19 @@ impl Hip {
         dim: usize,
         scores: &Buffer,
     ) -> Result<(), HipError> {
-        if n_blocks * 4 > scores.bytes {
-            return Err(HipError::Invalid("indexer score buffer too small".into()));
+        if n_blocks
+            .checked_mul(dim)
+            .and_then(|v| v.checked_mul(4))
+            .is_none_or(|b| b > pooled.bytes)
+            || n_head
+                .checked_mul(dim)
+                .and_then(|v| v.checked_mul(4))
+                .is_none_or(|b| b > qn.bytes)
+            || n_blocks.saturating_mul(4) > scores.bytes
+        {
+            return Err(HipError::Invalid("indexer score buffers too small".into()));
         }
-        // SAFETY: the caller's buffers hold the shapes this launch reads and writes.
+        // SAFETY: the checked buffers hold the shapes this launch reads and writes.
         check("indexer_scores", unsafe {
             ffi::strata_hip_indexer_scores(
                 qn.ptr.cast(),
@@ -3558,9 +3579,11 @@ impl Hip {
         // A destination smaller than the quantised output would make the kernel write past the allocation. Checking
         // here turns a scratch-sizing bug into an error instead of device corruption.
         let blocks = n / 32;
-        if d.bytes() < blocks * 2 || qs.bytes() < blocks * 32 {
+        if x.bytes() < n.saturating_mul(4) || d.bytes() < blocks * 2 || qs.bytes() < blocks * 32 {
             return Err(HipError::Invalid(format!(
-                "quantize_q8_0({n}): destinations hold {} + {} bytes, {blocks} blocks need {} + {}",
+                "quantize_q8_0({n}): the source holds {} bytes (needs {}), destinations {} + {} (need {} + {})",
+                x.bytes(),
+                n.saturating_mul(4),
                 d.bytes(),
                 qs.bytes(),
                 blocks * 2,
@@ -3596,9 +3619,11 @@ impl Hip {
             )));
         }
         let blocks = n / 256;
-        if d.bytes() < blocks * 4 || qs.bytes() < blocks * 256 {
+        if x.bytes() < n.saturating_mul(4) || d.bytes() < blocks * 4 || qs.bytes() < blocks * 256 {
             return Err(HipError::Invalid(format!(
-                "quantize_q8_k({n}): destinations hold {} + {} bytes, {blocks} blocks need {} + {}",
+                "quantize_q8_k({n}): the source holds {} bytes (needs {}), destinations {} + {} (need {} + {})",
+                x.bytes(),
+                n.saturating_mul(4),
                 d.bytes(),
                 qs.bytes(),
                 blocks * 4,

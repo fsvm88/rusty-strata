@@ -1440,7 +1440,21 @@ impl Hip {
         dim: usize,
         rows: usize,
     ) -> Result<(), HipError> {
-        // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
+        if pos0
+            .checked_add(rows)
+            .and_then(|e| e.checked_mul(dim))
+            .and_then(|v| v.checked_mul(4))
+            .is_none_or(|b| b > raw.bytes)
+            || rows
+                .checked_mul(dim)
+                .and_then(|v| v.checked_mul(4))
+                .is_none_or(|b| b > k.bytes)
+        {
+            return Err(HipError::Invalid(
+                "indexer append range outside the buffers".into(),
+            ));
+        }
+        // SAFETY: the checked buffers hold `rows` token rows, as for the single-token launch.
         check("indexer_append_rows", unsafe {
             ffi::strata_hip_indexer_append_rows(
                 raw.ptr.cast(),

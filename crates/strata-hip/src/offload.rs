@@ -111,10 +111,19 @@ impl HipOffload {
         let (mut max_cols, mut max_rows) = (1usize, 1usize);
         for tensors in &per_layer {
             let need: u64 = tensors.iter().map(|t| t.5).sum();
+            if need == 0 {
+                // a layer with nothing to offload ends the device prefix; counting it would over-report the layers
+                break;
+            }
             if used + need > budget {
                 break;
             }
             for (name, cols, rows, copies, ty, bytes) in tensors {
+                if *copies == 0 {
+                    return Err(HipError::Invalid(format!(
+                        "{name}: a tensor with no copies cannot be offloaded"
+                    )));
+                }
                 let data = set
                     .tensor_data(name)
                     .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;

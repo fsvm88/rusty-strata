@@ -631,10 +631,12 @@ impl<'a> Spec<'a> {
         let mut plan = self.plan_prefix(kv_capacity, k);
         if k > 1 {
             plan.arena = plan.arena.saturating_mul(k as u64);
-            // each stack also has its own readback buffer and staging copy (`(e + routes) * 4` each); the one-stack
-            // plan counts them once
+            // each stack also has its own readback buffer, staging copy (`(e + routes) * 4` each) and residual input
+            // (`x_in`, `4 * e`); the one-stack plan counts them once
             let e = self.shape_at(kv_capacity).n_embd as u64;
-            plan.per_layer = plan.per_layer.saturating_add((k as u64 - 1) * 2 * e * 4);
+            plan.per_layer = plan
+                .per_layer
+                .saturating_add((k as u64 - 1) * (2 * e + e) * 4);
         }
         plan
     }

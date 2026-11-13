@@ -217,6 +217,11 @@ fn a_windowed_slot_round_trip_resumes_bit_identically() {
         "the restored window resumes bit for bit"
     );
     assert_eq!(last.len(), VOCAB);
+    // a position past the uploaded history is refused before the next token can slice a short history
+    match b.set_position(prompts.len() + 2) {
+        Err(strata_gpu::GpuError::Shape(m)) => assert!(m.contains("uploaded cells"), "{m}"),
+        other => panic!("want a typed Shape error, got {other:?}"),
+    }
     println!(
         "windowed slot round trip at {} cells: next logits bit-identical",
         prompts.len()

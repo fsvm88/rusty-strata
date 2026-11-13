@@ -240,6 +240,9 @@ impl QsaDev {
         if s.n_embd == 0 || s.n_head == 0 || s.dim == 0 || s.ratio == 0 || s.max_ctx == 0 {
             return bad("every dimension must be positive".into());
         }
+        if s.top_k == 0 {
+            return bad("indexer top_k must be positive".into());
+        }
         if s.dim > 256 || !s.dim.is_multiple_of(8) {
             return bad(format!(
                 "indexer dim {} must be a multiple of 8 and at most 256",

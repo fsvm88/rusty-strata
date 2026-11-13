@@ -59,6 +59,31 @@ fn map_read_past_the_buffer_is_a_typed_error() {
     }
 }
 
+// covers S19-R035
+#[test]
+fn a_download_past_the_source_is_a_typed_error_not_zeroed_data() {
+    let Some(gpu) = gpu_or_skip("a_download_past_the_source_is_a_typed_error_not_zeroed_data")
+    else {
+        return;
+    };
+    let src = gpu
+        .buffer(
+            64,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        )
+        .expect("a source buffer");
+    for got in [gpu.download(&src, 128), gpu.download_at(&src, 32, 64)] {
+        match got {
+            Err(GpuError::Shape(message)) => {
+                assert!(message.contains("download"), "{message}");
+            }
+            other => panic!("want a typed Shape error, got {other:?}"),
+        }
+    }
+    // the refusal must not have queued an uncaptured validation error for the next call
+    gpu.check().expect("no deferred device error");
+}
+
 // covers S19-R035, S19-R036
 #[test]
 fn invalid_buffer_usage_is_a_typed_validation_error() {

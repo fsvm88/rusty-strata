@@ -701,9 +701,14 @@ impl MoeDev {
         }
         sc.quantise(ops, g, Input::H2, &h2_types, &sc.h2, t * e);
         match s.router {
-            RouterType::F32 => {
-                g.push(ops.matvec_f32_t(&self.router, &sc.h2, &sc.logits, ne as u32, e as u32, t32))
-            }
+            RouterType::F32 => g.push(ops.matvec_f32_t(
+                &self.router,
+                &sc.h2,
+                &sc.logits,
+                ne as u32,
+                e as u32,
+                t32,
+            )?),
             RouterType::F16 | RouterType::Bf16 => {
                 g.push(ops.round_act(&sc.h2, &sc.rh, (t * e) as u32, s.router == RouterType::Bf16));
                 g.push(ops.matvec_f32_t(
@@ -713,7 +718,7 @@ impl MoeDev {
                     ne as u32,
                     e as u32,
                     t32,
-                ));
+                )?);
             }
             RouterType::Q8_0 => {
                 let (qa_r, da_r) = sc.quant(Input::H2, ActKind::Q8_0);
@@ -725,7 +730,7 @@ impl MoeDev {
                     ne as u32,
                     e as u32,
                     t32,
-                ));
+                )?);
             }
         }
         g.push(ops.route_t(
@@ -794,7 +799,7 @@ impl MoeDev {
         )?);
         if let Some(sh) = &self.shared {
             let m = s.shared_ffn;
-            g.push(ops.matvec_f32_t(&sh.gate_inp, &sc.h2, &sc.sg, 1, e as u32, t32));
+            g.push(ops.matvec_f32_t(&sh.gate_inp, &sc.h2, &sc.sg, 1, e as u32, t32)?);
             let (qa_sg, da_sg) = sc.quant(Input::H2, kd.sh_gate.act());
             g.push(ops.matvec_kind_t(
                 kd.sh_gate, &sh.gate, qa_sg, da_sg, &sc.sh_g, m as u32, e as u32, t32,

@@ -137,6 +137,15 @@ pub fn build(
             profile.n_layers, profile.n_expert
         )));
     }
+    if profile
+        .ranked
+        .iter()
+        .any(|&(l, e)| l as usize >= n_layer || e as usize >= n_expert)
+    {
+        return Err(HipError::Invalid(
+            "expert profile names a layer or expert outside the model".into(),
+        ));
+    }
     let slot_bytes: Vec<u64> = (0..n_layer)
         .map(|l| {
             if device[l] {
@@ -475,6 +484,13 @@ impl Account {
             .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if raw.len() != p.counts.len() {
+            return Err(HipError::Invalid(format!(
+                "route counts have {} cells, the placement {}",
+                raw.len(),
+                p.counts.len()
+            )));
+        }
         for (i, c) in raw.iter().enumerate() {
             p.counts[i] += c;
             p.since_stats[i] += c;

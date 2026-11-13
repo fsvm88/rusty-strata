@@ -1097,6 +1097,12 @@ impl Mat {
         if let (Some(scratch), Some((ids, slot, stride))) =
             (self.fast.as_ref().and_then(|f| f.ids.as_ref()), experts)
         {
+            // the ids scratch holds 16 Q8_1 rows (`2 * q8_1_bytes(cols, 8)`): a top-k above that used to write past it
+            if ntok > 16 {
+                return Err(HipError::Invalid(format!(
+                    "the expert-indexed fast matvec holds 16 rows, not {ntok}"
+                )));
+            }
             // fast mode, routed: one native launch over all the rows, the experts read on the device (ADR 0029)
             return hip.mmvq_ids(
                 self.kind,

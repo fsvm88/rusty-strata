@@ -1612,6 +1612,16 @@ impl Stack {
                 "set_position({n}) is past the cache capacity of {max}"
             )));
         }
+        // a windowed cache keeps the cells in a host history: a position past it would slice short on the next token
+        for (dev, _, _) in &self.layers {
+            let cache = dev.cache();
+            if cache.windowed() && n > cache.cells() {
+                return Err(GpuError::Shape(format!(
+                    "set_position({n}) is past the {} uploaded cells",
+                    cache.cells()
+                )));
+            }
+        }
         let old = self.pos;
         self.pos = n;
         self.rollback = Some((old, n));
@@ -1637,6 +1647,12 @@ impl Stack {
             .get_mut(layer)
             .ok_or_else(|| GpuError::Shape(format!("layer {layer} of {len}")))?;
         let row = s.n_kv_head * s.head_dim;
+        if cells > s.max_ctx {
+            return Err(GpuError::Shape(format!(
+                "kv_upload has {cells} cells, the cache holds {}",
+                s.max_ctx
+            )));
+        }
         let n = cells * row;
         if k.len() != n || v.len() != n {
             return Err(GpuError::Shape(format!(

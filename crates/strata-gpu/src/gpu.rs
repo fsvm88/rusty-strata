@@ -419,6 +419,14 @@ impl Gpu {
         bytes: u64,
     ) -> Result<Vec<u8>, GpuError> {
         self.check()?;
+        if offset.checked_add(bytes).is_none_or(|end| end > src.size()) {
+            // `copy_buffer_to_buffer` would be rejected by the device after submission, leaving the staging buffer
+            // zeroed: the caller would get zeros with `Ok` and the error would surface in an unrelated later call
+            return Err(GpuError::Shape(format!(
+                "download_at: {bytes} bytes at {offset} exceed the {}-byte source",
+                src.size()
+            )));
+        }
         let staging = self.staging(bytes);
         let mut enc = self.encoder();
         enc.copy_buffer_to_buffer(src, offset, &staging, 0, bytes);
@@ -483,6 +491,12 @@ impl Gpu {
         bytes: u64,
     ) -> Result<Vec<u8>, GpuError> {
         self.check()?;
+        if bytes > src.size() {
+            return Err(GpuError::Shape(format!(
+                "download_into: {bytes} bytes exceed the {}-byte source",
+                src.size()
+            )));
+        }
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());

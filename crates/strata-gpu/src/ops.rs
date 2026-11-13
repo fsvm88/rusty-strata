@@ -1935,8 +1935,10 @@ impl<'g> Ops<'g> {
 
     /// Tiled (chunk) Q8_0 matvec (S19-R107): as [`Ops::matvec`] for `t` tokens. `qa`/`da` hold the chunk's activation
     /// quantisation in the flat `[t][cols / 32]` layout (one quantiser pass over the concatenated rows); `y` holds
-    /// `t * rows` values. `t` is clamped to the kernels' maximum.
-    #[must_use]
+    /// `t * rows` values.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for `t` outside `1..=`[`KQ_MAX_T`] (silently clamping used to leave rows unwritten).
     #[allow(clippy::too_many_arguments)]
     pub fn matvec_t(
         &self,
@@ -1947,27 +1949,34 @@ impl<'g> Ops<'g> {
         rows: u32,
         cols: u32,
         t: u32,
-    ) -> Step {
+    ) -> Result<Step, GpuError> {
+        if t == 0 || t > KQ_MAX_T {
+            return Err(GpuError::Shape(format!(
+                "a tiled matvec of {t} tokens is outside 1..={KQ_MAX_T}"
+            )));
+        }
         let blocks = cols / 32;
         let p = self
             .gpu
-            .uniform(&[rows, blocks, blocks * 34, WRAP, t.min(KQ_MAX_T), 0, 0, 0]);
+            .uniform(&[rows, blocks, blocks * 34, WRAP, t, 0, 0, 0]);
         let groups = if rows <= WRAP {
             [rows, 1, 1]
         } else {
             [WRAP, rows.div_ceil(WRAP), 1]
         };
-        Step::new(
+        Ok(Step::new(
             self.gpu,
             &self.matvec_t,
             &[(0, w), (1, qa), (2, da), (3, y), (4, &p)],
             groups,
-        )
+        ))
     }
 
     /// Tiled (chunk) f32 matvec (S19-R107): as [`Ops::matvec_f32`] for `t` tokens (`x` is `[t][cols]` f32, `y`
-    /// `t * rows`). `t` is clamped to the kernels' maximum.
-    #[must_use]
+    /// `t * rows`).
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for `t` outside `1..=`[`KQ_MAX_T`].
     pub fn matvec_f32_t(
         &self,
         w: &wgpu::Buffer,
@@ -1976,14 +1985,19 @@ impl<'g> Ops<'g> {
         rows: u32,
         cols: u32,
         t: u32,
-    ) -> Step {
-        let p = self.gpu.uniform(&[rows, cols, t.min(KQ_MAX_T), 0]);
-        Step::new(
+    ) -> Result<Step, GpuError> {
+        if t == 0 || t > KQ_MAX_T {
+            return Err(GpuError::Shape(format!(
+                "a tiled f32 matvec of {t} tokens is outside 1..={KQ_MAX_T}"
+            )));
+        }
+        let p = self.gpu.uniform(&[rows, cols, t, 0]);
+        Ok(Step::new(
             self.gpu,
             &self.matvec_f32_t,
             &[(0, w), (1, x), (2, y), (3, &p)],
             [rows.div_ceil(8).max(1), 1, 1],
-        )
+        ))
     }
 
     /// Tiled (chunk) matvec (S19-R107): `y[ti * rows + r] = W[r] . x[ti]` for `t` tokens, with `W` of `kind` and
@@ -2010,8 +2024,8 @@ impl<'g> Ops<'g> {
             )));
         }
         Ok(match kind {
-            WeightKind::Q8_0 => self.matvec_t(w, qa, da, y, rows, cols, t),
-            WeightKind::F32 => self.matvec_f32_t(w, qa, y, rows, cols, t),
+            WeightKind::Q8_0 => self.matvec_t(w, qa, da, y, rows, cols, t)?,
+            WeightKind::F32 => self.matvec_f32_t(w, qa, y, rows, cols, t)?,
             _ => self.kmatvec_t(
                 kind,
                 w,
