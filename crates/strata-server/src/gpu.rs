@@ -118,6 +118,9 @@ pub struct GpuBackedEngine {
     /// When the learned profile was last saved, or when the engine was opened (S08-R013): the periodic save of
     /// `device.expert_profile_save_every` is due one interval after it.
     last_profile_save: Mutex<std::time::Instant>,
+    /// Free device bytes kept free at the next build (`POST /v1/vram` on an unloaded engine): the open's
+    /// `device.vram_reserve_mib` until a resize stores another value.
+    reserve: AtomicU64,
     /// The routing counts of the last device engine that was unloaded, seeded into the next build so one learned
     /// tier spans the unloads and reloads of the model (S08-R013). Empty until the first unload.
     carried_counts: Mutex<Vec<Vec<u64>>>,
@@ -329,6 +332,7 @@ impl GpuBackedEngine {
         for w in &special.warnings {
             tracing::warn!(target: "strata::load", "{w}");
         }
+        let reserve_bytes = options.reserve_bytes;
         let engine = Self {
             gpu,
             set,
@@ -351,6 +355,7 @@ impl GpuBackedEngine {
             adapt_tokens: AtomicU64::new(0),
             expert_swaps: AtomicU64::new(0),
             last_profile_save: Mutex::new(std::time::Instant::now()),
+            reserve: AtomicU64::new(reserve_bytes),
             carried_counts: Mutex::new(Vec::new()),
         };
         let live = engine.build()?;
@@ -562,7 +567,7 @@ impl GpuBackedEngine {
     /// Builds the device stack. `Auto` takes the largest prefix that fits the free memory minus the reserve, and a
     /// prefix of 0 layers is a refusal (the CPU engine runs instead); `Refuse` needs the whole model to fit (S19-R071).
     fn build(&self) -> Result<Live, Refusal> {
-        let reserve = self.options.reserve_bytes;
+        let reserve = self.reserve.load(Ordering::Relaxed);
         let free = self.gpu.get().free_bytes().ok_or(Refusal::VramUnknown)?;
         let cap = self.options.cap_bytes.unwrap_or(u64::MAX);
         let budget = match self.options.split {
@@ -683,6 +688,9 @@ impl Engine for GpuBackedEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(engine) = live.as_mut() else {
+            // deferred: the next build (a load) takes the reserve stored here
+            self.reserve
+                .store(reserve_mib.saturating_mul(1 << 20), Ordering::Relaxed);
             return Ok(serde_json::json!({
                 "status": "not loaded",
                 "reserve_mib": reserve_mib,
@@ -700,6 +708,9 @@ impl Engine for GpuBackedEngine {
             }
         }
         .map_err(|e| format!("VRAM: {e}"))?;
+        // a later unload and load keeps the reserve this call asked for
+        self.reserve
+            .store(reserve_mib.saturating_mul(1 << 20), Ordering::Relaxed);
         Ok(serde_json::json!({
             "status": "ok",
             "reserve_mib": out.reserve_mib,

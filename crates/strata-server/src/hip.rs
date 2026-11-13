@@ -1439,7 +1439,7 @@ impl HipEngine {
         let hip = Hip::open().map_err(|e| format!("VRAM: {e}"))?;
         let free = hip.info().free_bytes as u64;
         drop(hip);
-        let reserve = reserve_mib << 20;
+        let reserve = reserve_mib.saturating_mul(1 << 20);
         let (grow, bytes) = if free >= reserve {
             (true, free - reserve)
         } else {
@@ -1621,6 +1621,7 @@ impl Engine for HipEngine {
         if let Some(done) = self.resize_in_place(reserve_mib)? {
             return Ok(done);
         }
+        let was_loaded = self.is_loaded();
         let _ = self.unload();
         let hip = Hip::open().map_err(|e| format!("VRAM: {e}"))?;
         let free = hip.info().free_bytes as u64;
@@ -1636,7 +1637,7 @@ impl Engine for HipEngine {
             }
         }
         let budget = free
-            .saturating_sub(reserve_mib << 20)
+            .saturating_sub(reserve_mib.saturating_mul(1 << 20))
             .saturating_sub(non_expert)
             .saturating_sub(128 << 20)
             .min(expert);
@@ -1644,6 +1645,16 @@ impl Engine for HipEngine {
             .expert_vram
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(budget);
+        if !was_loaded {
+            // no model is loaded: keep the budget for the next load instead of loading one here
+            return Ok(serde_json::json!({
+                "status": "not loaded",
+                "reserve_mib": reserve_mib,
+                "expert_cache_mib": budget >> 20,
+                "expert_cache_full_mib": expert >> 20,
+                "note": "applied when the model loads"
+            }));
+        }
         self.load().map_err(|e| format!("VRAM: {e}"))?;
         let hip = Hip::open().map_err(|e| format!("VRAM: {e}"))?;
         Ok(serde_json::json!({

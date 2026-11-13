@@ -55,7 +55,7 @@ pub fn parse_prefix_spec(spec: &Value) -> Result<PrefixSpec, String> {
         obj.get(k)
             .and_then(Value::as_u64)
             .filter(|n| *n >= min)
-            .map(|n| n as usize)
+            .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| format!("strata_prefix.{k}: a whole number ({min} or more)"))
     };
     if keys.contains(&"messages") {
@@ -213,19 +213,22 @@ impl Schedule {
         }
         // The periodic checkpoints, counted in fresh prompt tokens from where the request resumed.
         if self.every > 0 {
-            let mut at = start + self.every;
+            let mut at = start.saturating_add(self.every);
             while at < n {
                 add(at, Role::PLAIN);
-                at += self.every;
+                at = match at.checked_add(self.every) {
+                    Some(next) => next,
+                    None => break,
+                };
             }
         }
         // The near-tail checkpoint: the prompt's last full prefill chunk (`--prompt-cache-tail`).
-        if self.tail && self.every > 0 && chunk > 0 {
+        if self.tail && self.every > 0 && chunk > 0 && start <= n {
             add(start + ((n - start) / chunk) * chunk, Role::TAIL);
         }
         // A pinned prefix (`strata_prefix`, upstream `pin=N`): a shared read-only document many questions follow.
         if let Some(p) = pin
-            && p + 1 < n
+            && p < n.saturating_sub(1)
         {
             add(p, Role::PINNED);
         }

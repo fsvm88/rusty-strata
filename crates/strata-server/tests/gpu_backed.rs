@@ -805,6 +805,27 @@ fn unload_frees_the_device_stack_and_a_request_builds_it_again() {
     assert_eq!(ids.len(), 4);
 }
 
+// covers S08-R016
+#[test]
+fn a_resize_while_unloaded_is_applied_at_the_next_load() {
+    if !device_or_skip("a_resize_while_unloaded_is_applied_at_the_next_load") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let gpu = device(&path, 256, Split::Refuse, 0).unwrap();
+    assert!(gpu.unload());
+    let out = gpu.resize_expert_cache(512).expect("deferred resize");
+    assert_eq!(out["status"], "not loaded");
+    assert!(
+        !gpu.is_loaded(),
+        "a resize on an unloaded engine must not load it"
+    );
+    gpu.load().unwrap();
+    let line = gpu.describe();
+    assert!(line.contains("reserve 512 MiB"), "{line}");
+}
+
 // covers S19-R103
 #[test]
 fn a_device_session_saves_restores_and_reuses_its_prefix() {

@@ -303,6 +303,32 @@ fn the_schedule_places_root_periodic_tail_message_and_pin_checkpoints() {
 
 // covers S10-R011
 #[test]
+fn absurd_schedule_positions_do_not_overflow() {
+    let ids = vec![7u32; 16];
+    // a resume point near the address-space end must not wrap `start + every`, and the tail must not underflow
+    let s = Schedule {
+        every: 8,
+        root: 0,
+        tail: true,
+        ..Schedule::default()
+    };
+    assert!(s.cuts(&ids, usize::MAX - 1, None, None, 4, None).is_empty());
+    // a pin at the last possible index must not wrap `p + 1`
+    let s = Schedule {
+        every: 0,
+        root: 0,
+        ..Schedule::default()
+    };
+    assert!(s.cuts(&ids, 0, None, None, 0, Some(usize::MAX)).is_empty());
+    assert!(s.cuts(&ids, 0, None, None, 0, Some(15)).is_empty());
+    assert_eq!(
+        s.cuts(&ids, 0, None, None, 0, Some(14)),
+        vec![(14, Role::PINNED)]
+    );
+}
+
+// covers S10-R011
+#[test]
 fn the_default_schedule_is_the_upstream_engines() {
     let d = Schedule::default();
     assert_eq!((d.every, d.root), (16_384, 2_048));

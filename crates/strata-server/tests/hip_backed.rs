@@ -621,6 +621,34 @@ fn resizing_the_expert_cache_moves_experts_without_changing_the_text() {
     assert_eq!(before, again);
 }
 
+// covers S08-R016
+#[test]
+fn a_resize_while_unloaded_waits_for_the_next_load() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), Family::Qwen3Moe, 71);
+    let engine = HipEngine::open(&path, "hip", 64).unwrap();
+    assert!(engine.unload());
+    let out = engine
+        .resize_expert_cache(1 << 20)
+        .expect("deferred resize");
+    assert_eq!(out["status"], "not loaded");
+    assert!(
+        !engine.is_loaded(),
+        "a resize on an unloaded engine must not load it"
+    );
+    engine.load().expect("load with the stored budget");
+    assert!(engine.is_loaded());
+    assert!(
+        engine.describe().contains("of experts in host memory"),
+        "the stored budget (no expert fits under the reserve) must apply: {}",
+        engine.describe()
+    );
+}
+
 // covers S07-R005
 #[test]
 fn a_kv_window_keeps_the_text_and_is_refused_on_recurrent_models() {
