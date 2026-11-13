@@ -194,6 +194,22 @@ pub(crate) fn install_state(
             "the slot holds {pos} cells, the context is {context}"
         )));
     }
+    // validate every device layer before writing any: a refusal on layer N must not leave layers 0..N written
+    // with the new sequence and N.. with the old one (the position is not advanced either)
+    for (l, layer) in state.layers.iter().enumerate().take(split) {
+        let LayerState::Attn(c) = layer else {
+            return Err(HipError::Invalid(format!(
+                "layer {l} of the slot is not an attention cache"
+            )));
+        };
+        if c.k.len() != pos * width || c.v.len() != pos * width {
+            return Err(HipError::Invalid(format!(
+                "layer {l} of the slot holds {} values, expected {}",
+                c.k.len(),
+                pos * width
+            )));
+        }
+    }
     for (l, layer) in state.layers.iter().enumerate().take(split) {
         let LayerState::Attn(c) = layer else {
             return Err(HipError::Invalid(format!(
@@ -201,13 +217,6 @@ pub(crate) fn install_state(
             )));
         };
         let (k, v) = (c.k.to_f32(), c.v.to_f32());
-        if k.len() != pos * width || v.len() != pos * width {
-            return Err(HipError::Invalid(format!(
-                "layer {l} of the slot holds {} values, expected {}",
-                k.len(),
-                pos * width
-            )));
-        }
         if let Some((hk, hv)) = kv[l].host {
             hip.host_write_f32(hk, 0, &k)?;
             hip.host_write_f32(hv, 0, &v)?;

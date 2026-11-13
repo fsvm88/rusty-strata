@@ -470,7 +470,10 @@ impl<'a> HipQwen4<'a> {
                 .max(h.conv_dim())
                 .max(2 * h.head_dim * h.n_head)
                 .max(h.hc * h.n_embd)
-                .max(h.rank),
+                .max(h.rank)
+                // the MoE paths quantise the expert and shared-expert FFN widths into this scratch
+                .max(h.n_ff)
+                .max(h.n_sh),
         };
         // ADR 0021 stage 2: with a profile, the device layers' experts are placed one by one (None: as before)
         let ((layers, states), planned) =

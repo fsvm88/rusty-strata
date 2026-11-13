@@ -107,6 +107,7 @@ fn a_resident_window_is_bit_identical_to_the_full_cache() {
     let mut full = Stack::new_with_embedding(&ops, &specs, &embed, &head, false).expect("full");
     let mut windowed = Stack::new_with_embedding_window(&ops, &specs, &embed, &head, false, WINDOW)
         .expect("window");
+    assert!(windowed.dispatches() > 0, "windowed work is not counted");
     assert!(
         windowed.memory().kv < full.memory().kv,
         "the window must hold fewer bytes on the device ({} vs {})",

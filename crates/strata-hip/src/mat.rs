@@ -1191,6 +1191,14 @@ impl Mat {
                     None => {
                         let (d, qs) = self.q8k.as_ref().expect("checked");
                         let rows = if broadcast { 1 } else { ntok };
+                        if rows > CHUNK_ROWS {
+                            // the scratch buffers hold CHUNK_ROWS rows; quantising past them would write into the
+                            // next allocation (a caller that wants more rows must pass a `q8k` of that size)
+                            return Err(HipError::Invalid(format!(
+                                "{} matvec of {rows} rows needs a larger q8_k scratch ({CHUNK_ROWS} rows)",
+                                self.kind.name()
+                            )));
+                        }
                         hip.quantize_q8_k(x, d, qs, rows * self.cols)?;
                         (d, qs)
                     }

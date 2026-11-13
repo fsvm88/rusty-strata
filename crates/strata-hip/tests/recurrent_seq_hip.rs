@@ -856,3 +856,75 @@ fn a_fast_mode_qwen35moe_prompt_chunk_runs_the_grouped_experts_within_tolerance_
     }
     let _ = std::fs::remove_file(&p);
 }
+
+// covers S11-R013
+#[test]
+fn a_wide_expert_ffn_fits_the_q8_scratch() {
+    if hip_or_skip().is_none() {
+        return;
+    }
+    // 1536 is wider than every other dimension the scratch used to be sized from (256 here): the base fixture cannot
+    // see a q8 scratch that forgets the expert FFN width, this one writes past it without the fix
+    let cfg = Cfg35 {
+        ff: 1536,
+        shff: 1536,
+        ..Cfg35::base(43, Kinds4::a(), GgmlType::Bf16)
+    };
+    let p = std::env::temp_dir().join(format!("strata-hip-wide35-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen35::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let cpu = strata_engine::model::Qwen35Moe::load(&set).expect("cpu qwen35moe");
+    let mut st = cpu.new_state();
+    let want: Vec<Vec<f32>> = SEQ
+        .iter()
+        .map(|&t| cpu.forward(&mut st, t, None).unwrap())
+        .collect();
+    let mut m = HipQwen35::load_split(Hip::open().unwrap(), &set, 16, cfg.n_layer).unwrap();
+    let mut worst = 0f32;
+    for (i, &t) in SEQ.iter().enumerate() {
+        let got = m.forward(t).unwrap();
+        let scale = want[i].iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+        for (&g, &w) in got.iter().zip(&want[i]) {
+            worst = worst.max((g - w).abs() / scale);
+        }
+    }
+    eprintln!("wide-ffn qwen35moe: worst relative {worst:e}");
+    assert!(worst < 5e-2, "worst relative {worst:e}");
+    let _ = std::fs::remove_file(&p);
+}
+
+// covers S11-R013
+#[test]
+fn a_wide_expert_ffn_fits_the_q8_scratch_qwen4exp() {
+    use strata_engine::model4::Qwen4Exp;
+    if hip_or_skip().is_none() {
+        return;
+    }
+    let cfg = Cfg4 {
+        ff: 1536,
+        shff: 1536,
+        ..Cfg4::base(83, Kinds4::a(), GgmlType::Bf16)
+    };
+    let p = std::env::temp_dir().join(format!("strata-hip-wide4-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen4::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let cpu = Qwen4Exp::load(&set).expect("cpu qwen4exp");
+    let mut st = cpu.new_state();
+    let want: Vec<Vec<f32>> = SEQ
+        .iter()
+        .map(|&t| cpu.forward(&mut st, t, None).unwrap())
+        .collect();
+    let mask = plan_layers(&set, 16, u64::MAX / 2).unwrap();
+    let mut m = HipQwen4::load_split(Hip::open().unwrap(), &set, 16, &mask).unwrap();
+    let mut worst = 0f32;
+    for (i, &t) in SEQ.iter().enumerate() {
+        let got = m.forward(t).unwrap();
+        let scale = want[i].iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+        for (&g, &w) in got.iter().zip(&want[i]) {
+            worst = worst.max((g - w).abs() / scale);
+        }
+    }
+    eprintln!("wide-ffn qwen4exp: worst relative {worst:e}");
+    assert!(worst < 1e-1, "worst relative {worst:e}");
+    let _ = std::fs::remove_file(&p);
+}

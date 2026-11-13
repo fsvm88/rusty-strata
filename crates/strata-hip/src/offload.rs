@@ -51,6 +51,8 @@ pub struct HipOffload {
     bytes: u64,
     layers: usize,
     calls: AtomicU64,
+    /// Products the device could not compute and the CPU took over (a lost device, an OOM).
+    failed: AtomicU64,
 }
 
 impl HipOffload {
@@ -151,6 +153,7 @@ impl HipOffload {
             bytes: used,
             layers,
             calls: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
         })
     }
 
@@ -176,6 +179,12 @@ impl HipOffload {
     #[must_use]
     pub fn calls(&self) -> u64 {
         self.calls.load(Ordering::Relaxed)
+    }
+
+    /// Products the device could not compute (they ran on the CPU instead).
+    #[must_use]
+    pub fn failed_calls(&self) -> u64 {
+        self.failed.load(Ordering::Relaxed)
     }
 
     /// The device.
@@ -225,8 +234,15 @@ impl MatvecOffload for HipOffload {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 true
             }
-            // a device failure leaves the CPU to compute the product (same bits)
-            Err(_) => false,
+            // a device failure leaves the CPU to compute the product (same bits), but the caller must be able to see
+            // that the device path stopped: a silent fallback turns a device run into a slow CPU run
+            Err(e) => {
+                if self.failed.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::warn!(target: "strata::device",
+                        "a device matvec failed ({e}); the CPU engine computes that product from now on");
+                }
+                false
+            }
         }
     }
 }

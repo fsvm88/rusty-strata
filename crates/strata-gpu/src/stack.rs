@@ -945,10 +945,15 @@ impl Stack {
         self.pos
     }
 
-    /// Dispatches per token (layers, head and argmax).
+    /// Dispatches per token (layers, head and argmax), including the residency-window graphs.
     #[must_use]
     pub fn dispatches(&self) -> usize {
-        self.graph.len()
+        let windowed: usize = self
+            .windowed
+            .iter()
+            .map(|(pre, post)| pre.len() + post.len())
+            .sum();
+        windowed + self.graph.len()
     }
 
     /// Head kind and vocabulary size, for the caller's checks; `None` for a prefix stack (S19-R062).
@@ -1845,6 +1850,11 @@ impl Stack {
     /// As [`Graph::execute_timed`].
     pub fn time_last_token(&mut self, gpu: &Gpu) -> Result<Option<f64>, GpuError> {
         if !self.traces.is_empty() {
+            return Ok(None);
+        }
+        // a windowed stack runs its real work in the per-layer pre/post graphs (the single graph holds only the
+        // readback copies), and those mutate the KV caches: re-running it would not time the token, so refuse
+        if !self.windowed.is_empty() {
             return Ok(None);
         }
         let Some(timer) = &self.timer else {

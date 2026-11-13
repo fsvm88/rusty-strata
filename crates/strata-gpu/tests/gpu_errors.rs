@@ -46,6 +46,19 @@ fn oversized_buffer_is_refused_before_allocation() {
         .expect("a small buffer after a refusal");
 }
 
+// covers S19-R035
+#[test]
+fn map_read_past_the_buffer_is_a_typed_error() {
+    let Some(gpu) = gpu_or_skip("map_read_past_the_buffer_is_a_typed_error") else {
+        return;
+    };
+    let small = gpu.staging(64);
+    match gpu.map_read(&small, 128) {
+        Err(GpuError::Shape(message)) => assert!(message.contains("map_read"), "{message}"),
+        other => panic!("want a typed Shape error, got {other:?}"),
+    }
+}
+
 // covers S19-R035, S19-R036
 #[test]
 fn invalid_buffer_usage_is_a_typed_validation_error() {

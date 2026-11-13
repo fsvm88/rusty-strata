@@ -499,6 +499,13 @@ impl Gpu {
     /// the wait fails on a live device; [`GpuError::DeviceLost`] when the device was lost.
     pub fn map_read(&self, rb: &wgpu::Buffer, bytes: u64) -> Result<Vec<u8>, GpuError> {
         self.check()?;
+        if bytes > rb.size() {
+            // `slice` would panic inside wgpu's bounds check; report it as a typed error instead
+            return Err(GpuError::Shape(format!(
+                "map_read: {bytes} bytes exceeds the {}-byte buffer",
+                rb.size()
+            )));
+        }
         let slice = rb.slice(..bytes);
         let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {

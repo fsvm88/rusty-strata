@@ -405,7 +405,10 @@ impl<'a> HipQwen35<'a> {
             q8_n: e
                 .max(h.value_dim())
                 .max(h.conv_dim())
-                .max(2 * h.head_dim * h.n_head),
+                .max(2 * h.head_dim * h.n_head)
+                // the MoE paths quantise the expert and shared-expert FFN widths into this scratch
+                .max(h.n_ff_exp)
+                .max(h.n_ff_shexp),
         };
         let tok_embd = Mat::load(&hip, set, "token_embd.weight", e, nv, 1)?;
         let embed_host = if matches!(
