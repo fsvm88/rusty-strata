@@ -115,6 +115,12 @@ fn malformed_files_are_named_errors() {
         ("ssm.conv_kernel", Value::U32(1), "conv_kernel"),
         ("attention.key_length_mla", Value::U32(8), "key_length_mla"),
         ("kda.safe_gate", Value::Bool(false), "safe_gate"),
+        // a hostile head_count * key_length is a typed error, not an overflow panic in the validation
+        (
+            "attention.head_count",
+            Value::U64(u64::MAX - 1),
+            "overflows",
+        ),
     ];
     for (k, v, want) in cases {
         let bytes = tiny_bailingmoe3_with(7, &[(k, v)]);

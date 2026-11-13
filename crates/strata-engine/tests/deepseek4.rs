@@ -161,6 +161,12 @@ fn missing_keys_and_invalid_values_are_named_errors() {
             ),
             "only 0, 4 and 128",
         ),
+        // a hostile head_count * key_length is a typed error, not an overflow panic in the validation
+        (
+            "attention.head_count",
+            Value::U64(u64::MAX - 1),
+            "overflows",
+        ),
     ] {
         let e = load_error(&meta(key, v));
         assert!(e.contains(needle), "{key}: {e}");

@@ -42,7 +42,8 @@ use strata_gguf::{GgufSet, Value};
 use crate::attention::{KvCache, KvFormat};
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, ensure_finite, experts, f32_tensor, key_f, key_u, matrix,
+    LayerState, ModelError, SeqState, dim_add, dim_mul, ensure_finite, experts, f32_tensor, key_f,
+    key_u, matrix,
 };
 use crate::moe::{ExpertSet, top_k};
 use crate::ops::{dot, rms_norm_weighted, sigmoid, silu_mul, softmax};
@@ -194,11 +195,40 @@ impl Deepseek2Hparams {
                 if self.n_expert / self.n_expert_groups < 2 {
                     return bad("expert groups of fewer than two experts cannot be scored");
                 }
-                if self.n_group_used * (self.n_expert / self.n_expert_groups) < self.n_expert_used {
+                if dim_mul(
+                    "expert_group_used_count * experts per group",
+                    self.n_group_used,
+                    self.n_expert / self.n_expert_groups,
+                )? < self.n_expert_used
+                {
                     return bad("the kept groups hold fewer experts than expert_used_count");
                 }
             }
         }
+        // the per-head widths and the projections built from them (load multiplies these before binding tensors)
+        let k_dim = dim_add("attention.key_length_mla", self.nope, self.rope)?;
+        dim_mul(
+            "attention.head_count * attention.key_length_mla",
+            self.n_head,
+            k_dim,
+        )?;
+        dim_mul(
+            "attention.head_count * attention.value_length_mla",
+            self.n_head,
+            self.v_dim,
+        )?;
+        let per = dim_add(
+            "attention.key_length_mla + attention.value_length_mla",
+            self.nope,
+            self.v_dim,
+        )?;
+        dim_mul(
+            "attention.head_count * per-head key/value width",
+            self.n_head,
+            per,
+        )?;
+        let nope_rows = dim_mul("attention.head_count * nope", self.n_head, self.nope)?;
+        dim_mul("legacy attn_kv_b row count", nope_rows, self.kv_lora)?;
         if let Some(ix) = &self.indexer {
             if ix.n_head == 0 || ix.head_dim == 0 || ix.top_k == 0 {
                 return bad("attention.indexer head_count, key_length and top_k must be positive");

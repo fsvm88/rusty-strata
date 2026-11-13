@@ -160,6 +160,15 @@ fn missing_keys_and_invalid_values_are_named_errors() {
         });
         assert!(e.contains(needle), "groups {g}/{used}: {e}");
     }
+    // hostile MLA widths used to overflow the per-head products in the validation itself (a panic in a debug build)
+    let e = load_error(&Deepseek2Opts {
+        meta: vec![
+            ("attention.key_length_mla".into(), Value::U64(u64::MAX)),
+            ("attention.value_length_mla".into(), Value::U64(u64::MAX)),
+        ],
+        ..Deepseek2Opts::default()
+    });
+    assert!(e.contains("overflows"), "MLA widths: {e}");
 }
 
 // covers S17f-R002

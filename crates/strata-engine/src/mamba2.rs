@@ -75,6 +75,32 @@ impl Mamba2Shape {
         if self.d_conv < 2 {
             return Err("ssm.conv_kernel must be at least 2".into());
         }
+        // `new_state` and the projections multiply these; a hostile file must get an error, not an overflow panic or a
+        // wrapped allocation size (ADR 0040)
+        let overflow = |what: &str| format!("{what} overflows");
+        let group_state = self
+            .n_group
+            .checked_mul(self.d_state)
+            .ok_or_else(|| overflow("ssm.group_count * ssm.state_size"))?;
+        let conv_dim = self
+            .d_inner
+            .checked_add(
+                group_state
+                    .checked_mul(2)
+                    .ok_or_else(|| overflow("2 * ssm.group_count * ssm.state_size"))?,
+            )
+            .ok_or_else(|| overflow("ssm.inner_size + 2 * ssm.group_count * ssm.state_size"))?;
+        (self.d_conv - 1)
+            .checked_mul(conv_dim)
+            .ok_or_else(|| overflow("the convolution window size"))?;
+        self.d_inner
+            .checked_mul(self.d_state)
+            .ok_or_else(|| overflow("ssm.inner_size * ssm.state_size"))?;
+        self.d_inner
+            .checked_mul(2)
+            .and_then(|x| x.checked_add(conv_dim - self.d_inner))
+            .and_then(|x| x.checked_add(self.n_head))
+            .ok_or_else(|| overflow("the input projection width"))?;
         if !self.d_inner.is_multiple_of(self.n_head) || !self.d_inner.is_multiple_of(self.n_group) {
             return Err(
                 "ssm.inner_size must be a multiple of ssm.time_step_rank and ssm.group_count"
@@ -220,5 +246,48 @@ impl Mamba2Weights<'_> {
             y = normed;
         }
         y
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Mamba2Shape;
+
+    #[test]
+    fn absurd_shapes_are_errors_not_overflow_panics() {
+        let ok = Mamba2Shape {
+            d_conv: 4,
+            d_inner: 64,
+            d_state: 16,
+            n_head: 4,
+            n_group: 2,
+        };
+        ok.validate().unwrap();
+        for (what, shape) in [
+            (
+                "state",
+                Mamba2Shape {
+                    d_state: usize::MAX,
+                    ..ok
+                },
+            ),
+            (
+                "kernel",
+                Mamba2Shape {
+                    d_conv: usize::MAX,
+                    ..ok
+                },
+            ),
+            (
+                "inner",
+                Mamba2Shape {
+                    d_inner: usize::MAX / 2,
+                    ..ok
+                },
+            ),
+        ] {
+            let e = shape.validate().unwrap_err();
+            assert!(e.contains("overflows"), "{what}: {e}");
+        }
     }
 }

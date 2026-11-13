@@ -128,6 +128,14 @@ fn missing_keys_and_invalid_values_are_named_errors() {
         ("rope.freq_base", Value::F32(f32::NAN), "rope base"),
         ("attention.value_length", Value::U32(8), "value_length"),
         ("rope.dimension_count", Value::U32(8), "dimension_count"),
+        // a hostile head_count * key_length is a typed error, not an overflow panic in the validation
+        (
+            "attention.head_count",
+            Value::U64(u64::MAX - 1),
+            "overflows",
+        ),
+        // the per-expert bias widths multiply expert_count
+        ("expert_count", Value::U64(u64::MAX), "overflows"),
     ] {
         let e = load_error(&meta(key, v));
         assert!(e.contains(needle), "{key}: {e}");

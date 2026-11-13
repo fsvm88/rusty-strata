@@ -350,6 +350,19 @@ pub(crate) fn key_u(set: &GgufSet, k: &str) -> Result<usize, ModelError> {
         .ok_or_else(|| ModelError::Key(k.to_owned()))
 }
 
+/// A checked dimension product (S01/S17): hyperparameters come from the file, so a hostile pair must yield a typed
+/// error rather than an overflow panic in a load path (ADR 0040).
+pub(crate) fn dim_mul(what: &str, a: usize, b: usize) -> Result<usize, ModelError> {
+    a.checked_mul(b)
+        .ok_or_else(|| ModelError::Hparam(format!("{what}: {a} * {b} overflows")))
+}
+
+/// A checked dimension sum, same rule as [`dim_mul`].
+pub(crate) fn dim_add(what: &str, a: usize, b: usize) -> Result<usize, ModelError> {
+    a.checked_add(b)
+        .ok_or_else(|| ModelError::Hparam(format!("{what}: {a} + {b} overflows")))
+}
+
 pub(crate) fn key_f(set: &GgufSet, k: &str) -> Result<f32, ModelError> {
     match set.get(k) {
         Some(strata_gguf::Value::F32(v)) => Ok(*v),

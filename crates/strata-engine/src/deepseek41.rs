@@ -45,7 +45,8 @@ use crate::deepseek4::{
 };
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, ensure_finite, experts, f32_tensor, key_f, key_u, matrix,
+    LayerState, ModelError, SeqState, dim_mul, ensure_finite, experts, f32_tensor, key_f, key_u,
+    matrix,
 };
 use crate::moe::{ExpertSet, top_k};
 use crate::ops::{dot, rms_norm, rms_norm_weighted, sigmoid, softmax, softmax_with_sink, softplus};
@@ -240,14 +241,39 @@ impl Deepseek41Hparams {
             }
             // a restricted layer must still find `top_k` rows inside the kept groups, or the reference would pick rows
             // outside them in an order this engine does not reproduce
-            if (c.top_k_blocks - 1) * c.block_size < self.top_k {
+            let span = dim_mul(
+                "(candidate_top_k_blocks - 1) * candidate_block_size",
+                c.top_k_blocks - 1,
+                c.block_size,
+            )?;
+            if span < self.top_k {
                 return Err(ModelError::Unsupported(format!(
-                    "(candidate_top_k_blocks - 1) * candidate_block_size ({}) is below the indexer top_k ({})",
-                    (c.top_k_blocks - 1) * c.block_size,
+                    "(candidate_top_k_blocks - 1) * candidate_block_size ({span}) is below the indexer top_k ({})",
                     self.top_k
                 )));
             }
         }
+        // the projection widths the load multiplies from the metadata
+        dim_mul(
+            "attention.head_count * attention.key_length",
+            self.n_head,
+            self.head_dim,
+        )?;
+        dim_mul(
+            "attention.indexer.head_count * attention.indexer.key_length",
+            self.idx_heads,
+            self.idx_dim,
+        )?;
+        dim_mul(
+            "embedding_length * hyper_connection.count",
+            self.n_embd,
+            self.hc_mult,
+        )?;
+        dim_mul(
+            "expert_feed_forward_length * expert_shared_count",
+            self.n_ff_exp,
+            self.n_expert_shared,
+        )?;
         if !(self.eps.is_finite()
             && self.eps > 0.0
             && self.rope_base.is_finite()

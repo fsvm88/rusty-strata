@@ -166,11 +166,38 @@ fn malformed_files_are_named_errors_and_the_architecture_guard_holds() {
             assert!(e.contains(want), "{k}: {e}");
         });
     }
+    // a hostile head_count * key_length is a typed error, not an overflow panic in the validation
+    with_bytes(
+        &tiny_granitehybrid_with(
+            7,
+            &[
+                ("attention.head_count", Value::U64(u64::MAX - 1)),
+                ("attention.key_length", Value::U32(16)),
+            ],
+        ),
+        |set| {
+            let e = GraniteHybrid::load(set).err().unwrap().to_string();
+            assert!(e.contains("overflows"), "{e}");
+        },
+    );
     with_bytes(
         &tiny_nemotron_h_with(7, &[("expert_group_count", Value::U32(2))]),
         |set| {
             let e = NemotronH::load(set).err().unwrap().to_string();
             assert!(e.contains("expert groups"), "{e}");
+        },
+    );
+    with_bytes(
+        &tiny_nemotron_h_with(
+            7,
+            &[
+                ("attention.head_count", Value::U64(u64::MAX - 1)),
+                ("attention.key_length", Value::U32(16)),
+            ],
+        ),
+        |set| {
+            let e = NemotronH::load(set).err().unwrap().to_string();
+            assert!(e.contains("overflows"), "{e}");
         },
     );
     // the wrong architecture is a typed error from each loader
@@ -231,6 +258,20 @@ fn lfm2moe_loads_batches_and_resumes_from_a_slot() {
             assert!(e.contains(want), "{k}: {e}");
         });
     }
+    // a hostile head_count * key_length is a typed error, not an overflow panic in the validation
+    with_bytes(
+        &tiny_lfm2moe_with(
+            7,
+            &[
+                ("attention.head_count", Value::U64(u64::MAX - 1)),
+                ("attention.key_length", Value::U32(16)),
+            ],
+        ),
+        |set| {
+            let e = Lfm2Moe::load(set).err().unwrap().to_string();
+            assert!(e.contains("overflows"), "{e}");
+        },
+    );
 }
 
 // covers S17-R013
@@ -331,6 +372,21 @@ fn gemma4_loads_batches_and_resumes_from_a_slot() {
             assert!(e.contains(want), "{k}: {e}");
         });
     }
+    // a hostile head_count * head width is a typed error, not an overflow panic in the validation
+    with_bytes(
+        &tiny_gemma4_with(
+            7,
+            &[
+                ("attention.head_count", Value::U64(u64::MAX - 1)),
+                ("attention.key_length", Value::U32(32)),
+                ("attention.key_length_swa", Value::U32(16)),
+            ],
+        ),
+        |set| {
+            let e = Gemma4::load(set).err().unwrap().to_string();
+            assert!(e.contains("overflows"), "{e}");
+        },
+    );
 }
 
 // covers S17-R011

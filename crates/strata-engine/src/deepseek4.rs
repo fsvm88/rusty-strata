@@ -38,7 +38,8 @@ use strata_gguf::{GgufSet, Value};
 
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, ensure_finite, experts, f32_tensor, key_f, key_u, matrix,
+    LayerState, ModelError, SeqState, dim_mul, ensure_finite, experts, f32_tensor, key_f, key_u,
+    matrix,
 };
 use crate::moe::{ExpertSet, top_k};
 use crate::ops::{dot, rms_norm, rms_norm_weighted, sigmoid, softmax, softmax_with_sink, softplus};
@@ -198,6 +199,27 @@ impl Deepseek4Hparams {
                 "compression ratio {r}: only 0, 4 and 128 are implemented"
             )));
         }
+        // the projection widths the load multiplies from the metadata
+        dim_mul(
+            "attention.head_count * attention.key_length",
+            self.n_head,
+            self.head_dim,
+        )?;
+        dim_mul(
+            "attention.indexer.head_count * attention.indexer.key_length",
+            self.indexer.n_head,
+            self.indexer.head_dim,
+        )?;
+        dim_mul(
+            "embedding_length * hyper_connection.count",
+            self.n_embd,
+            self.hc_mult,
+        )?;
+        dim_mul(
+            "expert_feed_forward_length * expert_shared_count",
+            self.n_ff_exp,
+            self.n_expert_shared,
+        )?;
         if !(self.eps.is_finite()
             && self.eps > 0.0
             && self.rope_base.is_finite()

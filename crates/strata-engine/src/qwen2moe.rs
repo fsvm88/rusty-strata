@@ -9,7 +9,7 @@
 
 use strata_gguf::GgufSet;
 
-use crate::model::{ModelError, SeqState, Tracer, f32_tensor, key_f, key_u, matrix};
+use crate::model::{ModelError, SeqState, Tracer, dim_mul, f32_tensor, key_f, key_u, matrix};
 use crate::moe::MoeWeights;
 use crate::moe_lm::{
     Dims, HasDims, LayerDims, LayerProbe, MoeModel, Style, check_experts_and_rope, check_gqa,
@@ -80,7 +80,12 @@ impl Qwen2MoeHparams {
             ("vocabulary size", self.n_vocab),
         ])?;
         check_gqa(self.n_head, self.n_head_kv)?;
-        if self.n_head * self.head_dim != self.n_embd {
+        let q_width = dim_mul(
+            "attention.head_count * attention.key_length",
+            self.n_head,
+            self.head_dim,
+        )?;
+        if q_width != self.n_embd {
             return Err(ModelError::Hparam(
                 "attention.head_count * attention.key_length must equal embedding_length (the query and output \
                  projections are square in the reference)"

@@ -26,7 +26,8 @@ use crate::attention::{KvCache, KvFormat};
 use crate::granitehybrid::gqa_attend_window;
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, ensure_finite, experts, f32_tensor, key_f, key_u, matrix,
+    LayerState, ModelError, SeqState, dim_mul, ensure_finite, experts, f32_tensor, key_f, key_u,
+    matrix,
 };
 use crate::moe::{ExpertSet, top_k};
 use crate::moe_lm::tied_output;
@@ -946,6 +947,17 @@ impl Gemma4Hparams {
                 "attention.head_count_kv must be positive and divide attention.head_count".into(),
             ));
         }
+        // the query and output projections are `n_head * head_width` wide, on both the full and the SWA layers
+        dim_mul(
+            "attention.head_count * attention.key_length",
+            self.n_head,
+            self.head_dim,
+        )?;
+        dim_mul(
+            "attention.head_count * attention.key_length_swa",
+            self.n_head,
+            self.head_dim_swa,
+        )?;
         for (name, rot, hd) in [
             ("rope.dimension_count", self.n_rot, self.head_dim),
             (

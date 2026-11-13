@@ -20,7 +20,7 @@ use crate::deltanet::LinearState;
 use crate::linear::Matrix;
 use crate::mamba2::{Mamba2Shape, Mamba2Weights};
 use crate::model::{
-    LayerState, ModelError, SeqState, ensure_finite, f32_tensor, key_f, key_u, matrix,
+    LayerState, ModelError, SeqState, dim_mul, ensure_finite, f32_tensor, key_f, key_u, matrix,
 };
 use crate::moe::{
     DenseFfn, RoutedMoe, moe_forward_batch_routed_probed_with, moe_forward_routed_with,
@@ -740,6 +740,13 @@ impl GraniteHparams {
             return Err(ModelError::Hparam(
                 "attention.head_count is not a multiple of head_count_kv".into(),
             ));
+        }
+        if self.n_head_kv > 0 {
+            dim_mul(
+                "attention.head_count * attention.key_length",
+                self.n_head,
+                self.head_dim,
+            )?;
         }
         if self.n_expert_used > self.n_expert {
             return Err(ModelError::Hparam(

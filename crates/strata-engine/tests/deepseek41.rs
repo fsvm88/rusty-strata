@@ -165,6 +165,26 @@ fn missing_keys_and_invalid_values_are_named_errors() {
     }
 }
 
+// covers S17i-R001
+#[test]
+fn absurd_candidate_groups_are_errors_not_panics() {
+    // (candidate_top_k_blocks - 1) * candidate_block_size used to overflow with a hostile pair: a debug build panicked
+    // in `validate`, a release build wrapped the comparison. Both are typed errors now.
+    for (key, v) in [
+        (
+            "attention.indexer.candidate_top_k_blocks",
+            Value::U64(u64::MAX),
+        ),
+        (
+            "attention.indexer.candidate_block_size",
+            Value::U64(u64::MAX),
+        ),
+    ] {
+        let e = load_error(&meta(key, v));
+        assert!(e.contains("overflows"), "{key}: {e}");
+    }
+}
+
 // covers S17i-R002
 #[test]
 fn missing_tensors_and_bad_shapes_are_named_errors() {

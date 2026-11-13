@@ -97,6 +97,19 @@ fn missing_keys_and_invalid_values_are_named_errors() {
             },
             "must be even",
         ),
+        // a hostile head_count * key_length is a typed error, not an overflow panic in the validation
+        (
+            Qwen3Opts {
+                meta: vec![
+                    ("attention.head_count".into(), Value::U64(u64::MAX - 1)),
+                    ("attention.key_length".into(), Value::U32(16)),
+                    ("attention.value_length".into(), Value::U32(16)),
+                    ("rope.dimension_count".into(), Value::U32(16)),
+                ],
+                ..Qwen3Opts::default()
+            },
+            "overflows",
+        ),
     ];
     for (opts, want) in cases {
         let e = load_error(&opts);

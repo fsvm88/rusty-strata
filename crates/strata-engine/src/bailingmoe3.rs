@@ -24,7 +24,8 @@ use crate::attention::{KvCache, KvFormat};
 use crate::deltanet::{LinearShape, LinearState, conv_step, kda_step};
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, ensure_finite, experts, f32_tensor, key_f, key_u, matrix,
+    LayerState, ModelError, SeqState, dim_add, dim_mul, ensure_finite, experts, f32_tensor, key_f,
+    key_u, matrix,
 };
 use crate::moe::{DenseFfn, ExpertSet, top_k};
 use crate::ops::{rms_norm_weighted, sigmoid, silu_mul, softmax};
@@ -847,6 +848,33 @@ impl BailingHparams {
                 "leading_dense_block_count needs feed_forward_length and at most block_count layers".into(),
             ));
         }
+        // the projection widths the bind multiplies from the metadata
+        let kd = dim_add("attention.key_length_mla", self.nope, self.rope)?;
+        dim_mul(
+            "attention.head_count * attention.key_length_mla",
+            self.n_head,
+            kd,
+        )?;
+        dim_mul(
+            "attention.head_count * attention.value_length_mla",
+            self.n_head,
+            self.v_dim,
+        )?;
+        let kl_rope = dim_add(
+            "attention.kv_lora_rank + rope.dimension_count",
+            self.kv_lora,
+            self.rope,
+        )?;
+        dim_mul(
+            "attention.head_count * (kv_lora_rank + rope.dimension_count)",
+            self.n_head,
+            kl_rope,
+        )?;
+        dim_mul(
+            "kda.head_dim * attention.head_count",
+            self.n_head,
+            self.head_dim,
+        )?;
         if !(self.eps.is_finite()
             && self.eps > 0.0
             && self.rope_base.is_finite()

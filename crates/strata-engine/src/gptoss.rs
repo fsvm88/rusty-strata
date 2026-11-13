@@ -25,7 +25,8 @@ use strata_gguf::{GgufSet, Value};
 use crate::attention::{KvCache, KvFormat};
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, ensure_finite, experts, f32_tensor, key_f, key_u, matrix,
+    LayerState, ModelError, SeqState, dim_mul, ensure_finite, experts, f32_tensor, key_f, key_u,
+    matrix,
 };
 use crate::moe::{ExpertSet, top_k};
 use crate::ops::{dot, rms_norm_weighted, softmax, softmax_with_sink};
@@ -103,6 +104,22 @@ impl GptOssHparams {
         if !self.head_dim.is_multiple_of(2) {
             return bad("attention.key_length (the rotated width) must be even");
         }
+        dim_mul(
+            "attention.head_count * attention.key_length",
+            self.n_head,
+            self.head_dim,
+        )?;
+        // the per-expert bias vectors are `n_expert * n_ff_exp` and `n_expert * n_embd` long
+        dim_mul(
+            "expert_feed_forward_length * expert_count",
+            self.n_ff_exp,
+            self.n_expert,
+        )?;
+        dim_mul(
+            "embedding_length * expert_count",
+            self.n_embd,
+            self.n_expert,
+        )?;
         if self.swa.len() != self.n_layer {
             return bad("the sliding-window pattern does not cover every layer");
         }

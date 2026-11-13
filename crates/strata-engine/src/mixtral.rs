@@ -11,7 +11,7 @@
 
 use strata_gguf::GgufSet;
 
-use crate::model::{ModelError, NoTrace, SeqState, f32_tensor, key_f, key_u, matrix};
+use crate::model::{ModelError, NoTrace, SeqState, dim_mul, f32_tensor, key_f, key_u, matrix};
 use crate::moe::RoutedMoe;
 use crate::moe_lm::{
     Dims, HasDims, LayerDims, LayerProbe, MoeModel, Style, check_experts_and_rope, check_gqa,
@@ -80,6 +80,12 @@ impl MixtralHparams {
             ("vocabulary size", self.n_vocab),
         ])?;
         check_gqa(self.n_head, self.n_head_kv)?;
+        // the query and output projections are `n_head * head_dim` wide (moe_lm::Layer::bind)
+        dim_mul(
+            "attention.head_count * attention.key_length",
+            self.n_head,
+            self.head_dim,
+        )?;
         check_experts_and_rope(
             self.n_expert,
             self.n_expert_used,
