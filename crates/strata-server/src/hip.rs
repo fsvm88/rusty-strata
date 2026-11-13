@@ -1904,3 +1904,39 @@ fn slot_fail(e: strata_hip::HipError) -> SlotFail {
         other => SlotFail::Failed(other.to_string()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strata_gguf::writer::write_gguf;
+
+    /// A profile is one (layer, expert) cell; 65535 x 65535 used to allocate ~17 GB.
+    #[test]
+    fn an_absurd_cold_start_profile_is_refused() {
+        let bytes = write_gguf(
+            &[
+                (
+                    "general.architecture".to_owned(),
+                    strata_gguf::Value::Str("qwen3moe".into()),
+                ),
+                (
+                    "qwen3moe.block_count".to_owned(),
+                    strata_gguf::Value::U32(65_535),
+                ),
+                (
+                    "qwen3moe.expert_count".to_owned(),
+                    strata_gguf::Value::U32(65_535),
+                ),
+            ],
+            &[],
+            32,
+        );
+        let path =
+            std::env::temp_dir().join(format!("strata-cold-profile-{}.gguf", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let set = strata_gguf::GgufSet::open(&path).unwrap();
+        let err = cold_start_profile(&set).unwrap_err().to_string();
+        std::fs::remove_file(&path).unwrap();
+        assert!(err.contains("1048576"), "{err}");
+    }
+}
