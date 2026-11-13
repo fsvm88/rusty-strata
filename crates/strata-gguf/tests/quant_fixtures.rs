@@ -418,3 +418,49 @@ fn iq1_s_kernel_agrees_with_the_dequantised_dot() {
         "kernel {got} vs dequantised dot {want}"
     );
 }
+
+// covers S01-R001
+/// Every type the crate can read: its numeric id and name map back to it (the `name` table and `id` table cover every
+/// variant, and an id never maps to a different type), and its block geometry is non-zero.
+#[test]
+fn every_supported_type_round_trips_its_id_and_name() {
+    const ALL: [GgmlType; 27] = [
+        GgmlType::F32,
+        GgmlType::F16,
+        GgmlType::Q4_0,
+        GgmlType::Q4_1,
+        GgmlType::Q5_0,
+        GgmlType::Q5_1,
+        GgmlType::Q8_0,
+        GgmlType::Q2K,
+        GgmlType::Q3K,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+        GgmlType::Iq2Xxs,
+        GgmlType::Iq2Xs,
+        GgmlType::Iq4Nl,
+        GgmlType::Iq3Xxs,
+        GgmlType::Iq3S,
+        GgmlType::Iq2S,
+        GgmlType::Iq4Xs,
+        GgmlType::Iq1S,
+        GgmlType::Iq1M,
+        GgmlType::Bf16,
+        GgmlType::Mxfp4,
+        GgmlType::I32,
+        GgmlType::Q2_0,
+        GgmlType::Pq2_0,
+        GgmlType::Ptq1_0,
+    ];
+    let mut ids = std::collections::BTreeMap::new();
+    let mut names = std::collections::BTreeSet::new();
+    for t in ALL {
+        assert_eq!(GgmlType::from_id(t.id()).unwrap(), t, "{t:?}");
+        assert!(ids.insert(t.id(), t).is_none(), "id {} twice", t.id());
+        assert!(names.insert(t.name()), "name {} twice", t.name());
+        assert!(!t.name().is_empty(), "{t:?}");
+        assert!(t.block_elems() > 0 && t.block_bytes() > 0, "{t:?}");
+    }
+    assert_eq!(ALL.len(), names.len());
+}

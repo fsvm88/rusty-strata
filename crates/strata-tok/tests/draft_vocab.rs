@@ -192,3 +192,34 @@ fn the_shipped_asset_regenerates_byte_for_byte() {
         "the shipped data/draft_vocab.bin is exactly what the generator produces from this tokenizer"
     );
 }
+
+// covers S16-R007
+/// The corpus arm: the most frequent tokens are added in frequency order (lower id first on a tie) until they cover the
+/// requested share of the corpus's token occurrences.
+#[test]
+fn the_corpus_arm_adds_tokens_by_frequency_to_a_coverage() {
+    let vocab: Vec<String> = (0..=255u8)
+        .map(|b| strata_tok::byte_to_char(b).to_string())
+        .collect();
+    let tok = Tokenizer::new(vocab, Vec::new(), None, "qwen35").unwrap();
+    let base = DraftVocab::default();
+    // "aaaab": five byte tokens, 'a' four times and 'b' once
+    let half = DraftVocab::from_tokenizer(&tok, &base, &[], &["aaaab"], 0.5).unwrap();
+    assert_eq!(
+        half.ids(),
+        &[u32::from(b'a')],
+        "the four-of-five token covers 50% on its own"
+    );
+    let all = DraftVocab::from_tokenizer(&tok, &base, &[], &["aaaab"], 1.0).unwrap();
+    assert_eq!(
+        all.ids(),
+        &[u32::from(b'a'), u32::from(b'b')],
+        "100% needs every corpus token, in id order"
+    );
+    // a tie takes the lower id first, but the added ids are emitted in id order either way
+    let tie = DraftVocab::from_tokenizer(&tok, &base, &[], &["ba"], 1.0).unwrap();
+    assert_eq!(tie.ids(), &[u32::from(b'a'), u32::from(b'b')]);
+    // an empty corpus adds nothing from it (and no script is asked for)
+    let empty = DraftVocab::from_tokenizer(&tok, &base, &[], &[], 0.5).unwrap();
+    assert!(empty.is_empty());
+}
