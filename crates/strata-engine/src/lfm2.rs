@@ -822,6 +822,18 @@ impl Lfm2Hparams {
                 self.head_dim,
             )?;
         }
+        // the short-conv input projection is `3 * embedding_length` wide and its state
+        // `embedding_length * shortconv.l_cache` values
+        dim_mul(
+            "3 * embedding_length (the short-conv input projection)",
+            self.n_embd,
+            3,
+        )?;
+        dim_mul(
+            "embedding_length * shortconv.l_cache (the short-conv window)",
+            self.n_embd,
+            self.l_cache,
+        )?;
         if self.n_expert_used > self.n_expert {
             return Err(ModelError::Hparam(
                 "expert_used_count exceeds expert_count".into(),

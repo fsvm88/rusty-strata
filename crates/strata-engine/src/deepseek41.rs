@@ -83,7 +83,9 @@ impl EngramHparams {
     /// Hash columns per module: `(n_gram - 1) * heads_per_ngram`.
     #[must_use]
     pub fn cols(&self) -> usize {
-        (self.n_gram - 1) * self.heads_per_ngram
+        self.n_gram
+            .saturating_sub(1)
+            .saturating_mul(self.heads_per_ngram)
     }
 }
 
@@ -280,6 +282,20 @@ impl Deepseek41Hparams {
             self.o_lora,
             self.o_groups,
         )?;
+        if let Some(g) = &self.engram {
+            // the Engram KV row is `cols * head_dim` wide and `embedding_length * (hc + 1)` long
+            let cols = dim_mul(
+                "(ple.ngram_size - 1) * ple.heads_per_ngram",
+                g.n_gram.saturating_sub(1),
+                g.heads_per_ngram,
+            )?;
+            dim_mul("the Engram KV row width", cols, g.head_dim)?;
+            dim_mul(
+                "embedding_length * (hyper_connection.count + 1)",
+                self.n_embd,
+                self.hc_mult + 1,
+            )?;
+        }
         if !(self.eps.is_finite()
             && self.eps > 0.0
             && self.rope_base.is_finite()

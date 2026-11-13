@@ -10,6 +10,7 @@ use strata_engine::deepseek4::Deepseek4;
 use strata_engine::deepseek41::Deepseek41;
 use strata_engine::gemma4::Gemma4;
 use strata_engine::gptoss::GptOss;
+use strata_engine::lfm2::Lfm2Moe;
 use strata_engine::mixtral::Mixtral;
 use strata_engine::model::Qwen35Moe;
 use strata_engine::model4::Qwen4Exp;
@@ -182,6 +183,35 @@ fn absurd_deepseek4_layer_counts_and_output_widths_are_errors() {
         |set| Deepseek4::load(set).map(drop),
         "overflows",
     );
+    // the compressed position embeddings are `128 * key_length` wide (ratio 128, one pooled value)
+    refused(
+        "ds4-compressor",
+        &common::tiny_deepseek4_opts(
+            5,
+            &Deepseek4Opts {
+                meta: vec![
+                    ("attention.key_length".into(), Value::U64(1 << 60)),
+                    ("attention.value_length".into(), Value::U64(1 << 60)),
+                ],
+                ..Deepseek4Opts::default()
+            },
+        ),
+        |set| Deepseek4::load(set).map(drop),
+        "overflows",
+    );
+    // the indexer compressor is `8 * indexer.key_length` wide (ratio 4, two pooled values)
+    refused(
+        "ds4-indexer-compressor",
+        &common::tiny_deepseek4_opts(
+            5,
+            &Deepseek4Opts {
+                meta: vec![("attention.indexer.key_length".into(), Value::U64(1 << 61))],
+                ..Deepseek4Opts::default()
+            },
+        ),
+        |set| Deepseek4::load(set).map(drop),
+        "overflows",
+    );
 }
 
 // covers S17-R003
@@ -212,6 +242,38 @@ fn absurd_deepseek41_engram_metadata_is_an_error() {
             5,
             &Deepseek41Opts {
                 meta: vec![("attention.output_lora_rank".into(), Value::U64(u64::MAX))],
+                ..Deepseek41Opts::default()
+            },
+        ),
+        |set| Deepseek41::load(set).map(drop),
+        "overflows",
+    );
+    // the Engram KV row is `columns * head_dim` wide
+    refused(
+        "ds41-engram-row",
+        &common::tiny_deepseek41_opts(
+            5,
+            &Deepseek41Opts {
+                meta: vec![(
+                    "embedding_length_per_layer_input".into(),
+                    Value::U64(1 << 62),
+                )],
+                ..Deepseek41Opts::default()
+            },
+        ),
+        |set| Deepseek41::load(set).map(drop),
+        "overflows",
+    );
+    // the Engram gate is `embedding_length * (hyper_connection.count + 1)` long
+    refused(
+        "ds41-engram-gate",
+        &common::tiny_deepseek41_opts(
+            5,
+            &Deepseek41Opts {
+                meta: vec![(
+                    "embedding_length".into(),
+                    Value::U64(4_000_000_000_000_000_000),
+                )],
                 ..Deepseek41Opts::default()
             },
         ),
@@ -412,5 +474,24 @@ fn an_absurd_block_count_is_an_error() {
         ),
         |set| GptOss::load(set).map(drop),
         "block_count",
+    );
+}
+
+// covers S17-R003
+#[test]
+fn absurd_lfm2_widths_are_errors() {
+    // `3 * embedding_length` (the short-conv input projection)
+    refused(
+        "lfm2-proj",
+        &common::tiny_lfm2moe_with(5, &[("embedding_length", Value::U64(u64::MAX))]),
+        |set| Lfm2Moe::load(set).map(drop),
+        "overflows",
+    );
+    // `embedding_length * shortconv.l_cache` (the short-conv state)
+    refused(
+        "lfm2-window",
+        &common::tiny_lfm2moe_with(5, &[("shortconv.l_cache", Value::U64(u64::MAX))]),
+        |set| Lfm2Moe::load(set).map(drop),
+        "overflows",
     );
 }

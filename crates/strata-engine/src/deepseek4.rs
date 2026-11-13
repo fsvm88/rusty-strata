@@ -211,6 +211,19 @@ impl Deepseek4Hparams {
             self.indexer.n_head,
             self.indexer.head_dim,
         )?;
+        // the compressor pools `coff * width` values per row and stores `coff * width * ratio` position
+        // embeddings; the ratio is 4 or 128 and `coff` 1 or 2, so the bind's largest products are
+        // `128 * key_length` and `8 * indexer.key_length`
+        dim_mul(
+            "the compressor position-embedding width (128 * attention.key_length)",
+            self.head_dim,
+            128,
+        )?;
+        dim_mul(
+            "the indexer compressor width (8 * attention.indexer.key_length)",
+            self.indexer.head_dim,
+            8,
+        )?;
         dim_mul(
             "embedding_length * hyper_connection.count",
             self.n_embd,
