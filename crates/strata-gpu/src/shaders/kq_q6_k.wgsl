@@ -16,7 +16,7 @@ fn kitem(blk: u32, ab: u32, j: u32) -> f32 {
     for (var w = 0u; w < 4u; w++) {
         let l = l0 + 4u * w;
         let qlw = byte_word(blk + n * 64u + (s & 1u) * 32u + l);
-        let nib = select(qlw & 0x0F0F0F0Fu, (qlw >> 4u) & 0x0F0F0F0Fu, s >= 2u);
+        let nib = nibbles(qlw, s >= 2u);
         let qhw = byte_word(blk + 128u + n * 32u + l);
         let au = nib | (((qhw >> (2u * s)) & 0x03030303u) << 4u);
         let aw = qa[ab * 64u + j * 4u + w];
@@ -58,7 +58,7 @@ fn ksum(wi: WItem, ab: u32) -> f32 {
     var sq = 0i;
     for (var w = 0u; w < 4u; w++) {
         let qlw = wi.ql[w];
-        let nib = select(qlw & 0x0F0F0F0Fu, (qlw >> 4u) & 0x0F0F0F0Fu, wi.s >= 2u);
+        let nib = nibbles(qlw, wi.s >= 2u);
         let au = nib | (((wi.qh[w] >> (2u * wi.s)) & 0x03030303u) << 4u);
         let aw = qa[ab * 64u + wi.j * 4u + w];
         tdot += dot4I8Packed(au, aw);

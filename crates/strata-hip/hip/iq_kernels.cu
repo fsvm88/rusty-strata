@@ -115,7 +115,7 @@ __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(const void* __restrict__ v
         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, k0 + 1);
         sumi = ggml_cuda_dp4a(grid1, u1, sumi);
     }
-    const int ls = aux32 >> 27 | 1;
+    const int ls = strata::kernels::layout::iq2_xxs_scale(aux32);
     sumi = sumi * ls / 8;
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
@@ -126,8 +126,8 @@ __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(const void* __restrict__ vb
     const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
     const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
     const uint16_t* q2 = (const uint16_t*) &q2_packed;
-    const int ls0 = bq2->scales[iqs / 2] & 0x0F;
-    const int ls1 = bq2->scales[iqs / 2] >> 4;
+    const int ls0 = strata::kernels::layout::iq2_xs_scale_lo(bq2->scales[iqs / 2]);
+    const int ls1 = strata::kernels::layout::iq2_xs_scale_hi(bq2->scales[iqs / 2]);
     int sumi0 = 0, sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
@@ -160,8 +160,8 @@ __device__ __forceinline__ float vec_dot_iq2_s_q8_1(const void* __restrict__ vbq
     const int qh = bq2->qh[iqs / 2];
     const int signs_packed_32 = get_int_b2(bq2->qs, QK_K / 32 + iqs / 2);
     const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
-    const int ls0 = bq2->scales[iqs / 2] & 0x0F;
-    const int ls1 = bq2->scales[iqs / 2] >> 4;
+    const int ls0 = strata::kernels::layout::iq2_xs_scale_lo(bq2->scales[iqs / 2]);
+    const int ls1 = strata::kernels::layout::iq2_xs_scale_hi(bq2->scales[iqs / 2]);
     int sumi0 = 0, sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
@@ -205,7 +205,7 @@ __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(const void* __restrict__ v
         sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
         sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
     }
-    const int ls = aux32 >> 28;
+    const int ls = strata::kernels::layout::iq3_xxs_scale(aux32);
     sumi = (ls * sumi + sumi / 2) / 2;
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
@@ -233,7 +233,7 @@ __device__ __forceinline__ float vec_dot_iq3_s_q8_1(const void* __restrict__ vbq
         sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
         sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
     }
-    sumi *= 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
+    sumi *= strata::kernels::layout::iq3_s_scale(bq3->scales[iqs / 4], iqs);
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
 }
@@ -263,11 +263,10 @@ __device__ __forceinline__ float vec_dot_iq1_m_q8_1(const void* __restrict__ vbq
     }
     const uint16_t* sc = (const uint16_t*) bq1->scales;
     iq1m_scale_t scale;
-    scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+    scale.u16 = strata::kernels::layout::iq1_m_scale(sc);
     const float d = __half2float(scale.f16) * __low2float(bq8_1[iqs].ds);
-    const int tmp = sc[iqs / 2] >> (6 * (iqs % 2));
-    const int sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
-    const int sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
+    int sc0, sc1;
+    strata::kernels::layout::iq1_m_sub_scales(sc[iqs / 2], iqs, sc0, sc1);
     return d * ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1);
 }
 
@@ -278,8 +277,7 @@ __device__ __forceinline__ int get_int_b1(const void* x, const int& i32) {
     return int(x8[4 * i32 + 0]) | (int(x8[4 * i32 + 1]) << 8) | (int(x8[4 * i32 + 2]) << 16) | (int(x8[4 * i32 + 3]) << 24);
 }
 __device__ __forceinline__ float e8m0_to_fp32(uint8_t x) {
-    const uint32_t bits = x == 0 ? 0x00400000u : (uint32_t) x << 23;
-    return __uint_as_float(bits);
+    return __uint_as_float(strata::kernels::layout::e8m0_bits(x));
 }
 __device__ __forceinline__ float vec_dot_mxfp4_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                     const int& kbx, const int& iqs) {
@@ -329,7 +327,7 @@ __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(const void* __restrict__ vb
         sumi = ggml_cuda_dp4a(v.x, u0, sumi);
         sumi = ggml_cuda_dp4a(v.y, u1, sumi);
     }
-    const int ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
+    const int ls = strata::kernels::layout::iq4_xs_scale(bq4->scales_l[iqs / 8], bq4->scales_h, iqs);
     sumi *= ls - 32;
     const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs / 4].ds);
     return d * sumi;
@@ -741,7 +739,7 @@ template<> struct Split<16> {   // IQ2_XXS
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
             r.g[k0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
         }
-        r.ls = aux32 >> 27 | 1;
+        r.ls = strata::kernels::layout::iq2_xxs_scale(aux32);
         r.dw = __half2float(bq2->d);
         return r;
     }
@@ -779,8 +777,8 @@ template<> struct Split<17> : SplitLs2 {   // IQ2_XS
         if constexpr (STAGE_GRID) grid_lut = (const uint2*) s_grid;
         else grid_lut = (const uint2*) iq2xs_grid;
         W r;
-        r.ls0 = bq2->scales[iqs / 2] & 0x0F;
-        r.ls1 = bq2->scales[iqs / 2] >> 4;
+        r.ls0 = strata::kernels::layout::iq2_xs_scale_lo(bq2->scales[iqs / 2]);
+        r.ls1 = strata::kernels::layout::iq2_xs_scale_hi(bq2->scales[iqs / 2]);
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const uint2 grid_pos = grid_lut[q2[l0 / 2] & 0x1FF];
@@ -808,8 +806,8 @@ template<> struct Split<22> : SplitLs2 {   // IQ2_S
         if constexpr (STAGE_GRID) grid_lut = (const uint64_t*) s_grid;
         else grid_lut = iq2s_grid;
         W r;
-        r.ls0 = bq2->scales[iqs / 2] & 0x0F;
-        r.ls1 = bq2->scales[iqs / 2] >> 4;
+        r.ls0 = strata::kernels::layout::iq2_xs_scale_lo(bq2->scales[iqs / 2]);
+        r.ls1 = strata::kernels::layout::iq2_xs_scale_hi(bq2->scales[iqs / 2]);
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const int* grid_pos = (const int*) (grid_lut + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
@@ -841,7 +839,7 @@ template<> struct Split<18> {   // IQ3_XXS
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
             r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
         }
-        r.ls = aux32 >> 28;
+        r.ls = strata::kernels::layout::iq3_xxs_scale(aux32);
         r.dw = __half2float(bq3->d);
         return r;
     }
@@ -875,7 +873,7 @@ template<> struct Split<21> {   // IQ3_S
             r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
             r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
         }
-        r.ls = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
+        r.ls = strata::kernels::layout::iq3_s_scale(bq3->scales[iqs / 4], iqs);
         r.dw = __half2float(bq3->d);
         return r;
     }
@@ -910,11 +908,9 @@ template<> struct Split<29> {   // IQ1_M
         }
         const uint16_t* sc = (const uint16_t*) bq1->scales;
         iq1m_scale_t scale;
-        scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+        scale.u16 = strata::kernels::layout::iq1_m_scale(sc);
         r.dw = __half2float(scale.f16);
-        const int tmp = sc[iqs / 2] >> (6 * (iqs % 2));
-        r.sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
-        r.sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
+        strata::kernels::layout::iq1_m_sub_scales(sc[iqs / 2], iqs, r.sc0, r.sc1);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1722,7 +1718,7 @@ __device__ void dq_iq1_m(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     dst_t* y = yy + 32 * ib + 8 * il;
     const uint16_t* sc = (const uint16_t*) x[ibs].scales;
     iq1m_scale_t scale;
-    scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+    scale.u16 = strata::kernels::layout::iq1_m_scale(sc);
     const int64_t ib16 = 2 * ib + il / 2;
     const float d = (float) scale.f16 * (2 * ((sc[ib16 / 4] >> 3 * (ib16 % 4)) & 0x7) + 1);
     const float delta = x[ibs].qh[2 * ib + il / 2] & (0x08 << 4 * (il % 2)) ? -1 - IQ1M_DELTA : -1 + IQ1M_DELTA;
@@ -2162,7 +2158,7 @@ struct S26IQ3S {   // Split<21>::load with the grid from `grid` (LT) or iq3s_gri
             r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
             r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
         }
-        r.ls = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
+        r.ls = strata::kernels::layout::iq3_s_scale(bq3->scales[iqs / 4], iqs);
         r.dw = __half2float(bq3->d);
         return r;
     }
@@ -3255,8 +3251,8 @@ template<int SG> struct DotG<22, SG> { __device__ static __forceinline__ float f
     const int qh = bq2->qh[iqs / 2];
     const int signs_packed_32 = get_int_b2(bq2->qs, QK_K / 32 + iqs / 2);
     const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
-    const int ls0 = bq2->scales[iqs / 2] & 0x0F;
-    const int ls1 = bq2->scales[iqs / 2] >> 4;
+    const int ls0 = strata::kernels::layout::iq2_xs_scale_lo(bq2->scales[iqs / 2]);
+    const int ls1 = strata::kernels::layout::iq2_xs_scale_hi(bq2->scales[iqs / 2]);
     int sumi0 = 0, sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
@@ -3309,7 +3305,7 @@ template<int SG> struct DotG<18, SG> { __device__ static __forceinline__ float f
             sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
         }
     }
-    const int ls = aux32 >> 28;
+    const int ls = strata::kernels::layout::iq3_xxs_scale(aux32);
     sumi = (ls * sumi + sumi / 2) / 2;
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
@@ -3343,7 +3339,7 @@ template<int SG> struct DotG<21, SG> { __device__ static __forceinline__ float f
             sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
         }
     }
-    sumi *= 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
+    sumi *= strata::kernels::layout::iq3_s_scale(bq3->scales[iqs / 4], iqs);
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
 } };

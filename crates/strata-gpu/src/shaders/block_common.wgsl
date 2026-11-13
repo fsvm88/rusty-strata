@@ -41,3 +41,29 @@ fn q3_scale(blk: u32, sub: u32) -> i32 {
     v = v | ((((top >> (2u * wi)) >> (8u * bi)) & 3u) << 4u);
     return i32(v) - 32i;
 }
+
+// The 6-bit scale (x) and min (y) of sub-block `sub` (0..7) of a Q4_K/Q5_K block: llama.cpp's `get_scale_min_k4`.
+// Shared by both kinds' matvec and tiled item so the packed-byte rule exists once.
+fn k4_scale_min(blk: u32, sub: u32) -> vec2<u32> {
+    if (sub < 4u) {
+        return vec2<u32>(kbyte(blk + 4u + sub) & 63u, kbyte(blk + 8u + sub) & 63u);
+    }
+    return vec2<u32>(
+        (kbyte(blk + 8u + sub) & 15u) | ((kbyte(blk + sub) >> 6u) << 4u),
+        (kbyte(blk + 8u + sub) >> 4u) | ((kbyte(blk + 4u + sub) >> 6u) << 4u),
+    );
+}
+
+// The 8 words (32 bytes: one 32-value group) of a Q4_K/Q5_K block starting at byte `off`.
+fn k8_words(off: u32) -> array<u32, 8> {
+    var q: array<u32, 8>;
+    for (var w = 0u; w < 8u; w++) {
+        q[w] = byte_word(off + 4u * w);
+    }
+    return q;
+}
+
+// The low (`high` = false) or high (`high` = true) nibble of every byte of `qw`, as packed 4-bit words.
+fn nibbles(qw: u32, high: bool) -> u32 {
+    return select(qw & 0x0F0F0F0Fu, (qw >> 4u) & 0x0F0F0F0Fu, high);
+}

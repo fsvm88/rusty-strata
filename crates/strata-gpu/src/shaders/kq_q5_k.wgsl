@@ -8,15 +8,7 @@ const BLOCK_BYTES: u32 = 176u;
 fn kitem(blk: u32, ab: u32, sub: u32) -> f32 {
     let d = f16_to_f32(byte_word(blk) & 0xFFFFu);
     let dmin = f16_to_f32(byte_word(blk + 2u) & 0xFFFFu);
-    var sc = 0u;
-    var mn = 0u;
-    if (sub < 4u) {
-        sc = kbyte(blk + 4u + sub) & 63u;
-        mn = kbyte(blk + 8u + sub) & 63u;
-    } else {
-        sc = (kbyte(blk + 8u + sub) & 15u) | ((kbyte(blk + sub) >> 6u) << 4u);
-        mn = (kbyte(blk + 8u + sub) >> 4u) | ((kbyte(blk + 4u + sub) >> 6u) << 4u);
-    }
+    let dm = k4_scale_min(blk, sub);
     let j = sub >> 1u;
     let hi = sub & 1u;
     var tot = 0i;
@@ -24,13 +16,13 @@ fn kitem(blk: u32, ab: u32, sub: u32) -> f32 {
     for (var w = 0u; w < 8u; w++) {
         let qw = byte_word(blk + 48u + j * 32u + 4u * w);
         let qhw = byte_word(blk + 16u + 4u * w);
-        let nib = select(qw & 0x0F0F0F0Fu, (qw >> 4u) & 0x0F0F0F0Fu, hi == 1u);
+        let nib = nibbles(qw, hi == 1u);
         let au = nib | (((qhw >> (2u * j + hi)) & 0x01010101u) << 4u);
         let aw = qa[ab * 64u + j * 16u + hi * 8u + w];
         tot += dot4I8Packed(au, aw);
         sa += dot4I8Packed(0x01010101u, aw);
     }
-    return da[ab] * (d * f32(i32(sc) * tot) - dmin * f32(i32(mn) * sa));
+    return da[ab] * (d * f32(i32(dm.x) * tot) - dmin * f32(i32(dm.y) * sa));
 }
 
 // --- Tiled (chunk) item (S19-R107): see `kq_q2_0.wgsl`. ---
@@ -47,38 +39,29 @@ struct WItem {
 }
 
 fn kload(blk: u32, sub: u32) -> WItem {
-    let d = f16_to_f32(byte_word(blk) & 0xFFFFu);
-    let dmin = f16_to_f32(byte_word(blk + 2u) & 0xFFFFu);
-    var sc = 0u;
-    var mn = 0u;
-    if (sub < 4u) {
-        sc = kbyte(blk + 4u + sub) & 63u;
-        mn = kbyte(blk + 8u + sub) & 63u;
-    } else {
-        sc = (kbyte(blk + 8u + sub) & 15u) | ((kbyte(blk + sub) >> 6u) << 4u);
-        mn = (kbyte(blk + 8u + sub) >> 4u) | ((kbyte(blk + 4u + sub) >> 6u) << 4u);
-    }
+    let dm = k4_scale_min(blk, sub);
     let j = sub >> 1u;
     let hi = sub & 1u;
-    var q: array<u32, 8>;
-    for (var w = 0u; w < 8u; w++) {
-        q[w] = byte_word(blk + 48u + j * 32u + 4u * w);
-    }
-    var qh: array<u32, 8>;
-    for (var w = 0u; w < 8u; w++) {
-        qh[w] = byte_word(blk + 16u + 4u * w);
-    }
-    return WItem(d, dmin, i32(sc), i32(mn), j, hi, q, qh);
+    let q = k8_words(blk + 48u + j * 32u);
+    let qh = k8_words(blk + 16u);
+    return WItem(
+        f16_to_f32(byte_word(blk) & 0xFFFFu),
+        f16_to_f32(byte_word(blk + 2u) & 0xFFFFu),
+        i32(dm.x),
+        i32(dm.y),
+        j,
+        hi,
+        q,
+        qh,
+    );
 }
 
 fn ksum(wi: WItem, ab: u32) -> f32 {
     var tot = 0i;
     var sa = 0i;
     for (var w = 0u; w < 8u; w++) {
-        let qw = wi.q[w];
-        let qhw = wi.qh[w];
-        let nib = select(qw & 0x0F0F0F0Fu, (qw >> 4u) & 0x0F0F0F0Fu, wi.hi == 1u);
-        let au = nib | (((qhw >> (2u * wi.j + wi.hi)) & 0x01010101u) << 4u);
+        let nib = nibbles(wi.q[w], wi.hi == 1u);
+        let au = nib | (((wi.qh[w] >> (2u * wi.j + wi.hi)) & 0x01010101u) << 4u);
         let aw = qa[ab * 64u + wi.j * 16u + wi.hi * 8u + w];
         tot += dot4I8Packed(au, aw);
         sa += dot4I8Packed(0x01010101u, aw);
