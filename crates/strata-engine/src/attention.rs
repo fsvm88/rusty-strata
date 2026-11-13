@@ -133,8 +133,13 @@ impl KvStore {
             Self::F16(v) => v.extend(x.iter().map(|&f| strata_gguf::f32_to_f16(f))),
             Self::Int8 { q, scales } => {
                 for row in x.chunks(row_len) {
+                    // A quantised format cannot store NaN or infinity. Poison the row's scale instead of storing a
+                    // finite zero: the dequantised row is then NaN and the engine's `ensure_finite` guard still stops
+                    // the request. Otherwise int8/q4 caches would silently turn a poisoned model into plausible text
+                    // while the same model with an f32 cache errors (S11-R012).
+                    let finite = row.iter().all(|f| f.is_finite());
                     let max = row.iter().fold(0f32, |m, &f| m.max(f.abs()));
-                    let scale = max / 127.0;
+                    let scale = if finite { max / 127.0 } else { f32::NAN };
                     let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
                     scales.push(scale);
                     q.extend(
@@ -150,8 +155,10 @@ impl KvStore {
             } => {
                 *stored = row_len;
                 for row in x.chunks(row_len) {
+                    // as in the Int8 arm: a non-finite input poisons the row's scale so the guard still fires
+                    let finite = row.iter().all(|f| f.is_finite());
                     let max = row.iter().fold(0f32, |m, &f| m.max(f.abs()));
-                    let scale = max / 7.0;
+                    let scale = if finite { max / 7.0 } else { f32::NAN };
                     let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
                     scales.push(scale);
                     // offset binary: -7..=7 are stored as 1..=15 (8 is zero)
@@ -489,6 +496,28 @@ mod tests {
             ^ salt.wrapping_mul(0xD6E8_FEB8_6659_FD93);
         let x = x ^ (x >> 29);
         ((x.wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+
+    #[test]
+    fn a_non_finite_value_poisons_a_quantised_row_instead_of_becoming_zero() {
+        // a NaN or infinity has no representation in int8/q4; storing a finite zero would hide a poisoned model from
+        // the engine's non-finite guard (S11-R012)
+        for format in [KvFormat::Int8, KvFormat::Q4] {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let s = KvStore::from_f32(format, &[1.0, bad, 2.0, 3.0], 4);
+                let mut out = [0f32; 4];
+                s.read(0, &mut out, 4);
+                assert!(
+                    out.iter().any(|v| !v.is_finite()),
+                    "{format:?} with {bad}: {out:?} must not look like a healthy row"
+                );
+            }
+            // a healthy row is unaffected
+            let s = KvStore::from_f32(format, &[1.0, 2.0, 3.0, 4.0], 4);
+            let mut out = [0f32; 4];
+            s.read(0, &mut out, 4);
+            assert!(out.iter().all(|v| v.is_finite()), "{format:?}: {out:?}");
+        }
     }
 
     #[test]

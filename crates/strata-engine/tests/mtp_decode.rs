@@ -345,6 +345,11 @@ fn mtp_drafts_never_change_greedy_output() {
                     stats.proposed > 0 && stats.rounds > 0,
                     "the drafter must have proposed (non-vacuous): {stats:?}"
                 );
+                // each round proposes at most `max_draft`, so a larger total means double counting
+                assert!(
+                    stats.proposed <= stats.rounds * max_draft,
+                    "max_draft {max_draft}: {stats:?}"
+                );
                 assert!(stats.accepted <= stats.proposed);
             }
         }
@@ -546,6 +551,11 @@ fn acceptance_counters_are_consistent_on_the_random_fixture() {
             "synthetic MTP fixture, greedy, 4 prompts x 24 tokens, max_draft 3: rounds {rounds}, proposed {proposed}, accepted {accepted}"
         );
         assert!(rounds > 0 && proposed > 0);
+        // every round proposes at least one draft and at most `max_draft`: the totals pin the accounting to the rounds
+        assert!(
+            proposed >= rounds && proposed <= rounds * 3,
+            "rounds {rounds}, proposed {proposed}"
+        );
     });
 }
 

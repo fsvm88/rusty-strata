@@ -43,10 +43,17 @@ pub fn selection(scores: &[f32], n_cells: usize, ratio: usize, width: usize) -> 
     let n_blocks = tail_start / ratio;
     let mut order: Vec<usize> = (0..n_blocks).collect();
     order.sort_by(|&a, &b| {
-        scores[b]
-            .partial_cmp(&scores[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.cmp(&b))
+        // A NaN score (a bad weight or input) never beats a real one: it sorts last, so the selection stays
+        // deterministic instead of depending on the sort's treatment of incomparable values. The layer output is
+        // checked by `ensure_finite` further down either way.
+        let (sa, sb) = (scores[a], scores[b]);
+        let cmp = match (sa.is_nan(), sb.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal),
+        };
+        cmp.then(a.cmp(&b))
     });
     let budget = width - (n_cells - tail_start);
     let (whole, rest) = (budget / ratio, budget % ratio);
@@ -219,5 +226,36 @@ impl IndexCache {
         let scores: Vec<f32> = (0..n_blocks).map(score).collect();
         trace("indexer_score", &scores);
         Some(selection(&scores, n_cells, r, width))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::selection;
+
+    #[test]
+    fn the_best_blocks_fill_the_budget_in_ascending_cell_order() {
+        // 4 complete blocks of 4 cells, a budget of 8 cells: the two highest scores win
+        let cells = selection(&[1.0, 5.0, 0.5, 3.0], 16, 4, 8);
+        assert_eq!(cells, vec![4, 5, 6, 7, 12, 13, 14, 15]);
+        // the incomplete tail (cells 12..15 here) is always visible and counts against the budget; the one cell left
+        // in the budget comes from the next-best block (block 0)
+        let cells = selection(&[1.0, 5.0, 0.5], 15, 4, 8);
+        assert_eq!(cells, vec![0, 4, 5, 6, 7, 12, 13, 14]);
+    }
+
+    #[test]
+    fn a_nan_score_never_displaces_a_finite_block() {
+        // with NaN compared as "equal" the sort order would be unspecified; it must sort last
+        let cells = selection(&[f32::NAN, 5.0, 0.5, 3.0], 16, 4, 8);
+        assert_eq!(cells, vec![4, 5, 6, 7, 12, 13, 14, 15]);
+        // all scores unusable: still deterministic (the lowest block indices)
+        let cells = selection(&[f32::NAN, f32::NAN], 8, 4, 4);
+        assert_eq!(cells, vec![0, 1, 2, 3]);
+        // an infinite score is a real score, and sorts above every finite one
+        let cells = selection(&[f32::INFINITY, 5.0], 8, 4, 4);
+        assert_eq!(cells, vec![0, 1, 2, 3]);
+        let cells = selection(&[f32::NEG_INFINITY, 5.0], 8, 4, 4);
+        assert_eq!(cells, vec![4, 5, 6, 7]);
     }
 }

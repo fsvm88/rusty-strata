@@ -158,26 +158,32 @@ fn chunked_prefill_is_bit_identical_to_token_by_token() {
 // covers S09-R001
 #[test]
 fn bad_batches_are_rejected_without_touching_the_state() {
-    with_model(|m| {
-        let mut st = m.new_state();
-        m.forward_batch(&mut st, &[1, 2, 3]).unwrap();
-        let before = st.clone();
-        assert!(matches!(
-            m.forward_batch(&mut st, &[]),
-            Err(strata_engine::model::ModelError::EmptyBatch)
-        ));
-        assert!(matches!(
-            m.forward_batch(&mut st, &[4, common::N_VOCAB as u32]),
-            Err(strata_engine::model::ModelError::BadToken(_))
-        ));
-        let too_many = vec![1u32; m.hp.dense_limit];
-        assert!(matches!(
-            m.forward_batch(&mut st, &too_many),
-            Err(strata_engine::model::ModelError::Unsupported(_))
-        ));
-        assert_eq!(st.pos, before.pos);
-        assert_eq!(st.bytes(), before.bytes());
-    });
+    let path = common::tiny_qwen4_file("bad4", 11);
+    let set = GgufSet::open(&path).unwrap();
+    let mut m = Qwen4Exp::load(&set).unwrap();
+    // an all-dense file has no context cap (`usize::MAX`); pin one so the over-budget refusal is constructible
+    m.hp.dense_limit = 8;
+    let mut st = m.new_state();
+    m.forward_batch(&mut st, &[1, 2, 3]).unwrap();
+    let before = st.clone();
+    assert!(matches!(
+        m.forward_batch(&mut st, &[]),
+        Err(strata_engine::model::ModelError::EmptyBatch)
+    ));
+    assert!(matches!(
+        m.forward_batch(&mut st, &[4, common::N_VOCAB as u32]),
+        Err(strata_engine::model::ModelError::BadToken(_))
+    ));
+    let too_many = vec![1u32; 8];
+    assert!(matches!(
+        m.forward_batch(&mut st, &too_many),
+        Err(strata_engine::model::ModelError::Unsupported(_))
+    ));
+    assert_eq!(st.pos, before.pos);
+    assert_eq!(st.bytes(), before.bytes());
+    drop(m);
+    drop(set);
+    std::fs::remove_file(path).unwrap();
 }
 
 // covers S09-R001
@@ -212,6 +218,43 @@ fn chunked_prefill_with_a_ple_block_is_bit_identical_too() {
             "continuation after {split:?}"
         );
     }
+    drop(m);
+    drop(set);
+    std::fs::remove_file(path).unwrap();
+}
+
+// covers S04-R001
+#[test]
+fn a_ple_slot_with_an_alien_or_extra_ngram_history_is_refused() {
+    use strata_engine::slotfile::{Slot, SlotError};
+    let path = std::env::temp_dir().join(format!("strata-ple-slot-{}.gguf", std::process::id()));
+    std::fs::write(&path, common::tiny_qwen4_ple_bytes(13)).unwrap();
+    let set = GgufSet::open(&path).unwrap();
+    let m = Qwen4Exp::load(&set).unwrap();
+    let id = set.model_id().to_string();
+    let mut st = m.new_state();
+    let logits = m.forward_batch(&mut st, &PROMPT).unwrap();
+    let refuse = |st: &_| {
+        let bytes = Slot::encode_qwen4(&id, &PROMPT, st, &logits);
+        match Slot::decode(&bytes, &id).unwrap().into_qwen4(&m) {
+            Err(e) => e,
+            Ok(_) => panic!("a state outside the n-gram invariant must be refused"),
+        }
+    };
+    // the live state round-trips
+    let bytes = Slot::encode_qwen4(&id, &PROMPT, &st, &logits);
+    assert!(Slot::decode(&bytes, &id).unwrap().into_qwen4(&m).is_ok());
+    // more history than `ngram - 1` (a crafted file must not make `advance` do O(n) work per token)
+    let mut too_long = st.clone();
+    too_long.prev.push(1);
+    assert!(matches!(refuse(&too_long), SlotError::Mismatch(_)));
+    // a negative or out-of-vocabulary entry
+    let mut alien = st.clone();
+    *alien.prev.last_mut().unwrap() = -3;
+    assert!(matches!(refuse(&alien), SlotError::Mismatch(_)));
+    let mut alien = st.clone();
+    *alien.prev.last_mut().unwrap() = m.hp.n_vocab as i64;
+    assert!(matches!(refuse(&alien), SlotError::Mismatch(_)));
     drop(m);
     drop(set);
     std::fs::remove_file(path).unwrap();

@@ -3,6 +3,7 @@
 #![allow(missing_docs)]
 mod common;
 
+use strata_engine::attention::KvFormat;
 use strata_engine::model::{ModelError, Qwen35Moe};
 use strata_engine::model4::Qwen4Exp;
 use strata_gguf::GgufSet;
@@ -54,6 +55,31 @@ fn qwen35moe_names_the_layer_where_garbage_began() {
     let m = Qwen35Moe::load(&set).unwrap();
     let (layer, what) = named(m.forward(&mut m.new_state(), 1, None));
     assert_eq!((layer, what), (m.hp.n_layer, "logits"));
+    drop(m);
+    drop(set);
+    std::fs::remove_file(path).unwrap();
+}
+
+// covers S11-R012
+#[test]
+fn a_poisoned_value_is_caught_with_every_kv_format() {
+    // layer 3 has separate k/v projections in the tiny model: only the value carries the NaN, so an f32 cache catches it
+    // directly while a quantised cache must not round it to a finite zero (the row's scale is poisoned instead)
+    let (set, path) = open(
+        &common::tiny_model_poisoned(4, "blk.3.attn_v.weight"),
+        "kvfmt",
+    );
+    let m = Qwen35Moe::load(&set).unwrap();
+    for format in [
+        KvFormat::F32,
+        KvFormat::F16,
+        KvFormat::Int8,
+        KvFormat::Q4,
+        KvFormat::K8V4,
+    ] {
+        let (layer, what) = named(m.forward(&mut m.new_state_with(format), PROMPT[0], None));
+        assert_eq!((layer, what), (3, "attention output"), "{format:?}");
+    }
     drop(m);
     drop(set);
     std::fs::remove_file(path).unwrap();

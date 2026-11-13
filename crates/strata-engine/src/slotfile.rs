@@ -176,6 +176,16 @@ fn layers_from_with(
     row_len: impl Fn(usize) -> usize,
 ) -> Result<Vec<LayerState>, SlotError> {
     let n = r.u32()? as usize;
+    layers_from_n(r, n, row_len)
+}
+
+/// As [`layers_from_with`], with the layer count already read and checked by the caller (a per-layer width closure may
+/// index the model's layer list, so the count must match before it runs).
+fn layers_from_n(
+    r: &mut R,
+    n: usize,
+    row_len: impl Fn(usize) -> usize,
+) -> Result<Vec<LayerState>, SlotError> {
     let mut out = Vec::new();
     for i in 0..n {
         let layer_row = row_len(i);
@@ -768,11 +778,15 @@ impl Slot {
                     a.conv.len() == b.conv.len() && a.s.len() == b.s.len()
                 }
                 (LayerState::Attn(a), LayerState::Attn(_)) => {
-                    // an attention layer holds `pos` rows of keys and values, a feed-forward layer nothing
-                    (a.k.len() == pos as usize * width
-                        && a.v.len() == a.k.len()
-                        && a.index.dim == 0)
-                        || (a.k.is_empty() && a.v.is_empty())
+                    // an attention layer holds `pos` rows of keys and values; a feed-forward layer holds nothing, and
+                    // an empty cache there must not pass for a real attention layer's dropped keys
+                    if m.is_attention(i) {
+                        a.k.len() == pos as usize * width
+                            && a.v.len() == a.k.len()
+                            && a.index.dim == 0
+                    } else {
+                        a.k.is_empty() && a.v.is_empty() && a.index.dim == 0
+                    }
                 }
                 _ => false,
             };
@@ -810,16 +824,18 @@ impl Slot {
         }
         let mut r = R(&self.state);
         let pos = r.u32()?;
-        // the cache rows differ between the layer kinds: build each layer's scale rows with its own width (using one
-        // global width re-quantises a layer's keys with another layer's scale)
-        let layers = layers_from_with(&mut r, |i| m.kv_row_width(i))?;
-        if layers.len() != m.hp.n_layer {
+        // Check the count before reading any layer: the per-layer width closure indexes the model's own layer list, so
+        // a file with more layers than the model must be a `Mismatch`, not an index panic (ADR 0040).
+        let n = r.u32()? as usize;
+        if n != m.hp.n_layer {
             return Err(SlotError::Mismatch(format!(
-                "{} layers, the model has {}",
-                layers.len(),
+                "{n} layers, the model has {}",
                 m.hp.n_layer
             )));
         }
+        // the cache rows differ between the layer kinds: build each layer's scale rows with its own width (using one
+        // global width re-quantises a layer's keys with another layer's scale)
+        let layers = layers_from_n(&mut r, n, |i| m.kv_row_width(i))?;
         for (i, l) in layers.iter().enumerate() {
             match l {
                 LayerState::Attn(a)
@@ -963,6 +979,31 @@ impl Slot {
             return Err(SlotError::Mismatch(
                 "PLE history or position do not fit".into(),
             ));
+        }
+        // the n-gram history is exactly the last `ngram - 1` tokens, and every entry is a token id (S04: a slot with
+        // more or alien entries would silently change the hash, and `advance`'s `remove(0)` would grow O(n) work)
+        match &m.hp.ple {
+            Some(p) => {
+                if prev.len() != (pos as usize).min(p.ngram - 1) {
+                    return Err(SlotError::Mismatch(format!(
+                        "expected {} n-gram history tokens, found {}",
+                        (pos as usize).min(p.ngram - 1),
+                        prev.len()
+                    )));
+                }
+                if let Some(&t) = prev.iter().find(|&&t| t < 0 || t as usize >= m.hp.n_vocab) {
+                    return Err(SlotError::Mismatch(format!(
+                        "n-gram history token {t} is outside the vocabulary"
+                    )));
+                }
+            }
+            None if !prev.is_empty() => {
+                return Err(SlotError::Mismatch(
+                    "the state carries n-gram history but the model has no per-layer embedding"
+                        .into(),
+                ));
+            }
+            None => {}
         }
         Ok(SeqState4 {
             pos,

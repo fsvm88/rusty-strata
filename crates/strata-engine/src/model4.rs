@@ -161,8 +161,9 @@ pub struct Hp4 {
     pub linear: LinearShape,
     /// Layers that are recurrent (linear attention).
     pub recurrent: Vec<bool>,
-    /// Longest context the engine can run: unlimited when every sparse layer has its indexer weights, else the
-    /// dense-equivalent length `indexer_top_k + ratio - 1`.
+    /// Longest context the engine can run densely: unlimited when no sparse layer lacks its indexer weights (an
+    /// all-dense file has no sparse layer at all), else the smallest `indexer_top_k + ratio - 1` over the layers that
+    /// do lack them.
     pub dense_limit: usize,
     /// Indexer heads, key length and `top_k` (the ratio is per layer, see `ratios`).
     pub index: Option<(usize, usize, usize)>,
@@ -341,7 +342,6 @@ impl<'a> Qwen4Exp<'a> {
             Some(Value::Array(a)) => a.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect(),
             _ => Vec::new(),
         };
-        let ratio = ratios.iter().copied().max().unwrap_or(0);
         let index_hp = (
             key_u(set, &p("attention.indexer.head_count")).unwrap_or(0),
             key_u(set, &p("attention.indexer.key_length")).unwrap_or(0),
@@ -411,7 +411,8 @@ impl<'a> Qwen4Exp<'a> {
             hc_rank,
             linear,
             recurrent,
-            dense_limit: top_k + ratio.saturating_sub(1),
+            // set after the layers are known: only a sparse layer without indexer weights needs the dense window
+            dense_limit: usize::MAX,
             index: (index_hp.0 > 0 && index_hp.1 > 0).then_some(index_hp),
             ratios,
             n_vocab: tok.dims[1] as usize,
@@ -539,15 +540,19 @@ impl<'a> Qwen4Exp<'a> {
                 ple,
             });
         }
-        // every sparse layer has its indexer: the context is limited only by what the server allows
-        let all_sparse_have_indexers = layers.iter().enumerate().all(|(il, l)| match &l.mixer {
-            Mixer::Attn { index, .. } => {
-                index.is_some() || hp.ratios.get(il).copied().unwrap_or(0) == 0
+        // A sparse layer without indexer weights falls back to dense attention, which is only the layer's masked
+        // attention up to *its own* budget `top_k + ratio - 1`. The model-wide limit is therefore the smallest such
+        // budget over those layers; with no such layer (or no sparse layer at all) the context is limited only by
+        // what the server allows. Taking the largest ratio here would run a small-ratio layer past its budget.
+        for (il, l) in layers.iter().enumerate() {
+            let Mixer::Attn { index, .. } = &l.mixer else {
+                continue;
+            };
+            let ratio = hp.ratios.get(il).copied().unwrap_or(0);
+            if ratio > 0 && index.is_none() {
+                let top_k = hp.index.map_or(0, |(_, _, k)| k);
+                hp.dense_limit = hp.dense_limit.min(top_k + ratio - 1);
             }
-            Mixer::Linear { .. } => true,
-        });
-        if all_sparse_have_indexers && hp.ratios.iter().any(|&r| r > 0) {
-            hp.dense_limit = usize::MAX;
         }
         let rope_sections = read_rope_sections(set, &p("rope.dimension_sections"), hp.head_dim)?;
         // llama.cpp asserts the sections also fit the indexer's query rope (its head dimension) when there is an indexer

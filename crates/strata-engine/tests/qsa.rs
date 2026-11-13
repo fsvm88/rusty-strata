@@ -7,7 +7,7 @@ use strata_engine::model4::Qwen4Exp;
 use strata_engine::qsa::{IndexCache, IndexHp, IndexWeights, RopeCfg};
 use strata_engine::rope::RopeScaling;
 use strata_engine::slotfile::Slot;
-use strata_gguf::{GgmlType, GgufSet};
+use strata_gguf::{GgmlType, GgufSet, Value};
 
 fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
@@ -210,6 +210,31 @@ const TOKENS: [u32; 44] = [
     5, 17, 3, 90, 41, 41, 8, 63, 2, 77, 30, 12, 55, 6, 19, 71, 4, 4, 38, 91, 22, 14, 9, 66, 31, 48,
     7, 80, 25, 52, 11, 60, 35, 1, 44, 84, 29, 13, 58, 76, 20, 33, 69, 16,
 ];
+
+// covers S04-R001
+#[test]
+fn a_file_with_indexer_metadata_but_no_sparse_layers_is_not_capped_at_top_k() {
+    // `attention.compress_ratios` is optional; without it every layer is dense, so there is no budget to enforce
+    let bytes = common::tiny_qwen4_with(
+        33,
+        &[
+            ("attention.indexer.head_count", Value::U32(2)),
+            ("attention.indexer.key_length", Value::U32(16)),
+        ],
+    );
+    let path = std::env::temp_dir().join(format!("strata-qsa-dense-{}.gguf", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let set = GgufSet::open(&path).unwrap();
+    let m = Qwen4Exp::load(&set).unwrap();
+    assert_eq!(
+        m.hp.dense_limit,
+        usize::MAX,
+        "an all-dense file must not be capped at the indexer's top_k"
+    );
+    drop(m);
+    drop(set);
+    std::fs::remove_file(path).unwrap();
+}
 
 // covers S04-R060
 // covers S04-R061

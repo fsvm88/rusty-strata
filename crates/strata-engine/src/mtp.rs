@@ -781,6 +781,7 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
         let (first_draft, first_prob) = self.sample_step(&first.logits, &prior, 0, ctx)?;
         if min_p > 0.0 && first_prob < min_p {
             self.truncate(n - 1);
+            self.last_window = 0;
             return Ok(Vec::new());
         }
         prior.push(first_draft.token);
@@ -799,6 +800,9 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
         }
         // the chain's cells were computed from draft tokens: drop them (S06-R017)
         self.truncate(n - 1);
+        // the controller must learn from the drafts that were actually made: a chain cut by `min_p` would otherwise
+        // report the chosen window and count the missing drafts as rejections
+        self.last_window = drafts.len();
         Ok(drafts)
     }
 

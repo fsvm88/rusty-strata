@@ -20,6 +20,31 @@ fn bits(v: &[f32]) -> Vec<u32> {
 
 // covers S17-R011
 #[test]
+fn a_nemotron_slot_with_a_dropped_attention_cache_is_refused() {
+    use strata_engine::attention::{KvCache, KvFormat};
+    use strata_engine::slotfile::SlotError;
+    with_bytes(&tiny_nemotron_h_with(7, &[]), |set| {
+        let m = NemotronH::load(set).unwrap();
+        let mut live = m.new_state();
+        let logits = m.forward_batch(&mut live, &TOKENS[..4]).unwrap();
+        let il = (0..m.hp.n_layer)
+            .find(|&i| m.is_attention(i))
+            .expect("the fixture has an attention layer");
+        let LayerState::Attn(c) = &mut live.layers[il] else {
+            panic!("an attention-layer state is a cache");
+        };
+        *c = KvCache::new(KvFormat::F32);
+        let bytes = Slot::encode_nemotron_h("m", &TOKENS[..4], &live, &logits);
+        let err = match Slot::decode(&bytes, "m").unwrap().into_nemotron_h(&m) {
+            Err(e) => e,
+            Ok(_) => panic!("an empty cache for a real attention layer must be refused"),
+        };
+        assert!(matches!(err, SlotError::Mismatch(_)), "{err}");
+    });
+}
+
+// covers S17-R011
+#[test]
 fn granitehybrid_loads_with_its_layer_kinds_and_scales() {
     with_bytes(&tiny_granitehybrid_with(7, &[]), |set| {
         assert_eq!(Arch::from_gguf(set).unwrap(), Arch::Granitehybrid);
@@ -206,6 +231,32 @@ fn lfm2moe_loads_batches_and_resumes_from_a_slot() {
             assert!(e.contains(want), "{k}: {e}");
         });
     }
+}
+
+// covers S17-R013
+#[test]
+fn a_gemma4_slot_with_more_layers_is_a_mismatch_not_a_panic() {
+    use strata_engine::attention::{KvCache, KvFormat};
+    use strata_engine::gemma4::Gemma4;
+    use strata_engine::model::SeqState;
+    use strata_engine::slotfile::SlotError;
+    with_bytes(&common::tiny_gemma4_with(7, &[]), |set| {
+        let m = Gemma4::load(set).unwrap();
+        let mut live = m.new_state();
+        let logits = m.forward_batch(&mut live, &TOKENS[..4]).unwrap();
+        let mut layers = live.layers.clone();
+        layers.push(LayerState::Attn(KvCache::new(KvFormat::F32)));
+        let longer = SeqState {
+            pos: live.pos,
+            layers,
+        };
+        let bytes = Slot::encode_gemma4("m", &TOKENS[..4], &longer, &logits);
+        let err = match Slot::decode(&bytes, "m").unwrap().into_gemma4(&m) {
+            Err(e) => e,
+            Ok(_) => panic!("a slot with more layers than the model must be refused"),
+        };
+        assert!(matches!(err, SlotError::Mismatch(_)), "{err}");
+    });
 }
 
 // covers S17-R013

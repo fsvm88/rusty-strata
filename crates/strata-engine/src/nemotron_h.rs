@@ -413,6 +413,12 @@ impl<'a> NemotronH<'a> {
         matches!(self.layers[il].block, Block::Mamba(_))
     }
 
+    /// Whether layer `il` is a grouped-query attention layer (its state is a KV cache of `pos` rows).
+    #[must_use]
+    pub fn is_attention(&self, il: usize) -> bool {
+        matches!(self.layers[il].block, Block::Attn { .. })
+    }
+
     /// A fresh sequence state: recurrent state for the Mamba2 layers, a KV cache for the attention layers, and an empty
     /// cache (never written) for the feed-forward layers.
     #[must_use]
