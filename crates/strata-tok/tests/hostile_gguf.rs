@@ -170,3 +170,52 @@ fn hostile_array_counts_and_lengths_in_the_tokenizer_metadata_never_panic() {
         }
     }
 }
+
+// covers S02-R015
+#[test]
+fn token_types_outside_the_range_are_undefined_not_wrapped() {
+    let kv = |elem: u32, types: Vec<gguf_common::V>| {
+        [
+            ("tokenizer.ggml.model", gguf_common::V::Str("gpt2")),
+            ("tokenizer.ggml.pre", gguf_common::V::Str("qwen35")),
+            (
+                "tokenizer.ggml.tokens",
+                gguf_common::V::Arr(
+                    8,
+                    vec![gguf_common::V::Str("a"), gguf_common::V::Str("<|x|>")],
+                ),
+            ),
+            (
+                "tokenizer.ggml.token_type",
+                gguf_common::V::Arr(elem, types),
+            ),
+            ("tokenizer.ggml.merges", gguf_common::V::Arr(8, vec![])),
+        ]
+    };
+    // a u64 value that wraps to 3 if cast with `as i32` must stay UNDEFINED, not become CONTROL
+    let bytes = write(
+        3,
+        &kv(
+            10,
+            vec![gguf_common::V::U64(0x1_0000_0003), gguf_common::V::U64(3)],
+        ),
+        &[],
+        32,
+    );
+    let set = GgufSet::from_bytes(bytes).expect("the container parses");
+    let tok = Tokenizer::from_gguf(&set).expect("the tokenizer builds");
+    let literals = tok.special_literals();
+    let specials: Vec<&str> = literals.iter().map(String::as_str).collect();
+    assert_eq!(specials, ["<|x|>"], "only the CONTROL token is special");
+
+    // llama.cpp treats any out-of-range type (including -1) as UNDEFINED instead of refusing the file
+    let bytes = write(
+        3,
+        &kv(5, vec![gguf_common::V::I32(-1), gguf_common::V::I32(1)]),
+        &[],
+        32,
+    );
+    let set = GgufSet::from_bytes(bytes).expect("the container parses");
+    let tok = Tokenizer::from_gguf(&set).expect("-1 is UNDEFINED, not an error");
+    assert!(tok.special_literals().is_empty());
+}

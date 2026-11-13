@@ -41,7 +41,22 @@ impl GgufSet {
             _ => path.to_path_buf(),
         };
         let shard0 = GgufFile::open(&first)?;
-        let count = shard0.get_u64("split.count").unwrap_or(1).max(1) as usize;
+        // the file name carries the shard count; the metadata copy must agree with it, and either one may be the only
+        // source (S01-R006: a loader opens all shards named by the file)
+        let name_count = split_name(&first).map(|(_, _, c)| c as u64);
+        let meta_count = shard0.get_u64("split.count");
+        if let (Some(n), Some(m)) = (name_count, meta_count)
+            && n != m
+        {
+            return Err(GgufError::SplitCountMismatch { name: n, meta: m });
+        }
+        let count = match (name_count, meta_count) {
+            (Some(n), _) => n,
+            (None, Some(m)) => m,
+            (None, None) => 1,
+        }
+        .max(1)
+        .min(usize::MAX as u64) as usize;
         let mut shards = vec![shard0];
         if count > 1 {
             let (stem, _, _) =

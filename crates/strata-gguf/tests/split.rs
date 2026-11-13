@@ -108,3 +108,34 @@ fn single_file_is_a_set_of_one() {
     assert_eq!(set.tensor_data("a").unwrap().len(), 34);
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+// covers S01-R006
+#[test]
+fn the_file_name_count_opens_a_set_without_split_count() {
+    let d = tmp("namecount");
+    let p0 = d.join("m-00001-of-00002.gguf");
+    std::fs::write(&p0, write(3, &[], &[tensor("a")], 32)).unwrap();
+    let p1 = d.join("m-00002-of-00002.gguf");
+    std::fs::write(&p1, write(3, &[], &[tensor("b")], 32)).unwrap();
+    let set = GgufSet::open(&p0).unwrap();
+    assert_eq!(set.shard_count(), 2, "the file name says two shards");
+    assert_eq!(set.tensor_data("b").unwrap().len(), 34);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+// covers S01-R006
+#[test]
+fn a_split_count_that_disagrees_with_the_file_name_is_refused() {
+    let d = tmp("mismatch");
+    let p = d.join("m-00001-of-00002.gguf");
+    std::fs::write(
+        &p,
+        write(3, &[("split.count", V::U16(3))], &[tensor("a")], 32),
+    )
+    .unwrap();
+    assert!(matches!(
+        GgufSet::open(&p),
+        Err(GgufError::SplitCountMismatch { name: 2, meta: 3 })
+    ));
+    std::fs::remove_dir_all(&d).unwrap();
+}

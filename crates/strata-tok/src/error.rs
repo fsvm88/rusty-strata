@@ -50,6 +50,9 @@ pub enum TokError {
     /// Token id out of range.
     #[error("token id {0} is outside the vocabulary")]
     BadId(u32),
+    /// The vocabulary text arena (or one pre-token) exceeds the 4 GiB its `u32` offsets can address.
+    #[error("the vocabulary text is too large (more than 4 GiB)")]
+    TooLarge,
     /// A token string contains characters outside the byte alphabet.
     #[error("token {0} contains a character outside the byte alphabet")]
     NotByteToken(u32),

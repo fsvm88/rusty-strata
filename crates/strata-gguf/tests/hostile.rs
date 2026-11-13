@@ -278,3 +278,61 @@ fn an_array_count_the_rest_of_the_file_cannot_back_is_refused_before_reading_ele
         })
     ));
 }
+
+// covers S01-R004
+#[test]
+fn a_non_integer_alignment_is_an_error_not_the_default() {
+    let good = base();
+    let lay = layout(&good);
+    let mut b = good.clone();
+    // the value-type field sits just before the u32 alignment value (key length prefix + key + type)
+    put(&mut b, lay.align - 4, 6, 4); // F32
+    put(&mut b, lay.align, u64::from(64.0f32.to_bits()), 4);
+    assert!(
+        matches!(GgufFile::from_bytes(b), Err(GgufError::BadAlignmentKey)),
+        "a float alignment must not silently become 32"
+    );
+}
+
+// covers S01-R004
+#[test]
+fn a_non_power_of_two_alignment_is_an_error() {
+    let good = base();
+    let lay = layout(&good);
+    let mut b = good.clone();
+    put(&mut b, lay.align, 48, 4);
+    assert!(matches!(
+        GgufFile::from_bytes(b),
+        Err(GgufError::BadAlignment(48))
+    ));
+}
+
+// covers S01-R008
+#[test]
+fn an_empty_array_with_an_unknown_element_type_is_an_error() {
+    let good = base();
+    let lay = layout(&good);
+    let mut b = good.clone();
+    put(&mut b, lay.arr_et, 13, 4);
+    put(&mut b, lay.arr_count, 0, 8);
+    assert!(matches!(
+        GgufFile::from_bytes(b),
+        Err(GgufError::UnknownValueType(13))
+    ));
+}
+
+// covers S01-R008
+#[test]
+fn a_one_dimensional_quantised_tensor_has_no_outer_slice() {
+    let t = strata_gguf::TensorInfo {
+        name: "w".into(),
+        dims: vec![256],
+        ty: strata_gguf::GgmlType::Q8_0,
+        offset: 0,
+    };
+    let data = vec![0u8; 272];
+    assert!(matches!(
+        t.slice_outer(&data, 3),
+        Err(GgufError::BadDims { .. })
+    ));
+}

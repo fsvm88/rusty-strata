@@ -86,6 +86,9 @@ pub enum GgufError {
     /// Alignment key is zero.
     #[error("invalid general.alignment {0}")]
     BadAlignment(u64),
+    /// `general.alignment` exists but is not an unsigned integer (llama.cpp requires UINT32).
+    #[error("general.alignment is not a non-negative integer")]
+    BadAlignmentKey,
     /// A tensor offset is not a multiple of the data alignment (S01-R004): its bytes would be read from the wrong place.
     #[error("tensor `{tensor}`: offset {offset} is not a multiple of the alignment {alignment}")]
     MisalignedOffset {
@@ -141,6 +144,14 @@ pub enum GgufError {
     /// Shard file name does not follow `<stem>-NNNNN-of-MMMMM.gguf`.
     #[error("{0}: split metadata present but the file name is not `<name>-NNNNN-of-MMMMM.gguf`")]
     BadShardName(PathBuf),
+    /// The shard count in the file name and in `split.count` disagree.
+    #[error("split count mismatch: the file name says {name}, split.count says {meta}")]
+    SplitCountMismatch {
+        /// From the file name.
+        name: u64,
+        /// From `split.count`.
+        meta: u64,
+    },
 }
 
 /// Crate result alias.

@@ -82,6 +82,22 @@ impl Value {
         }
     }
 
+    /// Integer value as `i64` (any signed or unsigned integer type that fits).
+    #[must_use]
+    pub fn as_i64(&self) -> Option<i64> {
+        match *self {
+            Self::U8(v) => Some(i64::from(v)),
+            Self::U16(v) => Some(i64::from(v)),
+            Self::U32(v) => Some(i64::from(v)),
+            Self::U64(v) => i64::try_from(v).ok(),
+            Self::I8(v) => Some(i64::from(v)),
+            Self::I16(v) => Some(i64::from(v)),
+            Self::I32(v) => Some(i64::from(v)),
+            Self::I64(v) => Some(v),
+            _ => None,
+        }
+    }
+
     /// String value.
     #[must_use]
     pub fn as_str(&self) -> Option<&str> {
@@ -161,6 +177,9 @@ impl TensorInfo {
     /// The `index`-th slice along the last dimension of `data` (the whole tensor): e.g. one expert of
     /// a fused `[in, out, n_expert]` tensor.
     ///
+    /// A one-dimensional block-quantised tensor has no finer slice: its elements are packed inside a block, so the
+    /// call is refused with [`GgufError::BadDims`] rather than returning a byte from the middle of a block.
+    ///
     /// # Errors
     /// [`GgufError::OuterIndex`] when `index` is out of range.
     pub fn slice_outer<'a>(&self, data: &'a [u8], index: u64) -> Result<&'a [u8]> {
@@ -171,6 +190,9 @@ impl TensorInfo {
                 index,
                 count,
             });
+        }
+        if self.dims.len() == 1 && self.ty.block_elems() > 1 {
+            return Err(self.bad_dims());
         }
         let chunk = self.n_bytes()? / count;
         let trunc = |at: u64| GgufError::Truncated {
@@ -292,6 +314,11 @@ impl<'a> Cursor<'a> {
                 }
                 let et = self.u32()?;
                 let n = self.u64()?;
+                // the element type is part of the file's shape: an unknown one is refused even when the array is empty
+                // (llama.cpp switches on it too)
+                if et > 12 {
+                    return Err(GgufError::UnknownValueType(et));
+                }
                 // every element takes at least `min` bytes: reject impossible counts before allocating (S01-R025)
                 let min = min_elem_bytes(et);
                 let fits = n
@@ -414,13 +441,19 @@ impl GgufFile {
             .enumerate()
             .map(|(i, (k, _))| (k.clone(), i))
             .collect();
-        let alignment = match meta_index
-            .get("general.alignment")
-            .and_then(|&i| metadata.get(i)?.1.as_u64())
-        {
-            Some(0) => return Err(GgufError::BadAlignment(0)),
-            Some(a) => a,
-            None => DEFAULT_ALIGNMENT,
+        let alignment = if let Some(&i) = meta_index.get("general.alignment") {
+            let value = metadata
+                .get(i)
+                .map(|(_, v)| v)
+                .ok_or(GgufError::BadAlignmentKey)?;
+            let a = value.as_u64().ok_or(GgufError::BadAlignmentKey)?;
+            // llama.cpp requires a power of two; a different value would silently move every tensor start
+            if a == 0 || !a.is_power_of_two() {
+                return Err(GgufError::BadAlignment(a));
+            }
+            a
+        } else {
+            DEFAULT_ALIGNMENT
         };
         if let Some(t) = tensors.iter().find(|t| t.offset % alignment != 0) {
             return Err(GgufError::MisalignedOffset {

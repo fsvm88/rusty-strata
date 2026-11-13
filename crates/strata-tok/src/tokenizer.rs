@@ -138,7 +138,7 @@ impl Tokenizer {
         let mut byte_offsets = Vec::with_capacity(tokens.len() + 1);
         let mut byte_ok = Vec::with_capacity(tokens.len());
         for t in &tokens {
-            byte_offsets.push(bytes.len() as u32);
+            byte_offsets.push(u32::try_from(bytes.len()).map_err(|_| TokError::TooLarge)?);
             let start = bytes.len();
             let ok = t
                 .chars()
@@ -148,7 +148,7 @@ impl Tokenizer {
             }
             byte_ok.push(ok);
         }
-        byte_offsets.push(bytes.len() as u32);
+        byte_offsets.push(u32::try_from(bytes.len()).map_err(|_| TokError::TooLarge)?);
         Ok(Self {
             kind: Kind::Bpe(Bpe {
                 variant: spec.variant,
@@ -262,8 +262,9 @@ impl Tokenizer {
             Some(Value::Array(a)) => Some(
                 a.iter()
                     .map(|v| {
-                        v.as_u64()
-                            .map(|x| x as i32)
+                        // llama.cpp maps any type outside 0..=6 to UNDEFINED (including -1) instead of failing
+                        v.as_i64()
+                            .map(|x| if (0..=6).contains(&x) { x as i32 } else { 0 })
                             .ok_or(TokError::MissingKey(K_TYPES))
                     })
                     .collect::<Result<Vec<_>>>()?,
@@ -409,8 +410,9 @@ impl Tokenizer {
         if n == 0 {
             return Ok(());
         }
-        let mut next: Vec<u32> = (1..=n as u32).collect();
-        let mut prev: Vec<u32> = (0..n as u32).map(|i| i.wrapping_sub(1)).collect();
+        let n32 = u32::try_from(n).map_err(|_| TokError::TooLarge)?;
+        let mut next: Vec<u32> = (1..=n32).collect();
+        let mut prev: Vec<u32> = (0..n32).map(|i| i.wrapping_sub(1)).collect();
         next[n - 1] = NONE;
         let mut alive = vec![true; n];
         // (rank, position, left, right): lowest rank first, leftmost among equal ranks
@@ -747,21 +749,22 @@ fn padded_types(tokens: &[String], types: Option<Vec<i32>>, strict: bool) -> Res
 /// Builds the shared vocabulary: text arena, id map, the special literals (types in `specials`, USER_DEFINED also in
 /// `always`), longest first.
 fn build_vocab(tokens: &[String], types: Vec<i32>, specials: &[i32]) -> Result<Vocab> {
+    let n_tokens = u32::try_from(tokens.len()).map_err(|_| TokError::TooLarge)?;
     let mut text = String::new();
     let mut offsets = Vec::with_capacity(tokens.len() + 1);
     let mut ids: HashMap<Box<str>, u32> = HashMap::with_capacity(tokens.len());
     for (i, t) in tokens.iter().enumerate() {
-        offsets.push(text.len() as u32);
+        offsets.push(u32::try_from(text.len()).map_err(|_| TokError::TooLarge)?);
         text.push_str(t);
         if ids.insert(t.as_str().into(), i as u32).is_some() {
             return Err(TokError::DuplicateToken(t.clone()));
         }
     }
-    offsets.push(text.len() as u32);
+    offsets.push(u32::try_from(text.len()).map_err(|_| TokError::TooLarge)?);
     // llama.cpp's special cache (S02-O9): every special id in id order, sorted by text length, longest first, with the
     // same unstable sort (`stdsort`), so equal-length literals end up in llama.cpp's order. Empty texts are in the sort
     // input (as in llama.cpp) and are dropped after it.
-    let mut cache: Vec<u32> = (0..tokens.len() as u32)
+    let mut cache: Vec<u32> = (0..n_tokens)
         .filter(|&i| specials.contains(&types[i as usize]))
         .collect();
     stdsort::sort(&mut cache, |&a, &b| {
