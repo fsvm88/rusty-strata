@@ -92,9 +92,9 @@ pub(crate) fn update_cmd(a: &UpdateArgs) -> Result<(), CliError> {
         }
         return Ok(());
     };
-    let scratch =
-        ScratchDir(std::env::temp_dir().join(format!("strata-update-{}", std::process::id())));
-    std::fs::create_dir_all(&scratch.0)?;
+    let scratch = ScratchDir(update::scratch_dir(&std::env::temp_dir()).map_err(|e| {
+        CliError::Engine(format!("cannot create a private scratch directory: {e}"))
+    })?);
     let release = update::extract(&tarball, &scratch.0).map_err(CliError::Engine)?;
     let checked = update::verify_sums(&release).map_err(CliError::Engine)?;
     let name = update::release_name(&release);

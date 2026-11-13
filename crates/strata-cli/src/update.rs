@@ -58,17 +58,98 @@ pub fn newest_tarball(dist: &Path) -> Result<Option<PathBuf>, String> {
     Ok(best.map(|(_, p)| p))
 }
 
+/// Creates a fresh private scratch directory under `base` and returns it.
+///
+/// The name carries a random nonce and `create` (not `create_dir_all`) must succeed, so a local user cannot pre-create
+/// the directory (or a symlink with the same name) and have `tar` unpack into it; modes are 0700. The caller removes the
+/// directory when done.
+///
+/// # Errors
+/// The directory cannot be created after a few attempts.
+pub fn scratch_dir(base: &Path) -> std::io::Result<PathBuf> {
+    let pid = std::process::id();
+    for attempt in 0..100u128 {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let nonce = nanos
+            ^ (u128::from(pid) << 64)
+            ^ attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835);
+        let path = base.join(format!("strata-update-{pid}-{nonce:032x}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(
+        "cannot create a private scratch directory (too many name collisions)",
+    ))
+}
+
+/// Whether one member of a release tarball is a plain relative path under one `strata-*` directory. Absolute paths,
+/// `..`, empty components and a top directory that is not the release's are refused before `tar` writes anything.
+fn member_ok(name: &str) -> bool {
+    let name = name.strip_prefix("./").unwrap_or(name);
+    let name = name.strip_suffix('/').unwrap_or(name);
+    if name.is_empty() || name.starts_with('/') || name.contains('\\') {
+        return false;
+    }
+    let mut parts = name.split('/');
+    let Some(top) = parts.next() else {
+        return false;
+    };
+    top.starts_with("strata-") && parts.all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+/// Smallest test the member policy: call [`member_ok`] indirectly through [`members_ok`].
+fn members_ok(listing: &str) -> Result<(), String> {
+    for line in listing.lines().filter(|l| !l.trim().is_empty()) {
+        if !member_ok(line.trim()) {
+            return Err(format!(
+                "the tarball contains a member outside its release directory: {line:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Unpacks `tarball` into `into` with the system `tar` and returns the release directory (the single `strata-*`
 /// directory the tarball holds).
 ///
+/// The member list is checked before extraction (no absolute paths, no `..`, one `strata-*` top directory) and
+/// `TAR_OPTIONS` is not inherited, so a hostile tarball cannot write outside `into` through the choices of the local
+/// `tar` (S14-R025). Ownership and permission bits from the archive are not applied.
+///
 /// # Errors
-/// `tar` cannot run or fails, or the tarball holds no release directory.
+/// `tar` cannot run or fails, the member list is unsafe, or the tarball holds no (or more than one) release directory.
 pub fn extract(tarball: &Path, into: &Path) -> Result<PathBuf, String> {
+    let listed = Command::new("tar")
+        .arg("-tzf")
+        .arg(tarball)
+        .env_remove("TAR_OPTIONS")
+        .output()
+        .map_err(|e| format!("cannot run tar to list {}: {e}", tarball.display()))?;
+    if !listed.status.success() {
+        return Err(format!(
+            "tar could not list {}: {}",
+            tarball.display(),
+            String::from_utf8_lossy(&listed.stderr).trim()
+        ));
+    }
+    members_ok(&String::from_utf8_lossy(&listed.stdout))?;
     let out = Command::new("tar")
-        .arg("-xzf")
+        .args(["--no-same-owner", "--no-same-permissions", "-xzf"])
         .arg(tarball)
         .arg("-C")
         .arg(into)
+        .env_remove("TAR_OPTIONS")
         .output()
         .map_err(|e| format!("cannot run tar to unpack {}: {e}", tarball.display()))?;
     if !out.status.success() {
@@ -83,7 +164,8 @@ pub fn extract(tarball: &Path, into: &Path) -> Result<PathBuf, String> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.is_dir()
+            // a symlink to a directory is not a release directory (and `is_dir` would follow it)
+            p.symlink_metadata().is_ok_and(|m| m.file_type().is_dir())
                 && p.file_name()
                     .is_some_and(|n| n.to_string_lossy().starts_with("strata-"))
         })
@@ -103,6 +185,13 @@ pub fn extract(tarball: &Path, into: &Path) -> Result<PathBuf, String> {
 }
 
 fn sha256_file(path: &Path) -> std::io::Result<String> {
+    // a symlink in a hostile tarball must not make the check read a file outside the release
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let mut f = fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -213,6 +302,15 @@ pub fn apply_step(step: &Step, executable: bool) -> Result<(), String> {
         .file_name()
         .ok_or_else(|| format!("{} has no file name", step.dst.display()))?;
     let tmp = dir.join(format!(".{}.new", name.to_string_lossy()));
+    if !fs::symlink_metadata(&step.src)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "{} is not a regular file in the release",
+            step.src.display()
+        ));
+    }
     fs::copy(&step.src, &tmp).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
     if executable {
         #[cfg(unix)]

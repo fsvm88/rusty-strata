@@ -239,10 +239,11 @@ pub fn pull(
                 break (total, copy(&mut reader, &mut file, have, total, progress)?);
             }
             200 => {
-                // the server ignored the range (or there was none): start from the beginning
+                // the server ignored the range (or there was none): start from the beginning. Check the space first:
+                // emptying a long partial before a NoSpace error would throw away the progress for nothing.
+                preflight(p, length, 0)?;
                 file.set_len(0)?;
                 file.seek(SeekFrom::Start(0))?;
-                preflight(p, length, 0)?;
                 let mut reader = resp.into_body().into_reader();
                 break (length, copy(&mut reader, &mut file, 0, length, progress)?);
             }

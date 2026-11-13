@@ -444,6 +444,12 @@ fn key_files_must_not_be_readable_by_others_and_keys_can_come_from_env() {
         Some("from-env")
     );
     assert!(c.server.resolve_api_key(|_| None).is_err());
+    // an empty value is never a usable key: the config rejects it, and a set-but-empty env var is an error
+    assert!(Config::from_toml("[server]\napi_key = \"\"\n").is_err());
+    assert!(Config::from_toml("[server]\napi_key = \"   \"\n").is_err());
+    assert!(Config::from_toml("[server]\napi_key_env = \"\"\n").is_err());
+    assert!(c.server.resolve_api_key(|_| Some(String::new())).is_err());
+    assert!(c.server.resolve_api_key(|_| Some("  ".to_owned())).is_err());
     assert!(Config::from_toml("[server]\napi_key = \"a\"\napi_key_env = \"B\"\n").is_err());
     // the key never shows up in Debug output
     let dbg = format!("{:?}", Config::from_toml(FULL).unwrap());

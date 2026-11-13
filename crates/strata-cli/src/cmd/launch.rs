@@ -207,6 +207,11 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         .map_err(|e| CliError::Usage(e.to_string()))?;
     let pv = preset.as_ref();
     let port = a.port.or_else(|| pv.and_then(|p| p.port)).unwrap_or(8080);
+    if port == 0 {
+        return Err(CliError::Usage(
+            "--port 0: give a port from 1 to 65535".into(),
+        ));
+    }
     if a.parallel != 1 {
         return Err(CliError::Usage(format!(
             "--parallel {}: this build serves one request at a time (S12-R017); use --parallel 1",
@@ -284,13 +289,22 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         return Ok(());
     }
     if a.show_key {
-        let r = running.iter().find(|r| r.port == port).or(running.first());
+        // an explicitly requested port must be the server asked about; falling back to another server would print
+        // a different server's secret (and the caller would not know)
+        let wanted = a.port.or_else(|| pv.and_then(|p| p.port));
+        let r = match wanted {
+            Some(p) => running.iter().find(|r| r.port == p),
+            None => running.first(),
+        };
         return match r.and_then(|r| r.api_key.as_deref()) {
             Some(k) => {
                 say(k.to_owned(), serde_json::json!({"ok": true, "key": k}));
                 Ok(())
             }
-            None => Err(CliError::Engine("no running server with an API key".into())),
+            None => Err(CliError::Engine(match wanted {
+                Some(p) => format!("no running server on port {p} with an API key"),
+                None => "no running server with an API key".into(),
+            })),
         };
     }
     if a.stop {
@@ -466,12 +480,18 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
             Ok(())
         });
     }
+    // Nothing may answer on this port before our server does: the readiness probe below cannot tell one 200 from
+    // another, and a foreign process would make launch report success for a server it never started (spec S14-R002).
+    if health_ok(&net.host, port) {
+        return Err(CliError::Engine(format!(
+            "something already answers on {}:{port}; stop it first or pick another port",
+            net.host
+        )));
+    }
     let mut child = cmd.spawn()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
     loop {
-        if health_ok(&net.host, port) {
-            break;
-        }
+        // the child's own state first: if it already failed, the health probe below could be answering for someone else
         if let Some(st) = child.try_wait()? {
             let tail = std::fs::read_to_string(dir.join(format!("launch-{}.log", port)))
                 .unwrap_or_default();
@@ -479,6 +499,9 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
             return Err(CliError::Engine(format!(
                 "the server stopped at start ({st}): {last}"
             )));
+        }
+        if health_ok(&net.host, port) {
+            break;
         }
         if std::time::Instant::now() > deadline {
             let _ = child.kill();

@@ -313,6 +313,18 @@ pub fn pull_progress(text: &str) -> Option<(u64, u64, u64)> {
     found
 }
 
+/// [`pull_progress`] with the MiB counters converted to bytes (S22-R011).
+#[must_use]
+pub fn pull_progress_bytes(text: &str) -> Option<(u64, u64, u64)> {
+    pull_progress(text).map(|(percent, done, total)| {
+        (
+            percent,
+            done.saturating_mul(1 << 20),
+            total.saturating_mul(1 << 20),
+        )
+    })
+}
+
 /// The free bytes of the first existing ancestor of `dir` (a download may target a directory that is made later).
 fn free_bytes(dir: &Path) -> Option<u64> {
     let mut p = dir;
@@ -1040,14 +1052,15 @@ impl Mcp {
         let tail = read_tail(&log, 200, LOG_TAIL_BYTES).unwrap_or_default();
         let text = tail.join("\n");
         let progress = pull_progress(&text);
+        let bytes = pull_progress_bytes(&text);
         match exited {
             None => Some(json!({
                 "summary": format!("{name} is downloading ({})", progress.map_or("starting".to_owned(), |(p, done, total)| format!("{p}%  {done} / {total} MiB"))),
                 "download": {
                     "name": name, "running": true, "log": log, "started": started,
                     "percent": progress.map(|p| p.0),
-                    "done_bytes": progress.map(|p| p.1),
-                    "total_bytes": progress.map(|p| p.2),
+                    "done_bytes": bytes.map(|p| p.1),
+                    "total_bytes": bytes.map(|p| p.2),
                     "last_line": tail_lines(&text, 1).into_iter().next_back(),
                 },
                 "result": "running",

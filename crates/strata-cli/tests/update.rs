@@ -81,6 +81,71 @@ fn a_tarball_name_is_recognised_and_the_newest_one_is_picked() {
 
 // covers S14-R025
 #[test]
+fn the_scratch_directory_is_private_and_never_reused() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let a = strata_cli::update::scratch_dir(d.path()).unwrap();
+    let b = strata_cli::update::scratch_dir(d.path()).unwrap();
+    assert_ne!(a, b, "two runs never share a scratch directory");
+    for p in [&a, &b] {
+        assert!(p.is_dir());
+        assert_eq!(
+            std::fs::metadata(p).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "the scratch directory is private"
+        );
+        std::fs::remove_dir(p).unwrap();
+    }
+}
+
+// covers S14-R025
+#[test]
+fn a_tarball_member_outside_the_release_is_refused_before_extraction() {
+    let d = tempfile::tempdir().unwrap();
+    let outside = d.path().join("escape.txt");
+    std::fs::write(&outside, b"x").unwrap();
+    let tarball = d.path().join("strata-hostile-linux.tar.gz");
+    let st = Command::new("tar")
+        .arg("-Pczf")
+        .arg(&tarball)
+        .arg(&outside)
+        .status()
+        .expect("tar runs");
+    assert!(st.success());
+    let into = tempfile::tempdir().unwrap();
+    let err = strata_cli::update::extract(&tarball, into.path()).unwrap_err();
+    assert!(err.contains("outside its release directory"), "{err}");
+    assert!(
+        std::fs::read_dir(into.path()).unwrap().next().is_none(),
+        "nothing was unpacked"
+    );
+}
+
+// covers S14-R025
+#[test]
+fn a_tarball_with_another_top_directory_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let stage = d.path().join("stage");
+    std::fs::create_dir_all(stage.join("other")).unwrap();
+    std::fs::write(stage.join("other/x"), b"x").unwrap();
+    let tarball = d.path().join("strata-other-linux.tar.gz");
+    let st = Command::new("tar")
+        .arg("-czf")
+        .arg(&tarball)
+        .arg("-C")
+        .arg(&stage)
+        .arg("other")
+        .status()
+        .expect("tar runs");
+    assert!(st.success());
+    let into = tempfile::tempdir().unwrap();
+    let err = strata_cli::update::extract(&tarball, into.path()).unwrap_err();
+    assert!(err.contains("outside its release directory"), "{err}");
+    assert!(std::fs::read_dir(into.path()).unwrap().next().is_none());
+}
+
+// covers S14-R025
+#[test]
 fn the_default_prefix_is_the_parent_of_the_binary_directory() {
     assert_eq!(
         default_prefix(Path::new("/usr/local/bin/strata")),

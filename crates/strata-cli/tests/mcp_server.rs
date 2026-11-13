@@ -1054,6 +1054,11 @@ fn the_log_and_progress_helpers_match_upstream() {
         pull_progress("\r  0%  0 / 10 MiB   \r 40%  4 / 10 MiB   "),
         Some((40, 4, 10))
     );
+    assert_eq!(
+        strata_cli::mcp_server::pull_progress_bytes("\r 40%  4 / 10 MiB   "),
+        Some((40, 4 * (1 << 20), 10 * (1 << 20))),
+        "S22-R011 reports bytes, not the log's MiB"
+    );
     assert_eq!(pull_progress("no progress here"), None);
 
     let schema = strata_cli::mcp_server::tool_defs();

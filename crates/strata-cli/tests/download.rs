@@ -209,6 +209,38 @@ fn a_server_that_ignores_range_restarts_cleanly() {
 
 // covers S16-R004
 #[test]
+fn a_no_space_restart_keeps_the_partial() {
+    let s = serve(
+        data(),
+        Behaviour {
+            ignore_range: true,
+            ..Behaviour::default()
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let partial = dir.path().join("tiny.gguf.partial");
+    std::fs::write(&partial, vec![7u8; 50_000]).unwrap();
+    let r = pull(
+        &Pull {
+            url: &s.url,
+            dir: dir.path(),
+            file_name: None,
+            sha256: None,
+            reserve_bytes: u64::MAX / 2,
+            expected_size: None,
+        },
+        &mut |_, _| {},
+    );
+    assert!(matches!(r, Err(DownloadError::NoSpace { .. })), "{r:?}");
+    assert_eq!(
+        std::fs::metadata(&partial).unwrap().len(),
+        50_000,
+        "the resumable bytes were not thrown away before the space check"
+    );
+}
+
+// covers S16-R004
+#[test]
 fn a_wrong_hash_deletes_the_download() {
     let d = data();
     let s = serve(d, Behaviour::default());

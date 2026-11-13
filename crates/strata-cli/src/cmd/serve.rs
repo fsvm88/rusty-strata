@@ -87,6 +87,9 @@ pub(crate) fn serve(
         .unwrap_or(8192);
     let name = name.or_else(|| cfg.and_then(|c| c.model.name.clone()));
     let api_key = match (api_key, cfg) {
+        (Some(k), _) if k.trim().is_empty() => {
+            return Err(CliError::Usage("--api-key must not be empty".into()));
+        }
         (Some(k), _) => Some(k),
         (None, Some(c)) => c.server.resolve_api_key(|n| std::env::var(n).ok())?,
         (None, None) => None,

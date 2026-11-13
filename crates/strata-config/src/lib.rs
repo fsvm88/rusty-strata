@@ -197,12 +197,22 @@ impl ServerCfg {
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Option<String>, ConfigError> {
         match &self.api_key_env {
-            Some(name) => lookup(name).map(Some).ok_or_else(|| {
-                ConfigError::Invalid(format!(
+            Some(name) => match lookup(name) {
+                Some(v) if !v.trim().is_empty() => Ok(Some(v)),
+                Some(_) => Err(ConfigError::Invalid(format!(
+                    "server.api_key_env: the environment variable {name} is set but empty"
+                ))),
+                None => Err(ConfigError::Invalid(format!(
                     "server.api_key_env: the environment variable {name} is not set"
-                ))
-            }),
-            None => Ok(self.api_key.as_ref().map(|k| k.expose().to_owned())),
+                ))),
+            },
+            None => match &self.api_key {
+                Some(k) if !k.expose().trim().is_empty() => Ok(Some(k.expose().to_owned())),
+                Some(_) => Err(ConfigError::Invalid(
+                    "server.api_key must not be empty".into(),
+                )),
+                None => Ok(None),
+            },
         }
     }
 }
@@ -464,6 +474,25 @@ impl Config {
         if c.server.api_key.is_some() && c.server.api_key_env.is_some() {
             return Err(ConfigError::Invalid(
                 "server: set api_key or api_key_env, not both".into(),
+            ));
+        }
+        // an empty key would be a key nobody can type but everyone can send as an empty header
+        if c.server
+            .api_key
+            .as_ref()
+            .is_some_and(|k| k.expose().trim().is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "server.api_key must not be empty".into(),
+            ));
+        }
+        if c.server
+            .api_key_env
+            .as_deref()
+            .is_some_and(|n| n.trim().is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "server.api_key_env must name a variable".into(),
             ));
         }
         c.mcp.validate()?;

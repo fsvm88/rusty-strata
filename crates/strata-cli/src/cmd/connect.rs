@@ -25,7 +25,7 @@ pub(crate) struct ConnectArgs {
     #[arg(long)]
     show_key: bool,
     /// Write the config files into the home directory (an existing file is kept as a .bak).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "check")]
     write: bool,
     /// Replace existing files without asking.
     #[arg(long)]
