@@ -183,7 +183,7 @@ impl KvStore {
                     q.clear();
                     scales.clear();
                 } else {
-                    let row_len = q.len() / scales.len();
+                    let row_len = q.len().div_ceil(scales.len()).max(1);
                     let rows = n / row_len;
                     q.truncate(rows * row_len);
                     scales.truncate(rows);
@@ -236,7 +236,10 @@ impl KvStore {
     #[must_use]
     pub fn to_f32(&self) -> Vec<f32> {
         let row_len = match self {
-            Self::Int8 { q, scales } if !scales.is_empty() => q.len() / scales.len(),
+            Self::Int8 { q, scales } if !scales.is_empty() => {
+                // a short tail (a damaged store) still has a row length: round up so the last scale is not skipped
+                q.len().div_ceil(scales.len())
+            }
             Self::Q4 { row_len, .. } => (*row_len).max(1),
             _ => 1,
         };
@@ -518,6 +521,19 @@ mod tests {
             s.read(0, &mut out, 4);
             assert!(out.iter().all(|v| v.is_finite()), "{format:?}: {out:?}");
         }
+    }
+
+    #[test]
+    fn a_short_int8_store_round_trips_instead_of_panicking() {
+        // a damaged store (q not a multiple of the scales) used to read `scales[len]` in `to_f32`
+        let s = KvStore::from_f32(KvFormat::Int8, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], 4);
+        let out = s.to_f32();
+        assert_eq!(out.len(), 7);
+        assert!(out.iter().all(|v| v.is_finite()), "{out:?}");
+        // truncating such a store keeps whole rows at the rounded-up width
+        let mut t = s;
+        t.truncate(6);
+        assert_eq!(t.len(), 4);
     }
 
     #[test]

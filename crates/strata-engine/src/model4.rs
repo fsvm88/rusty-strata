@@ -210,6 +210,10 @@ impl PleHp {
         if self.heads_per_ngram == 0 || self.conv_kernel == 0 || self.row_dim == 0 {
             return bad("heads_per_ngram, conv_kernel and the embedding width must be positive");
         }
+        // the PLE convolution keeps `conv_kernel - 1` n-gram columns; kernel 1 underflows the shift and the history
+        if self.conv_kernel < 2 {
+            return bad("conv_kernel must be at least 2");
+        }
         let heads = (self.ngram - 1)
             .checked_mul(self.heads_per_ngram)
             .ok_or_else(|| {

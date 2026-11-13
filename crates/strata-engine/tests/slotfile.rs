@@ -63,6 +63,34 @@ fn a_saved_session_resumes_bit_identically_after_a_round_trip() {
 
 // covers S10-R006
 #[test]
+fn a_state_with_a_partial_kv_row_is_damaged() {
+    // a session file is user input: a K array that is not a whole number of rows used to be quantised into a phantom
+    // cell (Q4 `len()` counts whole rows) or panic later in `to_f32` (Int8)
+    let path = common::tiny_qwen3moe_file("slot-partial-row", 23);
+    let set = GgufSet::open(&path).unwrap();
+    let m = Qwen3Moe::load(&set).unwrap();
+    let id = set.model_id().to_string();
+    let mut st = m.new_state();
+    let logits = m.forward_batch(&mut st, &PROMPT).unwrap();
+    let row = m.hp.head_dim * m.hp.n_head_kv;
+    let strata_engine::model::LayerState::Attn(c) = &mut st.layers[0] else {
+        panic!("the first layer is attention");
+    };
+    let mut short = c.k.to_f32();
+    short.pop();
+    c.format = strata_engine::attention::KvFormat::Int8;
+    c.k = strata_engine::attention::KvStore::from_f32(c.format, &short, row);
+    c.v = strata_engine::attention::KvStore::from_f32(c.format, &short, row);
+    let bytes = Slot::encode_qwen3(&id, &PROMPT, &st, &logits);
+    let back = Slot::decode(&bytes, &id).unwrap();
+    assert!(matches!(back.into_qwen3(&m), Err(SlotError::Damaged(_))));
+    drop(m);
+    drop(set);
+    std::fs::remove_file(path).unwrap();
+}
+
+// covers S10-R006
+#[test]
 fn damaged_foreign_and_mismatched_files_are_refused_precisely() {
     let path = common::tiny_model_file("slot2", 22, false);
     let set = GgufSet::open(&path).unwrap();

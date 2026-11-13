@@ -75,6 +75,13 @@ fn absurd_qwen35_attention_widths_are_errors() {
         |set| Qwen35Moe::load(set).map(drop),
         "overflows",
     );
+    // the convolution window keeps `conv_kernel - 1` columns: kernel 1 underflowed the shift on the first token
+    refused(
+        "qwen35-conv-1",
+        &common::tiny_model_with(5, &[("ssm.conv_kernel", Value::U32(1))]),
+        |set| Qwen35Moe::load(set).map(drop),
+        "at least 2",
+    );
 }
 
 // covers S17-R003
@@ -127,6 +134,13 @@ fn absurd_qwen4exp_ple_offsets_are_errors() {
         &common::tiny_qwen4_ple_with(5, &[("ple.head_offsets", offsets)]),
         |set| Qwen4Exp::load(set).map(drop),
         "overflows",
+    );
+    // the PLE convolution keeps `conv_kernel - 1` n-gram columns: kernel 1 underflowed the shift on the first token
+    refused(
+        "qwen4-ple-conv-1",
+        &common::tiny_qwen4_ple_with(5, &[("ple.conv_kernel", Value::U32(1))]),
+        |set| Qwen4Exp::load(set).map(drop),
+        "at least 2",
     );
 }
 

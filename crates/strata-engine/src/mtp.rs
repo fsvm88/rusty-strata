@@ -1018,7 +1018,11 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
             ensure_finite(&sub, hp.n_layer, "MTP logits")?;
             let mut full = vec![f32::NEG_INFINITY; hp.n_vocab];
             for (i, &id) in h.ids().iter().enumerate() {
-                full[id as usize] = sub[i];
+                // a head gathered from a model with a larger vocabulary can be shared (the type's doc recommends
+                // it): an id past this drafter's vocabulary must not index out of bounds
+                if let Some(slot) = full.get_mut(id as usize) {
+                    *slot = sub[i];
+                }
             }
             full
         } else {

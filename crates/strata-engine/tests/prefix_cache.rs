@@ -191,6 +191,15 @@ fn the_upstream_retention_policy_keeps_the_root_and_rotates_the_leaves() {
     let s4 = [1u64, 9, 3, 5];
     assert_eq!(eviction_victim(&s4, 4, None, Some(&all)), 2);
     assert_eq!(eviction_victim(&s4, 1, None, Some(&all)), 0);
+    // a short parallel array reads as "not marked", like a short tail (it used to index past the end)
+    assert_eq!(
+        eviction_victim(&st, 6, None, Some(&[false])),
+        eviction_victim(&st, 6, None, None)
+    );
+    assert_eq!(
+        eviction_victim(&st, 6, Some(&[false]), Some(&[false])),
+        eviction_victim(&st, 6, Some(&[false]), None)
+    );
 }
 
 // covers S10-R010

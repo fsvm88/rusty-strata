@@ -77,14 +77,14 @@ pub fn eviction_victim(
     if let Some(pinned) = pinned {
         if tail.is_some() {
             for i in 1..n {
-                if marked(tail, i) && !pinned[i] && i != newest {
+                if marked(tail, i) && !marked(Some(pinned), i) && i != newest {
                     return i;
                 }
             }
         }
         let mut v = n;
         for i in 1..n {
-            if !pinned[i] && (v == n || stamps[i] < stamps[v]) {
+            if !marked(Some(pinned), i) && (v == n || stamps[i] < stamps[v]) {
                 v = i;
             }
         }

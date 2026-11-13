@@ -311,6 +311,12 @@ impl Hparams {
         if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
             return Err(ModelError::Hparam(format!("{name} is zero")));
         }
+        // the convolution window keeps `conv_kernel - 1` columns; kernel 1 underflows the shift and the window size
+        if self.linear.conv_kernel < 2 {
+            return Err(ModelError::Hparam(
+                "ssm.conv_kernel must be at least 2".into(),
+            ));
+        }
         // a dense model has no experts and a dense width; anything else must be a complete MoE description
         if !(self.n_expert == 0 && self.n_ff > 0) {
             let experts = [
@@ -841,7 +847,8 @@ impl<'a> Qwen35Moe<'a> {
     ///
     /// Projections and experts are computed for the whole chunk at once (each weight row is dequantised once for all
     /// tokens), while recurrent state and attention stay sequential. The result is bit-identical to calling
-    /// [`Self::forward`] on each token in turn (spec S09-R001); the state is only updated when the whole chunk succeeds.
+    /// [`Self::forward`] on each token in turn (spec S09-R001). On error the state is **unspecified**: the layers that
+    /// ran before the failing one may have advanced, so the caller must discard it or restore a checkpoint.
     ///
     /// # Errors
     /// [`ModelError::BadToken`] (nothing is consumed), or an empty chunk.

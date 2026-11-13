@@ -204,6 +204,19 @@ fn layers_from_n(
                     f => return Err(SlotError::Damaged(format!("unknown KV format {f}"))),
                 };
                 let (k, v) = (r.f32s()?, r.f32s()?);
+                // a quantised store's `len()` counts whole rows (Q4) or derives its row from the scales (Int8): a
+                // short tail would become a phantom cell or panic in `to_f32`. F32/F16 are exact, and the shape
+                // check below reports their mismatch as `Mismatch` (a foreign architecture).
+                let quantised = matches!(format, KvFormat::Int8 | KvFormat::Q4 | KvFormat::K8V4);
+                if quantised
+                    && (layer_row == 0
+                        || !k.len().is_multiple_of(layer_row)
+                        || !v.len().is_multiple_of(layer_row))
+                {
+                    return Err(SlotError::Damaged(
+                        "the KV values are not a whole number of rows".into(),
+                    ));
+                }
                 let (dim, ratio) = (r.u32()? as usize, r.u32()? as usize);
                 let (raw, pooled) = (r.f32s()?, r.f32s()?);
                 let consistent = if dim == 0 {
