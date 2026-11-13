@@ -235,14 +235,16 @@ pub fn pull(
                 let total = total.or_else(|| length.map(|l| l + have));
                 preflight(p, total, have)?;
                 file.seek(SeekFrom::Start(have))?;
-                break (total, copy(resp, &mut file, have, total, progress)?);
+                let mut reader = resp.into_body().into_reader();
+                break (total, copy(&mut reader, &mut file, have, total, progress)?);
             }
             200 => {
                 // the server ignored the range (or there was none): start from the beginning
                 file.set_len(0)?;
                 file.seek(SeekFrom::Start(0))?;
                 preflight(p, length, 0)?;
-                break (length, copy(resp, &mut file, 0, length, progress)?);
+                let mut reader = resp.into_body().into_reader();
+                break (length, copy(&mut reader, &mut file, 0, length, progress)?);
             }
             416 if !retried => {
                 // our part does not fit the file: it is either whole already or wrong
@@ -315,18 +317,29 @@ fn preflight(p: &Pull<'_>, total: Option<u64>, have: u64) -> Result<(), Download
 }
 
 fn copy(
-    resp: ureq::http::Response<ureq::Body>,
-    file: &mut File,
+    reader: &mut impl Read,
+    file: &mut impl Write,
     start: u64,
     total: Option<u64>,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<u64, DownloadError> {
-    let mut body = resp.into_body();
-    let mut reader = body.as_reader();
     let mut buf = vec![0u8; 1 << 16];
     let mut done = start;
-    // a connection that drops mid-body is a truncation: keep what arrived so a rerun can resume
-    while let Ok(n) = reader.read(&mut buf) {
+    loop {
+        // a connection that drops mid-body is not a clean EOF. With a known length it is a resumable truncation (the
+        // caller keeps `.partial`); without one it must be a hard error, or a short file could pass as complete.
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                return Err(match total {
+                    Some(t) if done < t => DownloadError::Truncated {
+                        got: done,
+                        expected: t,
+                    },
+                    _ => DownloadError::Http(format!("reading the download body failed: {e}")),
+                });
+            }
+        };
         if n == 0 {
             break;
         }
@@ -335,4 +348,86 @@ fn copy(
         progress(done, total);
     }
     Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, ErrorKind};
+
+    use super::*;
+
+    #[test]
+    fn copy_reports_progress_and_returns_the_final_offset() {
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        let done = copy(
+            &mut Cursor::new(b"hello world"),
+            &mut out,
+            7,
+            Some(18),
+            &mut |n, total| seen.push((n, total)),
+        )
+        .unwrap();
+        assert_eq!(done, 18);
+        assert_eq!(out, b"hello world");
+        assert_eq!(seen, vec![(18, Some(18))]);
+    }
+
+    #[test]
+    fn copy_propagates_a_mid_body_read_error_after_keeping_what_arrived() {
+        struct Drops {
+            sent: bool,
+        }
+        impl Read for Drops {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.sent {
+                    return Err(std::io::Error::new(ErrorKind::ConnectionReset, "link down"));
+                }
+                self.sent = true;
+                let n = buf.len().min(5);
+                buf[..n].copy_from_slice(b"parti");
+                Ok(n)
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        let err = copy(
+            &mut Drops { sent: false },
+            &mut out,
+            0,
+            None,
+            &mut |n, total| seen.push((n, total)),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, DownloadError::Http(m) if m.contains("link down")),
+            "{err}"
+        );
+        // the bytes already written stay available for a resume, and progress was reported only for them
+        assert_eq!(out, b"parti");
+        assert_eq!(seen, vec![(5, None)]);
+
+        // with a known length the same drop is the resumable truncation the caller reports
+        let mut out = Vec::new();
+        let err = copy(
+            &mut Drops { sent: false },
+            &mut out,
+            0,
+            Some(10),
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DownloadError::Truncated {
+                    got: 5,
+                    expected: 10
+                }
+            ),
+            "{err}"
+        );
+        assert_eq!(out, b"parti");
+    }
 }
