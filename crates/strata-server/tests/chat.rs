@@ -461,14 +461,34 @@ async fn message_validation_and_normalisation() {
     let b = json!({"messages": json!([{"role": "developer", "content": "be brief"}, {"role": "user", "content": "hi"}, {"role": "system", "content": "late"}]).to_string()});
     let (st, body) = post(&app(e.clone(), None), "/v1/chat/completions", &b, &[]).await;
     assert_eq!(st, StatusCode::OK, "{body}");
-    let seen = e.seen.lock().unwrap();
-    let prompt = e.tokenizer().decode(&seen.last().unwrap().ids).unwrap();
+    {
+        let seen = e.seen.lock().unwrap();
+        let prompt = e.tokenizer().decode(&seen.last().unwrap().ids).unwrap();
+        assert!(
+            prompt.starts_with("<|im_start|>system\nbe brief<|im_end|>"),
+            "{prompt:?}"
+        );
+        assert!(
+            prompt.contains("<|im_start|>user\nlate<|im_end|>"),
+            "{prompt:?}"
+        );
+    }
+    // a second consecutive system message becomes user text too: the template takes only the first
+    let e2 = Arc::new(MockEngine::new(&["</think>ok"]));
+    let b = json!({"messages": [
+        {"role": "system", "content": "first"},
+        {"role": "system", "content": "second"},
+        {"role": "user", "content": "hi"}]});
+    let (st, body) = post(&app(e2.clone(), None), "/v1/chat/completions", &b, &[]).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let seen = e2.seen.lock().unwrap();
+    let prompt = e2.tokenizer().decode(&seen.last().unwrap().ids).unwrap();
     assert!(
-        prompt.starts_with("<|im_start|>system\nbe brief<|im_end|>"),
+        prompt.starts_with("<|im_start|>system\nfirst<|im_end|>"),
         "{prompt:?}"
     );
     assert!(
-        prompt.contains("<|im_start|>user\nlate<|im_end|>"),
+        prompt.contains("<|im_start|>user\nsecond<|im_end|>"),
         "{prompt:?}"
     );
 }
@@ -481,6 +501,8 @@ async fn tools_validation() {
         json!("x"),
         json!([1]),
         json!([{"type": "function", "function": {}}]),
+        // a non-object `function` must not fall back to the outer object (upstream refuses it)
+        json!([{"type": "function", "function": "not an object", "name": "f"}]),
         json!([{"name": "f", "parameters": "no"}]),
     ] {
         let mut b = chat("x");

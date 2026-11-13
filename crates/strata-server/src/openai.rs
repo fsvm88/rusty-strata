@@ -78,15 +78,19 @@ pub(crate) fn effort_kwargs(v: &Value, kwargs: &mut Map<String, Value>) -> Resul
     Ok(())
 }
 
-fn tool_arguments(v: Option<&Value>) -> Value {
+/// One tool call's `arguments`, normalised the way upstream's `tool_arguments` does (S12d, #510): an object is used as
+/// it is; a string is parsed and used when it holds an object; anything else (malformed or cut-off JSON, a list, a
+/// number) becomes `{"arguments": <text>}` instead of refusing the conversation.
+pub(crate) fn tool_arguments(v: Option<&Value>) -> Value {
     match v {
         None | Some(Value::Null) => json!({}),
         Some(Value::String(s)) if s.trim().is_empty() => json!({}),
-        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
-            .ok()
-            .filter(Value::is_object)
-            .unwrap_or_else(|| Value::String(s.clone())),
-        Some(other) => other.clone(),
+        Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
+            Ok(object @ Value::Object(_)) => object,
+            _ => json!({"arguments": s.clone()}),
+        },
+        Some(object @ Value::Object(_)) => object.clone(),
+        Some(other) => json!({"arguments": strata_template::py_json::dumps(other, None, false)}),
     }
 }
 
@@ -112,12 +116,13 @@ fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
-/// The `content` of one Chat message: a string, null, or an array of content parts. The server is text-only, so only
-/// `text` parts are accepted (an array passed to the template would otherwise reach the model as a Python `repr`, and
-/// an `image_url` part would be tokenised as megabytes of base64).
+/// The `content` of one Chat message: a string, null, or an array of content parts. Null and absent become the empty
+/// string, as upstream's `_text_of(None)` does. The server is text-only, so only `text` parts are accepted (an array
+/// passed to the template would otherwise reach the model as a Python `repr`, and an `image_url` part would be
+/// tokenised as megabytes of base64).
 fn chat_content(m: &Map<String, Value>) -> Result<Value, ApiError> {
     match m.get("content") {
-        None | Some(Value::Null) => Ok(Value::Null),
+        None | Some(Value::Null) => Ok(Value::String(String::new())),
         Some(Value::String(s)) => Ok(Value::String(s.clone())),
         Some(Value::Array(parts)) => {
             let mut text = String::new();
@@ -163,8 +168,7 @@ pub fn parse_chat_request(req: &Value) -> Result<ChatRequest, ApiError> {
         _ => return Err(ApiError::invalid("messages: expected a list")),
     };
     let mut messages = Vec::with_capacity(raw.len());
-    let mut seen_non_system = false;
-    for m in &raw {
+    for (i, m) in raw.iter().enumerate() {
         let m = m
             .as_object()
             .ok_or_else(|| ApiError::invalid("messages: each message must be an object"))?;
@@ -176,12 +180,10 @@ pub fn parse_chat_request(req: &Value) -> Result<ChatRequest, ApiError> {
         if role == "developer" {
             role = "system".into();
         }
-        // a system message after the conversation started cannot be a system prompt: treat it as user text
-        if role == "system" && seen_non_system {
+        // the chat template takes a system message only at the start (upstream `_late_system_to_user`): every later
+        // one, including a second consecutive system message, becomes user text instead of being ignored or refused
+        if role == "system" && i > 0 {
             role = "user".into();
-        }
-        if role != "system" {
-            seen_non_system = true;
         }
         let mut out = Map::new();
         out.insert("role".into(), json!(role));
@@ -228,7 +230,15 @@ pub fn parse_chat_request(req: &Value) -> Result<ChatRequest, ApiError> {
                     .as_object()
                     .ok_or_else(|| ApiError::invalid("tools: each tool must be an object"))?;
                 let f = if t.get("type").and_then(Value::as_str) == Some("function") {
-                    t.get("function").and_then(Value::as_object).unwrap_or(t)
+                    match t.get("function") {
+                        Some(Value::Object(o)) => o,
+                        Some(_) => {
+                            return Err(ApiError::invalid(
+                                "tools: a function tool needs a \"function\" object",
+                            ));
+                        }
+                        None => t,
+                    }
                 } else {
                     t
                 };
@@ -374,4 +384,52 @@ pub(crate) fn parse_sampling(req: &Value) -> Result<SamplerParams, ApiError> {
         .validate()
         .map_err(|e| ApiError::invalid(e.to_string()))?;
     Ok(sampling)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tool_arguments;
+    use serde_json::json;
+
+    #[test]
+    fn tool_arguments_match_the_upstream_normalisation() {
+        assert_eq!(tool_arguments(None), json!({}));
+        assert_eq!(tool_arguments(Some(&json!(null))), json!({}));
+        assert_eq!(tool_arguments(Some(&json!(""))), json!({}));
+        assert_eq!(tool_arguments(Some(&json!("  "))), json!({}));
+        assert_eq!(
+            tool_arguments(Some(&json!(r#"{"city":"Paris"}"#))),
+            json!({"city": "Paris"})
+        );
+        assert_eq!(
+            tool_arguments(Some(&json!({"city": "Paris"}))),
+            json!({"city": "Paris"})
+        );
+        // malformed or non-object text is wrapped, never left as a bare string (upstream #510)
+        assert_eq!(
+            tool_arguments(Some(&json!("not json"))),
+            json!({"arguments": "not json"})
+        );
+        assert_eq!(
+            tool_arguments(Some(&json!("[1,2]"))),
+            json!({"arguments": "[1,2]"})
+        );
+        assert_eq!(tool_arguments(Some(&json!(42))), json!({"arguments": "42"}));
+        assert_eq!(
+            tool_arguments(Some(&json!([1, 2]))),
+            json!({"arguments": "[1, 2]"}),
+            "a non-string non-object uses Python json.dumps separators"
+        );
+    }
+
+    #[test]
+    fn null_or_absent_message_content_is_the_empty_string() {
+        let req = json!({"messages": [
+            {"role": "user", "content": null},
+            {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}]}
+        ]});
+        let r = super::parse_chat_request(&req).unwrap();
+        assert_eq!(r.messages[0]["content"], json!(""));
+        assert_eq!(r.messages[1]["content"], json!(""));
+    }
 }

@@ -641,3 +641,23 @@ async fn auth_headers() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+// covers S12b-R007
+#[test]
+fn tool_use_inputs_are_normalised_like_openai_arguments() {
+    use strata_server::anthropic::parse_messages_request;
+    let b = json!({"model": "c", "max_tokens": 10, "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "a", "name": "f", "input": "{\"city\":\"Paris\"}"},
+            {"type": "tool_use", "id": "b", "name": "g", "input": "not json"}
+        ]}
+    ]});
+    let r = parse_messages_request(&b).unwrap();
+    let calls = r.messages[1]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls[0]["function"]["arguments"], json!({"city": "Paris"}));
+    assert_eq!(
+        calls[1]["function"]["arguments"],
+        json!({"arguments": "not json"})
+    );
+}

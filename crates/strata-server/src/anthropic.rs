@@ -110,11 +110,9 @@ pub fn parse_messages_request(req: &Value) -> Result<ChatRequest, ApiError> {
                         Some("thinking") => reasoning
                             .push_str(b.get("thinking").and_then(Value::as_str).unwrap_or("")),
                         Some("tool_use") => {
-                            let input = b
-                                .get("input")
-                                .filter(|v| v.is_object())
-                                .cloned()
-                                .unwrap_or_else(|| json!({}));
+                            // the same normalisation as the OpenAI path (upstream `tool_arguments`): an object is
+                            // used as it is, a JSON-object string is parsed, anything else is wrapped
+                            let input = crate::openai::tool_arguments(b.get("input"));
                             calls.push(
                                 json!({"function": {"name": b.get("name"), "arguments": input}}),
                             );
