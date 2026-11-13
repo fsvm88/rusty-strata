@@ -1167,7 +1167,7 @@ impl<'a> HipMoe<'a> {
                 shared.down.matvec(hip, None, &w.gate, q8, &w.tmp)?;
                 shared.gate_inp.matvec(hip, None, &w.cur, q8, &w.scalar)?;
                 let z = hip.download_f32(&w.scalar, 1)?[0];
-                let gate = strata_engine::ops::silu(z) / z;
+                let gate = strata_engine::moe::shared_expert_gate(z);
                 hip.axpy_weight(&w.ffn, &w.tmp, gate, s.e)?;
                 // the expert loop's last quantised activation is the shared gate's; the next layer re-quantises `cur`
             }
@@ -1242,7 +1242,8 @@ impl HipMoe<'_> {
     /// The token-batched step: `tokens.len()` consecutive tokens (at most the chunk capacity) through the device layers
     /// in one launch per kernel, the routed experts chosen on the device, the shared expert's gate left on the device.
     /// Every output element is computed by the single-token kernel's arithmetic, so the result equals `tokens.len()`
-    /// calls of [`Self::forward`], except that `qwen2moe`'s shared gate `silu(z)/z` uses the device's `expf`. With
+    /// calls of [`Self::forward`], except that `qwen2moe`'s shared gate `silu(z)/z` uses the device's `expf`. Both
+    /// forms take the `z = 0` limit 0.5 (the quotient alone would be `0 / 0`). With
     /// `want_logits` the logits of the **last** token are returned (empty otherwise); on a split model the CPU tail
     /// then runs layer by layer for each token of the chunk, from the residual the device layers produced.
     fn step_rows(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, HipError> {

@@ -805,12 +805,14 @@ __global__ void k_add_bias_rows(float* a, const float* b, int n) {
     }
 }
 
-// out[row] += tmp[row] * (silu(z[row]) / z[row]): the shared expert's sigmoid-style gate left on the device.
+// out[row] += tmp[row] * g(z[row]), g = the shared expert's sigmoid gate in its silu(z) / z form (llama.cpp). The
+// quotient alone is 0 / 0 at z == 0, so the removable singularity takes its limit 0.5: the CPU engine's
+// `shared_expert_gate` does the same, and a zero logit must not turn the residual stream into NaN.
 __global__ void k_axpy_silu_gate(float* out, const float* tmp, const float* z, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         const float zr = z[blockIdx.y];
-        const float g = __fdiv_rn(silu_libm(zr), zr);
+        const float g = zr == 0.0f ? 0.5f : __fdiv_rn(silu_libm(zr), zr);
         const size_t at = size_t(blockIdx.y) * size_t(n) + size_t(i);
         out[at] = fadd(out[at], fmul(tmp[at], g));
     }

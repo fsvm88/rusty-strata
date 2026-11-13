@@ -166,7 +166,9 @@ y_moe  = sum_k w_k * Wdown_{sel_k} · ( silu(Wgate_{sel_k} · cur) * (Wup_{sel_k
 shared = Wdown_sh · ( silu(Wgate_sh · cur) * (Wup_sh · cur) )
 y      = y_moe + shared * sigmoid( dot(Wsg, cur) )      # Wsg is the [E] vector ffn_gate_inp_shexp; scalar per token
 ```
-No expert groups (n_expert_groups<=1), no bias. The expert FFN is SwiGLU: `silu(gate) * up`.
+No expert groups (n_expert_groups<=1), no bias. The expert FFN is SwiGLU: `silu(gate) * up`. The engine evaluates the
+scalar gate in llama.cpp's `silu(z) / z` form, which equals `sigmoid(z)` away from the removable singularity: at `z == 0`
+the quotient alone would be `0 / 0`, so the engine takes the limit `0.5` (S04-R040 test).
 
 ### PLE (per-layer n-gram hash embedding), layer index 1 (**S04-R050**)
 Hash (host side, exact integer arithmetic in **u64 with wrapping not specified: uses plain `(uint64_t) token * multiplier` which can overflow mod 2^64**; Rust must use `wrapping_mul`):

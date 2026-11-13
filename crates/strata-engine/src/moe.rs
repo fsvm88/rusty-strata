@@ -332,8 +332,17 @@ fn routed_expert(r: &RoutedMoe, e: usize, x: &[f32], out: &mut [f32], tr: MoeTra
     );
 }
 
-/// The shared expert for one token: its SwiGLU FFN written to `out`, and its scalar gate `sigmoid(sh_gate_inp . x)`,
-/// which is returned (the caller applies it, S04-R040).
+/// The shared expert's scalar gate, llama.cpp's `silu(z) / z` form of the sigmoid `1 / (1 + e^-z)`, with the removable
+/// singularity at `z == 0` taken as its limit: the quotient alone is `0 / 0` there, so a file whose
+/// `ffn_gate_inp_shexp` row and activation are orthogonal (or a zeroed row) would turn the residual stream into NaN.
+/// Evaluated as the quotient everywhere else, so the engine stays bit-compatible with llama.cpp's graph on real files.
+#[must_use]
+pub fn shared_expert_gate(z: f32) -> f32 {
+    if z == 0.0 { 0.5 } else { silu(z) / z }
+}
+
+/// The shared expert for one token: its SwiGLU FFN written to `out`, and its scalar gate
+/// ([`shared_expert_gate`] of `sh_gate_inp . x`), which is returned (the caller applies it, S04-R040).
 fn shared_part(w: &MoeWeights, x: &[f32], out: &mut [f32], tr: MoeTrace) -> f32 {
     swiglu_ffn(
         &w.sh_gate,
@@ -346,7 +355,7 @@ fn shared_part(w: &MoeWeights, x: &[f32], out: &mut [f32], tr: MoeTrace) -> f32 
     );
     // llama.cpp: `silu(z) / z` (the batch here is one token, so this is its libm tail path)
     let z = dot(&w.sh_gate_inp, x);
-    let gate = silu(z) / z;
+    let gate = shared_expert_gate(z);
     tr("shared_expert_gate_sigmoid", &[gate]);
     gate
 }
@@ -558,7 +567,7 @@ fn shared_batch_add(w: &MoeWeights, xs: &[f32], t: usize, out: &mut [f32]) {
     for ti in 0..t {
         let o = &mut out[ti * e..(ti + 1) * e];
         let z = dot(&w.sh_gate_inp, &xs[ti * e..(ti + 1) * e]);
-        let gate = silu(z) / z;
+        let gate = shared_expert_gate(z);
         for (ov, &v) in o.iter_mut().zip(&sd[ti * e..(ti + 1) * e]) {
             *ov += v * gate;
         }
@@ -589,5 +598,66 @@ pub fn shared_expert_add(w: &MoeWeights, x: &[f32], out: &mut [f32]) {
     let gate = shared_part(w, x, &mut tmp, &mut |_, _| {});
     for (o, &t) in out.iter_mut().zip(&tmp) {
         *o += t * gate;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use strata_gguf::GgmlType;
+
+    use super::{
+        ExpertSet, Matrix, MoeWeights, shared_batch_add, shared_expert_add, shared_expert_gate,
+    };
+
+    /// A layer whose routed half and shared expert are all zeros, at the shapes the shared paths read: `e = 2`,
+    /// shared width 1.
+    fn zero_weights() -> MoeWeights<'static> {
+        static TWO_COLS: [u8; 8] = [0; 8];
+        static ONE_COL: [u8; 4] = [0; 4];
+        let matrix = |data: &'static [u8], rows, cols| {
+            Matrix::new(data, GgmlType::F32, rows, cols).expect("zero f32 matrix")
+        };
+        let expert = ExpertSet::new(&ONE_COL, GgmlType::F32, 1, 1, 1).expect("one zero 1x1 expert");
+        MoeWeights {
+            router: matrix(&TWO_COLS, 1, 2),
+            gate: expert,
+            up: expert,
+            down: expert,
+            sh_gate: matrix(&TWO_COLS, 1, 2),
+            sh_up: matrix(&TWO_COLS, 1, 2),
+            sh_down: matrix(&TWO_COLS, 2, 1),
+            sh_gate_inp: vec![0.0; 2],
+        }
+    }
+
+    #[test]
+    fn the_shared_gate_at_a_zero_logit_is_the_limit_not_nan() {
+        assert_eq!(shared_expert_gate(0.0), 0.5);
+        // away from the singularity the quotient is the sigmoid
+        for z in [-30.0f32, -1.0, -1e-6, 1e-6, 1.0, 30.0] {
+            let want = 1.0 / (1.0 + (-z).exp());
+            let got = shared_expert_gate(z);
+            assert!(
+                (got - want).abs() <= 1e-6 * want.abs().max(1.0),
+                "z={z}: {got} vs {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_shared_gate_row_still_gives_a_finite_contribution() {
+        let w = zero_weights();
+
+        let mut out = vec![7.0f32; 2];
+        shared_expert_add(&w, &[1.0, -2.0], &mut out);
+        assert_eq!(
+            out,
+            vec![7.0, 7.0],
+            "a zero expert FFN adds nothing, not NaN"
+        );
+
+        let mut batch = vec![3.0f32; 2];
+        shared_batch_add(&w, &[1.0, -2.0], 1, &mut batch);
+        assert_eq!(batch, vec![3.0, 3.0], "the batch path takes the same limit");
     }
 }

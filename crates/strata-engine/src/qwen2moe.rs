@@ -253,7 +253,7 @@ impl<'a> Qwen2Moe<'a> {
     /// [`Self::forward`] with the intermediate activations passed to `tr`, named as llama.cpp names its graph nodes
     /// (`attn_norm-N`, `Qcur-N` and `Kcur-N` after RoPE, `Vcur-N`, `kqv_out-N`, `ffn_inp-N`, `ffn_norm-N`,
     /// `ffn_moe_logits-N`, `ffn_moe_probs-N`, `ffn_moe_weights-N`, `ffn_moe_out-N` (routed sum), `ffn_shexp_gate_inp-N`
-    /// (the shared gate's logit `z`), `ffn_shexp_gate-N` (this engine's `sigmoid(z)`; llama.cpp's is `silu(z)/z`),
+    /// (the shared gate's logit `z`), `ffn_shexp_gate-N` (the shared gate, `silu(z)/z` with the `z = 0` limit 0.5),
     /// `ffn_shexp-N`, `ffn_out-N`, `l_out-N`, `result_norm`, `result_output`). Tracing does not change the output
     /// (S17c-U12 diagnostics).
     ///
