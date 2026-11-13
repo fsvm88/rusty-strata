@@ -196,13 +196,14 @@ enum Ev {
     /// A request: `prefill` tokens as one prefill, then `fwd` single-token forwards (the logits are kept).
     Req { prefill: usize, fwd: usize },
     /// A resize between requests. `amount` is the bytes to free (a shrink) or the most to add (a grow). `hold`: the
-    /// attempt is made while a request is open. `fail`: the first segment allocation after this point fails.
+    /// attempt is made while a request is open. `fail_at`: the n-th (1-based) segment allocation after this point fails,
+    /// `0` for none (a value above 1 cuts a grow after its earlier segments were published).
     Resize {
         op: Op,
         counts: Vec<u64>,
         amount: u64,
         hold: bool,
-        fail: bool,
+        fail_at: u64,
     },
 }
 
@@ -376,11 +377,11 @@ fn drive(
                 counts,
                 amount,
                 hold,
-                fail,
+                fail_at,
             } => {
                 let before = m.hip().expert_placement_report();
-                if *fail {
-                    m.hip().fail_segment_alloc_after(1);
+                if *fail_at > 0 {
+                    m.hip().fail_segment_alloc_after(*fail_at);
                 }
                 let live0 = strata_hip::live_device_buffers();
                 let made0 = strata_hip::device_buffers_made();
@@ -533,7 +534,7 @@ fn shrink_frees_one_segment(arch: Arch, quant: Quant) {
                 counts: counts.clone(),
                 amount: seg_bytes,
                 hold: false,
-                fail: false,
+                fail_at: 0,
             },
             req2(),
         ],
@@ -720,7 +721,7 @@ fn grow_adds_two_segments(arch: Arch, quant: Quant) {
                 counts: counts.clone(),
                 amount: max,
                 hold: false,
-                fail: false,
+                fail_at: 0,
             },
             req2(),
         ],
@@ -853,14 +854,14 @@ fn shrink_then_grow_restores_the_bytes(arch: Arch, quant: Quant) {
                 counts: counts.clone(),
                 amount: seg_bytes,
                 hold: false,
-                fail: false,
+                fail_at: 0,
             },
             Ev::Resize {
                 op: Op::Grow,
                 counts: counts.clone(),
                 amount: seg_bytes,
                 hold: false,
-                fail: false,
+                fail_at: 0,
             },
             req2(),
         ],
@@ -981,14 +982,14 @@ fn a_resize_while_a_request_is_open_is_refused_and_changes_nothing() {
                 counts: counts.clone(),
                 amount: seg_bytes,
                 hold: true,
-                fail: false,
+                fail_at: 0,
             },
             Ev::Resize {
                 op: Op::Grow,
                 counts: counts.clone(),
                 amount: seg_bytes,
                 hold: true,
-                fail: false,
+                fail_at: 0,
             },
             req2(),
         ],
@@ -1072,7 +1073,7 @@ fn a_grow_that_cannot_allocate_its_first_segment_is_refused_and_changes_nothing(
                 counts: counts.clone(),
                 amount: 2 * seg_bytes,
                 hold: false,
-                fail: true,
+                fail_at: 1,
             },
             req2(),
         ],
@@ -1092,6 +1093,86 @@ fn a_grow_that_cannot_allocate_its_first_segment_is_refused_and_changes_nothing(
         &a.logits,
         &reference.logits,
         "the refused grow against no resize",
+    );
+}
+
+/// (5b) A grow whose second segment cannot be allocated keeps the first: the report says it stopped, the device tables
+/// hold exactly the published residents, and the next request still matches the reference.
+#[test]
+// covers S08-R016
+fn a_grow_that_stops_mid_pass_keeps_the_segments_it_published() {
+    if !hip_enabled_for("a_grow_that_stops_mid_pass_keeps_the_segments_it_published") {
+        return;
+    }
+    let arch = Arch::Qwen3;
+    let (set, n_layer) = fixture_set(arch, Quant::Plain);
+    let n_expert = n_experts(&set);
+    let spec = placed_spec(&set, n_layer, n_expert, 4);
+    let seg_bytes = 2 * slot_bytes(&set, 0);
+    let reference = drive(arch, &set, n_layer, n_expert, &spec, &[req1(), req2()]);
+    let counts = reference.routes[0].clone();
+    let a = drive(
+        arch,
+        &set,
+        n_layer,
+        n_expert,
+        &spec,
+        &[
+            req1(),
+            Ev::Resize {
+                op: Op::Grow,
+                counts: counts.clone(),
+                amount: 4 * seg_bytes,
+                hold: false,
+                // a layer's segment is three matrix allocations, so the fourth is the first of the second segment
+                fail_at: 4,
+            },
+            req2(),
+        ],
+    );
+    let r = &a.resizes[0];
+    let rep = match &r.result {
+        Ok(rep) => rep,
+        Err(e) => panic!("a grow cut after its first segment is a partial success: {e:?}"),
+    };
+    assert_eq!(
+        rep.segments_added, 1,
+        "exactly the segment published before the fault"
+    );
+    assert!(rep.added_bytes > 0, "the published segment's bytes");
+    assert!(
+        rep.stopped.is_some(),
+        "the report must say why the grow stopped"
+    );
+    assert!(!rep.promoted.is_empty(), "the published experts");
+    assert_eq!(
+        a.mask_table,
+        mask_of(&r.after.resident, n_layer, n_expert),
+        "the device tables hold the residents the report names"
+    );
+    assert_eq!(
+        a.mask_report,
+        mask_of(&r.after.resident, n_layer, n_expert),
+        "the report's resident list agrees with itself"
+    );
+    for p in &r.before.resident {
+        assert!(
+            r.after.resident.contains(p),
+            "the partial grow dropped the start placement's {p:?}"
+        );
+    }
+    assert!(
+        a.mats.iter().all(|m| m.dev_ok && m.bytes_ok && m.home_ok),
+        "the tables and bytes after the partial grow are right"
+    );
+    assert!(
+        r.live.1 > r.live.0,
+        "the published segment's device buffers were allocated"
+    );
+    same_logits(
+        &a.logits,
+        &reference.logits,
+        "a partially grown placement against no resize",
     );
 }
 
@@ -1152,7 +1233,7 @@ fn a_shrink_of_more_than_everything_frees_every_segment_and_the_model_still_runs
                 counts: counts.clone(),
                 amount: u64::MAX,
                 hold: false,
-                fail: false,
+                fail_at: 0,
             },
             req2(),
         ],
