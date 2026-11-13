@@ -3,8 +3,8 @@
 #![allow(dead_code, missing_docs)]
 
 use strata_engine::moe::top_k;
-use strata_engine::quant::{quantize_q8_0, quantize_q8_k};
 use strata_gpu::ActKind;
+use strata_reference::quant::{quantize_q8_0, quantize_q8_k};
 
 /// Quants of activation type `act` that differ between two activation vectors (the device's quantiser against the
 /// CPU's), counted per block.

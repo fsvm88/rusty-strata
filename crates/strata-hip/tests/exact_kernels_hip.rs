@@ -12,7 +12,7 @@ use strata_gguf::GgmlType;
 
 /// The CPU's Q8_K activation as the device's two arrays.
 fn cpu_q8k(x: &[f32]) -> (Vec<u8>, Vec<u8>) {
-    let blocks = strata_engine::quant::quantize_q8_k(x);
+    let blocks = strata_reference::quant::quantize_q8_k(x);
     let d = blocks.iter().flat_map(|b| b.d.to_le_bytes()).collect();
     let qs = blocks
         .iter()

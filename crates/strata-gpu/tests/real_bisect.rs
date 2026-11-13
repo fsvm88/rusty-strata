@@ -633,7 +633,7 @@ fn real_bisect_own_routes() {
                 );
                 // the attention output (slot 1): the device's quants against the CPU quantiser of the CPU probe's att
                 if let Some(q) = &dl.quants[1] {
-                    let cq = strata_engine::quant::quantize_q8_k(&p.att);
+                    let cq = strata_reference::quant::quantize_q8_k(&p.att);
                     let flips = cq
                         .iter()
                         .enumerate()
@@ -650,7 +650,7 @@ fn real_bisect_own_routes() {
                 }
                 // the routed FFN input (slot 2): the device's own quants against the CPU quantiser of the CPU's h2
                 if let Some(q) = &dl.quants[2] {
-                    let cq = strata_engine::quant::quantize_q8_k(&p.h2);
+                    let cq = strata_reference::quant::quantize_q8_k(&p.h2);
                     let mut flips = 0usize;
                     let mut max_d = 0i32;
                     for (blk, b) in cq.iter().enumerate() {
@@ -732,7 +732,7 @@ fn real_bisect_quant_chain() {
             let inputs = [&dl.h1, &dl.att, &dl.h2];
             for (slot, x) in inputs.iter().enumerate() {
                 let Some(q) = &dl.quants[slot] else { continue };
-                let cq = strata_engine::quant::quantize_q8_k(x);
+                let cq = strata_reference::quant::quantize_q8_k(x);
                 for (blk, b) in cq.iter().enumerate() {
                     scale_diff[slot] =
                         scale_diff[slot].max((q.d[blk] - b.d).abs() / b.d.abs().max(1e-30));

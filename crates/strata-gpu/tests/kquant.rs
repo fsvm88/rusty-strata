@@ -6,9 +6,9 @@
 mod common;
 
 use common::{Rng, gpu_or_skip, kquant_rows, rel_err, unit_vec};
-use strata_engine::quant::quantize_q8_k;
 use strata_gguf::vecdot::{vec_dot_q8_0_scalar, vec_dot_scalar};
 use strata_gpu::{ActKind, ExpertDims, Ops, WeightKind};
+use strata_reference::quant::quantize_q8_k;
 
 /// Norm-wise tolerance of a kernel against the scalar CPU kernel on the same quants (S19-R030 (1)).
 const KERNEL_TOL: f64 = 1e-5;
@@ -282,7 +282,7 @@ fn q8_0_activation_matches_cpu_quantiser() {
     let mut rng = Rng::new(7400);
     let x = unit_vec(&mut rng, 512);
     let (qs, da) = act_host(&ops, ActKind::Q8_0, &x);
-    let cpu = strata_engine::quant::quantize_q8_0(&x);
+    let cpu = strata_reference::quant::quantize_q8_0(&x);
     assert_eq!(da.len(), cpu.len());
     for (b, blk) in cpu.iter().enumerate() {
         assert!(

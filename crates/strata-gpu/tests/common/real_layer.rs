@@ -6,11 +6,11 @@
 
 use strata_engine::linear::Matrix;
 use strata_engine::ops::rms_norm_weighted;
-use strata_engine::quant::quantize_q8_k;
 use strata_engine::rope::rope_text;
 use strata_gguf::vecdot::{has_kernel, vec_dot};
 use strata_gguf::{GgmlType, GgufSet, Value};
 use strata_gpu::{ActKind, ActQuantTrace, StackLayerTrace};
+use strata_reference::quant::quantize_q8_k;
 
 use super::layer_ref::head_norm;
 use super::rel_err;

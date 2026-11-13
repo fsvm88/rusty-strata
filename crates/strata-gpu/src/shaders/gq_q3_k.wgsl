@@ -10,19 +10,7 @@ const BLOCK_VALUES: u32 = 256u;
 const BLOCK_BYTES: u32 = 110u;
 
 // The 6-bit scale of sub-block `sub` minus 32 (see `dequant.rs unpack_q3_k_scales`).
-fn q3_scale(blk: u32, sub: u32) -> i32 {
-    let wi = sub / 4u;
-    let bi = sub % 4u;
-    var v = 0u;
-    if (wi < 2u) {
-        v = kbyte(blk + 96u + wi * 4u + bi) & 0x0Fu;
-    } else {
-        v = kbyte(blk + 96u + (wi - 2u) * 4u + bi) >> 4u;
-    }
-    let top = byte_word(blk + 104u);
-    v = v | ((((top >> (2u * wi)) >> (8u * bi)) & 3u) << 4u);
-    return i32(v) - 32i;
-}
+
 
 fn gitem(blk: u32, ci: u32) -> f32 {
     let sub = ci / 16u;

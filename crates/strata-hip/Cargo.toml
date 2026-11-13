@@ -13,6 +13,7 @@ strata-gguf = { path = "../strata-gguf" }
 tracing = "0.1"
 
 [dev-dependencies]
+strata-reference = { path = "../strata-reference" }
 strata-template = { path = "../strata-template" }
 strata-tok = { path = "../strata-tok" }
 

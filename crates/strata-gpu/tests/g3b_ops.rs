@@ -6,10 +6,10 @@ mod shared;
 use common::{Rng, gpu_or_skip, rel_err, unit_vec};
 use shared::read;
 use strata_engine::linear::Matrix;
-use strata_engine::quant::ActQuant;
 use strata_engine::rope::rope_text_interleaved;
 use strata_gguf::GgmlType;
 use strata_gpu::{EmbedKind, ExpertDims, Graph, Ops, RopeStyle, WeightKind};
+use strata_reference::quant::ActQuant;
 
 fn f32_rows(rng: &mut Rng, rows: usize, cols: usize) -> Vec<u8> {
     (0..rows * cols)

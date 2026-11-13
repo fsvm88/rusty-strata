@@ -6,10 +6,10 @@ use common::{Rng, gpu_or_skip, q8_0_rows, rel_err, unit_vec};
 use strata_engine::attention::{AttnShape, KvCache, KvFormat, attend_ungated};
 use strata_engine::linear::Matrix;
 use strata_engine::ops::{rms_norm_weighted, silu};
-use strata_engine::quant::quantize_q8_0;
 use strata_engine::rope::rope_text;
 use strata_gguf::{GgmlType, f16_to_f32};
 use strata_gpu::{AttnDims, Ops};
+use strata_reference::quant::quantize_q8_0;
 
 // covers S19-R003
 #[test]

@@ -16,10 +16,7 @@ const ROWS: u32 = 256u / LANES;
 
 // Bit j of n (j < 4) to byte j of the result: 0xFF where the bit is set, 0 elsewhere. Used to split signs: a signed
 // sum over packed bytes is dot(g, a) - 2 * dot(g, a & expand4(mask)) (the kinds' sign rule, ADR 0011).
-fn expand4(n: u32) -> u32 {
-    let m = (n & 1u) | ((n & 2u) << 7u) | ((n & 4u) << 14u) | ((n & 8u) << 21u);
-    return m * 255u;
-}
+
 
 struct Params {
     rows: u32,
@@ -45,21 +42,16 @@ struct Params {
 var<workgroup> red: array<f32, 256>;
 
 // The 4 bytes starting at byte offset `off` of the weight stream (any alignment).
-fn byte_word(off: u32) -> u32 {
-    let wi = off >> 2u;
-    let s = (off & 3u) * 8u;
-    let lo = w[wi];
-    if (s == 0u) {
-        return lo;
-    }
-    return (lo >> s) | (w[wi + 1u] << (32u - s));
-}
 
-fn kbyte(off: u32) -> u32 {
-    return byte_word(off) & 0xFFu;
+
+
+
+fn read_word(i: u32) -> u32 {
+    return w[i];
 }
 
 @compute @workgroup_size(256)
+
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let t = lid.x;
     let rl = t / LANES;

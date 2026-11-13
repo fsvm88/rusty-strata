@@ -240,6 +240,7 @@ impl WeightKind {
 }
 
 const COMMON: &str = include_str!("shaders/common.wgsl");
+const BLOCK_COMMON: &str = include_str!("shaders/block_common.wgsl");
 const Q8K_COMMON: &str = include_str!("shaders/q8k_common.wgsl");
 const KMAIN: &str = include_str!("shaders/kquant_main.wgsl");
 const KMAIN_T: &str = include_str!("shaders/kquant_main_t.wgsl");
@@ -311,13 +312,13 @@ impl KTables {
 
 /// The matvec kernel source of a kind: the common helpers, its item file, and the shared main.
 fn matvec_src(kind: &str) -> String {
-    format!("{COMMON}\n{kind}\n{KMAIN}")
+    format!("{COMMON}\n{BLOCK_COMMON}\n{kind}\n{KMAIN}")
 }
 
 /// The tiled (chunk) matvec source of a kind (S19-R107): the same item file (which also defines `WItem`, `kload` and
 /// `ksum`), with the tiled main.
 fn matvec_t_src(kind: &str) -> String {
-    format!("{COMMON}\n{kind}\n{KMAIN_T}")
+    format!("{COMMON}\n{BLOCK_COMMON}\n{kind}\n{KMAIN_T}")
 }
 
 /// Compiled pipelines of the K-quant ops (spec S19-R022..R028). The Q8_0 matvec is `ops::Ops::matvec` (its own kernel).

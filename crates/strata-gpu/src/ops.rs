@@ -194,6 +194,7 @@ pub enum RopeStyle {
 }
 
 const COMMON: &str = include_str!("shaders/common.wgsl");
+const BLOCK_COMMON: &str = include_str!("shaders/block_common.wgsl");
 
 /// Largest workgroup x-count the device dispatch allows (the wrap of the matvec row mapping).
 const WRAP: u32 = 65535;
@@ -353,10 +354,15 @@ fn with_common(src: &str) -> String {
     format!("{COMMON}\n{src}")
 }
 
+/// As [`with_common`], with the block-byte helpers (a gather item reads its table through `read_word`).
+fn with_block_common(src: &str) -> String {
+    format!("{COMMON}\n{BLOCK_COMMON}\n{src}")
+}
+
 /// The shared main of the per-kind gather items (S19-R100): the item file, then `gather_item_main.wgsl`, under
 /// `common.wgsl` (for `f16_to_f32`).
 fn gather_item_src(item: &str) -> String {
-    with_common(&format!(
+    with_block_common(&format!(
         "{item}\n{}",
         include_str!("shaders/gather_item_main.wgsl")
     ))
@@ -364,7 +370,7 @@ fn gather_item_src(item: &str) -> String {
 
 /// The chunk (S19-R108) main of the per-kind gather items: the item file, then `gather_item_t.wgsl`.
 fn gather_item_t_src(item: &str) -> String {
-    with_common(&format!(
+    with_block_common(&format!(
         "{item}\n{}",
         include_str!("shaders/gather_item_t.wgsl")
     ))

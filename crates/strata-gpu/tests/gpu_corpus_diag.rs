@@ -35,7 +35,6 @@ use strata_engine::linear::Matrix;
 use strata_engine::model::SeqState;
 use strata_engine::moe::{ExpertSet, top_k};
 use strata_engine::ops::{dot, rms_norm_weighted, sigmoid, silu, softmax};
-use strata_engine::quant::{ActQuant, quantize_q8_0, quantize_q8_k};
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_engine::rope::rope_text;
@@ -44,6 +43,7 @@ use strata_gpu::{
     ActKind, ActQuantTrace, EngineOptions, Gpu, LayerShape, LayerSpec, RouterType, Spec,
     StackLayerTrace, StackTrace, WeightKind, load_on, load_on_traced,
 };
+use strata_reference::quant::{ActQuant, quantize_q8_0, quantize_q8_k};
 
 /// The prompt under diagnosis for the qwen3moe corpus (S19-R059: prompt 5, steps 10 to 15 above the soft bound).
 const TARGET: usize = 5;

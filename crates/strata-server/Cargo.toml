@@ -37,6 +37,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 ureq = "3"
 
 [dev-dependencies]
+strata-reference = { path = "../strata-reference" }
 # the wgpu engine tests (gpu_*) include strata-gpu test helpers and open a device
 strata-gpu = { path = "../strata-gpu" }
 http-body-util = "0.1.3"
