@@ -61,6 +61,95 @@ pub enum GgmlType {
     I32,
 }
 
+/// One row of the block-format table (S01): the ggml id and name, values per block and bytes per block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockLayout {
+    /// The type this row describes.
+    pub ty: GgmlType,
+    /// The ggml numeric id.
+    pub id: u32,
+    /// ggml's name.
+    pub name: &'static str,
+    /// Values per block (1 for the unquantised types).
+    pub elems: u32,
+    /// Bytes per block.
+    pub bytes: u32,
+}
+
+impl GgmlType {
+    /// Every type this crate reads, in ggml id order.
+    pub const ALL: [Self; 27] = [
+        Self::F32,
+        Self::F16,
+        Self::Q4_0,
+        Self::Q4_1,
+        Self::Q5_0,
+        Self::Q5_1,
+        Self::Q8_0,
+        Self::Q2K,
+        Self::Q3K,
+        Self::Q4K,
+        Self::Q5K,
+        Self::Q6K,
+        Self::Iq2Xxs,
+        Self::Iq2Xs,
+        Self::Iq3Xxs,
+        Self::Iq1S,
+        Self::Iq4Nl,
+        Self::Iq3S,
+        Self::Iq2S,
+        Self::Iq4Xs,
+        Self::Iq1M,
+        Self::I32,
+        Self::Bf16,
+        Self::Mxfp4,
+        Self::Q2_0,
+        Self::Pq2_0,
+        Self::Ptq1_0,
+    ];
+
+    /// The one block-format table: id, name, values per block and bytes per block.
+    #[must_use]
+    pub const fn layout(self) -> BlockLayout {
+        let (id, name, elems, bytes) = match self {
+            Self::F32 => (0, "F32", 1, 4),
+            Self::F16 => (1, "F16", 1, 2),
+            Self::Q4_0 => (2, "Q4_0", 32, 18),
+            Self::Q4_1 => (3, "Q4_1", 32, 20),
+            Self::Q5_0 => (6, "Q5_0", 32, 22),
+            Self::Q5_1 => (7, "Q5_1", 32, 24),
+            Self::Q8_0 => (8, "Q8_0", 32, 34),
+            Self::Q2K => (10, "Q2_K", 256, 84),
+            Self::Q3K => (11, "Q3_K", 256, 110),
+            Self::Q4K => (12, "Q4_K", 256, 144),
+            Self::Q5K => (13, "Q5_K", 256, 176),
+            Self::Q6K => (14, "Q6_K", 256, 210),
+            Self::Iq2Xxs => (16, "IQ2_XXS", 256, 66),
+            Self::Iq2Xs => (17, "IQ2_XS", 256, 74),
+            Self::Iq3Xxs => (18, "IQ3_XXS", 256, 98),
+            Self::Iq1S => (19, "IQ1_S", 256, 50),
+            Self::Iq4Nl => (20, "IQ4_NL", 32, 18),
+            Self::Iq3S => (21, "IQ3_S", 256, 110),
+            Self::Iq2S => (22, "IQ2_S", 256, 82),
+            Self::Iq4Xs => (23, "IQ4_XS", 256, 136),
+            Self::Iq1M => (29, "IQ1_M", 256, 56),
+            Self::I32 => (26, "I32", 1, 4),
+            Self::Bf16 => (30, "BF16", 1, 2),
+            Self::Mxfp4 => (39, "MXFP4", 32, 17),
+            Self::Q2_0 => (42, "Q2_0", 64, 18),
+            Self::Pq2_0 => (142, "PQ2_0", 128, 34),
+            Self::Ptq1_0 => (143, "PTQ1_0", 128, 28),
+        };
+        BlockLayout {
+            ty: self,
+            id,
+            name,
+            elems,
+            bytes,
+        }
+    }
+}
+
 impl GgmlType {
     /// Maps a ggml type id.
     ///
@@ -102,128 +191,24 @@ impl GgmlType {
     /// The ggml numeric id.
     #[must_use]
     pub fn id(self) -> u32 {
-        match self {
-            Self::F32 => 0,
-            Self::F16 => 1,
-            Self::Q4_0 => 2,
-            Self::Q4_1 => 3,
-            Self::Q5_0 => 6,
-            Self::Q5_1 => 7,
-            Self::Q8_0 => 8,
-            Self::Q2K => 10,
-            Self::Q3K => 11,
-            Self::Q4K => 12,
-            Self::Q5K => 13,
-            Self::Q6K => 14,
-            Self::Iq2Xxs => 16,
-            Self::Iq2Xs => 17,
-            Self::Iq3Xxs => 18,
-            Self::Iq1S => 19,
-            Self::Iq4Nl => 20,
-            Self::Iq3S => 21,
-            Self::Iq2S => 22,
-            Self::Iq4Xs => 23,
-            Self::Iq1M => 29,
-            Self::Bf16 => 30,
-            Self::I32 => 26,
-            Self::Mxfp4 => 39,
-            Self::Q2_0 => 42,
-            Self::Pq2_0 => 142,
-            Self::Ptq1_0 => 143,
-        }
+        self.layout().id
     }
 
     /// Elements per block.
     #[must_use]
     pub fn block_elems(self) -> usize {
-        match self {
-            Self::F32 | Self::F16 | Self::Bf16 | Self::I32 => 1,
-            Self::Q8_0
-            | Self::Q4_0
-            | Self::Q4_1
-            | Self::Q5_0
-            | Self::Q5_1
-            | Self::Iq4Nl
-            | Self::Mxfp4 => 32,
-            Self::Q2_0 => 64,
-            Self::Pq2_0 | Self::Ptq1_0 => 128,
-            Self::Q2K
-            | Self::Q3K
-            | Self::Q4K
-            | Self::Q5K
-            | Self::Q6K
-            | Self::Iq2Xxs
-            | Self::Iq2Xs
-            | Self::Iq3Xxs
-            | Self::Iq3S
-            | Self::Iq2S
-            | Self::Iq4Xs
-            | Self::Iq1S
-            | Self::Iq1M => 256,
-        }
+        self.layout().elems as usize
     }
 
     /// Bytes per block.
     #[must_use]
     pub fn block_bytes(self) -> usize {
-        match self {
-            Self::F32 | Self::I32 => 4,
-            Self::F16 | Self::Bf16 => 2,
-            Self::Q8_0 => 34,
-            Self::Q4_1 => 20,
-            Self::Q5_0 => 22,
-            Self::Q5_1 => 24,
-            Self::Iq4Nl | Self::Q2_0 | Self::Q4_0 => 18,
-            Self::Mxfp4 => 17,
-            Self::Pq2_0 => 34,
-            Self::Ptq1_0 => 28,
-            Self::Q2K => 84,
-            Self::Q3K => 110,
-            Self::Q4K => 144,
-            Self::Q5K => 176,
-            Self::Q6K => 210,
-            Self::Iq3Xxs => 98,
-            Self::Iq2Xxs => 66,
-            Self::Iq2Xs => 74,
-            Self::Iq3S => 110,
-            Self::Iq2S => 82,
-            Self::Iq4Xs => 136,
-            Self::Iq1S => 50,
-            Self::Iq1M => 56,
-        }
+        self.layout().bytes as usize
     }
 
     /// ggml's name for the type.
     #[must_use]
     pub fn name(self) -> &'static str {
-        match self {
-            Self::F32 => "F32",
-            Self::F16 => "F16",
-            Self::Q4_0 => "Q4_0",
-            Self::Q4_1 => "Q4_1",
-            Self::Q5_0 => "Q5_0",
-            Self::Q5_1 => "Q5_1",
-            Self::Q8_0 => "Q8_0",
-            Self::Q2K => "Q2_K",
-            Self::Q3K => "Q3_K",
-            Self::Q4K => "Q4_K",
-            Self::Q5K => "Q5_K",
-            Self::Q6K => "Q6_K",
-            Self::Iq3Xxs => "IQ3_XXS",
-            Self::Iq2Xxs => "IQ2_XXS",
-            Self::Iq2Xs => "IQ2_XS",
-            Self::Iq4Nl => "IQ4_NL",
-            Self::Iq3S => "IQ3_S",
-            Self::Iq2S => "IQ2_S",
-            Self::Iq4Xs => "IQ4_XS",
-            Self::Iq1S => "IQ1_S",
-            Self::Iq1M => "IQ1_M",
-            Self::Bf16 => "BF16",
-            Self::Mxfp4 => "MXFP4",
-            Self::I32 => "I32",
-            Self::Q2_0 => "Q2_0",
-            Self::Pq2_0 => "PQ2_0",
-            Self::Ptq1_0 => "PTQ1_0",
-        }
+        self.layout().name
     }
 }
