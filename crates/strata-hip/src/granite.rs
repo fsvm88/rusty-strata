@@ -869,6 +869,27 @@ impl<'a> HipGranite<'a> {
                 self.layers.len()
             )));
         }
+        // validate every layer before writing any: a refusal on layer N must not leave layers 0..N with the new
+        // sequence and N.. with the old one (the position is not advanced either)
+        for (il, layer) in self.layers.iter().enumerate() {
+            match (&layer.mixer, &state.layers[il]) {
+                (DMixer::Mamba(m), LayerState::Linear(ls)) => m.check_state(&self.shape, ls)?,
+                (DMixer::Attn { .. }, LayerState::Attn(c)) => {
+                    if c.k.len() != pos * width || c.v.len() != pos * width {
+                        return Err(HipError::Invalid(format!(
+                            "layer {il}: {} cache values, expected {}",
+                            c.k.len(),
+                            pos * width
+                        )));
+                    }
+                }
+                (DMixer::Mamba(_), _) | (DMixer::Attn { .. }, _) => {
+                    return Err(HipError::Invalid(format!(
+                        "layer {il} of the slot is of another kind"
+                    )));
+                }
+            }
+        }
         for (il, layer) in self.layers.iter().enumerate() {
             match (&layer.mixer, &state.layers[il]) {
                 (DMixer::Mamba(m), LayerState::Linear(ls)) => {
@@ -876,13 +897,6 @@ impl<'a> HipGranite<'a> {
                 }
                 (DMixer::Attn { kv, .. }, LayerState::Attn(c)) => {
                     let (k, v) = (c.k.to_f32(), c.v.to_f32());
-                    if k.len() != pos * width || v.len() != pos * width {
-                        return Err(HipError::Invalid(format!(
-                            "layer {il}: {} cache values, expected {}",
-                            k.len(),
-                            pos * width
-                        )));
-                    }
                     self.hip.kv_write(&kv.k, KvSide::Keys, &k, hp.head_dim)?;
                     self.hip.kv_write(&kv.v, KvSide::Values, &v, hp.head_dim)?;
                 }

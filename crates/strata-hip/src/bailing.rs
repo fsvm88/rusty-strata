@@ -1014,6 +1014,37 @@ impl<'a> HipBailing<'a> {
                 self.layers.len()
             )));
         }
+        // validate every layer before writing any: a refusal on layer N must not leave layers 0..N with the new
+        // sequence and N.. with the old one (the position is not advanced either)
+        for (il, layer) in self.layers.iter().enumerate() {
+            match (&layer.mixer, &state.layers[il]) {
+                (DMixer::Kda { .. }, LayerState::Linear(ls)) => {
+                    if ls.conv.len() != (hp.d_conv - 1) * cd
+                        || ls.s.len() != hp.n_head * hp.head_dim * hp.head_dim
+                    {
+                        return Err(HipError::Invalid(format!(
+                            "layer {il}: a recurrent state of {} and {} values does not fit",
+                            ls.conv.len(),
+                            ls.s.len()
+                        )));
+                    }
+                }
+                (DMixer::Mla { .. }, LayerState::Attn(c)) => {
+                    if c.k.len() != pos * width {
+                        return Err(HipError::Invalid(format!(
+                            "layer {il}: {} cache values, expected {}",
+                            c.k.len(),
+                            pos * width
+                        )));
+                    }
+                }
+                (DMixer::Kda { .. }, _) | (DMixer::Mla { .. }, _) => {
+                    return Err(HipError::Invalid(format!(
+                        "layer {il} of the slot is of another kind"
+                    )));
+                }
+            }
+        }
         for (il, layer) in self.layers.iter().enumerate() {
             match (&layer.mixer, &state.layers[il]) {
                 (
@@ -1024,27 +1055,11 @@ impl<'a> HipBailing<'a> {
                     },
                     LayerState::Linear(ls),
                 ) => {
-                    if ls.conv.len() != (hp.d_conv - 1) * cd
-                        || ls.s.len() != hp.n_head * hp.head_dim * hp.head_dim
-                    {
-                        return Err(HipError::Invalid(format!(
-                            "layer {il}: a recurrent state of {} and {} values does not fit",
-                            ls.conv.len(),
-                            ls.s.len()
-                        )));
-                    }
                     self.hip.upload_f32(conv_state, &ls.conv)?;
                     self.hip.upload_f32(s_state, &ls.s)?;
                 }
                 (DMixer::Mla { kc, .. }, LayerState::Attn(c)) => {
                     let k = c.k.to_f32();
-                    if k.len() != pos * width {
-                        return Err(HipError::Invalid(format!(
-                            "layer {il}: {} cache values, expected {}",
-                            k.len(),
-                            pos * width
-                        )));
-                    }
                     if !k.is_empty() {
                         self.hip.upload_f32(kc, &k)?;
                     }

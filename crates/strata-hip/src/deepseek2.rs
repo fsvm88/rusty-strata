@@ -1171,6 +1171,30 @@ impl<'a> HipDeepseek2<'a> {
                     fresh.layers.len()
                 )));
             }
+            // validate every device layer before writing any: a refusal on layer N must not leave layers 0..N with
+            // the new sequence and N.. with the old one (the position is not advanced either)
+            for (l, _) in dkv.iter().enumerate() {
+                let strata_engine::model::LayerState::Attn(c) = &state.layers[l] else {
+                    return Err(HipError::Invalid(format!(
+                        "layer {l} of the slot is not an attention cache"
+                    )));
+                };
+                if c.k.len() != pos * w {
+                    return Err(HipError::Invalid(format!(
+                        "layer {l} of the slot holds {} values, expected {}",
+                        c.k.len(),
+                        pos * w
+                    )));
+                }
+            }
+            // the CPU tail keeps the slot's layers: their kind must be the model's
+            for (l, layer) in state.layers.iter().enumerate().skip(dkv.len()) {
+                if std::mem::discriminant(layer) != std::mem::discriminant(&fresh.layers[l]) {
+                    return Err(HipError::Invalid(format!(
+                        "layer {l} of the slot is of the wrong kind"
+                    )));
+                }
+            }
             for (l, buf) in dkv.iter().enumerate() {
                 let strata_engine::model::LayerState::Attn(c) = &state.layers[l] else {
                     return Err(HipError::Invalid(format!(
@@ -1178,13 +1202,6 @@ impl<'a> HipDeepseek2<'a> {
                     )));
                 };
                 let k = c.k.to_f32();
-                if k.len() != pos * w {
-                    return Err(HipError::Invalid(format!(
-                        "layer {l} of the slot holds {} values, expected {}",
-                        k.len(),
-                        pos * w
-                    )));
-                }
                 let hp = &self.cpu.hp;
                 let wl = hp.kv_lora + hp.rope;
                 if let (Some(dik), Some(ix)) = (&self.dik, &hp.indexer) {
@@ -1203,6 +1220,12 @@ impl<'a> HipDeepseek2<'a> {
                 }
                 state.layers[l] = fresh.layers[l].clone();
             }
+        } else if state.layers.len() != self.state.layers.len() {
+            return Err(HipError::Invalid(format!(
+                "the slot has {} layers, the model {}",
+                state.layers.len(),
+                self.state.layers.len()
+            )));
         }
         self.state = state;
         self.pos = pos;

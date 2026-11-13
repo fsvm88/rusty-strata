@@ -2800,3 +2800,63 @@ fn tiny_gemma4_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8> {
     }
     write_gguf(&meta, &ts, 32)
 }
+
+/// A byte digest of a sequence state: the position, each layer's kind, and every stored value. The device tests use it to
+/// prove that a refused slot install wrote nothing: `install_slot_state` must validate every layer before its first write.
+pub fn state_digest(st: &strata_engine::model::SeqState) -> Vec<u8> {
+    use strata_engine::model::LayerState;
+    let mut out = st.pos.to_le_bytes().to_vec();
+    let put = |x: &[f32], out: &mut Vec<u8>| {
+        for v in x {
+            out.extend(v.to_bits().to_le_bytes());
+        }
+    };
+    for l in &st.layers {
+        match l {
+            LayerState::Attn(c) => {
+                out.push(1);
+                put(&c.k.to_f32(), &mut out);
+                out.push(2);
+                put(&c.v.to_f32(), &mut out);
+            }
+            LayerState::Linear(s) => {
+                out.push(3);
+                put(&s.conv, &mut out);
+                out.push(4);
+                put(&s.s, &mut out);
+            }
+            LayerState::Dsv4(_) => out.push(5),
+            LayerState::Dsv41(_) => out.push(6),
+        }
+    }
+    out
+}
+
+/// Drops one stored value from `layer` of `st`, so an install must refuse it (the validate pass). Returns `false` for a layer
+/// kind the helper does not know.
+pub fn corrupt_layer_state(st: &mut strata_engine::model::SeqState, layer: usize) -> bool {
+    use strata_engine::model::LayerState;
+    match &mut st.layers[layer] {
+        LayerState::Attn(c) => {
+            let mut k = c.k.to_f32();
+            if k.is_empty() {
+                return false;
+            }
+            k.pop();
+            c.k = strata_engine::attention::KvStore::from_f32(
+                strata_engine::attention::KvFormat::F32,
+                &k,
+                1,
+            );
+            true
+        }
+        LayerState::Linear(s) => {
+            if s.conv.is_empty() {
+                return false;
+            }
+            s.conv.pop();
+            true
+        }
+        _ => false,
+    }
+}

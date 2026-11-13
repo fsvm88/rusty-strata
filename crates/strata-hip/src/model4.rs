@@ -1861,6 +1861,50 @@ impl HipQwen4<'_> {
         let s_len = self.hp.n_v * self.hp.ssm_head * self.hp.ssm_head;
         let f32_bytes = |d: &[f32]| -> Vec<u8> { d.iter().flat_map(|x| x.to_le_bytes()).collect() };
         let mut tail = self.cpu.new_state_with(self.hip.kv_format());
+        // validate every layer and the PLE history before writing anything: a refusal on layer N (or on the history,
+        // which used to be checked after the layers) must not leave layers 0..N with the new sequence and N.. with the
+        // old one (the position is not advanced either)
+        for (l, layer) in state.layers.iter().enumerate() {
+            if !self.mask[l] {
+                if std::mem::discriminant(layer) != std::mem::discriminant(&tail.layers[l]) {
+                    return Err(HipError::Invalid(format!(
+                        "layer {l} of the slot is of the wrong kind"
+                    )));
+                }
+                continue;
+            }
+            match (layer, &self.states[l]) {
+                (LayerState::Attn(c), Some(State4::Attn(_))) => {
+                    if c.k.len() != pos * width || c.v.len() != pos * width {
+                        return Err(HipError::Invalid(format!(
+                            "layer {l} of the slot holds {} values, expected {}",
+                            c.k.len(),
+                            pos * width
+                        )));
+                    }
+                }
+                (LayerState::Linear(ls), Some(State4::Linear(_))) => {
+                    if ls.conv.len() != conv_len || ls.s.len() != s_len {
+                        return Err(HipError::Invalid(format!(
+                            "layer {l} of the slot has a recurrent state of another shape"
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(HipError::Invalid(format!(
+                        "layer {l} of the slot is of the wrong kind"
+                    )));
+                }
+            }
+        }
+        if let (Some(_), Some(p)) = (&self.ple_hist, &self.ple_hp) {
+            let want = (p.conv_kernel - 1) * p.ngram * self.shape.hc * self.shape.e;
+            if state.ple_hist.len() != want {
+                return Err(HipError::Invalid(
+                    "the slot's PLE history is of another shape".into(),
+                ));
+            }
+        }
         for (l, layer) in state.layers.into_iter().enumerate() {
             if !self.mask[l] {
                 tail.layers[l] = layer;
@@ -1869,13 +1913,6 @@ impl HipQwen4<'_> {
             match (layer, &self.states[l]) {
                 (LayerState::Attn(c), Some(State4::Attn(kv))) => {
                     let (k, v) = (c.k.to_f32(), c.v.to_f32());
-                    if k.len() != pos * width || v.len() != pos * width {
-                        return Err(HipError::Invalid(format!(
-                            "layer {l} of the slot holds {} values, expected {}",
-                            k.len(),
-                            pos * width
-                        )));
-                    }
                     self.hip
                         .kv_write(&kv.k, crate::KvSide::Keys, &k, self.hp.head_dim)?;
                     self.hip
@@ -1893,11 +1930,6 @@ impl HipQwen4<'_> {
                     }
                 }
                 (LayerState::Linear(ls), Some(State4::Linear(g))) => {
-                    if ls.conv.len() != conv_len || ls.s.len() != s_len {
-                        return Err(HipError::Invalid(format!(
-                            "layer {l} of the slot has a recurrent state of another shape"
-                        )));
-                    }
                     self.hip.upload_f32(&g.conv, &ls.conv)?;
                     self.hip.upload_f32(&g.s, &ls.s)?;
                 }
@@ -1908,13 +1940,7 @@ impl HipQwen4<'_> {
                 }
             }
         }
-        if let (Some(h), Some(p)) = (&self.ple_hist, &self.ple_hp) {
-            let want = (p.conv_kernel - 1) * p.ngram * self.shape.hc * self.shape.e;
-            if state.ple_hist.len() != want {
-                return Err(HipError::Invalid(
-                    "the slot's PLE history is of another shape".into(),
-                ));
-            }
+        if let (Some(h), Some(_)) = (&self.ple_hist, &self.ple_hp) {
             self.hip.upload_f32(h, &state.ple_hist)?;
         }
         tail.pos = state.pos;

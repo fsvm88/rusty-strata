@@ -915,6 +915,8 @@ impl<'a> HipGemma4<'a> {
                 self.context,
             )));
         }
+        // validate every device layer before writing any: a refusal on layer N must not leave layers 0..N with the
+        // new sequence and N.. with the old one (the position is not advanced either)
         for (j, l) in self.layers.iter().enumerate() {
             let il = self.dev_idx[j];
             let LayerState::Attn(c) = &state.layers[il] else {
@@ -922,15 +924,22 @@ impl<'a> HipGemma4<'a> {
                     "layer {il} of the slot is of another kind"
                 )));
             };
-            let width = l.nkv * l.hd;
-            let (k, v) = (c.k.to_f32(), c.v.to_f32());
-            if k.len() != pos * width || v.len() != pos * width {
+            if c.k.len() != pos * l.nkv * l.hd || c.v.len() != pos * l.nkv * l.hd {
                 return Err(HipError::Invalid(format!(
                     "layer {il}: {} cache values, expected {}",
-                    k.len(),
-                    pos * width
+                    c.k.len(),
+                    pos * l.nkv * l.hd
                 )));
             }
+        }
+        for (j, l) in self.layers.iter().enumerate() {
+            let il = self.dev_idx[j];
+            let LayerState::Attn(c) = &state.layers[il] else {
+                return Err(HipError::Invalid(format!(
+                    "layer {il} of the slot is of another kind"
+                )));
+            };
+            let (k, v) = (c.k.to_f32(), c.v.to_f32());
             self.hip.kv_write(&l.kv.k, KvSide::Keys, &k, l.hd)?;
             self.hip.kv_write(&l.kv.v, KvSide::Values, &v, l.hd)?;
         }

@@ -168,6 +168,13 @@ macro_rules! install_slot_state_fn {
                     self.context
                 )));
             }
+            if state.layers.len() != self.state.layers.len() {
+                return Err(HipError::Invalid(format!(
+                    "the slot has {} layers, the model {}",
+                    state.layers.len(),
+                    self.state.layers.len()
+                )));
+            }
             self.state = state;
             self.pos = pos;
             Ok(())

@@ -210,6 +210,14 @@ pub(crate) fn install_state(
             )));
         }
     }
+    // the CPU tail keeps the slot's layers: their kind must be the model's, or a later step would index a mixed state
+    for (l, layer) in state.layers.iter().enumerate().skip(split) {
+        if std::mem::discriminant(layer) != std::mem::discriminant(&tail.layers[l]) {
+            return Err(HipError::Invalid(format!(
+                "layer {l} of the slot is of the wrong kind"
+            )));
+        }
+    }
     for (l, layer) in state.layers.iter().enumerate().take(split) {
         let LayerState::Attn(c) = layer else {
             return Err(HipError::Invalid(format!(

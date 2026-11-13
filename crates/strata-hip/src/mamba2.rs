@@ -214,13 +214,8 @@ impl DMamba2 {
         })
     }
 
-    /// Installs a state read by [`Self::read_state`] (or decoded from a slot).
-    pub(crate) fn write_state(
-        &self,
-        hip: &Hip,
-        sh: &Mamba2Shape,
-        st: &LinearState,
-    ) -> Result<(), HipError> {
+    /// Checks a state's widths without writing anything (the validate pass of a slot install).
+    pub(crate) fn check_state(&self, sh: &Mamba2Shape, st: &LinearState) -> Result<(), HipError> {
         if st.conv.len() != (sh.d_conv - 1) * sh.conv_dim() || st.s.len() != sh.d_inner * sh.d_state
         {
             return Err(HipError::Invalid(format!(
@@ -229,6 +224,17 @@ impl DMamba2 {
                 st.s.len()
             )));
         }
+        Ok(())
+    }
+
+    /// Installs a state read by [`Self::read_state`] (or decoded from a slot).
+    pub(crate) fn write_state(
+        &self,
+        hip: &Hip,
+        sh: &Mamba2Shape,
+        st: &LinearState,
+    ) -> Result<(), HipError> {
+        self.check_state(sh, st)?;
         hip.upload_f32(&self.conv_state, &st.conv)?;
         hip.upload_f32(&self.s_state, &st.s)
     }

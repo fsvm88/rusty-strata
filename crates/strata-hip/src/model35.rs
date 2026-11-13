@@ -1318,6 +1318,41 @@ impl HipQwen35<'_> {
         let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
         let s_len = self.hp.n_v_heads * self.hp.ssm_head_dim * self.hp.ssm_head_dim;
         let mut tail = self.cpu.new_state_with(self.hip.kv_format());
+        // validate every layer before writing any: a refusal on layer N must not leave layers 0..N with the new
+        // sequence and N.. with the old one (the position and the CPU tail are not touched either)
+        for (l, layer) in state.layers.iter().enumerate() {
+            if l >= self.split {
+                if std::mem::discriminant(layer) != std::mem::discriminant(&tail.layers[l]) {
+                    return Err(HipError::Invalid(format!(
+                        "layer {l} of the slot is of the wrong kind"
+                    )));
+                }
+                continue;
+            }
+            match (layer, &self.kv[l], &self.gdn[l]) {
+                (LayerState::Attn(c), Some(_), _) => {
+                    if c.k.len() != pos * width || c.v.len() != pos * width {
+                        return Err(HipError::Invalid(format!(
+                            "layer {l} of the slot holds {} values, expected {}",
+                            c.k.len(),
+                            pos * width
+                        )));
+                    }
+                }
+                (LayerState::Linear(ls), _, Some(_)) => {
+                    if ls.conv.len() != conv_len || ls.s.len() != s_len {
+                        return Err(HipError::Invalid(format!(
+                            "layer {l} of the slot has a recurrent state of another shape"
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(HipError::Invalid(format!(
+                        "layer {l} of the slot is of the wrong kind"
+                    )));
+                }
+            }
+        }
         for (l, layer) in state.layers.into_iter().enumerate() {
             if l >= self.split {
                 tail.layers[l] = layer;
@@ -1326,24 +1361,12 @@ impl HipQwen35<'_> {
             match (layer, &self.kv[l], &self.gdn[l]) {
                 (LayerState::Attn(c), Some(kv), _) => {
                     let (k, v) = (c.k.to_f32(), c.v.to_f32());
-                    if k.len() != pos * width || v.len() != pos * width {
-                        return Err(HipError::Invalid(format!(
-                            "layer {l} of the slot holds {} values, expected {}",
-                            k.len(),
-                            pos * width
-                        )));
-                    }
                     self.hip
                         .kv_write(&kv.k, crate::KvSide::Keys, &k, self.hp.head_dim)?;
                     self.hip
                         .kv_write(&kv.v, crate::KvSide::Values, &v, self.hp.head_dim)?;
                 }
                 (LayerState::Linear(ls), _, Some(g)) => {
-                    if ls.conv.len() != conv_len || ls.s.len() != s_len {
-                        return Err(HipError::Invalid(format!(
-                            "layer {l} of the slot has a recurrent state of another shape"
-                        )));
-                    }
                     self.hip.upload_f32(&g.conv, &ls.conv)?;
                     self.hip.upload_f32(&g.s, &ls.s)?;
                 }

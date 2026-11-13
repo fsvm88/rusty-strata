@@ -116,3 +116,38 @@ fn the_engine_refuses_what_it_does_not_run() {
         assert!(strata_hip::lfm2::plan_fit(set, 64, 1 << 30).is_ok());
     });
 }
+
+// covers S24-R017 (a refused slot install leaves the device state untouched)
+#[test]
+fn a_slot_refused_on_a_late_layer_writes_nothing() {
+    if skip() {
+        return;
+    }
+    let bytes = common::tiny_lfm2moe_q8(35);
+    with_set(&bytes, |set| {
+        let mut m = HipLfm2::load(fast_hip(), set, 64).unwrap();
+        let toks: Vec<u32> = (0..12).map(|i| (i * 5 + 1) % N_VOCAB as u32).collect();
+        m.prefill(&toks).unwrap();
+        let good = m.slot_state().unwrap();
+        let before = common::state_digest(&good);
+        let mut bad = good.clone();
+        // the last layer with a stored state: a feed-forward layer's cache is empty
+        let n = bad.layers.len();
+        assert!(
+            (0..n)
+                .rev()
+                .any(|i| common::corrupt_layer_state(&mut bad, i)),
+            "premise: a layer holds a state"
+        );
+        assert!(
+            m.install_slot_state(bad).is_err(),
+            "the corrupt slot is refused"
+        );
+        assert_eq!(
+            common::state_digest(&m.slot_state().unwrap()),
+            before,
+            "the refused slot must not write the layers before the failing one"
+        );
+        m.forward(toks[0]).unwrap();
+    });
+}

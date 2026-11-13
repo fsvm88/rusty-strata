@@ -928,3 +928,120 @@ fn a_wide_expert_ffn_fits_the_q8_scratch_qwen4exp() {
     assert!(worst < 1e-1, "worst relative {worst:e}");
     let _ = std::fs::remove_file(&p);
 }
+
+// covers S19-R104 (a refused slot install writes nothing on a split engine)
+#[test]
+fn qwen35moe_refuses_a_late_layer_slot_without_writing() {
+    if hip_or_skip().is_none() {
+        return;
+    }
+    use strata_engine::model::LayerState;
+    let cfg = Cfg35::base(43, Kinds4::a(), GgmlType::Bf16);
+    let p = std::env::temp_dir().join(format!("strata-hip-seq35b-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen35::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let id = set.model_id().to_string();
+    let mut m = HipQwen35::load_split(Hip::open().unwrap(), &set, 16, cfg.n_layer).unwrap();
+    m.prefill(&SEQ[..6]).unwrap();
+    let good = m.slot_state().unwrap();
+    let before = Slot::encode_qwen35(&id, &SEQ[..6], &good, &[]);
+    let mut bad = good.clone();
+    let last = bad.layers.len() - 1;
+    match &mut bad.layers[last] {
+        LayerState::Linear(s) => {
+            assert!(!s.conv.is_empty(), "premise: the last layer holds a state");
+            s.conv.pop();
+        }
+        LayerState::Attn(c) => {
+            let mut k = c.k.to_f32();
+            k.pop();
+            c.k = strata_engine::attention::KvStore::from_f32(
+                strata_engine::attention::KvFormat::F32,
+                &k,
+                1,
+            );
+        }
+        _ => panic!("premise: the fixture's last layer is recurrent or attention"),
+    }
+    assert!(
+        m.install_slot_state(bad).is_err(),
+        "the corrupt slot is refused"
+    );
+    let after = Slot::encode_qwen35(&id, &SEQ[..6], &m.slot_state().unwrap(), &[]);
+    assert_eq!(
+        after, before,
+        "the refused slot must not write the layers before the failing one"
+    );
+    m.forward(SEQ[6]).unwrap();
+    let _ = std::fs::remove_file(&p);
+}
+
+// covers S19-R104 (a refused slot install writes nothing on a split engine; the PLE history is validated first)
+#[test]
+fn qwen4exp_refuses_a_late_layer_or_ple_slot_without_writing() {
+    if hip_or_skip().is_none() {
+        return;
+    }
+    use strata_engine::attention::{KvFormat, KvStore};
+    use strata_engine::model::LayerState;
+    let cfg = Cfg4 {
+        ple_layer: Some(2),
+        ple_type: GgmlType::F32,
+        ..Cfg4::base(83, Kinds4::a(), GgmlType::Bf16)
+    };
+    let p = std::env::temp_dir().join(format!("strata-hip-seq4b-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen4::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let id = set.model_id().to_string();
+    let mask = plan_layers(&set, 16, u64::MAX / 2).unwrap();
+    let mut m = HipQwen4::load_split(Hip::open().unwrap(), &set, 16, &mask).unwrap();
+    m.prefill(&SEQ[..6]).unwrap();
+    let good = m.slot_state().unwrap();
+    let before = Slot::encode_qwen4(&id, &SEQ[..6], &good, &[]);
+
+    // (1) a device layer's state of the wrong width, on the last layer that holds one
+    let mut bad = good.clone();
+    let mut hit = false;
+    for i in (0..bad.layers.len()).rev() {
+        match &mut bad.layers[i] {
+            LayerState::Linear(s) if !s.conv.is_empty() => {
+                s.conv.pop();
+                hit = true;
+                break;
+            }
+            LayerState::Attn(c) if !c.k.is_empty() => {
+                let mut k = c.k.to_f32();
+                k.pop();
+                c.k = KvStore::from_f32(KvFormat::F32, &k, 1);
+                hit = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(hit, "premise: a device layer holds a state");
+    assert!(
+        m.install_slot_state(bad).is_err(),
+        "the corrupt slot is refused"
+    );
+    assert_eq!(
+        Slot::encode_qwen4(&id, &SEQ[..6], &m.slot_state().unwrap(), &[]),
+        before,
+        "the refused slot must not write the layers before the failing one"
+    );
+
+    // (2) a PLE history of the wrong length: the layers are all valid, so a write-as-validate would half-install
+    let mut bad = good.clone();
+    bad.ple_hist.clear();
+    assert!(
+        m.install_slot_state(bad).is_err(),
+        "the PLE history is refused"
+    );
+    assert_eq!(
+        Slot::encode_qwen4(&id, &SEQ[..6], &m.slot_state().unwrap(), &[]),
+        before,
+        "the refused PLE history must not write the device layers"
+    );
+    m.forward(SEQ[6]).unwrap();
+    let _ = std::fs::remove_file(&p);
+}
