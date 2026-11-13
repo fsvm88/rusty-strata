@@ -32,20 +32,32 @@ pub(crate) enum McpRefused {
 }
 
 impl McpRefused {
+    /// The HTTP status this refusal answers with.
+    pub(crate) fn status(&self) -> u16 {
+        match self {
+            Self::NotJson => axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE.as_u16(),
+            Self::ForeignOrigin => axum::http::StatusCode::FORBIDDEN.as_u16(),
+        }
+    }
+
+    /// The refusal's message.
+    pub(crate) fn message(&self) -> &'static str {
+        match self {
+            Self::NotJson => "send application/json",
+            Self::ForeignOrigin => {
+                "MCP tools can be used only from Strata's own page (or an origin in the config's trusted_origins)"
+            }
+        }
+    }
+
     /// The refusal in R020's shape.
     pub(crate) fn response(self) -> Response {
-        match self {
-            Self::NotJson => (
-                axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                axum::Json(json!({"error": {"message": "send application/json"}})),
-            )
-                .into_response(),
-            Self::ForeignOrigin => (
-                axum::http::StatusCode::FORBIDDEN,
-                axum::Json(json!({"error": {"message": "MCP tools can be used only from Strata's own page (or an origin in the config's trusted_origins)"}})),
-            )
-                .into_response(),
-        }
+        (
+            axum::http::StatusCode::from_u16(self.status())
+                .unwrap_or(axum::http::StatusCode::FORBIDDEN),
+            axum::Json(json!({"error": {"message": self.message()}})),
+        )
+            .into_response()
     }
 }
 

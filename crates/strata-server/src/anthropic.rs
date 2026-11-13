@@ -242,6 +242,9 @@ pub struct Encoder {
     open: Option<Open>,
     /// a streamed call (spec S12d-R013 a) has its block open and its pieces are being sent
     streamed: bool,
+    /// reasoning that arrived while a tool call was open: emitted after the call, so the call's input is never
+    /// interrupted by a thinking block (Anthropic allows one open block at a time)
+    deferred: String,
 }
 
 impl Encoder {
@@ -255,6 +258,7 @@ impl Encoder {
             index: -1,
             open: None,
             streamed: false,
+            deferred: String::new(),
         }
     }
 
@@ -289,6 +293,21 @@ impl Encoder {
         ));
     }
 
+    /// Emits reasoning held back while a tool call was open as its own complete thinking block.
+    fn flush_deferred(&mut self, out: &mut Vec<(String, Value)>) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.deferred);
+        self.open_block(
+            Open::Thinking,
+            json!({"type": "thinking", "thinking": "", "signature": ""}),
+            out,
+        );
+        out.push(("content_block_delta".into(), json!({"type": "content_block_delta", "index": self.index, "delta": {"type": "thinking_delta", "thinking": text}})));
+        self.close(out);
+    }
+
     /// Encodes one piece. `call_id` supplies ids for tool calls.
     pub(crate) fn push(
         &mut self,
@@ -298,6 +317,11 @@ impl Encoder {
         let mut out = Vec::new();
         match o {
             Out::Piece(Kind::Reasoning, t) => {
+                if self.open == Some(Open::ToolUse) {
+                    // a model that re-opens  thinking inside an argument: keep the call's input contiguous
+                    self.deferred.push_str(&t);
+                    return out;
+                }
                 if self.open != Some(Open::Thinking) {
                     self.open_block(
                         Open::Thinking,
@@ -332,7 +356,10 @@ impl Encoder {
                 }
             }
             // the pieces carried the whole input (spec S12d-R013 a): the block only closes
-            Out::Call { .. } if std::mem::take(&mut self.streamed) => self.close(&mut out),
+            Out::Call { .. } if std::mem::take(&mut self.streamed) => {
+                self.close(&mut out);
+                self.flush_deferred(&mut out);
+            }
             Out::Call {
                 name, arguments, ..
             } => {
@@ -343,6 +370,7 @@ impl Encoder {
                 );
                 out.push(("content_block_delta".into(), json!({"type": "content_block_delta", "index": self.index,
                     "delta": {"type": "input_json_delta", "partial_json": strata_template::py_json::dumps(&arguments, None, false)}})));
+                self.flush_deferred(&mut out);
             }
             Out::Done {
                 finish,
@@ -352,6 +380,7 @@ impl Encoder {
                 stop_sequence,
                 ..
             } => {
+                self.flush_deferred(&mut out);
                 self.close(&mut out);
                 let stop_reason = if stop_sequence.is_some() {
                     "stop_sequence"
@@ -368,6 +397,7 @@ impl Encoder {
                 out.push(("message_stop".into(), json!({"type": "message_stop"})));
             }
             Out::Failed(m) => {
+                self.flush_deferred(&mut out);
                 self.close(&mut out);
                 out.push((
                     "error".into(),

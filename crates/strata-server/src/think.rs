@@ -109,3 +109,24 @@ impl ThinkSplitter {
         vec![(kind, std::mem::take(&mut self.buf))]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, ThinkSplitter};
+
+    #[test]
+    fn a_think_tag_after_content_opens_reasoning() {
+        let mut t = ThinkSplitter::new(false);
+        let text = "Par \u{3c}think\u{3e} is\u{3c}/think\u{3e} rest";
+        let pieces = t.push(text);
+        let kinds: Vec<(Kind, &str)> = pieces.iter().map(|(k, s)| (*k, s.as_str())).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (Kind::Content, "Par "),
+                (Kind::Reasoning, " is"),
+                (Kind::Content, "rest")
+            ]
+        );
+    }
+}

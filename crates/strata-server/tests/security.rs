@@ -729,6 +729,34 @@ async fn control_endpoints_only_answer_their_own_page() {
     assert_eq!(st, StatusCode::OK, "{body}");
 }
 
+// covers S12h-R005
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_api_key_authorizes_nothing() {
+    let a = app(ServerConfig {
+        api_key: Some(String::new()),
+        ..ServerConfig::default()
+    });
+    for headers in [
+        vec![],
+        vec![("x-api-key", "")],
+        vec![("authorization", "Bearer ")],
+    ] {
+        let (st, _, body) = send(
+            &a,
+            "POST",
+            "/v1/chat/completions",
+            &[vec![JSON], headers].concat(),
+            Some(&chat()),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNAUTHORIZED,
+            "an empty key must not match an empty header: {body}"
+        );
+    }
+}
+
 // covers S12h-R010
 #[tokio::test(flavor = "multi_thread")]
 async fn bodies_past_the_old_two_mib_default_are_read() {

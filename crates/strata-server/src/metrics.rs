@@ -937,6 +937,14 @@ impl Metrics {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Replaces the prompt size a request reports at its end. The MCP loop runs several generations under one
+    /// request; the last round's prompt is the one the client's `usage` describes, and the record must say the same.
+    pub fn set_prompt_tokens(&self, n: usize) {
+        let mut i = self.lock();
+        i.prompt_tokens = n;
+        i.last_prompt_tokens = n;
+    }
+
     /// A request starts waiting for the FIFO.
     pub fn enqueue(&self) {
         let mut i = self.lock();
@@ -1274,12 +1282,15 @@ impl Metrics {
         let mut i = self.lock();
         let now = Instant::now();
         let start = i.started.unwrap_or(now);
-        let first = i.first_token.unwrap_or(now);
-        let (ttft, decode, wall) = (
-            first.duration_since(start).as_secs_f64(),
-            now.duration_since(first).as_secs_f64(),
-            now.duration_since(start).as_secs_f64(),
-        );
+        let wall = now.duration_since(start).as_secs_f64();
+        // a request that never produced a token has no time to first token: counting its whole wall time as TTFT
+        // would make the histogram and totals disagree with the request record (S23-R011)
+        let ttft = i
+            .first_token
+            .map(|first| first.duration_since(start).as_secs_f64());
+        let decode = i
+            .first_token
+            .map_or(0.0, |first| now.duration_since(first).as_secs_f64());
         i.running = i.running.saturating_sub(1);
         i.last_activity = Some(now);
         i.state = "idle";
@@ -1287,9 +1298,11 @@ impl Metrics {
         i.totals.requests += 1;
         i.totals.prompt_tokens += i.prompt_tokens as u64;
         i.totals.output_tokens += completion_tokens as u64;
-        i.totals.prompt_ms += ttft * 1000.0;
+        if let Some(ttft) = ttft {
+            i.totals.prompt_ms += ttft * 1000.0;
+            i.ttft.observe(ttft, 1);
+        }
         i.totals.decode_ms += decode * 1000.0;
-        i.ttft.observe(ttft, 1);
         if completion_tokens > 1 && decode > 0.0 {
             i.itl.observe(
                 decode / (completion_tokens - 1) as f64,
@@ -1299,7 +1312,7 @@ impl Metrics {
         i.e2e.observe(wall, 1);
         let queued = i.strata.queue_s;
         i.strata.duration.observe(queued + wall);
-        if i.first_token.is_some() {
+        if let Some(ttft) = ttft {
             i.strata.prefill.observe(ttft);
             let computed = i.prompt_tokens.saturating_sub(i.strata.reused_now);
             if computed > 0 && ttft > 0.0 {
@@ -1319,7 +1332,7 @@ impl Metrics {
         match outcome {
             Outcome::Completed => {
                 tracing::info!(target: "strata::request", request_id = id, finish, completion_tokens,
-                    prompt_tokens = i.prompt_tokens, ttft_ms = (ttft * 1000.0).round(), seconds = (wall * 1000.0).round() / 1000.0,
+                    prompt_tokens = i.prompt_tokens, ttft_ms = (ttft.unwrap_or(0.0) * 1000.0).round(), seconds = (wall * 1000.0).round() / 1000.0,
                     "request finished");
             }
             Outcome::Disconnected => {
@@ -1345,7 +1358,7 @@ impl Metrics {
                 prompt_tokens: prompt,
                 output_tokens: completion_tokens,
                 finish: finish.to_owned(),
-                ttft_ms: ttft * 1000.0,
+                ttft_ms: ttft.unwrap_or(0.0) * 1000.0,
                 decode_ms: decode * 1000.0,
                 wall_s: wall,
                 finished_at: at,
@@ -1370,12 +1383,12 @@ impl Metrics {
                 completion_tokens,
                 cached_tokens: r.cached,
                 queue_seconds: secs(queued),
-                prefill_seconds: has_token.then(|| secs(ttft)),
+                prefill_seconds: has_token.then(|| secs(ttft.unwrap_or(0.0))),
                 decode_seconds: has_token.then(|| secs(decode)),
                 total_seconds: secs(queued + wall),
-                ttft_seconds: has_token.then(|| secs(queued + ttft)),
-                prefill_tok_s: (has_token && computed > 0 && ttft > 0.0)
-                    .then(|| round1(computed as f64 / ttft)),
+                ttft_seconds: has_token.then(|| secs(queued + ttft.unwrap_or(0.0))),
+                prefill_tok_s: (has_token && computed > 0 && ttft.is_some_and(|t| t > 0.0))
+                    .then(|| round1(computed as f64 / ttft.unwrap_or(1.0))),
                 decode_tok_s,
                 draft_proposed: r.proposed,
                 draft_accepted: r.accepted,
@@ -1838,6 +1851,24 @@ impl Metrics {
 mod tests {
     use super::expert_hit_rate;
     use crate::engine::StepStats;
+
+    // covers S23-R011
+    #[test]
+    fn a_request_without_a_token_has_no_ttft() {
+        use super::{Metrics, Outcome};
+        use std::time::Duration;
+        let m = Metrics::new("mock", 1024);
+        let id = m.begin("/v1/chat/completions", 3);
+        std::thread::sleep(Duration::from_millis(20));
+        m.end(id, "error", 0, Outcome::Error);
+        let j = m.json(false);
+        assert_eq!(j["totals"]["requests"], 1);
+        assert_eq!(
+            j["totals"]["prompt_ms"], 0.0,
+            "a failed request's wall time is not time to first token"
+        );
+        assert_eq!(j["totals"]["decode_ms"], 0.0);
+    }
 
     // covers S23-R018
     #[test]

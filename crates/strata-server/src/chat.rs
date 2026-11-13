@@ -47,6 +47,11 @@ pub(crate) async fn chat_completions(
             }
         };
         if let Err(refusal) = mcp_own_page(&headers, &s) {
+            // record the security refusal in the monitor, like every other error path
+            monitor.error(
+                refusal.status(),
+                &json!({"error": {"message": refusal.message()}}),
+            );
             return Ok(refusal.response());
         }
         hub.wait_ready(std::time::Duration::from_secs(10)).await;

@@ -259,6 +259,59 @@ async fn streamed_tool_use_block_gets_its_input_as_pieces() {
 }
 
 // covers S12d-R013
+#[tokio::test(flavor = "multi_thread")]
+async fn a_think_tag_inside_a_streamed_argument_does_not_split_the_call() {
+    // a model that re-opens  think  inside an argument: Anthropic allows one open block, so a thinking block must
+    // not close the tool_use block in the middle of its input
+    let script = "\u{3c}/think\u{3e}\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\n\"Par \u{3c}think\u{3e} is\u{3c}/think\u{3e}\"\n</parameter>\n</function>\n</tool_call>";
+    let mut b = msg("weather in Paris?");
+    weather_tools(&mut b);
+    b["stream"] = json!(true);
+    let (_, body) = post(
+        &app(Arc::new(MockEngine::new(&[script]))),
+        "/v1/messages",
+        &b,
+        &[],
+    )
+    .await;
+    let ev = events(&body);
+    let tool_start = ev
+        .iter()
+        .position(|(n, v)| n == "content_block_start" && v["content_block"]["type"] == "tool_use")
+        .unwrap_or_else(|| panic!("no tool_use block: {ev:?}"));
+    let index = ev[tool_start].1["index"].clone();
+    let tool_stop = ev
+        .iter()
+        .enumerate()
+        .skip(tool_start + 1)
+        .find(|(_, (n, v))| n == "content_block_stop" && v["index"] == index)
+        .map(|(i, _)| i)
+        .unwrap_or_else(|| panic!("the tool_use block never closed: {ev:?}"));
+    for (i, (n, v)) in ev.iter().enumerate() {
+        if n == "content_block_start" && v["content_block"]["type"] == "thinking" {
+            assert!(
+                i < tool_start || i > tool_stop,
+                "a thinking block interrupted the call: {ev:?}"
+            );
+        }
+        if n == "content_block_delta" && v["delta"]["type"] == "thinking_delta" {
+            assert!(i > tool_stop, "thinking delta inside the call: {ev:?}");
+        }
+    }
+    let args: Value =
+        serde_json::from_str(&partial_json(&ev)).expect("the call's input is valid JSON");
+    assert_eq!(args["city"], "\"Par \"");
+    assert!(
+        ev.iter()
+            .skip(tool_stop)
+            .any(|(n, v)| n == "content_block_delta"
+                && v["delta"]["type"] == "thinking_delta"
+                && v["delta"]["thinking"] == " is"),
+        "the reasoning text is kept after the call: {ev:?}"
+    );
+}
+
+// covers S12d-R013
 // covers S12d-R012
 #[tokio::test(flavor = "multi_thread")]
 async fn streamed_call_cut_by_the_limit_still_ends_as_a_call() {

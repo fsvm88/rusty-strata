@@ -454,6 +454,48 @@ async fn streamed_function_call_arguments_are_deltas() {
 }
 
 // covers S12d-R013
+#[tokio::test(flavor = "multi_thread")]
+async fn a_think_tag_inside_a_streamed_argument_does_not_split_the_call() {
+    // the same case as the Anthropic encoder: a reasoning item must not close the function_call item halfway through
+    // its arguments
+    let script = "\u{3c}/think\u{3e}\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\n\"Par \u{3c}think\u{3e} is\u{3c}/think\u{3e}\"\n</parameter>\n</function>\n</tool_call>";
+    let e = Arc::new(MockEngine::new(&[script]));
+    let req = json!({"input": "weather?", "stream": true, "tools": [serde_json::from_str::<Value>(WEATHER_TOOL).unwrap()]});
+    let (st, body) = post_responses(&app(e), &req).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let evs = events(&body);
+    let added_at = evs
+        .iter()
+        .position(|e| {
+            e["type"] == "response.output_item.added" && e["item"]["type"] == "function_call"
+        })
+        .expect("a function call item");
+    let done_at = evs
+        .iter()
+        .position(|e| e["type"] == "response.function_call_arguments.done")
+        .expect("arguments done");
+    for (i, e) in evs.iter().enumerate() {
+        if e["type"] == "response.output_item.added" && e["item"]["type"] == "reasoning" {
+            assert!(
+                i < added_at || i > done_at,
+                "a reasoning item interrupted the call: {evs:?}"
+            );
+        }
+        if e["type"] == "response.reasoning_text.delta" {
+            assert!(i > done_at, "reasoning delta inside the call: {evs:?}");
+        }
+    }
+    let args: Value =
+        serde_json::from_str(&pieces(&evs)).expect("the call's arguments are valid JSON");
+    assert_eq!(args["city"], "\"Par \"");
+    assert!(
+        evs.iter()
+            .any(|e| e["type"] == "response.reasoning_text.delta" && e["delta"] == " is"),
+        "the reasoning text is kept after the call: {evs:?}"
+    );
+}
+
+// covers S12d-R013
 // covers S12c-R007
 #[tokio::test(flavor = "multi_thread")]
 async fn streamed_custom_input_is_sent_whole_and_namespaces_stay() {

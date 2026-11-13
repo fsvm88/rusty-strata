@@ -479,7 +479,7 @@ async fn the_record_sums_the_cached_tokens_of_every_round() {
                 .take_while(|(p, q)| p == q)
                 .count()
         };
-        (seen[0].ids.len(), lcp(0) + lcp(1))
+        (seen[2].ids.len(), lcp(0) + lcp(1))
     };
     assert!(shared > 0);
     let mut lines = String::new();
@@ -492,7 +492,23 @@ async fn the_record_sums_the_cached_tokens_of_every_round() {
     }
     let r: Value = serde_json::from_str(lines.lines().next().expect("one record")).unwrap();
     assert_eq!(r["cached_tokens"], shared, "{r}");
-    assert_eq!(r["prompt_tokens"], n0, "{r}");
+    assert_eq!(
+        r["prompt_tokens"], n0,
+        "the last round's prompt, as the client sees it: {r}"
+    );
+    // the final SSE chunk reports the same prompt and cached numbers as the record
+    let usage = text
+        .split("\n\n")
+        .filter_map(|frame| frame.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .find_map(|v| v.get("usage").cloned())
+        .expect("the final chunk carries usage");
+    assert_eq!(usage["prompt_tokens"], r["prompt_tokens"], "{usage}");
+    assert_eq!(
+        usage["prompt_tokens_details"]["cached_tokens"], r["cached_tokens"],
+        "{usage}"
+    );
     hub.close().await;
 }
 
@@ -596,6 +612,44 @@ async fn only_from_the_app_s_own_page() {
     .await;
     assert_eq!(st, StatusCode::OK, "{text}");
     assert_eq!(e.seen.lock().unwrap().len(), 1);
+    hub.close().await;
+}
+
+// covers S12g-R020
+// covers S15-R007
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_mcp_request_is_recorded_with_its_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("fake.jsonl");
+    let hub = loop_hub(&[], &log).await;
+    let e = engine(&["</think>\n\nhi"]);
+    let a = router(
+        e,
+        ServerConfig {
+            mcp: Some(hub.clone()),
+            api_monitor: true,
+            // the S12h guard must let the origin through so the handler's own-page rule is what refuses it
+            cors_origins: vec!["http://evil.example".into()],
+            ..ServerConfig::default()
+        },
+    );
+    let (st, _) = post(
+        &a,
+        &chat(true),
+        "application/json",
+        &[("Origin", "http://evil.example")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, v) = get(&a, "/api/requests", &[]).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let records = v["requests"].as_array().expect("the record list");
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0]["http_status"], 403,
+        "the security refusal is in the audit trail: {v}"
+    );
+    assert_eq!(records[0]["state"], "error");
     hub.close().await;
 }
 

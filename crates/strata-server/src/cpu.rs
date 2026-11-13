@@ -870,13 +870,31 @@ impl Engine for CpuEngine {
             .map_err(|e| SlotFail::Failed(e.to_string()))?;
         let slot =
             Slot::decode(&bytes, &w.model_id).map_err(|e| SlotFail::Refused(e.to_string()))?;
+        // a session file with a short logits row would be parked as a full prompt-end snapshot: a later hit would
+        // sample from a truncated distribution (or fail with EmptyVocab) instead of restoring
+        // the model's vocabulary is the embedding's row count (a test tokenizer may report a smaller one)
+        let vocab = w
+            .set
+            .tensor_info("token_embd.weight")
+            .and_then(|t| t.dims.get(1).copied())
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or_else(|| self.tok.vocab_size());
+        if slot.logits.len() != vocab {
+            return Err(SlotFail::Refused(format!(
+                "the saved session has {} logits, the model has {vocab}",
+                slot.logits.len()
+            )));
+        }
         let (ids, logits) = (slot.ids.clone(), slot.logits.clone());
         let state = match &w.model {
             AnyModel::Seq(m) => m.slot_decode(slot).map(AnyState::Seq),
             AnyModel::Qwen4(m) => slot.into_qwen4(m).map(AnyState::Qwen4),
         }
         .map_err(|e| SlotFail::Refused(e.to_string()))?;
-        let size = state.bytes();
+        let size = state
+            .bytes()
+            .saturating_add(ids.len().saturating_mul(4))
+            .saturating_add(logits.len().saturating_mul(4));
         let n = ids.len();
         w.cache
             .lock()
@@ -1009,32 +1027,28 @@ impl Engine for CpuEngine {
         tracing::debug!(target: "strata::cache", reused_tokens = start, prompt_tokens = req.ids.len(),
             mtp = mtp.is_some(), "prefix lookup");
         req.prefill.start(req.ids.len(), start);
-        let snapshot =
-            |st: &AnyState, upto: usize, logits: Option<Vec<f32>>, role: Role, checkpoint: bool| {
-                if !req.checkpoint {
-                    return; // `strata_checkpoint: false`: this request leaves no checkpoint behind (spec S10-R011)
-                }
-                let mut c = cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if checkpoint {
-                    c.insert_checkpoint(
-                        req.ids[..upto].to_vec(),
-                        st.clone(),
-                        logits,
-                        st.bytes(),
-                        role,
-                    );
-                } else {
-                    c.insert_with(
-                        req.ids[..upto].to_vec(),
-                        st.clone(),
-                        logits,
-                        st.bytes(),
-                        role,
-                    );
-                }
-            };
+        let snapshot = |st: &AnyState,
+                        upto: usize,
+                        logits: Option<Vec<f32>>,
+                        role: Role,
+                        checkpoint: bool| {
+            if !req.checkpoint {
+                return; // `strata_checkpoint: false`: this request leaves no checkpoint behind (spec S10-R011)
+            }
+            let mut c = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // the budget must include what the entry retains besides the state: the ids and the prompt-end logits
+            let retained = st
+                .bytes()
+                .saturating_add(upto.saturating_mul(4))
+                .saturating_add(logits.as_ref().map_or(0, |l| l.len() * 4));
+            if checkpoint {
+                c.insert_checkpoint(req.ids[..upto].to_vec(), st.clone(), logits, retained, role);
+            } else {
+                c.insert_with(req.ids[..upto].to_vec(), st.clone(), logits, retained, role);
+            }
+        };
         // The checkpoint schedule (spec S10-R011): the root before the system prompt ends, the periodic points, the
         // opt-in message boundary and tail, and the last turn boundary - a snapshot before that one survives the next
         // request re-rendering the reply; the prompt's own end serves an identical or extended prompt.

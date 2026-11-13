@@ -63,7 +63,6 @@ pub(crate) async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
     let mut rounds = 0usize;
     let mut total_completion = 0usize;
     let mut last_prompt = prepared.ids.len();
-    let mut last_cached = 0usize;
     // summed over the rounds, like the step times, so one record is consistent (S23-R024)
     let mut sum_cached = 0usize;
     let mut first_cached: Option<usize> = None;
@@ -260,7 +259,7 @@ pub(crate) async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
         };
         total_completion += round.completion_tokens;
         last_prompt = round.prompt_tokens;
-        last_cached = round.cached_tokens;
+        metrics.set_prompt_tokens(last_prompt);
         sum_cached += round.cached_tokens;
         first_cached.get_or_insert(round.cached_tokens);
         sum_drafts.0 += round.draft_proposed;
@@ -372,7 +371,7 @@ pub(crate) async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
         let mut last = chunk(json!({}), json!(finish));
         last["usage"] = json!({"prompt_tokens": last_prompt, "completion_tokens": total_completion,
             "total_tokens": last_prompt + total_completion,
-            "prompt_tokens_details": {"cached_tokens": last_cached}});
+            "prompt_tokens_details": {"cached_tokens": sum_cached}});
         let _ = mcp_send(&tx, &cancel, McpOut::Chunk(last)).await;
     }
     let outcome = if error {
@@ -384,6 +383,6 @@ pub(crate) async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
     };
     metrics.set_load_info(engine.load_info());
     metrics.end(mid, finish, total_completion, outcome);
-    metrics.monitor_usage(monitor, last_prompt, total_completion, last_cached);
+    metrics.monitor_usage(monitor, last_prompt, total_completion, sum_cached);
     metrics.monitor_finish(monitor, outcome.as_str());
 }

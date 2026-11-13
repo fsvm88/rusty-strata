@@ -80,9 +80,12 @@ impl Ticket {
     }
 
     /// Like [`Ticket::start`] for work that is not a generation request (slot operations): the wait is not observed,
-    /// so `queue_wait_seconds` counts the same requests as `request_duration_seconds`.
+    /// so `queue_wait_seconds` counts the same requests as `request_duration_seconds`. The queue count still has to
+    /// come down: nothing else calls `begin` for this ticket, and a leaked count turns `busy()` true forever (an
+    /// `/unload` then answers 409 and the idle unloader never runs).
     pub(crate) fn start_unobserved(mut self) {
         self.armed = false;
+        self.metrics.dequeue();
     }
 }
 
@@ -550,4 +553,21 @@ fn tool_schemas(tools: Option<&[Value]>) -> serde_json::Map<String, Value> {
 
 pub(crate) fn call_json(index: usize, id: &str, name: &str, arguments: &Value) -> Value {
     json!({"index": index, "id": id, "type": "function", "function": {"name": name, "arguments": strata_template::py_json::dumps(arguments, None, false)}})
+}
+
+#[cfg(test)]
+mod ticket_tests {
+    use std::sync::Arc;
+
+    use super::Ticket;
+    use crate::metrics::Metrics;
+
+    #[test]
+    fn an_unobserved_ticket_leaves_the_queue() {
+        let m = Arc::new(Metrics::new("mock", 1024));
+        let t = Ticket::new(&m);
+        assert_eq!(m.busy(), (false, 1), "a waiting request is queued");
+        t.start_unobserved();
+        assert_eq!(m.busy(), (false, 0), "the slot operation took it out");
+    }
 }

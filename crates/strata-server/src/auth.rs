@@ -8,6 +8,10 @@ pub(crate) fn authorized(headers: &HeaderMap, state: &AppState) -> Result<(), Ap
     let Some(key) = &state.config.api_key else {
         return Ok(());
     };
+    // an empty key (a config or CLI mistake) must never authorize an empty header: refuse every request instead
+    if key.trim().is_empty() {
+        return Err(ApiError::unauthorized());
+    }
     let given = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())

@@ -811,6 +811,9 @@ pub struct Assembler {
     encrypted: bool,
     /// a function call is open and its arguments are being sent as pieces (spec S12d-R013 b)
     streamed: bool,
+    /// reasoning that arrived while a function call was open: emitted after the call, so its arguments are never
+    /// split by a reasoning item
+    deferred: String,
 }
 
 fn new_id(prefix: &str, n: u64) -> String {
@@ -843,6 +846,7 @@ impl Assembler {
             names: p.names.clone(),
             encrypted: p.encrypted,
             streamed: false,
+            deferred: String::new(),
         }
     }
 
@@ -1000,11 +1004,34 @@ impl Assembler {
         out.push(self.event(name, data));
     }
 
+    /// Emits reasoning held back while a function call was open as its own complete reasoning item.
+    fn flush_deferred(&mut self, out: &mut Vec<Value>) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.deferred);
+        self.close("completed", out);
+        let id = new_id("rs", self.seq);
+        self.open_item(json!({"id": id, "type": "reasoning", "status": "in_progress", "summary": [], "content": [{"type": "reasoning_text", "text": ""}]}), out);
+        self.append("reasoning", "", &text, json!({}), out);
+        self.close("completed", out);
+    }
+
     /// Encodes one piece; `call_id` supplies `call_...` ids.
     pub(crate) fn push(&mut self, o: Out, call_id: &mut dyn FnMut() -> String) -> Vec<Value> {
         let mut out = Vec::new();
         match o {
             Out::Piece(Kind::Reasoning, t) => {
+                if self.open.is_some()
+                    && matches!(
+                        self.item()["type"].as_str(),
+                        Some("function_call") | Some("custom_tool_call")
+                    )
+                {
+                    // a model that re-opens  thinking inside an argument: keep the call's input contiguous
+                    self.deferred.push_str(&t);
+                    return out;
+                }
                 if self.open.is_none_or(|_| self.item()["type"] != "reasoning") {
                     self.close("completed", &mut out);
                     let id = new_id("rs", self.seq);
@@ -1039,6 +1066,7 @@ impl Assembler {
             // the item carries the pieces already sent; its done events follow (spec S12d-R013 b)
             Out::Call { .. } if std::mem::take(&mut self.streamed) => {
                 self.close("completed", &mut out);
+                self.flush_deferred(&mut out);
             }
             Out::Call {
                 name, arguments, ..
@@ -1058,6 +1086,7 @@ impl Assembler {
                     self.append("function_call", "arguments", &args, json!({}), &mut out);
                 }
                 self.close("completed", &mut out);
+                self.flush_deferred(&mut out);
             }
             Out::Done {
                 finish,
@@ -1067,6 +1096,7 @@ impl Assembler {
                 ..
             } => {
                 let length = finish == "length";
+                self.flush_deferred(&mut out);
                 self.close(if length { "incomplete" } else { "completed" }, &mut out);
                 self.response["usage"] = json!({
                     "input_tokens": prompt_tokens, "input_tokens_details": {"cached_tokens": cached_tokens},
