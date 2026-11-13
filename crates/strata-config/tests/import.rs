@@ -14,6 +14,13 @@ const SWIFT: &str = r#"{
 
 // covers S13-R002
 #[test]
+fn a_valueless_flag_does_not_become_the_model_path() {
+    let i = from_upstream_json(r#"{"args": ["--native", "--max-context", "4096"]}"#).unwrap();
+    assert!(!i.toml.contains("model.path"), "{}", i.toml);
+}
+
+// covers S13-R002
+#[test]
 fn a_real_upstream_config_maps_what_we_have_and_warns_about_the_rest() {
     let i = from_upstream_json(SWIFT).unwrap();
     let c = Config::from_toml(&i.toml).unwrap_or_else(|e| panic!("{e}\n{}", i.toml));

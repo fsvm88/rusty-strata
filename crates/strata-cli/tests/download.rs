@@ -22,6 +22,10 @@ struct Behaviour {
     refuse_complete_range: bool,
     /// Send no `Content-Length` (an HTTP/1.0-style close-delimited body).
     omit_length: bool,
+    /// Answer a range with a short chunk and `Content-Range: bytes START-END/*` (no total).
+    omit_total: bool,
+    /// Bytes sent in a 206 body when `omit_total` is set.
+    chunk: Option<usize>,
 }
 
 struct Server {
@@ -91,17 +95,26 @@ fn serve(data: Vec<u8>, b: Behaviour) -> Server {
                 );
                 continue;
             }
-            let body = &data[start..];
+            let end = if b.omit_total {
+                (start + b.chunk.unwrap_or(0)).min(data.len())
+            } else {
+                data.len()
+            };
+            let body = &data[start..end];
             let length = if b.omit_length {
                 String::new()
             } else {
                 format!("content-length: {}\r\n", body.len())
             };
             let head = if start > 0 {
+                let total = if b.omit_total {
+                    "*".to_owned()
+                } else {
+                    data.len().to_string()
+                };
                 format!(
-                    "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes {start}-{}/{}\r\n{length}connection: close\r\n\r\n",
-                    data.len() - 1,
-                    data.len(),
+                    "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes {start}-{}/{total}\r\n{length}connection: close\r\n\r\n",
+                    end.saturating_sub(1),
                 )
             } else {
                 format!("HTTP/1.1 200 OK\r\n{length}connection: close\r\n\r\n")
@@ -235,6 +248,55 @@ fn an_interrupted_download_resumes_with_a_range_request() {
         "the resume names the validator of the bytes it already has"
     );
     assert!(!dir.path().join("tiny.gguf.partial.meta").exists());
+}
+
+// covers S16-R004
+#[test]
+fn a_size_mismatch_removes_the_partial_and_the_meta() {
+    // the path every catalog pull takes: `expected_size` comes from the catalog entry
+    let d = data();
+    let s = serve(d.clone(), Behaviour::default());
+    let dir = tempfile::tempdir().unwrap();
+    let err = pull(
+        &Pull {
+            url: &s.url,
+            dir: dir.path(),
+            file_name: None,
+            sha256: None,
+            reserve_bytes: 0,
+            expected_size: Some(d.len() as u64 + 1),
+        },
+        &mut |_, _| {},
+    )
+    .unwrap_err();
+    assert!(matches!(err, DownloadError::Size { .. }), "{err}");
+    assert!(!dir.path().join("tiny.gguf").exists());
+    assert!(!dir.path().join("tiny.gguf.partial").exists());
+    assert!(!dir.path().join("tiny.gguf.partial.meta").exists());
+}
+
+// covers S16-R004
+#[test]
+fn a_206_without_a_total_is_unverified() {
+    // `Content-Length` of a partial response is not the file size: a short chunk used to be accepted as complete
+    let d = data();
+    let s = serve(
+        d.clone(),
+        Behaviour {
+            omit_total: true,
+            chunk: Some(1000),
+            ..Behaviour::default()
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("tiny.gguf.partial"), &d[..5000]).unwrap();
+    let err = pull_to(dir.path(), &s.url, None).unwrap_err();
+    assert!(
+        matches!(err, DownloadError::Unverified { got: 6000 }),
+        "{err}"
+    );
+    assert!(!dir.path().join("tiny.gguf").exists());
+    assert!(dir.path().join("tiny.gguf.partial").exists());
 }
 
 // covers S16-R004

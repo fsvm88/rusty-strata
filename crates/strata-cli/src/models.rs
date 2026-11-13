@@ -49,8 +49,10 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         let p = e.path();
         let Ok(ft) = e.file_type() else { continue };
         if ft.is_dir() && depth > 0 {
+            // a symlinked directory is not followed: that is how a link loop stays harmless
             walk(&p, depth - 1, out);
-        } else if ft.is_file() && p.extension().is_some_and(|x| x == "gguf") {
+        } else if p.is_file() && p.extension().is_some_and(|x| x == "gguf") {
+            // `file_type` is `lstat`: a symlinked model file is the normal way to keep a large GGUF off $HOME
             out.push(p);
         }
     }

@@ -1203,6 +1203,11 @@ fn pull_plans_confirms_resumes_and_reports_failures() {
     // a slow download: progress, then cancel (which leaves a resumable .partial)
     let (v, is_error) = s.tool(11, "strata_pull", json!({"name": "slow", "confirm": true}));
     assert!(!is_error, "{v}");
+    // the catalog lookup is case-insensitive; the job lookup must be too (a second child would fail on the flock and
+    // report this download as failed)
+    let (same, is_error) = s.tool(17, "strata_pull", json!({"name": "SLOW"}));
+    assert!(!is_error, "{same}");
+    assert_eq!(same["result"], "running", "{same}");
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut progress = None;
     while Instant::now() < deadline {

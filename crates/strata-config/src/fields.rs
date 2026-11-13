@@ -125,7 +125,7 @@ pub(crate) static FIELDS: &[Field] = &[
         "sampling.frequency_penalty",
         Kind::Num(-2.0, Some(2.0), false),
     ),
-    f("sampling.seed", Kind::Int(0, None)),
+    f("sampling.seed", Kind::Int(0, Some(i64::MAX))),
     f("sampling.gumbel", Kind::Bool),
     f("log.level", Kind::Text),
     f("log.format", Kind::Enum(&["text", "json"])),

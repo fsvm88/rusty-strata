@@ -1082,8 +1082,10 @@ impl Mcp {
             .map_err(|e| format!("could not start the download: {e}"))?;
         let pid = child.id();
         let started = now();
+        // the catalog lookup is case-insensitive; the job map must be too, or a differently spelled follow-up
+        // starts a second download and reports the flock failure as this one's result
         self.lock_pulls().insert(
-            entry.name.clone(),
+            pull_key(&entry.name),
             PullJob {
                 child,
                 log: log_path.clone(),
@@ -1106,8 +1108,9 @@ impl Mcp {
     /// The tracked job's state, or `None` when this process is not downloading `name` (S22-R011).
     fn pull_report(&self, name: &str) -> Option<Value> {
         let mut jobs = self.lock_pulls();
+        let key = pull_key(name);
         let (exited, log, started) = {
-            let job = jobs.get_mut(name)?;
+            let job = jobs.get_mut(&key)?;
             (
                 job.child.try_wait().ok().flatten(),
                 job.log.clone(),
@@ -1115,7 +1118,7 @@ impl Mcp {
             )
         };
         if exited.is_some() {
-            jobs.remove(name);
+            jobs.remove(&key);
         }
         let tail = read_tail(&log, 200, LOG_TAIL_BYTES).unwrap_or_default();
         let text = tail.join("\n");
@@ -1164,7 +1167,7 @@ impl Mcp {
     /// Stops a download this process started (S22-R011).
     fn cancel_pull(&self, name: &str) -> Result<Value, String> {
         let mut jobs = self.lock_pulls();
-        let Some(mut job) = jobs.remove(name) else {
+        let Some(mut job) = jobs.remove(&pull_key(name)) else {
             return Err(format!(
                 "no download of {name:?} was started by this server; only downloads it started can be cancelled"
             ));
@@ -1616,6 +1619,11 @@ fn entry_file(e: &catalog::Entry) -> Option<String> {
 /// hostile catalog size cannot wrap the check into "there is room".
 fn needed_with_slack(size_bytes: Option<u64>) -> Option<u64> {
     size_bytes.map(|s| s.saturating_add(1 << 30))
+}
+
+/// The key of the download job map: the catalog's own lookup is case-insensitive, so the map is too.
+fn pull_key(name: &str) -> String {
+    name.to_ascii_lowercase()
 }
 
 /// Ports with a `launch-<port>.log` in the state dir (S22-R014).

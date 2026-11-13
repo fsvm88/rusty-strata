@@ -35,6 +35,23 @@ fn gguf(path: &Path, arch: &str, name: &str, split: Option<u32>) {
 }
 
 // covers S14-R010
+#[test]
+fn a_symlinked_model_file_is_listed() {
+    // `DirEntry::file_type` is `lstat`: a symlink used to be skipped while `launch --model <link>` accepted it
+    let d = tempfile::tempdir().unwrap();
+    gguf(&d.path().join("real/tiny.gguf"), "qwen35moe", "Tiny", None);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        d.path().join("real/tiny.gguf"),
+        d.path().join("linked.gguf"),
+    )
+    .unwrap();
+    let models = list(&[d.path().to_owned()]);
+    assert_eq!(models.len(), 2, "{models:?}");
+    assert!(models.iter().any(|m| m["name"] == "Tiny"), "{models:?}");
+}
+
+// covers S14-R010
 // covers S16-R003
 #[test]
 fn lists_single_and_split_models_and_flags_missing_shards() {

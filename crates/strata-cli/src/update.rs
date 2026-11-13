@@ -344,6 +344,11 @@ fn stage<'a>(step: &'a Step, tmp: PathBuf) -> Result<Staged<'a>, String> {
         ));
     }
     fs::copy(&step.src, &tmp).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    // the rename below must not publish pages the journal has not seen: a power loss could leave a zero-length
+    // binary where the old one was
+    fs::File::open(&tmp)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("cannot flush {}: {e}", tmp.display()))?;
     if step.dst.ends_with("bin/strata") {
         #[cfg(unix)]
         {
@@ -370,6 +375,10 @@ fn install(staged: &mut Staged<'_>) -> Result<(), String> {
     }
     fs::rename(&staged.tmp, &staged.step.dst)
         .map_err(|e| format!("cannot put {} in place: {e}", staged.step.dst.display()))?;
+    if let Some(dir) = staged.step.dst.parent() {
+        // the rename itself must be durable before the command reports success
+        let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    }
     staged.installed = true;
     Ok(())
 }

@@ -71,10 +71,16 @@ pub(crate) fn assets(a: &AssetsArgs) -> Result<(), CliError> {
     let layers = set.get_u64(&format!("{arch}.block_count"));
     let experts = set.get_u64(&format!("{arch}.expert_count"));
     if let (Some(nl), Some(ne)) = (layers, experts) {
-        let n = (nl * ne) as usize;
+        // the counts come from the file: a hostile or corrupt pair used to overflow (panic in debug, wrap to a bogus
+        // profile in release) or ask for a multi-gigabyte `counts` vector
+        let Some((nl32, ne32, n)) = profile_cells(nl, ne) else {
+            return Err(CliError::Usage(format!(
+                "{}: {nl} x {ne} (layer, expert) cells is not a plausible expert profile",
+                a.model.display()
+            )));
+        };
         let counts = vec![1u64; n];
-        let profile =
-            strata_engine::expert_plan::Profile::from_counts(nl as u32, ne as u32, 0, &counts);
+        let profile = strata_engine::expert_plan::Profile::from_counts(nl32, ne32, 0, &counts);
         let path = a.out.join("expert-profile.bin");
         std::fs::write(&path, profile.to_bytes())?;
         println!(
@@ -87,4 +93,27 @@ pub(crate) fn assets(a: &AssetsArgs) -> Result<(), CliError> {
         println!("no expert-profile.bin: {} has no expert_count", arch);
     }
     Ok(())
+}
+
+/// `(layers, experts, cells)` of an expert profile, or `None` when the file's counts are not a plausible profile.
+fn profile_cells(nl: u64, ne: u64) -> Option<(u32, u32, usize)> {
+    let cells = nl
+        .checked_mul(ne)
+        .filter(|&n| n > 0 && n <= 1_048_576)
+        .and_then(|n| usize::try_from(n).ok())?;
+    Some((u32::try_from(nl).ok()?, u32::try_from(ne).ok()?, cells))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::profile_cells;
+
+    #[test]
+    fn an_implausible_profile_is_refused_instead_of_allocating() {
+        assert_eq!(profile_cells(4, 8), Some((4, 8, 32)));
+        assert_eq!(profile_cells(u64::MAX, u64::MAX), None);
+        assert_eq!(profile_cells(10_000, 10_000), None);
+        assert_eq!(profile_cells(0, 8), None);
+        assert_eq!(profile_cells(u32::MAX as u64 + 1, 1), None);
+    }
 }

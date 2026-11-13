@@ -83,10 +83,10 @@ fn set(doc: &mut DocumentMut, key: &str, v: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Takes `--flag VALUE` out of an upstream `args` list.
+/// Takes `--flag VALUE` out of an upstream `args` list. A following token that is itself a flag is not a value.
 fn arg<'a>(args: &'a [Value], flag: &str) -> Option<&'a str> {
     let i = args.iter().position(|a| a.as_str() == Some(flag))?;
-    args.get(i + 1)?.as_str()
+    args.get(i + 1)?.as_str().filter(|v| !v.starts_with("--"))
 }
 
 /// Imports an upstream JSON run config.

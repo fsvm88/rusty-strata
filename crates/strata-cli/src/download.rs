@@ -263,7 +263,9 @@ pub fn pull(
     let mut have = file.metadata()?.len();
     let mut retried = false;
     let mut stale_retried = false;
-    let (total, done) = loop {
+    // `total` is the best guess for progress/preflight; `known` is the size the server actually stated, and only
+    // that may certify the body complete (a `Content-Length` on a partial response is not the file size)
+    let (total, known, done) = loop {
         let mut req = agent.get(p.url);
         if have > 0 {
             req = req.header("Range", format!("bytes={have}-"));
@@ -311,11 +313,16 @@ pub fn pull(
                     stored = now;
                     write_validator(&meta, stored.as_deref())?;
                 }
+                let known = total;
                 let total = total.or_else(|| length.map(|l| l + have));
                 preflight(p, total, have)?;
                 file.seek(SeekFrom::Start(have))?;
                 let mut reader = resp.into_body().into_reader();
-                break (total, copy(&mut reader, &mut file, have, total, progress)?);
+                break (
+                    total,
+                    known,
+                    copy(&mut reader, &mut file, have, total, progress)?,
+                );
             }
             200 => {
                 // the server ignored the range (or there was none): start from the beginning. Check the space first:
@@ -326,7 +333,11 @@ pub fn pull(
                 file.set_len(0)?;
                 file.seek(SeekFrom::Start(0))?;
                 let mut reader = resp.into_body().into_reader();
-                break (length, copy(&mut reader, &mut file, 0, length, progress)?);
+                break (
+                    length,
+                    length,
+                    copy(&mut reader, &mut file, 0, length, progress)?,
+                );
             }
             416 if !retried => {
                 // our part does not fit the file: it is either whole already or wrong
@@ -346,7 +357,7 @@ pub fn pull(
                     continue;
                 }
                 if total == Some(have) {
-                    break (total, have);
+                    break (total, total, have);
                 }
                 retried = true;
                 have = 0;
@@ -355,7 +366,7 @@ pub fn pull(
             s => return Err(DownloadError::Status(s)),
         }
     };
-    if let Some(t) = total
+    if let Some(t) = known
         && done != t
     {
         return Err(DownloadError::Truncated {
@@ -363,9 +374,10 @@ pub fn pull(
             expected: t,
         });
     }
-    // A close-delimited body has no length: EOF looks the same whether the file ended or the connection did. Without a
-    // size or digest the bytes cannot be verified, so this is an error, not a "downloaded" model file.
-    if total.is_none() && p.expected_size.is_none() && p.sha256.is_none() {
+    // A close-delimited body (or a partial response without a total) has no verified size: EOF looks the same whether
+    // the file ended or the connection did. Without a size or digest the bytes cannot be verified, so this is an
+    // error, not a "downloaded" model file.
+    if known.is_none() && p.expected_size.is_none() && p.sha256.is_none() {
         return Err(DownloadError::Unverified { got: done });
     }
     file.flush()?;

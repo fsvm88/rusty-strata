@@ -498,11 +498,17 @@ pub fn write_config(path: &Path, edits: &[Edit], now: SystemTime) -> Result<Writ
     tmp_name.push(".tune-tmp");
     let tmp = PathBuf::from(tmp_name);
     fs::write(&tmp, &new).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    fs::File::open(&tmp)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("cannot flush {}: {e}", tmp.display()))?;
     let mode = fs::metadata(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
         .permissions();
     fs::set_permissions(&tmp, mode).map_err(|e| format!("{}: {e}", tmp.display()))?;
     fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+    if let Some(dir) = path.parent() {
+        let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    }
     Ok(Written {
         config: path.to_path_buf(),
         backup: Some(backup),

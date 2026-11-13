@@ -434,6 +434,13 @@ fn key_files_must_not_be_readable_by_others_and_keys_can_come_from_env() {
     let (_d2, p2) = file("[server]\nport = 1\n");
     std::fs::set_permissions(&p2, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(ConfigFile::open(&p2).unwrap().warnings().is_empty());
+    // MCP headers are the more likely place for a third-party token: the same warning must fire
+    let (_d3, p3) = file(
+        "[mcp.servers.x]\nurl = \"https://host/mcp\"\n[mcp.servers.x.headers]\nAuthorization = \"Bearer t\"\n",
+    );
+    std::fs::set_permissions(&p3, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let w = ConfigFile::open(&p3).unwrap().warnings();
+    assert!(w.iter().any(|m| m.contains("chmod 600")), "{w:?}");
     // api_key_env
     let c = Config::from_toml("[server]\napi_key_env = \"MY_KEY\"\n").unwrap();
     assert_eq!(

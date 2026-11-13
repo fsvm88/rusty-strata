@@ -151,10 +151,11 @@ pub fn mask_key(key: &str) -> String {
     format!("{head}…{tail}")
 }
 
-/// One plain `GET /health`; true on an HTTP 200 answer. No HTTP client needed.
+/// One plain `GET /health`; true only when a Strata server answers (HTTP 200 with `"service":"strata"`). No HTTP
+/// client needed.
 #[must_use]
 pub fn health_ok(host: &str, port: u16) -> bool {
-    use std::io::Write;
+    use std::io::{Read, Write};
     let host = if host == "0.0.0.0" { "127.0.0.1" } else { host };
     let Ok(mut s) = std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::new(host.parse().unwrap_or([127, 0, 0, 1].into()), port),
@@ -168,8 +169,20 @@ pub fn health_ok(host: &str, port: u16) -> bool {
     {
         return false;
     }
-    let mut head = [0u8; 12];
-    s.read_exact(&mut head).is_ok() && head.ends_with(b" 200") || head.starts_with(b"HTTP/1.1 200")
+    // a foreign service on the port can answer 200 too: require the body this server writes, not just the status
+    let mut buf = Vec::new();
+    let _ = s.take(64 << 10).read_to_end(&mut buf);
+    let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = &buf[..split];
+    if !head.starts_with(b"HTTP/1.1 200") && !head.starts_with(b"HTTP/1.0 200") {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(&buf[split + 4..])
+        .ok()
+        .and_then(|v| v["service"].as_str().map(|s| s == "strata"))
+        .unwrap_or(false)
 }
 
 /// The directory for run state: `$XDG_RUNTIME_DIR/strata`, else `~/.local/state/strata`.
@@ -180,4 +193,42 @@ pub fn default_state_dir(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     }
     let home = env("HOME").unwrap_or_else(|| "/tmp".into());
     PathBuf::from(home).join(".local/state/strata")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::health_ok;
+
+    /// One fake HTTP response per connection, on a thread that exits after the first accept.
+    fn once(body: &'static str) -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut s, _)) = l.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn a_plain_200_is_not_a_strata_health_answer() {
+        // a foreign service on the port used to satisfy the readiness probe
+        assert!(!health_ok("127.0.0.1", once(r#"{"ok":true}"#)));
+        assert!(!health_ok(
+            "127.0.0.1",
+            once(r#"{"status":"ok","service":"other"}"#)
+        ));
+        assert!(health_ok(
+            "127.0.0.1",
+            once(r#"{"status":"ok","service":"strata","model":"m"}"#)
+        ));
+    }
 }

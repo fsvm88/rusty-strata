@@ -58,7 +58,15 @@ impl ConfigFile {
     #[must_use]
     pub fn warnings(&self) -> Vec<String> {
         let mut w = Vec::new();
-        if self.config.server.api_key.is_some() && self.mode & 0o077 != 0 {
+        // MCP headers and env carry third-party tokens just as often as `server.api_key` does
+        let mcp_secret = self.config.mcp.servers.values().any(|s| {
+            !s.headers.is_empty()
+                || !s.env.is_empty()
+                || s.args
+                    .iter()
+                    .any(|a| a.to_ascii_lowercase().contains("key="))
+        });
+        if (self.config.server.api_key.is_some() || mcp_secret) && self.mode & 0o077 != 0 {
             w.push(format!(
                 "{} holds an API key and is readable by other users (mode {:o}); run chmod 600 on it",
                 self.path.display(),

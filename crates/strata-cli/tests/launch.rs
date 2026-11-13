@@ -32,6 +32,21 @@ fn wanted(port: u16, model: &str) -> Wanted {
 
 // covers S14-R012
 #[test]
+fn a_reused_pid_with_another_start_time_is_not_our_server() {
+    // the guard that stops `stop()` from signalling an unrelated process after a pid wraps around
+    let d = tempfile::tempdir().unwrap();
+    let pid = std::process::id();
+    let v = json!({"pid": pid, "port": 8082, "host": "127.0.0.1", "access": "local",
+        "model": "/m/a.gguf", "context": 8192, "api_key": null, "started_at": 1_700_000_000,
+        "proc_start": 1});
+    let p = d.path().join("launch-8082.json");
+    std::fs::write(&p, v.to_string()).unwrap();
+    assert!(read_all(d.path(), &|_| true).is_empty());
+    assert!(!p.exists(), "the stale record is removed");
+}
+
+// covers S14-R012
+#[test]
 fn state_round_trips_atomically_and_privately() {
     let d = tempfile::tempdir().unwrap();
     let mut s = state(8080, std::process::id());

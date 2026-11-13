@@ -418,6 +418,25 @@ fn await_record(client: &Client, before: u64) -> Result<Value, String> {
     Ok(last)
 }
 
+/// The finished records newer than `before_id`, newest first (the server pushes a record at request start and rewrites
+/// it at the end, so a running record must not be read as this repetition's result).
+fn finished_since(after: &Value, before_id: u64) -> Vec<&Value> {
+    after["requests"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|r| {
+                    r["id"].as_u64().is_some_and(|id| id > before_id)
+                        && matches!(
+                            r["state"].as_str(),
+                            Some("completed" | "disconnected" | "error")
+                        )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Runs the plan against the server at `client` (S14-R026). Repetitions are sequential.
 ///
 /// # Errors
@@ -436,6 +455,11 @@ pub fn run(client: &Client, url: &str, plan: &Plan) -> Result<UrlReport, String>
         }
         let before_n = count(&before, &["totals", "requests"]);
         let before_reused = count(&before, &["totals", "reused"]);
+        let before_id = before["requests"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|r| r["id"].as_u64())
+            .unwrap_or(0);
         let streamed = client.chat(
             &model,
             &prompt_text(rep, plan.prompt_tokens),
@@ -443,7 +467,10 @@ pub fn run(client: &Client, url: &str, plan: &Plan) -> Result<UrlReport, String>
         )?;
         let after = await_record(client, before_n)?;
         let after_n = count(&after, &["totals", "requests"]);
-        let newest = after["requests"].get(0);
+        let finished = finished_since(&after, before_id);
+        // only this repetition's record may feed the numbers: a second finished request means contention, and a
+        // still-running one is not an answer at all
+        let newest = (finished.len() == 1).then(|| finished[0]);
         let path = newest.and_then(|r| r["path"].as_str());
         let attribution = attribution(before_n, after_n, path);
         let (prompt_tokens, output_tokens, ttft_s, decode_s, finish, cached) =
@@ -501,6 +528,23 @@ mod tests {
             client_total_s: ttft + decode + 0.02,
             attribution: attr,
         }
+    }
+
+    #[test]
+    fn only_finished_records_newer_than_the_baseline_count() {
+        // a record still running (a foreign request started after ours) is not an answer
+        let after = serde_json::json!({"requests": [
+            {"id": 6, "path": "/v1/chat/completions", "state": "running"},
+            {"id": 5, "path": "/v1/chat/completions", "state": "completed"}]});
+        let finished = finished_since(&after, 4);
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0]["id"], 5);
+        assert_eq!(finished_since(&after, 5).len(), 0);
+        // two finished records after ours are contention, not one of them
+        let after = serde_json::json!({"requests": [
+            {"id": 7, "path": "/v1/chat/completions", "state": "completed"},
+            {"id": 6, "path": "/v1/chat/completions", "state": "completed"}]});
+        assert_eq!(finished_since(&after, 4).len(), 2);
     }
 
     #[test]
