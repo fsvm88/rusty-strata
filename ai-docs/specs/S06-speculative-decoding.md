@@ -279,3 +279,7 @@ A builder in `crates/strata-engine/tests/common` that writes a `qwen4exp-mtp` GG
 - **O6** (partly answered: `rt/draft_vocab.bin` is raw int32, 106,299 unique ids, all below the 248,320 vocabulary, read the way upstream's `mtp.cpp` reads it; no subset implemented, the Part B gate was not met) Draft head subset: which of `rt/draft_vocab.bin` (106,299 ids) and `data/draft_vocab_en.bin` (quoted as 40K) the engine should use, and whether a subset changes greedy drafts only (it does, by construction; S06-R001 covers it).
 - **O7** The argmax tie rule of upstream's greedy head and the top-10 tie order (both `[UNVERIFIED]`; drafts only).
 - **O8** Whether the MTP weights are meaningful for the Swift pack (see "Open issue").
+
+## Hardening
+
+- A draft chain is capped at `MAX_DRAFT` (16, the same ceiling as the config) in `LookupDrafter::new`, `draft_upto` and MTP's `propose_detailed`; the lookup slice uses `saturating_add`. A `--lookup-draft` value near `usize::MAX` used to overflow `at + max` (panic) or allocate/hang for a huge value (`strata-engine/tests/speculate.rs`).
