@@ -218,7 +218,8 @@ pub(crate) fn split(seq: Seq, text: &str) -> Vec<&str> {
 }
 
 /// The ranges of the explicit letter class in the first `deepseek-llm` word regex beyond `A-Za-z`, sorted (llama-vocab.cpp,
-/// `LLAMA_VOCAB_PRE_TYPE_DEEPSEEK_LLM`; the test `llm_letter_class_is_the_source_class` re-derives them from the source text).
+/// `LLAMA_VOCAB_PRE_TYPE_DEEPSEEK_LLM`). Re-derived from that source text by hand and exercised by the
+/// `pretok_seq.json` corpus; a standalone test would need the upstream checkout, which is not a test dependency.
 const LLM_LETTERS: [(u32, u32); 85] = [
     (0xb5, 0xb5),
     (0xc0, 0xd6),

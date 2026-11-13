@@ -92,9 +92,11 @@ impl SpecialTokens {
                 eos.push(id);
             }
         }
-        // absent: llama.cpp's default is true for SPM (`llama-vocab.cpp` L2429), false for BPE (S02-R040)
+        // absent: the tokenizer's own default (SPM true; per pre-tokenizer for BPE, `llama-bpe` true, S02-R040)
         let add_bos = match set.get(ADD_BOS) {
-            None => tok.is_sentencepiece(),
+            // Gemma 4 forces it on even when the file says off (llama.cpp PR 21500), as `Tokenizer::from_gguf` does
+            _ if set.get_str("tokenizer.ggml.model") == Some("gemma4") => true,
+            None => tok.add_bos_id().is_some(),
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err(bad(ADD_BOS, "expected a boolean")),
         };

@@ -2,8 +2,8 @@
 //!
 //! Gated: set `STRATA_TEST_SPM_GGUF` to that file (the file is not committed; it ships with llama.cpp, MIT). Without the
 //! variable the test prints SKIP and passes. The golden is `testdata/tokenizer/spm_real.json` (made by
-//! `tools/oracle/gen_spm_synth.py --real`, from `tokenize_batch.c` on the same file). The file's size and the vocabulary
-//! size are checked before comparing, so the golden cannot be applied to another file silently.
+//! `tools/oracle/gen_spm_synth.py --real`, from `tokenize_batch.c` on the same file). The file's size and sha256 are
+//! checked before comparing, so the golden cannot be applied to another file silently.
 #![allow(missing_docs)]
 
 use std::path::PathBuf;
@@ -27,9 +27,17 @@ fn ids_match_llama_cpp_on_its_own_spm_vocabulary() {
         .unwrap(),
     )
     .unwrap();
+    let bytes = std::fs::read(&path).unwrap();
     assert_eq!(
-        std::fs::metadata(&path).unwrap().len(),
+        bytes.len() as u64,
         golden["provenance"]["gguf_bytes"].as_u64().unwrap(),
+        "the file is not the one the golden was made from"
+    );
+    use sha2::{Digest, Sha256};
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    assert_eq!(
+        sha,
+        golden["provenance"]["gguf_sha256"].as_str().unwrap(),
         "the file is not the one the golden was made from"
     );
     let set = GgufSet::open(&path).expect("real SPM GGUF");

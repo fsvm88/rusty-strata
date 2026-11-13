@@ -117,7 +117,6 @@ fn gguf_with_bos(tag: &str, pre: &str) -> PathBuf {
         ("tokenizer.ggml.merges".to_owned(), Value::Array(vec![])),
         ("tokenizer.ggml.pre".to_owned(), Value::Str(pre.to_owned())),
         ("tokenizer.ggml.bos_token_id".to_owned(), Value::U32(5)),
-        ("tokenizer.ggml.add_bos_token".to_owned(), Value::Bool(true)),
     ];
     let dir = std::env::temp_dir().join(format!("strata-tok-registry-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -137,16 +136,19 @@ fn glm4_splits_as_llama_bpe_and_names_both_spellings() {
     let spec = registry().iter().find(|s| s.name == "glm4").unwrap();
     assert_eq!(spec.aliases, ["chatglm-bpe"]);
     // llama.cpp keeps the defaults for this type: no ignore_merges, clean_up_tokenization_spaces on
-    assert!(!spec.ignore_merges && spec.clean_spaces && spec.no_bos);
+    assert!(!spec.ignore_merges && spec.clean_spaces && !spec.add_bos);
 }
 
 // covers S02-R049
 #[test]
-fn glm4_drops_the_files_bos_id_and_other_types_keep_it() {
+fn the_bos_id_is_kept_and_the_add_bos_default_follows_the_pre_tokenizer() {
+    // glm4: the file's BOS is kept (llama.cpp's key loop runs after the type's `special_bos_id = NULL`); the BPE
+    // default for this type adds no BOS
     let p = gguf_with_bos("bos_glm4", "glm4");
     let t = load(&p).unwrap();
-    assert_eq!(t.bos_id(), None);
+    assert_eq!(t.bos_id(), Some(5));
     assert_eq!(t.add_bos_id(), None);
+    // llama-bpe adds BOS by default even without `tokenizer.ggml.add_bos_token` (`llama-vocab.cpp:2185`)
     let p2 = gguf_with_bos("bos_llama", "llama-bpe");
     let t2 = load(&p2).unwrap();
     assert_eq!(t2.bos_id(), Some(5));

@@ -17,6 +17,8 @@ const TYPE_NORMAL: i32 = 1;
 const TYPE_UNKNOWN: i32 = 2;
 const TYPE_CONTROL: i32 = 3;
 const TYPE_USER_DEFINED: i32 = 4;
+const TYPE_UNUSED: i32 = 5;
+const TYPE_BYTE: i32 = 6;
 
 const K_MODEL: &str = "tokenizer.ggml.model";
 const K_TOKENS: &str = "tokenizer.ggml.tokens";
@@ -314,19 +316,23 @@ impl Tokenizer {
                 .filter(|&x| x < n)
                 .map(|x| x as u32)
         };
-        // `glm4` clears the BOS id in llama.cpp (the file still carries one)
-        let no_bos = model == "gpt2"
-            && set
+        t.bos = id_in_vocab(K_BOS);
+        t.eos = id_in_vocab(K_EOS);
+        // A non-boolean value keeps the default here; `SpecialTokens::from_gguf` reports it (S02-R020). The default
+        // follows llama.cpp: SentencePiece adds BOS, each BPE pre-tokenizer has its own default (`llama-bpe` adds it,
+        // `llama-vocab.cpp:2185`), and Gemma 4 forces it on even when the file says off (PR 21500).
+        let default_add_bos = match model {
+            "gemma4" | "llama" => true,
+            "gpt2" => set
                 .get_str(K_PRE)
                 .and_then(crate::registry::lookup)
-                .is_some_and(|s| s.no_bos);
-        t.bos = if no_bos { None } else { id_in_vocab(K_BOS) };
-        t.eos = id_in_vocab(K_EOS);
-        // a non-boolean value keeps the default here; `SpecialTokens::from_gguf` reports it (S02-R020)
+                .is_some_and(|s| s.add_bos),
+            _ => false,
+        };
         t.add_bos = match set.get(K_ADD_BOS) {
-            _ if model == "gemma4" => true, // llama.cpp forces it for Gemma 4 (PR 21500)
+            _ if model == "gemma4" => true,
             Some(Value::Bool(b)) => *b,
-            _ => t.is_sentencepiece(),
+            _ => default_add_bos,
         };
         Ok(t)
     }
@@ -573,6 +579,24 @@ impl Tokenizer {
                 self.token_type(id) == 6,
             ))),
             Kind::Bpe(b) => {
+                // llama.cpp's BPE piece (llama-vocab.cpp:3711-3733): a special (or unsupported) token is its raw text,
+                // a BYTE token is the one byte its `<0xXX>` text names, and a NORMAL token is byte-decoded.
+                if matches!(
+                    self.vocab.types[i],
+                    TYPE_CONTROL | TYPE_UNKNOWN | TYPE_USER_DEFINED | TYPE_UNUSED
+                ) {
+                    return Ok(Cow::Borrowed(self.token_str(id).as_bytes()));
+                }
+                if self.vocab.types[i] == TYPE_BYTE {
+                    let byte = self
+                        .token_str(id)
+                        .strip_prefix("<0x")
+                        .and_then(|r| r.strip_suffix('>'))
+                        .filter(|h| h.len() == 2)
+                        .and_then(|h| u8::from_str_radix(h, 16).ok())
+                        .ok_or(TokError::NotByteToken(id))?;
+                    return Ok(Cow::Owned(vec![byte]));
+                }
                 if !b.byte_ok[i] {
                     return Err(TokError::NotByteToken(id));
                 }
@@ -746,9 +770,24 @@ fn padded_types(tokens: &[String], types: Option<Vec<i32>>, strict: bool) -> Res
     }
 }
 
+/// Texts llama.cpp marks USER_DEFINED after load (its gpt-oss harmony workaround, `llama-vocab.cpp:2920-2929`).
+const HARMONY_TEXTS: [&str; 4] = ["<|channel|>", "<|message|>", "<|start|>", "<|constrain|>"];
+
 /// Builds the shared vocabulary: text arena, id map, the special literals (types in `specials`, USER_DEFINED also in
 /// `always`), longest first.
-fn build_vocab(tokens: &[String], types: Vec<i32>, specials: &[i32]) -> Result<Vocab> {
+///
+/// The token types are first rewritten the way llama.cpp does after loading a file (`llama-vocab.cpp:2883-2937`): a
+/// token whose text is an end-of-generation literal becomes CONTROL (so it is skipped without `parse_special`, and it
+/// is no longer in the always-matched USER_DEFINED set), and the harmony literals become USER_DEFINED (so they are
+/// matched even without `parse_special`).
+fn build_vocab(tokens: &[String], mut types: Vec<i32>, specials: &[i32]) -> Result<Vocab> {
+    for (i, t) in tokens.iter().enumerate() {
+        if crate::special::EOG_TEXTS.contains(&t.as_str()) {
+            types[i] = TYPE_CONTROL;
+        } else if HARMONY_TEXTS.contains(&t.as_str()) {
+            types[i] = TYPE_USER_DEFINED;
+        }
+    }
     let n_tokens = u32::try_from(tokens.len()).map_err(|_| TokError::TooLarge)?;
     let mut text = String::new();
     let mut offsets = Vec::with_capacity(tokens.len() + 1);
