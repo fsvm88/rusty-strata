@@ -451,6 +451,9 @@ impl Tokenizer {
         let mut prev: Vec<u32> = (0..n32).map(|i| i.wrapping_sub(1)).collect();
         next[n - 1] = NONE;
         let mut alive = vec![true; n];
+        // Each live symbol is a contiguous run of the piece starting at its own index; a merge to an id the vocabulary
+        // lacks keeps the run so the final symbol can be emitted as its byte tokens (llama.cpp's fallback).
+        let mut lens = vec![1usize; n];
         // (rank, position, left, right): lowest rank first, leftmost among equal ranks
         let mut heap: BinaryHeap<Reverse<(u32, u32, u32, u32)>> = BinaryHeap::new();
         let push = |heap: &mut BinaryHeap<_>, i: usize, j: u32, syms: &[u32]| {
@@ -473,12 +476,10 @@ impl Tokenizer {
             if !alive[i] || j == NONE || syms[i] != l || syms[j as usize] != r {
                 continue; // stale entry: one of the symbols has merged since it was pushed
             }
-            let merged = b.merges[&(l, r)].1;
-            if merged == NONE {
-                let (x, y) = (self.token_str(l), self.token_str(r));
-                return Err(TokError::NotInVocab(format!("{x}{y}")));
-            }
-            syms[i] = merged;
+            // `NONE` means the concatenation is not a token: llama.cpp merges by rank anyway and decomposes the final
+            // symbol into byte tokens below, so the merge must not abort the encode here.
+            syms[i] = b.merges[&(l, r)].1;
+            lens[i] += lens[j as usize];
             alive[j as usize] = false;
             let k = next[j as usize];
             next[i] = k;
@@ -498,11 +499,21 @@ impl Tokenizer {
                 continue;
             }
             if syms[i] == NONE {
-                return Err(TokError::NotInVocab(
-                    "<single character missing from the vocabulary>".to_owned(),
-                ));
+                // the final symbol is not a vocabulary entry: one byte token per byte, as llama.cpp's BPE arm does
+                for &byte in &piece.as_bytes()[i..i + lens[i]] {
+                    let id = b.byte_ids[usize::from(byte)];
+                    if id == NONE {
+                        // llama.cpp would silently drop this byte; an incomplete byte alphabet is a broken vocabulary,
+                        // and dropping text is worse than naming it
+                        return Err(TokError::NotInVocab(format!(
+                            "byte 0x{byte:02x} of a merged symbol is missing from the vocabulary"
+                        )));
+                    }
+                    out.push(id);
+                }
+            } else {
+                out.push(syms[i]);
             }
-            out.push(syms[i]);
             let nx = next[i];
             if nx == NONE {
                 break;
@@ -547,8 +558,9 @@ impl Tokenizer {
     /// match. No BOS/EOS is added (see [`Self::add_bos_id`]).
     ///
     /// # Errors
-    /// [`TokError::NotInVocab`] when the BPE merge table yields a symbol the vocabulary lacks; for SPM,
-    /// [`TokError::NoByteFallback`] when a character has no byte token.
+    /// [`TokError::NotInVocab`] only when a byte of a merged symbol has no byte token (a broken vocabulary; llama.cpp
+    /// silently drops it); a merge whose concatenation is not itself a token falls back to the byte tokens, as in
+    /// llama.cpp. For SPM, [`TokError::NoByteFallback`] when a character has no byte token.
     pub fn encode(&self, text: &str, parse_special: bool) -> Result<Vec<u32>> {
         self.encode_with_plain(text, parse_special, &[])
     }

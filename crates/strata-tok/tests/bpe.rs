@@ -188,13 +188,17 @@ fn unknown_pre_tokenizer_is_an_error() {
 
 // covers S02-R006
 #[test]
-fn bpe_result_outside_vocab_is_an_error() {
-    // merge "a b" exists but "ab" is not a token
+fn a_merged_symbol_outside_the_vocabulary_falls_back_to_its_bytes() {
+    // merge "a b" exists but "ab" is not a token: llama.cpp still merges by rank and emits the byte tokens
     let t = tok(&[], &["a b"], None);
-    assert!(matches!(
-        t.encode("ab", false),
-        Err(TokError::NotInVocab(_))
-    ));
+    let (a, b) = (id(&t, "a"), id(&t, "b"));
+    assert_eq!(t.encode("ab", false).unwrap(), vec![a, b]);
+    // the unknown symbol keeps its length when the piece continues: "abc" -> the failed "ab" merges, then "c"
+    let c = id(&t, "c");
+    assert_eq!(t.encode("abc", false).unwrap(), vec![a, b, c]);
+    // without any merge the ordinary path is unchanged
+    let plain = tok(&[], &[], None);
+    assert_eq!(plain.encode("ab", false).unwrap(), vec![a, b]);
 }
 
 // covers S02-R007
