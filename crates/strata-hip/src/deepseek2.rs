@@ -17,7 +17,7 @@ use strata_gguf::GgufSet;
 use crate::chunk::view;
 use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
 use crate::mla::per_head;
-use crate::shared_impl::rows_prefill_fn;
+use crate::shared_impl::{rows_prefill_fn, whole_model_accessors};
 use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
 
 /// A query projection: plain (the lite variant) or low-rank.
@@ -785,41 +785,16 @@ impl<'a> HipDeepseek2<'a> {
         })
     }
 
-    /// The layers on the device.
-    #[must_use]
-    pub fn device_layers(&self) -> usize {
-        self.layers.len()
-    }
-
-    /// The layers of the model.
-    #[must_use]
-    pub fn total_layers(&self) -> usize {
-        self.cpu.hp.n_layer
-    }
-
-    /// The CPU engine (the tail layers, the head, the hyperparameters).
-    #[must_use]
-    pub fn cpu(&self) -> &Deepseek2<'a> {
-        &self.cpu
-    }
-
-    /// The device.
-    #[must_use]
-    pub fn hip(&self) -> &Hip {
-        &self.hip
-    }
+    whole_model_accessors!(
+        Deepseek2<'a>,
+        "The CPU engine (the tail layers, the head, the hyperparameters)."
+    );
 
     /// The token rows of one prefill chunk: 16, or 256 when fast mode runs the experts as grouped tiles and the MLA attention in batches
     /// (ADR 0033, 0034).
     #[must_use]
     pub fn chunk_capacity(&self) -> usize {
         self.crows
-    }
-
-    /// Tokens consumed so far.
-    #[must_use]
-    pub fn position(&self) -> usize {
-        self.pos
     }
 
     /// Forgets the sequence.

@@ -14,7 +14,7 @@ use strata_gguf::GgufSet;
 use crate::chunk::view;
 use crate::dense_seq::{Kv, KvRef};
 use crate::mat::{Mat, f32_vec, model_error};
-use crate::shared_impl::rows_prefill_fn;
+use crate::shared_impl::{rows_prefill_fn, whole_model_accessors};
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// One device layer.
@@ -414,35 +414,10 @@ impl<'a> HipGptOss<'a> {
         self.crows
     }
 
-    /// The layers on the device.
-    #[must_use]
-    pub fn device_layers(&self) -> usize {
-        self.layers.len()
-    }
-
-    /// The layers of the model.
-    #[must_use]
-    pub fn total_layers(&self) -> usize {
-        self.cpu.hp.n_layer
-    }
-
-    /// The CPU engine (the tail layers, the hyperparameters).
-    #[must_use]
-    pub fn cpu(&self) -> &GptOss<'a> {
-        &self.cpu
-    }
-
-    /// The device.
-    #[must_use]
-    pub fn hip(&self) -> &Hip {
-        &self.hip
-    }
-
-    /// Tokens consumed so far.
-    #[must_use]
-    pub fn position(&self) -> usize {
-        self.pos
-    }
+    whole_model_accessors!(
+        GptOss<'a>,
+        "The CPU engine (the tail layers, the hyperparameters)."
+    );
 
     /// Forgets the sequence.
     pub fn reset(&mut self) {

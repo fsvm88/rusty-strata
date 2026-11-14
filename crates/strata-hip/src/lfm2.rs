@@ -21,7 +21,7 @@ use strata_gguf::GgufSet;
 use crate::chunk::{GroupBufs, mm_rows, view as cview};
 use crate::dense_seq::Kv;
 use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
-use crate::shared_impl::{chunked_prefill_fn, mv_fn, plain_forward_fn};
+use crate::shared_impl::{chunked_prefill_fn, mv_fn, plain_forward_fn, whole_model_accessors};
 use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
 
 /// One layer's mixer.
@@ -383,40 +383,15 @@ impl<'a> HipLfm2<'a> {
         self.chunk.as_ref().map_or(1, |c| c.rows)
     }
 
-    /// The CPU engine (the hyperparameters, the embedding).
-    #[must_use]
-    pub fn cpu(&self) -> &Lfm2Moe<'a> {
-        &self.cpu
-    }
-
-    /// The device.
-    #[must_use]
-    pub fn hip(&self) -> &Hip {
-        &self.hip
-    }
-
-    /// Tokens consumed so far.
-    #[must_use]
-    pub fn position(&self) -> usize {
-        self.pos
-    }
+    whole_model_accessors!(
+        Lfm2Moe<'a>,
+        "The CPU engine (the hyperparameters, the embedding)."
+    );
 
     /// Forgets the sequence (the convolution windows are zeroed before the next token; the KV cells past the position are dead).
     pub fn reset(&mut self) {
         self.pos = 0;
         self.dirty = true;
-    }
-
-    /// The layers on the device (all of them).
-    #[must_use]
-    pub fn device_layers(&self) -> usize {
-        self.layers.len()
-    }
-
-    /// The layers of the model.
-    #[must_use]
-    pub fn total_layers(&self) -> usize {
-        self.cpu.hp.n_layer
     }
 
     fn zero_conv_state(&self) -> Result<(), HipError> {

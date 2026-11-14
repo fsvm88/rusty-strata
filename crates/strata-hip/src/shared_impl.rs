@@ -419,6 +419,43 @@ macro_rules! expert_resize_methods {
 }
 pub(crate) use expert_resize_methods;
 
+// The accessors every whole-model engine carries (all of its layers on the device): the CPU engine (`$cpu`, whose doc is
+// each architecture's own sentence), the device, the position, the layers on the device and the model's total.
+macro_rules! whole_model_accessors {
+    ($cpu:ty, $cpu_doc:literal) => {
+        #[doc = $cpu_doc]
+        #[must_use]
+        pub fn cpu(&self) -> &$cpu {
+            &self.cpu
+        }
+
+        /// The device.
+        #[must_use]
+        pub fn hip(&self) -> &Hip {
+            &self.hip
+        }
+
+        /// Tokens consumed so far.
+        #[must_use]
+        pub fn position(&self) -> usize {
+            self.pos
+        }
+
+        /// The layers on the device (all of them).
+        #[must_use]
+        pub fn device_layers(&self) -> usize {
+            self.layers.len()
+        }
+
+        /// The layers of the model.
+        #[must_use]
+        pub fn total_layers(&self) -> usize {
+            self.cpu.hp.n_layer
+        }
+    };
+}
+pub(crate) use whole_model_accessors;
+
 // The one-token `y = m * x` of the whole-model engines: the Q8_0 activation of `x` is made when the kind wants one and
 // the fast kernel does not take the call itself.
 macro_rules! mv_fn {

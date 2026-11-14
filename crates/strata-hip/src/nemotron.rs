@@ -17,7 +17,7 @@ use strata_gguf::GgufSet;
 use crate::dense_seq::Kv;
 use crate::mamba2::{DMamba2, MambaWork};
 use crate::mat::{Mat, f32_vec, model_error};
-use crate::shared_impl::{mv_fn, plain_forward_fn, split_prefill_fn};
+use crate::shared_impl::{mv_fn, plain_forward_fn, split_prefill_fn, whole_model_accessors};
 use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
 
 /// A squared-ReLU FFN (no gate matrix).
@@ -489,41 +489,16 @@ impl<'a> HipNemotron<'a> {
         })
     }
 
-    /// The CPU engine (the hyperparameters, the embedding).
-    #[must_use]
-    pub fn cpu(&self) -> &NemotronH<'a> {
-        &self.cpu
-    }
-
-    /// The device.
-    #[must_use]
-    pub fn hip(&self) -> &Hip {
-        &self.hip
-    }
-
-    /// Tokens consumed so far.
-    #[must_use]
-    pub fn position(&self) -> usize {
-        self.pos
-    }
+    whole_model_accessors!(
+        NemotronH<'a>,
+        "The CPU engine (the hyperparameters, the embedding)."
+    );
 
     /// Forgets the sequence (the recurrent state is zeroed before the next token).
     pub fn reset(&mut self) {
         self.pos = 0;
         self.dirty = true;
         self.state = self.cpu.new_state_with(KvFormat::F32);
-    }
-
-    /// The layers on the device (all of them).
-    #[must_use]
-    pub fn device_layers(&self) -> usize {
-        self.layers.len()
-    }
-
-    /// The layers of the model.
-    #[must_use]
-    pub fn total_layers(&self) -> usize {
-        self.cpu.hp.n_layer
     }
 
     fn zero_state(&self) -> Result<(), HipError> {
