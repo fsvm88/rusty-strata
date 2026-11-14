@@ -18,7 +18,7 @@ use strata_engine::deltanet::{LinearShape, LinearState};
 use strata_engine::model::{LayerState, SeqState};
 use strata_gguf::GgufSet;
 
-use crate::chunk::{GroupBufs, mm_rows, view as cview};
+use crate::chunk::{GroupBufs, mm_rows, view, view as cview};
 use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
 use crate::mla::{DMlaW, MlaBufs, MlaChunk, mla_decode, mla_rows, per_head_grouped, per_head_ok};
 use crate::shared_impl::{chunked_prefill_fn, plain_forward_fn};
@@ -1086,13 +1086,4 @@ impl<'a> HipBailing<'a> {
     pub fn kv_shape(&self) -> (usize, usize) {
         (1, self.cpu.cache_row_width())
     }
-}
-
-/// A non-owning view of `n` f32 values at `at` values into `b`.
-fn view(b: &Buffer, at: usize, n: usize) -> std::mem::ManuallyDrop<Buffer> {
-    Buffer::borrowed(
-        (b.address() + at * 4) as *mut std::os::raw::c_void,
-        n * 4,
-        false,
-    )
 }

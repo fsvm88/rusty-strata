@@ -14,7 +14,9 @@ use strata_engine::deepseek2::{AttnProjections, Deepseek2, Gating};
 use strata_engine::model::SeqState;
 use strata_gguf::GgufSet;
 
+use crate::chunk::view;
 use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
+use crate::mla::per_head;
 use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
 
 /// A query projection: plain (the lite variant) or low-rank.
@@ -257,15 +259,6 @@ struct ChunkWork {
 /// Tokens per chunk of the batched prefill.
 const CHUNK: usize = crate::mat::CHUNK_ROWS;
 
-/// A non-owning view of `n` f32 values at `at` values into `b`.
-fn view(b: &Buffer, at: usize, n: usize) -> std::mem::ManuallyDrop<Buffer> {
-    Buffer::borrowed(
-        (b.address() + at * 4) as *mut std::os::raw::c_void,
-        n * 4,
-        false,
-    )
-}
-
 /// A `deepseek2` / `deepseek32` model with its leading layers on the device.
 pub struct HipDeepseek2<'a> {
     hip: Hip,
@@ -285,32 +278,6 @@ pub struct HipDeepseek2<'a> {
     theta_scale: f32,
     /// The token rows of a prefill chunk (see [`Self::chunk_capacity`]).
     crows: usize,
-}
-
-/// `y = m * x` for the `n` head rows of a per-head matrix (`m` has one expert per head, expert `h` reads row `h` of `x`), in launches
-/// of at most [`CHUNK`] rows.
-fn per_head(
-    hip: &Hip,
-    m: &Mat,
-    hids: &Buffer,
-    x: &Buffer,
-    y: &Buffer,
-    n: usize,
-) -> Result<(), HipError> {
-    let mut at = 0;
-    while at < n {
-        let k = (n - at).min(CHUNK);
-        m.matvec_rows(
-            hip,
-            Some((&view(hids, at, k), 0, 1)),
-            &view(x, at * m.cols, k * m.cols),
-            None,
-            &view(y, at * m.rows, k * m.rows),
-            k,
-        )?;
-        at += k;
-    }
-    Ok(())
 }
 
 /// What the device MLA attention needs from the model besides the layer's own buffers.

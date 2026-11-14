@@ -5,17 +5,9 @@
 
 use strata_gguf::GgufSet;
 
+use crate::chunk::view;
 use crate::mat::{CHUNK_ROWS, Mat};
 use crate::{Buffer, Hip, HipError, f32_buffer};
-
-/// A non-owning view of `n` f32 values at `at` values into `b`.
-fn view(b: &Buffer, at: usize, n: usize) -> std::mem::ManuallyDrop<Buffer> {
-    Buffer::borrowed(
-        (b.address() + at * 4) as *mut std::os::raw::c_void,
-        n * 4,
-        false,
-    )
-}
 
 /// The scratch of the MLA step: the nope and rotated rope query parts, the absorbed query, the weighted latent, the split attention's
 /// partials and the identity head ids.
@@ -111,8 +103,9 @@ pub(crate) fn mla_decode(
     per_head(hip, &w.wv_b, &b.hids, &b.lat, att, nh)
 }
 
-/// `y = m * x` for the `n` head rows of a per-head matrix (expert `h` reads row `h` of `x`), in launches of at most 16 rows.
-fn per_head(
+/// `y = m * x` for the `n` head rows of a per-head matrix (expert `h` reads row `h` of `x`), in launches of at most
+/// [`CHUNK_ROWS`] rows.
+pub(crate) fn per_head(
     hip: &Hip,
     m: &Mat,
     hids: &Buffer,
