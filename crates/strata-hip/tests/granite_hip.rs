@@ -80,6 +80,49 @@ fn the_engine_refuses_what_it_does_not_run() {
     });
 }
 
+// covers S24-R018
+#[test]
+fn the_fit_plan_covers_the_live_device_bytes() {
+    if skip() {
+        return;
+    }
+    let bytes = common::tiny_granitehybrid_q8(36);
+    with_set("granite-plan", &bytes, |set| {
+        let before = strata_hip::live_device_bytes();
+        let m = HipGranite::load(fast_hip(), set, 64).unwrap();
+        let used = strata_hip::live_device_bytes() - before;
+        let plan = strata_hip::granite::plan_fit_bytes(set, 64).unwrap();
+        eprintln!("granite: plan {plan} bytes, actual {used} bytes");
+        assert!(
+            used <= plan,
+            "the plan ({plan}) undercounts the load ({used})"
+        );
+        drop(m);
+    });
+    // a context where the batched score block dominates: the old 128 MiB allowance could not cover it
+    let context = 1 << 20;
+    with_set("granite-plan-big", &bytes, |set| {
+        let before = strata_hip::live_device_bytes();
+        let m = HipGranite::load(fast_hip(), set, context).unwrap();
+        let used = strata_hip::live_device_bytes() - before;
+        let plan = strata_hip::granite::plan_fit_bytes(set, context).unwrap();
+        eprintln!("granite (context {context}): plan {plan} bytes, actual {used} bytes");
+        assert!(
+            used <= plan,
+            "the plan ({plan}) undercounts the load ({used})"
+        );
+        assert!(
+            strata_hip::granite::plan_fit(set, context, plan).is_ok(),
+            "the exact plan must be accepted"
+        );
+        assert!(
+            strata_hip::granite::plan_fit(set, context, plan - 1).is_err(),
+            "one byte under the plan must be refused before the load"
+        );
+        drop(m);
+    });
+}
+
 // covers S24-R018 (a refused slot install leaves the device state untouched)
 #[test]
 fn a_slot_refused_on_a_late_layer_writes_nothing() {

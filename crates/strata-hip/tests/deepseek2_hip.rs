@@ -15,6 +15,30 @@ use strata_hip::deepseek2::HipDeepseek2;
 
 // covers S24-R002
 #[test]
+fn the_split_plan_counts_the_latent_cache() {
+    let bytes = common::tiny_deepseek2_opts(22, &Deepseek2Opts::default());
+    with_set("deepseek2-plan", &bytes, |set| {
+        let cpu = Deepseek2::load(set).unwrap();
+        let n_layer = cpu.hp.n_layer;
+        let weights: u64 = set
+            .tensor_names()
+            .filter_map(|t| set.tensor_info(t))
+            .map(|i| (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64)
+            .sum();
+        // 1M cells per layer cannot fit a weights+96 MiB plan (the cache used to be ignored)
+        assert!(
+            strata_hip::deepseek2::plan_split(set, 1 << 20, weights + (96 << 20)).is_err(),
+            "a 1M context with only weights+96 MiB must be refused"
+        );
+        assert_eq!(
+            strata_hip::deepseek2::plan_split(set, 64, weights + (512 << 20)).unwrap(),
+            n_layer
+        );
+    });
+}
+
+// covers S24-R002
+#[test]
 fn the_device_engine_is_the_cpu_engine_bit_for_bit_on_every_variant_and_split() {
     if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
         eprintln!("SKIP: no HIP device");

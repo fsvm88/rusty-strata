@@ -178,6 +178,23 @@ struct Chunk {
 /// # Errors
 /// [`HipError::Unsupported`] when it does not; [`HipError::Invalid`] for a file the CPU engine refuses.
 pub fn plan_fit(set: &GgufSet, context: usize, budget: u64) -> Result<(), HipError> {
+    let total = plan_fit_bytes(set, context)?;
+    if total > budget {
+        return Err(HipError::Unsupported(format!(
+            "the whole bailingmoe3 model needs about {} MiB of video memory, {} MiB are available (no layer split on this engine)",
+            total >> 20,
+            budget >> 20
+        )));
+    }
+    Ok(())
+}
+
+/// The device bytes [`plan_fit`] accounts for (weights, caches and scratch); exposed so a test can compare it with the
+/// bytes a load actually keeps alive.
+///
+/// # Errors
+/// [`HipError::Invalid`] for a file the CPU engine refuses.
+pub fn plan_fit_bytes(set: &GgufSet, context: usize) -> Result<u64, HipError> {
     let cpu = BailingMoe3::load(set).map_err(model_error)?;
     let hp = &cpu.hp;
     let mut total = 128u64 << 20;
@@ -189,14 +206,16 @@ pub fn plan_fit(set: &GgufSet, context: usize, budget: u64) -> Result<(), HipErr
     let mla_layers = (0..hp.n_layer).filter(|&il| !cpu.is_kda(il)).count() as u64;
     total += mla_layers * context as u64 * cpu.cache_row_width() as u64 * 4;
     total += Hip::mla_part_floats(context, 1, hp.n_head, hp.kv_lora) as u64 * 4;
-    if total > budget {
-        return Err(HipError::Unsupported(format!(
-            "the whole bailingmoe3 model needs about {} MiB of video memory, {} MiB are available (no layer split on this engine)",
-            total >> 20,
-            budget >> 20
-        )));
-    }
-    Ok(())
+    // the batched prompt path's 16-row score block over the cached cells
+    total += 16 * (hp.n_head * context) as u64 * 4;
+    // every KDA layer's convolution window and [head][dk][dk] delta state
+    let kda_layers = (0..hp.n_layer).filter(|&il| cpu.is_kda(il)).count() as u64;
+    let shape = cpu.linear_shape();
+    total += kda_layers
+        * (((hp.d_conv - 1) as u64 * 3 * shape.value_dim() as u64
+            + hp.n_head as u64 * hp.head_dim as u64 * hp.head_dim as u64)
+            * 4);
+    Ok(total)
 }
 
 impl<'a> HipBailing<'a> {

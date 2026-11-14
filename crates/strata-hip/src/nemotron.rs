@@ -196,6 +196,10 @@ pub fn plan_split(set: &GgufSet, context: usize, budget: u64) -> Result<usize, H
         } else {
             bytes("token_embd.weight")
         };
+    let shape = cpu.mamba_shape();
+    let mamba_state = ((shape.d_conv - 1) as u64 * shape.conv_dim() as u64
+        + shape.d_inner as u64 * shape.d_state as u64)
+        * 4;
     let mut used = (128u64 << 20) + (hp.n_head * context) as u64 * 4;
     for il in 0..hp.n_layer {
         let prefix = format!("blk.{il}.");
@@ -206,6 +210,8 @@ pub fn plan_split(set: &GgufSet, context: usize, budget: u64) -> Result<usize, H
             .sum();
         if cpu.block_kind(il) == BlockKind::Attn {
             layer += context as u64 * 2 * (hp.n_head_kv * hp.head_dim) as u64 * 4;
+        } else if cpu.is_mamba(il) {
+            layer += mamba_state;
         }
         let last = il + 1 == hp.n_layer;
         if used + layer + if last { head } else { 0 } > budget {
@@ -241,6 +247,12 @@ pub fn plan_fit(set: &GgufSet, context: usize, budget: u64) -> Result<(), HipErr
         .count() as u64;
     total += attn * context as u64 * 2 * (hp.n_head_kv * hp.head_dim) as u64 * 4;
     total += (hp.n_head * context) as u64 * 4;
+    let shape = cpu.mamba_shape();
+    let mamba_layers = (0..hp.n_layer).filter(|&il| cpu.is_mamba(il)).count() as u64;
+    total += mamba_layers
+        * (((shape.d_conv - 1) as u64 * shape.conv_dim() as u64
+            + shape.d_inner as u64 * shape.d_state as u64)
+            * 4);
     if total > budget {
         return Err(HipError::Unsupported(format!(
             "the whole nemotron_h_moe model needs about {} MiB of video memory, {} MiB are available (no layer split on this engine)",

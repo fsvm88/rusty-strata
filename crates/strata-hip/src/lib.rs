@@ -368,6 +368,23 @@ pub fn live_device_buffers() -> i64 {
     LIVE_BUFFERS.with(std::cell::Cell::get)
 }
 
+/// Live device bytes across the process (pinned host memory excluded). Test support: the plan functions claim to cover
+/// every allocation, so a load can be checked against its plan.
+static LIVE_DEVICE_BYTES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// The device bytes currently allocated (not pinned host memory).
+#[doc(hidden)]
+#[must_use]
+pub fn live_device_bytes() -> u64 {
+    LIVE_DEVICE_BYTES
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .max(0) as u64
+}
+
+fn count_device_bytes(delta: i64) {
+    LIVE_DEVICE_BYTES.fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Counts one owned buffer on this thread.
 fn count_buffer(delta: i64) {
     LIVE_BUFFERS.with(|c| c.set(c.get() + delta));
@@ -498,6 +515,7 @@ impl Hip {
         // SAFETY: `p` is a valid out-pointer.
         check("malloc", unsafe { ffi::strata_hip_malloc(&mut p, bytes) })?;
         count_buffer(1);
+        count_device_bytes(bytes as i64);
         Ok(Buffer {
             ptr: p,
             bytes,
@@ -4339,6 +4357,9 @@ unsafe impl Sync for Buffer {}
 impl Drop for Buffer {
     fn drop(&mut self) {
         count_buffer(-1);
+        if !self.host {
+            count_device_bytes(-(self.bytes as i64));
+        }
         // SAFETY: `ptr` came from `strata_hip_malloc` or `strata_hip_host_alloc` (as `host` says) and is freed exactly
         // once here.
         let _ = unsafe {

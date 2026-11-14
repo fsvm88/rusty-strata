@@ -169,15 +169,22 @@ pub struct HipGptOss<'a> {
 ///
 /// # Errors
 /// [`HipError::Unsupported`] when the first layer alone is over the budget.
-pub fn plan_split(set: &GgufSet, budget: u64) -> Result<usize, HipError> {
+pub fn plan_split(set: &GgufSet, context: usize, budget: u64) -> Result<usize, HipError> {
     let cpu = GptOss::load(set).map_err(model_error)?;
+    if context == 0 {
+        return Err(HipError::Invalid("a zero context".into()));
+    }
+    // device attention keeps both KV sides and a score row per cached cell; a host-attention layer's cache is the CPU
+    // state, so this over-counts those, which is the safe direction for a plan
+    let attn = context as u64 * (2 * cpu.hp.n_head_kv * cpu.hp.head_dim + cpu.hp.n_head) as u64 * 4;
     let bytes = |name: &str| -> u64 {
         set.tensor_info(name).map_or(0, |i| {
             (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
         })
     };
     let head = bytes("output.weight") + bytes("output_norm.weight");
-    let mut used = 64u64 << 20;
+    // the batched prompt path's 16-row attention score block over the cached cells
+    let mut used = (64u64 << 20) + 16 * (cpu.hp.n_head * context) as u64 * 4;
     for il in 0..cpu.hp.n_layer {
         let mut layer = 0u64;
         for s in [
@@ -197,6 +204,7 @@ pub fn plan_split(set: &GgufSet, budget: u64) -> Result<usize, HipError> {
         ] {
             layer += bytes(&format!("blk.{il}.{s}"));
         }
+        layer += attn;
         let last = il + 1 == cpu.hp.n_layer;
         if used + layer + if last { head } else { 0 } > budget {
             if il == 0 {

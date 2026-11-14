@@ -85,6 +85,37 @@ fn the_engine_refuses_what_it_does_not_run() {
     });
 }
 
+// covers S24-R017
+#[test]
+fn the_fit_plan_covers_the_live_device_bytes() {
+    if skip() {
+        return;
+    }
+    let bytes = common::tiny_lfm2moe_q8(36);
+    with_set("lfm2-plan", &bytes, |set| {
+        for context in [64usize, 1 << 20] {
+            let before = strata_hip::live_device_bytes();
+            let m = HipLfm2::load(fast_hip(), set, context).unwrap();
+            let used = strata_hip::live_device_bytes() - before;
+            let total = strata_hip::lfm2::plan_fit_bytes(set, context).unwrap();
+            eprintln!("lfm2 (context {context}): plan {total} bytes, actual {used} bytes");
+            assert!(
+                used <= total,
+                "the plan ({total}) undercounts the load ({used})"
+            );
+            assert!(
+                strata_hip::lfm2::plan_fit(set, context, total).is_ok(),
+                "the exact plan must be accepted"
+            );
+            assert!(
+                strata_hip::lfm2::plan_fit(set, context, total - 1).is_err(),
+                "one byte under the plan must be refused before the load"
+            );
+            drop(m);
+        }
+    });
+}
+
 // covers S24-R017 (a refused slot install leaves the device state untouched)
 #[test]
 fn a_slot_refused_on_a_late_layer_writes_nothing() {

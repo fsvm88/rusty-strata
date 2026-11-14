@@ -772,7 +772,8 @@ impl Loaded {
                 )
             }
             Arch::Deepseek2 | Arch::Deepseek32 => {
-                let split = strata_hip::deepseek2::plan_split(&set, budget).map_err(map)?;
+                let split =
+                    strata_hip::deepseek2::plan_split(&set, context, budget).map_err(map)?;
                 LoadedModel::Deepseek2(
                     HipDeepseek2::load_split(hip, static_set, context, split).map_err(map)?,
                 )
@@ -805,7 +806,7 @@ impl Loaded {
                 LoadedModel::Lfm2(HipLfm2::load(hip, static_set, context).map_err(map)?)
             }
             Arch::GptOss => {
-                let split = strata_hip::gptoss::plan_split(&set, budget).map_err(map)?;
+                let split = strata_hip::gptoss::plan_split(&set, context, budget).map_err(map)?;
                 LoadedModel::GptOss(
                     HipGptOss::load_split(hip, static_set, context, split).map_err(map)?,
                 )

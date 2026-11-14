@@ -229,8 +229,13 @@ fn the_split_plan_counts_every_uploaded_byte_of_a_layer_including_the_down_biase
                 (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
             })
         };
-        let n_layer = GptOss::load(set).unwrap().hp.n_layer;
-        let mut total = (64u64 << 20) + size("output.weight") + size("output_norm.weight");
+        let model = GptOss::load(set).unwrap();
+        let n_layer = model.hp.n_layer;
+        let attn_per_layer =
+            64 * (2 * model.hp.n_head_kv * model.hp.head_dim + model.hp.n_head) as u64 * 4;
+        let chunk_scores = 16 * (model.hp.n_head * 64) as u64 * 4;
+        let mut total =
+            (64u64 << 20) + chunk_scores + size("output.weight") + size("output_norm.weight");
         for il in 0..n_layer {
             for s in [
                 "attn_norm.weight",
@@ -250,12 +255,39 @@ fn the_split_plan_counts_every_uploaded_byte_of_a_layer_including_the_down_biase
                 assert!(b > 0, "blk.{il}.{s} is missing from the fixture");
                 total += b;
             }
+            total += attn_per_layer;
         }
-        assert_eq!(strata_hip::gptoss::plan_split(set, total).unwrap(), n_layer);
         assert_eq!(
-            strata_hip::gptoss::plan_split(set, total - 1).unwrap(),
+            strata_hip::gptoss::plan_split(set, 64, total).unwrap(),
+            n_layer
+        );
+        assert_eq!(
+            strata_hip::gptoss::plan_split(set, 64, total - 1).unwrap(),
             n_layer - 1,
             "one byte under the exact total must leave the last layer out: the down biases are part of it"
+        );
+    });
+}
+
+// covers S24-R024
+#[test]
+fn the_split_plan_counts_the_device_kv_cache() {
+    let bytes = common::tiny_gptoss_opts(10, &GptOssOpts::default());
+    with_set("gptoss-plan-kv", &bytes, |set| {
+        let model = GptOss::load(set).unwrap();
+        let n_layer = model.hp.n_layer;
+        let weights: u64 = set
+            .tensor_names()
+            .filter_map(|t| set.tensor_info(t))
+            .map(|i| (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64)
+            .sum();
+        assert!(
+            strata_hip::gptoss::plan_split(set, 1 << 20, weights + (96 << 20)).is_err(),
+            "a 1M context with only weights+96 MiB must be refused"
+        );
+        assert_eq!(
+            strata_hip::gptoss::plan_split(set, 64, weights + (512 << 20)).unwrap(),
+            n_layer
         );
     });
 }

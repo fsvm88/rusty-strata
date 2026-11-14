@@ -146,8 +146,14 @@ fn split_kv_or_legacy(set: &GgufSet) -> bool {
 ///
 /// # Errors
 /// [`HipError::Unsupported`] when the first layer alone is over the budget.
-pub fn plan_split(set: &GgufSet, budget: u64) -> Result<usize, HipError> {
+pub fn plan_split(set: &GgufSet, context: usize, budget: u64) -> Result<usize, HipError> {
     let cpu = Deepseek2::load(set).map_err(model_error)?;
+    if context == 0 {
+        return Err(HipError::Invalid("a zero context".into()));
+    }
+    // every device layer owns its latent MLA cache (`kv_lora + rope`, plus the V3.2 indexer key); the host path keeps
+    // it in the CPU state, but counting it for every layer is the safe side of the plan
+    let cache = context as u64 * cpu.cache_row_width() as u64 * 4;
     let bytes = |name: &str| -> u64 {
         set.tensor_info(name).map_or(0, |i| {
             (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
@@ -159,7 +165,9 @@ pub fn plan_split(set: &GgufSet, budget: u64) -> Result<usize, HipError> {
         } else {
             bytes("token_embd.weight")
         };
-    let mut used = 64u64 << 20;
+    // the batched MLA attention keeps a score block over the cached cells for a chunk of rows
+    let scratch = Hip::mla_part_floats(context, 16, cpu.hp.n_head, cpu.hp.kv_lora) as u64 * 4;
+    let mut used = (64u64 << 20) + scratch;
     for il in 0..cpu.hp.n_layer {
         let mut layer = 0u64;
         for s in [
@@ -186,6 +194,7 @@ pub fn plan_split(set: &GgufSet, budget: u64) -> Result<usize, HipError> {
         ] {
             layer += bytes(&format!("blk.{il}.{s}"));
         }
+        layer += cache;
         let last = il + 1 == cpu.hp.n_layer;
         if used + layer + if last { head } else { 0 } > budget {
             if il == 0 {

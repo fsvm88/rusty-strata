@@ -264,7 +264,9 @@ pub fn plan_split(set: &GgufSet, context: usize, budget: u64) -> Result<usize, H
     let base = bytes("token_embd.weight")
         + bytes("output_norm.weight")
         + bytes("output.weight")
-        + 64 * 1024 * 1024;
+        + 64 * 1024 * 1024
+        // the batched prompt path's 16-row score block over the cached cells
+        + 16 * (hp.n_head * context) as u64 * 4;
     let h = Hp35 {
         n_layer: hp.n_layer,
         n_embd: hp.n_embd,
