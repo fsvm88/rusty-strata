@@ -419,6 +419,52 @@ macro_rules! expert_resize_methods {
 }
 pub(crate) use expert_resize_methods;
 
+// `plan_fit` of the whole-model engines: refuse when `plan_fit_bytes` exceeds the budget. `$arch` is the
+// `general.architecture` string the message names.
+macro_rules! whole_model_plan_fit {
+    ($arch:literal) => {
+        /// Whether the whole model (weights, caches and scratch) fits `budget` bytes.
+        ///
+        /// # Errors
+        /// [`HipError::Unsupported`] when it does not; [`HipError::Invalid`] for a file the CPU engine refuses.
+        pub fn plan_fit(set: &GgufSet, context: usize, budget: u64) -> Result<(), HipError> {
+            let total = plan_fit_bytes(set, context)?;
+            if total > budget {
+                return Err(HipError::Unsupported(format!(
+                    "the whole {} model needs about {} MiB of video memory, {} MiB are available (no layer split on this engine)",
+                    $arch,
+                    total >> 20,
+                    budget >> 20
+                )));
+            }
+            Ok(())
+        }
+    };
+}
+pub(crate) use whole_model_plan_fit;
+
+// The KV usage of a whole-model engine whose KV caches of the attention layers live on the device (the recurrent state is
+// not KV).
+macro_rules! attn_layers_kv_usage_fn {
+    ($(#[$meta:meta])*) => {
+        $(#[$meta])*
+        #[must_use]
+        pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
+            let hp = &self.cpu.hp;
+            let attn = self
+                .layers
+                .iter()
+                .filter(|l| matches!(l.mixer, DMixer::Attn { .. }))
+                .count();
+            strata_engine::attention::KvUsage {
+                device: Some((attn * self.pos * 2 * hp.n_head_kv * hp.head_dim * 4) as u64),
+                host: None,
+            }
+        }
+    };
+}
+pub(crate) use attn_layers_kv_usage_fn;
+
 // The accessors every whole-model engine carries (all of its layers on the device): the CPU engine (`$cpu`, whose doc is
 // each architecture's own sentence), the device, the position, the layers on the device and the model's total.
 macro_rules! whole_model_accessors {

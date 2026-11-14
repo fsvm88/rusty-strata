@@ -23,6 +23,7 @@ use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
 use crate::mla::{DMlaW, MlaBufs, MlaChunk, mla_decode, mla_rows, per_head_grouped, per_head_ok};
 use crate::shared_impl::{
     chunked_prefill_fn, dense_swiglu_fn, mv_fn, plain_forward_fn, whole_model_accessors,
+    whole_model_plan_fit,
 };
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
@@ -175,21 +176,7 @@ struct Chunk {
     q8s: Buffer,
 }
 
-/// Whether the whole model (weights, caches and scratch) fits `budget` bytes.
-///
-/// # Errors
-/// [`HipError::Unsupported`] when it does not; [`HipError::Invalid`] for a file the CPU engine refuses.
-pub fn plan_fit(set: &GgufSet, context: usize, budget: u64) -> Result<(), HipError> {
-    let total = plan_fit_bytes(set, context)?;
-    if total > budget {
-        return Err(HipError::Unsupported(format!(
-            "the whole bailingmoe3 model needs about {} MiB of video memory, {} MiB are available (no layer split on this engine)",
-            total >> 20,
-            budget >> 20
-        )));
-    }
-    Ok(())
-}
+whole_model_plan_fit!("bailingmoe3");
 
 /// The device bytes [`plan_fit`] accounts for (weights, caches and scratch); exposed so a test can compare it with the
 /// bytes a load actually keeps alive.

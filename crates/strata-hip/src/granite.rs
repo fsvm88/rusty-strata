@@ -22,7 +22,8 @@ use crate::dense_seq::Kv;
 use crate::mamba2::{DMamba2, MambaChunk, MambaWork};
 use crate::mat::{Mat, model_error, silu_mul_rows};
 use crate::shared_impl::{
-    chunked_prefill_fn, dense_swiglu_fn, mv_fn, plain_forward_fn, whole_model_accessors,
+    attn_layers_kv_usage_fn, chunked_prefill_fn, dense_swiglu_fn, mv_fn, plain_forward_fn,
+    whole_model_accessors, whole_model_plan_fit,
 };
 use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
 
@@ -141,21 +142,7 @@ struct Chunk {
     q8s: Buffer,
 }
 
-/// Whether the whole model (weights, caches and scratch) fits `budget` bytes.
-///
-/// # Errors
-/// [`HipError::Unsupported`] when it does not; [`HipError::Invalid`] for a file the CPU engine refuses.
-pub fn plan_fit(set: &GgufSet, context: usize, budget: u64) -> Result<(), HipError> {
-    let total = plan_fit_bytes(set, context)?;
-    if total > budget {
-        return Err(HipError::Unsupported(format!(
-            "the whole granitehybrid model needs about {} MiB of video memory, {} MiB are available (no layer split on this engine)",
-            total >> 20,
-            budget >> 20
-        )));
-    }
-    Ok(())
-}
+whole_model_plan_fit!("granitehybrid");
 
 /// The device bytes [`plan_fit`] accounts for (weights, caches and scratch); exposed so a test can compare it with the
 /// bytes a load actually keeps alive.
@@ -868,19 +855,8 @@ impl<'a> HipGranite<'a> {
         Ok(())
     }
 
+    attn_layers_kv_usage_fn! {
     /// The KV bytes the sequence holds now, all on the device (the recurrent state is not KV).
-    #[must_use]
-    pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
-        let hp = &self.cpu.hp;
-        let attn = self
-            .layers
-            .iter()
-            .filter(|l| matches!(l.mixer, DMixer::Attn { .. }))
-            .count();
-        strata_engine::attention::KvUsage {
-            device: Some((attn * self.pos * 2 * hp.n_head_kv * hp.head_dim * 4) as u64),
-            host: None,
-        }
     }
 
     /// The KV heads and head dimension, for binding a decoded slot to this model.
