@@ -13,8 +13,10 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+serde_json = "1"
 strata-gguf = { path = "../crates/strata-gguf" }
 strata-tok = { path = "../crates/strata-tok" }
+strata-template = { path = "../crates/strata-template" }
 
 [[bin]]
 name = "gguf_parse"
@@ -33,6 +35,13 @@ bench = false
 [[bin]]
 name = "quant_blocks"
 path = "fuzz_targets/quant_blocks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "template_render"
+path = "fuzz_targets/template_render.rs"
 test = false
 doc = false
 bench = false

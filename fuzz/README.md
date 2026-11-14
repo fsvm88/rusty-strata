@@ -14,6 +14,7 @@ cargo +nightly run --bin gen_corpus   # valid seeds; the corpora themselves are 
 cargo +nightly fuzz run gguf_parse          # container reader, tensor data, dequantised rows
 cargo +nightly fuzz run tokenizer_vocab     # vocabulary loaders, encode/decode
 cargo +nightly fuzz run quant_blocks        # every block type on arbitrary bytes
+cargo +nightly fuzz run template_render     # the chat-template compiler and renderer
 ```
 
 Useful flags: `-- -runs=100000`, `-- -max_total_time=60`, `-j N`. A crash is saved under
