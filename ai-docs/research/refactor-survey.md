@@ -122,3 +122,17 @@ Net of this pass (code and docs, `6b0cd58..26ce37b`): 152 files changed, 3225 in
 Open after this pass:
 - The seven HIP wrappers removed in `2865599` left no dead C code: their FFI functions are still called by the `_at` variants (checked: all 89 externs in `ffi.rs` have a Rust caller; three only from tests).
 - **Not attempted, needs a decision or a stronger gate:** (the HIP `qwen3moe.rs` fold is done, see the last table row); making the single-row HIP wrappers call the `_rows` kernels (they are different GPU kernels, so it changes which kernel the validated decode path runs); WGSL `_t` shader variants; `tools/oracle` C sources (no automated check covers them).
+
+## 10. Completion pass (user: "do the not done now")
+
+The five open items of the third pass, in order, each gated before the next:
+
+| Item | Result | Check |
+|---|---|---|
+| `scripts/real-files.sh` | the 52 `#[ignore]` real-file tests get a runner: `list`, refuses no model path, `REAL_FILES_STRICT=1` fails a skip | `list`/no-vars checked; the two DeepSeek goldens run through the same env-var convention |
+| CPU metadata/validate + expert-row plumbing | `model_support::{reject_zero, check_head_kv, check_expert_used, check_rope_dim, check_positive}` in five loaders; `moe::{group_by_expert, gather_rows, scatter_rows, combine_slots}` in lfm2/nemotron/gptoss/deepseek2/4/41/gemma4 | 459 engine tests, the batch == token-by-token and hostile-metadata suites bit-identical |
+| `strata-testkit` | the 2,881-line fixture module and submodules moved to a dev-only crate; 37 `#[path]` includes become one dependency; the `Engine` impls moved for the orphan rule | 1,812 tests; workspace check; panic-policy clippy; the config source scan skips the test-only crate |
+| DeepSeek4/41 | `Hc` and the grouped output projection shared; `STRATA_GOLDEN_DEEPSEEK4/41` recorders added and the real 145/217 GB hashes committed | both real goldens ran (~25 s each); synthetic deepseek4/41 suites pass; a full struct/loader merge stays a design change |
+| HIP split engines | `plain_forward_fn!`, `chunked_prefill_fn!`, `split_prefill_fn!` replace five copies of the forward/prefill wrappers | 179 HIP tests on the device; the `step`/`step_rows` mixer bodies remain per engine (a generic driver is a design pass) |
+
+Net of this pass: the workspace line coverage is 90.52% (70,276/77,637) including the 4,748 testkit lines at 93.34%, or 90.33% without it — level with the 90.32% before the pass while the new code landed covered. `scripts/ci.sh` exit 0 (241 s). Commits: `e8a78e3`, `f6609ab`, `8407188`, `6c74b39`, `f8381d8`, `9352357` (plus the first round's `a226ad4`..`d1a767f`).
