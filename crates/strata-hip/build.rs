@@ -62,9 +62,10 @@ fn main() {
     if !hipcc.exists() {
         // A set-but-wrong ROCM_PATH/HIP_PATH used to build the stub silently: say which variable named the missing
         // tool, so a typo is not mistaken for "no ROCm installed".
-        if let Some(var) = env::var_os("ROCM_PATH").map(|_| "ROCM_PATH").or_else(|| {
-            env::var_os("HIP_PATH").map(|_| "HIP_PATH")
-        }) {
+        if let Some(var) = env::var_os("ROCM_PATH")
+            .map(|_| "ROCM_PATH")
+            .or_else(|| env::var_os("HIP_PATH").map(|_| "HIP_PATH"))
+        {
             println!(
                 "cargo:warning={var} is set but {} does not exist: building the stub HIP backend (every device call returns HipError::Missing)",
                 hipcc.display()

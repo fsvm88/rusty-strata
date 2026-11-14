@@ -2,6 +2,12 @@
 
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
+## non-Rust boundary validation (ADR 0041)
+- User request: validate every user-supplied input in the HIP/WGSL/non-Rust code, so a corrupt weight file can never reach a launch, with uniquely identifying error text.
+- Commits: `66bdcdb` (HIP C ABI: 129 entry points, codes 2001..2011, `validate.h`, `hip/README.md`, raw-ABI tests), `ebca677` (tensor geometry + copy size on every load path, checked offload arithmetic), `2135a54` (`ModelError::DeviceNonFinite` in the shared device host layer), `76e607e` (scripts/tools/build.rs), `81fe625` (WGSL dispatch shape gate + device-index guards), plus a follow-up for the group-tile capacity and the docs commit.
+- Gate: `scripts/ci.sh` exit 0 (261 s); 199 strata-hip and 225 strata-gpu tests. One intermediate CI failure: `group_max_tiles` is a capacity query and may exceed the 256 pairs a launch takes — fixed to 65,536.
+- Open (ADR 0041 "Not done"): weight values are not checked at load (a NaN is caught at the logits); device-produced ids bounded by construction are not re-checked; no deliberate out-of-range token/expert shader test; no dedicated web-XSS test.
+
 ## Where we are
 - `main` at the cleanup commit on top of `2424fad`; `scripts/ci.sh` exit 0 (107 s).
 - Done: gpt-oss, DeepSeek V2/V3/V3.2/V4/V4.1 on the CPU engine (ADR 0024, specs S17e..S17i) and on HIP (ADR 0025, spec S24; bit-identical to the CPU engine on synthetic and real files; chunked device prefill; gpt-oss decode grouped expert launches `2424fad`). V4/V4.1 device path is a matvec offload and is SLOWER than the CPU engine (documented). All numbers: S24 and `ai-docs/README.md`.
