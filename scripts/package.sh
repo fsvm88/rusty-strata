@@ -9,6 +9,14 @@
 set -eu
 cd "$(dirname "$0")/.."
 version=${1:-$(git describe --tags --always --dirty)}
+# The version becomes a directory name and `rm -rf $out` runs below: a value with a slash, `..`, whitespace or shell
+# metacharacters could delete outside dist/. Tags only.
+case "$version" in
+    '' | */* | *..* | *[!A-Za-z0-9._+-]*)
+        echo "package: VERSION must be a release tag (letters, digits, '.', '_', '+', '-'); got '$version'" >&2
+        exit 2
+        ;;
+esac
 arch=$(uname -m)
 name="strata-$version-$arch-linux"
 out="dist/$name"

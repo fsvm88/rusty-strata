@@ -5,6 +5,10 @@ prefix of BASE.llama_trace, BASE.engine_trace and BASE.llama_body (the llama log
 Only the output tensor is read; it must be Q8_0 with 32-value blocks."""
 import sys, struct, math
 import numpy as np
+
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (3 <= len(sys.argv) - 1 <= 3):
+    sys.exit("usage: q8_head_check.py <model.gguf> <trace-base> <position>")
 gguf, base, POS = sys.argv[1], sys.argv[2], int(sys.argv[3])
 # ---- minimal GGUF reader: output.weight (Q8_0) only
 f = open(gguf, "rb").read()

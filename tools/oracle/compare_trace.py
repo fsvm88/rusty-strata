@@ -35,6 +35,8 @@ def graph_key(name):
 
 
 def main(argv):
+    if len(argv) < 3:
+        sys.exit("usage: compare_trace.py <a.trace> <b.trace> [--tol T] [--all]")
     tol = 1e-6
     if "--tol" in argv:
         i = argv.index("--tol")

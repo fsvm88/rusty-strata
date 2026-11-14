@@ -2,6 +2,11 @@
 `regex` module (the reference tokenizer's engine) classifies them. Verified equal to llama.cpp over all code points
 (tools/oracle/uniscan.py, 2026-10-28)."""
 import regex, sys
+
+import sys
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (1 <= len(sys.argv) - 1 <= 1):
+    sys.exit("usage: gen_unicode_tables.py <out.rs>")
 def ranges(pat):
     r = regex.compile(pat); out = []; start = None
     for c in range(0x110000):

@@ -1,5 +1,10 @@
 """Generates crates/strata-gguf/src/tables.rs from ggml-common.h (MIT, llama.cpp/ggml). Dev-time only; output is committed."""
 import re, sys
+
+import sys
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (2 <= len(sys.argv) - 1 <= 2):
+    sys.exit("usage: gen_tables.py <ggml-common.h> <out.rs>")
 src = open(sys.argv[1]).read()
 want = {"kmask_iq2xs": ("u8", "KMASK_IQ2XS"), "ksigns_iq2xs": ("u8", "KSIGNS_IQ2XS"), "iq2xxs_grid": ("u64", "IQ2XXS_GRID"),
         "iq2s_grid": ("u64", "IQ2S_GRID"), "iq2xs_grid": ("u64", "IQ2XS_GRID"), "iq3s_grid": ("u32", "IQ3S_GRID"), "iq1s_grid": ("u64", "IQ1S_GRID"),

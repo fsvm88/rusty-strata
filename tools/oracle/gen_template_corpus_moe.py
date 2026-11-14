@@ -11,6 +11,10 @@ import json
 import sys
 
 import jinja2
+
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (1 <= len(sys.argv) - 1 <= 1):
+    sys.exit("usage: gen_template_corpus_moe.py <out.json>")
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 NOW = datetime.datetime(2026, 11, 9, 12, 0, 0, tzinfo=datetime.timezone.utc)

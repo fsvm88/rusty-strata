@@ -10,6 +10,10 @@ import sys
 
 import regex
 
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (1 <= len(sys.argv) - 1 <= 1):
+    sys.exit("usage: gen_pretok_variants.py <out.json>")
+
 sys.dont_write_bytecode = True
 
 PATTERNS = {

@@ -24,6 +24,11 @@ def parse(path):
     pos=f.tell(); data_start=(pos+align-1)//align*align
     return ver,align,kv,ts,data_start
 import os
+
+import sys
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (1 <= len(sys.argv) - 1 <= 1):
+    sys.exit("usage: census.py <gguf-glob>")
 for p in sorted(glob.glob(sys.argv[1])):
     ver,al,kv,ts,ds=parse(p); size=os.path.getsize(p)
     c=collections.Counter(t[2] for t in ts)

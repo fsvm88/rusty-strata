@@ -47,6 +47,8 @@ def rotate(x, hd, cs, mode):
 
 
 def main(argv):
+    if len(argv) - 1 < 4:
+        sys.exit("usage: rope_fma_check.py <trace> <position> <tensor> <head-dim>")
     path, pos, name, hd = argv[1], int(argv[2]), argv[3], int(argv[4])
     occ = occurrences(path, name, pos)
     post = occ[-1]

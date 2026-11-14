@@ -24,7 +24,17 @@ fn rocm() -> PathBuf {
 
 fn arch() -> String {
     if let Some(a) = env::var_os("STRATA_HIP_ARCH") {
-        return a.to_string_lossy().into_owned();
+        let a = a.to_string_lossy().into_owned();
+        // The value becomes one `--offload-arch=` argument, not a shell word, but a typo (or a path) must fail here with
+        // its name in the message instead of inside hipcc's output.
+        let ok = a.strip_prefix("gfx").is_some_and(|rest| {
+            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric())
+        });
+        assert!(
+            ok,
+            "STRATA_HIP_ARCH={a:?} is not a gfx architecture name (for example gfx1201)"
+        );
+        return a;
     }
     // The first gfx name rocminfo reports (the CPU agent is listed first and has no gfx name).
     if let Ok(out) = Command::new(rocm().join("bin/rocminfo")).output() {
@@ -50,6 +60,16 @@ fn main() {
     let root = rocm();
     let hipcc = root.join("bin/hipcc");
     if !hipcc.exists() {
+        // A set-but-wrong ROCM_PATH/HIP_PATH used to build the stub silently: say which variable named the missing
+        // tool, so a typo is not mistaken for "no ROCm installed".
+        if let Some(var) = env::var_os("ROCM_PATH").map(|_| "ROCM_PATH").or_else(|| {
+            env::var_os("HIP_PATH").map(|_| "HIP_PATH")
+        }) {
+            println!(
+                "cargo:warning={var} is set but {} does not exist: building the stub HIP backend (every device call returns HipError::Missing)",
+                hipcc.display()
+            );
+        }
         let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
         let obj = out.join("stub.o");
         let status = Command::new("cc")

@@ -4,6 +4,11 @@ upstream serve/frontend.py ChatTemplate.__init__). Each case is rendered against
 Usage: gen_template_corpus.py OUT.json"""
 import json, sys, copy
 import jinja2
+
+import sys
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (1 <= len(sys.argv) - 1 <= 1):
+    sys.exit("usage: gen_template_corpus.py <out.json>")
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 class Refused(Exception): pass

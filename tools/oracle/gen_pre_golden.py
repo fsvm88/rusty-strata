@@ -19,6 +19,10 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gguf_pre_vocab  # noqa: E402
 
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (5 <= len(sys.argv) - 1 <= 5):
+    sys.exit("usage: gen_pre_golden.py <binary> <src-dir> <source> <workdir> <out.json>")
+
 PRES = ["qwen35", "qwen2", "llama-bpe"]
 
 HAND = [

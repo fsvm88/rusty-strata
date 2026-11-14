@@ -15,6 +15,10 @@ import struct
 import subprocess
 import sys
 
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (4 <= len(sys.argv) - 1 <= 4):
+    sys.exit("usage: gen_dup_literal.py <mode> <n> <workdir> <binary>")
+
 sys.dont_write_bytecode = True
 
 

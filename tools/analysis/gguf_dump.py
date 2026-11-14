@@ -1,4 +1,9 @@
 import struct, sys, collections, re
+
+import sys
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (1 <= len(sys.argv) - 1 <= 1):
+    sys.exit("usage: gguf_dump.py <model.gguf>")
 f = open(sys.argv[1], 'rb')
 def rd(fmt):
     s = struct.calcsize(fmt); return struct.unpack('<'+fmt, f.read(s))[0]

@@ -2,7 +2,14 @@
 Dev-time only; the output is committed. Usage: python3 tools/upstream_env.py [UPSTREAM_DIR] [OUT_FILE]."""
 import re, sys, pathlib
 
+if len(sys.argv) > 3:
+    sys.exit("usage: upstream_env.py [UPSTREAM_DIR] [OUT_FILE]")
 root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "/var/lib/strata/strata")
+if not root.is_dir():
+    sys.exit(f"upstream_env: {root} is not the upstream checkout (pass its directory as the first argument)")
+out_parent = pathlib.Path(sys.argv[2] if len(sys.argv) > 2 else "crates/strata-config/src").parent
+if not out_parent.is_dir():
+    sys.exit(f"upstream_env: the output directory {out_parent} does not exist")
 out_path = pathlib.Path(sys.argv[2] if len(sys.argv) > 2 else "crates/strata-config/src/upstream_env.rs")
 exts = {".c", ".cc", ".cpp", ".cu", ".h", ".hpp", ".py", ".sh", ".md", ".txt", ".json", ".toml", ".yaml", ".yml", ".cmake"}
 pat = re.compile(r"STRATA_[A-Z0-9_]+")

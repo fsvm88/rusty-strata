@@ -13,6 +13,10 @@ import os
 import subprocess
 import sys
 
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (4 <= len(sys.argv) - 1 <= 4):
+    sys.exit("usage: gen_pre_synth_gpt4o.py <binary> <src-dir> <workdir> <out.json>")
+
 sys.dont_write_bytecode = True
 here = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("gen_pre_synth", os.path.join(here, "gen_pre_synth.py"))

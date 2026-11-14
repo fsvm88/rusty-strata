@@ -1,5 +1,10 @@
 """Print one string-valued KV of a GGUF file: gguf_get.py FILE KEY (e.g. tokenizer.chat_template)."""
 import struct, sys
+
+import sys
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (2 <= len(sys.argv) - 1 <= 2):
+    sys.exit("usage: gguf_get.py <model.gguf> <key>")
 f = open(sys.argv[1], 'rb')
 rd = lambda fmt: struct.unpack('<' + fmt, f.read(struct.calcsize(fmt)))[0]
 def rs():

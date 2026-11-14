@@ -4,6 +4,10 @@ import sys, json, subprocess, os, tempfile, random
 sys.dont_write_bytecode = True
 sys.path.insert(0, '/var/lib/strata/strata/tools')
 import strata_tokenizer as ST
+
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (2 <= len(sys.argv) - 1 <= 2):
+    sys.exit("usage: gen_tok_corpus.py <model.gguf> <out.json>")
 t = '/var/lib/strata/Strata-data/packs/swift-iq2_xs/tokenizer'
 vocab = json.load(open(t + '/vocab.json')); toks = [None] * len(vocab)
 for s, i in vocab.items(): toks[i] = s

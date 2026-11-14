@@ -11,6 +11,10 @@ import random
 import subprocess
 import sys
 
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (2 <= len(sys.argv) - 1 <= 2):
+    sys.exit("usage: gen_std_sort.py <binary> <out.json>")
+
 sys.dont_write_bytecode = True
 
 

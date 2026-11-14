@@ -62,6 +62,8 @@ def read_gguf(path):
 
 
 def main(argv):
+    if len(argv) - 1 < 6:
+        sys.exit("usage: q8_qproj_check.py <model.gguf> <trace> <position> <w-name> <b-name> <node>")
     gguf, trace, pos, wname, bname, node = argv[1], argv[2], int(argv[3]), argv[4], argv[5], argv[6]
     f, data0, tinfos = read_gguf(gguf)
     dims, ty, toff = tinfos[wname]

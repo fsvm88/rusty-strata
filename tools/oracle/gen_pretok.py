@@ -5,6 +5,10 @@ import sys, json, random, regex
 sys.dont_write_bytecode = True
 sys.path.insert(0, '/var/lib/strata/strata/tools')
 import strata_tokenizer as ST
+
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (1 <= len(sys.argv) - 1 <= 1):
+    sys.exit("usage: gen_pretok.py <out.json>")
 pat = regex.compile(ST.QWEN35_PATTERN)
 hand = ["Hello, world!", "I'm you're we've she'll they'd don't 'S 'RE 'Ve 'LL", "a  b   c", "  lead", "trail  ", " \n ", "\n\n\n", "a\r\nb\r\n\r\nc", "x \n y", "   \n", "a \t b",
         "1234", "a1b2", "-12", ".5", "foo.bar(baz)", "!!! ???", " !!!\n\n", "!\r\n\r\nz", "́a", "áb", "!́", " ́x", "_j́", "日本語 テスト", "😀😀 😀", "'", "'s'", "'ss", "'re're", "  x", "a  b", "\x1c\x1dx", "a\x85\x85", " ", "", "  ", "\t", "　　あ"]

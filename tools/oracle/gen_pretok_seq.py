@@ -19,6 +19,10 @@ import re
 import subprocess
 import sys
 
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (3 <= len(sys.argv) - 1 <= 3):
+    sys.exit("usage: gen_pretok_seq.py <binary> <classes.txt> <out.json>  (or --full <classes> <out>)")
+
 sys.dont_write_bytecode = True
 NAMES = ["llm", "coder", "v3"]
 HAND = [

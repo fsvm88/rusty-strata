@@ -10,6 +10,10 @@ import hashlib
 import struct
 import sys
 
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (3 <= len(sys.argv) - 1 <= 3):
+    sys.exit("usage: gguf_pre_vocab.py <src.gguf> <out.gguf> <pre-tokenizer>")
+
 sys.dont_write_bytecode = True
 
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}

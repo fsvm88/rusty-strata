@@ -2,6 +2,10 @@
 """Writes testdata/oracle/deepseek41_synth_<case>_f32.txt from oracle_rows output (tools/oracle/README.md, section 13).
 Usage: mk_ds41_fixture.py CASE GGUF TOKENS POSITIONS BODY OUT LLAMA_SHA DATE"""
 import hashlib, sys
+
+# The command line is input: a wrong count fails with this usage line instead of an IndexError.
+if not (8 <= len(sys.argv) - 1 <= 8):
+    sys.exit("usage: mk_ds41_fixture.py <case> <gguf> <tokens> <positions> <body> <out> <sha> <date>")
 case, gguf, tokens, positions, body, out, sha, date = sys.argv[1:9]
 descr = {
     "base": "tiny random deepseek41 (plain), seed 41 (common::tiny_deepseek41_opts, case base)",

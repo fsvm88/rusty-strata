@@ -19,6 +19,8 @@ def load(path):
             d[(p[0], int(p[1]))] = np.array(p[2].split(), dtype=np.float64)
     return d
 
+if len(sys.argv) < 3:
+    sys.exit("usage: compare_trace41.py <a.trace> <b.trace> [--all]")
 a, b = load(sys.argv[1]), load(sys.argv[2])
 show_all = "--all" in sys.argv
 keys = sorted(set(a) & set(b), key=lambda k: (k[1], int(re.search(r"-(\d+)$", k[0]).group(1)) if re.search(r"-(\d+)$", k[0]) else 10**6, ORDER.index(k[0].rsplit("-", 1)[0]) if k[0].rsplit("-", 1)[0] in ORDER else 99))
