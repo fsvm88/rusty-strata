@@ -176,6 +176,9 @@ impl PleBlock {
                 + w.norm_query.len()
                 + w.norm_conv.len()
                 + w.conv_w.len()) as u64;
+        if let Some(e) = ops.gpu().take_pending_error() {
+            return Err(e);
+        }
         Ok(Self {
             shape,
             kernels: PleKernels::new(gpu),

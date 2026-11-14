@@ -269,6 +269,11 @@ impl GatedAttention {
         let (aq, _) = QuantPair::new(gpu, qdim)?;
         let f32s = |n: usize| ops.buf_zero(n as u64 * 4);
         let cache_bytes = (s.max_ctx * kvdim * 4) as u64;
+        // a zero-size allocation above returns a 4-byte stand-in with the error recorded: surface it here, not on the
+        // first `reset` (a direct user of this type has no engine `take_pending_error` call)
+        if let Some(e) = gpu.take_pending_error() {
+            return Err(e);
+        }
         Ok(Self {
             shape,
             sections,

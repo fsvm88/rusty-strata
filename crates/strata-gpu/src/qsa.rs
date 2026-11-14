@@ -276,6 +276,9 @@ impl QsaDev {
             };
             Proj { w, form }
         };
+        if let Some(e) = gpu.take_pending_error() {
+            return Err(e);
+        }
         Ok(Self {
             shape,
             sections,

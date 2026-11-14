@@ -31,6 +31,8 @@ pub(crate) enum Out {
     /// Argument text of the started call (spec S12d-R012).
     Args(String),
     Done {
+        /// The metrics request id (for a handler that must confirm or reclassify the outcome after validation).
+        mid: u64,
         finish: &'static str,
         prompt_tokens: usize,
         completion_tokens: usize,
@@ -204,6 +206,9 @@ pub(crate) struct GenRun {
     pub(crate) cancel: Option<Arc<AtomicBool>>,
     /// The request's monitor record (spec S15-R007); 0 when the monitor is off.
     pub(crate) monitor: u64,
+    /// The handler validates the answer after the worker ends (structured output): `end` must not count the request as
+    /// a success or write its record before the handler calls [`crate::metrics::Metrics::reclassify`].
+    pub(crate) defer_success: bool,
 }
 
 /// Runs the generation on a worker thread and streams processed pieces.
@@ -222,6 +227,7 @@ pub(crate) fn spawn_generation(
             accounting,
             cancel: shared_cancel,
             monitor,
+            defer_success,
         } = run;
         let _guard = guard;
         let _finished = FinishOnDrop(p.prefill.clone());
@@ -544,7 +550,11 @@ pub(crate) fn spawn_generation(
                         },
                     );
                     metrics.set_load_info(engine.load_info());
-                    metrics.end(mid, finish, stats.completion_tokens, outcome);
+                    if defer_success && outcome == metrics::Outcome::Completed {
+                        metrics.end_deferred(mid, finish, stats.completion_tokens);
+                    } else {
+                        metrics.end(mid, finish, stats.completion_tokens, outcome);
+                    }
                     metrics.monitor_usage(
                         monitor,
                         prompt_tokens,
@@ -556,6 +566,7 @@ pub(crate) fn spawn_generation(
                 // see the silent path above: the progress stream must be done before the client sees `[DONE]`
                 p.prefill.finished.store(true, Ordering::Relaxed);
                 let _ = tx.blocking_send(Out::Done {
+                    mid,
                     finish,
                     prompt_tokens,
                     completion_tokens: stats.completion_tokens,

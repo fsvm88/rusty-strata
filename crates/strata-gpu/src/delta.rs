@@ -89,6 +89,9 @@ impl DeltaOps {
         }
         let head_gate_src =
             include_str!("shaders/delta_head_gate.wgsl").replace("__HD__", &format!("{head_dim}u"));
+        if let Some(e) = gpu.take_pending_error() {
+            return Err(e);
+        }
         Ok(Self {
             head_dim,
             conv: pipeline(
@@ -323,6 +326,9 @@ impl DeltaMixer {
         let kernels = DeltaOps::new(gpu, hd)?;
         let (xq, _) = QuantPair::new(gpu, embd)?;
         let (oq, _) = QuantPair::new(gpu, vd)?;
+        if let Some(e) = gpu.take_pending_error() {
+            return Err(e);
+        }
         Ok(Self {
             shape,
             embd,

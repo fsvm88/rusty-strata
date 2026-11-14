@@ -136,6 +136,9 @@ impl HcRead {
         let gpu = ops.gpu();
         let k = HcKernels::new(gpu);
         let f = |n: u32| ops.buf_zero(u64::from(n) * 4);
+        if let Some(e) = gpu.take_pending_error() {
+            return Err(e);
+        }
         Ok(Self {
             shape,
             kernels: k,
@@ -257,6 +260,9 @@ impl HcWrite {
             return Err(GpuError::Shape(format!(
                 "hyper-connection write h={h} e={e}"
             )));
+        }
+        if let Some(e) = ops.gpu().take_pending_error() {
+            return Err(e);
         }
         Ok(Self {
             kernels: HcKernels::new(ops.gpu()),

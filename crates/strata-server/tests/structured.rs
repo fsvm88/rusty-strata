@@ -9,6 +9,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use strata_server::engine::MockEngine;
+use strata_server::request_log::RequestLogConfig;
 use strata_server::{ServerConfig, router};
 use tower::ServiceExt;
 
@@ -149,6 +150,149 @@ async fn invalid_generation_is_502_and_never_streams_content() {
         assert!(!raw.contains("\"delta\""), "{raw}");
         assert!(raw.contains("data: [DONE]"));
     }
+}
+
+async fn metrics_text(app: &Router) -> String {
+    let res = app
+        .clone()
+        .oneshot(
+            Request::get("/metrics?format=prometheus")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn metric_value(text: &str, name: &str, selector: Option<&str>) -> f64 {
+    // a counter family with only zero samples is not rendered at all (0 is its meaning)
+    text.lines()
+        .find(|l| l.starts_with(name) && selector.is_none_or(|s| l.contains(s)))
+        .and_then(|l| l.split_whitespace().last())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0)
+}
+
+// covers S12e-R009
+#[tokio::test(flavor = "multi_thread")]
+async fn a_validation_failure_is_not_counted_as_a_success() {
+    // non-stream: 502
+    let (_e, a) = app("## Film Plan - Photobooth");
+    let (st, body) = post(&a, &request(&format(&story_schema()), &json!({}))).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{body}");
+    let m = metrics_text(&a).await;
+    assert_eq!(
+        metric_value(&m, "vllm:request_success_total", None),
+        0.0,
+        "non-stream: {m}"
+    );
+    assert_eq!(
+        metric_value(
+            &m,
+            "strata:errors_total",
+            Some("kind=\"structured_output\""),
+        ),
+        1.0,
+        "non-stream: {m}"
+    );
+
+    // stream: the failure is the one SSE event, and the counters agree
+    let (_e, a) = app("## Film Plan - Photobooth");
+    let (st, raw) = post(
+        &a,
+        &request(&format(&story_schema()), &json!({"stream": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(raw.contains("structured_output_failed"), "{raw}");
+    let m = metrics_text(&a).await;
+    assert_eq!(
+        metric_value(&m, "vllm:request_success_total", None),
+        0.0,
+        "stream: {m}"
+    );
+    assert_eq!(
+        metric_value(
+            &m,
+            "strata:errors_total",
+            Some("kind=\"structured_output\""),
+        ),
+        1.0,
+        "stream: {m}"
+    );
+
+    // a valid structured answer still counts exactly one success
+    let (_e, a) = app(&story().to_string());
+    let (st, body) = post(&a, &request(&format(&story_schema()), &json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let m = metrics_text(&a).await;
+    assert_eq!(
+        metric_value(&m, "vllm:request_success_total", None),
+        1.0,
+        "{m}"
+    );
+    assert_eq!(
+        metric_value(
+            &m,
+            "strata:errors_total",
+            Some("kind=\"structured_output\""),
+        ),
+        0.0,
+        "{m}"
+    );
+}
+
+// covers S12e-R009
+#[tokio::test(flavor = "multi_thread")]
+async fn the_request_log_records_a_validation_failure_as_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.jsonl");
+    let logged = |script: &str| {
+        let e = Arc::new(MockEngine::new(&[script]));
+        router(
+            e,
+            ServerConfig {
+                request_log: Some(RequestLogConfig {
+                    path: path.clone(),
+                    max_bytes: 1 << 20,
+                    keep: 0,
+                }),
+                ..ServerConfig::default()
+            },
+        )
+    };
+    let wait = |want: usize| -> Vec<Value> {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let lines: Vec<Value> = text
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect();
+            if lines.len() >= want || std::time::Instant::now() > until {
+                return lines;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+
+    let a = logged("## Film Plan - Photobooth");
+    let (st, body) = post(&a, &request(&format(&story_schema()), &json!({}))).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{body}");
+    let lines = wait(1);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["outcome"], "error", "{}", lines[0]);
+    assert_eq!(lines[0]["path"], "/v1/chat/completions");
+
+    let a = logged(&story().to_string());
+    let (st, body) = post(&a, &request(&format(&story_schema()), &json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let lines = wait(2);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[1]["outcome"], "ok", "{}", lines[1]);
 }
 
 // covers S12e-R006

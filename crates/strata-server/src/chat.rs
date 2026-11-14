@@ -122,6 +122,7 @@ pub(crate) async fn chat_completions(
             accounting: Accounting::Own(ticket),
             cancel: Some(cancel.clone()),
             monitor: monitor.id(),
+            defer_success: format.is_some(),
         },
         "/v1/chat/completions",
         s.config.engine_silence,
@@ -198,21 +199,31 @@ pub(crate) async fn chat_completions(
             // streamed calls are only enabled for the streaming path (spec S12d-R012)
             Out::CallStart { .. } | Out::Args(_) => {}
             Out::Done {
+                mid,
                 finish,
                 prompt_tokens,
                 completion_tokens,
                 cached_tokens,
                 ..
-            } => last = Some((finish, prompt_tokens, completion_tokens, cached_tokens)),
+            } => last = Some((mid, finish, prompt_tokens, completion_tokens, cached_tokens)),
             Out::Failed(m) => return Err(ApiError::server(m)),
         }
     }
-    let Some((finish, pt, ct, cached)) = last else {
+    let Some((mid, finish, pt, ct, cached)) = last else {
         let e = ApiError::server("the engine ended without a result");
         monitor.error(e.status.as_u16(), &e.body());
         return Err(e);
     };
     let verdict = format.as_ref().map(|f| f.validate(&content, finish));
+    // a structured request was not counted at the end of the generation: the handler decides now that it has seen the
+    // whole answer (a validation failure is an error, not a success, and the request-log outcome says so). The guard
+    // resolves an abandoned handler (client disconnect) as an error.
+    let mut deferred = format
+        .is_some()
+        .then(|| crate::metrics::DeferredOutcome::new(s.metrics.clone(), mid));
+    if let Some(guard) = deferred.take() {
+        guard.resolve(verdict.as_ref().is_none_or(Result::is_ok));
+    }
     if let Some(v) = &verdict {
         match v {
             Ok(canonical) => content.clone_from(canonical),

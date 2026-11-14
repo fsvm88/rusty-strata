@@ -63,6 +63,7 @@ pub(crate) async fn messages(
             accounting: Accounting::Own(ticket),
             cancel: Some(cancel.clone()),
             monitor: monitor.id(),
+            defer_success: false,
         },
         "/v1/messages",
         s.config.engine_silence,

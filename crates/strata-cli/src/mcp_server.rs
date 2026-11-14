@@ -1809,9 +1809,20 @@ struct Workers {
     done: Condvar,
 }
 
+/// Concurrent `tools/call` workers one MCP server runs. Each `strata_start` can spawn a server, so an unbounded
+/// pipeline of calls from one client could start hundreds of processes (hardening pass 10).
+const MAX_PENDING_CALLS: usize = 8;
+
 impl Workers {
-    fn start<F: FnOnce() + Send + 'static>(self: &Arc<Self>, f: F) {
-        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    /// Starts `f` on a worker thread; `false` when [`MAX_PENDING_CALLS`] are already running.
+    fn start<F: FnOnce() + Send + 'static>(self: &Arc<Self>, f: F) -> bool {
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if *pending >= MAX_PENDING_CALLS {
+                return false;
+            }
+            *pending += 1;
+        }
         let me = Arc::clone(self);
         thread::spawn(move || {
             f();
@@ -1819,6 +1830,7 @@ impl Workers {
             *pending = pending.saturating_sub(1);
             me.done.notify_all();
         });
+        true
     }
 
     /// Waits until no call is running or `timeout` passes.
@@ -1954,12 +1966,20 @@ pub fn serve<W: Write + Send + 'static>(
                     && msg.get("id").is_some_and(|i| !i.is_null());
                 if is_call {
                     let server = Arc::clone(server);
-                    let sink = Arc::clone(sink);
-                    workers.start(move || {
+                    let worker_sink = Arc::clone(sink);
+                    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                    let started = workers.start(move || {
                         if let Some(answer) = handle(&server, &msg) {
-                            let _ = sink.send(&answer);
+                            let _ = worker_sink.send(&answer);
                         }
                     });
+                    if !started {
+                        sink.send(&error_response(
+                            id,
+                            -32000,
+                            "too many concurrent tool calls; retry when one finishes",
+                        ))?;
+                    }
                 } else if let Some(answer) = handle(server, &msg) {
                     sink.send(&answer)?;
                 }
@@ -2349,5 +2369,33 @@ mod start_tests {
                 .any(|l| l.as_str() == Some("boom: this file cannot be loaded")),
             "{logs}"
         );
+    }
+}
+
+#[cfg(test)]
+mod worker_cap_tests {
+    use super::{MAX_PENDING_CALLS, Workers};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    #[test]
+    fn only_the_cap_of_tool_calls_runs_at_once() {
+        let workers = Arc::new(Workers::default());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        for _ in 0..MAX_PENDING_CALLS {
+            let g = Arc::clone(&gate);
+            assert!(workers.start(move || {
+                let (open, ready) = &*g;
+                let mut open = open.lock().unwrap();
+                while !*open {
+                    open = ready.wait(open).unwrap();
+                }
+            }));
+        }
+        // the ninth call is refused instead of starting another (possibly model-loading) thread
+        assert!(!workers.start(|| {}));
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        workers.wait(Duration::from_secs(5));
     }
 }

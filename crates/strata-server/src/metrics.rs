@@ -1,6 +1,6 @@
 //! Request accounting and the Prometheus/JSON renderings (spec S15).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -469,6 +469,9 @@ struct Inner {
     strata: Strata,
     /// What the running request has reported for its record (spec S23-R020); reset by `begin`.
     req: ReqAcc,
+    /// Requests whose success the handler decides after the worker ended (structured output): the record is held
+    /// (`None` when no request log is configured) until `reclassify` confirms the outcome.
+    deferred: HashMap<u64, Option<RequestRecord>>,
 }
 
 /// What a request has reported so far for its record (spec S23-R020). Each field is set by one call per request
@@ -481,6 +484,39 @@ struct ReqAcc {
     proposed: usize,
     accepted: usize,
     steps: StepStats,
+}
+
+/// A structured request whose success was deferred at the end of the generation. The handler resolves it after
+/// validation; dropping it unresolved (a client disconnect, a panic) records an error so the deferred entry cannot be
+/// left uncounted.
+pub(crate) struct DeferredOutcome {
+    metrics: Arc<Metrics>,
+    id: u64,
+    armed: bool,
+}
+
+impl DeferredOutcome {
+    pub(crate) fn new(metrics: Arc<Metrics>, id: u64) -> Self {
+        Self {
+            metrics,
+            id,
+            armed: true,
+        }
+    }
+
+    /// Confirms the request and disarms the drop guard.
+    pub(crate) fn resolve(mut self, ok: bool) {
+        self.armed = false;
+        self.metrics.reclassify(self.id, ok);
+    }
+}
+
+impl Drop for DeferredOutcome {
+    fn drop(&mut self) {
+        if self.armed {
+            self.metrics.reclassify(self.id, false);
+        }
+    }
 }
 
 /// Seconds rounded to microseconds, as the records write them.
@@ -1322,6 +1358,50 @@ impl Metrics {
 
     /// The request ended.
     pub fn end(&self, id: u64, finish: &str, completion_tokens: usize, outcome: Outcome) {
+        self.end_with(id, finish, completion_tokens, outcome, false);
+    }
+
+    /// The worker finished successfully, but the handler still has to validate the answer (structured output): the
+    /// request is neither counted as a success nor given to the request log yet. [`Metrics::reclassify`] completes it.
+    pub fn end_deferred(&self, id: u64, finish: &str, completion_tokens: usize) {
+        self.end_with(id, finish, completion_tokens, Outcome::Completed, true);
+    }
+
+    /// Confirms a deferred request: `true` counts it as successful, `false` records a structured-output error (the
+    /// `vllm:request_success_total` counter and the request-log `outcome` are corrected). No-op for a request that was
+    /// not deferred.
+    pub fn reclassify(&self, id: u64, ok: bool) {
+        let record = {
+            let mut i = self.lock();
+            let Some(record) = i.deferred.remove(&id) else {
+                return;
+            };
+            if ok {
+                i.totals.successes += 1;
+            } else {
+                *i.strata.errors.entry("structured_output").or_default() += 1;
+            }
+            if let Some(r) = i.ring.iter_mut().find(|r| r.id == id) {
+                r.state = if ok { "completed" } else { "error" };
+            }
+            record
+        };
+        if let (Some(log), Some(mut rec)) = (self.request_log.get(), record) {
+            if !ok {
+                rec.outcome = "error";
+            }
+            log.submit(rec);
+        }
+    }
+
+    fn end_with(
+        &self,
+        id: u64,
+        finish: &str,
+        completion_tokens: usize,
+        outcome: Outcome,
+        defer: bool,
+    ) {
         let mut i = self.lock();
         let now = Instant::now();
         let start = i.started.unwrap_or(now);
@@ -1373,8 +1453,8 @@ impl Metrics {
             Outcome::Completed => {}
         }
         match outcome {
-            Outcome::Completed => i.totals.successes += 1,
-            Outcome::Disconnected | Outcome::Error => {}
+            Outcome::Completed if !defer => i.totals.successes += 1,
+            Outcome::Completed | Outcome::Disconnected | Outcome::Error => {}
         }
         match outcome {
             Outcome::Completed => {
@@ -1452,6 +1532,12 @@ impl Metrics {
                     .collect(),
             }
         });
+        if defer {
+            // the handler decides; `record` is `None` when no request log is configured, but the id must still be
+            // remembered so `reclassify` can count the outcome
+            i.deferred.insert(id, record);
+            return;
+        }
         drop(i);
         if let (Some(log), Some(rec)) = (self.request_log.get(), record) {
             log.submit(rec);

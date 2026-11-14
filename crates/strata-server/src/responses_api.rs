@@ -150,6 +150,7 @@ pub(crate) async fn responses(
             accounting: Accounting::Own(ticket),
             cancel: Some(cancel.clone()),
             monitor: monitor.id(),
+            defer_success: format.is_some(),
         },
         "/v1/responses",
         s.config.engine_silence,
@@ -169,6 +170,13 @@ pub(crate) async fn responses(
             outs.push(o);
         }
         let called = declared_tools && outs.iter().any(|o| matches!(o, Out::Call { .. }));
+        let mid = outs.iter().find_map(|o| match o {
+            Out::Done { mid, .. } => Some(*mid),
+            _ => None,
+        });
+        // resolved below (the drop guard records an abandoned handler as an error)
+        let mut deferred =
+            mid.map(|id| crate::metrics::DeferredOutcome::new(s.metrics.clone(), id));
         let content: String = outs
             .iter()
             .filter_map(|o| match o {
@@ -209,10 +217,17 @@ pub(crate) async fn responses(
         let mut structured_error = None;
         match verdict {
             Err(e) => {
+                // the worker deferred the success: this validation failure is the request's outcome
+                if let Some(guard) = deferred.take() {
+                    guard.resolve(false);
+                }
                 events.extend(asm.fail("structured_output_failed", &e.message));
                 structured_error = Some(e);
             }
             Ok(canonical) => {
+                if let Some(guard) = deferred.take() {
+                    guard.resolve(true);
+                }
                 let mut placed = false;
                 for o in outs {
                     match o {

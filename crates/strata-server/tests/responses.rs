@@ -743,3 +743,36 @@ async fn text_format_json_schema_is_validated() {
         StatusCode::OK // plain text is never validated
     );
 }
+
+// covers S12e-R012
+#[tokio::test(flavor = "multi_thread")]
+async fn a_validation_failure_is_an_error_in_the_metrics() {
+    let schema =
+        json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]});
+    let req = json!({"input": "x", "text": {"format": {"type": "json_schema", "name": "n",
+        "schema": schema, "strict": true}}});
+    let a = app(Arc::new(MockEngine::new(&["</think>{\"a\": \"no\"}"])));
+    let (st, body) = post_responses(&a, &req).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{body}");
+    let (st, m) = send(
+        &a,
+        Request::get("/metrics?format=prometheus")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let value = |name: &str, selector: Option<&str>| -> f64 {
+        m.lines()
+            .find(|l| l.starts_with(name) && selector.is_none_or(|s| l.contains(s)))
+            .and_then(|l| l.split_whitespace().last())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0)
+    };
+    assert_eq!(value("vllm:request_success_total", None), 0.0, "{m}");
+    assert_eq!(
+        value("strata:errors_total", Some("kind=\"structured_output\"")),
+        1.0,
+        "{m}"
+    );
+}

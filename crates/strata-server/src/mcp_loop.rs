@@ -93,6 +93,8 @@ pub(crate) async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
                 },
                 cancel: Some(Arc::clone(&cancel)),
                 monitor,
+                // the MCP loop records one outcome over its rounds; structured validation is not part of this path
+                defer_success: false,
             },
             "/v1/chat/completions",
             state.config.engine_silence,
