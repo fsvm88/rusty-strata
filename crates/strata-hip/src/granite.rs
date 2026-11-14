@@ -21,6 +21,7 @@ use crate::chunk::{GroupBufs, mm_rows, view as cview};
 use crate::dense_seq::Kv;
 use crate::mamba2::{DMamba2, MambaChunk, MambaWork};
 use crate::mat::{Mat, model_error, silu_mul_rows};
+use crate::shared_impl::{chunked_prefill_fn, plain_forward_fn};
 use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
 
 /// One layer's mixer.
@@ -589,6 +590,9 @@ impl<'a> HipGranite<'a> {
         Ok(())
     }
 
+    plain_forward_fn!();
+    chunked_prefill_fn!();
+
     fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
         if self.pos >= self.context {
             return Err(HipError::Invalid(format!(
@@ -618,38 +622,6 @@ impl<'a> HipGranite<'a> {
             logits.iter_mut().for_each(|v| *v *= inv);
         }
         Ok(logits)
-    }
-
-    /// One token: the logits for the next.
-    ///
-    /// # Errors
-    /// [`HipError::Invalid`] for a token outside the vocabulary or a full context; any device error.
-    pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, HipError> {
-        self.step(token, true)
-    }
-
-    /// Consumes `tokens` without computing logits (one token at a time).
-    ///
-    /// # Errors
-    /// As [`Self::forward`].
-    pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
-        if self.pos + tokens.len() > self.context {
-            return Err(HipError::Invalid(format!(
-                "context {} is full",
-                self.context
-            )));
-        }
-        let rows = self.chunk.as_ref().map_or(1, |c| c.rows);
-        for piece in tokens.chunks(rows) {
-            if piece.len() == 1 || self.chunk.is_none() {
-                for &t in piece {
-                    self.step(t, false)?;
-                }
-            } else {
-                self.prefill_chunk(piece)?;
-            }
-        }
-        Ok(())
     }
 
     /// The token rows of one batched prompt chunk (1 when the batched path is off).

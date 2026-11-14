@@ -21,6 +21,7 @@ use strata_gguf::GgufSet;
 
 use crate::dense_seq::Kv;
 use crate::mat::{Mat, f32_vec, model_error};
+use crate::shared_impl::{plain_forward_fn, split_prefill_fn};
 use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
 
 /// The routed expert branch of a layer.
@@ -735,6 +736,9 @@ impl<'a> HipGemma4<'a> {
         Ok(())
     }
 
+    plain_forward_fn!();
+    split_prefill_fn!();
+
     fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
         if self.pos >= self.context {
             return Err(HipError::Invalid(format!(
@@ -801,42 +805,6 @@ impl<'a> HipGemma4<'a> {
             logits.iter_mut().for_each(|v| *v = (*v / c).tanh() * c);
         }
         Ok(logits)
-    }
-
-    /// One token: the logits for the next.
-    ///
-    /// # Errors
-    /// [`HipError::Invalid`] for a token outside the vocabulary or a full context; any device error.
-    pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, HipError> {
-        self.step(token, true)
-    }
-
-    /// Consumes `tokens` without computing logits (one token at a time).
-    ///
-    /// # Errors
-    /// As [`Self::forward`].
-    pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
-        if self.pos + tokens.len() > self.context {
-            return Err(HipError::Invalid(format!(
-                "context {} is full",
-                self.context
-            )));
-        }
-        if self.mask.iter().all(|&m| m) {
-            for &t in tokens {
-                self.step(t, false)?;
-            }
-            return Ok(());
-        }
-        // some layers on the host: chunks of prompt tokens go through the layers run by run (device runs token by token, host runs as one batch)
-        for chunk in tokens.chunks(PREFILL_CHUNK) {
-            if chunk.len() == 1 {
-                self.step(chunk[0], false)?;
-            } else {
-                self.prefill_chunk(chunk)?;
-            }
-        }
-        Ok(())
     }
 
     /// `chunk` prompt tokens through all layers, run by run: a run of device layers takes the tokens one at a time (their KV advances in order), a

@@ -418,3 +418,83 @@ macro_rules! expert_resize_methods {
     };
 }
 pub(crate) use expert_resize_methods;
+
+// The plain one-token forward of the split/recurrent engines (`self.step(token, want_logits = true)`).
+macro_rules! plain_forward_fn {
+    () => {
+        /// Runs one token through the model and returns its logits.
+        ///
+        /// # Errors
+        /// As [`Self::step`].
+        pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, HipError> {
+            self.step(token, true)
+        }
+    };
+}
+pub(crate) use plain_forward_fn;
+
+// The prompt pass of an engine with an optional row-batched path (`self.chunk: Option<Chunk>`): chunks of `rows`
+// tokens through `prefill_chunk`, single tokens through `step`. The header check runs before anything is written.
+macro_rules! chunked_prefill_fn {
+    () => {
+        /// Consumes `tokens` without computing logits (chunks through the row-batched path when one is built).
+        ///
+        /// # Errors
+        /// As [`Self::forward`].
+        pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
+            if self.pos + tokens.len() > self.context {
+                return Err(HipError::Invalid(format!(
+                    "context {} is full",
+                    self.context
+                )));
+            }
+            let rows = self.chunk.as_ref().map_or(1, |c| c.rows);
+            for piece in tokens.chunks(rows) {
+                if piece.len() == 1 || self.chunk.is_none() {
+                    for &t in piece {
+                        self.step(t, false)?;
+                    }
+                } else {
+                    self.prefill_chunk(piece)?;
+                }
+            }
+            Ok(())
+        }
+    };
+}
+pub(crate) use chunked_prefill_fn;
+
+// The prompt pass of a split engine with a per-layer `mask`: with every layer on the device, token by token; with a
+// host tail, chunks of `PREFILL_CHUNK` through `prefill_chunk` (the device runs a chunk token by token, the host runs
+// it as one batch).
+macro_rules! split_prefill_fn {
+    () => {
+        /// Consumes `tokens` without computing logits.
+        ///
+        /// # Errors
+        /// As [`Self::forward`].
+        pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
+            if self.pos + tokens.len() > self.context {
+                return Err(HipError::Invalid(format!(
+                    "context {} is full",
+                    self.context
+                )));
+            }
+            if self.mask.iter().all(|&m| m) {
+                for &t in tokens {
+                    self.step(t, false)?;
+                }
+                return Ok(());
+            }
+            for chunk in tokens.chunks(PREFILL_CHUNK) {
+                if chunk.len() == 1 {
+                    self.step(chunk[0], false)?;
+                } else {
+                    self.prefill_chunk(chunk)?;
+                }
+            }
+            Ok(())
+        }
+    };
+}
+pub(crate) use split_prefill_fn;
