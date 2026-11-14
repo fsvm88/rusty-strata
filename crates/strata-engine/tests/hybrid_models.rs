@@ -110,6 +110,23 @@ fn a_batch_read_equals_one_token_at_a_time_and_a_slot_resumes_bit_for_bit() {
             bits(&m.forward_batch(&mut restored, &TOKENS[4..]).unwrap()),
             bits(&m.forward_batch(&mut live, &TOKENS[4..]).unwrap())
         );
+        // a quantised cache keeps one scale row per `n_head_kv * head_dim` row: restoring it with one head's width
+        // re-quantises every kv head with head 0's scale and silently changes the text
+        use strata_engine::attention::KvFormat;
+        for kv in [KvFormat::Int8, KvFormat::Q4, KvFormat::K8V4] {
+            let mut live = m.new_state_with(kv);
+            let logits = m.forward_batch(&mut live, &TOKENS[..4]).unwrap();
+            let bytes = Slot::encode_granitehybrid("m", &TOKENS[..4], &live, &logits);
+            let mut restored = Slot::decode(&bytes, "m")
+                .unwrap()
+                .into_granitehybrid(&m)
+                .unwrap();
+            assert_eq!(
+                bits(&m.forward_batch(&mut restored, &TOKENS[4..]).unwrap()),
+                bits(&m.forward_batch(&mut live, &TOKENS[4..]).unwrap()),
+                "{kv:?}"
+            );
+        }
     });
     with_bytes(&tiny_nemotron_h_with(7, &[]), |set| {
         let m = NemotronH::load(set).unwrap();
@@ -245,6 +262,19 @@ fn lfm2moe_loads_batches_and_resumes_from_a_slot() {
             bits(&m.forward_batch(&mut restored, &TOKENS[4..]).unwrap()),
             bits(&m.forward_batch(&mut live, &TOKENS[4..]).unwrap())
         );
+        // as for granitehybrid: the quantised row width is the whole `n_head_kv * head_dim` cell
+        use strata_engine::attention::KvFormat;
+        for kv in [KvFormat::Int8, KvFormat::Q4, KvFormat::K8V4] {
+            let mut live = m.new_state_with(kv);
+            let logits = m.forward_batch(&mut live, &TOKENS[..4]).unwrap();
+            let bytes = Slot::encode_lfm2("m", &TOKENS[..4], &live, &logits);
+            let mut restored = Slot::decode(&bytes, "m").unwrap().into_lfm2(&m).unwrap();
+            assert_eq!(
+                bits(&m.forward_batch(&mut restored, &TOKENS[4..]).unwrap()),
+                bits(&m.forward_batch(&mut live, &TOKENS[4..]).unwrap()),
+                "{kv:?}"
+            );
+        }
     });
     // the per-layer kv-head array marks the convolution layers; a scalar is refused by name, as are bad widths
     for (k, v, want) in [

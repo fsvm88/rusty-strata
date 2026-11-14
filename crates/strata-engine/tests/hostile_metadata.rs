@@ -107,6 +107,13 @@ fn absurd_qwen4exp_indexer_budgets_are_errors() {
         |set| Qwen4Exp::load(set).map(drop),
         "overflows",
     );
+    // the QSA indexer rotates the trailing rope width of a head; a head shorter than that panicked on the first block
+    refused(
+        "qwen4-qsa-rope",
+        &common::tiny_qwen4_qsa_with(5, &[("attention.indexer.key_length", Value::U32(4))]),
+        |set| Qwen4Exp::load(set).map(drop),
+        "below rope.dimension_count",
+    );
 }
 
 // covers S17-R003

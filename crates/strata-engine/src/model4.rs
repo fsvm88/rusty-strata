@@ -155,6 +155,13 @@ impl Hp4 {
         {
             return bad("attention.indexer.head_count and key_length must be positive");
         }
+        // the QSA indexer rotates the trailing `rope.dimension_count` elements of each head; a head shorter than that
+        // indexes past it in `rope_text_with_scaling` on the first completed block (deepseek4 has the same check)
+        if let Some((_, dim, _)) = self.index
+            && self.n_rot > dim
+        {
+            return bad("attention.indexer.key_length is below rope.dimension_count");
+        }
         // `QsaHp::budget` is `top_k + ratio - 1` cells; a hostile top_k/ratio pair must be a typed error, not an
         // overflow panic on the first token (ADR 0040)
         if let (Some((_, _, top_k)), Some(&max_ratio)) = (self.index, self.ratios.iter().max())

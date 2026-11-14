@@ -295,13 +295,24 @@ impl MtpSubsetHead {
         if ids.is_empty() {
             return None;
         }
-        let rows: Option<Vec<usize>> = ids
-            .iter()
-            .map(|&id| ((id as usize) < main.hp.n_vocab).then_some(id as usize))
-            .collect();
-        let (data, ty) = main.output.gather_rows(&rows?)?;
+        // One gathered row per *distinct* id: a 4 MB asset of repeated ids used to request one full head row per
+        // entry (gigabytes for a Q6_K head) on the first MTP request. Distinct ids are bounded by the vocabulary.
+        let mut seen = std::collections::HashSet::with_capacity(ids.len().min(main.hp.n_vocab));
+        let mut rows: Vec<usize> = Vec::with_capacity(ids.len().min(main.hp.n_vocab));
+        let mut kept: Vec<u32> = Vec::with_capacity(rows.capacity());
+        for &id in ids {
+            let row = id as usize;
+            if row >= main.hp.n_vocab {
+                return None;
+            }
+            if seen.insert(row) {
+                rows.push(row);
+                kept.push(id);
+            }
+        }
+        let (data, ty) = main.output.gather_rows(&rows)?;
         Some(Self {
-            ids: ids.to_vec(),
+            ids: kept,
             data,
             ty,
             cols: main.hp.n_embd,

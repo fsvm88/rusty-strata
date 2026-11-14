@@ -754,12 +754,9 @@ impl Slot {
     /// # Errors
     /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
     pub fn into_granitehybrid(self, m: &GraniteHybrid) -> Result<SeqState, SlotError> {
-        self.into_seq(
-            KIND_GRANITEHYBRID,
-            m.hp.head_dim,
-            m.hp.n_head_kv,
-            m.new_state(),
-        )
+        // the live cache is written per `n_head_kv * head_dim` row (granitehybrid's `gqa_attend_window`), so a
+        // quantised restore must use that width: `head_dim` alone re-quantises every head with kv head 0's scale
+        self.into_seq(KIND_GRANITEHYBRID, m.kv_row_width(), 1, m.new_state())
     }
 
     /// Binds the state to a `nemotron_h_moe` model: a recurrent state per Mamba2 layer, a cache of `pos` rows per attention
@@ -822,7 +819,8 @@ impl Slot {
     /// # Errors
     /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
     pub fn into_lfm2(self, m: &Lfm2Moe) -> Result<SeqState, SlotError> {
-        self.into_seq(KIND_LFM2, m.hp.head_dim, m.hp.n_head_kv, m.new_state())
+        // as for granitehybrid: the live row width is `n_head_kv * head_dim`, not one head
+        self.into_seq(KIND_LFM2, m.kv_row_width(), 1, m.new_state())
     }
 
     /// Binds the state to a `gemma4` model: every layer a cache of `pos` rows of that layer's width (S17-R013).

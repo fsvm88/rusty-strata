@@ -10,7 +10,7 @@ use strata_testkit as common;
 use common::{MtpFixture, N_VOCAB, tiny_mtp_file, tiny_qwen4_file};
 use strata_engine::model::ModelError;
 use strata_engine::model4::{Checkpoint4, Qwen4Exp, SeqState4};
-use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpStats};
+use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpStats, MtpSubsetHead};
 use strata_engine::sampler::SamplerParams;
 use strata_engine::speculate::{DecodeParams, Decoder, Drafter, LookupDrafter, decode};
 use strata_gguf::GgufSet;
@@ -1052,6 +1052,11 @@ fn a_subset_head_proposes_the_same_tokens_as_the_masked_full_head() {
             );
             assert!(sub_props.iter().all(|t| subset.contains(t)));
         }
+        // repeated ids gather one row each: a large asset of duplicates must not multiply the head's memory
+        let duplicated: Vec<u32> = subset.iter().flat_map(|&t| [t, t]).collect();
+        let head = MtpSubsetHead::from_model(m, &duplicated).unwrap();
+        assert_eq!(head.len(), subset.len());
+        assert_eq!(head.ids(), subset.as_slice());
     });
 }
 
