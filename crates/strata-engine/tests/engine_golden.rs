@@ -7,7 +7,9 @@
 //!     cargo test --release -p strata-engine --test engine_golden qwen3moe -- --ignored --nocapture --exact
 //! ```
 //!
-//! (`STRATA_GOLDEN_QWEN2MOE`, `STRATA_GOLDEN_MIXTRAL` likewise.) Each prints `GOLDEN <arch> <step> <sha256>` lines: the SHA-256 of the
+//! (`STRATA_GOLDEN_QWEN2MOE`, `STRATA_GOLDEN_MIXTRAL`, `STRATA_GOLDEN_DEEPSEEK4`, `STRATA_GOLDEN_DEEPSEEK41` likewise; the
+//! DeepSeek files are the 145 GB V4-Flash and 217 GB V4.1-Flash shards, and the same 5-token prompt runs in well under a
+//! minute when the file is page-cached.) Each prints `GOLDEN <arch> <step> <sha256>` lines: the SHA-256 of the
 //! logits bytes of a 5-token batched prefill (last row and all rows) and of four greedy decode steps. The output must be identical
 //! before and after a refactor that is not meant to change numerics. It asserts nothing itself: it is a recorder.
 #![allow(missing_docs)]
@@ -73,6 +75,19 @@ golden!(
     "qwen2moe",
     strata_engine::qwen2moe::Qwen2Moe
 );
+golden!(
+    deepseek4,
+    "STRATA_GOLDEN_DEEPSEEK4",
+    "deepseek4",
+    strata_engine::deepseek4::Deepseek4
+);
+golden!(
+    deepseek41,
+    "STRATA_GOLDEN_DEEPSEEK41",
+    "deepseek41",
+    strata_engine::deepseek41::Deepseek41
+);
+
 golden!(
     mixtral,
     "STRATA_GOLDEN_MIXTRAL",

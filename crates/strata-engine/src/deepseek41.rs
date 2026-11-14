@@ -40,8 +40,8 @@ use rayon::prelude::*;
 use strata_gguf::{GgufSet, Value};
 
 use crate::deepseek4::{
-    embed_streams, hc_post_streams, hc_sinkhorn, layer_rope_scaling, per_layer_f32,
-    rotate_rope_tail,
+    Hc, embed_streams, hc_post_streams, hc_sinkhorn, hc_tensors, layer_rope_scaling,
+    out_proj_chunk, per_layer_f32, rotate_rope_tail,
 };
 use crate::linear::Matrix;
 use crate::model::{
@@ -314,12 +314,6 @@ impl Deepseek41Hparams {
 }
 
 /// The three hyper-connection tensors of one sublayer.
-struct Hc<'a> {
-    fn_: Matrix<'a>,
-    base: Vec<f32>,
-    scale: [f32; 3],
-}
-
 /// What one hyper-connection computes from the streams.
 struct Mix {
     pre: Vec<f32>,
@@ -631,22 +625,6 @@ fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), Model
         ));
     }
     Ok(())
-}
-
-fn hc_tensors<'a>(
-    set: &'a GgufSet,
-    il: usize,
-    which: &str,
-    hc_dim: usize,
-    mix: usize,
-) -> Result<Hc<'a>, ModelError> {
-    let t = |s: &str| format!("blk.{il}.hc_{which}_{s}.weight");
-    let scale = f32_tensor(set, &t("scale"), 3)?;
-    Ok(Hc {
-        fn_: matrix(set, &t("fn"), hc_dim, mix)?,
-        base: f32_tensor(set, &t("base"), mix)?,
-        scale: [scale[0], scale[1], scale[2]],
-    })
 }
 
 /// Reads a float or integer-valued array of per-layer numbers as `i32`s (`kv_source_layers` and friends hold layer indexes).
@@ -1414,28 +1392,17 @@ impl<'a> Deepseek41<'a> {
     fn out_proj_chunk(&self, il: usize, att: &[f32], t: usize) -> Vec<f32> {
         let hp = &self.hp;
         let layer = &self.layers[il];
-        let (og, ol) = (hp.o_groups, hp.o_lora);
-        let row = hp.n_head * hp.head_dim;
-        let gd = row / og;
-        let mut oa = vec![0f32; t * og * ol];
-        for g in 0..og {
-            let gather: Vec<f32> = (0..t)
-                .flat_map(|i| {
-                    att[i * row + g * gd..i * row + (g + 1) * gd]
-                        .iter()
-                        .copied()
-                })
-                .collect();
-            let mut part = vec![0f32; t * ol];
-            layer.wo_a.get(g).matmul(&gather, t, &mut part);
-            for i in 0..t {
-                oa[i * og * ol + g * ol..i * og * ol + (g + 1) * ol]
-                    .copy_from_slice(&part[i * ol..(i + 1) * ol]);
-            }
-        }
-        let mut out = vec![0f32; t * hp.n_embd];
-        layer.wo_b.matmul(&oa, t, &mut out);
-        out
+        out_proj_chunk(
+            &layer.wo_a,
+            &layer.wo_b,
+            hp.n_head,
+            hp.head_dim,
+            hp.o_groups,
+            hp.o_lora,
+            hp.n_embd,
+            att,
+            t,
+        )
     }
 
     /// The attention of layer `il` for one token from its projections: updates the layer's state (window, pooling, blocks),

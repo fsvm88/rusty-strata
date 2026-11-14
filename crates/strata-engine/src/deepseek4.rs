@@ -255,13 +255,13 @@ impl Deepseek4Hparams {
 }
 
 /// The three hyper-connection tensors of one sublayer.
-struct Hc<'a> {
+pub(crate) struct Hc<'a> {
     /// `[hc * n_embd -> (2 + hc) * hc]`.
-    fn_: Matrix<'a>,
+    pub(crate) fn_: Matrix<'a>,
     /// `(2 + hc) * hc` offsets: `pre` (hc), `post` (hc), `comb` (hc * hc).
-    base: Vec<f32>,
+    pub(crate) base: Vec<f32>,
     /// `[pre, post, comb]` multipliers.
-    scale: [f32; 3],
+    pub(crate) scale: [f32; 3],
 }
 
 /// An attention compressor's tensors.
@@ -574,7 +574,7 @@ fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), Model
     Ok(())
 }
 
-fn hc_tensors<'a>(
+pub(crate) fn hc_tensors<'a>(
     set: &'a GgufSet,
     il: usize,
     which: &str,
@@ -588,6 +588,47 @@ fn hc_tensors<'a>(
         base: f32_tensor(set, &t("base"), mix)?,
         scale: [scale[0], scale[1], scale[2]],
     })
+}
+
+/// The grouped low-rank output projection of `t` rows: gather each group's slice, project with `wo_a`, write it back
+/// group by group, then `wo_b`. Row `i` is bit-identical to the one-row projection on that row.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the two model versions pass the same hparams and the layer's two matrices; a struct would only rename the call"
+)]
+pub(crate) fn out_proj_chunk(
+    wo_a: &ExpertSet<'_>,
+    wo_b: &Matrix<'_>,
+    n_head: usize,
+    head_dim: usize,
+    o_groups: usize,
+    o_lora: usize,
+    n_embd: usize,
+    att: &[f32],
+    t: usize,
+) -> Vec<f32> {
+    let (og, ol) = (o_groups, o_lora);
+    let row = n_head * head_dim;
+    let gd = row / og;
+    let mut oa = vec![0f32; t * og * ol];
+    for g in 0..og {
+        let gather: Vec<f32> = (0..t)
+            .flat_map(|i| {
+                att[i * row + g * gd..i * row + (g + 1) * gd]
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        let mut part = vec![0f32; t * ol];
+        wo_a.get(g).matmul(&gather, t, &mut part);
+        for i in 0..t {
+            oa[i * og * ol + g * ol..i * og * ol + (g + 1) * ol]
+                .copy_from_slice(&part[i * ol..(i + 1) * ol]);
+        }
+    }
+    let mut out = vec![0f32; t * n_embd];
+    wo_b.matmul(&oa, t, &mut out);
+    out
 }
 
 fn compressor<'a>(
@@ -1161,28 +1202,17 @@ impl<'a> Deepseek4<'a> {
     fn out_proj_chunk(&self, il: usize, att: &[f32], t: usize) -> Vec<f32> {
         let hp = &self.hp;
         let layer = &self.layers[il];
-        let (og, ol) = (hp.o_groups, hp.o_lora);
-        let row = hp.n_head * hp.head_dim;
-        let gd = row / og;
-        let mut oa = vec![0f32; t * og * ol];
-        for g in 0..og {
-            let gather: Vec<f32> = (0..t)
-                .flat_map(|i| {
-                    att[i * row + g * gd..i * row + (g + 1) * gd]
-                        .iter()
-                        .copied()
-                })
-                .collect();
-            let mut part = vec![0f32; t * ol];
-            layer.wo_a.get(g).matmul(&gather, t, &mut part);
-            for i in 0..t {
-                oa[i * og * ol + g * ol..i * og * ol + (g + 1) * ol]
-                    .copy_from_slice(&part[i * ol..(i + 1) * ol]);
-            }
-        }
-        let mut out = vec![0f32; t * hp.n_embd];
-        layer.wo_b.matmul(&oa, t, &mut out);
-        out
+        out_proj_chunk(
+            &layer.wo_a,
+            &layer.wo_b,
+            hp.n_head,
+            hp.head_dim,
+            hp.o_groups,
+            hp.o_lora,
+            hp.n_embd,
+            att,
+            t,
+        )
     }
 
     /// The stateful part of layer `il`'s attention for one token from its projections (`cur` the normed input, `qr` the
