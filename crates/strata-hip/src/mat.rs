@@ -190,6 +190,48 @@ impl Mat {
         (cols / kind.block_elems()) * kind.block_bytes()
     }
 
+    /// [`Self::row_bytes`] with the checks a tensor from a file needs: `cols` must be a whole number of `kind`'s
+    /// blocks (a truncated row would silently drop the remainder and misread every later row) and the byte count must
+    /// not overflow. Every load path uses this; the unchecked form is for callers that already passed a checked shape.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a partial block or an overflow, naming the tensor's width and kind.
+    pub(crate) fn row_bytes_checked(kind: GgmlType, cols: usize) -> Result<usize, HipError> {
+        let block = kind.block_elems();
+        if block == 0 || !cols.is_multiple_of(block) {
+            return Err(HipError::Invalid(format!(
+                "{cols} inputs is not a whole number of {block}-value blocks of {}",
+                kind.name()
+            )));
+        }
+        (cols / block)
+            .checked_mul(kind.block_bytes())
+            .ok_or_else(|| {
+                HipError::Invalid(format!(
+                    "{cols} inputs of {} overflow their row bytes",
+                    kind.name()
+                ))
+            })
+    }
+
+    /// A loaded matrix's byte count: `rows * row_bytes_checked(kind, cols) * experts`, checked.
+    fn tensor_bytes(
+        kind: GgmlType,
+        cols: usize,
+        rows: usize,
+        experts: usize,
+    ) -> Result<usize, HipError> {
+        let row = Self::row_bytes_checked(kind, cols)?;
+        row.checked_mul(rows)
+            .and_then(|n| n.checked_mul(experts))
+            .ok_or_else(|| {
+                HipError::Invalid(format!(
+                    "{rows} rows of {cols} {} values x {experts} overflow",
+                    kind.name()
+                ))
+            })
+    }
+
     pub(crate) fn load(
         hip: &Hip,
         set: &GgufSet,
@@ -204,7 +246,7 @@ impl Mat {
     /// An all-zero F32 matrix that no file holds: the router of a dense model run as a one-expert layer (every logit is
     /// zero, the softmax of a single logit is one, so the one expert always runs with weight one).
     pub(crate) fn zeros_f32(hip: &Hip, cols: usize, rows: usize) -> Result<Self, HipError> {
-        let per_expert = rows * Self::row_bytes(GgmlType::F32, cols);
+        let per_expert = Self::tensor_bytes(GgmlType::F32, cols, rows, 1)?;
         Ok(Self {
             kind: GgmlType::F32,
             buf: hip.buffer(&vec![0u8; per_expert])?,
@@ -280,11 +322,24 @@ impl Mat {
             .tensor_info(name)
             .ok_or_else(|| HipError::Invalid(format!("missing tensor {name}")))?;
         let kind = info.ty;
-        let per_expert = rows * Self::row_bytes(kind, cols);
+        // the same gate as `load_in`: a kind with no exact kernel, a partial block and an overflowing size are all
+        // refused before a placed tensor is published or a segment is allocated
+        if !exact_kind(kind) {
+            return Err(HipError::Unsupported(format!(
+                "{name}: weight kind {} has no HIP kernel",
+                kind.name()
+            )));
+        }
+        let per_expert = Self::tensor_bytes(kind, cols, rows, 1)?;
+        let total = per_expert.checked_mul(experts).ok_or_else(|| {
+            HipError::Invalid(format!(
+                "{name}: {per_expert} bytes x {experts} experts overflow"
+            ))
+        })?;
         let data = set
             .tensor_data(name)
             .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
-        if data.len() != per_expert * experts || plan.n_expert != experts {
+        if data.len() != total || plan.n_expert != experts {
             return Err(HipError::Invalid(format!(
                 "{name}: {} bytes for {experts} experts, the placement has {} per layer",
                 data.len(),
@@ -423,16 +478,11 @@ impl Mat {
                 kind.name()
             )));
         }
-        if !cols.is_multiple_of(kind.block_elems()) {
-            return Err(HipError::Invalid(format!(
-                "{name}: {cols} inputs is not a whole number of {}-value blocks",
-                kind.block_elems()
-            )));
-        }
+        let per_expert = Self::tensor_bytes(kind, cols, rows, 1)
+            .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
         let data = set
             .tensor_data(name)
             .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
-        let per_expert = rows * Self::row_bytes(kind, cols);
         if data.len() != per_expert * experts {
             return Err(HipError::Invalid(format!(
                 "{name}: {} bytes, expected {per_expert} x {experts}",
@@ -497,7 +547,7 @@ impl Mat {
         let data = set
             .tensor_data(name)
             .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
-        let rb = Self::row_bytes(kind, kl);
+        let rb = Self::row_bytes_checked(kind, kl)?;
         if data.len() != nh * per * rb {
             return Err(HipError::Invalid(format!("{name}: {} bytes", data.len())));
         }
@@ -550,6 +600,15 @@ impl Mat {
         per_expert: usize,
         host: bool,
     ) -> Result<Self, HipError> {
+        // the bytes per copy must be exactly one copy of the shape: a caller that computed them another way would
+        // otherwise publish a stride that makes every later expert read start inside the previous one
+        let expect = Self::tensor_bytes(kind, cols, rows, 1)?;
+        if per_expert != expect {
+            return Err(HipError::Invalid(format!(
+                "{per_expert} bytes per copy, but {rows} rows of {cols} {} values take {expect}",
+                kind.name()
+            )));
+        }
         let q8k = q8k_scratch(hip, kind, cols)?;
         // the fast matvec (ADR 0029): a device matrix (plain, or the experts of a routed tensor without a pointer table)
         // of a kind the native kernels run, with whole blocks per row
@@ -1486,4 +1545,47 @@ pub(crate) fn silu_mul_rows(
         hip.silu_mul_at(gate, up, r * ff, ff)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hip() -> Option<Hip> {
+        if !Hip::is_available() {
+            eprintln!("SKIP: no HIP device");
+            return None;
+        }
+        Hip::open().ok()
+    }
+
+    #[test]
+    fn a_partial_block_row_is_refused_with_the_width_in_the_message() {
+        // 33 inputs of Q8_0 is one 32-value block plus one value the row-byte arithmetic would silently drop
+        let e = Mat::row_bytes_checked(GgmlType::Q8_0, 33).expect_err("33 is not a whole block");
+        let text = e.to_string();
+        assert!(text.contains("33") && text.contains("32"), "{text}");
+        assert_eq!(Mat::row_bytes_checked(GgmlType::Q8_0, 64).unwrap(), 68);
+    }
+
+    #[test]
+    fn an_overflowing_tensor_size_is_refused() {
+        // F32 rows of usize::MAX / 2 don't fit any size_t
+        let e = Mat::tensor_bytes(GgmlType::F32, 4, usize::MAX / 2, 1)
+            .expect_err("the byte count overflows");
+        assert!(e.to_string().contains("overflow"), "{e}");
+    }
+
+    #[test]
+    fn a_copy_size_that_does_not_match_the_shape_is_refused() {
+        let Some(hip) = hip() else {
+            return;
+        };
+        let buf = hip.alloc(64).unwrap();
+        // 30 bytes is not 2 rows of 8 F32 values (64 bytes)
+        let Err(e) = Mat::assemble(&hip, GgmlType::F32, (8, 2, 1), (buf, None), 30, false) else {
+            panic!("a short copy must be refused");
+        };
+        assert!(e.to_string().contains("30"), "{e}");
+    }
 }

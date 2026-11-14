@@ -1357,7 +1357,7 @@ impl Hip {
         if !(1..=8).contains(&ncols) {
             return Err(HipError::Invalid(format!("ncols {ncols} outside 1..=8")));
         }
-        let row = crate::mat::Mat::row_bytes(kind, n_in);
+        let row = crate::mat::Mat::row_bytes_checked(kind, n_in)?;
         let w_need = row
             .checked_mul(n_out)
             .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;
@@ -2560,7 +2560,7 @@ impl Hip {
         }
         // The single-row `_at` wrappers check their whole range; this one only checked `ncols`, so a bad expert offset
         // or short activation could launch an out-of-bounds device read/write.
-        let row = crate::mat::Mat::row_bytes(kind, n_in);
+        let row = crate::mat::Mat::row_bytes_checked(kind, n_in)?;
         let w_need = row
             .checked_mul(n_out)
             .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;

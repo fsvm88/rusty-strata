@@ -116,7 +116,7 @@ impl Hip {
             }
             // A safe API must not hand rocBLAS/hipBLASLt a short buffer: check the weight rows and both activation
             // matrices before any launch (the sibling `matvec_rows` does the same).
-            let row = crate::mat::Mat::row_bytes(kind, n_in);
+            let row = crate::mat::Mat::row_bytes_checked(kind, n_in)?;
             let w_need = row
                 .checked_mul(n_out)
                 .ok_or_else(|| HipError::Invalid("the GEMM weight size overflows".into()))?;

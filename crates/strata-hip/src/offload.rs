@@ -96,11 +96,38 @@ impl HipOffload {
             } else {
                 (info.dims[1] as usize, info.dims[2] as usize)
             });
-            let bytes =
-                (info.n_elements() / info.ty.block_elems() as u64) * info.ty.block_bytes() as u64;
-            if rows * copies * (cols / info.ty.block_elems()) * info.ty.block_bytes()
-                != bytes as usize
-            {
+            let block = info.ty.block_elems();
+            let Some(row_bytes) = (info.dims[0] as usize)
+                .checked_div(block)
+                .and_then(|n| n.checked_mul(info.ty.block_bytes()))
+            else {
+                return Err(HipError::Invalid(format!(
+                    "{name}: {} inputs of {} overflow their row bytes",
+                    info.dims[0],
+                    info.ty.name()
+                )));
+            };
+            let Some(bytes) = info
+                .n_elements()
+                .checked_div(block as u64)
+                .and_then(|n| n.checked_mul(info.ty.block_bytes() as u64))
+            else {
+                return Err(HipError::Invalid(format!(
+                    "{name}: {} elements of {} overflow their byte count",
+                    info.n_elements(),
+                    info.ty.name()
+                )));
+            };
+            let Some(shape_bytes) = rows
+                .checked_mul(copies)
+                .and_then(|n| n.checked_mul(row_bytes))
+            else {
+                return Err(HipError::Invalid(format!(
+                    "{name}: {rows} rows x {copies} copies of {} overflow their byte count",
+                    info.ty.name()
+                )));
+            };
+            if shape_bytes != bytes as usize {
                 continue;
             }
             per_layer[il].push((name.to_owned(), cols, rows, copies, info.ty, bytes));
@@ -115,7 +142,7 @@ impl HipOffload {
                 // a layer with nothing to offload ends the device prefix; counting it would over-report the layers
                 break;
             }
-            if used + need > budget {
+            if used.saturating_add(need) > budget {
                 break;
             }
             for (name, cols, rows, copies, ty, bytes) in tensors {
