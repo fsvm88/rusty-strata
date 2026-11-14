@@ -1171,3 +1171,183 @@ unsafe extern "C" {
         stream: HipStream,
     ) -> c_int;
 }
+
+/// The argument-validation codes of `hip/include/strata/kernels/validate.h` (S11-R011). They are not `hipError_t`
+/// values: [`crate::Hip`] maps `2001..=2011` to `HipError::Invalid` with the operation and the C text.
+#[cfg(test)]
+mod validation_codes {
+    pub(super) const NULL: i32 = 2001;
+    pub(super) const POSITIVE: i32 = 2002;
+    pub(super) const NON_NEGATIVE: i32 = 2003;
+    pub(super) const RANGE: i32 = 2004;
+    pub(super) const ALIGNMENT: i32 = 2008;
+    pub(super) const KIND: i32 = 2007;
+}
+
+/// The C ABI is a public boundary: every entry point refuses a null pointer, a negative or zero count where one is
+/// needed, an unknown kind and a bad stride with a stable code, before it launches anything. These tests call the raw
+/// ABI (no device is opened; every case is refused on the host).
+#[cfg(test)]
+mod tests {
+    use super::{validation_codes as code, *};
+    use std::ffi::CStr;
+
+    /// True when the real kernels (`kernels.hip`) are linked: the stub's `strata_hip_error_string` knows no validation
+    /// code. This is a property of the build, not of the machine: no device is needed.
+    fn real_backend() -> bool {
+        // SAFETY: the C wrapper returns a NUL-terminated static string for any code.
+        let p = unsafe { strata_hip_error_string(code::NULL) };
+        if p.is_null() {
+            return false;
+        }
+        // SAFETY: non-null and NUL-terminated per the C ABI.
+        let text = unsafe { CStr::from_ptr(p) };
+        text.to_string_lossy().contains("null")
+    }
+
+    // Non-null dangling pointers: every call below is refused on the host before any dereference.
+    const P: *const f32 = std::ptr::dangling::<f32>();
+    const PM: *mut f32 = std::ptr::dangling_mut::<f32>();
+
+    #[test]
+    fn a_null_pointer_is_refused() {
+        if !real_backend() {
+            return;
+        }
+        // SAFETY: every pointer below is either null or a dangling non-null value; each call is refused on the host
+        // before the kernel launcher runs.
+        unsafe {
+            assert_eq!(
+                strata_hip_rms_norm(std::ptr::null(), P, 8, 1e-6, PM, std::ptr::null_mut()),
+                code::NULL
+            );
+            assert_eq!(
+                strata_hip_rope(
+                    P,
+                    1,
+                    8,
+                    8,
+                    0,
+                    1.0,
+                    0,
+                    PM,
+                    std::ptr::null(),
+                    std::ptr::null_mut()
+                ),
+                code::NULL
+            );
+            let sel = std::ptr::null();
+            assert_eq!(
+                strata_hip_matvec_q8_0_rows(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    PM,
+                    32,
+                    1,
+                    sel,
+                    std::ptr::null_mut()
+                ),
+                code::NULL
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_or_negative_count_is_refused() {
+        if !real_backend() {
+            return;
+        }
+        // SAFETY: as above: the count is refused before any pointer is dereferenced.
+        unsafe {
+            assert_eq!(
+                strata_hip_rms_norm(P, P, 0, 1e-6, PM, std::ptr::null_mut()),
+                code::POSITIVE
+            );
+            assert_eq!(
+                strata_hip_rms_norm(P, P, -4, 1e-6, PM, std::ptr::null_mut()),
+                code::POSITIVE
+            );
+            assert_eq!(
+                strata_hip_fill_zero(PM, -1, std::ptr::null_mut()),
+                code::NON_NEGATIVE
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_kind_or_format_is_refused() {
+        if !real_backend() {
+            return;
+        }
+        // SAFETY: the kind is checked before the switch and before any pointer is read.
+        unsafe {
+            assert_eq!(
+                strata_hip_embed(
+                    9,
+                    P as *const std::ffi::c_void,
+                    8,
+                    P as *const i32,
+                    1,
+                    PM,
+                    std::ptr::null_mut()
+                ),
+                code::KIND
+            );
+            assert_eq!(
+                strata_hip_kv_append(
+                    P,
+                    P,
+                    PM,
+                    PM,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    1,
+                    8,
+                    0,
+                    7,
+                    0,
+                    std::ptr::null_mut()
+                ),
+                code::KIND
+            );
+        }
+    }
+
+    #[test]
+    fn an_unaligned_or_out_of_range_shape_is_refused() {
+        if !real_backend() {
+            return;
+        }
+        // SAFETY: the shapes are refused before the launch; the pointers are dangling but never read.
+        unsafe {
+            let d = PM as *mut u16;
+            let q = PM as *mut i8;
+            assert_eq!(
+                strata_hip_quantize_q8_0(P, d, q, 33, std::ptr::null_mut()),
+                code::ALIGNMENT
+            );
+            assert_eq!(
+                strata_hip_attention(
+                    P,
+                    P,
+                    P,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    1,
+                    1,
+                    300,
+                    PM,
+                    PM,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut()
+                ),
+                code::RANGE
+            );
+        }
+    }
+}

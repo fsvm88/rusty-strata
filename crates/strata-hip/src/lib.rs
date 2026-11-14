@@ -165,7 +165,15 @@ pub struct DeviceInfo {
     pub free_bytes: usize,
 }
 
-/// Checks a HIP result, mapping the stub's code to [`HipError::Missing`].
+/// The first validation code of the C ABI (`hip/include/strata/kernels/validate.h`); codes from here up are argument
+/// rejections, not `hipError_t` values.
+const FIRST_VALIDATION: i32 = 2001;
+/// One past the last validation code (`kBuffer` = 2011).
+const LAST_VALIDATION: i32 = 2011;
+
+/// Checks a HIP result, mapping the stub's code to [`HipError::Missing`] and the C ABI's argument codes
+/// (`2001..=2011`) to [`HipError::Invalid`] with the code and the C side's text, so a failure names the call and the
+/// class of bad argument.
 fn check(op: &'static str, code: i32) -> Result<(), HipError> {
     if code == 0 {
         return Ok(());
@@ -173,11 +181,11 @@ fn check(op: &'static str, code: i32) -> Result<(), HipError> {
     if code == MISSING {
         return Err(HipError::Missing);
     }
-    Err(HipError::Hip {
-        op,
-        code,
-        message: error_string(code),
-    })
+    let message = error_string(code);
+    if (FIRST_VALIDATION..=LAST_VALIDATION).contains(&code) {
+        return Err(HipError::Invalid(format!("{op}: {message} (code {code})")));
+    }
+    Err(HipError::Hip { op, code, message })
 }
 
 fn error_string(code: i32) -> String {

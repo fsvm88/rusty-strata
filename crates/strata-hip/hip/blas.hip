@@ -4,6 +4,10 @@
 #include <hipblaslt/hipblaslt.h>
 #include <rocblas/rocblas.h>
 
+#include "include/strata/kernels/validate.h"
+
+namespace val = strata::validate;
+
 #include <cstddef>
 #include <map>
 #include <tuple>
@@ -26,11 +30,12 @@ struct BlasCtx {
 };
 
 int strata_hip_blas_create(void** out, void* stream) {
+    STRATA_REQUIRE(out != nullptr, val::kNull);
     auto* ctx = new BlasCtx();
     if (rocblas_create_handle(&ctx->rb) != rocblas_status_success ||
         rocblas_set_stream(ctx->rb, reinterpret_cast<hipStream_t>(stream)) != rocblas_status_success) {
         delete ctx;
-        return -1;
+        return int(hipErrorInitializationError);
     }
     if (hipblasLtCreate(&ctx->lt) == HIPBLAS_STATUS_SUCCESS) {
         ctx->ws_bytes = size_t(64) << 20;
@@ -94,6 +99,9 @@ static BlasCtx::Plan& lt_plan(BlasCtx* ctx, int m, int n, int k) {
 
 // Column-major C (m x n, f32) = op(A) * B with A an fp16 k x m matrix (transposed) and B an fp16 k x n matrix, f32 accumulation.
 int strata_hip_gemm_f16(void* h, int m, int n, int k, const void* a, const void* b, void* c) {
+    STRATA_REQUIRE(h != nullptr && a != nullptr && b != nullptr && c != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(m) && val::positive(n) && val::positive(k), val::kPositive);
+    STRATA_REQUIRE(val::product_fits(m, k) && val::product_fits(k, n), val::kOverflow);
     auto* ctx = static_cast<BlasCtx*>(h);
     const float alpha = 1.0f, beta = 0.0f;
     BlasCtx::Plan& p = lt_plan(ctx, m, n, k);

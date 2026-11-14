@@ -11,7 +11,23 @@ int strata_hip_device_info(int dev, char* name, int name_len, size_t* total, siz
     if (name != NULL && name_len > 0) name[0] = '\0';
     return STUB;
 }
-const char* strata_hip_error_string(int code) { (void)code; return "HIP backend not built (no ROCm hipcc)"; }
+const char* strata_hip_error_string(int code) {
+    /* the validation codes of include/strata/kernels/validate.h: the stub never returns them, but the text stays in step */
+    switch (code) {
+        case 2001: return "invalid argument: a required pointer is null";
+        case 2002: return "invalid argument: a count or dimension must be at least 1";
+        case 2003: return "invalid argument: a count, offset or position must not be negative";
+        case 2004: return "invalid argument: a value is outside its documented range";
+        case 2005: return "invalid argument: a size or index computation overflows";
+        case 2006: return "invalid argument: a stride does not cover its rows";
+        case 2007: return "invalid argument: an unknown weight type, cache format or selector";
+        case 2008: return "invalid argument: a row is not a whole number of quantization blocks";
+        case 2009: return "invalid argument: the shape relation between arguments is broken";
+        case 2010: return "invalid argument: an index or id is outside its table";
+        case 2011: return "invalid argument: a byte count does not match the shape";
+        default: return "HIP backend not built (no ROCm hipcc)";
+    }
+}
 int strata_hip_stream_create(void** out) { (void)out; return STUB; }
 int strata_hip_stream_destroy(void* stream) { (void)stream; return STUB; }
 int strata_hip_stream_sync(void* stream) { (void)stream; return STUB; }
