@@ -56,6 +56,8 @@ struct Server {
     rx: mpsc::Receiver<Value>,
     buffered: Vec<Value>,
     stderr: Arc<Mutex<String>>,
+    /// The thread that drains the child's stderr; joined by [`Server::close`] so [`Server::stderr`] cannot race it.
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
     root: tempfile::TempDir,
 }
 
@@ -100,7 +102,7 @@ impl Server {
         });
         let stderr = Arc::new(Mutex::new(String::new()));
         let sink = Arc::clone(&stderr);
-        std::thread::spawn(move || {
+        let stderr_thread = std::thread::spawn(move || {
             let mut text = String::new();
             let _ = BufReader::new(stderr_pipe).read_to_string(&mut text);
             *sink.lock().unwrap() = text;
@@ -111,6 +113,7 @@ impl Server {
             rx,
             buffered: Vec::new(),
             stderr,
+            stderr_thread: Some(stderr_thread),
             root,
         }
     }
@@ -248,23 +251,30 @@ impl Server {
         self.stderr.lock().unwrap().clone()
     }
 
-    /// Closes stdin and waits for the process; returns the exit code.
+    /// Closes stdin and waits for the process; returns the exit code. The stderr reader is joined first, so
+    /// [`Self::stderr`] sees every line the child wrote before it exited (it used to race the reader thread: the child
+    /// had exited but its last lines were still in the pipe).
     fn close(&mut self) -> Option<i32> {
         drop(self.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
+        let code = loop {
             match self.child.try_wait() {
-                Ok(Some(st)) => return st.code(),
+                Ok(Some(st)) => break st.code(),
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 _ => {
                     let _ = self.child.kill();
                     let _ = self.child.wait();
-                    return self.child.try_wait().ok().flatten().and_then(|s| s.code());
+                    break self.child.try_wait().ok().flatten().and_then(|s| s.code());
                 }
             }
+        };
+        // the child is gone, so the pipe is at EOF and the reader returns after its last line
+        if let Some(thread) = self.stderr_thread.take() {
+            let _ = thread.join();
         }
+        code
     }
 }
 
