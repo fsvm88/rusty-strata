@@ -254,6 +254,42 @@ fn generation_tags_render_their_body() {
     assert_eq!(u.render(&serde_json::json!({})).unwrap(), "3");
 }
 
+// covers S03-R014
+#[test]
+fn generation_tags_inside_strings_raw_blocks_and_comments_are_literal() {
+    let source = concat!(
+        "{{ '{% generation %}' }}|",
+        "{{ \"{%- endgeneration -%}\" }}|",
+        "{% raw %}{% generation %}X{% endgeneration %}{% endraw %}|",
+        "{%- raw -%}{% generation %}{%- endraw -%}|",
+        "{# {% generation %} {% endgeneration %} #}|",
+        "{% generation %}Y{% endgeneration %}",
+    );
+    let t = ChatTemplate::new(source).unwrap();
+    assert_eq!(
+        t.render(&serde_json::json!({})).unwrap(),
+        "{% generation %}|{%- endgeneration -%}|{% generation %}X{% endgeneration %}|{% generation %}||Y"
+    );
+}
+
+// covers S03-R014
+#[test]
+fn a_tag_delimiter_inside_a_string_literal_does_not_end_the_tag() {
+    // the scanner must not stop at the `%}`/`}}` inside the string, or the rest of the tag is emitted as text
+    let t = ChatTemplate::new("{% set x = 'a %} b' %}{{ x }}").unwrap();
+    assert_eq!(t.render(&serde_json::json!({})).unwrap(), "a %} b");
+    let t = ChatTemplate::new("{{ 'a }} b' }}").unwrap();
+    assert_eq!(t.render(&serde_json::json!({})).unwrap(), "a }} b");
+    let t = ChatTemplate::new(r#"{{ "a \" %} b" }}"#).unwrap();
+    assert_eq!(t.render(&serde_json::json!({})).unwrap(), "a \" %} b");
+    // a generation tag inside a string in a statement tag is part of that tag too
+    let t = ChatTemplate::new("{% set x = '{% generation %}' %}{{ x }}").unwrap();
+    assert_eq!(
+        t.render(&serde_json::json!({})).unwrap(),
+        "{% generation %}"
+    );
+}
+
 // covers S03-R009
 #[test]
 fn compile_errors_are_typed() {

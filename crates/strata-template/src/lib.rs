@@ -374,44 +374,112 @@ fn from_json(text: String) -> Result<Value, Error> {
 /// statement, so each tag becomes the equivalent `{% if true %}` / `{% endif %}` with the same whitespace-control flags.
 fn without_generation_tags(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
-    let mut rest = source;
-    while let Some(open) = rest.find("{%") {
-        out.push_str(&rest[..open]);
-        let tail = &rest[open + 2..];
-        let Some(close) = tail.find("%}") else {
-            out.push_str(&rest[open..]);
-            return out;
-        };
-        let inner = &tail[..close];
-        let (lead, body, trail) = {
-            let lead = inner.strip_prefix(['-', '+']).map_or("", |_| &inner[..1]);
-            let after = &inner[lead.len()..];
-            let trail = after
-                .strip_suffix(['-', '+'])
-                .map_or("", |_| &after[after.len() - 1..]);
-            (lead, &after[..after.len() - trail.len()], trail)
-        };
-        let replacement = match body.trim() {
-            "generation" => Some("if true"),
-            "endgeneration" => Some("endif"),
-            _ => None,
-        };
-        out.push_str("{%");
-        match replacement {
-            Some(r) => {
+    let mut i = 0;
+    // inside `{% raw %}` ... `{% endraw %}` everything is literal, including the generation tags
+    let mut raw = false;
+    while i < source.len() {
+        let rest = &source[i..];
+        if rest.starts_with("{%") {
+            let Some(close) = tag_end(source, i + 2, "%}") else {
+                out.push_str(rest);
+                break;
+            };
+            let end = close + 2;
+            let (lead, body, trail) = trim_split(&source[i + 2..close]);
+            if raw {
+                if body == "endraw" {
+                    raw = false;
+                }
+                out.push_str(&source[i..end]);
+            } else if body == "raw" {
+                raw = true;
+                out.push_str(&source[i..end]);
+            } else if body == "generation" || body == "endgeneration" {
+                let replacement = if body == "generation" {
+                    "if true"
+                } else {
+                    "endif"
+                };
+                out.push_str("{%");
                 out.push_str(lead);
                 out.push(' ');
-                out.push_str(r);
+                out.push_str(replacement);
                 out.push(' ');
                 out.push_str(trail);
+                out.push_str("%}");
+            } else {
+                out.push_str(&source[i..end]);
             }
-            None => out.push_str(inner),
+            i = end;
+        } else if rest.starts_with("{{") {
+            let Some(close) = tag_end(source, i + 2, "}}") else {
+                out.push_str(rest);
+                break;
+            };
+            let end = close + 2;
+            out.push_str(&source[i..end]);
+            i = end;
+        } else if rest.starts_with("{#") {
+            let Some(off) = source[i + 2..].find("#}") else {
+                out.push_str(rest);
+                break;
+            };
+            let end = i + 2 + off + 2;
+            out.push_str(&source[i..end]);
+            i = end;
+        } else {
+            let len = rest.chars().next().map_or(1, char::len_utf8);
+            out.push_str(&rest[..len]);
+            i += len;
         }
-        out.push_str("%}");
-        rest = &tail[close + 2..];
     }
-    out.push_str(rest);
     out
+}
+
+/// The lead trim marker (`-` or `+`), the trimmed body and the trailing marker of a `{% ... %}` tag.
+fn trim_split(inner: &str) -> (&str, &str, &str) {
+    let lead = inner
+        .chars()
+        .next()
+        .filter(|c| *c == '-' || *c == '+')
+        .map_or("", |c| &inner[..c.len_utf8()]);
+    let after = &inner[lead.len()..];
+    let trail = after
+        .chars()
+        .next_back()
+        .filter(|c| *c == '-' || *c == '+')
+        .map_or("", |c| &after[after.len() - c.len_utf8()..]);
+    (lead, after[..after.len() - trail.len()].trim(), trail)
+}
+
+/// The byte offset of `close` at or after `from`, ignoring occurrences inside a Jinja string literal (`'...'` or
+/// `"..."`, with backslash escapes). Tags are ASCII-delimited, so scanning bytes is safe once a quote is not open.
+fn tag_end(source: &str, from: usize, close: &str) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut i = from;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+        } else if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+        } else if bytes[i..].starts_with(close.as_bytes()) {
+            return Some(i);
+        } else {
+            i += source[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    None
 }
 
 /// A compiled chat template.
