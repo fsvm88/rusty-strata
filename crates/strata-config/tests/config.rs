@@ -569,7 +569,11 @@ fn every_strata_variable_named_in_the_sources_is_registered() {
         for e in std::fs::read_dir(&d).unwrap().flatten() {
             let p = e.path();
             if p.is_dir() {
-                if p.file_name().is_some_and(|n| n != "tests" && n != "target") {
+                // `strata-testkit` is the test-only fixture crate (S13-R012's registry is for variables a shipped
+                // binary reads; the test-side STRATA_REAL_*/STRATA_LLAMA_* names live there now)
+                if p.file_name()
+                    .is_some_and(|n| n != "tests" && n != "target" && n != "strata-testkit")
+                {
                     stack.push(p);
                 }
             } else if p.extension().is_some_and(|x| x == "rs")
