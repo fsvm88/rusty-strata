@@ -522,7 +522,13 @@ pub(crate) use mv_fn;
 macro_rules! dense_swiglu_fn {
     () => {
         /// A dense SwiGLU FFN of width `ff` on `cur`, into `out`.
-        fn swiglu(hip: &Hip, w: &Work, d: &DDense, ff: usize, out: &Buffer) -> Result<(), HipError> {
+        fn swiglu(
+            hip: &Hip,
+            w: &Work,
+            d: &DDense,
+            ff: usize,
+            out: &Buffer,
+        ) -> Result<(), HipError> {
             Self::mv(hip, w, &d.gate, &w.cur, &w.gate)?;
             Self::mv(hip, w, &d.up, &w.cur, &w.up)?;
             silu_mul_rows(hip, &w.gate, &w.up, ff, 1)?;
