@@ -478,6 +478,42 @@ pub fn run(client: &Client, url: &str, key: bool, opts: Options) -> Result<(), S
     tui(client, url, key, opts, snap)
 }
 
+/// What one key press asks the interactive loop to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyAction {
+    /// Nothing beyond the view/scroll update `apply_key` already made.
+    Continue,
+    /// Fetch a fresh snapshot now.
+    Refresh,
+    /// Leave the alternate screen.
+    Quit,
+}
+
+/// Applies one key press to the monitor's state (`q`/Esc quits, 1-7 picks a view, Tab/BackTab cycles, Up/Down scroll,
+/// `r` refreshes). Factored out of the terminal loop so the state machine is testable without a terminal.
+fn apply_key(view: &mut View, scroll: &mut u16, code: KeyCode) -> Result<KeyAction, String> {
+    match code {
+        KeyCode::Char('q') | KeyCode::Esc => return Ok(KeyAction::Quit),
+        KeyCode::Char(c @ '1'..='7') => {
+            *view = View::parse(c as usize - '0' as usize)?;
+            *scroll = 0;
+        }
+        KeyCode::Tab => {
+            *view = view.next();
+            *scroll = 0;
+        }
+        KeyCode::BackTab => {
+            *view = view.previous();
+            *scroll = 0;
+        }
+        KeyCode::Up => *scroll = scroll.saturating_sub(1),
+        KeyCode::Down => *scroll = scroll.saturating_add(1),
+        KeyCode::Char('r') => return Ok(KeyAction::Refresh),
+        _ => {}
+    }
+    Ok(KeyAction::Continue)
+}
+
 /// The interactive loop (S14-R016): alternate screen, keys, a refresh every `interval_s` seconds.
 fn tui(
     client: &Client,
@@ -530,26 +566,10 @@ fn tui(
                 && let Event::Key(k) = event::read().map_err(|e| format!("terminal: {e}"))?
                 && k.kind == KeyEventKind::Press
             {
-                match k.code {
-                    KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                    KeyCode::Char(c @ '1'..='7') => {
-                        view = View::parse(c as usize - '0' as usize)?;
-                        scroll = 0;
-                    }
-                    KeyCode::Tab => {
-                        view = view.next();
-                        scroll = 0;
-                    }
-                    KeyCode::BackTab => {
-                        view = view.previous();
-                        scroll = 0;
-                    }
-                    KeyCode::Up => scroll = scroll.saturating_sub(1),
-                    KeyCode::Down => scroll = scroll.saturating_add(1),
-                    KeyCode::Char('r') => {
-                        snap = client.snapshot()?;
-                    }
-                    _ => {}
+                match apply_key(&mut view, &mut scroll, k.code)? {
+                    KeyAction::Quit => return Ok(()),
+                    KeyAction::Refresh => snap = client.snapshot()?,
+                    KeyAction::Continue => {}
                 }
             }
             if last.elapsed().as_secs() >= opts.interval_s {
@@ -586,4 +606,89 @@ pub fn snapshot_from(
 #[must_use]
 pub fn bold() -> Style {
     Style::default().add_modifier(Modifier::BOLD)
+}
+
+#[cfg(test)]
+mod key_tests {
+    use ratatui::crossterm::event::KeyCode;
+
+    use super::{KeyAction, View, apply_key};
+
+    #[test]
+    fn quit_keys_and_the_refresh_key_are_the_actions() {
+        let (mut view, mut scroll) = (View::Overview, 3u16);
+        assert_eq!(
+            apply_key(&mut view, &mut scroll, KeyCode::Char('q')).unwrap(),
+            KeyAction::Quit
+        );
+        assert_eq!(
+            apply_key(&mut view, &mut scroll, KeyCode::Esc).unwrap(),
+            KeyAction::Quit
+        );
+        assert_eq!(
+            apply_key(&mut view, &mut scroll, KeyCode::Char('r')).unwrap(),
+            KeyAction::Refresh
+        );
+        assert_eq!(
+            apply_key(&mut view, &mut scroll, KeyCode::Char('x')).unwrap(),
+            KeyAction::Continue
+        );
+        assert_eq!(scroll, 3, "an unhandled key leaves the scroll alone");
+    }
+
+    #[test]
+    fn number_tab_and_arrow_keys_move_the_view_and_the_scroll() {
+        let (mut view, mut scroll) = (View::Overview, 0u16);
+        assert_eq!(
+            apply_key(&mut view, &mut scroll, KeyCode::Char('4')).unwrap(),
+            KeyAction::Continue
+        );
+        assert_eq!(view, View::ALL[3]);
+        assert_eq!(scroll, 0);
+        scroll = 7;
+        assert_eq!(
+            apply_key(&mut view, &mut scroll, KeyCode::Char('2')).unwrap(),
+            KeyAction::Continue
+        );
+        assert_eq!(view, View::ALL[1]);
+        assert_eq!(scroll, 0, "a view change resets the scroll");
+        assert_eq!(
+            apply_key(&mut view, &mut scroll, KeyCode::Tab).unwrap(),
+            KeyAction::Continue
+        );
+        assert_eq!(view, View::ALL[2]);
+        assert_eq!(
+            apply_key(&mut view, &mut scroll, KeyCode::BackTab).unwrap(),
+            KeyAction::Continue
+        );
+        assert_eq!(view, View::ALL[1]);
+        assert_eq!(
+            apply_key(&mut view, &mut scroll, KeyCode::Down).unwrap(),
+            KeyAction::Continue
+        );
+        assert_eq!(scroll, 1);
+        assert_eq!(
+            apply_key(&mut view, &mut scroll, KeyCode::Up).unwrap(),
+            KeyAction::Continue
+        );
+        assert_eq!(scroll, 0);
+        // no underflow at the top
+        assert_eq!(
+            apply_key(&mut view, &mut scroll, KeyCode::Up).unwrap(),
+            KeyAction::Continue
+        );
+        assert_eq!(scroll, 0);
+        // wrapping
+        view = View::ALL[6];
+        assert_eq!(
+            apply_key(&mut view, &mut scroll, KeyCode::Tab).unwrap(),
+            KeyAction::Continue
+        );
+        assert_eq!(view, View::ALL[0]);
+        assert_eq!(
+            apply_key(&mut view, &mut scroll, KeyCode::BackTab).unwrap(),
+            KeyAction::Continue
+        );
+        assert_eq!(view, View::ALL[6]);
+    }
 }

@@ -2109,6 +2109,166 @@ mod port_tests {
 }
 
 #[cfg(test)]
+mod line_and_args_tests {
+    use std::io::{BufReader, Cursor};
+
+    use serde_json::json;
+
+    use super::{Line, check_args, pull_progress, pull_progress_bytes, read_line_bounded};
+
+    #[test]
+    fn a_line_is_read_with_or_without_its_newline_and_eof_is_eof() {
+        let mut input = Cursor::new(b"hello\nworld\n".to_vec());
+        assert!(
+            matches!(read_line_bounded(&mut input, 16).unwrap(), Line::Text(b) if b == b"hello")
+        );
+        assert!(
+            matches!(read_line_bounded(&mut input, 16).unwrap(), Line::Text(b) if b == b"world")
+        );
+        assert!(matches!(
+            read_line_bounded(&mut input, 16).unwrap(),
+            Line::Eof
+        ));
+        let mut tail = Cursor::new(b"tail".to_vec());
+        assert!(matches!(read_line_bounded(&mut tail, 16).unwrap(), Line::Text(b) if b == b"tail"));
+        assert!(matches!(
+            read_line_bounded(&mut tail, 16).unwrap(),
+            Line::Eof
+        ));
+        assert!(matches!(
+            read_line_bounded(&mut Cursor::new(Vec::new()), 16).unwrap(),
+            Line::Eof
+        ));
+    }
+
+    #[test]
+    fn a_line_at_the_bound_is_kept_and_one_past_it_is_drained() {
+        let mut exact = Cursor::new(b"12345\n".to_vec());
+        assert!(
+            matches!(read_line_bounded(&mut exact, 5).unwrap(), Line::Text(b) if b == b"12345")
+        );
+        let mut over = Cursor::new(b"123456\nnext\n".to_vec());
+        assert!(matches!(
+            read_line_bounded(&mut over, 5).unwrap(),
+            Line::TooLong
+        ));
+        // the newline was consumed: the next line is intact
+        assert!(matches!(read_line_bounded(&mut over, 5).unwrap(), Line::Text(b) if b == b"next"));
+        let mut no_newline = Cursor::new(b"123456".to_vec());
+        assert!(matches!(
+            read_line_bounded(&mut no_newline, 5).unwrap(),
+            Line::TooLong
+        ));
+        assert!(matches!(
+            read_line_bounded(&mut no_newline, 5).unwrap(),
+            Line::Eof
+        ));
+    }
+
+    #[test]
+    fn an_oversized_line_is_drained_in_chunks() {
+        // BufReader returns two-byte chunks, so the first fill has no newline and the drain loop runs
+        let mut input = BufReader::with_capacity(2, Cursor::new(b"aaaa\nbb\n".to_vec()));
+        assert!(matches!(
+            read_line_bounded(&mut input, 3).unwrap(),
+            Line::TooLong
+        ));
+        assert!(matches!(read_line_bounded(&mut input, 3).unwrap(), Line::Text(b) if b == b"bb"));
+    }
+
+    #[test]
+    fn arguments_are_typed_bounded_and_named() {
+        let schema = json!({
+            "properties": {
+                "n": {"type": "integer", "minimum": 0, "maximum": 10},
+                "flag": {"type": "boolean"},
+                "s": {"type": "string", "maxLength": 3},
+                "mode": {"type": "string", "enum": ["a", "b"]}
+            },
+            "required": ["n"]
+        });
+        assert!(check_args(&schema, None).unwrap_err().contains("missing"));
+        assert!(
+            check_args(&schema, Some(&json!([])))
+                .unwrap_err()
+                .contains("object")
+        );
+        let v = check_args(&schema, Some(&json!({"n": "7", "flag": "true", "s": "ok"}))).unwrap();
+        assert_eq!(v["n"], json!(7));
+        assert_eq!(v["flag"], json!(true));
+        assert!(
+            check_args(&schema, Some(&json!({"n": -1})))
+                .unwrap_err()
+                .contains("between")
+        );
+        assert!(
+            check_args(&schema, Some(&json!({"n": 11})))
+                .unwrap_err()
+                .contains("between")
+        );
+        assert!(
+            check_args(&schema, Some(&json!({"n": 1.5})))
+                .unwrap_err()
+                .contains("whole number")
+        );
+        assert!(
+            check_args(&schema, Some(&json!({"n": 1, "flag": "yes"})))
+                .unwrap_err()
+                .contains("true or false")
+        );
+        assert!(
+            check_args(&schema, Some(&json!({"n": 1, "s": "toolong"})))
+                .unwrap_err()
+                .contains("too long")
+        );
+        assert!(
+            check_args(&schema, Some(&json!({"n": 1, "s": "a\nb"})))
+                .unwrap_err()
+                .contains("too long")
+        );
+        assert!(
+            check_args(&schema, Some(&json!({"n": 1, "x": 2})))
+                .unwrap_err()
+                .contains("unknown argument")
+        );
+        assert!(
+            check_args(&schema, Some(&json!({"n": 1, "mode": "c"})))
+                .unwrap_err()
+                .contains("must be one of")
+        );
+        let v = check_args(&schema, Some(&json!({"n": 1, "mode": "b"}))).unwrap();
+        assert_eq!(v["mode"], json!("b"));
+        // a u64 past i64::MAX is clamped instead of wrapping negative
+        let wide = json!({"properties": {"n": {"type": "integer", "minimum": 0}}});
+        let v = check_args(&wide, Some(&json!({"n": u64::MAX}))).unwrap();
+        assert_eq!(v["n"], json!(i64::MAX));
+    }
+
+    #[test]
+    fn a_progress_line_is_parsed_and_malformed_ones_are_ignored() {
+        assert_eq!(pull_progress(" 42%  123 / 456 MiB"), Some((42, 123, 456)));
+        // the last line in the text wins, and a percentage above 100 is capped
+        assert_eq!(
+            pull_progress("1% 1 / 2 MiB\r99% 10 / 20 MiB\r"),
+            Some((99, 10, 20))
+        );
+        assert_eq!(pull_progress("200% 1 / 2 MiB"), Some((100, 1, 2)));
+        assert_eq!(pull_progress("nonsense"), None);
+        assert_eq!(pull_progress("42% 123/456 MiB"), None);
+        assert_eq!(pull_progress("42% 123 / 456 GiB"), None);
+        assert_eq!(pull_progress("x% 1 / 2 MiB"), None);
+        assert_eq!(
+            pull_progress_bytes("1% 1 / 2 MiB"),
+            Some((1, 1 << 20, 2 << 20))
+        );
+        assert_eq!(
+            pull_progress_bytes("1% 18446744073709551615 / 1 MiB"),
+            Some((1, u64::MAX, 1 << 20))
+        );
+    }
+}
+
+#[cfg(test)]
 mod start_tests {
     use std::process::Command;
     use std::time::{Duration, Instant};
