@@ -284,7 +284,6 @@ pub struct Ops<'g> {
     combine_t: wgpu::ComputePipeline,
     rope_t: wgpu::ComputePipeline,
     attention_t: wgpu::ComputePipeline,
-    attention_qsa: wgpu::ComputePipeline,
     /// Rope into the window's ring slot.
     rope_window: wgpu::ComputePipeline,
     /// The V append into the window's ring slot.
@@ -470,12 +469,6 @@ impl<'g> Ops<'g> {
                 gpu,
                 "attention_decode_t",
                 &with_common(include_str!("shaders/attention_decode_t.wgsl")),
-                "main",
-            ),
-            attention_qsa: pipeline(
-                gpu,
-                "attention_decode_qsa",
-                &with_common(include_str!("shaders/attention_decode_qsa.wgsl")),
                 "main",
             ),
             rope_window: pipeline(
@@ -1349,6 +1342,7 @@ impl<'g> Ops<'g> {
             dims.hd,
             dims.max_ctx,
             scale.to_bits(),
+            0, // ratio 0: every cell is attended (the dense path)
             0,
             0,
             0,
@@ -1364,6 +1358,8 @@ impl<'g> Ops<'g> {
                 (4, bufs.out),
                 (5, &p),
                 (6, tok),
+                // the shader's rank binding is not read when ratio is 0; a fixed 4-byte storage buffer keeps the layout
+                (7, &self.zero_ids),
             ],
             [dims.n_head, 1, 1],
         )
@@ -1394,13 +1390,12 @@ impl<'g> Ops<'g> {
             sel.whole,
             sel.rest,
             sel.tail_start,
-            sel.n_cells,
-            0,
-            0,
         ]);
+        // the shared dense kernel reads `n_cells` from the token uniform; `pos` is unused by the single-token path
+        let tok = self.gpu.uniform(&[0, sel.n_cells, 0, 0]);
         Step::new(
             self.gpu,
-            &self.attention_qsa,
+            &self.attention,
             &[
                 (0, bufs.q),
                 (1, bufs.kc),
@@ -1408,7 +1403,8 @@ impl<'g> Ops<'g> {
                 (3, bufs.sc),
                 (4, bufs.out),
                 (5, &p),
-                (6, rank),
+                (6, &tok),
+                (7, rank),
             ],
             [dims.n_head, 1, 1],
         )
