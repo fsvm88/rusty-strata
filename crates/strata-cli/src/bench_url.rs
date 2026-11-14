@@ -4,12 +4,17 @@
 //! delta is reported beside it. Nothing here loads a model.
 
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::bench::{BENCH_TEXT, Plan, Summary, decode_tok_s, prefill_tok_s, summarize};
+
+/// Largest single SSE line `bench --url` accepts (a tool-call delta is far below this).
+const MAX_STREAM_LINE: u64 = 4 << 20;
+/// Largest whole stream `bench --url` reads (a 100k-token answer is a few MB).
+const MAX_STREAM_BYTES: u64 = 256 << 20;
 
 /// How the record of one request was matched to it (S14-R026).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,7 +307,9 @@ impl Client {
     pub fn new(base: &str, key: Option<String>) -> Self {
         Self {
             agent: ureq::Agent::config_builder()
+                .timeout_connect(Some(Duration::from_secs(30)))
                 .timeout_recv_response(Some(Duration::from_secs(600)))
+                .timeout_recv_body(Some(Duration::from_secs(600)))
                 .build()
                 .into(),
             base: base.trim_end_matches('/').to_string(),
@@ -358,8 +365,35 @@ impl Client {
         })?;
         let reader = BufReader::new(res.into_body().into_reader());
         let mut first: Option<f64> = None;
-        for line in reader.lines() {
-            let line = line.map_err(|e| format!("POST {url}: the stream broke: {e}"))?;
+        // a hostile or broken server must not make the CLI grow a line (or a stream) without bound
+        let mut total = 0u64;
+        let mut read = reader;
+        loop {
+            let mut raw = Vec::new();
+            let n = read
+                .by_ref()
+                .take(MAX_STREAM_LINE + 1)
+                .read_until(b'\n', &mut raw)
+                .map_err(|e| format!("POST {url}: the stream broke: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            if raw.len() as u64 > MAX_STREAM_LINE {
+                return Err(format!(
+                    "POST {url}: a stream line is larger than {} MiB",
+                    MAX_STREAM_LINE >> 20
+                ));
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_STREAM_BYTES {
+                return Err(format!(
+                    "POST {url}: the stream is larger than {} MiB",
+                    MAX_STREAM_BYTES >> 20
+                ));
+            }
+            let line = std::str::from_utf8(&raw)
+                .map_err(|_| format!("POST {url}: the stream is not UTF-8"))?;
+            let line = line.trim_end_matches(['\n', '\r']);
             let Some(data) = line.strip_prefix("data:") else {
                 continue;
             };

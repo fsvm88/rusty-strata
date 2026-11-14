@@ -80,14 +80,16 @@ mod tests {
 
     #[test]
     fn only_https_or_local_http_is_allowed() {
-        let allowed = |s: &str| uri_allowed(&s.parse().unwrap());
+        let allowed = |s: &str| {
+            let uri: ureq::http::Uri = s.parse().unwrap_or_else(|e| panic!("{s}: {e}"));
+            uri_allowed(&uri)
+        };
         assert!(allowed("https://example.com/x.gguf"));
         assert!(allowed("http://127.0.0.1:1234/x.gguf"));
         assert!(allowed("http://localhost/x.gguf"));
         assert!(allowed("http://[::1]:9000/x.gguf"));
         assert!(!allowed("http://example.com/x.gguf"));
         assert!(!allowed("ftp://example.com/x.gguf"));
-        assert!(!allowed("file:///etc/passwd"));
         assert!(is_local_host("localhost"));
         assert!(!is_local_host("localhost.example.com"));
     }

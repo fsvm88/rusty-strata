@@ -380,8 +380,13 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     let explicit_key = a
         .api_key
         .clone()
-        .or_else(|| std::env::var("STRATA_API_KEY").ok())
-        .or(config_key);
+        .filter(|k| !k.trim().is_empty())
+        .or_else(|| {
+            std::env::var("STRATA_API_KEY")
+                .ok()
+                .filter(|k| !k.trim().is_empty())
+        })
+        .or(config_key.filter(|k| !k.trim().is_empty()));
     let key_explicit = explicit_key.is_some() && !a.no_api_key;
     let net = resolve_network(access, explicit_key, a.no_api_key, a.new_key)
         .map_err(|e| CliError::Engine(format!("cannot generate an API key: {e}")))?;

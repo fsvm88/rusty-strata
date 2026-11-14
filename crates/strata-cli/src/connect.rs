@@ -315,7 +315,7 @@ pub fn write_files(r: &Rendered, home: &Path, replace: bool) -> Result<Vec<PathB
                 })
                 .find(|p| !p.exists())
                 .unwrap_or_default();
-            std::fs::copy(&path, &backup)?;
+            crate::fsutil::copy_new(&path, &backup)?;
             backups.push(backup);
         }
         // write beside the target, then rename: a crash never leaves half a config. The temp name is predictable, so

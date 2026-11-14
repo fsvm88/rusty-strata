@@ -493,7 +493,8 @@ pub fn write_config(path: &Path, edits: &[Edit], now: SystemTime) -> Result<Writ
         });
     }
     let backup = backup_path(path, &utc_stamp(now));
-    fs::copy(path, &backup).map_err(|e| format!("cannot back up to {}: {e}", backup.display()))?;
+    crate::fsutil::copy_new(path, &backup)
+        .map_err(|e| format!("cannot back up to {}: {e}", backup.display()))?;
     // the temp name is predictable: unlink a stale file (which removes a planted symlink, not its target) and create
     // exclusively with the destination's mode, so the config is never world-readable even for a moment
     let mode = fs::metadata(path)

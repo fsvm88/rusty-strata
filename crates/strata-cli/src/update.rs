@@ -369,7 +369,7 @@ fn stage<'a>(step: &'a Step, tmp: PathBuf) -> Result<Staged<'a>, String> {
 fn install(staged: &mut Staged<'_>) -> Result<(), String> {
     if staged.step.dst.exists() {
         let (_, bak) = paths(staged.step)?;
-        fs::copy(&staged.step.dst, &bak)
+        crate::fsutil::copy_new(&staged.step.dst, &bak)
             .map_err(|e| format!("cannot keep {}: {e}", bak.display()))?;
         staged.bak = Some(bak);
     }
